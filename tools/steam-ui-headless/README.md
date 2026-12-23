@@ -10,8 +10,9 @@ artwork through the CPU rasterizer. `--list-scenes` lists the stable names and
 `--all NEW_DIRECTORY` writes one fresh 1920x1080 PNG per scene. It never
 overwrites an image, and refuses an existing batch directory.
 
-The headers/footers, Home recents/real Hero projection, Library background and
-shelf, Detail Hero/action band, and the new home-main-menu row faces share
+The headers/footers, Home recents/real Hero projection, Library background,
+category tabs and shelf, Detail Hero/action band and lower tabs, and the
+home-main-menu row faces share
 the production paint source. The windowless adapter supplies static visual
 state and only checked-in or manifested textures. It never creates a live
 BigPicture, requests URLs, or dispatches menu actions.
@@ -28,11 +29,14 @@ localized 22 CSS px line boxes. Non-fixture scenes retain their smoke layout;
 no production hit targets or input paths are changed. egui's logical
 coordinates become output pixels once, including the mesh clips.
 
-The body scenes are still partial. Library date strips and native category
-counts, Detail activity/metadata, modal transitions and backdrop blur are
-not simulated by this adapter. The CPU renderer does not emulate device
-hinting, GPU blending, input, animation or real accounts. No missing art may
-be read from golden screenshots or hidden with masks.
+The body scenes are still partial. The localized tab labels are fixture
+visual state only: the sanitized assets do not prove full-library counts,
+per-game dates, or Detail activity/metadata. Those remain unpainted. Modal
+transitions and backdrop blur are not simulated by this adapter. The CPU renderer
+does not emulate device hinting, GPU blending, input, animation or real accounts.
+Without scene bindings, the six legacy fixture covers and first-game Detail art
+do not guarantee matched games in the reference. No missing art may be read from
+golden screenshots or hidden with masks.
 
 ## Approved local Windows fixture
 

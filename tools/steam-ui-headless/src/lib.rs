@@ -676,7 +676,7 @@ mod tests {
                 .or_default()
                 .native_pixels_per_point = Some(canvas.dpr);
             let mut out = ctx.run_ui(input, |ui| {
-                scene.paint(ui.painter(), screen, canvas, fixture_lang, &[]);
+                scene.paint(ui.painter(), screen, canvas, fixture_lang, &[], None);
             });
             out.textures_delta.clear();
             assert_eq!(out.pixels_per_point, 1.42);

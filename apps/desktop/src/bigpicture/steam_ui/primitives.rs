@@ -36,7 +36,7 @@ use super::super::input::Press;
 use super::super::paint::{self, GlyphFamily};
 use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
 use super::super::ui_motion::{self, SteamFocusRingSample};
-use super::glyphs::{self, GlyphStyle, SteamGlyph};
+use super::glyphs::SteamGlyph;
 
 #[inline]
 fn is_high_contrast_ctx(ctx: &egui::Context) -> bool {
@@ -709,35 +709,8 @@ fn paint_capsule_card(
     shown
 }
 
-/// Descriptor for a single tab inside [`sp_tab_bar`] (`mod 62645 .Tab`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SpTabItem<'a> {
-    pub id: Id,
-    pub label: &'a str,
-    /// Optional numeric count shown inline beside label (`.TabCount`, e.g. online friends).
-    pub count: Option<usize>,
-    /// Optional subtle `#1a9fff` unread indicator dot (e.g. What's New unread).
-    pub unread_dot: bool,
-}
-
-fn layout_tab_label(p: &Painter, text: &str, s: f32, color: Color32) -> Option<Arc<Galley>> {
-    if text.is_empty() {
-        return None;
-    }
-    let upper = text.to_uppercase();
-    let mut job = LayoutJob::default();
-    job.append(
-        &upper,
-        0.0,
-        TextFormat {
-            font_id: w::font_bold(SpTypography::TAB_LABEL * s),
-            extra_letter_spacing: 0.5 * s,
-            color,
-            ..Default::default()
-        },
-    );
-    Some(p.layout_job(job))
-}
+pub(crate) use super::tab_band_paint::{SpTabAddon, SpTabItem};
+use super::tab_band_paint::SpTabStyle;
 
 /// SteamOS centered horizontal tab strip flanked by vector `[LB]` / `[RB]` badges (`mod 62645`):
 /// - Renders `[LB]  [Tab 0]  [Tab 1]  ...  [RB]` centered horizontally inside `rect`
@@ -778,19 +751,6 @@ pub(super) fn sp_library_tab_bar(
     sp_tab_bar_impl(ui, focus, rect, clip, tabs, active_idx, family, scale, None, SpTabStyle::Library)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SpTabStyle {
-    Standard,
-    Library,
-}
-
-/// A graphic attached to a single tab; it shares the tab's focus and pointer target.
-pub(crate) struct SpTabAddon {
-    pub index: usize,
-    pub icon: &'static str,
-    pub color: Color32,
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sp_tab_bar_with_addon(
     ui: &Ui,
@@ -819,201 +779,25 @@ fn sp_tab_bar_impl(
     addon: Option<SpTabAddon>,
     style: SpTabStyle,
 ) -> Option<usize> {
-    if !rect_is_finite(rect) || tabs.is_empty() {
-        return None;
-    }
-    let s = sanitize_scale(scale);
-    let p = ui.painter();
-    let high_contrast = is_high_contrast_ctx(ui.ctx());
-    let library = style == SpTabStyle::Library;
-    let standard_h = (32.0 * s).min(rect.height()).max(26.0 * s);
-    let visual_h = if library { (36.0 * s).min(rect.height()) } else { standard_h };
-    let hit_h = visual_h.max(paint::MIN_HIT_TARGET_PX);
-    let cr = corner_radius(if library { visual_h * 0.5 } else { SpMetrics::RADIUS_SM * s });
-    let flank_style = if library { GlyphStyle::FooterLight } else { GlyphStyle::TabFlank };
-
-    let lb_glyph = SteamGlyph::from_press(Press::Lb, family);
-    let rb_glyph = SteamGlyph::from_press(Press::Rb, family);
-    let glyph_h = (22.0 * s).min(rect.height() * 0.72).max(14.0 * s);
-    let lb_w = glyphs::measure_glyph(p, lb_glyph, family, glyph_h, s);
-    let rb_w = glyphs::measure_glyph(p, rb_glyph, family, glyph_h, s);
-    let flank_gap = 12.0 * s;
-    let tab_gap = 8.0 * s;
-    let pad_x = 16.0 * s;
-    let item_inner_gap = 6.0 * s;
-    let dot_d = 5.0 * s;
-    let addon_w = 15.0 * s;
-    let count_font = w::font_bold(((if library { 12.0 } else { 11.0 }) * s).max(8.0));
-
-    struct MeasuredTab {
-        label_w: f32,
-        count_text: Option<String>,
-        count_w: f32,
-        content_w: f32,
-        pill_w: f32,
-    }
-
-    let mut measured = Vec::with_capacity(tabs.len());
-    for (idx, tab) in tabs.iter().enumerate() {
-        let label_w = layout_tab_label(p, tab.label, s, SpPalette::HIGH_EMPHASIS)
-            .map_or(0.0, |g| g.size().x);
-        let count_text = tab.count.map(|n| n.to_string());
-        let count_w = count_text
-            .as_deref()
-            .map_or(0.0, |txt| paint::text_width(p, txt, count_font.clone()));
-        let mut content_w = label_w;
-        if count_w > 0.0 {
-            if content_w > 0.0 {
-                content_w += item_inner_gap;
-            }
-            content_w += count_w;
-        }
-        if tab.unread_dot {
-            if content_w > 0.0 {
-                content_w += item_inner_gap;
-            }
-            content_w += dot_d;
-        }
-        if addon.as_ref().is_some_and(|a| a.index == idx) {
-            content_w += item_inner_gap + addon_w;
-        }
-        let pill_w = (content_w + pad_x * 2.0).max(paint::MIN_HIT_TARGET_PX);
-        measured.push(MeasuredTab {
-            label_w,
-            count_text,
-            count_w,
-            content_w,
-            pill_w,
-        });
-    }
-
-    let tabs_sum_w: f32 = measured.iter().map(|m| m.pill_w).sum();
-    let tabs_gaps_w = tab_gap * (tabs.len().saturating_sub(1) as f32);
-    let flanks_total_w = lb_w + flank_gap + flank_gap + rb_w;
-    let avail_tabs_w = (rect.width() - flanks_total_w - tabs_gaps_w).max(0.0);
-    let shrink = if tabs_sum_w > avail_tabs_w && tabs_sum_w > 0.0 && avail_tabs_w > 0.0 {
-        avail_tabs_w / tabs_sum_w
-    } else {
-        1.0
-    };
-    let total_w = flanks_total_w + tabs_sum_w * shrink + tabs_gaps_w;
-    let start_x = (rect.center().x - total_w * 0.5).max(rect.left());
-    let below_center = if library { (4.0 * s).min((rect.height() - visual_h) * 0.25) } else { 0.0 };
-    let cy = rect.center().y + below_center;
-
-    let lb_rect = Rect::from_min_size(pos2(start_x, cy - glyph_h * 0.5), vec2(lb_w, glyph_h));
-    glyphs::paint_glyph(p, lb_rect, lb_glyph, family, flank_style, s);
-
-    let mut x = lb_rect.right() + flank_gap;
     let mut activated = None;
-
-    for (idx, (tab, m)) in tabs.iter().zip(measured.iter()).enumerate() {
-        let pill_w = (m.pill_w * shrink).max(1.0);
-        let hit_w = pill_w.max(paint::MIN_HIT_TARGET_PX);
-        let pill_rect = Rect::from_min_size(pos2(x, cy - visual_h * 0.5), vec2(pill_w, visual_h));
-        let hit_rect = Rect::from_center_size(pill_rect.center(), vec2(hit_w, hit_h));
-
-        let hit = focus.item(ui, tab.id, hit_rect, clip, Place::Page);
-        let focused = hit.focused;
-        let glow = hit.glow;
-        if hit.activated {
-            activated = Some(idx);
-        }
-        if let Some(resp) = hit.response {
-            resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        }
-
-        let selected = idx == active_idx;
-        if focused {
-            focus.hide_ring();
-            let drop = Shadow {
-                offset: [0, (2.0 * s).clamp(0.0, 127.0) as i8],
-                blur: (10.0 * s).clamp(1.0, 255.0) as u8,
-                spread: 0,
-                color: SpPalette::SHADOW_SUBTLE,
-            };
-            p.add(drop.as_shape(pill_rect, cr));
-            p.rect_filled(pill_rect, cr, SpPalette::FOCUS_BG);
-            if high_contrast {
-                p.rect_stroke(
-                    pill_rect.expand(1.0 * s),
-                    cr,
-                    Stroke::new((2.0 * s).max(1.5), SpPalette::BLUE_8),
-                    StrokeKind::Outside,
-                );
+    super::tab_band_paint::paint_tab_bar(
+        ui.painter(), rect, tabs, active_idx, family, scale, addon, style,
+        is_high_contrast_ctx(ui.ctx()),
+        [SteamGlyph::from_press(Press::Lb, family), SteamGlyph::from_press(Press::Rb, family)],
+        |idx, hit_rect, _| {
+            let hit = focus.item(ui, tabs[idx].id, hit_rect, clip, Place::Page);
+            if hit.activated {
+                activated = Some(idx);
             }
-        } else if selected {
-            p.rect_filled(pill_rect, cr, SpPalette::SURFACE_TRANSLUCENT_15);
-        } else if glow.is_finite() && glow > 0.01 {
-            p.rect_filled(
-                pill_rect,
-                cr,
-                SpPalette::SURFACE_TRANSLUCENT_15.gamma_multiply(glow.clamp(0.0, 1.0) * 0.5),
-            );
-        }
-
-        let label_color = if focused {
-            SpPalette::FOCUS_INK
-        } else if selected {
-            SpPalette::HIGH_EMPHASIS
-        } else if library {
-            SpPalette::FIELD_LABEL
-        } else {
-            SpPalette::GREYNEUTRAL_11
-        };
-        let count_color = if library {
-            if focused { SpPalette::FOCUS_INK } else { SpPalette::GREYNEUTRAL_11 }
-        } else if focused {
-            SpPalette::FOCUS_INK.gamma_multiply(0.75)
-        } else {
-            SpPalette::LABEL_SUBTEXT
-        };
-
-        let tab_p = p.with_clip_rect(pill_rect.intersect(p.clip_rect()));
-        let mut cx = (pill_rect.center().x - m.content_w * 0.5).max(pill_rect.left() + 4.0 * s);
-        if let Some(galley) = layout_tab_label(p, tab.label, s, label_color) {
-            let g_pos = Align2::LEFT_CENTER
-                .anchor_size(pos2(cx, cy), galley.size())
-                .min;
-            tab_p.galley(g_pos, galley, label_color);
-            cx += m.label_w;
-        }
-        if let Some(count_str) = &m.count_text {
-            if m.label_w > 0.0 {
-                cx += item_inner_gap;
+            if let Some(resp) = hit.response {
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             }
-            let galley = p.layout_no_wrap(count_str.clone(), count_font.clone(), count_color);
-            let g_pos = Align2::LEFT_CENTER
-                .anchor_size(pos2(cx, cy), galley.size())
-                .min;
-            tab_p.galley(g_pos, galley, count_color);
-            cx += m.count_w;
-        }
-        if tab.unread_dot {
-            if m.label_w > 0.0 || m.count_w > 0.0 {
-                cx += item_inner_gap;
+            if hit.focused {
+                focus.hide_ring();
             }
-            tab_p.circle_filled(pos2(cx + dot_d * 0.5, cy), dot_d * 0.5, SpPalette::BLUE_8);
-            cx += dot_d;
-        }
-        if let Some(addon) = addon.as_ref().filter(|a| a.index == idx) {
-            // Keep the icon inside the pill, even at a narrow viewport.
-            let icon_left = (cx + item_inner_gap).min(pill_rect.right() - addon_w - 4.0 * s);
-            tab_p.text(
-                pos2(icon_left + addon_w * 0.5, cy),
-                Align2::CENTER_CENTER,
-                addon.icon,
-                w::font(addon_w),
-                if focused { SpPalette::FOCUS_INK } else { addon.color },
-            );
-        }
-
-        x = pill_rect.right() + if idx + 1 < tabs.len() { tab_gap } else { flank_gap };
-    }
-
-    let rb_rect = Rect::from_min_size(pos2(x, cy - glyph_h * 0.5), vec2(rb_w, glyph_h));
-    glyphs::paint_glyph(p, rb_rect, rb_glyph, family, flank_style, s);
-
+            super::tab_band_paint::TabState { focused: hit.focused, glow: hit.glow }
+        },
+    );
     activated
 }
 

@@ -39,7 +39,6 @@ use super::detail_body_paint::{
 };
 #[cfg(test)]
 use super::detail_body_paint::DETAIL_PLAY_IDLE_FACE;
-use super::glyphs::{self, GlyphStyle, SteamGlyph};
 use super::primitives::{self, SpButtonKind, SpTabAddon, SpTabItem};
 
 const HEADER_FADE_SCROLL_PX: f32 = 140.0;
@@ -650,11 +649,7 @@ fn draw_inner(
     }
 
     // 4. Lower 4 Official Tabs (`Activity`, `Your stuff`, `Community`, `Game Info`) flanked by `[LB]`/`[RB]`.
-    let gutter = (view.width() * SpMetrics::PAGE_GUTTER_VW)
-        .clamp(12.0 * s, (view.width() * 0.08).max(12.0 * s));
-    let avail_w = (view.width() - 2.0 * gutter).max(1.0);
-    let content_w = avail_w.min(SpMetrics::CONTENT_MAX_WIDTH * s);
-    let content_left = view.center().x - content_w * 0.5;
+    let (content_left, content_w) = super::tab_band_paint::detail_tab_content_span(view, s);
 
     // The detail strip has no full-width rules. Leave the measured air
     // between the action buttons and the selected, rounded label.
@@ -667,10 +662,7 @@ fn draw_inner(
         }
         strip_top = caption.bottom();
     }
-    let flow_strip = Rect::from_min_size(
-        pos2(content_left, strip_top),
-        vec2(content_w, (44.0 * s).max(paint::MIN_HIT_TARGET_PX)),
-    );
+    let flow_strip = super::tab_band_paint::detail_tab_flow(content_left, strip_top, content_w, s);
 
     let gap2 = style.native_ambient && super::gap2_wide(view, s)
         && matches!(model.active_tab, DetailTab::Activity | DetailTab::Community);
@@ -764,17 +756,6 @@ fn detail_tab_items(
     })
 }
 
-/// Category-specific layout for the four detail tabs. First drop the optional
-/// shoulder ornaments on compact views; then ellipsize text without overlapping
-/// hit targets or stealing space from a label that already fits.
-fn detail_tab_widths(available: f32, wanted: [f32; 4]) -> [f32; 4] {
-    let floor = paint::MIN_HIT_TARGET_PX.min(available / 4.0);
-    let free = (available - 4.0 * floor).max(0.0);
-    let flex: f32 = wanted.iter().map(|w| (w - floor).max(0.0)).sum();
-    let factor = if flex > 0.0 { (free / flex).min(1.0) } else { 0.0 };
-    wanted.map(|w| floor + (w - floor).max(0.0) * factor)
-}
-
 fn detail_game_info_addon(status: DetailCompatBadge, soundtrack: bool, native_rail: bool) -> Option<SpTabAddon> {
     (!soundtrack && (native_rail || status != DetailCompatBadge::Unknown)).then(|| {
         let (icon, _, color) = status.meta();
@@ -782,67 +763,6 @@ fn detail_game_info_addon(status: DetailCompatBadge, soundtrack: bool, native_ra
     })
 }
 
-fn detail_status_badge_width(addon: &SpTabAddon, style: DetailPaintStyle) -> f32 {
-    if style.native_rail && matches!(addon.icon, icons::CHECK | icons::QUESTION) {
-        24.0 * style.scale
-    } else {
-        20.0 * style.scale
-    }
-}
-
-fn detail_paint_status_badge(
-    p: &Painter, center: Pos2, addon: &SpTabAddon, style: DetailPaintStyle, focused: bool,
-) {
-    let s = style.scale;
-    let ink = if focused { SpPalette::FOCUS_INK } else { addon.color };
-    if !style.native_rail || style.high_contrast {
-        p.text(center, Align2::CENTER_CENTER, addon.icon, w::font(15.0 * s), ink);
-        return;
-    }
-    match addon.icon {
-        icons::CHECK => {
-            let r = 9.25 * s;
-            let (disk, mark) = if focused {
-                (SpPalette::FOCUS_INK, SpPalette::FOCUS_BG)
-            } else {
-                (SpPalette::BLUE_8, SpPalette::FOCUS_INK)
-            };
-            p.circle_filled(center, r, disk);
-            let stroke = Stroke::new(2.5 * s, mark);
-            let joint = center + vec2(-0.12, 0.34) * r;
-            p.line_segment([center + vec2(-0.59, -0.03) * r, joint], stroke);
-            p.line_segment([joint, center + vec2(0.59, -0.41) * r], stroke);
-        }
-        icons::QUESTION => {
-            let r = 8.7 * s;
-            let stroke = Stroke::new(1.55 * s, ink);
-            for i in 0..12 {
-                let a = std::f32::consts::TAU * i as f32 / 12.0;
-                let b = a + 0.32;
-                p.line_segment([center + vec2(a.cos(), a.sin()) * r,
-                    center + vec2(b.cos(), b.sin()) * r], stroke);
-            }
-            p.text(center, Align2::CENTER_CENTER, "?", w::font_bold(10.0 * s), ink);
-        }
-        // These are actual metadata categories, not alternative Verified art.
-        _ => { p.text(center, Align2::CENTER_CENTER, addon.icon, w::font(15.0 * s), ink); }
-    }
-}
-
-fn detail_stock_tab_label(
-    p: &Painter, label: &str, font: egui::FontId, ink: Color32, limit: f32, s: f32,
-) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple(label.to_owned(), font, ink, limit.max(1.0));
-    // dsh44 first and scrolled frames agree: 0.5 logical px of letter spacing.
-    // Apply the same tracking in measurement and painting, without multiplying DPR.
-    for section in &mut job.sections {
-        section.format.extra_letter_spacing = 0.5 * s;
-    }
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    job.wrap.overflow_character = Some('…');
-    p.layout_job(job)
-}
 
 #[allow(clippy::too_many_arguments)]
 fn detail_tab_strip(
@@ -851,133 +771,34 @@ fn detail_tab_strip(
     addon: Option<SpTabAddon>,
 ) -> Option<usize> {
     use super::super::focus::Place;
-    let DetailPaintStyle { scale: s, high_contrast, .. } = style;
-    if !primitives::rect_is_finite(strip) {
-        return None;
-    }
-    let clipped = clip.intersect(strip).intersect(ui.clip_rect());
-    let p = ui.painter().with_clip_rect(clipped);
-    // The dsh44 detail golden has the same 34px face on first paint and
-    // after scrolling, with 16px side padding and an approximately 2px gap.
-    // These DOM metrics are logical units; apply the frame scale exactly once.
-    let stock_tabs = style.native_rail && !high_contrast;
-    let (gap_units, pad_units, face_units) = if stock_tabs {
-        (2.0, 16.0, 34.0)
-    } else {
-        (5.0, 14.0, if style.native_rail { 36.0 } else { 34.0 })
-    };
-    let label_size = SpTypography::TAB_LABEL * s;
-    let font = if stock_tabs { w::font_bold(label_size) } else { w::font_semibold(label_size) };
-    let count_font = w::font_bold(11.0 * s);
-    let gap_budget = (strip.width() - 4.0 * paint::MIN_HIT_TARGET_PX).max(0.0);
-    let gap = (gap_units * s).min(gap_budget / 3.0);
-    let pad = pad_units * s;
-    let inset = 6.0 * s;
-    let count: [Option<(String, f32)>; 4] = tabs.map(|tab| tab.count.map(|n| {
-        let text = n.to_string();
-        let width = p.layout_no_wrap(text.clone(), count_font.clone(), SpPalette::FIELD_LABEL).size().x;
-        (text, width)
-    }));
-    let labels = tabs.map(|tab| tab.label.to_uppercase());
-    let wanted = std::array::from_fn(|i| {
-        let tab = tabs[i];
-        let label = &labels[i];
-        let width = if stock_tabs {
-            detail_stock_tab_label(&p, label, font.clone(), SpPalette::FIELD_LABEL, f32::INFINITY, s).size().x
-        } else {
-            p.layout_no_wrap(label.clone(), font.clone(), SpPalette::FIELD_LABEL).size().x
-        };
-        width + 2.0 * pad + count[i].as_ref().map_or(0.0, |(_, w)| w + inset)
-            + if tab.unread_dot { 11.0 * s } else { 0.0 }
-            + addon.as_ref().filter(|a| a.index == i).map_or(0.0, |a| detail_status_badge_width(a, style))
-    });
-    let glyph_h = 20.0 * s;
-    let lb = glyphs::measure_glyph(&p, SteamGlyph::Lb, family, glyph_h, s);
-    let rb = glyphs::measure_glyph(&p, SteamGlyph::Rb, family, glyph_h, s);
-    // Reserve equal space on each side so differences in badge widths never
-    // move the centers of the four actual controls.
-    let ornament_w = lb.max(rb) + 12.0 * s;
-    let minimum_for_badges: f32 = wanted.iter().map(|w| w.max(paint::MIN_HIT_TARGET_PX)).sum();
-    let show_shoulders = family != GlyphFamily::Keyboard
-        && strip.width() >= minimum_for_badges + 3.0 * gap + 2.0 * ornament_w;
-    let available = strip.width() - 3.0 * gap - if show_shoulders { 2.0 * ornament_w } else { 0.0 };
-    let widths = detail_tab_widths(available, wanted);
-    let inner_w = widths.iter().sum::<f32>() + 3.0 * gap;
-    let mut x = strip.center().x - 0.5 * inner_w;
-    let y = strip.center().y;
-    if show_shoulders {
-        for (glyph, gx, w) in [(SteamGlyph::Lb, x - 12.0 * s - lb, lb),
-            (SteamGlyph::Rb, x + inner_w + 12.0 * s, rb)] {
-            glyphs::paint_glyph(&p, Rect::from_min_size(pos2(gx, y - glyph_h * 0.5), vec2(w, glyph_h)),
-                glyph, family, GlyphStyle::TabFlank, s);
-        }
-    }
-
     let mut activated = None;
-    for (i, (tab, width)) in tabs.iter().zip(widths).enumerate() {
-        let hit_rect = Rect::from_min_size(pos2(x, strip.top()), vec2(width, strip.height()));
-        x += width + gap;
-        let hit = focus.item(ui, tab.id, hit_rect, clipped, Place::Page);
-        if hit.activated { activated = Some(i); }
-        if let Some(response) = hit.response {
-            response.on_hover_cursor(egui::CursorIcon::PointingHand);
-        }
-        let h = (face_units * s).min(hit_rect.height());
-        let face = Rect::from_center_size(hit_rect.center(), vec2(width, h));
-        let radius = primitives::corner_radius(h * 0.5);
-        let ink = if hit.focused { SpPalette::FOCUS_INK }
-            else if active_idx == i { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
-        if hit.focused {
-            focus.hide_ring();
-            p.rect_filled(face, radius, SpPalette::FOCUS_BG);
-            if high_contrast {
-                p.rect_stroke(face, radius, Stroke::new((2.0 * s).max(1.0), SpPalette::BLUE_8), StrokeKind::Inside);
+    super::tab_band_paint::paint_detail_tab_strip(
+        ui.painter(),
+        strip,
+        clip.intersect(ui.clip_rect()),
+        tabs,
+        active_idx,
+        family,
+        super::tab_band_paint::DetailTabStyle {
+            scale: style.scale,
+            high_contrast: style.high_contrast,
+            native_rail: style.native_rail,
+        },
+        addon,
+        |i, hit_rect, clipped| {
+            let hit = focus.item(ui, tabs[i].id, hit_rect, clipped, Place::Page);
+            if hit.activated {
+                activated = Some(i);
             }
-        } else if active_idx == i {
-            p.rect_filled(face, radius, SpPalette::SURFACE_TRANSLUCENT_15);
-        } else if hit.glow > 0.01 {
-            p.rect_filled(face, radius, SpPalette::SURFACE_TRANSLUCENT_15.gamma_multiply(hit.glow.clamp(0.0, 1.0)));
-        }
-
-        let pp = p.with_clip_rect(clipped.intersect(hit_rect));
-        let side = pad.min(0.16 * width);
-        let full = (width - 2.0 * side).max(1.0);
-        let badge = addon.as_ref().filter(|a| {
-            a.index == i && full >= (detail_status_badge_width(a, style) + 14.0 * s).min(wanted[i])
-        });
-        let badge_w = badge.map_or(0.0, |a| detail_status_badge_width(a, style));
-        let dot = tab.unread_dot && full - badge_w >= 40.0 * s;
-        let dot_w = if dot { 11.0 * s } else { 0.0 };
-        let count = count[i].as_ref().filter(|(_, w)| full - badge_w - dot_w - w - inset >= 28.0 * s);
-        let count_w = count.map_or(0.0, |(_, w)| w + inset);
-        let limit = (full - badge_w - dot_w - count_w).max(1.0);
-        let label = &labels[i];
-        let stock_label = stock_tabs.then(|| detail_stock_tab_label(&pp, label, font.clone(), ink, limit, s));
-        let measured = if let Some(galley) = &stock_label {
-            galley.size().x
-        } else {
-            pp.layout_no_wrap(label.clone(), font.clone(), ink).size().x
-        }.min(limit);
-        let mut tx = face.center().x - 0.5 * (measured + count_w + dot_w + badge_w);
-        if let Some(galley) = stock_label {
-            paint::line_galley(&pp, pos2(tx, y), Align2::LEFT_CENTER, label, galley, ink);
-        } else {
-            paint::line(&pp, pos2(tx, y), Align2::LEFT_CENTER, label, font.clone(), ink, limit);
-        }
-        tx += measured;
-        if let Some((value, w)) = count {
-            paint::line(&pp, pos2(tx + inset, y), Align2::LEFT_CENTER, value, count_font.clone(), ink, *w + 1.0);
-            tx += count_w;
-        }
-        if dot {
-            pp.circle_filled(pos2(tx + 7.0 * s, y), 2.5 * s, SpPalette::BLUE_8);
-            tx += dot_w;
-        }
-        if let Some(badge) = badge {
-            let center = pos2(tx + (badge_w * 0.5) + 2.0 * s, y);
-            detail_paint_status_badge(&pp, center, badge, style, hit.focused);
-        }
-    }
+            if let Some(response) = hit.response {
+                response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            }
+            if hit.focused {
+                focus.hide_ring();
+            }
+            super::tab_band_paint::TabState { focused: hit.focused, glow: hit.glow }
+        },
+    );
     activated
 }
 

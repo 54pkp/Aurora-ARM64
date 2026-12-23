@@ -1,8 +1,9 @@
 //! Resolve only preloaded fixture textures; all reusable body visual rules come
 //! from the same production modules as Home, Library, Detail and Main Menu.
 use super::{
-    detail_body_paint, gap5_geometry, gap15_rules, home_hero_paint, icons, image_cover,
-    library_backplate_paint, main_menu_row_paint, paint, primitives,
+    detail_body_paint, gap5_geometry, gap15_rules, glyphs::SteamGlyph, home_hero_paint, icons,
+    image_cover, library_backplate_paint, main_menu_row_paint, paint, paint::GlyphFamily,
+    primitives, tab_band_paint,
 };
 use crate::{
     FixtureTexture, fixture,
@@ -86,6 +87,32 @@ pub(super) fn paint_library(
     } else {
         return;
     };
+    // This snapshot proves only the labels/order and available cover art,
+    // not full-library inventory counts or dated per-account play history.
+    let category_tabs = fixture_tabs([
+        "\u{517c}\u{5bb9} SteamOS",
+        "\u{6240}\u{6709}\u{6e38}\u{620f}",
+        "\u{5df2}\u{5b89}\u{88c5}",
+        "\u{6536}\u{85cf}",
+        "\u{5408}\u{96c6}",
+        "\u{975e} Steam",
+        "\u{539f}\u{58f0}\u{97f3}\u{8f68}",
+    ]);
+    let (left, width) = tab_band_paint::detail_tab_content_span(body, scale);
+    let category = Rect::from_min_size(pos2(left, tabs.top()), vec2(width, tabs.height()));
+    tab_band_paint::paint_tab_bar(
+        &p.with_clip_rect(tabs),
+        category,
+        &category_tabs,
+        2,
+        GlyphFamily::Xbox,
+        scale,
+        None,
+        tab_band_paint::SpTabStyle::Library,
+        false,
+        [SteamGlyph::Lb, SteamGlyph::Rb],
+        |_, _, _| Default::default(),
+    );
     let p = p.with_clip_rect(Rect::from_min_max(tabs.left_bottom(), body.max));
     for n in 0..available {
         let left = body.left() + gallery.edge + (n % 6) as f32 * (gallery.width + gallery.gap);
@@ -93,6 +120,15 @@ pub(super) fn paint_library(
         let rect = Rect::from_min_size(pos2(left, top), vec2(gallery.width, gallery.height));
         image_cover(&p, rect, first + n, textures[first + n].size());
     }
+}
+
+fn fixture_tabs<const N: usize>(labels: [&str; N]) -> [tab_band_paint::SpTabItem<'_>; N] {
+    labels.map(|label| tab_band_paint::SpTabItem {
+        id: egui::Id::NULL,
+        label,
+        count: None,
+        unread_dot: false,
+    })
 }
 
 pub(super) fn paint_detail(
@@ -150,6 +186,34 @@ pub(super) fn paint_detail(
         scale,
         true,
         false,
+    );
+    let tabs = fixture_tabs([
+        "\u{6d3b}\u{52a8}",
+        "\u{60a8}\u{7684}\u{5185}\u{5bb9}",
+        "\u{793e}\u{533a}",
+        "\u{6e38}\u{620f}\u{4fe1}\u{606f}",
+    ]);
+    let (left, width) = tab_band_paint::detail_tab_content_span(body, scale);
+    let strip = tab_band_paint::detail_tab_flow(
+        left,
+        layout.action_row_rect.bottom() + 4.0 * scale,
+        width,
+        scale,
+    );
+    tab_band_paint::paint_detail_tab_strip(
+        p,
+        strip,
+        body,
+        &tabs,
+        0,
+        GlyphFamily::Xbox,
+        tab_band_paint::DetailTabStyle {
+            scale,
+            high_contrast: false,
+            native_rail: true,
+        },
+        None,
+        |_, _, _| Default::default(),
     );
 }
 
@@ -231,5 +295,86 @@ pub(super) fn paint_main_menu(p: &Painter, body: Rect, scale: f32, zh: bool) {
             if active { 1.10 } else { 1.0 },
             |_| false,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RenderOnly, Scene, WIDTH, atlas::TexturePixels};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn fixture_routes_real_category_and_detail_tab_ink_into_their_bands() {
+        let gate = RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap();
+        let textures = (0..=fixture::LOGO_INDEX)
+            .map(|_| {
+                FixtureTexture(TexturePixels {
+                    size: [4, 6],
+                    pixels: vec![Color32::from_rgb(14, 25, 45); 24],
+                })
+            })
+            .collect::<Vec<_>>();
+        let scale = 1.5;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(WIDTH as f32, crate::HEIGHT as f32));
+        let h = super::super::header_height(screen, scale);
+        let body = Rect::from_min_max(
+            pos2(0.0, h),
+            pos2(
+                screen.right(),
+                screen.bottom() - super::super::footer_height(screen, scale),
+            ),
+        );
+        let unit =
+            gap5_geometry::reference_unit(body.width(), body.height(), 1.0, scale, true, false)
+                .unwrap();
+        let hero = detail_body_paint::detail_hero_layout_scoped(
+            body,
+            body.top(),
+            h,
+            false,
+            false,
+            scale,
+            true,
+            false,
+        );
+        let (left, width) = tab_band_paint::detail_tab_content_span(body, scale);
+        let bands = [
+            (
+                Scene::LibraryChrome,
+                Rect::from_min_size(
+                    pos2(left, h),
+                    vec2(width, (110.0 * unit).max(paint::MIN_HIT_TARGET_PX)),
+                ),
+            ),
+            (
+                Scene::DetailChrome,
+                tab_band_paint::detail_tab_flow(
+                    left,
+                    hero.action_row_rect.bottom() + 4.0 * scale,
+                    width,
+                    scale,
+                ),
+            ),
+        ];
+        for (scene, band) in bands {
+            let frame = gate.capture_inner(scene, None, &textures, None).unwrap();
+            let no_fixture = gate.capture(scene).unwrap();
+            let count_ink = |rgba: &[u8]| {
+                (band.top().ceil() as usize..band.bottom().floor() as usize)
+                    .map(|y| {
+                        (band.left().ceil() as usize..band.right().floor() as usize)
+                            .filter(|x| {
+                                rgba[(y * WIDTH + x) * 4..(y * WIDTH + x) * 4 + 3]
+                                    .iter()
+                                    .all(|channel| *channel >= 175)
+                            })
+                            .count()
+                    })
+                    .sum::<usize>()
+            };
+            assert_eq!(count_ink(&no_fixture.rgba), 0, "{scene:?}");
+            assert!(count_ink(&frame.rgba) > 50, "{scene:?}");
+        }
     }
 }

@@ -26,6 +26,8 @@ mod main_menu_row_paint;
 mod gap5_geometry;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/gap15_rules.rs"]
 mod gap15_rules;
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/tab_band_paint.rs"]
+mod tab_band_paint;
 #[path = "real_body.rs"]
 mod real_body;
 
@@ -761,6 +763,19 @@ mod paint {
         p.galley(rect.min, galley, color);
         rect
     }
+
+    pub fn line_galley(
+        p: &Painter,
+        pos: Pos2,
+        align: Align2,
+        _text: &str,
+        galley: std::sync::Arc<egui::Galley>,
+        color: Color32,
+    ) -> Rect {
+        let rect = align.anchor_size(pos, galley.size());
+        p.galley(rect.min, galley, color);
+        rect
+    }
 }
 
 mod w {
@@ -813,6 +828,8 @@ mod w {
 }
 
 mod icons {
+    pub const QUESTION: &str = "\u{E3E8}";
+    pub const CHECK: &str = "\u{E182}";
     // Same Phosphor codepoints as crates/ui/src/icons.rs.
     pub const SEARCH: &str = "\u{E30C}";
     pub const DOWNLOAD: &str = "\u{E20C}";
