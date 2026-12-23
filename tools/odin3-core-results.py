@@ -89,7 +89,8 @@ REQUIRED = {
         "bigpicture::steam_ui::library::gap15::tests::portrait_prefers_owner_then_exact_and_localized_disk_cache",
         "image_cache::tests::localized_art_waits_for_preferred_then_falls_back_using_real_url_keys",
         "bigpicture::quick_access::decky::management::tests::d0411_zip_back_after_disk_publish_retires_the_old_view",
-        "image_cache::tests::localized_art_preserves_cache_only_and_rejects_unscoped_fallbacks"
+        "image_cache::tests::localized_art_preserves_cache_only_and_rejects_unscoped_fallbacks",
+        "bigpicture::quick_access::decky::management::tests::d0411_zip_late_loader_readback_is_not_published_or_replayed",
     ],
     "video": [
         "tests::empty_decode_cannot_loop_or_report_success",

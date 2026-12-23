@@ -347,8 +347,6 @@ enum StageReply {
     UpgradeRecovery {
         disk: staging::DiskRecovery,
         failure: Failure,
-        catalog: Option<Catalog>,
-        armada_tweaks_active: bool,
     },
     Committed {
         operation: staging::Operation,
@@ -1802,6 +1800,9 @@ impl Management {
         self.stage_review = None;
         self.selected = None;
         self.refresh_error = None;
+        self.readback_mismatch = None;
+        self.verified_entry = None;
+        self.stage_receipt = StageReceipt::default();
         self.suppress = true;
         self.catalog = None;
         self.list = None;
@@ -1860,7 +1861,7 @@ impl Management {
                                 sync.err()
                             }
                         } else { None };
-                        let recovery = if let (staging::Operation::Upgrade, Ok(outcome), Some(witness), Some(failure)) =
+                        if let (staging::Operation::Upgrade, Ok(outcome), Some(witness), Some(failure)) =
                             (operation, &result, generation, sync_error)
                         {
                             let receipt = outcome.clone();
@@ -1870,23 +1871,48 @@ impl Management {
                             let disk = tokio::task::spawn_blocking(move ||
                                 restore_backend.restore(&lifecycle, &receipt, witness, owner)
                             ).await.ok().and_then(Result::ok).unwrap_or(staging::DiskRecovery::Unconfirmed);
-                            Some((disk, failure))
-                        } else { None };
-                        let (catalog, armada_tweaks_active) = if !stage_view.load(Ordering::Acquire) || !backend.available() {
-                            (None, false)
+                            // Do not feed a failed candidate's Loader entry back into
+                            // the management page or picker. Refresh is an explicit new read.
+                            StageReply::UpgradeRecovery { disk, failure }
                         } else {
-                            backend.catalog(active_app, &saved_order).await
-                        };
-                        match (recovery, reload_receipt) {
-                            (Some((disk, failure)), _) => StageReply::UpgradeRecovery {
-                                disk, failure, catalog, armada_tweaks_active,
-                            },
-                            (None, Some(receipt)) => StageReply::ReloadWritten {
-                                receipt, catalog, armada_tweaks_active,
-                            },
-                            (None, None) => StageReply::Committed {
-                                operation, result, sync_error, catalog, armada_tweaks_active,
-                            },
+                            let (catalog, armada_tweaks_active) = if stage_view.load(Ordering::Acquire)
+                                && backend.available()
+                                && !(operation == staging::Operation::Upgrade && result.is_err())
+                            {
+                                backend.catalog(active_app, &saved_order).await
+                            } else {
+                                (None, false)
+                            };
+                            if let (Some(receipt), Ok(outcome), Some(witness)) =
+                                (reload_receipt, &result, generation)
+                            {
+                                // The list is an independent read after the accepted write.
+                                // Publish no catalog if versions or on-disk code/generation
+                                // disagree. Even agreement is not backend readiness.
+                                let matches = catalog.as_ref().is_some_and(|current| {
+                                    current.state.confirms_staged_reload(&outcome.plugin_name, &outcome.active.version)
+                                        && current.staging.as_ref()
+                                            .is_some_and(|state| witness.matches_published(state, outcome))
+                                });
+                                let verified = if matches && stage_view.load(Ordering::Acquire) {
+                                    let expected = (*outcome).clone();
+                                    tokio::task::spawn_blocking(move ||
+                                        lifecycle.verify_published_reload(&expected, witness)
+                                    ).await.is_ok_and(|result| result.is_ok())
+                                } else {
+                                    false
+                                };
+                                if verified && stage_view.load(Ordering::Acquire) {
+                                    StageReply::ReloadWritten { receipt, catalog, armada_tweaks_active }
+                                } else {
+                                    // No extra Loader call or rollback on ambiguous readback.
+                                    StageReply::Unknown
+                                }
+                            } else if reload_receipt.is_some() {
+                                StageReply::Unknown
+                            } else {
+                                StageReply::Committed { operation, result, sync_error, catalog, armada_tweaks_active }
+                            }
                         }
                     }
                     _ => StageReply::Unknown,
@@ -1936,9 +1962,9 @@ impl Management {
                 self.notice = Notice::ReloadWrittenHealthUnknown;
                 Some(BACK)
             }
-            StageReply::UpgradeRecovery { disk, failure, catalog, armada_tweaks_active } => {
-                self.catalog = catalog;
-                self.armada_tweaks_active = armada_tweaks_active;
+            StageReply::UpgradeRecovery { disk, failure } => {
+                self.catalog = None;
+                self.armada_tweaks_active = false;
                 self.selected = None;
                 self.list = None;
                 self.refresh_error = Some(failure);
@@ -1989,8 +2015,10 @@ impl Management {
             }
             StageReply::Unknown => {
                 self.catalog = None;
+                self.armada_tweaks_active = false;
                 self.selected = None;
                 self.list = None;
+                self.stage_receipt = StageReceipt::default();
                 self.notice = Notice::Unknown;
                 Some(BACK)
             }
@@ -2030,7 +2058,11 @@ impl Management {
             Ok(Reply::Unknown) => Notice::Unknown,
             Ok(Reply::Queued) => Notice::Queued,
             // A failed manual refresh tells us nothing about a previous write.
-            Err(error) if !writing && matches!(self.notice, Notice::Unknown | Notice::Queued | Notice::ReadbackMismatch) => {
+            Err(error) if !writing && matches!(
+                self.notice,
+                Notice::Unknown | Notice::Queued | Notice::ReadbackMismatch
+                    | Notice::UpgradeRecovery { .. } | Notice::ReloadWrittenHealthUnknown
+            ) => {
                 self.refresh_error = Some(error);
                 self.notice
             }

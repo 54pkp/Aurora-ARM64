@@ -242,6 +242,14 @@ impl DiskGeneration {
         current.is_some_and(|r| r.transition_count == self.transition && r.grant_epoch == self.grant_epoch)
     }
 
+    pub(super) fn matches_published(self, state: &StagingState, expected: &CommitOutcome) -> bool {
+        let current = state.plugins.get(&expected.plugin_name);
+        self.matches(current) && current.is_some_and(|r| {
+            r.dir_name == expected.dir_name && r.active == expected.active
+                && r.backup == expected.backup && !r.pending_grant_invalidation
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn matches_record(self, current: &PluginRecord) -> bool {
         self.matches(Some(current))
@@ -947,6 +955,30 @@ impl PluginLifecycle {
             staged_dir: Some(staged_dir),
             backup_id: None,
         })
+    }
+
+    /// Read back the same transaction's code and generation; no writes or Loader calls.
+    pub(super) fn verify_published_reload(
+        &self, expected: &CommitOutcome, generation: DiskGeneration,
+    ) -> Result<(), StageError> {
+        if !matches!(expected.operation, Operation::Upgrade | Operation::Rollback)
+            || !valid_dir_name(&expected.dir_name)
+        {
+            return Err(StageError::PreconditionChanged);
+        }
+        let _guard = STAGE_LOCK.lock().map_err(|_| StageError::PreconditionChanged)?;
+        let locked = open_locked_staging_dir(&self.staging_root, false, false)?
+            .ok_or(StageError::PreconditionChanged)?;
+        let state = load_state_locked(&locked.dir)?;
+        if !generation.matches_published(&state, expected) {
+            return Err(StageError::PreconditionChanged);
+        }
+        verify_plugins_root(&self.plugins_root)?;
+        let live = inspect_package_dir(&self.plugins_root.join(&expected.dir_name))?;
+        if live != expected.active {
+            return Err(StageError::DigestMismatch);
+        }
+        Ok(())
     }
 
     /// Disk-only rollback. Check the original backup and repeat both generation

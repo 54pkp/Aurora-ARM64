@@ -1,0 +1,11 @@
+# D04.11 原装管理页：真操作采证（专用 QA，用于 #4）
+
+不依赖 test-only egui Harness。只有实际操作员才能通过原装 QAM 确认；脚本不发送按键、读写 Loader、安装/重载插件或启动/重启服务。不要在日常会话、真账号、原装常用插件或 NPU 上运行。本轮交付只跑合成证据，D04.11 仍 FAIL/NO-GO。
+
+1. 先执行 `python3 -B d0411_route_qa.py plan`。只在独占实验设备、隔离普通用户和专用 dummy 插件测试；预先准备同名的旧好版与已有审核的坏 ZIP，并备份目标、副本与见证状态，留好人工复原路径。记录候选二进制 commit 与 SHA-256、审核的规范目录摘要（不是 ZIP 容器 SHA）、加载器版本和代码身份。仅在隔离会话启动已批准的只读观察器，且覆盖全窗：真实 UI 输入/路线、Loader 写计数与版本/状态、目标与邻居的代码摘要/权限/磁盘代次，以及独立后端进程启动和可归属心跳。不新增探针权限，不用真实账号数据。
+2. 用同一普通用户、活动 Wayland 会话的独立操作台启动只读采集，保持 Odin 原装 UI 始终前台，勿切焦点取证。每个阶段运行 `python3 -B d0411_route_qa.py capture d0411-lab1 PHASE --isolated-fixture --delay 15`。脚本在约定时刻读取当前 DSI-1 1920×1080 一帧，写私有新目录 `~/agy-qa-output/d0411-lab1/`，失败不覆盖；在一次确认中无法及时拍到前后状态时，用新的隔离 run，不沿用旧帧。
+3. 按序拍 `baseline` → `review-cancel` → `cancelled` → `review-confirm` → `outcome` → `refreshed`。QAM → Decky → 管理插件 → dummy 详情 → 升级（本地 ZIP）→ 文件选择 → 原生审核（核对名称、当前/目标版本、摘要）。先实际取消，证明磁盘活跃包、权限与 Loader 无写；再次通过管理页选择同一文件，待下一帧以原生焦点移到“升级”，实际确认一次，记录宿主结果。通过新鲜的 UI Refresh 核对读回；验证管理/外层 Picker 没有沿用错包或虚假成功。不要调用直接 RPC，不人工重试写入把失败洗成健康。
+4. 运行 `python3 -B d0411_route_qa.py template d0411-lab1`，根据实际独立证据填入同目录 `observations.json`。五次原生动作的单调纳秒时间必须各落在相邻采集窗口之间；截图或高亮不代替输入/路线证据。脱敏原始 trace 的 SHA-256 对应 UI、Loader、磁盘、后端各通道；勿上传原始截图或私人路径。 `neighbor_*_sha256` 是稳定的邻居状态摘要，不含采集时间。候选代次、恢复代次及 grant epoch 分别记录；`cancel_writes` 不含只在暂存区的预览文件。独立 heartbeat 必须是本次恢复后探测到、同目标代码和同一新鲜 PID/启动身份的递增采样；不能用 Loader 的 Installed/Loaded、总进程 PID 或旧心跳文件顶替。如果实际证据只有磁盘回读或后端未启动，写未证/留空，不能自填健康。
+5. `python3 -B d0411_route_qa.py check d0411-lab1`：缺证/跨会话→exit 2 `UNKNOWN`，矛盾→exit 1 `NO_GO`，齐全→exit 0 `REVIEW_READY`，仍需人工核对原始脱敏证据，脚本从不置 PASS。失败/未知先保留证据，根据已准备的实验室复原计划恢复旧版与隔离会话；工具不会代做恢复。
+
+离线自测：`python -B -m unittest -v test_d0411_route_qa`。在批准的 ARM64 CI 上跑独立 `d0411_zip_late_loader_readback_is_not_published_or_replayed`、`d0411_zip_review_cancel_preserves_disk_and_saved_grants`、`d0411_zip_ack_import_readback_keeps_backend_health_unknown_and_isolated`、`d0411_zip_ack_only_restores_the_witnessed_disk_backup_without_replay` 与 `d0411_zip_back_after_disk_publish_retires_the_old_view`；仍不等于实机。

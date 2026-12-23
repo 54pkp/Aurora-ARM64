@@ -307,6 +307,7 @@ const D0411_SIBLING_DIR: &str = "d0411-sibling";
 enum D0411Reply {
     Import,
     ImportPreviousVersion,
+    ImportThenStaleCatalog,
     ImportDisabledCandidate,
     ImportSettingsDisabledCandidate,
     ImportMissingCandidate,
@@ -550,6 +551,7 @@ impl D0411Fixture {
         let emit_import = matches!(
             self.reply,
             D0411Reply::Import
+                | D0411Reply::ImportThenStaleCatalog
                 | D0411Reply::ImportPreviousVersion
                 | D0411Reply::ImportDisabledCandidate
                 | D0411Reply::ImportSettingsDisabledCandidate
@@ -572,6 +574,15 @@ impl D0411Fixture {
                 assert_eq!(record.backup.as_ref(), Some(backup));
                 assert_eq!(backup.identity, self.previous);
                 assert!(witness.matches_record(record));
+                if self.reply == D0411Reply::Import {
+                    assert_eq!(self.lifecycle().verify_published_reload(receipt, witness), Ok(()));
+                    for stale in [witness.stale_for_test(false), witness.stale_for_test(true)] {
+                        assert_eq!(
+                            self.lifecycle().verify_published_reload(receipt, stale),
+                            Err(staging::StageError::PreconditionChanged),
+                        );
+                    }
+                }
                 assert_eq!(
                     staging::compute_package_digest(&stage.join("backups").join(&backup.backup_id)).unwrap(),
                     self.previous.sha256
@@ -633,9 +644,12 @@ impl D0411Fixture {
         // Model a separate read-only Loader snapshot, not an echo of the disk.
         // Loader may still list the candidate after disk compensation, even
         // though neither its process nor a restored backend was verified.
-        let peer = manage::tests::d0411_inspect_on_loopback(
-            &self.snapshot(D0411_NEXT_VERSION),
-        ).await.ok()?;
+        let reported = if self.reply == D0411Reply::ImportThenStaleCatalog {
+            self.previous.version.as_str()
+        } else {
+            D0411_NEXT_VERSION
+        };
+        let peer = manage::tests::d0411_inspect_on_loopback(&self.snapshot(reported)).await.ok()?;
         Some(Catalog::new(local, peer, Some(state), order))
     }
 }
@@ -777,7 +791,29 @@ async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
     let state = fixture.lifecycle().load_state().unwrap();
     let live_record = &state.plugins[name];
     assert_eq!(staging::compute_package_digest(&live).unwrap(), live_record.active.sha256);
-    let catalog = page.catalog.as_ref().unwrap();
+    if reply == D0411Reply::ImportThenStaleCatalog {
+        // The write receipt was accepted; a later stale independent inventory
+        // must neither be published nor used as authorization to restore/replay.
+        assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
+        assert_eq!(package["version"], D0411_NEXT_VERSION);
+        assert_eq!(page.notice, Notice::Unknown);
+        assert!(!page.stage_receipt.synced);
+        assert!(page.catalog.is_none());
+        assert_d0411_back_discards_picker_snapshot(&mut page, &fixture);
+        return;
+    }
+    let diagnostic;
+    let catalog = if reply == D0411Reply::Import {
+        page.catalog.as_ref().unwrap()
+    } else {
+        assert!(page.catalog.is_none(), "do not publish a failed candidate");
+        assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 0);
+        // The previous mock remains a separate diagnostic; publishing it into
+        // management or the picker would confound disk recovery with live state.
+        diagnostic = fixture.catalog(&[]).await.unwrap();
+        &diagnostic
+    };
     assert_eq!(catalog.staging.as_ref(), Some(&state));
     assert_eq!(
         catalog.local.plugins.iter().find(|plugin| plugin.name == name)
@@ -841,6 +877,26 @@ async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
             assert_eq!(evidence.before.backup_package_sha256, fixture.previous.sha256);
         }
     }
+    if reply != D0411Reply::Import {
+        assert_d0411_back_discards_picker_snapshot(&mut page, &fixture);
+    }
+}
+
+fn assert_d0411_back_discards_picker_snapshot(page: &mut Management, fixture: &D0411Fixture) {
+    let mut picker = Some(super::super::Snapshot {
+        local: Inventory::scan_at(fixture.home.path()),
+        runtime: Ok(()),
+    });
+    assert!(page.back(&mut SectionState::default()));
+    assert!(page.sync_picker(&mut picker, &[]));
+    let picker = picker.unwrap();
+    assert!(picker.runtime.is_err());
+    assert!(picker.local.unavailable && picker.local.plugins.is_empty());
+}
+
+#[tokio::test]
+async fn d0411_zip_late_loader_readback_is_not_published_or_replayed() {
+    d0411_run_upgrade("D0411 Fixture Late Catalog", D0411Reply::ImportThenStaleCatalog).await;
 }
 
 #[tokio::test]
