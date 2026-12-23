@@ -3120,6 +3120,42 @@ mod tests {
     }
 
     #[test]
+    fn w52ah_blur_png_invalid_chunk_frames_are_rejected_before_decode() {
+        // Incomplete structural codec bytes only: not a decodable image,
+        // actual asset, or visual fixture. The framing gate must reject
+        // malformed chunk tables without needing a raster allocation.
+        fn chunk(bytes: &mut Vec<u8>, name: &[u8;4], data: &[u8]) {
+            bytes.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(name);
+            bytes.extend_from_slice(data);
+            bytes.extend_from_slice(&[0;4]); // CRC is the decoder's job.
+        }
+        fn header() -> Vec<u8> {
+            let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+            let mut ihdr = Vec::new();
+            ihdr.extend_from_slice(&192u32.to_be_bytes());
+            ihdr.extend_from_slice(&62u32.to_be_bytes());
+            ihdr.extend_from_slice(&[8,2,0,0,0]);
+            chunk(&mut bytes,b"IHDR",&ihdr);
+            bytes
+        }
+        let mut wrong_first = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunk(&mut wrong_first,b"IDAT",&[0]);
+        chunk(&mut wrong_first,b"IEND",&[]);
+        assert!(detail_blur_static_png(&wrong_first).is_none());
+
+        let mut overrun = header();
+        overrun.extend_from_slice(&u32::MAX.to_be_bytes());
+        overrun.extend_from_slice(b"IDAT");
+        assert!(detail_blur_static_png(&overrun).is_none());
+
+        let mut nonempty_end = header();
+        chunk(&mut nonempty_end,b"IEND",&[1]);
+        assert!(detail_blur_static_png(&nonempty_end).is_none());
+        assert!(detail_blur_static_png(&header()).is_none());
+    }
+
+    #[test]
     fn w52ag_blur_slot_never_reads_another_app_or_the_clear_hero() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
