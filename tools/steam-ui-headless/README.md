@@ -76,10 +76,17 @@ to a sharp Hero or reference PNG; the staged fixture without that slot retains
 its glass material. Same-view playtime, compatibility, friends and activity
 data remain absent.
 
-The first-focus Home snapshot reserves its unstaged Hushwood column; artwork
-from another game is never inserted into it. A verified, explicitly manifested
-920x430 focused header can use its own same-AppID 2x slot; when absent the
-ordinary header is still used. This is separate from the ordinary Home Hero.
+Home dsh44 zh-CN first-focus order is 70300, 553420, 3405340, 4842880,
+210970, 460950, 736260 (focus/Hero 70300). That exact legacy six-ID binding
+(without 4842880) resolves to the same seven captured positions without
+editing the shared fixture or reference. Only a declared, verified AppID
+4842880 300x450 capsule paints the fourth position. Unstaged art leaves
+it blank and does not shift the following cards; declared but invalid art
+fails closed. Other six-game bindings keep their own packed order.
+Fixture startup records missing 4842880 capsule, selected 920x430 header_2x,
+and the bound Detail hero_blur separately. The ordinary same-AppID header can
+still display when 2x is absent; it is not a replacement for the Home Hero
+or a claim that the captured asset exists.
 The bound Installed/Recent Library frame draws the category rail and observed
 date-strip faces, but omits unstaged counts and date text.
 The loader bounds decode size, rejects off-root paths and unknown textures, and

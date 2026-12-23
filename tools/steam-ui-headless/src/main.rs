@@ -50,7 +50,11 @@ fn parse_assets(args: &[OsString], scene: Option<Scene>) -> Result<Assets, Box<d
     match args {
         [] => Ok(Assets::Synthetic),
         [flag, path] if flag == "--fixture-dir" => {
-            Ok(Assets::Directory(FixtureSet::read(Path::new(path))?))
+            let fixture = FixtureSet::read(Path::new(path))?;
+            for source in fixture.missing_sources() {
+                eprintln!("fixture source missing (not a parity pass): {source}");
+            }
+            Ok(Assets::Directory(fixture))
         }
         [flag, path]
             if flag == "--texture" && scene.is_none_or(|s| s == Scene::HomeRecentsTextured) =>

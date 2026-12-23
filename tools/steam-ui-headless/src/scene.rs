@@ -3,7 +3,7 @@
 use crate::{
     CaptureCanvas,
     capture_footer::{self, Legend},
-    fixture::{BoundDetail, FixtureFonts, FixturePresentation},
+    fixture::{BoundDetail, CAPTURED_HOME_COUNT, FixtureFonts, FixturePresentation},
     steam_skin::{SpMetrics, SpPalette, SpTypography},
 };
 use egui::{
@@ -102,7 +102,9 @@ impl Scene {
         textures: &[crate::FixtureTexture],
         presentation: FixturePresentation,
     ) {
-        let FixturePresentation { home_focus, detail } = presentation;
+        let FixturePresentation {
+            home_focus, home_captured_slots, detail, detail_has_blur,
+        } = presentation;
         let scale = canvas.chrome_scale;
         let bottom_height = canvas
             .footer_css
@@ -137,7 +139,7 @@ impl Scene {
                 | Self::HomeMainMenu
         ) {
             if let (Self::HomeRecentsTextured, Some(focused)) = (self, home_focus) {
-                paint_bound_home(p, screen, canvas, textures, focused);
+                paint_bound_home(p, screen, canvas, textures, focused, home_captured_slots.as_ref());
             } else {
                 let textured = matches!(self, Self::HomeRecentsTextured | Self::HomeMainMenu);
                 if textured {
@@ -155,7 +157,9 @@ impl Scene {
                 real_body::paint_library(p, page_body, top, scale, textures);
             }
             Self::DetailChrome => match detail {
-                Some(state) => paint_bound_detail(p, screen, canvas, scale, language, textures, state),
+                Some(state) => paint_bound_detail(
+                    p, screen, canvas, scale, language, textures, state, detail_has_blur,
+                ),
                 None => real_body::paint_detail(p, page_body, top, scale, textures),
             },
             Self::HomeMainMenu => real_body::paint_main_menu(p, page_body, scale, textures.len() > 1),
@@ -569,6 +573,7 @@ fn paint_bound_home(
     canvas: CaptureCanvas,
     textures: &[crate::FixtureTexture],
     focused: usize,
+    captured_slots: Option<&[Option<usize>; CAPTURED_HOME_COUNT]>,
 ) {
     use crate::fixture::{COVER_COUNT, HOME_FOCUS_HEADER_INDEX, HOME_HERO_INDEX};
 
@@ -583,18 +588,13 @@ fn paint_bound_home(
         false,
     );
 
-    // These are the six manifested positions of the first-focus snapshot.
-    // Hushwood occupies the DOM column at 824.5 CSS px but is not present in
-    // the sanitized fixture inventory or its binding. Keep the real gap so
-    // the three verified covers after it remain at their own capture bounds.
-    const FIRST_FOCUS_X: [f32; COVER_COUNT] = [26.5, 511.5, 668.0, 981.0, 1137.0, 1293.5];
+    // Captured positions are valid only for the matching AppID order and focus.
+    // An unstaged slot never paints pixels and never shifts a neighboring card.
+    const CAPTURED_X: [f32; CAPTURED_HOME_COUNT] =
+        [26.5, 511.5, 668.0, 824.5, 981.0, 1137.0, 1293.5];
     let mut packed_x = 26.5;
-    for (index, texture) in textures.iter().take(COVER_COUNT).enumerate() {
-        let x = if focused == 0 {
-            FIRST_FOCUS_X[index]
-        } else {
-            packed_x
-        };
+    let paint_card = |index: usize, x: f32| {
+        let texture = &textures[index];
         let selected = index == focused;
         let (rect, slot) = if selected {
             (
@@ -627,7 +627,18 @@ fn paint_bound_home(
                 StrokeKind::Outside,
             );
         }
-        packed_x += if selected { 485.0 } else { 156.5 };
+    };
+    if let Some(slots) = captured_slots {
+        for (x, index) in CAPTURED_X.into_iter().zip(slots.iter().copied()) {
+            if let Some(index) = index {
+                paint_card(index, x);
+            }
+        }
+    } else {
+        for index in 0..COVER_COUNT {
+            paint_card(index, packed_x);
+            packed_x += if index == focused { 485.0 } else { 156.5 };
+        }
     }
 }
 
@@ -806,6 +817,7 @@ fn paint_bound_detail(
     language: Lang,
     textures: &[crate::FixtureTexture],
     state: BoundDetail,
+    detail_has_blur: bool,
 ) {
     use crate::fixture::{DETAIL_HERO_BLUR_INDEX, HERO_INDEX, LOGO_INDEX};
     let hero = snapshot_rect(screen, canvas, [0.0, 0.0, 1353.5, 350.5]);
@@ -825,7 +837,7 @@ fn paint_bound_detail(
     if body.is_positive() {
         p.rect_filled(body, 0, Color32::from_rgba_unmultiplied(14, 20, 27, 64));
     }
-    if textures.get(DETAIL_HERO_BLUR_INDEX).is_some() {
+    if detail_has_blur && textures.get(DETAIL_HERO_BLUR_INDEX).is_some() {
         // Same source beneath the sharp Hero and on the double-size lower
         // layer centered on the seam, at the captured dsh44 CSS opacity.
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));

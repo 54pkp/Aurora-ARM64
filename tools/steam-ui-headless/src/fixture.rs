@@ -15,6 +15,18 @@ use std::{
 use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
 
 pub(crate) const COVER_COUNT: usize = 6;
+pub(crate) const CAPTURED_HOME_COUNT: usize = COVER_COUNT + 1;
+const HUSHWOOD_APPID: u32 = 4_842_880;
+const CAPTURED_HOME_APPIDS: [u32; CAPTURED_HOME_COUNT] =
+    [70300, 553420, 3405340, HUSHWOOD_APPID, 210970, 460950, 736260];
+const LEGACY_CAPTURED_HOME_APPIDS: [u32; COVER_COUNT] =
+    [70300, 553420, 3405340, 210970, 460950, 736260];
+
+pub(crate) fn captured_home_slots(
+    hushwood_texture: Option<usize>,
+) -> [Option<usize>; CAPTURED_HOME_COUNT] {
+    [Some(0), Some(1), Some(2), hushwood_texture, Some(3), Some(4), Some(5)]
+}
 pub(crate) const AVATAR_INDEX: usize = COVER_COUNT;
 pub(crate) const HERO_INDEX: usize = COVER_COUNT + 1;
 pub(crate) const LOGO_INDEX: usize = COVER_COUNT + 2;
@@ -191,7 +203,14 @@ struct HomeBinding {
     locale: String,
     focused_appid: u32,
     hero_appid: u32,
-    carousel_appids: [u32; COVER_COUNT],
+    carousel_appids: Vec<u32>,
+}
+
+impl HomeBinding {
+    fn uses_captured_positions(&self) -> bool {
+        self.focused_appid == CAPTURED_HOME_APPIDS[0]
+            && self.carousel_appids.as_slice() == CAPTURED_HOME_APPIDS.as_slice()
+    }
 }
 
 #[derive(Deserialize)]
@@ -227,19 +246,31 @@ impl DetailBinding {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FixturePresentation {
     pub(crate) home_focus: Option<usize>,
+    pub(crate) home_captured_slots: Option<[Option<usize>; CAPTURED_HOME_COUNT]>,
     pub(crate) detail: Option<BoundDetail>,
+    pub(crate) detail_has_blur: bool,
 }
 
 impl BindingFile {
     fn read(bytes: &[u8]) -> Result<(SceneBindings, usize), Box<dyn Error>> {
         let binding: Self = serde_json::from_slice(bytes)?;
-        let scenes = binding.scenes;
+        let mut scenes = binding.scenes;
         if binding.schema_version != 1
             || scenes.home.locale != "zh-CN"
             || scenes.grid.locale != scenes.home.locale
             || scenes.detail.locale != scenes.home.locale
         {
             return Err("unsupported or mixed golden scene locale/schema".into());
+        }
+        // The original dsh44 binding listed only the staged six covers.
+        // Recover its omitted captured slot only for that exact state/order.
+        if scenes.home.focused_appid == CAPTURED_HOME_APPIDS[0]
+            && scenes.home.carousel_appids.as_slice() == LEGACY_CAPTURED_HOME_APPIDS.as_slice()
+        {
+            scenes.home.carousel_appids = CAPTURED_HOME_APPIDS.to_vec();
+        }
+        if scenes.home.carousel_appids.len() != COVER_COUNT && !scenes.home.uses_captured_positions() {
+            return Err("golden Home carousel does not match a supported capture order".into());
         }
         let distinct = |ids: &[u32]| {
             !ids.contains(&0) && ids.iter().collect::<BTreeSet<_>>().len() == ids.len()
@@ -267,14 +298,37 @@ struct Game {
     assets: BTreeMap<String, String>,
 }
 
+fn home_has_header_2x(game: &Game) -> bool {
+    game.assets.contains_key("header_2x") || game.assets.contains_key("header_2x_zh")
+}
+
+fn captured_hushwood(
+    game: Option<&Game>,
+    load: impl FnOnce(&Game, &str) -> Result<FixtureTexture, Box<dyn Error>>,
+) -> Result<Option<FixtureTexture>, Box<dyn Error>> {
+    let Some(game) = game else {
+        return Ok(None);
+    };
+    if game.appid != HUSHWOOD_APPID {
+        return Err("captured Hushwood cover belongs to another game".into());
+    }
+    if !game.assets.contains_key("capsule_zh") && !game.assets.contains_key("capsule") {
+        return Ok(None);
+    }
+    let art = load(game, "capsule")?;
+    if art.size() != [300, 450] {
+        return Err("captured Hushwood cover requires the 300x450 portrait slot".into());
+    }
+    Ok(Some(art))
+}
+
 fn bound_home_header(
     game: &Game,
     load: impl FnOnce(&Game, &str) -> Result<FixtureTexture, Box<dyn Error>>,
 ) -> Result<FixtureTexture, Box<dyn Error>> {
     // The same focused AppID's expanded card uses a 920x430 header in the
     // capture. This is not the normal 1920x620 Home backdrop (Hero).
-    let exact_2x = game.assets.contains_key("header_2x")
-        || game.assets.contains_key("header_2x_zh");
+    let exact_2x = home_has_header_2x(game);
     let art = load(game, if exact_2x { "header_2x" } else { "header" })?;
     if exact_2x && art.size() != [920, 430] {
         return Err("bound Home header_2x has unexpected dimensions".into());
@@ -313,9 +367,15 @@ pub struct FixtureSet {
     pub(crate) art: Vec<FixtureTexture>,
     pub(crate) fonts: FixtureFonts,
     pub(crate) presentation: FixturePresentation,
+    missing_sources: Vec<String>,
 }
 
 impl FixtureSet {
+    /// Missing captured assets are diagnostics, never replacement textures.
+    pub fn missing_sources(&self) -> &[String] {
+        &self.missing_sources
+    }
+
     /// Read selected resources from the sanitized local QA manifest. Source locations,
     /// game titles, account metadata and anything not selected below are never used.
     pub fn read(root: &Path) -> Result<Self, Box<dyn Error>> {
@@ -401,6 +461,9 @@ impl FixtureSet {
                 .home
                 .carousel_appids
                 .iter()
+                // Keep the existing six texture indices stable. The seventh
+                // captured cover is loaded separately only when verified.
+                .filter(|&&id| !(scenes.home.uses_captured_positions() && id == HUSHWOOD_APPID))
                 .map(|&id| game(id))
                 .collect::<Result<Vec<_>, _>>()?,
             None => manifest
@@ -430,15 +493,46 @@ impl FixtureSet {
         };
         art.push(game_art(detail, "hero")?);
         art.push(game_art(detail, "logo")?);
+        let mut presentation = FixturePresentation::default();
+        let mut missing_sources = Vec::new();
         if let Some((scenes, focused)) = &bindings {
+            presentation.home_focus = Some(*focused);
+            presentation.detail = Some(scenes.detail.presentation());
             art.push(game_art(game(scenes.home.hero_appid)?, "hero")?);
             for &id in &scenes.grid.grid_appids {
                 art.push(game_art(game(id)?, "capsule")?);
             }
-            art.push(bound_home_header(home[*focused], game_art)?);
+            let focused_game = home[*focused];
+            art.push(bound_home_header(focused_game, game_art)?);
+            if !home_has_header_2x(focused_game) {
+                missing_sources.push(format!(
+                    "home.topbar.default AppID {}: header_2x (920x430); same-AppID standard header used",
+                    focused_game.appid
+                ));
+            }
             if let Some(path) = detail_blur_path(detail)? {
                 let bytes = get(path, "game_art", MAX_FILE)?;
                 art.push(FixtureTexture::from_art(&bytes, path)?);
+                presentation.detail_has_blur = true;
+            } else if presentation.detail == Some(BoundDetail::InstalledActivity) {
+                missing_sources.push(format!(
+                    "library.detail.default AppID {}: hero_blur; no substitute image",
+                    detail.appid
+                ));
+            }
+            if scenes.home.uses_captured_positions() {
+                let hushwood_game = games_by_id.get(&HUSHWOOD_APPID).copied();
+                let index = captured_hushwood(hushwood_game, game_art)?.map(|texture| {
+                    let index = art.len();
+                    art.push(texture);
+                    index
+                });
+                if index.is_none() {
+                    missing_sources.push(
+                        "home.topbar.default AppID 4842880: capsule (300x450); captured slot 4 blank".into()
+                    );
+                }
+                presentation.home_captured_slots = Some(captured_home_slots(index));
             }
         }
 
@@ -478,12 +572,8 @@ impl FixtureSet {
         Ok(Self {
             art,
             fonts,
-            presentation: bindings.map_or_else(FixturePresentation::default, |(scenes, focused)| {
-                FixturePresentation {
-                    home_focus: Some(focused),
-                    detail: Some(scenes.detail.presentation()),
-                }
-            }),
+            presentation,
+            missing_sources,
         })
 
     }
@@ -592,6 +682,54 @@ mod tests {
             [33, 11, 22, 44, 55, 66, 77, 88, 99, 111, 222, 333]
         );
         assert_eq!(scenes.detail.appid, 33);
+    }
+
+    #[test]
+    fn captured_home_order_restores_only_the_known_omission() {
+        let mut value = example_binding();
+        let home = &mut value["scenes"]["home.topbar.default"];
+        home["focused_appid"] = 70300.into();
+        home["hero_appid"] = 70300.into();
+        home["carousel_appids"] = serde_json::json!(LEGACY_CAPTURED_HOME_APPIDS);
+        let parse = |value: &serde_json::Value| BindingFile::read(&serde_json::to_vec(value).unwrap());
+        let (scenes, focus) = parse(&value).unwrap();
+        assert!(scenes.home.uses_captured_positions());
+        assert_eq!(scenes.home.carousel_appids.as_slice(), CAPTURED_HOME_APPIDS.as_slice());
+        assert_eq!(focus, 0);
+        assert_eq!(captured_home_slots(None), [Some(0), Some(1), Some(2), None, Some(3), Some(4), Some(5)]);
+        assert_eq!(captured_home_slots(Some(24))[3], Some(24));
+
+        let home = &mut value["scenes"]["home.topbar.default"];
+        home["carousel_appids"] = serde_json::json!(CAPTURED_HOME_APPIDS);
+        assert!(parse(&value).unwrap().0.home.uses_captured_positions());
+        value["scenes"]["home.topbar.default"]["carousel_appids"] =
+            serde_json::json!([70300, 553420, HUSHWOOD_APPID, 3405340, 210970, 460950, 736260]);
+        assert!(parse(&value).is_err());
+
+        let mut generic = example_binding();
+        let home = &mut generic["scenes"]["home.topbar.default"];
+        home["focused_appid"] = 11.into();
+        home["hero_appid"] = 11.into();
+        assert!(!parse(&generic).unwrap().0.home.uses_captured_positions());
+    }
+
+    #[test]
+    fn captured_hushwood_does_not_substitute_or_suppress_invalid_art() {
+        let mut game = Game { appid: HUSHWOOD_APPID, assets: BTreeMap::new() };
+        let no_load = |_: &Game, _: &str| -> Result<FixtureTexture, Box<dyn Error>> {
+            panic!("must not resolve absent/wrong-game art")
+        };
+        assert!(captured_hushwood(None, no_load).unwrap().is_none());
+        assert!(captured_hushwood(Some(&game), no_load).unwrap().is_none());
+        game.assets.insert("capsule".into(), "assets/librarycache/4842880/capsule.jpg".into());
+        assert!(captured_hushwood(Some(&game), |_, _| Ok(FixtureTexture::synthetic())).is_err());
+        let bytes = make_png(300, 450, png::ColorType::Rgb, &[14, 20, 27].repeat(300 * 450));
+        assert!(captured_hushwood(Some(&game), |g, slot| {
+            assert_eq!((g.appid, slot), (HUSHWOOD_APPID, "capsule"));
+            FixtureTexture::from_png(&bytes)
+        }).unwrap().is_some());
+        game.appid = 210970;
+        assert!(captured_hushwood(Some(&game), no_load).is_err());
     }
 
     #[test]

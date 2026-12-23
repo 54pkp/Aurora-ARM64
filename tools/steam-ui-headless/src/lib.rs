@@ -861,7 +861,7 @@ mod tests {
         let dim = [144, 90, 54, 255];
         let library = gate
             .capture_inner(Scene::LibraryChrome, None, &textures, fixture::FixturePresentation {
-                home_focus: Some(0), detail: None,
+                home_focus: Some(0), ..Default::default()
             })
             .unwrap();
         assert_eq!(pixel(&library.rgba, 100, 250), art);
@@ -872,7 +872,9 @@ mod tests {
         assert_ne!(pixel(&library.rgba, 6, 100), pixel(&library.rgba, 6, 920));
         let home = gate
             .capture_inner(Scene::HomeRecentsTextured, None, &textures, fixture::FixturePresentation {
-                home_focus: Some(0), detail: None,
+                home_focus: Some(0),
+                home_captured_slots: Some(fixture::captured_home_slots(None)),
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(pixel(&home.rgba, 100, 650), art);
@@ -882,6 +884,22 @@ mod tests {
             dim,
             "unstaged slot stays empty"
         );
+
+        let mut with_hushwood = textures;
+        let extra = with_hushwood.len();
+        with_hushwood.push(FixtureTexture(TexturePixels {
+            size: [1, 1],
+            pixels: vec![Color32::from_rgb(30, 200, 80)],
+        }));
+        let filled = gate.capture_inner(
+            Scene::HomeRecentsTextured, None, &with_hushwood, fixture::FixturePresentation {
+                home_focus: Some(0),
+                home_captured_slots: Some(fixture::captured_home_slots(Some(extra))),
+                ..Default::default()
+            },
+        ).unwrap();
+        assert_eq!(pixel(&filled.rgba, 1240, 650), [27, 180, 72, 255]);
+        assert_eq!(pixel(&filled.rgba, 1500, 650), pixel(&home.rgba, 1500, 650));
     }
 
     #[test]
@@ -897,7 +915,7 @@ mod tests {
             .collect();
         let frame = gate
             .capture_inner(Scene::DetailChrome, None, &textures, fixture::FixturePresentation {
-                detail: Some(fixture::BoundDetail::ArtworkOnly), home_focus: None,
+                detail: Some(fixture::BoundDetail::ArtworkOnly), ..Default::default()
             })
             .unwrap();
         assert_eq!(pixel(&frame.rgba, 890, 400), [160, 100, 60, 255]);
@@ -921,19 +939,21 @@ mod tests {
         let mut art = (0..fixture::DETAIL_HERO_BLUR_INDEX)
             .map(|_| texture(Color32::from_rgb(160, 100, 60)))
             .collect::<Vec<_>>();
-        let capture = |art: &[FixtureTexture], state| {
+        let capture = |art: &[FixtureTexture], state, detail_has_blur| {
             // Bound Detail state remains independent of the selected Home row.
             gate.capture_inner(Scene::DetailChrome, None, art, fixture::FixturePresentation {
-                detail: Some(state), home_focus: None,
+                detail: Some(state), detail_has_blur, ..Default::default()
             }).unwrap()
         };
-        let artwork_only = capture(&art, fixture::BoundDetail::ArtworkOnly);
-        let installed = capture(&art, fixture::BoundDetail::InstalledActivity);
+        let artwork_only = capture(&art, fixture::BoundDetail::ArtworkOnly, false);
+        let installed = capture(&art, fixture::BoundDetail::InstalledActivity, false);
         assert_ne!(pixel(&artwork_only.rgba, 70, 550), pixel(&installed.rgba, 70, 550));
         assert_eq!(pixel(&installed.rgba, 70, 550), crate::steam_skin::SpPalette::PLAY_GREEN.to_array());
 
         art.push(texture(Color32::from_rgb(250, 30, 90)));
-        let with_blur = capture(&art, fixture::BoundDetail::InstalledActivity);
+        let with_unrelated_art = capture(&art, fixture::BoundDetail::InstalledActivity, false);
+        assert_eq!(pixel(&installed.rgba, 890, 600), pixel(&with_unrelated_art.rgba, 890, 600));
+        let with_blur = capture(&art, fixture::BoundDetail::InstalledActivity, true);
         assert_eq!(pixel(&installed.rgba, 890, 400), pixel(&with_blur.rgba, 890, 400));
         assert_ne!(pixel(&installed.rgba, 890, 600), pixel(&with_blur.rgba, 890, 600));
         assert_eq!(pixel(&installed.rgba, 70, 550), pixel(&with_blur.rgba, 70, 550));
