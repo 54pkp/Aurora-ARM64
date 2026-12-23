@@ -160,6 +160,8 @@ pub(crate) struct HomeCarouselCard {
     pub title: String,
     /// Rendered strictly underneath ONLY when focused (`.CarouselGameLabelWrapper`); NEVER overlaid on art!
     pub status_label: String,
+    /// Positive Steam rolling-window minutes, present only for the active account.
+    pub recent_minutes: Option<u64>,
     pub installed: bool,
     pub running: bool,
     pub soundtrack: bool,
@@ -1953,6 +1955,18 @@ fn paint_focused_carousel_label(
             SpPalette::PLAY_GREEN.gamma_multiply(alpha),
             meta_w,
         );
+    } else if (featured.is_some() || portrait.is_some())
+        && card.installed && !card.running && !card.soundtrack
+        && let Some(minutes) = card.recent_minutes.filter(|&minutes| minutes > 0)
+    {
+        // The focused, uncovered reference shows a rolling-duration readout,
+        // not a relative date. Keep 60 minutes in the localized minute form.
+        let time = if minutes <= 60 { t!("{n} min", n = minutes) } else { ui::playtime(minutes) };
+        paint::line(
+            &clipped, pos2(meta_x, meta_y), Align2::LEFT_TOP,
+            &t!("{time} past 2 weeks", time = time), w::font_bold(12.0 * s),
+            SpPalette::LABEL_SUBTEXT.gamma_multiply(alpha), meta_w,
+        );
     } else if !card.status_label.is_empty() {
         let meta_col = if card.running {
             SpPalette::PLAY_GREEN
@@ -2782,6 +2796,7 @@ mod tests {
                     focus_id: Id::unique(("bp-home-main", 1091500_u32)),
                     title: "Cyberpunk 2077".into(),
                     status_label: "Played today".into(),
+                    recent_minutes: None,
                     installed: true,
                     running: true,
                     soundtrack: false,
@@ -2793,6 +2808,7 @@ mod tests {
                     focus_id: Id::unique(("bp-recent", 1145360_u32)),
                     title: "Hades".into(),
                     status_label: "2 days ago".into(),
+                    recent_minutes: None,
                     installed: true,
                     running: false,
                     soundtrack: false,
@@ -2804,6 +2820,7 @@ mod tests {
                     focus_id: Id::unique(("bp-recent", 367520_u32)),
                     title: "Hollow Knight OST".into(),
                     status_label: "Soundtrack ready".into(),
+                    recent_minutes: None,
                     installed: true,
                     running: false,
                     soundtrack: true,
@@ -4624,7 +4641,7 @@ mod tests {
         ] {
             let card = HomeCarouselCard {
                 app_id: 1, focus_id: Id::unique("w16-fixture-app"), title: "Fixture game".into(),
-                status_label: "Actual status".into(), installed, running, soundtrack,
+                status_label: "Actual status".into(), recent_minutes: None, installed, running, soundtrack,
                 options_available: true, friends_playing: 0,
             };
             let mut out = ctx.run_ui(
@@ -4644,6 +4661,55 @@ mod tests {
             assert!(lead.pos.y > title.pos.y && status.pos.y > title.pos.y);
             assert!(lead.pos.x < status.pos.x);
             assert_eq!(clip.intersect(band), *clip);
+        }
+    }
+
+    #[test]
+    fn steam_home_focused_caption_uses_recent_duration_without_replacing_other_statuses() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let band = Rect::from_min_max(pos2(46.0, 828.0), pos2(1874.0, 906.0));
+        let wide = Rect::from_min_max(pos2(46.0, 504.0), pos2(740.0, 828.0));
+        let portrait = Rect::from_min_max(pos2(758.0, 504.0), pos2(974.0, 828.0));
+        let duration = t!("{time} past 2 weeks", time = t!("{n} min", n = 60));
+        for (rect, style, installed, running, soundtrack, friends, minutes, expects_duration) in [
+            (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, false, 0, Some(60), true),
+            (portrait, HomeCaptionStyle::OdinPortrait(portrait), true, false, false, 0, Some(60), true),
+            (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, false, 0, None, false),
+            (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, false, 0, Some(0), false),
+            (wide, HomeCaptionStyle::OdinFeatured(wide), true, true, false, 0, Some(60), false),
+            (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, true, 0, Some(60), false),
+            (wide, HomeCaptionStyle::OdinFeatured(wide), false, false, false, 0, Some(60), false),
+            (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, false, 2, Some(60), false),
+            (wide, HomeCaptionStyle::Legacy, true, false, false, 0, Some(60), false),
+        ] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut model = sample_home_model(HomeTab::WhatsNew);
+            let card = &mut model.carousel[0];
+            card.installed = installed;
+            card.running = running;
+            card.soundtrack = soundtrack;
+            card.friends_playing = friends;
+            card.recent_minutes = minutes;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| paint_focused_carousel_label(ui.painter(), band, rect, card, 1.0, 1.5, style),
+            );
+            out.textures_delta.clear();
+            let expected = if expects_duration {
+                duration.clone()
+            } else if friends > 0 {
+                carousel_social_caption(running, &card.status_label, &t!("Friends playing right now: {n}", n = friends))
+            } else {
+                card.status_label.clone()
+            };
+            assert!(out.shapes.iter().any(|item| matches!(&item.shape,
+                Shape::Text(text) if text.galley.job.text == expected
+                    && item.clip_rect.top() >= band.top() && item.clip_rect.bottom() <= band.bottom())));
+            if !expects_duration {
+                assert!(!out.shapes.iter().any(|item| matches!(&item.shape,
+                    Shape::Text(text) if text.galley.job.text == duration)));
+            }
         }
     }
 

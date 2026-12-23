@@ -1151,7 +1151,7 @@ fn steam_source_fingerprint(app: &SteamApp, folders: &FolderCheck) -> u64 {
     let history = state.player_games.get(&state.steam_id).and_then(|r| r.as_ref().ok());
     history.map(Vec::len).hash(&mut h);
     if let Some(history) = history {
-        for g in history { (g.app_id, &g.name, g.playtime_minutes, g.last_played).hash(&mut h); }
+        for g in history { (g.app_id, &g.name, g.playtime_minutes, g.playtime_2weeks, g.last_played).hash(&mut h); }
     }
     for (id, rel) in &state.friends {
         if *rel != model::Relationship::Friend { continue; }
@@ -1190,6 +1190,47 @@ fn home_model_fingerprint(
     app.state.store_recs.as_ref().map(|r| (&r.queues, &r.friends)).hash(&mut h);
     hash_home_news(news, &mut h);
     h.finish()
+}
+
+/// Steam's rolling two-week value is account-scoped; local totals and
+/// last-played timestamps cannot reconstruct that window.
+fn home_recent_activity(state: &client::State) -> std::collections::HashMap<AppId, u64> {
+    crate::offline_ui::session_owner(state)
+        .and_then(|owner| state.player_games.get(&owner))
+        .and_then(|games| games.as_ref().ok())
+        .into_iter()
+        .flatten()
+        .filter(|g| g.app_id != 0 && g.playtime_2weeks > 0)
+        .map(|g| (g.app_id, g.playtime_2weeks))
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn steam_home_recent_activity_uses_only_the_active_owner_and_rolling_window() {
+    let game = |app_id, playtime_2weeks| model::PlayerGame {
+        app_id, name: String::new(), playtime_minutes: 600, playtime_2weeks,
+        last_played: Some(1), icon: None,
+    };
+    let mut state = client::State::default();
+    state.phase = client::state::Phase::LoggedIn;
+    state.steam_id = 41;
+    state.account = "first".into();
+    state.player_games.insert(41, Ok(vec![game(7, 60), game(8, 0), game(0, 99)]));
+    state.player_games.insert(42, Ok(vec![game(7, 25)]));
+    assert_eq!(home_recent_activity(&state).get(&7), Some(&60));
+    assert_eq!(home_recent_activity(&state).len(), 1);
+    state.steam_id = 42;
+    state.account = "second".into();
+    assert_eq!(home_recent_activity(&state).get(&7), Some(&25));
+    state.player_games.remove(&42);
+    assert!(home_recent_activity(&state).is_empty());
+    state.steam_id = 41;
+    state.account = "demo".into();
+    assert!(home_recent_activity(&state).is_empty());
+    state.account = "first".into();
+    state.phase = client::State::default().phase;
+    assert!(home_recent_activity(&state).is_empty());
 }
 
 fn build_home_model(
@@ -1259,6 +1300,7 @@ fn build_home_model(
         raw_carousel.push((*id, name.clone(), *last_played, false));
     }
 
+    let recent_activity = home_recent_activity(&f.app.state);
     let carousel: Vec<HomeCarouselCard> = raw_carousel
         .into_iter()
         .enumerate()
@@ -1285,6 +1327,7 @@ fn build_home_model(
                 focus_id,
                 title,
                 status_label,
+                recent_minutes: recent_activity.get(&app_id).copied(),
                 installed: is_inst,
                 running,
                 soundtrack: is_soundtrack_app(&f.app.state, &f.app.local, app_id),
