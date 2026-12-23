@@ -22,13 +22,31 @@ function noLoaderArgs(args){
     !!args && typeof args==="object" && Object.keys(args).length===0;
 }
 
+// Only the audited native Armada document enables this guard. Its stock
+// Cancel treats an unavailable live readback as a change to both modes.
+const PANEL_ATTRS=["frame_len_60","frame_len_120"];
+const panelInteger = value => Number.isSafeInteger(value) && value >= 0 && value <= 0xFFFFFFFF;
+function armadaLivePanel(result){
+  if(!result || !Object.hasOwn(result,"supported") || result.supported!==true ||
+    !Object.hasOwn(result,"live") || !result.live || typeof result.live!=="object" || Array.isArray(result.live))return null;
+  const {live}=result;
+  if(!PANEL_ATTRS.every(attr=>Object.hasOwn(live,attr) && panelInteger(live[attr])))return null;
+  return new Map(PANEL_ATTRS.map(attr=>[attr,live[attr]]));
+}
+
 export function requests(send,clock=globalThis){
   const pending=new Map();
   const prior=streams.get(send);
   prior?.dispose();
   const stream={seq:prior?.seq??0,dispose};
   streams.set(send,stream);
-  let live=true, requireArmadaPanelBit=false, deviceConfigObserver=null, observedDeviceCalls=0;
+  let live=true, guardArmadaPanel=false, deviceConfigObserver=null, observedDeviceCalls=0;
+  let panelReadCount=0, latestPanelRead=null, panelReadback=null;
+  function finishPanelRead(id,entry,result){
+    if(!entry.panelRead)return;
+    panelReadCount--;
+    if(id===latestPanelRead && entry.canArmPanelRead)panelReadback=armadaLivePanel(result);
+  }
   function observeDevice(id,kind,result){
     try{
       if(kind==="result"){
@@ -43,19 +61,41 @@ export function requests(send,clock=globalThis){
     }catch{/* Optional diagnostics must not change the request outcome. */}
   }
   function request(method,args,type="call"){
+    const panelRead=guardArmadaPanel && type==="call" && method==="get_panel_calibration";
+    if(panelRead){
+      // Even a read that fails to post must invalidate previous evidence.
+      latestPanelRead=null;
+      panelReadback=null;
+    }
     if(!live || pending.size>=LIMIT || stream.seq>=Number.MAX_SAFE_INTEGER ||
       typeof method!=="string" || !/^[a-zA-Z][a-zA-Z0-9_]{0,95}$/.test(method) ||
       (type!=="call" && type!=="service")){
       return Promise.reject(new Error("Decky method unavailable"));
     }
+    if(guardArmadaPanel && type==="call" && method==="set_panel"){
+      const [attr,value]=Array.isArray(args) && args.length===2 ? args : [];
+      if(!panelReadback?.has(attr) || !panelInteger(value) || panelReadback.get(attr)===value){
+        return Promise.reject(new Error("Panel restore blocked: no usable live readback for this change."));
+      }
+      // Never replay a sent restore after a failed/uncertain settlement. This
+      // precondition only rejects; the host still owns permission and dispatch.
+      panelReadback.delete(attr);
+    }
     const id=++stream.seq;
+    const canArmPanelRead=panelRead && panelReadCount===0 && noLoaderArgs(args);
+    if(panelRead){
+      panelReadCount++;
+      latestPanelRead=id;
+    }
     const deviceConfigCall=type==="call" && method==="get_device_config";
-    const checkPanelBit=requireArmadaPanelBit && deviceConfigCall && noLoaderArgs(args);
+    const checkPanelBit=guardArmadaPanel && deviceConfigCall && noLoaderArgs(args);
     const observe=!!deviceConfigObserver && deviceConfigCall && observedDeviceCalls<16;
     if(observe)observedDeviceCalls++;
     return new Promise((resolve,reject)=>{
       const timer=clock.setTimeout(()=>{
-        if(!pending.delete(id))return;
+        const entry=pending.get(id);
+        if(!entry || !pending.delete(id))return;
+        finishPanelRead(id,entry,null);
         if(type==="call"){
           // An in-flight backend operation may already have taken effect.
           // Cancellation removes queued work. It must never replay the call.
@@ -64,9 +104,12 @@ export function requests(send,clock=globalThis){
         }else reject(new Error("Service request timed out"));
         if(observe)observeDevice(id,"timeout");
       },type==="call"?CALL_TIMEOUT:SERVICE_TIMEOUT);
-      pending.set(id,{resolve,reject,timer,observe,checkPanelBit});
+      const entry={resolve,reject,timer,observe,checkPanelBit,panelRead,canArmPanelRead};
+      pending.set(id,entry);
       try{send({type,id,method,args})}catch(e){
-        clock.clearTimeout(timer);pending.delete(id);reject(e);
+        clock.clearTimeout(timer);
+        if(pending.delete(id))finishPanelRead(id,entry,null);
+        reject(e);
       }
     });
   }
@@ -76,8 +119,9 @@ export function requests(send,clock=globalThis){
     const target=pending.get(id);
     if(!target)return;
     clock.clearTimeout(target.timer);pending.delete(id);
-    const hasError=Object.hasOwn(data,"error");
-    if(hasError===Object.hasOwn(data,"result") || (hasError && (typeof error!=="string" || !error))){
+    const hasError=Object.hasOwn(data,"error"), hasResult=Object.hasOwn(data,"result");
+    finishPanelRead(id,target,!hasError && hasResult ? result : null);
+    if(hasError===hasResult || (hasError && (typeof error!=="string" || !error))){
       target.reject(new Error("Invalid Decky reply. Check the result before retrying."));
       if(target.observe)observeDevice(id,"invalid");
     }else if(hasError){
@@ -91,7 +135,10 @@ export function requests(send,clock=globalThis){
   }
   function dispose(){
     live=false;
-    requireArmadaPanelBit=false;
+    guardArmadaPanel=false;
+    latestPanelRead=null;
+    panelReadback=null;
+    panelReadCount=0;
     deviceConfigObserver=null;
     // The native session owns cancellation. Never post into a replacement.
     for(const entry of pending.values()){
@@ -101,7 +148,7 @@ export function requests(send,clock=globalThis){
     pending.clear();
   }
   return {request,reply,dispose,requireTypedArmadaPanelSupport(){
-    if(live)requireArmadaPanelBit=true;
+    if(live)guardArmadaPanel=true;
   },setDeviceConfigObserver(observer){
     if(live)deviceConfigObserver=typeof observer==="function"?observer:null;
   }};

@@ -3469,9 +3469,10 @@ async fn run_inner(
             && !fixture && session.is_some() && info["syntheticOnly"] != true
             && std::env::var_os("AURORA_QA_ARMADA_DEVICE_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
             && crate::bigpicture::qa_state::qa_state_target().is_some();
-        // The audited Armada renderer uses truthiness for one hardware flag.
-        // Scope its reply-shape adapter to this verified native Loader view;
-        // it does not authorize a call, provide a capability, or make a probe.
+        // The audited Armada renderer uses truthiness for one hardware flag,
+        // and its Cancel may try to restore both modes after a failed read.
+        // Scope its reply adapter and restore interlock to this native Loader
+        // view. Neither authorizes calls or adds a hardware probe.
         let armada_panel_support_guard = bridge_eligible
             && plugin.name == ARMADA_PLUGIN
             && plugin.version.as_deref() == Some("0.1.0")

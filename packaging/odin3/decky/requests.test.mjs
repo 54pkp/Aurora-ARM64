@@ -188,3 +188,107 @@ test("P02b.05 other request IDs and late replies don't fill a missing device con
   ]);
   assert.equal(jobs.size,0);
 });
+
+const CALIBRATION={supported:true,live:{frame_len_60:2006,frame_len_120:56}};
+
+async function calibrationReply(bridge,data={result:CALIBRATION},args=[]){
+  const task=bridge.api.request("get_panel_calibration",args);
+  const outcome=Promise.allSettled([task]);
+  const {id}=bridge.messages.at(-1);
+  bridge.api.reply({id,...data});
+  return (await outcome)[0];
+}
+
+async function expectNoPanelRestore({api,messages}){
+  const sent=messages.length;
+  for(const args of [["frame_len_60",2007],["frame_len_120",57]]){
+    await assert.rejects(api.request("set_panel",args),/no usable live readback/);
+  }
+  assert.equal(messages.length,sent,"blocked restores never cross the bridge");
+}
+
+test("P02b.05 bogus Cancel restore cannot dispatch after a failed or partial readback",async()=>{
+  for(const reply of [
+    {error:"synthetic read error"}, {}, {result:CALIBRATION,error:"invalid envelope"},
+    {result:null}, {result:{live:CALIBRATION.live}},
+    {result:{...CALIBRATION,supported:false}},
+    {result:{supported:true,live:{frame_len_60:2006}}},
+    {result:{supported:true,live:{...CALIBRATION.live,frame_len_120:null}}},
+    {result:{supported:true,live:{...CALIBRATION.live,frame_len_120:"56"}}},
+  ]){
+    const bridge=testBridge();
+    bridge.api.requireTypedArmadaPanelSupport();
+    await expectNoPanelRestore(bridge);
+    await calibrationReply(bridge); // Good modal mount, not fresh Cancel evidence.
+    await calibrationReply(bridge,reply);
+    await expectNoPanelRestore(bridge);
+    assert.equal(bridge.jobs.size,0);
+  }
+});
+
+test("P02b.05 outstanding, timed out and stale readbacks fail closed",async()=>{
+  const bridge=testBridge(), {api,messages,expire}=bridge;
+  api.requireTypedArmadaPanelSupport();
+  await calibrationReply(bridge);
+  const older=api.request("get_panel_calibration",[]);
+  const latest=api.request("get_panel_calibration",[]);
+  const timedOut=assert.rejects(latest,/timed out/);
+  await expectNoPanelRestore(bridge);
+  expire(3);
+  api.reply({id:3,result:CALIBRATION});
+  api.reply({id:2,result:CALIBRATION});
+  await older; await timedOut;
+  await expectNoPanelRestore(bridge);
+  assert.deepEqual(messages.at(-1),{type:"cancel",id:3});
+  await calibrationReply(bridge,{result:CALIBRATION},["unexpected-arg"]);
+  await expectNoPanelRestore(bridge);
+});
+
+test("P02b.05 overlapping good replies do not establish a restore precondition",async()=>{
+  for(const order of [[1,2],[2,1]]){
+    const bridge=testBridge(), {api}=bridge;
+    api.requireTypedArmadaPanelSupport();
+    const reads=[api.request("get_panel_calibration",[]),api.request("get_panel_calibration",[])];
+    for(const id of order)api.reply({id,result:CALIBRATION});
+    await Promise.all(reads);
+    await expectNoPanelRestore(bridge);
+  }
+});
+
+test("P02b.05 an exact complete readback permits one changed restore per known mode",async()=>{
+  const bridge=testBridge(), {api,messages}=bridge;
+  api.requireTypedArmadaPanelSupport();
+  const read=await calibrationReply(bridge,{result:CALIBRATION},{});
+  assert.deepEqual(read,{status:"fulfilled",value:CALIBRATION});
+  for(const args of [["frame_len_60",2006],["other",1],["frame_len_60","2007"]]){
+    await assert.rejects(api.request("set_panel",args),/no usable live readback/);
+  }
+  assert.equal(messages.length,1);
+  for(const args of [["frame_len_60",2007],["frame_len_120",57]]){
+    const task=api.request("set_panel",args);
+    assert.deepEqual(messages.at(-1),{type:"call",id:messages.length,method:"set_panel",args});
+    api.reply({id:messages.length,result:null});
+    assert.equal(await task,null);
+  }
+  await expectNoPanelRestore(bridge);
+});
+
+test("P02b.05 guard does not apply to other streams/services or grant other RPCs",async()=>{
+  const {api,messages,clock}=testBridge();
+  const send=entry=>messages.push(entry);
+  const guarded=requests(send,clock);
+  guarded.requireTypedArmadaPanelSupport();
+  const nonguarded=api.request("set_panel",["frame_len_60",2007]);
+  api.reply({id:1,result:null});
+  assert.equal(await nonguarded,null);
+  const service=guarded.request("get_panel_calibration",[],"service");
+  guarded.reply({id:1,result:CALIBRATION});
+  await service;
+  await expectNoPanelRestore({api:guarded,messages});
+  const live=guarded.request("get_panel_calibration",[]);
+  guarded.reply({id:2,result:CALIBRATION});
+  await live;
+  const replacement=requests(send,clock);
+  replacement.requireTypedArmadaPanelSupport();
+  await expectNoPanelRestore({api:replacement,messages});
+});
