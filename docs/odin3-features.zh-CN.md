@@ -693,10 +693,10 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | N02.04 | 激活框返回键关闭 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 大屏 CD-Key 激活弹窗打开及按 `Esc` 关闭正常 |
 | N02.05 | 钱包外部跳转并返回 | 通过 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N02.06 | 购买历史 | 通过 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) |
-| N02.07 | 购买确认前取消 | 受阻 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺受控订单 |
+| N02.07 | 购买确认前取消 | 通过 | [Wave 61 实机回填 qa-dsh67](odin3-game-mode.zh-CN.md#wave-61-实机回填qa-dsh67-n02070910) · wave61 StoreApp《Red Dead Redemption 2》1174180（未入库，₹1,249）按购买 → 仅出现“在商店窗口购买”预确认，默认焦点取消；A 取消回 StoreApp 原购买按钮，重开 B 取消同回原按钮；未确认购买/不扣款/无外链。安全取消前预览范围 |
 | N02.08 | 送礼取消 | 通过 | [Wave 39B QA-v16](odin3-game-mode.zh-CN.md#wave-39b-实机回填qa-v16) · `aurora.wave39b` 实机 `StoreApp -> 作为礼物购买...` 弹出安全预确认，默认焦点 `取消`，`B` 与默认焦点 `A` 均干净取消回 `StoreApp`，0 跳转/0 扣款/0 购物车残留 |
-| N02.09 | 退款确认前取消 | 受阻 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺测试订单 |
-| N02.10 | 地区限制提示 | 受阻 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · 只读商店按当前区域过滤受限条目，红线禁切区触发 |
+| N02.09 | 退款确认前取消 | 通过 | [Wave 61 实机回填 qa-dsh67](odin3-game-mode.zh-CN.md#wave-61-实机回填qa-dsh67-n02070910) · wave61 设置→账号→隐私与安全→“申请退款”→ Aurora 预确认“将在外部浏览器中打开 Steam 客服页面…Aurora 不会提交客服请求”（HelpWithPurchase），默认焦点取消；A 取消回“隐私与安全”Support 页，未打开浏览器/未提交退款。 |
+| N02.10 | 地区限制提示 | 通过 | [Wave 61 实机回填 qa-dsh67](odin3-game-mode.zh-CN.md#wave-61-实机回填qa-dsh67-n02070910) · **限确认框内地区提示可见**：wave61 购买预确认实屏显示“商店地区：CN · 钱包币种：INR”及“受地区限制约束：商品可用性、跨区送礼资格与激活码兑换均以你的 Steam 商店地区为准。”和黄色“将在浏览器中打开…Aurora 不会自动下单或扣款。”；未切区、未验证真实跨区拒购，不声称跨区拒购。 |
 | N03.01 | 好友在线状态 | 通过 | [N03](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N03.02 | 游戏中标记 | 通过 | [N03](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N03.03 | 好友代码 | 通过 | [N03](odin3-game-mode.zh-CN.md#商店社交和社区) |
