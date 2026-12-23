@@ -154,6 +154,25 @@ pub(super) fn load_in(home: &Path, plugin: &Plugin) -> Result<Bundle, Issue> {
     })
 }
 
+/// Test-only: write a minimal, valid installed plug-in into `home` and load it
+/// through the real `load_in` path. Used by cross-module permit tests that need
+/// a genuine host-derived grant fingerprint.
+#[cfg(test)]
+pub(super) fn fixture_install(home: &Path, name: &str, version: &str, root: bool) -> Option<(Plugin, Bundle)> {
+    let leaf = name.to_ascii_lowercase().replace(' ', "-");
+    let folder = home.join("homebrew/plugins").join(leaf);
+    fs::create_dir_all(folder.join("dist")).ok()?;
+    let flags = if root { r#","flags":["root"]"# } else { "" };
+    let manifest = format!(r#"{{"name":"{name}","api_version":1{flags}}}"#);
+    let package = format!(r#"{{"version":"{version}"}}"#);
+    fs::write(folder.join(MANIFEST), manifest.as_bytes()).ok()?;
+    fs::write(folder.join(PACKAGE), package.as_bytes()).ok()?;
+    fs::write(folder.join("dist/index.js"), b"export default 1;").ok()?;
+    let plugin = Plugin::parse(manifest.as_bytes(), Some(package.as_bytes()))?;
+    let bundle = load_in(home, &plugin).ok()?;
+    Some((plugin, bundle))
+}
+
 impl Bundle {
     /// Absolute, host-derived installation directory. Only the trusted home
     /// and the directory name obtained by `read_dir` are used.

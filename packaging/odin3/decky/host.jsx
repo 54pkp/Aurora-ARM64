@@ -15,7 +15,11 @@ import style from "./style.css";
 import {installServices} from "./services.js";
 let services,transport=null,httpFetch=null,observer,closing=0,themeStyleEl=null;
 
-const post=message=>window.webkit.messageHandlers.aurora.postMessage(JSON.stringify(message));
+// The bridge prints a per-run token into the host-generated document. Only
+// that top-level document can present it; the native side drops any message
+// that lacks it. The harness (no token) keeps the plain wire format.
+const hostToken=globalThis.__AURORA_HOST_TOKEN;
+const post=message=>window.webkit.messageHandlers.aurora.postMessage(JSON.stringify(hostToken?{...message,__aurora_host:hostToken}:message));
 let pendingLegacy=false;
 const send=message=>{if(alive)post(message)};
 const sendRpc=message=>{

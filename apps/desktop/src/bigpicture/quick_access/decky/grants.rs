@@ -24,7 +24,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(test)]
 use std::cell::Cell;
 use tokio::sync::broadcast;
@@ -141,6 +141,141 @@ impl LocalReadPermit {
             && self.bundle.grant_fingerprint().is_some_and(|live| ct_eq(&self.scope.code, &live))
             && self.scope.policy_epoch() == Some(self.epoch)
             && self.is_live()
+    }
+}
+
+/// One first-party local plugin capability entry. The table is compiled into
+/// the host: it is never read from plugin metadata, the page or disk. The
+/// owner's standing authorization covers exactly these package identities and
+/// only their own-plugin local Loader RPC surface (not host services, not
+/// cross-plugin calls, not NPU control, not process termination, not outbound
+/// reports, not update/upgrade and not arbitrary paths).
+struct LocalActionCapability {
+    name: &'static str,
+    version: &'static str,
+    api_version: u32,
+    root: bool,
+    /// Methods that stay behind per-request native review even in the default
+    /// (non-strict) consent mode because they forward a privileged backend
+    /// action outside the plugin's own local surface.
+    per_request_only: &'static [&'static str],
+}
+
+const LOCAL_ACTION_CAPABILITIES: &[LocalActionCapability] = &[
+    LocalActionCapability {
+        name: "Armada Control", version: "0.1.0", api_version: 1, root: true,
+        // `get_initial_config` runs an installed backend helper outside the
+        // fingerprinted bundle: only a native Allow-once decision
+        // (`reviewed_armada_initial` / `armada_initial_sequence`) may reach it.
+        // `set_companion_locked` forwards a screen-lock change to a privileged
+        // backend. Both keep the existing per-request native review.
+        per_request_only: &["set_companion_locked", "get_initial_config"],
+    },
+    LocalActionCapability {
+        name: "Armada Store", version: "0.2.0", api_version: 1, root: true,
+        per_request_only: &[],
+    },
+    LocalActionCapability {
+        name: "Armada Emulation", version: "0.1.2", api_version: 1, root: false,
+        per_request_only: &[],
+    },
+    LocalActionCapability {
+        name: "Vela", version: "0.25.1", api_version: 1, root: false,
+        per_request_only: &[],
+    },
+    LocalActionCapability {
+        name: "Decky Clash ARM64", version: "1.3.4", api_version: 1, root: false,
+        per_request_only: &[],
+    },
+];
+
+/// A native-only, single-use authorization for one exact local plugin action.
+/// It is minted for the live view generation and game/account context, bound
+/// to the verified content fingerprint and revocation epoch, and is never
+/// serialized or handed to the page. `consume` is the linearization point
+/// immediately before the Loader request is written.
+pub(super) struct LocalActionPermit {
+    scope: Scope,
+    bundle: Arc<Bundle>,
+    epoch: Option<u64>,
+    generation: Arc<AtomicU64>,
+    expected_generation: u64,
+    context_generation: u64,
+    running_appid: Option<u64>,
+    viewed_appid: Option<u64>,
+    until: Instant,
+    method: String,
+    args: Vec<serde_json::Value>,
+    consumed: AtomicBool,
+}
+
+impl LocalActionPermit {
+    pub(super) fn is_live(&self) -> bool {
+        !self.consumed.load(Ordering::Acquire)
+            && Instant::now() < self.until
+            && self.generation.load(Ordering::Acquire) == self.expected_generation
+    }
+
+    pub(super) fn matches_context(
+        &self, context_generation: u64, running_appid: Option<u64>, viewed_appid: Option<u64>,
+    ) -> bool {
+        self.context_generation == context_generation
+            && self.running_appid == running_appid
+            && self.viewed_appid == viewed_appid
+    }
+
+    pub(super) fn matches_call(
+        &self, name: &str, version: &str, api: u32, root: bool,
+        method: &str, args: &[serde_json::Value],
+    ) -> bool {
+        self.is_live()
+            && self.scope.name == name && self.scope.version == version
+            && self.scope.api_version == api && self.scope.root == root
+            && self.method == method && self.args.as_slice() == args
+    }
+
+    // Run off the async worker, after fresh Loader inventory verification.
+    pub(super) fn revalidate(&self) -> bool {
+        self.is_live()
+            && self.bundle.grant_fingerprint().is_some_and(|live| ct_eq(&self.scope.code, &live))
+            && self.scope.policy_epoch() == Some(self.epoch)
+    }
+
+    /// A ticket is valid for at most one Loader request. A duplicate delivery,
+    /// a retry after a queue reorder, or a second consumer gets `false` and
+    /// must not reach the socket.
+    fn consume(&self) -> bool {
+        self.consumed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Final execution-point check. The revocation store lock is held across
+    /// the epoch check and the single-use consume, so a concurrent revoke
+    /// either wins the lock first (this returns false) or waits until the
+    /// ticket is spent. Once spent the request is committed and a later
+    /// revocation cannot recall it.
+    pub(super) fn commit(&self) -> bool {
+        let Ok(_guard) = STORE_LOCK.lock() else {
+            return false;
+        };
+        if !self.is_live()
+            || !self.bundle.grant_fingerprint().is_some_and(|live| ct_eq(&self.scope.code, &live))
+            || self.scope.policy_epoch_locked() != Some(self.epoch)
+        {
+            return false;
+        }
+        self.consume()
+    }
+
+    #[cfg(test)]
+    pub(super) fn context_generation(&self) -> u64 {
+        self.context_generation
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_consumed(&self) -> bool {
+        self.consumed.load(Ordering::Acquire)
     }
 }
 
@@ -270,7 +405,8 @@ impl Scope {
         // These plugins get at most an explicitly selected, view-scoped grant.
         // Past per-call records (including setters) cannot outlive that decision.
         !matches!(self.name.as_str(), "Armada Emulation" | "Vela" | "Decky Clash ARM64")
-            && !HostSafetyPolicy::is_forbidden_npu_write(method, args)
+            && !HostSafetyPolicy::reserved_npu_method(method)
+            && !HostSafetyPolicy::has_forbidden_npu_path_arg(args)
             && !HostSafetyPolicy::is_sensitive_method(method)
             && !HostSafetyPolicy::is_non_readonly_getter(&self.name, method)
             && ((!self.root && !matches!(self.name.as_str(), "Armada Control" | "Armada Store"))
@@ -357,6 +493,10 @@ impl Scope {
     /// unreadable or tainted store; this path never bootstraps a grant file.
     pub(super) fn policy_epoch(&self) -> Option<Option<u64>> {
         let _lock = STORE_LOCK.lock().ok()?;
+        self.policy_epoch_locked()
+    }
+
+    fn policy_epoch_locked(&self) -> Option<Option<u64>> {
         if self.preview_blocked() || is_owner_tainted(self.owner) {
             return None;
         }
@@ -803,7 +943,7 @@ fn is_benign_npu_read_method(method: &str) -> bool {
 
 #[allow(dead_code)]
 pub(super) fn is_forbidden_npu_method(method: &str) -> bool {
-    if super::loader::standard::HostSafetyPolicy::is_forbidden_npu_write(method, &[]) {
+    if super::loader::standard::HostSafetyPolicy::reserved_npu_method(method) {
         return true;
     }
     if is_benign_npu_read_method(method) {
@@ -900,7 +1040,8 @@ impl Scope {
         // regardless of the value or a more permissive downstream classifier.
         self.api_version == 1 && !is_npu_plugin(&self.name)
             && method != "set_companion_locked" && reviewed_session_read(self, method, args)
-            && !Policy::is_sensitive_method(method) && !Policy::is_forbidden_npu_write(method, args)
+            && !Policy::is_sensitive_method(method) && !Policy::reserved_npu_method(method)
+            && !Policy::has_forbidden_npu_path_arg(args)
             && (armada_initial || !Policy::is_non_readonly_getter(&self.name, method))
             && (armada_initial
                 || Policy::is_session_trust_eligible(&self.name, method, &serde_json::Value::Array(args.to_vec())))
@@ -928,6 +1069,62 @@ impl Scope {
         self.local_policy_eligible(owner, plugin, method, args).then(|| LocalReadPermit {
             scope: self.clone(), bundle, epoch, generation, expected_generation, until,
             method: method.to_owned(), args: args.to_vec(),
+        })
+    }
+
+    /// Intersect the live Loader inventory with one compiled capability entry.
+    /// This is the default (non-strict) consent policy only: strict mode never
+    /// mints action permits because `policy_epoch` is withheld by the runtime.
+    fn local_action_eligible(
+        &self, owner: u64, plugin: &Plugin, method: &str, args: &[serde_json::Value],
+    ) -> bool {
+        use super::loader::standard::HostSafetyPolicy as Policy;
+        use crate::bigpicture::system::process_guard::{ProcessContext, is_protected_termination_rpc};
+        let Some(capability) = LOCAL_ACTION_CAPABILITIES.iter().find(|c| {
+            c.name == self.name && c.version == self.version
+                && c.api_version == self.api_version && c.root == self.root
+        }) else {
+            return false;
+        };
+        if owner == 0 || self.owner != owner || self.preview_blocked() || is_owner_tainted(owner) {
+            return false;
+        }
+        if plugin.status != Status::Loaded
+            || plugin.loaded_version.as_deref() != Some(self.version.as_str())
+            || !self.matches_binding(owner, plugin, &self.code)
+        {
+            return false;
+        }
+        // Typed NPU control (Vela's set_npu_power_mode) stays on the separate
+        // per-request native power review; no action permit is minted for it.
+        if !Policy::valid_method_name(method)
+            || is_forbidden_npu_method(method)
+            || is_benign_npu_read_method(method)
+            || capability.per_request_only.contains(&method)
+        {
+            return false;
+        }
+        if Policy::has_forbidden_npu_path_arg(args)
+            || super::redaction::is_outbound_report_method(method)
+            || super::redaction::is_update_or_upgrade_method(method)
+            || is_protected_termination_rpc(method, args, &ProcessContext::current(None)).is_some()
+        {
+            return false;
+        }
+        super::loader::standard::format_reviewable_args(args).is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn local_action_permit(
+        &self, owner: u64, plugin: &Plugin, bundle: Arc<Bundle>, epoch: Option<u64>,
+        generation: Arc<AtomicU64>, expected_generation: u64, context_generation: u64,
+        running_appid: Option<u64>, viewed_appid: Option<u64>, until: Instant,
+        method: &str, args: &[serde_json::Value],
+    ) -> Option<LocalActionPermit> {
+        self.local_action_eligible(owner, plugin, method, args).then(|| LocalActionPermit {
+            scope: self.clone(), bundle, epoch, generation, expected_generation,
+            context_generation, running_appid, viewed_appid, until,
+            method: method.to_owned(), args: args.to_vec(), consumed: AtomicBool::new(false),
         })
     }
 }
@@ -3035,5 +3232,137 @@ mod tests {
         let write_args = vec![json!({"enabled": true, "brightness": 80})];
         assert!(!scope.session_eligible("set_rgb", &write_args));
         assert!(!session.approve_read_poll(&scope, owner, &armada, &code_a(), "set_rgb", &write_args));
+    }
+
+    #[test]
+    fn local_action_capability_manifest_is_exact_for_the_five_authorized_plugins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("config");
+        let owner = 76561198077775001u64;
+        let args = vec![json!({"value": 1})];
+        for (name, version, root_bit, method) in [
+            ("Armada Control", "0.1.0", true, "set_fan_curve"),
+            ("Armada Store", "0.2.0", true, "install_game"),
+            ("Armada Emulation", "0.1.2", false, "set_compat_config"),
+            ("Vela", "0.25.1", false, "set_game_settings"),
+            ("Decky Clash ARM64", "1.3.4", false, "set_mode"),
+        ] {
+            let p = plugin(name, Some(version), root_bit);
+            let scope = scope_at(&root, owner, &p, &code_a());
+            assert!(scope.local_action_eligible(owner, &p, method, &args), "{name} {method}");
+            assert!(!scope.local_action_eligible(owner + 1, &p, method, &args));
+            assert!(!scope.local_action_eligible(0, &p, method, &args));
+            let wrong_version = Plugin { version: Some("9.9.9".into()), ..p.clone() };
+            assert!(!scope.local_action_eligible(owner, &wrong_version, method, &args));
+            let wrong_api = Plugin { api_version: Some(2), ..p.clone() };
+            assert!(!scope.local_action_eligible(owner, &wrong_api, method, &args));
+            let flipped_root = Plugin { root: !root_bit, ..p.clone() };
+            assert!(!scope.local_action_eligible(owner, &flipped_root, method, &args));
+            let stale = Plugin { loaded_version: Some("0.0.1".into()), ..p.clone() };
+            assert!(!scope.local_action_eligible(owner, &stale, method, &args));
+            for status in [Status::Unknown, Status::Missing, Status::Disabled] {
+                let inactive = Plugin { status, ..p.clone() };
+                assert!(!scope.local_action_eligible(owner, &inactive, method, &args));
+            }
+            // The coarse capability check names the method domain; the minted
+            // permit (not this predicate) pins the exact argument values.
+            assert!(scope.local_action_eligible(owner, &p, method, &[json!({"value": 2})]));
+            assert!(!scope.local_action_eligible(owner, &p, method, &[json!("bad\u{202e}text")]));
+            assert!(!scope.local_action_eligible(owner, &p, method,
+                &[json!({"path": "/run/vela-npu/power/mode"})]));
+        }
+        let unlisted = plugin("PowerTools", Some("1.0.0"), false);
+        let unlisted_scope = scope_at(&root, owner, &unlisted, &code_a());
+        assert!(!unlisted_scope.local_action_eligible(owner, &unlisted, "set_fan", &args));
+
+        let armada = plugin("Armada Control", Some("0.1.0"), true);
+        let armada_scope = scope_at(&root, owner, &armada, &code_a());
+        for method in [
+            "set_companion_locked", "get_initial_config", "upload_diagnostic_report",
+            "upgrade_core", "kill_process",
+        ] {
+            assert!(!armada_scope.local_action_eligible(owner, &armada, method, &args), "{method}");
+        }
+        let vela = plugin("Vela", Some("0.25.1"), false);
+        let vela_scope = scope_at(&root, owner, &vela, &code_a());
+        for method in [
+            "set_npu_power_mode", "set_npu_profile", "set_vela_service_enabled",
+            "npu_update_status", "check_npu_update", "get_npu_update_status",
+        ] {
+            assert!(!vela_scope.local_action_eligible(owner, &vela, method, &args), "{method}");
+        }
+    }
+
+    #[test]
+    fn local_action_permit_is_single_use_context_bound_and_revocation_aware() {
+        use std::time::{Duration, Instant as StdInstant};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let (mut p, bundle) = super::super::bundle::fixture_install(&home, "Vela", "0.25.1", false).unwrap();
+        p.status = Status::Loaded;
+        p.loaded_version = Some("0.25.1".into());
+        let fingerprint = bundle.grant_fingerprint().expect("bundle fingerprint");
+        let root = tmp.path().join("config");
+        let owner = 76561198077775002u64;
+        let scope = scope_at(&root, owner, &p, &fingerprint);
+        let epoch = scope.epoch().unwrap();
+        let bundle = Arc::new(bundle);
+        let generation = Arc::new(AtomicU64::new(7));
+        let method = "set_game_settings";
+        let args = vec![json!({"volume": 50})];
+        let mint = |generation_now: u64, until: StdInstant| {
+            scope.local_action_permit(
+                owner, &p, Arc::clone(&bundle), Some(epoch), Arc::clone(&generation), generation_now,
+                3, Some(100), Some(200), until, method, &args,
+            ).unwrap()
+        };
+        let until = StdInstant::now() + Duration::from_secs(60);
+        let permit = mint(7, until);
+        assert_eq!(permit.context_generation(), 3);
+        assert!(permit.matches_context(3, Some(100), Some(200)));
+        assert!(!permit.matches_context(4, Some(100), Some(200)));
+        assert!(!permit.matches_context(3, Some(101), Some(200)));
+        assert!(!permit.matches_context(3, Some(100), Some(201)));
+        assert!(!permit.matches_context(3, None, Some(200)));
+        assert!(permit.matches_call("Vela", "0.25.1", 1, false, method, &args));
+        assert!(!permit.matches_call("Vela", "0.25.1", 1, false, method, &[json!({"volume": 51})]));
+        assert!(!permit.matches_call("Vela", "0.25.1", 1, false, "set_rgb", &args));
+        assert!(!permit.matches_call("Vela", "0.25.2", 1, false, method, &args));
+        assert!(!permit.matches_call("Vela", "0.25.1", 2, false, method, &args));
+        assert!(!permit.matches_call("Vela", "0.25.1", 1, true, method, &args));
+        assert!(permit.revalidate());
+        assert!(permit.commit());
+        assert!(permit.is_consumed());
+        assert!(!permit.commit());
+        assert!(!permit.is_live());
+        assert!(!permit.matches_call("Vela", "0.25.1", 1, false, method, &args));
+        assert!(!permit.revalidate());
+
+        // A generation bump (page transition / account or game change) kills
+        // tickets minted for the previous generation.
+        let stale = mint(7, until);
+        assert!(stale.revalidate());
+        generation.fetch_add(1, Ordering::AcqRel);
+        assert!(!stale.is_live());
+        assert!(!stale.revalidate());
+        assert!(!stale.commit());
+        generation.store(7, Ordering::Release);
+
+        // Expiry is a monotonic deadline, not a reusable token.
+        let expired = mint(7, StdInstant::now());
+        assert!(!expired.is_live());
+        assert!(!expired.revalidate());
+        assert!(!expired.commit());
+
+        // Revocation (even of an unrelated record id) advances the persisted
+        // epoch; a ticket minted before it can no longer revalidate or commit.
+        let fresh = mint(7, StdInstant::now() + Duration::from_secs(60));
+        assert!(fresh.revalidate());
+        assert_eq!(revoke_in_outcome(&root, owner, &"c".repeat(64)), RevokeOutcome::NotFound);
+        assert!(!fresh.revalidate());
+        assert!(!fresh.commit());
+        let after = mint(7, StdInstant::now() + Duration::from_secs(60));
+        assert!(!after.revalidate(), "an old epoch can never mint a usable ticket");
     }
 }

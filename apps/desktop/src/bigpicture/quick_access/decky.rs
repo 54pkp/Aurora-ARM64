@@ -3518,14 +3518,20 @@ mod tests {
         use loader::standard::{Access, HostSafetyPolicy as Safety};
         for (method, args) in [("npu_update_status", vec![serde_json::json!(false)]),
             ("check_npu_update", vec![serde_json::json!(3600)])] {
-            assert!(!Safety::is_forbidden_npu_write(method, &args));
+            assert!(!Safety::reserved_npu_method(method));
+            assert!(!Safety::has_forbidden_npu_path_arg(&args));
             assert_eq!(Safety::base_access("Vela", method, &args), Access::Confirm);
             assert_eq!(Safety::session_access("Vela", method, &args, true), Access::Confirm);
         }
         // Native hardware classification is authoritative. This guide cannot
         // change generic routing or mint any one-time/session/persistent grant.
-        assert!(Safety::is_forbidden_npu_write("set_npu_power_mode", &[]));
+        assert!(Safety::reserved_npu_method("set_npu_power_mode"));
         assert_eq!(Safety::base_access("Vela", "set_npu_power_mode", &[]), Access::Denied);
+        // A benign probe name carrying the protected power path is denied too.
+        assert_eq!(
+            Safety::base_access("Vela", "npu_update_status", &[serde_json::json!("/run/vela-npu/power/mode")]),
+            Access::Denied
+        );
     }
 
     #[test]

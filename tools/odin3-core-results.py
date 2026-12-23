@@ -38,7 +38,10 @@ REQUIRED = {
         "bigpicture::handoff::tests::out_of_order_and_duplicate_releases_do_not_authorize_steam",
         "builtin::library::themed_library_tests::shortcut_prefix_choice_is_bound_to_the_selected_entry_and_session",
         "builtin::inventory::market::write_tests::exact_review_only_once",
-        "offline_ui::pending_saves_survive_a_missing_catalog_without_exposing_other_logins"
+        "offline_ui::pending_saves_survive_a_missing_catalog_without_exposing_other_logins",
+        "bigpicture::quick_access::decky::grants::tests::local_action_capability_manifest_is_exact_for_the_five_authorized_plugins",
+        "bigpicture::quick_access::decky::grants::tests::local_action_permit_is_single_use_context_bound_and_revocation_aware",
+        "bigpicture::quick_access::decky::loader::standard::tests::local_action_permit_is_spent_once_and_duplicates_or_revocation_never_reach_the_loader"
     ],
     "video": [
         "tests::empty_decode_cannot_loop_or_report_success",

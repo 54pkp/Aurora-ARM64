@@ -3,7 +3,8 @@
 import {readOnly, visible} from "./ui/runtime.js";
 
 let serial = 0, pending = null;
-const send = packet => window.webkit.messageHandlers.aurora.postMessage(JSON.stringify(packet));
+const hostToken = globalThis.__AURORA_HOST_TOKEN;
+const send = packet => window.webkit.messageHandlers.aurora.postMessage(JSON.stringify(hostToken ? {...packet, __aurora_host: hostToken} : packet));
 const safeText = text => typeof text === "string" && text.length <= 4096 &&
   !/[\u0000-\u001f\u007f-\u009f\u2028\u2029\ud800-\udfff]/u.test(text);
 const boundary = (text, offset) => Number.isInteger(offset) && offset >= 0 && offset <= text.length &&

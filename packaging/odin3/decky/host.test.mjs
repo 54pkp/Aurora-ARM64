@@ -128,6 +128,7 @@ async function bootHost(t, {
   script = hostScript,
   customSetTimeout = null,
   customClearTimeout = null,
+  hostToken = null,
 } = {}) {
   const document = new FakeElement("#document");
   document.nodeType = 9;
@@ -174,6 +175,7 @@ async function bootHost(t, {
   env.document = document;
   env.navigator = {userAgent: "Host fixture"};
   document.defaultView = env;
+  if (hostToken !== null) env.__AURORA_HOST_TOKEN = hostToken;
 
   script.runInNewContext(env);
   const bridge = env.AuroraDecky;
@@ -711,4 +713,17 @@ test("B2 fetchNoCors decodes bodyBase64 for arrayBuffer, blob, text and clone", 
   assert.deepEqual([...new Uint8Array(clonedBuf)], [0x89, 0x50, 0x4e, 0x47]);
   const blob = await resp.blob();
   assert.ok(blob);
+});
+
+test("host bridge packets carry the per-document token only when the bridge provides one", async t => {
+  const {api, packets} = await bootHost(t, {hostToken: "document-token"});
+  assert.ok(packets.length > 0);
+  assert.ok(packets.every(p => p.__aurora_host === "document-token"));
+  api.fetchNoCors("https://example.test/token-check").catch(() => {});
+  const service = packets.find(p => p.type === "service");
+  assert.equal(service.__aurora_host, "document-token");
+
+  const plain = await bootHost(t);
+  assert.ok(plain.packets.length > 0);
+  assert.ok(plain.packets.every(p => !("__aurora_host" in p)));
 });

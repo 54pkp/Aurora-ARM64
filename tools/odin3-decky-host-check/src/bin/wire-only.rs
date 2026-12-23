@@ -75,6 +75,41 @@ mod grants {
             false
         }
     }
+
+    /// The memory-only wire check never issues an automatic local-action
+    /// permit; this stub only satisfies the production loader's type references.
+    pub(crate) struct LocalActionPermit;
+
+    impl LocalActionPermit {
+        pub(crate) fn is_live(&self) -> bool {
+            false
+        }
+        pub(crate) fn matches_context(
+            &self,
+            _generation: u64,
+            _running: Option<u64>,
+            _viewed: Option<u64>,
+        ) -> bool {
+            false
+        }
+        pub(crate) fn matches_call(
+            &self,
+            _name: &str,
+            _version: &str,
+            _api: u32,
+            _root: bool,
+            _method: &str,
+            _args: &[serde_json::Value],
+        ) -> bool {
+            false
+        }
+        pub(crate) fn revalidate(&self) -> bool {
+            false
+        }
+        pub(crate) fn commit(&self) -> bool {
+            false
+        }
+    }
 }
 #[path = "../loader.rs"]
 mod loader;

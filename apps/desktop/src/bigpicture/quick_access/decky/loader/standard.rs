@@ -2,7 +2,7 @@
 //! plugin. JavaScript supplies only a method and positional JSON arguments.
 //! See upstream frontend/src/plugin-loader.tsx and backend/decky_loader/{loader,wsrouter}.py.
 
-use super::super::grants::LocalReadPermit;
+use super::super::grants::{LocalActionPermit, LocalReadPermit};
 use super::super::inventory::{Inventory, Plugin, Status, displayable};
 use super::{
     CONNECTION, Failure, LIMIT, Socket, acknowledge, check_connect_backoff, check_session, connect, decode_inventory,
@@ -235,7 +235,8 @@ impl HostSafetyPolicy {
         displayable(plugin_name)
             && !Self::is_npu_plugin(plugin_name) && !super::super::grants::is_npu_plugin(plugin_name)
             && !Self::is_sensitive_method(method) && !Self::is_non_readonly_getter(plugin_name, method)
-            && !Self::is_forbidden_npu_write(method, values)
+            && !Self::reserved_npu_method(method)
+            && !Self::has_forbidden_npu_path_arg(values)
             && !super::super::redaction::is_outbound_report_method(method)
             && !super::super::redaction::is_update_or_upgrade_method(method)
             && is_protected_termination_rpc(method, values, &ProcessContext::current(None)).is_none()
@@ -291,15 +292,11 @@ impl HostSafetyPolicy {
         args.iter().any(|arg| walk(arg, 16))
     }
 
-    /// True if the *generic* RPC route must reject this hardware operation
-    /// (`set_npu_power_mode`, `set_npu_profile`, `set_vela_service_enabled`, or
-    /// any `/run/vela-npu/power/` path argument). Benign Vela read methods such
-    /// as `npu_update_status` and `check_npu_update` return `false`.
-    pub(in super::super) fn is_forbidden_npu_write(method: &str, args: &[Value]) -> bool {
-        Self::reserved_npu_method(method) || Self::has_forbidden_npu_path_arg(args)
-    }
-
-    fn reserved_npu_method(method: &str) -> bool {
+    /// The typed NPU control family. A generic RPC route must not reach it;
+    /// only the dedicated typed handler (`call_npu`) may. This is a shape
+    /// classification, never a grant: callers pair it with
+    /// `has_forbidden_npu_path_arg` and the typed parser.
+    pub(in super::super) fn reserved_npu_method(method: &str) -> bool {
         if Self::NPU_FORBIDDEN_WRITE_METHODS.iter().any(|forbidden| {
             forbidden.bytes().filter(|&b| b != b'_')
                 .eq(method.bytes().filter(|&b| b != b'_').map(|b| b.to_ascii_lowercase()))
@@ -409,9 +406,7 @@ impl HostSafetyPolicy {
             };
         }
         // Reserved identities are never downgraded to ordinary plugins.
-        if super::super::grants::is_npu_plugin(plugin_name)
-            || Self::is_forbidden_npu_write(method, args)
-        {
+        if super::super::grants::is_npu_plugin(plugin_name) || Self::has_forbidden_npu_path_arg(args) {
             return Access::Denied;
         }
         Access::Confirm
@@ -615,6 +610,9 @@ pub(in super::super) enum Access {
 pub(in super::super) enum Approval {
     Automatic,
     LocalRead(BoundLocalRead),
+    /// One single-use, capability-scoped local plugin action minted by the
+    /// native host for this exact view generation and game context.
+    LocalAction(BoundLocalAction),
     Confirmed(u64),
     /// Only a fresh native decision for this exact immutable request, never a saved grant.
     ExplicitConfirm(u64),
@@ -624,6 +622,12 @@ pub(in super::super) enum Approval {
 pub(in super::super) struct BoundLocalRead {
     identity: Arc<Identity>,
     permit: LocalReadPermit,
+}
+
+/// Binds a native single-use action permit to this exact verified session.
+pub(in super::super) struct BoundLocalAction {
+    identity: Arc<Identity>,
+    permit: Arc<LocalActionPermit>,
 }
 
 #[derive(serde::Serialize)]
@@ -994,6 +998,7 @@ impl NpuRequest {
 enum Dispatch {
     Loader(Message),
     LocalRead(Message, LocalReadPermit),
+    LocalAction(Message, Arc<LocalActionPermit>),
     Npu(NpuRequest),
 }
 
@@ -1094,6 +1099,10 @@ impl Session {
 
     pub(in super::super) fn local_read_approval(&self, permit: LocalReadPermit) -> Approval {
         Approval::LocalRead(BoundLocalRead { identity: Arc::clone(&self.identity), permit })
+    }
+
+    pub(in super::super) fn local_action_approval(&self, permit: Arc<LocalActionPermit>) -> Approval {
+        Approval::LocalAction(BoundLocalAction { identity: Arc::clone(&self.identity), permit })
     }
 
     pub(in super::super) async fn call(&self, method: &str, args: Vec<Value>, approval: Approval) -> Result<Value, Failure> {
@@ -1201,7 +1210,9 @@ impl Session {
         let access = self.access(method, &check_args);
         match approval {
             Approval::Automatic if access != Access::ReadOnly => return Err(Failure::Rejected),
-            Approval::LocalRead(_) | Approval::ExplicitConfirm(_) => return Err(Failure::Rejected),
+            Approval::LocalRead(_) | Approval::LocalAction(_) | Approval::ExplicitConfirm(_) => {
+                return Err(Failure::Rejected)
+            }
             Approval::Confirmed(seq) => {
                 if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq || access == Access::Denied {
                     return Err(Failure::Rejected);
@@ -1232,12 +1243,16 @@ impl Session {
             || super::super::grants::is_npu_plugin(target_plugin)
             || !displayable(target_plugin)
             || !HostSafetyPolicy::valid_method_name(method)
-            || HostSafetyPolicy::is_forbidden_npu_write(method, &args)
+            || HostSafetyPolicy::reserved_npu_method(method)
+            || HostSafetyPolicy::has_forbidden_npu_path_arg(&args)
         {
             return Err(Failure::Rejected);
         }
         match approval {
-            Approval::Automatic | Approval::LocalRead(_) | Approval::ExplicitConfirm(_) => return Err(Failure::Rejected),
+            Approval::Automatic
+            | Approval::LocalRead(_)
+            | Approval::LocalAction(_)
+            | Approval::ExplicitConfirm(_) => return Err(Failure::Rejected),
             Approval::Confirmed(seq) => {
                 if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq {
                     return Err(Failure::Rejected);
@@ -1283,14 +1298,15 @@ impl Session {
             return self.call_npu(method, args, approval, limit, registered_npu_writer()).await;
         }
         let access = self.access(method, &args);
-        let permit = match approval {
+        let mut read_permit = None;
+        let mut action_permit = None;
+        match approval {
             Approval::Automatic if access != Access::ReadOnly => return Err(Failure::Rejected),
             Approval::ExplicitConfirm(_) => return Err(Failure::Rejected),
             Approval::Confirmed(seq) => {
                 if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq || access == Access::Denied {
                     return Err(Failure::Rejected);
                 }
-                None
             }
             Approval::LocalRead(bound) => {
                 let identity = &self.identity;
@@ -1300,14 +1316,31 @@ impl Session {
                 {
                     return Err(Failure::Rejected);
                 }
-                Some(bound.permit)
+                read_permit = Some(bound.permit);
             }
-            Approval::Automatic => None,
-        };
+            Approval::LocalAction(bound) => {
+                let identity = &self.identity;
+                if access != Access::Confirm || !Arc::ptr_eq(identity, &bound.identity)
+                    || !bound.permit.matches_call(&identity.name, &identity.version, identity.api_version,
+                        identity.root, method, &args)
+                {
+                    return Err(Failure::Rejected);
+                }
+                action_permit = Some(bound.permit);
+            }
+            Approval::Automatic => {}
+        }
         let id = request_id();
         let mut request = json!({"type":0, "id":id, "route":"loader/call_plugin_method", "args":[self.identity.name,method]});
         request["args"].as_array_mut().unwrap().extend(args);
-        if let Some(permit) = permit {
+        if let Some(permit) = action_permit {
+            let text = request.to_string();
+            if text.len() > LIMIT {
+                return Err(Failure::Invalid);
+            }
+            return self.dispatch(id, Dispatch::LocalAction(Message::Text(text.into()), permit), limit).await;
+        }
+        if let Some(permit) = read_permit {
             let text = request.to_string();
             if text.len() > LIMIT {
                 return Err(Failure::Invalid);
@@ -1518,6 +1551,25 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                                     permit.revalidate().then_some(permit)
                                 }).await.map_err(|_| Failure::Unavailable)?.ok_or(Failure::Rejected)?;
                                 if !permit.is_live() || Instant::now() >= call.deadline {
+                                    return Err(Failure::Rejected);
+                                }
+                                wire.request(call.id, msg).await
+                            }
+                            Dispatch::LocalAction(msg, permit) => {
+                                // Final check runs after fresh Loader inventory
+                                // verification and immediately before the wire
+                                // write. `commit` holds the revocation lock and
+                                // spends the single-use ticket; a duplicate or
+                                // revoked ticket never reaches the socket.
+                                let permit = tokio::task::spawn_blocking(move || {
+                                    permit.revalidate().then_some(permit)
+                                }).await.map_err(|_| Failure::Unavailable)?.ok_or(Failure::Rejected)?;
+                                if !permit.is_live() || Instant::now() >= call.deadline {
+                                    return Err(Failure::Rejected);
+                                }
+                                let committed = tokio::task::spawn_blocking(move || permit.commit())
+                                    .await.map_err(|_| Failure::Unavailable)?;
+                                if !committed {
                                     return Err(Failure::Rejected);
                                 }
                                 wire.request(call.id, msg).await
@@ -2282,8 +2334,9 @@ mod resilience_tests {
 
         // The raw RPC path is never a hardware writer. Benign Vela calls and
         // typed power-control classification are separate policies.
-        assert!(!HostSafetyPolicy::is_forbidden_npu_write("npu_update_status", &[]));
-        assert!(!HostSafetyPolicy::is_forbidden_npu_write("check_npu_update", &[]));
+        assert!(!HostSafetyPolicy::reserved_npu_method("npu_update_status"));
+        assert!(!HostSafetyPolicy::reserved_npu_method("check_npu_update"));
+        assert!(!HostSafetyPolicy::has_forbidden_npu_path_arg(&[]));
         assert_eq!(
             HostSafetyPolicy::base_access("Vela", "npu_update_status", &[]),
             Access::Confirm
@@ -2292,13 +2345,16 @@ mod resilience_tests {
             HostSafetyPolicy::session_access("Vela", "npu_update_status", &[], true),
             Access::Confirm
         );
-        assert!(HostSafetyPolicy::is_forbidden_npu_write("set_npu_power_mode", &[]));
-        assert!(HostSafetyPolicy::is_forbidden_npu_write("set_npu_profile", &[]));
-        assert!(HostSafetyPolicy::is_forbidden_npu_write("set_vela_service_enabled", &[]));
-        assert!(HostSafetyPolicy::is_forbidden_npu_write(
-            "write_file",
-            &[json!({"path": "/run/vela-npu/power/mode"})]
-        ));
+        assert!(HostSafetyPolicy::reserved_npu_method("set_npu_power_mode"));
+        assert!(HostSafetyPolicy::reserved_npu_method("set_npu_profile"));
+        assert!(HostSafetyPolicy::reserved_npu_method("set_vela_service_enabled"));
+        // Any method (including an otherwise benign one) that carries a
+        // protected NPU power path is still rejected at the base policy layer.
+        assert!(HostSafetyPolicy::has_forbidden_npu_path_arg(&[json!({"path": "/run/vela-npu/power/mode"})]));
+        assert_eq!(
+            HostSafetyPolicy::base_access("Vela", "write_file", &[json!({"path": "/run/vela-npu/power/mode"})]),
+            Access::Denied
+        );
         assert_eq!(
             HostSafetyPolicy::base_access("Vela", "write_file", &[json!("/run/vela-npu/power/profile")]),
             Access::Denied

@@ -389,6 +389,41 @@ mod grants {
         }
     }
 
+    /// Same API, permanently unavailable: this isolated checker has no owner
+    /// and never mints an automatic local-action permit.
+    pub(crate) struct LocalActionPermit;
+
+    impl LocalActionPermit {
+        pub(crate) fn is_live(&self) -> bool {
+            false
+        }
+        pub(crate) fn matches_context(
+            &self,
+            _generation: u64,
+            _running: Option<u64>,
+            _viewed: Option<u64>,
+        ) -> bool {
+            false
+        }
+        pub(crate) fn matches_call(
+            &self,
+            _name: &str,
+            _version: &str,
+            _api: u32,
+            _root: bool,
+            _method: &str,
+            _args: &[Value],
+        ) -> bool {
+            false
+        }
+        pub(crate) fn revalidate(&self) -> bool {
+            false
+        }
+        pub(crate) fn commit(&self) -> bool {
+            false
+        }
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Saved {
         Added,
@@ -525,6 +560,24 @@ mod grants {
             _method: &str,
             _args: &[Value],
         ) -> Option<LocalReadPermit> {
+            None
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn local_action_permit(
+            &self,
+            _owner: u64,
+            _plugin: &Plugin,
+            _bundle: std::sync::Arc<super::bundle::Bundle>,
+            _epoch: Option<u64>,
+            _generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+            _expected_generation: u64,
+            _context_generation: u64,
+            _running_appid: Option<u64>,
+            _viewed_appid: Option<u64>,
+            _until: std::time::Instant,
+            _method: &str,
+            _args: &[Value],
+        ) -> Option<LocalActionPermit> {
             None
         }
         pub(crate) fn remember(

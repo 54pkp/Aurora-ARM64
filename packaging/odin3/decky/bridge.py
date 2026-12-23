@@ -136,7 +136,11 @@ def main():
     window.set_default_size(width, height)
     window.set_resizable(False)
     # Use an ephemeral WebKit data store in addition to the private HOME.
-    web = WebKit.WebView(network_session=WebKit.NetworkSession.new_ephemeral())
+    # The content manager (and its single script message handler) is private
+    # to this WebView instance and is never shared with another view.
+    manager = WebKit.UserContentManager()
+    web = WebKit.WebView(network_session=WebKit.NetworkSession.new_ephemeral(),
+                         user_content_manager=manager)
     web.set_size_request(width, height)
     window.set_child(web)
     settings = web.get_settings()
@@ -167,6 +171,9 @@ def main():
     web.connect("web-process-terminated", terminated)
     started = False
     stopping = False
+    host_document = "https://aurora.invalid/"
+    document_sealed = False
+    source_token = secrets.token_hex(16)
     visible = boot.get("visible", True) is not False
     changed = False
     drawing = False
@@ -319,6 +326,13 @@ def main():
             if len(raw) > MAX_POST:
                 return
             item = json.loads(raw)
+            # Only the host-generated top-level document can present this
+            # per-run token (printed into the nonce'd inline script below).
+            # A frame, another document or a stale callback that cannot prove
+            # its source is dropped without any reply or dispatch.
+            if not isinstance(item, dict) or item.get("__aurora_host") != source_token:
+                return
+            item.pop("__aurora_host")
             kind = item["type"]
             if stopping:
                 if kind == "disposed":
@@ -367,27 +381,45 @@ def main():
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, GLib.Error):
             settle(75)
 
-    manager = web.get_user_content_manager()
     manager.connect("script-message-received::aurora", message)
     require(manager.register_script_message_handler("aurora", None))
 
     def policy(_view, decision, kind):
-        if kind == WebKit.PolicyDecisionType.NEW_WINDOW_ACTION or (
-            started and kind == WebKit.PolicyDecisionType.NAVIGATION_ACTION
-        ):
+        nonlocal document_sealed
+        if kind == WebKit.PolicyDecisionType.NEW_WINDOW_ACTION:
             decision.ignore()
             return True
+        if kind != WebKit.PolicyDecisionType.NAVIGATION_ACTION:
+            return False
+        if document_sealed or started:
+            decision.ignore()
+            return True
+        # Exactly one navigation is ever allowed: the host-generated document
+        # that load_html() below is about to load. A redirect, link, subframe,
+        # remote embed or script navigation is a second decision and is denied.
+        try:
+            uri = decision.get_navigation_action().get_request().get_uri() or ""
+        except (AttributeError, TypeError, ValueError):
+            uri = ""
+        if uri != host_document:
+            decision.ignore()
+            return True
+        document_sealed = True
         return False
 
     web.connect("decide-policy", policy)
+    # window.open()/target=_blank never gets a second WebView; the
+    # NEW_WINDOW_ACTION decision above already denies it.
+    web.connect("create", lambda *_: None)
     nonce = secrets.token_hex(16)
     js = base64.b64encode(Path("/app/host.js").read_bytes()).decode("ascii")
-    csp = f"default-src 'none'; script-src 'nonce-{nonce}' blob:; img-src data: blob:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'; object-src 'none'"
+    csp = f"default-src 'none'; script-src 'nonce-{nonce}' blob:; img-src data: blob:; style-src 'unsafe-inline'; font-src data:; frame-src 'none'; child-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
     html = f"""<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="{csp}"></head>
     <body><div id="root"></div><div id="toast" hidden></div>
+    <script nonce="{nonce}">window.__AURORA_HOST_TOKEN={json.dumps(source_token)};</script>
     <script nonce="{nonce}" src="data:text/javascript;base64,{js}"></script></body></html>"""
     window.present()
-    web.load_html(html, "https://aurora.invalid/")
+    web.load_html(html, host_document)
     loop.run()
     window.destroy()
     return terminal if terminal is not None else 75

@@ -1173,3 +1173,131 @@ fn w10a_commit_rechecks_attestation_and_exact_typed_payload() {
     id.root = true;
     assert_eq!(make(args).commit(&id), Err(Failure::Rejected));
 }
+
+#[tokio::test]
+async fn local_action_permit_is_spent_once_and_duplicates_or_revocation_never_reach_the_loader() {
+    use super::super::super::{bundle, grants};
+    use std::sync::atomic::AtomicU64;
+
+    run(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let (mut plugin, bundle) = bundle::fixture_install(&home, "Vela", "0.25.1", false).unwrap();
+        plugin.status = Status::Loaded;
+        plugin.loaded_version = Some("0.25.1".into());
+        let fingerprint = bundle.grant_fingerprint().unwrap();
+        let root = tmp.path().join("config");
+        let owner = 76561198000050050u64;
+        let scope = grants::test_view_scope(&root, owner, &plugin, &fingerprint);
+        let epoch = scope.epoch().unwrap();
+        let bundle = Arc::new(bundle);
+        let generation = Arc::new(AtomicU64::new(11));
+
+        let vela = Identity { name: "Vela".into(), version: "0.25.1".into(), api_version: 1, root: false };
+        let (session, mut peer) = pair_with(vela).await;
+        let method = "set_game_settings";
+        let args = vec![json!({"volume": 50})];
+        let mint = |generation_now: u64| {
+            scope.local_action_permit(
+                owner, &plugin, Arc::clone(&bundle), Some(epoch), Arc::clone(&generation),
+                generation_now, 4, Some(100), Some(200),
+                StdInstant::now() + Duration::from_secs(30), method, &args,
+            ).unwrap()
+        };
+
+        // One live ticket: fresh inventory verification, then exactly one RPC.
+        let permit = Arc::new(mint(11));
+        let (result, ()) = tokio::join!(
+            session.call(method, args.clone(), session.local_action_approval(Arc::clone(&permit))),
+            async {
+                peer.verify(json!([])).await;
+                let call = peer.read().await;
+                assert_eq!(call["route"], "loader/call_plugin_method");
+                assert_eq!(call["args"], json!(["Vela", "set_game_settings", {"volume": 50}]));
+                peer.answer(call["id"].as_u64().unwrap(), json!({"ok": true})).await;
+            }
+        );
+        assert_eq!(result, Ok(json!({"ok": true})));
+        assert!(permit.is_consumed());
+
+        // The same ticket again is rejected by the caller check and writes
+        // nothing: no verification and no plugin call reach the Loader.
+        assert_eq!(
+            session.call(method, args.clone(), session.local_action_approval(Arc::clone(&permit))).await,
+            Err(Failure::Rejected),
+        );
+        assert!(
+            timeout(Duration::from_millis(200), peer.read()).await.is_err(),
+            "a spent ticket reached the Loader",
+        );
+
+        // Bypassing the caller check with a fresh ticket still revalidates and
+        // spends it at the worker. The first direct dispatch succeeds; a
+        // duplicate with the same ticket is rejected after verification and
+        // never writes the plugin call.
+        let direct = Arc::new(mint(11));
+        let wire = |id: u64| {
+            Message::Text(json!({
+                "type": 0, "id": id, "route": "loader/call_plugin_method",
+                "args": ["Vela", "set_game_settings", {"volume": 50}],
+            }).to_string().into())
+        };
+        let (first, ()) = tokio::join!(
+            session.dispatch(4242, Dispatch::LocalAction(wire(4242), Arc::clone(&direct)),
+                Duration::from_secs(5)),
+            async {
+                peer.verify(json!([])).await;
+                let call = peer.read().await;
+                assert_eq!(call["id"], json!(4242));
+                peer.answer(4242, json!({"ok": true})).await;
+            }
+        );
+        assert_eq!(first, Ok(json!({"ok": true})));
+        assert!(direct.is_consumed());
+        let (duplicate, ()) = tokio::join!(
+            session.dispatch(4243, Dispatch::LocalAction(wire(4243), Arc::clone(&direct)),
+                Duration::from_secs(5)),
+            async { peer.verify(json!([])).await; }
+        );
+        assert_eq!(duplicate, Err(Failure::Rejected));
+        assert!(
+            timeout(Duration::from_millis(200), peer.read()).await.is_err(),
+            "a duplicate dispatch reached the Loader",
+        );
+
+        // Revocation after minting but before execution: fresh verification
+        // runs, then the epoch check rejects and no plugin call is written.
+        let revoked = Arc::new(mint(11));
+        assert_eq!(
+            scope.revoke_method_outcome(method, &args),
+            grants::RevokeOutcome::NotFound,
+        );
+        let (denied, ()) = tokio::join!(
+            session.call(method, args.clone(), session.local_action_approval(Arc::clone(&revoked))),
+            async { peer.verify(json!([])).await; }
+        );
+        assert_eq!(denied, Err(Failure::Rejected));
+        assert!(!revoked.is_consumed());
+        assert!(
+            timeout(Duration::from_millis(200), peer.read()).await.is_err(),
+            "a revoked ticket reached the Loader",
+        );
+
+        // A generation advance (page/account/game change) rejects tickets from
+        // the previous view before dispatch and writes nothing.
+        let stale = Arc::new(mint(11));
+        generation.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(
+            session.call(method, args.clone(), session.local_action_approval(Arc::clone(&stale))).await,
+            Err(Failure::Rejected),
+        );
+        assert!(
+            timeout(Duration::from_millis(200), peer.read()).await.is_err(),
+            "a stale-generation ticket reached the Loader",
+        );
+
+        tokio::join!(session.close(), peer.closed());
+    })
+    .await;
+}

@@ -11,7 +11,7 @@ here = Path(__file__).resolve().parent
 path = here / "bridge.py"
 source = path.read_text(encoding="utf-8-sig")
 main = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "main")
-names = {"message", "receive", "snapshot_done", "schedule", "stop", "settle", "terminated"}
+names = {"message", "receive", "snapshot_done", "schedule", "stop", "settle", "terminated", "policy"}
 callbacks = [n for n in main.body if isinstance(n, ast.FunctionDef) and n.name in names]
 if not names.issubset({n.name for n in callbacks}):
     raise RuntimeError("bridge callbacks have changed")
@@ -23,13 +23,16 @@ snippet = """def synthetic(buf, boot):
     prev_frame = None
     draw_start = 0.0
     interval_ms = 33
+    host_document = "https://aurora.invalid/"
+    document_sealed = False
+    source_token = "test-token"
     def begin_snapshot():
         nonlocal drawing
         drawing = True
 """
 for callback in callbacks:
     snippet += textwrap.indent(ast.get_source_segment(source, callback), "    ") + "\n"
-snippet += "    return message, receive, snapshot_done, begin_snapshot, lambda: drawing, terminated, lambda: terminal\n"
+snippet += "    return message, receive, snapshot_done, begin_snapshot, lambda: drawing, terminated, lambda: terminal, policy\n"
 compiled = compile(snippet, "isolated-bridge-callbacks", "exec")
 dispose_line = b'{"action":"dispose"}\n'
 
@@ -56,6 +59,9 @@ class Bridge(unittest.TestCase):
             timeout_add=timeout_add,
             io_add_watch=lambda *args: record("watch"),
         )
+        fake_webkit = NS(
+            PolicyDecisionType=NS(NEW_WINDOW_ACTION=1, NAVIGATION_ACTION=2, RESPONSE=3),
+        )
         env = dict(
             GLib=fake_glib, loop=NS(quit=lambda: record("quit")),
             os=NS(read=lambda fd, size: dispose_line), time=NS(monotonic=lambda: 10.0),
@@ -67,16 +73,21 @@ class Bridge(unittest.TestCase):
             _raw_frame=lambda *_: None,
             _png_rgba=lambda *_: b"",
             Gdk=None,
+            WebKit=fake_webkit,
         )
         self.env = env
         exec(compiled, env)
         (self.message, self.receive, self.finish, self.begin, self.drawing,
-         self.terminated, self.status) = env["synthetic"](
+         self.terminated, self.status, self.policy) = env["synthetic"](
             bytearray(buffered), {"name": "Fixture"}
         )
 
+    TOKEN = "test-token"
+
     def post(self, kind, **data):
-        raw = json.dumps(dict(type=kind, **data))
+        payload = dict(type=kind, **data)
+        payload.setdefault("__aurora_host", self.TOKEN)
+        raw = json.dumps(payload)
         self.message(None, NS(to_string=lambda: raw))
 
     def snapshot(self):
@@ -354,6 +365,68 @@ class Bridge(unittest.TestCase):
         before = list(self.trace)
         self.post("storage_sync", action="storage_sync", op="clear", key=None, val=None)
         self.assertEqual(self.trace, before)
+
+    def test_messages_without_the_per_document_token_are_never_dispatched(self):
+        self.start()
+        self.post("ready", __aurora_host="wrong")
+        self.post("call", id=1, __aurora_host=None)
+        self.post("dirty", __aurora_host="")
+        self.assertEqual(self.trace, [])
+        self.post("ready")
+        before = list(self.trace)
+        self.post("call", id=2, __aurora_host="another-document")
+        self.post("disposed", dismounted=True, revoked=None, __aurora_host="wrong")
+        self.assertEqual(self.trace, before)
+        # The accepted message is forwarded without the transport-only token.
+        self.post("call", id=3)
+        self.assertEqual(self.trace[-1], ("send", {"type": "call", "id": 3}, b""))
+
+    def test_only_the_host_document_may_navigate_once(self):
+        self.start()
+        K = self.env["WebKit"].PolicyDecisionType
+
+        class Decision:
+            def __init__(self, uri):
+                self.uri = uri
+                self.ignored = False
+            def ignore(self):
+                self.ignored = True
+            def get_navigation_action(self):
+                if self.uri is None:
+                    raise AttributeError("no navigation action")
+                return NS(get_request=lambda: NS(get_uri=lambda: self.uri))
+
+        # A foreign navigation is denied and does not consume the one slot.
+        d = Decision("https://evil.example/")
+        self.assertTrue(self.policy(None, d, K.NAVIGATION_ACTION))
+        self.assertTrue(d.ignored)
+        # The single allowed navigation is the host document itself.
+        d = Decision("https://aurora.invalid/")
+        self.assertFalse(self.policy(None, d, K.NAVIGATION_ACTION))
+        self.assertFalse(d.ignored)
+        # Everything a document could try afterwards is denied: redirect,
+        # link, subframe, reload, unknown action and file/about URLs.
+        for uri in ("https://aurora.invalid/", "https://evil.example/",
+                    "about:blank", "file:///etc/passwd", None):
+            with self.subTest(uri=uri):
+                d = Decision(uri)
+                self.assertTrue(self.policy(None, d, K.NAVIGATION_ACTION))
+                self.assertTrue(d.ignored)
+        # Popups/new windows never get a document, even to the host origin.
+        d = Decision("https://aurora.invalid/")
+        self.assertTrue(self.policy(None, d, K.NEW_WINDOW_ACTION))
+        self.assertTrue(d.ignored)
+        # Other decisions are left to WebKit's default handler.
+        d = Decision("https://aurora.invalid/")
+        self.assertFalse(self.policy(None, d, K.RESPONSE))
+        self.assertFalse(d.ignored)
+
+    def test_source_locks_frames_and_prints_the_document_token(self):
+        self.assertIn("frame-src 'none'", source)
+        self.assertIn("child-src 'none'", source)
+        self.assertIn("worker-src 'none'", source)
+        self.assertIn("window.__AURORA_HOST_TOKEN=", source)
+        self.assertIn("user_content_manager=manager", source)
 
 
 if __name__ == "__main__":

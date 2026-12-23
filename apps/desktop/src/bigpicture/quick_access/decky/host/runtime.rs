@@ -1457,7 +1457,8 @@ fn rpc<'a>(session: &'a Session, req: Request, approval: Approval, plugin: &Plug
     }
     if clash && (clash_logs_private(&req.method)
         || (!matches!(req.method.as_str(),"get_core_status"|"get_version"|"get_dashboard_list")
-            && !(own && redaction::clash_control_ack(&req.method) && matches!(approval,Approval::Confirmed(_))))
+            && !(own && redaction::clash_control_ack(&req.method)
+                && matches!(approval, Approval::Confirmed(_) | Approval::LocalAction(_))))
         || (!own && source == redaction::CLASH_PLUGIN)) {
         return Box::pin(async move { (id,Err(CallError::Service(t!("Permission denied")))) });
     }
@@ -1554,7 +1555,8 @@ fn can_dispatch_confirm(
     npu_locked: bool,
 ) -> bool {
     if npu_locked
-        || standard::HostSafetyPolicy::is_forbidden_npu_write(&req.method, &req.args)
+        || standard::HostSafetyPolicy::reserved_npu_method(&req.method)
+        || standard::HostSafetyPolicy::has_forbidden_npu_path_arg(&req.args)
         || process_guard::is_protected_termination_rpc(
             &req.method,
             &req.args,
@@ -1604,10 +1606,48 @@ impl GrantState {
         if !matches!(&req.target, RequestTarget::Loader) || fence.closed || fence.owner != Some(self.owner) {
             return None;
         }
+        // Clash's get_config never reaches its backend: rpc() substitutes the
+        // reviewed boolean getter for it. Mint the default read permit for
+        // that substitute so the same substitution also works without a
+        // repeated native prompt.
+        let (method, args) = if self.plugin.name == "Decky Clash ARM64"
+            && req.method == "get_config" && req.args.is_empty()
+        {
+            ("get_core_status", &[][..])
+        } else {
+            (req.method.as_str(), req.args.as_slice())
+        };
         self.scope.local_read_permit(
             self.owner, &self.plugin, Arc::clone(&self.bundle), self.policy_epoch?,
-            view.shared(), view.active(), Instant::now() + REVIEW_MAX, &req.method, &req.args,
+            view.shared(), view.active(), Instant::now() + REVIEW_MAX, method, args,
         )
+    }
+
+    /// Default (non-strict) capability authorization for one exact own-plugin
+    /// action. Only a real host-opened local view with a live Loader session
+    /// reaches this (fixture/preview/synthetic/ownerless never have a scope),
+    /// and `policy_epoch` is withheld in strict mode, so strict never mints a
+    /// permit. The permit is single-use and revalidated again at dispatch.
+    fn policy_action(
+        &self, req: &Request, fence: &ContextFence, view: &ViewGen,
+    ) -> Option<grants::LocalActionPermit> {
+        // Legacy API v0 kwargs calls keep their existing native review: the
+        // capability manifest only names api_version 1 packages, and the
+        // legacy dispatcher refuses action tickets outright.
+        if !matches!(&req.target, RequestTarget::Loader)
+            || fence.closed || fence.owner != Some(self.owner)
+        {
+            return None;
+        }
+        let target = fence.target();
+        let permit = self.scope.local_action_permit(
+            self.owner, &self.plugin, Arc::clone(&self.bundle), self.policy_epoch?,
+            view.shared(), view.active(), fence.generation(),
+            target.running_appid, target.viewed_appid,
+            Instant::now() + REVIEW_MAX, &req.method, &req.args,
+        )?;
+        permit.matches_context(fence.generation(), target.running_appid, target.viewed_appid)
+            .then_some(permit)
     }
 
     fn trusted_now(&self, req: &Request, trusted: &grants::SessionGrants) -> bool {
@@ -3955,7 +3995,8 @@ async fn serve<'a>(
                                 .and_then(|pid| u32::try_from(pid).ok());
                             let process_ctx = process_guard::ProcessContext::current(active_game_pid);
                             if standard::HostSafetyPolicy::is_npu_plugin(target_plugin)
-                                || standard::HostSafetyPolicy::is_forbidden_npu_write(target_method, &call_args)
+                                || standard::HostSafetyPolicy::reserved_npu_method(target_method)
+                                || standard::HostSafetyPolicy::has_forbidden_npu_path_arg(&call_args)
                                 || process_guard::is_protected_termination_rpc(
                                     target_method,
                                     &call_args,
@@ -4225,7 +4266,8 @@ async fn serve<'a>(
                             } else {
                                 Access::Denied
                             }
-                        } else if standard::HostSafetyPolicy::is_forbidden_npu_write(&req.method, &req.args)
+                        } else if standard::HostSafetyPolicy::reserved_npu_method(&req.method)
+                            || standard::HostSafetyPolicy::has_forbidden_npu_path_arg(&req.args)
                             || process_guard::is_protected_termination_rpc(&req.method, &req.args, &process_ctx).is_some()
                         {
                             Access::Denied
@@ -4290,6 +4332,21 @@ async fn serve<'a>(
                                     call_ids.insert(id, next_call);
                                     call_gens.insert(next_call, fence.generation());
                                     calls.insert(next_call, rpc(s, req, s.local_read_approval(permit), plugin, &info));
+                                    continue;
+                                }
+                                // Default (non-strict) consent only: the owner's
+                                // compiled per-plugin capability authorization
+                                // covers this exact own-plugin action. The permit
+                                // is single-use, bound to this view generation,
+                                // game/account context and fingerprint, and is
+                                // revalidated + spent at the Loader worker.
+                                if !reviewed_power && let Some(permit) = grants.as_ref()
+                                    .and_then(|g| g.policy_action(&req, &fence, &view_gen))
+                                {
+                                    next_call += 1;
+                                    call_ids.insert(id, next_call);
+                                    call_gens.insert(next_call, fence.generation());
+                                    calls.insert(next_call, rpc(s, req, s.local_action_approval(Arc::new(permit)), plugin, &info));
                                     continue;
                                 }
                                 // No session/persistent grant can submit an NPU write.
@@ -6085,7 +6142,8 @@ mod tests {
             args: vec![],
             target: RequestTarget::Loader,
         };
-        assert!(!standard::HostSafetyPolicy::is_forbidden_npu_write(&benign.method, &benign.args));
+        assert!(!standard::HostSafetyPolicy::reserved_npu_method(&benign.method));
+        assert!(!standard::HostSafetyPolicy::has_forbidden_npu_path_arg(&benign.args));
         assert!(!can_dispatch_confirm(&benign, None, None, true));
 
         let npu_write = Request {
@@ -6094,8 +6152,15 @@ mod tests {
             args: vec![json!("max")],
             target: RequestTarget::Loader,
         };
-        assert!(standard::HostSafetyPolicy::is_forbidden_npu_write(&npu_write.method, &npu_write.args));
+        assert!(standard::HostSafetyPolicy::reserved_npu_method(&npu_write.method));
         assert!(!can_dispatch_confirm(&npu_write, None, None, false));
+        // The same protected target reached through a benign method name is
+        // still denied by the path policy, not by the retired classifier.
+        assert_eq!(
+            standard::HostSafetyPolicy::base_access("Vela", "write_file", &[json!({"path": "/run/vela-npu/power/mode"})]),
+            Access::Denied
+        );
+        assert!(standard::HostSafetyPolicy::has_forbidden_npu_path_arg(&[json!({"path": "/run/vela-npu/power/mode"})]));
     }
 
     #[test]
