@@ -3,11 +3,11 @@
 
 #[path = "library_search_projection.rs"]
 mod projection;
-use projection::{AppId, Owner, Projection, Scope, Source, Visit, confirmed_rows};
+use projection::{AppId, Owner, Projection, Scope, Source, Visit, store_projection};
 
 use super::{
     BigPicture, Frame, Page, capsule, global_library_hits, heading,
-    shelf_hit, shelf_with_input, store_tile, with_library, with_store,
+    search_input_id, shelf_hit, shelf_with_input, store_tile, with_library, with_store,
 };
 use crate::bigpicture::focus::Place;
 use crate::bigpicture::paint::{self, Kind};
@@ -38,6 +38,7 @@ fn owner(bp: &BigPicture, f: &Frame) -> Owner {
 pub(in crate::bigpicture::screens) struct Entry {
     owner: Owner,
     visit: Visit,
+    transitioned: bool,
 }
 
 impl Entry {
@@ -54,10 +55,17 @@ impl Entry {
             *bp.scroller("global-library-hits") = Default::default();
             *bp.scroller("global-store-hits") = Default::default();
             *bp.scroller("page") = Default::default();
+            bp.focus.current = Some(search_input_id());
+            bp.focus.moved = true;
         } else if return_from_result && bp.focus.current.is_some() {
             bp.search_osk_open = false;
         }
-        Self { owner, visit }
+        Self { owner, visit, transitioned: changed || return_from_result }
+    }
+
+    /// A query/Back transition cannot consume stale A, X or click inputs.
+    pub(in crate::bigpicture::screens) fn accepts_inputs(&self) -> bool {
+        !self.transitioned
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -103,18 +111,20 @@ impl Entry {
             paint::pill(ui, &f.t, tab, None, label,
                 if scope == self.visit.scope { Kind::Primary } else { Kind::Secondary },
                 &hit, s, None);
-            if browse && hit.activated {
+            if browse && self.accepts_inputs() && hit.activated {
                 next_scope = scope;
             }
             x = tab.right() + gap;
         }
-        if next_scope != self.visit.scope {
+        let switched = next_scope != self.visit.scope;
+        if switched {
             self.visit.scope = next_scope;
-            // Rows revealed by a source change must not consume the same A/click.
-            ui.ctx().data_mut(|d| d.insert_temp(key(), self.visit));
             ui.ctx().request_repaint();
-            return tab_end - top;
         }
+        // Keep the real new view height; a retired short frame could clamp
+        // the page scroll. New rows are paint-only during the source switch.
+        let browse = browse && !switched;
+        let activate = browse && self.accepts_inputs();
         y = tab_end;
         if self.visit.scope == Scope::Friends {
             heading(ui, f, &mut y, t!("Friends"));
@@ -122,8 +132,11 @@ impl Entry {
         } else if !query.is_empty() {
             if self.visit.scope.shows(Source::Library) {
                 heading(ui, f, &mut y, t!("Library"));
-                let rows: Projection<LibraryHits> = if (!self.owner.demo && self.owner.account == 0)
-                    || with_library(f.app, f.actions, |lib, _| lib.collections_rev()).is_none()
+                let same_owner = with_library(f.app, f.actions, |lib, cx| {
+                    self.owner.demo || lib.managed_hidden(self.owner.account, cx.state.steam_id).is_some()
+                }) == Some(true);
+                let rows: Projection<LibraryHits> = if !same_owner
+                    || (!self.owner.demo && self.owner.account == 0)
                 {
                     Projection::Unavailable
                 } else if self.owner.online && !self.owner.demo && f.app.state.apps.is_none() {
@@ -147,7 +160,7 @@ impl Entry {
                             let (id, title, _) = &local[i];
                             let identity = self.visit.key(Source::Library, *id);
                             capsule(bp, ui, f, r, &hit, i.min(10), *id, title, "", false);
-                            if browse && hit.activated && self.allowed(bp, f, identity, epoch) {
+                            if activate && hit.activated && self.allowed(bp, f, identity, epoch) {
                                 bp.open(Page::Game(*id), f.now);
                                 // Do not poll Store or route a second result after navigation.
                                 ui.ctx().data_mut(|d| d.insert_temp(key(), self.visit));
@@ -170,20 +183,8 @@ impl Entry {
                     match with_store(f.app, f.actions, |st, cx| {
                         // search_for snapshots the response under its existing
                         // mutex and releases it before visibility/readback.
-                        match search_store(st, cx, &query, fresh) {
-                            None => Projection::Loading,
-                            Some(Err(error)) => Projection::Error(error),
-                            Some(Ok(items)) => {
-                                let mut seen = std::collections::HashSet::new();
-                                confirmed_rows(items, |item| {
-                                    if item.app_id == 0 || !seen.insert(item.app_id) {
-                                        Some(false)
-                                    } else {
-                                        st.shown(item.app_id)
-                                    }
-                                })
-                            }
-                        }
+                        let result = search_store(st, cx, &query, fresh);
+                        store_projection(result, |item| item.app_id, |id| st.shown(id))
                     }) {
                         None => Projection::Unavailable,
                         Some(result) => {
@@ -200,7 +201,7 @@ impl Entry {
                         for (i, r, mut hit) in tiles {
                             let item = &items[i];
                             let identity = self.visit.key(Source::Store, item.app_id);
-                            hit.activated &= browse && self.allowed(bp, f, identity, epoch);
+                            hit.activated &= activate && self.allowed(bp, f, identity, epoch);
                             let open = hit.activated;
                             store_tile(bp, ui, f, r, &hit, i, item, Some(true), false);
                             if open { break; }

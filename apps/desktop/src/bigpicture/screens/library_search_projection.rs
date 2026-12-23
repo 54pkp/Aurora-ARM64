@@ -46,7 +46,7 @@ pub(super) struct Owner {
 
 impl Owner {
     pub(super) fn can_read_store(&self) -> bool {
-        self.online && self.store_allowed && !self.demo
+        self.account != 0 && self.online && self.store_allowed && !self.demo
     }
 }
 
@@ -107,7 +107,8 @@ impl Visit {
             Source::Library => owner.account != 0 || owner.demo,
             Source::Store => owner.can_read_store(),
         };
-        eligible && key.app != 0 && key.generation == self.generation && self.scope.shows(key.source)
+        eligible && !query.is_empty() && key.app != 0 && key.generation == self.generation
+            && self.scope.shows(key.source)
             && self.owner.as_ref() == Some(owner) && self.query == query
             && self.edit_epoch == edit_epoch
     }
@@ -140,6 +141,31 @@ pub(super) fn confirmed_rows<T>(
         if pending { Projection::Loading } else { Projection::Empty }
     } else {
         Projection::Ready(items)
+    }
+}
+
+
+/// Preserve the provider's ranked order. Neither a repeated AppID nor an
+/// unknown visibility classification may introduce a new selectable result.
+pub(super) fn store_projection<T>(
+    response: Option<Result<Vec<T>, String>>,
+    mut app_id: impl FnMut(&T) -> AppId,
+    mut shown: impl FnMut(AppId) -> Option<bool>,
+) -> Projection<Vec<T>> {
+    match response {
+        None => Projection::Loading,
+        Some(Err(error)) => Projection::Error(error),
+        Some(Ok(items)) => {
+            let mut seen = std::collections::HashSet::new();
+            confirmed_rows(items, |item| {
+                let id = app_id(item);
+                if id == 0 || !seen.insert(id) {
+                    Some(false)
+                } else {
+                    shown(id)
+                }
+            })
+        }
     }
 }
 
@@ -227,5 +253,59 @@ mod tests {
         assert_eq!(confirmed_rows(vec![1, 2, 3], |x| match x {
             1 => Some(false), 2 => None, _ => Some(true),
         }), Projection::Ready(vec![3]));
+    }
+
+    #[test]
+    fn store_projection_distinguishes_pending_error_empty_and_provider_order() {
+        let ids = [9, 2, 2, 7, 0, 3, 3, 8];
+        let response = Some(Ok(ids.to_vec()));
+        assert_eq!(store_projection(response, |id| *id, |id| match id {
+            9 | 8 => Some(false), 7 => None, _ => Some(true),
+        }), Projection::Ready(vec![2, 3]));
+        assert_eq!(store_projection(None, |id: &u32| *id, |_| Some(true)), Projection::Loading);
+        assert_eq!(store_projection(Some(Err("offline".into())), |id: &u32| *id, |_| None),
+            Projection::Error("offline".into()));
+        assert_eq!(store_projection(Some(Ok(vec![])), |id: &u32| *id, |_| Some(true)),
+            Projection::Empty);
+        assert_eq!(store_projection(Some(Ok(vec![0, 7, 7])), |id| *id, |_| None),
+            Projection::Loading);
+    }
+
+    #[test]
+    fn same_final_query_edit_retires_old_row_before_debounce() {
+        let who = owner(7, "english");
+        let mut view = Visit::default();
+        view.sync(who.clone(), "Portal", 1, 1, false);
+        let old = view.key(Source::Store, 42);
+        view.store_polled();
+        assert_eq!(view.sync(who.clone(), "Portal", 2, 1, false), (true, false));
+        assert!(!view.current(old, &who, "Portal", 2));
+        assert!(view.fresh_store_slot());
+    }
+
+    #[test]
+    fn returned_anchor_cannot_survive_owner_or_query_changes() {
+        let who = owner(7, "english");
+        let mut view = Visit::default();
+        view.sync(who.clone(), "Portal", 1, 1, false);
+        view.scope = Scope::Library;
+        let anchor = view.key(Source::Library, 42);
+        assert_eq!(view.sync(who.clone(), "Portal", 1, 2, true), (false, true));
+        assert!(view.current(anchor, &who, "Portal", 1));
+        let other = owner(8, "english");
+        assert_eq!(view.sync(other.clone(), "Portal", 1, 3, true), (true, false));
+        assert!(!view.current(anchor, &other, "Portal", 1));
+        assert_eq!(view.scope, Scope::All);
+        assert_eq!(view.sync(other.clone(), "", 2, 3, false), (true, false));
+        assert!(!view.current(view.key(Source::Library, 42), &other, "", 2));
+    }
+
+    #[test]
+    fn no_owner_has_no_native_store_or_library_result_action() {
+        let who = owner(0, "english");
+        let mut view = Visit::default();
+        view.sync(who.clone(), "Portal", 1, 1, false);
+        assert!(!view.current(view.key(Source::Store, 42), &who, "Portal", 1));
+        assert!(!view.current(view.key(Source::Library, 42), &who, "Portal", 1));
     }
 }

@@ -1,0 +1,127 @@
+--- a/apps/desktop/src/bigpicture/screens.rs
++++ b/apps/desktop/src/bigpicture/screens.rs
+@@ -6,6 +6,7 @@
+ #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+ pub(crate) mod community_news;
+ pub(super) mod library_search;
++mod library_search_entry;
+ #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+ pub(super) mod controller_layout;
+ #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+@@ -8903,8 +8904,12 @@
+     {
+         return hits;
+     }
+-    *bp.scroller("global-library-hits") = Default::default();
+-    *bp.scroller("global-store-hits") = Default::default();
++    // The Steam source view retires scrollers when its query/owner changes.
++    // A Library refresh must not retire the same-query Store return anchor.
++    if !bp.is_steam_skin() {
++        *bp.scroller("global-library-hits") = Default::default();
++        *bp.scroller("global-store-hits") = Default::default();
++    }
+     let Some(hidden) = with_library(f.app, f.actions, |lib, _| lib.hidden_set()) else {
+         // Do not expose hidden titles when the per-account visibility data is unavailable.
+         return Default::default();
+@@ -9016,6 +9021,7 @@
+     let left = f.view.left() + f.pad;
+     let width = f.view.width() - 2.0 * f.pad;
+     let steam_skin = paint_steam_viewport_bg(ui, f, top);
++    let native = steam_skin.then(|| library_search_entry::Entry::prepare(bp, ui, f));
+     // Search a moment after typing stops.
+     debounce_store_query(&mut bp.submitted, bp.query.trim(), f.now - bp.query_changed);
+
+@@ -9058,7 +9064,9 @@
+     if hit.focused {
+         bp.focus.ring_around(field, field_r);
+     }
+-    if !bp.search_osk_open && ui.is_enabled() && (hit.activated || f.x) {
++    if !bp.search_osk_open && ui.is_enabled() && (hit.activated || f.x)
++        && native.as_ref().is_none_or(|entry| entry.accepts_inputs())
++    {
+         bp.search_osk_open = true;
+         bp.osk.reset_focus();
+     }
+@@ -9069,6 +9077,9 @@
+         bp.focus.current = Some(box_id);
+     }
+
++    if let Some(entry) = native {
++        return entry.draw(bp, ui, f, top, y, browse_hits, Store::search_for_view);
++    }
+     let query = bp.query.trim().to_owned();
+     if query.is_empty() {
+         return y - top;
+--- a/apps/desktop/src/builtin/store.rs
++++ b/apps/desktop/src/builtin/store.rs
+@@ -812,6 +812,17 @@
+         self.front_data()
+     }
+
++    /// Start a fresh generation in the existing Big Picture slot. A previous
++    /// async worker still owns its old Arc; no late write can reach this slot.
++    pub(crate) fn search_for_view(&mut self, ctx: &Ctx, query: &str, fresh: bool)
++        -> Option<Result<Vec<Item>, String>>
++    {
++        if fresh {
++            self.tv_search = None;
++        }
++        self.search_for(ctx, query)
++    }
++
+     /// Search results for `query` (asked once per new query).
+     pub(crate) fn search_for(&mut self, ctx: &Ctx, query: &str) -> Option<Result<Vec<Item>, String>> {
+         if !self.sync_locale(ctx) {
+--- a/apps/desktop/src/bigpicture/mod.rs
++++ b/apps/desktop/src/bigpicture/mod.rs
+@@ -3402,8 +3402,19 @@
+                             nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
+                             break;
+                         }
++                        let leaving_search = self.is_steam_skin() && self.page() == Page::Search;
+                         self.back(now);
+                         nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
++                        if self.is_steam_skin() && (leaving_search || self.page() == Page::Search) {
++                            // Retire old-frame A, movement and duplicate B on
++                            // either side of a native Search stack transition.
++                            press = false;
++                            dir = None;
++                            (x, y, lt, rt, lb, rb, start) = (false, false, false, false, false, false, false);
++                            stick_scroll = 0.0;
++                            ctx.request_repaint();
++                            break;
++                        }
+                     }
+                     Press::X => {
+                         x = true;
+@@ -5546,6 +5557,30 @@
+     }
+
+     #[test]
++    fn search_route_stack_restores_query_scroll_and_result_focus() {
++        let mut bp = BigPicture { active: true, ..Default::default() };
++        bp.tab = Tab::Library;
++        bp.open(Page::Search, 1.0);
++        bp.close_osk();
++        bp.query = "Portal".into();
++        bp.submitted = bp.query.clone();
++        let hit = egui::Id::unique(("bp-search-test-source", 42u32));
++        bp.focus.current = Some(hit);
++        bp.scroller("global-library-hits").pos = 90.0;
++        bp.scroller("page").pos = 40.0;
++        bp.open(Page::Game(42), 2.0);
++        bp.back(3.0);
++        assert_eq!(bp.page(), Page::Search);
++        assert_eq!(bp.query.as_str(), "Portal");
++        assert_eq!(bp.submitted.as_str(), "Portal");
++        assert_eq!(bp.focus.current, Some(hit));
++        assert_eq!(bp.scroller("global-library-hits").pos, 90.0);
++        assert_eq!(bp.scroller("page").pos, 40.0);
++        // The source view retires the OSK on a validated result return; the
++        // existing OSK test above/below still owns the first Back edge.
++    }
++
++    #[test]
+     fn toggle_osk_and_b_close_overlay_before_page_back() {
+         let mut bp = BigPicture { active: true, ..Default::default() };
+         bp.open(Page::Search, 1.0);

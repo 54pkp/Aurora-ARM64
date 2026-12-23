@@ -1,0 +1,13 @@
+# W63 Search wiring review handoff (W52-AF, slot-04)
+
+- Base: `bcc738f849d2e9401d1bbe770d004cec42e10584` with the two exclusive Search modules already present.
+- Reviewable, **not applied**: `docs/w63-search-wiring.patch` targets only `screens.rs`, `builtin/store.rs` and `bigpicture/mod.rs` (8 hunks). The two modules in this commit are its prerequisite.
+- Gate: #3 must first verify the current HEAD, clean tree, and all E/F and A/B file leases (especially the Downloads/Search `screens.rs` serial lease). Run `git apply --check --whitespace=error docs/w63-search-wiring.patch`; on drift stop and rebase/review the hunks rather than forcing application.
+- Route: existing Steam Game Mode header Search → native `Page::Search`; `search.all` / `/search/tab/All` describes this official reference, not a new URL handler. AuroraDefault retains the old page body; Web, OSK dispatch and real data authorization are unchanged.
+- All/Library/Store use the existing query/OSK; Friends is unavailable and never reads contacts. Library reuses `global_library_hits` matching/ranking, with the same-owner `managed_hidden` guard. No visibility snapshot or partial empty catalog is unavailable, not a claimed empty library.
+- Store reuses `Store::search_for` and its debounce, locale/cache and mutex. The adapter retires only its own prior query slot on a new generation; the remote ranked order is preserved, duplicate/zero AppIDs and denied/unknown rows cannot become buttons. Error, loading, empty and unavailable remain separate. No new backend or sort selector.
+- Result focus key includes generation/source/AppID. Query/owner changes retire anchors; category changes share the query but consume no underlying A; on Back the native page stack preserves query/scroll/focus, with old-frame duplicate B/A removed; same-query Library refresh no longer resets Store horizontal scroll.
+- I18n: no locale edits required; the 9 labels already exist in zh-CN/es/fr/ru (36 entries).
+- Offline pre-apply inspection: `python -B tools/w63_search_wiring_check.py` (static checks only, no application, network, or device).
+- Post-application verification belongs to separately authorized #3/CI: compile all modules, run 9 projection Rust fixtures + native stack fixture and existing OSK/back regression. Full input trace: A→B→A, owner/locale switch, identical AppID across sources, sorted/filtered results, B/Esc overlay first then result return, no action on stale keys, unknown providers.
+- This handoff intentionally has no real-account, Web, Cargo, target or device output. **HOLD** until shared review and compile; no UI/pixel PASS.

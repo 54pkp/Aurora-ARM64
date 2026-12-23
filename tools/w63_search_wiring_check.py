@@ -1,0 +1,100 @@
+"""Read-only pre-application guard for the W63 Search review patch."""
+from pathlib import Path
+import subprocess
+import re
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+BP = ROOT / "apps/desktop/src/bigpicture"
+SCREENS = BP / "screens.rs"
+ENTRY = BP / "screens/library_search_entry.rs"
+PROJECTION = BP / "screens/library_search_projection.rs"
+STORE = ROOT / "apps/desktop/src/builtin/store.rs"
+ROUTE = BP / "mod.rs"
+PATCH = ROOT / "docs/w63-search-wiring.patch"
+
+def read(path):
+    return path.read_text(encoding="utf-8")
+
+class SearchWiringPreflight(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.entry, cls.projection = read(ENTRY), read(PROJECTION)
+        cls.screens, cls.store, cls.route = read(SCREENS), read(STORE), read(ROUTE)
+        cls.patch = read(PATCH)
+
+    def test_patch_applies_cleanly_but_is_not_applied(self):
+        shared = {p.relative_to(ROOT).as_posix() for p in (SCREENS, STORE, ROUTE)}
+        self.assertEqual(set(re.findall(r"^--- a/(.+)$", self.patch, re.M)), shared)
+        self.assertEqual(set(re.findall(r"^\+\+\+ b/(.+)$", self.patch, re.M)), shared)
+        self.assertEqual(len(re.findall(r"^@@ ", self.patch, re.M)), 8)
+        subprocess.run(["git", "--no-optional-locks", "apply", "--check",
+                        "--whitespace=error", str(PATCH)], cwd=ROOT, check=True)
+        self.assertNotIn("mod library_search_entry;", self.screens)
+        self.assertNotIn("pub(crate) fn search_for_view", self.store)
+        self.assertNotIn("let leaving_search =", self.route)
+
+    def test_real_native_route_and_unchanged_legacy(self):
+        self.assertIn("Page::Search => search(bp, ui, f, top)", self.screens)
+        self.assertIn("bp.open(Page::Search, f.now)", read(BP / "steam_ui/chrome.rs"))
+        self.assertIn("let native = steam_skin.then(", self.patch)
+        self.assertIn("return entry.draw(bp, ui, f, top, y, browse_hits,", self.patch)
+
+    def test_same_query_and_source_identity(self):
+        for anchor in ("self.query != query", "self.edit_epoch != edit_epoch",
+                       "self.scope.shows(key.source)", "key.generation == self.generation",
+                       "self.owner.as_ref() == Some(owner)"):
+            self.assertIn(anchor, self.projection)
+        self.assertIn("self.visit.key(Source::Library", self.entry)
+        self.assertIn("self.visit.key(Source::Store", self.entry)
+        self.assertIn("bp.submitted != query", self.entry)
+        self.assertIn("debounce_store_query", self.patch)
+
+    def test_nonfabricated_library_sort_and_visibility(self):
+        hits = self.screens.split("fn global_library_hits(", 1)[1].split("#[cfg(test)]", 1)[0]
+        self.assertIn("rank_filtered_entries(raw, &mut rows", hits)
+        self.assertIn("hidden.contains(&e.app_id)", hits)
+        self.assertIn("lib.managed_hidden(self.owner.account, cx.state.steam_id)", self.entry)
+        self.assertIn("global_library_hits(bp, ui, f, &query)", self.entry)
+
+    def test_native_store_projection_and_statuses(self):
+        for status in ("Loading", "Error", "Empty", "Ready", "Unavailable"):
+            self.assertIn("Projection::" + status, self.entry + self.projection)
+        self.assertIn("rows.into_iter().filter(", self.projection)
+        self.assertIn("!seen.insert(id)", self.projection)
+        self.assertIn("store_projection(result, |item| item.app_id, |id| st.shown(id))", self.entry)
+        self.assertIn("self.tv_search = None;", self.patch)
+        self.assertIn("self.search_for(ctx, query)", self.patch)
+        self.assertIn("self.sync_locale(ctx)", self.store)
+
+    def test_existing_oskarbitration_and_back_anchor(self):
+        self.assertIn("shelf_hit(browse", self.entry)
+        self.assertIn("return_from_result && bp.focus.current.is_some()", self.entry)
+        self.assertIn("let activate = browse && self.accepts_inputs()", self.entry)
+        self.assertIn("native.as_ref().is_none_or(|entry| entry.accepts_inputs())", self.patch)
+        self.assertIn("leaving_search || self.page() == Page::Search", self.patch)
+        self.assertIn("fn toggle_osk_and_b_close_overlay_before_page_back", self.route)
+        self.assertIn("if !bp.is_steam_skin() {", self.patch)
+
+    def test_labels_all_four_existing_locales(self):
+        keys = ("All", "Library", "Store", "Friends", "Unavailable", "Store unavailable",
+                "Loading…", "No games found", "No matching games")
+        for lang in ("zh-CN", "es", "fr", "ru"):
+            locale = read(ROOT / "crates/i18n/locales" / (lang + ".toml"))
+            for key in keys:
+                self.assertIn('"' + key + '" =', locale, (lang, key))
+
+    def test_no_new_external_channel_or_mutation(self):
+        for forbidden in ("Command::", "StoreClient::", "std::fs", "f.app.state.friends",
+                          "send(", "https://", "http://"):
+            self.assertNotIn(forbidden, self.entry + self.projection)
+        self.assertIn("self.visit.scope == Scope::Friends", self.entry)
+        self.assertIn('notice(ui, f, &mut y, t!("Unavailable"), false)', self.entry)
+
+    def test_regression_fixtures_present_not_executed_by_this_script(self):
+        names = re.findall(r"#\[test\]\s*fn (\w+)\(", self.projection)
+        self.assertEqual(len(set(names)), 9)
+        self.assertIn("fn search_route_stack_restores_query_scroll_and_result_focus()", self.patch)
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
