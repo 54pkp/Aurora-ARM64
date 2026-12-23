@@ -1679,6 +1679,17 @@ impl Drop for TechPanel {
     fn drop(&mut self) { self.source.revoke(); }
 }
 
+fn next_p08_min_games(current: usize, candidate_counts: impl IntoIterator<Item = usize>) -> usize {
+    let mut steps = vec![0, 1, 2, 5, 10, 25, 50];
+    // A group drops out at count + 1, within the pointer control's range.
+    steps.extend(candidate_counts.into_iter()
+        .filter_map(|count| count.checked_add(1))
+        .filter(|step| (1..=4096).contains(step)));
+    steps.sort_unstable();
+    steps.dedup();
+    steps.into_iter().find(|&step| step > current).unwrap_or(0)
+}
+
 impl TechPanel {
     fn new(source: std::sync::Arc<services::tech::Source>, view_token: u64) -> Self {
         Self { source, view_token, entry: P08Entry::default(), open: false, preview: None, receipts: Default::default(),
@@ -1965,8 +1976,10 @@ impl TechPanel {
             if rows.button(qa_id("p08-next-min"), icons::LIST, t!("Next minimum game count"),
                 &filter.min_games.to_string(), false)
             {
-                filter.min_games = [0, 1, 2, 5, 10, 25, 50].into_iter()
-                    .find(|n| *n > filter.min_games).unwrap_or(0);
+                filter.min_games = next_p08_min_games(
+                    filter.min_games,
+                    preview.candidates().iter().map(|candidate| candidate.appids.len()),
+                );
             }
             if rows.button(qa_id("p08-hide"),icons::LIST,t!("Hide existing collections"),
                 if filter.hide_duplicates { t!("On") } else { t!("Off") }, false)
@@ -3213,6 +3226,59 @@ pub(super) mod native_modal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p08_min_games_cycles_fixed_and_candidate_breakpoints() {
+        let mut current = 0;
+        for expected in [1, 2, 5, 10, 25, 50, 2771, 3901, 0] {
+            current = next_p08_min_games(current, [3900, 2770, 2770, 0]);
+            assert_eq!(current, expected);
+        }
+    }
+
+    #[test]
+    fn p08_min_games_respects_manual_values_and_range_bounds() {
+        assert_eq!(next_p08_min_games(3000, [3900, 2770]), 3901);
+        assert_eq!(next_p08_min_games(4095, [4095]), 4096);
+        assert_eq!(next_p08_min_games(4095, [4096]), 0);
+        assert_eq!(next_p08_min_games(4096, [4095]), 0);
+        assert_eq!(next_p08_min_games(50, [usize::MAX, 4096]), 0);
+        let mut current = 0;
+        for expected in [1, 2, 5, 10, 25, 50, 0] {
+            current = next_p08_min_games(current, []);
+            assert_eq!(current, expected);
+        }
+    }
+
+    #[test]
+    fn p08_min_games_filters_preview_without_selection_or_import() {
+        use collection_preview::{CandidateInput, ManualPreview, PreviewError, PreviewFilter};
+
+        let inputs = [
+            CandidateInput { name: "Small".into(), category: None, appids: (1..=51).collect() },
+            CandidateInput { name: "Large".into(), category: None, appids: (1..=53).collect() },
+        ];
+        let visible = (1..=53).collect();
+        let mut preview = ManualPreview::new(41, Some(41), "Tech Collections", &visible, &[], &inputs)
+            .expect("authorized in-memory preview");
+        preview.set_filter(PreviewFilter { min_games: 50, ..Default::default() });
+
+        for (expected_min, expected_visible) in [(50, 2), (52, 1), (54, 0), (0, 2)] {
+            assert_eq!(preview.filter().min_games, expected_min);
+            assert_eq!(preview.filtered_candidates().len(), expected_visible);
+            assert_eq!(preview.candidates().len(), 2);
+            assert_eq!(preview.selected_count(), 0);
+            assert_eq!(preview.clone().commit_plan(41, &[]), Err(PreviewError::NothingSelected));
+
+            let mut filter = preview.filter().clone();
+            filter.min_games = next_p08_min_games(
+                filter.min_games,
+                preview.candidates().iter().map(|candidate| candidate.appids.len()),
+            );
+            preview.set_filter(filter);
+        }
+    }
+
     #[test]
     fn w26b_default_focus_distinguishes_host_detail_and_nonrecoverable() {
         assert_eq!(plugin_subpage_focus(true, Some(HOST_RECONNECT_FOCUS), None), "decky-host-reconnect");
