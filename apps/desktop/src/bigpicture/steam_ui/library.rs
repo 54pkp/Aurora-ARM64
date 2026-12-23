@@ -4376,7 +4376,9 @@ mod tests {
         // misleading wide image above remains unavailable to a portrait.
         let dense_ctx = egui::Context::default();
         dense_ctx.set_pixels_per_point(2.0);
-        item.app_id = 4_290_129;
+        // Keep this catalog mutation on a private app id: the shared art
+        // catalog must not race the w29 idle-portrait test (4_290_129).
+        item.app_id = 4_290_132;
         let catalog = ["standard/library_capsule.jpg", "dense/library_capsule_2x.jpg"].map(|path| art::CatalogPath {
             language: String::new(), path: path.into(), double_density: false, store_asset_mtime: None,
         });
