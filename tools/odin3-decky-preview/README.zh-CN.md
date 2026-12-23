@@ -56,3 +56,16 @@ python3 -B tools/odin3-decky-preview.py --root "$ESM_ROOT" --manifest "$INVENTOR
 脱敏取证使用同一现场尝试内的四个观测：请求、Loader 回包、渲染器接收结果、该次回复结算后的页面帧。每条带同一 `view` 代际和 `id` 的匿名序号、方法以及严格递增的 `seq`；不可把不同视图的相同数字 ID、其他方法或回复前的帧拼在一起。请求只记录无参/其他；回包只记录成功、失败、超时及布尔真/假、字段缺失、类型不符、非对象，没看到就留空。帧只记录 `device` 是否存在、`hasDeviceConfig` 及刷新率行是否可见，不能从回包推算；任一观测缺失或视图变化都不补标。
 
 两侧成功但支持位不同才查回包链；两侧均为 true 且本地状态门没开，先查原装页面状态，不怪转发；本地门也开启但仍无行，再查渲染/焦点。通用横幅、另一请求或旧视图都不是证据，行出现也不等于验收：仍需同视图打开并取消 `PanelCalibrationModal`，确认 0 写入。
+
+
+### 重放 qa-dsh41 的原装刷新率门控（不加载插件）
+
+```powershell
+node tools/odin3-decky-preview/p02b05-native-gate.mjs D:\Aurora-Tools\qa-evidence\qa-dsh41\01b-plugin-ui-insights.txt
+```
+
+Node.js 20+。输入只认 qa-dsh41 `SHA256SUMS.txt` 登记的原字节，拒绝替换件；不复制插件源码进仓。只在无外部能力的 VM 执行已审的现场 `dist/index.js:6845–6849` 原装 `PanelCalibration` 及 `:7117` 原装设置 `return` 中的子回调。JS 使用产品 `requests.js`；Rust 只按源码核对成功回包包络，未编译执行。原档无完整模块、`ConfigSection` 内部或异步设置状态，VM 把 `loaded`、传给子回调的对象独立指定，不模拟点击、React、焦点、可见帧或设备状态。
+
+本分支 `loader/standard.rs` 的 Loader 通用结果拆包及 `host/runtime.rs` 的通用回包不删改顶层 `panelCalibrationSupported`；Armada 特殊投影只针对 `get_initial_config`。合成 true 会让原装子回调构建 `display.label`，false（包括本仓预览假设备值）、缺失、嵌套 true、0 都不构建；错误和超时无成功设备对象。原装用 JS 真值判断，错误类型字符串 `"false"` 反而会构建，不能当布尔证据。显式 `loaded=false` 和非对象分支不调用子回调，不能从成功 RPC 推导页面已加载。
+
+qa-dsh41 只归档了行不可见、独立命令的 `supported=true` 和插件源码读取；`get_device_config` 的同次结果缺失。插件 `get_device_config` 通过 `build_device_config`，捕获的 `panel_calibration` 失败路径可退回 false，独立读数不能排除这条路径。宿主降级提示也不能替代设备回包证据。**P02b.05 仍 BLOCKED，无产品补丁。** 下次授权 QA 固定同一构建/插件、后端进程和同一视图代际：自然触发无参读取，记录匿名 ID/顺序、Loader 与渲染器分类（仅 true/false/缺失/错型/失败/超时）、回包后的 `device` 存在及 `hasDeviceConfig` 与行结果。Loader false 再查该次 helper 退出/支持类别；两侧 true 则查原装状态交接及实际行。不要记录原回包、直调 RPC、强造条目或点保存。
