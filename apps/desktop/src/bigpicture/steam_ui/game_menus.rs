@@ -1624,7 +1624,11 @@ fn paint_property_language(
     // Gamepad fields cap the trailing control at half the inner row (P13).
     // Keep the established wide well preference; narrow rows preserve label space.
     let value_w = (rect.width() * 0.35).max(96.0 * s).min(value_max * 0.5);
-    let center = pos2(rect.right() - pad - value_w * 0.5, rect.center().y);
+    // In the narrow half-row case value_w is exactly half of the inner row:
+    // the well meets the row centre. The two f32 subtractions below can round
+    // a few ULPs left of centre, so clamp the centre to the right half.
+    let center_x = (rect.right() - pad - value_w * 0.5).max(rect.center().x + value_w * 0.5);
+    let center = pos2(center_x, rect.center().y);
     let well = Rect::from_center_size(center, vec2(value_w, (40.0 * s).min(rect.height() - 2.0 * s)));
     p.rect_filled(well, primitives::corner_radius(2.0 * s), Color32::from_rgb(0x44, 0x46, 0x4d));
     if hit.focused {
