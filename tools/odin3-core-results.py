@@ -110,6 +110,7 @@ REQUIRED = {
         "bigpicture::quick_access::decky::host::runtime::turnip_read_ingress::tests::turnip_ingress_reservation_requires_live_owner_and_matching_running_and_viewed_game",
         "bigpicture::quick_access::decky::host::runtime::turnip_read_opt_in::turnip_opt_in_rejects_clock_reversals_without_restoring_used_review",
         "bigpicture::quick_access::decky::management::tests::d0411_zip_confirm_stale_loader_source_never_publishes_or_reloads",
+        "bigpicture::quick_access::decky::management::tests::d0411_zip_confirm_disabled_loader_source_never_publishes_or_reloads",
         "bigpicture::steam_skin_settings::tests::launcher_settings_dividers_align_to_unzoomed_page_padding",
         "bigpicture::steam_ui::chrome_paint::tests::optional_cells_at_logical_dpi_fit_without_a_resolution_or_skin_cutoff",
         "bigpicture::steam_ui::chrome_paint::tests::live_edges_follow_logical_room_and_actual_text_not_reference_offsets",

@@ -307,6 +307,8 @@ const D0411_SIBLING_DIR: &str = "d0411-sibling";
 enum D0411Reply {
     Import,
     SourceVersionChanged,
+    SourceMemoryDisabled,
+    SourceSettingsDisabled,
     ImportPreviousVersion,
     ImportThenStaleCatalog,
     ImportDisabledCandidate,
@@ -512,7 +514,9 @@ impl D0411Fixture {
     fn snapshot(&self, version: &str) -> Value {
         // A disk-like plugin inventory can still claim the current package is
         // enabled. The separate Loader setting is not derived from that list.
-        let disabled_plugins = if self.reply == D0411Reply::ImportSettingsDisabledCandidate {
+        let disabled_plugins = if self.reply == D0411Reply::ImportSettingsDisabledCandidate
+            && version == D0411_NEXT_VERSION
+        {
             json!([&self.name])
         } else {
             json!([])
@@ -644,7 +648,13 @@ impl D0411Fixture {
         } else {
             "1.0.0"
         };
-        manage::tests::d0411_inspect_on_loopback(&self.snapshot(version)).await
+        let mut fresh = self.snapshot(version);
+        match self.reply {
+            D0411Reply::SourceMemoryDisabled => fresh["plugins"][0]["disabled"] = json!(true),
+            D0411Reply::SourceSettingsDisabled => fresh["disabled_plugins"] = json!([&self.name]),
+            _ => {}
+        }
+        manage::tests::d0411_inspect_on_loopback(&fresh).await
     }
 
     pub(super) async fn catalog(&self, order: &[String]) -> Option<Catalog> {
@@ -978,9 +988,8 @@ async fn d0411_zip_review_cancel_preserves_disk_and_saved_grants() {
     assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
-async fn d0411_zip_confirm_stale_loader_source_never_publishes_or_reloads() {
-    let fixture = D0411Fixture::new("D0411 Fixture Changed Source", D0411Reply::SourceVersionChanged);
+async fn d0411_reject_changed_source(name: &str, reply: D0411Reply) {
+    let fixture = D0411Fixture::new(name, reply);
     let before = fixture.prewrite_evidence();
     let ctx = d0411_ui_context();
     let backend = StageBackend::Isolated(Some(fixture.clone()));
@@ -998,6 +1007,21 @@ async fn d0411_zip_confirm_stale_loader_source_never_publishes_or_reloads() {
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn d0411_zip_confirm_stale_loader_source_never_publishes_or_reloads() {
+    d0411_reject_changed_source("D0411 Fixture Changed Source", D0411Reply::SourceVersionChanged).await;
+}
+
+#[tokio::test]
+async fn d0411_zip_confirm_disabled_loader_source_never_publishes_or_reloads() {
+    for (name, reply) in [
+        ("D0411 Fixture Newly Disabled Memory", D0411Reply::SourceMemoryDisabled),
+        ("D0411 Fixture Newly Disabled Settings", D0411Reply::SourceSettingsDisabled),
+    ] {
+        d0411_reject_changed_source(name, reply).await;
+    }
 }
 
 #[tokio::test]

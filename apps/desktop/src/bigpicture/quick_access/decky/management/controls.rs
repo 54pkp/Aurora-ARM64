@@ -831,6 +831,9 @@ impl Catalog {
             return Err(staging::StageError::ReadOnlyLocked);
         }
         let version = entry.version.clone().ok_or(staging::StageError::PreconditionChanged)?;
+        if !self.state.lists_enabled_version(&entry.name, &version) {
+            return Err(staging::StageError::PreconditionChanged);
+        }
         Ok((entry.name.clone(), version))
     }
 
@@ -973,7 +976,8 @@ impl Catalog {
                 {
                     rows.note(&t!("Verified package #{hash}", hash = short_hash(&record.active.sha256)));
                 }
-                if rows.button(
+                // ZIP upgrade includes a Loader reload; enabling is a separate native action.
+                if !entry.disabled && rows.button(
                     selected_id(entry).with("update"),
                     icons::DOWNLOAD,
                     t!("Update plugin"),

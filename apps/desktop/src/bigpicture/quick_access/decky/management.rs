@@ -1830,15 +1830,13 @@ impl Management {
         self.stage_view = Some(stage_view.clone());
         let task = rt.spawn(async move {
             // Recheck the reviewed source independently of disk before publishing
-            // an upgrade. A Loader catalog is not proof of backend health.
+            // an upgrade. The reviewed action reloads code, so a newly disabled
+            // source cannot authorize it. A catalog is not backend health.
             let source_matches = operation != staging::Operation::Upgrade
                 || if backend.available() && stage_view.load(Ordering::Acquire) {
                     if let Some((name, version)) = upgrade_source {
                         backend.inspect_upgrade_source().await.is_ok_and(|state| {
-                            manage::is_supported_loader_version(state.loader_version())
-                                && state.plugins().iter().any(|entry| {
-                                    entry.name == name && entry.version.as_deref() == Some(version.as_str())
-                                })
+                            state.lists_enabled_version(&name, &version)
                         })
                     } else {
                         false
@@ -1925,7 +1923,7 @@ impl Management {
                                 // Publish no catalog if versions or on-disk code/generation
                                 // disagree. Even agreement is not backend readiness.
                                 let matches = catalog.as_ref().is_some_and(|current| {
-                                    current.state.confirms_staged_reload(&outcome.plugin_name, &outcome.active.version)
+                                    current.state.lists_enabled_version(&outcome.plugin_name, &outcome.active.version)
                                         && current.staging.as_ref()
                                             .is_some_and(|state| witness.matches_published(state, outcome))
                                 });

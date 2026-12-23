@@ -148,8 +148,9 @@ impl Snapshot {
         &self.plugins
     }
 
-    // Loader metadata for the current transaction only. Not a backend heartbeat.
-    pub(in super::super) fn confirms_staged_reload(&self, name: &str, version: &str) -> bool {
+    // Require both the raw Loader inventory and saved disable settings.
+    // This is metadata, not a backend heartbeat.
+    pub(in super::super) fn lists_enabled_version(&self, name: &str, version: &str) -> bool {
         is_supported_loader_version(self.loader_version())
             && self.memory_disabled.get(name) == Some(&false)
             && self.plugins().iter().any(|p| {
@@ -634,7 +635,7 @@ async fn staged_reload_write_on(
         while !wire.observed { wire.receive(None).await?; }
         wire.expected = None;
         let state = wire.snapshot().await?;
-        if !state.confirms_staged_reload(name, version) {
+        if !state.lists_enabled_version(name, version) {
             return Err(Failure::Unavailable);
         }
         Ok(ReloadWriteReceipt::ConfirmedBackendUnknown)
