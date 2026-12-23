@@ -3015,8 +3015,20 @@ mod tests {
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
-        // Include non-monotonic moves and a pending frame after a ready game.
-        for (frame, i, ready) in [(0, 0, true), (1, 1, false), (2, 1, true), (3, 2, true), (4, 0, true)] {
+        // CSS parent stage is 100vh - 50px at the live Home CSS unit.
+        // Check the emitted mesh independently of the decode-key helper:
+        // 1009 and 1020 happen to share a bucket, but not a mask.
+        let stage_height = screen.height() - 50.0 * 1.42;
+        // Include non-monotonic moves, a pending frame after a ready game,
+        // and valid focused games while the content stage is scrolled.
+        for (frame, i, ready, scroll_y) in [
+            (0, 0, true, 0.0),
+            (1, 1, false, 0.0),
+            (2, 1, true, 80.0),
+            (3, 2, true, 0.0),
+            (4, 0, true, 120.0),
+            (5, 2, true, 48.0),
+        ] {
             loader.assets.lock().unwrap()[i].1 =
                 if ready { HeroTestState::Ready(100 + i as u64) } else { HeroTestState::Pending };
             let now = f64::from(frame);
@@ -3027,7 +3039,7 @@ mod tests {
                     bp.focus.current = Some(model.carousel[i].focus_id);
                     bp.focus.begin(ui, None, false);
                     draw_inner_with_art(&mut bp, ui, HomeDrawInput {
-                        view, top: view.top(), scale: 1.5, now, lb: false, rb: false, start: false,
+                        view, top: view.top() - scroll_y, scale: 1.5, now, lb: false, rb: false, start: false,
                         glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
                     }, &model, HomeBackdropStyle::Live, None, None);
                 },
@@ -3037,6 +3049,29 @@ mod tests {
             let painted: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
                 Shape::Mesh(m) if matches!(m.texture_id, egui::TextureId::Managed(100..=102)) => {
                     assert!(m.vertices.iter().any(|v| v.pos.y < view.top()), "no extra sliced wash");
+                    let stage_top = screen.top() - scroll_y;
+                    let stage_bottom = stage_top + stage_height;
+                    let visible_top = screen.top();
+                    // The top of this clipped raster is still within the first
+                    // CSS ramp. Squaring the unclipped alpha models both masks.
+                    let single = 0.85 + 0.15 * (visible_top - stage_top) / (0.25 * stage_height);
+                    let top_alpha = (single * single * 255.0).round() as u8;
+                    let row = |y: f32, alpha: u8| m.vertices.iter().any(|v|
+                        (v.pos.y - y).abs() < 0.01 && v.color.a() == alpha);
+                    assert!(row(visible_top, top_alpha), "the clip must not restart the nested masks");
+                    assert!(row(stage_top + 0.9 * stage_height, 64), "double fade midpoint");
+                    assert!(row(stage_bottom, 0), "stage fade ends before the footer");
+                    // Fixture Hero is wider than the stage; its cover crop uses
+                    // all the source height and crops only centered horizontal UV.
+                    let crop_x = (screen.width() / stage_height) / (1536.0 / 496.0);
+                    assert!(m.vertices.iter().all(|v| {
+                        let expected_u = (1.0 - crop_x) * 0.5
+                            + (v.pos.x - view.left()) / view.width() * crop_x;
+                        let expected_v = (v.pos.y - stage_top) / stage_height;
+                        screen.contains(v.pos) && v.pos.y <= stage_bottom + 0.01
+                            && (v.uv.x - expected_u).abs() < 0.0001
+                            && (v.uv.y - expected_v).abs() < 0.0001
+                    }), "no stretch or UV restart after vertical scroll");
                     Some(m.texture_id)
                 }
                 _ => None,
