@@ -349,20 +349,24 @@ fn named_cached_game_art(
     app: model::AppId, kind: CachedArtwork, lang: &str,
 ) -> Option<String> {
     let suffix = if lang.is_empty() { String::new() } else { format!("_{lang}") };
-    for dpi_suffix in ["", "_2x"] {
-        for base in kind.names() {
-            for ext in ART_EXTS {
-                let name = format!("{base}{suffix}{dpi_suffix}.{ext}");
-                let nested = safe_dir.then(|| dir.join(&name));
-                let flat = cache.join(format!("{app}_{name}"));
-                for path in nested.into_iter().chain(std::iter::once(flat))
-                    .chain(hashes.iter().map(|folder| folder.join(&name))) {
-                    if let Some(value) = valid_game_art(path, kind) { return Some(value); }
+    let filenames = ["", "_2x"].into_iter().flat_map(|dpi_suffix| {
+        kind.names().iter().copied().flat_map(move |base| ART_EXTS.map(|ext| (base, dpi_suffix, ext)))
+    }).map(|(base, dpi_suffix, ext)| format!("{base}{suffix}{dpi_suffix}.{ext}"));
+
+    // Within each locale, finish the modern app directory (including its
+    // hashed folders) before falling back to a legacy flat cache entry.
+    if safe_dir {
+        for name in filenames.clone() {
+            for folder in std::iter::once(dir).chain(hashes.iter().map(|path| path.as_path())) {
+                if let Some(value) = valid_game_art(folder.join(&name), kind) {
+                    return Some(value);
                 }
             }
         }
     }
-    None
+    filenames.into_iter().find_map(|name| {
+        valid_game_art(cache.join(format!("{app}_{name}")), kind)
+    })
 }
 
 /// Shared portrait-only order for Steam Home and Library: a verified local
@@ -585,7 +589,9 @@ mod tests {
         std::fs::create_dir_all(&grid).unwrap();
         let image = image::RgbImage::new(60, 90);
         image.save(grid.join("42p.png")).unwrap();
-        image.save(hashed.join("library_capsule_schinese_2x.jpg")).unwrap();
+        let modern = hashed.join("library_capsule_schinese_2x.jpg");
+        image.save(&modern).unwrap();
+        image.save(nested.with_file_name("42_library_600x900_schinese.jpg")).unwrap();
         image.save(nested.join("library_600x900_english.jpg")).unwrap();
         // A valid exact relative path that the generic hex-folder scan
         // cannot discover, so the result proves the second exact candidate.
@@ -602,9 +608,13 @@ mod tests {
         assert!(portrait_file(root, 7, 42, "schinese", &catalog).unwrap().ends_with("/userdata/7/config/grid/42p.png"));
         // A missing first catalog path must not hide the second real portrait.
         assert!(portrait_file(root, 8, 42, "schinese", &catalog).unwrap().ends_with("/locale-exact/library_capsule_schinese_2x.jpg"));
-        // Even when the catalog only knows English, prefer a named local match
-        // for the active language. Without such a match prefer English.
-        assert!(portrait_file(root, 8, 42, "schinese", &only_english).unwrap().ends_with("/library_capsule_schinese_2x.jpg"));
+        // A named modern portrait wins over a flat legacy candidate for the
+        // same language; either still outranks the specified English version.
+        assert!(portrait_file(root, 8, 42, "schinese", &only_english).unwrap()
+            .ends_with(&format!("/{hash}/library_capsule_schinese_2x.jpg")));
+        std::fs::remove_file(modern).unwrap();
+        assert!(portrait_file(root, 8, 42, "schinese", &only_english).unwrap()
+            .ends_with("/42_library_600x900_schinese.jpg"));
         assert!(portrait_file(root, 8, 42, "french", &only_english).unwrap().ends_with("/library_600x900_english.jpg"));
         assert!(portrait_file(root, 7, 43, "schinese", &catalog).is_none());
         assert!(exact_cached_game_art(&nested, &format!("https://example.invalid/43/{valid}"), true).is_none());
