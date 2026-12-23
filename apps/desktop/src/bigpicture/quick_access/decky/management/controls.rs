@@ -812,7 +812,7 @@ impl Catalog {
         Ok(name.to_owned())
     }
 
-    pub(super) fn update_target(&self, selected: Option<usize>) -> Result<String, staging::StageError> {
+    pub(super) fn update_target(&self, selected: Option<usize>) -> Result<(String, String), staging::StageError> {
         let index = selected.ok_or(staging::StageError::NotInstalled)?;
         let entry = self
             .entries()
@@ -821,16 +821,17 @@ impl Catalog {
         if staging::is_npu_locked(&entry.name) {
             return Err(staging::StageError::ReadOnlyLocked);
         }
-        if !self.complete() {
+        if !self.complete() || !loader_supported(&self.state) {
             return Err(staging::StageError::PreconditionChanged);
         }
-        let (_, plugin) = self
+        let (entry, plugin) = self
             .plugin(index)
             .map_err(|_| staging::StageError::PreconditionChanged)?;
         if staging::is_npu_locked(&plugin.name) {
             return Err(staging::StageError::ReadOnlyLocked);
         }
-        Ok(entry.name.clone())
+        let version = entry.version.clone().ok_or(staging::StageError::PreconditionChanged)?;
+        Ok((entry.name.clone(), version))
     }
 
     pub(super) fn details(&self, rows: &mut DrawerRows<'_>, selected: Selection) -> Option<Intent> {

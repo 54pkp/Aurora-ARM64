@@ -368,7 +368,7 @@ struct StagePending {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ZipPickerMode {
     Install,
-    Upgrade { plugin_name: String },
+    Upgrade { plugin_name: String, expected_version: String },
 }
 
 struct ZipPicker {
@@ -808,6 +808,14 @@ impl StageBackend {
             Self::Isolated(fixture) => fixture.as_ref()
                 .ok_or(staging::StageError::PreconditionChanged)?
                 .restore(lifecycle, receipt, witness, owner),
+        }
+    }
+
+    async fn inspect_upgrade_source(&self) -> Result<manage::Snapshot, Failure> {
+        match self {
+            Self::Live => manage::inspect().await,
+            #[cfg(test)]
+            Self::Isolated(fixture) => fixture.as_ref().ok_or(Failure::Session)?.upgrade_source().await,
         }
     }
 
@@ -1621,7 +1629,7 @@ impl Management {
         if self.has_in_flight() || !self.is_open() || !backend.available() {
             return;
         }
-        if let ZipPickerMode::Upgrade { plugin_name } = &mode
+        if let ZipPickerMode::Upgrade { plugin_name, .. } = &mode
             && is_npu_protected(plugin_name)
         {
             self.notice = Notice::ReadOnlyLocked;
@@ -1643,9 +1651,15 @@ impl Management {
                         .ok_or(staging::StageError::PreconditionChanged)?;
                     match mode {
                         ZipPickerMode::Install => lifecycle.preview_install_zip(&zip_path),
-                        ZipPickerMode::Upgrade { plugin_name } => {
+                        ZipPickerMode::Upgrade { plugin_name, expected_version } => {
                             let dir_name = lifecycle.find_plugin_dir(&plugin_name)?;
-                            lifecycle.preview_upgrade_zip(&zip_path, &dir_name)
+                            let plan = lifecycle.preview_upgrade_zip(&zip_path, &dir_name)?;
+                            if !plan.preview().current.as_ref().is_some_and(|current| {
+                                current.name == plugin_name && current.version == expected_version
+                            }) {
+                                return Err(staging::StageError::PreconditionChanged);
+                            }
+                            Ok(plan)
                         }
                     }
                 });
@@ -1787,9 +1801,13 @@ impl Management {
         if self.has_in_flight() || !self.is_open() || !backend.available() {
             return;
         }
-        let (locked, operation) = {
+        let (locked, operation, upgrade_source) = {
             let preview = plan.preview();
-            (preview.touches_protected_package(), preview.operation)
+            (
+                preview.touches_protected_package(),
+                preview.operation,
+                preview.current.as_ref().map(|p| (p.name.clone(), p.version.clone())),
+            )
         };
         if locked {
             drop(plan);
@@ -1811,7 +1829,24 @@ impl Management {
         let stage_view = Arc::new(AtomicBool::new(true));
         self.stage_view = Some(stage_view.clone());
         let task = rt.spawn(async move {
-            let reply = if !backend.available() || !stage_view.load(Ordering::Acquire) {
+            // Recheck the reviewed source independently of disk before publishing
+            // an upgrade. A Loader catalog is not proof of backend health.
+            let source_matches = operation != staging::Operation::Upgrade
+                || if backend.available() && stage_view.load(Ordering::Acquire) {
+                    if let Some((name, version)) = upgrade_source {
+                        backend.inspect_upgrade_source().await.is_ok_and(|state| {
+                            manage::is_supported_loader_version(state.loader_version())
+                                && state.plugins().iter().any(|entry| {
+                                    entry.name == name && entry.version.as_deref() == Some(version.as_str())
+                                })
+                        })
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+            let reply = if !source_matches || !backend.available() || !stage_view.load(Ordering::Acquire) {
                 StageReply::Committed {
                     operation,
                     result: Err(staging::StageError::PreconditionChanged),
@@ -2151,7 +2186,7 @@ impl Management {
         let mut next_dir: Option<PathBuf> = None;
         let mut picked: Option<(PathBuf, ZipPickerMode)> = None;
         if let Some(picker) = &self.zip_picker {
-            if let ZipPickerMode::Upgrade { plugin_name } = &picker.mode {
+            if let ZipPickerMode::Upgrade { plugin_name, .. } = &picker.mode {
                 rows.note(plugin_name);
             }
             rows.note(&picker.current_dir.display().to_string());
@@ -2189,6 +2224,35 @@ impl Management {
             return Some(Navigation::Focus(BACK));
         }
         None
+    }
+
+    fn select_management_item(&mut self, selected: Selection) -> Navigation {
+        self.selected = Some(selected);
+        self.suppress = true;
+        Navigation::Focus(BACK)
+    }
+
+    fn open_upgrade_picker(
+        &mut self, open: impl FnOnce(ZipPickerMode) -> Option<ZipPicker>,
+    ) -> Option<Navigation> {
+        let catalog = self.catalog.as_ref()?;
+        let runtime_index = self.selected.and_then(Selection::runtime);
+        match catalog.update_target(runtime_index) {
+            Ok((plugin_name, expected_version)) => {
+                if let Some(picker) = open(ZipPickerMode::Upgrade { plugin_name, expected_version }) {
+                    self.zip_picker = Some(picker);
+                    self.suppress = true;
+                } else {
+                    self.notice = Notice::StageFailed(StageFailure::Other);
+                }
+            }
+            Err(err) => {
+                self.notice = notice_for_stage_error(&err);
+                self.selected = None;
+                self.list = None;
+            }
+        }
+        Some(Navigation::Focus(BACK))
     }
 
     pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, f: &mut Frame<'_>) -> Option<Navigation> {
@@ -2677,11 +2741,7 @@ impl Management {
                 Some(Navigation::Focus(BACK))
             }
             controls::Intent::StageStoreUpdate(_) => None,
-            controls::Intent::Select(index) => {
-                self.selected = Some(index);
-                self.suppress = true;
-                Some(Navigation::Focus(BACK))
-            }
+            controls::Intent::Select(index) => Some(self.select_management_item(index)),
             controls::Intent::Review(choice) => {
                 let catalog = self.catalog.as_ref()?;
                 let runtime_index = self.selected.and_then(Selection::runtime);
@@ -2715,28 +2775,7 @@ impl Management {
                     }
                 }
             }
-            controls::Intent::Update => {
-                let catalog = self.catalog.as_ref()?;
-                let runtime_index = self.selected.and_then(Selection::runtime);
-                match catalog.update_target(runtime_index) {
-                    Ok(plugin_name) => {
-                        if let Some(picker) = ZipPicker::open(ZipPickerMode::Upgrade { plugin_name }) {
-                            self.zip_picker = Some(picker);
-                            self.suppress = true;
-                            Some(Navigation::Focus(BACK))
-                        } else {
-                            self.notice = Notice::StageFailed(StageFailure::Other);
-                            Some(Navigation::Focus(BACK))
-                        }
-                    }
-                    Err(err) => {
-                        self.notice = notice_for_stage_error(&err);
-                        self.selected = None;
-                        self.list = None;
-                        Some(Navigation::Focus(BACK))
-                    }
-                }
-            }
+            controls::Intent::Update => self.open_upgrade_picker(ZipPicker::open),
             controls::Intent::Rollback => {
                 let catalog = self.catalog.as_ref()?;
                 let runtime_index = self.selected.and_then(Selection::runtime);

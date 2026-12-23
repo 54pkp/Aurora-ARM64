@@ -306,6 +306,7 @@ const D0411_SIBLING_DIR: &str = "d0411-sibling";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum D0411Reply {
     Import,
+    SourceVersionChanged,
     ImportPreviousVersion,
     ImportThenStaleCatalog,
     ImportDisabledCandidate,
@@ -637,6 +638,15 @@ impl D0411Fixture {
         }
     }
 
+    pub(super) async fn upgrade_source(&self) -> Result<manage::Snapshot, Failure> {
+        let version = if self.reply == D0411Reply::SourceVersionChanged {
+            "1.1.0"
+        } else {
+            "1.0.0"
+        };
+        manage::tests::d0411_inspect_on_loopback(&self.snapshot(version)).await
+    }
+
     pub(super) async fn catalog(&self, order: &[String]) -> Option<Catalog> {
         self.catalog_reads.fetch_add(1, Ordering::SeqCst);
         let state = self.lifecycle().load_state().ok()?;
@@ -701,7 +711,23 @@ fn d0411_draw_stage_route(
         } else if page.zip_picker.is_some() {
             page.show_stage_zip_picker(&mut rows, ctx.clone(), protected_frame, backend.clone(), &rt)
         } else {
-            None
+            let blocked = protected_frame || std::mem::take(&mut page.suppress) || ctx.current_pass_index() != 0;
+            let intent = if let Some(selected) = page.selected {
+                page.catalog.as_ref().and_then(|catalog| catalog.details(&mut rows, selected))
+            } else {
+                controls::list(&mut rows, page.notice, None, page.catalog.as_ref(), true,
+                    controls::UpdateCheckView { checking: false, failed: false, candidates: None },
+                    controls::OverlapContext::default())
+            };
+            match intent.filter(|_| !blocked) {
+                Some(controls::Intent::Select(selected)) => Some(page.select_management_item(selected)),
+                Some(controls::Intent::Update) => {
+                    let StageBackend::Isolated(Some(fixture)) = &backend else { unreachable!() };
+                    let root = fs::canonicalize(fixture.home.path()).unwrap();
+                    page.open_upgrade_picker(|mode| Some(ZipPicker::open_at(mode, root)))
+                }
+                _ => None,
+            }
         };
         if ctx.current_pass_index() == 0 {
             navigation = output;
@@ -715,15 +741,32 @@ fn d0411_draw_stage_route(
 async fn d0411_prepare_upgrade(page: &mut Management, ctx: &egui::Context, fixture: &Arc<D0411Fixture>) {
     let mut section = SectionState::default();
     page.open(&mut section);
-    let mode = ZipPickerMode::Upgrade { plugin_name: fixture.name.clone() };
-    let root = fs::canonicalize(fixture.home.path()).unwrap();
-    let picker = ZipPicker::open_at(mode, root);
-    let entry = picker.entries.iter().position(|item| item.name == "next.zip").unwrap();
-    page.zip_picker = Some(picker);
-    page.suppress = true; // The management action just opened the picker.
-    let mut focus = crate::bigpicture::focus::Focus::default();
-    focus.current = Some(qa_id("decky-zip-picker-entry").with(entry));
+    // The initial list is an independent loopback Loader reply. No fixture
+    // assignment to selected or zip_picker: activate the real rendered rows.
+    let peer = manage::tests::d0411_inspect_on_loopback(&fixture.snapshot("1.0.0")).await.unwrap();
+    page.catalog = Some(Catalog::new(Inventory::scan_at(fixture.home.path()), peer,
+        Some(fixture.lifecycle().load_state().unwrap()), &[]));
+    page.notice = Notice::Ready;
+    let id = controls::selected_id(page.catalog.as_ref().unwrap().entries().iter()
+        .find(|entry| entry.name == fixture.name).unwrap());
     let backend = StageBackend::Isolated(Some(fixture.clone()));
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    focus.current = Some(id);
+    assert!(d0411_draw_stage_route(page, ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(page.selected.is_none());
+    assert!(matches!(d0411_draw_stage_route(page, ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK));
+    assert!(matches!(page.selected, Some(Selection::Loader(_))));
+    focus.current = Some(id.with("update"));
+    assert!(d0411_draw_stage_route(page, ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(page.zip_picker.is_none());
+    assert!(matches!(d0411_draw_stage_route(page, ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK));
+    let picker = page.zip_picker.as_ref().unwrap();
+    assert!(matches!(&picker.mode, ZipPickerMode::Upgrade { plugin_name, expected_version }
+        if plugin_name == &fixture.name && expected_version == "1.0.0"));
+    let entry = picker.entries.iter().position(|item| item.name == "next.zip").unwrap();
+    focus.current = Some(qa_id("decky-zip-picker-entry").with(entry));
     assert!(d0411_draw_stage_route(page, ctx, &mut focus, false, backend.clone()).is_none());
     assert!(page.stage_pending.is_none(), "opening input must not select the ZIP");
     assert!(!page.suppress, "opening suppression must be spent before the protected-frame check");
@@ -739,6 +782,7 @@ async fn d0411_prepare_upgrade(page: &mut Management, ctx: &egui::Context, fixtu
     assert!(page.zip_picker.is_none());
     let preview = page.stage_review.as_ref().unwrap().plan.preview();
     assert_eq!(preview.operation, staging::Operation::Upgrade);
+    assert_eq!(preview.current.as_ref().unwrap().version, "1.0.0");
     assert_eq!(preview.target.version, D0411_NEXT_VERSION);
     assert!(!preview.target.root && preview.will_create_backup);
 }
@@ -935,6 +979,28 @@ async fn d0411_zip_review_cancel_preserves_disk_and_saved_grants() {
 }
 
 #[tokio::test]
+async fn d0411_zip_confirm_stale_loader_source_never_publishes_or_reloads() {
+    let fixture = D0411Fixture::new("D0411 Fixture Changed Source", D0411Reply::SourceVersionChanged);
+    let before = fixture.prewrite_evidence();
+    let ctx = d0411_ui_context();
+    let backend = StageBackend::Isolated(Some(fixture.clone()));
+    let mut page = Management::default();
+    d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    focus.current = Some(page.stage_review.as_ref().unwrap().confirm_id);
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend),
+        Some(Navigation::Focus(target)) if target == BACK));
+    assert_eq!(d0411_collect(&mut page, ctx.cumulative_frame_nr()).await, BACK);
+    assert_eq!(page.notice, Notice::StageFailed(StageFailure::PreconditionChanged));
+    assert!(page.catalog.is_none());
+    assert_eq!(fixture.prewrite_evidence(), before);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn d0411_zip_ack_import_readback_keeps_backend_health_unknown_and_isolated() {
     for (name, reply) in [
         ("D0411 Fixture Import", D0411Reply::Import),
@@ -1039,7 +1105,8 @@ async fn d0411_isolated_stage_never_falls_back_when_configuration_is_missing() {
     let path = fixture.home.path().join("next.zip");
     page.launch_stage_zip(
         &tokio::runtime::Handle::current(), ctx.clone(), path,
-        ZipPickerMode::Upgrade { plugin_name: fixture.name.clone() }, StageBackend::Isolated(None),
+        ZipPickerMode::Upgrade { plugin_name: fixture.name.clone(), expected_version: "1.0.0".to_owned() },
+        StageBackend::Isolated(None),
     );
     assert!(page.stage_pending.is_none() && page.stage_review.is_none());
     d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
