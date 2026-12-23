@@ -49,6 +49,15 @@ EXPECTED_HISTORY = {
                 "cloud": [["/status", "full"], ["/cloud/save", "disconnect"], ["/status", "full"],
                           ["/cloud/save", "full"], ["/status", "full"]]},
 }
+# An intentional abort releases the fault and checks restored transport,
+# but never commits the recovered body or requests the next chunk.
+EXPECTED_ABORT_HISTORY = {
+    "L08.11": {"content": [["/chunks/a", "full"], ["/control", "full"], ["/chunks/b", "cut"],
+                           ["/control", "full"], ["/chunks/b", "full"], ["/control", "full"]],
+               "cloud": [["/status", "full"]] * 3},
+    "L11.08": EXPECTED_HISTORY["L11.08"],
+    "G01c.06": EXPECTED_HISTORY["G01c.06"],
+}
 ROWS = {
     "L08.11": {
         "fixture": "verified chunk prefix; cut body; resume from last committed chunk",
@@ -73,6 +82,15 @@ ROWS = {
 
 class FixtureError(RuntimeError):
     pass
+
+
+class _AbortAfterFault(Exception):
+    """Private deliberate fixture exception, never a process signal."""
+    def __init__(self, row, before, phases):
+        super().__init__("intentional synthetic abort after observed fault")
+        self.row = row
+        self.before = before
+        self.phases = phases
 
 
 class TransportLost(FixtureError):
@@ -241,6 +259,10 @@ class LocalService:
         with self.lock:
             return [list(entry) for entry in self.history]
 
+    def fault_snapshot(self):
+        with self.lock:
+            return self.faults.copy()
+
 
 def write_state(run, **values):
     state = run.read_json("state.json")
@@ -274,7 +296,32 @@ def observe_phase(run, content, cloud, phase, **evidence):
     return {"phase": phase, "state_sha256": sha(state), "controls": controls, **evidence}
 
 
-def resume_download(run, content, cloud):
+def abort_if_requested(abort, row, run, service, before, phases):
+    if not abort:
+        return
+    target = FAULT_TARGETS[row]
+    ensure(service.fault_snapshot() == {target["route"]: target["mode"]}
+           and read_state(run) == before, "intentional abort boundary not observed")
+    # Raised INSIDE LocalService.fault(), exercising its finally on unwind.
+    raise _AbortAfterFault(row, before, phases)
+
+
+def finish_abort(row, run, content, cloud, error):
+    ensure(error.row == row and content.fault_snapshot() == {} and cloud.fault_snapshot() == {}
+           and read_state(run) == error.before, "abort did not release the fault or preserve prepared state")
+    target = FAULT_TARGETS[row]
+    service = content if target["service"] == "content" else cloud
+    recovered = service.fetch(target["route"])  # Read-only availability proof.
+    ensure(recovered == ROUTES[target["service"]][target["route"]]
+           and read_state(run) == error.before, "abort recovery read changed prepared state")
+    error.phases.append(observe_phase(run, content, cloud, "transport_restored_no_commit",
+                                      recovered_complete_sha256=sha(recovered)))
+    return {"intentional_abort_observed": True, "faults_released": True,
+            "prepared_state_unchanged": True, "application_commit": False,
+            "fault_trace": {"target": target.copy(), "phases": error.phases}}
+
+
+def resume_download(run, content, cloud, abort=False):
     routes = list(CHUNKS)
     a, b, c = routes
     first = content.fetch(a)
@@ -286,6 +333,7 @@ def resume_download(run, content, cloud):
         ensure(read_state(run) == before, "partial chunk changed verified state")
         phases.append(observe_phase(run, content, cloud, "interrupted",
                                    received_partial_bytes=received, expected_complete_bytes=len(CHUNKS[b])))
+        abort_if_requested(abort, "L08.11", run, content, before, phases)
     second = content.fetch(b)
     write_state(run, chunks=[sha(first), sha(second)])
     third = content.fetch(c)
@@ -302,7 +350,7 @@ def resume_download(run, content, cloud):
             "fault_trace": {"target": FAULT_TARGETS["L08.11"].copy(), "phases": phases}}
 
 
-def update_workshop(run, content, cloud):
+def update_workshop(run, content, cloud, abort=False):
     before = read_state(run)
     ensure(before["installed"] == {"item": ITEM, "revision": 1, "sha256": sha(OLD)}
            and sha(bytes.fromhex(before["installed_bytes"])) == sha(OLD),
@@ -313,6 +361,7 @@ def update_workshop(run, content, cloud):
         ensure(read_state(run) == before, "failed update altered prior version")
         phases.append(observe_phase(run, content, cloud, "interrupted",
                                    received_partial_bytes=received, expected_complete_bytes=len(NEW)))
+        abort_if_requested(abort, "L11.08", run, content, before, phases)
     candidate = content.fetch("/update/v2")
     ensure(sha(candidate) == sha(NEW) and sha(candidate) != sha(OLD), "not a genuine fixture replacement")
     write_state(run, installed={"item": ITEM, "revision": 2, "sha256": sha(candidate)},
@@ -331,7 +380,7 @@ def update_workshop(run, content, cloud):
             "fault_trace": {"target": FAULT_TARGETS["L11.08"].copy(), "phases": phases}}
 
 
-def cloud_reconnect(run, content, cloud):
+def cloud_reconnect(run, content, cloud, abort=False):
     baseline = read_state(run)
     ensure(baseline["local_save"] == LOCAL_SAVE.hex(), "unexpected local fixture")
     pending = {"owner": OWNER, "app": ITEM, "generation": 1, "local_sha256": sha(LOCAL_SAVE)}
@@ -343,6 +392,7 @@ def cloud_reconnect(run, content, cloud):
         ensure(read_state(run) == before, "cloud failure changed local or pending state")
         phases.append(observe_phase(run, content, cloud, "interrupted",
                                    received_partial_bytes=received, expected_complete_bytes=len(CLOUD_SAVE)))
+        abort_if_requested(abort, "G01c.06", run, cloud, before, phases)
     # A fixture-only explicit review of this exact witness. No real upload,
     # real saves, automatic conflict choice, or production reconnect claim.
     ensure(read_state(run)["pending"] == pending and
@@ -378,8 +428,10 @@ def plan(rows=None):
             "rows": {row: {"product_status": "not_run", **ROWS[row]} for row in selected}}
 
 
-def rehearse(rows=None):
+def rehearse(rows=None, *, abort=False):
     selected = selected_rows(rows)
+    ensure(type(abort) is bool and (not abort or len(selected) == 1),
+           "abort requires one fixed fixture case")
     report = plan(selected)
     with FixtureGate() as run:
         root = run.root
@@ -397,10 +449,17 @@ def rehearse(rows=None):
             for row in selected:
                 start_content = len(content.history_snapshot())
                 start_cloud = len(cloud.history_snapshot())
-                evidence = cases[row](run, content, cloud)
+                try:
+                    evidence = cases[row](run, content, cloud, abort=abort)
+                except _AbortAfterFault as error:
+                    ensure(abort, "unexpected abort in normal rehearsal")
+                    evidence = finish_abort(row, run, content, cloud, error)
+                else:
+                    ensure(not abort, "requested abort did not exercise exception unwind")
                 history = {"content": content.history_snapshot()[start_content:],
                            "cloud": cloud.history_snapshot()[start_cloud:]}
-                ensure(history == EXPECTED_HISTORY[row], "unexpected fixture request history")
+                expected = EXPECTED_ABORT_HISTORY if abort else EXPECTED_HISTORY
+                ensure(history == expected[row], "unexpected fixture request history")
                 evidence["request_history"] = history
                 report["rows"][row]["fixture_evidence"] = evidence
         ensure(content.server is None and cloud.server is None, "listeners not closed")
@@ -409,7 +468,7 @@ def rehearse(rows=None):
     ensure(not root.exists(), "fixture root not cleaned")
     report["fixture_run_id"] = secrets.token_hex(16)  # Noncredential observation ID.
     report["restore_receipt"] = {"baseline": baseline, "restored": restored}
-    report["fixture_result"] = "passed"
+    report["fixture_result"] = "abort_recovered_no_commit" if abort else "passed"
     report["fixture_cleanup"] = "baseline_verified_and_root_removed"
     return report
 

@@ -110,6 +110,34 @@ native preflight run separately; this matrix does not run ARM64/bwrap.
 No external transport, interface, firewall, SSH, Wi-Fi, DNS, real device
 or save is touched. Do not convert fixture success to SSoT PASS.
 
+## Intentional-abort recovery matrix
+
+    python -B s4_3_rehearsal_matrix.py abort
+
+This is a separate negative rehearsal, not normal transaction completion.
+Each fixed worker throws a private, deliberate fixture exception *inside*
+the local target's fault context, after the actual partial-body/disconnect
+witness and both control probes, but before re-fetch publication. The
+exception unwind must release all owned fault settings; the target's full
+bytes are then read once only as a transport-availability probe, never
+committed. The prepared fixture-state digest must remain identical in
+baseline/interrupted/transport_restored_no_commit; no next chunk request,
+new installed revision, or cleared Cloud pending marker is allowed in
+this abort path. The original FixtureGate files must still restore exactly
+and the fresh root be removed. Unexpected exceptions, wrong case/mode,
+failed recovery, changed state, or extra request block; no fallback.
+
+Exit 0 reports synthetic_abort_workers_recovered_no_commit, each receipt
+abort_recovered_no_commit, with application_commit false. The nonce/PID
+envelope also binds run vs abort, so a normal completion receipt cannot
+satisfy this gate or vice versa. The independent process timeout/leftover
+guard still applies, but intentional abort is only a controlled Python
+exception, **not** an external signal or hard-kill trial. No real account,
+network interface, sshd, Wi-Fi or existing save is involved. ARM64/native
+and all product/device rows remain not_run. Run normal and abort matrices
+separately if QA needs both outcomes; do not promote SSoT or call this
+production cancellation proof.
+
 ## Mapping to the real QA task
 
 | ID | What the executable fixture checks | Required before production QA |

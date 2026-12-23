@@ -53,9 +53,11 @@ def valid_sha(digest):
     return isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
 
 
-def verify_loopback(report, rows=None):
+def verify_loopback(report, rows=None, *, abort=False):
     selected = loopback.selected_rows(rows)
-    require(report["schema"] == loopback.plan()["schema"] and report["fixture_result"] == "passed"
+    require(type(abort) is bool and (not abort or len(selected) == 1), "invalid abort receipt scope")
+    expected_result = "abort_recovered_no_commit" if abort else "passed"
+    require(report["schema"] == loopback.plan()["schema"] and report["fixture_result"] == expected_result
             and report["device_qa"] == "not_run" and set(report["rows"]) == set(selected)
             and report.get("fixture_cleanup") == "baseline_verified_and_root_removed"
             and report.get("restore_receipt", {}).get("baseline") == report.get("restore_receipt", {}).get("restored")
@@ -71,9 +73,16 @@ def verify_loopback(report, rows=None):
         require(evidence["product_status"] == "not_run", "loopback receipt promoted product")
         detail = evidence["fixture_evidence"]
         trace = detail["fault_trace"]
-        require(detail.get("request_history") == loopback.EXPECTED_HISTORY[row],
+        expected_history = loopback.EXPECTED_ABORT_HISTORY if abort else loopback.EXPECTED_HISTORY
+        require(detail.get("request_history") == expected_history[row],
                 "missing or unexpected fixture request history")
-        if row == "L08.11":
+        if abort:
+            require(detail.get("intentional_abort_observed") is True
+                    and detail.get("faults_released") is True
+                    and detail.get("prepared_state_unchanged") is True
+                    and detail.get("application_commit") is False,
+                    "abort without no-commit recovery witness")
+        elif row == "L08.11":
             require(detail["committed_before_fault"] == 1 and detail["resumed_chunks"] == 2
                     and detail["verified_prefix_requested_once"] is True
                     and detail["whole_sha256"] == loopback.sha(b"".join(loopback.CHUNKS.values())),
@@ -90,12 +99,14 @@ def verify_loopback(report, rows=None):
                     and detail["local_save_sha256"] == loopback.sha(loopback.LOCAL_SAVE)
                     and detail["remote_save_sha256"] == loopback.sha(loopback.CLOUD_SAVE),
                     "Cloud fixture identity or save witness missing")
+        final_phase = "transport_restored_no_commit" if abort else "recovered"
         require(trace["target"] == expected_target
-                and [phase["phase"] for phase in trace["phases"]] == ["baseline", "interrupted", "recovered"],
+                and [phase["phase"] for phase in trace["phases"]] == ["baseline", "interrupted", final_phase],
                 "loopback phase/target mismatch")
         before, during, after = trace["phases"]
         require(all(valid_sha(phase["state_sha256"]) for phase in trace["phases"])
-                and before["state_sha256"] == during["state_sha256"] and before["state_sha256"] != after["state_sha256"],
+                and before["state_sha256"] == during["state_sha256"]
+                and ((before["state_sha256"] == after["state_sha256"]) == abort),
                 "synthetic failure changed state or recovery was unobserved")
         require(all(phase["controls"] == loopback.CONTROL_DIGESTS for phase in trace["phases"]),
                 "independent control receipt mismatch")
