@@ -32,6 +32,10 @@ sample_features = "\n".join(
 )
 
 
+def with_feature_note(note):
+    return sample_features.replace("#evidence) |", f"#evidence) · {note} |", 1)
+
+
 class Progress(unittest.TestCase):
     def test_feature_inventory_and_historical_exclusions(self):
         source = progress["PLAN"].read_text(encoding="utf8")
@@ -71,6 +75,32 @@ class Progress(unittest.TestCase):
                          ("#evidence", "#missing"), ("[记录]", "")):
             with self.subTest(new=new), self.assertRaises(ValueError):
                 progress["parse_features"](sample, sample_features.replace(old, new, 1))
+
+    def test_feature_note_rejects_invalid_same_plan_anchor(self):
+        for anchor in ("missing", ""):
+            note = f"[history](odin3-game-mode.zh-CN.md#{anchor})"
+            ledger = with_feature_note(note)
+            with self.subTest(anchor=anchor), self.assertRaisesRegex(
+                    ValueError, r"A01\.01.*#" + anchor):
+                progress["parse_features"](sample, ledger)
+
+    def test_feature_note_accepts_valid_same_plan_anchors_without_double_counting(self):
+        ledger = with_feature_note("[history](odin3-game-mode.zh-CN.md#historical-evidence)")
+        self.assertEqual(
+            progress["parse_features"]("## Historical Evidence\n" + sample, ledger),
+            progress["parse_features"](sample, sample_features),
+        )
+
+    def test_feature_note_ignores_other_link_destinations(self):
+        ledger = with_feature_note(
+            "[external](https://example.invalid/odin3-game-mode.zh-CN.md#missing) "
+            "[separate report](odin3-other-report.md#missing) "
+            "[whole plan](odin3-game-mode.zh-CN.md)"
+        )
+        self.assertEqual(
+            progress["parse_features"](sample, ledger),
+            progress["parse_features"](sample, sample_features),
+        )
 
     def test_feature_rows_match_between_readmes(self):
         source = progress["PLAN"].read_text(encoding="utf8")

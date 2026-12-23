@@ -73,6 +73,11 @@ def parse_features(source, ledger):
         if not link or link[1] not in anchors or (
                 status in ("失败", "受阻", "不支持") and not link[2]):
             raise ValueError(f"Invalid feature evidence or missing reason: {key}")
+        # Keep historical references to this checklist valid without checking other documents.
+        for anchor in re.findall(
+                r"\[[^\]]+\]\((?:\./)?odin3-game-mode\.zh-CN\.md#([^)]*)\)", link[2] or ""):
+            if anchor not in anchors:
+                raise ValueError(f"Invalid feature note anchor at line {number}: {key} #{anchor}")
         seen.add(key)
         labels.add((parent, label))
         covered[parent] += 1
