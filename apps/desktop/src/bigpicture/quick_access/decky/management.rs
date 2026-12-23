@@ -1942,6 +1942,7 @@ impl Management {
                 self.selected = None;
                 self.list = None;
                 self.refresh_error = Some(failure);
+                self.stage_receipt = StageReceipt::default();
                 self.notice = Notice::UpgradeRecovery { disk };
                 Some(BACK)
             }

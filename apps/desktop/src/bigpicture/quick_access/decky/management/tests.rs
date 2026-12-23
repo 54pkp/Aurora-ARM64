@@ -311,6 +311,20 @@ enum D0411Reply {
     WrongBackup,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct D0411DiskEvidence {
+    state: staging::StagingState,
+    live_package_sha256: String,
+    backup_package_sha256: String,
+}
+
+#[derive(Debug)]
+struct D0411RestoreEvidence {
+    result: Result<staging::DiskRecovery, staging::StageError>,
+    before: D0411DiskEvidence,
+    after: Option<D0411DiskEvidence>,
+}
+
 #[derive(Default)]
 struct D0411Grants(Mutex<Vec<grants::Entry>>);
 
@@ -339,8 +353,10 @@ pub(super) struct D0411Fixture {
     grants: D0411Grants,
     previous: staging::PackageIdentity,
     sibling: staging::PluginRecord,
+    sibling_grant: grants::Entry,
     reloads: AtomicUsize,
     restores: AtomicUsize,
+    restore_evidence: Mutex<Option<D0411RestoreEvidence>>,
 }
 
 fn d0411_zip(path: &Path, dir: &str, name: &str, version: &str) {
@@ -384,9 +400,12 @@ impl D0411Fixture {
                 root: false, id: id.repeat(32),
             });
         }
+        let sibling_grant = grants.0.lock().unwrap().iter()
+            .find(|entry| entry.name == D0411_SIBLING).unwrap().clone();
         Arc::new(Self {
-            home, name: name.to_owned(), reply, grants, previous, sibling,
+            home, name: name.to_owned(), reply, grants, previous, sibling, sibling_grant,
             reloads: AtomicUsize::new(0), restores: AtomicUsize::new(0),
+            restore_evidence: Mutex::new(None),
         })
     }
 
@@ -433,7 +452,7 @@ impl D0411Fixture {
             self.sibling.active.sha256
         );
         let entries = self.grants.0.lock().unwrap();
-        assert_eq!(entries.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), [D0411_SIBLING]);
+        assert_eq!(entries.as_slice(), std::slice::from_ref(&self.sibling_grant));
     }
 
     fn snapshot(&self, version: &str) -> Value {
@@ -502,7 +521,28 @@ impl D0411Fixture {
             D0411Reply::WrongBackup => receipt.backup.as_mut().unwrap().backup_id.push_str("-wrong"),
             _ => {}
         }
-        lifecycle.restore_failed_disk_for_test(&receipt, witness, owner, &self.grants)
+        let before = self.disk_evidence();
+        let result = lifecycle.restore_failed_disk_for_test(&receipt, witness, owner, &self.grants);
+        let after = result.is_err().then(|| self.disk_evidence());
+        *self.restore_evidence.lock().unwrap() = Some(D0411RestoreEvidence {
+            result: result.clone(),
+            before,
+            after,
+        });
+        result
+    }
+
+    fn disk_evidence(&self) -> D0411DiskEvidence {
+        let state = self.lifecycle().load_state().unwrap();
+        let record = &state.plugins[&self.name];
+        let backup = record.backup.as_ref().expect("upgrade created a backup before recovery");
+        let live = self.homebrew().join("plugins").join(D0411_DIR);
+        let backup_dir = self.homebrew().join(".aurora-stage").join("backups").join(&backup.backup_id);
+        D0411DiskEvidence {
+            live_package_sha256: staging::compute_package_digest(&live).unwrap(),
+            backup_package_sha256: staging::compute_package_digest(&backup_dir).unwrap(),
+            state,
+        }
     }
 
     pub(super) async fn catalog(&self, order: &[String]) -> Option<Catalog> {
@@ -588,6 +628,9 @@ async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
     }
     ctx.set_fonts(fonts);
     let mut page = Management::default();
+    // A previous successful sync leaves synced=true; a terminal failed-upgrade
+    // reply must not retain that stale success receipt.
+    page.stage_receipt = StageReceipt { synced: true };
     d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
     let review = page.stage_review.as_ref().unwrap();
     let mut focus = crate::bigpicture::focus::Focus::default();
@@ -631,6 +674,10 @@ async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
             assert_eq!(page.notice, Notice::UpgradeRecovery { disk: staging::DiskRecovery::Restored });
             assert_eq!(page.refresh_error, Some(Failure::Timeout));
             assert_eq!(fixture.restores.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                fixture.restore_evidence.lock().unwrap().as_ref().unwrap().result,
+                Ok(staging::DiskRecovery::Restored),
+            );
             assert_eq!(package["version"], "1.0.0");
             assert_eq!(live_record.active, fixture.previous);
             let original: Value = serde_json::from_slice(&fs::read(live.join("plugin.json")).unwrap()).unwrap();
@@ -644,6 +691,13 @@ async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
             assert_eq!(fixture.restores.load(Ordering::SeqCst), 1);
             assert_eq!(package["version"], "2.0.0");
             assert_eq!(live_record.backup.as_ref().unwrap().identity, fixture.previous);
+            let evidence = fixture.restore_evidence.lock().unwrap();
+            let evidence = evidence.as_ref().expect("rejected recovery must retain its result");
+            assert_eq!(evidence.result, Err(staging::StageError::PreconditionChanged));
+            assert_eq!(evidence.before, *evidence.after.as_ref().expect("rejected recovery must capture disk"));
+            assert_eq!(evidence.before.state, state);
+            assert_eq!(evidence.before.live_package_sha256, live_record.active.sha256);
+            assert_eq!(evidence.before.backup_package_sha256, fixture.previous.sha256);
         }
     }
 }
