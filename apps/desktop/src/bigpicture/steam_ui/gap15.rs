@@ -209,53 +209,32 @@ fn album_file(root: &Path, app_id: model::AppId, installs: &[model::InstalledGam
 
 pub(super) type ArtRoot<'a> = (&'a Path, &'a Handle);
 
-/// Resolve both the modern per-app layout and the older app-prefixed files.
-fn game_cache_file(root: &Path, app: model::AppId, capsule: bool) -> Option<String> {
-    if app == 0 { return None; }
-    let cache = library_cache(root)?;
-    let dir = cache.join(app.to_string());
-    let safe_dir = plain_dir(&dir);
-    let names: &[&str] = if capsule { &["library_600x900", "library_capsule"] } else { &["header"] };
-    for name in names {
-        for ext in ART_EXTS {
-            let flat = cache.join(format!("{app}_{name}.{ext}"));
-            let nested = safe_dir.then(|| dir.join(format!("{name}.{ext}")));
-            for path in nested.into_iter().chain(std::iter::once(flat)) {
-                let Some((w,h)) = dimensions(&path) else { continue; };
-                if w > 0 && h > 0 && w <= 8192 && h <= 8192 && (if capsule { w < h } else { w >= h && h <= 4096 }) {
-                    if let Some(url) = file_url(path) { return Some(url); }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn game_header_file(root: &Path, app: model::AppId) -> Option<String> {
-    game_cache_file(root, app, false)
-}
-
 /// Steam root, runtime, and the active account's numeric userdata directory.
 pub(in super::super) type PortraitArt<'a> = (&'a Path, &'a Handle, u32);
 
-const PORTRAIT_NAMES: [&str; 2] = ["library_600x900", "library_capsule"];
+fn steam_artwork_language() -> &'static str {
+    client::ipc::preferred_steam_ui_language().unwrap_or_else(|| i18n::language().steam_name())
+}
 
-fn valid_portrait(path: std::path::PathBuf) -> Option<String> {
+fn game_art_slot(capsule: bool) -> &'static str {
+    if capsule { "library_600x900.jpg" } else { "header.jpg" }
+}
+
+fn game_cache_file(root: &Path, app: model::AppId, capsule: bool, lang: &str) -> Option<String> {
+    let catalog = model::art::catalog_paths_by_locale(app, game_art_slot(capsule), lang);
+    cached_game_file(root, app, capsule, lang, &catalog)
+}
+
+fn valid_game_art(path: std::path::PathBuf, capsule: bool) -> Option<String> {
     let (w, h) = dimensions(&path)?;
-    if w == 0 || w >= h || h > 8192 { return None; }
+    if w == 0 || h == 0 || w > 8192 || h > 8192
+        || (if capsule { w >= h } else { w < h || h > 4096 }) {
+        return None;
+    }
     file_url(path)
 }
 
-fn portrait_filename(name: &str) -> bool {
-    let Some((stem, ext)) = name.rsplit_once('.') else { return false };
-    ART_EXTS.contains(&ext) && PORTRAIT_NAMES.iter().any(|base| {
-        stem == *base || stem.strip_prefix(*base).and_then(|s| s.strip_prefix('_'))
-            .is_some_and(|s| !s.is_empty() && s.len() <= 40
-                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-    })
-}
-
-fn exact_cached_portrait(dir: &Path, relative: &str) -> Option<String> {
+fn exact_cached_game_art(dir: &Path, relative: &str, capsule: bool) -> Option<String> {
     let (parent, filename) = match relative.split_once('/') {
         Some((folder, file)) if !folder.is_empty() && folder.len() <= 128
             && folder.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) =>
@@ -267,8 +246,10 @@ fn exact_cached_portrait(dir: &Path, relative: &str) -> Option<String> {
         Some(_) => return None,
         None => (dir.to_owned(), relative),
     };
-    if !portrait_filename(filename) { return None; }
-    valid_portrait(parent.join(filename))
+    if filename.contains('/') || model::art::catalog_slot(filename) != Some(game_art_slot(capsule)) {
+        return None;
+    }
+    valid_game_art(parent.join(filename), capsule)
 }
 
 fn portrait_file(
@@ -282,19 +263,27 @@ fn portrait_file(
             .all(|segment| { grid.push(segment); plain_dir(&grid) });
         if safe {
             for ext in ART_EXTS {
-                if let Some(value) = valid_portrait(grid.join(format!("{app}p.{ext}"))) {
+                if let Some(value) = valid_game_art(grid.join(format!("{app}p.{ext}")), true) {
                     return Some(value);
                 }
             }
         }
     }
+    cached_game_file(root, app, true, lang, catalog)
+}
+
+/// Resolve only this app's exact or bounded named cache entries, in locale order.
+fn cached_game_file(
+    root: &Path, app: model::AppId, capsule: bool, lang: &str, catalog: &[Vec<String>; 3],
+) -> Option<String> {
+    if app == 0 || !root.is_absolute() { return None; }
     let cache = library_cache(root)?;
     let dir = cache.join(app.to_string());
     let safe_dir = plain_dir(&dir);
-    // The catalog is already scoped to this app and capsule slot.
+    // The catalog is already scoped to this app and artwork slot.
     let exact = |paths: &[String]| {
         if !safe_dir { return None; }
-        paths.iter().find_map(|relative| exact_cached_portrait(&dir, relative))
+        paths.iter().find_map(|relative| exact_cached_game_art(&dir, relative, capsule))
     };
     if let Some(value) = exact(&catalog[0]) { return Some(value); }
     // Probe only bounded, ordinary app-owned folders. Flat and nested files
@@ -316,29 +305,31 @@ fn portrait_file(
     let localized = !lang.is_empty() && lang.len() <= 32
         && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
     if localized && !lang.eq_ignore_ascii_case("english") {
-        if let Some(value) = named_cached_portrait(&cache, &dir, safe_dir, &hashes, app, lang) {
+        if let Some(value) = named_cached_game_art(&cache, &dir, safe_dir, &hashes, app, capsule, lang) {
             return Some(value);
         }
     }
     exact(&catalog[1])
-        .or_else(|| named_cached_portrait(&cache, &dir, safe_dir, &hashes, app, "english"))
+        .or_else(|| named_cached_game_art(&cache, &dir, safe_dir, &hashes, app, capsule, "english"))
         .or_else(|| exact(&catalog[2]))
-        .or_else(|| named_cached_portrait(&cache, &dir, safe_dir, &hashes, app, ""))
+        .or_else(|| named_cached_game_art(&cache, &dir, safe_dir, &hashes, app, capsule, ""))
 }
 
-fn named_cached_portrait(
-    cache: &Path, dir: &Path, safe_dir: bool, hashes: &[std::path::PathBuf], app: model::AppId, lang: &str,
+fn named_cached_game_art(
+    cache: &Path, dir: &Path, safe_dir: bool, hashes: &[std::path::PathBuf],
+    app: model::AppId, capsule: bool, lang: &str,
 ) -> Option<String> {
     let suffix = if lang.is_empty() { String::new() } else { format!("_{lang}") };
+    let names = if capsule { ["library_600x900", "library_capsule"] } else { ["header", "library_header"] };
     for dpi_suffix in ["", "_2x"] {
-        for base in PORTRAIT_NAMES {
+        for base in names {
             for ext in ART_EXTS {
                 let name = format!("{base}{suffix}{dpi_suffix}.{ext}");
                 let nested = safe_dir.then(|| dir.join(&name));
                 let flat = cache.join(format!("{app}_{name}"));
                 for path in nested.into_iter().chain(std::iter::once(flat))
                     .chain(hashes.iter().map(|folder| folder.join(&name))) {
-                    if let Some(value) = valid_portrait(path) { return Some(value); }
+                    if let Some(value) = valid_game_art(path, capsule) { return Some(value); }
                 }
             }
         }
@@ -358,7 +349,7 @@ pub(in super::super) fn portrait_urls(
         return vec![remote];
     };
     if !rect.intersect(ui.clip_rect()).is_positive() { return Vec::new(); }
-    let lang = client::ipc::preferred_steam_ui_language().unwrap_or_else(|| i18n::language().steam_name());
+    let lang = steam_artwork_language();
     #[derive(Clone)]
     enum Lookup { Pending, Checked(Option<String>) }
     type Entry = (Instant, Lookup);
@@ -406,7 +397,8 @@ pub(super) fn album_cover(
 fn resolve_album_art(ui: &Ui, (root, runtime): ArtRoot<'_>, id: model::AppId, installs: &[model::InstalledGame]) -> Option<String> {
     if !root.is_absolute() || id == 0 { return None; }
     type Entry = (Instant, Option<String>);
-    let key = Id::new(("aurora-library-local-art", root, id, true));
+    let lang = steam_artwork_language();
+    let key = Id::new(("aurora-library-local-art", root, id, lang));
     if let Some((_, url)) = ui
         .data(|d| d.get_temp::<Entry>(key))
         .filter(|(when, _)| when.elapsed() < Duration::from_secs(180))
@@ -426,8 +418,8 @@ fn resolve_album_art(ui: &Ui, (root, runtime): ArtRoot<'_>, id: model::AppId, in
     let ctx = ui.ctx().clone();
     runtime.spawn_blocking(move || {
         let url = album_file(&root, id, &installs)
-            .or_else(|| game_cache_file(&root, id, true))
-            .or_else(|| game_header_file(&root, id));
+            .or_else(|| game_cache_file(&root, id, true, lang))
+            .or_else(|| game_cache_file(&root, id, false, lang));
         ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), url)));
         drop(permit);
         ctx.request_repaint();
@@ -462,11 +454,11 @@ mod tests {
         std::fs::create_dir_all(cache.join("42")).unwrap();
         let image = image::RgbImage::new(460, 215);
         image.save(cache.join("42/header.png")).unwrap();
-        assert!(game_header_file(temp.path(),42).unwrap().ends_with("/42/header.png"));
-        assert!(game_header_file(temp.path(),43).is_none());
+        assert!(game_cache_file(temp.path(), 42, false, "english").unwrap().ends_with("/42/header.png"));
+        assert!(game_cache_file(temp.path(), 43, false, "english").is_none());
         image.save(cache.join("43_header.png")).unwrap();
-        assert!(game_header_file(temp.path(),43).unwrap().ends_with("/43_header.png"));
-        assert!(game_header_file(temp.path(),0).is_none());
+        assert!(game_cache_file(temp.path(), 43, false, "english").unwrap().ends_with("/43_header.png"));
+        assert!(game_cache_file(temp.path(), 0, false, "english").is_none());
     }
     #[test]
     fn local_portrait_requires_portrait_art_for_the_same_app() {
@@ -478,12 +470,12 @@ mod tests {
         let portrait = image::RgbImage::new(600, 900);
         wide.save(nested.join("header.png")).unwrap();
         wide.save(nested.join("library_600x900.png")).unwrap();
-        assert!(game_cache_file(temp.path(), 42, true).is_none());
+        assert!(game_cache_file(temp.path(), 42, true, "english").is_none());
         portrait.save(nested.join("library_600x900.png")).unwrap();
         portrait.save(cache.join("43_library_600x900.png")).unwrap();
-        assert!(game_cache_file(temp.path(), 42, true).unwrap().ends_with("/42/library_600x900.png"));
-        assert!(game_cache_file(temp.path(), 43, true).unwrap().ends_with("/43_library_600x900.png"));
-        assert!(game_cache_file(temp.path(), 44, true).is_none());
+        assert!(game_cache_file(temp.path(), 42, true, "english").unwrap().ends_with("/42/library_600x900.png"));
+        assert!(game_cache_file(temp.path(), 43, true, "english").unwrap().ends_with("/43_library_600x900.png"));
+        assert!(game_cache_file(temp.path(), 44, true, "english").is_none());
     }
 
     #[test]
@@ -520,8 +512,8 @@ mod tests {
         assert!(portrait_file(root, 8, 42, "schinese", &only_english).unwrap().ends_with("/library_capsule_schinese_2x.jpg"));
         assert!(portrait_file(root, 8, 42, "french", &only_english).unwrap().ends_with("/library_600x900_english.jpg"));
         assert!(portrait_file(root, 7, 43, "schinese", &catalog).is_none());
-        assert!(exact_cached_portrait(&nested, &format!("https://example.invalid/43/{valid}")).is_none());
-        assert!(exact_cached_portrait(&nested, &valid.replace("locale-exact", "%2e%2e")).is_none());
+        assert!(exact_cached_game_art(&nested, &format!("https://example.invalid/43/{valid}"), true).is_none());
+        assert!(exact_cached_game_art(&nested, &valid.replace("locale-exact", "%2e%2e"), true).is_none());
 
         // The legacy flat current-language asset still outranks the fully
         // specified English path for the same game.
@@ -533,6 +525,38 @@ mod tests {
             .ends_with("/44_library_600x900_schinese.jpg"));
         assert!(portrait_file(root, 8, 44, "french", &only_english).unwrap()
             .ends_with("/44/library_600x900_english.jpg"));
+    }
+
+    #[test]
+    fn localized_header_cache_uses_exact_and_hashed_paths_before_english() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let nested = root.join("appcache/librarycache/41");
+        let hash = "b".repeat(40);
+        let hashed = nested.join(&hash);
+        let specific = nested.join("exact-art");
+        std::fs::create_dir_all(&hashed).unwrap();
+        std::fs::create_dir_all(&specific).unwrap();
+        let wide = image::RgbImage::new(90, 45);
+        let portrait = image::RgbImage::new(45, 90);
+        wide.save(specific.join("header_schinese_2x.png")).unwrap();
+        wide.save(hashed.join("library_header_schinese_2x.png")).unwrap();
+        wide.save(nested.join("header_english.png")).unwrap();
+        portrait.save(nested.join("header_schinese.png")).unwrap();
+        let exact = [
+            vec!["exact-art/header_schinese_2x.png".into()],
+            vec!["header_english.png".into()],
+            Vec::new(),
+        ];
+        let english_only = [Vec::new(), exact[1].clone(), Vec::new()];
+        assert!(cached_game_file(root, 41, false, "schinese", &exact).unwrap()
+            .ends_with("/exact-art/header_schinese_2x.png"));
+        assert!(cached_game_file(root, 41, false, "schinese", &english_only).unwrap()
+            .ends_with(&format!("/{hash}/library_header_schinese_2x.png")));
+        assert!(cached_game_file(root, 41, false, "english", &english_only).unwrap()
+            .ends_with("/41/header_english.png"));
+        assert!(cached_game_file(root, 41, true, "schinese", &exact).is_none());
+        assert!(cached_game_file(root, 40, false, "schinese", &exact).is_none());
     }
 
     #[test]
@@ -550,8 +574,8 @@ mod tests {
         let dir = tmp.path().join("appcache/librarycache/44");
         std::fs::create_dir_all(&dir).unwrap();
         image::RgbImage::new(300,450).save(dir.join("library_600x900.png")).unwrap();
-        assert!(game_cache_file(tmp.path(), 44, true).unwrap().ends_with("/44/library_600x900.png"));
-        assert!(game_cache_file(tmp.path(), 45, true).is_none());
+        assert!(game_cache_file(tmp.path(), 44, true, "english").unwrap().ends_with("/44/library_600x900.png"));
+        assert!(game_cache_file(tmp.path(), 45, true, "english").is_none());
     }
 
     #[test]

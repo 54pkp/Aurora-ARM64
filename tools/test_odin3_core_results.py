@@ -77,6 +77,7 @@ class Results(unittest.TestCase):
             ("aurora", "bigpicture::steam_ui::library::gap15::tests"): (
                 "local_portrait_requires_portrait_art_for_the_same_app",
                 "portrait_prefers_owner_then_exact_and_localized_disk_cache",
+                "localized_header_cache_uses_exact_and_hashed_paths_before_english",
             ),
             ("aurora", "bigpicture::steam_ui::library::tests"): (
                 "library_portrait_never_uses_cached_or_remote_header",
@@ -88,6 +89,7 @@ class Results(unittest.TestCase):
             ("client", "pics::tests"): (
                 "artwork_language_changes_reuse_catalog_without_cross_locale_cache_keys",
                 "artwork_image2x_stays_with_its_locale_and_slot",
+                "artwork_raster_variants_preserve_locale_slot_and_migrate_the_old_projection",
                 "legacy_art_without_language_uses_the_default",
             ),
             ("aurora", "image_cache::tests"): (
@@ -120,6 +122,26 @@ class Results(unittest.TestCase):
                     self.assertEqual(gate.REQUIRED[suite].count(exact), 1)
                     self.assertTrue(any(selector in exact for selector in filters[suite]))
                     self.assertRegex(source, rf"#\[test\]\s+fn\s+{re.escape(name)}\s*\(")
+
+    def test_all_required_names_are_reachable_by_arm64_selectors(self):
+        root = Path(__file__).resolve().parents[1]
+        workflow = (root / ".github/workflows/linux-arm64.yml").read_text(encoding="utf-8")
+        workflow = re.sub(r"\\\n[ \t]*", " ", workflow)
+        rows = re.findall(r"(?m)^[ \t]+checked ([\w-]+) [^\n]+? -- ([^\n]+)$", workflow)
+        self.assertEqual(len(rows), len(dict(rows)))
+        selectors = {suite: flags.split() for suite, flags in rows}
+        core = re.search(r"(?m)^[ \t]+core_filters=\(([^)\n]+)\)[ \t]*$", workflow)
+        loop = re.search(r'(?m)^[ \t]+for pkg in ([^;\n]+); do\n[ \t]+'
+                         r'checked "\$pkg" -p "\$pkg" --lib -- "\$\{core_filters\[@\]\}"$', workflow)
+        self.assertIsNotNone(core)
+        self.assertIsNotNone(loop)
+        selectors.update((suite, core[1].split()) for suite in loop[1].split())
+        self.assertEqual(set(selectors), set(gate.REQUIRED))
+        for suite, names in gate.REQUIRED.items():
+            self.assertEqual(len(names), len(set(names)))
+            for name in names:
+                with self.subTest(suite=suite, name=name):
+                    self.assertTrue(any(f in name for f in selectors[suite]))
 
     def test_controller_filter_gap(self):
         names = gate.REQUIRED["aurora"]

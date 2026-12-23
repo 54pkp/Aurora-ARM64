@@ -3262,16 +3262,19 @@ pub mod art {
     /// Canonical filename used by the existing renderer for localized art.
     pub fn slot(file: &str) -> &str {
         let Some((stem, ext)) = file.rsplit_once('.') else { return file };
-        for (base, suffix, key) in [
-            ("library_600x900", "jpg", "library_600x900.jpg"), ("library_capsule", "jpg", "library_600x900.jpg"),
-            ("library_header", "jpg", "header.jpg"), ("header", "jpg", "header.jpg"),
-            ("library_hero", "jpg", "library_hero.jpg"), ("logo", "png", "logo.png"),
-            ("library_logo", "png", "logo.png"),
+        // These are raster formats the local artwork cache also understands.
+        // Canonical slots describe the image's purpose, not its encoding.
+        if !matches!(ext, "jpg" | "jpeg" | "png" | "webp") { return file; }
+        for (base, key) in [
+            ("library_600x900", "library_600x900.jpg"), ("library_capsule", "library_600x900.jpg"),
+            ("library_header", "header.jpg"), ("header", "header.jpg"),
+            ("library_hero", "library_hero.jpg"), ("logo", "logo.png"),
+            ("library_logo", "logo.png"),
         ] {
             let variant = stem.strip_prefix(base).and_then(|s| s.strip_prefix('_'));
-            if ext == suffix && (stem == base || variant.is_some_and(|v| v.split('_').all(|part| {
+            if stem == base || variant.is_some_and(|v| v.split('_').all(|part| {
                 part == "2x" || (!part.is_empty() && part.bytes().all(|b| b.is_ascii_alphabetic()))
-            }))) { return key; }
+            })) { return key; }
         }
         file
     }

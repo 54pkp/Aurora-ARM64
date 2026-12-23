@@ -34,6 +34,7 @@ REQUIRED = {
         "market::tests::n0708_synthetic_cookie_success_without_wallet_assignment_keeps_fees_unavailable",
         "pics::tests::artwork_language_changes_reuse_catalog_without_cross_locale_cache_keys",
         "pics::tests::artwork_image2x_stays_with_its_locale_and_slot",
+        "pics::tests::artwork_raster_variants_preserve_locale_slot_and_migrate_the_old_projection",
         "pics::tests::legacy_art_without_language_uses_the_default"
     ],
     "aurora": [
@@ -87,6 +88,7 @@ REQUIRED = {
         "bigpicture::steam_ui::detail::tests::detail_category_badges_only_include_known_present_metadata",
         "bigpicture::steam_ui::library::gap15::tests::local_portrait_requires_portrait_art_for_the_same_app",
         "bigpicture::steam_ui::library::gap15::tests::portrait_prefers_owner_then_exact_and_localized_disk_cache",
+        "bigpicture::steam_ui::library::gap15::tests::localized_header_cache_uses_exact_and_hashed_paths_before_english",
         "bigpicture::steam_ui::library::tests::library_portrait_never_uses_cached_or_remote_header",
         "image_cache::tests::localized_art_waits_for_preferred_then_falls_back_using_real_url_keys",
         "bigpicture::quick_access::decky::management::tests::d0411_zip_back_after_disk_publish_retires_the_old_view",

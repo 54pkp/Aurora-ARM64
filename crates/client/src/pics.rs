@@ -22,7 +22,7 @@ const LIBRARY_TYPES: &[&str] = &["game", "demo", "application", "tool", "music",
 /// fetched again in full instead of missing the new field.
 // Preserve the Linux/Windows split when migrating the old negative cache.
 const PREVIOUS_PARSE_VERSION: u32 = if cfg!(target_os = "linux") { 5 } else { 4 };
-const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 8;
+const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 10;
 /// A full refresh at least this often, whatever the change numbers say.
 const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 
@@ -92,7 +92,8 @@ impl Gaps {
 // empty package. Replay only that uncertain subset once. Keep the
 // platform-specific entries and the PICS change number for incrementals.
 fn compatible_cache(mut cache: Cache) -> Option<Cache> {
-    if [PREVIOUS_PARSE_VERSION, PREVIOUS_PARSE_VERSION + 2, PREVIOUS_PARSE_VERSION + 4, PREVIOUS_PARSE_VERSION + 6].contains(&cache.parse_version) {
+    if [PREVIOUS_PARSE_VERSION, PREVIOUS_PARSE_VERSION + 2, PREVIOUS_PARSE_VERSION + 4,
+        PREVIOUS_PARSE_VERSION + 6, PREVIOUS_PARSE_VERSION + 8].contains(&cache.parse_version) {
         // Reuse known packages, but refresh older app-info projections (such
         // as single-language artwork) once for this account.
         cache.apps.clear();
@@ -121,7 +122,7 @@ pub(super) fn artwork_language() -> &'static str {
 pub(super) async fn resolve(conn: &Connection, licenses: &[(u32, u64)], created: &[(u32, u32)], steam_id: model::SteamId) -> Result<Catalog> {
     let started = std::time::Instant::now();
     let path = cache_path(steam_id);
-    let language = i18n::language().steam_name();
+    let language = artwork_language();
     let saved: Option<Cache> = crate::offline::read(&path)
         .filter(|c: &Cache| c.app_version == env!("CARGO_PKG_VERSION") && c.change_number != 0 && c.matches_language(language))
         .filter(|c| unix_now().saturating_sub(c.full_at) < FULL_EVERY)
@@ -1067,6 +1068,52 @@ mod tests {
         assert_eq!(no_catalog.len(), 4);
         assert!(no_catalog[0].ends_with("/store_item_assets/steam/apps/4001770012/library_600x900.jpg"));
         assert_eq!(no_catalog[2], model::art::portrait_fallback(4_001_770_012));
+    }
+
+    #[test]
+    fn artwork_raster_variants_preserve_locale_slot_and_migrate_the_old_projection() {
+        let text = r#""appinfo" { "common" { "name" "Raster fixture" "type" "Game"
+            "header_image" { "schinese" "zh/header_schinese_2x.png" "english" "en/header.jpeg" }
+            "library_assets_full" { "library_capsule" {
+                "image" {
+                    "schinese" "zh/library_capsule_schinese.png" "english" "en/library_600x900.jpg"
+                    "default" "wrong/header.png"
+                }
+                "image2x" { "schinese" "zh/library_capsule_schinese_2x.webp"
+                    "english" "en/library_capsule_english.svg" }
+            } }
+        } }"#;
+        let id = 4_001_770_013;
+        let app = super::parse_localized_app(id, text, "schinese").unwrap();
+        model::art::replace_catalog(std::iter::once((id, app.artwork.as_slice())), || "schinese");
+        let paths = model::art::catalog_paths_by_locale(id, "library_600x900.jpg", "schinese");
+        assert_eq!(paths[0], ["zh/library_capsule_schinese.png", "zh/library_capsule_schinese_2x.webp"]);
+        assert_eq!(paths[1], ["en/library_600x900.jpg"]);
+        assert!(paths[2].is_empty());
+        let chain = model::art::candidate_urls(&model::art::capsule(id)).unwrap();
+        assert!(chain[0].ends_with("/zh/library_capsule_schinese.png"));
+        assert!(chain[1].ends_with("/zh/library_capsule_schinese_2x.webp"));
+        assert!(chain[2].ends_with("/en/library_600x900.jpg"));
+        assert_eq!(chain[5], model::art::portrait_fallback(id));
+        assert_eq!(model::art::catalog_slot("hashed/library_capsule_pt_br_2x.webp"), Some("library_600x900.jpg"));
+        let header = model::art::candidate_urls(&model::art::header(id)).unwrap();
+        assert!(header[0].ends_with("/zh/header_schinese_2x.png"));
+        assert!(header[1].ends_with("/en/header.jpeg"));
+
+        let old = super::Cache {
+            parse_version: super::PREVIOUS_PARSE_VERSION + 8,
+            language: "english".into(),
+            apps: vec![app],
+            packages: [(9, vec![id])].into(),
+            change_number: 42,
+            ..Default::default()
+        };
+        let migrated = super::compatible_cache(old).unwrap();
+        assert!(migrated.apps.is_empty());
+        assert_eq!(migrated.packages[&9], [id]);
+        assert_eq!(migrated.change_number, 42);
+        assert!(migrated.matches_language("english"));
+        assert!(!migrated.matches_language("schinese"));
     }
 
     #[test]
