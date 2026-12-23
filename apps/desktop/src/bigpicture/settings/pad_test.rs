@@ -733,6 +733,7 @@ struct View {
     motion_reason: MotionReason,
     selected_back_only: bool,
     details: Option<details::Tracking>,
+    retired: bool,
 }
 
 fn owned_target(device: &Device) -> Option<EmulatedDevice> {
@@ -809,9 +810,23 @@ impl View {
             && owned_target(&Device::from(pad)) == Some(profile)).then_some((pad, true))
     }
 
+    fn retire_calibration(&mut self) {
+        if self.details.is_none() { return; }
+        // The subscription is dropped only after releasing this lock. A late
+        // passive callback may still hold an Arc, but cannot republish.
+        self.retired = true;
+        self.details = None;
+        self.bound = None;
+        self.live = None;
+        self.transport = None;
+        self.armed.clear();
+        self.held = None;
+        self.motion_capture.stop();
+    }
+
     fn select_detail_section(&mut self, bound: &Arc<Device>, revision: u64,
                              picked: details::Section, observed_at: Instant) -> bool {
-        if self.disconnected || self.exit || self.held.is_some()
+        if self.retired || self.disconnected || self.exit || self.held.is_some()
             || !self.bound.as_ref().is_some_and(|current| Arc::ptr_eq(current, bound)) {
             return false;
         }
@@ -823,6 +838,7 @@ impl View {
     }
 
     fn ingest_pads(&mut self, chosen: &Device, pads: &[DetectedController], swap: bool, now: Instant) -> bool {
+        if self.retired { return false; }
         let mut previous = self.clone();
         let back = if swap { 0x1000 } else { 0x2000 };
         let chosen_id = self.bound.as_deref().unwrap_or(chosen).id.trim();
@@ -966,6 +982,7 @@ pub(super) struct Test {
     _subscription: Option<Box<dyn Send + Sync>>,
     leaving: bool,
     quiet_since: Option<Instant>,
+    quiet_detail_epoch: Option<Arc<Device>>,
     calibration: PadCalibration,
     gyro_calibrator: GyroCalibrator,
     read_only: bool,
@@ -1007,7 +1024,7 @@ impl Test {
                 let reason = classify_motion_reason(&probe_pad, targets.as_deref());
                 if let Some(view_lock) = weak.upgrade() {
                     let mut view = view_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if !view.disconnected && view.bound.as_ref().is_none_or(|b| b.id == probe_pad.id)
+                    if !view.retired && !view.disconnected && view.bound.as_ref().is_none_or(|b| b.id == probe_pad.id)
                         && !(owned_target(&probe_pad).is_some() && matches!(&reason, MotionReason::HardwareUnavailable))
                         && view.motion_reason != reason {
                         view.motion_reason = reason;
@@ -1045,12 +1062,42 @@ impl Test {
             _subscription: Some(guard),
             leaving: false,
             quiet_since: None,
+            quiet_detail_epoch: None,
             calibration: client::controller_settings().calibration.clamped(),
             gyro_calibrator: GyroCalibrator::with_prior_bias(
                 has_gyro, if read_only { GyroBias::default() } else { load_gyro_bias() },
             ),
             read_only,
         }
+    }
+
+    fn calibration_exit_barrier(&mut self, clock: impl FnOnce() -> Instant,
+                                input_clear: bool, swap: bool) -> (bool, bool, Instant) {
+        // The frame's earlier draw snapshot is not a release witness. Recheck
+        // the live selected observer and commit retirement under its lock.
+        let shared = self.shared.clone();
+        let mut latest = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let now = clock();
+        let same_epoch = match (&self.quiet_detail_epoch, &latest.bound) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_epoch {
+            self.quiet_since = None;
+            self.quiet_detail_epoch = latest.bound.clone();
+        }
+        let lost = latest.disconnected || latest.bound.is_none() || latest.live.is_none();
+        let back = if swap { 0x1000 } else { 0x2000 };
+        let back_held = latest.live.as_ref().is_some_and(|live| live.raw_buttons & back != 0);
+        // A physical Back exit needs an observed release, not a neutral
+        // publication that has expired. A real disconnect is a separate
+        // terminal path; explicit keyboard/pointer Back stays usable.
+        let release_observed = lost || !latest.exit
+            || latest.details.as_ref().is_some_and(|tracking| tracking.sample(now).is_some());
+        let ready = self.quiet(now, input_clear && !back_held && release_observed);
+        if ready { latest.retire_calibration(); }
+        (ready, lost, now)
     }
 
     fn quiet(&mut self, now: Instant, clear: bool) -> bool {
@@ -1060,6 +1107,17 @@ impl Test {
         }
         let since = *self.quiet_since.get_or_insert(now);
         now.saturating_duration_since(since) >= QUIET
+    }
+}
+
+impl Drop for Test {
+    fn drop(&mut self) {
+        // Covers visibility/owner changes and other direct Settings teardown,
+        // not only the normal Back path. Never hold the lock across dropping
+        // the subscription guard itself.
+        if self.read_only {
+            self.shared.lock().unwrap_or_else(|e| e.into_inner()).retire_calibration();
+        }
     }
 }
 
@@ -1441,13 +1499,18 @@ fn input_test_at_with_clock(
     // Drain the launcher queue and key/pointer releases. The host reader
     // suppresses held controls individually until neutral, so a drifting
     // stick or a broken trigger cannot trap the user in the tester.
-    let held_selected_back = test.read_only && view.exit && view.live.as_ref().is_some_and(|live| {
-        live.raw_buttons & (if swap { 0x1000 } else { 0x2000 }) != 0
-    });
-    let clear = !held_selected_back && presses.is_empty()
-        && ui.input(|i| i.keys_down.is_empty() && !i.pointer.any_down());
-    if test.quiet(now, clear) {
-        if view.disconnected || view.live.is_none() {
+    let input_clear = presses.is_empty() && ui.input(|i| i.keys_down.is_empty() && !i.pointer.any_down());
+    let (ready, lost, quiet_now) = if view.details.is_some() {
+        test.calibration_exit_barrier(&observation_clock, input_clear, swap)
+    } else {
+        let held_selected_back = test.read_only && view.exit && view.live.as_ref().is_some_and(|live| {
+            live.raw_buttons & (if swap { 0x1000 } else { 0x2000 }) != 0
+        });
+        (test.quiet(now, input_clear && !held_selected_back),
+            view.disconnected || view.live.is_none(), now)
+    };
+    if ready {
+        if lost {
             focus_refresh(bp);
         }
         finish_input_test(bp, ui);
@@ -1456,7 +1519,7 @@ fn input_test_at_with_clock(
         // movement are already covered by event-driven repaint requests.
         if let Some(since) = test.quiet_since {
             ui.ctx()
-                .request_repaint_after(QUIET.saturating_sub(now.saturating_duration_since(since)));
+                .request_repaint_after(QUIET.saturating_sub(quiet_now.saturating_duration_since(since)));
         } else if !presses.is_empty() || back_key || clicked {
             ui.ctx().request_repaint();
         }
@@ -1539,6 +1602,7 @@ fn example() -> Test {
         _subscription: None,
         leaving: false,
         quiet_since: None,
+        quiet_detail_epoch: None,
         calibration: PadCalibration {
             left_deadzone: 0.20,
             right_deadzone: 0.20,

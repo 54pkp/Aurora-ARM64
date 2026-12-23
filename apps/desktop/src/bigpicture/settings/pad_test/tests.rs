@@ -656,6 +656,7 @@ fn inert_calibration_reader(request: TestRequest) -> Test {
         _subscription: None,
         leaving: false,
         quiet_since: None,
+        quiet_detail_epoch: None,
         calibration: PadCalibration::default(),
         gyro_calibrator: GyroCalibrator::new(false),
         read_only: true,
@@ -842,6 +843,85 @@ fn calibration_detail_pointer_commit_checks_device_epoch_revision_and_exit() {
     let rev = view.details.as_ref().unwrap().revision();
     assert!(!view.select_detail_section(&bound, rev, Section::General,
         now + Duration::from_millis(4)));
+}
+
+fn inert_detail_exit(selected: &DetectedController) -> Test {
+    let mut test = example();
+    test.pad = Device::from(selected);
+    test.read_only = true;
+    test.leaving = true;
+    test.shared = Arc::new(Mutex::new(View { selected_back_only: true,
+        details: Some(details::Tracking::default()), ..View::default() }));
+    test
+}
+
+#[test]
+fn calibration_exit_compares_latest_back_and_requires_nonexpired_physical_release() {
+    let selected = pad("selected", 0);
+    let mut test = inert_detail_exit(&selected);
+    let start = Instant::now();
+    let feed = |test: &Test, pad: DetectedController, at: Instant| {
+        test.shared.lock().unwrap().ingest(&test.pad, &frame(vec![pad]), false, at);
+    };
+    feed(&test, selected.clone(), start);
+    let drawn = test.shared.lock().unwrap().clone();
+    assert!(!test.calibration_exit_barrier(|| start, true, false).0);
+    // This publication arrives after drawing began, at the old quiet deadline.
+    feed(&test, pad("selected", 0x2000), start + QUIET);
+    assert_eq!(drawn.live.as_ref().unwrap().raw_buttons, 0);
+    assert!(!test.calibration_exit_barrier(|| start + QUIET, true, false).0);
+    assert!(test.quiet_since.is_none());
+
+    let held = start + QUIET + HOLD;
+    feed(&test, pad("selected", 0x2000), held);
+    assert!(test.shared.lock().unwrap().exit);
+    let released = held + Duration::from_millis(1);
+    feed(&test, selected.clone(), released);
+    let stale = released + details::MAX_SAMPLE_AGE;
+    assert!(!test.calibration_exit_barrier(|| stale, true, false).0);
+    assert!(test.quiet_since.is_none(), "expired neutral is not a physical release proof");
+    let fresh = stale + Duration::from_millis(1);
+    feed(&test, selected.clone(), fresh);
+    assert!(!test.calibration_exit_barrier(|| fresh, true, false).0);
+    assert_eq!(test.calibration_exit_barrier(|| fresh + QUIET, true, false).0, true);
+    let mut late = test.shared.lock().unwrap();
+    assert!(late.retired && late.details.is_none() && late.live.is_none());
+    assert!(!late.ingest(&test.pad, &frame(vec![selected]), false, fresh + QUIET));
+    assert!(late.live.is_none());
+}
+
+#[test]
+fn calibration_exit_rebind_cannot_inherit_old_quiet_window_and_drop_seals_reader() {
+    let owned = |id: &str| {
+        let mut p = pad(id, 0);
+        p.vendor_id = 0x28de;
+        p.product_id = 0x1205;
+        p.has_gyro = true;
+        p
+    };
+    let first = owned("old#ip=odin-0");
+    let mut test = inert_detail_exit(&first);
+    let now = Instant::now();
+    test.shared.lock().unwrap().ingest(&test.pad, &frame(vec![first]), false, now);
+    assert!(!test.calibration_exit_barrier(|| now, true, false).0);
+    let old = test.shared.lock().unwrap().bound.clone().unwrap();
+    let second = owned("new#ip=odin-0");
+    let rebound = now + QUIET / 2;
+    test.shared.lock().unwrap().ingest(&test.pad, &frame(vec![second.clone()]), false, rebound);
+    let fresh_bound = test.shared.lock().unwrap().bound.clone().unwrap();
+    assert!(!Arc::ptr_eq(&old, &fresh_bound));
+    assert!(!test.calibration_exit_barrier(|| rebound, true, false).0);
+    assert!(!test.calibration_exit_barrier(|| now + QUIET, true, false).0,
+        "new device generation must not consume the old quiet interval");
+
+    // Non-Back teardown (route change, focus loss) also seals escaped Arc.
+    let escaped = test.shared.clone();
+    let initial = test.pad.clone();
+    drop(test);
+    let mut late = escaped.lock().unwrap();
+    assert!(late.retired && late.details.is_none());
+    assert!(!late.ingest(&initial, &frame(vec![second]), false, rebound + QUIET));
+    assert!(late.live.is_none() && late.bound.is_none());
 }
 
 #[test]
