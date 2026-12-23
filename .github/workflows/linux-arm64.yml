@@ -629,7 +629,8 @@ jobs:
             vela_launch_imports_only_fixed_qadsh29_scalars_in_either_prefix_form vela_launch_rejects_ambiguous_and_out_of_domain_imports \
             vela_child_only_merge_respects_explicit_options_and_does_not_rewrite_argv \
             vela_exact_account_and_app_reload_reaches_only_the_intended_child exact_app_launch_options_rejects_duplicate_hierarchy_and_rows \
-            n0708_synthetic_cookie_success_without_wallet_assignment_keeps_fees_unavailable)
+            n0708_synthetic_cookie_success_without_wallet_assignment_keeps_fees_unavailable \
+            pics::tests::artwork_language_changes pics::tests::artwork_image2x_stays pics::tests::legacy_art_without_language)
           checked net -p net --lib -- connection::tests::cm_stages_
           for pkg in local client depot; do
             checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"
@@ -682,7 +683,8 @@ jobs:
             review_pagination_keeps_previous common_groups_preserve_profile saved_actions_require_one saved_picker_rejects \
             guard_cancel_beats_a_simultaneous desktop_back_ignores_repeat failed_scan_does_not_offer_a_fresh_install \
             move_probe_keeps builtin::chat_render::tests:: builtin::hub::demo::tests:: builtin::profile::themes::tests:: \
-            builtin::profile::showcases::tests:: community_home::tests::broadcast_ builtin::price_label_tests:: default_library_counts_games_but_not_soundtracks
+            builtin::profile::showcases::tests:: community_home::tests::broadcast_ builtin::price_label_tests:: default_library_counts_games_but_not_soundtracks \
+            image_cache::tests::localized_art_
           checked store -p store --lib -- news_locale_prefers_interface browse::tests::catalog_ partial_and_localized_events \
             reads_localized_incomplete_free_and_unavailable_entries preserves_formatted_headings_list_order_and_unclosed_text
           checked plugins -p plugins --lib -- failed_initialization_discards_uncommitted_work
