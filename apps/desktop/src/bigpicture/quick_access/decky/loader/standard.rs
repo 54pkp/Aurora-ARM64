@@ -2,6 +2,7 @@
 //! plugin. JavaScript supplies only a method and positional JSON arguments.
 //! See upstream frontend/src/plugin-loader.tsx and backend/decky_loader/{loader,wsrouter}.py.
 
+use super::super::grants::LocalReadPermit;
 use super::super::inventory::{Inventory, Plugin, Status, displayable};
 use super::{
     CONNECTION, Failure, LIMIT, Socket, acknowledge, check_connect_backoff, check_session, connect, decode_inventory,
@@ -613,9 +614,16 @@ pub(in super::super) enum Access {
 /// method and exact arguments. Never deserialize it from a plugin message.
 pub(in super::super) enum Approval {
     Automatic,
+    LocalRead(BoundLocalRead),
     Confirmed(u64),
     /// Only a fresh native decision for this exact immutable request, never a saved grant.
     ExplicitConfirm(u64),
+}
+
+/// Binds the native policy proof to this exact verified Loader session.
+pub(in super::super) struct BoundLocalRead {
+    identity: Arc<Identity>,
+    permit: LocalReadPermit,
 }
 
 #[derive(serde::Serialize)]
@@ -985,6 +993,7 @@ impl NpuRequest {
 
 enum Dispatch {
     Loader(Message),
+    LocalRead(Message, LocalReadPermit),
     Npu(NpuRequest),
 }
 
@@ -1081,6 +1090,10 @@ impl Session {
             return base;
         }
         HostSafetyPolicy::session_access(&self.identity.name, method, args, session_trusted)
+    }
+
+    pub(in super::super) fn local_read_approval(&self, permit: LocalReadPermit) -> Approval {
+        Approval::LocalRead(BoundLocalRead { identity: Arc::clone(&self.identity), permit })
     }
 
     pub(in super::super) async fn call(&self, method: &str, args: Vec<Value>, approval: Approval) -> Result<Value, Failure> {
@@ -1188,7 +1201,7 @@ impl Session {
         let access = self.access(method, &check_args);
         match approval {
             Approval::Automatic if access != Access::ReadOnly => return Err(Failure::Rejected),
-            Approval::ExplicitConfirm(_) => return Err(Failure::Rejected),
+            Approval::LocalRead(_) | Approval::ExplicitConfirm(_) => return Err(Failure::Rejected),
             Approval::Confirmed(seq) => {
                 if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq || access == Access::Denied {
                     return Err(Failure::Rejected);
@@ -1224,8 +1237,7 @@ impl Session {
             return Err(Failure::Rejected);
         }
         match approval {
-            Approval::Automatic => return Err(Failure::Rejected),
-            Approval::ExplicitConfirm(_) => return Err(Failure::Rejected),
+            Approval::Automatic | Approval::LocalRead(_) | Approval::ExplicitConfirm(_) => return Err(Failure::Rejected),
             Approval::Confirmed(seq) => {
                 if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq {
                     return Err(Failure::Rejected);
@@ -1271,19 +1283,37 @@ impl Session {
             return self.call_npu(method, args, approval, limit, registered_npu_writer()).await;
         }
         let access = self.access(method, &args);
-        match approval {
+        let permit = match approval {
             Approval::Automatic if access != Access::ReadOnly => return Err(Failure::Rejected),
             Approval::ExplicitConfirm(_) => return Err(Failure::Rejected),
             Approval::Confirmed(seq) => {
                 if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq || access == Access::Denied {
                     return Err(Failure::Rejected);
                 }
+                None
             }
-            Approval::Automatic => {}
-        }
+            Approval::LocalRead(bound) => {
+                let identity = &self.identity;
+                if access != Access::Confirm || !Arc::ptr_eq(identity, &bound.identity)
+                    || !bound.permit.matches_call(&identity.name, &identity.version, identity.api_version,
+                        identity.root, method, &args)
+                {
+                    return Err(Failure::Rejected);
+                }
+                Some(bound.permit)
+            }
+            Approval::Automatic => None,
+        };
         let id = request_id();
         let mut request = json!({"type":0, "id":id, "route":"loader/call_plugin_method", "args":[self.identity.name,method]});
         request["args"].as_array_mut().unwrap().extend(args);
+        if let Some(permit) = permit {
+            let text = request.to_string();
+            if text.len() > LIMIT {
+                return Err(Failure::Invalid);
+            }
+            return self.dispatch(id, Dispatch::LocalRead(Message::Text(text.into()), permit), limit).await;
+        }
         self.dispatch_request(id, request, limit).await
     }
 
@@ -1438,12 +1468,12 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                         let _ = call.response.send(Err(Failure::Timeout));
                         continue;
                     }
-                    // Control writes never use the short-lived inventory cache.
+                    // Typed control writes and local policy reads require fresh inventory.
                     let is_npu_profile = matches!(
                         &call.dispatch,
                         Dispatch::Npu(req) if matches!(req.change, NpuChange::Profile { .. })
                     );
-                    let needs_verify = matches!(&call.dispatch, Dispatch::Npu(_)) || wire
+                    let needs_verify = !matches!(&call.dispatch, Dispatch::Loader(_)) || wire
                         .post_bind_verified_at
                         .is_none_or(|at| Instant::now().saturating_duration_since(at) >= VERIFY_CACHE_TTL);
                     let verified = if needs_verify {
@@ -1483,6 +1513,15 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                     let run_call = async {
                         match call.dispatch {
                             Dispatch::Loader(msg) => wire.request(call.id, msg).await,
+                            Dispatch::LocalRead(msg, permit) => {
+                                let permit = tokio::task::spawn_blocking(move || {
+                                    permit.revalidate().then_some(permit)
+                                }).await.map_err(|_| Failure::Unavailable)?.ok_or(Failure::Rejected)?;
+                                if !permit.is_live() || Instant::now() >= call.deadline {
+                                    return Err(Failure::Rejected);
+                                }
+                                wire.request(call.id, msg).await
+                            }
                             Dispatch::Npu(req) => req.commit_on_wire(&mut wire).await,
                         }
                     };

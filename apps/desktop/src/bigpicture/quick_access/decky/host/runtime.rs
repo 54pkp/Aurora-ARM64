@@ -311,6 +311,7 @@ pub(super) type FaultReportFn = Arc<dyn Fn(&str, bool) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub(super) struct RuntimeHooks {
+    pub consent: grants::ConsentMode,
     pub service_dispatch: Option<ServiceDispatchFn>,
     pub on_fault: Option<FaultReportFn>,
 }
@@ -1591,6 +1592,7 @@ struct GrantState {
     bundle: Arc<Bundle>,
     fingerprint: String,
     scope: grants::Scope,
+    policy_epoch: Option<Option<u64>>,
 }
 
 impl GrantState {
@@ -1598,6 +1600,16 @@ impl GrantState {
         matches!(req.target, RequestTarget::Loader | RequestTarget::LoaderLegacy)
             && self.scope.session_eligible(&req.method, &req.args)
     }
+    fn policy_read(&self, req: &Request, fence: &ContextFence, view: &ViewGen) -> Option<grants::LocalReadPermit> {
+        if !matches!(&req.target, RequestTarget::Loader) || fence.closed || fence.owner != Some(self.owner) {
+            return None;
+        }
+        self.scope.local_read_permit(
+            self.owner, &self.plugin, Arc::clone(&self.bundle), self.policy_epoch?,
+            view.shared(), view.active(), Instant::now() + REVIEW_MAX, &req.method, &req.args,
+        )
+    }
+
     fn trusted_now(&self, req: &Request, trusted: &grants::SessionGrants) -> bool {
         self.session_candidate(req) && self.plugin.api_version.is_some_and(|api| {
             self.bundle.grant_fingerprint().is_some_and(|live| live == self.fingerprint
@@ -2276,6 +2288,7 @@ async fn run_inner(
     let owner = owner.filter(|&id| id != 0 && !fixture);
     let npu_locked = grants::is_npu_plugin(&plugin.name);
     let has_preview = preview.is_some();
+    let policy_reads = hooks.consent.policy_reads() && bridge_ok && !fixture && !has_preview;
     let copy = plugin.clone();
     let (mut bundle, mut info, grant) = tokio::task::spawn_blocking(move || {
         if !fixture {
@@ -2302,7 +2315,12 @@ async fn run_inner(
             owner.and_then(|owner| {
                 let fingerprint = source.grant_fingerprint()?;
                 let scope = grants::scope(owner, &copy, &fingerprint)?;
-                Some((fingerprint, scope))
+                let policy_epoch = if policy_reads && info["syntheticOnly"] != true {
+                    scope.policy_epoch()
+                } else {
+                    None
+                };
+                Some((fingerprint, scope, policy_epoch))
             })
         };
         Ok::<_, Fault>((source, info, grant))
@@ -2353,7 +2371,7 @@ async fn run_inner(
             &bundle,
             &info,
             owner,
-            grant.as_ref().map(|(_, scope)| scope),
+            grant.as_ref().map(|(_, scope, _)| scope),
             fixture,
             bridge_eligible,
         );
@@ -2398,12 +2416,13 @@ async fn run_inner(
             None
         } else {
             owner.and_then(|owner_id| {
-                grant.map(|(fingerprint, scope)| GrantState {
+                grant.map(|(fingerprint, scope, policy_epoch)| GrantState {
                     owner: owner_id,
                     plugin: plugin.clone(),
                     bundle: Arc::clone(&bundle),
                     fingerprint,
                     scope,
+                    policy_epoch: if bridge_eligible && !bridge_read_only { policy_epoch } else { None },
                 })
             })
         };
@@ -4259,6 +4278,18 @@ async fn serve<'a>(
                                 };
                                 if requests.pending.len()+grant_ops.len()+approvals.pending_len()>=PENDING{
                                     reply(write,id,Err(t!("Cannot review this request"))).await?;
+                                    continue;
+                                }
+                                // This is an own-plugin protocol read, not a
+                                // fabricated user confirmation. Sensitive and
+                                // unknown calls remain on the original path.
+                                if !reviewed_power && let Some(permit) = grants.as_ref()
+                                    .and_then(|g| g.policy_read(&req, &fence, &view_gen))
+                                {
+                                    next_call += 1;
+                                    call_ids.insert(id, next_call);
+                                    call_gens.insert(next_call, fence.generation());
+                                    calls.insert(next_call, rpc(s, req, s.local_read_approval(permit), plugin, &info));
                                     continue;
                                 }
                                 // No session/persistent grant can submit an NPU write.

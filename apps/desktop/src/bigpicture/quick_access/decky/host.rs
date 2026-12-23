@@ -344,6 +344,7 @@ impl Host {
             ctx: rows.ui.ctx().clone(),
         };
         let hooks = runtime::RuntimeHooks {
+            consent: super::grants::ConsentMode::native(),
             service_dispatch: Some(Arc::new(move |method: &str, args: &Value| {
                 match super::services::parse_host_action(method, args) {
                     Ok(super::services::HostServiceAction::FetchNoCors(req)) => {
