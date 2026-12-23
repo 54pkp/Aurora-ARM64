@@ -1,6 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {armadaPanelTrace} from "./armada-panel-trace.js";
+import {armadaPanelTrace,reportArmadaDeviceResult} from "./armada-panel-trace.js";
 import {requests} from "./requests.js";
 
 function ConfigSection(){}
@@ -116,4 +116,67 @@ test("diagnostic sink and native JSX errors do not alter normal semantics",()=>{
   const props={loaded:true,children:deviceChild};
   assert.equal(p.jsx(ConfigSection,props).props,props);
   assert.throws(()=>p.jsxs(),e=>e===err);
+});
+
+
+test("failed getter post or failed diagnostic warning retires just that QA attempt",async()=>{
+  for(const {failCall,failWarning} of [
+    {failCall:true,failWarning:false},
+    {failCall:false,failWarning:true},
+    {failCall:true,failWarning:true},
+  ]){
+    const s=setup(),wire=[],warnings=[];
+    const failedPost=new Error("synthetic private post error");
+    const api=requests(msg=>{
+      wire.push(msg);
+      if(failCall&&msg.id===1)throw failedPost;
+    },{setTimeout(){return 1},clearTimeout(){}});
+    api.requireTypedArmadaPanelSupport();
+    api.setDeviceConfigObserver((id,kind)=>reportArmadaDeviceResult(msg=>{
+      if(failWarning&&msg.id===1)throw Error("synthetic warning post failure");
+      warnings.push(msg);
+    },s.probe,id,kind),(id,exact,tracked)=>s.probe.begin(id,exact,tracked));
+    try{
+      const first=api.request("get_device_config",[]);
+      if(failCall){
+        await assert.rejects(first,error=>error===failedPost);
+      }else{
+        const data={panelCalibrationSupported:true};
+        api.reply({id:1,result:data});
+        assert.equal(await first,data);
+      }
+      s.gate(true);s.panel(true);s.row();
+      assert.deepEqual(s.records,[]);
+      // Only the fixture requests again; no retries or replay in the queue.
+      const second=api.request("get_device_config",[]);
+      api.reply({id:1,result:{panelCalibrationSupported:true}});
+      s.gate(true);assert.deepEqual(s.records,[]);
+      const data={panelCalibrationSupported:true,synthetic:"keep reply unchanged"};
+      api.reply({id:2,result:data});
+      assert.equal(await second,data);
+      s.gate(true);s.panel(true);s.row();
+      assert.deepEqual(s.records,[[2,"loaded-true"],[2,"panel-true"],[2,"row-built"]]);
+      const receipt=(id,kind)=>({type:"warning",code:"qa_armada_device_result",id,class:kind});
+      assert.deepEqual(warnings,failWarning?[receipt(2,"true")]:[receipt(1,"error"),receipt(2,"true")]);
+      assert.deepEqual(wire,[1,2].map(id=>({type:"call",id,method:"get_device_config",args:[]})));
+    }finally{api.dispose();s.probe.dispose()}
+  }
+});
+
+test("a sender that settles synchronously and then throws does not duplicate its QA receipt",async()=>{
+  const s=setup(),warnings=[];
+  const data={panelCalibrationSupported:true};
+  const api=requests(msg=>{
+    api.reply({id:msg.id,result:data});
+    throw Error("synthetic post exception after settlement");
+  },{setTimeout(){return 1},clearTimeout(){}});
+  api.requireTypedArmadaPanelSupport();
+  api.setDeviceConfigObserver((id,kind)=>reportArmadaDeviceResult(msg=>warnings.push(msg),s.probe,id,kind),
+    (id,exact,tracked)=>s.probe.begin(id,exact,tracked));
+  try{
+    assert.equal(await api.request("get_device_config",[]),data);
+    s.gate(true);
+    assert.deepEqual(s.records,[[1,"loaded-true"]]);
+    assert.deepEqual(warnings,[{type:"warning",code:"qa_armada_device_result",id:1,class:"true"}]);
+  }finally{api.dispose();s.probe.dispose()}
 });

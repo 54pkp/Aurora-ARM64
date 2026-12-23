@@ -112,8 +112,13 @@ export function requests(send,clock=globalThis){
       pending.set(id,entry);
       try{send({type,id,method,args})}catch(e){
         clock.clearTimeout(timer);
-        if(pending.delete(id))finishPanelRead(id,entry,null);
+        const removed=pending.delete(id);
+        if(removed)finishPanelRead(id,entry,null);
         reject(e);
+        // The local queue's terminal failure must retire its QA observation
+        // too. Do not imply the native call was never delivered or replay it.
+        // A reentrant settlement may already have removed this exact entry.
+        if(removed&&observe)observeDevice(id,"error");
       }
     });
   }

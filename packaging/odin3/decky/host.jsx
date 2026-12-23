@@ -10,7 +10,7 @@ import {text,updateLocale,visible as viewVisible} from "./ui/runtime.js";
 import {finishWebKeyboard,cancelWebKeyboard} from "./keyboard.js";
 import * as transportMod from "./transport.js";
 import {requests} from "./requests.js";
-import {armadaPanelTrace} from "./armada-panel-trace.js";
+import {armadaPanelTrace,reportArmadaDeviceResult} from "./armada-panel-trace.js";
 import {contextsFor} from "./contexts.js";
 import style from "./style.css";
 import {installServices} from "./services.js";
@@ -841,10 +841,8 @@ async function boot(data){
     if(qaArmadaPanelUiTrace===true&&armadaPanelSupportGuard===true)qaPanelProbe=armadaPanelTrace((id,kind)=>{
       send({type:"warning",code:"qa_armada_panel_ui",id,class:kind});
     });
-    rpc.setDeviceConfigObserver((id,kind)=>{
-      send({type:"warning",code:"qa_armada_device_result",id,class:kind});
-      qaPanelProbe?.settle(id,kind);
-    },(id,exact,tracked)=>qaPanelProbe?.begin(id,exact,tracked));
+    rpc.setDeviceConfigObserver((id,kind)=>reportArmadaDeviceResult(send,qaPanelProbe,id,kind),
+      (id,exact,tracked)=>qaPanelProbe?.begin(id,exact,tracked));
   }
   qaFocusEnabled=config.qaFocusExport===true;
   if (qaFocusEnabled) setQaFocusReporter(({activeText,activeTab})=>{

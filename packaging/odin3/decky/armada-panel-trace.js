@@ -6,6 +6,15 @@ const own=(obj,key)=>obj!=null?Object.getOwnPropertyDescriptor(obj,key)?.value:u
 const named=(type,name)=>typeof type==="function"&&own(type,"name")===name;
 const bit=value=>value===true?"true":value===false?"false":"other";
 
+// Keep the local QA attempt lifecycle independent of a failing warning
+// post. If the native receipt cannot be reported, never arm positive UI
+// hints for that reply; retire it as a diagnostic failure instead.
+export function reportArmadaDeviceResult(send,probe,id,kind){
+  try{send({type:"warning",code:"qa_armada_device_result",id,class:kind})}
+  catch{probe?.settle(id,"error");return}
+  probe?.settle(id,kind);
+}
+
 export function armadaPanelTrace(emit){
   let attempt=null,retired=false;
   const pending=new Set();

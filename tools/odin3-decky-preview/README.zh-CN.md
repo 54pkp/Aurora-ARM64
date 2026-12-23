@@ -129,3 +129,7 @@ node --test tools/odin3-decky-preview/p02b05-trace-log.test.mjs packaging/odin3/
 ### W52AH 16 次取证上限后的独立帧
 
 原生 `ArmadaQaTrace::request` 同 view 最多登记 16 个 getter；第 17 个及以后会撤销 UI witness 却不增加日志序号。因此到第 16 次 request 后，哪怕独立帧的 view/generation/id/afterSeq 与最后已录回执一致，也无法证明其间没有未登记的新调用。离线解析返回 `ui-frame-not-linked` / `observe-fresh-view-before-trace-cap`；应由获准 QA 从新视图完整采集（不提高采样上限、不直调 RPC）。此前已录的同次 loader/renderer 分类仍是历史证据；上限前正确关联的独立帧和历史 WebView 正向提示口径不变。不能把已达到上限后的缺行/布局提示当现场根因。P02b.05 仍 BLOCKED。
+
+### W52AI 诊断发送失败的隔离
+
+原装 getter 的 renderer request 在发送抛错后仍按原行为拒绝，不重发，也不能断言 Loader 从未执行；现在对应 QA observer 同样结束该本地尝试。若固定分类 warning 向 native 发送抛错，本地 UI probe 也以错误结束该尝试，不能为未报告的回执生成正向提示，且不污染随后另一次自然 getter 的本地 probe。原错误、下一请求序号、原始成功回包、限额和权限不变；若 native 仍缺旧回执，它应继续保守拒绝重叠证据，需从新视图采集。仍必须有 native 同次成功回执才能接纳 UI 诊断，不从发送错误推断设备支持。部署前须依现有锁定构建流程重建同版本 host.js，本轮未构建完整 bundle。Node 隔离回归复现旧的 pending 残留及 warning 抛错，未发生真实设备/Loader 请求；实机 P02b.05 仍 BLOCKED。
