@@ -620,14 +620,16 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let avatar_url = me.and_then(|m| m.avatar_hash.as_deref())
         .filter(|hash| !hash.is_empty() && !hash.bytes().all(|byte| byte == b'0'))
         .map(|hash| model::art::avatar_full(Some(hash)));
-    let av_rect = top_avatar_ink_rect(layout.avatar_rect, paint_layout.status_unit,
-        odin == Some(PageChrome::Home) && !state.opaque);
+    let measured_home = odin == Some(PageChrome::Home) && !state.opaque;
+    let av_rect = top_avatar_ink_rect(layout.avatar_rect, paint_layout.status_unit, measured_home);
     if av_rect.is_positive() {
         let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
         if !avatar_url.as_deref().is_some_and(|url| w::paint_cover(ui, av_rect, url, cr)) {
             paint_avatar_fallback(&p, av_rect, &initials, s);
         }
-        paint_avatar_presence_border(&p, av_rect, presence, s, odin.is_some());
+        paint_top_avatar_presence(
+            &p, av_rect, paint_layout.bar_rect, presence, s, odin.is_some(), measured_home,
+        );
     }
 }
 
@@ -1308,6 +1310,44 @@ mod tests {
     }
 
     #[test]
+    fn w52x_home_avatar_has_separate_presence_ink_without_legacy_ring_regression() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        for (page, opaque, presence, expect_strip) in [
+            (Some(PageChrome::Home), false, UserPresence::Offline, true),
+            (Some(PageChrome::Home), false, UserPresence::InGame, true),
+            (Some(PageChrome::Home), true, UserPresence::Offline, false),
+            (Some(PageChrome::Detail), false, UserPresence::InGame, false),
+            (None, false, UserPresence::Offline, false),
+        ] {
+            let layout = compute_top_bar_layout(screen, 1.5, false, false, false, true, page);
+            let mut state = sample_top_state();
+            state.opaque = opaque;
+            state.presence = presence;
+            state.skip_avatar_fill = false;
+            let image = top_avatar_ink_rect(layout.avatar_rect, layout.status_unit, expect_strip);
+            let strip = home_avatar_presence_strip(image, layout.bar_rect);
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| paint_top_bar_chrome(ui.painter(), &layout, &state, 1.5, page));
+            let shapes = collect_shapes(&out.shapes);
+            let has_strip = shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
+                if r.rect == strip && r.fill == presence.accent_color()
+                    && r.corner_radius == CornerRadius::ZERO));
+            let has_border = shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
+                if r.rect == image && r.stroke.color == presence.accent_color()));
+            assert_eq!(has_strip, expect_strip);
+            assert_eq!(has_border, !expect_strip);
+            if expect_strip {
+                assert!((strip.width() - 4.26).abs() < 0.001);
+                assert_eq!(strip.height(), image.height());
+                assert_eq!(strip.left(), image.right());
+                assert!(!strip.intersect(layout.avatar_rect).is_positive());
+                assert!(layout.bar_rect.contains_rect(strip));
+            }
+        }
+    }
+
+    #[test]
     fn odin_status_cluster_is_inset_without_moving_the_home_bands_or_hit_order() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let legacy = compute_top_bar_layout(screen, 1.5, false, false, false, true, None);
@@ -1428,8 +1468,10 @@ mod tests {
         assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(t)
             if t.galley.job.text == "SELECT"
                 && (t.galley.job.sections[0].format.font_id.size - 12.0 * unit).abs() < 0.01)));
+        let expected_y = bar.center().y + 0.75 * unit;
+        assert!((hits[1].1.center().y - expected_y).abs() < 0.001);
         assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(x)
-            if x.fill == SpPalette::PLAY_GREEN && (x.rect.center().y - bar.center().y).abs() < 1.0)));
+            if x.fill == SpPalette::PLAY_GREEN && (x.rect.center().y - expected_y).abs() < 0.001)));
         assert!(!shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(t)
             if t.galley.job.text == "STEAM")));
         assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)

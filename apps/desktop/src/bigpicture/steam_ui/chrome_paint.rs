@@ -345,6 +345,33 @@ fn top_avatar_ink_rect(slot: Rect, s: f32, measured_home: bool) -> Rect {
     Rect::from_min_size(pos2(slot.right() - side, slot.center().y - side * 0.5), vec2(side, side))
 }
 
+// Home goldens (topbar /nodes/12..13, pinned tabs /nodes/21..22)
+// separate the 3 CSS presence strip from the 32 CSS avatar. Keep the
+// texture/monogram rect and the actionable slot unchanged.
+fn home_avatar_presence_strip(avatar: Rect, bar: Rect) -> Rect {
+    if !primitives::rect_is_finite(avatar) || !primitives::rect_is_finite(bar) {
+        return Rect::NOTHING;
+    }
+    Rect::from_min_size(
+        avatar.right_top(),
+        vec2(avatar.width() * (3.0 / 32.0), avatar.height()),
+    ).intersect(bar)
+}
+
+fn paint_top_avatar_presence(
+    p: &Painter, avatar: Rect, bar: Rect, presence: UserPresence, scale: f32,
+    native: bool, measured_home: bool,
+) {
+    if measured_home {
+        let strip = home_avatar_presence_strip(avatar, bar);
+        if strip.is_positive() {
+            p.rect_filled(strip, CornerRadius::ZERO, presence.accent_color());
+            return;
+        }
+    }
+    paint_avatar_presence_border(p, avatar, presence, scale, native);
+}
+
 fn solid_native_status_bell(odin: Option<PageChrome>, opaque: bool) -> bool {
     !opaque && matches!(odin, Some(PageChrome::Home | PageChrome::Detail))
 }
@@ -498,7 +525,9 @@ fn paint_top_bar_chrome(
         if !state.skip_avatar_fill {
             let ink_rect = top_avatar_ink_rect(layout.avatar_rect, s, odin_home);
             paint_avatar_fallback(p, ink_rect, state.avatar_initials, s);
-            paint_avatar_presence_border(p, ink_rect, state.presence, s, odin.is_some());
+            paint_top_avatar_presence(
+                p, ink_rect, layout.bar_rect, state.presence, s, odin.is_some(), odin_home,
+            );
         }
     }
 }
@@ -1005,7 +1034,8 @@ fn paint_footer_chrome_for_home(
     // the uncovered native Home controller legend has matching goldens.
     let item_inset = if odin.is_some() { 1.35 } else { 8.0 };
     let glyph_scale = odin.map_or(s, |_| s.min(bar_rect.height()/30.0));
-    let (s, pad_x, item_gap) = if odin_home && family != GlyphFamily::Keyboard {
+    let measured_controller = odin_home && family != GlyphFamily::Keyboard;
+    let (s, pad_x, item_gap) = if measured_controller {
         home_controller_footer_geometry(bar_rect.width(), glyph_scale, item_inset)
     } else {
         (glyph_scale, footer_safe_inset(bar_rect.width(), s, odin.is_some() || (home && !opaque)),
@@ -1019,7 +1049,10 @@ fn paint_footer_chrome_for_home(
         return Vec::new();
     }
 
-    let cy = bar_rect.center().y;
+    // Home /nodes/74..82: footer center 740.25 CSS, caption/face glyphs
+    // center 741 CSS. Preserve the reserved footer and scale the ink offset
+    // once with the same unit as the horizontal intervals.
+    let cy = bar_rect.center().y + if measured_controller { 0.75 * s } else { 0.0 };
     let flash_radius = primitives::corner_radius(SpMetrics::RADIUS_MD * s);
     let clipped = p.with_clip_rect(inner);
     let mut hit_rects = Vec::with_capacity(prompts.len());
