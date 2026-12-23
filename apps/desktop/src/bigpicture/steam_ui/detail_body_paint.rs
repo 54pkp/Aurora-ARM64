@@ -9,7 +9,7 @@ const HERO_MIN_HEIGHT_PX: f32 = 336.0;
 const HERO_MAX_LANDSCAPE_WIDTH_RATIO: f32 = 67.0 / 240.0;
 const ACTION_ROW_PAD_Y_PX: f32 = 16.0;
 const ACTION_ICON_GAP_PX: f32 = 10.0;
-const STATS_GAP_PX: f32 = 20.0;
+pub(super) const STATS_GAP_PX: f32 = 20.0;
 
 /// Measured in o-40/41/42: a 399×91 play face, two 91-square
 /// controls, a 19px icon gap and a larger gap before the lower tabs.
