@@ -270,3 +270,34 @@ off. Promotion requires the independently trusted dual identities and
 descriptor scope, explicit native read decision, honest read-only UI / no
 write access, native race and denial tests and separately authorized
 same-build QA confirming actual UI state. P06b.02-.06 remain BLOCKED.
+
+## Wave52-AG: isolated honest read-only presentation candidate
+
+AF proved a finite readback populates writable stock dropdown props. AG
+tests the opposite, a deliberately inert candidate on the same pinned archive.
+An in-memory source specimen keeps the original bilingual labels, options,
+mode resolution and description, but removes the entire cross-plugin bridge,
+write planner and change handler. Its only delivery is a synthetic scoped
+reviewed current-game selector. Both receipt markers and exact finite shape
+must be present; no other-game/raw field, wrong app, missing proof or malformed
+response can populate the selection. Missing proof now has a null selection,
+not a fabricated Auto. With proof, actual selected mode and disabled-by-Armada
+state remain honest, with explicit read-only description; the controls stay
+disabled with no handler. Tests verify the actual Chinese option labels and
+read-only props, reject synthetic attempted selection and check that no
+generic connection/patch can occur. No source or capability in the installed
+plugin changes; no generic host route, foreign handle, actual native proof,
+real UI rendering, focus or approval, or hardware QA is claimed.
+
+This is not the requested writable product dropdown, and cannot be promoted
+by changing the release latch. A genuinely selectable setter requires a
+separate approved write contract preserving hidden flags and independently
+verified identities; a read-only observation must never be that input.
+For future real integration, the trusted native host must construct and
+invalidate the observed receipt rather than accept the fixture's boolean
+or markers as authorization. The current host source and QA42 symptom remain
+consistent; the archived Armada wrapper delegates load_tweaks to
+armada_game_tweaks.load, whose actual merge implementation is not in the
+available QA42 source archive. Do not equate the locally constructed
+projection with the backend's actual merged defaults without proving it.
+P06b.02-.06 stay BLOCKED.

@@ -31,7 +31,33 @@ const CONNECT_SOURCE = sliceUnique(
   "function connect(version,name){", "\nfunction installStorageSync("
 );
 
-function isolated({ hostGuard = false, result, appid = 42 } = {}) {
+// An exact, in-memory review specimen, not a source patch applied to a
+// plugin. The archive hash has already been checked. Keep stock labels and
+// getTurnipMode; remove the foreign connector, write planner and handler.
+function replaceUnique(text, old, next) {
+  const at = text.indexOf(old);
+  assert.ok(at >= 0 && at === text.lastIndexOf(old), "unexpected preview anchor");
+  return text.slice(0, at) + next + text.slice(at + old.length);
+}
+function readOnlyPreviewComponent(source) {
+  source = replaceUnique(source,
+    sliceUnique(source, "function turnipEnvChanges(", "function TurnipRenderPath("), "");
+  source = replaceUnique(source, "void patchTweaks([]).then(", "void readReviewedFixture(appId).then(");
+  source = replaceUnique(source,
+    sliceUnique(source, "    async function changeMode(", "    const disabledByArmada ="), "");
+  source = replaceUnique(source,
+    "    return (SP_JSX.jsx(DFL.DropdownItem,",
+    '    description = tweaks ? ((disabledByArmada ? (zh ? "Armada Control 游戏覆盖已禁用。" : "Game overrides are disabled in Armada Control.") : description) + (zh ? "（只读观察，不可更改）" : " (Read-only observation; cannot change)")) : '
+    + '(zh ? "未取得已核验的只读观察。" : "Verified read-only observation unavailable.");\n'
+    + "    return (SP_JSX.jsx(DFL.DropdownItem,");
+  source = replaceUnique(source,
+    'selectedOption: tweaks ? getTurnipMode(tweaks, appId) : "auto", disabled: !tweaks || busy || disabledByArmada, onChange: (option) => void changeMode(option.data)',
+    'selectedOption: tweaks ? getTurnipMode(tweaks, appId) : null, disabled: true');
+  assert.doesNotMatch(source, /patch_tweaks|patchTweaks|\.connect\(|turnipEnvChanges|onChange:|changeMode\(/);
+  return source;
+}
+
+function isolated({ hostGuard = false, result, appid = 42, preview = false, approved = false, proofAppId = 42, lang = "en" } = {}) {
   const ctx = vm.createContext(Object.create(null), {
     codeGeneration: { strings: false, wasm: false },
     microtaskMode: "afterEvaluate",
@@ -40,15 +66,18 @@ function isolated({ hostGuard = false, result, appid = 42 } = {}) {
   // fragment can see only these inert hooks, not external objects or Node.
   function run(code) { return vm.runInContext(code, ctx, {timeout: 500}); }
   run(CONNECT_SOURCE);
-  run(component());
+  run(preview ? readOnlyPreviewComponent(component()) : component());
   run(
     "const fixtureResult = " + JSON.stringify(result ?? null) + ";\n" +
     "const fixtureAppId = " + JSON.stringify(appid) + ";\n" +
+    "const fixtureApproved = " + JSON.stringify(approved) + ";\n" +
+    "const fixtureProofAppId = " + JSON.stringify(proofAppId) + ";\n" +
+    "const fixtureLang = " + JSON.stringify(lang) + ";\n" +
     "const exerciseRealGuard = " + JSON.stringify(hostGuard) + ";\n" +
     String.raw`
 let alive = true;
 const context = {name:"LSFG-VK + SGSR"};
-const calls = {connect:[],guardErrors:[],read:0,deniedWrite:0,toasts:0};
+const calls = {connect:[],guardErrors:[],read:0,deniedWrite:0,toasts:0,previewReads:0};
 const slots = [];
 let cursor = 0, mounted = false, row;
 const SP_REACT = {
@@ -82,9 +111,40 @@ const window = {
     },
   },
 };
+// Synthetic delivery seam: only a fixture proof for this host AppID can
+// pass, and every other field must be the finite native selector shape.
+// This is neither a capability issuer nor trusted observation provider.
+function exact(obj, keys) {
+  return !!obj && typeof obj === "object" && !Array.isArray(obj)
+    && Object.keys(obj).length === keys.length && keys.every(k => Object.hasOwn(obj,k));
+}
+function leaf(env) {
+  return exact(env, []) || (exact(env, ["TU_DEBUG"]) &&
+    [null, "", "sysmem", "gmem"].includes(env.TU_DEBUG));
+}
+async function readReviewedFixture(appId) {
+  if (!fixtureApproved || appId !== fixtureProofAppId || appId !== fixtureAppId
+      || !Number.isSafeInteger(appId) || appId < 1 || appId > 0xffffffff)
+    throw Error("no admitted fixture observation");
+  calls.previewReads++;
+  const value = fixtureResult;
+  if (!exact(value, ["read_only","selector_only","tweaks"])
+      || value.read_only !== true || value.selector_only !== true
+      || !exact(value.tweaks, ["global","games"])
+      || !exact(value.tweaks.global, ["env"]) || !leaf(value.tweaks.global.env))
+    throw Error("missing finite read-only shape");
+  const games = value.tweaks.games;
+  if (!exact(games, [])) {
+    if (!exact(games, [String(appId)])) throw Error("wrong game");
+    const own = games[String(appId)];
+    if (!exact(own, ["enabled","env"]) || typeof own.enabled !== "boolean" || !leaf(own.env))
+      throw Error("wrong selector leaf");
+  }
+  return JSON.parse(JSON.stringify(value.tweaks));
+}
 function render() {
   cursor = 0;
-  row = TurnipRenderPath({appId:fixtureAppId, gameName:"Fixture", lang:"en"});
+  row = TurnipRenderPath({appId:fixtureAppId, gameName:"Fixture", lang:fixtureLang});
 }
 function report() {
   return JSON.stringify({
@@ -188,4 +248,76 @@ test("projected readback must NEVER seed a stock write plan: hidden flags would 
     {path:["games","42","env","TU_DEBUG"], value:"noubwc,gmem"}
   ]);
   assert.equal(f.report().calls.deniedWrite, 0); // pure plans only
+});
+
+test("review-only stock specimen preserves actual Chinese labels and typed selection, no write handler", {skip: unavailable}, () => {
+  const f = isolated({
+    preview: true, approved: true, hostGuard: true, lang: "zh",
+    result: projected({TU_DEBUG:"sysmem"}, {"42":{enabled:true, env:{TU_DEBUG:"gmem"}}}),
+  });
+  const row = f.report();
+  assert.equal(row.label, "Turnip 渲染路径");
+  assert.deepEqual(row.options, [
+    ["auto","自动（由 Turnip 动态选择）"],["sysmem","强制 SYSMEM（共享内存）"],
+    ["gmem","强制 GMEM（GPU 片上内存）"],
+  ]);
+  assert.equal(row.selected, "gmem");
+  assert.match(row.description, /只读观察，不可更改/);
+  assert.equal(row.disabled, true);
+  assert.equal(row.hasOnChange, false);
+  assert.throws(() => f.syntheticChange("sysmem"), /onChange is not a function/);
+  assert.equal(f.report().calls.previewReads, 1);
+  assert.deepEqual(f.report().calls.connect, []);
+  assert.equal(f.report().calls.read, 0);
+  assert.equal(f.report().calls.deniedWrite, 0);
+});
+
+test("review-only specimen with absent proof or wrong host game shows no fabricated Auto", {skip: unavailable}, () => {
+  for (const input of [
+    {approved:false}, {approved:true, proofAppId:43},
+    {approved:true, appid:0, proofAppId:0},
+  ]) {
+    const row = isolated({preview:true, hostGuard:true, result:projected(), ...input}).report();
+    assert.equal(row.selected, null);
+    assert.equal(row.description, "Verified read-only observation unavailable.");
+    assert.equal(row.disabled, true);
+    assert.equal(row.hasOnChange, false);
+    assert.equal(row.calls.previewReads, 0);
+    assert.deepEqual(row.calls.connect, []);
+  }
+});
+
+test("review-only specimen refuses raw, wrong-game and malformed receipts, with no selected mode", {skip: unavailable}, () => {
+  for (const result of [
+    null, {tweaks:{global:{env:{}},games:{}}},
+    {...projected(), read_only:false}, {...projected(), selector_only:false},
+    {...projected(), authority:"not a proof"}, projected({TU_DEBUG:"noubwc,sysmem"}),
+    projected({}, {"43":{enabled:true,env:{}}}),
+    projected({}, {"42":{enabled:true,env:{OTHER:"private"}}}),
+    projected({}, {"42":{enabled:"true",env:{}}}),
+  ]) {
+    const row = isolated({preview:true, approved:true, hostGuard:true, result}).report();
+    assert.equal(row.selected, null);
+    assert.equal(row.disabled, true);
+    assert.equal(row.hasOnChange, false);
+    assert.equal(row.calls.previewReads, 1);
+    assert.deepEqual(row.calls.connect, []);
+  }
+});
+
+test("verified preview distinguishes real disabled override from valid read-only observed Auto", {skip: unavailable}, () => {
+  const disabled = isolated({preview:true, approved:true, result:
+    projected({TU_DEBUG:"sysmem"}, {"42":{enabled:false,env:{TU_DEBUG:"gmem"}}})}).report();
+  assert.equal(disabled.selected, "sysmem");
+  assert.match(disabled.description, /Game overrides are disabled in Armada Control/);
+  assert.match(disabled.description, /Read-only observation/);
+  const explicitAuto = isolated({preview:true, approved:true, result:
+    projected({TU_DEBUG:"gmem"}, {"42":{enabled:true,env:{TU_DEBUG:""}}})}).report();
+  assert.equal(explicitAuto.selected, "auto");
+  assert.doesNotMatch(explicitAuto.description, /Game overrides are disabled/);
+  for (const row of [disabled,explicitAuto]) {
+    assert.equal(row.disabled, true);
+    assert.equal(row.hasOnChange, false);
+    assert.deepEqual(row.calls.connect, []);
+  }
 });
