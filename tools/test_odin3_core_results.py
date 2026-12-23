@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 from pathlib import Path
+import re
 import unittest
 
 spec = importlib.util.spec_from_file_location("gate", Path(__file__).with_name("odin3-core-results.py"))
@@ -55,6 +56,64 @@ class Results(unittest.TestCase):
                 others = [x for x in required if x != name]
                 self.assertIn(name, self.check(suite, fixture(others + [name + "_other"]), 1))
                 self.assertIn(name, self.check(suite, fixture(others, [name]), 1))
+
+    def test_tb0_five_artwork_boundaries_and_account_cases_stay_required(self):
+        root = Path(__file__).resolve().parents[1]
+        workflow = (root / ".github/workflows/linux-arm64.yml").read_text(encoding="utf-8")
+        # Read the literal selectors used by the ARM64 job, not an invented
+        # filter list. odin3-test-target.py passes these as libtest substrings.
+        workflow = re.sub(r"\\\n[ \t]*", " ", workflow)
+        client = re.search(r"(?m)^[ \t]+core_filters=\(([^)\n]+)\)[ \t]*$", workflow)
+        desktop = re.search(r"(?m)^[ \t]+checked aurora -p aurora --bin aurora -- ([^\n]+)$", workflow)
+        self.assertIsNotNone(client)
+        self.assertIsNotNone(desktop)
+        self.assertIn('for pkg in local client depot; do', workflow)
+        self.assertTrue('checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"' in workflow,
+                        "client no longer uses the core selectors")
+        filters = {"client": client[1].split(), "aurora": desktop[1].split()}
+
+        cases = {
+            # Localized cache and account-owned grid; Library/Home paint gates.
+            ("aurora", "bigpicture::steam_ui::library::gap15::tests"): (
+                "local_portrait_requires_portrait_art_for_the_same_app",
+                "portrait_prefers_owner_then_exact_and_localized_disk_cache",
+            ),
+            ("aurora", "bigpicture::steam_ui::library::tests"): (
+                "library_portrait_never_uses_cached_or_remote_header",
+            ),
+            ("aurora", "bigpicture::steam_ui::home::tests"): (
+                "tb0_home_portrait_painter_uses_current_owner_without_wide_fallback",
+            ),
+            # Active language, image/image2x slot, and pregenerated fallback.
+            ("client", "pics::tests"): (
+                "artwork_language_changes_reuse_catalog_without_cross_locale_cache_keys",
+                "artwork_image2x_stays_with_its_locale_and_slot",
+                "legacy_art_without_language_uses_the_default",
+            ),
+            ("aurora", "image_cache::tests"): (
+                "localized_art_waits_for_preferred_then_falls_back_using_real_url_keys",
+                "localized_art_preserves_cache_only_and_rejects_unscoped_fallbacks",
+            ),
+            ("aurora", "bigpicture::screens"): (
+                "recent_home_history_requires_the_active_owner_and_respects_hidden_apps",
+                "social_presence_does_not_use_hidden_or_reconnecting_personas",
+            ),
+            ("aurora", "bigpicture::steam_ui::detail::tests"): (
+                "cached_detail_achievement_art_matches_game_lock_and_visibility",
+                "cached_detail_avatar_replaces_only_its_own_valid_hash",
+                "detail_category_badges_only_include_known_present_metadata",
+            ),
+        }
+        sources = {"client": "crates/client/src", "aurora": "apps/desktop/src"}
+        for (suite, module), names in cases.items():
+            path = module.removesuffix("::tests").replace("::", "/") + ".rs"
+            source = (root / sources[suite] / path).read_text(encoding="utf-8")
+            for name in names:
+                exact = f"{module}::{name}"
+                with self.subTest(suite=suite, exact=exact):
+                    self.assertEqual(gate.REQUIRED[suite].count(exact), 1)
+                    self.assertTrue(any(selector in exact for selector in filters[suite]))
+                    self.assertRegex(source, rf"#\[test\]\s+fn\s+{re.escape(name)}\s*\(")
 
     def test_controller_filter_gap(self):
         names = gate.REQUIRED["aurora"]
