@@ -27,14 +27,21 @@ def fixture():
         "heartbeat_trace_sha256": "f" * 64,
         "ui_actions": [{"action": action, "at_ns": 10 * i + 5} for i, action in enumerate(qa.ACTIONS)],
         "baseline": disk, "cancelled": copy.deepcopy(disk),
+        "baseline_backend": {"package_sha256": "1" * 64, "process_identity_sha256": "a" * 64,
+                             "started_ns": 0, "heartbeat_observed_ns": 2},
         "cancel_writes": {"live_package": 0, "saved_grants": 0, "loader": 0},
         "reviewed_package_sha256": "7" * 64,
-        "published_candidate": {"package_sha256": "7" * 64, "transition": 6, "grant_epoch": 11},
-        "confirm_writes": {"reload_candidate": 1, "extra_loader_mutations": 0}, "native_result": "disk_restored",
-        "stale_result_shown_before_refresh": False, "candidate_backend_failed": True,
+        "published_candidate": {"package_sha256": "7" * 64, "transition": 6, "grant_epoch": 11,
+                                "published_at_ns": 36},
+        "confirm_writes": {"reload_candidate": 1, "extra_loader_mutations": 0,
+                           "attempt_sha256": "c" * 64, "reload_at_ns": 37},
+        "native_result": "disk_restored", "stale_result_shown_before_refresh": False,
+        "candidate_failure": {"attempt_sha256": "c" * 64, "package_sha256": "7" * 64,
+                              "transition": 6, "failed_at_ns": 38, "kind": "exited_before_ready"},
+        "disk_restored_at_ns": 39,
         "refreshed": dict(disk, transition=7, grant_epoch=12, saved_grants_sha256="8" * 64),
         "restored_backend": {"package_sha256": "1" * 64, "process_identity_sha256": "b" * 64,
-                             "heartbeat_samples_ns": [45, 49]},
+                             "disk_transition": 7, "started_ns": 40, "heartbeat_samples_ns": [45, 49]},
     })
     return frames, evidence
 
@@ -98,7 +105,60 @@ class NativeEvidenceTests(unittest.TestCase):
         frames, evidence = fixture()
         evidence["refreshed"]["package_sha256"] = "7" * 64
         evidence["refreshed"]["transition"] = 6
-        self.assertEqual(len(qa.verify(RUN, frames, evidence)["problems"]), 2)
+        self.assertEqual(len(qa.verify(RUN, frames, evidence)["problems"]), 3)
+
+    def test_old_process_with_new_heartbeat_times_is_no_go(self):
+        for change in ({"started_ns": 0}, {"process_identity_sha256": "a" * 64}):
+            with self.subTest(change=change):
+                frames, evidence = fixture()
+                evidence["restored_backend"].update(change)
+                result = qa.verify(RUN, frames, evidence)
+                self.assertEqual(result["verdict"], "NO_GO")
+                self.assertIn("distinct restored instance", result["problems"][0])
+
+    def test_wrong_baseline_or_restored_disk_generation_is_no_go(self):
+        frames, evidence = fixture()
+        evidence["baseline_backend"]["package_sha256"] = "7" * 64
+        evidence["restored_backend"]["disk_transition"] = 6
+        result = qa.verify(RUN, frames, evidence)
+        self.assertEqual(result["verdict"], "NO_GO")
+        self.assertEqual(len(result["problems"]), 2)
+
+    def test_candidate_failure_must_match_the_single_reload_and_terminal_kind(self):
+        changes = ({"attempt_sha256": "0" * 64}, {"package_sha256": "b" * 64},
+                   {"transition": 5}, {"kind": "ack_only"}, {"kind": "timeout"})
+        for change in changes:
+            with self.subTest(change=change):
+                frames, evidence = fixture()
+                evidence["candidate_failure"].update(change)
+                result = qa.verify(RUN, frames, evidence)
+                self.assertEqual(result["verdict"], "NO_GO")
+                self.assertIn("failure tied", result["problems"][0])
+
+    def test_failure_before_reload_or_restore_after_outcome_is_no_go(self):
+        frames, evidence = fixture()
+        evidence["candidate_failure"]["failed_at_ns"] = 37
+        self.assertEqual(qa.verify(RUN, frames, evidence)["verdict"], "NO_GO")
+        frames, evidence = fixture()
+        evidence["disk_restored_at_ns"] = frames[-2]["end_ns"]
+        self.assertEqual(qa.verify(RUN, frames, evidence)["verdict"], "NO_GO")
+
+    def test_legacy_or_missing_start_witness_is_unknown(self):
+        for missing in ("schema", "start", "terminal"):
+            with self.subTest(missing=missing):
+                frames, evidence = fixture()
+                if missing == "schema":
+                    evidence["schema"] = 1
+                    evidence["candidate_backend_failed"] = True
+                elif missing == "start":
+                    evidence["restored_backend"]["started_ns"] = None
+                else:
+                    evidence["candidate_failure"]["kind"] = None
+                with patch.object(qa, "check", side_effect=lambda run: qa.verify(run, frames, evidence)):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(qa.main(["check", RUN]), 2)
+                    self.assertEqual(json.loads(out.getvalue())["verdict"], "UNKNOWN")
 
     def test_reviewed_digest_must_match_published_code(self):
         frames, evidence = fixture()

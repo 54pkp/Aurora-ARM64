@@ -25,6 +25,7 @@ STEPS = {
 ACTIONS = ("select_zip", "cancel_review", "select_zip", "confirm_review", "refresh")
 PNG_LIMIT = 12 * 1024 * 1024
 JSON_LIMIT = 32 * 1024
+EVIDENCE_SCHEMA = 2
 
 
 def digest(raw):
@@ -69,18 +70,24 @@ def template(run):
     """Blank observation contract; all source receipts must be supplied by QA."""
     fields = ("package_sha256", "neighbor_disk_sha256", "neighbor_loader_sha256", "saved_grants_sha256",
               "transition", "grant_epoch", "loader_plugin_version")
-    return {"schema": 1, "run": run, "source": "supervised-native-isolated-fixture",
+    return {"schema": EVIDENCE_SCHEMA, "run": run, "source": "supervised-native-isolated-fixture",
             "boot_sha256": None, "binary_sha256": None, "commit": None, "ui_trace_sha256": None,
             "loader_trace_sha256": None, "disk_trace_sha256": None, "heartbeat_trace_sha256": None,
             "ui_actions": [{"action": action, "at_ns": None} for action in ACTIONS],
             "baseline": dict.fromkeys(fields), "cancelled": dict.fromkeys(fields),
+            "baseline_backend": dict.fromkeys(("package_sha256", "process_identity_sha256",
+                                               "started_ns", "heartbeat_observed_ns")),
             "cancel_writes": dict.fromkeys(("live_package", "saved_grants", "loader")),
             "reviewed_package_sha256": None,
-            "published_candidate": dict.fromkeys(("package_sha256", "transition", "grant_epoch")),
-            "confirm_writes": dict.fromkeys(("reload_candidate", "extra_loader_mutations")),
-            "native_result": None, "candidate_backend_failed": None, "stale_result_shown_before_refresh": None,
+            "published_candidate": dict.fromkeys(("package_sha256", "transition", "grant_epoch", "published_at_ns")),
+            "confirm_writes": dict.fromkeys(("reload_candidate", "extra_loader_mutations",
+                                             "attempt_sha256", "reload_at_ns")),
+            "native_result": None, "stale_result_shown_before_refresh": None,
+            "candidate_failure": dict.fromkeys(("attempt_sha256", "package_sha256", "transition", "failed_at_ns", "kind")),
+            "disk_restored_at_ns": None,
             "refreshed": dict.fromkeys(fields),
-            "restored_backend": dict.fromkeys(("package_sha256", "process_identity_sha256", "heartbeat_samples_ns"))}
+            "restored_backend": dict.fromkeys(("package_sha256", "process_identity_sha256",
+                                               "disk_transition", "started_ns", "heartbeat_samples_ns"))}
 
 
 def capture(run, phase, delay, isolated_fixture):
@@ -146,7 +153,7 @@ def require_fields(observed, fields, test):
 
 def verify(run, frames, evidence):
     boot = frame_chain(run, frames)
-    if (evidence.get("schema") != 1 or evidence.get("run") != run or evidence.get("boot_sha256") != boot
+    if (evidence.get("schema") != EVIDENCE_SCHEMA or evidence.get("run") != run or evidence.get("boot_sha256") != boot
             or evidence.get("source") != "supervised-native-isolated-fixture"):
         raise ValueError("wrong evidence schema, run, boot or source")
     require_fields(evidence, ("binary_sha256", "ui_trace_sha256", "loader_trace_sha256",
@@ -172,7 +179,7 @@ def verify(run, frames, evidence):
         require_fields(phase, ("loader_plugin_version",), lambda s: isinstance(s, str) and 0 < len(s) <= 64)
     candidate = evidence.get("published_candidate")
     require_fields(candidate, ("package_sha256",), hex_id)
-    require_fields(candidate, generations, count)
+    require_fields(candidate, (*generations, "published_at_ns"), count)
     if not (before["transition"] < candidate["transition"] and before["grant_epoch"] < candidate["grant_epoch"]
             and before["package_sha256"] != candidate["package_sha256"]
             and candidate["package_sha256"] == evidence.get("reviewed_package_sha256")):
@@ -200,17 +207,48 @@ def verify(run, frames, evidence):
         failures.append("fresh Loader version is not the restored version")
     if any(final[k] != before[k] for k in ("neighbor_disk_sha256", "neighbor_loader_sha256")):
         failures.append("sibling disk or Loader state changed")
-    if evidence.get("candidate_backend_failed") is not True:
-        failures.append("no independent failure evidence from the candidate backend")
     if evidence.get("stale_result_shown_before_refresh") is not False:
         failures.append("stale/unknown candidate result in management or outer picker before Refresh")
+
+    # A fresh Loader catalog and a newer observation time on an old heartbeat
+    # do not identify a recovered process. Bind the independent observations to
+    # the exact failed reload and its later disk generation before manual review.
+    baseline_backend = evidence.get("baseline_backend")
+    require_fields(baseline_backend, ("package_sha256", "process_identity_sha256"), hex_id)
+    require_fields(baseline_backend, ("started_ns", "heartbeat_observed_ns"), count)
+    if (baseline_backend["package_sha256"] != before["package_sha256"]
+            or not baseline_backend["started_ns"] < baseline_backend["heartbeat_observed_ns"] <= frames[0]["end_ns"]):
+        failures.append("no independently observed baseline instance of the old code")
+
+    require_fields(counts, ("attempt_sha256",), hex_id)
+    require_fields(counts, ("reload_at_ns",), count)
+    candidate_failure = evidence.get("candidate_failure")
+    require_fields(candidate_failure, ("attempt_sha256", "package_sha256"), hex_id)
+    require_fields(candidate_failure, ("transition", "failed_at_ns"), count)
+    require_fields(candidate_failure, ("kind",), lambda kind: isinstance(kind, str) and bool(kind))
+    if (candidate_failure["kind"] not in ("launch_failed", "exited_before_ready")
+            or candidate_failure["attempt_sha256"] != counts["attempt_sha256"]
+            or candidate_failure["package_sha256"] != candidate["package_sha256"]
+            or candidate_failure["transition"] != candidate["transition"]):
+        failures.append("no independent terminal failure tied to this candidate reload")
+    restored_at = evidence.get("disk_restored_at_ns")
+    if not count(restored_at):
+        raise ValueError("missing observed disk restoration time")
+    if not (events[3]["at_ns"] < candidate["published_at_ns"] < counts["reload_at_ns"]
+            < candidate_failure["failed_at_ns"] < restored_at <= frames[-2]["begin_ns"]):
+        failures.append("candidate publish, reload, terminal failure and disk restoration are not ordered within Confirm")
+
     backend = evidence.get("restored_backend")
     require_fields(backend, ("package_sha256", "process_identity_sha256"), hex_id)
+    require_fields(backend, ("disk_transition", "started_ns"), count)
     samples = backend.get("heartbeat_samples_ns")
     if (not isinstance(samples, list) or len(samples) != 2 or not all(map(count, samples))
             or not frames[-2]["end_ns"] < samples[0] < samples[1] <= frames[-1]["end_ns"]
+            or not restored_at < backend["started_ns"] < samples[0]
+            or backend["process_identity_sha256"] == baseline_backend["process_identity_sha256"]
+            or backend["disk_transition"] != final["transition"]
             or backend["package_sha256"] != before["package_sha256"]):
-        failures.append("no fresh advancing heartbeat from the restored code in this run")
+        failures.append("no fresh advancing heartbeat from a distinct restored instance in the recovered disk generation")
     return {"verdict": "NO_GO" if failures else "REVIEW_READY", "pass": False,
             "problems": failures,
             "limit": "Verify redacted source traces and native frames independently; this checker never issues PASS."}
