@@ -1361,7 +1361,7 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 
 - qa-dsh64（2026-12-24 07:11–07:15 +08）实跑 wave60：**0 新 PASS**；P09a.07/.09/.12 均 BLOCKED。P09a.07 的 TUNIC 原装 Vela 超分页只有 CuNNy 开关/原生/HQ/自动目标，无 FSR4/Fast/低延迟或精确控件（has_lowlat/has_exact/has_fsr4=false）；P09a.09 有 Vela live 自计数（npufg active，58.7→119.3，mult=2，errors=0）但无独立 target-surface presenter，不把 self counters 当 PASS；P09a.12 无 window_fix（sgsr3.installed=false），P09b.06/.08 BLOCKED；P09b.05 既有 PASS 不动；P09b.07 仍 NO-GO。未改 SSoT（**720/845**）。
 - 热切/恢复：wave60 PID1109057 → 原字节 runner + restart rc0 → **wave42g PID1112333**；final state Tab/Home（focus `0xc46e…`，同 S0），redline compare_ALL_OK=true（23/23）：VDF704 0493ef79…、userdata4085 0a827a00…、remote421/prod84/boot10 同；DPU/LUT/enc35 0/0/0，Sway61791/668271，fast42g/59/60、hostjs e5623bb4…/loader 同。非红线：LSFG runtime cache_live digest c4714861…→8b57e4d5…；一次只读 loader 调用后 Decky 短暂重连，重连后恢复。证据 `D:\Aurora-Tools\qa-evidence\qa-dsh64\SUMMARY.md`。
-- **w52ai G6 真渲染（lead 报，固定 dcbeb977，待最终回执）**：58/58、15 帧 exit0；Home 5.185158%、Library 2.774547%、Detail 2.911945% 不变；**Settings 1.343619%**（旧 7.4432%，降 6.09956pp，首次 ≤1.5%）。说明 Settings 相关 w52ae 合入已改善；仍待最终回执/RO Astra 审核，不是 SSoT PASS。
+- **w52ai G6 真渲染（固定 dcbeb977）**：58/58、15 帧 exit0；Home 5.185158%、Library 2.774547%、Detail 2.911945% 不变；**Settings 数值门通过：1.343619%**（旧 7.44317886%，降 6.09956pp，首次 ≤1.5%；RO Astra 独立复算同值）。但 **RO Astra 视觉/功能验收不冻结**：缺 Wi‑Fi 蓝开关、连接绿勾、匿名标签、锁/信号图标，参考 layout 投影非独立 → **仅“数值通过、视觉返工单待办”**，不是整页 PASS；可转 slot07 继续修缺失开关/图标。
 
 ## Wave 61 合入：w52af 16 条（局部素材/校准/Decky/Detail/Downloads/Modal/Home/Library/OSK/Panel/Turnip/P09b07/Properties/S4-3/Search/Settings）（已部署，QA pending）
 
