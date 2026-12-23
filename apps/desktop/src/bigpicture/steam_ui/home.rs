@@ -1211,15 +1211,24 @@ fn overflow_home_tabs(
                 SpPalette::BLUE_8,
             );
         }
-        paint::line(
-            &painter,
-            pos2(target.left() + pad, target.center().y),
-            Align2::LEFT_CENTER,
-            &labels[i],
-            font.clone(),
-            ink,
-            (target.width() - 2.0 * pad - dot).max(1.0),
-        );
+        // Layout constrains advance, not the glyph mesh. Keep the same
+        // hit cell, but never let an elided glyph paint into the dot lane.
+        let label_left = target.left() + pad;
+        let label_right = target.right() - pad - dot;
+        let label_clip = cell.intersect(Rect::from_min_max(
+            target.min, pos2(label_right, target.bottom()),
+        ));
+        if label_right > label_left && label_clip.is_positive() {
+            paint::line(
+                &painter.with_clip_rect(label_clip),
+                pos2(label_left, target.center().y),
+                Align2::LEFT_CENTER,
+                &labels[i],
+                font.clone(),
+                ink,
+                label_right - label_left,
+            );
+        }
     }
     Some(activated)
 }
@@ -4130,6 +4139,140 @@ mod tests {
             let (rects, native) = render(has_face, HomeTabRowStyle::for_home(resting, chinese), focused);
             assert_eq!(rects, legacy);
             assert_eq!(native, expected);
+        }
+    }
+
+    fn w52i_home_tab_cjk_context() -> egui::Context {
+        // A checked-in subset with real Han glyphs; not a weight or native
+        // installation fixture. Keep this registration in this context only.
+        let mut fonts = egui::FontDefinitions::default();
+        let family = w::font_bold(16.0).family;
+        let native = ui::theme::odin_home_zh_label_family();
+        let key = "home-tab-cjk-fixture";
+        fonts.font_data.insert(
+            key.into(),
+            std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+                "sort_font_w52/DroidSansFallback-W52.ttf"
+            ))),
+        );
+        let mut stack = fonts.families[&egui::FontFamily::Proportional].clone();
+        stack.insert(0, key.into());
+        fonts.families.insert(family, stack);
+        fonts.families.insert(native, vec![key.into()]);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts);
+        ctx
+    }
+
+    fn w52i_home_tab_input(row: Rect, ppp: f32) -> egui::RawInput {
+        let mut raw = egui::RawInput { screen_rect: Some(row.expand(40.0)), ..Default::default() };
+        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+        raw
+    }
+
+    #[test]
+    fn w52i_odin_home_zh_tab_ink_and_addons_share_stable_hits() {
+        let tabs = [
+            SpTabItem { id: HomeTab::WhatsNew.id(), label: "好友在玩", count: None, unread_dot: true },
+            SpTabItem { id: HomeTab::Friends.id(), label: "好友", count: Some(1240), unread_dot: false },
+            SpTabItem { id: HomeTab::Recommended.id(), label: "正在玩", count: None, unread_dot: false },
+        ];
+        let native = ui::theme::odin_home_zh_label_family();
+        for (s, ppp) in [(1.0, 1.0), (1.5, 1.25)] {
+            let ctx = w52i_home_tab_cjk_context();
+            let row = Rect::from_min_size(pos2(60.0, 80.0), vec2(560.0 * s, 48.0 * s));
+            let mut stable_hits = None;
+            for current in [None, Some(0), Some(1)] {
+                let mut focus = Focus::default();
+                let out = ctx.run_ui(w52i_home_tab_input(row, ppp), |ui| {
+                    focus.current = current.map(|i| tabs[i].id);
+                    focus.begin(ui, None, current.is_some());
+                    assert_eq!(
+                        draw_odin_home_tab_row(
+                            ui, &mut focus, row, row, &tabs, 0, GlyphFamily::Xbox, s,
+                            HomeTabRowStyle::RestingSimplifiedChinese,
+                        ),
+                        current,
+                    );
+                });
+                let hits: [Rect; 3] = std::array::from_fn(|i| ctx.read_response(tabs[i].id).unwrap().rect);
+                assert_eq!(*stable_hits.get_or_insert(hits), hits);
+                assert!(hits.windows(2).all(|pair| pair[0].right() < pair[1].left()));
+                let shapes = flatten_clipped_shapes(&out.shapes);
+                let text = |name: &str| shapes.iter().find_map(|shape| match shape {
+                    Shape::Text(t) if t.galley.job.text == name => {
+                        Some((&t.galley, t.galley.mesh_bounds.translate(t.pos.to_vec2())))
+                    }
+                    _ => None,
+                }).expect("drawn tab text");
+                for (i, tab) in tabs.iter().enumerate() {
+                    let (galley, ink) = text(tab.label);
+                    assert_eq!(galley.job.sections[0].format.font_id.family == native, current != Some(i));
+                    assert!(ink.is_positive() && hits[i].contains_rect(ink));
+                }
+                let dot = shapes.iter().find_map(|shape| match shape {
+                    Shape::Circle(c) if c.fill == Color32::from_rgb(23, 125, 198) =>
+                        Some(Rect::from_center_size(c.center, egui::Vec2::splat(c.radius * 2.0))),
+                    _ => None,
+                }).expect("unread dot");
+                let badge = shapes.iter().find_map(|shape| match shape {
+                    Shape::Rect(r) if r.fill == Color32::from_rgb(30, 86, 50) => Some(r.rect),
+                    _ => None,
+                }).expect("friend badge");
+                assert!(hits[0].contains_rect(dot) && text(tabs[0].label).1.right() < dot.left());
+                assert!(hits[1].contains_rect(badge) && text(tabs[1].label).1.right() < badge.left());
+                assert!(badge.contains_rect(text("1240").1));
+            }
+        }
+    }
+
+    #[test]
+    fn w52i_odin_home_zh_overflow_keeps_elided_ink_out_of_dot_lane() {
+        let tabs = [
+            SpTabItem { id: HomeTab::WhatsNew.id(), label: "好友在玩好友在玩好友在玩", count: None, unread_dot: true },
+            SpTabItem { id: HomeTab::Friends.id(), label: "正在玩好友正在玩好友", count: Some(1240), unread_dot: false },
+            SpTabItem { id: HomeTab::Recommended.id(), label: "好友好友好友好友好友好友", count: None, unread_dot: false },
+        ];
+        let family = w::font_bold(16.0).family;
+        for (s, ppp) in [(1.0, 1.0), (1.5, 1.25)] {
+            let ctx = w52i_home_tab_cjk_context();
+            let row = Rect::from_min_size(pos2(60.0, 80.0), vec2(108.0 * s, 48.0 * s));
+            for i in [0, 1, 2, 1, 0] {
+                let mut focus = Focus::default();
+                let out = ctx.run_ui(w52i_home_tab_input(row, ppp), |ui| {
+                    focus.current = Some(tabs[i].id);
+                    focus.begin(ui, None, true);
+                    assert_eq!(
+                        draw_odin_home_tab_row(
+                            ui, &mut focus, row, row, &tabs, 0, GlyphFamily::Xbox, s,
+                            HomeTabRowStyle::RestingSimplifiedChinese,
+                        ),
+                        Some(i),
+                    );
+                    assert!(tabs.iter().all(|tab| focus.exists(tab.id)));
+                });
+                let hit = ctx.read_response(tabs[i].id).unwrap().rect;
+                assert!(row.expand(0.001).contains_rect(hit));
+                assert!((hit.width() - row.width()).abs() < 0.001);
+                let (label_clip, label) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    Shape::Text(t) if t.galley.job.text.starts_with(tabs[i].label) => Some((shape.clip_rect, t)),
+                    _ => None,
+                }).expect("visible overflow tab label");
+                assert!(label.galley.elided && label.galley.rows.len() == 1);
+                assert_eq!(label.galley.job.sections[0].format.font_id.family, family);
+                let visible_ink = label_clip.intersect(label.galley.mesh_bounds.translate(label.pos.to_vec2()));
+                assert!(visible_ink.is_positive() && hit.expand(0.001).contains_rect(visible_ink));
+                if i == 0 {
+                    let dot = out.shapes.iter().find_map(|shape| match &shape.shape {
+                        Shape::Circle(c) if c.fill == SpPalette::BLUE_8 => Some(c),
+                        _ => None,
+                    }).expect("visible overflow dot");
+                    assert!(hit.contains_rect(Rect::from_center_size(dot.center, egui::Vec2::splat(dot.radius * 2.0))));
+                    // The scissor must enforce the separation even for a glyph
+                    // whose actual ink is wider than its measured advance.
+                    assert!(label_clip.right() < dot.center.x - dot.radius);
+                }
+            }
         }
     }
 
