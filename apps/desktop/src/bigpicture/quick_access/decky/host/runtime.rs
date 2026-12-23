@@ -3040,6 +3040,78 @@ impl Drop for ModalLease {
     }
 }
 
+/// One native-only observation lease per verified Session and original view
+/// generation. No renderer message supplies any field or may re-arm it.
+/// A terminal record is not proof that the log was complete or authentic.
+struct InstallPromptQa<'a> {
+    session: &'a Session,
+    view: u64,
+    generation: u64,
+    seq: u8,
+    last: standard::InstallPromptObservation,
+    retired: bool,
+}
+
+impl<'a> InstallPromptQa<'a> {
+    fn begin(session: &'a Session, view: u64, generation: u64) -> Option<Self> {
+        if !session.arm_install_prompt_observation() {
+            return None;
+        }
+        let mut lease = Self {
+            session, view, generation, seq: 0, last: standard::InstallPromptObservation::default(),
+            retired: false,
+        };
+        lease.record("armed", "scope_start", true, 0);
+        Some(lease)
+    }
+
+    fn record(&mut self, phase: &'static str, reason: &'static str, tail_known: bool, tail_unassigned: u8) {
+        // At most 1 arm + 32 increasing samples + 1 terminal.
+        self.seq += 1;
+        tracing::info!(target: "aurora::qa::p09b07",
+            view = self.view, generation = self.generation, seq = self.seq, phase, reason,
+            total = self.last.total, five_field_shape = self.last.five_field_shape,
+            during_rpc = self.last.during_rpc, capped = self.last.capped(),
+            tail_known, tail_unassigned, gate_open = false, ownership_proven = false,
+            "passive_prompt");
+    }
+
+    fn sample(&mut self) {
+        if self.retired { return; }
+        let Some(trace) = self.session.install_prompt_observation() else {
+            self.retire("observer_lost");
+            return;
+        };
+        if !trace.follows(self.last) {
+            self.retire("counter_fault");
+        } else if trace.total > self.last.total {
+            self.last = trace;
+            self.record("prompt_discarded", "sample", true, 0);
+        }
+    }
+
+    fn retire(&mut self, reason: &'static str) {
+        if self.retired { return; }
+        self.retired = true;
+        // An observation can race the context switch, lock or renderer exit.
+        // Never relabel those unconsumed observations as the old generation
+        // (or as the new view). Report only an unassigned tail count.
+        let tail = self.session.retire_install_prompt_observation()
+            .filter(|trace| trace.follows(self.last))
+            .map(|trace| trace.total - self.last.total);
+        let known = tail.is_some() && !matches!(reason, "counter_fault" | "observer_lost" | "session_lost");
+        self.record("retired", reason, known, if known { tail.unwrap_or(0) } else { 0 });
+    }
+}
+
+impl Drop for InstallPromptQa<'_> {
+    fn drop(&mut self) {
+        // Every scope exit that drops the lease (including error/abort) retires it.
+        // If the WS ring already closed, tail_known=false, not zero evidence.
+        self.retire("scope_end");
+    }
+}
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -3791,7 +3863,7 @@ async fn serve<'a>(
     // Passive P09b.07 QA on the exact audited Vela view only. The observer is
     // installed on the same session as the native receiver, never the page.
     // Capture is neither a request to update nor a proof of begin ownership.
-    let mut install_prompt_qa = !fixture
+    let install_prompt_enabled = !fixture
         && info["syntheticOnly"] != true
         && info["lockScreenActive"] != true
         && owner.is_some_and(|id| id != 0)
@@ -3800,14 +3872,12 @@ async fn serve<'a>(
         && plugin.loaded_version == plugin.version
         && plugin.api_version == Some(1)
         && std::env::var_os("AURORA_QA_P09B07_PROMPT_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
-        && crate::bigpicture::qa_state::qa_state_target().is_some()
-        && session.is_some_and(|s| s.set_install_prompt_observation(true));
-    let mut install_prompt_seen = 0;
-    if install_prompt_qa {
-        tracing::info!(target: "aurora::qa::p09b07", view = view_token,
-            generation = fence.generation(), phase = "armed", gate_open = false,
-            ownership_proven = false);
-    }
+        && crate::bigpicture::qa_state::qa_state_target().is_some();
+    let mut install_prompt_qa = if install_prompt_enabled {
+        session.and_then(|s| InstallPromptQa::begin(s, view_token, fence.generation()))
+    } else {
+        None
+    };
     let mut armada_trace = armada_qa.then(|| ArmadaQaTrace {
         view: view_token, count: 0, seq: 0, pending: BTreeMap::new(), ui: None,
         ui_enabled: armada_ui_qa,
@@ -3984,9 +4054,8 @@ async fn serve<'a>(
                             // No observation sampled under the old context may
                             // be labeled with the new generation. Reopen a fresh
                             // verified view to arm again.
-                            if install_prompt_qa {
-                                if let Some(s) = session { s.set_install_prompt_observation(false); }
-                                install_prompt_qa = false;
+                            if let Some(mut trace) = install_prompt_qa.take() {
+                                trace.retire("context_changed");
                             }
                             report_since_ms = clock_ms();
                             if let Some(lease)=&qa_focus {lease.publish_qa_decky_focus_update(None,None);}
@@ -5840,23 +5909,18 @@ async fn serve<'a>(
             }
             _ = live_sync_tick.tick() => {
                 projection.expire_native();
-                if !mounted { continue; }
+                // Check revocation even during the mount window; no
+                // sample is emitted until the native view is mounted.
+                if !mounted && install_prompt_qa.is_none() { continue; }
                 let (next_css, next_lock) = read_live_theme_and_lock(&client.ctx);
-                if install_prompt_qa {
-                    if next_lock || fence.closed {
-                        if let Some(s) = session { s.set_install_prompt_observation(false); }
-                        install_prompt_qa = false;
-                    } else if let Some(trace) = session.and_then(Session::install_prompt_observation) {
-                        if trace.total > install_prompt_seen {
-                            install_prompt_seen = trace.total;
-                            tracing::info!(target: "aurora::qa::p09b07", view = view_token,
-                                generation = fence.generation(), phase = "prompt_discarded",
-                                total = trace.total, five_field_shape = trace.five_field_shape,
-                                during_rpc = trace.during_rpc, capped = trace.total == 32,
-                                gate_open = false, ownership_proven = false);
-                        }
+                if next_lock || fence.closed {
+                    if let Some(mut trace) = install_prompt_qa.take() {
+                        trace.retire(if next_lock { "locked" } else { "fence_closed" });
                     }
+                } else if mounted {
+                    if let Some(trace) = install_prompt_qa.as_mut() { trace.sample(); }
                 }
+                if !mounted { continue; }
                 let css_diff = (next_css != last_theme_css).then(|| {
                     last_theme_css.clone_from(&next_css);
                     next_css
@@ -5911,6 +5975,9 @@ async fn serve<'a>(
                 let event = match event {
                     Ok(event) => event,
                     Err(failure) => {
+                        if let Some(mut trace) = install_prompt_qa.take() {
+                            trace.retire("session_lost");
+                        }
                         teardown_view(
                             &mut fence,
                             &view_gen,

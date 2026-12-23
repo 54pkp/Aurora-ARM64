@@ -41,12 +41,30 @@ pub(in super::super) struct InstallPromptObservation {
 
 const INSTALL_OBSERVATION_CAP: u8 = 32;
 
+impl InstallPromptObservation {
+    pub(in super::super) fn capped(self) -> bool {
+        self.total == INSTALL_OBSERVATION_CAP
+    }
+
+    // A sample is cumulative and bounded. Even a corrupt/reset counter must
+    // never be represented as additional evidence or given a new sequence.
+    pub(in super::super) fn follows(self, previous: Self) -> bool {
+        let Some(delta) = self.total.checked_sub(previous.total) else { return false };
+        self.total <= INSTALL_OBSERVATION_CAP
+            && self.five_field_shape <= self.total
+            && self.during_rpc <= self.total
+            && self.five_field_shape.checked_sub(previous.five_field_shape).is_some_and(|n| n <= delta)
+            && self.during_rpc.checked_sub(previous.during_rpc).is_some_and(|n| n <= delta)
+    }
+}
+
 struct EventRingState {
     queue: VecDeque<Event>,
     closed: bool,
     close_reason: Option<Failure>,
     dropped: u64,
     install_observation: Option<InstallPromptObservation>,
+    install_observation_started: bool,
 }
 
 /// Bounded drop-oldest ring buffer for `loader/plugin_event` bursts.
@@ -68,16 +86,27 @@ impl EventRing {
                 close_reason: None,
                 dropped: 0,
                 install_observation: None,
+                install_observation_started: false,
             }),
             notify: Notify::new(),
             closed_notify: Notify::new(),
         })
     }
 
-    fn set_install_observation(&self, enabled: bool) -> bool {
+    fn arm_install_observation(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.install_observation = (enabled && !state.closed).then(InstallPromptObservation::default);
-        state.install_observation.is_some()
+        if state.closed || state.install_observation_started {
+            return false;
+        }
+        state.install_observation_started = true;
+        state.install_observation = Some(InstallPromptObservation::default());
+        true
+    }
+
+    // One lock consumes the snapshot and disables further capture. Never
+    // restart this observer on a reused Session, even after a context change.
+    fn retire_install_observation(&self) -> Option<InstallPromptObservation> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).install_observation.take()
     }
 
     fn observe_install_prompt(&self, args: Option<&Value>, active_rpc: bool) {
@@ -1095,8 +1124,12 @@ impl Session {
 
     /// Observation is separately enabled by the native host. Nothing here can
     /// issue a Loader RPC or publish payloads to the renderer.
-    pub(in super::super) fn set_install_prompt_observation(&self, enabled: bool) -> bool {
-        self.events.set_install_observation(enabled)
+    pub(in super::super) fn arm_install_prompt_observation(&self) -> bool {
+        self.events.arm_install_observation()
+    }
+
+    pub(in super::super) fn retire_install_prompt_observation(&self) -> Option<InstallPromptObservation> {
+        self.events.retire_install_observation()
     }
 
     pub(in super::super) fn install_prompt_observation(&self) -> Option<InstallPromptObservation> {

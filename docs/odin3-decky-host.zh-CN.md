@@ -67,10 +67,13 @@ Loader 3.3.1 的安装提示广播只有名称、版本、请求 ID、哈希和�
 
 ### P09b.07 隔离取证（无安装）
 
-- 被动真实提示：只在已审批 QA 的 Vela 0.25.1 API 1、已加载版本一致、已登录原生会话，且现有 QA state 与 AURORA_QA_P09B07_PROMPT_TRACE=1 同时提供时开启。只观察该实际 Session 收到的广播；不得为取证触发任何安装请求。日志 target aurora::qa::p09b07 的 armed 和 prompt_discarded 用同一进程 view/generation 标记，最多累计 32 条；five_field_shape 仅类型形状，during_rpc 仅当时存在任意 RPC，均非 begin/owner 证明。无原始 ID/名称/哈希/包路径/账号；未开 trace、没看到广播、达到上限或退页时未读到日志均不得推断无提示。上下文切换或锁屏撤销，须新开同版本会话重采。gate_open、ownership_proven 始终 false。
+- 被动真实提示：只在已审批 QA 的 Vela 0.25.1 API 1、已加载版本一致、已登录原生会话，且现有 QA state 与 AURORA_QA_P09B07_PROMPT_TRACE=1 同时提供时开启。只观察该实际 Session 收到的广播；不得为取证触发任何安装请求。日志 target aurora::qa::p09b07 的 passive_prompt 采用 armed / prompt_discarded / retired、同一进程原 view/generation 和连续 seq；每 Session 一次 arm，退役原子消费且不可重开，最多累计 32 条；five_field_shape 仅类型形状，during_rpc 仅当时存在任意 RPC，均非 begin/owner 证明。无原始 ID/名称/哈希/包路径/账号；未开 trace、没看到广播、达到上限或退页时未读到日志均不得推断无提示。上下文切换或锁屏撤销，须新开同版本会话重采。gate_open、ownership_proven 始终 false。
 - B 回执工装：测试构建选中 p09b07_fixture_one_native_b_has_one_matching_cancel_receipt（精确测试名，预建受信测试二进制先 --list 核对）。测试仅在内存创建假 prompt/peer，调用真实 Panel::input_with_collection_surface 的 Press::B 分支，记录一次原始假 ID Cancel 消息 + 同 RPC ID null 回执，拒绝无模态 B、teardown、错 view/代次/ID、重复；没有安装/确认接口与真实 Loader 连接。它不是实机手柄或 WebKit 全链测试。
 - 在独立无外网、无设备/账号的测试环境运行受信预建二进制的上述精确测试 --exact --nocapture；保存 stdout 与 exit=0。将 stdout 导入只读 checker: python -B tools/odin3_p09b07_fixture_receipt.py < fixture-stdout.txt 。checker 只验记录一致性且 source_verified=false，不能独立验证其来源；不产产品 PASS。本地不具备编译许可时仅可运行 python -B tools/test_odin3_p09b07_fixture_receipt.py（纯合成 checker 测试）。
 - 另运行现有 unowned_install_prompt_has_no_decision_or_completion_in_either_consent_mode 和 install_prompt_observer_is_opt_in_capped_and_retires_with_its_ring 测试，分别验同 wire 观察、前置拒绝、cap/retire。只有真实可信 begin/owner、同会话原始请求回执及独立产品证据经审核才可能重新设计接线；任何情况下本工装都不解封生产 gate，不把 B 退页或 fixture null 当成实装取消。
+
+- AG 封板：native observer 退役时只记录最后已采样计数及 tail_unassigned（未归属的尾部数量）；换上下文/锁屏/错误/退出不把新旧代次混合。断开或丢日志令 tail_known=false 或无 terminal，不代表零提示。只在另行授权的真实 QA 中保留独立收集的、同一原生进程无 ANSI 原始文件日志（核对来源、进程/构建 SHA 与完整原始日志摘要留存，勿用 renderer stdout、手工补行或多进程拼接）。只读判定命令：python -B tools/odin3_p09b07_passive_trace.py --view <原生view> --generation <原生generation> < native-log.txt 。工具只承认严格 target/字段/连续生命周期的结构一致性，缺失、重复、回放、跨代次、异常计数均拒绝；即使 rc0 仍 source_verified=false、ownership_proven=false、product=NO-GO，不能从可复制的日志文本证明来源、归属或无安装。不得为复现提示创建真实 begin，也不运行真实取消。
+- 封板条件：Loader 3.3.1 的广播没有可信 begin/owner 或独占生产者协议，现有主机代码不能创造这些证据。以后无独立 Loader 协议/执行者归属证明与已审核包来源时，不再派本路线生产接线，不把合成/被动结构记录升级为产品 PASS。
 
 ## 通用管理页
 

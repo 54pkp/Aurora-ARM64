@@ -454,7 +454,7 @@ async fn unowned_install_prompt_has_no_decision_or_completion_in_either_consent_
     run(async {
         let (mut session, mut peer) = pair().await;
         assert!(session.install_prompt_observation().is_none());
-        assert!(session.set_install_prompt_observation(true));
+        assert!(session.arm_install_prompt_observation());
         for strict in [true, false] {
             session.set_strict_consent(strict);
             for route in UNBOUND_INSTALL_ROUTES {
@@ -490,8 +490,13 @@ async fn unowned_install_prompt_has_no_decision_or_completion_in_either_consent_
         assert_eq!(session.install_prompt_observation(), Some(InstallPromptObservation {
             total: 2, five_field_shape: 1, during_rpc: 2,
         }));
-        assert!(!session.set_install_prompt_observation(false));
+        assert!(!session.arm_install_prompt_observation()); // cannot reset active counters
+        assert_eq!(session.retire_install_prompt_observation(), Some(InstallPromptObservation {
+            total: 2, five_field_shape: 1, during_rpc: 2,
+        }));
+        assert!(session.retire_install_prompt_observation().is_none());
         assert!(session.install_prompt_observation().is_none());
+        assert!(!session.arm_install_prompt_observation()); // no reused view/session
         assert!(timeout(Duration::from_millis(100), session.next_event()).await.is_err());
         // Close must not try to cancel an ID never owned by this view.
         tokio::join!(session.close(), peer.closed());
@@ -505,7 +510,7 @@ fn install_prompt_observer_is_opt_in_capped_and_retires_with_its_ring() {
     let args = json!([NAME, VERSION, "fixture-id", "fixture-hash", 1]);
     ring.observe_install_prompt(Some(&args), true);
     assert!(ring.install_observation().is_none());
-    assert!(ring.set_install_observation(true));
+    assert!(ring.arm_install_observation());
     for _ in 0..100 {
         ring.observe_install_prompt(Some(&args), false);
     }
@@ -516,7 +521,29 @@ fn install_prompt_observer_is_opt_in_capped_and_retires_with_its_ring() {
     }));
     ring.close();
     assert!(ring.install_observation().is_none());
-    assert!(!ring.set_install_observation(true));
+    assert!(!ring.arm_install_observation());
+    assert!(ring.retire_install_observation().is_none());
+}
+
+#[test]
+fn install_prompt_tail_is_consumed_once_and_late_broadcasts_cannot_rearm() {
+    let ring = EventRing::new();
+    let args = json!([NAME, VERSION, "fixture-id", "fixture-hash", 1]);
+    assert!(ring.arm_install_observation());
+    ring.observe_install_prompt(Some(&args), true);
+    let first = ring.install_observation().unwrap();
+    assert!(!ring.arm_install_observation());
+    assert_eq!(ring.install_observation(), Some(first));
+    ring.observe_install_prompt(None, false);
+    let tail = ring.retire_install_observation().unwrap();
+    assert_eq!(tail.total - first.total, 1);
+    assert!(tail.follows(first));
+    ring.observe_install_prompt(Some(&args), true);
+    assert!(ring.retire_install_observation().is_none());
+    assert!(!ring.arm_install_observation());
+    assert!(!first.follows(tail));
+    assert!(!(InstallPromptObservation { total: 2, five_field_shape: 2, during_rpc: 0 }).follows(first));
+    assert!(!(InstallPromptObservation { total: 32, five_field_shape: 33, during_rpc: 0 }).follows(first));
 }
 
 #[tokio::test]
