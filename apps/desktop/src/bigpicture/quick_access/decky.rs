@@ -3985,9 +3985,9 @@ mod tests {
         assert_eq!(settled, Some(NativeModalOutcome::Cancelled));
 
         // Wrong owner/view generation/id/rpc cannot settle a fixture challenge.
-        for (view, gen, id, rpc) in [(VIEW+1, GENERATION, ID, RPC), (VIEW, GENERATION+1, ID, RPC),
+        for (view, generation, id, rpc) in [(VIEW+1, GENERATION, ID, RPC), (VIEW, GENERATION+1, ID, RPC),
                                     (VIEW, GENERATION, "wrong", RPC), (VIEW, GENERATION, ID, RPC+1)] {
-            assert!(peer.cancel(view, gen, id, rpc, was_active, consumed, settled.clone()).is_none());
+            assert!(peer.cancel(view, generation, id, rpc, was_active, consumed, settled.clone()).is_none());
         }
         let receipt = peer.cancel(VIEW, GENERATION, ID, RPC, was_active, consumed, settled.clone()).unwrap();
         assert_eq!(receipt, json!({"type":1,"id":RPC,"result":null}));
