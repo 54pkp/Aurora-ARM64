@@ -371,7 +371,16 @@ pub(super) struct D0411Fixture {
     sibling_grant: grants::Entry,
     reloads: AtomicUsize,
     restores: AtomicUsize,
+    catalog_reads: AtomicUsize,
+    commit_pause: Mutex<Option<D0411CommitPause>>,
     restore_evidence: Mutex<Option<D0411RestoreEvidence>>,
+}
+
+// Both ends are scoped to a synthetic fixture; dropping the test's sender
+// releases a waiting worker even if an assertion fails before it can resume.
+struct D0411CommitPause {
+    published: tokio::sync::oneshot::Sender<()>,
+    resume: mpsc::Receiver<()>,
 }
 
 fn d0411_zip(path: &Path, dir: &str, name: &str, version: &str) {
@@ -420,6 +429,7 @@ impl D0411Fixture {
         Arc::new(Self {
             home, name: name.to_owned(), reply, grants, previous, sibling, sibling_grant,
             reloads: AtomicUsize::new(0), restores: AtomicUsize::new(0),
+            catalog_reads: AtomicUsize::new(0), commit_pause: Mutex::new(None),
             restore_evidence: Mutex::new(None),
         })
     }
@@ -455,7 +465,12 @@ impl D0411Fixture {
         if plan.preview().operation != staging::Operation::Upgrade {
             return Err(staging::StageError::PreconditionChanged);
         }
-        plan.commit_witnessed_for_test(owner, &self.grants)
+        let committed = plan.commit_witnessed_for_test(owner, &self.grants)?;
+        if let Some(pause) = self.commit_pause.lock().unwrap().take() {
+            pause.published.send(()).expect("test must observe the committed package");
+            pause.resume.recv_timeout(Duration::from_secs(12)).expect("test must release the worker");
+        }
+        Ok(committed)
     }
 
     fn stage_entries(&self, dir: &str) -> Vec<PathBuf> {
@@ -612,6 +627,7 @@ impl D0411Fixture {
     }
 
     pub(super) async fn catalog(&self, order: &[String]) -> Option<Catalog> {
+        self.catalog_reads.fetch_add(1, Ordering::SeqCst);
         let state = self.lifecycle().load_state().ok()?;
         let local = Inventory::scan_at(self.home.path());
         // Model a separate read-only Loader snapshot, not an echo of the disk.
@@ -896,6 +912,65 @@ async fn d0411_zip_stale_generation_and_wrong_backup_do_not_restore_disk() {
     ] {
         d0411_run_upgrade(name, reply).await;
     }
+}
+
+#[tokio::test]
+async fn d0411_zip_back_after_disk_publish_retires_the_old_view() {
+    let fixture = D0411Fixture::new("D0411 Fixture Back After Publish", D0411Reply::AckOnly);
+    let ctx = d0411_ui_context();
+    let backend = StageBackend::Isolated(Some(fixture.clone()));
+    let mut page = Management::default();
+    d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
+    let (published, committed) = tokio::sync::oneshot::channel();
+    let (resume, wait_for_back) = mpsc::channel();
+    *fixture.commit_pause.lock().unwrap() = Some(D0411CommitPause { published, resume: wait_for_back });
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    focus.current = Some(page.stage_review.as_ref().unwrap().confirm_id);
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert!(page.stage_pending.as_ref().is_some_and(|job| job.writing));
+    let view = page.stage_view.as_ref().unwrap().clone();
+    tokio::time::timeout(Duration::from_secs(12), committed)
+        .await.expect("isolated commit did not publish").expect("isolated commit failed");
+    let published_disk = fixture.disk_evidence();
+    assert_eq!(published_disk.state.plugins[&fixture.name].active.version, D0411_NEXT_VERSION);
+    assert_eq!(published_disk.backup_package_sha256, fixture.previous.sha256);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+
+    let mut section = SectionState::default();
+    assert!(page.back(&mut section));
+    assert!(!page.is_open() && page.stage_pending.is_none() && page.stage_view.is_none());
+    assert!(!view.load(Ordering::Acquire));
+    assert!(page.has_in_flight(), "successor work must wait for the retiring disk transaction");
+    assert_eq!(page.notice, Notice::Unknown);
+    let mut picker = None;
+    assert!(page.sync_picker(&mut picker, &[]));
+    page.open(&mut section);
+    assert!(page.has_in_flight());
+
+    let retiring = page.retiring_stage.as_mut().unwrap();
+    resume.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(12), retiring)
+        .await.expect("isolated retire did not finish").expect("isolated task failed");
+    assert!(!page.has_in_flight());
+    assert!(page.collect_stage(ctx.cumulative_frame_nr()).is_none());
+    assert!(page.catalog.is_none());
+    assert_eq!(page.notice, Notice::Unknown, "a retired view cannot publish into its successor");
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.restores.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fixture.restore_evidence.lock().unwrap().as_ref().unwrap().result,
+        Ok(staging::DiskRecovery::Restored),
+    );
+    let state = fixture.lifecycle().load_state().unwrap();
+    assert_eq!(state.plugins[&fixture.name].active, fixture.previous);
+    let live = fixture.homebrew().join("plugins").join(D0411_DIR);
+    assert_eq!(staging::compute_package_digest(&live).unwrap(), fixture.previous.sha256);
+    fixture.assert_sibling_unchanged();
 }
 
 #[tokio::test]
