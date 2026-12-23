@@ -72,3 +72,56 @@ test("never accept a channel override, release failed posts, and cap outstanding
   await Promise.all(full.map(task=>assert.rejects(task,/session closed/)));
   assert.equal(jobs.size,0);
 });
+
+// P02b.05: synthetic replies only. The real renderer queue is under test, not
+// Armada's own capability probe or the UI's refresh-rate row.
+test("P02b.05 keeps typed device-config, missing and malformed values distinct",async()=>{
+  for(const result of [
+    {panelCalibrationSupported:true,chargingFanSupported:false},
+    {panelCalibrationSupported:false},
+    {},
+    null,
+    {panelCalibrationSupported:"true"},
+  ]){
+    const {api,messages,jobs}=testBridge();
+    const task=api.request("get_device_config",[]);
+    assert.deepEqual(messages,[{type:"call",id:1,method:"get_device_config",args:[]}]);
+    api.reply(JSON.parse(JSON.stringify({id:1,result})));
+    assert.deepEqual(await task,result);
+    assert.equal(jobs.size,0);
+  }
+});
+
+test("P02b.05 an explicit device-config failure never becomes a result",async()=>{
+  for(const error of ["Plugin call failed","Confirmation timed out"]){
+    const {api,messages,jobs}=testBridge();
+    const task=api.request("get_device_config",[]);
+    const rejected=assert.rejects(task,{message:error});
+    api.reply({id:messages[0].id,error});
+    api.reply({id:messages[0].id,result:{panelCalibrationSupported:true}});
+    await rejected;
+    assert.equal(messages.length,1);
+    assert.equal(jobs.size,0);
+  }
+});
+
+test("P02b.05 other request IDs and late replies don't fill a missing device config",async()=>{
+  const {api,messages,jobs,expire}=testBridge();
+  const initial=api.request("get_initial_config",[]);
+  const device=api.request("get_device_config",[]);
+  const rejected=assert.rejects(device,/Decky request timed out/);
+  const {id:initialId}=messages[0],{id:deviceId}=messages[1];
+  api.reply({id:initialId,result:{}});
+  api.reply({id:999,result:{panelCalibrationSupported:true}});
+  assert.deepEqual(await initial,{});
+  assert.equal(jobs.size,1);
+  expire(deviceId);
+  api.reply({id:deviceId,result:{panelCalibrationSupported:true}});
+  await rejected;
+  assert.deepEqual(messages,[
+    {type:"call",id:1,method:"get_initial_config",args:[]},
+    {type:"call",id:2,method:"get_device_config",args:[]},
+    {type:"cancel",id:2},
+  ]);
+  assert.equal(jobs.size,0);
+});

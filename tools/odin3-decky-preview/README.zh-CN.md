@@ -40,3 +40,11 @@ python3 -B tools/odin3-decky-preview.py --root "$ESM_ROOT" --manifest "$INVENTOR
 - 默认使用本目录的三个文件。可用 `--data "$SYNTHETIC_DIR"` 指定另一套**纯合成**数据。fixtures 按表和方法给出解析值，null 是合法结果。arguments 给出可接受的参数变体列表，插件调用为数组，服务为对象。类型、字段和值必须一致，布尔与数字不互换。context 只含合成游戏、语言、设置及只读标记。演示 ID 为 11，改动时同步修改服务详情与参数。Odin3 NPU Power 始终只读。所有回复均为内存匹配，未知请求拒绝。
 - 标准输出只有一份摘要 JSON，用 id 定位清单序号。call、service、warnings、errors、rejected 为次数。mount_ms 与 first_frame_ms 从创建进程前计时，exit_ms 包含排空和退出，total_ms 包含整个渲染过程。只报告计数、耗时及固定状态，不回显参数、名称、路径、源码、异常正文或宿主标准错误。返回码 0 为预检成功或全部预览通过，1 为某项失败，2 为配置无效或运行环境不可用。
 - 预览通过要求挂载、至少一个结构与尺寸正确的 PNG、无报错和被拒请求、完成动作并正常退出。警告单独计数。Wine Cellar 私有 WebSocket 仍受隔离，进入 Preparing 也可能通过首帧检查。该结果不能证明页面内容、真实后端行为、硬件或手柄操作已通过。
+
+## P02b.05：刷新率行的同次回包取证
+
+离线：在仓库根运行 `node --test packaging/odin3/decky/requests.test.mjs packaging/odin3/decky/requests-lifecycle.test.mjs`。P02b.05 合成回包使用真实渲染器请求队列和内存发送器，区分支持位 true、false、缺失、类型不符、显式失败与没有同 ID 回包。不启动 Loader 或 Armada，也不验证原装页面渲染。
+
+下次已授权的实机 QA 只通过 Armada Control 设置页触发现有读取，不直接调用 RPC、改权限或保存。固定 Aurora 构建、插件版本、策略模式和同一个视图代际。对自然发起的 `get_device_config`，只记录请求 ID、实际调用形态（无参/其他）、后端结果类别，以及同 ID 的渲染器结果类别。成功时两侧只摘录 `panelCalibrationSupported` 的 true/false/缺失/类型不符；无调用、失败、超时和未观察到应分别标记。另记页面的 `hasDeviceConfig`（若可观测）、刷新率行是否出现、`PanelCalibrationModal` 是否打开并取消、设备写入是否为 0。不保存原始回包、错误正文、账户标识或令牌。
+
+后端同次回包为 true 而渲染器结果改变，才追查转发；两侧同为 true 但行未出现，则查看原装页面状态与焦点。若只看到通用「部分插件功能暂时不可用」、收到另一请求的回执，或缺任一侧观测，不能推断支持位被丢弃。变更视图或出现未授权操作即停止，仍记 BLOCKED，不以 RGB 页替代。
