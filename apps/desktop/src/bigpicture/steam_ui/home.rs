@@ -1,7 +1,7 @@
 //! SteamOS Game Mode 1:1 Home Screen (`sp.js` `mod 20566` / `mod 39287` / `mod 62645`).
 //!
 //! Empirical Odin 3 / Steam Deck specifications enforced here:
-//! - Full-bleed ambient blurred hero backdrop extending behind the transparent `40px`
+//! - Full-bleed focused-game hero backdrop extending behind the transparent `40px`
 //!   Top Bar with `.TopGradient` (`75px`), smooth bottom fade to `#0e141b`, dynamic
 //!   scroll-fade (`0.0 -> 0.90` by `140px * s`), and VRAM cleanup via `bp.home_backdrop`.
 //! - Recent Games carousel: first card strictly `460:215` (`1.5 * 460/215 * portrait_w`),
@@ -88,13 +88,6 @@ const HEADER_FADE_SCROLL_PX: f32 = 140.0;
 // Home shows ambient color, not a second legible copy of the hero art.
 const AMBIENT_MAX_EDGE_PX: f32 = 384.0;
 const AMBIENT_ART_OPACITY: u8 = 31;
-// The uncovered Odin resting reference is largely a blue-grey field.
-// Preserve a little live art in that field, without letting a different
-// game's thumbnail change the whole screen's apparent illumination.
-const ODIN_RESTING_ART_OPACITY: f32 = 12.0;
-// A single tiny repeating wallpaper layer, generated locally without assets.
-const ODIN_RESTING_MOTIF_TILE: [usize; 2] = [240, 136];
-const ODIN_RESTING_MOTIF_ALPHA: u8 = 22;
 const FOCUS_WASH_MAX_ALPHA: f32 = 118.0;
 include!("home_recents_paint.rs");
 // At 1920x1080 the active wide capsule expands from about 695 x 325
@@ -331,9 +324,10 @@ struct HomeDrawInput {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HomeAmbientTone {
-    Legacy,
-    OdinResting,
+enum HomeBackdropStyle {
+    Off,
+    Ambient,
+    Live,
 }
 
 #[derive(Clone, Copy)]
@@ -351,10 +345,10 @@ enum HomeCapsuleArt {
     OdinPortrait,
 }
 
-fn home_capsule_art(featured: bool, tone: HomeAmbientTone) -> HomeCapsuleArt {
+fn home_capsule_art(featured: bool, odin_resting: bool) -> HomeCapsuleArt {
     if featured {
         HomeCapsuleArt::Featured
-    } else if tone == HomeAmbientTone::OdinResting {
+    } else if odin_resting {
         HomeCapsuleArt::OdinPortrait
     } else {
         HomeCapsuleArt::Portrait
@@ -424,7 +418,15 @@ pub(crate) fn draw(
         lb |= left;
         rb |= right;
     }
-    let show_large_art = f.app.prefs.bp_home_large_art || bp.in_game();
+    let backdrop = if !(f.app.prefs.bp_home_large_art || bp.in_game()) {
+        HomeBackdropStyle::Off
+    } else if covered || bp.launch_dialog || bp.shortcut_picker.is_some()
+        || bp.settings.ensure_accessibility_loaded().high_contrast
+    {
+        HomeBackdropStyle::Ambient
+    } else {
+        HomeBackdropStyle::Live
+    };
     draw_inner_with_art(
         bp,
         ui,
@@ -443,7 +445,7 @@ pub(crate) fn draw(
             odin_recents: odin_recents || news_unit.is_some(),
         },
         model,
-        show_large_art,
+        backdrop,
         news_unit,
         (!f.app.demo).then_some((
             &f.app.local.steam_root, f.app._rt.handle(), model::steam_id_to_account(f.app.state.steam_id),
@@ -453,7 +455,7 @@ pub(crate) fn draw(
 
 #[cfg(test)]
 fn draw_inner(bp: &mut BigPicture, ui: &mut Ui, input: HomeDrawInput, model: &HomeModel) -> (f32, Option<HomeAction>) {
-    draw_inner_with_art(bp, ui, input, model, true, None, None)
+    draw_inner_with_art(bp, ui, input, model, HomeBackdropStyle::Ambient, None, None)
 }
 
 fn draw_inner_with_art(
@@ -461,7 +463,7 @@ fn draw_inner_with_art(
     ui: &mut Ui,
     input: HomeDrawInput,
     model: &HomeModel,
-    show_large_art: bool,
+    backdrop: HomeBackdropStyle,
     news_unit: Option<f32>,
     portrait_art: Option<gap15::PortraitArt<'_>>,
 ) -> (f32, Option<HomeAction>) {
@@ -510,44 +512,46 @@ fn draw_inner_with_art(
         return draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, None);
     }
 
-    // 3. Ambient blurred hero backdrop tracking the focused carousel card, extending behind the Top Bar.
+    // 3. Real focused-game Hero behind the header, with a neutral canvas
+    // while the new source is pending. Idle/covered layout keeps its ambient art.
     let focused_game_idx = model.carousel.iter().position(|c| bp.focus.current == Some(c.focus_id));
-    let focused_app_id = model.carousel[focused_game_idx.unwrap_or(0)].app_id;
-    bp.bg_want = Some(focused_app_id);
-
-    let hero_h = (view.height() * 0.62).max(340.0 * s);
-    let hero_rect = Rect::from_min_size(pos2(view.left(), full_top), vec2(view.width(), hero_h));
-    let hero_url = art::hero(focused_app_id);
-    let header_url = art::header(focused_app_id);
-    // The broad hero is still allowed to use game zero as its idle art.
-    // The card wash is different: it follows only real focus on a visible
-    // game, never the idle fallback, the page header or the library tail.
+    let active_app = model.carousel[focused_game_idx.unwrap_or(0)].app_id;
+    bp.bg_want = Some(active_app);
     let focus_wash = if input.odin_recents && ui.is_enabled() {
         home_focus_wash_rect(&layout, view, focused_game_idx, s)
     } else {
         None
     };
     let show_heading = show_recents_heading(input.odin_recents, model.installed_ready, view.top() - top);
-    let ambient_tone = if ui.is_enabled() && !show_heading {
-        HomeAmbientTone::OdinResting
-    } else {
-        HomeAmbientTone::Legacy
+    let odin_resting = ui.is_enabled() && !show_heading;
+    let backdrop_uri = match backdrop {
+        HomeBackdropStyle::Off => None,
+        HomeBackdropStyle::Live if focused_game_idx.is_some() && ui.is_enabled() => {
+            let hero = Rect::from_min_size(
+                pos2(view.left(), full_top), vec2(view.width(), view.height() + header_h),
+            );
+            if !hero.intersect(ui.clip_rect()).is_positive() && focus_wash.is_none() {
+                None
+            } else {
+                let sources = gap15::hero_urls(ui, portrait_art.map(|(root, rt, _)| (root, rt)), active_app);
+                paint_focused_home_hero(ui, hero, &sources, focus_wash)
+            }
+        }
+        HomeBackdropStyle::Ambient | HomeBackdropStyle::Live => {
+            let hero_h = (view.height() * 0.62).max(340.0 * s);
+            let hero = Rect::from_min_size(pos2(view.left(), full_top), vec2(view.width(), hero_h));
+            let remote = art::hero(active_app);
+            let header = art::header(active_app);
+            paint_home_ambient(ui, hero, &[&remote, &header], focus_wash)
+        }
     };
-    let backdrop_uri = if show_large_art {
-        paint_home_ambient(ui, hero_rect, &[&hero_url, &header_url], focus_wash, ambient_tone)
-    } else { None };
-    // The first focused wide title owns this Hero; an empty, idle, lower-tab or
-    // high-contrast view must retain the existing ambient layer.
-    if show_large_art && input.odin_recents && focused_game_idx == Some(0) && ui.is_enabled()
-        && let Some(unit) = super::gap5_picker::unit(bp,ui,view,s) {
-        paint_gap5_featured_hero(ui,hero_rect,&hero_url,unit);
-    }
     sync_home_backdrop(ui.ctx(), &mut bp.home_backdrop, backdrop_uri);
     // 4. Recent Games Carousel: wide first, portraits, then GoToLibrary.
     let carousel_scroll_x = bp.scroller("steam-home-carousel").pos;
 
     // The heading's space stays reserved. Not painting this label on the
     // normal first screen cannot move the games or their hit areas.
+    // This is only the first-card News heading rule, not an artwork gate.
     let gap16_featured = news_unit.filter(|_| focused_game_idx == Some(0) && view.top() - top <= 1.0);
     if show_heading || gap16_featured.is_some() {
         paint::line(
@@ -680,7 +684,7 @@ fn draw_inner_with_art(
                 ui,
                 card_layout.rect,
                 card,
-                home_capsule_art(card_layout.is_featured_wide, ambient_tone),
+                home_capsule_art(card_layout.is_featured_wide, odin_resting),
                 hit,
                 SpCapsuleStyle {
                     glow_alpha: glow_t * max_glow,
@@ -724,7 +728,7 @@ fn draw_inner_with_art(
                 ui,
                 art_rect,
                 card,
-                home_capsule_art(card_layout.is_featured_wide, ambient_tone),
+                home_capsule_art(card_layout.is_featured_wide, odin_resting),
                 hit,
                 SpCapsuleStyle {
                     glow_alpha: glow_t * max_glow,
@@ -752,7 +756,7 @@ fn draw_inner_with_art(
                     .clamp(0.0, 1.0)
             };
             if label_t > 0.01 {
-                let caption = if ambient_tone == HomeAmbientTone::OdinResting {
+                let caption = if odin_resting {
                     if odin_featured {
                         HomeCaptionStyle::OdinFeatured(shown)
                     } else {
@@ -1484,49 +1488,7 @@ fn home_ambient_uri(url: &str, size: egui::Vec2) -> Option<String> {
     Some(uri)
 }
 
-/// W135 broad Hero: roughly 1.60 viewport widths of live landscape art,
-/// top anchored, with a two-stop luminance ramp. No captured UI or game IDs.
-fn gap5_hero_mesh(texture: egui::load::SizedTexture, hero: Rect, clip: Rect, u: f32) -> Option<Mesh> {
-    let tex = texture.size;
-    if !primitives::rect_is_finite(hero) || !u.is_finite() || u <= 0.0
-        || !tex.x.is_finite() || !tex.y.is_finite() || tex.y <= 0.0
-        || !(2.4..=3.8).contains(&(tex.x / tex.y)) { return None; }
-    let width = hero.width() * 1.60;
-    let height = width * tex.y / tex.x;
-    let origin = pos2(hero.center().x - width*0.5,hero.top()-4.0*u);
-    let region = Rect::from_min_size(hero.min,vec2(hero.width(),(495.0*u).min(hero.height())));
-    let visible = region.intersect(clip);
-    if !primitives::rect_is_finite(visible) { return None; }
-    let mut mesh = Mesh::with_texture(texture.id);
-    let uv = |p: Pos2| pos2(((p.x-origin.x)/width).clamp(0.0,1.0),((p.y-origin.y)/height).clamp(0.0,1.0));
-    for (y0,y1) in [(region.top(),region.top()+240.0*u),(region.top()+240.0*u,region.bottom())] {
-        let band = Rect::from_min_max(pos2(region.left(),y0),pos2(region.right(),y1)).intersect(visible);
-        if !band.is_positive() { continue; }
-        let start = mesh.vertices.len();
-        mesh.add_rect_with_uv(band,Rect::from_min_max(uv(band.min),uv(band.max)),Color32::WHITE);
-        for v in &mut mesh.vertices[start..] {
-            let phase = ((v.pos.y-region.top()) / (240.0*u)).clamp(0.0,1.0);
-            v.color = Color32::from_gray((185.0 + 70.0*phase).round() as u8);
-        }
-    }
-    (!mesh.vertices.is_empty()).then_some(mesh)
-}
-
-fn paint_gap5_featured_hero(ui: &Ui, rect: Rect, url: &str, unit: f32) {
-    if url.is_empty() { return; }
-    let uri = w::sized_url(url,vec2(1536.0,496.0),false);
-    if let Ok(egui::load::TexturePoll::Ready { texture }) = ui.ctx()
-        .try_load_texture(&uri,egui::TextureOptions::LINEAR,egui::load::SizeHint::default())
-        && let Some(mesh) = gap5_hero_mesh(texture,rect,ui.clip_rect(),unit) {
-        ui.painter().add(mesh);
-    }
-}
-
-fn home_ambient_cover(
-    texture: egui::load::SizedTexture, rect: Rect, clip: Rect, tone: HomeAmbientTone,
-) -> Option<Mesh> {
-    let visible = rect.intersect(clip);
-    let tex = texture.size;
+fn home_cover_uv(tex: egui::Vec2, rect: Rect, visible: Rect) -> Option<Rect> {
     if !primitives::rect_is_finite(rect) || !primitives::rect_is_finite(visible)
         || !tex.x.is_finite() || !tex.y.is_finite() || tex.x <= 0.0 || tex.y <= 0.0
     {
@@ -1536,26 +1498,80 @@ fn home_ambient_cover(
     let ra = rect.width() / rect.height();
     let crop = if ta > ra { vec2(ra / ta, 1.0) } else { vec2(1.0, ta / ra) };
     let uv0 = (egui::Vec2::splat(1.0) - crop) * 0.5;
-    let to_uv = |point: Pos2| pos2(
+    let uv = |point: Pos2| pos2(
         uv0.x + (point.x - rect.left()) / rect.width() * crop.x,
         uv0.y + (point.y - rect.top()) / rect.height() * crop.y,
     );
+    Some(Rect::from_min_max(uv(visible.min), uv(visible.max)))
+}
+
+/// Steam BigArt's vertical art mask (sp.css:328; stops expressed top-down).
+/// Apply it to the real pixels rather than drawing a synthetic wallpaper.
+const HOME_HERO_MASK: [(f32, f32); 4] = [(0.0, 0.85), (0.25, 1.0), (0.8, 1.0), (1.0, 0.0)];
+
+fn home_hero_mesh(texture: egui::load::SizedTexture, rect: Rect, clip: Rect) -> Option<Mesh> {
+    if texture.size.x <= texture.size.y { return None; }
+    let visible = rect.intersect(clip);
+    let uv = home_cover_uv(texture.size, rect, visible)?;
+    let row = |y: f32| uv.top() + (y - visible.top()) / visible.height() * uv.height();
     let mut mesh = Mesh::with_texture(texture.id);
-    mesh.add_rect_with_uv(
-        visible,
-        Rect::from_min_max(to_uv(visible.min), to_uv(visible.max)),
-        Color32::from_white_alpha(AMBIENT_ART_OPACITY),
-    );
-    if tone == HomeAmbientTone::OdinResting {
-        for vertex in &mut mesh.vertices {
-            let x = (vertex.pos.x - rect.left()) / rect.width();
-            let y = (vertex.pos.y - rect.top()) / rect.height();
-            // Sample the true gradient at the clipped vertices instead of
-            // unintentionally restarting the fade at the scissor edges.
-            let mix = ODIN_RESTING_ART_OPACITY * (1.0 - 0.42 * x) * (1.0 - y);
-            vertex.color = Color32::from_white_alpha(mix.round() as u8);
+    for pair in HOME_HERO_MASK.windows(2) {
+        let [(begin, start), (end, finish)] = [pair[0], pair[1]];
+        let y0 = rect.top() + begin * rect.height();
+        let y1 = rect.top() + end * rect.height();
+        let top = y0.max(visible.top());
+        let bottom = y1.min(visible.bottom());
+        if top >= bottom { continue; }
+        let band = Rect::from_min_max(pos2(visible.left(), top), pos2(visible.right(), bottom));
+        let band_uv = Rect::from_min_max(pos2(uv.left(), row(top)), pos2(uv.right(), row(bottom)));
+        let first = mesh.vertices.len();
+        mesh.add_rect_with_uv(band, band_uv, Color32::WHITE);
+        for vertex in &mut mesh.vertices[first..] {
+            let t = (vertex.pos.y - y0) / (y1 - y0);
+            vertex.color = Color32::from_white_alpha(((start + (finish - start) * t) * 255.0).round() as u8);
         }
     }
+    (!mesh.vertices.is_empty()).then_some(mesh)
+}
+
+fn home_hero_uri(url: &str) -> String {
+    w::sized_url(url, vec2(1536.0, 512.0), false)
+}
+
+fn paint_focused_home_hero(
+    ui: &Ui, rect: Rect, urls: &[String], focus_wash: Option<Rect>,
+) -> Option<String> {
+    let clip = ui.clip_rect();
+    if !primitives::rect_is_finite(rect) { return None; }
+    let hero_visible = primitives::rect_is_finite(rect.intersect(clip));
+    let wash = focus_wash.filter(|w| primitives::rect_is_finite(w.intersect(clip)));
+    if !hero_visible && wash.is_none() { return None; }
+    let painter = ui.painter();
+    for url in urls {
+        let uri = home_hero_uri(url);
+        match ui.ctx().try_load_texture(&uri, egui::TextureOptions::LINEAR, egui::load::SizeHint::default()) {
+            Ok(egui::load::TexturePoll::Ready { texture })
+                if texture.size.x.is_finite() && texture.size.y.is_finite()
+                    && texture.size.x > texture.size.y && texture.size.y > 0.0 =>
+            {
+                if let Some(mesh) = home_hero_mesh(texture, rect, clip) { painter.add(mesh); }
+                if let Some(wash) = wash && let Some(mesh) = home_focus_wash_mesh(texture, wash) {
+                    painter.with_clip_rect(wash.intersect(clip)).add(mesh);
+                }
+                return Some(uri);
+            }
+            Ok(egui::load::TexturePoll::Pending { .. }) => return Some(uri),
+            _ => {} // Missing or invalid local image; try the same app's CDN Hero.
+        }
+    }
+    None
+}
+
+fn home_ambient_cover(texture: egui::load::SizedTexture, rect: Rect, clip: Rect) -> Option<Mesh> {
+    let visible = rect.intersect(clip);
+    let uv = home_cover_uv(texture.size, rect, visible)?;
+    let mut mesh = Mesh::with_texture(texture.id);
+    mesh.add_rect_with_uv(visible, uv, Color32::from_white_alpha(AMBIENT_ART_OPACITY));
     Some(mesh)
 }
 
@@ -1568,180 +1584,6 @@ fn paint_home_ambient_base(p: &Painter, rect: Rect) {
         p, Rect::from_min_max(pos2(rect.left(), mid_y), rect.max),
         tint, SpPalette::GREYNEUTRAL_2, false,
     );
-}
-
-fn paint_odin_resting_ambient(p: &Painter, rect: Rect) {
-    // Low-frequency palette from stable Home captures (not game artwork or
-    // a screenshot asset). One mesh also paints correctly for pending art.
-    let columns = [0.0, 0.34, 0.67, 1.0];
-    let rows = [
-        (0.0, [[21, 35, 48], [19, 31, 43], [16, 26, 36], [15, 23, 32]]),
-        (0.41, [[23, 39, 54], [20, 34, 47], [17, 28, 38], [15, 23, 32]]),
-        (0.79, [[22, 38, 52], [19, 32, 44], [17, 26, 36], [15, 22, 30]]),
-        (1.0, [[0; 3]; 4]),
-    ];
-    let bottom = rows.len() - 1;
-    let width = columns.len();
-    let mut mesh = Mesh::default();
-    mesh.vertices.reserve(rows.len() * width);
-    mesh.indices.reserve(bottom * (width - 1) * 6);
-    for (row, (y, colors)) in rows.into_iter().enumerate() {
-        for (x, [r, g, b]) in columns.into_iter().zip(colors) {
-            let color = if row == bottom { SpPalette::GREYNEUTRAL_2 } else { Color32::from_rgb(r, g, b) };
-            mesh.colored_vertex(
-                pos2(rect.left() + x * rect.width(), rect.top() + y * rect.height()), color,
-            );
-        }
-    }
-    for row in 0..bottom {
-        for column in 0..width - 1 {
-            let tl = (row * width + column) as u32;
-            let bl = tl + width as u32;
-            mesh.add_triangle(tl, tl + 1, bl);
-            mesh.add_triangle(tl + 1, bl + 1, bl);
-        }
-    }
-    p.add(mesh);
-}
-
-fn resting_motif_pixel(kind: usize, p: egui::Vec2) -> bool {
-    let dot = |x, y, r: f32| (p - vec2(x, y)).length_sq() <= r * r;
-    let oval = |x: f32, y: f32, rx: f32, ry: f32| ((p.x - x) / rx).powi(2) + ((p.y - y) / ry).powi(2) <= 1.0;
-    let stroke = |a: (f32, f32), b: (f32, f32), thickness: f32| {
-        let a = vec2(a.0, a.1);
-        let b = vec2(b.0, b.1);
-        let d = b - a;
-        let t = ((p - a).dot(d) / d.length_sq()).clamp(0.0, 1.0);
-        (p - (a + t * d)).length_sq() <= thickness * thickness
-    };
-    let polygon = |v: &[(f32, f32)]| {
-        let mut inside = false;
-        for (&(ax, ay), &(bx, by)) in v.iter().zip(v.iter().cycle().skip(1)) {
-            if (ay > p.y) != (by > p.y) && p.x < ax + (p.y - ay) * (bx - ax) / (by - ay) {
-                inside = !inside;
-            }
-        }
-        inside
-    };
-    match kind {
-        0 => { // globe
-            dot(0.0, 0.0, 0.83) && (!dot(0.0, 0.0, 0.65) || p.y.abs() < 0.09
-                || (oval(0.0, 0.0, 0.42, 0.82) && !oval(0.0, 0.0, 0.26, 0.73)))
-        }
-        1 => { // controller, carved buttons
-            let shell = oval(0.0, -0.08, 0.86, 0.49)
-                || oval(-0.59, 0.26, 0.24, 0.41) || oval(0.59, 0.26, 0.24, 0.41);
-            shell && !(dot(0.38, -0.14, 0.10) || dot(0.61, 0.02, 0.10)
-                || stroke((-0.59, -0.04), (-0.29, -0.04), 0.06)
-                || stroke((-0.44, -0.19), (-0.44, 0.11), 0.06))
-        }
-        2 => polygon(&[ // star
-            (0.0,-0.86),(0.21,-0.30),(0.82,-0.24),(0.39,0.13),(0.48,0.74),
-            (0.0,0.42),(-0.48,0.74),(-0.39,0.13),(-0.82,-0.24),(-0.21,-0.30),
-        ]),
-        3 => { // group
-            dot(0.0, -0.49, 0.25) || dot(-0.61, -0.23, 0.19) || dot(0.61, -0.23, 0.19)
-                || (p.y > 0.03 && p.y < 0.74
-                    && (oval(-0.60, 0.42, 0.23, 0.39) || oval(0.60, 0.42, 0.23, 0.39)
-                        || oval(0.0, 0.45, 0.32, 0.44)))
-        }
-        4 => { // music
-            let note = dot(-0.29, 0.33, 0.18) || dot(0.25, 0.18, 0.17)
-                || stroke((-0.17, 0.32), (-0.17, -0.38), 0.09)
-                || stroke((0.37, 0.17), (0.37, -0.52), 0.09)
-                || stroke((-0.17, -0.38), (0.37, -0.52), 0.11);
-            dot(0.0,0.0,0.78) && !note
-        }
-        5 => polygon(&[ // crown
-            (-0.78,-0.53),(-0.38,-0.17),(0.0,-0.67),(0.38,-0.17),(0.78,-0.53),
-            (0.62,0.55),(-0.62,0.55),
-        ]),
-        6 => { // speech balloon
-            let shell = dot(0.02, -0.09, 0.68) || polygon(&[(-0.46,0.29),(-0.70,0.66),(-0.12,0.51)]);
-            shell && !(dot(-0.27,-0.08,0.10) || dot(0.01,-0.08,0.10) || dot(0.29,-0.08,0.10))
-        }
-        _ => { // player
-            dot(0.0,-0.52,0.23) || (p.x.abs() < 0.37 && (-0.12..0.64).contains(&p.y))
-                || stroke((-0.71,-0.21),(-0.15,0.29),0.13)
-                || stroke((0.71,-0.21),(0.15,0.29),0.13)
-        }
-    }
-}
-
-fn odin_resting_motif_tile() -> egui::ColorImage {
-    let [width, height] = ODIN_RESTING_MOTIF_TILE;
-    let offsets = [(0.25,0.25),(0.75,0.25),(0.25,0.75),(0.75,0.75)];
-    let mut pixels = vec![Color32::TRANSPARENT; width * height];
-    for y in 0..height {
-        let row = y / 17;
-        let cy = (row as f32 + 0.5) * 17.0;
-        let first = if row % 2 == 0 { 15.0 } else { 45.0 };
-        for col in 0..4 {
-            let cx = first + col as f32 * 60.0;
-            let kind = (row * 5 + col * 3 + row / 2) % 8;
-            for x in (cx as usize - 9)..=(cx as usize + 8) {
-                let n = offsets.iter().filter(|(ox, oy)| {
-                    let p = vec2(x as f32 + ox - cx, y as f32 + oy - cy) / 8.6;
-                    resting_motif_pixel(kind, p)
-                }).count();
-                let alpha = ((n as u8 * ODIN_RESTING_MOTIF_ALPHA) + 2) / 4;
-                if alpha > 0 {
-                    pixels[y * width + x] = Color32::from_rgba_unmultiplied(70, 92, 120, alpha);
-                }
-            }
-        }
-    }
-    egui::ColorImage::new(ODIN_RESTING_MOTIF_TILE, pixels)
-}
-
-fn home_resting_motif_texture(ctx: &egui::Context) -> egui::TextureId {
-    let key = Id::unique("bp-odin-home-resting-motifs-v1");
-    if let Some(texture) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
-        return texture.id();
-    }
-    let texture = ctx.load_texture(
-        "home resting motifs", odin_resting_motif_tile(),
-        egui::TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, ..egui::TextureOptions::LINEAR },
-    );
-    let tid = texture.id();
-    ctx.data_mut(|d| d.insert_temp(key, texture));
-    tid
-}
-
-fn paint_odin_resting_motifs(ui: &Ui, rect: Rect) {
-    let band = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + rect.height() * 0.84));
-    let visible = band.intersect(ui.clip_rect());
-    if !primitives::rect_is_finite(band) || !primitives::rect_is_finite(visible) {
-        return;
-    }
-    // The tile repeats across the wallpaper, not each individual game card.
-    // Scale with the view, preserve repeat phase under a scissor, and fade
-    // to zero before content. No theme asset, URL request or new game state.
-    let tile_w = band.width() * 0.25;
-    let tile_h = tile_w * (ODIN_RESTING_MOTIF_TILE[1] as f32 / ODIN_RESTING_MOTIF_TILE[0] as f32);
-    let knee = band.top() + band.height() * 0.65;
-    let ys = [visible.top(), knee.clamp(visible.top(), visible.bottom()), visible.bottom()];
-    let mut mesh = Mesh::with_texture(home_resting_motif_texture(ui.ctx()));
-    for y in ys {
-        let fade = ((band.bottom() - y) / (band.bottom() - knee)).clamp(0.0, 1.0);
-        for x in [visible.left(), visible.right()] {
-            let leftness = (x - band.left()) / band.width();
-            let tint = ((232.0 - 128.0 * leftness) * fade).round() as u8;
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: pos2(x, y),
-                uv: pos2((x - band.left()) / tile_w - 0.0375, (y - band.top()) / tile_h + 0.055),
-                color: Color32::from_white_alpha(tint),
-            });
-        }
-    }
-    for row in 0..2 {
-        if ys[row] < ys[row + 1] {
-            let i = (row * 2) as u32;
-            mesh.add_triangle(i, i + 1, i + 2);
-            mesh.add_triangle(i + 1, i + 3, i + 2);
-        }
-    }
-    ui.painter().add(mesh);
 }
 
 fn home_focus_wash_rect(
@@ -1804,7 +1646,7 @@ fn home_focus_wash_mesh(texture: egui::load::SizedTexture, wash: Rect) -> Option
 /// the caller can retire it on title/viewport change. The optional focus
 /// wash reuses that exact texture and never issues a second image request.
 fn paint_home_ambient(
-    ui: &Ui, rect: Rect, urls: &[&str], focus_wash: Option<Rect>, tone: HomeAmbientTone,
+    ui: &Ui, rect: Rect, urls: &[&str], focus_wash: Option<Rect>,
 ) -> Option<String> {
     let clip = ui.clip_rect();
     if !primitives::rect_is_finite(rect) {
@@ -1816,29 +1658,19 @@ fn paint_home_ambient(
         return None;
     }
     let p = ui.painter();
-    if hero_visible {
-        match tone {
-            HomeAmbientTone::Legacy => paint_home_ambient_base(p, rect),
-            HomeAmbientTone::OdinResting => {
-                paint_odin_resting_ambient(p, rect);
-                paint_odin_resting_motifs(ui, rect);
-            }
-        }
-    }
+    if hero_visible { paint_home_ambient_base(p, rect); }
     for url in urls {
         let Some(uri) = home_ambient_uri(url, rect.size()) else { continue };
         match ui.ctx().try_load_texture(&uri, egui::TextureOptions::LINEAR, egui::load::SizeHint::default()) {
             Ok(egui::load::TexturePoll::Ready { texture }) => {
                 let mut used = false;
-                if let Some(mesh) = home_ambient_cover(texture, rect, clip, tone) {
+                if let Some(mesh) = home_ambient_cover(texture, rect, clip) {
                     p.add(mesh);
-                    if tone == HomeAmbientTone::Legacy {
-                        let fade_y = rect.top() + rect.height() * 0.60;
-                        w::gradient(
-                            p, Rect::from_min_max(pos2(rect.left(), fade_y), rect.max),
-                            Color32::TRANSPARENT, SpPalette::GREYNEUTRAL_2, false,
-                        );
-                    }
+                    let fade_y = rect.top() + rect.height() * 0.60;
+                    w::gradient(
+                        p, Rect::from_min_max(pos2(rect.left(), fade_y), rect.max),
+                        Color32::TRANSPARENT, SpPalette::GREYNEUTRAL_2, false,
+                    );
                     used = true;
                 }
                 if let Some(wash) = wash
@@ -3104,139 +2936,6 @@ mod tests {
 
 
     #[test]
-    fn w22_resting_motif_tile_has_faint_repeatable_ink_and_clear_edges() {
-        let a = odin_resting_motif_tile();
-        let b = odin_resting_motif_tile();
-        assert_eq!(a.size, [240, 136]);
-        assert_eq!(a.pixels, b.pixels);
-        let [w, h] = a.size;
-        let mut lit = 0;
-        let mut partial = 0;
-        for (n, color) in a.pixels.iter().enumerate() {
-            let x = n % w;
-            let y = n / w;
-            let alpha = color.a();
-            assert!(alpha <= 22);
-            if alpha > 0 { lit += 1; }
-            if (1..22).contains(&alpha) { partial += 1; }
-            if x == 0 || x + 1 == w || y == 0 || y + 1 == h {
-                assert_eq!(*color, Color32::TRANSPARENT);
-            }
-        }
-        assert!((w * h / 20..w * h / 5).contains(&lit), "coverage {lit}");
-        assert!(partial > 0);
-        assert!(a.pixels[17 * w..34 * w] != a.pixels[34 * w..51 * w]);
-        println!("tile {} pixels: {} marked, {} antialiased", w * h, lit, partial);
-    }
-
-    #[test]
-    fn w22_resting_motif_upload_once_clips_and_does_not_follow_current_game() {
-        use std::sync::{Arc, Mutex, atomic::AtomicBool};
-        let ctx = egui::Context::default();
-        let loader = Arc::new(FocusWashLoader {
-            ready: AtomicBool::new(true), calls: Mutex::new(Vec::new()),
-        });
-        ctx.add_texture_loader(loader.clone());
-        let tex_key = Id::unique("bp-odin-home-resting-motifs-v1");
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
-        let hero = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 600.0));
-        let crop = Rect::from_min_max(pos2(120.0, 70.0), pos2(1810.0, 651.0));
-        let a = "https://fixture.invalid/w22-a.jpg";
-        let b = "https://fixture.invalid/w22-b.jpg";
-        let mut same_id = None;
-        for (tone, url, upload) in [
-            (HomeAmbientTone::Legacy, a, false), (HomeAmbientTone::OdinResting, a, true),
-            (HomeAmbientTone::OdinResting, b, false), (HomeAmbientTone::Legacy, b, false),
-        ] {
-            let mut output = ctx.run_ui(
-                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-                |ui| {
-                    ui.set_clip_rect(crop);
-                    let uri = paint_home_ambient(ui, hero, &[url], None, tone);
-                    assert_eq!(uri, home_ambient_uri(url, hero.size()));
-                },
-            );
-            let texture = ctx.data(|d| d.get_temp::<egui::TextureHandle>(tex_key));
-            {
-                let mesh = texture.as_ref().and_then(|texture| {
-                    output.shapes.iter().find_map(|clipped| match &clipped.shape {
-                        Shape::Mesh(m) if m.texture_id == texture.id() => Some(m),
-                        _ => None,
-                    })
-                });
-                let updates = texture.as_ref().map_or(0, |texture| {
-                    output.textures_delta.set.iter().filter(|(id, _)| **id == texture.id()).map(|(_, d)| d.len()).sum()
-                });
-                assert_eq!(updates, usize::from(upload));
-                assert_eq!(mesh.is_some(), tone == HomeAmbientTone::OdinResting);
-                if let Some(m) = mesh {
-                    let id = texture.as_ref().unwrap().id();
-                    assert_eq!(*same_id.get_or_insert(id), id);
-                    assert_eq!(m.vertices.len(), 6);
-                    assert!(m.vertices.iter().all(|v| crop.contains(v.pos)));
-                    assert_eq!(m.vertices[0].pos, crop.left_top());
-                    let want_u = crop.left() / (hero.width() * 0.25) - 0.0375;
-                    assert!((m.vertices[0].uv.x - want_u).abs() < 0.0001);
-                    assert!(m.vertices[1].uv.x - m.vertices[0].uv.x > 3.3);
-                    assert!(m.vertices[0].color.a() > m.vertices[1].color.a());
-                    assert!(m.vertices.iter().skip(4).all(|v| v.color.a() == 0));
-                    assert!((m.vertices[4].pos.y - 504.0).abs() < 0.001);
-                    if upload {
-                        assert!(output.textures_delta.set.iter().any(|(tid, change)|
-                            *tid == id && change.iter().any(|delta| delta.options.wrap_mode == egui::TextureWrapMode::Repeat)));
-                    }
-                }
-            }
-            output.textures_delta.clear();
-        }
-        let expected: Vec<_> = [a, a, b, b].into_iter().map(|url| home_ambient_uri(url, hero.size()).unwrap()).collect();
-        assert_eq!(*loader.calls.lock().unwrap(), expected);
-    }
-
-    #[test]
-    fn w22_resting_motif_stays_behind_real_home_cards_only_on_the_resting_route() {
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
-        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
-        for (odin, ready, scroll, covered, expected) in [
-            (true,true,0.0,false,true),(true,false,0.0,false,false),
-            (false,true,0.0,false,false),(true,true,38.0,false,false),(true,true,0.0,true,false),
-        ] {
-            let ctx = egui::Context::default();
-            let mut bp = BigPicture::default();
-            let mut model = sample_home_model(HomeTab::WhatsNew);
-            model.installed_ready = ready;
-            let game = model.carousel[0].focus_id;
-            let mut actual_action = None;
-            let mut out = ctx.run_ui(
-                egui::RawInput { screen_rect: Some(screen), time: Some(2.0), ..Default::default() },
-                |ui| {
-                    ui.set_clip_rect(screen);
-                    if covered { ui.disable(); }
-                    bp.focus.current = Some(game);
-                    bp.focus.begin(ui, None, !covered);
-                    (_, actual_action) = draw_inner(&mut bp, ui, HomeDrawInput {
-                        view, top: view.top() - scroll, scale: 1.5, now: 2.0,
-                        lb:false,rb:false,start:false,glyph_family:GlyphFamily::Xbox,
-                        reduced_motion:true,odin_recents:odin,
-                    }, &model);
-                },
-            );
-            out.textures_delta.clear();
-            let key = Id::unique("bp-odin-home-resting-motifs-v1");
-            let handle = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key));
-            assert_eq!(handle.is_some(), expected, "rest route {odin} {ready} {scroll} {covered}");
-            if expected {
-                assert_eq!(bp.focus.current, Some(game));
-                assert_eq!(actual_action, Some(HomeAction::OpenGame(model.carousel[0].app_id)));
-                let tid = handle.unwrap().id();
-                let ellipse = out.shapes.iter().position(|clipped| matches!(&clipped.shape,
-                    Shape::Mesh(m) if m.texture_id == tid)).unwrap();
-                assert!(out.shapes.iter().skip(ellipse+1).any(|clipped| !clipped.shape.visual_bounding_rect().is_negative()));
-            }
-        }
-    }
-
-    #[test]
     fn w21_recents_honors_real_ui_contrast_and_short_circuits_other_routes() {
         let view = Rect::from_min_size(pos2(5.0, 12.0), vec2(768.0, 384.0));
         let real_contrast_reads = std::cell::Cell::new(0);
@@ -3251,94 +2950,6 @@ mod tests {
         assert!(!gamepad_recents_enabled(view, 2.5, true, true, false, ui_contrast));
         assert_eq!(real_contrast_reads.get(), 1);
         assert!(gamepad_recents_enabled(view, 2.5, true, true, false, || false));
-    }
-
-    #[test]
-    fn w21_odin_resting_palette_is_drawn_only_on_populated_uncovered_home() {
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
-        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
-        for (odin, ready, scroll, covered, expected) in [
-            (true, true, 0.0, false, true), (true,true,0.0,true,false),
-            (true, false, 0.0, false, false), (true, true, 80.0, false, false),
-            (false, true, 0.0, false, false),
-        ] {
-            let ctx = egui::Context::default();
-            let mut bp = BigPicture::default();
-            let mut model = sample_home_model(HomeTab::WhatsNew);
-            model.installed_ready = ready;
-            let mut output = ctx.run_ui(
-                egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
-                |ui| {
-                    ui.set_clip_rect(screen);
-                    if covered { ui.disable(); }
-                    bp.focus.current = Some(model.carousel[0].focus_id);
-                    bp.focus.begin(ui, None, false);
-                    let _ = draw_inner(&mut bp, ui, HomeDrawInput {
-                        view, top: view.top() - scroll, scale: 1.5, now: 1.0,
-                        lb: false, rb: false, start: false, glyph_family: GlyphFamily::Xbox,
-                        reduced_motion: true, odin_recents: odin,
-                    }, &model);
-                },
-            );
-            output.textures_delta.clear();
-            let mesh = output.shapes.iter().find_map(|clipped| match &clipped.shape {
-                Shape::Mesh(m) if m.texture_id == egui::TextureId::default()
-                    && m.vertices.len() == 16 && m.indices.len() == 54
-                    && m.vertices[0].pos == screen.min => Some(m),
-                _ => None,
-            });
-            assert_eq!(mesh.is_some(), expected, "odin={odin} ready={ready} scroll={scroll} covered={covered}");
-            if let Some(m) = mesh {
-                assert!(m.vertices.iter().all(|v| screen.contains(v.pos) && v.color.a() == 255));
-                assert!(m.vertices[4].color.b() > m.vertices[7].color.b() + 16);
-                assert!(m.vertices[8].color.g() > m.vertices[11].color.g() + 14);
-                assert!(m.vertices.iter().skip(12).all(|v| v.color == SpPalette::GREYNEUTRAL_2));
-            }
-        }
-    }
-
-    #[test]
-    fn w21_resting_art_is_dimmed_in_place_and_focus_spill_is_unchanged() {
-        use std::sync::{Arc, Mutex, atomic::AtomicBool};
-        let ctx = egui::Context::default();
-        let loader = Arc::new(FocusWashLoader { ready: AtomicBool::new(true), calls: Mutex::new(Vec::new()) });
-        ctx.add_texture_loader(loader.clone());
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0,1080.0));
-        let hero = Rect::from_min_size(Pos2::ZERO, vec2(1920.0,595.0));
-        let wash = Rect::from_min_max(pos2(-20.0,800.0), pos2(915.0,980.0));
-        let url = "https://fixture.invalid/w21-hero.jpg";
-        let wanted = home_ambient_uri(url, hero.size()).unwrap();
-        let x = Rect::from_min_max(pos2(180.0, 230.0), pos2(1710.0, 540.0));
-        let mut legacy_wash = None;
-        for tone in [HomeAmbientTone::Legacy, HomeAmbientTone::OdinResting] {
-            let mut output = ctx.run_ui(
-                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-                |ui| {
-                    assert_eq!(
-                        paint_home_ambient(ui, hero, &[url], Some(wash), tone).as_deref(),
-                        Some(wanted.as_str()),
-                    );
-                },
-            );
-            output.textures_delta.clear();
-            let images: Vec<_> = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
-                Shape::Mesh(m) if m.texture_id == egui::TextureId::Managed(19) => Some(m),
-                _ => None,
-            }).collect();
-            assert_eq!(images.len(), 2);
-            let texture = egui::load::SizedTexture { id: egui::TextureId::Managed(19), size: vec2(384.0, 192.0) };
-            let cropped = home_ambient_cover(texture, hero, x, tone).expect("existing UV cover");
-            let alpha = images[0].vertices.iter().map(|v| v.color.a()).collect::<Vec<_>>();
-            if tone == HomeAmbientTone::Legacy {
-                assert!(alpha.iter().all(|a| *a == 31));
-                legacy_wash = Some(images[1].vertices.clone());
-            } else {
-                assert!(alpha.iter().all(|a| *a <= 12) && alpha.iter().filter(|a| **a == 0).count() == 2);
-                assert!(cropped.vertices.iter().all(|v| x.contains(v.pos) && v.color.a() < 8));
-                assert_eq!(legacy_wash.as_ref().unwrap(), &images[1].vertices);
-            }
-        }
-        assert_eq!(loader.calls.lock().unwrap().as_slice(), [wanted.clone(), wanted]);
     }
 
     #[test]
@@ -3358,15 +2969,125 @@ mod tests {
     }
 
     #[test]
-    fn w194_home_uses_only_landscape_art_with_clipped_stable_uv_and_tint() {
-        let rect = Rect::from_min_size(Pos2::ZERO,vec2(1920.0,640.0));
-        let texture = egui::load::SizedTexture { id:egui::TextureId::Managed(42),size:vec2(1920.,620.) };
-        let mesh = gap5_hero_mesh(texture,rect,rect,1.0).unwrap();
-        assert!(mesh.vertices.iter().all(|v| v.pos.y <= 495.0 && (0.0..=1.0).contains(&v.uv.x)));
-        assert_eq!(mesh.vertices[0].color,Color32::from_gray(185));
-        assert!(mesh.vertices.iter().any(|v| v.color == Color32::WHITE));
-        let portrait = egui::load::SizedTexture {size:vec2(600.,900.),..texture};
-        assert!(gap5_hero_mesh(portrait,rect,rect,1.0).is_none());
+    fn home_real_hero_mask_keeps_css_stops_and_global_uv_under_clipping() {
+        let hero = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1000.0));
+        let texture = egui::load::SizedTexture { id: egui::TextureId::Managed(42), size: vec2(1920.0, 620.0) };
+        let whole = home_hero_mesh(texture, hero, hero).unwrap();
+        for (y, alpha) in [(0.0, 217), (250.0, 255), (800.0, 255), (1000.0, 0)] {
+            assert!(whole.vertices.iter().any(|v| (v.pos.y - y).abs() < 0.01 && v.color.a() == alpha));
+        }
+        let clip = Rect::from_min_max(pos2(100.0, 900.0), pos2(1820.0, 990.0));
+        let cropped = home_hero_mesh(texture, hero, clip).unwrap();
+        assert!(cropped.vertices.iter().all(|v| clip.contains(v.pos)));
+        assert!(cropped.vertices.iter().filter(|v| v.pos.y == 900.0).all(|v| v.color.a() == 128));
+        assert!(cropped.vertices.iter().all(|v| (v.pos.y / 1000.0 - v.uv.y).abs() < 0.0001));
+        assert!(home_hero_mesh(egui::load::SizedTexture { size: vec2(600.0, 900.0), ..texture }, hero, hero).is_none());
+    }
+
+    #[derive(Clone, Copy)]
+    enum HeroTestState { Ready(u64), Pending, Missing }
+
+    struct HeroTestLoader {
+        assets: std::sync::Mutex<Vec<(String, HeroTestState)>>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl egui::load::TextureLoader for HeroTestLoader {
+        fn id(&self) -> &str { "steam-home-live-hero-fixture" }
+        fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: egui::load::SizeHint)
+            -> egui::load::TextureLoadResult {
+            use egui::load::{LoadError, SizedTexture, TexturePoll};
+            let state = self.assets.lock().unwrap().iter().find(|(source, _)| source == uri).map(|(_, value)| *value);
+            let Some(state) = state else { return Err(LoadError::NotSupported); };
+            self.calls.lock().unwrap().push(uri.into());
+            match state {
+                HeroTestState::Ready(id) => Ok(TexturePoll::Ready {
+                    texture: SizedTexture { id: egui::TextureId::Managed(id), size: vec2(1536.0, 496.0) },
+                }),
+                HeroTestState::Pending => Ok(TexturePoll::Pending { size: None }),
+                HeroTestState::Missing => Err(LoadError::Loading("test fixture missing".into())),
+            }
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    #[test]
+    fn home_hero_waits_for_local_before_using_the_same_game_cdn() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let local = "file:///fixture/appcache/librarycache/42/library_hero.png".to_owned();
+        let cdn = "https://fixture.invalid/42/library_hero.jpg".to_owned();
+        let remote_uri = home_hero_uri(&cdn);
+        let loader = std::sync::Arc::new(HeroTestLoader {
+            assets: std::sync::Mutex::new(vec![(local.clone(), HeroTestState::Pending), (remote_uri.clone(), HeroTestState::Ready(42))]),
+            calls: Default::default(),
+        });
+        ctx.add_texture_loader(loader.clone());
+        let sources = [local.clone(), cdn];
+        for (state, picked, calls, texture) in [
+            (HeroTestState::Pending, &local, vec![local.clone()], None),
+            (HeroTestState::Ready(41), &local, vec![local.clone()], Some(41)),
+            (HeroTestState::Missing, &remote_uri, vec![local.clone(), remote_uri.clone()], Some(42)),
+        ] {
+            loader.assets.lock().unwrap()[0].1 = state;
+            loader.calls.lock().unwrap().clear();
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(screen);
+                assert_eq!(paint_focused_home_hero(ui, screen, &sources, None).as_deref(), Some(picked.as_str()));
+            });
+            frame.textures_delta.clear();
+            assert_eq!(*loader.calls.lock().unwrap(), calls);
+            let painted = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+                Shape::Mesh(mesh) if matches!(mesh.texture_id, egui::TextureId::Managed(41 | 42)) => Some(mesh.texture_id),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(painted, texture.map(egui::TextureId::Managed).into_iter().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn home_real_hero_tracks_every_focused_app_without_reusing_stale_art() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        let model = sample_home_model(HomeTab::WhatsNew);
+        let urls: Vec<_> = model.carousel.iter().map(|game| home_hero_uri(&art::hero(game.app_id))).collect();
+        let loader = std::sync::Arc::new(HeroTestLoader {
+            assets: std::sync::Mutex::new(urls.iter().enumerate().map(|(i, url)| {
+                (url.clone(), HeroTestState::Ready(100 + i as u64))
+            }).collect()),
+            calls: Default::default(),
+        });
+        ctx.add_texture_loader(loader.clone());
+        // Include non-monotonic moves and a pending frame after a ready game.
+        for (frame, i, ready) in [(0, 0, true), (1, 1, false), (2, 1, true), (3, 2, true), (4, 0, true)] {
+            loader.assets.lock().unwrap()[i].1 =
+                if ready { HeroTestState::Ready(100 + i as u64) } else { HeroTestState::Pending };
+            let now = f64::from(frame);
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(screen);
+                    bp.focus.current = Some(model.carousel[i].focus_id);
+                    bp.focus.begin(ui, None, false);
+                    draw_inner_with_art(&mut bp, ui, HomeDrawInput {
+                        view, top: view.top(), scale: 1.5, now, lb: false, rb: false, start: false,
+                        glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
+                    }, &model, HomeBackdropStyle::Live, None, None)
+                },
+            );
+            out.textures_delta.clear();
+            assert_eq!(bp.home_backdrop.as_deref(), Some(urls[i].as_str()));
+            let painted: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                Shape::Mesh(m) if matches!(m.texture_id, egui::TextureId::Managed(100..=102))
+                    && m.vertices.iter().any(|v| v.pos.y < view.top()) => Some(m.texture_id),
+                _ => None,
+            }).collect();
+            assert_eq!(painted, if ready { vec![egui::TextureId::Managed(100 + i as u64)] } else { vec![] });
+        }
     }
 
     #[test]
@@ -3375,7 +3096,7 @@ mod tests {
         let clip = Rect::from_min_max(pos2(117.0, 45.0), pos2(1217.0, 333.0));
         let id = egui::TextureId::Managed(19);
         let texture = egui::load::SizedTexture { id, size: vec2(384.0, 192.0) };
-        let mesh = home_ambient_cover(texture, rect, clip, HomeAmbientTone::Legacy).expect("visible tinted cover");
+        let mesh = home_ambient_cover(texture, rect, clip).expect("visible tinted cover");
         assert_eq!(mesh.texture_id, id);
         assert_eq!(mesh.vertices.len(), 4);
         for v in &mesh.vertices {
@@ -3386,7 +3107,7 @@ mod tests {
             assert!((v.uv.y - expected_v).abs() < 0.0001);
             assert_eq!(v.color.a(), 31, "background art must remain ambient");
         }
-        assert!(home_ambient_cover(texture, rect, clip.translate(vec2(0.0, 1000.0)), HomeAmbientTone::Legacy).is_none());
+        assert!(home_ambient_cover(texture, rect, clip.translate(vec2(0.0, 1000.0))).is_none());
     }
 
     #[test]
@@ -3395,7 +3116,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let hero = Rect::from_min_size(screen.min, vec2(screen.width(), 480.0));
         let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            assert!(paint_home_ambient(ui, hero, &[], None, HomeAmbientTone::Legacy).is_none());
+            assert!(paint_home_ambient(ui, hero, &[], None).is_none());
         });
         frame.textures_delta.clear();
         let meshes = frame.shapes.iter().filter_map(|s| match &s.shape {
@@ -3623,7 +3344,7 @@ mod tests {
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| {
                     assert_eq!(
-                        paint_home_ambient(ui, hero, &[url], area, HomeAmbientTone::Legacy).as_deref(), Some(wanted.as_str()),
+                        paint_home_ambient(ui, hero, &[url], area).as_deref(), Some(wanted.as_str()),
                     );
                 },
             );
@@ -5214,7 +4935,7 @@ mod tests {
                 (_,action)=draw_inner_with_art(&mut bp,ui,HomeDrawInput {
                     view, top:view.top()-offset, scale:1.5, now:1.0, lb:false, rb:false, start:false,
                     glyph_family:GlyphFamily::Keyboard, reduced_motion:true, odin_recents:true,
-                },&model,false,Some(1.0),None);
+                },&model,HomeBackdropStyle::Off,Some(1.0),None);
             });
             out.textures_delta.clear();
             assert_eq!(action,Some(expected));
@@ -5232,7 +4953,7 @@ mod tests {
             bp.focus.begin(ui,None,false);
             draw_inner_with_art(&mut bp,ui,HomeDrawInput { view,top:view.top(),scale:1.5,now:0.0,
                 lb:false,rb:false,start:false,glyph_family:GlyphFamily::Keyboard,reduced_motion:true,
-                odin_recents:true },&empty,false,Some(1.0),None);
+                odin_recents:true },&empty,HomeBackdropStyle::Off,Some(1.0),None);
         });
         out.textures_delta.clear();
         assert!(!bp.focus.exists(news_store_id()));
@@ -5538,7 +5259,7 @@ mod tests {
                                     ui,
                                     rect,
                                     &card,
-                                    home_capsule_art(featured, HomeAmbientTone::Legacy),
+                                    home_capsule_art(featured, false),
                                     &hit,
                                     SpCapsuleStyle::default(),
                                     1.0,

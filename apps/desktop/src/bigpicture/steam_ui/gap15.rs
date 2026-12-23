@@ -217,25 +217,53 @@ fn steam_artwork_language() -> &'static str {
     client::ipc::preferred_steam_ui_language().unwrap_or_else(|| i18n::language().steam_name())
 }
 
-fn game_art_slot(capsule: bool) -> &'static str {
-    if capsule { "library_600x900.jpg" } else { "header.jpg" }
+#[derive(Clone, Copy)]
+enum CachedArtwork { Header, Portrait, Hero }
+
+impl CachedArtwork {
+    fn for_game_card(capsule: bool) -> Self {
+        if capsule { Self::Portrait } else { Self::Header }
+    }
+
+    fn slot(self) -> &'static str {
+        match self {
+            Self::Header => "header.jpg",
+            Self::Portrait => "library_600x900.jpg",
+            Self::Hero => "library_hero.jpg",
+        }
+    }
+
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            Self::Header => &["header", "library_header"],
+            Self::Portrait => &["library_600x900", "library_capsule"],
+            Self::Hero => &["library_hero"],
+        }
+    }
 }
 
 fn game_cache_file(root: &Path, app: model::AppId, capsule: bool, lang: &str) -> Option<String> {
-    let catalog = model::art::catalog_paths_by_locale(app, game_art_slot(capsule), lang);
-    cached_game_file(root, app, capsule, lang, &catalog)
+    let kind = CachedArtwork::for_game_card(capsule);
+    let catalog = model::art::catalog_paths_by_locale(app, kind.slot(), lang);
+    cached_game_file(root, app, kind, lang, &catalog)
 }
 
-fn valid_game_art(path: std::path::PathBuf, capsule: bool) -> Option<String> {
+fn valid_game_art(path: std::path::PathBuf, kind: CachedArtwork) -> Option<String> {
     let (w, h) = dimensions(&path)?;
-    if w == 0 || h == 0 || w > 8192 || h > 8192
-        || (if capsule { w >= h } else { w < h || h > 4096 }) {
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
         return None;
     }
+    let valid = match kind {
+        CachedArtwork::Portrait => w < h,
+        CachedArtwork::Header => w >= h && h <= 4096,
+        // Local file URLs are decoded at their original dimensions.
+        CachedArtwork::Hero => w > h && w <= 4096 && h <= 2160,
+    };
+    if !valid { return None; }
     file_url(path)
 }
 
-fn exact_cached_game_art(dir: &Path, relative: &str, capsule: bool) -> Option<String> {
+fn exact_cached_game_art(dir: &Path, relative: &str, kind: CachedArtwork) -> Option<String> {
     let (parent, filename) = match relative.split_once('/') {
         Some((folder, file)) if !folder.is_empty() && folder.len() <= 128
             && folder.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) =>
@@ -247,10 +275,10 @@ fn exact_cached_game_art(dir: &Path, relative: &str, capsule: bool) -> Option<St
         Some(_) => return None,
         None => (dir.to_owned(), relative),
     };
-    if filename.contains('/') || model::art::catalog_slot(filename) != Some(game_art_slot(capsule)) {
+    if filename.contains('/') || model::art::catalog_slot(filename) != Some(kind.slot()) {
         return None;
     }
-    valid_game_art(parent.join(filename), capsule)
+    valid_game_art(parent.join(filename), kind)
 }
 
 fn portrait_file(
@@ -264,18 +292,18 @@ fn portrait_file(
             .all(|segment| { grid.push(segment); plain_dir(&grid) });
         if safe {
             for ext in ART_EXTS {
-                if let Some(value) = valid_game_art(grid.join(format!("{app}p.{ext}")), true) {
+                if let Some(value) = valid_game_art(grid.join(format!("{app}p.{ext}")), CachedArtwork::Portrait) {
                     return Some(value);
                 }
             }
         }
     }
-    cached_game_file(root, app, true, lang, catalog)
+    cached_game_file(root, app, CachedArtwork::Portrait, lang, catalog)
 }
 
 /// Resolve only this app's exact or bounded named cache entries, in locale order.
 fn cached_game_file(
-    root: &Path, app: model::AppId, capsule: bool, lang: &str, catalog: &[Vec<String>; 3],
+    root: &Path, app: model::AppId, kind: CachedArtwork, lang: &str, catalog: &[Vec<String>; 3],
 ) -> Option<String> {
     if app == 0 || !root.is_absolute() { return None; }
     let cache = library_cache(root)?;
@@ -284,7 +312,7 @@ fn cached_game_file(
     // The catalog is already scoped to this app and artwork slot.
     let exact = |paths: &[String]| {
         if !safe_dir { return None; }
-        paths.iter().find_map(|relative| exact_cached_game_art(&dir, relative, capsule))
+        paths.iter().find_map(|relative| exact_cached_game_art(&dir, relative, kind))
     };
     if let Some(value) = exact(&catalog[0]) { return Some(value); }
     // Probe only bounded, ordinary app-owned folders. Flat and nested files
@@ -306,31 +334,30 @@ fn cached_game_file(
     let localized = !lang.is_empty() && lang.len() <= 32
         && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
     if localized && !lang.eq_ignore_ascii_case("english") {
-        if let Some(value) = named_cached_game_art(&cache, &dir, safe_dir, &hashes, app, capsule, lang) {
+        if let Some(value) = named_cached_game_art(&cache, &dir, safe_dir, &hashes, app, kind, lang) {
             return Some(value);
         }
     }
     exact(&catalog[1])
-        .or_else(|| named_cached_game_art(&cache, &dir, safe_dir, &hashes, app, capsule, "english"))
+        .or_else(|| named_cached_game_art(&cache, &dir, safe_dir, &hashes, app, kind, "english"))
         .or_else(|| exact(&catalog[2]))
-        .or_else(|| named_cached_game_art(&cache, &dir, safe_dir, &hashes, app, capsule, ""))
+        .or_else(|| named_cached_game_art(&cache, &dir, safe_dir, &hashes, app, kind, ""))
 }
 
 fn named_cached_game_art(
     cache: &Path, dir: &Path, safe_dir: bool, hashes: &[std::path::PathBuf],
-    app: model::AppId, capsule: bool, lang: &str,
+    app: model::AppId, kind: CachedArtwork, lang: &str,
 ) -> Option<String> {
     let suffix = if lang.is_empty() { String::new() } else { format!("_{lang}") };
-    let names = if capsule { ["library_600x900", "library_capsule"] } else { ["header", "library_header"] };
     for dpi_suffix in ["", "_2x"] {
-        for base in names {
+        for base in kind.names() {
             for ext in ART_EXTS {
                 let name = format!("{base}{suffix}{dpi_suffix}.{ext}");
                 let nested = safe_dir.then(|| dir.join(&name));
                 let flat = cache.join(format!("{app}_{name}"));
                 for path in nested.into_iter().chain(std::iter::once(flat))
                     .chain(hashes.iter().map(|folder| folder.join(&name))) {
-                    if let Some(value) = valid_game_art(path, capsule) { return Some(value); }
+                    if let Some(value) = valid_game_art(path, kind) { return Some(value); }
                 }
             }
         }
@@ -373,6 +400,52 @@ pub(in super::super) fn portrait_urls(
     runtime.spawn_blocking(move || {
         let catalog = model::art::catalog_paths_by_locale(app, "library_600x900.jpg", lang);
         let local = portrait_file(&root, account, app, lang, &catalog);
+        ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Checked(local))));
+        drop(permit);
+        ctx.request_repaint();
+    });
+    Vec::new()
+}
+
+/// Only this game's Hero slot, never another game, a capsule, or account art.
+fn hero_file(root: &Path, app: model::AppId, lang: &str) -> Option<String> {
+    let kind = CachedArtwork::Hero;
+    let catalog = model::art::catalog_paths_by_locale(app, kind.slot(), lang);
+    cached_game_file(root, app, kind, lang, &catalog)
+}
+
+/// Prefer verified app-local Hero art. Do not start a CDN request while the
+/// local probe runs; a missing/failed local asset can then fall back to CDN.
+pub(in super::super) fn hero_urls(
+    ui: &Ui, art: Option<(&Path, &Handle)>, app: model::AppId,
+) -> Vec<String> {
+    if app == 0 { return Vec::new(); }
+    let remote = model::art::hero(app);
+    let Some((root, runtime)) = art.filter(|(root, _)| root.is_absolute()) else {
+        return vec![remote];
+    };
+    let lang = steam_artwork_language();
+    #[derive(Clone)]
+    enum Lookup { Pending, Checked(Option<String>) }
+    type Entry = (Instant, Lookup);
+    let key = Id::new(("steam-home-hero-art", root, app, lang, &remote));
+    match ui.data(|d| d.get_temp::<Entry>(key)).filter(|(at, _)| at.elapsed() < Duration::from_secs(180)) {
+        Some((_, Lookup::Pending)) => return Vec::new(),
+        Some((_, Lookup::Checked(Some(local)))) => return vec![local, remote],
+        Some((_, Lookup::Checked(None))) => return vec![remote],
+        None => {}
+    }
+    let throttle = ui.data_mut(|d| {
+        d.get_temp_mut_or_insert_with(Id::new("steam-home-hero-art-workers"), || {
+            Arc::new(Semaphore::new(2))
+        }).clone()
+    });
+    let Ok(permit) = throttle.try_acquire_owned() else { return Vec::new(); };
+    ui.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Pending)));
+    let root = root.to_owned();
+    let ctx = ui.ctx().clone();
+    runtime.spawn_blocking(move || {
+        let local = hero_file(&root, app, lang);
         ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Checked(local))));
         drop(permit);
         ctx.request_repaint();
@@ -462,6 +535,27 @@ mod tests {
         assert!(game_cache_file(temp.path(), 0, false, "english").is_none());
     }
     #[test]
+    fn local_hero_is_app_and_slot_scoped_with_locale_and_flat_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cache = root.join("appcache/librarycache");
+        let hash = "a".repeat(40);
+        let nested = cache.join("42").join(&hash);
+        std::fs::create_dir_all(&nested).unwrap();
+        let wide = image::RgbImage::new(384, 124);
+        wide.save(cache.join("42_library_hero.png")).unwrap();
+        wide.save(cache.join("43_header.png")).unwrap();
+        wide.save(nested.join("library_hero_schinese.png")).unwrap();
+        image::RgbImage::new(124, 384).save(cache.join("43_library_hero.png")).unwrap();
+
+        assert!(hero_file(root, 42, "schinese").unwrap().ends_with("/library_hero_schinese.png"));
+        assert!(hero_file(root, 42, "german").unwrap().ends_with("/42_library_hero.png"));
+        assert!(hero_file(root, 43, "schinese").is_none());
+        assert!(hero_file(root, 44, "schinese").is_none());
+        assert!(hero_file(root, 0, "english").is_none());
+    }
+
+    #[test]
     fn local_portrait_requires_portrait_art_for_the_same_app() {
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path().join("appcache/librarycache");
@@ -550,14 +644,14 @@ mod tests {
             Vec::new(),
         ];
         let english_only = [Vec::new(), exact[1].clone(), Vec::new()];
-        assert!(cached_game_file(root, 41, false, "schinese", &exact).unwrap()
+        assert!(cached_game_file(root, 41, CachedArtwork::Header, "schinese", &exact).unwrap()
             .ends_with("/exact-art/header_schinese_2x.png"));
-        assert!(cached_game_file(root, 41, false, "schinese", &english_only).unwrap()
+        assert!(cached_game_file(root, 41, CachedArtwork::Header, "schinese", &english_only).unwrap()
             .ends_with(&format!("/{hash}/library_header_schinese_2x.png")));
-        assert!(cached_game_file(root, 41, false, "english", &english_only).unwrap()
+        assert!(cached_game_file(root, 41, CachedArtwork::Header, "english", &english_only).unwrap()
             .ends_with("/41/header_english.png"));
-        assert!(cached_game_file(root, 41, true, "schinese", &exact).is_none());
-        assert!(cached_game_file(root, 40, false, "schinese", &exact).is_none());
+        assert!(cached_game_file(root, 41, CachedArtwork::Portrait, "schinese", &exact).is_none());
+        assert!(cached_game_file(root, 40, CachedArtwork::Header, "schinese", &exact).is_none());
     }
 
     #[test]
