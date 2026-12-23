@@ -27,7 +27,7 @@ class SearchWiringPreflight(unittest.TestCase):
         shared = {p.relative_to(ROOT).as_posix() for p in (SCREENS, STORE, ROUTE)}
         self.assertEqual(set(re.findall(r"^--- a/(.+)$", self.patch, re.M)), shared)
         self.assertEqual(set(re.findall(r"^\+\+\+ b/(.+)$", self.patch, re.M)), shared)
-        self.assertEqual(len(re.findall(r"^@@ ", self.patch, re.M)), 8)
+        self.assertEqual(len(re.findall(r"^@@ ", self.patch, re.M)), 9)
         subprocess.run(["git", "--no-optional-locks", "apply", "--check",
                         "--whitespace=error", str(PATCH)], cwd=ROOT, check=True)
         self.assertNotIn("mod library_search_entry;", self.screens)
@@ -56,7 +56,7 @@ class SearchWiringPreflight(unittest.TestCase):
         self.assertIn("rank_filtered_entries(raw, &mut rows", hits)
         self.assertIn("hidden.contains(&e.app_id)", hits)
         self.assertIn("lib.managed_hidden(self.owner.account, cx.state.steam_id)", self.entry)
-        self.assertIn("global_library_hits(bp, ui, f, &query)", self.entry)
+        self.assertIn("global_library_hits_verified(bp, ui, f, &query, proof)", self.entry)
 
     def test_native_store_projection_and_statuses(self):
         for status in ("Loading", "Error", "Empty", "Partial", "Ready", "Unavailable"):
@@ -96,14 +96,14 @@ class SearchWiringPreflight(unittest.TestCase):
 
     def test_regression_fixtures_present_not_executed_by_this_script(self):
         names = re.findall(r"#\[test\]\s*fn (\w+)\(", self.projection)
-        self.assertEqual(len(set(names)), 19)
+        self.assertEqual(len(set(names)), 21)
         self.assertIn("fn search_route_stack_restores_query_scroll_and_result_focus()", self.patch)
 
     def test_partial_library_uses_real_catalog_completion_and_visibility_gate(self):
         self.assertIn("catalog_complete = f.app.state.apps.is_some()", self.entry)
         self.assertIn("visibility_ready", self.entry)
         section = self.projection.split("fn library_projection", 1)[1].split("fn store_source", 1)[0]
-        self.assertLess(section.index("if !visibility_ready"), section.index("let rows = read_rows()"))
+        self.assertLess(section.index("if !visibility_ready"), section.index("let Some(rows) = read_rows()"))
         self.assertIn("Projection::Partial(rows, if online", section)
         self.assertIn("Projection::Unavailable", section)
         self.assertIn("Projection::Ready(local) | Projection::Partial(local, _)", self.entry)
@@ -164,6 +164,29 @@ class SearchWiringPreflight(unittest.TestCase):
         self.assertIn("bp.focus.take_press()", fallback)
         self.assertIn('Id::unique(("bp-search-source", scope))', fallback)
         self.assertIn("bp.focus.redirect_direction(fallback)", fallback)
+
+    def test_native_visibility_is_one_exact_provider_proof_and_cache_is_separate(self):
+        self.assertIn("self.owner.account != cx.state.steam_id", self.entry)
+        self.assertIn("lib.managed_hidden(self.owner.account, cx.state.steam_id)?.clone()", self.entry)
+        self.assertIn("LibraryVisibility::new(cx.state.steam_id, lib.collections_rev(), hidden)", self.entry)
+        self.assertIn("visibility.and_then(|proof| global_library_hits_verified", self.entry)
+        self.assertIn("struct LibraryVisibility", self.projection)
+        self.assertIn("std::sync::Arc<std::collections::BTreeSet<AppId>>", self.projection)
+        self.assertIn("visibility.owner != f.app.state.steam_id", self.patch)
+        self.assertIn("(raw.to_owned(), v.clone())", self.patch)
+        self.assertIn("old == signature && old_proof == proof", self.patch)
+        self.assertIn("proof.hidden.clone()", self.patch)
+        self.assertIn('"bp-native-global-library-hits"', self.patch)
+        self.assertIn("global_library_hits_impl(bp, ui, f, raw, None).unwrap_or_default()", self.patch)
+
+    def test_missing_verified_library_read_is_unavailable_not_empty(self):
+        section = self.projection.split("fn library_projection", 1)[1].split("fn store_source", 1)[0]
+        self.assertIn("read_rows: impl FnOnce() -> Option<T>", section)
+        self.assertIn("let Some(rows) = read_rows() else {", section)
+        miss = section.split("let Some(rows) = read_rows() else {", 1)[1].split("};", 1)[0]
+        self.assertIn("Projection::Unavailable", miss)
+        self.assertIn("-> Option<GlobalSearchHits>", self.patch)
+        self.assertIn("return Some(hits)", self.patch)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

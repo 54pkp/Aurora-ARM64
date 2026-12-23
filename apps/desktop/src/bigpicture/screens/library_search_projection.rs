@@ -3,6 +3,24 @@
 
 pub(super) type AppId = u32;
 
+/// Exact same-provider proof for the native Library cache. A revision alone
+/// can repeat when an extension is replaced. An Arc keeps cache comparisons
+/// and row matching on the very same hidden snapshot without changing it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LibraryVisibility {
+    pub(crate) owner: u64,
+    pub(crate) revision: u64,
+    pub(crate) hidden: std::sync::Arc<std::collections::BTreeSet<AppId>>,
+}
+
+impl LibraryVisibility {
+    pub(crate) fn new(
+        owner: u64, revision: u64, hidden: std::collections::BTreeSet<AppId>,
+    ) -> Self {
+        Self { owner, revision, hidden: std::sync::Arc::new(hidden) }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub(super) enum Scope {
     #[default]
@@ -242,12 +260,15 @@ impl<T> Projection<T> {
 /// An absent owned catalog does not erase existing installed matches.
 pub(super) fn library_projection<T>(
     visibility_ready: bool, catalog_complete: bool, online: bool,
-    read_rows: impl FnOnce() -> T, is_empty: impl FnOnce(&T) -> bool,
+    read_rows: impl FnOnce() -> Option<T>, is_empty: impl FnOnce(&T) -> bool,
 ) -> Projection<T> {
     if !visibility_ready {
         return Projection::Unavailable;
     }
-    let rows = read_rows();
+    let Some(rows) = read_rows() else {
+        // A failed or retired visibility read is not a zero-hit result.
+        return Projection::Unavailable;
+    };
     if is_empty(&rows) {
         if catalog_complete {
             Projection::Empty
@@ -467,7 +488,7 @@ mod tests {
     #[test]
     fn missing_or_wrong_owner_library_does_not_invoke_read() {
         let projected = library_projection(false, true, true,
-            || -> Vec<u32> { panic!("unverified visibility must not read rows") },
+            || -> Option<Vec<u32>> { panic!("unverified visibility must not read rows") },
             |rows| rows.is_empty());
         assert_eq!(projected, Projection::Unavailable);
     }
@@ -476,13 +497,13 @@ mod tests {
     fn partial_catalog_preserves_verified_local_hits_without_claiming_empty() {
         for online in [false, true] {
             let pending = if online { PartialStatus::Loading } else { PartialStatus::Offline };
-            assert_eq!(library_projection(true, false, online, || vec![7u32, 3], |r| r.is_empty()),
+            assert_eq!(library_projection(true, false, online, || Some(vec![7u32, 3]), |r| r.is_empty()),
                 Projection::Partial(vec![7, 3], pending));
-            let empty = library_projection(true, false, online, Vec::<u32>::new, |r| r.is_empty());
+            let empty = library_projection(true, false, online, || Some(Vec::<u32>::new()), |r| r.is_empty());
             assert_eq!(empty, if online { Projection::Loading } else { Projection::Unavailable });
-            assert_eq!(library_projection(true, true, online, Vec::<u32>::new, |r| r.is_empty()),
+            assert_eq!(library_projection(true, true, online, || Some(Vec::<u32>::new()), |r| r.is_empty()),
                 Projection::Empty);
-            assert_eq!(library_projection(true, true, online, || vec![7u32, 3], |r| r.is_empty()),
+            assert_eq!(library_projection(true, true, online, || Some(vec![7u32, 3]), |r| r.is_empty()),
                 Projection::Ready(vec![7, 3]));
         }
     }
@@ -633,5 +654,33 @@ mod tests {
         assert_eq!(view.focus_anchor(), None);
         view.remember_focus(first);
         assert_eq!(view.focus_anchor(), None);
+    }
+
+    #[test]
+    fn library_visibility_proof_compares_exact_snapshot_not_just_revision() {
+        use std::collections::BTreeSet;
+        let first = LibraryVisibility::new(7, 0, BTreeSet::from([2, 42]));
+        let equivalent = LibraryVisibility::new(7, 0, BTreeSet::from([42, 2]));
+        let changed_hidden = LibraryVisibility::new(7, 0, BTreeSet::from([2, 9]));
+        let changed_owner = LibraryVisibility::new(8, 0, BTreeSet::from([2, 42]));
+        let changed_revision = LibraryVisibility::new(7, 1, BTreeSet::from([2, 42]));
+        assert_eq!(first, equivalent);
+        assert_ne!(first, changed_hidden);
+        assert_ne!(first, changed_owner);
+        assert_ne!(first, changed_revision);
+        assert!(first.hidden.contains(&42));
+        assert!(!changed_hidden.hidden.contains(&42));
+    }
+
+    #[test]
+    fn missing_actual_read_never_becomes_a_confirmed_empty_catalog() {
+        for online in [false, true] {
+            for complete in [false, true] {
+                assert_eq!(library_projection::<Vec<u32>>(true, complete, online,
+                    || None, |rows| rows.is_empty()), Projection::Unavailable);
+            }
+        }
+        assert_eq!(library_projection(true, true, true, || Some(Vec::<u32>::new()),
+            |rows| rows.is_empty()), Projection::Empty);
     }
 }

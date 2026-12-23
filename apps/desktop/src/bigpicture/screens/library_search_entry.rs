@@ -3,11 +3,12 @@
 
 #[path = "library_search_projection.rs"]
 mod projection;
+pub(super) use projection::LibraryVisibility;
 use projection::{AppId, FocusAnchor, Owner, PartialStatus, Projection, Scope, Source, Visit,
     library_projection, store_projection, store_source};
 
 use super::{
-    BigPicture, Frame, Page, capsule, global_library_hits, heading,
+    BigPicture, Frame, Page, capsule, global_library_hits_verified, heading,
     search_input_id, shelf_hit, shelf_with_input, store_tile, with_library, with_store,
 };
 use crate::bigpicture::focus::Place;
@@ -151,14 +152,26 @@ impl Entry {
         } else {
             if self.visit.scope.shows(Source::Library) {
                 heading(ui, f, &mut y, t!("Library"));
-                let same_owner = with_library(f.app, f.actions, |lib, cx| {
-                    self.owner.demo || lib.managed_hidden(self.owner.account, cx.state.steam_id).is_some()
-                }) == Some(true);
-                let visibility_ready = same_owner && (self.owner.demo || self.owner.account != 0);
+                // Read owner, revision and exact hidden set together. Do
+                // not authorize against one provider image then consult a
+                // different cached/borrowed image during result matching.
+                let visibility = with_library(f.app, f.actions, |lib, cx| {
+                    if self.owner.account != cx.state.steam_id {
+                        return None;
+                    }
+                    let hidden = if self.owner.demo {
+                        lib.hidden_set()
+                    } else {
+                        lib.managed_hidden(self.owner.account, cx.state.steam_id)?.clone()
+                    };
+                    Some(LibraryVisibility::new(cx.state.steam_id, lib.collections_rev(), hidden))
+                }).flatten();
+                let visibility_ready = visibility.is_some();
                 let catalog_complete = f.app.state.apps.is_some();
                 let rows: Projection<LibraryHits> = library_projection(
                     visibility_ready, catalog_complete, self.owner.online,
-                    || global_library_hits(bp, ui, f, &query), |hits| hits.is_empty());
+                    || visibility.and_then(|proof| global_library_hits_verified(bp, ui, f, &query, proof)),
+                    |hits| hits.is_empty());
                 let partial = rows.partial_status();
                 match rows {
                     Projection::Ready(local) | Projection::Partial(local, _) => {
