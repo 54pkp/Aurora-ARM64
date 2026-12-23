@@ -30,6 +30,11 @@ ROUTES = {
     "content": {**CHUNKS, "/update/v2": NEW, "/control": b"content-alive"},
     "cloud": {"/cloud/save": CLOUD_SAVE, "/status": b"cloud-alive"},
 }
+FAULT_TARGETS = {
+    "L08.11": {"service": "content", "route": "/chunks/b", "mode": "cut"},
+    "L11.08": {"service": "content", "route": "/update/v2", "mode": "cut"},
+    "G01c.06": {"service": "cloud", "route": "/cloud/save", "mode": "disconnect"},
+}
 ROWS = {
     "L08.11": {
         "fixture": "verified chunk prefix; cut body; resume from last committed chunk",
@@ -69,6 +74,10 @@ def ensure(condition, reason):
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+CONTROL_DIGESTS = {"content": sha(ROUTES["content"]["/control"]),
+                   "cloud": sha(ROUTES["cloud"]["/status"])}
 
 
 class _LocalHTTP(http.client.HTTPConnection):
@@ -232,8 +241,19 @@ def expect_loss(service, route, partial_size):
         service.fetch(route)
     except TransportLost as error:
         ensure(error.partial_size == partial_size, "wrong cut boundary")
+        return error.partial_size
     else:
         raise FixtureError("expected interruption was not observed")
+
+
+def observe_phase(run, content, cloud, phase, **evidence):
+    # Both private route probes run in every phase, including inside the
+    # targeted cut context. This is not a host/SSH health assertion.
+    controls = {"content": sha(content.fetch("/control")),
+                "cloud": sha(cloud.fetch("/status"))}
+    ensure(controls == CONTROL_DIGESTS, "independent fixture control failed")
+    state = json.dumps(read_state(run), sort_keys=True, separators=(",", ":")).encode("ascii")
+    return {"phase": phase, "state_sha256": sha(state), "controls": controls, **evidence}
 
 
 def resume_download(run, content, cloud):
@@ -242,10 +262,12 @@ def resume_download(run, content, cloud):
     first = content.fetch(a)
     write_state(run, chunks=[sha(first)])
     before = read_state(run)
+    phases = [observe_phase(run, content, cloud, "baseline")]
     with content.fault(b, "cut"):
-        expect_loss(content, b, len(CHUNKS[b]) // 2)
-        ensure(cloud.fetch("/status") == b"cloud-alive", "cloud control was disrupted")
+        received = expect_loss(content, b, len(CHUNKS[b]) // 2)
         ensure(read_state(run) == before, "partial chunk changed verified state")
+        phases.append(observe_phase(run, content, cloud, "interrupted",
+                                   received_partial_bytes=received, expected_complete_bytes=len(CHUNKS[b])))
     second = content.fetch(b)
     write_state(run, chunks=[sha(first), sha(second)])
     third = content.fetch(c)
@@ -254,19 +276,25 @@ def resume_download(run, content, cloud):
            and content.count(b, "full") == 1 and content.count(c, "full") == 1,
            "wrong resumed requests")
     ensure(read_state(run)["chunks"] == [sha(CHUNKS[r]) for r in routes], "bad verified chunks")
+    phases.append(observe_phase(run, content, cloud, "recovered",
+                               recovered_complete_sha256=sha(second)))
     return {"committed_before_fault": 1, "resumed_chunks": 2,
             "verified_prefix_requested_once": True,
-            "whole_sha256": sha(first + second + third)}
+            "whole_sha256": sha(first + second + third),
+            "fault_trace": {"target": FAULT_TARGETS["L08.11"].copy(), "phases": phases}}
 
 
-def update_workshop(run, content):
+def update_workshop(run, content, cloud):
     before = read_state(run)
     ensure(before["installed"] == {"item": ITEM, "revision": 1, "sha256": sha(OLD)}
            and sha(bytes.fromhex(before["installed_bytes"])) == sha(OLD),
            "no verified old revision")
+    phases = [observe_phase(run, content, cloud, "baseline")]
     with content.fault("/update/v2", "cut"):
-        expect_loss(content, "/update/v2", len(NEW) // 2)
+        received = expect_loss(content, "/update/v2", len(NEW) // 2)
         ensure(read_state(run) == before, "failed update altered prior version")
+        phases.append(observe_phase(run, content, cloud, "interrupted",
+                                   received_partial_bytes=received, expected_complete_bytes=len(NEW)))
     candidate = content.fetch("/update/v2")
     ensure(sha(candidate) == sha(NEW) and sha(candidate) != sha(OLD), "not a genuine fixture replacement")
     write_state(run, installed={"item": ITEM, "revision": 2, "sha256": sha(candidate)},
@@ -277,9 +305,12 @@ def update_workshop(run, content):
            "fixture publication or local-save isolation failed")
     ensure(content.count("/update/v2", "cut") == 1 and content.count("/update/v2", "full") == 1,
            "update replay")
+    phases.append(observe_phase(run, content, cloud, "recovered",
+                               recovered_complete_sha256=sha(candidate)))
     return {"before_revision": 1, "after_revision": 2,
             "old_sha256": sha(OLD), "new_sha256": sha(candidate),
-            "old_retained_on_failure": True}
+            "old_retained_on_failure": True,
+            "fault_trace": {"target": FAULT_TARGETS["L11.08"].copy(), "phases": phases}}
 
 
 def cloud_reconnect(run, content, cloud):
@@ -288,10 +319,12 @@ def cloud_reconnect(run, content, cloud):
     pending = {"owner": OWNER, "app": ITEM, "generation": 1, "local_sha256": sha(LOCAL_SAVE)}
     write_state(run, pending=pending)
     before = read_state(run)
+    phases = [observe_phase(run, content, cloud, "baseline")]
     with cloud.fault("/cloud/save", "disconnect"):
-        expect_loss(cloud, "/cloud/save", 0)
-        ensure(content.fetch("/control") == b"content-alive", "cloud fault affected content")
+        received = expect_loss(cloud, "/cloud/save", 0)
         ensure(read_state(run) == before, "cloud failure changed local or pending state")
+        phases.append(observe_phase(run, content, cloud, "interrupted",
+                                   received_partial_bytes=received, expected_complete_bytes=len(CLOUD_SAVE)))
     # A fixture-only explicit review of this exact witness. No real upload,
     # real saves, automatic conflict choice, or production reconnect claim.
     ensure(read_state(run)["pending"] == pending and
@@ -305,9 +338,12 @@ def cloud_reconnect(run, content, cloud):
            "fixture observation changed local save")
     ensure(cloud.count("/cloud/save", "disconnect") == 1
            and cloud.count("/cloud/save", "full") == 1, "cloud retry replay")
+    phases.append(observe_phase(run, content, cloud, "recovered",
+                               recovered_complete_sha256=sha(remote)))
     return {"content_service_alive_during_cloud_fault": True,
             "local_save_sha256": sha(LOCAL_SAVE), "remote_save_sha256": sha(remote),
-            "local_save_unchanged": True}
+            "local_save_unchanged": True,
+            "fault_trace": {"target": FAULT_TARGETS["G01c.06"].copy(), "phases": phases}}
 
 
 def plan():
@@ -331,11 +367,14 @@ def rehearse():
         with LocalService("content") as content, LocalService("cloud") as cloud:
             ensure(content.server.server_address != cloud.server.server_address, "services not independent")
             report["rows"]["L08.11"]["fixture_evidence"] = resume_download(run, content, cloud)
-            report["rows"]["L11.08"]["fixture_evidence"] = update_workshop(run, content)
+            report["rows"]["L11.08"]["fixture_evidence"] = update_workshop(run, content, cloud)
             report["rows"]["G01c.06"]["fixture_evidence"] = cloud_reconnect(run, content, cloud)
         ensure(content.server is None and cloud.server is None, "listeners not closed")
-        ensure(run.restore() == baseline, "baseline restore mismatch")
+        restored = run.restore()
+        ensure(restored == baseline, "baseline restore mismatch")
     ensure(not root.exists(), "fixture root not cleaned")
+    report["fixture_run_id"] = secrets.token_hex(16)  # Noncredential observation ID.
+    report["restore_receipt"] = {"baseline": baseline, "restored": restored}
     report["fixture_result"] = "passed"
     report["fixture_cleanup"] = "baseline_verified_and_root_removed"
     return report

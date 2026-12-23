@@ -35,6 +35,44 @@ Output: stdout JSON, exit 0 for a plan or verified fixture rehearsal, exit
 2 for a blocked/failed rehearsal. Device QA and every product row remain
 not_run even when fixture_result=passed. Do not update SSoT from this output.
 
+## Single preflight entry for subsequent QA
+
+From the same fixtures directory:
+
+    python -B s4_3_isolation_preflight.py plan
+    python -B s4_3_isolation_preflight.py rehearse
+    python -B -m unittest -v test_s4_3_isolation_preflight
+
+The explicit rehearse action executes just the owned loopback fixture.
+Each row records the fixed service/route/mode, baseline/interrupted/recovered
+state digests, both independent control GET byte digests in all three
+phases, observed cut length and verified recovered content digest. The
+report contains original/restored fixture file digests and sizes after
+cleanup; no real save bytes, paths, connection tokens, or host credentials.
+The download prefix, old Workshop revision and Cloud pending identity
+are checked by the scenario before the corresponding receipt is emitted.
+
+For the two-stage route, use a trusted dedicated Linux ARM64 staging host
+and the exact same reviewed prebuilt artifact SHA-256 pins as below:
+
+    python3 -B s4_3_isolation_preflight.py run --client /qa-staged/client-test --client-sha256 CLIENT_SHA256 --depot /qa-staged/depot-test --depot-sha256 DEPOT_SHA256
+
+The run action first calls the existing pinned native bwrap/FD runner with
+the unchanged arguments and requires all seven exact tests and separate
+namespace receipts before opening any synthetic listener. Then it performs
+the three loopback scenarios with no product binary or network settings
+involved. The stages are separate observations; even a combined successful
+receipt is not an integrated Aurora download, live Cloud reconnect, or
+independent host-management rollback proof. There is no fallback to an
+unisolated native invocation. A stage failure returns exit 2, identifies
+the blocked stage, provides a fixed gate reason when safe, and never
+promotes a product status. A completed stage
+can remain in the report when the later stage blocks. Rehearse alone
+does not accept artifact options and labels native as not_run; a successful
+combined result is both_fixture_stages_passed. All product rows and device
+QA remain not_run; do not promote SSoT. No network interface, SSH, Wi-Fi,
+firewall, proxy, DNS, existing fixture paths, or real saves are modified.
+
 ## Mapping to the real QA task
 
 | ID | What the executable fixture checks | Required before production QA |
