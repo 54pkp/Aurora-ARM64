@@ -96,6 +96,7 @@ impl RecentDate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Badge {
+    ControllerFull,
     SteamOsCompatible,
 }
 
@@ -103,9 +104,14 @@ enum Badge {
 // SteamDeckCompatInfo (module 41558, z/GT) renders controller support and
 // the SteamOS category (T -> ZjT). DOM node 64 is 21x21, #199fff; this
 // exactly identifies SteamOSCompatCompatible, not Deck Verified/Installed.
-// The first white controller SVG has no capture identity; leave it absent.
+// The left white SVG matches public generic FullController, not a controller
+// model or live input state; static candidates and the isolated captured glyph
+// were compared at the same DPR/coverage (full .8225, next best .6223).
 const STEAMOS_COMPAT_COLOR: Color32 = Color32::from_rgb(25, 159, 255);
 const CAPTURED_RIGHT_BADGE: Badge = Badge::SteamOsCompatible;
+const CAPTURED_LEFT_BADGE: Badge = Badge::ControllerFull;
+const CONTROLLER_FULL_COLOR: Color32 = Color32::from_rgb(220, 222, 223);
+const CAPTURED_BADGES: [Option<Badge>; 2] = [Some(CAPTURED_LEFT_BADGE), Some(CAPTURED_RIGHT_BADGE)];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,7 +135,7 @@ impl LibraryCapture {
     /// Only installed/recent's exact captured grid uses this observed public
     /// compatibility state, never a current account/library lookup.
     pub(crate) fn captured() -> Self {
-        Self { focused_badges: [None, Some(CAPTURED_RIGHT_BADGE)], ..Self::default() }
+        Self { focused_badges: CAPTURED_BADGES, ..Self::default() }
     }
 
     /// This parser is used exclusively after fixture manifest SHA256 verification.
@@ -143,23 +149,21 @@ impl LibraryCapture {
             || state.counts.iter().flatten().any(|&n| n > 1_000_000)
             || state.counts[2].is_some_and(|n| n < GRID.len() as u32)
             || state.recent_dates.iter().flatten().any(|d| !d.valid())
-            // This is SteamOS compatibility + a controller-support SVG,
-            // not an installation-status/Deck badge pair. The controller
-            // subtype cannot yet be verified by the captured metadata.
-            || state.focused_badges[0].is_some()
+            // This is FullController + SteamOS compatibility, not a
+            // device model or an installation-status/Deck badge pair.
+            || state.focused_badges[0].is_some_and(|badge| badge != CAPTURED_LEFT_BADGE)
             || state.focused_badges[1].is_some_and(|badge| badge != CAPTURED_RIGHT_BADGE)
         {
             return Err("unverified or mismatched sanitized Library capture state".into());
         }
         Ok(Self { counts: state.counts, recent_dates: state.recent_dates,
-            focused_badges: [None, Some(CAPTURED_RIGHT_BADGE)] })
+            focused_badges: CAPTURED_BADGES })
     }
 
     pub(crate) fn missing_sources(self) -> impl Iterator<Item = &'static str> {
         [
             (self.counts.contains(&None), "library.grid.default: category counts not fully staged"),
             (self.recent_dates.contains(&None), "library.grid.default: Recent date labels not fully staged"),
-            (self.focused_badges[0].is_none(), "library.grid.default AppID 553420: controller-support SVG subtype not verified"),
         ].into_iter().filter_map(|(missing, msg)| missing.then_some(msg))
     }
 }
@@ -206,6 +210,10 @@ fn focused_badge_shell(card: Rect, s: f32) -> Rect {
     Rect::from_min_size(card.right_bottom() - vec2(58. * s, 30.5 * s), vec2(53.5 * s, 26.5 * s))
 }
 
+fn left_badge_rect(shell: Rect, s: f32) -> Rect {
+    Rect::from_min_size(shell.min + vec2(4.5 * s, 2. * s), vec2(24. * s, 22. * s))
+}
+
 fn right_badge_rect(shell: Rect, s: f32) -> Rect {
     Rect::from_min_size(shell.min + vec2(30.5 * s, 2.5 * s), vec2(21. * s, 21. * s))
 }
@@ -223,6 +231,18 @@ fn compatible_mesh(rect: Rect) -> Mesh {
         [10. + 9. * a.cos(), 10. + 9. * a.sin()]
     }).collect();
     let contours: [&[[f32; 2]]; 2] = [&circle, &CHECK];
+    even_odd_mesh(rect, 20., &contours, STEAMOS_COMPAT_COLOR)
+}
+
+fn controller_mesh(rect: Rect) -> Mesh {
+    // The captured SVG is 24x22 CSS and the real viewBox is square.
+    // Default SVG preserveAspectRatio xMidYMid meet keeps the source ratio.
+    let side = rect.width().min(rect.height());
+    let square = Rect::from_center_size(rect.center(), vec2(side, side));
+    even_odd_mesh(square, 36., crate::controller_full::CONTOURS, CONTROLLER_FULL_COLOR)
+}
+
+fn even_odd_mesh(rect: Rect, viewbox: f32, contours: &[&[[f32; 2]]], color: Color32) -> Mesh {
     let mut levels: Vec<f32> = contours.iter().flat_map(|p| p.iter().map(|v| v[1])).collect();
     levels.sort_by(f32::total_cmp);
     levels.dedup_by(|a, b| (*a - *b).abs() < 0.0001);
@@ -248,8 +268,8 @@ fn compatible_mesh(rect: Rect) -> Mesh {
             let base = mesh.vertices.len() as u32;
             for (x, y) in [(x_at(pair[0], lo), lo), (x_at(pair[1], lo), lo),
                 (x_at(pair[1], hi), hi), (x_at(pair[0], hi), hi)] {
-                mesh.colored_vertex(rect.min + vec2(x * rect.width() / 20., y * rect.height() / 20.),
-                    STEAMOS_COMPAT_COLOR);
+                mesh.colored_vertex(rect.min + vec2(x * rect.width() / viewbox, y * rect.height() / viewbox),
+                    color);
             }
             mesh.add_triangle(base, base + 1, base + 2);
             mesh.add_triangle(base, base + 2, base + 3);
@@ -261,6 +281,9 @@ fn compatible_mesh(rect: Rect) -> Mesh {
 pub(crate) fn paint_focused_badges(p: &Painter, card: Rect, s: f32, state: LibraryCapture) {
     let shell = focused_badge_shell(card, s);
     p.rect_filled(shell, (shell.height() / 2.).round() as u8, Color32::from_black_alpha(179));
+    if state.focused_badges[0] == Some(CAPTURED_LEFT_BADGE) {
+        p.add(controller_mesh(left_badge_rect(shell, s)));
+    }
     if state.focused_badges[1] == Some(CAPTURED_RIGHT_BADGE) {
         p.add(compatible_mesh(right_badge_rect(shell, s)));
     }
@@ -280,10 +303,10 @@ mod tests {
     fn unknown_fields_are_not_inferred_from_visible_rows() {
         let state=read(&sample()).unwrap();
         assert_eq!(state,LibraryCapture::captured());
-        assert_eq!(state.missing_sources().count(),3);
+        assert_eq!(state.missing_sources().count(),2);
         assert!(state.counts.iter().all(Option::is_none));
         assert!(state.recent_dates.iter().all(Option::is_none));
-        assert_eq!(state.focused_badges, [None, Some(Badge::SteamOsCompatible)]);
+        assert_eq!(state.focused_badges, CAPTURED_BADGES);
     }
     #[test]
     fn verified_state_is_exact_grid_focus_and_sanitized() {
@@ -295,11 +318,15 @@ mod tests {
         assert!(read(&v).is_err());
         v["focused_badges"]=serde_json::json!(["steam_os_compatible",null]);
         assert!(read(&v).is_err());
-        v["focused_badges"]=serde_json::json!([null,"steam_os_compatible"]);
+        v["focused_badges"]=serde_json::json!(["controller_full","steam_os_compatible"]);
         let s=read(&v).unwrap();
         assert_eq!(s.counts[2],Some(42));
         assert_eq!(s.recent_dates[0].unwrap().label(Lang::SimplifiedChinese),"2\u{6708}29\u{65e5}");
-        assert_eq!(s.focused_badges[1],Some(Badge::SteamOsCompatible));
+        assert_eq!(s.focused_badges, CAPTURED_BADGES);
+        v["focused_badges"]=serde_json::json!(["controller_full","controller_full"]);
+        assert!(read(&v).is_err());
+        v["focused_badges"]=serde_json::json!([null,null]);
+        assert_eq!(read(&v).unwrap().focused_badges, CAPTURED_BADGES);
         v["recent_dates"][0]["day"]=30.into();
         assert!(read(&v).is_err());
         v["recent_dates"][0]["day"]=29.into();
@@ -323,8 +350,28 @@ mod tests {
         let card = Rect::from_min_size(pos2(41.5, 141.5), vec2(181., 271.5));
         let shell = focused_badge_shell(card, 1.);
         assert_eq!(shell, Rect::from_min_size(pos2(164.5,382.5),vec2(53.5,26.5)));
+        assert_eq!(left_badge_rect(shell,1.), Rect::from_min_size(pos2(169.,384.5),vec2(24.,22.)));
         assert_eq!(right_badge_rect(shell,1.),Rect::from_min_size(pos2(195.,385.),vec2(21.,21.)));
     }
+    #[test]
+    fn full_controller_mesh_preserves_square_viewbox_and_holes() {
+        let mesh = controller_mesh(Rect::from_min_size(pos2(0., 0.), vec2(36., 36.)));
+        assert!(mesh.is_valid() && !mesh.indices.is_empty());
+        assert!(mesh.vertices.iter().all(|v| v.color == CONTROLLER_FULL_COLOR));
+        let covered = |x: f32, y: f32| mesh.indices.chunks_exact(3).any(|idx| {
+            let [a,b,c] = [idx[0],idx[1],idx[2]].map(|i| mesh.vertices[i as usize].pos);
+            let cross = |a: egui::Pos2, b: egui::Pos2| (b.x-a.x)*(y-a.y)-(b.y-a.y)*(x-a.x);
+            let area = (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);
+            let signs = [cross(a,b),cross(b,c),cross(c,a)];
+            area.abs() > 0.00001 && (signs.iter().all(|&v| v >= -0.00001) || signs.iter().all(|&v| v <= 0.00001))
+        });
+        assert!(covered(18., 12.));
+        assert!(!covered(8.4, 12.4)); // analog hole is actual SVG transparency
+        assert!(!covered(0., 0.));
+        let wide = controller_mesh(Rect::from_min_size(pos2(0., 0.), vec2(24.,22.)));
+        assert!(wide.vertices.iter().all(|v| v.pos.x >= 0.99 && v.pos.x <= 23.01));
+    }
+
     #[test]
     fn compatible_blue_icon_has_real_transparent_check() {
         let mesh = compatible_mesh(Rect::from_min_size(pos2(0., 0.), vec2(20., 20.)));

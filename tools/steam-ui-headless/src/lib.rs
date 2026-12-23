@@ -3,6 +3,7 @@
 mod atlas;
 mod capture_footer;
 mod capture_viewport;
+mod controller_full;
 mod fixture;
 mod library_capture;
 #[allow(dead_code)]

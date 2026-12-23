@@ -102,22 +102,27 @@ The exact bound Installed/Recent Library grid reserves the captured category
 count positions, selected tab, F6/F7 flanks, Recent section heading, date
 strips and focused badge shell. The observed right badge is SteamOS Compatible
 (21x21, #199fff), not an Installed or Deck Verified badge. The source-backed
-blue vector keeps its check transparent; the white controller SVG subtype is
-not verified and stays absent. Actual category totals and play dates remain
+blue vector keeps its check transparent. The left white glyph matches the
+public generic FullController SVG, not a specific active device. Both use
+the source contour negative spaces. Actual category totals and play dates remain
 absent if not staged; the 12 visible cards are never treated
 as an installed total. The existing staging inventory installed_total is not a capture count. An optional sanitized, SHA256-verified manifest entry
 `library_grid_state` of kind `library_grid_state` may provide schema_version 1,
 sanitized=true, locale zh-CN, tab installed, sort recent, the exact grid_appids,
 focused_appid 553420, seven optional counts, twelve optional typed recent_dates
 (today/yesterday/calendar). The optional focused_badges array must be
-[null, "steam_os_compatible"] or omit the right value (the observed blue badge
-is retained); other types/order are rejected until controller evidence is staged.
+["controller_full", "steam_os_compatible"] or omit either value (the
+observed badges are retained); other types/order are rejected.
 Mismatched
 or unknown state fails closed. No live account history, free-form private
 labels or capture file contents are read by the renderer.
 Badge provenance: captured DOM nodes 62-64 of library.grid.default.layout.json;
 local static SteamUI sp.js modules 41558 (GT/T), 42095 (ZjT), 66363 (controller
-support) and css/sp.css SteamOSCompatCompatible. Public static source SHA256:
+support), 83420 feature I._j (FullController), 69385 ControllerStatus, and
+css/sp.css SteamOSCompatCompatible. Isolated controller glyph IoU at DPR 1.42,
+same 4x4 coverage for every candidate: generic full .8225, none .6223,
+partial .4136, PS4 full .5828, PS5 full .5749; full wins by .2002.
+Controller full public SVG path SHA256: 2623d308a230ce7c6dfb9d759126d6800299bd8138ae018242be2ccfb894f6f0. Public static source SHA256:
 sp.js 692083495994d2b2cf686effd89c11fa987aefa45787cbfa212627c37eda9c7a;
 sp.css d573d9d1db6c233e30b6e6378b6c4d211c9ae318cc418c7fc20a0fe40fec99af.
 The loader bounds decode size, rejects off-root paths and unknown textures, and
