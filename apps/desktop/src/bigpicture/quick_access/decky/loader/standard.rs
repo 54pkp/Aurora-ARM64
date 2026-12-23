@@ -146,12 +146,25 @@ pub(in super::super) const REVIEW_PREVIEW_CHARS: usize = 512;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in super::super) struct HostSafetyPolicy;
 
+// Loader 3.3.1 install broadcasts do not bind to an authenticated
+// initiating request or owner. Neither begin nor either decision is
+// available through generic DeckyBackend.call, even in non-strict mode.
+const UNBOUND_INSTALL_ROUTES: [&str; 4] = [
+    "utilities/install_plugin",
+    "utilities/install_plugins",
+    "utilities/confirm_plugin_install",
+    "utilities/cancel_plugin_install",
+];
+
+pub(in super::super) fn is_unbound_install_route(route: &str) -> bool {
+    UNBOUND_INSTALL_ROUTES.contains(&route.trim())
+}
+
 pub(super) fn validate_allowlisted_backend_route(route: &str, args: &[Value]) -> Result<(), Failure> {
     if !matches!(
         route,
         "loader/get_plugins"
             | "utilities/get_user_info"
-            | "utilities/install_plugin"
             | "loader/reload_plugin"
     ) {
         return Err(Failure::Rejected);
@@ -1165,20 +1178,23 @@ impl Session {
     /// Dispatch a host-confirmed allowlisted `DeckyBackend.call` route directly
     /// over this `Session`'s live WebSocket handle (avoiding a `CONNECTION.try_lock()`
     /// deadlock while the plugin view holds the single Loader WebSocket lease).
-    /// Unconditionally denies `Odin3 NPU Power` and `/run/vela-npu/power/` args.
+    /// Unowned install transactions are never dispatched, regardless of consent mode.
     pub(in super::super) async fn call_allowlisted_route(
         &self,
         route: &str,
         args: Vec<Value>,
     ) -> Result<Value, Failure> {
+        if is_unbound_install_route(route) {
+            return Err(Failure::Rejected);
+        }
         if self.strict_consent {
             if super::super::grants::is_npu_plugin(&self.identity.name) {
                 return Err(Failure::Rejected);
             }
             validate_allowlisted_backend_route(route, &args)?;
         } else if route.is_empty() || route.len() > 256 || route.chars().any(char::is_control) {
-            // Default (non-strict) full local allow: no route or NPU-caller
-            // allowlist. Only the wire shape stays bounded.
+            // Apart from the reserved install transaction, non-strict mode
+            // applies the bounded route shape without a route allowlist.
             return Err(Failure::Invalid);
         }
         let id = request_id();
@@ -1781,6 +1797,10 @@ impl Wire {
                     return Err(Failure::Unavailable);
                 }
             }
+            // Even exact name/version/hash/type and a fresh ID on this socket
+            // are correlation, not ownership. Do not retain, surface or clean
+            // up a broadcast belonging to an unproven transaction.
+            Some("loader/add_plugin_install_prompt") => {}
             // While opening, discard data from any previous view, but keep
             // watching for unload, disable and import during verification.
             Some("loader/plugin_event") if self.bound => {

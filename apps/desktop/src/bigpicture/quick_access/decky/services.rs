@@ -2307,7 +2307,7 @@ fn parse_decky_backend_call(obj: &serde_json::Map<String, Value>) -> Result<Deck
         .ok_or(ServiceError::InvalidArgs)?;
     let requires_confirmation = match route {
         "loader/get_plugins" | "utilities/get_user_info" => false,
-        "utilities/install_plugin" | "loader/reload_plugin" => true,
+        "loader/reload_plugin" => true,
         _ => return Err(ServiceError::ForbiddenTarget),
     };
     let args = match obj.get("args") {
@@ -3227,17 +3227,6 @@ mod tests {
         assert_eq!(
             parse_host_action(
                 "decky_backend_call",
-                &json!({"route": "utilities/install_plugin", "args": ["https://example.invalid/p.zip"]})
-            ),
-            Ok(HostServiceAction::DeckyBackendCall(DeckyBackendRequest {
-                route: "utilities/install_plugin".into(),
-                args: vec![json!("https://example.invalid/p.zip")],
-                requires_confirmation: true,
-            }))
-        );
-        assert_eq!(
-            parse_host_action(
-                "decky_backend_call",
                 &json!({"route": "loader/reload_plugin", "args": ["Demo"]})
             ),
             Ok(HostServiceAction::DeckyBackendCall(DeckyBackendRequest {
@@ -3249,6 +3238,10 @@ mod tests {
 
         for forbidden_route in [
             "loader/uninstall_plugin",
+            "utilities/install_plugin",
+            "utilities/install_plugins",
+            "utilities/confirm_plugin_install",
+            "utilities/cancel_plugin_install",
             "utilities/exec",
             "settings/set",
             "npu/set_npu_profile",

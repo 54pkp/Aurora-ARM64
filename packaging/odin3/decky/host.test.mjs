@@ -473,7 +473,6 @@ test("DKY-04 exposes frozen DeckyPluginLoader.deckyState and allowlisted DeckyBa
   for (const route of [
     "loader/get_plugins",
     "utilities/get_user_info",
-    "utilities/install_plugin",
     "loader/reload_plugin",
   ]) {
     const pending = env.DeckyBackend.call(route, "arg1", 2);
@@ -485,6 +484,14 @@ test("DKY-04 exposes frozen DeckyPluginLoader.deckyState and allowlisted DeckyBa
   }
 
   const beforeDenied = sent("service").length;
+  for (const route of [
+    "utilities/install_plugin",
+    "utilities/install_plugins",
+    "utilities/confirm_plugin_install",
+    "utilities/cancel_plugin_install",
+  ]) {
+    await assert.rejects(() => env.DeckyBackend.call(route, "fixture"), /not available/);
+  }
   await assert.rejects(() => env.DeckyBackend.call("utilities/execute_shell", "rm -rf /"), /not available/);
   await assert.rejects(() => env.DeckyBackend.call("loader/uninstall_plugin", "fixture"), /not available/);
   assert.equal(sent("service").length, beforeDenied, "non-allowlisted routes must never message host");

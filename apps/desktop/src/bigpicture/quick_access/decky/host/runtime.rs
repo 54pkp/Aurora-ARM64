@@ -1386,8 +1386,8 @@ fn parse_decky_backend_args(args: &Value) -> Result<(String, Vec<Value>), &'stat
     parse_decky_backend_args_with(args, false)
 }
 
-/// Default (non-strict) full local allow accepts every Loader backend route;
-/// strict mode keeps the legacy allowlist exactly as before.
+/// The generic bridge cannot start or decide unowned install transactions.
+/// Strict mode additionally enforces its backend route allowlist.
 fn parse_decky_backend_args_with(
     args: &Value, allow_any_route: bool,
 ) -> Result<(String, Vec<Value>), &'static str> {
@@ -1401,6 +1401,9 @@ fn parse_decky_backend_args_with(
         Some(Value::Null) | None => Vec::new(),
         _ => return Err(t!("Cannot review this request")),
     };
+    if standard::is_unbound_install_route(route) {
+        return Err(t!("Permission denied"));
+    }
     if !allow_any_route {
         loader::manage::validate_backend_call(route, &call_args).map_err(|_| t!("Permission denied"))?;
     }
@@ -7573,9 +7576,25 @@ mod tests {
         assert!(parse_collection_sync_args(&json!({"name": "Bad\u{202e}Name", "appids": [400]})).is_err());
         assert!(parse_collection_sync_args(&json!({"name": "Valid", "appids": [0]})).is_err());
 
-        // DeckyBackend parser allows ONLY the 4 allowlisted routes and blocks Odin3 NPU Power reload.
+        // The strict DeckyBackend parser retains its allowlist and blocks NPU Power reload.
         assert!(parse_decky_backend_args(&json!({"route": "loader/get_plugins", "args": []})).is_ok());
         assert!(parse_decky_backend_args(&json!({"route": "utilities/get_user_info"})).is_ok());
+        for route in [
+            "utilities/install_plugin",
+            "utilities/install_plugins",
+            "utilities/confirm_plugin_install",
+            "utilities/cancel_plugin_install",
+        ] {
+            for allow_any_route in [false, true] {
+                assert!(parse_decky_backend_args_with(
+                    &json!({"route": route, "args": ["fixture"]}),
+                    allow_any_route,
+                ).is_err(), "{route} (full allow = {allow_any_route})");
+            }
+        }
+        assert!(parse_decky_backend_args_with(
+            &json!({"route": "loader/fixture_route"}), true,
+        ).is_ok());
         assert!(parse_decky_backend_args(&json!({"route": "utilities/disable_plugin", "args": ["Vela"]})).is_err());
         assert!(
             parse_decky_backend_args(&json!({"route": "loader/reload_plugin", "args": ["Odin3 NPU Power"]})).is_err()

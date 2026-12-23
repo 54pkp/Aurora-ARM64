@@ -128,7 +128,6 @@ function removeCssFromTab(tab,id){
 const ALLOWED_BACKEND_ROUTES=new Set([
   "loader/get_plugins",
   "utilities/get_user_info",
-  "utilities/install_plugin",
   "loader/reload_plugin",
 ]);
 function applyThemeCss(cssText){

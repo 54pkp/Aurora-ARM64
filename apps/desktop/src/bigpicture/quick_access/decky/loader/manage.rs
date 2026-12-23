@@ -685,7 +685,6 @@ pub(in super::super) async fn sync_after_stage_commit(
 pub(in super::super) const ALLOWLISTED_BACKEND_ROUTES: &[&str] = &[
     "loader/get_plugins",
     "utilities/get_user_info",
-    "utilities/install_plugin",
     "loader/reload_plugin",
 ];
 
@@ -739,7 +738,7 @@ async fn call_allowlisted_backend_route_on(
 pub(in super::super) async fn call_allowlisted_backend_route(route: &str, args: Vec<Value>) -> Result<Value, Failure> {
     validate_backend_call(route, &args)?;
     let route = route.to_owned();
-    let is_write = matches!(route.as_str(), "utilities/install_plugin" | "loader/reload_plugin");
+    let is_write = route == "loader/reload_plugin";
     let limit = if is_write { WRITE_TIMEOUT } else { READ_TIMEOUT };
     protected(async move {
         let mut ws = timeout(READ_TIMEOUT, connect()).await.map_err(|_| Failure::Timeout)??;
@@ -1279,6 +1278,10 @@ mod version_compat_tests {
             "utilities/disable_plugin",
             "loader/unload_plugin",
             "arbitrary/route",
+            "utilities/install_plugin",
+            "utilities/install_plugins",
+            "utilities/confirm_plugin_install",
+            "utilities/cancel_plugin_install",
         ] {
             assert!(!is_allowlisted_backend_route(blocked));
             assert!(matches!(validate_backend_call(blocked, &[]), Err(Failure::Rejected)));
@@ -1289,7 +1292,7 @@ mod version_compat_tests {
         ));
         assert!(validate_backend_call("loader/reload_plugin", &[json!("Decky Clash ARM64")]).is_ok());
         assert!(matches!(
-            validate_backend_call("utilities/install_plugin", &[json!("/run/vela-npu/power/mode")]),
+            validate_backend_call("loader/reload_plugin", &[json!("/run/vela-npu/power/mode")]),
             Err(Failure::Rejected)
         ));
     }

@@ -431,8 +431,8 @@ async fn wave51_default_full_local_allow_covers_legacy_cross_plugin_and_allowlis
         );
         assert_eq!(out, Ok(json!({"ok": true})));
 
-        // NPU caller and any route string: the old route/NPU-caller allowlist is gone.
-        for route in ["utilities/install_plugin", "loader/get_plugins", "loader/any_route"] {
+        // Unrelated routes still follow the non-strict local policy.
+        for route in ["loader/get_plugins", "loader/any_route"] {
             let (out, ()) = tokio::join!(
                 session.call_allowlisted_route(route, vec![json!("x")]),
                 async {
@@ -444,6 +444,45 @@ async fn wave51_default_full_local_allow_covers_legacy_cross_plugin_and_allowlis
             );
             assert_eq!(out, Ok(json!({"ok": true})), "{route}");
         }
+        tokio::join!(session.close(), peer.closed());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unowned_install_prompt_has_no_decision_or_completion_in_either_consent_mode() {
+    run(async {
+        let (mut session, mut peer) = pair().await;
+        for strict in [true, false] {
+            session.set_strict_consent(strict);
+            for route in UNBOUND_INSTALL_ROUTES {
+                assert_eq!(
+                    session.call_allowlisted_route(route, vec![json!("fixture")]).await,
+                    Err(Failure::Rejected),
+                    "{route} must not reach the wire with strict={strict}"
+                );
+            }
+        }
+
+        // An unbound prompt while a legitimate request is pending discloses
+        // nothing to the plugin and must emit no automatic decision or ack.
+        let (result, ()) = tokio::join!(
+            session.call_allowlisted_route("loader/get_plugins", vec![]),
+            async {
+                peer.verify(json!([])).await;
+                let request = peer.read().await;
+                let id = request["id"].as_u64().unwrap();
+                assert_eq!(request, inventory_call(id));
+                peer.send(json!({
+                    "type": 5, "event": "loader/add_plugin_install_prompt",
+                    "args": [NAME, VERSION, "fixture-id", "fixture-hash", 1],
+                })).await;
+                peer.answer(id, inventory()).await;
+            }
+        );
+        assert_eq!(result, Ok(inventory()));
+        assert!(timeout(Duration::from_millis(100), session.next_event()).await.is_err());
+        // Close must not try to cancel an ID never owned by this view.
         tokio::join!(session.close(), peer.closed());
     })
     .await;
