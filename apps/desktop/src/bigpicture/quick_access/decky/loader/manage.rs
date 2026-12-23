@@ -148,14 +148,21 @@ impl Snapshot {
         &self.plugins
     }
 
-    // Require both the raw Loader inventory and saved disable settings.
-    // This is metadata, not a backend heartbeat.
-    pub(in super::super) fn lists_enabled_version(&self, name: &str, version: &str) -> bool {
+    // A read-only catalog may report a disabled package, but its raw
+    // memory bit and separately returned saved settings must agree.
+    // Neither a consistent catalog nor an enabled row is a backend heartbeat.
+    pub(in super::super) fn lists_consistent_version(&self, name: &str, version: &str) -> bool {
         is_supported_loader_version(self.loader_version())
-            && self.memory_disabled.get(name) == Some(&false)
-            && self.plugins().iter().any(|p| {
-                p.name == name && !p.disabled && p.version.as_deref() == Some(version)
+            && self.memory_disabled.get(name).is_some_and(|&disabled| {
+                disabled == self.settings.disabled.iter().any(|saved| saved == name)
+                    && self.plugins().iter().any(|p| {
+                        p.name == name && p.disabled == disabled && p.version.as_deref() == Some(version)
+                    })
             })
+    }
+
+    pub(in super::super) fn lists_enabled_version(&self, name: &str, version: &str) -> bool {
+        self.memory_disabled.get(name) == Some(&false) && self.lists_consistent_version(name, version)
     }
 
     fn plan(&self, change: Change) -> Result<Plan, Failure> {

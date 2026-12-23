@@ -376,6 +376,8 @@ pub(super) struct D0411Fixture {
     reloads: AtomicUsize,
     restores: AtomicUsize,
     catalog_reads: AtomicUsize,
+    catalog_report_active: AtomicBool,
+    catalog_saved_disabled: AtomicBool,
     commit_pause: Mutex<Option<D0411CommitPause>>,
     restore_evidence: Mutex<Option<D0411RestoreEvidence>>,
 }
@@ -433,7 +435,10 @@ impl D0411Fixture {
         Arc::new(Self {
             home, name: name.to_owned(), reply, grants, previous, sibling, sibling_grant,
             reloads: AtomicUsize::new(0), restores: AtomicUsize::new(0),
-            catalog_reads: AtomicUsize::new(0), commit_pause: Mutex::new(None),
+            catalog_reads: AtomicUsize::new(0),
+            catalog_report_active: AtomicBool::new(false),
+            catalog_saved_disabled: AtomicBool::new(false),
+            commit_pause: Mutex::new(None),
             restore_evidence: Mutex::new(None),
         })
     }
@@ -664,12 +669,18 @@ impl D0411Fixture {
         // Model a separate read-only Loader snapshot, not an echo of the disk.
         // Loader may still list the candidate after disk compensation, even
         // though neither its process nor a restored backend was verified.
-        let reported = if self.reply == D0411Reply::ImportThenStaleCatalog {
+        let reported = if self.catalog_report_active.load(Ordering::Acquire) {
+            state.plugins.get(&self.name)?.active.version.as_str()
+        } else if self.reply == D0411Reply::ImportThenStaleCatalog {
             self.previous.version.as_str()
         } else {
             D0411_NEXT_VERSION
         };
-        let peer = manage::tests::d0411_inspect_on_loopback(&self.snapshot(reported)).await.ok()?;
+        let mut snapshot = self.snapshot(reported);
+        if self.catalog_saved_disabled.load(Ordering::Acquire) {
+            snapshot["disabled_plugins"] = json!([&self.name]);
+        }
+        let peer = manage::tests::d0411_inspect_on_loopback(&snapshot).await.ok()?;
         Some(Catalog::new(local, peer, Some(state), order))
     }
 }
@@ -725,12 +736,14 @@ fn d0411_draw_stage_route(
             let intent = if let Some(selected) = page.selected {
                 page.catalog.as_ref().and_then(|catalog| catalog.details(&mut rows, selected))
             } else {
-                controls::list(&mut rows, page.notice, None, page.catalog.as_ref(), true,
+                controls::list(&mut rows, page.notice, page.refresh_error, page.catalog.as_ref(), true,
                     controls::UpdateCheckView { checking: false, failed: false, candidates: None },
                     controls::OverlapContext::default())
             };
             match intent.filter(|_| !blocked) {
                 Some(controls::Intent::Select(selected)) => Some(page.select_management_item(selected)),
+                Some(controls::Intent::Refresh) => page.launch_catalog_refresh(ctx.clone(), backend.clone(),
+                    move |_| (rt, None, Vec::new())),
                 Some(controls::Intent::Update) => {
                     let StageBackend::Isolated(Some(fixture)) = &backend else { unreachable!() };
                     let root = fs::canonicalize(fixture.home.path()).unwrap();
@@ -795,6 +808,27 @@ async fn d0411_prepare_upgrade(page: &mut Management, ctx: &egui::Context, fixtu
     assert_eq!(preview.current.as_ref().unwrap().version, "1.0.0");
     assert_eq!(preview.target.version, D0411_NEXT_VERSION);
     assert!(!preview.target.root && preview.will_create_backup);
+}
+
+async fn d0411_refresh_from_list(page: &mut Management, ctx: &egui::Context, backend: &StageBackend) {
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    focus.current = Some(qa_id("decky-manage-refresh"));
+    if page.suppress {
+        assert!(d0411_draw_stage_route(page, ctx, &mut focus, false, backend.clone()).is_none());
+        assert!(page.pending.is_none());
+    }
+    assert!(d0411_draw_stage_route(page, ctx, &mut focus, true, backend.clone()).is_none());
+    assert!(page.pending.is_none(), "a protected frame must not even start a refresh");
+    assert!(matches!(
+        d0411_draw_stage_route(page, ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert!(page.pending.as_ref().is_some_and(|job| !job.writing));
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while !page.collect() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("isolated management refresh did not return");
 }
 
 fn d0411_ui_context() -> egui::Context {
@@ -931,7 +965,17 @@ async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
             assert_eq!(evidence.before.backup_package_sha256, fixture.previous.sha256);
         }
     }
-    if reply != D0411Reply::Import {
+    if reply == D0411Reply::Import {
+        let before_refresh = fixture.prewrite_evidence();
+        d0411_refresh_from_list(&mut page, &ctx, &StageBackend::Isolated(Some(fixture.clone()))).await;
+        assert!(page.catalog.is_some(), "a corroborated read-only catalog is usable");
+        assert_eq!(page.notice, Notice::ReloadWrittenHealthUnknown);
+        assert!(!page.stage_receipt.synced && plugin_is_quarantined(name));
+        assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.reloads.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.prewrite_evidence(), before_refresh);
+    } else {
         assert_d0411_back_discards_picker_snapshot(&mut page, &fixture);
     }
 }
@@ -981,11 +1025,69 @@ async fn d0411_zip_review_cancel_preserves_disk_and_saved_grants() {
         Some(Navigation::Focus(target)) if target == BACK
     ));
     assert!(page.is_open() && page.stage_review.is_none() && page.stage_pending.is_none() && page.stage_view.is_none());
-    assert!(page.suppress);
+    assert!(page.suppress && page.upgrade_refresh_target.is_none());
     assert_eq!(fixture.stage_entries("work"), before_work, "cancel must drop the staged package");
     assert_eq!(fixture.prewrite_evidence(), before, "cancel must keep live packages, state, backups and grants");
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn d0411_zip_manual_refresh_reconciles_disk_and_loader_without_replaying() {
+    let fixture = D0411Fixture::new("D0411 Fixture Manual Refresh", D0411Reply::AckOnly);
+    let ctx = d0411_ui_context();
+    let backend = StageBackend::Isolated(Some(fixture.clone()));
+    let mut page = Management::default();
+    d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
+
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    focus.current = Some(page.stage_review.as_ref().unwrap().confirm_id);
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert_eq!(d0411_collect(&mut page, ctx.cumulative_frame_nr()).await, BACK);
+    let recovered = Notice::UpgradeRecovery { disk: staging::DiskRecovery::Restored };
+    assert_eq!(page.notice, recovered);
+    assert!(page.catalog.is_none());
+    let before = fixture.prewrite_evidence();
+
+    // A well-formed but stale candidate listing cannot obscure the disk
+    // receipt. Neither may a matching version with split disable settings.
+    for same_version in [false, true] {
+        fixture.catalog_report_active.store(same_version, Ordering::Release);
+        fixture.catalog_saved_disabled.store(same_version, Ordering::Release);
+        d0411_refresh_from_list(&mut page, &ctx, &backend).await;
+        assert_eq!(page.notice, recovered);
+        assert_eq!(page.refresh_error, Some(Failure::Unavailable));
+        assert!(page.catalog.is_none());
+        assert_eq!(page.upgrade_refresh_target.as_deref(), Some(fixture.name.as_str()));
+    }
+    assert_d0411_back_discards_picker_snapshot(&mut page, &fixture);
+    page.open(&mut SectionState::default());
+    assert_eq!(page.notice, recovered, "the recovery notice survives a reopened page until reconciliation");
+    fixture.catalog_saved_disabled.store(false, Ordering::Release);
+    d0411_refresh_from_list(&mut page, &ctx, &backend).await;
+    assert_eq!(page.notice, recovered);
+    assert_eq!(page.refresh_error, None);
+    assert!(page.upgrade_refresh_target.is_none());
+    assert!(page.catalog.as_ref().unwrap().state.lists_enabled_version(&fixture.name, "1.0.0"));
+    assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 3);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.restores.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.prewrite_evidence(), before, "Refresh is read-only, including the isolated grants and backup");
+    assert!(!page.stage_receipt.synced && plugin_is_quarantined(&fixture.name));
+
+    let mut picker = None;
+    assert!(page.back(&mut SectionState::default()));
+    assert!(page.sync_picker(&mut picker, &[]));
+    let picker = picker.unwrap();
+    assert!(picker.runtime.is_ok());
+    let entry = picker.local.plugins.iter().find(|plugin| plugin.name == fixture.name).unwrap();
+    assert_eq!(entry.loaded_version.as_deref(), Some("1.0.0"));
+    assert!(plugin_is_quarantined(&fixture.name), "metadata is not backend startup evidence");
 }
 
 async fn d0411_reject_changed_source(name: &str, reply: D0411Reply) {

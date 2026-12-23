@@ -63,6 +63,29 @@ impl Catalog {
         &self.entries
     }
 
+    // A manual refresh after an upgrade may read an apparently valid
+    // Loader row for the failed candidate, even after disk was restored.
+    // Require agreement with the current local inventory and stage ledger
+    // before publishing this catalog. This does not verify backend startup.
+    fn confirms_upgrade_refresh(&self, name: &str, require_stage_record: bool) -> bool {
+        if !self.complete() {
+            return false;
+        }
+        let Some(stage) = &self.staging else { return false };
+        let mut local = self.local.plugins.iter().filter(|plugin| plugin.name == name);
+        let Some(plugin) = local.next() else { return false };
+        let Some(version) = plugin.version.as_deref() else { return false };
+        let ledger_matches = match stage.plugins.get(name) {
+            Some(record) => record.active.version == version
+                && plugin.root == record.active.root
+                && plugin.api_version == Some(record.active.api_version),
+            // A pre-publication rejection can leave a legitimate external
+            // package with no stage record; a disk receipt cannot.
+            None => !require_stage_record,
+        };
+        local.next().is_none() && ledger_matches && self.state.lists_consistent_version(name, version)
+    }
+
     fn apply_saved_order(&mut self, saved_order: &[String]) {
         if !self.state.alphabetical() && !saved_order.is_empty() {
             apply_saved_order(&mut self.entries, saved_order, |e| e.name.as_str());
@@ -676,6 +699,9 @@ pub(super) struct Management {
     grants: Grants,
     notice: Notice,
     stage_receipt: StageReceipt,
+    // Retain the upgrade target through view retirement until a later
+    // read-only refresh reconciles its Loader, disk, and ledger metadata.
+    upgrade_refresh_target: Option<String>,
     readback_mismatch: Option<manage::LiveMismatch>,
     verified_entry: Option<manage::Entry>,
     refresh_error: Option<Failure>,
@@ -821,20 +847,21 @@ impl StageBackend {
 
     async fn catalog(
         &self, active_app: Option<model::AppId>, saved_order: &[String],
-    ) -> (Option<Catalog>, bool) {
+    ) -> Result<(Catalog, bool), Failure> {
+        if !self.available() {
+            return Err(Failure::Session);
+        }
         match self {
-            Self::Live => match (scan_local().await, manage::inspect().await) {
-                (Ok(local), Ok(state)) => (
-                    Some(Catalog::new(local, state, scan_staging().await, saved_order)),
-                    scan_armada_tweaks_active(active_app).await,
-                ),
-                _ => (None, false),
-            },
+            Self::Live => {
+                let local = scan_local().await?;
+                let state = manage::inspect().await?;
+                let staging = scan_staging().await;
+                Ok((Catalog::new(local, state, staging, saved_order),
+                    scan_armada_tweaks_active(active_app).await))
+            }
             #[cfg(test)]
-            Self::Isolated(fixture) => match fixture {
-                Some(fixture) => (fixture.catalog(saved_order).await, false),
-                None => (None, false),
-            },
+            Self::Isolated(fixture) => fixture.as_ref().ok_or(Failure::Session)?
+                .catalog(saved_order).await.map(|catalog| (catalog, false)).ok_or(Failure::Unavailable),
         }
     }
 }
@@ -1298,7 +1325,10 @@ impl Management {
         self.catalog = None;
         self.stage_review = None;
         self.suppress = true;
-        if !matches!(self.notice, Notice::Unknown | Notice::Queued) {
+        if !matches!(self.notice, Notice::Unknown | Notice::Queued)
+            && !(self.upgrade_refresh_target.is_some()
+                && matches!(self.notice, Notice::UpgradeRecovery { .. } | Notice::ReloadWrittenHealthUnknown))
+        {
             self.notice = Notice::Start;
         }
     }
@@ -1505,14 +1535,49 @@ impl Management {
         CANCEL
     }
 
-    fn launch(&mut self, f: &mut Frame<'_>, ctx: egui::Context, plan: Option<Plan>) {
+    fn launch_catalog_refresh(
+        &mut self, ctx: egui::Context, backend: StageBackend,
+        inputs: impl FnOnce(&egui::Context) -> (tokio::runtime::Handle, Option<model::AppId>, Vec<String>),
+    ) -> Option<Navigation> {
+        if self.has_in_flight() || !self.is_open() || !backend.available() {
+            return None;
+        }
+        self.review = None;
+        self.stage_review = None;
+        self.selected = None;
+        self.verified_entry = None;
+        self.refresh_error = None;
+        self.suppress = true;
+        self.catalog = None;
+        self.armada_tweaks_active = false;
+        self.list = None;
+        let (rt, active_app, saved_order) = inputs(&ctx);
+        let (tx, rx) = mpsc::channel();
+        let task = rt.spawn(async move {
+            let reply = backend.catalog(active_app, &saved_order).await
+                .map(|(catalog, tweaks)| Reply::Read(catalog, tweaks));
+            if tx.send(reply).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+        self.pending = Some(Pending { task, rx, writing: false });
+        Some(Navigation::Focus(BACK))
+    }
+
+    fn launch_refresh(&mut self, f: &mut Frame<'_>, ctx: egui::Context) -> Option<Navigation> {
+        self.launch_catalog_refresh(ctx, StageBackend::Live, |ctx| {
+            let active_app = active_app_for(f, ctx);
+            (f.app._rt.handle().clone(), active_app, f.app.prefs.decky_plugin_order.clone())
+        })
+    }
+
+    fn launch(&mut self, f: &mut Frame<'_>, ctx: egui::Context, plan: Plan) {
         if self.has_in_flight() || !self.is_open() || !available() {
             return;
         }
         self.review = None;
         self.stage_review = None;
         self.selected = None;
-        let writing = plan.is_some();
         self.verified_entry = None;
         self.refresh_error = None;
         // A second A press from the confirmation frame must not activate
@@ -1529,45 +1594,35 @@ impl Management {
                 if !available() {
                     return Err(Failure::Session);
                 }
-                if let Some(plan) = plan {
-                    let lifecycle_name = plan.lifecycle_name().map(str::to_owned);
-                    let reload_name = plan.reload_name().map(str::to_owned);
-                    let state = match plan.apply_confirmed().await? {
-                        Outcome::Verified(state) => state,
-                        Outcome::ReadbackMismatch(receipt) => return Ok(Reply::ReadbackMismatch(receipt)),
-                        Outcome::Unknown => return Ok(Reply::Unknown),
-                        Outcome::Queued => return Ok(Reply::Queued),
-                    };
-                    if let Some(name) = reload_name {
-                        let mut guard = lock_health_guard();
-                        if guard.is_quarantined(&name) { return Ok(Reply::Unknown); }
-                        guard.on_plugin_reload(&name);
-                        drop(guard);
-                        super::host::reset_verified_plugin_backoff(&name);
-                    }
-                    // Show only the freshly verified target, not stale privileged local data.
-                    if let Some(name) = lifecycle_name
-                        && let Some(entry) = state.plugins().iter().find(|entry| entry.name == name)
-                    {
-                        if tx.send(Ok(Reply::VerifiedEntry(entry.clone()))).is_err() {
-                            return Err(Failure::Interrupted);
-                        }
-                        ctx.request_repaint();
-                    }
-                    // Reuse the existing Loader readback. Refresh local metadata only.
-                    let local = scan_local().await.unwrap_or_else(|_| Inventory {
-                        unavailable: true,
-                        ..Default::default()
-                    });
-                    let staging = scan_staging().await;
-                    let armada_tweaks_active = scan_armada_tweaks_active(active_app).await;
-                    return Ok(Reply::Read(
-                        Catalog::new(local, state, staging, &saved_order),
-                        armada_tweaks_active,
-                    ));
+                let lifecycle_name = plan.lifecycle_name().map(str::to_owned);
+                let reload_name = plan.reload_name().map(str::to_owned);
+                let state = match plan.apply_confirmed().await? {
+                    Outcome::Verified(state) => state,
+                    Outcome::ReadbackMismatch(receipt) => return Ok(Reply::ReadbackMismatch(receipt)),
+                    Outcome::Unknown => return Ok(Reply::Unknown),
+                    Outcome::Queued => return Ok(Reply::Queued),
+                };
+                if let Some(name) = reload_name {
+                    let mut guard = lock_health_guard();
+                    if guard.is_quarantined(&name) { return Ok(Reply::Unknown); }
+                    guard.on_plugin_reload(&name);
+                    drop(guard);
+                    super::host::reset_verified_plugin_backoff(&name);
                 }
-                let local = scan_local().await?;
-                let state = manage::inspect().await?;
+                // Show only the freshly verified target, not stale privileged local data.
+                if let Some(name) = lifecycle_name
+                    && let Some(entry) = state.plugins().iter().find(|entry| entry.name == name)
+                {
+                    if tx.send(Ok(Reply::VerifiedEntry(entry.clone()))).is_err() {
+                        return Err(Failure::Interrupted);
+                    }
+                    ctx.request_repaint();
+                }
+                // Reuse the existing Loader readback. Refresh local metadata only.
+                let local = scan_local().await.unwrap_or_else(|_| Inventory {
+                    unavailable: true,
+                    ..Default::default()
+                });
                 let staging = scan_staging().await;
                 let armada_tweaks_active = scan_armada_tweaks_active(active_app).await;
                 Ok(Reply::Read(
@@ -1580,7 +1635,7 @@ impl Management {
                 ctx.request_repaint();
             }
         });
-        self.pending = Some(Pending { task, rx, writing });
+        self.pending = Some(Pending { task, rx, writing: true });
     }
 
     fn launch_stage_rollback(&mut self, f: &Frame<'_>, ctx: egui::Context, plugin_name: String) {
@@ -1821,6 +1876,9 @@ impl Management {
         self.readback_mismatch = None;
         self.verified_entry = None;
         self.stage_receipt = StageReceipt::default();
+        if operation == staging::Operation::Upgrade {
+            self.upgrade_refresh_target = upgrade_source.as_ref().map(|(name, _)| name.clone());
+        }
         self.suppress = true;
         self.catalog = None;
         self.list = None;
@@ -1913,6 +1971,8 @@ impl Management {
                                 && !(operation == staging::Operation::Upgrade && result.is_err())
                             {
                                 backend.catalog(active_app, &saved_order).await
+                                    .map(|(catalog, tweaks)| (Some(catalog), tweaks))
+                                    .unwrap_or((None, false))
                             } else {
                                 (None, false)
                             };
@@ -2076,6 +2136,34 @@ impl Management {
         let writing = pending.writing;
         self.pending = None;
         self.verified_entry = None;
+        if !writing && let Some(name) = self.upgrade_refresh_target.as_deref() {
+            let disk_receipt = matches!(
+                self.notice, Notice::UpgradeRecovery { .. } | Notice::ReloadWrittenHealthUnknown
+            );
+            match result {
+                Ok(Reply::Read(catalog, tweaks)) if catalog.confirms_upgrade_refresh(name, disk_receipt) => {
+                    self.catalog = Some(catalog);
+                    self.armada_tweaks_active = tweaks;
+                    self.readback_mismatch = None;
+                    self.refresh_error = None;
+                    self.upgrade_refresh_target = None;
+                    if !disk_receipt {
+                        self.notice = Notice::Ready;
+                    }
+                }
+                other => {
+                    self.catalog = None;
+                    self.armada_tweaks_active = false;
+                    self.refresh_error = Some(other.err().unwrap_or(Failure::Unavailable));
+                    if !disk_receipt {
+                        self.notice = Notice::Unknown;
+                    }
+                }
+            }
+            // A reconciled catalog is not permission to replace a frozen
+            // upgrade/recovery notice with a successful health receipt.
+            return true;
+        }
         self.notice = match result {
             Ok(Reply::VerifiedEntry(_)) => unreachable!("handled while the job is still active"),
             Ok(Reply::Read(catalog, armada_tweaks_active)) => {
@@ -2392,7 +2480,7 @@ impl Management {
             rows.focus.by_pointer = false;
         }
         if !protected && self.notice == Notice::Start && !self.has_in_flight() {
-            self.launch(f, ctx.clone(), None);
+            let _ = self.launch_refresh(f, ctx.clone());
         }
         if self.stage_review.is_some() {
             return self.show_stage_review(rows, ctx, owner, protected, StageBackend::Live, |ctx| {
@@ -2432,7 +2520,7 @@ impl Management {
                             ctx.request_repaint();
                         }
                         PendingChange::Loader(plan) => {
-                            self.launch(f, ctx, Some(plan));
+                            self.launch(f, ctx, plan);
                         }
                         PendingChange::AuroraOrder(new_order) => {
                             f.app.prefs.decky_plugin_order = new_order;
@@ -2706,10 +2794,7 @@ impl Management {
             return None;
         }
         match intent? {
-            controls::Intent::Refresh => {
-                self.launch(f, ctx, None);
-                Some(Navigation::Focus(BACK))
-            }
+            controls::Intent::Refresh => self.launch_refresh(f, ctx),
             controls::Intent::Grants => {
                 if owner.is_some() {
                     self.grants.enter(owner);
