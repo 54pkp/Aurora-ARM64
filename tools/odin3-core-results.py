@@ -30,7 +30,8 @@ REQUIRED = {
         "workshop::workshop_details_must_belong_to_the_requested_game",
         "launch::odin_native::tests::only_recognized_dynamic_arm_interpreter_is_probed",
         "launch::tests::vela_launch_imports_only_fixed_qadsh29_scalars_in_either_prefix_form",
-        "launch::tests::vela_launch_rejects_ambiguous_and_out_of_domain_imports"
+        "launch::tests::vela_launch_rejects_ambiguous_and_out_of_domain_imports",
+        "market::tests::n0708_synthetic_cookie_success_without_wallet_assignment_keeps_fees_unavailable"
     ],
     "aurora": [
         "builtin::settings_controller::explicit_controller_never_follows_a_reused_slot",
@@ -71,7 +72,11 @@ REQUIRED = {
         "bigpicture::screens::workshop::tests::workshop_detail_local_install_copy_follows_inventory_evidence_only",
         "bigpicture::quick_access::plan_a_pinned_qam_fades_keep_focused_edge_rows_readable",
         "bigpicture::steam_ui::home::tests::w52i_odin_home_zh_tab_ink_and_addons_share_stable_hits",
-        "bigpicture::steam_ui::home::tests::w52i_odin_home_zh_overflow_keeps_elided_ink_out_of_dot_lane"
+        "bigpicture::steam_ui::home::tests::w52i_odin_home_zh_overflow_keeps_elided_ink_out_of_dot_lane",
+        "bigpicture::steam_skin_switch::tests::steam_fallback_controls_use_small_radius_without_changing_panel_or_aurora_radius",
+        "bigpicture::steam_ui::osk::tests::touched_cap_uses_reference_tokens_without_recoloring_other_states_or_presets",
+        "bigpicture::steam_ui::osk::tests::reference_shift_ink_distinguishes_one_shot_symbols_and_auxiliary_hints",
+        "bigpicture::quick_access::decky::management::tests::d0411_zip_disk_like_catalog_cannot_override_loader_disabled_setting"
     ],
     "video": [
         "tests::empty_decode_cannot_loop_or_report_success",
