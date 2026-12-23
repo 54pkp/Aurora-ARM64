@@ -32,7 +32,12 @@ For a measured fixture run, set `AURORA_HEADLESS_CAPTURE_LAYOUT_DIR` to the
 authorized reference layout directory (also works via `run-headless-render.ps1`).
 It validates the zh-CN Home, Library, Detail and Settings sidecars, rejects
 disagreement on either axis or DPR, and never loads pixels or textures from
-those files. With no opt-in, the legacy validated Odin profile is unchanged.
+those files. The measured Settings Internet scene draws its navigation rail,
+localized static headings and anonymous network row surfaces from allowlisted
+DOM bounds. It ignores capture text and images, has no live network provider,
+and leaves SSIDs, signal/security, Wi-Fi switch and connection values unpainted.
+A different or incomplete Internet layout fails closed. With no opt-in, the
+legacy validated Odin profile is unchanged.
 The footer uses the production controller glyphs and the captured keyboard
 box sizes; labels use the zh-CN catalog, not a screenshot or baked text.
 

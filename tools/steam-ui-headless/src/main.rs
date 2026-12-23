@@ -25,11 +25,11 @@ fn write_frame(
     scene: Scene,
     output: &Path,
     assets: &Assets,
-    viewport: Option<CaptureViewport>,
+    viewport: Option<&CaptureViewport>,
 ) -> Result<(), Box<dyn Error>> {
     let frame = match assets {
         Assets::Directory(fixtures) => match viewport {
-            Some(measured) => gate.capture_with_measured_fixture(scene, fixtures, measured)?,
+            Some(measured) => gate.capture_with_measured_fixture(scene, fixtures, measured.clone())?,
             None => gate.capture_with_fixture(scene, fixtures)?,
         },
         Assets::Texture(texture) if scene == Scene::HomeRecentsTextured => {
@@ -103,7 +103,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         None => None,
     };
     if let Some(scene) = scene {
-        write_frame(&gate, scene, &output, &assets, viewport)?;
+        write_frame(&gate, scene, &output, &assets, viewport.as_ref())?;
     } else {
         fs::create_dir(&output)?;
         for scene in Scene::ALL {
@@ -112,7 +112,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 scene,
                 &output.join(format!("{}.png", scene.name())),
                 &assets,
-                viewport,
+                viewport.as_ref(),
             )?;
         }
     }

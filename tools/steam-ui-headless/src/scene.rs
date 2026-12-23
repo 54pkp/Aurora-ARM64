@@ -30,6 +30,8 @@ mod gap15_rules;
 mod tab_band_paint;
 #[path = "real_body.rs"]
 mod real_body;
+#[path = "settings_capture.rs"]
+pub(crate) mod settings_capture;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scene {
@@ -101,6 +103,7 @@ impl Scene {
         language: Lang,
         textures: &[crate::FixtureTexture],
         presentation: FixturePresentation,
+        settings: Option<&settings_capture::SettingsCapture>,
     ) {
         let FixturePresentation {
             home_focus, home_captured_slots, detail, detail_has_blur,
@@ -162,6 +165,11 @@ impl Scene {
                 ),
                 None => real_body::paint_detail(p, page_body, top, scale, textures),
             },
+            Self::SettingsChrome => {
+                if let Some(settings) = settings {
+                    settings.paint(p, page_body, language);
+                }
+            }
             Self::HomeMainMenu => real_body::paint_main_menu(p, page_body, scale, textures.len() > 1),
             _ => {}
         }

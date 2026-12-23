@@ -548,6 +548,8 @@ impl FixtureSet {
             let charmap = parsed.charmap();
             let labels = crate::scene::LOCALIZED_KEYS
                 .iter()
+                .copied()
+                .chain(crate::scene::settings_capture::label_keys())
                 .map(|key| i18n::tr_for_language(i18n::Lang::SimplifiedChinese, key));
             if labels
                 .chain(crate::scene::CJK_TITLES)

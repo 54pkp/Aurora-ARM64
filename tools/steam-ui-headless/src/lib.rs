@@ -37,10 +37,10 @@ pub(crate) struct CaptureCanvas {
 impl CaptureCanvas {
     #[cfg(test)]
     fn new(reference: bool) -> Self {
-        Self::with_viewport(reference, CaptureViewport::ODIN_1080P)
+        Self::with_viewport(reference, &CaptureViewport::ODIN_1080P)
     }
 
-    fn with_viewport(reference: bool, viewport: CaptureViewport) -> Self {
+    fn with_viewport(reference: bool, viewport: &CaptureViewport) -> Self {
         if reference {
             // Geometry stays in CSS points. Apply the recorded pixel ratio
             // only when the egui meshes and clip rects reach the rasterizer.
@@ -183,7 +183,7 @@ impl RenderOnly {
         } else {
             i18n::Lang::English
         };
-        let canvas = CaptureCanvas::with_viewport(reference, viewport);
+        let canvas = CaptureCanvas::with_viewport(reference, &viewport);
         let ctx = egui::Context::default();
         if scene != Scene::HomeFooterWash {
             ctx.set_fonts(scene::fixture_fonts(scene == Scene::HomeRecentsCjk, fonts));
@@ -200,7 +200,8 @@ impl RenderOnly {
             .or_default()
             .native_pixels_per_point = Some(canvas.dpr);
         let mut out = ctx.run_ui(input, |ui| {
-            scene.paint(ui.painter(), screen, canvas, language, textures, presentation);
+            let settings = if reference { viewport.settings.as_ref() } else { None };
+            scene.paint(ui.painter(), screen, canvas, language, textures, presentation, settings);
         });
         let atlas = TexturePixels::from_delta(&mut out.textures_delta)?;
         if out.pixels_per_point != canvas.dpr {
@@ -620,7 +621,7 @@ mod tests {
             br#"{"lang":"zh-cn","viewport":{"width":1536,"height":864,"dpr":1.25}}"#,
         )
         .unwrap();
-        let canvas = CaptureCanvas::with_viewport(true, viewport);
+        let canvas = CaptureCanvas::with_viewport(true, &viewport);
         let screen = canvas.screen();
         assert_eq!((screen.width(), screen.height()), (1536.0, 864.0));
         assert_eq!(scene::snapshot_scale(canvas), 1.0);
@@ -665,7 +666,7 @@ mod tests {
             .or_default()
             .native_pixels_per_point = Some(canvas.dpr);
         let mut out = ctx.run_ui(input, |ui| {
-            Scene::HomeFooter.paint(ui.painter(), screen, canvas, Lang::SimplifiedChinese, &[], Default::default());
+            Scene::HomeFooter.paint(ui.painter(), screen, canvas, Lang::SimplifiedChinese, &[], Default::default(), None);
         });
         out.textures_delta.clear();
         assert_eq!(out.pixels_per_point, canvas.dpr);
@@ -746,7 +747,7 @@ mod tests {
                 .or_default()
                 .native_pixels_per_point = Some(canvas.dpr);
             let mut out = ctx.run_ui(input, |ui| {
-                scene.paint(ui.painter(), screen, canvas, fixture_lang, &[], Default::default());
+                scene.paint(ui.painter(), screen, canvas, fixture_lang, &[], Default::default(), None);
             });
             out.textures_delta.clear();
             assert_eq!(out.pixels_per_point, 1.42);

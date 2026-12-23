@@ -1,13 +1,16 @@
-//! Read only viewport metadata, never reference pixels, assets, or page content.
+//! Read only viewport and allowlisted Settings geometry metadata, never reference pixels or content.
 
+use crate::scene::settings_capture::SettingsCapture;
 use serde::Deserialize;
 use std::{error::Error, fs::File, io::Read, path::Path};
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct CaptureViewport {
     width: u32,
     height: u32,
     dpr: f32,
+    #[serde(skip)]
+    pub(crate) settings: Option<SettingsCapture>,
 }
 
 impl CaptureViewport {
@@ -17,10 +20,11 @@ impl CaptureViewport {
         width: 1353,
         height: 761,
         dpr: 1.42,
+        settings: None,
     };
 
     /// Verify the four known same-display captures before rendering. Read
-    /// only viewport/locale metadata: nodes and images never provide textures.
+    /// viewport/locale and Settings structural bounds only, never textures.
     pub fn read_odin_layout_set(root: &Path) -> Result<Self, Box<dyn Error>> {
         const FILES: [&str; 4] = [
             "home.topbar.default.layout.json",
@@ -30,23 +34,35 @@ impl CaptureViewport {
         ];
         let root = root.canonicalize()?;
         let mut measured = None;
+        let mut settings = None;
         for name in FILES {
             let path = root.join(name).canonicalize()?;
             if path.parent() != Some(root.as_path()) {
                 return Err("layout sidecar must stay inside the reference directory".into());
             }
-            let viewport = Self::read_sidecar(&path)?;
-            if measured.is_some_and(|expected| expected != viewport) {
+            let bytes = Self::read_sidecar(&path)?;
+            let viewport = Self::from_sidecar(&bytes)?;
+            if measured.as_ref().is_some_and(|expected| expected != &viewport) {
                 return Err(
                     "Home, Library, Detail and Settings disagree about viewport or DPR".into(),
                 );
             }
+            if name == "settings.internet.default.layout.json" {
+                settings = SettingsCapture::parse(
+                    &bytes, viewport.width as f32, viewport.height as f32,
+                );
+                if settings.is_none() {
+                    return Err("expected matched Settings Internet layout geometry".into());
+                }
+            }
             measured = Some(viewport);
         }
-        measured.ok_or_else(|| "no measured viewport".into())
+        let mut viewport = measured.ok_or("no measured viewport")?;
+        viewport.settings = settings;
+        Ok(viewport)
     }
 
-    fn read_sidecar(path: &Path) -> Result<Self, Box<dyn Error>> {
+    fn read_sidecar(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
         const MAX_SIDECAR: u64 = 2 * 1024 * 1024;
         if !path
             .file_name()
@@ -65,7 +81,10 @@ impl CaptureViewport {
         if bytes.len() as u64 > MAX_SIDECAR {
             return Err("layout sidecar exceeds 2 MiB".into());
         }
-        Ok(Self::from_sidecar(&bytes)?)
+        if bytes.starts_with(b"\xef\xbb\xbf") {
+            bytes.drain(..3);
+        }
+        Ok(bytes)
     }
 
     pub(crate) fn from_sidecar(bytes: &[u8]) -> Result<Self, Box<dyn Error>> {
@@ -76,7 +95,7 @@ impl CaptureViewport {
         }
         let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
         let layout = serde_json::from_slice::<Layout>(bytes)?;
-        let Self { width, height, dpr } = layout.viewport;
+        let Self { width, height, dpr, .. } = layout.viewport;
         if !layout.lang.eq_ignore_ascii_case("zh-cn") {
             return Err("expected a Simplified Chinese capture layout".into());
         }
@@ -86,10 +105,10 @@ impl CaptureViewport {
         {
             return Err("viewport and DPR do not match the 1920x1080 frame".into());
         }
-        Ok(Self { width, height, dpr })
+        Ok(layout.viewport)
     }
 
-    pub fn dpr(self) -> f32 {
+    pub fn dpr(&self) -> f32 {
         self.dpr
     }
 }
