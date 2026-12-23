@@ -48,6 +48,7 @@ const SECTION_KEYS: [&str; 2] = [
 // Steam's pinned DOM class for the elevated Field container. Restrict it to
 // the Internet tabpanel, two known section boundaries, and button-role rows.
 const FIELD_CLASS: &str = "eKmEXJCm_lgme24Fp_HWt";
+const TAB_LABEL_CLASS: &str = "_4niDTAfIpKQoRx-CR_3K";
 
 pub(crate) fn label_keys() -> impl Iterator<Item = &'static str> {
     CATEGORIES
@@ -60,13 +61,86 @@ pub(crate) fn label_keys() -> impl Iterator<Item = &'static str> {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SettingsCapture {
     rail: Rect,
-    tabs: Vec<Rect>,
+    tabs: Vec<RailTab>,
     panel: Rect,
     title: Rect,
     wifi_field: Rect,
     wifi_switch: SwitchAppearance,
     sections: [Rect; 2],
-    network_fields: Vec<Rect>,
+    network_fields: Vec<AnonymousField>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RailTab {
+    row: Rect,
+    icon: Rect,
+    label: Rect,
+}
+
+impl RailTab {
+    fn parse(nodes: &[Node], row: Rect, width: f32, height: f32) -> Option<Self> {
+        let mut labels = boxes_in(nodes, row, width, height, |n| n.has(TAB_LABEL_CLASS));
+        let label = labels.pop()?;
+        if !labels.is_empty() {
+            return None;
+        }
+        let icons = root_svg_boxes(nodes, row, width, height);
+        let [icon]: [Rect; 1] = icons.try_into().ok()?;
+        if label.left() < icon.right() || label.height() <= 0.0 {
+            return None;
+        }
+        Some(Self { row, icon, label })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AnonymousField {
+    row: Rect,
+    // A button has no proven network identity just because it lives in the
+    // Internet panel. Only the pinned two-trailing-shapes signature gives
+    // evidence for the anonymous network-row presentation. No shape semantics,
+    // names, or values are inferred from those bounds.
+    label: Option<Rect>,
+}
+
+impl AnonymousField {
+    fn project(nodes: &[Node], row: Rect, width: f32, height: f32) -> Self {
+        let glyphs = root_svg_boxes(nodes, row, width, height);
+        let mut trailing: Vec<_> = glyphs
+            .iter()
+            .copied()
+            .filter(|r| r.left() >= row.center().x)
+            .collect();
+        trailing.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let leading: Vec<_> = glyphs
+            .iter()
+            .copied()
+            .filter(|r| r.left() < row.center().x)
+            .collect();
+        let label = if trailing.len() == 2 {
+            let first = trailing[0];
+            let second = trailing[1];
+            // Same measured peer glyph pattern: two similarly sized square
+            // boxes with space between, at the right edge of the field.
+            let square = |r: Rect| (r.width() - r.height()).abs() <= 1.0;
+            let matched = square(first)
+                && square(second)
+                && (first.width() - second.width()).abs() <= 1.0
+                && first.right() <= second.left()
+                && second.left() - first.right() <= 16.0
+                && row.right() - second.right() <= 16.0
+                && leading.len() <= 1;
+            let left = leading
+                .first()
+                .map_or(row.left() + 12.0, |icon| icon.right() + 10.0);
+            let right = first.left() - 12.0;
+            (matched && right > left)
+                .then(|| Rect::from_min_max(pos2(left, row.top()), pos2(right, row.bottom())))
+        } else {
+            None
+        };
+        Self { row, label }
+    }
 }
 
 /// A frozen paint-only checkbox silhouette. Deliberately no bool or command.
@@ -121,6 +195,8 @@ struct Node {
     #[serde(default)]
     role: String,
     #[serde(default)]
+    tag: String,
+    #[serde(default)]
     cls: String,
     rect: [f32; 4],
 }
@@ -171,9 +247,13 @@ impl SettingsCapture {
             if node.has("gpfocus") && selected.replace(tabs.len()).is_some() {
                 return None;
             }
-            tabs.push(rect);
+            tabs.push(RailTab::parse(nodes, rect, width, height)?);
         }
-        if tabs.len() != CATEGORIES.len() || selected != Some(INTERNET_INDEX) || !in_order(&tabs) {
+        let tab_bounds: Vec<Rect> = tabs.iter().map(|tab| tab.row).collect();
+        if tabs.len() != CATEGORIES.len()
+            || selected != Some(INTERNET_INDEX)
+            || !in_order(&tab_bounds)
+        {
             return None;
         }
 
@@ -197,25 +277,32 @@ impl SettingsCapture {
             return None;
         }
         let wifi_switch = SwitchAppearance::parse(nodes, wifi_field, width, height)?;
-        let network_fields = nodes
+        let field_bounds = nodes
             .iter()
             .filter(|n| n.role == "button" && n.has(FIELD_CLASS))
             .map(get)
             .collect::<Option<Vec<_>>>()?;
-        if network_fields.len() > 32
-            || !in_order(&network_fields)
-            || !network_fields.iter().all(|r| {
+        if field_bounds.len() > 32
+            || !in_order(&field_bounds)
+            || !field_bounds.iter().all(|r| {
                 within_column(panel, *r)
                     && r.top() >= sections[0].bottom()
                     && (r.bottom() <= sections[1].top() + 0.01
                         || r.top() >= sections[1].bottom() - 0.01)
             })
+        {
+            return None;
+        }
+        let network_fields: Vec<_> = field_bounds
+            .into_iter()
+            .map(|row| AnonymousField::project(nodes, row, width, height))
+            .collect();
+        if !network_fields
+            .iter()
+            .any(|f| f.label.is_some() && f.row.bottom() <= sections[1].top())
             || !network_fields
                 .iter()
-                .any(|r| r.bottom() <= sections[1].top())
-            || !network_fields
-                .iter()
-                .any(|r| r.top() >= sections[1].bottom())
+                .any(|f| f.label.is_some() && f.row.top() >= sections[1].bottom())
         {
             return None;
         }
@@ -253,9 +340,9 @@ impl SettingsCapture {
         // separator token only where there is evidence for a real group break.
         let rail_inset = (12.0 + 0.014 * body.width()).min(self.rail.width() * 0.22);
         for pair in self.tabs.windows(2) {
-            let gap = pair[1].top() - pair[0].bottom();
+            let gap = pair[1].row.top() - pair[0].row.bottom();
             if gap >= 8.0 {
-                let y = pair[0].bottom() + gap * 0.5;
+                let y = pair[0].row.bottom() + gap * 0.5;
                 rail_painter.rect_filled(
                     Rect::from_min_max(
                         pos2(self.rail.left() + rail_inset, y - 0.5),
@@ -268,20 +355,21 @@ impl SettingsCapture {
         }
 
         for (index, (&tab, &(key, icon))) in self.tabs.iter().zip(&CATEGORIES).enumerate() {
-            if !tab.intersects(body) {
+            let row = tab.row;
+            if !row.intersects(body) {
                 continue;
             }
             let active = index == INTERNET_INDEX;
             let ink = if active {
                 w::gradient(
                     &rail_painter,
-                    tab,
+                    row,
                     SpPalette::ACTIVE_TAB_BLUE_40,
                     Color32::TRANSPARENT,
                     true,
                 );
                 rail_painter.rect_filled(
-                    Rect::from_min_size(tab.min, vec2(1.0, tab.height())),
+                    Rect::from_min_size(row.min, vec2(1.0, row.height())),
                     CornerRadius::ZERO,
                     SpPalette::BLUE_8,
                 );
@@ -289,27 +377,23 @@ impl SettingsCapture {
             } else {
                 SpPalette::GREYNEUTRAL_12
             };
-            // Steam PageListItem focus growth uses the 12% CSS origin; the
-            // measured tab bounds and DPR transform do not change.
-            let zoom = if active { 1.1 } else { 1.0 };
-            let origin = tab.width() * 0.12;
-            let x_for = |offset: f32| tab.left() + origin + (offset - origin) * zoom;
+            // The actual label/icon boxes already contain focus growth. Use
+            // them directly in CSS coordinates, not a second inferred zoom.
             rail_painter.text(
-                pos2(x_for(rail_inset) + 11.5, tab.center().y),
+                tab.icon.center(),
                 Align2::CENTER_CENTER,
                 icon,
-                w::font(if active { 22.0 } else { 20.0 }),
+                w::font(tab.icon.width().min(tab.icon.height())),
                 ink,
             );
-            let x = x_for(rail_inset + 36.0);
             paint::line(
                 &rail_painter,
-                pos2(x, tab.center().y),
+                pos2(tab.label.left(), tab.label.center().y),
                 Align2::LEFT_CENTER,
                 tr_for_language(lang, key),
-                w::font(if active { 17.6 } else { 16.0 }),
+                w::font(16.0 * (tab.label.height() / 22.0).clamp(0.5, 2.0)),
                 ink,
-                tab.right() - x - 12.0,
+                tab.label.width(),
             );
         }
 
@@ -332,10 +416,11 @@ impl SettingsCapture {
             SpPalette::HIGH_EMPHASIS,
         );
 
-        for &row in self
+        for row in self
             .network_fields
             .iter()
-            .chain(std::iter::once(&self.wifi_field))
+            .map(|f| f.row)
+            .chain(std::iter::once(self.wifi_field))
         {
             if row.intersects(body) {
                 panel_painter.rect_filled(row, CornerRadius::same(2), SpPalette::GREYNEUTRAL_6);
@@ -352,29 +437,33 @@ impl SettingsCapture {
         );
         // Present the measured switch shape, but do not imply that its snapshot
         // position establishes a live radio state. Its state label is explicit.
-        self.wifi_switch.paint(&panel_painter);
         let switch_left = self.wifi_switch.track.left() - 12.0;
         let status_width = switch_left - self.wifi_field.center().x;
-        if status_width > 0.0 {
+        let state_label = tr_for_language(lang, WIFI_UNVERIFIED_KEY);
+        let state_font = w::font(16.0);
+        // Never paint a possibly ambiguous switch by itself when the explicit
+        // unverified label cannot fit in the measured body.
+        let state_galley = panel_painter.layout_no_wrap(
+            state_label.to_owned(),
+            state_font.clone(),
+            SpPalette::GREYNEUTRAL_12,
+        );
+        if status_width >= state_galley.size().x {
+            self.wifi_switch.paint(&panel_painter);
             paint::line(
                 &panel_painter,
                 pos2(switch_left, self.wifi_field.center().y),
                 Align2::RIGHT_CENTER,
-                tr_for_language(lang, WIFI_UNVERIFIED_KEY),
-                w::font(16.0),
+                state_label,
+                state_font,
                 SpPalette::GREYNEUTRAL_12,
                 status_width,
             );
         }
 
-        for &row in &self.network_fields {
-            if row.intersects(body) && row.width() > 24.0 {
-                draw(
-                    Rect::from_min_max(row.min + vec2(12.0, 0.0), row.max - vec2(12.0, 0.0)),
-                    ANONYMOUS_NETWORK_KEY,
-                    w::font(16.0),
-                    ink,
-                );
+        for field in &self.network_fields {
+            if let Some(label) = field.label.filter(|label| label.intersects(body)) {
+                draw(label, ANONYMOUS_NETWORK_KEY, w::font(16.0), ink);
             }
         }
         for (&rect, key) in self.sections.iter().zip(SECTION_KEYS) {
@@ -390,6 +479,37 @@ fn contains_box(outer: Rect, inner: Rect) -> bool {
         && inner.right() <= outer.right() + 0.01
         && inner.top() >= outer.top() - 0.01
         && inner.bottom() <= outer.bottom() + 0.01
+}
+
+fn boxes_in(
+    nodes: &[Node],
+    outer: Rect,
+    width: f32,
+    height: f32,
+    matches: impl Fn(&Node) -> bool,
+) -> Vec<Rect> {
+    nodes
+        .iter()
+        .filter(|n| matches(n))
+        .filter_map(|n| n.rect(width, height))
+        .filter(|r| contains_box(outer, *r))
+        .collect()
+}
+
+fn root_svg_boxes(nodes: &[Node], outer: Rect, width: f32, height: f32) -> Vec<Rect> {
+    let boxes = boxes_in(nodes, outer, width, height, |n| n.tag == "svg");
+    let area = |r: Rect| r.width() * r.height();
+    // A nested SVG (e.g. the Downloads rail glyph) belongs to the outer
+    // silhouette. Counting it as a peer would misclassify the control.
+    boxes
+        .iter()
+        .copied()
+        .filter(|r| {
+            !boxes
+                .iter()
+                .any(|q| area(*q) > area(*r) && contains_box(*q, *r))
+        })
+        .collect()
 }
 
 fn unique_box(
@@ -421,7 +541,11 @@ mod tests {
     use serde_json::{Value, json};
 
     fn node(role: &str, class: &str, rect: [f32; 4]) -> Value {
-        json!({"role": role, "cls": class, "rect": rect})
+        json!({"role": role, "tag": "div", "cls": class, "rect": rect})
+    }
+
+    fn svg(rect: [f32; 4]) -> Value {
+        json!({"tag": "svg", "rect": rect})
     }
 
     fn evidence() -> Vec<Value> {
@@ -455,6 +579,20 @@ mod tests {
                 [0.0, 40.0 + index as f32 * 42.0, 250.0, 42.0],
             ));
         }
+        for index in 0..CATEGORIES.len() {
+            let y = 40.0 + index as f32 * 42.0;
+            nodes.push(svg([32.5, y + 11.0, 20.0, 20.0]));
+            nodes.push(node("", TAB_LABEL_CLASS, [68.5, y + 10.0, 171.5, 22.0]));
+        }
+        // Nested SVG is not counted as a different rail icon.
+        nodes.push(svg([37.0, 40.0 + 14.0 * 42.0 + 14.0, 10.5, 11.0]));
+        for y in [208.0, 314.5] {
+            nodes.push(svg([1420.0, y + 9.0, 24.0, 24.0]));
+            nodes.push(svg([1452.0, y + 9.0, 24.0, 24.0]));
+        }
+        nodes.push(svg([302.0, 221.0, 20.0, 20.0]));
+        // A button with no observed network glyph structure is not a network.
+        nodes.push(node("button", FIELD_CLASS, [290.0, 367.0, 1200.0, 44.0]));
         nodes.extend([
             node("checkbox", "", [1430.0, 114.0, 38.0, 22.0]),
             node("", TOGGLE_TRACK_CLASS, [1430.0, 114.0, 38.0, 22.0]),
@@ -478,8 +616,13 @@ mod tests {
         let projected = project(nodes).unwrap();
         assert_eq!(projected, baseline);
         assert_eq!(projected.rail.width(), 250.0);
-        assert_eq!(projected.network_fields.len(), 2);
-        assert_eq!(projected.network_fields[1].top(), 314.5);
+        assert_eq!(projected.network_fields.len(), 3);
+        assert_eq!(projected.network_fields[1].row.top(), 314.5);
+        assert_eq!(projected.network_fields[0].label.unwrap().left(), 332.0);
+        assert_eq!(projected.network_fields[1].label.unwrap().left(), 302.0);
+        assert!(projected.network_fields[2].label.is_none());
+        assert_eq!(projected.tabs[0].label.left(), 68.5);
+        assert_eq!(projected.tabs[14].icon.width(), 20.0);
         // Same CSS projection on the alternative 1.25 DPR viewport: convert
         // once in the compositor, not in the Settings specific layout.
         assert_eq!(projected.rail.width() * 1.25, 312.5);
@@ -498,6 +641,41 @@ mod tests {
         let mut mixed_sections = evidence();
         mixed_sections[6]["rect"] = json!([290.0, 256.0, 1200.0, 46.5]);
         assert!(project(mixed_sections).is_none());
+    }
+
+    #[test]
+    fn missing_rail_label_or_network_peer_geometry_fails_closed() {
+        let mut missing = evidence();
+        missing.retain(|n| {
+            n["cls"].as_str() != Some(TAB_LABEL_CLASS) || n["rect"][1].as_f64() != Some(50.0)
+        });
+        assert!(project(missing).is_none());
+
+        let mut no_peer = evidence();
+        no_peer
+            .retain(|n| n["tag"].as_str() != Some("svg") || n["rect"][0].as_f64() != Some(1452.0));
+        assert!(project(no_peer).is_none());
+
+        // More unidentified button geometry is not promoted to a network row.
+        let mut unknown = evidence();
+        unknown.push(node("button", FIELD_CLASS, [290.0, 417.0, 1200.0, 44.0]));
+        let capture = project(unknown).unwrap();
+        assert_eq!(
+            capture
+                .network_fields
+                .iter()
+                .filter(|f| f.label.is_some())
+                .count(),
+            2
+        );
+        assert_eq!(
+            capture
+                .network_fields
+                .iter()
+                .filter(|f| f.label.is_none())
+                .count(),
+            2
+        );
     }
 
     #[test]
