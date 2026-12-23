@@ -3330,14 +3330,35 @@ pub mod art {
         }
     }
 
-    fn preferred_paths<'a>(language: &str, paths: &'a [(String, String)]) -> Vec<&'a str> {
-        let mut candidates = Vec::new();
-        for locale in [language, "english", ""] {
+    fn grouped_paths<'a>(language: &str, paths: &'a [(String, String)]) -> [Vec<&'a str>; 3] {
+        let mut seen = Vec::new();
+        [language, "english", ""].map(|locale| {
+            let mut group = Vec::new();
             for (_, path) in paths.iter().filter(|(key, _)| key == locale) {
-                if !candidates.contains(&path.as_str()) { candidates.push(path.as_str()); }
+                let path = path.as_str();
+                if !seen.contains(&path) {
+                    seen.push(path);
+                    group.push(path);
+                }
             }
-        }
-        candidates
+            group
+        })
+    }
+
+    fn preferred_paths<'a>(language: &str, paths: &'a [(String, String)]) -> Vec<&'a str> {
+        grouped_paths(language, paths).into_iter().flatten().collect()
+    }
+
+    /// The same validated per-app catalog paths as the CDN resolver, grouped
+    /// as current, English, and default so each local tier can try its names
+    /// before moving on to the next locale.
+    pub fn catalog_paths_by_locale(id: AppId, file: &'static str, locale: &str) -> [Vec<String>; 3] {
+        PATHS.read().ok().and_then(|map| match map.as_ref()?.get(&(id, file))? {
+            SlotPaths::Direct(path) => Some([Vec::new(), Vec::new(), vec![path.clone()]]),
+            SlotPaths::Localized { paths, .. } => {
+                Some(grouped_paths(locale, paths).map(|group| group.into_iter().map(str::to_owned).collect()))
+            }
+        }).unwrap_or_default()
     }
 
     /// The same safe relative paths used for CDN lookups, in local-cache order.

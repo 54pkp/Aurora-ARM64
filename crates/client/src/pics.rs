@@ -1052,6 +1052,11 @@ mod tests {
         model::art::replace_catalog(std::iter::once((id, app.artwork.as_slice())), || "schinese");
         let paths = model::art::catalog_paths(id, "library_600x900.jpg");
         assert_eq!(paths, ["zh/library_capsule_schinese.jpg", "zh/library_capsule_schinese_2x.jpg", "en/library_600x900_2x.jpg"]);
+        let local = model::art::catalog_paths_by_locale(id, "library_600x900.jpg", "schinese");
+        assert_eq!(local[0], paths[..2]);
+        assert_eq!(local[1], paths[2..]);
+        assert!(local[2].is_empty());
+        assert!(model::art::catalog_paths_by_locale(id, "header.jpg", "schinese").iter().all(Vec::is_empty));
         let chain = model::art::candidate_urls(&model::art::capsule(id)).unwrap();
         assert_eq!(chain.len(), 7);
         assert!(chain.iter().all(|url| !url.ends_with("/header.jpg")));

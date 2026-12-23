@@ -255,9 +255,7 @@ fn portrait_filename(name: &str) -> bool {
     })
 }
 
-fn exact_cached_portrait(dir: &Path, app: model::AppId, url: &str) -> Option<String> {
-    let prefix = format!("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{app}/");
-    let relative = url.split(['?', '#']).next()?.strip_prefix(prefix.as_str())?;
+fn exact_cached_portrait(dir: &Path, relative: &str) -> Option<String> {
     let (parent, filename) = match relative.split_once('/') {
         Some((folder, file)) if !folder.is_empty() && folder.len() <= 128
             && folder.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) =>
@@ -273,7 +271,9 @@ fn exact_cached_portrait(dir: &Path, app: model::AppId, url: &str) -> Option<Str
     valid_portrait(parent.join(filename))
 }
 
-fn portrait_file(root: &Path, account: u32, app: model::AppId, lang: &str, url: &str) -> Option<String> {
+fn portrait_file(
+    root: &Path, account: u32, app: model::AppId, lang: &str, catalog: &[Vec<String>; 3],
+) -> Option<String> {
     if app == 0 || !root.is_absolute() { return None; }
     if account != 0 {
         let mut grid = root.to_owned();
@@ -291,9 +291,12 @@ fn portrait_file(root: &Path, account: u32, app: model::AppId, lang: &str, url: 
     let cache = library_cache(root)?;
     let dir = cache.join(app.to_string());
     let safe_dir = plain_dir(&dir);
-    if safe_dir && let Some(value) = exact_cached_portrait(&dir, app, url) {
-        return Some(value);
-    }
+    // The catalog is already scoped to this app and capsule slot.
+    let exact = |paths: &[String]| {
+        if !safe_dir { return None; }
+        paths.iter().find_map(|relative| exact_cached_portrait(&dir, relative))
+    };
+    if let Some(value) = exact(&catalog[0]) { return Some(value); }
     // Probe only bounded, ordinary app-owned folders. Flat and nested files
     // use the same locale order; never roam other app or userdata directories.
     let mut hashes = Vec::new();
@@ -317,7 +320,9 @@ fn portrait_file(root: &Path, account: u32, app: model::AppId, lang: &str, url: 
             return Some(value);
         }
     }
-    named_cached_portrait(&cache, &dir, safe_dir, &hashes, app, "english")
+    exact(&catalog[1])
+        .or_else(|| named_cached_portrait(&cache, &dir, safe_dir, &hashes, app, "english"))
+        .or_else(|| exact(&catalog[2]))
         .or_else(|| named_cached_portrait(&cache, &dir, safe_dir, &hashes, app, ""))
 }
 
@@ -353,7 +358,7 @@ pub(in super::super) fn portrait_urls(
         return vec![remote];
     };
     if !rect.intersect(ui.clip_rect()).is_positive() { return Vec::new(); }
-    let lang = i18n::language().steam_name();
+    let lang = client::ipc::preferred_steam_ui_language().unwrap_or_else(|| i18n::language().steam_name());
     #[derive(Clone)]
     enum Lookup { Pending, Checked(Option<String>) }
     type Entry = (Instant, Lookup);
@@ -374,7 +379,8 @@ pub(in super::super) fn portrait_urls(
     let root = root.to_owned();
     let ctx = ui.ctx().clone();
     runtime.spawn_blocking(move || {
-        let local = portrait_file(&root, account, app, lang, &remote);
+        let catalog = model::art::catalog_paths_by_locale(app, "library_600x900.jpg", lang);
+        let local = portrait_file(&root, account, app, lang, &catalog);
         ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Checked(local))));
         drop(permit);
         ctx.request_repaint();
@@ -494,16 +500,39 @@ mod tests {
         image.save(grid.join("42p.png")).unwrap();
         image.save(hashed.join("library_capsule_schinese_2x.jpg")).unwrap();
         image.save(nested.join("library_600x900_english.jpg")).unwrap();
-        let valid = format!("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/42/{hash}/library_capsule_schinese_2x.jpg?t=5");
-        assert!(portrait_file(root, 7, 42, "schinese", &valid).unwrap().ends_with("/userdata/7/config/grid/42p.png"));
-        assert!(portrait_file(root, 8, 42, "schinese", &valid).unwrap().ends_with("/library_capsule_schinese_2x.jpg"));
-        assert!(portrait_file(root, 8, 42, "schinese", "").unwrap().ends_with("/library_capsule_schinese_2x.jpg"));
-        assert!(portrait_file(root, 8, 42, "french", "").unwrap().ends_with("/library_600x900_english.jpg"));
-        assert!(portrait_file(root, 7, 43, "schinese", &valid).is_none());
-        let foreign = valid.replace("/42/", "/43/");
-        assert!(exact_cached_portrait(&nested, 42, &foreign).is_none());
-        let traversal = valid.replace(&hash, "%2e%2e");
-        assert!(exact_cached_portrait(&nested, 42, &traversal).is_none());
+        // A valid exact relative path that the generic hex-folder scan
+        // cannot discover, so the result proves the second exact candidate.
+        let specific = nested.join("locale-exact");
+        std::fs::create_dir_all(&specific).unwrap();
+        image.save(specific.join("library_capsule_schinese_2x.jpg")).unwrap();
+        let valid = "locale-exact/library_capsule_schinese_2x.jpg".to_owned();
+        let catalog = [
+            vec!["missing/library_capsule_schinese.jpg".into(), valid.clone()],
+            vec!["library_600x900_english.jpg".into()],
+            Vec::new(),
+        ];
+        let only_english = [Vec::new(), catalog[1].clone(), Vec::new()];
+        assert!(portrait_file(root, 7, 42, "schinese", &catalog).unwrap().ends_with("/userdata/7/config/grid/42p.png"));
+        // A missing first catalog path must not hide the second real portrait.
+        assert!(portrait_file(root, 8, 42, "schinese", &catalog).unwrap().ends_with("/locale-exact/library_capsule_schinese_2x.jpg"));
+        // Even when the catalog only knows English, prefer a named local match
+        // for the active language. Without such a match prefer English.
+        assert!(portrait_file(root, 8, 42, "schinese", &only_english).unwrap().ends_with("/library_capsule_schinese_2x.jpg"));
+        assert!(portrait_file(root, 8, 42, "french", &only_english).unwrap().ends_with("/library_600x900_english.jpg"));
+        assert!(portrait_file(root, 7, 43, "schinese", &catalog).is_none());
+        assert!(exact_cached_portrait(&nested, &format!("https://example.invalid/43/{valid}")).is_none());
+        assert!(exact_cached_portrait(&nested, &valid.replace("locale-exact", "%2e%2e")).is_none());
+
+        // The legacy flat current-language asset still outranks the fully
+        // specified English path for the same game.
+        let other = root.join("appcache/librarycache/44");
+        std::fs::create_dir_all(&other).unwrap();
+        image.save(other.join("library_600x900_english.jpg")).unwrap();
+        image.save(other.with_file_name("44_library_600x900_schinese.jpg")).unwrap();
+        assert!(portrait_file(root, 8, 44, "schinese", &only_english).unwrap()
+            .ends_with("/44_library_600x900_schinese.jpg"));
+        assert!(portrait_file(root, 8, 44, "french", &only_english).unwrap()
+            .ends_with("/44/library_600x900_english.jpg"));
     }
 
     #[test]
