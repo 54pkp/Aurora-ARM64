@@ -1391,8 +1391,12 @@ fn draw_odin_home_tab_row(
             if idx == active {
                 p.rect_filled(pill, primitives::corner_radius(pill.height() * 0.5),
                     Color32::from_white_alpha(38));
+                // The scrolled Home news pane uses white ink for the
+                // selected tab while the content, not the tab, owns focus.
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(220, 222, 223)
             }
-            Color32::from_rgb(220, 222, 223)
         } else if idx == active {
             SpPalette::GREYNEUTRAL_12
         } else {
@@ -1448,7 +1452,9 @@ fn draw_odin_home_tab_row(
             let icon_center = pos2(badge.left() + ink_addon.badge_pad + 0.5 * icon_w, cy);
             if reference {
                 let icon = Rect::from_center_size(icon_center, vec2(icon_w, icon_w));
-                paint_odin_home_friend_silhouettes(p, icon, Color32::from_rgb(169, 171, 174));
+                // The pinned pane is not dimmed like the first-screen legend.
+                let icon_ink = if news { badge_ink } else { Color32::from_rgb(169, 171, 174) };
+                paint_odin_home_friend_silhouettes(p, icon, icon_ink);
             } else {
                 p.text(icon_center, Align2::CENTER_CENTER, icons::USERS, w::font(icon_w), badge_ink);
             }
@@ -5249,9 +5255,23 @@ mod tests {
             assert!(shapes.iter().any(|s| matches!(s, Shape::Circle(c)
                 if c.fill == Color32::from_rgb(26, 159, 255)
                     && (c.radius * 2.0 - 14.2).abs() < 0.01)));
-            assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
-                if r.fill == Color32::from_rgb(35, 108, 57)
-                    && (r.rect.height() - 31.24).abs() < 0.01)));
+            let news_label_ink = if owned { Color32::from_rgb(35, 38, 46) } else { Color32::WHITE };
+            let idle_ink = Color32::from_rgb(220, 222, 223);
+            for (label, ink) in [("News", news_label_ink), ("Friends", idle_ink), ("12", idle_ink)] {
+                assert!(shapes.iter().any(|s| matches!(s, Shape::Text(t)
+                    if t.galley.job.text == label && t.fallback_color == ink)), "{label}");
+            }
+            let badge = shapes.iter().find_map(|s| match s {
+                Shape::Rect(r) if r.fill == Color32::from_rgb(35, 108, 57)
+                    && (r.rect.height() - 31.24).abs() < 0.01 => Some(r.rect),
+                _ => None,
+            }).expect("idle friend badge");
+            assert!(hits[1].contains_rect(badge));
+            assert_eq!(shapes.iter().filter(|s| matches!(s, Shape::Circle(c)
+                if c.fill == idle_ink && badge.contains(c.center))).count(), 2);
+            assert_eq!(shapes.iter().filter(|s| matches!(s, Shape::Path(p)
+                if p.fill == idle_ink && p.points.iter().all(|&point| badge.contains(point))))
+                .count(), 2);
         }
     }
 
