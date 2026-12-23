@@ -825,8 +825,9 @@ function back(){
 async function boot(data){
   if(started||!alive)return;
   started=true;
-  const {source,storage,qaArmadaDeviceTrace,...config}=data;
+  const {source,storage,qaArmadaDeviceTrace,armadaPanelSupportGuard,...config}=data;
   context=Object.freeze(config);
+  if(hostToken && armadaPanelSupportGuard===true)rpc.requireTypedArmadaPanelSupport();
   if(hostToken && qaArmadaDeviceTrace===true)rpc.setDeviceConfigObserver((id,kind)=>{
     send({type:"warning",code:"qa_armada_device_result",id,class:kind});
   });

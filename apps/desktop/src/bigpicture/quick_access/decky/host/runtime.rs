@@ -3469,11 +3469,22 @@ async fn run_inner(
             && !fixture && session.is_some() && info["syntheticOnly"] != true
             && std::env::var_os("AURORA_QA_ARMADA_DEVICE_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
             && crate::bigpicture::qa_state::qa_state_target().is_some();
+        // The audited Armada renderer uses truthiness for one hardware flag.
+        // Scope its reply-shape adapter to this verified native Loader view;
+        // it does not authorize a call, provide a capability, or make a probe.
+        let armada_panel_support_guard = bridge_eligible
+            && plugin.name == ARMADA_PLUGIN
+            && plugin.version.as_deref() == Some("0.1.0")
+            && plugin.api_version == Some(1);
         let mut data = info.clone();
-        // Only native opt-in may enable reporting; never inherit an untrusted plugin option.
+        // Never inherit these host-owned options from the plugin context.
         if let Some(obj) = data.as_object_mut() {
             obj.remove("qaFocusExport");
             obj.remove("qaArmadaDeviceTrace");
+            obj.remove("armadaPanelSupportGuard");
+            if armada_panel_support_guard {
+                obj.insert("armadaPanelSupportGuard".into(), Value::Bool(true));
+            }
             if armada_qa {
                 obj.insert("qaArmadaDeviceTrace".into(), Value::Bool(true));
             }

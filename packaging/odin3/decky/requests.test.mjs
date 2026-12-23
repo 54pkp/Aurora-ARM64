@@ -123,6 +123,38 @@ test("P02b.05 keeps typed device-config, missing and malformed values distinct",
   }
 });
 
+test("P02b.05 Armada view drops malformed support only on its own no-arg getter",async()=>{
+  const {api,messages}=testBridge(), observed=[];
+  api.setDeviceConfigObserver((...entry)=>observed.push(entry));
+  const early=api.request("get_device_config",[]);
+  api.requireTypedArmadaPanelSupport();
+  const malformed={panelCalibrationSupported:"false",chargingFanSupported:true};
+  api.reply({id:1,result:malformed});
+  assert.deepEqual(await early,malformed); // Policy is bound when a call is sent.
+  async function settle(method,args,result,type){
+    const pending=api.request(method,args,type);
+    const {id}=messages.at(-1);
+    api.reply({id,result});
+    return await pending;
+  }
+  for(const args of [[],{}]){
+    assert.deepEqual(await settle("get_device_config",args,malformed),{chargingFanSupported:true});
+    assert.equal(observed.at(-1)[1],"wrong-type"); // QA still sees the received bit.
+  }
+  for(const value of ["true",1,{},[],null]){
+    assert.deepEqual(await settle("get_device_config",[],{panelCalibrationSupported:value}),{});
+  }
+  for(const result of [
+    {panelCalibrationSupported:true},{panelCalibrationSupported:false},{},
+    {device:{panelCalibrationSupported:true}},null,
+  ])assert.deepEqual(await settle("get_device_config",[],result),result);
+  assert.deepEqual(await settle("get_device_config",[true],malformed),malformed);
+  assert.deepEqual(await settle("get_device_config",{other:true},malformed),malformed);
+  assert.deepEqual(await settle("get_device_config",[],malformed,"service"),malformed);
+  assert.deepEqual(await settle("get_initial_config",[],malformed),malformed);
+  assert.equal(malformed.panelCalibrationSupported,"false");
+});
+
 test("P02b.05 an explicit device-config failure never becomes a result",async()=>{
   for(const error of ["Plugin call failed","Confirmation timed out"]){
     const {api,messages,jobs}=testBridge();

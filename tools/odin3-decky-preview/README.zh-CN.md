@@ -68,7 +68,9 @@ Node.js 20+。输入只认 qa-dsh41 `SHA256SUMS.txt` 登记的原字节，拒绝
 
 本分支 `loader/standard.rs` 的 Loader 通用结果拆包及 `host/runtime.rs` 的通用回包不删改顶层 `panelCalibrationSupported`；Armada 特殊投影只针对 `get_initial_config`。合成 true 会让原装子回调构建 `display.label`，false（包括本仓预览假设备值）、缺失、嵌套 true、0 都不构建；错误和超时无成功设备对象。原装用 JS 真值判断，错误类型字符串 `"false"` 反而会构建，不能当布尔证据。显式 `loaded=false` 和非对象分支不调用子回调，不能从成功 RPC 推导页面已加载。
 
-qa-dsh41 只归档了行不可见、独立命令的 `supported=true` 和插件源码读取；`get_device_config` 的同次结果缺失。插件 `get_device_config` 通过 `build_device_config`，捕获的 `panel_calibration` 失败路径可退回 false，独立读数不能排除这条路径。宿主降级提示也不能替代设备回包证据。**P02b.05 仍 BLOCKED，无产品补丁。** 下次授权 QA 固定同一构建/插件、后端进程和同一视图代际：自然触发无参读取，记录匿名 ID/顺序、Loader 与渲染器分类（仅 true/false/缺失/错型/失败/超时）、回包后的 `device` 存在及 `hasDeviceConfig` 与行结果。Loader false 再查该次 helper 退出/支持类别；两侧 true 则查原装状态交接及实际行。不要记录原回包、直调 RPC、强造条目或点保存。
+qa-dsh41 只归档了行不可见、独立命令的 `supported=true` 和插件源码读取；`get_device_config` 的同次结果缺失。插件 `get_device_config` 通过 `build_device_config`，捕获的 `panel_calibration` 失败路径可退回 false，独立读数不能排除这条路径。宿主降级提示也不能替代设备回包证据。**P02b.05 仍 BLOCKED，缺行的现场原因未归因。** 下次授权 QA 固定同一构建/插件、后端进程和同一视图代际：自然触发无参读取，记录匿名 ID/顺序、Loader 与渲染器分类（仅 true/false/缺失/错型/失败/超时）、回包后的 `device` 存在及 `hasDeviceConfig` 与行结果。Loader false 再查该次 helper 退出/支持类别；两侧 true 则查原装状态交接及实际行。不要记录原回包、直调 RPC、强造条目或点保存。
+
+本分支新增窄回包适配：仅经原生文档桥和已验证 Loader 会话的 Armada Control 0.1.0/API 1，原装自身无参 get_device_config（位置参数或旧式空对象）成功结果的顶层错型支持位被忽略。布尔真/假、缺失、嵌套对象和其余字段照传，失败、跨视图、权限及设置行为不变。默认关闭的 QA trace 仍记录适配前的接收分类；重放分别检查原始及适配后 JSX，不生成设备支持。它阻止错型假阳性，不能把同次回包缺失/false 修成 true。
 
 ### 授权实机 QA：原装行 → 弹窗 → 两档分别取消与恢复
 

@@ -121,12 +121,13 @@ function replayOriginalCancel(cancel, scenario) {
     .runInContext(context, { timeout: 250 }));
 }
 
-async function rendererReply(scenario) {
+async function rendererReply(scenario, guard = false) {
   let fire;
   const sent = [];
   const rpc = requests(msg => sent.push(msg), {
     setTimeout(fn) { fire = fn; return 1; }, clearTimeout() { fire = undefined; },
   });
+  if (guard) rpc.requireTypedArmadaPanelSupport();
   try {
     const promise = rpc.request(method, []).then(
       result => ({ status: "ok", result }),
@@ -194,6 +195,21 @@ async function run(path) {
     assert.equal(outcome.modalRouted, scenario.name === "boolean-true", scenario.name);
     observations.push({ case: scenario.name, bit, ...outcome });
   }
+  const guarded = [];
+  for (const scenario of cases) {
+    const reply = await rendererReply(scenario, true);
+    assert.equal(reply.status, scenario.status ?? "ok", scenario.name);
+    if (reply.status !== "ok") {
+      guarded.push({ case: scenario.name, reply: reply.status, row: "child-not-evaluated", modalRouted: false });
+      continue;
+    }
+    const expected = scenario.bit === "wrong-type" ? {} : scenario.result;
+    assert.deepEqual(reply.result, expected, scenario.name);
+    const outcome = renderOriginal(original, reply.result, scenario.loaded);
+    assert.equal(outcome.row, scenario.bit === "wrong-type" ? noRow : scenario.row, scenario.name);
+    assert.equal(outcome.modalRouted, scenario.name === "boolean-true", scenario.name);
+    guarded.push({ case: scenario.name, bit: support(reply.result), ...outcome });
+  }
   const baseline = { frame_len_60: 2006, frame_len_120: 56 };
   const cancelCases = [
     { name: "unchanged", live: { ...baseline }, writes: [] },
@@ -211,7 +227,8 @@ async function run(path) {
     return { case: name, simulatedRestoreWrites: got.writes.length, restored, closed: got.closed === 1 };
   });
   console.log(JSON.stringify({ evidence: "archived-original-excerpts+synthetic-replies",
-    archiveSha256: expectedSha, cases: observations, cancellation, uiAcceptance: "BLOCKED" }, null, 2));
+    archiveSha256: expectedSha, cases: observations, guardedCases: guarded,
+    cancellation, uiAcceptance: "BLOCKED" }, null, 2));
 }
 
 try {
