@@ -1535,18 +1535,22 @@ mod tests {
     #[test]
     fn local_policy_epoch_distinguishes_verified_absence_and_revocation_without_creating_records() {
         let tmp = tempfile::tempdir().unwrap();
+        // tempfile::tempdir() inherits the default (often 0755) directory mode,
+        // and the grant store correctly refuses a non-private config root.
+        // Use a child that epoch() creates with 0700, as the other grants tests do.
+        let root = tmp.path().join("config");
         let owner = 76561198022224444;
         let p = plugin("Armada Store", Some("0.2.0"), false);
-        let s = scope_at(tmp.path(), owner, &p, &code_a());
-        let path = owner_path(tmp.path(), owner);
+        let s = scope_at(&root, owner, &p, &code_a());
+        let path = owner_path(&root, owner);
         assert_eq!(s.policy_epoch(), Some(None));
         assert!(!path.exists());
         let epoch = s.epoch().unwrap();
         assert_eq!(s.policy_epoch(), Some(Some(epoch)));
         assert!(s.remember("get_catalog", &[], epoch, || true).is_ok());
-        let entries = list_in(tmp.path(), owner).unwrap();
+        let entries = list_in(&root, owner).unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(revoke_in_outcome(tmp.path(), owner, &entries[0].id), RevokeOutcome::Removed);
+        assert_eq!(revoke_in_outcome(&root, owner, &entries[0].id), RevokeOutcome::Removed);
         assert_ne!(s.policy_epoch(), Some(Some(epoch)));
     }
 
