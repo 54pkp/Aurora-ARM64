@@ -21,7 +21,7 @@
 //! - Recent-sort portrait tiles may show their account-scoped play date below the cover.
 
 #[path = "gap15.rs"]
-mod gap15;
+pub(super) mod gap15;
 #[cfg(test)]
 #[path = "gap16_filter.rs"]
 mod gap16_filter;
@@ -645,7 +645,7 @@ struct LibraryDrawInput<'a> {
     gallery_contrast: Option<bool>,
     strip_unit: Option<f32>,
     shelf: Option<gap15::Reference<'a>>,
-    game_art: Option<gap15::ArtRoot<'a>>,
+    game_art: Option<gap15::PortraitArt<'a>>,
     /// Separate production path for a settled, disabled sort background.
     sort_backdrop_contrast: Option<bool>,
 }
@@ -787,7 +787,9 @@ pub(crate) fn draw(
             gallery_contrast,
             strip_unit,
             shelf,
-            game_art: (!f.app.demo).then_some((&f.app.local.steam_root, f.app._rt.handle())),
+            game_art: (!f.app.demo).then_some((
+                &f.app.local.steam_root, f.app._rt.handle(), model::steam_id_to_account(f.app.state.steam_id),
+            )),
             sort_backdrop_contrast,
         },
         model,
@@ -1837,13 +1839,13 @@ fn draw_capsule_grid(
         |high_contrast| !high_contrast,
     );
     let mut backdrop = SortBackdropSoftening::new(sort_open, may_soften, s);
-    // A normal Odin gallery can show the whole real landscape Header when
-    // a portrait is missing. Modal, accessible and legacy art paths stay put.
-    let whole_header = input.gallery_contrast == Some(false)
+    // The ordinary Odin gallery keeps its quieter edge on ready portraits.
+    // Modal, accessible and legacy paint styles stay distinct.
+    let quiet_portrait_edge = input.gallery_contrast == Some(false)
         && bp.library_filter_drawer.is_none();
     // The W135 six-column All Games reference dims only stable portrait artwork,
     // not newly focused items, badges, headers, fewer-column galleries, or placeholders.
-    let gap5_idle = whole_header && ui.is_enabled() && (reference.is_some()
+    let gap5_idle = quiet_portrait_edge && ui.is_enabled() && (reference.is_some()
         || (model.active_tab == LibraryTab::AllGames && cols == 6
             && super::gap5_picker::unit(bp,ui,ui.ctx().content_rect(),s).is_some()));
     // Pass 1: Paint ALL unfocused `2:3` capsules first.
@@ -1858,7 +1860,7 @@ fn draw_capsule_grid(
         let shown = paint_shelf_or_capsule(
             input.shelf, input.game_art, ui, rect, item, hit,
             LibraryPosterPaint {
-                spread, whole_header: whole_header && !item.soundtrack, dimmed_sort_backdrop,
+                spread, quiet_portrait_edge: quiet_portrait_edge && !item.soundtrack, dimmed_sort_backdrop,
             },
             SpCapsuleStyle {
                 glow_alpha: 0.0,
@@ -1894,7 +1896,7 @@ fn draw_capsule_grid(
         let shown = paint_shelf_or_capsule(
             input.shelf, input.game_art, ui, rect, item, hit,
             LibraryPosterPaint {
-                spread, whole_header: whole_header && !item.soundtrack, dimmed_sort_backdrop,
+                spread, quiet_portrait_edge: quiet_portrait_edge && !item.soundtrack, dimmed_sort_backdrop,
             },
             SpCapsuleStyle {
                 glow_alpha: if spread > 0.0 { 0.0 } else { 0.35 },
@@ -2096,13 +2098,13 @@ fn paint_recent_date_strip(
 
 struct LibraryPosterPaint {
     spread: f32,
-    whole_header: bool,
+    quiet_portrait_edge: bool,
     dimmed_sort_backdrop: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_shelf_or_capsule(
-    scene: Option<gap15::Reference<'_>>, game_art: Option<gap15::ArtRoot<'_>>, ui: &Ui, rect: Rect, item: &LibraryCapsuleItem, hit: &Hit,
+    scene: Option<gap15::Reference<'_>>, game_art: Option<gap15::PortraitArt<'_>>, ui: &Ui, rect: Rect, item: &LibraryCapsuleItem, hit: &Hit,
     poster: LibraryPosterPaint, style: SpCapsuleStyle, s: f32, idle: bool,
 ) -> Rect {
     if let Some(scene) = scene.filter(|r| r.grid.album && item.soundtrack) {
@@ -2143,53 +2145,32 @@ fn paint_game_capsule(
 
 #[allow(clippy::too_many_arguments)]
 fn paint_game_capsule_scoped(ui: &Ui, rect: Rect, item: &LibraryCapsuleItem, hit: &Hit,
-    poster: LibraryPosterPaint, style: SpCapsuleStyle, s: f32, gap5_idle: bool, game_art: Option<gap15::ArtRoot<'_>>) -> Rect {
-    let cap_u = art::capsule(item.app_id);
-    let header_u = art::header(item.app_id);
-    let urls = [cap_u.as_str(), header_u.as_str()];
-    let whole_header = poster.whole_header && poster.spread == 0.0;
-    // Keep the full Header composition (not a centered crop) on this path.
-    // The placeholder below resolves it independently of a pending portrait request.
-    let portrait = [cap_u.as_str()];
-    let chain: &[&str] = if whole_header { &portrait } else { &urls };
+    poster: LibraryPosterPaint, style: SpCapsuleStyle, s: f32, gap5_idle: bool, game_art: Option<gap15::PortraitArt<'_>>) -> Rect {
+    let urls = gap15::portrait_urls(ui, game_art, item.app_id, rect);
+    let chain: Vec<_> = urls.iter().map(String::as_str).collect();
+    let quiet_portrait_edge = poster.quiet_portrait_edge && poster.spread == 0.0;
     let placeholder = |p: &Painter, shown: Rect| {
         if poster.spread != 0.0 {
             return;
-        }
-        if !item.soundtrack && shown.intersect(p.clip_rect()).is_positive() {
-            let radius = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
-            let draw = |source: &str| if whole_header {
-                w::paint_portrait_header_fallback(ui, shown, source, radius)
-            } else {
-                w::paint_cover_first(ui, shown, &[source], radius)
-            };
-            // The disk-only path cannot race the remote portrait. A cached header
-            // stays visible when the primary changes from Pending to Missing.
-            let sized = w::sized_url(&header_u, shown.size() * ui.ctx().pixels_per_point(), !whole_header);
-            let cached = format!("{}{sized}", crate::image_cache::CACHED_ART_PREFIX);
-            if draw(&cached) { return; }
-            if let Some(local) = game_art.and_then(|art| gap15::game_header(ui, art, item.app_id, shown))
-                && draw(&local) { return; }
-            if whole_header && w::image_state(ui, &cap_u) == w::ImageState::Missing && draw(&header_u) { return; }
         }
         paint_missing_game_title(p, shown, &item.title, s, item.soundtrack);
     };
     if poster.dimmed_sort_backdrop && poster.spread > 0.0 {
         primitives::sp_capsule_card_for_dimmed_library_sort(
-            ui, rect, chain, hit, style, s, poster.spread, placeholder,
+            ui, rect, &chain, hit, style, s, poster.spread, placeholder,
         )
-    } else if whole_header && !hit.focused && hit.glow == 0.0 {
+    } else if quiet_portrait_edge && !hit.focused && hit.glow == 0.0 {
         // Official o-34 ordinary posters have no heavy interior rim. Reuse
         // the single-physical-pixel edge; the shared painter still requires
         // a ready portrait, so pending/placeholder/fallback art keeps its edge.
         if gap5_idle {
-            primitives::sp_capsule_card_odin_idle_portrait(ui, rect, chain, hit, style, s, placeholder)
+            primitives::sp_capsule_card_odin_idle_portrait(ui, rect, &chain, hit, style, s, placeholder)
         } else {
-            primitives::sp_capsule_card_odin_library_idle_portrait(ui, rect, chain, hit, style, s, placeholder)
+            primitives::sp_capsule_card_odin_library_idle_portrait(ui, rect, &chain, hit, style, s, placeholder)
         }
     } else {
         primitives::sp_capsule_card_with_art_spread(
-            ui, rect, chain, hit, style, s, poster.spread, placeholder,
+            ui, rect, &chain, hit, style, s, poster.spread, placeholder,
         )
     }
 }
@@ -4144,7 +4125,7 @@ mod tests {
                 } else {
                     paint_game_capsule(
                         ui, card, &game, &hit,
-                        LibraryPosterPaint { spread: 0.0, whole_header: true, dimmed_sort_backdrop: false },
+                        LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: true, dimmed_sort_backdrop: false },
                         SpCapsuleStyle::default(), 1.8,
                     )
                 };
@@ -4274,7 +4255,7 @@ mod tests {
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     ui.set_clip_rect(screen);
                     let shown = paint_game_capsule(
-                        ui, card, &game, &hit, LibraryPosterPaint { spread: 0.0, whole_header: gallery, dimmed_sort_backdrop: false },
+                        ui, card, &game, &hit, LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: gallery, dimmed_sort_backdrop: false },
                         SpCapsuleStyle::default(), 1.8,
                     );
                     assert_eq!(shown, primitives::sp_capsule_card_rect(
@@ -4347,7 +4328,7 @@ mod tests {
     }
 
     #[test]
-    fn library_prefers_portrait_and_can_use_cached_whole_header_while_loading() {
+    fn library_portrait_never_uses_cached_or_remote_header() {
         use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
         use std::sync::{Arc, Mutex, atomic::{AtomicU8, Ordering}};
         struct Fixture {
@@ -4357,31 +4338,24 @@ mod tests {
             calls: Mutex<Vec<String>>,
         }
         impl TextureLoader for Fixture {
-            fn id(&self) -> &str { "w28-library-portrait-fixture" }
+            fn id(&self) -> &str { "library-only-portrait-fixture" }
             fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
-                let cache_only = uri.starts_with(crate::image_cache::CACHED_ART_PREFIX);
-                let uri = uri.strip_prefix(crate::image_cache::CACHED_ART_PREFIX).unwrap_or(uri);
-                let url = w::parse_sized(uri).map_or(uri, |(url, ..)| url);
-                let phase = self.phase.load(Ordering::Relaxed);
+                let request = uri.strip_prefix(crate::image_cache::CACHED_ART_PREFIX).unwrap_or(uri);
+                let url = w::parse_sized(request).map_or(request, |(url, ..)| url);
                 if url == self.portrait.as_str() {
                     self.calls.lock().unwrap().push(uri.to_owned());
-                    match phase {
+                    match self.phase.load(Ordering::Relaxed) {
                         0 => Ok(TexturePoll::Pending { size: None }),
                         1 => Ok(TexturePoll::Ready { texture: SizedTexture::new(
-                            egui::TextureId::User(281), vec2(360.0, 540.0),
+                            egui::TextureId::User(281), vec2(600.0, 900.0),
                         ) }),
                         _ => Err(LoadError::Loading("HTTP 404 fixture portrait".into())),
                     }
                 } else if url == self.header.as_str() {
                     self.calls.lock().unwrap().push(uri.to_owned());
-                    if phase == 0 { assert!(cache_only, "don't race an online header request"); }
-                    if phase == 3 {
-                        Err(LoadError::Loading("HTTP 404 fixture header".into()))
-                    } else {
-                        Ok(TexturePoll::Ready { texture: SizedTexture::new(
-                            egui::TextureId::User(282), vec2(460.0, 215.0),
-                        ) })
-                    }
+                    Ok(TexturePoll::Ready { texture: SizedTexture::new(
+                        egui::TextureId::User(282), vec2(460.0, 215.0),
+                    ) })
                 } else {
                     Err(LoadError::NotSupported)
                 }
@@ -4397,52 +4371,35 @@ mod tests {
         let mut item = model.games.remove(0);
         item.app_id = 4_290_128;
         item.title = "Actual fixture title".to_owned();
+        art::remember(item.app_id, "portrait-fixture/library_600x900_schinese.jpg");
         let loader = Arc::new(Fixture {
             portrait: art::capsule(item.app_id), header: art::header(item.app_id),
             phase: AtomicU8::new(0), calls: Mutex::new(Vec::new()),
         });
+        assert!(loader.portrait.ends_with("/portrait-fixture/library_600x900_schinese.jpg"));
         ctx.add_texture_loader(loader.clone());
         let hit = Hit { focused: false, glow: 0.0, activated: false, response: None };
-        for (phase, preserve, header_mode, title) in [
-            (0, true, Some(false), false), (1, true, None, false),
-            (2, true, Some(false), false), (3, true, Some(false), true),
-            (2, false, Some(true), false),
-        ] {
-            loader.phase.store(phase, Ordering::Relaxed);
-            loader.calls.lock().unwrap().clear();
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                ui.set_clip_rect(screen);
-                let shown = paint_game_capsule(
-                    ui, card, &item, &hit, LibraryPosterPaint { spread: 0.0, whole_header: preserve, dimmed_sort_backdrop: false },
-                    SpCapsuleStyle::default(), 1.8,
-                );
-                assert_eq!(shown, card);
-            });
-            out.textures_delta.clear();
-            let calls = loader.calls.lock().unwrap();
-            let header: Vec<_> = calls.iter().filter_map(|uri| w::parse_sized(uri))
-                .filter_map(|(url, cover, ..)| (url == loader.header.as_str()).then_some(cover)).collect();
-            // A disk miss may be followed by the normal header URL, but only
-            // once the portrait is definitively missing. Both must use the same fit.
-            assert_eq!(header.first().copied(), header_mode);
-            assert!(header.iter().all(|mode| Some(*mode) == header_mode));
-            let shapes = flatten_clipped_shapes(&out.shapes);
-            assert_eq!(shapes.iter().any(|shape| matches!(shape, Shape::Text(t)
-                if t.galley.text() == item.title)), title);
-            if matches!(phase, 0 | 2) && preserve {
-                let front = shapes.iter().find_map(|shape| match shape {
-                    Shape::Rect(rect) if rect.fill == Color32::WHITE && card.contains_rect(rect.rect)
-                        && rect.rect.width() > 250.0 => Some(rect.rect),
-                    _ => None,
-                }).expect("the real Header stays whole in the portrait");
-                assert!((front.width() - 255.0).abs() < 1.0);
-                assert!((front.height() - 255.0 * 215.0 / 460.0).abs() < 1.0);
-                assert!((798.0..=804.0).contains(&front.top()) && front.bottom() < 924.0);
-                let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
-                let uv = |corner: Pos2| meshes.iter().any(|part| matches!(&part.primitive,
-                    egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == egui::TextureId::User(282)
-                        && mesh.vertices.iter().any(|v| v.color == Color32::WHITE && (v.uv - corner).length() < 0.016)));
-                assert!(uv(pos2(0.0, 0.0)) && uv(pos2(1.0, 1.0)));
+        for quiet_portrait_edge in [true, false] {
+            for (phase, title) in [(0, true), (1, false), (2, true)] {
+                loader.phase.store(phase, Ordering::Relaxed);
+                loader.calls.lock().unwrap().clear();
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    ui.set_clip_rect(screen);
+                    let shown = paint_game_capsule(
+                        ui, card, &item, &hit,
+                        LibraryPosterPaint { spread: 0.0, quiet_portrait_edge, dimmed_sort_backdrop: false },
+                        SpCapsuleStyle::default(), 1.8,
+                    );
+                    assert_eq!(shown, card);
+                });
+                out.textures_delta.clear();
+                let calls = loader.calls.lock().unwrap();
+                assert_eq!(calls.len(), 1, "{calls:?}");
+                assert!(w::parse_sized(&calls[0]).is_some_and(|(url, cover, ..)|
+                    url == loader.portrait.as_str() && cover));
+                let shapes = flatten_clipped_shapes(&out.shapes);
+                assert_eq!(shapes.iter().any(|shape| matches!(shape, Shape::Text(t)
+                    if t.galley.text() == item.title)), title);
             }
         }
     }

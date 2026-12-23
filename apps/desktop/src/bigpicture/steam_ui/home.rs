@@ -29,6 +29,7 @@ use super::super::focus::{Focus, Hit, Place};
 use super::super::paint::{self, GlyphFamily};
 use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
 use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
+use super::library::gap15;
 use super::primitives::{self, SpCapsuleStyle, SpTabItem};
 #[path = "gap16_home.rs"]
 pub(super) mod gap16;
@@ -620,12 +621,15 @@ pub(crate) fn draw(
         model,
         show_large_art,
         news_unit,
+        (!f.app.demo).then_some((
+            &f.app.local.steam_root, f.app._rt.handle(), model::steam_id_to_account(f.app.state.steam_id),
+        )),
     )
 }
 
 #[cfg(test)]
 fn draw_inner(bp: &mut BigPicture, ui: &mut Ui, input: HomeDrawInput, model: &HomeModel) -> (f32, Option<HomeAction>) {
-    draw_inner_with_art(bp, ui, input, model, true, None)
+    draw_inner_with_art(bp, ui, input, model, true, None, None)
 }
 
 fn draw_inner_with_art(
@@ -635,6 +639,7 @@ fn draw_inner_with_art(
     model: &HomeModel,
     show_large_art: bool,
     news_unit: Option<f32>,
+    portrait_art: Option<gap15::PortraitArt<'_>>,
 ) -> (f32, Option<HomeAction>) {
     let s = primitives::sanitize_scale(input.scale);
     let view = input.view;
@@ -847,7 +852,7 @@ fn draw_inner_with_art(
                 .ctx()
                 .animate_bool_with_time(focus_id.with("sp-carousel-glow"), false, glow_dur);
             let max_glow = if card_layout.is_featured_wide { 0.35 } else { 0.50 };
-            let _ = paint_carousel_game_capsule(
+            let _ = paint_carousel_game_capsule_with_art(
                 ui,
                 card_layout.rect,
                 card,
@@ -859,6 +864,7 @@ fn draw_inner_with_art(
                     ring_sample: None,
                 },
                 s,
+                portrait_art,
             );
         }
     }
@@ -890,7 +896,7 @@ fn draw_inner_with_art(
             } else {
                 card_layout.rect
             };
-            let shown = paint_carousel_game_capsule(
+            let shown = paint_carousel_game_capsule_with_art(
                 ui,
                 art_rect,
                 card,
@@ -902,6 +908,7 @@ fn draw_inner_with_art(
                     ring_sample: None,
                 },
                 s,
+                portrait_art,
             );
             if let Some(u) = gap16_featured {
                 ui.painter().rect_stroke(shown.expand(3.0*u), CornerRadius::ZERO,
@@ -1997,7 +2004,16 @@ fn paint_odin_featured_focus(p: &Painter, shown: Rect, s: f32) -> bool {
     true
 }
 
+#[cfg(test)]
 fn paint_carousel_game_capsule(
+    ui: &Ui, rect: Rect, card: &HomeCarouselCard, art_mode: HomeCapsuleArt,
+    hit: &Hit, style: SpCapsuleStyle, s: f32,
+) -> Rect {
+    paint_carousel_game_capsule_with_art(ui, rect, card, art_mode, hit, style, s, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_carousel_game_capsule_with_art(
     ui: &Ui,
     rect: Rect,
     card: &HomeCarouselCard,
@@ -2005,6 +2021,7 @@ fn paint_carousel_game_capsule(
     hit: &Hit,
     style: SpCapsuleStyle,
     s: f32,
+    portrait_art: Option<gap15::PortraitArt<'_>>,
 ) -> Rect {
     let placeholder = |p: &Painter, shown: Rect| {
         let title = card.title.trim();
@@ -2032,35 +2049,25 @@ fn paint_carousel_game_capsule(
             clip.width(),
         );
     };
-    let header = art::header(card.app_id);
-    let capsule = art::capsule(card.app_id);
     match art_mode {
         HomeCapsuleArt::Featured => {
+            let capsule = art::capsule(card.app_id);
+            let header = art::header(card.app_id);
             let hero = art::hero(card.app_id);
             let urls = [header.as_str(), hero.as_str(), capsule.as_str()];
             primitives::sp_capsule_card_with_placeholder(ui, rect, &urls, hit, style, s, placeholder)
         }
-        HomeCapsuleArt::Portrait => {
-            let urls = [capsule.as_str(), header.as_str()];
-            primitives::sp_capsule_card_with_placeholder(ui, rect, &urls, hit, style, s, placeholder)
-        }
-        HomeCapsuleArt::OdinPortrait => {
-            let paint_placeholder = |p: &Painter, shown| {
-                // The primary normal cover lookup has already recorded its state.
-                // A pending portrait must not start a competing header request.
-                let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
-                if w::image_state(ui, &capsule) == w::ImageState::Missing
-                    && w::paint_portrait_header_fallback(ui, shown, &header, cr)
-                {
-                    return;
-                }
-                placeholder(p, shown);
-            };
-            let primary = [capsule.as_str()];
-            if !hit.focused && (0.0..=0.01).contains(&hit.glow) && (0.0..=0.01).contains(&style.glow_alpha) {
-                primitives::sp_capsule_card_odin_idle_portrait(ui, rect, &primary, hit, style, s, paint_placeholder)
+        // Request the Steam portrait through its usual sized-image/cache path.
+        // A missing poster is not a reason to crop or dress up a wide Header.
+        HomeCapsuleArt::Portrait | HomeCapsuleArt::OdinPortrait => {
+            let urls = gap15::portrait_urls(ui, portrait_art, card.app_id, rect);
+            let refs: Vec<_> = urls.iter().map(String::as_str).collect();
+            if matches!(art_mode, HomeCapsuleArt::OdinPortrait) && !hit.focused
+                && (0.0..=0.01).contains(&hit.glow) && (0.0..=0.01).contains(&style.glow_alpha)
+            {
+                primitives::sp_capsule_card_odin_idle_portrait(ui, rect, &refs, hit, style, s, placeholder)
             } else {
-                primitives::sp_capsule_card_with_placeholder(ui, rect, &primary, hit, style, s, paint_placeholder)
+                primitives::sp_capsule_card_with_placeholder(ui, rect, &refs, hit, style, s, placeholder)
             }
         }
     }
@@ -4396,87 +4403,64 @@ mod tests {
     }
 
     #[test]
-    fn w24_portrait_header_preserves_complete_landscape_art_in_the_upper_band() {
+    fn featured_home_slot_still_requests_wide_header_art() {
         let ctx = egui::Context::default();
-        let app_id = 982_701;
-        let url = art::header(app_id);
-        let loader = Arc::new(W24PortraitLoader::new(app_id, 2));
+        let mut card = sample_home_model(HomeTab::WhatsNew).carousel.remove(0);
+        card.app_id = 982_701;
+        let loader = Arc::new(W24PortraitLoader::new(card.app_id, 2));
         ctx.add_texture_loader(loader.clone());
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
-        let card = Rect::from_min_size(pos2(1704.0, 504.0), vec2(216.0, 324.0));
-        let mut out = ctx.run_ui(
-            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-            |ui| assert!(w::paint_portrait_header_fallback(ui, card, &url, CornerRadius::same(3))),
-        );
+        let card_rect = Rect::from_min_size(pos2(32.0, 24.0), vec2(460.0, 215.0));
+        let hit = Hit { focused: false, activated: false, glow: 0.0, response: None };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            paint_carousel_game_capsule(ui, card_rect, &card, HomeCapsuleArt::Featured,
+                &hit, SpCapsuleStyle::default(), 1.0);
+        });
         out.textures_delta.clear();
-        let art = out.shapes.iter().find_map(|c| match &c.shape {
-            Shape::Rect(r) if r.fill == Color32::WHITE && card.contains_rect(r.rect)
-                && r.rect.width() > 100.0 => Some(r.rect),
-            _ => None,
-        }).expect("sharp front artwork bounds, before tessellator feathering");
-        let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
-        let sharp: Vec<_> = meshes.iter().flat_map(|p| match &p.primitive {
-            egui::epaint::Primitive::Mesh(m) if m.texture_id == egui::TextureId::User(711) =>
-                m.vertices.iter().filter(|v| v.color == Color32::WHITE).collect::<Vec<_>>(),
-            _ => Vec::new(),
-        }).collect();
-        let sharp_bounds = art;
-        assert!((sharp_bounds.width() - 216.0).abs() < 0.01, "{sharp_bounds:?}");
-        assert!((sharp_bounds.height() - 216.0 * 215.0 / 460.0).abs() <= 0.51, "{sharp_bounds:?}");
-        assert!((553.0..=558.5).contains(&sharp_bounds.top()));
-        assert!(sharp_bounds.bottom() < 660.0);
-        assert!(sharp.iter().any(|v| (v.uv - pos2(0.0,0.0)).length() < 0.016));
-        assert!(sharp.iter().any(|v| (v.uv - pos2(1.0,1.0)).length() < 0.016));
-        assert!(meshes.iter().any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
-            if m.texture_id == egui::TextureId::User(711)
-                && m.vertices.iter().any(|v| v.pos.y > sharp_bounds.bottom()
-                    && v.color != Color32::WHITE))), "missing same-art surround");
         let calls = loader.calls.lock().unwrap();
-        assert_eq!(calls.len(),1);
-        assert!(calls[0].contains("#sir-fit=contain,"));
+        assert_eq!(calls.len(), 1);
+        assert!(w::parse_sized(&calls[0]).is_some_and(|(url, cover, ..)|
+            url == loader.header.as_str() && cover));
     }
 
     #[test]
-    fn w24_odin_portrait_waits_for_missing_keeps_ready_primary_and_never_races_fallback() {
+    fn home_portrait_slots_never_request_header_while_pending_or_missing() {
         let ctx = egui::Context::default();
         let app_id = 982_702;
         let loader = Arc::new(W24PortraitLoader::new(app_id, 0));
         ctx.add_texture_loader(loader.clone());
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0,1080.0));
-        let card = Rect::from_min_size(pos2(960.0, 504.0), vec2(216.0,324.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let card = Rect::from_min_size(pos2(960.0, 504.0), vec2(216.0, 324.0));
         let mut model = sample_home_model(HomeTab::WhatsNew);
-        let c=&mut model.carousel[0];
+        let c = &mut model.carousel[0];
         c.app_id = app_id;
         c.title = "Actual title fallback".into();
-        let hit=Hit { focused:false, activated:false, glow:0.0, response:None };
-        let caption = |shapes: &[egui::epaint::ClippedShape]| shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.job.text == c.title));
-        for (phase, header, title) in [(0,false,true),(1,false,false),(2,true,false),(3,true,true)] {
-            loader.phase.store(phase, std::sync::atomic::Ordering::Relaxed);
-            loader.calls.lock().unwrap().clear();
-            let mut out=ctx.run_ui(
-                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-                |ui| {
-                    assert_eq!(paint_carousel_game_capsule(
-                        ui,card,c,HomeCapsuleArt::OdinPortrait,&hit,SpCapsuleStyle::default(),1.5,
-                    ),card);
-                },
-            );
-            out.textures_delta.clear();
-            let calls=loader.calls.lock().unwrap();
-            assert_eq!(calls.iter().filter(|url| url.starts_with(&loader.header)).count(),usize::from(header));
-            assert_eq!(calls.iter().filter(|url| url.starts_with(&loader.portrait)).count(),1);
-            if header {
-                assert!(calls[1].contains("#sir-fit=contain,"), "fallback must keep original aspect: {:?}", *calls);
+        let hit = Hit { focused: false, activated: false, glow: 0.0, response: None };
+        for mode in [HomeCapsuleArt::Portrait, HomeCapsuleArt::OdinPortrait] {
+            for (phase, title) in [(0, true), (1, false), (2, true)] {
+                loader.phase.store(phase, std::sync::atomic::Ordering::Relaxed);
+                loader.calls.lock().unwrap().clear();
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| assert_eq!(paint_carousel_game_capsule(
+                        ui, card, c, mode, &hit, SpCapsuleStyle::default(), 1.5,
+                    ), card),
+                );
+                out.textures_delta.clear();
+                let calls = loader.calls.lock().unwrap();
+                assert_eq!(calls.len(), 1, "{calls:?}");
+                assert!(w::parse_sized(&calls[0]).is_some_and(|(url, cover, ..)|
+                    url == loader.portrait.as_str() && cover));
+                assert_eq!(out.shapes.iter().any(|s|
+                    matches!(&s.shape, Shape::Text(t) if t.galley.text() == c.title)), title);
             }
-            assert_eq!(caption(&out.shapes),title);
         }
     }
 
     #[test]
-    fn w24_real_home_limits_fallback_to_its_resting_portrait_without_moving_a_navigation() {
+    fn real_home_requests_only_portrait_for_its_neighbour_without_moving_a_navigation() {
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
         let view=Rect::from_min_max(pos2(0.0,60.0),pos2(1920.0,1020.0));
-        for (odin, scroll, expected_contain) in [(true,0.0,true),(true,32.0,false),(false,0.0,false)] {
+        for (odin, scroll) in [(true, 0.0), (true, 32.0), (false, 0.0)] {
             let ctx=egui::Context::default();
             let mut model=sample_home_model(HomeTab::WhatsNew);
             let c=&mut model.carousel[1];
@@ -4505,14 +4489,14 @@ mod tests {
             let layout=if odin {compute_home_carousel_layout_with_gap(view,view.top()-scroll, model.carousel.len(),0.0,1.5,SpMetrics::CAROUSEL_CARD_GAP)}
                 else {compute_home_carousel_layout(view,view.top()-scroll,model.carousel.len(),0.0,1.5)};
             assert_eq!(bp.focus.focused().unwrap().0, layout.cards[1].rect);
-            let headers:Vec<_>=loader.calls.lock().unwrap().iter().filter(|u| u.starts_with(&loader.header)).cloned().collect();
-            assert_eq!(headers.len(),1);
-            assert_eq!(headers[0].contains("#sir-fit=contain,"),expected_contain);
+            let calls = loader.calls.lock().unwrap();
+            assert!(calls.iter().any(|uri| uri.starts_with(&loader.portrait)));
+            assert!(!calls.iter().any(|uri| uri.starts_with(&loader.header)));
         }
     }
 
     #[test]
-    fn w29_idle_odin_portrait_scales_opaque_art_ink_without_touching_focus_or_fallback() {
+    fn w29_idle_odin_portrait_scales_opaque_art_ink_without_touching_focus() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let card_rect = Rect::from_min_size(pos2(940.0, 504.0), vec2(216.0, 324.0));
         let mut model = sample_home_model(HomeTab::WhatsNew);
@@ -4524,7 +4508,6 @@ mod tests {
             (1, HomeCapsuleArt::OdinPortrait, true, 0.0, Color32::WHITE, 710),
             (1, HomeCapsuleArt::OdinPortrait, false, 0.4, Color32::WHITE, 710),
             (1, HomeCapsuleArt::Portrait, false, 0.0, Color32::WHITE, 710),
-            (2, HomeCapsuleArt::OdinPortrait, false, 0.0, Color32::WHITE, 711),
         ] {
             let ctx = egui::Context::default();
             let loader = Arc::new(W24PortraitLoader::new(card.app_id, phase));
@@ -4554,7 +4537,7 @@ mod tests {
             }
             let calls = loader.calls.lock().unwrap();
             assert_eq!(calls.iter().filter(|u| u.starts_with(&loader.portrait)).count(), 1);
-            assert_eq!(calls.iter().filter(|u| u.starts_with(&loader.header)).count(), usize::from(phase == 2));
+            assert!(!calls.iter().any(|u| u.starts_with(&loader.header)));
         }
     }
 
@@ -4643,7 +4626,7 @@ mod tests {
             assert!((keylines[0].width - if expected { (1.0 / ppp).min(1.5) } else { 1.5 }).abs() < 0.01);
             let calls = loader.calls.lock().unwrap();
             assert_eq!(calls.iter().filter(|u| u.starts_with(&loader.portrait)).count(), 1);
-            assert_eq!(calls.iter().filter(|u| u.starts_with(&loader.header)).count(), usize::from(phase == 2));
+            assert!(!calls.iter().any(|u| u.starts_with(&loader.header)));
         }
     }
 
@@ -5291,7 +5274,7 @@ mod tests {
                 (_,action)=draw_inner_with_art(&mut bp,ui,HomeDrawInput {
                     view, top:view.top()-offset, scale:1.5, now:1.0, lb:false, rb:false, start:false,
                     glyph_family:GlyphFamily::Keyboard, reduced_motion:true, odin_recents:true,
-                },&model,false,Some(1.0));
+                },&model,false,Some(1.0),None);
             });
             out.textures_delta.clear();
             assert_eq!(action,Some(expected));
@@ -5309,7 +5292,7 @@ mod tests {
             bp.focus.begin(ui,None,false);
             draw_inner_with_art(&mut bp,ui,HomeDrawInput { view,top:view.top(),scale:1.5,now:0.0,
                 lb:false,rb:false,start:false,glyph_family:GlyphFamily::Keyboard,reduced_motion:true,
-                odin_recents:true },&empty,false,Some(1.0));
+                odin_recents:true },&empty,false,Some(1.0),None);
         });
         out.textures_delta.clear();
         assert!(!bp.focus.exists(news_store_id()));
@@ -5593,7 +5576,7 @@ mod tests {
             let urls: &[&str] = if featured {
                 &[&header, &hero, &capsule]
             } else {
-                &[&capsule, &header]
+                &[&capsule]
             };
             for focused in [false, true] {
                 let hit = Hit {

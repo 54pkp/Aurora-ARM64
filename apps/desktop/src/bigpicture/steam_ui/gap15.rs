@@ -235,9 +235,151 @@ fn game_header_file(root: &Path, app: model::AppId) -> Option<String> {
     game_cache_file(root, app, false)
 }
 
-pub(super) fn game_header(ui: &Ui, art: ArtRoot<'_>, id: model::AppId, rect: Rect) -> Option<String> {
-    if !rect.intersect(ui.clip_rect()).is_positive() { return None; }
-    resolve_local_art(ui, art, id, false, &[])
+/// Steam root, runtime, and the active account's numeric userdata directory.
+pub(in super::super) type PortraitArt<'a> = (&'a Path, &'a Handle, u32);
+
+const PORTRAIT_NAMES: [&str; 2] = ["library_600x900", "library_capsule"];
+
+fn valid_portrait(path: std::path::PathBuf) -> Option<String> {
+    let (w, h) = dimensions(&path)?;
+    if w == 0 || w >= h || h > 8192 { return None; }
+    file_url(path)
+}
+
+fn portrait_filename(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else { return false };
+    ART_EXTS.contains(&ext) && PORTRAIT_NAMES.iter().any(|base| {
+        stem == *base || stem.strip_prefix(*base).and_then(|s| s.strip_prefix('_'))
+            .is_some_and(|s| !s.is_empty() && s.len() <= 40
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    })
+}
+
+fn exact_cached_portrait(dir: &Path, app: model::AppId, url: &str) -> Option<String> {
+    let prefix = format!("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{app}/");
+    let relative = url.split(['?', '#']).next()?.strip_prefix(prefix.as_str())?;
+    let (parent, filename) = match relative.split_once('/') {
+        Some((folder, file)) if !folder.is_empty() && folder.len() <= 128
+            && folder.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) =>
+        {
+            let parent = dir.join(folder);
+            if !plain_dir(&parent) { return None; }
+            (parent, file)
+        }
+        Some(_) => return None,
+        None => (dir.to_owned(), relative),
+    };
+    if !portrait_filename(filename) { return None; }
+    valid_portrait(parent.join(filename))
+}
+
+fn portrait_file(root: &Path, account: u32, app: model::AppId, lang: &str, url: &str) -> Option<String> {
+    if app == 0 || !root.is_absolute() { return None; }
+    if account != 0 {
+        let mut grid = root.to_owned();
+        let owner = account.to_string();
+        let safe = ["userdata", owner.as_str(), "config", "grid"].into_iter()
+            .all(|segment| { grid.push(segment); plain_dir(&grid) });
+        if safe {
+            for ext in ART_EXTS {
+                if let Some(value) = valid_portrait(grid.join(format!("{app}p.{ext}"))) {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    let cache = library_cache(root)?;
+    let dir = cache.join(app.to_string());
+    let safe_dir = plain_dir(&dir);
+    if safe_dir && let Some(value) = exact_cached_portrait(&dir, app, url) {
+        return Some(value);
+    }
+    // Probe only bounded, ordinary app-owned folders. Flat and nested files
+    // use the same locale order; never roam other app or userdata directories.
+    let mut hashes = Vec::new();
+    if safe_dir && let Ok(entries) = dir.read_dir() {
+        let entries: Vec<_> = entries.take(129).collect();
+        if entries.len() <= 128 {
+            hashes = entries.into_iter().flatten().filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let path = entry.path();
+                (name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit()) && plain_dir(&path))
+                    .then_some(path)
+            }).collect();
+            hashes.sort_unstable();
+            if hashes.len() > 16 { hashes.clear(); }
+        }
+    }
+    let localized = !lang.is_empty() && lang.len() <= 32
+        && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if localized && !lang.eq_ignore_ascii_case("english") {
+        if let Some(value) = named_cached_portrait(&cache, &dir, safe_dir, &hashes, app, lang) {
+            return Some(value);
+        }
+    }
+    named_cached_portrait(&cache, &dir, safe_dir, &hashes, app, "english")
+        .or_else(|| named_cached_portrait(&cache, &dir, safe_dir, &hashes, app, ""))
+}
+
+fn named_cached_portrait(
+    cache: &Path, dir: &Path, safe_dir: bool, hashes: &[std::path::PathBuf], app: model::AppId, lang: &str,
+) -> Option<String> {
+    let suffix = if lang.is_empty() { String::new() } else { format!("_{lang}") };
+    for dpi_suffix in ["", "_2x"] {
+        for base in PORTRAIT_NAMES {
+            for ext in ART_EXTS {
+                let name = format!("{base}{suffix}{dpi_suffix}.{ext}");
+                let nested = safe_dir.then(|| dir.join(&name));
+                let flat = cache.join(format!("{app}_{name}"));
+                for path in nested.into_iter().chain(std::iter::once(flat))
+                    .chain(hashes.iter().map(|folder| folder.join(&name))) {
+                    if let Some(value) = valid_portrait(path) { return Some(value); }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Shared portrait-only order for Steam Home and Library: a verified local
+/// portrait first, then the language-aware CDN/sized-image cache. While a
+/// local lookup runs, keep the normal title placeholder rather than race it.
+pub(in super::super) fn portrait_urls(
+    ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId, rect: Rect,
+) -> Vec<String> {
+    if app == 0 { return Vec::new(); }
+    let remote = model::art::capsule(app);
+    let Some((root, runtime, account)) = art.filter(|(root, ..)| root.is_absolute()) else {
+        return vec![remote];
+    };
+    if !rect.intersect(ui.clip_rect()).is_positive() { return Vec::new(); }
+    let lang = i18n::language().steam_name();
+    #[derive(Clone)]
+    enum Lookup { Pending, Checked(Option<String>) }
+    type Entry = (Instant, Lookup);
+    let key = Id::new(("steam-portrait-art", root, account, app, lang, &remote));
+    match ui.data(|d| d.get_temp::<Entry>(key)).filter(|(at, _)| at.elapsed() < Duration::from_secs(180)) {
+        Some((_, Lookup::Pending)) => return Vec::new(),
+        Some((_, Lookup::Checked(Some(local)))) => return vec![local, remote],
+        Some((_, Lookup::Checked(None))) => return vec![remote],
+        None => {}
+    }
+    let throttle = ui.data_mut(|d| {
+        d.get_temp_mut_or_insert_with(Id::new("steam-portrait-art-workers"), || {
+            Arc::new(Semaphore::new(2))
+        }).clone()
+    });
+    let Ok(permit) = throttle.try_acquire_owned() else { return Vec::new() };
+    ui.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Pending)));
+    let root = root.to_owned();
+    let ctx = ui.ctx().clone();
+    runtime.spawn_blocking(move || {
+        let local = portrait_file(&root, account, app, lang, &remote);
+        ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Checked(local))));
+        drop(permit);
+        ctx.request_repaint();
+    });
+    Vec::new()
 }
 
 pub(super) fn album_cover(
@@ -252,13 +394,13 @@ pub(super) fn album_cover(
     {
         return None;
     }
-    resolve_local_art(ui, (scene.steam_root, scene.runtime), id, true, scene.installed)
+    resolve_album_art(ui, (scene.steam_root, scene.runtime), id, scene.installed)
 }
 
-fn resolve_local_art(ui: &Ui, (root, runtime): ArtRoot<'_>, id: model::AppId, album: bool, installs: &[model::InstalledGame]) -> Option<String> {
+fn resolve_album_art(ui: &Ui, (root, runtime): ArtRoot<'_>, id: model::AppId, installs: &[model::InstalledGame]) -> Option<String> {
     if !root.is_absolute() || id == 0 { return None; }
     type Entry = (Instant, Option<String>);
-    let key = Id::new(("aurora-library-local-art", root, id, album));
+    let key = Id::new(("aurora-library-local-art", root, id, true));
     if let Some((_, url)) = ui
         .data(|d| d.get_temp::<Entry>(key))
         .filter(|(when, _)| when.elapsed() < Duration::from_secs(180))
@@ -277,11 +419,9 @@ fn resolve_local_art(ui: &Ui, (root, runtime): ArtRoot<'_>, id: model::AppId, al
     let installs: Vec<_> = installs.iter().filter(|g| g.app_id == id).cloned().collect();
     let ctx = ui.ctx().clone();
     runtime.spawn_blocking(move || {
-        let url = if album {
-            album_file(&root, id, &installs)
-                .or_else(|| game_cache_file(&root, id, true))
-                .or_else(|| game_header_file(&root, id))
-        } else { game_header_file(&root, id) };
+        let url = album_file(&root, id, &installs)
+            .or_else(|| game_cache_file(&root, id, true))
+            .or_else(|| game_header_file(&root, id));
         ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), url)));
         drop(permit);
         ctx.request_repaint();
@@ -322,6 +462,50 @@ mod tests {
         assert!(game_header_file(temp.path(),43).unwrap().ends_with("/43_header.png"));
         assert!(game_header_file(temp.path(),0).is_none());
     }
+    #[test]
+    fn local_portrait_requires_portrait_art_for_the_same_app() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("appcache/librarycache");
+        let nested = cache.join("42");
+        std::fs::create_dir_all(&nested).unwrap();
+        let wide = image::RgbImage::new(460, 215);
+        let portrait = image::RgbImage::new(600, 900);
+        wide.save(nested.join("header.png")).unwrap();
+        wide.save(nested.join("library_600x900.png")).unwrap();
+        assert!(game_cache_file(temp.path(), 42, true).is_none());
+        portrait.save(nested.join("library_600x900.png")).unwrap();
+        portrait.save(cache.join("43_library_600x900.png")).unwrap();
+        assert!(game_cache_file(temp.path(), 42, true).unwrap().ends_with("/42/library_600x900.png"));
+        assert!(game_cache_file(temp.path(), 43, true).unwrap().ends_with("/43_library_600x900.png"));
+        assert!(game_cache_file(temp.path(), 44, true).is_none());
+    }
+
+    #[test]
+    fn portrait_prefers_owner_then_exact_and_localized_disk_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let hash = "a".repeat(40);
+        let nested = root.join("appcache/librarycache/42");
+        let hashed = nested.join(&hash);
+        let grid = root.join("userdata/7/config/grid");
+        std::fs::create_dir_all(&hashed).unwrap();
+        std::fs::create_dir_all(&grid).unwrap();
+        let image = image::RgbImage::new(60, 90);
+        image.save(grid.join("42p.png")).unwrap();
+        image.save(hashed.join("library_capsule_schinese_2x.jpg")).unwrap();
+        image.save(nested.join("library_600x900_english.jpg")).unwrap();
+        let valid = format!("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/42/{hash}/library_capsule_schinese_2x.jpg?t=5");
+        assert!(portrait_file(root, 7, 42, "schinese", &valid).unwrap().ends_with("/userdata/7/config/grid/42p.png"));
+        assert!(portrait_file(root, 8, 42, "schinese", &valid).unwrap().ends_with("/library_capsule_schinese_2x.jpg"));
+        assert!(portrait_file(root, 8, 42, "schinese", "").unwrap().ends_with("/library_capsule_schinese_2x.jpg"));
+        assert!(portrait_file(root, 8, 42, "french", "").unwrap().ends_with("/library_600x900_english.jpg"));
+        assert!(portrait_file(root, 7, 43, "schinese", &valid).is_none());
+        let foreign = valid.replace("/42/", "/43/");
+        assert!(exact_cached_portrait(&nested, 42, &foreign).is_none());
+        let traversal = valid.replace(&hash, "%2e%2e");
+        assert!(exact_cached_portrait(&nested, 42, &traversal).is_none());
+    }
+
     #[test]
     fn installed_cover_is_resolved_without_a_cache_and_without_crossing_apps() {
         let tmp = tempfile::tempdir().unwrap();
