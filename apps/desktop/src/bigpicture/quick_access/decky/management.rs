@@ -131,6 +131,7 @@ enum Notice {
     },
     StageFailed(StageFailure),
     ReloadWrittenHealthUnknown,
+    RollbackDiskOnly { grants: staging::GrantInvalidation },
     UpgradeRecovery { disk: staging::DiskRecovery },
     QuarantineCleared,
     QuarantineReviewChanged,
@@ -153,9 +154,7 @@ impl StageReceipt {
     }
 
     fn clears_isolation(self, operation: staging::Operation, plugin: &str) -> bool {
-        self.synced && !is_npu_protected(plugin) && matches!(
-            operation, staging::Operation::Install | staging::Operation::Upgrade | staging::Operation::Rollback
-        )
+        self.synced && !is_npu_protected(plugin) && operation == staging::Operation::Install
     }
 }
 
@@ -1351,7 +1350,8 @@ impl Management {
 
     fn has_upgrade_disk_receipt(&self) -> bool {
         self.upgrade_refresh_target.is_some()
-            && matches!(self.notice, Notice::UpgradeRecovery { .. } | Notice::ReloadWrittenHealthUnknown)
+            && matches!(self.notice, Notice::UpgradeRecovery { .. }
+                | Notice::ReloadWrittenHealthUnknown | Notice::RollbackDiskOnly { .. })
     }
 
     // Called by Panel::navigate before it resets the drawer for a detail.
@@ -1891,12 +1891,14 @@ impl Management {
         if self.has_in_flight() || !self.is_open() || !backend.available() {
             return;
         }
-        let (locked, operation, upgrade_source) = {
+        let (locked, operation, upgrade_source, refresh_target) = {
             let preview = plan.preview();
             (
                 preview.touches_protected_package(),
                 preview.operation,
                 preview.current.as_ref().map(|p| (p.name.clone(), p.version.clone())),
+                matches!(preview.operation, staging::Operation::Upgrade | staging::Operation::Rollback)
+                    .then(|| preview.plugin_name.clone()),
             )
         };
         if locked {
@@ -1911,9 +1913,10 @@ impl Management {
         self.readback_mismatch = None;
         self.verified_entry = None;
         self.stage_receipt = StageReceipt::default();
-        if operation == staging::Operation::Upgrade {
-            self.upgrade_refresh_target = upgrade_source.as_ref().map(|(name, _)| name.clone());
-        }
+        // Manual rollback starts a new disk/reload transaction too. Bind
+        // subsequent read-only reconciliation to its own name, not an earlier
+        // upgrade (possibly of another plugin).
+        self.upgrade_refresh_target = refresh_target;
         self.suppress = true;
         self.catalog = None;
         self.list = None;
@@ -2004,6 +2007,7 @@ impl Management {
                             let (catalog, armada_tweaks_active) = if stage_view.load(Ordering::Acquire)
                                 && backend.available()
                                 && !(operation == staging::Operation::Upgrade && result.is_err())
+                                && !(operation == staging::Operation::Rollback && sync_error.is_some())
                             {
                                 backend.catalog(active_app, &saved_order).await
                                     .map(|(catalog, tweaks)| (Some(catalog), tweaks))
@@ -2107,6 +2111,26 @@ impl Management {
                 Some(BACK)
             }
             StageReply::Committed {
+                operation: staging::Operation::Rollback,
+                result: Ok(outcome),
+                sync_error,
+                ..
+            } => {
+                // An explicit rollback writes the reviewed backup to disk.
+                // Without the separate accepted reload receipt and corroborated
+                // catalog, never publish the old inventory, clear isolation,
+                // reverse the disk change, or replay Loader.
+                self.catalog = None;
+                self.armada_tweaks_active = false;
+                self.selected = None;
+                self.list = None;
+                self.refresh_error = Some(sync_error.unwrap_or(Failure::Unavailable));
+                self.stage_receipt = StageReceipt::default();
+                self.upgrade_refresh_target = Some(outcome.plugin_name);
+                self.notice = Notice::RollbackDiskOnly { grants: outcome.grants };
+                Some(BACK)
+            }
+            StageReply::Committed {
                 operation,
                 result,
                 sync_error,
@@ -2124,12 +2148,7 @@ impl Management {
                         self.refresh_error = sync_error;
                         self.stage_receipt = StageReceipt { synced: sync_error.is_none() };
                         if self.stage_receipt.clears_isolation(operation, &outcome.plugin_name) {
-                            let mut guard = lock_health_guard();
-                            guard.on_plugin_reload(&outcome.plugin_name);
-                            drop(guard);
-                            if matches!(operation, staging::Operation::Upgrade | staging::Operation::Rollback) {
-                                super::host::reset_verified_plugin_backoff(&outcome.plugin_name);
-                            }
+                            lock_health_guard().on_plugin_reload(&outcome.plugin_name);
                         }
                         self.notice = Notice::StageApplied {
                             operation,
@@ -2217,6 +2236,7 @@ impl Management {
                 self.notice,
                 Notice::Unknown | Notice::Queued | Notice::ReadbackMismatch
                     | Notice::UpgradeRecovery { .. } | Notice::ReloadWrittenHealthUnknown
+                    | Notice::RollbackDiskOnly { .. }
             ) => {
                 self.refresh_error = Some(error);
                 self.notice
@@ -3020,6 +3040,8 @@ mod stage_receipt_tests {
         assert!(verified.clears_isolation(staging::Operation::Install, "Fixture"));
         assert!(!unverified.clears_isolation(staging::Operation::Install, "Fixture"));
         assert!(!verified.clears_isolation(staging::Operation::Uninstall, "Fixture"));
+        assert!(!verified.clears_isolation(staging::Operation::Upgrade, "Fixture"));
+        assert!(!verified.clears_isolation(staging::Operation::Rollback, "Fixture"));
         assert!(!verified.clears_isolation(staging::Operation::Install, "Odin3 NPU Power"));
     }
 }

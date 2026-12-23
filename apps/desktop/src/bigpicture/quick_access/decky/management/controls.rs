@@ -211,6 +211,11 @@ pub(super) fn message(notice: Notice) -> Option<&'static str> {
         Notice::QuarantineReviewChanged => t!("Isolation was not cleared. Refresh the plugin list and review the current package before retrying."),
         Notice::QuarantineCleared => t!("Quarantine cleared for this plugin only. No plugin was started."),
         Notice::ReloadWrittenHealthUnknown => t!("Loader confirmed the package write. Plugin backend startup is unverified; crash isolation is unchanged."),
+        Notice::RollbackDiskOnly { grants } => match grants {
+            staging::GrantInvalidation::Incomplete { .. } | staging::GrantInvalidation::DeferredNoOwner =>
+                t!("Rollback files were written to disk. Saved permissions still need cleanup; Loader and backend startup are unverified."),
+            _ => t!("Rollback files were written to disk. Loader and backend startup are unverified. Refresh the list; no reload was replayed."),
+        },
         Notice::UpgradeRecovery { disk: staging::DiskRecovery::RestoredGrantsPending } => t!("The previous package was restored on disk. Permission cleanup is incomplete; the backend was not restarted."),
         Notice::UpgradeRecovery { disk: staging::DiskRecovery::Restored } => t!("Upgrade activation was not verified. The previous package was restored on disk. Refresh to check Loader; no reload was replayed."),
         Notice::UpgradeRecovery { disk: staging::DiskRecovery::Unconfirmed } => t!("Upgrade activation and recovery could not be verified. Refresh the plugin before attempting another change."),

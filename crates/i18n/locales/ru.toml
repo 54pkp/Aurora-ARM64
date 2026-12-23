@@ -5163,6 +5163,8 @@
 "Quarantine cleared for this plugin only. No plugin was started." = "Карантин снят только для этого плагина. Ни один плагин не запускался."
 "Upgrade activation and recovery could not be verified. Refresh the plugin before attempting another change." = "Не удалось подтвердить активацию обновления и восстановление. Обновите плагин перед следующей попыткой."
 "Upgrade activation was not verified. The previous package was restored on disk. Refresh to check Loader; no reload was replayed." = "Активация обновления не подтверждена. Предыдущий пакет восстановлен на диске. Обновите, чтобы проверить Loader; повторная перезагрузка не выполнялась."
+"Rollback files were written to disk. Saved permissions still need cleanup; Loader and backend startup are unverified." = "Файлы отката записаны на диск. Сохранённые разрешения ещё требуют очистки; Loader и запуск серверной части не подтверждены."
+"Rollback files were written to disk. Loader and backend startup are unverified. Refresh the list; no reload was replayed." = "Файлы отката записаны на диск. Loader и запуск серверной части не подтверждены. Обновите список; повторная перезагрузка не выполнялась."
 "Could not save the display preference for this game. Try again." = "Не удалось сохранить настройку отображения для этой игры. Повторите попытку."
 "Install a compatible Proton tool, then refresh compatibility tools." = "Установите совместимый инструмент Proton, затем обновите список инструментов совместимости."
 "Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh." = "Сохранённый инструмент совместимости недоступен. Выберите «Автоматически» или установленный инструмент, затем обновите список."

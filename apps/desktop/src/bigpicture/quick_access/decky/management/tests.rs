@@ -180,7 +180,7 @@ fn decky_plugin_order_persists_in_aurora_prefs_and_merges_new_plugins_at_end() {
 }
 
 #[tokio::test]
-async fn rollback_commit_clears_quarantine_and_uninstall_notice_is_localized() {
+async fn rollback_commit_without_receipt_keeps_quarantine_and_uninstall_notice_is_localized() {
     check_rollback_isolation("QuarantinedRollbackTarget", None).await;
     check_rollback_isolation("QuarantinedUnverifiedRollbackTarget", Some(Failure::Timeout)).await;
 }
@@ -230,14 +230,15 @@ async fn check_rollback_isolation(plugin: &str, sync_error: Option<Failure>) {
     .unwrap();
 
     assert_eq!(page.collect_stage(1), Some(BACK));
-    assert_eq!(plugin_is_quarantined(plugin), sync_error.is_some());
-    assert_eq!(plugin_can_load(plugin), sync_error.is_none());
-    assert_eq!(page.refresh_error, sync_error);
+    assert!(plugin_is_quarantined(plugin) && !plugin_can_load(plugin));
+    assert_eq!(page.refresh_error, Some(sync_error.unwrap_or(Failure::Unavailable)));
+    assert!(page.catalog.is_none() && !page.stage_receipt.synced);
+    assert_eq!(page.upgrade_refresh_target.as_deref(), Some(plugin));
+    assert!(page.has_upgrade_disk_receipt());
     clear_plugin_quarantine(plugin);
     assert_eq!(
         page.notice,
-        Notice::StageApplied {
-            operation: staging::Operation::Rollback,
+        Notice::RollbackDiskOnly {
             grants: staging::GrantInvalidation::Cleared { revoked: 0 },
         }
     );
@@ -315,6 +316,8 @@ enum D0411Reply {
     ImportSettingsDisabledCandidate,
     ImportMissingCandidate,
     AckOnly,
+    RollbackImport,
+    RollbackAckOnly,
     StaleTransition,
     StaleGrantEpoch,
     WrongBackup,
@@ -473,7 +476,12 @@ impl D0411Fixture {
         &self, plan: staging::StagedPlan, owner: Option<u64>,
     ) -> Result<(staging::CommitOutcome, staging::DiskGeneration), staging::StageError> {
         self.check_target(&plan.lifecycle(), owner, &plan.preview().plugin_name)?;
-        if plan.preview().operation != staging::Operation::Upgrade {
+        let operation = if matches!(self.reply, D0411Reply::RollbackImport | D0411Reply::RollbackAckOnly) {
+            staging::Operation::Rollback
+        } else {
+            staging::Operation::Upgrade
+        };
+        if plan.preview().operation != operation {
             return Err(staging::StageError::PreconditionChanged);
         }
         let committed = plan.commit_witnessed_for_test(owner, &self.grants)?;
@@ -544,6 +552,28 @@ impl D0411Fixture {
     ) -> Result<manage::ReloadWriteReceipt, Failure> {
         if receipt.plugin_name != self.name || receipt.dir_name != D0411_DIR {
             return Err(Failure::Session);
+        }
+        if receipt.operation == staging::Operation::Rollback {
+            if !matches!(self.reply, D0411Reply::RollbackImport | D0411Reply::RollbackAckOnly) {
+                return Err(Failure::Session);
+            }
+            let values = self.snapshot(&self.previous.version);
+            return manage::tests::d0411_reload_on_loopback(
+                &receipt.plugin_name, &receipt.dir_name, &receipt.active.version, &values,
+                self.reply == D0411Reply::RollbackImport,
+                || {
+                    assert_eq!(self.reloads.fetch_add(1, Ordering::SeqCst), 0);
+                    let state = self.lifecycle().load_state().unwrap();
+                    assert_eq!(state.plugins[&self.name].active, self.previous);
+                    assert_eq!(receipt.active, self.previous);
+                    assert!(witness.matches_record(&state.plugins[&self.name]));
+                    self.assert_sibling_unchanged();
+                    for _ in 0..super::super::health_guard::MAX_CRASHES {
+                        let _ = record_runtime_crash(&self.name);
+                    }
+                },
+                view_active,
+            ).await;
         }
         let mut values = self.snapshot(D0411_NEXT_VERSION);
         // Every Import* case emits the candidate's matching event; only the
@@ -1070,6 +1100,76 @@ async fn d0411_zip_post_confirm_readback_requires_matching_local_catalog() {
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.prewrite_evidence(), after_write, "refresh must not change disk or grants");
+}
+
+async fn d0411_manual_rollback_refresh(name: &str, reply: D0411Reply) {
+    let fixture = D0411Fixture::new(name, reply);
+    let ctx = d0411_ui_context();
+    let backend = StageBackend::Isolated(Some(fixture.clone()));
+    let lifecycle = fixture.lifecycle();
+    // Seed the reviewed backup with isolated files and grants only. The
+    // confirmation below uses the management UI and its real staged worker.
+    lifecycle.preview_upgrade_zip(&fixture.home.path().join("next.zip"), D0411_DIR).unwrap()
+        .commit_with_grants(Some(D0411_OWNER), &fixture.grants).unwrap();
+    fixture.catalog_report_active.store(true, Ordering::Release);
+    let mut page = Management::default();
+    page.open(&mut SectionState::default());
+    page.grants.sync_owner(Some(D0411_OWNER));
+    let catalog = fixture.catalog(&[]).await.unwrap();
+    let index = catalog.entries().iter().position(|entry| entry.name == name).unwrap();
+    page.catalog = Some(catalog);
+    page.notice = Notice::Ready;
+    page.selected = Some(Selection::Loader(index));
+    page.upgrade_refresh_target = Some("Earlier unrelated plugin".to_owned());
+    let plan = lifecycle.preview_rollback(name).unwrap();
+    assert_eq!(page.accept_staged_plan(plan, ctx.cumulative_frame_nr()), CANCEL);
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    focus.current = Some(page.stage_review.as_ref().unwrap().confirm_id);
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert_eq!(page.upgrade_refresh_target.as_deref(), Some(name));
+    assert_eq!(d0411_collect(&mut page, ctx.cumulative_frame_nr()).await, BACK);
+    let expected = if reply == D0411Reply::RollbackImport {
+        assert!(page.catalog.is_some() && page.refresh_error.is_none());
+        assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 2);
+        Notice::ReloadWrittenHealthUnknown
+    } else {
+        assert!(page.catalog.is_none());
+        assert_eq!(page.refresh_error, Some(Failure::Timeout));
+        assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 1);
+        Notice::RollbackDiskOnly { grants: staging::GrantInvalidation::Cleared { revoked: 0 } }
+    };
+    assert_eq!(page.notice, expected);
+    let before_refresh = fixture.prewrite_evidence();
+    // No stale candidate catalog may be passed to the picker after rollback.
+    fixture.catalog_report_active.store(false, Ordering::Release);
+    d0411_refresh_from_list(&mut page, &ctx, &backend).await;
+    assert!(page.catalog.is_none());
+    assert_eq!(page.notice, expected);
+    assert_eq!(page.refresh_error, Some(Failure::Unavailable));
+    fixture.catalog_report_active.store(true, Ordering::Release);
+    d0411_refresh_from_list(&mut page, &ctx, &backend).await;
+    assert!(page.catalog.as_ref().unwrap().state.lists_enabled_version(name, &fixture.previous.version));
+    assert_eq!(page.notice, expected);
+    assert_eq!(page.upgrade_refresh_target.as_deref(), Some(name));
+    assert!(page.refresh_error.is_none() && !page.stage_receipt.synced);
+    assert!(plugin_is_quarantined(name) && !plugin_can_load(name));
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.prewrite_evidence(), before_refresh);
+}
+
+#[tokio::test]
+async fn d0411_manual_rollback_keeps_health_unknown_across_catalog_refresh() {
+    d0411_manual_rollback_refresh("D0411 Fixture Manual Rollback Import", D0411Reply::RollbackImport).await;
+}
+
+#[tokio::test]
+async fn d0411_manual_rollback_timeout_hides_stale_catalog_without_reversing_disk() {
+    d0411_manual_rollback_refresh("D0411 Fixture Manual Rollback Timeout", D0411Reply::RollbackAckOnly).await;
 }
 
 #[tokio::test]

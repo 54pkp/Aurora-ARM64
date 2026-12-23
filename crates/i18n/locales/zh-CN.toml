@@ -5034,6 +5034,8 @@
 "Quarantine cleared for this plugin only. No plugin was started." = "仅已解除此插件的隔离，未启动任何插件。"
 "Upgrade activation and recovery could not be verified. Refresh the plugin before attempting another change." = "无法核实升级激活及恢复状态，请先刷新插件再尝试其他更改。"
 "Upgrade activation was not verified. The previous package was restored on disk. Refresh to check Loader; no reload was replayed." = "未能核实升级激活。已在磁盘上恢复旧版程序包，请刷新查看加载器状态；未重放重载操作。"
+"Rollback files were written to disk. Saved permissions still need cleanup; Loader and backend startup are unverified." = "回滚文件已写入磁盘。仍需清理已保存的权限；Loader 和后端启动尚未验证。"
+"Rollback files were written to disk. Loader and backend startup are unverified. Refresh the list; no reload was replayed." = "回滚文件已写入磁盘。Loader 和后端启动尚未验证。请刷新列表；未重放重载操作。"
 "Could not save the display preference for this game. Try again." = "无法保存此游戏的显示偏好，请重试。"
 "Install a compatible Proton tool, then refresh compatibility tools." = "请安装兼容的 Proton 工具，然后刷新兼容工具列表。"
 "Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh." = "已保存的兼容工具不可用。请选择“自动”或已安装的工具，然后刷新。"
