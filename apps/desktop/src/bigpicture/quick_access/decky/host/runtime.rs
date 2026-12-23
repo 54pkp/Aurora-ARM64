@@ -28,6 +28,9 @@ use std::{
     task::Poll,
     time::{Duration, Instant},
 };
+#[cfg(test)]
+mod turnip_read_opt_in;
+
 use tokio::{
     sync::mpsc,
     time::{sleep_until, timeout},

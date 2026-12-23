@@ -1,0 +1,352 @@
+//! Review-only native Turnip read broker. Not reachable in a production build.
+//!
+//! Every Live value and Key must come from the trusted host. A plugin name,
+//! renderer payload, saved/session grant or generic Loader approval cannot
+//! construct that proof. Do not wire this until both live incarnation sources
+//! and the native acknowledgement/dispatch/delivery lifecycle are reviewed.
+use super::{ARMADA_PLUGIN, LSFG_PLUGIN};
+use serde_json::Value;
+use std::{
+    num::{NonZeroU32, NonZeroU64},
+    time::{Duration, Instant},
+};
+
+const TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+struct Live<'a> {
+    // view is unique for this document; either generation advancing invalidates it.
+    view: NonZeroU64,
+    view_gen: NonZeroU64,
+    context_gen: NonZeroU64,
+    open: bool,
+    owner: Option<NonZeroU64>,
+    running: bool,
+    running_appid: Option<NonZeroU32>,
+    viewed_appid: Option<NonZeroU32>,
+    // These roles require independently verified, non-reusable live epochs.
+    source: Option<(&'a str, NonZeroU64)>,
+    target: Option<(&'a str, NonZeroU64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Scope {
+    view: NonZeroU64,
+    view_gen: NonZeroU64,
+    context_gen: NonZeroU64,
+    owner: NonZeroU64,
+    appid: NonZeroU32,
+    source: NonZeroU64,
+    target: NonZeroU64,
+}
+
+impl Live<'_> {
+    fn scope(&self) -> Option<Scope> {
+        let (source, source_epoch) = self.source?;
+        let (target, target_epoch) = self.target?;
+        let appid = self.running_appid?;
+        if !self.open || !self.running || self.viewed_appid != Some(appid)
+            || source != LSFG_PLUGIN || target != ARMADA_PLUGIN
+        {
+            return None;
+        }
+        Some(Scope {
+            view: self.view,
+            view_gen: self.view_gen,
+            context_gen: self.context_gen,
+            owner: self.owner?,
+            appid,
+            source: source_epoch,
+            target: target_epoch,
+        })
+    }
+}
+
+// Validate the unnormalized envelope: omission of args is not an empty edit
+// list, and no AppID, identity, or scope is accepted from the page.
+fn is_exact_read(envelope: &Value) -> bool {
+    let Some(obj) = envelope.as_object() else { return false };
+    obj.len() == 4
+        && obj.get("plugin").and_then(Value::as_str) == Some(ARMADA_PLUGIN)
+        && obj.get("method").and_then(Value::as_str) == Some("patch_tweaks")
+        && obj.get("legacy").and_then(Value::as_bool) == Some(false)
+        && matches!(
+            obj.get("args").and_then(Value::as_array).map(Vec::as_slice),
+            Some([Value::Array(ops)]) if ops.is_empty()
+        )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Key {
+    request: NonZeroU64,
+    sheet: NonZeroU64,
+}
+
+enum NativeChoice {
+    AllowOnce,
+    Deny,
+}
+
+#[derive(Clone, Copy)]
+struct Review {
+    key: Key,
+    scope: Scope,
+    issued: Instant,
+    deadline: Instant,
+}
+
+impl Review {
+    fn accepts(self, live: &Live<'_>, now: Instant) -> bool {
+        self.issued <= now && now < self.deadline && live.scope() == Some(self.scope)
+    }
+}
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Idle,
+    Reviewed(Review),
+    Approved(Review, Instant),
+    Reading(Review, Instant),
+    Spent,
+}
+
+/// Per-attempt native state. Not clonable or deserializable. Runtime integration
+/// must serialize it with cancellation/invalidation and actual I/O admission.
+/// No bridge handle, capability token, file path, or Loader RPC is returned.
+#[derive(Default)]
+struct OptIn(Phase);
+
+impl OptIn {
+    fn review(&mut self, key: Key, live: &Live<'_>, envelope: &Value, now: Instant) -> Option<Scope> {
+        if !matches!(self.0, Phase::Idle) || !is_exact_read(envelope) {
+            return None;
+        }
+        let scope = live.scope()?;
+        let deadline = now.checked_add(TTL)?;
+        self.0 = Phase::Reviewed(Review { key, scope, issued: now, deadline });
+        Some(scope)
+    }
+
+    // Called only for the corresponding native prompt's actual answer. Do not
+    // adapt a generic Confirmed, remembered grant, or auto-consent to this.
+    fn decide(&mut self, key: Key, choice: NativeChoice, live: &Live<'_>, now: Instant) -> bool {
+        let Phase::Reviewed(review) = self.0 else { return false };
+        if review.key != key {
+            return false;
+        }
+        self.0 = Phase::Spent;
+        if !matches!(choice, NativeChoice::AllowOnce) || !review.accepts(live, now) {
+            return false;
+        }
+        self.0 = Phase::Approved(review, now);
+        true
+    }
+
+    // Call immediately before the local selector read, not when enqueuing it.
+    fn take_read(&mut self, key: Key, live: &Live<'_>, now: Instant) -> Option<NonZeroU32> {
+        let Phase::Approved(review, decided) = self.0 else { return None };
+        if review.key != key {
+            return None;
+        }
+        self.0 = Phase::Spent;
+        if now < decided || !review.accepts(live, now) {
+            return None;
+        }
+        self.0 = Phase::Reading(review, now);
+        Some(review.scope.appid)
+    }
+
+    // Call at delivery, not when the worker finishes. Never retry on failure.
+    fn finish(
+        &mut self, key: Key, live: &Live<'_>, now: Instant, read_appid: NonZeroU32,
+        projected: Option<Value>,
+    ) -> Option<Value> {
+        let Phase::Reading(review, taken) = self.0 else { return None };
+        if review.key != key {
+            return None;
+        }
+        self.0 = Phase::Spent;
+        if now < taken || read_appid != review.scope.appid || !review.accepts(live, now) {
+            return None;
+        }
+        projected.filter(|v| is_selector_projection(read_appid, v))
+    }
+
+    fn cancel(&mut self) {
+        self.0 = Phase::Spent;
+    }
+}
+
+// Validate the existing armada_selector output only; never accept a raw
+// response and do not reimplement selection/inheritance. One finite env leaf.
+fn is_selector_projection(appid: NonZeroU32, value: &Value) -> bool {
+    fn selector_env(v: &Value) -> bool {
+        let Some(env) = v.as_object() else { return false };
+        env.is_empty() || (env.len() == 1 && env.get("TU_DEBUG").is_some_and(|mode| {
+            mode.is_null() || matches!(mode.as_str(), Some("" | "sysmem" | "gmem"))
+        }))
+    }
+    let Some(obj) = value.as_object() else { return false };
+    let Some(tweaks) = obj.get("tweaks").and_then(Value::as_object) else { return false };
+    let Some(global) = tweaks.get("global").and_then(Value::as_object) else { return false };
+    let Some(games) = tweaks.get("games").and_then(Value::as_object) else { return false };
+    obj.len() == 3
+        && obj.get("read_only").and_then(Value::as_bool) == Some(true)
+        && obj.get("selector_only").and_then(Value::as_bool) == Some(true)
+        && tweaks.len() == 2 && global.len() == 1 && global.get("env").is_some_and(selector_env)
+        && (games.is_empty() || (games.len() == 1
+            && games.get(&appid.to_string()).and_then(Value::as_object).is_some_and(|game| {
+                game.len() == 2 && game.get("enabled").and_then(Value::as_bool).is_some()
+                    && game.get("env").is_some_and(selector_env)
+            })))
+}
+
+use serde_json::json;
+
+fn id(n: u64) -> NonZeroU64 { NonZeroU64::new(n).unwrap() }
+fn app(n: u32) -> NonZeroU32 { NonZeroU32::new(n).unwrap() }
+
+fn live() -> Live<'static> {
+    Live {
+        view: id(1), view_gen: id(2), context_gen: id(3), open: true, owner: Some(id(4)),
+        running: true, running_appid: Some(app(42)), viewed_appid: Some(app(42)),
+        source: Some((LSFG_PLUGIN, id(5))), target: Some((ARMADA_PLUGIN, id(6))),
+    }
+}
+fn key() -> Key { Key { request: id(7), sheet: id(8) } }
+fn read() -> Value {
+    json!({"plugin": ARMADA_PLUGIN, "method": "patch_tweaks", "legacy": false, "args": [[]]})
+}
+fn selector() -> Value {
+    super::armada_selector(42, Some(&json!("sysmem")), &json!({
+        "enabled": true, "env": {"TU_DEBUG": "gmem", "OTHER": "private"}
+    })).unwrap()
+}
+fn reviewed(now: Instant) -> OptIn {
+    let mut broker = OptIn::default();
+    assert_eq!(broker.review(key(), &live(), &read(), now), live().scope());
+    broker
+}
+fn approved(now: Instant) -> OptIn {
+    let mut broker = reviewed(now);
+    assert!(broker.decide(key(), NativeChoice::AllowOnce, &live(), now));
+    broker
+}
+
+#[test]
+fn turnip_opt_in_default_no_native_proof_and_wrong_sheet_do_not_admit_io() {
+    let now = Instant::now();
+    let mut broker = OptIn::default();
+    assert!(!broker.decide(key(), NativeChoice::AllowOnce, &live(), now));
+    assert_eq!(broker.take_read(key(), &live(), now), None);
+
+    let mut broker = reviewed(now);
+    assert_eq!(broker.take_read(key(), &live(), now), None);
+    let wrong_sheet = Key { sheet: id(9), ..key() };
+    assert!(!broker.decide(wrong_sheet, NativeChoice::AllowOnce, &live(), now));
+    assert!(!broker.decide(key(), NativeChoice::Deny, &live(), now));
+    assert!(!broker.decide(key(), NativeChoice::AllowOnce, &live(), now));
+    assert_eq!(broker.take_read(key(), &live(), now), None);
+    assert_eq!(broker.review(key(), &live(), &read(), now), None);
+}
+
+#[test]
+fn turnip_opt_in_rejects_write_legacy_wrong_target_and_client_scope() {
+    let now = Instant::now();
+    let mut broker = OptIn::default();
+    for (field, value) in [
+        ("args", json!([[{"remove": true}]])),
+        ("args", json!([[], []])),
+        ("args", json!([])), ("args", Value::Null),
+        ("legacy", json!(true)), ("method", json!("get_initial_config")),
+        ("plugin", json!("Other")), ("appid", json!(42)), ("owner", json!(4)),
+    ] {
+        let mut request = read();
+        request[field] = value;
+        assert!(broker.review(key(), &live(), &request, now).is_none());
+    }
+    let mut missing = read();
+    missing.as_object_mut().unwrap().remove("legacy");
+    assert!(broker.review(key(), &live(), &missing, now).is_none());
+    assert_eq!(broker.take_read(key(), &live(), now), None);
+}
+
+#[test]
+fn turnip_opt_in_rejects_missing_or_changed_verified_scope_at_all_phases() {
+    let now = Instant::now();
+    for changed in [
+        Live { open: false, ..live() }, Live { owner: None, ..live() },
+        Live { owner: Some(id(99)), ..live() },
+        Live { running: false, ..live() }, Live { running_appid: None, ..live() },
+        Live { viewed_appid: Some(app(43)), ..live() },
+        Live { running_appid: Some(app(43)), viewed_appid: Some(app(43)), ..live() },
+        Live { view: id(99), ..live() }, Live { view_gen: id(99), ..live() },
+        Live { context_gen: id(99), ..live() },
+        Live { source: None, ..live() }, Live { target: None, ..live() },
+        Live { source: Some((LSFG_PLUGIN, id(99))), ..live() },
+        Live { target: Some((ARMADA_PLUGIN, id(99))), ..live() },
+        Live { source: Some(("Untrusted", id(5))), ..live() },
+    ] {
+        if changed.scope().is_none() {
+            assert!(OptIn::default().review(key(), &changed, &read(), now).is_none());
+        }
+        let mut pending = reviewed(now);
+        assert!(!pending.decide(key(), NativeChoice::AllowOnce, &changed, now));
+        assert_eq!(pending.take_read(key(), &live(), now), None);
+        let mut broker = approved(now);
+        assert_eq!(broker.take_read(key(), &changed, now), None);
+        assert_eq!(broker.take_read(key(), &live(), now), None);
+        let mut broker = approved(now);
+        assert_eq!(broker.take_read(key(), &live(), now), Some(app(42)));
+        assert!(broker.finish(key(), &changed, now, app(42), Some(selector())).is_none());
+        assert!(broker.finish(key(), &live(), now, app(42), Some(selector())).is_none());
+    }
+}
+
+#[test]
+fn turnip_opt_in_consumes_once_and_drops_timeout_cancellation_or_replaced_result() {
+    let now = Instant::now();
+    let deadline = now + TTL;
+    let mut broker = reviewed(now);
+    assert!(!broker.decide(key(), NativeChoice::AllowOnce, &live(), deadline));
+    assert_eq!(approved(now).take_read(key(), &live(), deadline), None);
+
+    let mut not_started = approved(now);
+    not_started.cancel();
+    assert_eq!(not_started.take_read(key(), &live(), now), None);
+
+    let mut broker = approved(now);
+    assert_eq!(broker.take_read(key(), &live(), now), Some(app(42)));
+    assert_eq!(broker.take_read(key(), &live(), now), None);
+    assert_eq!(broker.finish(key(), &live(), deadline - Duration::from_millis(1), app(42), Some(selector())), Some(selector()));
+    assert_eq!(broker.finish(key(), &live(), now, app(42), Some(selector())), None);
+    for (when, cancel, appid, result) in [
+        (deadline, false, app(42), Some(selector())),
+        (now, true, app(42), Some(selector())),
+        (now, false, app(43), Some(selector())),
+        (now, false, app(42), None),
+    ] {
+        let mut broker = approved(now);
+        assert_eq!(broker.take_read(key(), &live(), now), Some(app(42)));
+        if cancel { broker.cancel(); }
+        assert!(broker.finish(key(), &live(), when, appid, result).is_none());
+        assert!(broker.finish(key(), &live(), now, app(42), Some(selector())).is_none());
+    }
+}
+
+#[test]
+fn turnip_opt_in_accepts_only_current_game_finite_existing_projection() {
+    let mut other = selector();
+    other["tweaks"]["games"]["43"] = json!({"enabled": true, "env": {}});
+    let mut raw = selector();
+    raw["tweaks"]["global"]["env"]["OTHER"] = json!("private");
+    let mut unknown = selector();
+    unknown["tweaks"]["games"]["42"]["env"]["TU_DEBUG"] = json!("not a mode");
+    for bad in [other, raw, unknown, json!({"read_only":true})] {
+        assert!(!is_selector_projection(app(42), &bad));
+    }
+    assert!(is_selector_projection(app(42), &selector()));
+    let default = super::armada_selector(42, None, &Value::Null).unwrap();
+    assert!(is_selector_projection(app(42), &default));
+}
