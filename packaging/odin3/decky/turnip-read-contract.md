@@ -97,3 +97,23 @@ an observed selector; it does not enable sysmem/GMEM writes, apply, refresh
 linkage or calibration rollback. The original Armada UI evidence in
 `docs/odin3-game-mode.zh-CN.md` (qa-dsh33/34) shows no Turnip controls.
 P06b.02-.06 remain BLOCKED.
+
+
+## Wave52-Y: isolated acquisition seam, production still off
+
+The test-only broker now admits the provider once and passes only the vetted
+AppID, not the expected target/config revision. Delivery requires coherent
+provider observations on both sides of acquisition, matching the reviewed
+scope, and rechecks the live view/owner/context and the deadline. Tests
+exercise zero provider calls on default denial/cancellation, replay,
+configuration changes during acquisition, missing evidence, and stale
+delivery. Neither the provider evidence nor the review key is exposed.
+
+This is fixture wiring, not an identity source: real observations must come
+from the independently verified target and the actual coherent descriptor
+pair, including verified absence of an override. Same-path metadata samples
+and values echoed from the request do not qualify. No Loader method,
+configuration read, renderer switch, or new production prompt is wired;
+existing behavior and the false release latch are unchanged. P06b remains
+blocked on the trusted provider, dedicated native decision and isolated
+entry-point evidence.

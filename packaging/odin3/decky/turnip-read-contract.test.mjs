@@ -137,11 +137,13 @@ function simulateOneShot(nativeReview, samples, readFixture) {
           || !matchesReviewedRead({live: after.live, request: intent, review: receipt, nowMs: after.nowMs})) {
         return undefined;
       }
-      // A fictional reader supplies the observed provenance, not the
-      // requested target. Proof metadata is never returned to the view.
-      const seen = result?.observed;
-      if (!seen || seen.appid !== appid || seen.targetInstance !== receipt.scope.targetInstance
-          || seen.configRevision !== receipt.scope.configRevision) return undefined;
+      // The fixture must observe the trusted configuration on both sides of
+      // acquisition; the worker was given only AppID, not the expected proof.
+      // Neither observation is returned to the view.
+      const matches = seen => seen?.appid === appid
+        && seen.targetInstance === receipt.scope.targetInstance
+        && seen.configRevision === receipt.scope.configRevision;
+      if (!matches(result?.observedBefore) || !matches(result?.observedAfter)) return undefined;
       const projected = result.selector;
       // Typed specimen only; not an alternative production projector.
       if (!projected || Object.keys(projected).length !== 3 || !Object.hasOwn(projected, "appid")
@@ -155,7 +157,7 @@ function simulateOneShot(nativeReview, samples, readFixture) {
 
 const selector = Object.freeze({appid: live.appid, mode: "gmem", enabled: true});
 const observed = Object.freeze({appid: live.appid, targetInstance: live.targetInstance, configRevision: live.configRevision});
-const readback = Object.freeze({observed, selector});
+const readback = Object.freeze({observedBefore: observed, observedAfter: observed, selector});
 function trace({receipt = review, snapshot = {}, result = readback} = {}) {
   let current = {open: true, live, nowMs: 200, ...snapshot};
   let finish;
@@ -244,17 +246,19 @@ test("wrong-game, raw, invalid or unavailable selector replies never leave the f
   }
 });
 
-test("same-game projected data without matching observed acquisition provenance is discarded", async () => {
-  for (const seen of [
-    undefined, {...observed, appid: 43}, {...observed, targetInstance: "other"},
-    {...observed, configRevision: undefined}, {...observed, configRevision: "v2"},
-  ]) {
-    const f = trace({result: {selector, observed: seen}});
-    const pending = f.read(request);
-    f.finish();
-    assert.equal(await pending, undefined);
-    assert.equal(await f.read(request), undefined);
-    assert.deepEqual(f.reads, [live.appid]);
+test("same-game data without coherent independently observed acquisition is discarded", async () => {
+  for (const edge of ["observedBefore", "observedAfter"]) {
+    for (const seen of [
+      undefined, {...observed, appid: 43}, {...observed, targetInstance: "other"},
+      {...observed, configRevision: undefined}, {...observed, configRevision: "v2"},
+    ]) {
+      const f = trace({result: {...readback, [edge]: seen}});
+      const pending = f.read(request);
+      f.finish();
+      assert.equal(await pending, undefined, edge);
+      assert.equal(await f.read(request), undefined, edge);
+      assert.deepEqual(f.reads, [live.appid]);
+    }
   }
 });
 

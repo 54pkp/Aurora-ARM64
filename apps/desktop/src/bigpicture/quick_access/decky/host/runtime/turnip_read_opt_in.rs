@@ -49,10 +49,17 @@ struct ReadScope {
 }
 
 struct Readback {
-    // Real evidence must come from the acquisition, not from copying the
-    // requested tuple into an otherwise unverified reader's output.
-    observed: ReadScope,
+    // The hypothetical provider must observe the same independently verified
+    // target and config inputs on both sides of the projection. Two echoes
+    // of the review scope, or two samples of names, cannot serve as evidence.
+    before: ReadScope,
+    after: ReadScope,
     projected: Value,
+}
+
+struct AcquiredRead {
+    key: Key,
+    readback: Option<Readback>,
 }
 
 impl Live<'_> {
@@ -148,7 +155,7 @@ impl OptIn {
     }
 
     // Call immediately before the local selector read, not when enqueuing it.
-    fn take_read(&mut self, key: Key, live: &Live<'_>, now: Instant) -> Option<ReadScope> {
+    fn take_read(&mut self, key: Key, live: &Live<'_>, now: Instant) -> Option<NonZeroU32> {
         let Phase::Approved(review, decided) = self.0 else { return None };
         if review.key != key {
             return None;
@@ -158,7 +165,22 @@ impl OptIn {
             return None;
         }
         self.0 = Phase::Reading(review, now);
-        Some(review.scope.read)
+        Some(review.scope.read.appid)
+    }
+
+    // Reference wiring for an isolated provider fixture, not a worker or a
+    // real reader. Only the game goes to acquisition; it must supply its own
+    // evidence rather than being handed the expected target and revision.
+    fn acquire(
+        &mut self, key: Key, live: &Live<'_>, now: Instant,
+        read: impl FnOnce(NonZeroU32) -> Option<Readback>,
+    ) -> Option<AcquiredRead> {
+        let appid = self.take_read(key, live, now)?;
+        Some(AcquiredRead { key, readback: read(appid) })
+    }
+
+    fn deliver(&mut self, acquired: AcquiredRead, live: &Live<'_>, now: Instant) -> Option<Value> {
+        self.finish(acquired.key, live, now, acquired.readback)
     }
 
     // Call at delivery, not when the worker finishes. Never retry on failure.
@@ -173,9 +195,9 @@ impl OptIn {
         if now < taken || !review.accepts(live, now) {
             return None;
         }
-        let Readback { observed, projected } = readback?;
-        (observed == review.scope.read && is_selector_projection(observed.appid, &projected))
-            .then_some(projected)
+        let Readback { before, after, projected } = readback?;
+        (before == review.scope.read && after == before
+            && is_selector_projection(before.appid, &projected)).then_some(projected)
     }
 
     fn cancel(&mut self) {
@@ -233,7 +255,8 @@ fn read_scope(appid: u32) -> ReadScope {
     ReadScope { appid: app(appid), target: id(6), config_revision: id(11) }
 }
 fn readback(appid: u32) -> Option<Readback> {
-    Some(Readback { observed: read_scope(appid), projected: selector() })
+    let observed = read_scope(appid);
+    Some(Readback { before: observed, after: observed, projected: selector() })
 }
 fn reviewed(now: Instant) -> OptIn {
     let mut broker = OptIn::default();
@@ -312,7 +335,7 @@ fn turnip_opt_in_rejects_missing_or_changed_verified_scope_at_all_phases() {
         assert_eq!(broker.take_read(key(), &changed, now), None);
         assert_eq!(broker.take_read(key(), &live(), now), None);
         let mut broker = approved(now);
-        assert_eq!(broker.take_read(key(), &live(), now), Some(read_scope(42)));
+        assert_eq!(broker.take_read(key(), &live(), now), Some(app(42)));
         assert!(broker.finish(key(), &changed, now, readback(42)).is_none());
         assert!(broker.finish(key(), &live(), now, readback(42)).is_none());
     }
@@ -331,7 +354,7 @@ fn turnip_opt_in_consumes_once_and_drops_timeout_cancellation_or_replaced_result
     assert_eq!(not_started.take_read(key(), &live(), now), None);
 
     let mut broker = approved(now);
-    assert_eq!(broker.take_read(key(), &live(), now), Some(read_scope(42)));
+    assert_eq!(broker.take_read(key(), &live(), now), Some(app(42)));
     assert_eq!(broker.take_read(key(), &live(), now), None);
     assert_eq!(broker.finish(key(), &live(), deadline - Duration::from_millis(1), readback(42)), Some(selector()));
     assert_eq!(broker.finish(key(), &live(), now, readback(42)), None);
@@ -342,7 +365,7 @@ fn turnip_opt_in_consumes_once_and_drops_timeout_cancellation_or_replaced_result
         (now, false, None),
     ] {
         let mut broker = approved(now);
-        assert_eq!(broker.take_read(key(), &live(), now), Some(read_scope(42)));
+        assert_eq!(broker.take_read(key(), &live(), now), Some(app(42)));
         if cancel { broker.cancel(); }
         assert!(broker.finish(key(), &live(), when, result).is_none());
         assert!(broker.finish(key(), &live(), now, readback(42)).is_none());
@@ -357,8 +380,8 @@ fn turnip_opt_in_rejects_wrong_read_provenance_even_if_live_scope_and_app_match(
         ReadScope { target: id(13), ..read_scope(42) },
     ] {
         let mut broker = approved(now);
-        assert_eq!(broker.take_read(key(), &live(), now), Some(read_scope(42)));
-        let wrong = Readback { observed, projected: selector() };
+        assert_eq!(broker.take_read(key(), &live(), now), Some(app(42)));
+        let wrong = Readback { before: observed, after: observed, projected: selector() };
         assert!(broker.finish(key(), &live(), now, Some(wrong)).is_none());
         assert!(broker.finish(key(), &live(), now, readback(42)).is_none());
     }
@@ -395,7 +418,7 @@ fn turnip_opt_in_rejects_clock_reversals_without_restoring_used_review() {
     assert_eq!(broker.take_read(key(), &live(), later), None);
 
     let mut broker = approved(now);
-    assert_eq!(broker.take_read(key(), &live(), later), Some(read_scope(42)));
+    assert_eq!(broker.take_read(key(), &live(), later), Some(app(42)));
     assert!(broker.finish(key(), &live(), now, readback(42)).is_none());
     assert!(broker.finish(key(), &live(), later, readback(42)).is_none());
 }
@@ -419,11 +442,51 @@ fn turnip_opt_in_requires_the_same_request_and_sheet_at_each_phase() {
     for foreign in foreign_keys {
         assert_eq!(broker.take_read(foreign, &live(), now), None);
     }
-    assert_eq!(broker.take_read(expected, &live(), now), Some(read_scope(42)));
+    assert_eq!(broker.take_read(expected, &live(), now), Some(app(42)));
     for foreign in foreign_keys {
         assert_eq!(broker.finish(foreign, &live(), now, readback(42)), None);
     }
 
     assert_eq!(broker.finish(expected, &live(), now, readback(42)), Some(selector()));
     assert_eq!(broker.finish(expected, &live(), now, readback(42)), None);
+}
+
+#[test]
+fn turnip_fixture_provider_is_not_called_before_review_or_after_revocation() {
+    let now = Instant::now();
+    let no_io = |_| panic!("unapproved fixture acquisition");
+    assert!(OptIn::default().acquire(key(), &live(), now, no_io).is_none());
+    let mut denied = reviewed(now);
+    assert!(!denied.decide(key(), NativeChoice::Deny, &live(), now));
+    assert!(denied.acquire(key(), &live(), now, no_io).is_none());
+    let changed = Live { owner: Some(id(99)), ..live() };
+    assert!(approved(now).acquire(key(), &changed, now, no_io).is_none());
+    assert!(approved(now).acquire(key(), &live(), now + TTL, no_io).is_none());
+    let mut canceled = approved(now);
+    canceled.cancel();
+    assert!(canceled.acquire(key(), &live(), now, no_io).is_none());
+}
+
+#[test]
+fn turnip_fixture_provider_admits_once_and_requires_coherent_acquisition() {
+    let now = Instant::now();
+    let expected = read_scope(42);
+    let shifted = ReadScope { config_revision: id(12), ..expected };
+    for (readback, context_changed, ok) in [
+        (readback(42), false, true),
+        (readback(42), true, false),
+        (None, false, false),
+        (Some(Readback { before: expected, after: shifted, projected: selector() }), false, false),
+        (Some(Readback { before: shifted, after: expected, projected: selector() }), false, false),
+    ] {
+        let mut broker = approved(now);
+        let completed = broker.acquire(key(), &live(), now, |appid| {
+            assert_eq!(appid, app(42));
+            readback
+        }).expect("exact native review admits one fixture read");
+        assert!(broker.acquire(key(), &live(), now, |_| panic!("replay")).is_none());
+        let scope = if context_changed { Live { view_gen: id(99), ..live() } } else { live() };
+        assert_eq!(broker.deliver(completed, &scope, now), ok.then(selector));
+        assert!(broker.finish(key(), &live(), now, self::readback(42)).is_none());
+    }
 }
