@@ -39,7 +39,8 @@ pub(crate) use super::detail_body_paint::GameDetailHeroLayout;
 use super::detail_body_paint::{
     detail_cover_uv, detail_hero_edge_shade, detail_hero_layout_scoped, paint_detail_hero_veil,
     paint_detail_icon_face, paint_detail_installed_play_face, detail_sample_wash, paint_detail_sampled_wash, DetailWash,
-    detail_blur_reflection_rect, paint_detail_blur_reflection, STATS_GAP_PX, DETAIL_BODY_WASH_COLUMNS,
+    detail_blur_reflection_rect, paint_detail_blur_reflection, detail_friend_card_rects,
+    STATS_GAP_PX, DETAIL_BODY_WASH_COLUMNS,
 };
 #[cfg(test)]
 use super::detail_body_paint::DETAIL_PLAY_IDLE_FACE;
@@ -1311,7 +1312,16 @@ fn detail_real_blur_image(root: &Path, app: AppId) -> Option<egui::ColorImage> {
         let mut bytes = Vec::new();
         std::fs::File::open(path).ok()?.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
         if bytes.len() as u64 > MAX_BYTES { return None; }
-        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+        // A Steam cache .jpg name is slot metadata, not necessarily the
+        // encoding. Admit only an actual PNG/JPEG signature.
+        let format = if bytes.starts_with(b"\xff\xd8\xff") {
+            image::ImageFormat::Jpeg
+        } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            image::ImageFormat::Png
+        } else {
+            return None;
+        };
+        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(1024);
         limits.max_image_height = Some(512);
@@ -1785,6 +1795,53 @@ fn paint_detail_friends_heading(p: &Painter, rect: Rect, title: &str, s: f32, st
     }
 }
 
+/// Render only the selected game's already-filtered live social model: real
+/// playing entries in a flow of cards, with no fabricated ownership groups,
+/// profile action, counts, status, names or avatar placeholders. Captures may
+/// supply this same painter only after an explicit anonymous binding exists.
+fn paint_detail_native_friends(
+    ui: &Ui, area: Rect, clip: Rect, friends: &[DetailFriendPlaying], s: f32,
+) -> f32 {
+    let contents = detail_friend_card_rects(area, friends.len(), s);
+    let Some(last) = contents.last() else { return 0.0; };
+    let panel = Rect::from_min_max(area.min, pos2(area.right(), last.bottom() + 10.0 * s));
+    let clipped = panel.intersect(clip).intersect(ui.clip_rect());
+    if !clipped.is_positive() { return panel.height(); }
+    let p = ui.painter().with_clip_rect(clipped);
+    p.rect_filled(panel, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_10.gamma_multiply(0.20));
+    for (friend, card) in friends.iter().zip(contents) {
+        if !card.intersect(clipped).is_positive() { continue; }
+        let p = p.with_clip_rect(card.intersect(clipped));
+        let side = (36.0*s).min(card.height() - 8.0*s);
+        let art = Rect::from_center_size(
+            pos2(card.left() + 6.0*s + side*0.5, card.center().y), vec2(side,side),
+        );
+        // The activity scroll child already carries its ancestor scissor.
+        // For callers with a narrower clip, draw only a fully contained image.
+        let visible_art = art.intersect(clipped);
+        let can_paint_art = side > 0.0 && visible_art.is_positive()
+            && (clipped.contains_rect(art) || art.intersect(ui.clip_rect()) == visible_art);
+        // Preserve text position when a real supplied avatar is still loading.
+        let reserve_art = friend.avatar.is_some() && side > 0.0
+            && card.right() - art.right() >= 40.0*s;
+        if reserve_art && can_paint_art && let Some(url) = friend.avatar.as_deref() {
+            w::paint_cover(ui, art, url, CornerRadius::ZERO);
+        }
+        let left = if reserve_art { art.right() + 6.0*s } else { card.left() + 6.0*s };
+        let width = (card.right() - left - 6.0*s).max(0.0);
+        if width <= 0.0 { continue; }
+        let y = card.center().y;
+        let known_active = friend.in_game_now;
+        paint::line(&p, pos2(left, if known_active { y-7.0*s } else { y }), Align2::LEFT_CENTER,
+            &friend.name, w::font_medium(15.0*s), SpPalette::HIGH_EMPHASIS, width);
+        if known_active {
+            paint::line(&p, pos2(left, y+11.0*s), Align2::LEFT_CENTER, t!("In-Game"),
+                w::font(12.0*s), SpPalette::GREYNEUTRAL_11, width);
+        }
+    }
+    panel.height()
+}
+
 fn draw_activity_tab(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -1835,17 +1892,26 @@ fn draw_activity_tab(
             stock_friends_heading,
         );
         y += header_h + 4.0 * s;
-        for friend in model.friends_playing.iter().take(6) {
-            let status = if friend.in_game_now {
-                t!("In-Game")
-            } else {
-                t!("Playing now")
-            };
-            draw_photo_meta_row(
-                ui, Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                clip, &friend.name, status, friend.avatar.as_deref(), s,
-            );
-            y += row_h;
+        if stock_friends_heading {
+            // A playing subheading and tinted card group only exist when the
+            // active game model supplies those entries. Don't infer a second
+            // owned/played friend group from unrelated avatar cache files.
+            if model.friends_playing.iter().all(|f| f.in_game_now) {
+                let heading = Rect::from_min_size(pos2(left, y), vec2(width, 22.0*s));
+                primitives::sp_section_header(ui.painter(), heading, t!("Playing now"), s);
+                y = heading.bottom();
+            }
+            let container = Rect::from_min_size(pos2(left, y), vec2(width, 1.0));
+            y += paint_detail_native_friends(ui, container, clip, &model.friends_playing, s);
+        } else {
+            for friend in model.friends_playing.iter().take(6) {
+                let status = if friend.in_game_now { t!("In-Game") } else { "" };
+                draw_photo_meta_row(
+                    ui, Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    clip, &friend.name, status, friend.avatar.as_deref(), s,
+                );
+                y += row_h;
+            }
         }
         y += 14.0 * s;
     }
@@ -2907,6 +2973,59 @@ mod tests {
     }
 
     #[test]
+    fn w52af_native_scrolled_detail_tabs_dispatch_only_the_selected_real_intent() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        for active in DetailTab::ALL {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut bp = BigPicture::default();
+            let mut model = sample_game_model(active);
+            // No personal rows or real external action in this unit test.
+            model.friends_playing.clear();
+            model.activities.clear();
+            let target = active.step(1);
+            bp.focus.current = Some(target.id());
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, None, true);
+                result = draw_inner(&mut bp, ui, DetailDrawInput {
+                    view, top: view.top() - 880.0, scale: 1.8, lb: false, rb: false, start: false,
+                    glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                    interface_high_contrast: Some(false), steam_launcher: true, steam_art: None,
+                    store_shots: Vec::new(),
+                }, &model).1;
+                let rect = ui.ctx().read_response(target.id()).expect("single real pinned tab").interact_rect;
+                assert!(rect.is_positive() && rect.top() >= view.top() && rect.bottom() <= view.bottom());
+            });
+            out.textures_delta.clear();
+            assert_eq!(result, Some(GameDetailAction::SelectTab(target)));
+        }
+    }
+
+    #[test]
+    fn w52af_detail_friend_card_flow_uses_only_supplied_entries_and_available_width() {
+        let area = Rect::from_min_size(pos2(24.0, 80.0), vec2(960.0, 1.0));
+        assert!(detail_friend_card_rects(area, 0, 1.0).is_empty());
+        assert_eq!(detail_friend_card_rects(area, 1, 1.0).len(), 1);
+        let cards = detail_friend_card_rects(area, 5, 1.0);
+        assert_eq!(cards.len(), 5);
+        assert_eq!(cards[0].top(), cards[1].top());
+        assert!(cards[4].top() > cards[0].bottom());
+        for (i, card) in cards.iter().enumerate() {
+            assert!(card.left() >= area.left() && card.right() <= area.right());
+            assert!(cards[i+1..].iter().all(|next| !card.intersects(*next)));
+        }
+        let narrow = Rect::from_min_size(area.min, vec2(150.0, 1.0));
+        let cards = detail_friend_card_rects(narrow, 2, 1.0);
+        assert_eq!(cards.len(), 2);
+        assert!(cards[1].top() > cards[0].bottom());
+        assert!(cards.iter().all(|card| card.right() <= narrow.right()));
+        assert!(detail_friend_card_rects(area, 6, f32::NAN).is_empty());
+    }
+
+    #[test]
     fn w52ae_detail_reflection_uses_only_the_same_app_default_hero() {
         let legacy = "https://cdn.akamai.steamstatic.com/steam/apps/553420/library_hero.jpg";
         let modern = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/553420/library_hero.jpg";
@@ -2946,7 +3065,10 @@ mod tests {
             assert_eq!(clip, ancestor.intersect(reflection));
             assert_eq!(mesh.vertices[0].uv, pos2(0.0, 1.0));
             assert_eq!(mesh.vertices[2].uv, pos2(0.0, 0.0));
-            assert!(mesh.vertices.iter().all(|v| v.color.a() == 51));
+            assert_eq!(mesh.vertices[0].color.a(), 51);
+            assert_eq!(mesh.vertices[1].color.a(), 51);
+            assert_eq!(mesh.vertices[2].color.a(), 0);
+            assert_eq!(mesh.vertices[3].color.a(), 0);
         }
     }
 

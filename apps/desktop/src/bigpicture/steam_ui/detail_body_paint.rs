@@ -239,19 +239,44 @@ pub(super) fn paint_detail_blur_reflection(
         .intersect(Rect::from_min_max(pos2(hero.left(), rect.top()), pos2(hero.right(), rect.bottom())));
     if !clip.is_positive() { return; }
 
+    // TC-5 M15: the standard (non-prefixed) vertically reversed linear
+    // mask fades the separate reflection from the seam to transparency.
+    // The capture records opacity but not computed mask; don't infer
+    // an empirical fitted stop or change the sharp Hero/Logo.
     let tint = Color32::WHITE.gamma_multiply(0.20);
     let mut mesh = egui::Mesh::with_texture(texture);
-    for (pos, uv) in [
-        (rect.left_top(), pos2(0.0, 1.0)),
-        (rect.right_top(), pos2(1.0, 1.0)),
-        (rect.left_bottom(), pos2(0.0, 0.0)),
-        (rect.right_bottom(), pos2(1.0, 0.0)),
+    for (pos, uv, color) in [
+        (rect.left_top(), pos2(0.0, 1.0), tint),
+        (rect.right_top(), pos2(1.0, 1.0), tint),
+        (rect.left_bottom(), pos2(0.0, 0.0), Color32::TRANSPARENT),
+        (rect.right_bottom(), pos2(1.0, 0.0), Color32::TRANSPARENT),
     ] {
-        mesh.vertices.push(egui::epaint::Vertex { pos, uv, color: tint });
+        mesh.vertices.push(egui::epaint::Vertex { pos, uv, color });
     }
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(1, 3, 2);
     p.with_clip_rect(clip).add(egui::Shape::mesh(mesh));
+}
+
+/// Activity's playing-friend group flows horizontally in the native Detail
+/// pane (dsh44 nodes 73-80). Use logical component dimensions, available
+/// content width, and the supplied count, never captured account data.
+pub(super) fn detail_friend_card_rects(area: Rect, count: usize, s: f32) -> Vec<Rect> {
+    if count == 0 || !primitives::rect_is_finite(area) || !s.is_finite() || s <= 0.0 {
+        return Vec::new();
+    }
+    let pad = 10.0 * s;
+    let gap = 10.0 * s;
+    let available = area.width() - 2.0 * pad;
+    if available <= 0.0 { return Vec::new(); }
+    let width = (220.5 * s).min(available);
+    let height = 52.0 * s;
+    let cols = (((available + gap) / (width + gap)).floor() as usize).max(1);
+    (0..count.min(12)).map(|index| {
+        let xy = pos2(area.left() + pad + (index % cols) as f32 * (width + gap),
+                      area.top() + pad + (index / cols) as f32 * (height + gap));
+        Rect::from_min_size(xy, vec2(width, height))
+    }).collect()
 }
 
 pub(super) fn detail_cover_uv(image: egui::Vec2, rect: Rect) -> Option<Rect> {
