@@ -867,7 +867,10 @@ impl View {
             self.seen.0 |= pressed.0 & !pending.0;
             self.motion_capture.publish(pad.live.has_motion.then_some(pad.live.raw_gyro));
             if let Some(details) = &mut self.details {
-                details.ingest(&pad.live, self.live.as_ref().map(|previous| previous.raw_buttons), now);
+                let motion_capable = pad.has_gyro && self.bound.as_deref()
+                    .and_then(owned_target).is_none_or(EmulatedDevice::is_motion_capable);
+                details.ingest(&pad.live, self.live.as_ref().map(|previous| previous.raw_buttons),
+                    now, motion_capable);
             }
             self.live = Some(visible(&pad.live));
             self.stale = false;
@@ -1366,13 +1369,13 @@ fn input_test_at(
             ui.ctx().request_repaint_after(remaining);
         }
         let (close, picked) = display::draw_read_only(ui, theme, s, &test.pad, &view,
-            current_calibration, test.leaving, swap, detail.section, fresh.map(|(sample, _)| sample));
+            current_calibration, test.leaving, swap, detail.section, fresh.map(|(sample, _)| sample),
+            detail.motion_capable());
         if let (Some(picked), Some(bound)) = (picked, &view.bound) {
             let mut current = test.shared.lock().unwrap_or_else(|e| e.into_inner());
             if current.bound.as_ref().is_some_and(|p| Arc::ptr_eq(p, bound))
                 && let Some(current) = current.details.as_mut()
-                && current.section == detail.section {
-                current.section = picked;
+                && current.section == detail.section && current.select(picked) {
                 ui.ctx().request_repaint();
             }
         }

@@ -418,9 +418,9 @@ fn detail_axes<const N: usize>(values: [Option<f32>; N], digits: usize) -> Strin
 }
 
 impl Canvas<'_> {
-    fn detail_tabs(&self, ui: &Ui, active: Section, leaving: bool) -> Option<Section> {
+    fn detail_tabs(&self, ui: &Ui, active: Section, leaving: bool, motion_capable: bool) -> Option<Section> {
         let mut picked = None;
-        for (i, (section, label)) in Section::ALL.into_iter().zip([
+        for (i, (section, label)) in Section::available(motion_capable).iter().copied().zip([
             t!("General"), t!("Left stick"), t!("Right stick"), t!("Motion sensors"),
         ]).enumerate() {
             let x = 700.0 + i as f32 * 148.0;
@@ -445,7 +445,48 @@ impl Canvas<'_> {
         picked
     }
 
-    fn read_only_detail(&self, active: Section, sample: Option<Sample>, pad: &Device,
+    fn read_only_motion_summary(&self, sample: Sample, motion_capable: bool,
+                                reason: &MotionReason, c: PadCalibration) {
+        if !motion_capable {
+            match reason {
+                MotionReason::VirtualXbox360 { target_profile } => {
+                    let label = t!("Virtual target (Xbox 360) has no motion sensor");
+                    if target_profile.is_empty() {
+                        self.center(640.0, 543.0, 396.0, label, self.text_color(), 17.0);
+                    } else {
+                        self.center(640.0, 524.0, 396.0, label, self.text_color(), 17.0);
+                        self.center(640.0, 558.0, 396.0, &t!("Active target: {target}", target = target_profile),
+                            self.text_dim_color(), 15.0);
+                    }
+                }
+                MotionReason::HardwareUnavailable => {
+                    self.center(640.0, 543.0, 396.0,
+                        t!("Hardware motion sensor unavailable"), self.text_dim_color(), 18.0);
+                }
+            }
+            return;
+        }
+        if !c.gyro_enabled {
+            self.center(640.0, 543.0, 396.0, t!("Motion sensors disabled"), self.text_dim_color(), 17.0);
+            return;
+        }
+        for (y, label, values) in [
+            (522.0, t!("Gyroscope (rad/s)"), sample.gyro_rad_s),
+            (561.0, t!("Accelerometer (m/s²)"), sample.accel),
+        ] {
+            self.text(455.0, y, 176.0, Align2::LEFT_CENTER, label, self.text_dim_color(), 16.0);
+            if let Some(values) = values {
+                for (i, value) in values.into_iter().enumerate() {
+                    let text = value.map_or_else(|| "—".into(), |v| format!("{v:+.1}"));
+                    self.center(668.0 + i as f32 * 62.0, y, 60.0, &text, self.text_color(), 16.0);
+                }
+            } else {
+                self.center(730.0, y, 184.0, t!("Unavailable"), self.text_dim_color(), 16.0);
+            }
+        }
+    }
+
+    fn read_only_detail(&self, active: Section, sample: Option<Sample>, motion_capable: bool,
                         view: &View, c: PadCalibration) {
         self.card(640.0, 361.0, 1050.0, 460.0);
         let heading = match active {
@@ -472,14 +513,14 @@ impl Canvas<'_> {
             Section::Left => (sample.left, c.left_deadzone, "LT"),
             Section::Right => (sample.right, c.right_deadzone, "RT"),
             Section::Sensors => {
-                let availability = if !pad.has_gyro {
+                let availability = if !motion_capable {
                     t!("Hardware motion sensor unavailable")
                 } else if !c.gyro_enabled {
                     t!("Motion sensors disabled")
                 } else {
                     t!("Waiting for motion data…")
                 };
-                let allow = pad.has_gyro && c.gyro_enabled;
+                let allow = motion_capable && c.gyro_enabled;
                 let gyro = sample.raw_gyro.filter(|_| allow).map(|xyz| detail_axes(xyz, 1));
                 let accel = sample.accel.filter(|_| allow).map(|xyz| detail_axes(xyz, 1));
                 line(300.0, &format!("{} · {} (°/s)", t!("Raw"), t!("Gyroscope")),
@@ -521,17 +562,17 @@ pub(super) fn draw_with_gyro(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_read_only(
     ui: &mut Ui, t: &Theme, user_scale: f32, pad: &Device, view: &View, c: PadCalibration,
-    leaving: bool, swap: bool, section: Section, sample: Option<Sample>,
+    leaving: bool, swap: bool, section: Section, sample: Option<Sample>, motion_capable: bool,
 ) -> (bool, Option<Section>) {
     let ((close, _, _), picked) = draw(ui, t, user_scale, pad, view, c, leaving, swap,
-        None, Some((section, sample)));
+        None, Some((section, sample, motion_capable)));
     (close, picked)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw(
     ui: &mut Ui, t: &Theme, user_scale: f32, pad: &Device, view: &View, c: PadCalibration,
-    leaving: bool, swap: bool, controls: Option<TestControls>, detail: Option<(Section, Option<Sample>)>,
+    leaving: bool, swap: bool, controls: Option<TestControls>, detail: Option<(Section, Option<Sample>, bool)>,
 ) -> ((bool, bool, bool), Option<Section>) {
     let gyro = controls.and_then(|actions| actions.gyro);
     let c = c.clamped();
@@ -570,12 +611,12 @@ fn draw(
         dim_col,
         19.,
     );
-    let picked = detail.and_then(|(section, _)| d.detail_tabs(ui, section, leaving));
+    let picked = detail.and_then(|(section, _, capable)| d.detail_tabs(ui, section, leaving, capable));
     let mut calibrate_clicked = false;
-    if let Some((section, sample)) = detail.filter(|(section, _)| *section != Section::General) {
-        d.read_only_detail(section, sample, pad, view, c);
+    if let Some((section, sample, capable)) = detail.filter(|(section, _, _)| *section != Section::General) {
+        d.read_only_detail(section, sample, capable, view, c);
     } else if let Some(live) = view.live.as_ref()
-        .filter(|_| detail.is_none_or(|(_, sample)| sample.is_some())) {
+        .filter(|_| detail.is_none_or(|(_, sample, _)| sample.is_some())) {
         d.p.circle_stroke(d.point(951., 47.), 7. * s, Stroke::new(2. * s, text_col));
         d.text(968., 47., 111., Align2::LEFT_CENTER, t!("Raw"), dim_col, 18.);
         d.p.circle_filled(d.point(1081., 47.), 7. * s, accent_col);
@@ -583,10 +624,29 @@ fn draw(
         d.card(222., 362., 360., 484.);
         d.card(1058., 362., 360., 484.);
         d.card(640., 362., 436., 484.);
-        d.side(222., true, live, c);
-        d.side(1058., false, live, c);
-        d.buttons(view);
-        d.motion(pad, live, &view.motion_reason, c);
+        if let Some((_, Some(sample), capable)) = detail {
+            // Do not draw the original visualizer's sanitized zero markers
+            // for a missing axis. The individual valid values remain in the
+            // side tab; ordinary (non-read-only) testing is unchanged.
+            for (center, left, side, label) in [
+                (222.0, true, sample.left, t!("Left stick")),
+                (1058.0, false, sample.right, t!("Right stick")),
+            ] {
+                if side.complete() {
+                    d.side(center, left, live, c);
+                } else {
+                    d.center(center, 156.0, 306.0, label, text_col, 23.0);
+                    d.center(center, 362.0, 306.0, t!("Unavailable"), dim_col, 18.0);
+                }
+            }
+            d.buttons(view);
+            d.read_only_motion_summary(sample, capable, &view.motion_reason, c);
+        } else {
+            d.side(222., true, live, c);
+            d.side(1058., false, live, c);
+            d.buttons(view);
+            d.motion(pad, live, &view.motion_reason, c);
+        }
         if let Some(cal_ui) = gyro {
             match cal_ui.state {
                 CalibrationState::Sampling { collected, target, .. } => {
@@ -701,6 +761,37 @@ mod tests {
                     assert!(rects[i + 1..].iter().all(|other| !rect.intersects(*other)));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn read_only_general_routes_only_supported_tabs_and_hides_missing_axes() {
+        for capable in [false, true] {
+            let ctx = test_context();
+            let pad = Device { id: "fixture".into(), name: "Pad".into(), backend: "SDL3",
+                vendor: 1, product: 2, has_gyro: capable };
+            let live = LiveInput { raw_lx: f32::NAN, has_motion: true,
+                gyro: [0.0, 1.0, 2.0], ..Default::default() };
+            let mut tracking = super::super::details::Tracking::default();
+            let now = std::time::Instant::now();
+            tracking.ingest(&live, None, now, capable);
+            let sample = tracking.sample(now).map(|(sample, _)| sample);
+            let view = View { live: Some(super::super::visible(&live)), ..Default::default() };
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+            let out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                assert_eq!(draw_read_only(ui, &Theme::default(), 1.0, &pad, &view,
+                    PadCalibration { gyro_enabled: true, ..Default::default() },
+                    false, false, Section::General, sample, capable), (false, None));
+            });
+            for i in 0usize..3 {
+                assert!(ctx.read_response(Id::unique(("calibration-readback-section", i))).is_some());
+            }
+            assert_eq!(ctx.read_response(Id::unique(("calibration-readback-section", 3usize))).is_some(), capable);
+            assert!(ctx.read_response(Id::unique("pad-test-vibration")).is_none());
+            assert!(ctx.read_response(Id::unique("calibrate-gyro-drift")).is_none());
+            assert!(ctx.read_response(Id::unique("close-controller-test")).is_some());
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text)
+                if text.galley.job.text == t!("Unavailable"))));
         }
     }
 

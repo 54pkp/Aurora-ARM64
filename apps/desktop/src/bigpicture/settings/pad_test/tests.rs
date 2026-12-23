@@ -764,8 +764,20 @@ fn calibration_details_show_only_the_selected_epochs_fresh_inputs() {
     let section = |bp: &BigPicture| bp.settings.input_test.as_ref().unwrap().shared
         .lock().unwrap().details.as_ref().unwrap().section;
     feed_calibration(&bp, [pad("selected", 0), pad("other", 0)], false, at(0));
-    feed_calibration(&bp, [pad("selected", 0), pad("other", 0x0200)], false, at(1));
+    let mut unrelated_motion = pad("other", 0x0200);
+    unrelated_motion.has_gyro = true;
+    unrelated_motion.live.has_motion = true;
+    unrelated_motion.live.raw_gyro = [1.0, 2.0, 3.0];
+    feed_calibration(&bp, [pad("selected", 0), unrelated_motion], false, at(1));
     assert_eq!(section(&bp), Section::General);
+    {
+        let test = bp.settings.input_test.as_ref().unwrap();
+        let mut view = test.shared.lock().unwrap();
+        let detail = view.details.as_mut().unwrap();
+        assert!(!detail.motion_capable());
+        assert!(!detail.select(Section::Sensors));
+        assert!(detail.sample(at(1)).unwrap().0.raw_gyro.is_none());
+    }
     let mut selected = pad("selected", 0x0200);
     selected.live.raw_lx = -0.37;
     selected.live.raw_rx = 0.78;
