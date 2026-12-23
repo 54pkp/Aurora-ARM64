@@ -10,7 +10,7 @@
 
 A standalone game mode for **AYN Odin 3 running Armada Linux**: sign in, pick a game, launch it, use the in-game menu and resume. The interface is Rust + egui; games use native Wayland, with Xwayland, FEX, Wine or Proton when needed.
 
-**Development preview · 22 Dec 2026 Wave 6 snapshot** · [Latest progress](#latest-progress) · [Overall progress](#overall-progress) · [1:1 acceptance](#steam-official-game-mode-11-acceptance) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream](#upstream-overview)
+**Development preview · 23 Dec 2026, 18:36 UTC** · [Latest progress](#latest-progress) · [Overall progress](#overall-progress) · [1:1 acceptance](#steam-official-game-mode-11-acceptance) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream](#upstream-overview)
 
 ## Latest progress
 
@@ -32,7 +32,7 @@ These are cross-build ledger counts, including explicitly scoped loopback checks
 
 ### Feature acceptance
 
-**Feature checks passed: 712/845 (84.3%).** 4 failed, 118 blocked, 11 untested. 0 unsupported checks are excluded.
+**Feature checks passed: 716/845 (84.7%).** 4 failed, 115 blocked, 10 untested. 0 unsupported checks are excluded.
 
 | Module | In scope | Passed | Failed | Blocked | Untested | Excluded |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -45,8 +45,8 @@ These are cross-build ledger counts, including explicitly scoped loopback checks
 | System controls, performance and suspend | 82 | 72 | 0 | 10 | 0 | 0 |
 | Store, social features and community | 79 | 68 | 1 | 10 | 0 | 0 |
 | Decky Loader and plugin UI host | 40 | 39 | 1 | 0 | 0 | 0 |
-| Plugin features and interoperability | 159 | 90 | 0 | 58 | 11 | 0 |
-| **Total** | 845 | 712 | 4 | 118 | 11 | 0 |
+| Plugin features and interoperability | 159 | 94 | 0 | 55 | 10 | 0 |
+| **Total** | 845 | 716 | 4 | 115 | 10 | 0 |
 
 [Feature evidence](docs/odin3-features.zh-CN.md) tracks the latest documented result across builds. Each in-scope check counts once. A saved setting and its effect in a running game are separate checks. Scenario verdicts remain independent.
 
