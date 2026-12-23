@@ -1,0 +1,222 @@
+{
+  "schema": 1,
+  "source": "qa-dsh36: 00-session-summary.json plus raw/watch.jsonl and raw/polls.jsonl",
+  "evidence_basis": "historical_summary_and_records",
+  "legacy_template": {
+    "frames": 227,
+    "suspect_frames": 0
+  },
+  "pages": {
+    "Armada Control": {
+      "open": {
+        "expected_frames": 14,
+        "segments": [
+          [
+            1,
+            2,
+            "loading"
+          ],
+          [
+            3,
+            13,
+            "page"
+          ],
+          [
+            14,
+            14,
+            "loading"
+          ]
+        ],
+        "annotation": "24 loaded-state polls and archived visual review."
+      },
+      "reopen": {
+        "expected_frames": 14,
+        "segments": [
+          [
+            1,
+            1,
+            "loading"
+          ],
+          [
+            2,
+            13,
+            "page"
+          ],
+          [
+            14,
+            14,
+            "loading"
+          ]
+        ],
+        "annotation": "24 loaded-state polls and archived visual review."
+      }
+    },
+    "Armada Store": {
+      "open": {
+        "expected_frames": 13,
+        "segments": [
+          [
+            1,
+            1,
+            "loading"
+          ],
+          [
+            2,
+            13,
+            "page"
+          ]
+        ],
+        "annotation": "24 loaded-state polls and archived visual review."
+      },
+      "reopen": {
+        "expected_frames": 13,
+        "segments": [
+          [
+            1,
+            13,
+            "page"
+          ]
+        ],
+        "annotation": "24 loaded-state polls and archived visual review."
+      }
+    },
+    "LSFG-VK + SGSR": {
+      "open": {
+        "expected_frames": 14,
+        "segments": [
+          [
+            1,
+            1,
+            "loading"
+          ],
+          [
+            2,
+            13,
+            "page"
+          ],
+          [
+            14,
+            14,
+            "loading"
+          ]
+        ],
+        "annotation": "24 loaded-state polls and archived visual review."
+      },
+      "reopen": {
+        "expected_frames": 14,
+        "segments": [
+          [
+            1,
+            1,
+            "loading"
+          ],
+          [
+            2,
+            14,
+            "page"
+          ]
+        ],
+        "annotation": "24 loaded-state polls and archived visual review."
+      }
+    },
+    "Vela": {
+      "open": {
+        "expected_frames": 58,
+        "segments": [
+          [
+            1,
+            55,
+            "collection_access"
+          ],
+          [
+            56,
+            58,
+            "collection_access"
+          ]
+        ],
+        "gaps": [
+          "79 s between last/first sampled frames of the two watcher sessions"
+        ],
+        "annotation": "Archived same-sheet visual review, not legacy template inference."
+      },
+      "reopen": {
+        "not_attempted": "first_open_gate"
+      }
+    },
+    "Odin3 NPU Power": {
+      "open": {
+        "expected_frames": 14,
+        "segments": [
+          [
+            1,
+            1,
+            "loading"
+          ],
+          [
+            2,
+            13,
+            "page"
+          ],
+          [
+            14,
+            14,
+            "loading"
+          ]
+        ],
+        "annotation": "24 loaded-state polls and archived visual review."
+      },
+      "reopen": {
+        "expected_frames": 14,
+        "segments": [
+          [
+            1,
+            1,
+            "loading"
+          ],
+          [
+            2,
+            14,
+            "page"
+          ]
+        ],
+        "annotation": "24 loaded-state polls and archived visual review."
+      }
+    },
+    "Wine Cellar": {
+      "open": {
+        "expected_frames": 14,
+        "segments": [
+          [
+            1,
+            1,
+            "loading"
+          ],
+          [
+            2,
+            14,
+            "page"
+          ]
+        ],
+        "annotation": "24 loaded-state polls and archived visual review.",
+        "reviewed_inline_notice": true
+      },
+      "reopen": {
+        "expected_frames": 14,
+        "segments": [
+          [
+            1,
+            1,
+            "loading"
+          ],
+          [
+            2,
+            14,
+            "page"
+          ]
+        ],
+        "annotation": "24 loaded-state polls and archived visual review.",
+        "reviewed_inline_notice": true
+      }
+    }
+  }
+}
