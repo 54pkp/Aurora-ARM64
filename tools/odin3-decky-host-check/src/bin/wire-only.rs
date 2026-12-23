@@ -130,7 +130,7 @@ async fn main() {
             loader::reset();
             // Each invocation owns the review channel until this iteration ends.
             let (view, _receiver) = tokio::sync::mpsc::channel::<()>(1);
-            let s = standard::open(&plugin, view).await.unwrap();
+            let s = standard::open(&plugin, view, true).await.unwrap();
             let args = vec![json!("确认"), json!(7)];
             assert_eq!(s.access("apply_probe", &args), Access::Confirm);
             assert_eq!(
