@@ -3,13 +3,14 @@ use egui::{
     epaint::{ImageData, textures::TexturesDelta},
 };
 
-/// A fresh Context owns this font texture. There is no external texture loader.
-pub(crate) struct FontAtlas {
-    size: [usize; 2],
-    pixels: Vec<Color32>,
+/// Premultiplied gamma-space texels for a single offline texture.
+pub(crate) struct TexturePixels {
+    pub(crate) size: [usize; 2],
+    pub(crate) pixels: Vec<Color32>,
 }
 
-impl FontAtlas {
+impl TexturePixels {
+    /// Decode the fresh Context's only managed texture (the font atlas).
     pub(crate) fn from_delta(delta: &mut TexturesDelta) -> Result<Self, &'static str> {
         let result = Self::decode_delta(delta);
         // All commands are either applied to our private atlas or explicitly
@@ -106,7 +107,7 @@ mod tests {
                 TextureOptions::LINEAR,
             ),
         );
-        let atlas = FontAtlas::from_delta(&mut delta).unwrap();
+        let atlas = TexturePixels::from_delta(&mut delta).unwrap();
         assert_eq!(atlas.sample(Pos2::ZERO), [255.0; 4]);
         assert_eq!(atlas.sample(egui::pos2(0.5, 0.5)), [127.5; 4]);
         assert!(delta.is_empty());
@@ -125,6 +126,6 @@ mod tests {
                 TextureOptions::LINEAR,
             ),
         );
-        assert!(FontAtlas::from_delta(&mut delta).is_err());
+        assert!(TexturePixels::from_delta(&mut delta).is_err());
     }
 }

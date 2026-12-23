@@ -1,26 +1,99 @@
-use aurora_steam_ui_headless::{RenderOnly, Scene};
-use std::{env, error::Error, fs::OpenOptions, path::PathBuf};
+use aurora_steam_ui_headless::{FixtureSet, FixtureTexture, RenderOnly, Scene};
+use std::{
+    env,
+    error::Error,
+    ffi::OsString,
+    fs::{self, OpenOptions},
+    path::{Path, PathBuf},
+};
 
-const USAGE: &str = "usage: aurora-steam-ui-headless [home-chrome|home-header|home-footer|home-footer-wash|home-search|home-status|home-lower-tabs|home-recents|home-recents-tail|library-chrome|detail-chrome|settings-chrome] OUTPUT.png (fresh file)";
+const USAGE: &str = "\
+usage: aurora-steam-ui-headless OUTPUT.png
+       aurora-steam-ui-headless SCENE OUTPUT.png [--fixture-dir DIR | --texture PNG]
+       aurora-steam-ui-headless --all NEW_DIRECTORY [--fixture-dir DIR | --texture PNG]
+       aurora-steam-ui-headless --list-scenes
+All outputs must be fresh. --texture overrides only home-recents-textured.";
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let gate = RenderOnly::from_flag(env::var_os("AURORA_HEADLESS_RENDER_ONLY").as_deref())?;
-    let mut args = env::args_os().skip(1);
-    let first = args.next().ok_or(USAGE)?;
-    let (scene, path) = match args.next() {
-        Some(path) if args.next().is_none() => (
-            first.to_str().and_then(Scene::from_name).ok_or(USAGE)?,
-            PathBuf::from(path),
-        ),
-        None => (Scene::HomeFooterWash, PathBuf::from(first)),
-        _ => return Err(USAGE.into()),
+enum Assets {
+    Synthetic,
+    Texture(FixtureTexture),
+    Directory(FixtureSet),
+}
+
+fn write_frame(
+    gate: &RenderOnly,
+    scene: Scene,
+    output: &Path,
+    assets: &Assets,
+) -> Result<(), Box<dyn Error>> {
+    let frame = match assets {
+        Assets::Directory(fixtures) => gate.capture_with_fixture(scene, fixtures)?,
+        Assets::Texture(texture) if scene == Scene::HomeRecentsTextured => {
+            gate.capture_with_texture(scene, texture)?
+        }
+        _ => gate.capture(scene)?,
     };
-    let frame = gate.capture(scene)?;
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)?;
+        .open(output)?;
     frame.write_png(file)?;
-    println!("{}: 1920x1080 => {}", scene.name(), path.display());
+    println!("{}: 1920x1080 => {}", scene.name(), output.display());
+    Ok(())
+}
+
+fn parse_assets(args: &[OsString], scene: Option<Scene>) -> Result<Assets, Box<dyn Error>> {
+    match args {
+        [] => Ok(Assets::Synthetic),
+        [flag, path] if flag == "--fixture-dir" => {
+            Ok(Assets::Directory(FixtureSet::read(Path::new(path))?))
+        }
+        [flag, path]
+            if flag == "--texture" && scene.is_none_or(|s| s == Scene::HomeRecentsTextured) =>
+        {
+            Ok(Assets::Texture(FixtureTexture::read_png(Path::new(path))?))
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let gate = RenderOnly::from_flag(env::var_os("AURORA_HEADLESS_RENDER_ONLY").as_deref())?;
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == "--list-scenes" {
+        for scene in Scene::ALL {
+            println!("{}", scene.name());
+        }
+        return Ok(());
+    }
+    let (scene, output, assets) = match args.as_slice() {
+        [output] if !output.to_string_lossy().starts_with("--") => (
+            Some(Scene::HomeFooterWash),
+            PathBuf::from(output),
+            Assets::Synthetic,
+        ),
+        [name, output, tail @ ..] => {
+            let scene = if name == "--all" {
+                None
+            } else {
+                Some(name.to_str().and_then(Scene::from_name).ok_or(USAGE)?)
+            };
+            (scene, PathBuf::from(output), parse_assets(tail, scene)?)
+        }
+        _ => return Err(USAGE.into()),
+    };
+    if let Some(scene) = scene {
+        write_frame(&gate, scene, &output, &assets)?;
+    } else {
+        fs::create_dir(&output)?;
+        for scene in Scene::ALL {
+            write_frame(
+                &gate,
+                scene,
+                &output.join(format!("{}.png", scene.name())),
+                &assets,
+            )?;
+        }
+    }
     Ok(())
 }

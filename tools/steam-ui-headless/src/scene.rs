@@ -19,28 +19,33 @@ pub enum Scene {
     HomeLowerTabs,
     HomeRecents,
     HomeRecentsTail,
+    HomeRecentsCjk,
+    HomeRecentsTextured,
     LibraryChrome,
     DetailChrome,
     SettingsChrome,
 }
 
 impl Scene {
+    pub const ALL: [Self; 14] = [
+        Self::HomeChrome,
+        Self::HomeHeader,
+        Self::HomeFooter,
+        Self::HomeFooterWash,
+        Self::HomeSearch,
+        Self::HomeStatus,
+        Self::HomeLowerTabs,
+        Self::HomeRecents,
+        Self::HomeRecentsTail,
+        Self::HomeRecentsCjk,
+        Self::HomeRecentsTextured,
+        Self::LibraryChrome,
+        Self::DetailChrome,
+        Self::SettingsChrome,
+    ];
+
     pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "home-chrome" => Some(Self::HomeChrome),
-            "home-header" => Some(Self::HomeHeader),
-            "home-footer" => Some(Self::HomeFooter),
-            "home-footer-wash" => Some(Self::HomeFooterWash),
-            "home-search" => Some(Self::HomeSearch),
-            "home-status" => Some(Self::HomeStatus),
-            "home-lower-tabs" => Some(Self::HomeLowerTabs),
-            "home-recents" => Some(Self::HomeRecents),
-            "home-recents-tail" => Some(Self::HomeRecentsTail),
-            "library-chrome" => Some(Self::LibraryChrome),
-            "detail-chrome" => Some(Self::DetailChrome),
-            "settings-chrome" => Some(Self::SettingsChrome),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|scene| scene.name() == name)
     }
 
     pub fn name(self) -> &'static str {
@@ -54,13 +59,15 @@ impl Scene {
             Self::HomeLowerTabs => "home-lower-tabs",
             Self::HomeRecents => "home-recents",
             Self::HomeRecentsTail => "home-recents-tail",
+            Self::HomeRecentsCjk => "home-recents-cjk",
+            Self::HomeRecentsTextured => "home-recents-textured",
             Self::LibraryChrome => "library-chrome",
             Self::DetailChrome => "detail-chrome",
             Self::SettingsChrome => "settings-chrome",
         }
     }
 
-    pub(crate) fn paint(self, p: &Painter, screen: Rect) {
+    pub(crate) fn paint(self, p: &Painter, screen: Rect, textures: &[crate::FixtureTexture]) {
         let scale = 1.5;
         if self == Self::HomeFooterWash {
             // Preserve the original non-Odin smoke test and the one-argument CLI.
@@ -78,7 +85,13 @@ impl Scene {
         let opaque = page == PageChrome::Settings;
         let chrome = Some(page);
 
-        if matches!(self, Self::HomeRecents | Self::HomeRecentsTail) {
+        if matches!(
+            self,
+            Self::HomeRecents
+                | Self::HomeRecentsTail
+                | Self::HomeRecentsCjk
+                | Self::HomeRecentsTextured
+        ) {
             let body = Rect::from_min_max(
                 pos2(screen.left(), screen.top() + header_height(screen, scale)),
                 pos2(
@@ -86,10 +99,50 @@ impl Scene {
                     screen.bottom() - footer_height(screen, scale),
                 ),
             );
-            paint_recents_fixture(p, body, scale, self == Self::HomeRecentsTail);
+            paint_recents_fixture(p, body, scale, self, textures);
+        }
+
+        if textures.len() > crate::fixture::LOGO_INDEX {
+            // Smoke-only body geometries: actual artwork, not a Library/Detail parity claim.
+            match self {
+                Self::LibraryChrome => {
+                    let cell = 256.0;
+                    let gap = 22.0;
+                    let left = (screen.width() - (cell * 6.0 + gap * 5.0)) * 0.5;
+                    for (i, texture) in textures
+                        .iter()
+                        .take(crate::fixture::COVER_COUNT)
+                        .enumerate()
+                    {
+                        let rect = Rect::from_min_size(
+                            pos2(left + (cell + gap) * i as f32, 185.0),
+                            vec2(cell, 384.0),
+                        );
+                        image_cover(p, rect, i, texture.size());
+                    }
+                }
+                Self::DetailChrome => {
+                    let hero = crate::fixture::HERO_INDEX;
+                    let logo = crate::fixture::LOGO_INDEX;
+                    let rect = Rect::from_min_max(pos2(0.0, 60.0), pos2(screen.right(), 640.0));
+                    image_cover(p, rect, hero, textures[hero].size());
+                    let [w, h] = textures[logo].size();
+                    let factor = (420.0 / w as f32).min(144.0 / h as f32);
+                    let rect =
+                        Rect::from_min_size(pos2(72.0, 472.0), vec2(w as f32, h as f32) * factor);
+                    p.image(
+                        crate::fixture::id(logo),
+                        rect,
+                        Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                _ => {}
+            }
         }
 
         if self != Self::HomeFooter {
+            let avatar = textures.get(crate::fixture::AVATAR_INDEX);
             let rich_status = self == Self::HomeStatus;
             let search_focused = self == Self::HomeSearch;
             let state = TopBarState {
@@ -120,7 +173,7 @@ impl Scene {
                     UserPresence::Online
                 },
                 avatar_focused: false,
-                skip_avatar_fill: false,
+                skip_avatar_fill: avatar.is_some(),
             };
             let mut layout = compute_top_bar_layout(
                 screen,
@@ -140,6 +193,16 @@ impl Scene {
                 scale,
                 chrome,
             );
+            if let Some(avatar) = avatar.filter(|_| layout.avatar_rect.is_positive()) {
+                let p = p.with_clip_rect(layout.bar_rect);
+                image_cover(
+                    &p,
+                    layout.avatar_rect,
+                    crate::fixture::AVATAR_INDEX,
+                    avatar.size(),
+                );
+                paint_avatar_presence_border(&p, layout.avatar_rect, state.presence, scale, true);
+            }
         }
         if self != Self::HomeHeader {
             let bar = Rect::from_min_max(
@@ -213,7 +276,7 @@ impl Scene {
 
 use crate::footer_wash::paint_home_footer_wash;
 
-pub(crate) fn fixture_fonts() -> FontDefinitions {
+pub(crate) fn fixture_fonts(cjk: bool, external: Option<&FontData>) -> FontDefinitions {
     const REGULAR: &[u8] = include_bytes!("../../../crates/ui/assets/fonts/Inter-Regular.ttf");
     const MEDIUM: &[u8] = include_bytes!("../../../crates/ui/assets/fonts/Inter-Medium.ttf");
     const SEMIBOLD: &[u8] = include_bytes!("../../../crates/ui/assets/fonts/Inter-SemiBold.ttf");
@@ -231,9 +294,25 @@ pub(crate) fn fixture_fonts() -> FontDefinitions {
             .font_data
             .insert(name.to_owned(), FontData::from_static(bytes).into());
     }
+    if cjk || external.is_some() {
+        const CJK: &[u8] = include_bytes!(
+            "../../../apps/desktop/src/bigpicture/steam_ui/sort_font_w52/DroidSansFallback-W52.ttf"
+        );
+        let data = external
+            .cloned()
+            .unwrap_or_else(|| FontData::from_static(CJK));
+        fonts.font_data.insert("fixture-cjk".into(), data.into());
+        fonts.families.insert(
+            FontFamily::Name("fixture-cjk".into()),
+            vec!["fixture-cjk".into()],
+        );
+    }
     let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
     proportional.insert(0, "fixture-regular".into());
     proportional.push("fixture-icons".into());
+    if cjk || external.is_some() {
+        proportional.push("fixture-cjk".into());
+    }
     let fallback = proportional.clone();
     // The standalone egui build need not have its default mono font bundled.
     // Keep a checked-in numeric fallback for battery and status readouts.
@@ -254,7 +333,22 @@ include!("../../../apps/desktop/src/bigpicture/steam_ui/chrome_paint.rs");
 include!("../../../apps/desktop/src/bigpicture/steam_ui/home_recents_paint.rs");
 include!("../../../apps/desktop/src/bigpicture/steam_ui/capsule_fallback_paint.rs");
 
-fn paint_recents_fixture(p: &Painter, body: Rect, s: f32, tail: bool) {
+pub(crate) const CJK_TITLES: [&str; 6] = [
+    "\u{597d}\u{53cb}",
+    "\u{6b63}\u{5728}\u{73a9}",
+    "\u{4f60}\u{4eec}\u{597d}",
+    "\u{6211}\u{5728}\u{73a9}",
+    "\u{540c}\u{597d}",
+    "\u{597d}\u{65f6}",
+];
+
+fn paint_recents_fixture(
+    p: &Painter,
+    body: Rect,
+    s: f32,
+    scene: Scene,
+    textures: &[crate::FixtureTexture],
+) {
     const TITLES: [&str; 6] = [
         "Fixture One",
         "Fixture Two",
@@ -263,13 +357,16 @@ fn paint_recents_fixture(p: &Painter, body: Rect, s: f32, tail: bool) {
         "Fixture Five",
         "Fixture Six",
     ];
-    let initial = compute_home_carousel_layout(body, body.top(), TITLES.len(), 0.0, s);
-    let scroll = if tail {
+    let localized = scene == Scene::HomeRecentsCjk
+        || (scene == Scene::HomeRecentsTextured && textures.len() > 1);
+    let titles = if localized { CJK_TITLES } else { TITLES };
+    let initial = compute_home_carousel_layout(body, body.top(), titles.len(), 0.0, s);
+    let scroll = if scene == Scene::HomeRecentsTail {
         (initial.content_width - initial.strip_rect.width()).max(0.0)
     } else {
         0.0
     };
-    let layout = compute_home_carousel_layout(body, body.top(), TITLES.len(), scroll, s);
+    let layout = compute_home_carousel_layout(body, body.top(), titles.len(), scroll, s);
     let p = p.with_clip_rect(body);
     paint::line(
         &p,
@@ -294,7 +391,29 @@ fn paint_recents_fixture(p: &Painter, body: Rect, s: f32, tail: bool) {
             let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
             paint_capsule_resting_shadow(&p, shown, cr, s);
             paint_unloaded_capsule_background(&p, shown, cr);
-            paint_home_capsule_placeholder(&p, shown, TITLES[card.index], s);
+            // Fixture paths drive User texture IDs, never the desktop's live URL loader.
+            if scene == Scene::HomeRecentsTextured && !textures.is_empty() {
+                let index = if textures.len() == 1 { 0 } else { card.index };
+                image_cover(&p, shown, index, textures[index].size());
+                if localized {
+                    let caption = Rect::from_min_max(
+                        pos2(shown.left(), shown.bottom() - 26.0 * s),
+                        shown.right_bottom(),
+                    );
+                    p.rect_filled(caption, 0, Color32::from_black_alpha(210));
+                    paint::line(
+                        &p.with_clip_rect(caption),
+                        caption.center(),
+                        Align2::CENTER_CENTER,
+                        titles[card.index],
+                        w::font_bold(14.0 * s),
+                        Color32::WHITE,
+                        caption.width(),
+                    );
+                }
+            } else {
+                paint_home_capsule_placeholder(&p, shown, titles[card.index], s);
+            }
             p.rect_stroke(
                 shown,
                 cr,
@@ -303,6 +422,14 @@ fn paint_recents_fixture(p: &Painter, body: Rect, s: f32, tail: bool) {
             );
         }
     }
+}
+
+fn image_cover(p: &Painter, shown: Rect, index: usize, [w, h]: [usize; 2]) {
+    let source = w as f32 / h as f32;
+    let dest = shown.width() / shown.height();
+    let extent = vec2((dest / source).min(1.0), (source / dest).min(1.0));
+    let uv = Rect::from_center_size(pos2(0.5, 0.5), extent);
+    p.image(crate::fixture::id(index), shown, uv, Color32::WHITE);
 }
 
 mod primitives {

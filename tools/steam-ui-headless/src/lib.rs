@@ -1,13 +1,15 @@
 //! Windowless Steam shell smoke harness, not an Aurora launcher or a pixel gate.
 
 mod atlas;
+mod fixture;
 #[allow(dead_code)]
 mod scene;
 #[allow(dead_code)]
 #[path = "../../../apps/desktop/src/bigpicture/steam_skin.rs"]
 mod steam_skin;
 
-use atlas::FontAtlas;
+use atlas::TexturePixels;
+pub use fixture::{FixtureSet, FixtureTexture};
 pub use scene::Scene;
 
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/footer_wash.rs"]
@@ -59,9 +61,40 @@ impl RenderOnly {
     }
 
     pub fn capture(&self, scene: Scene) -> Result<Frame, &'static str> {
+        self.capture_inner(scene, None, &[])
+    }
+
+    pub fn capture_with_fixture(
+        &self,
+        scene: Scene,
+        fixtures: &FixtureSet,
+    ) -> Result<Frame, &'static str> {
+        self.capture_inner(scene, Some(&fixtures.font), &fixtures.art)
+    }
+
+    pub fn capture_with_texture(
+        &self,
+        scene: Scene,
+        texture: &FixtureTexture,
+    ) -> Result<Frame, &'static str> {
+        if scene != Scene::HomeRecentsTextured {
+            return Err("external texture supplied to an untextured scene");
+        }
+        self.capture_inner(scene, None, std::slice::from_ref(texture))
+    }
+
+    fn capture_inner(
+        &self,
+        scene: Scene,
+        font: Option<&egui::FontData>,
+        textures: &[FixtureTexture],
+    ) -> Result<Frame, &'static str> {
+        let synthetic = (scene == Scene::HomeRecentsTextured && textures.is_empty())
+            .then(FixtureTexture::synthetic);
+        let textures = synthetic.as_ref().map_or(textures, std::slice::from_ref);
         let ctx = egui::Context::default();
         if scene != Scene::HomeFooterWash {
-            ctx.set_fonts(scene::fixture_fonts());
+            ctx.set_fonts(scene::fixture_fonts(scene == Scene::HomeRecentsCjk, font));
         }
         let screen = Rect::from_min_max(Pos2::ZERO, egui::pos2(WIDTH as f32, HEIGHT as f32));
         let mut out = ctx.run_ui(
@@ -70,9 +103,9 @@ impl RenderOnly {
                 time: Some(0.0),
                 ..Default::default()
             },
-            |ui| scene.paint(ui.painter(), screen),
+            |ui| scene.paint(ui.painter(), screen, textures),
         );
-        let atlas = FontAtlas::from_delta(&mut out.textures_delta)?;
+        let atlas = TexturePixels::from_delta(&mut out.textures_delta)?;
         if out.pixels_per_point != 1.0 {
             return Err("smoke scene expects one pixel per logical point");
         }
@@ -80,7 +113,7 @@ impl RenderOnly {
         if primitives.is_empty() {
             return Err("production painter emitted no primitives");
         }
-        Frame::from_primitives(&primitives, &atlas)
+        Frame::from_primitives(&primitives, &atlas, textures)
     }
 }
 
@@ -89,11 +122,12 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// Accept only in-order color meshes and the Context-owned font atlas.
-    /// Fail rather than drawing an incorrect substitute for callbacks or other textures.
+    /// Accept only in-order meshes with the font atlas or the explicit fixture ID.
+    /// Unknown textures and paint callbacks never silently become white.
     fn from_primitives(
         primitives: &[ClippedPrimitive],
-        atlas: &FontAtlas,
+        atlas: &TexturePixels,
+        fixtures: &[FixtureTexture],
     ) -> Result<Self, &'static str> {
         let mut rgba = CLEAR.repeat(WIDTH * HEIGHT);
         let screen = Rect::from_min_max(Pos2::ZERO, egui::pos2(WIDTH as f32, HEIGHT as f32));
@@ -105,15 +139,27 @@ impl Frame {
             let Primitive::Mesh(mesh) = primitive else {
                 return Err("paint callbacks are unsupported in render-only mode");
             };
-            if mesh.texture_id != TextureId::Managed(0) {
-                return Err("only the egui font atlas is supported");
-            }
+            let atlas_mesh = mesh.texture_id == TextureId::Managed(0);
+            let texture = match mesh.texture_id {
+                TextureId::Managed(0) => atlas,
+                TextureId::User(id) => {
+                    let index = id
+                        .checked_sub(1)
+                        .and_then(|i| usize::try_from(i).ok())
+                        .ok_or("invalid fixture texture ID")?;
+                    &fixtures
+                        .get(index)
+                        .ok_or("fixture texture is not loaded")?
+                        .0
+                }
+                _ => return Err("unknown texture ID in render-only mode"),
+            };
             if mesh
                 .vertices
                 .iter()
                 .any(|v| !(0.0..=1.0).contains(&v.uv.x) || !(0.0..=1.0).contains(&v.uv.y))
             {
-                return Err("invalid font atlas UV");
+                return Err("invalid texture UV");
             }
             if mesh.indices.len() % 3 != 0 || !mesh.is_valid() {
                 return Err("invalid mesh triangle indices");
@@ -127,7 +173,8 @@ impl Frame {
                     &mut rgba,
                     tri.map(|i| mesh.vertices[i as usize]),
                     clip,
-                    atlas,
+                    texture,
+                    atlas_mesh,
                 )?;
             }
         }
@@ -159,7 +206,8 @@ fn raster_triangle(
     rgba: &mut [u8],
     mut v: [Vertex; 3],
     clip: Rect,
-    atlas: &FontAtlas,
+    texture: &TexturePixels,
+    atlas_mesh: bool,
 ) -> Result<(), &'static str> {
     if v.iter()
         .any(|v| !v.pos.x.is_finite() || !v.pos.y.is_finite())
@@ -188,7 +236,7 @@ fn raster_triangle(
     let lo = |coord: f32| (f64::from(coord) - 0.5).ceil() as usize;
     let colors = v.map(|v| v.color.to_array().map(f64::from));
     let uv = v.map(|v| v.uv);
-    let untextured = uv.iter().all(|p| *p == WHITE_UV);
+    let untextured = atlas_mesh && uv.iter().all(|p| *p == WHITE_UV);
     for py in lo(min_y)..lo(max_y) {
         let y = py as f64 + 0.5;
         for px in lo(min_x)..lo(max_x) {
@@ -207,7 +255,7 @@ fn raster_triangle(
                 let y = weights[0] * f64::from(uv[0].y)
                     + weights[1] * f64::from(uv[1].y)
                     + weights[2] * f64::from(uv[2].y);
-                atlas.sample(egui::pos2(x as f32, y as f32))
+                texture.sample(egui::pos2(x as f32, y as f32))
             };
             let src = |ch: usize| {
                 (weights[0] * colors[0][ch]
@@ -315,7 +363,7 @@ mod tests {
     #[test]
     fn fixture_numeric_status_font_has_digits_percent_and_clock() {
         let ctx = egui::Context::default();
-        ctx.set_fonts(scene::fixture_fonts());
+        ctx.set_fonts(scene::fixture_fonts(false, None));
         let mut out = ctx.run_ui(Default::default(), |ui| {
             ui.ctx().fonts_mut(|fonts| {
                 let font = egui::FontId::monospace(18.0);
@@ -388,7 +436,8 @@ mod tests {
                 clip_rect: Rect::from_min_max(egui::pos2(2.0, 2.0), egui::pos2(6.0, 6.0)),
                 primitive: Primitive::Mesh(mesh),
             }],
-            &FontAtlas::white(),
+            &TexturePixels::white(),
+            &[],
         )
         .unwrap();
         assert_eq!(pixel(&frame.rgba, 1, 3), CLEAR);
@@ -398,6 +447,52 @@ mod tests {
                 assert_eq!(pixel(&frame.rgba, x, y), [135, 10, 13, 255]);
             }
         }
+    }
+
+    #[test]
+    fn cjk_capture_uses_real_han_glyphs_and_all_scene_names_round_trip() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(scene::fixture_fonts(true, None));
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            ui.ctx().fonts_mut(|fonts| {
+                let font = egui::FontId::new(18.0, egui::FontFamily::Name("fixture-cjk".into()));
+                for title in scene::CJK_TITLES {
+                    assert!(fonts.has_glyphs(&font, title));
+                }
+            });
+        });
+        out.textures_delta.clear();
+        let gate = RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap();
+        let cjk = gate.capture(Scene::HomeRecentsCjk).unwrap();
+        let english = gate.capture(Scene::HomeRecents).unwrap();
+        assert_ne!(cjk.rgba, english.rgba);
+        let names: std::collections::BTreeSet<_> = Scene::ALL.iter().map(|s| s.name()).collect();
+        assert_eq!(names.len(), Scene::ALL.len());
+        for scene in Scene::ALL {
+            assert_eq!(Scene::from_name(scene.name()), Some(scene));
+        }
+    }
+
+    #[test]
+    fn user_texture_zero_uv_samples_art_not_white_and_respects_clip() {
+        let clip = Rect::from_min_max(Pos2::ZERO, egui::pos2(3.0, 4.0));
+        let mut mesh = egui::Mesh::with_texture(fixture::id(0));
+        mesh.add_rect_with_uv(
+            Rect::from_min_max(Pos2::ZERO, egui::pos2(4.0, 4.0)),
+            Rect::from_min_max(Pos2::ZERO, Pos2::ZERO),
+            Color32::WHITE,
+        );
+        let frame = Frame::from_primitives(
+            &[ClippedPrimitive {
+                clip_rect: clip,
+                primitive: Primitive::Mesh(mesh),
+            }],
+            &TexturePixels::white(),
+            &[FixtureTexture::synthetic()],
+        )
+        .unwrap();
+        assert_eq!(pixel(&frame.rgba, 0, 0), [53, 114, 153, 255]);
+        assert_eq!(pixel(&frame.rgba, 3, 0), CLEAR);
     }
 
     #[test]
@@ -413,7 +508,8 @@ mod tests {
                     clip_rect,
                     primitive: Primitive::Callback(callback),
                 }],
-                &FontAtlas::white()
+                &TexturePixels::white(),
+                &[]
             )
             .is_err()
         );
@@ -423,7 +519,8 @@ mod tests {
                     clip_rect,
                     primitive: Primitive::Mesh(egui::Mesh::with_texture(TextureId::User(1))),
                 }],
-                &FontAtlas::white()
+                &TexturePixels::white(),
+                &[]
             )
             .is_err()
         );

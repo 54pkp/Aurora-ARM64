@@ -1,35 +1,64 @@
 # TB-1.5 Windowless Steam UI smoke
 
-The standalone CLI renders the live Steam `steam_ui` header and footer layout,
-chrome and vector glyph painters from fixed synthetic state. `home-chrome`
-captures both bars on one neutral 1920×1080 canvas. `home-header` and
-`home-footer` isolate their bands without changing coordinates. The original
-`home-footer-wash` scene remains the default for the legacy one-argument form.
-Additional fixed state captures are available: `home-search` (expanded search),
-`home-status` (download/recording/notification/charging status, no actual actions),
-`home-lower-tabs` (scrolled header and shoulder hints), `library-chrome`,
-`detail-chrome`, and `settings-chrome`. Home fixtures use the same search-area
-adjustment and contextual action icons as the desktop painter. All use the
-shared header/footer implementation, not a separate layout replica.
-`home-recents` and `home-recents-tail` add the production Home carousel geometry,
-separator, unfetched-title and fallback capsule painters, and Library tail on
-synthetic labels, at start and end of the scroll range. They do not emulate
-focus/animation or the Home news/art model.
+This standalone renderer has no application/session, native input, network, window,
+or platform-action backend. Power, exit, and sleep stay no-ops. Every command
+requires exactly `AURORA_HEADLESS_RENDER_ONLY=1`.
 
-Every scene is render-only: no app, window, input, account, settings, network
-or native-action backend exists; power, exit and sleep are ignored.
+The original 12 scene names and legacy one-argument footer-wash capture remain.
+`home-recents-cjk` adds an isolated Han-font smoke; `home-recents-textured` adds
+artwork through the CPU rasterizer. `--list-scenes` lists the stable names and
+`--all NEW_DIRECTORY` writes one fresh 1920x1080 PNG per scene. It never
+overwrites an image, and refuses an existing batch directory.
 
-Run only with the approved shared target idle, from an MSVC toolchain shell:
+The headers/footers and Home recents use shared production painters/geometry.
+Without external fixtures the content is synthetic. With fixtures, Home uses
+the real staged covers, simplified Chinese font and avatar. Library and Detail
+exercise the artwork path with smoke-only body geometry, not full app layouts.
+The screen-independent CPU renderer does not emulate device hinting, GPU
+blending, interactive focus, animation, or real accounts.
+
+## Approved local Windows fixture
+
+From a configured MSVC shell with the approved shared target available:
 
 ```powershell
 $env:CARGO_TARGET_DIR = 'D:\Aurora-ARM64\target\win-ui-harness'
 $env:AURORA_HEADLESS_RENDER_ONLY = '1'
-cargo test --offline --locked --target x86_64-pc-windows-msvc --manifest-path tools/steam-ui-headless/Cargo.toml
-cargo run --offline --locked --target x86_64-pc-windows-msvc --manifest-path tools/steam-ui-headless/Cargo.toml -- home-chrome .\home-chrome.png
+$manifest = 'tools/steam-ui-headless/Cargo.toml'
+cargo test --offline --locked --target x86_64-pc-windows-msvc --manifest-path $manifest
+cargo run --offline --locked --target x86_64-pc-windows-msvc --manifest-path $manifest -- --all "$env:CARGO_TARGET_DIR\qa-local-run-new" --fixture-dir 'D:\Aurora-Tools\win-ui-fixture'
 ```
 
-Each capture requires a fresh output file. The fixture uses checked-in
-Inter/Phosphor fonts (including numeric fallback when no bundled monospace face is present), a monogram, a fixed clock and synthetic status; it reads
-no user assets. The CPU rasterizer handles clipped meshes and the single
-managed egui font atlas at 1 pixel per point; callbacks and external textures
-are rejected. It paints only a synthetic no-art recents strip rather than the complete Home body, does not reproduce Linux CJK/font hinting or GPU blending, and neither captures a running Aurora instance nor scores official pixels.
+For one frame use `home-recents-textured OUTPUT.png --fixture-dir DIR` instead
+of `--all`. The input is the owner-authorized, sanitized, manifest-only local
+snapshot. Only the first six ordered games' portrait capsules (localized when
+listed), the first declared static avatar, the first game's hero/logo, and one
+font are opened. They must match their manifest size and SHA-256 before use.
+The loader bounds decode size, rejects off-root paths and unknown textures, and
+uses the SC face of the staged NotoSansCJK-Regular collection (index 2); a
+manifested DroidSansFallbackFull TTF is supported when that TTC is absent. A
+missing asset, malformed file or missing Han coverage fails rather than
+silently substituting art. Without a fixture directory, the CJK scene uses the
+small already-checked-in independently licensed Droid subset; see its
+[license and provenance](../../apps/desktop/src/bigpicture/steam_ui/sort_font_w52/SOURCE.md).
+Do not copy or commit staged artwork, avatars, external fonts, rendered QA PNGs,
+or golden references. The alternative `--texture PNG` accepts one local synthetic
+or licensed PNG on the textured scene; it does not use the real-fixture manifest.
+
+## Produce an unmasked QA triptych
+
+After capturing, use the existing script as-is. Supply an independently scoped,
+same-resolution reference; never use a golden screenshot as a texture input.
+Omit `--masks` so artwork and avatars are counted. The helper exits 1 on threshold
+miss while still writing the triptych. That means this capture is **not** ready
+for a parity sign-off; a missing corresponding reference is also not a pass.
+
+```powershell
+$golden = 'D:\Aurora-Tools\steamos-golden-1080p'
+$run = "$env:CARGO_TARGET_DIR\qa-local-run-new"
+python -B 'D:\Aurora-Tools\odin3-ui-shell-diff.py' --ref "$golden\home.topbar.default.png" --cand "$run\home-recents-textured.png" --threshold 1.5 --heatmap-out "$run\home-triptych.png"
+```
+
+Repeat for the matched Library and Detail references if evaluating those
+smoke states. Scores diagnose differences; they do not establish device
+rendering fidelity or completion of unsupported scenes.

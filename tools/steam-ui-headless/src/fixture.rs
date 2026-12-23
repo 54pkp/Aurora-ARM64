@@ -1,0 +1,389 @@
+//! Explicit local synthetic artwork. No URLs, asset cache or application loader.
+
+use crate::atlas::TexturePixels;
+use egui::{Color32, FontData, TextureId};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fs::{self, File},
+    io::{Cursor, Read},
+    path::{Path, PathBuf},
+};
+use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+
+pub(crate) const COVER_COUNT: usize = 6;
+pub(crate) const AVATAR_INDEX: usize = COVER_COUNT;
+pub(crate) const HERO_INDEX: usize = COVER_COUNT + 1;
+pub(crate) const LOGO_INDEX: usize = COVER_COUNT + 2;
+pub(crate) fn id(index: usize) -> TextureId {
+    TextureId::User(1 + index as u64)
+}
+const MAX_FILE: usize = 16 * 1024 * 1024;
+const MAX_EDGE: u32 = 4096;
+const MAX_PIXELS: usize = 4 * 1024 * 1024;
+const MAX_FONT: usize = 24 * 1024 * 1024;
+
+/// One local PNG/JPEG fixture or an in-memory synthetic image.
+pub struct FixtureTexture(pub(crate) TexturePixels);
+
+impl FixtureTexture {
+    pub fn read_png(path: &Path) -> Result<Self, Box<dyn Error>> {
+        let file = File::open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > MAX_FILE as u64 {
+            return Err("expected a regular PNG fixture at most 16 MiB".into());
+        }
+        let mut bytes = Vec::new();
+        file.take((MAX_FILE + 1) as u64).read_to_end(&mut bytes)?;
+        Self::from_png(&bytes)
+    }
+
+    pub fn from_png(bytes: &[u8]) -> Result<Self, Box<dyn Error>> {
+        if bytes.len() > MAX_FILE {
+            return Err("fixture PNG exceeds 16 MiB".into());
+        }
+        let mut decoder = png::Decoder::new_with_limits(
+            Cursor::new(bytes),
+            png::Limits {
+                bytes: 32 * 1024 * 1024,
+            },
+        );
+        decoder.set_transformations(png::Transformations::normalize_to_color8());
+        let mut reader = decoder.read_info()?;
+        let info = reader.info();
+        let (w, h) = (info.width, info.height);
+        if !within_limits(w as usize, h as usize) || info.animation_control().is_some() {
+            return Err("fixture PNG exceeds image bounds or is animated".into());
+        }
+        let mut bytes = vec![
+            0;
+            reader
+                .output_buffer_size()
+                .ok_or("invalid PNG output size")?
+        ];
+        let info = reader.next_frame(&mut bytes)?;
+        let channels = match (info.color_type, info.bit_depth) {
+            (png::ColorType::Grayscale, png::BitDepth::Eight) => 1,
+            (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => 2,
+            (png::ColorType::Rgb, png::BitDepth::Eight) => 3,
+            (png::ColorType::Rgba, png::BitDepth::Eight) => 4,
+            _ => return Err("fixture PNG must normalize to 8-bit grayscale or RGB(A)".into()),
+        };
+        let pixels = bytes[..info.buffer_size()]
+            .chunks_exact(channels)
+            .map(|p| match p {
+                [gray] => Color32::from_gray(*gray),
+                [gray, alpha] => Color32::from_rgba_unmultiplied(*gray, *gray, *gray, *alpha),
+                [r, g, b] => Color32::from_rgb(*r, *g, *b),
+                [r, g, b, a] => Color32::from_rgba_unmultiplied(*r, *g, *b, *a),
+                _ => unreachable!("validated channel count"),
+            })
+            .collect();
+        reader.finish()?;
+        Ok(Self(TexturePixels {
+            size: [w as usize, h as usize],
+            pixels,
+        }))
+    }
+
+    fn from_art(bytes: &[u8], path: &str) -> Result<Self, Box<dyn Error>> {
+        if !path.ends_with(".png") && !path.ends_with(".jpg") && !path.ends_with(".jpeg") {
+            return Err("unsupported fixture artwork extension".into());
+        }
+        // Cache filenames are slot metadata; some .jpg files are really PNG.
+        // Resolve only the two admitted formats by their actual signatures.
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Self::from_png(bytes);
+        }
+        if !bytes.starts_with(b"\xff\xd8\xff") {
+            return Err("unsupported fixture artwork signature".into());
+        }
+        let options = DecoderOptions::default()
+            .set_max_width(MAX_EDGE as usize)
+            .set_max_height(MAX_EDGE as usize)
+            .jpeg_set_out_colorspace(ColorSpace::RGB);
+        let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+        decoder
+            .decode_headers()
+            .map_err(|e| format!("invalid fixture JPEG: {e:?}"))?;
+        let (w, h) = decoder.dimensions().ok_or("missing JPEG dimensions")?;
+        if !within_limits(w, h) {
+            return Err("fixture JPEG exceeds image bounds".into());
+        }
+        let rgb = decoder
+            .decode()
+            .map_err(|e| format!("invalid fixture JPEG: {e:?}"))?;
+        if rgb.len() != w * h * 3 {
+            return Err("fixture JPEG did not decode to expected RGB".into());
+        }
+        Ok(Self(TexturePixels {
+            size: [w, h],
+            pixels: rgb
+                .chunks_exact(3)
+                .map(|p| Color32::from_rgb(p[0], p[1], p[2]))
+                .collect(),
+        }))
+    }
+
+    pub(crate) fn synthetic() -> Self {
+        let pixels = (0..6)
+            .flat_map(|y| {
+                (0..4).map(move |x| {
+                    if (x / 2 + y / 2) % 2 == 0 {
+                        Color32::from_rgb(53, 114, 153)
+                    } else {
+                        Color32::from_rgba_unmultiplied(234, 135, 59, 200)
+                    }
+                })
+            })
+            .collect();
+        Self(TexturePixels {
+            size: [4, 6],
+            pixels,
+        })
+    }
+
+    pub(crate) fn size(&self) -> [usize; 2] {
+        self.0.size
+    }
+}
+
+fn within_limits(w: usize, h: usize) -> bool {
+    w > 0 && h > 0 && w <= MAX_EDGE as usize && h <= MAX_EDGE as usize && w * h <= MAX_PIXELS
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    schema_version: u32,
+    credentials_included: bool,
+    games: Vec<Game>,
+    files: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+struct Game {
+    appid: u32,
+    assets: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    path: String,
+    bytes: usize,
+    sha256: String,
+    kind: String,
+}
+
+pub struct FixtureSet {
+    pub(crate) art: Vec<FixtureTexture>,
+    pub(crate) font: FontData,
+}
+
+impl FixtureSet {
+    /// Read selected resources from the sanitized local QA manifest. Source locations,
+    /// game titles, account metadata and anything not selected below are never used.
+    pub fn read(root: &Path) -> Result<Self, Box<dyn Error>> {
+        let root = fs::canonicalize(root)?;
+        if !root.is_dir() {
+            return Err("fixture root must be a directory".into());
+        }
+        let manifest: Manifest =
+            serde_json::from_slice(&read_limited(&root, "fixture.json", 1024 * 1024)?)?;
+        if manifest.schema_version != 1
+            || manifest.credentials_included
+            || manifest.files.len() > 4096
+            || manifest.games.len() > 512
+        {
+            return Err("unsupported or unsanitized fixture manifest".into());
+        }
+        let mut entries = BTreeMap::new();
+        for entry in &manifest.files {
+            if !safe_relative(&entry.path) || entries.insert(entry.path.as_str(), entry).is_some() {
+                return Err("invalid or duplicate fixture manifest path".into());
+            }
+        }
+        let get = |path: &str, kind: &str, max: usize| -> Result<Vec<u8>, Box<dyn Error>> {
+            let entry = entries
+                .get(path)
+                .filter(|entry| entry.kind == kind)
+                .ok_or("selected resource is not declared with the expected kind")?;
+            let bytes = read_limited(&root, path, max.min(entry.bytes))?;
+            if bytes.len() != entry.bytes || format!("{:x}", Sha256::digest(&bytes)) != entry.sha256
+            {
+                return Err("fixture resource changed or failed SHA-256 verification".into());
+            }
+            Ok(bytes)
+        };
+        let mut art = Vec::new();
+        let mut seen = BTreeSet::new();
+        let game_art = |game: &Game, slot: &str| -> Result<FixtureTexture, Box<dyn Error>> {
+            let local = format!("{slot}_zh");
+            let path = game
+                .assets
+                .get(&local)
+                .or_else(|| game.assets.get(slot))
+                .ok_or("required fixture art slot is missing")?;
+            // Do not allow a slot to redirect to an arbitrary manifested resource.
+            let base = format!("assets/librarycache/{}/", game.appid);
+            let filename = path
+                .strip_prefix(&base)
+                .ok_or("fixture game art belongs to another game")?;
+            let name = filename.rsplit_once('.').map(|(name, _)| name);
+            if ![Some(slot), Some(local.as_str())].contains(&name)
+                && !name.is_some_and(|name| {
+                    name.starts_with(&format!("{slot}_")) && !name.contains('/')
+                })
+            {
+                return Err("fixture asset does not match the requested slot".into());
+            }
+            let bytes = get(path, "game_art", MAX_FILE)?;
+            FixtureTexture::from_art(&bytes, path)
+        };
+        let games = manifest
+            .games
+            .get(..COVER_COUNT)
+            .ok_or("need six fixture games")?;
+        for game in games {
+            if game.appid == 0 || !seen.insert(game.appid) {
+                return Err("invalid or duplicate selected fixture game".into());
+            }
+            art.push(game_art(game, "capsule")?);
+        }
+        let avatar = manifest
+            .files
+            .iter()
+            .find(|entry| entry.kind == "avatar" && entry.path.starts_with("assets/avatars/"))
+            .ok_or("fixture avatar is missing")?;
+        art.push(FixtureTexture::from_art(
+            &get(&avatar.path, "avatar", MAX_FILE)?,
+            &avatar.path,
+        )?);
+        // Keep the two detail textures bound to the same manifested game.
+        art.push(game_art(&games[0], "hero")?);
+        art.push(game_art(&games[0], "logo")?);
+
+        let (font_path, index) = if entries.contains_key("fonts/NotoSansCJK-Regular.ttc") {
+            ("fonts/NotoSansCJK-Regular.ttc", 2) // Simplified Chinese face in the fixture collection.
+        } else {
+            ("fonts/DroidSansFallbackFull.ttf", 0)
+        };
+        let bytes = get(font_path, "font", MAX_FONT)?;
+        let parsed = skrifa::FontRef::from_index(&bytes, index)?;
+        use skrifa::MetadataProvider as _;
+        if crate::scene::CJK_TITLES
+            .iter()
+            .flat_map(|s| s.chars())
+            .any(|ch| parsed.charmap().map(ch).is_none())
+        {
+            return Err("fixture font face lacks configured Han glyphs".into());
+        }
+        let mut font = FontData::from_owned(bytes);
+        font.index = index;
+        Ok(Self { art, font })
+    }
+}
+
+fn safe_relative(name: &str) -> bool {
+    name.split('/').all(|piece| {
+        !piece.is_empty()
+            && piece != "."
+            && piece != ".."
+            && !piece.ends_with('.')
+            && piece
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    })
+}
+
+fn read_limited(root: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+    if !safe_relative(name) {
+        return Err("invalid fixture resource path".into());
+    }
+    let resolved: PathBuf = fs::canonicalize(root.join(name))?;
+    if !resolved.starts_with(root) {
+        return Err("fixture resource resolves outside the fixture root".into());
+    }
+    let file = File::open(resolved)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > limit as u64 {
+        return Err("fixture resource is not a bounded regular file".into());
+    }
+    let mut bytes = Vec::new();
+    file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err("fixture resource exceeds size limit".into());
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_png(width: u32, height: u32, color: png::ColorType, data: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(color);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(data).unwrap();
+        writer.finish().unwrap();
+        bytes
+    }
+
+    #[test]
+    fn manifest_paths_are_plain_relative_paths() {
+        assert!(safe_relative(
+            "assets/librarycache/123/capsule_schinese.jpg"
+        ));
+        for bad in [
+            "",
+            "../a",
+            "assets/../a",
+            "/root",
+            "D:/local",
+            "a\\b",
+            "a//b",
+            "a/.",
+        ] {
+            assert!(!safe_relative(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn grayscale_alpha_logo_uses_real_coverage() {
+        let bytes = make_png(4, 4, png::ColorType::GrayscaleAlpha, &[255, 64].repeat(16));
+        let logo = FixtureTexture::from_art(&bytes, "cached_logo.jpg").unwrap();
+        assert_eq!(logo.0.sample(egui::pos2(0.5, 0.5)), [64.0; 4]);
+    }
+
+    #[test]
+    fn explicit_png_load_preserves_premultiplied_alpha_and_rejects_bad_art() {
+        let png = make_png(
+            4,
+            4,
+            png::ColorType::Rgba,
+            &[255, 0, 0, 128, 30, 10, 20, 255].repeat(8),
+        );
+        let texture = FixtureTexture::from_png(&png).unwrap();
+        assert_eq!(texture.size(), [4, 4]);
+        assert_eq!(
+            texture.0.sample(egui::pos2(0.0, 0.5)),
+            [128.0, 0.0, 0.0, 128.0]
+        );
+        assert_eq!(
+            texture.0.sample(egui::pos2(1.0, 0.5)),
+            [30.0, 10.0, 20.0, 255.0]
+        );
+        assert!(FixtureTexture::from_png(b"not a PNG").is_err());
+        assert!(FixtureTexture::from_png(&png[..png.len() / 2]).is_err());
+        let too_wide = make_png(
+            MAX_EDGE + 1,
+            1,
+            png::ColorType::Rgb,
+            &vec![0; (MAX_EDGE as usize + 1) * 3],
+        );
+        assert!(FixtureTexture::from_png(&too_wide).is_err());
+    }
+}
