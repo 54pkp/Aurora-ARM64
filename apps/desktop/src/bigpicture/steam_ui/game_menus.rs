@@ -230,17 +230,35 @@ fn paint_property_performance(
     };
     match readout {
         PropertyPerformance::Resolved(scope, profile) => {
-            use client::perf_profile::ProfileScope;
+            use client::perf_profile::{ProfileScope, ScalingFilter, ScalingMode};
             let scope = match scope {
                 ProfileScope::Global => t!("Global profile").to_owned(),
                 ProfileScope::PerGame(app) => t!("Per-game · App {id}", id = app).to_owned(),
             };
-            row(t!("Performance profile"), &format!("{scope} · {}", t!("Read-only")));
+            row(t!("Performance profile"), &format!("{scope} · {} · {}", t!("Saved"), t!("Read-only")));
             let fps = profile.fps_limit.as_u32().map_or_else(|| t!("Off").to_owned(), |value| format!("{value} FPS"));
             let refresh = profile.refresh_target.as_hz().map_or_else(|| t!("Auto").to_owned(), |value| format!("{value} Hz"));
             row(t!("FPS limit"), &fps);
             row(t!("Refresh rate"), &refresh);
             row(t!("Allow tearing"), if profile.allow_tearing { t!("On") } else { t!("Off") });
+            // These are persisted preferences resolved by the same provider,
+            // not a claim that Gamescope, a GPU or live telemetry applied them.
+            row(t!("Performance overlay level"), &profile.overlay_level.as_u8().to_string());
+            row(t!("Scaling mode"), match profile.scaling_mode {
+                ScalingMode::Auto => t!("Auto"),
+                ScalingMode::Integer => t!("Integer"),
+                ScalingMode::Fit => t!("Fit"),
+                ScalingMode::Fill => t!("Fill"),
+                ScalingMode::Stretch => t!("Stretch"),
+            });
+            row(t!("Scaling filter"), match profile.scaling_filter {
+                ScalingFilter::Linear => t!("Linear"),
+                ScalingFilter::Nearest => t!("Nearest"),
+                ScalingFilter::Integer => t!("Integer"),
+                ScalingFilter::Fsr => "FSR",
+            });
+            row(t!("Sharpness"), &profile.sharpness.to_string());
+            row(t!("Half-rate shading"), if profile.half_rate_shading { t!("On") } else { t!("Off") });
         }
         PropertyPerformance::Loading => row(t!("Performance profile"), t!("Loading…")),
         PropertyPerformance::NotSaved => row(t!("Performance profile"), t!("Not set")),
@@ -250,36 +268,90 @@ fn paint_property_performance(
 }
 
 type PerformanceReadScope = (model::SteamId, AppId, u64);
-type ScopedPerformance = (PerformanceReadScope, u64, PropertyPerformance);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScopedPerformance {
+    scope: PerformanceReadScope,
+    token: u64,
+    last_painted_frame: u64,
+    value: PropertyPerformance,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PerformanceRead {
+    Display(PropertyPerformance),
+    Request(u64),
+}
 
 fn property_performance_key() -> Id {
     Id::unique("properties-performance-readonly")
 }
 
-fn property_performance(f: &Frame<'_>, ctx: &egui::Context, scope: PerformanceReadScope) -> PropertyPerformance {
+fn performance_contiguous(last: u64, frame: u64) -> bool {
+    frame.checked_sub(last).is_some_and(|gap| gap <= 1)
+}
+
+/// One passive request per continuously visible account/AppID/visit. A new
+/// token is needed even when a view closes and reopens in the same frame.
+fn begin_property_performance_read(ctx: &egui::Context, scope: PerformanceReadScope) -> PerformanceRead {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
     let key = property_performance_key();
-    let request_frame = ctx.cumulative_frame_nr();
-    if let Some(value) = ctx.data_mut(|d| {
-        if let Some((active, _, value)) = d.get_temp::<ScopedPerformance>(key) && active == scope {
-            return Some(value);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        if let Some(mut active) = d.get_temp::<ScopedPerformance>(key)
+            && active.scope == scope && performance_contiguous(active.last_painted_frame, frame)
+        {
+            active.last_painted_frame = frame;
+            d.insert_temp(key, active);
+            return PerformanceRead::Display(active.value);
         }
-        d.insert_temp(key, (scope, request_frame, PropertyPerformance::Loading));
-        None
-    }) {
-        return value;
-    }
+        let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        d.insert_temp(key, ScopedPerformance {
+            scope, token, last_painted_frame: frame, value: PropertyPerformance::Loading,
+        });
+        PerformanceRead::Request(token)
+    })
+}
+
+fn finish_property_performance_read(
+    ctx: &egui::Context, scope: PerformanceReadScope, token: u64, value: PropertyPerformance,
+) -> bool {
+    let key = property_performance_key();
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        let Some(mut active) = d.get_temp::<ScopedPerformance>(key).filter(|active| {
+            active.scope == scope && active.token == token && active.value == PropertyPerformance::Loading
+        }) else { return false };
+        if !performance_contiguous(active.last_painted_frame, frame) {
+            // The page stopped painting without reaching its own cleanup.
+            // Never delete a newer request while retiring this expired token.
+            d.remove::<ScopedPerformance>(key);
+            return false;
+        }
+        if value == PropertyPerformance::Loading { return false; }
+        active.value = value;
+        d.insert_temp(key, active);
+        true
+    })
+}
+
+fn retire_property_performance(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<ScopedPerformance>(property_performance_key()));
+}
+
+fn property_performance(f: &Frame<'_>, ctx: &egui::Context, scope: PerformanceReadScope) -> PropertyPerformance {
+    let token = match begin_property_performance_read(ctx, scope) {
+        PerformanceRead::Display(value) => return value,
+        PerformanceRead::Request(token) => token,
+    };
     let ctx = ctx.clone();
     f.app._rt.spawn_blocking(move || {
         let (store, status) = client::perf_profile::read_local_profiles();
         let value = PropertyPerformance::resolve(&store, status, scope.1);
-        let current = ctx.data_mut(|d| {
-            if d.get_temp::<ScopedPerformance>(key) != Some((scope, request_frame, PropertyPerformance::Loading)) {
-                return false;
-            }
-            d.insert_temp(key, (scope, request_frame, value));
-            true
-        });
-        if current { ctx.request_repaint(); }
+        if finish_property_performance_read(&ctx, scope, token, value) {
+            ctx.request_repaint();
+        }
     });
     PropertyPerformance::Loading
 }
@@ -2210,14 +2282,23 @@ pub(crate) fn draw_properties(
     top: f32,
     id: AppId,
 ) -> f32 {
-    let height = draw_properties_inner(bp, ui, f, top, id);
+    let mut performance_painted = false;
+    let height = draw_properties_inner(bp, ui, f, top, id, &mut performance_painted);
+    // Every return, including soundtrack and modal early exits, must retire
+    // an old readout if this draw did not actually access its passive view.
+    if !performance_painted {
+        retire_property_performance(ui.ctx());
+    }
     // Also disarm on early returns (empty, read-only or modal bodies): chrome
     // rendered later in the host must not consume this page's Right press.
     bp.focus.set_first_page_entry(false);
     height
 }
 
-fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, top: f32, id: AppId) -> f32 {
+fn draw_properties_inner(
+    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, top: f32, id: AppId,
+    performance_painted: &mut bool,
+) -> f32 {
     let s = primitives::sanitize_scale(f.s);
     bp.bg_want = Some(id);
     let reveal_key = Id::unique(("general-fold-reveal", id));
@@ -2682,9 +2763,6 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
         bp.focus.set_first_page_entry(false);
     }
     let active_tab = bp.manage.property_tab;
-    if active_tab != GamePropertiesTab::Performance {
-        ui.ctx().data_mut(|d| d.remove::<ScopedPerformance>(property_performance_key()));
-    }
     bp.preferred = Some(active_tab.id());
 
     // Scope `f.view` & `f.pad` to the right content pane so nested `manage::*` helpers
@@ -4785,8 +4863,20 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
             }
         }
         GamePropertiesTab::Performance => {
-            let readout = perf_scope.map_or(PropertyPerformance::Unavailable,
-                |scope| property_performance(f, ui.ctx(), scope));
+            // An overlay can change the saved profile (e.g. QAM); never
+            // reuse a snapshot through that obscured interval. The rail stays
+            // stable and the unobscured view re-reads only the saved store.
+            let readout = if let Some(scope) = perf_scope
+                && bp.page() == Page::GameManage(id)
+                && ui.is_enabled() && super::super::handoff::focused(ui.ctx())
+                && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
+                && !bp.launch_dialog && !bp.osk_open() && !has_inline_confirm && bp.manage.launch.is_none()
+            {
+                *performance_painted = true;
+                property_performance(f, ui.ctx(), scope)
+            } else {
+                PropertyPerformance::Unavailable
+            };
             y = paint_property_performance(
                 &ui.painter().with_clip_rect(clip),
                 Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
@@ -7020,16 +7110,20 @@ mod tests {
 
     #[test]
     fn w52ae_properties_performance_paints_status_without_a_control() {
-        use client::perf_profile::{FpsLimit, PerformanceProfile, ProfileScope};
+        use client::perf_profile::{FpsLimit, OverlayLevel, PerformanceProfile, ProfileScope, ScalingFilter, ScalingMode};
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
         let first = Rect::from_min_size(pos2(20.0, 30.0), vec2(850.0, 48.0));
-        let profile = PerformanceProfile { fps_limit: FpsLimit::Fps60, ..Default::default() };
+        let profile = PerformanceProfile {
+            fps_limit: FpsLimit::Fps60, overlay_level: OverlayLevel::Detailed,
+            scaling_mode: ScalingMode::Fit, scaling_filter: ScalingFilter::Fsr,
+            sharpness: 4, half_rate_shading: true, ..Default::default()
+        };
         for (state, value, rows) in [
             (PropertyPerformance::Loading, t!("Loading…"), 1),
             (PropertyPerformance::NotSaved, t!("Not set"), 1),
             (PropertyPerformance::Unavailable, t!("Unavailable"), 1),
-            (PropertyPerformance::Resolved(ProfileScope::PerGame(42), profile), "60 FPS", 4),
+            (PropertyPerformance::Resolved(ProfileScope::PerGame(42), profile), "60 FPS", 9),
         ] {
             let mut focus = Focus::default();
             focus.current = Some(GamePropertiesTab::Performance.id());
@@ -7042,9 +7136,74 @@ mod tests {
             });
             let labels = collect_text_strings(&out.shapes);
             assert!(labels.iter().any(|text| text == value), "{state:?}");
-            assert_eq!(labels.iter().any(|text| text == t!("FPS limit")), rows == 4);
+            for label in [t!("FPS limit"), t!("Performance overlay level"), t!("Scaling mode"),
+                t!("Scaling filter"), t!("Sharpness"), t!("Half-rate shading"), t!("Fit"), "FSR"]
+            {
+                assert_eq!(labels.iter().any(|text| text == label), rows == 9, "{label}");
+            }
             out.textures_delta.clear();
         }
+    }
+
+    fn requested_performance_token(ctx: &egui::Context, scope: PerformanceReadScope) -> u64 {
+        let PerformanceRead::Request(token) = begin_property_performance_read(ctx, scope) else {
+            panic!("a fresh current-view read must be requested");
+        };
+        token
+    }
+
+    #[test]
+    fn w52af_performance_retires_old_requests_even_with_same_frame_and_scope() {
+        let ctx = egui::Context::default();
+        let scope = (7, 42, 100);
+        let first = requested_performance_token(&ctx, scope);
+        assert_eq!(begin_property_performance_read(&ctx, scope), PerformanceRead::Display(PropertyPerformance::Loading));
+        retire_property_performance(&ctx);
+        assert!(!finish_property_performance_read(&ctx, scope, first, PropertyPerformance::NotSaved));
+        let second = requested_performance_token(&ctx, scope);
+        assert_ne!(first, second);
+        assert!(!finish_property_performance_read(&ctx, scope, first, PropertyPerformance::Unavailable));
+        assert!(finish_property_performance_read(&ctx, scope, second, PropertyPerformance::NotSaved));
+        assert!(!finish_property_performance_read(&ctx, scope, second, PropertyPerformance::Unavailable));
+        assert_eq!(begin_property_performance_read(&ctx, scope), PerformanceRead::Display(PropertyPerformance::NotSaved));
+    }
+
+    #[test]
+    fn w52af_performance_readback_is_bound_to_owner_app_visit_and_continuous_paint() {
+        let ctx = egui::Context::default();
+        let initial = (7, 42, 100);
+        let mut previous = (initial, requested_performance_token(&ctx, initial));
+        // Each tuple changes only one identity component.
+        for scope in [(8, 42, 100), (8, 43, 100), (8, 43, 101)] {
+            let token = requested_performance_token(&ctx, scope);
+            assert!(!finish_property_performance_read(&ctx, previous.0, previous.1, PropertyPerformance::NotSaved));
+            assert!(!finish_property_performance_read(&ctx, scope, previous.1, PropertyPerformance::Unavailable));
+            assert_ne!(token, previous.1);
+            previous = (scope, token);
+        }
+        // Same route on the next visible frame is a single read, not polling.
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        assert_eq!(begin_property_performance_read(&ctx, previous.0), PerformanceRead::Display(PropertyPerformance::Loading));
+        assert!(finish_property_performance_read(&ctx, previous.0, previous.1, PropertyPerformance::NotSaved));
+        assert_eq!(begin_property_performance_read(&ctx, previous.0), PerformanceRead::Display(PropertyPerformance::NotSaved));
+        // No Properties body painted while navigating away. Even an unchanged
+        // page timestamp/cached scope cannot authorize that old sample on return.
+        let frame = ctx.cumulative_frame_nr();
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        }
+        assert!(!performance_contiguous(frame, ctx.cumulative_frame_nr()));
+        let restarted = requested_performance_token(&ctx, previous.0);
+        assert_ne!(restarted, previous.1);
+        assert!(!finish_property_performance_read(&ctx, previous.0, previous.1, PropertyPerformance::Unavailable));
+        assert_eq!(begin_property_performance_read(&ctx, previous.0), PerformanceRead::Display(PropertyPerformance::Loading));
+        // A blocked, still-running reader can finish after an unrelated page
+        // has been drawn; discard the stale Loading entry itself.
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        }
+        assert!(!finish_property_performance_read(&ctx, previous.0, restarted, PropertyPerformance::NotSaved));
+        assert!(ctx.data(|d| d.get_temp::<ScopedPerformance>(property_performance_key())).is_none());
     }
 
     #[test]
