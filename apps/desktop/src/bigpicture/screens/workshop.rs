@@ -208,6 +208,26 @@ impl LocalInventory {
     }
 }
 
+// Detail copy distinguishes incomplete evidence from a check with no match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailLocalInstall {
+    Verified,
+    NotFound,
+    Incomplete,
+    RecordsUnverified,
+}
+
+impl DetailLocalInstall {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Verified => t!("Local installation verified"),
+            Self::NotFound => t!("No local installation found"),
+            Self::Incomplete => t!("Local installation verification incomplete"),
+            Self::RecordsUnverified => t!("Local records not verified"),
+        }
+    }
+}
+
 // One cached (app, library), with at most one read-only inventory scan in flight.
 // A retired key/epoch cannot deliver its result into a different view.
 #[derive(Default)]
@@ -1079,6 +1099,17 @@ impl History {
         self.dependency_context(app, id).map(|(parent, _)| parent)
     }
 
+    fn detail_local_install(&self, app: AppId, id: u64) -> DetailLocalInstall {
+        let Some(inventory) = self.local_inventory.snapshot(app) else {
+            return DetailLocalInstall::RecordsUnverified;
+        };
+        match inventory.state(id) {
+            Some(true) => DetailLocalInstall::Verified,
+            Some(false) => DetailLocalInstall::NotFound,
+            None => DetailLocalInstall::Incomplete,
+        }
+    }
+
     fn related_rows(&self, app: AppId, id: u64) -> Vec<(u64, String, &'static str)> {
         self.visible_dependencies(app, id)
             .map(|(child, name)| {
@@ -1701,27 +1732,25 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             .or_else(|| catalog.as_ref().map(|c| clean_description(&c.description)))
             .unwrap_or_default();
 
-        let installed = bp.workshop.local_inventory.snapshot(app).and_then(|disk| disk.state(id));
-        if detail.is_none() && catalog.is_none() && dependency.is_none() && installed != Some(true) {
+        let local_install = bp.workshop.detail_local_install(app, id);
+        let has_item_details = detail.is_some() || catalog.is_some() || dependency.is_some();
+        if !has_item_details && local_install != DetailLocalInstall::Verified {
             caption(ui, f, &mut y, if online { t!("Loading…") } else { t!("No cached Workshop records.") });
-            return y - top + 24.0 * s;
+        } else {
+            let mut header = format_detail_header(id, status_label, &display_name);
+            let size_str = format_bytes(size_bytes);
+            if !size_str.is_empty() {
+                header.push_str(&format!(" · {size_str}"));
+            }
+            caption(ui, f, &mut y, &header);
+            if let Some(parent) = bp.workshop.uncached_dependency_parent(app, id) {
+                caption(ui, f, &mut y, &t!("Required by item #{parent}. No other details are cached.", parent = parent));
+            }
         }
-
-        let mut header = format_detail_header(id, status_label, &display_name);
-        let size_str = format_bytes(size_bytes);
-        if !size_str.is_empty() {
-            header.push_str(&format!(" · {size_str}"));
-        }
-        caption(ui, f, &mut y, &header);
-        if let Some(parent) = bp.workshop.uncached_dependency_parent(app, id) {
-            caption(ui, f, &mut y, &t!("Required by item #{parent}. No other details are cached.", parent = parent));
-        }
-        if let Some(installed) = installed {
-            caption(ui, f, &mut y, if installed { t!("Installed locally") } else { t!("Not installed") });
-        }
+        caption(ui, f, &mut y, local_install.label());
         // A matching ACF and folder are evidence of installation only.
         // Do not offer account mutations on a local-only observation.
-        if detail.is_none() && catalog.is_none() && dependency.is_none() {
+        if !has_item_details {
             return y - top + 24.0 * s;
         }
 
@@ -3125,6 +3154,52 @@ mod tests {
         // Unsubscribing child 8 marks it missing again.
         h.event(&Event::WorkshopUnsubscribed { file_id: 8, result: Ok(()) });
         assert_eq!(h.missing_dependency_count(11, 7), (1, 0));
+    }
+
+    #[test]
+    fn workshop_detail_local_install_copy_follows_inventory_evidence_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("steamapps/workshop");
+        let folder = ws.join("content/11/7");
+        std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
+        let private = tmp.path().join("private/appworkshop_11.acf");
+        std::fs::create_dir_all(tmp.path().join("private/workshop/content/11")).unwrap();
+        std::fs::write(&private, br#""AppWorkshop" {
+            "appid" "11" "WorkshopItemsInstalled" {} "WorkshopItemDetails" {}
+        }"#).unwrap();
+
+        let mut h = History::default();
+        h.bind(41);
+        h.event(&detail()); // A subscribed item in the in-memory fixture.
+        assert_eq!(h.is_subscribed_in_view(11, 7), Some(true));
+        h.local_inventory.key = Some((11, tmp.path().to_owned()));
+        assert_eq!(h.detail_local_install(11, 7), DetailLocalInstall::RecordsUnverified);
+
+        h.local_inventory.result = LocalInventory::scan_at(tmp.path(), 11, Some(&private));
+        assert!(!h.local_inventory.snapshot(11).unwrap().incomplete);
+        assert_eq!(h.detail_local_install(11, 7), DetailLocalInstall::NotFound);
+
+        std::fs::create_dir(&folder).unwrap();
+        h.local_inventory.result = LocalInventory::scan_at(tmp.path(), 11, None);
+        assert!(h.local_inventory.snapshot(11).unwrap().incomplete);
+        let partial = h.detail_local_install(11, 7);
+        assert_eq!(partial, DetailLocalInstall::Incomplete);
+        assert_eq!(partial.label(), t!("Local installation verification incomplete"));
+
+        // The folder name alone also cannot establish installation in a full scan.
+        h.local_inventory.result = LocalInventory::scan_at(tmp.path(), 11, Some(&private));
+        assert!(!h.local_inventory.snapshot(11).unwrap().incomplete);
+        assert_eq!(h.detail_local_install(11, 7), DetailLocalInstall::Incomplete);
+
+        std::fs::write(ws.join("appworkshop_11.acf"),
+            br#""AppWorkshop" { "appid" "11" "WorkshopItemsInstalled" { "7" { "manifest" "77" } } }"#).unwrap();
+        h.local_inventory.result = LocalInventory::scan_at(tmp.path(), 11, Some(&private));
+        assert_eq!(h.detail_local_install(11, 7), DetailLocalInstall::Verified);
+        assert_eq!(h.detail_local_install(11, 7).label(), t!("Local installation verified"));
+
+        h.local_inventory.invalidate(11);
+        assert_eq!(h.detail_local_install(11, 7), DetailLocalInstall::RecordsUnverified);
+        assert_eq!(h.is_subscribed_in_view(11, 7), Some(true));
     }
 
     #[test]
