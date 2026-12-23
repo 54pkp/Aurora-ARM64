@@ -2,6 +2,7 @@
 
 use crate::{
     CaptureCanvas,
+    capture_footer::{self, KeyboardPage},
     fixture::FixtureFonts,
     steam_skin::{SpMetrics, SpPalette, SpTypography},
 };
@@ -226,6 +227,29 @@ impl Scene {
                 pos2(screen.left(), screen.bottom() - bottom_height),
                 screen.max,
             );
+            let p = p.with_clip_rect(bar);
+            let reference = canvas.footer_css.is_some();
+            let keyboard = match self {
+                Self::LibraryChrome => Some(KeyboardPage::Library),
+                Self::DetailChrome | Self::SettingsChrome => Some(KeyboardPage::DetailOrSettings),
+                _ => None,
+            };
+            // Library/Detail/Settings gold layouts were captured after keyboard input;
+            // Home was controller-driven. Do not infer the input from output pixels.
+            if let Some(keyboard) = keyboard.filter(|_| reference) {
+                paint_footer_chrome_for_home(
+                    &p,
+                    bar,
+                    &[],
+                    GlyphFamily::Keyboard,
+                    scale,
+                    opaque,
+                    home,
+                    chrome,
+                );
+                capture_footer::paint(&p, bar, keyboard, language);
+                return;
+            }
             // Production locale keys, painted without binding input.
             use SteamGlyph::*;
             let hints: &[(SteamGlyph, &str, bool)] = match (page, self) {
@@ -235,6 +259,12 @@ impl Scene {
                     (Rb, "Switch tabs|home", false),
                     (FaceConfirm, "Select", false),
                     (FaceBack, "Back to top", false),
+                ],
+                (PageChrome::Home, Self::HomeRecentsTextured | Self::HomeFooter) if reference => &[
+                    (Steam, "Menu", true),
+                    (Menu, "Options", false),
+                    (FaceConfirm, "Select", false),
+                    (FaceBack, capture_footer::BACK_KEY, false),
                 ],
                 (PageChrome::Home, _) => &[
                     (Steam, "Menu", true),
@@ -275,7 +305,7 @@ impl Scene {
                 .collect::<Vec<_>>();
             // Return values describe hit geometry only; no input is registered.
             paint_footer_chrome_for_home(
-                &p.with_clip_rect(bar),
+                &p,
                 bar,
                 &prompts,
                 GlyphFamily::Xbox,
@@ -371,6 +401,9 @@ pub(crate) const LOCALIZED_KEYS: &[&str] = &[
     "Search games",
     "Recent Games|home",
     "View more in your Library",
+    capture_footer::BACK_KEY,
+    capture_footer::FILTER_KEY,
+    capture_footer::SORT_KEY,
 ];
 
 pub(crate) const CJK_TITLES: [&str; 6] = [

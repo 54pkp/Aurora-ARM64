@@ -1,6 +1,7 @@
 //! Windowless Steam shell smoke harness, not an Aurora launcher or a pixel gate.
 
 mod atlas;
+mod capture_footer;
 mod fixture;
 #[allow(dead_code)]
 mod scene;
@@ -605,7 +606,7 @@ mod tests {
         // (home_css_unit); the reference footer still draws 12 CSS px labels
         // at 0.5 CSS px letter spacing in that unit.
         let unit = 1.42 / 1.50;
-        for key in ["Menu", "Options", "Select", "Quick Access"] {
+        for key in ["Menu", "Options", "Select", capture_footer::BACK_KEY] {
             let label = tr_for_language(Lang::SimplifiedChinese, key);
             assert!(
                 out.shapes.iter().any(|item| {
@@ -616,6 +617,113 @@ mod tests {
                 }),
                 "{label}"
             );
+        }
+    }
+
+    #[test]
+    fn reference_keyboard_pages_use_capture_mode_and_localized_css_labels() {
+        use i18n::{Lang, tr_for_language};
+        let canvas = CaptureCanvas::new(true);
+        let screen = canvas.screen();
+        let fixture_lang = Lang::SimplifiedChinese;
+        assert_eq!(
+            tr_for_language(fixture_lang, capture_footer::BACK_KEY),
+            "\u{8fd4}\u{56de}"
+        );
+        assert_eq!(
+            tr_for_language(fixture_lang, capture_footer::FILTER_KEY),
+            "\u{7b5b}\u{9009}\u{6761}\u{4ef6}"
+        );
+        assert_eq!(
+            tr_for_language(fixture_lang, capture_footer::SORT_KEY),
+            "\u{6392}\u{5e8f}\u{65b9}\u{5f0f}\u{ff1a}"
+        );
+        assert_eq!(tr_for_language(fixture_lang, "Back"), "\u{540e}\u{9000}");
+
+        for (scene, expected_caps, expected_keys) in [
+            (
+                Scene::LibraryChrome,
+                &["Shift", "+", "Tab", "F3", "F4", "F9", "Enter", "Esc"][..],
+                &[
+                    "Menu",
+                    capture_footer::FILTER_KEY,
+                    capture_footer::SORT_KEY,
+                    "Options",
+                    "Select",
+                    capture_footer::BACK_KEY,
+                ][..],
+            ),
+            (
+                Scene::DetailChrome,
+                &["Shift", "+", "Tab", "Enter", "Esc"][..],
+                &["Menu", "Select", capture_footer::BACK_KEY][..],
+            ),
+            (
+                Scene::SettingsChrome,
+                &["Shift", "+", "Tab", "Enter", "Esc"][..],
+                &["Menu", "Select", capture_footer::BACK_KEY][..],
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(scene::fixture_fonts(true, None));
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(canvas.dpr);
+            let mut out = ctx.run_ui(input, |ui| {
+                scene.paint(ui.painter(), screen, canvas, fixture_lang, &[]);
+            });
+            out.textures_delta.clear();
+            assert_eq!(out.pixels_per_point, 1.42);
+            let bottom = screen.bottom() - canvas.footer_css.unwrap();
+            let text: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|item| match &item.shape {
+                    egui::Shape::Text(t) if t.pos.y >= bottom => Some(t),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                text.len(),
+                expected_caps.len() + expected_keys.len(),
+                "{scene:?}"
+            );
+            for &cap in expected_caps {
+                assert!(
+                    text.iter().any(|shape| shape.galley.job.text == cap),
+                    "{scene:?} {cap}"
+                );
+            }
+            for &key in expected_keys {
+                let label = tr_for_language(fixture_lang, key);
+                let t = text
+                    .iter()
+                    .find(|t| t.galley.job.text == label)
+                    .unwrap_or_else(|| panic!("{scene:?} missing {label}"));
+                let format = &t.galley.job.sections[0].format;
+                assert_eq!(format.font_id.size, 12.0);
+                assert_eq!(format.extra_letter_spacing, 0.5);
+                assert_eq!(format.line_height, Some(22.0));
+                assert!(t.pos.x >= 30.0 && t.pos.x + t.galley.size().x <= screen.right() - 30.0);
+            }
+            let caps = out
+                .shapes
+                .iter()
+                .filter(|item| {
+                    matches!(&item.shape,
+                        egui::Shape::Rect(r) if r.fill == Color32::WHITE && r.rect.top() > bottom
+                            && (r.rect.height() - 24.0).abs() < 0.001
+                            && (r.rect.height() * canvas.dpr - 34.08).abs() < 0.001
+                    )
+                })
+                .count();
+            assert_eq!(caps, expected_caps.len() - 1); // The chord's plus is not a cap.
         }
     }
 

@@ -61,6 +61,10 @@
 "Settings" = "设置"
 "Plugins" = "插件"
 "Back" = "后退"
+# Context keys used only by the offline SteamOS reference captures.
+"Back|steam_capture_footer" = "返回"
+"Filters|steam_capture_footer" = "筛选条件"
+"Sort by:|steam_capture_footer" = "排序方式："
 "Forward" = "前进"
 "Search" = "搜索"
 "Friends" = "好友"

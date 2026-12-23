@@ -20,9 +20,13 @@ Without external fixtures the content is synthetic. With fixtures, Home uses
 the real staged covers, avatar and Simplified Chinese translations from Aurora's
 i18n catalog. The isolated fixture viewport uses the Home, Library and Detail
 1080p layout samples (1353 x 761 rounded CSS px at DPR 1.42). The 41.5 CSS px
-footer uses the shared 12-point bold painter and the verified SC face of the
-staged bold Noto collection when present. egui's logical coordinates become
-output pixels once, including the mesh clips.
+footer uses 12 CSS px bold and the verified SC face of the staged bold Noto
+collection when present. The Home reference state has controller prompts;
+Library, Detail and Settings have keyboard prompts (Shift+Tab, Enter and Esc,
+plus the Library actions). Those use the observed 24 CSS px keycaps and
+localized 22 CSS px line boxes. Non-fixture scenes retain their smoke layout;
+no production hit targets or input paths are changed. egui's logical
+coordinates become output pixels once, including the mesh clips.
 
 The body scenes are still partial. Library date strips and native category
 counts, Detail activity/metadata, modal transitions and backdrop blur are
