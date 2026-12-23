@@ -580,7 +580,7 @@ fn d0411_draw_review(
     let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(960.0, 920.0));
     let theme = ui::Theme::default();
     let mut decision = controls::Decision::Wait;
-    let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+    let mut frame_output = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
         focus.begin_drawer(ui, None, press, |_| false, true);
         let mut rows = DrawerRows {
             ui, theme: &theme, focus, clip: viewport, span: viewport.x_range(),
@@ -591,6 +591,8 @@ fn d0411_draw_review(
             decision = output;
         }
     });
+    // This headless test has no renderer to consume egui texture updates.
+    frame_output.textures_delta.clear();
     decision
 }
 
