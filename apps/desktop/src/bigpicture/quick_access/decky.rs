@@ -3921,6 +3921,91 @@ mod tests {
         assert_eq!(rx.try_recv().ok(), Some(native_modal::NativeModalOutcome::Cancelled));
     }
 
+    // Test-only cancel peer. No Loader socket, install/confirm API, files,
+    // real plugin identity, or permission setting exists in this fixture.
+    #[test]
+    fn p09b07_fixture_one_native_b_has_one_matching_cancel_receipt() {
+        use serde_json::{Value, json};
+        use native_modal::{NativeModalKind, NativeModalOutcome};
+        const VIEW: u64 = 7001;
+        const GENERATION: u64 = 3;
+        const ID: &str = "fixture-p09b07-prompt";
+        const RPC: u64 = 19;
+        struct Peer {
+            pending: bool,
+            cancellations: u8,
+            request: Option<Value>,
+        }
+        impl Peer {
+            fn cancel(&mut self, view: u64, generation: u64, id: &str, rpc: u64,
+                      modal_was_active: bool, b_consumed: bool, outcome: Option<NativeModalOutcome>)
+                      -> Option<Value> {
+                if !self.pending || view != VIEW || generation != GENERATION || id != ID
+                    || rpc != RPC || !modal_was_active || !b_consumed
+                    || outcome != Some(NativeModalOutcome::Cancelled) {
+                    return None;
+                }
+                // This is a memory-only protocol fixture, not a dispatch via
+                // Session, generic Loader routes or the real packet sender.
+                let request = json!({"type":0,"id":rpc,
+                    "route":"utilities/cancel_plugin_install","args":[id]});
+                self.pending = false;
+                self.cancellations += 1;
+                let response = json!({"type":1,"id":request["id"],"result":null});
+                self.request = Some(request);
+                Some(response)
+            }
+        }
+        let kind = || NativeModalKind::DeckyBackendCall {
+            plugin_name: "P09b07 synthetic only".into(),
+            route: "fixture/cancel-only".into(),
+            args_preview: String::new(),
+        };
+        let mut panel = Panel::default();
+        let mut peer = Peer { pending: true, cancellations: 0, request: None };
+        // B with no pending modal is navigation, not a cancellation receipt.
+        let no_modal_b = panel.input_with_collection_surface(Press::B, None, || false);
+        assert!(!no_modal_b);
+        assert!(peer.cancel(VIEW, GENERATION, ID, RPC, false, no_modal_b, None).is_none());
+
+        // A teardown also produces Cancelled, but must not count as a B.
+        let mut retired = panel.native_modals.request(VIEW, kind()).unwrap();
+        panel.native_modals.cancel_for_view(VIEW);
+        assert!(peer.cancel(VIEW, GENERATION, ID, RPC, true, false, retired.try_recv().ok()).is_none());
+
+        let mut outcome = panel.native_modals.request(VIEW, kind()).unwrap();
+        assert!(panel.native_modals.has_active());
+        assert_eq!(panel.native_modals.default_focus_key(), native_modal::CANCEL_BUTTON_KEY);
+        assert!(!panel.input_with_collection_surface(Press::A, None, || panic!("modal owns input")));
+        assert!(outcome.try_recv().is_err());
+        let was_active = panel.native_modals.has_active();
+        let consumed = panel.input_with_collection_surface(Press::B, None, || panic!("B must stay in native modal"));
+        assert!(consumed && !panel.native_modals.has_active());
+        let settled = outcome.try_recv().ok();
+        assert_eq!(settled, Some(NativeModalOutcome::Cancelled));
+
+        // Wrong owner/view generation/id/rpc cannot settle a fixture challenge.
+        for (view, gen, id, rpc) in [(VIEW+1, GENERATION, ID, RPC), (VIEW, GENERATION+1, ID, RPC),
+                                    (VIEW, GENERATION, "wrong", RPC), (VIEW, GENERATION, ID, RPC+1)] {
+            assert!(peer.cancel(view, gen, id, rpc, was_active, consumed, settled.clone()).is_none());
+        }
+        let receipt = peer.cancel(VIEW, GENERATION, ID, RPC, was_active, consumed, settled.clone()).unwrap();
+        assert_eq!(receipt, json!({"type":1,"id":RPC,"result":null}));
+        assert!(!panel.input_with_collection_surface(Press::B, None, || false));
+        assert!(peer.cancel(VIEW, GENERATION, ID, RPC, was_active, consumed, settled).is_none());
+        assert_eq!(peer.cancellations, 1);
+        println!("\nP09B07_FIXTURE {}", json!({
+            "synthetic_only":true,"gate_open":false,"view":VIEW,"generation":GENERATION,
+            "request_id":ID,"rpc_id":RPC,"input":"B","modal_was_active":was_active,
+            "b_consumed":consumed,"modal_retired":!panel.native_modals.has_active(),
+            "outcome":"Cancelled","cancel_calls":peer.cancellations,
+            "request":peer.request.unwrap(),"receipt":receipt,
+            "negative_no_modal":true,"negative_teardown":true,"negative_wrong_binding":true,
+            "negative_repeat":true,"confirm_calls":0,"install_calls":0,"filesystem_writes":0,
+            "product":"NO-GO"
+        }));
+    }
+
     #[test]
     fn collection_disclosure_gates_only_non_root_non_npu_plugins() {
         let wine = Plugin {

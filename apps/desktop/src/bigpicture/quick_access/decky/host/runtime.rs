@@ -3748,6 +3748,26 @@ async fn serve<'a>(
     let view_token = NEXT_VIEW_TOKEN.fetch_add(1, Ordering::Relaxed);
     let _modal_lease = ModalLease(client.ctx.clone(), view_token);
     let qa_focus = crate::bigpicture::qa_state::QaDeckyLease::begin(view_token,plugin_name);
+    // Passive P09b.07 QA on the exact audited Vela view only. The observer is
+    // installed on the same session as the native receiver, never the page.
+    // Capture is neither a request to update nor a proof of begin ownership.
+    let mut install_prompt_qa = !fixture
+        && info["syntheticOnly"] != true
+        && info["lockScreenActive"] != true
+        && owner.is_some_and(|id| id != 0)
+        && plugin_name == "Vela"
+        && plugin.version.as_deref() == Some("0.25.1")
+        && plugin.loaded_version == plugin.version
+        && plugin.api_version == Some(1)
+        && std::env::var_os("AURORA_QA_P09B07_PROMPT_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
+        && crate::bigpicture::qa_state::qa_state_target().is_some()
+        && session.is_some_and(|s| s.set_install_prompt_observation(true));
+    let mut install_prompt_seen = 0;
+    if install_prompt_qa {
+        tracing::info!(target: "aurora::qa::p09b07", view = view_token,
+            generation = fence.generation(), phase = "armed", gate_open = false,
+            ownership_proven = false);
+    }
     let mut armada_trace = armada_qa.then(|| ArmadaQaTrace {
         view: view_token, count: 0, seq: 0, pending: BTreeMap::new(), ui: None,
         ui_enabled: armada_ui_qa,
@@ -3921,6 +3941,13 @@ async fn serve<'a>(
                     }
                     Some(Action::Page(mut value))=>{
                         if let Some(transition) = projection.native_context_transition(|| fence.apply_page_transition(&value)) {
+                            // No observation sampled under the old context may
+                            // be labeled with the new generation. Reopen a fresh
+                            // verified view to arm again.
+                            if install_prompt_qa {
+                                if let Some(s) = session { s.set_install_prompt_observation(false); }
+                                install_prompt_qa = false;
+                            }
                             report_since_ms = clock_ms();
                             if let Some(lease)=&qa_focus {lease.publish_qa_decky_focus_update(None,None);}
                             if let Some(trace) = armada_trace.as_mut() { trace.clear_context(); }
@@ -5766,6 +5793,21 @@ async fn serve<'a>(
                 projection.expire_native();
                 if !mounted { continue; }
                 let (next_css, next_lock) = read_live_theme_and_lock(&client.ctx);
+                if install_prompt_qa {
+                    if next_lock || fence.closed {
+                        if let Some(s) = session { s.set_install_prompt_observation(false); }
+                        install_prompt_qa = false;
+                    } else if let Some(trace) = session.and_then(Session::install_prompt_observation) {
+                        if trace.total > install_prompt_seen {
+                            install_prompt_seen = trace.total;
+                            tracing::info!(target: "aurora::qa::p09b07", view = view_token,
+                                generation = fence.generation(), phase = "prompt_discarded",
+                                total = trace.total, five_field_shape = trace.five_field_shape,
+                                during_rpc = trace.during_rpc, capped = trace.total == 32,
+                                gate_open = false, ownership_proven = false);
+                        }
+                    }
+                }
                 let css_diff = (next_css != last_theme_css).then(|| {
                     last_theme_css.clone_from(&next_css);
                     next_css

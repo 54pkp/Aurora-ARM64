@@ -453,6 +453,8 @@ async fn wave51_default_full_local_allow_covers_legacy_cross_plugin_and_allowlis
 async fn unowned_install_prompt_has_no_decision_or_completion_in_either_consent_mode() {
     run(async {
         let (mut session, mut peer) = pair().await;
+        assert!(session.install_prompt_observation().is_none());
+        assert!(session.set_install_prompt_observation(true));
         for strict in [true, false] {
             session.set_strict_consent(strict);
             for route in UNBOUND_INSTALL_ROUTES {
@@ -477,15 +479,44 @@ async fn unowned_install_prompt_has_no_decision_or_completion_in_either_consent_
                     "type": 5, "event": "loader/add_plugin_install_prompt",
                     "args": [NAME, VERSION, "fixture-id", "fixture-hash", 1],
                 })).await;
+                peer.send(json!({
+                    "type": 5, "event": "loader/add_plugin_install_prompt",
+                    "args": ["malformed"],
+                })).await;
                 peer.answer(id, inventory()).await;
             }
         );
         assert_eq!(result, Ok(inventory()));
+        assert_eq!(session.install_prompt_observation(), Some(InstallPromptObservation {
+            total: 2, five_field_shape: 1, during_rpc: 2,
+        }));
+        assert!(!session.set_install_prompt_observation(false));
+        assert!(session.install_prompt_observation().is_none());
         assert!(timeout(Duration::from_millis(100), session.next_event()).await.is_err());
         // Close must not try to cancel an ID never owned by this view.
         tokio::join!(session.close(), peer.closed());
     })
     .await;
+}
+
+#[test]
+fn install_prompt_observer_is_opt_in_capped_and_retires_with_its_ring() {
+    let ring = EventRing::new();
+    let args = json!([NAME, VERSION, "fixture-id", "fixture-hash", 1]);
+    ring.observe_install_prompt(Some(&args), true);
+    assert!(ring.install_observation().is_none());
+    assert!(ring.set_install_observation(true));
+    for _ in 0..100 {
+        ring.observe_install_prompt(Some(&args), false);
+    }
+    assert_eq!(ring.install_observation(), Some(InstallPromptObservation {
+        total: INSTALL_OBSERVATION_CAP,
+        five_field_shape: INSTALL_OBSERVATION_CAP,
+        during_rpc: 0,
+    }));
+    ring.close();
+    assert!(ring.install_observation().is_none());
+    assert!(!ring.set_install_observation(true));
 }
 
 #[tokio::test]

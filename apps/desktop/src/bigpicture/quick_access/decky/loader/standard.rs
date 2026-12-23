@@ -30,11 +30,23 @@ const NPU: &str = "Odin3 NPU Power";
 /// Bounded drop-oldest ring buffer capacity for `decky.emit` bursts.
 pub(in super::super) const EVENT_RING_CAPACITY: usize = 64;
 
+/// Native-only, cumulative shape counters on this one WebSocket session.
+/// They confer no ownership, ticket, or decision authority.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in super::super) struct InstallPromptObservation {
+    pub total: u8,
+    pub five_field_shape: u8,
+    pub during_rpc: u8,
+}
+
+const INSTALL_OBSERVATION_CAP: u8 = 32;
+
 struct EventRingState {
     queue: VecDeque<Event>,
     closed: bool,
     close_reason: Option<Failure>,
     dropped: u64,
+    install_observation: Option<InstallPromptObservation>,
 }
 
 /// Bounded drop-oldest ring buffer for `loader/plugin_event` bursts.
@@ -55,10 +67,36 @@ impl EventRing {
                 closed: false,
                 close_reason: None,
                 dropped: 0,
+                install_observation: None,
             }),
             notify: Notify::new(),
             closed_notify: Notify::new(),
         })
+    }
+
+    fn set_install_observation(&self, enabled: bool) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.install_observation = (enabled && !state.closed).then(InstallPromptObservation::default);
+        state.install_observation.is_some()
+    }
+
+    fn observe_install_prompt(&self, args: Option<&Value>, active_rpc: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(trace) = state.install_observation.as_mut() else { return };
+        if trace.total >= INSTALL_OBSERVATION_CAP {
+            return;
+        }
+        // Shape only: never retain argument content, IDs, name, hash or type value.
+        let shape = args.and_then(Value::as_array).is_some_and(|v| {
+            v.len() == 5 && v[..4].iter().all(Value::is_string) && v[4].is_i64()
+        });
+        trace.total += 1;
+        trace.five_field_shape += u8::from(shape);
+        trace.during_rpc += u8::from(active_rpc);
+    }
+
+    fn install_observation(&self) -> Option<InstallPromptObservation> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).install_observation
     }
 
     fn push(&self, event: Event) -> Result<bool, Failure> {
@@ -105,6 +143,7 @@ impl EventRing {
             state.close_reason = Some(reason);
         }
         state.queue.clear();
+        state.install_observation = None;
         drop(state);
         self.notify.notify_waiters();
         self.closed_notify.notify_waiters();
@@ -1054,6 +1093,16 @@ impl Session {
         !self.strict_consent
     }
 
+    /// Observation is separately enabled by the native host. Nothing here can
+    /// issue a Loader RPC or publish payloads to the renderer.
+    pub(in super::super) fn set_install_prompt_observation(&self, enabled: bool) -> bool {
+        self.events.set_install_observation(enabled)
+    }
+
+    pub(in super::super) fn install_prompt_observation(&self) -> Option<InstallPromptObservation> {
+        self.events.install_observation()
+    }
+
     /// The host can provide a reviewed table of (name, version, no-argument
     /// method) triples compiled into the application. Never load this from
     /// plugin metadata. Elevated plugins still require native confirmation.
@@ -1759,7 +1808,7 @@ impl Wire {
         let mut msg: Value = serde_json::from_str(&text).map_err(|_| Failure::Invalid)?;
         let kind = msg["type"].as_i64().ok_or(Failure::Invalid)?;
         if kind == 5 {
-            self.event(msg)?;
+            self.event(msg, active.is_some())?;
             return Ok(None);
         }
         let Some(raw_id) = msg.get("id").filter(|v| !v.is_null()) else {
@@ -1788,7 +1837,7 @@ impl Wire {
         result
     }
 
-    fn event(&self, mut msg: Value) -> Result<(), Failure> {
+    fn event(&self, mut msg: Value, active_rpc: bool) -> Result<(), Failure> {
         let name = &self.identity.name;
         match msg["event"].as_str() {
             Some("loader/import_plugin" | "loader/unload_plugin" | "loader/disable_plugin") => {
@@ -1800,7 +1849,11 @@ impl Wire {
             // Even exact name/version/hash/type and a fresh ID on this socket
             // are correlation, not ownership. Do not retain, surface or clean
             // up a broadcast belonging to an unproven transaction.
-            Some("loader/add_plugin_install_prompt") => {}
+            Some("loader/add_plugin_install_prompt") => {
+                if self.bound {
+                    self.events.observe_install_prompt(msg.get("args"), active_rpc);
+                }
+            }
             // While opening, discard data from any previous view, but keep
             // watching for unload, disable and import during verification.
             Some("loader/plugin_event") if self.bound => {
