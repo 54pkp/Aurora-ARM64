@@ -418,21 +418,22 @@ fn detail_axes<const N: usize>(values: [Option<f32>; N], digits: usize) -> Strin
 }
 
 impl Canvas<'_> {
-    fn detail_tabs(&self, ui: &Ui, active: Section, leaving: bool, motion_capable: bool) -> Option<Section> {
+    fn detail_tabs(&self, ui: &Ui, active: Section, tabs_enabled: bool, motion_capable: bool) -> Option<Section> {
         let mut picked = None;
         for (i, (section, label)) in Section::available(motion_capable).iter().copied().zip([
             t!("General"), t!("Left stick"), t!("Right stick"), t!("Motion sensors"),
         ]).enumerate() {
             let x = 700.0 + i as f32 * 148.0;
             let rect = self.box_at(x, 86.0, 136.0, 42.0);
-            let enabled = !leaving && ui.is_enabled();
+            let enabled = tabs_enabled && ui.is_enabled();
             let response = ui.interact(rect, Id::unique(("calibration-readback-section", i)),
                 if enabled { Sense::click() } else { Sense::hover() });
             let selected = section == active;
             let hot = enabled && (response.hovered() || response.has_focus());
             let color = if hot && self.steam_skin { steam_skin_settings::COLOR_FOCUS_PILL }
                 else if selected || hot { self.raised_color() } else { self.surface_color() };
-            let fg = if hot && self.steam_skin { steam_skin_settings::COLOR_FOCUS_TEXT }
+            let fg = if !enabled { self.text_dim_color() }
+                else if hot && self.steam_skin { steam_skin_settings::COLOR_FOCUS_TEXT }
                 else { self.text_color() };
             self.p.rect_filled(rect, self.card_radius(), color);
             if selected {
@@ -562,17 +563,17 @@ pub(super) fn draw_with_gyro(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_read_only(
     ui: &mut Ui, t: &Theme, user_scale: f32, pad: &Device, view: &View, c: PadCalibration,
-    leaving: bool, swap: bool, section: Section, sample: Option<Sample>, motion_capable: bool,
+    leaving: bool, swap: bool, section: Section, sample: Option<Sample>, motion_capable: bool, tabs_enabled: bool,
 ) -> (bool, Option<Section>) {
     let ((close, _, _), picked) = draw(ui, t, user_scale, pad, view, c, leaving, swap,
-        None, Some((section, sample, motion_capable)));
+        None, Some((section, sample, motion_capable, tabs_enabled)));
     (close, picked)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw(
     ui: &mut Ui, t: &Theme, user_scale: f32, pad: &Device, view: &View, c: PadCalibration,
-    leaving: bool, swap: bool, controls: Option<TestControls>, detail: Option<(Section, Option<Sample>, bool)>,
+    leaving: bool, swap: bool, controls: Option<TestControls>, detail: Option<(Section, Option<Sample>, bool, bool)>,
 ) -> ((bool, bool, bool), Option<Section>) {
     let gyro = controls.and_then(|actions| actions.gyro);
     let c = c.clamped();
@@ -611,12 +612,13 @@ fn draw(
         dim_col,
         19.,
     );
-    let picked = detail.and_then(|(section, _, capable)| d.detail_tabs(ui, section, leaving, capable));
+    let picked = detail.and_then(|(section, _, capable, enabled)|
+        d.detail_tabs(ui, section, !leaving && enabled, capable));
     let mut calibrate_clicked = false;
-    if let Some((section, sample, capable)) = detail.filter(|(section, _, _)| *section != Section::General) {
+    if let Some((section, sample, capable, _)) = detail.filter(|(section, _, _, _)| *section != Section::General) {
         d.read_only_detail(section, sample, capable, view, c);
     } else if let Some(live) = view.live.as_ref()
-        .filter(|_| detail.is_none_or(|(_, sample, _)| sample.is_some())) {
+        .filter(|_| detail.is_none_or(|(_, sample, _, _)| sample.is_some())) {
         d.p.circle_stroke(d.point(951., 47.), 7. * s, Stroke::new(2. * s, text_col));
         d.text(968., 47., 111., Align2::LEFT_CENTER, t!("Raw"), dim_col, 18.);
         d.p.circle_filled(d.point(1081., 47.), 7. * s, accent_col);
@@ -624,7 +626,7 @@ fn draw(
         d.card(222., 362., 360., 484.);
         d.card(1058., 362., 360., 484.);
         d.card(640., 362., 436., 484.);
-        if let Some((_, Some(sample), capable)) = detail {
+        if let Some((_, Some(sample), capable, _)) = detail {
             // Do not draw the original visualizer's sanitized zero markers
             // for a missing axis. The individual valid values remain in the
             // side tab; ordinary (non-read-only) testing is unchanged.
@@ -781,7 +783,7 @@ mod tests {
             let out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 assert_eq!(draw_read_only(ui, &Theme::default(), 1.0, &pad, &view,
                     PadCalibration { gyro_enabled: true, ..Default::default() },
-                    false, false, Section::General, sample, capable), (false, None));
+                    false, false, Section::General, sample, capable, true), (false, None));
             });
             for i in 0usize..3 {
                 assert!(ctx.read_response(Id::unique(("calibration-readback-section", i))).is_some());

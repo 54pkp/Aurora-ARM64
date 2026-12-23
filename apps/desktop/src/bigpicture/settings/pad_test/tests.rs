@@ -803,6 +803,74 @@ fn calibration_details_show_only_the_selected_epochs_fresh_inputs() {
 }
 
 #[test]
+fn calibration_detail_pointer_commit_checks_device_epoch_revision_and_exit() {
+    use details::Section;
+    let mut view = View { selected_back_only: true,
+        details: Some(details::Tracking::default()), ..View::default() };
+    let initial = pad("selected", 0);
+    let device = Device::from(&initial);
+    let now = Instant::now();
+    view.ingest(&device, &frame(vec![initial.clone()]), false, now);
+    let bound = view.bound.clone().expect("bound selected device");
+    let other_epoch = Arc::new((*bound).clone());
+    let rev = view.details.as_ref().unwrap().revision();
+    assert!(!view.select_detail_section(&other_epoch, rev, Section::Left, now));
+    assert!(view.select_detail_section(&bound, rev, Section::Left, now));
+    assert!(!view.select_detail_section(&bound, rev, Section::Right, now));
+    // The device has begun holding Back between draw and pointer dispatch.
+    view.ingest(&device, &frame(vec![pad("selected", 0x2000)]), false,
+        now + Duration::from_millis(1));
+    assert!(view.held.is_some());
+    let current = view.details.as_ref().unwrap().revision();
+    assert!(!view.select_detail_section(&bound, current, Section::Right,
+        now + Duration::from_millis(1)));
+    view.ingest(&device, &frame(vec![initial]), false, now + Duration::from_millis(2));
+    assert!(view.held.is_none());
+    assert!(!view.select_detail_section(&bound, current, Section::Right,
+        now + Duration::from_millis(2)));
+    let released = view.details.as_ref().unwrap().revision();
+    assert!(view.select_detail_section(&bound, released, Section::Right,
+        now + Duration::from_millis(2)));
+    view.exit = true;
+    view.ingest(&device, &frame(vec![pad("selected", 0x0200)]), false,
+        now + Duration::from_millis(3));
+    assert_eq!(view.details.as_ref().unwrap().section, Section::Right,
+        "a late shoulder cannot change the leaving route");
+    // Even if the identity string is unchanged, retirement invalidates it.
+    view.ingest(&device, &frame(vec![]), false, now + Duration::from_millis(4));
+    assert!(view.disconnected);
+    let rev = view.details.as_ref().unwrap().revision();
+    assert!(!view.select_detail_section(&bound, rev, Section::General,
+        now + Duration::from_millis(4)));
+}
+
+#[test]
+fn calibration_frame_reads_publication_time_after_snapshot_acquisition() {
+    let ctx = context();
+    let mut bp = calibration_root(&ctx);
+    let pads = frame(vec![pad("selected", 0)]);
+    let row = calibration_visit(&ctx, &mut bp, &pads);
+    activate_real_calibration_row(&ctx, &mut bp, row, |bp, act| {
+        let Act::TestController(request) = act else { panic!("expected selected request") };
+        assert!(activate_with(bp, request, || pads, inert_calibration_reader));
+    });
+    let frame_started = Instant::now();
+    let published = frame_started + Duration::from_millis(20);
+    feed_calibration(&bp, [pad("selected", 0)], false, frame_started);
+    let mut sample = pad("selected", 0x0200);
+    sample.live.raw_lx = 0.37;
+    feed_calibration(&bp, [sample], false, published);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+    let out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        assert!(input_test_at_with_clock(&mut bp, ui, &Theme::default(), 1.0, &[],
+            false, frame_started, || published));
+    });
+    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+        if text.galley.job.text.contains("X +0.37"))),
+        "a valid publication after frame start must be shown, not mistaken for a future sample");
+}
+
+#[test]
 fn m5_calibration_test_rejects_recycled_row_and_returns_disconnected_test_to_refresh() {
     use super::super::controller_calibration_row_id;
     let ctx = context();

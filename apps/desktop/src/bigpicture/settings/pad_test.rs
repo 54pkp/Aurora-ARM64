@@ -809,6 +809,15 @@ impl View {
             && owned_target(&Device::from(pad)) == Some(profile)).then_some((pad, true))
     }
 
+    fn select_detail_section(&mut self, bound: &Arc<Device>, revision: u64,
+                             picked: details::Section, observed_at: Instant) -> bool {
+        if self.disconnected || self.exit || self.held.is_some()
+            || !self.bound.as_ref().is_some_and(|current| Arc::ptr_eq(current, bound)) {
+            return false;
+        }
+        self.details.as_mut().is_some_and(|tracking| tracking.select_at(revision, picked, observed_at))
+    }
+
     fn ingest(&mut self, chosen: &Device, all: &DetectionSnapshot, swap: bool, now: Instant) -> bool {
         self.ingest_pads(chosen, &all.controllers, swap, now)
     }
@@ -869,8 +878,9 @@ impl View {
             if let Some(details) = &mut self.details {
                 let motion_capable = pad.has_gyro && self.bound.as_deref()
                     .and_then(owned_target).is_none_or(EmulatedDevice::is_motion_capable);
-                details.ingest(&pad.live, self.live.as_ref().map(|previous| previous.raw_buttons),
-                    now, motion_capable);
+                let previous_buttons = (!self.exit && self.held.is_none())
+                    .then(|| self.live.as_ref().map(|previous| previous.raw_buttons)).flatten();
+                details.ingest(&pad.live, previous_buttons, now, motion_capable);
             }
             self.live = Some(visible(&pad.live));
             self.stale = false;
@@ -939,6 +949,10 @@ impl View {
                 }
             }
             _ => self.held = None,
+        }
+        if (self.held != previous.held || self.exit != previous.exit)
+            && let Some(details) = &mut self.details {
+            details.invalidate_selection();
         }
         let renewed = previous.details.as_mut().zip(self.details.as_ref())
             .is_some_and(|(old, new)| old.compare_at(new, now));
@@ -1246,12 +1260,30 @@ pub(in crate::bigpicture) fn input_test(
     presses: &[(Press, bool)],
     swap: bool,
 ) -> bool {
-    input_test_at(bp, ui, theme, s, presses, swap, Instant::now())
+    input_test_at_with_clock(bp, ui, theme, s, presses, swap, Instant::now(), Instant::now)
 }
 
+#[cfg(test)]
 fn input_test_at(
     bp: &mut BigPicture, ui: &mut Ui, theme: &Theme, s: f32,
     presses: &[(Press, bool)], swap: bool, now: Instant,
+) -> bool {
+    input_test_at_with_clock(bp, ui, theme, s, presses, swap, now, || now)
+}
+
+fn finish_input_test(bp: &mut BigPicture, ui: &Ui) {
+    bp.settings.controller_cache = None;
+    bp.settings.stop_input_test();
+    bp.pointer_hint = None;
+    bp.flash = None;
+    ui.ctx().request_repaint();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn input_test_at_with_clock(
+    bp: &mut BigPicture, ui: &mut Ui, theme: &Theme, s: f32,
+    presses: &[(Press, bool)], swap: bool, now: Instant,
+    observation_clock: impl Fn() -> Instant,
 ) -> bool {
     if bp.settings.input_test.is_none() {
         return false;
@@ -1272,26 +1304,24 @@ fn input_test_at(
         if lost && bp.page() == Page::Settings && bp.settings.section == CONTROLLER {
             focus_refresh(bp);
         }
-        bp.settings.controller_cache = None;
-        bp.settings.stop_input_test();
-        bp.pointer_hint = None;
-        bp.flash = None;
-        ui.ctx().request_repaint();
+        finish_input_test(bp, ui);
         return true;
     }
 
     let calibration_panel = current_controller_panel(bp) == Some(super::controller_wizard::Panel::Tests)
         && !bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings);
     let test = bp.settings.input_test.as_mut().unwrap();
-    let (view, sample, pad_probe) = {
+    let (view, sample, pad_probe, observation_now) = {
         let mut reader = test.shared.lock().unwrap_or_else(|e| e.into_inner());
         let sample = reader.motion_capture.take();
         let edge = std::mem::take(&mut reader.probe_key_edge);
-        (reader.clone(), sample, edge)
+        // A publication may arrive after the frame's action clock but
+        // before we clone the locked reader. Test the snapshot against an
+        // observation clock taken *inside* this same acquisition.
+        (reader.clone(), sample, edge, observation_clock())
     };
     if view.details.is_some() && !calibration_panel {
-        bp.settings.stop_input_test();
-        ui.ctx().request_repaint();
+        finish_input_test(bp, ui);
         return true;
     }
     if let Some(bound) = &view.bound && test.pad.id != bound.id {
@@ -1364,18 +1394,16 @@ fn input_test_at(
     };
     let (clicked, calibrate_clicked, probe_clicked) = if let Some(detail) = &view.details {
         let fresh = (!test.leaving && !view.disconnected && view.bound.is_some())
-            .then(|| detail.sample(now)).flatten();
+            .then(|| detail.sample(observation_now)).flatten();
         if let Some((_, remaining)) = fresh {
             ui.ctx().request_repaint_after(remaining);
         }
         let (close, picked) = display::draw_read_only(ui, theme, s, &test.pad, &view,
             current_calibration, test.leaving, swap, detail.section, fresh.map(|(sample, _)| sample),
-            detail.motion_capable());
+            detail.motion_capable(), fresh.is_some() && view.held.is_none());
         if let (Some(picked), Some(bound)) = (picked, &view.bound) {
             let mut current = test.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if current.bound.as_ref().is_some_and(|p| Arc::ptr_eq(p, bound))
-                && let Some(current) = current.details.as_mut()
-                && current.section == detail.section && current.select(picked) {
+            if current.select_detail_section(bound, detail.revision(), picked, observation_clock()) {
                 ui.ctx().request_repaint();
             }
         }
@@ -1422,11 +1450,7 @@ fn input_test_at(
         if view.disconnected || view.live.is_none() {
             focus_refresh(bp);
         }
-        bp.settings.controller_cache = None;
-        bp.settings.stop_input_test();
-        bp.pointer_hint = None;
-        bp.flash = None;
-        ui.ctx().request_repaint();
+        finish_input_test(bp, ui);
     } else if test.leaving {
         // Wake once to finish the release barrier. Held buttons and further
         // movement are already covered by event-driven repaint requests.

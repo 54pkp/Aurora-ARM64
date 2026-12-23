@@ -95,6 +95,7 @@ fn numeric(value: f32, min: f32, max: f32, scale: f32) -> Option<f32> {
 pub(super) struct Tracking {
     pub(super) section: Section,
     motion_capable: bool,
+    revision: u64,
     sample: Option<Sample>,
     at: Option<Instant>,
 }
@@ -102,19 +103,39 @@ pub(super) struct Tracking {
 impl Tracking {
     pub(super) fn motion_capable(&self) -> bool { self.motion_capable }
 
+    pub(super) fn revision(&self) -> u64 { self.revision }
+
+    pub(super) fn invalidate_selection(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(super) fn select_at(&mut self, revision: u64, section: Section, now: Instant) -> bool {
+        if self.revision != revision || self.sample(now).is_none() { return false; }
+        self.select(section)
+    }
+
     pub(super) fn select(&mut self, section: Section) -> bool {
         if section == self.section || !Section::available(self.motion_capable).contains(&section) {
             return false;
         }
         self.section = section;
+        self.invalidate_selection();
         true
     }
 
     pub(super) fn ingest(&mut self, live: &LiveInput, previous_buttons: Option<u16>, now: Instant,
                          motion_capable: bool) {
-        let previous_buttons = previous_buttons.filter(|_| self.sample(now).is_some()
-            && self.motion_capable == motion_capable);
-        self.section = self.section.shoulder(previous_buttons, live.raw_buttons, motion_capable);
+        let fresh = self.sample(now).is_some();
+        let same_capability = self.motion_capable == motion_capable;
+        let previous_buttons = previous_buttons.filter(|_| fresh && same_capability);
+        let next = self.section.shoulder(previous_buttons, live.raw_buttons, motion_capable);
+        // A queued click belongs to the exact section/continuity generation,
+        // not just its visible name. Reject a shoulder round-trip or a lapse
+        // followed by identical values (ABA), even on the same device.
+        if !fresh || !same_capability || next != self.section {
+            self.invalidate_selection();
+        }
+        self.section = next;
         self.motion_capable = motion_capable;
         self.sample = Some(Sample::from_live(live, motion_capable));
         self.at = Some(now);
@@ -231,6 +252,31 @@ mod tests {
     }
 
     #[test]
+    fn stale_click_revision_cannot_survive_section_round_trip_or_publication_gap() {
+        let mut tracking = Tracking::default();
+        let now = Instant::now();
+        let empty = LiveInput::default();
+        tracking.ingest(&empty, None, now, false);
+        let initial = tracking.revision();
+        assert!(tracking.select_at(initial, Section::Left, now));
+        for section in [Section::Right, Section::General] {
+            let previous = tracking.revision();
+            assert!(tracking.select_at(previous, section, now));
+        }
+        assert_eq!(tracking.section, Section::General);
+        assert!(!tracking.select_at(initial, Section::Left, now));
+        let current = tracking.revision();
+        let expired = now + MAX_SAMPLE_AGE;
+        assert!(!tracking.select_at(current, Section::Left, expired));
+        tracking.ingest(&empty, Some(0), expired, false);
+        assert_ne!(tracking.revision(), current);
+        assert!(!tracking.select_at(current, Section::Left, expired));
+        let live = tracking.revision();
+        assert!(tracking.select_at(live, Section::Left, expired));
+        assert!(!tracking.select_at(tracking.revision(), Section::Sensors, expired));
+    }
+
+    #[test]
     fn expired_or_future_publication_is_hidden_and_renewal_wakes() {
         let mut state = Tracking::default();
         let now = Instant::now();
@@ -244,7 +290,12 @@ mod tests {
         renewed.ingest(&LiveInput { raw_buttons: 0x0200, ..Default::default() }, Some(0), expire, false);
         assert_eq!(renewed.section, Section::General, "a stale neutral frame cannot arm a shoulder");
         assert!(state.compare_at(&renewed, expire));
-        assert_eq!(state, renewed);
-        assert!(!state.compare_at(&renewed, expire));
+        assert_ne!(state.revision(), renewed.revision());
+        assert_eq!(state.sample(expire), renewed.sample(expire));
+        let later = expire + Duration::from_millis(1);
+        let mut continued = renewed.clone();
+        continued.ingest(&LiveInput::default(), Some(0), later, false);
+        assert!(!renewed.compare_at(&continued, later));
+        assert_eq!(renewed, continued);
     }
 }
