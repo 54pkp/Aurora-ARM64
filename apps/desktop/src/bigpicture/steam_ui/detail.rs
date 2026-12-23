@@ -3057,6 +3057,61 @@ mod tests {
     }
 
     #[test]
+    fn w52ai_activity_draw_never_invents_friend_group_status_or_profile_intent() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0));
+        let area = Rect::from_min_size(pos2(40.0, 100.0), vec2(1100.0, 1.0));
+        let s = 1.0;
+        // Test-only anonymous markers; no names, IDs, avatars or statuses
+        // from an actual account, fixture manifest, or captured screenshot.
+        let friend = |name: &str, active| DetailFriendPlaying {
+            name: name.into(), in_game_now: active, avatar: None,
+        };
+        for (records, known_active, group_heading) in [
+            (Vec::new(), 0usize, false),
+            (vec![friend("unit_friend_unknown", false)], 0, false),
+            (vec![friend("unit_friend_active", true), friend("unit_friend_unknown", false)], 1, false),
+            (vec![friend("unit_friend_active", true)], 1, true),
+        ] {
+            let count = records.len();
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut bp = BigPicture::default();
+            let mut model = sample_game_model(DetailTab::Activity);
+            model.friends_playing = records;
+            model.activities.clear();
+            model.has_community_news_page = false;
+            model.play_time.clear();
+            // A passive friend card is not an invented profile action.
+            bp.focus.current = Some(Id::new("w52ai-unbound-friend-action"));
+            let mut result = None;
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, true);
+                result = draw_activity_tab(&mut bp, ui, area, screen, &model, s, true, true).1;
+            });
+            assert_eq!(result, None);
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            let matching = |label: &str, font: egui::FontId| {
+                shapes.iter().filter(|shape| matches!(shape, Shape::Text(t)
+                    if t.galley.text() == label
+                    && t.galley.job.sections.first().is_some_and(|sec| sec.format.font_id == font)
+                )).count()
+            };
+            assert_eq!(matching(t!("Friends"), w::font_medium(18.0*s)), usize::from(count != 0));
+            // Distinguish the group header from individual status even if a
+            // particular translation uses the same words for both.
+            assert_eq!(matching(&t!("Playing now").to_uppercase(), w::font_bold(SpTypography::FIELD_DESC*s)),
+                usize::from(group_heading));
+            assert_eq!(matching(t!("In-Game"), w::font(12.0*s)), known_active);
+            let marker_count = shapes.iter().filter(|shape| matches!(shape, Shape::Text(t)
+                if t.galley.text().starts_with("unit_friend_"))).count();
+            assert_eq!(marker_count, count, "no invented or lost anonymous rows");
+            let panel_count = shapes.iter().filter(|shape| matches!(shape, Shape::Rect(r)
+                if r.fill == SpPalette::GREYNEUTRAL_10.gamma_multiply(0.20))).count();
+            assert_eq!(panel_count, usize::from(count != 0), "no blank social panel when the source is absent");
+        }
+    }
+
+    #[test]
     fn w52af_detail_friend_card_flow_uses_only_supplied_entries_and_available_width() {
         let area = Rect::from_min_size(pos2(24.0, 80.0), vec2(960.0, 1.0));
         assert!(detail_friend_card_rects(area, 0, 1.0).is_empty());
