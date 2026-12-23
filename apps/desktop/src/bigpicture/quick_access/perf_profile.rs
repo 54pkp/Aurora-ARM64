@@ -1975,7 +1975,7 @@ mod tests {
                 };
                 let step = Step { item: Some(item), delta };
                 result.0 = qa_toggle(&mut rows, step, toggle, icons::TAG, "fixture", on);
-                result.1 = armada_power_choice(&mut rows, step, "fixture");
+                result.1 = armada_power_choice(&mut rows, step, "fixture").0;
             });
             assert!(focus.was_steppable(toggle));
             result
@@ -1993,8 +1993,10 @@ mod tests {
         assert_eq!((on, other_delta), (Some(true), 0));
         assert!(edit_scope(&mut panel.store, game, game, ScopeEdit::PerGame(on.unwrap())).0);
         assert_eq!(panel.store.active_scope(game), ProfileScope::PerGame(553420));
-        let (other_toggle, delta) = frame(power, true, false, true, 0, true);
-        assert_eq!((other_toggle, delta), (None, 2));
+        // Steam-skin confirm opens the preset preview (covered by w28 tests);
+        // a stepper delta still cycles and persists the per-game power preset.
+        let (other_toggle, delta) = frame(power, true, true, false, 1, true);
+        assert_eq!((other_toggle, delta), (None, 1));
         let next = stepped(&ArmadaPowerProfile::ALL, ArmadaPowerProfile::Balanced, delta);
         assert_ne!(next, ArmadaPowerProfile::Balanced);
         assert!(store_armada_choice(&mut panel.store, game, next));

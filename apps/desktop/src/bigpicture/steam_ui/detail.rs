@@ -35,7 +35,7 @@ pub(crate) use super::detail_body_paint::GameDetailHeroLayout;
 use super::detail_body_paint::{
     detail_cover_uv, detail_hero_edge_shade, detail_hero_layout_scoped, paint_detail_hero_veil,
     paint_detail_installed_play_face, detail_sample_wash, paint_detail_sampled_wash, DetailWash,
-    STATS_GAP_PX,
+    STATS_GAP_PX, DETAIL_BODY_WASH_COLUMNS,
 };
 #[cfg(test)]
 use super::detail_body_paint::DETAIL_PLAY_IDLE_FACE;

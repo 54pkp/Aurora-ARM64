@@ -3112,7 +3112,7 @@ mod tests {
                     draw_inner_with_art(&mut bp, ui, HomeDrawInput {
                         view, top: view.top(), scale: 1.5, now, lb: false, rb: false, start: false,
                         glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
-                    }, &model, HomeBackdropStyle::Live, None, None)
+                    }, &model, HomeBackdropStyle::Live, None, None);
                 },
             );
             out.textures_delta.clear();

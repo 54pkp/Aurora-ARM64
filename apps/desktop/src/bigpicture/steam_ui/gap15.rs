@@ -617,8 +617,8 @@ mod tests {
             .ends_with("/42_library_600x900_schinese.jpg"));
         assert!(portrait_file(root, 8, 42, "french", &only_english).unwrap().ends_with("/library_600x900_english.jpg"));
         assert!(portrait_file(root, 7, 43, "schinese", &catalog).is_none());
-        assert!(exact_cached_game_art(&nested, &format!("https://example.invalid/43/{valid}"), true).is_none());
-        assert!(exact_cached_game_art(&nested, &valid.replace("locale-exact", "%2e%2e"), true).is_none());
+        assert!(exact_cached_game_art(&nested, &format!("https://example.invalid/43/{valid}"), CachedArtwork::Portrait).is_none());
+        assert!(exact_cached_game_art(&nested, &valid.replace("locale-exact", "%2e%2e"), CachedArtwork::Portrait).is_none());
 
         // The legacy flat current-language asset still outranks the fully
         // specified English path for the same game.

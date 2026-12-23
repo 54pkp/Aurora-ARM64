@@ -325,7 +325,7 @@ pub(super) fn paint_detail_installed_play_face(
     clipped.galley(title_pos, title, ink);
 }
 
-const DETAIL_BODY_WASH_COLUMNS: usize = 6;
+pub(super) const DETAIL_BODY_WASH_COLUMNS: usize = 6;
 pub(super) type DetailWash = [Color32; DETAIL_BODY_WASH_COLUMNS];
 
 pub(super) fn detail_sample_wash(image: &egui::ColorImage, hero: Rect) -> Option<DetailWash> {
