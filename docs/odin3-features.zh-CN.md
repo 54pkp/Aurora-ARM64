@@ -512,8 +512,8 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G10.03 | Guide+A组合 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
 | G10.04 | Guide+X唤起键盘 | 失败 | [G10](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：菜单 guard 已只读挂接；待实体 Guide+X 确认，SSH 绕开 Source→Profile。 |
 | G10.05 | 连按去重 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
-| G11.01 | 命名框调起键盘 | 受阻 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺游戏输入样本 |
-| G11.02 | 游戏内聊天框输入 | 受阻 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺游戏输入样本 |
+| G11.01 | 命名框调起键盘 | 受阻 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺游戏输入样本；[Wave 42H qa-dsh15](odin3-game-mode.zh-CN.md#wave-42h-qa-dsh15-回填) 仍 BLOCKED：已真启动 Mewgenics（686060，Proton，PID 319548）到中文主菜单→存档槽界面，但未到命名/文本字段（无 OSK 触发）；MHW 582010 启动 Steam DRM 提示仅 B 取消未运行 |
+| G11.02 | 游戏内聊天框输入 | 受阻 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺游戏输入样本；[Wave 42H qa-dsh15](odin3-game-mode.zh-CN.md#wave-42h-qa-dsh15-回填) 仍 BLOCKED：无安全离线聊天框可达（外网 TLS 不通未试 online chat；Mewgenics 真启动但仅到存档槽界面，无文本字段），未输入/发送任何消息 |
 | G11.03 | 浮动键盘定位 | 通过 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：设备隔离回环组 G11.03–G11.06 共 4/4；限回环，不推及任意真实游戏。 |
 | G11.04 | 游戏接收中文候选 | 通过 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：设备隔离回环组 G11.03–G11.06 共 4/4；限回环，不推及任意真实游戏。 |
 | G11.05 | 完成事件回传 | 通过 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：设备隔离回环组 G11.03–G11.06 共 4/4；限回环，不推及任意真实游戏。 |

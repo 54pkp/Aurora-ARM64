@@ -984,3 +984,11 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - **S08.08 仍受阻**：安全构造旧确认（Steam 左菜单→电源→切换账号→ConfirmSignOut，默认焦点「取消」，DPAD_DOWN 到「退出登录」后仅按 B 取消；未按 A、未确认任何退出/电源操作）；经 links socket 进入 tModLoader 1281930 安装页（`focused_label=安装`），ENTER + pad A×4 后 screen 仍为 Install；100s + 80s 轮询无 invalidation（`INVALIDATION_EVENT NONE`），未启动下载，故无「下载开始后旧确认失效」可验。
 - **G01c.05 仍受阻**：无下载中窗口（manifest None、无下载行/字节、aurora tcp 0），无法验证下载中在线/响应；按要求停止，未强制重试。`appmanifest_1281930.acf`、`steamapps/common/tModLoader`、`steamapps/downloading/1281930` 均 ABSENT。
 - **清理与红线**：runner 回 `aurora.wave42g`（`a3d4d7a8…`，末 PID 315876）；state Home（`focused_id 0x1da68acaae1fd8bf`、`modal=null`）；Sway 61791 未变；DPU 0；VDF 704、正式包 84、remote saves 421、boot 10 均 `rc=0`；`553420.json` ABSENT；`app.ron` 由运行中 app 自写（`e5e59650…`→`f7b93364…`，legacy 条目未变，非 QA 编辑）；loader/LSFG 配置摘要不变。
+
+## Wave 42H qa-dsh15 回填
+
+- 范围：qa-dsh15 基于 `aurora.wave42h`（SHA-256 `57fe4463…`，84,666,280 B，08:08–08:23；commit `43ef928b` / `0cebe792`，CI 51184234764）只测 `G11.01`、`G11.02`；证据根 `D:\Aurora-Tools\qa-evidence\qa-dsh15\`（`00-session-summary.json` + `manifest/G11.01.json`、`G11.02.json`）。**两项仍受阻，无新 PASS，计数不变。**
+- **未找到真实文本输入字段**：133 个已装 appmanifest（22 internal + 111 SD）中探测两款已知有角色命名流程的游戏——Monster Hunter: World 582010 / Mewgenics 686060 的 `rungameid` 启动均先弹 `launch_dialog`「要打开官方 STEAM 客户端吗？…需要 Steam DRM…」；均只用 B 取消，未确认。MHW 未运行。
+- **真启动 Mewgenics 但未到文本字段**：Mewgenics（686060）仍经 Proton 真启动（Sway `app_id steam_app_686060`，PID 319548，1920×1080 focused）：Unity 启动→中文主菜单（开始游戏等）→ uinput 虚拟鼠标点击「开始游戏」→ 三槽存档界面（小路 完成0% / 没有数据 ×2 / 终结）；全程无命名/聊天文本字段、无 OSK，未开存档、未输入任何消息。约 100 步到限后停止。
+- **`G11.01` / `G11.02` 保持受阻**（注：编号是 `G11`，不是 `GH11`）：`G11.01` 缺真实命名框样本、OSK 未触发；`G11.02` 无安全离线聊天框可达（外网 TLS 不通，未尝试 multiplayer/online chat）。
+- **清理与红线**：游戏已退出（Alt+F4），686060 compatdata/userdata 回基线，runner 回 `aurora.wave42g`（`a3d4d7a8…`，末 PID 322155），state Home；Sway 61791 未变；DPU 0；VDF 704、正式包 84、remote saves 421、boot 10 均 `rc=0`；`553420.json` ABSENT；`app.ron` 由运行中 app 自写（`31ad8fb3…`→`a61e39e1…`，legacy 条目未变，非 QA 编辑）。
