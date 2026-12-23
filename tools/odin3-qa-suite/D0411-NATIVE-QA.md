@@ -22,3 +22,5 @@
 
 独立隔离 Loader 负例：原生确认前源清单正常，发布后新 reload 连接的只读快照报告换版/任一运行或保存禁用位变化（或者读期间收到生命周期广播）。新连接必须零 reload，原事务只做见证匹配的盘补偿，不发布旧候选清单、不重放。分别记录确认前与新连接的来源、时间、写计数、恢复盘代次。只读门不证明后台进程或事务身份；使用独立替身，未真机测试不得记 D04.11 PASS。
 依据：Decky Loader v3.3.1 [loader.py](https://raw.githubusercontent.com/SteamDeckHomebrew/decky-loader/v3.3.1/backend/decky_loader/loader.py) 的 get_plugins 查询 wrapper 内存字段，[plugin.py](https://raw.githubusercontent.com/SteamDeckHomebrew/decky-loader/v3.3.1/backend/decky_loader/plugin/plugin.py) 的 PluginWrapper 构造时读取包版本。若 hot reload 等已换 wrapper 或 Loader 实现语义变化，前置门保守拒绝；快照不保障两次读之间原子性或证明新后台就绪。真实 D04.10 正常升级也必须复核此新门，不能以隔离回归代替。
+
+盘见证独立负例：新 dispatch 连接的只读来源核验已经通过，但候选盘摘要或事务/权限代次在提交后被替换，或盘见证读取期间收到生命周期广播、原 view 退休。前置 gate 必须在唯一 reload 之前拒绝，磁盘补偿若见证已失效也不得覆盖替代状态；原 Loader 清单不发布。记录两次只读结果、唯一写计数、原提交及当前盘摘要和代次、隔离 UI 回执。该 gate 不能把来源读取和文件读取变成外部 Loader 的原子事务；仍需 D04.10 正常路径和 D04.11 真正受监督后端终态/恢复新进程的实机证据。

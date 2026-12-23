@@ -716,6 +716,7 @@ impl StagedPlan {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct PluginLifecycle {
     plugins_root: PathBuf,
     staging_root: PathBuf,

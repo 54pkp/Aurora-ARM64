@@ -676,7 +676,7 @@ async fn wave4_only_supported_api_versions_can_reload_and_disable_remains_availa
 async fn w42b_blurred_view_does_not_send_reload_after_connect() {
     run(async {
         let (mut socket, mut peer) = sockets().await;
-        let result = staged_reload_write_on(&mut socket, "A", "a", "1", None, SHORT, || false).await;
+        let result = staged_reload_write_on(&mut socket, "A", "a", "1", None, SHORT, std::future::ready(Ok(())), || false).await;
         assert_eq!(result, Err(Failure::Session));
         assert!(timeout(SHORT, peer.0.next()).await.is_err());
     }).await;
@@ -693,14 +693,14 @@ async fn wave4_staged_reload_needs_import_and_readback_not_merely_a_queue_ack() 
             peer.send(json!({"type":5,"event":"loader/import_plugin","args":["A","1"]})).await;
             peer.snapshot(&data()).await;
         };
-        let (result, ()) = tokio::join!(staged_reload_write_on(&mut socket, "A", "a", "1", None, LIMIT_TEST, || true), server);
+        let (result, ()) = tokio::join!(staged_reload_write_on(&mut socket, "A", "a", "1", None, LIMIT_TEST, std::future::ready(Ok(())), || true), server);
         assert_eq!(result, Ok(ReloadWriteReceipt::ConfirmedBackendUnknown));
         let (mut socket, mut peer) = sockets().await;
         let server = async {
             let id = peer.expect("loader/reload_plugin", json!(["A"])).await;
             peer.answer(id, &Value::Null).await;
         };
-        let (result, ()) = tokio::join!(staged_reload_write_on(&mut socket, "A", "a", "1", None, SHORT, || true), server);
+        let (result, ()) = tokio::join!(staged_reload_write_on(&mut socket, "A", "a", "1", None, SHORT, std::future::ready(Ok(())), || true), server);
         assert_eq!(result, Err(Failure::Timeout));
     }).await;
 }
@@ -717,15 +717,63 @@ async fn d0411_staged_upgrade_preflight_lifecycle_event_invalidates_before_reloa
             peer.closed().await;
         };
         let client = async move {
-            staged_reload_write_on(&mut socket, "A", "a", "2", Some("1"), LIMIT_TEST, || true).await
+            staged_reload_write_on(&mut socket, "A", "a", "2", Some("1"), LIMIT_TEST, std::future::ready(Ok(())), || true).await
         };
         let (result, ()) = tokio::join!(client, server);
         assert_eq!(result, Err(Failure::Interrupted));
     }).await;
 }
 
+#[tokio::test]
+async fn d0411_upgrade_disk_gate_rejects_lifecycle_event_on_dispatch_socket() {
+    run(async {
+        let (mut socket, mut peer) = sockets().await;
+        let server = async {
+            peer.snapshot(&data()).await;
+            // Source read agreed; while the independent disk read is pending,
+            // an unsolicited event must invalidate, not confirm, the reload.
+            peer.send(json!({"type":5,"event":"loader/import_plugin","args":["A","2"]})).await;
+            peer.closed().await;
+        };
+        let client = async move {
+            staged_reload_write_on(
+                &mut socket, "A", "a", "2", Some("1"), LIMIT_TEST,
+                std::future::pending::<Result<(), Failure>>(), || true,
+            ).await
+        };
+        let (result, ()) = tokio::join!(client, server);
+        assert_eq!(result, Err(Failure::Interrupted));
+    }).await;
+}
+
+#[tokio::test]
+async fn d0411_upgrade_retired_view_after_disk_gate_does_not_dispatch() {
+    run(async {
+        let (mut socket, mut peer) = sockets().await;
+        let active = std::sync::atomic::AtomicBool::new(true);
+        let active_ref = &active;
+        let server = async {
+            peer.snapshot(&data()).await;
+            peer.closed().await;
+        };
+        let client = async move {
+            staged_reload_write_on(
+                &mut socket, "A", "a", "2", Some("1"), LIMIT_TEST,
+                async {
+                    active_ref.store(false, std::sync::atomic::Ordering::Release);
+                    Ok(())
+                },
+                || active_ref.load(std::sync::atomic::Ordering::Acquire),
+            ).await
+        };
+        let (result, ()) = tokio::join!(client, server);
+        assert_eq!(result, Err(Failure::Session));
+    }).await;
+}
+
 pub(in super::super::super) async fn d0411_reload_refused_on_loopback(
     name: &str, dir: &str, candidate: &str, source: &str, before: &Value,
+    verify_published: impl Future<Output = Result<(), Failure>>,
     view_active: impl FnOnce() -> bool,
 ) -> Result<ReloadWriteReceipt, Failure> {
     let (mut socket, mut peer) = sockets().await;
@@ -734,7 +782,9 @@ pub(in super::super::super) async fn d0411_reload_refused_on_loopback(
         peer.closed().await;
     };
     let client = async move {
-        staged_reload_write_on(&mut socket, name, dir, candidate, Some(source), LIMIT_TEST, view_active).await
+        staged_reload_write_on(
+            &mut socket, name, dir, candidate, Some(source), LIMIT_TEST, verify_published, view_active,
+        ).await
     };
     let (receipt, ()) = timeout(LIMIT_TEST + Duration::from_secs(2), async {
         tokio::join!(client, server)
@@ -747,6 +797,7 @@ pub(in super::super::super) async fn d0411_reload_refused_on_loopback(
 pub(in super::super::super) async fn d0411_reload_on_loopback(
     name: &str, dir: &str, version: &str, values: &Value, emit_import: bool,
     upgrade_before: Option<(&str, &Value)>,
+    verify_published: impl Future<Output = Result<(), Failure>>,
     before_ack: impl FnOnce(), view_active: impl FnOnce() -> bool,
 ) -> Result<ReloadWriteReceipt, Failure> {
     let (mut socket, mut peer) = sockets().await;
@@ -766,7 +817,8 @@ pub(in super::super::super) async fn d0411_reload_on_loopback(
     let client = async move {
         let limit = if emit_import { LIMIT_TEST } else { Duration::from_secs(1) };
         staged_reload_write_on(
-            &mut socket, name, dir, version, upgrade_before.map(|(source, _)| source), limit, view_active,
+            &mut socket, name, dir, version, upgrade_before.map(|(source, _)| source),
+            limit, verify_published, view_active,
         ).await
     };
     let (receipt, ()) = timeout(LIMIT_TEST + Duration::from_secs(2), async {

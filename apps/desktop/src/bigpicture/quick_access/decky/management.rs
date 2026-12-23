@@ -798,8 +798,8 @@ impl StageBackend {
     }
 
     async fn reload(
-        &self, receipt: &staging::CommitOutcome, _generation: Option<staging::DiskGeneration>,
-        view_active: impl FnOnce() -> bool,
+        &self, lifecycle: &staging::PluginLifecycle, receipt: &staging::CommitOutcome,
+        generation: Option<staging::DiskGeneration>, view_active: impl FnOnce() -> bool,
     ) -> Result<manage::ReloadWriteReceipt, Failure> {
         // A published Upgrade carries the exact old package in its backup.
         // Never infer the source from a fresh candidate-only inventory.
@@ -816,13 +816,25 @@ impl StageBackend {
             staging::Operation::Rollback => None,
             _ => return Err(Failure::Invalid),
         };
+        let witness = generation.ok_or(Failure::Unavailable)?;
+        let lifecycle = (*lifecycle).clone();
+        let expected = (*receipt).clone();
+        let verify_published = async move {
+            // The outer socket gate bounds the wait; a detached blocking read
+            // performs no writes and cannot authorize a later dispatch.
+            tokio::task::spawn_blocking(move ||
+                lifecycle.verify_published_reload(&expected, witness)
+            ).await.map_err(|_| Failure::Unavailable)?
+                .map_err(|_| Failure::Unavailable)
+        };
         match self {
             Self::Live => manage::staged_reload_write(
-                &receipt.plugin_name, &receipt.dir_name, &receipt.active.version, source, view_active,
+                &receipt.plugin_name, &receipt.dir_name, &receipt.active.version, source,
+                verify_published, view_active,
             ).await,
             #[cfg(test)]
             Self::Isolated(fixture) => fixture.as_ref().ok_or(Failure::Session)?
-                .reload(receipt, _generation.ok_or(Failure::Session)?, source, view_active).await,
+                .reload(receipt, witness, source, verify_published, view_active).await,
         }
     }
 
@@ -1990,7 +2002,7 @@ impl Management {
                             } else {
                                 let sync = match operation {
                                     staging::Operation::Upgrade | staging::Operation::Rollback =>
-                                        backend.reload(outcome, generation, ||
+                                        backend.reload(&lifecycle, outcome, generation, ||
                                             backend.available() && stage_view.load(Ordering::Acquire),
                                         ).await.map(|receipt| reload_receipt = Some(receipt)),
                                     staging::Operation::Install | staging::Operation::Uninstall => {

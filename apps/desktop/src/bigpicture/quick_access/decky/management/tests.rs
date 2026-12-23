@@ -313,6 +313,7 @@ enum D0411Reply {
     ReloadSourceVersionChanged,
     ReloadSourceMemoryDisabled,
     ReloadSourceSettingsDisabled,
+    ReloadDiskWitnessChanged,
     ImportPreviousVersion,
     ImportThenStaleCatalog,
     ImportDisabledCandidate,
@@ -551,7 +552,9 @@ impl D0411Fixture {
 
     pub(super) async fn reload(
         &self, receipt: &staging::CommitOutcome, witness: staging::DiskGeneration,
-        source_version: Option<&str>, view_active: impl FnOnce() -> bool,
+        source_version: Option<&str>,
+        verify_published: impl std::future::Future<Output = Result<(), Failure>>,
+        view_active: impl FnOnce() -> bool,
     ) -> Result<manage::ReloadWriteReceipt, Failure> {
         if receipt.plugin_name != self.name || receipt.dir_name != D0411_DIR {
             return Err(Failure::Session);
@@ -564,7 +567,7 @@ impl D0411Fixture {
             let values = self.snapshot(&self.previous.version);
             return manage::tests::d0411_reload_on_loopback(
                 &receipt.plugin_name, &receipt.dir_name, &receipt.active.version, &values,
-                self.reply == D0411Reply::RollbackImport, None,
+                self.reply == D0411Reply::RollbackImport, None, verify_published,
                 || {
                     assert_eq!(self.reloads.fetch_add(1, Ordering::SeqCst), 0);
                     let state = self.lifecycle().load_state().unwrap();
@@ -590,11 +593,12 @@ impl D0411Fixture {
             _ => {}
         }
         if matches!(self.reply, D0411Reply::ReloadSourceVersionChanged
-            | D0411Reply::ReloadSourceMemoryDisabled | D0411Reply::ReloadSourceSettingsDisabled)
+            | D0411Reply::ReloadSourceMemoryDisabled | D0411Reply::ReloadSourceSettingsDisabled
+            | D0411Reply::ReloadDiskWitnessChanged)
         {
             return manage::tests::d0411_reload_refused_on_loopback(
                 &receipt.plugin_name, &receipt.dir_name, &receipt.active.version, source,
-                &before, view_active,
+                &before, verify_published, view_active,
             ).await;
         }
         let mut values = self.snapshot(D0411_NEXT_VERSION);
@@ -623,7 +627,7 @@ impl D0411Fixture {
         );
         manage::tests::d0411_reload_on_loopback(
             &receipt.plugin_name, &receipt.dir_name, &receipt.active.version, &values,
-            emit_import, Some((source, &before)),
+            emit_import, Some((source, &before)), verify_published,
             || {
                 assert_eq!(self.reloads.fetch_add(1, Ordering::SeqCst), 0);
                 let homebrew = self.homebrew();
@@ -1490,6 +1494,62 @@ async fn d0411_zip_post_publish_source_change_prevents_reload_and_only_restores_
             staging::compute_package_digest(&fixture.homebrew().join("plugins").join(D0411_DIR)).unwrap(),
             fixture.previous.sha256,
         );
+        fixture.assert_sibling_unchanged();
+    }
+}
+
+#[tokio::test]
+async fn d0411_zip_dispatch_socket_disk_witness_refuses_superseding_bytes_or_generation() {
+    for (name, changed_bytes) in [
+        ("D0411 Fixture Dispatch Changed Bytes", true),
+        ("D0411 Fixture Dispatch Changed Generation", false),
+    ] {
+        let fixture = D0411Fixture::new(name, D0411Reply::ReloadDiskWitnessChanged);
+        let ctx = d0411_ui_context();
+        let backend = StageBackend::Isolated(Some(fixture.clone()));
+        let mut page = Management::default();
+        d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
+        let (published, committed) = tokio::sync::oneshot::channel();
+        let (resume, wait_for_dispatch) = mpsc::channel();
+        *fixture.commit_pause.lock().unwrap() = Some(D0411CommitPause { published, resume: wait_for_dispatch });
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        focus.current = Some(page.stage_review.as_ref().unwrap().confirm_id);
+        assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+        assert!(matches!(
+            d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend),
+            Some(Navigation::Focus(target)) if target == BACK
+        ));
+        tokio::time::timeout(Duration::from_secs(12), committed)
+            .await.expect("isolated commit did not publish").expect("isolated commit failed");
+        assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+        let published_disk = fixture.disk_evidence();
+        // The independent source reply will still agree; only the exact disk
+        // witness gate detects these superseding states. Modify fixture only.
+        if changed_bytes {
+            let entry = fixture.homebrew().join("plugins").join(D0411_DIR).join("dist/index.js");
+            fs::write(entry, b"export default \"changed after publish\";").unwrap();
+        } else {
+            let mut state = fixture.lifecycle().load_state().unwrap();
+            state.plugins.get_mut(name).unwrap().transition_count += 1;
+            fs::write(fixture.homebrew().join(".aurora-stage/state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+        }
+        let changed = fixture.prewrite_evidence();
+        assert_ne!(fixture.disk_evidence(), published_disk);
+        resume.send(()).unwrap();
+        assert_eq!(d0411_collect(&mut page, ctx.cumulative_frame_nr()).await, BACK);
+        assert_eq!(page.notice, Notice::UpgradeRecovery { disk: staging::DiskRecovery::Unconfirmed });
+        assert_eq!(page.refresh_error, Some(Failure::Unavailable));
+        assert!(page.catalog.is_none() && !page.stage_receipt.synced);
+        assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.restores.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 0);
+        {
+            let evidence = fixture.restore_evidence.lock().unwrap();
+            let evidence = evidence.as_ref().unwrap();
+            assert!(evidence.result.is_err());
+            assert_eq!(evidence.after.as_ref(), Some(&evidence.before));
+        }
+        assert_eq!(fixture.prewrite_evidence(), changed);
         fixture.assert_sibling_unchanged();
     }
 }

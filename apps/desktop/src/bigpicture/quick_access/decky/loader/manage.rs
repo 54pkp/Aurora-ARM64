@@ -619,6 +619,7 @@ pub(in super::super) enum ReloadWriteReceipt { ConfirmedBackendUnknown }
 async fn staged_reload_write_on(
     socket: &mut Socket, name: &str, dir: &str, version: &str,
     upgrade_source_version: Option<&str>, limit: Duration,
+    verify_published: impl Future<Output = Result<(), Failure>>,
     view_active: impl FnOnce() -> bool,
 ) -> Result<ReloadWriteReceipt, Failure> {
     // Use exactly the same validation as the other staged operations.
@@ -642,6 +643,20 @@ async fn staged_reload_write_on(
             return Err(Failure::Unavailable);
         }
     }
+    // The disk witness must still describe the exact package authorized by the
+    // original native review, after connection and the independent source read.
+    // As in Plan::apply_on, consume incoming events while awaiting this bounded
+    // read-only gate. A matching import seen here is still not our reload.
+    timeout(READ_TIMEOUT, async {
+        tokio::pin!(verify_published);
+        loop {
+            tokio::select! {
+                biased;
+                incoming = wire.receive(None) => { incoming?; }
+                result = &mut verify_published => break result,
+            }
+        }
+    }).await.map_err(|_| Failure::Timeout)??;
     let id = request_id();
     let frame = post_commit_sync_message(PostCommitSync::Reload, name, dir, id)?;
     timeout(limit, async {
@@ -667,13 +682,14 @@ async fn staged_reload_write_on(
 
 pub(in super::super) async fn staged_reload_write(
     name: &str, dir: &str, version: &str, upgrade_source_version: Option<&str>,
+    verify_published: impl Future<Output = Result<(), Failure>>,
     view_active: impl FnOnce() -> bool,
 ) -> Result<ReloadWriteReceipt, Failure> {
     protected(async {
         check_session().await?;
         let mut ws = timeout(READ_TIMEOUT, connect()).await.map_err(|_| Failure::Timeout)??;
         let result = staged_reload_write_on(
-            &mut ws, name, dir, version, upgrade_source_version, WRITE_TIMEOUT, view_active,
+            &mut ws, name, dir, version, upgrade_source_version, WRITE_TIMEOUT, verify_published, view_active,
         ).await;
         close(&mut ws).await;
         result
