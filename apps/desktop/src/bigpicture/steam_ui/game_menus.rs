@@ -1493,12 +1493,87 @@ fn recording_status_for_app(state: &super::super::system::recording::RecordingSt
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum PropertiesDropdownKind {
     Resolution,
     AutoUpdate,
     BackgroundDownloads,
     SteamInput,
+}
+
+impl PropertiesDropdownKind {
+    fn tab(self) -> GamePropertiesTab {
+        match self {
+            Self::Resolution => GamePropertiesTab::General,
+            Self::AutoUpdate | Self::BackgroundDownloads => GamePropertiesTab::Updates,
+            Self::SteamInput => GamePropertiesTab::Controller,
+        }
+    }
+
+    fn origin(self, app: AppId) -> Id {
+        match self {
+            Self::Resolution => Id::unique(("bp-manage-resolution", app)),
+            Self::AutoUpdate => Id::unique(("bp-manage-auto-upd", app)),
+            Self::BackgroundDownloads => Id::unique(("bp-manage-bg-dl", app)),
+            Self::SteamInput => Id::unique(("bp-props-steam-input", app)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PropertiesDropdownScope {
+    owner: model::SteamId,
+    app: AppId,
+    visit: u64,
+    tab: GamePropertiesTab,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PropertiesDropdownSession {
+    scope: PropertiesDropdownScope,
+    kind: PropertiesDropdownKind,
+    last_frame: u64,
+    shown: Option<PropertiesInputShown>,
+}
+
+impl PropertiesDropdownSession {
+    fn new(scope: PropertiesDropdownScope, kind: PropertiesDropdownKind, frame: u64) -> Option<Self> {
+        (scope.owner != 0 && scope.app != 0 && scope.tab == kind.tab()
+            && (kind != PropertiesDropdownKind::Resolution || cfg!(target_os = "linux")))
+            .then_some(Self { scope, kind, last_frame: frame, shown: None })
+    }
+
+    fn current(&self, live: Option<PropertiesDropdownScope>, frame: u64) -> bool {
+        live == Some(self.scope) && self.scope.tab == self.kind.tab()
+            && performance_contiguous(self.last_frame, frame)
+    }
+
+    fn observe(&mut self, signature: Id, frame: u64, pointer_active: bool) -> (bool, bool) {
+        let reset_focus = !self.shown.is_some_and(|old| {
+            old.scope == signature && performance_contiguous(old.frame, frame)
+        });
+        let shown = PropertiesInputShown::observe(self.shown, signature, frame, pointer_active);
+        self.last_frame = frame;
+        self.shown = Some(shown);
+        (shown.ready && !shown.wait_pointer_up, reset_focus)
+    }
+}
+
+fn properties_dropdown_key() -> Id {
+    Id::unique("properties-dropdown-current-visit")
+}
+
+fn retire_properties_dropdown(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<PropertiesDropdownSession>(properties_dropdown_key()));
+}
+
+fn live_properties_dropdown_scope(
+    bp: &BigPicture, ui: &Ui, id: AppId, owner: Option<model::SteamId>, inline_confirm: bool,
+) -> Option<PropertiesDropdownScope> {
+    let owner = owner?;
+    (owner != 0 && id != 0 && property_view_clear(bp, ui, id, inline_confirm))
+        .then_some(PropertiesDropdownScope { owner, app: id, visit: bp.page_since.to_bits(),
+            tab: bp.manage.property_tab })
 }
 
 fn resolution_choices(current: Option<&str>) -> Vec<&str> {
@@ -1566,8 +1641,10 @@ fn w181_resolution_selection_preserves_custom_values_and_default() {
 /// Read-only visibility for shared chrome. Keep the chooser's interaction
 /// state private; only the Properties renderer can open, close or apply it.
 pub(super) fn properties_dropdown_is_open(ui: &Ui, app_id: AppId) -> bool {
+    let frame = ui.ctx().cumulative_frame_nr();
     ui.ctx().data(|data| {
-        data.get_temp::<PropertiesDropdownKind>(Id::unique(("sp-props-dropdown", app_id))).is_some()
+        data.get_temp::<PropertiesDropdownSession>(properties_dropdown_key())
+            .is_some_and(|sheet| sheet.scope.app == app_id && performance_contiguous(sheet.last_frame, frame))
     })
 }
 
@@ -1935,14 +2012,14 @@ fn paint_property_language_entry(
 // to carry input between those surfaces. Stamp only a genuinely painted,
 // selectable entrance. Repeated layout passes in its first frame cannot arm it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PropertyLanguageShown {
+struct PropertiesInputShown {
     scope: Id,
     frame: u64,
     ready: bool,
     wait_pointer_up: bool,
 }
 
-impl PropertyLanguageShown {
+impl PropertiesInputShown {
     fn observe(previous: Option<Self>, scope: Id, frame: u64, pointer_active: bool) -> Self {
         let old = previous.filter(|old| {
             old.scope == scope && frame.checked_sub(old.frame).is_some_and(|gap| gap <= 1)
@@ -1969,7 +2046,7 @@ fn property_language_shown_key() -> Id {
 }
 
 fn retire_property_language(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.remove::<PropertyLanguageShown>(property_language_shown_key()));
+    ctx.data_mut(|d| d.remove::<PropertiesInputShown>(property_language_shown_key()));
 }
 
 fn property_language_ready(ctx: &egui::Context, scope: Option<Id>) -> bool {
@@ -1984,8 +2061,8 @@ fn property_language_ready(ctx: &egui::Context, scope: Option<Id>) -> bool {
     });
     let pointer_active = pointer_down || pointer_released;
     let (ready, wait_pointer_up) = ctx.data_mut(|d| {
-        let old = d.get_temp::<PropertyLanguageShown>(key);
-        let shown = PropertyLanguageShown::observe(old, scope, frame, pointer_active);
+        let old = d.get_temp::<PropertiesInputShown>(key);
+        let shown = PropertiesInputShown::observe(old, scope, frame, pointer_active);
         d.insert_temp(key, shown);
         (shown.ready, shown.wait_pointer_up)
     });
@@ -2396,6 +2473,9 @@ pub(crate) fn draw_properties(
     if !drawn.language || !same_page {
         retire_property_language(ui.ctx());
     }
+    if !drawn.dropdown || !same_page {
+        retire_properties_dropdown(ui.ctx());
+    }
     // Also disarm on early returns (empty, read-only or modal bodies): chrome
     // rendered later in the host must not consume this page's Right press.
     bp.focus.set_first_page_entry(false);
@@ -2406,6 +2486,7 @@ pub(crate) fn draw_properties(
 struct PropertiesDrawn {
     performance: bool,
     language: bool,
+    dropdown: bool,
 }
 
 fn draw_properties_inner(
@@ -2521,10 +2602,15 @@ fn draw_properties_inner(
     let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
     let clip = ui.clip_rect().intersect(layout.content_rect);
 
-    let dropdown_key = Id::unique(("sp-props-dropdown", id));
-    let mut active_dropdown = ui
-        .ctx()
-        .data(|d| d.get_temp::<PropertiesDropdownKind>(dropdown_key));
+    let dropdown_key = properties_dropdown_key();
+    let mut dropdown_session = ui.ctx().data(|d| d.get_temp::<PropertiesDropdownSession>(dropdown_key));
+    let mut active_dropdown: Option<PropertiesDropdownKind> = None;
+    // No disconnected/default provider or a demo may authorize a native
+    // preference write. This narrows the old app-only modal cache.
+    let dropdown_owner = identity::viewer(&f.app.state).filter(|_| {
+        bp.is_steam_skin() && !bp.in_game() && !f.app.demo && id != 0 && has_manage_snapshot
+            && owned.as_ref().is_some_and(|app| app.app_id == id && !app.is_dlc())
+    });
 
     let pending_focus_key = uninstall_pending_focus_key(id);
     let uninstall_review_key = uninstall_review_key(id);
@@ -2534,6 +2620,21 @@ fn draw_properties_inner(
     // matching, one-shot request from Gear open the unchanged review shell.
     arm_gear_uninstall_for_properties(ui.ctx(), &mut bp.manage, f.app.state.steam_id, id, primary_copy);
     let mut pending_focus = ui.ctx().data(|d| d.get_temp::<Id>(pending_focus_key));
+    let earlier_inline_confirm = bp.manage.confirm_uninstall || bp.manage.cleanup_plan.is_some()
+        || bp.manage.beta_preview.is_some() || bp.manage.dlc_plan.is_some();
+    let frame = ui.ctx().cumulative_frame_nr();
+    let mut retired_dropdown = false;
+    let live_scope = live_properties_dropdown_scope(bp, ui, id, dropdown_owner, earlier_inline_confirm);
+    if dropdown_session.is_some_and(|sheet| !sheet.current(live_scope, frame)) {
+        retire_properties_dropdown(ui.ctx());
+        dropdown_session = None;
+        retired_dropdown = true;
+        bp.focus.take_press();
+        bp.focus.set_first_page_entry(false);
+        if ui.is_enabled() && !earlier_inline_confirm {
+            bp.focus.current = Some(bp.manage.property_tab.id());
+        }
+    }
 
     // Uninstall owns this frame before any Properties row can consume input.
     // Other inline confirmations and their focus paths are unchanged.
@@ -2709,9 +2810,23 @@ fn draw_properties_inner(
         return orig_view.height();
     }
 
-    // If a dropdown overlay is currently open, paint passive background chrome and route
-    // exclusive gamepad focus into `primitives::sp_dropdown_overlay`.
-    if let Some(dd_kind) = active_dropdown {
+    // A Properties chooser survives only its exact visible owner/app/visit/tab.
+    let live_scope = live_properties_dropdown_scope(bp, ui, id, dropdown_owner, has_inline_confirm);
+    if dropdown_session.is_some_and(|sheet| !sheet.current(live_scope, frame)) {
+        retire_properties_dropdown(ui.ctx());
+        dropdown_session = None;
+        retired_dropdown = true;
+        bp.focus.take_press();
+        bp.focus.set_first_page_entry(false);
+        if ui.is_enabled() && !has_inline_confirm {
+            bp.focus.current = Some(bp.manage.property_tab.id());
+        }
+    }
+
+    // If a verified dropdown is open, paint passive background chrome and
+    // route exclusive gamepad focus into the existing shared overlay renderer.
+    if let Some(mut sheet) = dropdown_session {
+        let dd_kind = sheet.kind;
         ui.painter()
             .rect_filled(layout.nav_rect, CornerRadius::ZERO, SpPalette::PROPERTIES_NAV_BG);
         let resolution_cfg = (dd_kind == PropertiesDropdownKind::Resolution).then(|| client::runtime_config::get(id));
@@ -2750,7 +2865,23 @@ fn draw_properties_inner(
                 usize::from(client::app_controller(id).min(2)),
             ),
         };
-        match primitives::sp_dropdown_overlay(
+        // Option IDs in the shared painter derive from title/index; bind
+        // activation to the exact live choices instead, including selection.
+        let signature = Id::new(("properties-dropdown-options", sheet.scope, dd_kind,
+            dd_title, &options, selected, &choices));
+        let (pointer_down, pointer_released) = ui.input(|i| {
+            (i.pointer.primary_down(), i.pointer.button_released(egui::PointerButton::Primary))
+        });
+        let (ready, reset_focus) = sheet.observe(signature, frame, pointer_down || pointer_released);
+        if reset_focus {
+            bp.focus.current = None; // The painter will focus the actual selected option.
+            bp.focus.take_press();
+        }
+        if !ready {
+            bp.focus.take_press();
+            if !pointer_down { ui.ctx().request_repaint(); }
+        }
+        let outcome = primitives::sp_dropdown_overlay(
             ui,
             &mut bp.focus,
             orig_view,
@@ -2758,10 +2889,16 @@ fn draw_properties_inner(
             &options,
             selected,
             s,
-        ) {
+        );
+        let mut dismiss = false;
+        match outcome {
             SpDropdownOutcome::Open => {}
-            SpDropdownOutcome::Selected(idx) => {
-                let mode = (idx.min(2)) as u8;
+            SpDropdownOutcome::Selected(idx) if ready && !bp.focus.moved && idx < options.len()
+                && sheet.current(live_properties_dropdown_scope(bp, ui, id,
+                    identity::viewer(&f.app.state).filter(|owner| Some(*owner) == dropdown_owner),
+                    has_inline_confirm), frame) =>
+            {
+                let mode = idx as u8;
                 match dd_kind {
                     PropertiesDropdownKind::Resolution => {
                         if let Some(&choice) = choices.get(idx)
@@ -2781,21 +2918,22 @@ fn draw_properties_inner(
                         with_library(f.app, f.actions, |lib, _| lib.set_game_controller(id, mode));
                     }
                 }
-                active_dropdown = None;
-                ui.ctx().request_repaint();
+                dismiss = true;
             }
-            SpDropdownOutcome::Cancelled => {
-                active_dropdown = None;
-                ui.ctx().request_repaint();
-            }
+            // A stale first/changed-view A or pointer release is not a choice.
+            SpDropdownOutcome::Selected(_) => {}
+            SpDropdownOutcome::Cancelled => dismiss = true,
         }
-        ui.ctx().data_mut(|d| {
-            if let Some(kind) = active_dropdown {
-                d.insert_temp(dropdown_key, kind);
-            } else {
-                d.remove::<PropertiesDropdownKind>(dropdown_key);
-            }
-        });
+        if dismiss {
+            retire_properties_dropdown(ui.ctx());
+            bp.focus.current = Some(dd_kind.origin(id));
+            bp.focus.take_press();
+            bp.focus.moved = true;
+            ui.ctx().request_repaint();
+        } else {
+            ui.ctx().data_mut(|d| d.insert_temp(dropdown_key, sheet));
+            drawn.dropdown = true;
+        }
         return orig_view.height();
     }
 
@@ -2851,7 +2989,7 @@ fn draw_properties_inner(
         chrome::launcher_detail_high_contrast(bp, ui, steam_launcher),
     );
     let enter_body = properties_column_move(&mut bp.focus, bp.manage.property_tab, tabs,
-        focus_rebased || has_inline_confirm || bp.manage.launch.is_some() || f.lb || f.lt || f.rb || f.rt);
+        focus_rebased || retired_dropdown || has_inline_confirm || bp.manage.launch.is_some() || f.lb || f.lt || f.rb || f.rt);
     bp.focus.set_first_page_entry(enter_body);
     // Paint the capability-filtered pinned left rail (`Place::Bar`).
     if let Some(selected_tab) = paint_properties_left_rail(
@@ -5091,11 +5229,16 @@ fn draw_properties_inner(
     f.view = orig_view;
     f.pad = orig_pad;
 
+    let live_scope = live_properties_dropdown_scope(bp, ui, id, dropdown_owner, has_inline_confirm);
+    let new_sheet = active_dropdown.and_then(|kind| {
+        PropertiesDropdownSession::new(live_scope?, kind, frame)
+    });
+    drawn.dropdown = new_sheet.is_some();
     ui.ctx().data_mut(|d| {
-        if let Some(kind) = active_dropdown {
-            d.insert_temp(dropdown_key, kind);
+        if let Some(sheet) = new_sheet {
+            d.insert_temp(dropdown_key, sheet);
         } else {
-            d.remove::<PropertiesDropdownKind>(dropdown_key);
+            d.remove::<PropertiesDropdownSession>(dropdown_key);
         }
         if let Some(fid) = pending_focus {
             d.insert_temp(pending_focus_key, fid);
@@ -6649,16 +6792,74 @@ mod tests {
     fn w22_properties_dropdown_visibility_is_read_only_and_for_the_same_game() {
         let ctx = egui::Context::default();
         let id = 440;
-        let key = Id::unique(("sp-props-dropdown", id));
+        let key = properties_dropdown_key();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(!properties_dropdown_is_open(ui, id));
-            ui.ctx().data_mut(|d| d.insert_temp(key, PropertiesDropdownKind::SteamInput));
+            let scope = PropertiesDropdownScope { owner: 7, app: id, visit: 1, tab: GamePropertiesTab::Controller };
+            let sheet = PropertiesDropdownSession::new(scope, PropertiesDropdownKind::SteamInput,
+                ui.ctx().cumulative_frame_nr()).unwrap();
+            ui.ctx().data_mut(|d| d.insert_temp(key, sheet));
             assert!(properties_dropdown_is_open(ui, id));
             assert!(!properties_dropdown_is_open(ui, id + 1));
-            assert_eq!(ui.ctx().data(|d| d.get_temp::<PropertiesDropdownKind>(key)),
-                       Some(PropertiesDropdownKind::SteamInput));
+            assert_eq!(ui.ctx().data(|d| d.get_temp::<PropertiesDropdownSession>(key)), Some(sheet));
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52ai_properties_dropdown_is_bound_to_exact_owner_app_visit_tab_and_frame() {
+        use GamePropertiesTab::*;
+        let live = PropertiesDropdownScope { owner: 7, app: 42, visit: 1, tab: Updates };
+        let sheet = PropertiesDropdownSession::new(live, PropertiesDropdownKind::AutoUpdate, 100).unwrap();
+        assert!(sheet.current(Some(live), 100) && sheet.current(Some(live), 101));
+        for rival in [
+            PropertiesDropdownScope { owner: 8, ..live },
+            PropertiesDropdownScope { app: 43, ..live },
+            PropertiesDropdownScope { visit: 2, ..live },
+            PropertiesDropdownScope { tab: Controller, ..live },
+        ] {
+            assert!(!sheet.current(Some(rival), 101));
+        }
+        assert!(!sheet.current(None, 101));
+        assert!(!sheet.current(Some(live), 99));
+        assert!(!sheet.current(Some(live), 102));
+        assert!(PropertiesDropdownSession::new(live, PropertiesDropdownKind::SteamInput, 100).is_none());
+        assert!(PropertiesDropdownSession::new(PropertiesDropdownScope { owner: 0, ..live },
+            PropertiesDropdownKind::AutoUpdate, 100).is_none());
+    }
+
+    #[test]
+    fn w52ai_properties_dropdown_rejects_first_frame_old_option_focus_and_pointer_release() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let scope = PropertiesDropdownScope { owner: 7, app: 42, visit: 1, tab: GamePropertiesTab::Controller };
+        let mut sheet = PropertiesDropdownSession::new(scope, PropertiesDropdownKind::SteamInput, 1).unwrap();
+        let mut focus = Focus::default();
+        let sig_a = Id::new("old choices");
+        let sig_b = Id::new("changed choices");
+        // The real painter uses the same title/index IDs for every app/visit.
+        let option = Id::unique(("sp-dropdown-opt", "Fixture", 1_usize));
+        for (frame, sig, pointer, expected_ready, expected_reset) in [
+            (1, sig_a, true, false, true),
+            (2, sig_a, true, false, false),
+            (3, sig_a, false, true, false),
+            (4, sig_b, false, false, true),
+            (5, sig_b, false, true, false),
+        ] {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(option);
+                focus.begin(ui, None, true);
+                let (ready, reset) = sheet.observe(sig, frame, pointer);
+                assert_eq!((ready, reset), (expected_ready, expected_reset));
+                if reset { focus.current = None; focus.take_press(); }
+                if !ready { focus.take_press(); }
+                let outcome = primitives::sp_dropdown_overlay(ui, &mut focus, screen,
+                    "Fixture", &["Default", "Enable", "Disable"], 0, 1.0);
+                // No settings writer is invoked: observe the real painter only.
+                assert_eq!(matches!(outcome, SpDropdownOutcome::Selected(1)), expected_ready);
+                if reset { assert_eq!(focus.current, Some(Id::unique(("sp-dropdown-opt", "Fixture", 0_usize)))); }
+            }).textures_delta.clear();
+        }
     }
 
     #[test]
@@ -7395,19 +7596,19 @@ mod tests {
     #[test]
     fn w52ah_language_quarantine_clears_only_on_a_later_neutral_frame() {
         let scope = Id::new("scope");
-        let first = PropertyLanguageShown::observe(None, scope, 10, true);
+        let first = PropertiesInputShown::observe(None, scope, 10, true);
         assert!(!first.ready && first.wait_pointer_up);
-        let same = PropertyLanguageShown::observe(Some(first), scope, 10, false);
+        let same = PropertiesInputShown::observe(Some(first), scope, 10, false);
         assert!(!same.ready && same.wait_pointer_up);
-        let release = PropertyLanguageShown::observe(Some(same), scope, 11, true);
+        let release = PropertiesInputShown::observe(Some(same), scope, 11, true);
         assert!(release.ready && release.wait_pointer_up);
-        let consumed = PropertyLanguageShown::observe(Some(release), scope, 11, false);
+        let consumed = PropertiesInputShown::observe(Some(release), scope, 11, false);
         assert!(consumed.ready && consumed.wait_pointer_up);
-        let neutral = PropertyLanguageShown::observe(Some(consumed), scope, 12, false);
+        let neutral = PropertiesInputShown::observe(Some(consumed), scope, 12, false);
         assert!(neutral.ready && !neutral.wait_pointer_up);
-        let fresh_down = PropertyLanguageShown::observe(Some(neutral), scope, 13, true);
+        let fresh_down = PropertiesInputShown::observe(Some(neutral), scope, 13, true);
         assert!(fresh_down.ready && !fresh_down.wait_pointer_up);
-        let after_gap = PropertyLanguageShown::observe(Some(fresh_down), scope, 16, true);
+        let after_gap = PropertiesInputShown::observe(Some(fresh_down), scope, 16, true);
         assert!(!after_gap.ready && after_gap.wait_pointer_up);
     }
 
