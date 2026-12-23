@@ -106,7 +106,7 @@ impl Scene {
         settings: Option<&settings_capture::SettingsCapture>,
     ) {
         let FixturePresentation {
-            home_focus, home_captured_slots, detail, detail_has_blur,
+            home_focus, home_captured_slots, library_capture, detail, detail_has_blur,
         } = presentation;
         let scale = canvas.chrome_scale;
         let bottom_height = canvas
@@ -154,7 +154,7 @@ impl Scene {
 
         match self {
             Self::LibraryChrome if home_focus.is_some() => {
-                paint_bound_library(p, screen, canvas, textures, language);
+                paint_bound_library(p, screen, canvas, textures, language, library_capture);
             }
             Self::LibraryChrome if textures.len() > crate::fixture::LOGO_INDEX => {
                 real_body::paint_library(p, page_body, top, scale, textures);
@@ -676,6 +676,7 @@ fn paint_bound_library(
     canvas: CaptureCanvas,
     textures: &[crate::FixtureTexture],
     language: Lang,
+    captured: Option<crate::library_capture::LibraryCapture>,
 ) {
     use crate::fixture::{LIBRARY_COUNT, LIBRARY_FIRST_INDEX};
     const COLUMNS: [f32; 6] = [46.0, 264.0, 482.0, 699.5, 917.5, 1135.5];
@@ -688,29 +689,32 @@ fn paint_bound_library(
         SpPalette::GREYNEUTRAL_1,
         SpPalette::GREYNEUTRAL_2,
     );
-    // Replay the observed Installed selection. Full-library counts, a
-    // committed filter, and date strings are not supplied by this fixture.
-    let tabs = BOUND_LIBRARY_TABS.map(|key| tab_band_paint::SpTabItem {
-        id: egui::Id::NULL,
-        label: tr_for_language(language, key),
-        count: None,
-        unread_dot: false,
-    });
     let unit = snapshot_scale(canvas);
-    let rail = snapshot_rect(screen, canvas, [38.0, 49.5, 1277.5, 38.0]);
-    tab_band_paint::paint_tab_bar(
-        &p.with_clip_rect(rail),
-        rail,
-        &tabs,
-        2,
-        GlyphFamily::Keyboard,
-        unit,
-        None,
-        tab_band_paint::SpTabStyle::Library,
-        false,
-        [SteamGlyph::KeyCap("Q"), SteamGlyph::KeyCap("E")],
-        |_, _, _| Default::default(),
-    );
+    if let Some(state) = captured {
+        crate::library_capture::paint_rail(p, screen, canvas, language, state);
+    } else {
+        // Generic artwork-only bindings retain their legacy rail.
+        let tabs = BOUND_LIBRARY_TABS.map(|key| tab_band_paint::SpTabItem {
+            id: egui::Id::NULL,
+            label: tr_for_language(language, key),
+            count: None,
+            unread_dot: false,
+        });
+        let rail = snapshot_rect(screen, canvas, [38.0, 49.5, 1277.5, 38.0]);
+        tab_band_paint::paint_tab_bar(
+            &p.with_clip_rect(rail),
+            rail,
+            &tabs,
+            2,
+            GlyphFamily::Keyboard,
+            unit,
+            None,
+            tab_band_paint::SpTabStyle::Library,
+            false,
+            [SteamGlyph::KeyCap("Q"), SteamGlyph::KeyCap("E")],
+            |_, _, _| Default::default(),
+        );
+    }
     for index in 0..LIBRARY_COUNT {
         let slot = LIBRARY_FIRST_INDEX + index;
         let rect = if index == 0 {
@@ -747,14 +751,23 @@ fn paint_bound_library(
                 StrokeKind::Outside,
             );
         }
+        if index == 0 {
+            if let Some(state) = captured {
+                crate::library_capture::paint_focused_badges(p, rect, unit, state);
+            }
+        }
         // The strips are present in the matched DOM. Paint their neutral
         // surface without inventing any account history.
+        let date_rect = bound_library_date_rect(rect, index == 0, unit);
         let radius = primitives::corner_radius(2.0 * unit).sw;
         p.rect_filled(
-            bound_library_date_rect(rect, index == 0, unit),
+            date_rect,
             CornerRadius { nw: 0, ne: 0, sw: radius, se: radius },
             SpPalette::SURFACE_TRANSLUCENT_15,
         );
+        if let Some(state) = captured {
+            crate::library_capture::paint_date(p, date_rect, index, unit, language, state);
+        }
     }
 }
 
@@ -797,6 +810,7 @@ mod bound_library_strip_tests {
                 CaptureCanvas::new(true),
                 &textures,
                 Lang::SimplifiedChinese,
+                None,
             );
         });
         out.textures_delta.clear(); // This assertion reads shapes, not a rendered frame.

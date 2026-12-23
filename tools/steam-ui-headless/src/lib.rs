@@ -4,6 +4,7 @@ mod atlas;
 mod capture_footer;
 mod capture_viewport;
 mod fixture;
+mod library_capture;
 #[allow(dead_code)]
 mod scene;
 #[allow(dead_code)]

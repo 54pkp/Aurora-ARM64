@@ -180,6 +180,8 @@ struct Manifest {
     files: Vec<Entry>,
     #[serde(default)]
     golden_scene_bindings: Option<String>,
+    #[serde(default)]
+    library_grid_state: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -247,6 +249,7 @@ impl DetailBinding {
 pub(crate) struct FixturePresentation {
     pub(crate) home_focus: Option<usize>,
     pub(crate) home_captured_slots: Option<[Option<usize>; CAPTURED_HOME_COUNT]>,
+    pub(crate) library_capture: Option<crate::library_capture::LibraryCapture>,
     pub(crate) detail: Option<BoundDetail>,
     pub(crate) detail_has_blur: bool,
 }
@@ -493,11 +496,26 @@ impl FixtureSet {
         };
         art.push(game_art(detail, "hero")?);
         art.push(game_art(detail, "logo")?);
+        if bindings.is_none() && manifest.library_grid_state.is_some() {
+            return Err("Library capture state requires a scene binding".into());
+        }
         let mut presentation = FixturePresentation::default();
         let mut missing_sources = Vec::new();
         if let Some((scenes, focused)) = &bindings {
             presentation.home_focus = Some(*focused);
             presentation.detail = Some(scenes.detail.presentation());
+            if crate::library_capture::matches_grid(&scenes.grid.locale, &scenes.grid.grid_appids) {
+                let state = match manifest.library_grid_state.as_deref() {
+                    Some(path) => crate::library_capture::LibraryCapture::read(
+                        &get(path, "library_grid_state", 16 * 1024)?,
+                    )?,
+                    None => crate::library_capture::LibraryCapture::default(),
+                };
+                missing_sources.extend(state.missing_sources().map(str::to_owned));
+                presentation.library_capture = Some(state);
+            } else if manifest.library_grid_state.is_some() {
+                return Err("Library capture state does not match bound grid".into());
+            }
             art.push(game_art(game(scenes.home.hero_appid)?, "hero")?);
             for &id in &scenes.grid.grid_appids {
                 art.push(game_art(game(id)?, "capsule")?);

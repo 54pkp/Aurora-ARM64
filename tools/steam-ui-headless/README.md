@@ -92,8 +92,17 @@ Fixture startup records missing 4842880 capsule, selected 920x430 header_2x,
 and the bound Detail hero_blur separately. The ordinary same-AppID header can
 still display when 2x is absent; it is not a replacement for the Home Hero
 or a claim that the captured asset exists.
-The bound Installed/Recent Library frame draws the category rail and observed
-date-strip faces, but omits unstaged counts and date text.
+The exact bound Installed/Recent Library grid reserves the captured category
+count positions, selected tab, F6/F7 flanks, Recent section heading, date
+strips and focused badge shell. Actual category totals, play dates and icon
+semantics remain absent if not staged; the 12 visible cards are never treated
+as an installed total. The existing staging inventory installed_total is not a capture count. An optional sanitized, SHA256-verified manifest entry
+`library_grid_state` of kind `library_grid_state` may provide schema_version 1,
+sanitized=true, locale zh-CN, tab installed, sort recent, the exact grid_appids,
+focused_appid 553420, seven optional counts, twelve optional typed recent_dates
+(today/yesterday/calendar), and two optional typed focused_badges. Mismatched
+or unknown state fails closed. No live account history, free-form private
+labels or capture file contents are read by the renderer.
 The loader bounds decode size, rejects off-root paths and unknown textures, and
 uses the SC face of the staged NotoSansCJK-Regular collection (index 2); a
 manifested DroidSansFallbackFull TTF is supported when that TTC is absent. A
