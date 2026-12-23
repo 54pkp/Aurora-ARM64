@@ -80,6 +80,41 @@ const EMOJI_GRID: [[&str; 8]; 4] = [
     ["✓", "✗", "→", "←", "↑", "↓", "•", "…"],
 ];
 
+// Local, account-free subset for the Steam default overlay. Text fallback
+// names describe the same scalar; they are never sent to the field.
+const STEAM_EMOJI_KEYS: [[(char, &str); 8]; 3] = [
+    [('😀', "Grin"), ('🙂', "Smile"), ('😂', "Laugh"), ('😉', "Wink"),
+     ('😎', "Cool"), ('🤔', "Think"), ('🙁', "Sad"), ('😢', "Tear")],
+    [('👍', "Like"), ('👎', "Dislike"), ('👏', "Clap"), ('👋', "Wave"),
+     ('🎉', "Party"), ('🔥', "Fire"), ('⭐', "Star"), ('💡', "Idea")],
+    [('🐱', "Cat"), ('🐶', "Dog"), ('🍎', "Apple"), ('🍕', "Pizza"),
+     ('⚽', "Ball"), ('🎮', "Game"), ('🚀', "Rocket"), ('🌈', "Rainbow")],
+];
+
+const STEAM_SYMBOL_KEYS: [[char; 8]; 3] = [
+    ['7', '8', '9', '0', '.', '+', '-', '='],
+    ['4', '5', '6', '*', '/', '(', ')', '@'],
+    ['1', '2', '3', '#', '$', '%', '&', '?'],
+];
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+enum SteamExtraPage {
+    #[default]
+    Keyboard,
+    Symbols,
+    Emoji,
+}
+
+impl SteamExtraPage {
+    fn tab_id(self) -> Id {
+        Id::unique(("bp-steam-osk-tab", self))
+    }
+
+    fn key_id(self, row: usize, col: usize) -> Id {
+        Id::unique(("bp-steam-osk-extra", self, row, col))
+    }
+}
+
 /// Extended accented character strip (`s_rgExtendedKeys` parity from SteamOS `virtualkeyboard.js`)
 /// for long-pressing accented Latin base keys (`a`, `e`, `i`, `o`, `u`, `c`, `n`, `s`, `y`, `z`).
 const fn extended_keys_for(base: char) -> Option<&'static [char]> {
@@ -147,6 +182,7 @@ pub struct OskState {
     pub caps: bool,
     pub symbols: bool,
     pub emoji_mode: bool,
+    steam_extra_page: SteamExtraPage,
     pub theme_preset: OskThemePreset,
     prefs: OskPreferences,
     prefs_initialized: bool,
@@ -207,6 +243,7 @@ impl Default for OskState {
             caps: false,
             symbols: false,
             emoji_mode: false,
+            steam_extra_page: SteamExtraPage::Keyboard,
             theme_preset: OskThemePreset::default(),
             prefs: OskPreferences::default(),
             prefs_initialized: false,
@@ -380,7 +417,28 @@ impl OskState {
         self.cancel_preedit();
     }
 
+    fn steam_extra_pages(&self, ctx: &egui::Context) -> bool {
+        is_steam_skin(ctx) && active_osk_theme(ctx, self) == OskThemePreset::SteamDeckDefault
+            && !self.pinyin_enabled
+    }
+
+    fn set_steam_extra_page(&mut self, page: SteamExtraPage) {
+        if self.steam_extra_page == page {
+            return;
+        }
+        self.steam_extra_page = page;
+        self.reset_preedit_keys();
+        self.cancel_confirm();
+        self.focus.current = Some(if page == SteamExtraPage::Keyboard {
+            Id::unique("bp-osk-emoji-tab")
+        } else {
+            page.tab_id()
+        });
+        self.focus.by_pointer = false;
+    }
+
     fn reset_edit_state(&mut self) {
+        self.steam_extra_page = SteamExtraPage::Keyboard;
         self.cancel_preedit();
         self.selected_all = false;
     }
@@ -549,6 +607,7 @@ impl OskState {
     }
 
     fn switch_layout(&mut self) {
+        self.set_steam_extra_page(SteamExtraPage::Keyboard);
         self.emoji_mode = false;
         if self.composing() {
             self.cancel_preedit();
@@ -1516,6 +1575,7 @@ enum KeyOp {
     ToggleCaps,
     ToggleLang,
     ToggleEmoji,
+    SteamPage(SteamExtraPage),
     ToggleMasterBar,
     ToggleCtrl,
     ToggleAlt,
@@ -2007,6 +2067,10 @@ pub fn draw_overlay(
         input.rt |= enter;
     }
     state.sync_prefs(ui.ctx());
+    let steam_extra_pages = state.steam_extra_pages(ui.ctx());
+    if !steam_extra_pages {
+        state.set_steam_extra_page(SteamExtraPage::Keyboard);
+    }
     let steam_skin = is_steam_skin(ui.ctx());
     if steam_skin && (!screen.min.x.is_finite() || !screen.min.y.is_finite()
         || !screen.max.x.is_finite() || !screen.max.y.is_finite()
@@ -2070,7 +2134,12 @@ pub fn draw_overlay(
             ui.ctx().request_repaint();
             return Vec::new();
         }
-        if state.emoji_mode {
+        if state.steam_extra_page != SteamExtraPage::Keyboard {
+            state.set_steam_extra_page(SteamExtraPage::Keyboard);
+            ui.ctx().request_repaint();
+            return Vec::new();
+        }
+        if !steam_extra_pages && state.emoji_mode {
             state.emoji_mode = false;
             state.focus.current = None;
             ui.ctx().request_repaint();
@@ -2082,11 +2151,17 @@ pub fn draw_overlay(
     if input.dir.is_some() {
         super::nav_sound::play(super::nav_sound::Cue::FocusMove, state.nav_sounds);
     }
-    if input.lt {
+    if input.lt && state.steam_extra_page == SteamExtraPage::Keyboard {
         super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
+        if steam_extra_pages && (state.pointer_hold.is_some() || state.confirm_hold.is_some()
+            || state.extended_popup.is_some() || state.pad_holds.iter().any(Option::is_some))
+        {
+            // A held key captured its pre-Shift legends. Don't emit them later.
+            state.discard_presses();
+        }
         state.shift = !state.shift;
     }
-    if input.l3 {
+    if input.l3 && state.steam_extra_page == SteamExtraPage::Keyboard {
         super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
         state.caps = !state.caps;
     }
@@ -2383,7 +2458,11 @@ fn draw_panel(
         y += master_h + gap * 1.2;
     }
 
-    let OskState { cyrillic, caps: caps_lock, shift, master_bar, emoji_mode, .. } = *state;
+    let OskState { cyrillic, caps: caps_lock, shift, master_bar, .. } = *state;
+    let steam_extra_pages = state.steam_extra_pages(ui.ctx());
+    let extra_page = state.steam_extra_page;
+    let in_steam_extra = extra_page != SteamExtraPage::Keyboard;
+    let emoji_mode = state.emoji_mode && !steam_extra_pages;
     let pinyin_enabled = state.pinyin_enabled;
     let draft = state.local_draft;
     let cancel_owner = state.cancel_owner;
@@ -2421,7 +2500,45 @@ fn draw_panel(
     };
 
     let first_key_row_y = y;
-    let home_id = if emoji_mode {
+    let home_id = if in_steam_extra {
+        // Keep the same four body rows, dock and bottom editing keys as QWERTY.
+        let tabs = row(y, key_h, &[1.0; 3], &[]);
+        for (i, (page, label)) in [
+            (SteamExtraPage::Symbols, "123"),
+            (SteamExtraPage::Emoji, t!("Emoji")),
+        ].into_iter().enumerate() {
+            let style = if page == extra_page { CapStyle::ActiveModifier } else { CapStyle::Modifier };
+            push_cap(page.tab_id(), tabs[i], label, None, None, style, KeyOp::SteamPage(page), None, None);
+        }
+        push_cap(
+            Id::unique(("bp-osk-k", 0usize, 13usize)), tabs[2], t!("Delete"), None, Some("X"),
+            CapStyle::Modifier, KeyOp::Action(OverlayAction::Backspace), None, None,
+        );
+        y += key_h + gap;
+        for ri in 0..3 {
+            let rects = row(y, key_h, &[1.0; 8], &[]);
+            for (ci, rect) in rects.into_iter().enumerate() {
+                let (ch, fallback) = if extra_page == SteamExtraPage::Emoji {
+                    let (ch, label) = STEAM_EMOJI_KEYS[ri][ci];
+                    (ch, Some(label))
+                } else {
+                    (STEAM_SYMBOL_KEYS[ri][ci], None)
+                };
+                let mut utf8 = [0; 4];
+                let glyph: &str = ch.encode_utf8(&mut utf8);
+                let label = match fallback {
+                    Some(label) if !panel_ui.fonts(|fonts| fonts.has_glyphs(&w::font(16.0 * s), glyph)) => label,
+                    _ => glyph,
+                };
+                push_cap(
+                    extra_page.key_id(ri, ci), rect, label, None, None, CapStyle::Char,
+                    KeyOp::Action(OverlayAction::Char(ch)), None, None,
+                );
+            }
+            y += key_h + gap;
+        }
+        extra_page.tab_id()
+    } else if emoji_mode {
         // Curated 4x8 tofu-safe Emoji / Emoticon grid (>= 44px cells).
         let weights = [1.0_f32; 8];
         for (ri, emoji_row) in EMOJI_GRID.iter().enumerate() {
@@ -2587,7 +2704,7 @@ fn draw_panel(
         if pinyin_enabled { t!("Pinyin") } else if cyrillic { "RU" } else { "EN" },
         next_lang_hint,
         None,
-        if (cyrillic || pinyin_enabled) && !emoji_mode { CapStyle::ActiveModifier } else { CapStyle::Modifier },
+        if (cyrillic || pinyin_enabled) && !emoji_mode && !in_steam_extra { CapStyle::ActiveModifier } else { CapStyle::Modifier },
         KeyOp::ToggleLang,
         None,
         None,
@@ -2595,11 +2712,13 @@ fn draw_panel(
     push_cap(
         Id::unique("bp-osk-emoji-tab"),
         x4[2],
-        t!("Emoji"),
+        if in_steam_extra { "ABC" } else { t!("Emoji") },
         None,
         None,
-        if emoji_mode { CapStyle::ActiveModifier } else { CapStyle::Modifier },
-        KeyOp::ToggleEmoji,
+        if emoji_mode || in_steam_extra { CapStyle::ActiveModifier } else { CapStyle::Modifier },
+        if in_steam_extra { KeyOp::SteamPage(SteamExtraPage::Keyboard) }
+        else if steam_extra_pages { KeyOp::SteamPage(SteamExtraPage::Emoji) }
+        else { KeyOp::ToggleEmoji },
         None,
         None,
     );
@@ -2650,11 +2769,11 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 6usize)),
         x4[7],
-        if composing && !cancel_owner { t!("Cancel Pinyin") } else if draft { t!("Cancel") } else { t!("Hide") },
+        if in_steam_extra { t!("Back") } else if composing && !cancel_owner { t!("Cancel Pinyin") } else if draft { t!("Cancel") } else { t!("Hide") },
         None,
         Some(super::glyph_for(super::input::Press::B, true, super::input::swapped_ab()).0),
         CapStyle::Modifier,
-        KeyOp::Action(OverlayAction::Hide),
+        if in_steam_extra { KeyOp::SteamPage(SteamExtraPage::Keyboard) } else { KeyOp::Action(OverlayAction::Hide) },
         None,
         None,
     );
@@ -3072,6 +3191,22 @@ fn draw_panel(
         ui.ctx().request_repaint();
         return actions;
     }
+    // A panel change invalidates the old caps. Never commit an old release or
+    // same-frame shortcut (including RT) under the new layout.
+    if let Some(page) = operations.iter().find_map(|&(_, op)| match op {
+        KeyOp::SteamPage(page) => Some(page),
+        _ => None,
+    }) {
+        state.set_steam_extra_page(page);
+        ui.ctx().request_repaint();
+        return actions;
+    }
+    if steam_extra_pages && operations.iter().any(|(_, op)| matches!(op, KeyOp::ToggleShift)) {
+        state.discard_presses();
+        state.shift = !state.shift;
+        ui.ctx().request_repaint();
+        return actions;
+    }
     let protect_edit = draft || pinyin_enabled;
     if protect_edit && !composing {
         prioritize_draft_edit(&mut shortcut, &mut operations);
@@ -3123,6 +3258,8 @@ fn draw_panel(
                 state.cancel_preedit();
                 state.focus.current = None;
             }
+            // Steam page actions are retired before processing edit operations.
+            KeyOp::SteamPage(_) => {}
             KeyOp::ToggleMasterBar => {
                 state.master_bar = !state.master_bar;
                 state.reveal_pending = true;
@@ -5760,6 +5897,104 @@ mod tests {
         }).textures_delta.clear();
         assert!(cancel_actions.is_empty());
         assert!(state.extended_popup().is_none());
+    }
+
+    #[test]
+    fn steam_default_shifted_symbol_is_one_shot() {
+        let ctx = m5_steam_context();
+        let mut state = OskState { instant_menus: true, ..Default::default() };
+        let mut text = String::new();
+        let confirm = || OskInput { confirm: true, ..Default::default() };
+        let render = |state: &mut OskState, now, input| m5_run_real_overlay(&ctx, state, now, input, true);
+
+        assert!(render(&mut state, 1.0, OskInput::default()).is_empty());
+        held_keys(&mut state);
+        assert!(render(&mut state, 1.1, OskInput { lt: true, ..Default::default() }).is_empty());
+        assert_no_pending_input(&state);
+        assert!(state.shift);
+        let number_one = Id::unique(("bp-osk-k", 0usize, 1usize));
+        state.focus.current = Some(number_one);
+        let shifted = render(&mut state, 1.2, confirm());
+        assert_eq!(shifted, [OverlayAction::Char('!')]);
+        assert!(apply_overlay_action(&mut state, &mut text, shifted[0], None, false).changed);
+        assert!(!state.shift);
+        let normal = render(&mut state, 1.3, confirm());
+        assert_eq!(normal, [OverlayAction::Char('1')]);
+        assert!(apply_overlay_action(&mut state, &mut text, normal[0], None, false).changed);
+        assert_eq!(text, "!1");
+    }
+
+    #[test]
+    fn steam_default_emoji_symbols_emit_real_chars_and_back_keeps_draft() {
+        use SteamExtraPage::{Emoji, Keyboard, Symbols};
+
+        let ctx = m5_steam_context();
+        let mut state = OskState { instant_menus: true, ..Default::default() };
+        let mut text = String::from("a尾");
+        let owner = Id::unique("steam-extra-page-draft");
+        state.sync_target(owner, &text);
+        state.caret = 1;
+        let confirm = || OskInput { confirm: true, ..Default::default() };
+        let render = |state: &mut OskState, now, input| m5_run_real_overlay(&ctx, state, now, input, true);
+
+        assert!(render(&mut state, 1.0, OskInput::default()).is_empty());
+        state.focus.current = Some(Id::unique("bp-osk-emoji-tab"));
+        held_keys(&mut state);
+        // The page switch wins over an old character release and over Submit.
+        assert!(render(&mut state, 1.1, OskInput { confirm: true, rt: true, ..Default::default() }).is_empty());
+        assert_eq!(state.steam_extra_page, Emoji);
+        assert_no_pending_input(&state);
+        assert_eq!(state.active_target, Some(owner));
+        assert_eq!(state.caret, 1);
+
+        assert!(render(&mut state, 1.2, OskInput::default()).is_empty());
+        let smile = Emoji.key_id(0, 0);
+        let rect = state.last_caps.iter().find(|(id, _)| *id == smile).expect("real Emoji hit target").1;
+        assert!(rect.height() >= paint::MIN_HIT_TARGET_PX && rect.width() >= paint::MIN_HIT_TARGET_PX);
+        state.focus.current = Some(smile);
+        let actions = render(&mut state, 1.3, confirm());
+        assert_eq!(actions, [OverlayAction::Char('😀')]);
+        assert!(apply_overlay_action(&mut state, &mut text, actions[0], Some(4), false).changed);
+
+        state.focus.current = Some(Symbols.tab_id());
+        assert!(render(&mut state, 1.4, confirm()).is_empty());
+        assert_eq!(state.steam_extra_page, Symbols);
+        assert!(render(&mut state, 1.5, OskInput::default()).is_empty());
+        assert!(!state.focus.exists(smile));
+        state.focus.current = Some(Symbols.key_id(0, 0));
+        let actions = render(&mut state, 1.6, confirm());
+        assert_eq!(actions, [OverlayAction::Char('7')]);
+        assert!(apply_overlay_action(&mut state, &mut text, actions[0], Some(4), false).changed);
+        assert_eq!(text, "a😀7尾");
+
+        let back = || OskInput { back: true, ..Default::default() };
+        assert!(render(&mut state, 1.7, back()).is_empty());
+        assert_eq!(state.steam_extra_page, Keyboard);
+        assert_eq!(state.active_target, Some(owner));
+        assert_eq!(state.caret, 3);
+        assert_eq!(render(&mut state, 1.8, back()), [OverlayAction::Hide]);
+    }
+
+    #[test]
+    fn steam_extra_pages_do_not_replace_aurora_or_pinyin_and_retire_on_new_owner() {
+        use SteamExtraPage::{Emoji, Keyboard};
+        let ctx = m5_steam_context();
+        let mut state = OskState { instant_menus: true, ..Default::default() };
+        assert!(state.steam_extra_pages(&ctx));
+        assert!(!state.steam_extra_pages(&egui::Context::default()));
+
+        state.set_steam_extra_page(Emoji);
+        state.sync_target(Id::unique("new-owner"), "");
+        assert_eq!(state.steam_extra_page, Keyboard);
+        state.allow_pinyin(true);
+        let mut out = Vec::new();
+        compose(&mut state, OverlayAction::Char('n'), &mut out);
+        assert!(out.is_empty() && state.composing());
+        assert!(!state.steam_extra_pages(&ctx));
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.0, OskInput::default(), true).is_empty());
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.1, OskInput::default(), true).is_empty());
+        assert!(state.focus.exists(Id::unique(("bp-osk-pinyin", 0usize))));
+        assert!(!state.focus.exists(Emoji.tab_id()));
     }
 
     #[test]
