@@ -2,7 +2,7 @@
 //! background UI. The Wayland/EGL worker owns neither Steam state nor inputs
 //! outside the short-lived layer. An SDL background event alone never grants
 //! us ownership of the buttons that still belong to the game.
-use super::{BigPicture, Device, Frame, Page, PictureSurface, Playback, Press, SteamApp, Tab, input, menu, quick_access};
+use super::{BigPicture, Device, Frame, Page, PictureSurface, Playback, Press, SteamApp, Tab, input, menu, qa_state, quick_access};
 use crate::odin_layer::{self, TextRequestKey, Host, KeyboardTarget, Message};
 use egui::{Context, Pos2, Rect, Vec2, ViewportId};
 use extensions::Action;
@@ -454,6 +454,7 @@ struct Drawer {
     levels_primed_on_open: bool,
     pending_since: Option<Instant>,
     sheet: Box<BigPicture>,
+    qa_qam: qa_state::LayerQam,
     keyboard_focus: Option<bool>,
     switched_window_revision: Option<u64>,
     // Fence text drafts to the same account *and* game launch, even on a
@@ -712,6 +713,7 @@ impl Drawer {
     #[must_use]
     fn close(&mut self, submission: Option<game_keyboard::Submission>) -> Option<game_keyboard::SteamworksTextReply> {
         if self.trace { eprintln!("aurora-layer-step: close"); }
+        self.qa_qam.clear();
         self.osk_after_close = None;
         self.drawer_opened_at = None;
         self.dirty = false;
@@ -905,6 +907,7 @@ impl Drawer {
             pending_since: None,
             editor: keyboard.as_ref().map(|_| game_keyboard::Editor::new()),
             sheet: Box::new(BigPicture::game_drawer()),
+            qa_qam: Default::default(),
             keyboard_focus: None,
             keyboard_owner: keyboard.map(|_| Self::keyboard_epoch(app)),
             pending_commit_draft: None,
@@ -963,6 +966,7 @@ impl Drawer {
                     self.dirty = true;
                 }
                 Ok(Message::Redraw) => {
+                    self.qa_qam.redraw(); // The worker did not present that candidate.
                     self.slot = true;
                     self.dirty = true;
                 }
@@ -973,6 +977,8 @@ impl Drawer {
                         self.mapped = true;
                         eprintln!("aurora-layer: drawer mapped");
                     }
+                    // Configure supplies an initial Ready with no pending QAM frame.
+                    self.qa_qam.ready(qa_state::LayerEpoch::of(&app.state));
                 }
                 Ok(Message::NotInserted) => self.resolve_commit(false),
                 Ok(Message::CommitSent) => self.resolve_commit(true),
@@ -1001,6 +1007,9 @@ impl Drawer {
                     // the game and uses text-input-v3 activation instead.
                     if !self.closing && self.editor.is_none() {
                         self.keyboard_focus = focus;
+                        if focus == Some(false) {
+                            self.qa_qam.clear();
+                        }
                         if let Some(qa) = &mut self.sheet.quick_access {
                             qa.system_focus(focus != Some(false));
                         }
@@ -1044,8 +1053,11 @@ impl Drawer {
                 send_steamworks_text_reply(&app.client, reply);
             }
         }
+        let qa_epoch = qa_state::LayerEpoch::of(&app.state);
+        self.qa_qam.retain_epoch(qa_epoch);
         let was_mapped = self.mapped;
         if !self.receive(main, app) {
+            self.qa_qam.clear();
             return false;
         }
         if self.closing {
@@ -1145,12 +1157,14 @@ impl Drawer {
             self.keys.push(key);
         }
         let mut transitioned = false;
+        let mut qa_candidate = None;
         let (merged_rm, merged_hc, merged_scale_pct) = {
             let acc = root.settings.ensure_accessibility_loaded();
             super::merged_decky_live_accessibility(&app.prefs, acc)
         };
         let mut out = ctx.run_ui(raw, |ui| {
             transitioned = false;
+            qa_candidate = None;
             sync_drawer_skin_and_decky_prefs(
                 bp,
                 skin_before,
@@ -1272,7 +1286,14 @@ impl Drawer {
                 }
             }
             if bp.quick_access.is_some() {
+                let qa_labels = (bp.playback != Playback::Idle && qa_qam_frontmost(bp, self.keyboard_focus))
+                    .then(|| qa_state::LayerLabels::begin(ui.ctx(), bp)).flatten();
                 quick_access::show(bp, ui, &mut frame, screen);
+                // Navigation may have closed the QAM or opened a Pages surface.
+                if qa_labels.is_some() && qa_qam_frontmost(bp, self.keyboard_focus) {
+                    qa_candidate = qa_state::layer_frame(bp, &app.state);
+                }
+                drop(qa_labels);
             }
             if bp.menu.is_some() || bp.quick_access.is_some() {
                 let (pinned, opacity) = app.overlay.active_panel_pin_opacity();
@@ -1352,6 +1373,10 @@ impl Drawer {
         });
         propagate_drawer_skin_back(&mut root.skin, bp.skin.active_skin(), skin_before);
         std::mem::swap(&mut bp.system, &mut root.system);
+        if bp.playback == Playback::Idle || self.editor.is_some() || !qa_qam_frontmost(bp, self.keyboard_focus) {
+            self.qa_qam.clear();
+            qa_candidate = None;
+        }
         let label = if let Some(editor) = &self.editor {
             editor.label()
         } else if !bp.active {
@@ -1461,6 +1486,8 @@ impl Drawer {
             eprintln!("aurora-layer-idle: {} {cause:?}", if scene.is_some() {"submit"} else {"unchanged"});
         }
         let Some(primitives) = scene else {
+            // A native plugin can report different focus without new pixels.
+            self.qa_qam.unchanged(self.mapped, qa_candidate);
             return true;
         };
         self.slot = false;
@@ -1481,11 +1508,19 @@ impl Drawer {
             if let Some(reply) = self.close(None) {
                 send_steamworks_text_reply(&app.client, reply);
             }
-        } else if self.trace {
-            eprintln!("aurora-layer-step: sent_frame");
+        } else {
+            self.qa_qam.submitted(qa_candidate);
+            if self.trace {
+                eprintln!("aurora-layer-step: sent_frame");
+            }
         }
         true
     }
+}
+
+fn qa_qam_frontmost(bp: &BigPicture, keyboard_focus: Option<bool>) -> bool {
+    bp.active && bp.surface == PictureSurface::Drawer && bp.menu.is_none()
+        && bp.quick_access.is_some() && keyboard_focus != Some(false)
 }
 
 const INPUT_LIMIT: Duration = Duration::from_secs(1);
@@ -3171,6 +3206,20 @@ mod tests {
         assert!(!idle.contains(i18n::t!("Recording active")));
     }
 
+    #[test]
+    fn qa_qam_source_requires_foreground_drawer() {
+        let mut bp = BigPicture::game_drawer();
+        assert!(!qa_qam_frontmost(&bp, None));
+        bp.quick_access = Some(quick_access::QuickAccess::new(0.0, quick_access::Section::System));
+        assert!(qa_qam_frontmost(&bp, Some(true)));
+        assert!(!qa_qam_frontmost(&bp, Some(false)));
+        bp.surface = PictureSurface::Pages;
+        assert!(!qa_qam_frontmost(&bp, Some(true)));
+        bp.surface = PictureSurface::Drawer;
+        bp.active = false;
+        assert!(!qa_qam_frontmost(&bp, Some(true)));
+    }
+
     fn test_drawer(editor: Option<game_keyboard::Editor>) -> Drawer {
         Drawer {
             runtime: None,
@@ -3196,6 +3245,7 @@ mod tests {
             levels_primed_on_open: false,
             pending_since: None,
             sheet: Box::new(BigPicture::game_drawer()),
+            qa_qam: Default::default(),
             keyboard_focus: None,
             keyboard_owner: None,
             pending_commit_draft: None,

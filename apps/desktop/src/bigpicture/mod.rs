@@ -6785,6 +6785,37 @@ mod qa_state {
                 assert!(write_changed(&p,"two".into(),&mut last).unwrap());
                 assert_eq!(fs::read_to_string(&p).unwrap(),"two");assert!(!temp.exists());
             }
+            #[test]
+            fn concurrent_reader_observes_only_complete_json() {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                let d = Sandbox::new();
+                let p = d.0.join("qa.json");
+                let first = serde_json::json!({"screen": "InGameQam", "focused_label": "A".repeat(4096)}).to_string();
+                let second = serde_json::json!({"screen": "InGameQam", "focused_label": "B".repeat(4096)}).to_string();
+                let mut last = None;
+                write_changed(&p, first.clone(), &mut last).unwrap();
+                let done = AtomicBool::new(false);
+                let ready = std::sync::Barrier::new(2);
+                std::thread::scope(|scope| {
+                    let reader = scope.spawn(|| {
+                        ready.wait();
+                        loop {
+                            let got = fs::read_to_string(&p).unwrap();
+                            assert!(got == first || got == second);
+                            if done.load(Ordering::Acquire) { break; }
+                        }
+                    });
+                    ready.wait();
+                    let result = (0..24).try_for_each(|i| {
+                        let json = if i % 2 == 0 { &second } else { &first };
+                        write_changed(&p, json.clone(), &mut last).map(|_| ())
+                    });
+                    done.store(true, Ordering::Release);
+                    result.unwrap();
+                    reader.join().unwrap();
+                });
+            }
+
             #[cfg(windows)]
             #[test] fn rejects_junction_parent_and_preserves_locked_target() {
                 use std::os::windows::fs::OpenOptionsExt;
@@ -6851,7 +6882,74 @@ mod qa_state {
     // A bounded coalescing mailbox: signals may merge, the most recently
     // submitted snapshot (including game-only updates) must never be dropped.
     static WRITER: OnceLock<Option<SyncSender<()>>> = OnceLock::new();
-    static LATEST: std::sync::Mutex<Option<Snapshot>> = std::sync::Mutex::new(None);
+    static LATEST: std::sync::Mutex<Latest> =
+        std::sync::Mutex::new(Latest { root: None, layer: None });
+
+    // Kept internally only; account identity must never enter the JSON.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) struct LayerEpoch(model::SteamId, bool, u64);
+
+    impl LayerEpoch {
+        pub(super) fn of(state: &client::State) -> Self {
+            Self(state.steam_id, state.phase == client::state::Phase::LoggedIn, state.playing_revision)
+        }
+    }
+
+    pub(super) struct LayerFrame {
+        epoch: LayerEpoch,
+        snapshot: Snapshot,
+    }
+
+    struct LayerSnapshot {
+        token: u64,
+        frame: LayerFrame,
+    }
+
+    #[derive(Default)]
+    struct Latest {
+        root: Option<Snapshot>,
+        layer: Option<LayerSnapshot>,
+    }
+
+    impl Latest {
+        fn visible(&self) -> Option<&Snapshot> {
+            self.layer.as_ref().map(|s| &s.frame.snapshot).or(self.root.as_ref())
+        }
+
+        fn update_root(&mut self, snapshot: Snapshot, epoch: Option<LayerEpoch>) {
+            self.retire_stale_layer(epoch);
+            self.root = Some(snapshot);
+        }
+
+        fn game_changed(&mut self, epoch: LayerEpoch, running_game: Option<Game>) {
+            self.retire_stale_layer(Some(epoch));
+            update_running(&mut self.root, running_game);
+        }
+
+        fn retire_stale_layer(&mut self, epoch: Option<LayerEpoch>) {
+            if let Some(token) = self.layer.as_ref()
+                .filter(|s| Some(s.frame.epoch) != epoch).map(|s| s.token)
+            {
+                self.remove_layer(token);
+            }
+        }
+
+        fn remove_layer(&mut self, token: u64) -> bool {
+            if !self.layer.as_ref().is_some_and(|s| s.token == token) { return false; }
+            self.layer = None;
+            true
+        }
+
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        fn show_layer(&mut self, token: u64, frame: LayerFrame) {
+            // If the launcher has never painted, retain only the known game
+            // as a fallback when the drawer leaves. Never copy its QAM focus.
+            if self.root.is_none() {
+                update_running(&mut self.root, frame.snapshot.running_game.clone());
+            }
+            self.layer = Some(LayerSnapshot { token, frame });
+        }
+    }
     fn requested() -> Option<&'static PathBuf> {
         REQUEST.get_or_init(|| std::env::var_os("AURORA_QA_STATE_FILE").filter(|p| !p.is_empty()).map(PathBuf::from)).as_ref()
     }
@@ -6870,7 +6968,7 @@ mod qa_state {
                 ctx.request_repaint();
                 let mut last_json=None;
                 while rx.recv().is_ok() {
-                    let latest = LATEST.lock().ok().and_then(|s| s.clone());
+                    let latest = LATEST.lock().ok().and_then(|s| s.visible().cloned());
                     if let Some(current) = latest
                         && let Ok(json) = serde_json::to_string(&current) {
                         let _ = qa_io::write_changed(path, json, &mut last_json);
@@ -6883,9 +6981,9 @@ mod qa_state {
     pub(super) fn ui_enabled(ctx: &egui::Context) -> bool {
         writer(ctx).is_some() && TARGET.get().is_some_and(Option::is_some)
     }
-    fn submit(snapshot: Snapshot, ctx: &egui::Context) {
+    fn submit(snapshot: Snapshot, epoch: Option<LayerEpoch>, ctx: &egui::Context) {
         if let Some(writer) = writer(ctx) && let Ok(mut latest) = LATEST.lock() {
-            *latest = Some(snapshot);
+            latest.update_root(snapshot, epoch);
             let _ = writer.try_send(());
         }
     }
@@ -6904,7 +7002,7 @@ mod qa_state {
         // Disabled => no queue, snapshot, title lookup, allocation, disk access or repaint.
         let Some(writer) = writer(ctx) else { return; };
         if let Ok(mut latest) = LATEST.lock() {
-            update_running(&mut latest, game(state));
+            latest.game_changed(LayerEpoch::of(state), game(state));
             // Full means a signal is already queued; it will read the newest data.
             let _ = writer.try_send(());
         }
@@ -6918,7 +7016,7 @@ mod qa_state {
     }
     pub(super) fn login(ctx:&egui::Context) {
         if ui_enabled(ctx) {submit(Snapshot{screen:"Login",tab:None,focused_id:None,focused_label:None,
-            modal:None,decky_plugin:None,running_game:None},ctx);}
+            modal:None,decky_plugin:None,running_game:None},None,ctx);}
     }
     fn modal(bp:&BigPicture,page:&Page)->Option<&'static str> {
         if bp.pin_modal_open() {Some("pin_modal")}
@@ -6981,6 +7079,162 @@ mod qa_state {
         let guard=QA_DECKY_FOCUS.try_lock().ok()?;let d=guard.as_ref().filter(|v|v.plugin==plugin)?;
         Some((d.text.clone(),d.tab.clone()))
     }
+    struct QamFields {
+        tab: String,
+        id: Option<egui::Id>,
+        label: Option<String>,
+        plugin: Option<String>,
+    }
+
+    fn label_at(rect: egui::Rect, state: &client::State) -> Option<String> {
+        paint::qa_lookup_label(rect).or_else(|| {
+            let id = paint::qa_lookup_catalog(rect)?;
+            qa_text::label(state.app_name(id)?, 120)
+        })
+    }
+
+    fn qam_fields(q: &super::quick_access::QuickAccess, state: &client::State) -> QamFields {
+        let (section, id, rect, plugin) = q.qa_snapshot();
+        #[cfg(target_os = "linux")]
+        let (text, tab) = plugin.as_deref().and_then(qa_decky_labels).unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let (text, tab): (Option<String>, Option<String>) = (None, None);
+        QamFields {
+            tab: tab.unwrap_or_else(|| format!("{section:?}")),
+            id,
+            label: text.or_else(|| rect.and_then(|r| label_at(r, state))),
+            plugin,
+        }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn layer_metadata_allowed(bp: &BigPicture) -> bool {
+        let fallback = Page::Tab(bp.tab);
+        let page = bp.stack.last().unwrap_or(&fallback);
+        !bp.chat_input_blocked && !bp.is_lock_screen_active()
+            && modal(bp, page) == Some("quick_access")
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn layer_frame(bp: &BigPicture, state: &client::State) -> Option<LayerFrame> {
+        let q = bp.quick_access.as_ref()?;
+        let fields = layer_metadata_allowed(bp).then(|| qam_fields(q, state));
+        let (tab, focused_id, focused_label, decky_plugin) = fields
+            .map(|f| (Some(f.tab), f.id.map(|id| format!("0x{:016x}", id.value())), f.label, f.plugin))
+            .unwrap_or_default();
+        Some(LayerFrame { epoch: LayerEpoch::of(state), snapshot: Snapshot {
+            screen: "InGameQam", tab, focused_id, focused_label, modal: Some("quick_access"),
+            decky_plugin, running_game: game(state),
+        }})
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) struct LayerLabels(bool);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    impl LayerLabels {
+        pub(super) fn begin(ctx: &egui::Context, bp: &BigPicture) -> Option<Self> {
+            writer(ctx)?;
+            match TARGET.get() {
+                Some(Some(_)) => {
+                    let capture = layer_metadata_allowed(bp);
+                    if capture { paint::qa_begin_frame(true); }
+                    Some(Self(capture))
+                }
+                None => {
+                    // The single writer can have been initialized by ROOT.
+                    // Its validation repaint must not be the only layer wake.
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    None
+                }
+                Some(None) => None,
+            }
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    impl Drop for LayerLabels {
+        fn drop(&mut self) {
+            if self.0 { paint::qa_begin_frame(false); }
+        }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    #[derive(Default)]
+    pub(super) struct LayerQam {
+        lease: Option<(u64, LayerEpoch)>,
+        pending: Option<LayerFrame>,
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    impl LayerQam {
+        pub(super) fn submitted(&mut self, frame: Option<LayerFrame>) {
+            self.pending = frame;
+        }
+
+        pub(super) fn redraw(&mut self) {
+            self.pending = None;
+        }
+
+        fn take_ready(&mut self, epoch: LayerEpoch) -> Option<LayerFrame> {
+            self.pending.take().filter(|f| f.epoch == epoch)
+        }
+
+        pub(super) fn ready(&mut self, epoch: LayerEpoch) {
+            if let Some(frame) = self.take_ready(epoch) {
+                self.publish(frame);
+            }
+        }
+
+        fn unchanged_frame(mapped: bool, frame: Option<LayerFrame>) -> Option<LayerFrame> {
+            frame.filter(|_| mapped)
+        }
+
+        pub(super) fn unchanged(&mut self, mapped: bool, frame: Option<LayerFrame>) {
+            if let Some(frame) = Self::unchanged_frame(mapped, frame) {
+                self.publish(frame);
+            }
+        }
+
+        fn publish(&mut self, frame: LayerFrame) {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            self.retain_epoch(frame.epoch);
+            let token = self.lease
+                .get_or_insert_with(|| (NEXT.fetch_add(1, Ordering::Relaxed), frame.epoch)).0;
+            if let Some(writer) = WRITER.get().and_then(Option::as_ref)
+                && let Ok(mut latest) = LATEST.lock()
+            {
+                latest.show_layer(token, frame);
+                let _ = writer.try_send(());
+            }
+        }
+
+        pub(super) fn retain_epoch(&mut self, epoch: LayerEpoch) {
+            if self.lease.is_some_and(|(_, old)| old != epoch) {
+                self.clear();
+            } else if self.pending.as_ref().is_some_and(|f| f.epoch != epoch) {
+                self.redraw();
+            }
+        }
+
+        pub(super) fn clear(&mut self) {
+            self.pending = None;
+            if let Some((token, _)) = self.lease.take()
+                && let Some(writer) = WRITER.get().and_then(Option::as_ref)
+                && let Ok(mut latest) = LATEST.lock()
+                && latest.remove_layer(token)
+            {
+                let _ = writer.try_send(());
+            }
+        }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    impl Drop for LayerQam {
+        fn drop(&mut self) {
+            self.clear();
+        }
+    }
+
     pub(super) fn record_failure(app: &SteamApp, ui: &egui::Ui, response: &egui::Response, retry: bool) {
         let bp = &app.bigpicture;
         if !ui_enabled(ui.ctx()) || !may_capture(bp) || !response.rect.intersect(ui.clip_rect()).is_positive() { return; }
@@ -6998,7 +7252,7 @@ mod qa_state {
             screen: screen(page), tab: Some(format!("{:?}", bp.tab)),
             focused_id: Some(format!("0x{:016x}", response.id.value())), focused_label: Some(focused_label),
             modal: Some("launch_failure"), decky_plugin: None, running_game: game(&app.state),
-        }, ui.ctx());
+        }, Some(LayerEpoch::of(&app.state)), ui.ctx());
     }
 
     pub(super) fn publish_frame(bp:&BigPicture,app:&SteamApp,ctx:&egui::Context){
@@ -7023,24 +7277,23 @@ mod qa_state {
             if let Some(f)=focus { id=f.current;rect=f.focused().map(|v|v.0); }
             if modal==Some("quick_access") {
                 if let Some(q)=bp.quick_access.as_ref() {
-                    let(section,focus,area,plugin)=q.qa_snapshot();
-                    tab=Some(format!("{section:?}"));id=focus;rect=area;decky_plugin=plugin;
-                    #[cfg(target_os="linux")]
-                    if let Some((text,active_tab))=decky_plugin.as_deref().and_then(qa_decky_labels){
-                        label=text;if active_tab.is_some(){tab=active_tab;}
-                    }
+                    let fields = qam_fields(q, &app.state);
+                    tab = Some(fields.tab);
+                    id = fields.id;
+                    label = fields.label;
+                    decky_plugin = fields.plugin;
                 }
             }
             if modal == Some("left_menu") {
                 label = id.zip(rect).and_then(|(i, r)| paint::qa_menu_label(i, r));
-            } else if label.is_none(){label=rect.and_then(|r|paint::qa_lookup_label(r).or_else(||{
-                let id=paint::qa_lookup_catalog(r)?;qa_text::label(app.state.app_name(id)?,120)
-            }));}
+            } else if label.is_none() {
+                label = rect.and_then(|r| label_at(r, &app.state));
+            }
         }
         // No account names/IDs, notifications, page parameters, text buffers or URLs enter the snapshot.
         let running_game = game(&app.state);
         submit(Snapshot{screen:screen(page),tab,focused_id:id.map(|v|format!("0x{:016x}",v.value())),
-            focused_label:label,modal,decky_plugin,running_game},ctx);
+            focused_label:label,modal,decky_plugin,running_game},Some(LayerEpoch::of(&app.state)),ctx);
     }
     #[cfg(test)]
     mod w28_state_tests {
@@ -7060,6 +7313,136 @@ mod qa_state {
             assert_eq!(before_first_paint.unwrap().screen, "Unknown");
         }
     }
+    #[cfg(test)]
+    mod w46_layer_tests {
+        use super::*;
+        use super::super::quick_access::{QuickAccess, Section};
+
+        const PLAYING: LayerEpoch = LayerEpoch(1, true, 4);
+        const REPLACEMENT: LayerEpoch = LayerEpoch(1, true, 5);
+
+        fn candidate(label: &str, plugin: Option<&str>) -> LayerFrame {
+            LayerFrame { epoch: PLAYING, snapshot: Snapshot {
+                screen: "InGameQam",
+                tab: Some(if plugin.is_some() { "Decky" } else { "System" }.to_owned()),
+                focused_id: Some("0xaa".to_owned()),
+                focused_label: Some(label.to_owned()),
+                modal: Some("quick_access"),
+                decky_plugin: plugin.map(str::to_owned),
+                running_game: Some(Game { app_id: 27, name: "Catalog game".to_owned() }),
+            }}
+        }
+
+        #[test]
+        fn configure_ready_and_redraw_cannot_publish_unpresented_qam() {
+            let mut drawer = LayerQam::default();
+            let mut latest = Latest::default();
+            drawer.ready(PLAYING); // Initial slot without a submitted frame.
+            assert!(drawer.lease.is_none() && latest.visible().is_none());
+            drawer.submitted(Some(candidate("System", None)));
+            assert!(latest.visible().is_none());
+            drawer.redraw(); // Rejected layout, not a presentation receipt.
+            assert!(drawer.take_ready(PLAYING).is_none());
+            drawer.submitted(Some(candidate("System", None)));
+            let first = drawer.take_ready(PLAYING).unwrap();
+            latest.show_layer(1, first);
+            assert_eq!(latest.visible().unwrap().screen, "InGameQam");
+            assert!(drawer.take_ready(PLAYING).is_none());
+            drawer.submitted(Some(candidate("Power", Some("Plugin"))));
+            drawer.retain_epoch(REPLACEMENT);
+            assert!(drawer.take_ready(REPLACEMENT).is_none());
+        }
+
+        #[test]
+        fn same_frame_root_and_game_only_writes_do_not_clobber_live_qam() {
+            let mut latest = Latest::default();
+            latest.show_layer(2, candidate("System", None));
+            let mut root = candidate("Launcher", None).snapshot;
+            root.screen = "Tab";
+            root.modal = None;
+            root.focused_id = None;
+            latest.update_root(root, Some(PLAYING));
+            latest.game_changed(PLAYING, Some(Game { app_id: 27, name: "Catalog game".to_owned() }));
+            assert_eq!(latest.visible().unwrap().focused_label.as_deref(), Some("System"));
+
+            let update = LayerQam::unchanged_frame(true, Some(candidate("Brightness", Some("Plugin")))).unwrap();
+            latest.show_layer(2, update);
+            let current = serde_json::to_value(latest.visible().unwrap()).unwrap();
+            assert_eq!(current["tab"], "Decky");
+            assert_eq!(current["decky_plugin"], "Plugin");
+            assert_eq!(current["focused_id"], "0xaa");
+            assert_eq!(current["focused_label"], "Brightness");
+            assert_eq!(current["running_game"]["app_id"].as_u64(), Some(27));
+            assert!(LayerQam::unchanged_frame(false, Some(candidate("Hidden", None))).is_none());
+
+            let mut drawer = LayerQam::default();
+            drawer.unchanged(false, Some(candidate("Hidden", None)));
+            assert!(drawer.lease.is_none());
+        }
+
+        #[test]
+        fn close_and_game_switch_cannot_revive_old_plugin() {
+            let mut latest = Latest::default();
+            latest.show_layer(4, candidate("Control", Some("Plugin")));
+            assert!(!latest.remove_layer(3)); // stale owner cannot clear the live one
+            assert!(latest.remove_layer(4));
+            let fallback = latest.visible().unwrap();
+            assert_eq!(fallback.screen, "Unknown");
+            assert!(fallback.focused_id.is_none() && fallback.decky_plugin.is_none());
+
+            latest.show_layer(5, candidate("Control", Some("Plugin")));
+            latest.game_changed(REPLACEMENT, Some(Game { app_id: 28, name: "Next game".to_owned() }));
+            let fallback = latest.visible().unwrap();
+            assert!(fallback.focused_id.is_none() && fallback.decky_plugin.is_none());
+            assert_eq!(fallback.running_game.as_ref().unwrap().app_id, 28);
+            latest.game_changed(LayerEpoch(1, true, 6), None);
+            assert!(latest.visible().unwrap().running_game.is_none());
+        }
+
+        #[test]
+        fn real_qam_projection_redacts_protected_editing() {
+            let state = client::State { playing: Some(27), ..Default::default() };
+            let mut bp = BigPicture::game_drawer();
+            assert!(layer_frame(&bp, &state).is_none());
+            bp.quick_access = Some(QuickAccess::new(0.0, Section::System));
+            let first = layer_frame(&bp, &state).unwrap().snapshot;
+            assert_eq!(first.screen, "InGameQam");
+            assert_eq!(first.tab.as_deref(), Some("System"));
+            assert_eq!(first.running_game.as_ref().unwrap().app_id, 27);
+
+            bp.activate_product.open(1, 1);
+            let protected = layer_frame(&bp, &state).unwrap().snapshot;
+            assert_eq!(protected.modal, Some("quick_access"));
+            assert!(protected.tab.is_none() && protected.decky_plugin.is_none());
+            assert!(protected.focused_id.is_none() && protected.focused_label.is_none());
+            assert_eq!(protected.running_game.unwrap().app_id, 27);
+        }
+
+        #[test]
+        fn unset_environment_leaves_writer_uninitialized() {
+            const CHILD: &str = "AURORA_TEST_QAM_QA_UNSET_CHILD";
+            if std::env::var_os(CHILD).is_some() {
+                assert!(std::env::var_os("AURORA_QA_STATE_FILE").is_none());
+                let ctx = egui::Context::default();
+                assert!(!ui_enabled(&ctx));
+                sync_game(&client::State::default(), &ctx);
+                assert!(WRITER.get().is_none() && TARGET.get().is_none());
+                assert!(LATEST.lock().unwrap().visible().is_none());
+                return;
+            }
+
+            let module = module_path!().split_once("::").unwrap().1;
+            let filter = format!("{module}::unset_environment_leaves_writer_uninitialized");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &filter])
+                .env_remove("AURORA_QA_STATE_FILE")
+                .env(CHILD, "1")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}");
+        }
+    }
+
     fn screen(page:&Page)->&'static str {
         match page {
             Page::Tab(..) => "Tab",
