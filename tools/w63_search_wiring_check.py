@@ -96,7 +96,7 @@ class SearchWiringPreflight(unittest.TestCase):
 
     def test_regression_fixtures_present_not_executed_by_this_script(self):
         names = re.findall(r"#\[test\]\s*fn (\w+)\(", self.projection)
-        self.assertEqual(len(set(names)), 15)
+        self.assertEqual(len(set(names)), 19)
         self.assertIn("fn search_route_stack_restores_query_scroll_and_result_focus()", self.patch)
 
     def test_partial_library_uses_real_catalog_completion_and_visibility_gate(self):
@@ -127,7 +127,8 @@ class SearchWiringPreflight(unittest.TestCase):
 
     def test_retry_is_explicit_current_error_only_and_uses_existing_slot(self):
         self.assertIn("Projection::Error(_) => {", self.entry)
-        self.assertIn('Id::unique(("bp-search-store-retry", retry_key))', self.entry)
+        self.assertIn('Id::unique(("bp-search-store-retry", key))', self.entry)
+        self.assertIn("FocusAnchor::Retry(retry_key)", self.entry)
         self.assertIn("activate && hit.activated && bp.page() == Page::Search", self.entry)
         self.assertIn("bp.submitted == bp.query.trim()", self.entry)
         self.assertIn("self.store_retry_key() != Some(key) || !submitted || !owner.can_read_store()", self.projection)
@@ -142,6 +143,27 @@ class SearchWiringPreflight(unittest.TestCase):
         self.assertIn("attempt: if source == Source::Store { self.store_attempt } else { 0 }", self.projection)
         self.assertIn("self.store_attempt = self.store_attempt.wrapping_add(1)", self.projection)
         self.assertIn("matches!(result, Projection::Unavailable) && self.store_issued", self.projection)
+
+    def test_result_return_anchor_uses_real_identity_and_includes_clipped_rows(self):
+        self.assertIn("FocusAnchor::Row(self.visit.key(Source::Library", self.entry)
+        self.assertIn("FocusAnchor::Row(self.visit.key(Source::Store", self.entry)
+        self.assertIn("focus_candidates[0] = local.iter().find_map", self.entry)
+        self.assertIn("focus_candidates[1] = items.iter().find_map", self.entry)
+        self.assertIn("self.visit.remember_focus(FocusAnchor::Row(identity));", self.entry)
+        self.assertIn("visit.focus_anchor().is_some_and", self.entry)
+        self.assertIn("bp.focus.moved = true", self.entry)
+        self.assertIn("self.focus_anchor = None", self.projection)
+
+    def test_retired_focus_gets_non_result_scope_and_does_not_replay_press(self):
+        self.assertIn("actual.filter(|anchor| self.anchor_current(*anchor))", self.projection)
+        self.assertIn("(retired && old_still_focused).then_some(self.scope)", self.projection)
+        self.assertIn("if browse && bp.page() == Page::Search", self.entry)
+        self.assertIn("focused == Some(focus_id(anchor))", self.entry)
+        self.assertIn("self.visit.reconcile_focus(actual, old_still_focused)", self.entry)
+        fallback = self.entry.split("self.visit.reconcile_focus(actual, old_still_focused)", 1)[1]
+        self.assertIn("bp.focus.take_press()", fallback)
+        self.assertIn('Id::unique(("bp-search-source", scope))', fallback)
+        self.assertIn("bp.focus.redirect_direction(fallback)", fallback)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

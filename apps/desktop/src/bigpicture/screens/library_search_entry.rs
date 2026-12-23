@@ -3,7 +3,7 @@
 
 #[path = "library_search_projection.rs"]
 mod projection;
-use projection::{AppId, Owner, PartialStatus, Projection, Scope, Source, Visit,
+use projection::{AppId, FocusAnchor, Owner, PartialStatus, Projection, Scope, Source, Visit,
     library_projection, store_projection, store_source};
 
 use super::{
@@ -22,6 +22,13 @@ type LibraryHits = std::sync::Arc<Vec<(AppId, String, bool)>>;
 
 fn key() -> Id {
     Id::unique("bp-native-search-sources")
+}
+
+fn focus_id(anchor: FocusAnchor) -> Id {
+    match anchor {
+        FocusAnchor::Row(key) => Id::unique(("bp-search-row", key)),
+        FocusAnchor::Retry(key) => Id::unique(("bp-search-store-retry", key)),
+    }
 }
 
 fn owner(bp: &BigPicture, f: &Frame) -> Owner {
@@ -60,6 +67,11 @@ impl Entry {
             bp.focus.moved = true;
         } else if return_from_result && bp.focus.current.is_some() {
             bp.search_osk_open = false;
+            // Focus::begin_frame runs after arrive and clears moved. Reveal
+            // the surviving semantic row in its *current* shelf ordering.
+            if visit.focus_anchor().is_some_and(|anchor| bp.focus.current == Some(focus_id(anchor))) {
+                bp.focus.moved = true;
+            }
         }
         Self { owner, visit, transitioned: changed || return_from_result }
     }
@@ -126,6 +138,9 @@ impl Entry {
         // the page scroll. New rows are paint-only during the source switch.
         let browse = browse && !switched;
         let activate = browse && self.accepts_inputs();
+        let previous_anchor = self.visit.focus_anchor();
+        // Only up to one current candidate per source, never a copied catalog.
+        let mut focus_candidates: [Option<FocusAnchor>; 2] = [None, None];
         y = tab_end;
         if self.visit.scope == Scope::Friends {
             heading(ui, f, &mut y, t!("Friends"));
@@ -149,12 +164,22 @@ impl Entry {
                     Projection::Ready(local) | Projection::Partial(local, _) => {
                         let tiles = shelf_with_input(bp, ui, f, &mut y, "global-library-hits", local.len(),
                             vec2(140.0 * s, 210.0 * s), browse,
-                            |i| Id::unique(("bp-search-row", self.visit.key(Source::Library, local[i].0))));
+                            |i| focus_id(FocusAnchor::Row(self.visit.key(Source::Library, local[i].0))));
+                        if browse {
+                            // shelf_with_input registers all rows, even those
+                            // outside its paint subset; do not mistake clipping
+                            // for disappearance from the provider.
+                            focus_candidates[0] = local.iter().find_map(|(id, _, _)| {
+                                let anchor = FocusAnchor::Row(self.visit.key(Source::Library, *id));
+                                (bp.focus.current == Some(focus_id(anchor))).then_some(anchor)
+                            });
+                        }
                         for (i, r, hit) in tiles {
                             let (id, title, _) = &local[i];
                             let identity = self.visit.key(Source::Library, *id);
                             capsule(bp, ui, f, r, &hit, i.min(10), *id, title, "", false);
                             if activate && hit.activated && self.allowed(bp, f, identity, epoch) {
+                                self.visit.remember_focus(FocusAnchor::Row(identity));
                                 bp.open(Page::Game(*id), f.now);
                                 // Do not poll Store or route a second result after navigation.
                                 ui.ctx().data_mut(|d| d.insert_temp(key(), self.visit));
@@ -190,12 +215,21 @@ impl Entry {
                     Projection::Ready(items) | Projection::Partial(items, _) => {
                         let tiles = shelf_with_input(bp, ui, f, &mut y, "global-store-hits", items.len(),
                             vec2(420.0 * s, 196.0 * s), browse,
-                            |i| Id::unique(("bp-search-row", self.visit.key(Source::Store, items[i].app_id))));
+                            |i| focus_id(FocusAnchor::Row(self.visit.key(Source::Store, items[i].app_id))));
+                        if browse {
+                            focus_candidates[1] = items.iter().find_map(|item| {
+                                let anchor = FocusAnchor::Row(self.visit.key(Source::Store, item.app_id));
+                                (bp.focus.current == Some(focus_id(anchor))).then_some(anchor)
+                            });
+                        }
                         for (i, r, mut hit) in tiles {
                             let item = &items[i];
                             let identity = self.visit.key(Source::Store, item.app_id);
                             hit.activated &= activate && self.allowed(bp, f, identity, epoch);
                             let open = hit.activated;
+                            if open {
+                                self.visit.remember_focus(FocusAnchor::Row(identity));
+                            }
                             store_tile(bp, ui, f, r, &hit, i, item, Some(true), false);
                             if open { break; }
                         }
@@ -212,9 +246,12 @@ impl Entry {
                             let label = t!("Try again");
                             let rect = Rect::from_min_size(pos2(left, y),
                                 vec2(paint::pill_width(ui, false, label, s).min(content), 72.0 * s));
+                            let anchor = FocusAnchor::Retry(retry_key);
                             let hit = shelf_hit(browse, || bp.focus.item(ui,
-                                Id::unique(("bp-search-store-retry", retry_key)),
-                                rect, ui.clip_rect(), Place::Page));
+                                focus_id(anchor), rect, ui.clip_rect(), Place::Page));
+                            if browse && bp.focus.current == Some(focus_id(anchor)) {
+                                focus_candidates[1] = Some(anchor);
+                            }
                             paint::pill(ui, &f.t, rect, None, label, Kind::Secondary, &hit, s, None);
                             if activate && hit.activated && bp.page() == Page::Search
                                 && !bp.search_osk_open
@@ -234,6 +271,23 @@ impl Entry {
                     }
                     status => status_notice(ui, f, &mut y, status, true),
                 }
+            }
+        }
+        if browse && bp.page() == Page::Search {
+            let focused = bp.focus.current;
+            let actual = focus_candidates.into_iter().flatten()
+                .find(|anchor| focused == Some(focus_id(*anchor)));
+            let old_still_focused = previous_anchor
+                .is_some_and(|anchor| focused == Some(focus_id(anchor)));
+            if let Some(scope) = self.visit.reconcile_focus(actual, old_still_focused) {
+                // The disappeared row cannot fall through to Focus::end's
+                // geometric neighbour. Retire A before relocating to the
+                // already registered, non-result category control.
+                let _ = bp.focus.take_press();
+                let fallback = Id::unique(("bp-search-source", scope));
+                bp.focus.redirect_direction(fallback);
+                bp.preferred = Some(fallback);
+                ui.ctx().request_repaint();
             }
         }
         ui.ctx().data_mut(|d| d.insert_temp(key(), self.visit));

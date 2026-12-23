@@ -42,6 +42,14 @@ pub(super) struct StoreRetryKey {
     attempt: u64,
 }
 
+/// Native result identity, not a geometry/index guess. The retry control
+/// has an independent Store attempt key and no AppID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(super) enum FocusAnchor {
+    Row(RowKey),
+    Retry(StoreRetryKey),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Owner {
     pub(super) account: u64,
@@ -68,6 +76,7 @@ pub(super) struct Visit {
     store_issued: bool,
     store_failed: bool,
     store_attempt: u64,
+    focus_anchor: Option<FocusAnchor>,
     pub(super) scope: Scope,
 }
 
@@ -91,6 +100,7 @@ impl Visit {
             self.store_issued = false;
             self.store_failed = false;
             self.store_attempt = 0;
+            self.focus_anchor = None;
             self.query.clear();
             self.query.push_str(query);
             self.edit_epoch = edit_epoch;
@@ -148,6 +158,39 @@ impl Visit {
     pub(super) fn key(&self, source: Source, app: AppId) -> RowKey {
         RowKey { generation: self.generation, source, app,
             attempt: if source == Source::Store { self.store_attempt } else { 0 } }
+    }
+
+    pub(super) fn focus_anchor(&self) -> Option<FocusAnchor> {
+        self.focus_anchor
+    }
+
+    fn anchor_current(&self, anchor: FocusAnchor) -> bool {
+        match anchor {
+            FocusAnchor::Row(key) => self.owner.as_ref().is_some_and(|owner|
+                self.current(key, owner, &self.query, self.edit_epoch)),
+            FocusAnchor::Retry(key) => self.store_retry_key() == Some(key),
+        }
+    }
+
+    pub(super) fn remember_focus(&mut self, anchor: FocusAnchor) {
+        if self.anchor_current(anchor) {
+            self.focus_anchor = Some(anchor);
+        }
+    }
+
+    /// actual must come from the current registered, genuine result rows.
+    /// Never substitute a neighboring AppID, switch source or move a focus
+    /// that the user has already moved. Return only a non-result scope anchor.
+    pub(super) fn reconcile_focus(
+        &mut self, actual: Option<FocusAnchor>, old_still_focused: bool,
+    ) -> Option<Scope> {
+        if let Some(anchor) = actual.filter(|anchor| self.anchor_current(*anchor)) {
+            self.focus_anchor = Some(anchor);
+            None
+        } else {
+            let retired = self.focus_anchor.take().is_some();
+            (retired && old_still_focused).then_some(self.scope)
+        }
     }
 
     /// Check again immediately before opening a native destination, not just
@@ -521,5 +564,74 @@ mod tests {
         assert!(view.current(library, &who, "Portal", 1));
         view.observe_store(true, &Projection::<Vec<u32>>::Error("new provider".into()));
         assert!(!view.retry_store(old, &who, "Portal", 1, true));
+    }
+
+    #[test]
+    fn back_keeps_exact_result_and_reordering_does_not_change_focus_identity() {
+        let who = owner(7, "english");
+        let mut view = Visit::default();
+        view.sync(who.clone(), "Portal", 1, 1, false);
+        let anchor = FocusAnchor::Row(view.key(Source::Library, 42));
+        view.remember_focus(anchor);
+        assert_eq!(view.sync(who, "Portal", 1, 2, true), (false, true));
+        assert_eq!(view.focus_anchor(), Some(anchor));
+        // A reordered provider still registers the same AppID/source.
+        assert_eq!(view.reconcile_focus(Some(anchor), true), None);
+        assert_eq!(view.focus_anchor(), Some(anchor));
+    }
+
+    #[test]
+    fn removed_result_falls_back_to_scope_not_other_source_same_app_or_neighbor() {
+        let who = owner(7, "english");
+        let mut view = Visit::default();
+        view.sync(who, "Portal", 1, 1, false);
+        let library = FocusAnchor::Row(view.key(Source::Library, 42));
+        let store = FocusAnchor::Row(view.key(Source::Store, 42));
+        assert_ne!(library, store);
+        view.remember_focus(library);
+        assert_eq!(view.reconcile_focus(None, true), Some(Scope::All));
+        assert_eq!(view.focus_anchor(), None);
+        assert_eq!(view.reconcile_focus(None, true), None);
+        // A real pointer/keyboard move to the other source may be remembered.
+        assert_eq!(view.reconcile_focus(Some(store), false), None);
+        assert_eq!(view.focus_anchor(), Some(store));
+    }
+
+    #[test]
+    fn retired_retry_or_result_cannot_be_stolen_back_after_user_moved() {
+        let who = owner(7, "english");
+        let mut view = Visit::default();
+        view.sync(who.clone(), "Portal", 1, 1, false);
+        view.scope = Scope::Store;
+        view.observe_store(true, &Projection::<Vec<u32>>::Error("fixture".into()));
+        let retry = view.store_retry_key().unwrap();
+        let retry_anchor = FocusAnchor::Retry(retry);
+        view.remember_focus(retry_anchor);
+        assert!(view.retry_store(retry, &who, "Portal", 1, true));
+        // The old retry cannot be a current registered target.
+        assert_eq!(view.reconcile_focus(Some(retry_anchor), true), Some(Scope::Store));
+        let row = FocusAnchor::Row(view.key(Source::Store, 42));
+        view.remember_focus(row);
+        // A deliberate move to the query/source control clears the old anchor.
+        assert_eq!(view.reconcile_focus(None, false), None);
+        assert_eq!(view.focus_anchor(), None);
+        assert_eq!(view.reconcile_focus(None, true), None);
+    }
+
+    #[test]
+    fn new_query_owner_and_source_changes_cannot_reuse_old_anchor() {
+        let who = owner(7, "english");
+        let mut view = Visit::default();
+        view.sync(who.clone(), "Portal", 1, 1, false);
+        let first = FocusAnchor::Row(view.key(Source::Library, 42));
+        view.remember_focus(first);
+        view.scope = Scope::Store;
+        assert_eq!(view.reconcile_focus(Some(first), true), Some(Scope::Store));
+        view.scope = Scope::All;
+        view.remember_focus(first);
+        view.sync(owner(8, "schinese"), "Portal", 1, 2, true);
+        assert_eq!(view.focus_anchor(), None);
+        view.remember_focus(first);
+        assert_eq!(view.focus_anchor(), None);
     }
 }
