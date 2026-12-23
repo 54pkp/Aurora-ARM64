@@ -580,6 +580,17 @@ mod grants {
         ) -> Option<LocalActionPermit> {
             None
         }
+        /// The isolated checker has no verified owner, so the default LSFG
+        /// per-game snapshot capability is never eligible here.
+        pub(crate) fn lsfg_panel_snapshot_eligible(
+            &self,
+            _owner: u64,
+            _plugin: &Plugin,
+            _args: &[Value],
+            _game: Option<u32>,
+        ) -> bool {
+            false
+        }
         pub(crate) fn remember(
             &self,
             _method: &str,

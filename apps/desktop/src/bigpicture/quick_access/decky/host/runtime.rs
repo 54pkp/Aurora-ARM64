@@ -51,8 +51,7 @@ fn may_stop_ssh(method: &str) -> bool {
         && tokens.any(|t| matches!(t, "stop" | "disable" | "toggle" | "set" | "restart"))
 }
 
-fn scoped_game(info: &Value) -> Option<u32> {
-    let game = GameTarget::from_snapshot(info);
+fn target_game(game: &GameTarget) -> Option<u32> {
     if let (Some(a), Some(b)) = (game.running_appid, game.viewed_appid)
         && a != b
     {
@@ -60,6 +59,10 @@ fn scoped_game(info: &Value) -> Option<u32> {
     }
     let id = u32::try_from(game.running_appid.or(game.viewed_appid)?).ok()?;
     (id != 0).then_some(id)
+}
+
+fn scoped_game(info: &Value) -> Option<u32> {
+    target_game(&GameTarget::from_snapshot(info))
 }
 
 fn guarded_rpc(method: &str, args: &[Value], info: &Value) -> bool {
@@ -75,6 +78,700 @@ fn lsfg_panel_args(args: &[Value], current: Option<u32>) -> Option<u32> {
     let [id] = args else { return None };
     let id = u32::try_from(id.as_u64()?).ok()?;
     (id == 0 || Some(id) == current).then_some(id)
+}
+
+// ---------------------------------------------------------------------------
+// Wave 50 — side-effect-free LSFG per-game snapshot.
+//
+// The installed plugin's `get_panel_state` calls `_ensure_vela`, may persist
+// `vela_active_hint`, runs the global schema migration, rescans DLLs and
+// returns every other game's override details. The default capability
+// therefore never calls it: the host reads the same persisted files (without
+// migrating or writing anything) and projects only the current game.
+// Hardware calibration, thermal and CPU-boost readouts are not re-implemented
+// in this slice and are reported as unavailable rather than guessed.
+// ---------------------------------------------------------------------------
+const LSFG_SCHEMA_VERSION: u64 = 3;
+const LSFG_STATE_FILE_LIMIT: u64 = 256 * 1024;
+const LSFG_DEFAULT_PROFILE: &str = r#"{"cpu_boost_enabled":true,"dll_path":"","fg_backend":"lsfg","fg_enabled":true,"flow_scale":0.75,"fp16_enabled":true,"low_latency_pacing":false,"multiplier":2,"odin_batch_4x":false,"odin_model":"r38_h1","odin_paired_4x":false,"panel_height":1080,"panel_width":1920,"passthrough_only":false,"performance_mode":true,"phase_fifo_pacing":false,"pipeline_order":"post_fg","r25_outer_all":false,"r25_phase_horizon":false,"r31_tail_admission":false,"scale_mode":"auto","schema_version":3,"sgsr_edge_dir":true,"sgsr_enabled":true,"sgsr_sharpness":2.0,"smooth_divisor_pacing":false,"steam_tamer_enabled":true,"thermal_target_c":95,"ui_language":"zh","uncapped_present":false,"vela_active_hint":false,"vela_override_sgsr":false}"#;
+const LSFG_PROFILE_KEYS: &[&str] = &[
+    "r31_tail_admission", "r25_phase_horizon", "fg_backend", "odin_model", "fg_enabled",
+    "multiplier", "performance_mode", "fp16_enabled", "passthrough_only", "flow_scale",
+    "uncapped_present", "smooth_divisor_pacing", "low_latency_pacing", "phase_fifo_pacing",
+    "odin_paired_4x", "odin_batch_4x", "r25_outer_all", "sgsr_enabled", "sgsr_sharpness",
+    "sgsr_edge_dir", "scale_mode", "pipeline_order", "vela_override_sgsr",
+    "cpu_boost_enabled", "thermal_target_c", "steam_tamer_enabled", "vela_active_hint",
+    "panel_width", "panel_height", "schema_version", "ui_language",
+];
+const LSFG_SECTIONS: [(&str, &[&str]); 3] = [
+    ("lsfg", &[
+        "r31_tail_admission", "r25_phase_horizon", "fg_backend", "odin_model", "fg_enabled",
+        "multiplier", "performance_mode", "fp16_enabled", "passthrough_only", "flow_scale",
+        "uncapped_present", "smooth_divisor_pacing", "low_latency_pacing", "phase_fifo_pacing",
+        "odin_paired_4x", "odin_batch_4x",
+    ]),
+    ("sgsr", &[
+        "r25_outer_all", "sgsr_enabled", "sgsr_sharpness", "sgsr_edge_dir", "scale_mode",
+        "pipeline_order", "vela_override_sgsr",
+    ]),
+    ("opt", &["cpu_boost_enabled", "thermal_target_c", "steam_tamer_enabled"]),
+];
+
+fn lsfg_read_json(path: &std::path::Path) -> Option<Value> {
+    // Never follow a symlinked config file. Only the file itself is checked:
+    // Aurora's own home may be reached through a platform-level symlink.
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > LSFG_STATE_FILE_LIMIT {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() as u64 > LSFG_STATE_FILE_LIMIT {
+        return None;
+    }
+    serde_json::from_slice::<Value>(&bytes).ok()
+}
+
+fn lsfg_same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        _ => a == b,
+    }
+}
+
+/// Port of the plugin's `sanitize_profile`, limited to the fields the UI
+/// needs. Unknown keys are dropped; type mismatches fall back to the base.
+fn lsfg_sanitize(raw: Option<&Value>, base: &Value) -> Value {
+    let mut out = base.as_object().cloned().unwrap_or_default();
+    let Some(raw) = raw.and_then(Value::as_object) else { return Value::Object(out); };
+    const BOOLS: &[&str] = &[
+        "r31_tail_admission", "r25_phase_horizon", "r25_outer_all", "fg_enabled",
+        "performance_mode", "fp16_enabled", "passthrough_only", "sgsr_enabled",
+        "sgsr_edge_dir", "cpu_boost_enabled", "steam_tamer_enabled", "uncapped_present",
+        "smooth_divisor_pacing", "low_latency_pacing", "phase_fifo_pacing",
+        "odin_paired_4x", "odin_batch_4x", "vela_override_sgsr", "vela_active_hint",
+    ];
+    for key in BOOLS {
+        if let Some(v) = raw.get(*key).and_then(Value::as_bool) {
+            out.insert((*key).into(), Value::Bool(v));
+        }
+    }
+    if let Some(v) = raw.get("multiplier").and_then(Value::as_i64) {
+        out.insert("multiplier".into(), json!(v.clamp(2, 4)));
+    }
+    if let Some(v) = raw.get("flow_scale").and_then(Value::as_f64) {
+        out.insert("flow_scale".into(), json!(((v.clamp(0.25, 1.0) * 100.0).round()) / 100.0));
+    }
+    if let Some(v) = raw.get("sgsr_sharpness").and_then(Value::as_f64) {
+        out.insert("sgsr_sharpness".into(), json!(((v.clamp(0.0, 2.0) * 100.0).round()) / 100.0));
+    }
+    if let Some(v) = raw.get("fg_backend").and_then(Value::as_str)
+        && matches!(v, "lsfg" | "odin")
+    {
+        out.insert("fg_backend".into(), json!(v));
+    }
+    if let Some(v) = raw.get("odin_model").and_then(Value::as_str)
+        && matches!(v, "r1" | "pyramid" | "visibility" | "subpixel" | "joint" | "aperture"
+            | "thin_visibility" | "thin_center" | "phase_line_fast" | "phase_line_quality"
+            | "phase_line_balanced" | "r20_narrow" | "r22_hinge" | "r38_h1" | "motion_contour")
+    {
+        out.insert("odin_model".into(), json!(v));
+    }
+    if let Some(v) = raw.get("scale_mode").and_then(Value::as_str)
+        && matches!(v, "auto" | "540p" | "720p" | "810p" | "900p" | "off")
+    {
+        out.insert("scale_mode".into(), json!(v));
+    }
+    if let Some(v) = raw.get("pipeline_order").and_then(Value::as_str)
+        && matches!(v, "post_fg" | "pre_fg")
+    {
+        out.insert("pipeline_order".into(), json!(v));
+    }
+    if let Some(v) = raw.get("ui_language").and_then(Value::as_str)
+        && matches!(v, "zh" | "en")
+    {
+        out.insert("ui_language".into(), json!(v));
+    }
+    if let Some(v) = raw.get("panel_width").and_then(Value::as_i64) {
+        out.insert("panel_width".into(), json!(v.max(640)));
+    }
+    if let Some(v) = raw.get("panel_height").and_then(Value::as_i64) {
+        out.insert("panel_height".into(), json!(v.max(360)));
+    }
+    if let Some(v) = raw.get("dll_path").and_then(Value::as_str) {
+        out.insert("dll_path".into(), json!(v.trim()));
+    }
+    if let Some(v) = raw.get("thermal_target_c") {
+        let target = match v {
+            Value::Null => Some(Value::Null),
+            Value::Number(n) => n.as_i64().map(|n| json!(n.clamp(90, 125))),
+            _ => None,
+        };
+        if let Some(target) = target {
+            out.insert("thermal_target_c".into(), target);
+        }
+    }
+    out.insert("schema_version".into(), json!(LSFG_SCHEMA_VERSION));
+    Value::Object(out)
+}
+
+/// Port of `get_section_overrides`: explicit `override_*` keys win; otherwise
+/// infer by comparing the sanitized per-game profile with the global one.
+fn lsfg_section_overrides(raw: &Value, global: &Value) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    if let Some(stored) = raw.as_object()
+        && ["lsfg", "sgsr", "opt"]
+            .iter()
+            .any(|sec| stored.contains_key(&format!("override_{sec}")))
+    {
+        for (sec, _) in LSFG_SECTIONS {
+            let on = stored
+                .get(&format!("override_{sec}"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            out.insert(sec.into(), Value::Bool(on));
+        }
+        return out;
+    }
+    let san = lsfg_sanitize(Some(raw), global);
+    let mut any = false;
+    for (sec, keys) in LSFG_SECTIONS {
+        let on = keys.iter().any(|key| {
+            let a = san.get(*key).unwrap_or(&Value::Null);
+            let b = global.get(*key).unwrap_or(&Value::Null);
+            !lsfg_same(a, b)
+        });
+        any |= on;
+        out.insert(sec.into(), Value::Bool(on));
+    }
+    if !any {
+        out.insert("lsfg".into(), Value::Bool(true));
+    }
+    out
+}
+
+fn lsfg_effective_for_app(
+    raw: &Value, global: &Value, ov: &serde_json::Map<String, Value>,
+) -> Value {
+    let san = lsfg_sanitize(Some(raw), global);
+    let mut merged = global.as_object().cloned().unwrap_or_default();
+    for (sec, keys) in LSFG_SECTIONS {
+        if ov.get(sec).and_then(Value::as_bool).unwrap_or(false) {
+            for key in keys {
+                if let Some(v) = san.get(*key) {
+                    merged.insert((*key).into(), v.clone());
+                }
+            }
+        }
+    }
+    if let Some(hint) = raw.get("vela_active_hint").and_then(Value::as_bool) {
+        merged.insert("vela_active_hint".into(), Value::Bool(hint));
+    }
+    Value::Object(merged)
+}
+
+fn lsfg_unavailable_panel() -> Value {
+    json!({
+        "supported": false, "panel_model": "", "connector": "", "resolution": "",
+        "live": {"frame_len_120": null, "frame_len_60": null},
+        "saved": {"frame_len_120": null, "frame_len_60": null},
+        "defaults": {"frame_len_120": null, "frame_len_60": null},
+        "last_error": null, "stock_uncalibrated_120": null,
+        "is_calibrated": false, "is_saved": false,
+        "measured_hz": null, "measured_at": null, "active_attr": null
+    })
+}
+
+fn lsfg_runtime_status(home: &std::path::Path) -> Value {
+    let active = lsfg_read_json(&home.join(".local/share/lsfg-vk-sgsr/active.json"));
+    let active_version = active
+        .as_ref()
+        .and_then(|a| a.get("active_version"))
+        .and_then(Value::as_str)
+        .filter(|s| s.len() <= 64)
+        .unwrap_or("")
+        .to_owned();
+    let layer_so = active
+        .as_ref()
+        .and_then(|a| a.get("layer_so"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 4096)
+        .filter(|s| std::path::Path::new(s).is_file());
+    let manifest_ok = home
+        .join(".local/share/vulkan/implicit_layer.d/VkLayer_LSFG_SGSR.json")
+        .is_file();
+    json!({
+        "ready": layer_so.is_some() && manifest_ok,
+        "active_version": active_version,
+        "manifest_registered": manifest_ok,
+    })
+}
+
+fn lsfg_dll_state(profile: &Value) -> Value {
+    let raw = profile.get("dll_path").and_then(Value::as_str).unwrap_or("");
+    let path = std::path::Path::new(raw);
+    let found = !raw.is_empty() && path.is_file();
+    let filename = if found {
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("lsfg-vk.dll")
+    } else {
+        "lsfg-vk.dll"
+    };
+    let filename: String = filename.chars().filter(|c| !c.is_control()).take(128).collect();
+    json!({"found": found, "filename": filename})
+}
+
+/// Read-only port of `vela_detector.detect_vela_for_app` (display only; this
+/// never authorizes a Vela helper or a write).
+fn lsfg_vela_state(home: &std::path::Path, appid: u32) -> Value {
+    let plugins = home.join("homebrew/plugins");
+    let settings = home.join("homebrew/settings");
+    let mut installed = false;
+    let mut version: Option<String> = None;
+    for name in ["Vela", "upscale", "Upscale"] {
+        let pkg = lsfg_read_json(&plugins.join(name).join("package.json"));
+        let plg = lsfg_read_json(&plugins.join(name).join("plugin.json"));
+        if let (Some(pkg), Some(plg)) = (pkg, plg) {
+            let plg_name = plg.get("name").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+            if matches!(plg_name.as_str(), "vela" | "upscale") {
+                installed = true;
+                version = pkg.get("version").and_then(Value::as_str).map(|s| s.chars().take(32).collect());
+                break;
+            }
+        }
+    }
+    if !installed
+        && (["Vela", "upscale", "Upscale"].iter().any(|n| settings.join(n).is_dir())
+            || home.join(".local/share/vela/bin/vela-launch").is_file())
+    {
+        installed = true;
+    }
+    let mut active = false;
+    let mut mode: Option<&'static str> = None;
+    let mut model: Option<String> = None;
+    let aid = appid.to_string();
+    for name in ["Vela", "upscale", "Upscale"] {
+        let sdir = settings.join(name);
+        if !sdir.is_dir() {
+            continue;
+        }
+        if let Some(kit) = lsfg_read_json(&sdir.join("kits").join(&aid).join("launch.json")) {
+            if kit.get("on").and_then(Value::as_bool) == Some(true) {
+                active = true;
+                mode = Some("ingame_kit");
+                break;
+            }
+            return json!({
+                "vela_installed": installed, "active_for_game": false, "mode": null,
+                "model": null, "vela_version": version,
+            });
+        }
+        if let Some(ag) = lsfg_read_json(&sdir.join("anygame").join(format!("{aid}.json")))
+            && ag.get("on").and_then(Value::as_bool) == Some(true)
+        {
+            active = true;
+            mode = Some("anygame_layer");
+            model = ag.get("opts").and_then(Value::as_object)
+                .and_then(|o| o.get("filter")).and_then(Value::as_str)
+                .map(|s| s.chars().take(64).collect());
+            break;
+        }
+        if let Some(up) = lsfg_read_json(&sdir.join("upscale.json"))
+            && up.get("sgsr3").and_then(Value::as_array)
+                .is_some_and(|list| list.iter().any(|v| v.as_str() == Some(aid.as_str())))
+        {
+            active = true;
+            mode = Some("sgsr3_list");
+            break;
+        }
+    }
+    if active && model.is_none() {
+        if let Some(live) = lsfg_read_json(&settings.join("Vela").join("live").join(format!("{aid}.json")))
+            && let Some(m) = live.get("model").and_then(Value::as_str)
+        {
+            model = Some(m.chars().take(64).collect());
+        }
+    }
+    json!({
+        "vela_installed": installed, "active_for_game": active, "mode": mode,
+        "model": model, "vela_version": version,
+    })
+}
+
+fn lsfg_live_telemetry(home: &std::path::Path, appid: u32) -> Option<Value> {
+    let mut dirs = vec![
+        home.join(".cache/lsfg-vk-sgsr/live"),
+        std::path::PathBuf::from("/tmp/lsfg-sgsr-live"),
+    ];
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(std::path::PathBuf::from(xdg).join("lsfg-vk-sgsr/live"));
+    }
+    let want = appid.to_string();
+    let now = std::time::SystemTime::now();
+    for dir in dirs {
+        let mut candidates = vec![
+            (dir.join(format!("status-{appid}.json")), true),
+            (dir.join("status-active.json"), false),
+        ];
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut listed: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name().and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("status-") && n.ends_with(".json"))
+                })
+                .filter_map(|p| {
+                    let m = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+                    Some((m, p))
+                })
+                .collect();
+            listed.sort_by(|a, b| b.0.cmp(&a.0));
+            candidates.extend(listed.into_iter().take(64).map(|(_, p)| (p, false)));
+        }
+        for (cand, by_name) in candidates {
+            let Ok(meta) = std::fs::metadata(&cand) else { continue };
+            let Ok(modified) = meta.modified() else { continue };
+            if now.duration_since(modified).map(|d| d.as_secs_f64() > 4.0).unwrap_or(true) {
+                continue;
+            }
+            let Some(data) = lsfg_read_json(&cand) else { continue };
+            let Some(obj) = data.as_object() else { continue };
+            let matches = match obj.get("app_id") {
+                Some(Value::String(s)) => s == &want,
+                Some(Value::Number(n)) => n.as_u64() == Some(u64::from(appid)),
+                _ => by_name,
+            };
+            if matches {
+                return Some(data);
+            }
+        }
+    }
+    None
+}
+
+fn lsfg_system_snapshot() -> Value {
+    let mut kb: BTreeMap<String, f64> = BTreeMap::new();
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(key) = parts.next() else { continue };
+            let Some(value) = parts.next().and_then(|v| v.parse::<f64>().ok()) else { continue };
+            kb.insert(key.trim_end_matches(':').to_owned(), value);
+        }
+    }
+    let round1 = |v: f64| (v * 10.0).round() / 10.0;
+    let total_mb = round1(kb.get("MemTotal").copied().unwrap_or(0.0) / 1024.0);
+    let avail_mb = round1(kb.get("MemAvailable").or_else(|| kb.get("MemFree")).copied().unwrap_or(0.0) / 1024.0);
+    let used_mb = round1((total_mb - avail_mb).max(0.0));
+    let cached_mb = round1((kb.get("Cached").copied().unwrap_or(0.0) + kb.get("SReclaimable").copied().unwrap_or(0.0)) / 1024.0);
+    let used_pct = if total_mb > 0.0 { round1(used_mb / total_mb * 100.0) } else { 0.0 };
+    json!({
+        "memory": {
+            "total_mb": total_mb, "avail_mb": avail_mb, "used_mb": used_mb,
+            "used_pct": used_pct, "cached_mb": cached_mb
+        },
+        "tamed_thread_count": 0,
+        "last_cleanup": null
+    })
+}
+
+fn lsfg_project_profile(raw: &Value) -> Option<Value> {
+    let map = raw.as_object()?;
+    let mut out = serde_json::Map::new();
+    for key in LSFG_PROFILE_KEYS {
+        let Some(value) = map.get(*key) else { continue };
+        let ok = match value {
+            Value::Bool(_) | Value::Null => true,
+            Value::Number(_) => true,
+            Value::String(s) => *key == "fg_backend" || *key == "odin_model" || *key == "scale_mode"
+                || *key == "pipeline_order" || *key == "ui_language"
+                || s.len() <= 128,
+            _ => false,
+        };
+        if ok {
+            out.insert((*key).into(), value.clone());
+        }
+    }
+    Some(Value::Object(out))
+}
+
+fn lsfg_project_telemetry(raw: Option<&Value>, appid: u32) -> Value {
+    let Some(obj) = raw.and_then(Value::as_object) else { return Value::Null };
+    let matches = match obj.get("app_id") {
+        Some(Value::String(s)) => s == &appid.to_string(),
+        Some(Value::Number(n)) => n.as_u64() == Some(u64::from(appid)),
+        _ => false,
+    };
+    if matches { Value::Object(obj.clone()) } else { Value::Null }
+}
+
+fn lsfg_project_cpu_boost(raw: Option<&Value>) -> Value {
+    let map = raw.and_then(Value::as_object);
+    let threads: Vec<Value> = map
+        .and_then(|m| m.get("boosted_threads"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(64)
+                .filter_map(|t| {
+                    let t = t.as_object()?;
+                    Some(json!({
+                        "comm": t.get("comm").and_then(Value::as_str).unwrap_or("").chars().take(64).collect::<String>(),
+                        "tid": t.get("tid").and_then(Value::as_u64)?,
+                        "cpu": t.get("cpu").and_then(Value::as_u64)?
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "supported": map.and_then(|m| m.get("supported")).and_then(Value::as_bool).unwrap_or(false),
+        "active": map.and_then(|m| m.get("active")).and_then(Value::as_bool).unwrap_or(false),
+        "boosted_threads": threads
+    })
+}
+
+fn lsfg_project_scalars(raw: Option<&Value>, keys: &[&str]) -> serde_json::Map<String, Value> {
+    let map = raw.and_then(Value::as_object);
+    let mut out = serde_json::Map::new();
+    for key in keys {
+        let value = match map.and_then(|m| m.get(*key)) {
+            Some(Value::Bool(b)) => Value::Bool(*b),
+            Some(Value::Number(n)) => Value::Number(n.clone()),
+            Some(Value::String(s)) if s.len() <= 128 && !s.contains('\0') => Value::String(s.clone()),
+            _ => Value::Null,
+        };
+        out.insert((*key).into(), value);
+    }
+    out
+}
+
+fn lsfg_project_thermal(raw: Option<&Value>) -> Value {
+    let mut out = lsfg_project_scalars(raw, &[
+        "pkg_temp_c", "hotspot_temp_c", "prime_cur_mhz", "prime_max_mhz", "throttle_step",
+        "throttle_max", "trip0_c", "target_c", "last_error",
+    ]);
+    out.insert("supported".into(), json!(raw.and_then(|v| v.get("supported")).and_then(Value::as_bool).unwrap_or(false)));
+    Value::Object(out)
+}
+
+fn lsfg_project_system_opt(raw: Option<&Value>) -> Value {
+    let map = raw.and_then(Value::as_object);
+    let mem = map.and_then(|m| m.get("memory")).and_then(Value::as_object);
+    let mut memory = serde_json::Map::new();
+    for key in ["total_mb", "avail_mb", "used_mb", "used_pct", "cached_mb"] {
+        let value = match mem.and_then(|m| m.get(key)) {
+            Some(Value::Number(n)) => Value::Number(n.clone()),
+            _ => Value::Null,
+        };
+        memory.insert(key.into(), value);
+    }
+    json!({
+        "memory": memory,
+        "tamed_thread_count": map.and_then(|m| m.get("tamed_thread_count")).and_then(Value::as_u64).unwrap_or(0),
+        "last_cleanup": null
+    })
+}
+
+fn lsfg_project_panel(raw: Option<&Value>) -> Value {
+    let mut out = lsfg_unavailable_panel();
+    let Some(map) = raw.and_then(Value::as_object) else { return out };
+    if let Some(obj) = out.as_object_mut() {
+        for key in ["panel_model", "connector", "resolution", "last_error"] {
+            if let Some(Value::String(s)) = map.get(key)
+                && s.len() <= 128
+            {
+                obj.insert(key.into(), json!(s));
+            }
+        }
+        for key in ["stock_uncalibrated_120", "measured_hz", "measured_at"] {
+            if let Some(Value::Number(n)) = map.get(key) {
+                obj.insert(key.into(), Value::Number(n.clone()));
+            }
+        }
+        for key in ["supported", "is_calibrated", "is_saved"] {
+            if let Some(Value::Bool(b)) = map.get(key) {
+                obj.insert(key.into(), Value::Bool(*b));
+            }
+        }
+        if let Some(active) = map.get("active_attr").and_then(Value::as_str)
+            && matches!(active, "frame_len_120" | "frame_len_60")
+        {
+            obj.insert("active_attr".into(), json!(active));
+        }
+        for group in ["live", "saved", "defaults"] {
+            if let Some(Value::Object(g)) = map.get(group) {
+                let mut picked = serde_json::Map::new();
+                for attr in ["frame_len_120", "frame_len_60"] {
+                    let value = match g.get(attr) {
+                        Some(Value::Number(n)) => Value::Number(n.clone()),
+                        _ => Value::Null,
+                    };
+                    picked.insert(attr.into(), value);
+                }
+                obj.insert(group.into(), Value::Object(picked));
+            }
+        }
+    }
+    out
+}
+
+/// Project a real plugin `get_panel_state` reply (from a native-confirmed
+/// setter or a strict-mode confirmation) down to the same current-game-only
+/// shape as the host snapshot. Returns `None` instead of exposing an
+/// unexpected reply.
+fn project_lsfg_state(raw: &Value, appid: u32) -> Option<Value> {
+    if appid == 0 { return None; }
+    let raw = raw.as_object()?;
+    if raw.get("app_id").and_then(Value::as_u64) != Some(u64::from(appid)) {
+        return None;
+    }
+    let profile = lsfg_project_profile(raw.get("profile")?)?;
+    let global_profile = lsfg_project_profile(raw.get("global_profile")?)?;
+    let ov = raw.get("section_overrides")?.as_object()?;
+    let section_overrides = json!({
+        "lsfg": ov.get("lsfg").and_then(Value::as_bool).unwrap_or(false),
+        "sgsr": ov.get("sgsr").and_then(Value::as_bool).unwrap_or(false),
+        "opt": ov.get("opt").and_then(Value::as_bool).unwrap_or(false),
+    });
+    let rt = raw.get("runtime").and_then(Value::as_object);
+    let runtime = json!({
+        "ready": rt.and_then(|m| m.get("ready")).and_then(Value::as_bool).unwrap_or(false),
+        "active_version": rt.and_then(|m| m.get("active_version")).and_then(Value::as_str)
+            .filter(|s| s.len() <= 64).unwrap_or(""),
+        "manifest_registered": rt.and_then(|m| m.get("manifest_registered")).and_then(Value::as_bool).unwrap_or(false),
+    });
+    let dll_raw = raw.get("dll").and_then(Value::as_object);
+    let dll = json!({
+        "found": dll_raw.and_then(|m| m.get("found")).and_then(Value::as_bool).unwrap_or(false),
+        "filename": dll_raw.and_then(|m| m.get("filename")).and_then(Value::as_str)
+            .filter(|s| s.len() <= 128 && !s.contains('\0')).unwrap_or("lsfg-vk.dll"),
+    });
+    let vela_raw = raw.get("vela").and_then(Value::as_object);
+    let vela = json!({
+        "vela_installed": vela_raw.and_then(|m| m.get("vela_installed")).and_then(Value::as_bool).unwrap_or(false),
+        "active_for_game": vela_raw.and_then(|m| m.get("active_for_game")).and_then(Value::as_bool).unwrap_or(false),
+        "model": vela_raw.and_then(|m| m.get("model")).and_then(Value::as_str).filter(|s| s.len() <= 64).map(Value::from).unwrap_or(Value::Null),
+        "vela_version": vela_raw.and_then(|m| m.get("vela_version")).and_then(Value::as_str).filter(|s| s.len() <= 32).map(Value::from).unwrap_or(Value::Null),
+        "mode": vela_raw.and_then(|m| m.get("mode")).and_then(Value::as_str).filter(|s| s.len() <= 32).map(Value::from).unwrap_or(Value::Null),
+    });
+    let details: Vec<Value> = raw.get("override_details").and_then(Value::as_array).map(|arr| {
+        arr.iter().filter_map(|item| {
+            let item = item.as_object()?;
+            if item.get("app_id").and_then(Value::as_u64) != Some(u64::from(appid)) { return None; }
+            Some(json!({
+                "app_id": appid,
+                "name": item.get("name").and_then(Value::as_str).unwrap_or("").chars().take(128).collect::<String>(),
+                "override_lsfg": item.get("override_lsfg").and_then(Value::as_bool).unwrap_or(false),
+                "override_sgsr": item.get("override_sgsr").and_then(Value::as_bool).unwrap_or(false),
+                "override_opt": item.get("override_opt").and_then(Value::as_bool).unwrap_or(false),
+                "profile": lsfg_project_profile(item.get("profile")?)?,
+            }))
+        }).collect()
+    }).unwrap_or_default();
+    let overrides: Vec<Value> = raw.get("overrides").and_then(Value::as_array)
+        .map(|a| a.iter().filter(|v| v.as_str() == Some(appid.to_string().as_str())).cloned().collect())
+        .unwrap_or_default();
+    Some(json!({
+        "app_id": appid,
+        "app_name": raw.get("app_name").and_then(Value::as_str).unwrap_or("").chars().take(128).collect::<String>(),
+        "running_app_id": appid,
+        "has_app_override": raw.get("has_app_override").and_then(Value::as_bool).unwrap_or(false),
+        "section_overrides": section_overrides,
+        "ui_language": raw.get("ui_language").and_then(Value::as_str).filter(|s| matches!(*s, "zh" | "en")).unwrap_or("zh"),
+        "runtime": runtime,
+        "dll": dll,
+        "vela": vela,
+        "vela_enhancer": json!({}),
+        "profile": profile,
+        "global_profile": global_profile,
+        "telemetry": lsfg_project_telemetry(raw.get("telemetry"), appid),
+        "cpu_boost": lsfg_project_cpu_boost(raw.get("cpu_boost")),
+        "thermal": lsfg_project_thermal(raw.get("thermal")),
+        "system_opt": lsfg_project_system_opt(raw.get("system_opt")),
+        "overrides": overrides,
+        "override_details": details,
+        "panel": lsfg_project_panel(raw.get("panel")),
+        "panel_frame_len_120": raw.get("panel_frame_len_120").filter(|v| v.is_number()).cloned().unwrap_or(Value::Null),
+    }))
+}
+
+/// Host-built snapshot for `get_panel_state([current_game])`. Pure file reads:
+/// no migration, no writes, no DLL scan, no Vela helper and no other game's
+/// profile. Returns `None` on any unexpected schema so the caller falls back
+/// to the existing native confirmation path instead of guessing.
+fn lsfg_snapshot_at(home: &std::path::Path, appid: u32) -> Option<Value> {
+    if appid == 0 { return None; }
+    let config = home.join(".config/lsfg-vk-sgsr");
+    if config.symlink_metadata().is_ok_and(|m| !m.is_dir()) { return None; }
+    let defaults: Value = serde_json::from_str(LSFG_DEFAULT_PROFILE).ok()?;
+    let global_raw = lsfg_read_json(&config.join("global.json"))?;
+    if global_raw.as_object()?.get("schema_version").and_then(Value::as_u64)? < LSFG_SCHEMA_VERSION {
+        // The plugin's own read would migrate this file. Never do that here.
+        return None;
+    }
+    let global = lsfg_sanitize(Some(&global_raw), &defaults);
+    let profiles = config.join("profiles");
+    if profiles.symlink_metadata().is_ok_and(|m| !m.is_dir()) { return None; }
+    let profile_raw = lsfg_read_json(&profiles.join(format!("{appid}.json")));
+    let (section_overrides, effective) = match profile_raw.as_ref() {
+        Some(raw) => {
+            let ov = lsfg_section_overrides(raw, &global);
+            let eff = lsfg_effective_for_app(raw, &global, &ov);
+            (ov, eff)
+        }
+        None => {
+            let mut ov = serde_json::Map::new();
+            for (sec, _) in LSFG_SECTIONS {
+                ov.insert(sec.into(), Value::Bool(false));
+            }
+            (ov, global.clone())
+        }
+    };
+    let has_override = section_overrides.values().any(|v| v.as_bool() == Some(true));
+    let profile = lsfg_project_profile(&effective)?;
+    let global_profile = lsfg_project_profile(&global)?;
+    let override_details = if has_override {
+        vec![json!({
+            "app_id": appid,
+            "name": "",
+            "override_lsfg": section_overrides.get("lsfg").and_then(Value::as_bool).unwrap_or(false),
+            "override_sgsr": section_overrides.get("sgsr").and_then(Value::as_bool).unwrap_or(false),
+            "override_opt": section_overrides.get("opt").and_then(Value::as_bool).unwrap_or(false),
+            "profile": profile,
+        })]
+    } else {
+        Vec::new()
+    };
+    let overrides = if has_override { vec![json!(appid.to_string())] } else { Vec::new() };
+    Some(json!({
+        "app_id": appid,
+        "app_name": "",
+        "running_app_id": appid,
+        "has_app_override": has_override,
+        "section_overrides": Value::Object(section_overrides),
+        "ui_language": global.get("ui_language").cloned().unwrap_or(json!("zh")),
+        "runtime": lsfg_runtime_status(home),
+        "dll": lsfg_dll_state(&effective),
+        "vela": lsfg_vela_state(home, appid),
+        "vela_enhancer": json!({}),
+        "profile": profile,
+        "global_profile": global_profile,
+        "telemetry": lsfg_live_telemetry(home, appid).unwrap_or(Value::Null),
+        "cpu_boost": json!({"supported": false, "active": false, "boosted_threads": []}),
+        "thermal": lsfg_project_thermal(None),
+        "system_opt": lsfg_system_snapshot(),
+        "overrides": overrides,
+        "override_details": override_details,
+        "panel": lsfg_unavailable_panel(),
+        "panel_frame_len_120": null,
+    }))
+}
+
+fn lsfg_snapshot(appid: u32) -> Option<Value> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)?;
+    lsfg_snapshot_at(&home, appid)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1415,6 +2112,7 @@ fn rpc<'a>(session: &'a Session, req: Request, approval: Approval, plugin: &Plug
     let source = plugin.name.as_str();
     let id = req.id;
     let current = scoped_game(info);
+    let lsfg_source = source == LSFG_PLUGIN;
     if guarded_rpc(&req.method, &req.args, info) {
         return Box::pin(async move { (id, Err(CallError::Service(t!("Permission denied")))) });
     }
@@ -1524,6 +2222,20 @@ fn rpc<'a>(session: &'a Session, req: Request, approval: Approval, plugin: &Plug
                 }
                 if let Some(n)=v["data"]["checked_at"].as_u64() { data["checked_at"]=n.into(); }
                 Ok(json!({"ok":true,"data":data}))
+            })
+        } else if lsfg_source && own
+            && matches!(method.as_str(), "get_panel_state" | "set_section_override" | "update_settings")
+        {
+            // Wave 50: the setters (and a natively confirmed getter) return a
+            // complete plugin state. Project it to the same current-game-only
+            // shape as the host snapshot: no other games, no paths, no
+            // hardware/telemetry fields the audited surface does not need.
+            res.and_then(|raw| {
+                let game = current
+                    .or_else(|| raw.get("app_id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()))
+                    .filter(|id| *id != 0);
+                game.and_then(|game| project_lsfg_state(&raw, game))
+                    .ok_or(CallError::Service(t!("Aurora service unavailable")))
             })
         } else { res };
         (id, res)
@@ -1648,6 +2360,24 @@ impl GrantState {
         )?;
         permit.matches_context(fence.generation(), target.running_appid, target.viewed_appid)
             .then_some(permit)
+    }
+
+    /// Wave 50: the host-side LSFG snapshot is only for the verified active
+    /// game in a live local view whose default (non-strict) policy epoch is
+    /// present. It never mints a Loader ticket, so there is nothing to spend
+    /// and no side-effectful plugin getter behind it.
+    fn lsfg_snapshot_game(&self, req: &Request, fence: &ContextFence) -> Option<u32> {
+        if !matches!(&req.target, RequestTarget::Loader)
+            || fence.closed
+            || fence.owner != Some(self.owner)
+            || self.policy_epoch.is_none()
+        {
+            return None;
+        }
+        let game = target_game(fence.target())?;
+        self.scope
+            .lsfg_panel_snapshot_eligible(self.owner, &self.plugin, &req.args, Some(game))
+            .then_some(game)
     }
 
     fn trusted_now(&self, req: &Request, trusted: &grants::SessionGrants) -> bool {
@@ -4314,6 +5044,24 @@ async fn serve<'a>(
                                     reply(write,id,Err(t!("Not approved"))).await?;
                                     continue;
                                 }
+                                // Wave 50: the default (non-strict) LSFG
+                                // capability reads a host-built, side-effect-free
+                                // snapshot for the confirmed current game. The
+                                // side-effectful plugin getter is never called on
+                                // this path; strict mode and every other shape
+                                // keep the native confirmation below.
+                                if !reviewed_power
+                                    && plugin_name == LSFG_PLUGIN
+                                    && req.method == "get_panel_state"
+                                    && let Some(game) = grants
+                                        .as_ref()
+                                        .and_then(|g| g.lsfg_snapshot_game(&req, &fence))
+                                    && let Some(value) = tokio::task::spawn_blocking(move || lsfg_snapshot(game))
+                                        .await.ok().flatten()
+                                {
+                                    reply(write, id, Ok(value)).await?;
+                                    continue;
+                                }
                                 let Some(pretty)=reviewable(&req.args) else{
                                     reply(write,id,Err(t!("Cannot review this request"))).await?;
                                     continue;
@@ -6429,5 +7177,246 @@ mod tests {
         assert!(fence.closed);
         assert!(!hub.has_active());
         assert_eq!(rx.try_recv().ok(), Some(native_modal::NativeModalOutcome::Cancelled));
+    }
+
+    fn wave50_tree(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    out.push((path.to_string_lossy().into_owned(), bytes));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, &mut out);
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn wave50_lsfg_snapshot_is_current_game_only() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let game = 553420u32;
+        let config = home.join(".config/lsfg-vk-sgsr");
+        fs::create_dir_all(config.join("profiles")).unwrap();
+        fs::create_dir_all(home.join(".local/share/lsfg-vk-sgsr")).unwrap();
+        fs::create_dir_all(home.join(".local/share/vulkan/implicit_layer.d")).unwrap();
+        let dll = home.join("lsfg-vk.dll");
+        fs::write(&dll, b"dll").unwrap();
+        let layer_so = home.join("layer.so");
+        fs::write(&layer_so, b"so").unwrap();
+        fs::write(
+            home.join(".local/share/lsfg-vk-sgsr/active.json"),
+            json!({"active_version": "v1", "layer_so": layer_so.to_string_lossy()}).to_string(),
+        ).unwrap();
+        fs::write(home.join(".local/share/vulkan/implicit_layer.d/VkLayer_LSFG_SGSR.json"), b"{}").unwrap();
+        let global = json!({
+            "schema_version": 3, "fg_enabled": true, "multiplier": 2, "ui_language": "en",
+            "dll_path": dll.to_string_lossy(), "sgsr_sharpness": 2.0, "thermal_target_c": 115,
+        });
+        fs::write(config.join("global.json"), global.to_string()).unwrap();
+        fs::write(config.join("profiles").join(format!("{game}.json")), json!({
+            "schema_version": 3, "fg_enabled": false, "multiplier": 3, "vela_active_hint": true,
+            "override_lsfg": true, "override_sgsr": false, "override_opt": false,
+        }).to_string()).unwrap();
+        fs::write(config.join("profiles/999999.json"), json!({
+            "schema_version": 3, "fg_enabled": false, "sgsr_sharpness": 1.5,
+            "override_lsfg": false, "override_sgsr": true, "override_opt": false,
+        }).to_string()).unwrap();
+        fs::create_dir_all(home.join(".cache/lsfg-vk-sgsr/live")).unwrap();
+        fs::write(home.join(".cache/lsfg-vk-sgsr/live/status-553420.json"), json!({
+            "app_id": "553420", "native_fps": 60.0, "output_fps": 120.0, "fg_active": true,
+        }).to_string()).unwrap();
+
+        let before = wave50_tree(home);
+        let state = lsfg_snapshot_at(home, game).expect("snapshot");
+        assert_eq!(state["app_id"], json!(game));
+        assert_eq!(state["running_app_id"], json!(game));
+        assert_eq!(state["has_app_override"], json!(true));
+        assert_eq!(state["section_overrides"], json!({"lsfg": true, "sgsr": false, "opt": false}));
+        assert_eq!(state["ui_language"], json!("en"));
+        assert_eq!(state["profile"]["fg_enabled"], json!(false));
+        assert_eq!(state["profile"]["multiplier"], json!(3));
+        assert_eq!(state["profile"]["vela_active_hint"], json!(true));
+        assert!(state["profile"].get("dll_path").is_none());
+        assert!(state["global_profile"].get("dll_path").is_none());
+        assert_eq!(state["global_profile"]["fg_enabled"], json!(true));
+        assert_eq!(state["global_profile"]["multiplier"], json!(2));
+        assert_eq!(state["runtime"]["ready"], json!(true));
+        assert_eq!(state["runtime"]["active_version"], json!("v1"));
+        assert!(state["runtime"].get("layer_so").is_none());
+        assert_eq!(state["dll"], json!({"found": true, "filename": "lsfg-vk.dll"}));
+        assert_eq!(state["telemetry"]["output_fps"], json!(120.0));
+        assert_eq!(state["overrides"], json!([game.to_string()]));
+        assert_eq!(state["override_details"].as_array().unwrap().len(), 1);
+        assert_eq!(state["override_details"][0]["app_id"], json!(game));
+        assert_eq!(state["override_details"][0]["profile"]["fg_enabled"], json!(false));
+        let serialized = serde_json::to_string(&state).unwrap();
+        assert!(!serialized.contains("999999"), "another game's profile leaked: {serialized}");
+        assert!(!serialized.contains("dll_path"));
+        assert!(!serialized.contains("layer_so"));
+        assert!(!serialized.contains("manifest_path"));
+        // No migration, no hint write, no live mirror write: the tree is identical.
+        assert_eq!(before, wave50_tree(home));
+
+        // A different game gets only its own snapshot; the runtime gates it to
+        // the host-confirmed active game before calling this.
+        let other = lsfg_snapshot_at(home, 999999).expect("other snapshot");
+        assert_eq!(other["app_id"], json!(999999));
+        assert_eq!(other["section_overrides"], json!({"lsfg": false, "sgsr": true, "opt": false}));
+        assert_eq!(other["profile"]["sgsr_sharpness"], json!(1.5));
+        assert!(other["override_details"].as_array().unwrap().iter().all(|d| d["app_id"] == json!(999999)));
+        assert!(!serde_json::to_string(&other).unwrap().contains("553420"));
+
+        // A game without a profile follows the global values and is not an override.
+        let plain = lsfg_snapshot_at(home, 123456).expect("plain snapshot");
+        assert_eq!(plain["has_app_override"], json!(false));
+        assert_eq!(plain["profile"]["fg_enabled"], json!(true));
+        assert_eq!(plain["override_details"], json!([]));
+
+        // 0 is never a valid capability target.
+        assert!(lsfg_snapshot_at(home, 0).is_none());
+
+        // An older global schema would be migrated by the plugin's own read.
+        // The snapshot refuses it and leaves the file untouched.
+        let before_old = fs::read(config.join("global.json")).unwrap();
+        fs::write(config.join("global.json"), json!({"schema_version": 2}).to_string()).unwrap();
+        let old_bytes = fs::read(config.join("global.json")).unwrap();
+        assert!(lsfg_snapshot_at(home, game).is_none());
+        assert_eq!(old_bytes, fs::read(config.join("global.json")).unwrap());
+        fs::write(config.join("global.json"), &before_old).unwrap();
+
+        // Missing global configuration is not guessed either.
+        fs::remove_file(config.join("global.json")).unwrap();
+        assert!(lsfg_snapshot_at(home, game).is_none());
+        fs::write(config.join("global.json"), &before_old).unwrap();
+
+        // The plugin's full reply is projected to the same current-game-only
+        // shape: other games, paths and unknown fields are dropped.
+        let mut raw = state.clone();
+        raw["override_details"].as_array_mut().unwrap().push(json!({
+            "app_id": 999999, "name": "Other", "override_lsfg": true, "override_sgsr": true,
+            "override_opt": true, "profile": {"fg_enabled": true, "dll_path": "/tmp/secret.dll"},
+        }));
+        raw["overrides"] = json!(["553420", "999999"]);
+        raw["profile"]["dll_path"] = json!("/tmp/secret.dll");
+        raw["runtime"]["layer_so"] = json!("/tmp/layer.so");
+        raw["vela_enhancer"] = json!({"wrapper": "/tmp/wrapper"});
+        raw["secret"] = json!("must not leak");
+        raw["telemetry"] = json!({"app_id": "999999", "output_fps": 99.0});
+        assert!(project_lsfg_state(&raw, 0).is_none());
+        assert!(project_lsfg_state(&raw, 999999).is_none(), "app_id must match the active game");
+        let projected = project_lsfg_state(&raw, game).expect("projected");
+        assert_eq!(projected["override_details"].as_array().unwrap().len(), 1);
+        assert_eq!(projected["override_details"][0]["app_id"], json!(game));
+        assert_eq!(projected["overrides"], json!([game.to_string()]));
+        assert!(projected.get("secret").is_none());
+        assert!(projected["profile"].get("dll_path").is_none());
+        assert!(projected["runtime"].get("layer_so").is_none());
+        assert_eq!(projected["telemetry"], Value::Null, "another game's telemetry is dropped");
+        assert_eq!(projected["vela_enhancer"], json!({}));
+        let text = serde_json::to_string(&projected).unwrap();
+        assert!(!text.contains("999999"));
+        assert!(!text.contains("secret"));
+    }
+
+    #[test]
+    fn wave50_lsfg_snapshot_policy_is_strict_and_context_bound() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let (mut plugin, bundle) = super::super::super::bundle::fixture_install(
+            &home, LSFG_PLUGIN, "1.0.4-motion862.research.2", true,
+        ).unwrap();
+        plugin.status = super::super::super::inventory::Status::Loaded;
+        plugin.loaded_version = Some("1.0.4-motion862.research.2".into());
+        let fingerprint = bundle.grant_fingerprint().unwrap();
+        let owner = 76561198077775054u64;
+        let game = 553420u32;
+        let scope = grants::test_view_scope(&tmp.path().join("config"), owner, &plugin, &fingerprint);
+        let info = json!({"runtime": {"running": true}, "viewedAppId": game, "game": {"appid": game}});
+        let fence = ContextFence::with_owner(&info, Some(owner));
+        let view = ViewGen::new();
+        let bundle = Arc::new(bundle);
+        let grant = GrantState {
+            owner, plugin: plugin.clone(), bundle: Arc::clone(&bundle), fingerprint: fingerprint.clone(),
+            scope: scope.clone(), policy_epoch: Some(Some(1)),
+        };
+        let strict = GrantState { policy_epoch: None, ..grant.clone() };
+        let get = Request { id: 1, method: "get_panel_state".into(), args: vec![json!(game)], target: RequestTarget::Loader };
+        let set = Request {
+            id: 2, method: "set_section_override".into(),
+            args: vec![json!(game), json!("lsfg"), json!(true), json!(game)], target: RequestTarget::Loader,
+        };
+        let update = Request {
+            id: 3, method: "update_settings".into(),
+            args: vec![json!(game), json!({"fg_enabled": false}), json!(false), json!("lsfg"), json!(game)],
+            target: RequestTarget::Loader,
+        };
+        let req = |method: &str, args: Vec<Value>| Request {
+            id: 9, method: method.into(), args, target: RequestTarget::Loader,
+        };
+
+        // Getter: host snapshot for the same active game only, never a ticket.
+        assert_eq!(grant.lsfg_snapshot_game(&get, &fence), Some(game));
+        assert!(grant.policy_action(&get, &fence, &view).is_none());
+        for args in [vec![json!(0)], vec![json!(game + 1)], vec![], vec![json!(game), json!(game)]] {
+            let req = req("get_panel_state", args);
+            assert_eq!(grant.lsfg_snapshot_game(&req, &fence), None);
+        }
+        // Strict mode withholds the policy epoch: no snapshot and no action.
+        assert_eq!(strict.lsfg_snapshot_game(&get, &fence), None);
+        assert!(strict.policy_action(&set, &fence, &view).is_none());
+        assert!(strict.policy_action(&update, &fence, &view).is_none());
+        // The action ties are the two exact setter shapes only.
+        let permit = grant.policy_action(&set, &fence, &view).expect("set permit");
+        assert!(permit.revalidate());
+        assert!(grant.policy_action(&update, &fence, &view).is_some());
+        let bad = [
+            req("set_section_override", vec![json!(game), json!("lsfg"), json!(false), json!(game)]),
+            req("set_section_override", vec![json!(game + 1), json!("lsfg"), json!(true), json!(game + 1)]),
+            req("set_section_override", vec![json!(game), json!("lsfg"), json!(true), json!(game + 1)]),
+            req("set_section_override", vec![json!(0), json!("lsfg"), json!(true), json!(0)]),
+            req("update_settings", vec![json!(game), json!({"fg_enabled": false}), json!(true), json!("lsfg"), json!(game)]),
+            req("update_settings", vec![json!(game), json!({"fg_enabled": false, "multiplier": 3}), json!(false), json!("lsfg"), json!(game)]),
+            req("update_settings", vec![json!(game), json!({"dll_path": "/tmp/x.dll"}), json!(false), json!("lsfg"), json!(game)]),
+            req("update_settings", vec![json!(game), json!({"fg_enabled": false}), json!(false), json!("sgsr"), json!(game)]),
+        ];
+        for req in &bad {
+            assert!(grant.policy_action(req, &fence, &view).is_none(), "{:?}", req.args);
+        }
+        // A view generation bump kills the existing permit.
+        view.advance();
+        assert!(!permit.revalidate());
+        assert!(grant.policy_action(&set, &fence, &view).is_some(), "new view mints fresh");
+
+        // Cross-game context, missing game, owner mismatch and a closed fence
+        // never inherit the capability.
+        let other_game = ContextFence::with_owner(
+            &json!({"runtime": {"running": true}, "viewedAppId": game + 1, "game": {"appid": game + 1}}), Some(owner));
+        assert_eq!(grant.lsfg_snapshot_game(&get, &other_game), None);
+        assert!(grant.policy_action(&set, &other_game, &view).is_none());
+        let mismatch = ContextFence::with_owner(
+            &json!({"runtime": {"running": true}, "viewedAppId": game + 1, "game": {"appid": game}}), Some(owner));
+        assert_eq!(grant.lsfg_snapshot_game(&get, &mismatch), None);
+        let idle = ContextFence::with_owner(&json!({"runtime": {"running": false}}), Some(owner));
+        assert_eq!(grant.lsfg_snapshot_game(&get, &idle), None);
+        let other_owner = ContextFence::with_owner(&info, Some(owner + 1));
+        assert_eq!(grant.lsfg_snapshot_game(&get, &other_owner), None);
+        assert!(grant.policy_action(&set, &other_owner, &view).is_none());
+        let mut closed = ContextFence::with_owner(&info, Some(owner));
+        closed.closed = true;
+        assert_eq!(grant.lsfg_snapshot_game(&get, &closed), None);
+        assert!(grant.policy_action(&set, &closed, &view).is_none());
+        // The old explicit-review classification remains in place.
+        assert!(standard::HostSafetyPolicy::is_non_readonly_getter(LSFG_PLUGIN, "get_panel_state"));
+        assert_eq!(standard::HostSafetyPolicy::session_access(LSFG_PLUGIN, "get_panel_state", &[json!(game)], true), Access::Confirm);
     }
 }
