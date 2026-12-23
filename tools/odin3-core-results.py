@@ -28,7 +28,9 @@ REQUIRED = {
         "session::login_events::tests::pending_saves_retire_even_when_the_same_account_signs_in_again",
         "session::workshop_commands_and_replies_are_bound_to_the_connection",
         "workshop::workshop_details_must_belong_to_the_requested_game",
-        "launch::odin_native::tests::only_recognized_dynamic_arm_interpreter_is_probed"
+        "launch::odin_native::tests::only_recognized_dynamic_arm_interpreter_is_probed",
+        "launch::tests::vela_launch_imports_only_fixed_qadsh29_scalars_in_either_prefix_form",
+        "launch::tests::vela_launch_rejects_ambiguous_and_out_of_domain_imports"
     ],
     "aurora": [
         "builtin::settings_controller::explicit_controller_never_follows_a_reused_slot",
@@ -41,7 +43,10 @@ REQUIRED = {
         "offline_ui::pending_saves_survive_a_missing_catalog_without_exposing_other_logins",
         "bigpicture::quick_access::decky::grants::tests::local_action_capability_manifest_is_exact_for_the_five_authorized_plugins",
         "bigpicture::quick_access::decky::grants::tests::local_action_permit_is_single_use_context_bound_and_revocation_aware",
-        "bigpicture::quick_access::decky::loader::standard::tests::local_action_permit_is_spent_once_and_duplicates_or_revocation_never_reach_the_loader"
+        "bigpicture::quick_access::decky::loader::standard::tests::local_action_permit_is_spent_once_and_duplicates_or_revocation_never_reach_the_loader",
+        "bigpicture::qa_state::workshop_qa_tests::workshop_qa_respects_private_and_overlay_gates",
+        "bigpicture::screens::workshop::tests::workshop_qa_focus_tracks_confirm_and_return",
+        "bigpicture::system::armada_power::tests::parallel_armada_profile_requests_are_isolated"
     ],
     "video": [
         "tests::empty_decode_cannot_loop_or_report_success",

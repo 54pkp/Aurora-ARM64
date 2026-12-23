@@ -234,7 +234,7 @@ jobs:
           node build.mjs
           node --test services/services.test.mjs services/preview.test.mjs ui/locale.test.mjs ui/ui.test.mjs keyboard.test.mjs \
             transport.test.mjs requests.test.mjs transport-lifecycle.test.mjs requests-lifecycle.test.mjs \
-            transport-bridge.test.mjs contexts.test.mjs
+            transport-bridge.test.mjs contexts.test.mjs host.test.mjs
           python3 -I -B test_bridge_lifecycle.py
           sh -n stage-host
           sh -n start-host
@@ -543,6 +543,7 @@ jobs:
           python3 -I -B tools/test_odin3_decky_capabilities.py
           python3 -B tools/test_odin3_decky_preview.py
           python3 -B tools/test_odin3_compositor_compare.py
+          python3 -B tools/test_odin3_compositor_bench.py
           python3 -B tools/test_odin3_power_window.py
           python3 -B tools/test_odin3_virtual_timing.py
           python3 -B tools/test_odin3_plan.py
@@ -625,7 +626,8 @@ jobs:
             definition_framing_preserves_utf8_properties compatibility_build_requires_the_windows_entry_on_disk \
             verification_targets_require_unambiguous_overlaps session::odin_verify::tests:: \
             move_source_must_survive move_staging_replacement cloud::ownership::cloud_ownership move_cleanup_ move_cancel_after_publication move_rollback_keeps move_game_ \
-            vela_launch_token_is_a_single_checked_assignment vela_child_only_merge_respects_explicit_options_and_does_not_rewrite_argv \
+            vela_launch_imports_only_fixed_qadsh29_scalars_in_either_prefix_form vela_launch_rejects_ambiguous_and_out_of_domain_imports \
+            vela_child_only_merge_respects_explicit_options_and_does_not_rewrite_argv \
             vela_exact_account_and_app_reload_reaches_only_the_intended_child exact_app_launch_options_rejects_duplicate_hierarchy_and_rows)
           checked net -p net --lib -- connection::tests::cm_stages_
           for pkg in local client depot; do
