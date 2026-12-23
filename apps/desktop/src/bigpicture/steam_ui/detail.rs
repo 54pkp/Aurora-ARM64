@@ -1294,9 +1294,76 @@ fn detail_is_default_hero(app: AppId, uri: &str) -> bool {
         .is_some_and(|path| path == format!("{app}/library_hero.jpg"))
 }
 
+const DETAIL_BLUR_MAX_BYTES: usize = 2 * 1024 * 1024;
+const DETAIL_BLUR_MAX_WIDTH: u32 = 1024;
+const DETAIL_BLUR_MAX_HEIGHT: u32 = 512;
+
+fn detail_blur_dimensions_allowed(w: u32, h: u32) -> bool {
+    w > h && h > 0 && w <= DETAIL_BLUR_MAX_WIDTH && h <= DETAIL_BLUR_MAX_HEIGHT
+}
+
+/// Check the bounded PNG chunk framing before handing bytes to the decoder.
+/// A reflection is one image, not an animated APNG or a partial payload. The
+/// decoder still performs its normal image validation; this gate only restricts
+/// the admitted media contract.
+fn detail_blur_static_png(bytes: &[u8]) -> Option<()> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return None; }
+    let mut offset = 8usize;
+    loop {
+        let header = bytes.get(offset..offset.checked_add(8)?)?;
+        let length = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
+        let end = offset.checked_add(12)?.checked_add(length)?;
+        if end > bytes.len() { return None; }
+        let kind = &header[4..];
+        if offset == 8 {
+            if kind != b"IHDR" || length != 13 { return None; }
+            let dim = bytes.get(offset+8..offset+16)?;
+            let w = u32::from_be_bytes(dim[..4].try_into().ok()?);
+            let h = u32::from_be_bytes(dim[4..].try_into().ok()?);
+            if !detail_blur_dimensions_allowed(w, h) { return None; }
+        }
+        if kind == b"acTL" || kind == b"fcTL" || kind == b"fdAT" {
+            return None;
+        }
+        if kind == b"IEND" {
+            return (length == 0 && end == bytes.len()).then_some(());
+        }
+        offset = end;
+    }
+}
+
+fn detail_decode_blur_bytes(bytes: &[u8]) -> Option<egui::ColorImage> {
+    if bytes.len() > DETAIL_BLUR_MAX_BYTES { return None; }
+    // Steam cache .jpg names are slot metadata, not an encoding guarantee.
+    let format = if bytes.starts_with(b"\xff\xd8\xff") {
+        image::ImageFormat::Jpeg
+    } else {
+        detail_blur_static_png(bytes)?;
+        image::ImageFormat::Png
+    };
+    let reader = || {
+        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(DETAIL_BLUR_MAX_WIDTH);
+        limits.max_image_height = Some(DETAIL_BLUR_MAX_HEIGHT);
+        limits.max_alloc = Some(16 * 1024 * 1024);
+        reader.limits(limits);
+        reader
+    };
+    // Reject wrong orientation or excessive dimensions before full raster
+    // allocation; preserve the same bounded decoder on the actual decode.
+    let (w, h) = reader().into_dimensions().ok()?;
+    if !detail_blur_dimensions_allowed(w, h) { return None; }
+    let image = reader().decode().ok()?.into_rgba8();
+    if image.dimensions() != (w,h) { return None; }
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize], image.as_raw(),
+    ))
+}
+
 fn detail_real_blur_image(root: &Path, app: AppId) -> Option<egui::ColorImage> {
     use std::io::Read;
-    const MAX_BYTES: u64 = 2 * 1024 * 1024;
+    if app == 0 || !root.is_absolute() { return None; }
     let plain_dir = |path: &Path| path.symlink_metadata().is_ok_and(|meta| {
         meta.is_dir() && !local::is_symlink_or_reparse(&meta)
     });
@@ -1304,34 +1371,19 @@ fn detail_real_blur_image(root: &Path, app: AppId) -> Option<egui::ColorImage> {
     let cache = appcache.join("librarycache");
     if !plain_dir(&appcache) || !plain_dir(&cache) { return None; }
     let app_dir = cache.join(app.to_string());
+    let regular_bounded = |meta: &std::fs::Metadata| {
+        meta.is_file() && !local::is_symlink_or_reparse(meta)
+            && meta.len() <= DETAIL_BLUR_MAX_BYTES as u64
+    };
     let decode = |path: &Path| {
-        let meta = path.symlink_metadata().ok()?;
-        if !meta.is_file() || local::is_symlink_or_reparse(&meta) || meta.len() > MAX_BYTES {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        std::fs::File::open(path).ok()?.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() as u64 > MAX_BYTES { return None; }
-        // A Steam cache .jpg name is slot metadata, not necessarily the
-        // encoding. Admit only an actual PNG/JPEG signature.
-        let format = if bytes.starts_with(b"\xff\xd8\xff") {
-            image::ImageFormat::Jpeg
-        } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            image::ImageFormat::Png
-        } else {
-            return None;
-        };
-        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(1024);
-        limits.max_image_height = Some(512);
-        limits.max_alloc = Some(16 * 1024 * 1024);
-        reader.limits(limits);
-        let image = reader.decode().ok()?.into_rgba8();
-        let (w, h) = image.dimensions();
-        (w > h && h > 0).then(|| {
-            egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], image.as_raw())
-        })
+        if !regular_bounded(&path.symlink_metadata().ok()?) { return None; }
+        let file = std::fs::File::open(path).ok()?;
+        // Recheck the opened handle. A changed file cannot bypass the cap.
+        let opened = file.metadata().ok()?;
+        if !regular_bounded(&opened) { return None; }
+        let mut bytes = Vec::with_capacity(opened.len() as usize);
+        file.take(DETAIL_BLUR_MAX_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
+        detail_decode_blur_bytes(&bytes)
     };
     plain_dir(&app_dir).then(|| decode(&app_dir.join("library_hero_blur.jpg"))).flatten()
         .or_else(|| decode(&cache.join(format!("{app}_library_hero_blur.jpg"))))
@@ -3023,6 +3075,75 @@ mod tests {
         assert!(cards[1].top() > cards[0].bottom());
         assert!(cards.iter().all(|card| card.right() <= narrow.right()));
         assert!(detail_friend_card_rects(area, 6, f32::NAN).is_empty());
+    }
+
+    // Minimal in-memory codec samples and per-test temporary files only.
+    // None of these pixels are a visual fixture or ever enter the publisher
+    // asset manifest, golden renderer, or an actual Steam cache.
+    fn detail_blur_codec_sample(w: u32, h: u32, format: image::ImageFormat) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(w,h).write_to(&mut out, format).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn w52ag_blur_codec_gate_rejects_animation_damage_orientation_and_limits() {
+        let png = detail_blur_codec_sample(8, 3, image::ImageFormat::Png);
+        let jpeg = detail_blur_codec_sample(8, 3, image::ImageFormat::Jpeg);
+        assert_eq!(detail_decode_blur_bytes(&png).unwrap().size, [8,3]);
+        assert_eq!(detail_decode_blur_bytes(&jpeg).unwrap().size, [8,3]);
+        assert!(detail_decode_blur_bytes(b"not an image").is_none());
+        assert!(detail_decode_blur_bytes(&png[..png.len()-1]).is_none());
+        assert!(detail_decode_blur_bytes(&jpeg[..3]).is_none());
+        let mut trailing = png.clone();
+        trailing.push(0);
+        assert!(detail_decode_blur_bytes(&trailing).is_none());
+        for format in [image::ImageFormat::Png,image::ImageFormat::Jpeg] {
+            for (w,h) in [(3,8),(8,8),(DETAIL_BLUR_MAX_WIDTH+1,2),
+                          (DETAIL_BLUR_MAX_WIDTH,DETAIL_BLUR_MAX_HEIGHT+1)] {
+                assert!(detail_decode_blur_bytes(&detail_blur_codec_sample(w,h,format)).is_none());
+            }
+        }
+        assert!(!detail_blur_dimensions_allowed(9,0));
+        let mut oversized = png.clone();
+        oversized.resize(DETAIL_BLUR_MAX_BYTES+1,0);
+        assert!(detail_decode_blur_bytes(&oversized).is_none());
+
+        // An APNG control marker in an otherwise correctly framed PNG is
+        // rejected by the slot gate before the decoder is even invoked.
+        let mut animated = png.clone();
+        let marker = [0,0,0,8,b'a',b'c',b'T',b'L',0,0,0,2,0,0,0,0,0,0,0,0];
+        let first_chunk_end = 8 + 12 + 13; // signature + IHDR frame
+        drop(animated.splice(first_chunk_end..first_chunk_end, marker));
+        assert!(detail_blur_static_png(&animated).is_none());
+        assert!(detail_decode_blur_bytes(&animated).is_none());
+    }
+
+    #[test]
+    fn w52ag_blur_slot_never_reads_another_app_or_the_clear_hero() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cache = root.join("appcache/librarycache");
+        let app = cache.join("553420");
+        let other = cache.join("70300");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let small = detail_blur_codec_sample(8,3,image::ImageFormat::Png);
+        let modern = detail_blur_codec_sample(16,6,image::ImageFormat::Jpeg);
+        std::fs::write(app.join("library_hero.jpg"), &small).unwrap();
+        std::fs::write(other.join("library_hero_blur.jpg"), &modern).unwrap();
+        std::fs::write(cache.join("70300_library_hero_blur.jpg"), &small).unwrap();
+        assert!(detail_real_blur_image(root,553420).is_none());
+        assert!(detail_real_blur_image(root,0).is_none());
+        assert!(detail_real_blur_image(Path::new("relative-cache"),553420).is_none());
+
+        // Only the selected AppID's explicit independent legacy slot wins.
+        std::fs::write(cache.join("553420_library_hero_blur.jpg"), &small).unwrap();
+        assert_eq!(detail_real_blur_image(root,553420).unwrap().size,[8,3]);
+        std::fs::write(app.join("library_hero_blur.jpg"), b"corrupt").unwrap();
+        assert_eq!(detail_real_blur_image(root,553420).unwrap().size,[8,3]);
+        std::fs::write(app.join("library_hero_blur.jpg"), &modern).unwrap();
+        assert_eq!(detail_real_blur_image(root,553420).unwrap().size,[16,6]);
     }
 
     #[test]
