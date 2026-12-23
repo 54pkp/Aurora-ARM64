@@ -513,57 +513,9 @@ fn draw_inner_with_art(
         return draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, None);
     }
 
-    // 3. Real focused-game Hero behind the header, with a neutral canvas
-    // while the new source is pending. Idle/covered layout keeps its ambient art.
-    let focused_game_idx = model.carousel.iter().position(|c| bp.focus.current == Some(c.focus_id));
-    let active_app = model.carousel[focused_game_idx.unwrap_or(0)].app_id;
-    bp.bg_want = Some(active_app);
-    let focus_wash = if input.odin_recents && ui.is_enabled() {
-        home_focus_wash_rect(&layout, view, focused_game_idx, s)
-    } else {
-        None
-    };
-    let show_heading = show_recents_heading(input.odin_recents, model.installed_ready, view.top() - top);
-    let odin_resting = ui.is_enabled() && !show_heading;
-    let backdrop_uri = match backdrop {
-        HomeBackdropStyle::Off => None,
-        HomeBackdropStyle::Live if focused_game_idx.is_some() && ui.is_enabled() => {
-            let hero = Rect::from_min_size(
-                pos2(view.left(), full_top), vec2(view.width(), view.height() + header_h),
-            );
-            if !hero.intersect(ui.clip_rect()).is_positive() && focus_wash.is_none() {
-                None
-            } else {
-                let sources = gap15::hero_urls(ui, portrait_art.map(|(root, rt, _)| (root, rt)), active_app);
-                paint_focused_home_hero(ui, hero, &sources, focus_wash)
-            }
-        }
-        HomeBackdropStyle::Ambient | HomeBackdropStyle::Live => {
-            let hero = home_hero_bounds(view, full_top, s);
-            let remote = art::hero(active_app);
-            let header = art::header(active_app);
-            paint_home_ambient(ui, hero, &[&remote, &header], focus_wash)
-        }
-    };
-    sync_home_backdrop(ui.ctx(), &mut bp.home_backdrop, backdrop_uri);
+
     // 4. Recent Games Carousel: wide first, portraits, then GoToLibrary.
     let carousel_scroll_x = bp.scroller("steam-home-carousel").pos;
-
-    // The heading's space stays reserved. Not painting this label on the
-    // normal first screen cannot move the games or their hit areas.
-    // This is only the first-card News heading rule, not an artwork gate.
-    let gap16_featured = news_unit.filter(|_| focused_game_idx == Some(0) && view.top() - top <= 1.0);
-    if show_heading || gap16_featured.is_some() {
-        paint::line(
-            ui.painter(),
-            layout.header_rect.left_center(),
-            Align2::LEFT_CENTER,
-            t!("Recent Games|home"),
-            gap16_featured.map_or_else(|| w::font_bold(20.0 * s), |u| w::font_semibold(34.0*u)),
-            if gap16_featured.is_some() { Color32::from_rgb(181,183,186) } else { SpPalette::HIGH_EMPHASIS },
-            layout.header_rect.width(),
-        );
-    }
 
     let clip = ui.clip_rect();
     let extent = (layout.strip_rect.size(), layout.content_width);
@@ -618,6 +570,56 @@ fn draw_inner_with_art(
             });
         }
         registered.push((*card_layout, focus_id, hit));
+    }
+
+    // Resolve the backdrop after focus registration. Hover/click takes focus
+    // inside Focus::item, so reading it earlier paints the previous game for
+    // one frame. A pending new Hero must leave the canvas neutral that frame.
+    let focused_game_idx = model.carousel.iter().position(|c| bp.focus.current == Some(c.focus_id));
+    let active_app = model.carousel[focused_game_idx.unwrap_or(0)].app_id;
+    bp.bg_want = Some(active_app);
+    let focus_wash = if input.odin_recents && ui.is_enabled() {
+        home_focus_wash_rect(&layout, view, focused_game_idx, s)
+    } else {
+        None
+    };
+    let show_heading = show_recents_heading(input.odin_recents, model.installed_ready, view.top() - top);
+    let odin_resting = ui.is_enabled() && !show_heading;
+    let backdrop_uri = match backdrop {
+        HomeBackdropStyle::Off => None,
+        HomeBackdropStyle::Live if focused_game_idx.is_some() && ui.is_enabled() => {
+            let hero = Rect::from_min_size(
+                pos2(view.left(), full_top), vec2(view.width(), view.height() + header_h),
+            );
+            if !hero.intersect(ui.clip_rect()).is_positive() && focus_wash.is_none() {
+                None
+            } else {
+                let sources = gap15::hero_urls(ui, portrait_art.map(|(root, rt, _)| (root, rt)), active_app);
+                paint_focused_home_hero(ui, hero, &sources, focus_wash)
+            }
+        }
+        HomeBackdropStyle::Ambient | HomeBackdropStyle::Live => {
+            let hero = home_hero_bounds(view, full_top, s);
+            let remote = art::hero(active_app);
+            let header = art::header(active_app);
+            paint_home_ambient(ui, hero, &[&remote, &header], focus_wash)
+        }
+    };
+    sync_home_backdrop(ui.ctx(), &mut bp.home_backdrop, backdrop_uri);
+    // The heading's space stays reserved. Not painting this label on the
+    // normal first screen cannot move the games or their hit areas.
+    // This is only the first-card News heading rule, not an artwork gate.
+    let gap16_featured = news_unit.filter(|_| focused_game_idx == Some(0) && view.top() - top <= 1.0);
+    if show_heading || gap16_featured.is_some() {
+        paint::line(
+            ui.painter(),
+            layout.header_rect.left_center(),
+            Align2::LEFT_CENTER,
+            t!("Recent Games|home"),
+            gap16_featured.map_or_else(|| w::font_bold(20.0 * s), |u| w::font_semibold(34.0*u)),
+            if gap16_featured.is_some() { Color32::from_rgb(181,183,186) } else { SpPalette::HIGH_EMPHASIS },
+            layout.header_rect.width(),
+        );
     }
 
     // Horizontal pointer wheel scrolling over the carousel strip.
@@ -3088,6 +3090,58 @@ mod tests {
             }).collect();
             assert_eq!(painted, if ready { vec![egui::TextureId::Managed(100 + i as u64)] } else { vec![] });
         }
+    }
+
+    #[test]
+    fn home_pointer_focus_switch_never_paints_previous_hero_for_one_frame() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        let model = sample_home_model(HomeTab::WhatsNew);
+        let ids = [model.carousel[0].focus_id, model.carousel[1].focus_id];
+        let urls = [0, 1].map(|i| home_hero_uri(&art::hero(model.carousel[i].app_id)));
+        let loader = std::sync::Arc::new(HeroTestLoader {
+            assets: std::sync::Mutex::new(vec![
+                (urls[0].clone(), HeroTestState::Ready(110)),
+                (urls[1].clone(), HeroTestState::Pending),
+            ]),
+            calls: Default::default(),
+        });
+        ctx.add_texture_loader(loader.clone());
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(ids[0]);
+
+        let step = |bp: &mut BigPicture, now, events, expected: usize, ready| {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(screen);
+                    bp.focus.begin(ui, None, false);
+                    let (_, action) = draw_inner_with_art(bp, ui, HomeDrawInput {
+                        view, top: view.top(), scale: 1.5, now, lb: false, rb: false, start: false,
+                        glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
+                    }, &model, HomeBackdropStyle::Live, None, None);
+                    assert_eq!(action, None);
+                },
+            );
+            out.textures_delta.clear();
+            assert_eq!(bp.focus.current, Some(ids[expected]));
+            assert_eq!(bp.bg_want, Some(model.carousel[expected].app_id));
+            assert_eq!(bp.home_backdrop.as_deref(), Some(urls[expected].as_str()));
+            let painted: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                Shape::Mesh(m) if matches!(m.texture_id, egui::TextureId::Managed(110 | 111))
+                    && m.vertices.iter().any(|v| v.pos.y < view.top()) => Some(m.texture_id),
+                _ => None,
+            }).collect();
+            assert_eq!(painted, if ready { vec![egui::TextureId::Managed(110 + expected as u64)] } else { vec![] });
+        };
+        step(&mut bp, 1.0, vec![egui::Event::PointerMoved(view.left_top())], 0, true);
+        let second = ctx.read_response(ids[1]).expect("second game card").interact_rect.center();
+        step(&mut bp, 2.0, vec![egui::Event::PointerMoved(second)], 1, false);
+        loader.assets.lock().unwrap()[1].1 = HeroTestState::Ready(111);
+        step(&mut bp, 2.1, vec![], 1, true);
+        let first = ctx.read_response(ids[0]).expect("first game card").interact_rect.center();
+        step(&mut bp, 3.0, vec![egui::Event::PointerMoved(first)], 0, true);
     }
 
     #[test]
