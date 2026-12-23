@@ -16,11 +16,11 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
         // Only ARM retires queue/history on a direct account replacement.
         // The projection receives no Ctx, actions, or command sender.
         if demo { return unavailable(); }
+        if let Err(status) = owner_ready(state) { return summary(status); }
         let held = &state.held;
-        if let Err(status) = ready(state, held.catalog_ready,
-            crate::builtin::downloads::held_ui::warning(held))
-        {
-            return summary(status);
+        let warning = crate::builtin::downloads::held_ui::warning(held);
+        if let Err(status) = ready(state, held.catalog_ready) {
+            return disclose_warning(summary(status), warning, false, state.online());
         }
         let held_rows = fold_holds(held.rows.iter().map(|row| {
             (row.request.app_id, hold_tag(&row.reason))
@@ -30,7 +30,8 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
             pause: PauseHint::from_snapshot(held.paused_for_game(id),
                 held.paused.as_ref().is_some_and(|(app, _)| *app == id)),
         });
-        project_details(state, &held_rows, worker, |bytes| downloads.tv_rate(bytes))
+        let rows = project_details(state, &held_rows, worker, |bytes| downloads.tv_rate(bytes));
+        disclose_warning(rows, warning, true, state.online())
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     {
@@ -51,7 +52,7 @@ fn summary(value: &str) -> Vec<Row> {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn ready(state: &client::State, catalog_ready: bool, warning: Option<&'static str>) -> Result<(), &'static str> {
+fn owner_ready(state: &client::State) -> Result<(), &'static str> {
     use client::state::Phase::{Connecting, Guard, LoggedIn, Qr};
     if matches!(&state.phase, Connecting | Qr(_) | Guard(_)) {
         return Err(t!("Loading…"));
@@ -59,9 +60,12 @@ fn ready(state: &client::State, catalog_ready: bool, warning: Option<&'static st
     if state.phase != LoggedIn || state.steam_id == 0 || state.account == "demo" {
         return Err(t!("Unavailable"));
     }
-    if let Some(message) = warning {
-        return Err(message);
-    }
+    Ok(())
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn ready(state: &client::State, catalog_ready: bool) -> Result<(), &'static str> {
+    owner_ready(state)?;
     if matches!(state.link, client::Link::Reconnecting { .. }) {
         return Err(t!("Reconnecting…"));
     }
@@ -72,6 +76,25 @@ fn ready(state: &client::State, catalog_ready: bool, warning: Option<&'static st
         return Err(t!("Loading…"));
     }
     Ok(())
+}
+
+// Persistence health and live observations are different evidence. A real
+// warning makes the whole saved queue uncertain, but does not erase a valid
+// owner-scoped worker, verification or queued row. While the account/transport
+// gate is pending, retain its status and do not project any task rows.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn disclose_warning(
+    mut rows: Vec<Row>, warning: Option<&str>, projected: bool, online: bool,
+) -> Vec<Row> {
+    if let Some(message) = warning {
+        if projected {
+            // Suppress the no-active assertion and complete-looking preview
+            // count: the saved denominator cannot be established.
+            rows[0] = info(t!("Downloads"), if online { t!("Unknown") } else { t!("Offline") });
+        }
+        rows.insert(1, info(t!("Status"), message));
+    }
+    rows
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -159,6 +182,48 @@ impl PauseHint {
 #[derive(Clone, Copy)]
 struct WorkerView { id: AppId, pause: PauseHint }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AmountKind { Network, Disk }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ObservedAmount { kind: AmountKind, done: u64, total: u64 }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn observed_amount(d: &DownloadStatus) -> Option<ObservedAmount> {
+    // The planner accumulates both totals while Checking; neither is a
+    // finalized denominator then. Finishing is manifest publication, not a
+    // completed transfer. Raw relaxed atomics can also briefly disagree.
+    if d.error.is_some() { return None; }
+    let (kind, done, total) = match d.phase {
+        Phase::Downloading if d.download_total > 0 =>
+            (AmountKind::Network, d.downloaded, d.download_total),
+        Phase::Downloading if d.downloaded == 0 =>
+            (AmountKind::Disk, d.disk_done, d.disk_total),
+        Phase::Verifying => (AmountKind::Disk, d.disk_done, d.disk_total),
+        _ => return None,
+    };
+    // Unlike shown(), do not clamp an inconsistent numerator to a false 100%.
+    (total > 0 && done <= total).then_some(ObservedAmount { kind, done, total })
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ObservedAmount {
+    fn label(self) -> String {
+        let axis = match self.kind { AmountKind::Network => t!("Network"), AmountKind::Disk => t!("Disk") };
+        let percent = u128::from(self.done) * 100 / u128::from(self.total);
+        format!("{axis} {percent}% · {} / {}", ui::bytes(self.done), ui::bytes(self.total))
+    }
+
+    fn eta_minutes(self, wire: u64) -> Option<u64> {
+        if self.kind != AmountKind::Network || wire == 0 || self.done == self.total {
+            return None;
+        }
+        Some((self.total - self.done).div_ceil(wire).div_ceil(60))
+    }
+}
+
 #[cfg(test)]
 fn active_value(d: &DownloadStatus, online: bool, rate: &impl Fn(u64) -> String) -> String {
     active_with_hint(d, online, PauseHint::None, rate)
@@ -177,16 +242,11 @@ fn active_with_hint(d: &DownloadStatus, online: bool, hint: PauseHint, rate: &im
     } else {
         i18n::tr_dyn(d.activity())
     };
-    let (done, total) = d.shown();
-    let progress = if total > 0 {
-        let percent = u128::from(done) * 100 / u128::from(total);
-        format!("{percent}% · {} / {}", ui::bytes(done), ui::bytes(total))
-    } else {
-        t!("Unknown").to_owned()
-    };
+    let amount = observed_amount(d);
+    let progress = amount.map_or_else(|| t!("Unknown").to_owned(), ObservedAmount::label);
     // The worker's policy/storage pause can be published before its
     // DownloadStatus counters drain. Never present old live rates or ETA.
-    let (net, disk) = if hint == PauseHint::None {
+    let (net, disk) = if hint == PauseHint::None && d.phase != Phase::Finishing {
         crate::builtin::downloads::live_rates(d, online)
     } else {
         (0, 0)
@@ -194,9 +254,7 @@ fn active_with_hint(d: &DownloadStatus, online: bool, hint: PauseHint, rate: &im
     let network = if net > 0 { rate(net) } else { t!("Unknown").to_owned() };
     let disk = if online && disk > 0 { format!("{}/s", ui::bytes(disk)) } else { t!("Unknown").to_owned() };
     let mut value = format!("{activity} · {progress}\n{} {network} · {} {disk}", t!("Network"), t!("Disk"));
-    let wire_left = d.download_total.saturating_sub(d.downloaded);
-    if net > 0 && wire_left > 0 {
-        let minutes = wire_left.div_ceil(net).div_ceil(60);
+    if let Some(minutes) = amount.and_then(|v| v.eta_minutes(net)) {
         value.push_str(&format!(" · {}", t!("{time} left", time = ui::playtime(minutes))));
     }
     value
@@ -302,20 +360,21 @@ mod tests {
     fn unavailable_loading_reconnecting_and_persistence_warning_are_not_empty() {
         let mut state = session();
         state.steam_id = 0;
-        assert_eq!(ready(&state, true, None), Err(t!("Unavailable")));
+        assert_eq!(ready(&state, true), Err(t!("Unavailable")));
         state.phase = client::state::Phase::Connecting;
-        assert_eq!(ready(&state, true, None), Err(t!("Loading…")));
+        assert_eq!(ready(&state, true), Err(t!("Loading…")));
         state = session();
-        assert_eq!(ready(&state, false, None), Err(t!("Loading…")));
-        assert_eq!(ready(&state, true, Some("fixture warning")), Err("fixture warning"));
+        assert_eq!(ready(&state, false), Err(t!("Loading…")));
+        let rows = disclose_warning(summary(t!("No active downloads")), Some("fixture warning"), true, true);
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Unknown")), (t!("Status"), "fixture warning")]);
         state.account = "demo".to_owned();
-        assert_eq!(ready(&state, true, None), Err(t!("Unavailable")));
+        assert_eq!(ready(&state, true), Err(t!("Unavailable")));
         state = session();
         state.link = client::Link::Reconnecting { attempt: 1, retry_in: 1 };
-        assert_eq!(ready(&state, true, None), Err(t!("Reconnecting…")));
+        assert_eq!(ready(&state, true), Err(t!("Reconnecting…")));
         state.link = client::Link::Offline;
-        assert_eq!(ready(&state, false, None), Ok(()));
-        assert_eq!(ready(&state, true, None), Ok(()));
+        assert_eq!(ready(&state, false), Ok(()));
+        assert_eq!(ready(&state, true), Ok(()));
         let rows = project(&state, &BTreeSet::new(), None, |_| unreachable!());
         assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Offline"))]);
         state.link = client::Link::Online;
@@ -360,7 +419,7 @@ mod tests {
         let old_rows = project(&state, &BTreeSet::new(), None, |_| unreachable!());
         assert_eq!(read(&old_rows).len(), 3);
         state.apply(&client::Event::LoggedIn { steam_id: 6, account: "fixture".into() });
-        assert_eq!(ready(&state, state.held.catalog_ready, None), Err(t!("Loading…")));
+        assert_eq!(ready(&state, state.held.catalog_ready), Err(t!("Loading…")));
         assert!(state.download_queue.is_empty() && state.downloads.is_empty());
         let rows = project(&state, &BTreeSet::new(), None, |_| unreachable!());
         assert_eq!(read(&rows), vec![(t!("Downloads"), t!("No active downloads"))]);
@@ -389,7 +448,7 @@ mod tests {
             app_id: 41, phase: Phase::Downloading, downloaded: 25, download_total: 100,
             speed: 50_000, disk_speed: 30_000, ..Default::default()
         });
-        assert!(ready(&state, false, None).is_ok());
+        assert!(ready(&state, false).is_ok());
         let rows = project(&state, &BTreeSet::from([43]), Some(41), |_| panic!("offline rate"));
         let rows = read(&rows);
         assert_eq!(rows[0], (t!("Downloads"), t!("Offline")));
@@ -529,6 +588,87 @@ mod tests {
             assert_eq!(read(&rows)[0].1, t!("Unknown"));
             assert_eq!(&read(&rows)[1..], &[("#1", t!("Unknown"))]);
         }
+    }
+
+
+    #[test]
+    fn observed_progress_uses_only_finalized_axis_and_rejects_torn_counters() {
+        let mut d = DownloadStatus { phase: Phase::Downloading, downloaded: 51,
+            download_total: 50, disk_done: 40, disk_total: 100, ..Default::default() };
+        assert_eq!(observed_amount(&d), None);
+        d.download_total = 0;
+        assert_eq!(observed_amount(&d), None); // not a proven disk-only transfer
+        d.downloaded = 0;
+        assert_eq!(observed_amount(&d), Some(ObservedAmount { kind: AmountKind::Disk, done: 40, total: 100 }));
+        d.disk_done = 101;
+        assert_eq!(observed_amount(&d), None);
+        d.disk_done = 40;
+        d.downloaded = 50;
+        d.download_total = 100;
+        let amount = observed_amount(&d).unwrap();
+        assert_eq!(amount.kind, AmountKind::Network);
+        assert!(amount.label().contains(t!("Network")) && amount.label().contains("50%"));
+        assert_eq!(amount.eta_minutes(0), None);
+        assert_eq!(amount.eta_minutes(1), Some(1));
+        d.phase = Phase::Verifying;
+        assert_eq!(observed_amount(&d).unwrap().kind, AmountKind::Disk);
+        assert_eq!(observed_amount(&d).unwrap().eta_minutes(10), None);
+        for phase in [Phase::Preparing, Phase::Checking, Phase::Finishing, Phase::Done, Phase::Failed] {
+            d.phase = phase;
+            assert_eq!(observed_amount(&d), None);
+        }
+    }
+
+    #[test]
+    fn publication_and_unknown_planning_do_not_report_live_eta_or_fake_completion() {
+        let mut d = DownloadStatus { phase: Phase::Finishing, downloaded: 100,
+            download_total: 100, disk_done: 100, disk_total: 100,
+            speed: 999, disk_speed: 777, ..Default::default() };
+        let finishing = active_with_hint(&d, true, PauseHint::None, &|_| panic!("stale rate"));
+        assert!(finishing.contains(t!("Finishing…")) && finishing.contains(t!("Unknown")));
+        assert!(!finishing.contains("100%") && !finishing.contains("777"));
+        d.phase = Phase::Checking;
+        let checking = active_with_hint(&d, true, PauseHint::None, &|_| panic!("checking wire"));
+        assert!(checking.contains(t!("Checking existing files…")) && !checking.contains("100%"));
+        d.phase = Phase::Downloading;
+        d.downloaded = 101;
+        let invalid = active_with_hint(&d, true, PauseHint::None, &|_| "observed-wire-rate".into());
+        assert!(invalid.contains(t!("Unknown")) && invalid.contains("observed-wire-rate"));
+        assert!(!invalid.contains("100%"));
+    }
+
+    #[test]
+    fn persistence_warning_retains_observed_tasks_but_never_claims_empty_or_complete_count() {
+        let mut state = session();
+        state.download_queue = (1..=10).collect();
+        let rows = project(&state, &BTreeSet::new(), None, |_| unreachable!());
+        let rows = disclose_warning(rows, Some("partial fixture"), true, true);
+        let rows = read(&rows);
+        assert_eq!(rows[0], (t!("Downloads"), t!("Unknown")));
+        assert_eq!(rows[1], (t!("Status"), "partial fixture"));
+        assert_eq!(rows[2], ("#1", t!("Queued")));
+        assert_eq!(rows.len(), 10);
+        let rows = disclose_warning(summary(t!("Reconnecting…")), Some("partial fixture"), false, false);
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Reconnecting…")), (t!("Status"), "partial fixture")]);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn production_warning_is_owner_scoped_and_does_not_erase_live_rows() {
+        let downloads = Downloads::new(Default::default());
+        let mut state = session();
+        state.held.catalog_ready = true;
+        state.held.unreadable = true;
+        state.apply(&client::Event::DownloadQueue(vec![71]));
+        let warning = crate::builtin::downloads::held_ui::warning(&state.held).unwrap();
+        let rows = super::read(&downloads, &state, false);
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Unknown")), (t!("Status"), warning), ("#71", t!("Queued"))]);
+        state.apply(&client::Event::Link(client::Link::Offline));
+        let rows = super::read(&downloads, &state, false);
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Offline")), (t!("Status"), warning), ("#71", t!("Queued"))]);
+        state.steam_id = 0;
+        let rows = super::read(&downloads, &state, false);
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Unavailable"))]);
     }
 
 }
