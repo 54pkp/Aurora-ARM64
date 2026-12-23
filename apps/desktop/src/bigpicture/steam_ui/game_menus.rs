@@ -235,7 +235,10 @@ fn paint_property_performance(
                 ProfileScope::Global => t!("Global profile").to_owned(),
                 ProfileScope::PerGame(app) => t!("Per-game · App {id}", id = app).to_owned(),
             };
-            row(t!("Performance profile"), &format!("{scope} · {} · {}", t!("Saved"), t!("Read-only")));
+            // Keep the saved-only status separate from the potentially long
+            // scope caption, so a clipped narrow row does not imply live telemetry.
+            row(t!("Performance profile"), &scope);
+            row(t!("Status"), &format!("{} · {}", t!("Saved"), t!("Read-only")));
             let fps = profile.fps_limit.as_u32().map_or_else(|| t!("Off").to_owned(), |value| format!("{value} FPS"));
             let refresh = profile.refresh_target.as_hz().map_or_else(|| t!("Auto").to_owned(), |value| format!("{value} Hz"));
             row(t!("FPS limit"), &fps);
@@ -1896,9 +1899,14 @@ fn paint_property_language(
 fn paint_property_language_entry(
     ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, value: &str, s: f32,
     access: PropertyLanguageAccess,
+    activation_ready: bool,
 ) -> bool {
     match access {
-        PropertyLanguageAccess::Select => paint_property_language(ui, focus, id, rect, clip, value, s),
+        PropertyLanguageAccess::Select => {
+            let moved = focus.moved;
+            let activated = paint_property_language(ui, focus, id, rect, clip, value, s);
+            activation_ready && !moved && activated
+        }
         PropertyLanguageAccess::ReadOnly => {
             primitives::sp_row_info(&ui.painter().with_clip_rect(clip), rect,
                 t!("Installed"), value, s);
@@ -1906,6 +1914,61 @@ fn paint_property_language_entry(
         }
         PropertyLanguageAccess::Hidden => false,
     }
+}
+
+// General and Language share a visual interaction ID, not an authorization
+// to carry input between those surfaces. Stamp only a genuinely painted,
+// selectable entrance. Repeated layout passes in its first frame cannot arm it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PropertyLanguageShown {
+    scope: Id,
+    frame: u64,
+    ready: bool,
+}
+
+fn property_language_shown_key() -> Id {
+    Id::unique("properties-language-entrance-shown")
+}
+
+fn retire_property_language(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<PropertyLanguageShown>(property_language_shown_key()));
+}
+
+fn property_language_ready(ctx: &egui::Context, scope: Option<Id>) -> bool {
+    let Some(scope) = scope else {
+        retire_property_language(ctx);
+        return false;
+    };
+    let frame = ctx.cumulative_frame_nr();
+    let key = property_language_shown_key();
+    let ready = ctx.data_mut(|d| {
+        let ready = d.get_temp::<PropertyLanguageShown>(key)
+            .filter(|old| old.scope == scope)
+            .is_some_and(|old| match frame.checked_sub(old.frame) {
+                Some(0) => old.ready,
+                Some(1) => true,
+                _ => false,
+            });
+        d.insert_temp(key, PropertyLanguageShown { scope, frame, ready });
+        ready
+    });
+    if !ready { ctx.request_repaint(); }
+    ready
+}
+
+fn property_language_row_ready(
+    ctx: &egui::Context, scope: Option<Id>, rect: Rect, clip: Rect, painted: &mut bool,
+) -> bool {
+    let scope = scope.filter(|_| rect.intersect(clip).is_positive());
+    *painted = scope.is_some();
+    property_language_ready(ctx, scope)
+}
+
+fn property_view_clear(bp: &BigPicture, ui: &Ui, id: AppId, inline_confirm: bool) -> bool {
+    bp.page() == Page::GameManage(id)
+        && ui.is_enabled() && super::super::handoff::focused(ui.ctx())
+        && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
+        && !bp.launch_dialog && !bp.osk_open() && !inline_confirm && bp.manage.launch.is_none()
 }
 
 /// Strictly read-only Soundtrack Properties surface (ZERO Play/Install/Verify/Move/Compat/Controller/Uninstall).
@@ -2223,8 +2286,9 @@ fn reconcile_property_focus(
     language_access: PropertyLanguageAccess,
 ) -> bool {
     let lost_tab = !tabs.contains(active);
+    let language_page = matches!(*active, GamePropertiesTab::General | GamePropertiesTab::Language);
     let stale_focus = |id| {
-        (id == language_row && language_access != PropertyLanguageAccess::Select)
+        (id == language_row && (!language_page || language_access != PropertyLanguageAccess::Select))
             || GamePropertiesTab::ROUTES.iter().any(|tab| tab.id() == id && !tabs.contains(tab))
     };
     if lost_tab {
@@ -2282,12 +2346,16 @@ pub(crate) fn draw_properties(
     top: f32,
     id: AppId,
 ) -> f32 {
-    let mut performance_painted = false;
-    let height = draw_properties_inner(bp, ui, f, top, id, &mut performance_painted);
+    let mut drawn = PropertiesDrawn::default();
+    let height = draw_properties_inner(bp, ui, f, top, id, &mut drawn);
     // Every return, including soundtrack and modal early exits, must retire
-    // an old readout if this draw did not actually access its passive view.
-    if !performance_painted {
+    // old readouts/entrances that this draw did not actually paint.
+    let same_page = bp.page() == Page::GameManage(id);
+    if !drawn.performance || !same_page {
         retire_property_performance(ui.ctx());
+    }
+    if !drawn.language || !same_page {
+        retire_property_language(ui.ctx());
     }
     // Also disarm on early returns (empty, read-only or modal bodies): chrome
     // rendered later in the host must not consume this page's Right press.
@@ -2295,9 +2363,15 @@ pub(crate) fn draw_properties(
     height
 }
 
+#[derive(Default)]
+struct PropertiesDrawn {
+    performance: bool,
+    language: bool,
+}
+
 fn draw_properties_inner(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, top: f32, id: AppId,
-    performance_painted: &mut bool,
+    drawn: &mut PropertiesDrawn,
 ) -> f32 {
     let s = primitives::sanitize_scale(f.s);
     bp.bg_want = Some(id);
@@ -2764,6 +2838,19 @@ fn draw_properties_inner(
     }
     let active_tab = bp.manage.property_tab;
     bp.preferred = Some(active_tab.id());
+    let language_scope = if matches!(active_tab, GamePropertiesTab::General | GamePropertiesTab::Language)
+        && language_access == PropertyLanguageAccess::Select
+        && property_view_clear(bp, ui, id, has_inline_confirm)
+        && let (Some(owner), Some(app)) = (properties_owner, language_app)
+    {
+        // Changing the displayed preference or native choice set also needs
+        // a fresh frame. Do not store the actual labels or preference in egui.
+        Some(Id::new(("properties-language-entrance", owner, id, bp.page_since.to_bits(),
+            active_tab, snap.language.as_str(), installed_language.as_deref(),
+            client::game_language::choices(app))))
+    } else {
+        None
+    };
 
     // Scope `f.view` & `f.pad` to the right content pane so nested `manage::*` helpers
     // align strictly inside `content_rect` and never overlap the `240px` left rail.
@@ -2873,11 +2960,12 @@ fn draw_properties_inner(
                         .unwrap_or_else(|| t!("Keep game language")).to_owned()
                 };
                 let lang_h = (64.0 * s).max(paint::MIN_HIT_TARGET_PX);
+                let rect = Rect::from_min_size(pos2(left, y), vec2(width, lang_h));
+                let ready = property_language_row_ready(ui.ctx(), language_scope, rect, clip, &mut drawn.language);
                 if paint_property_language_entry(
-                    ui, &mut bp.focus, language_row,
-                    Rect::from_min_size(pos2(left, y), vec2(width, lang_h)), clip, &status, s,
-                    language_access,
+                    ui, &mut bp.focus, language_row, rect, clip, &status, s, language_access, ready,
                 ) {
+                    drawn.language = false;
                     bp.open(Page::GameLanguage(id), f.now);
                 }
                 y += lang_h;
@@ -4848,10 +4936,12 @@ fn draw_properties_inner(
                 installed_language.as_deref().map(game_language::label)
                     .unwrap_or_else(|| t!("Unavailable")).to_owned()
             };
+            let ready = property_language_row_ready(ui.ctx(), language_scope, rect, clip, &mut drawn.language);
             if paint_property_language_entry(
-                ui, &mut bp.focus, language_row, rect, clip, &status, s, language_access,
+                ui, &mut bp.focus, language_row, rect, clip, &status, s, language_access, ready,
             ) {
                 // Reuse the existing owner/install-bound native selector and review.
+                drawn.language = false;
                 bp.open(Page::GameLanguage(id), f.now);
             }
             y += lang_h;
@@ -4867,12 +4957,9 @@ fn draw_properties_inner(
             // reuse a snapshot through that obscured interval. The rail stays
             // stable and the unobscured view re-reads only the saved store.
             let readout = if let Some(scope) = perf_scope
-                && bp.page() == Page::GameManage(id)
-                && ui.is_enabled() && super::super::handoff::focused(ui.ctx())
-                && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
-                && !bp.launch_dialog && !bp.osk_open() && !has_inline_confirm && bp.manage.launch.is_none()
+                && property_view_clear(bp, ui, id, has_inline_confirm)
             {
-                *performance_painted = true;
+                drawn.performance = true;
                 property_performance(f, ui.ctx(), scope)
             } else {
                 PropertyPerformance::Unavailable
@@ -7015,7 +7102,7 @@ mod tests {
             ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.begin(ui, None, true);
                 let action = paint_property_language_entry(ui, &mut focus, row, rect, screen,
-                    "fixture", 1.0, access);
+                    "fixture", 1.0, access, true);
                 assert_eq!(focus.exists(row), expected == Select);
                 if expected != Select {
                     assert!(!action, "an unavailable or read-only row cannot open the native selector");
@@ -7123,7 +7210,7 @@ mod tests {
             (PropertyPerformance::Loading, t!("Loading…"), 1),
             (PropertyPerformance::NotSaved, t!("Not set"), 1),
             (PropertyPerformance::Unavailable, t!("Unavailable"), 1),
-            (PropertyPerformance::Resolved(ProfileScope::PerGame(42), profile), "60 FPS", 9),
+            (PropertyPerformance::Resolved(ProfileScope::PerGame(42), profile), "60 FPS", 10),
         ] {
             let mut focus = Focus::default();
             focus.current = Some(GamePropertiesTab::Performance.id());
@@ -7136,13 +7223,87 @@ mod tests {
             });
             let labels = collect_text_strings(&out.shapes);
             assert!(labels.iter().any(|text| text == value), "{state:?}");
-            for label in [t!("FPS limit"), t!("Performance overlay level"), t!("Scaling mode"),
+            for label in [t!("Status"), t!("FPS limit"), t!("Performance overlay level"), t!("Scaling mode"),
                 t!("Scaling filter"), t!("Sharpness"), t!("Half-rate shading"), t!("Fit"), "FSR"]
             {
-                assert_eq!(labels.iter().any(|text| text == label), rows == 9, "{label}");
+                assert_eq!(labels.iter().any(|text| text == label), rows == 10, "{label}");
             }
+            let saved = format!("{} · {}", t!("Saved"), t!("Read-only"));
+            assert_eq!(labels.iter().any(|text| text == &saved), rows == 10);
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn w52ag_language_entrance_drops_old_a_until_same_visible_row_is_shown() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let rect = Rect::from_min_size(pos2(20.0, 30.0), vec2(480.0, 64.0));
+        let row = Id::unique(("bp-manage-language", 42_u32));
+        // Keep the shared row ID but change each input scope component.
+        let scope = |owner, app, visit, tab, choices| Id::new((owner, app, visit, tab, choices));
+        let general = scope(7, 42, 1, GamePropertiesTab::General, "english");
+        let language = scope(7, 42, 1, GamePropertiesTab::Language, "english");
+        let changed_owner = scope(8, 42, 1, GamePropertiesTab::Language, "english");
+        let changed_app = scope(8, 43, 1, GamePropertiesTab::Language, "english");
+        let changed_visit = scope(8, 43, 2, GamePropertiesTab::Language, "english");
+        let changed_choices = scope(8, 43, 2, GamePropertiesTab::Language, "schinese");
+        let mut focus = Focus::default();
+        for (candidate, clip, pressed, moved, expected_ready, expected_open) in [
+            (Some(general), screen, true, false, false, false),
+            (Some(general), screen, true, false, true, true),
+            (Some(language), screen, true, false, false, false),
+            (Some(language), screen, true, true, true, false),
+            (Some(changed_owner), screen, true, false, false, false),
+            (Some(changed_app), screen, true, false, false, false),
+            (Some(changed_visit), screen, true, false, false, false),
+            (Some(changed_choices), screen, true, false, false, false),
+            (Some(changed_choices), screen, true, false, true, true),
+            (Some(changed_choices), Rect::NOTHING, true, false, false, false),
+            (Some(changed_choices), screen, true, false, false, false),
+            (None, screen, true, false, false, false), // covered or lost selector
+            (Some(changed_choices), screen, true, false, false, false),
+            (Some(changed_choices), screen, true, false, true, true),
+        ] {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(row);
+                focus.begin(ui, None, pressed);
+                focus.moved = moved;
+                let mut painted = false;
+                let ready = property_language_row_ready(&ctx, candidate, rect, clip, &mut painted);
+                assert_eq!(ready, expected_ready);
+                // A second layout pass in the same frame is not a fresh observation.
+                assert_eq!(property_language_row_ready(&ctx, candidate, rect, clip, &mut painted), ready);
+                assert_eq!(painted, candidate.is_some() && rect.intersect(clip).is_positive());
+                let opened = paint_property_language_entry(ui, &mut focus, row, rect, clip,
+                    "Fixture", 1.0, PropertyLanguageAccess::Select, ready);
+                assert_eq!(opened, expected_open);
+            }).textures_delta.clear();
+        }
+        // Skipping Properties entirely must also lose readiness on return.
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        }
+        assert!(!property_language_ready(&ctx, Some(changed_choices)));
+        retire_property_language(&ctx);
+        assert!(!property_language_ready(&ctx, Some(changed_choices)));
+    }
+
+    #[test]
+    fn w52ag_language_body_focus_is_retired_on_other_passive_tab() {
+        let ctx = egui::Context::default();
+        let tabs = capability_property_tabs(false, false, true, true);
+        let row = Id::unique(("bp-manage-language", 42_u32));
+        let mut focus = Focus::default();
+        let mut active = GamePropertiesTab::Performance;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            focus.current = Some(row);
+            focus.begin(ui, None, true);
+            assert!(reconcile_property_focus(&mut focus, &mut active, tabs, row, PropertyLanguageAccess::Select));
+            assert_eq!(active, GamePropertiesTab::Performance);
+            assert_eq!(focus.current, Some(active.id()));
+            assert!(!focus.take_press());
+        }).textures_delta.clear();
     }
 
     fn requested_performance_token(ctx: &egui::Context, scope: PerformanceReadScope) -> u64 {
