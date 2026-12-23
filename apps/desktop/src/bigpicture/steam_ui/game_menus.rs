@@ -267,6 +267,11 @@ fn paint_property_performance(
         PropertyPerformance::NotSaved => row(t!("Performance profile"), t!("Not set")),
         PropertyPerformance::Unavailable => row(t!("Performance profile"), t!("Unavailable")),
     }
+    if !matches!(readout, PropertyPerformance::Resolved(..)) {
+        // A missing or unavailable store still has a passive status surface;
+        // never invent the resolved fields or imply that this is an editor.
+        row(t!("Status"), t!("Read-only"));
+    }
     rect.top()
 }
 
@@ -1847,12 +1852,19 @@ fn property_field_background(ui: &Ui, rect: Rect, clip: Rect, s: f32, fill: Colo
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PropertyLanguageHit {
+    activated: bool,
+    primary_clicked: bool,
+}
+
 /// One real focus/click target for the existing Game Language selector.
 /// The inner selection well is decorative; the caller alone owns opening and applying language.
 fn paint_property_language(
     ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, value: &str, s: f32,
-) -> bool {
+) -> PropertyLanguageHit {
     let hit = focus.item(ui, id, rect, clip, Place::Page);
+    let primary_clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
     if let Some(response) = hit.response {
         response.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
@@ -1892,7 +1904,7 @@ fn paint_property_language(
         &p, pos2(well.left() + inner, well.center().y), Align2::LEFT_CENTER,
         value, font, SpPalette::FIELD_LABEL, (value_w - 2.0 * inner - 3.0 * glyph).max(1.0),
     );
-    hit.activated
+    PropertyLanguageHit { activated: hit.activated, primary_clicked }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1903,9 +1915,12 @@ fn paint_property_language_entry(
 ) -> bool {
     match access {
         PropertyLanguageAccess::Select => {
-            let moved = focus.moved;
-            let activated = paint_property_language(ui, focus, id, rect, clip, value, s);
-            activation_ready && !moved && activated
+            let already_focused = focus.current == Some(id);
+            let hit = paint_property_language(ui, focus, id, rect, clip, value, s);
+            // Focus.item can change focus during registration (entering the
+            // body, pointer move, or revealing a scrolling row). Inspect the
+            // actual post-registration movement, not just the old flag.
+            activation_ready && !focus.moved && hit.activated && (already_focused || hit.primary_clicked)
         }
         PropertyLanguageAccess::ReadOnly => {
             primitives::sp_row_info(&ui.painter().with_clip_rect(clip), rect,
@@ -1924,6 +1939,29 @@ struct PropertyLanguageShown {
     scope: Id,
     frame: u64,
     ready: bool,
+    wait_pointer_up: bool,
+}
+
+impl PropertyLanguageShown {
+    fn observe(previous: Option<Self>, scope: Id, frame: u64, pointer_active: bool) -> Self {
+        let old = previous.filter(|old| {
+            old.scope == scope && frame.checked_sub(old.frame).is_some_and(|gap| gap <= 1)
+        });
+        let ready = old.is_some_and(|old| match frame.checked_sub(old.frame) {
+            Some(0) => old.ready,
+            Some(1) => true,
+            _ => false,
+        });
+        // A reused visual widget ID does not carry a press to a new scope.
+        // In repeated layout passes even a consumed release event cannot
+        // clear the old latch; require a later neutral frame.
+        let wait_pointer_up = match old {
+            Some(old) if old.frame == frame => old.wait_pointer_up || (!old.ready && pointer_active),
+            Some(old) => old.wait_pointer_up && pointer_active,
+            None => pointer_active,
+        };
+        Self { scope, frame, ready, wait_pointer_up }
+    }
 }
 
 fn property_language_shown_key() -> Id {
@@ -1941,19 +1979,20 @@ fn property_language_ready(ctx: &egui::Context, scope: Option<Id>) -> bool {
     };
     let frame = ctx.cumulative_frame_nr();
     let key = property_language_shown_key();
-    let ready = ctx.data_mut(|d| {
-        let ready = d.get_temp::<PropertyLanguageShown>(key)
-            .filter(|old| old.scope == scope)
-            .is_some_and(|old| match frame.checked_sub(old.frame) {
-                Some(0) => old.ready,
-                Some(1) => true,
-                _ => false,
-            });
-        d.insert_temp(key, PropertyLanguageShown { scope, frame, ready });
-        ready
+    let (pointer_down, pointer_released) = ctx.input(|i| {
+        (i.pointer.primary_down(), i.pointer.button_released(egui::PointerButton::Primary))
     });
-    if !ready { ctx.request_repaint(); }
-    ready
+    let pointer_active = pointer_down || pointer_released;
+    let (ready, wait_pointer_up) = ctx.data_mut(|d| {
+        let old = d.get_temp::<PropertyLanguageShown>(key);
+        let shown = PropertyLanguageShown::observe(old, scope, frame, pointer_active);
+        d.insert_temp(key, shown);
+        (shown.ready, shown.wait_pointer_up)
+    });
+    // Give the quarantined release a neutral follow-up frame without polling
+    // continuously while the pointer remains held.
+    if !ready || (wait_pointer_up && !pointer_down) { ctx.request_repaint(); }
+    ready && !wait_pointer_up
 }
 
 fn property_language_row_ready(
@@ -6401,7 +6440,7 @@ mod tests {
         for (i, events) in [vec![], vec![egui::Event::PointerMoved(at), pointer(true)], vec![pointer(false)]].into_iter().enumerate() {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(i as f64 / 60.0), events, ..Default::default() }, |ui| {
                 focus.begin(ui, None, false);
-                assert_eq!(paint_property_language(ui, &mut focus, id, row, bounds, "English", 1.0), i == 2);
+                assert_eq!(paint_property_language(ui, &mut focus, id, row, bounds, "English", 1.0).activated, i == 2);
                 assert_eq!(ui.ctx().read_response(id).unwrap().interact_rect, row);
             });
             out.textures_delta.clear();
@@ -6424,7 +6463,7 @@ mod tests {
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| {
                 focus.begin(ui, None, false);
-                assert!(!paint_property_language(ui, &mut focus, id, row, screen, "English", s));
+                assert!(!paint_property_language(ui, &mut focus, id, row, screen, "English", s).activated);
                 assert_eq!(ui.ctx().read_response(id).unwrap().interact_rect, row);
             },
         );
@@ -7207,9 +7246,9 @@ mod tests {
             sharpness: 4, half_rate_shading: true, ..Default::default()
         };
         for (state, value, rows) in [
-            (PropertyPerformance::Loading, t!("Loading…"), 1),
-            (PropertyPerformance::NotSaved, t!("Not set"), 1),
-            (PropertyPerformance::Unavailable, t!("Unavailable"), 1),
+            (PropertyPerformance::Loading, t!("Loading…"), 2),
+            (PropertyPerformance::NotSaved, t!("Not set"), 2),
+            (PropertyPerformance::Unavailable, t!("Unavailable"), 2),
             (PropertyPerformance::Resolved(ProfileScope::PerGame(42), profile), "60 FPS", 10),
         ] {
             let mut focus = Focus::default();
@@ -7223,13 +7262,15 @@ mod tests {
             });
             let labels = collect_text_strings(&out.shapes);
             assert!(labels.iter().any(|text| text == value), "{state:?}");
-            for label in [t!("Status"), t!("FPS limit"), t!("Performance overlay level"), t!("Scaling mode"),
+            for label in [t!("FPS limit"), t!("Performance overlay level"), t!("Scaling mode"),
                 t!("Scaling filter"), t!("Sharpness"), t!("Half-rate shading"), t!("Fit"), "FSR"]
             {
                 assert_eq!(labels.iter().any(|text| text == label), rows == 10, "{label}");
             }
-            let saved = format!("{} · {}", t!("Saved"), t!("Read-only"));
-            assert_eq!(labels.iter().any(|text| text == &saved), rows == 10);
+            let status = if rows == 10 { format!("{} · {}", t!("Saved"), t!("Read-only")) }
+                else { t!("Read-only").to_owned() };
+            assert!(labels.iter().any(|text| text == t!("Status")));
+            assert!(labels.iter().any(|text| text == &status));
             out.textures_delta.clear();
         }
     }
@@ -7302,6 +7343,90 @@ mod tests {
             assert!(reconcile_property_focus(&mut focus, &mut active, tabs, row, PropertyLanguageAccess::Select));
             assert_eq!(active, GamePropertiesTab::Performance);
             assert_eq!(focus.current, Some(active.id()));
+            assert!(!focus.take_press());
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52ah_language_entrance_quarantines_pointer_release_across_scope_change() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let rect = Rect::from_min_size(pos2(20.0, 30.0), vec2(480.0, 64.0));
+        let row = Id::unique(("bp-manage-language", 42_u32));
+        let old = Id::new(("general", 7, 42));
+        let new = Id::new(("language", 7, 42));
+        let at = rect.center();
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: at, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        let mut focus = Focus::default();
+        // Begin a click in General, change tab while it is held, then release
+        // on the same widget ID after more than one Language frame.
+        for (i, (scope, events, expected_ready, expected_open)) in [
+            (Some(old), vec![], false, false),
+            (Some(old), vec![], true, false),
+            (Some(old), vec![egui::Event::PointerMoved(at), pointer(true)], true, false),
+            (Some(new), vec![], false, false),
+            (Some(new), vec![], false, false),
+            (Some(new), vec![pointer(false)], false, false),
+            (Some(new), vec![], true, false),
+            (Some(new), vec![egui::Event::PointerMoved(at), pointer(true)], true, false),
+            (Some(new), vec![pointer(false)], true, true),
+            // A fresh press before covering is not carried into a later visit.
+            (Some(new), vec![pointer(true)], true, false),
+            (None, vec![], false, false),
+            (Some(new), vec![pointer(false)], false, false),
+            (Some(new), vec![], true, false),
+        ].into_iter().enumerate() {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(i as f64 * 0.2),
+                events, ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let mut painted = false;
+                let ready = property_language_row_ready(&ctx, scope, rect, screen, &mut painted);
+                assert_eq!(ready, expected_ready);
+                assert_eq!(property_language_row_ready(&ctx, scope, rect, screen, &mut painted), ready);
+                let opened = paint_property_language_entry(ui, &mut focus, row, rect, screen,
+                    "Fixture", 1.0, PropertyLanguageAccess::Select, ready);
+                assert_eq!(opened, expected_open, "frame {i}");
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52ah_language_quarantine_clears_only_on_a_later_neutral_frame() {
+        let scope = Id::new("scope");
+        let first = PropertyLanguageShown::observe(None, scope, 10, true);
+        assert!(!first.ready && first.wait_pointer_up);
+        let same = PropertyLanguageShown::observe(Some(first), scope, 10, false);
+        assert!(!same.ready && same.wait_pointer_up);
+        let release = PropertyLanguageShown::observe(Some(same), scope, 11, true);
+        assert!(release.ready && release.wait_pointer_up);
+        let consumed = PropertyLanguageShown::observe(Some(release), scope, 11, false);
+        assert!(consumed.ready && consumed.wait_pointer_up);
+        let neutral = PropertyLanguageShown::observe(Some(consumed), scope, 12, false);
+        assert!(neutral.ready && !neutral.wait_pointer_up);
+        let fresh_down = PropertyLanguageShown::observe(Some(neutral), scope, 13, true);
+        assert!(fresh_down.ready && !fresh_down.wait_pointer_up);
+        let after_gap = PropertyLanguageShown::observe(Some(fresh_down), scope, 16, true);
+        assert!(!after_gap.ready && after_gap.wait_pointer_up);
+    }
+
+    #[test]
+    fn w52ah_language_entrance_cannot_accept_a_transferred_during_registration() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let rect = Rect::from_min_size(pos2(20.0, 30.0), vec2(480.0, 64.0));
+        let row = Id::unique(("bp-manage-language", 42_u32));
+        let mut focus = Focus::default();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.current = Some(GamePropertiesTab::Language.id());
+            focus.begin(ui, None, true);
+            assert!(!focus.moved);
+            focus.set_first_page_entry(true);
+            assert!(!paint_property_language_entry(ui, &mut focus, row, rect, screen,
+                "Fixture", 1.0, PropertyLanguageAccess::Select, true));
+            assert_eq!(focus.current, Some(row));
+            assert!(focus.moved);
             assert!(!focus.take_press());
         }).textures_delta.clear();
     }
