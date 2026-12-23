@@ -301,3 +301,27 @@ armada_game_tweaks.load, whose actual merge implementation is not in the
 available QA42 source archive. Do not equate the locally constructed
 projection with the backend's actual merged defaults without proving it.
 P06b.02-.06 stay BLOCKED.
+
+## Wave52-AH: retire an already-delivered selector as well as pending reads
+
+The stock effect depends on AppID only. An AppID remaining the same does
+not prove the reviewed owner, view or descriptor incarnation is unchanged.
+Dropping a late native response alone cannot clear data already delivered
+into UI state. The AG isolated specimen now binds displayed observation
+to a fresh non-serializable fixture scope identity (never reused). On each
+render a missing/mismatched scope immediately hides the previous selection;
+effect cleanup and live-scope check also drop late successes/rejections.
+The same AppID can receive a replacement only from a freshly admitted
+fixture scope. The actual current Dropdown renderer uses selected label,
+then strDefaultLabel, then generic Select; the disabled candidate supplies
+an explicit localized unavailable label with null selection instead.
+
+Tests use synthetic render and hook/async lifecycle including shared AppID
+epoch replacement, old worker finishing after the newest, closure before
+delivery, and reissue after malformed receipt. No foreign bridge or write
+handler returns. This is isolated props-level evidence, not a real React
+mount, trusted native provider, authorization or actual focus/render QA.
+A production design must atomically revoke the display token on account,
+view, code, configuration or target changes and bind it to independently
+verified native observation; neither this test scope nor the frontend may
+mint the authority. Production hard gate unchanged; P06b.02-.06 BLOCKED.

@@ -42,7 +42,14 @@ function replaceUnique(text, old, next) {
 function readOnlyPreviewComponent(source) {
   source = replaceUnique(source,
     sliceUnique(source, "function turnipEnvChanges(", "function TurnipRenderPath("), "");
-  source = replaceUnique(source, "void patchTweaks([]).then(", "void readReviewedFixture(appId).then(");
+  source = replaceUnique(source, "const [tweaks, setTweaks] = SP_REACT.useState(null);",
+    "const currentScope = fixtureReadScope(appId); const [observed, setObserved] = SP_REACT.useState(null); "
+    + "const matchesScope = currentScope !== null && observed?.scope === currentScope; "
+    + "const tweaks = matchesScope ? observed.tweaks : null;");
+  source = replaceUnique(source, "const [unavailable, setUnavailable] = SP_REACT.useState(false);",
+    "const unavailable = matchesScope && observed.unavailable === true;");
+  source = replaceUnique(source, sliceUnique(source, "    SP_REACT.useEffect(() => {", "    async function changeMode("),
+    "    SP_REACT.useEffect(() => {\n        if (!currentScope) return;\n        let active = true;\n        void readReviewedFixture(appId, currentScope).then((next) => {\n            if (active && fixtureReadScope(appId) === currentScope)\n                setObserved({scope: currentScope, tweaks: next, unavailable: false});\n        }, () => {\n            if (active && fixtureReadScope(appId) === currentScope)\n                setObserved({scope: currentScope, tweaks: null, unavailable: true});\n        });\n        return () => { active = false; };\n    }, [appId, currentScope]);\n");
   source = replaceUnique(source,
     sliceUnique(source, "    async function changeMode(", "    const disabledByArmada ="), "");
   source = replaceUnique(source,
@@ -52,12 +59,12 @@ function readOnlyPreviewComponent(source) {
     + "    return (SP_JSX.jsx(DFL.DropdownItem,");
   source = replaceUnique(source,
     'selectedOption: tweaks ? getTurnipMode(tweaks, appId) : "auto", disabled: !tweaks || busy || disabledByArmada, onChange: (option) => void changeMode(option.data)',
-    'selectedOption: tweaks ? getTurnipMode(tweaks, appId) : null, disabled: true');
+    'selectedOption: tweaks ? getTurnipMode(tweaks, appId) : null, strDefaultLabel: zh ? "未取得已核验的只读观察" : "Verified observation unavailable", disabled: true');
   assert.doesNotMatch(source, /patch_tweaks|patchTweaks|\.connect\(|turnipEnvChanges|onChange:|changeMode\(/);
   return source;
 }
 
-function isolated({ hostGuard = false, result, appid = 42, preview = false, approved = false, proofAppId = 42, lang = "en" } = {}) {
+function isolated({ hostGuard = false, result, appid = 42, preview = false, approved = false, proofAppId = 42, lang = "en", deferPreview = false } = {}) {
   const ctx = vm.createContext(Object.create(null), {
     codeGeneration: { strings: false, wasm: false },
     microtaskMode: "afterEvaluate",
@@ -68,25 +75,33 @@ function isolated({ hostGuard = false, result, appid = 42, preview = false, appr
   run(CONNECT_SOURCE);
   run(preview ? readOnlyPreviewComponent(component()) : component());
   run(
-    "const fixtureResult = " + JSON.stringify(result ?? null) + ";\n" +
+    "let fixtureResult = " + JSON.stringify(result ?? null) + ";\n" +
     "const fixtureAppId = " + JSON.stringify(appid) + ";\n" +
-    "const fixtureApproved = " + JSON.stringify(approved) + ";\n" +
-    "const fixtureProofAppId = " + JSON.stringify(proofAppId) + ";\n" +
+    "let fixtureApproved = " + JSON.stringify(approved) + ";\n" +
+    "let fixtureProofAppId = " + JSON.stringify(proofAppId) + ";\n" +
     "const fixtureLang = " + JSON.stringify(lang) + ";\n" +
+    "const fixtureDeferPreview = " + JSON.stringify(deferPreview) + ";\n" +
     "const exerciseRealGuard = " + JSON.stringify(hostGuard) + ";\n" +
     String.raw`
 let alive = true;
 const context = {name:"LSFG-VK + SGSR"};
 const calls = {connect:[],guardErrors:[],read:0,deniedWrite:0,toasts:0,previewReads:0};
 const slots = [];
-let cursor = 0, mounted = false, row;
+let cursor = 0, effectDeps, cleanupEffect, row;
+let fixtureScope = Object.freeze({}); // fresh, synthetic observation epoch
+const pendingPreview = [];
 const SP_REACT = {
   useState(initial) {
     const i = cursor++;
     if (!(i in slots)) slots[i] = initial;
     return [slots[i], next => { slots[i] = next; }];
   },
-  useEffect(fn) { if (!mounted) { mounted = true; fn(); } },
+  useEffect(fn, deps) {
+    if (effectDeps && deps.length === effectDeps.length && deps.every((dep,i) => Object.is(dep, effectDeps[i]))) return;
+    cleanupEffect?.();
+    effectDeps = [...deps];
+    cleanupEffect = fn();
+  },
 };
 const DFL = {DropdownItem:"DropdownItem"};
 const SP_JSX = {jsx: (kind, props) => ({kind, ...props})};
@@ -122,9 +137,12 @@ function leaf(env) {
   return exact(env, []) || (exact(env, ["TU_DEBUG"]) &&
     [null, "", "sysmem", "gmem"].includes(env.TU_DEBUG));
 }
-async function readReviewedFixture(appId) {
-  if (!fixtureApproved || appId !== fixtureProofAppId || appId !== fixtureAppId
-      || !Number.isSafeInteger(appId) || appId < 1 || appId > 0xffffffff)
+function fixtureReadScope(appId) {
+  return fixtureApproved === true && appId === fixtureProofAppId && appId === fixtureAppId
+    && Number.isSafeInteger(appId) && appId >= 1 && appId <= 0xffffffff ? fixtureScope : null;
+}
+async function readReviewedFixture(appId, scope) {
+  if (scope === null || fixtureReadScope(appId) !== scope)
     throw Error("no admitted fixture observation");
   calls.previewReads++;
   const value = fixtureResult;
@@ -140,7 +158,19 @@ async function readReviewedFixture(appId) {
     if (!exact(own, ["enabled","env"]) || typeof own.enabled !== "boolean" || !leaf(own.env))
       throw Error("wrong selector leaf");
   }
-  return JSON.parse(JSON.stringify(value.tweaks));
+  const prepared = JSON.parse(JSON.stringify(value.tweaks));
+  if (fixtureDeferPreview) return new Promise(resolve => {
+    // Deliberately let an earlier worker finish after revocation. Consumer
+    // must refuse the stale delivery even if the same numeric AppID returns.
+    pendingPreview.push(() => resolve(prepared));
+  });
+  return prepared;
+}
+function rotateFixture(result, approved, proofAppId) {
+  fixtureScope = Object.freeze({});
+  fixtureResult = result;
+  fixtureApproved = approved;
+  fixtureProofAppId = proofAppId;
 }
 function render() {
   cursor = 0;
@@ -149,7 +179,7 @@ function render() {
 function report() {
   return JSON.stringify({
     kind: row.kind, label: row.label, description: row.description,
-    disabled: row.disabled, selected: row.selectedOption,
+    disabled: row.disabled, selected: row.selectedOption, defaultLabel: row.strDefaultLabel,
     options: row.rgOptions.map(o => [o.data,o.label]), hasOnChange: typeof row.onChange === "function",
     calls
   });
@@ -159,6 +189,20 @@ function report() {
   run("render()");
   return {
     report: () => JSON.parse(run("report()")),
+    rotatePreview: (next, admitted = false, game = appid) => {
+      // Report during the first render, before the newly issued async
+      // observation can settle: stale receipt must already be hidden.
+      const before = JSON.parse(run("rotateFixture(" + JSON.stringify(next ?? null)
+        + "," + JSON.stringify(admitted) + "," + JSON.stringify(game) + ");render();report()"));
+      run("render()");
+      return before;
+    },
+    finishPreview: i => {
+      assert.equal(run("typeof pendingPreview[" + JSON.stringify(i) + "]"), "function");
+      run("pendingPreview[" + JSON.stringify(i) + "]()");
+      run("render()");
+      return JSON.parse(run("report()"));
+    },
     // This invokes only the isolated handler; the fake API always rejects
     // nonempty operations. No disk reads, edits or backend can occur.
     syntheticChange: mode => {
@@ -320,4 +364,50 @@ test("verified preview distinguishes real disabled override from valid read-only
     assert.equal(row.hasOnChange, false);
     assert.deepEqual(row.calls.connect, []);
   }
+});
+
+test("retiring the reviewed epoch hides an already delivered mode immediately even with same appid", {skip: unavailable}, () => {
+  const f = isolated({preview:true, approved:true, lang:"zh", result:projected({TU_DEBUG:"gmem"})});
+  assert.equal(f.report().selected, "gmem");
+  const closed = f.rotatePreview(null, false);
+  assert.equal(closed.selected, null);
+  assert.equal(closed.defaultLabel, "未取得已核验的只读观察");
+  assert.equal(closed.calls.previewReads, 1);
+  const pending = f.rotatePreview(projected({TU_DEBUG:"sysmem"}), true);
+  assert.equal(pending.selected, null); // before the new delivery
+  const current = f.report();
+  assert.equal(current.selected, "sysmem");
+  assert.equal(current.calls.previewReads, 2);
+  assert.equal(current.disabled, true);
+  assert.equal(current.hasOnChange, false);
+  assert.deepEqual(current.calls.connect, []);
+});
+
+test("late old read cannot replace fresh same-game observation or resurrect a closed one", {skip: unavailable}, () => {
+  const f = isolated({preview:true, approved:true, deferPreview:true, result:projected({TU_DEBUG:"gmem"})});
+  assert.equal(f.report().selected, null);
+  assert.equal(f.rotatePreview(projected({TU_DEBUG:"sysmem"}), true).selected, null);
+  const newest = f.finishPreview(1);
+  assert.equal(newest.selected, "sysmem");
+  assert.equal(f.finishPreview(0).selected, "sysmem"); // older worker returns last
+  assert.equal(f.rotatePreview(projected(), true).selected, null);
+  assert.equal(f.rotatePreview(null, false).selected, null);
+  const closed = f.finishPreview(2);
+  assert.equal(closed.selected, null);
+  assert.equal(closed.defaultLabel, "Verified observation unavailable");
+  assert.equal(closed.calls.previewReads, 3);
+  assert.deepEqual(closed.calls.connect, []);
+  assert.equal(closed.calls.deniedWrite, 0);
+});
+
+test("a previously rejected receipt cannot poison or approve a replacement scope", {skip: unavailable}, () => {
+  const f = isolated({preview:true, approved:true, result:{tweaks:{}}});
+  assert.equal(f.report().selected, null);
+  assert.equal(f.rotatePreview(projected({TU_DEBUG:"gmem"}), true).selected, null);
+  const current = f.report();
+  assert.equal(current.selected, "gmem");
+  assert.match(current.description, /Read-only observation/);
+  assert.doesNotMatch(current.description, /Requires Armada/);
+  assert.equal(current.calls.previewReads, 2);
+  assert.equal(current.hasOnChange, false);
 });
