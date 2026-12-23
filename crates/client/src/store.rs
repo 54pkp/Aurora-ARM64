@@ -72,8 +72,12 @@ fn fallback_local_data_dir() -> PathBuf {
     fallback_config_dir().join("data")
 }
 
+fn select_config_path(primary: Option<PathBuf>) -> PathBuf {
+    primary.filter(|p| !p.as_os_str().is_empty() && p != Path::new(".")).unwrap_or_else(fallback_config_dir)
+}
+
 fn resolve_config_dir(primary: Option<PathBuf>) -> PathBuf {
-    let dir = primary.filter(|p| !p.as_os_str().is_empty() && p != Path::new(".")).unwrap_or_else(fallback_config_dir);
+    let dir = select_config_path(primary);
     let _ = ensure_private_dir_at(&dir, None);
     dir
 }
@@ -134,11 +138,24 @@ fn preview_requires_all_three_exact_flags() {
     assert!(!preview_requested(["--no-auto-login=false", "--no-local", "--demo"]));
 }
 
+fn config_path_candidate() -> Option<PathBuf> {
+    directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")
+        .map(|d| d.config_dir().to_path_buf())
+}
+
+/// The same path as config_dir(), without creating it or changing permissions.
+pub(crate) fn config_dir_for_read() -> PathBuf {
+    if let Some(root) = preview_root() {
+        return root.to_path_buf();
+    }
+    select_config_path(config_path_candidate())
+}
+
 pub fn config_dir() -> PathBuf {
     if let Some(root) = preview_root() {
         return root.to_path_buf();
     }
-    resolve_config_dir(directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").map(|d| d.config_dir().to_path_buf()))
+    resolve_config_dir(config_path_candidate())
 }
 
 /// Aurora's local data directory (used for non-config local data such as

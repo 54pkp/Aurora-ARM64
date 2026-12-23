@@ -8,11 +8,10 @@
 //!   Aurora shelves and account-scoped cloud static membership), and strict Soundtrack safety (Soundtracks NEVER emit `Play`,
 //!   `Uninstall`, `Move`, `Compatibility`, `Controller`, or `Properties…`).
 //! - **2-Column Game Properties Multi-Tab Modal**: a scaled `240px` `#2b2d33` left rail
-//!   abuts the `#1a1c21` right content pane with up to 11 capability-gated tabs
-//!   (`General`, `Compatibility` [hosting Linux `runtime_ui`, ARM64 Launch Preview & Refresh
-//!   Launch Preview, `runtime_choice` entry, and Reset Compatibility], `Updates`, `Installed Files`,
-//!   `Game Versions & Betas`, `Controller`, `DLC`, `Workshop`, `Customization`, `Privacy`,
-//!   `Language` via `game_language.rs`), strictly read-only for Soundtracks.
+//!   abuts the right content pane. The 15 route keys do not imply 15 visible tabs:
+//!   language and local profile diagnostics require applicable data, and an official
+//!   Deck feedback or non-Steam shortcut route must not be inferred from an AppID.
+//!   Soundtracks continue through a separate, strictly read-only renderer.
 
 use client::Command;
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Stroke, Ui, Vec2, pos2, vec2};
@@ -47,8 +46,7 @@ pub(crate) fn general_reveal_margin(ctx: &egui::Context, page: &Page) -> Option<
         d.get_temp::<(u64, f32)>(k).filter(|(painted, _)| *painted == frame).map(|(_, m)| m)))
 }
 
-/// Official SteamOS 11-tab Game Properties left-rail enumeration (`sp.js` `mod 78023`).
-/// Replaces legacy 5-tab `manage::GamePropertyTab`.
+/// App Properties route family. Left-rail membership is a separate capability decision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum GamePropertiesTab {
     #[default]
@@ -63,9 +61,15 @@ pub(crate) enum GamePropertiesTab {
     GameRecording,
     Privacy,
     Customization,
+    Language,
+    Shortcut,
+    Feedback,
+    Performance,
 }
 
 impl GamePropertiesTab {
+    // Baseline regular-game rail, independently covered by existing geometry tests.
+    #[cfg(test)]
     pub(crate) const ALL: [Self; 11] = [
         Self::General,
         Self::Compatibility,
@@ -78,6 +82,13 @@ impl GamePropertiesTab {
         Self::GameRecording,
         Self::Privacy,
         Self::Customization,
+    ];
+
+    const ROUTES: [Self; 15] = [
+        Self::General, Self::Compatibility, Self::Updates, Self::InstalledFiles,
+        Self::Language, Self::Betas, Self::Controller, Self::Shortcut, Self::Dlc,
+        Self::Workshop, Self::GameRecording, Self::Privacy, Self::Customization,
+        Self::Performance, Self::Feedback,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -93,6 +104,10 @@ impl GamePropertiesTab {
             Self::GameRecording => t!("Game Recording"),
             Self::Privacy => t!("Privacy"),
             Self::Customization => t!("Customization"),
+            Self::Language => t!("Language"),
+            Self::Shortcut => t!("Shortcut"),
+            Self::Feedback => t!("Feedback"),
+            Self::Performance => t!("Performance"),
         }
     }
 
@@ -107,16 +122,107 @@ impl GamePropertiesTab {
     }
 }
 
+#[cfg(test)]
 fn visible_property_tabs(has_dlc: bool, has_workshop: bool) -> &'static [GamePropertiesTab] {
-    // Only four visibility combinations exist. Rows have no account-local data.
-    static TABS: std::sync::OnceLock<[Vec<GamePropertiesTab>; 4]> = std::sync::OnceLock::new();
+    capability_property_tabs(has_dlc, has_workshop, false, false)
+}
+
+fn capability_property_tabs(
+    has_dlc: bool, has_workshop: bool, has_language: bool, has_performance: bool,
+) -> &'static [GamePropertiesTab] {
+    // Capability combinations contain no account-specific data.
+    static TABS: std::sync::OnceLock<[Vec<GamePropertiesTab>; 16]> = std::sync::OnceLock::new();
     &TABS.get_or_init(|| std::array::from_fn(|mask| {
-        GamePropertiesTab::ALL.into_iter().filter(|tab| match tab {
+        GamePropertiesTab::ROUTES.into_iter().filter(|tab| match tab {
             GamePropertiesTab::Dlc => mask & 1 != 0,
             GamePropertiesTab::Workshop => mask & 2 != 0,
+            GamePropertiesTab::Language => mask & 4 != 0,
+            GamePropertiesTab::Performance => mask & 8 != 0,
+            // The current GameManage context does not carry an owner-scoped
+            // native shortcut identity or Valve's Deck feedback capability.
+            GamePropertiesTab::Shortcut | GamePropertiesTab::Feedback => false,
             _ => true,
         }).collect()
-    }))[has_dlc as usize | ((has_workshop as usize) << 1)]
+    }))[has_dlc as usize | ((has_workshop as usize) << 1) |
+        ((has_language as usize) << 2) | ((has_performance as usize) << 3)]
+}
+
+type GearPropertyDestination = (model::SteamId, GamePropertiesTab, u64);
+
+fn gear_destination_key(id: AppId) -> Id {
+    Id::unique(("gear-property-destination", id))
+}
+
+fn take_gear_destination(ctx: &egui::Context, owner: model::SteamId, id: AppId) -> Option<GamePropertiesTab> {
+    let key = gear_destination_key(id);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        let destination = d.get_temp::<GearPropertyDestination>(key);
+        d.remove::<GearPropertyDestination>(key);
+        destination.and_then(|(captured_owner, tab, opened)| {
+            (owner == captured_owner && frame.checked_sub(opened).is_some_and(|elapsed| elapsed <= 2))
+                .then_some(tab)
+        })
+    })
+}
+
+fn property_language_label(saved: &str) -> String {
+    if saved.is_empty() {
+        return t!("Keep game language").into();
+    }
+    let canonical = client::game_language::canonical_token(saved);
+    game_language::label(canonical.as_deref().unwrap_or(saved)).to_owned()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PropertyPerformance {
+    Loading,
+    Unavailable,
+    Resolved(client::perf_profile::ProfileScope, client::perf_profile::PerformanceProfile),
+}
+
+impl PropertyPerformance {
+    fn resolve(store: &client::perf_profile::ProfileStore, status: client::perf_profile::LoadStatus, id: AppId) -> Self {
+        if id == 0 || status == client::perf_profile::LoadStatus::CorruptFallback {
+            return Self::Unavailable;
+        }
+        Self::Resolved(store.active_scope(Some(id)), store.active_profile(Some(id)))
+    }
+}
+
+type PerformanceReadScope = (model::SteamId, AppId, u64);
+type ScopedPerformance = (PerformanceReadScope, u64, PropertyPerformance);
+
+fn property_performance_key() -> Id {
+    Id::unique("properties-performance-readonly")
+}
+
+fn property_performance(f: &Frame<'_>, ctx: &egui::Context, scope: PerformanceReadScope) -> PropertyPerformance {
+    let key = property_performance_key();
+    let request_frame = ctx.cumulative_frame_nr();
+    if let Some(value) = ctx.data_mut(|d| {
+        if let Some((active, _, value)) = d.get_temp::<ScopedPerformance>(key) && active == scope {
+            return Some(value);
+        }
+        d.insert_temp(key, (scope, request_frame, PropertyPerformance::Loading));
+        None
+    }) {
+        return value;
+    }
+    let ctx = ctx.clone();
+    f.app._rt.spawn_blocking(move || {
+        let (store, status) = client::perf_profile::read_local_profiles();
+        let value = PropertyPerformance::resolve(&store, status, scope.1);
+        let current = ctx.data_mut(|d| {
+            if d.get_temp::<ScopedPerformance>(key) != Some((scope, request_frame, PropertyPerformance::Loading)) {
+                return false;
+            }
+            d.insert_temp(key, (scope, request_frame, value));
+            true
+        });
+        if current { ctx.request_repaint(); }
+    });
+    PropertyPerformance::Loading
 }
 
 /// Active submenu level inside the `⚙` Gear Context Menu (`BasicContextMenuModal`).
@@ -1125,7 +1231,7 @@ pub(crate) fn draw_gear_menu(
 
     if let Some(GameGearAction::OpenProperties(app, tab)) = &emitted_action {
         let source = (model.steam_account, *tab, ui.ctx().cumulative_frame_nr());
-        ui.ctx().data_mut(|d| d.insert_temp(Id::unique(("gear-property-destination", app)), source));
+        ui.ctx().data_mut(|d| d.insert_temp(gear_destination_key(*app), source));
     }
     (emitted_action, close_menu)
 }
@@ -2072,7 +2178,7 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
         .or_else(|| installed.as_ref().map(|g| g.name.clone()))
         .unwrap_or_else(|| format!("App {id}"));
 
-    let (snap, op_busy, launch_pending) = with_library(f.app, f.actions, |lib, cx| {
+    let (snap, op_busy, launch_pending, has_manage_snapshot) = with_library(f.app, f.actions, |lib, cx| {
         let snapshot = lib.game_manage_snapshot(id);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let snapshot = {
@@ -2082,7 +2188,7 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
             }
             value
         };
-        (snapshot, lib.is_app_busy(cx, id), lib.launch_dialog_pending())
+        (snapshot, lib.is_app_busy(cx, id), lib.launch_dialog_pending(), true)
     })
     .unwrap_or_default();
 
@@ -2099,19 +2205,9 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
     let fresh_visit = bp.manage.app_id != Some(id);
     bp.manage
         .refresh_if_needed(id, installed.as_ref(), &f.app.local.libraries, op_busy);
-    if fresh_visit {
-        let key = Id::unique(("gear-property-destination", id));
-        let frame = ui.ctx().cumulative_frame_nr();
-        let from_gear = ui.ctx().data_mut(|d| {
-            let value = d.get_temp::<(model::SteamId, GamePropertiesTab, u64)>(key);
-            d.remove::<(model::SteamId, GamePropertiesTab, u64)>(key);
-            value
-        });
-        if let Some((owner, tab, opened)) = from_gear
-            && owner == f.app.state.steam_id && frame.saturating_sub(opened) <= 2 {
-            bp.manage.property_tab = tab;
-            bp.focus.current = Some(tab.id());
-        }
+    if fresh_visit && let Some(tab) = take_gear_destination(ui.ctx(), f.app.state.steam_id, id) {
+        bp.manage.property_tab = tab;
+        bp.focus.current = Some(tab.id());
     }
 
     // 3. Adjoining Properties panes with the pinned left rail.
@@ -2418,11 +2514,26 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
     let show_workshop = owned.as_ref().is_some_and(|app| app.categories.contains(&30));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let show_workshop = show_workshop || bp.workshop.has(id);
-    let tabs = visible_property_tabs(show_dlc, show_workshop);
+    let steam_launcher = bp.is_steam_skin() && !bp.in_game();
+    let properties_owner = identity::viewer(&f.app.state).filter(|_| {
+        steam_launcher && !f.app.demo && id != 0
+            && owned.as_ref().is_some_and(|app| app.app_id == id && !app.is_dlc())
+    });
+    let language_app = owned.as_ref().filter(|_| properties_owner.is_some());
+    let show_language = language_app.is_some_and(|app| {
+        bp.manage.installed_language.is_some() || !snap.language.is_empty()
+            || !app.supported_languages.is_empty() || !client::game_language::choices(app).is_empty()
+    });
+    let perf_scope = properties_owner.filter(|_| {
+        cfg!(target_os = "linux") && std::env::var_os("AURORA_ISOLATED_PROBE").as_deref() != Some(std::ffi::OsStr::new("1"))
+    }).map(|owner| (owner, id, bp.page_since.to_bits()));
+    let tabs = capability_property_tabs(show_dlc, show_workshop, show_language, perf_scope.is_some());
     if !tabs.contains(&bp.manage.property_tab) {
         bp.manage.property_tab = GamePropertiesTab::General;
+        bp.focus.current = Some(GamePropertiesTab::General.id());
+        bp.focus.take_press();
     }
-    if GamePropertiesTab::ALL.iter().any(|tab| !tabs.contains(tab) && Some(tab.id()) == bp.focus.current) {
+    if GamePropertiesTab::ROUTES.iter().any(|tab| !tabs.contains(tab) && Some(tab.id()) == bp.focus.current) {
         bp.focus.current = Some(bp.manage.property_tab.id());
     }
 
@@ -2442,7 +2553,6 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
     // Restrict the new presentation to the same real, unobscured interface
     // and accessibility state as the header. Full screen and usable body are
     // deliberately tested separately (the body has already lost both bars).
-    let steam_launcher = bp.is_steam_skin() && !bp.in_game();
     let profile = RailProfile::for_view(
         ui.ctx().content_rect().size().into(), orig_view.size().into(), s, ui.ctx().pixels_per_point(),
         chrome::launcher_detail_high_contrast(bp, ui, steam_launcher),
@@ -2473,6 +2583,9 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
         bp.focus.set_first_page_entry(false);
     }
     let active_tab = bp.manage.property_tab;
+    if active_tab != GamePropertiesTab::Performance {
+        ui.ctx().data_mut(|d| d.remove::<ScopedPerformance>(property_performance_key()));
+    }
     bp.preferred = Some(active_tab.id());
 
     // Scope `f.view` & `f.pad` to the right content pane so nested `manage::*` helpers
@@ -4549,6 +4662,69 @@ fn draw_properties_inner(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, to
                 }
             }
         }
+        GamePropertiesTab::Language => {
+            let status = property_language_label(&snap.language);
+            let lang_h = (64.0 * s).max(paint::MIN_HIT_TARGET_PX);
+            let rect = Rect::from_min_size(pos2(left, y), vec2(width, lang_h));
+            let can_choose = has_manage_snapshot && language_app.is_some_and(|app| {
+                !snap.language.is_empty() || !client::game_language::choices(app).is_empty()
+            });
+            if can_choose {
+                let row = Id::unique(("bp-manage-language", id));
+                bp.preferred = Some(row);
+                if paint_property_language(ui, &mut bp.focus, row, rect, clip, &status, s) {
+                    // Reuse the existing owner/install-bound native selector and review.
+                    bp.open(Page::GameLanguage(id), f.now);
+                }
+            } else {
+                primitives::sp_row_info(&ui.painter().with_clip_rect(clip), rect,
+                    t!("Game language"), t!("Unavailable"), s);
+            }
+            y += lang_h;
+            let installed_language = bp.manage.installed_language.as_deref()
+                .and_then(client::game_language::canonical_token);
+            if let Some(code) = installed_language.as_deref() {
+                primitives::sp_row_info(&ui.painter().with_clip_rect(clip),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    t!("Installed"), game_language::label(code), s);
+                y += row_h;
+            }
+        }
+        GamePropertiesTab::Performance => {
+            let readout = perf_scope.map_or(PropertyPerformance::Unavailable,
+                |scope| property_performance(f, ui.ctx(), scope));
+            let painter = ui.painter().with_clip_rect(clip);
+            let mut row = |label: &str, value: &str| {
+                primitives::sp_row_info(&painter,
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)), label, value, s);
+                y += row_h;
+            };
+            match readout {
+                PropertyPerformance::Resolved(scope, profile) => {
+                    use client::perf_profile::ProfileScope;
+                    let scope = match scope {
+                        ProfileScope::Global => t!("Global profile").to_owned(),
+                        ProfileScope::PerGame(app) => t!("Per-game · App {id}", id = app).to_owned(),
+                    };
+                    row(t!("Performance profile"), &format!("{scope} · {}", t!("Read-only")));
+                    let fps = profile.fps_limit.as_u32().map_or_else(|| t!("Off").to_owned(), |value| format!("{value} FPS"));
+                    let refresh = profile.refresh_target.as_hz().map_or_else(|| t!("Auto").to_owned(), |value| format!("{value} Hz"));
+                    row(t!("FPS limit"), &fps);
+                    row(t!("Refresh rate"), &refresh);
+                    row(t!("Allow tearing"), if profile.allow_tearing { t!("On") } else { t!("Off") });
+                }
+                PropertyPerformance::Loading => row(t!("Performance profile"), t!("Loading…")),
+                PropertyPerformance::Unavailable => row(t!("Performance profile"), t!("Unavailable")),
+            }
+        }
+        GamePropertiesTab::Shortcut | GamePropertiesTab::Feedback => {
+            // Do not bridge native shortcut properties or generic Support as a
+            // substitute for a route whose backend/type is not proven.
+            primitives::sp_row_info(&ui.painter().with_clip_rect(clip),
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                active_tab.label(), t!("Unavailable"), s);
+            y += row_h;
+        }
         GamePropertiesTab::Privacy => {
             let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
             primitives::sp_section_header(ui.painter(), hdr, t!("Privacy"), s);
@@ -6614,6 +6790,68 @@ mod tests {
             assert_eq!(tab.label(), *expected);
             assert!(ids.insert(tab.id()), "duplicate tab focus ID for {tab:?}");
         }
+    }
+
+    #[test]
+    fn w52aa_properties_routes_include_four_conditional_keys_without_adding_false_tabs() {
+        use GamePropertiesTab::*;
+        assert_eq!(GamePropertiesTab::ROUTES.len(), 15);
+        assert_eq!(GamePropertiesTab::ROUTES.iter().collect::<std::collections::HashSet<_>>().len(), 15);
+        let active = capability_property_tabs(false, false, true, true);
+        assert_eq!(active, [General, Compatibility, Updates, InstalledFiles, Language,
+            Betas, Controller, GameRecording, Privacy, Customization, Performance]);
+        assert_eq!(InstalledFiles.step(active, 1), Language);
+        assert_eq!(Performance.step(active, 1), General);
+        for lang in [false, true] {
+            for perf in [false, true] {
+                let tabs = capability_property_tabs(true, true, lang, perf);
+                assert_eq!(tabs.contains(&Language), lang);
+                assert_eq!(tabs.contains(&Performance), perf);
+                assert!(!tabs.contains(&Shortcut) && !tabs.contains(&Feedback));
+            }
+        }
+        assert_eq!(property_language_label(""), t!("Keep game language"));
+        assert_eq!(property_language_label("zh-CN"), t!("Simplified Chinese"));
+    }
+
+    #[test]
+    fn w52aa_performance_is_same_provider_resolution_and_never_reports_corrupt_defaults() {
+        use client::perf_profile::{FpsLimit, GameProfileEntry, LoadStatus, PerformanceProfile, ProfileScope, ProfileStore};
+        let global = PerformanceProfile { fps_limit: FpsLimit::Fps30, ..Default::default() };
+        let custom = PerformanceProfile { fps_limit: FpsLimit::Fps60, ..Default::default() };
+        let mut store = ProfileStore { global, ..Default::default() };
+        store.per_game.insert(42, GameProfileEntry { enabled: true, profile: custom });
+        store.per_game.insert(43, GameProfileEntry { enabled: false, profile: custom });
+        let before = store.clone();
+        for (id, expected) in [
+            (42, PropertyPerformance::Resolved(ProfileScope::PerGame(42), custom)),
+            (43, PropertyPerformance::Resolved(ProfileScope::Global, global)),
+            (44, PropertyPerformance::Resolved(ProfileScope::Global, global)),
+        ] {
+            assert_eq!(PropertyPerformance::resolve(&store, LoadStatus::Loaded, id), expected);
+        }
+        assert_eq!(PropertyPerformance::resolve(&store, LoadStatus::CorruptFallback, 42), PropertyPerformance::Unavailable);
+        assert_eq!(PropertyPerformance::resolve(&store, LoadStatus::Loaded, 0), PropertyPerformance::Unavailable);
+        assert_eq!(store, before);
+    }
+
+    #[test]
+    fn w52aa_gear_properties_destination_is_one_shot_and_owner_app_frame_bound() {
+        let ctx = egui::Context::default();
+        let frame = ctx.cumulative_frame_nr();
+        let key = gear_destination_key(42);
+        let stage = |opened| ctx.data_mut(|d| {
+            d.insert_temp(key, (7_u64, GamePropertiesTab::Compatibility, opened));
+        });
+        stage(frame);
+        assert_eq!(take_gear_destination(&ctx, 7, 43), None);
+        assert_eq!(take_gear_destination(&ctx, 7, 42), Some(GamePropertiesTab::Compatibility));
+        assert_eq!(take_gear_destination(&ctx, 7, 42), None);
+        stage(frame);
+        assert_eq!(take_gear_destination(&ctx, 8, 42), None);
+        assert_eq!(take_gear_destination(&ctx, 7, 42), None);
+        stage(frame + 1);
+        assert_eq!(take_gear_destination(&ctx, 7, 42), None);
     }
 
     #[test]

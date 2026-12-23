@@ -483,6 +483,23 @@ pub fn default_profiles_path() -> PathBuf {
     crate::store::config_dir().join(PROFILES_FILENAME)
 }
 
+/// Read the very same persisted profiles as QAM, with no editor, mkdir or save.
+pub fn read_local_profiles() -> (ProfileStore, LoadStatus) {
+    read_profiles_in_dir(&crate::store::config_dir_for_read())
+}
+
+fn read_profiles_in_dir(dir: &Path) -> (ProfileStore, LoadStatus) {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            load_from_path(&dir.join(PROFILES_FILENAME))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            (ProfileStore::default(), LoadStatus::Missing)
+        }
+        _ => (ProfileStore::default(), LoadStatus::CorruptFallback),
+    }
+}
+
 /// Passive readers never create a user's configuration directory.
 pub fn load_from_path(path: &Path) -> (ProfileStore, LoadStatus) {
     read_profiles(path, false).unwrap_or_else(|err| {
@@ -1458,6 +1475,27 @@ mod tests {
         cmd.get_envs()
             .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_string_lossy().into_owned())))
             .collect()
+    }
+
+    #[test]
+    fn w52aa_passive_profile_read_neither_creates_nor_rewrites_storage() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let dir = sandbox.path().join("profiles");
+        assert_eq!(read_profiles_in_dir(&dir), (ProfileStore::default(), LoadStatus::Missing));
+        assert!(!dir.exists());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(PROFILES_FILENAME);
+        let mut store = ProfileStore::default();
+        store.global.fps_limit = FpsLimit::Fps40;
+        let bytes = serde_json::to_vec(&store).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(read_profiles_in_dir(&dir), (store, LoadStatus::Loaded));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let malformed = b"not a profiles document";
+        std::fs::write(&path, malformed).unwrap();
+        assert_eq!(read_profiles_in_dir(&dir), (ProfileStore::default(), LoadStatus::CorruptFallback));
+        assert_eq!(std::fs::read(&path).unwrap(), malformed);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
 
     #[test]
