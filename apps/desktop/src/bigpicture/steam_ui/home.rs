@@ -1513,8 +1513,16 @@ fn home_hero_mesh(texture: egui::load::SizedTexture, rect: Rect, clip: Rect) -> 
     (!mesh.vertices.is_empty()).then_some(mesh)
 }
 
-fn home_hero_uri(url: &str) -> String {
-    w::sized_url(url, vec2(1536.0, 512.0), false)
+fn home_hero_uri(url: &str, logical_size: egui::Vec2, pixels_per_point: f32) -> String {
+    let density = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    let pixels = logical_size * density;
+    // Bound the still decode, not the draw. Contain keeps the full source
+    // aspect ratio for the mesh's single cover crop and its anchored mask.
+    w::sized_url(url, vec2(pixels.x.clamp(1.0, 2048.0), pixels.y.clamp(1.0, 1536.0)), false)
 }
 
 fn paint_focused_home_hero(
@@ -1523,7 +1531,9 @@ fn paint_focused_home_hero(
     let clip = ui.clip_rect();
     if !primitives::rect_is_finite(rect.intersect(clip)) { return None; }
     for url in urls {
-        let uri = home_hero_uri(url);
+        // The full art box, not its intersection with the scroll clip,
+        // owns the request size; scrolling must not re-key the texture.
+        let uri = home_hero_uri(url, rect.size(), ui.ctx().pixels_per_point());
         match ui.ctx().try_load_texture(&uri, egui::TextureOptions::LINEAR, egui::load::SizeHint::default()) {
             Ok(egui::load::TexturePoll::Ready { texture }) => {
                 if let Some(mesh) = home_hero_mesh(texture, rect, clip) {
@@ -1592,11 +1602,12 @@ fn paint_carousel_game_capsule_with_art(
     let placeholder = |p: &Painter, shown: Rect| paint_home_capsule_placeholder(p, shown, &card.title, s);
     match art_mode {
         HomeCapsuleArt::Featured => {
-            let capsule = art::capsule(card.app_id);
-            let header = art::header(card.app_id);
-            let hero = art::hero(card.app_id);
-            let urls = [header.as_str(), hero.as_str(), capsule.as_str()];
-            primitives::sp_capsule_card_with_placeholder(ui, rect, &urls, hit, style, s, placeholder)
+            // The wide card owns the Header slot. A missing Header must
+            // stay a title placeholder, not crop a Hero or a portrait.
+            let header = (card.app_id != 0).then(|| art::header(card.app_id));
+            primitives::sp_capsule_card_with_placeholder(
+                ui, rect, header.as_deref().as_slice(), hit, style, s, placeholder,
+            )
         }
         // Request the Steam portrait through its usual sized-image/cache path.
         // A missing poster is not a reason to crop or dress up a wide Header.
@@ -2828,14 +2839,26 @@ mod tests {
     }
 
     #[test]
-    fn home_hero_uri_uses_undistorted_art_without_blur() {
+    fn home_hero_uri_uses_bounded_physical_size_without_cropping_or_blur() {
         let url = "https://fixture.invalid/42/library_hero.jpg?lang=zh-CN";
-        let uri = home_hero_uri(url);
-        let (source, cover, width, height) = w::parse_sized(&uri).expect("sized Hero");
-        assert_eq!(source, url);
-        assert!(!cover && width > height);
+        let handheld = vec2(768.0, 512.0);
+        for (size, density, width, height) in [
+            (handheld, 1.0, 768, 512),
+            (handheld, 2.0, 1536, 1024),
+            (vec2(1920.0, 1080.0), 1.0, 2048, 1536),
+            (vec2(3840.0, 2160.0), 2.0, 2048, 1536),
+            (handheld, f32::NAN, 768, 512),
+        ] {
+            let uri = home_hero_uri(url, size, density);
+            assert_eq!(w::parse_sized(&uri), Some((url, false, width, height)));
+        }
         let local = "file:///fixture/42/library_hero.png";
-        assert_eq!(home_hero_uri(local), local);
+        assert_eq!(home_hero_uri(local, handheld, 2.0), local);
+    }
+
+    fn home_draw_fixture_hero_uri(url: &str, view: Rect) -> String {
+        let height = view.height() + super::super::chrome::header_height(view, 1.5);
+        home_hero_uri(url, vec2(view.width(), height), 1.0)
     }
 
     #[test]
@@ -2892,7 +2915,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let local = "file:///fixture/appcache/librarycache/42/library_hero.png".to_owned();
         let cdn = "https://fixture.invalid/42/library_hero.jpg".to_owned();
-        let remote_uri = home_hero_uri(&cdn);
+        let remote_uri = home_hero_uri(&cdn, screen.size(), 1.0);
         let loader = std::sync::Arc::new(HeroTestLoader {
             assets: std::sync::Mutex::new(vec![(local.clone(), HeroTestState::Pending), (remote_uri.clone(), HeroTestState::Ready(42))]),
             calls: Default::default(),
@@ -2938,7 +2961,9 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
         let model = sample_home_model(HomeTab::WhatsNew);
-        let urls: Vec<_> = model.carousel.iter().map(|game| home_hero_uri(&art::hero(game.app_id))).collect();
+        let urls: Vec<_> = model.carousel.iter()
+            .map(|game| home_draw_fixture_hero_uri(&art::hero(game.app_id), view))
+            .collect();
         let loader = std::sync::Arc::new(HeroTestLoader {
             assets: std::sync::Mutex::new(urls.iter().enumerate().map(|(i, url)| {
                 (url.clone(), HeroTestState::Ready(100 + i as u64))
@@ -2983,7 +3008,7 @@ mod tests {
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
         let model = sample_home_model(HomeTab::WhatsNew);
         let ids = [model.carousel[0].focus_id, model.carousel[1].focus_id];
-        let urls = [0, 1].map(|i| home_hero_uri(&art::hero(model.carousel[i].app_id)));
+        let urls = [0, 1].map(|i| home_draw_fixture_hero_uri(&art::hero(model.carousel[i].app_id), view));
         let loader = std::sync::Arc::new(HeroTestLoader {
             assets: std::sync::Mutex::new(vec![
                 (urls[0].clone(), HeroTestState::Ready(110)),
@@ -3054,12 +3079,12 @@ mod tests {
         let mut model = sample_home_model(HomeTab::WhatsNew);
         model.carousel[2].app_id = 0;
         let game = model.carousel[1].focus_id;
-        let uri = home_hero_uri(&art::hero(model.carousel[1].app_id));
+        let uri = home_draw_fixture_hero_uri(&art::hero(model.carousel[1].app_id), view);
         let loader = std::sync::Arc::new(HeroTestLoader {
             assets: std::sync::Mutex::new(vec![
                 (uri.clone(), HeroTestState::Ready(700)),
-                (home_hero_uri(&art::hero(model.carousel[0].app_id)), HeroTestState::Ready(701)),
-                (home_hero_uri(&art::hero(0)), HeroTestState::Ready(702)),
+                (home_draw_fixture_hero_uri(&art::hero(model.carousel[0].app_id), view), HeroTestState::Ready(701)),
+                (home_draw_fixture_hero_uri(&art::hero(0), view), HeroTestState::Ready(702)),
             ]),
             calls: Default::default(),
         });
@@ -3233,7 +3258,7 @@ mod tests {
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
         let model = sample_home_model(HomeTab::WhatsNew);
         let game = &model.carousel[1];
-        let uri = home_hero_uri(&art::hero(game.app_id));
+        let uri = home_draw_fixture_hero_uri(&art::hero(game.app_id), view);
         let loader = std::sync::Arc::new(HeroTestLoader {
             assets: std::sync::Mutex::new(vec![(uri.clone(), HeroTestState::Ready(810))]),
             calls: Default::default(),
@@ -3270,12 +3295,35 @@ mod tests {
     }
 
     #[test]
+    fn home_hero_clipping_does_not_change_the_decode_key() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let url = art::hero(42);
+        let uri = home_hero_uri(&url, screen.size(), 1.0);
+        let loader = Arc::new(HeroTestLoader {
+            assets: std::sync::Mutex::new(vec![(uri.clone(), HeroTestState::Ready(825))]),
+            calls: Default::default(),
+        });
+        ctx.add_texture_loader(loader.clone());
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            ui.set_clip_rect(screen);
+            for rect in [screen, screen.translate(vec2(0.0, -400.0))] {
+                let key = paint_focused_home_hero(ui, rect, std::slice::from_ref(&url), |mesh| {
+                    assert!(mesh.vertices.iter().all(|vertex| screen.contains(vertex.pos)));
+                });
+                assert_eq!(key.as_deref(), Some(uri.as_str()));
+            }
+        });
+        assert_eq!(*loader.calls.lock().unwrap(), [uri.clone(), uri]);
+    }
+
+    #[test]
     fn home_hero_offscreen_or_invalid_rect_never_requests_art() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let url = art::hero(42);
         let loader = std::sync::Arc::new(HeroTestLoader {
-            assets: std::sync::Mutex::new(vec![(home_hero_uri(&url), HeroTestState::Ready(825))]),
+            assets: std::sync::Mutex::new(vec![(home_hero_uri(&url, screen.size(), 1.0), HeroTestState::Ready(825))]),
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
@@ -3325,7 +3373,7 @@ mod tests {
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
         let model = sample_home_model(HomeTab::WhatsNew);
         let game = &model.carousel[1];
-        let uri = home_hero_uri(&art::hero(game.app_id));
+        let uri = home_draw_fixture_hero_uri(&art::hero(game.app_id), view);
         let loader = std::sync::Arc::new(HeroTestLoader {
             assets: std::sync::Mutex::new(vec![(uri.clone(), HeroTestState::Ready(810))]),
             calls: Default::default(),
@@ -3896,7 +3944,7 @@ mod tests {
                 self.calls.lock().unwrap().push(uri.into());
                 match phase {
                     0 => Ok(TexturePoll::Pending { size: None }),
-                    1 => ready(710, vec2(360.0,540.0)),
+                    1 | 3 => ready(710, vec2(360.0,540.0)),
                     _ => Err(LoadError::Loading("HTTP 404 fixture portrait".into())),
                 }
             } else if uri.starts_with(&self.header) {
@@ -3904,6 +3952,7 @@ mod tests {
                 if phase == 3 { Err(LoadError::Loading("HTTP 404 fixture header".into())) }
                 else { ready(711,vec2(460.0,215.0)) }
             } else if uri.starts_with(&self.hero) {
+                self.calls.lock().unwrap().push(uri.into());
                 ready(712,vec2(380.0,202.0))
             } else {
                 Err(LoadError::NotSupported)
@@ -3916,23 +3965,29 @@ mod tests {
     }
 
     #[test]
-    fn featured_home_slot_still_requests_wide_header_art() {
+    fn featured_home_slot_only_requests_a_header_even_if_other_art_is_ready() {
         let ctx = egui::Context::default();
         let mut card = sample_home_model(HomeTab::WhatsNew).carousel.remove(0);
         card.app_id = 982_701;
-        let loader = Arc::new(W24PortraitLoader::new(card.app_id, 2));
+        let loader = Arc::new(W24PortraitLoader::new(card.app_id, 1));
         ctx.add_texture_loader(loader.clone());
         let card_rect = Rect::from_min_size(pos2(32.0, 24.0), vec2(460.0, 215.0));
         let hit = Hit { focused: false, activated: false, glow: 0.0, response: None };
-        let mut out = ctx.run_ui(Default::default(), |ui| {
-            paint_carousel_game_capsule(ui, card_rect, &card, HomeCapsuleArt::Featured,
-                &hit, SpCapsuleStyle::default(), 1.0);
-        });
-        out.textures_delta.clear();
-        let calls = loader.calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert!(w::parse_sized(&calls[0]).is_some_and(|(url, cover, ..)|
-            url == loader.header.as_str() && cover));
+        for (phase, missing_header) in [(1, false), (3, true)] {
+            loader.phase.store(phase, std::sync::atomic::Ordering::Relaxed);
+            loader.calls.lock().unwrap().clear();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                paint_carousel_game_capsule(ui, card_rect, &card, HomeCapsuleArt::Featured,
+                    &hit, SpCapsuleStyle::default(), 1.0);
+            });
+            out.textures_delta.clear();
+            let calls = loader.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(w::parse_sized(&calls[0]).is_some_and(|(url, cover, ..)|
+                url == loader.header.as_str() && cover));
+            assert_eq!(out.shapes.iter().any(|s|
+                matches!(&s.shape, Shape::Text(t) if t.galley.text() == card.title)), missing_header);
+        }
     }
 
     #[test]
@@ -5289,10 +5344,9 @@ mod tests {
         for (featured, width, height) in [(false, 64.0, 96.0), (true, 552.0, 258.0)] {
             let rect = Rect::from_min_size(pos2(80.0, 70.0), vec2(width, height));
             let header = art::header(card.app_id);
-            let hero = art::hero(card.app_id);
             let capsule = art::capsule(card.app_id);
             let urls: &[&str] = if featured {
-                &[&header, &hero, &capsule]
+                &[&header]
             } else {
                 &[&capsule]
             };
