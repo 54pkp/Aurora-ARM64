@@ -1,0 +1,15 @@
+[package]
+name = "aurora-steam-ui-headless"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Keep the smoke tool independent of Aurora's platform, window and session crates.
+[workspace]
+
+[dependencies]
+egui = "=0.37.0"
+png = "=0.18.1"
+
+[patch.crates-io]
+epaint = { path = "../../vendor/epaint" }

@@ -24,6 +24,7 @@ use super::super::input::Press;
 use super::super::paint::{self, GlyphFamily};
 use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
 use super::super::{BigPicture, Frame, Page, Tab, nav_sound, quick_access, screens};
+use super::footer_wash::paint_home_footer_wash;
 use super::glyphs::{self, GlyphStyle, SteamGlyph};
 use super::home::HomeFooter;
 use super::primitives;
@@ -1530,25 +1531,6 @@ fn footer_safe_inset(width: f32, s: f32, home: bool) -> f32 {
         width * (SpMetrics::PAGE_GUTTER_VW * 0.5) + 4.0 * s
     };
     inset.clamp(8.0 * s, (width * 0.08).max(8.0 * s))
-}
-
-fn paint_home_footer_wash(p: &Painter, rect: Rect) {
-    let mut mesh = egui::Mesh::default();
-    let edge = Color32::TRANSPARENT;
-    let top = Color32::from_rgba_unmultiplied(44, 60, 69, 136);
-    let bottom = Color32::from_rgba_unmultiplied(60, 79, 89, 162);
-    let x = rect.center().x;
-    mesh.colored_vertex(rect.left_top(), edge);
-    mesh.colored_vertex(pos2(x, rect.top()), top);
-    mesh.colored_vertex(rect.right_top(), edge);
-    mesh.colored_vertex(rect.left_bottom(), edge);
-    mesh.colored_vertex(pos2(x, rect.bottom()), bottom);
-    mesh.colored_vertex(rect.right_bottom(), edge);
-    mesh.add_triangle(0, 1, 4);
-    mesh.add_triangle(0, 4, 3);
-    mesh.add_triangle(1, 2, 5);
-    mesh.add_triangle(1, 5, 4);
-    p.add(mesh);
 }
 
 /// Pure painter for the `40px` SteamOS `.BasicFooter` / `.QuickAccessFooter`:
