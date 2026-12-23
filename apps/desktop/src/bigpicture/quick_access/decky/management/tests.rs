@@ -308,6 +308,7 @@ enum D0411Reply {
     Import,
     ImportPreviousVersion,
     ImportDisabledCandidate,
+    ImportSettingsDisabledCandidate,
     ImportMissingCandidate,
     AckOnly,
     StaleTransition,
@@ -492,13 +493,20 @@ impl D0411Fixture {
     }
 
     fn snapshot(&self, version: &str) -> Value {
+        // A disk-like plugin inventory can still claim the current package is
+        // enabled. The separate Loader setting is not derived from that list.
+        let disabled_plugins = if self.reply == D0411Reply::ImportSettingsDisabledCandidate {
+            json!([&self.name])
+        } else {
+            json!([])
+        };
         json!({
             "version": {"current":"v3.3.1"},
             "plugins": [
                 {"name": &self.name, "version":version,"load_type":1,"disabled":false},
                 {"name": D0411_SIBLING, "version":"9.0.0","load_type":1,"disabled":false}
             ],
-            "pluginOrder": [], "hiddenPlugins": [], "disabled_plugins": [], "sortPlugins": false
+            "pluginOrder": [], "hiddenPlugins": [], "disabled_plugins": disabled_plugins, "sortPlugins": false
         })
     }
 
@@ -509,9 +517,9 @@ impl D0411Fixture {
         if receipt.plugin_name != self.name || receipt.dir_name != D0411_DIR {
             return Err(Failure::Session);
         }
-        let mut values = self.snapshot(&receipt.active.version);
+        let mut values = self.snapshot(D0411_NEXT_VERSION);
         // Every Import* case emits the candidate's matching event; only the
-        // independently requested Loader inventory changes across these cases.
+        // independently requested Loader inventory/settings are varied.
         match self.reply {
             D0411Reply::ImportPreviousVersion => {
                 values["plugins"][0]["version"] = json!(&self.previous.version);
@@ -529,6 +537,7 @@ impl D0411Fixture {
             D0411Reply::Import
                 | D0411Reply::ImportPreviousVersion
                 | D0411Reply::ImportDisabledCandidate
+                | D0411Reply::ImportSettingsDisabledCandidate
                 | D0411Reply::ImportMissingCandidate
         );
         manage::tests::d0411_reload_on_loopback(
@@ -762,7 +771,10 @@ async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
     let loader_entry = catalog.entries().iter().find(|plugin| plugin.name == name).unwrap();
     assert_eq!(loader_entry.version.as_deref(), Some(D0411_NEXT_VERSION));
     // This is a reported setting, not proof of successful backend startup.
-    assert!(!loader_entry.disabled);
+    assert_eq!(
+        loader_entry.disabled,
+        reply == D0411Reply::ImportSettingsDisabledCandidate,
+    );
     assert!(controls::message(page.notice).is_some());
     assert!(!page.stage_receipt.synced, "write/rollback is not backend readiness");
     match reply {
@@ -776,6 +788,7 @@ async fn d0411_run_upgrade(name: &str, reply: D0411Reply) {
         D0411Reply::AckOnly
         | D0411Reply::ImportPreviousVersion
         | D0411Reply::ImportDisabledCandidate
+        | D0411Reply::ImportSettingsDisabledCandidate
         | D0411Reply::ImportMissingCandidate => {
             assert_eq!(page.notice, Notice::UpgradeRecovery { disk: staging::DiskRecovery::Restored });
             let failure = if reply == D0411Reply::AckOnly {
@@ -859,6 +872,14 @@ async fn d0411_zip_ack_import_readback_keeps_backend_health_unknown_and_isolated
     ] {
         d0411_run_upgrade(name, reply).await;
     }
+}
+
+#[tokio::test]
+async fn d0411_zip_disk_like_catalog_cannot_override_loader_disabled_setting() {
+    d0411_run_upgrade(
+        "D0411 Fixture Settings Disabled",
+        D0411Reply::ImportSettingsDisabledCandidate,
+    ).await;
 }
 
 #[tokio::test]
