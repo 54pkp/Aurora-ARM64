@@ -42,6 +42,9 @@ The switch status is labeled
 unverified: measured thumb position is not a radio-state observation. It ignores
 capture text and images, has no live network provider or input handler, and
 leaves SSIDs, signal/security and connection values unpainted.
+The measured Settings header also withholds the generic smoke radio/clock/
+battery/account-presence values; status cells remain reserved, and independently
+manifested avatar art is not treated as presence evidence.
 A different or incomplete Internet layout fails closed. With no opt-in, the
 legacy validated Odin profile is unchanged.
 The footer uses the production controller glyphs and the captured keyboard

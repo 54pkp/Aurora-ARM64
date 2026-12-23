@@ -4,6 +4,13 @@ use crate::scene::settings_capture::SettingsCapture;
 use serde::Deserialize;
 use std::{error::Error, fs::File, io::Read, path::Path};
 
+const LAYOUT_FILES: [&str; 4] = [
+    "home.topbar.default.layout.json",
+    "library.grid.default.layout.json",
+    "library.detail.default.layout.json",
+    "settings.internet.default.layout.json",
+];
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct CaptureViewport {
     width: u32,
@@ -26,31 +33,27 @@ impl CaptureViewport {
     /// Verify the four known same-display captures before rendering. Read
     /// viewport/locale and Settings structural bounds only, never textures.
     pub fn read_odin_layout_set(root: &Path) -> Result<Self, Box<dyn Error>> {
-        const FILES: [&str; 4] = [
-            "home.topbar.default.layout.json",
-            "library.grid.default.layout.json",
-            "library.detail.default.layout.json",
-            "settings.internet.default.layout.json",
-        ];
         let root = root.canonicalize()?;
         let mut measured = None;
         let mut settings = None;
-        for name in FILES {
+        for name in LAYOUT_FILES {
             let path = root.join(name).canonicalize()?;
             if path.parent() != Some(root.as_path()) {
                 return Err("layout sidecar must stay inside the reference directory".into());
             }
             let bytes = Self::read_sidecar(&path)?;
             let viewport = Self::from_sidecar(&bytes)?;
-            if measured.as_ref().is_some_and(|expected| expected != &viewport) {
+            if measured
+                .as_ref()
+                .is_some_and(|expected| expected != &viewport)
+            {
                 return Err(
                     "Home, Library, Detail and Settings disagree about viewport or DPR".into(),
                 );
             }
             if name == "settings.internet.default.layout.json" {
-                settings = SettingsCapture::parse(
-                    &bytes, viewport.width as f32, viewport.height as f32,
-                );
+                settings =
+                    SettingsCapture::parse(&bytes, viewport.width as f32, viewport.height as f32);
                 if settings.is_none() {
                     return Err("expected matched Settings Internet layout geometry".into());
                 }
@@ -95,7 +98,9 @@ impl CaptureViewport {
         }
         let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
         let layout = serde_json::from_slice::<Layout>(bytes)?;
-        let Self { width, height, dpr, .. } = layout.viewport;
+        let Self {
+            width, height, dpr, ..
+        } = layout.viewport;
         if !layout.lang.eq_ignore_ascii_case("zh-cn") {
             return Err("expected a Simplified Chinese capture layout".into());
         }
@@ -116,6 +121,140 @@ impl CaptureViewport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    struct SyntheticLayoutSet(PathBuf);
+
+    impl SyntheticLayoutSet {
+        fn new() -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "aurora-headless-layout-set-{}-{stamp}-{sequence}",
+                std::process::id(),
+            ));
+            fs::create_dir(&root).unwrap();
+            let this = Self(root);
+            let viewport = json!({"width":1536,"height":864,"dpr":1.25});
+            for name in LAYOUT_FILES {
+                let document = if name == LAYOUT_FILES[3] {
+                    json!({
+                        "lang": "zh-CN", "viewport": viewport.clone(),
+                        "nodes": crate::scene::settings_capture::synthetic_nodes_for_tests(),
+                    })
+                } else {
+                    json!({"lang":"zh-CN","viewport":viewport.clone()})
+                };
+                this.write(name, &document);
+            }
+            this
+        }
+
+        fn write(&self, name: &str, document: &serde_json::Value) {
+            assert!(LAYOUT_FILES.contains(&name));
+            fs::write(self.0.join(name), serde_json::to_vec(document).unwrap()).unwrap();
+        }
+    }
+
+    impl Drop for SyntheticLayoutSet {
+        fn drop(&mut self) {
+            for name in LAYOUT_FILES {
+                let _ = fs::remove_file(self.0.join(name));
+            }
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn actual_layout_set_entry_projects_body_and_withholds_fake_status() {
+        use egui::{RawInput, Shape, ViewportId};
+        use i18n::{Lang, tr_for_language};
+
+        let input_files = SyntheticLayoutSet::new();
+        let viewport = CaptureViewport::read_odin_layout_set(&input_files.0).unwrap();
+        assert_eq!(viewport.dpr(), 1.25);
+        let settings = viewport.settings.as_ref().unwrap();
+        let canvas = crate::CaptureCanvas::with_viewport(true, &viewport);
+        let screen = canvas.screen();
+        assert_eq!((screen.width(), screen.height()), (1536.0, 864.0));
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::scene::fixture_fonts(true, None));
+        let mut input = RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(canvas.dpr);
+        let lang = Lang::SimplifiedChinese;
+        let out = ctx.run_ui(input, |ui| {
+            crate::Scene::SettingsChrome.paint(
+                ui.painter(),
+                screen,
+                canvas,
+                lang,
+                &[],
+                Default::default(),
+                Some(settings),
+            );
+        });
+        assert_eq!(out.pixels_per_point, 1.25);
+        let labels: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let hidden = tr_for_language(lang, "Network (name hidden)|capture-settings");
+        let unknown = tr_for_language(lang, "State unverified|capture-settings");
+        assert_eq!(labels.iter().filter(|&&s| s == hidden).count(), 2);
+        assert!(labels.contains(&unknown));
+        assert!(!labels.contains(&"82%"));
+        assert!(!labels.contains(&"10:09"));
+        assert!(!labels.contains(&"A"));
+    }
+
+    #[test]
+    fn actual_layout_set_entry_rejects_dpr_locale_and_incomplete_internet_evidence() {
+        let files = SyntheticLayoutSet::new();
+        let ordinary = json!({"lang":"zh-CN","viewport":{"width":1536,"height":864,"dpr":1.25}});
+        // A geometrically valid but different measured viewport must not be mixed in.
+        files.write(
+            LAYOUT_FILES[1],
+            &json!({
+                "lang":"zh-CN","viewport":{"width":1353,"height":761,"dpr":1.42},
+            }),
+        );
+        assert!(CaptureViewport::read_odin_layout_set(&files.0).is_err());
+        files.write(LAYOUT_FILES[1], &ordinary);
+
+        files.write(
+            LAYOUT_FILES[2],
+            &json!({
+                "lang":"en-US","viewport":{"width":1536,"height":864,"dpr":1.25},
+            }),
+        );
+        assert!(CaptureViewport::read_odin_layout_set(&files.0).is_err());
+        files.write(LAYOUT_FILES[2], &ordinary);
+
+        // Matching metadata alone is insufficient for a content projection.
+        files.write(LAYOUT_FILES[3], &ordinary);
+        assert!(CaptureViewport::read_odin_layout_set(&files.0).is_err());
+    }
 
     #[test]
     fn measured_dpr_must_match_both_axes_and_is_not_forced_to_the_odin_default() {

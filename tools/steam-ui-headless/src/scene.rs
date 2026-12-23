@@ -178,7 +178,8 @@ impl Scene {
             let avatar = textures.get(crate::fixture::AVATAR_INDEX);
             let rich_status = self == Self::HomeStatus;
             let search_focused = self == Self::HomeSearch;
-            let state = TopBarState {
+            let measured_settings = self == Self::SettingsChrome && settings.is_some();
+            let mut state = TopBarState {
                 bg_opacity: if rich_status || search_focused || self == Self::HomeLowerTabs {
                     1.0
                 } else {
@@ -219,6 +220,12 @@ impl Scene {
             );
             // The desktop adjusts the same pure search geometry before painting.
             layout.search_rect = home_search_area(layout.bar_rect, layout.search_rect, home);
+            // The generic smoke status values are not evidence of real network,
+            // radio, account, battery or clock state in the measured Settings
+            // capture. Keep the precomputed chrome cells but withhold their ink.
+            if measured_settings {
+                withhold_unverified_settings_status(&mut state, &mut layout);
+            }
             paint_top_bar_chrome(
                 &p.with_clip_rect(layout.bar_rect),
                 &layout,
@@ -234,7 +241,9 @@ impl Scene {
                     crate::fixture::AVATAR_INDEX,
                     avatar.size(),
                 );
-                paint_avatar_presence_border(&p, layout.avatar_rect, state.presence, scale, true);
+                if !measured_settings {
+                    paint_avatar_presence_border(&p, layout.avatar_rect, state.presence, scale, true);
+                }
             }
         }
         if self != Self::HomeHeader {
@@ -326,6 +335,65 @@ impl Scene {
             );
         }
     }
+}
+
+/// Only measured Settings uses this redaction. The synthetic smoke and other
+/// scenes retain their historical fixture states. Unknown Wi-Fi must have no
+/// signal/zero/slash glyph: the native painter otherwise draws muted arcs for
+/// None, which can be mistaken for a real zero-strength reading.
+fn withhold_unverified_settings_status(state: &mut TopBarState<'_>, layout: &mut TopBarLayout) {
+    state.unread_notifications = 0; // suppress the fabricated badge
+    state.bluetooth_active = false; // do not emit an unverified active glyph
+    state.wifi_strength = None;
+    layout.wifi_rect = Rect::NOTHING; // retain other cell bounds, suppress signal ink
+    state.battery_percent = None;
+    state.battery_charging = false;
+    state.clock_text = "";
+    state.avatar_initials = "";
+    state.skip_avatar_fill = true; // manifest-bound avatar art, if any, is separate
+}
+
+#[cfg(test)]
+#[test]
+fn measured_settings_status_redaction_suppresses_signal_without_reflow() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1536.0, 864.0));
+    let mut state = TopBarState {
+        bg_opacity: 1.0,
+        opaque: true,
+        page_title: Some("Settings"),
+        search_focused: false,
+        home_edge_search: false,
+        search_placeholder: "",
+        download_summary: None,
+        download_focused: false,
+        unread_notifications: 1,
+        bell_focused: false,
+        is_recording: false,
+        bluetooth_active: true,
+        wifi_strength: Some(3),
+        battery_percent: Some(82),
+        battery_charging: false,
+        clock_text: "10:09",
+        avatar_initials: "A",
+        presence: UserPresence::Online,
+        avatar_focused: false,
+        skip_avatar_fill: false,
+    };
+    let mut layout = compute_top_bar_layout(
+        screen, 1.0, false, false, true, true, Some(PageChrome::Settings),
+    );
+    assert!(layout.wifi_rect.is_positive());
+    let mut expected = layout;
+    expected.wifi_rect = Rect::NOTHING;
+    withhold_unverified_settings_status(&mut state, &mut layout);
+    assert_eq!(layout, expected);
+    assert_eq!(state.wifi_strength, None);
+    assert!(!layout.wifi_rect.is_positive());
+    assert!(!state.bluetooth_active);
+    assert_eq!(state.battery_percent, None);
+    assert!(state.clock_text.is_empty() && state.avatar_initials.is_empty());
+    assert_eq!(state.unread_notifications, 0);
+    assert!(state.skip_avatar_fill);
 }
 
 use crate::footer_wash::paint_home_footer_wash;

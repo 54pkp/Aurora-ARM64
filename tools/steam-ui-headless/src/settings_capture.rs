@@ -535,6 +535,12 @@ fn in_order(rects: &[Rect]) -> bool {
     rects.windows(2).all(|r| r[0].bottom() <= r[1].top() + 0.01)
 }
 
+/// Synthetic structural evidence for tests of the public layout-set loader.
+#[cfg(test)]
+pub(crate) fn synthetic_nodes_for_tests() -> Vec<serde_json::Value> {
+    tests::evidence()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,7 +554,7 @@ mod tests {
         json!({"tag": "svg", "rect": rect})
     }
 
-    fn evidence() -> Vec<Value> {
+    pub(super) fn evidence() -> Vec<Value> {
         let mut nodes = vec![
             node("", "PageListColumn", [0.0, 0.0, 250.0, 864.0]),
             node("tabpanel", "DialogContent", [250.0, 0.0, 1286.0, 864.0]),
