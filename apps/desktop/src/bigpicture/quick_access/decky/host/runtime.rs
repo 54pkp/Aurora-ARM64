@@ -1928,6 +1928,29 @@ impl Drop for AbortOnDrop {
     }
 }
 
+struct BridgeViewState {
+    alive: bool,
+    retire_notice_pending: bool,
+}
+
+impl BridgeViewState {
+    async fn post_retirement(&mut self, client: &Client) {
+        if !self.retire_notice_pending {
+            return;
+        }
+        // Wait for capacity as a select branch, not inside the retirement
+        // path. A full notice queue must not fault the view or lose expiry.
+        let expired = client.events.send(Notice::Expired(local_bridge::REVIEW_ID)).await.is_ok();
+        self.retire_notice_pending = false;
+        if expired {
+            client.ctx.request_repaint();
+            // Status is informational. If expiry got the last slot, never
+            // fail the whole view (and its other reviews) to report status.
+            let _ = client.post(Notice::Bridge(BridgeStatus::Disconnected));
+        }
+    }
+}
+
 // Failing to enqueue Close is not a successful close: the manager might
 // still be draining buffered writes. Fail closed for this view only. Its
 // JoinSet is owned by the aborted task, never shared with sibling plugins.
@@ -1936,12 +1959,15 @@ fn retire_bridge(
     commands: &mut Option<mpsc::Sender<BridgeCommand>>,
     output: &mut Option<mpsc::Receiver<BridgeOutput>>,
     task: &mut Option<AbortOnDrop>,
+    view: &mut BridgeViewState,
 ) -> bool {
     let Some(tx) = commands.as_ref() else { return false; };
     if id.is_some_and(|id| tx.try_send(BridgeCommand::Close { id }).is_ok()) { return false; }
     drop(task.take());
     drop(commands.take());
     drop(output.take());
+    view.alive = false;
+    view.retire_notice_pending = true;
     true
 }
 
@@ -2511,7 +2537,10 @@ async fn serve<'a>(
         }
         Prepared::Off => (None, None, None),
     };
-    let mut bridge_alive = bridge_out.is_some();
+    let mut bridge_view = BridgeViewState {
+        alive: bridge_out.is_some(),
+        retire_notice_pending: false,
+    };
     let mut bridge_status: Option<BridgeStatus> = None;
     let view_gen = ViewGen::new();
     let mut fence = ContextFence::with_owner(&info, owner);
@@ -2686,6 +2715,7 @@ async fn serve<'a>(
                     reply(write,id,Err(t!("Confirmation timed out"))).await?;
                 }
             }
+            _ = bridge_view.post_retirement(client), if bridge_view.retire_notice_pending => {}
             action=actions.recv()=>{
                 match action{
                     None=>{
@@ -2733,10 +2763,7 @@ async fn serve<'a>(
                                     obj.insert("accountScope".into(), Value::Null);
                                     obj.insert("auroraNativeReview".into(), Value::Null);
                                 }
-                                if retire_bridge(None, &mut bridge_cmd, &mut bridge_out, &mut bridge_task) {
-                                    bridge_alive = false;
-                                    client.post(Notice::Bridge(BridgeStatus::Disconnected))?;
-                                }
+                                retire_bridge(None, &mut bridge_cmd, &mut bridge_out, &mut bridge_task, &mut bridge_view);
                                 power_view = false;
                                 super::super::context::publish_power_review(&mut info, plugin_name, false);
                                 if let Some(data) = value.get_mut("data").filter(|v| v.is_object()) {
@@ -2776,10 +2803,7 @@ async fn serve<'a>(
                                 }
                             }
                             for sub_id in transition.dropped_subs {
-                                if retire_bridge(Some(sub_id), &mut bridge_cmd, &mut bridge_out, &mut bridge_task) {
-                                    bridge_alive = false;
-                                    client.post(Notice::Bridge(BridgeStatus::Disconnected))?;
-                                }
+                                retire_bridge(Some(sub_id), &mut bridge_cmd, &mut bridge_out, &mut bridge_task, &mut bridge_view);
                                 send(
                                     write,
                                     json!({"action":"bridge","data":{"id":sub_id,"event":"close","code":1000,"clean":true}}),
@@ -3167,10 +3191,7 @@ async fn serve<'a>(
                     Some("bridge_close")=>{
                         if let Some(id)=msg["id"].as_u64(){
                             fence.unsubscribe(id);
-                            if retire_bridge(Some(id), &mut bridge_cmd, &mut bridge_out, &mut bridge_task) {
-                                bridge_alive = false;
-                                client.post(Notice::Bridge(BridgeStatus::Disconnected))?;
-                            }
+                            retire_bridge(Some(id), &mut bridge_cmd, &mut bridge_out, &mut bridge_task, &mut bridge_view);
                         }
                     }
                     Some("cancel")=>{
@@ -4379,7 +4400,7 @@ async fn serve<'a>(
                     send(write, cmd).await?;
                 }
             }
-            out = async { match bridge_out.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } }, if bridge_alive => {
+            out = async { match bridge_out.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } }, if bridge_view.alive => {
                 match out {
                     Some(BridgeOutput::Page(data)) => {
                         if client.events.is_closed() || fence.closed {
@@ -4403,7 +4424,7 @@ async fn serve<'a>(
                     Some(BridgeOutput::Ask(review)) => client.post(Notice::Ask(review))?,
                     Some(BridgeOutput::Expired(id)) => client.post(Notice::Expired(id))?,
                     Some(BridgeOutput::SaveFailed) => client.post(Notice::SaveFailed(local_bridge::REVIEW_ID))?,
-                    None => bridge_alive = false,
+                    None => bridge_view.alive = false,
                 }
             }
             event=next(session)=>{
@@ -6084,18 +6105,160 @@ mod tests {
         );
     }
 
+    fn retirement_client(capacity: usize) -> (Client, mpsc::Receiver<Notice>) {
+        let (events, notices) = mpsc::channel(capacity);
+        (Client {
+            view_read_only: Arc::default(),
+            events,
+            ctx: egui::Context::default(),
+            frames: Arc::default(),
+        }, notices)
+    }
+
     #[tokio::test]
     async fn full_close_queue_aborts_its_bridge_instead_of_leaving_io_live() {
+        use super::super::{Host, Navigation};
+
         let (tx, _rx) = mpsc::channel(1);
         assert!(tx.try_send(BridgeCommand::Close { id: 1 }).is_ok());
         let (_out_tx, rx) = mpsc::channel(1);
         let (stopped, done) = tokio::sync::oneshot::channel::<()>();
         let worker = tokio::spawn(async move { let _sender = stopped; std::future::pending::<()>().await });
         let (mut commands, mut output, mut task) = (Some(tx), Some(rx), Some(AbortOnDrop(worker)));
-        assert!(retire_bridge(Some(2), &mut commands, &mut output, &mut task));
+        let mut view = BridgeViewState { alive: true, retire_notice_pending: false };
+
+        let (client, events) = retirement_client(1);
+        let (actions, mut input) = mpsc::channel(4);
+        let (_ui_tx, ui_actions) = mpsc::channel(1);
+        let now = Instant::now();
+        let mut host = Host {
+            actions: Some(actions),
+            events,
+            ui_actions,
+            frames: client.frames.clone(),
+            image: None,
+            reviews: VecDeque::new(),
+            focused_review: None,
+            session_sweep: None,
+            failure: None,
+            size: [400, 320],
+            socket_warning: false,
+            warning: false,
+            save_failed: None,
+            bridge: None,
+            read_only: false,
+            view_read_only: client.view_read_only.clone(),
+            always_render: false,
+            paused: false,
+            fixture: true,
+            language: "schinese".into(),
+            plugin_name: "Wine Cellar".into(),
+            plugin_version: Some("0.1.7".into()),
+            started_at: now,
+            startup_timeout: Duration::from_secs(15),
+            last_telemetry: Value::Null,
+            last_telemetry_at: now,
+            last_playback_appid: None,
+            catalog_key: None,
+            last_catalog_at: now,
+            probe_changed: None,
+            editor: Default::default(),
+            keys: Vec::new(),
+            gesture: None,
+            pointer: None,
+        };
+        let review_id = local_bridge::REVIEW_ID;
+        let until = now + Duration::from_secs(30);
+        assert!(client.post(Notice::Ask(Review::bridge(
+            review_id, until, false, "Synthetic read-only disclosure", false,
+        ))).is_ok());
+        assert!(matches!(host.update(&client.ctx), Some(Navigation::Focus("decky-deny"))));
+        assert_eq!(host.focused_review, Some(review_id));
+        assert!(client.post(Notice::Ask(Review {
+            id: 7, method: "fixture".into(), args: "[]".into(),
+            until, persistent: false, kind: ReviewKind::Request,
+        })).is_ok());
+        assert!(host.update(&client.ctx).is_none());
+
+        assert!(retire_bridge(Some(2), &mut commands, &mut output, &mut task, &mut view));
         assert!(tokio::time::timeout(Duration::from_secs(2), done)
             .await.expect("retired manager task must drop its sender").is_err());
         assert!(commands.is_none() && output.is_none() && task.is_none());
+        assert!(!view.alive && view.retire_notice_pending);
+
+        // Start with no free slots, as in a select iteration that must keep
+        // servicing other work. Dropping the pending send must not lose expiry.
+        assert!(client.post(Notice::Warning(false)).is_ok());
+        tokio::select! {
+            biased;
+            _ = view.post_retirement(&client) => panic!("expiry unexpectedly fit in a full queue"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(view.retire_notice_pending);
+        assert!(host.update(&client.ctx).is_none());
+        assert!(host.warning);
+        assert_eq!(host.focused_review, Some(review_id));
+
+        // The queue has exactly one slot. It must carry expiry, not the status.
+        tokio::time::timeout(Duration::from_secs(2), view.post_retirement(&client))
+            .await.expect("one free slot must be enough");
+        assert!(!view.retire_notice_pending);
+        assert!(matches!(host.update(&client.ctx), Some(Navigation::Focus("decky-deny"))));
+        assert_eq!(host.reviews.len(), 1);
+        assert_eq!(host.reviews.front().map(|r| r.id), Some(7));
+        assert_eq!(host.focused_review, Some(7));
+        assert!(host.failure.is_none() && host.bridge.is_none());
+        assert!(matches!(input.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn account_switch_and_closed_bridge_channel_expire_once_before_status() {
+        for id in [None, Some(2)] {
+            let (tx, mut rx) = mpsc::channel(1);
+            if id.is_some() {
+                rx.close();
+            }
+            let (out_tx, out_rx) = mpsc::channel(1);
+            assert!(out_tx.try_send(BridgeOutput::Expired(local_bridge::REVIEW_ID)).is_ok());
+            let (mut commands, mut output, mut task) = (Some(tx), Some(out_rx), None);
+            let mut view = BridgeViewState { alive: true, retire_notice_pending: false };
+            let (client, mut notices) = retirement_client(2);
+
+            assert!(retire_bridge(id, &mut commands, &mut output, &mut task, &mut view));
+            assert!(out_tx.is_closed());
+            assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
+            assert!(!view.alive && view.retire_notice_pending);
+            assert!(!retire_bridge(id, &mut commands, &mut output, &mut task, &mut view));
+            assert!(view.retire_notice_pending);
+
+            view.post_retirement(&client).await;
+            assert!(matches!(notices.try_recv(), Ok(Notice::Expired(n)) if n == local_bridge::REVIEW_ID));
+            assert!(matches!(notices.try_recv(), Ok(Notice::Bridge(BridgeStatus::Disconnected))));
+            assert!(!retire_bridge(id, &mut commands, &mut output, &mut task, &mut view));
+            view.post_retirement(&client).await;
+            assert!(matches!(notices.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_close_and_no_bridge_manager_emit_no_retirement_notice() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (out_tx, out_rx) = mpsc::channel(1);
+        let (mut commands, mut output, mut task) = (Some(tx), Some(out_rx), None);
+        let mut view = BridgeViewState { alive: true, retire_notice_pending: false };
+        let (client, mut notices) = retirement_client(1);
+
+        assert!(!retire_bridge(Some(2), &mut commands, &mut output, &mut task, &mut view));
+        assert!(matches!(rx.try_recv(), Ok(BridgeCommand::Close { id: 2 })));
+        assert!(view.alive && !view.retire_notice_pending);
+        assert!(!out_tx.is_closed());
+        view.post_retirement(&client).await;
+        assert!(matches!(notices.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+        let mut absent = BridgeViewState { alive: false, retire_notice_pending: false };
+        assert!(!retire_bridge(None, &mut None, &mut None, &mut None, &mut absent));
+        absent.post_retirement(&client).await;
+        assert!(matches!(notices.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     }
 
     #[test]
