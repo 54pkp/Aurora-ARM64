@@ -356,6 +356,10 @@ impl SpOskPalette {
     pub const FOCUSED_KEY: Color32 = SpPalette::FOCUS_BG;
     /// Ink color on focused key cap (`#0e141b`).
     pub const FOCUSED_KEY_INK: Color32 = SpPalette::FOCUS_INK;
+    /// Default touch-down fill (--key-touched-background-color).
+    pub const TOUCHED_KEY: Color32 = Color32::WHITE;
+    /// Default touch-down ink (--key-touched-color).
+    pub const TOUCHED_KEY_INK: Color32 = Color32::BLACK;
     /// High-contrast dark ink on bright accent surfaces (`#0e141b`, `>= 6.8:1` WCAG AA on `#1a9fff`).
     pub const DARK_TEXT: Color32 = SpPalette::FOCUS_INK;
     /// Active toggle key cap (Shift / Caps / Sym active, `#1a9fff`).

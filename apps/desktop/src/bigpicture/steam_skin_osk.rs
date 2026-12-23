@@ -46,6 +46,7 @@ pub struct OskSkinColors {
     pub key_focused: Color32,
     pub key_focus_text: Color32,
     pub key_accent: Color32,
+    pub(super) touched_cap_override: Option<(Color32, Color32)>,
     pub key_oneshot_shift: Color32,
     pub key_text: Color32,
     pub key_secondary_text: Color32,
@@ -70,6 +71,7 @@ impl OskSkinColors {
                 key_focused: KEY_FOCUSED,
                 key_focus_text: KEY_FOCUS_TEXT,
                 key_accent: KEY_ACCENT,
+                touched_cap_override: Some((SpOskPalette::TOUCHED_KEY, SpOskPalette::TOUCHED_KEY_INK)),
                 key_oneshot_shift: KEY_ONESHOT_SHIFT,
                 key_text: KEY_TEXT,
                 key_secondary_text: KEY_SECONDARY_TEXT,
@@ -82,6 +84,7 @@ impl OskSkinColors {
                 key_focused: Color32::from_rgb(0xff, 0xf5, 0xe6),
                 key_focus_text: Color32::from_rgb(0x14, 0x10, 0x0c),
                 key_accent: Color32::from_rgb(0xe8, 0x9b, 0x3c),
+                touched_cap_override: None,
                 key_oneshot_shift: Color32::from_rgba_unmultiplied_const(96, 62, 24, 140),
                 key_text: Color32::from_rgb(0xf7, 0xed, 0xe0),
                 key_secondary_text: Color32::from_rgb(0xb5, 0xa5, 0x92),
@@ -94,6 +97,7 @@ impl OskSkinColors {
                 key_focused: Color32::WHITE,
                 key_focus_text: Color32::BLACK,
                 key_accent: Color32::from_rgb(0x38, 0xb6, 0xff),
+                touched_cap_override: None,
                 key_oneshot_shift: Color32::from_rgba_unmultiplied_const(0, 128, 128, 192),
                 key_text: Color32::WHITE,
                 key_secondary_text: Color32::from_rgb(0xe0, 0xe0, 0xe0),
@@ -106,12 +110,20 @@ impl OskSkinColors {
                 key_focused: Color32::WHITE,
                 key_focus_text: Color32::from_rgb(0x09, 0x0c, 0x11),
                 key_accent: KEY_ACCENT,
+                touched_cap_override: None,
                 key_oneshot_shift: Color32::from_rgba_unmultiplied_const(10, 70, 73, 132),
                 key_text: Color32::WHITE,
                 key_secondary_text: SpPalette::GREYNEUTRAL_11,
                 border_subtle: Color32::from_rgb(0x2b, 0x31, 0x3d),
             },
         }
+    }
+
+    /// The reference preset has dedicated touch tokens. Other presets retain
+    /// their existing accented touch feedback and contrasting ink.
+    pub(super) fn touched_cap(&self) -> (Color32, Color32) {
+        self.touched_cap_override
+            .unwrap_or((self.key_accent, SpOskPalette::DARK_TEXT))
     }
 }
 

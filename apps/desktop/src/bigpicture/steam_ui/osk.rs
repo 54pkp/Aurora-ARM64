@@ -56,7 +56,8 @@ fn cap_colors(
         return (colors.key_focused, colors.key_focus_text, colors.key_focus_text, GlyphStyle::TabFlank);
     }
     if touched {
-        return (colors.key_accent, SpOskPalette::DARK_TEXT, SpOskPalette::DARK_TEXT, GlyphStyle::TabFlank);
+        let (fill, ink) = colors.touched_cap();
+        return (fill, ink, ink, GlyphStyle::TabFlank);
     }
     let (fill, ink, secondary) = match kind {
         SteamOskKeyKind::Character => (colors.key_idle, colors.key_text, colors.key_secondary_text),
@@ -290,6 +291,30 @@ pub(crate) fn paint_host_hints(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touched_cap_uses_reference_tokens_without_recoloring_other_states_or_presets() {
+        use super::super::super::osk_prefs::OskThemePreset;
+
+        let palette = |kind, focused, touched, colors: &OskSkinColors| {
+            let (fill, ink, secondary, _) = cap_colors(kind, focused, touched, colors);
+            (fill, ink, secondary)
+        };
+        let colors = OskSkinColors::default();
+        for kind in [SteamOskKeyKind::Character, SteamOskKeyKind::Modifier, SteamOskKeyKind::ToggleOn] {
+            assert_eq!(palette(kind, false, true, &colors), (Color32::WHITE, Color32::BLACK, Color32::BLACK));
+            assert_eq!(palette(kind, true, true, &colors), (colors.key_focused, colors.key_focus_text, colors.key_focus_text));
+        }
+        assert_eq!(palette(SteamOskKeyKind::ToggleOn, false, false, &colors).0, colors.key_accent);
+
+        for preset in [OskThemePreset::NightShift, OskThemePreset::HighContrast, OskThemePreset::OdinDark] {
+            let colors = OskSkinColors::for_preset(preset);
+            assert_eq!(
+                palette(SteamOskKeyKind::Character, false, true, &colors),
+                (colors.key_accent, SpOskPalette::DARK_TEXT, SpOskPalette::DARK_TEXT),
+            );
+        }
+    }
 
     #[test]
     fn w25_compact_candidate_legend_only_uses_a_bounded_noninteractive_gutter() {

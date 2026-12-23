@@ -327,13 +327,19 @@ impl SkinStylePatch {
     }
 
     fn write_steam_visuals(v: &mut egui::Visuals) {
+        use super::steam_skin::SpMetrics;
+
+        // Panels retain their 4px window geometry; fallback interactive
+        // controls use the same 2px radius as the custom Steam controls.
+        let panel_radius = CornerRadius::same(4);
+        let control_radius = CornerRadius::same(SpMetrics::RADIUS_SM as u8);
         *v = Visuals::dark();
         v.dark_mode = true;
         v.override_text_color = Some(steam_palette::TEXT_PRIMARY);
         v.panel_fill = steam_palette::BG_BASE;
         v.window_fill = steam_palette::BG_PANEL;
         v.window_stroke = Stroke::new(1.0, steam_palette::BORDER_SUBTLE);
-        v.window_corner_radius = CornerRadius::same(4);
+        v.window_corner_radius = panel_radius;
         v.window_shadow = Shadow {
             offset: [0, 10],
             blur: 28,
@@ -346,7 +352,7 @@ impl SkinStylePatch {
             spread: 0,
             color: Color32::from_black_alpha(150),
         };
-        v.menu_corner_radius = CornerRadius::same(4);
+        v.menu_corner_radius = panel_radius;
         v.extreme_bg_color = steam_palette::BG_EXTREME;
         v.faint_bg_color = steam_palette::BG_SIDEBAR;
         v.code_bg_color = steam_palette::BG_WELL;
@@ -355,41 +361,40 @@ impl SkinStylePatch {
         v.selection.stroke = Stroke::new(1.5, steam_palette::FOCUS_WHITE);
         v.text_cursor.stroke = Stroke::new(2.0, steam_palette::ACCENT_BLUE);
 
-        let r = CornerRadius::same(4);
         let w = &mut v.widgets;
         w.noninteractive.bg_fill = steam_palette::BG_PANEL;
         w.noninteractive.weak_bg_fill = steam_palette::BG_PANEL;
         w.noninteractive.bg_stroke = Stroke::new(1.0, steam_palette::BORDER_SUBTLE);
         w.noninteractive.fg_stroke = Stroke::new(1.0, steam_palette::TEXT_SECONDARY);
-        w.noninteractive.corner_radius = r;
+        w.noninteractive.corner_radius = panel_radius;
         w.noninteractive.expansion = 0.0;
 
         w.inactive.bg_fill = steam_palette::BG_WELL;
         w.inactive.weak_bg_fill = steam_palette::BG_WELL;
         w.inactive.bg_stroke = Stroke::NONE;
         w.inactive.fg_stroke = Stroke::new(1.0, steam_palette::TEXT_PRIMARY);
-        w.inactive.corner_radius = r;
+        w.inactive.corner_radius = control_radius;
         w.inactive.expansion = 0.0;
 
         w.hovered.bg_fill = steam_palette::BG_HOVER;
         w.hovered.weak_bg_fill = steam_palette::BG_HOVER;
         w.hovered.bg_stroke = Stroke::new(2.0, steam_palette::FOCUS_WHITE);
         w.hovered.fg_stroke = Stroke::new(1.5, steam_palette::FOCUS_WHITE);
-        w.hovered.corner_radius = r;
+        w.hovered.corner_radius = control_radius;
         w.hovered.expansion = 1.0;
 
         w.active.bg_fill = steam_palette::FOCUS_WHITE;
         w.active.weak_bg_fill = steam_palette::FOCUS_WHITE;
         w.active.bg_stroke = Stroke::new(2.0, steam_palette::FOCUS_WHITE);
         w.active.fg_stroke = Stroke::new(2.0, steam_palette::FOCUS_INK);
-        w.active.corner_radius = r;
+        w.active.corner_radius = control_radius;
         w.active.expansion = 0.0;
 
         w.open.bg_fill = steam_palette::BG_HOVER;
         w.open.weak_bg_fill = steam_palette::BG_HOVER;
         w.open.bg_stroke = Stroke::new(1.5, steam_palette::ACCENT_BLUE);
         w.open.fg_stroke = Stroke::new(1.5, steam_palette::TEXT_PRIMARY);
-        w.open.corner_radius = r;
+        w.open.corner_radius = control_radius;
         w.open.expansion = 0.0;
     }
 
@@ -631,6 +636,25 @@ mod tests {
         store.save_to_path(&path).expect("save skin preference");
         let loaded = SkinPreferenceStore::load_from_path(&path).expect("load skin preference");
         assert_eq!(loaded, store);
+    }
+
+    #[test]
+    fn steam_fallback_controls_use_small_radius_without_changing_panel_or_aurora_radius() {
+        let baseline = custom_aurora_baseline_style();
+        let mut style = baseline.clone();
+        let mut patch = SkinStylePatch::new();
+
+        patch.apply_to_style(&mut style, ActiveSkin::SteamGameMode);
+        let v = &style.visuals;
+        assert_eq!(v.window_corner_radius, CornerRadius::same(4));
+        assert_eq!(v.menu_corner_radius, CornerRadius::same(4));
+        assert_eq!(v.widgets.noninteractive.corner_radius, CornerRadius::same(4));
+        for widget in [&v.widgets.inactive, &v.widgets.hovered, &v.widgets.active, &v.widgets.open] {
+            assert_eq!(widget.corner_radius, CornerRadius::same(2));
+        }
+
+        patch.apply_to_style(&mut style, ActiveSkin::AuroraDefault);
+        assert_style_visuals_and_spacing_eq(&style, &baseline);
     }
 
     #[test]
