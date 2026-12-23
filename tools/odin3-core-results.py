@@ -29,6 +29,7 @@ REQUIRED = {
         "session::workshop_commands_and_replies_are_bound_to_the_connection",
         "workshop::workshop_details_must_belong_to_the_requested_game",
         "launch::odin_native::tests::only_recognized_dynamic_arm_interpreter_is_probed",
+        "launch::odin_wrapper::tests::p10_checked_composition_isolates_steam_shortcut_and_plain_child_commands",
         "launch::tests::vela_launch_imports_only_fixed_qadsh29_scalars_in_either_prefix_form",
         "launch::tests::vela_launch_rejects_ambiguous_and_out_of_domain_imports",
         "market::tests::n0708_synthetic_cookie_success_without_wallet_assignment_keeps_fees_unavailable",

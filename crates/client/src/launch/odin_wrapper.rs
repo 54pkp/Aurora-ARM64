@@ -1482,6 +1482,100 @@ mod tests {
     }
 
     #[test]
+    fn p10_checked_composition_isolates_steam_shortcut_and_plain_child_commands() {
+        let trusted = |program: &str| {
+            matches!(
+                program,
+                "/usr/bin/armada-run" | "/usr/bin/odin3-npu-run" | "/usr/bin/lsfg-vk" | "/usr/bin/vela"
+            )
+        };
+        let prepare = |raw: &str, spec: &PluginLaunchSpec, shortcut: bool| {
+            checked_composition(raw, spec, shortcut, true, trusted, || false).map(ComposedLaunch::from)
+        };
+        let child = |plan: &ComposedLaunch, game: &str, exe: &str, cwd: &str| {
+            let mut cmd = Command::new(exe);
+            cmd.current_dir(cwd)
+                .env("AURORA_ODIN_SESSION", "fixture-host")
+                .env("FIXTURE_BASE", "unchanged")
+                .args(&plan.args);
+            plan.wrap_child(cmd, game, true)
+        };
+
+        let steam_spec = PluginLaunchSpec {
+            armada_control: true,
+            npu_wrapper: true,
+            framegen: FrameGenPlugin::LsfgVk,
+            env: vec![("DXVK_HDR".into(), "0".into()), ("TU_DEBUG".into(), "sysmem".into())],
+            ..Default::default()
+        };
+        let steam_raw = r#"DXVK_HDR=1 TU_DEBUG=gmem LSFG_MULTIPLIER=2 armada-run /bin/armada-run lsfg-vk %command% --save "Steam Slot 1" """#;
+        let steam = prepare(steam_raw, &steam_spec, false).unwrap();
+        assert_eq!(prepare(&steam.to_launch_options(), &steam_spec, false).unwrap(), steam);
+        let steam_child = child(&steam, "steam:4242", "/fixture/Steam Game/run", "/fixture/Steam Game");
+
+        let shortcut_spec = PluginLaunchSpec {
+            framegen: FrameGenPlugin::Vela,
+            env: vec![("ENABLE_VELA".into(), "1".into())],
+            ..steam_spec.clone()
+        };
+        let blocked = checked_composition(
+            "LSFG_MULTIPLIER=2 %command%",
+            &shortcut_spec,
+            true,
+            true,
+            |_| panic!("conflict must stop before looking up any executable"),
+            || panic!("conflict must stop before checking GameMode"),
+        );
+        assert_eq!(
+            blocked.unwrap_err(),
+            WrapperComposeError::Conflict(WrapperConflict::ConflictingFrameGen).to_string()
+        );
+        let shortcut_raw = r#"TU_DEBUG=sysmem PROTON_ENABLE_HDR=1 vela /bin/vela odin3-npu-run %command% --profile 'Shortcut "Slot 2"' LSFG_MULTIPLIER=2"#;
+        let shortcut = prepare(shortcut_raw, &shortcut_spec, true).unwrap();
+        assert_eq!(prepare(&shortcut.to_launch_options(), &shortcut_spec, true).unwrap(), shortcut);
+        let shortcut_child =
+            child(&shortcut, "shortcut:fixture", "/fixture/Shortcut Game/run", "/fixture/Shortcut Game");
+
+        let plain = prepare("--safe", &PluginLaunchSpec::default(), false).unwrap();
+        let plain_child = child(&plain, "steam:4243", "/fixture/Plain Game/run", "/fixture/Plain Game");
+
+        // Inspect the original Steam child only after preparing both later
+        // children. Nothing starts or modifies the process environment.
+        for (cmd, cwd) in [
+            (&steam_child, "/fixture/Steam Game"),
+            (&shortcut_child, "/fixture/Shortcut Game"),
+            (&plain_child, "/fixture/Plain Game"),
+        ] {
+            assert_eq!(cmd.get_current_dir(), Some(std::path::Path::new(cwd)));
+            assert!(cmd.get_envs().any(|(k, v)| k == "FIXTURE_BASE" && v == Some("unchanged".as_ref())));
+            assert!(cmd.get_envs().any(|(k, v)| k == "AURORA_ODIN_SESSION" && v.is_none()));
+        }
+        assert_eq!(steam_child.get_program(), "/usr/bin/armada-run");
+        assert_eq!(
+            steam_child.get_args().collect::<Vec<_>>(),
+            ["/usr/bin/odin3-npu-run", "/usr/bin/lsfg-vk", "/fixture/Steam Game/run", "--save", "Steam Slot 1", ""]
+        );
+        assert!(steam_child.get_envs().any(|(k, v)| k == "DXVK_HDR" && v == Some("1".as_ref())));
+        assert!(steam_child.get_envs().any(|(k, v)| k == "TU_DEBUG" && v == Some("gmem".as_ref())));
+        assert!(steam_child.get_envs().any(|(k, v)| k == "LSFG_MULTIPLIER" && v == Some("2".as_ref())));
+        assert!(!steam_child.get_envs().any(|(k, _)| k == "ENABLE_VELA" || k == "PROTON_ENABLE_HDR"));
+
+        assert_eq!(shortcut_child.get_program(), "/usr/bin/armada-run");
+        assert_eq!(
+            shortcut_child.get_args().collect::<Vec<_>>(),
+            ["/usr/bin/odin3-npu-run", "/usr/bin/vela", "/fixture/Shortcut Game/run", "--profile", r#"Shortcut "Slot 2""#, "LSFG_MULTIPLIER=2"]
+        );
+        assert!(shortcut_child.get_envs().any(|(k, v)| k == "TU_DEBUG" && v == Some("sysmem".as_ref())));
+        assert!(shortcut_child.get_envs().any(|(k, v)| k == "ENABLE_VELA" && v == Some("1".as_ref())));
+        assert!(shortcut_child.get_envs().any(|(k, v)| k == "PROTON_ENABLE_HDR" && v == Some("1".as_ref())));
+        assert!(!shortcut_child.get_envs().any(|(k, _)| k == "LSFG_MULTIPLIER"));
+
+        assert_eq!(plain_child.get_program(), "/fixture/Plain Game/run");
+        assert_eq!(plain_child.get_args().collect::<Vec<_>>(), ["--safe"]);
+        assert_eq!(plain_child.get_envs().count(), 2);
+    }
+
+    #[test]
     fn steam_and_shortcut_matrix_is_lossless_and_conflicts_precede_any_program_probe() {
         let user = r#"DXVK_HDR=1 TU_DEBUG='noubwc,gmem' armada-run %command% '/data/Games/My Game' 'shader $cache' "player's save""#;
         for shortcut in [false, true] {
