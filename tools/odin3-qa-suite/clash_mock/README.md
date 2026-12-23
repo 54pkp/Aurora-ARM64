@@ -88,6 +88,13 @@ already PASS. Fixture preparation only:
 | P01b.07 | Unsupported: no geo-data downloads or updates. |
 | P01b.09–.10 | Unsupported: no WebDAV endpoint. Temp recreation is not product backup/restore. |
 
+The round-trip regression blocks controller reads and mode writes while
+the fixture core is stopped, then checks resumed mode, profile and
+connections. Mixed invalid mutations must leave both views unchanged.
+Reset restores the complete synthetic state; the original owned config
+bytes are unchanged and the temporary root is removed. This exercises
+fixture endpoints only, not production plugin RPCs or authorization.
+
 No status changes for P01a.01, P01a.08 or P01b.08. Persistent streams,
 ping/pong, unlisted dashboard/provider endpoints, plugin reconnect/device
 authorization and real device actions are not implemented or tested.

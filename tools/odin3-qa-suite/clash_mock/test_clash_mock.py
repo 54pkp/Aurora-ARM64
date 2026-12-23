@@ -7,6 +7,7 @@ import os
 import socket
 import threading
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from mock_clash import FAKE_TOKEN, HOST, MARKER, MockServer
@@ -78,6 +79,70 @@ class MockTest(unittest.TestCase):
         self.assertEqual(self.request("PATCH", "/__qa__/config", {"status": True})[0], 204)
         self.assertEqual(self.request("GET", "/configs")[0], 200)
 
+    def test_status_and_config_round_trip_restores_all_fixture_views(self):
+        # P01a.02-.05 plus fixture-only P01b; not an actual plugin or config edit.
+        def snapshot():
+            return [self.request("GET", path) for path in
+                    ("/__qa__/state", "/version", "/configs", "/connections")]
+
+        with isolated_fixture(self.port) as fixture:
+            owned_root = Path(fixture["root"])
+            config = Path(fixture["fixture_config"])
+            original = config.read_bytes()
+            baseline = snapshot()
+            self.assertEqual([status for status, _ in baseline], [200, 200, 200, 200])
+            self.assertTrue(baseline[0][1]["config"]["status"])
+            self.assertEqual(baseline[2][1]["mode"], "rule")
+            self.assertEqual(len(baseline[3][1]["connections"]), 2)
+
+            status, imported = self.request("POST", "/__qa__/subscriptions", {"fixture": "beta"})
+            self.assertEqual(status, 201)
+            self.assertEqual(self.request("PATCH", "/__qa__/config", {"current": "beta"})[0], 204)
+            self.assertEqual(self.request("PATCH", "/configs", {"mode": "global"})[0], 204)
+            self.assertEqual(self.request("DELETE", "/connections/agy-connection-1")[0], 204)
+            self.assertEqual(self.request("PATCH", "/__qa__/config", {"status": False})[0], 204)
+
+            stopped = snapshot()
+            self.assertEqual([status for status, _ in stopped], [200, 503, 503, 503])
+            self.assertFalse(stopped[0][1]["config"]["status"])
+            self.assertEqual(stopped[0][1]["config"]["current"], "beta")
+            self.assertIn(imported, stopped[0][1]["subscriptions"])
+            self.assertEqual(self.request("PATCH", "/configs", {"mode": "direct"})[0], 503)
+            self.assertEqual(snapshot(), stopped)
+
+            self.assertEqual(self.request("PATCH", "/__qa__/config", {"status": True})[0], 204)
+            resumed = snapshot()
+            self.assertEqual([status for status, _ in resumed], [200, 200, 200, 200])
+            self.assertTrue(resumed[0][1]["config"]["status"])
+            self.assertEqual(resumed[0][1]["config"]["current"], "beta")
+            self.assertEqual(resumed[1], baseline[1])
+            self.assertEqual(resumed[2][1]["mode"], "global")
+            self.assertEqual([row["id"] for row in resumed[3][1]["connections"]],
+                             ["agy-connection-2"])
+
+            self.assertEqual(self.request("POST", "/__qa__/reset")[0], 204)
+            self.assertEqual(snapshot(), baseline)
+            self.assertEqual(config.read_bytes(), original)
+            self.assertEqual(hashlib.sha256(original).hexdigest(), fixture["fixture_sha256"])
+        self.assertFalse(owned_root.exists())
+
+    def test_rejected_mixed_config_cannot_partially_change_either_view(self):
+        baseline = [self.request("GET", path) for path in
+                    ("/__qa__/state", "/version", "/configs", "/connections")]
+        for path, patch, status in (
+            ("/__qa__/config", {"status": False, "current": "beta"}, 401),
+            ("/__qa__/config", {"status": False, "current": "beta", "allow_remote_access": True}, 403),
+            ("/__qa__/config", {"status": 0, "current": "beta"}, 400),
+            ("/__qa__/config", {"status": False, "current": "missing"}, 400),
+            ("/configs", {"mode": "global", "allow-lan": True}, 400),
+            ("/configs", {"mode": "missing"}, 400),
+        ):
+            with self.subTest(path=path, patch=patch, status=status):
+                self.assertEqual(self.request("PATCH", path, patch, auth=status != 401)[0], status)
+                self.assertEqual([self.request("GET", resource) for resource in
+                                  ("/__qa__/state", "/version", "/configs", "/connections")],
+                                 baseline)
+
     def test_subscriptions_import_edit_copy_order_update_delete_and_reset(self):
         status, imported = self.request("POST", "/__qa__/subscriptions", {"fixture": "alpha"})
         self.assertEqual(status, 201)
@@ -144,6 +209,15 @@ class MockTest(unittest.TestCase):
         status, _ = self.request("PATCH", "/configs", {"mode": "x" * 4096})
         self.assertEqual(status, 413)
         self.assertEqual(self.request("GET", "/configs")[1]["mode"], "rule")
+
+
+class BindingTest(unittest.TestCase):
+    def test_loopback_bind_does_not_resolve_server_name(self):
+        with patch.object(socket, "getfqdn", side_effect=AssertionError("unexpected name lookup")):
+            with MockServer() as server:
+                self.assertEqual(server.server_name, HOST)
+                self.assertEqual(server.server_address, (HOST, server.server_port))
+                self.assertGreater(server.server_port, 0)
 
 
 class SandboxTest(unittest.TestCase):
