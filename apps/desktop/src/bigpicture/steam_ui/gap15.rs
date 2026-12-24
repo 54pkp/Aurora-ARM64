@@ -261,16 +261,12 @@ fn game_cache_file(root: &Path, app: model::AppId, capsule: bool, lang: &str) ->
     cached_game_file(root, app, kind, lang, &catalog)
 }
 
-fn valid_game_art(path: std::path::PathBuf, kind: CachedArtwork) -> Option<String> {
-    valid_game_art_with_pixel_gain(path, kind, None)
-}
-
 // Neither a suffix nor a PICS flag alone proves a denser source. When
 // a valid standard same-locale card is present, a high-density alternative
 // must have more source pixels on both axes. This is a lower-bound check,
 // not proof of an independently authored 2x image; provenance is separate.
 fn valid_game_art_with_pixel_gain(
-    path: std::path::PathBuf, kind: CachedArtwork, baseline: Option<(u32, u32)>,
+    path: std::path::PathBuf, kind: CachedArtwork, baseline: Option<(u32, u32)>, rejected: &[String],
 ) -> Option<String> {
     let (w, h) = dimensions(&path)?;
     if baseline.is_some_and(|(bw, bh)| w <= bw || h <= bh) {
@@ -286,7 +282,7 @@ fn valid_game_art_with_pixel_gain(
         CachedArtwork::Hero => w > h && w <= 4096 && h <= 2160,
     };
     if !valid { return None; }
-    file_url(path)
+    file_url(path).filter(|uri| !rejected.contains(uri))
 }
 
 fn local_art_dimensions(uri: &str) -> Option<(u32, u32)> {
@@ -296,7 +292,7 @@ fn local_art_dimensions(uri: &str) -> Option<(u32, u32)> {
 }
 
 fn exact_cached_game_art(
-    dir: &Path, relative: &str, kind: CachedArtwork, baseline: Option<(u32, u32)>,
+    dir: &Path, relative: &str, kind: CachedArtwork, baseline: Option<(u32, u32)>, rejected: &[String],
 ) -> Option<String> {
     if model::art::catalog_slot(relative) != Some(kind.slot()) { return None; }
     let mut parts = relative.split('/').peekable();
@@ -314,10 +310,10 @@ fn exact_cached_game_art(
             path.push(part);
         }
     }
-    valid_game_art_with_pixel_gain(path, kind, baseline)
+    valid_game_art_with_pixel_gain(path, kind, baseline, rejected)
 }
 
-fn custom_card_file(root: &Path, account: u32, app: model::AppId, kind: CachedArtwork) -> Option<String> {
+fn custom_card_file(root: &Path, account: u32, app: model::AppId, kind: CachedArtwork, rejected: &[String]) -> Option<String> {
     if app == 0 || account == 0 || !root.is_absolute() { return None; }
     let suffix = match kind {
         CachedArtwork::Header => "",
@@ -330,14 +326,16 @@ fn custom_card_file(root: &Path, account: u32, app: model::AppId, kind: CachedAr
         grid.push(segment);
         if !plain_dir(&grid) { return None; }
     }
-    ART_EXTS.into_iter().find_map(|ext| valid_game_art(grid.join(format!("{app}{suffix}.{ext}")), kind))
+    ART_EXTS.into_iter().find_map(|ext| {
+        valid_game_art_with_pixel_gain(grid.join(format!("{app}{suffix}.{ext}")), kind, None, rejected)
+    })
 }
 
 #[cfg(test)]
 fn portrait_file(
     root: &Path, account: u32, app: model::AppId, lang: &str, catalog: &[Vec<String>; 3], prefer_2x: bool,
 ) -> Option<String> {
-    custom_card_file(root, account, app, CachedArtwork::Portrait)
+    custom_card_file(root, account, app, CachedArtwork::Portrait, &[])
         .or_else(|| cached_game_file_with_density(root, app, CachedArtwork::Portrait, lang, catalog, prefer_2x))
 }
 
@@ -345,7 +343,7 @@ fn portrait_file(
 fn header_file(
     root: &Path, account: u32, app: model::AppId, lang: &str, catalog: &[Vec<String>; 3], prefer_2x: bool,
 ) -> Option<String> {
-    custom_card_file(root, account, app, CachedArtwork::Header)
+    custom_card_file(root, account, app, CachedArtwork::Header, &[])
         .or_else(|| cached_game_file_with_density(root, app, CachedArtwork::Header, lang, catalog, prefer_2x))
 }
 
@@ -353,10 +351,10 @@ fn header_file(
 // tiers before the local named-cache fallback has a chance to find that tier.
 fn card_file_with_tiers(
     root: &Path, account: u32, app: model::AppId, kind: CachedArtwork, lang: &str,
-    catalog: &model::art::LocaleDensityPaths, prefer_2x: bool,
+    catalog: &model::art::LocaleDensityPaths, prefer_2x: bool, rejected: &[String],
 ) -> Option<String> {
-    custom_card_file(root, account, app, kind)
-        .or_else(|| cached_game_file_ordered(root, app, kind, lang, CachedCatalog::Tiered(catalog), prefer_2x))
+    custom_card_file(root, account, app, kind, rejected)
+        .or_else(|| cached_game_file_ordered(root, app, kind, lang, CachedCatalog::Tiered(catalog), prefer_2x, rejected))
 }
 
 #[derive(Clone, Copy)]
@@ -375,11 +373,11 @@ fn cached_game_file(
 fn cached_game_file_with_density(
     root: &Path, app: model::AppId, kind: CachedArtwork, lang: &str, catalog: &[Vec<String>; 3], prefer_2x: bool,
 ) -> Option<String> {
-    cached_game_file_ordered(root, app, kind, lang, CachedCatalog::Ordered(catalog), prefer_2x)
+    cached_game_file_ordered(root, app, kind, lang, CachedCatalog::Ordered(catalog), prefer_2x, &[])
 }
 
 fn cached_game_file_ordered(
-    root: &Path, app: model::AppId, kind: CachedArtwork, lang: &str, catalog: CachedCatalog<'_>, prefer_2x: bool,
+    root: &Path, app: model::AppId, kind: CachedArtwork, lang: &str, catalog: CachedCatalog<'_>, prefer_2x: bool, rejected: &[String],
 ) -> Option<String> {
     if app == 0 || !root.is_absolute() { return None; }
     let cache = library_cache(root)?;
@@ -388,7 +386,7 @@ fn cached_game_file_ordered(
     // The catalog is already scoped to this app and artwork slot.
     let exact = |paths: &[String], baseline: Option<(u32, u32)>| {
         if !safe_dir { return None; }
-        paths.iter().find_map(|relative| exact_cached_game_art(&dir, relative, kind, baseline))
+        paths.iter().find_map(|relative| exact_cached_game_art(&dir, relative, kind, baseline, rejected))
     };
     let preferred_current = match catalog {
         CachedCatalog::Ordered(groups) => Some(&groups[0]),
@@ -410,15 +408,17 @@ fn cached_game_file_ordered(
                 (name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit()) && plain_dir(&path))
                     .then_some(path)
             }).collect();
+            // The outer 128-entry guard already bounds this scan. Discarding
+            // every hash at 17 also lost valid covers among old asset versions.
             hashes.sort_unstable();
-            if hashes.len() > 16 { hashes.clear(); }
+            if !matches!(kind, CachedArtwork::Portrait) && hashes.len() > 16 { hashes.clear(); }
         }
     }
     let localized = !lang.is_empty() && lang.len() <= 32
         && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
     let named = |language: &str, density: Option<bool>, baseline: Option<(u32, u32)>, other_tier: &[String]| {
         named_cached_game_art(
-            &cache, &dir, safe_dir, &hashes, app, kind, language, prefer_2x, density, baseline, other_tier,
+            &cache, &dir, safe_dir, &hashes, app, kind, language, prefer_2x, density, baseline, other_tier, rejected,
         )
     };
     let selected = match catalog {
@@ -466,13 +466,17 @@ fn cached_game_file_ordered(
     };
     selected
         .or_else(|| {
-            // The pregenerated portrait is a separate, known asset, not a cropped header.
-            // Accept it only by its exact name, in this app's cache, after capsule variants.
-            if safe_dir && matches!(kind, CachedArtwork::Portrait) {
-                valid_game_art(dir.join("portrait.png"), kind)
-            } else {
-                None
-            }
+            // Steam's generated portrait is separate from its authored capsules.
+            // Keep it last, but look in the same bounded app/hash folders.
+            if !safe_dir || !matches!(kind, CachedArtwork::Portrait) { return None; }
+            let generated = |filename: &str| {
+                std::iter::once(dir.as_path()).chain(hashes.iter().map(|p| p.as_path()))
+                    .find_map(|folder| valid_game_art_with_pixel_gain(folder.join(filename), kind, None, rejected))
+            };
+            (localized && !lang.eq_ignore_ascii_case("english"))
+                .then(|| generated(&format!("portrait_{lang}.png"))).flatten()
+                .or_else(|| generated("portrait_english.png"))
+                .or_else(|| generated("portrait.png"))
         })
 }
 
@@ -497,7 +501,7 @@ fn declared_in_other_density(relative: &Path, other_tier: &[String]) -> bool {
 fn named_cached_game_art(
     cache: &Path, dir: &Path, safe_dir: bool, hashes: &[std::path::PathBuf],
     app: model::AppId, kind: CachedArtwork, lang: &str, prefer_2x: bool, only_density: Option<bool>,
-    baseline: Option<(u32, u32)>, other_tier: &[String],
+    baseline: Option<(u32, u32)>, other_tier: &[String], rejected: &[String],
 ) -> Option<String> {
     let suffix = if lang.is_empty() { String::new() } else { format!("_{lang}") };
     // Preserve the exact PICS candidates checked by the caller. For the
@@ -530,7 +534,7 @@ fn named_cached_game_art(
                     {
                         continue;
                     }
-                    if let Some(value) = valid_game_art_with_pixel_gain(path, kind, baseline) {
+                    if let Some(value) = valid_game_art_with_pixel_gain(path, kind, baseline, rejected) {
                         return Some(value);
                     }
                 }
@@ -539,13 +543,13 @@ fn named_cached_game_art(
         if matches!(kind, CachedArtwork::Hero) {
             deferred_flat.extend(filenames);
         } else if let Some(value) = filenames.iter().find_map(|name| {
-            valid_game_art_with_pixel_gain(cache.join(format!("{app}_{name}")), kind, baseline)
+            valid_game_art_with_pixel_gain(cache.join(format!("{app}_{name}")), kind, baseline, rejected)
         }) {
             return Some(value);
         }
     }
     deferred_flat.into_iter().find_map(|name| {
-        valid_game_art_with_pixel_gain(cache.join(format!("{app}_{name}")), kind, baseline)
+        valid_game_art_with_pixel_gain(cache.join(format!("{app}_{name}")), kind, baseline, rejected)
     })
 }
 
@@ -661,17 +665,32 @@ fn card_art_urls(
         }
         loader
     });
+    // A header can disclose valid dimensions even when its payload is corrupt.
+    // Skip only failed URLs for this app/owner/locale, with a bounded retry.
+    const MAX_FAILED_PORTRAITS: usize = 4;
     #[derive(Clone)]
-    enum Lookup { Pending, Checked(Option<String>) }
+    enum Lookup { Pending, Checked(Option<String>, Vec<String>) }
     type Entry = (Instant, Lookup);
     let key = Id::new(("steam-card-art", kind.slot(), root, account, app, lang, prefer_2x, &remote));
-    match ui.data(|d| d.get_temp::<Entry>(key)).filter(|(at, _)| at.elapsed() < Duration::from_secs(180)) {
+    let mut rejected = match ui.data(|d| d.get_temp::<Entry>(key)).filter(|(at, _)| at.elapsed() < Duration::from_secs(180)) {
         Some((_, Lookup::Pending)) => return Vec::new(),
-        Some((_, Lookup::Checked(Some(local)))) if portraits.as_ref().is_none_or(|p| p.contains(&local)) => {
-            return vec![local, remote];
+        Some((_, Lookup::Checked(Some(local), mut rejected))) => {
+            let Some(loader) = portraits.as_ref() else { return vec![local, remote]; };
+            match egui::Image::new(local.as_str()).load_for_size(ui.ctx(), rect.size()) {
+                // A resident or decoding texture does not need another source
+                // read just because the compressed-source LRU evicted it.
+                Ok(_) => return vec![local, remote],
+                Err(_) if loader.contains(&local) => rejected.push(local),
+                Err(_) => {} // Lost source, not a decoder failure. Re-admit it.
+            }
+            rejected
         }
-        Some((_, Lookup::Checked(None))) => return vec![remote],
-        _ => {} // Reprobe if egui or the bounded cache dropped the local bytes.
+        Some((_, Lookup::Checked(None, _))) => return vec![remote],
+        None => Vec::new(),
+    };
+    if rejected.len() >= MAX_FAILED_PORTRAITS {
+        ui.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Checked(None, rejected))));
+        return vec![remote];
     }
     let throttle = ui.data_mut(|d| {
         d.get_temp_mut_or_insert_with(Id::new(("steam-card-art-workers", kind.slot())), || {
@@ -684,14 +703,21 @@ fn card_art_urls(
     let ctx = ui.ctx().clone();
     runtime.spawn_blocking(move || {
         let catalog = model::art::catalog_paths_by_locale_and_density(app, kind.slot(), lang, prefer_2x);
-        let local = card_file_with_tiers(&root, account, app, kind, lang, &catalog, prefer_2x)
-            .and_then(|uri| {
-                if let Some(loader) = portraits {
-                    loader.insert(uri.clone(), read_selected_portrait(&root, &uri)?);
+        let local = loop {
+            if rejected.len() >= MAX_FAILED_PORTRAITS { break None; }
+            let Some(uri) = card_file_with_tiers(&root, account, app, kind, lang, &catalog, prefer_2x, &rejected)
+                else { break None; };
+            if let Some(loader) = portraits.as_ref() {
+                if let Some(bytes) = read_selected_portrait(&root, &uri) {
+                    loader.insert(uri.clone(), bytes);
+                } else {
+                    rejected.push(uri);
+                    continue;
                 }
-                Some(uri)
-            });
-        ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Checked(local))));
+            }
+            break Some(uri);
+        };
+        ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Checked(local, rejected))));
         drop(permit);
         ctx.request_repaint();
     });
@@ -883,16 +909,20 @@ mod tests {
         egui_extras::install_image_loaders(&ctx); // production flags, no general file loader
         assert!(ctx.try_load_bytes(&local_uri).is_err());
 
+        let frame_urls = |account| {
+            let mut urls = Vec::new();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let rect = Rect::from_min_size(ui.clip_rect().min, egui::vec2(60.0, 90.0));
+                urls = portrait_urls(ui, Some((root, rt.handle(), account)), app, rect);
+            });
+            frame.textures_delta.clear();
+            urls
+        };
         let resolve = |account| {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                let mut urls = Vec::new();
-                let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
-                let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                    let rect = Rect::from_min_size(ui.clip_rect().min, egui::vec2(60.0, 90.0));
-                    urls = portrait_urls(ui, Some((root, rt.handle(), account)), app, rect);
-                });
-                frame.textures_delta.clear();
+                let urls = frame_urls(account);
                 if !urls.is_empty() { break urls; }
                 assert!(Instant::now() < deadline, "portrait source lookup timed out");
                 std::thread::sleep(Duration::from_millis(5));
@@ -916,6 +946,11 @@ mod tests {
                 }
             }
         }
+        let loader = ctx.data(|d| d.get_temp::<Arc<LocalPortraitBytes>>(Id::new("steam-local-portrait-loader"))).unwrap();
+        loader.0.lock().clear(); // Source evicted, but the renderer still owns the uploaded texture.
+        assert!(ctx.try_load_bytes(&local_uri).is_err());
+        assert_eq!(frame_urls(7), owned, "a resident same-owner texture must not flash blank");
+        assert!(ctx.try_load_bytes(&local_uri).is_err(), "no file re-probe was needed");
         assert!(ctx.try_load_bytes(&unrelated_uri).is_err());
         assert_eq!(resolve(8), owned[1..]);
         ctx.forget_all_images();
@@ -925,6 +960,51 @@ mod tests {
         assert_eq!(cdn.last().unwrap().split('/').next_back(), Some("portrait.png?v=2"));
         let app_segment = format!("/{app}/");
         assert!(cdn.iter().all(|uri| uri.contains(&app_segment) && !uri.contains("header") && !uri.contains("hero")));
+    }
+
+    #[test]
+    fn shared_portrait_skips_decoder_failure_without_caching_the_app_as_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let app = 983_709;
+        let dir = root.join("appcache/librarycache").join(app.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("library_capsule.png");
+        let bad = dir.join("library_600x900.png");
+        image::RgbImage::new(60, 90).save(&good).unwrap();
+        let bytes = std::fs::read(&good).unwrap();
+        let truncated = (33..bytes.len()).find(|&n| {
+            static_art_dimensions(std::io::Cursor::new(&bytes[..n])) == Some((60, 90))
+                && image::load_from_memory(&bytes[..n]).is_err()
+        }).expect("the fixture must pass the dimension probe but fail decoding");
+        std::fs::write(&bad, &bytes[..truncated]).unwrap();
+        let good = file_url(good).unwrap();
+        let bad = file_url(bad).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_bad = false;
+        loop {
+            let mut ready = false;
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let rect = Rect::from_min_size(ui.clip_rect().min, egui::vec2(60.0, 90.0));
+                let urls = portrait_urls(ui, Some((root, rt.handle(), 7)), app, rect);
+                if urls.first() == Some(&bad) { saw_bad = true; }
+                if urls.first() == Some(&good) {
+                    ready = matches!(egui::Image::new(good.as_str()).load_for_size(&ctx, rect.size()),
+                        Ok(egui::load::TexturePoll::Ready { .. }));
+                } else {
+                    assert!(urls.is_empty() || urls.first() == Some(&bad), "do not fall to CDN ahead of viable local art");
+                }
+            });
+            frame.textures_delta.clear();
+            if ready { break; }
+            assert!(Instant::now() < deadline, "no fallback portrait reached the texture");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_bad, "must exercise the selected candidate's actual decoder failure");
     }
 
     #[test]
@@ -994,8 +1074,8 @@ mod tests {
             .ends_with("/42_library_600x900_schinese.jpg"));
         assert!(portrait_file(root, 8, 42, "french", &only_english, false).unwrap().ends_with("/library_600x900_english.jpg"));
         assert!(portrait_file(root, 7, 43, "schinese", &catalog, false).is_none());
-        assert!(exact_cached_game_art(&nested, &format!("https://example.invalid/43/{valid}"), CachedArtwork::Portrait, None).is_none());
-        assert!(exact_cached_game_art(&nested, &valid.replace("locale-exact", "%2e%2e"), CachedArtwork::Portrait, None).is_none());
+        assert!(exact_cached_game_art(&nested, &format!("https://example.invalid/43/{valid}"), CachedArtwork::Portrait, None, &[]).is_none());
+        assert!(exact_cached_game_art(&nested, &valid.replace("locale-exact", "%2e%2e"), CachedArtwork::Portrait, None, &[]).is_none());
 
         // The legacy flat current-language asset still outranks the fully
         // specified English path for the same game.
@@ -1038,7 +1118,7 @@ mod tests {
         assert_eq!(portrait_file(root, 0, 4842880, "schinese", &missing, true), file_url(standard));
         assert!(portrait_file(root, 0, 70300, "schinese", &missing, true).is_none());
         assert!(hero_file(root, 4842880, "schinese").is_none());
-        assert!(exact_cached_game_art(&capsule_app, "library_hero_blur.png", CachedArtwork::Hero, None).is_none());
+        assert!(exact_cached_game_art(&capsule_app, "library_hero_blur.png", CachedArtwork::Hero, None, &[]).is_none());
         assert_eq!(hero_file(root, 70300, "schinese"), file_url(hero_app.join("library_hero.png")));
     }
 
@@ -1227,54 +1307,54 @@ mod tests {
             dense.save(&named).unwrap();
             // The declared dense path is missing; the genuine named one
             // keeps the requested language and density before the exact 1x.
-            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true),
+            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true, &[]),
                 file_url(named.clone()));
-            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_low, false),
+            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_low, false, &[]),
                 file_url(modern.join(&low)));
             // A declared PICS high-density path also needs actual gain when
             // the standard file is available. Do not give a same-size or
             // one-axis-only declared image priority over a real denser file.
             image.save(modern.join(&high)).unwrap();
-            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true),
+            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true, &[]),
                 file_url(named.clone()));
             image::RgbImage::new(size.0 * 2, size.1).save(modern.join(&high)).unwrap();
-            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true),
+            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true, &[]),
                 file_url(named.clone()));
             dense.save(modern.join(&high)).unwrap();
-            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true),
+            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true, &[]),
                 file_url(modern.join(&high)));
             // A valid same-owner custom file still precedes both density tiers.
             let custom = owner.join(custom_name);
             image.save(&custom).unwrap();
-            assert_eq!(card_file_with_tiers(root, 7, app, kind, "schinese", &prefer_high, true),
+            assert_eq!(card_file_with_tiers(root, 7, app, kind, "schinese", &prefer_high, true, &[]),
                 file_url(custom));
             std::fs::remove_file(modern.join(&high)).unwrap();
             // A plausible _2x filename with the exact same source pixel
             // dimensions is not a valid improvement over declared 1x.
             image.save(&named).unwrap();
-            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true),
+            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true, &[]),
                 file_url(modern.join(&low)));
             // Increasing just one axis is not the expected density gain.
             image::RgbImage::new(size.0 * 2, size.1).save(&named).unwrap();
-            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true),
+            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true, &[]),
                 file_url(modern.join(&low)));
             // Do not stop at the mislabeled hashed candidate: a later real
             // dense legacy candidate for this same locale can still win.
             let flat = cache.join(format!("{app}_{stem}_2x_schinese.png"));
             dense.save(&flat).unwrap();
-            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true),
+            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true, &[]),
                 file_url(flat.clone()));
             std::fs::remove_file(flat).unwrap();
             image::RgbImage::new(size.1, size.0).save(&named).unwrap();
             // Wrong-shape named 2x is not a substitute; keep Chinese 1x
             // before the genuine English 2x.
-            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true),
+            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true, &[]),
                 file_url(modern.join(&low)));
             // Without a standard local file, retain the declared same-locale
             // source as usable art; do not infer its physical density.
             std::fs::remove_file(modern.join(&low)).unwrap();
             image.save(modern.join(&high)).unwrap();
-            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true),
+            assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true, &[]),
                 file_url(modern.join(&high)));
         }
     }
@@ -1305,10 +1385,10 @@ mod tests {
 
         // The unsuffixed exact 2x must not outrank a named 1x in 1x mode,
         // or reject itself as the 1x baseline when resolving 2x.
-        assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &low, false), file_url(standard.clone()));
-        assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &high, true), file_url(declared.clone()));
+        assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &low, false, &[]), file_url(standard.clone()));
+        assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &high, true, &[]), file_url(declared.clone()));
         std::fs::remove_file(standard).unwrap();
-        assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &low, false), file_url(declared));
+        assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &low, false, &[]), file_url(declared));
     }
 
     #[test]
@@ -1346,7 +1426,7 @@ mod tests {
         assert_eq!(header_file(root, 0, app, "schinese", &high, true), file_url(dir.join(dense)));
         assert_eq!(header_file(root, 0, app, "schinese", &low, false), file_url(dir.join(standard)));
         assert!(exact_cached_game_art(&dir, "source/retina/../standard/library_header_schinese.png",
-            CachedArtwork::Header, None).is_none());
+            CachedArtwork::Header, None, &[]).is_none());
 
         let (slot, urls) = model::art::candidate_urls_with_slot(&remote).unwrap();
         assert_eq!(slot, "header.jpg");
@@ -1378,6 +1458,33 @@ mod tests {
         let localized = dir.join("library_capsule_schinese.png");
         portrait.save(&localized).unwrap();
         assert_eq!(portrait_file(root, 0, 83, "schinese", &none, true), file_url(localized));
+    }
+
+    #[test]
+    fn versioned_cache_keeps_named_and_generated_portraits_with_many_hashes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let app = root.join("appcache/librarycache/91");
+        for i in 0..18 {
+            std::fs::create_dir_all(app.join(format!("{i:040x}"))).unwrap();
+        }
+        let dir = app.join(format!("{:040x}", 17));
+        let generated = dir.join("portrait_schinese.png");
+        let standard = app.join("portrait.png");
+        let genuine = dir.join("library_capsule_schinese.jpg");
+        let portrait = image::RgbImage::new(30, 45);
+        image::RgbImage::new(45, 30).save(&generated).unwrap();
+        portrait.save(&standard).unwrap();
+        let none = [Vec::new(), Vec::new(), Vec::new()];
+        let find = |id, lang| card_file_with_tiers(root, 0, id, CachedArtwork::Portrait, lang, &Default::default(), false, &[]);
+        assert_eq!(find(91, "schinese"), file_url(standard.clone()), "reject a landscape decoy");
+        portrait.save(&generated).unwrap();
+        assert_eq!(find(91, "schinese"), file_url(generated));
+        assert_eq!(find(91, "french"), file_url(standard));
+        assert!(find(92, "schinese").is_none(), "do not borrow another AppID's art");
+        assert!(header_file(root, 0, 91, "schinese", &none, false).is_none());
+        portrait.save(&genuine).unwrap();
+        assert_eq!(find(91, "schinese"), file_url(genuine), "authored capsule outranks generated");
     }
 
     #[test]
