@@ -825,6 +825,84 @@ class Boundary extends React.Component{
   componentDidCatch(e){fault(e)}
   render(){return this.state.error?<div role="alert">{text("Unable to display the plugin")}</div>:this.props.children}
 }
+const PLAIN_TITLE_TAGS=new Set(["div","span","p","h1","h2","h3","h4","h5","h6","header","label","strong","b"]);
+const PLAIN_TITLE_ROLES=new Set(["","heading","presentation","none"]);
+function normalizeTitleText(value){
+  return typeof value==="string"?value.trim().replace(/\s+/g," ").toLowerCase():"";
+}
+function isPlainTextChildren(node){
+  if(node==null||typeof node==="boolean")return true;
+  if(typeof node==="string"||typeof node==="number"||typeof node==="bigint")return true;
+  return Array.isArray(node)&&node.every(isPlainTextChildren);
+}
+function extractPlainTitleText(node,depth=0){
+  if(depth>6)return null;
+  if(node==null||typeof node==="boolean")return "";
+  if(typeof node==="string")return node;
+  if(typeof node==="number"||typeof node==="bigint")return String(node);
+  if(Array.isArray(node)){
+    let out="",elCount=0,hasText=false;
+    for(const item of node){
+      if(React.isValidElement(item)){
+        elCount++;
+        if(elCount>1||hasText)return null;
+      }else if(typeof item==="string"||typeof item==="number"||typeof item==="bigint"){
+        if(String(item).trim()){
+          if(elCount>0)return null;
+          hasText=true;
+        }
+      }
+      const part=extractPlainTitleText(item,depth+1);
+      if(part===null)return null;
+      out+=part;
+    }
+    return out;
+  }
+  if(!React.isValidElement(node))return null;
+  if(node.type===React.Fragment)return extractPlainTitleText(node.props?.children,depth+1);
+  if(typeof node.type!=="string"||!PLAIN_TITLE_TAGS.has(node.type.toLowerCase()))return null;
+  const props=node.props;
+  if(node.ref!=null)return null;
+  if(props&&typeof props==="object"){
+    if(props.ref!=null||props.dangerouslySetInnerHTML!=null)return null;
+    if(props.contentEditable!=null&&props.contentEditable!==false&&props.contentEditable!=="false")return null;
+    if(props.tabIndex!=null&&props.tabIndex!==""&&Number(props.tabIndex)>=0)return null;
+    if(typeof props.role==="string"&&!PLAIN_TITLE_ROLES.has(props.role.trim().toLowerCase()))return null;
+    for(const key of Object.keys(props)){
+      if(key==="children"||props[key]==null)continue;
+      if(key.length>2&&key.startsWith("on")&&key[2]>="A"&&key[2]<="Z")return null;
+      if(depth>0)return null;
+    }
+  }
+  const inner=extractPlainTitleText(props?.children,depth+1);
+  if(inner===null||!inner.trim())return null;
+  return inner;
+}
+function isBareStaticTitleWrapper(node){
+  if(!React.isValidElement(node)||node.type!=="div"||node.ref!=null)return false;
+  const props=node.props??{};
+  if(props.ref!=null)return false;
+  const keys=Object.keys(props).filter(k=>k!=="children"&&props[k]!==undefined);
+  return keys.length===1
+    &&keys[0]==="className"
+    &&typeof props.className==="string"
+    &&props.className.trim()==="dfl-header"
+    &&isPlainTextChildren(props.children);
+}
+function shouldRenderPluginTitleView(titleNode,pluginObj,hostContext){
+  if(!hasRenderableNode(titleNode))return false;
+  const plain=extractPlainTitleText(titleNode);
+  if(plain===null)return true;
+  const normalized=normalizeTitleText(plain);
+  if(!normalized)return false;
+  const candidates=[hostContext?.name,pluginObj?.name];
+  if(pluginObj?.titleView!=null&&titleNode===pluginObj.titleView){
+    const fallback=extractPlainTitleText(pluginObj.title);
+    if(fallback!==null)candidates.push(fallback);
+  }
+  if(candidates.some(c=>{const n=normalizeTitleText(c);return n!==""&&n===normalized}))return false;
+  return !isBareStaticTitleWrapper(titleNode);
+}
 function render(){
   const version=++renderVersion;
   const matched=matchRouteEntry(openRoute);
@@ -837,12 +915,13 @@ function render(){
     React.createElement(Boundary,{key:"global:"+name},typeof Comp==="function"?React.createElement(Comp):Comp)
   );
   const titleNode=plugin.titleView??plugin.title;
+  const showTitleView=openRoute==null&&shouldRenderPluginTitleView(titleNode,plugin,context);
   ReactDOM.flushSync(()=>root.render(<>
     <RouteParamsContext.Provider value={routeParams}>
       <Boundary key={openRoute==null?"quick":String(openVersion)}>
         <div className="plugin-content">
           <div className="plugin-content-body">
-            {openRoute==null && hasRenderableNode(titleNode) && <div className="plugin-title-view">{titleNode}</div>}
+            {showTitleView && <div className="plugin-title-view">{titleNode}</div>}
             {view}
           </div>
           <ToastHost/>

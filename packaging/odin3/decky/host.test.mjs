@@ -143,6 +143,7 @@ async function bootHost(t, {
   const document = new FakeElement("#document");
   document.nodeType = 9;
   document.createElement = name => new FakeElement(name, document);
+  document.createElementNS = (ns, name) => Object.assign(new FakeElement(name, document), {namespaceURI: ns});
   document.createTextNode = value => Object.assign(document.createElement("#text"), {nodeValue: value});
   document.head = document.createElement("head");
   document.body = document.activeElement = document.createElement("body");
@@ -1095,4 +1096,216 @@ test("Armada Control Settings exposes Odin 3 panelCalibrationSupported, zero fal
     undefined,
   );
   assert.deepEqual(nonOdin.sent("warning"), []);
+});
+
+// W95-A1: Aurora's native 48px sticky header already displays the plugin title.
+// Suppress duplicate plain-text .plugin-title-view headings while preserving
+// custom interactive or rich titleView headers.
+test("W95-A1 suppresses duplicate plain-text plugin.title and titleView matching plugin name", async t => {
+  const cases = [
+    {
+      label: "plain string plugin.title matching context.name case-insensitively",
+      bootExtra: {name: "Wine Cellar"},
+      pluginFactory: env => () => ({
+        title: "  wine cellar  ",
+        content: env.React.createElement("div", {className: "body-only"}, "Manage"),
+      }),
+    },
+    {
+      label: "staticClasses.Title wrapper matching context.name (Wine Cellar pattern)",
+      bootExtra: {name: "Wine Cellar"},
+      pluginFactory: env => () => ({
+        title: env.React.createElement("div", {className: env.DFL.staticClasses.Title}, "Wine Cellar"),
+        content: env.React.createElement("div", {className: "body-only"}, "Manage"),
+      }),
+    },
+    {
+      label: "nested plain titleView wrapper matching context.name and plugin.name (Vela pattern)",
+      bootExtra: {name: "Vela"},
+      pluginFactory: env => () => ({
+        name: "Vela",
+        titleView: env.React.createElement(
+          "div",
+          {className: env.DFL.staticClasses.Title},
+          env.React.createElement("span", null, "  VELA "),
+        ),
+        content: env.React.createElement("div", {className: "body-only"}, "Tabs"),
+      }),
+    },
+    {
+      label: "bare boilerplate staticClasses.Title localized heading (Odin3 NPU Power pattern)",
+      bootExtra: {name: "Odin3 NPU Power"},
+      pluginFactory: env => () => ({
+        titleView: env.React.createElement("div", {className: env.DFL.staticClasses.Title}, "Odin3 NPU 性能调节"),
+        content: env.React.createElement("div", {className: "body-only"}, "NPU Controls"),
+      }),
+    },
+    {
+      label: "plain string titleView matching plugin.name",
+      bootExtra: {name: "Vela"},
+      pluginFactory: env => () => ({
+        name: "Vela",
+        titleView: "Vela",
+        content: env.React.createElement("div", {className: "body-only"}, "Tabs"),
+      }),
+    },
+    {
+      label: "fragment wrapper titleView matching plugin.name",
+      bootExtra: {name: "fixture"},
+      pluginFactory: env => () => ({
+        name: "Custom Plugin",
+        titleView: env.React.createElement(env.React.Fragment, null, "Custom", " ", "Plugin"),
+        content: env.React.createElement("div", {className: "body-only"}, "Content"),
+      }),
+    },
+    {
+      label: "plain titleView duplicating plugin.title",
+      bootExtra: {name: "fixture"},
+      pluginFactory: env => () => ({
+        title: "Decky Clash",
+        titleView: env.React.createElement("div", null, "decky clash"),
+        content: env.React.createElement("div", {className: "body-only"}, "Content"),
+      }),
+    },
+  ];
+
+  for (const tc of cases) {
+    await t.test(tc.label, async st => {
+      const {rootEl} = await bootHost(st, {
+        bootExtra: tc.bootExtra,
+        pluginFactory: tc.pluginFactory,
+      });
+      assert.equal(rootEl.querySelector(".plugin-title-view"), null, "duplicate plain title must be suppressed");
+      assert.ok(rootEl.querySelector(".body-only"), "plugin body must still render");
+    });
+  }
+});
+
+test("W95-A1 preserves custom interactive and rich plugin.titleView headers", async t => {
+  // 1. Interactive button alongside plugin name
+  let gearClicks = 0;
+  const withButton = await bootHost(t, {
+    bootExtra: {name: "Vela"},
+    pluginFactory: env => () => ({
+      name: "Vela",
+      titleView: env.React.createElement(
+        "div",
+        {className: "rich-title"},
+        env.React.createElement("span", null, "Vela"),
+        env.React.createElement("button", {type: "button", className: "title-gear", onClick: () => { gearClicks++; }}, "⚙"),
+      ),
+      content: env.React.createElement("div", null, "Body"),
+    }),
+  });
+  const btnTitle = withButton.rootEl.querySelector(".plugin-title-view");
+  assert.ok(btnTitle, "interactive titleView with button must render");
+  const gearBtn = btnTitle.querySelector("button.title-gear");
+  assert.ok(gearBtn);
+  gearBtn.click();
+  assert.equal(gearClicks, 1);
+
+  // 2. Badge / non-duplicate status text (including styled badge inside dfl-header)
+  const withBadge = await bootHost(t, {
+    bootExtra: {name: "Vela"},
+    pluginFactory: env => () => ({
+      name: "Vela",
+      titleView: env.React.createElement(
+        "div",
+        {className: env.DFL.staticClasses.Title},
+        "Vela ",
+        env.React.createElement("span", {className: "title-badge"}, "PRO"),
+      ),
+      content: env.React.createElement("div", null, "Body"),
+    }),
+  });
+  const badgeTitle = withBadge.rootEl.querySelector(".plugin-title-view");
+  assert.ok(badgeTitle, "titleView with badge/status text must render");
+  assert.equal(badgeTitle.querySelector(".title-badge")?.textContent, "PRO");
+
+  // 3. Visual icon (<svg>) or empty status indicator dot alongside plugin name
+  const withIcon = await bootHost(t, {
+    bootExtra: {name: "Wine Cellar"},
+    pluginFactory: env => () => ({
+      name: "Wine Cellar",
+      titleView: env.React.createElement(
+        "div",
+        null,
+        env.React.createElement("svg", {className: "title-icon"}, env.React.createElement("circle", {r: 4})),
+        env.React.createElement("span", null, "Wine Cellar"),
+      ),
+      content: env.React.createElement("div", null, "Body"),
+    }),
+  });
+  assert.ok(withIcon.rootEl.querySelector(".plugin-title-view")?.querySelector("svg.title-icon"), "titleView with SVG icon must render");
+
+  const withStatusDot = await bootHost(t, {
+    bootExtra: {name: "Vela"},
+    pluginFactory: env => () => ({
+      name: "Vela",
+      titleView: env.React.createElement(
+        "div",
+        null,
+        env.React.createElement("span", {className: "status-dot"}),
+        env.React.createElement("span", null, "Vela"),
+      ),
+      content: env.React.createElement("div", null, "Body"),
+    }),
+  });
+  assert.ok(withStatusDot.rootEl.querySelector(".plugin-title-view")?.querySelector(".status-dot"), "titleView with status dot must render");
+
+  // 4. Custom function component & interactive wrapper handler
+  const withComponent = await bootHost(t, {
+    bootExtra: {name: "Vela"},
+    pluginFactory: env => () => {
+      function CustomHeader() {
+        return env.React.createElement("div", {className: "custom-comp-header"}, "Vela");
+      }
+      return {
+        name: "Vela",
+        titleView: env.React.createElement(CustomHeader),
+        content: env.React.createElement("div", null, "Body"),
+      };
+    },
+  });
+  assert.ok(withComponent.rootEl.querySelector(".plugin-title-view")?.querySelector(".custom-comp-header"), "custom component titleView must render");
+
+  let headerClicks = 0;
+  const withOnClick = await bootHost(t, {
+    bootExtra: {name: "Vela"},
+    pluginFactory: env => () => ({
+      name: "Vela",
+      titleView: env.React.createElement("div", {className: "clickable-title", onClick: () => { headerClicks++; }}, "Vela"),
+      content: env.React.createElement("div", null, "Body"),
+    }),
+  });
+  const clickTitle = withOnClick.rootEl.querySelector(".plugin-title-view")?.querySelector(".clickable-title");
+  assert.ok(clickTitle, "clickable titleView wrapper must render");
+  clickTitle.click();
+  assert.equal(headerClicks, 1);
+
+  // 5. Tab/input controls & different custom status text in titleView
+  const withInput = await bootHost(t, {
+    bootExtra: {name: "Vela"},
+    pluginFactory: env => () => ({
+      name: "Vela",
+      titleView: env.React.createElement(
+        "div",
+        null,
+        env.React.createElement("span", null, "Vela"),
+        env.React.createElement("input", {className: "title-search", type: "text"}),
+      ),
+      content: env.React.createElement("div", null, "Body"),
+    }),
+  });
+  assert.ok(withInput.rootEl.querySelector(".plugin-title-view")?.querySelector("input.title-search"), "titleView with input control must render");
+
+  const withTab = await bootHost(t, {
+    bootExtra: {name: "Vela"},
+    pluginFactory: env => () => ({
+      name: "Vela",
+      titleView: env.React.createElement("div", {role: "tab", tabIndex: 0, className: "title-tab"}, "Vela"),
+      content: env.React.createElement("div", null, "Body"),
+    }),
+  });
+  assert.ok(withTab.rootEl.querySelector(".plugin-title-view")?.querySelector(".title-tab"), "titleView with interactive tab role must render");
 });
