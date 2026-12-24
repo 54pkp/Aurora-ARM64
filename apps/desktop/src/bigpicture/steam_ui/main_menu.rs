@@ -461,16 +461,16 @@ pub(crate) fn draw(
             .clamp(layout.bounds.left(), layout.bounds.right());
         let exposed = launcher_exposed_backdrop_rect(layout.bounds, panel_right);
         if exposed.is_positive() {
-            // Reuse QAM's proven root Glow two-pass Gaussian blur transport with
-            // SteamOS Left Menu's empirical `8.0 CSS px` (`σ ≈ 11.36px` at `1.42x`)
-            // strictly on the exposed right-hand canvas before the 0.70 dark dim.
+            // Share QAM's outer `<BackgroundGlass>` root Glow two-pass Gaussian
+            // blur transport (`8.0 CSS px`, `σ ≈ 11.36px` at `1.42x`) strictly on
+            // the right-hand exposed canvas across ALL underlying routes before
+            // the single `rgba(0, 0, 0, 0.70)` dark dim (`sp.js` Mod 13434 / 80096).
             let blur_painter = ui.painter().with_clip_rect(layout.bounds);
-            let blur_scale = s * (LAUNCHER_BACKDROP_BLUR_CSS_PX / 6.0);
-            super::modal_backdrop_gl::paint_launcher_qam_underlay(
+            super::modal_backdrop_gl::paint_launcher_side_drawer_blur(
                 &blur_painter,
                 exposed,
-                exposed.right(),
-                blur_scale,
+                LAUNCHER_BACKDROP_BLUR_CSS_PX,
+                s,
                 e,
             );
         }
@@ -1206,6 +1206,91 @@ mod tests {
             out.textures_delta.clear();
             assert!(!out.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Callback(_))),
                 "unexpected blur callback for in_game={in_game}, extent={extent}");
+        }
+    }
+
+    #[test]
+    fn sh2_left_main_menu_uses_unified_darkblur_across_all_routes_matching_qam_glass() {
+        assert_eq!(
+            LAUNCHER_BACKDROP_BLUR_CSS_PX,
+            super::super::modal_backdrop_paint::BACKGROUND_GLASS_BLUR_CSS_PX,
+            "Left Main Menu and shared BackgroundGlass must use identical 8.0 CSS px blur token"
+        );
+        assert_eq!(
+            super::super::main_menu_row_paint::LAUNCHER_BACKDROP_DIM,
+            super::super::modal_backdrop_paint::QAM_BACKDROP_DIM,
+            "Left Main Menu and QAM must share identical 0.70 darkblur dim factor"
+        );
+
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let drawer = Rect::from_min_max(full.min, pos2(1920.0, 1021.0));
+        let scale = 1.42;
+        let body = compute_main_menu_bounds(drawer, scale, false);
+        let expected_exposed = Rect::from_min_max(
+            pos2(compute_main_menu_width(drawer, scale), body.top()),
+            body.max,
+        );
+        let grid = IdleLauncherGrid::responsive(full, drawer, scale);
+
+        let ctx = egui::Context::default();
+        let _backdrop = super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
+        for route in [
+            MainMenuRoute::Home,
+            MainMenuRoute::Library,
+            MainMenuRoute::Store,
+            MainMenuRoute::Friends,
+            MainMenuRoute::Media,
+            MainMenuRoute::Downloads,
+            MainMenuRoute::Settings,
+            MainMenuRoute::Other,
+        ] {
+            for use_idle_grid in [false, true] {
+                let model = sample_idle_model(route);
+                let mut focus = Focus::default();
+                let mut scroll = Scroller::default();
+                let expected_bounds = if use_idle_grid {
+                    grid.unwrap().bounds
+                } else {
+                    body
+                };
+                let expected_exp = Rect::from_min_max(
+                    pos2(compute_main_menu_width(drawer, scale), expected_bounds.top()),
+                    expected_bounds.max,
+                );
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                    focus.begin_drawer(ui, None, false, |_| false, true);
+                    let _ = draw(
+                        &mut focus,
+                        &mut scroll,
+                        ui,
+                        drawer,
+                        scale,
+                        1.0,
+                        0.0,
+                        true,
+                        false,
+                        false,
+                        &model,
+                        use_idle_grid.then(|| grid.unwrap()),
+                    );
+                });
+                out.textures_delta.clear();
+                let cb_idx = out
+                    .shapes
+                    .iter()
+                    .position(|s| matches!(&s.shape, egui::Shape::Callback(cb) if cb.rect == expected_exp))
+                    .unwrap_or_else(|| panic!("missing darkblur callback on route={route:?}, idle_grid={use_idle_grid}"));
+                let dim_idx = out
+                    .shapes
+                    .iter()
+                    .position(|s| matches!(&s.shape,
+                        egui::Shape::Rect(r) if r.rect == expected_bounds && r.fill == egui::Color32::from_black_alpha(179)))
+                    .unwrap_or_else(|| panic!("missing 0.70 black dim on route={route:?}, idle_grid={use_idle_grid}"));
+                assert!(cb_idx < dim_idx, "blur must precede 0.70 dim on route={route:?}");
+                if !use_idle_grid {
+                    assert_eq!(expected_exp, expected_exposed);
+                }
+            }
         }
     }
 }

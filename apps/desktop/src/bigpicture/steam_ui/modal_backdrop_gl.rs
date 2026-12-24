@@ -189,13 +189,12 @@ fn summarize_probe(rgba: &[u8; PROBE_BYTES]) -> PixelProbe {
 #[derive(Clone, Copy)]
 enum Surface {
     Power,
-    Notification,
-    LauncherQam,
+    BackgroundGlass,
 }
 
 impl Surface {
     fn qam(self) -> bool {
-        matches!(self, Self::LauncherQam)
+        matches!(self, Self::BackgroundGlass)
     }
 }
 
@@ -302,27 +301,39 @@ pub(crate) fn paint_power_backdrop(
     });
 }
 
-pub(crate) fn paint_notification_backdrop(
+/// Unified outer `<BackgroundGlass>` `.darkblur` backdrop for launcher QAM
+/// across ALL 7 tabs (`Notifications`, `Friends`, `Settings`, `Performance`,
+/// `Media`, `Help`, `Decky`) and all Decky subpages (`sp.js` Mod 13434 / 70240).
+/// Emits ONE invariant Gaussian blur underlay (when `allow_blur` is true and
+/// Glow is available) followed by ONE pure-black `rgba(0,0,0,0.70)` dim veil
+/// strictly on the exposed left canvas.
+pub(crate) fn paint_launcher_qam_backdrop(
     p: &Painter,
     bounds: Rect,
     panel_left: f32,
     scale: f32,
     extent: f32,
+    allow_blur: bool,
 ) {
-    shared::paint_notification_backdrop(p, bounds, panel_left, scale, extent, |blur| {
-        same_frame_callback(p, Surface::Notification, blur, false)
+    shared::paint_launcher_qam_backdrop(p, bounds, panel_left, scale, extent, |blur| {
+        allow_blur
+            .then(|| same_frame_callback(p, Surface::BackgroundGlass, blur, extent >= 0.999))
+            .flatten()
     });
 }
 
-pub(crate) fn paint_launcher_qam_underlay(
+/// Shared outer `<BackgroundGlass>` same-frame Gaussian blur underlay for
+/// launcher side drawers (Left Main Menu right-hand exposed canvas at `8.0 CSS px`
+/// before its single `rgba(0,0,0,0.70)` dark dim).
+pub(crate) fn paint_launcher_side_drawer_blur(
     p: &Painter,
-    bounds: Rect,
-    panel_left: f32,
+    exposed: Rect,
+    blur_css_px: f32,
     scale: f32,
     extent: f32,
 ) {
-    shared::paint_launcher_qam_underlay(p, bounds, panel_left, scale, extent, |blur| {
-        same_frame_callback(p, Surface::LauncherQam, blur, extent >= 0.999)
+    shared::paint_background_glass_blur(p, exposed, blur_css_px, scale, extent, |blur| {
+        same_frame_callback(p, Surface::BackgroundGlass, blur, extent >= 0.999)
     });
 }
 
@@ -1015,8 +1026,8 @@ mod tests {
         let bounds = Rect::from_min_size(pos2(5.0, 7.0), vec2(100.0, 80.0));
         let exposed = Rect::from_min_max(bounds.min, pos2(60.0, bounds.bottom()));
         let panel = Rect::from_min_max(pos2(60.0, bounds.top()), bounds.max);
-        let veil = Color32::from_black_alpha(184);
-        for has_glow in [false, true] {
+        let veil = Color32::from_black_alpha(179);
+        for (has_glow, allow_blur) in [(false, true), (true, true), (true, false)] {
             let ctx = Context::default();
             let _owner = PowerBackdrop::new(&ctx, has_glow);
             // A new scene on each pass: verify actual vendor callback type and
@@ -1025,8 +1036,7 @@ mod tests {
                 let mut out = ctx.run_ui(RawInput::default(), |ui| {
                     let p = ui.painter().with_clip_rect(bounds);
                     p.rect_filled(bounds, 0.0, base);
-                    paint_launcher_qam_underlay(&p, bounds, 60.0, 1.0, 1.0);
-                    p.rect_filled(bounds, 0.0, veil);
+                    paint_launcher_qam_backdrop(&p, bounds, 60.0, 1.0, 1.0, allow_blur);
                     p.rect_filled(panel, 0.0, Color32::MAGENTA);
                 });
                 out.textures_delta.clear();
@@ -1039,11 +1049,13 @@ mod tests {
                         _ => None,
                     }
                 }).collect();
-                assert_eq!(marks.len(), usize::from(has_glow));
-                // Caller owns one veil. The shared underlay must contribute
-                // no duplicate scrim/cover even when Glow is unavailable.
-                assert_eq!(out.shapes.iter().filter(|shape|
-                    matches!(&shape.shape, Shape::Rect(r) if r.fill == veil)).count(), 1);
+                assert_eq!(marks.len(), usize::from(has_glow && allow_blur));
+                // Exactly ONE 0.70 pure-black dim rect on exposed, zero duplicate scrims.
+                assert_eq!(
+                    out.shapes.iter().filter(|shape| matches!(&shape.shape,
+                        Shape::Rect(r) if r.rect == exposed && r.fill == veil)).count(),
+                    1
+                );
                 assert!(ink(base) < ink(veil) && ink(veil) < ink(Color32::MAGENTA));
                 if let Some((i, clip, marker)) = marks.first() {
                     assert!(ink(base) < *i && *i < ink(veil));
@@ -1053,6 +1065,28 @@ mod tests {
                 }
             }
         }
+
+        // Left Main Menu shares the same BackgroundGlass Glow transport on the right exposed canvas.
+        let right_exposed = Rect::from_min_max(pos2(45.0, bounds.top()), bounds.max);
+        let ctx = Context::default();
+        let _owner = PowerBackdrop::new(&ctx, true);
+        let mut menu_out = ctx.run_ui(RawInput::default(), |ui| {
+            let p = ui.painter().with_clip_rect(bounds);
+            paint_launcher_side_drawer_blur(
+                &p,
+                right_exposed,
+                shared::BACKGROUND_GLASS_BLUR_CSS_PX,
+                1.0,
+                1.0,
+            );
+            p.rect_filled(bounds, 0.0, veil);
+        });
+        menu_out.textures_delta.clear();
+        let cb_idx = menu_out.shapes.iter().position(|s| matches!(&s.shape,
+            Shape::Callback(m) if m.rect == right_exposed && m.callback.is::<CallbackFn>())).unwrap();
+        let dim_idx = menu_out.shapes.iter().position(|s| matches!(&s.shape,
+            Shape::Rect(r) if r.rect == bounds && r.fill == veil)).unwrap();
+        assert!(cb_idx < dim_idx);
     }
 
     #[test]

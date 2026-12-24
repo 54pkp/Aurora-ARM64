@@ -169,6 +169,20 @@ impl SteamRailTab {
             Self::Decky => t!("Decky"),
         }
     }
+
+    /// Decky owns its own 48px compact root header (`decky.rs`) and compact plugin
+    /// back bar (`decky/host.rs`), so the outer QAM shell must not paint a redundant
+    /// giant bold `DECKY` heading above it.
+    fn paints_outer_qam_header(self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self != Self::Decky
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    }
 }
 
 fn qam_color_preset_label(preset: ColorPreset) -> &'static str {
@@ -1317,21 +1331,45 @@ fn steam_qam_calibrated_span(content_pane: Rect, s: f32) -> Rangef {
     )
 }
 
-/// Paint the Steam QAM scrim/panel and report only clicks outside the panel.
+/// Single outer `<BackgroundGlass>` backdrop for Steam QAM across ALL 7 tabs
+/// (`Notifications`, `Friends`, `Settings`, `Performance`, `Media`, `Help`, `Decky`)
+/// and all Decky subpages (`sp.js` Mod 13434 / Mod 70240):
+/// - Launcher (`!is_ingame`): single invariant Gaussian blur (gated only by
+///   `accessibility.high_contrast`, never by `aurora_decky_live_high_contrast`) +
+///   single `rgba(0, 0, 0, 0.70)` pure-black dim over the exposed left canvas.
+/// - In-game (`is_ingame`): `transparent` (no blur, no dim veil).
+fn paint_steam_qam_outer_backdrop(
+    painter: &egui::Painter,
+    bounds: Rect,
+    panel_left: f32,
+    scale: f32,
+    extent: f32,
+    is_ingame: bool,
+    acc_high_contrast: bool,
+) {
+    if is_ingame {
+        return;
+    }
+    super::steam_ui::modal_backdrop_gl::paint_launcher_qam_backdrop(
+        painter,
+        bounds,
+        panel_left,
+        scale,
+        extent,
+        !acc_high_contrast,
+    );
+}
+
+/// Paint the Steam QAM panel/rail/shadow and report only clicks outside the panel.
 fn draw_steam_qam_panel(
     ui: &Ui,
     layout: rail::QamLayout,
     palette: &SteamSkinPalette,
     s: f32,
     extent: f32,
-    is_ingame: bool,
-    draw_legacy_veil: bool,
 ) -> bool {
     let p = ui.painter().with_clip_rect(layout.bounds);
-    if draw_legacy_veil {
-        primitives::paint_qam_veil(&p, layout.bounds, extent, is_ingame);
-    }
-    // A narrow linear edge fades into the existing veil without painting the whole panel.
+    // A narrow linear edge fades into the outer backdrop without painting a second veil.
     let edge = layout.panel_rect;
     let mut shadow = egui::Mesh::default();
     let dark = Color32::from_black_alpha((150.0 * extent.clamp(0.0, 1.0)) as u8);
@@ -1527,8 +1565,6 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         let acc = bp.settings.ensure_accessibility_loaded();
         (acc.high_contrast, acc.ui_text_scale_pct)
     };
-    let interface_hc = acc_high_contrast
-        || ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
     let ppp = ui.ctx().pixels_per_point();
     let qam_screen = if steam_skin {
         calibrated_launcher_qam_screen(
@@ -1537,7 +1573,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             f.s,
             ppp,
             ui_text_scale_pct,
-            interface_hc,
+            acc_high_contrast,
             drawer_surface,
         )
     } else {
@@ -1549,7 +1585,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             f.s,
             ppp,
             ui_text_scale_pct,
-            interface_hc,
+            acc_high_contrast,
             e,
             drawer_surface,
         );
@@ -1557,9 +1593,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     } else {
         (None, f.s)
     };
-    let stock = matches!(drawer.active_steam_tab(), SteamRailTab::Notifications | SteamRailTab::Friends
-        | SteamRailTab::Settings | SteamRailTab::Performance | SteamRailTab::Media | SteamRailTab::Help);
-    let gap12 = Gap12::for_surface(ui.ctx().content_rect(), qam_screen, ppp, s, steam_skin && stock);
+    // Uniform outer shell styling across all 7 Steam QAM tabs (including Decky) —
+    // zero rail color, gap12, span, or backdrop jump when switching tabs.
+    let gap12 = Gap12::for_surface(ui.ctx().content_rect(), qam_screen, ppp, s, steam_skin);
     let mut palette = SteamSkinPalette::steam_deck_dark();
     if gap12.is_some() { palette.active_rail_bg = Color32::from_rgb(39, 44, 50); }
     let theme = if steam_skin { steam_drawer_theme(&f.t, &palette) } else { f.t.clone() };
@@ -1571,24 +1607,16 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     }
     if let Some(wait) = qam_wake_delay(animating, false) { ui.ctx().request_repaint_after(wait); }
     let (panel, outside, content_pane) = if let Some(layout) = steam_layout {
-        // Only the launcher has the already-painted underlay on this surface.
-        let launcher_material = !bp.in_game() && !ui.ctx().data(|d| d.get_temp::<bool>(
-            Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
-        let d02_notification = launcher_material && !drawer_surface
-            && ui.ctx().viewport_id() == egui::ViewportId::ROOT
-            && drawer.active_steam_tab() == SteamRailTab::Notifications;
-        if d02_notification {
-            // D02 owns its exact .70 + 8 material before foreground ink;
-            // don't also submit the generic QAM sampler or legacy veil.
-            super::steam_ui::modal_backdrop_gl::paint_notification_backdrop(
-                ui.painter(), layout.bounds, layout.panel_rect.left(), s, e,
-            );
-        } else if launcher_material {
-            super::steam_ui::modal_backdrop_gl::paint_launcher_qam_underlay(
-                ui.painter(), layout.bounds, layout.panel_rect.left(), s, e,
-            );
-        }
-        let clicked = draw_steam_qam_panel(ui, layout, &palette, s, e, drawer_surface, !d02_notification);
+        paint_steam_qam_outer_backdrop(
+            ui.painter(),
+            layout.bounds,
+            layout.panel_rect.left(),
+            s,
+            e,
+            bp.in_game() || drawer_surface,
+            acc_high_contrast,
+        );
+        let clicked = draw_steam_qam_panel(ui, layout, &palette, s, e);
         (layout.panel_rect, clicked, layout.content_pane)
     } else {
         let (panel, clicked) = drawer_panel(ui, &theme, screen, width, s, e, "bp-qa");
@@ -1708,6 +1736,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             &palette,
             steam_rail_badges(&f.app.state),
             decky_rail_focus,
+            acc_high_contrast,
         );
         (false, None, rail_click)
     } else {
@@ -2287,15 +2316,7 @@ fn steam_rail_badges(state: &client::State) -> (usize, usize) {
 /// so the outer QAM shell suppresses its duplicate bold tab title and reclaims
 /// the header band top space when `SteamRailTab::Decky` is active.
 fn steam_tab_hides_outer_header(tab: SteamRailTab) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        tab == SteamRailTab::Decky
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = tab;
-        false
-    }
+    !tab.paints_outer_qam_header()
 }
 
 fn steam_calibrated_viewport_top(layout: rail::QamLayout, active_tab: SteamRailTab) -> f32 {
@@ -2318,35 +2339,33 @@ fn draw_steam_header_and_rail_calibrated(
     palette: &SteamSkinPalette,
     badges: (usize, usize),
     decky_rail_focus: Option<Id>,
+    acc_high_contrast: bool,
 ) -> Option<SteamRailActivation> {
     let p = ui
         .painter()
         .with_clip_rect(layout.content_pane.union(layout.rail_rect).intersect(ui.clip_rect()));
     let clip = if active { ui.clip_rect() } else { Rect::NOTHING };
     let content_span_x = steam_qam_calibrated_span(layout.content_pane, s);
-    if !steam_tab_hides_outer_header(active_tab) {
-        let shell_geom = qam::panel_paint::QamShellGeometry {
-            bounds: layout.bounds,
-            exposed_backdrop: Rect::from_min_max(
-                layout.bounds.min,
-                pos2(
-                    layout.panel_rect.left().clamp(layout.bounds.left(), layout.bounds.right()),
-                    layout.bounds.bottom(),
-                ),
+    let shell_geom = qam::panel_paint::QamShellGeometry {
+        bounds: layout.bounds,
+        exposed_backdrop: Rect::from_min_max(
+            layout.bounds.min,
+            pos2(
+                layout.panel_rect.left().clamp(layout.bounds.left(), layout.bounds.right()),
+                layout.bounds.bottom(),
             ),
-            panel_rect: layout.panel_rect,
-            rail_rect: layout.rail_rect,
-            divider_x: layout.divider_x,
-            content_pane: layout.content_pane,
-            header_rect: layout.header_rect,
-            viewport: layout.viewport,
-            content_span_x,
-        };
+        ),
+        panel_rect: layout.panel_rect,
+        rail_rect: layout.rail_rect,
+        divider_x: layout.divider_x,
+        content_pane: layout.content_pane,
+        header_rect: layout.header_rect,
+        viewport: layout.viewport,
+        content_span_x,
+    };
+    if active_tab.paints_outer_qam_header() {
         qam::panel_paint::paint_qam_header(&p, &shell_geom, active_tab.title(), s);
-        let high_contrast = ui.ctx().data(|d| {
-            d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
-        });
-        if high_contrast {
+        if acc_high_contrast {
             p.line_segment(
                 [
                     pos2(content_span_x.min, layout.header_rect.bottom()),
@@ -2492,28 +2511,30 @@ fn draw_steam_header_and_rail_profile(
     let pad_x = gap12.map_or_else(|| steam_qam_content_pad(content_pane.width(), s), |g| g.px(32.0));
     let title_scale = gap12.map_or_else(|| (header_rect.height() / SpMetrics::QAM_HEADER_HEIGHT).max(s),
         |g| g.px(42.0) / 22.0);
-    let title = active_tab.title();
-    draw_steam_qam_title(&p, header_rect, pad_x, title, title_scale, palette);
     let high_contrast = ui.ctx().data(|d| {
         d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
     });
-    if high_contrast {
-        p.line_segment(
-            [
-                pos2(header_rect.left() + pad_x, header_rect.bottom()),
-                pos2(header_rect.right() - pad_x, header_rect.bottom()),
-            ],
-            Stroke::new(s, palette.divider_hairline),
-        );
-    } else if header_rect.is_positive() {
-        // Native rows meet across a diffuse one-pixel seam, not an inset
-        // light rule. Anchor its centre to the display pixel grid.
-        let ppp = ui.ctx().pixels_per_point();
-        let y = ((header_rect.bottom() * ppp).floor() + 0.5) / ppp;
-        p.line_segment(
-            [pos2(header_rect.left(), y), pos2(header_rect.right(), y)],
-            Stroke::new(1.0 / ppp, Color32::from_rgb(14, 19, 27)),
-        );
+    if active_tab.paints_outer_qam_header() {
+        let title = active_tab.title();
+        draw_steam_qam_title(&p, header_rect, pad_x, title, title_scale, palette);
+        if high_contrast {
+            p.line_segment(
+                [
+                    pos2(header_rect.left() + pad_x, header_rect.bottom()),
+                    pos2(header_rect.right() - pad_x, header_rect.bottom()),
+                ],
+                Stroke::new(s, palette.divider_hairline),
+            );
+        } else if header_rect.is_positive() {
+            // Native rows meet across a diffuse one-pixel seam, not an inset
+            // light rule. Anchor its centre to the display pixel grid.
+            let ppp = ui.ctx().pixels_per_point();
+            let y = ((header_rect.bottom() * ppp).floor() + 0.5) / ppp;
+            p.line_segment(
+                [pos2(header_rect.left(), y), pos2(header_rect.right(), y)],
+                Stroke::new(1.0 / ppp, Color32::from_rgb(14, 19, 27)),
+            );
+        }
     }
 
     // Only the live rail painter gets this override. The body theme and the
@@ -4050,258 +4071,10 @@ fn render_do_not_disturb(
     false
 }
 
-fn steam_display_scaling_heading_for(lang: i18n::Lang) -> &'static str {
-    match lang {
-        i18n::Lang::SimplifiedChinese => "内置屏幕 显示缩放",
-        _ => "Built-in Display Scaling",
-    }
-}
-
-fn steam_display_scaling_heading() -> &'static str {
-    steam_display_scaling_heading_for(i18n::language())
-}
-
 /// Strict SSH-safety gate for Steam Quick Settings radio switches:
 /// never disables Wi-Fi (via Airplane mode ON or Wi-Fi OFF) while SSH is active.
 fn steam_radio_toggle_allowed(disables_wifi: bool, ssh_active: bool) -> bool {
     !(disables_wifi && ssh_active)
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SteamQuickSettingsModel {
-    brightness_pct: u8,
-    can_set_brightness: bool,
-    volume_pct: u8,
-    volume_muted: bool,
-    can_set_volume: bool,
-    microphone_pct: u8,
-    microphone_muted: bool,
-    airplane_mode: bool,
-    wifi_enabled: bool,
-    bluetooth_enabled: bool,
-    night_mode: bool,
-    auto_scale_ui: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SteamQuickSettingsAction {
-    SetBrightness(u8),
-    SetVolume(u8),
-    SetMicrophone(u8),
-    ToggleAirplaneMode(bool),
-    ToggleWifi(bool),
-    ToggleBluetooth(bool),
-    ToggleNightMode,
-    ToggleAutoScaleUi,
-}
-
-/// Pure, 1:1 SteamOS Quick Settings 4-section renderer (`亮度` / `音频` / `其他` /
-/// `内置屏幕 显示缩放`) backed by the shared [`qam::panel_paint`] engine (`HL_DRIFT = 0`)
-/// and whole-row bottom-clipping protection (`rail::visible_whole_row`).
-fn draw_steam_quick_settings_body(
-    rows: &mut DrawerRows<'_>,
-    step: Step,
-    content_pane: Rect,
-    viewport: Rect,
-    allow_partial_bottom: bool,
-    model: &SteamQuickSettingsModel,
-) -> Option<SteamQuickSettingsAction> {
-    use SteamQuickSettingsAction as Action;
-    use qam::panel_paint::{
-        self, QamRowIcon, SECTION_GAP_CSS, SECTION_HEADER_GAP_CSS, SECTION_HEADER_HEIGHT_CSS,
-        SLIDER_HANDLE_DIAMETER_CSS, SLIDER_ROW_HEIGHT_CSS, TOGGLE_ROW_HEIGHT_CSS,
-    };
-
-    let s = panel_paint::sanitize_scale(rows.s);
-    let span = steam_qam_calibrated_span(content_pane, s);
-    let ui_clip = rows.ui.clip_rect();
-    let mut intent = None;
-
-    let draw_section = |rows: &mut DrawerRows<'_>, title: &str| {
-        let r = Rect::from_min_max(
-            pos2(span.min, rows.y),
-            pos2(span.max, rows.y + SECTION_HEADER_HEIGHT_CSS * s),
-        );
-        if let Some(vis) = rail::visible_whole_row(r, viewport, ui_clip, allow_partial_bottom) {
-            panel_paint::paint_qam_section_header(&rows.ui.painter().with_clip_rect(vis), r, title, s);
-        }
-        rows.y = r.bottom() + SECTION_HEADER_GAP_CSS * s;
-    };
-
-    let draw_slider = |rows: &mut DrawerRows<'_>,
-                       key: &str,
-                       icon: QamRowIcon,
-                       pct: u8,
-                       min_pct: u8,
-                       writable: bool|
-     -> Option<u8> {
-        let rect = Rect::from_min_max(
-            pos2(content_pane.left(), rows.y),
-            pos2(content_pane.right(), rows.y + SLIDER_ROW_HEIGHT_CSS * s),
-        );
-        rows.y = rect.bottom();
-        let id = qa_id(key);
-        rows.focus.mark_steppable(id);
-        let clip = if rows.active { rows.clip } else { Rect::NOTHING };
-        let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
-        if hit.focused {
-            rows.focus.hide_ring();
-        }
-        let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
-        let pct = pct.min(100);
-        let frac = f32::from(pct) / 100.0;
-        let track = panel_paint::paint_qam_slider_row(
-            &rows.ui.painter().with_clip_rect(visible),
-            rect,
-            span,
-            icon,
-            frac,
-            hit.focused,
-            true,
-            s,
-        );
-        if !(rows.active && writable) {
-            return None;
-        }
-        let pointer_dragging = rows.ui.rect_contains_pointer(visible)
-            && rows.ui.input(|i| i.pointer.primary_down());
-        let pointer = hit
-            .response
-            .as_ref()
-            .filter(|r| r.clicked() || pointer_dragging)
-            .and_then(|r| r.interact_pointer_pos())
-            .or_else(|| pointer_dragging.then(|| rows.ui.input(|i| i.pointer.interact_pos())).flatten());
-        if let Some(pos) = pointer
-            && rect.contains(pos)
-        {
-            let thumb_r = (SLIDER_HANDLE_DIAMETER_CSS * 0.5) * s;
-            let travel_min = (track.left() + thumb_r).min(track.center().x);
-            let travel_max = (track.right() - thumb_r).max(travel_min);
-            let f = ((pos.x - travel_min) / (travel_max - travel_min).max(1.0)).clamp(0.0, 1.0);
-            let next = (f * 100.0).round() as u8;
-            rows.focus.current = Some(id);
-            rows.focus.by_pointer = true;
-            return Some(next.clamp(min_pct, 100)).filter(|&v| v != pct);
-        }
-        let delta = if step.item == Some(id) { step.delta } else { 0 };
-        if delta == 0 {
-            return None;
-        }
-        let next = (i32::from(pct) + 5 * delta.signum()).clamp(i32::from(min_pct), 100) as u8;
-        (next != pct).then_some(next)
-    };
-
-    let draw_toggle = |rows: &mut DrawerRows<'_>,
-                       key: &str,
-                       icon: QamRowIcon,
-                       label: &str,
-                       on: bool|
-     -> Option<bool> {
-        let rect = Rect::from_min_max(
-            pos2(content_pane.left(), rows.y),
-            pos2(content_pane.right(), rows.y + TOGGLE_ROW_HEIGHT_CSS * s),
-        );
-        rows.y = rect.bottom();
-        let id = qa_id(key);
-        let clip = if rows.active { rows.clip } else { Rect::NOTHING };
-        let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
-        if hit.focused {
-            rows.focus.hide_ring();
-        }
-        let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
-        panel_paint::paint_qam_toggle_row(
-            &rows.ui.painter().with_clip_rect(visible),
-            rect,
-            span,
-            icon,
-            label,
-            on,
-            hit.focused,
-            true,
-            s,
-        );
-        (rows.active && hit.activated).then_some(!on)
-    };
-
-    // 1. 亮度
-    draw_section(rows, t!("Brightness"));
-    if let Some(next) = draw_slider(
-        rows,
-        "brightness",
-        QamRowIcon::BrightnessSun,
-        model.brightness_pct,
-        5,
-        model.can_set_brightness,
-    ) {
-        intent = Some(Action::SetBrightness(next));
-    }
-    rows.y += SECTION_GAP_CSS * s;
-
-    // 2. 音频 (音量 + 麦克风)
-    draw_section(rows, t!("Audio"));
-    let vol_icon = if model.volume_muted {
-        QamRowIcon::VolumeMuted
-    } else {
-        QamRowIcon::VolumeSpeaker
-    };
-    if let Some(next) = draw_slider(
-        rows,
-        "volume",
-        vol_icon,
-        model.volume_pct,
-        0,
-        model.can_set_volume,
-    ) && intent.is_none()
-    {
-        intent = Some(Action::SetVolume(next));
-    }
-    let mic_pct = if model.microphone_muted { 0 } else { model.microphone_pct };
-    if let Some(next) = draw_slider(
-        rows,
-        "microphone",
-        QamRowIcon::Microphone,
-        mic_pct,
-        0,
-        true,
-    ) && intent.is_none()
-    {
-        intent = Some(Action::SetMicrophone(next));
-    }
-    rows.y += SECTION_GAP_CSS * s;
-
-    // 3. 其他 (飞行模式 / Wi-Fi / 蓝牙 / 夜间模式)
-    draw_section(rows, t!("Other"));
-    if let Some(next) = draw_toggle(rows, "system-airplane", QamRowIcon::Airplane, t!("Airplane mode"), model.airplane_mode)
-        && intent.is_none()
-    {
-        intent = Some(Action::ToggleAirplaneMode(next));
-    }
-    if let Some(next) = draw_toggle(rows, "system-wifi", QamRowIcon::Wifi, t!("Wi-Fi"), model.wifi_enabled)
-        && intent.is_none()
-    {
-        intent = Some(Action::ToggleWifi(next));
-    }
-    if let Some(next) = draw_toggle(rows, "system-bluetooth", QamRowIcon::Bluetooth, t!("Bluetooth"), model.bluetooth_enabled)
-        && intent.is_none()
-    {
-        intent = Some(Action::ToggleBluetooth(next));
-    }
-    if draw_toggle(rows, "night-mode", QamRowIcon::NightMode, t!("Night mode"), model.night_mode).is_some()
-        && intent.is_none()
-    {
-        intent = Some(Action::ToggleNightMode);
-    }
-    rows.y += SECTION_GAP_CSS * s;
-
-    // 4. 内置屏幕 显示缩放 (自动缩放 UI)
-    draw_section(rows, steam_display_scaling_heading());
-    if draw_toggle(rows, "auto-scale-ui", QamRowIcon::None, t!("Automatically scale UI"), model.auto_scale_ui).is_some()
-        && intent.is_none()
-    {
-        intent = Some(Action::ToggleAutoScaleUi);
-    }
-
-    intent
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4318,6 +4091,8 @@ fn steam_quick_settings_rows(
     mic_level_pct: &mut u8,
     auto_scale_ui: &mut bool,
 ) -> bool {
+    use quick_settings::{QuickSettingsSectionIntent, QuickSettingsSectionsModel};
+
     let ctx = rows.ui.ctx().clone();
     let sys = &bp.sys_status;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4336,32 +4111,39 @@ fn steam_quick_settings_rows(
         sys.can_set_brightness && sys.brightness_percent.is_some(),
         sys.can_set_volume && sys.volume_percent.is_some(),
     );
-    let model = SteamQuickSettingsModel {
+    let model = QuickSettingsSectionsModel {
         brightness_pct: sys.brightness_percent.unwrap_or(50).min(100),
         can_set_brightness,
         volume_pct: sys.volume_percent.unwrap_or(0).min(100),
         volume_muted: sys.volume_muted,
         can_set_volume,
-        microphone_pct: (*mic_level_pct).min(100),
-        microphone_muted: mic_muted,
+        microphone_pct: Some(if mic_muted { 0 } else { (*mic_level_pct).min(100) }),
         airplane_mode,
         wifi_enabled,
         bluetooth_enabled: sys.bluetooth_active(),
         night_mode: night_mode.enabled,
         auto_scale_ui: *auto_scale_ui && standard_ui_scale,
     };
-    let Some(action) = draw_steam_quick_settings_body(
-        rows,
-        step,
+    let (end_y, action) = quick_settings::draw_quick_settings_sections(
+        rows.ui,
+        rows.focus,
+        step.item,
+        step.delta,
         content_pane,
         viewport,
+        rows.y,
+        rows.s,
+        rows.active,
         allow_partial_bottom,
+        rows.place,
         &model,
-    ) else {
+    );
+    rows.y = end_y;
+    let Some(action) = action else {
         return false;
     };
     match action {
-        SteamQuickSettingsAction::SetBrightness(pct) => {
+        QuickSettingsSectionIntent::SetBrightness(pct) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if let Some(key) = bp.sys_status.controls.light.clone() {
                 let current = bp.sys_status.brightness_percent.map(|v| v.min(100));
@@ -4379,7 +4161,7 @@ fn steam_quick_settings_rows(
                 ctx.request_repaint();
             }
         }
-        SteamQuickSettingsAction::SetVolume(pct) => {
+        QuickSettingsSectionIntent::SetVolume(pct) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if let Some(output) = bp.sys_status.controls.current.clone() {
                 play_sound(bp, f, Cue::FocusMove);
@@ -4393,7 +4175,7 @@ fn steam_quick_settings_rows(
                 ctx.request_repaint();
             }
         }
-        SteamQuickSettingsAction::SetMicrophone(pct) => {
+        QuickSettingsSectionIntent::SetMicrophone(pct) => {
             *mic_level_pct = pct.min(100);
             play_sound(bp, f, Cue::FocusMove);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4421,7 +4203,7 @@ fn steam_quick_settings_rows(
             }
             ctx.request_repaint();
         }
-        SteamQuickSettingsAction::ToggleAirplaneMode(desired) => {
+        QuickSettingsSectionIntent::ToggleAirplaneMode(desired) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 let controls = &bp.sys_status.controls;
@@ -4444,7 +4226,7 @@ fn steam_quick_settings_rows(
                 let _ = desired;
             }
         }
-        SteamQuickSettingsAction::ToggleWifi(desired) => {
+        QuickSettingsSectionIntent::ToggleWifi(desired) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 let controls = &bp.sys_status.controls;
@@ -4472,7 +4254,7 @@ fn steam_quick_settings_rows(
                 let _ = desired;
             }
         }
-        SteamQuickSettingsAction::ToggleBluetooth(desired) => {
+        QuickSettingsSectionIntent::ToggleBluetooth(desired) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 let _ = desired;
@@ -4491,7 +4273,7 @@ fn steam_quick_settings_rows(
                 let _ = desired;
             }
         }
-        SteamQuickSettingsAction::ToggleNightMode => {
+        QuickSettingsSectionIntent::ToggleNightMode => {
             toggle_night_mode(night_mode);
             let cfg = *night_mode;
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
@@ -4503,7 +4285,7 @@ fn steam_quick_settings_rows(
             play_sound(bp, f, Cue::Confirm);
             ctx.request_repaint();
         }
-        SteamQuickSettingsAction::ToggleAutoScaleUi => {
+        QuickSettingsSectionIntent::ToggleAutoScaleUi => {
             *auto_scale_ui = !model.auto_scale_ui;
             if *auto_scale_ui {
                 f.app.prefs.bigpicture_scale = 1.0;
@@ -6549,7 +6331,7 @@ fn w06_qam_draws_each_localized_title_once_without_close() {
                 }
             }
         }
-        assert_eq!(seen, 1, "one real page heading");
+        assert_eq!(seen, usize::from(tab.paints_outer_qam_header()), "outer heading only for non-Decky tabs");
         assert!(!focus.exists(qa_id("close")));
         out.textures_delta.clear();
     }
@@ -6835,7 +6617,7 @@ fn steam_qam_old_close_area_is_inert_and_scrim_still_dismisses() {
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), focused: true, time: Some(time), events, ..Default::default() },
                 |ui| {
-                    let clicked = draw_steam_qam_panel(ui, layout, &palette, 1.0, 1.0, in_game, true);
+                    let clicked = draw_steam_qam_panel(ui, layout, &palette, 1.0, 1.0);
                     outside_clicked |= clicked;
                     if clicked {
                         drawer.dismiss_outside(time, super::handoff::focused(ui.ctx()), false);
@@ -6908,7 +6690,7 @@ fn w15_qam_real_rail_click_uses_widened_panel_not_the_scrim() {
             screen_rect: Some(screen), focused: true, time: Some(time), events,
             ..Default::default()
         }, |ui| {
-            let outside = draw_steam_qam_panel(ui, qam, &pal, s, 1.0, true, true);
+            let outside = draw_steam_qam_panel(ui, qam, &pal, s, 1.0);
             let mut clip = clipped_child(ui, qam.panel_rect, qam.panel_rect.intersect(qam.bounds));
             rail::begin_focus(&clip, &mut focus, rail::RailInput {
                 preferred_entry: &[],
@@ -6977,28 +6759,50 @@ fn w16_qam_title_and_body_insets_follow_local_width_without_breaking_compact_cli
 
 #[cfg(test)]
 #[test]
-fn w16_qam_neutralizes_only_the_launcher_scrim_without_changing_extent_or_panels() {
+fn w16_qam_outer_backdrop_is_unified_darkblur_in_launcher_and_transparent_in_game() {
     let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
     let palette = SteamSkinPalette::steam_deck_dark();
     let s = 1.495;
     for ingame in [false, true] {
-        for (extent, alpha) in [(0.5, 92), (1.0, 184)] {
-            let color = if ingame {
-                Color32::from_rgba_unmultiplied(6, 10, 14, alpha)
-            } else {
-                Color32::from_rgba_unmultiplied(3, 3, 3, alpha)
-            };
+        for (extent, alpha) in [(0.5, 89), (1.0, 179)] {
             let qam = rail::compute_qam_layout(screen, s, extent, ingame);
+            let exposed = Rect::from_min_max(qam.bounds.min, pos2(qam.panel_rect.left().min(qam.bounds.right()), qam.bounds.bottom()));
             let ctx = egui::Context::default();
+            let _gl = super::steam_ui::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                assert!(!draw_steam_qam_panel(ui, qam, &palette, s, extent, ingame, true));
+                paint_steam_qam_outer_backdrop(ui.painter(), qam.bounds, qam.panel_rect.left(), s, extent, ingame, false);
+                assert!(!draw_steam_qam_panel(ui, qam, &palette, s, extent));
             });
             out.textures_delta.clear();
             let rects: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Rect(rect) => Some((rect.rect, rect.fill, shape.clip_rect)),
                 _ => None,
             }).collect();
-            assert!(rects.contains(&(qam.bounds, color, qam.bounds)));
+            let callbacks: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Callback(cb) => Some(cb.rect),
+                _ => None,
+            }).collect();
+            // Contrast directly against legacy `paint_qam_veil` (full-bounds rgba(3,3,3,184) /
+            // rgba(6,10,14,184)) to prove the unified outer `<BackgroundGlass>` never emits it.
+            let mut legacy_out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                primitives::paint_qam_veil(&ui.painter().with_clip_rect(qam.bounds), qam.bounds, extent, ingame);
+            });
+            legacy_out.textures_delta.clear();
+            let legacy_fill = legacy_out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.rect == qam.bounds => Some(rect.fill),
+                _ => None,
+            }).expect("legacy veil emits full-bounds tinted rect");
+            assert!(!rects.iter().any(|(_, fill, _)| *fill == legacy_fill),
+                "unified QAM outer backdrop must never emit legacy paint_qam_veil fill {legacy_fill:?}");
+            if ingame {
+                assert!(callbacks.is_empty(), "in-game QAM must be transparent without blur");
+                assert!(!rects.iter().any(|(r, _, _)| *r == exposed || *r == qam.bounds),
+                    "in-game QAM must not paint an opaque/dimmed backdrop veil");
+            } else {
+                assert_eq!(callbacks, vec![exposed], "launcher QAM must emit one exposed blur callback");
+                assert!(rects.contains(&(exposed, Color32::from_black_alpha(alpha), exposed)),
+                    "launcher QAM must paint single pure-black 0.70 dim on exposed rect");
+            }
             assert!(rects.contains(&(qam.rail_rect, palette.qam_rail_bg, qam.bounds)));
             assert!(rects.contains(&(qam.content_pane, palette.qam_panel_bg, qam.bounds)));
         }
@@ -7026,7 +6830,7 @@ fn w181_qam_media_fills_native_band_and_dpad_down_reaches_media() {
             screen_rect: Some(screen), focused: true, time: Some(time), events,
             ..Default::default()
         }, |ui| {
-            let _ = draw_steam_qam_panel(ui, qam, &palette, s, 1.0, true, true);
+            let _ = draw_steam_qam_panel(ui, qam, &palette, s, 1.0);
             let mut clip = clipped_child(ui, qam.panel_rect, qam.panel_rect.intersect(qam.bounds));
             rail::begin_focus(&clip, &mut focus, rail::RailInput {
                 preferred_entry: &[],
@@ -7513,6 +7317,7 @@ fn w92_calibrated_steam_qam_layout_is_492px_wide_with_calibrated_rail_slots_and_
                     &SteamSkinPalette::steam_deck_dark(),
                     (0, 0),
                     None,
+                    false,
                 )
                 .is_none());
             });
@@ -7543,21 +7348,21 @@ fn w92_calibrated_steam_qam_layout_is_492px_wide_with_calibrated_rail_slots_and_
 #[test]
 fn w92_steam_quick_settings_matches_official_4_sections_without_unofficial_clutter_or_plug_icon() {
     use super::steam_skin_switch::ActiveSkin;
+    use quick_settings::{QuickSettingsSectionIntent, QuickSettingsSectionsModel};
 
-    assert_eq!(steam_display_scaling_heading_for(i18n::Lang::SimplifiedChinese), "内置屏幕 显示缩放");
-    assert_eq!(steam_display_scaling_heading_for(i18n::Lang::English), "Built-in Display Scaling");
+    assert_eq!(quick_settings::display_scaling_heading_for(i18n::Lang::SimplifiedChinese), "内置屏幕 显示缩放");
+    assert_eq!(quick_settings::display_scaling_heading_for(i18n::Lang::English), "Built-in Display Scaling");
 
     let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
     let launcher = Rect::from_min_max(full.min, pos2(full.right(), 1080.0 - 41.5 * 1.42));
     let (layout, s) = rail::compute_calibrated_qam_layout(launcher, 1.495, 1.0, 100, false, 1.0, false);
-    let model = SteamQuickSettingsModel {
+    let model = QuickSettingsSectionsModel {
         brightness_pct: 47,
         can_set_brightness: true,
         volume_pct: 10,
         volume_muted: false,
         can_set_volume: true,
-        microphone_pct: 77,
-        microphone_muted: false,
+        microphone_pct: Some(77),
         airplane_mode: false,
         wifi_enabled: true,
         bluetooth_enabled: true,
@@ -7568,37 +7373,28 @@ fn w92_steam_quick_settings_matches_official_4_sections_without_unofficial_clutt
     let ctx = egui::Context::default();
     ui::install_fonts(&ctx);
     ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
-    let theme = Theme::daylight();
     let mut focus = Focus::default();
     let mut end_y = 0.0;
     let start_y = layout.panel_rect.top() + qam::panel_paint::BODY_TOP_CSS * s;
     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
         let body = clipped_child(ui, layout.viewport, layout.viewport);
         focus.begin(&body, None, false);
-        let mut rows = DrawerRows {
-            ui: &body,
-            theme: &theme,
-            focus: &mut focus,
-            clip: layout.viewport,
-            span: steam_qam_calibrated_span(layout.content_pane, s),
-            y: start_y,
+        let (y_after, intent) = quick_settings::draw_quick_settings_sections(
+            &body,
+            &mut focus,
+            None,
+            0,
+            layout.content_pane,
+            layout.viewport,
+            start_y,
             s,
-            active: true,
-            place: Place::Page,
-            open_style: true,
-        };
-        assert_eq!(
-            draw_steam_quick_settings_body(
-                &mut rows,
-                Step { item: None, delta: 0 },
-                layout.content_pane,
-                layout.viewport,
-                false,
-                &model,
-            ),
-            None
+            true,
+            false,
+            Place::Page,
+            &model,
         );
-        end_y = rows.y;
+        assert_eq!(intent, None);
+        end_y = y_after;
     });
     out.textures_delta.clear();
 
@@ -7624,7 +7420,7 @@ fn w92_steam_quick_settings_matches_official_4_sections_without_unofficial_clutt
         t!("Wi-Fi"),
         t!("Bluetooth"),
         t!("Night mode"),
-        steam_display_scaling_heading(),
+        quick_settings::display_scaling_heading(),
         t!("Automatically scale UI"),
     ];
     let rendered_labels: Vec<&str> = texts.iter().map(|(_, s)| s.as_str()).collect();
@@ -7681,14 +7477,14 @@ fn w92_steam_quick_settings_matches_official_4_sections_without_unofficial_clutt
 
     // Verify slider stepping and toggle intents on the exact 8 official controls.
     for (focused_key, step, press, expected) in [
-        ("brightness", Step { item: Some(qa_id("brightness")), delta: 1 }, false, Some(SteamQuickSettingsAction::SetBrightness(52))),
-        ("volume", Step { item: Some(qa_id("volume")), delta: -1 }, false, Some(SteamQuickSettingsAction::SetVolume(5))),
-        ("microphone", Step { item: Some(qa_id("microphone")), delta: 1 }, false, Some(SteamQuickSettingsAction::SetMicrophone(82))),
-        ("system-airplane", Step { item: None, delta: 0 }, true, Some(SteamQuickSettingsAction::ToggleAirplaneMode(true))),
-        ("system-wifi", Step { item: None, delta: 0 }, true, Some(SteamQuickSettingsAction::ToggleWifi(false))),
-        ("system-bluetooth", Step { item: None, delta: 0 }, true, Some(SteamQuickSettingsAction::ToggleBluetooth(false))),
-        ("night-mode", Step { item: None, delta: 0 }, true, Some(SteamQuickSettingsAction::ToggleNightMode)),
-        ("auto-scale-ui", Step { item: None, delta: 0 }, true, Some(SteamQuickSettingsAction::ToggleAutoScaleUi)),
+        ("brightness", Step { item: Some(qa_id("brightness")), delta: 1 }, false, Some(QuickSettingsSectionIntent::SetBrightness(52))),
+        ("volume", Step { item: Some(qa_id("volume")), delta: -1 }, false, Some(QuickSettingsSectionIntent::SetVolume(5))),
+        ("microphone", Step { item: Some(qa_id("microphone")), delta: 1 }, false, Some(QuickSettingsSectionIntent::SetMicrophone(82))),
+        ("system-airplane", Step { item: None, delta: 0 }, true, Some(QuickSettingsSectionIntent::ToggleAirplaneMode(true))),
+        ("system-wifi", Step { item: None, delta: 0 }, true, Some(QuickSettingsSectionIntent::ToggleWifi(false))),
+        ("system-bluetooth", Step { item: None, delta: 0 }, true, Some(QuickSettingsSectionIntent::ToggleBluetooth(false))),
+        ("night-mode", Step { item: None, delta: 0 }, true, Some(QuickSettingsSectionIntent::ToggleNightMode)),
+        ("auto-scale-ui", Step { item: None, delta: 0 }, true, Some(QuickSettingsSectionIntent::ToggleAutoScaleUi)),
     ] {
         let mut f_state = Focus::default();
         let mut got = None;
@@ -7696,26 +7492,21 @@ fn w92_steam_quick_settings_matches_official_4_sections_without_unofficial_clutt
             let body = clipped_child(ui, layout.viewport, layout.viewport);
             f_state.current = Some(qa_id(focused_key));
             f_state.begin(&body, None, press);
-            let mut rows = DrawerRows {
-                ui: &body,
-                theme: &theme,
-                focus: &mut f_state,
-                clip: layout.viewport,
-                span: steam_qam_calibrated_span(layout.content_pane, s),
-                y: start_y,
-                s,
-                active: true,
-                place: Place::Page,
-                open_style: true,
-            };
-            got = draw_steam_quick_settings_body(
-                &mut rows,
-                step,
+            let (_, intent) = quick_settings::draw_quick_settings_sections(
+                &body,
+                &mut f_state,
+                step.item,
+                step.delta,
                 layout.content_pane,
                 layout.viewport,
+                start_y,
+                s,
+                true,
                 false,
+                Place::Page,
                 &model,
             );
+            got = intent;
         });
         out.textures_delta.clear();
         assert_eq!(got, expected, "unexpected action for `{focused_key}`");
@@ -7776,6 +7567,7 @@ fn w92_steam_decky_tab_hides_duplicate_outer_header_and_reclaims_top_space() {
                 &SteamSkinPalette::steam_deck_dark(),
                 (0, 0),
                 None,
+                false,
             )
             .is_none());
         });
@@ -7789,4 +7581,194 @@ fn w92_steam_decky_tab_hides_duplicate_outer_header_and_reclaims_top_space() {
         );
     }
     let _ = cal_s;
+}
+
+#[cfg(test)]
+#[test]
+fn sh2_qam_outer_backdrop_is_identical_across_all_tabs_and_decoupled_from_decky_live_hc() {
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let launcher = Rect::from_min_max(full.min, pos2(full.right(), 1080.0 - 41.5 * 1.42));
+    let (layout, s) = rail::compute_calibrated_qam_layout(launcher, 1.495, 1.0, 100, false, 1.0, false);
+    let exposed = Rect::from_min_max(layout.bounds.min, pos2(layout.panel_rect.left(), layout.bounds.bottom()));
+    let palette = SteamSkinPalette::steam_deck_dark();
+
+    // 1. All visible QAM tabs (6 stock on Windows; all 7 including Decky on Linux) share the
+    //    exact same outer `<BackgroundGlass>` blur callback + single 0.70 pure-black dim veil,
+    //    and `aurora_decky_live_high_contrast` must NEVER disable the blur gate.
+    for live_hc_noise in [false, true] {
+        let mut per_tab_signatures = Vec::new();
+        for &tab in STEAM_RAIL_TABS {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let _gl = super::steam_ui::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), live_hc_noise));
+            let mut focus = Focus::default();
+            focus.current = Some(tab.tab_id());
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                paint_steam_qam_outer_backdrop(
+                    ui.painter(),
+                    layout.bounds,
+                    layout.panel_rect.left(),
+                    s,
+                    1.0,
+                    false,
+                    false,
+                );
+                let _ = draw_steam_qam_panel(ui, layout, &palette, s, 1.0);
+                let mut clip = clipped_child(ui, layout.panel_rect, layout.panel_rect.intersect(layout.bounds));
+                focus.begin(&clip, None, false);
+                let _ = draw_steam_header_and_rail_calibrated(
+                    STEAM_RAIL_TABS,
+                    tab,
+                    &mut focus,
+                    &mut clip,
+                    s,
+                    layout,
+                    true,
+                    &palette,
+                    (0, 0),
+                    None,
+                    false,
+                );
+            });
+            out.textures_delta.clear();
+            let cb_rects: Vec<Rect> = out
+                .shapes
+                .iter()
+                .filter_map(|sh| match &sh.shape {
+                    egui::Shape::Callback(cb) => Some(cb.rect),
+                    _ => None,
+                })
+                .collect();
+            let dim_rects: Vec<(Rect, Color32)> = out
+                .shapes
+                .iter()
+                .filter_map(|sh| match &sh.shape {
+                    egui::Shape::Rect(r) if r.rect == exposed => Some((r.rect, r.fill)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(cb_rects, vec![exposed], "tab={tab:?} live_hc={live_hc_noise} must emit 1 exposed blur callback");
+            assert_eq!(
+                dim_rects,
+                vec![(exposed, Color32::from_black_alpha(179))],
+                "tab={tab:?} must emit exactly ONE pure-black 0.70 dim on exposed rect (no second gray veil)"
+            );
+            assert!(
+                !out.shapes.iter().any(|sh| matches!(&sh.shape,
+                    egui::Shape::Rect(r) if r.fill == Color32::from_rgba_unmultiplied(3, 3, 3, 184))),
+                "legacy gray veil rgba(3,3,3,184) must never be painted on tab={tab:?}"
+            );
+            per_tab_signatures.push((cb_rects, dim_rects));
+        }
+        assert!(
+            per_tab_signatures.windows(2).all(|w| w[0] == w[1]),
+            "every QAM tab must emit identical outer BackgroundGlass blur + dim"
+        );
+    }
+
+    // 2. Real `accessibility.high_contrast == true` suppresses only the blur callback while
+    //    preserving the exact single 0.70 pure-black dim fallback.
+    let ctx_hc = egui::Context::default();
+    let _gl_hc = super::steam_ui::modal_backdrop_gl::PowerBackdrop::new(&ctx_hc, true);
+    let mut out_hc = ctx_hc.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+        paint_steam_qam_outer_backdrop(ui.painter(), layout.bounds, layout.panel_rect.left(), s, 1.0, false, true);
+    });
+    out_hc.textures_delta.clear();
+    assert!(!out_hc.shapes.iter().any(|sh| matches!(sh.shape, egui::Shape::Callback(_))),
+        "accessibility.high_contrast must suppress blur callback");
+    assert_eq!(
+        out_hc.shapes.iter().filter(|sh| matches!(&sh.shape,
+            egui::Shape::Rect(r) if r.rect == exposed && r.fill == Color32::from_black_alpha(179))).count(),
+        1,
+        "accessibility.high_contrast must keep single 0.70 pure-black dim fallback"
+    );
+
+    // 3. In-game QAM is strictly `transparent` (zero blur, zero dim veil).
+    let ctx_game = egui::Context::default();
+    let _gl_game = super::steam_ui::modal_backdrop_gl::PowerBackdrop::new(&ctx_game, true);
+    let mut out_game = ctx_game.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+        paint_steam_qam_outer_backdrop(ui.painter(), layout.bounds, layout.panel_rect.left(), s, 1.0, true, false);
+    });
+    out_game.textures_delta.clear();
+    assert!(out_game.shapes.is_empty(), "in-game QAM backdrop must be transparent");
+}
+
+#[cfg(test)]
+#[test]
+fn sh2_qam_has_zero_legacy_tab_split_stock_exclusion_or_redundant_decky_header() {
+    // Source-hygiene invariants: zero per-tab notification split and zero stock exclusion of Decky.
+    let src = include_str!("quick_access.rs");
+    let split_ident = ["d02", "_notification"].concat();
+    let stock_exclusion = ["let stock = matches!(drawer.", "active_steam_tab()"].concat();
+    assert!(!src.contains(&split_ident), "quick_access.rs must not contain per-tab notification blur split");
+    assert!(!src.contains(&stock_exclusion), "quick_access.rs must not exclude Decky from stock Gap12/rail styling");
+
+    // Uniform Gap12 activation & rail color across all Steam tabs (zero jump on Decky).
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let launcher = Rect::from_min_max(full.min, pos2(full.right(), 1080.0 - 41.5 * 1.42));
+    let (layout, s) = rail::compute_calibrated_qam_layout(launcher, 1.495, 1.0, 100, false, 1.0, false);
+    assert!(Gap12::for_surface(full, launcher, 1.0, s, true).is_some());
+
+    // All 6 Valve tabs paint outer header; Decky suppresses the giant outer DECKY heading
+    // so it never stacks above Decky's 48px compact root header / plugin back bar.
+    for &tab in STEAM_RAIL_TABS {
+        #[cfg(target_os = "linux")]
+        let expected_outer_header = tab != SteamRailTab::Decky;
+        #[cfg(not(target_os = "linux"))]
+        let expected_outer_header = true;
+        assert_eq!(tab.paints_outer_qam_header(), expected_outer_header, "tab={tab:?}");
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut focus = Focus::default();
+        focus.current = Some(tab.tab_id());
+        let mut out_cal = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+            let mut clip = clipped_child(ui, layout.panel_rect, layout.panel_rect.intersect(layout.bounds));
+            focus.begin(&clip, None, false);
+            let _ = draw_steam_header_and_rail_calibrated(
+                STEAM_RAIL_TABS,
+                tab,
+                &mut focus,
+                &mut clip,
+                s,
+                layout,
+                true,
+                &SteamSkinPalette::steam_deck_dark(),
+                (0, 0),
+                None,
+                false,
+            );
+        });
+        out_cal.textures_delta.clear();
+        let cal_has_title = out_cal.shapes.iter().any(|sh| matches!(&sh.shape,
+            egui::Shape::Text(t) if t.galley.text().eq_ignore_ascii_case(tab.title())));
+        assert_eq!(cal_has_title, expected_outer_header, "calibrated header mismatch for {tab:?}");
+
+        let mut focus_prof = Focus::default();
+        focus_prof.current = Some(tab.tab_id());
+        let mut out_prof = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+            let mut clip = clipped_child(ui, layout.panel_rect, layout.panel_rect.intersect(layout.bounds));
+            focus_prof.begin(&clip, None, false);
+            let _ = draw_steam_header_and_rail_profile(
+                STEAM_RAIL_TABS,
+                tab,
+                &mut focus_prof,
+                &mut clip,
+                s,
+                layout.content_pane,
+                layout.header_rect,
+                layout.rail_rect,
+                true,
+                &SteamSkinPalette::steam_deck_dark(),
+                (0, 0),
+                Gap12::for_surface(full, launcher, 1.0, s, true),
+                None,
+            );
+        });
+        out_prof.textures_delta.clear();
+        let prof_has_title = out_prof.shapes.iter().any(|sh| matches!(&sh.shape,
+            egui::Shape::Text(t) if t.galley.text().eq_ignore_ascii_case(tab.title())));
+        assert_eq!(prof_has_title, expected_outer_header, "profile header mismatch for {tab:?}");
+    }
 }

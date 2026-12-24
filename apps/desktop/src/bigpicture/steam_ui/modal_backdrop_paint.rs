@@ -6,12 +6,14 @@ use std::{any::Any, sync::Arc};
 
 const D01_DIM: f32 = 0.85;
 const D01_BLUR_CSS_PX: f32 = 3.0;
-const D02_DIM: f32 = 0.70;
-const D02_BLUR_CSS_PX: f32 = 8.0;
-// QA109's settled launcher QAM was softer than the reference. Tune just A04's
-// Gaussian, not the veil or the distinct Power and notification materials.
+/// Verified SteamOS `<BackgroundGlass>` `.darkblur` dim factor (`rgba(0,0,0,0.70)`).
+pub(crate) const BACKGROUND_GLASS_DIM: f32 = 0.70;
+/// Official SteamOS `<BackgroundGlass>` `.Blur` (`backdrop-filter: blur(8px)`) used by Left Main Menu.
+#[allow(dead_code, reason = "shared by main_menu BackgroundGlass and unit tests")]
+pub(crate) const BACKGROUND_GLASS_BLUR_CSS_PX: f32 = 8.0;
+// QA109/QA113 calibrated launcher QAM Gaussian sigma shared uniformly across all 7 QAM tabs.
 const QAM_BLUR_SIGMA_CSS_PX: f32 = 6.0;
-// Keep the larger halo budget for launcher QAM on high-DPI surfaces.
+// Keep the larger halo budget for launcher side drawers on high-DPI surfaces.
 const BASE_RADIUS: usize = 48;
 const MAX_RADIUS: usize = 96;
 #[allow(dead_code, reason = "GPU transport uses the paired taps; CPU raster uses full taps")]
@@ -44,28 +46,6 @@ pub(crate) fn paint_power_backdrop(
     callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
 ) {
     paint_dimmed_backdrop(painter, rect, points_per_css_px, extent, D01_DIM, D01_BLUR_CSS_PX, callback);
-}
-
-/// Notification is D02, not a D01 modal or a second A04 veil. Only the
-/// exposed part of the launcher is visible beside the opaque drawer.
-#[allow(dead_code, reason = "production Glow and shared render regression")]
-pub(crate) fn paint_notification_backdrop(
-    painter: &Painter,
-    bounds: Rect,
-    panel_left: f32,
-    scale: f32,
-    extent: f32,
-    callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
-) {
-    if !bounds.is_finite() || !panel_left.is_finite() {
-        return;
-    }
-    let exposed = Rect::from_min_max(bounds.min,
-        egui::pos2(panel_left.min(bounds.right()), bounds.bottom()));
-    let sample = extent.is_finite() && painter.opacity() >= 0.999;
-    paint_dimmed_backdrop(painter, exposed, scale, extent, D02_DIM, D02_BLUR_CSS_PX, |blur| {
-        if sample { callback(blur) } else { None }
-    });
 }
 
 fn paint_dimmed_backdrop(
@@ -102,12 +82,40 @@ fn paint_dimmed_backdrop(
 }
 
 /// Verified SteamOS launcher QAM dim factor (`rgba(0,0,0,0.70)`, `BackgroundGlass .darkblur`).
-#[allow(dead_code, reason = "shared by QAM overlay painter and headless verification")]
-pub(crate) const QAM_BACKDROP_DIM: f32 = D02_DIM;
+pub(crate) const QAM_BACKDROP_DIM: f32 = BACKGROUND_GLASS_DIM;
 
-/// A04 samples only the exposed launcher to the left of the drawer. The
-/// caller paints its ordinary veil next; no second tint is emitted here.
-#[allow(dead_code, reason = "production Glow and shared render regression")]
+/// Shared outer `<BackgroundGlass>` same-frame Gaussian blur underlay for launcher
+/// side drawers (Right QAM and Left Main Menu), retaining the high-DPI-safe
+/// `MAX_RADIUS = 96` halo budget on strictly the exposed canvas rectangle.
+pub(crate) fn paint_background_glass_blur(
+    painter: &Painter,
+    exposed: Rect,
+    blur_css_px: f32,
+    scale: f32,
+    extent: f32,
+    callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
+) {
+    if !exposed.is_finite()
+        || !blur_css_px.is_finite()
+        || blur_css_px <= 0.0
+        || !extent.is_finite()
+        || !scale.is_finite()
+        || scale <= 0.0
+        || painter.opacity() < 0.999
+    {
+        return;
+    }
+    let rect = exposed.intersect(painter.clip_rect());
+    let sigma_points = blur_css_px * scale * extent.clamp(0.0, 1.0);
+    if rect.is_positive() && sigma_points > 0.0 && sigma_points.is_finite() {
+        if let Some(callback) = callback(BackdropBlur { sigma_points, launcher_qam: true }) {
+            painter.with_clip_rect(rect).add(egui::PaintCallback { rect, callback });
+        }
+    }
+}
+
+/// Samples only the exposed launcher to the left of the right QAM drawer using
+/// the unified `<BackgroundGlass>` blur helper (`QAM_BLUR_SIGMA_CSS_PX = 6.0 CSS px`).
 pub(crate) fn paint_launcher_qam_underlay(
     painter: &Painter,
     bounds: Rect,
@@ -116,26 +124,20 @@ pub(crate) fn paint_launcher_qam_underlay(
     extent: f32,
     callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
 ) {
-    if !bounds.is_finite() || !panel_left.is_finite() || !extent.is_finite()
-        || !scale.is_finite() || scale <= 0.0 || painter.opacity() < 0.999
-    {
+    if !bounds.is_finite() || !panel_left.is_finite() {
         return;
     }
-    let rect = Rect::from_min_max(
-        bounds.min, egui::pos2(panel_left.min(bounds.right()), bounds.bottom()),
-    ).intersect(painter.clip_rect());
-    let sigma_points = QAM_BLUR_SIGMA_CSS_PX * scale * extent.clamp(0.0, 1.0);
-    if rect.is_positive() && sigma_points > 0.0 && sigma_points.is_finite() {
-        if let Some(callback) = callback(BackdropBlur { sigma_points, launcher_qam: true }) {
-            painter.with_clip_rect(rect).add(egui::PaintCallback { rect, callback });
-        }
-    }
+    let exposed = Rect::from_min_max(
+        bounds.min,
+        egui::pos2(panel_left.min(bounds.right()), bounds.bottom()),
+    );
+    paint_background_glass_blur(painter, exposed, QAM_BLUR_SIGMA_CSS_PX, scale, extent, callback);
 }
 
-/// Shared launcher QAM left-backdrop helper combining the QA113-verified
-/// `QAM_BLUR_SIGMA_CSS_PX` (`6.0 CSS px`) Gaussian underlay callback with the
-/// exact `0.70` dark veil in strict paint order (`blur -> veil`).
-#[allow(dead_code, reason = "shared by production QAM overlay and headless capture")]
+/// Unified outer `<BackgroundGlass>` launcher QAM backdrop (`sp.js` Mod 13434 / 70240)
+/// used identically across all 7 QAM tabs and all Decky subpages: emits the single
+/// invariant Gaussian blur underlay followed by one pure-black `rgba(0,0,0,0.70)` dim
+/// veil strictly on the exposed left canvas (`blur -> dim`).
 pub(crate) fn paint_launcher_qam_backdrop(
     painter: &Painter,
     bounds: Rect,
@@ -339,14 +341,19 @@ mod tests {
     }
 
     #[test]
-    fn notification_d02_has_one_exposed_dim_and_its_own_blur() {
+    fn background_glass_qam_and_main_menu_share_high_dpi_kernel_and_single_dim() {
         let ctx = egui::Context::default();
         let bounds = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 80.0));
         let exposed = Rect::from_min_max(bounds.min, egui::pos2(60.0, 80.0));
-        for (supported, extent, alpha, sigma) in [(true, 1.0, 179, 8.0), (false, 1.0, 179, 8.0), (true, 0.5, 89, 4.0)] {
+        for (supported, extent, alpha, sigma) in [
+            (true, 1.0, 179, QAM_BLUR_SIGMA_CSS_PX),
+            (false, 1.0, 179, QAM_BLUR_SIGMA_CSS_PX),
+            (true, 0.5, 89, QAM_BLUR_SIGMA_CSS_PX * 0.5),
+        ] {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                paint_notification_backdrop(ui.painter(), bounds, 60.0, 1.0, extent, |blur| {
+                paint_launcher_qam_backdrop(ui.painter(), bounds, 60.0, 1.0, extent, |blur| {
                     assert_eq!(blur.sigma_points, sigma);
+                    assert!(blur.launcher_qam);
                     supported.then(|| Arc::new(blur) as Arc<dyn Any + Send + Sync>)
                 });
             });
@@ -383,6 +390,28 @@ mod tests {
                 }
             }
         }
+
+        // Left Main Menu shares the exact same BackgroundGlass helper at 8.0 CSS px on right exposed rect.
+        let right_exposed = Rect::from_min_max(egui::pos2(30.0, 0.0), egui::pos2(100.0, 80.0));
+        let mut menu_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_background_glass_blur(
+                ui.painter(),
+                right_exposed,
+                BACKGROUND_GLASS_BLUR_CSS_PX,
+                1.42,
+                1.0,
+                |blur| {
+                    assert!((blur.sigma_points - 8.0 * 1.42).abs() < 1e-4);
+                    assert!(blur.launcher_qam, "side drawers share MAX_RADIUS=96 high-DPI halo");
+                    Some(Arc::new(blur) as Arc<dyn Any + Send + Sync>)
+                },
+            );
+        });
+        menu_out.textures_delta.clear();
+        assert_eq!(
+            menu_out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Callback(c) if c.rect == right_exposed)).count(),
+            1
+        );
     }
 
     #[test]

@@ -137,17 +137,29 @@ pub(crate) fn draw_navigation(
     hit.is_some_and(|h| h.activated).then_some(target)
 }
 
+pub(crate) fn display_scaling_heading_for(lang: i18n::Lang) -> &'static str {
+    match lang {
+        i18n::Lang::SimplifiedChinese => "内置屏幕 显示缩放",
+        _ => "Built-in Display Scaling",
+    }
+}
+
+pub(crate) fn display_scaling_heading() -> &'static str {
+    display_scaling_heading_for(i18n::language())
+}
+
 /// Interactive state for the canonical SteamOS Quick Settings 4-section layout
 /// (`亮度` / `音频(音量+麦克风)` / `其他(飞行模式/Wi-Fi/蓝牙/夜间模式)` / `内置屏幕 显示缩放`),
 /// painted through the shared [`panel_paint`] engine (`HL_DRIFT = 0`) with whole-row
 /// bottom-clipping protection above the global footer bar.
-#[allow(dead_code, reason = "shared production Quick Settings layout ready for quick_access.rs")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QuickSettingsSectionsModel {
-    pub brightness: f32,
-    pub volume: f32,
+    pub brightness_pct: u8,
+    pub can_set_brightness: bool,
+    pub volume_pct: u8,
     pub volume_muted: bool,
-    pub microphone: Option<f32>,
+    pub can_set_volume: bool,
+    pub microphone_pct: Option<u8>,
     pub airplane_mode: bool,
     pub wifi_enabled: bool,
     pub bluetooth_enabled: bool,
@@ -155,12 +167,14 @@ pub(crate) struct QuickSettingsSectionsModel {
     pub auto_scale_ui: bool,
 }
 
-#[allow(dead_code, reason = "typed intents emitted by draw_quick_settings_sections")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QuickSettingsSectionIntent {
-    ToggleAirplaneMode,
-    ToggleWifi,
-    ToggleBluetooth,
+    SetBrightness(u8),
+    SetVolume(u8),
+    SetMicrophone(u8),
+    ToggleAirplaneMode(bool),
+    ToggleWifi(bool),
+    ToggleBluetooth(bool),
     ToggleNightMode,
     ToggleAutoScaleUi,
 }
@@ -168,11 +182,12 @@ pub(crate) enum QuickSettingsSectionIntent {
 /// Render the canonical 4-section SteamOS Quick Settings controls using the single
 /// shared [`panel_paint`] geometry (`1.42×` calibrated scale, `42.5 CSS px` toggles,
 /// `44 CSS px` sliders, whole-row bottom-clip guard). Returns `(next_y, intent)`.
-#[allow(dead_code, reason = "shared production Quick Settings layout ready for quick_access.rs")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_quick_settings_sections(
     ui: &Ui,
     focus: &mut Focus,
+    step_item: Option<Id>,
+    step_delta: i32,
     content_pane: Rect,
     viewport: Rect,
     start_y: f32,
@@ -190,8 +205,13 @@ pub(crate) fn draw_quick_settings_sections(
         content_pane.left() + pad_l,
         (content_pane.right() - pad_r).max(content_pane.left() + pad_l),
     );
-    let clip = viewport.intersect(ui.clip_rect());
     let active = active && ui.is_enabled();
+    let clip = if active {
+        viewport.intersect(ui.clip_rect())
+    } else {
+        Rect::NOTHING
+    };
+    let ui_clip = ui.clip_rect();
     let mut y = start_y;
     let mut intent = None;
 
@@ -200,171 +220,225 @@ pub(crate) fn draw_quick_settings_sections(
             egui::pos2(span.min, *y),
             egui::pos2(span.max, *y + panel_paint::SECTION_HEADER_HEIGHT_CSS * s),
         );
-        if let Some(vis) = rail::visible_whole_row(r, viewport, ui.clip_rect(), allow_partial_bottom) {
+        if let Some(vis) = rail::visible_whole_row(r, viewport, ui_clip, allow_partial_bottom) {
             panel_paint::paint_qam_section_header(&ui.painter().with_clip_rect(vis), r, title, s);
         }
         *y = r.bottom() + panel_paint::SECTION_HEADER_GAP_CSS * s;
     };
 
-    // 1. 亮度
-    section(&mut y, t!("Brightness"));
-    {
+    let draw_slider = |y: &mut f32,
+                       focus: &mut Focus,
+                       key: &'static str,
+                       icon: QamRowIcon,
+                       pct: u8,
+                       min_pct: u8,
+                       writable: bool|
+     -> Option<u8> {
         let rect = Rect::from_min_max(
-            egui::pos2(content_pane.left(), y),
-            egui::pos2(content_pane.right(), y + panel_paint::SLIDER_ROW_HEIGHT_CSS * s),
+            egui::pos2(content_pane.left(), *y),
+            egui::pos2(content_pane.right(), *y + panel_paint::SLIDER_ROW_HEIGHT_CSS * s),
         );
-        let id = row_id("brightness");
+        *y = rect.bottom();
+        let id = row_id(key);
         focus.mark_steppable(id);
-        let hit = active.then(|| focus.item(ui, id, rect, clip, place));
-        let focused = hit.as_ref().is_some_and(|h| h.focused);
-        if focused {
+        let hit = focus.item(ui, id, rect, clip, place);
+        if hit.focused {
             focus.hide_ring();
         }
-        if let Some(vis) = rail::visible_whole_row(rect, viewport, ui.clip_rect(), allow_partial_bottom) {
-            panel_paint::paint_qam_slider_row(
-                &ui.painter().with_clip_rect(vis),
-                rect,
-                span,
-                QamRowIcon::BrightnessSun,
-                model.brightness,
-                focused,
-                true,
-                s,
-            );
+        let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
+        let pct = pct.min(100);
+        let frac = f32::from(pct) / 100.0;
+        let track = panel_paint::paint_qam_slider_row(
+            &ui.painter().with_clip_rect(visible),
+            rect,
+            span,
+            icon,
+            frac,
+            hit.focused,
+            true,
+            s,
+        );
+        if !(active && writable) {
+            return None;
         }
-        y = rect.bottom() + panel_paint::SECTION_GAP_CSS * s;
+        let pointer_dragging =
+            ui.rect_contains_pointer(visible) && ui.input(|i| i.pointer.primary_down());
+        let pointer = hit
+            .response
+            .as_ref()
+            .filter(|r| r.clicked() || pointer_dragging)
+            .and_then(|r| r.interact_pointer_pos())
+            .or_else(|| {
+                pointer_dragging
+                    .then(|| ui.input(|i| i.pointer.interact_pos()))
+                    .flatten()
+            });
+        if let Some(pos) = pointer
+            && rect.contains(pos)
+        {
+            let thumb_r = (panel_paint::SLIDER_HANDLE_DIAMETER_CSS * 0.5) * s;
+            let travel_min = (track.left() + thumb_r).min(track.center().x);
+            let travel_max = (track.right() - thumb_r).max(travel_min);
+            let f = ((pos.x - travel_min) / (travel_max - travel_min).max(1.0)).clamp(0.0, 1.0);
+            let next = (f * 100.0).round() as u8;
+            focus.current = Some(id);
+            focus.by_pointer = true;
+            return Some(next.clamp(min_pct, 100)).filter(|&v| v != pct);
+        }
+        let delta = if step_item == Some(id) { step_delta } else { 0 };
+        if delta == 0 {
+            return None;
+        }
+        let next = (i32::from(pct) + 5 * delta.signum()).clamp(i32::from(min_pct), 100) as u8;
+        (next != pct).then_some(next)
+    };
+
+    let draw_toggle = |y: &mut f32,
+                       focus: &mut Focus,
+                       key: &'static str,
+                       icon: QamRowIcon,
+                       label: &str,
+                       on: bool|
+     -> Option<bool> {
+        let rect = Rect::from_min_max(
+            egui::pos2(content_pane.left(), *y),
+            egui::pos2(content_pane.right(), *y + panel_paint::TOGGLE_ROW_HEIGHT_CSS * s),
+        );
+        *y = rect.bottom();
+        let id = row_id(key);
+        let hit = focus.item(ui, id, rect, clip, place);
+        if hit.focused {
+            focus.hide_ring();
+        }
+        let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
+        panel_paint::paint_qam_toggle_row(
+            &ui.painter().with_clip_rect(visible),
+            rect,
+            span,
+            icon,
+            label,
+            on,
+            hit.focused,
+            true,
+            s,
+        );
+        (active && hit.activated).then_some(!on)
+    };
+
+    // 1. 亮度
+    section(&mut y, t!("Brightness"));
+    if let Some(next) = draw_slider(
+        &mut y,
+        focus,
+        "brightness",
+        QamRowIcon::BrightnessSun,
+        model.brightness_pct,
+        5,
+        model.can_set_brightness,
+    ) {
+        intent = Some(Intent::SetBrightness(next));
     }
+    y += panel_paint::SECTION_GAP_CSS * s;
 
     // 2. 音频 (音量 + 可选麦克风)
     section(&mut y, t!("Audio"));
+    let vol_icon = if model.volume_muted {
+        QamRowIcon::VolumeMuted
+    } else {
+        QamRowIcon::VolumeSpeaker
+    };
+    if let Some(next) = draw_slider(
+        &mut y,
+        focus,
+        "volume",
+        vol_icon,
+        model.volume_pct,
+        0,
+        model.can_set_volume,
+    ) && intent.is_none()
     {
-        let rect = Rect::from_min_max(
-            egui::pos2(content_pane.left(), y),
-            egui::pos2(content_pane.right(), y + panel_paint::SLIDER_ROW_HEIGHT_CSS * s),
-        );
-        let id = row_id("volume");
-        focus.mark_steppable(id);
-        let hit = active.then(|| focus.item(ui, id, rect, clip, place));
-        let focused = hit.as_ref().is_some_and(|h| h.focused);
-        if focused {
-            focus.hide_ring();
-        }
-        if let Some(vis) = rail::visible_whole_row(rect, viewport, ui.clip_rect(), allow_partial_bottom) {
-            let icon = if model.volume_muted {
-                QamRowIcon::VolumeMuted
-            } else {
-                QamRowIcon::VolumeSpeaker
-            };
-            panel_paint::paint_qam_slider_row(
-                &ui.painter().with_clip_rect(vis),
-                rect,
-                span,
-                icon,
-                model.volume,
-                focused,
-                true,
-                s,
-            );
-        }
-        y = rect.bottom();
-
-        if let Some(mic) = model.microphone {
-            let mic_rect = Rect::from_min_max(
-                egui::pos2(content_pane.left(), y),
-                egui::pos2(content_pane.right(), y + panel_paint::SLIDER_ROW_HEIGHT_CSS * s),
-            );
-            let mic_id = row_id("microphone");
-            focus.mark_steppable(mic_id);
-            let hit = active.then(|| focus.item(ui, mic_id, mic_rect, clip, place));
-            let focused = hit.as_ref().is_some_and(|h| h.focused);
-            if focused {
-                focus.hide_ring();
-            }
-            if let Some(vis) = rail::visible_whole_row(mic_rect, viewport, ui.clip_rect(), allow_partial_bottom) {
-                panel_paint::paint_qam_slider_row(
-                    &ui.painter().with_clip_rect(vis),
-                    mic_rect,
-                    span,
-                    QamRowIcon::Microphone,
-                    mic,
-                    focused,
-                    true,
-                    s,
-                );
-            }
-            y = mic_rect.bottom();
-        }
-        y += panel_paint::SECTION_GAP_CSS * s;
+        intent = Some(Intent::SetVolume(next));
     }
+    if let Some(mic_pct) = model.microphone_pct
+        && let Some(next) = draw_slider(
+            &mut y,
+            focus,
+            "microphone",
+            QamRowIcon::Microphone,
+            mic_pct,
+            0,
+            true,
+        )
+        && intent.is_none()
+    {
+        intent = Some(Intent::SetMicrophone(next));
+    }
+    y += panel_paint::SECTION_GAP_CSS * s;
 
     // 3. 其他 (飞行模式 / Wi-Fi / 蓝牙 / 夜间模式)
     section(&mut y, t!("Other"));
-    for (key, icon, label, on, action) in [
-        ("system-airplane", QamRowIcon::Airplane, t!("Airplane mode"), model.airplane_mode, Intent::ToggleAirplaneMode),
-        ("system-wifi", QamRowIcon::Wifi, t!("Wi-Fi"), model.wifi_enabled, Intent::ToggleWifi),
-        ("system-bluetooth", QamRowIcon::Bluetooth, t!("Bluetooth"), model.bluetooth_enabled, Intent::ToggleBluetooth),
-        ("night-mode", QamRowIcon::NightMode, t!("Night mode"), model.night_mode, Intent::ToggleNightMode),
-    ] {
-        let rect = Rect::from_min_max(
-            egui::pos2(content_pane.left(), y),
-            egui::pos2(content_pane.right(), y + panel_paint::TOGGLE_ROW_HEIGHT_CSS * s),
-        );
-        let id = row_id(key);
-        let hit = active.then(|| focus.item(ui, id, rect, clip, place));
-        let focused = hit.as_ref().is_some_and(|h| h.focused);
-        if focused {
-            focus.hide_ring();
-        }
-        if let Some(vis) = rail::visible_whole_row(rect, viewport, ui.clip_rect(), allow_partial_bottom) {
-            panel_paint::paint_qam_toggle_row(
-                &ui.painter().with_clip_rect(vis),
-                rect,
-                span,
-                icon,
-                label,
-                on,
-                focused,
-                true,
-                s,
-            );
-            if intent.is_none() && hit.is_some_and(|h| h.activated) {
-                intent = Some(action);
-            }
-        }
-        y = rect.bottom();
+    if let Some(next) = draw_toggle(
+        &mut y,
+        focus,
+        "system-airplane",
+        QamRowIcon::Airplane,
+        t!("Airplane mode"),
+        model.airplane_mode,
+    ) && intent.is_none()
+    {
+        intent = Some(Intent::ToggleAirplaneMode(next));
+    }
+    if let Some(next) = draw_toggle(
+        &mut y,
+        focus,
+        "system-wifi",
+        QamRowIcon::Wifi,
+        t!("Wi-Fi"),
+        model.wifi_enabled,
+    ) && intent.is_none()
+    {
+        intent = Some(Intent::ToggleWifi(next));
+    }
+    if let Some(next) = draw_toggle(
+        &mut y,
+        focus,
+        "system-bluetooth",
+        QamRowIcon::Bluetooth,
+        t!("Bluetooth"),
+        model.bluetooth_enabled,
+    ) && intent.is_none()
+    {
+        intent = Some(Intent::ToggleBluetooth(next));
+    }
+    if draw_toggle(
+        &mut y,
+        focus,
+        "night-mode",
+        QamRowIcon::NightMode,
+        t!("Night mode"),
+        model.night_mode,
+    )
+    .is_some()
+        && intent.is_none()
+    {
+        intent = Some(Intent::ToggleNightMode);
     }
     y += panel_paint::SECTION_GAP_CSS * s;
 
     // 4. 内置屏幕 显示缩放 (自动缩放 UI)
-    section(&mut y, t!("Display"));
+    section(&mut y, display_scaling_heading());
+    if draw_toggle(
+        &mut y,
+        focus,
+        "auto-scale-ui",
+        QamRowIcon::None,
+        t!("Automatically scale UI"),
+        model.auto_scale_ui,
+    )
+    .is_some()
+        && intent.is_none()
     {
-        let rect = Rect::from_min_max(
-            egui::pos2(content_pane.left(), y),
-            egui::pos2(content_pane.right(), y + panel_paint::TOGGLE_ROW_HEIGHT_CSS * s),
-        );
-        let id = row_id("auto-scale-ui");
-        let hit = active.then(|| focus.item(ui, id, rect, clip, place));
-        let focused = hit.as_ref().is_some_and(|h| h.focused);
-        if focused {
-            focus.hide_ring();
-        }
-        if let Some(vis) = rail::visible_whole_row(rect, viewport, ui.clip_rect(), allow_partial_bottom) {
-            panel_paint::paint_qam_toggle_row(
-                &ui.painter().with_clip_rect(vis),
-                rect,
-                span,
-                QamRowIcon::None,
-                t!("Automatically scale UI"),
-                model.auto_scale_ui,
-                focused,
-                true,
-                s,
-            );
-            if intent.is_none() && hit.is_some_and(|h| h.activated) {
-                intent = Some(Intent::ToggleAutoScaleUi);
-            }
-        }
-        y = rect.bottom();
+        intent = Some(Intent::ToggleAutoScaleUi);
     }
 
     (y, intent)
@@ -378,14 +452,19 @@ mod tests {
 
     #[test]
     fn quick_settings_sections_fit_cleanly_at_1080p_1_42x_without_bottom_clip() {
+        assert_eq!(display_scaling_heading_for(i18n::Lang::SimplifiedChinese), "内置屏幕 显示缩放");
+        assert_eq!(display_scaling_heading_for(i18n::Lang::English), "Built-in Display Scaling");
+
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let launcher = Rect::from_min_max(screen.min, egui::pos2(screen.right(), 1080.0 - 40.0 * 1.42));
         let (layout, s) = rail::compute_calibrated_qam_layout(launcher, 1.495, 1.0, 100, false, 1.0, false);
         let model = QuickSettingsSectionsModel {
-            brightness: 0.48,
-            volume: 0.10,
+            brightness_pct: 48,
+            can_set_brightness: true,
+            volume_pct: 10,
             volume_muted: false,
-            microphone: Some(0.77),
+            can_set_volume: true,
+            microphone_pct: Some(77),
             airplane_mode: false,
             wifi_enabled: true,
             bluetooth_enabled: false,
@@ -402,6 +481,8 @@ mod tests {
             (end_y, intent) = draw_quick_settings_sections(
                 ui,
                 &mut focus,
+                None,
+                0,
                 layout.content_pane,
                 layout.viewport,
                 layout.panel_rect.top() + panel_paint::BODY_TOP_CSS * s,
@@ -413,7 +494,7 @@ mod tests {
             );
         });
         out.textures_delta.clear();
-        assert_eq!(intent, Some(QuickSettingsSectionIntent::ToggleWifi));
+        assert_eq!(intent, Some(QuickSettingsSectionIntent::ToggleWifi(false)));
         assert!(end_y <= layout.viewport.bottom(), "end_y={end_y} exceeded viewport bottom {}", layout.viewport.bottom());
         assert!(layout.panel_rect.bottom() - end_y >= 80.0, "expected ample clearance above footer");
     }
