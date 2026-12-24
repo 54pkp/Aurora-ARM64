@@ -8,13 +8,27 @@ const D01_DIM: f32 = 0.85;
 const D01_BLUR_CSS_PX: f32 = 3.0;
 const D02_DIM: f32 = 0.70;
 const D02_BLUR_CSS_PX: f32 = 8.0;
-const MAX_RADIUS: usize = 48;
+// Power/D02 retain their original budget; launcher QAM supports real high-DPI
+// surfaces without silently dropping a well-formed 8-CSS-pixel request.
+const BASE_RADIUS: usize = 48;
+const MAX_RADIUS: usize = 96;
 #[allow(dead_code, reason = "GPU transport uses the paired taps; CPU raster uses full taps")]
 pub(crate) const MAX_PAIRS: usize = MAX_RADIUS / 2 + 1;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BackdropBlur {
-    pub sigma_points: f32,
+    sigma_points: f32,
+    launcher_qam: bool,
+}
+
+impl BackdropBlur {
+    pub(crate) fn kernel(self, pixels_per_point: f32) -> Option<BlurKernel> {
+        if self.launcher_qam {
+            BlurKernel::launcher_qam(self.sigma_points, pixels_per_point)
+        } else {
+            BlurKernel::new(self.sigma_points, pixels_per_point)
+        }
+    }
 }
 
 pub(crate) fn paint_power_backdrop(
@@ -70,7 +84,7 @@ fn paint_dimmed_backdrop(
     let p = painter.with_clip_rect(rect);
     let sigma_points = blur_css_px * points_per_css_px * extent;
     if sigma_points.is_finite() && sigma_points > 0.0 {
-        if let Some(callback) = callback(BackdropBlur { sigma_points }) {
+        if let Some(callback) = callback(BackdropBlur { sigma_points, launcher_qam: false }) {
             p.add(egui::PaintCallback { rect, callback });
         }
     }
@@ -103,7 +117,7 @@ pub(crate) fn paint_launcher_qam_underlay(
     ).intersect(painter.clip_rect());
     let sigma_points = 8.0 * scale * extent.clamp(0.0, 1.0);
     if rect.is_positive() && sigma_points > 0.0 && sigma_points.is_finite() {
-        if let Some(callback) = callback(BackdropBlur { sigma_points }) {
+        if let Some(callback) = callback(BackdropBlur { sigma_points, launcher_qam: true }) {
             painter.with_clip_rect(rect).add(egui::PaintCallback { rect, callback });
         }
     }
@@ -122,12 +136,20 @@ pub(crate) struct BlurKernel {
 }
 impl BlurKernel {
     pub fn new(sigma_points: f32, ppp: f32) -> Option<Self> {
+        Self::with_radius_limit(sigma_points, ppp, BASE_RADIUS)
+    }
+
+    pub fn launcher_qam(sigma_points: f32, ppp: f32) -> Option<Self> {
+        Self::with_radius_limit(sigma_points, ppp, MAX_RADIUS)
+    }
+
+    fn with_radius_limit(sigma_points: f32, ppp: f32, limit: usize) -> Option<Self> {
         let sigma = sigma_points * ppp;
         if !sigma.is_finite()
             || !ppp.is_finite()
             || ppp <= 0.0
             || sigma < 0.25
-            || sigma * 3.0 > MAX_RADIUS as f32
+            || sigma * 3.0 > limit as f32
         {
             return None;
         }
@@ -302,7 +324,7 @@ mod tests {
                     egui::Shape::Rect(r) if r.rect == exposed)).unwrap();
                 assert!(*i < dim);
                 let blur = mark.callback.downcast_ref::<BackdropBlur>().unwrap();
-                let kernel = BlurKernel::new(blur.sigma_points, 1.0).unwrap();
+                let kernel = blur.kernel(1.0).unwrap();
                 let mut frame = vec![255u8; 100 * 80 * 4];
                 for row in frame.chunks_exact_mut(100 * 4) {
                     for pixel in row[..30 * 4].chunks_exact_mut(4) {
@@ -358,7 +380,7 @@ mod tests {
                 assert_eq!(effective.max, egui::pos2(left, clip.bottom()));
                 let blur = marker.callback.downcast_ref::<BackdropBlur>().unwrap();
                 assert_eq!(blur.sigma_points, sigma);
-                let k = BlurKernel::new(blur.sigma_points, 1.0).unwrap();
+                let k = blur.kernel(1.0).unwrap();
                 let mut frame = vec![255; 80 * 50 * 4];
                 for row in frame.chunks_exact_mut(80 * 4) { row[..25 * 4].fill(0); }
                 let before = frame.clone();
@@ -413,4 +435,19 @@ mod tests {
         assert!(blur_rgba8(&mut frame, w, h, clip, &k));
         assert!(frame.iter().all(|&v| v == 72));
     }
+}
+
+#[test]
+fn qam_high_dpi_retains_exact_sigma_within_bounded_halo() {
+    let marker = BackdropBlur { sigma_points: 8.0, launcher_qam: true };
+    for ppp in [2.0, 2.5, 3.0, 4.0] {
+        let k = marker.kernel(ppp).unwrap();
+        assert_eq!(k.radius, (24.0 * ppp).ceil() as usize);
+        let sum = k.weights[0] + 2.0 * k.weights[1..=k.radius].iter().sum::<f32>();
+        assert!((sum - 1.0).abs() < 2e-6);
+        assert!((k.weights[1] / k.weights[0] - (-0.5 / (8.0 * ppp).powi(2)).exp()).abs() < 2e-6);
+    }
+    assert!(BlurKernel::new(8.0, 2.5).is_none());
+    assert!(BlurKernel::launcher_qam(8.0, 4.01).is_none());
+    assert!(BlurKernel::launcher_qam(8.0, f32::NAN).is_none());
 }

@@ -432,7 +432,7 @@ impl Frame {
                     if let Some(blur) = mark.callback.downcast_ref::<modal_backdrop_paint::BackdropBlur>() {
                         let rect = mark.rect.intersect(*clip_rect);
                         let rect = Rect::from_min_max(rect.min * dpr, rect.max * dpr).intersect(screen);
-                        let kernel = modal_backdrop_paint::BlurKernel::new(blur.sigma_points, dpr)
+                        let kernel = blur.kernel(dpr)
                             .ok_or("invalid diagnostic Power blur radius")?;
                         if !modal_backdrop_paint::blur_rgba8(&mut self.rgba, WIDTH, HEIGHT, rect, &kernel) {
                             return Err("invalid diagnostic Power blur clip");

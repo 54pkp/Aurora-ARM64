@@ -7,7 +7,103 @@ use eframe::{
     glow::{self, HasContext},
 };
 use egui::{Context, Id, PaintCallbackInfo, Painter, Rect, ViewportId};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicU32, Ordering},
+};
+
+#[derive(Clone, Copy, Debug)]
+#[repr(u8)]
+enum Pass {
+    NoRoot,
+    NoGlow,
+    Kernel,
+    Context,
+    Resources,
+    WrongTarget,
+    Bounds,
+    ReadBuffer,
+    Texture,
+    Copy,
+    ColorEncoding,
+    Resolve,
+    Horizontal,
+    Vertical,
+    Copied,
+    Blitted,
+}
+
+fn qam_trace(pass: Pass, info: Option<([u32; 2], f32)>) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    if !*ENABLED.get_or_init(|| {
+        std::env::var_os("AURORA_QAM_BACKDROP_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
+    }) {
+        return;
+    }
+    let bit = 1 << pass as u8;
+    if SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        if let Some((size, ppp)) = info {
+            eprintln!("aurora-qam-backdrop {pass:?} surface={size:?} ppp={ppp}");
+        } else {
+            eprintln!("aurora-qam-backdrop {pass:?}");
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Surface {
+    Power,
+    Notification,
+    LauncherQam,
+}
+
+impl Surface {
+    fn qam(self) -> bool {
+        matches!(self, Self::LauncherQam)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Capture {
+    CopyOnly,
+    TryCopyThenBlit,
+    BlitOnly,
+}
+
+// Blit is available on the same GL3/GLES3 path as the existing two-pass
+// shader. On ES, a resolve still has to satisfy the driver's format rules.
+fn capture_strategy(qam: bool, samples: i32) -> Option<Capture> {
+    match (qam, samples > 0) {
+        (false, true) => None,
+        (false, false) => Some(Capture::CopyOnly),
+        (true, true) => Some(Capture::BlitOnly),
+        (true, false) => Some(Capture::TryCopyThenBlit),
+    }
+}
+
+fn same_draw_read_buffer(draw: u32, read: u32, qam: bool, embedded: bool) -> Option<u32> {
+    if draw == glow::NONE {
+        return None;
+    }
+    if draw == read
+        || qam
+            && (draw == glow::BACK
+                || !embedded
+                    && matches!(
+                        draw,
+                        glow::FRONT
+                            | glow::FRONT_LEFT
+                            | glow::FRONT_RIGHT
+                            | glow::BACK_LEFT
+                            | glow::BACK_RIGHT
+                    ))
+    {
+        Some(draw)
+    } else {
+        None
+    }
+}
 
 #[derive(Default)]
 struct Cache {
@@ -47,7 +143,9 @@ impl PowerBackdrop {
         let Some(state) = self.0.take() else { return };
         let Ok(mut cache) = state.lock() else { return };
         cache.failed = true;
-        let Some(resources) = cache.resources.take() else { return };
+        let Some(resources) = cache.resources.take() else {
+            return;
+        };
         if let Some(gl) = gl.filter(|gl| *gl as *const _ as usize == cache.owner) {
             // eframe invokes on_exit with this painter context current.
             unsafe { resources.destroy(gl) };
@@ -63,15 +161,21 @@ pub(crate) fn paint_power_backdrop(
     active: bool,
 ) {
     shared::paint_power_backdrop(p, rect, picture_scale, extent, |blur| {
-        active.then(|| same_frame_callback(p, true, blur)).flatten()
+        active
+            .then(|| same_frame_callback(p, Surface::Power, blur))
+            .flatten()
     });
 }
 
 pub(crate) fn paint_notification_backdrop(
-    p: &Painter, bounds: Rect, panel_left: f32, scale: f32, extent: f32,
+    p: &Painter,
+    bounds: Rect,
+    panel_left: f32,
+    scale: f32,
+    extent: f32,
 ) {
     shared::paint_notification_backdrop(p, bounds, panel_left, scale, extent, |blur| {
-        same_frame_callback(p, false, blur)
+        same_frame_callback(p, Surface::Notification, blur)
     });
 }
 
@@ -83,26 +187,44 @@ pub(crate) fn paint_launcher_qam_underlay(
     extent: f32,
 ) {
     shared::paint_launcher_qam_underlay(p, bounds, panel_left, scale, extent, |blur| {
-        same_frame_callback(p, false, blur)
+        same_frame_callback(p, Surface::LauncherQam, blur)
     });
 }
 
 fn same_frame_callback(
     p: &Painter,
-    power: bool,
+    surface: Surface,
     blur: BackdropBlur,
 ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+    let qam = surface.qam();
     if p.ctx().viewport_id() != ViewportId::ROOT {
+        if qam {
+            qam_trace(Pass::NoRoot, None);
+        }
         return None;
     }
-    let state = p.ctx().data(|d| d.get_temp::<State>(key(power)))?;
+    let Some(state) = p
+        .ctx()
+        .data(|d| d.get_temp::<State>(key(matches!(surface, Surface::Power))))
+    else {
+        if qam {
+            qam_trace(Pass::NoGlow, None);
+        }
+        return None;
+    };
     Some(Arc::new(CallbackFn::new(move |info, painter| {
-        let Some(kernel) = BlurKernel::new(blur.sigma_points, info.pixels_per_point) else {
-            return;
+        let kernel = blur.kernel(info.pixels_per_point);
+        let metrics = (info.screen_size_px, info.pixels_per_point);
+        let pass = match (kernel, state.lock()) {
+            (Some(kernel), Ok(mut state)) => {
+                // Glow is drawing this window right now, before the veil/panel.
+                unsafe { state.paint(painter.gl(), info, &kernel, qam) }
+            }
+            (None, _) => Pass::Kernel,
+            (_, Err(_)) => Pass::Context,
         };
-        if let Ok(mut state) = state.lock() {
-            // The callback runs on the actual active Glow painter thread.
-            unsafe { state.paint(painter.gl(), info, &kernel) };
+        if qam {
+            qam_trace(pass, Some(metrics));
         }
     })))
 }
@@ -201,34 +323,139 @@ impl Resources {
             }
         }
     }
+    unsafe fn copy_underlay(
+        gl: &glow::Context,
+        source: glow::Texture,
+        fbo: glow::Framebuffer,
+        [x, y, w, h]: [i32; 4],
+        strategy: Capture,
+        qam: bool,
+    ) -> Result<bool, Pass> {
+        unsafe {
+            // Root's selected draw buffer may differ from the default read
+            // selector. Never sample FRONT just because it happens to be bound.
+            let previous = gl.get_parameter_i32(glow::READ_BUFFER) as u32;
+            let draw = gl.get_parameter_i32(glow::DRAW_BUFFER0) as u32;
+            let wanted = same_draw_read_buffer(draw, previous, qam, gl.version().is_embedded)
+                .ok_or(Pass::ReadBuffer)?;
+            let changed = wanted != previous;
+            if changed {
+                gl.read_buffer(wanted);
+            }
+            let sampled = (|| {
+                if gl.get_error() != glow::NO_ERROR {
+                    return Err(Pass::ReadBuffer);
+                }
+                if strategy != Capture::BlitOnly {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(source));
+                    gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, x, y, x, y, w, h);
+                    if gl.get_error() == glow::NO_ERROR {
+                        return Ok(false);
+                    }
+                }
+                if strategy == Capture::CopyOnly {
+                    return Err(Pass::Copy);
+                }
+                // A blit can linearize sRGB. Only use this path when the
+                // default attachment reports a linear encoding.
+                let attachment = if gl.version().is_embedded {
+                    glow::BACK
+                } else {
+                    match wanted {
+                        glow::FRONT => glow::FRONT_LEFT,
+                        glow::BACK => glow::BACK_LEFT,
+                        exact => exact,
+                    }
+                };
+                let encoding = gl.get_framebuffer_attachment_parameter_i32(
+                    glow::READ_FRAMEBUFFER,
+                    attachment,
+                    glow::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING,
+                ) as u32;
+                if gl.get_error() != glow::NO_ERROR || encoding != glow::LINEAR {
+                    return Err(Pass::ColorEncoding);
+                }
+                // Normalize opaque/default GLES color or resolve supported
+                // multisampling into a fresh texture. A failed resolve never
+                // enters the Gaussian passes or shows last frame's texture.
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(fbo));
+                gl.framebuffer_texture_2d(
+                    glow::DRAW_FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    Some(source),
+                    0,
+                );
+                if gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE
+                {
+                    return Err(Pass::Resolve);
+                }
+                // A blit honors scissor; the incoming QAM clip excludes the
+                // neighboring underlay needed by the separable filter.
+                gl.disable(glow::SCISSOR_TEST);
+                gl.blit_framebuffer(
+                    x,
+                    y,
+                    x + w,
+                    y + h,
+                    x,
+                    y,
+                    x + w,
+                    y + h,
+                    glow::COLOR_BUFFER_BIT,
+                    glow::NEAREST,
+                );
+                if gl.get_error() != glow::NO_ERROR {
+                    return Err(Pass::Resolve);
+                }
+                Ok(true)
+            })();
+            if changed {
+                // Restore the root's selector while it is still the read FBO.
+                gl.read_buffer(previous);
+                if gl.get_error() != glow::NO_ERROR {
+                    return Err(Pass::ReadBuffer);
+                }
+            }
+            sampled
+        }
+    }
+
     unsafe fn draw(
         &mut self,
         gl: &glow::Context,
         info: PaintCallbackInfo,
         kernel: &BlurKernel,
-        target: Option<glow::Framebuffer>,
-    ) -> bool {
+        qam: bool,
+    ) -> Pass {
         unsafe {
-            let [Ok(w), Ok(h)] = info.screen_size_px.map(i32::try_from) else { return false };
-            let clip = PaintCallbackInfo { clip_rect: info.clip_rect.intersect(info.viewport), ..info }.clip_rect_in_pixels();
+            let [Ok(w), Ok(h)] = info.screen_size_px.map(i32::try_from) else {
+                return Pass::Bounds;
+            };
+            let clip = PaintCallbackInfo {
+                clip_rect: info.clip_rect.intersect(info.viewport),
+                ..info
+            }
+            .clip_rect_in_pixels();
             if w <= 0
                 || h <= 0
                 || clip.width_px <= 0
                 || clip.height_px <= 0
                 || i64::from(w) * i64::from(h) > 8_294_400
-                || gl.get_parameter_i32(glow::SAMPLES) > 0
                 || gl.get_parameter_i32(glow::PIXEL_UNPACK_BUFFER_BINDING) != 0
                 || w > gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE)
                 || h > gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE)
             {
-                return false;
+                return Pass::Bounds;
             }
+            let Some(strategy) = capture_strategy(qam, gl.get_parameter_i32(glow::SAMPLES)) else {
+                return Pass::Resolve;
+            };
             let (Some(source), Some(temp), Some(fbo), Some(program), Some(vao)) =
                 (self.source, self.temp, self.fbo, self.program, self.vao)
             else {
-                return false;
+                return Pass::Resources;
             };
-            gl.active_texture(glow::TEXTURE0);
             if self.size != [w, h] {
                 for texture in [source, temp] {
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
@@ -251,29 +478,27 @@ impl Resources {
                     );
                 }
                 if gl.get_error() != glow::NO_ERROR {
-                    return false;
+                    self.size = [0, 0];
+                    return Pass::Texture;
                 }
                 self.size = [w, h];
             }
-            // Always copy this frame before any blur/veil. Never draw an old
-            // texture on resize, failed copy, multisample or unavailable input.
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target);
-            // On double-buffered windows a wrong read buffer can be the
-            // previous/front buffer. Require the actual active draw buffer.
-            let draw_buffer = gl.get_parameter_i32(glow::DRAW_BUFFER0) as u32;
-            let read_buffer = gl.get_parameter_i32(glow::READ_BUFFER) as u32;
-            if draw_buffer == glow::NONE || read_buffer != draw_buffer {
-                return false;
-            }
-            gl.bind_texture(glow::TEXTURE_2D, Some(source));
-            let write = [clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px];
+            // The read FBO is the active, already-composited root; its
+            // selector and all FBO bindings are restored before egui resumes.
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            let write = [
+                clip.left_px,
+                clip.from_bottom_px,
+                clip.width_px,
+                clip.height_px,
+            ];
             let pad = kernel.radius as i32 + 1; // bilinear edge guard, including fractional DPR
             let [tx, ty, tw, th] = shared::expand_scissor(write, [w, h], 1, pad);
-            let [sx, sy, sw, sh] = shared::expand_scissor([tx, ty, tw, th], [w, h], pad, 1);
-            gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, sx, sy, sx, sy, sw, sh);
-            if gl.get_error() != glow::NO_ERROR {
-                return false;
-            }
+            let input = shared::expand_scissor([tx, ty, tw, th], [w, h], pad, 1);
+            let blitted = match Self::copy_underlay(gl, source, fbo, input, strategy, qam) {
+                Ok(blitted) => blitted,
+                Err(pass) => return pass,
+            };
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(fbo));
             gl.framebuffer_texture_2d(
                 glow::DRAW_FRAMEBUFFER,
@@ -283,12 +508,13 @@ impl Resources {
                 0,
             );
             if gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
-                return false;
+                return Pass::Horizontal;
             }
             gl.enable(glow::SCISSOR_TEST);
             gl.scissor(tx, ty, tw, th);
             gl.disable(glow::BLEND);
             gl.viewport(0, 0, w, h);
+            gl.bind_texture(glow::TEXTURE_2D, Some(source));
             gl.bind_vertex_array(Some(vao));
             gl.use_program(Some(program));
             let (offsets, weights, count) = kernel.pairs();
@@ -306,9 +532,9 @@ impl Resources {
             gl.uniform_2_f32(step.as_ref(), 1.0 / w as f32, 0.0);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             if gl.get_error() != glow::NO_ERROR {
-                return false;
+                return Pass::Horizontal;
             }
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, target);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
             gl.enable(glow::SCISSOR_TEST);
             gl.scissor(
                 clip.left_px,
@@ -316,19 +542,39 @@ impl Resources {
                 clip.width_px,
                 clip.height_px,
             );
+            if qam {
+                // Preserve destination/window alpha. eframe restores the
+                // painter's color mask before the sharp veil/foreground.
+                gl.color_mask(true, true, true, false);
+            }
             gl.bind_texture(glow::TEXTURE_2D, Some(temp));
             gl.uniform_2_f32(step.as_ref(), 0.0, 1.0 / h as f32);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            gl.get_error() == glow::NO_ERROR
+            if gl.get_error() != glow::NO_ERROR {
+                Pass::Vertical
+            } else if blitted {
+                Pass::Blitted
+            } else {
+                Pass::Copied
+            }
         }
     }
 }
 impl Cache {
-    unsafe fn paint(&mut self, gl: &glow::Context, info: PaintCallbackInfo, kernel: &BlurKernel) {
+    unsafe fn paint(
+        &mut self,
+        gl: &glow::Context,
+        info: PaintCallbackInfo,
+        kernel: &BlurKernel,
+        qam: bool,
+    ) -> Pass {
         unsafe {
             let owner = gl as *const _ as usize;
-            if self.failed || (self.owner != 0 && self.owner != owner) {
-                return;
+            if self.failed {
+                return Pass::Resources;
+            }
+            if self.owner != 0 && self.owner != owner {
+                return Pass::Context;
             }
             self.owner = owner;
             if self.resources.is_none() {
@@ -336,22 +582,66 @@ impl Cache {
             }
             let Some(r) = self.resources.as_mut() else {
                 self.failed = true;
-                return;
+                return Pass::Resources;
             };
             let draw = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
             let read = gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
             // Only the root window default framebuffer has a verified redraw
             // and restoration contract. No sampling custom/offscreen targets.
             if draw.is_some() {
-                return;
+                return Pass::WrongTarget;
             }
+            let unit = gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
+            gl.active_texture(glow::TEXTURE0);
             let bound_texture = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
-            let _ = r.draw(gl, info, kernel, draw);
-            // Egui's callback contract restores mesh program, blend/VAO and
-            // viewport, but not framebuffer bindings.
+            let pass = r.draw(gl, info, kernel, qam);
+            // Restore framebuffer and texture state on early failures as well.
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, draw);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, read);
             gl.bind_texture(glow::TEXTURE_2D, bound_texture);
+            gl.active_texture(unit);
+            pass
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qam_can_reselect_current_root_buffer_but_never_uses_stale_front() {
+        assert_eq!(
+            same_draw_read_buffer(glow::BACK, glow::FRONT, true, false),
+            Some(glow::BACK)
+        );
+        assert_eq!(
+            same_draw_read_buffer(glow::BACK, glow::NONE, true, true),
+            Some(glow::BACK)
+        );
+        assert_eq!(
+            same_draw_read_buffer(glow::BACK, glow::FRONT, false, false),
+            None
+        );
+        assert_eq!(
+            same_draw_read_buffer(glow::NONE, glow::FRONT, true, false),
+            None
+        );
+        assert_eq!(
+            same_draw_read_buffer(glow::FRONT_AND_BACK, glow::FRONT, true, false),
+            None
+        );
+        assert_eq!(
+            same_draw_read_buffer(glow::COLOR_ATTACHMENT0, glow::BACK, true, true),
+            None
+        );
+    }
+
+    #[test]
+    fn qam_uses_only_valid_same_frame_gpu_capture_routes() {
+        assert_eq!(capture_strategy(true, 0), Some(Capture::TryCopyThenBlit));
+        assert_eq!(capture_strategy(true, 4), Some(Capture::BlitOnly));
+        assert_eq!(capture_strategy(false, 0), Some(Capture::CopyOnly));
+        assert_eq!(capture_strategy(false, 4), None);
     }
 }
