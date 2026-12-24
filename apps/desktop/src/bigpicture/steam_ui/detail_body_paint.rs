@@ -821,8 +821,10 @@ pub(super) fn paint_detail_reflected_body(
     p.rect_filled(body, 0, Color32::from_rgba_unmultiplied(14, 20, 27, 64));
 }
 
+/// Official SteamOS GamepadUI idle Play CTA fill (`sp.css:277:3014`,
+/// `library.detail.manage-focus.layout.json` Node 32: `rgba(220, 222, 223, 0.17)`).
 pub(super) const DETAIL_PLAY_IDLE_FACE: Color32 =
-    Color32::from_rgba_unmultiplied_const(255, 255, 255, 34);
+    Color32::from_rgba_unmultiplied_const(220, 222, 223, 43);
 
 /// Quantize origin and size to whole device pixels on fractional HiDPI
 /// viewports (such as SteamOS 1080p @ 1.42× DPR) so fixed CSS action faces

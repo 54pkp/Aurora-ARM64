@@ -2,13 +2,15 @@
 //! 2-Column Game Properties Multi-Tab Modal (`PagedSettingsDialog`).
 //!
 //! Empirical Odin 3 SteamUI specifications (`sp.js` `mod 6276` / `mod 78023` / `mod 91371` / `mod 2053`):
-//! - **`⚙` Gear Context Menu**: centered `BasicContextMenuModal` (`280px..=420px`, `#23262e`,
-//!   `1px #3d4450`, `rgba(0,0,0,0.40)` scrim) with `Root -> AddToCollection / Manage` submenu
+//! - **`⚙` Gear Context Menu**: centered `BasicContextMenuModal` (`D01` `rgba(0,0,0,0.85)` +
+//!   `blur(3px)` backdrop, `280px` straight-edge `#23262e` stack, `48px` row height `r=0px`,
+//!   `2px #000000` group separators) with `Root -> AddToCollection / Manage / Developer` submenu
 //!   stack (`B` pops submenu back to `Root` before closing), zero Steam VDF mutations (local
 //!   Aurora shelves and account-scoped cloud static membership), and strict Soundtrack safety (Soundtracks NEVER emit `Play`,
 //!   `Uninstall`, `Move`, `Compatibility`, `Controller`, or `Properties…`).
-//! - **2-Column Game Properties Multi-Tab Modal**: a scaled `240px` `#2b2d33` left rail
-//!   abuts the right content pane. The 15 route keys do not imply 15 visible tabs:
+//! - **2-Column Game Properties Multi-Tab Modal**: a `20vw` (`270.5 CSS px` at 1080p @ 1.42×,
+//!   min `240px`) `#2b2d33` left rail flush to `y=0` abuts the `#1a1c21` right content pane
+//!   (`#23262e` `r=2px` field cards). The 15 route keys do not imply 15 visible tabs:
 //!   language and local profile diagnostics require applicable data, and an official
 //!   Deck feedback or non-Steam shortcut route must not be inferred from an AppID.
 //!   Soundtracks continue through a separate, strictly read-only renderer.
@@ -899,8 +901,9 @@ fn gear_row_icon(key: &'static str, checked: Option<bool>) -> Option<&'static st
     }
 }
 
-// The official root groups Properties and Cancel. Separate the official
-// Manage core from additional local commands without hiding those commands.
+// Official `tb1d1.detail.gear-menu.layout.json` / RE-3: `2px #000000` group
+// separators before `Properties…` / `Cancel` in Root, before/after the core
+// Manage trio, and separating `Back` in Gear submenus.
 fn gear_gap_after(rows: &[GearMenuRowSpec], index: usize, view: GearMenuView) -> bool {
     let Some(next) = rows.get(index + 1) else { return false };
     match view {
@@ -908,7 +911,8 @@ fn gear_gap_after(rows: &[GearMenuRowSpec], index: usize, view: GearMenuView) ->
         GearMenuView::Manage => matches!(next.key, "uninstall")
             || (matches!(rows[index].key, "hide" | "private" | "uninstall")
                 && !matches!(next.key, "private" | "uninstall")),
-        _ => false,
+        GearMenuView::AddToCollection => rows[index].key == "back" || next.key == "manage_local_collections",
+        GearMenuView::RemoveFromCollection | GearMenuView::Developer => next.key == "back",
     }
 }
 
@@ -971,6 +975,11 @@ fn gear_open_extent(now: f64, opened_at: f64, reduced_motion: bool) -> (f32, boo
     }
 }
 
+/// Official SteamOS `D01` `BasicContextMenuModal` scrim alpha (`rgba(0, 0, 0, 0.85)`,
+/// `0.85 * 255 = 216.75 -> 217`), matching `tb1d1.detail.gear-menu.layout.json` Node 1
+/// and `tb1d2.properties.*.dropdown-*.layout.json` Node 1.
+const GEAR_D01_SCRIM_ALPHA: f32 = 217.0;
+
 fn paint_gear_header_scrim(p: &egui::Painter, screen: Rect, body: Rect, extent: f32) {
     if !primitives::rect_is_finite(screen) || !primitives::rect_is_finite(body) || !extent.is_finite() {
         return;
@@ -978,9 +987,9 @@ fn paint_gear_header_scrim(p: &egui::Painter, screen: Rect, body: Rect, extent: 
     let band = Rect::from_min_max(screen.min, pos2(screen.right(), body.top()))
         .intersect(screen)
         .intersect(p.clip_rect());
-    let alpha = (212.0 * extent.clamp(0.0, 1.0)).round() as u8;
+    let alpha = (GEAR_D01_SCRIM_ALPHA * extent.clamp(0.0, 1.0)).round() as u8;
     if band.is_positive() && alpha > 0 {
-        // The blocked header in the native capture is dimmer than the body.
+        // The blocked header uses the same D01 0.85 scrim as the modal backdrop.
         // This layer contains no hit target and cannot overlap a menu row.
         p.with_clip_rect(band).rect_filled(band, CornerRadius::ZERO, Color32::from_black_alpha(alpha));
     }
@@ -1059,7 +1068,6 @@ fn paint_launcher_detail_gear_header_if_eligible(
         ui.max_rect(), screen, s, ui.ctx().pixels_per_point(), standard_text_scale,
     );
     if !steam_launcher
-        || !matches!(state.view, GearMenuView::Root | GearMenuView::Manage)
         || !primitives::rect_is_finite(screen)
         || screen.width() < 760.0 * backdrop_scale
         || screen.height() < 480.0 * backdrop_scale
@@ -1077,8 +1085,7 @@ fn paint_launcher_detail_gear_header_if_eligible(
     }
     let extent = gear_open_extent(now, state.opened_at, paint::is_reduced_motion_ctx(ui.ctx())).0;
     let body = gear_menu_bounds(screen, backdrop_scale);
-    if matches!(state.view, GearMenuView::Root | GearMenuView::Manage)
-        && body.height() >= 152.0 * backdrop_scale
+    if body.height() >= 152.0 * backdrop_scale
         && paint_qa84_detail_gear_backdrop_scoped(
             ui, screen, backdrop_scale, extent, state.app_id, standard_text_scale,
         )
@@ -1161,7 +1168,7 @@ pub(crate) fn draw_gear_menu(
     let view = state.view;
     let current = cached_gear_rows(ui, model, view);
     let rows = current.rows.as_slice();
-    use super::modals::{FlatContextList, flat_context_shell, paint_flat_context_caption, paint_flat_context_gap};
+    use super::modals::{FlatContextList, paint_flat_context_caption, paint_flat_context_gap};
     let mut list = FlatContextList::new(bounds, s);
     let gap6_root = model.gap6_keyboard_play.is_some() && !model.is_soundtrack && view == GearMenuView::Root;
     state.gap6_legend = gap6_root;
@@ -1194,13 +1201,13 @@ pub(crate) fn draw_gear_menu(
         ),
     };
 
-    let external_title = !model.is_soundtrack && view == GearMenuView::Root && bounds.height() >= 152.0 * s;
     let parent_rows = (view == GearMenuView::Manage && !model.is_soundtrack)
         .then(|| cached_gear_rows(ui, model, GearMenuView::Root));
     let side = parent_rows.as_ref().and_then(|root| {
         let active = root.rows.iter().position(|row| row.key == "manage")?;
         gear_manage_side_layout(bounds, list, &root.rows, active, rows)
     });
+    let external_title = !model.is_soundtrack && side.is_none() && bounds.height() >= 152.0 * s;
     let flat = external_title || side.is_some();
     let row_h = if flat { list.row_h } else { paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s) };
     let pad_y = if flat { 0.0 } else { 8.0 * s };
@@ -1245,8 +1252,9 @@ pub(crate) fn draw_gear_menu(
     let modal_chrome = if qa84_backdrop {
         super::modals::flat_context_shell_with_scrim(ui, bounds, bounds, card_rect, extent, 0.0)
     } else if flat {
-        let shell = flat_context_shell(ui, bounds, bounds, card_rect, extent);
-        shell
+        super::modals::flat_context_shell_with_scrim(
+            ui, bounds, bounds, card_rect, extent, GEAR_D01_SCRIM_ALPHA,
+        )
     } else {
         primitives::sp_modal_shell(ui, bounds, card_rect, extent, Some(header_title), s)
     };
@@ -1847,6 +1855,220 @@ fn properties_dropdown_option_id(title: &str, idx: usize) -> Id {
     Id::unique(("sp-dropdown-opt", title, idx))
 }
 
+fn properties_dropdown_cancel_id(title: &str) -> Id {
+    Id::unique(("sp-dropdown-cancel", title))
+}
+
+/// SteamOS `tb1d2.properties.*.dropdown-*` `D01` `BasicContextMenuModal` overlay:
+/// full-viewport `rgba(0,0,0,0.85)` + `blur(3px)` backdrop, centered straight-edge
+/// `>= 280px` menu stack (`r=0px`), `48px` rows (`pad=14px`), `#23262e` idle /
+/// `#ffffff`+`#0e141b` focused, and `2px #000000` separator before `Cancel`.
+#[allow(clippy::too_many_arguments)]
+fn paint_properties_d01_dropdown(
+    ui: &Ui,
+    focus: &mut Focus,
+    viewport: Rect,
+    bounds: Rect,
+    title: &str,
+    options: &[&str],
+    selected: usize,
+    append_cancel: bool,
+    last_is_cancel: bool,
+    s: f32,
+) -> SpDropdownOutcome {
+    if !primitives::rect_is_finite(bounds) || options.is_empty() {
+        return SpDropdownOutcome::Cancelled;
+    }
+    let s = primitives::sanitize_scale(s);
+    let ppp = ui.ctx().pixels_per_point();
+    let hit_floor = if ppp.is_finite() && ppp > 0.0 {
+        paint::MIN_HIT_TARGET_PX / ppp
+    } else {
+        paint::MIN_HIT_TARGET_PX
+    };
+    let row_h = (SpMetrics::FIELD_ROW_HEIGHT * s).max(hit_floor);
+    let gap_h = (2.0 * s).max(1.0);
+    let pad_x = 14.0 * s;
+    let label_font = w::font(SpTypography::FIELD_LABEL * s);
+
+    let max_card_w = (420.0 * s).min((bounds.width() - 32.0 * s).max(1.0));
+    let min_card_w = (SpMetrics::CONTEXT_MENU_MIN_WIDTH * s).min(max_card_w);
+    let mut measured_w = min_card_w;
+    for opt in options {
+        let w_px = paint::text_width(ui.painter(), opt, label_font.clone()) + pad_x * 2.0 + 26.0 * s;
+        if w_px > measured_w {
+            measured_w = w_px;
+        }
+    }
+    if append_cancel {
+        let w_px = paint::text_width(ui.painter(), t!("Cancel"), label_font.clone()) + pad_x * 2.0;
+        if w_px > measured_w {
+            measured_w = w_px;
+        }
+    }
+    let card_w = measured_w.clamp(min_card_w, max_card_w.max(min_card_w));
+    let total_rows = options.len() + usize::from(append_cancel);
+    let has_cancel_sep = (append_cancel && !options.is_empty()) || (last_is_cancel && options.len() > 1);
+    let total_h = total_rows as f32 * row_h + if has_cancel_sep { gap_h } else { 0.0 };
+    let max_card_h = (bounds.height() - 30.0 * s).max(row_h).min(bounds.height());
+    let card_h = total_h.min(max_card_h).max(row_h);
+    let card_rect = Rect::from_center_size(bounds.center(), vec2(card_w, card_h));
+
+    let full_backdrop = primitives::rect_is_finite(viewport)
+        && viewport.is_positive()
+        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+        && ui.painter().opacity() >= 0.999
+        && ui.painter().clip_rect().intersect(viewport) == viewport;
+    let chrome = if full_backdrop {
+        super::modal_backdrop_gl::paint_power_backdrop(ui.painter(), viewport, s, 1.0, true);
+        super::modals::flat_context_shell_with_scrim(ui, bounds, bounds, card_rect, 1.0, 0.0)
+    } else {
+        super::modals::flat_context_shell_with_scrim(
+            ui, bounds, bounds, card_rect, 1.0, GEAR_D01_SCRIM_ALPHA,
+        )
+    };
+    if chrome.dismissed_outside {
+        return SpDropdownOutcome::Cancelled;
+    }
+
+    let cancel_id = properties_dropdown_cancel_id(title);
+    let clamped_sel = selected.min(options.len().saturating_sub(1));
+    let valid_current = focus.current.is_some_and(|cur| {
+        (append_cancel && cur == cancel_id)
+            || (0..options.len()).any(|i| properties_dropdown_option_id(title, i) == cur)
+    });
+    if !valid_current {
+        focus.current = Some(properties_dropdown_option_id(title, clamped_sel));
+    }
+
+    let list_rect = chrome.content_rect;
+    let list_clip = list_rect.intersect(bounds);
+    let focused_slot = if append_cancel && focus.current == Some(cancel_id) {
+        options.len()
+    } else {
+        focus
+            .current
+            .and_then(|cur| (0..options.len()).find(|&i| properties_dropdown_option_id(title, i) == cur))
+            .unwrap_or(clamped_sel)
+    };
+    let max_scroll = (total_h - list_rect.height()).max(0.0);
+    let scroll_y = if max_scroll > 0.0 {
+        let focus_center = (focused_slot as f32 + 0.5) * row_h
+            + if has_cancel_sep && focused_slot >= total_rows.saturating_sub(1) { gap_h } else { 0.0 };
+        (focus_center - list_rect.height() * 0.5).clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+
+    let high_contrast = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
+    let mut picked: Option<usize> = None;
+    let mut cancelled = false;
+    let mut y = list_rect.top() - scroll_y;
+
+    for (idx, opt) in options.iter().enumerate() {
+        let is_trailing_cancel = last_is_cancel && idx + 1 == options.len();
+        if is_trailing_cancel && idx > 0 {
+            let gap_rect = Rect::from_min_size(pos2(list_rect.left(), y), vec2(list_rect.width(), gap_h));
+            if gap_rect.intersects(list_clip) {
+                super::modals::paint_flat_context_gap(
+                    &ui.painter().with_clip_rect(list_clip.intersect(ui.painter().clip_rect())),
+                    gap_rect,
+                );
+            }
+            y += gap_h;
+        }
+        let row_rect = Rect::from_min_size(pos2(list_rect.left(), y), vec2(list_rect.width(), row_h));
+        let hit = focus.item(ui, properties_dropdown_option_id(title, idx), row_rect, list_clip, Place::Page);
+        if hit.focused {
+            focus.hide_ring();
+        }
+        if let Some(resp) = hit.response {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        if hit.activated {
+            picked = Some(idx);
+        }
+        if row_rect.intersects(list_clip) {
+            let row_p = ui.painter().with_clip_rect(list_clip.intersect(ui.painter().clip_rect()));
+            let ink = paint_gear_row_face(&row_p, row_rect, GearRowTone::Normal, hit.focused, hit.glow);
+            if hit.focused && high_contrast {
+                row_p.rect_stroke(
+                    row_rect,
+                    CornerRadius::ZERO,
+                    Stroke::new((2.0 * s).max(1.5), SpPalette::BLUE_8),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let is_selected = idx == selected && !is_trailing_cancel;
+            let mut trailing_w = 0.0;
+            if is_selected {
+                let check_ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::BLUE_8 };
+                row_p.text(
+                    pos2(row_rect.right() - pad_x, row_rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    icons::CHECK,
+                    w::font(15.0 * s),
+                    check_ink,
+                );
+                trailing_w = 22.0 * s;
+            }
+            let text_x = row_rect.left() + pad_x;
+            let max_w = (row_rect.right() - pad_x - trailing_w - text_x).max(1.0);
+            let cell = Rect::from_min_max(pos2(text_x, row_rect.top()), pos2(text_x + max_w, row_rect.bottom()));
+            chrome::paint_cell_label(&row_p, cell, opt, label_font.clone(), ink);
+        }
+        y += row_h;
+    }
+
+    if append_cancel {
+        let gap_rect = Rect::from_min_size(pos2(list_rect.left(), y), vec2(list_rect.width(), gap_h));
+        if gap_rect.intersects(list_clip) {
+            super::modals::paint_flat_context_gap(
+                &ui.painter().with_clip_rect(list_clip.intersect(ui.painter().clip_rect())),
+                gap_rect,
+            );
+        }
+        y += gap_h;
+        let row_rect = Rect::from_min_size(pos2(list_rect.left(), y), vec2(list_rect.width(), row_h));
+        let hit = focus.item(ui, cancel_id, row_rect, list_clip, Place::Page);
+        if hit.focused {
+            focus.hide_ring();
+        }
+        if let Some(resp) = hit.response {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        if hit.activated {
+            cancelled = true;
+        }
+        if row_rect.intersects(list_clip) {
+            let row_p = ui.painter().with_clip_rect(list_clip.intersect(ui.painter().clip_rect()));
+            let ink = paint_gear_row_face(&row_p, row_rect, GearRowTone::Normal, hit.focused, hit.glow);
+            if hit.focused && high_contrast {
+                row_p.rect_stroke(
+                    row_rect,
+                    CornerRadius::ZERO,
+                    Stroke::new((2.0 * s).max(1.5), SpPalette::BLUE_8),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let text_x = row_rect.left() + pad_x;
+            let max_w = (row_rect.right() - pad_x - text_x).max(1.0);
+            let cell = Rect::from_min_max(pos2(text_x, row_rect.top()), pos2(text_x + max_w, row_rect.bottom()));
+            chrome::paint_cell_label(&row_p, cell, t!("Cancel"), label_font, ink);
+        }
+    }
+
+    if cancelled {
+        SpDropdownOutcome::Cancelled
+    } else if let Some(idx) = picked {
+        SpDropdownOutcome::Selected(idx)
+    } else {
+        SpDropdownOutcome::Open
+    }
+}
+
 fn restore_properties_dropdown_selection(
     focus: &mut Focus, title: &str, count: usize, selected: usize,
 ) -> bool {
@@ -2407,8 +2629,11 @@ fn paint_properties_card_dropdown(
         p.rect_filled(rect, cr, card_fill);
         let pad = (12.0 * s).min(rect.width() * 0.08);
         let inner_w = (rect.width() - 2.0 * pad).max(1.0);
-        // Official sp.css `--gamepad-field-control-min-width: 250px`, capped at 50% inner width.
-        let well_w = (rect.width() * 0.28).clamp(250.0 * s, 290.0 * s).min(inner_w * 0.5);
+        // Official tb1d2.properties.{general,controller,compatibility}.layout.json:
+        // `--gamepad-field-control-min-width: 250px`, expanding up to 290px only when
+        // the value text requires it (e.g. long Proton tool names), capped at 50% inner width.
+        let value_need = paint::text_width(&p, value, w::font(SpTypography::FIELD_LABEL * s)) + 48.0 * s;
+        let well_w = value_need.clamp(250.0 * s, 290.0 * s).min(inner_w * 0.5);
         let well_h = (40.0 * s).min((rect.height() - 6.0 * s).max(0.0)).min(rect.height());
         let well = Rect::from_center_size(
             pos2(rect.right() - pad - well_w * 0.5, rect.center().y),
@@ -2803,7 +3028,8 @@ fn paint_soundtrack_readonly_properties(
 
 /// Render the Launch Preview, optional Reset Compatibility Preference callout, and
 /// Refresh Launch Preview action inside `Properties -> Compatibility` (relocated off Game Detail).
-#[allow(clippy::too_many_arguments, dead_code)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn paint_launch_preview_section(
     ui: &Ui,
     focus: &mut Focus,
@@ -3423,8 +3649,18 @@ fn draw_properties_inner(
             if !sheet.armed {
                 bp.focus.current = None; // Do not borrow a stale option ID from another visit.
             }
-            match primitives::sp_dropdown_overlay(ui,&mut bp.focus,orig_view,t!("Compatibility tool"),
-                &labels,sheet.initial_index,s) {
+            let outcome = if steam_launcher {
+                paint_properties_d01_dropdown(
+                    ui, &mut bp.focus, screen, orig_view, t!("Compatibility tool"),
+                    &labels, sheet.initial_index, false, true, s,
+                )
+            } else {
+                primitives::sp_dropdown_overlay(
+                    ui, &mut bp.focus, orig_view, t!("Compatibility tool"),
+                    &labels, sheet.initial_index, s,
+                )
+            };
+            match outcome {
                 SpDropdownOutcome::Open => {
                     sheet.armed = true; bp.manage.gap5_tools = Some(sheet); return orig_view.height();
                 }
@@ -3517,21 +3753,44 @@ fn draw_properties_inner(
                 i.pointer.button_released(egui::PointerButton::Primary))
         });
         let (ready, reset_focus) = sheet.observe(signature, frame, pointer_down || pointer_released, pointer_pressed);
-        let ready = ready && !reset_focus && properties_dropdown_focused_index(&bp.focus, dd_title, options.len()).is_some();
+        let cancel_id = properties_dropdown_cancel_id(dd_title);
+        let on_cancel = steam_launcher && bp.focus.current == Some(cancel_id);
+        let has_valid_focus = on_cancel
+            || properties_dropdown_focused_index(&bp.focus, dd_title, options.len()).is_some();
+        let ready = ready && !reset_focus && has_valid_focus;
         if !ready { sheet.block_activation(frame); }
-        let controller_choice = prepare_properties_dropdown_input(
-            &mut bp.focus, dd_title, options.len(), selected, ready, reset_focus,
-        );
+        let controller_choice = if on_cancel && ready {
+            None
+        } else {
+            prepare_properties_dropdown_input(
+                &mut bp.focus, dd_title, options.len(), selected, ready, reset_focus,
+            )
+        };
         if !ready && !pointer_down { ui.ctx().request_repaint(); }
-        let outcome = primitives::sp_dropdown_overlay(
-            ui,
-            &mut bp.focus,
-            orig_view,
-            dd_title,
-            &options,
-            selected,
-            s,
-        );
+        let outcome = if steam_launcher {
+            paint_properties_d01_dropdown(
+                ui,
+                &mut bp.focus,
+                screen,
+                orig_view,
+                dd_title,
+                &options,
+                selected,
+                true,
+                false,
+                s,
+            )
+        } else {
+            primitives::sp_dropdown_overlay(
+                ui,
+                &mut bp.focus,
+                orig_view,
+                dd_title,
+                &options,
+                selected,
+                s,
+            )
+        };
         let mut dismiss = false;
         let rejected_selection = matches!(&outcome, SpDropdownOutcome::Selected(_));
         let pointer_choice = properties_dropdown_pointer_choice(
@@ -3914,6 +4173,17 @@ fn draw_properties_inner(
                     if odin_body {
                         y += 14.0 * s;
                         y = paint_properties_subheading(ui, clip, left, y, width, t!("Steam Cloud"), card_sub_h, s);
+                        let copy_h = 19.0 * s;
+                        paint::line(
+                            &ui.painter().with_clip_rect(clip),
+                            pos2(left, y + copy_h * 0.5),
+                            Align2::LEFT_CENTER,
+                            t!("Cloud saves keep your progress consistent across devices."),
+                            w::font(13.0 * s),
+                            SpPalette::GREYNEUTRAL_11,
+                            width,
+                        );
+                        y += copy_h + 5.0 * s;
                     } else {
                         y += 28.0 * s;
                         paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, t!("Steam Cloud"),
@@ -4066,20 +4336,24 @@ fn draw_properties_inner(
                         }
                     };
 
-                    let refresh_hit = primitives::sp_row_action(
-                        ui,
-                        &mut bp.focus,
-                        Id::unique(("bp-manage-cloud-check", id)),
-                        Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                        clip,
-                        t!("Refresh cloud files"),
-                        None,
-                        if cloud_locked { Some(t!("Busy")) } else { None },
-                        false,
-                        s,
-                    );
-                    y += row_h;
-                    if refresh_hit.activated {
+                    let refresh_act = if odin_body {
+                        let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
+                        y += card_detail_h + card_gap;
+                        paint_properties_card_action(
+                            ui, &mut bp.focus, Id::unique(("bp-manage-cloud-check", id)), r, clip,
+                            t!("Refresh cloud files"), None,
+                            Some(if cloud_locked { t!("Busy") } else { t!("Refresh") }), false, s,
+                        )
+                    } else {
+                        let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+                        y += row_h;
+                        primitives::sp_row_action(
+                            ui, &mut bp.focus, Id::unique(("bp-manage-cloud-check", id)), r, clip,
+                            t!("Refresh cloud files"), None,
+                            if cloud_locked { Some(t!("Busy")) } else { None }, false, s,
+                        ).activated
+                    };
+                    if refresh_act {
                         if cloud_locked {
                             manage::notify_locked(bp, f, cloud_locked_msg());
                         } else {
@@ -4094,7 +4368,7 @@ fn draw_properties_inner(
                         }
                     }
 
-                    let cloud_locked = cloud_locked || (refresh_hit.activated && !cloud_locked);
+                    let cloud_locked = cloud_locked || (refresh_act && !cloud_locked);
                     let sync_label = if syncing {
                         t!("Syncing…")
                     } else if running {
@@ -4102,20 +4376,22 @@ fn draw_properties_inner(
                     } else {
                         t!("Sync now")
                     };
-                    if primitives::sp_row_action(
-                        ui,
-                        &mut bp.focus,
-                        Id::unique(("bp-manage-cloud-sync", id)),
-                        Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                        clip,
-                        sync_label,
-                        None,
-                        None,
-                        false,
-                        s,
-                    )
-                    .activated
-                    {
+                    let sync_act = if odin_body {
+                        let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
+                        y += card_detail_h + card_gap;
+                        paint_properties_card_action(
+                            ui, &mut bp.focus, Id::unique(("bp-manage-cloud-sync", id)), r, clip,
+                            sync_label, None, Some(sync_label), false, s,
+                        )
+                    } else {
+                        let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+                        y += row_h;
+                        primitives::sp_row_action(
+                            ui, &mut bp.focus, Id::unique(("bp-manage-cloud-sync", id)), r, clip,
+                            sync_label, None, None, false, s,
+                        ).activated
+                    };
+                    if sync_act {
                         if cloud_locked {
                             manage::notify_locked(bp, f, cloud_locked_msg());
                         } else {
@@ -4129,7 +4405,6 @@ fn draw_properties_inner(
                             });
                         }
                     }
-                    y += row_h;
 
                     if let Some(rep) = report
                         .as_ref()
@@ -4155,20 +4430,22 @@ fn draw_properties_inner(
                                 drive.label()
                             )
                         };
-                        if primitives::sp_row_action(
-                            ui,
-                            &mut bp.focus,
-                            Id::unique(("bp-manage-cloud-review", id)),
-                            Rect::from_min_size(pos2(left, y), vec2(width, row_h + 12.0 * s)),
-                            clip,
-                            t!("Review conflict"),
-                            Some(&conflict_sub),
-                            None,
-                            false,
-                            s,
-                        )
-                        .activated
-                        {
+                        let conflict_act = if odin_body {
+                            let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
+                            y += card_detail_h + card_gap;
+                            paint_properties_card_action(
+                                ui, &mut bp.focus, Id::unique(("bp-manage-cloud-review", id)), r, clip,
+                                t!("Review conflict"), Some(&conflict_sub), Some(t!("Review")), false, s,
+                            )
+                        } else {
+                            let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h + 12.0 * s));
+                            y += row_h + 12.0 * s;
+                            primitives::sp_row_action(
+                                ui, &mut bp.focus, Id::unique(("bp-manage-cloud-review", id)), r, clip,
+                                t!("Review conflict"), Some(&conflict_sub), None, false, s,
+                            ).activated
+                        };
+                        if conflict_act {
                             if cloud_locked {
                                 manage::notify_locked(bp, f, cloud_locked_msg());
                             } else {
@@ -4183,26 +4460,27 @@ fn draw_properties_inner(
                                 ui.ctx().request_repaint();
                             }
                         }
-                        y += row_h + 12.0 * s;
                     }
 
                     if let Some(receipt) =
                         client::cloud::latest_backup(id, f.app.state.steam_id)
                     {
-                        if primitives::sp_row_action(
-                            ui,
-                            &mut bp.focus,
-                            Id::unique(("bp-manage-cloud-rollback", id)),
-                            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                            clip,
-                            t!("Restore last rollback backup"),
-                            None,
-                            None,
-                            false,
-                            s,
-                        )
-                        .activated
-                        {
+                        let rollback_act = if odin_body {
+                            let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
+                            y += card_detail_h + card_gap;
+                            paint_properties_card_action(
+                                ui, &mut bp.focus, Id::unique(("bp-manage-cloud-rollback", id)), r, clip,
+                                t!("Restore last rollback backup"), None, Some(t!("Restore")), false, s,
+                            )
+                        } else {
+                            let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+                            y += row_h;
+                            primitives::sp_row_action(
+                                ui, &mut bp.focus, Id::unique(("bp-manage-cloud-rollback", id)), r, clip,
+                                t!("Restore last rollback backup"), None, None, false, s,
+                            ).activated
+                        };
+                        if rollback_act {
                             if cloud_locked {
                                 manage::notify_locked(bp, f, cloud_locked_msg());
                             } else {
@@ -4225,20 +4503,27 @@ fn draw_properties_inner(
                                 }
                             }
                         }
-                        y += row_h;
                     }
                 }
             }
 
             if !compact && let Some(inst_lang) = bp.manage.installed_language.as_deref() {
-                primitives::sp_row_info(
-                    ui.painter(),
-                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                    t!("Installed"),
-                    game_language::label(inst_lang),
-                    s,
-                );
-                y += row_h;
+                if odin_body {
+                    paint_properties_card_info(
+                        ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
+                        clip, t!("Installed"), game_language::label(inst_lang), s,
+                    );
+                    y += card_single_h + card_gap;
+                } else {
+                    primitives::sp_row_info(
+                        ui.painter(),
+                        Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                        t!("Installed"),
+                        game_language::label(inst_lang),
+                        s,
+                    );
+                    y += row_h;
+                }
             }
 
             // Steam Family & ARM64 Local Collections.
@@ -4264,24 +4549,25 @@ fn draw_properties_inner(
                     t!("Read only").to_string()
                 };
                 y += 10.0 * s;
-                if primitives::sp_row_action(
-                    ui,
-                    &mut bp.focus,
-                    Id::unique(("family-source", fam_key)),
-                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                    clip,
-                    t!("Steam Family"),
-                    None,
-                    Some(&row_status),
-                    false,
-                    s,
-                )
-                .activated
-                {
+                let fam_act = if odin_body {
+                    let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
+                    y += card_detail_h + card_gap;
+                    paint_properties_card_action(
+                        ui, &mut bp.focus, Id::unique(("family-source", fam_key)), r, clip,
+                        t!("Steam Family"), None, Some(&row_status), false, s,
+                    )
+                } else {
+                    let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+                    y += row_h;
+                    primitives::sp_row_action(
+                        ui, &mut bp.focus, Id::unique(("family-source", fam_key)), r, clip,
+                        t!("Steam Family"), None, Some(&row_status), false, s,
+                    ).activated
+                };
+                if fam_act {
                     fam_open = !fam_open;
                     ui.ctx().data_mut(|d| d.insert_temp(fam_open_key, fam_open));
                 }
-                y += row_h;
                 if fam_open {
                     let note = identity::family_note(&f.app.state, id);
                     y = paint::wrapped(
@@ -4303,23 +4589,26 @@ fn draw_properties_inner(
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if !compact && !f.app.demo && f.app.state.steam_id != 0 {
                 let owner = f.app.state.steam_id;
-                if primitives::sp_row_action(
-                    ui,
-                    &mut bp.focus,
-                    Id::unique(("local-groups", owner, id)),
-                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                    clip,
-                    t!("Local collections"),
-                    None,
-                    Some(if snap.hidden { t!("Hidden") } else { t!("Visible") }),
-                    false,
-                    s,
-                )
-                .activated
-                {
+                let groups_act = if odin_body {
+                    let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
+                    y += card_detail_h + card_gap;
+                    paint_properties_card_action(
+                        ui, &mut bp.focus, Id::unique(("local-groups", owner, id)), r, clip,
+                        t!("Local collections"), None,
+                        Some(if snap.hidden { t!("Hidden") } else { t!("Visible") }), false, s,
+                    )
+                } else {
+                    let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+                    y += row_h;
+                    primitives::sp_row_action(
+                        ui, &mut bp.focus, Id::unique(("local-groups", owner, id)), r, clip,
+                        t!("Local collections"), None,
+                        Some(if snap.hidden { t!("Hidden") } else { t!("Visible") }), false, s,
+                    ).activated
+                };
+                if groups_act {
                     bp.open(Page::LocalCollections(owner, id), f.now);
                 }
-                y += row_h;
             }
 
 
@@ -4356,6 +4645,17 @@ fn draw_properties_inner(
             if !compact && odin_body {
                 y += 14.0 * s;
                 y = paint_properties_subheading(ui, clip, left, y, width, t!("Launch options"), card_sub_h, s);
+                let copy_h = 19.0 * s;
+                paint::line(
+                    &ui.painter().with_clip_rect(clip),
+                    pos2(left, y + copy_h * 0.5),
+                    Align2::LEFT_CENTER,
+                    t!("Advanced users may enter their launch options here."),
+                    w::font(13.0 * s),
+                    SpPalette::GREYNEUTRAL_11,
+                    width,
+                );
+                y += copy_h + 6.0 * s;
             }
             let edit_h = if !compact && odin_body { (40.0 * s).max(hit_floor) } else { row_h };
             let edit_rect = if compact {
@@ -6797,12 +7097,13 @@ mod tests {
         let id = Id::unique(("bp-manage-beta", 17_u32, "stable-team"));
         let row = model::Branch { name: "stable-team".into(), description: "Release preview".into(),
             updated: 1_582_934_400, ..Default::default() };
-        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
             focus.current = Some(id);
             focus.begin(ui, None, false);
             assert!(!wide_version_row(ui, &mut focus, id, rect, clip, &row, None, true, 0, 1.0));
             assert_eq!(ui.ctx().read_response(id).unwrap().rect, rect);
         });
+        out.textures_delta.clear();
         let labels: Vec<_> = out.shapes.iter().filter_map(|shape| {
             if let egui::Shape::Text(text) = &shape.shape { Some(text.galley.job.text.as_str()) } else { None }
         }).collect();
@@ -6821,7 +7122,7 @@ mod tests {
         for tab in [Updates, InstalledFiles, Betas, Controller, GameRecording, Privacy, Customization] {
             let mut focus = Focus::default();
             let mut selected_bounds = Rect::NOTHING;
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.current = Some(Id::unique("w194-gap13-content-focus"));
                 focus.begin(ui, None, false);
                 assert_eq!(paint_properties_left_rail(ui, &mut focus, layout, (17, "Live game title"),
@@ -6830,6 +7131,7 @@ mod tests {
                 assert!(!focus.exists(Dlc.id()) && !focus.exists(Workshop.id()));
                 selected_bounds = ui.ctx().read_response(tab.id()).unwrap().rect;
             });
+            out.textures_delta.clear();
             let typography = |word: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.job.text == word => {
                     let section = &text.galley.job.sections[0].format;
@@ -6855,7 +7157,7 @@ mod tests {
         let tail = GamePropertiesTab::Customization;
         let mut focus = Focus::default();
         for locked in [false, true] {
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 focus.current = Some(tail.id());
                 focus.begin(ui, None, true);
                 let choice = paint_properties_left_rail(ui, &mut focus, layout, (17, "Real title"),
@@ -6867,7 +7169,7 @@ mod tests {
                     assert!(target.bottom() <= layout.nav_rect.bottom());
                 }
             });
-            drop(out);
+            out.textures_delta.clear();
         }
     }
 
@@ -6990,7 +7292,7 @@ mod tests {
             });
             out.textures_delta.clear();
             let bounds = gear_menu_bounds(drawer, 1.0);
-            let target = if captured_gear { (viewport, 217) } else { (bounds, 188) };
+            let target = if captured_gear { (viewport, 217) } else { (bounds, 217) };
             let scrims = out.shapes.iter().enumerate().filter_map(|(i, shape)| match &shape.shape {
                 egui::Shape::Rect(r) if matches!(r.fill.a(), 188 | 212 | 217)
                     && r.fill.r() == 0 && r.fill.g() == 0 && r.fill.b() == 0 => Some((i, r.rect, r.fill.a())),
@@ -7041,11 +7343,82 @@ mod tests {
         };
         let (phase, animating) = gear_open_extent(1.11, 1.0, false);
         assert!(animating && phase > 0.0 && phase < 1.0);
-        assert_eq!(render(phase), vec![(band, band, (212.0 * phase).round() as u8)]);
+        assert_eq!(render(phase), vec![(band, band, (217.0 * phase).round() as u8)]);
         assert_eq!(render(gear_open_extent(1.0, 1.0, false).0), vec![]);
-        assert_eq!(render(gear_open_extent(1.0, 1.0, true).0), vec![(band, band, 212)]);
+        assert_eq!(render(gear_open_extent(1.0, 1.0, true).0), vec![(band, band, 217)]);
         assert_eq!(render(f32::NAN), vec![]);
         assert!(!band.intersect(body).is_positive());
+    }
+
+    #[test]
+    fn w94_b2_re3_gear_all_views_and_properties_d01_dropdown_use_085_scrim_280px_and_2px_black_gaps() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let drawer = Rect::from_min_max(viewport.min, pos2(viewport.right(), 719.5));
+        let mut model = sample_game_gear_model(false, true);
+        model.detail_gear = true;
+
+        // 1. All non-Soundtrack Gear submenus keep the D01 rgba(0,0,0,0.85) (alpha=217)
+        //    backdrop, 280px straight-edge r=0px stack, 48px rows, and 2px #000000 gaps.
+        for view in [
+            GearMenuView::Root,
+            GearMenuView::AddToCollection,
+            GearMenuView::RemoveFromCollection,
+            GearMenuView::Developer,
+        ] {
+            let mut state = GameGearMenuState::new(model.app_id, 0.0);
+            state.view = view;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                assert_eq!(draw_gear_menu(&mut state, ui, drawer, 1.0, 1.0, 0.0, &model), (None, false));
+            });
+            out.textures_delta.clear();
+            assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
+                if r.fill == Color32::from_black_alpha(217))), "{view:?} must use rgba(0,0,0,0.85)");
+            assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
+                if r.fill == SpPalette::GREYNEUTRAL_6 && (r.rect.width() - 280.0).abs() < 0.1
+                    && r.corner_radius == CornerRadius::ZERO)), "{view:?} must be 280px r=0px stack");
+            assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
+                if r.fill == Color32::BLACK && (r.rect.height() - 2.0).abs() < 0.1)),
+                "{view:?} must paint 2px #000000 group separator");
+        }
+
+        // 2. Properties D01 dropdown renders full-viewport 0.85 veil, >=280px r=0px stack,
+        //    48px rows, 2px #000000 separator before Cancel, and activates/cancels cleanly.
+        let opts = ["Default", "1920x1080", "1280x720"];
+        let mut focus = Focus::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            let outcome = paint_properties_d01_dropdown(
+                ui, &mut focus, viewport, drawer, "Maximum game resolution", &opts, 1, true, false, 1.0,
+            );
+            assert!(matches!(outcome, SpDropdownOutcome::Open));
+            let r0 = ui.ctx().read_response(properties_dropdown_option_id("Maximum game resolution", 0)).unwrap().rect;
+            let rc = ui.ctx().read_response(properties_dropdown_cancel_id("Maximum game resolution")).unwrap().rect;
+            assert!((r0.width() - 280.0).abs() < 0.1 && (r0.height() - 48.0).abs() < 0.1);
+            assert!((rc.top() - (r0.top() + 3.0 * 48.0) - 2.0).abs() < 0.1);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
+            if r.rect == viewport && r.fill == Color32::from_black_alpha(217))));
+        assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
+            if r.fill == Color32::BLACK && (r.rect.height() - 2.0).abs() < 0.1)));
+
+        // Activating Cancel dismisses cleanly without mutating a setting.
+        focus.current = Some(properties_dropdown_cancel_id("Maximum game resolution"));
+        ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            focus.begin(ui, None, true);
+            let outcome = paint_properties_d01_dropdown(
+                ui, &mut focus, viewport, drawer, "Maximum game resolution", &opts, 1, true, false, 1.0,
+            );
+            assert!(matches!(outcome, SpDropdownOutcome::Cancelled));
+        }).textures_delta.clear();
+
+        // 3. Official 1353.5x761.5 CSS viewport gives 270.7 CSS px left rail (20% of 1353.5,
+        //    vs tb1d2.properties.* golden 270.5 CSS px) and 384.0 physical px at 1920x1080 @ 1.42x.
+        let css_layout = compute_properties_layout(viewport, 1.0);
+        assert!((css_layout.nav_rect.width() - 270.7).abs() < 0.1);
     }
 
 
@@ -9321,9 +9694,9 @@ mod tests {
         ctx: &egui::Context, bp: &mut BigPicture, tab: GamePropertiesTab,
     ) {
         bp.stack.push(Page::Controller(42));
-        let _ = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             open_controller_properties(bp, ui, 7, 42, tab, 1.0);
-        });
+        }).textures_delta.clear();
         assert_eq!(bp.page(), Page::GameManage(42));
     }
 
@@ -9338,12 +9711,12 @@ mod tests {
             assert_eq!(bp.manage.app_id, None);
             bp.manage.refresh_if_needed(42, None, &[], false);
             assert_eq!(bp.manage.property_tab, GamePropertiesTab::General);
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
                 bp.focus.begin(ui, None, true);
                 assert!(restore_properties_destination(&ctx, &mut bp, 7, 42, true));
                 assert_eq!(bp.focus.current, Some(tab.id()));
                 assert!(!bp.focus.take_press());
-            });
+            }).textures_delta.clear();
             assert_eq!(bp.manage.property_tab, tab);
             bp.manage.property_tab = GamePropertiesTab::General;
             assert!(!restore_properties_destination(&ctx, &mut bp, 7, 42, true));
@@ -9364,7 +9737,7 @@ mod tests {
                     bp.stack[parent] = Page::Controller(43);
                 }
                 3 => bp.page_since = 2.0,
-                4 => for _ in 0..3 { let _ = ctx.run_ui(egui::RawInput::default(), |_| {}); },
+                4 => for _ in 0..3 { ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear(); },
                 5 => { bp.stack.pop(); }
                 _ => {}
             }

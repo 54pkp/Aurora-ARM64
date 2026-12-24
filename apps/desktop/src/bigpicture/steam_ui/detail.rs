@@ -755,8 +755,14 @@ fn draw_inner(
             bp, content_ui, panel_area, body_clip, model, s,
             style.native_rail && !style.high_contrast,
         ),
-        DetailTab::Community => draw_community_tab(bp, content_ui, panel_area, body_clip, model, s, gap2, &input.store_shots),
-        DetailTab::GameInfo => draw_game_info_tab(bp, content_ui, panel_area, body_clip, model, s),
+        DetailTab::Community => draw_community_tab(
+            bp, content_ui, panel_area, body_clip, model, s, gap2, &input.store_shots,
+            style.native_rail && !style.high_contrast,
+        ),
+        DetailTab::GameInfo => draw_game_info_tab(
+            bp, content_ui, panel_area, body_clip, model, s,
+            style.native_rail && !style.high_contrast,
+        ),
     };
     if action.is_none() {
         action = panel_action;
@@ -1176,12 +1182,16 @@ fn paint_hero_banner(
     } else {
         None
     };
-    // Protect the real art/body seam as soon as sharp Hero art is ready.
-    // The optional ambient decode may be slow, unsupported, or local-only.
-    // Neither it nor a cropped fallback header determines sharp Hero opacity.
-    let native_edge = hero_ready && !model.is_soundtrack && !high_contrast;
-    let (edge, shade) = detail_hero_edge_shade(hero_rect, native_edge);
-    primitives::sp_vertical_gradient(ui.painter(), edge, Color32::TRANSPARENT, shade);
+    // When the real same-game `hero_blur` 0.2 reflection is active on the native
+    // ambient surface, SteamOS renders the sharp Hero cleanly right to the
+    // `350.5 CSS px` seam (`library.detail.default.png` y=497/498) without a
+    // dark bottom gradient band. Retain the protective edge shade for missing
+    // blur, fallback headers, high-contrast, and Soundtracks.
+    if !(style.native_ambient && reflection.is_some()) {
+        let native_edge = hero_ready && !model.is_soundtrack && !high_contrast;
+        let (edge, shade) = detail_hero_edge_shade(hero_rect, native_edge);
+        primitives::sp_vertical_gradient(ui.painter(), edge, Color32::TRANSPARENT, shade);
+    }
 
     // Existing user artwork and a missing product logo retain the local left-bottom preference.
     let logo_url = crate::builtin::library::game_art_logo(model.app_id);
@@ -2406,21 +2416,24 @@ fn draw_community_tab(
     s: f32,
     gap2: bool,
     store_shots: &[(usize, String)],
+    stock_heading: bool,
 ) -> (f32, Option<GameDetailAction>) {
     let left = area.left();
     let width = area.width();
     let mut y = area.top();
     let mut action = None;
-    let header_h = 28.0 * s;
+    let header_h = if stock_heading { 22.0 * s } else { 28.0 * s };
+    let header_gap = if stock_heading { 10.0 * s } else { 4.0 * s };
     let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
 
-    primitives::sp_section_header(
+    paint_detail_friends_heading(
         ui.painter(),
         Rect::from_min_size(pos2(left, y), vec2(width, header_h)),
         t!("Community"),
         s,
+        stock_heading,
     );
-    y += header_h + 4.0 * s;
+    y += header_h + header_gap;
 
     let mut rows: Vec<(Id, &'static str, GameDetailAction)> = vec![
         (
@@ -2450,9 +2463,9 @@ fn draw_community_tab(
     if gap2 {
         if !store_shots.is_empty() {
             let title = t!("Store screenshots");
-            primitives::sp_section_header(ui.painter(), Rect::from_min_size(pos2(left, y),
-                vec2(width, header_h)), title, s);
-            let gallery = Rect::from_min_size(pos2(left, y + header_h + 4.0*s), vec2(width, 1.0));
+            paint_detail_friends_heading(ui.painter(), Rect::from_min_size(pos2(left, y),
+                vec2(width, header_h)), title, s, stock_heading);
+            let gallery = Rect::from_min_size(pos2(left, y + header_h + header_gap), vec2(width, 1.0));
             for (i, (original, url)) in store_shots.iter().take(3).enumerate() {
                 let rect = gap2_community_tile(gallery, i, s);
                 if gap2_card(bp, ui, rect, clip, Id::unique(("bp-steam-detail-store-shot", model.app_id, *original)),
@@ -2513,24 +2526,27 @@ fn draw_game_info_tab(
     clip: Rect,
     model: &GameDetailModel,
     s: f32,
+    stock_heading: bool,
 ) -> (f32, Option<GameDetailAction>) {
     let left = area.left();
     let width = area.width();
     let mut y = area.top();
     let mut action = None;
-    let header_h = 28.0 * s;
+    let header_h = if stock_heading { 22.0 * s } else { 28.0 * s };
+    let header_gap = if stock_heading { 10.0 * s } else { 4.0 * s };
     let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
     let sub_row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT + 16.0, s);
 
     // Compatibility section (STRICTLY hidden on Soundtracks).
     if !model.is_soundtrack {
-        primitives::sp_section_header(
+        paint_detail_friends_heading(
             ui.painter(),
             Rect::from_min_size(pos2(left, y), vec2(width, header_h)),
             t!("Compatibility"),
             s,
+            stock_heading,
         );
-        y += header_h + 4.0 * s;
+        y += header_h + header_gap;
 
         let (badge_icon, badge_label, badge_color) = model.compat_badge.meta();
         let compat_sub = (!model.compat_summary.is_empty()).then_some(model.compat_summary.as_str());
@@ -2612,13 +2628,14 @@ fn draw_game_info_tab(
     }
 
     // Game details, controller support (games only), and collections membership.
-    primitives::sp_section_header(
+    paint_detail_friends_heading(
         ui.painter(),
         Rect::from_min_size(pos2(left, y), vec2(width, header_h)),
         t!("Details"),
         s,
+        stock_heading,
     );
-    y += header_h + 4.0 * s;
+    y += header_h + header_gap;
 
     if !model.is_soundtrack && !model.controller_summary.is_empty() {
         primitives::sp_row_info(
@@ -2710,13 +2727,14 @@ fn draw_game_info_tab(
 
     // Quick links (`Store Page`, `Support`, and `Properties` for non-soundtracks only).
     y += 14.0 * s;
-    primitives::sp_section_header(
+    paint_detail_friends_heading(
         ui.painter(),
         Rect::from_min_size(pos2(left, y), vec2(width, header_h)),
         t!("Features"),
         s,
+        stock_heading,
     );
-    y += header_h + 4.0 * s;
+    y += header_h + header_gap;
 
     let mut links: Vec<(Id, &'static str, GameDetailAction)> = vec![
         (
@@ -2967,7 +2985,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 // An empty card clip suppresses artwork requests; headers paint on the panel.
                 bp.focus.begin(ui, None, false);
-                let _ = draw_community_tab(&mut bp, ui, screen, Rect::NOTHING, &model, 1.0, true, &shots);
+                let _ = draw_community_tab(&mut bp, ui, screen, Rect::NOTHING, &model, 1.0, true, &shots, false);
             });
             out.textures_delta.clear();
             let header = expected.to_uppercase();
@@ -2991,7 +3009,7 @@ mod tests {
             bp.focus.current = Some(Id::unique(("bp-steam-detail-store-shot", model.app_id, 5usize)));
             bp.focus.begin(ui, None, true);
             // Offscreen target retains pad activation without initiating a fetch.
-            result = draw_community_tab(&mut bp, ui, rect, Rect::NOTHING, &model, 1.8, true, &sources).1;
+            result = draw_community_tab(&mut bp, ui, rect, Rect::NOTHING, &model, 1.8, true, &sources, false).1;
         });
         out.textures_delta.clear();
         assert_eq!(result, Some(GameDetailAction::OpenStoreShot(5)));
@@ -3118,7 +3136,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 bp.focus.current = Some(source);
                 bp.focus.begin(ui, None, true);
-                result = if community { draw_community_tab(&mut bp, ui, area, view, &model, 1.8, true, &[]).1 }
+                result = if community { draw_community_tab(&mut bp, ui, area, view, &model, 1.8, true, &[], false).1 }
                     else { draw_activity_tab(&mut bp, ui, area, Rect::NOTHING, &model, 1.8, true, false).1 };
             });
             out.textures_delta.clear();
@@ -5257,5 +5275,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn w94_b2_detail_idle_play_face_and_stock_headings_align_to_steamos_goldens() {
+        // Idle Play CTA matches sp.css:277:3014 / library.detail.manage-focus.layout.json Node 32.
+        assert_eq!(DETAIL_PLAY_IDLE_FACE, Color32::from_rgba_unmultiplied_const(220, 222, 223, 43));
+
+        // Native Community & Game Info stock headings use 18px medium #ffffff (not uppercase 12px).
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let area = Rect::from_min_size(pos2(54.0, 780.0), vec2(1812.0, 1.0));
+        let model = sample_game_model(DetailTab::GameInfo);
+        let mut bp = BigPicture::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            let _ = draw_game_info_tab(&mut bp, ui, area, screen, &model, 1.42, true);
+        });
+        out.textures_delta.clear();
+        let shapes = flatten_clipped_shapes(&out.shapes);
+        assert!(shapes.iter().any(|sh| matches!(sh, Shape::Text(ts)
+            if ts.galley.job.text == t!("Compatibility")
+                && ts.galley.job.sections.first().is_some_and(|s| s.format.color == SpPalette::HIGH_EMPHASIS))));
     }
 }
