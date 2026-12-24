@@ -1093,6 +1093,18 @@ fn paint_bound_installed_activity(
         tab_band_paint::DetailTabStyle { scale, high_contrast: false, native_rail: true },
         None, |_, _, _| Default::default(),
     );
+    // This installed projection has no independently bound, same-state social
+    // records. Call the stock production body painter with that absence: no
+    // names, generic avatar, status, panel or space are synthesized.
+    detail_body_paint::paint_detail_activity_friends::<()>(
+        p, detail_body_paint::detail_activity_body_area(strip, scale), screen, &[],
+        detail_body_paint::DetailFriendSectionText {
+            friends: tr_for_language(language, "Friends"),
+            playing_now: tr_for_language(language, "Playing now"),
+            in_game: tr_for_language(language, "In-Game"),
+        },
+        scale, |_, _| None,
+    );
 }
 
 fn image_cover(p: &Painter, shown: Rect, index: usize, size: [usize; 2]) {

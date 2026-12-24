@@ -39,11 +39,12 @@ pub(crate) use super::detail_body_paint::GameDetailHeroLayout;
 use super::detail_body_paint::{
     detail_cover_uv, detail_hero_edge_shade, detail_hero_layout_scoped, paint_detail_hero_veil,
     paint_detail_icon_face, paint_detail_installed_play_face, detail_sample_wash, paint_detail_sampled_wash, DetailWash,
-    detail_blur_reflection_rect, paint_detail_reflected_body, detail_friend_card_rects,
-    STATS_GAP_PX, DETAIL_BODY_WASH_COLUMNS,
+    detail_blur_reflection_rect, paint_detail_reflected_body, detail_activity_body_area,
+    paint_detail_activity_friends, paint_detail_stock_friends_heading, DetailFriendCard,
+    DetailFriendSectionText, STATS_GAP_PX, DETAIL_BODY_WASH_COLUMNS,
 };
 #[cfg(test)]
-use super::detail_body_paint::{DETAIL_PLAY_IDLE_FACE, paint_detail_blur_reflection};
+use super::detail_body_paint::{DETAIL_PLAY_IDLE_FACE, detail_friend_card_rects, paint_detail_blur_reflection};
 use super::primitives::{self, SpButtonKind, SpTabAddon, SpTabItem};
 
 const HEADER_FADE_SCROLL_PX: f32 = 140.0;
@@ -711,10 +712,7 @@ fn draw_inner(
     }
 
     // 5. Active Lower Tab Content.
-    let panel_area = Rect::from_min_size(
-        pos2(content_left, flow_strip.bottom() + 18.0 * s),
-        vec2(content_w, 1.0),
-    );
+    let panel_area = detail_activity_body_area(flow_strip, s);
     let body_ui = sticky_tabs.then(|| {
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
         body.set_clip_rect(body_clip);
@@ -1839,59 +1837,10 @@ fn draw_photo_meta_row(
 // uppercase section label. Preserve the existing row/scroll extent.
 fn paint_detail_friends_heading(p: &Painter, rect: Rect, title: &str, s: f32, stock: bool) {
     if stock && primitives::rect_is_finite(rect) && rect.is_positive() {
-        let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
-        paint::line(&p, rect.left_center(), Align2::LEFT_CENTER, title,
-            w::font_medium(18.0 * s), SpPalette::HIGH_EMPHASIS, rect.width());
+        paint_detail_stock_friends_heading(p, rect, title, s);
     } else {
         primitives::sp_section_header(p, rect, title, s);
     }
-}
-
-/// Render only the selected game's already-filtered live social model: real
-/// playing entries in a flow of cards, with no fabricated ownership groups,
-/// profile action, counts, status, names or avatar placeholders. Captures may
-/// supply this same painter only after an explicit anonymous binding exists.
-fn paint_detail_native_friends(
-    ui: &Ui, area: Rect, clip: Rect, friends: &[DetailFriendPlaying], s: f32,
-) -> f32 {
-    let contents = detail_friend_card_rects(area, friends.len(), s);
-    let Some(last) = contents.last() else { return 0.0; };
-    let panel = Rect::from_min_max(area.min, pos2(area.right(), last.bottom() + 10.0 * s));
-    let clipped = panel.intersect(clip).intersect(ui.clip_rect());
-    if !clipped.is_positive() { return panel.height(); }
-    let p = ui.painter().with_clip_rect(clipped);
-    p.rect_filled(panel, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_10.gamma_multiply(0.20));
-    for (friend, card) in friends.iter().zip(contents) {
-        if !card.intersect(clipped).is_positive() { continue; }
-        let p = p.with_clip_rect(card.intersect(clipped));
-        let side = (36.0*s).min(card.height() - 8.0*s);
-        let art = Rect::from_center_size(
-            pos2(card.left() + 6.0*s + side*0.5, card.center().y), vec2(side,side),
-        );
-        // The activity scroll child already carries its ancestor scissor.
-        // For callers with a narrower clip, draw only a fully contained image.
-        let visible_art = art.intersect(clipped);
-        let can_paint_art = side > 0.0 && visible_art.is_positive()
-            && (clipped.contains_rect(art) || art.intersect(ui.clip_rect()) == visible_art);
-        // Preserve text position when a real supplied avatar is still loading.
-        let reserve_art = friend.avatar.is_some() && side > 0.0
-            && card.right() - art.right() >= 40.0*s;
-        if reserve_art && can_paint_art && let Some(url) = friend.avatar.as_deref() {
-            w::paint_cover(ui, art, url, CornerRadius::ZERO);
-        }
-        let left = if reserve_art { art.right() + 6.0*s } else { card.left() + 6.0*s };
-        let width = (card.right() - left - 6.0*s).max(0.0);
-        if width <= 0.0 { continue; }
-        let y = card.center().y;
-        let known_active = friend.in_game_now;
-        paint::line(&p, pos2(left, if known_active { y-7.0*s } else { y }), Align2::LEFT_CENTER,
-            &friend.name, w::font_medium(15.0*s), SpPalette::HIGH_EMPHASIS, width);
-        if known_active {
-            paint::line(&p, pos2(left, y+11.0*s), Align2::LEFT_CENTER, t!("In-Game"),
-                w::font(12.0*s), SpPalette::GREYNEUTRAL_11, width);
-        }
-    }
-    panel.height()
 }
 
 fn draw_activity_tab(
@@ -1934,36 +1883,35 @@ fn draw_activity_tab(
         if open { action = Some(GameDetailAction::OpenFullGameStore); }
     }
 
-    // Friends playing section.
-    if !model.friends_playing.is_empty() {
+    // The stock social block gets only selected-game records already admitted by
+    // the live model. Legacy density retains its existing photo row path.
+    if !model.friends_playing.is_empty() && stock_friends_heading {
+        let friends: Vec<_> = model.friends_playing.iter().map(|friend| DetailFriendCard {
+            name: &friend.name,
+            in_game_now: friend.in_game_now,
+            avatar: friend.avatar.as_deref(),
+        }).collect();
+        let friends_area = Rect::from_min_size(pos2(left, y), vec2(width, 1.0));
+        y += paint_detail_activity_friends(
+            ui.painter(), friends_area, clip, &friends,
+            DetailFriendSectionText {
+                friends: t!("Friends"), playing_now: t!("Playing now"), in_game: t!("In-Game"),
+            },
+            s, |url, art| w::cover_texture_first(ui, art, &[*url]),
+        );
+    } else if !model.friends_playing.is_empty() {
         paint_detail_friends_heading(
-            ui.painter(),
-            Rect::from_min_size(pos2(left, y), vec2(width, header_h)),
-            t!("Friends"),
-            s,
-            stock_friends_heading,
+            ui.painter(), Rect::from_min_size(pos2(left, y), vec2(width, header_h)),
+            t!("Friends"), s, false,
         );
         y += header_h + 4.0 * s;
-        if stock_friends_heading {
-            // A playing subheading and tinted card group only exist when the
-            // active game model supplies those entries. Don't infer a second
-            // owned/played friend group from unrelated avatar cache files.
-            if model.friends_playing.iter().all(|f| f.in_game_now) {
-                let heading = Rect::from_min_size(pos2(left, y), vec2(width, 22.0*s));
-                primitives::sp_section_header(ui.painter(), heading, t!("Playing now"), s);
-                y = heading.bottom();
-            }
-            let container = Rect::from_min_size(pos2(left, y), vec2(width, 1.0));
-            y += paint_detail_native_friends(ui, container, clip, &model.friends_playing, s);
-        } else {
-            for friend in model.friends_playing.iter().take(6) {
-                let status = if friend.in_game_now { t!("In-Game") } else { "" };
-                draw_photo_meta_row(
-                    ui, Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                    clip, &friend.name, status, friend.avatar.as_deref(), s,
-                );
-                y += row_h;
-            }
+        for friend in model.friends_playing.iter().take(6) {
+            let status = if friend.in_game_now { t!("In-Game") } else { "" };
+            draw_photo_meta_row(
+                ui, Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                clip, &friend.name, status, friend.avatar.as_deref(), s,
+            );
+            y += row_h;
         }
         y += 14.0 * s;
     }
