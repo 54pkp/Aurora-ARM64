@@ -54,6 +54,46 @@ impl Prefill {
     }
 }
 
+/// Focused action inside the Steam Game Mode D01 sell fee-preview modal.
+/// Always defaults to `Cancel` on open, stage transition, and disable clamping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SellModalAction {
+    Cancel,
+    Edit,
+    Primary,
+}
+
+impl SellModalAction {
+    fn clamp(self, has_edit: bool, has_primary: bool) -> Self {
+        match self {
+            Self::Edit if !has_edit => Self::Cancel,
+            Self::Primary if !has_primary => Self::Cancel,
+            other => other,
+        }
+    }
+
+    fn cycle(self, forward: bool, has_edit: bool, has_primary: bool) -> Self {
+        let mut actions = [Self::Cancel; 3];
+        let mut len = 1usize;
+        if has_edit {
+            actions[len] = Self::Edit;
+            len += 1;
+        }
+        if has_primary {
+            actions[len] = Self::Primary;
+            len += 1;
+        }
+        let slice = &actions[..len];
+        let idx = slice.iter().position(|&a| a == self).unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % slice.len()
+        } else {
+            (idx + slice.len() - 1) % slice.len()
+        };
+        slice[next]
+    }
+}
+
 /// "Put up for sale" dialog.
 pub struct SellDialog {
     edit_id: u64,
@@ -78,6 +118,9 @@ pub struct SellDialog {
     rules: fees::Rules,
     review: Option<(SaleReview, u64)>,
     sending: bool,
+    steam_focus: SellModalAction,
+    last_logged_quote: Option<(u64, client::market::SellerFeePreview, bool)>,
+    last_logged_blocked: Option<MarketFeeGate>,
 }
 
 impl SellDialog {
@@ -117,7 +160,76 @@ impl SellDialog {
             rules,
             review: None,
             sending: false,
+            steam_focus: SellModalAction::Cancel,
+            last_logged_quote: None,
+            last_logged_blocked: None,
         }
+    }
+
+    fn record_preview_telemetry(&mut self, preview: Option<client::market::SellerFeePreview>, reviewing: bool) {
+        let Some(p) = preview else { return };
+        let entry = (self.amount, p, reviewing);
+        if self.last_logged_quote == Some(entry) {
+            return;
+        }
+        self.last_logged_quote = Some(entry);
+        tracing::info!(
+            target: "aurora::market::n0708",
+            app_id = self.app,
+            currency = self.currency,
+            quantity = self.amount,
+            buyer_pays = p.buyer_pays,
+            you_receive = p.you_receive,
+            steam_fee = p.steam_fee,
+            game_fee = p.game_fee,
+            total_fee = p.total_fee,
+            review_armed = reviewing,
+            listing_submitted = false,
+            "n0708 market fee preview quote"
+        );
+    }
+
+    fn record_blocked_telemetry(&mut self, gate: MarketFeeGate) {
+        if self.last_logged_blocked == Some(gate) {
+            return;
+        }
+        self.last_logged_blocked = Some(gate);
+        tracing::info!(
+            target: "aurora::market::n0708",
+            app_id = self.app,
+            currency = self.currency,
+            gate = ?gate,
+            listing_submitted = false,
+            "n0708 market fee preview blocked"
+        );
+    }
+
+    fn enter_blocked_gate(&mut self, gate: MarketFeeGate) {
+        if self.review.is_some() {
+            self.cancel_review();
+        }
+        if self.last_logged_blocked.is_none() {
+            self.steam_focus = SellModalAction::Cancel;
+        }
+        self.record_blocked_telemetry(gate);
+    }
+
+    fn clear_blocked_gate(&mut self) {
+        if self.last_logged_blocked.take().is_some() {
+            self.steam_focus = SellModalAction::Cancel;
+        }
+    }
+
+    fn log_cancelled(&self, reason: &'static str) {
+        tracing::info!(
+            target: "aurora::market::n0708",
+            app_id = self.app,
+            currency = self.currency,
+            review_was_armed = self.review.is_some(),
+            reason,
+            listing_submitted = false,
+            "n0708 market fee preview cancelled without listing"
+        );
     }
 
     pub(super) fn asset(&self) -> u64 {
@@ -173,6 +285,7 @@ impl SellDialog {
 
     fn cancel_review(&mut self) {
         self.review = None;
+        self.steam_focus = SellModalAction::Cancel;
     }
 
     fn submit_guarded(&mut self, gate: MarketFeeGate, current: Option<SaleReview>, frame: u64,
@@ -196,7 +309,23 @@ impl SellDialog {
             self.review = None;
             return None;
         }
-        let sale = consent(&mut self.review, current, frame, clicked, cancel)?;
+        let was_reviewing = self.review.is_some();
+        let sale = consent(&mut self.review, current, frame, clicked, cancel);
+        if !was_reviewing && let Some((armed, _)) = self.review {
+            // Entering confirmation always resets safe default focus to Cancel.
+            self.steam_focus = SellModalAction::Cancel;
+            tracing::info!(
+                target: "aurora::market::n0708",
+                app_id = armed.app,
+                currency = armed.currency,
+                quantity = armed.amount,
+                buyer_pays = armed.pays,
+                you_receive = armed.receive,
+                listing_submitted = false,
+                "n0708 market fee preview review armed"
+            );
+        }
+        let sale = sale?;
         self.sending = true;
         Some(sale)
     }
@@ -359,8 +488,123 @@ fn usable_rules(rules: &fees::Rules, game: f64) -> bool {
     (0.0..=1.0).contains(&rules.percent)
         && (0.0..=1.0).contains(&rules.game_default)
         && (0.0..=1.0).contains(&game)
-        && rules.minimum <= u32::MAX as u64
-        && rules.base <= u32::MAX as u64
+        && rules.minimum <= i32::MAX as u64
+        && rules.base <= i32::MAX as u64
+}
+
+/// Strictly read-only fee preview wired directly to `client::market::checked_seller_fee_preview`,
+/// preserving exact decimal rounding, 1-unit fee floor, and Steam's 32-bit wire limit.
+fn checked_fee_preview(
+    limit: u64,
+    currency: i32,
+    game_fee: f64,
+    rules: &fees::Rules,
+) -> Option<client::market::SellerFeePreview> {
+    client::market::checked_seller_fee_preview(limit, Some(currency), Some(game_fee), Some(rules)).ok()
+}
+
+/// Deduplicated structured journal telemetry for inline inventory fee preview.
+fn emit_inline_preview_telemetry(
+    ctx: &egui::Context,
+    app_id: AppId,
+    hash_name: &str,
+    currency: i32,
+    preview: client::market::SellerFeePreview,
+) {
+    let key = egui::Id::unique(("n0708-inline-preview", app_id, hash_name, currency));
+    let prev = ctx.data(|d| d.get_temp::<client::market::SellerFeePreview>(key));
+    if prev == Some(preview) {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, preview));
+    tracing::info!(
+        target: "aurora::market::n0708",
+        app_id,
+        currency,
+        buyer_pays = preview.buyer_pays,
+        you_receive = preview.you_receive,
+        steam_fee = preview.steam_fee,
+        game_fee = preview.game_fee,
+        total_fee = preview.total_fee,
+        surface = "inventory_detail",
+        listing_submitted = false,
+        "n0708 market inline fee preview"
+    );
+}
+
+/// SteamOS D01 centered modal shell (`#0e141b` surface, `2px #23262e` border,
+/// `2px` sharp corners, `MODAL_SCRIM_40` dim backdrop).
+fn steam_d01_modal(id: egui::Id) -> egui::Modal {
+    use crate::bigpicture::steam_skin::{SpMetrics, SpPalette};
+    let cr = CornerRadius::same(SpMetrics::RADIUS_SM.round() as u8);
+    let frame = egui::Frame::new()
+        .fill(SpPalette::GREYNEUTRAL_2)
+        .stroke(Stroke::new(2.0, SpPalette::GREYNEUTRAL_6))
+        .corner_radius(cr)
+        .inner_margin(Margin::same(24))
+        .shadow(egui::Shadow {
+            offset: [0, 6],
+            blur: 24,
+            spread: 0,
+            color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+        });
+    egui::Modal::new(id)
+        .backdrop_color(SpPalette::MODAL_SCRIM_40)
+        .frame(frame)
+}
+
+/// SteamOS D01 modal action button: white-inversion focus (`#ffffff` fill,
+/// `#0e141b` ink), `>= 44px` hit target, `2px` sharp radius, zero cyan focus ring.
+fn steam_d01_modal_button(
+    ui: &mut Ui,
+    label: &str,
+    primary: bool,
+    focused: bool,
+    enabled: bool,
+) -> egui::Response {
+    use crate::bigpicture::steam_skin::{SpMetrics, SpPalette};
+    let font = w::font_semibold(14.5);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, SpPalette::HIGH_EMPHASIS);
+    let min_w = (galley.size().x + 32.0).max(112.0);
+    let desired = vec2(min_w, 44.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    let hovered = enabled && resp.hovered();
+    let show_focus = enabled && focused;
+    let (fill, fg, stroke) = if !enabled {
+        (SpPalette::GREYNEUTRAL_5, SpPalette::GREYNEUTRAL_10, Stroke::new(1.0, SpPalette::GREYNEUTRAL_6))
+    } else if show_focus {
+        (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK, Stroke::NONE)
+    } else if primary {
+        let bg = if hovered { SpPalette::BLUE_9 } else { SpPalette::BLUE_8 };
+        (bg, SpPalette::HIGH_EMPHASIS, Stroke::NONE)
+    } else {
+        let bg = if hovered { SpPalette::GREYNEUTRAL_7 } else { SpPalette::GREYNEUTRAL_6 };
+        (bg, SpPalette::HIGH_EMPHASIS, Stroke::new(1.0, SpPalette::GREYNEUTRAL_8))
+    };
+    let cr = CornerRadius::same(SpMetrics::RADIUS_SM.round() as u8);
+    ui.painter().rect_filled(rect, cr, fill);
+    if stroke != Stroke::NONE {
+        ui.painter().rect_stroke(rect, cr, stroke, egui::StrokeKind::Inside);
+    }
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(14.5), fg);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+fn format_preview_cell(
+    preview: Option<client::market::SellerFeePreview>,
+    amount: u64,
+    currency: i32,
+) -> String {
+    if preview.is_some() {
+        precise(amount, currency)
+    } else {
+        "—".to_owned()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -426,6 +670,7 @@ fn consent(
 
 // Bound the work even for extreme pasted amounts. Use the same forward fee
 // calculation as Steam's preview and show the attainable price, not a fee gap.
+#[cfg(test)]
 fn amounts(limit: u64, game: f64, rules: &fees::Rules) -> Option<(u64, u64)> {
     if !usable_rules(rules, game) || limit == 0 || limit > (1u64 << 53) - 1 {
         return None;
@@ -455,6 +700,7 @@ fn detail_art_height(width: f32, viewport_height: f32) -> f32 {
 
 /// Numeric order-book units only: a localized lowest-price string cannot be
 /// inverted safely. Same attainable buyer amount and rounding as SellDialog.
+#[cfg(test)]
 fn inline_fees(reference: Option<u64>, item_fee: f64, rules: &fees::Rules) -> Option<(u64, u64, u64, u64)> {
     let (pays, receive) = amounts(reference?, item_fee, rules)?;
     let (steam, publisher) = fees::split(receive, item_fee, rules);
@@ -792,10 +1038,15 @@ impl Inventory {
             if ask.is_none() && let Some(b) = bid {
                 ui.label(w::text(t!("Highest buy order: {price}", price = money(b, currency)), 12.5, t.text_dim));
             }
-            if let Some((pays, steam, publisher, receive)) = inline_fees(ask.or(bid), game_fee, &rules) {
+            if let Some(preview) = ask.or(bid).and_then(|limit| checked_fee_preview(limit, currency, game_fee, &rules)) {
+                emit_inline_preview_telemetry(ui.ctx(), app, &item.market_hash_name, currency, preview);
                 ui.horizontal_wrapped(|ui| {
-                    for (label, value) in [(t!("Buyer pays"), pays), (t!("Steam fee"), steam),
-                        (t!("Game fee"), publisher), (t!("You receive"), receive)] {
+                    for (label, value) in [
+                        (t!("Buyer pays"), preview.buyer_pays),
+                        (t!("Steam fee"), preview.steam_fee),
+                        (t!("Game fee"), preview.game_fee),
+                        (t!("You receive"), preview.you_receive),
+                    ] {
                         ui.label(w::text(format!("{label}: {}", precise(value, currency)), 12.5, t.text));
                     }
                 });
@@ -803,10 +1054,10 @@ impl Inventory {
                 ui.label(w::text(format!("{}: {}", t!("You receive"), t!("Unavailable")), 12.5, t.text_faint));
             }
             ui.add_space(3.0);
-            let min_pay = fees::buyer_pays(1, game_fee, &rules);
+            let min_pay = client::market::buyer_pays_exact(1, game_fee, &rules);
             // Steam extensions' two shortcuts: undercut the cheapest listing by
             // one unit, or sell straight to the highest buy order.
-            let quick = price.lowest_sell.filter(|&v| v > min_pay).map(|v| v - 1);
+            let quick = min_pay.and_then(|min| price.lowest_sell.filter(|&v| v > min).map(|v| v - 1));
             let sell_busy = self.writes_locked() || self.trade.is_some() || self.sell.is_some()
                 || ctx.state.inventory_access.is_none() || !ctx.state.online();
             ui.add_enabled_ui(!sell_busy, |ui| {
@@ -820,7 +1071,7 @@ impl Inventory {
                     if undercut && let Some(q) = quick {
                         self.open_sell(ctx.state, item, count, app, rules, game_fee, Some(Prefill::BelowAsk(q)), currency);
                     }
-                    let bid = price.highest_buy.filter(|b| *b >= min_pay);
+                    let bid = min_pay.and_then(|min| price.highest_buy.filter(|b| *b >= min));
                     let sell_now = ui.add_enabled_ui(bid.is_some(), |ui| {
                         w::button(ui, t, Some(icons::COINS), &t!("Sell now · {price}", price = quote_label(bid)), w::Kind::Secondary, w::Size::Sm)
                             .on_hover_text(t!("List it at the highest buy order, so it sells right away.")).clicked()
@@ -907,6 +1158,14 @@ impl Inventory {
         );
         dialog.quote_country = Some(state.country.clone());
         dialog.prefill = prefill;
+        tracing::info!(
+            target: "aurora::market::n0708",
+            app_id = app,
+            currency,
+            prefill_buyer_pays = prefill.map_or(0, Prefill::value),
+            listing_submitted = false,
+            "n0708 market fee preview dialog opened"
+        );
         self.sell = Some(dialog);
     }
 
@@ -936,23 +1195,74 @@ impl Inventory {
         let live_item_fee = ctx.state.inventories.get(&(d.owner, d.app, d.context))
             .and_then(|inv| inv.items.iter().find(|i| i.asset_id == d.asset && i.context_id == d.context && i.market_hash_name == d.hash))
             .and_then(|item| item.market_fee);
+        let steam_skin = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ui.ctx());
         let gate = sale_fee_gate(ctx.state, d.owner, &key, live_item_fee, self.full_in_flight.contains(&key), d.quote_country.as_deref());
         if gate != MarketFeeGate::ReviewOnly {
             // A previously armed review is not reusable when the next quote arrives.
-            d.cancel_review();
+            d.enter_blocked_gate(gate);
             let mut retry = false;
             let mut close = false;
-            let blocked = ui::widgets::modal(ui.ctx(), egui::Id::unique(("sell-blocked-fees", d.edit_id))).show(ui.ctx(), |ui| {
+            let can_retry = matches!(gate, MarketFeeGate::Missing { retry: true });
+            let modal_id = egui::Id::unique(("sell-blocked-fees", d.edit_id));
+            let blocked_modal = if steam_skin { steam_d01_modal(modal_id) } else { ui::widgets::modal(ui.ctx(), modal_id) };
+            let blocked = blocked_modal.show(ui.ctx(), |ui| {
+                use crate::bigpicture::steam_skin::SpPalette;
                 ui.set_width(420.0);
-                ui.label(w::text_bold(t!("Put up for sale"), 18.0, t.text));
+                let title_col = if steam_skin { SpPalette::HIGH_EMPHASIS } else { t.text };
+                let dim_col = if steam_skin { SpPalette::FIELD_LABEL } else { t.text_dim };
+                ui.label(w::text_bold(t!("Put up for sale"), 18.0, title_col));
+                ui.add_space(6.0);
                 if d.sending {
-                    ui.label(w::text(t!("Listing your item…"), 13.0, t.text_dim));
+                    ui.label(w::text(t!("Listing your item…"), 13.0, dim_col));
+                } else if steam_skin {
+                    if let Some(reason) = fee_reason(gate, ctx.state, &key) {
+                        ui.label(w::text(reason, 13.0, t.away));
+                    }
+                    ui.add_space(12.0);
+                    d.steam_focus = d.steam_focus.clamp(false, can_retry);
+                    let nav = ui.input(|i| {
+                        let back = i.key_pressed(egui::Key::ArrowLeft)
+                            || (i.key_pressed(egui::Key::Tab) && i.modifiers.shift);
+                        let fwd = i.key_pressed(egui::Key::ArrowRight)
+                            || (i.key_pressed(egui::Key::Tab) && !i.modifiers.shift);
+                        let act = i.key_pressed(egui::Key::Enter);
+                        (back, fwd, act)
+                    });
+                    if nav.0 { d.steam_focus = d.steam_focus.cycle(false, false, can_retry); }
+                    if nav.1 { d.steam_focus = d.steam_focus.cycle(true, false, can_retry); }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let cancel_resp = steam_d01_modal_button(
+                            ui, t!("Cancel"), false, d.steam_focus == SellModalAction::Cancel, true,
+                        );
+                        if cancel_resp.clicked() {
+                            d.steam_focus = SellModalAction::Cancel;
+                            close = true;
+                        }
+                        if can_retry {
+                            let retry_resp = steam_d01_modal_button(
+                                ui, t!("Retry"), true, d.steam_focus == SellModalAction::Primary, true,
+                            );
+                            if retry_resp.clicked() {
+                                d.steam_focus = SellModalAction::Primary;
+                                retry = true;
+                            }
+                        }
+                    });
+                    if nav.2 {
+                        match d.steam_focus {
+                            SellModalAction::Primary if can_retry => retry = true,
+                            _ => close = true,
+                        }
+                    }
                 } else {
                     retry = fee_notice(ui, t, gate, ctx.state, &key);
                     close = w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked();
                 }
             });
             if !d.sending && (close || blocked.should_close() || review_interrupted(ui)) {
+                let reason = if close { "user_cancel" } else if blocked.should_close() { "modal_dismiss" } else { "review_interrupted" };
+                d.log_cancelled(reason);
                 self.cancel_sell_draft();
             } else if let Some(cmd) = take_fee_retry(retry, ctx.state, d.owner, &key, live_item_fee,
                 d.quote_country.as_deref(), &mut self.full_in_flight) {
@@ -960,6 +1270,7 @@ impl Inventory {
             }
             return;
         }
+        d.clear_blocked_gate();
         let currency = d.currency;
         let rules = d.rules;
         let valid_quote = d.quote_valid(
@@ -970,6 +1281,7 @@ impl Inventory {
             ctx.state.market_fee_rules(d.app, &d.hash),
         );
         if !valid_quote {
+            d.log_cancelled("quote_invalidated");
             self.sell = None;
             ctx.toast(t!("Sale details changed. Review the item and price again."));
             return;
@@ -989,6 +1301,7 @@ impl Inventory {
         let inv_ref = snaps.as_ref().map(|r| r.as_deref().map_err(|_| ()));
         let state = d.reconcile(me, currency, inv_ref);
         if state == SellState::Stale {
+            d.log_cancelled("inventory_stale");
             ctx.toast(t!("Sale details changed. Review the item and price again."));
             self.sell = None;
             return;
@@ -999,81 +1312,152 @@ impl Inventory {
         let mut edit_sale = false;
         let mut clicked = false;
         let mut current = None;
-        let modal = ui::widgets::modal(ui.ctx(), egui::Id::unique(("sell-item", d.edit_id, reviewing))).show(ui.ctx(), |ui| {
+        let modal_id = egui::Id::unique(("sell-item", d.edit_id, reviewing));
+        let shell = if steam_skin { steam_d01_modal(modal_id) } else { ui::widgets::modal(ui.ctx(), modal_id) };
+        let modal = shell.show(ui.ctx(), |ui| {
+            use crate::bigpicture::steam_skin::{SpMetrics, SpPalette};
             ui.set_width(420.0);
+            let title_col = if steam_skin { SpPalette::HIGH_EMPHASIS } else { t.text };
+            let dim_col = if steam_skin { SpPalette::FIELD_LABEL } else { t.text_dim };
+            let faint_col = if steam_skin { SpPalette::GREYNEUTRAL_11 } else { t.text_faint };
+            let well_bg = if steam_skin { SpPalette::GREYNEUTRAL_5 } else { t.raised };
+            let well_cr = if steam_skin { CornerRadius::same(SpMetrics::RADIUS_SM.round() as u8) } else { t.corner_small() };
+            let well_stroke = if steam_skin { Stroke::new(1.0, SpPalette::GREYNEUTRAL_8) } else { Stroke::NONE };
+
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
-                ui.painter().rect_filled(r, t.corner_small(), t.raised);
+                ui.painter().rect_filled(r, well_cr, well_bg);
                 w::paint_contain(ui, r.shrink(4.0), &art::econ(&d.icon, 192), Align2::CENTER_CENTER);
                 ui.vertical(|ui| {
-                    ui.label(w::text_bold(t!("Put up for sale"), 18.0, t.text));
-                    ui.label(w::text_semibold(&d.name, 14.0, hex(d.name_color.as_deref()).unwrap_or(t.text)));
+                    ui.label(w::text_bold(t!("Put up for sale"), 18.0, title_col));
+                    ui.label(w::text_semibold(&d.name, 14.0, hex(d.name_color.as_deref()).unwrap_or(title_col)));
                 });
             });
             ui.add_space(12.0);
-            ui.label(w::text(format!("{} / {} / #{}", d.app, d.context, d.asset), 13.0, t.text_dim));
+            ui.label(w::text(format!("{} / {} / #{}", d.app, d.context, d.asset), 13.0, dim_col));
+            let mut price_editing = false;
             ui.add_enabled_ui(!sending && !reviewing, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(w::text(t!("Maximum buyer price"), 13.5, t.text_dim));
-                    if ui.add(egui::TextEdit::singleline(&mut d.pays).id_salt(("sell-price", d.edit_id)).desired_width(120.0).margin(vec2(10.0, 6.0))).with_edit_menu().changed() {
+                    ui.label(w::text(t!("Maximum buyer price"), 13.5, dim_col));
+                    let price_resp = ui.add(egui::TextEdit::singleline(&mut d.pays).id_salt(("sell-price", d.edit_id)).desired_width(120.0).margin(vec2(10.0, 6.0))).with_edit_menu();
+                    price_editing = price_resp.has_focus();
+                    if price_resp.changed() {
                         d.prefill = None;
                     }
-                    ui.label(w::text(model::currency(currency).0, 12.5, t.text_faint));
+                    ui.label(w::text(model::currency(currency).0, 12.5, faint_col));
                 });
                 if d.max_amount > 1 {
                     ui.horizontal(|ui| {
-                        ui.label(w::text(t!("Quantity"), 13.5, t.text_dim));
+                        ui.label(w::text(t!("Quantity"), 13.5, dim_col));
                         ui.add(egui::DragValue::new(&mut d.amount).range(1..=d.max_amount));
-                        ui.label(w::text(t!("of {n}", n = d.max_amount), 12.5, t.text_faint));
+                        ui.label(w::text(t!("of {n}", n = d.max_amount), 12.5, faint_col));
                     });
                 }
             });
             let parsed_pays = parse_amount(&d.pays);
-            let (pays, receive) = parsed_pays.and_then(|limit| amounts(limit, d.game_fee, &rules)).unwrap_or_default();
+            let preview = parsed_pays.and_then(|limit| checked_fee_preview(limit, currency, d.game_fee, &rules));
+            d.record_preview_telemetry(preview, reviewing);
+            let (pays, steam_fee, game_fee, receive) = preview
+                .map(|p| (p.buyer_pays, p.steam_fee, p.game_fee, p.you_receive))
+                .unwrap_or_default();
             if ctx.state.inventory_access.is_some() && state == SellState::Ready && !sending && !already_in_flight {
                 current = SaleReview { owner: me, app: d.app, context: d.context, asset: d.asset, currency, amount: d.amount, pays, receive }
                     .checked(d.max_amount);
             }
-            let (steam_fee, game_fee) = if receive == 0 { (0, 0) } else { fees::split(receive, d.game_fee, &rules) };
             ui.add_space(8.0);
-            egui::Frame::new().fill(t.raised).corner_radius(t.corner_small()).inner_margin(Margin::same(12)).show(ui, |ui| {
+            egui::Frame::new().fill(well_bg).stroke(well_stroke).corner_radius(well_cr).inner_margin(Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let row = |ui: &mut Ui, k: &str, v: String, strong: bool| {
                     ui.horizontal(|ui| {
-                        ui.label(w::text(k, 13.0, t.text_dim));
+                        ui.label(w::text(k, 13.0, dim_col));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(if strong { w::text_bold(v, 15.0, t.text) } else { w::text(v, 13.0, t.text) });
+                            ui.label(if strong { w::text_bold(v, 15.0, title_col) } else { w::text(v, 13.0, title_col) });
                         });
                     });
                 };
                 row(ui, t!("Quantity"), d.amount.to_string(), false);
-                row(ui, t!("Buyer pays"), precise(pays, currency), true);
-                row(ui, t!("Steam fee"), precise(steam_fee, currency), false);
-                row(ui, t!("Game fee"), precise(game_fee, currency), false);
-                row(ui, t!("You receive"), precise(receive, currency), true);
+                row(ui, t!("Buyer pays"), format_preview_cell(preview, pays, currency), true);
+                row(ui, t!("Steam fee"), format_preview_cell(preview, steam_fee, currency), false);
+                row(ui, t!("Game fee"), format_preview_cell(preview, game_fee, currency), false);
+                row(ui, t!("You receive"), format_preview_cell(preview, receive, currency), true);
                 if let Some(sale) = current {
                     row(ui, t!("Total received"), precise(sale.receive * sale.amount, currency), true);
                 }
             });
             if state == SellState::WaitingInventory {
-                ui.label(w::text(t!("Waiting for inventory to load…"), 12.5, t.text_faint));
-            } else if !sending && !d.pays.trim().is_empty() && (parsed_pays.is_none() || (receive > 0 && current.is_none())) {
+                ui.label(w::text(t!("Waiting for inventory to load…"), 12.5, faint_col));
+            } else if !sending && !d.pays.trim().is_empty() && (parsed_pays.is_none() || parsed_pays.is_some_and(|v| v > i32::MAX as u64) || (receive > 0 && current.is_none())) {
                 ui.label(w::text(t!("Enter a valid price."), 12.5, t.danger));
             } else if parsed_pays.is_some() && receive == 0 {
                 ui.label(w::text(t!("That's below the lowest price Steam allows."), 12.5, t.danger));
             }
             ui.add_space(6.0);
             ui.add(egui::Label::new(w::text(t!("Steam may not ask for another confirmation. Check the details before submitting."), 13.0, t.away)).wrap());
-            ui.horizontal_wrapped(|ui| {
-                close = !sending && w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked();
-                if reviewing && !sending {
-                    edit_sale = w::button(ui, t, None, t!("Edit sale"), w::Kind::Secondary, w::Size::Md).clicked();
-                }
-                let label = if sending { t!("Listing your item…") } else if reviewing { t!("Confirm sale") } else { t!("Review sale") };
-                ui.add_enabled_ui(current.is_some(), |ui| {
-                    clicked = w::button(ui, t, Some(icons::TAG), label, w::Kind::Primary, w::Size::Md).clicked();
+            ui.add_space(8.0);
+            let label = if sending { t!("Listing your item…") } else if reviewing { t!("Confirm sale") } else { t!("Review sale") };
+            if steam_skin {
+                let has_edit = reviewing && !sending;
+                let has_primary = !sending && current.is_some();
+                d.steam_focus = d.steam_focus.clamp(has_edit, has_primary);
+                let nav = if !sending && !price_editing {
+                    ui.input(|i| {
+                        let back = i.key_pressed(egui::Key::ArrowLeft)
+                            || (i.key_pressed(egui::Key::Tab) && i.modifiers.shift);
+                        let fwd = i.key_pressed(egui::Key::ArrowRight)
+                            || (i.key_pressed(egui::Key::Tab) && !i.modifiers.shift);
+                        let act = i.key_pressed(egui::Key::Enter);
+                        (back, fwd, act)
+                    })
+                } else {
+                    (false, false, false)
+                };
+                if nav.0 { d.steam_focus = d.steam_focus.cycle(false, has_edit, has_primary); }
+                if nav.1 { d.steam_focus = d.steam_focus.cycle(true, has_edit, has_primary); }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                    let cancel_resp = steam_d01_modal_button(
+                        ui, t!("Cancel"), false, d.steam_focus == SellModalAction::Cancel, !sending,
+                    );
+                    if !sending && cancel_resp.clicked() {
+                        d.steam_focus = SellModalAction::Cancel;
+                        close = true;
+                    }
+                    if has_edit {
+                        let edit_resp = steam_d01_modal_button(
+                            ui, t!("Edit sale"), false, d.steam_focus == SellModalAction::Edit, true,
+                        );
+                        if edit_resp.clicked() {
+                            d.steam_focus = SellModalAction::Edit;
+                            edit_sale = true;
+                        }
+                    }
+                    let primary_resp = steam_d01_modal_button(
+                        ui, label, true, d.steam_focus == SellModalAction::Primary, has_primary,
+                    );
+                    if has_primary && primary_resp.clicked() {
+                        d.steam_focus = SellModalAction::Primary;
+                        clicked = true;
+                    }
                 });
-            });
+                if nav.2 && !sending {
+                    match d.steam_focus {
+                        SellModalAction::Cancel => close = true,
+                        SellModalAction::Edit if has_edit => edit_sale = true,
+                        SellModalAction::Primary if has_primary => clicked = true,
+                        _ => {}
+                    }
+                }
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    close = !sending && w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked();
+                    if reviewing && !sending {
+                        edit_sale = w::button(ui, t, None, t!("Edit sale"), w::Kind::Secondary, w::Size::Md).clicked();
+                    }
+                    ui.add_enabled_ui(current.is_some(), |ui| {
+                        clicked = w::button(ui, t, Some(icons::TAG), label, w::Kind::Primary, w::Size::Md).clicked();
+                    });
+                });
+            }
         });
         let cancel = close || modal.should_close() || review_interrupted(ui);
         // Re-read the current quote/owner/region and in-flight state at the
@@ -1081,6 +1465,8 @@ impl Inventory {
         let final_gate = sale_fee_gate(ctx.state, d.owner, &key, live_item_fee,
             self.full_in_flight.contains(&key), d.quote_country.as_deref());
         if !sending && cancel {
+            let reason = if close { "user_cancel" } else if modal.should_close() { "modal_dismiss" } else { "review_interrupted" };
+            d.log_cancelled(reason);
             self.cancel_sell_draft();
         } else if edit_sale && !sending {
             d.cancel_review();
@@ -1852,5 +2238,201 @@ mod w33_fee_tests {
             let r = fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default };
             assert!(!usable_rules(&r, 0.10));
         }
+    }
+}
+
+#[cfg(test)]
+mod w95_a7_n0708_ui_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct EventSink(Arc<Mutex<Vec<String>>>);
+
+    struct FieldFmt(String);
+    impl tracing::field::Visit for FieldFmt {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if !self.0.is_empty() { self.0.push(' '); }
+            self.0.push_str(&format!("{}={:?}", field.name(), value));
+        }
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            if !self.0.is_empty() { self.0.push(' '); }
+            self.0.push_str(&format!("{}={}", field.name(), value));
+        }
+        fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+            if !self.0.is_empty() { self.0.push(' '); }
+            self.0.push_str(&format!("{}={}", field.name(), value));
+        }
+        fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+            if !self.0.is_empty() { self.0.push(' '); }
+            self.0.push_str(&format!("{}={}", field.name(), value));
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if !self.0.is_empty() { self.0.push(' '); }
+            self.0.push_str(&format!("{}={}", field.name(), value));
+        }
+    }
+
+    impl tracing::Subscriber for EventSink {
+        fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            meta.target() == "aurora::market::n0708"
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if event.metadata().target() != "aurora::market::n0708" { return; }
+            let mut fmt = FieldFmt(String::new());
+            event.record(&mut fmt);
+            self.0.lock().unwrap().push(fmt.0);
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn n0708_checked_fee_preview_matches_market_exact_rounding_and_wire_bounds() {
+        // Exact decimal arithmetic avoids IEEE-754 underflow (60 * 0.15 == 9, not 8).
+        let rules = fees::Rules { minimum: 0, percent: 0.05, base: 0, game_default: 0.15 };
+        let preview = checked_fee_preview(72, 23, 0.15, &rules).expect("exact preview");
+        assert_eq!(preview.you_receive, 60);
+        assert_eq!(preview.steam_fee, 3);
+        assert_eq!(preview.game_fee, 9);
+        assert_eq!(preview.total_fee, 12);
+        assert_eq!(preview.buyer_pays, 72);
+        assert_eq!(preview.buyer_pays, preview.you_receive + preview.steam_fee + preview.game_fee);
+
+        // Positive percentage fees enforce a >= 1 minor-unit floor even if rules.minimum == 0.
+        assert!(checked_fee_preview(2, 23, 0.10, &rules).is_none());
+        let min_preview = checked_fee_preview(3, 23, 0.10, &rules).expect("min 3-unit sale");
+        assert_eq!((min_preview.buyer_pays, min_preview.you_receive, min_preview.steam_fee, min_preview.game_fee), (3, 1, 1, 1));
+
+        // Wire bounds and invalid currency fail closed.
+        assert!(checked_fee_preview(i32::MAX as u64 + 1, 23, 0.10, &rules).is_none());
+        assert!(checked_fee_preview(115, 0, 0.10, &rules).is_none());
+        assert!(!usable_rules(&fees::Rules { minimum: i32::MAX as u64 + 1, ..rules }, 0.10));
+        assert!(!usable_rules(&fees::Rules { base: i32::MAX as u64 + 1, ..rules }, 0.10));
+    }
+
+    #[test]
+    fn n0708_steam_d01_modal_defaults_to_cancel_and_uses_white_inversion_without_cyan_ring() {
+        use crate::bigpicture::steam_skin::SpPalette;
+
+        let rules = fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default: 0.10 };
+        let mut d = SellDialog::new(7, 440, 2, 15, "Key".into(), String::new(), None, 1, 115, 23, 0.10, "Key".into(), rules);
+        assert_eq!(d.steam_focus, SellModalAction::Cancel);
+
+        // Cycling and clamping preserve Cancel as safe default whenever a target is unavailable.
+        assert_eq!(SellModalAction::Cancel.cycle(true, false, true), SellModalAction::Primary);
+        assert_eq!(SellModalAction::Primary.cycle(true, false, true), SellModalAction::Cancel);
+        assert_eq!(SellModalAction::Primary.clamp(false, false), SellModalAction::Cancel);
+        assert_eq!(SellModalAction::Edit.clamp(false, true), SellModalAction::Cancel);
+
+        // Arming confirmation review resets focus back to Cancel (never pre-selecting Confirm sale).
+        d.steam_focus = SellModalAction::Primary;
+        let review = SaleReview { owner: 7, app: 440, context: 2, asset: 15, currency: 23, amount: 1, pays: 115, receive: 100 }.checked(1);
+        assert!(d.submit_step(review, 10, true, false, false).is_none());
+        assert!(d.review.is_some());
+        assert_eq!(d.steam_focus, SellModalAction::Cancel);
+        d.cancel_review();
+        assert!(d.review.is_none());
+        assert_eq!(d.steam_focus, SellModalAction::Cancel);
+
+        // White-inversion focused D01 button uses FOCUS_BG + FOCUS_INK, >=44px height, zero cyan ring.
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 200.0));
+        let mut btn_rect = Rect::ZERO;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            btn_rect = steam_d01_modal_button(ui, "Cancel", false, true, true).rect;
+        });
+        out.textures_delta.clear();
+        assert!(btn_rect.height() >= 44.0);
+        let has_white_fill = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG));
+        let has_focus_ink = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.fallback_color == SpPalette::FOCUS_INK));
+        let has_cyan_stroke = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0 && (r.stroke.color == SpPalette::BLUE_8 || r.stroke.color == SpPalette::BLUE_9 || r.stroke.color == SpPalette::FRIEND_ONLINE)));
+        assert!(has_white_fill, "focused D01 modal button must paint white inversion fill");
+        assert!(has_focus_ink, "focused D01 modal button must paint dark FOCUS_INK label");
+        assert!(!has_cyan_stroke, "SteamGameMode D01 modal button must not paint cyan focus ring");
+    }
+
+    #[test]
+    fn n0708_quote_preview_and_cancel_emit_deduplicated_structured_telemetry_without_listing() {
+        let sink = EventSink::default();
+        let rules = fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default: 0.10 };
+        let preview_115 = checked_fee_preview(115, 23, 0.10, &rules).unwrap();
+        let preview_230 = checked_fee_preview(230, 23, 0.10, &rules).unwrap();
+        let mut d = SellDialog::new(7, 440, 2, 15, "Key".into(), String::new(), None, 2, 115, 23, 0.10, "Key".into(), rules);
+        let ctx = egui::Context::default();
+
+        tracing::subscriber::with_default(sink.clone(), || {
+            tracing::callsite::rebuild_interest_cache();
+            // Identical frame-to-frame quote is logged only once.
+            d.record_preview_telemetry(Some(preview_115), false);
+            d.record_preview_telemetry(Some(preview_115), false);
+            // Updated quote logs once with new values.
+            d.record_preview_telemetry(Some(preview_230), false);
+            // Arming review emits review_armed with listing_submitted=false.
+            let sale = SaleReview { owner: 7, app: 440, context: 2, asset: 15, currency: 23, amount: 1, pays: 230, receive: 200 }.checked(2);
+            assert!(d.submit_step(sale, 10, true, false, false).is_none());
+            // Cancelling emits cancelled-without-listing event.
+            d.log_cancelled("user_cancel");
+            // Inline preview also deduplicates per context/item/quote.
+            emit_inline_preview_telemetry(&ctx, 440, "Key", 23, preview_115);
+            emit_inline_preview_telemetry(&ctx, 440, "Key", 23, preview_115);
+        });
+
+        let events = sink.0.lock().unwrap();
+        assert_eq!(events.len(), 5, "expected 5 deduplicated n0708 telemetry events, got: {events:?}");
+        assert!(events[0].contains("buyer_pays=115") && events[0].contains("you_receive=100")
+            && events[0].contains("steam_fee=5") && events[0].contains("game_fee=10")
+            && events[0].contains("listing_submitted=false"));
+        assert!(events[1].contains("buyer_pays=230") && events[1].contains("you_receive=200")
+            && events[1].contains("listing_submitted=false"));
+        assert!(events[2].contains("n0708 market fee preview review armed")
+            && events[2].contains("listing_submitted=false"));
+        assert!(events[3].contains("n0708 market fee preview cancelled without listing")
+            && events[3].contains("review_was_armed=true")
+            && events[3].contains("listing_submitted=false"));
+        assert!(events[4].contains("surface=inventory_detail")
+            && events[4].contains("buyer_pays=115")
+            && events[4].contains("listing_submitted=false"));
+    }
+
+    #[test]
+    fn n0708_blocked_gate_preserves_retry_navigation_and_resets_to_cancel_on_transitions() {
+        let rules = fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default: 0.10 };
+        let mut d = SellDialog::new(7, 440, 2, 15, "Key".into(), String::new(), None, 1, 115, 23, 0.10, "Key".into(), rules);
+        let review = SaleReview { owner: 7, app: 440, context: 2, asset: 15, currency: 23, amount: 1, pays: 115, receive: 100 }.checked(1);
+        assert!(d.submit_step(review, 10, true, false, false).is_none());
+        d.steam_focus = SellModalAction::Primary;
+
+        // Entering blocked state disarms review and resets focus to Cancel.
+        d.enter_blocked_gate(MarketFeeGate::Missing { retry: true });
+        assert!(d.review.is_none());
+        assert_eq!(d.steam_focus, SellModalAction::Cancel);
+
+        // Navigating to Retry persists across subsequent frames while blocked.
+        d.steam_focus = d.steam_focus.cycle(true, false, true);
+        assert_eq!(d.steam_focus, SellModalAction::Primary);
+        d.enter_blocked_gate(MarketFeeGate::Missing { retry: true });
+        assert_eq!(d.steam_focus, SellModalAction::Primary);
+
+        // Recovering back to ReviewOnly resets safe default focus to Cancel.
+        d.clear_blocked_gate();
+        assert_eq!(d.steam_focus, SellModalAction::Cancel);
+        assert!(d.last_logged_blocked.is_none());
+
+        // Fee cell display distinguishes unavailable preview from verified zero fee.
+        assert_eq!(format_preview_cell(None, 0, 23), "—");
+        let zero_game = checked_fee_preview(105, 23, 0.0, &rules).expect("0% game fee preview");
+        assert_eq!(zero_game.game_fee, 0);
+        assert_eq!(format_preview_cell(Some(zero_game), zero_game.game_fee, 23), "CNY 0.00");
+        assert_eq!(format_preview_cell(Some(zero_game), zero_game.buyer_pays, 23), "CNY 1.05");
     }
 }
