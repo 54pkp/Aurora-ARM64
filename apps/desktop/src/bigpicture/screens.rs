@@ -5674,6 +5674,8 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     use super::steam_ui::controller::{
         self, ControllerInputPreference, ControllerOverviewAction as Intent, ControllerOverviewModel,
     };
+    use super::steam_ui::game_menus::{GamePropertiesTab, open_controller_properties};
+    let owner = f.app.state.steam_id;
     bp.bg_want = Some(id);
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5701,7 +5703,7 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let (can_edit, can_view, target, quick) = (false, false, None::<(String, &str, &str)>, None);
     bp.preferred = bp.preferred.or(Some(controller::overview_entry_focus(id, can_edit, can_view)));
-    let can_open_input = !f.app.demo && id != 0;
+    let can_open_input = !f.app.demo && id != 0 && owner != 0;
     let calibration_owner = controller_calibration_owner(bp, f.app, id);
 
     let layout_name = if can_edit || can_view {
@@ -5762,8 +5764,7 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                 return height;
             }
             if action == Some(Intent::CycleFaceLayout) && client::device_emulation::effective_policy(id).face_layout.is_some() {
-                bp.manage.property_tab = super::steam_ui::game_menus::GamePropertiesTab::Compatibility;
-                bp.open(Page::GameManage(id), f.now);
+                open_controller_properties(bp, ui, owner, id, GamePropertiesTab::Compatibility, f.now);
                 return height;
             }
             let saved = if action == Some(Intent::CycleVirtualTarget) {
@@ -5779,12 +5780,10 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
             ui.ctx().request_repaint();
         }
         Some(Intent::OpenDevicePreferences) if can_edit => {
-            bp.manage.property_tab = super::steam_ui::game_menus::GamePropertiesTab::Compatibility;
-            bp.open(Page::GameManage(id), f.now);
+            open_controller_properties(bp, ui, owner, id, GamePropertiesTab::Compatibility, f.now);
         }
         Some(Intent::OpenSteamInput) if can_open_input => {
-            bp.manage.property_tab = super::steam_ui::game_menus::GamePropertiesTab::Controller;
-            bp.open(Page::GameManage(id), f.now);
+            open_controller_properties(bp, ui, owner, id, GamePropertiesTab::Controller, f.now);
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Some(Intent::ChooseLayout) => {

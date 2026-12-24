@@ -166,6 +166,75 @@ fn take_gear_destination(ctx: &egui::Context, owner: model::SteamId, id: AppId) 
     })
 }
 
+// The controller page opens a fresh Properties visit, which resets the tab to
+// General. Pass the destination across that refresh instead of setting the old tab.
+#[derive(Clone, Copy)]
+struct ControllerPropertyDestination {
+    owner: model::SteamId,
+    app: AppId,
+    tab: GamePropertiesTab,
+    frame: u64,
+    visit: u64,
+}
+
+fn controller_destination_key() -> Id {
+    Id::unique("controller-properties-destination")
+}
+
+pub(crate) fn open_controller_properties(
+    bp: &mut BigPicture, ui: &Ui, owner: model::SteamId, app: AppId,
+    tab: GamePropertiesTab, now: f64,
+) {
+    if owner == 0 || app == 0 || bp.page() != Page::Controller(app)
+        || !matches!(tab, GamePropertiesTab::Controller | GamePropertiesTab::Compatibility)
+        || !ui.is_enabled() || !super::super::handoff::focused(ui.ctx())
+    {
+        return;
+    }
+    bp.open(Page::GameManage(app), now);
+    let ctx = ui.ctx();
+    let request = ControllerPropertyDestination {
+        owner, app, tab, frame: ctx.cumulative_frame_nr(), visit: bp.page_since.to_bits(),
+    };
+    ctx.data_mut(|d| d.insert_temp(controller_destination_key(), request));
+    ctx.request_repaint();
+}
+
+fn restore_properties_destination(
+    ctx: &egui::Context, bp: &mut BigPicture, owner: model::SteamId, app: AppId, fresh: bool,
+) -> bool {
+    let request = ctx.data_mut(|d| {
+        let key = controller_destination_key();
+        let request = d.get_temp::<ControllerPropertyDestination>(key);
+        d.remove::<ControllerPropertyDestination>(key);
+        request
+    });
+    if !fresh {
+        return false;
+    }
+    let gear = take_gear_destination(ctx, owner, app);
+    let controller = request.filter(|r| {
+        owner != 0 && r.owner == owner && r.app == app
+            && bp.page() == Page::GameManage(app)
+            && bp.stack.iter().rev().nth(1) == Some(&Page::Controller(app))
+            && bp.page_since.to_bits() == r.visit
+            && ctx.cumulative_frame_nr().checked_sub(r.frame).is_some_and(|frames| frames <= 2)
+    });
+    if let Some(r) = controller {
+        // The normal visit-scoped picker cleanup below also sees this handoff.
+        // Never pass the opener's A/Enter through to the new tab body.
+        bp.focus.take_press();
+        bp.manage.property_tab = r.tab;
+        bp.focus.redirect_direction(r.tab.id());
+        return true;
+    }
+    if let Some(tab) = gear {
+        bp.manage.property_tab = tab;
+        bp.focus.current = Some(tab.id());
+    }
+    false
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PropertyLanguageAccess {
     Hidden,
@@ -2675,10 +2744,8 @@ fn draw_properties_inner(
     let fresh_visit = bp.manage.app_id != Some(id);
     bp.manage
         .refresh_if_needed(id, installed.as_ref(), &f.app.local.libraries, op_busy);
-    if fresh_visit && let Some(tab) = take_gear_destination(ui.ctx(), f.app.state.steam_id, id) {
-        bp.manage.property_tab = tab;
-        bp.focus.current = Some(tab.id());
-    }
+    let controller_handoff =
+        restore_properties_destination(ui.ctx(), bp, f.app.state.steam_id, id, fresh_visit);
 
     // 3. Adjoining Properties panes with the pinned left rail.
     let orig_view = f.view;
@@ -2718,7 +2785,7 @@ fn draw_properties_inner(
     let frame = ui.ctx().cumulative_frame_nr();
     let mut retired_dropdown = false;
     let live_scope = live_properties_dropdown_scope(bp, ui, id, dropdown_owner, earlier_inline_confirm);
-    if dropdown_session.is_some_and(|sheet| !sheet.current(live_scope, frame)) {
+    if dropdown_session.is_some_and(|sheet| controller_handoff || !sheet.current(live_scope, frame)) {
         retire_properties_dropdown(ui.ctx());
         dropdown_session = None;
         retired_dropdown = true;
@@ -3077,7 +3144,7 @@ fn draw_properties_inner(
     );
 
     // Shoulder / trigger tab stepping when no inline confirmation or OSK launch edit is open.
-    if !has_inline_confirm && bp.manage.launch.is_none() {
+    if !controller_handoff && !has_inline_confirm && bp.manage.launch.is_none() {
         if f.lb || f.lt {
             bp.manage.property_tab = bp.manage.property_tab.step(&tabs, -1);
             bp.focus.current = Some(bp.manage.property_tab.id());
@@ -3097,7 +3164,8 @@ fn draw_properties_inner(
         chrome::launcher_detail_high_contrast(bp, ui, steam_launcher),
     );
     let enter_body = properties_column_move(&mut bp.focus, bp.manage.property_tab, tabs,
-        focus_rebased || retired_dropdown || has_inline_confirm || bp.manage.launch.is_some() || f.lb || f.lt || f.rb || f.rt);
+        controller_handoff || focus_rebased || retired_dropdown || has_inline_confirm
+            || bp.manage.launch.is_some() || f.lb || f.lt || f.rb || f.rt);
     bp.focus.set_first_page_entry(enter_body);
     // Paint the capability-filtered pinned left rail (`Place::Bar`).
     if let Some(selected_tab) = paint_properties_left_rail(
@@ -7959,6 +8027,63 @@ mod tests {
         assert_eq!(take_gear_destination(&ctx, 7, 42), None);
         stage(frame + 1);
         assert_eq!(take_gear_destination(&ctx, 7, 42), None);
+    }
+
+    fn w52as_controller_properties_request(
+        ctx: &egui::Context, bp: &mut BigPicture, tab: GamePropertiesTab,
+    ) {
+        bp.stack.push(Page::Controller(42));
+        let _ = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            open_controller_properties(bp, ui, 7, 42, tab, 1.0);
+        });
+        assert_eq!(bp.page(), Page::GameManage(42));
+    }
+
+    #[test]
+    fn w52as_controller_properties_destination_survives_refresh_without_reusing_confirm() {
+        for tab in [GamePropertiesTab::Controller, GamePropertiesTab::Compatibility] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.manage.app_id = Some(42);
+            bp.manage.property_tab = tab; // What the old navigation set before open().
+            w52as_controller_properties_request(&ctx, &mut bp, tab);
+            assert_eq!(bp.manage.app_id, None);
+            bp.manage.refresh_if_needed(42, None, &[], false);
+            assert_eq!(bp.manage.property_tab, GamePropertiesTab::General);
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                bp.focus.begin(ui, None, true);
+                assert!(restore_properties_destination(&ctx, &mut bp, 7, 42, true));
+                assert_eq!(bp.focus.current, Some(tab.id()));
+                assert!(!bp.focus.take_press());
+            });
+            assert_eq!(bp.manage.property_tab, tab);
+            bp.manage.property_tab = GamePropertiesTab::General;
+            assert!(!restore_properties_destination(&ctx, &mut bp, 7, 42, true));
+            assert_eq!(bp.manage.property_tab, GamePropertiesTab::General);
+        }
+    }
+
+    #[test]
+    fn w52as_controller_properties_destination_discards_wrong_scope_and_expired_frames() {
+        for reject in 0..7 {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            w52as_controller_properties_request(&ctx, &mut bp, GamePropertiesTab::Controller);
+            let (owner, app) = match reject { 0 => (8, 42), 1 => (7, 43), _ => (7, 42) };
+            match reject {
+                2 => {
+                    let parent = bp.stack.len() - 2;
+                    bp.stack[parent] = Page::Controller(43);
+                }
+                3 => bp.page_since = 2.0,
+                4 => for _ in 0..3 { let _ = ctx.run_ui(egui::RawInput::default(), |_| {}); },
+                5 => { bp.stack.pop(); }
+                _ => {}
+            }
+            assert!(!restore_properties_destination(&ctx, &mut bp, owner, app, reject != 6));
+            assert_eq!(bp.manage.property_tab, GamePropertiesTab::General);
+            assert!(!ctx.data(|d| d.get_temp::<ControllerPropertyDestination>(controller_destination_key()).is_some()));
+        }
     }
 
     #[test]
