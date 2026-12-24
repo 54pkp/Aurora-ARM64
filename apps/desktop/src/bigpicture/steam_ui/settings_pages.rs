@@ -779,7 +779,9 @@ mod row_renderer {
                 gap18_advanced, security_grouped, security_more_open, security_more_id, skin_overlay,
                 dir,
             } = self;
-            let s = f.s;
+            let s = settings_paint::launcher_page_scale(
+                f.s, reference.filter(|_| gap_style.is_none()).map(|r| r.unit),
+                f.app.prefs.bigpicture_scale, steam_settings_reference_scale(1.0));
             let section = bp.settings.section;
             let pos = bp.scroller("rows").pos;
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -1930,10 +1932,13 @@ mod columns {
     use super::host::*;
     impl SettingsPageLayout {
         pub(in crate::bigpicture::settings) fn draw_columns(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, steam_skin: bool, s: f32) -> f32 {
+            let steam_launcher = !bp.in_game();
+            let reference = settings_shell_reference(bp, ui, f.view, s, steam_skin && steam_launcher);
+            let s = super::settings_paint::launcher_page_scale(
+                s, reference.map(|r| r.unit), f.app.prefs.bigpicture_scale, steam_settings_reference_scale(1.0));
             let left = f.view.left() + f.pad;
             let top = f.view.top() + 8.0 * s - 88.0 * s * bp.bar_hide;
             let p = ui.painter().clone();
-            let steam_launcher = !bp.in_game();
             let steam_layout = steam_skin.then(|| steam_settings_paint_layout(f.view, s, steam_launcher));
             let body_top = if let Some(layout) = steam_layout {
                 paint_steam_settings_columns(&p, layout);
@@ -1943,8 +1948,6 @@ mod columns {
                 top + 68.0 * s
             };
 
-            let reference = settings_shell_reference(bp, ui, f.view, s,
-                steam_skin && steam_launcher);
             if let Some(reference) = reference && gap3::show(bp, ui, f, reference) {
                 return f.view.height();
             }

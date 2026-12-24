@@ -14,6 +14,12 @@ pub(crate) const CATEGORY_BASELINE: f32 = 18.5;
 pub(crate) const CATEGORY_TRANSPARENT_BORDER: f32 = 1.40845;
 pub(crate) const SECONDARY_BASELINE: f32 = 15.125;
 
+/// The System reference uses a 1.42x CSS scale at its 1080p baseline.
+pub(crate) fn launcher_page_scale(scale: f32, unit: Option<f32>, zoom: f32, rail_bias: f32) -> f32 {
+    let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+    unit.map_or(scale, |unit| scale.min(unit * 1.42 * zoom / rail_bias))
+}
+
 pub(crate) fn rail_width(width: f32, minimum: f32, max_fraction: f32) -> f32 {
     (width * 0.20).max(minimum).min(width * max_fraction)
 }
@@ -410,4 +416,13 @@ mod tests {
                 .any(|s| matches!(s.shape, egui::Shape::Circle(_)))
         );
     }
+}
+
+#[test]
+fn launcher_scale_fits_qa92_rail_and_keeps_user_zoom() {
+    let scale = launcher_page_scale(1.765, Some(1.0), 1.0, 1.06) * 1.06;
+    assert!((rail_width(1920.0, 240.0 * scale, 0.34) - 384.0).abs() < 0.01);
+    assert!((42.0 * scale - 59.64).abs() < 0.01);
+    assert_eq!(launcher_page_scale(1.765, None, 1.0, 1.06), 1.765);
+    assert!(launcher_page_scale(1.765, Some(1.0), 1.25, 1.06) * 1.06 > scale);
 }
