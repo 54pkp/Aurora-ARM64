@@ -8341,6 +8341,8 @@ mod tests {
             keys: Vec::new(),
             gesture: None,
             pointer: None,
+            ctx: egui::Context::default(),
+            loopback_view: None,
         };
         let review_id = local_bridge::REVIEW_ID;
         let until = now + Duration::from_secs(30);

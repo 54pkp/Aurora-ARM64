@@ -47,6 +47,8 @@ mod decky;
 pub(super) use decky::{ManagementTelemetry, QA_DECKY_MANAGEMENT_TELEMETRY_CTX_KEY};
 #[cfg(any(target_os = "linux", test))]
 mod decky_picker_contract;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod loopback_webview;
 pub(crate) mod framegen_status;
 pub(crate) mod perf_profile;
 mod perf_status;

@@ -3,7 +3,10 @@
 mod runtime;
 mod shortcuts;
 mod touch;
-use super::super::{Dir, Press};
+use super::super::{
+    Dir, Press,
+    loopback_webview::{LoopbackAction, LoopbackInputResult, LoopbackTarget, LoopbackWebView},
+};
 use super::{
     DrawerRows, Frame, Navigation, error_text,
     inventory::{Plugin, displayable},
@@ -23,22 +26,52 @@ use std::{
 use tokio::sync::mpsc;
 use ui::{Theme, icons, widgets as w};
 
+#[derive(Debug, PartialEq, Eq)]
+enum ExternalNavigationPlan {
+    LoopbackWebUi(LoopbackTarget),
+    NativeRoute { page: String, arg: Option<String> },
+    ExternalBrowser(String),
+    Rejected,
+}
+
 // Called only after the existing grant, isolation and native confirmation checks.
-fn external_navigation_action(url: &str, open: impl FnOnce(&str) -> bool) -> Option<extensions::Action> {
-    let classified = match runtime::classify_external_url_target(url) {
-        runtime::ExternalUrlTarget::LoopbackWebUi(target)
-        | runtime::ExternalUrlTarget::ExternalBrowser(target) => target,
-        runtime::ExternalUrlTarget::Rejected => {
-            return Some(extensions::Action::Toast(t!("This web link is invalid or not allowed.").into()));
+fn plan_external_navigation(url: &str) -> ExternalNavigationPlan {
+    match runtime::classify_external_url_target(url) {
+        runtime::ExternalUrlTarget::LoopbackWebUi(target) => {
+            match LoopbackTarget::parse(&target) {
+                Ok(validated) => ExternalNavigationPlan::LoopbackWebUi(validated),
+                Err(_) => ExternalNavigationPlan::Rejected,
+            }
         }
-    };
-    let Some(target) = crate::links::safe_web_target(&classified) else {
-        return Some(extensions::Action::Toast(t!("This web link is invalid or not allowed.").into()));
-    };
-    if let Some((page, arg)) = crate::links::in_app(target.as_str()) {
-        return Some(extensions::Action::Navigate { page, arg });
+        runtime::ExternalUrlTarget::ExternalBrowser(target) => {
+            let Some(safe) = crate::links::safe_web_target(&target) else {
+                return ExternalNavigationPlan::Rejected;
+            };
+            if let Some((page, arg)) = crate::links::in_app(safe.as_str()) {
+                return ExternalNavigationPlan::NativeRoute { page, arg };
+            }
+            ExternalNavigationPlan::ExternalBrowser(safe.into())
+        }
+        runtime::ExternalUrlTarget::Rejected => ExternalNavigationPlan::Rejected,
     }
-    (!open(target.as_str())).then(|| extensions::Action::Toast(t!("Not available in Aurora").into()))
+}
+
+#[cfg(test)]
+fn external_navigation_action(url: &str, open: impl FnOnce(&str) -> bool) -> Option<extensions::Action> {
+    match plan_external_navigation(url) {
+        ExternalNavigationPlan::LoopbackWebUi(target) => {
+            (!open(target.as_url())).then(|| extensions::Action::Toast(t!("Not available in Aurora").into()))
+        }
+        ExternalNavigationPlan::NativeRoute { page, arg } => {
+            Some(extensions::Action::Navigate { page, arg })
+        }
+        ExternalNavigationPlan::ExternalBrowser(target) => {
+            (!open(&target)).then(|| extensions::Action::Toast(t!("Not available in Aurora").into()))
+        }
+        ExternalNavigationPlan::Rejected => {
+            Some(extensions::Action::Toast(t!("This web link is invalid or not allowed.").into()))
+        }
+    }
 }
 
 fn ui_language_code() -> &'static str {
@@ -162,6 +195,8 @@ pub(super) struct Host {
     keys: Vec<Press>,
     gesture: Option<Instant>,
     pointer: Option<touch::Contact>,
+    ctx: egui::Context,
+    loopback_view: Option<LoopbackWebView>,
 }
 
 // Non-blocking backstop slightly above renderer::mount_timeout() (12s) so a
@@ -549,6 +584,8 @@ impl Host {
             keys: Vec::new(),
             gesture: None,
             pointer: None,
+            ctx: rows.ui.ctx().clone(),
+            loopback_view: None,
         }
     }
     fn send(&mut self, action: Action) {
@@ -613,11 +650,13 @@ impl Host {
         self.paused = false;
         self.gesture = None;
         self.pointer = None;
+        self.loopback_view = None;
     }
     pub(super) fn always_render(&self) -> bool {
-        self.always_render && self.failure.is_none() && !self.fixture
+        self.always_render && self.failure.is_none() && !self.fixture && self.loopback_view.is_none()
     }
     pub(super) fn pause(&mut self) {
+        self.loopback_view = None;
         self.cancel_touch();
         self.editor.cancel();
         self.keys.clear();
@@ -628,9 +667,24 @@ impl Host {
         }
     }
     pub(super) fn resume(&mut self) {
+        if self.loopback_view.is_some() {
+            return;
+        }
         if self.paused && self.failure.is_none() {
             self.paused = false;
             self.page_best_effort("visible", Value::Bool(true));
+        }
+    }
+    fn open_loopback_webview(&mut self, rt: tokio::runtime::Handle, target: LoopbackTarget, scale: f32) {
+        self.pause();
+        let screen = self.ctx.content_rect();
+        self.loopback_view = Some(LoopbackWebView::start(rt, self.ctx.clone(), target, screen, scale));
+        self.ctx.request_repaint();
+    }
+    fn close_loopback_webview(&mut self) {
+        if self.loopback_view.take().is_some() {
+            self.resume();
+            self.ctx.request_repaint();
         }
     }
     pub(super) fn recoverable_focus(&self) -> Option<&'static str> {
@@ -734,11 +788,22 @@ impl Host {
             || self.editing()
             || !self.reviews.is_empty()
             || self.focused_review.is_some()
+            || self.loopback_view.is_some()
     }
 
     pub(super) fn input(&mut self, p: Press) -> bool {
         if p == Press::QuickAccess || self.failure.is_some() {
             return false;
+        }
+        if let Some(view) = self.loopback_view.as_mut() {
+            return match view.input(p) {
+                LoopbackInputResult::Consumed => true,
+                LoopbackInputResult::Close => {
+                    self.close_loopback_webview();
+                    true
+                }
+                LoopbackInputResult::PassThrough => false,
+            };
         }
         // A new consent sheet or changed field can be in the inbox between
         // controller polling and this frame. Consume those notices first.
@@ -1167,7 +1232,27 @@ impl Host {
                     });
                 }
                 HostUiAction::NavigateExternalUrl { url } => {
-                    f.actions.extend(external_navigation_action(&url, crate::links::open_http));
+                    match plan_external_navigation(&url) {
+                        ExternalNavigationPlan::LoopbackWebUi(target) if !self.read_only && !self.fixture => {
+                            let scale = f.app.prefs.bigpicture_scale.clamp(0.75, 2.0);
+                            self.open_loopback_webview(f.app._rt.handle().clone(), target, scale);
+                        }
+                        ExternalNavigationPlan::LoopbackWebUi(_) | ExternalNavigationPlan::Rejected => {
+                            f.actions.push(extensions::Action::Toast(
+                                t!("This web link is invalid or not allowed.").into(),
+                            ));
+                        }
+                        ExternalNavigationPlan::NativeRoute { page, arg } => {
+                            f.actions.push(extensions::Action::Navigate { page, arg });
+                        }
+                        ExternalNavigationPlan::ExternalBrowser(target) => {
+                            if !crate::links::open_http(&target) {
+                                f.actions.push(extensions::Action::Toast(
+                                    t!("Not available in Aurora").into(),
+                                ));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1225,7 +1310,17 @@ impl Host {
             self.teardown();
             return Some(Navigation::Back);
         }
-        self.update(ctx)
+        let lock_screen = ctx
+            .data(|d| d.get_temp::<bool>(egui::Id::unique(super::native_modal::LIVE_LOCK_CTX_KEY)))
+            .unwrap_or(false);
+        if lock_screen {
+            self.close_loopback_webview();
+        }
+        let nav = self.update(ctx);
+        if let Some(view) = self.loopback_view.as_mut() {
+            view.update(ctx);
+        }
+        nav
     }
 
     #[cfg(test)]
@@ -1244,6 +1339,15 @@ impl Host {
         let view_read_only = self.view_read_only.load(Ordering::Relaxed);
         let status = super::power_view_badge(self.read_only, view_read_only);
         let name = if displayable(&plugin.name) { plugin.name.as_str() } else { t!("Unknown") };
+        if self.loopback_view.is_some() {
+            let _ = rows.button(qa_id("decky-back"), icons::BACK, name, status, false);
+            if let Some(view) = self.loopback_view.as_mut()
+                && view.show(rows.ui.ctx(), rows.theme, rows.s, rows.active) == LoopbackAction::Close
+            {
+                self.close_loopback_webview();
+            }
+            return None;
+        }
         if rows.button(qa_id("decky-back"), icons::BACK, name, status, false) {
             return Some(Navigation::Back);
         }
@@ -1320,7 +1424,7 @@ impl Host {
 mod tests {
     use super::*;
 
-    fn harness() -> (Host, mpsc::Sender<Notice>, mpsc::Receiver<Action>) {
+    pub(super) fn harness() -> (Host, mpsc::Sender<Notice>, mpsc::Receiver<Action>) {
         let (actions, input) = mpsc::channel(8);
         let (sender, events) = mpsc::channel(8);
         let (_ui_tx, ui_actions) = mpsc::channel(8);
@@ -1359,6 +1463,8 @@ mod tests {
             keys: Vec::new(),
             gesture: None,
             pointer: None,
+            ctx: egui::Context::default(),
+            loopback_view: None,
         };
         (host, sender, input)
     }
@@ -2831,5 +2937,47 @@ mod odin_host_link_tests {
         assert!(matches!(external_navigation_action("http://127.0.0.1:8887/x", |_| panic!("wine cellar port escaped")), Some(extensions::Action::Toast(_))));
         assert!(external_navigation_action("http://127.0.0.1:9090/ui/yacd/", |u| u == "http://127.0.0.1:9090/ui/yacd/").is_none());
         assert!(external_navigation_action("https://example.org/", |_| true).is_none());
+    }
+
+    #[test]
+    fn loopback_plan_isolates_yacd_from_public_and_blocked_ports() {
+        assert!(matches!(
+            plan_external_navigation("http://127.0.0.1:9090/ui/yacd/?hostname=127.0.0.1&port=9090&secret=tok"),
+            ExternalNavigationPlan::LoopbackWebUi(ref t) if t.port() == 9090 && t.redacted_display() == "127.0.0.1:9090/ui/yacd/"
+        ));
+        assert!(matches!(
+            plan_external_navigation("https://example.org/docs"),
+            ExternalNavigationPlan::ExternalBrowser(ref u) if u == "https://example.org/docs"
+        ));
+        for blocked in [
+            "http://127.0.0.1:1337/auth",
+            "http://127.0.0.1:8887/api",
+            "http://127.0.0.1:47630/",
+            "http://127.0.0.1:9090/run/vela-npu/power",
+            "file:///etc/passwd",
+        ] {
+            assert_eq!(plan_external_navigation(blocked), ExternalNavigationPlan::Rejected);
+        }
+    }
+
+    #[test]
+    fn host_loopback_overlay_closes_on_b_and_resumes_plugin_for_qam() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (mut host, _events, mut input) = tests::harness();
+        host.paused = true;
+        let target = LoopbackTarget::parse("http://127.0.0.1:9090/ui/yacd/").unwrap();
+        let (view, mut cmds, _ev_tx, _frames) = LoopbackWebView::test_harness(rt.handle().clone(), target, [640, 400]);
+        host.loopback_view = Some(view);
+        assert!(host.preempts_collection_input());
+        assert!(host.input(Press::Move(Dir::Down)));
+        assert_eq!(cmds.try_recv().unwrap(), json!({"action": "key", "data": "down"}));
+        assert!(input.try_recv().is_err());
+
+        // B closes the loopback overlay and resumes the underlying plugin in QAM.
+        assert!(host.input(Press::B));
+        assert!(host.loopback_view.is_none());
+        assert!(!host.paused);
+        assert_eq!(cmds.try_recv().unwrap(), json!({"action": "dispose"}));
+        assert!(matches!(input.try_recv(), Ok(Action::Page(v)) if v["action"] == "visible" && v["data"] == true));
     }
 }
