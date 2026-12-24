@@ -131,7 +131,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 return Err("Settings state requires measured capture layout".into());
             }
             None => None,
-        };
+        }
     };
     // Do not leave a partial --all output directory or misleading Settings
     // PNG if the manifest fixture is missing the measured Internet body.
