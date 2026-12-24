@@ -36,6 +36,28 @@ pub(crate) enum DeepPage {
 }
 
 impl DeepPage {
+    pub(crate) const ALL: [Self; 19] = [
+        Self::Configurator(ConfiguratorPage::Summary),
+        Self::Configurator(ConfiguratorPage::Preview),
+        Self::Configurator(ConfiguratorPage::ActionSets),
+        Self::Configurator(ConfiguratorPage::Buttons),
+        Self::Configurator(ConfiguratorPage::Dpad),
+        Self::Configurator(ConfiguratorPage::Triggers),
+        Self::Configurator(ConfiguratorPage::Sticks),
+        Self::Configurator(ConfiguratorPage::Touchpads),
+        Self::Configurator(ConfiguratorPage::Gyroscopes),
+        Self::Configurator(ConfiguratorPage::VirtualMenus),
+        Self::Configurator(ConfiguratorPage::ChooseConfiguration),
+        Self::Configurator(ConfiguratorPage::ChooseCommunity),
+        Self::Calibration(CalibrationPage::LeftInputs),
+        Self::Calibration(CalibrationPage::RightInputs),
+        Self::Calibration(CalibrationPage::Trackpads),
+        Self::Calibration(CalibrationPage::Gyro),
+        Self::Calibration(CalibrationPage::Sensors),
+        Self::Calibration(CalibrationPage::Outputs),
+        Self::Calibration(CalibrationPage::Leds),
+    ];
+
     /// Ledger identity, not an executable URL. Nested pickers/OSK are not routes.
     pub(crate) fn route_id(self) -> &'static str {
         use CalibrationPage as K;
@@ -63,6 +85,10 @@ impl DeepPage {
             Self::Calibration(K::Outputs) => "controller.cal.outputs",
             Self::Calibration(K::Leds) => "controller.cal.leds",
         }
+    }
+
+    pub(crate) fn from_route_id(route: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|page| page.route_id() == route)
     }
 }
 
@@ -161,6 +187,121 @@ pub(crate) fn project<'a>(
         return PanelRows::Empty;
     }
     PanelRows::Ready(readback.rows)
+}
+
+/// Which already selected saved document the host has actually resolved.
+/// Auto, unresolved Workshop and a synthesized built-in template must stay
+/// Unresolved. This is never a Steam runtime binding acknowledgement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SavedSelectionKind {
+    LocalFile,
+    Custom,
+    CachedCommunity,
+    InstalledTemplate,
+    Unresolved,
+}
+
+/// Borrow the host's full existing origin (including wake/root/online
+/// generations) and exact selected choice, rather than a title or AppID alone.
+/// The host must construct current from the live visit, not the cached origin.
+pub(crate) struct SavedConfigurationKey<'a, Origin, Choice> {
+    pub(crate) scope: ReadbackScope,
+    pub(crate) origin: &'a Origin,
+    pub(crate) choice: &'a Choice,
+    pub(crate) kind: SavedSelectionKind,
+}
+
+pub(crate) struct SavedConfiguration<'a, Origin, Choice, Document> {
+    pub(crate) key: SavedConfigurationKey<'a, Origin, Choice>,
+    /// Already parsed immutable local memory; no loader/network/device here.
+    pub(crate) document: &'a Document,
+}
+
+/// Only these projections of a verified saved document are known. Zero is a
+/// valid count of entries in that document, not a measured runtime setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SavedSummaryFacts<'a> {
+    pub(crate) title: Option<&'a str>,
+    pub(crate) native_action_pairs: usize,
+    pub(crate) legacy_mapped_controls: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SavedSummary<'a> {
+    Ready(SavedSummaryFacts<'a>),
+    Missing,
+    Stale,
+    InvalidScope,
+    UnsupportedRoute,
+}
+
+/// Summary-only adapter. Configurator editing, remote choice lists and real
+/// calibration still require their own scoped providers. The inspector may
+/// only project the passed document (title/native_actions/legacy_map); it is
+/// not called for an absent/revoked/mismatched source.
+pub(crate) fn saved_summary<'a, O: Eq, C: Eq, D>(
+    page: DeepPage,
+    current: &SavedConfigurationKey<'_, O, C>,
+    evidence: Option<&SavedConfiguration<'a, O, C, D>>,
+    inspect: impl FnOnce(&'a D) -> SavedSummaryFacts<'a>,
+) -> SavedSummary<'a> {
+    if page != DeepPage::Configurator(ConfiguratorPage::Summary) {
+        return SavedSummary::UnsupportedRoute;
+    }
+    if !current.scope.valid_for(page) {
+        return SavedSummary::InvalidScope;
+    }
+    if current.kind == SavedSelectionKind::Unresolved {
+        return SavedSummary::Missing;
+    }
+    let Some(evidence) = evidence else { return SavedSummary::Missing };
+    let key = &evidence.key;
+    if key.scope != current.scope || key.origin != current.origin
+        || key.choice != current.choice || key.kind != current.kind
+    {
+        return SavedSummary::Stale;
+    }
+    SavedSummary::Ready(inspect(evidence.document))
+}
+
+/// Never omit the saved-only qualifier on a successful summary. Labels are
+/// supplied by the host, and no action, runtime flag or provider ID is drawn.
+pub(crate) struct SavedSummaryLabels<'a> {
+    pub(crate) status: &'a str,
+    pub(crate) saved_only: &'a str,
+    pub(crate) runtime_status: &'a str,
+    pub(crate) runtime_unverified: &'a str,
+    pub(crate) title: &'a str,
+    pub(crate) native_action_pairs: &'a str,
+    pub(crate) legacy_mapped_controls: &'a str,
+    pub(crate) unknown: &'a str,
+    pub(crate) missing: &'a str,
+    pub(crate) stale: &'a str,
+    pub(crate) unsupported: &'a str,
+}
+
+impl<'a> SavedSummaryLabels<'a> {
+    pub(crate) fn display_rows(&self, summary: SavedSummary<'_>) -> Vec<(&'a str, String)> {
+        match summary {
+            SavedSummary::Ready(facts) => {
+                let title = facts.title.map(str::trim).filter(|title| {
+                    !title.is_empty() && title.chars().count() <= 128
+                        && !title.chars().any(|c| c.is_control()
+                            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+                });
+                vec![
+                    (self.status, self.saved_only.to_owned()),
+                    (self.runtime_status, self.runtime_unverified.to_owned()),
+                    (self.title, title.unwrap_or(self.unknown).to_owned()),
+                    (self.native_action_pairs, facts.native_action_pairs.to_string()),
+                    (self.legacy_mapped_controls, facts.legacy_mapped_controls.to_string()),
+                ]
+            }
+            SavedSummary::Missing | SavedSummary::InvalidScope => vec![(self.status, self.missing.to_owned())],
+            SavedSummary::Stale => vec![(self.status, self.stale.to_owned())],
+            SavedSummary::UnsupportedRoute => vec![(self.status, self.unsupported.to_owned())],
+        }
+    }
 }
 
 /// Translated by the caller; UI-only labels must not be interpreted as actions.
@@ -282,6 +423,11 @@ mod tests {
         assert!(ids.contains("controller.cal.rinputs"));
         assert!(!ids.contains("controller.cfg.main"));
         assert!(!ids.contains("controller.cal.general"));
+        for page in DeepPage::ALL {
+            assert_eq!(DeepPage::from_route_id(page.route_id()), Some(page));
+        }
+        assert_eq!(DeepPage::from_route_id("controller.cfg.main"), None);
+        assert_eq!(DeepPage::from_route_id("controller.cal.general"), None);
     }
 
     #[test]
@@ -378,6 +524,75 @@ mod tests {
             ),
             PanelRows::InvalidScope
         );
+    }
+
+    #[test]
+    fn saved_summary_inspects_only_exact_current_local_document() {
+        use SavedSelectionKind as K;
+        let origin = (5, "owned fixture root", true); // Synthetic host origin.
+        let choice = "local fixture choice";
+        let doc = ("Parsed title", 2usize, 3usize);
+        type Origin = (i32, &'static str, bool);
+        type Choice = &'static str;
+        type Document = (&'static str, usize, usize);
+        fn key<'a>(scope: ReadbackScope, host: &'a Origin, selection: &'a Choice, kind: K)
+            -> SavedConfigurationKey<'a, Origin, Choice>
+        {
+            SavedConfigurationKey { scope, origin: host, choice: selection, kind }
+        }
+        let evidence = SavedConfiguration { key: key(CFG, &origin, &choice, K::LocalFile), document: &doc };
+        fn inspect(document: &Document) -> SavedSummaryFacts<'_> {
+            SavedSummaryFacts { title: Some(document.0), native_action_pairs: document.1, legacy_mapped_controls: document.2 }
+        }
+        assert_eq!(saved_summary(CFG_PAGE, &key(CFG, &origin, &choice, K::LocalFile),
+            Some(&evidence), inspect), SavedSummary::Ready(SavedSummaryFacts {
+                title: Some("Parsed title"), native_action_pairs: 2, legacy_mapped_controls: 3,
+            }));
+        let different_wake = (6, "owned fixture root", true);
+        let different_root = (5, "other root", true);
+        let offline = (5, "owned fixture root", false);
+        let other = "other selected document";
+        let stale_scope = ReadbackScope::Configuration { owner: 1, app: 42, visit: 8, revision: 9 };
+        for (scope, host, selected, kind, expected) in [
+            (CFG, &different_wake, &choice, K::LocalFile, SavedSummary::Stale),
+            (CFG, &different_root, &choice, K::LocalFile, SavedSummary::Stale),
+            (CFG, &offline, &choice, K::LocalFile, SavedSummary::Stale),
+            (CFG, &origin, &other, K::LocalFile, SavedSummary::Stale),
+            (CFG, &origin, &choice, K::Custom, SavedSummary::Stale),
+            (stale_scope, &origin, &choice, K::LocalFile, SavedSummary::Stale),
+            (CFG, &origin, &choice, K::Unresolved, SavedSummary::Missing),
+            (PAD, &origin, &choice, K::LocalFile, SavedSummary::InvalidScope),
+        ] {
+            assert_eq!(saved_summary(CFG_PAGE, &key(scope, host, selected, kind), Some(&evidence),
+                |_| panic!("stale/invalid provider must not be inspected")), expected);
+        }
+        for page in [DeepPage::Configurator(C::Buttons), PAD_PAGE] {
+            assert_eq!(saved_summary(page, &evidence.key, Some(&evidence), |_| panic!("unsupported route")),
+                SavedSummary::UnsupportedRoute);
+        }
+        assert_eq!(saved_summary(CFG_PAGE, &evidence.key, None::<&SavedConfiguration<'_, _, _, (&str, usize, usize)>>,
+            |_| panic!("missing provider")), SavedSummary::Missing);
+    }
+
+    #[test]
+    fn saved_summary_source_qualifier_and_blank_title_are_distinct() {
+        let labels = SavedSummaryLabels {
+            status: "Status", saved_only: "Saved layout",
+            runtime_status: "Runtime bindings", runtime_unverified: "Not verified",
+            title: "Title", native_action_pairs: "Native action pairs", legacy_mapped_controls: "Legacy controls",
+            unknown: "Unknown", missing: "Unavailable", stale: "Stale", unsupported: "Unsupported",
+        };
+        for title in [None, Some(" "), Some("title\u{202e}spoof")] {
+            let rows = labels.display_rows(SavedSummary::Ready(SavedSummaryFacts {
+                title, native_action_pairs: 0, legacy_mapped_controls: 0,
+            }));
+            assert_eq!(rows[0], ("Status", labels.saved_only.to_owned()));
+            assert_eq!(rows[1], ("Runtime bindings", "Not verified".into()));
+            assert_eq!(rows[2], ("Title", "Unknown".into()));
+            assert_eq!(rows[3], ("Native action pairs", "0".into()));
+            assert_eq!(rows[4], ("Legacy controls", "0".into()));
+        }
+        assert_eq!(labels.display_rows(SavedSummary::Stale), [("Status", "Stale".to_owned())]);
     }
 
     #[test]

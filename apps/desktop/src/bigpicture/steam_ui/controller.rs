@@ -2,7 +2,7 @@
 //! while this renderer emits intents from the real focus and pointer targets.
 
 use client::{ControllerFamily, DetectedController, DetectionSnapshot};
-use egui::{Align2, CornerRadius, Id, Rect, Ui, pos2, vec2};
+use egui::{Align2, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
 use model::AppId;
 use ui::{icons, widgets as w};
@@ -11,14 +11,22 @@ use super::super::focus::Focus;
 use super::super::paint::{self, GlyphFamily};
 use super::super::steam_skin::{SpMetrics, SpPalette};
 use super::super::steam_skin_controller::ControllerBindingSection;
+use super::super::steam_skin_switch::ActiveSkin;
 use super::controller_overview_paint::{self as overview_paint, overview_layout};
 use super::glyphs::{self, GlyphStyle, SteamGlyph};
 use super::primitives::{self, SpButtonKind};
 
 #[path = "controller_calibration_paint.rs"]
 mod controller_calibration_paint;
+use controller_calibration_paint::controller_deep_bridge::{
+    self, CalibrationPage, ConfiguratorPage, DeepPage, PageReadback, PanelLabels, PanelRows,
+    ReadbackRow, ReadbackScope, ReadbackValue, SavedConfiguration, SavedConfigurationKey,
+    SavedSelectionKind, SavedSummaryFacts, SavedSummaryLabels,
+};
 const MAX_VISIBLE_PADS: usize = 4;
 const CALIBRATION_READBACK: &str = "calibration-readback";
+const ROUTE_CFG_SUMMARY: &str = "controller.cfg.summary";
+const ROUTE_CAL_LEFT_INPUTS: &str = "controller.cal.linputs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ControllerInputPreference {
@@ -188,8 +196,159 @@ pub(crate) fn overview_entry_focus(id: AppId, can_edit: bool, can_view: bool) ->
     else { settings_id(id) }
 }
 
+fn controller_standard_scale_eligible(ui: &Ui) -> bool {
+    ui.ctx().data(|d| {
+        let high_contrast = d
+            .get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast"))
+            .unwrap_or(false);
+        let aurora_default = matches!(
+            d.get_temp::<ActiveSkin>(Id::unique("aurora_active_skin")),
+            Some(ActiveSkin::AuroraDefault)
+        );
+        !high_contrast && !aurora_default
+    })
+}
+
+fn controller_frame_scale(ui: &Ui, view: Rect, scale: f32) -> f32 {
+    overview_paint::launcher_controller_scale(
+        ui.ctx().content_rect(),
+        view,
+        scale,
+        ui.ctx().pixels_per_point(),
+        controller_standard_scale_eligible(ui),
+    )
+}
+
 pub(crate) fn view_layout_hit_rect(view: Rect, top: f32, scale: f32) -> Rect {
-    overview_layout(view, top, primitives::sanitize_scale(scale)).inspect
+    let est_screen = if primitives::rect_is_finite(view) && view.is_positive() {
+        Rect::from_min_size(
+            view.min,
+            vec2(view.width(), view.height().max(view.width() * 9.0 / 16.0)),
+        )
+    } else {
+        view
+    };
+    let s = overview_paint::launcher_controller_scale(est_screen, view, scale, 1.0, true);
+    overview_layout(view, top, s).inspect
+}
+
+fn saved_selection_kind(choice: &client::BindingChoice) -> SavedSelectionKind {
+    match choice {
+        client::BindingChoice::LocalFile(_) => SavedSelectionKind::LocalFile,
+        client::BindingChoice::Custom(_) => SavedSelectionKind::Custom,
+        client::BindingChoice::Community(_) => SavedSelectionKind::CachedCommunity,
+        client::BindingChoice::Template(client::TemplateChoice::Installed(_)) => {
+            SavedSelectionKind::InstalledTemplate
+        }
+        client::BindingChoice::Auto
+        | client::BindingChoice::Workshop(_)
+        | client::BindingChoice::Template(client::TemplateChoice::BuiltIn(_)) => {
+            SavedSelectionKind::Unresolved
+        }
+    }
+}
+
+fn saved_summary_labels() -> SavedSummaryLabels<'static> {
+    SavedSummaryLabels {
+        status: t!("Status"),
+        saved_only: t!("Saved layout. Runtime bindings not verified."),
+        runtime_status: t!("Steam Input"),
+        runtime_unverified: t!("Not verified"),
+        title: t!("Name"),
+        native_action_pairs: t!("Game actions"),
+        legacy_mapped_controls: t!("Mappings"),
+        unknown: t!("Unknown"),
+        missing: t!("Unavailable"),
+        stale: t!("Not verified"),
+        unsupported: t!("Unsupported"),
+    }
+}
+
+fn deep_panel_labels(status: &'static str) -> PanelLabels<'static> {
+    PanelLabels {
+        status,
+        empty: t!("None"),
+        missing: t!("Unavailable"),
+        stale: t!("Not verified"),
+        unknown: t!("Unknown"),
+        unsupported: t!("Unsupported"),
+    }
+}
+
+fn observed_capability(has_live_input: bool, supported: bool) -> ReadbackValue<'static> {
+    if !has_live_input {
+        ReadbackValue::Unknown
+    } else if supported {
+        ReadbackValue::Observed(t!("Yes"))
+    } else {
+        ReadbackValue::Unsupported
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_saved_layout_summary_section(
+    p: &egui::Painter,
+    view: Rect,
+    left: f32,
+    width: f32,
+    rows_top: f32,
+    s: f32,
+    scope: ReadbackScope,
+    choice: &client::BindingChoice,
+    document: Option<&client::LayoutDocument>,
+) -> f32 {
+    let page = DeepPage::from_route_id(ROUTE_CFG_SUMMARY)
+        .unwrap_or(DeepPage::Configurator(ConfiguratorPage::Summary));
+    let kind = saved_selection_kind(choice);
+    let origin = (scope, kind);
+    let current = SavedConfigurationKey {
+        scope,
+        origin: &origin,
+        choice,
+        kind,
+    };
+    let evidence = document.map(|document| SavedConfiguration {
+        key: SavedConfigurationKey {
+            scope,
+            origin: &origin,
+            choice,
+            kind,
+        },
+        document,
+    });
+    let summary = controller_deep_bridge::saved_summary(
+        page,
+        &current,
+        evidence.as_ref(),
+        |doc| SavedSummaryFacts {
+            title: doc.title(),
+            native_action_pairs: doc.native_actions().len(),
+            legacy_mapped_controls: doc.legacy_map().0.len(),
+        },
+    );
+    let layout = controller_calibration_paint::CalibrationReadbackLayout::for_section(
+        view, left, width, rows_top, s,
+    );
+    layout.paint_saved_summary(p, summary, &saved_summary_labels())
+}
+
+fn paint_calibration_deep_section(
+    p: &egui::Painter,
+    layout: &controller_calibration_paint::CalibrationReadbackLayout,
+    route_id: &str,
+    current: ReadbackScope,
+    verified: Option<(ReadbackScope, &[ReadbackRow<'_>])>,
+) -> f32 {
+    let page = DeepPage::from_route_id(route_id)
+        .unwrap_or(DeepPage::Calibration(CalibrationPage::LeftInputs));
+    let snapshot = verified.map(|(scope, rows)| PageReadback { page, scope, rows });
+    layout.paint_deep_rows(
+        p,
+        page,
+        current,
+        snapshot.as_ref(),
+        &deep_panel_labels(t!("Calibration & Deadzones")),
+    )
 }
 
 /// One focus / tap target for the full card. The resolved title has its own
@@ -248,7 +407,7 @@ pub(crate) fn draw_controller_overview(
         return (0.0, None);
     }
     use ControllerOverviewAction as Action;
-    let s = primitives::sanitize_scale(scale);
+    let s = controller_frame_scale(ui, view, scale);
     let clip = view.intersect(ui.clip_rect());
     let p = ui.painter().with_clip_rect(clip);
     let layout = overview_layout(view, top, s);
@@ -271,7 +430,8 @@ pub(crate) fn draw_controller_overview(
     let target_rows_h = if edit_target { step * (1 + usize::from(model.virtual_face_label.is_some())) as f32 }
         else if model.virtual_target_label.is_some() { 28.0 * s } else { 0.0 };
     let target_h = target_rows_h + target_hint.as_ref().map_or(0.0, |hint| hint.size().y + 8.0 * s);
-    let bottom_layout_h = (100.0 + 44.0 * shown as f32) * s + step * quick_rows as f32 + target_h;
+    let saved_summary_h = (if section_w < 300.0 * s { 50.0 } else { 42.0 } + 18.0) * s;
+    let bottom_layout_h = (100.0 + 44.0 * shown as f32) * s + step * quick_rows as f32 + target_h + saved_summary_h;
     overview_paint::paint_overview_shell(
         &p, view, top, &layout, bottom_layout_h, s, t!("Controller Layout"), model.game_title,
     );
@@ -373,10 +533,25 @@ pub(crate) fn draw_controller_overview(
                 }
             }
             let inset = if has_glyphs { 50.0 * s } else { 0.0 };
-            paint::line(&p, pos2(left + inset, cy), Align2::LEFT_CENTER, &safe_device_label(pad),
-                w::font(14.0 * s), SpPalette::HIGH_EMPHASIS, (section_w * 0.60 - inset).max(1.0));
+            let live = has_input(pad);
+            let cap_rows = [
+                ReadbackRow { label: t!("Gyro"), value: observed_capability(live, pad.has_gyro) },
+                ReadbackRow { label: t!("Game rumble"), value: observed_capability(live, pad.has_rumble) },
+            ];
+            let cap_pairs = deep_panel_labels(t!("Status")).display_rows(PanelRows::Ready(&cap_rows));
+            let name_w = (section_w * 0.60 - inset).max(1.0);
+            if section_w >= 280.0 * s {
+                paint::line(&p, pos2(left + inset, cy - 7.0 * s), Align2::LEFT_CENTER, &safe_device_label(pad),
+                    w::font(14.0 * s), SpPalette::HIGH_EMPHASIS, name_w);
+                let caps = format!("{}: {} · {}: {}", cap_pairs[0].0, cap_pairs[0].1, cap_pairs[1].0, cap_pairs[1].1);
+                paint::line(&p, pos2(left + inset, cy + 9.0 * s), Align2::LEFT_CENTER, &caps,
+                    w::font(11.5 * s), SpPalette::GREYNEUTRAL_11, name_w);
+            } else {
+                paint::line(&p, pos2(left + inset, cy), Align2::LEFT_CENTER, &safe_device_label(pad),
+                    w::font(14.0 * s), SpPalette::HIGH_EMPHASIS, name_w);
+            }
             if section_w >= 220.0 * s {
-                let (label, ink) = if has_input(pad) {
+                let (label, ink) = if live {
                     (t!("Connected"), SpPalette::PLAY_GREEN)
                 } else {
                     (t!("Input unavailable"), SpPalette::GREYNEUTRAL_12)
@@ -388,7 +563,19 @@ pub(crate) fn draw_controller_overview(
         }
     }
 
-    (layout.top_h + bottom_layout_h, intent)
+    let choice = client::app_binding(model.app_id);
+    let summary_scope = ReadbackScope::Configuration {
+        owner: 0,
+        app: model.app_id,
+        visit: 0,
+        revision: client::preferences_revision(),
+    };
+    let summary_h = paint_saved_layout_summary_section(
+        &p, view, left, section_w, y, s, summary_scope, &choice, None,
+    );
+    let total_h = (y - top + summary_h).max(layout.top_h + bottom_layout_h);
+
+    (total_h, intent)
 }
 
 // The client exposes normalized global defaults, not a live per-controller
@@ -432,7 +619,7 @@ pub(crate) fn draw_calibration_readback(
     if !primitives::rect_is_finite(view) || !view.is_positive() || !top.is_finite() {
         return (0.0, false);
     }
-    let s = primitives::sanitize_scale(scale);
+    let s = controller_frame_scale(ui, view, scale);
     let clip = view.intersect(ui.clip_rect());
     let p = ui.painter().with_clip_rect(clip);
     let layout = controller_calibration_paint::CalibrationReadbackLayout::new(view, top, s);
@@ -440,7 +627,22 @@ pub(crate) fn draw_calibration_readback(
     layout.paint_header(&p, t!("Calibration and advanced settings"), &scope);
     let close = overview_button(ui, focus, clip, calibration_back_id(app_id), layout.back,
         Some(icons::CARET_LEFT), t!("Back"), SpButtonKind::Neutral, true, s);
-    (layout.paint_rows(&p, &calibration_rows(values)), close)
+    let rows = calibration_rows(values);
+    let _ = layout.paint_rows(&p, &rows);
+    // Global PadCalibration preferences are distinct from a live physical device
+    // calibration observation; keep the device scope unverified until a host proves one.
+    let device_scope = ReadbackScope::Device {
+        owner: 0,
+        app: app_id,
+        visit: 0,
+        instance: 0,
+        observation: 0,
+    };
+    let deep_layout = layout.after_rows(rows.len());
+    let total_h = paint_calibration_deep_section(
+        &p, &deep_layout, ROUTE_CAL_LEFT_INPUTS, device_scope, None,
+    );
+    (total_h, close)
 }
 
 #[cfg(test)]
@@ -692,12 +894,13 @@ mod tests {
             let ctx = egui::Context::default();
             let mut focus = Focus::default();
             for pressed in [false, true] {
-                let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                     focus.current = Some(quick_id(model.app_id, key));
                     focus.begin(ui, None, pressed);
                     assert_eq!(draw_controller_overview(ui, &mut focus, view, 0.0, 1.0, &model).1,
                         pressed.then_some(expected));
                 });
+                out.textures_delta.clear();
             }
         }
     }
@@ -733,5 +936,166 @@ mod tests {
             assert!(text.contains(&t!("No controllers detected")));
             assert!(!text.contains(&t!("Connected")));
         }
+    }
+
+    #[test]
+    fn production_saved_summary_bridge_projects_real_vdf_and_rejects_unresolved_or_stale() {
+        let vdf = r##""controller_mappings"
+{
+    "version" "3"
+    "title" "Odin Custom Layout"
+    "controller_type" "controller_xboxone"
+    "actions" { "InGame" { "title" "In-Game" } }
+    "group" { "id" "0" "mode" "four_buttons" "inputs" { "button_a" { "activators" { "Full_Press" { "bindings" { "binding" "game_action InGame jump, Jump, " } } } } } }
+    "preset" { "id" "0" "name" "InGame" "group_source_bindings" { "0" "button_diamond active" } }
+}"##;
+        let doc = client::LayoutDocument::parse(vdf).expect("valid VDF");
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0));
+        let valid_scope = ReadbackScope::Configuration {
+            owner: 1, app: 42, visit: 7, revision: 3,
+        };
+        let render = |scope, choice: client::BindingChoice, doc_opt: Option<&client::LayoutDocument>| {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                paint_saved_layout_summary_section(
+                    ui.painter(), view, 50.0, 800.0, 40.0, 1.0, scope, &choice, doc_opt,
+                );
+            });
+            out.textures_delta.clear();
+            out.shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+
+        let ready = render(valid_scope, client::BindingChoice::LocalFile("custom.vdf".into()), Some(&doc));
+        assert!(ready.iter().any(|s| s == t!("Saved layout. Runtime bindings not verified.")));
+        assert!(ready.iter().any(|s| s == t!("Not verified")));
+        assert!(ready.iter().any(|s| s == "Odin Custom Layout"));
+        assert!(ready.iter().any(|s| s == "1"));
+
+        for unresolved in [
+            client::BindingChoice::Auto,
+            client::BindingChoice::Workshop(999),
+            client::BindingChoice::Template(client::TemplateChoice::BuiltIn(client::BuiltInTemplate::Gamepad)),
+        ] {
+            let rows = render(valid_scope, unresolved, Some(&doc));
+            assert_eq!(rows, vec![t!("Status"), t!("Unavailable")]);
+        }
+
+        let unverified = ReadbackScope::Configuration { owner: 0, app: 42, visit: 0, revision: 3 };
+        let denied = render(unverified, client::BindingChoice::LocalFile("custom.vdf".into()), Some(&doc));
+        assert_eq!(denied, vec![t!("Status"), t!("Unavailable")]);
+    }
+
+    #[test]
+    fn production_controller_surfaces_use_single_142_scale_at_odin3_130_percent() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 70.7), pos2(1920.0, 1009.3));
+        let inflated = 1.7665554;
+        let model = ControllerOverviewModel {
+            app_id: 42, game_title: "Synthetic game",
+            steam_input_preference: ControllerInputPreference::Enabled,
+            virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None,
+            device_preset_label: None, observed: None, layout_name: "Fixture layout",
+            can_edit: false, can_view: true, can_open_input: false, can_open_calibration: true,
+            rumble_enabled: true, quick: None,
+        };
+        let measure_card_width = |high_contrast: bool, skin: ActiveSkin| {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| {
+                d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast);
+                d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), 130_u8);
+                d.insert_temp(Id::unique("aurora_active_skin"), skin);
+            });
+            let mut focus = Focus::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                draw_controller_overview(ui, &mut focus, view, view.top(), inflated, &model);
+            });
+            out.textures_delta.clear();
+            out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == SpPalette::GREYNEUTRAL_5 && rect.rect.width() > 700.0 => {
+                    Some(rect.rect.width())
+                }
+                _ => None,
+            }).expect("passive current-layout card")
+        };
+        // Standard Steam Game Mode on Odin 3 (user_scale=1.3, ui_text_scale_pct==100): single 1.42x (800*1.42=1136px).
+        let standard_w = measure_card_width(false, ActiveSkin::SteamGameMode);
+        assert!((standard_w - 1136.0).abs() < 0.2, "expected 1136px, got {standard_w}");
+        let hit = view_layout_hit_rect(view, view.top(), inflated);
+        assert!((hit.width() - 525.4).abs() < 0.2, "expected 370*1.42=525.4px, got {}", hit.width());
+        // High-contrast and AuroraDefault retain the caller's enlarged scale.
+        assert!(measure_card_width(true, ActiveSkin::SteamGameMode) > 1250.0);
+        assert!(measure_card_width(false, ActiveSkin::AuroraDefault) > 1250.0);
+
+        // Calibration readback also uses single 1.42x (row width 800*1.42=1136px) and emits the passive deep row.
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), false);
+            d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), 130_u8);
+            d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+        });
+        let mut focus = Focus::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            draw_calibration_readback(ui, &mut focus, view, view.top(), inflated, 42,
+                Some(client::PadCalibration::default()));
+        });
+        out.textures_delta.clear();
+        let separator_w = out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::LineSegment { points, stroke } if stroke.color == SpPalette::FIELD_SEPARATOR => {
+                Some((points[1].x - points[0].x).abs())
+            }
+            _ => None,
+        }).expect("calibration row separator");
+        assert!((separator_w - 1136.0).abs() < 0.2, "expected 1136px, got {separator_w}");
+        let labels: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        }).collect();
+        assert!(labels.contains(&t!("Calibration & Deadzones")));
+    }
+
+    #[test]
+    fn production_observed_controller_capabilities_distinguish_observed_unsupported_and_unknown() {
+        let mut live_pad = pad(ControllerFamily::Xbox, "SDL3");
+        live_pad.name = "Odin Pad".into();
+        live_pad.has_gyro = true;
+        live_pad.has_rumble = false;
+        let mut meta_pad = pad(ControllerFamily::Xbox, "sysfs");
+        meta_pad.name = "Sysfs Pad".into();
+        meta_pad.has_gyro = true;
+        meta_pad.has_rumble = true;
+        let snapshot = DetectionSnapshot {
+            backend: "SDL3",
+            controllers: vec![live_pad, meta_pad],
+            note: None,
+        };
+        let model = ControllerOverviewModel {
+            app_id: 42, game_title: "Synthetic game",
+            steam_input_preference: ControllerInputPreference::Enabled,
+            virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None,
+            device_preset_label: None, observed: Some(&snapshot), layout_name: "Fixture layout",
+            can_edit: false, can_view: false, can_open_input: false, can_open_calibration: false,
+            rumble_enabled: false, quick: None,
+        };
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0));
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            draw_controller_overview(ui, &mut focus, view, 0.0, 1.0, &model);
+        });
+        out.textures_delta.clear();
+        let labels: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect();
+        let expected_live = format!("{}: {} · {}: {}", t!("Gyro"), t!("Yes"), t!("Game rumble"), t!("Unsupported"));
+        let expected_meta = format!("{}: {} · {}: {}", t!("Gyro"), t!("Unknown"), t!("Game rumble"), t!("Unknown"));
+        assert!(labels.contains(&expected_live), "missing {expected_live:?} in {labels:?}");
+        assert!(labels.contains(&expected_meta), "missing {expected_meta:?} in {labels:?}");
     }
 }

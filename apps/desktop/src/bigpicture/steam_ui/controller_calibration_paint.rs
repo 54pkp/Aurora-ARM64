@@ -4,10 +4,9 @@
 use super::{SpPalette, paint, w};
 use egui::{Align2, CornerRadius, Painter, Rect, Stroke, pos2, vec2};
 
-// The existing global readback remains distinct. TC-7 deep screens can
-// borrow this paint-only bridge after their host proves the provider scope.
+// The existing global readback remains distinct. TC-7 deep screens share
+// this paint-only bridge after their host proves the provider scope.
 #[path = "controller_deep_bridge.rs"]
-#[allow(dead_code)]
 pub(crate) mod controller_deep_bridge;
 
 pub(crate) struct CalibrationReadbackLayout {
@@ -47,6 +46,39 @@ impl CalibrationReadbackLayout {
         }
     }
 
+    /// Passive row-only section positioned inside an existing Steam controller page,
+    /// sharing the exact same row geometry, separator stroke, and compact breakpoint.
+    pub(crate) fn for_section(view: Rect, left: f32, width: f32, rows_top: f32, scale: f32) -> Self {
+        let compact = width < 300.0 * scale;
+        Self {
+            back: Rect::NOTHING,
+            view,
+            left,
+            width,
+            top: rows_top,
+            scale,
+            rows_top,
+            row_h: if compact { 50.0 } else { 42.0 } * scale,
+            compact,
+        }
+    }
+
+    /// Continue painting a passive readback section directly below `row_count`
+    /// already-painted rows in the same column.
+    pub(crate) fn after_rows(&self, row_count: usize) -> Self {
+        Self {
+            back: Rect::NOTHING,
+            view: self.view,
+            left: self.left,
+            width: self.width,
+            top: self.top,
+            scale: self.scale,
+            rows_top: self.rows_top + row_count as f32 * self.row_h,
+            row_h: self.row_h,
+            compact: self.compact,
+        }
+    }
+
     pub(crate) fn paint_header(&self, p: &Painter, title: &str, scope: &str) {
         let s = self.scale;
         let p = p.with_clip_rect(p.clip_rect().intersect(self.view));
@@ -81,7 +113,6 @@ impl CalibrationReadbackLayout {
     /// Deep-page adapter; the host supplies current scope and immutable
     /// evidence, never an input action. Only the same shared rows painter
     /// draws a confirmed or unavailable panel. No route is opened here.
-    #[allow(dead_code)]
     pub(crate) fn paint_deep_rows<'a>(
         &self,
         p: &Painter,
@@ -92,6 +123,18 @@ impl CalibrationReadbackLayout {
     ) -> f32 {
         let rows = controller_deep_bridge::project(page, current, readback);
         self.paint_rows(p, &labels.display_rows(rows))
+    }
+
+    /// The saved configuration adapter intentionally cannot paint a live
+    /// calibration result or open a configurator. Share the ordinary passive
+    /// row geometry, with the saved-only source qualifier in the first row.
+    pub(crate) fn paint_saved_summary(
+        &self,
+        p: &Painter,
+        summary: controller_deep_bridge::SavedSummary<'_>,
+        labels: &controller_deep_bridge::SavedSummaryLabels<'_>,
+    ) -> f32 {
+        self.paint_rows(p, &labels.display_rows(summary))
     }
 
     pub(crate) fn paint_rows(&self, p: &Painter, rows: &[(&str, impl AsRef<str>)]) -> f32 {
@@ -293,6 +336,37 @@ mod tests {
             let (stale_h, stale) = painted_deep_rows(&ctx, page, next, Some(&snap));
             assert_eq!(stale, ["Status", "Stale"]);
             assert!(stale_h < observed_h);
+        }
+    }
+
+    #[test]
+    fn saved_summary_paints_actual_counts_and_never_stale_rows() {
+        use controller_deep_bridge::{SavedSummary, SavedSummaryFacts, SavedSummaryLabels};
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0));
+        let layout = CalibrationReadbackLayout::new(rect, 0.0, 1.0);
+        let labels = SavedSummaryLabels {
+            status: "Status", saved_only: "Saved layout",
+            runtime_status: "Runtime bindings", runtime_unverified: "Not verified",
+            title: "Title", native_action_pairs: "Native action pairs", legacy_mapped_controls: "Legacy controls",
+            unknown: "Unknown", missing: "Unavailable", stale: "Stale", unsupported: "Unsupported",
+        };
+        let ctx = egui::Context::default();
+        for (summary, expected) in [
+            (SavedSummary::Ready(SavedSummaryFacts { title: Some("Selected local document"),
+                native_action_pairs: 2, legacy_mapped_controls: 3 }),
+                vec!["Status", labels.saved_only, labels.runtime_status, labels.runtime_unverified, "Title",
+                    "Selected local document", "Native action pairs", "2", "Legacy controls", "3"]),
+            (SavedSummary::Stale, vec!["Status", "Stale"]),
+            (SavedSummary::Missing, vec!["Status", "Unavailable"]),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() },
+                |ui| { layout.paint_saved_summary(ui.painter(), summary, &labels); });
+            out.textures_delta.clear();
+            let actual: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            }).collect();
+            assert_eq!(actual, expected);
         }
     }
 

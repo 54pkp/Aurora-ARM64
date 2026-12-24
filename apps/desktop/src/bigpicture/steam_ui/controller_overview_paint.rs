@@ -5,6 +5,43 @@ use egui::{Align2, Color32, CornerRadius, Painter, Rect, pos2, vec2};
 
 const TOP_BACKGROUND: Color32 = Color32::from_rgb(0x0a, 0x0e, 0x13);
 
+/// Official SteamOS 1080p Controller captures run at 1353×761 CSS px (DPR 1.42).
+pub(crate) const STEAMOS_CONTROLLER_DPR: f32 = 1.42;
+
+/// Under standard Steam Game Mode (`!high_contrast` and `ui_text_scale_pct == 100`),
+/// clamp automatic handheld enlargement to a single `1.42×` viewport CSS scale so
+/// `bigpicture_scale = 1.3` does not doubly magnify controller surfaces on 1080p
+/// displays. Never shrinks desktop `1.0×` or compact scales, remains invariant
+/// across horizontal slide transitions, and preserves full `scale` when
+/// accessibility or `AuroraDefault` opts out (`standard == false`).
+pub(crate) fn launcher_controller_scale(
+    screen: Rect,
+    view: Rect,
+    scale: f32,
+    pixels_per_point: f32,
+    standard: bool,
+) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    if !standard
+        || !primitives::rect_is_finite(screen)
+        || !primitives::rect_is_finite(view)
+        || !pixels_per_point.is_finite()
+        || pixels_per_point <= 0.0
+    {
+        return s;
+    }
+    let visible = screen.intersect(view);
+    if !visible.is_positive() {
+        return s;
+    }
+    let unit = (view.width().min(screen.width()) / 1920.0).min(screen.height() / 1080.0);
+    if !unit.is_finite() || unit <= 0.0 {
+        return s;
+    }
+    let css_cap = (unit * STEAMOS_CONTROLLER_DPR).max(pixels_per_point.recip());
+    primitives::sanitize_scale(s.min(css_cap))
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct OverviewLayout {
     pub(crate) left: f32,
@@ -206,5 +243,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn qa109_controller_scale_uses_single_142_css_scale_without_130_double_inflation() {
+        for ppp in [1.0_f32, 1.25, 1.42, 2.0] {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0) / ppp);
+            let view = Rect::from_min_max(pos2(0.0, 70.7 / ppp), pos2(1920.0, 1009.3) / ppp);
+            let inflated = 1.7665554 / ppp;
+            for dx in [136.9_f32, 5.8, 0.0] {
+                let moved = view.translate(vec2(dx / ppp, 0.0));
+                let s = launcher_controller_scale(screen, moved, inflated, ppp, true);
+                assert!((s * ppp - 1.42).abs() < 0.001, "ppp={ppp} dx={dx} s={s}");
+                let layout = overview_layout(moved, moved.top(), s);
+                assert!((layout.current.width() * ppp - 1136.0).abs() < 0.1);
+                if ppp <= 1.42 {
+                    assert!((layout.edit.width() * ppp - 525.4).abs() < 0.1);
+                    assert!((layout.inspect.width() * ppp - 525.4).abs() < 0.1);
+                    assert!((layout.settings.width() * ppp - 56.8).abs() < 0.1);
+                }
+            }
+            // Accessibility / AuroraDefault opt-out retains the caller's full scale.
+            assert!((launcher_controller_scale(screen, view, inflated, ppp, false) - inflated).abs() < 0.001);
+        }
+        // Desktop 1280x720, reduced 800x520, and 4K 3840x2160 are never shrunk.
+        let desktop = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        assert_eq!(launcher_controller_scale(desktop, desktop, 1.0, 1.0, true), 1.0);
+        let compact = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 520.0));
+        assert_eq!(launcher_controller_scale(compact, compact, 0.55, 1.0, true), 0.55);
+        let uhd = Rect::from_min_size(pos2(0.0, 0.0), vec2(3840.0, 2160.0));
+        assert_eq!(launcher_controller_scale(uhd, uhd, 2.0, 1.0, true), 2.0);
     }
 }
