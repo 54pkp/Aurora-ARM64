@@ -16,7 +16,6 @@ const HOME_REF_CSS_H: f32 = 761.5;
 /// Single-DPR (`1.42×` at 1080p) Home CSS unit locked when standard text scale
 /// (`ui_text_scale_pct == 100`) is active, preventing `user_scale` double-scaling
 /// while preserving user accessibility scaling when `ui_text_scale_pct > 100`.
-#[allow(dead_code)]
 pub(crate) fn home_calibrated_css_unit(
     screen: Rect,
     view: Rect,
@@ -47,7 +46,6 @@ pub(crate) fn home_calibrated_css_unit(
 /// - Featured card 0: `[26.5, 406.0, 480.5, 224.5]` CSS (`682 × 319px` @ 1080p, `y=576..895`)
 /// - Portrait cards 1..: `146.0 × 219.5` CSS (`207 × 312px` @ 1080p, `y=580..892`),
 ///   `4.5` CSS gap after featured, `10.5` CSS gap between portraits (`156.5` CSS = `222px` pitch).
-#[allow(dead_code)]
 pub(crate) fn compute_home_carousel_layout_calibrated(
     screen: Rect,
     viewport: Rect,
@@ -145,7 +143,6 @@ pub(crate) fn compute_home_carousel_layout_calibrated(
 
 /// Shared SteamOS Home calibrated subtitle layout (`home.topbar.default.layout.json`
 /// node 26: `12px/700`, `line-height: 14px`, `letter-spacing: 0.5px`).
-#[allow(dead_code)]
 pub(crate) fn home_calibrated_subtitle_job(
     text: String,
     max_width: f32,
@@ -172,7 +169,6 @@ pub(crate) fn home_calibrated_subtitle_job(
 /// Shared tracked single-line galley helper using `Color32::PLACEHOLDER` so callers
 /// supply the final ink via `Painter::galley(..., ink)` while preserving exact
 /// SteamOS CSS `letter-spacing: 0.5px` (`home.topbar.default` & `home.tab.*.default`).
-#[allow(dead_code)]
 pub(crate) fn home_tracked_no_wrap(
     p: &Painter,
     text: String,
@@ -197,7 +193,6 @@ pub(crate) fn home_tracked_no_wrap(
 /// Shared SteamOS first-screen focused caption painter (`home.topbar.default.layout.json`
 /// nodes 24–26: title `18px/800` at `y=636.5`, play mark `10×10` `#59BF40` at `y=657.5`,
 /// playtime `12px/700` `white 50%` at `x=45, y=657`).
-#[allow(dead_code)]
 pub(crate) fn paint_home_captured_caption_shared(
     p: &Painter,
     card_origin_x: f32,
@@ -241,7 +236,6 @@ pub(crate) fn paint_home_captured_caption_shared(
 /// Shared SteamOS first-screen lower 3-tab legend (`home.topbar.default.layout.json`
 /// nodes 64–70: `新情报速递` + blue unread dot `10×10`, `好友` + green `22px` online pill, `推荐`,
 /// `12px/700`, `letter-spacing: 0.5px`).
-#[allow(dead_code)]
 pub(crate) fn paint_home_lower_tabs_legend_shared(
     p: &Painter,
     center_x: f32,

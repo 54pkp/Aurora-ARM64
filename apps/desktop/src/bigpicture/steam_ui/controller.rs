@@ -17,7 +17,7 @@ use super::glyphs::{self, GlyphStyle, SteamGlyph};
 use super::primitives::{self, SpButtonKind};
 
 #[path = "controller_calibration_paint.rs"]
-mod controller_calibration_paint;
+pub(crate) mod controller_calibration_paint;
 use controller_calibration_paint::controller_deep_bridge::{
     self, CalibrationPage, ConfiguratorPage, DeepPage, PageReadback, PanelLabels, PanelRows,
     ReadbackRow, ReadbackScope, ReadbackValue, SavedConfiguration, SavedConfigurationKey,

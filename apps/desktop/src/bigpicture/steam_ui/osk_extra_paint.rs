@@ -5,59 +5,37 @@ use egui::{Align2, Color32, CornerRadius, FontFamily, FontId, Galley, Painter, P
 use std::sync::Arc;
 
 /// Upper shifted sublabel opacity on idle `SteamDeckDefault` caps (`#FFFFFF @ 0.45`).
-#[allow(dead_code)]
 pub(crate) const STEAM_OSK_SHIFT_LABEL_ALPHA: u8 = 115;
 /// Exact `TB-1d-3` OSK shell / seam / one-shot Shift background (`#23262E`).
-#[allow(dead_code)]
 pub(crate) const STEAM_OSK_SHELL_BG: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
 /// Exact `TB-1d-3` OSK accent blue (`#1A9FFF`).
-#[allow(dead_code)]
 pub(crate) const STEAM_OSK_ACCENT_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
 /// Exact `TB-1d-3` OSK focused keycap dark ink (`#0E141B`).
-#[allow(dead_code)]
 pub(crate) const STEAM_OSK_DARK_INK: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
 /// Exact `TB-1d-3` Chinese candidate / preview bar height (`24 CSS` = `34.1 px` @ `1.42×`).
-#[allow(dead_code)]
 pub(crate) const CANDIDATE_BAR_HEIGHT_CSS: f32 = 24.0;
 /// Exact `TB-1d-3` OSK preview / status warning ink (`#FFC82C`).
-#[allow(dead_code)]
 pub(crate) const CANDIDATE_BANNER_YELLOW: Color32 = Color32::from_rgb(0xff, 0xc8, 0x2c);
 
 /// Exact `TB-1d-3` Emoji panel metrics (`tb1d3.osk.emoji.layout.json`: `1353.5×761.5 @ 1.42×`).
-#[allow(dead_code)]
 pub(crate) const EMOJI_PANEL_HEIGHT_CSS: f32 = 230.0;
-#[allow(dead_code)]
 pub(crate) const EMOJI_CATEGORY_COUNT: usize = 12;
-#[allow(dead_code)]
 pub(crate) const EMOJI_CATEGORY_BAR_HEIGHT_CSS: f32 = 47.0;
-#[allow(dead_code)]
 pub(crate) const EMOJI_CATEGORY_TAB_W_CSS: f32 = 75.5;
-#[allow(dead_code)]
 pub(crate) const EMOJI_CATEGORY_TAB_H_CSS: f32 = 44.0;
-#[allow(dead_code)]
 pub(crate) const EMOJI_CATEGORY_TAB_GAP_CSS: f32 = 3.0;
-#[allow(dead_code)]
 pub(crate) const EMOJI_CATEGORY_BUMPER_W_CSS: f32 = 32.0;
-#[allow(dead_code)]
 pub(crate) const EMOJI_GRID_ROWS: usize = 3;
-#[allow(dead_code)]
 pub(crate) const EMOJI_CELL_PITCH_X_CSS: f32 = 58.0;
-#[allow(dead_code)]
 pub(crate) const EMOJI_CELL_PITCH_Y_CSS: f32 = 44.0;
-#[allow(dead_code)]
 pub(crate) const EMOJI_CELL_INK_W_CSS: f32 = 28.0;
-#[allow(dead_code)]
 pub(crate) const EMOJI_CELL_INK_H_CSS: f32 = 32.0;
-#[allow(dead_code)]
 pub(crate) const EMOJI_TAB_ACTIVE_BG: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
-#[allow(dead_code)]
 pub(crate) const EMOJI_TAB_IDLE_BG: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
-#[allow(dead_code)]
 pub(crate) const EMOJI_TAB_SEPARATOR_BG: Color32 = Color32::BLACK;
 
 /// 12 local, account-free Emoji category tabs with ASCII fallbacks matching
 /// the 12-tab top strip in `tb1d3.osk.emoji.png`.
-#[allow(dead_code)]
 pub(crate) const STEAM_EMOJI_CATEGORIES: [(&str, &str); EMOJI_CATEGORY_COUNT] = [
     ("🕒", "Rec"),
     ("😀", "Face"),
@@ -74,7 +52,6 @@ pub(crate) const STEAM_EMOJI_CATEGORIES: [(&str, &str); EMOJI_CATEGORY_COUNT] = 
 ];
 
 /// Shift / Caps visual state for `TB-1d-3` OSK states 1 (One-Shot) and 2 (Lock).
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SteamOskShiftVisual {
     Idle,
@@ -83,7 +60,6 @@ pub(crate) enum SteamOskShiftVisual {
 }
 
 /// Resolved cap fill, text ink, bold flag and radius (`r = 0`) for SteamOS Shift/Caps states.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SteamOskCapStyle {
     pub fill: Color32,
@@ -98,7 +74,6 @@ pub(crate) struct SteamOskCapStyle {
 /// - `Locked` (`tb1d3.osk.symbols`): `#1A9FFF` fill, `#FFFFFF` ink (`12 CSS w700`)
 /// - `focused`: `#FFFFFF` fill, `#0E141B` ink, `r = 0`
 /// - `touched`: `#FFFFFF` fill, `#000000` ink, `r = 0`
-#[allow(dead_code)]
 pub(crate) fn steam_osk_shift_style(
     state: SteamOskShiftVisual,
     focused: bool,
@@ -143,7 +118,6 @@ pub(crate) fn steam_osk_shift_style(
 }
 
 /// Geometry of the `24 CSS` Chinese Pinyin candidate bar (`x=36, w=1280, h=24 CSS`).
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CandidateBarLayout {
     pub bar_rect: Rect,
@@ -156,7 +130,6 @@ pub(crate) struct CandidateBarLayout {
 
 /// Lay out the `24 CSS` Chinese Pinyin candidate bar with preedit pill, `LB ‹` / `› RB`
 /// pagination controls, `1..=5` candidate slots, and right page readout.
-#[allow(dead_code)]
 pub(crate) fn layout_candidate_bar(
     bar_rect: Rect,
     candidate_count: usize,
@@ -227,7 +200,7 @@ pub(crate) fn layout_candidate_bar(
 /// Paint the `24 CSS` Chinese Pinyin candidate bar (`#000000` fill, `r = 0`,
 /// active candidate highlight `#1A9FFF`, focused `#FFFFFF`, `14 CSS` candidates,
 /// pagination arrows and page counter).
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_candidate_bar(
     p: &Painter,
     layout: &CandidateBarLayout,
@@ -316,13 +289,16 @@ pub(crate) fn paint_candidate_bar(
             num_fg,
         );
         let text_cx = rect.left() + gutter + (rect.width() - gutter) * 0.5;
-        sp.text(
-            pos2(text_cx, rect.center().y),
-            Align2::CENTER_CENTER,
-            *word,
-            cand_font.clone(),
-            fg,
-        );
+        let word_clip = Rect::from_min_max(pos2(rect.left() + gutter, rect.top()), rect.max).intersect(slot_clip);
+        if word_clip.is_positive() {
+            sp.with_clip_rect(word_clip).text(
+                pos2(text_cx, rect.center().y),
+                Align2::CENTER_CENTER,
+                *word,
+                cand_font.clone(),
+                fg,
+            );
+        }
     }
 
     if page_count > 0 && layout.page_rect.is_positive() {
@@ -338,7 +314,6 @@ pub(crate) fn paint_candidate_bar(
 
 /// Complete geometry of the `TB-1d-3` Emoji panel (`h = 230 CSS`, 12 category tabs,
 /// 3-row grid, and 7-key bottom action row).
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct EmojiPanelLayout {
     pub panel_rect: Rect,
@@ -357,7 +332,6 @@ pub(crate) struct EmojiPanelLayout {
 /// - Top category bar: `47 CSS` (`LB` `32×47` + 12 tabs `75.5×44` + `RB` `32×47`, `3 CSS` seam)
 /// - Middle 3-row grid: `3 × 44 CSS` row pitch (`58 CSS` col pitch, `28×32 CSS` glyph box)
 /// - Bottom action row: `47 CSS` (`ABC 105`, `Space 540`, `Backspace 150`, `Enter 150`, `Up/Left 105`, `Down/Right 105`, `Dismiss 105`, `h = 44 CSS`, `3 CSS` seam)
-#[allow(dead_code)]
 pub(crate) fn layout_emoji_panel(panel_rect: Rect, cols: usize, scale: f32) -> EmojiPanelLayout {
     let s = if scale.is_finite() && scale > 0.0 {
         scale.clamp(0.5, 3.0)
@@ -490,7 +464,6 @@ pub(crate) fn layout_emoji_panel(panel_rect: Rect, cols: usize, scale: f32) -> E
 
 /// Paint the `TB-1d-3` Emoji panel shell (`#23262E`), `LB`/`RB` bumper pills,
 /// 12 category tabs (`#3D4450` active, `#0E141B` idle, `#000000` divider, `#FFFFFF` focused).
-#[allow(dead_code)]
 pub(crate) fn paint_emoji_panel_chrome(
     p: &Painter,
     layout: &EmojiPanelLayout,

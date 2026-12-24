@@ -14,78 +14,46 @@ use egui::text::{LayoutJob, TextFormat};
 // ---------------------------------------------------------------------------
 
 /// Outer full-deflection ring radius: `91.5 CSS px` (`130 px` @ `1.42×`).
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_OUTER_RADIUS_CSS: f32 = 91.5;
 /// Default (`10000 / 32768`) inner deadzone ring radius: `28.9 CSS px` (`41 px` @ `1.42×`).
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_DEFAULT_DEADZONE_RADIUS_CSS: f32 = 28.9;
 /// Live stick position indicator dot diameter: `10.0 CSS px` (`14.2 px` @ `1.42×`).
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_CENTER_DOT_DIAMETER_CSS: f32 = 10.0;
 
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_OUTER_FILL: Color32 = Color32::from_rgb(0x3A, 0x40, 0x4C);
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_OUTER_STROKE: Color32 = Color32::from_rgb(0x5E, 0x67, 0x71);
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_INNER_FILL: Color32 = Color32::from_rgb(0x57, 0x78, 0x89);
-#[allow(dead_code)]
-pub(crate) const CALIBRATION_INNER_STROKE: Color32 = Color32::from_rgb(0x60, 0x6E, 0x7A);
-#[allow(dead_code)]
+pub(crate) const CALIBRATION_INNER_STROKE: Color32 = Color32::from_rgb(0x62, 0x6B, 0x76);
 pub(crate) const CALIBRATION_DOT_FILL: Color32 = Color32::from_rgb(0xE0, 0xE6, 0xEA);
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_DOT_HALO: Color32 = Color32::from_rgb(0xB6, 0xC4, 0xCC);
 
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_STAGE_X_CSS: f32 = 360.5;
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_LEFT_STAGE_X_CSS: f32 = 341.0;
-#[allow(dead_code)]
-pub(crate) const CALIBRATION_RIGHT_STAGE_X_CSS: f32 = 360.5;
-#[allow(dead_code)]
+pub(crate) const CALIBRATION_RIGHT_STAGE_X_CSS: f32 = CALIBRATION_STAGE_X_CSS;
 pub(crate) const CALIBRATION_STAGE_Y_CSS: f32 = 71.0;
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_STAGE_W_CSS: f32 = 428.0;
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_STAGE_H_CSS: f32 = 309.0;
 /// Left stick center `(533.0, 182.7)` relative to Left stage `(341.0, 71.0)`.
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_LEFT_CENTER_OFFSET_CSS: (f32, f32) = (192.0, 111.7);
 /// Right stick center `(592.8, 182.7)` relative to Right stage `(360.5, 71.0)`.
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_RIGHT_CENTER_OFFSET_CSS: (f32, f32) = (232.3, 111.7);
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_FOOTER_H_CSS: f32 = 40.5;
 
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_SLIDER_CARD_Y_CSS: f32 = 312.0;
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_SLIDER_CARD_W_CSS: f32 = 1007.0;
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_SLIDER_CARD_H_CSS: f32 = 100.0;
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_SLIDER_TRACK_W_CSS: f32 = 983.0;
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_SLIDER_TRACK_H_CSS: f32 = 6.0;
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_SLIDER_TRACK_R_CSS: f32 = 3.0;
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_SLIDER_THUMB_D_CSS: f32 = 24.0;
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_DEFAULT_TRIANGLE_W_CSS: f32 = 13.4;
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_DEFAULT_TRIANGLE_H_CSS: f32 = 7.7;
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_DEFAULT_TRIANGLE_COLOR: Color32 = Color32::from_rgb(0x8B, 0x92, 0x9A);
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_DEFAULT_DEADZONE_RAW: u16 = 10_000;
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_SLIDER_MAX_RAW: u16 = 20_000;
-#[allow(dead_code)]
 pub(crate) const CALIBRATION_MAX_DEADZONE_RAW: u16 = 32_768;
 
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum StickCalibrationSide {
     Left,
     Right,
@@ -93,7 +61,6 @@ pub(crate) enum StickCalibrationSide {
 
 /// Convert raw Steam deadzone (`0..=32768`, default `10000`) to inner circle radius in CSS px.
 /// Matches official `tb1d3.controller.cal.{linputs,rinputs}` (`10000 -> 28.9 CSS` inside `91.5 CSS`).
-#[allow(dead_code)]
 pub(crate) fn calibration_deadzone_radius_css(deadzone_raw: u16) -> f32 {
     if deadzone_raw == 0 {
         return 0.0;
@@ -107,7 +74,6 @@ pub(crate) fn calibration_deadzone_radius_css(deadzone_raw: u16) -> f32 {
 }
 
 /// Convert normalized `PadCalibration` deadzone (`0.0..=0.50`) into raw Steam deadzone units (`0..=32768`).
-#[allow(dead_code)]
 pub(crate) fn calibration_deadzone_raw_from_fraction(fraction: f32) -> u16 {
     if !fraction.is_finite() || fraction <= 0.0 {
         return 0;
@@ -115,7 +81,6 @@ pub(crate) fn calibration_deadzone_raw_from_fraction(fraction: f32) -> u16 {
     (fraction.clamp(0.0, 1.0) * f32::from(CALIBRATION_MAX_DEADZONE_RAW)).round() as u16
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StickDeadzoneGaugeLayout {
     pub(crate) stage: Rect,
@@ -125,7 +90,6 @@ pub(crate) struct StickDeadzoneGaugeLayout {
     pub(crate) scale: f32,
 }
 
-#[allow(dead_code)]
 impl StickDeadzoneGaugeLayout {
     pub(crate) fn compute(stage: Rect, side: StickCalibrationSide, scale: f32) -> Self {
         let s = primitives::sanitize_scale(scale);
@@ -243,7 +207,6 @@ fn paint_cal_footer_glyph(
 }
 
 /// Paint the shared dynamic `GlyphFamily` prompts inside the `40.5 CSS` footer bar.
-#[allow(dead_code)]
 pub(crate) fn paint_calibration_footer_prompts(
     p: &Painter,
     view: Rect,
@@ -309,7 +272,6 @@ pub(crate) fn paint_calibration_footer_prompts(
 /// Paint the official SteamOS Calibration concentric deadzone visualizer:
 /// partial controller dark-body silhouette + wireframe backdrop + outer `R=91.5 CSS #3A404C`
 /// (`#5E6771` stroke) + inner `R=28.9 CSS #577889` (`#606E7A` stroke) + live `10 CSS #E0E6EA` dot.
-#[allow(dead_code)]
 pub(crate) fn paint_stick_deadzone_gauge(
     p: &Painter,
     gauge: &StickDeadzoneGaugeLayout,
@@ -478,7 +440,7 @@ pub(crate) fn paint_stick_deadzone_gauge(
         p.circle_stroke(
             gauge.center,
             (inner_r - 1.5 * s).max(0.5),
-            Stroke::new(inner_sw, Color32::from_rgb(0x62, 0x6B, 0x76)),
+            Stroke::new(inner_sw, CALIBRATION_INNER_STROKE),
         );
     }
 
@@ -500,7 +462,7 @@ pub(crate) fn paint_stick_deadzone_gauge(
 /// Paint the official `1007 × 100 CSS` Calibration deadzone slider card
 /// (`983 × 6 CSS r=3` track, `24 × 24 CSS` circular thumb, `#8B929A` default triangle,
 /// top-right numeric readout, and `12/16 CSS #B8BCBF` description).
-#[allow(clippy::too_many_arguments, dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_calibration_slider_card(
     p: &Painter,
     card: Rect,
@@ -545,8 +507,9 @@ pub(crate) fn paint_calibration_slider_card(
 
     // Full-width slider track (`983 × 6 CSS`, `r = 3 CSS`, `y = card.top + 51 CSS`)
     let track_h = CALIBRATION_SLIDER_TRACK_H_CSS * s;
+    let track_w = (CALIBRATION_SLIDER_TRACK_W_CSS * s).min(inner_w);
     let track_y = card.top() + 51.0 * s;
-    let track = Rect::from_min_size(pos2(inner_left, track_y), vec2(inner_w, track_h));
+    let track = Rect::from_min_size(pos2(inner_left, track_y), vec2(track_w, track_h));
     let track_cr = primitives::corner_radius(CALIBRATION_SLIDER_TRACK_R_CSS * s);
     let max_raw = f32::from(max_slider_raw.max(1));
     let frac = (f32::from(deadzone_raw) / max_raw).clamp(0.0, 1.0);
@@ -591,7 +554,6 @@ pub(crate) fn paint_calibration_slider_card(
     track
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CalibrationPageLayout {
     pub(crate) view: Rect,
@@ -603,7 +565,6 @@ pub(crate) struct CalibrationPageLayout {
     pub(crate) slider_card: Rect,
 }
 
-#[allow(dead_code)]
 impl CalibrationPageLayout {
     pub(crate) fn compute(view: Rect, scale: f32) -> Self {
         Self::compute_for_side(view, StickCalibrationSide::Right, scale)
@@ -663,7 +624,7 @@ impl CalibrationPageLayout {
 
 /// Paint the full 1:1 SteamOS Calibration page (`LInputs` / `RInputs`) matching
 /// `tb1d3.controller.cal.{linputs,rinputs}.png`.
-#[allow(clippy::too_many_arguments, dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_calibration_page(
     p: &Painter,
     view: Rect,
@@ -678,7 +639,11 @@ pub(crate) fn paint_calibration_page(
     slider_title: &str,
     slider_desc: &str,
 ) -> (CalibrationPageLayout, StickDeadzoneGaugeLayout) {
-    let layout = CalibrationPageLayout::compute_for_side(view, active_side, scale);
+    let layout = if active_side == StickCalibrationSide::Right {
+        CalibrationPageLayout::compute(view, scale)
+    } else {
+        CalibrationPageLayout::compute_for_side(view, active_side, scale)
+    };
     let s = layout.scale;
     let gauge = StickDeadzoneGaugeLayout::compute(layout.stage, active_side, s);
     if !primitives::rect_is_finite(view) {

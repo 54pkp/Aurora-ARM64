@@ -3,7 +3,6 @@
 use super::{SpMetrics, SpPalette, glyphs, icons, paint, primitives, w};
 use egui::{Align2, Color32, CornerRadius, Painter, Rect, pos2, vec2};
 
-#[allow(dead_code)]
 #[path = "controller_configurator_paint.rs"]
 pub(crate) mod configurator;
 

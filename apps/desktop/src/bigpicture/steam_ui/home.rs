@@ -854,12 +854,11 @@ fn draw_inner_calibrated(
                 );
             }
             if odin_resting && !card_layout.is_featured_wide && card.friends_playing > 0 {
-                home_scene_paint::paint_home_card_count_badge_styled(
+                home_scene_paint::paint_home_card_count_badge(
                     ui.painter(),
                     shown,
                     layout_css,
                     card.friends_playing,
-                    true,
                 );
             }
             if (card_layout.is_featured_wide && (news_heading.is_some() || calibrated_resting))
@@ -1386,6 +1385,7 @@ fn draw_odin_home_tab_row(
     }
     let mut slot_x = row.center().x - total_w * 0.5;
     let mut activated = None;
+    let mut registered = Vec::with_capacity(tabs.len());
     for (idx, (tab, run)) in tabs.iter().zip(runs).enumerate() {
         let slot_w = widths[idx];
         let width = if news { slot_w } else { (run.content_w + 12.0 * s).max(paint::MIN_HIT_TARGET_PX) };
@@ -1402,7 +1402,23 @@ fn draw_odin_home_tab_row(
         if let Some(response) = hit.response {
             response.on_hover_cursor(egui::CursorIcon::PointingHand);
         }
-        let ink = if hit.focused {
+        registered.push((idx, tab, run, target, pill, x, hit.focused));
+        slot_x += slot_w + tab_gap;
+    }
+    if cal_resting && tabs.len() == 3 && registered.iter().all(|(_, _, _, _, _, _, focused)| !*focused) {
+        paint_home_lower_tabs_legend_shared(
+            p,
+            row.center().x,
+            cy,
+            css,
+            [tabs[0].label, tabs[1].label, tabs[2].label],
+            tabs[0].unread_dot,
+            tabs[1].count,
+        );
+        return activated;
+    }
+    for (idx, tab, run, target, pill, x, focused) in registered {
+        let ink = if focused {
             focus.hide_ring();
             let (shape, radius) = if news { (pill, pill.height() * 0.5) } else { (target, 3.0 * s) };
             if news {
@@ -1429,7 +1445,7 @@ fn draw_odin_home_tab_row(
         };
         let label_w = run.label.size().x;
         let native = odin_home_native_zh_label(
-            p, &run.label, style == HomeTabRowStyle::RestingSimplifiedChinese && !hit.focused,
+            p, &run.label, style == HomeTabRowStyle::RestingSimplifiedChinese && !focused,
             label_font.size, s,
         );
         if let Some(native) = native {
@@ -1469,8 +1485,8 @@ fn draw_odin_home_tab_row(
                 pos2(right + ink_addon.gap, cy - badge_h * 0.5),
                 vec2(ink_addon.badge_width(count.size().x), badge_h),
             );
-            let reference = style != HomeTabRowStyle::Legacy && !hit.focused;
-            let focused_pane_badge = news && hit.focused;
+            let reference = style != HomeTabRowStyle::Legacy && !focused;
+            let focused_pane_badge = news && focused;
             // Official `home.tab.friends.default.layout.json` nodes 111-115:
             // when the Friends tab pill is focused (white `#FFFFFF` pill), the
             // online count pill switches to bright Steam green `#59BF40` with
@@ -1507,7 +1523,6 @@ fn draw_odin_home_tab_row(
                 Align2::LEFT_CENTER.anchor_size(pos2(count_x, cy), count.size()).min;
             p.galley(count_pos, count, badge_ink);
         }
-        slot_x += slot_w + tab_gap;
     }
     activated
 }
@@ -2161,6 +2176,38 @@ fn paint_focused_carousel_label(
     } else {
         (icons::DOWNLOAD, SpPalette::BLUE_8)
     };
+
+    if calibrated
+        && (featured.is_some() || portrait.is_some())
+        && lead_icon == icons::PLAY
+        && card.friends_playing == 0
+        && !card.running
+    {
+        let recent_owned = if card.installed && !card.soundtrack
+            && let Some(minutes) = card.recent_minutes.filter(|&m| m > 0)
+        {
+            let time = if minutes <= 60 { t!("{n} min", n = minutes) } else { ui::playtime(minutes) };
+            Some(t!("{time} past 2 weeks|steam-home", time = time))
+        } else {
+            None
+        };
+        let subtitle = recent_owned
+            .as_deref()
+            .or_else(|| (!card.status_label.is_empty()).then_some(card.status_label.as_str()));
+        if subtitle.is_some() {
+            paint_home_captured_caption_shared(
+                &clipped,
+                x - 3.0 * s,
+                label_band_rect.top() + lift_y,
+                max_w,
+                s,
+                &card.title,
+                subtitle,
+                alpha,
+            );
+            return;
+        }
+    }
 
     let inset = if odin_recents { 0.0 } else { 20.0 * s };
     if !odin_recents {

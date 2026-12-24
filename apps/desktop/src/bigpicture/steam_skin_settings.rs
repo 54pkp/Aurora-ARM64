@@ -6,7 +6,7 @@
 //! rail rows, section headers, value rows, and storage breakdown bars.
 
 use super::steam_ui::settings_paint;
-use egui::{Align2, Color32, CornerRadius, Painter, Rect, pos2, vec2};
+use egui::{Align2, Color32, Painter, Rect, pos2, vec2};
 use i18n::Lang;
 use crate::bigpicture::system::accessibility::fixed_label;
 use ui::{icons, widgets as w};
@@ -188,6 +188,11 @@ impl SteamSettingsCategory {
         if lang == i18n::language() { i18n::tr(self.title_key()) } else { self.title(lang) }
     }
 
+    /// Shared monochrome SteamOS vector rail icon in `settings_paint::RailIcon`.
+    pub(super) fn rail_icon(self) -> Option<settings_paint::RailIcon> {
+        settings_paint::RailIcon::from_category_key(self.title_key())
+    }
+
     /// Bundled Phosphor icon glyph from `ui::icons` (guaranteed zero-tofu PUA scalar).
     pub const fn icon(self) -> &'static str {
         match self {
@@ -262,12 +267,17 @@ fn launcher_rail_icon_box(icon_left: f32, cy: f32, scale: f32, ink_scale: f32) -
 }
 
 /// Shared monochrome SteamOS rail icons for all launcher categories.
-/// Delegates directly to `settings_paint::paint_rail_icon_by_key` so live
+/// Delegates directly to `settings_paint::RailIcon` / `paint_rail_icon_by_key` so live
 /// Settings and headless `settings_capture` render identical silhouettes.
 fn paint_launcher_rail_icon(
     p: &Painter, slot: Rect, category: SteamSettingsCategory, ink: Color32, surface: Color32,
 ) -> bool {
-    settings_paint::paint_rail_icon_by_key(p, slot, category.title_key(), ink, surface)
+    if let Some(icon) = category.rail_icon() {
+        settings_paint::paint_rail_icon(p, slot, icon, ink, surface);
+        true
+    } else {
+        settings_paint::paint_rail_icon_by_key(p, slot, category.title_key(), ink, surface)
+    }
 }
 
 /// Focused rows fade from 40% Steam blue to transparent; active rows use 22%.
@@ -416,8 +426,9 @@ pub fn settings_section_header_metrics(scale: f32) -> (f32, f32, f32) {
 
 /// Paint a section header in the right SteamOS content pane scaled by `scale`.
 ///
-/// Renders a `#1a9fff` bold title (`18 * scale`), an optional `#8b929a` secondary
-/// subtitle (`14 * scale`), and a `(1 * scale).max(1.0)` bottom separator rule.
+/// Delegates to the shared `settings_paint::paint_section_subheader` painter
+/// (`16 CSS px` medium `#DCDEDF` `SettingsDialogSubHeader` with zero divider
+/// underline) and draws any optional `#8b929a` secondary subtitle below it.
 pub fn paint_settings_section_header_scaled(
     painter: &Painter,
     rect: Rect,
@@ -430,18 +441,15 @@ pub fn paint_settings_section_header_scaled(
     }
 
     let s = if scale.is_finite() { scale.max(0.5) } else { 1.0 };
-    let (title_px, subtitle_px, rule_h) = settings_section_header_metrics(s);
+    let (_, subtitle_px, _) = settings_section_header_metrics(s);
     let max_w = rect.width().max(1.0);
     if let Some(sub) = subtitle {
-        paint::line(
-            painter,
-            pos2(rect.left(), rect.top() + 2.0 * s),
-            Align2::LEFT_TOP,
-            title,
-            w::font_bold(title_px),
-            COLOR_ACCENT,
-            max_w,
+        let subheader = settings_paint::section_subheader_rect(rect.min, max_w, s, true);
+        let title_rect = Rect::from_min_max(
+            rect.min,
+            pos2(rect.right(), subheader.bottom().min(rect.top() + 24.0 * s).min(rect.bottom())),
         );
+        settings_paint::paint_section_subheader(painter, title_rect, title, w::font_medium(16.0 * s), s);
         paint::line(
             painter,
             pos2(rect.left(), rect.top() + 24.0 * s),
@@ -452,22 +460,13 @@ pub fn paint_settings_section_header_scaled(
             max_w,
         );
     } else {
-        paint::line(
-            painter,
-            pos2(rect.left(), rect.center().y),
-            Align2::LEFT_CENTER,
-            title,
-            w::font_bold(title_px),
-            COLOR_ACCENT,
-            max_w,
+        let subheader = settings_paint::section_subheader_rect(rect.min, max_w, s, true);
+        let title_rect = Rect::from_min_max(
+            rect.min,
+            pos2(rect.right(), subheader.bottom().min(rect.bottom())),
         );
+        settings_paint::paint_section_subheader(painter, title_rect, title, w::font_medium(16.0 * s), s);
     }
-
-    let rule = Rect::from_min_size(
-        pos2(rect.left(), (rect.bottom() - rule_h).max(rect.top())),
-        vec2(rect.width(), rule_h),
-    );
-    painter.rect_filled(rule, CornerRadius::ZERO, COLOR_DIVIDER);
 }
 
 /// Steam Settings fields are separate, small-radius cards. Draw within
@@ -655,7 +654,8 @@ pub fn paint_settings_value_row(
     }
 }
 
-/// Paint a segmented storage category breakdown bar (Games / Shaders / Compatdata / Workshop / Free).
+/// Paint a segmented storage category breakdown bar (Games / Shaders / Compatdata / Workshop / Free)
+/// via the shared `settings_paint::paint_storage_bar` painter (`#3D4450` free track, `2 CSS px` outer radius).
 pub fn paint_storage_breakdown_bar(
     painter: &Painter,
     rect: Rect,
@@ -664,21 +664,8 @@ pub fn paint_storage_breakdown_bar(
     if !rect_is_finite(rect) || !rect.is_positive() {
         return;
     }
-    let s = scale_from_height(rect.height(), 16.0);
-    let rounding = paint::radius((4.0 * s).min(rect.height() * 0.5));
-    let seg_rounding = paint::radius((2.0 * s).min(rect.height() * 0.5));
-    let min_seg_w = (0.5 * s).max(0.5);
-    painter.rect_filled(rect, rounding, COLOR_RAIL_ACTIVE_IDLE);
-    let mut x = rect.left();
-    for &(frac, color) in segments {
-        let f = if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 };
-        let w = (rect.width() * f).min(rect.right() - x).max(0.0);
-        if w > min_seg_w {
-            let seg = Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height()));
-            painter.rect_filled(seg, seg_rounding, color);
-            x += w;
-        }
-    }
+    let s = scale_from_height(rect.height(), 8.0);
+    settings_paint::paint_storage_bar(painter, rect, segments, s);
 }
 
 /// Paint a measured, wrapped information row without adding an interactive target.
@@ -714,9 +701,10 @@ mod tests {
         let row = Rect::from_min_size(pos2(40.0, 60.0), vec2(134.0, 52.0));
         let label = "\u{957f}\u{6807}\u{9898}".repeat(12);
         let value = "\u{53c2}\u{6570}".repeat(12);
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             paint_settings_value_row(ui.painter(), row, &label, Some("Description"), &value, true);
         });
+        out.textures_delta.clear();
         let find_clip = |text: &str| out.shapes.iter().find_map(|c| match &c.shape {
             egui::Shape::Text(t) if t.galley.job.text == text => Some(c.clip_rect),
             _ => None,
@@ -1232,6 +1220,72 @@ mod tests {
             max_text_h(&out_150.shapes) > max_text_h(&out_100.shapes),
             "150% DPI settings row typography must scale larger than 100% baseline"
         );
+    }
+
+    #[test]
+    fn sh3_settings_shared_painters_cover_all_25_rail_icons_subheader_and_storage_bar() {
+        let cats = [
+            SteamSettingsCategory::System,
+            SteamSettingsCategory::Internet,
+            SteamSettingsCategory::Storage,
+            SteamSettingsCategory::Bluetooth,
+            SteamSettingsCategory::Display,
+            SteamSettingsCategory::Power,
+            SteamSettingsCategory::Audio,
+            SteamSettingsCategory::Controller,
+            SteamSettingsCategory::Keyboard,
+            SteamSettingsCategory::Customization,
+            SteamSettingsCategory::Accessibility,
+            SteamSettingsCategory::Security,
+            SteamSettingsCategory::Notifications,
+            SteamSettingsCategory::FriendsChat,
+            SteamSettingsCategory::Downloads,
+            SteamSettingsCategory::Cloud,
+            SteamSettingsCategory::Overlay,
+            #[cfg(target_os = "linux")]
+            SteamSettingsCategory::Compatibility,
+            SteamSettingsCategory::Family,
+            SteamSettingsCategory::RemotePlay,
+            SteamSettingsCategory::GameRecording,
+            SteamSettingsCategory::Home,
+            SteamSettingsCategory::Library,
+            SteamSettingsCategory::Store,
+            SteamSettingsCategory::Account,
+        ];
+        for icon in settings_paint::RailIcon::ALL {
+            #[cfg(not(target_os = "linux"))]
+            if icon == settings_paint::RailIcon::Compatibility {
+                continue;
+            }
+            assert!(
+                cats.iter().any(|c| c.rail_icon() == Some(icon)),
+                "missing live SteamSettingsCategory mapping for RailIcon::{icon:?}"
+            );
+        }
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let header_rect = Rect::from_min_size(pos2(300.0, 40.0), vec2(600.0, 36.0));
+        let bar_rect = Rect::from_min_size(pos2(300.0, 100.0), vec2(600.0, 12.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            for (idx, cat) in cats.iter().enumerate() {
+                let slot = Rect::from_min_size(pos2(16.0, 16.0 + idx as f32 * 24.0), vec2(20.0, 20.0));
+                assert!(paint_launcher_rail_icon(p, slot, *cat, Color32::WHITE, COLOR_RAIL_BG));
+            }
+            paint_settings_section_header_scaled(p, header_rect, "Storage Drives", None, 1.0);
+            paint_storage_breakdown_bar(p, bar_rect, &[(0.45, COLOR_ACCENT), (0.20, SpPalette::PLAY_GREEN)]);
+        });
+        out.textures_delta.clear();
+        assert_eq!(COLOR_DIVIDER, SpPalette::GREYNEUTRAL_8);
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            egui::Shape::Text(t) if t.galley.job.text == "Storage Drives" && t.fallback_color == SpPalette::FIELD_LABEL
+        )));
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            egui::Shape::Rect(r) if r.rect == bar_rect && r.fill == SpPalette::GREYNEUTRAL_8
+        )));
     }
 }
 

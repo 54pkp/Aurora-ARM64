@@ -137,7 +137,7 @@ fn paint_editor_header_bar(p: &Painter, view: Rect, header: Rect, title: &str, s
     p.rect_filled(Rect::from_min_max(pos2(x_b, header.top()), header.max), CornerRadius::ZERO, right_col);
     paint::line(
         p,
-        pos2(view.left() + HEADER_TITLE_X_CSS * s, header.center().y - 0.8 * s),
+        pos2(view.left() + HEADER_TITLE_X_CSS * s, header.top() + (HEADER_TITLE_Y_CSS + 11.2) * s),
         Align2::LEFT_CENTER,
         title,
         w::font_medium(16.0 * s),
@@ -1172,9 +1172,9 @@ pub(crate) fn paint_summary_page(
     if !primitives::rect_is_finite(view) {
         return layout;
     }
-    let clip = p.clip_rect().intersect(view);
+    let clip = p.clip_rect().intersect(layout.view);
     let p = p.with_clip_rect(clip);
-    p.rect_filled(view, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+    p.rect_filled(layout.view, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
 
     // Always paint the 40 CSS translucent top bar (`rgba(0,0,0,0.5)` -> `#070A0D`)
     p.rect_filled(layout.header, CornerRadius::ZERO, SpPalette::BAR_TRANSLUCENT_BG);
@@ -1349,10 +1349,16 @@ impl EditorShellLayout {
             ),
             vec2(HELP_BTN_W_CSS * s, HELP_BTN_H_CSS * s),
         );
+        let ref_bottom_gap = (REF_VIEWPORT_H_CSS
+            - EDITOR_RAIL_PINNED_BOTTOM_Y_CSS
+            - 2.0 * EDITOR_RAIL_ROW_H_CSS
+            - FOOTER_HEIGHT_CSS
+            - 2.0)
+            .max(15.5);
         let pinned_top = (view.bottom()
             - (FOOTER_HEIGHT_CSS + 1.0) * s
             - 2.0 * EDITOR_RAIL_ROW_H_CSS * s
-            - 15.5 * s)
+            - ref_bottom_gap * s)
             .max(view.top() + (HEADER_HEIGHT_CSS + 6.0 * EDITOR_RAIL_ROW_H_CSS + 16.0) * s);
         let rail_divider_y = pinned_top - EDITOR_RAIL_DIVIDER_GAP_CSS * s;
 
@@ -1373,17 +1379,25 @@ impl EditorShellLayout {
     pub(crate) fn rail_tab_rect(&self, tab: ConfiguratorNavTab) -> Rect {
         let s = self.scale;
         let h = EDITOR_RAIL_ROW_H_CSS * s;
-        let y = match tab {
-            ConfiguratorNavTab::Buttons => self.view.top() + HEADER_HEIGHT_CSS * s,
-            ConfiguratorNavTab::Dpad => self.view.top() + (HEADER_HEIGHT_CSS + 1.0 * EDITOR_RAIL_ROW_H_CSS) * s,
-            ConfiguratorNavTab::Triggers => self.view.top() + (HEADER_HEIGHT_CSS + 2.0 * EDITOR_RAIL_ROW_H_CSS) * s,
-            ConfiguratorNavTab::Joysticks => self.view.top() + (HEADER_HEIGHT_CSS + 3.0 * EDITOR_RAIL_ROW_H_CSS) * s,
-            ConfiguratorNavTab::Trackpads => self.view.top() + (HEADER_HEIGHT_CSS + 4.0 * EDITOR_RAIL_ROW_H_CSS) * s,
-            ConfiguratorNavTab::Gyro => self.view.top() + (HEADER_HEIGHT_CSS + 5.0 * EDITOR_RAIL_ROW_H_CSS) * s,
-            ConfiguratorNavTab::VirtualMenus => self.rail_divider_y + EDITOR_RAIL_DIVIDER_GAP_CSS * s,
-            ConfiguratorNavTab::ActionSets => self.rail_divider_y + EDITOR_RAIL_DIVIDER_GAP_CSS * s + h,
+        let y = if tab.is_bottom_pinned() {
+            let base = self.rail_divider_y + EDITOR_RAIL_DIVIDER_GAP_CSS * s;
+            match tab {
+                ConfiguratorNavTab::VirtualMenus => base,
+                ConfiguratorNavTab::ActionSets => base + h,
+                _ => base,
+            }
+        } else {
+            let idx = ConfiguratorNavTab::TOP_GROUP
+                .iter()
+                .position(|&t| t == tab)
+                .unwrap_or(0) as f32;
+            self.view.top() + (HEADER_HEIGHT_CSS + idx * EDITOR_RAIL_ROW_H_CSS) * s
         };
         Rect::from_min_size(pos2(self.rail.left(), y), vec2(self.rail.width(), h))
+    }
+
+    pub(crate) fn content_bottom_pad(&self) -> f32 {
+        EDITOR_PANE_PAD_BOTTOM_CSS * self.scale
     }
 
     pub(crate) fn first_content_y(&self) -> f32 {
@@ -1615,7 +1629,11 @@ pub(crate) fn paint_editor_shell(
     );
 
     let bar_w = (EDITOR_RAIL_ACTIVE_BAR_W_CSS * s).max(1.0);
-    for (idx, tab) in ConfiguratorNavTab::ALL.into_iter().enumerate() {
+    for (idx, tab) in ConfiguratorNavTab::TOP_GROUP
+        .into_iter()
+        .chain(ConfiguratorNavTab::BOTTOM_PINNED)
+        .enumerate()
+    {
         let row = layout.rail_tab_rect(tab);
         let active = tab == active_tab;
         if active {
@@ -1650,7 +1668,8 @@ pub(crate) fn paint_editor_shell(
             SpPalette::GREYNEUTRAL_12
         };
         paint_rail_tab_icon(&p, icon_rect, tab, ink, family, s);
-        let label_x = row.left() + if active { 69.5 * s } else { 68.5 * s };
+        let label_x = icon_rect.right()
+            + (if active { EDITOR_RAIL_ICON_GAP_CSS + 1.5 } else { EDITOR_RAIL_ICON_GAP_CSS }) * s;
         let label_w = (row.right() - label_x - 12.0 * s).max(1.0);
         let tab_font = if active { w::font(17.4 * s) } else { w::font(16.0 * s) };
         paint::line(
@@ -1773,7 +1792,7 @@ pub(crate) fn paint_binding_row_card_icon(
     let s = primitives::sanitize_scale(scale);
     let controls = BindingRowControlLayout::compute(card, s);
     let card_bg = if row_focused { CARD_FOCUSED_BG } else { CARD_IDLE_BG };
-    p.rect_filled(card, primitives::corner_radius(EDITOR_CARD_RADIUS_CSS * s), card_bg);
+    p.rect_filled(controls.card, primitives::corner_radius(EDITOR_CARD_RADIUS_CSS * s), card_bg);
 
     let pad = EDITOR_CARD_PAD_CSS * s;
     let mut left_x = card.left() + pad;
@@ -1859,7 +1878,7 @@ pub(crate) fn paint_standalone_dropdown_row(
     let s = primitives::sanitize_scale(scale);
     let controls = BindingRowControlLayout::compute(card, s);
     let card_bg = if row_focused { CARD_FOCUSED_BG } else { CARD_IDLE_BG };
-    p.rect_filled(card, primitives::corner_radius(EDITOR_CARD_RADIUS_CSS * s), card_bg);
+    p.rect_filled(controls.card, primitives::corner_radius(EDITOR_CARD_RADIUS_CSS * s), card_bg);
 
     let pad = EDITOR_CARD_PAD_CSS * s;
     let label_ink = if row_focused {
@@ -1906,7 +1925,7 @@ pub(crate) fn paint_inline_action_row(
     let s = primitives::sanitize_scale(scale);
     let controls = BindingRowControlLayout::compute(card, s);
     let card_bg = if row_focused { CARD_FOCUSED_BG } else { CARD_IDLE_BG };
-    p.rect_filled(card, primitives::corner_radius(EDITOR_CARD_RADIUS_CSS * s), card_bg);
+    p.rect_filled(controls.card, primitives::corner_radius(EDITOR_CARD_RADIUS_CSS * s), card_bg);
 
     let pad = EDITOR_CARD_PAD_CSS * s;
     if !row_label.is_empty() {
@@ -1952,7 +1971,7 @@ pub(crate) fn paint_actionset_row_card(
     let s = primitives::sanitize_scale(scale);
     let controls = BindingRowControlLayout::compute(card, s);
     let card_bg = if row_focused { CARD_FOCUSED_BG } else { CARD_IDLE_BG };
-    p.rect_filled(card, primitives::corner_radius(EDITOR_CARD_RADIUS_CSS * s), card_bg);
+    p.rect_filled(controls.card, primitives::corner_radius(EDITOR_CARD_RADIUS_CSS * s), card_bg);
 
     let pad = EDITOR_CARD_PAD_CSS * s;
     let icon_side = 20.0 * s;
@@ -2220,7 +2239,7 @@ pub(crate) fn paint_choose_config_pill_bar(
             &label.to_uppercase(),
             0.0,
             TextFormat {
-                font_id: w::font_bold(12.0 * s),
+                font_id: w::font_bold((12.0 * s).min((rect.height() - 2.0 * CHOOSE_PILL_PAD_Y_CSS * s).max(12.0 * s))),
                 extra_letter_spacing: 0.5 * s,
                 color: ink,
                 ..Default::default()
@@ -2255,19 +2274,18 @@ pub(crate) fn paint_choose_config_page(
     let p = p.with_clip_rect(clip);
     paint_choose_config_backdrop(&p, view);
 
-    let header = Rect::from_min_size(view.min, vec2(view.width(), HEADER_HEIGHT_CSS * s));
-    p.rect_filled(header, CornerRadius::ZERO, SpPalette::BAR_TRANSLUCENT_BG);
+    let layout = paint_choose_config_pill_bar(&p, view, s, tabs, active_tab, focused_tab, family);
+    let s = layout.scale;
+    p.rect_filled(layout.header, CornerRadius::ZERO, SpPalette::BAR_TRANSLUCENT_BG);
     paint::line(
         &p,
-        pos2(view.left() + HEADER_TITLE_X_CSS * s, header.center().y),
+        pos2(layout.view.left() + HEADER_TITLE_X_CSS * s, layout.header.center().y),
         Align2::LEFT_CENTER,
         header_title,
         w::font_medium(16.0 * s),
         SpPalette::FIELD_LABEL,
-        (view.width() - HEADER_TITLE_X_CSS * 2.0 * s).max(1.0),
+        (layout.view.width() - HEADER_TITLE_X_CSS * 2.0 * s).max(1.0),
     );
-
-    let layout = paint_choose_config_pill_bar(&p, view, s, tabs, active_tab, focused_tab, family);
 
     paint::line(
         &p,

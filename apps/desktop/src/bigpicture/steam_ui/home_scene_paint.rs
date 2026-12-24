@@ -11,7 +11,6 @@ const HOME_BACKPLATE_EDGE: Color32 = Color32::from_rgb(14, 20, 27);
 
 /// Official SteamOS Home radial canvas (`sp.css:143:2778`):
 /// `radial-gradient(155.42% 100% at 0% 0%, #060a0e 0%, #0e141b 100%)`.
-#[allow(dead_code)]
 pub(crate) fn paint_home_radial_backplate(p: &Painter, bounds: Rect) {
     if !bounds.is_finite() || !bounds.is_positive() {
         return;
@@ -45,7 +44,6 @@ pub(crate) fn paint_home_radial_backplate(p: &Painter, bounds: Rect) {
 /// `transform: scale(0.85)` → effective `offset_y = 10.2 CSS`, `blur = 8.5 CSS`,
 /// horizontal spread `<= 4.0 CSS` so it never bleeds across the `4.5 CSS` gap
 /// onto the neighboring portrait card).
-#[allow(dead_code)]
 pub(crate) fn paint_featured_card_shadow(p: &Painter, rect: Rect, css: f32) {
     if !rect.is_finite() || !rect.is_positive() || !css.is_finite() || css <= 0.0 {
         return;
@@ -70,7 +68,6 @@ pub(crate) fn paint_featured_card_shadow(p: &Painter, rect: Rect, css: f32) {
 /// `._3VOR2AeYATx3qSE0I-Pm-5 img { filter: brightness(1.1) contrast(0.95) saturate(1) }`
 /// (`1.045 * c + 6.375`). Uses premultiplied additive `alpha = 0` so darks lift
 /// smoothly without attenuating bright highlights; never tinted per game.
-#[allow(dead_code)]
 pub(crate) fn paint_featured_card_shine(p: &Painter, rect: Rect) {
     if !rect.is_finite() || !rect.is_positive() {
         return;
@@ -93,7 +90,6 @@ pub(crate) fn paint_featured_card_shine(p: &Painter, rect: Rect) {
 /// Official SteamOS focused non-featured portrait card optical filter matching
 /// `sp.css` `.BasicUI ... ._2YsY_x7hLyKlUqjX9bhn0R:not(._3VOR2AeYATx3qSE0I-Pm-5)`
 /// `filter: brightness(1) contrast(0.95) saturate(1)` (`0.95 * c + 6.375`).
-#[allow(dead_code)]
 pub(crate) fn paint_focused_portrait_contrast_lift(p: &Painter, rect: Rect) {
     if !rect.is_finite() || !rect.is_positive() {
         return;
@@ -111,7 +107,6 @@ pub(crate) fn paint_focused_portrait_contrast_lift(p: &Painter, rect: Rect) {
 
 /// Focused Home lower-tab pill drop shadow (`home.tab.*.default.layout.json`
 /// nodes 109/111/116: `box-shadow: 0px 3px 6px 0px rgba(0, 0, 0, 0.32)`).
-#[allow(dead_code)]
 pub(crate) fn paint_home_tab_pill_shadow(p: &Painter, pill: Rect, css: f32) {
     if !pill.is_finite() || !pill.is_positive() || !css.is_finite() || css <= 0.0 {
         return;
@@ -131,7 +126,6 @@ pub(crate) fn paint_home_tab_pill_shadow(p: &Painter, pill: Rect, css: f32) {
 
 /// SteamOS pinned lower-tab header scrim (`M10` / `sp:116`: `rgba(0, 0, 0, 0.5)`
 /// translucent top veil yielding `[3, 6, 8]` over `#060A0E`).
-#[allow(dead_code)]
 pub(crate) fn paint_home_sticky_tab_backdrop(p: &Painter, strip: Rect, css: f32) {
     if !strip.is_finite() || !strip.is_positive() || !css.is_finite() || css <= 0.0 {
         return;
@@ -142,7 +136,6 @@ pub(crate) fn paint_home_sticky_tab_backdrop(p: &Painter, strip: Rect, css: f32)
 /// SteamOS `8 CSS` downward dissolve shadow immediately beneath the pinned
 /// lower-tab header (`M10` / `home.newsinfo.scrolled.png`), painted after the
 /// scrolled content panels so cards dissolve smoothly into the sticky bar.
-#[allow(dead_code)]
 pub(crate) fn paint_home_sticky_tab_fade(p: &Painter, strip: Rect, css: f32) {
     if !strip.is_finite() || !strip.is_positive() || !css.is_finite() || css <= 0.0 {
         return;
@@ -163,7 +156,6 @@ pub(crate) fn paint_home_sticky_tab_fade(p: &Painter, strip: Rect, css: f32) {
 /// SteamOS Friends tab vertical presence bar flush against the right edge of
 /// the square avatar (`home.tab.friends.default.layout.json` nodes 127-128,
 /// 135-136, 194-195, 205-206: `2.5 × 31 CSS` bar at `avatar.right()`).
-#[allow(dead_code)]
 pub(crate) fn paint_home_friend_presence_bar(p: &Painter, avatar: Rect, css: f32, color: Color32) -> Rect {
     if !avatar.is_finite() || !avatar.is_positive() || !css.is_finite() || css <= 0.0 {
         return Rect::NOTHING;
@@ -263,7 +255,6 @@ fn paint_home_deck_verified_mark(p: &Painter, slot: Rect) {
 /// (`home.topbar.default.layout.json` nodes 19–21: `[459, 605.5, 44.5, 21.5]` CSS
 /// inside `[26.5, 406, 480.5, 224.5]`, `rgba(0,0,0,0.7)`, radius `20px`).
 /// Only paints for verified live compatibility flags, never fabricated badges.
-#[allow(dead_code)]
 pub(crate) fn paint_home_compat_badge(
     p: &Painter,
     card: Rect,
@@ -320,7 +311,6 @@ pub(crate) fn paint_home_compat_badge(
 /// (`home.topbar.default.layout.json` nodes 48 & 55: `20×20` CSS, 50% radius,
 /// `rgba(0,0,0,0.3)`, `0.704225px solid rgb(220,222,223)`, `14px/400` count).
 /// When `focused == false`, applies BasicUI's `brightness(0.9)` rest dimming.
-#[allow(dead_code)]
 pub(crate) fn paint_home_card_count_badge_styled(
     p: &Painter,
     card: Rect,
@@ -362,14 +352,12 @@ pub(crate) fn paint_home_card_count_badge_styled(
 
 /// Official bottom-left circular count badge on Home carousel portrait cards
 /// (focused full-brightness wrapper around [`paint_home_card_count_badge_styled`]).
-#[allow(dead_code)]
 pub(crate) fn paint_home_card_count_badge(p: &Painter, card: Rect, css: f32, count: usize) -> Option<Rect> {
     paint_home_card_count_badge_styled(p, card, css, count, true)
 }
 
 /// Official SteamOS Home green play triangle on the focused playtime subtitle
 /// (`home.topbar.default.layout.json` node 25: `10×10` CSS, `rgb(89, 191, 64)`).
-#[allow(dead_code)]
 pub(crate) fn paint_home_play_triangle(p: &Painter, left_center: Pos2, css: f32, color: Color32) {
     if !left_center.x.is_finite() || !left_center.y.is_finite() || !css.is_finite() || css <= 0.0 {
         return;
@@ -389,7 +377,6 @@ pub(crate) fn paint_home_play_triangle(p: &Painter, left_center: Pos2, css: f32,
 
 /// Shared two-person silhouette for the Home "Friends" tab online count pill
 /// (`home.topbar.default.layout.json` node 68: `16×16` CSS).
-#[allow(dead_code)]
 pub(crate) fn paint_home_friend_silhouettes(p: &Painter, slot: Rect, color: Color32) {
     if !slot.is_finite() || !slot.is_positive() {
         return;
@@ -579,7 +566,6 @@ pub(crate) fn header_glow(size: [usize; 2], source: &[Color32]) -> Option<ColorI
 
 /// Portrait capsule ambient glow (`M03`, `home.topbar.default.layout.json`
 /// nodes 28/35/42/50/57/63): accepts same-game portrait art (`w < h`).
-#[allow(dead_code)]
 pub(crate) fn portrait_glow(size: [usize; 2], source: &[Color32]) -> Option<ColorImage> {
     if size[0] == 0 || size[1] == 0 || size[0] >= size[1] {
         return None;
@@ -606,7 +592,6 @@ pub(crate) fn header_glow_shape(id: TextureId, card_origin: Pos2, css: f32) -> S
 
 /// Portrait capsule CSS glow transform (`home.topbar.default.layout.json`
 /// nodes 28/35/42/50/57/63: `card_origin + (-41.5, +71.5)`, `187.0 × 178.5` CSS).
-#[allow(dead_code)]
 pub(crate) fn portrait_glow_shape(id: TextureId, card_origin: Pos2, css: f32) -> Shape {
     let field = Rect::from_min_size(card_origin + vec2(-41.5, 71.5) * css, vec2(187.0, 178.5) * css);
     glow_field_shape(id, field)
@@ -693,7 +678,6 @@ pub(crate) fn footer_material_painter(p: &Painter, footer: Option<Rect>, art: Re
 
 // The product can sample the real Store tile it painted, even when no
 // current campaign image is available. This does not claim seasonal parity.
-#[allow(dead_code)]
 pub(crate) fn paint_store_underlay(p: &Painter, rect: Rect) {
     if !rect.is_finite() || !rect.is_positive() || !rect.intersect(p.clip_rect()).is_positive() {
         return;
@@ -712,7 +696,6 @@ pub(crate) fn paint_store_underlay(p: &Painter, rect: Rect) {
 }
 
 pub(crate) const FOOTER_BLOCK: usize = 8;
-#[allow(dead_code)]
 pub(crate) const MAX_FOOTER_RADIUS: i32 = 96;
 
 pub(crate) fn footer_blur_kernel(dpr: f32) -> Option<(isize, Vec<f32>)> {
@@ -731,7 +714,7 @@ pub(crate) fn footer_blur_kernel(dpr: f32) -> Option<(isize, Vec<f32>)> {
 // The headless compositor consumes this specific shared marker only. Native
 // creates an executable Glow callback at precisely the same shared paint site.
 pub(crate) struct HomeFooterBackdrop;
-#[allow(dead_code)]
+#[allow(dead_code, reason = "software compositor implementation")]
 pub(crate) fn enqueue_software_footer(p: &Painter, bar: Rect) {
     p.add(egui::PaintCallback { rect: bar, callback: std::sync::Arc::new(HomeFooterBackdrop) });
 }

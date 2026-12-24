@@ -2,16 +2,21 @@
 mod gap10_press;
 #[path = "gap11_r5.rs"]
 mod gap11;
-use super::{BigPicture, Frame, Page, compact_row, heading, paint};
+use super::{BigPicture, Frame, Page, heading, paint};
 use crate::odin_resume::{Input, InputStamp};
 use std::path::{Path, PathBuf};
 use crate::bigpicture::{
-    focus::Place,
+    focus::{Hit, Place},
     handoff,
     settings::game_input::{self, InputModeState, Item, SavedStatus, Selection, Visit},
     steam_skin_controller::{
         self, BindingRowSpec, ControllerBindingSection, ControllerHeaderAction,
         ControllerLayoutSummarySpec,
+    },
+    steam_ui::{
+        controller::controller_calibration_paint as cal_paint,
+        controller_overview_paint::{self, configurator as cfg_paint},
+        glyphs::SteamGlyph,
     },
 };
 use client::pads::action_layers::{
@@ -1272,6 +1277,7 @@ enum View {
     Closed,
     Loading,
     Browse,
+    Calibration,
     Templates,
     TemplatePreview(ControllerTemplateId),
     R5(R5Page),
@@ -1350,6 +1356,8 @@ pub(in crate::bigpicture) struct Picker {
     wake: Option<InputStamp>,
     template_undo: Option<(AppId, Option<GameControllerLayout>)>,
     steam_section: ControllerBindingSection,
+    steam_nav_tab: Option<cfg_paint::ConfiguratorNavTab>,
+    choose_tab: usize,
     preview_kind: VirtualMenuPreviewKind,
     preview_slot: usize,
     r5_save_failed: bool,
@@ -1525,7 +1533,7 @@ impl Picker {
             self.switch(View::Templates);
             return true;
         }
-        if self.view == View::Templates {
+        if self.view == View::Templates || self.view == View::Calibration {
             self.switch(View::Browse);
             return true;
         }
@@ -1756,6 +1764,1055 @@ fn mapping_row_label(rows: &[(&'static str, Vec<Option<String>>)], index: usize)
     }
 }
 
+/// Steam-calibrated / Aurora-compatible controller layout action row.
+/// Replaces legacy `compact_row(` across `controller_layout.rs` so Steam Game Mode
+/// renders 1:1 `controller_configurator_paint` cards (zero cyan focus rings) while
+/// `AuroraDefault` keeps its original appearance untouched.
+#[allow(clippy::too_many_arguments)]
+fn layout_action_row(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &Frame,
+    id: Id,
+    rect: Rect,
+    icon: &str,
+    label: &str,
+    value: &str,
+) -> Hit {
+    let s = f.s;
+    let steam_skin = f.is_steam_skin();
+    let rect = if steam_skin && rect.height() < paint::MIN_HIT_TARGET_PX {
+        Rect::from_min_size(rect.min, vec2(rect.width(), paint::MIN_HIT_TARGET_PX))
+    } else {
+        rect
+    };
+    let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
+    if steam_skin {
+        if hit.focused {
+            bp.focus.hide_ring();
+        }
+        let state = if hit.focused {
+            cfg_paint::ControlVisualState::Focused
+        } else {
+            cfg_paint::ControlVisualState::Normal
+        };
+        let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        if !value.is_empty() {
+            cfg_paint::paint_inline_action_row(&p, rect, s, hit.focused, label, value, state);
+        } else {
+            let bg = if hit.focused { cfg_paint::CARD_FOCUSED_BG } else { cfg_paint::CARD_IDLE_BG };
+            p.rect_filled(rect, paint::radius(cfg_paint::EDITOR_CARD_RADIUS_CSS * s), bg);
+            let plate = Rect::from_min_max(
+                pos2(rect.left() + 8.0 * s, rect.top() + 6.0 * s),
+                pos2(rect.right() - 8.0 * s, rect.bottom() - 6.0 * s),
+            );
+            let ink = cfg_paint::paint_control_plate(&p, plate, state, s);
+            let pad = 12.0 * s;
+            p.text(
+                pos2(plate.left() + pad + 8.0 * s, plate.center().y),
+                egui::Align2::CENTER_CENTER,
+                icon,
+                w::font(18.0 * s),
+                ink,
+            );
+            paint::line(
+                &p,
+                pos2(plate.left() + pad + 26.0 * s, plate.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                w::font_medium(16.0 * s),
+                ink,
+                (plate.width() - pad * 2.0 - 30.0 * s).max(1.0),
+            );
+        }
+        return hit;
+    }
+
+    let p = ui.painter();
+    let fill = if hit.focused { f.t.raised } else { f.t.surface };
+    p.rect_filled(rect, paint::radius(6.0 * s), fill);
+    p.text(
+        pos2(rect.left() + 23.0 * s, rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        w::font(20.0 * s),
+        if hit.focused { f.t.accent } else { f.t.text_dim },
+    );
+    let text_x = rect.left() + 49.0 * s;
+    let value_w = if value.is_empty() { 0.0 } else { rect.width() * 0.30 };
+    let label_w = (rect.right() - text_x - value_w - 16.0 * s).max(1.0);
+    paint::line(
+        p,
+        pos2(text_x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        w::font_medium(18.0 * s),
+        f.t.text,
+        label_w,
+    );
+    if !value.is_empty() {
+        paint::line(
+            p,
+            pos2(rect.right() - 14.0 * s, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            value,
+            w::font(16.0 * s),
+            f.t.text_dim,
+            value_w.max(1.0),
+        );
+    }
+    if hit.focused {
+        bp.focus.ring_around(rect, 6.0 * s);
+    }
+    hit
+}
+
+fn nav_tab_for_section(sec: ControllerBindingSection) -> cfg_paint::ConfiguratorNavTab {
+    use cfg_paint::ConfiguratorNavTab as T;
+    match sec {
+        ControllerBindingSection::Buttons => T::Buttons,
+        ControllerBindingSection::Dpad => T::Dpad,
+        ControllerBindingSection::Triggers => T::Triggers,
+        ControllerBindingSection::Joysticks => T::Joysticks,
+        ControllerBindingSection::BackPaddles => T::Buttons,
+        ControllerBindingSection::Gyro => T::Gyro,
+        ControllerBindingSection::ActionSets => T::ActionSets,
+    }
+}
+
+fn section_for_nav_tab(tab: cfg_paint::ConfiguratorNavTab) -> ControllerBindingSection {
+    use cfg_paint::ConfiguratorNavTab as T;
+    match tab {
+        T::Buttons => ControllerBindingSection::Buttons,
+        T::Dpad => ControllerBindingSection::Dpad,
+        T::Triggers => ControllerBindingSection::Triggers,
+        T::Joysticks => ControllerBindingSection::Joysticks,
+        T::Trackpads => ControllerBindingSection::Joysticks,
+        T::Gyro => ControllerBindingSection::Gyro,
+        T::VirtualMenus => ControllerBindingSection::ActionSets,
+        T::ActionSets => ControllerBindingSection::ActionSets,
+    }
+}
+
+fn calibrated_controller_scale(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32) -> f32 {
+    let in_game = bp.in_game();
+    let access = bp.settings.ensure_accessibility_loaded();
+    let live_hc = ui.ctx().data(|d| {
+        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+    });
+    let standard = !in_game && !access.high_contrast && access.ui_text_scale_pct == 100 && !live_hc;
+    controller_overview_paint::launcher_controller_scale(
+        ui.ctx().content_rect(),
+        view,
+        scale,
+        ui.ctx().pixels_per_point(),
+        standard,
+    )
+}
+
+/// Directly callable 1:1 SteamOS Controller Calibration page (`LInputs` / `RInputs`)
+/// backed by `controller_calibration_paint::paint_calibration_page` and dynamic
+/// `GlyphFamily` footer prompts. Exported `pub(crate)` for `screens.rs` (`SH-5`)
+/// and live-called from `controller_layout.rs` (`View::Calibration`).
+pub(crate) fn draw_steam_calibration_page(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &Frame,
+    top: f32,
+    id: AppId,
+    values: Option<client::PadCalibration>,
+) -> (f32, bool) {
+    let cs = calibrated_controller_scale(bp, ui, f.view, f.s);
+    let view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
+    let family = bp.active_glyph_family(bp.pads > 0);
+
+    let state_id = Id::unique(("bp-steam-cal-page-state", id));
+    let seed_left = values.map_or(
+        cal_paint::CALIBRATION_DEFAULT_DEADZONE_RAW,
+        |c| cal_paint::calibration_deadzone_raw_from_fraction(c.left_deadzone),
+    );
+    let seed_right = values.map_or(
+        cal_paint::CALIBRATION_DEFAULT_DEADZONE_RAW,
+        |c| cal_paint::calibration_deadzone_raw_from_fraction(c.right_deadzone),
+    );
+    let (mut side, mut left_raw, mut right_raw) = ui.ctx().data(|d| {
+        d.get_temp::<(cal_paint::StickCalibrationSide, u16, u16)>(state_id)
+            .unwrap_or((cal_paint::StickCalibrationSide::Left, seed_left, seed_right))
+    });
+
+    let layout_probe = cal_paint::CalibrationPageLayout::compute_for_side(view, side, cs);
+    let tab_left_id = Id::unique(("bp-steam-cal-tab", id, 0usize));
+    let tab_right_id = Id::unique(("bp-steam-cal-tab", id, 1usize));
+    let slider_id = Id::unique(("bp-steam-cal-slider", id, side));
+    bp.preferred = bp.preferred.or(Some(tab_left_id));
+
+    let left_hit = bp.focus.item(ui, tab_left_id, layout_probe.tab_rect(0), ui.clip_rect(), Place::Page);
+    let right_hit = bp.focus.item(ui, tab_right_id, layout_probe.tab_rect(1), ui.clip_rect(), Place::Page);
+    let slider_hit = bp.focus.item(ui, slider_id, layout_probe.slider_card, ui.clip_rect(), Place::Page);
+
+    if left_hit.focused || right_hit.focused || slider_hit.focused {
+        bp.focus.hide_ring();
+    }
+    if left_hit.activated || left_hit.focused {
+        side = cal_paint::StickCalibrationSide::Left;
+    } else if right_hit.activated || right_hit.focused {
+        side = cal_paint::StickCalibrationSide::Right;
+    }
+
+    let (step_left, step_right, esc_back) = ui.input(|i| {
+        (
+            i.key_pressed(egui::Key::ArrowLeft),
+            i.key_pressed(egui::Key::ArrowRight),
+            i.key_pressed(egui::Key::Escape),
+        )
+    });
+    let active_raw = match side {
+        cal_paint::StickCalibrationSide::Left => &mut left_raw,
+        cal_paint::StickCalibrationSide::Right => &mut right_raw,
+    };
+    if slider_hit.focused {
+        if step_left {
+            *active_raw = active_raw.saturating_sub(500);
+            ui.ctx().request_repaint();
+        } else if step_right {
+            *active_raw = (*active_raw + 500).min(cal_paint::CALIBRATION_SLIDER_MAX_RAW);
+            ui.ctx().request_repaint();
+        }
+    }
+    let slider_resp = ui.interact(
+        layout_probe.slider_card,
+        slider_id.with("drag"),
+        egui::Sense::click_and_drag(),
+    );
+    if (slider_resp.clicked() || slider_resp.dragged())
+        && let Some(pos) = slider_resp.interact_pointer_pos()
+    {
+        let pad = 12.0 * cs;
+        let track_l = layout_probe.slider_card.left() + pad;
+        let track_w = (layout_probe.slider_card.width() - 2.0 * pad).max(1.0);
+        let frac = ((pos.x - track_l) / track_w).clamp(0.0, 1.0);
+        *active_raw = (frac * f32::from(cal_paint::CALIBRATION_SLIDER_MAX_RAW)).round() as u16;
+        ui.ctx().request_repaint();
+    }
+
+    let deadzone_raw = *active_raw;
+    let rail_focused = left_hit.focused || right_hit.focused;
+    let slider_focused = slider_hit.focused;
+    let tab_labels = [t!("Left Stick"), t!("Right Stick")];
+    let (slider_title, slider_desc) = match side {
+        cal_paint::StickCalibrationSide::Left => (
+            t!("Left Joystick Deadzone"),
+            t!("Adjust the deadzone radius for the left thumbstick."),
+        ),
+        cal_paint::StickCalibrationSide::Right => (
+            t!("Right Joystick Deadzone"),
+            t!("Adjust the deadzone radius for the right thumbstick."),
+        ),
+    };
+    let header_title = t!("Calibration & Advanced Settings");
+    let (cal_layout, _gauge) = cal_paint::paint_calibration_page(
+        ui.painter(),
+        view,
+        cs,
+        header_title,
+        side,
+        rail_focused,
+        slider_focused,
+        &tab_labels,
+        deadzone_raw,
+        (0.0, 0.0),
+        slider_title,
+        slider_desc,
+    );
+    cal_paint::paint_calibration_footer_prompts(
+        ui.painter(),
+        cal_layout.view,
+        cs,
+        family,
+        t!("Menu"),
+        t!("Select"),
+        t!("Back"),
+    );
+
+    ui.ctx().data_mut(|d| d.insert_temp(state_id, (side, left_raw, right_raw)));
+    (view.height().max(f.view.height()), esc_back)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_steam_configurator_editor(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &mut Frame,
+    picker: &mut Picker,
+    scope: Visit,
+    id: AppId,
+    top: f32,
+    ready: bool,
+    saved: &BindingChoice,
+    active_tpl_layout: &GameControllerLayout,
+    cfg: &GameControllerConfig,
+    spec: &ControllerLayoutSummarySpec,
+    row_actions: &[(ControllerBindingSection, SteamRowAction)],
+) -> f32 {
+    use cfg_paint::{
+        ConfiguratorIcon as Icon, ConfiguratorNavTab as Tab, ControlVisualState as State,
+    };
+    let cs = calibrated_controller_scale(bp, ui, f.view, f.s);
+    let view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
+    let layout = cfg_paint::EditorShellLayout::compute(view, cs);
+    let family = bp.active_glyph_family(bp.pads > 0);
+    let active_tab = picker
+        .steam_nav_tab
+        .unwrap_or_else(|| nav_tab_for_section(picker.steam_section));
+    let epoch = picker.epoch;
+    let tab_labels: [&str; 8] = [
+        t!("Buttons"),
+        t!("D-Pad"),
+        t!("Triggers"),
+        t!("Joysticks"),
+        t!("Trackpads"),
+        t!("Gyro"),
+        t!("Virtual Menus"),
+        t!("Action Sets"),
+    ];
+
+    // Register all 8 rail tabs first so D-pad focus & pointer clicks work on the rail.
+    let mut rail_focused = false;
+    for (idx, tab) in Tab::ALL.into_iter().enumerate() {
+        let tab_rect = layout.rail_tab_rect(tab);
+        let tab_id = Id::unique(("bp-steam-cfg-rail", scope.owner, id, scope.opened, epoch, idx));
+        let hit = bp.focus.item(ui, tab_id, tab_rect, ui.clip_rect(), Place::Page);
+        if hit.focused {
+            rail_focused = true;
+            bp.focus.hide_ring();
+        }
+        if ready && hit.activated {
+            picker.steam_nav_tab = Some(tab);
+            picker.steam_section = section_for_nav_tab(tab);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    let header_title = format!("{} · {}", spec.game_title, spec.active_template_name);
+    cfg_paint::paint_editor_shell(
+        ui.painter(),
+        &layout,
+        &header_title,
+        active_tab,
+        rail_focused,
+        tab_labels,
+        family,
+    );
+
+    let show_help = active_tab == Tab::ActionSets;
+    let mut help_focused = false;
+    if show_help {
+        let help_id = Id::unique(("bp-steam-cfg-help", scope.owner, id, epoch));
+        let hit = bp.focus.item(ui, help_id, layout.help_btn_rect, ui.clip_rect(), Place::Page);
+        if hit.focused {
+            help_focused = true;
+            bp.focus.hide_ring();
+        }
+    }
+    let tab_idx = Tab::ALL.iter().position(|&t| t == active_tab).unwrap_or(0);
+    cfg_paint::paint_editor_page_title(ui.painter(), &layout, tab_labels[tab_idx], show_help, help_focused);
+
+    let mut y = layout.first_content_y();
+    let card_h = cfg_paint::EDITOR_CARD_H_CSS * cs;
+    let card_gap = cfg_paint::EDITOR_CARD_GAP_CSS * cs;
+    let section_gap = cfg_paint::EDITOR_SECTION_TOP_GAP_CSS * cs;
+    let row_key = |tag: &'static str, idx: usize| {
+        Id::unique(("bp-steam-cfg-card", scope.owner, id, scope.opened, epoch, tab_idx, tag, idx))
+    };
+
+    let paint_binding_glyph = |bp: &mut BigPicture,
+                                   y: &mut f32,
+                                   idx: usize,
+                                   glyph: Option<SteamGlyph>,
+                                   label: &str,
+                                   val: &str,
+                                   is_dropdown: bool|
+     -> (bool, bool) {
+        let card = layout.card_rect(*y, cfg_paint::EDITOR_CARD_H_CSS);
+        let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
+        let p_hit = bp.focus.item(ui, row_key("prim", idx), controls.primary_btn, ui.clip_rect(), Place::Page);
+        let g_hit = bp.focus.item(ui, row_key("gear", idx), controls.gear_btn, ui.clip_rect(), Place::Page);
+        let row_focused = p_hit.focused || g_hit.focused;
+        if row_focused {
+            bp.focus.hide_ring();
+        }
+        let p_state = if p_hit.focused {
+            State::Focused
+        } else if val == "Unbound" || val.is_empty() {
+            State::Unbound
+        } else {
+            State::Normal
+        };
+        let g_state = if g_hit.focused { State::Focused } else { State::Normal };
+        cfg_paint::paint_binding_row_card(
+            ui.painter(), card, cs, row_focused, glyph, family, label, val, is_dropdown, p_state, g_state,
+        );
+        *y += card_h + card_gap;
+        (ready && p_hit.activated, ready && g_hit.activated)
+    };
+
+    let paint_binding_icon = |bp: &mut BigPicture,
+                                  y: &mut f32,
+                                  idx: usize,
+                                  icon: Icon,
+                                  label: &str,
+                                  val: &str,
+                                  is_dropdown: bool|
+     -> (bool, bool) {
+        let card = layout.card_rect(*y, cfg_paint::EDITOR_CARD_H_CSS);
+        let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
+        let p_hit = bp.focus.item(ui, row_key("iprim", idx), controls.primary_btn, ui.clip_rect(), Place::Page);
+        let g_hit = bp.focus.item(ui, row_key("igear", idx), controls.gear_btn, ui.clip_rect(), Place::Page);
+        let row_focused = p_hit.focused || g_hit.focused;
+        if row_focused {
+            bp.focus.hide_ring();
+        }
+        let p_state = if p_hit.focused {
+            State::Focused
+        } else if val == "Unbound" || val.is_empty() {
+            State::Unbound
+        } else {
+            State::Normal
+        };
+        let g_state = if g_hit.focused {
+            State::Focused
+        } else if val == "Unbound" {
+            State::Disabled
+        } else {
+            State::Normal
+        };
+        cfg_paint::paint_binding_row_card_icon(
+            ui.painter(), card, cs, row_focused, Some(icon), family, label, val, is_dropdown, p_state, g_state,
+        );
+        *y += card_h + card_gap;
+        (ready && p_hit.activated, ready && g_hit.activated)
+    };
+
+    let paint_dropdown = |bp: &mut BigPicture, y: &mut f32, idx: usize, label: &str, val: &str| -> bool {
+        let card = layout.card_rect(*y, cfg_paint::EDITOR_CARD_H_CSS);
+        let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
+        let hit = bp.focus.item(ui, row_key("drop", idx), controls.standalone_dropdown, ui.clip_rect(), Place::Page);
+        if hit.focused {
+            bp.focus.hide_ring();
+        }
+        let state = if hit.focused { State::Focused } else { State::Normal };
+        cfg_paint::paint_standalone_dropdown_row(ui.painter(), card, cs, hit.focused, label, val, state);
+        *y += card_h + card_gap;
+        ready && hit.activated
+    };
+
+    let paint_inline_btn = |bp: &mut BigPicture, y: &mut f32, idx: usize, label: &str, btn: &str| -> bool {
+        let card = layout.card_rect(*y, cfg_paint::EDITOR_CARD_H_CSS);
+        let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
+        let hit = bp.focus.item(ui, row_key("act", idx), controls.inline_action_btn, ui.clip_rect(), Place::Page);
+        if hit.focused {
+            bp.focus.hide_ring();
+        }
+        let state = if hit.focused { State::Focused } else { State::Normal };
+        cfg_paint::paint_inline_action_row(ui.painter(), card, cs, hit.focused, label, btn, state);
+        *y += card_h + card_gap;
+        ready && hit.activated
+    };
+
+    match active_tab {
+        Tab::Buttons => {
+            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Face Buttons"));
+            if paint_dropdown(bp, &mut y, 0, t!("Virtual controller target"), &spec.target_device_label) {
+                picker.record_controller_save(cycle_target_saved(id));
+                ui.ctx().request_repaint();
+            }
+            if paint_dropdown(
+                bp,
+                &mut y,
+                1,
+                t!("Face button labels"),
+                face_layout_label(game_input::virtual_face_layout(id)),
+            ) {
+                picker.record_controller_save(toggle_face_saved(id));
+                ui.ctx().request_repaint();
+            }
+            for (idx, (glyph, label, val)) in [
+                (SteamGlyph::FaceConfirm, t!("A Button"), "A"),
+                (SteamGlyph::FaceBack, t!("B Button"), "B"),
+                (SteamGlyph::FaceX, t!("X Button"), "X"),
+                (SteamGlyph::FaceY, t!("Y Button"), "Y"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let _ = paint_binding_glyph(bp, &mut y, idx, Some(glyph), label, val, false);
+            }
+            y += section_gap;
+            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Back Grip Buttons"));
+            let paddles = [
+                ("L4", cfg.back_paddles.l4.as_str()),
+                ("R4", cfg.back_paddles.r4.as_str()),
+                ("L5", cfg.back_paddles.l5.as_str()),
+                ("R5", cfg.r5_program.map(|p| p.main.label()).unwrap_or(cfg.back_paddles.r5.as_str())),
+            ];
+            for (slot, (lbl, val)) in paddles.into_iter().enumerate() {
+                let (prim_act, gear_act) = paint_binding_icon(
+                    bp,
+                    &mut y,
+                    slot + 10,
+                    Icon::BackPaddle(lbl),
+                    lbl,
+                    preset_action_label(val),
+                    false,
+                );
+                if prim_act || gear_act {
+                    if slot == 3 {
+                        picker.r5_save_failed = false;
+                        picker.switch(View::R5(if gear_act { R5Page::Menu } else { R5Page::Main }));
+                    } else {
+                        update_controller_config(id, |c| c.back_paddles.cycle(slot));
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        Tab::Dpad => {
+            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Directional Pad"));
+            for (idx, (ic, lbl, val)) in [
+                (Icon::DpadUp, t!("D-Pad Up"), "Up"),
+                (Icon::DpadDown, t!("D-Pad Down"), "Down"),
+                (Icon::DpadLeft, t!("D-Pad Left"), "Left"),
+                (Icon::DpadRight, t!("D-Pad Right"), "Right"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let _ = paint_binding_icon(bp, &mut y, idx, ic, lbl, val, false);
+            }
+        }
+        Tab::Triggers => {
+            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Trigger Behavior"));
+            if paint_dropdown(bp, &mut y, 0, t!("Trigger response curve"), cfg.trigger_curve.label()) {
+                update_controller_config(id, |c| c.trigger_curve = c.trigger_curve.next());
+                ui.ctx().request_repaint();
+            }
+            for (idx, (ic, lbl, val)) in [
+                (Icon::Glyph(SteamGlyph::Lt), t!("Left Trigger Full Pull"), "LT"),
+                (Icon::TriggerSoftLeft, t!("Left Trigger Soft Pull"), "Unbound"),
+                (Icon::Glyph(SteamGlyph::Rt), t!("Right Trigger Full Pull"), "RT"),
+                (Icon::TriggerSoftRight, t!("Right Trigger Soft Pull"), "Unbound"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let _ = paint_binding_icon(bp, &mut y, idx, ic, lbl, val, false);
+            }
+        }
+        Tab::Joysticks => {
+            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Thumbsticks"));
+            let dz_label = format!("{}%", cfg.stick_deadzone_pct);
+            if paint_dropdown(bp, &mut y, 0, t!("Stick deadzone"), &dz_label) {
+                update_controller_config(id, |c| c.cycle_deadzone());
+                ui.ctx().request_repaint();
+            }
+            for (idx, (ic, lbl, val)) in [
+                (Icon::Glyph(SteamGlyph::L3), t!("Left Stick Click"), "L3"),
+                (Icon::StickTouchLeft, t!("Left Stick Touch"), "Unbound"),
+                (Icon::Glyph(SteamGlyph::R3), t!("Right Stick Click"), "R3"),
+                (Icon::StickTouchRight, t!("Right Stick Touch"), "Unbound"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let _ = paint_binding_icon(bp, &mut y, idx, ic, lbl, val, false);
+            }
+            if paint_inline_btn(bp, &mut y, 10, t!("Calibration & Advanced Settings"), t!("Calibrate")) {
+                picker.switch(View::Calibration);
+                ui.ctx().request_repaint();
+            }
+        }
+        Tab::Trackpads => {
+            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Left Trackpad"));
+            for (idx, (ic, lbl)) in [
+                (Icon::TrackpadClickLeft, t!("Left Trackpad Click")),
+                (Icon::TrackpadTouchLeft, t!("Left Trackpad Touch")),
+                (Icon::TrackpadUp(true), t!("Left Trackpad Up")),
+                (Icon::TrackpadDown(true), t!("Left Trackpad Down")),
+                (Icon::TrackpadLeft(true), t!("Left Trackpad Left")),
+                (Icon::TrackpadRight(true), t!("Left Trackpad Right")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let _ = paint_binding_icon(bp, &mut y, idx, ic, lbl, "Unbound", false);
+            }
+            y += section_gap;
+            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Right Trackpad"));
+            if let Some(pad) = gap4_touch_binding(active_tpl_layout) {
+                let sens = pad
+                    .sensitivity_percent
+                    .or(active_tpl_layout.trackpad_sensitivity_percent)
+                    .unwrap_or(100);
+                let mode_lbl = template_mode_label(pad.mode);
+                if paint_dropdown(bp, &mut y, 20, t!("Right trackpad behavior"), mode_lbl) {
+                    picker.gap4_touch_source = Some(active_tpl_layout.clone());
+                    picker.gap4_touch_failed = false;
+                    picker.switch(View::Gap4RightPad(Gap4Touch::Mode));
+                    ui.ctx().request_repaint();
+                }
+                if paint_dropdown(bp, &mut y, 21, t!("Right trackpad sensitivity"), &format!("{sens}%")) {
+                    picker.gap4_touch_source = Some(active_tpl_layout.clone());
+                    picker.gap4_touch_failed = false;
+                    picker.switch(View::Gap4RightPad(Gap4Touch::Sensitivity));
+                    ui.ctx().request_repaint();
+                }
+            }
+            for (idx, (ic, lbl)) in [
+                (Icon::TrackpadClickRight, t!("Right Trackpad Click")),
+                (Icon::TrackpadTouchRight, t!("Right Trackpad Touch")),
+                (Icon::TrackpadUp(false), t!("Right Trackpad Up")),
+                (Icon::TrackpadDown(false), t!("Right Trackpad Down")),
+                (Icon::TrackpadLeft(false), t!("Right Trackpad Left")),
+                (Icon::TrackpadRight(false), t!("Right Trackpad Right")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let _ = paint_binding_icon(bp, &mut y, idx + 30, ic, lbl, "Unbound", false);
+            }
+        }
+        Tab::Gyro => {
+            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Gyro Behavior"));
+            if paint_dropdown(bp, &mut y, 0, t!("Gyro behavior"), cfg.gyro_behavior.label()) {
+                if controller_sheet_unit(bp, ui, f.view, f.s).is_some() {
+                    picker.gyro_from_overview = false;
+                    picker.switch(View::GyroIntro);
+                } else {
+                    update_controller_config(id, |c| c.gyro_behavior = c.gyro_behavior.next());
+                }
+                ui.ctx().request_repaint();
+            }
+            if paint_inline_btn(bp, &mut y, 1, t!("Calibration & Advanced Settings"), t!("Calibrate")) {
+                picker.switch(View::Calibration);
+                ui.ctx().request_repaint();
+            }
+        }
+        Tab::VirtualMenus => {
+            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Virtual Menus"));
+            let radial_summary = cfg.radial_menu.summary();
+            if paint_inline_btn(bp, &mut y, 0, t!("Radial menu"), &radial_summary) {
+                picker.preview_kind = VirtualMenuPreviewKind::Radial;
+                update_controller_config(id, |c| c.radial_menu.cycle_slot_count());
+                ui.ctx().request_repaint();
+            }
+            let touch_summary = cfg.touch_menu.summary();
+            if paint_inline_btn(bp, &mut y, 1, t!("Touch menu"), &touch_summary) {
+                picker.preview_kind = VirtualMenuPreviewKind::Touch;
+                update_controller_config(id, |c| c.touch_menu.cycle_slot_count());
+                ui.ctx().request_repaint();
+            }
+            for (idx, (_, act)) in row_actions
+                .iter()
+                .filter(|(s, _)| *s == ControllerBindingSection::ActionSets)
+                .enumerate()
+            {
+                match *act {
+                    SteamRowAction::CycleRadialMenuSlot(slot_idx) => {
+                        let lbl = format!("R{}", slot_idx + 1);
+                        let val = cfg.radial_menu.slots.get(slot_idx).map_or("Unbound", |v| preset_action_label(v));
+                        let (prim, _) = paint_binding_glyph(bp, &mut y, idx + 4, None, &lbl, val, false);
+                        if prim {
+                            picker.preview_kind = VirtualMenuPreviewKind::Radial;
+                            picker.preview_slot = slot_idx;
+                            update_controller_config(id, |c| c.radial_menu.cycle_slot_action(slot_idx));
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    SteamRowAction::CycleTouchMenuSlot(slot_idx) => {
+                        let lbl = format!("T{}", slot_idx + 1);
+                        let val = cfg.touch_menu.slots.get(slot_idx).map_or("Unbound", |v| preset_action_label(v));
+                        let (prim, _) = paint_binding_glyph(bp, &mut y, idx + 20, None, &lbl, val, false);
+                        if prim {
+                            picker.preview_kind = VirtualMenuPreviewKind::Touch;
+                            picker.preview_slot = slot_idx;
+                            update_controller_config(id, |c| c.touch_menu.cycle_slot_action(slot_idx));
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Tab::ActionSets => {
+            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Action Sets"));
+            for (idx, name) in ACTION_SET_NAMES.into_iter().enumerate() {
+                let card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
+                let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
+                let hit = bp.focus.item(ui, row_key("aset", idx), controls.gear_btn, ui.clip_rect(), Place::Page);
+                if hit.focused {
+                    bp.focus.hide_ring();
+                }
+                let state = if hit.focused {
+                    State::Focused
+                } else if idx == cfg.active_action_set {
+                    State::Normal
+                } else {
+                    State::Unbound
+                };
+                cfg_paint::paint_actionset_row_card(ui.painter(), card, cs, hit.focused, name, state);
+                y += card_h + card_gap;
+                if ready && hit.activated {
+                    update_controller_config(id, |c| c.active_action_set = idx);
+                    ui.ctx().request_repaint();
+                }
+            }
+            let (left_btn, right_btn) = layout.actionset_dual_button_rects(y + card_gap);
+            let l_hit = bp.focus.item(ui, row_key("dual", 0), left_btn, ui.clip_rect(), Place::Page);
+            let r_hit = bp.focus.item(ui, row_key("dual", 1), right_btn, ui.clip_rect(), Place::Page);
+            if l_hit.focused || r_hit.focused {
+                bp.focus.hide_ring();
+            }
+            cfg_paint::paint_actionset_dual_buttons(
+                ui.painter(),
+                &layout,
+                y + card_gap,
+                t!("Cycle Action Set"),
+                if l_hit.focused { State::Focused } else { State::Normal },
+                t!("Browse Layouts"),
+                if r_hit.focused { State::Focused } else { State::Normal },
+            );
+            y += cfg_paint::CONTROL_H_CSS * cs + card_gap * 2.0;
+            if ready && l_hit.activated {
+                update_controller_config(id, |c| c.cycle_action_set(1));
+                ui.ctx().request_repaint();
+            } else if ready && r_hit.activated {
+                picker.switch(View::Templates);
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
+    // Local catalog quick-switch row when layouts exist, preserving existing catalog access.
+    if !picker.selection.items.is_empty() {
+        y += section_gap;
+        y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Saved Layouts"));
+        let current_lbl = describe_saved(&picker.selection, saved);
+        if paint_inline_btn(bp, &mut y, 90, &current_lbl, t!("Browse Layouts")) {
+            picker.switch(View::Templates);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    let _wide_ref = layout.view.width() >= cfg_paint::REF_VIEWPORT_W_CSS * cs;
+    cfg_paint::paint_editor_footer_bar(
+        ui.painter(),
+        layout.view,
+        cs,
+        family,
+        t!("Menu"),
+        &[(SteamGlyph::FaceConfirm, t!("Select")), (SteamGlyph::FaceBack, t!("Back"))],
+    );
+    (y - top + layout.content_bottom_pad()).max(view.height())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_steam_choose_config(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &Frame,
+    picker: &mut Picker,
+    scope: Visit,
+    id: AppId,
+    top: f32,
+    ready: bool,
+    saved: &BindingChoice,
+) -> f32 {
+    let cs = calibrated_controller_scale(bp, ui, f.view, f.s);
+    let view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
+    let family = bp.active_glyph_family(bp.pads > 0);
+    let tabs = [t!("Templates"), t!("Local Layouts"), t!("Current")];
+    if ready && f.lb {
+        picker.choose_tab = picker.choose_tab.saturating_sub(1);
+        ui.ctx().request_repaint();
+    } else if ready && f.rb {
+        picker.choose_tab = (picker.choose_tab + 1).min(tabs.len() - 1);
+        ui.ctx().request_repaint();
+    }
+    let active_tab = picker.choose_tab.min(tabs.len() - 1);
+    let (tpl_store, _) = templates::load_store();
+
+    // Probe layout for interactive focus hit rects.
+    let probe = cfg_paint::paint_choose_config_pill_bar(
+        &ui.painter().with_clip_rect(Rect::NOTHING),
+        view,
+        cs,
+        &tabs,
+        active_tab,
+        None,
+        family,
+    );
+    let mut focused_tab = None;
+    for (idx, &rect) in probe.pill_rects.iter().enumerate() {
+        let tab_id = Id::unique(("bp-steam-choose-tab", scope.owner, id, picker.epoch, idx));
+        let hit = bp.focus.item(ui, tab_id, rect, ui.clip_rect(), Place::Page);
+        if hit.focused {
+            focused_tab = Some(idx);
+            bp.focus.hide_ring();
+        }
+        if ready && hit.activated {
+            picker.choose_tab = idx;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    let card_h = cfg_paint::EDITOR_CARD_H_CSS * cs;
+    let card_gap = cfg_paint::EDITOR_CARD_GAP_CSS * cs;
+    let mut y = probe.body_y;
+    let mut cards: Vec<(String, String, Option<String>, bool, bool)> = Vec::new();
+    let mut activated_tpl: Option<ControllerTemplateId> = None;
+    let mut activated_catalog: Option<usize> = None;
+
+    if active_tab == 0 {
+        for (idx, tpl_id) in ControllerTemplateId::ALL.into_iter().enumerate() {
+            let rect = Rect::from_min_size(pos2(probe.content_x, y), vec2(probe.content_w, card_h));
+            let cid = Id::unique(("bp-steam-choose-tpl", scope.owner, id, picker.epoch, idx));
+            let hit = bp.focus.item(ui, cid, rect, ui.clip_rect(), Place::Page);
+            if hit.focused {
+                bp.focus.hide_ring();
+            }
+            if ready && hit.activated {
+                activated_tpl = Some(tpl_id);
+            }
+            let (_, badge) = template_snapshot_badge(&tpl_store, id, tpl_id);
+            cards.push((
+                i18n::tr(tpl_id.name_en()).to_owned(),
+                i18n::tr(tpl_id.template().description_en).to_owned(),
+                (!badge.is_empty()).then(|| badge.to_owned()),
+                !badge.is_empty(),
+                hit.focused,
+            ));
+            y += card_h + card_gap;
+        }
+    } else if active_tab == 1 {
+        for (idx, item) in picker.selection.items.iter().enumerate() {
+            let rect = Rect::from_min_size(pos2(probe.content_x, y), vec2(probe.content_w, card_h));
+            let cid = Id::unique(("bp-steam-choose-cat", scope.owner, id, picker.epoch, idx));
+            let hit = bp.focus.item(ui, cid, rect, ui.clip_rect(), Place::Page);
+            if hit.focused {
+                bp.focus.hide_ring();
+            }
+            if ready && hit.activated {
+                activated_catalog = Some(idx);
+            }
+            let is_saved = item.choice == *saved;
+            let (label, value) = browse_entry_text(idx, item, is_saved);
+            cards.push((label, value, None, is_saved, hit.focused));
+            y += card_h + card_gap;
+        }
+    } else {
+        let current_lbl = describe_saved(&picker.selection, saved);
+        let rect = Rect::from_min_size(pos2(probe.content_x, y), vec2(probe.content_w, card_h));
+        let cid = Id::unique(("bp-steam-choose-cur", scope.owner, id, picker.epoch));
+        let hit = bp.focus.item(ui, cid, rect, ui.clip_rect(), Place::Page);
+        if hit.focused {
+            bp.focus.hide_ring();
+        }
+        cards.push((current_lbl, t!("Current").to_owned(), None, true, hit.focused));
+        y += card_h + card_gap;
+    }
+
+    let card_refs: Vec<cfg_paint::ChooseConfigCard<'_>> = cards
+        .iter()
+        .map(|(title, sub, author, selected, focused)| cfg_paint::ChooseConfigCard {
+            title: title.as_str(),
+            subtitle: sub.as_str(),
+            author: author.as_deref(),
+            selected: *selected,
+            focused: *focused,
+        })
+        .collect();
+    let layout = cfg_paint::paint_choose_config_page(
+        ui.painter(),
+        view,
+        cs,
+        t!("Choose Layout"),
+        &tabs,
+        active_tab,
+        focused_tab,
+        family,
+        tabs[active_tab],
+        &card_refs,
+        t!("No saved layouts available."),
+    );
+    cfg_paint::paint_controller_footer_bar(
+        ui.painter(),
+        layout.view,
+        cs,
+        family,
+        t!("Menu"),
+        &[(SteamGlyph::FaceConfirm, t!("Select")), (SteamGlyph::FaceBack, t!("Back"))],
+    );
+
+    if let Some(tpl_id) = activated_tpl {
+        picker.switch(View::TemplatePreview(tpl_id));
+        ui.ctx().request_repaint();
+    } else if let Some(idx) = activated_catalog {
+        picker.return_from_undo = false;
+        if picker.selection.select(idx) {
+            picker.preview(ui, f, scope);
+        }
+    }
+    (y - top + cfg_paint::FOOTER_HEIGHT_CSS * cs + 16.0 * cs).max(view.height())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_steam_summary_preview(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &mut Frame,
+    picker: &mut Picker,
+    scope: Visit,
+    id: AppId,
+    top: f32,
+    ready: bool,
+    saved: &BindingChoice,
+) -> f32 {
+    use cfg_paint::{
+        ConfiguratorIcon as Icon, SummaryCalloutGroup as Group, SummaryCalloutRow as Row,
+        SummaryDeviceKind as Device,
+    };
+    let cs = calibrated_controller_scale(bp, ui, f.view, f.s);
+    let view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
+    let family = bp.active_glyph_family(bp.pads > 0);
+    let device = if matches!(family, paint::GlyphFamily::Xbox) {
+        Device::Xbox
+    } else {
+        Device::SteamDeck
+    };
+    let confirm = picker.view == View::Confirm;
+    let title_str = picker
+        .selection
+        .preview
+        .as_ref()
+        .map(|item| describe_entry(&picker.selection, &item.choice))
+        .unwrap_or_else(|| t!("Controller Layout").to_owned());
+
+    let left_rows = [
+        Row { label: "LT", glyph: Icon::Glyph(SteamGlyph::Lt), secondary_glyph: Some(Icon::TriggerSoftLeft), focused: false, tall: true },
+        Row { label: "LB", glyph: Icon::Glyph(SteamGlyph::Lb), secondary_glyph: None, focused: false, tall: false },
+        Row { label: "View", glyph: Icon::Glyph(SteamGlyph::View), secondary_glyph: None, focused: false, tall: false },
+    ];
+    let right_rows = [
+        Row { label: "RT", glyph: Icon::Glyph(SteamGlyph::Rt), secondary_glyph: Some(Icon::TriggerSoftRight), focused: false, tall: true },
+        Row { label: "RB", glyph: Icon::Glyph(SteamGlyph::Rb), secondary_glyph: None, focused: false, tall: false },
+        Row { label: "Menu", glyph: Icon::Glyph(SteamGlyph::Menu), secondary_glyph: None, focused: false, tall: false },
+    ];
+    let dpad_rows = [
+        Row { label: "Up", glyph: Icon::DpadUp, secondary_glyph: None, focused: false, tall: false },
+        Row { label: "Down", glyph: Icon::DpadDown, secondary_glyph: None, focused: false, tall: false },
+    ];
+    let face_rows = [
+        Row { label: "A", glyph: Icon::Glyph(SteamGlyph::FaceConfirm), secondary_glyph: None, focused: false, tall: false },
+        Row { label: "B", glyph: Icon::Glyph(SteamGlyph::FaceBack), secondary_glyph: None, focused: false, tall: false },
+    ];
+    let bottom_cols = [
+        Group { heading: t!("D-Pad"), mode_label: Some("Directional Pad"), rows: &dpad_rows },
+        Group { heading: t!("Buttons"), mode_label: Some("Face Buttons"), rows: &face_rows },
+    ];
+
+    let layout = cfg_paint::paint_summary_page(
+        ui.painter(),
+        view,
+        cs,
+        device,
+        Some(&title_str),
+        family,
+        &left_rows,
+        &right_rows,
+        &bottom_cols,
+    );
+    if device == Device::SteamDeck {
+        let lpad_rows = [Row { label: "Click", glyph: Icon::TrackpadClickLeft, secondary_glyph: None, focused: false, tall: false }];
+        let rpad_rows = [Row { label: "Mouse", glyph: Icon::TrackpadTouchRight, secondary_glyph: None, focused: false, tall: false }];
+        cfg_paint::paint_summary_side_group(
+            ui.painter(),
+            &layout,
+            true,
+            195.0,
+            Group { heading: t!("Left Trackpad"), mode_label: None, rows: &lpad_rows },
+            false,
+            family,
+        );
+        cfg_paint::paint_summary_side_group(
+            ui.painter(),
+            &layout,
+            false,
+            195.0,
+            Group { heading: t!("Right Trackpad"), mode_label: None, rows: &rpad_rows },
+            false,
+            family,
+        );
+    }
+
+    let can_apply = picker
+        .selection
+        .preview
+        .as_ref()
+        .is_some_and(|item| item.choice != *saved);
+    if can_apply {
+        let btn_w = (220.0 * cs).min(view.width() - 64.0 * cs);
+        let btn_h = (cfg_paint::CONTROL_H_CSS * cs).max(paint::MIN_HIT_TARGET_PX);
+        let btn_rect = Rect::from_center_size(
+            pos2(view.center().x, view.bottom() - (cfg_paint::FOOTER_HEIGHT_CSS + 34.0) * cs),
+            vec2(btn_w, btn_h),
+        );
+        let apply_id = Id::unique(("bp-steam-summary-apply", scope.owner, id, picker.epoch));
+        let hit = bp.focus.item(ui, apply_id, btn_rect, ui.clip_rect(), Place::Page);
+        if hit.focused {
+            bp.focus.hide_ring();
+        }
+        let state = if hit.focused {
+            cfg_paint::ControlVisualState::Focused
+        } else {
+            cfg_paint::ControlVisualState::Normal
+        };
+        let ink = cfg_paint::paint_control_plate(ui.painter(), btn_rect, state, cs);
+        let label = if confirm { t!("Confirm layout change") } else { t!("Apply") };
+        paint::line(
+            ui.painter(),
+            btn_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            w::font_semibold(16.0 * cs),
+            ink,
+            (btn_rect.width() - 16.0 * cs).max(1.0),
+        );
+        if ready && hit.activated {
+            if confirm {
+                picker.preview(ui, f, scope);
+            } else {
+                picker.switch(View::Confirm);
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+
+    let action_prompt = if can_apply {
+        if confirm { t!("Confirm") } else { t!("Apply") }
+    } else {
+        t!("Select")
+    };
+    cfg_paint::paint_controller_footer_bar(
+        ui.painter(),
+        layout.view,
+        cs,
+        family,
+        t!("Menu"),
+        &[(SteamGlyph::FaceConfirm, action_prompt), (SteamGlyph::FaceBack, t!("Back"))],
+    );
+    view.height()
+}
+
 fn show_document(
     doc: &Preview,
     bp: &mut BigPicture,
@@ -1807,7 +2864,7 @@ fn show_document(
     if doc.rows.len() > LONG_PREVIEW_ROWS {
         let step = 58.0 * f.s;
         let rect = Rect::from_min_size(pos2(left, *y + 4.0 * f.s), vec2(width, step - 6.0 * f.s));
-        let back_top = compact_row(
+        let back_top = layout_action_row(
             bp,
             ui,
             f,
@@ -1892,7 +2949,7 @@ pub(super) fn entry(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, rect: Re
     }
     let entry_id = Id::unique(("layout-open", id));
     prepare_overview_return(bp, ui, id);
-    let hit = compact_row(bp, ui, f, entry_id, rect,
+    let hit = layout_action_row(bp, ui, f, entry_id, rect,
         icons::CONTROLLER, t!("Local layouts"), "");
     if hit.activated {
         open_from_overview(bp, ui, f, id, entry_id, None, false);
@@ -1925,6 +2982,7 @@ pub(super) fn open_from_overview(
         picker.start_in_catalog = start_in_catalog;
         if let Some(section) = section {
             picker.steam_section = section;
+            picker.steam_nav_tab = Some(nav_tab_for_section(section));
         }
     }
     picker.root = root.clone();
@@ -2194,6 +3252,31 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             return Some(0.0);
         }
     }
+    if picker.view == View::Calibration {
+        let cal_values = Some(client::controller_settings().calibration);
+        let (height, back_req) = draw_steam_calibration_page(bp, ui, f, top, id, cal_values);
+        if ready && back_req {
+            picker.back();
+            ui.ctx().request_repaint();
+        }
+        bp.bg_want = Some(id);
+        bp.settings.layout = picker;
+        return Some(height);
+    }
+    if f.is_steam_skin() && picker.view == View::Templates {
+        let height = draw_steam_choose_config(bp, ui, f, &mut picker, scope, id, top, ready, &saved);
+        picker.poll();
+        bp.bg_want = Some(id);
+        bp.settings.layout = picker;
+        return Some(height);
+    }
+    if f.is_steam_skin() && matches!(picker.view, View::Preview | View::Confirm) {
+        let height = draw_steam_summary_preview(bp, ui, f, &mut picker, scope, id, top, ready, &saved);
+        picker.poll();
+        bp.bg_want = Some(id);
+        bp.settings.layout = picker;
+        return Some(height);
+    }
     heading(ui, f, &mut y, t!("Local layouts"));
     bp.bg_want = Some(id);
     bp.preferred = Some(key(0));
@@ -2202,7 +3285,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         &client::controller_settings().families,
     )
     .layout_inactive_note();
-    let cancel = compact_row(bp, ui, f, key(0), rect(y), icons::CARET_LEFT, t!("Back"), "");
+    let cancel = layout_action_row(bp, ui, f, key(0), rect(y), icons::CARET_LEFT, t!("Back"), "");
     y += step;
     if cancel.activated {
         picker.back();
@@ -2211,12 +3294,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             View::Loading => note(ui, f, &mut y, t!("Loading…")),
             View::Failed => {
                 note(ui, f, &mut y, t!("Layout unavailable. Reopen the list to refresh."));
-                let refresh = compact_row(bp, ui, f, key(1), rect(y), icons::REFRESH, t!("Refresh"), "");
+                let refresh = layout_action_row(bp, ui, f, key(1), rect(y), icons::REFRESH, t!("Refresh"), "");
                 y += step;
                 let can_reset = saved != BindingChoice::Auto
                     && picker.selection.items.iter().any(|item| item.choice == BindingChoice::Auto);
                 let reset = can_reset && {
-                    let hit = compact_row(bp, ui, f, key(2), rect(y), icons::RESTORE, t!("Reset to defaults"), "");
+                    let hit = layout_action_row(bp, ui, f, key(2), rect(y), icons::RESTORE, t!("Reset to defaults"), "");
                     y += step;
                     hit.activated
                 };
@@ -2230,7 +3313,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             View::Keep(request) => {
                 note(ui, f, &mut y, &describe_saved(&picker.selection, &saved));
                 note(ui, f, &mut y, t!("The download can finish without changing this game's layout."));
-                let confirm = compact_row(bp, ui, f, key(1), rect(y), icons::CHECK, t!("Keep current layout"), "");
+                let confirm = layout_action_row(bp, ui, f, key(1), rect(y), icons::CHECK, t!("Keep current layout"), "");
                 y += step;
                 if ready && confirm.activated {
                     let mut keep = || with_settings(f, scope, |settings| {
@@ -2269,7 +3352,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 }
                 if matches!(page,R5Page::Main | R5Page::Sub)
                     && controller_sheet_unit(bp,ui,f.view,s).is_some() {
-                    let preview = compact_row(bp,ui,f,key(729),rect(y),icons::KEYBOARD,
+                    let preview = layout_action_row(bp,ui,f,key(729),rect(y),icons::KEYBOARD,
                         t!("Keyboard preview"),t!("Not an output binding"));
                     y += step;
                     if ready && preview.activated {
@@ -2314,7 +3397,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             icons::CHECK,w::font(22.0*u),ink); }
                         hit
                     } else {
-                        let hit = compact_row(bp, ui, f, key(i + 1), rect(y), icons::CONTROLLER, label, &value);
+                        let hit = layout_action_row(bp, ui, f, key(i + 1), rect(y), icons::CONTROLLER, label, &value);
                         y += step;
                         hit
                     };
@@ -2367,7 +3450,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     ] {
                         let id=stage2_key(tag); let row=rect(y);
                         if picker.gap4_touch_return==Some(page) { bp.focus.current=Some(id); picker.gap4_touch_return=None; }
-                        let hit=compact_row(bp,ui,f,id,row,icons::CONTROLLER,title,&value);
+                        let hit=layout_action_row(bp,ui,f,id,row,icons::CONTROLLER,title,&value);
                         if page==Gap4Touch::Sensitivity {
                             let track=Rect::from_min_size(pos2(row.left()+30.0*u,row.bottom()-10.0*u),vec2(row.width()-60.0*u,4.0*u));
                             let fraction=(f32::from(sensitivity)/200.0).clamp(0.0,1.0);
@@ -2431,6 +3514,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         steam_input_enabled,
                         &cfg,
                     );
+                    let access = bp.settings.ensure_accessibility_loaded();
+                    let live_hc = ui.ctx().data(|d| {
+                        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+                    });
+                    if !access.high_contrast && access.ui_text_scale_pct == 100 && !live_hc {
+                        let height = draw_steam_configurator_editor(
+                            bp, ui, f, &mut picker, scope, id, top, ready, &saved,
+                            &active_tpl_layout, &cfg, &spec, &row_actions,
+                        );
+                        picker.poll();
+                        bp.settings.layout = picker;
+                        return Some(height);
+                    }
                     let section_rows: Vec<(&BindingRowSpec, SteamRowAction)> = spec
                         .binding_rows
                         .iter()
@@ -2837,7 +3933,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
 
                     y = panel_rect.bottom() + 16.0 * s;
                 } else {
-                    let target_hit = compact_row(
+                    let target_hit = layout_action_row(
                         bp,
                         ui,
                         f,
@@ -2854,7 +3950,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     }
 
                     // Per-game Face button labels (Xbox ABXY vs Nintendo BAYX).
-                    let face_hit = compact_row(
+                    let face_hit = layout_action_row(
                         bp,
                         ui,
                         f,
@@ -2871,7 +3967,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     }
 
                     // Action Set switcher, Gyro behavior, Stick deadzone, Trigger curve.
-                    let action_set_hit = compact_row(
+                    let action_set_hit = layout_action_row(
                         bp,
                         ui,
                         f,
@@ -2887,7 +3983,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         ui.ctx().request_repaint();
                     }
 
-                    let gyro_hit = compact_row(
+                    let gyro_hit = layout_action_row(
                         bp,
                         ui,
                         f,
@@ -2904,7 +4000,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     }
 
                     let deadzone_val = format!("{}%", cfg.stick_deadzone_pct);
-                    let deadzone_hit = compact_row(
+                    let deadzone_hit = layout_action_row(
                         bp,
                         ui,
                         f,
@@ -2920,7 +4016,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         ui.ctx().request_repaint();
                     }
 
-                    let trigger_hit = compact_row(
+                    let trigger_hit = layout_action_row(
                         bp,
                         ui,
                         f,
@@ -2946,7 +4042,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     .into_iter()
                     .enumerate()
                     {
-                        let p_hit = compact_row(
+                        let p_hit = layout_action_row(
                             bp,
                             ui,
                             f,
@@ -2966,7 +4062,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
 
                     // Radial menu & Touch menu (4-8 configurable slots)
                     let radial_summary = cfg.radial_menu.summary();
-                    let radial_hit = compact_row(
+                    let radial_hit = layout_action_row(
                         bp,
                         ui,
                         f,
@@ -2983,7 +4079,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     }
 
                     let touch_summary = cfg.touch_menu.summary();
-                    let touch_hit = compact_row(
+                    let touch_hit = layout_action_row(
                         bp,
                         ui,
                         f,
@@ -3000,7 +4096,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     }
 
                     // Built-in Steam Deck 7 templates browser + Action Layers summary.
-                    let tpl_hit = compact_row(
+                    let tpl_hit = layout_action_row(
                         bp,
                         ui,
                         f,
@@ -3038,14 +4134,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let keep_row_id = request.map(|req| Id::unique((key(usize::MAX), req.request_id)));
                 let keep = request.filter(|request| {
                     let row = Id::unique((key(usize::MAX), request.request_id));
-                    let hit = compact_row(bp, ui, f, row, rect(y), icons::CONTROLLER,
+                    let hit = layout_action_row(bp, ui, f, row, rect(y), icons::CONTROLLER,
                         t!("Cancel automatic layout change"), "");
                     y += step;
                     hit.activated && ready && picker.displayed_request == Some(*request)
                 });
                 picker.displayed_request = request;
                 let undo = picker.selection.undo.is_some() && {
-                    let hit = compact_row(bp, ui, f, key(1), rect(y), icons::REFRESH, t!("Undo layout change"), "");
+                    let hit = layout_action_row(bp, ui, f, key(1), rect(y), icons::REFRESH, t!("Undo layout change"), "");
                     y += step;
                     hit.activated
                 };
@@ -3083,7 +4179,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     let is_saved = item.choice == saved;
                     let icon = if is_saved { icons::CHECK } else { icons::CONTROLLER };
                     let (label, value) = browse_entry_text(i, item, is_saved);
-                    if compact_row(bp, ui, f, key(i + 2), rect(y), icon, &label, &value).activated {
+                    if layout_action_row(bp, ui, f, key(i + 2), rect(y), icon, &label, &value).activated {
                         pick = Some(i);
                     }
                     y += step;
@@ -3121,7 +4217,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     let label = if confirm { t!("Confirm layout change") } else { t!("Apply") };
                     let can_apply = item.choice != saved;
                     let change = can_apply && {
-                        let hit = compact_row(bp, ui, f, key(1), rect(y), icons::CHECK, label, "");
+                        let hit = layout_action_row(bp, ui, f, key(1), rect(y), icons::CHECK, label, "");
                         y += step;
                         hit.activated && ready
                     };
@@ -3158,7 +4254,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     .as_ref()
                     .is_some_and(|(undo_app, _)| *undo_app == id);
                 if has_undo {
-                    let revert_hit = compact_row(
+                    let revert_hit = layout_action_row(
                         bp,
                         ui,
                         f,
@@ -3176,7 +4272,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 }
                 for (idx, tpl_id) in ControllerTemplateId::ALL.into_iter().enumerate() {
                     let (icon, value) = template_snapshot_badge(&tpl_store, id, tpl_id);
-                    let hit = compact_row(
+                    let hit = layout_action_row(
                         bp,
                         ui,
                         f,
@@ -3211,7 +4307,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     &mut y,
                     t!("Saving this snapshot does not change the game's current controller bindings."),
                 );
-                let apply_hit = compact_row(
+                let apply_hit = layout_action_row(
                     bp,
                     ui,
                     f,
@@ -3235,7 +4331,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     note(ui, f, &mut y, &line);
                 }
             }
-            View::Closed | View::Verified | View::GyroIntro | View::GyroChoices | View::Gap4RightPad(_) => {}
+            View::Closed | View::Calibration | View::Verified | View::GyroIntro | View::GyroChoices | View::Gap4RightPad(_) => {}
         }
     }
     // The visible Back row, like B, must retire a queued verification before
