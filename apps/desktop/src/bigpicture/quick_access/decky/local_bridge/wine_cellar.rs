@@ -113,10 +113,14 @@ struct RecentSelection {
 }
 
 // Native panel only. Never put host setting comparisons into pre-approval
-// plugin notifications. Retain only the latest bounded request, not its body.
+// plugin notifications. Retain only the latest bounded local execution result,
+// not a page-supplied or merely validated request. This is not a save receipt.
 static LAST_SELECTION: std::sync::Mutex<Option<RecentSelection>> = std::sync::Mutex::new(None);
 
-fn remember_selection(action: &CompatWriteAction) {
+/// Record only after an explicitly reviewed local selection has returned Ok.
+/// The production write gate remains closed; a later rollout still needs
+/// owner/view binding and a durable configuration receipt.
+pub(super) fn remember_applied_selection(action: &CompatWriteAction) {
     if let Some(target) = SelectionTarget::from_action(action)
         && let Ok(mut cell) = LAST_SELECTION.lock()
     {
@@ -1479,7 +1483,7 @@ pub(super) fn validate_task(
             CompatWriteError::ActiveToolInUse { tool: blocked.tool, reason },
         ));
     }
-    remember_selection(&plan.action);
+    // A validated plan is not a local execution or approval result.
     Ok(plan)
 }
 

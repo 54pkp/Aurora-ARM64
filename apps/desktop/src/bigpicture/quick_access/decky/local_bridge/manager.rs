@@ -986,6 +986,13 @@ impl Manager {
     }
 
     async fn handle_write_task(&mut self, id: u64, data: String, reviewed: Option<ReviewedWrite>) {
+        // A receipt may narrow a write-enabled connection, never elevate a
+        // read-only declaration. Keep this gate here as well as in send(Task):
+        // a future native approval callback must not be able to skip it.
+        if self.config.write_policy == WritePolicy::ReadOnly {
+            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+            return;
+        }
         let Some(ctx) = reviewed.as_ref().map(|r| r.fresh.clone()).or_else(|| self.config.write_context.clone()) else {
             let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
             return;
@@ -1067,6 +1074,10 @@ impl Manager {
                 .unwrap_or(Err(CompatWriteError::IoFailed("selection task cancelled".into())));
                 match result {
                     Ok(()) => {
+                        // This is only a local execution result, not durable
+                        // persistence. Never publish a selection diagnostic
+                        // merely because a page request was validated.
+                        wine_cellar::remember_applied_selection(&plan.action);
                         if let Some(ctx) = self.config.write_context.as_mut() {
                             ctx.per_app = client::app_protons();
                             ctx.global_default = client::proton_override();
@@ -2061,6 +2072,32 @@ mod tests {
             Some(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))
         ));
         assert!(out.try_recv().is_err());
+
+        // A future native callback could call the inner handler directly.
+        // Even a write-shaped context/receipt cannot elevate this config.
+        // Deliberately use an invalid receipt binding so the old path cannot
+        // reach any real peer verification or configuration write in this test.
+        let (peer, mut forwarded) = mpsc::channel(1);
+        manager.senders.insert(1, peer);
+        let identity = super::BackendIdentity::fixture(3, 42);
+        let receipt = super::ReviewedWrite {
+            handle_id: 1,
+            identity,
+            until: Instant::now(),
+            key: ("unrelated", vec![]),
+            fresh: CompatWriteContext {
+                policy: WritePolicy::PermissionGated, steam_root: None,
+                installed: vec![], global_default: None, per_app: BTreeMap::new(),
+                active: ActiveSession::idle(),
+            },
+        };
+        let task = json!({"type": "Task", "task": {
+            "type": "SelectAppCompatibilityTool", "appid": 42, "tool": null,
+        }}).to_string();
+        manager.handle_write_task(1, task, Some(receipt)).await;
+        assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))));
+        assert!(matches!(out.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(matches!(forwarded.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     }
 
     #[tokio::test]
