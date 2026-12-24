@@ -115,10 +115,16 @@ fn label_layout(
     let primary = FontFamily::Proportional;
     // Font cmap support alone does not guarantee visible ink: color/bitmap
     // strikes can be absent or clipped. Never paint a replacement-glyph box.
-    if has_complete_glyphs(p, &primary, size, glyph) {
-        let galley = p.layout_no_wrap(glyph.to_owned(), FontId::new(size, primary.clone()), ink);
-        if let Some(placed) = centered_ink(rect, galley) {
-            return Some(placed);
+    // Keep covered caps on the primary face. Only a missing or non-fitting
+    // glyph gets one chance in the registered alternate before using its name.
+    for family in
+        std::iter::once(&primary).chain((fallback_family != primary).then_some(&fallback_family))
+    {
+        if has_complete_glyphs(p, family, size, glyph) {
+            let galley = p.layout_no_wrap(glyph.to_owned(), FontId::new(size, family.clone()), ink);
+            if let Some(placed) = centered_ink(rect, galley) {
+                return Some(placed);
+            }
         }
     }
     let try_name = |name: &str| {
@@ -245,6 +251,55 @@ mod tests {
         });
         // The test creates a text galley but never uploads its atlas delta.
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn extra_cap_uses_original_ink_from_a_registered_alternate_face() {
+        let ctx = egui::Context::default();
+        let mut defs = FontDefinitions::default();
+        let alternate = FontFamily::Name("fixture-emoji".into());
+        let emoji_faces = defs.families[&FontFamily::Proportional].clone();
+        defs.families.insert(alternate.clone(), emoji_faces);
+        defs.font_data.insert(
+            "text-only".into(),
+            Arc::new(FontData::from_static(include_bytes!(
+                "../../../../../crates/ui/assets/fonts/Inter-Regular.ttf"
+            ))),
+        );
+        defs.families
+            .insert(FontFamily::Proportional, vec!["text-only".into()]);
+        ctx.set_fonts(defs);
+        let glyph = "\u{1f308}";
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(64.0, 44.0));
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.painter();
+            assert!(!has_complete_glyphs(
+                p,
+                &FontFamily::Proportional,
+                16.0,
+                glyph
+            ));
+            assert!(has_complete_glyphs(p, &alternate, 16.0, glyph));
+            paint_label(
+                p,
+                rect,
+                glyph,
+                Some("Rainbow"),
+                1.0,
+                Color32::WHITE,
+                alternate.clone(),
+            );
+        });
+        frame.textures_delta.clear();
+        let labels: Vec<_> = frame
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels, vec![glyph]);
     }
 
     #[test]
