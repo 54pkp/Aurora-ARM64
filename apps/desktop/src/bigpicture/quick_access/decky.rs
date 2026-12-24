@@ -2388,7 +2388,10 @@ pub(super) mod native_modal {
                         navigate_dir = Some(parent.to_path_buf());
                     }
 
-                    if (req.include_folders || req.selection_type == 1)
+                    // include_folders controls navigation, not the type returned to
+                    // a file request (e.g. Armada Store's APK import).
+                    let mut stale_selection = false;
+                    if req.selection_type == 1
                         && modal_row_button(
                             rows,
                             qa_id("decky-picker-select-dir"),
@@ -2400,13 +2403,16 @@ pub(super) mod native_modal {
                                 .unwrap_or("~"),
                             false,
                         )
-                        && let Some(canonical) = validate_scoped_path(home_root, current_dir)
                     {
-                        let path_str = canonical.to_string_lossy().into_owned();
-                        resolved = Some(NativeModalOutcome::FilePicked {
-                            path: path_str.clone(),
-                            realpath: path_str,
-                        });
+                        if let Some(canonical) = validate_picker_folder_selection(home_root, current_dir, req) {
+                            let path_str = canonical.to_str().expect("validated UTF-8").to_owned();
+                            resolved = Some(NativeModalOutcome::FilePicked {
+                                path: path_str.clone(),
+                                realpath: path_str,
+                            });
+                        } else {
+                            stale_selection = true;
+                        }
                     }
 
                     // Quick root switcher between $HOME and verified removable mounts (/run/media/*, /mnt/*).
@@ -2495,12 +2501,18 @@ pub(super) mod native_modal {
                                 // Always descend into subfolders (including folder-picker selection_type == 1).
                                 // Users confirm the active folder via "Select this folder".
                                 navigate_dir = Some(entry.path.clone());
-                            } else if let Some(canonical) = validate_scoped_path(home_root, &entry.path) {
-                                let path_str = canonical.to_string_lossy().into_owned();
+                            } else if let Some(canonical) =
+                                validate_picker_file_selection(home_root, current_dir, req, entry)
+                            {
+                                let path_str = canonical.to_str().expect("validated UTF-8").to_owned();
                                 resolved = Some(NativeModalOutcome::FilePicked {
                                     path: path_str.clone(),
                                     realpath: path_str,
                                 });
+                            } else {
+                                // A previously displayed file may have disappeared or
+                                // changed kind. Do not complete its old request.
+                                stale_selection = true;
                             }
                         }
                     }
@@ -2512,6 +2524,15 @@ pub(super) mod native_modal {
                         *current_dir = valid_dir;
                         *picker_page = 0;
                         rows.ui.ctx().request_repaint();
+                    }
+                    if stale_selection && resolved.is_none() {
+                        *entries = validate_scoped_dir(home_root, current_dir)
+                            .map(|dir| list_scoped_entries(home_root, &dir, req))
+                            .unwrap_or_default();
+                        *picker_page = 0;
+                        rows.ui.ctx().request_repaint();
+                        // The same index may now identify a different file.
+                        return Some(Navigation::Focus(CANCEL_BUTTON_KEY));
                     }
                 }
                 // These legacy requests do not carry a stable shelf ID or enough
@@ -2791,12 +2812,16 @@ pub(super) mod native_modal {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            if std::fs::OpenOptions::new()
+            // Never wait on a FIFO if an entry changes after its metadata
+            // was observed. Keep the existing read permission/nofollow gate.
+            let Ok(file) = std::fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(candidate)
-                .is_err()
-            {
+            else {
+                return false;
+            };
+            if !file.metadata().is_ok_and(|meta| meta.is_file() || meta.is_dir()) {
                 return false;
             }
         }
@@ -2812,7 +2837,7 @@ pub(super) mod native_modal {
             return None;
         }
         let meta = std::fs::symlink_metadata(candidate).ok()?;
-        if meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink() || !(meta.is_file() || meta.is_dir()) {
             return None;
         }
         let canonical = std::fs::canonicalize(candidate).ok()?;
@@ -3189,6 +3214,61 @@ pub(super) mod native_modal {
         lower_name.contains(&clean)
     }
 
+    // Both the initial listing and the final selection use the same constraints.
+    // Never return a directory from a file request, or a special filesystem node.
+    fn picker_file_matches(req: &services::FilePickerRequest, name: &str, path: &Path) -> bool {
+        if req.selection_type != 0 || !req.include_files
+            || name.is_empty() || name.chars().any(char::is_control)
+            || (!req.default_hidden && name.starts_with('.'))
+            || path.to_str().is_none()
+            || !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+        {
+            return false;
+        }
+        let ext_ok = req.valid_file_extensions.is_empty()
+            || req.allow_all_files
+            || req.valid_file_extensions.iter().any(|ext| {
+                let clean = ext.trim_start_matches('.');
+                !clean.is_empty()
+                    && path.extension().and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case(clean))
+            });
+        ext_ok && req.file_regex.as_deref().is_none_or(|pat| matches_simple_pattern(name, pat))
+    }
+
+    pub(super) fn validate_picker_folder_selection(
+        home_root: &Path,
+        current_dir: &Path,
+        req: &services::FilePickerRequest,
+    ) -> Option<PathBuf> {
+        if req.selection_type != 1 {
+            return None;
+        }
+        let canonical = validate_scoped_dir(home_root, current_dir)?;
+        canonical.to_str()?;
+        Some(canonical)
+    }
+
+    pub(super) fn validate_picker_file_selection(
+        home_root: &Path,
+        current_dir: &Path,
+        req: &services::FilePickerRequest,
+        entry: &PickerEntry,
+    ) -> Option<PathBuf> {
+        if entry.is_dir {
+            return None;
+        }
+        let dir = validate_scoped_dir(home_root, current_dir)?;
+        let canonical = validate_scoped_path(home_root, &entry.path)?;
+        if canonical != entry.path || canonical.parent()? != dir.as_path()
+            || canonical.file_name()?.to_str()? != entry.name
+            || !picker_file_matches(req, &entry.name, &canonical)
+        {
+            return None;
+        }
+        Some(canonical)
+    }
+
     pub(super) fn list_scoped_entries(
         home_root: &Path,
         dir: &Path,
@@ -3202,10 +3282,13 @@ pub(super) mod native_modal {
             let Ok(ft) = item.file_type() else {
                 continue;
             };
-            if ft.is_symlink() {
+            // A FIFO/socket/device is not a source file, even if named *.apk.
+            if ft.is_symlink() || !(ft.is_file() || ft.is_dir()) {
                 continue;
             }
-            let name = item.file_name().to_string_lossy().into_owned();
+            let Ok(name) = item.file_name().into_string() else {
+                continue;
+            };
             if name.is_empty() || name.chars().any(char::is_control) {
                 continue;
             }
@@ -3219,37 +3302,25 @@ pub(super) mod native_modal {
             let Some(canonical) = validate_scoped_path(home_root, &path) else {
                 continue;
             };
-            let is_dir = ft.is_dir();
-            if is_dir {
-                if req.include_folders || req.include_files || req.selection_type == 1 {
+            if canonical.to_str().is_none() {
+                continue;
+            }
+            if ft.is_dir() {
+                if (req.include_folders || req.include_files || req.selection_type == 1)
+                    && std::fs::symlink_metadata(&canonical).is_ok_and(|meta| meta.is_dir())
+                {
                     entries.push(PickerEntry {
                         name,
                         path: canonical,
                         is_dir: true,
                     });
                 }
-            } else if req.include_files && req.selection_type == 0 {
-                let ext_ok = req.valid_file_extensions.is_empty()
-                    || req.allow_all_files
-                    || req.valid_file_extensions.iter().any(|ext| {
-                        let clean = ext.trim_start_matches('.');
-                        !clean.is_empty()
-                            && canonical
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| e.eq_ignore_ascii_case(clean))
-                    });
-                let regex_ok = req
-                    .file_regex
-                    .as_deref()
-                    .is_none_or(|pat| matches_simple_pattern(&name, pat));
-                if ext_ok && regex_ok {
-                    entries.push(PickerEntry {
-                        name,
-                        path: canonical,
-                        is_dir: false,
-                    });
-                }
+            } else if picker_file_matches(req, &name, &canonical) {
+                entries.push(PickerEntry {
+                    name,
+                    path: canonical,
+                    is_dir: false,
+                });
             }
         }
         entries.sort_by(|a, b| {
@@ -3883,6 +3954,91 @@ mod tests {
         assert_eq!(entries.len(), 160);
         assert_eq!(entries[0].name, "item_000.png");
         assert_eq!(entries[159].name, "item_159.png");
+    }
+
+    fn p04a03_apk_picker_request(home: &std::path::Path) -> services::FilePickerRequest {
+        services::FilePickerRequest {
+            start_path: home.to_string_lossy().into_owned(),
+            include_files: true,
+            include_folders: true, // navigation, never a folder result in file mode
+            selection_type: 0,
+            valid_file_extensions: vec!["apk".into()],
+            file_regex: Some(r"\.apk$".into()),
+            default_hidden: false,
+            allow_all_files: false,
+            max_depth: None,
+        }
+    }
+
+    #[test]
+    fn p04a03_file_picker_type_and_stale_file_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let folder = home.join("agy-test-folder");
+        let sample = home.join("agy-test-local.apk");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&sample, b"inert test fixture, not an APK").unwrap();
+        let request = p04a03_apk_picker_request(&home);
+        let entries = native_modal::list_scoped_entries(&home, &home, &request);
+        let file = entries.iter().find(|row| row.name == "agy-test-local.apk").unwrap();
+        let dir = entries.iter().find(|row| row.name == "agy-test-folder").unwrap();
+        assert_eq!(native_modal::validate_picker_file_selection(&home, &home, &request, file), Some(sample.clone()));
+        assert!(native_modal::validate_picker_file_selection(&home, &home, &request, dir).is_none());
+        assert!(native_modal::validate_picker_folder_selection(&home, &folder, &request).is_none());
+
+        let mut folder_request = request.clone();
+        folder_request.selection_type = 1;
+        assert_eq!(native_modal::validate_picker_folder_selection(&home, &folder, &folder_request), Some(folder));
+        assert!(native_modal::validate_picker_file_selection(&home, &home, &folder_request, file).is_none());
+        assert!(native_modal::validate_picker_folder_selection(&home, &sample, &folder_request).is_none());
+
+        // A regular file displayed by the native modal is replaced by a folder.
+        std::fs::remove_file(&sample).unwrap();
+        std::fs::create_dir(&sample).unwrap();
+        assert!(native_modal::validate_picker_file_selection(&home, &home, &request, file).is_none());
+        let new_rows = native_modal::list_scoped_entries(&home, &home, &request);
+        assert!(new_rows.iter().find(|row| row.name == file.name).unwrap().is_dir);
+    }
+
+    #[test]
+    fn p04a03_file_picker_rechecks_visible_scope_and_filters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let other = home.join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(home.join("agy-test-local.APK"), b"inert").unwrap();
+        std::fs::write(home.join(".agy-test-hidden.apk"), b"inert").unwrap();
+        std::fs::write(home.join("agy-test-other.zip"), b"inert").unwrap();
+        let req = p04a03_apk_picker_request(&home);
+        let entries = native_modal::list_scoped_entries(&home, &home, &req);
+        let file = entries.iter().find(|row| row.name == "agy-test-local.APK").unwrap();
+        assert!(entries.iter().all(|row| row.name != ".agy-test-hidden.apk" && row.name != "agy-test-other.zip"));
+        assert!(native_modal::validate_picker_file_selection(&home, &other, &req, file).is_none());
+        let mut changed = req.clone();
+        changed.valid_file_extensions = vec!["zip".into()];
+        assert!(native_modal::validate_picker_file_selection(&home, &home, &changed, file).is_none());
+        changed = req.clone();
+        changed.file_regex = Some(r"\.zip$".into());
+        assert!(native_modal::validate_picker_file_selection(&home, &home, &changed, file).is_none());
+        changed = req.clone();
+        changed.default_hidden = true;
+        let hidden_rows = native_modal::list_scoped_entries(&home, &home, &changed);
+        let hidden = hidden_rows.iter().find(|row| row.name == ".agy-test-hidden.apk").unwrap();
+        assert!(native_modal::validate_picker_file_selection(&home, &home, &req, hidden).is_none());
+        std::fs::remove_file(&file.path).unwrap();
+        assert!(native_modal::validate_picker_file_selection(&home, &home, &req, file).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p04a03_file_picker_never_lists_special_socket_as_apk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let socket = home.join("agy-test-socket.apk");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let req = p04a03_apk_picker_request(&home);
+        assert!(native_modal::list_scoped_entries(&home, &home, &req).is_empty());
+        assert!(native_modal::validate_scoped_path(&home, &socket).is_none());
     }
 
     #[test]
