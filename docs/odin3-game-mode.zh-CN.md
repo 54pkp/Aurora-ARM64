@@ -1538,11 +1538,33 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - **P09a.12 Vela · 仅修复目标窗口：PASS（lead 已复核接受；SSoT 723→724/845，5 failed / 108 blocked / 8 untested；场景 79/118 不变）**。qa-dsh80 在 `aurora.wave70`（a6a42529…）上：3447040 有 kit 且 `appcfg resolution_override=1280x720`（sha 9c0998b5…）；detail→F2 QAM→Decky tab→Vela 0xd410…→A 后 0.66s，3447040 appcfg resolution_override 1280x720→**Default**（sha 62a8b99e…），Vela 面板「空之轨迹 the 1st / FSR 4 Fast 就绪」。
 - 仅目标：210970.json(Native) sha 0d0eec26…、553420.json(Default) sha 62a8b99e… 全程未变；六树 rsync --delete 全量还原读回 same；红线 **38/38 true ALL_OK=true**；还原 **wave42g PID1253432** focus c46e… clean。证据 `D:\Aurora-Tools\qa-evidence\qa-dsh80\SUMMARY.md`。仅实机行为，未由此推及离线/整条 Vela 范围。
 
-## Wave 71 合入：Settings Internet 中性尾控与测行流 832194c6（已部署，QA pending）
+## Wave 71 合入：Settings Internet 中性尾控与测行流 832194c6（已部署，QA82/QA83 已回）
 
 - 按 lead 放行摘 **1 commit**：`832194c6`→`024d2b87`（Use neutral static peer control vectors and measured row flow；直系父 934c6220→95019f07），1 file `settings_peer_capture.rs` **+76/−15**；仅 opt-in `settings-internet-peer` 的中性锁/信号静态向量、average pitch row flow 与 measured layout width ratio，无 host/冻结基线改动，schema v2 不变。
 - lead 度量：**原十行尾控固定 65,340px ROI 3.961903%→1.330506% ≤1.5**；侧栏 1.092241% 逐像素同；第7行仍 3.278% 不单独冻结；旧 Internet/Display 冻结未改。仍 partial，不升 SSoT。lead 报同 SHA 87/87 PASS。
 - `w73a` 六门禁全 exit0（gate1 3.28s、gate3 22.72s；余 .36/.50/.76s）；**steam-ui-headless full 87 passed / 0 failed / 0 ignored**（12.07s）；aurora/client compile 2.7s/1.5s；REQUIRED 98/20。
 - 最终 CI：[51496287617](https://github.com/54pkp/Aurora-ARM64/actions/runs/51496287617)（head `024d2b87`）双绿：`linux-arm64-tests` job `159143901901`（aurora **4241 passed; 0 failed; 2 ignored; 360 filtered out** 92.49s；client **563 passed; 0 failed; 664 filtered out** 8.67s）、`linux-arm64` job `159144013293`；guest-cache 159143902347 success。
 - 绿色 artifact `Aurora-Linux-aarch64.tar.gz` **43,981,410 B / SHA-256 `442a641be6038d9e64e0965aab51c2315c7db1f02c3986d2f76e28d5dc910415`**；aurora **91,089,352 B / SHA-256 `c53f9d5d418f1aa89ce0a653f49a9bc048c7dd3e575fe2cfdba59e51191f0a1e`**；host 未改 a080b759…/327,524。
-- 部署/红线：pre 11:10:04 → post 11:10:15 → final 11:10:26；`OLD_WAVE_REFS=0` 后仅 unlink **aurora.wave69**；final fast **aurora.wave42g / aurora.wave70 / aurora.wave71**（无 tmp）；kernel 15561→15583→15605，DPU/LUT/enc35 全 0；VDF704/userdata4085/remote421/boot10/prod84/Sway 同；runner 同 PID 1253432=wave42g；state 全程 Tab/Home focus c46e…；`REDLINE ALL_OK=True`、`EXTRA ALL_EXTRA_OK=True`；disk final **36,091,494,400 B**。**SSoT 724/845**；wave71 QA pending。
+- 部署/红线：pre 11:10:04 → post 11:10:15 → final 11:10:26；`OLD_WAVE_REFS=0` 后仅 unlink **aurora.wave69**；final fast **aurora.wave42g / aurora.wave70 / aurora.wave71**（无 tmp）；kernel 15561→15583→15605，DPU/LUT/enc35 全 0；VDF704/userdata4085/remote421/boot10/prod84/Sway 同；runner 同 PID 1253432=wave42g；state 全程 Tab/Home focus c46e…；`REDLINE ALL_OK=True`、`EXTRA ALL_EXTRA_OK=True`；disk final **36,091,494,400 B**。**SSoT 724/845**；wave71 QA82/QA83 已回（均 0 新 SSoT）；wave72 QA pending。
+
+## Wave 71 实机回填：qa-dsh82 G11.01/.02 BLOCKED（0 新 SSoT）
+
+- qa-dsh82（2026-12-24 11:18–11:20，wave71）只测 S4-2 G11.01/.02：无只读可达 live 命名框/离线安全聊天框，无新 live 命名 hook → **G11.01 命名框、G11.02 聊天框 均 BLOCKED（未执行、0 新 PASS/SSoT）**；未启动游戏、未输入、未保存。红线终审 **38/38 ALL_OK=true**、COMPARE 25/25；热切 wave71 后强制还原 **wave42g PID1262023**，state Tab/Home focus c46e… clean。证据 `D:\Aurora-Tools\qa-evidence\qa-dsh82\SUMMARY.md`。
+
+## Wave 71 实机回填：qa-dsh83 P09a.07/.09、P09b.06/.08 BLOCKED（0 新 SSoT）
+
+- qa-dsh83（2026-12-24 11:30–11:32，wave71）：**P09a.07 BLOCKED**（Sora localconfig 的 `~/.local/share/vela/bin/vela-launch` 不在 `canonical_safe_wrapper` 白名单 → launch_failure；未改配置）；**P09a.09 BLOCKED**（present-observer 仍 offline-only，无 live producer）；**P09b.06 迁移 / P09b.08 回滚 BLOCKED**（缺隔离副本与可信安装/回滚回执链）。**0 新 PASS/SSoT**；P09a.12/P09b.05/.07/.09 不重测。
+- 红线终审 **39/39 ALL_OK=true**、COMPARE 25/25；六树 rsync --delete 全量还原读回 same；强制还原 **wave42g PID1270933**，state Tab/Home focus c46e… clean。证据 `D:\Aurora-Tools\qa-evidence\qa-dsh83\SUMMARY.md`。
+
+## TB-1d-1 官方 nested 回采：qa-dsh84（15 captured / 1 blocked / 0 failed）
+
+- qa-dsh84（2026-12-24 11:46:57–11:54 +08，Odin 3，同 boot 23335ef5…）：16 planned → **captured 15 / blocked 1 / failed 0 / skipped 0**；新增 **19 对 PNG+layout**（1920×1080 zh-cn，19/19 pre_sig==post_sig 稳定）至 `steamos-golden-1080p\`（`index.dsh84.json`、`SHA256SUMS.dsh84.txt` 38 行 0 bad；旧批未改）。blocked：`overlay.root`（HOLD：需已运行测试游戏，禁启动）；gear「管理」二级子菜单未动，TB-1d-2 另批。**未改 SSoT；0 新 SSoT。**
+- 安全门/还原：inhibit `AGY-QA shutdown:sleep:idle block` 终检仍在；同 tar 原字节恢复 VDF 704 / userdata 4085 per-file==基线 missing0 mismatch0；终检 **18/18 ALL_OK=true**（DPU/LUT/enc35 0/0/0、boot/Sway 同、waves 42g/70/71 sha 同）；回 **wave42g PID1297944**、Tab/Home focus c46e… clean。如实：官方启动触碰 123 个非 manifest 文件（logs/htmlcache 等），未称整棵 Steam 树回滚。证据 `D:\Aurora-Tools\qa-evidence\qa-dsh84\SUMMARY.md`。
+
+## Wave 72 合入：Wine Cellar 写闸门复核与同字节 standard Header fallback（已部署，QA pending）
+
+- 按 lead 授权摘 **2 commit**（`b524ffcb..b25998e5`，3 files +184/−34）：`990c30c2`→`ed77b99c`（Guard Wine Cellar write handler and selection diagnostics；`manager.rs`/`wine_cellar.rs` **+44/−3**）：write_policy ReadOnly 二次闸门；validation 不再记录 selection diagnostics，仅本地实际执行成功后才 `remember_applied_selection`。`15081c75` 手工移植→`b25998e5`（`fixture.rs` **+140/−31**）：只有同 AppID、manifest sha256 与 bytes 同 standard Header 的 460×215 header_2x alias 才能作 1× diagnostic fallback，保留真 920×430，`missing_sources` 标为 non-true-2x。旧 slot10 `15081c75` 原件勿再整文件摘。
+- `w74a` 六门禁 **6/6 exit0**（gate1 34.39s、gate3 69.81s；余 .40/.53/.79s）；harness 4/4 exit0；**steam-ui-headless full 88 passed / 0 failed / 0 ignored**（11.76s）；aurora/client compile 89.7s/1.9s exit0。
+- 最终 CI：[51501226410](https://github.com/54pkp/Aurora-ARM64/actions/runs/51501226410)（head `b25998e5`）双绿：`linux-arm64-tests` job `159160033314`（aurora **4241 passed; 0 failed; 2 ignored; 360 filtered out** 95.91s；client **563 passed; 0 failed; 664 filtered out** 8.80s；D-Bus 101 passed）、`linux-arm64` job `159160143675`；guest-cache 159160033786 success。
+- 绿色 artifact `Aurora-Linux-aarch64.tar.gz` **43,982,350 B / SHA-256 `25e4468307323194d6a3fd1538e5ac7837528ca05f8863c53ad74fdbc6d0b05c`**；aurora **91,089,352 B / SHA-256 `9194435b4783d3522e79ad40df54a84f57c5c9a6b4e6fe0163c09ba5bd5773a9`**；host 未改 a080b759…/327,524。
+- 部署/红线：pre 11:56:38 → post 11:57:26 → final 11:57:39；`OLD_WAVE_REFS=0` 后仅 unlink **aurora.wave70**；final fast **aurora.wave42g / aurora.wave71 / aurora.wave72**（无 tmp）；kernel 16054→16076→16103，DPU/LUT/enc35 全 0；VDF704/userdata4085/remote421/boot10/prod84/Sway 同；runner 同 PID 1297944=wave42g；state 全程 Tab/Home focus c46e…；`REDLINE ALL_OK=True`、`EXTRA ALL_EXTRA_OK=True`；disk final **36,098,555,904 B**。**SSoT 724/845**；wave72 QA pending。
