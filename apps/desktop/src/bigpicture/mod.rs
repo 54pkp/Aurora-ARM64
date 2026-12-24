@@ -7209,7 +7209,9 @@ mod qa_state {
     fn update_running(latest: &mut Option<Snapshot>, running_game: Option<Game>) {
         // Before the first paint, no UI is known. In particular, do not fabricate focus or a page.
         let s = latest.get_or_insert_with(|| Snapshot { screen: "Unknown", tab: None, focused_id: None,
-            focused_label: None, modal: None, decky_plugin: None, running_game: None });
+            focused_label: None, modal: None, decky_plugin: None, running_game: None,
+            #[cfg(target_os = "linux")]
+            decky_management: None });
         s.running_game = running_game;
     }
     pub(super) fn sync_game(state: &client::State, ctx: &egui::Context) {
@@ -7227,10 +7229,23 @@ mod qa_state {
     struct Snapshot {
         screen:&'static str,tab:Option<String>,focused_id:Option<String>,focused_label:Option<String>,
         modal:Option<&'static str>,decky_plugin:Option<String>,running_game:Option<Game>,
+        #[cfg(target_os = "linux")]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        decky_management: Option<super::quick_access::ManagementTelemetry>,
+    }
+    #[cfg(target_os = "linux")]
+    fn decky_management(ctx: &egui::Context) -> Option<super::quick_access::ManagementTelemetry> {
+        ctx.data(|d| {
+            d.get_temp::<super::quick_access::ManagementTelemetry>(egui::Id::unique(
+                super::quick_access::QA_DECKY_MANAGEMENT_TELEMETRY_CTX_KEY,
+            ))
+        })
     }
     pub(super) fn login(ctx:&egui::Context) {
         if ui_enabled(ctx) {submit(Snapshot{screen:"Login",tab:None,focused_id:None,focused_label:None,
-            modal:None,decky_plugin:None,running_game:None},None,ctx);}
+            modal:None,decky_plugin:None,running_game:None,
+            #[cfg(target_os = "linux")]
+            decky_management:None},None,ctx);}
     }
     fn modal(bp:&BigPicture,page:&Page)->Option<&'static str> {
         if bp.pin_modal_open() {Some("pin_modal")}
@@ -7339,6 +7354,8 @@ mod qa_state {
         Some(LayerFrame { epoch: LayerEpoch::of(state), snapshot: Snapshot {
             screen: "InGameQam", tab, focused_id, focused_label, modal: Some("quick_access"),
             decky_plugin, running_game: game(state),
+            #[cfg(target_os = "linux")]
+            decky_management: None,
         }})
     }
 
@@ -7466,6 +7483,8 @@ mod qa_state {
             screen: screen(page), tab: Some(format!("{:?}", bp.tab)),
             focused_id: Some(format!("0x{:016x}", response.id.value())), focused_label: Some(focused_label),
             modal: Some("launch_failure"), decky_plugin: None, running_game: game(&app.state),
+            #[cfg(target_os = "linux")]
+            decky_management: None,
         }, Some(LayerEpoch::of(&app.state)), ui.ctx());
     }
 
@@ -7532,7 +7551,9 @@ mod qa_state {
             None => (focused_id, label),
         };
         submit(Snapshot{screen:screen(page),tab,focused_id,
-            focused_label:label,modal,decky_plugin,running_game},Some(LayerEpoch::of(&app.state)),ctx);
+            focused_label:label,modal,decky_plugin,running_game,
+            #[cfg(target_os = "linux")]
+            decky_management: decky_management(ctx)},Some(LayerEpoch::of(&app.state)),ctx);
     }
     #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
     mod workshop_qa_tests {
@@ -7569,7 +7590,9 @@ mod qa_state {
         fn event_updates_only_game_even_without_a_subsequent_frame() {
             let mut latest = Some(Snapshot { screen: "GameManage", tab: Some("Installed Files".into()),
                 focused_id: Some("0x27".into()), focused_label: Some("Verify".into()), modal: None,
-                decky_plugin: None, running_game: None });
+                decky_plugin: None, running_game: None,
+                #[cfg(target_os = "linux")]
+                decky_management: None });
             let original = serde_json::to_value(&latest).unwrap();
             update_running(&mut latest, Some(Game { app_id: 27, name: "Catalog game".into() }));
             assert_eq!(latest.as_ref().unwrap().running_game.as_ref().unwrap().app_id, 27);
@@ -7597,6 +7620,8 @@ mod qa_state {
                 modal: Some("quick_access"),
                 decky_plugin: plugin.map(str::to_owned),
                 running_game: Some(Game { app_id: 27, name: "Catalog game".to_owned() }),
+                #[cfg(target_os = "linux")]
+                decky_management: None,
             }}
         }
 

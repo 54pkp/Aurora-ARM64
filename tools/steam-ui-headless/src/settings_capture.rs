@@ -650,10 +650,8 @@ impl SettingsCapture {
             };
             // The actual label/icon boxes already contain focus growth. Use
             // them directly in CSS coordinates, not a second inferred zoom.
-            if active {
-                // Static Internet category silhouette, not a signal-level icon.
-                settings_paint::paint_internet_category(&rail_painter, tab.icon, ink);
-            } else {
+            let surface = settings_paint::rail_icon_surface(active, false);
+            if !settings_paint::paint_rail_icon_by_key(&rail_painter, tab.icon, key, ink, surface) {
                 rail_painter.text(
                     tab.icon.center(),
                     Align2::CENTER_CENTER,
@@ -759,12 +757,11 @@ impl SettingsCapture {
                     // These are explicit silhouette roles, not security/strength
                     // values. The native signal painter receives only unknown.
                     if visual.security_glyph == SecurityVisual::Neutral {
-                        panel_painter.text(
-                            security_mark.center(),
-                            Align2::CENTER_CENTER,
-                            icons::LOCK_SIMPLE,
-                            w::font(security_mark.height()),
+                        settings_paint::paint_lock(
+                            &panel_painter,
+                            security_mark,
                             SpPalette::GREYNEUTRAL_10,
+                            SpPalette::GREYNEUTRAL_5,
                         );
                     }
                     if visual.signal_glyph == SignalVisual::Unknown {
@@ -1233,7 +1230,10 @@ mod tests {
                 })
                 .collect();
             assert_eq!(labels.contains(&icons::CHECK), expect_check);
-            assert_eq!(labels.contains(&icons::LOCK_SIMPLE), expect_peer);
+            let has_lock_shape = out.shapes.iter().any(|item| {
+                matches!(&item.shape, egui::Shape::Path(path) if path.fill == SpPalette::GREYNEUTRAL_10)
+            });
+            assert_eq!(has_lock_shape, expect_peer);
             assert_eq!(
                 labels
                     .iter()

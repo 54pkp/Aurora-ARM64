@@ -11,6 +11,9 @@ mod inventory;
 mod loader;
 mod local_bridge;
 mod management;
+pub(in crate::bigpicture) use management::{
+    ManagementTelemetry, QA_DECKY_MANAGEMENT_TELEMETRY_CTX_KEY,
+};
 mod redaction;
 mod renderer;
 mod services;

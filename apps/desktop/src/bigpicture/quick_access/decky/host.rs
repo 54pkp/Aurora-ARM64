@@ -25,7 +25,14 @@ use ui::{Theme, icons, widgets as w};
 
 // Called only after the existing grant, isolation and native confirmation checks.
 fn external_navigation_action(url: &str, open: impl FnOnce(&str) -> bool) -> Option<extensions::Action> {
-    let Some(target) = crate::links::safe_web_target(url) else {
+    let classified = match runtime::classify_external_url_target(url) {
+        runtime::ExternalUrlTarget::LoopbackWebUi(target)
+        | runtime::ExternalUrlTarget::ExternalBrowser(target) => target,
+        runtime::ExternalUrlTarget::Rejected => {
+            return Some(extensions::Action::Toast(t!("This web link is invalid or not allowed.").into()));
+        }
+    };
+    let Some(target) = crate::links::safe_web_target(&classified) else {
         return Some(extensions::Action::Toast(t!("This web link is invalid or not allowed.").into()));
     };
     if let Some((page, arg)) = crate::links::in_app(target.as_str()) {
@@ -2820,6 +2827,9 @@ mod odin_host_link_tests {
         assert!(matches!(action, Some(extensions::Action::Navigate { page, arg: None }) if page == "market"));
         assert!(matches!(external_navigation_action("https://example.org/", |_| false), Some(extensions::Action::Toast(_))));
         assert!(matches!(external_navigation_action("file:///a", |_| panic!("unsafe opener")), Some(extensions::Action::Toast(_))));
+        assert!(matches!(external_navigation_action("http://127.0.0.1:1337/x", |_| panic!("loader port escaped")), Some(extensions::Action::Toast(_))));
+        assert!(matches!(external_navigation_action("http://127.0.0.1:8887/x", |_| panic!("wine cellar port escaped")), Some(extensions::Action::Toast(_))));
+        assert!(external_navigation_action("http://127.0.0.1:9090/ui/yacd/", |u| u == "http://127.0.0.1:9090/ui/yacd/").is_none());
         assert!(external_navigation_action("https://example.org/", |_| true).is_none());
     }
 }

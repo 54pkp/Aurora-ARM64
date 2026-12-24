@@ -43,6 +43,8 @@ mod color;
 mod host_controls;
 #[cfg(target_os = "linux")]
 mod decky;
+#[cfg(target_os = "linux")]
+pub(super) use decky::{ManagementTelemetry, QA_DECKY_MANAGEMENT_TELEMETRY_CTX_KEY};
 #[cfg(any(target_os = "linux", test))]
 mod decky_picker_contract;
 pub(crate) mod framegen_status;

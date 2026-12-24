@@ -50,6 +50,9 @@ pub(crate) mod display_color_capture;
 mod osk_wash_paint;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/gear_manage_paint.rs"]
 mod gear_manage_paint;
+#[allow(dead_code)]
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/qam/panel_paint.rs"]
+mod qam_panel_paint;
 
 /// Explicitly synthetic, paint-only diagnostic. No fake inventory, device
 /// detection, calibration or actions, and not eligible for page comparison.
@@ -96,6 +99,7 @@ pub enum Scene {
     OskWashDiagnosticTop,
     OskWashDiagnosticBottom,
     QamVeilDiagnostic,
+    QamPanelDiagnostic,
     ControllerLayoutShellDiagnostic,
     OskExtraLabelsDiagnostic,
     /// Synthetic side-aperture/parent/scope probe; never a parity screenshot.
@@ -128,6 +132,8 @@ impl Scene {
             Some(Self::PowerBackdropDiagnostic)
         } else if name == Self::QamVeilDiagnostic.name() {
             Some(Self::QamVeilDiagnostic)
+        } else if name == Self::QamPanelDiagnostic.name() {
+            Some(Self::QamPanelDiagnostic)
         } else if name == Self::OskWashDiagnosticTop.name() {
             Some(Self::OskWashDiagnosticTop)
         } else if name == Self::OskWashDiagnosticBottom.name() {
@@ -173,6 +179,7 @@ impl Scene {
             Self::OskWashDiagnosticTop => "osk-wash-diagnostic-top",
             Self::OskWashDiagnosticBottom => "osk-wash-diagnostic-bottom",
             Self::QamVeilDiagnostic => "qam-veil-diagnostic",
+            Self::QamPanelDiagnostic => "qam-panel-diagnostic",
             Self::ControllerLayoutShellDiagnostic => "controller-layout-shell-diagnostic",
             Self::OskExtraLabelsDiagnostic => "osk-extra-labels-diagnostic",
             Self::GearManageDiagnostic => "gear-manage-diagnostic",
@@ -193,6 +200,55 @@ impl Scene {
             for (game, left, right) in [(false, screen.left(), screen.center().x), (true, screen.center().x, screen.right())] {
                 primitives::paint_qam_veil(p, Rect::from_min_max(pos2(left, screen.top()), pos2(right, screen.bottom())), 1.0, game);
             }
+            return;
+        }
+        if self == Self::QamPanelDiagnostic {
+            let state = qam_panel_paint::QamOverlayState {
+                active_tab: qam_panel_paint::QamTabIcon::QuickSettings,
+                rail_tabs: &qam_panel_paint::DEFAULT_RAIL_TABS_7,
+                rail_focused: true,
+                decky_update_dot: false,
+                unread_notifications: 0,
+                unread_friends: 0,
+                extent: 1.0,
+                is_ingame: false,
+                header_h: header_height(screen, canvas.chrome_scale),
+                footer_h: canvas.footer_css.unwrap_or_else(|| footer_height(screen, canvas.chrome_scale)),
+                scroll_offset_css: 0.0,
+                paint_backdrop_veil: true,
+                content: qam_panel_paint::QamTabContent::QuickSettings(qam_panel_paint::QuickSettingsView {
+                    title: tr_for_language(language, "Quick Settings"),
+                    brightness_heading: tr_for_language(language, "Brightness"),
+                    brightness: 0.5,
+                    brightness_focused: false,
+                    audio_heading: tr_for_language(language, "Audio"),
+                    volume: 0.5,
+                    volume_muted: false,
+                    volume_focused: false,
+                    microphone: None,
+                    microphone_focused: false,
+                    other_heading: tr_for_language(language, "Other"),
+                    airplane_label: tr_for_language(language, "Airplane Mode"),
+                    airplane_on: false,
+                    airplane_focused: false,
+                    wifi_label: "Wi-Fi",
+                    wifi_on: true,
+                    wifi_focused: false,
+                    bluetooth_label: tr_for_language(language, "Bluetooth"),
+                    bluetooth_on: false,
+                    bluetooth_focused: false,
+                    night_mode_label: tr_for_language(language, "Night Mode"),
+                    night_mode_on: false,
+                    night_mode_focused: false,
+                    display_scaling_heading: tr_for_language(language, "Display Scaling"),
+                    auto_scale_label: tr_for_language(language, "Automatically Scale User Interface"),
+                    auto_scale_on: true,
+                    auto_scale_focused: false,
+                    hardware_heading: None,
+                    extra_rows: &[],
+                }),
+            };
+            qam_panel_paint::paint_qam_overlay(p, screen, canvas.chrome_scale, &state);
             return;
         }
         if self == Self::ControllerCalibrationDiagnostic {
@@ -439,11 +495,14 @@ impl Scene {
                 // PagedSettings retains its two full-height materials under
                 // the transparent global search/status header. The measured
                 // header has a search glyph, not a duplicate page title.
-                let bar = layout.bar_rect;
-                let (rail, pane) = settings_paint::columns(bar, settings_paint::rail_width(bar.width(), 1.0));
-                settings_paint::paint_columns(&p.with_clip_rect(bar), rail, pane);
-                state.opaque = false;
-                state.bg_opacity = 0.0;
+                let policy = settings_paint::SettingsTopBarPolicy::for_surface(true, false, false);
+                if policy.transparent_backdrop {
+                    let bar = layout.bar_rect;
+                    let (rail, pane) = settings_paint::columns(bar, settings_paint::rail_width(bar.width(), 1.0));
+                    settings_paint::paint_columns(&p.with_clip_rect(bar), rail, pane);
+                    state.opaque = false;
+                    state.bg_opacity = 0.0;
+                }
                 state.page_title = None;
                 withhold_unverified_settings_status(&mut state, &mut layout);
             }
@@ -1520,6 +1579,20 @@ fn paint_gear_manage_diagnostic(p: &Painter, screen: Rect) {
         let row = Rect::from_min_size(child.min + vec2(0.0, metrics.row_h), vec2(child.width(), metrics.row_h));
         paint_private_scope(&p.with_clip_rect(child), row, 1.0, "Local only", w::font(12.0), false, SpPalette::GREYNEUTRAL_12);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn qam_panel_diagnostic_shares_production_painter_without_entering_batch() {
+    let scene = Scene::QamPanelDiagnostic;
+    assert_eq!(Scene::from_name("qam-panel-diagnostic"), Some(scene));
+    assert!(!Scene::ALL.contains(&scene));
+    let gate = crate::RenderOnly::from_flag(Some(std::ffi::OsStr::new("1"))).unwrap();
+    assert!(gate.validate_fixture_request(Some(scene), None).is_err());
+    let frame = gate.capture(scene).unwrap();
+    assert_eq!(frame.rgba.len(), crate::WIDTH * crate::HEIGHT * 4);
+    let px = |x: usize, y: usize| &frame.rgba[(y * crate::WIDTH + x) * 4..][..4];
+    assert_eq!(px(crate::WIDTH - 20, crate::HEIGHT / 2), &qam_panel_paint::QamPalette::PANEL_BG.to_array());
 }
 
 #[cfg(test)]

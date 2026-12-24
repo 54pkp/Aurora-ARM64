@@ -232,7 +232,7 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           node build.mjs
-          node --test services/services.test.mjs services/preview.test.mjs ui/locale.test.mjs ui/ui.test.mjs keyboard.test.mjs \
+          node --test armada-panel-trace.test.mjs emulation-shortcut-fence.test.mjs services/services.test.mjs services/preview.test.mjs ui/locale.test.mjs ui/ui.test.mjs keyboard.test.mjs \
             transport.test.mjs requests.test.mjs transport-lifecycle.test.mjs requests-lifecycle.test.mjs \
             transport-bridge.test.mjs contexts.test.mjs host.test.mjs
           python3 -I -B test_bridge_lifecycle.py
@@ -506,6 +506,7 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "false"
       CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: "false"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -514,7 +515,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config libssl-dev libgtk-3-dev libxdo-dev \
+            cmake ninja-build lld pkg-config libssl-dev libgtk-3-dev libxdo-dev \
             libayatana-appindicator3-dev libxkbcommon-dev libwayland-dev libdrm-dev \
             libudev-dev libdbus-1-dev libx11-dev libgl1-mesa-dri libgl1 libegl1 \
             dbus dbus-daemon libxkbcommon-x11-0 libxrandr2 libxi6 libxcursor1
@@ -633,6 +634,8 @@ jobs:
             n0708_one_preview_keeps_first_rejection_and_next_explicit_quote_is_fresh \
             n0708_session_is_retried_before_quote_and_stale_result_cannot_clear_newer_web \
             n0708_listing_fallback_requires_complete_benign_absence \
+            n0708_inventory_endpoint_binding_ n0708_quote_hardening_ store::tests:: \
+            s4_3_g01c_06_ s4_3_l11_08_ s4_3_l08_11_ \
             pics::tests::artwork_language_changes pics::tests::artwork_image2x_stays pics::tests::artwork_raster_variants pics::tests::legacy_art_without_language \
             pics::cache_tests:: session::pics_refresh_tests::)
           checked net -p net --lib -- connection::tests::cm_stages_
@@ -688,7 +691,7 @@ jobs:
             guard_cancel_beats_a_simultaneous desktop_back_ignores_repeat failed_scan_does_not_offer_a_fresh_install \
             move_probe_keeps builtin::chat_render::tests:: builtin::hub::demo::tests:: builtin::profile::themes::tests:: \
             builtin::profile::showcases::tests:: community_home::tests::broadcast_ builtin::price_label_tests:: default_library_counts_games_but_not_soundtracks \
-            image_cache::tests::localized_art_
+            image_cache::tests::localized_art_ perf_trace::tests::
           checked store -p store --lib -- news_locale_prefers_interface browse::tests::catalog_ partial_and_localized_events \
             reads_localized_incomplete_free_and_unavailable_entries preserves_formatted_headings_list_order_and_unclosed_text
           checked plugins -p plugins --lib -- failed_initialization_discards_uncommitted_work

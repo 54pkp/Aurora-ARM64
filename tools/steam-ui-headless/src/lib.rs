@@ -157,6 +157,7 @@ impl RenderOnly {
             return Err("Gear row diagnostic requires synthetic input; not a parity scene");
         }
         if scene == Some(Scene::QamVeilDiagnostic) { return Err("QAM veil diagnostic is synthetic only"); }
+        if scene == Some(Scene::QamPanelDiagnostic) { return Err("QAM panel diagnostic is synthetic only"); }
         if scene == Some(Scene::ControllerCalibrationDiagnostic) {
             return Err("Controller calibration diagnostic is synthetic; no measurement fixture");
         }

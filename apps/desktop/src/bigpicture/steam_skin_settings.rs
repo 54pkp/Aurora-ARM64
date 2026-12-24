@@ -265,7 +265,7 @@ fn launcher_rail_icon_box(icon_left: f32, cy: f32, scale: f32, ink_scale: f32) -
 /// different silhouette than the generic font fallback. These are category
 /// identifiers, not indicators of the device's current connections or power.
 fn paint_launcher_rail_icon(
-    p: &Painter, slot: Rect, category: SteamSettingsCategory, ink: Color32,
+    p: &Painter, slot: Rect, category: SteamSettingsCategory, ink: Color32, surface: Color32,
 ) -> bool {
     use SteamSettingsCategory as C;
     let u = slot.width() / 20.0;
@@ -330,7 +330,7 @@ fn paint_launcher_rail_icon(
             line(2.0, &[(10.0, 9.0), (10.0, 12.1)]);
             line(1.6, &[(7.5, 15.0), (10.0, 11.8), (12.5, 15.0)]);
         }
-        _ => return false,
+        _ => return settings_paint::paint_rail_icon_by_key(p, slot, category.title_key(), ink, surface),
     }
     true
 }
@@ -400,8 +400,9 @@ pub(super) fn paint_settings_rail_row_with_reference(
         let content = settings_paint::launcher_category_content(rect, viewport_w, s, selected || focused);
         let p = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
         if rect.width() > 36.0 * s {
+            let surface = settings_paint::rail_icon_surface(selected, focused);
             let custom = paint_launcher_rail_icon(
-                &p.with_clip_rect(content.icon.intersect(rect)), content.icon, category, icon_color,
+                &p.with_clip_rect(content.icon.intersect(rect)), content.icon, category, icon_color, surface,
             );
             if !custom {
                 p.text(content.icon.center(), Align2::CENTER_CENTER, category.icon(),
@@ -421,8 +422,9 @@ pub(super) fn paint_settings_rail_row_with_reference(
 
     if rect.width() > 36.0 * s {
         let icon_box = launcher_rail_icon_box(icon_x, center_y, s, ink_scale);
+        let surface = settings_paint::rail_icon_surface(selected, focused);
         let custom = launcher_reference_icons && paint_launcher_rail_icon(
-            &painter.with_clip_rect(icon_box.intersect(rect)), icon_box, category, icon_color,
+            &painter.with_clip_rect(icon_box.intersect(rect)), icon_box, category, icon_color, surface,
         );
         if !custom {
             painter.text(
