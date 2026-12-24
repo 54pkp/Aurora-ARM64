@@ -121,6 +121,15 @@ impl Packet {
                     "CMsgMulti gzip stream exceeds 64 MiB limit",
                 )));
             }
+            if out.len() < unzipped as usize {
+                return Err(Error::Truncated);
+            }
+            if out.len() > unzipped as usize {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "CMsgMulti decompressed payload exceeds declared size_unzipped",
+                )));
+            }
             data = out;
         } else if data.len() > MAX_MULTI_UNZIPPED {
             return Err(Error::Io(std::io::Error::new(
@@ -144,6 +153,9 @@ impl Packet {
                 packets.push(p);
             }
             rest = &rest[end..];
+        }
+        if !rest.is_empty() {
+            return Err(Error::Truncated);
         }
         Ok(packets)
     }
@@ -258,5 +270,84 @@ mod tests {
         let err_bytes = Packet::encode(emsg::CLIENT_HELLO, &err_header, &body);
         let err_pkt = Packet::decode(&err_bytes).unwrap().unwrap();
         assert!(matches!(err_pkt.check(), Err(Error::EResult(2, ref msg)) if msg == "fail"));
+    }
+
+    #[test]
+    fn multi_rejects_half_packet_trailing_bytes_truncated_inner_and_gzip_size_mismatch() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let inner = Packet::encode(
+            emsg::CLIENT_HEARTBEAT,
+            &CMsgProtoBufHeader::default(),
+            &proto::CMsgClientHeartBeat::default(),
+        );
+        let mut framed = (inner.len() as u32).to_le_bytes().to_vec();
+        framed.extend_from_slice(&inner);
+
+        // 1..=3 trailing bytes (truncated length prefix of a second packet) must return Error::Truncated.
+        for tail_len in 1..=3usize {
+            let mut with_tail = framed.clone();
+            with_tail.extend(std::iter::repeat_n(0x11u8, tail_len));
+            let multi = Packet::encode(
+                emsg::MULTI,
+                &CMsgProtoBufHeader::default(),
+                &proto::CMsgMulti { size_unzipped: Some(0), message_body: Some(with_tail) },
+            );
+            let err = Packet::decode_frame(&multi).unwrap_err();
+            assert!(matches!(err, Error::Truncated), "tail_len={tail_len} got {err:?}");
+            assert_eq!(err.classify(), crate::ErrorClass::TruncatedFrame);
+            assert!(err.is_retryable());
+        }
+
+        // Truncated inner packet body inside CMsgMulti must return Error::Truncated.
+        let mut trunc_inner = framed.clone();
+        trunc_inner.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+        trunc_inner.extend_from_slice(&inner[..inner.len() / 2]);
+        let multi_trunc_inner = Packet::encode(
+            emsg::MULTI,
+            &CMsgProtoBufHeader::default(),
+            &proto::CMsgMulti { size_unzipped: Some(0), message_body: Some(trunc_inner) },
+        );
+        assert!(matches!(Packet::decode_frame(&multi_trunc_inner), Err(Error::Truncated)));
+
+        // Truncated gzip stream inside CMsgMulti must fail as retryable truncated/IO error.
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&framed).unwrap();
+        let compressed = gz.finish().unwrap();
+        let multi_trunc_gz = Packet::encode(
+            emsg::MULTI,
+            &CMsgProtoBufHeader::default(),
+            &proto::CMsgMulti {
+                size_unzipped: Some(framed.len() as u32),
+                message_body: Some(compressed[..compressed.len() - 4].to_vec()),
+            },
+        );
+        let err = Packet::decode_frame(&multi_trunc_gz).unwrap_err();
+        assert!(err.is_retryable(), "truncated gzip must classify as retryable, got {:?}", err.diagnostic());
+
+        // Valid gzip whose decompressed length is smaller than declared size_unzipped -> Error::Truncated.
+        let multi_short_unzip = Packet::encode(
+            emsg::MULTI,
+            &CMsgProtoBufHeader::default(),
+            &proto::CMsgMulti {
+                size_unzipped: Some(framed.len() as u32 + 16),
+                message_body: Some(compressed.clone()),
+            },
+        );
+        assert!(matches!(Packet::decode_frame(&multi_short_unzip), Err(Error::Truncated)));
+
+        // Valid gzip whose decompressed length exceeds declared size_unzipped -> protocol error.
+        let multi_over_unzip = Packet::encode(
+            emsg::MULTI,
+            &CMsgProtoBufHeader::default(),
+            &proto::CMsgMulti {
+                size_unzipped: Some(framed.len() as u32 - 1),
+                message_body: Some(compressed),
+            },
+        );
+        let err = Packet::decode_frame(&multi_over_unzip).unwrap_err();
+        assert_eq!(err.classify(), crate::ErrorClass::Protocol);
+        assert!(!err.is_retryable());
     }
 }

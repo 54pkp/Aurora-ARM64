@@ -453,7 +453,7 @@ async fn install_inner(
     let plan_writer = writer.clone();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let stage = parts.clone();
-    let (jobs, mut report, files, work, remaining_counts, pre_reused) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (jobs, mut report, files, skipped_rels, work, remaining_counts, pre_reused) = tokio::task::spawn_blocking(move || -> Result<_> {
         let _pin = plan_writer;
         let dir = dir_buf.as_path();
         let mut report = Report::default();
@@ -490,6 +490,7 @@ async fn install_inner(
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         type Planned = FileEntry;
         let mut files: Vec<(PathBuf, String, Planned)> = Vec::new();
+        let mut skipped_rels: Vec<String> = Vec::new();
         let mut work: Vec<Work> = Vec::new();
         // Reuse one 256 KiB buffer across all file checks instead of mmap/munmap per file.
         let mut hash_buf = vec![0u8; 256 * 1024];
@@ -552,6 +553,7 @@ async fn install_inner(
                         && sha1_file_with_buf(&path, &mut hash_buf).is_some_and(|h| h == f.sha)
                 }) {
                     report.skipped += 1;
+                    skipped_rels.push(f.name.clone());
                     progress_plan.disk_done.fetch_add(f.size, Ordering::Relaxed);
                     continue;
                 }
@@ -670,19 +672,14 @@ async fn install_inner(
         });
         progress_plan.credit_verified_stage(pre_reused, subtracted_download);
 
-        // Empty files or files whose `.sirpart` chunks are 100% verified are complete immediately.
-        for (idx, (path, rel, f)) in files.iter().enumerate() {
+        // Empty files or files whose `.sirpart` chunks are 100% verified are already
+        // staged; defer renaming into final paths until Phase::Finishing so an
+        // interrupted multi-file update never leaves a half-updated directory.
+        for (idx, (_path, _rel, f)) in files.iter().enumerate() {
             let unverified = verified_by_file[idx].iter().filter(|&&v| !v).count();
             if f.chunks.is_empty() || unverified == 0 {
                 remaining_counts.push(usize::MAX);
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if stage.is_some() {
-                    wait_if_paused_sync(&progress_plan)?;
-                    progress_plan.files_done.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                resolve_inside(dir, rel)?;
-                verify_and_finish_part(path, f, &progress_plan)?;
+                wait_if_paused_sync(&progress_plan)?;
                 progress_plan.files_done.fetch_add(1, Ordering::Relaxed);
             } else {
                 remaining_counts.push(unverified);
@@ -692,7 +689,7 @@ async fn install_inner(
         if let Some(stage) = &stage {
             stage.flush_journal();
         }
-        Ok((jobs, report, files, work, remaining_counts, pre_reused))
+        Ok((jobs, report, files, skipped_rels, work, remaining_counts, pre_reused))
     })
     .await
     .map_err(|e| Error::Format(format!("install plan task failed: {e}")))??;
@@ -781,7 +778,7 @@ async fn install_inner(
                 if progress.cancel.load(Ordering::Relaxed) {
                     return Err(Error::Cancelled);
                 }
-                let (path, rel, entry) = &files[file_idx];
+                let (path, rel, _entry) = &files[file_idx];
                 let handle = {
                     let existing = open_handles.lock().unwrap_or_else(|e| e.into_inner()).get(&file_idx).cloned();
                     match existing {
@@ -812,15 +809,9 @@ async fn install_inner(
                 drop(handle);
                 progress.disk_done.fetch_add(data_len, Ordering::Relaxed);
                 if remaining[file_idx].fetch_sub(1, Ordering::AcqRel) == 1 {
-                    // Release any cached handle BEFORE rename (mandatory on Windows).
+                    // Release any cached handle once all chunks for this file are staged
+                    // (mandatory on Windows before Phase::Finishing verifies & renames).
                     open_handles.lock().unwrap_or_else(|e| e.into_inner()).remove(&file_idx);
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if stage.is_some() {
-                        progress.files_done.fetch_add(1, Ordering::Relaxed);
-                        return Ok(());
-                    }
-                    resolve_inside(&dir_buf, rel)?;
-                    verify_and_finish_part(path, entry, &progress)?;
                     progress.files_done.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok(())
@@ -848,10 +839,11 @@ async fn install_inner(
     }
     open_handles.lock().unwrap_or_else(|e| e.into_inner()).clear();
 
-    // Remove files the new version no longer has and apply executable bits on blocking thread.
+    // Verify all staged files before the first rename, commit atomically, remove
+    // obsolete files, and apply executable bits on a blocking thread.
     progress.set_phase(Phase::Finishing);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if let Some(stage) = parts {
+    let committed_by_owned_stage = if let Some(stage) = parts {
         let pin = writer.clone();
         let state = progress.clone();
         let count = files.len();
@@ -859,11 +851,47 @@ async fn install_inner(
             let _pin = pin;
             stage.commit(&state, count)
         }).await.map_err(|e| Error::Format(format!("install commit task failed: {e}")))??;
-    }
+        true
+    } else {
+        false
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let committed_by_owned_stage = false;
+
     let dir_finish = dir.to_path_buf();
-    let removed = tokio::task::spawn_blocking(move || -> usize {
+    let files_finish = files.clone();
+    let progress_finish = progress.clone();
+    let removed = tokio::task::spawn_blocking(move || -> Result<usize> {
         let _pin = writer;
         let dir = dir_finish.as_path();
+        if !committed_by_owned_stage {
+            // Barrier pass 1: verify & sync EVERY staged `.sirpart` BEFORE the first rename
+            // so a corrupt/tampered stage or cancellation never leaves a torn update on disk.
+            for (path, rel, entry) in files_finish.iter() {
+                wait_if_paused_sync(&progress_finish)?;
+                resolve_inside(dir, rel)?;
+                verify_and_sync_part(path, entry, &progress_finish)?;
+            }
+            if progress_finish.cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            // Commit pass 2: promote every verified `.sirpart` into its final destination.
+            for (path, rel, _) in files_finish.iter() {
+                resolve_inside(dir, rel)?;
+                finish_file(path)?;
+            }
+            // Post-commit cleanup: remove any stale `.sirpart` left beside verified skipped files.
+            for rel in &skipped_rels {
+                if let Ok(path) = resolve_inside(dir, rel) {
+                    let stale_part = part_path(&path);
+                    if let Ok(meta) = fs::symlink_metadata(&stale_part) {
+                        if !is_symlink_or_reparse(&meta) && meta.is_file() {
+                            let _ = fs::remove_file(&stale_part);
+                        }
+                    }
+                }
+            }
+        }
         let mut removed = 0usize;
         for f in obsolete_files(&jobs) {
             if let Ok(path) = resolve_inside(dir, &f.name)
@@ -886,10 +914,10 @@ async fn install_inner(
                 }
             }
         }
-        removed
+        Ok(removed)
     })
     .await
-    .map_err(|e| Error::Format(format!("install finishing task failed: {e}")))?;
+    .map_err(|e| Error::Format(format!("install finishing task failed: {e}")))??;
     report.removed = removed;
     report.reused_bytes = reused.load(Ordering::Relaxed);
     report.downloaded_bytes = progress.downloaded.load(Ordering::Relaxed);
@@ -916,6 +944,7 @@ async fn download(cdn: &Cdn, w: &Work, progress: &Progress, clock: &Mutex<RateCl
     }
     let mut last = None;
     let mut bad_origins = Vec::with_capacity(2);
+    let mut all_close_delimited_trunc = true;
     for attempt in 0..3 {
         // Transport has its own bounded retries. Only back off here when the
         // previous HTTP payload failed decode/length/digest verification.
@@ -930,8 +959,12 @@ async fn download(cdn: &Cdn, w: &Work, progress: &Progress, clock: &Mutex<RateCl
         }
         wait_if_paused_async(progress).await?;
         let requested = Instant::now();
-        let (raw, origin) = cdn.chunk_from(w.depot, &w.chunk.sha, &bad_origins).await?;
+        let (raw, meta) = cdn.chunk_from_meta(w.depot, &w.chunk.sha, &bad_origins).await?;
         let len = raw.len() as u64;
+        let looks_truncated_wire = !meta.had_content_length
+            && (raw.len() < 32
+                || raw.len() % 16 != 0
+                || (w.chunk.compressed > 0 && raw.len() < w.chunk.compressed as usize));
         let key = w.key.clone();
         let sha = w.chunk.sha.clone();
         let expected_size = w.chunk.size;
@@ -945,10 +978,24 @@ async fn download(cdn: &Cdn, w: &Work, progress: &Progress, clock: &Mutex<RateCl
         match decoded.map_err(|e| Error::Format(format!("chunk decode task failed: {e}")))? {
             Ok(data) => return Ok(data),
             Err(e) => {
-                if !bad_origins.contains(&origin) { bad_origins.push(origin); }
+                if !looks_truncated_wire {
+                    all_close_delimited_trunc = false;
+                }
+                // Demote the bad origin globally and reset pooled proxy sockets on
+                // truncated/proxied responses so parallel workers do not keep hitting it.
+                cdn.report_corrupt_origin(&meta.origin, looks_truncated_wire || cdn.uses_proxy());
+                if !bad_origins.contains(&meta.origin) {
+                    bad_origins.push(meta.origin);
+                }
                 last = Some(e);
             }
         }
+    }
+    if all_close_delimited_trunc && last.is_some() {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "truncated close-delimited CDN chunk response",
+        )));
     }
     Err(last.unwrap_or(Error::NoServers))
 }
@@ -1176,9 +1223,8 @@ impl Read for CancellableRead<'_> {
 }
 
 /// Verify the staged `.sirpart` file on disk (layout, exact size, every chunk
-/// SHA-1, and whole-file SHA-1) and flush it to disk before atomically
-/// promoting it to `path`.
-fn verify_and_finish_part(path: &Path, entry: &FileEntry, progress: &Progress) -> Result<()> {
+/// SHA-1, and whole-file SHA-1) and flush it to disk before commit.
+fn verify_and_sync_part(path: &Path, entry: &FileEntry, progress: &Progress) -> Result<()> {
     if progress.cancel.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
@@ -1195,8 +1241,7 @@ fn verify_and_finish_part(path: &Path, entry: &FileEntry, progress: &Progress) -
     }
     verified?;
     file.sync_all()?;
-    drop(file);
-    finish_file(path)
+    Ok(())
 }
 
 /// Atomically promote `path.sirpart` to `path` within the same parent directory.
@@ -2030,6 +2075,410 @@ mod security_tests {
         assert_eq!(p.download_total.load(Ordering::Relaxed), 0);
         p.credit_response(1, 50, true);
         assert_eq!(p.download_total.load(Ordering::Relaxed), 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn s4_3_workshop_multi_file_interrupted_update_never_publishes_half_updated_state_and_resumes_via_proxy() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("sir-s43-ws-update-{}-{nonce}", std::process::id()));
+        let dir = root.join("workshop/content/4200/9001");
+        fs::create_dir_all(&dir).unwrap();
+
+        let key = [0x41u8; 32];
+        // Live V1 Workshop item on disk + unchanged file with a stale leftover `.sirpart`.
+        let v1_desc = b"version=1;manifest=old";
+        let v1_assets = b"V1_ASSETS_CONTENT_OLD_PAYLOAD_00";
+        let unchanged = b"SHARED_UNMODIFIED_MOD_DATA_V1_V2";
+        fs::write(dir.join("descriptor.mod"), v1_desc).unwrap();
+        fs::write(dir.join("assets.pak"), v1_assets).unwrap();
+        fs::write(dir.join("unchanged.dat"), unchanged).unwrap();
+        fs::write(dir.join("unchanged.dat.sirpart"), b"stale-leftover").unwrap();
+
+        // V2 updates descriptor.mod (1 chunk) and assets.pak (2 chunks); unchanged.dat stays identical.
+        let v2_desc = b"version=2;manifest=new";
+        let v2_a0 = b"V2_ASSETS_CHUNK_0_VERIFIED_DATA!";
+        let v2_a1 = b"V2_ASSETS_CHUNK_1_RESUMED_DATA!!";
+        let mut v2_assets = Vec::new();
+        v2_assets.extend_from_slice(v2_a0);
+        v2_assets.extend_from_slice(v2_a1);
+
+        let sha_desc = Sha1::digest(v2_desc).to_vec();
+        let sha_a0 = Sha1::digest(v2_a0).to_vec();
+        let sha_a1 = Sha1::digest(v2_a1).to_vec();
+        let sha_unch = Sha1::digest(unchanged).to_vec();
+
+        let hex_desc = chunk::hex(&sha_desc);
+        let hex_a0 = chunk::hex(&sha_a0);
+        let hex_a1 = chunk::hex(&sha_a1);
+
+        let enc_desc = encrypt_vzstd_chunk(v2_desc, &key, [10u8; 16]);
+        let enc_a0 = encrypt_vzstd_chunk(v2_a0, &key, [11u8; 16]);
+        let enc_a1 = encrypt_vzstd_chunk(v2_a1, &key, [12u8; 16]);
+
+        let make_v2_job = || DepotJob {
+            depot: 4200,
+            key: key.to_vec(),
+            old: None,
+            manifest: Manifest {
+                depot: 4200,
+                gid: 2002,
+                files: vec![
+                    FileEntry {
+                        name: "descriptor.mod".into(),
+                        size: v2_desc.len() as u64,
+                        sha: sha_desc.clone(),
+                        chunks: vec![Chunk {
+                            sha: sha_desc.clone(),
+                            offset: 0,
+                            size: v2_desc.len() as u32,
+                            compressed: enc_desc.len() as u32,
+                        }],
+                        directory: false,
+                        executable: false,
+                        link: None,
+                    },
+                    FileEntry {
+                        name: "assets.pak".into(),
+                        size: v2_assets.len() as u64,
+                        sha: Sha1::digest(&v2_assets).to_vec(),
+                        chunks: vec![
+                            Chunk {
+                                sha: sha_a0.clone(),
+                                offset: 0,
+                                size: v2_a0.len() as u32,
+                                compressed: enc_a0.len() as u32,
+                            },
+                            Chunk {
+                                sha: sha_a1.clone(),
+                                offset: v2_a0.len() as u64,
+                                size: v2_a1.len() as u32,
+                                compressed: enc_a1.len() as u32,
+                            },
+                        ],
+                        directory: false,
+                        executable: false,
+                        link: None,
+                    },
+                    FileEntry {
+                        name: "unchanged.dat".into(),
+                        size: unchanged.len() as u64,
+                        sha: sha_unch.clone(),
+                        chunks: vec![Chunk {
+                            sha: sha_unch.clone(),
+                            offset: 0,
+                            size: unchanged.len() as u32,
+                            compressed: unchanged.len() as u32,
+                        }],
+                        directory: false,
+                        executable: false,
+                        link: None,
+                    },
+                ],
+                ..Default::default()
+            },
+        };
+
+        // Pass 1 via mock STEAMINRUST_PROXY: descriptor.mod and assets.pak chunk 0 succeed,
+        // while assets.pak chunk 1 fails with HTTP 502 Bad Gateway.
+        let (hd1, ha01, ha11) = (hex_desc.clone(), hex_a0.clone(), hex_a1.clone());
+        let (ed1, ea01) = (enc_desc.clone(), enc_a0.clone());
+        let proxy_flaky = spawn_chunk_server(move |target| {
+            if target.ends_with(&hd1) {
+                http_200(&ed1)
+            } else if target.ends_with(&ha01) {
+                http_200(&ea01)
+            } else if target.ends_with(&ha11) {
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            } else {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            }
+        })
+        .await;
+
+        let p1 = Arc::new(Progress::default());
+        p1.concurrency.store(1, Ordering::Relaxed);
+        let cdn1 = Arc::new(
+            Cdn::new_http_for_test(vec![crate::cdn::Server::simple("ws-edge.invalid", true, 0.0)])
+                .with_proxy(crate::ProxyConfig::Url(format!("http://{proxy_flaky}"))),
+        );
+        let err1 = install(cdn1, &dir, vec![make_v2_job()], p1).await.unwrap_err();
+        assert_eq!(err1.classify(), crate::ErrorClass::ProxyOrGateway);
+        assert!(err1.is_retryable());
+        assert_eq!(err1.http_status(), Some(502));
+
+        // CRITICAL: Neither live V1 file may be overwritten until ALL V2 files commit!
+        assert_eq!(
+            fs::read(dir.join("descriptor.mod")).unwrap(),
+            v1_desc,
+            "completed file 0 must stay staged in .sirpart until whole Workshop update commits"
+        );
+        assert_eq!(fs::read(dir.join("assets.pak")).unwrap(), v1_assets);
+        assert!(dir.join("descriptor.mod.sirpart").is_file());
+        assert!(dir.join("assets.pak.sirpart").is_file());
+        assert!(dir.join("unchanged.dat.sirpart").is_file());
+
+        // Pass 2 (resume after proxy recovers): ONLY assets.pak chunk 1 may be fetched.
+        let desc_hits = Arc::new(AtomicUsize::new(0));
+        let a0_hits = Arc::new(AtomicUsize::new(0));
+        let a1_hits = Arc::new(AtomicUsize::new(0));
+        let (dh, a0h, a1h) = (desc_hits.clone(), a0_hits.clone(), a1_hits.clone());
+        let (hd2, ha02, ha12) = (hex_desc.clone(), hex_a0.clone(), hex_a1.clone());
+        let ea12 = enc_a1.clone();
+        let proxy_healthy = spawn_chunk_server(move |target| {
+            if target.ends_with(&hd2) {
+                dh.fetch_add(1, Ordering::SeqCst);
+                b"HTTP/1.1 500 Unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            } else if target.ends_with(&ha02) {
+                a0h.fetch_add(1, Ordering::SeqCst);
+                b"HTTP/1.1 500 Unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            } else if target.ends_with(&ha12) {
+                a1h.fetch_add(1, Ordering::SeqCst);
+                http_200(&ea12)
+            } else {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            }
+        })
+        .await;
+
+        let p2 = Arc::new(Progress::default());
+        p2.concurrency.store(1, Ordering::Relaxed);
+        let cdn2 = Arc::new(
+            Cdn::new_http_for_test(vec![crate::cdn::Server::simple("ws-edge.invalid", true, 0.0)])
+                .with_proxy(crate::ProxyConfig::Url(format!("http://{proxy_healthy}"))),
+        );
+        let report = install(cdn2, &dir, vec![make_v2_job()], p2).await.unwrap();
+        assert_eq!(desc_hits.load(Ordering::SeqCst), 0, "verified descriptor.mod.sirpart must not re-download");
+        assert_eq!(a0_hits.load(Ordering::SeqCst), 0, "verified chunk 0 must not re-download");
+        assert_eq!(a1_hits.load(Ordering::SeqCst), 1, "only missing chunk 1 must be downloaded");
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.reused_bytes, (v2_desc.len() + v2_a0.len()) as u64);
+        assert_eq!(report.downloaded_bytes, enc_a1.len() as u64);
+
+        // Post-commit state: all files at V2 and zero `.sirpart` files remaining.
+        assert_eq!(fs::read(dir.join("descriptor.mod")).unwrap(), v2_desc);
+        assert_eq!(fs::read(dir.join("assets.pak")).unwrap(), v2_assets);
+        assert_eq!(fs::read(dir.join("unchanged.dat")).unwrap(), unchanged);
+        assert!(!dir.join("descriptor.mod.sirpart").exists());
+        assert!(!dir.join("assets.pak.sirpart").exists());
+        assert!(!dir.join("unchanged.dat.sirpart").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn s4_3_close_delimited_half_packet_chunk_recovers_on_retry_and_classifies_as_transport_drop_on_exhaustion() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("sir-s43-halfpkt-{}-{nonce}", std::process::id()));
+        let dir = root.join("game");
+        fs::create_dir_all(&dir).unwrap();
+
+        let key = [0x63u8; 32];
+        let payload = b"full-aes-vzstd-verified-chunk-payload!";
+        let sha = Sha1::digest(payload).to_vec();
+        let enc = encrypt_vzstd_chunk(payload, &key, [7u8; 16]);
+        // Close-delimited HTTP/1.1 200 OK (no Content-Length) truncated to a non-16-byte half-packet!
+        let mut half_resp = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        half_resp.extend_from_slice(&enc[..23]);
+
+        let make_job = || DepotJob {
+            depot: 77,
+            key: key.to_vec(),
+            old: None,
+            manifest: Manifest {
+                depot: 77,
+                gid: 7701,
+                files: vec![FileEntry {
+                    name: "chunked.bin".into(),
+                    size: payload.len() as u64,
+                    sha: sha.clone(),
+                    chunks: vec![Chunk {
+                        sha: sha.clone(),
+                        offset: 0,
+                        size: payload.len() as u32,
+                        compressed: enc.len() as u32,
+                    }],
+                    directory: false,
+                    executable: false,
+                    link: None,
+                }],
+                ..Default::default()
+            },
+        };
+
+        // 1) Exhausting retries on close-delimited half-packets must classify as retryable TransportDrop.
+        let half_only = half_resp.clone();
+        let half_srv = spawn_chunk_server(move |_| half_only.clone()).await;
+        let cdn_fail = Arc::new(Cdn::new_http_for_test(vec![crate::cdn::Server::simple(
+            half_srv.clone(),
+            true,
+            0.0,
+        )]));
+        let err = install(cdn_fail, &dir, vec![make_job()], Arc::new(Progress::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.classify(), crate::ErrorClass::TransportDrop);
+        assert!(err.is_retryable());
+        assert!(err.is_transport_drop());
+        assert!(!dir.join("chunked.bin").exists());
+
+        // 2) With a healthy fallback edge, the half-packet origin is demoted and install succeeds.
+        let good_enc = enc.clone();
+        let good_srv = spawn_chunk_server(move |_| http_200(&good_enc)).await;
+        let cdn_recover = Arc::new(Cdn::new_http_for_test(vec![
+            crate::cdn::Server::simple(half_srv, true, 0.0),
+            crate::cdn::Server::simple(good_srv, true, 10.0),
+        ]));
+        let report = install(cdn_recover, &dir, vec![make_job()], Arc::new(Progress::default()))
+            .await
+            .unwrap();
+        assert_eq!(report.files, 1);
+        assert_eq!(fs::read(dir.join("chunked.bin")).unwrap(), payload);
+        assert!(!dir.join("chunked.bin.sirpart").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn s4_3_workshop_superseded_update_and_finishing_barrier_never_leave_corrupted_live_files() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("sir-s43-barrier-{}-{nonce}", std::process::id()));
+        let dir = root.join("workshop/content/4200/9002");
+        fs::create_dir_all(&dir).unwrap();
+
+        // Part A: Multi-file Finishing barrier rejects corrupt whole-file SHA-1 on file 1
+        // BEFORE promoting valid file 0, leaving both live V1 files untouched.
+        fs::write(dir.join("descriptor.mod"), b"V1_DESC").unwrap();
+        fs::write(dir.join("broken.pak"), b"V1_PAK!").unwrap();
+        fs::write(dir.join("descriptor.mod.sirpart"), b"V2_DESC").unwrap();
+        fs::write(dir.join("broken.pak.sirpart"), b"AAAABBBB").unwrap();
+
+        let mut wrong_whole = Sha1::digest(b"AAAABBBB").to_vec();
+        wrong_whole[0] ^= 0xff;
+        let bad_barrier_job = DepotJob {
+            depot: 4200,
+            key: vec![0u8; 32],
+            old: None,
+            manifest: Manifest {
+                depot: 4200,
+                gid: 3001,
+                files: vec![
+                    FileEntry {
+                        name: "descriptor.mod".into(),
+                        size: 7,
+                        sha: Sha1::digest(b"V2_DESC").to_vec(),
+                        chunks: vec![Chunk {
+                            sha: Sha1::digest(b"V2_DESC").to_vec(),
+                            offset: 0,
+                            size: 7,
+                            compressed: 7,
+                        }],
+                        directory: false,
+                        executable: false,
+                        link: None,
+                    },
+                    FileEntry {
+                        name: "broken.pak".into(),
+                        size: 8,
+                        sha: wrong_whole,
+                        chunks: [b"AAAA", b"BBBB"]
+                            .iter()
+                            .enumerate()
+                            .map(|(i, b)| Chunk {
+                                sha: Sha1::digest(&b[..]).to_vec(),
+                                offset: (i * 4) as u64,
+                                size: 4,
+                                compressed: 4,
+                            })
+                            .collect(),
+                        directory: false,
+                        executable: false,
+                        link: None,
+                    },
+                ],
+                ..Default::default()
+            },
+        };
+        let err = install(Arc::new(Cdn::new(vec![])), &dir, vec![bad_barrier_job], Arc::new(Progress::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.classify(), crate::ErrorClass::Integrity);
+        assert_eq!(fs::read(dir.join("descriptor.mod")).unwrap(), b"V1_DESC", "file 0 must not publish if file 1 fails barrier");
+        assert_eq!(fs::read(dir.join("broken.pak")).unwrap(), b"V1_PAK!");
+
+        // Part B: Superseded Workshop update V3 (smaller payload) replaces oversized stale V2 `.sirpart`
+        // cleanly and commits atomically without leaving leftover staging artifacts.
+        let key = [0x88u8; 32];
+        let v3_desc = b"V3!";
+        let v3_pak = b"V3_SMALL";
+        fs::write(dir.join("descriptor.mod.sirpart"), b"OVERSIZED_STALE_V2_DESCRIPTOR_STAGE").unwrap();
+        fs::write(dir.join("broken.pak.sirpart"), b"OVERSIZED_STALE_V2_PAK_STAGE_EXTRA_BYTES").unwrap();
+
+        let sha_d3 = Sha1::digest(v3_desc).to_vec();
+        let sha_p3 = Sha1::digest(v3_pak).to_vec();
+        let enc_d3 = encrypt_vzstd_chunk(v3_desc, &key, [1u8; 16]);
+        let enc_p3 = encrypt_vzstd_chunk(v3_pak, &key, [2u8; 16]);
+        let hex_d3 = chunk::hex(&sha_d3);
+        let hex_p3 = chunk::hex(&sha_p3);
+        let (hd3, hp3, ed3, ep3) = (hex_d3.clone(), hex_p3.clone(), enc_d3.clone(), enc_p3.clone());
+        let srv_v3 = spawn_chunk_server(move |target| {
+            if target.ends_with(&hd3) {
+                http_200(&ed3)
+            } else if target.ends_with(&hp3) {
+                http_200(&ep3)
+            } else {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            }
+        })
+        .await;
+
+        let v3_job = DepotJob {
+            depot: 4200,
+            key: key.to_vec(),
+            old: None,
+            manifest: Manifest {
+                depot: 4200,
+                gid: 3003,
+                files: vec![
+                    FileEntry {
+                        name: "descriptor.mod".into(),
+                        size: v3_desc.len() as u64,
+                        sha: sha_d3.clone(),
+                        chunks: vec![Chunk {
+                            sha: sha_d3,
+                            offset: 0,
+                            size: v3_desc.len() as u32,
+                            compressed: enc_d3.len() as u32,
+                        }],
+                        directory: false,
+                        executable: false,
+                        link: None,
+                    },
+                    FileEntry {
+                        name: "broken.pak".into(),
+                        size: v3_pak.len() as u64,
+                        sha: sha_p3.clone(),
+                        chunks: vec![Chunk {
+                            sha: sha_p3,
+                            offset: 0,
+                            size: v3_pak.len() as u32,
+                            compressed: enc_p3.len() as u32,
+                        }],
+                        directory: false,
+                        executable: false,
+                        link: None,
+                    },
+                ],
+                ..Default::default()
+            },
+        };
+        let cdn_v3 = Arc::new(Cdn::new_http_for_test(vec![crate::cdn::Server::simple(srv_v3, true, 0.0)]));
+        install(cdn_v3, &dir, vec![v3_job], Arc::new(Progress::default())).await.unwrap();
+        assert_eq!(fs::read(dir.join("descriptor.mod")).unwrap(), v3_desc);
+        assert_eq!(fs::read(dir.join("broken.pak")).unwrap(), v3_pak);
+        assert!(!dir.join("descriptor.mod.sirpart").exists());
+        assert!(!dir.join("broken.pak.sirpart").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

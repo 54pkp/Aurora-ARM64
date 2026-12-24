@@ -204,8 +204,17 @@ impl TokenLifetime {
 
 enum TokenState { Fresh(String, u64), Expired(u64), Missing }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ResponseMeta {
+    pub origin: String,
+    pub had_content_length: bool,
+}
+
 pub struct Cdn {
-    http: reqwest::Client,
+    proxy: ProxyConfig,
+    /// Generation-tracked pooled HTTP client so proxy disconnects / HTTP 502
+    /// gateway errors can evict stale keep-alive proxy sockets cleanly.
+    http: Mutex<(u64, reqwest::Client)>,
     /// Servers best-first, with their average download speed in bytes/s
     /// (0 until measured); reordered as we learn which are fast.
     servers: Mutex<Vec<(Server, f64)>>,
@@ -379,13 +388,21 @@ fn build_http_client(proxy: &ProxyConfig) -> reqwest::Client {
     builder = match proxy {
         ProxyConfig::System => builder,
         ProxyConfig::Direct => builder.no_proxy(),
-        ProxyConfig::Url(raw) => match reqwest::Proxy::all(raw) {
-            Ok(p) => builder.no_proxy().proxy(p),
-            Err(_) => {
-                tracing::warn!("invalid CDN proxy URL configured; falling back to direct");
-                builder.no_proxy()
+        ProxyConfig::Url(raw) => {
+            let trimmed = raw.trim();
+            let normalized = if trimmed.contains("://") {
+                trimmed.to_string()
+            } else {
+                format!("http://{trimmed}")
+            };
+            match reqwest::Proxy::all(&normalized) {
+                Ok(p) => builder.no_proxy().proxy(p),
+                Err(_) => {
+                    tracing::warn!("invalid CDN proxy URL configured; falling back to direct");
+                    builder.no_proxy()
+                }
             }
-        },
+        }
     };
 
     builder.build().expect("http client")
@@ -406,7 +423,8 @@ fn sort_servers(servers: &mut [(Server, f64)]) {
 
 impl Cdn {
     pub fn new(servers: Vec<Server>) -> Self {
-        let http = build_http_client(&ProxyConfig::System);
+        let proxy = ProxyConfig::System;
+        let http = build_http_client(&proxy);
         let mut s: Vec<(Server, f64)> = servers
             .into_iter()
             .filter(|s| {
@@ -418,7 +436,8 @@ impl Cdn {
             .collect();
         sort_servers(&mut s);
         Self {
-            http,
+            proxy,
+            http: Mutex::new((0, http)),
             servers: Mutex::new(s),
             preferred_host: None,
             requests: AtomicUsize::new(0),
@@ -443,8 +462,52 @@ impl Cdn {
     }
 
     pub fn with_proxy(mut self, proxy: ProxyConfig) -> Self {
-        self.http = build_http_client(&proxy);
+        let client = build_http_client(&proxy);
+        self.proxy = proxy;
+        *lock_unpoisoned(&self.http) = (0, client);
         self
+    }
+
+    /// Returns `true` when this CDN client may traverse an explicit or system proxy.
+    pub fn uses_proxy(&self) -> bool {
+        !matches!(self.proxy, ProxyConfig::Direct)
+    }
+
+    fn http_client(&self) -> (u64, reqwest::Client) {
+        let guard = lock_unpoisoned(&self.http);
+        (guard.0, guard.1.clone())
+    }
+
+    #[cfg(test)]
+    fn http_pool_generation(&self) -> u64 {
+        lock_unpoisoned(&self.http).0
+    }
+
+    /// Rebuild the pooled HTTP client, dropping any idle keep-alive sockets
+    /// (for example after a `STEAMINRUST_PROXY` restart or link disconnect).
+    pub fn reset_http_pool(&self) {
+        let mut guard = lock_unpoisoned(&self.http);
+        guard.0 = guard.0.saturating_add(1);
+        guard.1 = build_http_client(&self.proxy);
+    }
+
+    fn reset_http_pool_if_gen(&self, seen_gen: u64) -> bool {
+        let mut guard = lock_unpoisoned(&self.http);
+        if guard.0 != seen_gen {
+            return false;
+        }
+        guard.0 = guard.0.saturating_add(1);
+        guard.1 = build_http_client(&self.proxy);
+        true
+    }
+
+    /// Demote a content server that returned corrupt or truncated payload bytes
+    /// and optionally evict pooled proxy/keep-alive sockets before retrying.
+    pub(crate) fn report_corrupt_origin(&self, host: &str, reset_pool: bool) {
+        self.demote(host);
+        if reset_pool {
+            self.reset_http_pool();
+        }
     }
 
     pub fn with_preferred_host(mut self, host: impl Into<String>) -> Self {
@@ -509,7 +572,8 @@ impl Cdn {
 
     #[cfg(test)]
     pub(crate) fn new_http_for_test(servers: Vec<Server>) -> Self {
-        let http = build_http_client(&ProxyConfig::Direct);
+        let proxy = ProxyConfig::Direct;
+        let http = build_http_client(&proxy);
         let mut s: Vec<(Server, f64)> = servers
             .into_iter()
             .filter(|s| {
@@ -521,7 +585,8 @@ impl Cdn {
             .collect();
         sort_servers(&mut s);
         Self {
-            http,
+            proxy,
+            http: Mutex::new((0, http)),
             servers: Mutex::new(s),
             preferred_host: None,
             requests: AtomicUsize::new(0),
@@ -667,6 +732,7 @@ impl Cdn {
 
     fn build_request(
         &self,
+        client: &reqwest::Client,
         method: reqwest::Method,
         server: &Server,
         path: &str,
@@ -682,7 +748,7 @@ impl Cdn {
             Some(query) => format!("{scheme}://{url_host}{path}{query}"),
             None => format!("{scheme}://{url_host}{path}"),
         };
-        let req = self.http.request(method, &url);
+        let req = client.request(method, &url);
         if scheme == "http" && !server.vhost.is_empty() && server.vhost != server.host {
             req.header(reqwest::header::HOST, &server.vhost)
         } else {
@@ -849,8 +915,9 @@ impl Cdn {
             .take(8)
             .map(|s| s.0.clone())
             .collect();
+        let (_, probe_client) = self.http_client();
         let probe_fut = futures_util::future::join_all(list.into_iter().map(|s| {
-            let req = self.build_request(reqwest::Method::HEAD, &s, "/", None);
+            let req = self.build_request(&probe_client, reqwest::Method::HEAD, &s, "/", None);
             async move {
                 let start = Instant::now();
                 let ms = match tokio::time::timeout(Duration::from_secs(3), req.send()).await {
@@ -998,7 +1065,13 @@ impl Cdn {
     const MAX_CHUNK_BYTES: usize = 32 * 1024 * 1024;
     const MAX_RESPONSE_PREALLOC: usize = 1024 * 1024;
 
-    async fn get_from(&self, depot: u32, path: &str, max_bytes: usize, avoid: &[String]) -> Result<(Vec<u8>, String)> {
+    async fn get_from_meta(
+        &self,
+        depot: u32,
+        path: &str,
+        max_bytes: usize,
+        avoid: &[String],
+    ) -> Result<(Vec<u8>, ResponseMeta)> {
         let mut last = None;
         // A previously corrupt payload is not a transport outage: avoid its
         // origin for this chunk if another healthy content server exists.
@@ -1042,9 +1115,10 @@ impl Cdn {
                     fresh.map(|(q, new_gen)| (Some(q), new_gen)).unwrap_or((None, g))
                 }
             };
-            let (server_err, immediate_failover, retry_after) = loop {
+            let (server_err, immediate_failover, retry_after, seen_client_gen) = loop {
                 self.wait_while_paused().await?;
-                let req = self.build_request(reqwest::Method::GET, &s, path, auth_query.as_deref());
+                let (client_gen, client) = self.http_client();
+                let req = self.build_request(&client, reqwest::Method::GET, &s, path, auth_query.as_deref());
                 let start = Instant::now();
                 let send_result = match self.run_controlled(req.send()).await {
                     Ok(res) => res,
@@ -1059,7 +1133,10 @@ impl Cdn {
                         let status = resp.status();
                         let ra = if matches!(
                             status,
-                            reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                            reqwest::StatusCode::TOO_MANY_REQUESTS
+                                | reqwest::StatusCode::BAD_GATEWAY
+                                | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                                | reqwest::StatusCode::GATEWAY_TIMEOUT
                         ) {
                             parse_retry_after(resp.headers())
                         } else {
@@ -1077,6 +1154,7 @@ impl Cdn {
                                 Error::Format(format!("CDN response exceeds {} byte limit", max_bytes)),
                                 false,
                                 None,
+                                client_gen,
                             );
                         }
                         let cap = expected_len
@@ -1114,7 +1192,7 @@ impl Cdn {
                             continue;
                         }
                         if let Some(e) = stream_err {
-                            break (e, false, None);
+                            break (e, false, None, client_gen);
                         } else if expected_len.is_some_and(|n| buf.len() as u64 != n) {
                             break (
                                 Error::Io(std::io::Error::new(
@@ -1123,6 +1201,7 @@ impl Cdn {
                                 )),
                                 false,
                                 None,
+                                client_gen,
                             );
                         } else if buf.is_empty() {
                             break (
@@ -1132,14 +1211,34 @@ impl Cdn {
                                 )),
                                 false,
                                 None,
+                                client_gen,
                             );
                         } else {
                             self.clear_auth_cooldown(depot, auth_host);
                             self.record(&s.host, buf.len(), start.elapsed());
-                            return Ok((buf, s.host.clone()));
+                            return Ok((
+                                buf,
+                                ResponseMeta {
+                                    origin: s.host.clone(),
+                                    had_content_length: expected_len.is_some(),
+                                },
+                            ));
                         }
                     }
                     Err(e) => {
+                        // HTTP 407 Proxy Authentication Required is a deterministic local
+                        // proxy configuration error; fail fast without demoting healthy edges.
+                        if e.status() == Some(reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED) {
+                            let err = http_error(e);
+                            let diag = err.diagnostic();
+                            tracing::warn!(
+                                depot,
+                                error_class = diag.class.code(),
+                                http_status = diag.http_status,
+                                "CDN proxy authentication required; aborting retries"
+                            );
+                            return Err(err);
+                        }
                         if access_denied(e.status()) {
                             if !refreshed_token {
                                 refreshed_token = true;
@@ -1177,12 +1276,25 @@ impl Cdn {
                                 has_token = auth_query.is_some(),
                                 "{CDN_AUTH_EXPIRED_NOTICE}"
                             );
-                            break (http_error(e), true, None);
+                            break (http_error(e), true, None, client_gen);
                         }
-                        break (http_error(e), false, retry_after);
+                        break (http_error(e), false, retry_after, client_gen);
                     }
                 }
             };
+            let diag = server_err.diagnostic();
+            if diag.class.should_reset_pool() {
+                let pool_reset = self.reset_http_pool_if_gen(seen_client_gen);
+                tracing::debug!(
+                    depot,
+                    attempt = attempt + 1,
+                    max_attempts,
+                    error_class = diag.class.code(),
+                    http_status = diag.http_status,
+                    pool_reset,
+                    "CDN transient proxy/transport fault; failing over"
+                );
+            }
             last = Some(server_err);
             self.demote(&s.host);
             attempt += 1;
@@ -1217,15 +1329,99 @@ impl Cdn {
             return Err(Error::ManifestRequestCodeDenied { depot, gid, eresult: 0 });
         }
         let path = format!("/depot/{depot}/manifest/{gid}/5/{request_code}");
-        self.get_from(depot, &path, Self::MAX_MANIFEST_BYTES, &[]).await.map(|(data, _)| data)
+        self.get_from_meta(depot, &path, Self::MAX_MANIFEST_BYTES, &[])
+            .await
+            .map(|(data, _)| data)
+    }
+
+    /// Fetch, unzip, parse, and identity-verify a depot or Workshop manifest,
+    /// retrying on another CDN server if a proxy or edge returns a truncated
+    /// or corrupted ZIP payload.
+    pub async fn manifest_verified(&self, depot: u32, gid: u64, request_code: u64) -> Result<crate::Manifest> {
+        if request_code == 0 {
+            return Err(Error::ManifestRequestCodeDenied { depot, gid, eresult: 0 });
+        }
+        let path = format!("/depot/{depot}/manifest/{gid}/5/{request_code}");
+        let mut bad_origins = Vec::with_capacity(2);
+        let mut last_err = None;
+        let mut all_close_delimited_trunc = true;
+        for attempt in 0..3 {
+            self.wait_while_paused().await?;
+            let (raw, meta) = self
+                .get_from_meta(depot, &path, Self::MAX_MANIFEST_BYTES, &bad_origins)
+                .await?;
+            match crate::Manifest::from_cdn(&raw) {
+                Ok(m) if m.depot == depot && m.gid == gid => return Ok(m),
+                Ok(m) => {
+                    all_close_delimited_trunc = false;
+                    self.report_corrupt_origin(&meta.origin, false);
+                    if !bad_origins.contains(&meta.origin) {
+                        bad_origins.push(meta.origin);
+                    }
+                    last_err = Some(Error::Format(format!(
+                        "manifest identity mismatch: expected depot {depot} gid {gid}, got depot {} gid {}",
+                        m.depot, m.gid
+                    )));
+                }
+                Err(err) => {
+                    let close_delimited = !meta.had_content_length;
+                    if !close_delimited {
+                        all_close_delimited_trunc = false;
+                    }
+                    self.report_corrupt_origin(&meta.origin, close_delimited || self.uses_proxy());
+                    if !bad_origins.contains(&meta.origin) {
+                        bad_origins.push(meta.origin);
+                    }
+                    tracing::warn!(
+                        depot,
+                        gid,
+                        attempt = attempt + 1,
+                        close_delimited,
+                        error_class = err.classify().code(),
+                        "CDN manifest decode failed; retrying on another origin"
+                    );
+                    last_err = Some(err);
+                }
+            }
+            if attempt < 2 {
+                let delay = self.retry_delay_for(attempt, None);
+                if !delay.is_zero() {
+                    match self.run_controlled(tokio::time::sleep(delay)).await {
+                        Ok(()) => {}
+                        Err(ControlSignal::Cancelled) => return Err(Error::Cancelled),
+                        Err(ControlSignal::Paused) => {
+                            self.wait_while_paused().await?;
+                        }
+                    }
+                }
+            }
+        }
+        if all_close_delimited_trunc && last_err.is_some() {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "truncated CDN manifest response",
+            )));
+        }
+        Err(last_err.unwrap_or(Error::NoServers))
     }
 
     pub async fn chunk(&self, depot: u32, sha: &[u8]) -> Result<Vec<u8>> {
-        self.chunk_from(depot, sha, &[]).await.map(|(data, _)| data)
+        self.chunk_from_meta(depot, sha, &[]).await.map(|(data, _)| data)
     }
 
-    pub(crate) async fn chunk_from(&self, depot: u32, sha: &[u8], avoid: &[String]) -> Result<(Vec<u8>, String)> {
-        self.get_from(depot, &format!("/depot/{depot}/chunk/{}", crate::chunk::hex(sha)), Self::MAX_CHUNK_BYTES, avoid).await
+    pub(crate) async fn chunk_from_meta(
+        &self,
+        depot: u32,
+        sha: &[u8],
+        avoid: &[String],
+    ) -> Result<(Vec<u8>, ResponseMeta)> {
+        self.get_from_meta(
+            depot,
+            &format!("/depot/{depot}/chunk/{}", crate::chunk::hex(sha)),
+            Self::MAX_CHUNK_BYTES,
+            avoid,
+        )
+        .await
     }
 }
 
@@ -1901,5 +2097,252 @@ mod tests {
             assert_eq!(data, b"complete-chunk-body");
             assert_eq!(cdn.servers.lock().unwrap().last().unwrap().0.host, bad);
         }
+    }
+
+    async fn spawn_sequenced_proxy<F>(handler: F) -> String
+    where
+        F: Fn(usize, String) -> Vec<u8> + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seq = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let seq = seq.clone();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let attempt = seq.fetch_add(1, Ordering::SeqCst);
+                    let raw = handler(attempt, req);
+                    if !raw.is_empty() {
+                        let _ = sock.write_all(&raw).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        addr.to_string()
+    }
+
+    fn zip_manifest_bytes(manifest: &crate::Manifest) -> Vec<u8> {
+        use std::io::Write;
+        let raw = manifest.to_bytes();
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut cursor);
+            z.start_file(
+                "z",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+            z.write_all(&raw).unwrap();
+            z.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[tokio::test]
+    async fn steaminrust_proxy_stream_drop_and_502_recover_with_pool_reset() {
+        let seen_requests = Arc::new(AtomicUsize::new(0));
+        let seen_srv = seen_requests.clone();
+        // Simulates STEAMINRUST_PROXY dropping TCP on attempt 0, returning HTTP 502 on attempt 1,
+        // and succeeding with 200 OK on attempt 2.
+        let proxy_addr = spawn_sequenced_proxy(move |seq, req| {
+            assert!(
+                req.starts_with("GET http://cdn-proxy-target.invalid/depot/42/chunk/"),
+                "request must route via configured proxy: {req}"
+            );
+            seen_srv.fetch_add(1, Ordering::SeqCst);
+            match seq {
+                0 => Vec::new(), // immediate proxy stream drop before headers
+                1 => b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway".to_vec(),
+                _ => b"HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\nproxy-recovered-ok".to_vec(),
+            }
+        })
+        .await;
+
+        // Pass schemeless host:port to also verify ProxyConfig::Url normalization.
+        let cdn = Cdn::new_http_for_test(vec![Server::simple("cdn-proxy-target.invalid", true, 0.0)])
+            .with_proxy(ProxyConfig::Url(proxy_addr));
+        assert!(cdn.uses_proxy());
+        assert_eq!(cdn.http_pool_generation(), 0);
+
+        let body = cdn.chunk(42, &[0xde, 0xad]).await.unwrap();
+        assert_eq!(body, b"proxy-recovered-ok");
+        assert_eq!(seen_requests.load(Ordering::SeqCst), 3);
+        assert!(
+            cdn.http_pool_generation() >= 2,
+            "stream drop and HTTP 502 must evict stale proxy pool connections"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_502_504_exhaustion_and_407_proxy_auth_are_classified_deterministically() {
+        // 1) Exhausted HTTP 502 Bad Gateway -> retryable ProxyOrGateway with exact status and no URL leak.
+        let proxy_502 = spawn_sequenced_proxy(|_, _| {
+            b"HTTP/1.1 502 Bad Gateway\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        })
+        .await;
+        let cdn_502 = Cdn::new_http_for_test(vec![Server::simple("edge1.invalid", true, 0.0)])
+            .with_proxy(ProxyConfig::Url(format!("http://{proxy_502}")));
+        let err_502 = cdn_502.manifest(7, 8, 999888777).await.unwrap_err();
+        let diag_502 = err_502.diagnostic();
+        assert_eq!(diag_502.class, crate::ErrorClass::ProxyOrGateway);
+        assert!(diag_502.retryable);
+        assert!(err_502.is_gateway_error());
+        assert!(!err_502.is_auth_forbidden());
+        assert!(!err_502.is_proxy_auth_required());
+        assert_eq!(diag_502.http_status, Some(502));
+        assert!(!format!("{err_502} | {err_502:?}").contains("999888777"));
+
+        // 2) Exhausted HTTP 504 Gateway Timeout -> retryable ProxyOrGateway.
+        let proxy_504 = spawn_sequenced_proxy(|_, _| {
+            b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        })
+        .await;
+        let cdn_504 = Cdn::new_http_for_test(vec![Server::simple("edge1.invalid", true, 0.0)])
+            .with_proxy(ProxyConfig::Url(format!("http://{proxy_504}")));
+        let err_504 = cdn_504.chunk(7, &[0x12]).await.unwrap_err();
+        assert_eq!(err_504.classify(), crate::ErrorClass::ProxyOrGateway);
+        assert!(err_504.is_retryable());
+        assert_eq!(err_504.http_status(), Some(504));
+
+        // 3) HTTP 407 Proxy Authentication Required -> fails fast on attempt 1 (0 wasted retries).
+        let hits_407 = Arc::new(AtomicUsize::new(0));
+        let hits_407_srv = hits_407.clone();
+        let proxy_407 = spawn_sequenced_proxy(move |_, _| {
+            hits_407_srv.fetch_add(1, Ordering::SeqCst);
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        })
+        .await;
+        let cdn_407 = Cdn::new_http_for_test(vec![
+            Server::simple("edge1.invalid", true, 0.0),
+            Server::simple("edge2.invalid", true, 5.0),
+            Server::simple("edge3.invalid", true, 10.0),
+        ])
+        .with_proxy(ProxyConfig::Url(format!("http://{proxy_407}")));
+        let err_407 = cdn_407.chunk(7, &[0x34]).await.unwrap_err();
+        assert_eq!(err_407.classify(), crate::ErrorClass::ProxyAuthRequired);
+        assert!(err_407.is_proxy_auth_required());
+        assert!(!err_407.is_auth_forbidden());
+        assert!(!err_407.is_retryable());
+        assert_eq!(err_407.http_status(), Some(407));
+        assert_eq!(hits_407.load(Ordering::SeqCst), 1, "HTTP 407 must fail fast without retrying edges");
+
+        // 4) Permanent HTTP 404 -> non-retryable ClientHttp.
+        let host_404 = spawn_mock_cdn(|_| (404, Vec::new())).await;
+        let cdn_404 = Cdn::new_http_for_test(vec![Server::simple(host_404, true, 0.0)]);
+        let err_404 = cdn_404.chunk(7, &[0x56]).await.unwrap_err();
+        assert_eq!(err_404.classify(), crate::ErrorClass::ClientHttp);
+        assert!(!err_404.is_retryable());
+        assert_eq!(err_404.http_status(), Some(404));
+
+        // 5) Storage vs Integrity vs Cancelled classification checks.
+        assert_eq!(
+            Error::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")).classify(),
+            crate::ErrorClass::Storage
+        );
+        assert!(!Error::Format("corrupt".into()).is_retryable());
+        assert_eq!(Error::Format("corrupt".into()).classify(), crate::ErrorClass::Integrity);
+        assert_eq!(Error::Cancelled.classify(), crate::ErrorClass::Cancelled);
+        assert!(!Error::Cancelled.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn half_packet_chunked_body_truncated_header_and_manifest_verified_recover_cleanly() {
+        // 1) Attempt 0 sends half-packet response headers; attempt 1 sends truncated chunked body;
+        //    attempt 2 succeeds with complete body.
+        let flaky_proxy = spawn_sequenced_proxy(|seq, _| match seq {
+            0 => b"HTTP/1.1 200 OK\r\nCont".to_vec(),
+            1 => b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n20\r\npartial-chunk".to_vec(),
+            _ => b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\nfull-valid-chunk".to_vec(),
+        })
+        .await;
+        let cdn = Cdn::new_http_for_test(vec![Server::simple("chunked.invalid", true, 0.0)])
+            .with_proxy(ProxyConfig::Url(format!("http://{flaky_proxy}")));
+        let data = cdn.chunk(9, &[0xaa, 0xbb]).await.unwrap();
+        assert_eq!(data, b"full-valid-chunk");
+        assert!(cdn.http_pool_generation() >= 2);
+
+        // 2) manifest_verified recovers from close-delimited truncated ZIP half-packet via failover/retry.
+        let valid_manifest = crate::Manifest {
+            depot: 4200,
+            gid: 5555,
+            encrypted_names: false,
+            files: vec![crate::manifest::FileEntry {
+                name: "mod/content.pak".into(),
+                size: 0,
+                sha: vec![0; 20],
+                chunks: vec![],
+                directory: false,
+                executable: false,
+                link: None,
+            }],
+            original_size: 0,
+            compressed_size: 0,
+        };
+        let full_zip = zip_manifest_bytes(&valid_manifest);
+        let half_zip = full_zip[..full_zip.len() / 2].to_vec();
+
+        let half_for_srv = half_zip.clone();
+        let full_for_srv = full_zip.clone();
+        let manifest_proxy = spawn_sequenced_proxy(move |seq, _| {
+            if seq == 0 {
+                // Close-delimited HTTP/1.1 response WITHOUT Content-Length cut mid-ZIP!
+                let mut raw = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+                raw.extend_from_slice(&half_for_srv);
+                raw
+            } else {
+                let mut raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    full_for_srv.len()
+                )
+                .into_bytes();
+                raw.extend_from_slice(&full_for_srv);
+                raw
+            }
+        })
+        .await;
+        let cdn_m = Cdn::new_http_for_test(vec![
+            Server::simple("m1.invalid", true, 0.0),
+            Server::simple("m2.invalid", true, 5.0),
+        ])
+        .with_proxy(ProxyConfig::Url(format!("http://{manifest_proxy}")));
+        let parsed = cdn_m.manifest_verified(4200, 5555, 12345).await.unwrap();
+        assert_eq!((parsed.depot, parsed.gid, parsed.files.len()), (4200, 5555, 1));
+        assert_eq!(cdn_m.servers.lock().unwrap().last().unwrap().0.host, "m1.invalid");
+
+        // 3) Persistent close-delimited truncated manifest ZIP classifies as retryable TransportDrop.
+        let half_only = half_zip.clone();
+        let trunc_only_proxy = spawn_sequenced_proxy(move |_, _| {
+            let mut raw = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+            raw.extend_from_slice(&half_only);
+            raw
+        })
+        .await;
+        let cdn_trunc = Cdn::new_http_for_test(vec![Server::simple("m-trunc.invalid", true, 0.0)])
+            .with_proxy(ProxyConfig::Url(format!("http://{trunc_only_proxy}")));
+        let err = cdn_trunc.manifest_verified(4200, 5555, 12345).await.unwrap_err();
+        assert_eq!(err.classify(), crate::ErrorClass::TransportDrop);
+        assert!(err.is_retryable());
+        assert!(err.is_transport_drop());
+
+        // 4) Wrong manifest identity (depot/gid mismatch) is rejected as Integrity error.
+        let wrong_manifest = crate::Manifest { gid: 9999, ..valid_manifest };
+        let wrong_zip = zip_manifest_bytes(&wrong_manifest);
+        let wrong_host = spawn_mock_cdn(move |_| (200, wrong_zip.clone())).await;
+        let cdn_wrong = Cdn::new_http_for_test(vec![Server::simple(wrong_host, true, 0.0)]);
+        let err_id = cdn_wrong.manifest_verified(4200, 5555, 12345).await.unwrap_err();
+        assert_eq!(err_id.classify(), crate::ErrorClass::Integrity);
+        assert!(!err_id.is_retryable());
     }
 }

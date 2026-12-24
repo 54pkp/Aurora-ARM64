@@ -4,7 +4,11 @@
 
 use crate::{Error, Result, crypto};
 use prost::Message;
-use std::io::Read;
+use std::collections::hash_map::RandomState;
+use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{Read, Write};
+use std::path::Path;
 
 pub mod audit;
 
@@ -244,6 +248,87 @@ impl Manifest {
         self.encrypted_names = false;
         Ok(())
     }
+
+    /// Persist this manifest atomically to `path` via a sibling temp file +
+    /// `sync_all()` + rename so an interrupted update can never leave a
+    /// half-written or corrupted manifest marked as current.
+    pub fn write_atomic(&self, path: &Path) -> Result<()> {
+        if self.encrypted_names {
+            return Err(Error::Format(
+                "refusing to persist manifest with encrypted filenames".into(),
+            ));
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| Error::Format("manifest path missing parent directory".into()))?;
+        crate::install::ensure_real_dir(parent)?;
+        fs::create_dir_all(parent)?;
+        crate::install::ensure_real_dir(parent)?;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(Error::Format(format!(
+                    "refusing non-regular manifest target: {}",
+                    path.display()
+                )));
+            }
+        }
+        let encoded = self.to_bytes();
+        // Self-check encoded payload before exposing it on disk.
+        let parsed = Manifest::parse(&encoded)?;
+        if parsed.depot != self.depot || parsed.gid != self.gid {
+            return Err(Error::Format("encoded manifest identity mismatch".into()));
+        }
+
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| Error::Format("invalid manifest file name".into()))?;
+        let nonce = RandomState::new().build_hasher().finish();
+        let tmp = parent.join(format!(".{name}.tmp.{}.{nonce:016x}", std::process::id()));
+        let write_res = (|| -> Result<()> {
+            let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+            file.write_all(&encoded)?;
+            file.sync_all()?;
+            drop(file);
+            #[cfg(windows)]
+            {
+                if path.exists() {
+                    fs::remove_file(path)?;
+                }
+            }
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        write_res
+    }
+
+    /// Read and parse a persisted manifest from `path`, verifying it is a
+    /// regular non-symlink file within bounds and matches `(expected_depot, expected_gid)`.
+    pub fn read_verified(path: &Path, expected_depot: u32, expected_gid: u64) -> Result<Manifest> {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(Error::Format("refusing non-regular cached manifest".into()));
+        }
+        if meta.len() > MAX_MANIFEST_SIZE as u64 {
+            return Err(Error::Format("manifest exceeds 256 MiB limit".into()));
+        }
+        let mut raw = Vec::with_capacity((meta.len() as usize).min(MAX_MANIFEST_PREALLOC));
+        File::open(path)?
+            .take(MAX_MANIFEST_SIZE as u64 + 1)
+            .read_to_end(&mut raw)?;
+        let manifest = Manifest::parse(&raw)?;
+        if manifest.depot != expected_depot || manifest.gid != expected_gid {
+            return Err(Error::Format(format!(
+                "manifest identity mismatch: expected depot {expected_depot} gid {expected_gid}, got depot {} gid {}",
+                manifest.depot, manifest.gid
+            )));
+        }
+        Ok(manifest)
+    }
 }
 
 #[cfg(test)]
@@ -426,5 +511,61 @@ mod tests {
         assert_eq!(m.files[0].name, "dir/good.bin");
         assert_eq!(m.files[0].link.as_deref(), Some("target.bin"));
         assert_eq!(m.files[1].name, "dir/second.bin");
+    }
+
+    #[test]
+    fn write_atomic_and_read_verified_reject_encrypted_corrupt_and_mismatched_manifests() {
+        let nonce = RandomState::new().build_hasher().finish();
+        let root = std::env::temp_dir().join(format!("sir-manifest-atomic-{}-{nonce:x}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("4200_1001.manifest");
+
+        let v1 = Manifest {
+            depot: 4200,
+            gid: 1001,
+            encrypted_names: false,
+            files: vec![FileEntry {
+                name: "mod/data.bin".into(),
+                size: 8,
+                sha: vec![0x11; 20],
+                chunks: vec![],
+                directory: false,
+                executable: false,
+                link: None,
+            }],
+            original_size: 8,
+            compressed_size: 8,
+        };
+        v1.write_atomic(&path).unwrap();
+        let loaded = Manifest::read_verified(&path, 4200, 1001).unwrap();
+        assert_eq!((loaded.depot, loaded.gid, loaded.files.len()), (4200, 1001, 1));
+
+        // Wrong depot or GID must be rejected cleanly as Format/Integrity error.
+        let mismatch = Manifest::read_verified(&path, 4200, 1002).unwrap_err();
+        assert_eq!(mismatch.classify(), crate::ErrorClass::Integrity);
+
+        // Encrypted-name manifest must be refused before clobbering current manifest.
+        let encrypted = Manifest { encrypted_names: true, ..v1.clone() };
+        assert!(matches!(encrypted.write_atomic(&path), Err(Error::Format(_))));
+        assert_eq!(Manifest::read_verified(&path, 4200, 1001).unwrap().gid, 1001);
+
+        // Atomic replacement with v2 leaves no leftover temp files.
+        let v2 = Manifest { gid: 1002, ..v1.clone() };
+        v2.write_atomic(&path).unwrap();
+        assert_eq!(Manifest::read_verified(&path, 4200, 1002).unwrap().gid, 1002);
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp manifest files may remain");
+
+        // Half-written / truncated manifest on disk must fail read_verified.
+        let truncated = &v2.to_bytes()[..v2.to_bytes().len() / 2];
+        fs::write(&path, truncated).unwrap();
+        let err = Manifest::read_verified(&path, 4200, 1002).unwrap_err();
+        assert_eq!(err.classify(), crate::ErrorClass::Integrity);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

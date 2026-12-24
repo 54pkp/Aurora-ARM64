@@ -1,6 +1,6 @@
 //! A live CM connection. Cheap to clone; all clones share one socket.
 
-use crate::{Error, Packet, Result, emsg};
+use crate::{Error, ErrorClass, Packet, Result, emsg};
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
 use proto::{CMsgProtoBufHeader, NO_JOB};
@@ -12,6 +12,95 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage, client::IntoClientRequest};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const PROXY_TUNNEL_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PROXY_HEADER_BYTES: usize = 8192;
+
+/// Structured failure cause during an HTTP `CONNECT` proxy handshake.
+/// Embedded inside [`std::io::Error`] so callers can inspect exact proxy
+/// status codes and retryability without leaking credentials or endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyTunnelError {
+    /// Proxy closed TCP before finishing the `\r\n\r\n` CONNECT response (half-packet).
+    TruncatedResponse,
+    /// Proxy stalled during the CONNECT handshake past the deadline.
+    TimedOut,
+    /// Proxy returned a transient gateway/overload HTTP status (408/425/429/500/502/503/504).
+    GatewayStatus(u16),
+    /// Proxy returned HTTP 407 Proxy Authentication Required.
+    AuthRequired,
+    /// Proxy refused the tunnel with a terminal HTTP status (e.g. 400/403).
+    RefusedStatus(u16),
+    /// Proxy response header exceeded the 8 KiB safety bound.
+    OversizedHeader,
+    /// Proxy response did not begin with a valid `HTTP/1.x <3-digit>` status line.
+    MalformedStatusLine,
+    /// Proxy target endpoint or credentials contained illegal control characters.
+    InvalidProxyConfig,
+}
+
+impl ProxyTunnelError {
+    pub const fn classify(self) -> ErrorClass {
+        match self {
+            Self::TruncatedResponse => ErrorClass::ProxyDrop,
+            Self::TimedOut => ErrorClass::Timeout,
+            Self::GatewayStatus(_) => ErrorClass::ProxyGateway,
+            Self::AuthRequired => ErrorClass::ProxyAuthRequired,
+            Self::RefusedStatus(_) => ErrorClass::ProxyRefused,
+            Self::OversizedHeader | Self::MalformedStatusLine | Self::InvalidProxyConfig => {
+                ErrorClass::Protocol
+            }
+        }
+    }
+
+    pub const fn http_status(self) -> Option<u16> {
+        match self {
+            Self::GatewayStatus(code) | Self::RefusedStatus(code) => Some(code),
+            Self::AuthRequired => Some(407),
+            _ => None,
+        }
+    }
+
+    pub fn into_io_error(self) -> std::io::Error {
+        use std::io::ErrorKind;
+        let kind = match self {
+            Self::TruncatedResponse | Self::GatewayStatus(_) => ErrorKind::ConnectionReset,
+            Self::TimedOut => ErrorKind::TimedOut,
+            // Never use PermissionDenied here: downstream storage classifiers treat
+            // io::ErrorKind::PermissionDenied as a local filesystem permission failure.
+            Self::AuthRequired | Self::RefusedStatus(_) => ErrorKind::Other,
+            Self::OversizedHeader | Self::MalformedStatusLine | Self::InvalidProxyConfig => {
+                ErrorKind::InvalidData
+            }
+        };
+        std::io::Error::new(kind, self)
+    }
+}
+
+impl std::fmt::Display for ProxyTunnelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TruncatedResponse => f.write_str("proxy closed connection before completing CONNECT response"),
+            Self::TimedOut => f.write_str("proxy CONNECT handshake timed out"),
+            Self::GatewayStatus(code) => write!(f, "proxy gateway error (HTTP {code})"),
+            Self::AuthRequired => f.write_str("proxy authentication required (HTTP 407)"),
+            Self::RefusedStatus(code) => write!(f, "proxy refused CONNECT tunnel (HTTP {code})"),
+            Self::OversizedHeader => f.write_str("proxy CONNECT response header exceeded 8 KiB limit"),
+            Self::MalformedStatusLine => f.write_str("proxy returned malformed HTTP CONNECT status line"),
+            Self::InvalidProxyConfig => f.write_str("invalid proxy endpoint or credentials"),
+        }
+    }
+}
+
+impl std::error::Error for ProxyTunnelError {}
+
+/// Why a [`Connection`] transport retired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    ServerClose,
+    SocketError(ErrorClass),
+    WriteFailed,
+    AlreadyClosed,
+}
 
 #[derive(Clone)]
 pub struct Connection {
@@ -21,6 +110,7 @@ pub struct Connection {
 struct Inner {
     endpoint: String,
     ended: AtomicBool,
+    close_reason: Mutex<Option<CloseReason>>,
     out: mpsc::UnboundedSender<Vec<u8>>,
     jobs: Mutex<HashMap<u64, mpsc::UnboundedSender<Packet>>>,
     next_job: AtomicU64,
@@ -35,14 +125,14 @@ impl Connection {
     /// Open a WebSocket to one CM endpoint (`host:port`).
     pub async fn connect(endpoint: &str) -> Result<(Connection, Events)> {
         let request = format!("wss://{endpoint}/cmsocket/").as_str().into_client_request()?;
-        let proxy = proxy_for_endpoint(endpoint);
+        let proxy = proxy_target_for_endpoint(endpoint);
         let via_proxy = proxy.is_some();
-        let address = match proxy {
-            Some(p) => p, // Do not resolve the CM locally for a CONNECT tunnel.
+        let (address, proxy_auth) = match proxy {
+            Some(p) => (p.dial_addr, p.auth_header), // Do not resolve the CM locally for a CONNECT tunnel.
             None => {
                 let uri = request.uri();
                 let host = uri.host().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing CM host"))?;
-                format!("{host}:{}", uri.port_u16().unwrap_or(443))
+                (format!("{host}:{}", uri.port_u16().unwrap_or(443)), None)
             }
         };
         let dial = async {
@@ -50,14 +140,16 @@ impl Connection {
                 if via_proxy { Error::Io(e) } else { Error::WebSocket(WsError::Io(e)) }
             })?;
             if let Ok(peer) = tcp.peer_addr() {
-                tracing::info!(ipv6 = peer.is_ipv6(), "CM transport connected");
+                tracing::info!(ipv6 = peer.is_ipv6(), via_proxy, "CM transport connected");
             }
             Ok(tcp)
         };
         // Pass the original WSS request, including its hostname, through
         // the same native TLS and WebSocket validation on either route.
         let (ws, _) = connect_steps(
-            via_proxy, dial, |tcp| tunnel(tcp, endpoint),
+            via_proxy,
+            dial,
+            |tcp| tunnel_with_config(tcp, endpoint, proxy_auth.as_deref(), PROXY_TUNNEL_TIMEOUT),
             |tcp| async move { Ok(tokio_tungstenite::client_async_tls(request, tcp).await?) },
             report_stage,
         ).await?;
@@ -69,6 +161,7 @@ impl Connection {
         let inner = Arc::new(Inner {
             endpoint: endpoint.to_string(),
             ended: AtomicBool::new(false),
+            close_reason: Mutex::new(None),
             out: out_tx,
             jobs: Mutex::new(HashMap::new()),
             next_job: AtomicU64::new(1),
@@ -82,10 +175,17 @@ impl Connection {
         let (reader_done, mut reader_gone) = oneshot::channel::<()>();
         let writer = Arc::downgrade(&inner);
         tokio::spawn(async move {
+            let mut write_failed = false;
             let drain = async {
                 while let Some(frame) = out_rx.recv().await {
-                    if sink.send(WsMessage::Binary(frame.into())).await.is_err() {
-                        tracing::warn!("CM send failed");
+                    if let Err(err) = sink.send(WsMessage::Binary(frame.into())).await {
+                        let diag = Error::WebSocket(err).diagnostic();
+                        tracing::warn!(
+                            error_class = diag.class.code(),
+                            retryable = diag.retryable,
+                            "CM send failed"
+                        );
+                        write_failed = true;
                         return;
                     }
                 }
@@ -93,13 +193,20 @@ impl Connection {
                 let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
             };
             tokio::select! { _ = &mut reader_gone => {}, _ = drain => {} }
-            if let Some(inner) = writer.upgrade() { inner.end_transport(); }
+            if let Some(inner) = writer.upgrade() {
+                inner.end_transport_with(if write_failed {
+                    CloseReason::WriteFailed
+                } else {
+                    CloseReason::AlreadyClosed
+                });
+            }
             drop(writer_done);
         });
 
         // Reader: decode frames, route job replies, forward everything else.
         let reader = Arc::downgrade(&inner);
         tokio::spawn(async move {
+            let mut close_reason = CloseReason::AlreadyClosed;
             while let Some(msg) = tokio::select! {
                 _ = &mut writer_gone => None,
                 msg = stream.next() => msg,
@@ -108,11 +215,19 @@ impl Connection {
                     Ok(WsMessage::Binary(b)) => b,
                     Ok(WsMessage::Close(_)) => {
                         tracing::info!("CM server closed connection");
+                        close_reason = CloseReason::ServerClose;
                         break;
                     }
                     Ok(_) => continue,
-                    Err(_) => {
-                        tracing::warn!("CM socket error");
+                    Err(ws_err) => {
+                        let diag = Error::WebSocket(ws_err).diagnostic();
+                        tracing::warn!(
+                            error_class = diag.class.code(),
+                            retryable = diag.retryable,
+                            http_status = diag.http_status,
+                            "CM socket error"
+                        );
+                        close_reason = CloseReason::SocketError(diag.class);
                         break;
                     }
                 };
@@ -125,11 +240,21 @@ impl Connection {
                             inner.route(p, &event_tx);
                         }
                     }
-                    Err(_) => tracing::warn!("bad CM frame"),
+                    Err(err) => {
+                        let diag = err.diagnostic();
+                        tracing::warn!(
+                            error_class = diag.class.code(),
+                            retryable = diag.retryable,
+                            frame_bytes = data.len(),
+                            "discarding malformed or truncated CM frame"
+                        );
+                    }
                 }
             }
             // Dropping senders wakes every pending request with Disconnected.
-            if let Some(inner) = reader.upgrade() { inner.end_transport(); }
+            if let Some(inner) = reader.upgrade() {
+                inner.end_transport_with(close_reason);
+            }
             drop(reader_done);
         });
 
@@ -144,6 +269,7 @@ impl Connection {
             inner: Arc::new(Inner {
                 endpoint: String::new(),
                 ended: AtomicBool::new(true),
+                close_reason: Mutex::new(Some(CloseReason::AlreadyClosed)),
                 out,
                 jobs: Mutex::new(HashMap::new()),
                 next_job: AtomicU64::new(1),
@@ -159,6 +285,11 @@ impl Connection {
 
     pub fn is_closed(&self) -> bool {
         self.inner.ended.load(Ordering::Acquire) || self.inner.out.is_closed()
+    }
+
+    /// Structured reason this transport closed, if already retired.
+    pub fn close_reason(&self) -> Option<CloseReason> {
+        *lock_unpoisoned(&self.inner.close_reason)
     }
 
     pub fn steam_id(&self) -> u64 {
@@ -533,42 +664,173 @@ pub fn resolve_steam_proxy() -> ProxyResolution {
     resolve_proxy_for_host("steamcontent.com")
 }
 
-/// `host:port` of the HTTP CONNECT proxy for the Steam CM connection.
-fn proxy_for_endpoint(endpoint: &str) -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProxyTarget {
+    dial_addr: String,
+    auth_header: Option<String>,
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn parse_proxy_target(raw: &str) -> Option<ProxyTarget> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let (default_port, after_scheme) = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let lower = scheme.to_ascii_lowercase();
+        if lower.starts_with("socks") {
+            tracing::warn!("CM WebSocket transport does not support SOCKS proxy; connecting directly");
+            return None;
+        }
+        match lower.as_str() {
+            "http" => (80u16, rest),
+            "https" => (443u16, rest),
+            _ => return None,
+        }
+    } else {
+        (80u16, trimmed)
+    };
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    if authority.is_empty() {
+        return None;
+    }
+    let (auth_header, hostport) = match authority.rsplit_once('@') {
+        Some((userinfo, hp)) => {
+            if userinfo.chars().any(char::is_control) {
+                return None;
+            }
+            (Some(format!("Basic {}", base64_encode(userinfo.as_bytes()))), hp)
+        }
+        None => (None, authority),
+    };
+    if hostport.is_empty() || hostport.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let dial_addr = if hostport.starts_with('[') {
+        let close = hostport.find(']')?;
+        let after = &hostport[close + 1..];
+        if after.is_empty() {
+            format!("{hostport}:{default_port}")
+        } else if let Some(port) = after.strip_prefix(':') {
+            port.parse::<u16>().ok()?;
+            hostport.to_string()
+        } else {
+            return None;
+        }
+    } else if let Some((host, port)) = hostport.rsplit_once(':') {
+        if host.is_empty() {
+            return None;
+        }
+        port.parse::<u16>().ok()?;
+        hostport.to_string()
+    } else {
+        format!("{hostport}:{default_port}")
+    };
+    Some(ProxyTarget { dial_addr, auth_header })
+}
+
+/// Parsed HTTP CONNECT proxy target (`host:port` + optional Basic auth) for the Steam CM connection.
+fn proxy_target_for_endpoint(endpoint: &str) -> Option<ProxyTarget> {
     let ProxyResolution::Url(raw) = resolve_proxy_for_host(endpoint) else {
         return None;
     };
-    let lower = raw.to_ascii_lowercase();
-    if lower.starts_with("socks") {
-        tracing::warn!("CM WebSocket transport does not support SOCKS proxy; connecting directly");
-        return None;
+    parse_proxy_target(&raw)
+}
+
+fn parse_connect_status(head: &[u8]) -> std::result::Result<u16, ProxyTunnelError> {
+    let status_line_end = head
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(head.len());
+    let line = std::str::from_utf8(&head[..status_line_end])
+        .map_err(|_| ProxyTunnelError::MalformedStatusLine)?;
+    let mut parts = line.split_ascii_whitespace();
+    let version = parts.next().ok_or(ProxyTunnelError::MalformedStatusLine)?;
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        return Err(ProxyTunnelError::MalformedStatusLine);
     }
-    let rest = raw
-        .trim()
-        .strip_prefix("http://")
-        .or_else(|| raw.trim().strip_prefix("https://"))
-        .unwrap_or(raw.trim());
-    let host = rest.split('/').next().unwrap_or(rest);
-    (!host.is_empty()).then(|| host.to_string())
+    let code_str = parts.next().ok_or(ProxyTunnelError::MalformedStatusLine)?;
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ProxyTunnelError::MalformedStatusLine);
+    }
+    code_str
+        .parse::<u16>()
+        .map_err(|_| ProxyTunnelError::MalformedStatusLine)
 }
 
 /// A TCP tunnel to `endpoint` through an HTTP proxy (`CONNECT`).
-async fn tunnel(mut tcp: tokio::net::TcpStream, endpoint: &str) -> Result<tokio::net::TcpStream> {
+async fn tunnel_with_config(
+    mut tcp: tokio::net::TcpStream,
+    endpoint: &str,
+    proxy_auth: Option<&str>,
+    timeout: Duration,
+) -> Result<tokio::net::TcpStream> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    tcp.write_all(format!("CONNECT {endpoint} HTTP/1.1\r\nHost: {endpoint}\r\n\r\n").as_bytes()).await?;
-    let mut head = Vec::new();
-    let mut byte = [0u8; 1];
-    while !head.ends_with(b"\r\n\r\n") {
-        if tcp.read(&mut byte).await? == 0 || head.len() > 8192 {
-            return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "proxy closed the connection")));
+    if endpoint.is_empty() || endpoint.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(Error::Io(ProxyTunnelError::InvalidProxyConfig.into_io_error()));
+    }
+    let mut req = format!("CONNECT {endpoint} HTTP/1.1\r\nHost: {endpoint}\r\n");
+    if let Some(auth) = proxy_auth {
+        if auth.chars().any(char::is_control) {
+            return Err(Error::Io(ProxyTunnelError::InvalidProxyConfig.into_io_error()));
         }
-        head.push(byte[0]);
+        req.push_str("Proxy-Authorization: ");
+        req.push_str(auth);
+        req.push_str("\r\n");
     }
-    let status = String::from_utf8_lossy(&head);
-    if !status.lines().next().is_some_and(|l| l.split_whitespace().nth(1) == Some("200")) {
-        return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "proxy refused the connection")));
-    }
-    Ok(tcp)
+    req.push_str("\r\n");
+
+    let handshake = async {
+        tcp.write_all(req.as_bytes()).await?;
+        let mut head = Vec::with_capacity(128);
+        let mut byte = [0u8; 1];
+        // Read byte-by-byte so zero bytes past `\r\n\r\n` (TLS ServerHello) are consumed.
+        while !head.ends_with(b"\r\n\r\n") {
+            if head.len() >= MAX_PROXY_HEADER_BYTES {
+                return Err(Error::Io(ProxyTunnelError::OversizedHeader.into_io_error()));
+            }
+            if tcp.read(&mut byte).await? == 0 {
+                return Err(Error::Io(ProxyTunnelError::TruncatedResponse.into_io_error()));
+            }
+            head.push(byte[0]);
+        }
+        let code = parse_connect_status(&head)
+            .map_err(|e| Error::Io(e.into_io_error()))?;
+        match code {
+            200..=299 => Ok(tcp),
+            407 => Err(Error::Io(ProxyTunnelError::AuthRequired.into_io_error())),
+            408 | 425 | 429 | 500 | 502 | 503 | 504 => {
+                Err(Error::Io(ProxyTunnelError::GatewayStatus(code).into_io_error()))
+            }
+            other => Err(Error::Io(ProxyTunnelError::RefusedStatus(other).into_io_error())),
+        }
+    };
+
+    tokio::time::timeout(timeout, handshake)
+        .await
+        .map_err(|_| Error::Io(ProxyTunnelError::TimedOut.into_io_error()))?
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -576,7 +838,18 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Inner {
+    #[cfg(test)]
     fn end_transport(&self) {
+        self.end_transport_with(CloseReason::AlreadyClosed);
+    }
+
+    fn end_transport_with(&self, reason: CloseReason) {
+        {
+            let mut slot = lock_unpoisoned(&self.close_reason);
+            if slot.is_none() {
+                *slot = Some(reason);
+            }
+        }
         self.ended.store(true, Ordering::Release);
         lock_unpoisoned(&self.jobs).clear();
     }
@@ -630,7 +903,8 @@ mod tests {
     fn wave5_disconnect_wakes_pending_jobs_and_rejects_new_sends() {
         let (out, _rx) = mpsc::unbounded_channel();
         let c = Connection { inner: Arc::new(Inner {
-            endpoint: String::new(), ended: AtomicBool::new(false), out,
+            endpoint: String::new(), ended: AtomicBool::new(false),
+            close_reason: Mutex::new(None), out,
             jobs: Mutex::new(HashMap::new()), next_job: AtomicU64::new(1),
             steam_id: AtomicU64::new(0), session_id: AtomicI32::new(0),
         }) };
@@ -638,6 +912,7 @@ mod tests {
         c.inner.end_transport();
         c.inner.end_transport(); // reader and writer may both observe the same outage
         assert!(c.is_closed());
+        assert_eq!(c.close_reason(), Some(CloseReason::AlreadyClosed));
         assert!(matches!(jobs.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
         assert!(matches!(c.send(0, &CMsgProtoBufHeader::default()), Err(Error::Disconnected)));
     }
@@ -753,5 +1028,178 @@ mod tests {
             ProxyResolution::Direct
         );
         assert!(Connection::closed().is_closed());
+        assert_eq!(Connection::closed().close_reason(), Some(CloseReason::AlreadyClosed));
+    }
+
+    #[test]
+    fn parse_proxy_target_handles_case_ipv6_default_ports_auth_and_rejects_control_chars() {
+        assert_eq!(
+            parse_proxy_target("HTTP://127.0.0.1:7890/"),
+            Some(ProxyTarget { dial_addr: "127.0.0.1:7890".into(), auth_header: None })
+        );
+        assert_eq!(
+            parse_proxy_target("http://127.0.0.1"),
+            Some(ProxyTarget { dial_addr: "127.0.0.1:80".into(), auth_header: None })
+        );
+        assert_eq!(
+            parse_proxy_target("https://[::1]"),
+            Some(ProxyTarget { dial_addr: "[::1]:443".into(), auth_header: None })
+        );
+        assert_eq!(
+            parse_proxy_target("http://[::1]:7890"),
+            Some(ProxyTarget { dial_addr: "[::1]:7890".into(), auth_header: None })
+        );
+        let with_auth = parse_proxy_target("http://alice:s3cr3t@127.0.0.1:7890").unwrap();
+        assert_eq!(with_auth.dial_addr, "127.0.0.1:7890");
+        assert_eq!(with_auth.auth_header.as_deref(), Some("Basic YWxpY2U6czNjcjN0"));
+        assert_eq!(parse_proxy_target("socks5://127.0.0.1:1080"), None);
+        assert_eq!(parse_proxy_target("http://127.0.0.1:7890\r\nX-Inject: 1"), None);
+    }
+
+    async fn run_mock_proxy_response(raw_response: Vec<u8>) -> (Result<tokio::net::TcpStream>, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (req_tx, req_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let _ = req_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let _ = sock.write_all(&raw_response).await;
+            let _ = sock.shutdown().await;
+        });
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let res = tunnel_with_config(
+            tcp,
+            "cm01-hkg1.cm.steampowered.com:443",
+            Some("Basic YWxpY2U6czNjcjN0"),
+            Duration::from_secs(2),
+        )
+        .await;
+        let received = req_rx.await.unwrap_or_default();
+        (res, received)
+    }
+
+    #[tokio::test]
+    async fn proxy_tunnel_classifies_200_502_503_504_407_403_half_packet_oversized_and_timeout() {
+        use tokio::io::AsyncReadExt;
+
+        // 200 OK preserves trailing bytes immediately after \r\n\r\n (never over-reads TLS ServerHello).
+        let (ok_res, sent_req) = run_mock_proxy_response(
+            b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: test\r\n\r\nTLS_BYTES".to_vec(),
+        )
+        .await;
+        assert!(sent_req.contains("CONNECT cm01-hkg1.cm.steampowered.com:443 HTTP/1.1\r\n"));
+        assert!(sent_req.contains("Proxy-Authorization: Basic YWxpY2U6czNjcjN0\r\n"));
+        let mut stream = ok_res.unwrap();
+        let mut tail = Vec::new();
+        stream.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"TLS_BYTES", "tunnel must not consume bytes past \\r\\n\\r\\n");
+
+        // HTTP 502/503/504 gateway failures -> retryable ProxyGateway with exact status & ConnectionReset.
+        for code in [502u16, 503, 504] {
+            let (res, _) = run_mock_proxy_response(
+                format!("HTTP/1.1 {code} Gateway Error\r\nContent-Length: 0\r\n\r\n").into_bytes(),
+            )
+            .await;
+            let err = res.unwrap_err();
+            let diag = err.diagnostic();
+            assert_eq!(diag.class, ErrorClass::ProxyGateway, "code={code}");
+            assert!(diag.retryable, "code={code} must be retryable");
+            assert_eq!(diag.http_status, Some(code));
+            assert!(err.is_proxy_or_transport_drop());
+            assert!(matches!(err, Error::Io(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset));
+        }
+
+        // HTTP 407 Proxy Auth Required -> terminal ProxyAuthRequired (NOT PermissionDenied).
+        let (res_407, _) = run_mock_proxy_response(
+            b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n".to_vec(),
+        )
+        .await;
+        let err_407 = res_407.unwrap_err();
+        assert_eq!(err_407.classify(), ErrorClass::ProxyAuthRequired);
+        assert!(!err_407.is_retryable());
+        assert_eq!(err_407.http_status(), Some(407));
+        assert!(matches!(err_407, Error::Io(ref e) if e.kind() == std::io::ErrorKind::Other));
+
+        // HTTP 403 Forbidden -> terminal ProxyRefused.
+        let (res_403, _) = run_mock_proxy_response(b"HTTP/1.1 403 Forbidden\r\n\r\n".to_vec()).await;
+        let err_403 = res_403.unwrap_err();
+        assert_eq!(err_403.classify(), ErrorClass::ProxyRefused);
+        assert!(!err_403.is_retryable());
+        assert_eq!(err_403.http_status(), Some(403));
+
+        // Half-packet / truncated CONNECT response (EOF before \r\n\r\n) -> retryable ProxyDrop.
+        let (res_half, _) = run_mock_proxy_response(b"HTTP/1.1 200 Connection Esta".to_vec()).await;
+        let err_half = res_half.unwrap_err();
+        assert_eq!(err_half.classify(), ErrorClass::ProxyDrop);
+        assert!(err_half.is_retryable());
+        assert!(err_half.is_proxy_or_transport_drop());
+        assert!(matches!(err_half, Error::Io(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset));
+
+        // Malformed status line -> terminal Protocol error.
+        let (res_mal, _) = run_mock_proxy_response(b"GARBAGE 200 OK\r\n\r\n".to_vec()).await;
+        let err_mal = res_mal.unwrap_err();
+        assert_eq!(err_mal.classify(), ErrorClass::Protocol);
+        assert!(!err_mal.is_retryable());
+
+        // Oversized header (>8 KiB without \r\n\r\n) -> terminal Protocol error.
+        let (res_big, _) = run_mock_proxy_response(vec![b'A'; MAX_PROXY_HEADER_BYTES + 64]).await;
+        let err_big = res_big.unwrap_err();
+        assert_eq!(err_big.classify(), ErrorClass::Protocol);
+        assert!(!err_big.is_retryable());
+
+        // Stalled proxy -> retryable Timeout.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _stall = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let err_to = tunnel_with_config(tcp, "cm.invalid:443", None, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(err_to.classify(), ErrorClass::Timeout);
+        assert!(err_to.is_retryable());
+    }
+
+    #[test]
+    fn net_error_classification_distinguishes_retryable_vs_terminal_faults() {
+        use tokio_tungstenite::tungstenite::error::ProtocolError;
+
+        let ws_reset = Error::WebSocket(WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake));
+        assert_eq!(ws_reset.classify(), ErrorClass::TransportDrop);
+        assert!(ws_reset.is_retryable());
+
+        let ws_502 = Error::WebSocket(WsError::Http(Box::new(
+            tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(502)
+                .body(None)
+                .unwrap(),
+        )));
+        assert_eq!(ws_502.classify(), ErrorClass::ProxyGateway);
+        assert!(ws_502.is_retryable());
+        assert_eq!(ws_502.http_status(), Some(502));
+
+        let ws_403 = Error::WebSocket(WsError::Http(Box::new(
+            tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(403)
+                .body(None)
+                .unwrap(),
+        )));
+        assert_eq!(ws_403.classify(), ErrorClass::Auth);
+        assert!(!ws_403.is_retryable());
+
+        let er_busy = Error::EResult(crate::eresult::SERVICE_UNAVAILABLE, String::new());
+        assert_eq!(er_busy.classify(), ErrorClass::ServiceTransient);
+        assert!(er_busy.is_retryable());
+
+        let er_expired = Error::EResult(crate::eresult::EXPIRED, String::new());
+        assert_eq!(er_expired.classify(), ErrorClass::Auth);
+        assert!(!er_expired.is_retryable());
+        assert_eq!(er_expired.diagnostic().eresult, Some(crate::eresult::EXPIRED));
     }
 }
