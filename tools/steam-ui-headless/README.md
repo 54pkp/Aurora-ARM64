@@ -201,8 +201,8 @@ silently substituting art. Without a fixture directory, the CJK scene uses the
 small already-checked-in independently licensed Droid subset; see its
 [license and provenance](../../apps/desktop/src/bigpicture/steam_ui/sort_font_w52/SOURCE.md).
 Do not copy or commit staged artwork, avatars, external fonts, rendered QA PNGs,
-or golden references. The alternative `--texture PNG` accepts one local synthetic
-or licensed PNG on the textured scene; it does not use the real-fixture manifest.
+or golden references. The alternative `--texture PNG_OR_JPEG` accepts one local
+synthetic or licensed PNG/JPEG on the textured scene, without the real-fixture manifest.
 
 ## Produce an unmasked QA triptych
 

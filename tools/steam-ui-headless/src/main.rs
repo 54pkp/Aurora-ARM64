@@ -9,8 +9,8 @@ use std::{
 
 const USAGE: &str = "\
 usage: aurora-steam-ui-headless OUTPUT.png
-       aurora-steam-ui-headless SCENE OUTPUT.png [--fixture-dir DIR | --texture PNG]
-       aurora-steam-ui-headless --all NEW_DIRECTORY [--fixture-dir DIR | --texture PNG]
+       aurora-steam-ui-headless SCENE OUTPUT.png [--fixture-dir DIR | --texture PNG_OR_JPEG]
+       aurora-steam-ui-headless --all NEW_DIRECTORY [--fixture-dir DIR | --texture PNG_OR_JPEG]
        aurora-steam-ui-headless --list-scenes
 All outputs must be fresh. --texture overrides only home-recents-textured.\nOptional --detail-footer-probe (last argument): measured TUNIC detail-chrome with --fixture-dir only; diagnostic, not parity.
 Fixture settings-chrome and --all require AURORA_HEADLESS_CAPTURE_LAYOUT_DIR.
@@ -64,7 +64,7 @@ fn parse_assets(args: &[OsString], scene: Option<Scene>) -> Result<Assets, Box<d
         [flag, path]
             if flag == "--texture" && scene.is_none_or(|s| s == Scene::HomeRecentsTextured) =>
         {
-            Ok(Assets::Texture(FixtureTexture::read_png(Path::new(path))?))
+            Ok(Assets::Texture(FixtureTexture::read_image(Path::new(path))?))
         }
         _ => Err(USAGE.into()),
     }

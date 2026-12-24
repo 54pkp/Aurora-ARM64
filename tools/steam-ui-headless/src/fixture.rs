@@ -53,14 +53,23 @@ pub struct FixtureTexture(pub(crate) TexturePixels);
 
 impl FixtureTexture {
     pub fn read_png(path: &Path) -> Result<Self, Box<dyn Error>> {
+        Self::from_png(&Self::read_local_bytes(path)?)
+    }
+
+    /// Read a local PNG or JPEG by its signature.
+    pub fn read_image(path: &Path) -> Result<Self, Box<dyn Error>> {
+        Self::from_image_bytes(&Self::read_local_bytes(path)?)
+    }
+
+    fn read_local_bytes(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
         let file = File::open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.len() > MAX_FILE as u64 {
-            return Err("expected a regular PNG fixture at most 16 MiB".into());
+            return Err("expected a regular image fixture at most 16 MiB".into());
         }
         let mut bytes = Vec::new();
         file.take((MAX_FILE + 1) as u64).read_to_end(&mut bytes)?;
-        Self::from_png(&bytes)
+        Ok(bytes)
     }
 
     pub fn from_png(bytes: &[u8]) -> Result<Self, Box<dyn Error>> {
@@ -114,6 +123,13 @@ impl FixtureTexture {
     fn from_art(bytes: &[u8], path: &str) -> Result<Self, Box<dyn Error>> {
         if !path.ends_with(".png") && !path.ends_with(".jpg") && !path.ends_with(".jpeg") {
             return Err("unsupported fixture artwork extension".into());
+        }
+        Self::from_image_bytes(bytes)
+    }
+
+    fn from_image_bytes(bytes: &[u8]) -> Result<Self, Box<dyn Error>> {
+        if bytes.len() > MAX_FILE {
+            return Err("image fixture exceeds 16 MiB".into());
         }
         // Cache filenames are slot metadata; some .jpg files are really PNG.
         // Resolve only the two admitted formats by their actual signatures.
