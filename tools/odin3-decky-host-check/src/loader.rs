@@ -51,6 +51,28 @@ async fn check_session() -> Result<(), Failure> {
     Ok(())
 }
 
+pub(crate) const BACKOFF_BASE: std::time::Duration = std::time::Duration::from_millis(500);
+pub(crate) const BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub(crate) struct ReconnectBackoff;
+
+impl ReconnectBackoff {
+    pub(crate) fn should_backoff(failure: Failure) -> bool {
+        matches!(
+            failure,
+            Failure::Steam
+                | Failure::NoLoader
+                | Failure::Unreachable
+                | Failure::Busy
+                | Failure::Auth
+                | Failure::NotDeckyService
+                | Failure::Timeout
+                | Failure::Interrupted
+                | Failure::Session
+        )
+    }
+}
+
 pub(crate) fn check_connect_backoff(_now: std::time::Instant) -> Result<(), Failure> {
     Ok(())
 }

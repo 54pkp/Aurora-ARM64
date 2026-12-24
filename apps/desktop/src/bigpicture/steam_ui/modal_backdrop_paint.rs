@@ -558,28 +558,29 @@ mod qam_panel_paint;
 
 #[cfg(test)]
 #[allow(dead_code, unused_imports, reason = "shared production Chrome painter verified without raw chrome RGB splicing")]
+#[path = "."]
 mod shared_chrome {
     use egui::{
         Align2, Color32, CornerRadius, FontFamily, FontId, Mesh, Painter, Pos2, Rect, Stroke,
         StrokeKind, pos2, vec2,
     };
 
-    #[path = "../../steam_skin.rs"]
+    #[path = "../steam_skin.rs"]
     mod steam_skin;
     use steam_skin::{SpMetrics, SpPalette, SpTypography};
 
-    #[path = "../footer_wash.rs"]
+    #[path = "footer_wash.rs"]
     mod footer_wash;
     use footer_wash::paint_home_footer_wash;
 
-    #[path = "../home_scene_paint.rs"]
+    #[path = "home_scene_paint.rs"]
     mod home_scene_paint;
     use home_scene_paint::enqueue_software_footer as paint_home_footer_backdrop;
 
-    #[path = "../detail_body_paint.rs"]
+    #[path = "detail_body_paint.rs"]
     mod detail_body_paint;
 
-    #[path = "../settings_paint.rs"]
+    #[path = "settings_paint.rs"]
     mod settings_paint;
 
     pub(super) mod primitives {
