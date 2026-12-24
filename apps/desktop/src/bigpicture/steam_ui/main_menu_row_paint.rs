@@ -1,22 +1,39 @@
 //! Production main-menu row and backdrop pixels, without input registration.
-use egui::Color32;
+use super::{SpMetrics, SpPalette, SpTypography, icons, paint, primitives, w};
+use egui::{Align2, Color32, CornerRadius, Mesh, Painter, Rect, Shape, Stroke, Vec2, pos2, vec2};
 
-/// Tint-only fallback for the launcher's darkblur appearance. Neither the
-/// regular Painter nor a separate game surface exposes a composited backdrop.
-/// Keep this explicitly a tint; it does not implement the 8 CSS px filter.
+/// SteamOS D02 `BackgroundGlass` `darkblur` constants (`sp.css` mod 136):
+/// `rgba(0, 0, 0, 0.70)` dim paired with QAM-equivalent `6 CSS px` (`σ ≈ 8.5–8.8px`
+/// at `1.42–1.47×`) right-hand Gaussian backdrop blur.
+pub(crate) const LAUNCHER_BACKDROP_DIM: f32 = 0.70;
+#[allow(dead_code, reason = "consumed by native main_menu and shared headless backdrop glue")]
+pub(crate) const LAUNCHER_BACKDROP_BLUR_CSS_PX: f32 = 6.0;
+
+/// Exposed right-hand launcher canvas to the right of the sliding Left Menu panel.
+#[allow(dead_code, reason = "consumed by native main_menu and shared headless backdrop glue")]
+pub(crate) fn launcher_exposed_backdrop_rect(bounds: Rect, panel_right: f32) -> Rect {
+    if !primitives::rect_is_finite(bounds) || !panel_right.is_finite() {
+        return Rect::NOTHING;
+    }
+    let left = panel_right.clamp(bounds.left(), bounds.right());
+    Rect::from_min_max(pos2(left, bounds.top()), bounds.max)
+}
+
+/// Tint layer for the launcher's darkblur appearance (`rgba(0, 0, 0, 0.70)`).
+/// When the host renderer submits a same-frame Gaussian backdrop pass before this
+/// tint, the exposed canvas composites blurred + dimmed; otherwise this preserves
+/// the deterministic 70% dim fallback.
 pub(super) fn paint_launcher_dark_tint(p: &Painter, bounds: Rect, extent: f32) {
     if !bounds.is_finite() || !bounds.is_positive() || !extent.is_finite() {
         return;
     }
     let clip = p.clip_rect().intersect(bounds);
-    let alpha = (255.0 * 0.70 * extent.clamp(0.0, 1.0)).round() as u8;
+    let alpha = (255.0 * LAUNCHER_BACKDROP_DIM * extent.clamp(0.0, 1.0)).round() as u8;
     if alpha > 0 && clip.is_positive() {
         p.with_clip_rect(clip)
             .rect_filled(bounds, 0, Color32::from_black_alpha(alpha));
     }
 }
-use super::{SpMetrics, SpPalette, SpTypography, paint, primitives, w};
-use egui::{Align2, Painter, Rect, Vec2, pos2, vec2};
 
 pub(crate) fn compute_main_menu_width(screen: Rect, scale: f32) -> f32 {
     let s = primitives::sanitize_scale(scale);
@@ -37,11 +54,12 @@ pub(super) enum MenuPane {
 impl MenuPane {
     fn row_insets(self, width: f32, scale: f32) -> (f32, f32) {
         match self {
-            // mod 64617: --menu-item-padding: 3px 50px 3px 30px.
-            // Collapse the gutters only when an unusually narrow drawer would crowd the icon/label.
+            // home.steam-menu.default.layout.json: padding 0 16px 0 24px
+            // (icon at x=24..44, 16px gap, label at x=60).
+            // Collapse gutters only when an unusually narrow drawer would crowd the icon/label.
             Self::Root => {
                 let unit = scale.min((width - 64.0 * scale).max(0.0) / 80.0);
-                (30.0 * unit, 50.0 * unit)
+                (24.0 * unit, 16.0 * unit)
             }
             // AppRunningControls is a separate panel, not a mod 64617 root row.
             Self::RunningControls => (20.0 * scale, 16.0 * scale),
@@ -56,6 +74,177 @@ pub(super) fn menu_trailing_inset(room: f32, measured: f32, preferred: f32, mini
 #[allow(clippy::too_many_arguments)]
 pub(super) fn menu_label_top(top: f32, height: f32, measured_h: f32) -> f32 {
     top + ((height - measured_h) * 0.5).max(0.0)
+}
+
+/// Crisp filled SteamOS vector glyphs for the 8 permanent Left Main Menu rows,
+/// replacing thin outline Phosphor strokes with scale-independent geometry.
+fn paint_steam_main_menu_icon(
+    p: &Painter,
+    rect: Rect,
+    icon: &str,
+    fg: Color32,
+    cutout_bg: Color32,
+) -> bool {
+    let side = rect.width().min(rect.height());
+    if !side.is_finite() || side <= 1.0 {
+        return false;
+    }
+    let u = side / 20.0;
+    let origin = rect.center() - Vec2::splat(side * 0.5);
+    let pt = |x: f32, y: f32| origin + vec2(x, y) * u;
+    let r = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(pt(x0, y0), pt(x1, y1));
+
+    match icon {
+        icons::HOUSE => {
+            // Solid pitched-roof house with genuinely transparent doorway.
+            p.add(Shape::convex_polygon(
+                vec![
+                    pt(10.0, 2.0),
+                    pt(18.2, 9.5),
+                    pt(18.2, 12.2),
+                    pt(1.8, 12.2),
+                    pt(1.8, 9.5),
+                ],
+                fg,
+                Stroke::NONE,
+            ));
+            p.rect_filled(r(1.8, 12.0, 7.2, 18.6), CornerRadius::ZERO, fg);
+            p.rect_filled(r(12.8, 12.0, 18.2, 18.6), CornerRadius::ZERO, fg);
+            true
+        }
+        icons::BOOKS => {
+            // 2x2 solid tile grid (SteamOS Library glyph).
+            for (x0, x1) in [(2.4, 9.0), (11.0, 17.6)] {
+                for (y0, y1) in [(2.4, 9.0), (11.0, 17.6)] {
+                    p.rect_filled(r(x0, y0, x1, y1), CornerRadius::ZERO, fg);
+                }
+            }
+            true
+        }
+        icons::STORE => {
+            // Solid 45-degree tilted tag pentagon (SteamOS Store glyph).
+            p.add(Shape::convex_polygon(
+                vec![
+                    pt(2.4, 2.2),
+                    pt(10.2, 2.2),
+                    pt(17.8, 9.8),
+                    pt(10.2, 17.6),
+                    pt(2.4, 9.8),
+                ],
+                fg,
+                Stroke::NONE,
+            ));
+            true
+        }
+        icons::USERS => {
+            // Two solid person silhouettes (left foreground, right slightly raised).
+            let paint_shoulders = |cx: f32, base_y: f32, rx: f32, ry: f32, bottom_y: f32| {
+                let mut pts = Vec::with_capacity(15);
+                pts.push(pt(cx - rx, bottom_y));
+                for i in 0..=12 {
+                    let a = std::f32::consts::PI * (1.0 - i as f32 / 12.0);
+                    pts.push(pt(cx + rx * a.cos(), base_y - ry * a.sin()));
+                }
+                pts.push(pt(cx + rx, bottom_y));
+                p.add(Shape::convex_polygon(pts, fg, Stroke::NONE));
+            };
+            p.circle_filled(pt(6.6, 6.4), 2.5 * u, fg);
+            paint_shoulders(6.6, 14.4, 4.9, 4.0, 17.4);
+            p.circle_filled(pt(14.1, 5.2), 2.5 * u, fg);
+            paint_shoulders(14.3, 13.0, 4.3, 3.8, 16.0);
+            true
+        }
+        icons::IMAGE => {
+            // Solid landscape frame with two-peak mountain & sun cutout.
+            p.rect_filled(r(1.0, 2.8, 19.0, 17.2), CornerRadius::ZERO, fg);
+            p.add(Shape::convex_polygon(
+                vec![pt(3.2, 14.8), pt(8.2, 8.0), pt(13.0, 14.8)],
+                cutout_bg,
+                Stroke::NONE,
+            ));
+            p.add(Shape::convex_polygon(
+                vec![pt(10.2, 14.8), pt(13.6, 10.6), pt(16.8, 14.8)],
+                cutout_bg,
+                Stroke::NONE,
+            ));
+            p.circle_filled(pt(15.2, 6.8), 1.8 * u, cutout_bg);
+            true
+        }
+        icons::DOWNLOAD => {
+            // Crisp downward arrow above thick U-shaped bottom tray.
+            p.rect_filled(r(8.8, 2.0, 11.2, 11.4), CornerRadius::ZERO, fg);
+            let sw = (2.4 * u).max(1.5);
+            p.add(Shape::line(
+                vec![pt(5.2, 7.2), pt(10.0, 12.2), pt(14.8, 7.2)],
+                Stroke::new(sw, fg),
+            ));
+            p.rect_filled(r(1.8, 15.2, 18.2, 18.0), CornerRadius::ZERO, fg);
+            p.rect_filled(r(1.8, 12.4, 4.6, 15.2), CornerRadius::ZERO, fg);
+            p.rect_filled(r(15.4, 12.4, 18.2, 15.2), CornerRadius::ZERO, fg);
+            true
+        }
+        icons::GEAR => {
+            // Solid 8-tooth cogwheel built with a genuinely transparent annular hub.
+            let c = pt(10.0, 10.0);
+            let r_in = 2.7 * u;
+            let r_out = 6.2 * u;
+            const SEGS: usize = 16;
+            let mut mesh = Mesh::default();
+            for i in 0..SEGS {
+                let a = std::f32::consts::TAU * i as f32 / SEGS as f32;
+                let (sin, cos) = a.sin_cos();
+                mesh.colored_vertex(c + vec2(cos, sin) * r_in, fg);
+                mesh.colored_vertex(c + vec2(cos, sin) * r_out, fg);
+            }
+            for i in 0..SEGS {
+                let next = (i + 1) % SEGS;
+                let i0 = (2 * i) as u32;
+                let o0 = i0 + 1;
+                let i1 = (2 * next) as u32;
+                let o1 = i1 + 1;
+                mesh.add_triangle(i0, o0, o1);
+                mesh.add_triangle(i0, o1, i1);
+            }
+            let r_tooth_in = 5.6 * u;
+            let r_tooth_out = 8.6 * u;
+            let hw_in = 1.65 * u;
+            let hw_out = 1.35 * u;
+            for k in 0..8 {
+                let a = std::f32::consts::FRAC_PI_4 * k as f32;
+                let (sin, cos) = a.sin_cos();
+                let dir = vec2(cos, sin);
+                let perp = vec2(-sin, cos);
+                let base = mesh.vertices.len() as u32;
+                mesh.colored_vertex(c + dir * r_tooth_in - perp * hw_in, fg);
+                mesh.colored_vertex(c + dir * r_tooth_out - perp * hw_out, fg);
+                mesh.colored_vertex(c + dir * r_tooth_out + perp * hw_out, fg);
+                mesh.colored_vertex(c + dir * r_tooth_in + perp * hw_in, fg);
+                mesh.add_triangle(base, base + 1, base + 2);
+                mesh.add_triangle(base, base + 2, base + 3);
+            }
+            p.add(Shape::mesh(mesh));
+            true
+        }
+        icons::POWER => {
+            // Bold open circular arc + top vertical stem (SteamOS Power glyph).
+            let c = pt(10.0, 10.8);
+            let rad = 6.6 * u;
+            let sw = (2.4 * u).max(1.5);
+            let start = -50.0_f32.to_radians();
+            let end = 230.0_f32.to_radians();
+            const STEPS: usize = 24;
+            let arc: Vec<_> = (0..=STEPS)
+                .map(|i| {
+                    let a = start + (end - start) * (i as f32 / STEPS as f32);
+                    c + vec2(a.cos(), a.sin()) * rad
+                })
+                .collect();
+            p.add(Shape::line(arc, Stroke::new(sw, fg)));
+            p.rect_filled(r(8.8, 1.8, 11.2, 10.2), CornerRadius::ZERO, fg);
+            true
+        }
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -76,39 +265,72 @@ pub(super) fn paint_main_menu_row_face(
     content_scale: f32,
     paint_icon: impl FnOnce(Rect) -> bool,
 ) {
-    let focus_radius = primitives::corner_radius((8.0 * s).min(rect.height() * 0.25));
+    // Official SteamOS Left Main Menu rows are sharp full-width bands (border-radius: 0px).
+    let focus_radius = match pane {
+        MenuPane::Root => CornerRadius::ZERO,
+        MenuPane::RunningControls => primitives::corner_radius((8.0 * s).min(rect.height() * 0.25)),
+    };
 
-    // Row focus / hover surface: verbatim `ItemFocusAnim-translucent-white-20`
-    // (or solid `#ffffff` only under high-contrast; `#de3618` on focused destructive rows).
-    if focused {
-        let bg = if high_contrast {
-            SpPalette::FOCUS_BG
+    // Row focus / hover surface:
+    // - Active route + focused: rgba(255, 255, 255, 0.20) (#3E4349 on #0E141B)
+    // - Inactive route + focused: rgba(255, 255, 255, 0.10) (#272C32 on #0E141B)
+    // - High-contrast: solid #ffffff; Destructive: #de3618.
+    let base_bg = SpPalette::GREYNEUTRAL_2;
+    let (row_fill, cutout_bg) = if focused {
+        if high_contrast {
+            (Some(SpPalette::FOCUS_BG), SpPalette::FOCUS_BG)
         } else if danger {
-            SpPalette::DESTRUCTIVE_RED
+            (Some(SpPalette::DESTRUCTIVE_RED), SpPalette::DESTRUCTIVE_RED)
+        } else if active_route {
+            (
+                Some(SpPalette::SURFACE_TRANSLUCENT_20),
+                w::mix(base_bg, Color32::WHITE, 0.20),
+            )
         } else {
-            SpPalette::SURFACE_TRANSLUCENT_20
-        };
-        p.rect_filled(rect, focus_radius, bg);
+            (
+                Some(Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+                w::mix(base_bg, Color32::WHITE, 0.10),
+            )
+        }
     } else if glow > 0.01 {
-        let fade_bg = if danger {
-            SpPalette::DESTRUCTIVE_RED.gamma_multiply(0.35 * glow)
+        let g = glow.clamp(0.0, 1.0);
+        if danger {
+            (
+                Some(SpPalette::DESTRUCTIVE_RED.gamma_multiply(0.35 * g)),
+                w::mix(base_bg, SpPalette::DESTRUCTIVE_RED, 0.35 * g),
+            )
         } else {
-            SpPalette::SURFACE_TRANSLUCENT_20.gamma_multiply(glow)
-        };
-        p.rect_filled(rect, focus_radius, fade_bg);
+            let alpha = if active_route { 0.20 * g } else { 0.10 * g };
+            (
+                Some(Color32::from_rgba_unmultiplied(
+                    255,
+                    255,
+                    255,
+                    (alpha * 255.0).round() as u8,
+                )),
+                w::mix(base_bg, Color32::WHITE, alpha),
+            )
+        }
+    } else {
+        (None, base_bg)
+    };
+    if let Some(bg) = row_fill {
+        p.rect_filled(rect, focus_radius, bg);
     }
 
-    // Active top-level route indicator (`.ActiveDot`: 3x24px, 6px radius, `#1a9fff`).
+    // Active top-level route indicator (`.ActiveDot`: [-6, 200, 11, 26.5] clipped to x>=0
+    // -> 5x26.5 CSS px flush left with 6px right-edge radius, `#1a9fff`).
     if active_route {
-        let pill_w = (3.0 * s).max(2.0);
-        let pill_h = (24.0 * s).min(rect.height() * 0.70);
+        let pill_w = (5.0 * s).max(3.0);
+        let pill_h = (26.5 * s).min(rect.height() * 0.72);
         let pill = Rect::from_min_size(
             pos2(rect.left(), rect.center().y - pill_h * 0.5),
             vec2(pill_w, pill_h),
         );
+        let r = (SpMetrics::RADIUS_MD * s).clamp(0.0, 255.0).round() as u8;
         p.rect_filled(
             pill,
-            primitives::corner_radius(SpMetrics::RADIUS_MD * s),
+            CornerRadius { nw: 0, ne: r, se: r, sw: 0 },
             SpPalette::BLUE_8,
         );
     }
@@ -122,7 +344,7 @@ pub(super) fn paint_main_menu_row_face(
     } else if active_route {
         SpPalette::HIGH_EMPHASIS
     } else {
-        SpPalette::GREYNEUTRAL_11
+        SpPalette::GREYNEUTRAL_12
     };
 
     let badge_fg = if focused && high_contrast {
@@ -130,16 +352,21 @@ pub(super) fn paint_main_menu_row_face(
     } else if focused {
         SpPalette::HIGH_EMPHASIS
     } else {
-        SpPalette::GREYNEUTRAL_11
+        SpPalette::GREYNEUTRAL_12
     };
 
     let (pad_left, pad_right) = pane.row_insets(rect.width(), s);
     let cy = rect.center().y;
 
-    let icon_cx = rect.left() + pad_left + 10.0 * s;
+    let focus_shift = if matches!(pane, MenuPane::Root) {
+        3.0 * s * ((content_scale - 1.0) / 0.10).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let icon_cx = rect.left() + pad_left + 10.0 * s + focus_shift * (1.0 / 6.0);
     let icon_size = SpMetrics::MAIN_MENU_ICON_SIZE * s * content_scale;
     let icon_rect = Rect::from_center_size(pos2(icon_cx, cy), Vec2::splat(icon_size));
-    if !paint_icon(icon_rect) {
+    if !paint_icon(icon_rect) && !paint_steam_main_menu_icon(p, icon_rect, icon, fg, cutout_bg) {
         p.text(
             pos2(icon_cx, cy),
             Align2::CENTER_CENTER,
@@ -157,9 +384,14 @@ pub(super) fn paint_main_menu_row_face(
     };
     let badge_gap = if badge_w > 0.0 { 8.0 * s } else { 0.0 };
 
-    // Keep a single icon/label column through the focus animation. Give
-    // localized text the trailing gutter before reducing type or wrapping.
-    let label_x = rect.left() + pad_left + 30.0 * s;
+    // Keep a single icon/label column through the focus animation (x=60 idle, x=63 at 1.1x).
+    let label_x = rect.left()
+        + pad_left
+        + if matches!(pane, MenuPane::Root) {
+            36.0 * s + focus_shift
+        } else {
+            30.0 * s
+        };
     let size = SpTypography::MENU_ITEM * s * content_scale;
     let measured = paint::text_width(p, label, w::font_medium(size));
     let room = rect.right() - badge_w - badge_gap - label_x;
@@ -244,5 +476,53 @@ mod dark_tint_tests {
                 assert_eq!(fills, vec![(Color32::from_black_alpha(alpha), body.intersect(ancestor))]);
             }
         }
+    }
+
+    #[test]
+    fn root_rows_use_sharp_focus_distinct_active_vs_inactive_surface_and_filled_icons() {
+        let ctx = egui::Context::default();
+        let row = Rect::from_min_size(pos2(0.0, 200.0), vec2(240.0, 48.0));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+        // 1. Active + focused row ("Home") uses sharp r=0 + 20% white + 5px blue pill + filled house.
+        let mut active_out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_main_menu_row_face(
+                ui.painter(), row, MenuPane::Root, 1.0, "Home", "", icons::HOUSE,
+                false, true, false, true, 0.0, false, 1.1, |_| false,
+            );
+        });
+        active_out.textures_delta.clear();
+        assert!(active_out.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Rect(r) if r.rect == row && r.corner_radius == CornerRadius::ZERO
+                && r.fill == SpPalette::SURFACE_TRANSLUCENT_20)));
+        assert!(active_out.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Rect(r) if r.fill == SpPalette::BLUE_8
+                && (r.rect.width() - 5.0).abs() < 0.01
+                && (r.rect.height() - 26.5).abs() < 0.01
+                && r.corner_radius.nw == 0 && r.corner_radius.ne == 6)));
+        assert!(!active_out.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Text(t) if t.galley.job.text == icons::HOUSE)));
+
+        // 2. Inactive + focused row ("Settings") uses sharp r=0 + 10% white (#272C32 on #0E141B) + solid gear mesh.
+        let mut settings_out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_main_menu_row_face(
+                ui.painter(), row, MenuPane::Root, 1.0, "Settings", "", icons::GEAR,
+                false, false, false, true, 0.0, false, 1.1, |_| false,
+            );
+        });
+        settings_out.textures_delta.clear();
+        assert!(settings_out.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Rect(r) if r.rect == row && r.corner_radius == CornerRadius::ZERO
+                && r.fill == Color32::from_rgba_unmultiplied(255, 255, 255, 26))));
+        assert!(settings_out.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(_))));
+        assert!(!settings_out.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Text(t) if t.galley.job.text == icons::GEAR)));
+
+        // 3. Exposed backdrop rect helper clips strictly right of the panel.
+        let bounds = Rect::from_min_max(pos2(0.0, 57.0), pos2(1920.0, 1021.0));
+        assert_eq!(
+            launcher_exposed_backdrop_rect(bounds, 341.0),
+            Rect::from_min_max(pos2(341.0, 57.0), pos2(1920.0, 1021.0))
+        );
+        assert_eq!(launcher_exposed_backdrop_rect(bounds, f32::NAN), Rect::NOTHING);
     }
 }

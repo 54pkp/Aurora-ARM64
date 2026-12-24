@@ -7,6 +7,28 @@ pub(super) fn home_css_unit(scale: f32) -> f32 {
     scale * (1.42 / 1.50)
 }
 
+/// Single-1.42x SteamOS CSS scale for standard launcher chrome
+/// (`ui_text_scale_pct == 100`, non-high-contrast). Eliminates `user_scale=1.3`
+/// double-inflation (`71 -> 57px` header / `71 -> 59px` footer on 1080p) without
+/// ever shrinking smaller desktop scales or compact viewports.
+#[allow(dead_code, reason = "used by native chrome.rs; included by steam-ui-headless")]
+pub(super) fn steam_launcher_css_scale(
+    screen: Rect,
+    scale: f32,
+    pixels_per_point: f32,
+) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    if !primitives::rect_is_finite(screen)
+        || !pixels_per_point.is_finite()
+        || pixels_per_point <= 0.0
+    {
+        return s;
+    }
+    let unit = (screen.width() / 1920.0).min(screen.height() / 1080.0);
+    let reference_css = (unit * 1.42).max(pixels_per_point.recip());
+    s.min(reference_css)
+}
+
 // ---------- Bar Height Helpers (used by `mod.rs::frame`, `mod.rs::toast_metrics`, `chrome.rs`) ----------
 
 /// Scaled logical height of the `40px` SteamOS Top Bar, clamped to `25%` of `screen.height()`.
@@ -27,6 +49,22 @@ pub(crate) fn footer_height(screen: Rect, scale: f32) -> f32 {
     // Reserve the touch height in the layout itself on compact screens:
     // expanding only the interaction rectangle would steal hits above the bar.
     let natural = SpMetrics::FOOTER_HEIGHT * s;
+    let base = if screen.width() <= 720.0 { natural.max(paint::MIN_HIT_TARGET_PX) } else { natural };
+    let max_h = if screen.height().is_finite() && screen.height() > 0.0 {
+        screen.height() * 0.25
+    } else {
+        base
+    };
+    base.min(max_h).max(0.0)
+}
+
+/// Unified SteamOS `.BasicFooter` height (`41.5 CSS px * css_scale`, ~59px on 1080p)
+/// shared between `chrome.rs` and `menu.rs` so the Left Menu drawer bottom edge meets
+/// the translucent footer with zero gap or overlap.
+#[allow(dead_code, reason = "used by native chrome.rs and menu.rs; included by steam-ui-headless")]
+pub(crate) fn standard_launcher_footer_height(screen: Rect, css_scale: f32) -> f32 {
+    let s = primitives::sanitize_scale(css_scale);
+    let natural = 41.5 * s;
     let base = if screen.width() <= 720.0 { natural.max(paint::MIN_HIT_TARGET_PX) } else { natural };
     let max_h = if screen.height().is_finite() && screen.height() > 0.0 {
         screen.height() * 0.25
@@ -110,32 +148,43 @@ enum PageChrome {
     Community,
 }
 
-/// Visual projection of an already-routed surface. QAM has no underlying
-/// page chrome (search/options/glass), but shares native launcher status ink.
+/// Visual projection of an already-routed surface. QAM and Left Main Menu have
+/// no underlying page chrome (search/options/glass), but share modern native
+/// launcher status ink (fan Wi-Fi, solid bell, green charging battery, zero wattage).
 /// This does not grant focus, contacts, actions or a new backdrop transport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ChromeAppearance {
     page: Option<PageChrome>,
     launcher_qam: bool,
+    launcher_main_menu: bool,
 }
 
 impl From<Option<PageChrome>> for ChromeAppearance {
     fn from(page: Option<PageChrome>) -> Self {
-        Self { page, launcher_qam: false }
+        Self { page, launcher_qam: false, launcher_main_menu: false }
     }
 }
 
 impl ChromeAppearance {
     fn ordinary_launcher_qam() -> Self {
-        Self { page: None, launcher_qam: true }
+        Self { page: None, launcher_qam: true, launcher_main_menu: false }
+    }
+
+    #[allow(dead_code, reason = "used by native chrome.rs and shared headless glue")]
+    fn ordinary_launcher_main_menu() -> Self {
+        Self { page: None, launcher_qam: false, launcher_main_menu: true }
+    }
+
+    fn launcher_drawer(self) -> bool {
+        self.launcher_qam || self.launcher_main_menu
     }
 
     fn native(self) -> bool {
-        self.launcher_qam || self.page.is_some()
+        self.launcher_drawer() || self.page.is_some()
     }
 
     fn native_ink(self, opaque: bool) -> bool {
-        self.launcher_qam || (self.page.is_some() && !opaque)
+        self.launcher_drawer() || (self.page.is_some() && !opaque)
     }
 }
 
@@ -461,13 +510,53 @@ fn paint_home_top_search(p: &Painter, marks: HomeTopMarks) {
         5.4 * s, 2.3 * s, 4.0 * s, 7.2 * s);
 }
 
+fn paint_solid_top_gear(p: &Painter, center: Pos2, css: f32, ink: Color32) {
+    let u = css.max(0.5);
+    let r_in = 2.6 * u;
+    let r_out = 5.9 * u;
+    const SEGS: usize = 16;
+    let mut mesh = egui::Mesh::default();
+    for i in 0..SEGS {
+        let a = std::f32::consts::TAU * i as f32 / SEGS as f32;
+        let (sin, cos) = a.sin_cos();
+        mesh.colored_vertex(center + vec2(cos, sin) * r_in, ink);
+        mesh.colored_vertex(center + vec2(cos, sin) * r_out, ink);
+    }
+    for i in 0..SEGS {
+        let next = (i + 1) % SEGS;
+        let i0 = (2 * i) as u32;
+        let o0 = i0 + 1;
+        let i1 = (2 * next) as u32;
+        let o1 = i1 + 1;
+        mesh.add_triangle(i0, o0, o1);
+        mesh.add_triangle(i0, o1, i1);
+    }
+    let r_tooth_in = 5.3 * u;
+    let r_tooth_out = 8.4 * u;
+    let hw_in = 1.6 * u;
+    let hw_out = 1.3 * u;
+    for k in 0..8 {
+        let a = std::f32::consts::FRAC_PI_4 * k as f32;
+        let (sin, cos) = a.sin_cos();
+        let dir = vec2(cos, sin);
+        let perp = vec2(-sin, cos);
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(center + dir * r_tooth_in - perp * hw_in, ink);
+        mesh.colored_vertex(center + dir * r_tooth_out - perp * hw_out, ink);
+        mesh.colored_vertex(center + dir * r_tooth_out + perp * hw_out, ink);
+        mesh.colored_vertex(center + dir * r_tooth_in + perp * hw_in, ink);
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base, base + 2, base + 3);
+    }
+    p.add(egui::Shape::mesh(mesh));
+}
+
 fn paint_home_top_settings(p: &Painter, marks: HomeTopMarks, focused: bool) {
     if focused {
         p.rect_filled(marks.settings, primitives::corner_radius(4.0 * marks.css), SpPalette::FOCUS_BG);
     }
-    p.text(marks.settings.center(), Align2::CENTER_CENTER, icons::GEAR,
-        FontId::proportional(18.0 * marks.css),
-        if focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS });
+    let ink = if focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
+    paint_solid_top_gear(p, marks.settings.center(), marks.css, ink);
 }
 
 #[cfg(test)]
@@ -515,18 +604,23 @@ fn paint_top_bar_with_home_marks(
     let native_status = appearance.native_ink(opaque);
     let odin_home = odin == Some(PageChrome::Home) && native_status;
 
-    // 1. Dynamic backdrop: solid `#000000` when opaque, else scroll-faded `rgba(0,0,0,0.5)`.
-    if opaque {
+    // 1. Dynamic backdrop: SteamOS Left Menu dark scrim `rgba(0,0,0,0.80)` (matching
+    //    `home.steam-menu.home.png`), solid `#000000` when opaque (QAM / modal / HC),
+    //    else scroll-faded `rgba(0,0,0,0.5)`.
+    if appearance.launcher_main_menu {
+        p.rect_filled(layout.bar_rect, CornerRadius::ZERO, Color32::from_black_alpha(204));
+    } else if opaque {
         p.rect_filled(layout.bar_rect, CornerRadius::ZERO, SpPalette::FOOTER_QAM_BG);
     } else {
         paint_translucent_top_band(p, layout.bar_rect, state.bg_opacity);
     }
 
-    // 2. Left Search / Title container and uncovered Home Settings shortcut.
-    let home_marks = home_marks.filter(|_| odin_home);
+    // 2. Left Search / Title container and uncovered Home (or Left Menu over Home) Settings shortcut.
+    let home_marks = home_marks.filter(|_| odin_home || appearance.launcher_main_menu);
     if let Some((marks, _)) = home_marks.filter(|_| !state.search_focused && state.page_title.is_none()) {
         paint_home_top_search(p, marks);
-    } else if layout.search_rect.is_positive() && (odin_home || appearance.launcher_qam)
+    } else if layout.search_rect.is_positive()
+        && (odin_home || appearance.launcher_drawer() || (odin == Some(PageChrome::Settings) && !opaque))
         && !state.search_focused && state.page_title.is_none()
     {
         let slot = layout.search_rect;
@@ -562,7 +656,7 @@ fn paint_top_bar_with_home_marks(
     if layout.bell_rect.is_positive() {
         paint_bell_cell(
             p, layout.bell_rect, state.unread_notifications, state.bell_focused, s,
-            solid_native_status_bell(odin, opaque) || appearance.launcher_qam,
+            solid_native_status_bell(odin, opaque) || appearance.launcher_drawer(),
         );
     }
 
@@ -892,7 +986,7 @@ fn paint_wifi_icon(p: &Painter, rect: Rect, strength: u8, s: f32) {
 fn paint_odin_wifi_icon(p: &Painter, rect: Rect, strength: Option<u8>, s: f32) {
     // Three nested sector arcs plus the point: paint the four existing levels
     // and keep the disconnect slash. Never infer connectivity from the skin.
-    let side = rect.width().min(rect.height()) * 0.72;
+    let side = rect.width().min(rect.height()) * 0.78;
     let corner = rect.center() + vec2(-side * 0.44, side * 0.44);
     let known_strength = strength.map_or(0, |level| level.min(4));
     let ink = |level| if level <= known_strength {
@@ -900,10 +994,10 @@ fn paint_odin_wifi_icon(p: &Painter, rect: Rect, strength: Option<u8>, s: f32) {
     } else {
         SpPalette::GREYNEUTRAL_11.gamma_multiply(0.35)
     };
-    let sw = (1.7 * s).clamp(1.0, 3.1);
-    p.circle_filled(corner, (side * 0.068).max(1.0), ink(1));
+    let sw = (1.9 * s).clamp(1.1, 3.2);
+    p.circle_filled(corner, (side * 0.095).max(1.2), ink(1));
     for level in 2..=4 {
-        let radius = side * (0.30 + 0.27 * f32::from(level - 2));
+        let radius = side * (0.31 + 0.27 * f32::from(level - 2));
         let points = (0..=8).map(|i| {
             let angle = -std::f32::consts::FRAC_PI_2
                 + std::f32::consts::FRAC_PI_2 * (i as f32 / 8.0);
@@ -930,16 +1024,20 @@ fn paint_battery_indicator(p: &Painter, rect: Rect, percent: u8, charging: bool,
     } else {
         SpPalette::HIGH_EMPHASIS
     };
-    // Reference SVG: 25.5 by 22 CSS px. The horizontal mark is centered
-    // in its cell and retains the measured fill; no numeric text is emitted.
+    // Reference SVG: 25.5 by 22 CSS px. Crisp white shell + solid green inner fill
+    // + white charging lightning bolt; ZERO numeric percentage or wattage text.
     let u = home_css_unit(s).min(rect.width() / 28.0).min(rect.height() / 16.0);
     if u <= 0.0 { return; }
     let center = rect.center();
     let body = Rect::from_center_size(center - vec2(1.7 * u, 0.0), vec2(22.0, 13.5) * u);
-    let outline = if charging { fill_color } else { SpPalette::FIELD_LABEL };
+    let outline = if charging || pct > 20 {
+        SpPalette::HIGH_EMPHASIS
+    } else {
+        fill_color
+    };
     p.rect_stroke(body, primitives::corner_radius(2.0 * u),
-        Stroke::new(1.5 * u, outline), StrokeKind::Inside);
-    let cap = Rect::from_center_size(pos2(body.right() + 1.5 * u, center.y), vec2(2.5, 5.0) * u);
+        Stroke::new(1.7 * u, outline), StrokeKind::Inside);
+    let cap = Rect::from_center_size(pos2(body.right() + 1.6 * u, center.y), vec2(2.6, 5.4) * u);
     p.rect_filled(cap, primitives::corner_radius(u), outline);
     let inner = body.shrink(2.4 * u);
     if pct > 0 {
@@ -948,7 +1046,7 @@ fn paint_battery_indicator(p: &Painter, rect: Rect, percent: u8, charging: bool,
     }
     if charging {
         let q = |x, y| body.center() + vec2(x, y) * u;
-        let ink = if pct >= 65 { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
+        let ink = SpPalette::HIGH_EMPHASIS;
         let mut bolt = egui::Mesh::default();
         for xy in [(1.6, -5.0), (-3.2, 0.7), (-0.5, 0.7), (-1.4, 5.0), (3.4, -0.8), (0.7, -0.8)] {
             bolt.colored_vertex(q(xy.0, xy.1), ink);
@@ -1073,6 +1171,69 @@ fn launcher_qam_uses_native_status_but_preserves_opaque_backdrop_and_input_famil
                 if qam.wifi_rect.contains(points[0]) && qam.wifi_rect.contains(points[1])
                     && stroke.color == SpPalette::DESTRUCTIVE_RED)), slash);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn launcher_main_menu_uses_modern_status_cluster_zero_wattage_and_dynamic_glyphs() {
+    let mode = ChromeAppearance::ordinary_launcher_main_menu();
+    assert_eq!(mode.page, None);
+    assert!(mode.native());
+    assert!(mode.native_ink(true));
+    assert!(mode.native_ink(false));
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+    let scale = steam_launcher_css_scale(screen, 1.7665, 1.0);
+    assert!((scale - 1.42).abs() < 1e-4);
+    let layout = compute_top_bar_layout(screen, scale, false, false, false, true, mode);
+    let home = compute_top_bar_layout(screen, scale, false, false, false, true, Some(PageChrome::Home));
+    assert_eq!(layout, home);
+    for (family, expected) in [
+        (GlyphFamily::SteamDeck, SteamGlyph::Steam),
+        (GlyphFamily::Xbox, SteamGlyph::XboxGuide),
+        (GlyphFamily::PlayStation, SteamGlyph::Steam),
+        (GlyphFamily::Nintendo, SteamGlyph::Steam),
+        (GlyphFamily::Keyboard, SteamGlyph::KeyCap("Home")),
+    ] {
+        let menu = if family == GlyphFamily::Keyboard { SteamGlyph::KeyCap("Home") } else { SteamGlyph::Steam };
+        assert_eq!(footer_glyph(menu, family, mode, false), expected);
+    }
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let state = TopBarState {
+            bg_opacity: 0.0, opaque: true, page_title: None,
+            search_focused: false, home_edge_search: false, search_placeholder: "",
+            download_summary: None, download_focused: false, unread_notifications: 2,
+            bell_focused: false, is_recording: false, bluetooth_active: false,
+            wifi_strength: Some(4), battery_percent: Some(100), battery_charging: true,
+            clock_text: "2:35 AM", avatar_initials: "A", presence: UserPresence::Online,
+            avatar_focused: false, skip_avatar_fill: false,
+        };
+        paint_top_bar_with_home_marks(ui.painter(), &layout, &state, mode, None);
+    });
+    out.textures_delta.clear();
+    // SteamOS Left Menu dark translucent top scrim (rgba(0,0,0,0.80), matching golden)
+    // and unified ~59px launcher footer height.
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+        if r.rect == layout.bar_rect && r.fill == Color32::from_black_alpha(204))));
+    assert!((standard_launcher_footer_height(screen, scale) - 58.93).abs() < 0.05);
+    // Fan Wi-Fi (3 nested 9-point sector arcs), NOT legacy 4 vertical bars.
+    assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+        egui::Shape::Path(path) if path.points.len() == 9
+            && path.points.iter().all(|pt| layout.wifi_rect.contains(*pt)))).count(), 3);
+    // Solid bell silhouette + #1a9fff blue unread dot.
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(path)
+        if path.closed && path.fill == SpPalette::HIGH_EMPHASIS
+            && path.points.iter().all(|pt| layout.bell_rect.contains(*pt)))));
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c)
+        if c.fill == SpPalette::BLUE_8 && layout.bell_rect.contains(c.center))));
+    // Green charging battery + lightning bolt mesh, ZERO wattage or % text.
+    let bat = layout.battery_rect.unwrap();
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+        if r.fill == SpPalette::PLAY_GREEN && bat.contains_rect(r.rect))));
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m)
+        if m.vertices.len() == 6 && m.vertices.iter().all(|v| bat.contains(v.pos)))));
+    assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if t.galley.job.text.contains('W') || t.galley.job.text.contains('%'))));
 }
 
 #[cfg(test)]

@@ -409,6 +409,7 @@ fn chrome_high_contrast(bp: &mut BigPicture, ui: &Ui, steam_skin: bool) -> bool 
     let launcher_chrome = steam_skin && !bp.in_game()
         && (use_home_chrome(bp, false)
             || launcher_qam_chrome(bp, ui, steam_skin, false)
+            || launcher_main_menu_chrome(bp, ui, steam_skin, false)
             || (matches!(PageChrome::route(&page), Some(PageChrome::Library | PageChrome::Settings | PageChrome::Community))
                 && bp.menu.is_none() && bp.quick_access.is_none()
                 && bp.library_filter_drawer.is_none() && bp.game_gear_menu.is_none()
@@ -432,6 +433,53 @@ fn launcher_qam_chrome(bp: &BigPicture, ui: &Ui, steam_skin: bool, high_contrast
         && !bp.pin_modal_open() && !bp.is_lock_screen_active()
         && !bp.osk_open() && !bp.launch_dialog && !bp.guide_chord_sheet
         && bp.shortcut_picker.is_none() && !super::super::settings::settings_dropdown_visible(bp)
+}
+
+/// Ordinary launcher Left Steam Main Menu shares the modern SteamOS top/bottom
+/// status chrome (fan Wi-Fi, solid bell + blue dot, green charging battery,
+/// zero wattage, full-brightness status ink) instead of degrading to legacy
+/// 4-bar signal / hollow outline icons. Protected Power/confirm modals,
+/// in-game overlays, and high-contrast keep the protected policy.
+fn launcher_main_menu_chrome(bp: &BigPicture, ui: &Ui, steam_skin: bool, high_contrast: bool) -> bool {
+    steam_skin && !high_contrast && !bp.in_game()
+        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+        && PageChrome::route(&bp.page()).is_some()
+        && bp.menu.as_ref().is_some_and(super::super::menu::Menu::ordinary_launcher_chrome)
+        && bp.quick_access.is_none() && bp.library_filter_drawer.is_none() && bp.game_gear_menu.is_none()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && !bp.osk_open() && !bp.launch_dialog && !bp.guide_chord_sheet
+        && bp.shortcut_picker.is_none() && !super::super::settings::settings_dropdown_visible(bp)
+}
+
+fn standard_launcher_chrome_scale(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    screen: Rect,
+    scale: f32,
+    steam_skin: bool,
+    high_contrast: bool,
+) -> Option<f32> {
+    (steam_skin
+        && !high_contrast
+        && !bp.in_game()
+        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+        && bp.settings.ensure_accessibility_loaded().ui_text_scale_pct == 100)
+        .then(|| steam_launcher_css_scale(screen, scale, ui.ctx().pixels_per_point()))
+}
+
+fn drawer_chrome_appearance(
+    native_qam: bool,
+    native_main_menu: bool,
+    odin: Option<PageChrome>,
+) -> ChromeAppearance {
+    if native_qam {
+        ChromeAppearance::ordinary_launcher_qam()
+    } else if native_main_menu {
+        ChromeAppearance::ordinary_launcher_main_menu()
+    } else {
+        odin.into()
+    }
 }
 
 // Undo only the disabled-painter factor after focus registration. The
@@ -486,6 +534,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let battery_percent = bp.sys_status.battery_percent;
     let steam_skin = bp.is_steam_skin();
     let high_contrast = chrome_high_contrast(bp, ui, steam_skin);
+    let standard_chrome_s = standard_launcher_chrome_scale(bp, ui, screen, s, steam_skin, high_contrast);
+    let chrome_s = standard_chrome_s.unwrap_or(s);
     let home_edge_search = use_home_chrome(bp, high_contrast);
     let drawer_open = bp.quick_access.is_some()
         || bp.menu.is_some()
@@ -496,6 +546,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         || bp.game_gear_menu.is_some();
     let route_page = bp.page();
     let native_qam = launcher_qam_chrome(bp, ui, steam_skin, high_contrast);
+    let native_main_menu = launcher_main_menu_chrome(bp, ui, steam_skin, high_contrast);
+    let native_drawer = native_qam || native_main_menu;
     let sort_chrome = matches!(route_page, Page::Tab(Tab::Library))
         && bp.library_filter_drawer.as_ref().is_some_and(|d| d.is_sort_menu())
         && super::library::w201_sort_chrome_unit(ui, screen, s).is_some();
@@ -508,12 +560,12 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
 
     let mut layout = compute_top_bar_layout(
         screen,
-        s,
+        chrome_s,
         dl_summary.is_some(),
         is_recording,
         bt_active,
         battery_percent.is_some(),
-        if native_qam { ChromeAppearance::ordinary_launcher_qam() } else { odin.into() },
+        drawer_chrome_appearance(native_qam, native_main_menu, odin),
     );
 
     layout.search_rect = home_search_area(layout.bar_rect, layout.search_rect, home_edge_search);
@@ -590,8 +642,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         .animate_bool_with_time(top_search_id().with("expand"), search_hit.focused, expand_secs)
         .clamp(0.0, 1.0);
     let mut paint_layout = layout;
-    if search_hit.focused && !native_qam && expand_t < 0.999 {
-        let min_w = (36.0 * s).min(layout.search_rect.width());
+    if search_hit.focused && !native_drawer && expand_t < 0.999 {
+        let min_w = (36.0 * chrome_s).min(layout.search_rect.width());
         let cur_w = min_w + (layout.search_rect.width() - min_w) * expand_t;
         let rect = layout.search_rect;
         paint_layout.search_rect = if odin == Some(PageChrome::Library) {
@@ -611,22 +663,27 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         || bp.pin_modal_open()
         || bp.game_gear_menu.is_some();
     let focus_in_bar = search_hit.focused || gear_focused || dl_focused || bell_hit.focused || avatar_focused;
-    let bg_opacity = if focus_in_bar {
+    let page = bp.page();
+    let high_contrast = chrome_high_contrast(bp, ui, steam_skin);
+    let native_qam = native_qam && launcher_qam_chrome(bp, ui, steam_skin, high_contrast);
+    let native_main_menu = native_main_menu && launcher_main_menu_chrome(bp, ui, steam_skin, high_contrast);
+    let native_drawer = native_qam || native_main_menu;
+    let raw_bg_opacity = if focus_in_bar {
         1.0
     } else {
         (bp.header_bg_opacity / super::super::DEFAULT_HEADER_BG_OPACITY).clamp(0.0, 1.0)
     };
-
-    let page = bp.page();
-    let high_contrast = chrome_high_contrast(bp, ui, steam_skin);
-    let native_qam = native_qam && launcher_qam_chrome(bp, ui, steam_skin, high_contrast);
     let opaque = (is_chrome_opaque(&page, drawer_open, modal_open, high_contrast)
         || (matches!(page, Page::Settings) && odin != Some(PageChrome::Settings)))
-        && !properties_header_owns_fill(&page, drawer_open, modal_open, high_contrast, focus_in_bar, bg_opacity);
+        && !properties_header_owns_fill(&page, drawer_open, modal_open, high_contrast, focus_in_bar, raw_bg_opacity);
     let odin = odin.filter(|o| !matches!(o, PageChrome::Home | PageChrome::Settings)
         || (page == route_page && !opaque && !bp.osk_open()));
+    // Uncovered Settings keeps a transparent top header to y=0 over its two-column
+    // backdrop (#2B2D33 rail | #1A1C21 content) unless focus enters the top bar.
+    let uncovered_settings = odin == Some(PageChrome::Settings) && !opaque && !focus_in_bar;
+    let bg_opacity = if uncovered_settings { 0.0 } else { raw_bg_opacity };
 
-    let appearance = if native_qam { ChromeAppearance::ordinary_launcher_qam() } else { odin.into() };
+    let appearance = drawer_chrome_appearance(native_qam, native_main_menu, odin);
     let unread = f.app.state.notification_badge();
 
     // A Steam login (including Ethernet) tells us nothing about the radio.
@@ -671,14 +728,14 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let state = TopBarState {
         bg_opacity,
         opaque,
-        page_title: (matches!(route_page, Page::Settings) && opaque && !native_qam).then(|| t!("Settings")),
-        search_focused: search_hit.focused && !native_qam,
+        page_title: (matches!(route_page, Page::Settings) && opaque && !native_drawer).then(|| t!("Settings")),
+        search_focused: search_hit.focused && !native_drawer,
         home_edge_search,
         search_placeholder: t!("Search games"),
         download_summary,
-        download_focused: dl_focused && !native_qam,
+        download_focused: dl_focused && !native_drawer,
         unread_notifications: unread,
-        bell_focused: bell_hit.focused && !native_qam,
+        bell_focused: bell_hit.focused && !native_drawer,
         is_recording,
         bluetooth_active: bt_active,
         wifi_strength,
@@ -687,7 +744,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         clock_text,
         avatar_initials: &initials,
         presence,
-        avatar_focused: avatar_focused && !native_qam,
+        avatar_focused: avatar_focused && !native_drawer,
         skip_avatar_fill: true,
     };
 
@@ -700,12 +757,52 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         // input or transition opacity; timings/identity/radio data stay live.
         paint_layout.search_rect = Rect::NOTHING;
         restore_covered_status_ink(ui);
-    } else if native_qam {
+    } else if native_drawer {
+        // Left Menu & QAM top-bar icons paint above the dim/blur overlay at full
+        // brightness (luma=255), undoing only bar_ui's disabled alpha factor.
         restore_covered_status_ink(ui);
     }
     let p = ui.painter().clone();
-    paint_top_bar_with_home_marks(&p, &paint_layout, &state, appearance,
-        home_marks.map(|marks| (marks, gear_focused)));
+    let full_top_band = Rect::from_min_size(
+        screen.min,
+        vec2(screen.width(), header_height(screen, s).max(paint_layout.bar_rect.height())),
+    );
+    if uncovered_settings && full_top_band.is_positive() {
+        // Extend Settings' left rail (#2B2D33) and right pane (#1A1C21) cleanly to y=0
+        // under the transparent header, eliminating the opaque #0A0D10 top strip.
+        let rail_scale = standard_chrome_s
+            .and_then(|_| {
+                super::settings_paint::launcher_shell_metrics(
+                    screen,
+                    f.view,
+                    s,
+                    ui.ctx().pixels_per_point(),
+                    f.app.prefs.bigpicture_scale,
+                    1.06,
+                )
+            })
+            .map_or(s, |m| m.rail_scale);
+        let (rail, pane) = super::settings_paint::columns(
+            full_top_band,
+            super::settings_paint::rail_width(full_top_band.width(), rail_scale),
+        );
+        super::settings_paint::paint_columns(&p.with_clip_rect(full_top_band), rail, pane);
+    } else if state.opaque && !native_main_menu && full_top_band.bottom() > paint_layout.bar_rect.bottom() {
+        p.rect_filled(full_top_band, CornerRadius::ZERO, SpPalette::FOOTER_QAM_BG);
+    }
+    let passive_menu_home_marks = (native_main_menu && matches!(route_page, Page::Tab(Tab::Home)))
+        .then(|| {
+            home_top_marks(
+                paint_layout.bar_rect,
+                home_css_unit(paint_layout.status_unit),
+                paint_layout.search_rect.right(),
+            )
+        })
+        .flatten();
+    let marks_to_paint = home_marks
+        .map(|marks| (marks, gear_focused))
+        .or_else(|| passive_menu_home_marks.map(|marks| (marks, false)));
+    paint_top_bar_with_home_marks(&p, &paint_layout, &state, appearance, marks_to_paint);
 
     // Paint real square 32×32px avatar texture (fallback to `#2d323d` square + initials when unloaded).
     let avatar_url = me.and_then(|m| m.avatar_hash.as_deref())
@@ -714,9 +811,9 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let measured_status = appearance.native_ink(state.opaque);
     let av_rect = top_avatar_ink_rect(layout.avatar_rect, paint_layout.status_unit, measured_status);
     if av_rect.is_positive() {
-        let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+        let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * chrome_s);
         if !avatar_url.as_deref().is_some_and(|url| w::paint_cover(ui, av_rect, url, cr)) {
-            paint_avatar_fallback(&p, av_rect, &initials, s);
+            paint_avatar_fallback(&p, av_rect, &initials, chrome_s);
         }
         paint_top_avatar_presence(
             &p, av_rect, paint_layout.bar_rect, presence, paint_layout.status_unit, appearance.native(), measured_status,
@@ -875,9 +972,12 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
     let mut hints = hints;
     let steam_skin = bp.is_steam_skin();
     let high_contrast = chrome_high_contrast(bp, ui, steam_skin);
-    if launcher_qam_chrome(bp, ui, steam_skin, high_contrast) && !hints.iter().any(|(p, _)| *p == Press::Guide) {
-        // The QAM input host already routes Guide to open_menu. Expose the
-        // existing action, not the underlying page's focus/options.
+    if (launcher_qam_chrome(bp, ui, steam_skin, high_contrast)
+        || launcher_main_menu_chrome(bp, ui, steam_skin, high_contrast))
+        && !hints.iter().any(|(p, _)| *p == Press::Guide)
+    {
+        // Both QAM and Left Menu input hosts route Guide (toggle/close menu).
+        // Expose the dynamic controller Menu prompt without hardcoding a STEAM pill.
         hints.insert(0, (Press::Guide, t!("Menu").into()));
     }
 
@@ -933,7 +1033,16 @@ pub(crate) fn draw_footer_items(
     now: f64,
     hints: &[(Press, String)],
 ) {
-    let bar_h = footer_height(screen, s);
+    let steam_skin = bp.is_steam_skin();
+    let high_contrast = chrome_high_contrast(bp, ui, steam_skin);
+    let standard_footer_s = standard_launcher_chrome_scale(bp, ui, screen, s, steam_skin, high_contrast);
+    let footer_s = standard_footer_s.unwrap_or(s);
+    let bar_h = if let Some(css_s) = standard_footer_s {
+        // Unified SteamOS `.BasicFooter`: 41.5 CSS px * 1.42 = 58.93px (~59px, y=1021..1080).
+        standard_launcher_footer_height(screen, css_s)
+    } else {
+        footer_height(screen, s)
+    };
     let bar_rect = Rect::from_min_max(pos2(screen.left(), screen.bottom() - bar_h), screen.max);
     let family = bp.active_glyph_family(pad_mode);
     // Preserve physical A/B labels under the existing input preference.
@@ -975,8 +1084,6 @@ pub(crate) fn draw_footer_items(
         })
         .collect();
 
-    let steam_skin = bp.is_steam_skin();
-    let high_contrast = chrome_high_contrast(bp, ui, steam_skin);
     let drawer_open = bp.quick_access.is_some()
         || bp.menu.is_some()
         || bp.library_filter_drawer.is_some();
@@ -994,20 +1101,46 @@ pub(crate) fn draw_footer_items(
         || (matches!(page, Page::Settings) && odin != Some(PageChrome::Settings));
     let p = ui.painter().with_clip_rect(screen);
     let native_qam = launcher_qam_chrome(bp, ui, steam_skin, high_contrast);
+    let native_main_menu = launcher_main_menu_chrome(bp, ui, steam_skin, high_contrast);
     let home = use_home_chrome(bp, high_contrast);
+    if odin == Some(PageChrome::Settings) && !opaque {
+        let full_bottom = Rect::from_min_max(
+            pos2(screen.left(), screen.bottom() - footer_height(screen, s).max(bar_h)),
+            screen.max,
+        );
+        if full_bottom.is_positive() {
+            let rail_scale = standard_footer_s.map_or(s, |css_s| (s * 1.06).min(css_s));
+            let (rail, pane) = super::settings_paint::columns(
+                full_bottom,
+                super::settings_paint::rail_width(full_bottom.width(), rail_scale),
+            );
+            super::settings_paint::paint_columns(&p.with_clip_rect(full_bottom), rail, pane);
+        }
+    }
     let library_material = (odin == Some(PageChrome::Library) && !opaque
         && bp.steam_library_tab == super::library::LibraryTab::Installed && !bp.library_search_open)
         .then_some(super::library_backplate_paint::paint_live_library_footer_glass as fn(&Painter, Rect));
-    let hit_rects = if native_qam {
-        paint_footer_chrome_with_material(&p, bar_rect, &prompts, family, s, true, false,
-            ChromeAppearance::ordinary_launcher_qam(), None)
+    let hit_rects = if native_qam || native_main_menu {
+        // Translucent rgba(0,0,0,0.50) footer composite over the live drawer/backdrop
+        // (solid #000000 only in high-contrast), preserving dynamic controller glyphs.
+        paint_footer_chrome_with_material(
+            &p,
+            bar_rect,
+            &prompts,
+            family,
+            footer_s,
+            high_contrast,
+            false,
+            drawer_chrome_appearance(native_qam, native_main_menu, odin),
+            None,
+        )
     } else if home || odin.is_some() {
-        paint_footer_chrome_with_material(&p, bar_rect, &prompts, family, s, opaque, home, odin, library_material)
+        paint_footer_chrome_with_material(&p, bar_rect, &prompts, family, footer_s, opaque, home, odin, library_material)
     } else {
-        paint_footer_chrome(&p, bar_rect, &prompts, family, s, opaque)
+        paint_footer_chrome(&p, bar_rect, &prompts, family, footer_s, opaque)
     };
 
-    let min_target = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let min_target = (44.0 * footer_s).max(paint::MIN_HIT_TARGET_PX);
     for (i, &(hint_index, item_rect)) in hit_rects.iter().enumerate() {
         let Some((press, label)) = hints.get(hint_index) else {
             continue;
@@ -2237,6 +2370,65 @@ mod tests {
         }
         assert!(!properties_header_owns_fill(&Page::Settings, false, false, false, false, 0.0));
         assert!(!properties_header_owns_fill(&Page::Game(440), false, false, false, false, 0.0));
+    }
+
+    #[test]
+    fn tb0c_left_menu_top_bar_never_degrades_and_restores_full_brightness_ink() {
+        use crate::bigpicture::{menu::Menu, steam_skin_switch::ActiveSkin};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.menu = Some(Menu::new(0.0));
+        let mut eligible = false;
+        let mut disabled_restored_opacity = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            eligible = launcher_main_menu_chrome(&bp, ui, true, false);
+            assert!(!launcher_main_menu_chrome(&bp, ui, false, false), "AuroraDefault must not claim Steam chrome");
+            assert!(!launcher_main_menu_chrome(&bp, ui, true, true), "high-contrast keeps protected chrome");
+            let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
+            bar_ui.disable();
+            restore_covered_status_ink(&mut bar_ui);
+            disabled_restored_opacity = bar_ui.opacity();
+        });
+        out.textures_delta.clear();
+        assert!(eligible, "open Left Menu on Home must use unified SteamOS top-bar chrome");
+        assert!((disabled_restored_opacity - 1.0).abs() < 0.001, "covered status ink must restore to full luma=255");
+    }
+
+    #[test]
+    fn tb0c_left_menu_footer_uses_59px_translucent_bar_and_dynamic_controller_glyphs() {
+        use crate::bigpicture::{menu::Menu, steam_skin_switch::ActiveSkin};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.menu = Some(Menu::new(0.0));
+        let hints = vec![
+            (Press::Guide, t!("Menu").into()),
+            (Press::A, t!("Select").into()),
+            (Press::B, t!("Close").into()),
+        ];
+        // Simulate 1.7665 inflated Odin scale -> footer must still lock to ~59px (41.5 * 1.42)
+        // with translucent rgba(0,0,0,0.50) fill and NEVER hardcode a "STEAM" text pill on Xbox.
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            draw_footer_items(&mut bp, ui, 1.7665, screen, true, 1.0, &hints);
+        });
+        out.textures_delta.clear();
+        let shapes = collect_shapes(&out.shapes);
+        let bg = shapes.iter().find_map(|s| match s {
+            egui::Shape::Rect(r) if (r.rect.width() - 1920.0).abs() < 0.5 && r.rect.bottom() == 1080.0 => Some((r.rect, r.fill)),
+            _ => None,
+        }).expect("left menu footer background");
+        assert!((bg.0.height() - 41.5 * 1.42).abs() < 0.1, "expected ~58.93px footer, got {}", bg.0.height());
+        assert_eq!(bg.1, SpPalette::BAR_TRANSLUCENT_BG, "launcher drawer footer must composite rgba(0,0,0,0.50)");
+        let has_steam = shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.job.text == "STEAM"));
+        assert_eq!(
+            has_steam,
+            bp.active_glyph_family(true) == GlyphFamily::SteamDeck,
+            "STEAM text pill must only appear for SteamDeck family, never hardcoded"
+        );
     }
 
 }

@@ -395,6 +395,12 @@ impl Menu {
         self.view == View::Main && self.closing.is_none()
     }
 
+    /// Visual-only chrome eligibility for the Left Steam Main Menu drawer.
+    /// Power/confirmation modals and closing animations keep the covered/protected route.
+    pub(super) fn ordinary_launcher_chrome(&self) -> bool {
+        matches!(self.view, View::Main | View::RunningGame(_)) && self.closing.is_none()
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn on_home(&self) -> bool {
         self.view == View::Main && self.closing.is_none() && self.focus.current == Some(menu_id("home"))
@@ -898,14 +904,44 @@ pub(super) fn show_with_picture_scale(
         if matches!(menu.view, View::Main | View::RunningGame(_)) {
             let model = build_main_menu_model(bp, f.app, can_switch_windows);
             let is_ingame_drawer = bp.surface == super::PictureSurface::Drawer;
+            let standard_launcher = !is_ingame_drawer && {
+                let acc = bp.settings.ensure_accessibility_loaded();
+                !acc.high_contrast && acc.ui_text_scale_pct == 100
+            };
+            let full_screen = ui.max_rect();
+            let menu_scale = if standard_launcher {
+                steam_ui::main_menu::launcher_reference_scale(
+                    full_screen,
+                    picture_scale,
+                    ui.ctx().pixels_per_point(),
+                )
+            } else {
+                s
+            };
+            // Match the unified 59px launcher footer top edge on full-screen launcher frames
+            // even when `mod.rs` reserves an inflated legacy `hint_h` before single-1.42x glue.
+            let menu_screen = if standard_launcher
+                && full_screen.is_positive()
+                && screen.min == full_screen.min
+                && (screen.width() - full_screen.width()).abs() < 1.0
+                && full_screen.bottom() > screen.bottom()
+            {
+                let footer_h =
+                    steam_ui::chrome::standard_launcher_footer_height(full_screen, menu_scale);
+                let desired_bottom = (full_screen.bottom() - footer_h).max(screen.top());
+                Rect::from_min_max(screen.min, pos2(screen.right(), desired_bottom))
+            } else {
+                screen
+            };
             let idle_grid = if menu.view == View::Main && bp.surface == super::PictureSurface::Launcher
                 && model.running_game.is_none()
             {
-                steam_ui::main_menu::IdleLauncherGrid::responsive(ui.max_rect(), screen, picture_scale)
+                let grid_scale = if standard_launcher { menu_scale } else { picture_scale };
+                steam_ui::main_menu::IdleLauncherGrid::responsive(full_screen, menu_screen, grid_scale)
             } else {
                 None
             };
-            menu.draw_steam_main(ui, screen, s, e, now, active, is_ingame_drawer, &model, idle_grid)
+            menu.draw_steam_main(ui, menu_screen, menu_scale, e, now, active, is_ingame_drawer, &model, idle_grid)
                 .map(|target| map_main_menu_target(target, &f.app.state))
         } else {
             show_steam_modal(bp, &mut menu, ui, f, screen, picture_scale, e, focused, active, download, ready, &power, desktop_target.is_some())
@@ -3989,5 +4025,30 @@ mod power_tests {
             assert!((ingame.bounds.top() - 0.0).abs() < 0.01);
             assert!((screen.bottom() - ingame.bounds.bottom() - 40.0 * s).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn tb0c_left_menu_ordinary_launcher_chrome_gates_only_active_main_and_running_views() {
+        let mut menu = Menu::new(0.0);
+        assert!(menu.ordinary_launcher_chrome());
+        menu.set_view(View::RunningGame(570));
+        assert!(menu.ordinary_launcher_chrome());
+        for view in [
+            View::Power,
+            View::SystemPower,
+            View::ConfirmQuit,
+            View::ConfirmSignOut,
+            View::ConfirmStop(570),
+            View::ConfirmDesktop,
+            View::ConfirmLeave { from_power: true },
+            View::ConfirmSystem(PowerAction::Sleep),
+        ] {
+            menu.set_view(view);
+            assert!(!menu.ordinary_launcher_chrome(), "protected view {view:?} must not claim drawer chrome");
+        }
+        menu.set_view(View::Main);
+        assert!(menu.ordinary_launcher_chrome());
+        menu.closing = Some(1.0);
+        assert!(!menu.ordinary_launcher_chrome(), "closing menu must drop drawer chrome");
     }
 }

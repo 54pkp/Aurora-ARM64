@@ -24,7 +24,9 @@ use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette};
 use super::super::{Tab, menu, paint, ui_motion};
 use super::{chrome, primitives};
 pub(crate) use super::main_menu_row_paint::compute_main_menu_width;
-use super::main_menu_row_paint::{MenuPane, paint_launcher_dark_tint, paint_main_menu_row_face};
+use super::main_menu_row_paint::{
+    MenuPane, launcher_exposed_backdrop_rect, paint_launcher_dark_tint, paint_main_menu_row_face,
+};
 #[cfg(test)]
 use super::main_menu_row_paint::{menu_label_top, menu_trailing_inset};
 
@@ -153,6 +155,27 @@ pub(crate) fn compute_main_menu_layout(
         width: compute_main_menu_width(screen, s),
         row_height: paint::row_height(SpMetrics::MAIN_MENU_ITEM_HEIGHT, s),
     }
+}
+
+/// Single-1.42x SteamOS CSS scale for standard launcher Left Menu
+/// (`ui_text_scale_pct == 100`, non-high-contrast). Eliminates `user_scale=1.3`
+/// double-inflation (`423 -> 341px` drawer width, `84.7 -> 68.2px` row pitch)
+/// without shrinking smaller desktop scales or compact viewports.
+pub(crate) fn launcher_reference_scale(
+    screen: Rect,
+    scale: f32,
+    pixels_per_point: f32,
+) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    if !primitives::rect_is_finite(screen)
+        || !pixels_per_point.is_finite()
+        || pixels_per_point <= 0.0
+    {
+        return s;
+    }
+    let unit = (screen.width() / 1920.0).min(screen.height() / 1080.0);
+    let reference_css = (unit * 1.42).max(pixels_per_point.recip());
+    s.min(reference_css)
 }
 
 /// Idle launcher layout in logical points. The picture scale already includes
@@ -362,12 +385,13 @@ fn paint_menu_row(
             .unwrap_or(false)
     });
 
+    let emphasized = focused || (matches!(pane, MenuPane::Root) && row.active_route);
     let scale_t = if reduced_motion {
-        if focused { 1.0 } else { 0.0 }
+        if emphasized { 1.0 } else { 0.0 }
     } else {
         let raw = ui.ctx().animate_bool_with_time(
             row.id.with("sp-menu-scale"),
-            focused,
+            emphasized,
             SpMotion::ITEM_SCALE_SECS,
         );
         ui_motion::cubic_bezier_steam_focus(raw)
@@ -426,6 +450,26 @@ pub(crate) fn draw(
         0.0
     };
     let left_width = layout.width.min(layout.bounds.width() - right_width);
+    if !is_ingame_drawer && extent.is_finite() && extent > 0.0 {
+        let e = extent.clamp(0.0, 1.0);
+        let drawer_w = (left_width + right_width).min(layout.bounds.width());
+        let panel_right = (layout.bounds.left() + drawer_w * e)
+            .clamp(layout.bounds.left(), layout.bounds.right());
+        let exposed = launcher_exposed_backdrop_rect(layout.bounds, panel_right);
+        if exposed.is_positive() {
+            // Reuse QAM's proven root Glow two-pass Gaussian blur (`sigma = 6 CSS px`
+            // -> `~8.52-8.83px` at `1.42x`) strictly on the exposed right-hand canvas
+            // before painting the 0.70 dark dim and opaque `#0E141B` menu panel.
+            let blur_painter = ui.painter().with_clip_rect(layout.bounds);
+            super::modal_backdrop_gl::paint_launcher_qam_underlay(
+                &blur_painter,
+                exposed,
+                exposed.right(),
+                s,
+                e,
+            );
+        }
+    }
     let paint_scrim = if is_ingame_drawer {
         primitives::paint_standard_drawer_scrim
     } else {
@@ -438,6 +482,14 @@ pub(crate) fn draw(
     let viewport = Rect::from_min_size(panel.min, vec2(left_width, panel.height()));
     let body_clip = viewport.intersect(layout.bounds);
     let body_ui = menu::clipped_child(ui, viewport, body_clip);
+    if !running_panel && body_clip.is_positive() {
+        // Keep the root SteamOS Left Menu edge flush `#0E141B` without an inner bright border.
+        let seam = Rect::from_min_max(
+            pos2((viewport.right() - (1.5 * s).max(1.5)).max(viewport.left()), body_clip.top()),
+            pos2(viewport.right(), body_clip.bottom()),
+        );
+        body_ui.painter().rect_filled(seam, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+    }
 
     let idle_rows = build_idle_menu_rows(model);
     let pad_y = 12.0 * s;
@@ -792,9 +844,10 @@ mod tests {
         let ctx = egui::Context::default();
         for s in [1.0, 1.5] {
             let rect = Rect::from_min_size(pos2(12.0, 28.0), vec2(240.0, 46.0) * s);
-            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 paint_menu_row(ui, None, &entry, MenuPane::Root, rect, rect, s, false, None);
             });
+            out.textures_delta.clear();
             let mut title_right = None;
             let mut caret_left = None;
             for sh in &out.shapes {
@@ -1062,5 +1115,67 @@ mod tests {
         );
         out4.textures_delta.clear();
         assert_eq!(target_library, Some(MainMenuTarget::Tab(Tab::Library)));
+    }
+
+    #[test]
+    fn tb0c_launcher_reference_scale_locks_1080p_to_341px_and_68px_pitch_without_shrinking_720p() {
+        let fhd = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let locked = launcher_reference_scale(fhd, 1.7665, 1.0);
+        assert!((locked - 1.42).abs() < 1e-4);
+        let drawer = Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0, 1021.0));
+        let layout = compute_main_menu_layout(drawer, locked, false);
+        assert!((layout.width - 340.8).abs() < 0.1, "expected ~341px width, got {}", layout.width);
+        assert!((layout.row_height - 68.16).abs() < 0.1, "expected ~68.2px row pitch, got {}", layout.row_height);
+        assert!((layout.bounds.top() - 56.8).abs() < 0.1, "expected ~57px top inset, got {}", layout.bounds.top());
+
+        // 1353x761 @ DPR 1.42 stays 1.0 (340.8 physical px).
+        let ref_css = Rect::from_min_size(Pos2::ZERO, vec2(1920.0 / 1.42, 1080.0 / 1.42));
+        assert!((launcher_reference_scale(ref_css, 1.0, 1.42) - 1.0).abs() < 1e-4);
+
+        // 1280x720 desktop @ 1.0x is never shrunk below 1.0.
+        let hd = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        assert!((launcher_reference_scale(hd, 1.0, 1.0) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn tb0c_launcher_drawer_submits_right_hand_backdrop_blur_before_dark_dim() {
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let drawer = Rect::from_min_max(full.min, pos2(1920.0, 1021.0));
+        let model = sample_idle_model(MainMenuRoute::Home);
+        let scale = 1.42;
+        let body = compute_main_menu_bounds(drawer, scale, false);
+        let expected_exposed = Rect::from_min_max(
+            pos2(compute_main_menu_width(drawer, scale), body.top()),
+            body.max,
+        );
+
+        // 1. Launcher mode with Glow enabled emits a PaintCallback strictly on the right-hand
+        // exposed backdrop BEFORE the 0.70 dark dim rectangle.
+        let ctx = egui::Context::default();
+        let _backdrop = super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+            focus.begin_drawer(ui, None, false, |_| false, true);
+            let _ = draw(&mut focus, &mut scroll, ui, drawer, scale, 1.0, 0.0, true, false, false, &model, None);
+        });
+        out.textures_delta.clear();
+        let cb_idx = out.shapes.iter().position(|s| matches!(&s.shape,
+            egui::Shape::Callback(cb) if cb.rect == expected_exposed)).expect("missing right-hand blur callback");
+        let dim_idx = out.shapes.iter().position(|s| matches!(&s.shape,
+            egui::Shape::Rect(r) if r.rect == body && r.fill == egui::Color32::from_black_alpha(179)))
+            .expect("missing 0.70 dark dim");
+        assert!(cb_idx < dim_idx, "blur callback must run strictly before dark dim");
+
+        // 2. In-game drawer and zero-extent launcher must NOT emit a root blur callback.
+        for (in_game, extent) in [(true, 1.0), (false, 0.0)] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                focus.begin_drawer(ui, None, false, |_| false, true);
+                let _ = draw(&mut focus, &mut scroll, ui, drawer, scale, extent, 0.0, true, in_game, false, &model, None);
+            });
+            out.textures_delta.clear();
+            assert!(!out.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Callback(_))),
+                "unexpected blur callback for in_game={in_game}, extent={extent}");
+        }
     }
 }
