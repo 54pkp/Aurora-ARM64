@@ -2952,6 +2952,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
                 soundtrack,
                 last_played_unix: played.last,
                 never_played: played.never,
+                full_controller: game && e.owned.is_some_and(|o| o.categories.contains(&28)),
                 deck_badge: if soundtrack || !draw_deck_badges {
                     super::steam_ui::library::CapsuleDeckBadge::None
                 } else {
@@ -12423,6 +12424,7 @@ mod steam_skin_screens_tests {
                 last_played_unix: None,
                 never_played: false,
                 deck_badge: steam_capsule_deck_badge(deck),
+                full_controller: false,
             },
             playtime_mins: 0,
             size_bytes: 0,

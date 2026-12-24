@@ -132,6 +132,20 @@ impl LibraryTab {
         }
     }
 
+    fn recent_rail_category(self) -> gallery_paint::RecentRailCategory {
+        use gallery_paint::RecentRailCategory as C;
+        match self {
+            Self::GreatOnDeck => C::GreatOnDeck,
+            Self::AllGames => C::AllGames,
+            Self::Installed => C::Installed,
+            Self::Favorites => C::Favorites,
+            Self::RemotePlay => C::RemotePlay,
+            Self::Collections => C::Collections,
+            Self::NonSteam => C::NonSteam,
+            Self::Soundtracks => C::Soundtracks,
+        }
+    }
+
     /// Step cleanly through the currently visible tab slice (`delta = -1` for `LB`, `+1` for `RB`).
     pub(crate) fn step_visible(self, visible: &[Self], delta: isize) -> Self {
         if visible.is_empty() {
@@ -168,6 +182,8 @@ pub(crate) struct LibraryCapsuleItem {
     /// True only for confirmed zero playtime, never for missing account history.
     pub never_played: bool,
     pub deck_badge: CapsuleDeckBadge,
+    /// Positive Full Controller Support from the resolved app metadata.
+    pub full_controller: bool,
 }
 
 /// Source, active account, and durable collection id; the display name is never an identity.
@@ -973,11 +989,9 @@ fn draw_inner(
     // The measured rail needs the actual seven slots in source order.
     // Missing/extra live categories reflow through the ordinary painter.
     // Great On Deck retains the real model's label/count; it is not SteamOS compatibility.
-    let measured_rail = measured.filter(|_| visible_tabs.as_slice() == [
-        LibraryTab::GreatOnDeck, LibraryTab::AllGames, LibraryTab::Installed,
-        LibraryTab::Favorites, LibraryTab::Collections, LibraryTab::NonSteam, LibraryTab::Soundtracks,
-    ]).and_then(|unit| {
+    let measured_rail = measured.filter(|_| visible_tabs.len() == 7).and_then(|unit| {
         let tabs = std::array::from_fn(|i| gallery_paint::RailTab {
+            category: visible_tabs[i].recent_rail_category(),
             label: tab_items[i].label, count: tab_items[i].count,
         });
         // Keep dynamic translations and large counts legible. Do not hide
@@ -1900,7 +1914,7 @@ fn draw_capsule_grid(
         // Tiny status marks shouldn't punch sharp holes through the soft art
         // underneath the chooser. Restore them in the next ordinary frame.
         if spread == 0.0 {
-            paint_capsule_vector_badges(ui.painter(), shown, item, s);
+            paint_capsule_vector_badges(ui.painter(), shown, item, s, 0.0);
             if let Some(unix) = timestamp(item_idx) {
                 if let Some(unit) = measured {
                     let date = format_recent_card_date(unix, today);
@@ -1915,21 +1929,21 @@ fn draw_capsule_grid(
 
     // Pass 2: Paint FOCUSED `2:3` capsule LAST on top of neighbors (`1.04x` zoom + sheen + `.FocusRing`).
     if let Some(entry_idx) = focused_entry {
-        let (item_idx, rect, ref hit) = visible_cells[entry_idx];
+        let (item_idx, resting, ref hit) = visible_cells[entry_idx];
         let item = &model.games[item_idx];
         let sheen_e = if input.reduced_motion {
             1.0
         } else {
             ((input.now - bp.focus.changed_at) as f32 / 0.55).clamp(0.0, 1.0)
         };
-        let spread = backdrop.for_card(rect, clip);
+        let spread = backdrop.for_card(resting, clip);
         let rect = if spread == 0.0 {
-            inside_pixel_cover_input(rect, clip, hit.glow,
+            inside_pixel_cover_input(resting, clip, hit.glow,
                 paint::is_reduced_motion_ctx(ui.ctx()), ui.pixels_per_point())
-        } else { rect };
+        } else { resting };
         let ready_material = material.as_ref().filter(|(i, _, _)| *i == item_idx && spread == 0.0);
-        let shown = if let Some((_, _, capsule)) = ready_material {
-            let shown = primitives::sp_capsule_card_rect(rect, hit.glow, paint::is_reduced_motion_ctx(ui.ctx()));
+        let shown = if let Some((_, unit, capsule)) = ready_material {
+            let shown = gallery_paint::settled_recent_focus_rect(resting, *unit, input.reduced_motion);
             let shown = egui::emath::GuiRounding::round_to_pixels(shown, ui.pixels_per_point());
             gallery_paint::paint_recent_card_art(ui.painter(), shown, capsule.id(), capsule.size(), true);
             shown
@@ -1948,24 +1962,32 @@ fn draw_capsule_grid(
             )
         };
         if spread == 0.0 {
-            paint_capsule_vector_badges(ui.painter(), shown, item, s);
-            if let Some(unix) = timestamp(item_idx) {
-                let focus_date_h = date_h * (shown.width() / card_size.x);
-                if let Some(unit) = measured {
-                    let date = format_recent_card_date(unix, today);
-                    gallery_paint::paint_recent_date_strip(ui.painter(), shown, true, unit, Some(&date));
-                } else {
+            let painted = egui::emath::GuiRounding::round_to_pixels(shown, ui.pixels_per_point());
+            if let Some(unit) = measured {
+                let badges = gallery_paint::RecentBadgeState {
+                    controller_full: !item.soundtrack && item.full_controller,
+                    // We have no live SteamOS result or grouped-edition count.
+                    // Deck ratings, installation and friends are not equivalents.
+                    ..Default::default()
+                };
+                paint_capsule_vector_badges(ui.painter(), shown, item, s,
+                    badges.focused_right_reserve(painted, unit));
+                let date = timestamp(item_idx).map(|unix| format_recent_card_date(unix, today));
+                gallery_paint::paint_recent_card_decorations(ui.painter(), painted, unit,
+                    gallery_paint::RecentCardDecor {
+                        focused: true, show_rim: ready_material.is_some(), badges,
+                        date: date.as_deref(), reserve_date_strip: false,
+                    });
+            } else {
+                paint_capsule_vector_badges(ui.painter(), shown, item, s, 0.0);
+                if let Some(unix) = timestamp(item_idx) {
+                    let focus_date_h = date_h * (shown.width() / card_size.x);
                     paint_recent_date_strip(ui.painter(), shown, focus_date_h, unix, today, true, s,
                         reference.is_some() && quiet_portrait_edge && ui.is_enabled());
                 }
             }
-            // Registration includes the clickable caption. Decoration is strictly inside
-            // the *painted* cover for every column, even when a newly focused card zooms.
-            // Match `egui::Image::paint_at`'s pixel rounding so the rim sits on all four art edges.
-            let painted = egui::emath::GuiRounding::round_to_pixels(shown, ui.pixels_per_point());
-            if let Some((_, unit, _)) = ready_material {
-                gallery_paint::paint_recent_focus_rim(ui.painter(), painted, *unit);
-            } else {
+            if ready_material.is_none() {
+                // Fallback, accessibility and unsettled focus retain the ordinary ring.
                 paint_cover_focus(ui.painter(), painted, clip, s,
                     input.gallery_contrast.unwrap_or_else(|| is_high_contrast_ctx(ui.ctx())));
             }
@@ -2325,7 +2347,7 @@ fn paint_missing_game_title(p: &Painter, shown: Rect, title: &str, scale: f32, s
 }
 
 /// Paint minimal `16px` bottom-right status badges using 100% pure vector geometry.
-fn paint_capsule_vector_badges(p: &Painter, shown: Rect, item: &LibraryCapsuleItem, s: f32) {
+fn paint_capsule_vector_badges(p: &Painter, shown: Rect, item: &LibraryCapsuleItem, s: f32, right_reserve: f32) {
     if !primitives::rect_is_finite(shown) {
         return;
     }
@@ -2334,7 +2356,7 @@ fn paint_capsule_vector_badges(p: &Painter, shown: Rect, item: &LibraryCapsuleIt
     let margin = 8.0 * s;
     let badge_gap = 5.0 * s;
     let cy = shown.bottom() - margin - badge_r;
-    let mut cx = shown.right() - margin - badge_r;
+    let mut cx = shown.right() - margin - badge_r - right_reserve;
     let pill_bg = Color32::from_rgba_unmultiplied(6, 10, 14, 215);
     let stroke_w = (1.5 * s).clamp(1.2, 2.5);
 
@@ -4907,6 +4929,7 @@ mod tests {
                 never_played: false,
                 last_played_unix: None,
                 deck_badge: CapsuleDeckBadge::None,
+                full_controller: false,
             }
         }).collect();
         let (texture, waiting) = install_fixture_covers(&ctx, &[
@@ -4997,6 +5020,7 @@ mod tests {
                 never_played: false,
                 last_played_unix: None,
                 deck_badge: CapsuleDeckBadge::None,
+                full_controller: false,
             }
         }).collect();
         model.counts.all_games = model.games.len();
@@ -5294,6 +5318,7 @@ mod tests {
                 never_played: false,
                 last_played_unix: None,
                 deck_badge: CapsuleDeckBadge::Verified,
+                full_controller: false,
             },
             LibraryCapsuleItem {
                 app_id: 1145360,
@@ -5306,6 +5331,7 @@ mod tests {
                 never_played: false,
                 last_played_unix: None,
                 deck_badge: CapsuleDeckBadge::Playable,
+                full_controller: false,
             },
             LibraryCapsuleItem {
                 app_id: 367520,
@@ -5318,6 +5344,7 @@ mod tests {
                 never_played: false,
                 last_played_unix: None,
                 deck_badge: CapsuleDeckBadge::Unsupported,
+                full_controller: false,
             },
             LibraryCapsuleItem {
                 app_id: 1245620,
@@ -5330,6 +5357,7 @@ mod tests {
                 never_played: false,
                 last_played_unix: None,
                 deck_badge: CapsuleDeckBadge::None,
+                full_controller: false,
             },
         ]
     }
@@ -7222,6 +7250,7 @@ mod tests {
             soundtrack: true,
             never_played: false,
             last_played_unix: None,            deck_badge: CapsuleDeckBadge::None,
+            full_controller: false,
         }];
         let (_ost_cover, _) = install_fixture_covers(&ctx, &[(990001, FixtureArt::Ready, FixtureArt::Missing)]);
         let mut bp_ost = BigPicture::default();

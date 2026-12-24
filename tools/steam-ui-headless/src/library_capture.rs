@@ -31,6 +31,19 @@ const TABS: [Category; 7] = [Category::SteamOsCompatible, Category::AllGames,
     Category::Soundtracks];
 
 impl Category {
+    fn rail_category(self) -> gallery::RecentRailCategory {
+        use gallery::RecentRailCategory as C;
+        match self {
+            Self::SteamOsCompatible => C::SteamOsCompatible,
+            Self::AllGames => C::AllGames,
+            Self::Installed => C::Installed,
+            Self::Favorites => C::Favorites,
+            Self::Collections => C::Collections,
+            Self::NonSteam => C::NonSteam,
+            Self::Soundtracks => C::Soundtracks,
+        }
+    }
+
     fn label(self, lang: Lang) -> String {
         // Exact public LibraryTab_* values in steamui_schinese-json.js and
         // the captured tab DOM; do not substitute Aurora's generic labels.
@@ -207,6 +220,7 @@ pub(crate) fn paint_rail(p: &Painter, screen: Rect, canvas: CaptureCanvas, lang:
     let s = snapshot_scale(canvas);
     let labels = TABS.map(|category| category.label(lang));
     let tabs = std::array::from_fn(|i| gallery::RailTab {
+        category: TABS[i].rail_category(),
         label: &labels[i], count: state.counts[i].map(|count| count as usize),
     });
     gallery::paint_recent_rail(
@@ -221,13 +235,12 @@ impl LibraryCapture {
         self.recent_dates.get(index).copied().flatten().map(|date| date.label(lang))
     }
 
-    pub(crate) fn corner_count(self, index: usize) -> Option<u8> {
-        self.corner_badge_counts.get(index).copied().flatten()
-    }
-
-    pub(crate) fn badges(self) -> (bool, bool) {
-        (self.focused_badges[0] == Some(CAPTURED_LEFT_BADGE),
-         self.focused_badges[1] == Some(CAPTURED_RIGHT_BADGE))
+    pub(crate) fn badges(self, index: usize, focused: bool) -> gallery::RecentBadgeState {
+        gallery::RecentBadgeState {
+            controller_full: focused && self.focused_badges[0] == Some(CAPTURED_LEFT_BADGE),
+            steam_os_compatible: focused && self.focused_badges[1] == Some(CAPTURED_RIGHT_BADGE),
+            group_count: self.corner_badge_counts.get(index).copied().flatten(),
+        }
     }
 }
 

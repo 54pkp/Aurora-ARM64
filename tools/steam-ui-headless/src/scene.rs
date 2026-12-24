@@ -924,21 +924,16 @@ fn paint_bound_library(
             paint_capsule_resting_shadow(p, rect, CornerRadius::ZERO, unit);
         }
         gallery::paint_recent_card_art(p, rect, crate::fixture::id(slot), textures[slot].size(), index == 0);
-        if index == 0 {
-            if let Some(state) = captured {
-                gallery::paint_recent_focus_rim(p, rect, unit);
-                let (controller, compatible) = state.badges();
-                gallery::paint_focused_badges(p, rect, unit, controller, compatible);
-            } else {
-                p.rect_stroke(rect, 0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Outside);
-            }
+        let focused = index == 0;
+        if focused && captured.is_none() {
+            p.rect_stroke(rect, 0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Outside);
         }
-        if let Some(count) = captured.and_then(|state| state.corner_count(index)) {
-            gallery::paint_corner_count(p, rect, unit, count);
-        }
-        // Neutral strip geometry is visible even when no verified date is staged.
         let date = captured.and_then(|state| state.date_label(index, language));
-        gallery::paint_recent_date_strip(p, rect, index == 0, unit, date.as_deref());
+        gallery::paint_recent_card_decorations(p, rect, unit, gallery::RecentCardDecor {
+            focused, show_rim: captured.is_some(),
+            badges: captured.map(|state| state.badges(index, focused)).unwrap_or_default(),
+            date: date.as_deref(), reserve_date_strip: true,
+        });
     }
 }
 
