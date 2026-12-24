@@ -474,6 +474,29 @@ pub(crate) fn draw(
                 e,
             );
         }
+        // Extend the unified `<BackgroundGlass>` (`blur(8px)` + `rgba(0,0,0,0.70)`)
+        // cleanly behind the semi-transparent global bottom footer (`layout.bounds.bottom()..full.bottom()`)
+        // strictly disjoint from `layout.bounds` (zero double-darkening, zero opaque black cutoff).
+        let footer_band = super::modal_backdrop_paint::background_glass_footer_band(
+            layout.bounds,
+            ui.ctx().content_rect(),
+        );
+        if footer_band.is_positive() {
+            let footer_painter = ui.painter().with_clip_rect(footer_band);
+            super::modal_backdrop_gl::paint_launcher_side_drawer_blur(
+                &footer_painter,
+                footer_band,
+                LAUNCHER_BACKDROP_BLUR_CSS_PX,
+                s,
+                e,
+            );
+            super::modal_backdrop_paint::paint_background_glass_footer_dim(
+                &footer_painter,
+                footer_band,
+                super::modal_backdrop_paint::BACKGROUND_GLASS_DIM,
+                e,
+            );
+        }
     }
     let paint_scrim = if is_ingame_drawer {
         primitives::paint_standard_drawer_scrim
@@ -711,6 +734,22 @@ mod tests {
                 assert!(veils.is_empty());
             } else {
                 assert_eq!(veils, vec![(egui::Color32::from_black_alpha(alpha), body)]);
+            }
+            // Launcher mode extends `<BackgroundGlass>` strictly into the disjoint bottom
+            // footer strip (`y=680..720`) without double-darkening `body`; in-game never emits it.
+            let footer_band = Rect::from_min_max(pos2(0.0, 680.0), pos2(1280.0, 720.0));
+            let footer_veils: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect == footer_band => Some((r.fill, s.clip_rect)),
+                _ => None,
+            }).collect();
+            if in_game || alpha == 0 {
+                assert!(footer_veils.is_empty(), "in_game={in_game} alpha={alpha}");
+            } else {
+                assert_eq!(
+                    footer_veils,
+                    vec![(egui::Color32::from_black_alpha(alpha), footer_band)],
+                    "launcher footer band must receive single disjoint 0.70 BackgroundGlass dim"
+                );
             }
         }
     }

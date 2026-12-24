@@ -237,20 +237,39 @@ pub(super) fn draw(
         return (back.bottom() - top, Some(ViewLayoutIntent::Back));
     }
     y = back.bottom() + 12.0 * s;
+    let steam_skin = paint::is_steam_skin_ctx(ui.ctx());
     for (index, row) in snapshot.rows.iter().enumerate() {
         let size = (if row.section { 22.0 } else { 18.0 }) * s;
-        let color = if row.section { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_12 };
-        let text = paint::wrapped(p, pos2(left + 8.0 * s, y + 6.0 * s), &row.text,
-            w::font(size), color, (width - 16.0 * s).max(1.0), usize::MAX);
-        let rect = Rect::from_min_max(pos2(left, y), pos2(left + width, (text.bottom() + 6.0 * s).max(y + 44.0)));
+        let max_w = (width - 16.0 * s).max(1.0);
+        let text_pos = pos2(left + 8.0 * s, y + 6.0 * s);
+        let galley = p.layout(row.text.clone(), w::font(size), Color32::WHITE, max_w);
+        let rect = Rect::from_min_max(
+            pos2(left, y),
+            pos2(left + width, (text_pos.y + galley.size().y + 6.0 * s).max(y + 44.0)),
+        );
+        let mut focused_steam = false;
         if !row.section {
             // Register even if clipped, so the page's existing Focus scroll
             // can reveal every genuine binding without an edit affordance.
             let hit = focus.item(ui, scope.key(index + 1), rect, ui.clip_rect(), Place::Page);
             if hit.focused {
-                focus.ring_around(rect, 4.0 * s);
+                if steam_skin {
+                    p.rect_filled(rect, egui::CornerRadius::ZERO, SpPalette::FOCUS_BG);
+                    focus.hide_ring();
+                    focused_steam = true;
+                } else {
+                    focus.ring_around(rect, 4.0 * s);
+                }
             }
         }
+        let color = if focused_steam {
+            Color32::BLACK
+        } else if row.section {
+            SpPalette::HIGH_EMPHASIS
+        } else {
+            SpPalette::GREYNEUTRAL_12
+        };
+        paint::wrapped(p, text_pos, &row.text, w::font(size), color, max_w, usize::MAX);
         y = rect.bottom() + 4.0 * s;
     }
     (y - top, None)
@@ -346,5 +365,66 @@ mod tests {
             assert_eq!(result, expected);
         }
         assert_eq!(sheet, before);
+    }
+
+    #[test]
+    fn w94_b6_view_only_row_focus_guards_ring_behind_not_steam_skin() {
+        let sheet = ViewLayoutSnapshot::from_snapshot(
+            visit(),
+            "TUNIC",
+            &BindingChoice::Auto,
+            None,
+            None,
+            None,
+            "en",
+        )
+        .unwrap();
+        let old = visit();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 600.0));
+        for steam_skin in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    Id::unique("aurora_active_skin"),
+                    if steam_skin {
+                        crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode
+                    } else {
+                        crate::bigpicture::steam_skin_switch::ActiveSkin::AuroraDefault
+                    },
+                );
+            });
+            let mut focus = Focus::default();
+            focus.current = Some(old.key(2));
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    focus.begin(ui, None, false);
+                    let _ = draw(
+                        ui,
+                        &mut focus,
+                        10.0,
+                        0.0,
+                        340.0,
+                        1.0,
+                        old,
+                        &sheet,
+                        &BindingChoice::Auto,
+                        false,
+                        true,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            let has_focus_fill = output.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG && r.rect.width() >= 339.0)
+            });
+            let has_black_row_text = output.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.text().contains("TUNIC")
+                        && t.galley.job.sections.iter().any(|sec| sec.format.color == Color32::BLACK))
+            });
+            assert_eq!(has_focus_fill, steam_skin, "steam_skin={steam_skin}");
+            assert_eq!(has_black_row_text, steam_skin, "steam_skin={steam_skin}");
+        }
     }
 }

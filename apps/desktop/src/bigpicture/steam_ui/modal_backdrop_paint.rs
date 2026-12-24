@@ -168,6 +168,53 @@ pub(crate) fn paint_launcher_qam_backdrop(
     }
 }
 
+/// Full-width bottom strip occupied by the semi-transparent global `.BasicFooter`
+/// directly below `drawer_bounds` (`drawer_bounds.bottom() .. full_viewport.bottom()`).
+/// Returns `Rect::NOTHING` when `drawer_bounds` already reaches `full_viewport.bottom()`.
+#[allow(dead_code, reason = "shared by native main_menu and QAM BackgroundGlass; included by steam-ui-headless")]
+pub(crate) fn background_glass_footer_band(drawer_bounds: Rect, full_viewport: Rect) -> Rect {
+    if !drawer_bounds.is_finite()
+        || !full_viewport.is_finite()
+        || full_viewport.bottom() <= drawer_bounds.bottom() + 0.5
+    {
+        return Rect::NOTHING;
+    }
+    Rect::from_min_max(
+        egui::pos2(drawer_bounds.left(), drawer_bounds.bottom()),
+        egui::pos2(drawer_bounds.right(), full_viewport.bottom()),
+    )
+}
+
+/// Paint the single unified `<BackgroundGlass>` dim (`rgba(0,0,0,dim * extent)`) across
+/// the disjoint bottom `footer_band` behind a semi-transparent global footer, avoiding
+/// opaque black cutoffs and never double-darkening `drawer_bounds`.
+#[allow(dead_code, reason = "shared by native main_menu and QAM BackgroundGlass; included by steam-ui-headless")]
+pub(crate) fn paint_background_glass_footer_dim(
+    painter: &Painter,
+    footer_band: Rect,
+    dim: f32,
+    extent: f32,
+) {
+    if !footer_band.is_finite()
+        || !footer_band.is_positive()
+        || !dim.is_finite()
+        || !extent.is_finite()
+    {
+        return;
+    }
+    let e = extent.clamp(0.0, 1.0);
+    if e <= 0.0 {
+        return;
+    }
+    let clip = footer_band.intersect(painter.clip_rect());
+    let alpha = (255.0 * dim.clamp(0.0, 1.0) * e).round() as u8;
+    if alpha > 0 && clip.is_positive() {
+        painter
+            .with_clip_rect(clip)
+            .rect_filled(clip, 0.0, Color32::from_black_alpha(alpha));
+    }
+}
+
 /// Grow a bottom-left GL scissor by the kernel's input halo, clamped to the live framebuffer.
 #[allow(dead_code, reason = "shared native transport geometry and offline regression")]
 pub(crate) fn expand_scissor([x, y, dx, dy]: [i32; 4], [w, h]: [i32; 2], px: i32, py: i32) -> [i32; 4] {
@@ -580,6 +627,34 @@ fn qam_backdrop_helper_preserves_qa113_sigma_and_emits_blur_before_dim_veil() {
     assert!(cb_idx < dim_idx, "Gaussian blur must precede 0.70 dim veil");
 }
 
+#[test]
+fn w94_b6_background_glass_footer_band_is_disjoint_and_never_double_darkens() {
+    let full = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1920.0, 1080.0));
+    let drawer = Rect::from_min_max(egui::pos2(0.0, 57.0), egui::pos2(1920.0, 1022.0));
+    let band = background_glass_footer_band(drawer, full);
+    assert_eq!(band, Rect::from_min_max(egui::pos2(0.0, 1022.0), egui::pos2(1920.0, 1080.0)));
+    assert!(!band.intersect(drawer).is_positive(), "footer band must be disjoint from drawer_bounds");
+    assert_eq!(background_glass_footer_band(full, full), Rect::NOTHING);
+    assert_eq!(background_glass_footer_band(Rect::NOTHING, full), Rect::NOTHING);
+
+    let ctx = egui::Context::default();
+    for (extent, expected) in [(0.0, None), (0.5, Some(89)), (1.0, Some(179)), (f32::NAN, None)] {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+            paint_background_glass_footer_dim(ui.painter(), band, QAM_BACKDROP_DIM, extent);
+        });
+        out.textures_delta.clear();
+        let fills: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.rect == band => Some(r.fill),
+            _ => None,
+        }).collect();
+        assert_eq!(
+            fills,
+            expected.map(Color32::from_black_alpha).into_iter().collect::<Vec<_>>(),
+            "extent={extent}"
+        );
+    }
+}
+
 #[cfg(test)]
 #[allow(dead_code, reason = "shared pure-egui QAM painter verified alongside modal backdrop blur on Lane C")]
 #[path = "qam/panel_paint.rs"]
@@ -804,16 +879,49 @@ mod shared_chrome {
             pos2(screen.left(), screen.bottom() - footer_h),
             screen.max,
         );
+        // When `!opaque_bars`, `<BackgroundGlass>` (`blur + rgba(0,0,0,0.70/0.85)`) already
+        // dimmed the underlying semi-transparent footer band, so avoid laying down a second
+        // `0.50` veil or opaque `#000000` cutoff behind the footer prompts.
+        let footer_material: Option<fn(&Painter, Rect)> = (!opaque_bars).then_some(|_, _| {});
         let _ = paint_footer_chrome_with_material(
             &p.with_clip_rect(footer),
             footer,
             prompts,
             family,
             scale,
-            true,
+            opaque_bars,
             false,
             footer_appearance,
-            None,
+            footer_material,
+        );
+    }
+
+    /// Paint the Home lower reflection wash + snapped 1px `.BasicFooter` top hairline
+    /// used beneath `<BackgroundGlass>` in translucent overlay footer verification.
+    pub(super) fn paint_home_footer_wash_underlay(p: &Painter, footer_band: Rect) {
+        paint_home_footer_wash(&p.with_clip_rect(footer_band), footer_band);
+    }
+
+    pub(super) fn paint_unified_footer_hairline(p: &Painter, footer_band: Rect) {
+        let dpr = p.ctx().pixels_per_point();
+        let snapped_top = if dpr.is_finite() && dpr > 1.0 {
+            (footer_band.top() * dpr - 1e-4).ceil() / dpr
+        } else {
+            footer_band.top()
+        };
+        let hairline_h = if dpr.is_finite() && dpr > 0.0 {
+            1.0 / dpr
+        } else {
+            1.0
+        };
+        let hairline_rect = Rect::from_min_max(
+            pos2(footer_band.left(), snapped_top.min(footer_band.bottom())),
+            pos2(footer_band.right(), (snapped_top + hairline_h).min(footer_band.bottom())),
+        );
+        primitives::sp_footer_hairline(
+            &p.with_clip_rect(hairline_rect),
+            hairline_rect,
+            SpPalette::FOOTER_TOP_HAIRLINE,
         );
     }
 }
@@ -1284,8 +1392,44 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
             }
             Some(rgba)
         };
-        let home_rgba = load_raw_rgb(&out_dir.join("_home_underlay.rgb"))
+        let mut home_rgba = load_raw_rgb(&out_dir.join("_home_underlay.rgb"))
             .unwrap_or_else(|| vec![14u8; W * H * 4]);
+        let had_underlay = out_dir.join("_home_underlay.rgb").is_file();
+        if had_underlay {
+            // Production renders `<Header>` and `<BasicFooter>` ONCE above `<BackgroundGlass>`.
+            // `_home_underlay.rgb` is captured from `home-recents-textured.png` with Home's own
+            // top-bar marks (search `🔍` at x=1441..1462, gear at x=1493..1516, avatar at
+            // x=1848..1893) and controller footer prompts baked in. Strip those baked Home chrome
+            // overlays from clean same-row underlay pixels so overlaid QAM/Dropdown top bars never
+            // show a ghost double `🔍` and translucent footers never leak ghost Home prompts.
+            for y in 0..57usize {
+                for &(x0, x1) in &[(1436usize, 1524usize), (1844usize, 1900usize)] {
+                    for x in x0..x1 {
+                        let src = (y * W + (x - 96)) * 4;
+                        let dst = (y * W + x) * 4;
+                        let px = [
+                            home_rgba[src],
+                            home_rgba[src + 1],
+                            home_rgba[src + 2],
+                            home_rgba[src + 3],
+                        ];
+                        home_rgba[dst..dst + 4].copy_from_slice(&px);
+                    }
+                }
+            }
+            for y in 1022..H {
+                for x in 0..W {
+                    let src = (1020 * W + x) * 4;
+                    let dst = (y * W + x) * 4;
+                    // Home `.BasicFooter` applies 50% dim over clean `#0e141b` lower canvas
+                    // before `paint_home_footer_wash` adds the lower reflection wash.
+                    home_rgba[dst] = home_rgba[src] / 2;
+                    home_rgba[dst + 1] = home_rgba[src + 1] / 2;
+                    home_rgba[dst + 2] = home_rgba[src + 2] / 2;
+                    home_rgba[dst + 3] = 255;
+                }
+            }
+        }
 
         let perf_base = qam_panel_paint::PerformanceView {
             title: "性能",
@@ -1454,6 +1598,17 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
             std::fs::write(path, buf).expect("write verify PPM");
         };
 
+        // Unified `.BasicFooter` height (`41.5 CSS px`, snapped top at `y = 1022` on 1080p)
+        // matching `chrome_paint::standard_launcher_footer_height` and SteamOS goldens.
+        let basic_footer_top = (screen.bottom() - 41.5_f32).max(40.0);
+        let basic_footer_snapped_top = ((basic_footer_top * DPR - 1e-4).ceil()) / DPR;
+        let basic_footer_band = Rect::from_min_max(
+            pos2(screen.left(), basic_footer_snapped_top),
+            screen.max,
+        );
+        let mut prev_tab_l1428: Option<Vec<u8>> = None;
+        let mut prev_tab_foot57: Option<Vec<u8>> = None;
+
         for (name, clock_text, st) in [
             ("qam-quick-settings-default", "2:50 AM", make_qs(true, false)),
             ("qam-quick-settings-top", "12:25 PM", make_qs(false, true)),
@@ -1477,7 +1632,17 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
             v_inp.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(DPR);
             let mut v_out = verify_ctx.run_ui(v_inp, |ui| {
                 let geom = qam_panel_paint::compute_steam_qam_layout(screen, st.header_h, st.footer_h, 1.0, st.extent, st.is_ingame);
-                paint_launcher_qam_backdrop(ui.painter(), geom.bounds, geom.panel_rect.left(), 1.0, st.extent, |b| Some(Arc::new(b)));
+                // Keep `<BackgroundGlass>` disjoint across body (`y=40..basic_footer_snapped_top`)
+                // and `basic_footer_band` (`y=basic_footer_snapped_top..screen.bottom()`) so
+                // neither region is ever double-darkened, while preserving 0/255 cross-tab invariance.
+                let body_glass_bounds = Rect::from_min_max(
+                    geom.bounds.min,
+                    pos2(geom.bounds.right(), basic_footer_snapped_top.min(geom.bounds.bottom())),
+                );
+                paint_launcher_qam_backdrop(ui.painter(), body_glass_bounds, geom.panel_rect.left(), 1.0, st.extent, |b| Some(Arc::new(b)));
+                shared_chrome::paint_home_footer_wash_underlay(ui.painter(), basic_footer_band);
+                paint_background_glass_footer_dim(ui.painter(), basic_footer_band, QAM_BACKDROP_DIM, st.extent);
+                shared_chrome::paint_unified_footer_hairline(ui.painter(), basic_footer_band);
                 let _ = qam_panel_paint::paint_qam_overlay(ui.painter(), screen, 1.0, &st);
                 shared_chrome::paint_qam_shared_chrome(
                     ui.painter(),
@@ -1494,6 +1659,44 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
             let atl = Atlas::from_delta(&mut v_out.textures_delta);
             let pr = verify_ctx.tessellate(v_out.shapes, v_out.pixels_per_point);
             rasterize(&mut frame, &pr, &atl, DPR);
+            if had_underlay {
+                // Verify zero ghost double `🔍` in `y=10..48, x=1438..1468`.
+                let ghost_max = (10..48usize)
+                    .flat_map(|y| (1438..1468usize).map(move |x| (y * W + x) * 4))
+                    .map(|off| frame[off].max(frame[off + 1]).max(frame[off + 2]))
+                    .max()
+                    .unwrap_or(0);
+                assert!(ghost_max <= 25, "{name}: ghost search icon leaked in top bar (max={ghost_max})");
+                // Verify semi-transparent footer wash is active (not opaque `#000000`).
+                let mid_b = frame[(1050 * W + 960) * 4 + 2];
+                assert!(mid_b >= 10, "{name}: QAM footer collapsed to opaque black (b={mid_b})");
+            }
+            // Verify 0/255 bit-identical `L1428` blur and `foot57` wash across ALL 9 QAM tabs
+            // including Notifications & Plugins/Decky.
+            let mut l1428 = Vec::with_capacity(1428 * (1022 - 57) * 3);
+            for y in 57..1022usize {
+                for x in 0..1428usize {
+                    let off = (y * W + x) * 4;
+                    l1428.extend_from_slice(&frame[off..off + 3]);
+                }
+            }
+            if let Some(prev) = &prev_tab_l1428 {
+                assert_eq!(&l1428, prev, "{name}: L1428 BackgroundGlass diverged from other QAM tabs");
+            } else {
+                prev_tab_l1428 = Some(l1428);
+            }
+            let mut foot57 = Vec::with_capacity((1400 - 400) * (H - 1025) * 3);
+            for y in 1025..H {
+                for x in 400..1400usize {
+                    let off = (y * W + x) * 4;
+                    foot57.extend_from_slice(&frame[off..off + 3]);
+                }
+            }
+            if let Some(prev) = &prev_tab_foot57 {
+                assert_eq!(&foot57, prev, "{name}: foot57 wash diverged from other QAM tabs");
+            } else {
+                prev_tab_foot57 = Some(foot57);
+            }
             write_ppm(&out_dir.join(format!("{name}.ppm")), &frame);
         }
 
@@ -1509,8 +1712,11 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
             let mut v_inp = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
             v_inp.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(DPR);
             let mut v_out = verify_ctx.run_ui(v_inp, |ui| {
-                let bounds = Rect::from_min_max(pos2(0.0, 40.0), pos2(screen.right(), screen.bottom() - 39.0));
+                let bounds = Rect::from_min_max(pos2(0.0, 40.0), pos2(screen.right(), basic_footer_snapped_top));
                 paint_power_backdrop(ui.painter(), bounds, 1.0, 1.0, |b| Some(Arc::new(b)));
+                shared_chrome::paint_home_footer_wash_underlay(ui.painter(), basic_footer_band);
+                paint_background_glass_footer_dim(ui.painter(), basic_footer_band, D01_DIM, 1.0);
+                shared_chrome::paint_unified_footer_hairline(ui.painter(), basic_footer_band);
                 let _ = qam_panel_paint::paint_qam_dropdown_overlay(
                     ui.painter(),
                     bounds,

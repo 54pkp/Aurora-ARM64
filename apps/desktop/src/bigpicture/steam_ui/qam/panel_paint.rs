@@ -1831,8 +1831,15 @@ pub fn paint_qam_overlay(
         state.is_ingame,
     );
 
-    if state.paint_backdrop_veil {
+    if state.paint_backdrop_veil && !state.is_ingame {
         paint_qam_backdrop_veil(p, geom.exposed_backdrop, state.extent);
+        if screen.bottom() > geom.bounds.bottom() + 0.5 {
+            let footer_band = Rect::from_min_max(
+                pos2(geom.bounds.left(), geom.bounds.bottom()),
+                pos2(geom.bounds.right(), screen.bottom()),
+            );
+            paint_qam_backdrop_veil(p, footer_band, state.extent);
+        }
     }
     paint_qam_shell(p, &geom, s);
 
