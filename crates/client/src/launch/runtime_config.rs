@@ -2688,9 +2688,190 @@ fn canonical_safe_wrapper(word: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// Whether the legacy strict consent policy is selected.
+///
+/// Mirrors the Decky consent switch: unset, `0` and `false` are the product
+/// default (Steam-parity permissive launch wrappers); any other value keeps
+/// the original seven-word allowlist and strict environment checks.
+pub fn strict_consent() -> bool {
+    strict_consent_from_setting(std::env::var_os("AURORA_DECKY_STRICT_CONSENT").as_deref())
+}
+
+fn strict_consent_from_setting(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| {
+        v != std::ffi::OsStr::new("0") && v != std::ffi::OsStr::new("false")
+    })
+}
+
+/// Expand a leading `~/` in a wrapper command word for the default
+/// Steam-parity policy. The official launcher expands this form; the strict
+/// legacy allowlist never accepts it.
+pub(super) fn expand_default_wrapper_home(word: &str, home: Option<&str>) -> String {
+    let Some(home) = home else { return word.to_owned() };
+    if word == "~" {
+        return home.to_owned();
+    }
+    match word.strip_prefix("~/") {
+        Some(rest) => format!("{home}/{rest}"),
+        None => word.to_owned(),
+    }
+}
+
+fn frame_generation_flags(key: &str, value: &str, lsfg_on: &mut bool, vela_on: &mut bool) {
+    if (matches!(key, "DISABLE_LSFG_SGSR" | "DISABLE_LSFG_VK") && value == "0")
+        || (matches!(key, "ENABLE_LSFG_VK" | "ENABLE_LSFG") && value == "1")
+    {
+        *lsfg_on = true;
+    }
+    if (matches!(key, "ENABLE_VELA" | "VELA_ENABLED" | "VELA_FRAMEGEN") && value == "1")
+        || (key == "DISABLE_VELA" && value == "0")
+    {
+        *vela_on = true;
+    }
+}
+
 /// Validate per-game Launch Options (`VAR=val wrapper %command% args...`) without
 /// mutating saved user settings and without ever escalating to official Steam (`G02a`/`G05`).
+///
+/// Default mode (`AURORA_DECKY_STRICT_CONSENT` unset/`0`/`false`) matches Steam:
+/// any user or plugin `%command%` wrapper and its arguments are accepted, with
+/// only three hard guards (NUL/control characters, Steam recursion, and the
+/// LSFG + Vela frame-generation conflict). Setting
+/// `AURORA_DECKY_STRICT_CONSENT=1` selects the legacy seven-word allowlist and
+/// strict environment checks.
 pub fn validate_per_game_launch_options(
+    raw_options: &str,
+) -> Result<ParsedPerGameLaunchOptions, LaunchFailureDiagnostic> {
+    validate_per_game_launch_options_with_strict(raw_options, strict_consent())
+}
+
+/// Explicit policy-mode entry for callers/tests that must not depend on the
+/// process environment. `strict` selects the legacy seven-word allowlist.
+pub fn validate_per_game_launch_options_with_strict(
+    raw_options: &str,
+    strict: bool,
+) -> Result<ParsedPerGameLaunchOptions, LaunchFailureDiagnostic> {
+    if strict {
+        validate_per_game_launch_options_strict(raw_options)
+    } else {
+        let home = std::env::var("HOME").ok();
+        validate_per_game_launch_options_default(raw_options, home.as_deref())
+    }
+}
+
+/// Product-default Steam-parity validation: accept any user or plugin wrapper
+/// command and its arguments. Keep only three hard guards: NUL/control
+/// characters, `steam`/`steamwebhelper` recursion, and the LSFG + Vela conflict.
+fn validate_per_game_launch_options_default(
+    raw_options: &str,
+    home: Option<&str>,
+) -> Result<ParsedPerGameLaunchOptions, LaunchFailureDiagnostic> {
+    let invalid = |msg: &str| {
+        diagnose_ordinary_fault(
+            OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions,
+            Some(msg),
+        )
+    };
+    if raw_options.contains('\0') {
+        return Err(invalid(
+            "Launch Options contain a null character. Retype the options for this game and try again. Your settings were kept.",
+        ));
+    }
+    if raw_options.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(invalid(
+            "Launch Options contain control characters. Retype the options for this game and try again. Your settings were kept.",
+        ));
+    }
+    let parsed = super::UserOptions::parse(raw_options);
+    let mut lsfg_on = false;
+    let mut vela_on = false;
+
+    // Steam accepts ordinary environment assignments (including redirecting
+    // variables). In default mode only the frame-generation conflict flags
+    // are inspected here.
+    for (key, value) in &parsed.env {
+        frame_generation_flags(key, value, &mut lsfg_on, &mut vela_on);
+    }
+
+    let mut wrapper_out = Vec::with_capacity(parsed.wrapper.len());
+    let mut i = 0;
+    while i < parsed.wrapper.len() {
+        let word = &parsed.wrapper[i];
+        if matches!(word.as_str(), "env" | "/usr/bin/env" | "/bin/env") {
+            i += 1;
+            wrapper_out.push("/usr/bin/env".to_owned());
+            if parsed.wrapper.get(i).is_some_and(|w| w == "--") {
+                wrapper_out.push("--".to_owned());
+                i += 1;
+            }
+            while let Some((key, value)) = parsed.wrapper.get(i).and_then(|w| w.split_once('=')) {
+                if !super::is_env_name(key) {
+                    break;
+                }
+                frame_generation_flags(key, value, &mut lsfg_on, &mut vela_on);
+                wrapper_out.push(parsed.wrapper[i].clone());
+                i += 1;
+            }
+            continue;
+        }
+        if let Some((kind, canonical)) = canonical_safe_wrapper(word) {
+            i += 1;
+            if kind == "lsfg" {
+                lsfg_on = true;
+            } else if kind == "vela" {
+                vela_on = true;
+            }
+            wrapper_out.push(canonical.to_owned());
+            if kind == "mangohud" && parsed.wrapper.get(i).is_some_and(|w| w == "--dlsym") {
+                wrapper_out.push("--dlsym".to_owned());
+                i += 1;
+            }
+            continue;
+        }
+        if let Some((key, value)) = word
+            .split_once('=')
+            .filter(|(key, _)| super::is_env_name(key))
+        {
+            frame_generation_flags(key, value, &mut lsfg_on, &mut vela_on);
+        }
+        let base = word
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if matches!(
+            base.as_str(),
+            "steam" | "steam.exe" | "steam.sh" | "steamwebhelper" | "steamhost"
+        ) {
+            return Err(invalid(
+                "Steam cannot run as a launch wrapper. Review Launch Options. Your settings were kept.",
+            ));
+        }
+        match base.as_str() {
+            "lsfg-vk" | "lsfg" => lsfg_on = true,
+            "vela" | "vela-run" | "vela-launch" => vela_on = true,
+            _ => {}
+        }
+        wrapper_out.push(expand_default_wrapper_home(word, home));
+        i += 1;
+    }
+
+    if lsfg_on && vela_on {
+        return Err(invalid(
+            "Conflicting frame-generation or launch wrappers were requested. Review Launch Options and plugin settings. Your settings were kept.",
+        ));
+    }
+
+    Ok(ParsedPerGameLaunchOptions {
+        env: parsed.env,
+        wrapper: wrapper_out,
+        args: parsed.args,
+    })
+}
+
+/// Legacy strict policy: the original seven-word allowlist, strict env checks
+/// and the frame-generation conflict guard.
+fn validate_per_game_launch_options_strict(
     raw_options: &str,
 ) -> Result<ParsedPerGameLaunchOptions, LaunchFailureDiagnostic> {
     let invalid = |msg: &str| {
@@ -2725,17 +2906,7 @@ pub fn validate_per_game_launch_options(
     let mut lsfg_on = false;
     let mut vela_on = false;
     for (key, value) in &parsed.env {
-        if (matches!(key.as_str(), "DISABLE_LSFG_SGSR" | "DISABLE_LSFG_VK") && value == "0")
-            || (matches!(key.as_str(), "ENABLE_LSFG_VK" | "ENABLE_LSFG") && value == "1")
-        {
-            lsfg_on = true;
-        }
-        if (matches!(key.as_str(), "ENABLE_VELA" | "VELA_ENABLED" | "VELA_FRAMEGEN")
-            && value == "1")
-            || (key == "DISABLE_VELA" && value == "0")
-        {
-            vela_on = true;
-        }
+        frame_generation_flags(key, value, &mut lsfg_on, &mut vela_on);
     }
 
     let mut i = 0;
@@ -2762,17 +2933,7 @@ pub fn validate_per_game_launch_options(
                         "A launch variable could redirect the game. Check Launch Options and the session environment. Your settings were kept.",
                     ));
                 }
-                if (matches!(key, "DISABLE_LSFG_SGSR" | "DISABLE_LSFG_VK") && value == "0")
-                    || (matches!(key, "ENABLE_LSFG_VK" | "ENABLE_LSFG") && value == "1")
-                {
-                    lsfg_on = true;
-                }
-                if (matches!(key, "ENABLE_VELA" | "VELA_ENABLED" | "VELA_FRAMEGEN")
-                    && value == "1")
-                    || (key == "DISABLE_VELA" && value == "0")
-                {
-                    vela_on = true;
-                }
+                frame_generation_flags(key, value, &mut lsfg_on, &mut vela_on);
                 wrapper_out.push(parsed.wrapper[i].clone());
                 i += 1;
             }
@@ -3128,11 +3289,13 @@ mod tests {
     #[test]
     fn armada_libexec_validates_without_rewriting_or_weakening_legacy_paths() {
         const SYSTEM: &str = "/usr/libexec/armada/armada-game-launch";
-        let only = validate_per_game_launch_options(&format!("{SYSTEM} %command%")).unwrap();
+        // Legacy strict-mode behavior (AURORA_DECKY_STRICT_CONSENT=1).
+        let strict = |raw: &str| validate_per_game_launch_options_with_strict(raw, true);
+        let only = strict(&format!("{SYSTEM} %command%")).unwrap();
         assert_eq!(only.wrapper, [SYSTEM]);
         for (engine, canonical) in [("lsfg-vk", "/usr/bin/lsfg-vk"), ("vela", "/usr/bin/vela")] {
             let raw = format!(r#"MANGOHUD=1 {SYSTEM} {engine} %command% "slot two""#);
-            let prepared = validate_per_game_launch_options(&raw).unwrap();
+            let prepared = strict(&raw).unwrap();
             assert_eq!(prepared.wrapper, [SYSTEM, canonical]);
             assert_eq!(prepared.args, ["slot two"]);
             assert!(prepared.env.contains(&("MANGOHUD".into(), "1".into())));
@@ -3141,8 +3304,129 @@ mod tests {
         for bad in ["armada-game-launch", "/tmp/armada-game-launch",
                     "/usr/libexec/armada/../armada/armada-game-launch"] {
             assert!(canonical_safe_wrapper(bad).is_none());
-            assert!(validate_per_game_launch_options(&format!("{bad} %command%")).is_err());
+            assert!(strict(&format!("{bad} %command%")).is_err());
         }
+    }
+
+    #[test]
+    fn strict_consent_setting_matches_decky_consent_switch() {
+        use std::ffi::OsStr;
+        assert!(!strict_consent_from_setting(None));
+        for loose in ["0", "false"] {
+            assert!(!strict_consent_from_setting(Some(OsStr::new(loose))), "{loose}");
+        }
+        for strict in ["1", "true", "anything-else"] {
+            assert!(strict_consent_from_setting(Some(OsStr::new(strict))), "{strict}");
+        }
+    }
+
+    #[test]
+    fn strict_consent_keeps_the_legacy_seven_word_wrapper_allowlist() {
+        for raw in [
+            "vela-launch %command%",
+            "~/.local/share/vela/bin/vela-launch %command%",
+            "gamescope %command%",
+            "/home/armada/mods/wrap.sh --fast %command%",
+            "LD_PRELOAD=/tmp/hook.so %command%",
+        ] {
+            assert!(
+                validate_per_game_launch_options_with_strict(raw, true).is_err(),
+                "{raw}"
+            );
+        }
+        // The original allowlisted wrappers and conflict rule are unchanged.
+        assert!(validate_per_game_launch_options_with_strict(
+            "/usr/libexec/armada/armada-game-launch gamemoderun %command%",
+            true,
+        )
+        .is_ok());
+        assert!(validate_per_game_launch_options_with_strict("lsfg-vk vela %command%", true).is_err());
+    }
+
+    #[test]
+    fn default_mode_accepts_vela_launch_and_arbitrary_wrappers() {
+        let home = Some("/home/fixture");
+        let sora = "~/.local/share/vela/bin/vela-launch /usr/libexec/armada/armada-game-launch %command% -novid";
+        let parsed = validate_per_game_launch_options_default(sora, home).unwrap();
+        assert_eq!(
+            parsed.wrapper,
+            [
+                "/home/fixture/.local/share/vela/bin/vela-launch",
+                "/usr/libexec/armada/armada-game-launch",
+            ]
+        );
+        assert_eq!(parsed.args, ["-novid"]);
+
+        let gamescope = validate_per_game_launch_options_default(
+            "gamescope -W 1920 -H 1080 -- %command% --fullscreen",
+            home,
+        )
+        .unwrap();
+        assert_eq!(
+            gamescope.wrapper,
+            ["gamescope", "-W", "1920", "-H", "1080", "--"]
+        );
+        assert_eq!(gamescope.args, ["--fullscreen"]);
+
+        let custom = validate_per_game_launch_options_default(
+            "/home/armada/.local/share/mods/wrapper.sh --fast %command%",
+            home,
+        )
+        .unwrap();
+        assert_eq!(
+            custom.wrapper,
+            ["/home/armada/.local/share/mods/wrapper.sh", "--fast"]
+        );
+
+        let env = validate_per_game_launch_options_default(
+            "LD_PRELOAD=/tmp/hook.so PATH=/tmp/bin ENABLE_VELA=1 %command%",
+            home,
+        )
+        .unwrap();
+        assert!(env.env.contains(&("LD_PRELOAD".into(), "/tmp/hook.so".into())));
+        assert!(env.env.contains(&("PATH".into(), "/tmp/bin".into())));
+        // The mode is explicit: the same input is accepted only by the default policy.
+        assert!(validate_per_game_launch_options_with_strict("gamescope %command%", true).is_err());
+        assert!(validate_per_game_launch_options_with_strict("gamescope %command%", false).is_ok());
+    }
+
+    #[test]
+    fn default_mode_keeps_only_the_three_hard_guards() {
+        let home = Some("/home/fixture");
+        // 1. NUL and control characters.
+        for raw in [
+            "foo\0bar %command%",
+            "foo\u{1}bar %command%",
+            "ENABLE_VELA=1\n%command%",
+        ] {
+            assert!(validate_per_game_launch_options_default(raw, home).is_err(), "{raw:?}");
+        }
+        // 2. Steam / steamwebhelper recursion.
+        for raw in [
+            "steam %command%",
+            "/usr/bin/steamwebhelper %command%",
+            "env steam %command%",
+            "/usr/bin/steam.sh %command%",
+        ] {
+            assert!(validate_per_game_launch_options_default(raw, home).is_err(), "{raw}");
+        }
+        // 3. LSFG + Vela frame-generation conflict, from env or wrapper names.
+        for raw in [
+            "ENABLE_LSFG_VK=1 ENABLE_VELA=1 %command%",
+            "lsfg-vk vela %command%",
+            "env DISABLE_LSFG_SGSR=0 ENABLE_VELA=1 %command%",
+            "lsfg-vk ~/.local/share/vela/bin/vela-launch %command%",
+            "lsfg-vk /usr/bin/vela-run %command%",
+        ] {
+            assert!(validate_per_game_launch_options_default(raw, home).is_err(), "{raw}");
+        }
+        // A single frame-generation engine is not a conflict.
+        assert!(validate_per_game_launch_options_default(
+            "~/.local/share/vela/bin/vela-launch %command%",
+            home,
+        )
+        .is_ok());
+        assert!(validate_per_game_launch_options_default("lsfg-vk %command%", home).is_ok());
     }
 
     #[test]
@@ -4565,7 +4849,8 @@ mod tests {
             "FOO=bar\0baz %command%",
             "env BAD-KEY=1 %command%",
         ] {
-            let diag = validate_per_game_launch_options(bad_opts).unwrap_err();
+            // Legacy strict-mode behavior (AURORA_DECKY_STRICT_CONSENT=1).
+            let diag = validate_per_game_launch_options_with_strict(bad_opts, true).unwrap_err();
             assert_eq!(
                 diag.fault,
                 OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions,

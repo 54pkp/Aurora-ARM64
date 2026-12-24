@@ -536,6 +536,31 @@ pub(super) fn detect_user_conflict(env: &[(String, String)], wrapper: &[String])
     check_internal_signals(user_prefix_signals(env, wrapper))
 }
 
+/// Default-mode frame-generation signals. Unlike `user_prefix_signals` this
+/// also recognizes arbitrary plugin wrapper paths by their exact executable
+/// name (e.g. `~/.local/share/vela/bin/vela-launch`), while keeping the
+/// existing environment-flag semantics.
+fn permissive_user_signals(env: &[(String, String)], wrapper: &[String]) -> FrameGenSignals {
+    let pairs = env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .chain(
+            wrapper
+                .iter()
+                .filter_map(|word| word.split_once('='))
+                .filter(|(key, _)| is_env_name(key)),
+        );
+    let mut sig = signals_from_env(pairs);
+    for word in wrapper {
+        match wrapper_base_name(word).as_str() {
+            "lsfg-vk" | "lsfg" => sig.lsfg_on = true,
+            "vela" | "vela-run" | "vela-launch" => sig.vela_on = true,
+            _ => {}
+        }
+    }
+    sig
+}
+
 fn quote_word(word: &str) -> String {
     if word.is_empty() {
         return "\"\"".into();
@@ -616,14 +641,7 @@ pub fn compose_shortcut_launch(
 // Validate the same quote grammar that UserOptions::parse uses. Do not reinterpret
 // backslashes or an option without %command% as an environment assignment.
 fn validated_user_options(raw: &str) -> Result<UserOptions, &'static str> {
-    let mut quote = None;
-    for ch in raw.chars() {
-        if ch == '\0' { return Err(INVALID_TEXT); }
-        if ch.is_control() && ch != '\t' { return Err(BAD_EDIT); }
-        if quote == Some(ch) { quote = None; }
-        else if quote.is_none() && matches!(ch, '\'' | '"') { quote = Some(ch); }
-    }
-    if quote.is_some() { return Err(BAD_EDIT); }
+    scan_option_text(raw)?;
     let options = UserOptions::parse(raw);
     let n = known_prefix(&options.wrapper);
     // Only a recognized MangoHud prefix can own this flag. The game and an
@@ -633,6 +651,39 @@ fn validated_user_options(raw: &str) -> Result<UserOptions, &'static str> {
         return Err(DUPLICATE_HUD_FLAG);
     }
     Ok(options)
+}
+
+fn scan_option_text(raw: &str) -> Result<(), &'static str> {
+    let mut quote = None;
+    for ch in raw.chars() {
+        if ch == '\0' { return Err(INVALID_TEXT); }
+        if ch.is_control() && ch != '\t' { return Err(BAD_EDIT); }
+        if quote == Some(ch) { quote = None; }
+        else if quote.is_none() && matches!(ch, '\'' | '"') { quote = Some(ch); }
+    }
+    if quote.is_some() { return Err(BAD_EDIT); }
+    Ok(())
+}
+
+/// Default-mode parser: same quote/control grammar, but no legacy allowlist or
+/// duplicate-HUD rejection. Only the three hard guards apply later.
+fn permissive_options(raw: &str) -> Result<UserOptions, &'static str> {
+    scan_option_text(raw)?;
+    Ok(UserOptions::parse(raw))
+}
+
+fn wrapper_base_name(word: &str) -> String {
+    word.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+fn is_steam_wrapper(word: &str) -> bool {
+    matches!(
+        wrapper_base_name(word).as_str(),
+        "steam" | "steam.exe" | "steam.sh" | "steamwebhelper" | "steamhost"
+    )
 }
 
 fn compose_launch_inner(
@@ -921,11 +972,78 @@ pub(super) fn checked_composition(
     check_for_session(composed.into(), trusted, gamemode_delegates, dedicated).map_err(String::from)
 }
 
+/// Product-default (`AURORA_DECKY_STRICT_CONSENT` unset/`0`/`false`) launch
+/// wrapper policy, matching official Steam: accept arbitrary user and plugin
+/// `%command%` wrappers and arguments. Keep only three hard guards: NUL/control
+/// characters, Steam recursion, and the LSFG + Vela conflict.
+fn permissive_prepare_with_home(
+    user: &str,
+    plugins: &PluginLaunchSpec,
+    dedicated: bool,
+    home: Option<&str>,
+) -> Result<UserOptions, String> {
+    let mut parsed = permissive_options(user).map_err(String::from)?;
+    for word in &parsed.wrapper {
+        if is_steam_wrapper(word) {
+            return Err(STEAM.into());
+        }
+    }
+    let user_sig = permissive_user_signals(&parsed.env, &parsed.wrapper);
+    let explicit: BTreeSet<&str> = parsed.env.iter().map(|(key, _)| key.as_str()).collect();
+    let plugin_sig = FrameGenSignals::from_plugins(plugins, &explicit);
+    let combined = user_sig.combined(plugin_sig);
+    if combined.lsfg_on && combined.vela_on {
+        return Err(CONFLICT.into());
+    }
+
+    for word in &mut parsed.wrapper {
+        *word = super::runtime_config::expand_default_wrapper_home(word, home);
+    }
+
+    // An arbitrary wrapper (such as Vela's `~/.../vela-launch`) already
+    // satisfies the same frame-generation engine; do not prepend a second one.
+    let mut effective_plugins = plugins.clone();
+    if user_sig.vela_on && effective_plugins.framegen == FrameGenPlugin::Vela {
+        effective_plugins.framegen = FrameGenPlugin::None;
+    }
+    if user_sig.lsfg_on && effective_plugins.framegen == FrameGenPlugin::LsfgVk {
+        effective_plugins.framegen = FrameGenPlugin::None;
+    }
+    if effective_plugins == PluginLaunchSpec::default() {
+        return Ok(parsed);
+    }
+
+    // Compose plugin choices with the saved options in the existing permissive
+    // (non-Steam-strict) form: unknown wrapper commands become a custom tail
+    // that is preserved verbatim instead of being rejected by the allowlist.
+    let composed = compose_launch_inner(user, &effective_plugins, dedicated, false)
+        .map_err(|error| error.to_string())?;
+    let mut out: UserOptions = composed.into();
+    for word in &mut out.wrapper {
+        *word = super::runtime_config::expand_default_wrapper_home(word, home);
+    }
+    Ok(out)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn permissive_prepare(
+    user: &str,
+    plugins: &PluginLaunchSpec,
+    dedicated: bool,
+) -> Result<UserOptions, String> {
+    let home = std::env::var("HOME").ok();
+    permissive_prepare_with_home(user, plugins, dedicated, home.as_deref())
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn prepare(user: &str, plugins: &PluginLaunchSpec, player_shortcut: bool) -> Result<UserOptions, String> {
     use std::{os::unix::fs::MetadataExt, path::Path};
+    let dedicated = super::odin_display::is_dedicated_wayland_session();
+    if !super::runtime_config::strict_consent() {
+        return permissive_prepare(user, plugins, dedicated);
+    }
     checked_composition(
-        user, plugins, player_shortcut, super::odin_display::is_dedicated_wayland_session(),
+        user, plugins, player_shortcut, dedicated,
         |program| {
             let path = Path::new(program);
             path.canonicalize().is_ok_and(|p| p == path)
@@ -1995,5 +2113,127 @@ mod tests {
         // Standalone vela-launch without conflicting env/wrappers is conflict-free.
         let clean = UserOptions::parse("vela-launch %command%");
         assert_eq!(detect_user_conflict(&clean.env, &clean.wrapper), Ok(()));
+    }
+
+    #[test]
+    fn default_mode_accepts_vela_launch_tilde_path_and_arbitrary_wrappers() {
+        let home = Some("/home/fixture");
+        let sora = "~/.local/share/vela/bin/vela-launch /usr/libexec/armada/armada-game-launch %command% -novid";
+        let prepared = permissive_prepare_with_home(sora, &PluginLaunchSpec::default(), false, home).unwrap();
+        assert_eq!(
+            prepared.wrapper,
+            [
+                "/home/fixture/.local/share/vela/bin/vela-launch",
+                "/usr/libexec/armada/armada-game-launch",
+            ]
+        );
+        assert_eq!(prepared.args, ["-novid"]);
+
+        let gamescope = permissive_prepare_with_home(
+            "gamescope -W 1920 -H 1080 -- %command% --fullscreen",
+            &PluginLaunchSpec::default(),
+            false,
+            home,
+        )
+        .unwrap();
+        assert_eq!(gamescope.wrapper, ["gamescope", "-W", "1920", "-H", "1080", "--"]);
+        assert_eq!(gamescope.args, ["--fullscreen"]);
+
+        let custom = permissive_prepare_with_home(
+            "/home/fixture/.local/share/mods/wrapper.sh --fast %command%",
+            &PluginLaunchSpec::default(),
+            false,
+            home,
+        )
+        .unwrap();
+        assert_eq!(custom.wrapper, ["/home/fixture/.local/share/mods/wrapper.sh", "--fast"]);
+
+        let env = permissive_prepare_with_home(
+            "LD_PRELOAD=/tmp/hook.so PATH=/tmp/bin ENABLE_VELA=1 %command%",
+            &PluginLaunchSpec::default(),
+            false,
+            home,
+        )
+        .unwrap();
+        assert!(env.env.contains(&("LD_PRELOAD".into(), "/tmp/hook.so".into())));
+        assert!(env.env.contains(&("PATH".into(), "/tmp/bin".into())));
+
+        // The opt-in strict policy is unchanged and still rejects this input.
+        assert!(check(UserOptions::parse(sora), |_| true, || false).is_err());
+        assert!(check(UserOptions::parse("gamescope %command%"), |_| true, || false).is_err());
+    }
+
+    #[test]
+    fn default_mode_keeps_only_the_three_hard_guards() {
+        let home = Some("/home/fixture");
+        for raw in ["foo\0bar %command%", "foo\u{1}bar %command%", "ENABLE_VELA=1\n%command%"] {
+            assert!(
+                permissive_prepare_with_home(raw, &PluginLaunchSpec::default(), false, home).is_err(),
+                "{raw:?}",
+            );
+        }
+        for raw in [
+            "steam %command%",
+            "/usr/bin/steamwebhelper %command%",
+            "env steam %command%",
+            "/usr/bin/steam.sh %command%",
+        ] {
+            assert!(
+                permissive_prepare_with_home(raw, &PluginLaunchSpec::default(), false, home).is_err(),
+                "{raw}",
+            );
+        }
+        for raw in [
+            "ENABLE_LSFG_VK=1 ENABLE_VELA=1 %command%",
+            "lsfg-vk vela %command%",
+            "lsfg-vk ~/.local/share/vela/bin/vela-launch %command%",
+            "lsfg-vk /usr/bin/vela-run %command%",
+        ] {
+            assert!(
+                permissive_prepare_with_home(raw, &PluginLaunchSpec::default(), false, home).is_err(),
+                "{raw}",
+            );
+        }
+        assert!(
+            permissive_prepare_with_home(
+                "~/.local/share/vela/bin/vela-launch %command%",
+                &PluginLaunchSpec::default(),
+                false,
+                home,
+            )
+            .is_ok()
+        );
+        assert!(
+            permissive_prepare_with_home("lsfg-vk %command%", &PluginLaunchSpec::default(), false, home).is_ok()
+        );
+    }
+
+    #[test]
+    fn default_mode_composes_plugin_choices_and_keeps_custom_wrapper_tail() {
+        let home = Some("/home/fixture");
+        let hud = PluginLaunchSpec { mangohud: true, ..Default::default() };
+        let prepared = permissive_prepare_with_home("gamescope -- %command%", &hud, false, home).unwrap();
+        assert_eq!(prepared.wrapper, ["/usr/bin/mangohud", "gamescope", "--"]);
+
+        let vela = PluginLaunchSpec { framegen: FrameGenPlugin::Vela, ..Default::default() };
+        let prepared = permissive_prepare_with_home(
+            "~/.local/share/vela/bin/vela-launch %command%",
+            &vela,
+            false,
+            home,
+        )
+        .unwrap();
+        assert_eq!(prepared.wrapper, ["/home/fixture/.local/share/vela/bin/vela-launch"]);
+
+        let lsfg = PluginLaunchSpec { framegen: FrameGenPlugin::LsfgVk, ..Default::default() };
+        assert!(
+            permissive_prepare_with_home(
+                "~/.local/share/vela/bin/vela-launch %command%",
+                &lsfg,
+                false,
+                home,
+            )
+            .is_err()
+        );
     }
 }

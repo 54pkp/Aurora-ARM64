@@ -468,10 +468,14 @@ impl PipelineIntent {
 }
 
 pub(super) fn game_pipeline_intent(raw: &str) -> PipelineIntent {
-    use client::runtime_config::validate_per_game_launch_options;
+    game_pipeline_intent_with_strict(raw, client::runtime_config::strict_consent())
+}
+
+fn game_pipeline_intent_with_strict(raw: &str, strict: bool) -> PipelineIntent {
+    use client::runtime_config::validate_per_game_launch_options_with_strict;
     if raw.is_empty() { return PipelineIntent::default(); }
     if raw.len() > 4096 { return PipelineIntent { invalid: true, ..Default::default() }; }
-    let parsed = match validate_per_game_launch_options(raw) {
+    let parsed = match validate_per_game_launch_options_with_strict(raw, strict) {
         Ok(options) => options,
         Err(problem) => {
             // The launch validator currently has one broad invalid-options enum variant.
@@ -479,8 +483,8 @@ pub(super) fn game_pipeline_intent(raw: &str) -> PipelineIntent {
             // than parsing shell text, displaying it, or trusting a localized substring.
             static CONFLICT: std::sync::OnceLock<Option<client::runtime_config::LaunchFailureDiagnostic>>
                 = std::sync::OnceLock::new();
-            let conflict = CONFLICT.get_or_init(|| validate_per_game_launch_options(
-                "ENABLE_LSFG_VK=1 VELA_ENABLED=1 %command%").err());
+            let conflict = CONFLICT.get_or_init(|| validate_per_game_launch_options_with_strict(
+                "ENABLE_LSFG_VK=1 VELA_ENABLED=1 %command%", strict).err());
             return PipelineIntent { invalid: true, rejected_conflict: conflict.as_ref() == Some(&problem),
                 ..Default::default() };
         }
@@ -1029,8 +1033,11 @@ mod w21_launch_scope_tests {
         assert!(rejected.rejected_conflict);
         assert!(!rejected.overlap());
         assert_eq!(rejected.label(), t!("Conflicting flags"));
-        let invalid = game_pipeline_intent("not-an-allowed-wrapper %command%");
+        // Legacy strict-mode behavior (AURORA_DECKY_STRICT_CONSENT=1).
+        let invalid = game_pipeline_intent_with_strict("not-an-allowed-wrapper %command%", true);
         assert!(invalid.invalid && !invalid.rejected_conflict);
+        let accepted = game_pipeline_intent_with_strict("not-an-allowed-wrapper %command%", false);
+        assert!(!accepted.invalid);
         let both = game_pipeline_intent("ENABLE_LSFG_VK=true VELA_ENABLED=true %command%");
         assert!(both.overlap());
         assert_eq!(both.label(), "LSFG-VK + Vela");

@@ -1620,7 +1620,9 @@ mod tests {
 
     #[test]
     fn g02a_stale_preferences_broken_wrappers_invalid_env_offline_and_url_errors_never_escalate() {
-        use super::super::runtime_config::{OrdinaryLaunchFault, validate_per_game_launch_options};
+        use super::super::runtime_config::{
+            OrdinaryLaunchFault, validate_per_game_launch_options_with_strict,
+        };
 
         // Case-insensitive @NATIVE works; corrupt/blank preferences fail with STALE_PREFERENCE.
         validate_choice(Some("@NATIVE"), true, false).unwrap();
@@ -1667,7 +1669,8 @@ mod tests {
 
         // Broken wrapper / invalid env returns a clear diagnostic without Steam escalation.
         for bad in ["steam %command%", "unknown-wrapper %command%", "LD_PRELOAD=/tmp/x.so %command%"] {
-            let diag = validate_per_game_launch_options(bad).unwrap_err();
+            // Legacy strict-mode behavior (AURORA_DECKY_STRICT_CONSENT=1).
+            let diag = validate_per_game_launch_options_with_strict(bad, true).unwrap_err();
             assert_eq!(diag.fault, OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions);
             assert!(!diag.should_request_steam_handoff);
             assert!(!diag.may_start_steam_or_host);
