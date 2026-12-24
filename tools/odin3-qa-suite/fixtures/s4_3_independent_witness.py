@@ -198,11 +198,19 @@ def run_case(mode, row):
             "held_fault_event_sha256": event_digest, "worker_exit": 0, "receipt": receipt}
 
 
-def run():
+def run(*, selection=None):
     report = plan()
+    if selection is not None:
+        require(selection in CASES, "invalid fixed witness selection")
+        mode, row = selection
+        report.update(schema="agy.s4-3.scoped-independent-witness.v1",
+                      scope="one_fixed_independent_parent_loopback_only",
+                      selection={"mode": mode, "row": row})
     ids = set()
     for entry in report["cases"]:
         mode, row = entry["mode"], entry["row"]
+        if selection is not None and (mode, row) != selection:
+            continue
         try:
             matrix.require_no_leftover()
             evidence = run_case(mode, row)
@@ -216,15 +224,25 @@ def run():
             return report, 2
         entry.update(fixture_status="passed", cleanup=evidence["receipt"]["fixture_cleanup"],
                      parent_loopback_witness=evidence)
-    report["witness_result"] = "independent_loopback_witness_passed"
+    report["witness_result"] = ("scoped_independent_loopback_witness_passed" if selection is not None
+                                else "independent_loopback_witness_passed")
     return report, 0
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", nargs="?", choices=("plan", "run"), default="plan")
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("action", nargs="?", choices=("plan", "run", "run-one"), default="plan")
+    parser.add_argument("--row", choices=matrix.CASE_IDS)
+    parser.add_argument("--mode", choices=matrix.MODES)
     args = parser.parse_args(argv)
-    result, code = run() if args.action == "run" else (plan(), 0)
+    if args.action == "run-one":
+        if args.row is None or args.mode is None:
+            parser.error("run-one requires both --row and --mode")
+        result, code = run(selection=(args.mode, args.row))
+    else:
+        if args.row is not None or args.mode is not None:
+            parser.error("--row and --mode require run-one")
+        result, code = run() if args.action == "run" else (plan(), 0)
     print(json.dumps(result, indent=2, sort_keys=True))
     return code
 

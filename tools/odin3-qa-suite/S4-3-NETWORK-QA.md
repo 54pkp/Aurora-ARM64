@@ -175,6 +175,19 @@ not use this result as actual host-management or product QA proof;
 the pinned ARM64/native gate and independent approved device evidence
 remain separate prerequisites.
 
+For an explicitly scoped rehearsal, select exactly one fixed row and mode:
+
+    python -B s4_3_independent_witness.py run-one --row L08.11 --mode run
+    python -B s4_3_independent_witness.py run-one --row L11.08 --mode abort
+    python -B s4_3_independent_witness.py run-one --row G01c.06 --mode run
+
+Both options are required and only the three rows shown and modes `run` /
+`abort` are accepted. The selected worker uses the same held-fault,
+independent control and rollback gates; the five other cases are not run.
+A separate scoped schema and `scoped_independent_loopback_witness_passed`
+result distinguish one case from the six-worker gate. This does not authorize
+device operation or promote any product row.
+
 ## Mapping to the real QA task
 
 | ID | What the executable fixture checks | Required before production QA |

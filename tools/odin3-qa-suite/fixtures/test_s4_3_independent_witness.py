@@ -1,5 +1,8 @@
 """Synthetic parent/child barrier and fail-closed receipt tests."""
+import contextlib
 import copy
+import io
+import json
 import os
 import unittest
 from unittest import mock
@@ -123,6 +126,66 @@ class IndependentWitnessTests(unittest.TestCase):
         self.assertEqual(report["cases"][0]["cleanup"], "unproven")
         self.assertTrue(all(case["fixture_status"] == "not_run" for case in report["cases"][1:]))
         self.assertTrue(all(case["product_status"] == "not_run" for case in report["cases"]))
+
+
+class ScopedWitnessTests(unittest.TestCase):
+    def test_cli_runs_only_the_selected_fixed_case_and_cannot_claim_matrix(self):
+        evidence = {"receipt": {"fixture_run_id": "0" * 32, "fixture_cleanup": "verified"}}
+        for mode, row in witness.CASES:
+            with self.subTest(mode=mode, row=row):
+                out = io.StringIO()
+                with mock.patch.object(witness, "run_case", return_value=evidence) as worker, \
+                        mock.patch.object(witness.matrix, "require_no_leftover") as leftover, \
+                        contextlib.redirect_stdout(out):
+                    self.assertEqual(witness.main(["run-one", "--row", row, "--mode", mode]), 0)
+                worker.assert_called_once_with(mode, row)
+                self.assertEqual(leftover.call_count, 2)
+                report = json.loads(out.getvalue())
+                self.assertEqual(report["schema"], "agy.s4-3.scoped-independent-witness.v1")
+                self.assertEqual(report["witness_result"], "scoped_independent_loopback_witness_passed")
+                self.assertEqual(report["selection"], {"row": row, "mode": mode})
+                self.assertEqual(len(report["cases"]), 6)
+                for entry in report["cases"]:
+                    chosen = (entry["mode"], entry["row"]) == (mode, row)
+                    self.assertEqual(entry["fixture_status"], "passed" if chosen else "not_run")
+                    self.assertEqual(entry["product_status"], "not_run")
+                for field in ("native_status", "external_management_status", "device_qa"):
+                    self.assertEqual(report[field], "not_run")
+
+    def test_full_run_keeps_the_existing_six_case_gate(self):
+        evidence = [{"receipt": {"fixture_run_id": f"{i:032x}", "fixture_cleanup": "verified"}}
+                    for i in range(len(witness.CASES))]
+        with mock.patch.object(witness, "run_case", side_effect=evidence) as worker, \
+                mock.patch.object(witness.matrix, "require_no_leftover"):
+            report, rc = witness.run()
+        self.assertEqual(rc, 0)
+        self.assertEqual(worker.call_args_list, [mock.call(mode, row) for mode, row in witness.CASES])
+        self.assertEqual(report["schema"], "agy.s4-3.independent-witness.v1")
+        self.assertEqual(report["witness_result"], "independent_loopback_witness_passed")
+
+    def test_cli_rejects_invalid_selections_without_worker_or_filesystem_preflight(self):
+        for args in (["run-one"], ["run-one", "--row", ROW], ["run-one", "--mode", MODE],
+                     ["run-one", "--row", "other", "--mode", MODE],
+                     ["run-one", "--row", ROW, "--mode", "other"],
+                     ["plan", "--row", ROW], ["run", "--mode", MODE],
+                     ["run-one", "--r", ROW, "--mode", MODE]):
+            with self.subTest(args=args), mock.patch.object(witness, "run") as run, \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                witness.main(args)
+            self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
+
+    def test_scoped_failure_leaves_all_other_cases_unrun(self):
+        with mock.patch.object(witness.matrix, "require_no_leftover"), \
+                mock.patch.object(witness, "run_case", side_effect=RuntimeError("failed")) as worker:
+            report, rc = witness.run(selection=("abort", "G01c.06"))
+        self.assertEqual(rc, 2)
+        worker.assert_called_once_with("abort", "G01c.06")
+        self.assertEqual(report["witness_result"], "blocked")
+        self.assertEqual([x["fixture_status"] for x in report["cases"]].count("not_run"), 5)
+        blocked = next(x for x in report["cases"] if (x["mode"], x["row"]) == ("abort", "G01c.06"))
+        self.assertEqual(blocked["fixture_status"], "blocked")
+        self.assertEqual(blocked["cleanup"], "unproven")
 
 
 if __name__ == "__main__":
