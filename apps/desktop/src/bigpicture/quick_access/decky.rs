@@ -538,8 +538,14 @@ impl Panel {
             }
             d.insert_temp(Id::unique(native_modal::LIVE_LOCK_CTX_KEY), live_lock_screen);
         });
-        if let Some(msg) = self.native_modals.take_status_toast() {
-            self.status_toast = Some((msg, Instant::now() + Duration::from_secs(4)));
+        if let Some(msg) = self.native_modals.take_status_toast()
+            && should_surface_status_toast(msg)
+        {
+            if steam_picker {
+                f.actions.push(extensions::Action::Toast(msg.into()));
+            } else {
+                self.status_toast = Some((msg, Instant::now() + Duration::from_secs(4)));
+            }
         }
         if self.status_toast.is_some_and(|(_, until)| Instant::now() >= until) {
             self.status_toast = None;
@@ -678,7 +684,10 @@ impl Panel {
                             t.text_edit = None;
                         }
                     }
-                    if let Some((toast, _)) = self.status_toast {
+                    if !steam_picker
+                        && let Some((toast, _)) = self.status_toast
+                        && should_surface_status_toast(toast)
+                    {
                         rows.note(toast);
                     }
                     // The scope is native inventory identity, never plugin-supplied UI
@@ -724,8 +733,19 @@ impl Panel {
             }
         }
         if self.pending.is_some() || self.snapshot.is_none() {
-            rows.heading(t!("Decky"));
-            rows.note(t!("Checking installed plugins and Decky Loader…"));
+            if steam_picker {
+                let _ = steam_decky_root_header(rows, false, 0, false, true);
+                let has_cached = self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| context_ready && !s.local.unavailable && !s.local.plugins.is_empty());
+                if !has_cached {
+                    rows.note(t!("Checking installed plugins and Decky Loader…"));
+                }
+            } else {
+                rows.heading(t!("Decky"));
+                rows.note(t!("Checking installed plugins and Decky Loader…"));
+            }
             if let Some(snapshot) = self.snapshot.as_ref()
                 && context_ready
                 && !snapshot.local.unavailable
@@ -767,88 +787,44 @@ impl Panel {
         let snapshot = self.snapshot.as_ref()?;
         let installed = &snapshot.local;
         let recoverable_failure = snapshot.runtime.err().filter(|&err| is_recoverable_failure(err));
-        let loader_label = installed
-            .version
-            .as_deref()
-            .map(|version| t!("Decky Loader {version}", version = version));
-        picker_loader_label(rows, steam_picker, loader_label.as_deref().unwrap_or("Decky Loader"));
-        if let Some(notice) = self.status_notice() {
-            rows.note(notice);
-        }
-        if !installed.unavailable && !self.fixture {
-            super::perf_profile::render_conflict_banners(rows, &self.overlap_notices);
-        }
-        if recoverable_failure.is_some()
-            && !self.steam_reserved()
-            && reconnect_button(rows, qa_id("decky-reconnect"))
-            && !returning
-        {
-            self.manual_reconnect(f, rows.ui.ctx().clone());
-            return None;
-        }
-        if installed.unavailable {
-            if snapshot.runtime.is_ok() {
-                rows.note(t!("Cannot read the local Decky plugins folder."));
-            }
-        } else if installed.plugins.is_empty() && installed.unreadable == 0 {
-            rows.note(if snapshot.runtime.is_ok() {
-                t!("No plugins are visible.")
-            } else {
-                t!("No Decky plugins are installed.")
-            });
-        }
-        if installed.unreadable > 0 {
-            rows.note(&t!(
-                "Skipped unavailable or duplicate plugin entries: {n}",
-                n = installed.unreadable
-            ));
-        }
-        if installed.truncated {
-            rows.note(t!("Showing the first 256 plugins."));
-        }
-        let count = installed.plugins.len();
-        let value = if installed.unavailable {
-            t!("Unknown").to_owned()
-        } else if snapshot.runtime.is_ok() {
-            let loaded = installed.plugins.iter().filter(|p| p.status == Status::Loaded).count();
-            t!("{n} visible · {loaded} loaded", n = count, loaded = loaded)
-        } else {
-            t!("{n} installed", n = count)
-        };
-        if picker_refresh(rows, steam_picker, &value) && !returning {
-            self.start(f, rows.ui.ctx().clone());
-            rows.ui.ctx().request_repaint();
-            return None;
-        }
-        if installed.hidden_count > 0 {
-            rows.note(t!("Show hidden plugins in Manage plugins"));
-        }
-        let manage_badge = if installed.hidden_count > 0 {
-            t!("Hidden: {count}", count = installed.hidden_count)
-        } else {
-            String::new()
-        };
-        if dedicated_session()
+        let can_manage = dedicated_session()
             && !self.fixture
             && !self.steam_reserved()
-            && !isolated_probe()
-            && rows.button(qa_id("decky-manage"), icons::GEAR, t!("Manage plugins"), &manage_badge, false)
-            && !returning
-        {
-            self.bound = Some(current);
-            return Some(Navigation::Manage);
-        }
-        if !context_ready {
-            rows.note(t!("Loading…"));
-            return None;
-        }
-        for (i, plugin) in installed.plugins.iter().enumerate() {
-            if plugin_row(rows, plugin, steam_picker, self.row_cache.entry(plugin_id(plugin)).or_default()) && !returning {
+            && !isolated_probe();
+        let status_notice = self.status_notice();
+        match render_picker_body(
+            rows,
+            installed,
+            snapshot.runtime.is_ok(),
+            recoverable_failure.is_some() && !self.steam_reserved(),
+            status_notice,
+            &self.overlap_notices,
+            &mut self.row_cache,
+            steam_picker,
+            can_manage,
+            self.fixture,
+            context_ready,
+            returning,
+        ) {
+            PickerAction::None => None,
+            PickerAction::Refresh => {
+                self.start(f, rows.ui.ctx().clone());
+                rows.ui.ctx().request_repaint();
+                None
+            }
+            PickerAction::Reconnect => {
+                self.manual_reconnect(f, rows.ui.ctx().clone());
+                None
+            }
+            PickerAction::Manage => {
                 self.bound = Some(current);
-                return Some(Navigation::Open(i));
+                Some(Navigation::Manage)
+            }
+            PickerAction::Open(i) => {
+                self.bound = Some(current);
+                Some(Navigation::Open(i))
             }
         }
-        None
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -1210,6 +1186,313 @@ fn status_label(status: Status) -> &'static str {
         Status::Disabled => t!("Disabled by Decky"),
         Status::Missing => t!("Not loaded"),
     }
+}
+
+const STEAM_DECKY_ROOT_HEADER_HEIGHT: f32 = 44.0;
+const STEAM_DECKY_ROOT_HEADER_GAP: f32 = 4.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickerAction {
+    None,
+    Refresh,
+    Reconnect,
+    Manage,
+    Open(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootHeaderAction {
+    None,
+    Refresh,
+    Manage,
+}
+
+fn should_surface_status_toast(msg: &str) -> bool {
+    !msg.is_empty() && msg != t!("Cancelled") && msg != "Cancelled" && msg != "已取消"
+}
+
+fn filter_root_conflict_notices(
+    notices: &[client::perf_profile::PluginConflictNotice],
+) -> Vec<client::perf_profile::PluginConflictNotice> {
+    notices
+        .iter()
+        .filter(|n| n.kind != client::perf_profile::PluginConflictKind::NpuReadOnlyInvariant)
+        .cloned()
+        .collect()
+}
+
+fn count_root_warning_notices(
+    notices: &[client::perf_profile::PluginConflictNotice],
+) -> usize {
+    notices
+        .iter()
+        .filter(|n| {
+            n.severity == client::perf_profile::PluginConflictSeverity::Warning
+                && n.kind != client::perf_profile::PluginConflictKind::NpuReadOnlyInvariant
+        })
+        .count()
+}
+
+fn steam_decky_root_header(
+    rows: &mut DrawerRows<'_>,
+    can_manage: bool,
+    badge_count: usize,
+    has_warning: bool,
+    loading: bool,
+) -> RootHeaderAction {
+    let s = rows.s;
+    let bar = egui::Rect::from_min_size(
+        egui::pos2(rows.span.min, rows.y),
+        vec2(rows.span.span().max(1.0), STEAM_DECKY_ROOT_HEADER_HEIGHT * s),
+    );
+    rows.y = bar.bottom() + STEAM_DECKY_ROOT_HEADER_GAP * s;
+
+    let palette = crate::bigpicture::steam_skin_panels::SteamSkinPalette::steam_deck_dark();
+    let btn_w = (40.0 * s).min((bar.width() * 0.28).max(24.0 * s));
+    let gap = 6.0 * s;
+    let (refresh_rect, manage_rect) = if can_manage {
+        let manage = egui::Rect::from_min_max(
+            egui::pos2(bar.right() - btn_w, bar.top()),
+            egui::pos2(bar.right(), bar.bottom()),
+        );
+        let refresh = egui::Rect::from_min_max(
+            egui::pos2((manage.left() - gap - btn_w).max(bar.left()), bar.top()),
+            egui::pos2((manage.left() - gap).max(bar.left()), bar.bottom()),
+        );
+        (refresh, Some(manage))
+    } else {
+        let refresh = egui::Rect::from_min_max(
+            egui::pos2(bar.right() - btn_w, bar.top()),
+            egui::pos2(bar.right(), bar.bottom()),
+        );
+        (refresh, None)
+    };
+
+    let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
+    let refresh_hit = rows.focus.item(rows.ui, qa_id("decky-refresh"), refresh_rect, clip, rows.place);
+    if let Some(resp) = refresh_hit.response {
+        resp.on_hover_text(t!("Refresh"));
+    }
+    let manage_hit = manage_rect.map(|rect| {
+        let mut hit = rows.focus.item(rows.ui, qa_id("decky-manage"), rect, clip, rows.place);
+        if let Some(resp) = hit.response.take() {
+            resp.on_hover_text(t!("Manage plugins"));
+        }
+        (rect, hit)
+    });
+
+    if bar.intersects(rows.clip) {
+        let p = rows.ui.painter();
+        let title_max_w = (refresh_rect.left() - bar.left() - 8.0 * s).max(1.0);
+        paint::line(
+            p,
+            egui::pos2(bar.left() + 2.0 * s, bar.center().y),
+            Align2::LEFT_CENTER,
+            t!("Decky"),
+            w::font_semibold(18.0 * s),
+            palette.text_primary,
+            title_max_w,
+        );
+
+        let paint_icon_btn = |rect: egui::Rect, glow: f32, glyph: &str, dimmed: bool| {
+            let vis = egui::Rect::from_center_size(
+                rect.center(),
+                vec2(
+                    (rect.width() - 4.0 * s).max(20.0 * s),
+                    (rect.height() - 8.0 * s).max(20.0 * s),
+                ),
+            );
+            let idle_bg = egui::Color32::from_white_alpha(12);
+            let idle_fg = if dimmed { palette.text_secondary } else { palette.text_primary };
+            p.rect_filled(vis, paint::radius(4.0 * s), w::mix(idle_bg, palette.focus_fill, glow));
+            p.text(
+                vis.center(),
+                Align2::CENTER_CENTER,
+                glyph,
+                w::font(18.0 * s),
+                w::mix(idle_fg, palette.focus_text, glow),
+            );
+            vis
+        };
+
+        let _ = paint_icon_btn(refresh_rect, refresh_hit.glow, icons::REFRESH, loading);
+        if let Some((m_rect, ref m_hit)) = manage_hit {
+            let _ = paint_icon_btn(m_rect, m_hit.glow, icons::GEAR, false);
+            if badge_count > 0 {
+                let badge_bg = if has_warning {
+                    crate::bigpicture::steam_skin::SpPalette::AMBER
+                } else {
+                    palette.accent_blue
+                };
+                let badge_fg = if has_warning {
+                    egui::Color32::from_rgb(14, 20, 27)
+                } else {
+                    egui::Color32::WHITE
+                };
+                let label = if badge_count > 9 {
+                    "9+".to_owned()
+                } else {
+                    badge_count.to_string()
+                };
+                let radius = 7.0 * s;
+                let center = egui::pos2(bar.right() - radius, bar.top() + radius);
+                p.circle_filled(center, radius, badge_bg);
+                p.text(center, Align2::CENTER_CENTER, &label, w::font_bold(9.5 * s), badge_fg);
+            }
+        }
+
+        let line_y = bar.bottom() - 0.5 * s;
+        p.line_segment(
+            [egui::pos2(bar.left(), line_y), egui::pos2(bar.right(), line_y)],
+            egui::Stroke::new(1.0 * s, crate::bigpicture::steam_skin::SpPalette::FIELD_SEPARATOR),
+        );
+    }
+
+    if !loading && refresh_hit.activated {
+        RootHeaderAction::Refresh
+    } else if manage_hit.as_ref().is_some_and(|(_, hit)| hit.activated) {
+        RootHeaderAction::Manage
+    } else {
+        RootHeaderAction::None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_picker_body(
+    rows: &mut DrawerRows<'_>,
+    installed: &Inventory,
+    runtime_ok: bool,
+    offer_reconnect: bool,
+    status_notice: Option<&str>,
+    overlap_notices: &[client::perf_profile::PluginConflictNotice],
+    row_cache: &mut std::collections::HashMap<Id, RowMetrics>,
+    steam_picker: bool,
+    can_manage: bool,
+    fixture: bool,
+    context_ready: bool,
+    returning: bool,
+) -> PickerAction {
+    if steam_picker {
+        let warning_count = if !installed.unavailable && !fixture {
+            count_root_warning_notices(overlap_notices)
+        } else {
+            0
+        };
+        let badge_count = warning_count + installed.hidden_count;
+        match steam_decky_root_header(rows, can_manage, badge_count, warning_count > 0, false) {
+            RootHeaderAction::Refresh if !returning => return PickerAction::Refresh,
+            RootHeaderAction::Manage if !returning => return PickerAction::Manage,
+            _ => {}
+        }
+        if let Some(notice) = status_notice {
+            rows.note(notice);
+        }
+        if offer_reconnect && reconnect_button(rows, qa_id("decky-reconnect")) && !returning {
+            return PickerAction::Reconnect;
+        }
+        if installed.unavailable {
+            if runtime_ok {
+                rows.note(t!("Cannot read the local Decky plugins folder."));
+            }
+        } else if installed.plugins.is_empty() && installed.unreadable == 0 {
+            rows.note(if runtime_ok {
+                t!("No plugins are visible.")
+            } else {
+                t!("No Decky plugins are installed.")
+            });
+        }
+        if installed.unreadable > 0 {
+            rows.note(&t!(
+                "Skipped unavailable or duplicate plugin entries: {n}",
+                n = installed.unreadable
+            ));
+        }
+        if installed.truncated {
+            rows.note(t!("Showing the first 256 plugins."));
+        }
+        if !context_ready {
+            rows.note(t!("Loading…"));
+            return PickerAction::None;
+        }
+        for (i, plugin) in installed.plugins.iter().enumerate() {
+            if plugin_row(rows, plugin, true, row_cache.entry(plugin_id(plugin)).or_default()) && !returning {
+                return PickerAction::Open(i);
+            }
+        }
+        return PickerAction::None;
+    }
+
+    let loader_label = installed
+        .version
+        .as_deref()
+        .map(|version| t!("Decky Loader {version}", version = version));
+    picker_loader_label(rows, false, loader_label.as_deref().unwrap_or("Decky Loader"));
+    if let Some(notice) = status_notice {
+        rows.note(notice);
+    }
+    if !installed.unavailable && !fixture {
+        let filtered = filter_root_conflict_notices(overlap_notices);
+        super::perf_profile::render_conflict_banners(rows, &filtered);
+    }
+    if offer_reconnect && reconnect_button(rows, qa_id("decky-reconnect")) && !returning {
+        return PickerAction::Reconnect;
+    }
+    if installed.unavailable {
+        if runtime_ok {
+            rows.note(t!("Cannot read the local Decky plugins folder."));
+        }
+    } else if installed.plugins.is_empty() && installed.unreadable == 0 {
+        rows.note(if runtime_ok {
+            t!("No plugins are visible.")
+        } else {
+            t!("No Decky plugins are installed.")
+        });
+    }
+    if installed.unreadable > 0 {
+        rows.note(&t!(
+            "Skipped unavailable or duplicate plugin entries: {n}",
+            n = installed.unreadable
+        ));
+    }
+    if installed.truncated {
+        rows.note(t!("Showing the first 256 plugins."));
+    }
+    let count = installed.plugins.len();
+    let value = if installed.unavailable {
+        t!("Unknown").to_owned()
+    } else if runtime_ok {
+        let loaded = installed.plugins.iter().filter(|p| p.status == Status::Loaded).count();
+        t!("{n} visible · {loaded} loaded", n = count, loaded = loaded)
+    } else {
+        t!("{n} installed", n = count)
+    };
+    if picker_refresh(rows, false, &value) && !returning {
+        return PickerAction::Refresh;
+    }
+    if installed.hidden_count > 0 {
+        rows.note(t!("Show hidden plugins in Manage plugins"));
+    }
+    let manage_badge = if installed.hidden_count > 0 {
+        t!("Hidden: {count}", count = installed.hidden_count)
+    } else {
+        String::new()
+    };
+    if can_manage
+        && rows.button(qa_id("decky-manage"), icons::GEAR, t!("Manage plugins"), &manage_badge, false)
+        && !returning
+    {
+        return PickerAction::Manage;
+    }
+    if !context_ready {
+        rows.note(t!("Loading…"));
+        return PickerAction::None;
+    }
+    for (i, plugin) in installed.plugins.iter().enumerate() {
+        if plugin_row(rows, plugin, false, row_cache.entry(plugin_id(plugin)).or_default()) && !returning {
+            return PickerAction::Open(i);
+        }
+    }
+    PickerAction::None
 }
 
 fn picker_loader_label(rows: &mut DrawerRows<'_>, steam_picker: bool, label: &str) {
@@ -4667,5 +4950,176 @@ mod tests {
         assert!(management::plugin_can_load(plugin_name));
         assert!(!management::plugin_is_quarantined(plugin_name));
         assert_eq!(management::plugin_quarantine_notice(plugin_name), None);
+    }
+
+    #[test]
+    fn w92_steam_decky_root_is_compact_header_with_first_row_plugins_and_no_npu_banner() {
+        use super::super::super::focus::{Focus, Place};
+        use client::perf_profile::{PluginConflictKind, PluginConflictNotice, PluginConflictSeverity};
+
+        let installed = Inventory {
+            version: Some("v3.3.1".into()),
+            loader_installed: true,
+            hidden_count: 1,
+            plugins: vec![loaded_plugin("Vela"), loaded_plugin("Armada Control")],
+            ..Default::default()
+        };
+        let notices = vec![
+            PluginConflictNotice {
+                kind: PluginConflictKind::DualFrameGen,
+                severity: PluginConflictSeverity::Warning,
+                plugins: vec!["LSFG-VK + SGSR".into(), "Vela".into()],
+                armada_tweaks_active: false,
+            },
+            PluginConflictNotice {
+                kind: PluginConflictKind::FrameGenVsAuroraPerf,
+                severity: PluginConflictSeverity::Warning,
+                plugins: vec!["Vela".into()],
+                armada_tweaks_active: false,
+            },
+            PluginConflictNotice {
+                kind: PluginConflictKind::PowerProfileOverlap,
+                severity: PluginConflictSeverity::Warning,
+                plugins: vec!["Armada Control".into()],
+                armada_tweaks_active: false,
+            },
+            PluginConflictNotice {
+                kind: PluginConflictKind::NpuReadOnlyInvariant,
+                severity: PluginConflictSeverity::Info,
+                plugins: vec!["Odin3 NPU Power".into()],
+                armada_tweaks_active: false,
+            },
+        ];
+
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 720.0));
+        let theme = ui::Theme::default();
+        let ctx = wave10_test_context();
+        let mut focus = Focus::default();
+        let mut row_cache = std::collections::HashMap::new();
+        let mut draw = |focus: &mut Focus, steam_picker: bool, dir: Option<Dir>, press: bool| {
+            let mut action = PickerAction::None;
+            let mut header_end = 0.0_f32;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                focus.begin_drawer(ui, dir, press, |_| false, false);
+                let mut rows = DrawerRows {
+                    ui,
+                    theme: &theme,
+                    focus,
+                    clip: viewport,
+                    span: viewport.x_range().shrink(12.0),
+                    y: 4.0,
+                    s: 1.0,
+                    active: true,
+                    place: Place::Page,
+                    open_style: true,
+                };
+                let y0 = rows.y;
+                action = render_picker_body(
+                    &mut rows,
+                    &installed,
+                    true,
+                    false,
+                    None,
+                    &notices,
+                    &mut row_cache,
+                    steam_picker,
+                    true,
+                    false,
+                    true,
+                    false,
+                );
+                if let Some(first_plugin) = ctx.read_response(plugin_id(&installed.plugins[0])) {
+                    header_end = first_plugin.interact_rect.top() - y0;
+                }
+            });
+            out.textures_delta.clear();
+            let texts: Vec<String> = out
+                .shapes
+                .into_iter()
+                .filter_map(|clip| match clip.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            (action, header_end, texts)
+        };
+
+        // SteamGameMode: single compact header (<= 52px), first row directly lists plugins,
+        // zero DECKY giant title, zero Decky Loader v3.3.1 subtitle, zero yellow overlap cards,
+        // zero outdated blue Odin3 NPU Power /run/vela-npu/power/ card.
+        let (action, header_height, texts) = draw(&mut focus, true, None, false);
+        assert_eq!(action, PickerAction::None);
+        assert!(
+            header_height > 0.0 && header_height <= 52.0,
+            "Steam Decky root header advance must be <= 52px, got {header_height}"
+        );
+        let refresh_rect = ctx.read_response(qa_id("decky-refresh")).expect("refresh icon button").interact_rect;
+        let manage_rect = ctx.read_response(qa_id("decky-manage")).expect("manage gear icon button").interact_rect;
+        let vela_rect = ctx.read_response(plugin_id(&installed.plugins[0])).expect("first plugin row").interact_rect;
+        assert!(refresh_rect.height() >= 44.0 && refresh_rect.height() <= 52.0);
+        assert!(manage_rect.height() >= 44.0 && manage_rect.height() <= 52.0);
+        assert!(!refresh_rect.intersects(manage_rect));
+        assert!(vela_rect.top() <= 56.0, "first plugin must appear directly below compact bar");
+
+        assert!(texts.iter().any(|t| t == t!("Decky")));
+        assert!(texts.iter().any(|t| t == "Vela"));
+        assert!(texts.iter().any(|t| t == "Armada Control"));
+        for forbidden in [
+            "DECKY",
+            "Decky Loader",
+            "Odin3 NPU Power",
+            "/run/vela-npu/power/",
+            "Dual frame generation",
+            "双帧生成",
+            "Manage plugins",
+            "管理插件",
+        ] {
+            assert!(
+                !texts.iter().any(|t| t.contains(forbidden)),
+                "Steam Decky root must not render forbidden clutter '{forbidden}', got: {texts:?}"
+            );
+        }
+
+        // Controller focus traversal: decky-refresh -> decky-manage -> Vela -> Armada Control.
+        focus.current = Some(qa_id("decky-refresh"));
+        let (_, _, _) = draw(&mut focus, true, None, false);
+        let (_, _, _) = draw(&mut focus, true, Some(Dir::Down), false);
+        assert_eq!(focus.current, Some(qa_id("decky-manage")));
+        let (_, _, _) = draw(&mut focus, true, Some(Dir::Down), false);
+        assert_eq!(focus.current, Some(plugin_id(&installed.plugins[0])));
+        let (_, _, _) = draw(&mut focus, true, Some(Dir::Down), false);
+        assert_eq!(focus.current, Some(plugin_id(&installed.plugins[1])));
+
+        // Activation semantics preserved for refresh icon, manage gear icon (D04.11), and plugin row.
+        focus.current = Some(qa_id("decky-refresh"));
+        assert_eq!(draw(&mut focus, true, None, true).0, PickerAction::Refresh);
+        focus.current = Some(qa_id("decky-manage"));
+        assert_eq!(draw(&mut focus, true, None, true).0, PickerAction::Manage);
+        focus.current = Some(plugin_id(&installed.plugins[0]));
+        assert_eq!(draw(&mut focus, true, None, true).0, PickerAction::Open(0));
+
+        // AuroraDefault retains full controls & loader version, while still suppressing the retired NPU blue card.
+        let expected_loader = t!("Decky Loader {version}", version = "v3.3.1");
+        let (_, _, aurora_texts) = draw(&mut focus, false, None, false);
+        assert!(aurora_texts.iter().any(|t| t == &expected_loader));
+        assert!(aurora_texts.iter().any(|t| t == t!("Manage plugins")));
+        assert!(
+            !aurora_texts.iter().any(|t| t.contains("Odin3 NPU Power") || t.contains("/run/vela-npu/power/")),
+            "retired Odin3 NPU Power blue card must not render in AuroraDefault root either"
+        );
+    }
+
+    #[test]
+    fn w92_cancelled_status_toast_is_suppressed_in_all_locales() {
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                assert!(!should_surface_status_toast(""));
+                assert!(!should_surface_status_toast(t!("Cancelled")));
+                assert!(!should_surface_status_toast("Cancelled"));
+                assert!(!should_surface_status_toast("已取消"));
+                assert!(should_surface_status_toast(t!("Synced to Aurora local shelf")));
+                assert!(should_surface_status_toast(t!("Install decision sent to Decky Loader")));
+            });
+        }
     }
 }
