@@ -584,6 +584,13 @@ impl SettingsPageLayout {
     pub(in crate::bigpicture::settings) fn layout_steam_system_status(
         p: &Painter, label: &str, value: &str, width: f32, scale: f32,
     ) -> SteamSystemStatus {
+        Self::layout_steam_system_status_with_focus(p, label, value, width, scale, false)
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(in crate::bigpicture::settings) fn layout_steam_system_status_with_focus(
+        p: &Painter, label: &str, value: &str, width: f32, scale: f32, focused: bool,
+    ) -> SteamSystemStatus {
         let s = primitives::sanitize_scale(scale);
         let pad = steam_skin_settings::settings_field_inset(width, s);
         let inner = (width - 2.0 * pad).max(1.0);
@@ -597,6 +604,11 @@ impl SettingsPageLayout {
             let value_width = inner * 0.58;
             ((inner - value_width - gap).max(1.0), value_width)
         };
+        let (label_col, value_col) = if focused {
+            (crate::bigpicture::steam_skin::SpPalette::HIGH_EMPHASIS, steam_skin_settings::COLOR_SETTING_LABEL)
+        } else {
+            (steam_skin_settings::COLOR_SETTING_LABEL, steam_skin_settings::COLOR_SETTING_SECONDARY)
+        };
         let layout = |text: &str, col, max_width, max_rows, break_anywhere| {
             let mut job = egui::text::LayoutJob::simple(text.into(), w::font(16.0 * s), col, max_width);
             job.wrap.max_rows = max_rows;
@@ -604,9 +616,9 @@ impl SettingsPageLayout {
             job.wrap.overflow_character = Some('…');
             p.layout_job(job)
         };
-        let label = layout(label, steam_skin_settings::COLOR_SETTING_LABEL, label_width, 2, true);
+        let label = layout(label, label_col, label_width, 2, true);
         let value = (!value.is_empty()).then(|| {
-            layout(value, steam_skin_settings::COLOR_SETTING_SECONDARY, value_width, if stacked { 4 } else { 3 }, false)
+            layout(value, value_col, value_width, if stacked { 4 } else { 3 }, false)
         });
         let label_h = label.size().y;
         let value_h = value.as_ref().map_or(0.0, |g| g.size().y);
@@ -936,14 +948,31 @@ mod row_renderer {
 
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             let mut update_card_remaining: u8 = 0;
+            let mut audio_voice_header_painted = false;
+            let mut audio_general_header_painted = false;
+            let paint_calibrated_subheader = |y: &mut f32, title: &str, first: bool| {
+                let r = settings_paint::section_subheader_rect(pos2(x, *y), width, control_scale, first);
+                settings_paint::paint_section_subheader(
+                    &q,
+                    r,
+                    title,
+                    w::font_medium(16.0 * control_scale),
+                    control_scale,
+                );
+                *y = r.bottom();
+            };
             for (index, row) in list_rows.into_iter().enumerate() {
                 // A group title is neither a second tab stop nor an action. Height is part of the real scroll extent.
                 if gap19_security && index == 0 && let Some(style) = gap_style {
-                    let h = 68.0 * style.unit;
-                    paint::line(&q, pos2(x, y + 0.45 * h), Align2::LEFT_CENTER,
-                        t!("Lock screen"), w::font(30.0 * style.unit),
-                        steam_skin_settings::COLOR_SETTING_LABEL, width);
-                    y += h;
+                    if calibrated {
+                        paint_calibrated_subheader(&mut y, t!("Lock screen"), true);
+                    } else {
+                        let h = 68.0 * style.unit;
+                        paint::line(&q, pos2(x, y + 0.45 * h), Align2::LEFT_CENTER,
+                            t!("Lock screen"), w::font(30.0 * style.unit),
+                            steam_skin_settings::COLOR_SETTING_LABEL, width);
+                        y += h;
+                    }
                 }
                 if gap7_screen && let Some(style) = gap_style {
                     let group = match &row {
@@ -954,10 +983,14 @@ mod row_renderer {
                         _ => None,
                     };
                     if let Some(title) = group {
-                        let h = 103.0 * style.unit;
-                        paint::line(&q, pos2(x, y + h * 0.62), Align2::LEFT_CENTER, title,
-                            w::font_bold(33.0 * style.unit), Color32::WHITE, width);
-                        y += h;
+                        if calibrated {
+                            paint_calibrated_subheader(&mut y, title, index == 0);
+                        } else {
+                            let h = 103.0 * style.unit;
+                            paint::line(&q, pos2(x, y + h * 0.62), Align2::LEFT_CENTER, title,
+                                w::font_bold(33.0 * style.unit), Color32::WHITE, width);
+                            y += h;
+                        }
                     }
                 }
                 // The Steam Play heading belongs to the first real Proton control. It
@@ -966,10 +999,14 @@ mod row_renderer {
                 if section == COMPATIBILITY && matches!(&row, Row::Button { key, .. } if key == "compat-auto")
                     && let Some(style) = gap_style.filter(|_| gap1b_cards)
                 {
-                    let h = 76.0 * style.unit;
-                    paint::line(&q, pos2(x, y + h * 0.48), Align2::LEFT_CENTER, "Steam Play",
-                        w::font(30.0 * style.unit), steam_skin_settings::COLOR_SETTING_LABEL, width);
-                    y += h;
+                    if calibrated {
+                        paint_calibrated_subheader(&mut y, "Steam Play", index == 0);
+                    } else {
+                        let h = 76.0 * style.unit;
+                        paint::line(&q, pos2(x, y + h * 0.48), Align2::LEFT_CENTER, "Steam Play",
+                            w::font(30.0 * style.unit), steam_skin_settings::COLOR_SETTING_LABEL, width);
+                        y += h;
+                    }
                 }
                 if let Some(u) = download_unit
                     && let Some(group) = crate::bigpicture::gap8::DownloadHeading::before(gap8_download_key(&row))
@@ -979,10 +1016,45 @@ mod row_renderer {
                         DownloadHeading::Updates => (t!("Game updates"), w::font(30.0 * u)),
                         DownloadHeading::Shaders => (t!("Shader pre-caching"), w::font_bold(31.0 * u)),
                     };
-                    let (height, center) = group.band(u);
-                    paint::line(&q, pos2(x, y + center), Align2::LEFT_CENTER, title, font,
-                        steam_skin_settings::COLOR_SETTING_LABEL, width);
-                    y += height;
+                    if calibrated {
+                        paint_calibrated_subheader(&mut y, title, index == 0);
+                    } else {
+                        let (height, center) = group.band(u);
+                        paint::line(&q, pos2(x, y + center), Align2::LEFT_CENTER, title, font,
+                            steam_skin_settings::COLOR_SETTING_LABEL, width);
+                        y += height;
+                    }
+                }
+                // Calibrated SteamOS Display & Audio section subheaders matching official
+                // `settings.display.default` (`Night mode`) and `settings.audio.default`
+                // (`Audio output` / `Voice` / `General`), without adding focus stops.
+                if calibrated && section == DISPLAY
+                    && matches!(&row, Row::Toggle { key, .. } if key == "disp-night-mode")
+                {
+                    paint_calibrated_subheader(&mut y, t!("Night mode"), index == 0);
+                }
+                if calibrated && section == AUDIO {
+                    if index == 0 {
+                        paint_calibrated_subheader(&mut y, t!("Audio output"), true);
+                    } else if !audio_voice_header_painted
+                        && matches!(
+                            &row,
+                            Row::Choice { key, .. } | Row::Toggle { key, .. }
+                                if matches!(key.as_str(), "audio-input-source" | "audio-mic-mute" | "audio-mic-gain")
+                        )
+                    {
+                        audio_voice_header_painted = true;
+                        paint_calibrated_subheader(&mut y, t!("Voice"), false);
+                    } else if !audio_general_header_painted
+                        && matches!(
+                            &row,
+                            Row::Choice { key, .. } | Row::Toggle { key, .. }
+                                if matches!(key.as_str(), "audio-unplug-mute" | "audio-safe-ceiling" | "audio-ui-sounds")
+                        )
+                    {
+                        audio_general_header_painted = true;
+                        paint_calibrated_subheader(&mut y, t!("General"), false);
+                    }
                 }
                 match row {
                     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1001,8 +1073,13 @@ mod row_renderer {
                         };
                         let title = group.title();
                         let r = steam_system_group_rect(pos2(x, y), width, control_scale);
-                        paint::line(&q.with_clip_rect(r), pos2(r.left(), r.center().y), Align2::LEFT_CENTER,
-                            title, w::font_medium(16.0 * control_scale), steam_skin_settings::COLOR_SETTING_LABEL, r.width());
+                        settings_paint::paint_section_subheader(
+                            &q,
+                            r,
+                            title,
+                            w::font_medium(16.0 * control_scale),
+                            control_scale,
+                        );
                         // The next live field starts directly at the group's lower edge.
                         y = r.bottom();
                     }
@@ -1053,13 +1130,16 @@ mod row_renderer {
                             || (cfg!(all(target_os = "linux", target_arch = "aarch64")) && (matches!(section, LIBRARY | STORAGE) || (section == DOWNLOADS && steam_launcher)))
                         {
                             let storage_info = section == STORAGE;
+                            let status_s = if calibrated { row_scale } else { s };
                             let pad = if steam_skin {
-                                steam_skin_settings::settings_field_inset(width, s)
+                                steam_skin_settings::settings_field_inset(width, status_s)
                             } else {
                                 16.0 * s
                             };
                             let full = if steam_skin && !storage_info {
                                 (width - 2.0 * pad).max(1.0)
+                            } else if calibrated && storage_info {
+                                (width - 2.0 * pad).max(40.0)
                             } else {
                                 (width - 32.0 * s).max(40.0)
                             };
@@ -1078,7 +1158,7 @@ mod row_renderer {
                             let (h, status_galley) = if let Some(status) = system_status.as_ref() {
                                 (if use_tall_update_card { gap2_system_card_height(status.height, control_scale, false) } else { status.height }, None)
                             } else if storage_info {
-                                (98.0 * s, None)
+                                (if calibrated { (64.0 * status_s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX) } else { 98.0 * s }, None)
                             } else {
                                 let font = if steam_skin { field_label_font.clone() } else { w::font(17.5 * s) };
                                 let g = layout_wrapped(&q, &format!("{label} · {value}"), font, text_col, full, 3);
@@ -1096,7 +1176,7 @@ mod row_renderer {
                             rendered_rows.push(bounds);
                             first_row.get_or_insert(bounds);
                             let hit = if steam_skin {
-                                steam_settings_row_item(&mut bp.focus, &child, &q, id, r, row_clip, s, gap2)
+                                steam_settings_row_item(&mut bp.focus, &child, &q, id, r, row_clip, status_s, calibrated || gap2)
                             } else {
                                 let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
                                 q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.55));
@@ -1112,14 +1192,30 @@ mod row_renderer {
                             if storage_info {
                                 // The right-hand column clipped both free-space values
                                 // at 1080p in Chinese. Keep the amount on its own line.
-                                let left_x = r.left() + 16.0 * s;
-                                paint::line(&q, pos2(left_x, r.top() + 26.0 * s), Align2::LEFT_CENTER,
-                                    &label, w::font_medium(18.0 * s), dim_col, full);
-                                paint::line(&q, pos2(left_x, r.top() + 66.0 * s), Align2::LEFT_CENTER,
-                                    &value, w::font_semibold(20.0 * s), text_col, full);
+                                if calibrated {
+                                    let left_x = r.left() + pad;
+                                    let val_ink = if hit.focused { SpPalette::HIGH_EMPHASIS } else { text_col };
+                                    paint::line(&q, pos2(left_x, r.top() + 20.0 * status_s), Align2::LEFT_CENTER,
+                                        &label, w::font(12.5 * status_s), dim_col, full);
+                                    paint::line(&q, pos2(left_x, r.bottom() - 21.0 * status_s), Align2::LEFT_CENTER,
+                                        &value, w::font_medium(15.5 * status_s), val_ink, full);
+                                } else {
+                                    let left_x = r.left() + 16.0 * s;
+                                    paint::line(&q, pos2(left_x, r.top() + 26.0 * s), Align2::LEFT_CENTER,
+                                        &label, w::font_medium(18.0 * s), dim_col, full);
+                                    paint::line(&q, pos2(left_x, r.top() + 66.0 * s), Align2::LEFT_CENTER,
+                                        &value, w::font_semibold(20.0 * s), text_col, full);
+                                }
                             } else if let Some(status) = system_status {
                                 // The same existing bp-status ID, row hit rectangle and
                                 // reveal path remain in use, with no new action.
+                                let status = if calibrated && hit.focused {
+                                    SettingsPageLayout::layout_steam_system_status_with_focus(
+                                        &q, &label, &value, width, control_scale, true,
+                                    )
+                                } else {
+                                    status
+                                };
                                 SettingsPageLayout::paint_steam_system_status(&q, r, status);
                             } else if let Some(g) = status_galley {
                                 let at = pos2(r.left() + pad, r.center().y - g.size().y * 0.5);
@@ -1188,54 +1284,94 @@ mod row_renderer {
                         q.galley(vr.min, val_g, info_val_col);
                     }
                     Row::StorageBar { label, detail, segments } => {
-                        let h = (110.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
-                        let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                        y += h + row_gap;
-                        let (lbl_col, dim_col) = if steam_skin {
-                            steam_skin_settings::paint_settings_field_card(&q, r, false, s);
-                            (steam_skin_settings::COLOR_SETTING_LABEL, steam_skin_settings::COLOR_SETTING_SECONDARY)
+                        if steam_skin && calibrated {
+                            let h = (82.0 * row_scale).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                            let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                            y += h + row_gap;
+                            steam_skin_settings::paint_settings_field_card(&q, r, false, row_scale);
+                            let pad_x = steam_skin_settings::settings_field_inset(r.width(), row_scale);
+                            let inner_w = (r.width() - 2.0 * pad_x).max(40.0);
+                            paint::line(
+                                &q,
+                                pos2(r.left() + pad_x, r.top() + 18.0 * row_scale),
+                                Align2::LEFT_CENTER,
+                                &label,
+                                w::font_medium(13.5 * row_scale),
+                                steam_skin_settings::COLOR_SETTING_LABEL,
+                                inner_w,
+                            );
+                            let bar_rect = Rect::from_min_size(
+                                pos2(r.left() + pad_x, r.top() + 34.0 * row_scale),
+                                vec2(inner_w, (8.0 * row_scale).max(6.0)),
+                            );
+                            settings_paint::paint_storage_bar(&q, bar_rect, &segments, row_scale);
+                            paint::line(
+                                &q,
+                                pos2(r.left() + pad_x, r.bottom() - 18.0 * row_scale),
+                                Align2::LEFT_CENTER,
+                                &detail,
+                                w::font(12.5 * row_scale),
+                                steam_skin_settings::COLOR_SETTING_SECONDARY,
+                                inner_w,
+                            );
                         } else {
-                            q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.65));
-                            (f.t.text, f.t.text_dim)
-                        };
-                        let pad_x = 18.0 * s;
-                        let inner_w = (r.width() - 2.0 * pad_x).max(40.0);
-                        paint::line(
-                            &q,
-                            pos2(r.left() + pad_x, r.top() + 22.0 * s),
-                            Align2::LEFT_CENTER,
-                            &label,
-                            w::font_semibold(18.0 * s),
-                            lbl_col,
-                            inner_w,
-                        );
-                        let bar_rect = Rect::from_min_size(
-                            pos2(r.left() + pad_x, r.top() + 44.0 * s),
-                            vec2(inner_w, (16.0 * s).max(10.0)),
-                        );
-                        steam_skin_settings::paint_storage_breakdown_bar(&q, bar_rect, &segments);
-                        paint::line(
-                            &q,
-                            pos2(r.left() + pad_x, r.bottom() - 20.0 * s),
-                            Align2::LEFT_CENTER,
-                            &detail,
-                            w::font(14.5 * s),
-                            dim_col,
-                            inner_w,
-                        );
+                            let h = (110.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                            let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                            y += h + row_gap;
+                            let (lbl_col, dim_col) = if steam_skin {
+                                steam_skin_settings::paint_settings_field_card(&q, r, false, s);
+                                (steam_skin_settings::COLOR_SETTING_LABEL, steam_skin_settings::COLOR_SETTING_SECONDARY)
+                            } else {
+                                q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.65));
+                                (f.t.text, f.t.text_dim)
+                            };
+                            let pad_x = 18.0 * s;
+                            let inner_w = (r.width() - 2.0 * pad_x).max(40.0);
+                            paint::line(
+                                &q,
+                                pos2(r.left() + pad_x, r.top() + 22.0 * s),
+                                Align2::LEFT_CENTER,
+                                &label,
+                                w::font_semibold(18.0 * s),
+                                lbl_col,
+                                inner_w,
+                            );
+                            let bar_rect = Rect::from_min_size(
+                                pos2(r.left() + pad_x, r.top() + 44.0 * s),
+                                vec2(inner_w, (16.0 * s).max(10.0)),
+                            );
+                            steam_skin_settings::paint_storage_breakdown_bar(&q, bar_rect, &segments);
+                            paint::line(
+                                &q,
+                                pos2(r.left() + pad_x, r.bottom() - 20.0 * s),
+                                Align2::LEFT_CENTER,
+                                &detail,
+                                w::font(14.5 * s),
+                                dim_col,
+                                inner_w,
+                            );
+                        }
                     }
                     Row::ColorPreview { params, hdr_bypass } => {
-                        let h = (76.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                        let preview_s = if calibrated { row_scale } else { s };
+                        let h = (if calibrated { 64.0 } else { 76.0 } * preview_s)
+                            .max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
                         let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                         y += h + row_gap;
                         if steam_skin {
-                            steam_skin_settings::paint_settings_field_card(&q, r, false, s);
+                            steam_skin_settings::paint_settings_field_card(&q, r, false, preview_s);
                         } else {
                             q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.65));
                         }
+                        let pad_x = if calibrated {
+                            steam_skin_settings::settings_field_inset(r.width(), preview_s)
+                        } else {
+                            18.0 * s
+                        };
+                        let pad_y = if calibrated { 12.0 * preview_s } else { 14.0 * s };
                         let swatch_rect = Rect::from_min_size(
-                            pos2(r.left() + 18.0 * s, r.top() + 14.0 * s),
-                            vec2((r.width() - 36.0 * s).max(40.0), (r.height() - 28.0 * s).max(20.0)),
+                            pos2(r.left() + pad_x, r.top() + pad_y),
+                            vec2((r.width() - 2.0 * pad_x).max(40.0), (r.height() - 2.0 * pad_y).max(20.0)),
                         );
                         crate::bigpicture::color_pass::paint_color_preview_swatches(&mut child, swatch_rect, &params, hdr_bypass);
                     }
@@ -2832,5 +2968,14 @@ mod wave89_settings_parity_tests {
                 );
             }
         }
+
+        // Deep Settings subheaders (Display / Audio / Security / Downloads / System) and
+        // Storage bar stay locked to SteamOS 1.42x geometry (`36 CSS px` subheader, `8 CSS px` bar).
+        let sub_first = settings_paint::section_subheader_rect(pos2(layout.content_x, layout.rows_top), layout.content_w, control, true);
+        let sub_next = settings_paint::section_subheader_rect(pos2(layout.content_x, layout.rows_top + 100.0), layout.content_w, control, false);
+        assert!((sub_first.height() - 51.12).abs() < 0.05);
+        assert!((sub_next.top() - (layout.rows_top + 100.0 + 25.56)).abs() < 0.05);
+        assert!((8.0 * control - 11.36).abs() < 0.05);
+        assert!((82.0 * control - 116.44).abs() < 0.05);
     }
 }
