@@ -802,23 +802,23 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | 功能编号 | 可独立核验的结果 | 状态 | 依据或条件 |
 | --- | --- | --- | --- |
 | P01a.01 | Decky Clash ARM64 · 拒绝敏感读取 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · QA-v3，`w15b-03-clash-panel.jpg`：Decky Clash ARM64 本次面板样本未暴露凭据或订阅内容。 |
-| P01a.02 | Decky Clash ARM64 · 核心状态对照 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 未授予读取 |
-| P01a.03 | Decky Clash ARM64 · 配置读取 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 未授予读取 |
-| P01a.04 | Decky Clash ARM64 · 连接状态 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 未授予读取 |
-| P01a.05 | Decky Clash ARM64 · 切换配置 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离代理配置 |
-| P01a.06 | Decky Clash ARM64 · 操作仪表板 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 未授权 |
-| P01a.07 | Decky Clash ARM64 · 外部访问开关 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离网络 |
+| P01a.02 | Decky Clash ARM64 · 核心状态对照 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 未授予读取 · 2026-12-24 qa-agy003（aurora.wave88 `41e89e29…`）原装面板已实屏渲染「Mihomo 正在运行」（`30-clash-panel-readonly.png`），但未记录宿主机真实 `mihomo` 进程/版本对照且 `loopback_checks` 仅脚本自测 HTTP mock 未走 Aurora/插件代码，维持受阻（不虚升） |
+| P01a.03 | Decky Clash ARM64 · 配置读取 | 通过 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-24 qa-agy003（aurora.wave88 `41e89e29…`）PASS：原装 QAM→Decky→Decky Clash ARM64 0 弹窗只读打开并滚屏（`shots/30-clash-panel-readonly.png`、`31-clash-panel-scrolled.png`，`states/clash-panel/scrolled.state.json`），实机读通全部真实配置项（`启用 Mihomo=开`、`运行模式=规则`、订阅下拉项已加载且脱敏不记名、`管理面板=yacd`、`自动启动=开`、`允许远程访问=关`、`覆写配置 DNS 设置=开`、`增强模式=Redir Host`、`Steam 下载使用本地 CDN=开`）；零明文凭据泄露、真实 Clash 目录零改动（`real_clash_unchanged=true`）、测后还原 `aurora.wave42g` 且红线全绿（`redline.all_ok=true`） |
+| P01a.04 | Decky Clash ARM64 · 连接状态 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 未授予读取 · 2026-12-24 qa-agy003（aurora.wave88）原装面板底缘仅截到「上传 0.0 KB/s (66.2 MB)」，未完整截取连接列表/下载速率且 `loopback_checks` 仅脚本自测 mock 未走 Aurora/插件代码，维持受阻（不虚升） |
+| P01a.05 | Decky Clash ARM64 · 切换配置 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离代理配置 · 2026-12-24 qa-agy003（aurora.wave88）仅脚本内自测 `127.0.0.1` loopback mock，未通过 Aurora/Decky Clash 插件交互执行，维持受阻（不虚升） |
+| P01a.06 | Decky Clash ARM64 · 操作仪表板 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 未授权 · 2026-12-24 qa-agy003（aurora.wave88）原装面板只读显示 `管理面板=yacd` 但未打开交互且 loopback mock 未走 Aurora/插件代码，维持受阻（不虚升） |
+| P01a.07 | Decky Clash ARM64 · 外部访问开关 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离网络 · 2026-12-24 qa-agy003（aurora.wave88）原装面板只读确认 `允许远程访问=关` 未切换，loopback mock 403 仅脚本自测，维持受阻（不虚升） |
 | P01a.08 | Decky Clash ARM64 · 日志脱敏 | 通过 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) |
-| P01b.01 | Decky Clash ARM64 · 订阅导入 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 |
-| P01b.02 | Decky Clash ARM64 · 编辑订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 |
-| P01b.03 | Decky Clash ARM64 · 复制订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 |
-| P01b.04 | Decky Clash ARM64 · 排序订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 |
-| P01b.05 | Decky Clash ARM64 · 更新订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 |
-| P01b.06 | Decky Clash ARM64 · 删除订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 |
-| P01b.07 | Decky Clash ARM64 · 地理数据更新 | 未测 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P01b.01 | Decky Clash ARM64 · 订阅导入 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 · 2026-12-24 qa-agy003（aurora.wave88）仅脚本内 `127.0.0.1` loopback mock 自测（未走 Aurora/插件 UI 或后端），维持受阻（不虚升） |
+| P01b.02 | Decky Clash ARM64 · 编辑订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 · 2026-12-24 qa-agy003 仅脚本 loopback mock 自测，维持受阻 |
+| P01b.03 | Decky Clash ARM64 · 复制订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 · 2026-12-24 qa-agy003 仅脚本 loopback mock 自测，维持受阻 |
+| P01b.04 | Decky Clash ARM64 · 排序订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 · 2026-12-24 qa-agy003 仅脚本 loopback mock 自测，维持受阻 |
+| P01b.05 | Decky Clash ARM64 · 更新订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 · 2026-12-24 qa-agy003 仅脚本 loopback mock 自测，维持受阻 |
+| P01b.06 | Decky Clash ARM64 · 删除订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 · 2026-12-24 qa-agy003 仅脚本 loopback mock 自测，维持受阻 |
+| P01b.07 | Decky Clash ARM64 · 地理数据更新 | 未测 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-24 qa-agy003 仅脚本 loopback mock 自测（真插件 Geo URL 硬编码 GitHub），维持未测 |
 | P01b.08 | Decky Clash ARM64 · 升级取消 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 触发 `Geo 文件 -> 重新安装` 时默认 `< 拒绝` 拦截并安全取消，`mihomo` 与配置零改动 |
-| P01b.09 | Decky Clash ARM64 · WebDAV备份 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试端 |
-| P01b.10 | Decky Clash ARM64 · WebDAV恢复 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试端 |
+| P01b.09 | Decky Clash ARM64 · WebDAV备份 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试端 · 2026-12-24 qa-agy003 仅脚本 loopback WebDAV mock 自测（未走 Aurora/插件 UI 或后端），维持受阻 |
+| P01b.10 | Decky Clash ARM64 · WebDAV恢复 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试端 · 2026-12-24 qa-agy003 仅脚本 loopback WebDAV mock 自测（未走 Aurora/插件 UI 或后端），维持受阻 |
 | P02a.01 | Armada Control · 全局电源配置 | 通过 | [Wave 36B QA-v14](odin3-game-mode.zh-CN.md#wave-36b-实机回填qa-v14) · `default_profile balanced->eco->balanced` 实机切换并独立回读还原 |
 | P02a.02 | Armada Control · 逐游戏电源配置 | 通过 | [Wave 41B DSH QA](odin3-game-mode.zh-CN.md#wave-41b-实机回填dsh-qa) · TUNIC 553420 保留原启动选项直启成功，逐游戏 Performance override 实机生效，退游恢复 Balanced 并还原配置基线 |
 | P02a.03 | Armada Control · 性能调整 | 通过 | [Wave 39A/39B QA-v15](odin3-game-mode.zh-CN.md#wave-39a39b-实机回填qa-v15) · QAM 性能面板帧率限制 `off -> 30 -> off` 独立回读 `perf_profiles.json` 闭环 |
@@ -842,17 +842,17 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P02c.08 | Armada Control · 游戏缓存取消清理 | 通过 | [Wave 40A QA-v18](odin3-game-mode.zh-CN.md#wave-40a-实机回填qa-v18) · `启用休眠日志` 开关写入 `/etc/armada/sleep-debug-hook` 及 drop-in 后关闭清空 `systemd-suspend.service.d/` 100% 还原 |
 | P03a.01 | Armada Emulation · 模拟器目录 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 单次只读许可完整渲染 `ARMSX2`/`Azahar`/`BigPEmu` 等模拟器目录 |
 | P03a.02 | Armada Emulation · 安装状态 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 工具页准确呈现已安装状态（`Steam ROM Manager ✓`）且零改动 |
-| P03a.03 | Armada Emulation · 安装 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本；[qa-dsh54](odin3-game-mode.zh-CN.md#wave-57-实机回填qa-dsh54candidatepartial) 仅部署插件 Python 后端 + 127.0.0.1 HTTPS 沙盒 candidate/partial（未走 Decky UI/RPC、真实目录），不升 PASS |
-| P03a.04 | Armada Emulation · 替换 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
-| P03a.05 | Armada Emulation · 更新 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
-| P03a.06 | Armada Emulation · 任务取消 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 目录受阻；[qa-dsh54](odin3-game-mode.zh-CN.md#wave-57-实机回填qa-dsh54candidatepartial) 仅部署插件 Python 后端 + 127.0.0.1 HTTPS 沙盒 candidate/partial（未走 Decky UI/RPC、真实目录），不升 PASS |
-| P03a.07 | Armada Emulation · 卸载 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本；[qa-dsh54](odin3-game-mode.zh-CN.md#wave-57-实机回填qa-dsh54candidatepartial) 仅部署插件 Python 后端 + 127.0.0.1 HTTPS 沙盒 candidate/partial（未走 Decky UI/RPC、真实目录），不升 PASS |
-| P03a.08 | Armada Emulation · 配置重置 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
-| P03b.01 | Armada Emulation · 创建模拟器快捷方式 | 受阻 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
-| P03b.02 | Armada Emulation · 启动模拟器 | 受阻 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
-| P03b.03 | Armada Emulation · 移除指定条目 | 受阻 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
-| P03b.04 | Armada Emulation · 重载入口 | 未测 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P03b.05 | Armada Emulation · 桌面入口 | 未测 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P03a.03 | Armada Emulation · 安装 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本；[qa-dsh54](odin3-game-mode.zh-CN.md#wave-57-实机回填qa-dsh54candidatepartial) 仅部署插件 Python 后端 + 127.0.0.1 HTTPS 沙盒 candidate/partial（未走 Decky UI/RPC、真实目录），不升 PASS · 2026-12-24 qa-agy003（aurora.wave88）复验同范围隔离沙盒通过并清零，但实机 QAM UI 4s 内仍停在「加载中」（`20-emulation-catalog.png`），维持受阻 |
+| P03a.04 | Armada Emulation · 替换 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 · 2026-12-24 qa-agy003（aurora.wave88）仅隔离后端沙盒通过（实机 QAM 仍「加载中」），维持受阻 |
+| P03a.05 | Armada Emulation · 更新 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 · 2026-12-24 qa-agy003（aurora.wave88）仅隔离后端沙盒通过（实机 QAM 仍「加载中」），维持受阻 |
+| P03a.06 | Armada Emulation · 任务取消 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 目录受阻；[qa-dsh54](odin3-game-mode.zh-CN.md#wave-57-实机回填qa-dsh54candidatepartial) 仅部署插件 Python 后端 + 127.0.0.1 HTTPS 沙盒 candidate/partial（未走 Decky UI/RPC、真实目录），不升 PASS · 2026-12-24 qa-agy003 仅隔离后端沙盒通过，维持受阻 |
+| P03a.07 | Armada Emulation · 卸载 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本；[qa-dsh54](odin3-game-mode.zh-CN.md#wave-57-实机回填qa-dsh54candidatepartial) 仅部署插件 Python 后端 + 127.0.0.1 HTTPS 沙盒 candidate/partial（未走 Decky UI/RPC、真实目录），不升 PASS · 2026-12-24 qa-agy003 仅隔离后端沙盒通过，维持受阻 |
+| P03a.08 | Armada Emulation · 配置重置 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 · 2026-12-24 qa-agy003 仅隔离后端沙盒通过（未走实机 UI），维持受阻 |
+| P03b.01 | Armada Emulation · 创建模拟器快捷方式 | 受阻 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 · 2026-12-24 qa-agy003 仅隔离后端沙盒记录通过（未创建真实 Aurora/Steam 快捷方式），维持受阻 |
+| P03b.02 | Armada Emulation · 启动模拟器 | 受阻 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 · 2026-12-24 qa-agy003 仅隔离后端沙盒脚本启动通过（未走 Aurora 实机启动），维持受阻 |
+| P03b.03 | Armada Emulation · 移除指定条目 | 受阻 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 · 2026-12-24 qa-agy003 仅隔离后端沙盒清除校验通过，维持受阻 |
+| P03b.04 | Armada Emulation · 重载入口 | 未测 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-24 qa-agy003 仅隔离后端沙盒 `clear_reload` 校验（未触实机 Loader 重载），维持未测 |
+| P03b.05 | Armada Emulation · 桌面入口 | 未测 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-24 qa-agy003 仅隔离后端沙盒 `switch_desktop_shim` 校验（未触实机桌面切换），维持未测 |
 | P04a.01 | Armada Store · 商店持续读取 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 单次允许只读 getter 后实屏加载 5 大分类目录，零权限循环；[Wave 26 QA-v7](odin3-game-mode.zh-CN.md#wave-26-实机回填qa-v7) 复验 `Armada Store 0.2.0` 授权后无报错完整渲染 5 大分类且未篡改用户快捷方式 |
 | P04a.02 | Armada Store · Android搜索 | 受阻 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 · 2026-12-24 qa-dsh102（wave79）仍 BLOCKED（0 新 PASS）：已到 Store→Android Apps→搜索框并唤起 OSK；OSK 存活 1.124/2.18s、B 取消成功、A 重开 >1.05s 仍开（回归点 PASS）；但 uinput 物理文本未进入输入框，Enter 仅出拼音预编辑（g 1/2，候选过/给/高/国），无 query/提交/结果/DOM → 整体仍受阻；下一步真实输入/提交/结果+DOM |
 | P04a.03 | Armada Store · 手选导入 | 受阻 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
@@ -1014,3 +1014,15 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 - **`P09a.09` 升级通过**：TUNIC `553420` 经原装 Vela 启用 CuNNy + FG 2×，以 15 词 `launch_set` 真启动无 `launch_failure`；`/tmp/vela-live/npufg-553420.status.json` `state="active", fused=1, mult=2`（1920×1080），`/run/vela-npu/diag/status.json` `loaded_graphs=["rife415_lite_288x160_pyr_gs16_b23"], active_clients=1, total_jobs 25975->25976, total_errors=0`。
 - **维持原状态项（绝不虚升）**：`P09b.07`（点击 Vela 0.32.1「更新」后 8s 停在「正在校验下载…」无确认/取消框，维持失败）、`P05b.03/.04`（定位 `local_bridge/protocol.rs:158` `project_release` 裁剪 `release.assets` 致 Wine Cask 丢弃安装任务，维持受阻）、`N07.08`（`http_status=200, shape=NoKnownObject, reason_code=wallet.assignment_unavailable`，维持失败）；另复验 OSK 彩色 Emoji（`N04.08`）与 NPU Power/Vela 功耗档切换（`P07.04` / `P09b.03`）。
 - 本轮 SSoT 正式推进：**724/845 → 726/845（85.9%）**（5 failed / 108 blocked / 6 untested，完整场景保持 79/118）。
+
+
+## 2026-12-24 QA-AGY003 回填（wave88；+1 新 SSoT PASS：P01a.03，SSoT 727/845）
+
+- qa-agy003（aurora.wave88 `41e89e29…`，22:57–22:59，证据 `D:\Aurora-Tools\qa-evidence\qa-agy003\`）：热切 `aurora.wave88`（PID `1730959`，Sway PID `61791` 未变，`keys_sent=111`），终检 100% 还原回归 `aurora.wave42g`（PID `1732107`，Tab/Home），`report.json` `redline.all_ok=true`（kernel DPU/LUT/enc35 = 0/0/0/0，VDF 704 / userdata 4085 / saves 421 / boot 10 / prod 84 / host.js / loader / TUNIC acf / real Clash·Store·Emu·user_dirs 全一致，`agy_test_leftovers=[]`）。
+- **Wave 88 回归真机验证（2 项代码修复 PASS + 6 页 1080p 扫拍完成）**：
+  - `confirm-focus`（`aa47be31`/`9f29ba41`）**真机行为 PASS**：TUNIC `553420` `GameManage` 卸载确认页初始聚焦「取消」（`0x84f7e835566559de`，白高亮 `y315..409`），Right/Left 零逃逸；Down 稳定切至确认行「注销此副本并保留文件」（`0xee55f0f8252d7373`，高亮 `y421..515`，`shots/confirm-06-after-down.png` 核实），Right/Left 零逃逸；Up 返回「取消」，B 安全退回齿轮菜单，`zero_mutation_in_place=true`（脚本因确认行 `focused_label=null` 误报 FAIL，人工核图确认 PASS）。
+  - `Settings` 首帧遥测（`2261ee09`/`88c32fb3`）**真机 PASS**：`logs/wave88-host-journal.txt` 实证转场帧 `1596..1602` 仅打 `settings_launcher_rail_motion`（0 条 unsettled geometry INFO），首条 `tb0c_launcher_gates scope="settings"` 与 `settings_launcher_rail_geometry` 均于 `frame=1606` `view_settled=true` 发射且 **`rail_right_px=384.43` / `rail_width_px=384.0` / `reference_frame_candidate=true`**（脚本因 ANSI 转义与 `y735` 命中右卡边误报 FAIL，人工核日志与 `shots/settings.png` 确认 PASS）。
+  - 6 页 1080p 扫拍（`home`/`qam`/`left-menu`/`left-menu-settings`/`library`/`detail`/`settings`）全部原生 `1920×1080`；确认 Left Menu 顶栏 4 格信号+无右侧模糊与 5 页单一 `1.42×` 标尺仍待 Wave 89 收口。
+- **`P01a.03` 升级通过（+1）**：原装 QAM→Decky→Decky Clash ARM64 0 弹窗只读实屏读通全部真实配置项（`30/31-clash-panel-*.png`，零凭据泄露、`real_clash_unchanged=true`）。
+- **严守 0 虚升维持原态**：`P01a.02`（未做宿主机真实 `mihomo` 进程对照）、`P01a.04`（底缘仅见上传速率未完整截连接态）、`P01a.05–.07` 与 `P01b.01–.07/.09/.10`（`loopback_checks` 仅脚本自测 HTTP mock，未走 Aurora 或 Decky Clash 插件代码）、`P03a.03–.08` 与 `P03b.01–.05`（实机 QAM UI 4s 内仍停在「加载中」，仅隔离 Python 沙盒后端 11/11 通过且清零，不冒充 UI PASS）。
+- 本轮 SSoT 正式推进：**726/845 → 727/845（86.0%）**（5 failed / 107 blocked / 6 untested，完整场景保持 79/118）。
