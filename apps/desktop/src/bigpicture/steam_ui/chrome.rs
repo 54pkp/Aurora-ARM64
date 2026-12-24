@@ -29,6 +29,7 @@ use super::footer_wash::paint_home_footer_wash;
 use super::glyphs::{self, GlyphStyle, SteamGlyph};
 use super::home::HomeFooter;
 use super::primitives;
+use super::settings_paint;
 
 // ---------- Canonical Focus IDs (SSoT — shared by `mod.rs::is_bar_id` and `AuroraDefault`) ----------
 
@@ -1104,17 +1105,21 @@ pub(crate) fn draw_footer_items(
     let native_main_menu = launcher_main_menu_chrome(bp, ui, steam_skin, high_contrast);
     let home = use_home_chrome(bp, high_contrast);
     if odin == Some(PageChrome::Settings) && !opaque {
-        let full_bottom = Rect::from_min_max(
-            pos2(screen.left(), screen.bottom() - footer_height(screen, s).max(bar_h)),
-            screen.max,
-        );
-        if full_bottom.is_positive() {
-            let rail_scale = standard_footer_s.map_or(s, |css_s| (s * 1.06).min(css_s));
-            let (rail, pane) = super::settings_paint::columns(
-                full_bottom,
-                super::settings_paint::rail_width(full_bottom.width(), rail_scale),
+        let top = screen.bottom() - footer_height(screen, s).max(bar_h);
+        if top < bar_rect.top() {
+            // Paint only any narrow band above `bar_rect` (e.g. inflated scale);
+            // `paint_footer_chrome_with_material` paints the shared two-column
+            // backdrop inside `bar_rect` itself (`HL_DRIFT = 0`).
+            let gap_band = Rect::from_min_max(
+                pos2(screen.left(), top),
+                pos2(screen.right(), bar_rect.top()),
             );
-            super::settings_paint::paint_columns(&p.with_clip_rect(full_bottom), rail, pane);
+            let rail_scale = standard_footer_s.map_or(s, |css_s| (s * 1.06).min(css_s));
+            let (rail, pane) = settings_paint::columns(
+                gap_band,
+                settings_paint::rail_width(gap_band.width(), rail_scale),
+            );
+            settings_paint::paint_columns(&p.with_clip_rect(gap_band), rail, pane);
         }
     }
     let library_material = (odin == Some(PageChrome::Library) && !opaque
@@ -2429,6 +2434,26 @@ mod tests {
             bp.active_glyph_family(true) == GlyphFamily::SteamDeck,
             "STEAM text pill must only appear for SteamDeck family, never hardcoded"
         );
+    }
+
+    #[test]
+    fn w91_b1_aurora_default_skin_unaffected_by_steam_chrome_updates() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::AuroraDefault);
+        assert!(!bp.is_steam_skin());
+        for page in [Page::Tab(Tab::Home), Page::Tab(Tab::Library), Page::Settings, Page::Game(553420)] {
+            assert_eq!(PageChrome::for_page(&page, bp.is_steam_skin(), false, screen, 1.0), None);
+        }
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert!(!launcher_qam_chrome(&bp, ui, false, false));
+            assert!(!launcher_main_menu_chrome(&bp, ui, false, false));
+            assert!(standard_launcher_chrome_scale(&mut bp, ui, screen, 1.5, false, false).is_none());
+            assert!(home_footer_art_band(&mut bp, ui, 1.5).is_none());
+        });
+        out.textures_delta.clear();
     }
 
 }

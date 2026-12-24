@@ -201,16 +201,32 @@ mod status_flow {
         battery: bool,
         native: bool,
     ) -> f32 {
-        let gap = if native { 14.0 } else { 10.0 };
-        let mut budget = 44.0 + 48.0 + 32.0 + 58.0 + 22.0 + 32.0 + 4.0 * gap;
-        for (present, points) in [
-            (download, 72.0),
-            (recording, 22.0),
-            (bluetooth, 18.0),
-            (battery, 48.0),
-        ] {
+        let mut budget = if native {
+            // Measured SteamOS flex cells: 20 right pad + 64 search/left + 32 avatar + 10 gap
+            // + 86 clock + 38 wifi + 38 bell + 6 margin = 294 CSS px base.
+            294.0
+        } else {
+            let gap = 10.0;
+            44.0 + 48.0 + 32.0 + 58.0 + 22.0 + 32.0 + 4.0 * gap
+        };
+        let optional = if native {
+            [
+                (download, 76.0),
+                (recording, 28.0),
+                (bluetooth, 26.0),
+                (battery, 48.0),
+            ]
+        } else {
+            [
+                (download, 82.0),
+                (recording, 32.0),
+                (bluetooth, 28.0),
+                (battery, 58.0),
+            ]
+        };
+        for (present, points) in optional {
             if present {
-                budget += points + gap;
+                budget += points;
             }
         }
         base.min(width / budget).min(height / 32.0)
@@ -307,33 +323,52 @@ fn compute_top_bar_layout(
     // Reserve the same square at the trailing edge on every route.
     let side = (SpMetrics::AVATAR_SIZE * s).min(bar_h).max(1.0);
     let avatar_rect = slot(rx, side, side);
-    rx = avatar_rect.left() - gap;
+    rx = avatar_rect.left() - if native {
+        // Measured SteamOS gap between avatar image left (1301.5 CSS) and clock cell right (1291.5 CSS).
+        (10.0 * s).min(bar_rect.width() * 0.015)
+    } else {
+        gap
+    };
 
-    // 7. Tabular-nums Clock (.Clock).
-    let clock_w = (58.0 * s).min((bar_rect.width() * 0.12).max(24.0 * s));
+    // 7. Tabular-nums Clock (.Clock: 86 CSS px cell with 10px horizontal padding).
+    let clock_w = if native {
+        (86.0 * s).min((bar_rect.width() * 0.14).max(32.0 * s))
+    } else {
+        (58.0 * s).min((bar_rect.width() * 0.12).max(24.0 * s))
+    };
     let clock_rect = slot(rx, clock_w, 24.0 * s);
-    rx = clock_rect.left() - gap;
+    rx = clock_rect.left() - if native { 0.0 } else { gap };
 
-    // 6. Battery icon in its own 48 CSS px cell; no percentage text.
+    // 6. Battery icon in its own 48 CSS px cell; no percentage text or wattage.
     let battery_rect = if has_battery {
-        let bat_w = 48.0 * home_css_unit(s);
+        let bat_w = if native {
+            48.0 * s
+        } else {
+            48.0 * home_css_unit(s)
+        };
         let r = slot(rx, bat_w, SpMetrics::HEADER_BATTERY_HEIGHT * s);
-        rx = r.left() - if native { 5.0 * s } else { gap };
+        rx = r.left() - if native { 0.0 } else { gap };
         Some(r)
     } else {
         None
     };
 
-    // 5. Wi-Fi Signal Icon (18px glyph in 22px slot).
+    // 5. Wi-Fi Signal Icon (18px fan glyph centered in measured 38 CSS px cell).
     let wifi_size = (SpMetrics::HEADER_ICON_SIZE * s + 4.0 * s).min(bar_h).max(1.0);
-    let wifi_rect = slot(rx, wifi_size, wifi_size);
-    rx = wifi_rect.left() - if native { 7.0 * s } else { gap };
+    let wifi_w = if native {
+        (38.0 * s).min((bar_rect.width() * 0.08).max(wifi_size))
+    } else {
+        wifi_size
+    };
+    let wifi_rect = slot(rx, wifi_w, wifi_size);
+    rx = wifi_rect.left() - if native { 0.0 } else { gap };
 
     // 4. Optional Bluetooth Indicator.
     let bt_rect = if has_bluetooth {
-        let bt_size = (SpMetrics::HEADER_ICON_SIZE * s).min(bar_h).max(1.0);
-        let r = slot(rx, bt_size, bt_size);
-        rx = r.left() - gap;
+        let bt_h = (SpMetrics::HEADER_ICON_SIZE * s).min(bar_h).max(1.0);
+        let bt_w = if native { (26.0 * s).min(bar_h).max(bt_h) } else { bt_h };
+        let r = slot(rx, bt_w, bt_h);
+        rx = r.left() - if native { 0.0 } else { gap };
         Some(r)
     } else {
         None
@@ -341,24 +376,32 @@ fn compute_top_bar_layout(
 
     // 3. Optional Game Recording Indicator.
     let recording_rect = if is_recording {
-        let rec_w = (22.0 * s).min(bar_h).max(1.0);
+        let rec_w = if native {
+            (28.0 * s).min(bar_h).max(1.0)
+        } else {
+            (22.0 * s).min(bar_h).max(1.0)
+        };
         let rec_h = (SpMetrics::HEADER_ICON_SIZE * s).min(bar_h).max(1.0);
         let r = slot(rx, rec_w, rec_h);
-        rx = r.left() - gap;
+        rx = r.left() - if native { 0.0 } else { gap };
         Some(r)
     } else {
         None
     };
 
-    // 2. Notification Bell (.NotificationsIcon).
+    // 2. Notification Bell (.NotificationsIcon: 18px solid silhouette in 38 CSS px cell).
     let bell_side = (SpMetrics::AVATAR_SIZE * s).min(bar_h).max(1.0);
+    let bell_w = if native {
+        (38.0 * s).min((bar_rect.width() * 0.08).max(bell_side))
+    } else {
+        bell_side
+    };
     let bell_h = if native {
-        // Keep the wide focus cell, but leave vertical room for the
-        // measured lower baseline instead of clamping it back to the center.
+        // Keep the wide focus cell while matching the measured vertical baseline.
         bell_side.min(bar_h * 0.74)
     } else { bell_side };
-    let bell_rect = slot(rx, bell_side, bell_h);
-    rx = bell_rect.left() - if native { 5.0 * s } else { gap };
+    let bell_rect = slot(rx, bell_w, bell_h);
+    rx = bell_rect.left() - if native { 2.0 * s } else { gap };
 
     // 1. Optional Download Progress Capsule (.HeaderDownloadContainer).
     let download_rect = if has_download {
@@ -624,10 +667,10 @@ fn paint_top_bar_with_home_marks(
         && !state.search_focused && state.page_title.is_none()
     {
         let slot = layout.search_rect;
-        let center = pos2(slot.right() - 11.5 * s, layout.bell_rect.center().y - s);
-        let r = (5.7 * s).min(slot.height() * 0.20);
-        paint_home_search_mark(&p.with_clip_rect(slot), center, r, (2.5 * s).min(r * 0.50),
-            r * 0.70, r * 1.36);
+        let center = pos2(slot.right() - 11.5 * s, layout.bar_rect.center().y - 0.8 * s);
+        let r = (5.2 * s).min(slot.height() * 0.20);
+        paint_home_search_mark(&p.with_clip_rect(slot), center, r, (2.2 * s).min(r * 0.48),
+            r * 0.72, r * 1.35);
     } else if layout.search_rect.is_positive() {
         paint_search_bar(
             p,
@@ -691,6 +734,15 @@ fn paint_top_bar_with_home_marks(
     // 9. Tabular-nums clock.
     if layout.clock_rect.is_positive() && !state.clock_text.is_empty() {
         let cell = layout.clock_rect;
+        let pad_x = if native_status {
+            (10.0 * home_css_unit(s)).min(cell.width() * 0.18)
+        } else {
+            0.0
+        };
+        let inner = Rect::from_min_max(
+            pos2(cell.left() + pad_x, cell.top()),
+            pos2((cell.right() - pad_x).max(cell.left() + pad_x + 1.0), cell.bottom()),
+        );
         let mut font = if native_status {
             // The recorded four headers use the same 16 CSS px medium clock.
             w::font_medium(16.0 * home_css_unit(s))
@@ -701,13 +753,13 @@ fn paint_top_bar_with_home_marks(
         // cell at fractional scale; do not elide digits or steal avatar space.
         let ink = SpPalette::HIGH_EMPHASIS;
         let measured = p.layout_no_wrap(state.clock_text.to_owned(), font.clone(), ink);
-        let fit = (cell.width() / measured.size().x.max(1.0))
-            .min(cell.height() / measured.size().y.max(1.0)).min(1.0);
+        let fit = (inner.width() / measured.size().x.max(1.0))
+            .min(inner.height() / measured.size().y.max(1.0)).min(1.0);
         font.size *= fit;
         let galley = if fit < 1.0 {
             p.layout_no_wrap(state.clock_text.to_owned(), font, ink)
         } else { measured };
-        let origin = Align2::CENTER_CENTER.anchor_size(cell.center(), galley.size()).min;
+        let origin = Align2::CENTER_CENTER.anchor_size(inner.center(), galley.size()).min;
         p.with_clip_rect(cell).galley(origin, galley, ink);
     }
 
@@ -786,10 +838,9 @@ fn paint_search_bar(
         // when focus remains on the game grid; it still opens Aurora's real
         // Search page and advertises only the query it supports.
         let clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
-        let u = home_css_unit(s);
-        paint_home_search_mark(&clipped, pos2(rect.left() + 22.0 * u, cy - u),
-            5.4 * u, 2.3 * u, 4.0 * u, 7.2 * u);
-        let x = rect.left() + 40.0 * u;
+        paint_home_search_mark(&clipped, pos2(rect.left() + 23.0 * s, cy - 0.8 * s),
+            5.2 * s, 2.2 * s, 3.8 * s, 7.0 * s);
+        let x = rect.left() + 40.0 * s;
         if rect.right() > x + 1.0 {
             paint::line(
                 &clipped, pos2(x, cy), Align2::LEFT_CENTER, placeholder,
@@ -885,16 +936,42 @@ fn paint_bell_cell(
     };
 
     if solid_native {
+        // Measured SteamOS 18×18 CSS solid bell (20×22px @ 1.42x): subtle crown,
+        // rounded dome, vertical barrel, gently flared brim, and flat-topped
+        // semicircular clapper centered vertically on the status bar baseline.
         let c = rect.center();
-        let u = (7.5 * s).min(rect.height() * 0.27);
+        let u = (7.0 * s).min(rect.height() * 0.26).min(rect.width() * 0.26);
         let pt = |x, y| c + vec2(u * x, u * y);
-        p.circle_filled(pt(0.0, -0.36), u * 0.67, fg);
+        p.circle_filled(pt(0.0, -0.88), u * 0.14, fg);
+        p.circle_filled(pt(0.0, -0.32), u * 0.66, fg);
+        p.rect_filled(
+            Rect::from_min_max(pt(-0.66, -0.32), pt(0.66, 0.18)),
+            CornerRadius::ZERO,
+            fg,
+        );
         p.add(egui::Shape::convex_polygon(
-            vec![pt(-0.64, -0.36), pt(0.64, -0.36), pt(0.73, 0.23),
-                 pt(1.0, 0.54), pt(-1.0, 0.54), pt(-0.73, 0.23)],
-            fg, Stroke::NONE,
+            vec![
+                pt(-0.66, 0.12),
+                pt(0.66, 0.12),
+                pt(0.84, 0.36),
+                pt(0.99, 0.56),
+                pt(-0.99, 0.56),
+                pt(-0.84, 0.36),
+            ],
+            fg,
+            Stroke::NONE,
         ));
-        p.circle_filled(pt(0.0, 0.80), u * 0.20, fg);
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                pt(-0.35, 0.80),
+                pt(0.35, 0.80),
+                pt(0.24, 0.99),
+                pt(0.0, 1.08),
+                pt(-0.24, 0.99),
+            ],
+            fg,
+            Stroke::NONE,
+        ));
     } else {
         p.text(
             rect.center(),
@@ -906,8 +983,8 @@ fn paint_bell_cell(
     }
 
     if unread > 0 {
-        let dot_pos = pos2(rect.center().x + 6.5 * s, rect.center().y - 6.5 * s);
-        let dot_r = (3.5 * s).clamp(2.5, 6.0);
+        let dot_pos = pos2(rect.center().x + 5.8 * s, rect.center().y - 5.8 * s);
+        let dot_r = (3.2 * s).clamp(2.2, 5.5);
         p.circle_filled(dot_pos, dot_r, SpPalette::BLUE_8);
     }
 }
@@ -984,20 +1061,35 @@ fn paint_wifi_icon(p: &Painter, rect: Rect, strength: u8, s: f32) {
 }
 
 fn paint_odin_wifi_icon(p: &Painter, rect: Rect, strength: Option<u8>, s: f32) {
-    // Three nested sector arcs plus the point: paint the four existing levels
-    // and keep the disconnect slash. Never infer connectivity from the skin.
-    let side = rect.width().min(rect.height()) * 0.84;
-    let corner = rect.center() + vec2(-side * 0.425, side * 0.375);
+    // Measured SteamOS 18×18 CSS Wi-Fi quarter-circle fan (21×21px @ 1.42x):
+    // flush bottom-left quarter-circle wedge + 3 concentric 90° arcs. Keep the
+    // disconnect slash on Some(0) and never infer connectivity from the skin.
+    let span = (15.0 * s).min(rect.width().min(rect.height()) * 0.84);
+    let corner = rect.center() + vec2(-span * 0.48, span * 0.48);
     let known_strength = strength.map_or(0, |level| level.min(4));
     let ink = |level| if level <= known_strength {
         SpPalette::HIGH_EMPHASIS
     } else {
         SpPalette::GREYNEUTRAL_11.gamma_multiply(0.35)
     };
-    let sw = (2.1 * s).clamp(1.2, 3.4);
-    p.circle_filled(corner, (side * 0.10).max(1.2), ink(1));
-    for level in 2..=4 {
-        let radius = side * (0.31 + 0.27 * f32::from(level - 2));
+    let sw = (2.05 * s).clamp(1.2, 3.3);
+    // Level 1: solid 90° quarter-circle wedge flush with the bottom-left corner.
+    let wedge_r = (span * 0.24).max(1.5);
+    let mut wedge = egui::Mesh::default();
+    let wedge_color = ink(1);
+    wedge.colored_vertex(corner, wedge_color);
+    const WEDGE_SEGS: usize = 8;
+    for i in 0..=WEDGE_SEGS {
+        let angle = -std::f32::consts::FRAC_PI_2
+            + std::f32::consts::FRAC_PI_2 * (i as f32 / WEDGE_SEGS as f32);
+        wedge.colored_vertex(corner + vec2(angle.cos() * wedge_r, angle.sin() * wedge_r), wedge_color);
+    }
+    for i in 0..WEDGE_SEGS as u32 {
+        wedge.add_triangle(0, i + 1, i + 2);
+    }
+    p.add(egui::Shape::mesh(wedge));
+    for (level, frac) in [(2_u8, 0.44_f32), (3_u8, 0.67_f32), (4_u8, 0.90_f32)] {
+        let radius = span * frac;
         let points = (0..=8).map(|i| {
             let angle = -std::f32::consts::FRAC_PI_2
                 + std::f32::consts::FRAC_PI_2 * (i as f32 / 8.0);
@@ -1006,9 +1098,10 @@ fn paint_odin_wifi_icon(p: &Painter, rect: Rect, strength: Option<u8>, s: f32) {
         p.add(egui::Shape::line(points, Stroke::new(sw, ink(level))));
     }
     if strength == Some(0) {
+        let box_r = Rect::from_center_size(rect.center(), vec2(span, span)).intersect(rect);
         p.line_segment([
-            rect.left_bottom() + vec2(3.0 * s, -3.0 * s),
-            rect.right_top() + vec2(-3.0 * s, 3.0 * s),
+            box_r.left_bottom(),
+            box_r.right_top(),
         ], Stroke::new(sw, SpPalette::DESTRUCTIVE_RED));
     }
 }
@@ -1024,23 +1117,27 @@ fn paint_battery_indicator(p: &Painter, rect: Rect, percent: u8, charging: bool,
     } else {
         SpPalette::HIGH_EMPHASIS
     };
-    // Reference SVG: 25.5 by 22 CSS px (34×21px white shell + 3×7px right cap
-    // at 1.42x). Crisp white shell + solid `#59BF40` green inner fill + white
-    // charging lightning bolt; ZERO numeric percentage or wattage text.
-    let u = home_css_unit(s).min(rect.width() / 28.0).min(rect.height() / 16.5);
+    // Measured SteamOS SVG: 25.5×22 CSS px (34×21px crisp sharp-corner white shell
+    // + 3.5×7px right cap + 2px dark inner air gap at 1.42x). Solid `#59BF40` green
+    // inner fill + crisp white charging lightning bolt; ZERO % or wattage text.
+    let u = s.min(rect.width() / 28.0).min(rect.height() / 16.5);
     if u <= 0.0 { return; }
     let center = rect.center();
-    let body = Rect::from_center_size(center - vec2(1.4 * u, 0.0), vec2(23.8, 14.8) * u);
+    let body = Rect::from_center_size(center - vec2(1.25 * u, 0.0), vec2(24.0, 14.8) * u);
     let outline = if charging || pct > 20 {
         SpPalette::HIGH_EMPHASIS
     } else {
         fill_color
     };
-    p.rect_stroke(body, primitives::corner_radius(1.0 * u),
-        Stroke::new(2.0 * u, outline), StrokeKind::Inside);
-    let cap = Rect::from_center_size(pos2(body.right() + 1.2 * u, center.y), vec2(2.4, 5.2) * u);
-    p.rect_filled(cap, primitives::corner_radius(0.5 * u), outline);
-    let inner = body.shrink(2.9 * u);
+    p.rect_stroke(
+        body,
+        CornerRadius::ZERO,
+        Stroke::new((1.85 * u).max(1.0), outline),
+        StrokeKind::Inside,
+    );
+    let cap = Rect::from_center_size(pos2(body.right() + 1.25 * u, center.y), vec2(2.5, 5.0) * u);
+    p.rect_filled(cap, CornerRadius::ZERO, outline);
+    let inner = body.shrink(3.3 * u);
     if pct > 0 && inner.is_positive() {
         p.rect_filled(inner.with_max_x(inner.left() + inner.width() * f32::from(pct) / 100.0),
             CornerRadius::ZERO, fill_color);
@@ -1049,7 +1146,7 @@ fn paint_battery_indicator(p: &Painter, rect: Rect, percent: u8, charging: bool,
         let q = |x, y| body.center() + vec2(x, y) * u;
         let ink = SpPalette::HIGH_EMPHASIS;
         let mut bolt = egui::Mesh::default();
-        for xy in [(1.5, -4.6), (-3.1, 0.7), (-0.4, 0.7), (-1.4, 4.6), (3.2, -0.7), (0.6, -0.7)] {
+        for xy in [(1.4, -4.2), (-2.9, 0.6), (-0.4, 0.6), (-1.4, 4.2), (2.9, -0.6), (0.4, -0.6)] {
             bolt.colored_vertex(q(xy.0, xy.1), ink);
         }
         for (a, b, c) in [(0, 1, 2), (0, 2, 5), (2, 3, 4), (2, 4, 5)] {
@@ -1350,15 +1447,26 @@ fn paint_footer_chrome_with_material(
     } else {
         SpPalette::BAR_TRANSLUCENT_BG
     };
+    let dpr = p.ctx().pixels_per_point();
+    let snapped_bar = if odin.is_some() && !opaque && dpr.is_finite() && dpr > 1.0 {
+        // Align the translucent `.BasicFooter` top seam and 1px hairline to the
+        // first complete physical framebuffer row (e.g. y=1022 at 1080p DPR 1.42),
+        // matching SteamOS `sp.css` and `library_backplate_paint`.
+        let top = (bar_rect.top() * dpr - 1e-4).ceil() / dpr;
+        Rect::from_min_max(pos2(bar_rect.left(), top.min(bar_rect.bottom())), bar_rect.max)
+    } else {
+        bar_rect
+    };
     let odin_home = home && !opaque && odin == Some(PageChrome::Home);
     // BasicFooter in the Home sample has a black 50% fill over the live
     // scene. Do not bake the colour of the previous reference or bleed
     // above the reserved bar into the last row of content. A live Home news
     // texture must actually overlap this reservation in this same paint pass.
-    if eligible_footer_backdrop(odin_home, p, bar_rect) {
-        paint_home_footer_backdrop(p, bar_rect);
+    if eligible_footer_backdrop(odin_home, p, snapped_bar) {
+        paint_home_footer_backdrop(p, snapped_bar);
     }
     let shared_detail = !opaque && odin == Some(PageChrome::Detail);
+    let shared_settings = !opaque && odin == Some(PageChrome::Settings);
     if let Some(paint_material) = material {
         paint_material(p, bar_rect);
     } else if shared_detail {
@@ -1366,24 +1474,39 @@ fn paint_footer_chrome_with_material(
             p, bar_rect, detail_body_paint::DetailFooterMaterial::Retained,
         );
     } else {
-        p.rect_filled(bar_rect, CornerRadius::ZERO, fill);
+        if shared_settings {
+            // Continue PagedSettings' two-column material (#2B2D33 rail | #1A1C21 pane)
+            // beneath the translucent rgba(0,0,0,0.5) footer in both desktop and headless
+            // so the footer blends cleanly over Settings instead of falling through to #070A0D.
+            let (rail, pane) = settings_paint::columns(
+                bar_rect,
+                settings_paint::rail_width(bar_rect.width(), s),
+            );
+            settings_paint::paint_columns(&p.with_clip_rect(bar_rect), rail, pane);
+        }
+        p.rect_filled(snapped_bar, CornerRadius::ZERO, fill);
     }
     if material.is_none() && !shared_detail && home && !opaque && !odin_home {
         paint_home_footer_wash(p, bar_rect);
     }
 
-    // 2. Top 1px center-peaked gradient hairline (`rgba(255,255,255,0.05)` peak).
-    let hairline_h = if odin_home {
-        1.0 / p.ctx().pixels_per_point().max(f32::EPSILON)
+    // 2. Top 1px gradient hairline (`rgba(255,255,255,0.05)` peak across 25%..75%
+    //    on native `.BasicFooter`, center-peaked on legacy/protected routes).
+    let hairline_h = if native && dpr.is_finite() && dpr > 0.0 {
+        1.0 / dpr
     } else {
         1.0
     };
     let hairline_rect = Rect::from_min_max(
-        bar_rect.min,
-        pos2(bar_rect.right(), (bar_rect.top() + hairline_h).min(bar_rect.bottom())),
+        snapped_bar.min,
+        pos2(snapped_bar.right(), (snapped_bar.top() + hairline_h).min(snapped_bar.bottom())),
     );
     if material.is_none() && !shared_detail {
-        primitives::sp_gradient_divider(p, hairline_rect, SpPalette::FOOTER_TOP_HAIRLINE);
+        if native {
+            primitives::sp_footer_hairline(p, hairline_rect, SpPalette::FOOTER_TOP_HAIRLINE);
+        } else {
+            primitives::sp_gradient_divider(p, hairline_rect, SpPalette::FOOTER_TOP_HAIRLINE);
+        }
     }
 
     // 3. Preserve the old keyboard, covered, and non-Home routes. Only
@@ -1707,5 +1830,128 @@ mod chrome_footer_material_tests {
             assert!(!eligible_footer_backdrop(false,p,bar));
         });
         frame.textures_delta.clear();
+    }
+
+    #[test]
+    fn w91_b1_settings_footer_blends_rgba_05_over_two_column_backdrop_with_4stop_hairline() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.0));
+        let bar = Rect::from_min_max(pos2(0.0, 719.5), screen.max);
+        let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(1.42);
+        let mut out = ctx.run_ui(input, |ui| {
+            let _ = paint_footer_chrome_with_material(
+                ui.painter(),
+                bar,
+                &[],
+                GlyphFamily::Keyboard,
+                1.0,
+                false,
+                false,
+                Some(PageChrome::Settings),
+                None,
+            );
+        });
+        out.textures_delta.clear();
+        // Order: two-column Settings base (#2B2D33 rail | #1A1C21 pane), then
+        // rgba(0,0,0,0.5) translucent fill, then 4-stop (8-vertex) 1px top hairline.
+        let rail_idx = out.shapes.iter().position(|s| matches!(&s.shape,
+            egui::Shape::Rect(r) if r.fill == SpPalette::PROPERTIES_NAV_BG && r.rect.left() == 0.0
+        )).expect("Settings footer rail backdrop");
+        let pane_idx = out.shapes.iter().position(|s| matches!(&s.shape,
+            egui::Shape::Rect(r) if r.fill == SpPalette::PROPERTIES_CONTENT_BG && r.rect.right() == screen.right()
+        )).expect("Settings footer pane backdrop");
+        let scrim_idx = out.shapes.iter().position(|s| matches!(&s.shape,
+            egui::Shape::Rect(r) if r.fill == SpPalette::BAR_TRANSLUCENT_BG
+                && (r.rect.top() * 1.42 - 1022.0).abs() < 0.01
+        )).expect("translucent rgba(0,0,0,0.5) footer scrim snapped to y=1022");
+        let hairline_idx = out.shapes.iter().position(|s| matches!(&s.shape,
+            egui::Shape::Mesh(m) if m.vertices.len() == 8
+                && m.vertices[0].color == Color32::TRANSPARENT
+                && m.vertices[2].color == SpPalette::FOOTER_TOP_HAIRLINE
+                && m.vertices[4].color == SpPalette::FOOTER_TOP_HAIRLINE
+                && m.vertices[6].color == Color32::TRANSPARENT
+        )).expect("4-stop 25%..75% top hairline mesh");
+        assert!(rail_idx < scrim_idx && pane_idx < scrim_idx && scrim_idx < hairline_idx);
+    }
+
+    #[test]
+    fn w91_b1_top_bar_right_cluster_matches_steamos_cells_without_wattage() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1352.1127, 760.5634));
+        let layout = compute_top_bar_layout(
+            screen,
+            1.0,
+            false,
+            false,
+            false,
+            true,
+            Some(PageChrome::Detail),
+        );
+        // Official SteamOS cell widths: 86 clock, 48 battery, 38 wifi, 38 bell, 32 avatar.
+        assert!((layout.clock_rect.width() - 86.0).abs() < 0.01);
+        assert!((layout.battery_rect.unwrap().width() - 48.0).abs() < 0.01);
+        assert!((layout.wifi_rect.width() - 38.0).abs() < 0.01);
+        assert!((layout.bell_rect.width() - 38.0).abs() < 0.01);
+        assert!((layout.avatar_rect.width() - 32.0).abs() < 0.01);
+        // Physical 1080p centers match SteamOS goldens within ~1.5px.
+        let px = |x: f32| x * 1.42;
+        assert!((px(layout.clock_rect.center().x) - 1773.0).abs() < 2.0);
+        assert!((px(layout.battery_rect.unwrap().center().x) - 1676.5).abs() < 2.0);
+        assert!((px(layout.wifi_rect.center().x) - 1616.5).abs() < 2.0);
+        assert!((px(layout.bell_rect.center().x) - 1562.5).abs() < 2.0);
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.entry(w::font_medium(16.0).family).or_insert(fallback);
+        ctx.set_fonts(fonts);
+        let state = TopBarState {
+            bg_opacity: 0.0,
+            opaque: false,
+            page_title: None,
+            search_focused: false,
+            home_edge_search: false,
+            search_placeholder: "",
+            download_summary: None,
+            download_focused: false,
+            unread_notifications: 1,
+            bell_focused: false,
+            is_recording: false,
+            bluetooth_active: false,
+            wifi_strength: Some(4),
+            battery_percent: Some(85),
+            battery_charging: true,
+            clock_text: "2:37 AM",
+            avatar_initials: "A",
+            presence: UserPresence::Online,
+            avatar_focused: false,
+            skip_avatar_fill: false,
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| paint_top_bar_with_home_marks(ui.painter(), &layout, &state, Some(PageChrome::Detail), None),
+        );
+        out.textures_delta.clear();
+        // Zero wattage or percentage text anywhere in normal top bar.
+        assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.job.text.contains('W') || t.galley.job.text.contains('%')
+        )));
+        // Clock preserves full "2:37 AM" un-elided.
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.job.text == "2:37 AM" && !t.galley.elided
+        )));
+        // Wi-Fi paints quarter-circle wedge mesh + 3 concentric 9-point arcs.
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Mesh(m) if m.vertices.len() == 10
+                && m.vertices.iter().all(|v| layout.wifi_rect.contains(v.pos))
+        )));
+        assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+            egui::Shape::Path(path) if !path.closed && path.points.len() == 9
+                && path.points.iter().all(|pt| layout.wifi_rect.contains(*pt))
+        )).count(), 3);
     }
 }

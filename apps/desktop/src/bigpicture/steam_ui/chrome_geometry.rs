@@ -66,6 +66,38 @@ pub(crate) fn sp_gradient_divider(p: &Painter, rect: Rect, peak_color: Color32) 
     p.add(mesh);
 }
 
+/// Paint the official `sp.css` `.BasicFooter` 4-stop top hairline
+/// (`transparent 0% -> peak_color 25% -> peak_color 75% -> transparent 100%`).
+#[allow(dead_code, reason = "shared by chrome_paint.rs across desktop and headless")]
+pub(crate) fn sp_footer_hairline(p: &Painter, rect: Rect, peak_color: Color32) {
+    if !rect_is_finite(rect) || peak_color.a() == 0 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(8);
+    mesh.indices.reserve(18);
+    let edge = Color32::TRANSPARENT;
+    for (i, (u, color)) in [
+        (0.0_f32, edge),
+        (0.25, peak_color),
+        (0.75, peak_color),
+        (1.0, edge),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = rect.left() + rect.width() * u;
+        mesh.colored_vertex(pos2(x, rect.top()), color);
+        mesh.colored_vertex(pos2(x, rect.bottom()), color);
+        if i != 0 {
+            let n = (2 * i) as u32;
+            mesh.add_triangle(n - 2, n, n + 1);
+            mesh.add_triangle(n - 2, n + 1, n - 1);
+        }
+    }
+    p.add(mesh);
+}
+
 /// Paint a smooth 2-stop vertical linear gradient filling `rect`.
 /// Live caller: `steam_ui::detail::draw` (Hero `75px` `.TopGradient` & bottom `#0e141b` blend).
 pub(crate) fn sp_vertical_gradient(
