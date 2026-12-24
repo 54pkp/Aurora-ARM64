@@ -11,8 +11,10 @@ use a live controller's port or connect a real installation/account to this.
 
 Python 3.9+, standard library only. From this directory:
 
-    python -B -m unittest -v test_clash_mock
+    python -B -m unittest discover -s . -p "test_*.py" -v
     python -B mock_clash.py
+    python -B live_server.py --port 0
+    python -B mock_clash.py --mode live --port 0
 
 The foreground server prints a JSON manifest with the allocated loopback
 controller URL, temporary root, config file, baseline SHA-256 and unapplied
@@ -110,3 +112,49 @@ a LAN listener. All 15 rows above are preparation, not product PASS.
 No status changes for P01a.01, P01a.08 or P01b.08. Persistent streams,
 ping/pong, unlisted dashboard/provider endpoints, plugin reconnect/device
 authorization and real device actions are not implemented or tested.
+
+## Wave 90: Live QAM Decky Clash UI Loopback Harness (`P01a.05` + `P01b.01–.07/.09–.10`)
+
+To allow **real Odin 3 QAM → Decky Clash ARM64 UI** verification of the 10 remaining
+automatable Clash SSoT items without touching real subscriptions, external servers,
+or user credentials, this directory now provides four composable modules:
+
+- **`live_server.py` (`LiveLoopbackServer`)**: IPv4 `127.0.0.1`-only loopback server
+  directly callable by the real Decky Clash ARM64 plugin backend:
+  - **Synthetic YAML subscription service** (`GET`/`HEAD` `/<slug>.yaml` and
+    `/sub/<slug>.yaml`, no auth, matching `subscription.py:download_sub`/`update_sub`):
+    serves harmless Mihomo-compatible YAML (`mixed-port: 0`, `allow-lan: false`,
+    `proxies: []`, distinct `AGY-TEST-*` `select` group over `DIRECT`/`REJECT`,
+    `rules:` ending in `MATCH,DIRECT` so `config.py`'s `skip-steam-rules + rules`
+    merges cleanly). Pre-seeded with `agy-test-sub-1` (`alpha`), `agy-test-sub-2`
+    (`beta`), and `agy-test-sub-edited`, plus deterministic negative routes
+    (`agy-test-fail-500`, `agy-test-fail-404`, `agy-test-invalid-yaml`). Supports
+    authenticated revision bumps (`v1 → v2`) and fault toggling (`http_500`,
+    `invalid_yaml`, `http_404`) via `POST /__qa__/live/subs/{revision,fault}`.
+  - **RFC 4918 WebDAV service** (`/webdav/` and `/webdav/agy-test-*.zip`, HTTP Basic
+    Auth using public synthetic `agy-test-webdav-user` /
+    `agy-test-webdav-NOT-A-SECRET`, matching `webdav_backup.py`): supports
+    `OPTIONS`, `PROPFIND` (`207 Multi-Status`, `Depth: 0|1`), `PUT` (`201`/`204`,
+    bounded RAM-only storage up to 16 MiB, zero disk writes), `GET`/`HEAD` (`200`
+    exact uploaded bytes), `DELETE`, and fault/negative-zip injection (`http_404`,
+    `http_500`, `not_zip`, `traversal`, `absolute`, `backslash`, `corrupt`). Wipes
+    all in-memory zip buffers on `/__qa__/live/reset` and `server_close()`.
+  - **Control & audit plane** (`/__qa__/live/{status,audit,reset,...}`, Bearer
+    `agy-clash-fixture-NOT-A-SECRET`): exposes only opaque SHA-256/count metadata
+    and strictly redacted request logs; never records credentials, query strings,
+    or uploaded zip contents/member names.
+- **`redaction.py`**: Fail-closed leak detector (`assert_redacted`,
+  `scan_text_for_leaks`, `redact_text`, `redact_url`, `assert_synthetic_yaml_safe`)
+  enforcing zero external URLs, proxy URIs (`vmess://`, `vless://`, `trojan://`,
+  `ss://`, `hy2://`, `tuic://`), Basic/Bearer tokens, URL userinfo, sensitive query
+  params, secret fields, or synthetic fixture credentials in receipts/logs without
+  echoing matched values in exceptions.
+- **`restore_guard.py` (`ByteExactRestoreGuard`)**: Opaque byte-exact snapshot,
+  exclusive `0o600` private backup, atomic `os.replace` restore, symlink refusal,
+  `P01b.07` Geo file update verification (`verify_geo_files_updated`), and post-exit
+  100% SHA-256 verification (including on exceptions). Public receipts contain only
+  opaque `path_sha256` / `content_sha256` / byte counts—never raw user filenames.
+- **`p01_harness.py` (`LiveLoopbackSession`)**: Combines `LiveLoopbackServer`,
+  `ByteExactRestoreGuard`, `P01_LIVE_ITEMS` (all 10 SSoT IDs), and real-plugin
+  protocol contract helpers. Offline unit tests always report
+  `product_status: NOT_TESTED`; SSoT PASS still requires real Odin 3 QAM UI runs.

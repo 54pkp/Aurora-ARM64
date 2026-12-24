@@ -372,9 +372,18 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=0, help="local fixture port; 0 selects an unused port")
+    parser.add_argument(
+        "--mode",
+        choices=("synthetic", "live"),
+        default="synthetic",
+        help="synthetic: controller+__qa__ fixture; live: real-UI loopback YAML subscription + WebDAV server",
+    )
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("port out of range")
+    if args.mode == "live":
+        from live_server import main as live_main
+        raise SystemExit(live_main(["--port", str(args.port)]))
     with MockServer(args.port) as server, isolated_fixture(server.server_address[1]) as manifest:
         print(json.dumps(manifest, ensure_ascii=True), flush=True)
         try:
