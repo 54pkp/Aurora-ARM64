@@ -14,6 +14,8 @@ pub(crate) use glyphs::{GlyphStyle, SteamGlyph, paint_glyph, paint_home_deck_bad
 use i18n::{Lang, tr_for_language};
 pub(crate) use paint::GlyphFamily;
 
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/controller_calibration_paint.rs"]
+mod controller_calibration_paint;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/detail_body_paint.rs"]
 pub(crate) mod detail_body_paint;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/home_hero_paint.rs"]
@@ -65,6 +67,8 @@ pub enum Scene {
     HomeMainMenu,
     // Synthetic D01 material diagnostic; excluded from standard screenshot batches.
     PowerBackdropDiagnostic,
+    /// Cached settings readback layout, synthetic values only, not a parity scene.
+    ControllerCalibrationDiagnostic,
     /// Material-only synthetic probes. Never in the golden comparison batch.
     OskWashDiagnosticTop,
     OskWashDiagnosticBottom,
@@ -91,7 +95,9 @@ impl Scene {
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
-        if name == Self::PowerBackdropDiagnostic.name() {
+        if name == Self::ControllerCalibrationDiagnostic.name() {
+            Some(Self::ControllerCalibrationDiagnostic)
+        } else if name == Self::PowerBackdropDiagnostic.name() {
             Some(Self::PowerBackdropDiagnostic)
         } else if name == Self::QamVeilDiagnostic.name() {
             Some(Self::QamVeilDiagnostic)
@@ -129,6 +135,7 @@ impl Scene {
             Self::SettingsDisplayColorEntry => "settings-display-color-entry",
             Self::SettingsInternetPeer => "settings-internet-peer",
             Self::HomeMainMenu => "home-main-menu",
+            Self::ControllerCalibrationDiagnostic => "controller-calibration-diagnostic",
             Self::PowerBackdropDiagnostic => "power-backdrop-diagnostic",
             Self::OskWashDiagnosticTop => "osk-wash-diagnostic-top",
             Self::OskWashDiagnosticBottom => "osk-wash-diagnostic-bottom",
@@ -150,6 +157,22 @@ impl Scene {
             for (game, left, right) in [(false, screen.left(), screen.center().x), (true, screen.center().x, screen.right())] {
                 primitives::paint_qam_veil(p, Rect::from_min_max(pos2(left, screen.top()), pos2(right, screen.bottom())), 1.0, game);
             }
+            return;
+        }
+        if self == Self::ControllerCalibrationDiagnostic {
+            let layout = controller_calibration_paint::CalibrationReadbackLayout::new(
+                screen, screen.top(), canvas.chrome_scale,
+            );
+            let tr = |text| tr_for_language(language, text);
+            let scope = format!("{} ({})", tr("Global settings"), tr("Read-only"));
+            layout.paint_header(p, tr("Calibration and advanced settings"), &scope);
+            // Explicitly unavailable data: no snapshot, no device calibration,
+            // and no synthetic Back or writable controls.
+            let rows = [
+                "Left stick deadzone", "Right stick deadzone", "Trigger threshold",
+                "Gyro", "Game rumble", "Gyro sensitivity", "Nintendo face-button layout (global)",
+            ].map(|name| (tr(name), tr("Unavailable")));
+            layout.paint_rows(p, &rows);
             return;
         }
         if self == Self::PowerBackdropDiagnostic {

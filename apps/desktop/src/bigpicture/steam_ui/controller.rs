@@ -14,6 +14,9 @@ use super::super::steam_skin_controller::ControllerBindingSection;
 use super::glyphs::{self, GlyphStyle, SteamGlyph};
 use super::primitives::{self, SpButtonKind};
 
+#[path = "controller_calibration_paint.rs"]
+mod controller_calibration_paint;
+
 const TOP_BACKGROUND: Color32 = Color32::from_rgb(0x0a, 0x0e, 0x13);
 const MAX_VISIBLE_PADS: usize = 4;
 const CALIBRATION_READBACK: &str = "calibration-readback";
@@ -489,44 +492,12 @@ pub(crate) fn draw_calibration_readback(
     let s = primitives::sanitize_scale(scale);
     let clip = view.intersect(ui.clip_rect());
     let p = ui.painter().with_clip_rect(clip);
-    let width = (view.width() * 0.90).min(800.0 * s);
-    let left = view.center().x - width * 0.5;
-    let right = left + width;
-    let compact = width < 300.0 * s;
-    let row_h = if compact { 50.0 } else { 42.0 } * s;
-
-    p.rect_filled(view, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
-    paint::line(&p, pos2(left, top + 16.0 * s), Align2::LEFT_TOP,
-        t!("Calibration and advanced settings"), w::font_bold(24.0 * s), SpPalette::HIGH_EMPHASIS, width);
+    let layout = controller_calibration_paint::CalibrationReadbackLayout::new(view, top, s);
     let scope = format!("{} ({})", t!("Global settings"), t!("Read-only"));
-    paint::line(&p, pos2(left, top + 48.0 * s), Align2::LEFT_TOP, &scope,
-        w::font(16.0 * s), SpPalette::GREYNEUTRAL_12, width);
-
-    let back = Rect::from_min_size(pos2(left, top + 78.0 * s),
-        vec2(width.min(220.0 * s), (40.0 * s).max(paint::MIN_HIT_TARGET_PX)));
-    let close = overview_button(ui, focus, clip, calibration_back_id(app_id), back,
+    layout.paint_header(&p, t!("Calibration and advanced settings"), &scope);
+    let close = overview_button(ui, focus, clip, calibration_back_id(app_id), layout.back,
         Some(icons::CARET_LEFT), t!("Back"), SpButtonKind::Neutral, true, s);
-    let rows_top = back.bottom() + 10.0 * s;
-    let rows = calibration_rows(values);
-    let row_count = rows.len();
-    for (i, (name, value)) in rows.into_iter().enumerate() {
-        let y = rows_top + i as f32 * row_h;
-        let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-        let row = p.with_clip_rect(rect.intersect(clip));
-        row.line_segment([pos2(left, rect.bottom()), pos2(right, rect.bottom())],
-            egui::Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR));
-        let (name_pos, value_pos, name_width, value_width) = if compact {
-            (pos2(left, y + 4.0 * s), pos2(right, y + 28.0 * s), width, width)
-        } else {
-            (pos2(left, y + 12.0 * s), pos2(right, y + 12.0 * s), width * 0.60, width * 0.37)
-        };
-        paint::line(&row, name_pos, Align2::LEFT_TOP, name,
-            w::font(16.0 * s), SpPalette::HIGH_EMPHASIS, name_width);
-        paint::line(&row, value_pos, Align2::RIGHT_TOP, &value,
-            w::font(16.0 * s), SpPalette::GREYNEUTRAL_12, value_width);
-    }
-
-    (rows_top + row_count as f32 * row_h - top + 18.0 * s, close)
+    (layout.paint_rows(&p, &calibration_rows(values)), close)
 }
 
 #[cfg(test)]

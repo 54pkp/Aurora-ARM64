@@ -147,6 +147,9 @@ impl RenderOnly {
             return Err("Gear row diagnostic requires synthetic input; not a parity scene");
         }
         if scene == Some(Scene::QamVeilDiagnostic) { return Err("QAM veil diagnostic is synthetic only"); }
+        if scene == Some(Scene::ControllerCalibrationDiagnostic) {
+            return Err("Controller calibration diagnostic is synthetic; no measurement fixture");
+        }
         if scene == Some(Scene::SettingsInternetPeer)
             && !viewport.is_some_and(|v| v.internet_peer.is_some())
         {
@@ -1282,5 +1285,30 @@ mod power_backdrop_diagnostic_tests {
         assert!(px(200, 130)[0] > px(199, 130)[0] && px(200, 130)[0] < 38);
         assert_eq!(px(210, 150), &[255, 0, 255, 255]);
         assert_eq!(px(199, 150)[3], 255);
+    }
+}
+
+#[cfg(test)]
+mod controller_calibration_diagnostic_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn calibration_diagnostic_is_explicit_only_and_renders_read_only_rows() {
+        let gate = RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap();
+        let scene = Scene::from_name("controller-calibration-diagnostic").unwrap();
+        assert_eq!(scene, Scene::ControllerCalibrationDiagnostic);
+        assert!(!Scene::ALL.contains(&scene));
+        assert!(gate.validate_fixture_request(Some(scene), Some(&CaptureViewport::ODIN_1080P)).is_err());
+        let frame = gate.capture(scene).unwrap();
+        let px = |x: usize, y: usize| &frame.rgba[(y * WIDTH + x) * 4..][..4];
+        let bg = px(1, 1);
+        // Top=0, synthetic DPI/scale=1.5, first data row y=192..255, last y=570..633.
+        // Both label/value columns must emit ink on the first and last rows.
+        for (top, left_end, right_start) in [(192, 850, 1300), (570, 850, 1300)] {
+            assert!((top + 16..top + 45).any(|y| (365..left_end).any(|x| px(x, y) != bg)));
+            assert!((top + 16..top + 45).any(|y| (right_start..1550).any(|x| px(x, y) != bg)));
+            assert!((top..top + 63).all(|y| px(10, y) == bg));
+        }
     }
 }
