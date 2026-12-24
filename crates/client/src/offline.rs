@@ -553,6 +553,59 @@ mod account_cache_tests {
     }
 
     #[test]
+    fn terminal_rejections_allow_account_snapshot_update_while_transient_and_mass_denial_preserve_no_wipe() {
+        use crate::pics::Catalog;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("account.json");
+        let previous: Vec<model::AppId> = (1..=200).collect();
+        let expected: Vec<model::AppId> = (1..=203).collect();
+        let make_apps = |slice: &[model::AppId]| -> Vec<model::OwnedApp> {
+            slice.iter().map(|&app_id| model::OwnedApp {
+                app_id, name: format!("Title {app_id}"), kind: "game".into(), ..Default::default()
+            }).collect()
+        };
+        let initial = super::AccountCache {
+            steam_id: OWNER, account: "agy-w91-a3".into(), saved: 100,
+            apps: make_apps(&previous), ..Default::default()
+        };
+        let mut writes = std::collections::BTreeMap::new();
+        super::save_confirmed_account_at(&path, &mut writes, &initial, 1, &Default::default());
+        let saved_bytes = std::fs::read(&path).unwrap();
+
+        // Transient missing app (198) + terminal rejections: NO-WIPE preserves disk bytes.
+        let transient = Catalog::fixture_with_terminal(
+            &expected, &(1..=197).collect::<Vec<_>>(), &[199, 200], &[201, 202, 203], &previous,
+        );
+        assert!(!transient.gaps.is_empty());
+        let transient_cache = super::AccountCache { apps: transient.apps, saved: 200, ..initial.clone() };
+        super::save_confirmed_account_at(&path, &mut writes, &transient_cache, 2, &transient.gaps);
+        assert_eq!(std::fs::read(&path).unwrap(), saved_bytes);
+        assert_eq!(writes.get(&OWNER), Some(&1));
+
+        // Mass terminal denial (100 of 200 previous apps): NO-WIPE preserves disk bytes.
+        let mass_denied = Catalog::fixture_with_terminal(
+            &expected, &(1..=100).collect::<Vec<_>>(), &(101..=200).collect::<Vec<_>>(), &[201, 202, 203], &previous,
+        );
+        assert!(!mass_denied.gaps.is_empty());
+        let mass_cache = super::AccountCache { apps: mass_denied.apps, saved: 250, ..initial.clone() };
+        super::save_confirmed_account_at(&path, &mut writes, &mass_cache, 3, &mass_denied.gaps);
+        assert_eq!(std::fs::read(&path).unwrap(), saved_bytes);
+        assert_eq!(writes.get(&OWNER), Some(&1));
+
+        // Only permanent server-side rejections (denied_missing_token=2, inline_rejected=3): persists cleanly!
+        let complete = Catalog::fixture_with_terminal(
+            &expected, &(1..=198).collect::<Vec<_>>(), &[199, 200], &[201, 202, 203], &previous,
+        );
+        assert!(complete.gaps.is_empty());
+        let complete_cache = super::AccountCache { apps: make_apps(&(1..=198).collect::<Vec<_>>()), saved: 300, ..initial.clone() };
+        super::save_confirmed_account_at(&path, &mut writes, &complete_cache, 4, &complete.gaps);
+        assert_eq!(writes.get(&OWNER), Some(&4));
+        let updated = super::inspect_account_at(&path, OWNER, &initial.account).unwrap();
+        assert_eq!(updated.apps.len(), 198);
+        assert_eq!(updated.saved, 300);
+    }
+
+    #[test]
     fn only_the_current_confirmed_library_can_refresh_an_offline_snapshot() {
         let mut gate = CacheRefresh::default();
         assert!(!gate.can_publish(true));

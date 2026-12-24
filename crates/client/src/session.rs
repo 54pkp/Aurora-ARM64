@@ -3005,7 +3005,13 @@ impl CatalogReceipt {
             CatalogUpdate::Resolved(Ok(catalog)) if !catalog.gaps.is_empty() => {
                 // Keep the same-owner preview, except for proven withdrawals.
                 apps.retain(|id, _| !catalog.withdrawn.contains(id));
-                tracing::warn!("PICS catalog incomplete; keeping previous library and checkpoint");
+                let terminal = catalog.gaps.terminal_rejections();
+                tracing::warn!(
+                    transient_missing_apps = catalog.gaps.transient_missing_apps(),
+                    terminal_denied_missing_token = terminal.denied_missing_token,
+                    terminal_inline_rejected = terminal.inline_rejected,
+                    "PICS catalog incomplete; keeping previous library and checkpoint"
+                );
                 None
             }
             CatalogUpdate::Resolved(Ok(catalog)) => refresh.received(self.turn).then_some(Ok(catalog)),
@@ -3082,6 +3088,45 @@ mod pics_refresh_tests {
             .accept(owner, true, &mut refresh, &mut apps).unwrap().unwrap();
         assert!(accepted.gaps.is_empty() && accepted.checkpoint.is_some());
         assert_eq!(accepted.apps.len(), 27);
+        assert!(refresh.can_publish(true));
+    }
+
+    #[test]
+    fn catalog_receipt_accepts_terminal_rejections_and_rejects_transient_gaps() {
+        let owner = (1u64 << 32) | 17;
+        let mut refresh = offline::CacheRefresh::default();
+        let turn = refresh.begin(true);
+        let previous: Vec<AppId> = (1..=200).collect();
+        let expected: Vec<AppId> = (1..=203).collect();
+        let mut apps: HashMap<_, _> = previous.iter().map(|&app_id| {
+            (app_id, OwnedApp { app_id, name: format!("Saved {app_id}"), kind: "game".into(), ..Default::default() })
+        }).collect();
+
+        // 197 resolved + 1 transient missing (198) + 2 denied_missing_token (199, 200)
+        // + 3 inline_rejected (201, 202, 203): transient missing app MUST keep receipt rejected & NO-WIPE.
+        let with_transient = pics::Catalog::fixture_with_terminal(
+            &expected, &(1..=197).collect::<Vec<_>>(), &[199, 200], &[201, 202, 203], &previous,
+        );
+        assert!(!with_transient.gaps.is_empty());
+        assert!(with_transient.checkpoint.is_none());
+        assert!(CatalogReceipt { owner, turn, update: CatalogUpdate::Resolved(Ok(with_transient)) }
+            .accept(owner, true, &mut refresh, &mut apps).is_none());
+        assert!(!refresh.can_publish(true));
+        assert_eq!(apps.len(), 200);
+
+        // Once transient app 198 resolves, only permanent server rejections remain
+        // (denied_missing_token=2, inline_rejected=3): receipt is accepted and checkpoint publishes!
+        let complete = pics::Catalog::fixture_with_terminal(
+            &expected, &(1..=198).collect::<Vec<_>>(), &[199, 200], &[201, 202, 203], &previous,
+        );
+        assert!(complete.gaps.is_empty());
+        assert_eq!(complete.gaps.transient_missing_apps(), 0);
+        assert_eq!(complete.gaps.terminal_rejections().denied_missing_token, 2);
+        assert_eq!(complete.gaps.terminal_rejections().inline_rejected, 3);
+        let accepted = CatalogReceipt { owner, turn, update: CatalogUpdate::Resolved(Ok(complete)) }
+            .accept(owner, true, &mut refresh, &mut apps).unwrap().unwrap();
+        assert_eq!(accepted.apps.len(), 198);
+        assert!(accepted.checkpoint.is_some());
         assert!(refresh.can_publish(true));
     }
 
