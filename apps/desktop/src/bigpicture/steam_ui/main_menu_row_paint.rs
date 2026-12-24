@@ -3,11 +3,11 @@ use super::{SpMetrics, SpPalette, SpTypography, icons, paint, primitives, w};
 use egui::{Align2, Color32, CornerRadius, Mesh, Painter, Rect, Shape, Stroke, Vec2, pos2, vec2};
 
 /// SteamOS D02 `BackgroundGlass` `darkblur` constants (`sp.css` mod 136):
-/// `rgba(0, 0, 0, 0.70)` dim paired with QAM-equivalent `6 CSS px` (`σ ≈ 8.5–8.8px`
-/// at `1.42–1.47×`) right-hand Gaussian backdrop blur.
+/// `rgba(0, 0, 0, 0.70)` dim paired with `8 CSS px` (`σ ≈ 11.36px` at `1.42×`)
+/// right-hand Gaussian backdrop blur matching `home.steam-menu.{home,settings}.png`.
 pub(crate) const LAUNCHER_BACKDROP_DIM: f32 = 0.70;
 #[allow(dead_code, reason = "consumed by native main_menu and shared headless backdrop glue")]
-pub(crate) const LAUNCHER_BACKDROP_BLUR_CSS_PX: f32 = 6.0;
+pub(crate) const LAUNCHER_BACKDROP_BLUR_CSS_PX: f32 = 8.0;
 
 /// Exposed right-hand launcher canvas to the right of the sliding Left Menu panel.
 #[allow(dead_code, reason = "consumed by native main_menu and shared headless backdrop glue")]
@@ -96,26 +96,27 @@ fn paint_steam_main_menu_icon(
 
     match icon {
         icons::HOUSE => {
-            // Solid pitched-roof house with genuinely transparent doorway.
+            // Solid pitched-roof house with genuinely transparent doorway
+            // calibrated to SteamOS 20×20 CSS px menu icon geometry.
             p.add(Shape::convex_polygon(
                 vec![
-                    pt(10.0, 2.0),
-                    pt(18.2, 9.5),
-                    pt(18.2, 12.2),
-                    pt(1.8, 12.2),
-                    pt(1.8, 9.5),
+                    pt(10.0, 1.8),
+                    pt(17.8, 8.6),
+                    pt(17.8, 12.6),
+                    pt(2.2, 12.6),
+                    pt(2.2, 8.6),
                 ],
                 fg,
                 Stroke::NONE,
             ));
-            p.rect_filled(r(1.8, 12.0, 7.2, 18.6), CornerRadius::ZERO, fg);
-            p.rect_filled(r(12.8, 12.0, 18.2, 18.6), CornerRadius::ZERO, fg);
+            p.rect_filled(r(2.2, 12.4, 8.0, 18.4), CornerRadius::ZERO, fg);
+            p.rect_filled(r(12.0, 12.4, 17.8, 18.4), CornerRadius::ZERO, fg);
             true
         }
         icons::BOOKS => {
-            // 2x2 solid tile grid (SteamOS Library glyph).
-            for (x0, x1) in [(2.4, 9.0), (11.0, 17.6)] {
-                for (y0, y1) in [(2.4, 9.0), (11.0, 17.6)] {
+            // 2x2 solid tile grid (SteamOS Library glyph: 7×7u tiles, 1.6u gap).
+            for (x0, x1) in [(2.2, 9.2), (10.8, 17.8)] {
+                for (y0, y1) in [(2.2, 9.2), (10.8, 17.8)] {
                     p.rect_filled(r(x0, y0, x1, y1), CornerRadius::ZERO, fg);
                 }
             }
@@ -125,11 +126,11 @@ fn paint_steam_main_menu_icon(
             // Solid 45-degree tilted tag pentagon (SteamOS Store glyph).
             p.add(Shape::convex_polygon(
                 vec![
-                    pt(2.4, 2.2),
-                    pt(10.2, 2.2),
-                    pt(17.8, 9.8),
-                    pt(10.2, 17.6),
-                    pt(2.4, 9.8),
+                    pt(1.8, 1.8),
+                    pt(10.2, 1.8),
+                    pt(18.4, 10.0),
+                    pt(10.2, 18.2),
+                    pt(1.8, 10.0),
                 ],
                 fg,
                 Stroke::NONE,
@@ -137,7 +138,7 @@ fn paint_steam_main_menu_icon(
             true
         }
         icons::USERS => {
-            // Two solid person silhouettes (left foreground, right slightly raised).
+            // Two solid person silhouettes (left foreground, right slightly raised & separated).
             let paint_shoulders = |cx: f32, base_y: f32, rx: f32, ry: f32, bottom_y: f32| {
                 let mut pts = Vec::with_capacity(15);
                 pts.push(pt(cx - rx, bottom_y));
@@ -148,46 +149,46 @@ fn paint_steam_main_menu_icon(
                 pts.push(pt(cx + rx, bottom_y));
                 p.add(Shape::convex_polygon(pts, fg, Stroke::NONE));
             };
-            p.circle_filled(pt(6.6, 6.4), 2.5 * u, fg);
-            paint_shoulders(6.6, 14.4, 4.9, 4.0, 17.4);
-            p.circle_filled(pt(14.1, 5.2), 2.5 * u, fg);
-            paint_shoulders(14.3, 13.0, 4.3, 3.8, 16.0);
+            p.circle_filled(pt(6.2, 6.2), 2.4 * u, fg);
+            paint_shoulders(6.3, 14.4, 4.8, 3.8, 17.8);
+            p.circle_filled(pt(14.3, 4.8), 2.4 * u, fg);
+            paint_shoulders(14.8, 13.0, 4.1, 3.6, 16.4);
             true
         }
         icons::IMAGE => {
-            // Solid landscape frame with two-peak mountain & sun cutout.
-            p.rect_filled(r(1.0, 2.8, 19.0, 17.2), CornerRadius::ZERO, fg);
+            // Solid full-width landscape frame (19.2×15.6u) with mountain & sun cutout.
+            p.rect_filled(r(0.4, 2.2, 19.6, 17.8), CornerRadius::ZERO, fg);
             p.add(Shape::convex_polygon(
-                vec![pt(3.2, 14.8), pt(8.2, 8.0), pt(13.0, 14.8)],
+                vec![pt(3.2, 15.4), pt(7.6, 9.0), pt(12.2, 15.4)],
                 cutout_bg,
                 Stroke::NONE,
             ));
             p.add(Shape::convex_polygon(
-                vec![pt(10.2, 14.8), pt(13.6, 10.6), pt(16.8, 14.8)],
+                vec![pt(10.6, 15.4), pt(13.6, 11.2), pt(16.6, 15.4)],
                 cutout_bg,
                 Stroke::NONE,
             ));
-            p.circle_filled(pt(15.2, 6.8), 1.8 * u, cutout_bg);
+            p.circle_filled(pt(14.3, 6.8), 1.55 * u, cutout_bg);
             true
         }
         icons::DOWNLOAD => {
-            // Crisp downward arrow above thick U-shaped bottom tray.
-            p.rect_filled(r(8.8, 2.0, 11.2, 11.4), CornerRadius::ZERO, fg);
-            let sw = (2.4 * u).max(1.5);
+            // Crisp downward arrow (2.0u stem + clean V chevron) above U-shaped tray.
+            p.rect_filled(r(9.0, 1.4, 11.0, 11.4), CornerRadius::ZERO, fg);
+            let sw = (2.1 * u).max(1.4);
             p.add(Shape::line(
-                vec![pt(5.2, 7.2), pt(10.0, 12.2), pt(14.8, 7.2)],
+                vec![pt(5.2, 6.8), pt(10.0, 11.8), pt(14.8, 6.8)],
                 Stroke::new(sw, fg),
             ));
-            p.rect_filled(r(1.8, 15.2, 18.2, 18.0), CornerRadius::ZERO, fg);
-            p.rect_filled(r(1.8, 12.4, 4.6, 15.2), CornerRadius::ZERO, fg);
-            p.rect_filled(r(15.4, 12.4, 18.2, 15.2), CornerRadius::ZERO, fg);
+            p.rect_filled(r(1.6, 15.4, 18.4, 18.2), CornerRadius::ZERO, fg);
+            p.rect_filled(r(1.6, 13.0, 4.1, 15.4), CornerRadius::ZERO, fg);
+            p.rect_filled(r(15.9, 13.0, 18.4, 15.4), CornerRadius::ZERO, fg);
             true
         }
         icons::GEAR => {
             // Solid 8-tooth cogwheel built with a genuinely transparent annular hub.
             let c = pt(10.0, 10.0);
-            let r_in = 2.7 * u;
-            let r_out = 6.2 * u;
+            let r_in = 3.25 * u;
+            let r_out = 6.0 * u;
             const SEGS: usize = 16;
             let mut mesh = Mesh::default();
             for i in 0..SEGS {
@@ -205,10 +206,10 @@ fn paint_steam_main_menu_icon(
                 mesh.add_triangle(i0, o0, o1);
                 mesh.add_triangle(i0, o1, i1);
             }
-            let r_tooth_in = 5.6 * u;
+            let r_tooth_in = 5.4 * u;
             let r_tooth_out = 8.6 * u;
-            let hw_in = 1.65 * u;
-            let hw_out = 1.35 * u;
+            let hw_in = 1.60 * u;
+            let hw_out = 1.25 * u;
             for k in 0..8 {
                 let a = std::f32::consts::FRAC_PI_4 * k as f32;
                 let (sin, cos) = a.sin_cos();
@@ -226,12 +227,12 @@ fn paint_steam_main_menu_icon(
             true
         }
         icons::POWER => {
-            // Bold open circular arc + top vertical stem (SteamOS Power glyph).
+            // Crisp open circular arc (2.0u stroke, 7.2u radius) + top vertical stem.
             let c = pt(10.0, 10.8);
-            let rad = 6.6 * u;
-            let sw = (2.4 * u).max(1.5);
-            let start = -50.0_f32.to_radians();
-            let end = 230.0_f32.to_radians();
+            let rad = 7.2 * u;
+            let sw = (2.0 * u).max(1.4);
+            let start = -52.0_f32.to_radians();
+            let end = 232.0_f32.to_radians();
             const STEPS: usize = 24;
             let arc: Vec<_> = (0..=STEPS)
                 .map(|i| {
@@ -240,7 +241,7 @@ fn paint_steam_main_menu_icon(
                 })
                 .collect();
             p.add(Shape::line(arc, Stroke::new(sw, fg)));
-            p.rect_filled(r(8.8, 1.8, 11.2, 10.2), CornerRadius::ZERO, fg);
+            p.rect_filled(r(9.0, 0.8, 11.0, 9.6), CornerRadius::ZERO, fg);
             true
         }
         _ => false,
@@ -392,8 +393,14 @@ pub(super) fn paint_main_menu_row_face(
         } else {
             30.0 * s
         };
+    // Official SteamOS Left Main Menu (`Heading-small`) uses Regular 400 weight (`18px/22px`),
+    // while RunningControls keeps medium emphasis.
+    let label_font = |sz: f32| match pane {
+        MenuPane::Root => w::font(sz),
+        MenuPane::RunningControls => w::font_medium(sz),
+    };
     let size = SpTypography::MENU_ITEM * s * content_scale;
-    let measured = paint::text_width(p, label, w::font_medium(size));
+    let measured = paint::text_width(p, label, label_font(size));
     let room = rect.right() - badge_w - badge_gap - label_x;
     let pad_right = menu_trailing_inset(room, measured, pad_right, 6.0 * s);
     let width = (room - pad_right).max(1.0);
@@ -403,13 +410,20 @@ pub(super) fn paint_main_menu_row_face(
         pos2(label_x + width, rect.bottom()),
     );
     let label_painter = p.with_clip_rect(label_bounds.intersect(p.clip_rect()));
+    let label_cy = if matches!(pane, MenuPane::Root) {
+        // Compensate for egui's font line-box descent bias so CJK/Latin visual
+        // ink centers align on the exact row/icon horizontal axis.
+        cy - 1.0 * s
+    } else {
+        cy
+    };
     if running_title || measured * fitted / size <= width + 0.01 {
         paint::line(
             &label_painter,
-            pos2(label_x, cy),
+            pos2(label_x, label_cy),
             Align2::LEFT_CENTER,
             label,
-            w::font_medium(fitted),
+            label_font(fitted),
             fg,
             width,
         );
@@ -422,7 +436,7 @@ pub(super) fn paint_main_menu_row_face(
         let galley = loop {
             let job = egui::text::LayoutJob::simple(
                 label.to_owned(),
-                w::font_medium(text_size),
+                label_font(text_size),
                 fg,
                 width,
             );
@@ -447,6 +461,21 @@ pub(super) fn paint_main_menu_row_face(
             badge_w,
         );
     }
+}
+
+/// Subtle upward bottom shadow above the 40–41.5 CSS px footer (`sp.css` mod 18831:
+/// `box-shadow: 0px -4px 10px 0px rgba(0, 0, 0, 0.25)` on `.BottomMask`).
+#[allow(dead_code, reason = "consumed by native main_menu and shared headless backdrop glue")]
+pub(super) fn paint_main_menu_bottom_shadow(p: &Painter, panel: Rect, s: f32) {
+    if !primitives::rect_is_finite(panel) || !panel.is_positive() {
+        return;
+    }
+    let shadow_h = (10.0 * primitives::sanitize_scale(s)).min(panel.height());
+    if shadow_h <= 0.5 {
+        return;
+    }
+    let band = Rect::from_min_max(pos2(panel.left(), panel.bottom() - shadow_h), panel.max);
+    w::gradient(p, band, Color32::TRANSPARENT, Color32::from_black_alpha(64), false);
 }
 
 #[cfg(test)]

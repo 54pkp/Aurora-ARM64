@@ -25,7 +25,8 @@ use super::super::{Tab, menu, paint, ui_motion};
 use super::{chrome, primitives};
 pub(crate) use super::main_menu_row_paint::compute_main_menu_width;
 use super::main_menu_row_paint::{
-    MenuPane, launcher_exposed_backdrop_rect, paint_launcher_dark_tint, paint_main_menu_row_face,
+    LAUNCHER_BACKDROP_BLUR_CSS_PX, MenuPane, launcher_exposed_backdrop_rect,
+    paint_launcher_dark_tint, paint_main_menu_bottom_shadow, paint_main_menu_row_face,
 };
 #[cfg(test)]
 use super::main_menu_row_paint::{menu_label_top, menu_trailing_inset};
@@ -185,6 +186,7 @@ pub(crate) fn launcher_reference_scale(
 pub(crate) struct IdleLauncherGrid {
     unit: f32,
     bounds: Rect,
+    center_height: f32,
 }
 
 impl IdleLauncherGrid {
@@ -197,10 +199,11 @@ impl IdleLauncherGrid {
         let s = primitives::sanitize_scale(picture_scale);
         let inset = 40.0 * s;
         if full.height() <= 2.0 * inset { return None; }
-        let bounds = full.shrink2(vec2(0.0, inset)).intersect(drawer);
+        let symmetric = full.shrink2(vec2(0.0, inset));
+        let bounds = symmetric.intersect(drawer);
         (primitives::rect_is_finite(bounds) && bounds.width() >= paint::MIN_HIT_TARGET_PX
             && bounds.height() >= paint::row_height(SpMetrics::MAIN_MENU_ITEM_HEIGHT, s))
-            .then_some(Self { unit: s / 1.9, bounds })
+            .then_some(Self { unit: s / 1.9, bounds, center_height: symmetric.height() })
     }
 }
 
@@ -457,15 +460,16 @@ pub(crate) fn draw(
             .clamp(layout.bounds.left(), layout.bounds.right());
         let exposed = launcher_exposed_backdrop_rect(layout.bounds, panel_right);
         if exposed.is_positive() {
-            // Reuse QAM's proven root Glow two-pass Gaussian blur (`sigma = 6 CSS px`
-            // -> `~8.52-8.83px` at `1.42x`) strictly on the exposed right-hand canvas
-            // before painting the 0.70 dark dim and opaque `#0E141B` menu panel.
+            // Reuse QAM's proven root Glow two-pass Gaussian blur transport with
+            // SteamOS Left Menu's empirical `8.0 CSS px` (`σ ≈ 11.36px` at `1.42x`)
+            // strictly on the exposed right-hand canvas before the 0.70 dark dim.
             let blur_painter = ui.painter().with_clip_rect(layout.bounds);
+            let blur_scale = s * (LAUNCHER_BACKDROP_BLUR_CSS_PX / 6.0);
             super::modal_backdrop_gl::paint_launcher_qam_underlay(
                 &blur_painter,
                 exposed,
                 exposed.right(),
-                s,
+                blur_scale,
                 e,
             );
         }
@@ -502,7 +506,8 @@ pub(crate) fn draw(
         + (idle_rows.len().saturating_sub(2) as f32) * row_gap
         + divider_h
         + if model.running_game.is_some() { row_h + divider_h } else { 0.0 };
-    let top_offset = ((viewport.height() - content_h) * 0.5 + idle_grid.map_or(0.0, |g| 2.0 * g.unit)).max(0.0);
+    let center_h = idle_grid.map_or(viewport.height(), |g| g.center_height);
+    let top_offset = ((center_h - content_h) * 0.5 + idle_grid.map_or(0.0, |g| 2.0 * g.unit)).max(0.0);
     // Clamp before painting as well as after input. On a pane/scale change,
     // the previous extent can otherwise paint an empty last row for one frame.
     let controls = model.running_game.as_ref().filter(|_| running_panel).map(|running| {
@@ -584,6 +589,9 @@ pub(crate) fn draw(
         primitives::sp_scroll_fades(
             body_ui.painter(), viewport, scroll_pos, content_h, SpPalette::GREYNEUTRAL_2, s,
         );
+        if idle_grid.is_some() && body_clip.is_positive() {
+            paint_main_menu_bottom_shadow(body_ui.painter(), body_clip, s);
+        }
         menu::scroll_body(&body_ui, focus, scroll, viewport, content_h, stick_delta, active);
     }
 
@@ -1135,6 +1143,27 @@ mod tests {
         // 1280x720 desktop @ 1.0x is never shrunk below 1.0.
         let hd = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         assert!((launcher_reference_scale(hd, 1.0, 1.0) - 1.0).abs() < 1e-4);
+
+        // Idle grid on 1920x1080 @ 1.42x with 59px footer centers row 0 at y≈269px
+        // and row 6 (Settings) at y≈678px, matching SteamOS golden captures.
+        let footer_h = chrome::standard_launcher_footer_height(fhd, locked);
+        let menu_screen = Rect::from_min_max(fhd.min, pos2(fhd.right(), fhd.bottom() - footer_h));
+        let grid = IdleLauncherGrid::responsive(fhd, menu_screen, locked).unwrap();
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let model = sample_idle_model(MainMenuRoute::Home);
+        focus.current = Some(main_menu_item_id("home"));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(fhd), ..Default::default() }, |ui| {
+            focus.begin_drawer(ui, None, false, |_| false, true);
+            let _ = draw(&mut focus, &mut scroll, ui, menu_screen, locked, 1.0, 0.0, true, false, false, &model, Some(grid));
+        });
+        out.textures_delta.clear();
+        let (home_rect, _) = focus.focused().unwrap();
+        assert!((home_rect.top() - 269.0).abs() < 0.5, "expected row 0 top ≈ 269px, got {}", home_rect.top());
+        assert!((home_rect.height() - 68.16).abs() < 0.1, "expected 68.16px pitch, got {}", home_rect.height());
+        let settings_top = home_rect.top() + 6.0 * home_rect.height();
+        assert!((settings_top - 678.0).abs() < 0.5, "expected row 6 top ≈ 678px, got {settings_top}");
     }
 
     #[test]

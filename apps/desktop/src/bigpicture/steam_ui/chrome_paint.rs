@@ -604,11 +604,11 @@ fn paint_top_bar_with_home_marks(
     let native_status = appearance.native_ink(opaque);
     let odin_home = odin == Some(PageChrome::Home) && native_status;
 
-    // 1. Dynamic backdrop: SteamOS Left Menu dark scrim `rgba(0,0,0,0.80)` (matching
-    //    `home.steam-menu.home.png`), solid `#000000` when opaque (QAM / modal / HC),
-    //    else scroll-faded `rgba(0,0,0,0.5)`.
+    // 1. Dynamic backdrop: SteamOS Left Menu dark scrim `rgba(0,0,0,0.88)` (matching
+    //    `home.steam-menu.home.png` composite of blurred 0.70 dim + 0.50 header),
+    //    solid `#000000` when opaque (QAM / modal / HC), else scroll-faded `rgba(0,0,0,0.5)`.
     if appearance.launcher_main_menu {
-        p.rect_filled(layout.bar_rect, CornerRadius::ZERO, Color32::from_black_alpha(204));
+        p.rect_filled(layout.bar_rect, CornerRadius::ZERO, Color32::from_black_alpha(224));
     } else if opaque {
         p.rect_filled(layout.bar_rect, CornerRadius::ZERO, SpPalette::FOOTER_QAM_BG);
     } else {
@@ -888,13 +888,13 @@ fn paint_bell_cell(
         let c = rect.center();
         let u = (7.5 * s).min(rect.height() * 0.27);
         let pt = |x, y| c + vec2(u * x, u * y);
-        p.circle_filled(pt(0.0, -0.30), u * 0.67, fg);
+        p.circle_filled(pt(0.0, -0.36), u * 0.67, fg);
         p.add(egui::Shape::convex_polygon(
-            vec![pt(-0.64, -0.30), pt(0.64, -0.30), pt(0.73, 0.29),
-                 pt(1.0, 0.60), pt(-1.0, 0.60), pt(-0.73, 0.29)],
+            vec![pt(-0.64, -0.36), pt(0.64, -0.36), pt(0.73, 0.23),
+                 pt(1.0, 0.54), pt(-1.0, 0.54), pt(-0.73, 0.23)],
             fg, Stroke::NONE,
         ));
-        p.circle_filled(pt(0.0, 0.86), u * 0.20, fg);
+        p.circle_filled(pt(0.0, 0.80), u * 0.20, fg);
     } else {
         p.text(
             rect.center(),
@@ -986,16 +986,16 @@ fn paint_wifi_icon(p: &Painter, rect: Rect, strength: u8, s: f32) {
 fn paint_odin_wifi_icon(p: &Painter, rect: Rect, strength: Option<u8>, s: f32) {
     // Three nested sector arcs plus the point: paint the four existing levels
     // and keep the disconnect slash. Never infer connectivity from the skin.
-    let side = rect.width().min(rect.height()) * 0.78;
-    let corner = rect.center() + vec2(-side * 0.44, side * 0.44);
+    let side = rect.width().min(rect.height()) * 0.84;
+    let corner = rect.center() + vec2(-side * 0.425, side * 0.375);
     let known_strength = strength.map_or(0, |level| level.min(4));
     let ink = |level| if level <= known_strength {
         SpPalette::HIGH_EMPHASIS
     } else {
         SpPalette::GREYNEUTRAL_11.gamma_multiply(0.35)
     };
-    let sw = (1.9 * s).clamp(1.1, 3.2);
-    p.circle_filled(corner, (side * 0.095).max(1.2), ink(1));
+    let sw = (2.1 * s).clamp(1.2, 3.4);
+    p.circle_filled(corner, (side * 0.10).max(1.2), ink(1));
     for level in 2..=4 {
         let radius = side * (0.31 + 0.27 * f32::from(level - 2));
         let points = (0..=8).map(|i| {
@@ -1024,31 +1024,32 @@ fn paint_battery_indicator(p: &Painter, rect: Rect, percent: u8, charging: bool,
     } else {
         SpPalette::HIGH_EMPHASIS
     };
-    // Reference SVG: 25.5 by 22 CSS px. Crisp white shell + solid green inner fill
-    // + white charging lightning bolt; ZERO numeric percentage or wattage text.
-    let u = home_css_unit(s).min(rect.width() / 28.0).min(rect.height() / 16.0);
+    // Reference SVG: 25.5 by 22 CSS px (34×21px white shell + 3×7px right cap
+    // at 1.42x). Crisp white shell + solid `#59BF40` green inner fill + white
+    // charging lightning bolt; ZERO numeric percentage or wattage text.
+    let u = home_css_unit(s).min(rect.width() / 28.0).min(rect.height() / 16.5);
     if u <= 0.0 { return; }
     let center = rect.center();
-    let body = Rect::from_center_size(center - vec2(1.7 * u, 0.0), vec2(22.0, 13.5) * u);
+    let body = Rect::from_center_size(center - vec2(1.4 * u, 0.0), vec2(23.8, 14.8) * u);
     let outline = if charging || pct > 20 {
         SpPalette::HIGH_EMPHASIS
     } else {
         fill_color
     };
-    p.rect_stroke(body, primitives::corner_radius(2.0 * u),
-        Stroke::new(1.7 * u, outline), StrokeKind::Inside);
-    let cap = Rect::from_center_size(pos2(body.right() + 1.6 * u, center.y), vec2(2.6, 5.4) * u);
-    p.rect_filled(cap, primitives::corner_radius(u), outline);
-    let inner = body.shrink(2.4 * u);
-    if pct > 0 {
+    p.rect_stroke(body, primitives::corner_radius(1.0 * u),
+        Stroke::new(2.0 * u, outline), StrokeKind::Inside);
+    let cap = Rect::from_center_size(pos2(body.right() + 1.2 * u, center.y), vec2(2.4, 5.2) * u);
+    p.rect_filled(cap, primitives::corner_radius(0.5 * u), outline);
+    let inner = body.shrink(2.9 * u);
+    if pct > 0 && inner.is_positive() {
         p.rect_filled(inner.with_max_x(inner.left() + inner.width() * f32::from(pct) / 100.0),
-            primitives::corner_radius(u), fill_color);
+            CornerRadius::ZERO, fill_color);
     }
     if charging {
         let q = |x, y| body.center() + vec2(x, y) * u;
         let ink = SpPalette::HIGH_EMPHASIS;
         let mut bolt = egui::Mesh::default();
-        for xy in [(1.6, -5.0), (-3.2, 0.7), (-0.5, 0.7), (-1.4, 5.0), (3.4, -0.8), (0.7, -0.8)] {
+        for xy in [(1.5, -4.6), (-3.1, 0.7), (-0.4, 0.7), (-1.4, 4.6), (3.2, -0.7), (0.6, -0.7)] {
             bolt.colored_vertex(q(xy.0, xy.1), ink);
         }
         for (a, b, c) in [(0, 1, 2), (0, 2, 5), (2, 3, 4), (2, 4, 5)] {
@@ -1211,10 +1212,10 @@ fn launcher_main_menu_uses_modern_status_cluster_zero_wattage_and_dynamic_glyphs
         paint_top_bar_with_home_marks(ui.painter(), &layout, &state, mode, None);
     });
     out.textures_delta.clear();
-    // SteamOS Left Menu dark translucent top scrim (rgba(0,0,0,0.80), matching golden)
+    // SteamOS Left Menu dark translucent top scrim (rgba(0,0,0,0.88), matching golden)
     // and unified ~59px launcher footer height.
     assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
-        if r.rect == layout.bar_rect && r.fill == Color32::from_black_alpha(204))));
+        if r.rect == layout.bar_rect && r.fill == Color32::from_black_alpha(224))));
     assert!((standard_launcher_footer_height(screen, scale) - 58.93).abs() < 0.05);
     // Fan Wi-Fi (3 nested 9-point sector arcs), NOT legacy 4 vertical bars.
     assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
