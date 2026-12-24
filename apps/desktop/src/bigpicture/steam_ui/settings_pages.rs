@@ -517,7 +517,9 @@ impl SettingsPageLayout {
         if navigating || *paused != Some(id) {
             *paused = None;
         }
-        if manual {
+        // A directional reveal must not be silenced by same-frame wheel inertia.
+        // With no navigation, manual scrolling still suspends this row's follow.
+        if manual && !navigating {
             *paused = Some(id);
         }
         paused.is_none().then_some((top, bottom))
@@ -747,6 +749,33 @@ fn settings_page_boundary_keeps_both_skins_geometry_and_touch_floor() {
     let wide = Rect::from_min_size(narrow.min, vec2(720.0, 70.0));
     let field = host::settings_action_field(wide, 1.0).unwrap();
     assert!(field.title.right() < field.button.left() && wide.contains_rect(field.button));
+}
+
+#[test]
+fn settings_row_navigation_takes_precedence_over_same_frame_wheel() {
+    use crate::bigpicture::focus::Scroller;
+
+    let old_row = Id::new("settings-old-row");
+    let new_row = Id::new("settings-new-row");
+    let row = Some((new_row, 326.0, 390.0));
+    let mut paused = Some(old_row);
+    let mut sc = Scroller::default();
+    // Settings applies the wheel before revealing the current row.
+    sc.target = 180.0;
+    sc.target -= 60.0;
+    let (top, bottom) = SettingsPageLayout::follow_row(&mut paused, row, true, true)
+        .expect("a D-pad move must reveal the new row despite same-frame wheel input");
+    sc.reveal(top, bottom, 180.0, 20.0);
+    sc.clamp(480.0, 180.0);
+    assert_eq!(sc.target, 230.0);
+    assert_eq!(paused, None);
+
+    // Wheel-only scroll can still move away, with no snap back on the idle frame.
+    assert_eq!(SettingsPageLayout::follow_row(&mut paused, row, true, false), None);
+    assert_eq!(SettingsPageLayout::follow_row(&mut paused, row, false, false), None);
+    assert_eq!(paused, Some(new_row));
+    assert_eq!(SettingsPageLayout::follow_row(&mut paused, row, false, true), Some((326.0, 390.0)));
+    assert_eq!(paused, None);
 }
 
 // Draw the projected right-hand list in its actual order. This module is a
