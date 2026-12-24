@@ -1079,10 +1079,10 @@ fn launcher_qam_uses_native_status_but_preserves_opaque_backdrop_and_input_famil
 #[test]
 fn native_chrome_shares_status_geometry_and_paints_no_battery_text() {
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
-    let routed = [PageChrome::Home, PageChrome::Library, PageChrome::Detail, PageChrome::Settings];
-    let [home, library, detail, settings] = routed.map(|page|
+    let routed = [PageChrome::Home, PageChrome::Library, PageChrome::Detail, PageChrome::Settings, PageChrome::Community];
+    let [home, library, detail, settings, community] = routed.map(|page|
         compute_top_bar_layout(screen, 1.5, false, false, false, true, Some(page)));
-    for other in [library, detail, settings] {
+    for other in [library, detail, settings, community] {
         assert_eq!(home.wifi_rect, other.wifi_rect);
         assert_eq!(home.battery_rect, other.battery_rect);
         assert_eq!(home.clock_rect, other.clock_rect);
@@ -1461,6 +1461,76 @@ mod footer_flow {
 #[cfg(test)]
 mod chrome_footer_material_tests {
     use super::*;
+
+    #[test]
+    fn w52ch_settled_footer_repaints_the_supplied_family_and_keeps_protected_ink() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.entry(w::font_bold(12.0).family).or_insert(fallback);
+        ctx.set_fonts(fonts);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.0));
+        let bar = Rect::from_min_max(pos2(0.0, 721.0), screen.max);
+        let draw = |mode, opaque, family, menu, confirm, contrast| {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_decky_live_high_contrast"), contrast));
+            let prompts = [
+                FooterPrompt { glyph: confirm, label: "", align_left: false, flashed: false, hint_index: 31 },
+                FooterPrompt { glyph: menu, label: "", align_left: true, flashed: false, hint_index: 17 },
+            ];
+            let mut hits = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                hits = paint_footer_chrome_with_material(
+                    ui.painter(), bar, &prompts, family, 1.0, opaque, false, mode, None,
+                );
+            });
+            out.textures_delta.clear();
+            assert_eq!(hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [17, 31]);
+            assert!(hits.iter().all(|(_, rect)| rect.is_positive() && bar.contains_rect(*rect)));
+            assert!(hits[0].1.right() < hits[1].1.left());
+            (hits, out.shapes)
+        };
+        let text_in = |shapes: &[egui::epaint::ClippedShape], rect: Rect, expected: &str| {
+            shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if rect.contains(t.visual_bounding_rect().center()) && t.galley.job.text == expected))
+        };
+        for (mode, opaque) in [
+            (Some(PageChrome::Library).into(), false),
+            (Some(PageChrome::Community).into(), false),
+            (ChromeAppearance::ordinary_launcher_qam(), true),
+        ] {
+            for (family, expected_menu, expected_confirm) in [
+                (GlyphFamily::SteamDeck, Some("STEAM"), Some("A")),
+                (GlyphFamily::Xbox, None, Some("A")),
+                (GlyphFamily::PlayStation, Some("PS"), None),
+                (GlyphFamily::Nintendo, Some("HOME"), Some("B")),
+                (GlyphFamily::Keyboard, Some("Home"), Some("Enter")),
+            ] {
+                let (menu, confirm) = if family == GlyphFamily::Keyboard {
+                    (SteamGlyph::KeyCap("Home"), SteamGlyph::KeyCap("Enter"))
+                } else {
+                    (SteamGlyph::Steam, SteamGlyph::FaceConfirm)
+                };
+                let (hits, shapes) = draw(mode, opaque, family, menu, confirm, false);
+                for label in ["STEAM", "PS", "HOME", "Home"] {
+                    assert_eq!(text_in(&shapes, hits[0].1, label), expected_menu == Some(label), "{family:?}");
+                }
+                if let Some(label) = expected_confirm {
+                    assert!(text_in(&shapes, hits[1].1, label), "{family:?}");
+                }
+                if family == GlyphFamily::Xbox {
+                    assert_eq!(shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Path(path)
+                        if !path.closed && path.points.len() == 5
+                            && path.points.iter().all(|point| hits[0].1.contains(*point)))).count(), 2);
+                }
+            }
+        }
+        // The caller keeps covered/protected routes out of native Chrome.
+        let (hits, shapes) = draw(ChromeAppearance::from(None), true, GlyphFamily::Keyboard,
+            SteamGlyph::KeyCap("Home"), SteamGlyph::KeyCap("Enter"), true);
+        assert!(text_in(&shapes, hits[0].1, "Home") && text_in(&shapes, hits[1].1, "Enter"));
+        assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect == bar && r.fill == SpPalette::FOOTER_QAM_BG)));
+    }
     #[test]
     fn only_an_uncovered_home_can_use_recorded_same_pass_news() {
         let ctx=egui::Context::default();
