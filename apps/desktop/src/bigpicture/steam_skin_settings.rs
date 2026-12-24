@@ -53,8 +53,6 @@ const COLOR_SETTING_FOCUS: Color32 = SpPalette::GREYNEUTRAL_8;
 const COLOR_SETTING_CARD: Color32 = SpPalette::GREYNEUTRAL_6;
 pub(super) const COLOR_SETTING_SELECTOR: Color32 = Color32::from_rgb(0x44, 0x46, 0x4d);
 
-/// Lower CSS bound of the responsive left category rail (sp.css module 91371).
-pub const MIN_RAIL_WIDTH: f32 = 240.0;
 /// Maximum logical width of the right content column (`sp.css` 1100px).
 pub const MAX_CONTENT_WIDTH: f32 = 1100.0;
 /// Exact SteamOS standard settings row height in logical pixels.
@@ -78,8 +76,7 @@ pub(super) fn settings_field_inset(width: f32, scale: f32) -> f32 {
 /// Compute scaled SteamOS settings rail row height enforcing the `>= 44.0px` touch target floor.
 pub fn scaled_rail_row_height(s: f32) -> f32 {
     let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
-    // PageListItem: 22px line box plus 10px padding on each side.
-    (42.0 * s).max(MIN_TOUCH_TARGET_PX)
+    settings_paint::rail_row_height(s, MIN_TOUCH_TARGET_PX)
 }
 
 #[inline]

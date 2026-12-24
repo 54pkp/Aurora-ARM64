@@ -14,14 +14,30 @@ pub(crate) const CATEGORY_BASELINE: f32 = 18.5;
 pub(crate) const CATEGORY_TRANSPARENT_BORDER: f32 = 1.40845;
 pub(crate) const SECONDARY_BASELINE: f32 = 15.125;
 
-/// The System reference uses a 1.42x CSS scale at its 1080p baseline.
+/// The 1920x1080 System reference has 1353 CSS columns (DPR 1.42).
+/// Only cap automatic launcher enlargement: never shrink an already smaller
+/// desktop scale or squeeze compact text below its 1x logical size. The caller
+/// omits the reference for other skins, in-game and large-text/contrast modes.
 pub(crate) fn launcher_page_scale(scale: f32, unit: Option<f32>, zoom: f32, rail_bias: f32) -> f32 {
+    let Some(unit) = unit.filter(|u| u.is_finite() && *u > 0.0) else { return scale };
     let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
-    unit.map_or(scale, |unit| scale.min(unit * 1.42 * zoom / rail_bias))
+    scale.min((unit * 1.42 / rail_bias).max(1.0) * zoom)
 }
 
-pub(crate) fn rail_width(width: f32, minimum: f32, max_fraction: f32) -> f32 {
-    (width * 0.20).max(minimum).min(width * max_fraction)
+/// Capture rows have 22 CSS px of line height and 10 px vertical padding.
+/// Native interactive rows additionally keep their absolute touch target.
+pub(crate) fn rail_row_height(scale: f32, min_hit: f32) -> f32 {
+    (42.0 * scale).max(min_hit)
+}
+
+pub(crate) fn rail_row(rail: Rect, top: f32, height: f32) -> Rect {
+    Rect::from_min_size(pos2(rail.left(), top), vec2(rail.width(), height))
+}
+
+/// Steam's measured 20vw column has a CSS minimum; both renderers reserve
+/// the native detail-pane budget on compact or magnified screens.
+pub(crate) fn rail_width(width: f32, css_scale: f32) -> f32 {
+    (width * 0.20).max(240.0 * css_scale).min(width * 0.34)
 }
 
 /// PageListItem horizontal padding uses the full logical Settings viewport;
@@ -458,6 +474,21 @@ mod tests {
     }
 
     #[test]
+    fn measured_launcher_density_respects_compact_fonts_zoom_and_touch() {
+        let density = |natural, unit, zoom| launcher_page_scale(natural, unit, zoom, 1.06);
+        let css = density(1.765, Some(1.0), 1.0) * 1.06;
+        assert!((rail_width(1920.0, css) - 384.0).abs() < 0.01);
+        assert!((rail_row_height(css, 44.0) - 59.64).abs() < 0.01);
+        assert_eq!(rail_row_height(1.0, 0.0), 42.0); // capture CSS units
+        assert_eq!(rail_row_height(0.75, 44.0), 44.0); // native hit target
+        assert_eq!(density(0.8, Some(0.4), 1.0), 0.8);
+        assert_eq!(density(1.5, Some(0.4), 1.0), 1.0);
+        assert!((density(2.1, Some(1.0), 1.25) * 1.06 - 1.775).abs() < 0.001);
+        assert_eq!(density(1.765, None, 1.0), 1.765);
+        assert_eq!(rail_width(600.0, 1.0), 204.0); // neither fixed 20% nor the old capture-only 240px
+    }
+
+    #[test]
     fn scroll_origin_preserves_the_independent_peer_row_pitch() {
         let column = RowColumn {
             x: 308.5,
@@ -540,8 +571,8 @@ mod tests {
 #[test]
 fn launcher_scale_fits_qa92_rail_and_keeps_user_zoom() {
     let scale = launcher_page_scale(1.765, Some(1.0), 1.0, 1.06) * 1.06;
-    assert!((rail_width(1920.0, 240.0 * scale, 0.34) - 384.0).abs() < 0.01);
-    assert!((42.0 * scale - 59.64).abs() < 0.01);
+    assert!((rail_width(1920.0, scale) - 384.0).abs() < 0.01);
+    assert!((rail_row_height(scale, 44.0) - 59.64).abs() < 0.01);
     assert_eq!(launcher_page_scale(1.765, None, 1.0, 1.06), 1.765);
     assert!(launcher_page_scale(1.765, Some(1.0), 1.25, 1.06) * 1.06 > scale);
 }

@@ -2418,6 +2418,47 @@ fn w23_system_status_is_readable_in_two_fields_or_stacked_when_narrow() {
 }
 
 #[test]
+fn calibrated_launcher_rail_pointer_and_pad_use_the_painted_row() {
+    use crate::bigpicture::steam_ui::settings_paint as shared;
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+    let page = shared::launcher_page_scale(1.765, Some(1.0), 1.0, steam_settings_reference_scale(1.0));
+    let layout = steam_settings_paint_layout(screen, page, true);
+    let h = steam_skin_settings::scaled_rail_row_height(layout.rail_scale);
+    let rows = [0, 1].map(|i| shared::rail_row(layout.rail, layout.list.top() + i as f32 * h, h));
+    let ids = [nav_id(SYSTEM), nav_id(INTERNET)];
+    let ctx = egui::Context::default();
+    let mut focus = Focus::default();
+    let mut frame = |events: Vec<egui::Event>, dir: Option<Dir>, confirm: bool| {
+        let mut activated = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            shared::paint_columns(ui.painter(), layout.rail, layout.pane);
+            focus.begin(ui, dir, confirm);
+            for (id, r) in ids.into_iter().zip(rows) {
+                let hit = focus.item(ui, id, r, layout.list, Place::Bar);
+                if hit.activated { activated.push(id); }
+            }
+            focus.end(&[], ids[0]);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.rail)));
+        (focus.current, activated)
+    };
+    let click = |p, pressed| vec![egui::Event::PointerMoved(p), egui::Event::PointerButton {
+        pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+    }];
+    frame(vec![], None, false);
+    // x=415 belongs to the old 449px rail, not the calibrated 384px rail.
+    let outside = pos2(415.0, rows[1].center().y);
+    frame(click(outside, true), None, false);
+    assert!(frame(click(outside, false), None, false).1.is_empty());
+    let inside = pos2(382.0, rows[1].center().y);
+    frame(click(inside, true), None, false);
+    assert_eq!(frame(click(inside, false), None, false), (Some(ids[1]), vec![ids[1]]));
+    assert_eq!(frame(vec![], Some(Dir::Up), false).0, Some(ids[0]));
+    assert_eq!(frame(vec![], None, true).1, vec![ids[0]]);
+}
+
+#[test]
 fn w24_settings_rail_inset_aligns_to_reference_without_moving_the_right_cards() {
     let scale = 430.0 / 240.0;
     let view = Rect::from_min_size(pos2(0.0, 72.0), vec2(1920.0, 936.0));

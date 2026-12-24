@@ -286,7 +286,7 @@ impl DisplayColorCapture {
     }
 
     fn flow(self, screen: Rect) -> Flow {
-        let (rail, pane) = settings_paint::columns(screen, settings_paint::rail_width(screen.width(), 240.0, 0.65));
+        let (rail, pane) = settings_paint::columns(screen, settings_paint::rail_width(screen.width(), 1.0));
         let column = RowColumn::measured(pane, screen.width());
         let title = column.row(screen.top() + 40.0 + 24.0, self.title_height);
         let y = title.bottom()

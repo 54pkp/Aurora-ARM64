@@ -844,7 +844,6 @@ pub(super) mod rail {
                 (rail, content.left(), content.width())
             }
         };
-        let nav_w = rail.width();
         let nav_left = rail.left();
         let nav_scale = steam_layout.map_or(s, |layout| layout.rail_scale);
         let nav_h = if steam_skin {
@@ -918,9 +917,8 @@ pub(super) mod rail {
         let np = nav_child.painter().clone();
         let mut enter_rows = false;
         for slot in nav_slots {
-            let r = Rect::from_min_size(
-                pos2(nav_left, body_top + slot.top - nav_pos), vec2(nav_w, slot.height),
-            );
+            let r = crate::bigpicture::steam_ui::settings_paint::rail_row(
+                rail, body_top + slot.top - nav_pos, slot.height);
             let Some(i) = slot.entry.section() else {
                 if slot.entry == steam_theme_nav::RailEntry::Divider {
                     steam_skin_settings::paint_settings_rail_divider(

@@ -592,7 +592,7 @@ impl SettingsCapture {
             if matches!(index, 4 | 12) {
                 y += (tab.row.top() - self.tabs[index - 1].row.bottom()).clamp(0.0, 24.0);
             }
-            let row = Rect::from_min_size(pos2(rail.left(), y), vec2(rail.width(), 42.0));
+            let row = settings_paint::rail_row(rail, y, settings_paint::rail_row_height(1.0, 0.0));
             let zoom = if index == INTERNET_INDEX { CATEGORY_SCALE } else { 1.0 };
             let offset = |v| settings_paint::category_x(row, v, zoom);
             let icon = Rect::from_center_size(
@@ -798,7 +798,7 @@ impl SettingsCapture {
 }
 
 fn rail_width_for(width: f32) -> f32 {
-    settings_paint::rail_width(width, 240.0, 0.65)
+    settings_paint::rail_width(width, 1.0)
 }
 
 fn contains_box(outer: Rect, inner: Rect) -> bool {

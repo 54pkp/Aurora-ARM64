@@ -326,7 +326,7 @@ impl Scene {
                 // the transparent global search/status header. The measured
                 // header has a search glyph, not a duplicate page title.
                 let bar = layout.bar_rect;
-                let (rail, pane) = settings_paint::columns(bar, settings_paint::rail_width(bar.width(), 240.0, 0.65));
+                let (rail, pane) = settings_paint::columns(bar, settings_paint::rail_width(bar.width(), 1.0));
                 settings_paint::paint_columns(&p.with_clip_rect(bar), rail, pane);
                 state.opaque = false;
                 state.bg_opacity = 0.0;
