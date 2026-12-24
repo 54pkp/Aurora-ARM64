@@ -610,6 +610,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn real_root_glow_adapter_submits_current_frame_callback_before_ink() {
+        use egui::{Color32, RawInput, Shape, pos2, vec2};
+        let bounds = Rect::from_min_size(pos2(5.0, 7.0), vec2(100.0, 80.0));
+        let exposed = Rect::from_min_max(bounds.min, pos2(60.0, bounds.bottom()));
+        let panel = Rect::from_min_max(pos2(60.0, bounds.top()), bounds.max);
+        let veil = Color32::from_black_alpha(184);
+        for has_glow in [false, true] {
+            let ctx = Context::default();
+            let _owner = PowerBackdrop::new(&ctx, has_glow);
+            // A new scene on each pass: verify actual vendor callback type and
+            // paint order, not a CPU surrogate or a demand for a GL device.
+            for base in [Color32::BLUE, Color32::GREEN] {
+                let mut out = ctx.run_ui(RawInput::default(), |ui| {
+                    let p = ui.painter().with_clip_rect(bounds);
+                    p.rect_filled(bounds, 0.0, base);
+                    paint_launcher_qam_underlay(&p, bounds, 60.0, 1.0, 1.0);
+                    p.rect_filled(bounds, 0.0, veil);
+                    p.rect_filled(panel, 0.0, Color32::MAGENTA);
+                });
+                out.textures_delta.clear();
+                let ink = |color| out.shapes.iter().position(|shape| {
+                    matches!(&shape.shape, Shape::Rect(r) if r.fill == color)
+                }).unwrap();
+                let marks: Vec<_> = out.shapes.iter().enumerate().filter_map(|(i, shape)| {
+                    match &shape.shape {
+                        Shape::Callback(mark) => Some((i, shape.clip_rect, mark)),
+                        _ => None,
+                    }
+                }).collect();
+                assert_eq!(marks.len(), usize::from(has_glow));
+                assert!(ink(base) < ink(veil) && ink(veil) < ink(Color32::MAGENTA));
+                if let Some((i, clip, marker)) = marks.first() {
+                    assert!(ink(base) < *i && *i < ink(veil));
+                    assert_eq!(*clip, exposed);
+                    assert_eq!(marker.rect, exposed);
+                    assert!(marker.callback.is::<CallbackFn>());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn qam_can_reselect_current_root_buffer_but_never_uses_stale_front() {
         assert_eq!(
             same_draw_read_buffer(glow::BACK, glow::FRONT, true, false),
