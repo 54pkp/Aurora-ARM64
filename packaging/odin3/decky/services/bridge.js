@@ -125,17 +125,51 @@ export function createBridge({request, send, toasts, context} = {}) {
     get strictConsent() { return ctx.strictConsent !== false; },
     restrict() { readOnly = true; },
     localize(data) {
-      if ("language" in data && language !== interfaceLanguage(data.language)) {
-        language = interfaceLanguage(data.language);
-        messages = undefined;
+      if ("language" in data) {
+        const nextLanguage = interfaceLanguage(data.language);
+        if (language !== nextLanguage) {
+          language = nextLanguage;
+          messages = undefined;
+        }
       }
-      if ("messages" in data) messages = data.messages;
+      if ("messages" in data && !sameValue(messages, data.messages)) messages = data.messages;
     },
     read: (method, args, check) => run(method, args, false, check),
     write: (method, args, check = result => result === true) => run(method, args, true, check),
     reset() { epoch++; writes.clear(); },
     dispose() { live = false; this.reset(); },
   };
+}
+
+export function sameValue(a, b, active) {
+  if (Object.is(a, b)) return true;
+  if (a == null || b == null || typeof a !== "object" || typeof b !== "object") return false;
+  const aIsArray = Array.isArray(a);
+  if (aIsArray !== Array.isArray(b)) return false;
+  if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+  if (active?.get(a) === b) return true;
+  if (active?.has(a)) return false;
+  if (!active) active = new WeakMap();
+  active.set(a, b);
+  try {
+    if (aIsArray) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        if (!sameValue(a[i], b[i], active)) return false;
+      }
+      return true;
+    }
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (let i = 0; i < keysA.length; i++) {
+      const key = keysA[i];
+      if (!Object.hasOwn(b, key) || !sameValue(a[key], b[key], active)) return false;
+    }
+    return true;
+  } finally {
+    active.delete(a);
+  }
 }
 
 // Event subscriptions are local to one WebView. Defer the first notification

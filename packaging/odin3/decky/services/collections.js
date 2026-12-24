@@ -67,7 +67,7 @@ function snapshot(data, scope) {
 }
 
 export function createCollections(bridge, apps, scope, hasLogin = () => false) {
-  let active = true, records, visible, nextProvisional = 0;
+  let active = true, records, visible, nextProvisional = 0, cachedAllGames = null;
   const operations = new Map(), deleted = new Map();
   const allowedId = value => {
     const id = extractAppId(value);
@@ -245,9 +245,14 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
     get allGamesCollection() {
       if (!(records || (scope === undefined && hasLogin())) || !apps.loaded) return undefined;
       const rows = apps.publicForCollections ? apps.publicForCollections() : apps.all();
+      if (cachedAllGames && cachedAllGames.records === records && cachedAllGames.visible === visible && cachedAllGames.rows === rows) {
+        return cachedAllGames.value;
+      }
       const allApps = Object.freeze(rows.filter(row => (!visible || visible.has(row.appid))
         && typeof row.display_name === "string" && row.display_name.trim()));
-      return Object.freeze({allApps});
+      const value = Object.freeze({allApps});
+      cachedAllGames = {records, visible, rows, value};
+      return value;
     },
     get userCollections() {
       return records ? Object.freeze([...records.values()].map(row => open(row))) : Object.freeze([]);
@@ -359,11 +364,11 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
     update(data) {
       if (!active) return;
       if ("apps" in data || "collections" in data || "accountScope" in data) {
-        operations.clear(); deleted.clear();
+        operations.clear(); deleted.clear(); cachedAllGames = null;
         const result = snapshot(data, scope);
         records = result?.records; visible = result?.visible;
       }
     },
-    dispose() { active = false; records = visible = undefined; operations.clear(); deleted.clear(); },
+    dispose() { active = false; records = visible = cachedAllGames = undefined; operations.clear(); deleted.clear(); },
   };
 }

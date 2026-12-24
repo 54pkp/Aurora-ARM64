@@ -20,7 +20,8 @@ const bundle = buildSync({
     resolveDir: decky,
     contents: `
       export * from "./ui.jsx";
-      export {setQaFocusReporter,reportQaFocus} from "./ui/focus.js";
+      export {setQaFocusReporter,reportQaFocus,scheduleFocus} from "./ui/focus.js";
+      export {updateLocale,useText} from "./ui/runtime.js";
       export {createElement as h, useState} from "react";
       export {createRoot} from "react-dom/client";
       export {flushSync} from "react-dom";
@@ -2817,4 +2818,117 @@ test("legacy focused field proxies A to its enabled checkbox rather than the wra
   assert.equal(active(), document.querySelector(".dfl-field"));
   key("accept"); assert.deepEqual(calls, [false]);
   assert.equal(active(), document.querySelector("[role=checkbox]"));
+});
+
+test("W95-A6 idle locale/telemetry renders cause 0 redundant re-renders, 0 listener churn, 0 scrollIntoView, and 0 dirty calls while keeping instant burst", async t => {
+  const {api, h, mount, key, active, document, dirty, show, updateLocale, useText, scheduleFocus, flushSync, useState} = setup(t);
+  let textRenders = 0, visRenders = 0, setTick, setExtra;
+  function LocaleLeaf() {
+    textRenders++;
+    const translate = useText();
+    return h("span", {className: "locale-leaf"}, translate("Loading"));
+  }
+  function VisLeaf() {
+    visRenders++;
+    return h("span", {className: "vis-leaf"}, api.useQuickAccessVisible() ? "on" : "off");
+  }
+  function ArmadaSettingsIdleFixture() {
+    const [tick, _setTick] = useState(0);
+    const [extra, _setExtra] = useState(false);
+    setTick = _setTick;
+    setExtra = _setExtra;
+    return h(api.PanelSection, {title: "系统"},
+      h(api.Field, {label: "日志目录", description: "/var/log/armada", focusable: true}),
+      h(api.ToggleField, {label: "睡眠日志", checked: true, onChange: () => {}}),
+      h(api.ButtonItem, {label: "刷新率", onClick: () => {}}, "校准控制器"),
+      h(api.ProgressBar, {nProgress: 42}),
+      h(LocaleLeaf),
+      h(VisLeaf),
+      extra ? h("div", {className: "extra-note", "data-tick": tick}, "idle") : null,
+    );
+  }
+
+  mount(h(ArmadaSettingsIdleFixture));
+  await Promise.resolve();
+  // Focus lands on the childless ReadOnlyRow (data-decky-group).
+  const readOnlyRow = document.querySelector("[data-decky-group]");
+  assert.ok(readOnlyRow && readOnlyRow.matches(".dfl-field"), "ReadOnlyRow should carry data-decky-group");
+  assert.equal(active(), readOnlyRow);
+
+  // Instrument DOM listener churn and scrollIntoView calls on mounted controls.
+  let listenerOps = 0;
+  let scrollCalls = 0;
+  const trackedNodes = document.querySelectorAll(".dfl-field, button");
+  for (const node of trackedNodes) {
+    const origAdd = node.addEventListener.bind(node);
+    const origRem = node.removeEventListener.bind(node);
+    node.addEventListener = (...args) => { listenerOps++; return origAdd(...args); };
+    node.removeEventListener = (...args) => { listenerOps++; return origRem(...args); };
+  }
+  readOnlyRow.scrollIntoView = () => { scrollCalls++; };
+
+  const dirtyBefore = dirty();
+  const textBefore = textRenders;
+  const visBefore = visRenders;
+
+  // 1. Repeated identical locale + freshly cloned messages objects cause 0 re-renders and 0 dirty().
+  flushSync(() => updateLocale({language: "schinese", messages: {Loading: "加载中"}}));
+  const dirtyAfterFirstLocale = dirty();
+  const textAfterFirstLocale = textRenders;
+  assert.equal(dirtyAfterFirstLocale, dirtyBefore + 1);
+  assert.equal(textAfterFirstLocale, textBefore + 1);
+  assert.equal(visRenders, visBefore, "locale change must not wake useQuickAccessVisible subscribers");
+
+  for (let i = 0; i < 10; i++) {
+    flushSync(() => updateLocale({language: "zh_CN", messages: {Loading: "加载中"}}));
+  }
+  assert.equal(dirty(), dirtyAfterFirstLocale, "identical messages object must not trigger dirty()");
+  assert.equal(textRenders, textAfterFirstLocale, "identical messages object must not re-render useText()");
+
+  // 2. Repeated static parent re-renders + scheduleFocus() on childless data-decky-group cause
+  //    0 listener churn, 0 redundant scrollIntoView(), and 0 dirty().
+  for (let i = 1; i <= 10; i++) {
+    flushSync(() => setTick(i));
+    scheduleFocus();
+    await Promise.resolve();
+  }
+  flushSync(() => setExtra(true));
+  scheduleFocus();
+  await Promise.resolve();
+  flushSync(() => setExtra(false));
+  scheduleFocus();
+  await Promise.resolve();
+
+  assert.equal(listenerOps, 0, "Pad must not detach/re-attach DOM listeners on static re-renders");
+  assert.equal(scrollCalls, 0, "already-focused childless ReadOnlyRow must not call scrollIntoView while idle");
+  assert.equal(dirty(), dirtyAfterFirstLocale, "static idle re-renders must emit 0 dirty() signals");
+
+  // 3. Repeated visibility no-op emits 0 re-renders and 0 dirty(); real visibility change wakes only VisLeaf.
+  const textBeforeVis = textRenders;
+  const visBeforeVis = visRenders;
+  show(true);
+  assert.equal(dirty(), dirtyAfterFirstLocale);
+  assert.equal(visRenders, visBeforeVis);
+  show(false);
+  show(true);
+  await Promise.resolve();
+  assert.equal(textRenders, textBeforeVis, "visibility toggle must not wake useText subscribers");
+  assert.ok(visRenders > visBeforeVis);
+
+  // 4. Instant 120Hz burst: rapid D-pad navigation fires dirty() immediately on every move.
+  const actionBtn = document.querySelectorAll("button").find(b => b.getAttribute("role") !== "switch");
+  const rows = [readOnlyRow, document.querySelector("[role=switch]"), actionBtn];
+  rows[0].position = [0, 0];
+  rows[1].position = [0, 50];
+  rows[2].position = [0, 100];
+  const offscreen = node => { node.focus = () => {}; };
+  rows.forEach(offscreen);
+  const burstDirtyBefore = dirty();
+  key("down");
+  assert.equal(document.querySelector("[data-decky-focus]"), rows[1]);
+  key("down");
+  assert.equal(document.querySelector("[data-decky-focus]"), rows[2]);
+  key("up");
+  assert.equal(document.querySelector("[data-decky-focus]"), rows[1]);
+  assert.equal(dirty(), burstDirtyBefore + 3, "every real D-pad move must mark dirty immediately with 0 throttle");
 });

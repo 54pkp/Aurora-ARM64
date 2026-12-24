@@ -262,8 +262,10 @@ export function focusFirst() {
       const child = candidates(active)[0];
       if (child) return takeFocus(active);
     }
-    active.scrollIntoView({block: "nearest", inline: "nearest"});
-    if (active !== marked && flushSync(() => mark(active, true))) dirty();
+    if (active !== marked) {
+      active.scrollIntoView({block: "nearest", inline: "nearest"});
+      if (flushSync(() => mark(active, true))) dirty();
+    }
     return true;
   }
   if (!root.hasAttribute("tabindex")) root.tabIndex = -1;
@@ -279,9 +281,16 @@ export function scheduleFocus() {
   queueMicrotask(() => {
     recoveryPending = false;
     const root = scope();
+    if (!root) return;
     const active = currentFocus(root);
-    if (root && (pendingFocus() || active === root || !root.contains(active) || !usable(active) ||
-      active.hasAttribute("data-decky-fallback") || active.hasAttribute("data-decky-group"))) focusFirst();
+    if (pendingFocus() || active === root || !root.contains(active) || !usable(active)) {
+      focusFirst();
+      return;
+    }
+    if ((active.hasAttribute("data-decky-fallback") || active.hasAttribute("data-decky-group")) &&
+      candidates(active).length > 0) {
+      focusFirst();
+    }
   });
 }
 

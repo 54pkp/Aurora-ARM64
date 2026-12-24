@@ -1,5 +1,5 @@
 import {interfaceLanguage} from "../ui/locale.js";
-import {channel, requireId} from "./bridge.js";
+import {channel, requireId, sameValue} from "./bridge.js";
 import {
   calibrateRefreshRate,
   normalizePanelCalibration,
@@ -22,28 +22,41 @@ const supported = new Map([
   ["system_allow_battery_low_power_downloads", "boolean"],
 ]);
 
-function sameSnapshot(a, b) {
-  if (Object.is(a, b)) return true;
-  if (a == null || b == null || typeof a !== "object" || typeof b !== "object") return false;
-  try {
-    return JSON.stringify(a) === JSON.stringify(b);
-  } catch {
-    return false;
-  }
-}
+const EMPTY_ARRAY = Object.freeze([]);
+const EMPTY_SETTINGS = Object.freeze({});
 
 export function createSettings(bridge, apps) {
   let language, tags, settings, downloads, paused, battery;
   let displayState, panelCalibration, deviceConfig, explicitPanelSupported;
+  let cachedClientSettings = EMPTY_SETTINGS;
+  let cachedDownloadItems = EMPTY_ARRAY;
+  let cachedPanelCapability = null;
+  const settingSetters = new Map();
+  const settingTuples = new Map();
   const settingsEvents = channel(bridge), downloadEvents = channel(bridge), displayStateEvents = channel(bridge);
   const root = globalThis.document?.documentElement;
   const previousLang = root?.lang;
 
   function setLanguage(value) {
     const name = interfaceLanguage(value);
-    language = Object.hasOwn(locales, name) ? name : "english";
+    const next = Object.hasOwn(locales, name) ? name : "english";
+    if (next === language && tags) return false;
+    language = next;
     tags = Object.freeze([locales[language]]);
-    if (root) root.lang = tags[0];
+    if (root && root.lang !== tags[0]) root.lang = tags[0];
+    return true;
+  }
+
+  function setterFor(key, type) {
+    let setter = settingSetters.get(key);
+    if (!setter) {
+      setter = next => {
+        if (typeof next !== type) throw new TypeError("Invalid setting");
+        return bridge.write("set_setting", {key, value: next});
+      };
+      settingSetters.set(key, setter);
+    }
+    return setter;
   }
 
   function GetClientSetting(key) {
@@ -60,11 +73,12 @@ export function createSettings(bridge, apps) {
       bridge.warn("SteamUI unavailable: settingsStore.GetClientSetting");
       return undefined;
     }
-    const setter = next => {
-      if (typeof next !== type) throw new TypeError("Invalid setting");
-      return bridge.write("set_setting", {key, value: next});
-    };
-    return [value, bridge.readOnly ? undefined : setter];
+    const writer = bridge.readOnly ? undefined : setterFor(key, type);
+    const cached = settingTuples.get(key);
+    if (cached && Object.is(cached[0], value) && cached[1] === writer) return cached;
+    const tuple = Object.freeze([value, writer]);
+    settingTuples.set(key, tuple);
+    return tuple;
   }
 
   function SetClientSetting(key, next) {
@@ -74,24 +88,28 @@ export function createSettings(bridge, apps) {
   }
 
   function clientSettingsSnapshot() {
+    if (cachedClientSettings !== null) return cachedClientSettings;
     const out = {};
     if (settings && typeof settings === "object") {
       for (const [key, type] of supported) {
         if (typeof settings[key] === type) out[key] = settings[key];
       }
     }
-    return Object.freeze(out);
+    cachedClientSettings = Object.keys(out).length ? Object.freeze(out) : EMPTY_SETTINGS;
+    return cachedClientSettings;
   }
 
   function panelCapability() {
+    if (cachedPanelCapability !== null) return cachedPanelCapability;
     const effectiveDisplay = typeof explicitPanelSupported === "boolean"
       ? {...(displayState ?? {}), panelCalibrationSupported: explicitPanelSupported}
       : displayState;
-    return resolvePanelCalibrationCapability({
+    cachedPanelCapability = resolvePanelCalibrationCapability({
       deviceConfig,
       panelCalibration,
       displayState: effectiveDisplay,
     });
+    return cachedPanelCapability;
   }
 
   function controller(id, index) {
@@ -136,7 +154,7 @@ export function createSettings(bridge, apps) {
           return downloads && new Map(downloads.map((item, i) => [item.remote_client_id ?? i, item]));
         },
         get m_DownloadItems() {
-          return Array.isArray(downloads) ? Object.freeze([...downloads]) : Object.freeze([]);
+          return cachedDownloadItems;
         },
         get m_bDownloadsPaused() { return Boolean(paused); },
       }),
@@ -151,7 +169,7 @@ export function createSettings(bridge, apps) {
         get currentRefreshRateHz() { return displayState?.nRefreshRateHz; },
         get panelCalibrationSupported() { return panelCapability().panelCalibrationSupported; },
         get panelCalibration() { return panelCalibration ?? displayState?.panelCalibration ?? null; },
-        GetDisplayState: async () => displayState ? Object.freeze({...displayState}) : undefined,
+        GetDisplayState: async () => displayState,
         GetPanelCalibrationCapability: () => panelCapability(),
         CalibrateRefreshRate: (requested, supportedRates, options) =>
           calibrateRefreshRate(requested, supportedRates ?? displayState?.supportedRefreshRates, options),
@@ -159,39 +177,74 @@ export function createSettings(bridge, apps) {
       }),
     },
     update(data) {
-      const previous = language;
-      if ("language" in data || !language) setLanguage(data.language);
-      if ("batteryState" in data) battery = data.batteryState;
-      const settingsChanged = "settings" in data && !sameSnapshot(settings, data.settings);
-      if (settingsChanged) settings = data.settings;
-      const queueChanged = "downloads" in data && !sameSnapshot(downloads, data.downloads);
+      const langChanged = ("language" in data || !language) ? setLanguage(data.language) : false;
+      const batteryChanged = "batteryState" in data && !sameValue(battery, data.batteryState);
+      if (batteryChanged) battery = data.batteryState;
+      const settingsChanged = "settings" in data && !sameValue(settings, data.settings);
+      if (settingsChanged) {
+        settings = data.settings;
+        cachedClientSettings = null;
+        settingTuples.clear();
+      }
+      const nextDownloads = "downloads" in data
+        ? (Array.isArray(data.downloads) ? data.downloads : undefined)
+        : downloads;
+      const queueChanged = "downloads" in data && !sameValue(downloads, nextDownloads);
       const pauseChanged = "downloadsPaused" in data && paused !== data.downloadsPaused;
-      if (queueChanged) downloads = Array.isArray(data.downloads) ? data.downloads : undefined;
+      if (queueChanged) {
+        downloads = nextDownloads;
+        cachedDownloadItems = Array.isArray(downloads) ? Object.freeze([...downloads]) : EMPTY_ARRAY;
+      }
       if (pauseChanged) paused = data.downloadsPaused;
+      let displayChanged = false;
       if ("displayState" in data) {
         const nextDisplay = sanitizeDisplayState(data.displayState);
-        if (!sameSnapshot(displayState, nextDisplay)) {
+        if (!sameValue(displayState, nextDisplay)) {
           displayState = nextDisplay;
+          displayChanged = true;
+          cachedPanelCapability = null;
           if (displayState) displayStateEvents.emit(displayState);
         }
       }
+      let calChanged = false;
       if ("panelCalibration" in data) {
-        panelCalibration = data.panelCalibration != null
+        const nextCal = data.panelCalibration != null
           ? normalizePanelCalibration(data.panelCalibration)
           : undefined;
+        if (!sameValue(panelCalibration, nextCal)) {
+          panelCalibration = nextCal;
+          calChanged = true;
+          cachedPanelCapability = null;
+        }
       }
+      let devChanged = false;
       if ("deviceConfig" in data) {
-        deviceConfig = data.deviceConfig != null && typeof data.deviceConfig === "object"
+        const nextDev = data.deviceConfig != null && typeof data.deviceConfig === "object"
           ? data.deviceConfig
           : undefined;
+        if (!sameValue(deviceConfig, nextDev)) {
+          deviceConfig = nextDev;
+          devChanged = true;
+          cachedPanelCapability = null;
+        }
       }
+      let capFlagChanged = false;
       if ("panelCalibrationSupported" in data) {
-        explicitPanelSupported = typeof data.panelCalibrationSupported === "boolean"
+        const nextFlag = typeof data.panelCalibrationSupported === "boolean"
           ? data.panelCalibrationSupported
           : undefined;
+        if (explicitPanelSupported !== nextFlag) {
+          explicitPanelSupported = nextFlag;
+          capFlagChanged = true;
+          cachedPanelCapability = null;
+        }
       }
-      if (settingsChanged || previous !== language) settingsEvents.emit();
+      if (settingsChanged || langChanged) settingsEvents.emit();
       if ((queueChanged || pauseChanged) && downloads) downloadEvents.emit(paused, downloads);
+      return Boolean(
+        langChanged || batteryChanged || settingsChanged || queueChanged || pauseChanged
+        || displayChanged || calChanged || devChanged || capFlagChanged,
+      );
     },
     reset() {
       settingsEvents.clear();
@@ -199,6 +252,10 @@ export function createSettings(bridge, apps) {
       displayStateEvents.clear();
       settings = downloads = paused = battery = undefined;
       displayState = panelCalibration = deviceConfig = explicitPanelSupported = undefined;
+      cachedClientSettings = EMPTY_SETTINGS;
+      cachedDownloadItems = EMPTY_ARRAY;
+      cachedPanelCapability = null;
+      settingTuples.clear();
     },
     dispose() {
       this.reset();

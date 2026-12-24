@@ -1,5 +1,5 @@
 import {
-  appId, requireId, channel, string,
+  appId, requireId, channel, string, sameValue,
   shortcutName, shortcutPath, shortcutExe, shortcutIcon, shortcutArgs,
 } from "./bridge.js";
 
@@ -104,7 +104,8 @@ export function createApps(bridge, emuShortcuts) {
   const library = new Map(), rows = new Map(), listeners = new Map(), loading = new Map();
   const gameActionStart = channel(bridge), gameActionEnd = channel(bridge);
   const summaries = new WeakMap(), fieldEpochs = new Map();
-  let game, allApps, appMap, loaded = false;
+  let game, allApps, appMap, publicApps, loaded = false;
+  let lastAppsSnapshot, rowsModifiedSinceApps = false;
   let beforeGame, activeSource, displayRevision = 0, reload;
   function summary(row) {
     if (!row) return undefined;
@@ -141,7 +142,7 @@ export function createApps(bridge, emuShortcuts) {
     const group = listeners.get(id);
     if (!group) return;
     const next = details(rows.get(id));
-    if (JSON.stringify(details(previous)) !== JSON.stringify(next)) group.emit(next);
+    if (!sameValue(details(previous), next)) group.emit(next);
   }
 
   function refresh(value) {
@@ -152,6 +153,7 @@ export function createApps(bridge, emuShortcuts) {
         if (loading.get(appid) !== task) return;
         const previous = rows.get(appid);
         rows.set(appid, {...previous, ...row, appid});
+        rowsModifiedSinceApps = true;
         publish(appid, previous);
         return details(rows.get(appid));
       });
@@ -235,8 +237,15 @@ export function createApps(bridge, emuShortcuts) {
       return next;
     }
     const old = rows.get(appid);
-    if (old) rows.set(appid, replace(old));
-    if (library.has(appid)) library.set(appid, replace(library.get(appid)));
+    if (old) {
+      rows.set(appid, replace(old));
+      rowsModifiedSinceApps = true;
+    }
+    if (library.has(appid)) {
+      library.set(appid, replace(library.get(appid)));
+      allApps = appMap = publicApps = undefined;
+      rowsModifiedSinceApps = true;
+    }
     if (appId(activeSource?.appid) === appid) {
       activeSource = replace(activeSource);
       beforeGame = replace(beforeGame);
@@ -420,29 +429,46 @@ export function createApps(bridge, emuShortcuts) {
     }),
     GetGlobalCompatTools: () => tools({}),
     all: getAllApps,
-    publicForCollections: () => Object.freeze([...library.values()].filter(row => !restricted(row)
+    publicForCollections: () => publicApps ??= Object.freeze([...library.values()].filter(row => !restricted(row)
       && typeof row.display_name === "string" && row.display_name.trim()).map(summary)),
     has: id => library.has(id),
     get loaded() { return loaded; },
     running: () => game && appStore.GetAppOverviewByAppID(game.appid),
     update(data) {
-      if (!("apps" in data || "game" in data)) return;
+      const hasApps = "apps" in data;
+      const hasGame = "game" in data;
+      if (!hasApps && !hasGame) return false;
+      const nextGame = hasGame ? (appId(data.game?.appid) ? data.game : undefined) : game;
+      const gameChanged = hasGame && !sameValue(game, nextGame);
+      if (!hasApps) {
+        if (!gameChanged) return false;
+      } else {
+        const nextLoaded = Array.isArray(data.apps);
+        const sameApps = nextLoaded === loaded
+          && !rowsModifiedSinceApps
+          && !(game && activeSource && !hasGame)
+          && sameValue(lastAppsSnapshot, data.apps);
+        if (sameApps && !gameChanged) return false;
+      }
       displayRevision++;
       fieldEpochs.clear();
       reload = undefined;
       const old = new Map([...listeners.keys()].map(id => [id, rows.get(id)]));
       const previous = appId(game?.appid);
       const ended = !restricted(game) && !restricted(library.get(previous)) ? previous : 0;
-      if ("game" in data) game = appId(data.game?.appid) ? data.game : undefined;
+      if (hasGame) game = nextGame;
       const current = appId(game?.appid);
-      if ("apps" in data) {
+      if (hasApps) {
         loaded = Array.isArray(data.apps);
+        lastAppsSnapshot = loaded ? data.apps : undefined;
+        rowsModifiedSinceApps = false;
         allApps = undefined;
         appMap = undefined;
+        publicApps = undefined;
         loading.clear();
         library.clear();
         rows.clear();
-        for (const item of Array.isArray(data.apps) ? data.apps : []) {
+        for (const item of loaded ? data.apps : []) {
           const id = appId(item?.appid);
           if (id) {
             library.set(id, item);
@@ -460,10 +486,10 @@ export function createApps(bridge, emuShortcuts) {
       }
       // Once a catalog has superseded the running projection, never revive
       // a removed entry from the obsolete game object.
-      const superseded = current && !("game" in data) && !activeSource;
+      const superseded = current && !hasGame && !activeSource;
       activeSource = beforeGame = undefined;
       if (superseded && !rows.has(current)) game = undefined;
-      if (current && game && ("game" in data || !rows.has(current))) {
+      if (current && game && (hasGame || !rows.has(current))) {
         // A game-only transition must not erase details fetched for other
         // library rows. Conversely a library refresh supersedes old game data.
         beforeGame = rows.get(current);
@@ -472,7 +498,7 @@ export function createApps(bridge, emuShortcuts) {
         if ("launch_options" in game || "compat_tool" in game) loading.delete(current);
       }
       for (const [id, previousRow] of old) publish(id, previousRow);
-      if ("game" in data) {
+      if (hasGame) {
         const started = !restricted(game) && !restricted(library.get(current)) ? appId(game?.appid) : 0;
         // Only a real running-game projection supplies a lifecycle edge.
         // Refocusing a shelf, reloading shortcuts or repeating a snapshot does not.
@@ -482,6 +508,7 @@ export function createApps(bridge, emuShortcuts) {
           if (started && bridge.live && revision === displayRevision) gameActionStart.emit(started);
         }
       }
+      return true;
     },
     reset() {
       if (typeof emuShortcuts?.dispose === "function") emuShortcuts.dispose();
@@ -497,6 +524,9 @@ export function createApps(bridge, emuShortcuts) {
       game = activeSource = beforeGame = reload = undefined;
       allApps = undefined;
       appMap = undefined;
+      publicApps = undefined;
+      lastAppsSnapshot = undefined;
+      rowsModifiedSinceApps = false;
       loaded = false;
     },
   };

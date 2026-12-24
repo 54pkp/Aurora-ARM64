@@ -47,6 +47,8 @@ function useFocusRecovery(props, disabled, tabIndex) {
 
 function Pad({element: Tag, base, props, children}) {
   const node = React.useRef(null);
+  const propsRef = React.useRef(props);
+  propsRef.current = props;
   const [focused, setFocused] = React.useState(false);
   const button = Tag === "button";
   const disabled = !!props.disabled || props["aria-disabled"] === true ||
@@ -62,18 +64,19 @@ function Pad({element: Tag, base, props, children}) {
     BFocusWithin: () => focusWithin(node.current),
     get Element() { return node.current; },
   }), []);
-  function gained(event) {
+  const gained = React.useCallback(event => {
     if (event.target === node.current) setFocused(true);
-    if (!node.current?.contains(event.relatedTarget)) props.onGamepadFocus?.(event);
-    props.fnScrollIntoViewHandler?.({Element: event.target});
-  }
-  function lost(event) {
+    if (!node.current?.contains(event.relatedTarget)) propsRef.current.onGamepadFocus?.(event);
+    propsRef.current.fnScrollIntoViewHandler?.({Element: event.target});
+  }, []);
+  const lost = React.useCallback(event => {
     if (event.target === node.current) setFocused(false);
-    if (!node.current?.contains(event.relatedTarget)) props.onGamepadBlur?.(event);
-  }
+    if (!node.current?.contains(event.relatedTarget)) propsRef.current.onGamepadBlur?.(event);
+  }, []);
   React.useLayoutEffect(() => {
     const target = node.current;
-    const listener = event => handlePad(props, event);
+    if (!target) return;
+    const listener = event => handlePad(propsRef.current, event);
     target.addEventListener(padEvent, listener);
     target.addEventListener("aurora-focus", gained);
     target.addEventListener("aurora-blur", lost);
@@ -82,7 +85,19 @@ function Pad({element: Tag, base, props, children}) {
       target.removeEventListener("aurora-focus", gained);
       target.removeEventListener("aurora-blur", lost);
     };
-  });
+  }, [Tag, gained, lost]);
+  const handleFocus = React.useCallback(event => {
+    propsRef.current.onFocus?.(event);
+    gained(event);
+  }, [gained]);
+  const handleBlur = React.useCallback(event => {
+    propsRef.current.onBlur?.(event);
+    lost(event);
+  }, [lost]);
+  const handleClick = React.useCallback(event => {
+    const fn = propsRef.current.onClick ?? propsRef.current.onActivate;
+    if (fn && !childAction(event)) fn(event);
+  }, []);
   const flow = props["flow-children"] ?? props.flowChildren;
   const grid = flow === "grid" || props.role === "grid" || ["grid", "inline-grid"].includes(props.style?.display);
   return <Tag {...domProps(props)} ref={node} tabIndex={tabIndex}
@@ -96,11 +111,9 @@ function Pad({element: Tag, base, props, children}) {
     data-decky-flow={grid ? "grid" : flow} data-decky-preferred={props.preferredFocus || undefined}
     data-decky-no-ring={props.noFocusRing || undefined}
     className={classes(base, props.className, focused && "gpfocus", focused && props.focusClassName)}
-    onFocus={event => { props.onFocus?.(event); gained(event); }}
-    onBlur={event => { props.onBlur?.(event); lost(event); }}
-    onClick={!disabled && !readOnly && click ? event => {
-      if (!childAction(event)) click(event);
-    } : undefined}>
+    onFocus={handleFocus}
+    onBlur={handleBlur}
+    onClick={!disabled && !readOnly && click ? handleClick : undefined}>
     {children}
   </Tag>;
 }
@@ -171,9 +184,12 @@ export function ScrollPanel({children, className, ...props}) {
 }
 export function ControlsList({children, alignItems, spacing, className, style, ...props}) {
   const gap = spacing === "extra" ? 16 : spacing === "standard" ? 8 : spacing;
-  const mergedStyle = (alignItems || gap != null || style)
-    ? {...(alignItems ? {alignItems} : null), ...(gap != null ? {gap} : null), ...style}
-    : undefined;
+  const mergedStyle = React.useMemo(
+    () => ((alignItems || gap != null || style)
+      ? {...(alignItems ? {alignItems} : null), ...(gap != null ? {gap} : null), ...style}
+      : undefined),
+    [alignItems, gap, style],
+  );
   return <Focusable {...props} className={classes("dfl-controls", className)} style={mergedStyle}>
     {children}
   </Focusable>;
@@ -244,9 +260,11 @@ export function Toggle({checked, value, onChange, onClick, onActivate, onOKButto
 export function ToggleField({checked, value, onChange, disabled, label, description,
   onClick, onActivate, onOKButton, focusable, ...props}) {
   const control = React.useRef(null);
+  const clickControl = React.useCallback(() => control.current?.click(), []);
+  const okControl = React.useCallback(() => { if (!readOnly && !disabled) control.current?.click(); }, [disabled]);
   return <Field {...props} {...{label, description, disabled}} focusable={false}
-    onClick={() => control.current?.click()}
-    onOKButton={() => { if (!readOnly && !disabled) control.current?.click(); }}>
+    onClick={clickControl}
+    onOKButton={okControl}>
     <Toggle ref={control} checked={!!(checked ?? value)}
       {...{onChange, onClick, onActivate, onOKButton, focusable, disabled}}
       aria-label={typeof label === "string" ? label : props["aria-label"]}/>
@@ -315,9 +333,13 @@ export function SliderField({value, min = 0, max = 100, step = 1, disabled, onCh
 
 export function ProgressBar({nProgress, indeterminate, className, ...props}) {
   const value = Math.min(100, Math.max(0, Number(nProgress) || 0));
+  const fillStyle = React.useMemo(
+    () => ({width: indeterminate ? "100%" : value + "%"}),
+    [indeterminate, value],
+  );
   return <div {...domProps(props)} className={classes("dfl-progress", className)} role="progressbar"
     aria-valuenow={indeterminate ? undefined : value}>
-    <div style={{width: indeterminate ? "100%" : value + "%"}} data-indeterminate={indeterminate}/>
+    <div style={fillStyle} data-indeterminate={indeterminate}/>
   </div>;
 }
 export function ProgressBarWithInfo({sOperationText, nProgress, indeterminate, ...props}) {

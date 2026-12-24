@@ -110,7 +110,7 @@ export function ModalRoot({children, className, modalClassName, onCancel, bCance
     if (!dialog) return;
     dialog.options.current = {onCancel, bCancelDisabled, bDisableBackgroundDismiss};
     return () => { dialog.options.current = {}; };
-  });
+  }, [dialog, onCancel, bCancelDisabled, bDisableBackgroundDismiss]);
   return <div className={classes("Panel", modalClassName)}>
     <Focusable {...domProps(props)} className={classes("dfl-modal", className)} focusableIfEmpty={!!onOK}
       onOKButton={event => {

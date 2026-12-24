@@ -1469,3 +1469,168 @@ test("P02b.05 SystemDisplayManagerStore reports real Odin 3 panelCalibrationSupp
   assert.equal(SystemDisplayManagerStore.displayState, undefined);
   assert.equal(SystemDisplayManagerStore.panelCalibration, null);
 });
+
+// W95-A6: Static idle telemetry snapshots must cause 0 redundant DOM lang writes,
+// 0 subscriber emissions, 0 store reference churn, and 0 in-flight readback
+// expirations while keeping immediate delivery when real state changes.
+test("W95-A6 static idle telemetry emits zero redundant events, zero DOM lang writes, and stable store references", async t => {
+  let resolveRes;
+  const {
+    services, SteamClient, settingsStore, downloadsStore, SystemPowerStore,
+    SystemDisplayManagerStore, LocalizationManager, appStore, collectionStore, calls,
+  } = setup(t, {
+    accountScope: scope,
+    strictConsent: false,
+    language: "schinese",
+    apps: [game, shortcut],
+    collections: [group],
+    game: null,
+  }, method => {
+    if (method === "get_resolution") return new Promise(resolve => { resolveRes = resolve; });
+    return true;
+  });
+
+  // Track every write to document.documentElement.lang.
+  let currentLang = globalThis.document.documentElement.lang;
+  let langWrites = 0;
+  Object.defineProperty(globalThis.document.documentElement, "lang", {
+    configurable: true,
+    get() { return currentLang; },
+    set(value) { langWrites++; currentLang = value; },
+  });
+
+  const odinCalibration = {
+    supported: true,
+    saved: {frame_len_120: null, frame_len_60: null},
+    live: {frame_len_120: 56, frame_len_60: 2006},
+    defaults: {frame_len_120: 56, frame_len_60: 2006},
+  };
+  const baseTelemetry = {
+    language: "schinese",
+    game: null,
+    apps: [game, shortcut],
+    settings: {
+      gamescope_game_resolution_global: "Default",
+      system_enable_low_power_downloads: false,
+      system_allow_battery_low_power_downloads: false,
+    },
+    downloads: [{remote_client_id: 11, item_data: [{appid: 11}]}],
+    downloadsPaused: false,
+    batteryState: {bHasBattery: true, eACState: 2, flLevel: 0.85},
+    displayState: {
+      width: 1080,
+      height: 1920,
+      supportedRefreshRates: [60, 120],
+      nRefreshRateHz: 120,
+      panelCalibration: odinCalibration,
+    },
+    deviceConfig: {panelCalibrationSupported: true, chargingFanSupported: true, chargingFanPwm: 128},
+  };
+
+  services.update(baseTelemetry);
+  await flush();
+  assert.equal(langWrites, 0);
+
+  let settingsHits = 0, downloadHits = 0, displayHits = 0;
+  const subSettings = SteamClient.Settings.RegisterForSettingsArrayChanges(() => settingsHits++);
+  const subDownloads = SteamClient.Downloads.RegisterForDownloadItems(() => downloadHits++);
+  const subDisplay = SystemDisplayManagerStore.RegisterForStateChanges(() => displayHits++);
+  await flush();
+  // Drain initial subscription deliveries.
+  const baseDownloadHits = downloadHits;
+  const baseDisplayHits = displayHits;
+  assert.equal(settingsHits, 0);
+
+  // Capture store object references before idle telemetry bursts.
+  const refLocales = LocalizationManager.m_rgLocalesToUse;
+  const refClientSettings = settingsStore.m_ClientSettings;
+  const refSettingTuple = settingsStore.GetClientSetting("system_enable_low_power_downloads");
+  const refDownloadItems = downloadsStore.m_DownloadItems;
+  const refBattery = SystemPowerStore.batteryState;
+  const refDisplay = SystemDisplayManagerStore.displayState;
+  const refDisplayAsync = await SystemDisplayManagerStore.GetDisplayState();
+  const refRates = SystemDisplayManagerStore.supportedRefreshRates;
+  const refCap = SystemDisplayManagerStore.GetPanelCalibrationCapability();
+  const refAllApps = appStore.allApps;
+  const refOverview = appStore.GetAppOverviewByAppID(11);
+  const refAllGames = collectionStore.allGamesCollection;
+
+  // Start an in-flight readback to verify repeated {game: null} idle updates do not expire it.
+  const inflightResolution = SteamClient.Apps.GetResolutionOverrideForApp(11);
+
+  // Deliver 10 static idle telemetry snapshots with fresh object clones, reordered keys,
+  // and sub-Hz jitter that calibrates to the identical 120 Hz discrete mode.
+  for (let i = 0; i < 10; i++) {
+    services.update({
+      language: "zh_CN",
+      game: null,
+      apps: [{...game}, {...shortcut}],
+      settings: {
+        system_allow_battery_low_power_downloads: false,
+        gamescope_game_resolution_global: "Default",
+        system_enable_low_power_downloads: false,
+      },
+      downloads: [{item_data: [{appid: 11}], remote_client_id: 11}],
+      downloadsPaused: false,
+      batteryState: {flLevel: 0.85, eACState: 2, bHasBattery: true},
+      displayState: {
+        panelCalibration: {
+          defaults: {frame_len_60: 2006, frame_len_120: 56},
+          live: {frame_len_60: 2006, frame_len_120: 56},
+          saved: {frame_len_60: null, frame_len_120: null},
+          supported: true,
+        },
+        nRefreshRateHz: i % 2 === 0 ? 119.98 : 120.02,
+        supportedRefreshRates: [120, 60],
+        height: 1920,
+        width: 1080,
+      },
+      deviceConfig: {chargingFanPwm: 128, chargingFanSupported: true, panelCalibrationSupported: true},
+    });
+  }
+  await flush();
+
+  // Zero redundant writes, zero redundant subscriber events, identical references.
+  assert.equal(langWrites, 0);
+  assert.equal(settingsHits, 0);
+  assert.equal(downloadHits, baseDownloadHits);
+  assert.equal(displayHits, baseDisplayHits);
+  assert.strictEqual(LocalizationManager.m_rgLocalesToUse, refLocales);
+  assert.strictEqual(settingsStore.m_ClientSettings, refClientSettings);
+  assert.strictEqual(settingsStore.GetClientSetting("system_enable_low_power_downloads"), refSettingTuple);
+  assert.strictEqual(downloadsStore.m_DownloadItems, refDownloadItems);
+  assert.strictEqual(SystemPowerStore.batteryState, refBattery);
+  assert.strictEqual(SystemDisplayManagerStore.displayState, refDisplay);
+  assert.strictEqual(await SystemDisplayManagerStore.GetDisplayState(), refDisplayAsync);
+  assert.strictEqual(SystemDisplayManagerStore.supportedRefreshRates, refRates);
+  assert.strictEqual(SystemDisplayManagerStore.GetPanelCalibrationCapability(), refCap);
+  assert.strictEqual(appStore.allApps, refAllApps);
+  assert.strictEqual(appStore.GetAppOverviewByAppID(11), refOverview);
+  assert.strictEqual(collectionStore.allGamesCollection, refAllGames);
+
+  // In-flight readback survived idle telemetry intact.
+  resolveRes("1920x1080");
+  assert.equal(await inflightResolution, "1920x1080");
+  assert.equal(calls.filter(([m]) => m === "get_resolution").length, 1);
+
+  // Real changes still propagate immediately on the same turn.
+  services.update({
+    language: "english",
+    settings: {...baseTelemetry.settings, system_enable_low_power_downloads: true},
+    displayState: {...baseTelemetry.displayState, nRefreshRateHz: 60},
+    batteryState: {bHasBattery: true, eACState: 1, flLevel: 0.72},
+  });
+  await flush();
+  assert.equal(langWrites, 1);
+  assert.equal(currentLang, "en");
+  assert.equal(settingsHits, 1);
+  assert.equal(displayHits, baseDisplayHits + 1);
+  assert.equal(SystemDisplayManagerStore.currentRefreshRateHz, 60);
+  assert.equal(SystemPowerStore.batteryState.flLevel, 0.72);
+  assert.notStrictEqual(settingsStore.m_ClientSettings, refClientSettings);
+  assert.notStrictEqual(SystemDisplayManagerStore.GetPanelCalibrationCapability(), refCap);
+
+  subSettings.unregister();
+  subDownloads.unregister();
+  subDisplay.unregister();
+});
