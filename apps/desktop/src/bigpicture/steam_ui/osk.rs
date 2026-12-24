@@ -17,10 +17,6 @@ pub(crate) mod wash;
 mod extra_paint;
 pub(crate) use extra_paint::{STEAM_EMOJI_KEYS, STEAM_SYMBOL_KEYS};
 
-#[path = "osk_extra_paint.rs"]
-mod extra_paint;
-pub(crate) use extra_paint::{STEAM_EMOJI_KEYS, STEAM_SYMBOL_KEYS};
-
 #[derive(Clone, Copy)]
 pub(crate) enum SteamOskKeyKind {
     Character,
