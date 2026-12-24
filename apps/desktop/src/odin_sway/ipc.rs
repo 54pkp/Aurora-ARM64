@@ -883,8 +883,7 @@ impl<S: CommandSocket> Events<S> {
                 });
                 if home || game { watchdog.record_present(PresentOutcome::OkForeground, started.elapsed().as_millis() as u64); }
             }
-            if let Some(lease) = parked.as_ref() {
-                let pair = lease.pair.clone();
+            if let Some(pair) = parked.as_ref().map(|l| l.pair.clone()) {
                 let reason = watch.event(&event, now);
                 let change = event["change"].as_str();
                 let from_home = if change == Some("focus") {
@@ -904,10 +903,20 @@ impl<S: CommandSocket> Events<S> {
                     restore_wait_retries = 0;
                     pending = None;
                 } else if restore.is_some() {
-                    // The user may have returned to the launcher's workspace,
-                    // or another window may have appeared or closed. Re-read
-                    // the tree instead of interpreting each event.
-                    if (matches!(
+                    // A new real child window mapped in the same verified scope
+                    // before Aurora Home finished restoring: cancel Home restore,
+                    // rebind the lease to the child, and promote it cleanly.
+                    if let Some(why @ (Reason::PromoteGameFullscreen { game } | Reason::RevealGameWindow { game })) = reason
+                        && watch.view_in_scope(game, pair.scope())
+                        && let Some((next, started, xwayland)) = watch.real_window_info(game)
+                    {
+                        if let Some(lease) = parked.as_mut() {
+                            lease.pair.rebind_game(next, started, xwayland);
+                        }
+                        restore = None;
+                        restore_wait_retries = 0;
+                        pending = Some((tokio::time::Instant::now() + DEBOUNCE, Action::Focus(why)));
+                    } else if (matches!(
                         event["change"].as_str(),
                         Some("close" | "new" | "focus" | "fullscreen_mode" | "floating" | "move")
                     ) || (view == Some(pair.launcher()) && urgent_native_home(&event, pid, watch.launcher_app_id())))
@@ -917,22 +926,49 @@ impl<S: CommandSocket> Events<S> {
                         pending = Some((tokio::time::Instant::now(), Action::Restore));
                     }
                 } else if close && view == Some(pair.game()) {
-                    // Window destruction can precede the last process in the
-                    // launch scope. If the scope has already exited cleanly,
-                    // restore Aurora Home immediately (`Duration::ZERO`);
-                    // otherwise wait briefly, then watch the scope retire.
-                    let delay = super::restore_delay_for_scope(
-                        lease.populated(),
-                        watch.scope_open(pair.scope()),
-                    );
-                    #[cfg(test)]
-                    let delay = delay.min(RESTORE_DELAY);
-                    restore = Some(Restore { since: Instant::now() });
-                    restore_wait_retries = 0;
-                    watchdog.begin_game_exit(started.elapsed().as_millis() as u64);
-                    parked_home_focused = false;
-                    pending = Some((tokio::time::Instant::now() + delay, Action::Restore));
+                    if let Some((next_role, next_view, next_started, next_xwayland)) =
+                        watch.next_real_window_in_scope(pair.scope())
+                    {
+                        // Another real owned window remains in this launch scope:
+                        // rebind the lease and promote it instead of restoring Home.
+                        if let Some(lease) = parked.as_mut() {
+                            lease.pair.rebind_game(next_view, next_started, next_xwayland);
+                        }
+                        parked_home_focused = false;
+                        let next_reason = match reason {
+                            Some(why @ (Reason::PromoteGameFullscreen { .. } | Reason::RevealGameWindow { .. })) => why,
+                            _ => next_role.reason(next_view),
+                        };
+                        pending = Some((tokio::time::Instant::now() + DEBOUNCE, Action::Focus(next_reason)));
+                    } else {
+                        // Window destruction can precede the last process in the
+                        // launch scope. If the scope has already exited cleanly,
+                        // restore Aurora Home immediately (`Duration::ZERO`);
+                        // otherwise wait briefly, then watch the scope retire.
+                        let populated = parked.as_ref().and_then(Lease::populated);
+                        let delay = super::restore_delay_for_scope(
+                            populated,
+                            watch.scope_open(pair.scope()),
+                        );
+                        #[cfg(test)]
+                        let delay = delay.min(RESTORE_DELAY);
+                        restore = Some(Restore { since: Instant::now() });
+                        restore_wait_retries = 0;
+                        watchdog.begin_game_exit(started.elapsed().as_millis() as u64);
+                        parked_home_focused = false;
+                        pending = Some((tokio::time::Instant::now() + delay, Action::Restore));
+                    }
                 } else {
+                    if (close || change == Some("new"))
+                        && matches!(pending, Some((_, Action::Focus(_))))
+                        && should_cancel_pending_on_new_or_close(
+                            pending.as_ref().map(|(_, action)| action),
+                            close,
+                            view,
+                        )
+                    {
+                        pending = None;
+                    }
                     if matches!(pending, Some((_, Action::RefocusParked(_))))
                         && ((change == Some("focus") && view != Some(pair.game()))
                             || view.is_some_and(|v| (v.id == pair.game().id || v.id == pair.launcher().id)
@@ -942,14 +978,43 @@ impl<S: CommandSocket> Events<S> {
                     {
                         pending = None;
                     }
-                    if from_home && reason == Some(Reason::RefocusGame { game: pair.game() })
+                    let same_scope_present = match reason {
+                        Some(why @ (Reason::PromoteGameFullscreen { game } | Reason::RevealGameWindow { game }))
+                            if watch.view_in_scope(game, pair.scope()) =>
+                        {
+                            Some(why)
+                        }
+                        _ => None,
+                    };
+                    if let Some(why) = same_scope_present {
+                        let preserve = match pending {
+                            Some((_, Action::Focus(a))) if a == why => true,
+                            Some((_, Action::Focus(Reason::PromoteGameFullscreen { .. })))
+                                if matches!(why, Reason::RevealGameWindow { .. }) => true,
+                            _ => false,
+                        };
+                        if !preserve {
+                            pending = Some((tokio::time::Instant::now() + DEBOUNCE, Action::Focus(why)));
+                        }
+                    } else if from_home && reason == Some(Reason::RefocusGame { game: pair.game() })
                         && matches!(event["container"]["shell"].as_str(), Some("xdg_shell" | "xwayland"))
-                        && watch.parked_game_is_live(lease)
+                        && parked.as_ref().is_some_and(|lease| watch.parked_game_is_live(lease))
                     {
                         // A rejection/timeout is not a successful correction.
                         // Never auto-retry; a new Home -> game visit must
                         // produce its own transition and pass fresh checks.
                         pending = Some((tokio::time::Instant::now() + DEBOUNCE, Action::RefocusParked(pair.game())));
+                    } else if from_home
+                        && let Some(Reason::RefocusGame { game }) = reason
+                        && game != pair.game()
+                        && watch.view_in_scope(game, pair.scope())
+                        && matches!(event["container"]["shell"].as_str(), Some("xdg_shell" | "xwayland"))
+                    {
+                        watch.clear_applied(game);
+                        pending = Some((
+                            tokio::time::Instant::now() + DEBOUNCE,
+                            Action::Focus(Reason::PromoteGameFullscreen { game }),
+                        ));
                     }
                 }
                 continue;
@@ -1313,13 +1378,29 @@ async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpi
     let tree = window_tree(commands).await?;
     if matches!(reason, Reason::RevealGameWindow { .. } | Reason::PromoteGameFullscreen { .. }) {
         let Some(plan) = watch.presentation(&tree, reason) else { return Ok(()) };
-        if watch.presentation(&window_tree(commands).await?, reason) != Some(plan) { return Ok(()); }
-        if plan.lower_home {
-            if !lower_fullscreen(commands, plan.home).await? { return Ok(()); }
-            // Home may have been lowered while the target closed, switched
-            // sessions or changed size. Never apply a stale presentation.
+        if watch.presentation(&window_tree(commands).await?, reason).as_ref() != Some(&plan) { return Ok(()); }
+        let mut lowered_any = false;
+        if plan.lower_home
+            && let Some(home) = plan.home
+        {
+            if !lower_fullscreen(commands, home).await? { return Ok(()); }
+            lowered_any = true;
+        }
+        for &sibling in &plan.lower_siblings {
+            if !lower_fullscreen(commands, sibling).await? { return Ok(()); }
+            watch.note_sibling_lowered(sibling);
+            lowered_any = true;
+        }
+        if lowered_any {
+            // Home or a fullscreen sibling may have been lowered while the target
+            // closed, switched sessions or changed size. Never apply a stale presentation.
             if !watch.presentation(&window_tree(commands).await?, reason)
-                .is_some_and(|p| p.target == plan.target && p.home == plan.home && !p.lower_home)
+                .is_some_and(|p| {
+                    p.target == plan.target
+                        && p.home == plan.home
+                        && !p.lower_home
+                        && p.lower_siblings.is_empty()
+                })
             {
                 return Ok(());
             }

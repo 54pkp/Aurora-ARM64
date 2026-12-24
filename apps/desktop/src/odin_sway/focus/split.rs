@@ -11,11 +11,14 @@ use super::{STARTUP, View, Watch, eligible, eligible_known_launcher};
 use serde_json::Value;
 use std::time::Instant;
 
-/// Only the exact Home discovered alongside this owned target can be lowered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Only the exact Home discovered alongside this owned target can be lowered,
+/// plus any same-scope fullscreen sibling views that must yield fullscreen
+/// before promoting a newly mapped or focused owned child window.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in super::super) struct Presentation {
-    pub(in super::super) home: View,
+    pub(in super::super) home: Option<View>,
     pub(in super::super) lower_home: bool,
+    pub(in super::super) lower_siblings: Vec<View>,
     pub(in super::super) target: View,
 }
 
@@ -30,9 +33,13 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
         let mut duplicate = false;
         let mut focused = None;
         super::visit_scene(root, None, &mut |ws, node| {
-            if super::View::from(node) == Some(game) {
+            if node["id"].as_u64() == Some(game.id) {
                 duplicate |= target_ws.is_some();
-                target_ws = ws;
+                if super::View::from(node) == Some(game) {
+                    target_ws = ws;
+                } else {
+                    duplicate = true;
+                }
             }
             if node["focused"] == true {
                 duplicate |= focused.is_some();
@@ -44,6 +51,7 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
             return None;
         }
         let mut home = None;
+        let mut lower_siblings = Vec::new();
         let mut target = false;
         let mut valid = true;
         super::visit_scene(ws, None, &mut |_, node| {
@@ -53,7 +61,8 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
                     && node["fullscreen_mode"] == 0
                     // Revalidate focus and tiling after debounce, not only in the event.
                     // Initial promotion and the small floating launcher retain their own policy.
-                    && (!own.self_unset_pending || (!self.launcher_focused && super::focused_tile(node)));
+                    && (!own.self_unset_pending || (!self.launcher_focused && super::focused_tile(node)))
+                    && (!own.focus_promote_pending || (!self.launcher_focused && node["focused"] == true));
             } else if v.pid == self.launcher {
                 valid &= eligible_known_launcher(node) && node["shell"] == "xdg_shell"
                     && node["app_id"] == self.launcher_app_id();
@@ -69,21 +78,45 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
                 } else {
                     (self.identify)(v.pid)
                 };
-                valid &= other.is_some_and(|p| p.scope == own.process.scope && (
-                    p.console || super::is_placeholder_surface(node) ||
-                    super::owned_role(node, &p, self.launcher).is_some_and(|r| {
-                        role != super::SurfaceRole::Launcher || r != super::SurfaceRole::Main
-                    })
-                ));
+                // Any verified same-scope co-resident (dialog, splash, helper,
+                // launcher, console, or fullscreen parent/sibling) is allowed;
+                // foreign scopes or unidentified/global-fullscreen containers still veto.
+                let same_scope = other.is_some_and(|p| p.scope == own.process.scope);
+                let known_shell = matches!(node["shell"].as_str(), Some("xdg_shell" | "xwayland"));
+                if same_scope
+                    && (known_shell || super::is_placeholder_surface(node))
+                    && node["fullscreen_mode"] != 2
+                {
+                    if node["fullscreen_mode"] == 1 {
+                        lower_siblings.push(v);
+                    }
+                } else {
+                    valid = false;
+                }
             }
         });
-        let (home, lower_home) = home?;
+        let (home, lower_home) = match home {
+            Some((v, lower)) => (Some(v), lower),
+            None => (None, false),
+        };
+        let same_scope_view = |v: View| -> bool {
+            if self.mapped.contains_key(&v.id) {
+                self.still_owned(v).is_some_and(|w| w.process.scope == own.process.scope)
+            } else {
+                (self.identify)(v.pid).is_some_and(|p| p.scope == own.process.scope)
+            }
+        };
         let foreground = focused.map_or(ws["focused"] == true, |(other_ws, node)| {
-            other_ws.is_some_and(|w| std::ptr::eq(w, ws)) && node["visible"] != false
-                && View::from(node).is_some_and(|v| v == home || self.still_owned(v)
-                    .is_some_and(|w| w.process.scope == own.process.scope))
+            other_ws.is_some_and(|w| std::ptr::eq(w, ws))
+                && (node["visible"] != false || !lower_siblings.is_empty() || lower_home)
+                && View::from(node).is_some_and(|v| home == Some(v) || same_scope_view(v))
         });
-        (valid && target && foreground).then_some(Presentation { home, lower_home, target: game })
+        (valid && target && foreground).then_some(Presentation {
+            home,
+            lower_home,
+            lower_siblings,
+            target: game,
+        })
     }
 }
 
@@ -296,6 +329,10 @@ fn park_output(root: &Value) -> Option<&Value> {
     Some(output)
 }
 
+fn full_width_tile_rect((x, y, w, h): (i64, i64, i64, i64)) -> bool {
+    x == 0 && w == 1920 && y >= 0 && h > 0 && h <= 1080 && y + h <= 1080
+}
+
 fn park_scene(root: &Value) -> Option<&Value> {
     let output = park_output(root)?;
     if output["current_workspace"] != "1" {
@@ -307,7 +344,7 @@ fn park_scene(root: &Value) -> Option<&Value> {
         || home["output"] != "DSI-1"
         || home["urgent"] != false
         || rect(home)? != (0, 0, 1920, 1080)
-        || home["layout"] != "splith"
+        || !matches!(home["layout"].as_str(), Some("splith" | "stacking" | "tabbed"))
     {
         return None;
     }
@@ -424,7 +461,13 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
             return None;
         }
         let (left, right) = (&tiling[0], &tiling[1]);
-        if rect(left)? != (0, 0, 960, 1080) || rect(right)? != (960, 0, 960, 1080) {
+        let stacked_layout = matches!(home["layout"].as_str(), Some("stacking" | "tabbed"));
+        let valid_rects = if stacked_layout {
+            full_width_tile_rect(rect(left)?) && full_width_tile_rect(rect(right)?)
+        } else {
+            rect(left)? == (0, 0, 960, 1080) && rect(right)? == (960, 0, 960, 1080)
+        };
+        if !valid_rects {
             return None;
         }
         let (target, ui) = if View::from(left)? == game { (left, right) } else { (right, left) };
@@ -438,7 +481,7 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
             || locate_view(root, game).is_none()
             || locate_view(root, launcher).is_none()
             || target["visible"] != true
-            || ui["visible"] != true
+            || (!stacked_layout && ui["visible"] != true)
             || ui["focused"] != false
             || ui["app_id"] != "SteamInRust"
         {
@@ -553,6 +596,11 @@ impl Pair {
     pub(crate) fn scope(&self) -> &str {
         &self.scope
     }
+    pub(crate) fn rebind_game(&mut self, game: View, game_started: u64, xwayland: bool) {
+        self.game = game;
+        self.game_started = game_started;
+        self.xwayland = xwayland;
+    }
 
     /// Only the exact split that this lease parked is eligible. For both
     /// protocols, retain the output, geometry, focus and launcher constraints;
@@ -581,7 +629,7 @@ impl Pair {
         let focus = focus(root)?;
         if !game_tile(game, self.game, &self.scope, self.launcher.pid)
             || (game["shell"] == "xwayland") != self.xwayland
-            || !matches!(game_rect, (0 | 960, 0, 960, 1080))
+            || !(matches!(game_rect, (0 | 960, 0, 960, 1080)) || full_width_tile_rect(game_rect))
             || super::is_placeholder_surface(game)
             || game["visible"] != true
             || restorable_launcher(launcher)? != self.launcher
@@ -1357,5 +1405,37 @@ mod tests {
         fs::remove_file(&path).unwrap();
         // --collect removes the unit; a missing path also means empty.
         assert_eq!(lease.populated(), Some(false));
+    }
+
+    #[test]
+    fn stacking_and_tabbed_layouts_support_full_width_split_pair_and_parked_game_scene() {
+        let now = Instant::now();
+        let watch = ready(now);
+        for (layout, y, height, ui_visible) in [
+            ("stacking", 0, 1080, false),
+            ("stacking", 24, 1056, false),
+            ("tabbed", 24, 1056, true),
+        ] {
+            let mut tree = split(Some(GAME), vec![]);
+            tree["nodes"][1]["nodes"][0]["layout"] = json!(layout);
+            tree["nodes"][1]["nodes"][0]["nodes"][0]["rect"] = json!({"x": 0, "y": y, "width": 1920, "height": height});
+            tree["nodes"][1]["nodes"][0]["nodes"][0]["visible"] = json!(ui_visible);
+            tree["nodes"][1]["nodes"][0]["nodes"][1]["rect"] = json!({"x": 0, "y": y, "width": 1920, "height": height});
+            let pair = watch.split_pair(&tree, GAME, now).expect(layout);
+            assert_eq!(pair.game(), GAME);
+
+            // Non-full-width rects are still rejected in stacking/tabbed layouts.
+            let mut narrow = tree.clone();
+            narrow["nodes"][1]["nodes"][0]["nodes"][1]["rect"]["width"] = json!(960);
+            assert_eq!(watch.split_pair(&narrow, GAME, now), None, "{layout}");
+
+            // Parked scene accepts full-width game rects (1920x1080 and titlebar-offset 1920x1056).
+            let mut moved = parked();
+            let home = &mut moved["nodes"][1]["nodes"][0];
+            home["layout"] = json!(layout);
+            home["focused"] = json!(false);
+            home["nodes"] = json!([tree["nodes"][1]["nodes"][0]["nodes"][1]]);
+            assert!(pair.parked_game_scene(&moved).is_some(), "{layout}");
+        }
     }
 }

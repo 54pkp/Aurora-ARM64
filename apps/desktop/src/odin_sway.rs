@@ -290,9 +290,10 @@ impl Settings {
                  swaybg_command -\n\
                  default_border none\n\
                  default_floating_border none\n\
+                 workspace_layout stacking\n\
                  focus_follows_mouse no\n\
                  focus_on_window_activation focus\n\
-                 popup_during_fullscreen leave_fullscreen\n\
+                 popup_during_fullscreen smart\n\
                  for_window [tiling] fullscreen enable\n\
                  {game_border_rules}\
                  seat * hide_cursor 150\n\
@@ -1392,7 +1393,33 @@ mod tests {
     fn real_popup_can_leave_fullscreen_instead_of_being_hidden_behind_aurora() {
         for mode in ["--drm", "--virtual"] {
             let cfg = Settings::parse(&[mode]).unwrap().config();
-            assert!(cfg.lines().any(|line| line == "popup_during_fullscreen leave_fullscreen"));
+            assert!(cfg.lines().any(|line| line == "workspace_layout stacking"), "{cfg}");
+            assert!(cfg.lines().any(|line| line == "popup_during_fullscreen smart"), "{cfg}");
+            assert!(!cfg.contains("popup_during_fullscreen leave_fullscreen"), "{cfg}");
+        }
+    }
+
+    #[test]
+    fn sway_global_config_disables_horizontal_split_and_preserves_direct_scanout_invariants() {
+        for args in [
+            vec!["--drm"],
+            vec!["--drm", "--vulkan", "--lab-on"],
+            vec!["--drm", "--reverse", "--60hz"],
+            vec!["--virtual"],
+        ] {
+            let cfg = Settings::parse(&args).unwrap().config();
+            assert!(cfg.lines().any(|line| line == "workspace_layout stacking"), "{cfg}");
+            assert!(cfg.lines().any(|line| line == "popup_during_fullscreen smart"), "{cfg}");
+            assert!(cfg.lines().any(|line| line == "for_window [tiling] fullscreen enable"), "{cfg}");
+            assert!(cfg.lines().any(|line| line == "default_border none"), "{cfg}");
+            assert!(cfg.lines().any(|line| line == "default_floating_border none"), "{cfg}");
+            assert!(cfg.contains("scale 1\n"), "{cfg}");
+            assert!(cfg.contains("seat * hide_cursor 150\n"), "{cfg}");
+            assert!(cfg.contains("bindsym --no-repeat Mod4+x nop aurora-osk\n"), "{cfg}");
+            assert!(!cfg.contains("splith"), "{cfg}");
+            assert!(!cfg.contains("workspace_layout default"), "{cfg}");
+            assert!(!cfg.contains("popup_during_fullscreen leave_fullscreen"), "{cfg}");
+            assert!(!command_toggles_dpms(&cfg), "{cfg}");
         }
     }
 

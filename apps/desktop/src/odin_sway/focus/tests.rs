@@ -818,6 +818,197 @@ mod parked_ipc {
             done = timeout(Duration::from_secs(4), scenario) => done.expect("dialog park timed out"),
         }
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn parked_lease_promotes_new_same_scope_child_and_rebinds_on_parent_close() {
+        const CHILD: View = View { id: 12, pid: 314 };
+        let (compositor, stream) = duplex(64 * 1024);
+        let (control, commands) = duplex(64 * 1024);
+        let mut events = Events::mock_connection(stream, commands);
+        let populated = Arc::new(AtomicU8::new(1));
+        let mut watch = Watch::new(LAUNCHER, |pid| {
+            matches!(pid, 313 | 314).then(|| Process {
+                scope: "app.slice/app-aurora-game42-99.scope".into(),
+                started: u64::from(pid),
+                console: false,
+            })
+        });
+        let state = populated.clone();
+        watch.pin_override = Some(Box::new(move |pair| Some(Lease::mock(pair, state.clone()))));
+        let mut rig = Rig { compositor, control, populated };
+
+        let parent_fs = json!({
+            "id": GAME.id, "pid": GAME.pid, "shell": "xdg_shell", "type": "con",
+            "app_id": "parent-window", "focused": true, "visible": true,
+            "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+            "nodes": [], "floating_nodes": [], "fullscreen_mode": 1, "window": null
+        });
+        let mut parent_lowered = parent_fs.clone();
+        parent_lowered["fullscreen_mode"] = json!(0);
+        parent_lowered["focused"] = json!(false);
+        parent_lowered["visible"] = json!(false);
+
+        let child_new = json!({
+            "id": CHILD.id, "pid": CHILD.pid, "shell": "xdg_shell", "type": "con",
+            "app_id": "child-window", "focused": false, "visible": false,
+            "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+            "nodes": [], "floating_nodes": [], "fullscreen_mode": 0, "window": null
+        });
+        let mut child_ready = child_new.clone();
+        child_ready["visible"] = json!(true);
+        child_ready["focused"] = json!(true);
+        let mut child_fs = child_ready.clone();
+        child_fs["fullscreen_mode"] = json!(1);
+
+        let parked_ws = || {
+            let launcher = view(7, 99, "SteamInRust", false, false, 0, 0);
+            workspace(9, "9001", "DSI-1", false, vec![launcher], vec![])
+        };
+        let tree_with = |nodes: Vec<Value>| {
+            let mut home_ws = workspace(3, "1", "DSI-1", false, nodes, vec![]);
+            home_ws["layout"] = json!("stacking");
+            root("DSI-1", "1", vec![home_ws, parked_ws()])
+        };
+
+        let scenario = async {
+            // 1. Park Aurora Home onto workspace 9001 while parent window is active.
+            park(&mut rig).await;
+            send(&mut rig.compositor, WINDOW, &json!({"change":"fullscreen_mode","container":parent_fs})).await;
+
+            // 2. A real child window maps in the same launch scope while Home is parked.
+            //    Watch lowers the fullscreen parent first, re-verifies GET_TREE, then promotes child.
+            send(&mut rig.compositor, WINDOW, &json!({"change":"new","container":child_new})).await;
+            let before_lower = tree_with(vec![parent_fs.clone(), child_new.clone()]);
+            let after_lower = tree_with(vec![parent_lowered.clone(), child_ready.clone()]);
+            tree(&mut rig.control, &before_lower).await;
+            tree(&mut rig.control, &before_lower).await;
+            command(&mut rig.control, "[con_id=8 pid=313] fullscreen disable").await;
+            tree(&mut rig.control, &after_lower).await;
+            command(&mut rig.control, "[con_id=12 pid=314] border none, focus, fullscreen enable").await;
+
+            // Delayed fullscreen_mode=0 from the lowered parent must NOT trigger repromote or jitter.
+            send(&mut rig.compositor, WINDOW, &json!({"change":"fullscreen_mode","container":parent_lowered})).await;
+            send(&mut rig.compositor, WINDOW, &json!({"change":"fullscreen_mode","container":child_fs})).await;
+
+            // 3. Parent closes while child is still alive and fullscreen:
+            //    Must rebind the parked lease to child (NOT restore Aurora Home!).
+            send(&mut rig.compositor, WINDOW, &event("close", GAME, 0)).await;
+            let child_only_fs = tree_with(vec![child_fs.clone()]);
+            tree(&mut rig.control, &child_only_fs).await;
+            assert!(
+                timeout(Duration::from_millis(120), rig.control.read_u8()).await.is_err(),
+                "closing parent while child is live must not restore Aurora Home"
+            );
+
+            // 4. Child closes and scope empties: Aurora Home restores cleanly from WS 9001.
+            rig.populated.store(0, Ordering::SeqCst);
+            send(&mut rig.compositor, WINDOW, &event("close", CHILD, 0)).await;
+            restore_after(&mut rig, &parked_on("DSI-1"), "DSI-1").await;
+        };
+        tokio::select! {
+            state = events.run_with(LAUNCHER, watch, true) => panic!("observer ended early: {state:?}"),
+            done = timeout(Duration::from_secs(5), scenario) => done.expect("parked child handoff timed out"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn closing_promoted_child_returns_fullscreen_to_parent_then_aurora_on_last_exit() {
+        const PARENT: View = View { id: 8, pid: 313 };
+        const CHILD: View = View { id: 12, pid: 314 };
+        let (mut compositor, stream) = duplex(64 * 1024);
+        let (mut control, commands) = duplex(64 * 1024);
+        let mut events = Events::mock_connection(stream, commands);
+        let watch = Watch::new(LAUNCHER, |pid| {
+            matches!(pid, 313 | 314).then(|| Process {
+                scope: "app.slice/app-aurora-game42-99.scope".into(),
+                started: u64::from(pid),
+                console: false,
+            })
+        });
+
+        let home_lowered = json!({
+            "id": 7, "pid": LAUNCHER, "shell": "xdg_shell", "type": "con",
+            "app_id": "SteamInRust", "focused": false, "visible": false,
+            "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+            "nodes": [], "floating_nodes": [], "fullscreen_mode": 0, "window": null
+        });
+        let parent_fs = json!({
+            "id": PARENT.id, "pid": PARENT.pid, "shell": "xwayland", "type": "con",
+            "focused": true, "visible": true, "fullscreen_mode": 1, "window": 0x460001_u32,
+            "window_properties": {"class": "steam_app_42", "window_type": "normal", "transient_for": null},
+            "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+            "geometry": {"width": 1920, "height": 1080}, "nodes": [], "floating_nodes": []
+        });
+        let mut parent_tiled = parent_fs.clone();
+        parent_tiled["fullscreen_mode"] = json!(0);
+        parent_tiled["focused"] = json!(false);
+        parent_tiled["visible"] = json!(false);
+
+        let child_new = json!({
+            "id": CHILD.id, "pid": CHILD.pid, "shell": "xwayland", "type": "con",
+            "focused": false, "visible": false, "fullscreen_mode": 0, "window": 0x460002_u32,
+            "window_properties": {"class": "steam_app_42", "window_type": "normal", "transient_for": null},
+            "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+            "geometry": {"width": 1920, "height": 1080}, "nodes": [], "floating_nodes": []
+        });
+        let mut child_visible = child_new.clone();
+        child_visible["visible"] = json!(true);
+        child_visible["focused"] = json!(true);
+        let mut child_fs = child_visible.clone();
+        child_fs["fullscreen_mode"] = json!(1);
+
+        let make_ws = |nodes: Vec<Value>| {
+            let mut ws = workspace(3, "1", "DSI-1", false, nodes, vec![]);
+            ws["layout"] = json!("stacking");
+            ws
+        };
+
+        let scenario = async {
+            // 1. Parent starts fullscreen.
+            send(&mut compositor, WINDOW, &json!({"change":"new","container":parent_fs})).await;
+
+            // 2. Same-scope child maps behind fullscreen parent: lowers parent, promotes child.
+            send(&mut compositor, WINDOW, &json!({"change":"new","container":child_new})).await;
+            let before_lower = make_ws(vec![home_lowered.clone(), parent_fs.clone(), child_new.clone()]);
+            let after_lower = make_ws(vec![home_lowered.clone(), parent_tiled.clone(), child_visible.clone()]);
+            tree(&mut control, &before_lower).await;
+            tree(&mut control, &before_lower).await;
+            command(&mut control, "[con_id=8 pid=313] fullscreen disable").await;
+            tree(&mut control, &after_lower).await;
+            command(&mut control, "[con_id=12 pid=314] border none, focus, fullscreen enable").await;
+
+            // Delayed fullscreen_mode=0 from lowered parent causes zero ping-pong.
+            send(&mut compositor, WINDOW, &json!({"change":"fullscreen_mode","container":parent_tiled})).await;
+            send(&mut compositor, WINDOW, &json!({"change":"fullscreen_mode","container":child_fs})).await;
+
+            // 3. Child closes: parent smoothly returns to fullscreen; Home does NOT steal focus.
+            send(&mut compositor, WINDOW, &event("close", CHILD, 0)).await;
+            let mut parent_remaining = parent_tiled.clone();
+            parent_remaining["visible"] = json!(true);
+            parent_remaining["focused"] = json!(true);
+            let after_child_close = make_ws(vec![home_lowered.clone(), parent_remaining]);
+            // First GET_TREE is close-launcher-restore (sees parent still visible -> ineligible),
+            // next two GET_TREEs are presentation double-check for promoting parent back.
+            tree(&mut control, &after_child_close).await;
+            tree(&mut control, &after_child_close).await;
+            tree(&mut control, &after_child_close).await;
+            command(&mut control, "[con_id=8 pid=313] border none, focus, fullscreen enable").await;
+            send(&mut compositor, WINDOW, &json!({"change":"fullscreen_mode","container":parent_fs})).await;
+
+            // 4. Parent (last real window in scope) closes: Aurora Home restores to fullscreen.
+            send(&mut compositor, WINDOW, &event("close", PARENT, 0)).await;
+            let mut home_only = home_lowered.clone();
+            home_only["visible"] = json!(true);
+            home_only["focused"] = json!(true);
+            let sole_home = make_ws(vec![home_only]);
+            tree(&mut control, &sole_home).await;
+            command(&mut control, FULL_CMD).await;
+        };
+        tokio::select! {
+            state = events.run_with(LAUNCHER, watch, false) => panic!("observer ended early: {state:?}"),
+            done = timeout(Duration::from_secs(5), scenario) => done.expect("multi-window close restore timed out"),
+        }
+    }
 }
 
 #[test]
@@ -1210,8 +1401,9 @@ fn w9a_owned_native_and_xwayland_launchers_grow_or_give_way_to_a_main() {
         inert["id"] = json!(22);
         let tree = ws(vec![placeholder.clone(), small.clone(), console.clone(), inert]);
         let plan = watch.presentation(&tree, reveal).unwrap();
-        assert_eq!(plan.home, View { id: 5, pid: HOME });
+        assert_eq!(plan.home, Some(View { id: 5, pid: HOME }));
         assert!(plan.lower_home);
+        assert!(plan.lower_siblings.is_empty());
         generation.set(11);
         assert!(watch.presentation(&tree, reveal).is_none()); // same PID, recycled process
         generation.set(10);
@@ -1361,5 +1553,305 @@ mod self_unset {
             assert_ne!(w.event(&leave(&tile), now), Some(Reason::PromoteGameFullscreen { game: MAIN }));
             assert_eq!(w.mapped[&MAIN.id].repromote_count, 0);
         }
+    }
+}
+
+mod multi_window_promotion {
+    use super::*;
+
+    const HOME: View = View { id: 7, pid: APP };
+    const PARENT: View = View { id: 216, pid: 201 };
+    const CHILD: View = View { id: 220, pid: 202 };
+    const SIBLING_DIALOG: View = View { id: 221, pid: 202 };
+    const FOREIGN: View = View { id: 900, pid: 901 };
+
+    fn same_scope_process(pid: u32) -> Option<Process> {
+        match pid {
+            201 | 202 => Some(Process {
+                scope: format!("app.slice/app-aurora-game42-{APP}.scope"),
+                started: u64::from(pid) * 10,
+                console: false,
+            }),
+            203 => Some(Process {
+                scope: format!("app.slice/app-aurora-game42-{APP}.scope"),
+                started: 2030,
+                console: true,
+            }),
+            901 => Some(Process {
+                scope: format!("app.slice/app-aurora-game99-{APP}.scope"),
+                started: 9010,
+                console: false,
+            }),
+            _ => None,
+        }
+    }
+
+    fn home_node(fs: u8, focused: bool) -> Value {
+        json!({
+            "id": HOME.id, "pid": HOME.pid, "type": "con", "shell": "xdg_shell",
+            "app_id": "SteamInRust", "focused": focused, "visible": !focused || fs == 1,
+            "fullscreen_mode": fs, "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080}
+        })
+    }
+
+    fn win(v: View, shell: &str, kind: &str, fs: u8, focused: bool, visible: bool, wh: (u32, u32)) -> Value {
+        let mut node = json!({
+            "id": v.id, "pid": v.pid, "type": kind, "shell": shell,
+            "focused": focused, "visible": visible, "fullscreen_mode": fs,
+            "rect": {"x": 0, "y": 0, "width": wh.0, "height": wh.1},
+            "geometry": {"width": wh.0, "height": wh.1}
+        });
+        if shell == "xwayland" {
+            node["window"] = json!(0x460000_u32 + v.id as u32);
+            node["window_properties"] = json!({
+                "class": "steam_app_42", "window_type": "normal", "transient_for": null
+            });
+        } else {
+            node["app_id"] = json!("generic-surface");
+        }
+        node
+    }
+
+    #[test]
+    fn same_scope_child_window_lowers_fullscreen_parent_and_promotes_fullscreen() {
+        let now = Instant::now();
+        for shell in ["xdg_shell", "xwayland"] {
+            let mut watch = Watch::new(APP, same_scope_process);
+            let parent_fs = win(PARENT, shell, "con", 1, true, true, (1920, 1080));
+            assert_eq!(watch.event(&json!({"change": "new", "container": parent_fs}), now), None);
+
+            // Unmeasured child (rect=null or 0x0) tracks pending_size and promotes on first real geometry.
+            for empty_rect in [Value::Null, json!({"width": 0, "height": 0})] {
+                let mut w = Watch::new(APP, same_scope_process);
+                assert_eq!(w.event(&json!({"change": "new", "container": parent_fs}), now), None);
+                let mut unmeasured = win(CHILD, shell, "con", 0, false, false, (1920, 1080));
+                unmeasured["rect"] = empty_rect.clone();
+                unmeasured["geometry"] = empty_rect.clone();
+                let on_new = w.event(&json!({"change": "new", "container": unmeasured}), now);
+                if shell == "xwayland" && empty_rect.is_null() {
+                    assert_eq!(on_new, Some(Reason::PromoteGameFullscreen { game: CHILD }));
+                } else {
+                    assert_eq!(on_new, None, "unmeasured {shell} must wait for real geometry");
+                }
+                let measured = win(CHILD, shell, "con", 0, true, false, (1920, 1080));
+                let promoted = w.event(&json!({"change": "focus", "container": measured}), now);
+                assert_eq!(promoted, Some(Reason::PromoteGameFullscreen { game: CHILD }), "{shell}");
+
+                // Even when child is temporarily invisible behind fullscreen parent,
+                // presentation succeeds and schedules lowering the fullscreen parent first.
+                let mut parent_unfocused_fs = parent_fs.clone();
+                parent_unfocused_fs["focused"] = json!(false);
+                let tree = json!({
+                    "type": "workspace", "output": "DSI-1", "layout": "stacking",
+                    "rect": {"width": 1920, "height": 1080},
+                    "nodes": [home_node(0, false), parent_unfocused_fs.clone(), measured.clone()],
+                    "floating_nodes": []
+                });
+                let plan = w.presentation(&tree, promoted.unwrap()).expect(shell);
+                assert_eq!(plan.home, Some(HOME));
+                assert!(!plan.lower_home);
+                assert_eq!(plan.lower_siblings, vec![PARENT]);
+                assert_eq!(plan.target, CHILD);
+
+                // Also succeeds when Aurora Home is parked on another workspace (home = None).
+                let parked_tree = json!({
+                    "type": "workspace", "output": "DSI-1", "layout": "stacking",
+                    "rect": {"width": 1920, "height": 1080},
+                    "nodes": [parent_unfocused_fs, measured],
+                    "floating_nodes": []
+                });
+                let parked_plan = w.presentation(&parked_tree, promoted.unwrap()).expect(shell);
+                assert_eq!(parked_plan.home, None);
+                assert!(!parked_plan.lower_home);
+                assert_eq!(parked_plan.lower_siblings, vec![PARENT]);
+                assert_eq!(parked_plan.target, CHILD);
+            }
+
+            // Direct measured map also promotes immediately and marks parent for lowering.
+            let child_measured = win(CHILD, shell, "con", 0, false, false, (1920, 1080));
+            let reason = watch.event(&json!({"change": "new", "container": child_measured}), now).unwrap();
+            assert_eq!(reason, Reason::PromoteGameFullscreen { game: CHILD });
+            let tree = json!({
+                "type": "workspace", "output": "DSI-1", "layout": "stacking",
+                "rect": {"width": 1920, "height": 1080},
+                "nodes": [home_node(0, false), parent_fs, child_measured],
+                "floating_nodes": []
+            });
+            let plan = watch.presentation(&tree, reason).expect(shell);
+            assert_eq!(plan.lower_siblings, vec![PARENT]);
+            assert_eq!(plan.target, CHILD);
+        }
+    }
+
+    #[test]
+    fn same_scope_dialog_companion_does_not_veto_child_promotion() {
+        let now = Instant::now();
+        let mut watch = Watch::new(APP, same_scope_process);
+        let parent_tiled = win(PARENT, "xwayland", "con", 0, false, true, (1920, 1080));
+        assert_eq!(
+            watch.event(&json!({"change": "new", "container": parent_tiled}), now),
+            Some(Reason::PromoteGameFullscreen { game: PARENT })
+        );
+        watch.consume(Reason::PromoteGameFullscreen { game: PARENT });
+
+        // Same-scope transient dialog, splash, <44px helper, and console companion.
+        let mut dialog = win(SIBLING_DIALOG, "xwayland", "floating_con", 0, false, true, (420, 260));
+        dialog["window_properties"]["window_type"] = json!("dialog");
+        dialog["window_properties"]["transient_for"] = json!(PARENT.id);
+        let mut tiny_helper = win(View { id: 222, pid: 202 }, "xwayland", "floating_con", 0, false, true, (32, 32));
+        tiny_helper["floating"] = json!("user_on");
+        let console = win(View { id: 223, pid: 203 }, "xwayland", "con", 0, false, false, (640, 400));
+
+        assert_eq!(watch.event(&json!({"change": "new", "container": dialog}), now), None);
+        assert_eq!(watch.event(&json!({"change": "new", "container": tiny_helper}), now), None);
+        assert_eq!(watch.event(&json!({"change": "new", "container": console}), now), None);
+
+        // Child window maps as Main alongside dialog + helper + console + parent: MUST promote!
+        let child = win(CHILD, "xwayland", "con", 0, true, true, (1920, 1080));
+        let why = watch.event(&json!({"change": "new", "container": child}), now).unwrap();
+        assert_eq!(why, Reason::PromoteGameFullscreen { game: CHILD });
+        let scene = json!({
+            "type": "workspace", "output": "DSI-1", "layout": "stacking",
+            "rect": {"width": 1920, "height": 1080},
+            "nodes": [home_node(0, false), parent_tiled.clone(), console.clone(), child.clone()],
+            "floating_nodes": [dialog.clone(), tiny_helper.clone()]
+        });
+        assert_eq!(watch.presentation(&scene, why).map(|p| p.target), Some(CHILD));
+
+        // Even a small floating same-scope Launcher co-resident alongside a Main parent is NOT vetoed.
+        let mut small_launcher = win(View { id: 224, pid: 202 }, "xdg_shell", "floating_con", 0, true, true, (400, 320));
+        small_launcher["floating"] = json!("user_on");
+        let reveal = watch.event(&json!({"change": "new", "container": small_launcher}), now).unwrap();
+        assert_eq!(reveal, Reason::RevealGameWindow { game: View { id: 224, pid: 202 } });
+        let with_launcher = json!({
+            "type": "workspace", "output": "DSI-1", "layout": "stacking",
+            "rect": {"width": 1920, "height": 1080},
+            "nodes": [home_node(0, false), parent_tiled.clone()],
+            "floating_nodes": [small_launcher, dialog]
+        });
+        assert_eq!(watch.presentation(&with_launcher, reveal).map(|p| p.target), Some(View { id: 224, pid: 202 }));
+
+        // A foreign-scope co-resident MUST STILL veto promotion!
+        let foreign = win(FOREIGN, "xdg_shell", "con", 0, false, true, (1920, 1080));
+        let mut with_foreign = scene.clone();
+        with_foreign["nodes"].as_array_mut().unwrap().push(foreign);
+        assert_eq!(watch.presentation(&with_foreign, why), None);
+
+        // RefocusGame from Home back to child tolerates same-scope tiled Main parent sibling.
+        let mut fs_child = child.clone();
+        fs_child["fullscreen_mode"] = json!(1);
+        watch.event(&json!({"change": "fullscreen_mode", "container": fs_child}), now);
+        watch.event(&json!({"change": "focus", "container": home_node(0, true)}), now);
+        let refocus = watch.event(&json!({"change": "focus", "container": child}), now).unwrap();
+        assert_eq!(refocus, Reason::RefocusGame { game: CHILD });
+        let refocus_scene = json!({
+            "type": "workspace", "output": "DSI-1", "layout": "stacking",
+            "rect": {"width": 1920, "height": 1080},
+            "nodes": [home_node(0, false), parent_tiled, child],
+            "floating_nodes": []
+        });
+        assert_eq!(watch.select(&refocus_scene, refocus, now), Some(CHILD));
+    }
+
+    #[test]
+    fn focus_jitter_and_popup_dialogs_stay_bounded_and_unfullscreened() {
+        let now = Instant::now();
+        let mut watch = Watch::new(APP, same_scope_process);
+        let parent_fs = win(PARENT, "xdg_shell", "con", 1, true, true, (1920, 1080));
+        assert_eq!(watch.event(&json!({"change": "new", "container": parent_fs}), now), None);
+
+        // 1. Transient popups, dialogs, splashes, utilities, notifications, 1x1, <44px,
+        //    small floating (<960x540 or portrait), console, and foreign scopes NEVER fullscreen.
+        let mut transient = win(View { id: 301, pid: 202 }, "xwayland", "floating_con", 0, true, true, (1280, 720));
+        transient["window_properties"]["transient_for"] = json!(PARENT.id);
+        let mut dialog = win(View { id: 302, pid: 202 }, "xwayland", "floating_con", 0, true, true, (1280, 720));
+        dialog["window_properties"]["window_type"] = json!("dialog");
+        let mut splash = win(View { id: 303, pid: 202 }, "xwayland", "floating_con", 0, true, true, (1280, 720));
+        splash["window_properties"]["window_type"] = json!("splash");
+        let mut utility = win(View { id: 304, pid: 202 }, "xwayland", "floating_con", 0, true, true, (1280, 720));
+        utility["window_properties"]["window_type"] = json!("utility");
+        let mut notif = win(View { id: 305, pid: 202 }, "xwayland", "floating_con", 0, true, true, (1280, 720));
+        notif["window_properties"]["window_type"] = json!("notification");
+        let one_by_one = win(View { id: 306, pid: 202 }, "xwayland", "floating_con", 0, true, true, (1, 1));
+        let tiny = win(View { id: 307, pid: 202 }, "xdg_shell", "floating_con", 0, true, true, (40, 40));
+        let console = win(View { id: 308, pid: 203 }, "xwayland", "con", 0, true, true, (640, 400));
+
+        for rejected in [&transient, &dialog, &splash, &utility, &notif, &one_by_one, &tiny, &console] {
+            assert_eq!(watch.event(&json!({"change": "new", "container": rejected}), now), None, "{rejected}");
+            assert_eq!(watch.event(&json!({"change": "focus", "container": rejected}), now), None, "{rejected}");
+        }
+
+        // Small floating / portrait windows only reveal (NEVER fullscreen).
+        let small_float = win(View { id: 309, pid: 202 }, "xdg_shell", "floating_con", 0, true, true, (800, 500));
+        let portrait_float = win(View { id: 310, pid: 202 }, "xdg_shell", "floating_con", 0, true, true, (600, 900));
+        for small in [&small_float, &portrait_float] {
+            let why = watch.event(&json!({"change": "new", "container": small}), now).unwrap();
+            assert!(matches!(why, Reason::RevealGameWindow { .. }), "must not fullscreen small/portrait: {why:?}");
+        }
+
+        // 2. Focus transfer between parent and child promotes, but is strictly bounded
+        //    by 250ms cooldown AND MAX_FOCUS_PROMOTE_ATTEMPTS (2), and ignores duplicate focus.
+        let mut w = Watch::new(APP, same_scope_process);
+        let parent_tiled = win(PARENT, "xdg_shell", "con", 0, true, true, (1920, 1080));
+        let child_tiled = win(CHILD, "xdg_shell", "con", 0, true, true, (1920, 1080));
+        let p_new = w.event(&json!({"change": "new", "container": parent_tiled}), now).unwrap();
+        w.consume(p_new);
+        let c_new = w.event(&json!({"change": "new", "container": child_tiled}), now).unwrap();
+        w.consume(c_new);
+
+        // Initial focus on parent -> promotes (attempt 1).
+        assert_eq!(
+            w.event(&json!({"change": "focus", "container": parent_tiled}), now),
+            Some(Reason::PromoteGameFullscreen { game: PARENT })
+        );
+        // Immediate duplicate focus on parent -> ignored (not a transfer + within cooldown).
+        assert_eq!(w.event(&json!({"change": "focus", "container": parent_tiled}), now), None);
+
+        // Rapid ping-pong back to parent within 250ms -> blocked by cooldown!
+        assert_eq!(
+            w.event(&json!({"change": "focus", "container": child_tiled}), now + Duration::from_millis(50)),
+            Some(Reason::PromoteGameFullscreen { game: CHILD })
+        );
+        assert_eq!(
+            w.event(&json!({"change": "focus", "container": parent_tiled}), now + Duration::from_millis(100)),
+            None,
+            "must respect 250ms cooldown on parent"
+        );
+
+        // After >= 250ms, second focus-triggered promotion succeeds (attempt 2).
+        let t2 = now + Duration::from_millis(300);
+        assert_eq!(
+            w.event(&json!({"change": "focus", "container": child_tiled}), t2),
+            Some(Reason::PromoteGameFullscreen { game: CHILD })
+        );
+        assert_eq!(
+            w.event(&json!({"change": "focus", "container": parent_tiled}), t2 + Duration::from_millis(10)),
+            Some(Reason::PromoteGameFullscreen { game: PARENT })
+        );
+
+        // Third focus-triggered promotion is permanently capped at MAX_FOCUS_PROMOTE_ATTEMPTS (2).
+        let t3 = now + Duration::from_secs(2);
+        assert_eq!(w.event(&json!({"change": "focus", "container": child_tiled}), t3), None);
+        assert_eq!(w.event(&json!({"change": "focus", "container": parent_tiled}), t3 + Duration::from_millis(10)), None);
+
+        // 3. Focusing Aurora Home during debounce revokes pending focus promotion.
+        let mut w_home = Watch::new(APP, same_scope_process);
+        let p_init = w_home.event(&json!({"change": "new", "container": parent_tiled}), now).unwrap();
+        w_home.consume(p_init);
+        let c_init = w_home.event(&json!({"change": "new", "container": child_tiled}), now).unwrap();
+        w_home.consume(c_init);
+        let pending = w_home.event(&json!({"change": "focus", "container": child_tiled}), now).unwrap();
+        assert_eq!(pending, Reason::PromoteGameFullscreen { game: CHILD });
+        let mut parent_unfocused = parent_tiled.clone();
+        parent_unfocused["focused"] = json!(false);
+        let scene = json!({
+            "type": "workspace", "output": "DSI-1", "layout": "stacking",
+            "rect": {"width": 1920, "height": 1080},
+            "nodes": [home_node(0, false), parent_unfocused, child_tiled],
+            "floating_nodes": []
+        });
+        assert!(w_home.presentation(&scene, pending).is_some());
+        w_home.event(&json!({"change": "focus", "container": home_node(0, true)}), now);
+        assert_eq!(w_home.presentation(&scene, pending), None);
     }
 }

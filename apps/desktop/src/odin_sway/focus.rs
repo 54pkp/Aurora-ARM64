@@ -8,6 +8,8 @@ use std::{
 
 const MAX_WINDOWS: usize = 64;
 const MAX_SELF_UNSET_REPROMOTES: u8 = 2;
+const MAX_FOCUS_PROMOTE_ATTEMPTS: u8 = 2;
+const FOCUS_PROMOTE_COOLDOWN: Duration = Duration::from_millis(250);
 const STARTUP: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +130,10 @@ struct Mapped {
     // Per container/process generation, not per event socket or successful retry.
     repromote_count: u8,
     self_unset_pending: bool,
+    // Bounded focus-driven promotion state for multi-window handoffs.
+    focus_promote_attempts: u8,
+    last_focus_promote: Option<Instant>,
+    focus_promote_pending: bool,
     // Only the companion which actually interrupted a fullscreen game may
     // restore it. A game may deliberately switch to a window between maps.
     covered: Option<View>,
@@ -137,6 +143,9 @@ struct Mapped {
     // repeated zero, or reconnect cannot create a new reservation.
     split_requested: Option<Instant>,
     placeholder: bool,
+    // Newly mapped xdg_shell/xwayland surface waiting for its first measured rect.
+    pending_size: bool,
+    xwayland: bool,
     role: Option<SurfaceRole>,
     applied: Option<SurfaceRole>,
 }
@@ -179,6 +188,9 @@ pub(super) struct Watch<F> {
     launcher: u32,
     identify: F,
     mapped: HashMap<u64, Mapped>,
+    /// Per verified cgroup launch scope recency stack (most recently active at back).
+    scope_stack: HashMap<String, Vec<View>>,
+    last_focused: Option<View>,
     returning: Option<View>,
     launcher_focused: bool,
     // Test-only seam: parking needs a live cgroup on Linux. The IPC flow
@@ -196,6 +208,8 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             launcher,
             identify,
             mapped: HashMap::new(),
+            scope_stack: HashMap::new(),
+            last_focused: None,
             returning: None,
             launcher_focused: false,
             #[cfg(test)]
@@ -205,16 +219,101 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         }
     }
 
+    fn push_scope_stack(&mut self, scope: &str, view: View) {
+        if scope.is_empty() {
+            return;
+        }
+        let stack = self.scope_stack.entry(scope.to_owned()).or_default();
+        stack.retain(|v| v.id != view.id);
+        stack.push(view);
+    }
+
+    fn touch_scope_stack(&mut self, scope: &str, view: View) {
+        self.push_scope_stack(scope, view);
+    }
+
+    fn remove_scope_stack(&mut self, scope: &str, view_id: u64) {
+        if let Some(stack) = self.scope_stack.get_mut(scope) {
+            stack.retain(|v| v.id != view_id);
+            if stack.is_empty() {
+                self.scope_stack.remove(scope);
+            }
+        }
+    }
+
+    fn effective_role(w: &Mapped) -> Option<SurfaceRole> {
+        if w.process.console || w.placeholder {
+            return None;
+        }
+        w.role.or_else(|| w.ever_fullscreen.then_some(SurfaceRole::Main))
+    }
+
+    pub(super) fn view_in_scope(&self, view: View, scope: &str) -> bool {
+        self.still_owned(view)
+            .is_some_and(|w| w.process.scope == scope && !w.process.console && !w.placeholder)
+    }
+
+    pub(super) fn real_window_info(&self, view: View) -> Option<(View, u64, bool)> {
+        let w = self.still_owned(view)?;
+        Self::effective_role(w)?;
+        Some((w.view, w.process.started, w.xwayland))
+    }
+
+    pub(super) fn next_real_window_in_scope(&self, scope: &str) -> Option<(SurfaceRole, View, u64, bool)> {
+        let stack = self.scope_stack.get(scope);
+        let rank_pos = |id: u64| -> usize {
+            stack
+                .and_then(|s| s.iter().rposition(|v| v.id == id))
+                .map_or(0, |idx| idx + 1)
+        };
+        self.mapped
+            .values()
+            .filter(|w| w.process.scope == scope && self.still_owned(w.view).is_some())
+            .filter_map(|w| {
+                let role = Self::effective_role(w)?;
+                Some((role, w.view, w.process.started, w.xwayland, rank_pos(w.view.id), w.mapped))
+            })
+            .max_by_key(|&(role, view, _, _, pos, mapped)| {
+                (role == SurfaceRole::Main, pos, mapped, view.id)
+            })
+            .map(|(role, view, started, xwayland, _, _)| (role, view, started, xwayland))
+    }
+
+    pub(super) fn note_sibling_lowered(&mut self, sibling: View) {
+        if let Some(w) = self.mapped.get_mut(&sibling.id).filter(|w| w.view == sibling) {
+            w.fullscreen = false;
+            w.self_unset_pending = false;
+            w.focus_promote_pending = false;
+            w.split_requested = None;
+            if w.applied.is_none() {
+                w.applied = Self::effective_role(w);
+            }
+        }
+    }
+
+    pub(super) fn clear_applied(&mut self, view: View) {
+        if let Some(w) = self.mapped.get_mut(&view.id).filter(|w| w.view == view) {
+            w.applied = None;
+            w.self_unset_pending = false;
+            w.focus_promote_pending = false;
+        }
+    }
+
     // Reconcile observations after an event-socket gap. A tree is NOT a new
     // mapping: never synthesize startup corrections or infer historical
     // fullscreen from window geometry. Carry history only for the exact
     // container and still-identical cgroup/process generation.
     pub(super) fn seed_reconnect(&mut self, tree: &Value, now: Instant) {
         let old = std::mem::take(&mut self.mapped);
+        self.scope_stack.clear();
+        self.last_focused = None;
         self.returning = None;
         self.launcher_focused = false;
         visit_scene(tree, None, &mut |_, node| {
             let Some(view) = View::from(node) else { return };
+            if node["focused"] == true {
+                self.last_focused = Some(view);
+            }
             if view.pid == self.launcher {
                 self.launcher_focused |= node["app_id"] == self.launcher_app_id()
                     && node["shell"] == "xdg_shell" && node["focused"] == true;
@@ -227,13 +326,23 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             let fullscreen = node["fullscreen_mode"] == 1;
             let known = old.get(&view.id).filter(|w| w.view == view && w.process == process);
             let role = owned_role(node, &process, self.launcher);
+            let scope = process.scope.clone();
+            let is_console = process.console;
+            let xwayland = node["shell"] == "xwayland";
             self.mapped.insert(view.id, Mapped {
                 view, process, mapped: known.map_or(now, |w| w.mapped),
                 fullscreen, ever_fullscreen: fullscreen || known.is_some_and(|w| w.ever_fullscreen),
                 repromote_count: known.map_or(0, |w| w.repromote_count), self_unset_pending: false,
+                focus_promote_attempts: known.map_or(0, |w| w.focus_promote_attempts),
+                last_focus_promote: known.and_then(|w| w.last_focus_promote),
+                focus_promote_pending: false,
                 covered: None, corrected: true, split_spent: true, split_requested: None,
-                placeholder: is_placeholder_surface(node), role, applied: role,
+                placeholder: is_placeholder_surface(node), pending_size: false, xwayland,
+                role, applied: role,
             });
+            if !is_console {
+                self.push_scope_stack(&scope, view);
+            }
         });
     }
 
@@ -270,9 +379,11 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 // game focus is not permission to replay an old correction.
                 self.returning = None;
                 self.launcher_focused = true;
+                self.last_focused = Some(view);
                 for w in self.mapped.values_mut() {
-                    if w.self_unset_pending {
+                    if w.self_unset_pending || w.focus_promote_pending {
                         w.self_unset_pending = false;
+                        w.focus_promote_pending = false;
                         w.applied = Some(SurfaceRole::Main);
                     }
                     w.covered = None;
@@ -286,13 +397,16 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         // A process may not yet be inside its final launch scope at map time.
         // A later real surface gets exactly the same ownership checks as a new one.
         let late_map = !self.mapped.contains_key(&view.id)
-            && matches!(change, "floating" | "title" | "fullscreen_mode")
+            && matches!(change, "floating" | "title" | "fullscreen_mode" | "focus")
             && surface_role(window).is_some();
         // Sparse IPC events do not overwrite the last measured geometry. But a
         // positive placeholder observation invalidates even an existing lease.
         if matches!(change, "focus" | "fullscreen_mode")
             && let Some(w) = self.mapped.get_mut(&view.id).filter(|w| w.view == view)
         {
+            if window["shell"].is_string() {
+                w.xwayland = window["shell"] == "xwayland";
+            }
             if is_placeholder_surface(window) {
                 w.placeholder = true;
             } else if size(&window["rect"]).is_some() {
@@ -301,21 +415,36 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         }
         match if late_map { "new" } else { change } {
             "new" => {
-                self.mapped.remove(&view.id);
+                if let Some(prev) = self.mapped.remove(&view.id) {
+                    self.remove_scope_stack(&prev.process.scope, prev.view.id);
+                }
                 if self.mapped.len() >= MAX_WINDOWS {
                     return None;
                 }
                 let process = (self.identify)(view.pid)?;
                 let role = owned_role(window, &process, self.launcher);
                 let is_fullscreen = window["fullscreen_mode"] == 1;
-                if is_fullscreen {
+                if is_fullscreen || change == "focus" {
                     self.launcher_focused = false;
+                }
+                if change == "focus" {
+                    self.last_focused = Some(view);
                 }
                 let covered = self
                     .mapped
                     .values()
                     .find(|w| w.fullscreen && !w.process.console && w.process.scope == process.scope)
                     .map(|w| w.view);
+                let placeholder = is_placeholder_surface(window);
+                let xwayland = window["shell"] == "xwayland";
+                let pending_size = !is_fullscreen
+                    && !process.console
+                    && !placeholder
+                    && role.is_none()
+                    && size(&window["rect"]).is_none()
+                    && matches!(window["shell"].as_str(), Some("xdg_shell" | "xwayland"));
+                let scope = process.scope.clone();
+                let is_console = process.console;
                 self.mapped.insert(
                     view.id,
                     Mapped {
@@ -326,23 +455,30 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                         ever_fullscreen: is_fullscreen,
                         repromote_count: 0,
                         self_unset_pending: false,
+                        focus_promote_attempts: 0,
+                        last_focus_promote: None,
+                        focus_promote_pending: false,
                         covered,
                         corrected: false,
                         split_spent: false,
                         split_requested: None,
-                        placeholder: is_placeholder_surface(window), role,
+                        placeholder,
+                        pending_size,
+                        xwayland,
+                        role,
                         applied: if is_fullscreen { role } else { None },
                     },
                 );
+                if !is_console {
+                    self.push_scope_stack(&scope, view);
+                }
                 if !is_fullscreen {
                     if let Some(role) = role {
                         return Some(role.reason(view));
                     }
                     // A new X11 event may precede its first geometry. Only a
                     // fully identified, correctly sized fresh tree can promote.
-                    if window["shell"] == "xwayland" && window["rect"].is_null()
-                        && self.mapped.get(&view.id).is_some_and(|w| !w.process.console)
-                    {
+                    if xwayland && window["rect"].is_null() && !is_console {
                         return Some(Reason::PromoteGameFullscreen { game: view });
                     }
                 }
@@ -359,26 +495,116 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     // fullscreen when it receives focus right after.
                     return None;
                 }
+                let prev_focused = self.last_focused.replace(view);
                 let from_launcher = std::mem::take(&mut self.launcher_focused);
+                let mut promote_pending_size = false;
+                let mut should_promote_focus = false;
+                if let Some((scope, pending, can_focus_promote)) =
+                    self.mapped.get(&view.id).filter(|w| w.view == view && !w.process.console).map(|w| {
+                        let scope = w.process.scope.clone();
+                        let pending = w.pending_size && size(&window["rect"]).is_some();
+                        let fresh_unapplied_main = w.applied.is_none()
+                            && w.role == Some(SurfaceRole::Main)
+                            && now.saturating_duration_since(w.mapped) < FOCUS_PROMOTE_COOLDOWN;
+                        let is_main = owned_role(window, &w.process, self.launcher)
+                            == Some(SurfaceRole::Main);
+                        let has_other_real_sibling = self.mapped.values().any(|other| {
+                            other.view.id != view.id
+                                && other.process.scope == scope
+                                && Self::effective_role(other).is_some()
+                        });
+                        let self_unset_exhausted_solo = w.ever_fullscreen
+                            && w.repromote_count >= MAX_SELF_UNSET_REPROMOTES
+                            && !has_other_real_sibling;
+                        let cooldown_ok = w.last_focus_promote.is_none_or(|last| {
+                            now.saturating_duration_since(last) >= FOCUS_PROMOTE_COOLDOWN
+                        });
+                        let can_focus_promote = !from_launcher
+                            && !pending
+                            && !fresh_unapplied_main
+                            && prev_focused != Some(view)
+                            && window["fullscreen_mode"] == 0
+                            && !w.placeholder
+                            && !w.self_unset_pending
+                            && !self_unset_exhausted_solo
+                            && is_main
+                            && w.focus_promote_attempts < MAX_FOCUS_PROMOTE_ATTEMPTS
+                            && cooldown_ok;
+                        (scope, pending, can_focus_promote)
+                    })
+                {
+                    self.touch_scope_stack(&scope, view);
+                    promote_pending_size = pending;
+                    should_promote_focus = can_focus_promote;
+                }
                 if from_launcher && window["fullscreen_mode"] == 0
                     && self.owned_parked_game(view).is_some()
                 {
                     self.mapped.get_mut(&view.id)?.fullscreen = false;
                     return Some(Reason::RefocusGame { game: view });
                 }
+                if promote_pending_size && self.still_owned(view).is_some() {
+                    if let Some(reason) = self.sized_event(view, window) {
+                        return Some(reason);
+                    }
+                }
+                if should_promote_focus && self.still_owned(view).is_some() {
+                    let w = self.mapped.get_mut(&view.id)?;
+                    w.fullscreen = false;
+                    w.role = Some(SurfaceRole::Main);
+                    w.applied = None;
+                    w.focus_promote_attempts += 1;
+                    w.last_focus_promote = Some(now);
+                    w.focus_promote_pending = true;
+                    return Some(Reason::PromoteGameFullscreen { game: view });
+                }
                 return None;
             }
             "fullscreen_mode" => {
-                let previous = self.mapped.get_mut(&view.id).filter(|w| w.view == view)?;
-                if window["fullscreen_mode"] == 1 {
-                    previous.split_requested = None;
-                    previous.self_unset_pending = false;
-                    previous.fullscreen = true;
-                    previous.ever_fullscreen = true;
-                    previous.role = owned_role(window, &previous.process, self.launcher).or(previous.role);
-                    previous.applied = previous.role;
-                    self.launcher_focused = false;
-                    self.returning = None;
+                let scope_if_fs = {
+                    let previous = self.mapped.get_mut(&view.id).filter(|w| w.view == view)?;
+                    if window["fullscreen_mode"] == 1 {
+                        previous.split_requested = None;
+                        previous.self_unset_pending = false;
+                        previous.focus_promote_pending = false;
+                        previous.pending_size = false;
+                        previous.fullscreen = true;
+                        previous.ever_fullscreen = true;
+                        previous.role = owned_role(window, &previous.process, self.launcher).or(previous.role);
+                        previous.applied = previous.role;
+                        self.launcher_focused = false;
+                        self.returning = None;
+                        (!previous.process.console).then(|| previous.process.scope.clone())
+                    } else {
+                        // Global fullscreen is a different real mode; it breaks the
+                        // 1 -> 0 sequence. An incomplete event carries no mode change.
+                        if window["fullscreen_mode"] == 2 {
+                            previous.fullscreen = false;
+                            previous.self_unset_pending = false;
+                            previous.focus_promote_pending = false;
+                            return None;
+                        }
+                        if window["fullscreen_mode"] != 0 { return None; }
+                        let was_fullscreen = std::mem::replace(&mut previous.fullscreen, false);
+                        // A focused tiled client may drop its own fullscreen request well
+                        // after startup. Spend a bounded attempt only on a real 1 -> 0 edge.
+                        if allow_self_unset && was_fullscreen && previous.ever_fullscreen && !previous.process.console
+                            && !previous.placeholder && !self.launcher_focused && focused_tile(window)
+                            && owned_role(window, &previous.process, self.launcher) == Some(SurfaceRole::Main)
+                            && previous.repromote_count < MAX_SELF_UNSET_REPROMOTES
+                        {
+                            previous.repromote_count += 1;
+                            previous.self_unset_pending = true;
+                            previous.focus_promote_pending = false;
+                            previous.applied = None;
+                            return Some(Reason::PromoteGameFullscreen { game: view });
+                        }
+                        if let Some(reason) = self.sized_event(view, window) { return Some(reason); }
+                        None
+                    }
+                };
+                if let Some(scope) = scope_if_fs {
+                    self.touch_scope_stack(&scope, view);
                     // Once the interrupted game has recovered, closing its
                     // old companion must not undo a later user resize.
                     for other in self.mapped.values_mut().filter(|w| w.covered == Some(view)) {
@@ -387,41 +613,26 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     }
                     return None;
                 }
-                // Global fullscreen is a different real mode; it breaks the
-                // 1 -> 0 sequence. An incomplete event carries no mode change.
-                if window["fullscreen_mode"] == 2 {
-                    previous.fullscreen = false;
-                    previous.self_unset_pending = false;
+                if window["fullscreen_mode"] == 1 {
+                    for other in self.mapped.values_mut().filter(|w| w.covered == Some(view)) {
+                        other.covered = None;
+                        other.corrected = true;
+                    }
                     return None;
                 }
-                if window["fullscreen_mode"] != 0 { return None; }
-                let was_fullscreen = std::mem::replace(&mut previous.fullscreen, false);
-                // A focused tiled client may drop its own fullscreen request well
-                // after startup. Spend a bounded attempt only on a real 1 -> 0 edge.
-                if allow_self_unset && was_fullscreen && previous.ever_fullscreen && !previous.process.console
-                    && !previous.placeholder && !self.launcher_focused && focused_tile(window)
-                    && owned_role(window, &previous.process, self.launcher) == Some(SurfaceRole::Main)
-                    && previous.repromote_count < MAX_SELF_UNSET_REPROMOTES
-                {
-                    previous.repromote_count += 1;
-                    previous.self_unset_pending = true;
-                    previous.applied = None;
-                    return Some(Reason::PromoteGameFullscreen { game: view });
-                }
-                if let Some(reason) = self.sized_event(view, window) { return Some(reason); }
             }
             "close" => {
                 if self.mapped.get(&view.id)?.view != view { return None; }
                 let old = self.mapped.remove(&view.id)?;
-                if old.role.is_some() && !old.process.console {
-                    let remaining = self.mapped.values()
-                        .filter(|w| w.process.scope == old.process.scope && !w.process.console
-                            && !w.placeholder && self.still_owned(w.view).is_some())
-                        .filter_map(|w| Some((w.role?, w.mapped, w.view.id, w.view)))
-                        .max_by_key(|&(role, mapped, id, _)| (role == SurfaceRole::Main, mapped, id));
-                    if let Some((role, _, _, next)) = remaining {
+                self.remove_scope_stack(&old.process.scope, old.view.id);
+                if self.last_focused == Some(view) {
+                    self.last_focused = None;
+                }
+                if (old.role.is_some() || old.ever_fullscreen) && !old.process.console {
+                    if let Some((role, next, _, _)) = self.next_real_window_in_scope(&old.process.scope) {
                         let remaining = self.mapped.get_mut(&next.id)?;
                         remaining.self_unset_pending = false;
+                        remaining.focus_promote_pending = false;
                         remaining.applied = None;
                         return Some(role.reason(next));
                     }
@@ -463,8 +674,14 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
 
     fn sized_event(&mut self, view: View, node: &Value) -> Option<Reason> {
         let w = self.mapped.get_mut(&view.id).filter(|w| w.view == view)?;
+        if node["shell"].is_string() {
+            w.xwayland = node["shell"] == "xwayland";
+        }
         if node["rect"].is_object() {
             w.placeholder = is_placeholder_surface(node);
+            if size(&node["rect"]).is_some() {
+                w.pending_size = false;
+            }
             w.role = owned_role(node, &w.process, self.launcher);
         }
         let role = w.role?;
@@ -647,6 +864,8 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             Reason::PromoteGameFullscreen { game } | Reason::RevealGameWindow { game } => {
                 if let Some(w) = self.mapped.get_mut(&game.id) {
                     w.self_unset_pending = false;
+                    w.focus_promote_pending = false;
+                    w.pending_size = false;
                     w.role = reason.role();
                     w.applied = w.role;
                 }
@@ -736,12 +955,24 @@ fn is_harmless_refocus_companion<F: Fn(u32) -> Option<Process>>(
     if is_placeholder_surface(view) {
         return true;
     }
-    // An owned configuration window can remain open behind the actual game.
-    // An urgent bit is not focus and grants no ownership; recheck the tracked
-    // generation and its current role instead of trusting title/class.
-    watch.still_owned(key).is_some_and(|w| w.process.scope == game_scope
-        && (w.process.console || (w.role == Some(SurfaceRole::Launcher)
-            && owned_role(view, &w.process, watch.launcher) == Some(SurfaceRole::Launcher))))
+    // Any tracked, still-owned same-scope companion (console, launcher, dialog,
+    // or tiled Main sibling) may remain open behind the focused game window as
+    // long as it does not advertise a mismatched Steam AppID.
+    watch.still_owned(key).is_some_and(|w| {
+        if w.process.scope != game_scope {
+            return false;
+        }
+        if w.process.console {
+            return true;
+        }
+        let Some(id) = w.process.scope.rsplit('/').next().and_then(|u| launch_unit_id(u, watch.launcher)) else {
+            return false;
+        };
+        if steam_app_id(view).is_some_and(|label| label != id) {
+            return false;
+        }
+        matches!(view["shell"].as_str(), Some("xdg_shell" | "xwayland"))
+    })
 }
 
 fn raw_size(value: &Value) -> Option<(u64, u64)> {
@@ -750,6 +981,7 @@ fn raw_size(value: &Value) -> Option<(u64, u64)> {
 
 fn is_placeholder_surface(v: &Value) -> bool {
     if let Some((w, h)) = raw_size(&v["rect"])
+        && (w > 0 || h > 0)
         && (w <= 1 || h <= 1)
     {
         return true;
@@ -767,7 +999,7 @@ fn is_placeholder_surface(v: &Value) -> bool {
 pub(super) enum SurfaceRole { Launcher, Main }
 
 impl SurfaceRole {
-    fn reason(self, game: View) -> Reason {
+    pub(super) fn reason(self, game: View) -> Reason {
         match self {
             Self::Launcher => Reason::RevealGameWindow { game },
             Self::Main => Reason::PromoteGameFullscreen { game },
