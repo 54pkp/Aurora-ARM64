@@ -327,9 +327,30 @@ fn custom_card_file(root: &Path, account: u32, app: model::AppId, kind: CachedAr
         grid.push(segment);
         if !plain_dir(&grid) { return None; }
     }
-    ART_EXTS.into_iter().find_map(|ext| {
-        valid_game_art_with_pixel_gain(grid.join(format!("{app}{suffix}.{ext}")), kind, None, rejected)
-    })
+    let stem = format!("{app}{suffix}");
+    if let Some(found) = ART_EXTS.into_iter().find_map(|ext| {
+        valid_game_art_with_pixel_gain(grid.join(format!("{stem}.{ext}")), kind, None, rejected)
+    }) {
+        return Some(found);
+    }
+    // On case-sensitive Linux/Android filesystems, user-copied SteamGridDB
+    // overrides may carry uppercase extensions (e.g. `70300p.PNG`). Perform a
+    // bounded deterministic scan of the owner's grid folder only when the
+    // direct lowercase probe missed (on case-insensitive Windows, the direct
+    // probe already matched the file and a second scan would alias `rejected`).
+    if cfg!(windows) {
+        return None;
+    }
+    let mut matched: Vec<std::path::PathBuf> = grid.read_dir().ok()?.take(256).flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_stem().and_then(|s| s.to_str()) == Some(stem.as_str())
+                && path.extension().and_then(|e| e.to_str())
+                    .is_some_and(|ext| ART_EXTS.iter().any(|allowed| allowed.eq_ignore_ascii_case(ext)))
+        })
+        .collect();
+    matched.sort_unstable();
+    matched.into_iter().find_map(|path| valid_game_art_with_pixel_gain(path, kind, None, rejected))
 }
 
 #[cfg(test)]
@@ -467,11 +488,19 @@ fn cached_game_file_ordered(
     selected
         .or_else(|| {
             // Steam's generated portrait is separate from its authored capsules.
-            // Keep it last, but look in the same bounded app/hash folders.
-            if !safe_dir || !matches!(kind, CachedArtwork::Portrait) { return None; }
+            // Keep it last, probing the bounded app/hash folders first and then
+            // legacy flat `{app}_portrait*.png` files in librarycache.
+            if !matches!(kind, CachedArtwork::Portrait) { return None; }
             let generated = |filename: &str| {
-                std::iter::once(dir.as_path()).chain(hashes.iter().map(|p| p.as_path()))
-                    .find_map(|folder| valid_game_art_with_pixel_gain(folder.join(filename), kind, None, rejected))
+                let nested = if safe_dir {
+                    std::iter::once(dir.as_path()).chain(hashes.iter().map(|p| p.as_path()))
+                        .find_map(|folder| valid_game_art_with_pixel_gain(folder.join(filename), kind, None, rejected))
+                } else {
+                    None
+                };
+                nested.or_else(|| {
+                    valid_game_art_with_pixel_gain(cache.join(format!("{app}_{filename}")), kind, None, rejected)
+                })
             };
             (localized && !lang.eq_ignore_ascii_case("english"))
                 .then(|| generated(&format!("portrait_{lang}.png"))).flatten()
@@ -642,7 +671,6 @@ pub(in super::super) fn portrait_urls(
 }
 
 /// Featured landscape art: only the same game's validated header, local first.
-#[allow(dead_code)] // The Home painter switches to this API when both changes are integrated.
 pub(in super::super) fn header_urls(
     ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId, rect: Rect,
 ) -> Vec<String> {
@@ -1700,10 +1728,105 @@ mod tests {
         save(&dir.join(&hash_b), 512, 512);
         assert!(album_file(tmp.path(), 44, &[]).unwrap().ends_with(&hash_b));
         save(&dir.join("album_cover.png"), 256, 256);
-        assert!(
+        assert_eq!(
             album_file(tmp.path(), 44, &[])
                 .unwrap()
-                .ends_with("/album_cover.png")
+                .ends_with("/album_cover.png"),
+            true
         );
+    }
+
+    #[test]
+    fn tb0_audit_all_four_localized_hash_override_and_generated_portrait_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let app = 70300;
+        let cache = root.join("appcache/librarycache");
+        let app_dir = cache.join(app.to_string());
+        let hash40 = "0123456789abcdef0123456789abcdef01234567";
+        let hash_dir = app_dir.join(hash40);
+        let grid_owner = root.join("userdata/7/config/grid");
+        let grid_other = root.join("userdata/9/config/grid");
+        for dir in [&hash_dir, &grid_owner, &grid_other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let portrait_1x = image::RgbImage::new(30, 45);
+        let portrait_2x = image::RgbImage::new(60, 90);
+        let wide = image::RgbImage::new(92, 43);
+        let empty = Default::default();
+
+        // Path 4a: Legacy flat generated portrait works even before app_dir contains portraits.
+        let flat_gen_zh = cache.join(format!("{app}_portrait_schinese.png"));
+        let flat_gen = cache.join(format!("{app}_portrait.png"));
+        portrait_1x.save(&flat_gen).unwrap();
+        assert_eq!(
+            card_file_with_tiers(root, 7, app, CachedArtwork::Portrait, "schinese", &empty, true, &[]),
+            file_url(flat_gen.clone())
+        );
+        portrait_1x.save(&flat_gen_zh).unwrap();
+        assert_eq!(
+            card_file_with_tiers(root, 7, app, CachedArtwork::Portrait, "schinese", &empty, true, &[]),
+            file_url(flat_gen_zh.clone())
+        );
+
+        // Path 1 + 2: `<40-hex-hash>` localized `_schinese` portrait & header outrank generated & English.
+        let en_portrait = app_dir.join("library_600x900_english.jpg");
+        let zh_portrait_1x = hash_dir.join("library_600x900_schinese.jpg");
+        let zh_portrait_2x = hash_dir.join("library_capsule_schinese_2x.jpg");
+        let zh_header_2x = hash_dir.join("header_schinese_2x.jpg");
+        portrait_1x.save(&en_portrait).unwrap();
+        portrait_1x.save(&zh_portrait_1x).unwrap();
+        portrait_2x.save(&zh_portrait_2x).unwrap();
+        wide.save(&zh_header_2x).unwrap();
+        assert_eq!(
+            card_file_with_tiers(root, 7, app, CachedArtwork::Portrait, "schinese", &empty, false, &[]),
+            file_url(zh_portrait_1x.clone())
+        );
+        assert_eq!(
+            card_file_with_tiers(root, 7, app, CachedArtwork::Portrait, "schinese", &empty, true, &[]),
+            file_url(zh_portrait_2x.clone())
+        );
+        assert_eq!(
+            card_file_with_tiers(root, 7, app, CachedArtwork::Header, "schinese", &empty, true, &[]),
+            file_url(zh_header_2x.clone())
+        );
+
+        // Path 3: `userdata/<account>/config/grid/<appid>p` custom override (incl. uppercase ext)
+        // takes priority ONLY for that account and strictly rejects wrong aspect shapes.
+        let custom_upper = grid_owner.join(format!("{app}p.PNG"));
+        wide.save(&custom_upper).unwrap(); // landscape decoy must be rejected for portrait slot
+        assert_eq!(
+            card_file_with_tiers(root, 7, app, CachedArtwork::Portrait, "schinese", &empty, true, &[]),
+            file_url(zh_portrait_2x.clone())
+        );
+        portrait_2x.save(&custom_upper).unwrap();
+        let chosen_custom =
+            card_file_with_tiers(root, 7, app, CachedArtwork::Portrait, "schinese", &empty, true, &[])
+                .expect("custom portrait override");
+        let expected_custom = file_url(custom_upper).unwrap();
+        assert!(
+            chosen_custom.eq_ignore_ascii_case(&expected_custom),
+            "expected custom override {expected_custom}, got {chosen_custom}"
+        );
+        // Account isolation: account 9 must NEVER see account 7's override.
+        assert_eq!(
+            card_file_with_tiers(root, 9, app, CachedArtwork::Portrait, "schinese", &empty, true, &[]),
+            file_url(zh_portrait_2x)
+        );
+        // Rejected custom override falls back cleanly to localized hash cache.
+        let rejected = [chosen_custom];
+        assert_eq!(
+            card_file_with_tiers(root, 7, app, CachedArtwork::Portrait, "schinese", &empty, false, &rejected),
+            file_url(zh_portrait_1x)
+        );
+
+        // Path 4b: CDN fallback chain always terminates on `portrait.png?v=2` for portraits only.
+        let remote_portrait = model::art::capsule_for_locale(app, "schinese", true);
+        let portrait_chain = model::art::candidate_urls(&remote_portrait).unwrap();
+        assert!(portrait_chain[portrait_chain.len() - 2].ends_with(&format!("/{app}/portrait.png?v=2")));
+        assert!(portrait_chain[portrait_chain.len() - 1].ends_with(&format!("/{app}/portrait.png?v=2")));
+        let remote_header = model::art::header_for_locale(app, "schinese", true);
+        let header_chain = model::art::candidate_urls(&remote_header).unwrap();
+        assert!(header_chain.iter().all(|u| !u.contains("portrait.png")));
     }
 }

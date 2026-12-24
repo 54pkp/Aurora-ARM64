@@ -3298,8 +3298,11 @@ pub mod art {
             let mut parts = locale.split(['_', '-']);
             let language = parts.next()?;
             // Steam provides hero_blur as a separate slot, not a language of
-            // the clear Hero. Don't let a declared/cache path conflate them.
-            if role == "library_hero.jpg" && language.eq_ignore_ascii_case("blur") {
+            // the clear Hero. Don't let a declared/cache path conflate them
+            // regardless of whether blur precedes or follows the locale token.
+            if role == "library_hero.jpg"
+                && locale.split(['_', '-']).any(|part| part.eq_ignore_ascii_case("blur"))
+            {
                 return None;
             }
             (locale.len() <= 32 && !language.is_empty()
@@ -3836,6 +3839,73 @@ pub mod art {
             for url in urls.iter().skip(2) {
                 assert_eq!(slot(url.rsplit('/').next().unwrap()), role);
             }
+        }
+
+        #[test]
+        fn tb0_audit_schinese_40hex_hero_blur_and_portrait_v2_cache_busting() {
+            let id = 4_012_052_902;
+            let hash = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+            assert_eq!(hash.len(), 40);
+            // Localized blur tokens in either order must never collide with clear Hero.
+            for bad_blur in [
+                "library_hero_blur.jpg",
+                "library_hero_blur_schinese.jpg",
+                "library_hero_schinese_blur.jpg",
+                "library_hero_2x_blur.jpg",
+            ] {
+                assert_eq!(catalog_slot(&format!("{hash}/{bad_blur}")), None, "{bad_blur}");
+            }
+            let rows = [
+                ("schinese", format!("{hash}/library_600x900_schinese.jpg"), false),
+                ("schinese", format!("{hash}/library_capsule_schinese_2x.jpg"), true),
+                ("english", format!("{hash}/library_600x900_english.jpg"), false),
+                ("schinese", format!("{hash}/header_schinese_2x.jpg"), true),
+                ("schinese", format!("{hash}/library_hero_schinese.jpg"), false),
+                ("schinese", format!("{hash}/library_hero_schinese_blur.jpg"), false),
+            ]
+            .map(|(language, path, double_density)| CatalogPath {
+                language: language.into(),
+                path,
+                double_density,
+                store_asset_mtime: Some(1_735_000_000),
+            });
+            replace_catalog(std::iter::once((id, rows.as_slice())), || "schinese");
+            let cap_2x = capsule_for_locale(id, "schinese", true);
+            let cap_1x = capsule_for_locale(id, "schinese", false);
+            let hdr_2x = header_for_locale(id, "schinese", true);
+            let hero_zh = hero_for_locale(id, "schinese");
+            let hero_unlisted = hero_for_locale(id + 1, "schinese");
+            replace_catalog(std::iter::once((id, &[][..])), || "english");
+
+            let (slot_2x, urls_2x) = candidate_urls_with_slot(&cap_2x).unwrap();
+            assert_eq!(slot_2x, PORTRAIT);
+            assert_eq!(urls_2x[0], format!("{ASSETS}/{id}/{hash}/library_capsule_schinese_2x.jpg?t=1735000000"));
+            assert_eq!(urls_2x[1], format!("{ASSETS}/{id}/{hash}/library_600x900_schinese.jpg?t=1735000000"));
+            assert_eq!(urls_2x[2], format!("{ASSETS}/{id}/{hash}/library_600x900_english.jpg?t=1735000000"));
+            assert_eq!(urls_2x[3], format!("{ASSETS}/{id}/{PORTRAIT}?t=1735000000"));
+            assert_eq!(urls_2x[4], format!("{CDN}/{id}/{PORTRAIT}"));
+            // `portrait.png?v=2` retains exact `?v=2` cache-busting (never double-`?` with `?t=`).
+            assert_eq!(urls_2x[5], format!("{ASSETS}/{id}/portrait.png?v=2"));
+            assert_eq!(urls_2x[6], format!("{CDN}/{id}/portrait.png?v=2"));
+            assert!(urls_2x.iter().all(|u| u.matches('?').count() <= 1));
+
+            let urls_1x = candidate_urls(&cap_1x).unwrap();
+            assert_eq!(urls_1x[0], format!("{ASSETS}/{id}/{hash}/library_600x900_schinese.jpg?t=1735000000"));
+            assert_eq!(urls_1x[1], format!("{ASSETS}/{id}/{hash}/library_capsule_schinese_2x.jpg?t=1735000000"));
+
+            let (hdr_slot, hdr_urls) = candidate_urls_with_slot(&hdr_2x).unwrap();
+            assert_eq!(hdr_slot, "header.jpg");
+            assert_eq!(hdr_urls[0], format!("{ASSETS}/{id}/{hash}/header_schinese_2x.jpg?t=1735000000"));
+            assert!(hdr_urls.iter().all(|u| !u.contains("portrait.png")));
+
+            let (hero_slot, hero_urls) = candidate_urls_with_slot(&hero_zh).unwrap();
+            assert_eq!(hero_slot, "library_hero.jpg");
+            assert_eq!(hero_urls, [
+                format!("{ASSETS}/{id}/{hash}/library_hero_schinese.jpg?t=1735000000"),
+                format!("{ASSETS}/{id}/library_hero.jpg?t=1735000000"),
+                format!("{CDN}/{id}/library_hero.jpg"),
+            ]);
+            assert_eq!(hero_unlisted, hero(id + 1));
         }
     }
 

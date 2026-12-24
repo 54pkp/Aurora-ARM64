@@ -8,6 +8,258 @@ const RECENTS_PORTRAIT_WIDTH: f32 = 144.0;
 const RECENTS_GUTTER_VW: f32 = 0.024;
 const LOWER_TABS_GAP: f32 = 8.0;
 const POPULATED_TAB_BOTTOM_PAD: f32 = 24.0;
+// Official SteamOS 1080p Home viewport reference (`home.topbar.default.layout.json`,
+// 1353.5 × 761.5 CSS @ DPR 1.42).
+const HOME_REF_CSS_W: f32 = 1353.5;
+const HOME_REF_CSS_H: f32 = 761.5;
+
+/// Single-DPR (`1.42×` at 1080p) Home CSS unit locked when standard text scale
+/// (`ui_text_scale_pct == 100`) is active, preventing `user_scale` double-scaling
+/// while preserving user accessibility scaling when `ui_text_scale_pct > 100`.
+#[allow(dead_code)]
+pub(crate) fn home_calibrated_css_unit(
+    screen: Rect,
+    view: Rect,
+    scale: f32,
+    pixels_per_point: f32,
+    ui_text_scale_pct: u8,
+) -> Option<f32> {
+    if ui_text_scale_pct != 100
+        || !primitives::rect_is_finite(screen)
+        || !primitives::rect_is_finite(view)
+        || !scale.is_finite()
+        || scale <= 0.0
+        || !pixels_per_point.is_finite()
+        || pixels_per_point <= 0.0
+    {
+        return None;
+    }
+    let width = view.width().min(screen.width());
+    let height = screen.height();
+    if width < 640.0 / pixels_per_point || height < 360.0 / pixels_per_point {
+        return None;
+    }
+    let css = (width / HOME_REF_CSS_W).min(height / HOME_REF_CSS_H);
+    (css.is_finite() && css > 0.0).then_some(css)
+}
+
+/// Official SteamOS Home calibrated carousel layout (`home.topbar.default.layout.json`):
+/// - Featured card 0: `[26.5, 406.0, 480.5, 224.5]` CSS (`682 × 319px` @ 1080p, `y=576..895`)
+/// - Portrait cards 1..: `146.0 × 219.5` CSS (`207 × 312px` @ 1080p, `y=580..892`),
+///   `4.5` CSS gap after featured, `10.5` CSS gap between portraits (`156.5` CSS = `222px` pitch).
+#[allow(dead_code)]
+pub(crate) fn compute_home_carousel_layout_calibrated(
+    screen: Rect,
+    viewport: Rect,
+    top_y: f32,
+    game_count: usize,
+    scroll_x: f32,
+    css: f32,
+) -> HomeCarouselLayout {
+    if !primitives::rect_is_finite(screen)
+        || !primitives::rect_is_finite(viewport)
+        || !top_y.is_finite()
+        || !css.is_finite()
+        || css <= 0.0
+    {
+        return compute_home_carousel_layout(viewport, top_y, game_count, scroll_x, 1.0);
+    }
+    let safe_scroll = if scroll_x.is_finite() { scroll_x.max(0.0) } else { 0.0 };
+    let scroll_y = viewport.top() - top_y;
+    let gutter = 26.5 * css;
+    let left_edge = viewport.left() + gutter;
+    let avail_w = (viewport.width() - 2.0 * gutter).max(1.0);
+
+    let featured_w = 480.5 * css;
+    let featured_h = 224.5 * css;
+    let portrait_w = 146.0 * css;
+    let portrait_h = 219.5 * css;
+    let first_gap = 4.5 * css;
+    let portrait_gap = 10.5 * css;
+
+    let min_top = top_y + 12.0 * css;
+    let strip_top = (screen.top() + 406.0 * css - scroll_y).max(min_top);
+    let portrait_top = strip_top + 2.5 * css;
+    let header_h = 24.0 * css;
+    let header_gap = 10.0 * css;
+    let header_rect = Rect::from_min_size(
+        pos2(left_edge, strip_top - header_gap - header_h),
+        vec2(avail_w, header_h),
+    );
+    let strip_rect = Rect::from_min_size(pos2(left_edge, strip_top), vec2(avail_w, featured_h));
+    // Reserve `45.5` CSS px beneath featured card (`630.5..676.0`) so lower tabs
+    // (`+8.0` CSS) land at `684.0..706.0` CSS (`y=971..1003px` @ 1080p).
+    let label_band_rect = Rect::from_min_size(
+        pos2(left_edge, strip_rect.bottom()),
+        vec2(avail_w, 45.5 * css),
+    );
+
+    if game_count == 0 {
+        return HomeCarouselLayout {
+            gutter,
+            card_gap: portrait_gap,
+            header_rect,
+            strip_rect,
+            featured_separator: None,
+            label_band_rect,
+            content_width: 0.0,
+            cards: Vec::new(),
+        };
+    }
+
+    let total_cards = game_count + 1;
+    let mut cards = Vec::with_capacity(total_cards);
+    let mut cursor_x = left_edge - safe_scroll;
+    for idx in 0..total_cards {
+        let is_featured_wide = idx == 0;
+        let is_go_to_library = idx == game_count;
+        let (w, h, y) = if is_featured_wide {
+            (featured_w, featured_h, strip_top)
+        } else {
+            (portrait_w, portrait_h, portrait_top)
+        };
+        cards.push(HomeCarouselCardLayout {
+            index: idx,
+            rect: Rect::from_min_size(pos2(cursor_x, y), vec2(w, h)),
+            is_featured_wide,
+            is_go_to_library,
+        });
+        cursor_x += w + if is_featured_wide { first_gap } else { portrait_gap };
+    }
+
+    let featured_separator = None;
+    let content_width =
+        featured_w + first_gap + (game_count as f32) * portrait_w + (game_count.saturating_sub(1) as f32) * portrait_gap;
+
+    HomeCarouselLayout {
+        gutter,
+        card_gap: portrait_gap,
+        header_rect,
+        strip_rect,
+        featured_separator,
+        label_band_rect,
+        content_width,
+        cards,
+    }
+}
+
+/// Shared SteamOS first-screen focused caption painter (`home.topbar.default.layout.json`
+/// nodes 24–26: title `18px/800` at `y=636.5`, play mark `10×10` `#59BF40` at `y=657.5`,
+/// playtime `12px/700` `white 50%` at `x=45, y=657`).
+#[allow(dead_code)]
+pub(crate) fn paint_home_captured_caption_shared(
+    p: &Painter,
+    card_origin_x: f32,
+    card_bottom_y: f32,
+    max_width: f32,
+    css: f32,
+    title: &str,
+    playtime_subtitle: Option<&str>,
+    alpha: f32,
+) {
+    if !css.is_finite() || css <= 0.0 || alpha <= 0.01 || max_width <= 1.0 {
+        return;
+    }
+    let title_x = card_origin_x + 3.0 * css;
+    let title_y = card_bottom_y + 6.0 * css;
+    paint::line(
+        p,
+        pos2(title_x, title_y),
+        Align2::LEFT_TOP,
+        title,
+        w::font_bold(18.0 * css),
+        SpPalette::HIGH_EMPHASIS.gamma_multiply(alpha),
+        max_width,
+    );
+    if let Some(sub) = playtime_subtitle.filter(|s| !s.is_empty()) {
+        let meta_y = card_bottom_y + 26.5 * css;
+        home_scene_paint::paint_home_play_triangle(
+            p,
+            pos2(title_x, meta_y + 6.0 * css),
+            css,
+            SpPalette::PLAY_GREEN.gamma_multiply(alpha),
+        );
+        let text_x = title_x + 15.5 * css;
+        let text_w = (max_width - 15.5 * css).max(1.0);
+        paint::line(
+            p,
+            pos2(text_x, meta_y),
+            Align2::LEFT_TOP,
+            sub,
+            w::font_bold(12.0 * css),
+            SpPalette::LABEL_SUBTEXT.gamma_multiply(alpha),
+            text_w,
+        );
+    }
+}
+
+/// Shared SteamOS first-screen lower 3-tab legend (`home.topbar.default.layout.json`
+/// nodes 64–70: `新情报速递` + blue unread dot `10×10`, `好友` + green `22px` online pill, `推荐`).
+#[allow(dead_code)]
+pub(crate) fn paint_home_lower_tabs_legend_shared(
+    p: &Painter,
+    center_x: f32,
+    center_y: f32,
+    css: f32,
+    labels: [&str; 3],
+    unread_news: bool,
+    online_friends: Option<usize>,
+) {
+    if !css.is_finite() || css <= 0.0 {
+        return;
+    }
+    let label_font = w::font_bold(12.0 * css);
+    let count_font = w::font_bold(12.0 * css);
+    let addon_gap = 8.0 * css;
+    let tab_gap = 26.0 * css;
+    let dot_d = 10.0 * css;
+    let badge_h = 22.0 * css;
+    let badge_pad = 5.5 * css;
+    let badge_icon = 16.0 * css;
+    let badge_icon_gap = 2.5 * css;
+
+    let label_galleys: [_; 3] = labels.map(|l| p.layout_no_wrap(l.to_owned(), label_font.clone(), Color32::PLACEHOLDER));
+    let count_galley = online_friends
+        .filter(|&n| n > 0)
+        .map(|n| p.layout_no_wrap(n.to_string(), count_font.clone(), Color32::PLACEHOLDER));
+    let badge_w = count_galley
+        .as_ref()
+        .map_or(0.0, |g| 2.0 * badge_pad + badge_icon + badge_icon_gap + g.size().x);
+
+    let widths = [
+        label_galleys[0].size().x + if unread_news { addon_gap + dot_d } else { 0.0 },
+        label_galleys[1].size().x + if badge_w > 0.0 { addon_gap + badge_w } else { 0.0 },
+        label_galleys[2].size().x,
+    ];
+    let total_w = widths[0] + widths[1] + widths[2] + 2.0 * tab_gap;
+    let mut x = center_x - total_w * 0.5;
+    let text_ink = Color32::from_rgb(169, 171, 174);
+
+    for (idx, galley) in label_galleys.into_iter().enumerate() {
+        let lw = galley.size().x;
+        let pos = Align2::LEFT_CENTER.anchor_size(pos2(x, center_y), galley.size()).min;
+        p.galley(pos, galley, text_ink);
+        let mut right = x + lw;
+        if idx == 0 && unread_news {
+            right += addon_gap;
+            p.circle_filled(pos2(right + dot_d * 0.5, center_y), dot_d * 0.5, Color32::from_rgb(23, 125, 198));
+        } else if idx == 1 && let Some(count) = count_galley.as_ref() {
+            right += addon_gap;
+            let badge = Rect::from_min_size(pos2(right, center_y - badge_h * 0.5), vec2(badge_w, badge_h));
+            p.rect_filled(badge, primitives::corner_radius(badge_h * 0.5), Color32::from_rgb(30, 86, 50));
+            let icon_center = pos2(badge.left() + badge_pad + 0.5 * badge_icon, center_y);
+            home_scene_paint::paint_home_friend_silhouettes(
+                p,
+                Rect::from_center_size(icon_center, vec2(badge_icon, badge_icon)),
+                Color32::from_rgb(169, 171, 174),
+            );
+            let count_x = badge.left() + badge_pad + badge_icon + badge_icon_gap;
+            let count_pos = Align2::LEFT_CENTER.anchor_size(pos2(count_x, center_y), count.size()).min;
+            p.galley(count_pos, count.clone(), Color32::from_rgb(187, 190, 193));
+        }
+        x += widths[idx] + tab_gap;
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct HomeCarouselCardLayout {

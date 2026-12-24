@@ -1,5 +1,308 @@
 //! Shared Steam Home image materials. Layout, asset ownership and input stay with the callers.
-use egui::{Color32, ColorImage, Mesh, Painter, Pos2, Rect, Shape, TextureId, Vec2, pos2, vec2};
+use egui::{Align2, Color32, ColorImage, CornerRadius, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureId, Vec2, pos2, vec2};
+
+const STEAMOS_COMPAT_BLUE: Color32 = Color32::from_rgb(25, 159, 255);
+const BADGE_LIGHT_INK: Color32 = Color32::from_rgb(220, 222, 223);
+const HOME_BACKPLATE_ORIGIN: Color32 = Color32::from_rgb(6, 10, 14);
+const HOME_BACKPLATE_EDGE: Color32 = Color32::from_rgb(14, 20, 27);
+
+/// Official SteamOS Home radial canvas (`sp.css:143:2778`):
+/// `radial-gradient(155.42% 100% at 0% 0%, #060a0e 0%, #0e141b 100%)`.
+#[allow(dead_code)]
+pub(crate) fn paint_home_radial_backplate(p: &Painter, bounds: Rect) {
+    if !bounds.is_finite() || !bounds.is_positive() {
+        return;
+    }
+    const N: u32 = 16;
+    let mix = |a: u8, b: u8, t: f32| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+    let mut mesh = Mesh::default();
+    for row in 0..=N {
+        for col in 0..=N {
+            let u = col as f32 / N as f32;
+            let v = row as f32 / N as f32;
+            let t = (u / 1.5542).hypot(v).min(1.0);
+            let color = Color32::from_rgb(
+                mix(HOME_BACKPLATE_ORIGIN.r(), HOME_BACKPLATE_EDGE.r(), t),
+                mix(HOME_BACKPLATE_ORIGIN.g(), HOME_BACKPLATE_EDGE.g(), t),
+                mix(HOME_BACKPLATE_ORIGIN.b(), HOME_BACKPLATE_EDGE.b(), t),
+            );
+            mesh.colored_vertex(bounds.min + vec2(bounds.width() * u, bounds.height() * v), color);
+            if row < N && col < N {
+                let a = row * (N + 1) + col;
+                mesh.add_triangle(a, a + 1, a + N + 2);
+                mesh.add_triangle(a, a + N + 2, a + N + 1);
+            }
+        }
+    }
+    p.add(mesh);
+}
+
+/// Focused Home featured capsule drop shadow (`home.topbar.default.layout.json` node 16:
+/// `box-shadow: 0px 12px 10px 0px rgba(0, 0, 0, 0.5)`).
+#[allow(dead_code)]
+pub(crate) fn paint_featured_card_shadow(p: &Painter, rect: Rect, css: f32) {
+    if !rect.is_finite() || !rect.is_positive() || !css.is_finite() || css <= 0.0 {
+        return;
+    }
+    for (expand_css, offset_y_css, alpha) in [
+        (10.0, 12.0, 26_u8),
+        (6.0, 11.0, 44_u8),
+        (2.5, 9.0, 68_u8),
+    ] {
+        let shadow = rect
+            .translate(vec2(0.0, offset_y_css * css))
+            .expand(expand_css * css);
+        p.rect_filled(shadow, CornerRadius::ZERO, Color32::from_black_alpha(alpha));
+    }
+}
+
+/// Official SteamOS focused card `.GamepadShine` / `ShowAsHovered` translucent
+/// specular overlay (`sp.css:504:3782`). Pure CSS white gradient, never tinted
+/// to any game-specific color.
+#[allow(dead_code)]
+pub(crate) fn paint_featured_card_shine(p: &Painter, rect: Rect) {
+    if !rect.is_finite() || !rect.is_positive() {
+        return;
+    }
+    let clip = rect.intersect(p.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let tl = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
+    let tr = Color32::from_rgba_unmultiplied(255, 255, 255, 9);
+    let bl = Color32::from_rgba_unmultiplied(255, 255, 255, 8);
+    let br = Color32::from_rgba_unmultiplied(255, 255, 255, 5);
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.left_top(), tl);
+    mesh.colored_vertex(rect.right_top(), tr);
+    mesh.colored_vertex(rect.right_bottom(), br);
+    mesh.colored_vertex(rect.left_bottom(), bl);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.with_clip_rect(clip).add(mesh);
+}
+
+fn home_even_odd_mesh(rect: Rect, viewbox: f32, contours: &[&[[f32; 2]]], color: Color32) -> Mesh {
+    let mut levels: Vec<f32> = contours.iter().flat_map(|c| c.iter().map(|v| v[1])).collect();
+    levels.sort_by(f32::total_cmp);
+    levels.dedup_by(|a, b| (*a - *b).abs() < 0.0001);
+    let x_at = |edge: ([f32; 2], [f32; 2]), y: f32| {
+        let (a, b) = edge;
+        a[0] + (b[0] - a[0]) * ((y - a[1]) / (b[1] - a[1]))
+    };
+    let mut mesh = Mesh::default();
+    for interval in levels.windows(2) {
+        let (lo, hi) = (interval[0], interval[1]);
+        let mid = (lo + hi) * 0.5;
+        let mut crossing = Vec::new();
+        for contour in contours {
+            for i in 0..contour.len() {
+                let (a, b) = (contour[i], contour[(i + 1) % contour.len()]);
+                if mid > a[1].min(b[1]) && mid < a[1].max(b[1]) {
+                    crossing.push((a, b));
+                }
+            }
+        }
+        crossing.sort_by(|a, b| x_at(*a, mid).total_cmp(&x_at(*b, mid)));
+        for pair in crossing.chunks_exact(2) {
+            let base = mesh.vertices.len() as u32;
+            for (x, y) in [
+                (x_at(pair[0], lo), lo),
+                (x_at(pair[1], lo), lo),
+                (x_at(pair[1], hi), hi),
+                (x_at(pair[0], hi), hi),
+            ] {
+                let x = x.clamp(0.0, viewbox);
+                let y = y.clamp(0.0, viewbox);
+                mesh.colored_vertex(
+                    rect.min + vec2(x * rect.width() / viewbox, y * rect.height() / viewbox),
+                    color,
+                );
+            }
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base, base + 2, base + 3);
+        }
+    }
+    mesh
+}
+
+fn paint_home_gamepad_mark(p: &Painter, slot: Rect, color: Color32) {
+    // Procedural vector gamepad silhouette with D-pad and face button cutouts
+    // in a 20x18 viewBox, matching SteamOS's full-controller-support badge.
+    const BODY: &[[f32; 2]] = &[
+        [4.2, 4.0], [15.8, 4.0], [17.4, 5.2], [18.8, 12.6], [18.2, 14.8],
+        [16.2, 15.0], [13.5, 11.8], [6.5, 11.8], [3.8, 15.0], [1.8, 14.8],
+        [1.2, 12.6], [2.6, 5.2],
+    ];
+    const DPAD_H: &[[f32; 2]] = &[[4.2, 7.3], [7.8, 7.3], [7.8, 8.7], [4.2, 8.7]];
+    const DPAD_V: &[[f32; 2]] = &[[5.3, 6.2], [6.7, 6.2], [6.7, 9.8], [5.3, 9.8]];
+    const BTN_A: &[[f32; 2]] = &[[13.4, 8.6], [14.8, 8.6], [14.8, 10.0], [13.4, 10.0]];
+    const BTN_B: &[[f32; 2]] = &[[14.8, 6.6], [16.2, 6.6], [16.2, 8.0], [14.8, 8.0]];
+    const BTN_X: &[[f32; 2]] = &[[12.0, 6.6], [13.4, 6.6], [13.4, 8.0], [12.0, 8.0]];
+    let side = slot.width().min(slot.height() * (20.0 / 18.0));
+    let target = Rect::from_center_size(slot.center(), vec2(side, side * (18.0 / 20.0)));
+    let contours: [&[[f32; 2]]; 6] = [BODY, DPAD_H, DPAD_V, BTN_A, BTN_B, BTN_X];
+    p.add(home_even_odd_mesh(target, 20.0, &contours, color));
+}
+
+fn paint_home_deck_verified_mark(p: &Painter, slot: Rect) {
+    // Radius-9 blue circle with transparent checkmark cutout in a 20x20 viewBox.
+    const CHECK: [[f32; 2]; 6] = [
+        [8.33342, 11.9222], [14.4945, 5.76667], [16.4556, 7.72779],
+        [8.33342, 15.8556], [3.26675, 10.7833], [5.22786, 8.82223],
+    ];
+    let circle: Vec<[f32; 2]> = (0..48)
+        .map(|i| {
+            let a = i as f32 * std::f32::consts::TAU / 48.0;
+            [10.0 + 9.0 * a.cos(), 10.0 + 9.0 * a.sin()]
+        })
+        .collect();
+    let side = slot.width().min(slot.height());
+    let square = Rect::from_center_size(slot.center(), vec2(side, side));
+    let contours: [&[[f32; 2]]; 2] = [&circle, &CHECK];
+    p.add(home_even_odd_mesh(square, 20.0, &contours, STEAMOS_COMPAT_BLUE));
+}
+
+/// Official bottom-right Home featured card compatibility pill
+/// (`home.topbar.default.layout.json` nodes 19–21: `[459, 605.5, 44.5, 21.5]` CSS
+/// inside `[26.5, 406, 480.5, 224.5]`, `rgba(0,0,0,0.7)`, radius `20px`).
+/// Only paints for verified live compatibility flags, never fabricated badges.
+#[allow(dead_code)]
+pub(crate) fn paint_home_compat_badge(
+    p: &Painter,
+    card: Rect,
+    css: f32,
+    controller_full: bool,
+    deck_verified: bool,
+) -> Option<Rect> {
+    if (!controller_full && !deck_verified)
+        || !card.is_finite()
+        || !card.is_positive()
+        || !css.is_finite()
+        || css <= 0.0
+    {
+        return None;
+    }
+    let pill_h = 21.5 * css;
+    let pill_w = if controller_full && deck_verified { 44.5 * css } else { 24.5 * css };
+    let inset = 3.5 * css;
+    if card.width() < pill_w + inset * 2.0 || card.height() < pill_h + inset * 2.0 {
+        return None;
+    }
+    let shell = Rect::from_min_size(
+        card.right_bottom() - vec2(pill_w + inset, pill_h + inset),
+        vec2(pill_w, pill_h),
+    );
+    let clip = card.intersect(p.clip_rect());
+    if !shell.intersect(clip).is_positive() {
+        return None;
+    }
+    let p = p.with_clip_rect(clip);
+    let radius = CornerRadius::same((pill_h * 0.5).round().clamp(1.0, 255.0) as u8);
+    p.rect_filled(shell, radius, Color32::from_black_alpha(179));
+    match (controller_full, deck_verified) {
+        (true, true) => {
+            let pad_rect = Rect::from_min_size(shell.min + vec2(3.5, 1.5) * css, vec2(20.0, 18.5) * css);
+            let check_rect = Rect::from_min_size(shell.min + vec2(25.5, 2.0) * css, vec2(17.5, 17.5) * css);
+            paint_home_gamepad_mark(&p, pad_rect, BADGE_LIGHT_INK);
+            paint_home_deck_verified_mark(&p, check_rect);
+        }
+        (true, false) => {
+            let pad_rect = Rect::from_center_size(shell.center(), vec2(20.0, 18.5) * css);
+            paint_home_gamepad_mark(&p, pad_rect, BADGE_LIGHT_INK);
+        }
+        (false, true) => {
+            let check_rect = Rect::from_center_size(shell.center(), vec2(17.5, 17.5) * css);
+            paint_home_deck_verified_mark(&p, check_rect);
+        }
+        (false, false) => unreachable!(),
+    }
+    Some(shell)
+}
+
+/// Official bottom-left circular count badge on Home carousel portrait cards
+/// (`home.topbar.default.layout.json` nodes 48 & 55: `20×20` CSS, 50% radius,
+/// `rgba(0,0,0,0.3)`, `0.704225px solid rgb(220,222,223)`).
+#[allow(dead_code)]
+pub(crate) fn paint_home_card_count_badge(p: &Painter, card: Rect, css: f32, count: usize) -> Option<Rect> {
+    if count == 0 || !card.is_finite() || !card.is_positive() || !css.is_finite() || css <= 0.0 {
+        return None;
+    }
+    let diam = 20.0 * css;
+    let rect = Rect::from_min_size(
+        pos2(card.left() + 3.0 * css, card.bottom() - 3.5 * css - diam),
+        vec2(diam, diam),
+    );
+    let clip = card.intersect(p.clip_rect());
+    if !rect.intersect(clip).is_positive() {
+        return None;
+    }
+    let p = p.with_clip_rect(clip);
+    p.circle(
+        rect.center(),
+        diam * 0.5,
+        Color32::from_black_alpha(77),
+        Stroke::new((0.704225 * css).max(0.75), BADGE_LIGHT_INK),
+    );
+    let label = if count > 99 { "99".to_owned() } else { count.to_string() };
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.0 * css),
+        BADGE_LIGHT_INK,
+    );
+    Some(rect)
+}
+
+/// Official SteamOS Home green play triangle on the focused playtime subtitle
+/// (`home.topbar.default.layout.json` node 25: `10×10` CSS, `rgb(89, 191, 64)`).
+#[allow(dead_code)]
+pub(crate) fn paint_home_play_triangle(p: &Painter, left_center: Pos2, css: f32, color: Color32) {
+    if !left_center.x.is_finite() || !left_center.y.is_finite() || !css.is_finite() || css <= 0.0 {
+        return;
+    }
+    let x = left_center.x + 0.8 * css;
+    let y = left_center.y;
+    p.add(Shape::convex_polygon(
+        vec![
+            pos2(x, y - 4.8 * css),
+            pos2(x + 8.4 * css, y),
+            pos2(x, y + 4.8 * css),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// Shared two-person silhouette for the Home "Friends" tab online count pill
+/// (`home.topbar.default.layout.json` node 68: `16×16` CSS).
+#[allow(dead_code)]
+pub(crate) fn paint_home_friend_silhouettes(p: &Painter, slot: Rect, color: Color32) {
+    if !slot.is_finite() || !slot.is_positive() {
+        return;
+    }
+    let at = |x, y| pos2(slot.left() + x * slot.width(), slot.top() + y * slot.height());
+    let person = |center: f32, head_y: f32, shoulder: f32, hem: f32, half: f32| {
+        p.circle_filled(at(center, head_y), 0.141 * slot.width(), color);
+        let outline = vec![
+            at(center - half, hem),
+            at(center - half, shoulder + 0.22),
+            at(center - 0.91 * half, shoulder + 0.13),
+            at(center - 0.64 * half, shoulder + 0.052),
+            at(center - 0.29 * half, shoulder + 0.009),
+            at(center, shoulder),
+            at(center + 0.29 * half, shoulder + 0.009),
+            at(center + 0.64 * half, shoulder + 0.052),
+            at(center + 0.91 * half, shoulder + 0.13),
+            at(center + half, shoulder + 0.22),
+            at(center + half, hem),
+        ];
+        p.add(Shape::convex_polygon(outline, color, Stroke::NONE));
+    };
+    person(0.765, 0.221, 0.459, 0.839, 0.209);
+    person(0.263, 0.270, 0.527, 0.900, 0.238);
+}
 
 /// BigArt's stage is viewport height minus 50 CSS pixels, independent of
 /// the footer and the actual art crop.
@@ -41,14 +344,8 @@ pub(crate) fn big_art_mesh(
         let point = origin + t * extent;
         pos2(point.x.clamp(0.0, 1.0), point.y.clamp(0.0, 1.0))
     };
-    // Both clients paint this exact Hero mesh. Place the gentle 75 CSS px
-    // top attenuation in the decoded art instead of a screen-wide black strip.
-    let top_gradient_h = (stage.width() * (75.0 / 1353.5)).min(stage.height() * 0.25);
-    let top_t = top_gradient_h / stage.height();
-    let top_alpha = STOPS[0].1 + (STOPS[1].1 - STOPS[0].1) * (top_t / STOPS[1].0);
-    let stops = [STOPS[0], (top_t, top_alpha), STOPS[1], STOPS[2], STOPS[3]];
     let mut mesh = Mesh::with_texture(id);
-    for pair in stops.windows(2) {
+    for pair in STOPS.windows(2) {
         let [(a, av), (b, bv)] = [pair[0], pair[1]];
         let steps = if av == bv { 1 } else { 16 };
         for step in 0..steps {
@@ -63,11 +360,10 @@ pub(crate) fn big_art_mesh(
             for vertex in &mut mesh.vertices[start..] {
                 let f = ((vertex.pos.y - stage.top()) / stage.height() - a) / (b - a);
                 let alpha = av + (bv - av) * f.clamp(0.0, 1.0);
-                let coverage = alpha * alpha * 255.0;
-                let y = vertex.pos.y - stage.top();
-                let lit = 0.5 + 0.5 * (y / top_gradient_h.max(f32::EPSILON)).clamp(0.0, 1.0);
-                let ink = (coverage * lit).round() as u8;
-                vertex.color = Color32::from_rgba_premultiplied(ink, ink, ink, coverage.round() as u8);
+                // Official SteamOS BigArt applies two stacked opacity masks
+                // (0.85 -> 1.0 over 0..25% stage height, then 1.0 -> 0.0 over
+                // 80..100%) without an extra 75px black top darkening strip.
+                vertex.color = Color32::from_white_alpha((alpha * alpha * 255.0).round() as u8);
             }
         }
     }
@@ -80,10 +376,11 @@ fn home_top_gradient_does_not_restart_at_the_clip() {
     let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 720.0));
     let clip = viewport.with_min_y(40.0);
     let mesh = big_art_mesh(TextureId::User(87), vec2(1920.0, 650.0), viewport, viewport, clip).unwrap();
-    let start = mesh.vertices.iter().find(|v| v.pos.y == 40.0).unwrap();
-    let end = mesh.vertices.iter().find(|v| (v.pos.y - 75.0).abs() < 0.01).unwrap();
-    assert!((f32::from(start.color.r()) / f32::from(start.color.a()) - (0.5 + 0.5 * 40.0 / 75.0)).abs() < 0.01);
-    assert_eq!(end.color.r(), end.color.a());
+    let start = mesh.vertices.iter().find(|v| (v.pos.y - 40.0).abs() < 0.01).unwrap();
+    let expected_alpha: f32 = 0.85 + 0.15 * ((40.0 / 720.0) / 0.25);
+    let expected_u8 = (expected_alpha * expected_alpha * 255.0).round() as u8;
+    assert_eq!(start.color.a(), expected_u8);
+    assert_eq!(start.color.r(), start.color.a(), "no extra top black darkening");
     assert!(mesh.vertices.iter().all(|v| clip.contains(v.pos)));
 }
 
@@ -104,7 +401,7 @@ pub(crate) fn snap_measured_card_origin(rect: Rect, dpr: f32) -> Rect {
 // then its transformed geometry; pad 4 sigma for transparent convolution.
 const GLOW_PAD: usize = 12;
 pub(crate) fn header_glow(size: [usize; 2], source: &[Color32]) -> Option<ColorImage> {
-    if size != [460, 215] || source.len() != 460*215 {
+    if !matches!(size, [460, 215] | [920, 430]) || source.len() != size[0] * size[1] {
         return None;
     }
     const X: usize = GLOW_PAD*2+10;
@@ -566,14 +863,49 @@ mod tests {
 
     #[test]
     fn home_header_glow_has_source_bound_color_and_transparent_padding() {
-        let source=vec![Color32::from_rgb(0,90,120);460*215];
-        let out=header_glow([460,215], &source).unwrap();
-        assert_eq!(out.size,[34,54]);
-        assert_eq!(out.pixels[0],Color32::TRANSPARENT);
-        let center=out.pixels[27*34+17];
-        assert!(center.a()>200 && center.b()>center.r() && center.g()>center.r());
-        assert!(header_glow([1,1], &[Color32::WHITE]).is_none());
-        assert!(header_glow([460,215], &[Color32::WHITE]).is_none());
+        let source = vec![Color32::from_rgb(0, 90, 120); 460 * 215];
+        let out = header_glow([460, 215], &source).unwrap();
+        assert_eq!(out.size, [34, 54]);
+        assert_eq!(out.pixels[0], Color32::TRANSPARENT);
+        let center = out.pixels[27 * 34 + 17];
+        assert!(center.a() > 200 && center.b() > center.r() && center.g() > center.r());
+        let source_2x = vec![Color32::from_rgb(0, 90, 120); 920 * 430];
+        let out_2x = header_glow([920, 430], &source_2x).unwrap();
+        assert_eq!(out_2x.size, [34, 54]);
+        assert_eq!(out_2x.pixels[27 * 34 + 17], center);
+        assert!(header_glow([1, 1], &[Color32::WHITE]).is_none());
+        assert!(header_glow([460, 215], &[Color32::WHITE]).is_none());
+    }
+
+    #[test]
+    fn home_compat_and_count_badges_match_steamos_bounds_and_skip_absent_flags() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let featured = Rect::from_min_size(pos2(26.5, 406.0), vec2(480.5, 224.5));
+        let portrait = Rect::from_min_size(pos2(981.0, 408.5), vec2(146.0, 219.5));
+        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(screen);
+            paint_home_radial_backplate(&p, screen);
+            paint_featured_card_shadow(&p, featured, 1.0);
+            paint_featured_card_shine(&p, featured);
+            assert!(paint_home_compat_badge(&p, featured, 1.0, false, false).is_none());
+            let both = paint_home_compat_badge(&p, featured, 1.0, true, true).unwrap();
+            assert!((both.left() - 459.0).abs() < 0.01);
+            assert!((both.top() - 605.5).abs() < 0.01);
+            assert!((both.width() - 44.5).abs() < 0.01);
+            assert!((both.height() - 21.5).abs() < 0.01);
+            let single = paint_home_compat_badge(&p, featured, 1.0, false, true).unwrap();
+            assert!(single.width() < both.width() && featured.contains_rect(single));
+            assert!(paint_home_card_count_badge(&p, portrait, 1.0, 0).is_none());
+            let count = paint_home_card_count_badge(&p, portrait, 1.0, 3).unwrap();
+            assert!((count.left() - 984.0).abs() < 0.01);
+            assert!((count.top() - 604.5).abs() < 0.01);
+            assert!((count.width() - 20.0).abs() < 0.01);
+            assert!((count.height() - 20.0).abs() < 0.01);
+        });
+        frame.textures_delta.clear();
+        assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
+            if m.vertices.iter().any(|v| v.color == STEAMOS_COMPAT_BLUE))));
     }
     #[test]
     fn home_footer_blurs_actual_scene_only_within_footer_clip() {

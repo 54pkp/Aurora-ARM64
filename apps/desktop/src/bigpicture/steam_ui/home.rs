@@ -406,6 +406,10 @@ pub(crate) fn draw(
     let reduced_motion =
         f.app.prefs.bigpicture_instant_menus || paint::is_reduced_motion_ctx(ui.ctx());
     let covered = home_covered(bp);
+    let (high_contrast, ui_text_scale_pct) = {
+        let acc = bp.settings.ensure_accessibility_loaded();
+        (acc.high_contrast, super::super::system::accessibility::clamp_ui_text_scale_pct(acc.ui_text_scale_pct))
+    };
     let odin_recents = gamepad_recents_enabled(
         f.view,
         ui.ctx().pixels_per_point(),
@@ -414,7 +418,7 @@ pub(crate) fn draw(
         covered,
         // The merged Decky setting also includes bright FPS-counter ink.
         // Home's rich layout, like the W20 chrome, follows actual UI contrast.
-        || bp.settings.ensure_accessibility_loaded().high_contrast,
+        || high_contrast,
     );
     // The active feed owns its bands, not the index of the focused game.
     let news_unit = if !covered && !bp.launch_dialog && bp.shortcut_picker.is_none()
@@ -422,7 +426,7 @@ pub(crate) fn draw(
         && model.active_tab == HomeTab::WhatsNew && model.show_whats_new && !model.carousel.is_empty() {
         gap16::NewsBands::picture_unit(f.view.width(), f.view.height(), f.s).filter(|&u|
             bp.is_steam_skin() && primitives::rect_is_finite(f.view)
-                && !bp.settings.ensure_accessibility_loaded().high_contrast
+                && !high_contrast
                 && 75.0 * u >= paint::MIN_HIT_TARGET_PX)
     } else { None };
     let (mut lb, mut rb) = (ui.is_enabled() && f.lb, ui.is_enabled() && f.rb);
@@ -436,14 +440,32 @@ pub(crate) fn draw(
     }
     let backdrop = if !f.app.prefs.bp_home_large_art || covered || bp.launch_dialog
         || bp.shortcut_picker.is_some()
-        || bp.settings.ensure_accessibility_loaded().high_contrast
+        || high_contrast
     {
         HomeBackdropStyle::Off
     } else {
         HomeBackdropStyle::Live
     };
+    let effective_odin = odin_recents || news_unit.is_some();
+    // Lock single 1.42x viewport CSS units when standard text scale (100%)
+    // is active, eliminating real-device user_scale double-inflation without
+    // overriding explicit user accessibility scaling (> 100%).
+    let calibrated_css = (effective_odin && !high_contrast && !covered).then(|| {
+        home_calibrated_css_unit(
+            ui.ctx().content_rect(),
+            f.view,
+            f.s,
+            ui.ctx().pixels_per_point(),
+            ui_text_scale_pct,
+        )
+    }).flatten();
+    let card_compat: Vec<(bool, bool)> = model.carousel.iter().map(|card| {
+        f.app.state.apps.as_ref()
+            .and_then(|apps| apps.get(&card.app_id))
+            .map_or((false, false), |app| (app.categories.contains(&28), app.deck == 3))
+    }).collect();
     let start = ui.is_enabled() && f.start;
-    draw_inner_with_art(
+    draw_inner_calibrated(
         bp,
         ui,
         HomeDrawInput {
@@ -458,7 +480,7 @@ pub(crate) fn draw(
                 GlyphFamily::Keyboard
             } else { glyph_family },
             reduced_motion,
-            odin_recents: odin_recents || news_unit.is_some(),
+            odin_recents: effective_odin,
         },
         model,
         backdrop,
@@ -466,6 +488,8 @@ pub(crate) fn draw(
         (!f.app.demo).then_some((
             &f.app.local.steam_root, f.app._rt.handle(), model::steam_id_to_account(f.app.state.steam_id),
         )),
+        calibrated_css,
+        &card_compat,
     )
 }
 
@@ -474,6 +498,7 @@ fn draw_inner(bp: &mut BigPicture, ui: &mut Ui, input: HomeDrawInput, model: &Ho
     draw_inner_with_art(bp, ui, input, model, HomeBackdropStyle::Off, None, None)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn draw_inner_with_art(
     bp: &mut BigPicture,
     ui: &mut Ui,
@@ -483,9 +508,25 @@ fn draw_inner_with_art(
     news_unit: Option<f32>,
     portrait_art: Option<gap15::PortraitArt<'_>>,
 ) -> (f32, Option<HomeAction>) {
+    draw_inner_calibrated(bp, ui, input, model, backdrop, news_unit, portrait_art, None, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_inner_calibrated(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    input: HomeDrawInput,
+    model: &HomeModel,
+    backdrop: HomeBackdropStyle,
+    news_unit: Option<f32>,
+    portrait_art: Option<gap15::PortraitArt<'_>>,
+    calibrated_css: Option<f32>,
+    card_compat: &[(bool, bool)],
+) -> (f32, Option<HomeAction>) {
     let s = primitives::sanitize_scale(input.scale);
     let view = input.view;
     let top = input.top;
+    let layout_css = calibrated_css.unwrap_or_else(|| super::chrome::home_css_unit(s));
     bp.steam_home_navigation = HomeNavigation {
         first_focus: model.carousel.first().map(|c| c.focus_id)
             .or_else(|| model.installed_ready.then(empty_go_to_library_id)),
@@ -504,16 +545,33 @@ fn draw_inner_with_art(
         None
     };
 
-    // Base SteamOS `#0e141b` canvas extending behind the `40px` Top Bar.
+    // Base SteamOS canvas extending behind the `40px` Top Bar: official
+    // radial `#060A0E -> #0E141B` gradient for calibrated SteamOS Home,
+    // retaining `#0E141B` on high-contrast/legacy paths.
     let header_h = super::chrome::header_height(view, s);
     let full_top = top - header_h;
     let min_canvas_h = (view.height() + header_h).max(760.0 * s);
     let canvas_rect = Rect::from_min_size(pos2(view.left(), full_top), vec2(view.width(), min_canvas_h));
-    ui.painter()
-        .rect_filled(canvas_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+    if input.odin_recents && home_visuals_enabled(bp, ui) {
+        home_scene_paint::paint_home_radial_backplate(ui.painter(), canvas_rect);
+    } else {
+        ui.painter()
+            .rect_filled(canvas_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+    }
 
     let carousel_pos = bp.scroller("steam-home-carousel").pos;
-    let layout = compute_home_carousel_layout(view, top, model.carousel.len(), carousel_pos, s);
+    let layout = if let Some(css) = calibrated_css.filter(|_| input.odin_recents) {
+        compute_home_carousel_layout_calibrated(
+            ui.ctx().content_rect(),
+            view,
+            top,
+            model.carousel.len(),
+            carousel_pos,
+            css,
+        )
+    } else {
+        compute_home_carousel_layout(view, top, model.carousel.len(), carousel_pos, s)
+    };
     let strip_avail_w = (view.width() - 2.0 * layout.gutter).max(1.0);
 
     // 2. An empty recent-games strip must not hide independent news/friends/recommendations.
@@ -526,7 +584,7 @@ fn draw_inner_with_art(
             action = Some(empty_action);
         }
         let tab_top = top + 288.0 * s + (44.0 * s).max(paint::MIN_HIT_TARGET_PX) * 0.5;
-        return draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, None);
+        return draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, None, calibrated_css);
     }
 
 
@@ -601,7 +659,7 @@ fn draw_inner_with_art(
     }
 
     let hero = home_scene_paint::big_art_stage(
-        view, full_top, ui.ctx().content_rect().height(), super::chrome::home_css_unit(s),
+        view, full_top, ui.ctx().content_rect().height(), layout_css,
     );
     // Reserve the layer now but bind the image after the lower Home regions
     // have registered pointer focus too. A tab hover must not paint a stale
@@ -621,14 +679,17 @@ fn draw_inner_with_art(
         home_scene_paint::snap_measured_card_origin(rect, density)
     } else { rect };
     let mut measured_header = None;
-    if show_heading || news_heading.is_some() {
+    // Official SteamOS populated Home at scroll zero has NO floating
+    // "Recent Games" watermark over the Hero; only show during startup,
+    // scrolled view, or non-calibrated legacy presentation.
+    if show_heading {
         paint::line(
             ui.painter(),
             layout.header_rect.left_center(),
             Align2::LEFT_CENTER,
             t!("Recent Games|home"),
-            news_heading.map_or_else(|| w::font_bold(20.0 * s), |u| w::font_semibold(34.0*u)),
-            if news_heading.is_some() { Color32::from_rgb(181,183,186) } else { SpPalette::HIGH_EMPHASIS },
+            w::font_bold(20.0 * s),
+            SpPalette::HIGH_EMPHASIS,
             layout.header_rect.width(),
         );
     }
@@ -693,7 +754,7 @@ fn draw_inner_with_art(
                 .ctx()
                 .animate_bool_with_time(focus_id.with("sp-carousel-glow"), false, glow_dur);
             let max_glow = if card_layout.is_featured_wide { 0.35 } else { 0.50 };
-            let _ = paint_carousel_game_capsule_with_art(
+            let shown = paint_carousel_game_capsule_with_art(
                 ui,
                 measured_card_rect(card_layout.rect),
                 card,
@@ -707,6 +768,14 @@ fn draw_inner_with_art(
                 s,
                 portrait_art,
             );
+            if odin_resting && !card_layout.is_featured_wide && card.friends_playing > 0 {
+                home_scene_paint::paint_home_card_count_badge(
+                    ui.painter(),
+                    shown,
+                    layout_css,
+                    card.friends_playing,
+                );
+            }
         }
     }
 
@@ -737,9 +806,13 @@ fn draw_inner_with_art(
             } else {
                 card_layout.rect
             };
+            let painted_target = measured_card_rect(art_rect);
+            if odin_resting && card_layout.is_featured_wide {
+                home_scene_paint::paint_featured_card_shadow(ui.painter(), painted_target, layout_css);
+            }
             let shown = paint_carousel_game_capsule_with_art(
                 ui,
-                measured_card_rect(art_rect),
+                painted_target,
                 card,
                 home_capsule_art(card_layout.is_featured_wide, odin_resting),
                 hit,
@@ -751,11 +824,36 @@ fn draw_inner_with_art(
                 s,
                 portrait_art,
             );
+            if odin_resting && card_layout.is_featured_wide {
+                home_scene_paint::paint_featured_card_shine(ui.painter(), shown);
+            }
+            if let Some(&(controller_full, deck_verified)) = card_compat.get(card_layout.index)
+                && (controller_full || deck_verified)
+            {
+                home_scene_paint::paint_home_compat_badge(
+                    ui.painter(),
+                    shown,
+                    layout_css,
+                    controller_full,
+                    deck_verified,
+                );
+            }
+            if odin_resting && !card_layout.is_featured_wide && card.friends_playing > 0 {
+                home_scene_paint::paint_home_card_count_badge(
+                    ui.painter(),
+                    shown,
+                    layout_css,
+                    card.friends_playing,
+                );
+            }
             if let Some(u) = news_heading.filter(|_| card_layout.is_featured_wide) {
                 // Save the paint anchor only. Final focus is checked again
                 // after the lower regions have registered pointer focus.
-                measured_header = Some((card.app_id,
-                    shown.min + vec2(0.0, if density.is_finite() && density > 0.0 { 1.0 / density } else { 0.0 })));
+                measured_header = Some((
+                    card.app_id,
+                    shown.min + vec2(0.0, if density.is_finite() && density > 0.0 { 1.0 / density } else { 0.0 }),
+                    shown,
+                ));
                 ui.painter().rect_stroke(shown.expand(3.0*u), CornerRadius::ZERO,
                     Stroke::new(2.5*u, Color32::from_white_alpha(118)), StrokeKind::Outside);
                 bp.focus.hide_ring();
@@ -785,22 +883,31 @@ fn draw_inner_with_art(
                     HomeCaptionStyle::Legacy
                 };
                 paint_focused_carousel_label(
-                    ui.painter(), layout.label_band_rect, card_layout.rect,
-                    card, label_t, s, caption,
+                    ui.painter(),
+                    layout.label_band_rect,
+                    card_layout.rect,
+                    card,
+                    label_t,
+                    calibrated_css.unwrap_or(s),
+                    caption,
                 );
             }
         }
     }
 
-    let tab_top = layout.label_band_rect.bottom() + LOWER_TABS_GAP * s;
-    let result = draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, news_unit);
+    let tab_top = if let Some(css) = calibrated_css.filter(|_| input.odin_recents) {
+        layout.label_band_rect.bottom() + 0.0 * css
+    } else {
+        layout.label_band_rect.bottom() + LOWER_TABS_GAP * s
+    };
+    let result = draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, news_unit, calibrated_css);
     let mut glow_bound = false;
     let uri = hero_slot.and_then(|(painter, slot)| {
         let focus = bp.focus.current?;
         let app = model.carousel.iter().find(|card| card.focus_id == focus && card.app_id != 0)?.app_id;
         let glow = measured_header
             .filter(|(owner, ..)| *owner == app)
-            .and_then(|(_, origin)| live_header_glow(ui.ctx(), app, origin, super::chrome::home_css_unit(s)));
+            .and_then(|(_, origin, card_rect)| live_header_glow(ui, app, origin, layout_css, portrait_art, card_rect));
         glow_bound = glow.is_some();
         let urls = gap15::hero_urls(ui, portrait_art.map(|(root, rt, _)| (root, rt)), app);
         let mut shapes = Vec::with_capacity(2);
@@ -820,33 +927,10 @@ fn draw_inner_with_art(
     result
 }
 
-/// Local geometry for the quiet Odin Home friends badge. Draw silhouettes
-/// in the existing icon slot so count width and navigation stay unchanged.
+/// Local geometry for the quiet Odin Home friends badge. Delegates directly
+/// to the shared `home_scene_paint` helper (`HL_DRIFT = 0`).
 fn paint_odin_home_friend_silhouettes(p: &Painter, slot: Rect, color: Color32) {
-    let at = |x, y| pos2(
-        slot.left() + x * slot.width(),
-        slot.top() + y * slot.height(),
-    );
-    let person = |center: f32, head_y: f32, shoulder: f32, hem: f32, half: f32| {
-        p.circle_filled(at(center, head_y), 0.141 * slot.width(), color);
-        let outline = vec![
-            at(center - half, hem),
-            at(center - half, shoulder + 0.22),
-            at(center - 0.91 * half, shoulder + 0.13),
-            at(center - 0.64 * half, shoulder + 0.052),
-            at(center - 0.29 * half, shoulder + 0.009),
-            at(center, shoulder),
-            at(center + 0.29 * half, shoulder + 0.009),
-            at(center + 0.64 * half, shoulder + 0.052),
-            at(center + 0.91 * half, shoulder + 0.13),
-            at(center + half, shoulder + 0.22),
-            at(center + half, hem),
-        ];
-        p.add(egui::Shape::convex_polygon(outline, color, Stroke::NONE));
-    };
-    // The shorter figure sits slightly above and to the right.
-    person(0.765, 0.221, 0.459, 0.839, 0.209);
-    person(0.263, 0.270, 0.527, 0.900, 0.238);
+    home_scene_paint::paint_home_friend_silhouettes(p, slot, color);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1337,6 +1421,7 @@ fn draw_odin_home_tab_row(
     activated
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_lower_tabs(
     bp: &mut BigPicture,
     ui: &mut Ui,
@@ -1346,17 +1431,25 @@ fn draw_lower_tabs(
     strip_avail_w: f32,
     mut action: Option<HomeAction>,
     news_unit: Option<f32>,
+    calibrated_css: Option<f32>,
 ) -> (f32, Option<HomeAction>) {
     let view = input.view;
     let top = input.top;
     let s = primitives::sanitize_scale(input.scale);
+    let tab_s = calibrated_css
+        .filter(|_| input.odin_recents && !model.carousel.is_empty())
+        .map_or(s, |css| css * (1.50 / 1.42));
     let clip = ui.clip_rect();
     // 5. Lower Centered 3-Tab Strip (`What's New` / `Friends` / `Recommended`) flanked by `[LB]`/`[RB]`.
     let bands = news_unit.filter(|_| model.show_whats_new && !model.news.is_empty())
         .and_then(|u| gap16::NewsBands::fit(view.width(), u).map(|g| (u,g)));
     let content_w = bands.map_or_else(|| strip_avail_w.min(SpMetrics::CONTENT_MAX_WIDTH*s), |(_,g)| g.width);
     let content_left = bands.map_or(view.center().x-content_w*0.5, |(_,g)| view.left()+g.side);
-    let tab_bar_h = bands.map_or_else(|| home_tab_bar_height(s), |(_,g)| g.tab_h);
+    let tab_bar_h = if let Some(css) = calibrated_css.filter(|_| input.odin_recents && !model.carousel.is_empty()) {
+        (39.0 * css).max(paint::MIN_HIT_TARGET_PX)
+    } else {
+        bands.map_or_else(|| home_tab_bar_height(s), |(_, g)| g.tab_h)
+    };
     let tab_bar_rect =
         Rect::from_min_size(pos2(content_left, tab_bar_top), vec2(content_w, tab_bar_h));
 
@@ -1402,7 +1495,7 @@ fn draw_lower_tabs(
     let activated = if odin_tabs {
         draw_odin_home_tab_row(
             ui, &mut bp.focus, visible_tabs, clip, &tab_items, model.active_tab.index(),
-            input.glyph_family, s, row_style,
+            input.glyph_family, tab_s, row_style,
         )
     } else if let Some(action) = overflow_home_tabs(ui, &mut bp.focus, visible_tabs, clip,
         &tab_items, model.active_tab.index(), s, 96.0*s, None) { action
@@ -1540,14 +1633,29 @@ fn clear_home_header_glow(ctx: &egui::Context) {
     ctx.data_mut(|d| { d.remove::<HomeHeaderGlow>(home_header_glow_cache_id()); });
 }
 
-fn live_header_glow(ctx: &egui::Context, app: AppId, origin: Pos2, css: f32) -> Option<egui::Shape> {
+fn live_header_glow(
+    ui: &Ui,
+    app: AppId,
+    origin: Pos2,
+    css: f32,
+    portrait_art: Option<gap15::PortraitArt<'_>>,
+    card_rect: Rect,
+) -> Option<egui::Shape> {
     if app == 0 || !origin.x.is_finite() || !origin.y.is_finite() || !css.is_finite() || css <= 0.0 {
         return None;
     }
-    let header = art::header(app);
-    let egui::load::ImagePoll::Ready { image } =
-        ctx.try_load_image(&header, egui::load::SizeHint::default()).ok()?
-    else { return None };
+    let ctx = ui.ctx();
+    let mut candidates = gap15::header_urls(ui, portrait_art, app, card_rect);
+    let fallback = art::header(app);
+    if !candidates.contains(&fallback) {
+        candidates.push(fallback);
+    }
+    let image = candidates.iter().find_map(|uri| {
+        match ctx.try_load_image(uri, egui::load::SizeHint::default()).ok()? {
+            egui::load::ImagePoll::Ready { image } => Some(image),
+            egui::load::ImagePoll::Pending { .. } => None,
+        }
+    })?;
     let id = home_header_glow_cache_id();
     let source = std::sync::Arc::downgrade(&image);
     let cached = ctx.data(|d| d.get_temp::<HomeHeaderGlow>(id));
@@ -1652,11 +1760,13 @@ fn paint_carousel_game_capsule_with_art(
     let placeholder = |p: &Painter, shown: Rect| paint_home_capsule_placeholder(p, shown, &card.title, s);
     match art_mode {
         HomeCapsuleArt::Featured => {
-            // The wide card owns the Header slot. A missing Header must
-            // stay a title placeholder, not crop a Hero or a portrait.
-            let header = (card.app_id != 0).then(|| art::header(card.app_id));
+            // The wide card owns the Header slot via the localized/local
+            // header chain. A missing Header stays a title placeholder,
+            // never cropping a Hero or a portrait.
+            let urls = gap15::header_urls(ui, portrait_art, card.app_id, rect);
+            let refs: Vec<_> = urls.iter().map(String::as_str).collect();
             primitives::sp_capsule_card_with_placeholder(
-                ui, rect, header.as_deref().as_slice(), hit, style, s, placeholder,
+                ui, rect, &refs, hit, style, s, placeholder,
             )
         }
         // Request the Steam portrait through its usual sized-image/cache path.
@@ -2958,9 +3068,7 @@ mod tests {
             .map(|v| (v.pos.y, f32::from(v.color.a()))).collect();
         rows.sort_by(|a, b| a.0.total_cmp(&b.0));
         rows.dedup_by(|a, b| a.0 == b.0);
-        // TB-0c TopGradient inserts an extra stop inside the first ramp, so
-        // the shared mesh now has three 16-step bands plus the shared edges.
-        assert_eq!(rows.len(), 3 * HOME_HERO_RAMP_SEGMENTS + 2);
+        assert_eq!(rows.len(), 2 * HOME_HERO_RAMP_SEGMENTS + 2);
         for pair in rows.windows(2) {
             let y = (pair[0].0 + pair[1].0) * 0.5 / hero.height();
             let alpha = if y < 0.25 { 0.85 + 0.15 * y / 0.25 }
@@ -3651,7 +3759,8 @@ mod tests {
                 }, &model, HomeBackdropStyle::Live, None, None);
             })
         };
-        let first = draw(&mut bp, 1.0, view.left_top());
+        let mut first = draw(&mut bp, 1.0, view.left_top());
+        first.textures_delta.clear();
         assert_eq!(bp.home_backdrop.as_deref(), Some(uri.as_str()));
         let hero = first.shapes.iter().position(|s| matches!(&s.shape, Shape::Mesh(m)
             if m.texture_id == egui::TextureId::Managed(810))).expect("Hero on the reserved layer");
@@ -3660,7 +3769,8 @@ mod tests {
         let tab = HomeTab::WhatsNew.id();
         let pointer = ctx.read_response(tab).expect("visible News tab").interact_rect.center();
         loader.calls.lock().unwrap().clear();
-        let second = draw(&mut bp, 2.0, pointer);
+        let mut second = draw(&mut bp, 2.0, pointer);
+        second.textures_delta.clear();
         assert_eq!(bp.focus.current, Some(tab));
         assert!(bp.home_backdrop.is_none() && loader.calls.lock().unwrap().is_empty());
         assert!(!second.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
@@ -3678,7 +3788,7 @@ mod tests {
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             ui.set_clip_rect(screen);
             for rect in [screen, screen.translate(vec2(0.0, -400.0))] {
                 let key = paint_focused_home_hero(ui, rect, std::slice::from_ref(&url), |mesh| {
@@ -3687,6 +3797,7 @@ mod tests {
                 assert_eq!(key.as_deref(), Some(uri.as_str()));
             }
         });
+        out.textures_delta.clear();
         assert_eq!(*loader.calls.lock().unwrap(), [uri.clone(), uri]);
     }
 
@@ -3700,7 +3811,7 @@ mod tests {
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             ui.set_clip_rect(screen);
             for rect in [Rect::NOTHING, screen.translate(vec2(0.0, 721.0))] {
                 assert!(paint_focused_home_hero(ui, rect, std::slice::from_ref(&url), |_| {
@@ -3708,6 +3819,7 @@ mod tests {
                 }).is_none());
             }
         });
+        out.textures_delta.clear();
         assert!(loader.calls.lock().unwrap().is_empty());
     }
 
@@ -3721,7 +3833,7 @@ mod tests {
             let ctx = egui::Context::default();
             let mut bp = BigPicture::default();
             bp.focus.current = Some(card.focus_id);
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 ui.set_clip_rect(screen);
                 bp.focus.begin(ui, None, false);
                 draw_inner_with_art(&mut bp, ui, HomeDrawInput {
@@ -3729,7 +3841,8 @@ mod tests {
                     glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
                 }, &model, HomeBackdropStyle::Off, Some(1.0), None);
             });
-            assert!(flatten_clipped_shapes(&out.shapes).iter().any(|shape| matches!(shape,
+            out.textures_delta.clear();
+            assert!(!flatten_clipped_shapes(&out.shapes).iter().any(|shape| matches!(shape,
                 Shape::Text(t) if t.galley.job.text == t!("Recent Games|home"))));
             let rect = ctx.read_response(HomeTab::WhatsNew.id()).expect("News tab").interact_rect;
             assert!(rect.is_positive());
@@ -3765,14 +3878,16 @@ mod tests {
                 }, &model, HomeBackdropStyle::Live, None, None);
             })
         };
-        let first = draw(&mut bp, 1.0);
+        let mut first = draw(&mut bp, 1.0);
+        first.textures_delta.clear();
         assert_eq!(bp.home_backdrop.as_deref(), Some(uri.as_str()));
         assert!(first.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
             if m.texture_id == egui::TextureId::Managed(810))));
         let header = super::super::chrome::top_search_id();
         loader.calls.lock().unwrap().clear();
         bp.focus.current = Some(header);
-        let second = draw(&mut bp, 2.0);
+        let mut second = draw(&mut bp, 2.0);
+        second.textures_delta.clear();
         assert!(bp.home_backdrop.is_none() && loader.calls.lock().unwrap().is_empty());
         assert!(!second.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
             if m.texture_id == egui::TextureId::Managed(810))));
@@ -4168,7 +4283,7 @@ mod tests {
             let mut stable_hits = None;
             for current in [None, Some(0), Some(1)] {
                 let mut focus = Focus::default();
-                let out = ctx.run_ui(w52i_home_tab_input(row, ppp), |ui| {
+                let mut out = ctx.run_ui(w52i_home_tab_input(row, ppp), |ui| {
                     focus.current = current.map(|i| tabs[i].id);
                     focus.begin(ui, None, current.is_some());
                     assert_eq!(
@@ -4179,6 +4294,7 @@ mod tests {
                         current,
                     );
                 });
+                out.textures_delta.clear();
                 let hits: [Rect; 3] = std::array::from_fn(|i| ctx.read_response(tabs[i].id).unwrap().rect);
                 assert_eq!(*stable_hits.get_or_insert(hits), hits);
                 assert!(hits.windows(2).all(|pair| pair[0].right() < pair[1].left()));
@@ -4226,7 +4342,7 @@ mod tests {
             let row = Rect::from_min_size(pos2(60.0, 80.0), vec2(108.0 * s, 48.0 * s));
             for i in [0, 1, 2, 1, 0] {
                 let mut focus = Focus::default();
-                let out = ctx.run_ui(w52i_home_tab_input(row, ppp), |ui| {
+                let mut out = ctx.run_ui(w52i_home_tab_input(row, ppp), |ui| {
                     focus.current = Some(tabs[i].id);
                     focus.begin(ui, None, true);
                     assert_eq!(
@@ -4238,6 +4354,7 @@ mod tests {
                     );
                     assert!(tabs.iter().all(|tab| focus.exists(tab.id)));
                 });
+                out.textures_delta.clear();
                 let hit = ctx.read_response(tabs[i].id).unwrap().rect;
                 assert!(row.expand(0.001).contains_rect(hit));
                 assert!((hit.width() - row.width()).abs() < 0.001);
@@ -4342,7 +4459,9 @@ mod tests {
     impl W24PortraitLoader {
         fn new(app_id: AppId, phase: u8) -> Self {
             Self {
-                portrait: art::capsule(app_id), header: art::header(app_id), hero: art::hero(app_id),
+                portrait: art::capsule(app_id),
+                header: art::header_for_locale(app_id, "english", false),
+                hero: art::hero(app_id),
                 local_portrait: None,
                 phase: std::sync::atomic::AtomicU8::new(phase),
                 calls: std::sync::Mutex::new(Vec::new()),
@@ -4880,9 +4999,10 @@ mod tests {
         let card_data = &mut model.carousel[0];
         card_data.title = "长标题游戏".repeat(80);
         for style in [HomeCaptionStyle::OdinPortrait(card), HomeCaptionStyle::Legacy] {
-            let out = ctx.run_ui(egui::RawInput {screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(480.0,320.0))),..Default::default()}, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(480.0,320.0))),..Default::default()}, |ui| {
                 paint_focused_carousel_label(ui.painter(),band,card,card_data,1.0,1.0,style);
             });
+            out.textures_delta.clear();
             let (t, clip) = out.shapes.iter().find_map(|c| match &c.shape {
                 Shape::Text(t) if t.galley.job.text == card_data.title => Some((t,c.clip_rect)),
                 _ => None,
@@ -5224,12 +5344,13 @@ mod tests {
         let mut previous = None;
         for owned in [false, true] {
             let mut focus = Focus::default();
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.current = owned.then_some(tabs[0].id);
                 focus.begin(ui, None, false);
                 assert_eq!(draw_odin_home_tab_row(ui, &mut focus, row, row, &tabs, 0,
                     GlyphFamily::Xbox, 1.5, HomeTabRowStyle::NewsPane), None);
             });
+            out.textures_delta.clear();
             let hits: [Rect; 3] = std::array::from_fn(|i| ctx.read_response(tabs[i].id).unwrap().rect);
             assert_eq!(*previous.get_or_insert(hits), hits);
             assert!((hits[1].left() - hits[0].right() - 2.84).abs() < 0.01);
@@ -5402,7 +5523,7 @@ mod tests {
                 let original = ui.clip_rect();
                 bp.focus.current = Some(id);
                 bp.focus.begin(ui, None, true);
-                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &model, -500.0, 1400.0, None, Some(1.0));
+                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &model, -500.0, 1400.0, None, Some(1.0), None);
                 assert_eq!(ui.clip_rect(), original, "leaking the sticky body clip hides the page chrome");
                 assert_eq!(got, Some(action));
                 assert!(bp.focus.exists(news_store_id()));
@@ -5422,7 +5543,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 ui.set_clip_rect(outer);
                 bp.focus.begin(ui, None, false);
-                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -500.0, 1400.0, None, Some(1.0));
+                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -500.0, 1400.0, None, Some(1.0), None);
                 assert_eq!(got, None);
                 assert!(!bp.focus.exists(news_store_id()));
                 assert!(!bp.focus.exists(Id::unique((NEWS_UPDATES, 42_u32))));
@@ -5481,7 +5602,7 @@ mod tests {
             assert_eq!(action,Some(expected));
             assert_eq!(bp.steam_home_navigation.news_reveal(&bp.focus).is_some(),anchor);
             if id == first.focus_id {
-                assert!(flatten_clipped_shapes(&out.shapes).iter().any(|s| matches!(s,
+                assert!(!flatten_clipped_shapes(&out.shapes).iter().any(|s| matches!(s,
                     Shape::Text(t) if t.galley.job.text == t!("Recent Games|home"))));
             }
         }
@@ -6499,5 +6620,134 @@ mod tests {
     #[test]
     fn populated_recents_lower_panels_click_visible_cards() {
         assert_visible_lower_panel_clicks(false);
+    }
+
+    #[test]
+    fn w89_home_calibrated_layout_locks_single_142_scale_without_floating_watermark() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 57.0), pos2(1920.0, 1021.0));
+        // Even when an upstream caller passes an inflated scale (user_scale=1.3),
+        // standard text scale (100%) locks Home to the single 1.42x viewport CSS unit.
+        let css = home_calibrated_css_unit(screen, view, 1.95, 1.0, 100).expect("calibrated 1080p unit");
+        assert!((css - 1080.0 / 761.5).abs() < 0.001);
+        assert!(home_calibrated_css_unit(screen, view, 1.95, 1.0, 125).is_none());
+
+        let layout = compute_home_carousel_layout_calibrated(screen, view, view.top(), 6, 0.0, css);
+        let c0 = layout.cards[0].rect;
+        let c1 = layout.cards[1].rect;
+        let c2 = layout.cards[2].rect;
+        assert!((c0.top() - 575.8).abs() < 1.0 && (c0.bottom() - 894.2).abs() < 1.0, "{c0:?}");
+        assert!((c0.width() - 681.5).abs() < 1.5 && (c0.height() - 318.4).abs() < 1.0, "{c0:?}");
+        assert!((c1.top() - 579.4).abs() < 1.0 && (c1.width() - 207.1).abs() < 1.0, "{c1:?}");
+        assert!(((c2.left() - c1.left()) - 222.0).abs() < 1.0, "portrait pitch must be ~222px");
+
+        // Render calibrated populated Home at scroll zero: no floating "Recent Games" watermark,
+        // compat badge renders on verified/controller-full card, and friends count badge renders on card 1.
+        let ctx = egui::Context::default();
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        model.carousel[0].recent_minutes = Some(60);
+        model.carousel[0].running = false;
+        model.carousel[0].friends_playing = 0;
+        model.carousel[1].friends_playing = 3;
+        let compat = [(true, true), (false, false), (false, false)];
+        let mut bp = BigPicture::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+            |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.current = Some(model.carousel[0].focus_id);
+                bp.focus.begin(ui, None, false);
+                draw_inner_calibrated(
+                    &mut bp,
+                    ui,
+                    HomeDrawInput {
+                        view,
+                        top: view.top(),
+                        scale: 1.95,
+                        now: 1.0,
+                        lb: false,
+                        rb: false,
+                        start: false,
+                        glyph_family: GlyphFamily::Xbox,
+                        reduced_motion: true,
+                        odin_recents: true,
+                    },
+                    &model,
+                    HomeBackdropStyle::Off,
+                    Some(1.0),
+                    None,
+                    Some(css),
+                    &compat,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let shapes = flatten_clipped_shapes(&out.shapes);
+        assert!(
+            !shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.job.text == t!("Recent Games|home"))),
+            "populated scroll-zero Home must not paint a floating Recent Games watermark"
+        );
+        assert!(
+            shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.job.text == "3")),
+            "secondary portrait card with friends_playing=3 must paint its corner count badge"
+        );
+        assert!(
+            shapes.iter().any(|s| matches!(s, Shape::Mesh(m)
+                if m.vertices.iter().any(|v| v.color == Color32::from_rgb(25, 159, 255)))),
+            "focused Deck Verified card must paint the SteamOS compat checkmark badge"
+        );
+    }
+
+    #[test]
+    fn w89_home_featured_card_uses_localized_header_urls_and_custom_grid() {
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir().unwrap();
+        let grid = root.path().join("userdata/7/config/grid");
+        std::fs::create_dir_all(&grid).unwrap();
+        let mut card = sample_home_model(HomeTab::WhatsNew).carousel.remove(0);
+        card.app_id = 983_715;
+        let custom = grid.join(format!("{}.png", card.app_id));
+        image::RgbImage::new(92, 43).save(&custom).unwrap();
+        let local_url = reqwest::Url::from_file_path(&custom).unwrap().to_string();
+
+        let mut fixture = W24PortraitLoader::new(card.app_id, 1);
+        fixture.local_portrait = Some(local_url.clone());
+        let loader = Arc::new(fixture);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        ctx.add_texture_loader(loader.clone());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let rect = Rect::from_min_size(pos2(38.0, 576.0), vec2(682.0, 319.0));
+        let hit = Hit { focused: true, activated: false, glow: 1.0, response: None };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(screen);
+                    paint_carousel_game_capsule_with_art(
+                        ui,
+                        rect,
+                        &card,
+                        HomeCapsuleArt::Featured,
+                        &hit,
+                        SpCapsuleStyle::default(),
+                        1.5,
+                        Some((root.path(), rt.handle(), 7)),
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            let calls = loader.calls.lock().unwrap();
+            if !calls.is_empty() {
+                assert!(calls.iter().any(|uri| uri == &local_url), "expected local header override, got {calls:?}");
+                break;
+            }
+            drop(calls);
+            assert!(Instant::now() < deadline, "featured header lookup timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
