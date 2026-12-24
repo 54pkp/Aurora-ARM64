@@ -211,6 +211,18 @@ fn telemetry_catalog_due<T: PartialEq>(prev: Option<&T>, current: &T, age: Durat
     prev != Some(current) || age >= CATALOG_RECHECK
 }
 
+fn telemetry_catalog_key(
+    f: &Frame<'_>,
+    playback: crate::bigpicture::Playback,
+) -> (crate::bigpicture::Playback, u64, usize, usize) {
+    (
+        playback,
+        f.app.state.playing_revision,
+        f.app.local.installations.len(),
+        f.app.state.apps.as_ref().map_or(0, |apps| apps.len()),
+    )
+}
+
 #[test]
 fn catalog_refresh_requires_changed_identity_or_expired_unversioned_data() {
     let previous = (3_u64, 7_usize);
@@ -549,6 +561,10 @@ impl Host {
             client.ctx.request_repaint();
         });
         let now = Instant::now();
+        let initial_catalog_key = (!fixture).then(|| {
+            let playback = super::context::live_playback(f);
+            telemetry_catalog_key(f, playback)
+        });
         Self {
             actions: Some(actions),
             events,
@@ -577,7 +593,7 @@ impl Host {
             last_telemetry: initial_telemetry,
             last_telemetry_at: now,
             last_playback_appid: initial_playback_appid,
-            catalog_key: None,
+            catalog_key: initial_catalog_key,
             last_catalog_at: now,
             probe_changed: None,
             editor: WebInput::default(),
@@ -1272,8 +1288,7 @@ impl Host {
         }
         self.last_telemetry_at = now;
         let playback = super::context::live_playback(f);
-        let key = (playback, f.app.state.playing_revision, f.app.local.installations.len(),
-            f.app.state.apps.as_ref().map_or(0, |apps| apps.len()));
+        let key = telemetry_catalog_key(f, playback);
         if !telemetry_catalog_due(self.catalog_key.as_ref(), &key, now.duration_since(self.last_catalog_at)) {
             // These are the same allowlisted projections used by the full
             // snapshot. Downloads and network remain live without visible_catalog.
@@ -1289,6 +1304,12 @@ impl Host {
                     self.last_telemetry[k] = value.clone();
                     diff.insert(k.to_owned(), value);
                 }
+            }
+            if let Some((battery, _)) = super::context::peek_cached_sysfs_telemetry()
+                && self.last_telemetry.get("batteryState") != Some(&battery)
+            {
+                self.last_telemetry["batteryState"] = battery.clone();
+                diff.insert("batteryState".to_owned(), battery);
             }
             if !diff.is_empty() { self.page_best_effort("update", Value::Object(diff)); }
             return;

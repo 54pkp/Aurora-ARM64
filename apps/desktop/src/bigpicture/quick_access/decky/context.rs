@@ -310,6 +310,124 @@ fn catalog<'a>(library: &'a Library, state: &'a client::State, local: &'a local:
     rows
 }
 
+fn local_inventory_entry<'a>(
+    local: &'a local::LocalState,
+    id: AppId,
+) -> Option<&'a model::InstalledGame> {
+    let mut chosen: Option<&'a model::InstalledGame> = None;
+    for game in &local.games {
+        if game.app_id != id {
+            continue;
+        }
+        if install_state(game.state) == Some(true) {
+            chosen = Some(game);
+        } else if chosen.is_none() {
+            chosen = Some(game);
+        }
+    }
+    chosen
+}
+
+fn lookup_playback_app<'a>(
+    library: &'a Library,
+    state: &'a client::State,
+    local: &'a local::LocalState,
+    playback: Playback,
+) -> Option<App<'a>> {
+    if state.steam_id == 0 || !matches!(state.phase, client::state::Phase::LoggedIn) {
+        return None;
+    }
+    match playback {
+        Playback::Idle | Playback::Multiple | Playback::Shortcut { profile: None, .. } => None,
+        Playback::Steam(id) => {
+            if !library.visible_to_plugins(id) {
+                return None;
+            }
+            if let Some(app) = state.apps.as_ref().and_then(|apps| apps.get(&id)) {
+                if id != app.app_id {
+                    return None;
+                }
+                let app_type = match app.kind.as_str() {
+                    "game" => Some(GAME),
+                    "demo" => Some(DEMO),
+                    "" => None,
+                    _ => return None, // Don't reintroduce DLC or tools as local games.
+                };
+                let installed_game = local_inventory_entry(local, id);
+                let name = if app.name.trim().is_empty() {
+                    installed_game.map_or("", |g| g.name.as_str())
+                } else {
+                    &app.name
+                };
+                let display_name = title(name)?;
+                let owns_history = crate::offline_ui::owns_local_history(state, &local.accounts);
+                let history = installed_game.filter(|_| owns_history);
+                let installed = match installed_game {
+                    Some(game) => install_state(game.state),
+                    None => (!local.libraries.is_empty()).then_some(false),
+                };
+                return Some(App {
+                    appid: id,
+                    display_name,
+                    app_type,
+                    installed,
+                    launch_options: sanitize_launch_options(library.game_launch_options(id)),
+                    global_compat_tools: (installed == Some(true) && windows_only(&app.launch)).then_some(true),
+                    minutes_playtime_forever: history.and_then(|g| g.playtime_minutes),
+                    rt_last_time_played: history.and_then(|g| g.last_played),
+                    size_on_disk: installed_game.filter(|g| g.size_on_disk > 0).map(|g| g.size_on_disk),
+                    steam_deck_compat_category: (app.deck > 0).then_some(app.deck),
+                });
+            }
+            let game = local_inventory_entry(local, id)?;
+            let display_name = title(&game.name)?;
+            let owns_history = crate::offline_ui::owns_local_history(state, &local.accounts);
+            Some(App {
+                appid: id,
+                display_name,
+                app_type: Some(GAME),
+                installed: install_state(game.state),
+                launch_options: sanitize_launch_options(library.game_launch_options(id)),
+                global_compat_tools: None,
+                minutes_playtime_forever: if owns_history { game.playtime_minutes } else { None },
+                rt_last_time_played: if owns_history { game.last_played } else { None },
+                size_on_disk: (game.size_on_disk > 0).then_some(game.size_on_disk),
+                steam_deck_compat_category: None,
+            })
+        }
+        Playback::Shortcut { profile: Some(id), .. } => {
+            if !library.visible_to_plugins(id) {
+                return None;
+            }
+            if state.apps.as_ref().is_some_and(|apps| apps.contains_key(&id)) {
+                return None;
+            }
+            if local_inventory_entry(local, id).is_some_and(|game| title(&game.name).is_some()) {
+                return None;
+            }
+            library
+                .imported_shortcut_names(state.steam_id)
+                .find_map(|(sid, name)| {
+                    (sid == id)
+                        .then(|| title(name))
+                        .flatten()
+                        .map(|display_name| App {
+                            appid: id,
+                            display_name,
+                            app_type: Some(SHORTCUT),
+                            installed: None,
+                            launch_options: None,
+                            global_compat_tools: None,
+                            minutes_playtime_forever: None,
+                            rt_last_time_played: None,
+                            size_on_disk: None,
+                            steam_deck_compat_category: None,
+                        })
+                })
+        }
+    }
+}
+
 fn visible_catalog<'a>(library: &'a Library, state: &'a client::State, local: &'a local::LocalState) -> Option<Catalog<'a>> {
     if state.steam_id == 0 || !matches!(state.phase, client::state::Phase::LoggedIn) {
         return None;
@@ -556,7 +674,7 @@ pub(super) fn publish_standard_context(data: &mut Value) {
     }
 }
 
-const TELEMETRY_SYSFS_CACHE_TTL: Duration = Duration::from_secs(2);
+const TELEMETRY_SYSFS_CACHE_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 struct CachedSysfsTelemetry {
@@ -565,17 +683,79 @@ struct CachedSysfsTelemetry {
     brightness: Option<f32>,
 }
 
-fn sysfs_telemetry_cache() -> &'static Mutex<Option<CachedSysfsTelemetry>> {
-    static CACHE: OnceLock<Mutex<Option<CachedSysfsTelemetry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
+#[derive(Default, Debug)]
+struct SysfsTelemetryCache {
+    last_spawn: Option<Instant>,
+    in_flight: bool,
+    value: Option<CachedSysfsTelemetry>,
+}
+
+fn default_battery_state() -> Value {
+    json!({
+        "bHasBattery": false,
+        "bShutdownRequested": false,
+    })
+}
+
+impl SysfsTelemetryCache {
+    fn poll_refresh(&mut self, now: Instant, ttl: Duration) -> ((Value, Option<f32>), bool) {
+        let current = self
+            .value
+            .as_ref()
+            .map_or_else(|| (default_battery_state(), None), |c| (c.battery.clone(), c.brightness));
+        let spawn_due = self
+            .last_spawn
+            .is_none_or(|at| now.saturating_duration_since(at) >= ttl);
+        let value_stale = self
+            .value
+            .as_ref()
+            .is_none_or(|c| now.saturating_duration_since(c.captured_at) >= ttl);
+        let should_spawn = !self.in_flight && spawn_due && value_stale;
+        if should_spawn {
+            self.in_flight = true;
+            self.last_spawn = Some(now);
+        }
+        (current, should_spawn)
+    }
+
+    fn store(&mut self, now: Instant, battery: Value, brightness: Option<f32>) {
+        self.in_flight = false;
+        self.value = Some(CachedSysfsTelemetry {
+            captured_at: now,
+            battery,
+            brightness,
+        });
+    }
+}
+
+struct SysfsRefreshGuard {
+    completed: bool,
+}
+
+impl SysfsRefreshGuard {
+    fn complete(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for SysfsRefreshGuard {
+    fn drop(&mut self) {
+        if !self.completed
+            && let Ok(mut guard) = sysfs_telemetry_cache().lock()
+        {
+            guard.in_flight = false;
+        }
+    }
+}
+
+fn sysfs_telemetry_cache() -> &'static Mutex<SysfsTelemetryCache> {
+    static CACHE: OnceLock<Mutex<SysfsTelemetryCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(SysfsTelemetryCache::default()))
 }
 
 #[cfg(target_os = "linux")]
 fn read_sysfs_battery_and_brightness() -> (Value, Option<f32>) {
-    let mut battery = json!({
-        "bHasBattery": false,
-        "bShutdownRequested": false,
-    });
+    let mut battery = default_battery_state();
     if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
         for entry in entries.flatten() {
             let dir = entry.path();
@@ -631,32 +811,35 @@ fn read_sysfs_battery_and_brightness() -> (Value, Option<f32>) {
 
 #[cfg(not(target_os = "linux"))]
 fn read_sysfs_battery_and_brightness() -> (Value, Option<f32>) {
-    (
-        json!({
-            "bHasBattery": false,
-            "bShutdownRequested": false,
-        }),
-        None,
-    )
+    (default_battery_state(), None)
 }
 
-fn cached_sysfs_telemetry() -> (Value, Option<f32>) {
+fn cached_sysfs_telemetry_async(rt: &tokio::runtime::Handle) -> (Value, Option<f32>) {
     let now = Instant::now();
-    if let Ok(mut guard) = sysfs_telemetry_cache().lock() {
-        if let Some(cached) = guard.as_ref()
-            && now.saturating_duration_since(cached.captured_at) < TELEMETRY_SYSFS_CACHE_TTL
-        {
-            return (cached.battery.clone(), cached.brightness);
-        }
-        let (battery, brightness) = read_sysfs_battery_and_brightness();
-        *guard = Some(CachedSysfsTelemetry {
-            captured_at: now,
-            battery: battery.clone(),
-            brightness,
-        });
-        return (battery, brightness);
+    let Ok(mut guard) = sysfs_telemetry_cache().try_lock() else {
+        return (default_battery_state(), None);
+    };
+    let (snapshot, should_spawn) = guard.poll_refresh(now, TELEMETRY_SYSFS_CACHE_TTL);
+    drop(guard);
+    if should_spawn {
+        let mut reset_guard = SysfsRefreshGuard { completed: false };
+        drop(rt.spawn_blocking(move || {
+            let (battery, brightness) = read_sysfs_battery_and_brightness();
+            if let Ok(mut cache) = sysfs_telemetry_cache().lock() {
+                cache.store(Instant::now(), battery, brightness);
+                reset_guard.complete();
+            }
+        }));
     }
-    read_sysfs_battery_and_brightness()
+    snapshot
+}
+
+pub(super) fn peek_cached_sysfs_telemetry() -> Option<(Value, Option<f32>)> {
+    let guard = sysfs_telemetry_cache().try_lock().ok()?;
+    guard
+        .value
+        .as_ref()
+        .map(|cached| (cached.battery.clone(), cached.brightness))
 }
 
 /// Build the sanitized `context.plugins` list from passive cached plugin names
@@ -853,7 +1036,7 @@ pub(super) fn live_playback(f: &mut Frame<'_>) -> Playback {
 }
 
 fn attach_live_telemetry(data: &mut Value, f: &Frame<'_>, screen_val: &Value) {
-    let (battery, brightness) = cached_sysfs_telemetry();
+    let (battery, brightness) = cached_sysfs_telemetry_async(f.app._rt.handle());
     let refresh_mhz = measured_refresh(f);
     let (downloads, downloads_paused) = downloads_snapshot(&f.app.state);
     let plugins = plugins_snapshot(&super::cached_active_plugin_names());
@@ -880,19 +1063,8 @@ pub(super) fn live_telemetry_snapshot(f: &mut Frame<'_>, playback: Playback) -> 
     let content = f.view.size();
     let scale = f.s;
     let mut data = screens::with_library(f.app, &mut Vec::new(), |lib, ctx| {
-        let rows = visible_catalog(lib, ctx.state, ctx.local);
         let scr = screen(content, scale, lib.monitor_pixels());
-        let current = match playback {
-            Playback::Steam(id) => rows
-                .as_ref()
-                .and_then(|r| r.get(&id))
-                .filter(|app| app.app_type != Some(SHORTCUT)),
-            Playback::Shortcut { profile: Some(id), .. } => rows
-                .as_ref()
-                .and_then(|r| r.get(&id))
-                .filter(|app| app.app_type == Some(SHORTCUT)),
-            _ => None,
-        };
+        let current = lookup_playback_app(lib, ctx.state, ctx.local, playback);
         let mut out = json!({
             "readOnly": true,
             "language": i18n::language().steam_name(),
@@ -2647,6 +2819,388 @@ mod tests {
         assert_eq!(diff.get("appLifetime"), Some(&json!({"unAppID": 70300, "bRunning": true})));
         assert!(!diff.contains_key("plugins"));
         assert!(telemetry_diff(&next, &next).is_none());
+    }
+
+    #[test]
+    fn w91_lookup_playback_app_short_circuits_idle_multiple_and_logged_out() {
+        let mut state = client::State::default();
+        state.steam_id = 76561198000000001;
+        state.phase = client::state::Phase::LoggedIn;
+        state.apps = Some((1..=25_000).map(|id| owned(id, "game", "Bulk Game")).collect());
+        let mut local = local::LocalState::default();
+        local.libraries.push("/private/library".into());
+        local.games.push(installed(12_345, "Bulk Game", InstallState::Installed));
+        let lib = Library::default();
+
+        assert!(lookup_playback_app(&lib, &state, &local, Playback::Idle).is_none());
+        assert!(lookup_playback_app(&lib, &state, &local, Playback::Multiple).is_none());
+        assert!(
+            lookup_playback_app(
+                &lib,
+                &state,
+                &local,
+                Playback::Shortcut {
+                    serial: 7,
+                    profile: None,
+                },
+            )
+            .is_none()
+        );
+        let active = lookup_playback_app(&lib, &state, &local, Playback::Steam(12_345))
+            .expect("logged-in Steam playback should resolve in O(log N)");
+        assert_eq!(active.appid, 12_345);
+        assert_eq!(active.display_name, "Bulk Game");
+        assert_eq!(active.installed, Some(true));
+
+        state.phase = client::state::Phase::LoggedOut;
+        assert!(lookup_playback_app(&lib, &state, &local, Playback::Steam(12_345)).is_none());
+        assert!(lookup_playback_app(&lib, &state, &local, Playback::Idle).is_none());
+
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 0;
+        assert!(lookup_playback_app(&lib, &state, &local, Playback::Steam(12_345)).is_none());
+        assert!(lookup_playback_app(&lib, &state, &local, Playback::Multiple).is_none());
+    }
+
+    #[test]
+    fn w91_lookup_playback_app_matches_visible_catalog_for_steam_local_dlc_and_shortcut() {
+        use extensions::Extension as _;
+
+        let owner: SteamId = 76561198000091001;
+        let login = client::Event::LoggedIn {
+            steam_id: owner,
+            account: "w91_tester".into(),
+        };
+        let mut state = client::State::default();
+        state.apply(&login);
+        let mut win_game = owned(10, "game", "Main Title");
+        win_game.1.deck = 3;
+        win_game.1.launch = vec![model::LaunchOption {
+            executable: "Main.exe".into(),
+            os_list: "windows".into(),
+            ..Default::default()
+        }];
+        let mut mismatched = owned(15, "game", "Mismatched Id");
+        mismatched.1.app_id = 999;
+        state.apps = Some(BTreeMap::from([
+            win_game,
+            owned(11, "game", "Hidden Owned"),
+            owned(12, "game", "Private Owned"),
+            mismatched,
+            owned(20, "demo", "Demo Title"),
+            owned(25, "", "Untyped Owned"),
+            owned(30, "dlc", "Owned DLC"),
+            owned(50, "tool", "Owned Tool"),
+            owned(70, "game", "   "),
+            owned(90, "game", "https://example.invalid/token"),
+        ]));
+
+        let mut local = local::LocalState::default();
+        local.accounts.push(fixture_account(owner, true));
+        local.libraries.push("/private/library".into());
+        let mut copy_a = installed(10, "Old Downloading Copy", InstallState::Downloading);
+        copy_a.size_on_disk = 100;
+        let mut copy_b = installed(10, "First Installed Copy", InstallState::Installed);
+        copy_b.size_on_disk = 200;
+        let mut copy_c = installed(10, "Latest UpdateRequired Copy", InstallState::UpdateRequired);
+        copy_c.size_on_disk = 300;
+        let mut copy_d = installed(10, "Later Unknown Copy", InstallState::Unknown);
+        copy_d.size_on_disk = 400;
+        let mut local_first = installed(41, "First NonInstalled", InstallState::Downloading);
+        local_first.size_on_disk = 111;
+        let mut local_second = installed(41, "Second NonInstalled", InstallState::Unknown);
+        local_second.size_on_disk = 222;
+        local.games = vec![
+            copy_a,
+            copy_b,
+            copy_c,
+            copy_d,
+            installed(11, "Hidden Owned Local", InstallState::Installed),
+            installed(12, "Private Owned Local", InstallState::Installed),
+            installed(15, "Mismatched Local Fallback Blocked", InstallState::Installed),
+            installed(30, "DLC Local Fallback Blocked", InstallState::Installed),
+            installed(40, "Local Only Valid", InstallState::Unknown),
+            local_first,
+            local_second,
+            installed(42, "../unsafe/local", InstallState::Installed),
+            installed(43, "Local Only Hidden", InstallState::Installed),
+            installed(50, "Tool Local Fallback Blocked", InstallState::Installed),
+            installed(70, "Fallback Title From Local", InstallState::Installed),
+            installed(90, "Valid Local Under Unsafe Owned", InstallState::Installed),
+        ];
+
+        let mut lib = Library::default();
+        let (sink, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(sink);
+        let theme = ui::Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        {
+            let mut ctx = extensions::Ctx::new(
+                &state,
+                &local,
+                &theme,
+                1.0,
+                &client,
+                &mut registry,
+                &mut actions,
+            );
+            lib.on_event(&login, &mut ctx);
+            lib.toggle_hidden(&mut ctx, 11);
+            lib.toggle_hidden(&mut ctx, 43);
+            lib.toggle_hidden(&mut ctx, 0x9000_0102);
+        }
+        lib.toggle_game_private(12);
+        lib.set_game_launch_options(10, "lsfg %command%".into());
+
+        let mk_shortcut = |app_id: u32, name: &str, exe: &str| local::shortcuts::Shortcut {
+            name: name.into(),
+            exe: exe.into(),
+            start_dir: "/synthetic".into(),
+            launch_options: String::new(),
+            icon: String::new(),
+            hidden: false,
+            app_id,
+        };
+        let imported = lib.import_shortcuts(vec![
+            mk_shortcut(0x9000_0101, "Custom Shortcut", "/bin/shortcut-1"),
+            mk_shortcut(0x9000_0102, "Hidden Shortcut", "/bin/shortcut-hidden"),
+            mk_shortcut(0x9000_0103, "https://bad.invalid", "/bin/shortcut-bad-title"),
+            mk_shortcut(10, "Collides With Owned Game", "/bin/shortcut-col-10"),
+            mk_shortcut(30, "Collides With Owned DLC", "/bin/shortcut-col-30"),
+            mk_shortcut(40, "Collides With Local Game", "/bin/shortcut-col-40"),
+            mk_shortcut(42, "Wins Over Invalid Local Title", "/bin/shortcut-col-42"),
+        ]);
+        assert_eq!(imported, 7);
+
+        let rows = visible_catalog(&lib, &state, &local).expect("logged-in catalog");
+        let check_ids = [
+            0,
+            10,
+            11,
+            12,
+            15,
+            20,
+            25,
+            30,
+            40,
+            41,
+            42,
+            43,
+            50,
+            70,
+            90,
+            999_999,
+            0x9000_0101,
+            0x9000_0102,
+            0x9000_0103,
+        ];
+        for id in check_ids {
+            for playback in [
+                Playback::Steam(id),
+                Playback::Shortcut {
+                    serial: 77,
+                    profile: Some(id),
+                },
+            ] {
+                let expected = match playback {
+                    Playback::Steam(id) => rows.get(&id).filter(|app| app.app_type != Some(SHORTCUT)),
+                    Playback::Shortcut { profile: Some(id), .. } => {
+                        rows.get(&id).filter(|app| app.app_type == Some(SHORTCUT))
+                    }
+                    _ => None,
+                };
+                let actual = lookup_playback_app(&lib, &state, &local, playback);
+                assert_eq!(
+                    serde_json::to_value(actual).unwrap(),
+                    serde_json::to_value(expected).unwrap(),
+                    "mismatch for id={id:#x}, playback={playback:?}"
+                );
+            }
+        }
+
+        // Spot-check key behavioral invariants directly.
+        let main = lookup_playback_app(&lib, &state, &local, Playback::Steam(10)).unwrap();
+        assert_eq!(main.size_on_disk, Some(300));
+        assert_eq!(main.global_compat_tools, Some(true));
+        assert_eq!(main.launch_options, Some("lsfg %command%"));
+        assert_eq!(main.steam_deck_compat_category, Some(3));
+        assert_eq!(
+            lookup_playback_app(&lib, &state, &local, Playback::Steam(41))
+                .unwrap()
+                .display_name,
+            "First NonInstalled"
+        );
+        assert!(lookup_playback_app(&lib, &state, &local, Playback::Steam(15)).is_none());
+        assert!(lookup_playback_app(&lib, &state, &local, Playback::Steam(30)).is_none());
+        assert!(lookup_playback_app(&lib, &state, &local, Playback::Steam(50)).is_none());
+        assert!(lookup_playback_app(&lib, &state, &local, Playback::Steam(90)).is_none());
+        assert!(lookup_playback_app(&lib, &state, &local, Playback::Steam(11)).is_none());
+        assert!(lookup_playback_app(&lib, &state, &local, Playback::Steam(12)).is_none());
+        assert!(lookup_playback_app(&lib, &state, &local, Playback::Steam(43)).is_none());
+        assert_eq!(
+            lookup_playback_app(
+                &lib,
+                &state,
+                &local,
+                Playback::Shortcut {
+                    serial: 1,
+                    profile: Some(0x9000_0101),
+                },
+            )
+            .unwrap()
+            .app_type,
+            Some(SHORTCUT)
+        );
+        assert!(
+            lookup_playback_app(
+                &lib,
+                &state,
+                &local,
+                Playback::Shortcut {
+                    serial: 2,
+                    profile: Some(0x9000_0102),
+                },
+            )
+            .is_none()
+        );
+        assert!(
+            lookup_playback_app(
+                &lib,
+                &state,
+                &local,
+                Playback::Shortcut {
+                    serial: 2,
+                    profile: Some(0x9000_0103),
+                },
+            )
+            .is_none()
+        );
+        assert!(
+            lookup_playback_app(
+                &lib,
+                &state,
+                &local,
+                Playback::Shortcut {
+                    serial: 3,
+                    profile: Some(10),
+                },
+            )
+            .is_none()
+        );
+        assert!(
+            lookup_playback_app(
+                &lib,
+                &state,
+                &local,
+                Playback::Shortcut {
+                    serial: 4,
+                    profile: Some(30),
+                },
+            )
+            .is_none()
+        );
+        assert!(
+            lookup_playback_app(
+                &lib,
+                &state,
+                &local,
+                Playback::Shortcut {
+                    serial: 5,
+                    profile: Some(40),
+                },
+            )
+            .is_none()
+        );
+        assert_eq!(
+            lookup_playback_app(
+                &lib,
+                &state,
+                &local,
+                Playback::Shortcut {
+                    serial: 6,
+                    profile: Some(42),
+                },
+            )
+            .unwrap()
+            .display_name,
+            "Wins Over Invalid Local Title"
+        );
+    }
+
+    #[test]
+    fn w91_sysfs_telemetry_cache_is_nonblocking_and_respects_ttl() {
+        assert_eq!(TELEMETRY_SYSFS_CACHE_TTL, Duration::from_secs(5));
+        let mut cache = SysfsTelemetryCache::default();
+        let t0 = Instant::now();
+
+        // Cold start immediately returns default state and triggers one background spawn.
+        let ((bat, bri), should_spawn) = cache.poll_refresh(t0, TELEMETRY_SYSFS_CACHE_TTL);
+        assert_eq!(bat, default_battery_state());
+        assert_eq!(bri, None);
+        assert!(should_spawn);
+
+        // Concurrent/repeated polls while in flight never spawn duplicates, even past TTL.
+        for offset in [Duration::from_millis(50), Duration::from_secs(10)] {
+            let ((bat_wait, bri_wait), spawn_wait) =
+                cache.poll_refresh(t0 + offset, TELEMETRY_SYSFS_CACHE_TTL);
+            assert_eq!(bat_wait, default_battery_state());
+            assert_eq!(bri_wait, None);
+            assert!(!spawn_wait);
+        }
+
+        // Background task finishes and populates the cache.
+        let t1 = t0 + Duration::from_millis(20);
+        let bat1 = json!({
+            "bHasBattery": true,
+            "flLevel": 0.85,
+            "percent": 85,
+            "eACState": 1,
+            "charging": false,
+            "bShutdownRequested": false,
+        });
+        cache.store(t1, bat1.clone(), Some(0.6));
+
+        // Within 5s TTL: cache hit, zero spawns.
+        for offset in [Duration::from_secs(1), Duration::from_millis(4_999)] {
+            let ((got_bat, got_bri), spawn) =
+                cache.poll_refresh(t1 + offset, TELEMETRY_SYSFS_CACHE_TTL);
+            assert_eq!(got_bat, bat1);
+            assert_eq!(got_bri, Some(0.6));
+            assert!(!spawn);
+        }
+
+        // Past 5s TTL: returns previous cached value non-blockingly and triggers exactly one refresh.
+        let t2 = t1 + TELEMETRY_SYSFS_CACHE_TTL;
+        let ((stale_bat, stale_bri), spawn_refresh) =
+            cache.poll_refresh(t2, TELEMETRY_SYSFS_CACHE_TTL);
+        assert_eq!(stale_bat, bat1);
+        assert_eq!(stale_bri, Some(0.6));
+        assert!(spawn_refresh);
+
+        // Follow-up poll while second refresh is in flight suppresses duplicate spawn.
+        let ((still_stale_bat, still_stale_bri), spawn_dup) =
+            cache.poll_refresh(t2 + Duration::from_millis(16), TELEMETRY_SYSFS_CACHE_TTL);
+        assert_eq!(still_stale_bat, bat1);
+        assert_eq!(still_stale_bri, Some(0.6));
+        assert!(!spawn_dup);
+
+        // Store updated reading and confirm cache serves the fresh value.
+        let t3 = t2 + Duration::from_millis(25);
+        let bat2 = json!({
+            "bHasBattery": true,
+            "flLevel": 0.84,
+            "percent": 84,
+            "eACState": 2,
+            "charging": true,
+            "bShutdownRequested": false,
+        });
+        cache.store(t3, bat2.clone(), Some(0.75));
+        let ((fresh_bat, fresh_bri), spawn_fresh) =
+            cache.poll_refresh(t3 + Duration::from_secs(1), TELEMETRY_SYSFS_CACHE_TTL);
+        assert_eq!(fresh_bat, bat2);
+        assert_eq!(fresh_bri, Some(0.75));
+        assert!(!spawn_fresh);
     }
 }
 
