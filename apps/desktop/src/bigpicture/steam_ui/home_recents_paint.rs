@@ -175,21 +175,29 @@ pub(crate) fn paint_home_captured_caption_shared(
         let meta_y = card_bottom_y + 26.5 * css;
         home_scene_paint::paint_home_play_triangle(
             p,
-            pos2(title_x, meta_y + 6.0 * css),
+            pos2(title_x, card_bottom_y + 32.0 * css),
             css,
             SpPalette::PLAY_GREEN.gamma_multiply(alpha),
         );
         let text_x = title_x + 15.5 * css;
         let text_w = (max_width - 15.5 * css).max(1.0);
-        paint::line(
-            p,
-            pos2(text_x, meta_y),
-            Align2::LEFT_TOP,
-            sub,
-            w::font_bold(12.0 * css),
-            SpPalette::LABEL_SUBTEXT.gamma_multiply(alpha),
-            text_w,
+        let ink = SpPalette::LABEL_SUBTEXT.gamma_multiply(alpha);
+        let mut job = egui::text::LayoutJob::simple_format(
+            sub.to_owned(),
+            egui::text::TextFormat {
+                font_id: w::font_bold(12.0 * css),
+                line_height: Some(14.0 * css),
+                extra_letter_spacing: 0.5 * css,
+                color: ink,
+                ..Default::default()
+            },
         );
+        job.wrap.max_width = text_w;
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('\u{2026}');
+        let galley = p.layout_job(job);
+        p.galley(pos2(text_x, meta_y), galley, ink);
     }
 }
 

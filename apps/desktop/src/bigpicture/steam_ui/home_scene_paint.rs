@@ -45,9 +45,10 @@ pub(crate) fn paint_featured_card_shadow(p: &Painter, rect: Rect, css: f32) {
         return;
     }
     for (expand_css, offset_y_css, alpha) in [
-        (10.0, 12.0, 26_u8),
-        (6.0, 11.0, 44_u8),
-        (2.5, 9.0, 68_u8),
+        (10.0, 12.0, 22_u8),
+        (6.5, 11.5, 36_u8),
+        (3.5, 10.5, 50_u8),
+        (1.0, 9.0, 62_u8),
     ] {
         let shadow = rect
             .translate(vec2(0.0, offset_y_css * css))
@@ -56,9 +57,9 @@ pub(crate) fn paint_featured_card_shadow(p: &Painter, rect: Rect, css: f32) {
     }
 }
 
-/// Official SteamOS focused card `.GamepadShine` / `ShowAsHovered` translucent
-/// specular overlay (`sp.css:504:3782`). Pure CSS white gradient, never tinted
-/// to any game-specific color.
+/// Official SteamOS focused card specular lift matching `sp.css`
+/// `filter: brightness(1.1) contrast(0.95) saturate(1)` (`+6.4..+9` neutral lift).
+/// Pure CSS white translucent gradient, never tinted to any game-specific color.
 #[allow(dead_code)]
 pub(crate) fn paint_featured_card_shine(p: &Painter, rect: Rect) {
     if !rect.is_finite() || !rect.is_positive() {
@@ -68,18 +69,49 @@ pub(crate) fn paint_featured_card_shine(p: &Painter, rect: Rect) {
     if !clip.is_positive() {
         return;
     }
-    let tl = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
-    let tr = Color32::from_rgba_unmultiplied(255, 255, 255, 9);
-    let bl = Color32::from_rgba_unmultiplied(255, 255, 255, 8);
-    let br = Color32::from_rgba_unmultiplied(255, 255, 255, 5);
+    let top = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
+    let bottom = Color32::from_rgba_unmultiplied(255, 255, 255, 7);
     let mut mesh = Mesh::default();
-    mesh.colored_vertex(rect.left_top(), tl);
-    mesh.colored_vertex(rect.right_top(), tr);
-    mesh.colored_vertex(rect.right_bottom(), br);
-    mesh.colored_vertex(rect.left_bottom(), bl);
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
     p.with_clip_rect(clip).add(mesh);
+}
+
+/// Focused Home lower-tab pill drop shadow (`home.tab.*.default.layout.json`
+/// nodes 109/111/116: `box-shadow: 0px 3px 6px 0px rgba(0, 0, 0, 0.32)`).
+#[allow(dead_code)]
+pub(crate) fn paint_home_tab_pill_shadow(p: &Painter, pill: Rect, css: f32) {
+    if !pill.is_finite() || !pill.is_positive() || !css.is_finite() || css <= 0.0 {
+        return;
+    }
+    for (expand_css, offset_y_css, alpha) in [(4.0, 3.0, 26_u8), (1.5, 2.0, 44_u8)] {
+        let shadow = pill
+            .translate(vec2(0.0, offset_y_css * css))
+            .expand(expand_css * css);
+        let radius = CornerRadius::same((shadow.height() * 0.5).round().clamp(1.0, 255.0) as u8);
+        p.rect_filled(shadow, radius, Color32::from_black_alpha(alpha));
+    }
+}
+
+/// SteamOS Friends tab vertical presence bar immediately to the right of the
+/// square avatar (`home.tab.friends.default.layout.json`: `2.5 × 31 CSS` bar).
+#[allow(dead_code)]
+pub(crate) fn paint_home_friend_presence_bar(p: &Painter, avatar: Rect, css: f32, color: Color32) -> Rect {
+    if !avatar.is_finite() || !avatar.is_positive() || !css.is_finite() || css <= 0.0 {
+        return Rect::NOTHING;
+    }
+    let bar_w = (2.5 * css).max(1.5);
+    let bar_h = (31.0 * css).min(avatar.height());
+    let bar = Rect::from_min_size(
+        pos2(avatar.right() + 2.5 * css, avatar.center().y - bar_h * 0.5),
+        vec2(bar_w, bar_h),
+    );
+    p.rect_filled(bar, CornerRadius::ZERO, color);
+    bar
 }
 
 fn home_even_odd_mesh(rect: Rect, viewbox: f32, contours: &[&[[f32; 2]]], color: Color32) -> Mesh {
@@ -397,8 +429,9 @@ pub(crate) fn snap_measured_card_origin(rect: Rect, dpr: f32) -> Rect {
 }
 
 // M03 static steady-focus glyph wash is not a drawn replacement image.
-// CSS: 10×30 element with saturate(3) brightness(200%) blur(3px),
-// then its transformed geometry; pad 4 sigma for transparent convolution.
+// CSS (`home.topbar.default.layout.json` nodes 22-23): 10×30 element whose child
+// `<img>` uses `object-fit: cover` (aspect 1:3) before `saturate(3) brightness(200%)
+// blur(3px)`, then its transformed geometry; pad 4 sigma for transparent convolution.
 const GLOW_PAD: usize = 12;
 pub(crate) fn header_glow(size: [usize; 2], source: &[Color32]) -> Option<ColorImage> {
     if !matches!(size, [460, 215] | [920, 430]) || source.len() != size[0] * size[1] {
@@ -406,10 +439,18 @@ pub(crate) fn header_glow(size: [usize; 2], source: &[Color32]) -> Option<ColorI
     }
     const X: usize = GLOW_PAD*2+10;
     const Y: usize = GLOW_PAD*2+30;
+    let source_aspect = size[0] as f32 / size[1] as f32;
+    let dest_aspect = 10.0_f32 / 30.0_f32;
+    let extent_u = (dest_aspect / source_aspect).min(1.0);
+    let extent_v = (source_aspect / dest_aspect).min(1.0);
+    let origin_u = (1.0 - extent_u) * 0.5;
+    let origin_v = (1.0 - extent_v) * 0.5;
     let mut layers = vec![[0.0_f64;4]; X*Y];
     for y in 0..30 {
         for x in 0..10 {
-            let pix = sample_color_pixels(size, source, pos2((x as f32+0.5)/10.0, (y as f32+0.5)/30.0));
+            let u = origin_u + ((x as f32 + 0.5) / 10.0) * extent_u;
+            let v = origin_v + ((y as f32 + 0.5) / 30.0) * extent_v;
+            let pix = sample_color_pixels(size, source, pos2(u, v));
             let l = 0.213*pix[0]+0.715*pix[1]+0.072*pix[2];
             let dst = &mut layers[(y+GLOW_PAD)*X+x+GLOW_PAD];
             for c in 0..3 {
@@ -541,6 +582,7 @@ pub(crate) fn footer_material_painter(p: &Painter, footer: Option<Rect>, art: Re
 
 // The product can sample the real Store tile it painted, even when no
 // current campaign image is available. This does not claim seasonal parity.
+#[allow(dead_code)]
 pub(crate) fn paint_store_underlay(p: &Painter, rect: Rect) {
     if !rect.is_finite() || !rect.is_positive() || !rect.intersect(p.clip_rect()).is_positive() {
         return;
@@ -559,6 +601,7 @@ pub(crate) fn paint_store_underlay(p: &Painter, rect: Rect) {
 }
 
 pub(crate) const FOOTER_BLOCK: usize = 8;
+#[allow(dead_code)]
 pub(crate) const MAX_FOOTER_RADIUS: i32 = 96;
 
 pub(crate) fn footer_blur_kernel(dpr: f32) -> Option<(isize, Vec<f32>)> {
@@ -873,6 +916,17 @@ mod tests {
         let out_2x = header_glow([920, 430], &source_2x).unwrap();
         assert_eq!(out_2x.size, [34, 54]);
         assert_eq!(out_2x.pixels[27 * 34 + 17], center);
+        // CSS `object-fit: cover` into 10×30 samples the centered vertical strip
+        // (middle ~15.6% width), so far-edge colors do not pollute the glow center.
+        let mut striped = vec![Color32::from_rgb(160, 20, 20); 460 * 215];
+        for y in 0..215 {
+            for x in 190..270 {
+                striped[y * 460 + x] = Color32::from_rgb(0, 90, 120);
+            }
+        }
+        let cover_out = header_glow([460, 215], &striped).unwrap();
+        let cover_center = cover_out.pixels[27 * 34 + 17];
+        assert!(cover_center.b() > cover_center.r() && cover_center.g() > cover_center.r());
         assert!(header_glow([1, 1], &[Color32::WHITE]).is_none());
         assert!(header_glow([460, 215], &[Color32::WHITE]).is_none());
     }
@@ -902,6 +956,13 @@ mod tests {
             assert!((count.top() - 604.5).abs() < 0.01);
             assert!((count.width() - 20.0).abs() < 0.01);
             assert!((count.height() - 20.0).abs() < 0.01);
+            let pill = Rect::from_min_size(pos2(644.5, 52.0), vec2(103.0, 34.0));
+            paint_home_tab_pill_shadow(&p, pill, 1.0);
+            let avatar = Rect::from_min_size(pos2(50.0, 153.0), vec2(32.0, 32.0));
+            let bar = paint_home_friend_presence_bar(&p, avatar, 1.0, Color32::from_rgb(89, 191, 64));
+            assert!((bar.left() - 84.5).abs() < 0.01);
+            assert!((bar.width() - 2.5).abs() < 0.01);
+            assert!((bar.height() - 31.0).abs() < 0.01);
         });
         frame.textures_delta.clear();
         assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)

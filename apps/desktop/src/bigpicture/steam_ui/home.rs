@@ -224,6 +224,12 @@ impl HomeModel {
             || self.updates.iter().any(|c| id == Id::unique((NEWS_UPDATES, c.app_id)))
             || self.popular.iter().any(|c| id == Id::unique((NEWS_POPULAR, c.app_id)))
     }
+    fn lower_pane_focus(&self, id: Id) -> bool {
+        HomeTab::ALL.iter().any(|tab| id == tab.id())
+            || self.news_feed_focus(id)
+            || self.friends.iter().any(|f| id == Id::unique(("bp-steam-home-friend", f.steam_id)))
+            || self.recommended.iter().any(|r| id == Id::unique(("bp-steam-home-rec", r.app_id, r.owned_play_next)))
+    }
     /// Options are for a live library game, not a soundtrack or a store-only card.
     fn focused_options_target(&self, focused: Option<Id>) -> Option<(Id, AppId)> {
         let id = focused?;
@@ -335,6 +341,8 @@ enum HomeCaptionStyle {
     Odin,
     OdinFeatured(Rect),
     OdinPortrait(Rect),
+    OdinCalibratedFeatured(Rect),
+    OdinCalibratedPortrait(Rect),
 }
 
 #[derive(Clone, Copy)]
@@ -799,7 +807,11 @@ fn draw_inner_calibrated(
                 ((input.now - bp.focus.changed_at) as f32 / 0.55).clamp(0.0, 1.0)
             };
             let odin_featured = input.odin_recents && card_layout.is_featured_wide;
-            let art_rect = if odin_featured {
+            let calibrated_resting = calibrated_css.is_some() && odin_resting;
+            // Calibrated 1.42x layout already sizes card 0 to its exact settled
+            // focused bounds (`[26.5, 406.0, 480.5, 224.5]` CSS, 4.5 CSS gap to
+            // card 1); do not apply an extra 1.025x zoom that overlaps card 1.
+            let art_rect = if odin_featured && !calibrated_resting {
                 odin_featured_painter_rect(
                     card_layout.rect, hit.glow, paint::is_reduced_motion_ctx(ui.ctx()),
                 )
@@ -846,14 +858,27 @@ fn draw_inner_calibrated(
                     card.friends_playing,
                 );
             }
-            if let Some(u) = news_heading.filter(|_| card_layout.is_featured_wide) {
-                // Save the paint anchor only. Final focus is checked again
-                // after the lower regions have registered pointer focus.
+            if card_layout.is_featured_wide && (news_heading.is_some() || calibrated_resting) {
+                // Save the paint anchor for the focused header glow regardless of
+                // whether news items have loaded yet; final focus is verified after
+                // lower regions register pointer focus.
+                let snap_back = if news_heading.is_some() && density.is_finite() && density > 0.0 {
+                    1.0 / density
+                } else {
+                    0.0
+                };
                 measured_header = Some((
                     card.app_id,
-                    shown.min + vec2(0.0, if density.is_finite() && density > 0.0 { 1.0 / density } else { 0.0 }),
+                    shown.min + vec2(0.0, snap_back),
                     shown,
                 ));
+            }
+            if calibrated_resting && card_layout.is_featured_wide {
+                // Official SteamOS Home first screen signals focus on card 0 via
+                // wide aspect, drop shadow, ambient header glow, specular lift,
+                // and below-card caption—without a detached white outer border.
+                bp.focus.hide_ring();
+            } else if let Some(u) = news_heading.filter(|_| card_layout.is_featured_wide) {
                 ui.painter().rect_stroke(shown.expand(3.0*u), CornerRadius::ZERO,
                     Stroke::new(2.5*u, Color32::from_white_alpha(118)), StrokeKind::Outside);
                 bp.focus.hide_ring();
@@ -871,7 +896,13 @@ fn draw_inner_calibrated(
                     .clamp(0.0, 1.0)
             };
             if label_t > 0.01 {
-                let caption = if odin_resting {
+                let caption = if calibrated_resting {
+                    if odin_featured {
+                        HomeCaptionStyle::OdinCalibratedFeatured(shown)
+                    } else {
+                        HomeCaptionStyle::OdinCalibratedPortrait(shown)
+                    }
+                } else if odin_resting {
                     if odin_featured {
                         HomeCaptionStyle::OdinFeatured(shown)
                     } else {
@@ -938,6 +969,7 @@ enum HomeTabRowStyle {
     Legacy,
     Resting,
     RestingSimplifiedChinese,
+    RestingCalibrated,
     NewsPane,
 }
 
@@ -1261,20 +1293,32 @@ fn draw_odin_home_tab_row(
     let p = ui.painter().with_clip_rect(row.intersect(clip));
     let p = &p;
     // The first-screen legend and the pinned pane are different states.
-    // Only the pane uses the measured pills from home.tab.* and
-    // home.newsinfo.scrolled (12px bold, 34px pill, 2px between pills).
+    // The pinned pane uses measured 34px pills (`home.tab.*.default`), while
+    // `RestingCalibrated` uses the exact 12px/26px-gap first-screen legend
+    // (`home.topbar.default.layout.json` nodes 64-70).
     let news = style == HomeTabRowStyle::NewsPane;
-    let css = super::chrome::home_css_unit(s);
-    let metric = |golden, legacy| if news { golden * css } else { legacy * s };
-    let tab_gap = metric(2.0, 31.0);
+    let cal_resting = style == HomeTabRowStyle::RestingCalibrated;
+    let css = if cal_resting { s } else { super::chrome::home_css_unit(s) };
+    let tab_gap = if news {
+        2.0 * css
+    } else if cal_resting {
+        26.0 * css
+    } else {
+        31.0 * s
+    };
     let measured = HomeTabAddonMetrics::measured(css);
-    let slot_addon = if news { measured } else { HomeTabAddonMetrics::legacy(s) };
-    let resting = matches!(style, HomeTabRowStyle::Resting | HomeTabRowStyle::RestingSimplifiedChinese);
+    let slot_addon = if news || cal_resting { measured } else { HomeTabAddonMetrics::legacy(s) };
+    let resting = matches!(
+        style,
+        HomeTabRowStyle::Resting
+            | HomeTabRowStyle::RestingSimplifiedChinese
+            | HomeTabRowStyle::RestingCalibrated
+    );
     // Match the first-screen marker boxes without resizing the established
     // localized focus slots or changing the painter for the pinned pane.
     let ink_addon = if resting { measured } else { slot_addon };
     let badge_h = ink_addon.badge_height.min(row.height());
-    let label_font = w::font_bold(metric(12.0, 16.0));
+    let label_font = w::font_bold(if news || cal_resting { 12.0 * css } else { 16.0 * s });
     let count_font = w::font_bold(slot_addon.count_size);
 
     struct TabRun {
@@ -1305,7 +1349,7 @@ fn draw_odin_home_tab_row(
         + tab_gap * (tabs.len().saturating_sub(1) as f32);
     if let Some(action) = overflow_home_tabs(ui, focus, row, clip, tabs, active, s,
         if news { 96.0*s } else { 0.0 }, news.then_some(widths.as_slice())) { return action; }
-    let cy = row.center().y + if news { 0.0 } else { 3.0 * s };
+    let cy = row.center().y + if news || cal_resting { 0.0 } else { 3.0 * s };
     if news {
         use super::glyphs::{self, GlyphStyle, SteamGlyph};
         let h = (20.5 * css).min(row.height() * 0.72);
@@ -1338,6 +1382,9 @@ fn draw_odin_home_tab_row(
         let ink = if hit.focused {
             focus.hide_ring();
             let (shape, radius) = if news { (pill, pill.height() * 0.5) } else { (target, 3.0 * s) };
+            if news {
+                home_scene_paint::paint_home_tab_pill_shadow(p, shape, css);
+            }
             p.rect_filled(shape, primitives::corner_radius(radius), SpPalette::FOCUS_BG);
             if news { Color32::from_rgb(35, 38, 46) } else { SpPalette::FOCUS_INK }
         } else if news {
@@ -1350,6 +1397,8 @@ fn draw_odin_home_tab_row(
             } else {
                 Color32::from_rgb(220, 222, 223)
             }
+        } else if cal_resting {
+            Color32::from_rgb(169, 171, 174)
         } else if idx == active {
             SpPalette::GREYNEUTRAL_12
         } else {
@@ -1388,22 +1437,31 @@ fn draw_odin_home_tab_row(
                 vec2(ink_addon.badge_width(count.size().x), badge_h),
             );
             let reference = style != HomeTabRowStyle::Legacy && !hit.focused;
-            // Match the official idle icon's neutral ink. The real numeric
-            // count stays a little lighter for 4.62:1 contrast on the pill.
-            let badge_ink = if news {
+            let focused_pane_badge = news && hit.focused;
+            // Official `home.tab.friends.default.layout.json` nodes 111-115:
+            // when the Friends tab pill is focused (white `#FFFFFF` pill), the
+            // online count pill switches to bright Steam green `#59BF40` with
+            // pure white icon & count ink.
+            let badge_ink = if focused_pane_badge {
+                Color32::WHITE
+            } else if news {
                 Color32::from_rgb(220, 222, 223)
             } else if reference {
                 Color32::from_rgb(187, 190, 193)
             } else {
                 Color32::from_rgb(183, 208, 190)
             };
-            p.rect_filled(
-                badge, primitives::corner_radius(badge_h * 0.5),
-                if news { Color32::from_rgb(35, 108, 57) } else { Color32::from_rgb(30, 86, 50) },
-            );
+            let badge_bg = if focused_pane_badge {
+                SpPalette::PLAY_GREEN
+            } else if news {
+                Color32::from_rgb(35, 108, 57)
+            } else {
+                Color32::from_rgb(30, 86, 50)
+            };
+            p.rect_filled(badge, primitives::corner_radius(badge_h * 0.5), badge_bg);
             let icon_w = ink_addon.badge_icon;
             let icon_center = pos2(badge.left() + ink_addon.badge_pad + 0.5 * icon_w, cy);
-            if reference {
+            if reference || focused_pane_badge {
                 let icon = Rect::from_center_size(icon_center, vec2(icon_w, icon_w));
                 // The pinned pane is not dimmed like the first-screen legend.
                 let icon_ink = if news { badge_ink } else { Color32::from_rgb(169, 171, 174) };
@@ -1436,16 +1494,20 @@ fn draw_lower_tabs(
     let view = input.view;
     let top = input.top;
     let s = primitives::sanitize_scale(input.scale);
-    let tab_s = calibrated_css
-        .filter(|_| input.odin_recents && !model.carousel.is_empty())
-        .map_or(s, |css| css * (1.50 / 1.42));
+    let cal_css = calibrated_css.filter(|_| input.odin_recents && !model.carousel.is_empty());
     let clip = ui.clip_rect();
     // 5. Lower Centered 3-Tab Strip (`What's New` / `Friends` / `Recommended`) flanked by `[LB]`/`[RB]`.
     let bands = news_unit.filter(|_| model.show_whats_new && !model.news.is_empty())
         .and_then(|u| gap16::NewsBands::fit(view.width(), u).map(|g| (u,g)));
-    let content_w = bands.map_or_else(|| strip_avail_w.min(SpMetrics::CONTENT_MAX_WIDTH*s), |(_,g)| g.width);
-    let content_left = bands.map_or(view.center().x-content_w*0.5, |(_,g)| view.left()+g.side);
-    let tab_bar_h = if let Some(css) = calibrated_css.filter(|_| input.odin_recents && !model.carousel.is_empty()) {
+    let (content_left, content_w) = if let Some(css) = cal_css {
+        let side = (38.0 * css).min(view.width() * 0.08);
+        (view.left() + side, (view.width() - 2.0 * side).max(1.0))
+    } else {
+        let w = bands.map_or_else(|| strip_avail_w.min(SpMetrics::CONTENT_MAX_WIDTH * s), |(_, g)| g.width);
+        let l = bands.map_or(view.center().x - w * 0.5, |(_, g)| view.left() + g.side);
+        (l, w)
+    };
+    let tab_bar_h = if let Some(css) = cal_css {
         (39.0 * css).max(paint::MIN_HIT_TARGET_PX)
     } else {
         bands.map_or_else(|| home_tab_bar_height(s), |(_, g)| g.tab_h)
@@ -1467,29 +1529,65 @@ fn draw_lower_tabs(
     // Retain the underlying first-screen legend while a side drawer owns input.
     let resting_badge =
         home_visuals_enabled(bp, ui) && !show_recents_heading(odin_tabs, model.installed_ready, view.top() - top);
-    let news_focus = bands.is_some() && bp.focus.current.is_some_and(|id| model.news_feed_focus(id));
-    if news_focus && let Some((u,_)) = bands {
-        let top = (tab_bar_top-10.0*u).max(view.top());
-        let pane = Rect::from_min_max(pos2(view.left(),top), view.max);
+    let scrolled_to_lower = view.top() - top > 1.0;
+    let lower_pane_active = cal_css.is_some()
+        && odin_tabs
+        && (scrolled_to_lower || bp.focus.current.is_some_and(|id| model.lower_pane_focus(id)));
+    let news_focus = lower_pane_active
+        || (bands.is_some() && bp.focus.current.is_some_and(|id| model.news_feed_focus(id)));
+    if news_focus {
+        let pane_pad = cal_css.map(|css| 10.0 * css).or_else(|| bands.map(|(u, _)| 10.0 * u)).unwrap_or(0.0);
+        let pane_top = (tab_bar_top - pane_pad).max(view.top());
+        let pane = Rect::from_min_max(pos2(view.left(), pane_top), view.max);
         if pane.is_positive() {
-            ui.painter().with_clip_rect(clip.intersect(view)).rect_filled(pane,CornerRadius::ZERO,
-                Color32::from_rgb(12,16,20));
+            let pane_bg = if cal_css.is_some() {
+                Color32::from_rgb(9, 13, 18)
+            } else {
+                Color32::from_rgb(12, 16, 20)
+            };
+            ui.painter().with_clip_rect(clip.intersect(view)).rect_filled(pane, CornerRadius::ZERO, pane_bg);
         }
     }
-    let row_style = if news_focus { HomeTabRowStyle::NewsPane } else { HomeTabRowStyle::for_home(
-        resting_badge, i18n::language() == i18n::Lang::SimplifiedChinese,
-    ) };
+    let row_style = if news_focus {
+        HomeTabRowStyle::NewsPane
+    } else if cal_css.is_some() && resting_badge {
+        HomeTabRowStyle::RestingCalibrated
+    } else {
+        HomeTabRowStyle::for_home(
+            resting_badge, i18n::language() == i18n::Lang::SimplifiedChinese,
+        )
+    };
+    let tab_s = match (cal_css, row_style) {
+        (Some(css), HomeTabRowStyle::RestingCalibrated) => css,
+        (Some(css), _) => css * (1.50 / 1.42),
+        (None, _) => s,
+    };
     // The in-flow tab rectangle remains the layout/anchor reference. Only its
     // visual and hit rectangle sticks; the store banner and stories still scroll.
     let odin_news = odin_tabs && home_visuals_enabled(bp, ui) && model.active_tab == HomeTab::WhatsNew
         && model.show_whats_new && !model.news.is_empty();
-    let rail = NewsRail::layout(content_left, content_w, s, odin_news.then_some(view),
-        bands.map(|(_, g)| g));
-    let (visible_tabs, feed_clip) = rail.sticky_strip(tab_bar_rect, view, clip);
+    let rail = if let Some(css) = cal_css.filter(|_| odin_tabs) {
+        NewsRail::calibrated(content_left, content_w, css)
+    } else {
+        NewsRail::layout(content_left, content_w, s, odin_news.then_some(view),
+            bands.map(|(_, g)| g))
+    };
+    let allow_sticky = rail.odin && (odin_news || cal_css.is_some());
+    let (visible_tabs, feed_clip) = if allow_sticky {
+        rail.sticky_strip(tab_bar_rect, view, clip)
+    } else {
+        (tab_bar_rect, clip)
+    };
     let sticky = visible_tabs != tab_bar_rect;
     if sticky {
         let backing = Rect::from_min_max(view.min, pos2(view.right(), visible_tabs.bottom()));
-        let color = if bands.is_some() { Color32::from_rgb(12, 16, 20) } else { SpPalette::GREYNEUTRAL_2 };
+        let color = if cal_css.is_some() {
+            Color32::from_rgb(9, 13, 18)
+        } else if bands.is_some() {
+            Color32::from_rgb(12, 16, 20)
+        } else {
+            SpPalette::GREYNEUTRAL_2
+        };
         ui.painter().rect_filled(backing, CornerRadius::ZERO, color);
     }
     let activated = if odin_tabs {
@@ -1512,7 +1610,7 @@ fn draw_lower_tabs(
     // The ordinary first screen does not show a hard rule below the legend.
     // Keep the reserved divider space and show the previous divider when
     // scrolling to the lower panel or using another presentation.
-    if !sticky && bands.is_none() && (!odin_tabs || view.top() - top > 1.0) {
+    if !sticky && bands.is_none() && cal_css.is_none() && (!odin_tabs || view.top() - top > 1.0) {
         let divider_rect = Rect::from_min_size(
             pos2(content_left, tab_bar_rect.bottom() + 4.0 * s),
             vec2(content_w, (1.0 * s).max(1.0)),
@@ -1527,8 +1625,23 @@ fn draw_lower_tabs(
     // 6. Active Lower Tab Content Strip. Clip images, text, pointer hits and rings
     // below the pinned tabs together, without creating a separate page scroller.
     if sticky { ui.set_clip_rect(feed_clip); }
-    let mut panel_top = home_lower_panel_top(tab_bar_rect.bottom(), s, !model.carousel.is_empty());
-    if let Some((u,g)) = bands {
+    let panel_s = cal_css.unwrap_or(s);
+    let mut panel_top = if let Some(css) = cal_css {
+        tab_bar_rect.bottom() + 20.0 * css
+    } else {
+        home_lower_panel_top(tab_bar_rect.bottom(), s, !model.carousel.is_empty())
+    };
+    if let Some(css) = cal_css.filter(|_| model.active_tab == HomeTab::WhatsNew && model.show_whats_new && !model.news.is_empty()) {
+        bp.steam_home_navigation.news_anchor = Some((tab_bar_top - top - 12.0 * css).max(0.0));
+        let banner = Rect::from_min_size(
+            pos2(content_left, tab_bar_rect.bottom() + 20.0 * css),
+            vec2(content_w, 215.0 * css),
+        );
+        if paint_news_store_entry(bp, ui, banner, feed_clip, css, s) && action.is_none() {
+            action = Some(HomeAction::OpenStore);
+        }
+        panel_top = banner.bottom() + 24.0 * css;
+    } else if let Some((u, g)) = bands {
         bp.steam_home_navigation.news_anchor = Some(gap16::anchor(tab_bar_top, top, u));
         let banner = Rect::from_min_size(pos2(content_left, tab_bar_rect.bottom()+g.tab_gap),
             vec2(content_w,g.banner_h));
@@ -1546,30 +1659,56 @@ fn draw_lower_tabs(
             feed_clip,
             model,
             input.reduced_motion,
-            s,
+            panel_s,
         ),
-        HomeTab::Friends => draw_friends_panel(
-            bp,
-            ui,
-            content_left,
-            panel_top,
-            content_w,
-            clip,
-            model,
-            input.reduced_motion,
-            s,
-        ),
-        HomeTab::Recommended => draw_recommended_panel(
-            bp,
-            ui,
-            content_left,
-            panel_top,
-            content_w,
-            clip,
-            model,
-            input.reduced_motion,
-            s,
-        ),
+        HomeTab::Friends => if let Some(css) = cal_css {
+            draw_friends_panel_calibrated(
+                bp,
+                ui,
+                content_left,
+                panel_top,
+                content_w,
+                feed_clip,
+                model,
+                css,
+            )
+        } else {
+            draw_friends_panel(
+                bp,
+                ui,
+                content_left,
+                panel_top,
+                content_w,
+                clip,
+                model,
+                input.reduced_motion,
+                s,
+            )
+        },
+        HomeTab::Recommended => if let Some(css) = cal_css {
+            draw_recommended_panel_calibrated(
+                bp,
+                ui,
+                content_left,
+                panel_top,
+                content_w,
+                feed_clip,
+                model,
+                css,
+            )
+        } else {
+            draw_recommended_panel(
+                bp,
+                ui,
+                content_left,
+                panel_top,
+                content_w,
+                clip,
+                model,
+                input.reduced_motion,
+                s,
+            )
+        },
     };
     if action.is_none() {
         action = panel_action;
@@ -1581,9 +1720,9 @@ fn draw_lower_tabs(
             (NEWS_POPULAR, t!("Popular with your friends"), &model.popular, true),
         ] {
             if cards.is_empty() { continue; }
-            panel_h += 28.0 * s;
+            panel_h += 24.0 * panel_s;
             let (height, next) = news_continuation(bp, ui, rail, panel_top + panel_h,
-                feed_clip, key, &heading, cards, wide_art, s);
+                feed_clip, key, &heading, cards, wide_art, panel_s);
             panel_h += height;
             if action.is_none() { action = next; }
         }
@@ -1599,7 +1738,7 @@ fn draw_lower_tabs(
         action = options.map(|(_, app_id)| HomeAction::OpenOptions(app_id));
     }
 
-    let mut total_height = (panel_top + panel_h - top + 36.0 * s).max(view.height());
+    let mut total_height = (panel_top + panel_h - top + 36.0 * panel_s).max(view.height());
     if let Some(a) = bp.steam_home_navigation.news_anchor { total_height = total_height.max(a + view.height()); }
     (total_height, action.filter(|_| ui.is_enabled()))
 }
@@ -1894,13 +2033,17 @@ fn paint_focused_carousel_label(
         return;
     }
     let odin_recents = !matches!(style, HomeCaptionStyle::Legacy);
+    let calibrated = matches!(
+        style,
+        HomeCaptionStyle::OdinCalibratedFeatured(_) | HomeCaptionStyle::OdinCalibratedPortrait(_)
+    );
     let featured = match style {
-        HomeCaptionStyle::OdinFeatured(shown) =>
+        HomeCaptionStyle::OdinFeatured(shown) | HomeCaptionStyle::OdinCalibratedFeatured(shown) =>
             featured_caption_gutter(label_band_rect, p.clip_rect(), card_rect, shown, s),
         _ => None,
     };
     let portrait = match style {
-        HomeCaptionStyle::OdinPortrait(shown) =>
+        HomeCaptionStyle::OdinPortrait(shown) | HomeCaptionStyle::OdinCalibratedPortrait(shown) =>
             portrait_caption_gutter(label_band_rect, p.clip_rect(), card_rect, shown, s),
         _ => None,
     };
@@ -1921,7 +2064,17 @@ fn paint_focused_carousel_label(
     let clipped = p.with_clip_rect(caption_clip);
 
     // Row 1 is the media title, independent of install/playback status.
-    let title_inset_y = if featured.is_some() { 9.5 } else if odin_recents { 8.0 } else { 12.0 };
+    // Calibrated 1.42x matches `home.topbar.default.layout.json` node 24
+    // (`y = card_bottom + 6.0 CSS`, `18px/800`).
+    let title_inset_y = if calibrated {
+        6.0
+    } else if featured.is_some() {
+        9.5
+    } else if odin_recents {
+        8.0
+    } else {
+        12.0
+    };
     let title_y = label_band_rect.top() + title_inset_y * s + lift_y;
     let (lead_icon, lead_color) = if card.running || (card.installed && !card.soundtrack) {
         (icons::PLAY, SpPalette::PLAY_GREEN)
@@ -1946,7 +2099,9 @@ fn paint_focused_carousel_label(
         pos2(x + inset, title_y),
         Align2::LEFT_TOP,
         &card.title,
-        if odin_recents {
+        if calibrated {
+            w::font_bold(18.0 * s)
+        } else if odin_recents {
             w::font_bold(SpTypography::MENU_ITEM * s)
         } else {
             w::font_medium(SpTypography::MENU_ITEM * s)
@@ -1956,22 +2111,47 @@ fn paint_focused_carousel_label(
     );
 
     // Row 2 uses the existing install, play, soundtrack and friends state.
-    let meta_inset_y = if featured.is_some() { 32.0 } else if odin_recents { 30.0 } else { 34.0 };
+    // Calibrated 1.42x matches `home.topbar.default.layout.json` nodes 25-26
+    // (play triangle centered at `+32.0 CSS`, text at `x+15.5, +26.5 CSS`).
+    let meta_inset_y = if calibrated {
+        26.5
+    } else if featured.is_some() {
+        32.0
+    } else if odin_recents {
+        30.0
+    } else {
+        34.0
+    };
     let meta_y = label_band_rect.top() + meta_inset_y * s + lift_y;
-    let meta_inset = if odin_recents { 16.0 * s } else { 0.0 };
+    let meta_inset = if calibrated {
+        15.5 * s
+    } else if odin_recents {
+        16.0 * s
+    } else {
+        0.0
+    };
     let meta_x = x + meta_inset;
     let meta_w = (max_w - meta_inset).max(1.0);
     if (featured.is_some() || portrait.is_some()) && lead_icon == icons::PLAY {
         // A real playable/running game uses the solid compact play mark
         // on the status line. Download and soundtrack glyphs stay truthful.
-        let y = meta_y + (if featured.is_some() { 13.0 } else { 9.5 }) * s;
-        let x = x + 1.4 * s;
-        clipped.add(egui::Shape::convex_polygon(
-            vec![pos2(x,y-5.0*s), pos2(x+8.7*s,y), pos2(x,y+5.0*s)],
-            lead_color.gamma_multiply(alpha), Stroke::NONE,
-        ));
+        if calibrated {
+            home_scene_paint::paint_home_play_triangle(
+                &clipped,
+                pos2(x, label_band_rect.top() + 32.0 * s + lift_y),
+                s,
+                lead_color.gamma_multiply(alpha),
+            );
+        } else {
+            let y = meta_y + (if featured.is_some() { 13.0 } else { 9.5 }) * s;
+            let x = x + 1.4 * s;
+            clipped.add(egui::Shape::convex_polygon(
+                vec![pos2(x,y-5.0*s), pos2(x+8.7*s,y), pos2(x,y+5.0*s)],
+                lead_color.gamma_multiply(alpha), Stroke::NONE,
+            ));
+        }
     } else if odin_recents {
-        let icon_y = if featured.is_some() { 11.0 } else { 7.0 };
+        let icon_y = if calibrated { 6.0 } else if featured.is_some() { 11.0 } else { 7.0 };
         clipped.text(
             pos2(x, meta_y + icon_y * s),
             Align2::LEFT_CENTER,
@@ -2206,6 +2386,22 @@ struct NewsRail {
 }
 
 impl NewsRail {
+    /// Official calibrated 1.42x What's New card geometry (`home.tab.newsinfo.default.layout.json`
+    /// nodes 127-165): `300×265 CSS` sharp cards (`169 CSS` 16:9 art + `96 CSS` translucent footer,
+    /// `12 CSS` gap, `22 CSS` date label above each card).
+    fn calibrated(left: f32, width: f32, css: f32) -> Self {
+        Self {
+            left,
+            width,
+            card_w: (300.0 * css).min(width),
+            img_h: 169.0 * css,
+            meta_h: 96.0 * css,
+            date_h: 22.0 * css,
+            gap: 12.0 * css,
+            odin: true,
+        }
+    }
+
     fn layout(left: f32, width: f32, s: f32, view: Option<Rect>, bands: Option<gap16::NewsBands>) -> Self {
         if let Some(g) = bands {
             Self {
@@ -2413,10 +2609,69 @@ fn draw_whats_new_panel(
         }
 
         let p = ui.painter();
-        let pad_x = 12.0 * s;
+        let pad_x = if odin && meta_h >= 80.0 * s && date_h > 0.0 { 10.0 * s } else { 12.0 * s };
         let max_text_w = (shown.width() - pad_x * 2.0).max(1.0);
         rail.paint_reader(p, img_rect, clip, &item.summary, hit.focused, s);
-        if odin && date_h == 0.0 {
+        if odin && date_h > 0.0 && meta_h >= 80.0 * s {
+            // Official calibrated 1.42x News card (`home.tab.newsinfo.default.layout.json`
+            // nodes 127-135): `#30353A` (`rgba(255,255,255,0.15)` over `#090D12`) footer,
+            // 2-line 16px title, bottom 20×20 app icon + 14px `#8B929A` source label,
+            // and date label above the card when present.
+            let footer_rect = Rect::from_min_max(pos2(shown.left(), img_rect.bottom()), shown.max);
+            let footer_bg = if hit.focused {
+                Color32::from_rgb(56, 58, 65)
+            } else {
+                Color32::from_rgb(48, 53, 58)
+            };
+            p.rect_filled(footer_rect, CornerRadius::ZERO, footer_bg);
+            paint::wrapped(
+                p,
+                pos2(shown.left() + pad_x, img_rect.bottom() + 10.0 * s),
+                &item.title,
+                w::font(16.0 * s),
+                SpPalette::FIELD_LABEL,
+                max_text_w,
+                2,
+            );
+            if !item.source_meta.is_empty() {
+                let (source_label, date_label) = match item.source_meta.rsplit_once(" · ") {
+                    Some((src, date)) if !src.trim().is_empty() && !date.trim().is_empty() => {
+                        (src.trim(), Some(date.trim()))
+                    }
+                    _ => (item.source_meta.as_str(), None),
+                };
+                if let Some(date) = date_label {
+                    paint::line(
+                        p,
+                        pos2(rect.left(), rect.top() - date_h),
+                        Align2::LEFT_TOP,
+                        date,
+                        w::font(14.0 * s),
+                        Color32::from_rgb(139, 146, 154),
+                        shown.width(),
+                    );
+                }
+                let icon_side = 20.0 * s;
+                let icon_rect = Rect::from_min_size(
+                    pos2(shown.left() + pad_x, img_rect.bottom() + 66.0 * s),
+                    vec2(icon_side, icon_side),
+                );
+                let header_u = art::header(item.app_id);
+                if !w::paint_cover_first(ui, icon_rect, &[header_u.as_str()], CornerRadius::ZERO) {
+                    p.rect_filled(icon_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+                }
+                let src_x = icon_rect.right() + 5.0 * s;
+                paint::line(
+                    p,
+                    pos2(src_x, icon_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    source_label,
+                    w::font(14.0 * s),
+                    Color32::from_rgb(139, 146, 154),
+                    (shown.right() - src_x - pad_x).max(1.0),
+                );
+            }
+        } else if odin && date_h == 0.0 {
             paint::wrapped(p, pos2(shown.left() + pad_x, img_rect.bottom() + 12.0 * s), &item.title,
                 w::font_semibold(21.0 * s), SpPalette::HIGH_EMPHASIS, max_text_w, 2);
             if !item.source_meta.is_empty() {
@@ -2458,6 +2713,271 @@ fn draw_whats_new_panel(
     let row_rect = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
     advance_horizontal_scroller(bp.scroller("steam-home-news"), ui, row_rect.intersect(clip), content_w, width);
     (card_h + date_h, action)
+}
+
+/// Official calibrated 1.42x SteamOS Friends tab (`home.tab.friends.default.layout.json`):
+/// - Online-only friends: compact `206×62 CSS` sharp cards (`rgba(172,178,201,0.14)`),
+///   `32×32` avatar + `2.5×31` `#4CB4FF` bar + `15px #B3DFFF` name + `12px #4CB4FF` status.
+/// - In-game friends: `378×152 CSS` sharp cards (`gap 10 CSS`) with left `86×129 CSS` (2:3)
+///   game portrait, right `16px #FFFFFF` title, `12px #59BF40` playing status, `32×32` avatar
+///   + `2.5×31 #59BF40` bar + `16px #C2FFB3` friend name, and `12px #8B929A` "In library" label.
+#[allow(clippy::too_many_arguments)]
+fn draw_friends_panel_calibrated(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    left: f32,
+    top: f32,
+    width: f32,
+    clip: Rect,
+    model: &HomeModel,
+    css: f32,
+) -> (f32, Option<HomeAction>) {
+    if model.friends.is_empty() {
+        return (
+            paint_lower_empty_notice(ui.painter(), left, top, width, t!("No friends online"), css),
+            None,
+        );
+    }
+
+    let online_only: Vec<&HomeFriendCard> = model
+        .friends
+        .iter()
+        .filter(|f| !f.in_game && f.game_app_id.is_none())
+        .collect();
+    let playing: Vec<&HomeFriendCard> = model
+        .friends
+        .iter()
+        .filter(|f| f.in_game || f.game_app_id.is_some())
+        .collect();
+
+    let card_bg = Color32::from_rgba_unmultiplied(172, 178, 201, 36);
+    let card_bg_focused = Color32::from_rgba_unmultiplied(172, 178, 201, 66);
+    let online_blue = Color32::from_rgb(76, 180, 255);
+    let online_name = Color32::from_rgb(179, 223, 255);
+    let ingame_name = Color32::from_rgb(194, 255, 179);
+    let muted_ink = Color32::from_rgb(139, 146, 154);
+
+    let mut cursor_y = top;
+    let mut action = None;
+
+    if !online_only.is_empty() {
+        let heading_h = 22.0 * css;
+        paint::line(
+            ui.painter(),
+            pos2(left, cursor_y),
+            Align2::LEFT_TOP,
+            t!("Online"),
+            w::font_medium(18.0 * css),
+            Color32::WHITE,
+            width,
+        );
+        cursor_y += heading_h + 10.0 * css;
+
+        let card_w = 206.0 * css;
+        let card_h = 62.0 * css;
+        let gap = 10.0 * css;
+        let scroll_x = bp.scroller("steam-home-friends-online").pos;
+        for (i, friend) in online_only.iter().enumerate() {
+            let local_x = i as f32 * (card_w + gap);
+            let rect = Rect::from_min_size(pos2(left + local_x - scroll_x, cursor_y), vec2(card_w, card_h));
+            let id = Id::unique(("bp-steam-home-friend", friend.steam_id));
+            let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+            if hit.focused && bp.focus.moved {
+                bp.scroller("steam-home-friends-online")
+                    .reveal(local_x, local_x + card_w, width, card_w * 0.35 + gap);
+            }
+            if hit.activated && action.is_none() {
+                action = Some(HomeAction::OpenFriend(friend.steam_id));
+            }
+            if rect.right() < clip.left() - 40.0 * css || rect.left() > clip.right() + 40.0 * css {
+                continue;
+            }
+            let p = ui.painter();
+            p.rect_filled(rect, CornerRadius::ZERO, if hit.focused { card_bg_focused } else { card_bg });
+            let av_side = 32.0 * css;
+            let av_rect = Rect::from_min_size(
+                pos2(rect.left() + 12.0 * css, rect.center().y - av_side * 0.5),
+                vec2(av_side, av_side),
+            );
+            let av_url = art::avatar(friend.avatar_hash.as_deref());
+            if !w::paint_cover_first(ui, av_rect, &[av_url.as_str()], CornerRadius::ZERO) {
+                p.rect_filled(av_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_5);
+                p.text(av_rect.center(), Align2::CENTER_CENTER, icons::USER, w::font(15.0 * css), SpPalette::FIELD_LABEL);
+            }
+            let bar = home_scene_paint::paint_home_friend_presence_bar(p, av_rect, css, online_blue);
+            let text_x = bar.right() + 6.0 * css;
+            let max_text_w = (rect.right() - text_x - 8.0 * css).max(1.0);
+            paint::line(
+                p,
+                pos2(text_x, rect.top() + 11.5 * css),
+                Align2::LEFT_TOP,
+                &friend.name,
+                w::font(15.0 * css),
+                online_name,
+                max_text_w,
+            );
+            let status = if friend.status_text.is_empty() { t!("Online") } else { friend.status_text.as_str() };
+            paint::line(
+                p,
+                pos2(text_x, rect.top() + 30.5 * css),
+                Align2::LEFT_TOP,
+                status,
+                w::font(12.0 * css),
+                online_blue,
+                max_text_w,
+            );
+            if hit.focused {
+                bp.focus.hide_ring();
+                paint_news_entry_border(p, rect, clip, css, true);
+            }
+        }
+        let content_w = (online_only.len() as f32 * (card_w + gap) - gap).max(0.0);
+        let row_rect = Rect::from_min_size(pos2(left, cursor_y), vec2(width, card_h));
+        advance_horizontal_scroller(
+            bp.scroller("steam-home-friends-online"),
+            ui,
+            row_rect.intersect(clip),
+            content_w,
+            width,
+        );
+        cursor_y += card_h + if playing.is_empty() { 0.0 } else { 24.0 * css };
+    }
+
+    if !playing.is_empty() {
+        let heading = t!("Friends playing right now: {n}", n = playing.len());
+        paint::line(
+            ui.painter(),
+            pos2(left, cursor_y),
+            Align2::LEFT_TOP,
+            &heading,
+            w::font_medium(18.0 * css),
+            Color32::WHITE,
+            width,
+        );
+        cursor_y += 22.0 * css + 10.0 * css;
+
+        let card_w = 378.0 * css;
+        let card_h = 152.0 * css;
+        let gap = 10.0 * css;
+        let scroll_x = bp.scroller("steam-home-friends").pos;
+        for (i, friend) in playing.iter().enumerate() {
+            let local_x = i as f32 * (card_w + gap);
+            let rect = Rect::from_min_size(pos2(left + local_x - scroll_x, cursor_y), vec2(card_w, card_h));
+            let id = Id::unique(("bp-steam-home-friend", friend.steam_id));
+            let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+            if hit.focused && bp.focus.moved {
+                bp.scroller("steam-home-friends")
+                    .reveal(local_x, local_x + card_w, width, card_w * 0.35 + gap);
+            }
+            if hit.activated && action.is_none() {
+                action = Some(
+                    if friend.owns_game
+                        && let Some(gid) = friend.game_app_id.filter(|&g| g != 0)
+                    {
+                        HomeAction::OpenGame(gid)
+                    } else {
+                        HomeAction::OpenFriend(friend.steam_id)
+                    },
+                );
+            }
+            if rect.right() < clip.left() - 40.0 * css || rect.left() > clip.right() + 40.0 * css {
+                continue;
+            }
+            let p = ui.painter();
+            p.rect_filled(rect, CornerRadius::ZERO, if hit.focused { card_bg_focused } else { card_bg });
+
+            // Left 86×129 CSS (2:3 portrait) game cover (`home.tab.friends.default.layout.json` node 178).
+            let cover_rect = Rect::from_min_size(
+                rect.min + vec2(12.0 * css, 11.0 * css),
+                vec2(86.0 * css, 129.0 * css),
+            );
+            let painted_cover = if let Some(gid) = friend.game_app_id.filter(|&g| g != 0) {
+                let cap_u = art::capsule(gid);
+                let hdr_u = art::header(gid);
+                w::paint_cover_first(ui, cover_rect, &[cap_u.as_str(), hdr_u.as_str()], CornerRadius::ZERO)
+            } else {
+                false
+            };
+            if !painted_cover {
+                p.rect_filled(cover_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+            }
+
+            let text_x = rect.left() + 108.0 * css;
+            let max_text_w = (rect.right() - text_x - 12.0 * css).max(1.0);
+            let title_text = if friend.status_text.is_empty() {
+                friend.name.as_str()
+            } else {
+                friend.status_text.as_str()
+            };
+            paint::line(
+                p,
+                pos2(text_x, rect.top() + 20.0 * css),
+                Align2::LEFT_TOP,
+                title_text,
+                w::font(16.0 * css),
+                Color32::WHITE,
+                max_text_w,
+            );
+            paint::line(
+                p,
+                pos2(text_x, rect.top() + 43.5 * css),
+                Align2::LEFT_TOP,
+                t!("Friends playing now"),
+                w::font(12.0 * css),
+                SpPalette::PLAY_GREEN,
+                max_text_w,
+            );
+
+            let av_side = 32.0 * css;
+            let av_rect = Rect::from_min_size(
+                pos2(text_x, rect.top() + 72.5 * css),
+                vec2(av_side, av_side),
+            );
+            let av_url = art::avatar(friend.avatar_hash.as_deref());
+            if !w::paint_cover_first(ui, av_rect, &[av_url.as_str()], CornerRadius::ZERO) {
+                p.rect_filled(av_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_5);
+                p.text(av_rect.center(), Align2::CENTER_CENTER, icons::USER, w::font(15.0 * css), SpPalette::FIELD_LABEL);
+            }
+            let bar = home_scene_paint::paint_home_friend_presence_bar(p, av_rect, css, SpPalette::PLAY_GREEN);
+            let name_x = bar.right() + 6.0 * css;
+            paint::line(
+                p,
+                pos2(name_x, av_rect.center().y),
+                Align2::LEFT_CENTER,
+                &friend.name,
+                w::font(16.0 * css),
+                ingame_name,
+                (rect.right() - name_x - 10.0 * css).max(1.0),
+            );
+            if friend.owns_game {
+                paint::line(
+                    p,
+                    pos2(text_x, rect.top() + 114.0 * css),
+                    Align2::LEFT_TOP,
+                    t!("In library"),
+                    w::font(12.0 * css),
+                    muted_ink,
+                    max_text_w,
+                );
+            }
+            if hit.focused {
+                bp.focus.hide_ring();
+                paint_news_entry_border(p, rect, clip, css, true);
+            }
+        }
+        let content_w = (playing.len() as f32 * (card_w + gap) - gap).max(0.0);
+        let row_rect = Rect::from_min_size(pos2(left, cursor_y), vec2(width, card_h));
+        advance_horizontal_scroller(
+            bp.scroller("steam-home-friends"),
+            ui,
+            row_rect.intersect(clip),
+            content_w,
+            width,
+        );
+        cursor_y += card_h;
+    }
+
+    ((cursor_y - top).max(0.0), action)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2606,6 +3126,123 @@ fn draw_friends_panel(
     let row_rect = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
     advance_horizontal_scroller(bp.scroller("steam-home-friends"), ui, row_rect, content_w, width);
     (card_h, action)
+}
+
+/// Official calibrated 1.42x SteamOS Recommended tab (`home.tab.recommended.default.layout.json`):
+/// sharp `r = 0` `300×218 CSS` cards (`16:9` art + `49 CSS` translucent footer, `12 CSS` gap)
+/// under a `18px/500` `#FFFFFF` heading, aligned to the `38 CSS` content gutter.
+#[allow(clippy::too_many_arguments)]
+fn draw_recommended_panel_calibrated(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    left: f32,
+    top: f32,
+    width: f32,
+    clip: Rect,
+    model: &HomeModel,
+    css: f32,
+) -> (f32, Option<HomeAction>) {
+    if model.recommended.is_empty() {
+        return (
+            paint_lower_empty_notice(ui.painter(), left, top, width, t!("Nothing here yet"), css),
+            None,
+        );
+    }
+
+    paint::line(
+        ui.painter(),
+        pos2(left, top),
+        Align2::LEFT_TOP,
+        t!("Recommended|home"),
+        w::font_medium(18.0 * css),
+        Color32::WHITE,
+        width,
+    );
+    let row_top = top + 22.0 * css + 10.0 * css;
+    let card_w = 300.0 * css;
+    let img_h = 169.0 * css;
+    let meta_h = 49.0 * css;
+    let card_h = img_h + meta_h;
+    let gap = 12.0 * css;
+    let scroll_x = bp.scroller("steam-home-recommended").pos;
+    let mut action = None;
+
+    for (i, rec) in model.recommended.iter().enumerate() {
+        let local_x = i as f32 * (card_w + gap);
+        let rect = Rect::from_min_size(pos2(left + local_x - scroll_x, row_top), vec2(card_w, card_h));
+        let id = Id::unique(("bp-steam-home-rec", rec.app_id, rec.owned_play_next));
+        let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+        if hit.focused && bp.focus.moved {
+            bp.scroller("steam-home-recommended")
+                .reveal(local_x, local_x + card_w, width, card_w * 0.35 + gap);
+        }
+        if hit.activated && action.is_none() {
+            action = Some(if rec.owned_play_next {
+                HomeAction::OpenGame(rec.app_id)
+            } else {
+                HomeAction::OpenStoreApp(rec.app_id)
+            });
+        }
+        if rect.right() < clip.left() - 40.0 * css || rect.left() > clip.right() + 40.0 * css {
+            continue;
+        }
+        let img_rect = Rect::from_min_size(rect.min, vec2(card_w, img_h));
+        let header_u = art::header(rec.app_id);
+        let cap_u = art::capsule(rec.app_id);
+        if !w::paint_cover_first(ui, img_rect, &[header_u.as_str(), cap_u.as_str()], CornerRadius::ZERO) {
+            paint_art_placeholder(ui.painter(), img_rect, CornerRadius::ZERO);
+        }
+        let p = ui.painter();
+        let footer = Rect::from_min_max(pos2(rect.left(), img_rect.bottom()), rect.max);
+        let footer_bg = if hit.focused {
+            Color32::from_rgb(56, 58, 65)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+        };
+        p.rect_filled(footer, CornerRadius::ZERO, footer_bg);
+        let pad_x = 10.0 * css;
+        let max_text_w = (card_w - 2.0 * pad_x).max(1.0);
+        paint::line(
+            p,
+            pos2(rect.left() + pad_x, img_rect.bottom() + 7.0 * css),
+            Align2::LEFT_TOP,
+            &rec.title,
+            w::font_medium(15.0 * css),
+            Color32::WHITE,
+            max_text_w,
+        );
+        if !rec.subtitle.is_empty() {
+            let sub_col = if rec.owned_play_next {
+                SpPalette::BLUE_8
+            } else {
+                Color32::from_rgb(139, 146, 154)
+            };
+            paint::line(
+                p,
+                pos2(rect.left() + pad_x, img_rect.bottom() + 27.0 * css),
+                Align2::LEFT_TOP,
+                &rec.subtitle,
+                w::font(12.0 * css),
+                sub_col,
+                max_text_w,
+            );
+        }
+        if hit.focused {
+            bp.focus.hide_ring();
+            paint_news_entry_border(p, rect, clip, css, true);
+        }
+    }
+
+    let content_w = (model.recommended.len() as f32 * (card_w + gap) - gap).max(0.0);
+    let row_rect = Rect::from_min_size(pos2(left, row_top), vec2(width, card_h));
+    advance_horizontal_scroller(
+        bp.scroller("steam-home-recommended"),
+        ui,
+        row_rect.intersect(clip),
+        content_w,
+        width,
+    );
+    (row_top - top + card_h, action)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6748,6 +7385,87 @@ mod tests {
             drop(calls);
             assert!(Instant::now() < deadline, "featured header lookup timed out");
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn w90_home_calibrated_all_three_tabs_and_focused_friends_pill_match_steamos() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 57.0), pos2(1920.0, 1021.0));
+        let css = home_calibrated_css_unit(screen, view, 1.95, 1.0, 100).expect("1.42x unit");
+
+        // 1. Focused Friends tab pill inside calibrated lower pane uses bright `#59BF40`
+        //    green online count badge with white text & dynamic controller glyphs.
+        for tab in HomeTab::ALL {
+            let ctx = egui::Context::default();
+            let mut model = sample_home_model(tab);
+            model.friends.push(HomeFriendCard {
+                steam_id: 76561198000000002,
+                name: "Julius".into(),
+                status_text: "Online".into(),
+                game_app_id: None,
+                owns_game: false,
+                avatar_hash: None,
+                in_game: false,
+            });
+            let mut bp = BigPicture::default();
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.current = Some(tab.id());
+                    bp.focus.begin(ui, None, false);
+                    draw_inner_calibrated(
+                        &mut bp,
+                        ui,
+                        HomeDrawInput {
+                            view,
+                            top: view.top() - 920.0,
+                            scale: 1.95,
+                            now: 1.0,
+                            lb: false,
+                            rb: false,
+                            start: false,
+                            glyph_family: GlyphFamily::Xbox,
+                            reduced_motion: true,
+                            odin_recents: true,
+                        },
+                        &model,
+                        HomeBackdropStyle::Off,
+                        Some(1.0),
+                        None,
+                        Some(css),
+                        &[],
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            // Active focused tab pill must render white `#FFFFFF` capsule across ALL 3 tabs.
+            assert!(
+                shapes.iter().any(|s| matches!(s, Shape::Rect(r) if r.fill == Color32::WHITE && (r.rect.height() - 34.0 * css).abs() < 1.5)),
+                "calibrated {tab:?} tab must render focused 34 CSS white pill"
+            );
+            if tab == HomeTab::Friends {
+                assert!(
+                    shapes.iter().any(|s| matches!(s, Shape::Rect(r) if r.fill == SpPalette::PLAY_GREEN && (r.rect.height() - 22.0 * css).abs() < 1.5)),
+                    "focused Friends pill must elevate online count badge to bright PLAY_GREEN"
+                );
+                assert!(
+                    shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.job.text == "Alex")),
+                    "calibrated Friends tab must render in-game friend card"
+                );
+                assert!(
+                    shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.job.text == "Julius")),
+                    "calibrated Friends tab must render online-only compact friend card"
+                );
+            }
+            if tab == HomeTab::Recommended {
+                assert!(
+                    shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.job.text == "Elden Ring")),
+                    "calibrated Recommended tab must render calibrated recommendation cards"
+                );
+            }
         }
     }
 }
