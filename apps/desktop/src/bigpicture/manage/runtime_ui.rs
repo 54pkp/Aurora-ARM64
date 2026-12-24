@@ -469,8 +469,20 @@ fn choice_matches(saved: Option<&str>, option: Option<&str>) -> bool {
 fn runtime_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, rect: Rect,
     icon: &str, label: &str, value: &str) -> crate::bigpicture::focus::Hit {
     if bp.is_steam_skin() {
-        crate::bigpicture::steam_ui::primitives::sp_row_action(ui, &mut bp.focus, id, rect,
-            ui.clip_rect().intersect(f.view), label, None, (!value.is_empty()).then_some(value), false, f.s)
+        let selected = value == t!("Selected") || value.ends_with(t!("Selected"));
+        crate::bigpicture::steam_ui::modals::zoo::zoo_action_row(
+            ui,
+            &mut bp.focus,
+            id,
+            rect,
+            ui.clip_rect().intersect(f.view),
+            Some(icon),
+            label,
+            value,
+            selected,
+            false,
+            f.s,
+        )
     } else {
         compact_row(bp,ui,f,id,rect,icon,label,value)
     }
@@ -497,29 +509,43 @@ pub(super) fn show(
     let snap = bp.manage.runtime.ensure_snapshot(id, installed, owned).clone();
 
     *y += 14.0 * s;
-    heading(ui, f, y, t!("Compatibility & Runtime"));
+    let steam_skin = bp.is_steam_skin();
+    if steam_skin {
+        crate::bigpicture::steam_ui::modals::zoo::paint_zoo_section_heading(
+            ui.painter(),
+            left,
+            y,
+            width,
+            t!("Compatibility & Runtime"),
+            false,
+            s,
+        );
+    } else {
+        heading(ui, f, y, t!("Compatibility & Runtime"));
+    }
 
     // 1. Detected binary type + resolved effective runtime readout card.
-    let steam_skin = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ui.ctx());
-    let (card_bg, card_border, card_radius, text_primary, text_dim, text_warn, text_faint) = if steam_skin {
+    let (text_primary, text_dim, text_warn, text_faint) = if steam_skin {
         use crate::bigpicture::steam_skin::SpPalette;
         (
-            SpPalette::GREYNEUTRAL_6,
-            Some(SpPalette::GREYNEUTRAL_8),
-            paint::radius(6.0 * s),
             SpPalette::HIGH_EMPHASIS,
             SpPalette::GREYNEUTRAL_12,
             SpPalette::AMBER,
             SpPalette::GREYNEUTRAL_11,
         )
     } else {
-        (f.t.surface, None, paint::radius(10.0 * s), f.t.text, f.t.text_dim, f.t.away, f.t.text_faint)
+        (f.t.text, f.t.text_dim, f.t.away, f.t.text_faint)
     };
     let card_h = 84.0 * s;
     let card = Rect::from_min_size(pos2(left, *y), vec2(width, card_h));
-    ui.painter().rect_filled(card, card_radius, card_bg);
-    if let Some(border) = card_border {
-        ui.painter().rect_stroke(card, card_radius, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    if steam_skin {
+        crate::bigpicture::steam_ui::modals::zoo::paint_field_card(ui.painter(), card, false, s);
+        ui.painter().line_segment(
+            [pos2(card.left() + 14.0 * s, card.center().y), pos2(card.right() - 14.0 * s, card.center().y)],
+            egui::Stroke::new((1.0 * s).max(1.0), crate::bigpicture::steam_skin::SpPalette::FIELD_SEPARATOR),
+        );
+    } else {
+        ui.painter().rect_filled(card, paint::radius(10.0 * s), f.t.surface);
     }
     let inner_x = left + 18.0 * s;
     let right_x = card.right() - 18.0 * s;
@@ -726,17 +752,33 @@ pub(super) fn show(
         icons::PLUGS
     };
     let guest_status = guest_toggle_status(opted_in, guest_state);
-    if runtime_row(
-        bp,
-        ui,
-        f,
-        Id::unique(("bp-manage-arm-guest-dll", id)),
-        Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
-        guest_icon,
-        t!("Steamworks guest layer (ARM64 opt-in)"),
-        guest_status,
-    )
-    .activated
+    let guest_rect = Rect::from_min_size(pos2(left, *y), vec2(width, row_h));
+    let guest_hit = if steam_skin {
+        crate::bigpicture::steam_ui::modals::zoo::zoo_toggle_row(
+            ui,
+            &mut bp.focus,
+            Id::unique(("bp-manage-arm-guest-dll", id)),
+            guest_rect,
+            ui.clip_rect().intersect(f.view),
+            t!("Steamworks guest layer (ARM64 opt-in)"),
+            Some(guest_status),
+            opted_in && !guest_state.is_blocked(),
+            busy || !can_toggle_guest_layer(opted_in, guest_state),
+            s,
+        )
+    } else {
+        runtime_row(
+            bp,
+            ui,
+            f,
+            Id::unique(("bp-manage-arm-guest-dll", id)),
+            guest_rect,
+            guest_icon,
+            t!("Steamworks guest layer (ARM64 opt-in)"),
+            guest_status,
+        )
+    };
+    if guest_hit.activated
         && !busy
         && can_toggle_guest_layer(opted_in, guest_state)
     {
@@ -788,17 +830,33 @@ pub(super) fn show(
         _ => icons::MONITOR,
     };
     let wayland_status = wayland_proton_status(wayland_opted_in, wayland_state);
-    if runtime_row(
-        bp,
-        ui,
-        f,
-        Id::unique(("bp-manage-proton-wayland", id)),
-        Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
-        wayland_icon,
-        t!("Proton Wayland driver (PROTON_ENABLE_WAYLAND)"),
-        wayland_status,
-    )
-    .activated
+    let wayland_rect = Rect::from_min_size(pos2(left, *y), vec2(width, row_h));
+    let wayland_hit = if steam_skin {
+        crate::bigpicture::steam_ui::modals::zoo::zoo_toggle_row(
+            ui,
+            &mut bp.focus,
+            Id::unique(("bp-manage-proton-wayland", id)),
+            wayland_rect,
+            ui.clip_rect().intersect(f.view),
+            t!("Proton Wayland driver (PROTON_ENABLE_WAYLAND)"),
+            Some(wayland_status),
+            wayland_opted_in,
+            busy || !can_toggle_wayland_proton(wayland_opted_in, wayland_state),
+            s,
+        )
+    } else {
+        runtime_row(
+            bp,
+            ui,
+            f,
+            Id::unique(("bp-manage-proton-wayland", id)),
+            wayland_rect,
+            wayland_icon,
+            t!("Proton Wayland driver (PROTON_ENABLE_WAYLAND)"),
+            wayland_status,
+        )
+    };
+    if wayland_hit.activated
         && !busy
         && can_toggle_wayland_proton(wayland_opted_in, wayland_state)
     {

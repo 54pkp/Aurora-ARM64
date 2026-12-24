@@ -927,10 +927,47 @@ fn aurora_review_layout(view: Rect, s: f32, wanted: [f32; 2], text_h: f32) -> (R
     (card, body, [cancel, yes])
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn steam_or_aurora_row(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &Frame,
+    id: Id,
+    rect: Rect,
+    icon: &str,
+    label: &str,
+    value: &str,
+    selected: bool,
+    danger: bool,
+) -> super::focus::Hit {
+    if f.is_steam_skin() {
+        super::steam_ui::modals::zoo::zoo_action_row(
+            ui,
+            &mut bp.focus,
+            id,
+            rect,
+            ui.clip_rect().intersect(f.view),
+            Some(icon),
+            label,
+            value,
+            selected,
+            danger,
+            f.s,
+        )
+    } else {
+        compact_row(bp, ui, f, id, rect, icon, label, value)
+    }
+}
+
 fn draw_aurora_review(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, game: &model::InstalledGame,
     name: &str, locked: Option<&str>) -> f32 {
+    use super::steam_skin::SpPalette;
+    use super::steam_ui::modals::zoo;
+
     let s = f.s;
     let id = game.app_id;
+    let steam_skin = f.is_steam_skin();
     let view = f.view.intersect(ui.clip_rect());
     if !view.is_positive() { return f.view.height(); }
     let cancel = Id::unique(("bp-manage-uninst-cancel", id));
@@ -951,12 +988,17 @@ fn draw_aurora_review(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, game: &mo
     let labels = [t!("Cancel"), t!("Uninstall")];
     let wanted = labels.map(|label| paint::pill_width(ui, true, label, s));
     let (_, measure, _) = aurora_review_layout(view, s, wanted, view.height());
+    let (title_ink, dim_ink, body_ink, warn_ink) = if steam_skin {
+        (SpPalette::HIGH_EMPHASIS, SpPalette::GREYNEUTRAL_12, SpPalette::FIELD_LABEL, SpPalette::AMBER)
+    } else {
+        (f.t.text, f.t.text_dim, f.t.text, f.t.text_faint)
+    };
     let texts = [
-        (t!("Uninstall {name}?", name = name), w::font_bold(24.0 * s), f.t.text),
-        (t!("This deletes {size} from:", size = ui::bytes(game.size_on_disk)), w::font(18.0 * s), f.t.text_dim),
-        (game.install_dir.display().to_string(), w::font(18.0 * s), f.t.text),
+        (t!("Uninstall {name}?", name = name), w::font_bold(24.0 * s), title_ink),
+        (t!("This deletes {size} from:", size = ui::bytes(game.size_on_disk)), w::font(18.0 * s), dim_ink),
+        (game.install_dir.display().to_string(), w::font(18.0 * s), body_ink),
         (t!("Saves kept inside the game folder are deleted too. Steam Cloud saves aren't affected.").to_owned(),
-            w::font(17.0 * s), f.t.text_faint),
+            w::font(17.0 * s), warn_ink),
     ];
     let rows = texts.map(|(text, font, ink)| {
         let mut job = egui::text::LayoutJob::simple(text, font, ink, measure.width().max(1.0));
@@ -966,9 +1008,15 @@ fn draw_aurora_review(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, game: &mo
     let gap = 6.0 * s;
     let total = rows.iter().map(|(galley, _)| galley.size().y).sum::<f32>() + 3.0 * gap;
     let (card, body, buttons) = aurora_review_layout(view, s, wanted, total);
-    ui.painter().rect_filled(card, paint::radius(14.0 * s), f.t.surface);
-    ui.painter().rect_stroke(card, paint::radius(14.0 * s), egui::Stroke::new(1.5 * s, f.t.danger),
-        egui::StrokeKind::Inside);
+    let mut dismissed_outside = false;
+    if steam_skin {
+        let chrome = zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, !fresh);
+        dismissed_outside = !fresh && chrome.dismissed_outside;
+    } else {
+        ui.painter().rect_filled(card, paint::radius(14.0 * s), f.t.surface);
+        ui.painter().rect_stroke(card, paint::radius(14.0 * s), egui::Stroke::new(1.5 * s, f.t.danger),
+            egui::StrokeKind::Inside);
+    }
     let wheel = if ui.rect_contains_pointer(body) {
         ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y))
     } else { 0.0 };
@@ -988,14 +1036,33 @@ fn draw_aurora_review(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, game: &mo
     let mut activation = None;
     for (index, row) in [cancel, confirm].into_iter().enumerate() {
         let rect = buttons[index];
-        let hit = bp.focus.item(&buttons_ui, row, rect, view, Place::Page);
-        let kind = if index == 0 { Kind::Secondary } else if locked.is_some() { Kind::Muted } else { Kind::Danger };
-        let shown = paint::pill(ui, &f.t, rect, Some(if index == 0 { icons::X } else { icons::TRASH }),
-            labels[index], kind, &hit, s, None);
-        if hit.focused { bp.focus.ring_around_clipped(shown, 36.0 * s, view); }
+        let hit = if steam_skin {
+            let icon = if index == 0 { icons::X } else { icons::TRASH };
+            let enabled = index == 0 || locked.is_none();
+            zoo::zoo_focus_button(
+                &buttons_ui,
+                &mut bp.focus,
+                row,
+                rect,
+                view,
+                Some(icon),
+                labels[index],
+                zoo::ZooButtonState::Idle,
+                index == 1,
+                enabled,
+                s,
+            )
+        } else {
+            let hit = bp.focus.item(&buttons_ui, row, rect, view, Place::Page);
+            let kind = if index == 0 { Kind::Secondary } else if locked.is_some() { Kind::Muted } else { Kind::Danger };
+            let shown = paint::pill(ui, &f.t, rect, Some(if index == 0 { icons::X } else { icons::TRASH }),
+                labels[index], kind, &hit, s, None);
+            if hit.focused { bp.focus.ring_around_clipped(shown, 36.0 * s, view); }
+            hit
+        };
         if !fresh && !escaped && hit.activated && view.contains_rect(rect) { activation = Some(row); }
     }
-    if activation == Some(cancel) {
+    if dismissed_outside || activation == Some(cancel) {
         bp.manage.cancel_inline_confirm(&mut bp.focus);
         ui.ctx().request_repaint();
     } else if activation == Some(confirm) && bp.focus.last_dir.is_none()
@@ -2613,7 +2680,7 @@ mod dlc_tests {
                 // The previous opener was on screen, but the newly expanded block is not.
                 let row = Rect::from_min_size(pos2(12.0, view.bottom()-8.0*s), vec2(420.0, row_h));
                 let next = row.translate(vec2(0.0, step));
-                let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     bp.focus.begin(ui, None, true);
                     super::enter_move_cancel(&mut bp, cancel);
                     assert!(bp.focus.moved && !bp.focus.by_pointer);
@@ -2634,10 +2701,10 @@ mod dlc_tests {
                     for r in [row, next] {
                         assert!(view.contains_rect(r.translate(vec2(0.0, -sc.target))));
                     }
-                });
-                let _ = ctx.run_ui(Default::default(), |_| {
+                }).textures_delta.clear();
+                ctx.run_ui(Default::default(), |_| {
                     assert_eq!(general_reveal_margin(&ctx, &super::Page::GameManage(app)), None);
-                });
+                }).textures_delta.clear();
             }
         }
     }

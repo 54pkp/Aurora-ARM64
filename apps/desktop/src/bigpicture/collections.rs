@@ -1,9 +1,10 @@
 //! Aurora-only groups, separate from the Steam collection merge.
 use super::screens::library_search::{copy_titles, usable_title};
 use super::steam_skin::SpPalette;
+use super::steam_ui::modals::zoo;
 use super::{BigPicture, Frame, Page, screens::{compact_row, heading}};
 use client::collections::local::{self, Edit, Error, Shelf};
-use egui::{Align2, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
 use model::{AppId, SteamId};
@@ -295,6 +296,197 @@ fn suppress_outer_ring_if_steam(bp: &mut BigPicture, steam_skin: bool, focused: 
     }
 }
 
+/// Official `GamepadTabbedPage` 6-column collection grid column count (scales down
+/// cleanly on narrow split/mobile viewports without breaking 1080p 6-column parity).
+fn steam_collection_grid_cols(width: f32, s: f32) -> usize {
+    if width >= 820.0 * s {
+        6
+    } else if width >= 660.0 * s {
+        5
+    } else if width >= 500.0 * s {
+        4
+    } else if width >= 340.0 * s {
+        3
+    } else {
+        2
+    }
+}
+
+fn paint_steam_tab_header(
+    p: &egui::Painter,
+    left: f32,
+    y: &mut f32,
+    width: f32,
+    tab_label: &str,
+    context_right: &str,
+    s: f32,
+) {
+    let pill_h = (zoo::PILL_TAB_HEIGHT_CSS * s).max(30.0);
+    let pill_w = (super::paint::text_width(p, &tab_label.to_uppercase(), ui::widgets::font_bold(12.0 * s))
+        + zoo::PILL_TAB_PAD_X_CSS * 2.5 * s)
+        .min(width * 0.65)
+        .max(110.0 * s);
+    let pill_rect = Rect::from_min_size(pos2(left, *y), vec2(pill_w, pill_h));
+    zoo::paint_pill_tab(p, pill_rect, tab_label, true, s);
+    if !context_right.is_empty() {
+        let max_w = (width - pill_w - 16.0 * s).max(1.0);
+        zoo::paint_zoo_line(
+            p,
+            pos2(left + width, pill_rect.center().y),
+            Align2::RIGHT_CENTER,
+            context_right,
+            zoo::ZooTypeStyle::BodySmall,
+            max_w,
+            s,
+        );
+    }
+    *y = pill_rect.bottom() + 12.0 * s;
+    p.line_segment(
+        [pos2(left, *y), pos2(left + width, *y)],
+        Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
+    );
+    *y += 14.0 * s;
+}
+
+/// Square SteamOS `GamepadTabbedPage` collection tile (matching `tb1d1.library.tab.collections.png`).
+#[allow(clippy::too_many_arguments)]
+fn paint_steam_collection_tile(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    id: Id,
+    rect: Rect,
+    title: &str,
+    count_label: &str,
+    member: bool,
+    dynamic_badge: bool,
+    s: f32,
+) -> super::focus::Hit {
+    let clip = ui.clip_rect();
+    let hit = bp.focus.item(ui, id, rect, clip, super::focus::Place::Page);
+    if hit.focused {
+        bp.focus.hide_ring();
+    }
+    if !clip.intersects(rect) {
+        return hit;
+    }
+    let p = ui.painter().with_clip_rect(clip);
+    let cr = super::paint::radius(zoo::CARD_RADIUS_CSS * s);
+    if hit.focused {
+        zoo::paint_button_focus_shadow(&p, rect, s);
+    }
+    let top_col = if hit.focused {
+        Color32::from_rgb(0x3a, 0x4b, 0x61)
+    } else if member {
+        Color32::from_rgb(0x21, 0x3b, 0x54)
+    } else {
+        Color32::from_rgb(0x2b, 0x35, 0x44)
+    };
+    let bot_col = if hit.focused {
+        Color32::from_rgb(0x24, 0x30, 0x40)
+    } else {
+        SpPalette::GREYNEUTRAL_4
+    };
+    p.rect_filled(rect, cr, bot_col);
+    ui::widgets::gradient(&p.with_clip_rect(rect.intersect(clip)), rect, top_col, bot_col, false);
+    if member {
+        p.rect_filled(
+            Rect::from_min_size(rect.min, vec2(rect.width(), (3.0 * s).max(2.0))),
+            egui::CornerRadius::ZERO,
+            SpPalette::BLUE_8,
+        );
+        let badge_r = Rect::from_min_size(
+            pos2(rect.right() - 28.0 * s, rect.top() + 8.0 * s),
+            vec2(20.0 * s, 20.0 * s),
+        );
+        p.rect_filled(badge_r, cr, SpPalette::BLUE_8);
+        p.text(badge_r.center(), Align2::CENTER_CENTER, icons::CHECK, ui::widgets::font_bold(12.0 * s), SpPalette::HIGH_EMPHASIS);
+    }
+    let inner_w = (rect.width() - 20.0 * s).max(1.0);
+    let title_galley = p.layout(
+        title.to_owned(),
+        ui::widgets::font_bold(15.5 * s),
+        SpPalette::HIGH_EMPHASIS,
+        inner_w,
+    );
+    let count_galley = p.layout_no_wrap(
+        count_label.to_owned(),
+        ui::widgets::font(13.5 * s),
+        if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_11 },
+    );
+    let total_h = title_galley.size().y + 6.0 * s + count_galley.size().y;
+    let ty = (rect.center().y - total_h * 0.5).max(rect.top() + 14.0 * s);
+    let tx = rect.center().x - title_galley.size().x * 0.5;
+    p.galley(pos2(tx, ty), title_galley, SpPalette::HIGH_EMPHASIS);
+    let cy = ty + total_h - count_galley.size().y;
+    let cx = rect.center().x - count_galley.size().x * 0.5;
+    p.galley(pos2(cx, cy), count_galley, SpPalette::GREYNEUTRAL_11);
+    if dynamic_badge {
+        let icon_pos = pos2(rect.right() - 14.0 * s, rect.bottom() - 14.0 * s);
+        p.text(icon_pos, Align2::RIGHT_BOTTOM, icons::FUNNEL, ui::widgets::font(15.0 * s), SpPalette::BLUE_8);
+    }
+    let border = if hit.focused {
+        Stroke::new((2.5 * s).max(2.0), SpPalette::FOCUS_BG)
+    } else if member {
+        Stroke::new(1.0, SpPalette::BLUE_8)
+    } else {
+        Stroke::new(1.0, SpPalette::GREYNEUTRAL_8)
+    };
+    p.rect_stroke(rect, cr, border, StrokeKind::Inside);
+    hit
+}
+
+/// 2:3 SteamOS Library game capsule tile used inside `DeviceCollections` detail grid.
+fn paint_steam_game_capsule(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    id: Id,
+    rect: Rect,
+    app_id: AppId,
+    title: &str,
+    s: f32,
+) -> super::focus::Hit {
+    let clip = ui.clip_rect();
+    let hit = bp.focus.item(ui, id, rect, clip, super::focus::Place::Page);
+    if hit.focused {
+        bp.focus.hide_ring();
+    }
+    if !clip.intersects(rect) {
+        return hit;
+    }
+    let p = ui.painter().with_clip_rect(clip);
+    let cr = super::paint::radius(zoo::CARD_RADIUS_CSS * s);
+    if hit.focused {
+        zoo::paint_button_focus_shadow(&p, rect, s);
+    }
+    let painted = ui::widgets::paint_cover(ui, rect, &model::art::capsule(app_id), cr);
+    if !painted {
+        p.rect_filled(rect, cr, SpPalette::GREYNEUTRAL_6);
+        let inner_w = (rect.width() - 16.0 * s).max(1.0);
+        let galley = p.layout(title.to_owned(), ui::widgets::font_semibold(14.5 * s), SpPalette::HIGH_EMPHASIS, inner_w);
+        let pos = Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min;
+        p.galley(pos, galley, SpPalette::HIGH_EMPHASIS);
+    } else if hit.focused {
+        let footer = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 36.0 * s), rect.max);
+        p.rect_filled(footer, egui::CornerRadius::ZERO, Color32::from_black_alpha(190));
+        super::paint::line(
+            &p,
+            footer.center(),
+            Align2::CENTER_CENTER,
+            title,
+            ui::widgets::font_semibold(13.5 * s),
+            SpPalette::HIGH_EMPHASIS,
+            (footer.width() - 12.0 * s).max(1.0),
+        );
+    }
+    let border = if hit.focused {
+        Stroke::new((2.5 * s).max(2.0), SpPalette::FOCUS_BG)
+    } else {
+        Stroke::new(1.0, SpPalette::GREYNEUTRAL_8)
+    };
+    p.rect_stroke(rect, cr, border, StrokeKind::Inside);
+    hit
+}
+
 fn collection_row(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -524,17 +716,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     bp.local_groups.refresh(owner);
     let mode = bp.local_groups.mode;
     let s = f.s;
-    let mut y = top + 20.0 * s;
-    let game = collection_titles(f.app)(app);
-    let title = format!("{} · {} #{}", t!("Local collections"), game, app);
-    heading(ui, f, &mut y, &title);
-    if let Mode::Delete(key) | Mode::Rename(key) = mode {
-        if let Some(shelf) = bp.local_groups.shelf.as_ref() {
-            if let Some((_, group)) = shelf.groups().iter().enumerate().find(|(i, _)| shelf.id(*i) == key) {
-                heading(ui, f, &mut y, &collection_label(&group.name, group.games.len()));
-            }
-        }
-    }
+    let steam_skin = f.is_steam_skin();
     let item = |code: u8, key: u64| Id::unique(("local-membership", owner, app, code, key));
     if let Some(key) = bp.local_groups.reveal_group.take() {
         // The editor occupied the first rows. Reassign after rendering so
@@ -544,6 +726,323 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         bp.focus.current = None;
         bp.focus.by_pointer = false;
         bp.preferred = Some(item(4, key));
+    }
+
+    let game = collection_titles(f.app)(app);
+    let mut y = top + 20.0 * s;
+
+    if steam_skin {
+        let left = f.view.left() + f.pad;
+        let width = (f.view.width() - 2.0 * f.pad).max(1.0);
+        let context = format!("{game} #{app}");
+        paint_steam_tab_header(ui.painter(), left, &mut y, width, t!("Local collections"), &context, s);
+
+        let error = bp.local_groups.shelf.is_none();
+        if error {
+            let card_w = super::steam_ui::modals::confirm_card_width(f.view, s);
+            let card_h = 220.0 * s;
+            let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
+            let _ = zoo::paint_d01_modal_shell(ui, f.view, card, 1.0, s, !bp.library_search_open);
+            let pad_x = 28.0 * s;
+            let inner_w = (card_w - pad_x * 2.0).max(160.0 * s);
+            let mut cy = card.top() + 24.0 * s;
+            zoo::paint_zoo_section_heading(ui.painter(), card.left() + pad_x, &mut cy, inner_w, t!("Local collections"), true, s);
+            super::paint::wrapped(ui.painter(), pos2(card.left() + pad_x, cy), message(Error::Storage), ui::widgets::font(16.0 * s), SpPalette::FIELD_LABEL, inner_w, 3);
+            let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(super::paint::MIN_HIT_TARGET_PX);
+            let btn_gap = zoo::MODAL_BUTTON_ROW_GAP_CSS * s;
+            let btn_w = ((inner_w - btn_gap) * 0.5).max(80.0 * s);
+            let by = card.bottom() - 24.0 * s - btn_h;
+            let back_r = Rect::from_min_size(pos2(card.left() + pad_x, by), vec2(btn_w, btn_h));
+            let retry_r = Rect::from_min_size(pos2(back_r.right() + btn_gap, by), vec2(btn_w, btn_h));
+            let clip = card.intersect(ui.clip_rect());
+            if zoo::zoo_focus_button(ui, &mut bp.focus, item(0, 0), back_r, clip, Some(icons::CARET_LEFT), t!("Back"), zoo::ZooButtonState::Idle, false, true, s).activated && !bp.library_search_open {
+                bp.back(f.now);
+                return 0.0;
+            }
+            if zoo::zoo_focus_button(ui, &mut bp.focus, item(10, 0), retry_r, clip, Some(icons::CHECK), t!("Try again"), zoo::ZooButtonState::PrimaryBlue, false, true, s).activated && !bp.library_search_open {
+                bp.local_groups.retry();
+                ui.ctx().request_repaint();
+                return 0.0;
+            }
+            return f.view.height();
+        }
+
+        let groups: Vec<_> = bp.local_groups.shelf.as_ref().expect("checked").groups().iter().enumerate()
+            .map(|(i, g)| (bp.local_groups.shelf.as_ref().expect("checked").id(i), g.name.clone(), g.games.len(), g.games.contains(&app))).collect();
+        let draft = bp.local_groups.draft.clone();
+        let mut edit = None;
+
+        if let Mode::Delete(key) = mode {
+            // Centered D01 delete confirmation modal (Cancel strictly first & default-focused).
+            let target_label = groups.iter().find(|g| g.0 == key).map(|(_, n, c, _)| collection_label(n, *c));
+            let card_w = super::steam_ui::modals::confirm_card_width(f.view, s);
+            let card_h = 240.0 * s;
+            let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
+            let chrome = zoo::paint_d01_modal_shell(ui, f.view, card, 1.0, s, !bp.library_search_open);
+            let pad_x = 28.0 * s;
+            let inner_w = (card_w - pad_x * 2.0).max(160.0 * s);
+            let mut cy = card.top() + 26.0 * s;
+            zoo::paint_zoo_section_heading(
+                ui.painter(),
+                card.left() + pad_x,
+                &mut cy,
+                inner_w,
+                target_label.as_deref().unwrap_or(t!("Delete local collection")),
+                true,
+                s,
+            );
+            super::paint::wrapped(
+                ui.painter(),
+                pos2(card.left() + pad_x, cy),
+                t!("Delete collection only? Games will be kept."),
+                ui::widgets::font(16.0 * s),
+                SpPalette::FIELD_LABEL,
+                inner_w,
+                3,
+            );
+            let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(super::paint::MIN_HIT_TARGET_PX);
+            let btn_gap = zoo::MODAL_BUTTON_ROW_GAP_CSS * s;
+            let btn_w = ((inner_w - btn_gap) * 0.5).max(80.0 * s);
+            let by = card.bottom() - 26.0 * s - btn_h;
+            let cancel_r = Rect::from_min_size(pos2(card.left() + pad_x, by), vec2(btn_w, btn_h));
+            let confirm_r = Rect::from_min_size(pos2(cancel_r.right() + btn_gap, by), vec2(btn_w, btn_h));
+            let clip = card.intersect(ui.clip_rect());
+            let cancel_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(0, 0), cancel_r, clip, Some(icons::CARET_LEFT), t!("Cancel"), zoo::ZooButtonState::Idle, false, true, s);
+            if (cancel_hit.activated || chrome.dismissed_outside) && !bp.library_search_open {
+                bp.back(f.now);
+                return 0.0;
+            }
+            if groups.iter().any(|g| g.0 == key)
+                && zoo::zoo_focus_button(ui, &mut bp.focus, item(9, key), confirm_r, clip, Some(icons::X), t!("Confirm"), zoo::ZooButtonState::Idle, true, true, s).activated
+                && !bp.library_search_open
+            {
+                edit = Some(Edit::Delete(key));
+            }
+        } else if matches!(mode, Mode::Rename(_)) || !draft.is_empty() || bp.library_search_open {
+            // Centered D01 collection name editor modal.
+            let title_text = match mode {
+                Mode::Rename(key) => groups
+                    .iter()
+                    .find(|g| g.0 == key)
+                    .map(|(_, n, c, _)| collection_label(n, *c))
+                    .unwrap_or_else(|| t!("Rename local collection").to_owned()),
+                _ => t!("New collection").to_owned(),
+            };
+            let osk_h = if bp.library_search_open { super::osk::overlay_height(f.view, s, &bp.osk) } else { 0.0 };
+            let avail = Rect::from_min_max(f.view.min, pos2(f.view.right(), (f.view.bottom() - osk_h).max(f.view.top() + 220.0 * s)));
+            let card_w = super::steam_ui::modals::confirm_card_width(avail, s);
+            let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(super::paint::MIN_HIT_TARGET_PX);
+            let field_h = (52.0 * s).max(super::paint::MIN_HIT_TARGET_PX);
+            let card_h = (26.0 * s * 2.0 + 42.0 * s + field_h + 18.0 * s + btn_h).min((avail.height() - 16.0 * s).max(190.0 * s));
+            let card = Rect::from_center_size(avail.center(), vec2(card_w, card_h));
+            let chrome = zoo::paint_d01_modal_shell(ui, f.view, card, 1.0, s, !bp.library_search_open);
+            let pad_x = 28.0 * s;
+            let inner_w = (card_w - pad_x * 2.0).max(160.0 * s);
+            let mut cy = card.top() + 24.0 * s;
+            let clip = card.intersect(ui.clip_rect());
+            zoo::paint_zoo_section_heading(ui.painter(), card.left() + pad_x, &mut cy, inner_w, &title_text, true, s);
+
+            let field_rect = Rect::from_min_size(pos2(card.left() + pad_x, cy), vec2(inner_w, field_h));
+            if bp.library_search_open {
+                bp.osk.field_rect = Some(field_rect);
+            }
+            let field_hit = bp.focus.item(ui, item(1, 0), field_rect, clip, super::focus::Place::Page);
+            if field_hit.focused {
+                bp.focus.hide_ring();
+            }
+            let white_field = bp.library_search_open || field_hit.focused;
+            zoo::paint_zoo_text_input(&ui.painter().with_clip_rect(clip), field_rect, "", "", white_field, s);
+            let inner_field = Rect::from_min_max(
+                pos2(field_rect.left() + zoo::TEXT_INPUT_PAD_X_CSS * s, field_rect.top() + 6.0 * s),
+                pos2(field_rect.right() - zoo::TEXT_INPUT_PAD_X_CSS * s, field_rect.bottom() - 6.0 * s),
+            );
+            let mut ft = f.t.clone();
+            ft.text = if white_field { zoo::TEXT_INPUT_FOCUSED_INK } else { SpPalette::FIELD_LABEL };
+            ft.text_faint = if white_field { SpPalette::GREYNEUTRAL_10 } else { zoo::TEXT_INPUT_PLACEHOLDER_INK };
+            ft.accent = SpPalette::BLUE_8;
+            super::osk::paint_single_line_field(
+                &ui.painter().with_clip_rect(clip),
+                inner_field,
+                &bp.local_groups.draft,
+                t!("Collection name"),
+                ui::widgets::font_semibold(18.0 * s),
+                &ft,
+                f.now,
+                bp.library_search_open,
+                bp.osk.caret,
+                bp.osk.selected_all,
+            );
+            if field_hit.activated && !bp.library_search_open {
+                bp.osk.caret = draft.chars().count();
+                bp.library_search_open = true;
+                bp.osk.reset_focus();
+                ui.ctx().request_repaint();
+            }
+
+            let by = card.bottom() - 24.0 * s - btn_h;
+            let btn_gap = zoo::MODAL_BUTTON_ROW_GAP_CSS * s;
+            let btn_w = ((inner_w - btn_gap) * 0.5).max(80.0 * s);
+            let cancel_r = Rect::from_min_size(pos2(card.left() + pad_x, by), vec2(btn_w, btn_h));
+            let save_r = Rect::from_min_size(pos2(cancel_r.right() + btn_gap, by), vec2(btn_w, btn_h));
+            if let Mode::Rename(key) = mode {
+                if (zoo::zoo_focus_button(ui, &mut bp.focus, item(8, key), cancel_r, clip, Some(icons::X), t!("Cancel"), zoo::ZooButtonState::Idle, false, true, s).activated
+                    || chrome.dismissed_outside)
+                    && !bp.library_search_open
+                {
+                    bp.local_groups.cancel();
+                    bp.library_search_open = false;
+                    ui.ctx().request_repaint();
+                }
+                if groups.iter().any(|g| g.0 == key)
+                    && zoo::zoo_focus_button(ui, &mut bp.focus, item(7, key), save_r, clip, Some(icons::CHECK), t!("Save collection name"), zoo::ZooButtonState::PrimaryBlue, false, true, s).activated
+                    && !bp.library_search_open
+                {
+                    edit = Some(Edit::Rename(key, &draft));
+                }
+            } else {
+                if (zoo::zoo_focus_button(ui, &mut bp.focus, item(3, 0), cancel_r, clip, Some(icons::X), t!("Cancel"), zoo::ZooButtonState::Idle, false, true, s).activated
+                    || chrome.dismissed_outside)
+                    && !bp.library_search_open
+                {
+                    bp.local_groups.draft.clear();
+                    bp.library_search_open = false;
+                    bp.focus.current = Some(item(1, 0));
+                    bp.focus.by_pointer = false;
+                    ui.ctx().request_repaint();
+                }
+                if zoo::zoo_focus_button(ui, &mut bp.focus, item(2, 0), save_r, clip, Some(icons::CHECK), t!("Create and add this game"), zoo::ZooButtonState::PrimaryBlue, false, !draft.trim().is_empty(), s).activated
+                    && !bp.library_search_open
+                    && !draft.trim().is_empty()
+                {
+                    edit = Some(Edit::Create(&draft, app));
+                }
+            }
+        } else {
+            // GamepadTabbedPage toolbar + 6-column square collection tile grid!
+            let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(super::paint::MIN_HIT_TARGET_PX);
+            let back_w = (super::paint::text_width(ui.painter(), &format!("{}  {}", icons::CARET_LEFT, t!("Back")), ui::widgets::font(16.0 * s)) + zoo::BUTTON_PAD_X_CSS * 2.0 * s).max(140.0 * s);
+            let new_label = t!("New collection");
+            let new_w = (super::paint::text_width(ui.painter(), &format!("{}  {new_label}", icons::PLUS), ui::widgets::font(16.0 * s)) + zoo::BUTTON_PAD_X_CSS * 2.0 * s).max(200.0 * s).min((width - back_w - 14.0 * s).max(120.0 * s));
+            let back_r = Rect::from_min_size(pos2(left, y), vec2(back_w, btn_h));
+            let new_r = Rect::from_min_size(pos2(back_r.right() + 14.0 * s, y), vec2(new_w, btn_h));
+            if zoo::zoo_focus_button(ui, &mut bp.focus, item(0, 0), back_r, ui.clip_rect(), Some(icons::CARET_LEFT), t!("Back"), zoo::ZooButtonState::Idle, false, true, s).activated && !bp.library_search_open {
+                bp.back(f.now);
+                return 0.0;
+            }
+            if zoo::zoo_focus_button(ui, &mut bp.focus, item(1, 0), new_r, ui.clip_rect(), Some(icons::PLUS), new_label, zoo::ZooButtonState::PrimaryBlue, false, true, s).activated && !bp.library_search_open {
+                bp.osk.caret = draft.chars().count();
+                bp.library_search_open = true;
+                bp.osk.reset_focus();
+                ui.ctx().request_repaint();
+            }
+            y += btn_h + 18.0 * s;
+
+            let cols = steam_collection_grid_cols(width, s);
+            let gap = 14.0 * s;
+            let tile_w = ((width - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(110.0 * s);
+            let tile_h = (tile_w * 0.84).max(108.0 * s);
+            let act_h = (36.0 * s).max(34.0);
+            let cell_h = tile_h + 6.0 * s + act_h;
+            for (idx, (key, name, count, member)) in groups.into_iter().enumerate() {
+                let col = idx % cols;
+                let row_idx = idx / cols;
+                let tx = left + col as f32 * (tile_w + gap);
+                let ty = y + row_idx as f32 * (cell_h + gap);
+                let tile_r = Rect::from_min_size(pos2(tx, ty), vec2(tile_w, tile_h));
+                let count_text = format!("({count})");
+                if paint_steam_collection_tile(bp, ui, item(4, key), tile_r, &name, &count_text, member, false, s).activated && !bp.library_search_open {
+                    edit = Some(Edit::Set(key, app, !member));
+                }
+                let act_gap = 6.0 * s;
+                let act_w = ((tile_w - act_gap) * 0.5).max(40.0);
+                let act_y = tile_r.bottom() + 6.0 * s;
+                let rename_r = Rect::from_min_size(pos2(tx, act_y), vec2(act_w, act_h));
+                let delete_r = Rect::from_min_size(pos2(rename_r.right() + act_gap, act_y), vec2(act_w, act_h));
+                if zoo::zoo_focus_button(ui, &mut bp.focus, item(5, key), rename_r, ui.clip_rect(), Some(icons::TAG), t!("Rename"), zoo::ZooButtonState::MutedSecondary, false, true, s).activated && !bp.library_search_open {
+                    bp.local_groups.mode = Mode::Rename(key);
+                    bp.local_groups.draft = name.clone();
+                    bp.osk.caret = name.chars().count();
+                    bp.focus.current = Some(item(1, 0));
+                    bp.focus.by_pointer = false;
+                    bp.library_search_open = true;
+                    bp.osk.reset_focus();
+                    ui.ctx().request_repaint();
+                }
+                if zoo::zoo_focus_button(ui, &mut bp.focus, item(6, key), delete_r, ui.clip_rect(), Some(icons::X), t!("Delete"), zoo::ZooButtonState::MutedSecondary, true, true, s).activated && !bp.library_search_open {
+                    bp.local_groups.mode = Mode::Delete(key);
+                    bp.focus.current = Some(item(0, 0));
+                    bp.focus.by_pointer = false;
+                    ui.ctx().request_repaint();
+                }
+            }
+            let total_rows = bp.local_groups.shelf.as_ref().map_or(0, |sh| sh.groups().len()).div_ceil(cols);
+            if total_rows > 0 {
+                y += total_rows as f32 * (cell_h + gap);
+            } else {
+                let empty_r = Rect::from_min_size(pos2(left, y), vec2(width, 64.0 * s));
+                zoo::paint_field_card(ui.painter(), empty_r, false, s);
+                zoo::paint_zoo_line(ui.painter(), empty_r.center(), Align2::CENTER_CENTER, t!("No local collections yet. Select New collection to create one."), zoo::ZooTypeStyle::Body, (width - 24.0 * s).max(1.0), s);
+                y = empty_r.bottom() + 16.0 * s;
+            }
+        }
+
+        if let Some(edit) = edit {
+            let toggle = matches!(edit, Edit::Set(..));
+            let deleted_key = match &edit {
+                Edit::Delete(id) => Some(bp.local_groups.key(*id)),
+                _ => None,
+            };
+            if let Some(shelf) = &mut bp.local_groups.shelf {
+                let removed = match mode {
+                    Mode::Delete(id) => (0..shelf.groups().len()).find(|&i| shelf.id(i) == id),
+                    _ => None,
+                };
+                match shelf.apply(f.app.state.steam_id, edit) {
+                    Ok(()) => {
+                        if toggle {
+                            bp.local_groups.revision = local::revision();
+                        } else {
+                            let target = match mode {
+                                Mode::Rename(id) => Some(id),
+                                Mode::Browse => shelf.groups().len().checked_sub(1).map(|i| shelf.id(i)),
+                                Mode::Delete(_) => removed.and_then(|i| neighbor_after_delete(i, shelf.groups().len())).map(|i| shelf.id(i)),
+                            };
+                            bp.local_groups.discard_editor();
+                            bp.library_search_open = false;
+                            bp.local_groups.reveal_group = target;
+                            bp.focus.current = Some(if deleted_key.is_some() { item(0, 0) } else { item(1, 0) });
+                            bp.focus.by_pointer = false;
+                            if let Some(key) = &deleted_key {
+                                clear_deleted_filter(&mut bp.library_filter, key);
+                            }
+                        }
+                        bp.library_cache = None;
+                    }
+                    Err(e) => {
+                        if matches!(e, Error::Stale | Error::Account | Error::Storage) || bp.local_groups.deleting() {
+                            bp.local_groups.discard_editor();
+                            bp.library_search_open = false;
+                            bp.focus.current = Some(item(0, 0));
+                            bp.focus.by_pointer = false;
+                            bp.library_cache = None;
+                        }
+                        f.actions.push(Action::Toast(message(e).into()));
+                    }
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+        return (y - top + 32.0 * s).max(f.view.height());
+    }
+
+    let title = format!("{} · {} #{}", t!("Local collections"), game, app);
+    heading(ui, f, &mut y, &title);
+    if let Mode::Delete(key) | Mode::Rename(key) = mode {
+        if let Some(shelf) = bp.local_groups.shelf.as_ref() {
+            if let Some((_, group)) = shelf.groups().iter().enumerate().find(|(i, _)| shelf.id(*i) == key) {
+                heading(ui, f, &mut y, &collection_label(&group.name, group.games.len()));
+            }
+        }
     }
     let mut row = |bp: &mut BigPicture, code: u8, key: u64, icon: &str, label: &str, hint: &str| {
         let id = item(code, key);
@@ -1067,12 +1566,20 @@ fn account_hidden_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32
     let rect = |y| Rect::from_min_size(pos2(left, y), vec2(width, h));
     let back = Id::unique(("bp-hidden-preview-back", owner));
     let mut y = top + 20.0 * s;
-    heading(ui, f, &mut y, t!("Hidden Games"));
+    if f.is_steam_skin() {
+        paint_steam_tab_header(ui.painter(), left, &mut y, width, t!("Hidden Games"), t!("Read only"), s);
+    } else {
+        heading(ui, f, &mut y, t!("Hidden Games"));
+    }
     let active = preview_ui_active(ui);
     if active { bp.preferred = Some(back); }
     let ready = preview_input_ready(&mut bp.local_groups.preview_input, &mut bp.focus, ui, back);
     let activated = if active {
-        collection_row(bp, ui, f, back, rect(y), icons::CARET_LEFT, t!("Collections"), t!("Back")).activated
+        if f.is_steam_skin() {
+            zoo::zoo_action_row(ui, &mut bp.focus, back, rect(y), ui.clip_rect(), Some(icons::CARET_LEFT), t!("Collections"), t!("Back"), false, false, s).activated
+        } else {
+            collection_row(bp, ui, f, back, rect(y), icons::CARET_LEFT, t!("Collections"), t!("Back")).activated
+        }
     } else {
         super::steam_ui::primitives::sp_row_info(ui.painter(), rect(y), t!("Collections"), t!("Back"), s);
         false
@@ -1294,19 +1801,35 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     let row_step = if steam_skin { row_h + (10.0 * s).max(6.0) } else { 80.0 * s };
     let rect = |y| Rect::from_min_size(pos2(left, y), vec2(width, row_h));
     let mut y = top + 20.0 * s;
-    heading(ui, f, &mut y, if show_hidden { t!("Collections") } else { t!("Collections on this device") });
-    if let Some(who) = super::identity::current(&f.app.state) {
-        y = super::paint::wrapped(ui.painter(), pos2(left, y), &who, ui::widgets::font(20.0 * s),
-            c_dim, width, usize::MAX).bottom() + 8.0 * s;
+    let who = super::identity::current(&f.app.state);
+    if steam_skin {
+        let header_tab = if show_hidden { t!("Collections") } else { t!("Collections on this device") };
+        paint_steam_tab_header(ui.painter(), left, &mut y, width, header_tab, who.as_deref().unwrap_or(""), s);
+    } else {
+        heading(ui, f, &mut y, if show_hidden { t!("Collections") } else { t!("Collections on this device") });
+        if let Some(who) = &who {
+            y = super::paint::wrapped(ui.painter(), pos2(left, y), who, ui::widgets::font(20.0 * s),
+                c_dim, width, usize::MAX).bottom() + 8.0 * s;
+        }
     }
     if show_hidden {
-        if collection_row(bp, ui, f, back, rect(y), icons::CARET_LEFT, t!("Back"), "").activated {
+        let back_hit = if steam_skin {
+            zoo::zoo_action_row(ui, &mut bp.focus, back, rect(y), ui.clip_rect(), Some(icons::CARET_LEFT), t!("Back"), "", false, false, s).activated
+        } else {
+            collection_row(bp, ui, f, back, rect(y), icons::CARET_LEFT, t!("Back"), "").activated
+        };
+        if back_hit {
             bp.back(f.now);
             return y - top + row_step;
         }
         y += row_step;
         if hidden_available && preview_ui_active(ui) {
-            if collection_row(bp, ui, f, hidden_entry, rect(y), icons::EYE, t!("Hidden Games"), t!("Read only")).activated {
+            let hit = if steam_skin {
+                zoo::zoo_action_row(ui, &mut bp.focus, hidden_entry, rect(y), ui.clip_rect(), Some(icons::EYE), t!("Hidden Games"), t!("Read only"), false, false, s).activated
+            } else {
+                collection_row(bp, ui, f, hidden_entry, rect(y), icons::EYE, t!("Hidden Games"), t!("Read only")).activated
+            };
+            if hit {
                 open_device_group(bp, owner, ACCOUNT_HIDDEN_DETAIL, hidden_entry, f.now);
                 return y - top + row_step;
             }
@@ -1316,7 +1839,12 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         }
         y += row_step;
         if create_available && preview_ui_active(ui) {
-            if collection_row(bp, ui, f, create_entry, rect(y), icons::TAG, t!("New collection"), t!("Read only")).activated {
+            let hit = if steam_skin {
+                zoo::zoo_action_row(ui, &mut bp.focus, create_entry, rect(y), ui.clip_rect(), Some(icons::TAG), t!("New collection"), t!("Read only"), false, false, s).activated
+            } else {
+                collection_row(bp, ui, f, create_entry, rect(y), icons::TAG, t!("New collection"), t!("Read only")).activated
+            };
+            if hit {
                 open_device_group(bp, owner, ACCOUNT_CREATE_PREVIEW, create_entry, f.now);
                 bp.focus.pause_frame();
                 return y - top + row_step;
@@ -1326,54 +1854,157 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                 t!("New collection"), create_available, recovering, s);
         }
         y += row_step;
-        heading(ui, f, &mut y, t!("Collections on this device"));
+        if steam_skin {
+            zoo::paint_zoo_section_heading(ui.painter(), left, &mut y, width, t!("Collections on this device"), false, s);
+        } else {
+            heading(ui, f, &mut y, t!("Collections on this device"));
+        }
     }
     let Some(((groups, summary), dynamic)) = archive else {
         super::steam_ui::primitives::sp_row_info(ui.painter(), rect(y), t!("Collections on this device"), t!("Unavailable"), s);
         return y - top + row_step + 24.0 * s;
     };
     let note = t!("Recovered from this device. Read only, visible across accounts and never synced to Steam.");
-    y = super::paint::wrapped(ui.painter(), pos2(left, y), note, ui::widgets::font(20.0 * s), c_dim, width, usize::MAX).bottom() + 20.0 * s;
-    y = super::paint::wrapped(ui.painter(), pos2(left, y), &summary, ui::widgets::font(19.0 * s),
+    y = super::paint::wrapped(ui.painter(), pos2(left, y), note, ui::widgets::font(if steam_skin { 15.5 * s } else { 20.0 * s }), c_dim, width, usize::MAX).bottom() + if steam_skin { 10.0 * s } else { 20.0 * s };
+    y = super::paint::wrapped(ui.painter(), pos2(left, y), &summary, ui::widgets::font(if steam_skin { 14.5 * s } else { 19.0 * s }),
         c_dim, width, usize::MAX).bottom() + 12.0 * s;
     if !show_hidden {
-        if collection_row(bp, ui, f, back, rect(y), icons::CARET_LEFT, t!("Back"), "").activated {
+        let back_hit = if steam_skin {
+            let bh = (zoo::BUTTON_HEIGHT_CSS * s).max(super::paint::MIN_HIT_TARGET_PX);
+            let bw = (super::paint::text_width(ui.painter(), &format!("{}  {}", icons::CARET_LEFT, t!("Back")), ui::widgets::font(16.0 * s)) + zoo::BUTTON_PAD_X_CSS * 2.0 * s).max(140.0 * s);
+            let br = Rect::from_min_size(pos2(left, y), vec2(bw, bh));
+            let hit = zoo::zoo_focus_button(ui, &mut bp.focus, back, br, ui.clip_rect(), Some(icons::CARET_LEFT), t!("Back"), zoo::ZooButtonState::Idle, false, true, s).activated;
+            y = br.bottom() + 16.0 * s;
+            hit
+        } else {
+            let hit = collection_row(bp, ui, f, back, rect(y), icons::CARET_LEFT, t!("Back"), "").activated;
+            y += 88.0 * s;
+            hit
+        };
+        if back_hit {
             bp.back(f.now);
             return y - top + row_step;
         }
-        y += if steam_skin { row_h + (18.0 * s).max(10.0) } else { 88.0 * s };
     }
     if let Some(index) = group {
         let row = &groups[index];
         let title = numbered_title(index, &row.title());
-        y = super::paint::wrapped(ui.painter(), pos2(left, y), &format!("{title} ({})", row.games.len()), ui::widgets::font_semibold(24.0 * s), c_text, width, 3).bottom() + 16.0 * s;
-        if row.games.is_empty() { heading(ui, f, &mut y, t!("No games in this collection.")); }
-        let title_for = collection_titles(f.app);
-        let mut clicked_readonly = false;
-        for &id in &row.games {
-            let label = title_for(id);
-            if collection_row(
-                bp,
-                ui,
-                f,
-                Id::unique(("device-title", owner, row.ui_scope_id(), id)),
-                rect(y),
-                icons::BOOKS,
-                label,
-                &format!("#{id}"),
-            )
-            .activated
-            {
-                clicked_readonly = true;
+        if steam_skin {
+            let heading_text = format!("{title} ({})", row.games.len());
+            zoo::paint_zoo_section_heading(ui.painter(), left, &mut y, width, &heading_text, true, s);
+            if row.games.is_empty() {
+                zoo::paint_zoo_line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, t!("No games in this collection."), zoo::ZooTypeStyle::Body, width, s);
+                y += 32.0 * s;
+            } else {
+                let title_for = collection_titles(f.app);
+                let cols = steam_collection_grid_cols(width, s);
+                let gap = 14.0 * s;
+                let cap_w = ((width - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(100.0 * s);
+                let cap_h = cap_w * 1.5;
+                let mut clicked_readonly = false;
+                for (gi, &id) in row.games.iter().enumerate() {
+                    let col = gi % cols;
+                    let r_idx = gi / cols;
+                    let cr = Rect::from_min_size(pos2(left + col as f32 * (cap_w + gap), y + r_idx as f32 * (cap_h + gap)), vec2(cap_w, cap_h));
+                    if paint_steam_game_capsule(bp, ui, Id::unique(("device-title", owner, row.ui_scope_id(), id)), cr, id, title_for(id), s).activated {
+                        clicked_readonly = true;
+                    }
+                }
+                y += row.games.len().div_ceil(cols) as f32 * (cap_h + gap);
+                if clicked_readonly {
+                    super::nav_sound::play_with_policy(super::nav_sound::Cue::Back, bp.nav_sound_policy(f.app));
+                    f.actions.push(Action::Toast(note.into()));
+                }
             }
-            y += row_step;
+        } else {
+            y = super::paint::wrapped(ui.painter(), pos2(left, y), &format!("{title} ({})", row.games.len()), ui::widgets::font_semibold(24.0 * s), c_text, width, 3).bottom() + 16.0 * s;
+            if row.games.is_empty() { heading(ui, f, &mut y, t!("No games in this collection.")); }
+            let title_for = collection_titles(f.app);
+            let mut clicked_readonly = false;
+            for &id in &row.games {
+                let label = title_for(id);
+                if collection_row(
+                    bp,
+                    ui,
+                    f,
+                    Id::unique(("device-title", owner, row.ui_scope_id(), id)),
+                    rect(y),
+                    icons::BOOKS,
+                    label,
+                    &format!("#{id}"),
+                )
+                .activated
+                {
+                    clicked_readonly = true;
+                }
+                y += row_step;
+            }
+            if clicked_readonly {
+                super::nav_sound::play_with_policy(
+                    super::nav_sound::Cue::Back,
+                    bp.nav_sound_policy(f.app),
+                );
+                f.actions.push(Action::Toast(note.into()));
+            }
         }
-        if clicked_readonly {
-            super::nav_sound::play_with_policy(
-                super::nav_sound::Cue::Back,
-                bp.nav_sound_policy(f.app),
-            );
-            f.actions.push(Action::Toast(note.into()));
+    } else if steam_skin {
+        let cols = steam_collection_grid_cols(width, s);
+        let gap = 14.0 * s;
+        let tile_w = ((width - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(110.0 * s);
+        let tile_h = (tile_w * 0.84).max(108.0 * s);
+        for (i, row) in groups.iter().enumerate() {
+            let col = i % cols;
+            let r_idx = i / cols;
+            let tr = Rect::from_min_size(pos2(left + col as f32 * (tile_w + gap), y + r_idx as f32 * (tile_h + gap)), vec2(tile_w, tile_h));
+            let id = Id::unique(("device-row", owner, row.ui_scope_id()));
+            if paint_steam_collection_tile(bp, ui, id, tr, &numbered_title(i, &row.title()), &format!("({})", row.games.len()), false, false, s).activated {
+                open_device_group(bp, owner, i, id, f.now);
+                return y - top + tile_h + gap;
+            }
+        }
+        if !groups.is_empty() {
+            y += groups.len().div_ceil(cols) as f32 * (tile_h + gap) + 12.0 * s;
+        }
+        if !dynamic.is_empty() {
+            zoo::paint_zoo_section_heading(ui.painter(), left, &mut y, width, t!("Dynamic collections"), false, s);
+            let pad_x = zoo::CARD_PAD_CSS * s;
+            let pad_y = 12.0 * s;
+            let inner_w = (width - 2.0 * pad_x).max(1.0);
+            let title_galley = ui.painter().layout_job(egui::text::LayoutJob::simple(
+                format!("{}  {}", icons::LOCK, t!("Dynamic collection rules are read-only in Aurora")),
+                ui::widgets::font_semibold(16.0 * s),
+                SpPalette::BLUE_8,
+                inner_w,
+            ));
+            let body_galley = ui.painter().layout_job(egui::text::LayoutJob::simple(
+                t!("Steam dynamic collection filter rules cannot be edited or synced back to Steam from Aurora.").to_owned(),
+                ui::widgets::font(14.5 * s),
+                SpPalette::GREYNEUTRAL_12,
+                inner_w,
+            ));
+            let title_h = title_galley.size().y;
+            let card_h = pad_y * 2.0 + title_h + 6.0 * s + body_galley.size().y;
+            let card = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
+            zoo::paint_field_card(ui.painter(), card, false, s);
+            ui.painter().galley(pos2(card.left() + pad_x, card.top() + pad_y), title_galley, SpPalette::BLUE_8);
+            ui.painter().galley(pos2(card.left() + pad_x, card.top() + pad_y + title_h + 6.0 * s), body_galley, SpPalette::GREYNEUTRAL_12);
+            y = card.bottom() + 14.0 * s;
+
+            let mut clicked_dynamic: Option<String> = None;
+            for (i, col_entry) in dynamic.iter().enumerate() {
+                let col = i % cols;
+                let r_idx = i / cols;
+                let tr = Rect::from_min_size(pos2(left + col as f32 * (tile_w + gap), y + r_idx as f32 * (tile_h + gap)), vec2(tile_w, tile_h));
+                let id = Id::unique(("device-dynamic-row", owner, i, col_entry.id.as_str(), col_entry.name.as_str()));
+                if paint_steam_collection_tile(bp, ui, id, tr, &col_entry.title(), &format!("({})", col_entry.games.len()), false, true, s).activated {
+                    clicked_dynamic = Some(dynamic_collection_readonly_toast(col_entry));
+                }
+            }
+            y += dynamic.len().div_ceil(cols) as f32 * (tile_h + gap);
+            if let Some(toast) = clicked_dynamic {
+                super::nav_sound::play_with_policy(super::nav_sound::Cue::Back, bp.nav_sound_policy(f.app));
+                f.actions.push(Action::Toast(toast));
+            }
         }
     } else {
         for (i, row) in groups.iter().enumerate() {

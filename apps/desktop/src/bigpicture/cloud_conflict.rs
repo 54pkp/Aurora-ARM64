@@ -15,7 +15,7 @@
 //! - Re-validates destructive choices against the live report before applying
 //!   them, and never auto-resolves a conflict on open or receipt change.
 
-use super::{BigPicture, Dir, Frame, Press, focus::Hit, handoff, nav_sound::{self, Cue}, paint, screens};
+use super::{BigPicture, Dir, Frame, Press, focus::Hit, handoff, nav_sound::{self, Cue}, paint, screens, steam_ui::modals::zoo};
 use crate::app::SteamApp;
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
@@ -895,14 +895,13 @@ pub(crate) fn show(
     let steam_skin = f.is_steam_skin();
     let steam_theme = steam_skin.then(|| super::steam_skin_modals::steam_surface_theme(&f.t));
     let t = steam_theme.as_ref().unwrap_or(&f.t);
-    let modal_palette = super::steam_skin_modals::SteamModalPalette::steam_deck();
     // A clipped child UI owns the scrollable rows; the action bar keeps its
     // independent controller focus and never scrolls off the card.
     let mut files_ui = ui.new_child(egui::UiBuilder::new().id_salt(("cloud-review-file-view", app_id)));
     let p = ui.painter();
 
-    // Dim full screen behind the review card (SteamGameMode paints scrim + card
-    // together via `steam_skin_modals::paint_modal_shell` below).
+    // Dim full screen behind the review card (SteamGameMode paints scrim + blur
+    // + `#0e141b` D01 card via `zoo::paint_d01_modal_shell` below).
     if !steam_skin {
         p.rect_filled(screen, 0.0, Color32::from_black_alpha(204));
     }
@@ -918,8 +917,8 @@ pub(crate) fn show(
 
     // Pre-measure action button rows so the card height and file-list clamp
     // reserve exact room and never overlap the bottom action buttons.
-    let btn_h = (54.0 * s).max(44.0);
-    let btn_gap = 12.0 * s;
+    let btn_h = (if steam_skin { zoo::BUTTON_HEIGHT_CSS * s } else { 54.0 * s }).max(44.0);
+    let btn_gap = if steam_skin { zoo::MODAL_BUTTON_ROW_GAP_CSS * s } else { 12.0 * s };
     let widths: Vec<f32> = actions
         .iter()
         .map(|a| paint::pill_width(ui, true, a.label(), s * 0.88).min(inner_w))
@@ -938,7 +937,7 @@ pub(crate) fn show(
     // Compute card layout height cleanly for Deck (1280x800) and desktop monitors.
     let header_h = 66.0 * s;
     let subtitle_h = 44.0 * s;
-    let gap = 16.0 * s;
+    let gap = if steam_skin { zoo::MODAL_DUAL_COLUMN_GAP_CSS * s } else { 16.0 * s };
     let col_w = ((inner_w - gap) / 2.0).max(1.0);
     let cloud_files = if summary.cloud_file_count == 0 { t!("No cloud copy").to_string() }
         else { file_count_label(summary.cloud_file_count) };
@@ -979,7 +978,7 @@ pub(crate) fn show(
         vec2(card_w, total_h),
     );
     if steam_skin {
-        super::steam_skin_modals::paint_modal_shell(p, screen, card, s, 1.0, &modal_palette);
+        let _ = zoo::paint_d01_modal_shell(ui, screen, card, 1.0, s, window_focused);
     } else {
         let card_r = paint::radius(18.0 * s);
         paint::shadow(p, card, 18.0 * s, s, 0.9, Color32::from_black_alpha(220));
@@ -1198,30 +1197,15 @@ pub(crate) fn show(
             response: None,
         };
         if steam_skin {
-            let r = paint::radius(4.0 * s);
-            let (fill, ink, border) = if is_focused {
-                (modal_palette.button_focused_fill, modal_palette.button_focused_text, modal_palette.button_focused_fill)
+            let state = if is_focused {
+                zoo::ZooButtonState::Focused
             } else if action == ConflictAction::KeepLocalUpload {
-                (modal_palette.accent_blue, modal_palette.button_focused_text, modal_palette.accent_blue)
+                zoo::ZooButtonState::PrimaryBlue
             } else {
-                (
-                    modal_palette.button_fill,
-                    modal_palette.button_text,
-                    modal_palette.card_border,
-                )
+                zoo::ZooButtonState::Idle
             };
-            ui.painter().rect_filled(rect, r, fill);
-            ui.painter().rect_stroke(rect, r, Stroke::new(1.0, border), StrokeKind::Inside);
             let text = format!("{}  {label}", action.icon());
-            paint::line(
-                ui.painter(),
-                rect.center(),
-                Align2::CENTER_CENTER,
-                &text,
-                w::font_semibold(16.0 * s),
-                ink,
-                (rect.width() - 16.0 * s).max(1.0),
-            );
+            zoo::paint_zoo_button(ui.painter(), rect, &text, state, s);
         } else {
             let drawn = paint::pill(ui, t, rect, Some(action.icon()), label, action.kind(), &hit, s * 0.88, None);
             if is_focused {
@@ -1418,25 +1402,24 @@ fn paint_meta_card(
     rows: &[MetaRow],
     accent: Color32,
 ) {
-    let r = paint::radius(if steam_skin { 4.0 * s } else { 12.0 * s });
-    p.rect_filled(
-        rect,
-        r,
-        if steam_skin { super::steam_skin::SpPalette::GREYNEUTRAL_3 } else { t.surface },
-    );
-    p.rect_stroke(
-        rect,
-        r,
-        Stroke::new(
-            if steam_skin { 1.0 } else { 1.0 * s },
-            if steam_skin {
-                super::steam_skin::SpPalette::GREYNEUTRAL_8
-            } else {
-                accent.gamma_multiply(0.45)
-            },
-        ),
-        StrokeKind::Inside,
-    );
+    if steam_skin {
+        zoo::paint_field_card(p, rect, false, s);
+        p.rect_stroke(
+            rect,
+            paint::radius(zoo::CARD_RADIUS_CSS * s),
+            Stroke::new(1.0, super::steam_skin::SpPalette::GREYNEUTRAL_8),
+            StrokeKind::Inside,
+        );
+    } else {
+        let r = paint::radius(12.0 * s);
+        p.rect_filled(rect, r, t.surface);
+        p.rect_stroke(
+            rect,
+            r,
+            Stroke::new(1.0 * s, accent.gamma_multiply(0.45)),
+            StrokeKind::Inside,
+        );
+    }
     let inner = rect.shrink(14.0 * s);
     p.text(
         pos2(inner.left(), inner.top() + 11.0 * s),
@@ -1454,6 +1437,12 @@ fn paint_meta_card(
         t.text,
         inner.width() - 28.0 * s,
     );
+    if steam_skin {
+        p.line_segment(
+            [pos2(inner.left(), inner.top() + 28.0 * s), pos2(inner.right(), inner.top() + 28.0 * s)],
+            Stroke::new((1.0 * s).max(1.0), super::steam_skin::SpPalette::FIELD_SEPARATOR),
+        );
+    }
     let mut ry = inner.top() + 34.0 * s;
     for row in rows {
         p.galley(pos2(inner.left(), ry), row.label.clone(), t.text_dim);
@@ -2210,12 +2199,13 @@ mod tests {
                 ui::install_fonts(&ctx);
                 let theme = ui::Theme::daylight();
                 let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 300.0));
-                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(area), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(area), ..Default::default() }, |ui| {
                     let rows = layout_meta_rows(ui.painter(), &theme, 1.0, area.width(),
                         &[("Last modified", stamp.into()), ("Drive location", "Internal drive".into())]);
                     let card = Rect::from_min_size(area.min, vec2(area.width(), meta_card_height(1.0, &rows)));
                     paint_meta_card(ui.painter(), &theme, 1.0, steam, card, "", "Cloud", &rows, theme.accent);
                 });
+                out.textures_delta.clear();
                 let shape = out.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Text(t) if t.galley.job.text == stamp => Some(t),
                     _ => None,

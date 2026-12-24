@@ -16,8 +16,11 @@ use super::native_modal::{
 };
 use super::services::FilePickerRequest;
 use super::{DrawerRows, Frame, Navigation, SectionState, dedicated_session, qa_id};
+use crate::bigpicture::paint as bp_paint;
+use crate::bigpicture::steam_skin::SpPalette;
+use crate::bigpicture::steam_ui::modals::zoo;
 use controls::{Choice, Selection};
-use egui::Id;
+use egui::{Align2, Color32, CornerRadius, Id, Rect, Stroke, pos2, vec2};
 use i18n::t;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -25,7 +28,176 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
-use ui::icons;
+use ui::{icons, widgets as w};
+
+fn mgmt_is_steam(rows: &DrawerRows<'_>) -> bool {
+    crate::bigpicture::quick_access::is_steam_skin(rows.ui.ctx())
+}
+
+/// SteamOS `/zoo/*` flat white-inversion row for Decky management inside the QAM/drawer.
+/// Preserves exact `rows.active` clip gating, `rows.place`, `qa_id(...)` identity, and
+/// `AuroraDefault` 0-regression fallback.
+fn mgmt_button(
+    rows: &mut DrawerRows<'_>,
+    id: Id,
+    icon: &str,
+    label: &str,
+    value: &str,
+    danger: bool,
+) -> bool {
+    if !mgmt_is_steam(rows) {
+        return rows.button(id, icon, label, value, danger);
+    }
+    let s = rows.s;
+    let row_h = (48.0 * s).max(bp_paint::MIN_HIT_TARGET_PX);
+    let rect = Rect::from_min_size(pos2(rows.span.min, rows.y), vec2(rows.span.span(), row_h));
+    rows.y = rect.bottom() + zoo::CARD_GAP_CSS * s;
+    let clip = if rows.active { rows.clip } else { Rect::NOTHING };
+    let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
+    if hit.focused {
+        rows.focus.hide_ring();
+    }
+    let p = rows.ui.painter().with_clip_rect(rows.clip);
+    if hit.focused {
+        if danger {
+            p.rect_filled(rect, CornerRadius::ZERO, SpPalette::DESTRUCTIVE_RED);
+        } else {
+            zoo::paint_zoo_focus_ring(&p, rect, zoo::ZooFocusStyle::WhiteInversionMenuRow, s);
+        }
+    } else {
+        zoo::paint_field_card(&p, rect, false, s);
+    }
+    p.line_segment(
+        [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+        Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
+    );
+    let (ink, sub_ink, icon_ink) = if hit.focused {
+        if danger {
+            (SpPalette::HIGH_EMPHASIS, SpPalette::HIGH_EMPHASIS, SpPalette::HIGH_EMPHASIS)
+        } else {
+            (zoo::CONTEXT_MENU_FOCUSED_INK, SpPalette::GREYNEUTRAL_6, zoo::CONTEXT_MENU_FOCUSED_INK)
+        }
+    } else if danger {
+        (SpPalette::DESTRUCTIVE_RED, SpPalette::GREYNEUTRAL_11, SpPalette::DESTRUCTIVE_RED)
+    } else {
+        (SpPalette::FIELD_LABEL, zoo::CONTEXT_MENU_IDLE_INK, SpPalette::GREYNEUTRAL_11)
+    };
+    let pad_x = zoo::CONTEXT_MENU_PAD_CSS * s;
+    let cy = rect.center().y;
+    let mut text_x = rect.left() + pad_x;
+    if !icon.is_empty() {
+        p.text(pos2(text_x + 9.0 * s, cy), Align2::CENTER_CENTER, icon, w::font(16.0 * s), icon_ink);
+        text_x += 28.0 * s;
+    }
+    let val_w = if value.is_empty() {
+        0.0
+    } else {
+        let font = w::font(14.5 * s);
+        let max_v = ((rect.width() - pad_x * 2.0) * 0.44).max(1.0);
+        let w_px = p.layout_no_wrap(value.to_owned(), font.clone(), sub_ink).size().x.min(max_v);
+        bp_paint::line(&p, pos2(rect.right() - pad_x, cy), Align2::RIGHT_CENTER, value, font, sub_ink, w_px);
+        w_px + 10.0 * s
+    };
+    if !label.is_empty() {
+        bp_paint::line(
+            &p,
+            pos2(text_x, cy),
+            Align2::LEFT_CENTER,
+            label,
+            if hit.focused { w::font_medium(16.0 * s) } else { w::font(16.0 * s) },
+            ink,
+            (rect.right() - pad_x - val_w - text_x).max(1.0),
+        );
+    }
+    hit.activated
+}
+
+fn mgmt_heading(rows: &mut DrawerRows<'_>, label: &str) {
+    if !mgmt_is_steam(rows) {
+        rows.heading(label);
+        return;
+    }
+    let p = rows.ui.painter().with_clip_rect(rows.clip);
+    zoo::paint_zoo_section_heading(&p, rows.span.min, &mut rows.y, rows.span.span(), label, false, rows.s);
+}
+
+fn mgmt_note(rows: &mut DrawerRows<'_>, text: &str) {
+    if !mgmt_is_steam(rows) {
+        rows.note(text);
+        return;
+    }
+    let s = rows.s;
+    let p = rows.ui.painter().with_clip_rect(rows.clip);
+    let r = bp_paint::wrapped(
+        &p,
+        pos2(rows.span.min + 4.0 * s, rows.y),
+        text,
+        w::font(15.0 * s),
+        SpPalette::GREYNEUTRAL_12,
+        (rows.span.span() - 8.0 * s).max(40.0),
+        4,
+    );
+    rows.y = r.bottom() + 10.0 * s;
+}
+
+fn mgmt_status_card(rows: &mut DrawerRows<'_>, text: &str, accent: Color32) {
+    if !mgmt_is_steam(rows) {
+        rows.note(text);
+        return;
+    }
+    let s = rows.s;
+    let pad_x = zoo::CARD_PAD_CSS * s;
+    let pad_y = 10.0 * s;
+    let inner_w = (rows.span.span() - pad_x * 2.0 - 6.0 * s).max(40.0);
+    let p = rows.ui.painter().with_clip_rect(rows.clip);
+    let galley = p.layout(text.to_owned(), w::font(14.5 * s), SpPalette::FIELD_LABEL, inner_w);
+    let card_h = (galley.size().y + pad_y * 2.0).max(38.0 * s);
+    let card = Rect::from_min_size(pos2(rows.span.min, rows.y), vec2(rows.span.span(), card_h));
+    zoo::paint_field_card(&p, card, false, s);
+    p.rect_filled(
+        Rect::from_min_size(card.min, vec2((3.0 * s).max(2.0), card.height())),
+        CornerRadius::ZERO,
+        accent,
+    );
+    p.galley(pos2(card.left() + pad_x + 4.0 * s, card.top() + pad_y), galley, SpPalette::FIELD_LABEL);
+    rows.y = card.bottom() + 10.0 * s;
+}
+
+fn mgmt_store_filter_bar(rows: &mut DrawerRows<'_>, id: Id, updates_only: bool) -> bool {
+    if !mgmt_is_steam(rows) {
+        let filter_label = if updates_only { t!("Updates only") } else { t!("All plugins") };
+        return rows.button(id, icons::SORT, t!("Filter"), filter_label, false);
+    }
+    let s = rows.s;
+    let row_h = (48.0 * s).max(bp_paint::MIN_HIT_TARGET_PX);
+    let rect = Rect::from_min_size(pos2(rows.span.min, rows.y), vec2(rows.span.span(), row_h));
+    rows.y = rect.bottom() + 8.0 * s;
+    let clip = if rows.active { rows.clip } else { Rect::NOTHING };
+    let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
+    if hit.focused {
+        rows.focus.hide_ring();
+    }
+    let p = rows.ui.painter().with_clip_rect(rows.clip);
+    zoo::paint_field_card(&p, rect, hit.focused, s);
+    if hit.focused {
+        p.rect_stroke(
+            rect,
+            bp_paint::radius(zoo::CARD_RADIUS_CSS * s),
+            Stroke::new((1.5 * s).max(1.0), SpPalette::FOCUS_BG),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let pad = 6.0 * s;
+    let gap = zoo::PILL_TAB_GAP_CSS * s;
+    let pill_h = (zoo::PILL_TAB_HEIGHT_CSS * s).min(rect.height() - pad * 2.0).max(24.0);
+    let pill_w = ((rect.width() - pad * 2.0 - gap) * 0.5).max(1.0);
+    let py = rect.center().y - pill_h * 0.5;
+    let left_pill = Rect::from_min_size(pos2(rect.left() + pad, py), vec2(pill_w, pill_h));
+    let right_pill = Rect::from_min_size(pos2(left_pill.right() + gap, py), vec2(pill_w, pill_h));
+    zoo::paint_pill_tab(&p, left_pill, t!("All plugins"), !updates_only, s);
+    zoo::paint_pill_tab(&p, right_pill, t!("Updates only"), updates_only, s);
+    hit.activated
+}
 
 const BACK: &str = "decky-manage-back";
 const CANCEL: &str = "decky-manage-cancel";
@@ -2604,7 +2776,8 @@ impl Management {
     }
 
     fn show_management_back_row(&self, rows: &mut DrawerRows<'_>) -> bool {
-        rows.button(
+        mgmt_button(
+            rows,
             qa_id(BACK),
             icons::BACK,
             if self.selected.is_some() {
@@ -2646,11 +2819,15 @@ impl Management {
                 // on the verification screen before opening the review dialog.
                 ctx.request_repaint_after(STAGE_VERIFY_POLL_REPAINT);
             }
-            rows.note(if job.downloading {
-                t!("Downloading and verifying plugin package…")
-            } else {
-                t!("Verifying staged plugin package…")
-            });
+            mgmt_status_card(
+                rows,
+                if job.downloading {
+                    t!("Downloading and verifying plugin package…")
+                } else {
+                    t!("Verifying staged plugin package…")
+                },
+                SpPalette::BLUE_8,
+            );
         }
         None
     }
@@ -2694,28 +2871,28 @@ impl Management {
         rt: &tokio::runtime::Handle,
     ) -> Option<Navigation> {
         let blocked = protected || std::mem::take(&mut self.suppress) || ctx.current_pass_index() != 0;
-        if rows.button(qa_id(BACK), icons::BACK, t!("Cancel"), "", false) && !blocked {
+        if mgmt_button(rows, qa_id(BACK), icons::BACK, t!("Cancel"), "", false) && !blocked {
             return Some(Navigation::Back);
         }
-        rows.heading(t!("Select plugin ZIP package"));
+        mgmt_heading(rows, t!("Select plugin ZIP package"));
         let mut next_dir: Option<PathBuf> = None;
         let mut picked: Option<(PathBuf, ZipPickerMode)> = None;
         if let Some(picker) = &self.zip_picker {
             if let ZipPickerMode::Upgrade { plugin_name, .. } = &picker.mode {
-                rows.note(plugin_name);
+                mgmt_note(rows, plugin_name);
             }
-            rows.note(&picker.current_dir.display().to_string());
+            mgmt_status_card(rows, &picker.current_dir.display().to_string(), SpPalette::GREYNEUTRAL_11);
             if picker.current_dir != picker.home_root
                 && let Some(parent) = picker.current_dir.parent()
                 && parent.starts_with(picker.home_root.as_path())
-                && rows.button(qa_id("decky-zip-picker-up"), icons::ARROW_LEFT, "..", "", false)
+                && mgmt_button(rows, qa_id("decky-zip-picker-up"), icons::ARROW_LEFT, "..", "", false)
                 && !blocked
             {
                 next_dir = Some(parent.to_path_buf());
             }
             for (idx, entry) in picker.entries.iter().enumerate() {
                 let icon = if entry.is_dir { icons::FOLDER } else { icons::PACKAGE };
-                if rows.button(qa_id("decky-zip-picker-entry").with(idx), icon, &entry.name, "", false)
+                if mgmt_button(rows, qa_id("decky-zip-picker-entry").with(idx), icon, &entry.name, "", false)
                     && !blocked
                 {
                     if entry.is_dir {
@@ -2796,15 +2973,15 @@ impl Management {
                 rows.focus.current = Some(qa_id(BACK));
                 let active = rows.active;
                 rows.active = false;
-                rows.button(qa_id(BACK), icons::BACK, t!("Back to plugins"), "", false);
+                mgmt_button(rows, qa_id(BACK), icons::BACK, t!("Back to plugins"), "", false);
                 rows.active = active;
                 return None;
             }
             FrameAction::Unavailable => {
-                if rows.button(qa_id(BACK), icons::BACK, t!("Back to plugins"), "", false) {
+                if mgmt_button(rows, qa_id(BACK), icons::BACK, t!("Back to plugins"), "", false) {
                     return Some(Navigation::Back);
                 }
-                rows.note(t!("Plugin management is unavailable in this session."));
+                mgmt_status_card(rows, t!("Plugin management is unavailable in this session."), SpPalette::GREYNEUTRAL_11);
                 return None;
             }
             FrameAction::Protected | FrameAction::Proceed => {}
@@ -2869,15 +3046,19 @@ impl Management {
                 rows.focus.current = Some(id);
             }
             let blocked = protected || std::mem::take(&mut self.suppress) || ctx.current_pass_index() != 0;
-            if rows.button(qa_id(BACK), icons::BACK, t!("Manage plugins"), "", false) && !blocked {
+            if mgmt_button(rows, qa_id(BACK), icons::BACK, t!("Manage plugins"), "", false) && !blocked {
                 return Some(Navigation::Back);
             }
             if let Some(job) = &self.grants.pending {
-                rows.note(if job.writing {
-                    t!("Revoking saved permission…")
-                } else {
-                    t!("Checking saved permissions…")
-                });
+                mgmt_status_card(
+                    rows,
+                    if job.writing {
+                        t!("Revoking saved permission…")
+                    } else {
+                        t!("Checking saved permissions…")
+                    },
+                    SpPalette::BLUE_8,
+                );
                 return None;
             }
             let intent = controls::grants_list(
@@ -2994,21 +3175,21 @@ impl Management {
                 self.store.launch_fetch(f, ctx.clone());
             }
             let blocked = protected || std::mem::take(&mut self.suppress) || ctx.current_pass_index() != 0;
-            if rows.button(qa_id(BACK), icons::BACK, t!("Manage plugins"), "", false) && !blocked {
+            if mgmt_button(rows, qa_id(BACK), icons::BACK, t!("Manage plugins"), "", false) && !blocked {
                 return Some(Navigation::Back);
             }
-            rows.heading(t!("Decky Store"));
+            mgmt_heading(rows, t!("Decky Store"));
             if self.store.pending.is_some() {
-                rows.note(t!("Loading Decky Store catalog…"));
+                mgmt_status_card(rows, t!("Loading Decky Store catalog…"), SpPalette::BLUE_8);
                 return None;
             }
-            if rows.button(qa_id("decky-store-refresh"), icons::REFRESH, t!("Refresh"), "", false) && !blocked {
+            if mgmt_button(rows, qa_id("decky-store-refresh"), icons::REFRESH, t!("Refresh"), "", false) && !blocked {
                 self.store.launch_fetch(f, ctx);
                 self.suppress = true;
                 return Some(Navigation::Focus(BACK));
             }
             if self.store.failed {
-                rows.note(t!("Could not load Decky Store catalog. Refresh to try again."));
+                mgmt_status_card(rows, t!("Could not load Decky Store catalog. Refresh to try again."), SpPalette::DESTRUCTIVE_RED);
                 return None;
             }
             let installed_versions = installed_plugin_versions(self.catalog.as_ref());
@@ -3018,26 +3199,14 @@ impl Management {
                 .as_deref()
                 .map(|entries| staging::compute_available_updates(&installed_versions, entries))
                 .unwrap_or_default();
-            let filter_label = if self.store.updates_only_filter {
-                t!("Updates only")
-            } else {
-                t!("All plugins")
-            };
-            if rows.button(
-                qa_id("decky-store-filter"),
-                icons::SORT,
-                t!("Filter"),
-                filter_label,
-                false,
-            ) && !blocked
-            {
+            if mgmt_store_filter_bar(rows, qa_id("decky-store-filter"), self.store.updates_only_filter) && !blocked {
                 self.store.updates_only_filter = !self.store.updates_only_filter;
                 rows.ui.ctx().request_repaint();
             }
             let mut chosen: Option<staging::StorePluginEntry> = None;
             if let Some(entries) = &self.store.entries {
                 if entries.is_empty() {
-                    rows.note(t!("No plugins available in Decky Store."));
+                    mgmt_note(rows, t!("No plugins available in Decky Store."));
                 } else {
                     let mut shown = 0usize;
                     for (idx, entry) in entries.iter().enumerate() {
@@ -3058,7 +3227,8 @@ impl Management {
                         } else {
                             format!("{} · {}", entry.version, entry.author)
                         };
-                        if rows.button(
+                        if mgmt_button(
+                            rows,
                             qa_id("decky-store-entry").with(idx),
                             icons::DOWNLOAD,
                             &entry.name,
@@ -3070,11 +3240,11 @@ impl Management {
                             break;
                         }
                         if !entry.description.is_empty() {
-                            rows.note(&entry.description);
+                            mgmt_note(rows, &entry.description);
                         }
                     }
                     if shown == 0 {
-                        rows.note(t!("All installed plugins are up to date."));
+                        mgmt_note(rows, t!("All installed plugins are up to date."));
                     }
                 }
             }
@@ -3089,7 +3259,7 @@ impl Management {
             return Some(Navigation::Back);
         }
         if self.stage_pending.is_some() {
-            rows.note(t!("Applying staged package change…"));
+            mgmt_status_card(rows, t!("Applying staged package change…"), SpPalette::BLUE_8);
             return None;
         }
         if let Some(job) = &self.pending {
@@ -3097,39 +3267,50 @@ impl Management {
                 controls::show_verified_entry(rows, entry);
                 return None; // Report the accepted state; keep all actions gated until scans finish.
             }
-            rows.note(if job.writing {
-                t!("Applying the confirmed change…")
-            } else {
-                t!("Checking installed plugins and Decky Loader…")
-            });
+            mgmt_status_card(
+                rows,
+                if job.writing {
+                    t!("Applying the confirmed change…")
+                } else {
+                    t!("Checking installed plugins and Decky Loader…")
+                },
+                SpPalette::BLUE_8,
+            );
             return None;
         }
         let intent = if let (Some(catalog), Some(index)) = (&self.catalog, self.selected) {
             if let Some(plugin_name) = selected_plugin_name(catalog, index) {
                 if is_npu_protected(&plugin_name) {
-                    rows.note(t!("Odin3 NPU Power is read-only."));
+                    mgmt_status_card(rows, t!("Odin3 NPU Power is read-only."), SpPalette::BLUE_8);
                 }
                 let health = lock_health_guard().health(&plugin_name);
                 if health.quarantined && !is_npu_protected(&plugin_name) {
-                    rows.note(&controls::quarantine_reason(health));
-                    if let Some(notice) = health.notice { rows.note(i18n::tr(notice)); }
+                    mgmt_status_card(rows, &controls::quarantine_reason(health), SpPalette::DESTRUCTIVE_RED);
+                    if let Some(notice) = health.notice {
+                        mgmt_note(rows, i18n::tr(notice));
+                    }
                     let reset_label = t!("Reset quarantine & retry");
-                    if rows.button(
+                    if mgmt_button(
+                        rows,
                         qa_id("decky-health-reset-detail").with(&plugin_name),
                         icons::REFRESH,
                         reset_label,
                         "",
-                        false,
+                        true,
                     ) && !blocked
                     {
                         return Some(self.review_quarantine(plugin_name, ctx.cumulative_frame_nr()));
                     }
                 } else if health.crashes_in_window > 0 || health.rpc_timeouts_in_window > 0 {
-                    rows.note(&t!(
-                        "Recent health faults: {crashes} crashes · {timeouts} RPC timeouts",
-                        crashes = health.crashes_in_window,
-                        timeouts = health.rpc_timeouts_in_window,
-                    ));
+                    mgmt_status_card(
+                        rows,
+                        &t!(
+                            "Recent health faults: {crashes} crashes · {timeouts} RPC timeouts",
+                            crashes = health.crashes_in_window,
+                            timeouts = health.rpc_timeouts_in_window,
+                        ),
+                        SpPalette::DESTRUCTIVE_RED,
+                    );
                 }
             }
             catalog.details(rows, index)
@@ -3144,20 +3325,25 @@ impl Management {
                     .collect()
             };
             if !quarantined.is_empty() {
-                rows.note(&t!(
-                    "Quarantined crash-loop plugins: {names}",
-                    names = quarantined.join(", "),
-                ));
+                mgmt_status_card(
+                    rows,
+                    &t!(
+                        "Quarantined crash-loop plugins: {names}",
+                        names = quarantined.join(", "),
+                    ),
+                    SpPalette::DESTRUCTIVE_RED,
+                );
                 for plugin_name in quarantined {
                     let health = plugin_health(&plugin_name);
-                    rows.note(&controls::quarantine_reason(health));
+                    mgmt_note(rows, &controls::quarantine_reason(health));
                     let reset_label = t!("Reset quarantine: {name}", name = plugin_name);
-                    if rows.button(
+                    if mgmt_button(
+                        rows,
                         qa_id("decky-health-reset-list").with(&plugin_name),
                         icons::REFRESH,
                         &reset_label,
                         "",
-                        false,
+                        true,
                     ) && !blocked
                     {
                         return Some(self.review_quarantine(plugin_name, ctx.cumulative_frame_nr()));
@@ -3189,11 +3375,11 @@ impl Management {
             }
             let (notice, disk_only) = self.stage_receipt.list_notice(self.notice);
             if let Some(message) = disk_only {
-                rows.note(message);
+                mgmt_status_card(rows, message, SpPalette::DESTRUCTIVE_RED);
                 if matches!(self.notice, Notice::StageApplied {
                     grants: staging::GrantInvalidation::Incomplete { .. } | staging::GrantInvalidation::DeferredNoOwner, ..
                 }) {
-                    rows.note(t!("Plugin package updated, but some saved permissions still need cleanup. Refresh Saved permissions."));
+                    mgmt_note(rows, t!("Plugin package updated, but some saved permissions still need cleanup. Refresh Saved permissions."));
                 }
             }
             let list_intent = controls::list(

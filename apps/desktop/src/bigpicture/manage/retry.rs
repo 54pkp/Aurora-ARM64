@@ -491,7 +491,7 @@ pub(super) fn show(
     };
     let selected = path.map(|g| g.library.clone());
     let row_h = (58.0 * s).max(44.0);
-    let hit = compact_row(
+    let hit = super::steam_or_aurora_row(
         bp,
         ui,
         f,
@@ -500,6 +500,8 @@ pub(super) fn show(
         icons::DOWNLOAD,
         label,
         &row_status,
+        false,
+        false,
     );
     *y += row_h + (8.0 * s).max(6.0);
     if !hit.activated

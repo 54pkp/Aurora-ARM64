@@ -1716,25 +1716,29 @@ pub(crate) fn draw_pin_modal(
 // double-scaling) plus `home.power-menu.*` and `settings.display.resolution-dropdown`.
 // ---------------------------------------------------------------------------
 
-#[allow(
-    dead_code,
-    reason = "calibrated /zoo/* shared tokens & painters ready for Wave 92 primitives.rs integration"
-)]
 pub(crate) mod zoo {
     use egui::Shape;
+    use egui::epaint::Shadow;
     use egui::text::TextFormat;
 
     use super::{
-        Align2, Color32, CornerRadius, FontId, GlyphFamily, GlyphStyle, LayoutJob, Painter, Pos2,
-        Rect, SpPalette, SteamGlyph, Stroke, StrokeKind, glyphs, pos2, primitives, vec2, w,
+        Align2, Color32, CornerRadius, Focus, FontId, Hit, Id, LayoutJob, Painter, Place, Pos2,
+        Rect, Sense, SpPalette, Stroke, StrokeKind, Ui, contrast_buttons, pos2, primitives, vec2,
+        w,
     };
+    #[cfg(test)]
+    use super::{GlyphFamily, GlyphStyle, SteamGlyph, glyphs};
 
     // -- Reference viewport & single DPR ruler (never multiply by user_scale 1.3x) --
 
+    #[cfg(test)]
     pub(crate) const REF_VIEWPORT_WIDTH_CSS: f32 = 1353.5;
+    #[cfg(test)]
     pub(crate) const REF_VIEWPORT_HEIGHT_CSS: f32 = 761.5;
+    #[cfg(test)]
     pub(crate) const REF_DPR: f32 = 1.42;
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn css_to_1080p(css: f32) -> f32 {
         css * REF_DPR
@@ -1742,6 +1746,7 @@ pub(crate) mod zoo {
 
     /// Premultiplied gamma-space source-over alpha composite (`fg` over opaque `bg`),
     /// matching `egui` / GL / Chromium sRGB blending against measured 1080p golden pixels.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn composite_srgb_over(fg: Color32, bg: Color32) -> Color32 {
         let [pr, pg, pb, a] = fg.to_array();
@@ -1759,27 +1764,18 @@ pub(crate) mod zoo {
     }
 
     // -- 1. `/zoo/fieldlayouts` page frame & Field card metrics --
+    // Calibrated 1080p @ 1.42x spec: canvas #0e141b, bottom pad 62 CSS, page title y=64 h=28 gap=10,
+    // section heading h=36 gap_top=24, footer y=719.5 h=41.5 pad_x=23 glyph=25 text_gap=8 item_gap=16.
 
-    pub(crate) const CANVAS_BG: Color32 = SpPalette::GREYNEUTRAL_2;
     pub(crate) const RAIL_BG: Color32 = SpPalette::PROPERTIES_NAV_BG;
     pub(crate) const PANE_BG: Color32 = SpPalette::PROPERTIES_CONTENT_BG;
     pub(crate) const RAIL_WIDTH_CSS: f32 = 270.5;
+    #[cfg(test)]
     pub(crate) const PANE_WIDTH_CSS: f32 = 1083.0;
     pub(crate) const PANE_PAD_TOP_CSS: f32 = 64.0;
     pub(crate) const PANE_PAD_X_CSS: f32 = 38.0;
-    pub(crate) const PANE_PAD_BOTTOM_CSS: f32 = 62.0;
-    pub(crate) const PAGE_TITLE_Y_CSS: f32 = 64.0;
-    pub(crate) const PAGE_TITLE_H_CSS: f32 = 28.0;
-    pub(crate) const PAGE_TITLE_GAP_CSS: f32 = 10.0;
-    pub(crate) const SECTION_HEADING_H_CSS: f32 = 36.0;
-    pub(crate) const SECTION_GAP_TOP_CSS: f32 = 24.0;
-    pub(crate) const FOOTER_Y_CSS: f32 = 719.5;
-    pub(crate) const FOOTER_HEIGHT_CSS: f32 = 41.5;
+    #[cfg(test)]
     pub(crate) const FOOTER_BG: Color32 = SpPalette::BAR_TRANSLUCENT_BG;
-    pub(crate) const FOOTER_PAD_X_CSS: f32 = 23.0;
-    pub(crate) const FOOTER_GLYPH_CSS: f32 = 25.0;
-    pub(crate) const FOOTER_GLYPH_TEXT_GAP_CSS: f32 = 8.0;
-    pub(crate) const FOOTER_ITEM_GAP_CSS: f32 = 16.0;
 
     pub(crate) const CARD_WIDTH_CSS: f32 = 1007.0;
     pub(crate) const CARD_IDLE_BG: Color32 = SpPalette::GREYNEUTRAL_6;
@@ -1787,27 +1783,43 @@ pub(crate) mod zoo {
     pub(crate) const CARD_RADIUS_CSS: f32 = 2.0;
     pub(crate) const CARD_PAD_CSS: f32 = 12.0;
     pub(crate) const CARD_GAP_CSS: f32 = 6.0;
-    pub(crate) const FIELD_TITLE_DESC_GAP_CSS: f32 = 4.0;
+    #[cfg(test)]
     pub(crate) const FIELD_BELOW_CHILD_GAP_CSS: f32 = 6.0;
-    pub(crate) const FIELD_BELOW_DESC_GAP_CSS: f32 = 6.0;
+    #[cfg(test)]
     pub(crate) const FIELD_ICON_SIZE_CSS: f32 = 20.0;
+    #[cfg(test)]
     pub(crate) const FIELD_ICON_GAP_CSS: f32 = 12.0;
+    #[cfg(test)]
     pub(crate) const FIELD_ICON_INDENT_CSS: f32 = FIELD_ICON_SIZE_CSS + FIELD_ICON_GAP_CSS;
+    #[cfg(test)]
     pub(crate) const FIELD_BELOW_FULL_WIDTH_CSS: f32 = 983.0;
+    #[cfg(test)]
     pub(crate) const FIELD_BELOW_INDENTED_WIDTH_CSS: f32 = 951.0;
 
+    #[cfg(test)]
     pub(crate) const CARD_H_SINGLE_TOGGLE_CSS: f32 = 46.0;
+    #[cfg(test)]
     pub(crate) const CARD_H_INLINE_SLIDER_CSS: f32 = 48.0;
+    #[cfg(test)]
     pub(crate) const CARD_H_GLYPH_ROW_CSS: f32 = 60.0;
+    #[cfg(test)]
     pub(crate) const CARD_H_PROGRESS_ROW_CSS: f32 = 62.0;
+    #[cfg(test)]
     pub(crate) const CARD_H_STANDARD_ROW_CSS: f32 = 64.0;
+    #[cfg(test)]
     pub(crate) const CARD_H_SLIDER_NO_DESC_CSS: f32 = 74.0;
+    #[cfg(test)]
     pub(crate) const CARD_H_WRAPPED_INLINE_CSS: f32 = 80.0;
+    #[cfg(test)]
     pub(crate) const CARD_H_DISCRETE_SLIDER_CSS: f32 = 89.0;
+    #[cfg(test)]
     pub(crate) const CARD_H_BELOW_NO_DESC_CSS: f32 = 90.0;
+    #[cfg(test)]
     pub(crate) const CARD_H_SLIDER_WITH_DESC_CSS: f32 = 96.0;
+    #[cfg(test)]
     pub(crate) const CARD_H_BELOW_WITH_DESC_CSS: f32 = 112.0;
 
+    #[cfg(test)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum ZooFieldLayoutKind {
         Inline,
@@ -1815,6 +1827,7 @@ pub(crate) mod zoo {
         BelowIconBeforeChildren,
     }
 
+    #[cfg(test)]
     pub(crate) fn field_child_rect(card: Rect, kind: ZooFieldLayoutKind, scale: f32) -> Rect {
         let s = primitives::sanitize_scale(scale);
         let pad = CARD_PAD_CSS * s;
@@ -1857,13 +1870,18 @@ pub(crate) mod zoo {
     }
 
     // -- 2. `/zoo/modals` & `BasicContextMenuModal` metrics --
+    // Calibrated: two-line row 64 CSS, blur 3 CSS, caption offset 26 CSS / size 18 CSS / FIELD_LABEL.
 
+    #[cfg(test)]
     pub(crate) const CONTEXT_MENU_WIDTH_CSS: f32 = 280.0;
+    #[cfg(test)]
     pub(crate) const CONTEXT_MENU_ROW_HEIGHT_CSS: f32 = 48.0;
-    pub(crate) const CONTEXT_MENU_TWO_LINE_HEIGHT_CSS: f32 = 64.0;
     pub(crate) const CONTEXT_MENU_PAD_CSS: f32 = 14.0;
+    #[cfg(test)]
     pub(crate) const CONTEXT_MENU_RADIUS_CSS: f32 = 0.0;
+    #[cfg(test)]
     pub(crate) const CONTEXT_MENU_DIVIDER_HEIGHT_CSS: f32 = 2.0;
+    #[cfg(test)]
     pub(crate) const CONTEXT_MENU_DIVIDER_COLOR: Color32 = Color32::BLACK;
     pub(crate) const CONTEXT_MENU_BG: Color32 = SpPalette::GREYNEUTRAL_6;
     /// Exact unfocused context menu row ink (`rgb(184, 188, 191)` = `#b8bcbf`)
@@ -1873,11 +1891,8 @@ pub(crate) mod zoo {
     pub(crate) const CONTEXT_MENU_FOCUSED_BG: Color32 = SpPalette::FOCUS_BG;
     pub(crate) const CONTEXT_MENU_FOCUSED_INK: Color32 = SpPalette::FOCUS_INK;
     pub(crate) const CONTEXT_MENU_SCRIM_ALPHA: u8 = 217; // rgba(0, 0, 0, 0.85)
-    pub(crate) const CONTEXT_MENU_BLUR_CSS: f32 = 3.0;
-    pub(crate) const CONTEXT_MENU_CAPTION_OFFSET_CSS: f32 = 26.0;
-    pub(crate) const CONTEXT_MENU_CAPTION_SIZE_CSS: f32 = 18.0;
-    pub(crate) const CONTEXT_MENU_CAPTION_COLOR: Color32 = SpPalette::FIELD_LABEL;
 
+    #[cfg(test)]
     pub(crate) const MODAL_DIALOG_WIDTH_CSS: f32 = 660.0;
     pub(crate) const MODAL_DIALOG_BG: Color32 = SpPalette::GREYNEUTRAL_2;
     pub(crate) const MODAL_DIALOG_BORDER_COLOR: Color32 = SpPalette::GREYNEUTRAL_6;
@@ -1928,13 +1943,15 @@ pub(crate) mod zoo {
     // -- 3. `/zoo/buttons` metrics, tokens & painter --
 
     pub(crate) const BUTTON_MIN_WIDTH_CSS: f32 = 160.0;
+    #[cfg(test)]
     pub(crate) const BUTTON_MAX_WIDTH_CSS: f32 = 250.0;
     pub(crate) const BUTTON_HEIGHT_CSS: f32 = 40.0;
+    #[cfg(test)]
     pub(crate) const BUTTON_MULTILINE_HEIGHT_CSS: f32 = 60.0;
+    #[cfg(test)]
     pub(crate) const BUTTON_ICON_SQUARE_CSS: f32 = 40.0;
-    pub(crate) const BUTTON_HELP_WIDTH_CSS: f32 = 40.0;
-    pub(crate) const BUTTON_HELP_HEIGHT_CSS: f32 = 30.0;
     pub(crate) const BUTTON_PAD_X_CSS: f32 = 24.0;
+    #[cfg(test)]
     pub(crate) const BUTTON_PAD_Y_CSS: f32 = 10.0;
     pub(crate) const BUTTON_RADIUS_CSS: f32 = 2.0;
 
@@ -2180,19 +2197,32 @@ pub(crate) mod zoo {
 
     // -- 5. `/zoo/sliders` metrics, geometry & painter --
 
+    #[cfg(test)]
     pub(crate) const SLIDER_BELOW_WIDTH_CSS: f32 = 983.0;
+    #[cfg(test)]
     pub(crate) const SLIDER_INLINE_WIDTH_CSS: f32 = 250.0;
+    #[cfg(test)]
     pub(crate) const SLIDER_QAM_WIDTH_CSS: f32 = 240.0;
+    #[cfg(test)]
     pub(crate) const SLIDER_TRACK_HEIGHT_CSS: f32 = 6.0;
+    #[cfg(test)]
     pub(crate) const SLIDER_TRACK_RADIUS_CSS: f32 = 3.0;
+    #[cfg(test)]
     pub(crate) const SLIDER_HANDLE_DIAMETER_CSS: f32 = 24.0;
+    #[cfg(test)]
     pub(crate) const SLIDER_NOTCH_SLOT_HEIGHT_CSS: f32 = 39.0;
+    #[cfg(test)]
     pub(crate) const SLIDER_NOTCH_PAD_TOP_CSS: f32 = 5.0;
+    #[cfg(test)]
     pub(crate) const SLIDER_DEFAULT_TRIANGLE_W_CSS: f32 = 13.4;
+    #[cfg(test)]
     pub(crate) const SLIDER_DEFAULT_TRIANGLE_H_CSS: f32 = 7.7;
+    #[cfg(test)]
     pub(crate) const SLIDER_DEFAULT_TRIANGLE_GAP_CSS: f32 = 12.0;
+    #[cfg(test)]
     pub(crate) const SLIDER_DEFAULT_TRIANGLE_COLOR: Color32 = SpPalette::GREYNEUTRAL_11;
 
+    #[cfg(test)]
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(crate) struct ZooSliderLayout {
         pub full_track: Rect,
@@ -2205,6 +2235,7 @@ pub(crate) mod zoo {
     /// Compute verbatim `/zoo/sliders` geometry: full-span `6px` track (`r=3px`),
     /// `24x24px` white circular handle traveling across `[left + 12, right - 12]`,
     /// and optional `#8b929a` `13.4x7.7 CSS` default-value inverted triangle.
+    #[cfg(test)]
     pub(crate) fn compute_zoo_slider_layout(
         bounds: Rect,
         fraction: f32,
@@ -2255,6 +2286,7 @@ pub(crate) mod zoo {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn paint_zoo_slider(
         p: &Painter,
         bounds: Rect,
@@ -2312,18 +2344,29 @@ pub(crate) mod zoo {
 
     // -- 6. `/zoo/dropdowns` metrics, chevron & trigger painter --
 
+    #[cfg(test)]
     pub(crate) const DROPDOWN_WIDTH_CSS: f32 = 250.0;
+    #[cfg(test)]
     pub(crate) const DROPDOWN_COMPACT_WIDTH_CSS: f32 = 200.0;
+    #[cfg(test)]
     pub(crate) const DROPDOWN_GEAR_GAP_CSS: f32 = 10.0;
+    #[cfg(test)]
     pub(crate) const DROPDOWN_HEIGHT_CSS: f32 = 40.0;
+    #[cfg(test)]
     pub(crate) const DROPDOWN_PAD_X_CSS: f32 = 16.0;
+    #[cfg(test)]
     pub(crate) const DROPDOWN_PAD_Y_CSS: f32 = 10.0;
+    #[cfg(test)]
     pub(crate) const DROPDOWN_RADIUS_CSS: f32 = 2.0;
     /// Verified in `tb1d3.zoo.dropdowns.png`: `19x10px` (`13.38x7.04 CSS`) at `25px` (`17.61 CSS`) right inset.
+    #[cfg(test)]
     pub(crate) const DROPDOWN_CHEVRON_W_CSS: f32 = 13.4;
+    #[cfg(test)]
     pub(crate) const DROPDOWN_CHEVRON_H_CSS: f32 = 7.0;
+    #[cfg(test)]
     pub(crate) const DROPDOWN_CHEVRON_RIGHT_INSET_CSS: f32 = 17.6;
 
+    #[cfg(test)]
     pub(crate) fn dropdown_chevron_points(rect: Rect, scale: f32) -> [Pos2; 3] {
         let s = primitives::sanitize_scale(scale);
         let w = DROPDOWN_CHEVRON_W_CSS * s;
@@ -2338,6 +2381,7 @@ pub(crate) mod zoo {
         ]
     }
 
+    #[cfg(test)]
     pub(crate) fn paint_zoo_dropdown_chevron(p: &Painter, rect: Rect, ink: Color32, scale: f32) {
         if !primitives::rect_is_finite(rect) || !rect.is_positive() {
             return;
@@ -2349,6 +2393,7 @@ pub(crate) mod zoo {
         ));
     }
 
+    #[cfg(test)]
     pub(crate) fn paint_zoo_dropdown_trigger(
         p: &Painter,
         rect: Rect,
@@ -2378,7 +2423,9 @@ pub(crate) mod zoo {
 
     // -- 7. `/zoo/misc` Text Input, Progress Bar & Checkbox --
 
+    #[cfg(test)]
     pub(crate) const TEXT_INPUT_HEIGHT_CSS: f32 = 40.0;
+    #[cfg(test)]
     pub(crate) const TEXT_INPUT_RADIUS_CSS: f32 = 0.0;
     pub(crate) const TEXT_INPUT_PAD_X_CSS: f32 = 16.0;
     pub(crate) const TEXT_INPUT_PAD_Y_CSS: f32 = 10.0;
@@ -2391,6 +2438,7 @@ pub(crate) mod zoo {
     pub(crate) const TEXT_INPUT_FOCUSED_BG: Color32 = SpPalette::FOCUS_BG;
     pub(crate) const TEXT_INPUT_FOCUSED_INK: Color32 = SpPalette::FOCUS_INK;
 
+    #[cfg(test)]
     pub(crate) const PROGRESS_BAR_WIDTH_CSS: f32 = 250.0;
     pub(crate) const PROGRESS_BAR_HEIGHT_CSS: f32 = 8.0;
     pub(crate) const PROGRESS_BAR_RADIUS_CSS: f32 = 10.0;
@@ -2536,17 +2584,23 @@ pub(crate) mod zoo {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum ZooTypeStyle {
+        #[cfg(test)]
         GiantHeading,
         HeadingEmphasis,
+        #[cfg(test)]
         Heading,
         HeadingSmall,
+        #[cfg(test)]
         Label,
         SubHeading,
+        #[cfg(test)]
         BodyExtrabold,
         BodyEmphasis,
         Body,
+        #[cfg(test)]
         BodyItalic,
         BodySmall,
+        #[cfg(test)]
         MicroCaps,
         Caption,
     }
@@ -2563,6 +2617,7 @@ pub(crate) mod zoo {
     }
 
     impl ZooTypeStyle {
+        #[cfg(test)]
         pub(crate) const ALL: [Self; 13] = [
             Self::GiantHeading,
             Self::HeadingEmphasis,
@@ -2581,6 +2636,7 @@ pub(crate) mod zoo {
 
         pub(crate) const fn spec(self) -> ZooTypeSpec {
             match self {
+                #[cfg(test)]
                 Self::GiantHeading => ZooTypeSpec {
                     size_css: 28.0,
                     weight: 700,
@@ -2599,6 +2655,7 @@ pub(crate) mod zoo {
                     italics: false,
                     uppercase: false,
                 },
+                #[cfg(test)]
                 Self::Heading => ZooTypeSpec {
                     size_css: 22.0,
                     weight: 400,
@@ -2617,6 +2674,7 @@ pub(crate) mod zoo {
                     italics: false,
                     uppercase: false,
                 },
+                #[cfg(test)]
                 Self::Label => ZooTypeSpec {
                     size_css: 16.0,
                     weight: 500,
@@ -2635,6 +2693,7 @@ pub(crate) mod zoo {
                     italics: false,
                     uppercase: true,
                 },
+                #[cfg(test)]
                 Self::BodyExtrabold => ZooTypeSpec {
                     size_css: 16.0,
                     weight: 800,
@@ -2662,6 +2721,7 @@ pub(crate) mod zoo {
                     italics: false,
                     uppercase: false,
                 },
+                #[cfg(test)]
                 Self::BodyItalic => ZooTypeSpec {
                     size_css: 16.0,
                     weight: 400,
@@ -2680,6 +2740,7 @@ pub(crate) mod zoo {
                     italics: false,
                     uppercase: false,
                 },
+                #[cfg(test)]
                 Self::MicroCaps => ZooTypeSpec {
                     size_css: 10.0,
                     weight: 700,
@@ -2743,6 +2804,7 @@ pub(crate) mod zoo {
 
     // -- 9. `/zoo/glyphs` 4-tier size ladder (dynamic controller family safe) --
 
+    #[cfg(test)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum ZooGlyphTier {
         Small,
@@ -2752,6 +2814,7 @@ pub(crate) mod zoo {
         Knockout,
     }
 
+    #[cfg(test)]
     impl ZooGlyphTier {
         /// Exact CSS diameters verified in `tb1d3.zoo.glyphs.png` (`23/31/51/31px @ 1.42x`)
         /// and footer (`25 CSS = 35.5px`).
@@ -2767,6 +2830,7 @@ pub(crate) mod zoo {
 
     /// Paint a controller glyph at one of the 4 official `/zoo/glyphs` tiers while
     /// strictly preserving dynamic `GlyphFamily` switching (`SteamDeck`/`Xbox`/`PlayStation`/`Keyboard`).
+    #[cfg(test)]
     pub(crate) fn paint_zoo_glyph_tier(
         p: &Painter,
         center: Pos2,
@@ -2790,16 +2854,22 @@ pub(crate) mod zoo {
 
     // -- 10. `/zoo/notifications`, Left-Rail/Pill Tabs & 5-Style SteamOS Focus --
 
+    #[cfg(test)]
     pub(crate) const NOTIF_FULL_BTN_W_CSS: f32 = 1007.0;
+    #[cfg(test)]
     pub(crate) const NOTIF_FULL_BTN_H_CSS: f32 = 40.0;
+    #[cfg(test)]
     pub(crate) const NOTIF_FULL_BTN_GAP_Y_CSS: f32 = 20.0;
+    #[cfg(test)]
     pub(crate) const NOTIF_GRID_COLS: usize = 5;
+    #[cfg(test)]
     pub(crate) const NOTIF_GRID_BTN_W_CSS: f32 = 180.0;
+    #[cfg(test)]
     pub(crate) const NOTIF_GRID_BTN_H_CSS: f32 = 40.0;
+    #[cfg(test)]
     pub(crate) const NOTIF_GRID_GAP_CSS: f32 = 10.0;
 
     pub(crate) const RAIL_TAB_HEIGHT_CSS: f32 = 42.0;
-    pub(crate) const RAIL_TAB_PAD_Y_CSS: f32 = 10.0;
     pub(crate) const RAIL_TAB_PAD_X_CSS: f32 = 31.0;
     pub(crate) const RAIL_TAB_BORDER_LEFT_CSS: f32 = 1.41;
     pub(crate) const RAIL_TAB_IDLE_INK: Color32 = SpPalette::GREYNEUTRAL_12;
@@ -2808,7 +2878,7 @@ pub(crate) mod zoo {
     pub(crate) const PILL_TAB_HEIGHT_CSS: f32 = 34.0;
     pub(crate) const PILL_TAB_RADIUS_CSS: f32 = 64.0;
     pub(crate) const PILL_TAB_PAD_X_CSS: f32 = 16.0;
-    pub(crate) const PILL_TAB_PAD_Y_CSS: f32 = 6.0;
+    #[cfg(target_os = "linux")]
     pub(crate) const PILL_TAB_GAP_CSS: f32 = 2.0;
 
     /// Verified 5-style semantic focus system from SteamOS Game Mode goldens.
@@ -2819,12 +2889,15 @@ pub(crate) mod zoo {
         /// Settings/Zoo field card: `#383a41` lift (`r = 2 CSS`).
         FieldCard,
         /// Buttons & dropdown triggers: solid `#ffffff` + `0 4px 4px rgba(0,0,0,0.25)` (`r = 2 CSS`).
+        #[cfg(test)]
         WhiteInversionButton,
         /// Context menu / dropdown option / OSK key: solid `#ffffff`, `r = 0px`.
         WhiteInversionMenuRow,
         /// Toggle track outer halo: `2 CSS #8a9199` around pill.
+        #[cfg(test)]
         ToggleHalo,
         /// Left Main Menu strip: `r = 0`, `rgba(255,255,255,0.10)` focused / `0.20` active+focused + `#1a9fff` pill.
+        #[cfg(test)]
         MainMenuBand { active_route: bool },
     }
 
@@ -2865,6 +2938,7 @@ pub(crate) mod zoo {
             ZooFocusStyle::FieldCard => {
                 p.rect_filled(rect, scale_radius(CARD_RADIUS_CSS, s), CARD_FOCUSED_BG);
             }
+            #[cfg(test)]
             ZooFocusStyle::WhiteInversionButton => {
                 paint_button_focus_shadow(p, rect, s);
                 p.rect_filled(rect, scale_radius(BUTTON_RADIUS_CSS, s), BUTTON_FOCUSED_BG);
@@ -2872,6 +2946,7 @@ pub(crate) mod zoo {
             ZooFocusStyle::WhiteInversionMenuRow => {
                 p.rect_filled(rect, CornerRadius::ZERO, CONTEXT_MENU_FOCUSED_BG);
             }
+            #[cfg(test)]
             ZooFocusStyle::ToggleHalo => {
                 let halo_w = (TOGGLE_FOCUSED_HALO_CSS * s).max(1.0);
                 p.rect_stroke(
@@ -2881,6 +2956,7 @@ pub(crate) mod zoo {
                     StrokeKind::Outside,
                 );
             }
+            #[cfg(test)]
             ZooFocusStyle::MainMenuBand { active_route } => {
                 let fill = if active_route {
                     SpPalette::SURFACE_TRANSLUCENT_20
@@ -2961,6 +3037,517 @@ pub(crate) mod zoo {
             .min;
         p.with_clip_rect(rect.intersect(p.clip_rect()))
             .galley(pos, galley, ink);
+    }
+
+    // -- 11. Production `D01` Centered Modal, `PagedSettingsDialog` Shell & Interactive `/zoo/*` Rows --
+
+    /// Official `D01` `GamepadDialogOverlay` centered modal shell:
+    /// `rgba(0, 0, 0, 0.85) + blur(3px)` backdrop (`paint_power_backdrop` in normal mode,
+    /// `CONTEXT_MENU_SCRIM_ALPHA` in high contrast), `#0e141b` (`MODAL_DIALOG_BG`) surface,
+    /// `2px #23262e` (`MODAL_DIALOG_BORDER_COLOR`) border, sharp `2px` radius, and
+    /// outside-click dismissal hit strips.
+    pub(crate) fn paint_d01_modal_shell(
+        ui: &Ui,
+        screen: Rect,
+        card: Rect,
+        extent: f32,
+        scale: f32,
+        active: bool,
+    ) -> primitives::SpModalChrome {
+        if !primitives::rect_is_finite(screen) || !primitives::rect_is_finite(card) {
+            return primitives::SpModalChrome {
+                content_rect: Rect::ZERO,
+                dismissed_outside: false,
+            };
+        }
+        let s = primitives::sanitize_scale(scale);
+        let e = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
+        let p = ui.painter().with_clip_rect(screen);
+        if contrast_buttons(ui) {
+            let alpha = (f32::from(CONTEXT_MENU_SCRIM_ALPHA) * e).round().clamp(0.0, 255.0) as u8;
+            if alpha > 0 {
+                p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(alpha));
+            }
+        } else {
+            super::super::modal_backdrop_gl::paint_power_backdrop(&p, screen, s, e, active);
+        }
+
+        let inside = card.intersect(screen);
+        let strips = [
+            Rect::from_min_max(screen.min, pos2(screen.right(), inside.top())),
+            Rect::from_min_max(pos2(screen.left(), inside.bottom()), screen.max),
+            Rect::from_min_max(pos2(screen.left(), inside.top()), pos2(inside.left(), inside.bottom())),
+            Rect::from_min_max(pos2(inside.right(), inside.top()), pos2(screen.right(), inside.bottom())),
+        ];
+        let mut dismissed_outside = false;
+        if active {
+            for (idx, strip) in strips.into_iter().enumerate() {
+                if strip.is_positive()
+                    && ui
+                        .interact(
+                            strip,
+                            Id::unique((
+                                "zoo-d01-outside",
+                                card.min.x.to_bits(),
+                                card.min.y.to_bits(),
+                                idx,
+                            )),
+                            Sense::click(),
+                        )
+                        .clicked()
+                {
+                    dismissed_outside = true;
+                }
+            }
+        }
+
+        let cr = scale_radius(MODAL_DIALOG_RADIUS_CSS, s);
+        let drop = Shadow {
+            offset: [0, (6.0 * s).clamp(0.0, 127.0) as i8],
+            blur: (24.0 * s).clamp(1.0, 255.0) as u8,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 150),
+        };
+        p.add(drop.as_shape(card, cr));
+        p.rect_filled(card, cr, MODAL_DIALOG_BG);
+        p.rect_stroke(
+            card,
+            cr,
+            Stroke::new((MODAL_DIALOG_BORDER_CSS * s).max(1.0), MODAL_DIALOG_BORDER_COLOR),
+            StrokeKind::Inside,
+        );
+        primitives::SpModalChrome {
+            content_rect: card,
+            dismissed_outside,
+        }
+    }
+
+    /// Paint a single line of text with one of the official `/zoo/type` styles.
+    pub(crate) fn paint_zoo_line(
+        p: &Painter,
+        pos: Pos2,
+        align: Align2,
+        text: &str,
+        style: ZooTypeStyle,
+        max_width: f32,
+        scale: f32,
+    ) -> Rect {
+        if text.is_empty() || !pos.x.is_finite() || !pos.y.is_finite() {
+            return Rect::from_min_size(pos, vec2(0.0, 0.0));
+        }
+        let job = style.layout_job(text, max_width, scale);
+        let color = style.spec().color;
+        let galley = p.layout_job(job);
+        let rect = align.anchor_size(pos, galley.size());
+        p.galley(rect.min, galley, color);
+        rect
+    }
+
+    /// SteamOS section / page heading replacing Aurora `heading()` under `SteamGameMode`.
+    pub(crate) fn paint_zoo_section_heading(
+        p: &Painter,
+        left: f32,
+        y: &mut f32,
+        width: f32,
+        text: &str,
+        major: bool,
+        scale: f32,
+    ) {
+        let s = primitives::sanitize_scale(scale);
+        let style = if major {
+            ZooTypeStyle::HeadingEmphasis
+        } else {
+            ZooTypeStyle::SubHeading
+        };
+        let rect = paint_zoo_line(p, pos2(left, *y), Align2::LEFT_TOP, text, style, width, s);
+        *y = rect.bottom() + if major { 12.0 * s } else { 8.0 * s };
+        if !major {
+            p.line_segment(
+                [pos2(left, *y - 4.0 * s), pos2(left + width, *y - 4.0 * s)],
+                Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
+            );
+        }
+    }
+
+    /// Official `PagedSettingsDialog` two-column container (`#2b2d33` left rail + `#1a1c21` right pane).
+    /// Returns the right content column bounds (horizontal padding applied) so subpages align
+    /// cleanly inside the right pane without touching the left rail.
+    pub(crate) fn paint_paged_subpage_chrome(
+        p: &Painter,
+        view: Rect,
+        rail_title: &str,
+        rail_tabs: &[(&str, bool, bool)],
+        scale: f32,
+    ) -> Rect {
+        if !primitives::rect_is_finite(view) || !view.is_positive() {
+            return view;
+        }
+        let s = primitives::sanitize_scale(scale);
+        let rail_w = (RAIL_WIDTH_CSS * s).min(view.width() * 0.28).max(140.0 * s);
+        let show_rail = view.width() >= 560.0 * s;
+        if show_rail {
+            let rail = Rect::from_min_max(view.min, pos2(view.left() + rail_w, view.bottom()));
+            let pane = Rect::from_min_max(pos2(rail.right(), view.top()), view.max);
+            p.rect_filled(rail, CornerRadius::ZERO, RAIL_BG);
+            p.rect_filled(pane, CornerRadius::ZERO, PANE_BG);
+            let mut ry = rail.top() + (PANE_PAD_TOP_CSS * 0.35) * s;
+            let title_pad_x = RAIL_TAB_PAD_X_CSS * s;
+            if !rail_title.is_empty() {
+                let r = paint_zoo_line(
+                    p,
+                    pos2(rail.left() + title_pad_x, ry),
+                    Align2::LEFT_TOP,
+                    rail_title,
+                    ZooTypeStyle::HeadingSmall,
+                    (rail.width() - title_pad_x * 1.5).max(1.0),
+                    s,
+                );
+                ry = r.bottom() + 18.0 * s;
+            }
+            let tab_h = (RAIL_TAB_HEIGHT_CSS * s).max(36.0);
+            for &(label, active, focused) in rail_tabs {
+                let tab_rect = Rect::from_min_size(pos2(rail.left(), ry), vec2(rail.width(), tab_h));
+                paint_left_rail_tab(p, tab_rect, label, active, focused, s);
+                ry += tab_h;
+            }
+            let pad_x = (PANE_PAD_X_CSS * s).min(pane.width() * 0.06);
+            let inner_w = (pane.width() - 2.0 * pad_x).min(CARD_WIDTH_CSS * s).max(1.0);
+            Rect::from_min_max(
+                pos2(pane.left() + pad_x, pane.top()),
+                pos2(pane.left() + pad_x + inner_w, pane.bottom()),
+            )
+        } else {
+            p.rect_filled(view, CornerRadius::ZERO, PANE_BG);
+            let pad_x = (CARD_PAD_CSS * s).min(view.width() * 0.06);
+            Rect::from_min_max(
+                pos2(view.left() + pad_x, view.top()),
+                pos2((view.right() - pad_x).max(view.left() + pad_x + 1.0), view.bottom()),
+            )
+        }
+    }
+
+    /// Interactive `/zoo/buttons` focus button with sharp `2px` white-inversion focus
+    /// (`#ffffff` bg + `#23262e` ink + drop shadow) and `focus.hide_ring()` — ZERO cyan ring.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn zoo_focus_button(
+        ui: &Ui,
+        focus: &mut Focus,
+        id: Id,
+        rect: Rect,
+        clip: Rect,
+        icon: Option<&str>,
+        label: &str,
+        idle_state: ZooButtonState,
+        destructive: bool,
+        enabled: bool,
+        scale: f32,
+    ) -> Hit {
+        let s = primitives::sanitize_scale(scale);
+        let hit_rect = Rect::from_center_size(
+            rect.center(),
+            vec2(
+                rect.width().max(super::super::super::paint::MIN_HIT_TARGET_PX),
+                rect.height().max(super::super::super::paint::MIN_HIT_TARGET_PX),
+            ),
+        );
+        let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
+        if let Some(resp) = hit.response.take() {
+            hit.response = Some(resp.on_hover_cursor(egui::CursorIcon::PointingHand));
+        }
+        if hit.focused {
+            focus.hide_ring();
+        }
+        let state = if !enabled {
+            if hit.focused {
+                ZooButtonState::MutedSecondary
+            } else {
+                ZooButtonState::Disabled
+            }
+        } else if hit.focused {
+            if contrast_buttons(ui) {
+                ZooButtonState::HighContrastFocused
+            } else if destructive {
+                ZooButtonState::DestructiveFocused
+            } else {
+                ZooButtonState::Focused
+            }
+        } else {
+            idle_state
+        };
+        let p = ui.painter().with_clip_rect(clip);
+        let text = match icon.filter(|i| !i.is_empty()) {
+            Some(ic) if !label.is_empty() => format!("{ic}  {label}"),
+            Some(ic) => ic.to_owned(),
+            None => label.to_owned(),
+        };
+        paint_zoo_button(&p, rect, &text, state, s);
+        if hit.focused && !enabled {
+            p.rect_stroke(
+                rect,
+                scale_radius(BUTTON_RADIUS_CSS, s),
+                Stroke::new((1.5 * s).max(1.0), SpPalette::FOCUS_BG),
+                StrokeKind::Inside,
+            );
+        }
+        hit
+    }
+
+    /// Interactive SteamOS `/zoo/*` flat row with sharp white-bg dark-ink (`#ffffff` / `#0e141b`)
+    /// focus inversion and `focus.hide_ring()` — ZERO cyan glow ring.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn zoo_action_row(
+        ui: &Ui,
+        focus: &mut Focus,
+        id: Id,
+        rect: Rect,
+        clip: Rect,
+        icon: Option<&str>,
+        label: &str,
+        value: &str,
+        selected: bool,
+        danger: bool,
+        scale: f32,
+    ) -> Hit {
+        let s = primitives::sanitize_scale(scale);
+        let hit_rect = Rect::from_center_size(
+            rect.center(),
+            vec2(
+                rect.width().max(super::super::super::paint::MIN_HIT_TARGET_PX),
+                rect.height().max(super::super::super::paint::MIN_HIT_TARGET_PX),
+            ),
+        );
+        let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
+        if let Some(resp) = hit.response.take() {
+            hit.response = Some(resp.on_hover_cursor(egui::CursorIcon::PointingHand));
+        }
+        if hit.focused {
+            focus.hide_ring();
+        }
+        let p = ui.painter().with_clip_rect(clip);
+        let strong = contrast_buttons(ui);
+        if hit.focused {
+            if danger && !strong {
+                p.rect_filled(rect, CornerRadius::ZERO, SpPalette::DESTRUCTIVE_RED);
+            } else {
+                paint_zoo_focus_ring(&p, rect, ZooFocusStyle::WhiteInversionMenuRow, s);
+            }
+        } else {
+            paint_field_card(&p, rect, false, s);
+            if selected {
+                let bar = Rect::from_min_size(rect.min, vec2((3.0 * s).max(2.0), rect.height()));
+                p.rect_filled(bar, CornerRadius::ZERO, SpPalette::BLUE_8);
+            }
+        }
+        p.line_segment(
+            [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+            Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
+        );
+        let (ink, sub_ink, icon_ink) = if hit.focused {
+            if strong {
+                (Color32::BLACK, Color32::BLACK, Color32::BLACK)
+            } else if danger {
+                (SpPalette::HIGH_EMPHASIS, SpPalette::HIGH_EMPHASIS, SpPalette::HIGH_EMPHASIS)
+            } else {
+                (CONTEXT_MENU_FOCUSED_INK, SpPalette::GREYNEUTRAL_6, CONTEXT_MENU_FOCUSED_INK)
+            }
+        } else if danger {
+            (SpPalette::DESTRUCTIVE_RED, SpPalette::GREYNEUTRAL_11, SpPalette::DESTRUCTIVE_RED)
+        } else {
+            (
+                SpPalette::FIELD_LABEL,
+                if selected { SpPalette::BLUE_8 } else { CONTEXT_MENU_IDLE_INK },
+                if selected { SpPalette::BLUE_8 } else { SpPalette::GREYNEUTRAL_11 },
+            )
+        };
+        let pad_x = CONTEXT_MENU_PAD_CSS * s;
+        let cy = rect.center().y;
+        let mut text_x = rect.left() + pad_x;
+        if let Some(ic) = icon.filter(|i| !i.is_empty()) {
+            p.text(pos2(text_x + 9.0 * s, cy), Align2::CENTER_CENTER, ic, w::font(16.0 * s), icon_ink);
+            text_x += 28.0 * s;
+        }
+        let val_w = if value.is_empty() {
+            0.0
+        } else {
+            let font = w::font(15.0 * s);
+            let w_px = p
+                .layout_no_wrap(value.to_owned(), font.clone(), sub_ink)
+                .size()
+                .x
+                .min(((rect.width() - pad_x * 2.0) * 0.42).max(1.0));
+            super::super::super::paint::line(
+                &p,
+                pos2(rect.right() - pad_x, cy),
+                Align2::RIGHT_CENTER,
+                value,
+                font,
+                sub_ink,
+                w_px,
+            );
+            w_px + 12.0 * s
+        };
+        if !label.is_empty() {
+            super::paint_line(
+                &p,
+                text_x,
+                cy,
+                label,
+                if hit.focused || selected { w::font_medium(16.0 * s) } else { w::font(16.0 * s) },
+                ink,
+                (rect.right() - pad_x - val_w - text_x).max(1.0),
+            );
+        }
+        hit
+    }
+
+    /// Interactive SteamOS `/zoo/toggles` field card row (`paint_field_card` + `paint_zoo_toggle`).
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn zoo_toggle_row(
+        ui: &Ui,
+        focus: &mut Focus,
+        id: Id,
+        rect: Rect,
+        clip: Rect,
+        label: &str,
+        value_hint: Option<&str>,
+        on: bool,
+        disabled: bool,
+        scale: f32,
+    ) -> Hit {
+        let s = primitives::sanitize_scale(scale);
+        let hit_rect = Rect::from_center_size(
+            rect.center(),
+            vec2(
+                rect.width().max(super::super::super::paint::MIN_HIT_TARGET_PX),
+                rect.height().max(super::super::super::paint::MIN_HIT_TARGET_PX),
+            ),
+        );
+        let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
+        if let Some(resp) = hit.response.take() {
+            hit.response = Some(resp.on_hover_cursor(egui::CursorIcon::PointingHand));
+        }
+        if hit.focused {
+            focus.hide_ring();
+        }
+        let p = ui.painter().with_clip_rect(clip);
+        paint_field_card(&p, rect, hit.focused, s);
+        p.line_segment(
+            [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+            Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
+        );
+        let pad_x = CARD_PAD_CSS * s;
+        let toggle_w = TOGGLE_WIDTH_CSS * s;
+        let toggle_h = TOGGLE_HEIGHT_CSS * s;
+        let toggle_rect = Rect::from_min_size(
+            pos2(rect.right() - pad_x - toggle_w, rect.center().y - toggle_h * 0.5),
+            vec2(toggle_w, toggle_h),
+        );
+        let anim_t = if on { 1.0 } else { 0.0 };
+        paint_zoo_toggle(&p, toggle_rect, ZooToggleState { on, focused: hit.focused, disabled }, anim_t, s);
+        let mut right_edge = toggle_rect.left() - 12.0 * s;
+        if let Some(hint) = value_hint.filter(|v| !v.is_empty()) {
+            let font = w::font(14.5 * s);
+            let hint_ink = if hit.focused { SpPalette::HIGH_EMPHASIS } else { CONTEXT_MENU_IDLE_INK };
+            let hw = p.layout_no_wrap(hint.to_owned(), font.clone(), hint_ink).size().x.min(rect.width() * 0.35);
+            super::super::super::paint::line(
+                &p,
+                pos2(right_edge, rect.center().y),
+                Align2::RIGHT_CENTER,
+                hint,
+                font,
+                hint_ink,
+                hw.max(1.0),
+            );
+            right_edge -= hw + 12.0 * s;
+        }
+        let title_ink = if disabled {
+            SpPalette::GREYNEUTRAL_10
+        } else if hit.focused {
+            SpPalette::HIGH_EMPHASIS
+        } else {
+            SpPalette::FIELD_LABEL
+        };
+        super::paint_line(
+            &p,
+            rect.left() + pad_x,
+            rect.center().y,
+            label,
+            w::font(16.0 * s),
+            title_ink,
+            (right_edge - (rect.left() + pad_x)).max(1.0),
+        );
+        hit
+    }
+
+    /// Interactive SteamOS `/zoo/misc` checkbox row (`paint_field_card` + `paint_zoo_checkbox`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn zoo_checkbox_row(
+        ui: &Ui,
+        focus: &mut Focus,
+        id: Id,
+        rect: Rect,
+        clip: Rect,
+        label: &str,
+        status: &str,
+        checked: bool,
+        scale: f32,
+    ) -> Hit {
+        let s = primitives::sanitize_scale(scale);
+        let hit_rect = Rect::from_center_size(
+            rect.center(),
+            vec2(
+                rect.width().max(super::super::super::paint::MIN_HIT_TARGET_PX),
+                rect.height().max(super::super::super::paint::MIN_HIT_TARGET_PX),
+            ),
+        );
+        let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
+        if let Some(resp) = hit.response.take() {
+            hit.response = Some(resp.on_hover_cursor(egui::CursorIcon::PointingHand));
+        }
+        if hit.focused {
+            focus.hide_ring();
+        }
+        let p = ui.painter().with_clip_rect(clip);
+        paint_field_card(&p, rect, hit.focused, s);
+        if hit.focused {
+            paint_zoo_focus_ring(&p, rect, ZooFocusStyle::FieldCard, s);
+        }
+        p.line_segment(
+            [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+            Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
+        );
+        let pad_x = CONTEXT_MENU_PAD_CSS * s;
+        let cb_side = CHECKBOX_SIZE_CSS * s;
+        let cb_rect = Rect::from_center_size(pos2(rect.left() + pad_x + cb_side * 0.5, rect.center().y), vec2(cb_side, cb_side));
+        paint_zoo_checkbox(&p, cb_rect, checked, hit.focused, s);
+        let text_x = cb_rect.right() + 14.0 * s;
+        let mut right_edge = rect.right() - pad_x;
+        if !status.is_empty() {
+            let font = w::font(14.5 * s);
+            let sub_ink = if checked { SpPalette::BLUE_8 } else { CONTEXT_MENU_IDLE_INK };
+            let sw = p.layout_no_wrap(status.to_owned(), font.clone(), sub_ink).size().x.min(rect.width() * 0.35);
+            super::super::super::paint::line(
+                &p,
+                pos2(right_edge, rect.center().y),
+                Align2::RIGHT_CENTER,
+                status,
+                font,
+                sub_ink,
+                sw.max(1.0),
+            );
+            right_edge -= sw + 12.0 * s;
+        }
+        super::paint_line(
+            &p,
+            text_x,
+            rect.center().y,
+            label,
+            if hit.focused { w::font_medium(16.0 * s) } else { w::font(16.0 * s) },
+            if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL },
+            (right_edge - text_x).max(1.0),
+        );
+        hit
     }
 }
 
@@ -3338,12 +3925,13 @@ mod tests {
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
         for _ in 0..2 {
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
                 focus.begin(ui, None, false);
                 let intent = draw_uninstall_confirm_modal(ui, &mut focus, &mut scroll, viewport, scale, 1.0, 0.0, true, &spec);
                 assert_eq!(focus.current, Some(spec.cancel_id));
                 assert!(!intent.confirm_focused && !intent.confirm_activated && !intent.cancel_activated);
             });
+            out.textures_delta.clear();
             assert_finite(&flat_shapes(&out));
         }
     }

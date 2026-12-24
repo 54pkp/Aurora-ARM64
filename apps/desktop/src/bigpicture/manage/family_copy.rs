@@ -447,7 +447,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     if panel.review.is_none() {
         let action = if f.app.state.family.is_none() { t!("Load family copies") } else { t!("Refresh family copies") };
         let refresh =
-            compact_row(bp, ui, f, Id::unique(("family-refresh", key)), row(*y), icons::REFRESH, action, "").activated;
+            super::steam_or_aurora_row(bp, ui, f, Id::unique(("family-refresh", key)), row(*y), icons::REFRESH, action, "", false, false).activated;
         *y += step;
         if refresh && !bp.focus.moved {
             bp.manage.family_copy.begin_reload();
@@ -499,11 +499,11 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             bp.preferred = Some(cancel_id);
             bp.focus.moved = true;
         }
-        let cancel = compact_row(bp, ui, f, cancel_id, row(*y), icons::X, t!("Cancel"), "").activated;
+        let cancel = super::steam_or_aurora_row(bp, ui, f, cancel_id, row(*y), icons::X, t!("Cancel"), "", false, false).activated;
         *y += step;
         let confirm_id = Id::unique(("family-confirm", key, review.lender, review.frame));
         let already_focused = bp.focus.current == Some(confirm_id);
-        let hit = compact_row(
+        let hit = super::steam_or_aurora_row(
             bp,
             ui,
             f,
@@ -512,6 +512,8 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             icons::CHECK,
             t!("Confirm preferred copy"),
             "",
+            true,
+            false,
         );
         let confirm = deliberate_confirm(
             hit.activated,
@@ -569,7 +571,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     for copy in &book.copies {
         let current = Some(copy.owner) == book.preferred;
         let label = identity::label(&f.app.state, copy.owner);
-        let picked = compact_row(
+        let picked = super::steam_or_aurora_row(
             bp,
             ui,
             f,
@@ -578,6 +580,8 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             if current { icons::STAR } else { icons::USERS },
             &label,
             if current { t!("PREFERRED COPY") } else { t!("Select") },
+            current,
+            false,
         )
         .activated;
         *y += step;
@@ -587,7 +591,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             if pages > 1 {
                 let action = if page + 1 == pages { t!("First DLC page") } else { t!("Next DLC page") };
                 let status = t!("Page {page} of {pages}", page = page + 1, pages = pages);
-                let next = compact_row(
+                let next = super::steam_or_aurora_row(
                     bp,
                     ui,
                     f,
@@ -596,6 +600,8 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
                     icons::STACK,
                     action,
                     &status,
+                    false,
+                    false,
                 )
                 .activated;
                 *y += step;

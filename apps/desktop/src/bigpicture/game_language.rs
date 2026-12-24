@@ -150,7 +150,7 @@ impl Update {
     }
 }
 
-fn paragraph(ui: &Ui, f: &Frame, y: &mut f32, width: f32, text: &str) {
+fn paragraph_at(ui: &Ui, f: &Frame, left: f32, y: &mut f32, width: f32, text: &str) {
     let color = if f.is_steam_skin() {
         SpPalette::GREYNEUTRAL_12
     } else {
@@ -158,14 +158,14 @@ fn paragraph(ui: &Ui, f: &Frame, y: &mut f32, width: f32, text: &str) {
     };
     let line = paint::wrapped(
         ui.painter(),
-        pos2(f.view.left() + f.pad, *y),
+        pos2(left, *y),
         text,
-        w::font(20.0 * f.s),
+        w::font(if f.is_steam_skin() { 16.0 * f.s } else { 20.0 * f.s }),
         color,
         width,
         usize::MAX,
     );
-    *y = line.bottom() + 16.0 * f.s;
+    *y = line.bottom() + 14.0 * f.s;
 }
 
 fn steam_lang_row_colors(
@@ -220,16 +220,19 @@ fn lang_row(
     let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
     suppress_outer_ring_if_steam(bp, f.is_steam_skin(), hit.focused);
     let p = ui.painter();
-    let r = paint::radius(4.0 * s);
+    let r = super::steam_ui::modals::zoo::scale_radius(super::steam_ui::modals::zoo::CARD_RADIUS_CSS, s);
     let (fill, ink, sub_ink, border, icon_color) = steam_lang_row_colors(hit.focused, selected);
+    if hit.focused {
+        super::steam_ui::modals::zoo::paint_button_focus_shadow(p, rect, s);
+    }
     p.rect_filled(rect, r, fill);
     p.rect_stroke(rect, r, Stroke::new(1.0, border), StrokeKind::Inside);
     if selected && !hit.focused {
         let accent = Rect::from_min_size(
-            pos2(rect.left(), rect.top() + 6.0 * s),
-            vec2(3.5 * s, (rect.height() - 12.0 * s).max(4.0)),
+            pos2(rect.left(), rect.top() + 4.0 * s),
+            vec2((3.0 * s).max(2.0), (rect.height() - 8.0 * s).max(4.0)),
         );
-        p.rect_filled(accent, paint::radius(1.5), SpPalette::BLUE_8);
+        p.rect_filled(accent, egui::CornerRadius::ZERO, SpPalette::BLUE_8);
     }
     let cy = rect.center().y;
     let icon_x = rect.left() + 18.0 * s;
@@ -338,10 +341,10 @@ fn missing_language_notice(saved: &str) -> String {
 }
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
+    use super::steam_ui::modals::zoo;
+
     let s = f.s;
-    let left = f.view.left() + f.pad;
-    let width = (f.view.width() - 2.0 * f.pad).min(1040.0 * s);
-    let mut y = top + 20.0 * s;
+    let steam_skin = f.is_steam_skin();
     let (current, busy) = with_library(f.app, f.actions, |lib, cx| {
         (lib.game_manage_snapshot(id).language, lib.is_app_busy(cx, id))
     })
@@ -353,6 +356,25 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     let has_owned = owned.is_some();
     let options = owned.map(choices).unwrap_or_default();
     let extras = owned.map(in_game_only).unwrap_or_default();
+    let game_name = f
+        .app
+        .state
+        .app_name(id)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("App {id}"));
+    let (left, width) = if steam_skin {
+        let content = zoo::paint_paged_subpage_chrome(
+            ui.painter(),
+            f.view,
+            &game_name,
+            &[(t!("Language"), true, false)],
+            s,
+        );
+        (content.left(), content.width())
+    } else {
+        (f.view.left() + f.pad, (f.view.width() - 2.0 * f.pad).min(1040.0 * s))
+    };
+    let mut y = top + 20.0 * s;
     // Compare Steam keys even for older preferences/manifests stored as locale tags.
     // The empty follow-game choice is an intentional sentinel, not a UI locale.
     let current = client::game_language::canonical_token(&current).unwrap_or(current);
@@ -369,18 +391,24 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         bp.focus.current = None;
         bp.focus.moved = true;
     }
-    heading(ui, f, &mut y, t!("Game language"));
-    paragraph(
+    if steam_skin {
+        zoo::paint_zoo_section_heading(ui.painter(), left, &mut y, width, t!("Game language"), true, s);
+    } else {
+        heading(ui, f, &mut y, t!("Game language"));
+    }
+    paragraph_at(
         ui,
         f,
+        left,
         &mut y,
         width,
         t!("This preference applies to the next installation or update. It does not change the menu language."),
     );
     if has_owned && !current.is_empty() && !current_in_options {
-        paragraph(
+        paragraph_at(
             ui,
             f,
+            left,
             &mut y,
             width,
             &missing_language_notice(&current),
@@ -459,16 +487,21 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     if !extras.is_empty() {
         y += 14.0 * s;
         let start = y;
-        heading(ui, f, &mut y, t!("In-game language options"));
-        paragraph(
+        if steam_skin {
+            zoo::paint_zoo_section_heading(ui.painter(), left, &mut y, width, t!("In-game language options"), false, s);
+        } else {
+            heading(ui, f, &mut y, t!("In-game language options"));
+        }
+        paragraph_at(
             ui,
             f,
+            left,
             &mut y,
             width,
             t!("Check the game settings for these languages. They cannot be selected here."),
         );
         let names = extras.iter().map(|id| label(id)).collect::<Vec<_>>().join("  ·  ");
-        paragraph(ui, f, &mut y, width, &names);
+        paragraph_at(ui, f, left, &mut y, width, &names);
         // Last selectable item may be a screenful above the store-only notes.
         // Keep the notes reachable by D-pad without pretending they toggle.
         let area = Rect::from_min_size(pos2(left, start), vec2(width, y - start));
@@ -480,7 +513,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
             super::focus::Place::Page,
         );
         if hit.focused {
-            bp.focus.ring_around(area.expand(6.0 * s), 10.0 * s);
+            if steam_skin {
+                bp.focus.hide_ring();
+                zoo::paint_zoo_focus_ring(ui.painter(), area.expand(4.0 * s), zoo::ZooFocusStyle::FieldCard, s);
+            } else {
+                bp.focus.ring_around(area.expand(6.0 * s), 10.0 * s);
+            }
         }
     }
     y - top + 22.0 * s
@@ -519,10 +557,10 @@ fn current_review(bp: &mut BigPicture, f: &mut Frame, review: &Update, apply: bo
 }
 
 pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, update: Update) -> f32 {
+    use super::steam_ui::modals::{confirm_card_width, zoo};
+
     let s = f.s;
-    let left = f.view.left() + f.pad;
-    let width = (f.view.width() - 2.0 * f.pad).min(1040.0 * s);
-    let mut y = top + 24.0 * s;
+    let steam_skin = f.is_steam_skin();
     let id = update.id;
     let viewer = super::identity::viewer(&f.app.state);
     if viewer != Some(update.owner) || update.owner == 0 {
@@ -536,16 +574,6 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         .app_name(id)
         .map(str::to_owned)
         .unwrap_or_else(|| format!("App {id}"));
-    heading(ui, f, &mut y, &t!("Update {game}?", game = title.as_str()));
-    paragraph(
-        ui,
-        f,
-        &mut y,
-        width,
-        t!(
-            "The download may include game updates as well as language files. Your library, platform and branch will stay the same."
-        ),
-    );
     let mut old = vec![
         t!("Current installation").to_owned(),
         update.branch.clone(),
@@ -554,15 +582,15 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     if let Some(lang) = &update.previous {
         old.push(label(lang).to_owned());
     }
-    paragraph(ui, f, &mut y, width, &old.join("  ·  "));
+    let old_line = old.join("  ·  ");
     let new = format!(
         "{}  ·  {}  ·  {}",
         t!("Language on next update"),
         label(&update.language),
         update.target_build
     );
-    paragraph(ui, f, &mut y, width, &new);
-    paragraph(ui, f, &mut y, width, &update.library.display().to_string());
+    let lib_line = update.library.display().to_string();
+
     let visit = Id::unique(("language-review", f.app.state.steam_id, id, bp.page_since.to_bits()));
     let online = f.app.state.online();
     let current = current_review(bp, f, &update, false);
@@ -577,6 +605,111 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         && bp.menu.is_none() && bp.quick_access.is_none() && !bp.launch_dialog {
         bp.focus.current = Some(cancel);
     }
+
+    if steam_skin {
+        let view = f.view.intersect(ui.clip_rect());
+        let card_w = confirm_card_width(f.view, s);
+        let pad = (24.0 * s).min(card_w * 0.08);
+        let inner_w = (card_w - 2.0 * pad).max(1.0);
+        let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
+        let card_h = (pad * 2.0 + 38.0 * s + 52.0 * s + 116.0 * s + 20.0 * s + btn_h + if eligible { 0.0 } else { 44.0 * s })
+            .min((f.view.height() - 32.0 * s).max(240.0 * s));
+        let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
+        let chrome = zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, can_act);
+        let cx = card.left() + pad;
+        let mut cy = card.top() + pad;
+        zoo::paint_zoo_section_heading(ui.painter(), cx, &mut cy, inner_w, &t!("Update {game}?", game = title.as_str()), true, s);
+        paragraph_at(
+            ui, f, cx, &mut cy, inner_w,
+            t!("The download may include game updates as well as language files. Your library, platform and branch will stay the same."),
+        );
+        let info_h = 98.0 * s;
+        let info_card = Rect::from_min_size(pos2(cx, cy), vec2(inner_w, info_h));
+        zoo::paint_field_card(ui.painter(), info_card, false, s);
+        let ix = info_card.left() + 14.0 * s;
+        let iw = (info_card.width() - 28.0 * s).max(1.0);
+        zoo::paint_zoo_line(ui.painter(), pos2(ix, info_card.top() + 12.0 * s), Align2::LEFT_TOP, &old_line, zoo::ZooTypeStyle::BodySmall, iw, s);
+        zoo::paint_zoo_line(ui.painter(), pos2(ix, info_card.top() + 40.0 * s), Align2::LEFT_TOP, &new, zoo::ZooTypeStyle::BodyEmphasis, iw, s);
+        zoo::paint_zoo_line(ui.painter(), pos2(ix, info_card.top() + 68.0 * s), Align2::LEFT_TOP, &lib_line, zoo::ZooTypeStyle::Caption, iw, s);
+        cy = info_card.bottom() + 14.0 * s;
+
+        let btn_y = (card.bottom() - pad - btn_h).max(cy + 6.0 * s);
+        if !eligible {
+            let reason = if !online {
+                t!("Preview only. Reconnect to download this language update.")
+            } else {
+                t!("The game or its installation has changed. Return to the game and try again.")
+            };
+            paragraph_at(ui, f, cx, &mut cy, inner_w, reason);
+            let cancel_r = Rect::from_min_size(pos2(cx, btn_y), vec2(inner_w, btn_h));
+            let cancel_hit = zoo::zoo_focus_button(
+                ui, &mut bp.focus, cancel, cancel_r, view, Some(icons::X), t!("Cancel"),
+                zoo::ZooButtonState::Idle, false, true, s,
+            );
+            if (cancel_hit.activated || chrome.dismissed_outside) && !bp.focus.moved && can_act {
+                bp.back(f.now);
+            }
+            return f.view.height();
+        }
+        let gap = (zoo::MODAL_BUTTON_ROW_GAP_CSS * s).min(inner_w * 0.2);
+        let bw = ((inner_w - gap) * 0.5).max(1.0);
+        let cancel_r = Rect::from_min_size(pos2(cx, btn_y), vec2(bw, btn_h));
+        let accept_r = Rect::from_min_size(pos2(cx + bw + gap, btn_y), vec2(bw, btn_h));
+        let cancel_hit = zoo::zoo_focus_button(
+            ui, &mut bp.focus, cancel, cancel_r, view, Some(icons::X), t!("Cancel"),
+            zoo::ZooButtonState::Idle, false, true, s,
+        );
+        let accept = Id::unique(("language-accept", id, &update.language, update.target_build));
+        let already_focused = bp.focus.current == Some(accept);
+        let accept_hit = zoo::zoo_focus_button(
+            ui, &mut bp.focus, accept, accept_r, view, Some(icons::DOWNLOAD), t!("Download update"),
+            zoo::ZooButtonState::PrimaryBlue, false, true, s,
+        );
+        let accept_clicked = accept_hit
+            .response
+            .as_ref()
+            .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        let action = review_action(
+            (cancel_hit.activated || chrome.dismissed_outside) && !bp.focus.moved && can_act,
+            deliberate_activate(can_act, accept_hit.activated, bp.focus.moved, already_focused, accept_clicked),
+        );
+        if action == Some(ReviewAction::Cancel) {
+            bp.back(f.now);
+        } else if action == Some(ReviewAction::Apply) {
+            let current = current_review(bp, f, &update, true);
+            let valid = update.can_download(f.app.state.online(), super::identity::viewer(&f.app.state), current.as_ref());
+            if valid {
+                f.app
+                    .client
+                    .send(client::Command::Install(update.request(&f.app.local.steam_root)));
+                f.actions.push(extensions::Action::Toast(t!("Added to downloads").into()));
+            } else {
+                f.actions.push(extensions::Action::Toast(
+                    t!("The game or its installation has changed. Return to the game and try again.").into(),
+                ));
+            }
+            bp.back(f.now);
+        }
+        return f.view.height();
+    }
+
+    let left = f.view.left() + f.pad;
+    let width = (f.view.width() - 2.0 * f.pad).min(1040.0 * s);
+    let mut y = top + 24.0 * s;
+    heading(ui, f, &mut y, &t!("Update {game}?", game = title.as_str()));
+    paragraph_at(
+        ui,
+        f,
+        left,
+        &mut y,
+        width,
+        t!(
+            "The download may include game updates as well as language files. Your library, platform and branch will stay the same."
+        ),
+    );
+    paragraph_at(ui, f, left, &mut y, width, &old_line);
+    paragraph_at(ui, f, left, &mut y, width, &new);
+    paragraph_at(ui, f, left, &mut y, width, &lib_line);
     let row_h = (56.0 * s).max(44.0);
     let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
     let cancel_hit = lang_row(bp, ui, f, cancel, rect, icons::GLOBE, t!("Cancel"), "", false);
@@ -589,7 +722,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         } else {
             t!("The game or its installation has changed. Return to the game and try again.")
         };
-        paragraph(ui, f, &mut y, width, reason);
+        paragraph_at(ui, f, left, &mut y, width, reason);
         return y - top + 22.0 * s;
     }
     let accept = Id::unique(("language-accept", id, &update.language, update.target_build));

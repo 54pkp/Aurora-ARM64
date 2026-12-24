@@ -16,7 +16,9 @@ use super::{
     BigPicture, Dir, Frame, Press, handoff,
     nav_sound::{self, Cue},
     osk, paint,
+    steam_skin::SpPalette,
     steam_skin_modals::SteamModalPalette,
+    steam_ui::modals::zoo,
 };
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
@@ -546,15 +548,6 @@ pub(crate) fn show(
     let t = &f.t;
     let steam_skin = f.is_steam_skin();
     let palette = SteamModalPalette::steam_deck();
-    let p = ui.painter().clone();
-
-    // Full-screen scrim backdrop.
-    let scrim_color = if steam_skin {
-        palette.backdrop
-    } else {
-        Color32::from_black_alpha(204)
-    };
-    p.rect_filled(screen, 0.0, scrim_color);
 
     // Compute available vertical area, lifting the card above the OSK when open.
     let osk_h = if osk_is_open {
@@ -582,7 +575,8 @@ pub(crate) fn show(
     let after_field = compact.map_or(14.0*s, |u| 14.0*u);
     let field_h = compact.map_or(56.0*s, |u| 76.0*u).max(paint::MIN_HIT_TARGET_PX);
     let status_h = compute_status_height(&result_clone, online, demo, busy, &key_text, s);
-    let btn_h = compact.map_or(52.0*s, |u| 76.0*u).max(paint::MIN_HIT_TARGET_PX);
+    let btn_h = compact.map_or(if steam_skin { zoo::BUTTON_HEIGHT_CSS * s } else { 52.0 * s }, |u| 76.0*u)
+        .max(paint::MIN_HIT_TARGET_PX);
     let total_h = (inner_pad * 2.0
         + header_h
         + subtitle_h
@@ -597,31 +591,38 @@ pub(crate) fn show(
     let center_y = compact.map_or(avail_rect.center().y, |u|
         (avail_rect.bottom() - 89.0*u - total_h*0.5).max(avail_rect.top()+total_h*0.5));
     let card = Rect::from_center_size(pos2(avail_rect.center().x,center_y), vec2(card_w, total_h));
-    let card_r = paint::radius(if steam_skin { 8.0 * s } else { 18.0 * s });
+    let card_r = paint::radius(18.0 * s);
 
-    // Card surface & border.
-    if steam_skin {
-        p.rect_filled(card, card_r, palette.card_surface);
-        p.rect_stroke(card, card_r, Stroke::new(1.0, palette.card_border), StrokeKind::Inside);
+    // Full-screen scrim + card surface.
+    let dismissed_outside = if steam_skin {
+        zoo::paint_d01_modal_shell(ui, screen, card, 1.0, s, armed && !osk_is_open).dismissed_outside
     } else {
-        paint::shadow(&p, card, 18.0 * s, s, 0.55, Color32::BLACK);
+        let p = ui.painter();
+        p.rect_filled(screen, 0.0, Color32::from_black_alpha(204));
+        paint::shadow(p, card, 18.0 * s, s, 0.55, Color32::BLACK);
         p.rect_filled(card, card_r, t.raised);
         p.rect_stroke(card, card_r, Stroke::new(1.5, t.border), StrokeKind::Inside);
-    }
+        false
+    };
+    let p = ui.painter().clone();
 
     let left_x = card.left() + inner_pad;
     let mut y = card.top() + inner_pad;
 
-    let accent = if steam_skin { palette.accent_blue } else { t.accent };
-    let header_fg = if steam_skin { palette.header_text } else { t.text };
-    let body_fg = if steam_skin { palette.body_text } else { t.text_dim };
-    let error_fg = if steam_skin { palette.destructive_accent } else { t.danger };
-    let success_fg = if steam_skin { Color32::from_rgb(0x59, 0xbf, 0x40) } else { t.play };
+    let accent = if steam_skin { SpPalette::BLUE_8 } else { t.accent };
+    let header_fg = if steam_skin { SpPalette::HIGH_EMPHASIS } else { t.text };
+    let body_fg = if steam_skin { SpPalette::FIELD_LABEL } else { t.text_dim };
+    let error_fg = if steam_skin { SpPalette::DESTRUCTIVE_RED } else { t.danger };
+    let success_fg = if steam_skin { SpPalette::PLAY_GREEN } else { t.play };
 
     // Keep ordinary layouts intact; the compact key sheet has a single title and live input.
     if compact.is_some() {
-        paint::line(&p, pos2(left_x,y+header_h*0.38), Align2::LEFT_CENTER,
-            t!("Enter your product code"), w::font_bold(24.0*s), header_fg, inner_w);
+        if steam_skin {
+            zoo::paint_zoo_line(&p, pos2(left_x, y + header_h * 0.38), Align2::LEFT_CENTER, t!("Enter your product code"), zoo::ZooTypeStyle::HeadingEmphasis, inner_w, s);
+        } else {
+            paint::line(&p, pos2(left_x,y+header_h*0.38), Align2::LEFT_CENTER,
+                t!("Enter your product code"), w::font_bold(24.0*s), header_fg, inner_w);
+        }
     } else {
         p.text(
             pos2(left_x, y + header_h * 0.5),
@@ -630,15 +631,28 @@ pub(crate) fn show(
             w::font(30.0 * s),
             accent,
         );
-        paint::line(
-            &p,
-            pos2(left_x + 42.0 * s, y + header_h * 0.5),
-            Align2::LEFT_CENTER,
-            if retry { t!("Product activation failed") } else { t!("Activate a product on Steam") },
-            w::font_bold(24.0 * s),
-            header_fg,
-            (inner_w - 42.0 * s).max(40.0),
-        );
+        let title_str = if retry { t!("Product activation failed") } else { t!("Activate a product on Steam") };
+        if steam_skin {
+            zoo::paint_zoo_line(
+                &p,
+                pos2(left_x + 42.0 * s, y + header_h * 0.5),
+                Align2::LEFT_CENTER,
+                title_str,
+                zoo::ZooTypeStyle::HeadingEmphasis,
+                (inner_w - 42.0 * s).max(40.0),
+                s,
+            );
+        } else {
+            paint::line(
+                &p,
+                pos2(left_x + 42.0 * s, y + header_h * 0.5),
+                Align2::LEFT_CENTER,
+                title_str,
+                w::font_bold(24.0 * s),
+                header_fg,
+                (inner_w - 42.0 * s).max(40.0),
+            );
+        }
     }
     y += header_h;
 
@@ -658,28 +672,23 @@ pub(crate) fn show(
 
     // Key input field.
     let field_rect = Rect::from_min_size(pos2(left_x, y), vec2(inner_w, field_h));
-    let field_r = paint::radius(if steam_skin { 4.0 * s } else { 10.0 * s });
     let field_focused = focused == ModalControl::KeyField;
-    let field_bg = if compact.is_some() { Color32::WHITE } else if steam_skin {
-        palette.warning_surface
+    let steam_field_white = steam_skin && (field_focused || osk_is_open || compact.is_some());
+    if steam_skin {
+        zoo::paint_zoo_text_input(&p, field_rect, "", "", steam_field_white, s);
     } else {
-        t.surface
-    };
-    let field_border = if field_focused || osk_is_open {
-        if steam_skin { palette.button_focused_fill } else { t.accent }
-    } else if steam_skin {
-        palette.card_border
-    } else {
-        t.border
-    };
-    let field_stroke_w = if field_focused || osk_is_open { 2.0 * s } else { 1.0 };
-    p.rect_filled(field_rect, field_r, field_bg);
-    p.rect_stroke(
-        field_rect,
-        field_r,
-        Stroke::new(field_stroke_w, field_border),
-        StrokeKind::Inside,
-    );
+        let field_r = paint::radius(10.0 * s);
+        let field_bg = if compact.is_some() { Color32::WHITE } else { t.surface };
+        let field_border = if field_focused || osk_is_open { t.accent } else { t.border };
+        let field_stroke_w = if field_focused || osk_is_open { 2.0 * s } else { 1.0 };
+        p.rect_filled(field_rect, field_r, field_bg);
+        p.rect_stroke(
+            field_rect,
+            field_r,
+            Stroke::new(field_stroke_w, field_border),
+            StrokeKind::Inside,
+        );
+    }
 
     // Keyboard icon on right side of field to hint OSK trigger.
     let icon_pad = 42.0 * s;
@@ -688,18 +697,24 @@ pub(crate) fn show(
         Align2::RIGHT_CENTER,
         icons::KEYBOARD,
         w::font(20.0 * s),
-        if field_focused || osk_is_open { accent } else { body_fg },
+        if steam_field_white {
+            zoo::TEXT_INPUT_FOCUSED_INK
+        } else if field_focused || osk_is_open {
+            accent
+        } else {
+            body_fg
+        },
     );
 
     let text_inner = Rect::from_min_max(
-        pos2(field_rect.left() + 14.0 * s, field_rect.top() + 6.0 * s),
+        pos2(field_rect.left() + zoo::TEXT_INPUT_PAD_X_CSS * s, field_rect.top() + 6.0 * s),
         pos2((field_rect.right() - icon_pad).max(field_rect.left() + 24.0 * s), field_rect.bottom() - 6.0 * s),
     );
     let mut field_theme = t.clone();
     if steam_skin {
-        field_theme.text = if compact.is_some() { Color32::from_rgb(14,20,27) } else { palette.header_text };
-        field_theme.text_faint = if compact.is_some() { Color32::from_rgb(85,89,93) } else { palette.disabled_text };
-        field_theme.accent = palette.accent_blue;
+        field_theme.text = if steam_field_white { zoo::TEXT_INPUT_FOCUSED_INK } else { SpPalette::FIELD_LABEL };
+        field_theme.text_faint = if steam_field_white { SpPalette::GREYNEUTRAL_10 } else { zoo::TEXT_INPUT_PLACEHOLDER_INK };
+        field_theme.accent = SpPalette::BLUE_8;
     }
     osk::paint_single_line_field(
         &p,
@@ -855,7 +870,7 @@ pub(crate) fn show(
     );
 
     let mut pointer_submit = false;
-    let mut pointer_close = false;
+    let mut pointer_close = dismissed_outside;
     if !osk_is_open {
         let act_resp = ui.interact(act_rect, activate_btn_id(), Sense::click());
         if act_resp.hovered() && armed {
@@ -924,7 +939,7 @@ fn compute_status_height(
 fn paint_modal_button(
     p: &egui::Painter,
     t: &ui::Theme,
-    palette: &SteamModalPalette,
+    _palette: &SteamModalPalette,
     steam_skin: bool,
     rect: Rect,
     label: &str,
@@ -933,18 +948,34 @@ fn paint_modal_button(
     enabled: bool,
     s: f32,
 ) {
-    let r = paint::radius(if steam_skin { 4.0 * s } else { 12.0 * s });
-    let (fill, fg) = if steam_skin {
-        if !enabled {
-            (palette.disabled_fill, palette.disabled_text)
+    if steam_skin {
+        let state = if !enabled {
+            if focused {
+                zoo::ZooButtonState::MutedSecondary
+            } else {
+                zoo::ZooButtonState::Disabled
+            }
         } else if focused {
-            (palette.button_focused_fill, palette.button_focused_text)
+            zoo::ZooButtonState::Focused
         } else if primary {
-            (palette.accent_blue, palette.header_text)
+            zoo::ZooButtonState::PrimaryBlue
         } else {
-            (palette.button_fill, palette.button_text)
+            zoo::ZooButtonState::Idle
+        };
+        zoo::paint_zoo_button(p, rect, label, state, s);
+        if focused && !enabled {
+            p.rect_stroke(
+                rect,
+                paint::radius(zoo::BUTTON_RADIUS_CSS * s),
+                Stroke::new((1.5 * s).max(1.0), SpPalette::FOCUS_BG),
+                StrokeKind::Inside,
+            );
         }
-    } else if !enabled {
+        return;
+    }
+
+    let r = paint::radius(12.0 * s);
+    let (fill, fg) = if !enabled {
         (t.surface, t.text_faint)
     } else if focused {
         (Color32::WHITE, Color32::from_rgb(0x0e, 0x14, 0x1b))
@@ -956,11 +987,10 @@ fn paint_modal_button(
 
     p.rect_filled(rect, r, fill);
     if focused && !enabled {
-        let border = if steam_skin { palette.card_border } else { t.border };
-        p.rect_stroke(rect, r, Stroke::new(2.0 * s, border), StrokeKind::Inside);
-    } else if !steam_skin && focused {
+        p.rect_stroke(rect, r, Stroke::new(2.0 * s, t.border), StrokeKind::Inside);
+    } else if focused {
         paint::focus_ring(p, t, rect, 12.0 * s, s, 1.0);
-    } else if !steam_skin && !primary {
+    } else if !primary {
         p.rect_stroke(rect, r, Stroke::new(1.0, t.border), StrokeKind::Inside);
     }
     paint::line(

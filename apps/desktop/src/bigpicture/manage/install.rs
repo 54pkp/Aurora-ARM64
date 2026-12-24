@@ -192,7 +192,7 @@ pub(super) fn entry(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, y: &
         bp.preferred = Some(key);
     }
     let label = if online { t!("Choose an install location") } else { t!("Offline") };
-    let hit = compact_row(bp, ui, f, key, rect, icons::DOWNLOAD, t!("Install"), label);
+    let hit = super::steam_or_aurora_row(bp, ui, f, key, rect, icons::DOWNLOAD, t!("Install"), label, false, false);
     if !hit.activated || !accepts(bp, ui) {
         return false;
     }
@@ -449,8 +449,8 @@ pub(crate) fn locations(
             let canonical = probe.as_ref().ok().map(|(lib_id, _)| lib_id.canonical_root());
             let media = library_storage_breakdown(&f.app.state, &f.app.local.installations, path, canonical);
             let row_h = (62.0 * s).max(44.0);
-            let hit = compact_row(bp, ui, f, key, Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
-                if selected { icons::CHECK } else { icons::DRIVES }, &title, &status);
+            let hit = super::steam_or_aurora_row(bp, ui, f, key, Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
+                if selected { icons::CHECK } else { icons::DRIVES }, &title, &status, selected, false);
             details.observe(&title, &status, media, usable, is_chosen, hit.focused);
             if shown && !changed && !bp.focus.moved && hit.activated && let Some(choice) = bp.install.as_mut() {
                 // Retain the user's destination even on a refused pick, but
@@ -468,16 +468,23 @@ pub(crate) fn locations(
             *y += row_h + (14.0 * s).max(8.0);
         }
         if entries.is_empty() {
-            heading(ui, f, y, t!("No library folders found"));
+            if f.is_steam_skin() {
+                super::super::steam_ui::modals::zoo::paint_zoo_section_heading(
+                    ui.painter(), left, y, width, t!("No library folders found"), false, s,
+                );
+            } else {
+                heading(ui, f, y, t!("No library folders found"));
+            }
         }
         if had_choice && listed.is_none() {
             // Keep an identifiable, non-dispatching row even when discovery
             // no longer returns this mount. Recheck stays the focus fallback.
             let height = (62.0 * s).max(44.0);
-            let _ = compact_row(bp, ui, f, refresh.with(("missing", chosen)),
+            let _ = super::steam_or_aurora_row(bp, ui, f, refresh.with(("missing", chosen)),
                 Rect::from_min_size(pos2(left, *y), vec2(width, height)), icons::DRIVES,
                 &chosen.display().to_string(),
-                t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage."));
+                t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage."),
+                false, false);
             *y += height + (14.0 * s).max(8.0);
         }
         if let Some(detail) = details.resolve(had_choice) {
@@ -504,8 +511,19 @@ pub(crate) fn locations(
         *y = paint::wrapped(ui.painter(), pos2(left, *y), t!("Checking storage…"), w::font(18.0 * s),
             c_dim, width, usize::MAX).bottom() + 14.0 * s;
     }
-    let recheck = button(bp, ui, f, refresh, pos2(left, *y), 0.0, Some(icons::DRIVES),
-        t!("Recheck storage"), Kind::Secondary, None).1;
+    let recheck = if f.is_steam_skin() {
+        let btn_w = paint::pill_width(ui, true, t!("Recheck storage"), s).max(200.0 * s).min(width);
+        let btn_h = (super::super::steam_ui::modals::zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
+        let rect = Rect::from_min_size(pos2(left, *y), vec2(btn_w, btn_h));
+        super::super::steam_ui::modals::zoo::zoo_focus_button(
+            ui, &mut bp.focus, refresh, rect, ui.clip_rect().intersect(f.view),
+            Some(icons::DRIVES), t!("Recheck storage"),
+            super::super::steam_ui::modals::zoo::ZooButtonState::Idle, false, true, s,
+        )
+    } else {
+        button(bp, ui, f, refresh, pos2(left, *y), 0.0, Some(icons::DRIVES),
+            t!("Recheck storage"), Kind::Secondary, None).1
+    };
     if shown && !changed && !bp.focus.moved && recheck.activated && let Some(choice) = bp.install.as_mut() {
         picker.refresh(ui, owner, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, true);
         changed = true;
@@ -596,7 +614,24 @@ fn begin_fresh_confirm_focus(focus:&mut Focus,ui:&Ui,cancel:Id,preferred:&mut Op
 
 pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:AppId)->f32 {
     use std::sync::mpsc::TryRecvError;
-    let (width,mut y)=(f.view.width()-f.pad*2.0,f.view.top()+f.pad);
+    use super::super::steam_ui::modals::{confirm_card_width, zoo};
+    let steam_skin = f.is_steam_skin();
+    let view = f.view.intersect(ui.clip_rect());
+    let (mut left, mut width, mut y) = if steam_skin {
+        let s = f.s;
+        let card_w = confirm_card_width(f.view, s);
+        let pad = (24.0 * s).min(card_w * 0.08);
+        let card_h = (f.view.height() - 48.0 * s).clamp(240.0 * s, 520.0 * s);
+        let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
+        let _ = zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, ui.is_enabled());
+        let mut cy = card.top() + pad;
+        let inner_w = (card.width() - 2.0 * pad).max(1.0);
+        zoo::paint_zoo_section_heading(ui.painter(), card.left() + pad, &mut cy, inner_w, t!("Uninstall"), true, s);
+        (card.left() + pad, inner_w, cy)
+    } else {
+        (f.view.left() + f.pad, f.view.width() - f.pad * 2.0, f.view.top() + f.pad)
+    };
+    let _ = (&mut left, &mut width);
     let Some(mut panel)=bp.manage.retire.take() else{
         bp.manage.cancel_inline_confirm(&mut bp.focus);ui.ctx().request_repaint();return f.view.height();
     };
@@ -659,15 +694,15 @@ pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:A
     let fresh=std::mem::take(&mut panel.fresh);
     let cancel=Id::unique(("bp-manage-uninst-cancel",id));
     if fresh{begin_fresh_confirm_focus(&mut bp.focus,ui,cancel,&mut bp.preferred);}
-    repair_text(ui,f,&mut y,width,&format!("{}: {}",t!("Uninstall"),panel.game.install_dir.display()));
-    repair_text(ui,f,&mut y,width,&format!("{}/steamapps/appmanifest_{id}.acf",panel.game.library.display()));
-    repair_text(ui,f,&mut y,width,t!("Only this copy is unregistered. Its files, saves and manifest are retained on this drive; no space is freed."));
+    repair_text_at(ui,f,left,&mut y,width,&format!("{}: {}",t!("Uninstall"),panel.game.install_dir.display()));
+    repair_text_at(ui,f,left,&mut y,width,&format!("{}/steamapps/appmanifest_{id}.acf",panel.game.library.display()));
+    repair_text_at(ui,f,left,&mut y,width,t!("Only this copy is unregistered. Its files, saves and manifest are retained on this drive; no space is freed."));
     let running=panel.committed();
-    if repair_row(bp,ui,f,&mut y,width,cancel,if matches!(panel.state,Retirement::Failed(_)|Retirement::Complete(_)){t!("Done")}else{t!("Cancel")},!fresh&&!running){
+    if repair_row_at(bp,ui,f,left,&mut y,width,cancel,if matches!(panel.state,Retirement::Failed(_)|Retirement::Complete(_)){t!("Done")}else{t!("Cancel")},!fresh&&!running,false){
         bp.manage.cancel_inline_confirm(&mut bp.focus);ui.ctx().request_repaint();return f.view.height();
     }
     match &panel.state {
-        Retirement::Ready(_)=>if repair_row(bp,ui,f,&mut y,width,cancel.with("retain"),t!("Unregister this copy and retain files"),idle&&!fresh){
+        Retirement::Ready(_)=>if repair_row_at(bp,ui,f,left,&mut y,width,cancel.with("retain"),t!("Unregister this copy and retain files"),idle&&!fresh,true){
             let old=std::mem::replace(&mut panel.state,Retirement::Failed(t!("Busy").into()));
             if let Retirement::Ready(review)=old{
                 let(tx,rx)=std::sync::mpsc::channel();let repaint=ui.ctx().clone();
@@ -679,14 +714,14 @@ pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:A
         },
         Retirement::Checking(path)|Retirement::Complete(path)=>{
             let done=matches!(&panel.state,Retirement::Complete(_));
-            repair_text(ui,f,&mut y,width,if done{t!("Selected copy removed; other installations verified.")}else{t!("Awaiting a complete library rescan.")});
-            repair_text(ui,f,&mut y,width,&path.display().to_string());
-            if !done && repair_row(bp,ui,f,&mut y,width,cancel.with("rescan"),t!("Rescan libraries"),!fresh){
+            repair_text_at(ui,f,left,&mut y,width,if done{t!("Selected copy removed; other installations verified.")}else{t!("Awaiting a complete library rescan.")});
+            repair_text_at(ui,f,left,&mut y,width,&path.display().to_string());
+            if !done && repair_row_at(bp,ui,f,left,&mut y,width,cancel.with("rescan"),t!("Rescan libraries"),!fresh,false){
                 f.actions.push(extensions::Action::ReloadLocal);
             }
         }
-        Retirement::Failed(e)=>{repair_text(ui,f,&mut y,width,e);if repair_row(bp,ui,f,&mut y,width,cancel.with("retry-scan"),t!("Rescan libraries"),!fresh){f.actions.push(extensions::Action::ReloadLocal);}}
-        _=>repair_text(ui,f,&mut y,width,t!("Checking…")),
+        Retirement::Failed(e)=>{repair_text_at(ui,f,left,&mut y,width,e);if repair_row_at(bp,ui,f,left,&mut y,width,cancel.with("retry-scan"),t!("Rescan libraries"),!fresh,false){f.actions.push(extensions::Action::ReloadLocal);}}
+        _=>repair_text_at(ui,f,left,&mut y,width,t!("Checking…")),
     }
     bp.manage.retire=Some(panel);(y-top).max(f.view.height())
 }
@@ -724,16 +759,24 @@ impl RepairPanel {
         self.confirming=false;
     }
 }
-fn repair_row(bp:&mut BigPicture,ui:&Ui,f:&Frame,y:&mut f32,width:f32,row:Id,label:&str,enabled:bool)->bool{
-    let rect=Rect::from_min_size(pos2(f.view.left()+f.pad,*y),vec2(width,(54.0*f.s).max(44.0)));
-    let hit=compact_row(bp,ui,f,row,rect,icons::SHIELD,label,if enabled{""}else{t!("Busy")});
+#[allow(clippy::too_many_arguments)]
+fn repair_row_at(bp:&mut BigPicture,ui:&Ui,f:&Frame,left:f32,y:&mut f32,width:f32,row:Id,label:&str,enabled:bool,danger:bool)->bool{
+    let rect=Rect::from_min_size(pos2(left,*y),vec2(width,(54.0*f.s).max(44.0)));
+    let hit=super::steam_or_aurora_row(bp,ui,f,row,rect,icons::SHIELD,label,if enabled{""}else{t!("Busy")},false,danger);
     *y=rect.bottom()+6.0*f.s;
     enabled && ui.is_enabled() && !bp.focus.moved && !bp.launch_dialog && bp.menu.is_none()
         && bp.quick_access.is_none() && super::super::handoff::focused(ui.ctx()) && ui.ctx().current_pass_index()==0 && hit.activated
 }
-fn repair_text(ui:&Ui,f:&Frame,y:&mut f32,width:f32,text:&str){
-    *y=paint::wrapped(ui.painter(),pos2(f.view.left()+f.pad,*y),text,w::font(17.0*f.s),f.t.text_dim,width,usize::MAX)
+fn repair_row(bp:&mut BigPicture,ui:&Ui,f:&Frame,y:&mut f32,width:f32,row:Id,label:&str,enabled:bool)->bool{
+    repair_row_at(bp,ui,f,f.view.left()+f.pad,y,width,row,label,enabled,false)
+}
+fn repair_text_at(ui:&Ui,f:&Frame,left:f32,y:&mut f32,width:f32,text:&str){
+    let color = if f.is_steam_skin() { super::super::steam_skin::SpPalette::GREYNEUTRAL_12 } else { f.t.text_dim };
+    *y=paint::wrapped(ui.painter(),pos2(left,*y),text,w::font(17.0*f.s),color,width,usize::MAX)
         .bottom()+8.0*f.s;
+}
+fn repair_text(ui:&Ui,f:&Frame,y:&mut f32,width:f32,text:&str){
+    repair_text_at(ui,f,f.view.left()+f.pad,y,width,text);
 }
 pub(super) fn repair_review(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,id:AppId,busy:bool,y:&mut f32,width:f32)->bool{
     use local::manage::RepairFileState;

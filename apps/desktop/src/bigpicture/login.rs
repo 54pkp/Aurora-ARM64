@@ -9,6 +9,7 @@ use super::osk;
 pub(crate) use super::osk::{Key as OskKey, OskState, apply_key, draw_desktop};
 use super::paint::{self, Kind};
 use super::steam_skin::SpPalette;
+use super::steam_ui::{modals::zoo, primitives as sp_prim};
 use super::{BigPicture, Frame};
 use crate::app::SteamApp;
 use crate::login::LoginField;
@@ -443,7 +444,11 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         // Retire queued buttons with this page, not with the next account.
         let _ = bp.drain_pad_and_keys(&ctx, false);
         bp.focus.pause_frame();
-        bp.paint_backdrop(ui, &t, screen);
+        if steam_skin {
+            sp_prim::sp_radial_backdrop(ui.painter(), screen, Color32::from_rgb(0x18, 0x22, 0x30), SpPalette::GREYNEUTRAL_2, (0.5, 0.25), false);
+        } else {
+            bp.paint_backdrop(ui, &t, screen);
+        }
         paint::line(ui.painter(), screen.center(), Align2::CENTER_CENTER, t!("Cancelling sign-in…"), w::font(24.0 * s), t.text_dim, screen.width());
         return;
     }
@@ -727,7 +732,11 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     }
 
     // ---- Draw ----
-    bp.paint_backdrop(ui, &t, screen);
+    if steam_skin {
+        sp_prim::sp_radial_backdrop(ui.painter(), screen, Color32::from_rgb(0x18, 0x22, 0x30), SpPalette::GREYNEUTRAL_2, (0.5, 0.25), false);
+    } else {
+        bp.paint_backdrop(ui, &t, screen);
+    }
 
     let top_h = 84.0 * s;
     let hint_h = 68.0 * s;
@@ -979,8 +988,9 @@ fn header_bar(bp: &mut BigPicture, ui: &mut Ui, t: &Theme, s: f32, bar: Rect, pa
     if steam_skin {
         if exit_hit.focused {
             bp.focus.hide_ring();
+            zoo::paint_button_focus_shadow(&p, exit_r, s);
         }
-        let r = paint::radius(4.0 * s);
+        let r = paint::radius(zoo::BUTTON_RADIUS_CSS * s);
         let (fill, ink, border) = steam_exit_pill_colors(exit_hit.focused);
         p.rect_filled(exit_r, r, fill);
         p.rect_stroke(exit_r, r, Stroke::new(1.0, border), StrokeKind::Inside);
@@ -1101,6 +1111,31 @@ fn pill_btn(
     label: &str,
     kind: Kind,
 ) -> bool {
+    if bp.is_steam_skin() {
+        let idle = match kind {
+            Kind::Play => zoo::ZooButtonState::PrimaryGreen,
+            Kind::Primary => zoo::ZooButtonState::PrimaryBlue,
+            Kind::Muted => zoo::ZooButtonState::MutedSecondary,
+            Kind::Secondary | Kind::Danger => zoo::ZooButtonState::Idle,
+        };
+        let hit = zoo::zoo_focus_button(
+            ui,
+            &mut bp.focus,
+            id,
+            rect,
+            f.view,
+            icon,
+            label,
+            idle,
+            matches!(kind, Kind::Danger),
+            true,
+            f.s,
+        );
+        if hit.activated {
+            nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
+        }
+        return hit.activated;
+    }
     let hit = bp.focus.item(ui, id, rect, f.view, Place::Page);
     let shown = paint::pill(ui, &f.t, rect, icon, label, kind, &hit, f.s, None);
     if hit.focused {
@@ -1122,6 +1157,18 @@ fn compact_btn(
     label: &str,
     active: bool,
 ) -> bool {
+    if bp.is_steam_skin() {
+        let idle = if active {
+            zoo::ZooButtonState::PrimaryBlue
+        } else {
+            zoo::ZooButtonState::Idle
+        };
+        let hit = zoo::zoo_focus_button(ui, &mut bp.focus, id, rect, f.view, icon, label, idle, false, true, f.s);
+        if hit.activated {
+            nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
+        }
+        return hit.activated;
+    }
     let s = f.s;
     let p = ui.painter();
     let hit = bp.focus.item(ui, id, rect, f.view, Place::Page);
@@ -1169,6 +1216,25 @@ fn text_box(
     let s = f.s;
     let p = ui.painter();
     let hit = bp.focus.item(ui, id, rect, f.view, Place::Page);
+    let shown_val: std::borrow::Cow<'_, str> = if masked {
+        std::borrow::Cow::Owned("•".repeat(value.chars().count()))
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    };
+    if bp.is_steam_skin() {
+        if hit.focused {
+            bp.focus.hide_ring();
+        }
+        let white_fill = hit.focused || active;
+        zoo::paint_zoo_text_input(p, rect, "", "", white_fill, s);
+        let inner = rect.shrink2(vec2(zoo::TEXT_INPUT_PAD_X_CSS * s, zoo::TEXT_INPUT_PAD_Y_CSS * s));
+        let mut ft = f.t.clone();
+        ft.text = if white_fill { zoo::TEXT_INPUT_FOCUSED_INK } else { SpPalette::FIELD_LABEL };
+        ft.text_faint = if white_fill { SpPalette::GREYNEUTRAL_10 } else { zoo::TEXT_INPUT_PLACEHOLDER_INK };
+        ft.accent = SpPalette::BLUE_8;
+        super::osk::paint_single_line_field(p, inner, &shown_val, placeholder, w::font_semibold(20.0 * s), &ft, f.now, active, caret, selected_all);
+        return (hit.activated, hit.focused);
+    }
     let r = 12.0 * s;
     let fill = w::mix(f.t.surface, f.t.raised, 0.4 + 0.4 * hit.glow);
     p.rect_filled(rect, paint::radius(r), fill);
@@ -1179,11 +1245,6 @@ fn text_box(
     };
     p.rect_stroke(rect, paint::radius(r), Stroke::new(if active { 2.0 * s } else { 1.2 * s }, border_col), StrokeKind::Inside);
 
-    let shown_val: std::borrow::Cow<'_, str> = if masked {
-        std::borrow::Cow::Owned("•".repeat(value.chars().count()))
-    } else {
-        std::borrow::Cow::Borrowed(value)
-    };
     let inner = rect.shrink2(vec2(18.0 * s, 10.0 * s));
     super::osk::paint_single_line_field(p, inner, &shown_val, placeholder, w::font_semibold(21.0 * s), &f.t, f.now, active, caret, selected_all);
     if hit.focused {
@@ -1228,6 +1289,7 @@ fn draw_language(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> 
     );
     y += 44.0 * s;
 
+    let steam_skin = bp.is_steam_skin();
     let mut preferred = None;
     for (i, lang) in langs.iter().enumerate() {
         let on = pick == *lang;
@@ -1237,37 +1299,65 @@ fn draw_language(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> 
         }
         let r = Rect::from_min_size(pos2(left, y), vec2(card_w, chip_h));
         let hit = bp.focus.item(ui, id, r, f.view, Place::Page);
-        let shown = paint::grow(r, 1.0 + 0.025 * hit.glow);
-        let fill = if on {
-            w::mix(f.t.accent.gamma_multiply(0.24), f.t.accent.gamma_multiply(0.38), hit.glow)
-        } else {
-            w::mix(f.t.raised, f.t.surface_hover, hit.glow)
-        };
-        ui.painter().rect_filled(shown, paint::radius(14.0 * s), fill);
-        ui.painter().rect_stroke(
-            shown,
-            paint::radius(14.0 * s),
-            Stroke::new(if on { 2.0 * s } else { 1.0 * s }, if on { f.t.accent } else { f.t.border }),
-            StrokeKind::Inside,
-        );
-        ui.painter().text(
-            pos2(shown.left() + 24.0 * s, shown.center().y),
-            Align2::LEFT_CENTER,
-            lang.native_name(),
-            w::font_semibold(21.0 * s),
-            f.t.text,
-        );
-        if on {
-            ui.painter().text(
-                pos2(shown.right() - 22.0 * s, shown.center().y),
-                Align2::RIGHT_CENTER,
-                icons::CHECK,
-                w::font_bold(20.0 * s),
-                f.t.accent,
+        if steam_skin {
+            if hit.focused {
+                bp.focus.hide_ring();
+            }
+            let p = ui.painter();
+            zoo::paint_context_menu_row(p, r, lang.native_name(), hit.focused, true, false, s);
+            if on && !hit.focused {
+                p.rect_filled(
+                    Rect::from_min_size(r.min, vec2((3.0 * s).max(2.0), r.height())),
+                    egui::CornerRadius::ZERO,
+                    SpPalette::BLUE_8,
+                );
+            }
+            p.line_segment(
+                [pos2(r.left(), r.bottom()), pos2(r.right(), r.bottom())],
+                Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
             );
-        }
-        if hit.focused {
-            bp.focus.ring_around(shown, 14.0 * s);
+            if on {
+                p.text(
+                    pos2(r.right() - 20.0 * s, r.center().y),
+                    Align2::RIGHT_CENTER,
+                    icons::CHECK,
+                    w::font_bold(18.0 * s),
+                    if hit.focused { zoo::CONTEXT_MENU_FOCUSED_INK } else { SpPalette::BLUE_8 },
+                );
+            }
+        } else {
+            let shown = paint::grow(r, 1.0 + 0.025 * hit.glow);
+            let fill = if on {
+                w::mix(f.t.accent.gamma_multiply(0.24), f.t.accent.gamma_multiply(0.38), hit.glow)
+            } else {
+                w::mix(f.t.raised, f.t.surface_hover, hit.glow)
+            };
+            ui.painter().rect_filled(shown, paint::radius(14.0 * s), fill);
+            ui.painter().rect_stroke(
+                shown,
+                paint::radius(14.0 * s),
+                Stroke::new(if on { 2.0 * s } else { 1.0 * s }, if on { f.t.accent } else { f.t.border }),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                pos2(shown.left() + 24.0 * s, shown.center().y),
+                Align2::LEFT_CENTER,
+                lang.native_name(),
+                w::font_semibold(21.0 * s),
+                f.t.text,
+            );
+            if on {
+                ui.painter().text(
+                    pos2(shown.right() - 22.0 * s, shown.center().y),
+                    Align2::RIGHT_CENTER,
+                    icons::CHECK,
+                    w::font_bold(20.0 * s),
+                    f.t.accent,
+                );
+            }
+            if hit.focused {
+                bp.focus.ring_around(shown, 14.0 * s);
+            }
         }
         if hit.activated {
             nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
@@ -1349,11 +1439,21 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
     );
     y += if compact { 38.0 * s } else { 48.0 * s };
 
+    let steam_skin = bp.is_steam_skin();
     if let Some(c) = confirm {
         let card_h = if compact { 50.0 * s } else { 66.0 * s };
         let card = Rect::from_min_size(pos2(left, y), vec2(col_w, card_h));
-        p.rect_filled(card, paint::radius(14.0 * s), f.t.raised);
-        p.rect_stroke(card, paint::radius(14.0 * s), Stroke::new(1.0 * s, f.t.border), StrokeKind::Inside);
+        if steam_skin {
+            zoo::paint_field_card(&p, card, false, s);
+            p.rect_filled(
+                Rect::from_min_size(card.min, vec2((3.0 * s).max(2.0), card.height())),
+                egui::CornerRadius::ZERO,
+                SpPalette::BLUE_8,
+            );
+        } else {
+            p.rect_filled(card, paint::radius(14.0 * s), f.t.raised);
+            p.rect_stroke(card, paint::radius(14.0 * s), Stroke::new(1.0 * s, f.t.border), StrokeKind::Inside);
+        }
         let spin_r = Rect::from_center_size(pos2(card.left() + 28.0 * s, card.center().y), vec2(22.0 * s, 22.0 * s));
         if f.app.prefs.bigpicture_instant_menus {
             p.text(spin_r.center(), Align2::CENTER_CENTER, icons::CLOCK, w::font(20.0 * s), f.t.accent);
@@ -1384,18 +1484,28 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
         let box_h = if compact { 58.0 * s } else { 70.0 * s };
         let code_r = Rect::from_min_size(pos2(f.view.center().x - box_w * 0.5, y), vec2(box_w, box_h));
         let hit = bp.focus.item(ui, guard_code_id(), code_r, f.view, Place::Page);
-        p.rect_filled(code_r, paint::radius(14.0 * s), w::mix(f.t.surface, f.t.raised, 0.5 + 0.4 * hit.glow));
-        p.rect_stroke(
-            code_r,
-            paint::radius(14.0 * s),
-            Stroke::new(if osk_open || hit.focused { 2.0 * s } else { 1.2 * s }, if osk_open { f.t.accent } else { w::mix(f.t.border, f.t.accent, hit.glow) }),
-            StrokeKind::Inside,
-        );
+        let steam_white_code = steam_skin && (hit.focused || osk_open);
+        if steam_skin {
+            if hit.focused {
+                bp.focus.hide_ring();
+            }
+            zoo::paint_zoo_text_input(&p, code_r, "", "", steam_white_code, s);
+        } else {
+            p.rect_filled(code_r, paint::radius(14.0 * s), w::mix(f.t.surface, f.t.raised, 0.5 + 0.4 * hit.glow));
+            p.rect_stroke(
+                code_r,
+                paint::radius(14.0 * s),
+                Stroke::new(if osk_open || hit.focused { 2.0 * s } else { 1.2 * s }, if osk_open { f.t.accent } else { w::mix(f.t.border, f.t.accent, hit.glow) }),
+                StrokeKind::Inside,
+            );
+        }
         // 5-slot display.
         let entered = f.app.login.code.chars().take(5).count();
         let editing = osk_open || hit.focused;
         let slot_w = (box_w - 32.0 * s) / 5.0;
         let slot_start = code_r.left() + 16.0 * s;
+        let dot_ink = if steam_white_code { zoo::TEXT_INPUT_FOCUSED_INK } else { f.t.text };
+        let line_ink = if steam_white_code { SpPalette::GREYNEUTRAL_10 } else { f.t.text_faint };
         for idx in 0..5 {
             let sx = slot_start + (idx as f32 + 0.5) * slot_w;
             let sy = code_r.center().y;
@@ -1404,10 +1514,10 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
                     let selected = Rect::from_center_size(pos2(sx, sy), vec2(slot_w, box_h - 12.0 * s));
                     p.rect_filled(selected, 3.0, f.t.accent.gamma_multiply(0.30));
                 }
-                p.text(pos2(sx, sy), Align2::CENTER_CENTER, "•", w::font_bold(30.0 * s), f.t.text);
+                p.text(pos2(sx, sy), Align2::CENTER_CENTER, "•", w::font_bold(30.0 * s), dot_ink);
             } else {
                 let underline = Rect::from_center_size(pos2(sx, sy + 14.0 * s), vec2(slot_w * 0.55, 2.5 * s));
-                p.rect_filled(underline, paint::radius(1.0), f.t.text_faint);
+                p.rect_filled(underline, paint::radius(1.0), line_ink);
             }
         }
         let reduced_motion = f.app.prefs.bigpicture_instant_menus;
@@ -1415,7 +1525,7 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
             let x = slot_start + bp.osk.caret.min(entered) as f32 * slot_w;
             p.vline(x, (code_r.top() + 12.0 * s)..=(code_r.bottom() - 12.0 * s), Stroke::new(2.0 * s, f.t.accent));
         }
-        if hit.focused {
+        if !steam_skin && hit.focused {
             bp.focus.ring_around(code_r, 14.0 * s);
         }
         if hit.activated || (!osk_open && hit.focused && f.x) {
@@ -1544,14 +1654,25 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
     let name = who.map(|a| a.persona_name.as_str()).filter(|name| !name.is_empty()).unwrap_or(&err.account);
     paint::line(&p, at(161.0), Align2::CENTER_TOP, name, w::font_semibold(20.0 * s), f.t.text, col_w);
 
+    let steam_skin = bp.is_steam_skin();
     let mut choice = None;
     for ((id, icon, label, kind, action), rect) in buttons.into_iter().zip(layout.buttons) {
-        let hit = bp.focus.item(ui, id.with(scope), rect, f.view, Place::Page);
-        let shown = paint::pill(ui, &f.t, rect, icon, label, kind, &hit, s, None);
-        if hit.focused {
-            bp.focus.ring_around(shown, shown.height() * 0.5);
-        }
-        if hit.activated {
+        let activated = if steam_skin {
+            let idle = if matches!(kind, Kind::Primary) {
+                zoo::ZooButtonState::PrimaryBlue
+            } else {
+                zoo::ZooButtonState::Idle
+            };
+            zoo::zoo_focus_button(ui, &mut bp.focus, id.with(scope), rect, f.view, icon, label, idle, false, true, s).activated
+        } else {
+            let hit = bp.focus.item(ui, id.with(scope), rect, f.view, Place::Page);
+            let shown = paint::pill(ui, &f.t, rect, icon, label, kind, &hit, s, None);
+            if hit.focused {
+                bp.focus.ring_around(shown, shown.height() * 0.5);
+            }
+            hit.activated
+        };
+        if activated {
             nav_sound::play_with_policy(
                 if matches!(action, Choice::Back) { Cue::Back } else { Cue::Confirm },
                 bp.nav_sound_policy(f.app),
@@ -1563,20 +1684,49 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
     if err.offline_ready {
         let row_r = layout.notice;
         let hit = bp.focus.item(ui, err_auto_id().with(scope), row_r, f.view, Place::Page);
-        p.rect_filled(row_r, paint::radius(12.0 * s), w::mix(f.t.surface, f.t.raised, 0.4 + 0.5 * hit.glow));
-        let check_r = Rect::from_center_size(pos2(row_r.left() + 26.0 * s, row_r.center().y), vec2(26.0 * s, 26.0 * s));
-        p.rect_filled(check_r, paint::radius(7.0 * s), if f.app.prefs.auto_offline { f.t.accent } else { f.t.surface });
-        p.rect_stroke(check_r, paint::radius(7.0 * s), Stroke::new(1.5 * s, f.t.accent), StrokeKind::Inside);
-        if f.app.prefs.auto_offline {
-            p.text(check_r.center(), Align2::CENTER_CENTER, icons::CHECK, w::font(20.0 * s), f.t.on_accent);
-        }
         let label = t!("Next time, start in offline mode by itself when Steam can't be reached");
-        let width = (col_w - 68.0 * s).max(1.0);
-        let font = w::font(17.0 * s);
-        let height = p.layout(label.to_string(), font.clone(), f.t.text_dim, width).size().y.min(66.0 * s);
-        paint::wrapped(&p, pos2(check_r.right() + 14.0 * s, row_r.center().y - height * 0.5), label, font, f.t.text_dim, width, 3);
-        if hit.focused {
-            bp.focus.ring_around(row_r, 12.0 * s);
+        if steam_skin {
+            if hit.focused {
+                bp.focus.hide_ring();
+            }
+            zoo::paint_field_card(&p, row_r, hit.focused, s);
+            let toggle_w = zoo::TOGGLE_WIDTH_CSS * s;
+            let toggle_h = zoo::TOGGLE_HEIGHT_CSS * s;
+            let toggle_r = Rect::from_min_size(
+                pos2(row_r.right() - zoo::CARD_PAD_CSS * s - toggle_w, row_r.center().y - toggle_h * 0.5),
+                vec2(toggle_w, toggle_h),
+            );
+            zoo::paint_zoo_toggle(
+                &p,
+                toggle_r,
+                zoo::ZooToggleState {
+                    on: f.app.prefs.auto_offline,
+                    focused: hit.focused,
+                    disabled: false,
+                },
+                if f.app.prefs.auto_offline { 1.0 } else { 0.0 },
+                s,
+            );
+            let text_w = (toggle_r.left() - row_r.left() - zoo::CARD_PAD_CSS * 2.0 * s).max(1.0);
+            let font = w::font(16.0 * s);
+            let ink = if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
+            let height = p.layout(label.to_string(), font.clone(), ink, text_w).size().y.min(66.0 * s);
+            paint::wrapped(&p, pos2(row_r.left() + zoo::CARD_PAD_CSS * s, row_r.center().y - height * 0.5), label, font, ink, text_w, 3);
+        } else {
+            p.rect_filled(row_r, paint::radius(12.0 * s), w::mix(f.t.surface, f.t.raised, 0.4 + 0.5 * hit.glow));
+            let check_r = Rect::from_center_size(pos2(row_r.left() + 26.0 * s, row_r.center().y), vec2(26.0 * s, 26.0 * s));
+            p.rect_filled(check_r, paint::radius(7.0 * s), if f.app.prefs.auto_offline { f.t.accent } else { f.t.surface });
+            p.rect_stroke(check_r, paint::radius(7.0 * s), Stroke::new(1.5 * s, f.t.accent), StrokeKind::Inside);
+            if f.app.prefs.auto_offline {
+                p.text(check_r.center(), Align2::CENTER_CENTER, icons::CHECK, w::font(20.0 * s), f.t.on_accent);
+            }
+            let width = (col_w - 68.0 * s).max(1.0);
+            let font = w::font(17.0 * s);
+            let height = p.layout(label.to_string(), font.clone(), f.t.text_dim, width).size().y.min(66.0 * s);
+            paint::wrapped(&p, pos2(check_r.right() + 14.0 * s, row_r.center().y - height * 0.5), label, font, f.t.text_dim, width, 3);
+            if hit.focused {
+                bp.focus.ring_around(row_r, 12.0 * s);
+            }
         }
         if hit.activated && choice.is_none() {
             nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
@@ -1680,13 +1830,22 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
     let cy = f.view.center().y;
     let mut y = cy - (if stacked { 161.0 } else { 129.0 }) * s;
 
+    let steam_skin = bp.is_steam_skin();
     match &who {
         Some(acc) => {
             let av_r = Rect::from_center_size(pos2(f.view.center().x, y + 48.0 * s), vec2(96.0 * s, 96.0 * s));
-            if f.app.login.loading_offline || !w::paint_cover(ui, av_r, &model::art::avatar_full(acc.avatar_hash.as_deref()), paint::radius(48.0 * s)) {
-                p.circle_filled(av_r.center(), 48.0 * s, f.t.raised);
+            if steam_skin {
+                let cr = paint::radius(zoo::CARD_RADIUS_CSS * s);
+                if f.app.login.loading_offline || !w::paint_cover(ui, av_r, &model::art::avatar_full(acc.avatar_hash.as_deref()), cr) {
+                    p.rect_filled(av_r, cr, SpPalette::GREYNEUTRAL_6);
+                }
+                p.rect_stroke(av_r, cr, Stroke::new(2.0 * s, SpPalette::BLUE_8), StrokeKind::Outside);
+            } else {
+                if f.app.login.loading_offline || !w::paint_cover(ui, av_r, &model::art::avatar_full(acc.avatar_hash.as_deref()), paint::radius(48.0 * s)) {
+                    p.circle_filled(av_r.center(), 48.0 * s, f.t.raised);
+                }
+                p.circle_stroke(av_r.center(), 50.0 * s, Stroke::new(2.5 * s, f.t.accent));
             }
-            p.circle_stroke(av_r.center(), 50.0 * s, Stroke::new(2.5 * s, f.t.accent));
             y += 118.0 * s;
             let name = if acc.persona_name.is_empty() { &acc.account_name } else { &acc.persona_name };
             paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, &t!("Signing in as {name}", name = name), w::font_bold(28.0 * s), f.t.text, f.view.width() - 2.0 * f.pad);
@@ -1703,19 +1862,29 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
 
     let bar_w = (f.view.width() - 2.0 * f.pad).min(420.0 * s);
     let bar_r = Rect::from_min_size(pos2(f.view.center().x - bar_w * 0.5, y), vec2(bar_w, 8.0 * s));
-    p.rect_filled(bar_r, paint::radius(4.0 * s), Color32::from_white_alpha(28));
-    if f.app.prefs.bigpicture_instant_menus {
-        let seg = Rect::from_center_size(bar_r.center(), vec2(bar_w * 0.5, bar_r.height()));
-        w::gradient(&p.with_clip_rect(seg), bar_r, f.t.accent, f.t.accent_2, true);
+    if steam_skin {
+        let phase = if f.app.prefs.bigpicture_instant_menus {
+            0.5
+        } else {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+            (f.now * 0.75).fract() as f32
+        };
+        zoo::paint_zoo_progress_bar(&p, bar_r, None, phase, s);
     } else {
-        let k = (f.now * 0.75).fract() as f32;
-        let seg_w = bar_w * 0.36;
-        let x0 = bar_r.left() - seg_w + (bar_w + seg_w) * k;
-        let seg = Rect::from_min_max(pos2(x0.max(bar_r.left()), bar_r.top()), pos2((x0 + seg_w).min(bar_r.right()), bar_r.bottom()));
-        if seg.is_positive() {
+        p.rect_filled(bar_r, paint::radius(4.0 * s), Color32::from_white_alpha(28));
+        if f.app.prefs.bigpicture_instant_menus {
+            let seg = Rect::from_center_size(bar_r.center(), vec2(bar_w * 0.5, bar_r.height()));
             w::gradient(&p.with_clip_rect(seg), bar_r, f.t.accent, f.t.accent_2, true);
+        } else {
+            let k = (f.now * 0.75).fract() as f32;
+            let seg_w = bar_w * 0.36;
+            let x0 = bar_r.left() - seg_w + (bar_w + seg_w) * k;
+            let seg = Rect::from_min_max(pos2(x0.max(bar_r.left()), bar_r.top()), pos2((x0 + seg_w).min(bar_r.right()), bar_r.bottom()));
+            if seg.is_positive() {
+                w::gradient(&p.with_clip_rect(seg), bar_r, f.t.accent, f.t.accent_2, true);
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
-        ui.ctx().request_repaint_after(Duration::from_millis(16));
     }
     y += 38.0 * s;
 
@@ -1796,6 +1965,7 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
     let mut first_row = saved_first_row(f.app.login.saved_first_row, focused_row, rows, visible_rows);
     // D-pad already traverses clipped rows. Give touch and mouse users a
     // way to reach those same accounts without adding stops to that route.
+    let steam_skin = bp.is_steam_skin();
     let mut paged = false;
     if rows > visible_rows {
         let page_sz = (46.0 * s).max(42.0);
@@ -1808,9 +1978,20 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
             let enabled = if up { first_row > 0 } else { first_row + visible_rows < rows };
             let id = Id::unique(("bp-login-page", offline, up));
             let response = ui.interact(rect, id, egui::Sense::click());
-            let color = if !enabled { f.t.text_faint } else if response.hovered() { f.t.accent } else { f.t.text };
-            p.rect_filled(rect, paint::radius(12.0 * s), f.t.raised);
-            p.text(rect.center(), Align2::CENTER_CENTER, icon, w::font(24.0 * s), color);
+            if steam_skin {
+                let st = if !enabled {
+                    zoo::ZooButtonState::Disabled
+                } else if response.hovered() {
+                    zoo::ZooButtonState::Focused
+                } else {
+                    zoo::ZooButtonState::Idle
+                };
+                zoo::paint_zoo_button(&p, rect, icon, st, s);
+            } else {
+                let color = if !enabled { f.t.text_faint } else if response.hovered() { f.t.accent } else { f.t.text };
+                p.rect_filled(rect, paint::radius(12.0 * s), f.t.raised);
+                p.text(rect.center(), Align2::CENTER_CENTER, icon, w::font(24.0 * s), color);
+            }
             if enabled && response.clicked() && !paged {
                 nav_sound::play_with_policy(Cue::FocusMove, bp.nav_sound_policy(f.app));
                 first_row = if up { first_row - 1 } else { first_row + 1 };
@@ -1845,8 +2026,16 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
             let tid = saved_tile_id(accounts.get(i).map(|a| a.steam_id), offline);
             let hit = bp.focus.item(ui, tid, rect, clip, Place::Page);
             rx += tile.x + gap;
-            let shown = paint::grow(rect, 1.0 + 0.05 * hit.glow);
-            let r = 16.0 * s;
+            if steam_skin && hit.focused {
+                bp.focus.hide_ring();
+            }
+            let shown = if steam_skin {
+                paint::grow(rect, 1.0 + 0.03 * hit.glow)
+            } else {
+                paint::grow(rect, 1.0 + 0.05 * hit.glow)
+            };
+            let r = if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 16.0 * s };
+            let avatar_r = if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 14.0 * s };
 
             if let Some(acc) = accounts.get(i) {
                 let armed = f
@@ -1858,32 +2047,55 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
                 if hit.focused {
                     focused_account = Some((&acc.account_name, acc.steam_id));
                 }
-                paint::shadow(&p, shown, r, s, 0.25 + 0.55 * hit.glow, Color32::from_black_alpha(180));
-                p.rect_filled(shown, paint::radius(r), w::mix(f.t.raised, f.t.surface_hover, hit.glow * 0.6));
-                p.rect_stroke(
-                    shown,
-                    paint::radius(r),
-                    Stroke::new(if armed || hit.focused { 2.0 * s } else { 1.2 * s }, if armed { f.t.danger } else { w::mix(f.t.border, f.t.accent, hit.glow) }),
-                    StrokeKind::Inside,
-                );
+                if steam_skin {
+                    // SteamOS Account Capsule card: sharp 2px surface + crisp white focus frame.
+                    if hit.focused {
+                        zoo::paint_button_focus_shadow(&p, shown, s);
+                    }
+                    zoo::paint_field_card(&p, shown, hit.focused, s);
+                    let border_col = if armed {
+                        SpPalette::DESTRUCTIVE_RED
+                    } else if hit.focused {
+                        SpPalette::FOCUS_BG
+                    } else {
+                        SpPalette::GREYNEUTRAL_8
+                    };
+                    p.rect_stroke(
+                        shown,
+                        paint::radius(r),
+                        Stroke::new(if armed || hit.focused { (2.5 * s).max(2.0) } else { 1.0 }, border_col),
+                        StrokeKind::Inside,
+                    );
+                } else {
+                    paint::shadow(&p, shown, r, s, 0.25 + 0.55 * hit.glow, Color32::from_black_alpha(180));
+                    p.rect_filled(shown, paint::radius(r), w::mix(f.t.raised, f.t.surface_hover, hit.glow * 0.6));
+                    p.rect_stroke(
+                        shown,
+                        paint::radius(r),
+                        Stroke::new(if armed || hit.focused { 2.0 * s } else { 1.2 * s }, if armed { f.t.danger } else { w::mix(f.t.border, f.t.accent, hit.glow) }),
+                        StrokeKind::Inside,
+                    );
+                }
 
                 let pic = Rect::from_center_size(pos2(shown.center().x, shown.top() + avatar_y * s), vec2(avatar_size * s, avatar_size * s));
                 if offline {
-                    p.text(pic.center(), Align2::CENTER_CENTER, icons::PLUGS, w::font(48.0 * s), f.t.accent);
-                } else if !w::paint_cover(ui, pic, &model::art::avatar_full(acc.avatar_hash.as_deref()), paint::radius(14.0 * s)) {
-                    paint::skeleton(ui, &f.t, pic, paint::radius(14.0 * s));
+                    p.text(pic.center(), Align2::CENTER_CENTER, icons::PLUGS, w::font(48.0 * s), if steam_skin { SpPalette::BLUE_8 } else { f.t.accent });
+                } else if !w::paint_cover(ui, pic, &model::art::avatar_full(acc.avatar_hash.as_deref()), paint::radius(avatar_r)) {
+                    paint::skeleton(ui, &f.t, pic, paint::radius(avatar_r));
                 }
 
                 let name = if acc.persona_name.is_empty() { &acc.account_name } else { &acc.persona_name };
-                paint::line(&p, pos2(shown.center().x, pic.bottom() + 24.0 * s), Align2::CENTER_CENTER, name, w::font_semibold(19.0 * s), f.t.text, shown.width() - 20.0 * s);
+                let name_ink = if steam_skin { SpPalette::HIGH_EMPHASIS } else { f.t.text };
+                let sub_ink = if steam_skin { SpPalette::GREYNEUTRAL_11 } else { f.t.text_faint };
+                paint::line(&p, pos2(shown.center().x, pic.bottom() + 24.0 * s), Align2::CENTER_CENTER, name, w::font_semibold(19.0 * s), name_ink, shown.width() - 20.0 * s);
                 if armed {
-                    paint::line(&p, pos2(shown.center().x, pic.bottom() + 50.0 * s), Align2::CENTER_CENTER, t!("Remove from this PC"), w::font_semibold(14.0 * s), f.t.danger, shown.width() - 16.0 * s);
+                    paint::line(&p, pos2(shown.center().x, pic.bottom() + 50.0 * s), Align2::CENTER_CENTER, t!("Remove from this PC"), w::font_semibold(14.0 * s), if steam_skin { SpPalette::DESTRUCTIVE_RED } else { f.t.danger }, shown.width() - 16.0 * s);
                 } else {
-                    paint::line(&p, pos2(shown.center().x, pic.bottom() + 50.0 * s), Align2::CENTER_CENTER, &acc.account_name, w::font(15.0 * s), f.t.text_faint, shown.width() - 20.0 * s);
+                    paint::line(&p, pos2(shown.center().x, pic.bottom() + 50.0 * s), Align2::CENTER_CENTER, &acc.account_name, w::font(15.0 * s), sub_ink, shown.width() - 20.0 * s);
                 }
 
                 if offline {
-                    if hit.focused {
+                    if !steam_skin && hit.focused {
                         bp.focus.ring_around(shown, r);
                     }
                     if hit.activated && !bp.focus.moved && restored.is_none() {
@@ -1897,8 +2109,19 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
                 let xr = Rect::from_center_size(shown.right_top() + vec2(-21.0 * s, 21.0 * s), vec2(x_hit_sz, x_hit_sz));
                 let x_resp = ui.interact(xr, saved_forget_id(acc.steam_id), egui::Sense::click());
                 if hit.focused || x_resp.hovered() || armed {
-                    let xbg = if armed || x_resp.hovered() { f.t.danger } else { f.t.surface };
-                    p.circle_filled(xr.center(), 15.0 * s, xbg);
+                    let xbg = if armed || x_resp.hovered() {
+                        if steam_skin { SpPalette::DESTRUCTIVE_RED } else { f.t.danger }
+                    } else if steam_skin {
+                        SpPalette::GREYNEUTRAL_2
+                    } else {
+                        f.t.surface
+                    };
+                    if steam_skin {
+                        let badge = Rect::from_center_size(xr.center(), vec2(28.0 * s, 28.0 * s));
+                        p.rect_filled(badge, paint::radius(zoo::BUTTON_RADIUS_CSS * s), xbg);
+                    } else {
+                        p.circle_filled(xr.center(), 15.0 * s, xbg);
+                    }
                     p.text(xr.center(), Align2::CENTER_CENTER, if armed { icons::TRASH } else { icons::X }, w::font(14.0 * s), Color32::WHITE);
                 }
                 if x_resp.clicked() {
@@ -1910,19 +2133,32 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
                     picks.push(SavedPick::Login(acc.account_name.clone(), acc.steam_id));
                 }
             } else {
-                p.rect_filled(shown, paint::radius(r), w::mix(f.t.raised, f.t.surface_hover, hit.glow * 0.6));
-                p.rect_stroke(shown, paint::radius(r), Stroke::new(1.2 * s, w::mix(f.t.border, f.t.accent, hit.glow)), StrokeKind::Inside);
+                if steam_skin {
+                    if hit.focused {
+                        zoo::paint_button_focus_shadow(&p, shown, s);
+                    }
+                    zoo::paint_field_card(&p, shown, hit.focused, s);
+                    p.rect_stroke(
+                        shown,
+                        paint::radius(r),
+                        Stroke::new(if hit.focused { (2.5 * s).max(2.0) } else { 1.0 }, if hit.focused { SpPalette::FOCUS_BG } else { SpPalette::GREYNEUTRAL_8 }),
+                        StrokeKind::Inside,
+                    );
+                } else {
+                    p.rect_filled(shown, paint::radius(r), w::mix(f.t.raised, f.t.surface_hover, hit.glow * 0.6));
+                    p.rect_stroke(shown, paint::radius(r), Stroke::new(1.2 * s, w::mix(f.t.border, f.t.accent, hit.glow)), StrokeKind::Inside);
+                }
                 let pic = Rect::from_center_size(pos2(shown.center().x, shown.top() + avatar_y * s), vec2(avatar_size * s, avatar_size * s));
-                p.rect_filled(pic, paint::radius(14.0 * s), f.t.surface);
-                p.text(pic.center(), Align2::CENTER_CENTER, icons::PLUS, w::font(44.0 * s), w::mix(f.t.text_dim, f.t.accent, hit.glow));
-                paint::line(&p, pos2(shown.center().x, pic.bottom() + 26.0 * s), Align2::CENTER_CENTER, t!("Add account"), w::font_semibold(19.0 * s), f.t.text_dim, shown.width() - 20.0 * s);
+                p.rect_filled(pic, paint::radius(avatar_r), if steam_skin { SpPalette::GREYNEUTRAL_2 } else { f.t.surface });
+                p.text(pic.center(), Align2::CENTER_CENTER, icons::PLUS, w::font(44.0 * s), if steam_skin { if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::BLUE_8 } } else { w::mix(f.t.text_dim, f.t.accent, hit.glow) });
+                paint::line(&p, pos2(shown.center().x, pic.bottom() + 26.0 * s), Align2::CENTER_CENTER, t!("Add account"), w::font_semibold(19.0 * s), if steam_skin { if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL } } else { f.t.text_dim }, shown.width() - 20.0 * s);
                 if hit.activated {
                     nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
                     picks.push(SavedPick::Add);
                 }
             }
 
-            if hit.focused {
+            if !steam_skin && hit.focused {
                 bp.focus.ring_around(shown, r);
             }
         }
@@ -2148,20 +2384,39 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     }
     y += 54.0 * s + 10.0 * s;
 
+    let steam_skin = bp.is_steam_skin();
     let rem_h = if f.view.height() >= 440.0 && !osk_open { (42.0 * s).max(42.0) } else { 32.0 * s };
     let rem_r = Rect::from_min_size(pos2(left, y), vec2(form_w, rem_h));
     let rem_hit = bp.focus.item(ui, form_remember_id(), rem_r, f.view, Place::Page);
     let remember = f.app.login.remember_me();
-    p.rect_filled(rem_r, paint::radius(9.0 * s), w::mix(f.t.surface, f.t.raised, 0.25 + 0.5 * rem_hit.glow));
-    let box_r = Rect::from_center_size(pos2(rem_r.left() + 18.0 * s, rem_r.center().y), vec2(20.0 * s, 20.0 * s));
-    p.rect_filled(box_r, paint::radius(5.0 * s), if remember { f.t.accent } else { f.t.surface });
-    p.rect_stroke(box_r, paint::radius(5.0 * s), Stroke::new(1.5 * s, f.t.accent), StrokeKind::Inside);
-    if remember {
-        p.text(box_r.center(), Align2::CENTER_CENTER, icons::CHECK, w::font(15.0 * s), f.t.on_accent);
-    }
-    paint::line(&p, pos2(box_r.right() + 12.0 * s, rem_r.center().y), Align2::LEFT_CENTER, t!("Remember me"), w::font_medium(16.0 * s), f.t.text_dim, (form_w - 48.0 * s).max(40.0));
-    if rem_hit.focused {
-        bp.focus.ring_around(rem_r, 9.0 * s);
+    if steam_skin {
+        if rem_hit.focused {
+            bp.focus.hide_ring();
+        }
+        zoo::paint_field_card(&p, rem_r, rem_hit.focused, s);
+        let box_r = Rect::from_center_size(pos2(rem_r.left() + 20.0 * s, rem_r.center().y), vec2(zoo::CHECKBOX_SIZE_CSS * s, zoo::CHECKBOX_SIZE_CSS * s));
+        zoo::paint_zoo_checkbox(&p, box_r, remember, rem_hit.focused, s);
+        paint::line(
+            &p,
+            pos2(box_r.right() + 12.0 * s, rem_r.center().y),
+            Align2::LEFT_CENTER,
+            t!("Remember me"),
+            w::font_medium(16.0 * s),
+            if rem_hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL },
+            (form_w - 48.0 * s).max(40.0),
+        );
+    } else {
+        p.rect_filled(rem_r, paint::radius(9.0 * s), w::mix(f.t.surface, f.t.raised, 0.25 + 0.5 * rem_hit.glow));
+        let box_r = Rect::from_center_size(pos2(rem_r.left() + 18.0 * s, rem_r.center().y), vec2(20.0 * s, 20.0 * s));
+        p.rect_filled(box_r, paint::radius(5.0 * s), if remember { f.t.accent } else { f.t.surface });
+        p.rect_stroke(box_r, paint::radius(5.0 * s), Stroke::new(1.5 * s, f.t.accent), StrokeKind::Inside);
+        if remember {
+            p.text(box_r.center(), Align2::CENTER_CENTER, icons::CHECK, w::font(15.0 * s), f.t.on_accent);
+        }
+        paint::line(&p, pos2(box_r.right() + 12.0 * s, rem_r.center().y), Align2::LEFT_CENTER, t!("Remember me"), w::font_medium(16.0 * s), f.t.text_dim, (form_w - 48.0 * s).max(40.0));
+        if rem_hit.focused {
+            bp.focus.ring_around(rem_r, 9.0 * s);
+        }
     }
     if rem_hit.activated && !bp.focus.moved && !busy {
         nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
@@ -2216,16 +2471,27 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
 
     // Right column: QR card.
     let card_r = Rect::from_min_size(pos2(right_x, top_y + 12.0 * s), vec2(qr_col_w, 370.0 * s));
-    p.rect_filled(card_r, paint::radius(18.0 * s), f.t.raised.gamma_multiply(0.85));
-    p.rect_stroke(card_r, paint::radius(18.0 * s), Stroke::new(1.0 * s, f.t.border), StrokeKind::Inside);
-
-    paint::line(&p, pos2(card_r.center().x, card_r.top() + 24.0 * s), Align2::CENTER_TOP, t!("Or sign in with QR"), w::font_semibold(19.0 * s), f.t.text, qr_col_w - 24.0 * s);
+    let qr_inner_r = if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 14.0 * s };
+    if steam_skin {
+        zoo::paint_field_card(&p, card_r, false, s);
+        p.rect_filled(
+            Rect::from_min_size(card_r.min, vec2(card_r.width(), (3.0 * s).max(2.0))),
+            egui::CornerRadius::ZERO,
+            SpPalette::BLUE_8,
+        );
+        p.rect_stroke(card_r, paint::radius(zoo::CARD_RADIUS_CSS * s), Stroke::new(1.0, SpPalette::GREYNEUTRAL_8), StrokeKind::Inside);
+        zoo::paint_zoo_line(&p, pos2(card_r.center().x, card_r.top() + 24.0 * s), Align2::CENTER_TOP, t!("Or sign in with QR"), zoo::ZooTypeStyle::HeadingSmall, qr_col_w - 24.0 * s, s);
+    } else {
+        p.rect_filled(card_r, paint::radius(18.0 * s), f.t.raised.gamma_multiply(0.85));
+        p.rect_stroke(card_r, paint::radius(18.0 * s), Stroke::new(1.0 * s, f.t.border), StrokeKind::Inside);
+        paint::line(&p, pos2(card_r.center().x, card_r.top() + 24.0 * s), Align2::CENTER_TOP, t!("Or sign in with QR"), w::font_semibold(19.0 * s), f.t.text, qr_col_w - 24.0 * s);
+    }
     let qr_side = 224.0 * s;
     let qr_r = Rect::from_center_size(pos2(card_r.center().x, card_r.top() + 58.0 * s + qr_side * 0.5), vec2(qr_side, qr_side));
     let issue = f.app.login.qr.failure();
     match issue {
         Some(reason) => {
-            p.rect_filled(qr_r, paint::radius(14.0 * s), f.t.surface);
+            p.rect_filled(qr_r, paint::radius(qr_inner_r), if steam_skin { SpPalette::GREYNEUTRAL_2 } else { f.t.surface });
             let (title, detail) = reason.labels();
             let center = qr_r.center() - vec2(0.0, if detail.is_some() { 38.0 * s } else { 0.0 });
             let icon = if detail.is_some() { icons::PLUGS } else { icons::QR };
@@ -2241,7 +2507,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
         None if f.app.login.qr.visible(phase) => {
             crate::login::draw_qr(ui, &f.app.login.qr, qr_r);
         }
-        None => paint::skeleton(ui, &f.t, qr_r, paint::radius(14.0 * s)),
+        None => paint::skeleton(ui, &f.t, qr_r, paint::radius(qr_inner_r)),
     }
 
     if issue.is_some() && !f.app.login.submitted {

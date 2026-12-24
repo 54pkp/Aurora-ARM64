@@ -5,6 +5,7 @@ use super::paint::{self, Kind};
 use super::screens::library_search::Query;
 use super::screens::{apply_page_target, button, compact_row, empty, heading, library_search_box, page_target, with_library};
 use super::steam_skin::SpPalette;
+use super::steam_ui::modals::zoo;
 use super::{BigPicture, Frame, Page, Tab};
 use egui::{Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use extensions::Action;
@@ -1108,17 +1109,56 @@ fn program_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     enum Pick { Mode(bool), Up, Close, Row(ProgramRow) }
     let browser = draft.browser.as_ref().expect("program view");
     let s = f.s;
-    let x = f.view.left() + f.pad;
-    let width = (f.view.width() - 2.0 * f.pad).max(1.0);
+    let steam_skin = f.is_steam_skin();
+    let (x, width) = if steam_skin {
+        let pane = zoo::paint_paged_subpage_chrome(
+            ui.painter(),
+            f.view,
+            t!("Choose…"),
+            &[
+                (t!("Installed"), browser.installed, false),
+                (t!("Files"), !browser.installed, false),
+            ],
+            s,
+        );
+        (pane.left(), pane.width())
+    } else {
+        (f.view.left() + f.pad, (f.view.width() - 2.0 * f.pad).max(1.0))
+    };
     let mut y = top + 16.0 * s;
-    heading(ui, f, &mut y, t!("Choose…"));
+    if steam_skin {
+        zoo::paint_zoo_section_heading(ui.painter(), x, &mut y, width, t!("Choose…"), true, s);
+    } else {
+        heading(ui, f, &mut y, t!("Choose…"));
+    }
     let mut next = None;
     let mut left = x;
+    let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
+    let btn_row_step = if steam_skin { btn_h + 10.0 * s } else { 82.0 * s };
     let mut control = |bp: &mut BigPicture, id, icon, label, kind, operation| {
-        if left > x && left + paint::pill_width(ui, true, label, s) > x + width {
-            left = x; y += 82.0 * s;
+        let est_w = if steam_skin {
+            let text = format!("{icon}  {label}");
+            (paint::text_width(ui.painter(), &text, ui::widgets::font(16.0 * s)) + zoo::BUTTON_PAD_X_CSS * 2.0 * s)
+                .max(zoo::BUTTON_MIN_WIDTH_CSS * s)
+                .min(width)
+        } else {
+            paint::pill_width(ui, true, label, s)
+        };
+        if left > x && left + est_w > x + width {
+            left = x; y += btn_row_step;
         }
-        let (rect, hit) = button(bp, ui, f, id, pos2(left, y), 0.0, Some(icon), label, kind, None);
+        let (rect, hit) = if steam_skin {
+            let r = Rect::from_min_size(pos2(left, y), vec2(est_w, btn_h));
+            let idle = if matches!(kind, Kind::Primary) {
+                zoo::ZooButtonState::PrimaryBlue
+            } else {
+                zoo::ZooButtonState::Idle
+            };
+            let h = zoo::zoo_focus_button(ui, &mut bp.focus, id, r, ui.clip_rect(), Some(icon), label, idle, false, true, s);
+            (r, h)
+        } else {
+            button(bp, ui, f, id, pos2(left, y), 0.0, Some(icon), label, kind, None)
+        };
         paint::qa_record_control(ui.painter(), rect, label);
         left = rect.right() + 12.0 * s;
         if accepts_input(bp, ui) && hit.activated { next = Some(operation); }
@@ -1131,20 +1171,37 @@ fn program_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         control(bp, Id::unique("bp-program-parent"), icons::BACK, t!("Parent folder"), Kind::Secondary, Pick::Up);
     }
     control(bp, Id::unique("bp-program-back"), icons::BACK, t!("Back"), Kind::Secondary, Pick::Close);
-    y += 86.0 * s;
+    y += if steam_skin { btn_h + 18.0 * s } else { 86.0 * s };
+    if steam_skin && let Some((_, dir)) = &browser.directory {
+        let path_bar = Rect::from_min_size(pos2(x, y), vec2(width, 34.0 * s));
+        zoo::paint_field_card(ui.painter(), path_bar, false, s);
+        let dir_str = dir.to_string_lossy();
+        zoo::paint_zoo_line(
+            ui.painter(),
+            pos2(path_bar.left() + zoo::CARD_PAD_CSS * s, path_bar.center().y),
+            egui::Align2::LEFT_CENTER,
+            &dir_str,
+            zoo::ZooTypeStyle::BodySmall,
+            (path_bar.width() - zoo::CARD_PAD_CSS * 2.0 * s).max(1.0),
+            s,
+        );
+        y = path_bar.bottom() + 10.0 * s;
+    }
     bp.preferred = Some(program_mode_id(browser.installed));
+    let row_h = if steam_skin { (56.0 * s).max(paint::MIN_HIT_TARGET_PX) } else { 70.0 * s };
+    let row_step = if steam_skin { row_h + zoo::CARD_GAP_CSS * s } else { 80.0 * s };
     let mut visible = Vec::new();
     for (i, (name, row)) in browser.rows.iter().enumerate() {
         let id = Id::unique(("bp-program-entry", browser.revision, i));
-        let r = Rect::from_min_size(pos2(x, y), vec2(width, 70.0 * s));
+        let r = Rect::from_min_size(pos2(x, y), vec2(width, row_h));
         let label = if matches!(row, ProgramRow::Folder(_)) { t!("FOLDER") } else { t!("Select") };
         if shortcut_hit(bp, ui, f, id, r, icons::FOLDER, name, label) { next = Some(Pick::Row(row.clone())); }
-        visible.push(id); y += 80.0 * s;
+        visible.push(id); y += row_step;
     }
     if visible.is_empty() {
         empty(bp, ui, f, y, icons::FOLDER, t!("No results"), "", None); y += 300.0 * s;
     } else {
-        let jump = page_target(bp, f, 1, 80.0 * s, visible.iter().copied());
+        let jump = page_target(bp, f, 1, row_step, visible.iter().copied());
         apply_page_target(bp, jump);
     }
     if let Some(action) = next {
@@ -1181,31 +1238,76 @@ fn create_program_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
         return height;
     }
     let s = f.s;
-    let x = f.view.left() + f.pad;
-    let mut y = top + 16.0 * s;
-    heading(ui, f, &mut y, t!("Add a non-Steam game"));
-    if let Some((_, app)) = &draft.chosen {
-        let width = (f.view.width() - 2.0 * f.pad).max(1.0);
-        for value in [app.name.as_str(), app.exe.to_str().unwrap_or("")] {
-            paint::line(ui.painter(), pos2(x, y), egui::Align2::LEFT_TOP, value,
-                ui::widgets::font_semibold(18.0 * s), SpPalette::HIGH_EMPHASIS, width);
-            y += 32.0 * s;
+    let steam_skin = f.is_steam_skin();
+    let (choose_hit, save_hit, cancel_hit, return_h) = if steam_skin {
+        let pad_x = 30.0 * s;
+        let pad_y = 26.0 * s;
+        let card_w = super::steam_ui::modals::confirm_card_width(f.view, s);
+        let inner_w = (card_w - pad_x * 2.0).max(200.0 * s);
+        let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
+        let chosen_h = if draft.chosen.is_some() { 82.0 * s } else { 0.0 };
+        let btn_count = if draft.chosen.is_some() { 3.0 } else { 2.0 };
+        let card_h = (pad_y * 2.0 + 44.0 * s + chosen_h + btn_count * (btn_h + zoo::MODAL_BUTTON_ROW_GAP_CSS * s))
+            .min((f.view.height() - 32.0 * s).max(220.0 * s));
+        let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
+        let chrome = zoo::paint_d01_modal_shell(ui, f.view, card, 1.0, s, accepts_input(bp, ui));
+        let left_x = card.left() + pad_x;
+        let mut cy = card.top() + pad_y;
+        let p = ui.painter().with_clip_rect(card.intersect(ui.clip_rect()));
+        zoo::paint_zoo_section_heading(&p, left_x, &mut cy, inner_w, t!("Add a non-Steam game"), true, s);
+        if let Some((_, app)) = &draft.chosen {
+            let info_card = Rect::from_min_size(pos2(left_x, cy), vec2(inner_w, 68.0 * s));
+            zoo::paint_field_card(&p, info_card, false, s);
+            let pad_in = zoo::CARD_PAD_CSS * s;
+            let info_w = (info_card.width() - pad_in * 2.0).max(1.0);
+            zoo::paint_zoo_line(&p, pos2(info_card.left() + pad_in, info_card.top() + 12.0 * s), egui::Align2::LEFT_TOP, &app.name, zoo::ZooTypeStyle::BodyEmphasis, info_w, s);
+            zoo::paint_zoo_line(&p, pos2(info_card.left() + pad_in, info_card.top() + 38.0 * s), egui::Align2::LEFT_TOP, app.exe.to_str().unwrap_or(""), zoo::ZooTypeStyle::Caption, info_w, s);
+            cy = info_card.bottom() + 14.0 * s;
         }
-    }
-    bp.preferred = Some(draft.focus_id());
-    let mut row = |bp: &mut BigPicture, id, icon, label, kind| {
-        let (r, hit) = button(bp, ui, f, id, pos2(x, y), 0.0, Some(icon), label, kind, None);
-        // The QA exporter accepts a fixed privacy allowlist. These public
-        // semantic actions, unlike a filename or translated picker prompt, are on it.
-        let semantic = if id == create_choose_id() { t!("Select") }
-            else if id == create_add_id() { t!("Confirm") } else { label };
-        paint::qa_record_control(ui.painter(), r, semantic);
-        y = r.bottom() + 12.0 * s;
-        hit.activated && accepts_input(bp, ui)
+        bp.preferred = Some(draft.focus_id());
+        let clip = card.intersect(ui.clip_rect());
+        let mut row = |bp: &mut BigPicture, id, icon, label, idle| {
+            let r = Rect::from_min_size(pos2(left_x, cy), vec2(inner_w, btn_h));
+            let hit = zoo::zoo_focus_button(ui, &mut bp.focus, id, r, clip, Some(icon), label, idle, false, true, s);
+            let semantic = if id == create_choose_id() { t!("Select") }
+                else if id == create_add_id() { t!("Confirm") } else { label };
+            paint::qa_record_control(ui.painter(), r, semantic);
+            cy = r.bottom() + zoo::MODAL_BUTTON_ROW_GAP_CSS * s;
+            hit.activated && accepts_input(bp, ui)
+        };
+        let choose = row(bp, create_choose_id(), icons::FOLDER, t!("Choose…"), zoo::ZooButtonState::Idle);
+        let save = draft.chosen.is_some() && row(bp, create_add_id(), icons::PLUS, t!("Add"), zoo::ZooButtonState::PrimaryBlue);
+        let cancel = row(bp, Id::unique("bp-program-cancel"), icons::BACK, t!("Cancel"), zoo::ZooButtonState::Idle)
+            || (chrome.dismissed_outside && accepts_input(bp, ui));
+        (choose, save, cancel, f.view.height())
+    } else {
+        let x = f.view.left() + f.pad;
+        let mut y = top + 16.0 * s;
+        heading(ui, f, &mut y, t!("Add a non-Steam game"));
+        if let Some((_, app)) = &draft.chosen {
+            let width = (f.view.width() - 2.0 * f.pad).max(1.0);
+            for value in [app.name.as_str(), app.exe.to_str().unwrap_or("")] {
+                paint::line(ui.painter(), pos2(x, y), egui::Align2::LEFT_TOP, value,
+                    ui::widgets::font_semibold(18.0 * s), SpPalette::HIGH_EMPHASIS, width);
+                y += 32.0 * s;
+            }
+        }
+        bp.preferred = Some(draft.focus_id());
+        let mut row = |bp: &mut BigPicture, id, icon, label, kind| {
+            let (r, hit) = button(bp, ui, f, id, pos2(x, y), 0.0, Some(icon), label, kind, None);
+            // The QA exporter accepts a fixed privacy allowlist. These public
+            // semantic actions, unlike a filename or translated picker prompt, are on it.
+            let semantic = if id == create_choose_id() { t!("Select") }
+                else if id == create_add_id() { t!("Confirm") } else { label };
+            paint::qa_record_control(ui.painter(), r, semantic);
+            y = r.bottom() + 12.0 * s;
+            hit.activated && accepts_input(bp, ui)
+        };
+        let choose = row(bp, create_choose_id(), icons::FOLDER, t!("Choose…"), Kind::Secondary);
+        let save = draft.chosen.is_some() && row(bp, create_add_id(), icons::PLUS, t!("Add"), Kind::Primary);
+        let cancel = row(bp, Id::unique("bp-program-cancel"), icons::BACK, t!("Cancel"), Kind::Secondary);
+        (choose, save, cancel, y - top + 30.0 * s)
     };
-    let choose_hit = row(bp, create_choose_id(), icons::FOLDER, t!("Choose…"), Kind::Secondary);
-    let save_hit = draft.chosen.is_some() && row(bp, create_add_id(), icons::PLUS, t!("Add"), Kind::Primary);
-    let cancel_hit = row(bp, Id::unique("bp-program-cancel"), icons::BACK, t!("Cancel"), Kind::Secondary);
     if cancel_hit {
         bp.shortcut_picker = Some(picker);
         close_picker(bp);
@@ -1242,10 +1344,10 @@ fn create_program_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
         }
     } else {
         bp.shortcut_picker = Some(picker);
-        return y - top + 30.0 * s;
+        return return_h;
     }
     ui.ctx().request_repaint();
-    y - top + 30.0 * s
+    return_h
 }
 
 pub(super) fn close_picker(bp: &mut BigPicture) -> bool {
@@ -1282,19 +1384,56 @@ pub(super) fn close_picker(bp: &mut BigPicture) -> bool {
 fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, mut picker: Picker) -> f32 {
     let mut browser = picker.cover_browser.take().expect("cover browser is open");
     let s = f.s;
-    let left = f.view.left() + f.pad;
-    let width = f.view.width() - 2.0 * f.pad;
+    let steam_skin = f.is_steam_skin();
+    let root_labels: Vec<String> = browser.roots.iter().map(|r| r.label.clone()).collect();
+    let (left, width) = if steam_skin {
+        let rail_tabs: Vec<(&str, bool, bool)> = root_labels
+            .iter()
+            .enumerate()
+            .map(|(idx, label)| (label.as_str(), idx == browser.active_root, false))
+            .collect();
+        let pane = zoo::paint_paged_subpage_chrome(ui.painter(), f.view, t!("Custom cover"), &rail_tabs, s);
+        (pane.left(), pane.width())
+    } else {
+        (f.view.left() + f.pad, f.view.width() - 2.0 * f.pad)
+    };
     let mut y = top + 16.0 * s;
     let title = format!("{} · {}", t!("Custom cover"), browser.target_name);
-    heading(ui, f, &mut y, &title);
+    if steam_skin {
+        zoo::paint_zoo_section_heading(ui.painter(), left, &mut y, width, &title, true, s);
+    } else {
+        heading(ui, f, &mut y, &title);
+    }
 
     let mut x = left;
+    let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
+    let btn_row_step = if steam_skin { btn_h + 10.0 * s } else { 82.0 * s };
     let mut control = |bp: &mut BigPicture, key: &str, icon: &str, label: &str, kind: Kind| {
-        if x > left && x + paint::pill_width(ui, true, label, s) > left + width {
+        let est_w = if steam_skin {
+            let text = format!("{icon}  {label}");
+            (paint::text_width(ui.painter(), &text, ui::widgets::font(16.0 * s)) + zoo::BUTTON_PAD_X_CSS * 2.0 * s)
+                .max(zoo::BUTTON_MIN_WIDTH_CSS * s)
+                .min(width)
+        } else {
+            paint::pill_width(ui, true, label, s)
+        };
+        if x > left && x + est_w > left + width {
             x = left;
-            y += 82.0 * s;
+            y += btn_row_step;
         }
-        let (r, hit) = button(bp, ui, f, Id::unique(("bp-cover-nav", key)), pos2(x, y), 0.0, Some(icon), label, kind, None);
+        let id = Id::unique(("bp-cover-nav", key));
+        let (r, hit) = if steam_skin {
+            let rect = Rect::from_min_size(pos2(x, y), vec2(est_w, btn_h));
+            let idle = if matches!(kind, Kind::Primary) {
+                zoo::ZooButtonState::PrimaryBlue
+            } else {
+                zoo::ZooButtonState::Idle
+            };
+            let h = zoo::zoo_focus_button(ui, &mut bp.focus, id, rect, ui.clip_rect(), Some(icon), label, idle, false, true, s);
+            (rect, h)
+        } else {
+            button(bp, ui, f, id, pos2(x, y), 0.0, Some(icon), label, kind, None)
+        };
         x = r.right() + 14.0 * s;
         hit.activated && accepts_input(bp, ui)
     };
@@ -1310,7 +1449,6 @@ fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, m
         return 0.0;
     }
 
-    let root_labels: Vec<String> = browser.roots.iter().map(|r| r.label.clone()).collect();
     for (idx, label) in root_labels.iter().enumerate() {
         let kind = if idx == browser.active_root { Kind::Primary } else { Kind::Secondary };
         let key = format!("root-{idx}");
@@ -1344,20 +1482,34 @@ fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, m
         return 0.0;
     }
 
-    y += 88.0 * s;
+    y += if steam_skin { btn_h + 16.0 * s } else { 88.0 * s };
     let path_str = browser.current_dir.to_string_lossy().into_owned();
     if !path_str.is_empty() {
-        let ink = if f.is_steam_skin() { SpPalette::GREYNEUTRAL_11 } else { f.t.text_dim };
-        paint::line(
-            ui.painter(),
-            pos2(left, y + 14.0 * s),
-            egui::Align2::LEFT_CENTER,
-            &path_str,
-            ui::widgets::font_medium(18.0 * s),
-            ink,
-            width,
-        );
-        y += 40.0 * s;
+        if steam_skin {
+            let path_card = Rect::from_min_size(pos2(left, y), vec2(width, 34.0 * s));
+            zoo::paint_field_card(ui.painter(), path_card, false, s);
+            zoo::paint_zoo_line(
+                ui.painter(),
+                pos2(path_card.left() + zoo::CARD_PAD_CSS * s, path_card.center().y),
+                egui::Align2::LEFT_CENTER,
+                &path_str,
+                zoo::ZooTypeStyle::BodySmall,
+                (path_card.width() - zoo::CARD_PAD_CSS * 2.0 * s).max(1.0),
+                s,
+            );
+            y = path_card.bottom() + 10.0 * s;
+        } else {
+            paint::line(
+                ui.painter(),
+                pos2(left, y + 14.0 * s),
+                egui::Align2::LEFT_CENTER,
+                &path_str,
+                ui::widgets::font_medium(18.0 * s),
+                f.t.text_dim,
+                width,
+            );
+            y += 40.0 * s;
+        }
     }
 
     let mut visible = Vec::new();
@@ -1484,21 +1636,58 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
         bp.focus.pause_frame();
     }
     let s = f.s;
-    let left = f.view.left() + f.pad;
-    let width = f.view.width() - 2.0 * f.pad;
+    let steam_skin = f.is_steam_skin();
+    let (left, width) = if steam_skin {
+        let pane = zoo::paint_paged_subpage_chrome(
+            ui.painter(),
+            f.view,
+            t!("Non-Steam"),
+            &[(t!("Import from Steam"), true, false)],
+            s,
+        );
+        (pane.left(), pane.width())
+    } else {
+        (f.view.left() + f.pad, f.view.width() - 2.0 * f.pad)
+    };
     let mut y = top + 16.0 * s;
-    heading(ui, f, &mut y, t!("Import from Steam"));
+    if steam_skin {
+        zoo::paint_zoo_section_heading(ui.painter(), left, &mut y, width, t!("Import from Steam"), true, s);
+    } else {
+        heading(ui, f, &mut y, t!("Import from Steam"));
+    }
 
     let count = picker.selected().count();
     let confirm = t!("Import {n}", n = count);
     let query = Query::new(&bp.library_query);
     let mut x = left;
+    let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
+    let btn_row_step = if steam_skin { btn_h + 10.0 * s } else { 82.0 * s };
     let mut control = |bp: &mut BigPicture, key: &str, icon: &str, label: &str, kind: Kind| {
-        if x > left && x + paint::pill_width(ui, true, label, s) > left + width {
+        let est_w = if steam_skin {
+            let text = format!("{icon}  {label}");
+            (paint::text_width(ui.painter(), &text, ui::widgets::font(16.0 * s)) + zoo::BUTTON_PAD_X_CSS * 2.0 * s)
+                .max(zoo::BUTTON_MIN_WIDTH_CSS * s)
+                .min(width)
+        } else {
+            paint::pill_width(ui, true, label, s)
+        };
+        if x > left && x + est_w > left + width {
             x = left;
-            y += 82.0 * s;
+            y += btn_row_step;
         }
-        let (r, hit) = button(bp, ui, f, Id::unique(("bp-pick", key)), pos2(x, y), 0.0, Some(icon), label, kind, None);
+        let id = Id::unique(("bp-pick", key));
+        let (r, hit) = if steam_skin {
+            let rect = Rect::from_min_size(pos2(x, y), vec2(est_w, btn_h));
+            let idle = match kind {
+                Kind::Primary => zoo::ZooButtonState::PrimaryBlue,
+                Kind::Muted => zoo::ZooButtonState::MutedSecondary,
+                _ => zoo::ZooButtonState::Idle,
+            };
+            let h = zoo::zoo_focus_button(ui, &mut bp.focus, id, rect, ui.clip_rect(), Some(icon), label, idle, false, true, s);
+            (rect, h)
+        } else {
+            button(bp, ui, f, id, pos2(x, y), 0.0, Some(icon), label, kind, None)
+        };
         x = r.right() + 14.0 * s;
         hit.activated && accepts_input(bp, ui)
     };
@@ -1543,13 +1732,15 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
         ui.ctx().request_repaint();
         return 0.0;
     }
-    y = library_search_box(bp, ui, f, y + 94.0 * s);
+    y = library_search_box(bp, ui, f, y + if steam_skin { btn_h + 18.0 * s } else { 94.0 * s });
     let cleared = bp.library_query.is_empty() && !query.is_empty();
     let reveal = picker.reveal.take();
     let mut visible = Vec::new();
     // Render in relevance order, but keep the stable original index for focus/selection/refresh.
     let order = super::search_rank::ranked_shortcut_indices(&bp.library_query,
         picker.entries.iter().enumerate().map(|(i, e)| (i, e.name.as_str(), e.label.as_str())));
+    let pick_row_h = if steam_skin { (56.0 * s).max(paint::MIN_HIT_TARGET_PX) } else { 66.0 * s };
+    let pick_row_step = if steam_skin { pick_row_h + zoo::CARD_GAP_CSS * s } else { 76.0 * s };
     for index in order {
         let entry = &mut picker.entries[index];
         // A pointer press from before the refresh cannot select a new row at the same index.
@@ -1566,9 +1757,34 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
         } else {
             (icons::CIRCLE, t!("Select"))
         };
-        let rect = Rect::from_min_size(pos2(left, y), vec2(width, 66.0 * s));
+        let rect = Rect::from_min_size(pos2(left, y), vec2(width, pick_row_h));
         let label = if entry.label.is_empty() { &entry.name } else { &entry.label };
-        if shortcut_hit(bp, ui, f, id, rect, icon, label, status) && reveal.is_none() && !cleared {
+        let activated = if steam_skin {
+            if !ui.clip_rect().intersects(rect) {
+                let h = bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
+                if h.focused {
+                    bp.focus.hide_ring();
+                }
+                false
+            } else {
+                zoo::zoo_checkbox_row(
+                    ui,
+                    &mut bp.focus,
+                    id,
+                    rect,
+                    ui.clip_rect(),
+                    label,
+                    status,
+                    entry.selected || entry.added,
+                    s,
+                )
+                .activated
+                    && accepts_input(bp, ui)
+            }
+        } else {
+            shortcut_hit(bp, ui, f, id, rect, icon, label, status)
+        };
+        if activated && reveal.is_none() && !cleared {
             selection_changed = true;
             if entry.added {
                 f.actions.push(Action::Toast(t!("Already imported. Edit the program and launch options in Aurora’s desktop library.").into()));
@@ -1577,7 +1793,7 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
                 ui.ctx().request_repaint();
             }
         }
-        y += 76.0 * s;
+        y += pick_row_step;
         visible.push(id);
     }
     // A row activation and Y may arrive in one frame. Never import the
@@ -1625,7 +1841,7 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
     if bp.library_search_open || reveal.is_some() {
         bp.focus.current = None;
     } else {
-        let jump = page_target(bp, f, 1, 76.0 * s, visible.iter().copied());
+        let jump = page_target(bp, f, 1, pick_row_step, visible.iter().copied());
         apply_page_target(bp, jump);
     }
     if visible.is_empty() {
@@ -1646,10 +1862,18 @@ fn accepts_input(bp: &BigPicture, ui: &Ui) -> bool {
 // Keep offscreen rows reachable without laying out their text.
 fn shortcut_hit(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, rect: Rect, icon: &str, name: &str, status: &str) -> bool {
     if !ui.clip_rect().intersects(rect) {
-        bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
+        let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
+        if f.is_steam_skin() && hit.focused {
+            bp.focus.hide_ring();
+        }
         return false;
     }
-    compact_row(bp, ui, f, id, rect, icon, name, status).activated && accepts_input(bp, ui)
+    let hit = if f.is_steam_skin() {
+        zoo::zoo_action_row(ui, &mut bp.focus, id, rect, ui.clip_rect(), Some(icon), name, status, false, false, f.s)
+    } else {
+        compact_row(bp, ui, f, id, rect, icon, name, status)
+    };
+    hit.activated && accepts_input(bp, ui)
 }
 
 fn steam_shortcut_row_colors(
@@ -1723,17 +1947,20 @@ fn shortcut_game_hit(
     let steam_skin = f.is_steam_skin();
     let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
     let p = ui.painter();
-    let card_r = paint::radius(if steam_skin { 4.0 * s } else { 10.0 * s });
+    let card_r = paint::radius(if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 10.0 * s });
     let (fill, border, steam_thumb_bg, steam_thumb_icon, steam_name_ink, steam_status_ink) =
         steam_shortcut_row_colors(hit.focused);
     if steam_skin {
+        if hit.focused {
+            zoo::paint_button_focus_shadow(p, rect, s);
+        }
         p.rect_filled(rect, card_r, fill);
         p.rect_stroke(rect, card_r, Stroke::new(1.0, border), StrokeKind::Inside);
     } else {
         p.rect_filled(rect, card_r, ui::widgets::mix(f.t.surface, f.t.surface_hover, hit.glow));
     }
     let thumb = Rect::from_center_size(pos2(rect.left() + 34.0 * s, rect.center().y), vec2(44.0 * s, 58.0 * s));
-    let thumb_r = paint::radius(if steam_skin { 4.0 * s } else { 6.0 * s });
+    let thumb_r = paint::radius(if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 6.0 * s });
     let painted_cover = cover_url.is_some_and(|url| ui::widgets::paint_cover(ui, thumb, url, thumb_r));
     if !painted_cover {
         let (tf, ti) = if steam_skin {
@@ -1962,13 +2189,27 @@ pub(super) fn games(
         let mut clear_cover = false;
         if !bp.in_game() && viewer != 0 {
             let mut bx = rect.right() + btn_gap;
-            let by = y + 2.0 * s;
-            let (r, hit) = button(bp, ui, f, Id::unique(("bp-shortcut-cover", row.key)), pos2(bx, by), cover_w, None, cover_label, Kind::Secondary, None);
-            pick_cover = hit.activated && accepts_input(bp, ui);
-            bx = r.right() + btn_gap;
-            if has_cover {
-                let (_, clear_hit) = button(bp, ui, f, Id::unique(("bp-shortcut-cover-clear", row.key)), pos2(bx, by), clear_w, None, t!("Clear"), Kind::Muted, None);
-                clear_cover = clear_hit.activated && accepts_input(bp, ui);
+            if f.is_steam_skin() {
+                let bh = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
+                let by = rect.center().y - bh * 0.5;
+                let cover_rect = Rect::from_min_size(pos2(bx, by), vec2(cover_w, bh));
+                let hit = zoo::zoo_focus_button(ui, &mut bp.focus, Id::unique(("bp-shortcut-cover", row.key)), cover_rect, ui.clip_rect(), None, cover_label, zoo::ZooButtonState::Idle, false, true, s);
+                pick_cover = hit.activated && accepts_input(bp, ui);
+                bx = cover_rect.right() + btn_gap;
+                if has_cover {
+                    let clear_rect = Rect::from_min_size(pos2(bx, by), vec2(clear_w, bh));
+                    let clear_hit = zoo::zoo_focus_button(ui, &mut bp.focus, Id::unique(("bp-shortcut-cover-clear", row.key)), clear_rect, ui.clip_rect(), None, t!("Clear"), zoo::ZooButtonState::MutedSecondary, true, true, s);
+                    clear_cover = clear_hit.activated && accepts_input(bp, ui);
+                }
+            } else {
+                let by = y + 2.0 * s;
+                let (r, hit) = button(bp, ui, f, Id::unique(("bp-shortcut-cover", row.key)), pos2(bx, by), cover_w, None, cover_label, Kind::Secondary, None);
+                pick_cover = hit.activated && accepts_input(bp, ui);
+                bx = r.right() + btn_gap;
+                if has_cover {
+                    let (_, clear_hit) = button(bp, ui, f, Id::unique(("bp-shortcut-cover-clear", row.key)), pos2(bx, by), clear_w, None, t!("Clear"), Kind::Muted, None);
+                    clear_cover = clear_hit.activated && accepts_input(bp, ui);
+                }
             }
         }
         y += 86.0 * s;
@@ -2815,12 +3056,12 @@ mod tests {
         assert_eq!(draft.focus_id(), create_add_id());
         draft.browser = Some(ProgramBrowser { installed: false, roots: vec![], directory: None, rows: vec![], revision: 0 });
         picker.create_program = Some(draft); bp.shortcut_picker = Some(picker);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             bp.flash = Some((crate::bigpicture::input::Press::B, ui.input(|i| i.time)));
             assert!(close_picker(&mut bp));
             assert_eq!(bp.focus.current, Some(create_add_id()));
             assert!(bp.shortcut_picker.as_ref().unwrap().create_program.as_ref().unwrap().browser.is_none());
-        });
+        }).textures_delta.clear();
         assert!(close_picker(&mut bp));
         assert!(bp.shortcut_picker.is_none());
     }

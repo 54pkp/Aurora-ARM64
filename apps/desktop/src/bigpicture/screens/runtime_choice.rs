@@ -305,15 +305,27 @@ fn paint_missing_tool_banner(ui: &Ui, f: &Frame, y: &mut f32, msg: &str) {
     let s = f.s;
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).min(950.0 * s);
+    if f.is_steam_skin() {
+        let measured = paint::wrapped(
+            ui.painter(),
+            pos2(left + 44.0 * s, *y + 12.0 * s),
+            msg,
+            w::font(15.0 * s),
+            Color32::TRANSPARENT,
+            (width - 56.0 * s).max(120.0 * s),
+            3,
+        );
+        let banner_h = (measured.height() + 24.0 * s).max(52.0 * s);
+        let rect = Rect::from_min_size(pos2(left, *y), vec2(width, banner_h));
+        crate::bigpicture::steam_ui::primitives::sp_warning_callout(ui.painter(), rect, msg, false, s);
+        *y = rect.bottom() + 12.0 * s;
+        return;
+    }
     let pad_x = 16.0 * s;
     let pad_y = 12.0 * s;
     let amber = Color32::from_rgb(0xe8, 0xa2, 0x38);
     let bg = Color32::from_rgb(0x28, 0x23, 0x1b);
-    let text_color = if f.is_steam_skin() {
-        SpPalette::AMBER
-    } else {
-        amber
-    };
+    let text_color = amber;
     let text_left = left + pad_x + 8.0 * s;
     let text_w = (width - 2.0 * pad_x - 8.0 * s).max(120.0 * s);
     let measured = paint::wrapped(
@@ -327,7 +339,7 @@ fn paint_missing_tool_banner(ui: &Ui, f: &Frame, y: &mut f32, msg: &str) {
     );
     let banner_h = (measured.height() + 2.0 * pad_y).max(52.0 * s);
     let rect = Rect::from_min_size(pos2(left, *y), vec2(width, banner_h));
-    let r = paint::radius(if f.is_steam_skin() { 4.0 * s } else { 8.0 * s });
+    let r = paint::radius(8.0 * s);
     ui.painter().rect_filled(rect, r, bg);
     ui.painter()
         .rect_stroke(rect, r, Stroke::new(1.5, amber), StrokeKind::Inside);
@@ -343,6 +355,18 @@ fn paint_missing_tool_banner(ui: &Ui, f: &Frame, y: &mut f32, msg: &str) {
         4,
     );
     *y = rect.bottom() + 12.0 * s;
+}
+
+fn section_heading(ui: &Ui, f: &Frame, y: &mut f32, text: &str, major: bool) {
+    if f.is_steam_skin() {
+        let left = f.view.left() + f.pad;
+        let width = (f.view.width() - 2.0 * f.pad).min(950.0 * f.s);
+        crate::bigpicture::steam_ui::modals::zoo::paint_zoo_section_heading(
+            ui.painter(), left, y, width, text, major, f.s,
+        );
+    } else {
+        heading(ui, f, y, text);
+    }
 }
 
 fn note(ui: &Ui, f: &Frame, y: &mut f32, text: &str) {
@@ -388,20 +412,24 @@ fn row(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32, key: Id, icon: &str
     let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, *y), vec2((f.view.width() - 2.0 * f.pad).min(950.0 * f.s), h));
     *y += h + (8.0 * f.s).max(6.0);
     let hit = if f.is_steam_skin() {
+        use crate::bigpicture::steam_ui::modals::zoo;
         let hit = bp.focus.item(ui, key, rect, ui.clip_rect(), Place::Page);
         suppress_outer_ring_if_steam(bp, true, hit.focused);
         let p = ui.painter();
-        let r = paint::radius(4.0 * f.s);
+        let r = zoo::scale_radius(zoo::CARD_RADIUS_CSS, f.s);
         let is_selected = !status.is_empty();
         let (fill, ink, sub_ink, border, icon_color) = steam_row_colors(hit.focused, is_selected);
+        if hit.focused {
+            zoo::paint_button_focus_shadow(p, rect, f.s);
+        }
         p.rect_filled(rect, r, fill);
         p.rect_stroke(rect, r, Stroke::new(1.0, border), StrokeKind::Inside);
         if is_selected && !hit.focused {
             let accent = Rect::from_min_size(
-                pos2(rect.left(), rect.top() + 6.0 * f.s),
-                vec2(3.5 * f.s, (rect.height() - 12.0 * f.s).max(4.0)),
+                pos2(rect.left(), rect.top() + 4.0 * f.s),
+                vec2((3.0 * f.s).max(2.0), (rect.height() - 8.0 * f.s).max(4.0)),
             );
-            p.rect_filled(accent, paint::radius(1.5), SpPalette::BLUE_8);
+            p.rect_filled(accent, egui::CornerRadius::ZERO, SpPalette::BLUE_8);
         }
         let cy = rect.center().y;
         let icon_x = rect.left() + 18.0 * f.s;
@@ -558,22 +586,88 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
     let mut refresh = false;
     let editing = picker.draft.is_some();
     if let Some(draft) = &picker.draft {
-        heading(ui, f, y, t!("Review launch preference"));
-        if picker.changed {
-            note(ui, f, y, t!("The launch options changed. Review them again before applying."));
-        }
-        note(ui, f, y, &description(draft));
-        if let Some(text) = dependency_notice(draft.issue, f.app.state.link) {
-            note(ui, f, y, text);
-        }
-        if draft.can_apply() {
-            note(ui, f, y, t!("Apply saves this choice for this game. Cancel keeps the previous setting."));
-        }
         let cancel = visit.with("cancel");
         bp.preferred = Some(cancel);
-        if row(bp, ui, f, y, cancel, icons::X, t!("Cancel"), "") {
+        let cancel_activated;
+        let mut apply_activated = false;
+        if f.is_steam_skin() {
+            use crate::bigpicture::steam_ui::modals::{confirm_card_width, zoo};
+            let s = f.s;
+            let view = f.view.intersect(ui.clip_rect());
+            let card_w = confirm_card_width(f.view, s);
+            let pad = (24.0 * s).min(card_w * 0.08);
+            let inner_w = (card_w - 2.0 * pad).max(1.0);
+            let desc = description(draft);
+            let dep_note = dependency_notice(draft.issue, f.app.state.link);
+            let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
+            let mut body_h = 38.0 * s + 12.0 * s;
+            if picker.changed { body_h += 38.0 * s; }
+            body_h += 54.0 * s;
+            if dep_note.is_some() { body_h += 44.0 * s; }
+            if draft.can_apply() { body_h += 44.0 * s; }
+            let card_h = (pad * 2.0 + body_h + 18.0 * s + btn_h).min((f.view.height() - 32.0 * s).max(200.0 * s));
+            let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
+            let chrome = zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, ui.is_enabled());
+            let mut cy = card.top() + pad;
+            let cx = card.left() + pad;
+            zoo::paint_zoo_section_heading(ui.painter(), cx, &mut cy, inner_w, t!("Review launch preference"), true, s);
+            let draw_line = |cy: &mut f32, text: &str, color: Color32| {
+                *cy = paint::wrapped(ui.painter(), pos2(cx, *cy), text, w::font(17.0 * s), color, inner_w, 3).bottom() + 10.0 * s;
+            };
+            if picker.changed {
+                draw_line(&mut cy, t!("The launch options changed. Review them again before applying."), SpPalette::AMBER);
+            }
+            draw_line(&mut cy, &desc, SpPalette::HIGH_EMPHASIS);
+            if let Some(text) = dep_note {
+                draw_line(&mut cy, text, SpPalette::AMBER);
+            }
+            if draft.can_apply() {
+                draw_line(&mut cy, t!("Apply saves this choice for this game. Cancel keeps the previous setting."), SpPalette::GREYNEUTRAL_12);
+            }
+            let gap = (zoo::MODAL_BUTTON_ROW_GAP_CSS * s).min(inner_w * 0.2);
+            let btn_y = (card.bottom() - pad - btn_h).max(cy + 8.0 * s);
+            let can_interact = ui.is_enabled() && !bp.focus.moved && !bp.launch_dialog
+                && bp.menu.is_none() && bp.quick_access.is_none() && super::super::handoff::focused(ui.ctx());
+            if draft.can_apply() {
+                let bw = ((inner_w - gap) * 0.5).max(1.0);
+                let cancel_r = Rect::from_min_size(pos2(cx, btn_y), vec2(bw, btn_h));
+                let apply_r = Rect::from_min_size(pos2(cx + bw + gap, btn_y), vec2(bw, btn_h));
+                cancel_activated = (zoo::zoo_focus_button(
+                    ui, &mut bp.focus, cancel, cancel_r, view, Some(icons::X), t!("Cancel"),
+                    zoo::ZooButtonState::Idle, false, true, s,
+                ).activated || chrome.dismissed_outside) && can_interact;
+                apply_activated = zoo::zoo_focus_button(
+                    ui, &mut bp.focus, visit.with("apply"), apply_r, view, Some(icons::CHECK), t!("Apply"),
+                    zoo::ZooButtonState::PrimaryBlue, false, true, s,
+                ).activated && can_interact;
+            } else {
+                let cancel_r = Rect::from_min_size(pos2(cx, btn_y), vec2(inner_w, btn_h));
+                cancel_activated = (zoo::zoo_focus_button(
+                    ui, &mut bp.focus, cancel, cancel_r, view, Some(icons::X), t!("Cancel"),
+                    zoo::ZooButtonState::Idle, false, true, s,
+                ).activated || chrome.dismissed_outside) && can_interact;
+            }
+            *y = card.bottom() + 16.0 * s;
+        } else {
+            heading(ui, f, y, t!("Review launch preference"));
+            if picker.changed {
+                note(ui, f, y, t!("The launch options changed. Review them again before applying."));
+            }
+            note(ui, f, y, &description(draft));
+            if let Some(text) = dependency_notice(draft.issue, f.app.state.link) {
+                note(ui, f, y, text);
+            }
+            if draft.can_apply() {
+                note(ui, f, y, t!("Apply saves this choice for this game. Cancel keeps the previous setting."));
+            }
+            cancel_activated = row(bp, ui, f, y, cancel, icons::X, t!("Cancel"), "");
+            if !cancel_activated && draft.can_apply() {
+                apply_activated = row(bp, ui, f, y, visit.with("apply"), icons::CHECK, t!("Apply"), "");
+            }
+        }
+        if cancel_activated {
             refresh = true;
-        } else if draft.can_apply() && row(bp, ui, f, y, visit.with("apply"), icons::CHECK, t!("Apply"), "") {
+        } else if apply_activated && draft.can_apply() {
             let fresh = Check::read(id, source(bp, f, id, dir), draft.choice.clone());
             if draft.unchanged(&fresh, &picker.saved.choice, &client::app_proton(id)) {
                 let _ = client::runtime_config::set_compat_tool(id, draft.choice.clone());
@@ -621,7 +715,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                 "Proton manages Wine for Windows games. Select a tool to review it. Automatic clears this game’s override and may use the global setting."
             ),
         );
-        heading(ui, f, y, t!("Launch preference"));
+        section_heading(ui, f, y, t!("Launch preference"), false);
         let choices = if picker.saved.source.is_some() {
             compatibility_choices(native, default.as_deref(), &builds)
         } else {
@@ -631,7 +725,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         let mut installed_group = false;
         for (choice, label) in choices {
             if !installed_group && choice.is_some_and(|tool| !matches!(tool, client::NATIVE | client::DEFAULT_PROTON)) {
-                heading(ui, f, y, t!("Installed Proton versions"));
+                section_heading(ui, f, y, t!("Installed Proton versions"), false);
                 installed_group = true;
             }
             let selected = picker.saved.matches(choice);
@@ -661,7 +755,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
             // Other game-scoped entry points publish to this same hydrated policy store.
             picker.emulation = device_emulation::effective_policy(id).preset;
             *y += 12.0 * f.s;
-            heading(ui, f, y, t!("Device emulation preset"));
+            section_heading(ui, f, y, t!("Device emulation preset"), false);
             for text in device_emulation_notes(picker.emulation).into_iter().flatten() {
                 note(ui, f, y, text);
             }

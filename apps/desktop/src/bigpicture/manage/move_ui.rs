@@ -532,8 +532,8 @@ fn missing_source_row(
         t!("The original game library is unavailable. Reconnect its drive or mount the microSD card, then rescan libraries."),
         w::font(18.0 * s), color, width, usize::MAX).bottom() + 10.0 * s;
     let rect = Rect::from_min_size(pos2(left, *y), vec2(width, (58.0 * s).max(44.0)));
-    let hit = compact_row(bp, ui, f, safe, rect, icons::DRIVES, t!("Rescan libraries"),
-        if busy { t!("Busy") } else { "" });
+    let hit = super::steam_or_aurora_row(bp, ui, f, safe, rect, icons::DRIVES, t!("Rescan libraries"),
+        if busy { t!("Busy") } else { "" }, false, false);
     *y = rect.bottom() + (8.0 * s).max(6.0);
     let allowed = visible && !busy && !bp.focus.moved && !f.app.demo && !f.app.exiting
         && owner != 0 && f.app.state.phase == client::state::Phase::LoggedIn
@@ -805,7 +805,7 @@ pub(super) fn show(
         if bp.focus.current == Some(cancel_id) || bp.focus.current == Some(confirm_id) {
             super::record_action_margin(ui.ctx(), id, super::move_review_margin(row_step, s));
         }
-        let cancel = compact_row(
+        let cancel = super::steam_or_aurora_row(
             bp,
             ui,
             f,
@@ -814,6 +814,8 @@ pub(super) fn show(
             icons::X,
             t!("Cancel"),
             "",
+            false,
+            false,
         )
         .activated;
         *y += row_step;
@@ -826,7 +828,7 @@ pub(super) fn show(
             Some(Err(e)) => preflight_error_label(*e),
             Some(Ok(bytes)) => t!("{free} free", free = ui::bytes(*bytes)),
         };
-        let confirm_hit = compact_row(
+        let confirm_hit = super::steam_or_aurora_row(
             bp,
             ui,
             f,
@@ -835,6 +837,8 @@ pub(super) fn show(
             icons::DRIVES,
             if matches!(probe, Some(Err(_))) { t!("Recheck storage") } else { t!("Confirm move") },
             &status,
+            true,
+            false,
         );
         // Navigating to another action while the probe is pending withdraws
         // the click. Keep the fresh probe as information, never auto-submit it.
@@ -990,7 +994,7 @@ pub(super) fn show(
             bp.preferred = next;
             bp.focus.current = None;
         }
-        let hit = compact_row(
+        let hit = super::steam_or_aurora_row(
             bp,
             ui,
             f,
@@ -999,6 +1003,8 @@ pub(super) fn show(
             icons::DRIVES,
             &t!("Move to {path}", path = caption),
             &status,
+            false,
+            false,
         );
         *y += move_h + move_gap;
         if hit.focused {

@@ -292,7 +292,7 @@ pub(super) fn storage_row(
     y: &mut f32,
     width: f32,
 ) -> bool {
-    use super::{compact_row, icons};
+    use super::icons;
     use egui::{Id, Rect, pos2, vec2};
     use i18n::t;
 
@@ -301,9 +301,9 @@ pub(super) fn storage_row(
         return false;
     }
     let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, *y), vec2(width, (58.0 * f.s).max(44.0)));
-    let hit = compact_row(
+    let hit = super::steam_or_aurora_row(
         bp, ui, f, Id::unique(("manage-recovery-storage", state.steam_id, id)),
-        rect, icons::DRIVES, t!("Open storage settings"), "",
+        rect, icons::DRIVES, t!("Open storage settings"), "", false, false,
     );
     *y = rect.bottom() + 14.0 * f.s;
     if !hit.activated || !can_act(bp, ui, f, id) {
@@ -324,7 +324,7 @@ pub(super) fn show(
     width: f32,
 ) -> bool {
     use super::super::{Tab, tab_id};
-    use super::{compact_row, icons, paint, w};
+    use super::{icons, paint, w};
     use egui::{Id, Rect, pos2, vec2};
     use i18n::t;
 
@@ -415,8 +415,9 @@ pub(super) fn show(
     if let Some(frac) = fraction {
         let bar = Rect::from_min_size(pos2(left, *y), vec2(width, 9.0 * s));
         if steam_skin {
-            let steam_t = crate::bigpicture::steam_skin_modals::steam_surface_theme(&f.t);
-            paint::bar(ui, &steam_t, bar, frac, false);
+            crate::bigpicture::steam_ui::modals::zoo::paint_zoo_progress_bar(
+                ui.painter(), bar, Some(frac), 0.0, s,
+            );
         } else {
             paint::bar(ui, &f.t, bar, frac, false);
         }
@@ -426,7 +427,7 @@ pub(super) fn show(
         return false;
     }
     let row = Rect::from_min_size(pos2(left, *y), vec2(width, (58.0 * s).max(44.0)));
-    let hit = compact_row(
+    let hit = super::steam_or_aurora_row(
         bp,
         ui,
         f,
@@ -435,6 +436,8 @@ pub(super) fn show(
         icons::DOWNLOAD,
         t!("Open Downloads"),
         "",
+        false,
+        false,
     );
     *y = row.bottom() + 14.0 * s;
     if hit.activated && can_act(bp, ui, f, id) {
