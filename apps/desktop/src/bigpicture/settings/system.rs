@@ -1213,6 +1213,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             } else {
                 String::new()
             };
+            let signal = net.signal.map_or_else(|| "—".into(), |s| format!("{s}%"));
             let ssid = net.ssid.clone();
             let sec = net.security;
             let saved_uuid = net.saved_uuid.clone();
@@ -1222,9 +1223,9 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                 key: format!("net-wifi-ap-{idx}-{}", net.bssid),
                 icon: icons::LINK,
                 label: format!(
-                    "{} ({}%{band_part} · {}{state_badge})",
+                    "{} ({}{band_part} · {}{state_badge})",
                     net.ssid,
-                    net.signal,
+                    signal,
                     net.security.label(),
                 ),
                 danger: false,

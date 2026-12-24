@@ -6,8 +6,8 @@ use super::{
     rail_width_for, w, within_column,
 };
 use crate::steam_skin::SpPalette;
-use super::settings_paint::{self, Caption, CATEGORY_LINE, CATEGORY_SCALE, PeerGlyphs, RowColumn};
-use egui::{Align2, Color32, FontFamily, FontId, Painter, Rect, pos2, vec2};
+use super::settings_paint::{self, Caption, CATEGORY_LINE, CATEGORY_SCALE, PeerGlyphs, PeerSignal, RowColumn};
+use egui::{Align2, FontFamily, FontId, Painter, Rect, pos2, vec2};
 use i18n::{Lang, tr_for_language};
 use serde::Deserialize;
 use std::{fs::File, io::Read, path::Path};
@@ -275,7 +275,9 @@ impl PeerCapture {
         let pad = settings_paint::rail_label_inset(rail.width(), screen.width(), 1.0);
         let (icon_center, label_left) = category_positions(row, pad, self.category_border_css);
         let icon = Rect::from_center_size(pos2(icon_center, row.center().y), tab.icon.size());
-        settings_paint::paint_wireless_geometry(&rp, icon, SpPalette::HIGH_EMPHASIS, None);
+        settings_paint::paint_wireless_geometry(
+            &rp, icon, SpPalette::HIGH_EMPHASIS, PeerSignal::STATIC_CATEGORY,
+        );
         paint_category_caption(&rp, row, label_left, lang, self.category_baseline_css);
         let layout_width = screen.width() * self.layout_width_ratio;
         let column = RowColumn::measured_peer(layout_width, rail_width_for(layout_width), screen.left());
@@ -300,11 +302,9 @@ impl PeerCapture {
                 SpPalette::FIELD_LABEL,
                 label.width(),
             );
-            // Uniformly muted bands mean unknown, never inferred strength.
-            let [r, g, b, _] = SpPalette::FIELD_LABEL.to_array();
-            PeerGlyphs { security: Some(security), signal, strength_bands: None,
-                signal_ink: Color32::from_rgba_unmultiplied(r, g, b, 64),
-                row_surface: SpPalette::GREYNEUTRAL_6,
+            // The measured adapter carries silhouettes, not a signal reading.
+            PeerGlyphs { security: Some(security), signal, strength: PeerSignal::UNKNOWN,
+                signal_ink: SpPalette::FIELD_LABEL, row_surface: SpPalette::GREYNEUTRAL_6,
             }.paint(&pp);
         }
     }
@@ -435,9 +435,19 @@ mod tests {
             s[key] = v;
             assert!(parse(&l, &s).is_err());
         }
-        let mut s = state();
-        s["peer_visual"]["connection"] = json!("connected");
-        assert!(parse(&l, &s).is_err());
+        for (key, value) in [
+            ("connection", json!("connected")),
+            ("signal_glyph", json!("high")),
+            ("signal_glyph", json!(0)),
+            ("signal_glyph", json!(4)),
+            ("signal_percent", json!(95)),
+            ("bssid", json!("synthetic-id")),
+            ("ssid", json!("synthetic-name")),
+        ] {
+            let mut s = state();
+            s["peer_visual"][key] = value;
+            assert!(parse(&l, &s).is_err());
+        }
         let mut l = layout();
         l["nodes"][3]["cls"] = json!(format!("{SELECTED} gpfocus"));
         assert!(parse(&l, &state()).is_err());

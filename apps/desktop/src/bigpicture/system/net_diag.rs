@@ -381,7 +381,8 @@ impl WifiBand {
 pub(crate) struct WifiNetwork {
     pub(crate) ssid: String,
     pub(crate) bssid: String,
-    pub(crate) signal: u8,
+    /// A valid scan percentage, not an association or connectivity claim.
+    pub(crate) signal: Option<u8>,
     pub(crate) band: WifiBand,
     pub(crate) security: WifiSecurity,
     pub(crate) in_use: bool,
@@ -553,8 +554,8 @@ pub(crate) fn parse_nmcli_wifi_scan(raw: &str, saved: &[SavedWifiNetwork]) -> Ve
         let signal = fields[3]
             .trim()
             .parse::<u8>()
-            .map(|s| s.min(100))
-            .unwrap_or(0);
+            .ok()
+            .filter(|s| *s <= 100);
         let band = WifiBand::from_freq_str(&fields[4]);
         let security = WifiSecurity::parse(&fields[5]);
         let saved_entry = saved.iter().find(|s| s.name == ssid);
@@ -1057,6 +1058,27 @@ Leap status     : Normal
 
         let report = ClockSyncReport::evaluate(None, Some(&info), Some(1_792_281_608));
         assert!(report.is_waiting_for_ntp());
+    }
+
+    #[test]
+    fn wifi_scan_preserves_measured_zero_and_rejects_invalid_signal() {
+        for (raw, expected) in [
+            ("0", Some(0)), ("39", Some(39)), ("40", Some(40)),
+            ("70", Some(70)), ("100", Some(100)), ("", None),
+            ("invalid", None), ("-1", None), ("101", None), ("255", None), ("256", None),
+        ] {
+            let scan = format!(" :fixture:fake-id:{raw}:2412 MHz:--");
+            let rows = parse_nmcli_wifi_scan(&scan, &[]);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].signal, expected);
+        }
+        let rows = parse_nmcli_wifi_scan(
+            " :fixture:invalid-id:101:2412 MHz:--\n :fixture:known-id:39:2412 MHz:--",
+            &[],
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].signal, Some(39));
+        assert_eq!(rows[0].bssid, "known-id");
     }
 
     #[test]

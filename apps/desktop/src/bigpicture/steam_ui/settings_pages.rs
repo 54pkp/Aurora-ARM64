@@ -1384,8 +1384,7 @@ mod row_renderer {
                             // Project only the same live scan row's data; the fixture's
                             // neutral/anonymous presentation cannot confer state or input.
                             let secured = !matches!(net.security, WifiSecurity::Open | WifiSecurity::Unknown);
-                            let bands = usize::from(net.signal > 0) + usize::from(net.signal >= 40)
-                                + usize::from(net.signal >= 70);
+                            let strength = settings_paint::PeerSignal::from_scan_percent(net.signal);
                             let u = control_scale;
                             let inset = 12.0 * u;
                             let reserve = if secured { 56.0 * u } else { 24.0 * u };
@@ -1401,7 +1400,7 @@ mod row_renderer {
                             settings_paint::PeerGlyphs {
                                 security: secured.then(|| Rect::from_center_size(pos2(cx - 32.0 * u, cy), size)),
                                 signal: Rect::from_center_size(pos2(cx, cy), size),
-                                strength_bands: Some(bands),
+                                strength,
                                 signal_ink: c,
                                 row_surface: if hit.focused { SpPalette::GREYNEUTRAL_8 } else { SpPalette::GREYNEUTRAL_6 },
                             }.paint(&p);
