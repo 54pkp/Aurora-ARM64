@@ -533,17 +533,23 @@ fn shelf_metrics(view: Rect, scale: f32) -> LibraryGridMetrics {
     m
 }
 
-// Apply the dsh44 sample only to its own Steam shelf, after normal column selection.
-fn dsh44_installed_recent_css(view: Rect, cols: usize, model: &LibraryModel) -> Option<f32> {
-    (cols == 6 && model.active_tab == LibraryTab::Installed
-        && show_recent_gallery(model) && gap15::candidate(model)
+// R48 #09/#11/#12/#13 independently record the same ordinary Recent
+// six-column geometry. Do not turn Collections, shortcut management, a
+// filtered/search grid or a not-yet-loaded catalog into a Recent shelf.
+fn r48_ordinary_recent_candidate(model: &LibraryModel) -> bool {
+    show_recent_gallery(model) && !model.loading_library && !model.games.is_empty()
+        && model.drilled_collection.is_none()
+}
+
+fn measured_recent_css(view: Rect, cols: usize, model: &LibraryModel) -> Option<f32> {
+    (cols == 6 && r48_ordinary_recent_candidate(model)
         && primitives::rect_is_finite(view) && view.width() > 0.0)
         .then(|| view.width() / super::library_material_paint::INSTALLED_RECENT_CONTENT_WIDTH)
 }
 
 fn shelf_metrics_for_model(view: Rect, scale: f32, model: &LibraryModel) -> LibraryGridMetrics {
     let mut m = shelf_metrics(view, scale);
-    if dsh44_installed_recent_css(view, m.cols, model).is_none() { return m; }
+    if measured_recent_css(view, m.cols, model).is_none() { return m; }
     let Some(g) = super::library_material_paint::installed_recent_metrics(view.width()) else { return m; };
 
     // Same unrounded CSS geometry and measured narrow gate as capture.
@@ -558,7 +564,7 @@ fn shelf_metrics_for_model(view: Rect, scale: f32, model: &LibraryModel) -> Libr
 fn shelf_grid_for_model(view: Rect, scale: f32, unit: f32, model: &LibraryModel) -> gap15::Gallery {
     let m = shelf_metrics_for_model(view, scale, model);
     let mut grid = gap15::shelf_grid(&m, unit, model.active_tab == LibraryTab::Soundtracks);
-    grid.installed_recent_css = dsh44_installed_recent_css(view, m.cols, model);
+    grid.installed_recent_css = measured_recent_css(view, m.cols, model);
     grid
 }
 
@@ -791,7 +797,12 @@ pub(crate) fn draw(
         super::gap14::reference(f.view, ui.ctx().pixels_per_point(), f.s, true)
             .or_else(|| primitives::rect_is_finite(f.view).then(|| primitives::sanitize_scale(f.s) / 1.8))
     } else { responsive };
-    let shelf = shelf_unit.filter(|_| album || gap15::candidate(model)).map(|u| gap15::Reference {
+    // Use the same production shelf/portrait source for the four recorded
+    // ordinary Recent layouts, but only when normal Odin responsive geometry
+    // actually has six columns. Narrow/filtered/other views keep their path.
+    let shelf = shelf_unit.filter(|_| album || gap15::candidate(model)
+        || (compute_library_grid_metrics(f.view, f.s).cols == 6 && r48_ordinary_recent_candidate(model)))
+        .map(|u| gap15::Reference {
         grid: shelf_grid_for_model(f.view, f.s, u, model),
         steam_root: &f.app.local.steam_root, runtime: f.app._rt.handle(),
         installed: {
@@ -6231,10 +6242,40 @@ mod tests {
         assert_eq!(reflow.cols, 5);
         assert_eq!(shelf_metrics_for_model(narrow, 1.0, &model), reflow);
         assert_eq!(shelf_grid_for_model(narrow, 1.0, 1.0, &model).top(186.), 281.);
-        for tab in [LibraryTab::AllGames, LibraryTab::Soundtracks, LibraryTab::NonSteam] {
+        for tab in [LibraryTab::Collections, LibraryTab::RemotePlay, LibraryTab::Soundtracks, LibraryTab::NonSteam] {
             model.active_tab = tab;
             check_legacy(&model);
         }
+    }
+
+    #[test]
+    fn w52cl_r48_ordinary_recent_tabs_share_measured_six_column_shelf() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1920., 936.));
+        let mut model = sample_model(LibraryTab::Installed);
+        model.sort_mode = LibrarySortMode::Recent;
+        let installed = shelf_metrics_for_model(view, 1.8, &model);
+        assert_eq!(installed.cols, 6);
+        for tab in [LibraryTab::GreatOnDeck, LibraryTab::AllGames,
+                    LibraryTab::Favorites, LibraryTab::Installed] {
+            model.active_tab = tab;
+            assert!(r48_ordinary_recent_candidate(&model));
+            assert_eq!(shelf_metrics_for_model(view, 1.8, &model), installed);
+            let gallery = shelf_grid_for_model(view, 1.8, 1.0, &model);
+            assert!(gallery.installed_recent_css.is_some());
+            model.loading_library = true;
+            assert!(!r48_ordinary_recent_candidate(&model));
+            assert!(measured_recent_css(view, 6, &model).is_none());
+            model.loading_library = false;
+            model.active_filter_count = 1;
+            assert!(!r48_ordinary_recent_candidate(&model));
+            model.active_filter_count = 0;
+            model.search_query = "search".into();
+            assert!(!r48_ordinary_recent_candidate(&model));
+            model.search_query.clear();
+            assert!(measured_recent_css(view, 5, &model).is_none());
+        }
+        model.games.clear();
+        assert!(!r48_ordinary_recent_candidate(&model));
     }
 
     #[test]

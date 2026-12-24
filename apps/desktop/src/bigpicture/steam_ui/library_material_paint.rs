@@ -5,7 +5,7 @@ use super::{SpPalette, primitives};
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Rect, pos2, vec2,
     text::{LayoutJob, TextFormat}};
 
-/// The capture records a 1353.5-point CSS content box, not the cropped
+/// The dsh44 and R48 ordinary Recent captures record a 1353.5-point CSS box, not the cropped
 /// physical framebuffer. The actual computed inset is 2.8vw + 8px and
 /// the portrait's unrounded 2:3 content height is 257.989px.
 pub(super) const INSTALLED_RECENT_CONTENT_WIDTH: f32 = 1353.5;
