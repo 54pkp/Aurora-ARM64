@@ -1145,6 +1145,113 @@ pub(super) fn installed_tools(
     entries
 }
 
+fn vdf_quoted_pair(line: &str) -> Option<(&str, &str)> {
+    let rest = line.trim().strip_prefix('"')?;
+    let key_end = rest.find('"')?;
+    let key = &rest[..key_end];
+    let after_key = rest[key_end + 1..].trim_start();
+    let val_rest = after_key.strip_prefix('"')?;
+    let val_end = val_rest.find('"')?;
+    Some((key, &val_rest[..val_end]))
+}
+
+fn read_compat_vdf_display(dir: &Path) -> Option<String> {
+    const MAX_VDF_BYTES: u64 = 64 * 1024;
+    let vdf_path = dir.join("compatibilitytool.vdf");
+    let meta = fs::symlink_metadata(&vdf_path).ok()?;
+    if local::is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > MAX_VDF_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&vdf_path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    for line in text.lines() {
+        if let Some((key, value)) = vdf_quoted_pair(line)
+            && key.eq_ignore_ascii_case("display_name")
+        {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() && protocol::inert_text(trimmed, protocol::MAX_DISPLAY_CHARS, false) {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Strictly confined, read-only lookup inside `<steam_root>/compatibilitytools.d`
+/// for non-Proton compatibility tools (e.g. Luxtorpeda / Boxtron) that ship a
+/// `compatibilitytool.vdf` without a `proton` script. Rejects symlinks, invalid
+/// directory names, and ambiguous matches (fails closed).
+pub(super) fn find_compat_vdf_tool_dir(
+    steam_root: &Path,
+    display_name: &str,
+    flavor: Option<&str>,
+    tag_name: Option<&str>,
+) -> Option<(String, String)> {
+    let compat_root = verified_compat_tools_dir(steam_root).ok()?;
+    let entries = fs::read_dir(&compat_root).ok()?;
+    let mut raw: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.take(protocol::MAX_TOOLS + 1) {
+        if raw.len() == protocol::MAX_TOOLS {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let leaf = entry.file_name().to_string_lossy().into_owned();
+        raw.push((leaf, entry.path()));
+    }
+    raw.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let flavor_tag = flavor.zip(tag_name).map(|(f, t)| format!("{f}{t}"));
+    let mut exact_leaf_matches: Vec<(String, String)> = Vec::new();
+    let mut vdf_display_matches: Vec<(String, String)> = Vec::new();
+
+    for (leaf, path) in raw {
+        if !is_valid_dir_name(&leaf) || !is_valid_tool_name(&leaf) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if local::is_symlink_or_reparse(&meta) || !meta.is_dir() {
+            continue;
+        }
+        let Ok(confined) = confine_compat_tool_dir_shallow(steam_root, &leaf) else {
+            continue;
+        };
+        if !confined.exists {
+            continue;
+        }
+        let vdf_meta = fs::symlink_metadata(confined.path.join("compatibilitytool.vdf")).ok();
+        let has_regular_vdf = vdf_meta
+            .as_ref()
+            .is_some_and(|m| !local::is_symlink_or_reparse(m) && m.is_file());
+        if !has_regular_vdf {
+            continue;
+        }
+        let leaf_exact = leaf.eq_ignore_ascii_case(display_name)
+            || flavor_tag
+                .as_deref()
+                .is_some_and(|ft| leaf.eq_ignore_ascii_case(ft));
+        if leaf_exact {
+            exact_leaf_matches.push((leaf.clone(), leaf));
+            continue;
+        }
+        if read_compat_vdf_display(&confined.path)
+            .as_deref()
+            .is_some_and(|vdf_disp| vdf_disp.eq_ignore_ascii_case(display_name))
+        {
+            vdf_display_matches.push((leaf.clone(), leaf));
+        }
+    }
+
+    if exact_leaf_matches.len() == 1 {
+        return exact_leaf_matches.pop();
+    }
+    if exact_leaf_matches.is_empty() && vdf_display_matches.len() == 1 {
+        return vdf_display_matches.pop();
+    }
+    None
+}
+
 /// Build a read-only `compatTools` JSON array for `RequestState` by combining
 /// verified `<steam_root>/compatibilitytools.d` discovery with any host
 /// snapshot entries, without ever mutating Steam config files.
@@ -2935,6 +3042,63 @@ mod tests {
         })
         .to_string();
         assert_eq!(parse_task(&bad_uninstall), Err(TaskParseError::Malformed));
+    }
+
+    #[test]
+    fn find_compat_vdf_tool_dir_resolves_non_proton_luxtorpeda_and_rejects_symlinks_or_ambiguity() {
+        let (_tmp, root, compat) = setup_root();
+        let lux_dir = compat.join("Luxtorpedav76.2.0");
+        fs::create_dir_all(&lux_dir).unwrap();
+        fs::write(
+            lux_dir.join("compatibilitytool.vdf"),
+            "\"compatibilitytools\"\n{\n  \"compat_tools\"\n  {\n    \"luxtorpeda\"\n    {\n      \"install_path\" \".\"\n      \"display_name\" \"Luxtorpeda v76.2.0\"\n    }\n  }\n}\n",
+        )
+        .unwrap();
+
+        // Resolves non-Proton Luxtorpeda by VDF display_name or {flavor}{tag}.
+        assert_eq!(
+            find_compat_vdf_tool_dir(&root, "Luxtorpeda v76.2.0", Some("Luxtorpeda"), Some("v76.2.0")),
+            Some(("Luxtorpedav76.2.0".into(), "Luxtorpedav76.2.0".into()))
+        );
+        assert_eq!(
+            find_compat_vdf_tool_dir(&root, "Luxtorpeda v76.2.0", Some("Luxtorpeda"), None),
+            Some(("Luxtorpedav76.2.0".into(), "Luxtorpedav76.2.0".into()))
+        );
+
+        // Symlinked directory inside compatibilitytools.d is ignored fail-closed.
+        let outside = root.join("outside-tool");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(
+            outside.join("compatibilitytool.vdf"),
+            "\"display_name\" \"Symlinked Tool\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, compat.join("SymlinkedTool")).unwrap();
+        assert_eq!(
+            find_compat_vdf_tool_dir(&root, "Symlinked Tool", None, None),
+            None
+        );
+
+        // Ambiguous display_name across two directories fails closed.
+        let lux_dup = compat.join("Luxtorpedav76.1.0");
+        fs::create_dir_all(&lux_dup).unwrap();
+        fs::write(
+            lux_dup.join("compatibilitytool.vdf"),
+            "\"display_name\" \"Luxtorpeda\"\n",
+        )
+        .unwrap();
+        fs::write(
+            lux_dir.join("compatibilitytool.vdf"),
+            "\"display_name\" \"Luxtorpeda\"\n",
+        )
+        .unwrap();
+        assert_eq!(find_compat_vdf_tool_dir(&root, "Luxtorpeda", Some("Luxtorpeda"), None), None);
+        // Supplying the exact tag disambiguates uniquely via {flavor}{tag}.
+        assert_eq!(
+            find_compat_vdf_tool_dir(&root, "Luxtorpeda", Some("Luxtorpeda"), Some("v76.2.0")),
+            Some(("Luxtorpedav76.2.0".into(), "Luxtorpedav76.2.0".into()))
+        );
     }
 }
 

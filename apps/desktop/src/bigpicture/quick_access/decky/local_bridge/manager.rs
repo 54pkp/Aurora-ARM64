@@ -412,6 +412,11 @@ enum HandleState {
         notify: RateGate,
         requests: RequestGate,
         invalid: u8,
+        /// Latest validated projected `UpdateState` snapshot deferred when a
+        /// rapid backend progress burst exceeds `gate`'s per-second cap.
+        /// Strictly O(1) (at most one `<= MAX_PROJECTED_STATE` snapshot per
+        /// handle) and flushed when the 1-second `RateGate` window rolls over.
+        pending_state: Option<String>,
     },
 }
 
@@ -532,6 +537,8 @@ impl Manager {
             let deadline = self.review.as_ref().map_or_else(|| Instant::now() + Duration::from_secs(3600), |review| review.until);
             let retry=self.next_open_deadline();
             let retry_at=retry.unwrap_or(deadline);
+            let state_flush = self.next_pending_state_deadline();
+            let state_flush_at = state_flush.unwrap_or(deadline);
             tokio::select! {
                 command = commands.recv() => match command {
                     None => break,
@@ -545,6 +552,9 @@ impl Manager {
                 event = revocations.recv() => self.revocation(event).await,
                 _ = tokio::time::sleep_until(retry_at.into()), if retry.is_some() =>{
                     if let Some((id,url))=self.pending_open.pop_first(){self.open_attempt(id,url,true).await;}
+                }
+                _ = tokio::time::sleep_until(state_flush_at.into()), if state_flush.is_some() => {
+                    self.flush_pending_states(Instant::now()).await;
                 }
                 task = self.tasks.join_next(), if !self.tasks.is_empty()=>{
                     if task.is_some_and(|r|r.is_err_and(|e|e.is_panic())){
@@ -585,6 +595,7 @@ impl Manager {
                         notify: RateGate::new(Instant::now(), NOTIFY_LIMIT_FRAMES, NOTIFY_LIMIT_BYTES),
                         requests: RequestGate::default(),
                         invalid: 0,
+                        pending_state: None,
                     };
                     opened = true;
                 }
@@ -662,6 +673,50 @@ impl Manager {
             RecoverableOffline{..}=>self.health.retry_deadline(),
             Connected|Disconnected=>Some(Instant::now()),
             RetryExhausted{..}|HaltedUnrecoverable{..}=>None,
+        }
+    }
+
+    fn next_pending_state_deadline(&self) -> Option<Instant> {
+        self.handles
+            .values()
+            .filter_map(|handle| match &handle.state {
+                HandleState::Open {
+                    role: Role::Manager,
+                    gate,
+                    pending_state: Some(_),
+                    ..
+                } => Some(gate.next_window_at()),
+                _ => None,
+            })
+            .min()
+    }
+
+    async fn flush_pending_states(&mut self, now: Instant) {
+        let mut ready: Vec<(u64, String)> = Vec::new();
+        for (&id, handle) in &mut self.handles {
+            let HandleState::Open {
+                role: Role::Manager,
+                gate,
+                pending_state,
+                ..
+            } = &mut handle.state
+            else {
+                continue;
+            };
+            let Some(body_len) = pending_state.as_deref().map(str::len) else {
+                continue;
+            };
+            if gate.allow(now, body_len)
+                && let Some(body) = pending_state.take()
+            {
+                ready.push((id, body));
+            }
+        }
+        for (id, body) in ready {
+            let _ = self
+                .output
+                .send(BridgeOutput::Page(page_message(id, &body)))
+                .await;
         }
     }
 
@@ -1107,6 +1162,26 @@ impl Manager {
             })
             .to_string();
         }
+        if let Some(root) = ctx.steam_root.as_deref()
+            && let Some((tool_name, leaf)) = wine_cellar::find_compat_vdf_tool_dir(
+                root,
+                &display_name,
+                flavor.as_deref(),
+                tag_name.as_deref(),
+            )
+        {
+            return json!({
+                "type": "Task",
+                "task": {
+                    "type": "UninstallCompatibilityTool",
+                    "uninstall": {
+                        "tool_name": tool_name,
+                        "directory_name": leaf,
+                    }
+                }
+            })
+            .to_string();
+        }
         data
     }
 
@@ -1308,13 +1383,17 @@ impl Manager {
                     }
                 }
             }
-            CompatWriteAction::RemoveTool { tool_name, .. } => {
+            CompatWriteAction::RemoveTool {
+                tool_name,
+                dir_name,
+            } => {
                 let Some(steam_root) = reviewed.fresh.steam_root.clone() else {
                     let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
                     return;
                 };
                 let active = reviewed.fresh.active.clone();
                 let removed_name = tool_name.clone();
+                let removed_dir = dir_name.clone();
                 let plan_copy = plan.clone();
                 let result = tokio::task::spawn_blocking(move || {
                     execute_confined_remove(&plan_copy, &approval, &active, &steam_root)
@@ -1327,6 +1406,15 @@ impl Manager {
                             ctx.installed
                                 .retain(|t| !t.name.eq_ignore_ascii_case(&removed_name));
                         }
+                        self.known_installed_tools.retain(|t| {
+                            !t.internal_name
+                                .as_deref()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(&removed_name))
+                                && !t
+                                    .directory_name
+                                    .as_deref()
+                                    .is_some_and(|d| d.eq_ignore_ascii_case(&removed_dir))
+                        });
                         if let Some(fallback) = notice {
                             self.send_page_notice(id, &fallback.message).await;
                         } else {
@@ -1382,6 +1470,10 @@ impl Manager {
     }
 
     async fn frame(&mut self, id: u64, text: String) {
+        self.frame_at(id, text, Instant::now()).await;
+    }
+
+    async fn frame_at(&mut self, id: u64, text: String, now: Instant) {
         let Some(handle) = self.handles.get(&id) else {
             return;
         };
@@ -1389,7 +1481,6 @@ impl Manager {
             return;
         };
         let role = *role;
-        let now = Instant::now();
         if matches!(&self.config.mode, BridgeMode::GeneralizedLoopback { .. }) {
             let allowed = match self.handles.get_mut(&id).map(|handle| &mut handle.state) {
                 Some(HandleState::Open { gate, .. }) => gate.allow(now, text.len()),
@@ -1413,14 +1504,35 @@ impl Manager {
                         self.known_installed_tools = catalog.installed_tools;
                     }
                     let body = value.to_string();
-                    let allowed = match self.handles.get_mut(&id).map(|handle| &mut handle.state) {
-                        Some(HandleState::Open { gate, .. }) => gate.allow(now, body.len()),
-                        _ => false,
-                    };
-                    if allowed {
-                        page = Some(page_message(id, &body));
-                    } else {
-                        status = Some(BridgeStatus::ProtocolError);
+                    let body_len = body.len();
+                    match self.handles.get_mut(&id).map(|handle| &mut handle.state) {
+                        Some(HandleState::Open {
+                            gate,
+                            pending_state,
+                            ..
+                        }) => {
+                            if gate.allow(now, body_len) {
+                                *pending_state = None;
+                                page = Some(page_message(id, &body));
+                            } else if body_len <= gate.limit_bytes() {
+                                // Validated full-state snapshots are idempotent: coalesce
+                                // high-frequency download progress bursts instead of
+                                // closing the verified manager socket with ProtocolError.
+                                *pending_state = Some(body);
+                                tracing::debug!(
+                                    target: "aurora-decky-bridge",
+                                    stage = "frame",
+                                    handle = id,
+                                    bytes = body_len,
+                                    "coalesced validated UpdateState burst within rate gate"
+                                );
+                            } else {
+                                status = Some(BridgeStatus::ProtocolError);
+                            }
+                        }
+                        _ => {
+                            status = Some(BridgeStatus::ProtocolError);
+                        }
                     }
                 }
             }
@@ -1455,6 +1567,13 @@ impl Manager {
             let _ = self.output.send(BridgeOutput::Page(value)).await;
         }
         if let Some(status) = status {
+            tracing::warn!(
+                target: "aurora-decky-bridge",
+                stage = "frame",
+                handle = id,
+                status = ?status,
+                "closing local bridge handle after backend frame fault"
+            );
             self.close_handle(id, true).await;
             let _ = self.output.send(BridgeOutput::Status(status)).await;
         }
@@ -2024,6 +2143,7 @@ mod tests {
                     notify: protocol::RateGate::new(Instant::now(), 10, 16 * 1024),
                     requests: protocol::RequestGate::default(),
                     invalid: 0,
+                    pending_state: None,
                 },
             },
         );
@@ -3145,6 +3265,289 @@ mod tests {
         .to_string();
         manager.send(1, uninstall_task).await;
         assert!(!lux_dir.exists(), "confined luxtorpeda directory must be removed");
+        assert!(forwarded.try_recv().is_err(), "local uninstall must not forward raw task");
+        let Ok(BridgeOutput::Page(notice_page)) = out.try_recv() else {
+            panic!("expected uninstall confirmation notification");
+        };
+        let notice: Value = serde_json::from_str(notice_page["data"].as_str().unwrap()).unwrap();
+        assert_eq!(notice["type"], "Notification");
+    }
+
+    #[tokio::test]
+    async fn p05b_04_update_state_download_burst_coalesces_instead_of_protocol_error_and_flushes_completion() {
+        let t0 = Instant::now();
+        let (mut manager, mut out) = test_manager(WritePolicy::ReadOnly, None);
+        // Use a realistic 1-second rate gate (4 frames / 40 KiB) and a burst of
+        // 40 validated ~12 KiB UpdateState frames mimicking Wine Cask's 1%..100%
+        // download progress + Extracting + completed install burst within 1 s.
+        manager.handles.insert(
+            1,
+            Handle {
+                state: HandleState::Open {
+                    role: Role::Manager,
+                    gate: protocol::RateGate::new(t0, 4, 40 * 1024),
+                    notify: protocol::RateGate::new(t0, 10, 16 * 1024),
+                    requests: protocol::RequestGate::default(),
+                    invalid: 0,
+                    pending_state: None,
+                },
+            },
+        );
+        // Keep an Observer handle too to verify Notification rate limit still
+        // fails closed with ProtocolError when flooded.
+        manager.handles.insert(
+            2,
+            Handle {
+                state: HandleState::Open {
+                    role: Role::Observer,
+                    gate: protocol::RateGate::new(t0, 4, 40 * 1024),
+                    notify: protocol::RateGate::new(t0, 2, 16 * 1024),
+                    requests: protocol::RequestGate::default(),
+                    invalid: 0,
+                    pending_state: None,
+                },
+            },
+        );
+
+        let body_pad = "x".repeat(10 * 1024);
+        let mk_state = |in_progress: Value, installed: Value| -> String {
+            json!({
+                "type": "UpdateState",
+                "app_state": {
+                    "available_flavors": [{
+                        "flavor": "Luxtorpeda",
+                        "releases": [{
+                            "url": "https://api.github.com/repos/luxtorpeda-dev/luxtorpeda/releases/7620",
+                            "tag_name": "v76.2.0",
+                            "name": "v76.2.0",
+                            "body": body_pad,
+                            "assets": [{
+                                "name": "luxtorpeda-v76.2.0.tar.xz",
+                                "browser_download_url": "https://github.com/luxtorpeda-dev/luxtorpeda/releases/download/v76.2.0/luxtorpeda-v76.2.0.tar.xz",
+                                "size": 2_000_000_u64
+                            }]
+                        }]
+                    }],
+                    "installed_compatibility_tools": installed,
+                    "task_queue": [],
+                    "in_progress": in_progress,
+                    "updater_state": "Idle",
+                    "updater_last_check": 1_700_000_500_u64
+                }
+            })
+            .to_string()
+        };
+
+        // 1..=38 Downloading frames + Extracting + final completed UpdateState in < 1 s.
+        for pct in 1_u64..=38 {
+            let frame = mk_state(
+                json!({"flavor": "Luxtorpeda", "name": "v76.2.0", "state": "Downloading", "progress": pct}),
+                json!([]),
+            );
+            manager.frame_at(1, frame, t0 + std::time::Duration::from_millis(pct * 5)).await;
+        }
+        manager
+            .frame_at(
+                1,
+                mk_state(
+                    json!({"flavor": "Luxtorpeda", "name": "v76.2.0", "state": "Extracting", "progress": null}),
+                    json!([]),
+                ),
+                t0 + std::time::Duration::from_millis(250),
+            )
+            .await;
+        let final_frame = mk_state(
+            Value::Null,
+            json!([{
+                "flavor": "Luxtorpeda",
+                "display_name": "Luxtorpeda (v76.2.0)",
+                "path": "/home/armada/.local/share/Steam/compatibilitytools.d/Luxtorpedav76.2.0",
+                "requires_restart": true,
+                "used_by_games": [],
+                "github_release": {
+                    "url": "https://api.github.com/repos/luxtorpeda-dev/luxtorpeda/releases/7620",
+                    "tag_name": "v76.2.0",
+                    "name": "v76.2.0",
+                    "body": ""
+                }
+            }]),
+        );
+        manager
+            .frame_at(1, final_frame, t0 + std::time::Duration::from_millis(300))
+            .await;
+
+        // Manager handle MUST remain open with ZERO ProtocolError / close events.
+        assert!(manager.handles.contains_key(&1), "burst must not close verified manager handle");
+        let mut immediate_pages = 0usize;
+        while let Ok(msg) = out.try_recv() {
+            match msg {
+                BridgeOutput::Page(p) => {
+                    assert_eq!(p["id"], json!(1));
+                    assert_eq!(p["event"], json!("message"));
+                    immediate_pages += 1;
+                }
+                BridgeOutput::Status(other) => {
+                    panic!("unexpected status during valid UpdateState burst: {other:?}");
+                }
+                _ => panic!("unexpected non-page output"),
+            }
+        }
+        assert!(
+            immediate_pages >= 1 && immediate_pages <= 4,
+            "outbound page rate limit must still bound immediate frames, got {immediate_pages}"
+        );
+        // Host catalog is already updated even before the coalesced frame flushes.
+        assert_eq!(manager.known_installed_tools.len(), 1);
+        assert_eq!(
+            manager.known_installed_tools[0].directory_name.as_deref(),
+            Some("Luxtorpedav76.2.0")
+        );
+
+        // Flush deadline is armed; calling flush before window rollover leaves it queued.
+        let flush_at = manager
+            .next_pending_state_deadline()
+            .expect("coalesced final UpdateState must schedule a flush deadline");
+        manager
+            .flush_pending_states(t0 + std::time::Duration::from_millis(500))
+            .await;
+        assert!(out.try_recv().is_err(), "must not flush before window rollover");
+        assert!(manager.next_pending_state_deadline().is_some());
+
+        // Flushing at rollover delivers the exact FINAL completed UpdateState.
+        manager.flush_pending_states(flush_at).await;
+        assert!(manager.next_pending_state_deadline().is_none());
+        let Ok(BridgeOutput::Page(flushed)) = out.try_recv() else {
+            panic!("expected coalesced final UpdateState on window rollover");
+        };
+        assert_eq!(flushed["id"], json!(1));
+        let parsed: Value = serde_json::from_str(flushed["data"].as_str().unwrap()).unwrap();
+        assert!(parsed["app_state"]["in_progress"].is_null());
+        assert_eq!(
+            parsed["app_state"]["installed_compatibility_tools"][0]["display_name"],
+            json!("Luxtorpeda (v76.2.0)")
+        );
+        assert!(out.try_recv().is_err());
+
+        // If a newer UpdateState arrives after rollover before a pending one flushes,
+        // it clears the stale pending_state and delivers only the newest snapshot.
+        let t1 = flush_at + std::time::Duration::from_secs(2);
+        for pct in 1_u64..=6 {
+            let frame = mk_state(
+                json!({"flavor": "Luxtorpeda", "name": "v76.2.0", "state": "Downloading", "progress": pct}),
+                json!([]),
+            );
+            manager.frame_at(1, frame, t1).await;
+        }
+        while out.try_recv().is_ok() {}
+        assert!(manager.next_pending_state_deadline().is_some());
+        let t2 = t1 + std::time::Duration::from_secs(2);
+        manager
+            .frame_at(1, mk_state(Value::Null, json!([])), t2)
+            .await;
+        assert!(manager.next_pending_state_deadline().is_none());
+        let Ok(BridgeOutput::Page(newer)) = out.try_recv() else {
+            panic!("expected newer post-rollover UpdateState");
+        };
+        let parsed_newer: Value = serde_json::from_str(newer["data"].as_str().unwrap()).unwrap();
+        assert!(parsed_newer["app_state"]["in_progress"].is_null());
+        assert!(out.try_recv().is_err());
+
+        // Security boundary 1: Observer Notification flood still fails closed with ProtocolError.
+        for i in 0..3 {
+            let notif = json!({"type": "Notification", "notification": format!("msg {i}")}).to_string();
+            manager.frame_at(2, notif, t2).await;
+        }
+        let mut saw_notif_protocol_err = false;
+        while let Ok(msg) = out.try_recv() {
+            if matches!(msg, BridgeOutput::Status(BridgeStatus::ProtocolError)) {
+                saw_notif_protocol_err = true;
+            }
+        }
+        assert!(saw_notif_protocol_err, "Notification burst must still fail closed with ProtocolError");
+        assert!(!manager.handles.contains_key(&2));
+
+        // Security boundary 2: malformed UpdateState while a coalesced frame is queued
+        // still closes the handle with MessageRejected and drops pending_state.
+        for pct in 1_u64..=6 {
+            let frame = mk_state(
+                json!({"flavor": "Luxtorpeda", "name": "v76.2.0", "state": "Downloading", "progress": pct}),
+                json!([]),
+            );
+            manager.frame_at(1, frame, t2 + std::time::Duration::from_secs(2)).await;
+        }
+        while out.try_recv().is_ok() {}
+        assert!(manager.next_pending_state_deadline().is_some());
+        manager
+            .frame_at(
+                1,
+                r#"{"type":"UpdateState","app_state":{"bad":true}}"#.to_owned(),
+                t2 + std::time::Duration::from_secs(2),
+            )
+            .await;
+        assert!(!manager.handles.contains_key(&1));
+        assert!(manager.next_pending_state_deadline().is_none());
+        assert!(matches!(out.try_recv(), Ok(BridgeOutput::Page(p)) if p["event"] == "close"));
+        assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::MessageRejected))));
+    }
+
+    #[tokio::test]
+    async fn p05b_04_uninstalls_non_proton_luxtorpeda_vdf_tool_even_without_backend_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("steam");
+        let compat = root.join("compatibilitytools.d");
+        let lux_dir = compat.join("Luxtorpedav76.2.0");
+        fs::create_dir_all(&lux_dir).unwrap();
+        fs::write(
+            lux_dir.join("compatibilitytool.vdf"),
+            "\"compatibilitytools\"\n{\n  \"compat_tools\"\n  {\n    \"luxtorpeda\"\n    {\n      \"install_path\" \".\"\n      \"display_name\" \"Luxtorpeda (v76.2.0)\"\n    }\n  }\n}\n",
+        )
+        .unwrap();
+        fs::write(lux_dir.join("luxtorpeda"), b"bin").unwrap();
+
+        let ctx = CompatWriteContext {
+            policy: WritePolicy::PermissionGated,
+            steam_root: Some(root.clone()),
+            installed: vec![],
+            global_default: None,
+            per_app: BTreeMap::new(),
+            active: ActiveSession::idle(),
+        };
+        let (mut manager, mut out) = test_manager(WritePolicy::PermissionGated, Some(ctx));
+        manager.config.default_write_consent = true;
+        manager.last_identity = Some(super::BackendIdentity::fixture(2000, 4242));
+        manager.readonly_verifier_fixture = Some(confirmed_fixture_result);
+        let (events_tx, _events_rx_keepalive) = mpsc::channel(8);
+        manager.events = events_tx;
+        let (peer, mut forwarded) = mpsc::channel(4);
+        manager.senders.insert(1, peer);
+
+        // Even if Wine Cask omitted path/directory_name from known_installed_tools,
+        // the strictly confined compatibilitytool.vdf lookup resolves Luxtorpedav76.2.0.
+        let uninstall_task = json!({
+            "type": "Task",
+            "task": {
+                "type": "UninstallCompatibilityTool",
+                "uninstall": {
+                    "flavor": "Luxtorpeda",
+                    "steam_compatibility_tool": {
+                        "flavor": "Luxtorpeda",
+                        "display_name": "Luxtorpeda (v76.2.0)",
+                        "requires_restart": true,
+                        "used_by_games": [],
+                        "github_release": {
+                            "url": "https://api.github.com/repos/luxtorpeda-dev/luxtorpeda/releases/7620",
+                            "tag_name": "v76.2.0",
+                            "name": "v76.2.0",
+                            "body": ""
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+        manager.send(1, uninstall_task).await;
+
+        assert!(!lux_dir.exists(), "confined non-Proton Luxtorpedav76.2.0 directory must be removed");
         assert!(forwarded.try_recv().is_err(), "local uninstall must not forward raw task");
         let Ok(BridgeOutput::Page(notice_page)) = out.try_recv() else {
             panic!("expected uninstall confirmation notification");
