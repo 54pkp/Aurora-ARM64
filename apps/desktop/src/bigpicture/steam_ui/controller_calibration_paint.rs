@@ -4,6 +4,12 @@
 use super::{SpPalette, paint, w};
 use egui::{Align2, CornerRadius, Painter, Rect, Stroke, pos2, vec2};
 
+// The existing global readback remains distinct. TC-7 deep screens can
+// borrow this paint-only bridge after their host proves the provider scope.
+#[path = "controller_deep_bridge.rs"]
+#[allow(dead_code)]
+pub(crate) mod controller_deep_bridge;
+
 pub(crate) struct CalibrationReadbackLayout {
     pub(crate) back: Rect,
     view: Rect,
@@ -72,6 +78,22 @@ impl CalibrationReadbackLayout {
         )
     }
 
+    /// Deep-page adapter; the host supplies current scope and immutable
+    /// evidence, never an input action. Only the same shared rows painter
+    /// draws a confirmed or unavailable panel. No route is opened here.
+    #[allow(dead_code)]
+    pub(crate) fn paint_deep_rows<'a>(
+        &self,
+        p: &Painter,
+        page: controller_deep_bridge::DeepPage,
+        current: controller_deep_bridge::ReadbackScope,
+        readback: Option<&'a controller_deep_bridge::PageReadback<'a>>,
+        labels: &controller_deep_bridge::PanelLabels<'a>,
+    ) -> f32 {
+        let rows = controller_deep_bridge::project(page, current, readback);
+        self.paint_rows(p, &labels.display_rows(rows))
+    }
+
     pub(crate) fn paint_rows(&self, p: &Painter, rows: &[(&str, impl AsRef<str>)]) -> f32 {
         let s = self.scale;
         let clip = p.clip_rect().intersect(self.view);
@@ -118,6 +140,41 @@ impl CalibrationReadbackLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_panel_stale_scope_paints_status_not_the_old_binding() {
+        use controller_deep_bridge as bridge;
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0));
+        let layout = CalibrationReadbackLayout::new(view, 0.0, 1.0);
+        let page = bridge::DeepPage::Configurator(bridge::ConfiguratorPage::Summary);
+        let scope = bridge::ReadbackScope::Configuration {
+            owner: 1, app: 42, visit: 7, revision: 8,
+        };
+        let current = bridge::ReadbackScope::Configuration {
+            owner: 1, app: 42, visit: 7, revision: 9,
+        };
+        let rows = [bridge::ReadbackRow { label: "Fixture", value: bridge::ReadbackValue::Observed("Fixture entry") }];
+        let snapshot = bridge::PageReadback { page, scope, rows: &rows };
+        let labels = bridge::PanelLabels {
+            status: "Status", empty: "Empty", missing: "Unavailable",
+            stale: "Stale", unknown: "Unknown", unsupported: "Unsupported",
+        };
+        for (bound, expected, rejected) in [(scope, "Fixture entry", "Stale"), (current, "Stale", "Fixture entry")] {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), ..Default::default()
+            }, |ui| {
+                layout.paint_deep_rows(ui.painter(), page, bound, Some(&snapshot), &labels);
+            });
+            out.textures_delta.clear();
+            let text: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            }).collect();
+            assert!(text.contains(&expected));
+            assert!(!text.contains(&rejected));
+        }
+    }
 
     #[test]
     fn compact_calibration_rows_do_not_change_back_hit_or_overlap() {
