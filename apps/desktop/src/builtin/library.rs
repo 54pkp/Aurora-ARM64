@@ -402,6 +402,115 @@ pub(crate) struct ShortcutRow {
     pub(crate) custom_cover: Option<String>,
 }
 
+const PLUGIN_SHORTCUT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+const PLUGIN_SHORTCUT_REVALIDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Live read-only projection of a Decky plugin-owned shortcut loaded via
+/// `local::shortcuts::load_plugin_shortcuts()`. Never serialized into
+/// `Saved::custom` and never written to Steam's `shortcuts.vdf`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PluginShortcutEntry {
+    owner: SteamId,
+    shortcut: local::shortcuts::Shortcut,
+    origin: local::shortcuts::ShortcutOrigin,
+}
+
+impl PluginShortcutEntry {
+    fn key(&self) -> egui::Id {
+        egui::Id::unique((
+            "aurora-plugin-shortcut",
+            self.owner,
+            self.shortcut.app_id,
+            &self.shortcut.exe,
+            &self.shortcut.launch_options,
+            &self.shortcut.start_dir,
+        ))
+    }
+
+    fn display_name(&self) -> String {
+        self.shortcut.display_name()
+    }
+
+    fn source_plugin(&self) -> Option<&str> {
+        match &self.origin {
+            local::shortcuts::ShortcutOrigin::Plugin { source_plugin, .. } => Some(source_plugin.as_str()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PluginShortcutFileStamp {
+    exists: bool,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl PluginShortcutFileStamp {
+    fn probe(config_root: &std::path::Path, owner: SteamId) -> Self {
+        let tag = local::shortcuts::plugin_shortcut_owner_tag(owner);
+        let path = config_root.join("decky-shortcuts").join(format!("{tag}.json"));
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                #[cfg(unix)]
+                use std::os::unix::fs::MetadataExt;
+                Self {
+                    exists: true,
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                    #[cfg(unix)]
+                    dev: meta.dev(),
+                    #[cfg(unix)]
+                    ino: meta.ino(),
+                }
+            }
+            Err(_) => Self {
+                exists: false,
+                len: 0,
+                modified: None,
+                #[cfg(unix)]
+                dev: 0,
+                #[cfg(unix)]
+                ino: 0,
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+struct PluginShortcutCache {
+    owner: Option<SteamId>,
+    stamp: Option<PluginShortcutFileStamp>,
+    last_checked: Option<std::time::Instant>,
+    last_loaded: Option<std::time::Instant>,
+    entries: Vec<PluginShortcutEntry>,
+    config_root_override: Option<PathBuf>,
+    /// Optional per-account local custom cover overrides for plugin shortcuts
+    /// (stored in memory only; never mutates `shortcuts.vdf` or plugin JSON).
+    custom_covers: HashMap<(SteamId, u32), Option<String>>,
+}
+
+/// Resolved launch parameters for a non-Steam shortcut (user-created or Decky
+/// plugin-owned), carrying launch options (including `%command%`) and any
+/// pinned `compatTool` (e.g. `lepton_armada`) into the launch chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedShortcutLaunch {
+    pub(crate) key: egui::Id,
+    pub(crate) exe: String,
+    pub(crate) launch_options: String,
+    pub(crate) start_dir: String,
+    pub(crate) steam_app_id: Option<u32>,
+    pub(crate) compat_tool: Option<String>,
+    pub(crate) is_plugin: bool,
+    pub(crate) source_plugin: Option<String>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    plugin_wrappers: PluginWrapperChoices,
+}
+
 /// Read-only discovery metadata only; no executable, flags or launch handle escapes this helper.
 pub(crate) fn bp_discovered_shortcuts(input: Vec<(local::shortcuts::Shortcut, bool)>) -> Vec<(u32, String)> {
     let mut seen = std::collections::HashSet::new();
@@ -855,9 +964,12 @@ pub struct Library {
     soundtracks_only: bool,
     news_view: bool,
     custom: Vec<CustomGame>,
+    plugin_shortcuts: PluginShortcutCache,
     running_shortcuts: Arc<Mutex<HashMap<egui::Id, RunningShortcut>>>,
     /// Index into `custom` when a non-Steam game is open.
     custom_selected: Option<usize>,
+    /// Key of the selected Decky plugin shortcut in desktop library view.
+    plugin_selected: Option<egui::Id>,
     adding: Option<CustomGame>,
     prefix_choice: Option<(SteamId, egui::Id)>,
     /// Steam's non-Steam games being picked for import (shortcut, ticked).
@@ -964,6 +1076,7 @@ impl Extension for Library {
     fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
         self.preferred_copy = None;
         self.custom_selected = None;
+        self.plugin_selected = None;
         self.collections_view = None;
         self.dialog = None;
         self.reader = None;
@@ -1012,10 +1125,21 @@ impl Extension for Library {
                 self.pending = Some(action.to_string());
             }
             None => {
-                self.selected = arg.and_then(|a| a.parse().ok());
+                let parsed: Option<AppId> = arg.and_then(|a| a.parse().ok());
+                let plugin_key = parsed.and_then(|id| {
+                    self.visible_plugin_shortcuts_for(self.active_shortcut_owner())
+                        .find(|e| e.shortcut.app_id == id)
+                        .map(PluginShortcutEntry::key)
+                });
+                if let Some(key) = plugin_key {
+                    self.plugin_selected = Some(key);
+                    self.selected = None;
+                } else {
+                    self.selected = parsed;
+                }
                 // A plain details link must not retarget an earlier deferred install/verify.
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if self.selected.is_some() { self.pending = None; }
+                if self.selected.is_some() || self.plugin_selected.is_some() { self.pending = None; }
             }
         }
     }
@@ -1048,6 +1172,7 @@ impl Extension for Library {
             self.news_selection = None;
             self.cloud_hold = None;
             self.cloud_checked.clear();
+            self.clear_plugin_shortcuts();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 self.retire_account_prompts();
@@ -1149,10 +1274,14 @@ impl Extension for Library {
                 if self.account != Some(*steam_id) {
                     self.cancel_shortcut_dialogs();
                     self.custom_selected = None;
+                    self.plugin_selected = None;
                 }
                 self.account = Some(*steam_id);
                 if *steam_id != 0 && ctx.state.account != "demo" {
                     self.migrate_legacy_shortcuts(*steam_id);
+                    self.sync_plugin_shortcuts_live(*steam_id, true);
+                } else {
+                    self.clear_plugin_shortcuts();
                 }
                 self.collections_loaded = false;
                 self.send_cloud_settings(ctx);
@@ -1165,7 +1294,9 @@ impl Extension for Library {
             client::Event::LoggedOut { .. } => {
                 self.cancel_shortcut_dialogs();
                 self.custom_selected = None;
+                self.plugin_selected = None;
                 self.account = None;
+                self.clear_plugin_shortcuts();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
                     self.builds.clear();
@@ -1302,6 +1433,7 @@ impl Extension for Library {
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         let t = ctx.theme.clone();
         self.finish_uninstalls(ctx);
+        self.sync_plugin_shortcuts_for_ctx(ctx, false);
         if (!self.uninstalling.is_empty()
             || !ctx.state.moving.is_empty()
             || !ctx.state.backing_up.is_empty()
@@ -1331,17 +1463,18 @@ impl Extension for Library {
                 .resizable(false)
                 .frame(egui::Frame::new().fill(t.chrome).inner_margin(Margin { left: 12, right: 6, top: 14, bottom: 8 }))
                 .show(ui, |ui| self.sidebar(ui, &t, ctx));
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg)).show(ui, |ui| match (self.collections_view, self.custom_selected, self.selected) {
-                (Some(CollectionsView::Overview), _, _) => self.collections_overview(ui, &t, ctx),
-                (Some(CollectionsView::Detail(i)), _, _) => self.collection_detail(i, ui, &t, ctx),
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg)).show(ui, |ui| match (self.collections_view, self.custom_selected, self.plugin_selected, self.selected) {
+                (Some(CollectionsView::Overview), _, _, _) => self.collections_overview(ui, &t, ctx),
+                (Some(CollectionsView::Detail(i)), _, _, _) => self.collection_detail(i, ui, &t, ctx),
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                (Some(CollectionsView::Device(group)), _, _) => self.device_page(ui, &t, ctx, group),
-                (None, Some(i), _) => self.custom_page(i, ui, &t, ctx),
-                (None, None, Some(id)) => self.game_page(id, ui, &t, ctx),
-                (None, None, None) if self.news_view => self.news_feed_page(ui, &t, ctx),
-                (None, None, None) if self.hidden_only => self.hidden_games_page(ui, &t, ctx),
-                (None, None, None) if self.soundtracks_only => self.soundtracks_page(ui, &t, ctx),
-                (None, None, None) => self.home(ui, &t, ctx),
+                (Some(CollectionsView::Device(group)), _, _, _) => self.device_page(ui, &t, ctx, group),
+                (None, Some(i), _, _) => self.custom_page(i, ui, &t, ctx),
+                (None, None, Some(key), _) => self.plugin_shortcut_page(key, ui, &t, ctx),
+                (None, None, None, Some(id)) => self.game_page(id, ui, &t, ctx),
+                (None, None, None, None) if self.news_view => self.news_feed_page(ui, &t, ctx),
+                (None, None, None, None) if self.hidden_only => self.hidden_games_page(ui, &t, ctx),
+                (None, None, None, None) if self.soundtracks_only => self.soundtracks_page(ui, &t, ctx),
+                (None, None, None, None) => self.home(ui, &t, ctx),
             });
         }
         self.paint_drag_preview(ui, &t, ctx);
@@ -1462,6 +1595,7 @@ impl Extension for Library {
 
     fn tick(&mut self, ctx: &mut Ctx) {
         self.finish_uninstalls(ctx);
+        self.sync_plugin_shortcuts_for_ctx(ctx, false);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some((owner, deadline)) = self.deferred_update {
             // Wall clock includes time spent asleep. A backward jump can
@@ -1495,6 +1629,10 @@ impl Extension for Library {
         self.adding = None;
         self.editing_shortcut = None;
         self.custom_selected = None;
+        self.plugin_selected = None;
+        self.plugin_shortcuts.stamp = None;
+        self.plugin_shortcuts.last_checked = None;
+        self.plugin_shortcuts.last_loaded = None;
         self.importing = None;
         self.importing_rx = None;
         self.collections = saved.collections;
@@ -1728,6 +1866,7 @@ impl Library {
                         if !from_game {
                             self.selected = None;
                             self.custom_selected = None;
+                            self.plugin_selected = None;
                             self.collections_view = Some(CollectionsView::Detail(new_idx));
                         }
                     }
@@ -2139,6 +2278,7 @@ impl Library {
                 if !music {
                     self.selected = Some(id);
                     self.custom_selected = None;
+                    self.plugin_selected = None;
                     self.dialog = Some(Dialog::Uninstall);
                 }
             }
@@ -2607,6 +2747,7 @@ impl Library {
     fn return_home(&mut self) {
         self.selected = None;
         self.custom_selected = None;
+        self.plugin_selected = None;
         self.collections_view = None;
         self.hidden_only = false;
         self.soundtracks_only = false;
@@ -2622,6 +2763,7 @@ impl Library {
         }
         self.selected = None;
         self.custom_selected = None;
+        self.plugin_selected = None;
         self.collections_view = if self.collections_view == Some(CollectionsView::Overview) {
             None
         } else {
@@ -2706,7 +2848,10 @@ impl Library {
             let home = home_button(
                 ui,
                 t,
-                self.selected.is_none() && self.custom_selected.is_none() && self.collections_view.is_none(),
+                self.selected.is_none()
+                    && self.custom_selected.is_none()
+                    && self.plugin_selected.is_none()
+                    && self.collections_view.is_none(),
                 ui.available_width() - 46.0,
             );
             if home.clicked() {
@@ -2804,9 +2949,10 @@ impl Library {
         let items = self.filtered(ctx);
         let searching = !self.search.trim().is_empty();
         let shortcuts = self.matching_shortcuts();
+        let plugin_shortcuts = self.matching_plugin_shortcuts();
         let groups = self.sidebar_groups(&items, ctx, themes::LibraryGrouping::Installed, t!("Not installed"), !self.hide_collections);
         let mut all_keys: Vec<String> = groups.iter().map(|g| g.key.clone()).collect();
-        if !shortcuts.is_empty() {
+        if !shortcuts.is_empty() || !plugin_shortcuts.is_empty() {
             all_keys.push("sys:non_steam".into());
         }
         let total_groups = all_keys.len();
@@ -2904,16 +3050,18 @@ impl Library {
                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             self.selected = Some(id);
                             self.custom_selected = None;
+                            self.plugin_selected = None;
                             self.collections_view = None;
                         }
                     }
                 });
                 ui.add_space(8.0);
             }
-            if !shortcuts.is_empty() {
+            let non_steam_total = shortcuts.len() + plugin_shortcuts.len();
+            if non_steam_total > 0 {
                 let key = "sys:non_steam";
                 let mut open = self.is_group_open(ui, key, searching);
-                let hresp = sidebar_group_header(ui, t, t!("Non-Steam"), shortcuts.len(), open, ui.available_width() - 6.0);
+                let hresp = sidebar_group_header(ui, t, t!("Non-Steam"), non_steam_total, open, ui.available_width() - 6.0);
                 if hresp.clicked() {
                     self.toggle_group(ui, key, searching);
                     open = !open;
@@ -2921,12 +3069,23 @@ impl Library {
                 group_context_menu(&hresp, None, total_groups, &mut group_act);
                 if open {
                     ui.add_space(2.0);
+                    for (pkey, pname) in &plugin_shortcuts {
+                        let sel = self.plugin_selected == Some(*pkey);
+                        let r = ui.add(egui::Button::selectable(sel, w::text_medium(format!("{}   {}", icons::CONTROLLER, pname), 13.5, t.text_dim)).min_size(vec2(ui.available_width() - 6.0, 32.0)));
+                        if r.clicked() {
+                            self.plugin_selected = Some(*pkey);
+                            self.custom_selected = None;
+                            self.selected = None;
+                            self.collections_view = None;
+                        }
+                    }
                     for &i in &shortcuts {
                         let g = &self.custom[i];
                         let sel = self.custom_selected == Some(i);
                         let r = ui.add(egui::Button::selectable(sel, w::text_medium(format!("{}   {}", icons::CONTROLLER, g.name), 13.5, t.text_dim)).min_size(vec2(ui.available_width() - 6.0, 32.0)));
                         if r.clicked() {
                             self.custom_selected = Some(i);
+                            self.plugin_selected = None;
                             self.selected = None;
                             self.collections_view = None;
                         }
@@ -3045,6 +3204,7 @@ impl Library {
                         ctx.toast(t!("{name} was added to your library", name = self.custom[index].name));
                     }
                     self.custom_selected = Some(index);
+                    self.plugin_selected = None;
                     self.selected = None;
                     self.collections_view = None;
                     self.adding = None;
@@ -3546,6 +3706,7 @@ impl Library {
         } else if let Some(id) = open_game {
             self.selected = Some(id);
             self.custom_selected = None;
+            self.plugin_selected = None;
             self.collections_view = None;
         }
     }
@@ -3563,6 +3724,7 @@ impl Library {
         self.pending_preferred_copy = None;
         self.cancel_shortcut_dialogs();
         self.custom_selected = None;
+        self.plugin_selected = None;
         self.selected = None;
     }
 
@@ -3619,6 +3781,270 @@ impl Library {
         }).collect();
         crate::bigpicture::search_rank::ranked_shortcut_indices(&self.search,
             labels.iter().map(|(i, name, label)| (*i, *name, label.as_str())))
+    }
+
+    fn plugin_shortcuts_config_root(&self) -> Option<PathBuf> {
+        if let Some(root) = &self.plugin_shortcuts.config_root_override {
+            return Some(root.clone());
+        }
+        #[cfg(not(test))]
+        {
+            Some(client::store::config_dir())
+        }
+        #[cfg(test)]
+        {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_plugin_shortcuts_config_root(&mut self, root: PathBuf) {
+        self.plugin_shortcuts.config_root_override = Some(root);
+        self.plugin_shortcuts.stamp = None;
+        self.plugin_shortcuts.last_checked = None;
+        self.plugin_shortcuts.last_loaded = None;
+    }
+
+    fn clear_plugin_shortcuts(&mut self) {
+        self.plugin_shortcuts.owner = None;
+        self.plugin_shortcuts.stamp = None;
+        self.plugin_shortcuts.last_checked = None;
+        self.plugin_shortcuts.last_loaded = None;
+        self.plugin_shortcuts.entries.clear();
+        self.plugin_selected = None;
+    }
+
+    /// Replace the live in-memory projection of plugin shortcuts for `owner`.
+    /// Strictly read-only with respect to Steam's `shortcuts.vdf` and Aurora's
+    /// persisted `Saved::custom` store: removals in the snapshot disappear live.
+    pub(crate) fn apply_plugin_shortcuts_snapshot(
+        &mut self,
+        owner: SteamId,
+        snapshot: Vec<(local::shortcuts::Shortcut, local::shortcuts::ShortcutOrigin)>,
+    ) {
+        if owner == 0 {
+            self.clear_plugin_shortcuts();
+            return;
+        }
+        let mut seen_ids = HashSet::new();
+        let mut entries = Vec::new();
+        for (shortcut, origin) in snapshot {
+            let valid_origin = matches!(
+                &origin,
+                local::shortcuts::ShortcutOrigin::Plugin { source_plugin, .. } if !source_plugin.is_empty()
+            );
+            if !valid_origin
+                || shortcut.app_id <= 0x8000_0000
+                || shortcut.name.trim().is_empty()
+                || shortcut.exe.trim().is_empty()
+                || !seen_ids.insert(shortcut.app_id)
+            {
+                continue;
+            }
+            entries.push(PluginShortcutEntry { owner, shortcut, origin });
+        }
+        self.plugin_shortcuts.owner = Some(owner);
+        self.plugin_shortcuts.entries = entries;
+        self.plugin_shortcuts
+            .custom_covers
+            .retain(|&(entry_owner, app_id), _| entry_owner != owner || seen_ids.contains(&app_id));
+        if let Some(selected) = self.plugin_selected
+            && !self
+                .visible_plugin_shortcuts_for(self.active_shortcut_owner())
+                .any(|entry| entry.key() == selected)
+        {
+            self.plugin_selected = None;
+        }
+    }
+
+    fn sync_plugin_shortcuts_live(&mut self, owner: SteamId, force: bool) {
+        if owner == 0 {
+            self.clear_plugin_shortcuts();
+            return;
+        }
+        let Some(root) = self.plugin_shortcuts_config_root() else {
+            if self.plugin_shortcuts.owner != Some(owner) {
+                self.clear_plugin_shortcuts();
+            }
+            return;
+        };
+        let owner_changed = self.plugin_shortcuts.owner != Some(owner);
+        let now = std::time::Instant::now();
+        if !force
+            && !owner_changed
+            && self
+                .plugin_shortcuts
+                .last_checked
+                .is_some_and(|at| now.duration_since(at) < PLUGIN_SHORTCUT_POLL_INTERVAL)
+        {
+            return;
+        }
+        let stamp = PluginShortcutFileStamp::probe(&root, owner);
+        self.plugin_shortcuts.last_checked = Some(now);
+        let revalidate = stamp.exists
+            && self
+                .plugin_shortcuts
+                .last_loaded
+                .is_none_or(|at| now.duration_since(at) >= PLUGIN_SHORTCUT_REVALIDATE_INTERVAL);
+        if !force && !owner_changed && self.plugin_shortcuts.stamp.as_ref() == Some(&stamp) && !revalidate {
+            return;
+        }
+        let loaded = local::shortcuts::load_plugin_shortcuts(&root, owner);
+        self.apply_plugin_shortcuts_snapshot(owner, loaded);
+        self.plugin_shortcuts.stamp = Some(stamp);
+        self.plugin_shortcuts.last_loaded = Some(now);
+    }
+
+    fn sync_plugin_shortcuts_for_ctx(&mut self, ctx: &Ctx, force: bool) {
+        if ctx.state.account == "demo" {
+            self.clear_plugin_shortcuts();
+            return;
+        }
+        if ctx.state.steam_id != 0 && self.account.is_some_and(|a| a != ctx.state.steam_id) {
+            return;
+        }
+        let owner = if ctx.state.steam_id != 0 {
+            ctx.state.steam_id
+        } else {
+            self.active_shortcut_owner().unwrap_or(0)
+        };
+        if owner == 0 {
+            self.clear_plugin_shortcuts();
+            return;
+        }
+        self.sync_plugin_shortcuts_live(owner, force);
+    }
+
+    fn visible_plugin_shortcuts_for(&self, owner: Option<SteamId>) -> impl Iterator<Item = &PluginShortcutEntry> + '_ {
+        let active_owner = owner.filter(|&id| id != 0);
+        let matches_owner = active_owner.is_some() && self.plugin_shortcuts.owner == active_owner;
+        self.plugin_shortcuts.entries.iter().filter(move |entry| {
+            if !matches_owner || Some(entry.owner) != active_owner {
+                return false;
+            }
+            // User-created or VDF-imported shortcuts always remain user-controlled
+            // and take precedence over a plugin shortcut sharing an app ID or target.
+            !self.custom.iter().any(|c| {
+                self.shortcut_owned_by(c, active_owner)
+                    && (c.steam_app_id == Some(entry.shortcut.app_id) || c.already_imported(&entry.shortcut))
+            })
+        })
+    }
+
+    fn matching_plugin_shortcuts(&self) -> Vec<(egui::Id, String)> {
+        let visible: Vec<_> = self
+            .visible_plugin_shortcuts_for(self.active_shortcut_owner())
+            .map(|entry| (entry.key(), entry.display_name(), entry.shortcut.app_id))
+            .collect();
+        if self.search.trim().is_empty() {
+            return visible.into_iter().map(|(key, name, _)| (key, name)).collect();
+        }
+        let labels: Vec<_> = visible
+            .iter()
+            .enumerate()
+            .map(|(i, (_, name, id))| (i, name.as_str(), format!("ID {id} · {name}")))
+            .collect();
+        let order = crate::bigpicture::search_rank::ranked_shortcut_indices(
+            &self.search,
+            labels.iter().map(|(i, name, label)| (*i, *name, label.as_str())),
+        );
+        order
+            .into_iter()
+            .map(|i| (visible[i].0, visible[i].1.clone()))
+            .collect()
+    }
+
+    fn plugin_shortcut_cover_url(&self, entry: &PluginShortcutEntry) -> Option<String> {
+        if let Some(override_path) = self
+            .plugin_shortcuts
+            .custom_covers
+            .get(&(entry.owner, entry.shortcut.app_id))
+        {
+            return local::shortcuts::resolve_cover_url(override_path.as_deref());
+        }
+        let from_icon = local::shortcuts::resolve_cover_url(
+            (!entry.shortcut.icon.trim().is_empty()).then_some(entry.shortcut.icon.as_str()),
+        );
+        #[cfg(not(test))]
+        {
+            from_icon.or_else(|| props::custom_art(entry.shortcut.app_id, "capsule"))
+        }
+        #[cfg(test)]
+        {
+            from_icon
+        }
+    }
+
+    fn effective_plugin_launch_options(&self, entry: &PluginShortcutEntry) -> String {
+        if !entry.shortcut.launch_options.is_empty() {
+            entry.shortcut.launch_options.clone()
+        } else {
+            self.games
+                .get(&entry.shortcut.app_id)
+                .map(|g| g.args.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    fn resolve_custom_shortcut_launch(&self, game: &CustomGame) -> ResolvedShortcutLaunch {
+        let steam_app_id = game.steam_app_id.filter(|&id| id != 0);
+        ResolvedShortcutLaunch {
+            key: game.key(),
+            exe: game.exe.clone(),
+            launch_options: game.args.clone(),
+            start_dir: game.start_dir.clone(),
+            steam_app_id,
+            compat_tool: steam_app_id.and_then(client::app_proton),
+            is_plugin: false,
+            source_plugin: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            plugin_wrappers: game.plugin_wrappers,
+        }
+    }
+
+    fn resolve_plugin_shortcut_launch(&self, entry: &PluginShortcutEntry) -> ResolvedShortcutLaunch {
+        let app_id = entry.shortcut.app_id;
+        ResolvedShortcutLaunch {
+            key: entry.key(),
+            exe: entry.shortcut.exe.clone(),
+            launch_options: self.effective_plugin_launch_options(entry),
+            start_dir: entry.shortcut.start_dir.clone(),
+            steam_app_id: Some(app_id),
+            compat_tool: client::app_proton(app_id),
+            is_plugin: true,
+            source_plugin: entry.source_plugin().map(str::to_owned),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            plugin_wrappers: self.game_plugin_wrappers(app_id),
+        }
+    }
+
+    pub(crate) fn resolve_shortcut_launch_by_key(&self, key: egui::Id) -> Option<ResolvedShortcutLaunch> {
+        if let Some(game) = self
+            .custom
+            .iter()
+            .find(|g| self.shortcut_belongs_to_active_account(g) && g.key() == key)
+        {
+            return Some(self.resolve_custom_shortcut_launch(game));
+        }
+        self.visible_plugin_shortcuts_for(self.active_shortcut_owner())
+            .find(|entry| entry.key() == key)
+            .map(|entry| self.resolve_plugin_shortcut_launch(entry))
+    }
+
+    pub(crate) fn resolve_shortcut_launch_by_app_id(&self, app_id: AppId) -> Option<ResolvedShortcutLaunch> {
+        if app_id == 0 {
+            return None;
+        }
+        if let Some(game) = self
+            .custom
+            .iter()
+            .find(|g| self.shortcut_belongs_to_active_account(g) && g.steam_app_id == Some(app_id))
+        {
+            return Some(self.resolve_custom_shortcut_launch(game));
+        }
+        self.visible_plugin_shortcuts_for(self.active_shortcut_owner())
+            .find(|entry| entry.shortcut.app_id == app_id)
+            .map(|entry| self.resolve_plugin_shortcut_launch(entry))
     }
 
     pub(crate) fn add_bp_program(&mut self, owner: SteamId, path: &std::path::Path) -> Result<egui::Id, &'static str> {
@@ -3684,7 +4110,7 @@ impl Library {
     /// Narrow read-only view for local plugin metadata. Never backfill
     /// shortcuts or expose the launch command, account or filesystem paths.
     pub(crate) fn imported_shortcut_names(&self, owner: SteamId) -> impl Iterator<Item = (AppId, &str)> + '_ {
-        self.custom.iter().filter_map(move |game| {
+        let user_rows = self.custom.iter().filter_map(move |game| {
             let id = game.steam_app_id?;
             (owner != 0
                 && self.account == Some(owner)
@@ -3692,7 +4118,15 @@ impl Library {
                 && game.visible_import_owner == Some(owner)
                 && self.visible_to_plugins(id))
                 .then_some((id, game.name.as_str()))
-        })
+        });
+        let plugin_rows = self
+            .visible_plugin_shortcuts_for((owner != 0 && self.account == Some(owner)).then_some(owner))
+            .filter_map(move |entry| {
+                let id = entry.shortcut.app_id;
+                self.visible_to_plugins(id)
+                    .then_some((id, entry.shortcut.name.as_str()))
+            });
+        user_rows.chain(plugin_rows)
     }
 
     pub(crate) fn visible_to_plugins(&self, id: AppId) -> bool {
@@ -3720,7 +4154,10 @@ impl Library {
     }
 
     pub(crate) fn shortcut_count(&self) -> usize {
-        self.custom.iter().filter(|g| self.shortcut_belongs_to_active_account(g)).count()
+        let owner = self.active_shortcut_owner();
+        let custom_count = self.custom.iter().filter(|g| self.shortcut_owned_by(g, owner)).count();
+        let plugin_count = self.visible_plugin_shortcuts_for(owner).count();
+        custom_count + plugin_count
     }
 
     pub(crate) fn shortcut_rows(&mut self, ctx: &Ctx) -> Vec<ShortcutRow> {
@@ -3730,13 +4167,27 @@ impl Library {
         if ctx.state.steam_id != 0 && self.account.is_some_and(|a| a != ctx.state.steam_id) {
             return Vec::new();
         }
+        self.sync_plugin_shortcuts_for_ctx(ctx, false);
         let owner = if ctx.state.steam_id != 0 {
             Some(ctx.state.steam_id)
         } else {
             self.active_shortcut_owner()
         };
         let running = self.running_shortcuts.lock().unwrap();
-        self.custom
+        // Emit live plugin shortcuts before user-managed `self.custom` entries so
+        // Big Picture import/create focus receipts (which append to `self.custom`
+        // and index at `first_new` / `.last()`) remain exact.
+        let plugin_rows = self.visible_plugin_shortcuts_for(owner).map(|entry| {
+            let key = entry.key();
+            ShortcutRow {
+                key,
+                name: entry.display_name(),
+                running: running.contains_key(&key),
+                custom_cover: self.plugin_shortcut_cover_url(entry),
+            }
+        });
+        let custom_rows = self
+            .custom
             .iter()
             .filter(|g| self.shortcut_owned_by(g, owner))
             .map(|g| {
@@ -3747,8 +4198,8 @@ impl Library {
                     running: running.contains_key(&key),
                     custom_cover: local::shortcuts::resolve_cover_url(g.custom_cover.as_deref()),
                 }
-            })
-            .collect()
+            });
+        plugin_rows.chain(custom_rows).collect()
     }
 
     /// Set, change, or clear (`None` / empty) a custom cover image path for an
@@ -3756,20 +4207,35 @@ impl Library {
     /// metadata; never mutates Steam's `shortcuts.vdf`.
     pub(crate) fn set_shortcut_cover(&mut self, key: egui::Id, raw_path: Option<&str>) -> Result<Option<String>, &'static str> {
         let owner = self.active_shortcut_owner();
-        let entry = self
-            .custom
-            .iter_mut()
-            .find(|g| match owner {
+        if let Some(index) = self.custom.iter().position(|g| {
+            let owned = match owner {
                 Some(acct) => g.owner_account_id == Some(acct),
                 None => g.owner_account_id.is_none(),
-            } && g.key() == key)
-            .ok_or(t!("No matching games"))?;
-        let next = match raw_path {
-            None => None,
-            Some(raw) => local::shortcuts::validate_cover_path(raw)?.map(|p| p.to_string_lossy().into_owned()),
-        };
-        entry.custom_cover = next.clone();
-        Ok(next)
+            };
+            owned && g.key() == key
+        }) {
+            let next = match raw_path {
+                None => None,
+                Some(raw) => local::shortcuts::validate_cover_path(raw)?.map(|p| p.to_string_lossy().into_owned()),
+            };
+            self.custom[index].custom_cover = next.clone();
+            return Ok(next);
+        }
+        let plugin_target = self
+            .visible_plugin_shortcuts_for(owner)
+            .find(|e| e.key() == key)
+            .map(|e| (e.owner, e.shortcut.app_id));
+        if let Some((entry_owner, app_id)) = plugin_target {
+            let next = match raw_path {
+                None => None,
+                Some(raw) => local::shortcuts::validate_cover_path(raw)?.map(|p| p.to_string_lossy().into_owned()),
+            };
+            self.plugin_shortcuts
+                .custom_covers
+                .insert((entry_owner, app_id), next.clone());
+            return Ok(next);
+        }
+        Err(t!("No matching games"))
     }
 
     pub(crate) fn running_shortcuts(&self) -> Vec<RunningShortcut> {
@@ -3850,26 +4316,38 @@ impl Library {
     fn launch_shortcut(&mut self, key: egui::Id, ctx: &egui::Context) -> Result<(), String> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SERIAL: AtomicU64 = AtomicU64::new(1);
-        let game = self
-            .custom
-            .iter()
-            .find(|g| self.shortcut_belongs_to_active_account(g) && g.key() == key)
+        let resolved = self
+            .resolve_shortcut_launch_by_key(key)
             .ok_or_else(|| t!("No matching games").to_string())?;
         if self.running_shortcuts.lock().unwrap().contains_key(&key) {
             return Err(t!("Running").to_string());
         }
+        tracing::debug!(
+            app_id = ?resolved.steam_app_id,
+            compat_tool = resolved.compat_tool.as_deref(),
+            is_plugin = resolved.is_plugin,
+            source_plugin = resolved.source_plugin.as_deref(),
+            "Launching non-Steam shortcut"
+        );
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let child = game.plugin_wrappers.attach(client::LaunchArgs::user(&game.args))
-            .start_non_steam_with_wrappers(&game.exe, game.steam_app_id, &game.start_dir)?;
+        let child = resolved
+            .plugin_wrappers
+            .attach(client::LaunchArgs::user(&resolved.launch_options))
+            .start_non_steam_with_wrappers(&resolved.exe, resolved.steam_app_id, &resolved.start_dir)?;
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let child = client::spawn_non_steam(&game.exe, &game.args, game.steam_app_id, &game.start_dir)?;
+        let child = client::spawn_non_steam(
+            &resolved.exe,
+            &resolved.launch_options,
+            resolved.steam_app_id,
+            &resolved.start_dir,
+        )?;
         let Some(child) = child else {
             return Ok(()); // Windows shell launches can have no process handle.
         };
         let launch = RunningShortcut {
             launch_id: SERIAL.fetch_add(1, Ordering::Relaxed),
             pid: child.id(),
-            app_id: game.steam_app_id.filter(|&id| id != 0),
+            app_id: resolved.steam_app_id.filter(|&id| id != 0),
         };
         let running = self.running_shortcuts.clone();
         running.lock().unwrap().insert(key, launch);
@@ -3887,6 +4365,61 @@ impl Library {
             ctx.request_repaint();
         });
         Ok(())
+    }
+
+    fn plugin_shortcut_page(&mut self, key: egui::Id, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        let Some(entry) = self
+            .visible_plugin_shortcuts_for(self.active_shortcut_owner())
+            .find(|e| e.key() == key)
+            .cloned()
+        else {
+            self.plugin_selected = None;
+            return;
+        };
+        let resolved = self.resolve_plugin_shortcut_launch(&entry);
+        let cover_url = self.plugin_shortcut_cover_url(&entry);
+        let display_name = entry.display_name();
+        ui.add_space(28.0);
+        w::centered(ui, 900.0, 32.0, |ui| {
+            if let Some(cover_url) = cover_url {
+                let (rect, _) = ui.allocate_exact_size(vec2(160.0, 240.0), egui::Sense::hover());
+                if !w::paint_cover(ui, rect, &cover_url, t.corner()) {
+                    ui.painter().rect_filled(rect, t.corner(), t.raised);
+                }
+                ui.add_space(12.0);
+            }
+            let badge = resolved.source_plugin.as_deref().unwrap_or(t!("Non-Steam game"));
+            w::pill(ui, badge, t.text_dim, t.raised);
+            ui.label(w::text_bold(&display_name, 32.0, t.text));
+            ui.label(w::text(&resolved.exe, 13.0, t.text_faint).monospace());
+            if !resolved.start_dir.is_empty() {
+                ui.label(w::text(format!("{} · {}", t!("Working directory"), resolved.start_dir), 13.0, t.text_dim));
+            }
+            if let Some(compat) = resolved.compat_tool.as_deref() {
+                ui.label(w::text(format!("{} · {}", t!("Compatibility"), compat), 13.0, t.text_dim));
+            }
+            ui.add_space(16.0);
+            ui.horizontal_wrapped(|ui| {
+                let running = self.running_shortcuts.lock().unwrap().contains_key(&key);
+                let label = if running { t!("Running") } else { t!("Play") };
+                if w::button(ui, t, Some(icons::PLAY), label, w::Kind::Play, w::Size::Lg).clicked()
+                    && !running && let Err(e) = self.request_shortcut(key, ui.ctx(), ctx)
+                {
+                    ctx.toast(format_shortcut_error(&e));
+                }
+                if let Some(dir) = std::path::Path::new(resolved.exe.trim().trim_matches('"')).parent() {
+                    if w::button(ui, t, Some(icons::FOLDER), t!("Browse local files"), w::Kind::Secondary, w::Size::Lg).clicked() {
+                        local::open_folder(dir);
+                    }
+                }
+                #[cfg(not(windows))]
+                if let Some(pfx) = client::non_steam_compat_data(&resolved.exe, resolved.steam_app_id) {
+                    if w::button(ui, t, Some(icons::FOLDER), t!("Browse Proton prefix"), w::Kind::Secondary, w::Size::Lg).clicked() {
+                        local::open_folder(&pfx);
+                    }
+                }
+            });
+        });
     }
 
     fn custom_page(&mut self, i: usize, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
@@ -5408,10 +5941,35 @@ impl Library {
         }
     }
 
-    /// Play, stop, update or change download state from Big Picture.
+    /// Play, stop, update or change download state from Big Picture / Decky `RunGame`.
     pub(crate) fn run_main_action(&mut self, ctx: &mut Ctx, id: AppId) {
         let installed = ctx.local.games.iter().find(|g| g.app_id == id).cloned();
+        if installed.is_none()
+            && !ctx.state.apps.as_ref().is_some_and(|a| a.contains_key(&id))
+            && self.try_run_shortcut_by_app_id(ctx, id)
+        {
+            return;
+        }
         self.run_copy_action(ctx, id, installed);
+    }
+
+    fn try_run_shortcut_by_app_id(&mut self, ctx: &mut Ctx, id: AppId) -> bool {
+        if id == 0 || ctx.state.account == "demo" {
+            return false;
+        }
+        if ctx.state.steam_id != 0 && self.account.is_some_and(|a| a != ctx.state.steam_id) {
+            return false;
+        }
+        self.sync_plugin_shortcuts_for_ctx(ctx, true);
+        let Some(resolved) = self.resolve_shortcut_launch_by_app_id(id) else {
+            return false;
+        };
+        let egui_ctx = self.egui.clone().unwrap_or_default();
+        if let Err(error) = self.request_shortcut(resolved.key, &egui_ctx, ctx) {
+            tracing::warn!(app_id = id, "Shortcut launch via run_main_action failed");
+            ctx.toast(format_shortcut_error(&error));
+        }
+        true
     }
 
     pub(crate) fn run_copy_action(&mut self, ctx: &mut Ctx, id: AppId, installed: Option<InstalledGame>) {
@@ -5446,8 +6004,7 @@ impl Library {
         }
     }
 
-    /// Used by the handheld install view and its tests.
-    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    /// Used by the handheld install/manage/menu views and their tests.
     pub(crate) fn launch_dialog_pending(&self) -> bool {
         self.launch_dialog_pending_for(false)
     }
@@ -6798,6 +7355,7 @@ impl Library {
 impl crate::theme_renderer::LibraryHost for Library {
     fn is_detail_open(&self) -> bool {
         self.custom_selected.is_some()
+            || self.plugin_selected.is_some()
             || self.selected.is_some()
             || self.collections_view.is_some()
             || self.news_view
@@ -6814,17 +7372,18 @@ impl crate::theme_renderer::LibraryHost for Library {
     }
 
     fn render_detail(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        match (self.collections_view, self.custom_selected, self.selected) {
-            (Some(CollectionsView::Overview), _, _) => self.collections_overview(ui, t, ctx),
-            (Some(CollectionsView::Detail(i)), _, _) => self.collection_detail(i, ui, t, ctx),
+        match (self.collections_view, self.custom_selected, self.plugin_selected, self.selected) {
+            (Some(CollectionsView::Overview), _, _, _) => self.collections_overview(ui, t, ctx),
+            (Some(CollectionsView::Detail(i)), _, _, _) => self.collection_detail(i, ui, t, ctx),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            (Some(CollectionsView::Device(group)), _, _) => self.device_page(ui, t, ctx, group),
-            (None, Some(i), _) => self.custom_page(i, ui, t, ctx),
-            (None, None, Some(id)) => self.game_page(id, ui, t, ctx),
-            (None, None, None) if self.news_view => self.news_feed_page(ui, t, ctx),
-            (None, None, None) if self.hidden_only => self.hidden_games_page(ui, t, ctx),
-            (None, None, None) if self.soundtracks_only => self.soundtracks_page(ui, t, ctx),
-            (None, None, None) => {}
+            (Some(CollectionsView::Device(group)), _, _, _) => self.device_page(ui, t, ctx, group),
+            (None, Some(i), _, _) => self.custom_page(i, ui, t, ctx),
+            (None, None, Some(key), _) => self.plugin_shortcut_page(key, ui, t, ctx),
+            (None, None, None, Some(id)) => self.game_page(id, ui, t, ctx),
+            (None, None, None, None) if self.news_view => self.news_feed_page(ui, t, ctx),
+            (None, None, None, None) if self.hidden_only => self.hidden_games_page(ui, t, ctx),
+            (None, None, None, None) if self.soundtracks_only => self.soundtracks_page(ui, t, ctx),
+            (None, None, None, None) => {}
         }
     }
 
@@ -6995,9 +7554,10 @@ impl crate::theme_renderer::LibraryHost for Library {
         let items = self.filtered(ctx);
         let searching = !self.search.trim().is_empty();
         let shortcuts = self.matching_shortcuts();
+        let plugin_shortcuts = self.matching_plugin_shortcuts();
         let groups = self.sidebar_groups(&items, ctx, group_by, t!("All games"), !self.hide_collections && group_headers);
         let mut all_keys: Vec<String> = groups.iter().map(|g| g.key.clone()).collect();
-        if !shortcuts.is_empty() {
+        if !shortcuts.is_empty() || !plugin_shortcuts.is_empty() {
             all_keys.push("sys:non_steam".into());
         }
         let total_groups = all_keys.len();
@@ -7130,13 +7690,15 @@ impl crate::theme_renderer::LibraryHost for Library {
                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             self.selected = Some(id);
                             self.custom_selected = None;
+                            self.plugin_selected = None;
                             self.collections_view = None;
                         }
                     }
                 });
                 ui.add_space(6.0);
             }
-            if !shortcuts.is_empty() {
+            let non_steam_total = shortcuts.len() + plugin_shortcuts.len();
+            if non_steam_total > 0 {
                 let key = "sys:non_steam";
                 let mut open = true;
                 if group_headers {
@@ -7151,17 +7713,28 @@ impl crate::theme_renderer::LibraryHost for Library {
                     group_context_menu(&hresp, None, total_groups, &mut group_act);
                     ui.painter().rect_filled(hrect, CornerRadius::ZERO, w::mix(t.raised.gamma_multiply(0.45), t.surface_hover.gamma_multiply(0.55), hhover));
                     let mark = if open { "−" } else { "+" };
-                    let suffix = if show_counts { format!(" ({})", shortcuts.len()) } else { String::new() };
+                    let suffix = if show_counts { format!(" ({})", non_steam_total) } else { String::new() };
                     let label = format!("{mark} {}{suffix}", t!("Non-Steam").to_uppercase());
                     ui.painter().text(pos2(hrect.left() + 4.0, hrect.center().y), Align2::LEFT_CENTER, label, w::font(11.5), w::mix(t.text_dim, t.text, hhover));
                 }
                 if open {
+                    for (pkey, pname) in &plugin_shortcuts {
+                        let sel = self.plugin_selected == Some(*pkey);
+                        let r = ui.add(egui::Button::selectable(sel, w::text(format!("{}  {}", icons::CONTROLLER, pname), fs, t.text)).min_size(vec2(ui.available_width() - 4.0, row_h)));
+                        if r.clicked() {
+                            self.plugin_selected = Some(*pkey);
+                            self.custom_selected = None;
+                            self.selected = None;
+                            self.collections_view = None;
+                        }
+                    }
                     for &i in &shortcuts {
                         let g = &self.custom[i];
                         let sel = self.custom_selected == Some(i);
                         let r = ui.add(egui::Button::selectable(sel, w::text(format!("{}  {}", icons::CONTROLLER, g.name), fs, t.text)).min_size(vec2(ui.available_width() - 4.0, row_h)));
                         if r.clicked() {
                             self.custom_selected = Some(i);
+                            self.plugin_selected = None;
                             self.selected = None;
                             self.collections_view = None;
                         }
@@ -9667,4 +10240,508 @@ fn c05_05_format_generic_io_error_translates_os_errors_and_redacts_paths() {
         format_generic_io_error("Cover image file not found."),
         i18n::tr_dyn("Cover image file not found.")
     );
+}
+
+#[cfg(test)]
+mod w93_a2_plugin_shortcut_tests {
+    use super::*;
+
+    fn sample_vdf(app_id: u32, name: &str, exe: &str) -> Vec<u8> {
+        let mut bytes = b"\x00shortcuts\x00\x000\x00\x02appid\x00".to_vec();
+        bytes.extend_from_slice(&app_id.to_le_bytes());
+        for (k, v) in [
+            ("AppName", name),
+            ("Exe", exe),
+            ("StartDir", "/synthetic-vdf"),
+            ("LaunchOptions", "--from-vdf"),
+        ] {
+            bytes.push(0x01);
+            bytes.extend_from_slice(k.as_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(v.as_bytes());
+            bytes.push(0);
+        }
+        bytes.extend_from_slice(&[0x08, 0x08, 0x08]);
+        bytes
+    }
+
+    fn plugin_row(
+        app_id: u32,
+        name: &str,
+        exe: &str,
+        start_dir: &str,
+        launch_options: &str,
+        icon: &str,
+        plugin: &str,
+    ) -> (local::shortcuts::Shortcut, local::shortcuts::ShortcutOrigin) {
+        (
+            local::shortcuts::Shortcut {
+                name: name.into(),
+                exe: exe.into(),
+                start_dir: start_dir.into(),
+                launch_options: launch_options.into(),
+                icon: icon.into(),
+                hidden: false,
+                app_id,
+            },
+            local::shortcuts::ShortcutOrigin::Plugin {
+                source_plugin: plugin.into(),
+                desktop_entry: String::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn w93_a2_plugin_shortcuts_merge_with_vdf_without_mutating_shortcuts_vdf() {
+        const RAW_ACCT: u32 = 93_000_101;
+        const VDF_APP_ID: u32 = 0x8d00_0001;
+        const EMU_APP_ID: u32 = 0x8100_0010;
+        const STORE_APP_ID: u32 = 0x8100_0020;
+
+        let dir = tempfile::tempdir().unwrap();
+        let vdf_path = dir
+            .path()
+            .join("userdata")
+            .join(RAW_ACCT.to_string())
+            .join("config")
+            .join("shortcuts.vdf");
+        std::fs::create_dir_all(vdf_path.parent().unwrap()).unwrap();
+        let original_vdf = sample_vdf(VDF_APP_ID, "User VDF Game", "/synthetic/vdf-game");
+        std::fs::write(&vdf_path, &original_vdf).unwrap();
+        let original_mtime = std::fs::metadata(&vdf_path).unwrap().modified().unwrap();
+
+        let owner = model::account_to_steam_id(RAW_ACCT);
+        let mut state = client::State::default();
+        let login = client::Event::LoggedIn { steam_id: owner, account: "acct_w93".into() };
+        state.apply(&login);
+        let local = local::LocalState {
+            steam_root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+
+        let mut library = Library::default();
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.on_event(&login, &mut ctx);
+            let discovered = library.steam_shortcuts(&ctx);
+            assert_eq!(discovered.len(), 1);
+            assert_eq!(library.import_shortcuts(vec![discovered[0].0.clone()]), 1);
+        }
+
+        // Apply live plugin snapshot including valid plugin rows, an unattributed row,
+        // and a row colliding with the user's VDF app_id (user row must win).
+        let mut snapshot = vec![
+            plugin_row(
+                EMU_APP_ID,
+                "Zelda: BotW",
+                "/usr/bin/eden",
+                "/home/odin/roms",
+                r#"MANGOHUD=1 %command% --rom "/sd/roms/zelda.nsp""#,
+                "",
+                "Armada Emulation",
+            ),
+            plugin_row(
+                STORE_APP_ID,
+                "Genshin Impact",
+                "/home/odin/Armada/genshin.apk",
+                "/home/odin/Armada",
+                "ANDROID_SCALE=1 %command% --fullscreen",
+                "",
+                "Armada Store",
+            ),
+            (
+                local::shortcuts::Shortcut {
+                    name: "Unattributed Junk".into(),
+                    exe: "/usr/bin/bad".into(),
+                    app_id: 0x8100_0099,
+                    ..Default::default()
+                },
+                local::shortcuts::ShortcutOrigin::Unattributed,
+            ),
+            plugin_row(
+                VDF_APP_ID,
+                "Colliding Plugin Name",
+                "/usr/bin/collide",
+                "",
+                "",
+                "",
+                "Armada Store",
+            ),
+        ];
+        // Duplicate app_id within snapshot should also be deduplicated cleanly.
+        snapshot.push(plugin_row(
+            EMU_APP_ID,
+            "Zelda Duplicate",
+            "/usr/bin/eden2",
+            "",
+            "",
+            "",
+            "Armada Emulation",
+        ));
+        library.apply_plugin_shortcuts_snapshot(owner, snapshot);
+
+        assert_eq!(library.shortcut_count(), 3);
+        assert_eq!(library.bp_shortcut_count_for(owner), Some(3));
+        assert_eq!(library.bp_shortcut_count_for(owner + 1), None);
+
+        {
+            let ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            let rows = library.shortcut_rows(&ctx);
+            let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+            // Plugin rows appear first, then user VDF rows so Big Picture import receipts stay exact.
+            assert_eq!(names, vec!["Zelda: BotW", "Genshin Impact", "User VDF Game"]);
+        }
+
+        // Search ranking across desktop plugin shortcuts works by name and ID.
+        library.search = "zelda".into();
+        let matched = library.matching_plugin_shortcuts();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].1, "Zelda: BotW");
+        library.search.clear();
+
+        // Decky appStore metadata projection sees both user VDF and visible plugin shortcuts,
+        // respecting hidden/private gates.
+        let mut names_for_plugins: Vec<(AppId, String)> = library
+            .imported_shortcut_names(owner)
+            .map(|(id, n)| (id, n.to_owned()))
+            .collect();
+        names_for_plugins.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            names_for_plugins,
+            vec![
+                (EMU_APP_ID, "Zelda: BotW".into()),
+                (STORE_APP_ID, "Genshin Impact".into()),
+                (VDF_APP_ID, "User VDF Game".into()),
+            ]
+        );
+        library.hidden.insert(STORE_APP_ID);
+        assert!(!library.imported_shortcut_names(owner).any(|(id, _)| id == STORE_APP_ID));
+        library.hidden.remove(&STORE_APP_ID);
+
+        // Persisted Saved::custom NEVER captures ephemeral plugin shortcuts.
+        let saved: Saved = serde_json::from_str(&library.save().unwrap()).unwrap();
+        assert_eq!(saved.custom.len(), 1);
+        assert_eq!(saved.custom[0].name, "User VDF Game");
+
+        // Steam's shortcuts.vdf is strictly read-only (zero byte/mtime modification).
+        assert_eq!(std::fs::read(&vdf_path).unwrap(), original_vdf);
+        assert_eq!(std::fs::metadata(&vdf_path).unwrap().modified().unwrap(), original_mtime);
+    }
+
+    #[test]
+    fn w93_a2_plugin_shortcut_launch_propagates_command_options_and_lepton_armada_compat_tool() {
+        const OWNER: SteamId = 76561198000093002;
+        const EMU_APP_ID: u32 = 0x8200_1001;
+        const LEPTON_APP_ID: u32 = 0x8200_1002;
+        const FALLBACK_OPT_ID: u32 = 0x8200_1003;
+
+        // Clean any prior global compat pin for these synthetic appids.
+        client::set_app_proton(EMU_APP_ID, None);
+        client::set_app_proton(LEPTON_APP_ID, Some("lepton_armada".into()));
+        client::set_app_proton(FALLBACK_OPT_ID, Some("lepton_armada".into()));
+
+        let mut library = Library::default();
+        library.account = Some(OWNER);
+        library.apply_plugin_shortcuts_snapshot(
+            OWNER,
+            vec![
+                plugin_row(
+                    EMU_APP_ID,
+                    "Metroid Prime",
+                    "/synthetic-nonexistent/eden",
+                    "/synthetic-nonexistent/roms",
+                    r#"MANGOHUD=1 %command% --rom "/sd/roms/prime.nsp""#,
+                    "",
+                    "Armada Emulation",
+                ),
+                plugin_row(
+                    LEPTON_APP_ID,
+                    "Honkai: Star Rail",
+                    "/synthetic-nonexistent/armada/hsr.apk",
+                    "/synthetic-nonexistent/armada",
+                    "LEPTON_RES=1080p %command% --android",
+                    "",
+                    "Armada Store",
+                ),
+                plugin_row(
+                    FALLBACK_OPT_ID,
+                    "Fallback Opts App",
+                    "/synthetic-nonexistent/armada/app.apk",
+                    "",
+                    "",
+                    "",
+                    "Armada Store",
+                ),
+            ],
+        );
+        // Simulate SetAppLaunchOptions fallback when plugin shortcut had empty launch_options.
+        library.set_game_launch_options(FALLBACK_OPT_ID, "ENV_A=1 %command% --from-game-settings".into());
+
+        // 1. Verify %command% + compatTool ("lepton_armada") propagation into ResolvedShortcutLaunch.
+        let emu = library.resolve_shortcut_launch_by_app_id(EMU_APP_ID).expect("emu shortcut resolved");
+        assert!(emu.is_plugin);
+        assert_eq!(emu.source_plugin.as_deref(), Some("Armada Emulation"));
+        assert_eq!(emu.exe, "/synthetic-nonexistent/eden");
+        assert_eq!(emu.start_dir, "/synthetic-nonexistent/roms");
+        assert_eq!(emu.launch_options, r#"MANGOHUD=1 %command% --rom "/sd/roms/prime.nsp""#);
+        assert_eq!(emu.steam_app_id, Some(EMU_APP_ID));
+        assert_eq!(emu.compat_tool, None);
+        assert_eq!(library.resolve_shortcut_launch_by_key(emu.key), Some(emu.clone()));
+
+        let lepton = library.resolve_shortcut_launch_by_app_id(LEPTON_APP_ID).expect("lepton shortcut resolved");
+        assert!(lepton.is_plugin);
+        assert_eq!(lepton.source_plugin.as_deref(), Some("Armada Store"));
+        assert_eq!(lepton.exe, "/synthetic-nonexistent/armada/hsr.apk");
+        assert_eq!(lepton.launch_options, "LEPTON_RES=1080p %command% --android");
+        assert_eq!(lepton.steam_app_id, Some(LEPTON_APP_ID));
+        assert_eq!(lepton.compat_tool.as_deref(), Some("lepton_armada"));
+
+        let fallback = library.resolve_shortcut_launch_by_app_id(FALLBACK_OPT_ID).expect("fallback shortcut resolved");
+        assert_eq!(fallback.launch_options, "ENV_A=1 %command% --from-game-settings");
+        assert_eq!(fallback.compat_tool.as_deref(), Some("lepton_armada"));
+
+        // 2. Verify RunGame entrypoint (`run_main_action`) routes plugin shortcuts through
+        //    request_shortcut -> launch_shortcut -> spawn_non_steam (not Steam Command::Launch).
+        let mut state = client::State::default();
+        state.steam_id = OWNER;
+        state.account = "acct_w93_launch".into();
+        let local = local::LocalState::default();
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.run_main_action(&mut ctx, LEPTON_APP_ID);
+        }
+        // Must NOT emit a Steam Command::Launch, and must surface the formatted non-Steam launch error
+        // for the synthetic nonexistent exe (proving launch_shortcut ran end-to-end).
+        assert!(commands.try_recv().is_err());
+        assert!(
+            actions.iter().any(|a| matches!(a, extensions::Action::Toast(msg) if !msg.is_empty())),
+            "expected shortcut launch toast from run_main_action, got {actions:?}"
+        );
+
+        // 3. Demo mode must refuse to launch plugin shortcuts via run_main_action.
+        actions.clear();
+        let mut demo_state = state.clone();
+        demo_state.account = "demo".into();
+        {
+            let mut ctx = Ctx::new(&demo_state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.run_main_action(&mut ctx, LEPTON_APP_ID);
+        }
+        assert!(actions.is_empty());
+        assert!(commands.try_recv().is_err());
+
+        // Cleanup global compat pins.
+        client::set_app_proton(LEPTON_APP_ID, None);
+        client::set_app_proton(FALLBACK_OPT_ID, None);
+    }
+
+    #[test]
+    fn w93_a2_plugin_shortcut_remove_disappears_live_and_isolates_accounts() {
+        const ACCT_A: SteamId = 76561198000093101;
+        const ACCT_B: SteamId = 76561198000093202;
+        const EMU_A: u32 = 0x8300_0001;
+        const STORE_B: u32 = 0x8300_0002;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cover_img = dir.path().join("emu_cover.png");
+        std::fs::write(&cover_img, b"\x89PNG\r\n\x1a\n").unwrap();
+        let vdf_path = dir.path().join("shortcuts.vdf");
+        let vdf_bytes = sample_vdf(0x8d00_9999, "User Manual", "/games/manual");
+        std::fs::write(&vdf_path, &vdf_bytes).unwrap();
+
+        let mut library = Library::default();
+        let mut state_a = client::State::default();
+        let login_a = client::Event::LoggedIn { steam_id: ACCT_A, account: "acct_a".into() };
+        state_a.apply(&login_a);
+        let local = local::LocalState::default();
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let egui = egui::Context::default();
+
+        {
+            let mut ctx = Ctx::new(&state_a, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.on_event(&login_a, &mut ctx);
+            library
+                .save_shortcut(CustomGame {
+                    name: "User Manual".into(),
+                    exe: "/games/manual".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        library.apply_plugin_shortcuts_snapshot(
+            ACCT_A,
+            vec![
+                plugin_row(EMU_A, "Emu A", "/usr/bin/emu", "", "%command% --a", "", "Armada Emulation"),
+                plugin_row(STORE_B, "Store B", "/usr/bin/store", "", "%command% --b", "", "Armada Store"),
+            ],
+        );
+        let key_a = library.resolve_shortcut_launch_by_app_id(EMU_A).unwrap().key;
+        let key_b = library.resolve_shortcut_launch_by_app_id(STORE_B).unwrap().key;
+        library.plugin_selected = Some(key_a);
+        library
+            .set_shortcut_cover(key_a, Some(&cover_img.to_string_lossy()))
+            .unwrap();
+        assert_eq!(library.shortcut_count(), 3);
+
+        // Simulate RemoveShortcut(EMU_A): snapshot now contains only STORE_B.
+        library.apply_plugin_shortcuts_snapshot(
+            ACCT_A,
+            vec![plugin_row(STORE_B, "Store B", "/usr/bin/store", "", "%command% --b", "", "Armada Store")],
+        );
+        assert_eq!(library.shortcut_count(), 2);
+        assert_eq!(library.bp_shortcut_count_for(ACCT_A), Some(2));
+        assert!(library.plugin_selected.is_none(), "removed plugin shortcut must clear selection");
+        assert!(library.resolve_shortcut_launch_by_app_id(EMU_A).is_none());
+        assert!(library.resolve_shortcut_launch_by_key(key_a).is_none());
+        assert!(library.launch_shortcut(key_a, &egui).is_err());
+        assert!(library.resolve_shortcut_launch_by_app_id(STORE_B).is_some());
+        assert!(!library.imported_shortcut_names(ACCT_A).any(|(id, _)| id == EMU_A));
+        assert!(library.imported_shortcut_names(ACCT_A).any(|(id, _)| id == STORE_B));
+        {
+            let ctx = Ctx::new(&state_a, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            let names: Vec<String> = library.shortcut_rows(&ctx).into_iter().map(|r| r.name).collect();
+            assert_eq!(names, vec!["Store B", "User Manual"]);
+        }
+
+        // Switching to Account B immediately clears Account A's plugin shortcuts.
+        let mut state_b = client::State::default();
+        let login_b = client::Event::LoggedIn { steam_id: ACCT_B, account: "acct_b".into() };
+        state_b.apply(&login_b);
+        {
+            let mut ctx = Ctx::new(&state_b, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.on_event(&login_b, &mut ctx);
+            assert_eq!(library.shortcut_count(), 0);
+            assert!(library.shortcut_rows(&ctx).is_empty());
+            assert!(library.resolve_shortcut_launch_by_app_id(STORE_B).is_none());
+            assert!(library.launch_shortcut(key_b, &egui).is_err());
+        }
+
+        // VDF untouched.
+        assert_eq!(std::fs::read(&vdf_path).unwrap(), vdf_bytes);
+    }
+
+    #[test]
+    fn w93_a2_plugin_shortcut_file_stamp_detects_create_modify_and_delete() {
+        const OWNER: SteamId = 76561198000093303;
+        let dir = tempfile::tempdir().unwrap();
+        let tag = local::shortcuts::plugin_shortcut_owner_tag(OWNER);
+        let store_dir = dir.path().join("decky-shortcuts");
+        let json_path = store_dir.join(format!("{tag}.json"));
+
+        let s0 = PluginShortcutFileStamp::probe(dir.path(), OWNER);
+        assert!(!s0.exists);
+
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::write(&json_path, r#"{"format":1,"owner_tag":"x","records":[]}"#).unwrap();
+        let s1 = PluginShortcutFileStamp::probe(dir.path(), OWNER);
+        assert!(s1.exists);
+        assert_ne!(s0, s1);
+
+        std::fs::write(&json_path, r#"{"format":1,"owner_tag":"x","records":[{"appid":2147483649}]}"#).unwrap();
+        let s2 = PluginShortcutFileStamp::probe(dir.path(), OWNER);
+        assert!(s2.exists);
+        assert_ne!(s1, s2);
+
+        std::fs::remove_file(&json_path).unwrap();
+        let s3 = PluginShortcutFileStamp::probe(dir.path(), OWNER);
+        assert!(!s3.exists);
+        assert_ne!(s2, s3);
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[test]
+    fn w93_a2_live_load_plugin_shortcuts_from_json_and_remove() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const RAW_ACCT: u32 = 93_000_404;
+        const EMU_APP_ID: u32 = 0x8400_0042;
+        let owner = model::account_to_steam_id(RAW_ACCT);
+        let tag = local::shortcuts::plugin_shortcut_owner_tag(owner);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store_dir = dir.path().join("decky-shortcuts");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let vdf_path = dir
+            .path()
+            .join("userdata")
+            .join(RAW_ACCT.to_string())
+            .join("config")
+            .join("shortcuts.vdf");
+        std::fs::create_dir_all(vdf_path.parent().unwrap()).unwrap();
+        let vdf_bytes = sample_vdf(0x8d00_0404, "Existing VDF", "/synthetic/vdf");
+        std::fs::write(&vdf_path, &vdf_bytes).unwrap();
+
+        let json_path = store_dir.join(format!("{tag}.json"));
+        let write_store = |records: &str| {
+            let tmp = store_dir.join(format!("{tag}.json.tmp"));
+            let body = format!(r#"{{"format":1,"owner_tag":"{tag}","records":[{records}]}}"#);
+            std::fs::write(&tmp, body).unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::rename(&tmp, &json_path).unwrap();
+        };
+
+        let launch_opts = if local::shortcuts::plugin_fields::strict_consent_enabled() {
+            "--rom /sd/game.nsp"
+        } else {
+            "MANGOHUD=1 %command% --rom /sd/game.nsp"
+        };
+        write_store(&format!(
+            r#"{{"appid":{EMU_APP_ID},"plugin":"Armada Emulation","source_plugin":"Armada Emulation","name":"Live JSON Emu","exe":"/usr/bin/eden","start_dir":"/home/odin/roms","launch_options":"{launch_opts}","icon":"","desktop_entry":""}}"#
+        ));
+
+        let mut library = Library::default();
+        library.set_plugin_shortcuts_config_root(dir.path().to_path_buf());
+        let mut state = client::State::default();
+        let login = client::Event::LoggedIn { steam_id: owner, account: "acct_linux".into() };
+        state.apply(&login);
+        let local = local::LocalState {
+            steam_root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.on_event(&login, &mut ctx);
+            assert_eq!(library.shortcut_count(), 1);
+            let rows = library.shortcut_rows(&ctx);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, "Live JSON Emu");
+            let resolved = library.resolve_shortcut_launch_by_app_id(EMU_APP_ID).unwrap();
+            assert_eq!(resolved.launch_options, launch_opts);
+        }
+
+        // Simulate RemoveShortcut rewriting JSON without the entry; forced refresh drops it immediately.
+        write_store("");
+        {
+            let ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.sync_plugin_shortcuts_for_ctx(&ctx, true);
+            assert_eq!(library.shortcut_count(), 0);
+            assert!(library.shortcut_rows(&ctx).is_empty());
+            assert!(library.resolve_shortcut_launch_by_app_id(EMU_APP_ID).is_none());
+        }
+
+        assert_eq!(std::fs::read(&vdf_path).unwrap(), vdf_bytes);
+    }
 }
