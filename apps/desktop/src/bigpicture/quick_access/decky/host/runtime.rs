@@ -2620,6 +2620,26 @@ async fn next(session: Option<&Session>) -> Result<standard::Event, loader::Fail
     }
 }
 
+async fn next_install_prompt(
+    session: Option<&Session>,
+) -> Result<standard::InstallPromptTicket, loader::Failure> {
+    match session {
+        None => std::future::pending().await,
+        Some(s) => s.next_install_prompt().await,
+    }
+}
+
+async fn poll_install_prompt(
+    task: &mut Option<
+        Pin<Box<dyn Future<Output = Result<standard::InstallDecisionReceipt, loader::Failure>> + Send + '_>>,
+    >,
+) -> Result<standard::InstallDecisionReceipt, loader::Failure> {
+    match task.as_mut() {
+        Some(fut) => fut.await,
+        None => std::future::pending().await,
+    }
+}
+
 #[derive(Clone)]
 struct GrantState {
     owner: u64,
@@ -3443,6 +3463,36 @@ fn native_armada_panel_guard(
         && !plugin.loaded_version.as_ref().is_some_and(|loaded| Some(loaded) != plugin.version.as_ref())
 }
 
+// Original QA105 stock source, rather than a page-supplied name or option.
+const EMULATION_ASYNC_SHORTCUT_SOURCE: &str =
+    "ee337d6054bc4cb627fd3cfc6e26fdd341d273af8234207aa2851b3801485f58";
+
+fn native_emulation_shortcut_guard(
+    plugin: &Plugin,
+    source_sha256: &str,
+    document_bridge: bool,
+    fixture: bool,
+    has_owner: bool,
+    verified_session: bool,
+    synthetic_only: bool,
+) -> bool {
+    use super::super::inventory::Status;
+    document_bridge
+        && !fixture
+        && has_owner
+        && verified_session
+        && !synthetic_only
+        && source_sha256 == EMULATION_ASYNC_SHORTCUT_SOURCE
+        && plugin.name == "Armada Emulation"
+        && plugin.version.as_deref() == Some("0.1.2")
+        && matches!(plugin.api_version, Some(1 | 2))
+        && matches!(plugin.status, Status::Unknown | Status::Loaded)
+        && !plugin
+            .loaded_version
+            .as_ref()
+            .is_some_and(|loaded| Some(loaded) != plugin.version.as_ref())
+}
+
 /// Default (non-strict) product policy: a real local Decky plugin view that
 /// reached the host through the document-token bridge is allowed every method
 /// without native review. A missing document token / bridge (`bridge_ok ==
@@ -3782,6 +3832,15 @@ async fn run_inner(
             session.is_some(),
             info["syntheticOnly"] == true,
         );
+        let emulation_shortcut_guard = native_emulation_shortcut_guard(
+            &plugin,
+            &bundle.sha256,
+            bridge_ok,
+            fixture,
+            owner.is_some(),
+            session.is_some(),
+            info["syntheticOnly"] == true,
+        );
         let armada_ui_qa = armada_qa && armada_panel_support_guard
             && plugin.loaded_version == plugin.version
             && plugin.status == super::super::inventory::Status::Loaded;
@@ -3792,7 +3851,11 @@ async fn run_inner(
             obj.remove("qaArmadaDeviceTrace");
             obj.remove("qaArmadaPanelUiTrace");
             obj.remove("armadaPanelSupportGuard");
+            obj.remove("armadaEmulationShortcutGuard");
             obj.insert("strictConsent".into(), Value::Bool(boot_strict_consent(full_local_allow)));
+            if emulation_shortcut_guard {
+                obj.insert("armadaEmulationShortcutGuard".into(), Value::Bool(true));
+            }
             if armada_panel_support_guard {
                 obj.insert("armadaPanelSupportGuard".into(), Value::Bool(true));
             }
@@ -3975,6 +4038,9 @@ async fn serve<'a>(
     let mut fence = ContextFence::with_owner(&info, owner);
     let mut report_since_ms = clock_ms();
     let mut calls: BTreeMap<u64, CallFuture<'a>> = BTreeMap::new();
+    let mut active_install_prompt: Option<
+        Pin<Box<dyn Future<Output = Result<standard::InstallDecisionReceipt, loader::Failure>> + Send + 'a>>,
+    > = None;
     // Drop native authorization before dropping its receivers on early exits.
     let mut projection = projection;
     let mut call_ids: BTreeMap<u64, u64> = BTreeMap::new();
@@ -5307,6 +5373,67 @@ async fn serve<'a>(
                             );
                             continue;
                         }
+                        if method == "begin_plugin_install" {
+                            if fixture || !allow_all || npu_locked {
+                                reply(write, id, Err(t!("Permission denied"))).await?;
+                                continue;
+                            }
+                            let Some(s) = session else {
+                                reply(write, id, Err(t!("Isolated preview"))).await?;
+                                continue;
+                            };
+                            let Some(obj) = msg["args"].as_object() else {
+                                reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                continue;
+                            };
+                            let (Some(download_url), Some(artifact), Some(version), Some(install_type_code)) = (
+                                obj.get("downloadUrl").and_then(Value::as_str),
+                                obj.get("artifact").and_then(Value::as_str),
+                                obj.get("version").and_then(Value::as_str),
+                                obj.get("installType").and_then(Value::as_i64),
+                            ) else {
+                                reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                continue;
+                            };
+                            let Some(install_type) = standard::InstallType::from_wire(install_type_code) else {
+                                reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                continue;
+                            };
+                            let hash = match obj.get("hash") {
+                                None | Some(Value::Null) => String::new(),
+                                Some(Value::String(s)) => s.clone(),
+                                _ => {
+                                    reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                    continue;
+                                }
+                            };
+                            let req = standard::InstallBeginRequest {
+                                artifact: artifact.to_owned(),
+                                version: version.to_owned(),
+                                download_url: download_url.to_owned(),
+                                hash,
+                                install_type,
+                            };
+                            if req.validate().is_err() {
+                                reply(write, id, Err(t!("Permission denied"))).await?;
+                                continue;
+                            }
+                            if calls.len() >= PENDING {
+                                reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            }
+                            next_call += 1;
+                            call_ids.insert(id, next_call);
+                            call_gens.insert(next_call, fence.generation());
+                            calls.insert(
+                                next_call,
+                                Box::pin(async move {
+                                    let res = s.begin_plugin_install(req).await.map_err(CallError::Loader);
+                                    (id, res)
+                                }),
+                            );
+                            continue;
+                        }
                         if method == "decky_backend_call" {
                             if fixture || (!allow_all && npu_locked) {
                                 reply(write, id, Err(t!("Permission denied"))).await?;
@@ -6093,7 +6220,12 @@ async fn serve<'a>(
                     next_css
                 });
                 let lock_diff = (next_lock != last_lock_screen).then(|| {
-                    if next_lock { projection.cancel_native(None); }
+                    if next_lock {
+                        projection.cancel_native(None);
+                        if let Some(hub) = lookup_modal_hub(&client.ctx) {
+                            hub.cancel_for_view(view_token);
+                        }
+                    }
                     last_lock_screen = next_lock;
                     next_lock
                 });
@@ -6136,6 +6268,86 @@ async fn serve<'a>(
                     Some(BridgeOutput::Expired(id)) => client.post(Notice::Expired(id))?,
                     Some(BridgeOutput::SaveFailed) => client.post(Notice::SaveFailed(local_bridge::REVIEW_ID))?,
                     None => bridge_view.alive = false,
+                }
+            }
+            prompt=next_install_prompt(session), if mounted && !fixture && !last_lock_screen && active_install_prompt.is_none()=>{
+                let ticket = match prompt {
+                    Ok(ticket) => ticket,
+                    Err(failure) => {
+                        active_install_prompt = None;
+                        if let Some(mut trace) = install_prompt_qa.take() {
+                            trace.retire("session_lost");
+                        }
+                        teardown_view(
+                            &mut fence,
+                            &view_gen,
+                            &mut calls,
+                            &mut call_ids,
+                            &mut call_gens,
+                            &mut approvals,
+                            &mut grant_meta,
+                            &mut grant_ops,
+                            &mut session_grants,
+                            &mut requests,
+                            &mut http_streams,
+                            view_token,
+                            client,
+                            &mut projection,
+                        );
+                        return Err(Fault::Loader(failure));
+                    }
+                };
+                if client.events.is_closed() || fence.closed {
+                    return Ok(());
+                }
+                if let Some(s) = session {
+                    if let Some(hub) = lookup_modal_hub(&client.ctx)
+                        && let Some(rx) = hub.request(
+                            view_token,
+                            native_modal::NativeModalKind::PluginInstallPrompt {
+                                plugin_name: plugin_name.to_owned(),
+                                artifact: ticket.artifact().to_owned(),
+                                version: ticket.version().to_owned(),
+                                hash: ticket.hash().to_owned(),
+                                install_type: ticket.install_type(),
+                                origin_matched: ticket.origin_matched(),
+                                during_rpc: ticket.during_rpc(),
+                                deadline: ticket.deadline(),
+                            },
+                        )
+                    {
+                        client.ctx.request_repaint();
+                        let hub_done = hub.clone();
+                        active_install_prompt = Some(Box::pin(async move {
+                            let remaining = ticket.remaining(tokio::time::Instant::now());
+                            let decision = match timeout(remaining, rx).await {
+                                Ok(Ok(native_modal::NativeModalOutcome::Confirmed)) => {
+                                    standard::InstallDecision::Confirm
+                                }
+                                _ => standard::InstallDecision::Cancel,
+                            };
+                            let res = s.decide_install_prompt(ticket, decision).await;
+                            if let Ok(ref receipt) = res {
+                                hub_done.set_status_toast(match receipt.decision {
+                                    standard::InstallDecision::Confirm => {
+                                        t!("Install decision sent to Decky Loader")
+                                    }
+                                    standard::InstallDecision::Cancel => t!("Cancelled"),
+                                });
+                            }
+                            res
+                        }));
+                    } else {
+                        active_install_prompt = Some(Box::pin(async move {
+                            s.decide_install_prompt(ticket, standard::InstallDecision::Cancel).await
+                        }));
+                    }
+                }
+            }
+            prompt_res=poll_install_prompt(&mut active_install_prompt), if active_install_prompt.is_some()=>{
+                active_install_prompt = None;
+                if let Err(err) = prompt_res {
+                    tracing::debug!(?err, "decky install prompt decision finished with error");
                 }
             }
             event=next(session)=>{
@@ -7105,6 +7317,52 @@ mod tests {
         p.api_version = Some(1);
         p.name = "Armada Store".into();
         assert!(!native_armada_panel_guard(&p, true, false, true, true, false));
+    }
+
+    #[test]
+    fn emulation_shortcut_guard_requires_exact_verified_original_document() {
+        use super::super::super::inventory::Status;
+        let mut plugin = Plugin {
+            name: "Armada Emulation".into(),
+            version: Some("0.1.2".into()),
+            api_version: Some(1),
+            root: false,
+            status: Status::Loaded,
+            loaded_version: Some("0.1.2".into()),
+        };
+        for (bridge, fixture, owner, session, synthetic) in [
+            (true, false, true, true, false),
+            (false, false, true, true, false),
+            (true, true, true, true, false),
+            (true, false, false, true, false),
+            (true, false, true, false, false),
+            (true, false, true, true, true),
+        ] {
+            assert_eq!(
+                native_emulation_shortcut_guard(
+                    &plugin,
+                    EMULATION_ASYNC_SHORTCUT_SOURCE,
+                    bridge,
+                    fixture,
+                    owner,
+                    session,
+                    synthetic,
+                ),
+                bridge && !fixture && owner && session && !synthetic
+            );
+        }
+        assert!(!native_emulation_shortcut_guard(
+            &plugin, "other", true, false, true, true, false
+        ));
+        plugin.loaded_version = Some("0.1.1".into());
+        assert!(!native_emulation_shortcut_guard(
+            &plugin, EMULATION_ASYNC_SHORTCUT_SOURCE, true, false, true, true, false
+        ));
+        plugin.loaded_version = Some("0.1.2".into());
+        plugin.name = "Armada Store".into();
+        assert!(!native_emulation_shortcut_guard(
+            &plugin, EMULATION_ASYNC_SHORTCUT_SOURCE, true, false, true, true, false
+        ));
     }
 
     #[test]

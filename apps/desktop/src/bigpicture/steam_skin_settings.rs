@@ -261,78 +261,13 @@ fn launcher_rail_icon_box(icon_left: f32, cy: f32, scale: f32, ink_scale: f32) -
     Rect::from_center_size(pos2(icon_left + 11.5 * scale, cy), vec2(20.0, 20.0) * ink_scale)
 }
 
-/// Local monochrome symbols for categories whose launcher reference uses a
-/// different silhouette than the generic font fallback. These are category
-/// identifiers, not indicators of the device's current connections or power.
+/// Shared monochrome SteamOS rail icons for all launcher categories.
+/// Delegates directly to `settings_paint::paint_rail_icon_by_key` so live
+/// Settings and headless `settings_capture` render identical silhouettes.
 fn paint_launcher_rail_icon(
     p: &Painter, slot: Rect, category: SteamSettingsCategory, ink: Color32, surface: Color32,
 ) -> bool {
-    use SteamSettingsCategory as C;
-    let u = slot.width() / 20.0;
-    let xy = |x: f32, y: f32| slot.min + vec2(x, y) * u;
-    let box_fill = |x0, y0, x1, y1| {
-        p.rect_filled(Rect::from_min_max(xy(x0, y0), xy(x1, y1)), CornerRadius::ZERO, ink);
-    };
-    let line = |width, points: &[(f32, f32)]| {
-        p.add(egui::Shape::line(
-            points.iter().map(|&(x, y)| xy(x, y)).collect(),
-            egui::Stroke::new(width * u, ink),
-        ));
-    };
-    match category {
-        C::Internet => settings_paint::paint_internet_category(p, slot, ink),
-        C::Storage => {
-            p.add(egui::Shape::convex_polygon(
-                vec![xy(4.0, 3.0), xy(16.0, 3.0), xy(18.5, 10.6), xy(1.5, 10.6)],
-                ink, egui::Stroke::NONE,
-            ));
-            // Leave both small holes transparent, also on the focus gradient.
-            box_fill(1.5, 12.0, 18.5, 13.2);
-            box_fill(1.5, 15.3, 18.5, 17.1);
-            for (left, right) in [(1.5, 11.4), (13.4, 15.1), (17.1, 18.5)] {
-                box_fill(left, 13.2, right, 15.3);
-            }
-        }
-        C::Bluetooth => line(2.2, &[
-            (4.7, 6.2), (15.2, 14.1), (9.0, 18.0),
-            (9.0, 2.0), (15.2, 6.1), (4.7, 14.0),
-        ]),
-        C::Display => {
-            let screen = Rect::from_min_max(xy(1.1, 2.1), xy(18.9, 15.0));
-            p.rect_stroke(screen, CornerRadius::ZERO, egui::Stroke::new(2.0 * u, ink), egui::StrokeKind::Inside);
-            box_fill(5.6, 15.0, 14.4, 18.0);
-        }
-        C::Power => {
-            let mut bolt = egui::Mesh::default();
-            for (x, y) in [(13.0, 1.6), (8.8, 9.0), (15.3, 9.0), (6.9, 18.6), (10.0, 11.3), (4.7, 11.3)] {
-                bolt.colored_vertex(xy(x, y), ink);
-            }
-            for [a, b, c] in [[0, 1, 5], [1, 4, 5], [1, 2, 4], [2, 3, 4]] {
-                bolt.add_triangle(a, b, c);
-            }
-            p.add(egui::Shape::mesh(bolt));
-        }
-        C::Keyboard => {
-            let case = Rect::from_min_max(xy(1.1, 5.3), xy(18.9, 14.7));
-            p.rect_stroke(case, CornerRadius::ZERO, egui::Stroke::new(1.45 * u, ink), egui::StrokeKind::Inside);
-            for y in [7.6, 9.6] {
-                for key in 0..7 {
-                    let x = 3.5 + 1.9 * key as f32;
-                    box_fill(x, y, x + 1.2, y + 1.0);
-                }
-            }
-            box_fill(5.5, 11.6, 14.5, 12.6);
-        }
-        C::Accessibility => {
-            p.circle_stroke(xy(10.0, 10.0), 8.1 * u, egui::Stroke::new(1.7 * u, ink));
-            p.circle_filled(xy(10.0, 6.1), 1.45 * u, ink);
-            line(1.7, &[(5.6, 8.8), (10.0, 9.1), (14.4, 8.8)]);
-            line(2.0, &[(10.0, 9.0), (10.0, 12.1)]);
-            line(1.6, &[(7.5, 15.0), (10.0, 11.8), (12.5, 15.0)]);
-        }
-        _ => return settings_paint::paint_rail_icon_by_key(p, slot, category.title_key(), ink, surface),
-    }
-    true
+    settings_paint::paint_rail_icon_by_key(p, slot, category.title_key(), ink, surface)
 }
 
 /// Focused rows fade from 40% Steam blue to transparent; active rows use 22%.
@@ -1104,7 +1039,7 @@ mod tests {
         out.textures_delta.clear();
         assert!(out.shapes.iter().any(|q| q.clip_rect == clip.intersect(slot)
             && matches!(&q.shape, egui::Shape::Circle(c) if c.stroke.color == Color32::WHITE
-                && (c.radius * 2.0 + c.stroke.width - 37.4).abs() < 0.3)));
+                && (c.radius * 2.0 + c.stroke.width - 38.0).abs() < 0.3)));
         assert!(out.shapes.iter().any(|q| q.clip_rect == clip
             && matches!(&q.shape, egui::Shape::Mesh(m) if m.vertices.len() == 4 && m.vertices[0].pos == row.left_top())));
     }
@@ -1114,10 +1049,10 @@ mod tests {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
-        for (category, launcher, narrow) in [
-            (SteamSettingsCategory::Internet, false, false), // unchanged in-game icon
-            (SteamSettingsCategory::Interface, true, false), // verified current generic fallback
-            (SteamSettingsCategory::Internet, true, true),   // icon generation does not claim another slot
+        for (category, launcher, narrow, expect_vector) in [
+            (SteamSettingsCategory::Internet, false, false, false), // unchanged in-game icon
+            (SteamSettingsCategory::Interface, true, false, true),  // unified solid SteamOS vector icon
+            (SteamSettingsCategory::Internet, true, true, false),   // icon generation does not claim another slot
         ] {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_settings_rail_row(ui.painter(),
@@ -1129,9 +1064,10 @@ mod tests {
             out.textures_delta.clear();
             let old_icon_drawn = out.shapes.iter().any(|s| matches!(&s.shape,
                 egui::Shape::Text(t) if t.galley.job.text == category.icon()));
-            assert_eq!(old_icon_drawn, !narrow);
-            assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
-                egui::Shape::Path(_) | egui::Shape::Circle(_) | egui::Shape::Mesh(_))));
+            assert_eq!(old_icon_drawn, !narrow && !expect_vector);
+            let has_vector = out.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Path(_) | egui::Shape::Circle(_) | egui::Shape::Mesh(_)));
+            assert_eq!(has_vector, expect_vector);
         }
     }
 

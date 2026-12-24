@@ -637,13 +637,13 @@ jobs:
             n0708_inventory_endpoint_binding_ n0708_quote_hardening_ store::tests:: \
             s4_3_g01c_06_ s4_3_l11_08_ s4_3_l08_11_ \
             pics::tests::artwork_language_changes pics::tests::artwork_image2x_stays pics::tests::artwork_raster_variants pics::tests::legacy_art_without_language \
-            pics::cache_tests:: session::pics_refresh_tests::)
+            pics::cache_tests:: session::pics_refresh_tests:: workshop::)
           checked net -p net --lib -- connection::tests::cm_stages_
           for pkg in local client depot; do
             checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"
           done
           checked steamclient-default -p steamclient --lib -- input::tests::action_set_ input::tests::stick_directions_ input::tests::edge_uses_vector_ input::tests::maps_pad_to_actions input::identity_tests:: game_language_ ifaces::html_tests::
-          checked aurora -p aurora --bin aurora -- bigpicture:: app::popup_policy_tests:: achievement_notifications::tests::quiet_discards_current builtin::library::cloud_browser:: builtin::library::download_builds:: builtin::library::themed_library_tests::plugin_metadata_ builtin::downloads::held_ui:: builtin::downloads::download_policy_tests:: builtin::store::tests:: builtin::store::more::cart_review_tests:: links::tests::steam_web_links_open_in_aurora shortcut game_language_ links::arm_desktop::tests updater::tests:: odin_controller:: odin_resume:: odin_sway:: odin_layer:: \
+          checked aurora -p aurora --bin aurora -- bigpicture:: decky::loader:: app::popup_policy_tests:: achievement_notifications::tests::quiet_discards_current builtin::library::cloud_browser:: builtin::library::download_builds:: builtin::library::themed_library_tests::plugin_metadata_ builtin::downloads::held_ui:: builtin::downloads::download_policy_tests:: builtin::store::tests:: builtin::store::more::cart_review_tests:: links::tests::steam_web_links_open_in_aurora shortcut game_language_ links::arm_desktop::tests updater::tests:: odin_controller:: odin_resume:: odin_sway:: odin_layer:: \
             login::tests::saved_picker_keeps_offline login::tests::stale_failure_cannot_reopen login::tests::returning_to_saved \
             cloud_ownership layout_requests_and_editor_do_not_cross_login local_reset_only_invalidates \
             builtin::library::archive::tests:: builtin::library::themed_library_tests::sidebar_collection_dropdown \

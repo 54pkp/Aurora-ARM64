@@ -9,7 +9,7 @@ use crate::{
     FixtureTexture, fixture,
     steam_skin::{SpMetrics, SpPalette},
 };
-use egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, load::SizedTexture, pos2, vec2};
+use egui::{Align2, Color32, Painter, Pos2, Rect, load::SizedTexture, pos2, vec2};
 
 // The manifest loader's legacy layout has six recent covers plus its three
 // other resources. The optional scene-binding extension appends bound art.
@@ -177,8 +177,11 @@ pub(super) fn paint_detail(
     );
 }
 
-pub(super) fn paint_main_menu(p: &Painter, body: Rect, scale: f32, zh: bool) {
-    use main_menu_row_paint::{MenuPane, compute_main_menu_width, paint_main_menu_row_face};
+pub(super) fn paint_main_menu(p: &Painter, screen: Rect, body: Rect, scale: f32, zh: bool) {
+    use main_menu_row_paint::{
+        LAUNCHER_BACKDROP_BLUR_CSS_PX, MenuPane, compute_main_menu_width,
+        launcher_exposed_backdrop_rect, paint_main_menu_bottom_shadow, paint_main_menu_row_face,
+    };
 
     let s = primitives::sanitize_scale(scale);
     let panel = Rect::from_min_size(
@@ -186,19 +189,27 @@ pub(super) fn paint_main_menu(p: &Painter, body: Rect, scale: f32, zh: bool) {
         vec2(compute_main_menu_width(body, s), body.height()),
     );
     let p = p.with_clip_rect(body);
+    let exposed = launcher_exposed_backdrop_rect(body, panel.right());
+    if exposed.is_positive() {
+        let blur_scale = s * (LAUNCHER_BACKDROP_BLUR_CSS_PX / 6.0);
+        crate::modal_backdrop_paint::paint_launcher_qam_underlay(
+            &p,
+            exposed,
+            exposed.right(),
+            blur_scale,
+            1.0,
+            |m| Some(std::sync::Arc::new(m)),
+        );
+    }
     main_menu_row_paint::paint_launcher_dark_tint(&p, body, 1.0);
     p.rect_filled(panel, 0, SpPalette::GREYNEUTRAL_2);
     let drawer = p.with_clip_rect(panel);
-    drawer.vline(
-        panel.right(),
-        panel.y_range(),
-        Stroke::new(1.0, SpPalette::GREYNEUTRAL_8),
-    );
     let row_h = (SpMetrics::MAIN_MENU_ITEM_HEIGHT * s).max(paint::MIN_HIT_TARGET_PX);
     let pad_y = 12.0 * s;
     let row_count = 8;
     let stack = 2.0 * pad_y + row_count as f32 * row_h;
-    let start = panel.top() + (((panel.height() - stack) * 0.5) + 2.0 * s / 1.9).max(0.0) + pad_y;
+    let center_h = (screen.height() - 2.0 * 40.0 * s).max(panel.height());
+    let start = panel.top() + (((center_h - stack) * 0.5) + 2.0 * s / 1.9).max(0.0) + pad_y;
     let labels = if zh {
         [
             "\u{4e3b}\u{9875}",
@@ -256,6 +267,7 @@ pub(super) fn paint_main_menu(p: &Painter, body: Rect, scale: f32, zh: bool) {
             |_| false,
         );
     }
+    paint_main_menu_bottom_shadow(&drawer, panel, s);
 }
 
 #[cfg(test)]

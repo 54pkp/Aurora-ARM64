@@ -364,6 +364,9 @@ impl Scene {
         let measured_home = self == Self::HomeRecentsTextured
             && canvas.footer_css.is_some()
             && home_captured_slots.is_some();
+        let measured_main_menu = self == Self::HomeMainMenu
+            && canvas.footer_css.is_some()
+            && home_captured_slots.is_some();
         let opaque = page == PageChrome::Settings;
         let chrome = Some(page);
         let top = header_height(screen, scale);
@@ -383,7 +386,7 @@ impl Scene {
             if let (Self::HomeRecentsTextured | Self::HomeMainMenu, Some(focused)) = (self, home_focus) {
                 paint_bound_home(p, screen, canvas, textures, focused,
                     home_captured_slots.as_ref(), home_glow);
-                if measured_home {
+                if measured_home || measured_main_menu {
                     paint_captured_home_labels(p, screen, canvas, language);
                     if let Some(index) = home_news_banner.filter(|&i| textures.get(i).is_some()) {
                         // Real lower news art extends below the footer. The
@@ -424,7 +427,7 @@ impl Scene {
                     settings.paint(p, page_body, language);
                 }
             }
-            Self::HomeMainMenu => real_body::paint_main_menu(p, page_body, scale, textures.len() > 1),
+            Self::HomeMainMenu => real_body::paint_main_menu(p, screen, page_body, scale, textures.len() > 1),
             _ => {}
         }
 
@@ -463,6 +466,11 @@ impl Scene {
                 avatar_focused: false,
                 skip_avatar_fill: avatar.is_some(),
             };
+            let top_appearance: ChromeAppearance = if self == Self::HomeMainMenu {
+                ChromeAppearance::ordinary_launcher_main_menu()
+            } else {
+                chrome.into()
+            };
             let mut layout = compute_top_bar_layout(
                 screen,
                 scale,
@@ -470,7 +478,7 @@ impl Scene {
                 state.is_recording,
                 state.bluetooth_active,
                 state.battery_percent.is_some(),
-                chrome,
+                top_appearance,
             );
             // The desktop adjusts the same pure search geometry before painting.
             layout.search_rect = home_search_area(layout.bar_rect, layout.search_rect, home);
@@ -526,6 +534,14 @@ impl Scene {
                     image_cover(&header, snapshot_rect(screen, canvas, [1301.5, 4.0, 32.0, 32.0]),
                         crate::fixture::AVATAR_INDEX, avatar.size());
                 }
+            } else if self == Self::HomeMainMenu {
+                paint_top_bar_with_home_marks(
+                    &p.with_clip_rect(layout.bar_rect),
+                    &layout,
+                    &state,
+                    top_appearance,
+                    None,
+                );
             } else {
                 paint_top_bar_chrome(
                     &p.with_clip_rect(layout.bar_rect),
@@ -557,6 +573,7 @@ impl Scene {
             let reference = canvas.footer_css.is_some();
             let legend = match self {
                 Self::HomeRecentsTextured if measured_home => Some(Legend::DeckHome),
+                Self::HomeMainMenu if reference => Some(Legend::DeckHome),
                 Self::HomeRecentsTextured | Self::HomeFooter => Some(Legend::Controller),
                 Self::LibraryChrome => Some(Legend::KeyboardLibrary),
                 Self::DetailChrome | Self::SettingsChrome => Some(Legend::KeyboardNavigation),
@@ -568,6 +585,13 @@ impl Scene {
                 if self == Self::LibraryChrome && library_capture.is_some() {
                     library_backplate_paint::paint_library_footer_glass(&p, bar, true);
                 } else {
+                    if self == Self::SettingsChrome && settings.is_some() {
+                        let (rail, pane) = settings_paint::columns(
+                            page_body,
+                            settings_paint::rail_width(page_body.width(), 1.0),
+                        );
+                        settings_paint::paint_footer_backdrop(&p, screen, rail, pane);
+                    }
                     paint_footer_chrome_for_home(
                         &p,
                         bar,

@@ -305,12 +305,13 @@ impl RenderOnly {
         if primitives.is_empty() {
             return Err("production painter emitted no primitives");
         }
-        let backdrop = if scene == Scene::PowerBackdropDiagnostic {
-            BackdropPass::PowerDiagnostic
-        } else if reference && scene == Scene::LibraryChrome && presentation.library_capture.is_some() {
-            BackdropPass::LibraryFooter
-        } else {
-            BackdropPass::None
+        let backdrop = match scene {
+            Scene::PowerBackdropDiagnostic => BackdropPass::PowerDiagnostic,
+            Scene::HomeMainMenu => BackdropPass::HomeMainMenu,
+            Scene::LibraryChrome if reference && presentation.library_capture.is_some() => {
+                BackdropPass::LibraryFooter
+            }
+            _ => BackdropPass::None,
         };
         let mut frame = Frame::from_primitives_with_backdrop(
             &primitives, &atlas, textures, out.pixels_per_point, backdrop,
@@ -355,6 +356,7 @@ enum BackdropPass {
     None,
     LibraryFooter,
     PowerDiagnostic,
+    HomeMainMenu,
 }
 
 impl Frame {
@@ -436,7 +438,7 @@ impl Frame {
                     backdrop = BackdropPass::None;
                     continue;
                 }
-                if backdrop == BackdropPass::PowerDiagnostic {
+                if matches!(backdrop, BackdropPass::PowerDiagnostic | BackdropPass::HomeMainMenu) {
                     if let Some(blur) = mark.callback.downcast_ref::<modal_backdrop_paint::BackdropBlur>() {
                         let rect = mark.rect.intersect(*clip_rect);
                         let rect = Rect::from_min_max(rect.min * dpr, rect.max * dpr).intersect(screen);

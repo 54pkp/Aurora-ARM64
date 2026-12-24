@@ -5,8 +5,6 @@
 //! viewport CSS ruler (`1353.5 × 761.5 CSS px → 1920 × 1080 px`). No input handling,
 //! device probing, or config writes live here.
 
-#![allow(dead_code)]
-
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
     Align2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2,

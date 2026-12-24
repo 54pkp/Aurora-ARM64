@@ -119,6 +119,16 @@ mod native_modal {
             route: String,
             args_preview: String,
         },
+        PluginInstallPrompt {
+            plugin_name: String,
+            artifact: String,
+            version: String,
+            hash: String,
+            install_type: super::loader::standard::InstallType,
+            origin_matched: bool,
+            during_rpc: bool,
+            deadline: tokio::time::Instant,
+        },
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -623,6 +633,7 @@ mod bundle {
     use super::{NAME, PROBE, inventory::Plugin};
     pub(super) struct Bundle {
         pub source: String,
+        pub sha256: String,
     }
     pub(super) fn load(plugin: &Plugin) -> Result<Bundle, ()> {
         if plugin.name != NAME {
@@ -630,6 +641,7 @@ mod bundle {
         }
         Ok(Bundle {
             source: PROBE.into(),
+            sha256: String::new(),
         })
     }
     impl Bundle {

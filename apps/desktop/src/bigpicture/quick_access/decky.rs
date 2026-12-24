@@ -2260,6 +2260,16 @@ pub(super) mod native_modal {
             route: String,
             args_preview: String,
         },
+        PluginInstallPrompt {
+            plugin_name: String,
+            artifact: String,
+            version: String,
+            hash: String,
+            install_type: super::loader::standard::InstallType,
+            origin_matched: bool,
+            during_rpc: bool,
+            deadline: tokio::time::Instant,
+        },
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2674,6 +2684,53 @@ pub(super) mod native_modal {
                             resolved = Some(NativeModalOutcome::Confirmed);
                         }
                     });
+                }
+                NativeModalKind::PluginInstallPrompt {
+                    plugin_name,
+                    artifact,
+                    version,
+                    hash,
+                    install_type,
+                    origin_matched,
+                    during_rpc,
+                    deadline,
+                } => {
+                    if tokio::time::Instant::now() >= *deadline {
+                        resolved = Some(NativeModalOutcome::Cancelled);
+                    } else {
+                        use super::loader::standard::InstallType;
+                        let (heading, confirm_label) = match install_type {
+                            InstallType::Install => (t!("Confirm Decky plugin install?"), t!("Install")),
+                            InstallType::Reinstall => (t!("Confirm Decky plugin reinstall?"), t!("Reinstall")),
+                            InstallType::Update => (t!("Confirm Decky plugin update?"), t!("Update")),
+                        };
+                        super::with_review_heading(rows, heading, |rows| {
+                            if !plugin_name.is_empty() && plugin_name != artifact {
+                                rows.note(plugin_name);
+                            }
+                            rows.note(&format!("{artifact} · {version}"));
+                            if !hash.is_empty() {
+                                let short: String = hash.chars().take(16).collect();
+                                rows.note(&format!("SHA {short}"));
+                            }
+                            if !*origin_matched && !*during_rpc {
+                                rows.note(t!("Unmatched origin: confirm only if you just started this install."));
+                            }
+                            if modal_row_button(rows, qa_id(CANCEL_BUTTON_KEY), icons::BACK, t!("Cancel"), "", false) {
+                                resolved = Some(NativeModalOutcome::Cancelled);
+                            }
+                            if modal_row_button(
+                                rows,
+                                qa_id("decky-modal-confirm-install"),
+                                icons::CHECK,
+                                confirm_label,
+                                "",
+                                false,
+                            ) {
+                                resolved = Some(NativeModalOutcome::Confirmed);
+                            }
+                        });
+                    }
                 }
             }
 

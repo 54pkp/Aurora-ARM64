@@ -756,16 +756,24 @@ impl SettingsCapture {
                 if let Some([security_mark, signal_mark]) = field.trailing_markers {
                     // These are explicit silhouette roles, not security/strength
                     // values. The native signal painter receives only unknown.
-                    if visual.security_glyph == SecurityVisual::Neutral {
+                    let security = (visual.security_glyph == SecurityVisual::Neutral)
+                        .then_some(security_mark);
+                    if visual.signal_glyph == SignalVisual::Unknown {
+                        settings_paint::PeerGlyphs {
+                            security,
+                            signal: signal_mark,
+                            strength: settings_paint::PeerSignal::Unknown,
+                            signal_ink: SpPalette::FIELD_LABEL,
+                            row_surface: SpPalette::GREYNEUTRAL_6,
+                        }
+                        .paint(&panel_painter);
+                    } else if let Some(security_mark) = security {
                         settings_paint::paint_lock(
                             &panel_painter,
                             security_mark,
                             SpPalette::GREYNEUTRAL_10,
-                            SpPalette::GREYNEUTRAL_5,
+                            SpPalette::GREYNEUTRAL_6,
                         );
-                    }
-                    if visual.signal_glyph == SignalVisual::Unknown {
-                        super::paint_odin_wifi_icon(&panel_painter, signal_mark, None, 1.0);
                     }
                 }
             }

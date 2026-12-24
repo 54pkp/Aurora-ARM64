@@ -11,6 +11,7 @@ import {finishWebKeyboard,cancelWebKeyboard} from "./keyboard.js";
 import * as transportMod from "./transport.js";
 import {requests} from "./requests.js";
 import {armadaPanelTrace,reportArmadaDeviceResult} from "./armada-panel-trace.js";
+import {emulationShortcutFence} from "./emulation-shortcut-fence.js";
 import {contextsFor} from "./contexts.js";
 import style from "./style.css";
 import {installServices} from "./services.js";
@@ -35,7 +36,7 @@ const sendRpc=message=>{
 const rpc=requests(sendRpc), {request,reply}=rpc;
 const listeners=new Map(), routes=new Map(), routePatches=new Map(), globalComponents=new Map();
 let plugin=null,root=null,url=null,context=null,openRoute=null,alive=true,started=false;
-let qaFocusEnabled=false,qaPanelProbe=null;
+let qaFocusEnabled=false,qaPanelProbe=null,emuShortcuts=null;
 let dirty=false,ready=false,failed=false,released=false,acknowledged=false,unhookStorage=null;
 const changed=()=>{
   if(dirty||!alive||!ready)return;
@@ -66,7 +67,9 @@ function fault(error,kind="error"){
   try{message=String(error?.message??error??"").slice(0,200)}catch{}
   if(!acknowledged)post({type:kind,message});
 }
-const call=(method,...args)=>request(method,args);
+const call=(method,...args)=>emuShortcuts
+  ?emuShortcuts.call(method,args,()=>request(method,args))
+  :request(method,args);
 function callLegacy(method,kwargs={}){
   const args=kwargs && typeof kwargs==="object" && !Array.isArray(kwargs)?kwargs:{};
   pendingLegacy=true;
@@ -759,6 +762,16 @@ function bind(){
         plugin:args[0],method:args[1],args:args.slice(2),legacy:isLegacy
       },"service");
     }
+    if(route==="utilities/install_plugin"&&context?.strictConsent===false&&args.length===5){
+      const [downloadUrl,artifact,version,hash,installType]=args;
+      if(typeof downloadUrl==="string"&&typeof artifact==="string"&&typeof version==="string"
+        &&(hash==null||typeof hash==="string")&&Number.isInteger(installType)){
+        return request("begin_plugin_install",{
+          downloadUrl,artifact,version,hash:typeof hash==="string"?hash:"",installType
+        },"service");
+      }
+      return unavailable();
+    }
     if(typeof route==="string"&&ALLOWED_BACKEND_ROUTES.has(route)){
       return request("decky_backend_call",{route,args},"service");
     }
@@ -803,7 +816,7 @@ function bind(){
     createLegacyPluginAPI,
     LocalizationManager:{m_strLanguage:context.language,GetLanguage:()=>context.language},
     __DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit:{connect}});
-  services=installServices({context:serviceContext,router,send,on,off,toasts,changed,
+  services=installServices({context:serviceContext,router,send,on,off,toasts,changed,emuShortcuts,
     request:(method,args)=>request(method,args,"service")});
 }
 class Boundary extends React.Component{
@@ -855,8 +868,12 @@ function back(){
 async function boot(data){
   if(started||!alive)return;
   started=true;
-  const {source,storage,qaArmadaDeviceTrace,qaArmadaPanelUiTrace,armadaPanelSupportGuard,...config}=data;
+  const {source,storage,qaArmadaDeviceTrace,qaArmadaPanelUiTrace,armadaPanelSupportGuard,armadaEmulationShortcutGuard,...config}=data;
   context=Object.freeze(config);
+  if(hostToken && armadaEmulationShortcutGuard===true){
+    emuShortcuts=emulationShortcutFence();
+    emuShortcuts.setVisible(config.visible!==false);
+  }
   if(hostToken && armadaPanelSupportGuard===true){
     rpc.requireTypedArmadaPanelSupport();
     rpc.setPanelVisible(config.visible!==false);
@@ -918,6 +935,7 @@ function release(){
   released=true;
   if (qaFocusEnabled) {qaFocusEnabled=false;setQaFocusReporter(null);}
   qaPanelProbe?.dispose();qaPanelProbe=null;
+  emuShortcuts?.dispose();
   clearTimeout(toastTimer);toastTimer=null;activeToast=null;toastQueue.length=0;toastListeners.clear();
   for(const entry of injectedCss.values())entry.el?.parentNode?.removeChild?.(entry.el);
   injectedCss.clear();
@@ -975,6 +993,7 @@ window.AuroraDecky=Object.freeze({
   visible(visible){
     if(!alive||failed)return;
     rpc.setPanelVisible(visible);
+    emuShortcuts?.setVisible(visible);
     if(!visible){cancelWebKeyboard();qaPanelProbe?.invalidate()}
     setView(visible)
   },

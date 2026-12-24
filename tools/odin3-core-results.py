@@ -38,7 +38,10 @@ REQUIRED = {
         "pics::tests::artwork_language_changes_reuse_catalog_without_cross_locale_cache_keys",
         "pics::tests::artwork_image2x_stays_with_its_locale_and_slot",
         "pics::tests::artwork_raster_variants_preserve_locale_slot_and_migrate_the_old_projection",
-        "pics::tests::legacy_art_without_language_uses_the_default"
+        "pics::tests::legacy_art_without_language_uses_the_default",
+        "workshop::legacy_tests::l11_08_legacy_stream_cut_resumes_with_etag_range_and_publishes_atomically",
+        "workshop::tests::l11_08_depot_interrupted_update_preserves_old_files_and_resumes_from_sirpart",
+        "workshop::tests::l11_08_sync_isolates_item_and_cdn_failures_while_preserving_siblings_and_gaps",
     ],
     "aurora": [
         "builtin::settings_controller::explicit_controller_never_follows_a_reused_slot",
@@ -138,6 +141,11 @@ REQUIRED = {
         "bigpicture::steam_ui::chrome::footer_flow::tests::live_edges_follow_logical_room_and_actual_text_not_reference_offsets",
         "bigpicture::steam_ui::chrome::footer_flow::tests::every_localized_hint_keeps_its_own_target_on_overflow",
         "image_cache::tests::localized_art_portrait_candidates_skip_wrong_shape_before_pregenerated_fallback",
+        "bigpicture::quick_access::decky::loader::standard::tests::p09b07_vela_install_prompt_multiplexes_confirm_and_cancel_without_deadlock",
+        "bigpicture::quick_access::decky::loader::standard::tests::p09b07_install_prompt_rejects_expired_duplicate_wrong_session_and_npu",
+        "bigpicture::quick_access::decky::loader::standard::tests::qa_agy007_default_mode_timeout_ceilings_and_concurrent_store_rpcs",
+        "bigpicture::quick_access::decky::loader::standard::tests::qa_agy007_default_mode_single_rpc_timeout_keeps_session_alive_and_acks_late_reply",
+        "bigpicture::quick_access::decky::host::runtime::tests::emulation_shortcut_guard_requires_exact_verified_original_document",
     ],
     "video": [
         "tests::empty_decode_cannot_loop_or_report_success",
