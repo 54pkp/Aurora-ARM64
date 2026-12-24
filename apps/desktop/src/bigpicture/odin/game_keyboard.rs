@@ -153,6 +153,49 @@ fn draft_band(screen: Rect, keyboard: f32, desired: f32, top: bool,
     ))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DraftBarMetrics {
+    compact: bool,
+    pad_y: f32,
+    inner_pad_y: f32,
+    header_font: f32,
+    field_font: f32,
+}
+
+/// Keep the draft bar's inner input field readable when `draft_band` shrinks
+/// near an active game field (down to `40.0 * s`), while preserving exact
+/// full-height metrics whenever the bar fits normally (`>= 92.0 * s`).
+fn draft_bar_metrics(box_h: f32, s: f32, multiline: bool) -> DraftBarMetrics {
+    let compact = box_h < 92.0 * s - 0.5;
+    let pad_y = if compact {
+        ((box_h - 28.0 * s) * 0.5).clamp(4.0 * s, 14.0 * s)
+    } else {
+        14.0 * s
+    };
+    let field_h = (box_h - 2.0 * pad_y).max(0.0);
+    let inner_pad_y = if multiline {
+        if compact {
+            ((field_h - 20.0 * s) * 0.5).clamp(2.0 * s, 10.0 * s)
+        } else {
+            10.0 * s
+        }
+    } else {
+        2.0 * s
+    };
+    let header_font = if compact {
+        (24.0 * s).min((box_h * 0.50).max(12.0 * s))
+    } else {
+        24.0 * s
+    };
+    let base_field_font = if multiline { 22.0 * s } else { 23.0 * s };
+    let field_font = if compact {
+        base_field_font.min((field_h - 2.0 * inner_pad_y).max(12.0 * s))
+    } else {
+        base_field_font
+    };
+    DraftBarMetrics { compact, pad_y, inner_pad_y, header_font, field_font }
+}
+
 fn xwayland_fallback_allowed() -> bool {
     std::env::var_os("AURORA_ISOLATED_PROBE").is_none()
         // The fallback is a Wayland virtual keyboard, never an X11 injector.
@@ -624,6 +667,47 @@ impl Editor {
         self.budget = 0;
     }
 
+    /// Match `osk::effective_steam_osk_scale` so the in-game draft band stays
+    /// locked to the same calibrated single CSS scale as the Steam OSK panel
+    /// (preventing double-inflation at 1080p@1.42x and 720p@1.5x).
+    fn effective_draft_scale(&self, ctx: &egui::Context, screen: Rect, s: f32, steam_skin: bool) -> f32 {
+        if !steam_skin {
+            return s;
+        }
+        let (preset, scale_pct) = ctx
+            .data(|d| {
+                d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))
+                    .map(|prefs| {
+                        let prefs = prefs.sanitized();
+                        (prefs.theme, prefs.scale_pct)
+                    })
+            })
+            .unwrap_or_else(|| {
+                (
+                    self.osk.theme_preset,
+                    self.prefs_cache
+                        .last_applied
+                        .as_ref()
+                        .map_or(100, |prefs| prefs.scale_pct),
+                )
+            });
+        let live_high_contrast = ctx.data(|d| {
+            d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+        });
+        if preset == OskThemePreset::SteamDeckDefault
+            && !live_high_contrast
+            && scale_pct == 100
+        {
+            super::super::steam_ui::osk::steam_osk_single_css_scale(
+                screen,
+                s,
+                ctx.pixels_per_point(),
+            )
+        } else {
+            s
+        }
+    }
+
     fn sync_osk_preferences(&mut self, ctx: &egui::Context) {
         let prefs = self.prefs_cache.resolve(ctx);
         let allow_pinyin = !self.is_password() && self.status != Status::Protected
@@ -1093,11 +1177,12 @@ impl Editor {
         // This editor can paint in a standalone layer-shell context, outside the
         // Big Picture frame guard. Use the same live skin as draw_overlay.
         let osk_h = osk::overlay_height_for_ctx(ui.ctx(), screen, s, &self.osk);
+        let draft_s = self.effective_draft_scale(ui.ctx(), screen, s, steam_skin);
         let multiline = self.is_multiline();
         let box_h = if multiline {
-            (168.0 * s).min((screen.height() - osk_h).max(92.0 * s))
+            (168.0 * draft_s).min((screen.height() - osk_h).max(40.0 * draft_s))
         } else {
-            92.0 * s
+            92.0 * draft_s
         };
         self.osk.avoid_rect = self.steamworks.as_ref()
             .filter(|sw| sw.session.is_floating() && (self.status == Status::Active || self.fallback))
@@ -1105,7 +1190,7 @@ impl Editor {
         // If neither side fits (large IME or centered field), choose the
         // larger free region instead of reverting to a fixed obscuring side.
         let dock_top = osk::dock_at_top(&self.osk, screen);
-        if let Some(box_) = draft_band(screen, osk_h, box_h, dock_top, self.osk.avoid_rect, s) {
+        if let Some(box_) = draft_band(screen, osk_h, box_h, dock_top, self.osk.avoid_rect, draft_s) {
             let clipped = p.with_clip_rect(p.clip_rect().intersect(box_));
             let p = &clipped;
             p.rect_filled(box_, 0.0, skin.bar_bg);
@@ -1128,37 +1213,41 @@ impl Editor {
             } else {
                 t!("Game keyboard")
             };
-            let caption_y = if multiline { box_.top() + 34.0 * s } else { box_.center().y };
+            let metrics = draft_bar_metrics(box_.height(), draft_s, multiline);
+            let show_multiline_hint = multiline && !metrics.compact;
+            let caption_y = if show_multiline_hint { box_.top() + 34.0 * draft_s } else { box_.center().y };
             let caption = paint::line(
                 p,
-                pos2(box_.left() + 30.0 * s, caption_y),
+                pos2(box_.left() + 30.0 * draft_s, caption_y),
                 Align2::LEFT_CENTER,
                 header,
-                w::font_semibold(24.0 * s),
+                w::font_semibold(metrics.header_font),
                 skin.header_text,
                 box_.width() * 0.30,
             );
-            if multiline {
+            if show_multiline_hint {
                 paint::line(
                     p,
-                    pos2(box_.left() + 30.0 * s, caption.bottom() + 18.0 * s),
+                    pos2(box_.left() + 30.0 * draft_s, caption.bottom() + 18.0 * draft_s),
                     Align2::LEFT_CENTER,
                     t!("Shift + Enter: new line"),
-                    w::font(16.0 * s),
+                    w::font(16.0 * draft_s),
                     skin.hint_text,
                     box_.width() * 0.30,
                 );
             }
-            let field_left = if multiline {
-                (caption.right() + 25.0 * s).max(box_.left() + box_.width() * 0.30 + 48.0 * s)
+            let field_right = (box_.right() - 28.0 * draft_s).max(box_.left() + 12.0 * draft_s);
+            let field_left = if show_multiline_hint {
+                (caption.right() + 25.0 * draft_s).max(box_.left() + box_.width() * 0.30 + 48.0 * draft_s)
             } else {
-                caption.right() + 25.0 * s
-            };
+                caption.right() + 25.0 * draft_s
+            }
+            .min((field_right - 48.0 * draft_s).max(box_.left() + 12.0 * draft_s));
             let field = Rect::from_min_max(
-                pos2(field_left, box_.top() + 14.0 * s),
-                pos2(box_.right() - 28.0 * s, box_.bottom() - 14.0 * s),
+                pos2(field_left, box_.top() + metrics.pad_y),
+                pos2(field_right, box_.bottom() - metrics.pad_y),
             );
-            let field_r = paint::radius(skin.field_radius * s);
+            let field_r = paint::radius(skin.field_radius * draft_s);
             p.rect_filled(field, field_r, skin.field_bg);
             if let Some(border) = skin.field_border {
                 p.rect_stroke(field, field_r, Stroke::new(1.5, border), StrokeKind::Inside);
@@ -1178,10 +1267,10 @@ impl Editor {
             if multiline {
                 paint_multiline_field(
                     p,
-                    field.shrink2(vec2(18.0 * s, 10.0 * s)),
+                    field.shrink2(vec2(18.0 * draft_s, metrics.inner_pad_y)),
                     visible_draft,
                     t!("Enter text to insert into the game"),
-                    w::font(22.0 * s),
+                    w::font(metrics.field_font),
                     &field_theme,
                     now,
                     true,
@@ -1191,10 +1280,10 @@ impl Editor {
             } else {
                 osk::paint_single_line_field(
                     p,
-                    field.shrink2(vec2(18.0 * s, 2.0 * s)),
+                    field.shrink2(vec2(18.0 * draft_s, metrics.inner_pad_y)),
                     visible_draft,
                     t!("Enter text to insert into the game"),
-                    w::font(23.0 * s),
+                    w::font(metrics.field_font),
                     &field_theme,
                     now,
                     true,
@@ -1208,7 +1297,8 @@ impl Editor {
         if physical_typing {
             actions.retain(|action| *action != osk::OverlayAction::Submit);
         }
-        if self.finish_frame(spelling, &actions) {
+        let osk_h_after = osk::overlay_height_for_ctx(ui.ctx(), screen, s, &self.osk);
+        if self.finish_frame(spelling, &actions) || (osk_h_after - osk_h).abs() > 0.5 {
             ui.ctx().request_repaint();
         }
     }
@@ -3621,6 +3711,382 @@ mod tests {
                     );
                     assert!(ed.take_submission().is_none() && ed.cancel_steamworks_reply().is_none());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn w95_g11_draft_roi_1080p_142x_and_720p_150x_stays_clear_without_crushing() {
+        use crate::bigpicture::{osk_prefs::OskPositionMode, steam_skin_switch::ActiveSkin};
+
+        let run_frame = |ctx: &egui::Context, editor: &mut Editor, screen: Rect, ppp: f32, s: f32, now: f64, mut keys: Vec<Press>| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(now),
+                focused: true,
+                ..Default::default()
+            };
+            let vp = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+            vp.native_pixels_per_point = Some(ppp);
+            vp.focused = Some(true);
+            let mut out = ctx.run_ui(raw, |ui| {
+                editor.frame(ui, screen, s, &Theme::default(), now, &mut keys);
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // 1. Verify compact shrunk-bar metrics never collapse the text field or multiline inner rect.
+        for multiline in [false, true] {
+            for s in [1.0_f32, 1.42, 1.5] {
+                let full = draft_bar_metrics(if multiline { 168.0 * s } else { 92.0 * s }, s, multiline);
+                assert!(!full.compact);
+                assert!((full.pad_y - 14.0 * s).abs() < 1e-4);
+
+                let min_bar = 40.0 * s;
+                let shrunk = draft_bar_metrics(min_bar, s, multiline);
+                assert!(shrunk.compact);
+                let field_h = min_bar - 2.0 * shrunk.pad_y;
+                let inner_h = field_h - 2.0 * shrunk.inner_pad_y;
+                assert!(field_h >= 27.9 * s, "shrunk field crushed at s={s}: {field_h}");
+                assert!(inner_h >= 19.9 * s && inner_h >= 4.0, "shrunk inner rect collapsed at s={s}: {inner_h}");
+            }
+        }
+
+        // 2. Real tModLoader (1281930) floating name box (upper) & `/` chat bar (lower)
+        // at 1080p@1.42x (both logical 1352x760@1.42 and 1920x1080@1.42/1.65) and
+        // 720p@1.5x (both 1280x720@1.5 with user scale 1.5 and 853x480@1.5).
+        let configs: &[([u32; 2], f32, f32, f32)] = &[
+            ([1920, 1080], 1.42, 1.0, 1.0),
+            ([1920, 1080], 1.0, 1.42, 1.42),
+            ([1920, 1080], 1.0, 1.65, 1.42),
+            ([1920, 1080], 1.5, 1.5, 1.0),
+            ([1280, 720], 1.5, 1.0, 1.0),
+            ([1280, 720], 1.5, 1.5, 1.0),
+        ];
+
+        for &([out_w, out_h], ppp, host_s, expected_draft_s) in configs {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(out_w as f32 / ppp, out_h as f32 / ppp));
+            for (field_rect_px, expected_dock_top) in [
+                // Upper-center character/world name box -> bottom dock.
+                (((out_w as i32) / 4, (out_h as i32) / 5, (out_w as i32) / 2, 42), false),
+                // Bottom `/` chat input bar -> top dock.
+                ((24, (out_h as i32) - 72, (out_w as i32) / 2, 42), true),
+            ] {
+                for multiline in [false, true] {
+                    let ctx = egui::Context::default();
+                    ctx.data_mut(|d| {
+                        d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+                        d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                            enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],
+                            position: if expected_dock_top { OskPositionMode::DockBottom } else { OskPositionMode::DockTop },
+                            scale_pct: 100,
+                            opacity_pct: 100,
+                            key_hover_haptics: false,
+                            ..Default::default()
+                        });
+                    });
+                    let req = SteamworksTextInputRequest {
+                        app_id: 1281930,
+                        token: "w95-tmodloader".into(),
+                        pid: 1281,
+                        request_id: 9501,
+                        floating: true,
+                        password: false,
+                        multiline,
+                        description: String::new(),
+                        char_max: 64,
+                        existing_text: String::new(),
+                        rect: Some(field_rect_px),
+                    };
+                    let key = req.key();
+                    let mut ed = Editor::for_steamworks(req);
+                    let placement = FloatingPlacement {
+                        output_size_px: [out_w, out_h],
+                        window_origin_px: [0, 0],
+                        window_size_px: [out_w, out_h],
+                        max_game_pixel_scale: 1,
+                    };
+                    assert!(ed.set_floating_placement(&key, Some(placement)));
+                    ed.change(Status::Active);
+                    ed.draft = "打/test".into();
+                    ed.osk.instant_menus = true;
+                    ed.osk.nav_sounds = false;
+
+                    let _ = run_frame(&ctx, &mut ed, screen, ppp, host_s, 1.0, vec![]);
+                    let settled = run_frame(&ctx, &mut ed, screen, ppp, host_s, 1.2, vec![]);
+                    assert!((ed.effective_draft_scale(&ctx, screen, host_s, true) - expected_draft_s).abs() < 0.01);
+                    let avoid = ed.osk.avoid_rect.expect("floating field resolved");
+                    assert_eq!(osk::dock_at_top(&ed.osk, screen), expected_dock_top);
+
+                    // Enter Pinyin preedit ("d", "a") to trigger candidate-bar expansion.
+                    ed.osk.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 3usize))); // d
+                    let _ = run_frame(&ctx, &mut ed, screen, ppp, host_s, 1.4, vec![Press::A]);
+                    ed.osk.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 1usize))); // a
+                    let _ = run_frame(&ctx, &mut ed, screen, ppp, host_s, 1.6, vec![Press::A]);
+                    assert_eq!(ed.osk.demo_composition(), Some(("da", 1)));
+                    let composing = run_frame(&ctx, &mut ed, screen, ppp, host_s, 1.8, vec![]);
+
+                    let colors = OskSkinColors::for_preset(ed.osk.theme_preset);
+                    for out in [&settled, &composing] {
+                        let osk_h = if std::ptr::eq(out, &composing) {
+                            osk::overlay_height_for_ctx(&ctx, screen, host_s, &ed.osk)
+                        } else {
+                            239.0 * expected_draft_s
+                        };
+                        let expected_panel_y = if expected_dock_top { screen.top() } else { screen.bottom() - osk_h };
+                        let expected_panel_w = screen.width().min(crate::bigpicture::steam_ui::osk::OSK_PANEL_WIDTH_CSS * expected_draft_s);
+                        let expected_panel = Rect::from_min_size(
+                            pos2(screen.center().x - expected_panel_w * 0.5, expected_panel_y),
+                            vec2(expected_panel_w, osk_h),
+                        );
+                        assert!(
+                            !expected_panel.intersect(avoid).is_positive(),
+                            "OSK panel overlapped game field at {out_w}x{out_h}@{ppp} s={host_s}",
+                        );
+                        let panel_painted = out.shapes.iter().any(|shape| {
+                            let egui::Shape::Rect(r) = &shape.shape else { return false };
+                            r.fill == colors.shell_bg
+                                && r.rect.min.distance(expected_panel.min) < 0.05
+                                && r.rect.max.distance(expected_panel.max) < 0.05
+                        });
+                        assert!(panel_painted, "OSK panel did not align with calibrated scale at {out_w}x{out_h}@{ppp}");
+
+                        let desired = if multiline {
+                            (168.0 * expected_draft_s).min((screen.height() - osk_h).max(40.0 * expected_draft_s))
+                        } else {
+                            92.0 * expected_draft_s
+                        };
+                        let bar = draft_band(screen, osk_h, desired, expected_dock_top, Some(avoid), expected_draft_s)
+                            .expect("draft band must fit on calibrated 1080p@1.42x and 720p@1.5x");
+                        assert!(!bar.intersect(avoid).is_positive(), "draft bar overlapped game field");
+                        assert!(!bar.intersect(expected_panel).is_positive(), "draft bar overlapped OSK panel");
+                        let bar_painted = out.shapes.iter().any(|shape| {
+                            let egui::Shape::Rect(r) = &shape.shape else { return false };
+                            r.fill == colors.shell_bg
+                                && r.rect.min.distance(bar.min) < 0.05
+                                && r.rect.max.distance(bar.max) < 0.05
+                        });
+                        assert!(bar_painted, "draft bar did not match calibrated inset {bar:?}");
+                        let field_painted = out.shapes.iter().any(|shape| {
+                            let egui::Shape::Rect(r) = &shape.shape else { return false };
+                            r.fill == colors.key_idle
+                                && r.rect.is_positive()
+                                && r.rect.height() >= 27.5 * expected_draft_s
+                                && r.rect.top() > bar.top()
+                                && r.rect.bottom() < bar.bottom()
+                                && !r.rect.intersect(avoid).is_positive()
+                        });
+                        assert!(field_painted, "draft text field crushed or escaped bar {bar:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w95_g11_pinyin_da_commit_rapid_en_pinyin_switch_and_b_dismiss_focus() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use crate::odin_layer::text::{FallbackInjectionPlan, plan_fallback_injection};
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let key_d = Id::unique(("bp-osk-k", 2usize, 3usize));
+        let key_a = Id::unique(("bp-osk-k", 2usize, 1usize));
+        let key_b = Id::unique(("bp-osk-k", 3usize, 5usize));
+        let key_lang = Id::unique(("bp-osk-k", 4usize, 1usize));
+        let key_cancel = Id::unique(("bp-osk-k", 4usize, 6usize));
+
+        let make_ctx = || {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| {
+                d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+                d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                    enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],
+                    theme: OskThemePreset::SteamDeckDefault,
+                    key_hover_haptics: false,
+                    ..Default::default()
+                });
+            });
+            ctx
+        };
+
+        let make_editor = |route: u8, req_id: u64, instant: bool| {
+            let mut ed = match route {
+                0 => Editor::for_steamworks(SteamworksTextInputRequest {
+                    app_id: 1281930,
+                    token: "w95-tmod-modal".into(),
+                    pid: 1281,
+                    request_id: req_id,
+                    floating: false,
+                    password: false,
+                    multiline: false,
+                    description: "World Name".into(),
+                    char_max: 64,
+                    existing_text: String::new(),
+                    rect: None,
+                }),
+                1 => {
+                    let mut e = Editor::for_steamworks(SteamworksTextInputRequest {
+                        app_id: 1281930,
+                        token: "w95-tmod-float".into(),
+                        pid: 1281,
+                        request_id: req_id,
+                        floating: true,
+                        password: false,
+                        multiline: false,
+                        description: String::new(),
+                        char_max: 64,
+                        existing_text: String::new(),
+                        rect: None,
+                    });
+                    e.change(Status::Active);
+                    e
+                }
+                _ => {
+                    let mut e = Editor::for_game_layer();
+                    assert!(e.try_enable_fallback(FALLBACK_WAIT_SECS, true));
+                    e
+                }
+            };
+            ed.osk.instant_menus = instant;
+            ed.osk.nav_sounds = false;
+            ed
+        };
+
+        // Part A: `da -> 打` + rapid ZH <-> EN switching + mid-preedit switch without dropping UTF-8 chars.
+        for route in [0u8, 1, 2] {
+            let ctx = make_ctx();
+            let mut ed = make_editor(route, 9600 + u64::from(route), true);
+            let mut t = 1.0;
+            let _ = w07_g11_draw(&ctx, &mut ed, screen, t, vec![]);
+
+            // 1. Pinyin `da` -> candidate #1 `打` via RT (must commit without submitting).
+            for cap in [key_d, key_a] {
+                t += 0.05;
+                ed.osk.focus.current = Some(cap);
+                let _ = w07_g11_draw(&ctx, &mut ed, screen, t, vec![Press::A]);
+            }
+            assert_eq!(ed.osk.demo_composition(), Some(("da", 1)));
+            t += 0.05;
+            let _ = w07_g11_draw(&ctx, &mut ed, screen, t, vec![Press::Rt]);
+            assert_eq!(ed.draft, "打");
+            assert!(!ed.osk.composing() && !ed.closed && ed.take_submission().is_none());
+
+            // 2. Rapid ZH -> EN switch (even racing RT), type `ab`, latch Shift, switch EN -> ZH.
+            t += 0.03;
+            ed.osk.focus.current = Some(key_lang);
+            let _ = w07_g11_draw(&ctx, &mut ed, screen, t, vec![Press::A, Press::Rt]);
+            assert!(ed.osk.demo_composition().is_none() && !ed.closed);
+            for cap in [key_a, key_b] {
+                t += 0.03;
+                ed.osk.focus.current = Some(cap);
+                let _ = w07_g11_draw(&ctx, &mut ed, screen, t, vec![Press::A]);
+            }
+            assert_eq!(ed.draft, "打ab");
+
+            ed.osk.shift = true;
+            t += 0.03;
+            ed.osk.focus.current = Some(key_lang);
+            let _ = w07_g11_draw(&ctx, &mut ed, screen, t, vec![Press::A]);
+            assert!(ed.osk.demo_composition().is_some() && !ed.osk.shift);
+
+            // 3. Rapid mid-preedit ZH -> EN -> ZH toggle clears only uncommitted `d`, keeping `打ab`.
+            t += 0.03;
+            ed.osk.focus.current = Some(key_d);
+            let _ = w07_g11_draw(&ctx, &mut ed, screen, t, vec![Press::A]);
+            assert_eq!(ed.osk.demo_composition(), Some(("d", 1)));
+            for _ in 0..2 {
+                t += 0.03;
+                ed.osk.focus.current = Some(key_lang);
+                let _ = w07_g11_draw(&ctx, &mut ed, screen, t, vec![Press::A]);
+            }
+            assert_eq!(ed.draft, "打ab");
+            assert!(!ed.osk.composing());
+
+            // 4. Immediately compose `da -> 打` again and confirm final UTF-8 payload `打ab打`.
+            for cap in [key_d, key_a] {
+                t += 0.03;
+                ed.osk.focus.current = Some(cap);
+                let _ = w07_g11_draw(&ctx, &mut ed, screen, t, vec![Press::A]);
+            }
+            assert_eq!(ed.osk.demo_composition(), Some(("da", 1)));
+            t += 0.03;
+            let _ = w07_g11_draw(&ctx, &mut ed, screen, t, vec![Press::Rt]);
+            assert_eq!(ed.draft, "打ab打");
+            assert!(!ed.closed && !ed.osk.composing());
+
+            t += 0.05;
+            let _ = w07_g11_draw(&ctx, &mut ed, screen, t, vec![Press::Rt]);
+            assert!(ed.closed && ed.label().is_none());
+            let sub = ed.take_submission().expect("single UTF-8 submission");
+            match route {
+                0 => {
+                    let reply = sub.steamworks_reply.unwrap();
+                    assert!(!reply.floating && reply.submitted && reply.text == "打ab打");
+                    assert!(sub.wayland_commit.is_none() && sub.virtual_keyboard_commit.is_none());
+                }
+                1 => {
+                    assert_eq!(sub.wayland_commit.as_deref(), Some("打ab打"));
+                    let reply = sub.steamworks_reply.unwrap();
+                    assert!(reply.floating && !reply.submitted && reply.text.is_empty());
+                }
+                _ => {
+                    assert_eq!(sub.virtual_keyboard_commit.as_deref(), Some("打ab打"));
+                    assert_eq!(plan_fallback_injection("打ab打"), Some(FallbackInjectionPlan::ClipboardPaste));
+                    assert!(sub.wayland_commit.is_none() && sub.steamworks_reply.is_none());
+                }
+            }
+            assert!(ed.take_submission().is_none());
+        }
+
+        // Part B: `B` and `Dismiss` cap cleanly tear down the overlay (label() == None -> game
+        // regains keyboard focus) during slide-in, mid-`da` preedit, and post-switch with zero leak.
+        for route in [0u8, 1, 2] {
+            for dismiss_mode in [0u8, 1, 2] {
+                let ctx = make_ctx();
+                let instant = dismiss_mode != 0;
+                let mut ed = make_editor(route, 9700 + u64::from(route) * 10 + u64::from(dismiss_mode), instant);
+                let _ = w07_g11_draw(&ctx, &mut ed, screen, 1.0, vec![]);
+                if dismiss_mode == 0 {
+                    // During 160ms slide-in animation: B wins over RT immediately.
+                    let _ = w07_g11_draw(&ctx, &mut ed, screen, 1.04, vec![Press::Rt, Press::B]);
+                } else {
+                    for (i, cap) in [key_d, key_a].into_iter().enumerate() {
+                        ed.osk.focus.current = Some(cap);
+                        let _ = w07_g11_draw(&ctx, &mut ed, screen, 1.1 + i as f64 * 0.05, vec![Press::A]);
+                    }
+                    assert_eq!(ed.osk.demo_composition(), Some(("da", 1)));
+                    if dismiss_mode == 1 {
+                        // Hardware B racing RT during `da` preedit.
+                        let _ = w07_g11_draw(&ctx, &mut ed, screen, 1.25, vec![Press::Rt, Press::B]);
+                    } else {
+                        // On-screen Dismiss/Cancel cap via A racing RT during `da` preedit.
+                        let _ = w07_g11_draw(&ctx, &mut ed, screen, 1.25, vec![]);
+                        assert!(ed.osk.focus.exists(key_cancel));
+                        ed.osk.focus.current = Some(key_cancel);
+                        let _ = w07_g11_draw(&ctx, &mut ed, screen, 1.30, vec![Press::Rt, Press::A]);
+                    }
+                }
+                assert!(ed.closed && ed.label().is_none(), "overlay must retire immediately so game keeps focus");
+                assert!(ed.draft.is_empty() && !ed.osk.composing() && ed.osk.focus.current.is_none());
+                let sub = ed.take_submission();
+                match route {
+                    0 => {
+                        let sub = sub.expect("modal cancel reply");
+                        assert!(sub.wayland_commit.is_none() && sub.virtual_keyboard_commit.is_none());
+                        let reply = sub.steamworks_reply.unwrap();
+                        assert!(!reply.floating && !reply.submitted && reply.text.is_empty());
+                    }
+                    1 => {
+                        let sub = sub.expect("floating dismiss reply");
+                        assert!(sub.wayland_commit.is_none() && sub.virtual_keyboard_commit.is_none());
+                        let reply = sub.steamworks_reply.unwrap();
+                        assert!(reply.floating && !reply.submitted && reply.text.is_empty());
+                    }
+                    _ => assert!(sub.is_none(), "manual dismiss must not inject text"),
+                }
+                let _ = w07_g11_draw(&ctx, &mut ed, screen, 1.40, vec![Press::Rt, Press::A]);
+                assert!(ed.take_submission().is_none() && ed.cancel_steamworks_reply().is_none());
             }
         }
     }
