@@ -600,7 +600,7 @@ fn validate_wallet_rates(v: &Value) -> WalletRates {
     let rate = |k: &str, missing, invalid| {
         let x = v.get(k).ok_or(missing)?;
         x.as_f64().or_else(|| x.as_str()?.parse::<f64>().ok())
-            .filter(|v| (0.0..=1.0).contains(v)).ok_or(invalid)
+            .filter(|v| is_valid_fee_rate(*v)).ok_or(invalid)
     };
     let units = |k: &str, missing, invalid| wallet_fee_units(v.get(k).ok_or(missing)?).ok_or(invalid);
     Ok((currency, model::fees::Rules {
@@ -654,7 +654,7 @@ pub fn parse_app_contexts(body: &str) -> Result<Vec<model::InventoryApp>, String
 }
 
 fn num(v: &Value) -> Option<u64> {
-    v.as_u64().or_else(|| v.as_str()?.replace(',', "").parse().ok())
+    v.as_u64().or_else(|| v.as_str()?.replace(',', "").trim().parse().ok())
 }
 
 fn str_of(v: &Value, key: &str) -> String {
@@ -1463,7 +1463,12 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
                 .and_then(|p| p.as_array())
                 .map(|p| {
                     p.iter()
-                        .filter_map(|x| Some((num(x.get("time")?)?, x.get("price_median")?.as_f64()?, x.get("purchases").and_then(num).unwrap_or(0) as u32)))
+                        .filter_map(|x| {
+                            let time = num(x.get("time")?)?;
+                            let median = x.get("price_median")?.as_f64().filter(|v| v.is_finite() && *v >= 0.0)?;
+                            let purchases = x.get("purchases").and_then(num).unwrap_or(0) as u32;
+                            Some((time, median, purchases))
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1559,6 +1564,15 @@ fn trade_result(v: &Value) -> Result<model::TradeOfferSent, String> {
 }
 
 pub async fn sell(web: &Web, app: AppId, context: u64, asset: u64, amount: u64, receive: u64) -> Result<bool, String> {
+    if web.me == 0 || web.session_id.is_empty() {
+        return Err("Steam web sign-in required".into());
+    }
+    if amount == 0 {
+        return Err("Invalid listing amount".into());
+    }
+    if receive == 0 || receive > i32::MAX as u64 {
+        return Err("Invalid listing price".into());
+    }
     let v: Value = web
         .http
         .post(format!("{COMMUNITY}/market/sellitem/"))
@@ -1568,7 +1582,7 @@ pub async fn sell(web: &Web, app: AppId, context: u64, asset: u64, amount: u64, 
             ("appid", app.to_string()),
             ("contextid", context.to_string()),
             ("assetid", asset.to_string()),
-            ("amount", amount.max(1).to_string()),
+            ("amount", amount.to_string()),
             ("price", receive.to_string()),
         ])
         .send()
@@ -1879,12 +1893,183 @@ pub struct SellerFeePreview {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeeUnavailable { UnknownCurrency, MissingRules, InvalidRate, InvalidAmount }
 
+fn is_valid_fee_rate(rate: f64) -> bool {
+    rate.is_finite() && !rate.is_sign_negative() && rate <= 1.0
+}
+
+/// Exact minor-unit floor of `amount * rate` without IEEE-754 binary-float
+/// underflow (e.g. `60 * 0.15 == 9`, `100 * 0.29 == 29`, `700 * 0.03 == 21`).
+/// Expects `is_valid_fee_rate(rate)`.
+fn mul_rate_floor_exact(amount: u64, rate: f64) -> u64 {
+    if amount == 0 || rate == 0.0 {
+        return 0;
+    }
+    if rate == 1.0 {
+        return amount;
+    }
+    // Rust's f64 Display emits the shortest round-tripping decimal representation
+    // without scientific notation (<= 17 significant digits), so decimal Steam fee
+    // rates like 0.05, 0.10, 0.15, 0.03, 0.29 produce exact decimal numerators.
+    let text = rate.to_string();
+    let Some(frac) = text.strip_prefix("0.") else {
+        return ((amount as f64) * rate).floor().clamp(0.0, amount as f64) as u64;
+    };
+    let trimmed = frac.trim_end_matches('0');
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let leading_zeros = trimmed.bytes().take_while(|&b| b == b'0').count();
+    let sig_str = &trimmed[leading_zeros..];
+    let Ok(sig) = sig_str.parse::<u128>() else {
+        return ((amount as f64) * rate).floor().clamp(0.0, amount as f64) as u64;
+    };
+    let mut val = (amount as u128).saturating_mul(sig);
+    let mut remaining_scale = leading_zeros + sig_str.len();
+    while remaining_scale > 0 && val > 0 {
+        let step = remaining_scale.min(18) as u32;
+        val /= 10_u128.pow(step);
+        remaining_scale -= step as usize;
+    }
+    u64::try_from(val).unwrap_or(amount)
+}
+
+/// Exact, overflow-checked `(steam_fee, game_fee)` in minor units when the seller
+/// receives `receive` minor units.
+///
+/// - `receive == 0` returns `Some((0, 0))` (after validating fee rates).
+/// - Any positive percentage fee enforces at least a 1 minor-unit fee floor (or
+///   `rules.minimum`, whichever is greater) so rounding never collapses an active
+///   percentage fee to zero.
+/// - Returns `None` on invalid rates (`NaN`, negative, `-0.0`, `> 1.0`, `Infinity`)
+///   or `u64` arithmetic overflow.
+pub fn split_fees_exact(
+    receive: u64,
+    game_fee_rate: f64,
+    rules: &model::fees::Rules,
+) -> Option<(u64, u64)> {
+    if !is_valid_fee_rate(rules.percent)
+        || !is_valid_fee_rate(rules.game_default)
+        || !is_valid_fee_rate(game_fee_rate)
+    {
+        return None;
+    }
+    if receive == 0 {
+        return Some((0, 0));
+    }
+    let steam_floor = if rules.percent > 0.0 {
+        rules.minimum.max(1)
+    } else {
+        rules.minimum
+    };
+    let steam = mul_rate_floor_exact(receive, rules.percent)
+        .max(steam_floor)
+        .checked_add(rules.base)?;
+    let game = if game_fee_rate > 0.0 {
+        mul_rate_floor_exact(receive, game_fee_rate).max(rules.minimum.max(1))
+    } else {
+        0
+    };
+    Some((steam, game))
+}
+
+/// Exact, overflow-checked buyer-facing total in minor units for a seller receiving `receive`.
+pub fn buyer_pays_exact(
+    receive: u64,
+    game_fee_rate: f64,
+    rules: &model::fees::Rules,
+) -> Option<u64> {
+    let (steam, game) = split_fees_exact(receive, game_fee_rate, rules)?;
+    if receive == 0 {
+        return Some(0);
+    }
+    receive.checked_add(steam)?.checked_add(game)
+}
+
+fn you_receive_exact(
+    buyer_pays: u64,
+    game_fee_rate: f64,
+    rules: &model::fees::Rules,
+) -> Option<u64> {
+    split_fees_exact(0, game_fee_rate, rules)?;
+    if buyer_pays == 0 {
+        return Some(0);
+    }
+    let (mut lo, mut hi) = (0_u64, buyer_pays);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if buyer_pays_exact(mid, game_fee_rate, rules).is_some_and(|total| total <= buyer_pays) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Some(lo)
+}
+
+/// Format a signed minor-unit market price, fee, or wallet balance for a known
+/// Steam wallet or market currency code (e.g. USD `1`/`2001`, CNY `23`/`2023`).
+/// Returns `None` for unknown or invalid currency codes instead of silently
+/// falling back to USD.
+pub fn format_market_money(minor_units: i64, currency: i32) -> Option<String> {
+    let code = normalized_market_currency(currency)?;
+    if !known_currency(code) {
+        return None;
+    }
+    Some(model::format_money(minor_units, code))
+}
+
+/// Format an unsigned minor-unit market amount without lossy `i64` clamping.
+/// Accepts known Steam wallet or market currency codes (`1`/`2001`, `23`/`2023`, ...).
+pub fn format_market_amount(minor_units: u64, currency: i32) -> Option<String> {
+    let code = normalized_market_currency(currency)?;
+    if !known_currency(code) {
+        return None;
+    }
+    if let Ok(signed) = i64::try_from(minor_units) {
+        return Some(model::format_money(signed, code));
+    }
+    let (iso, _, _) = model::currency(code);
+    let (pre, post, dec, th, whole) = match iso {
+        "USD" => ("$", "", '.', ",", false),
+        "EUR" => ("", "€", ',', " ", false),
+        "GBP" => ("£", "", '.', ",", false),
+        "RUB" => ("", " ₽", ',', " ", true),
+        "KZT" => ("", "₸", ',', " ", true),
+        "UAH" => ("", "₴", ',', " ", true),
+        "PLN" => ("", "zł", ',', " ", false),
+        "BRL" => ("R$ ", "", ',', ".", false),
+        "TRY" => ("₺", "", ',', ".", false),
+        "JPY" => ("¥ ", "", '.', ",", true),
+        "CNY" => ("¥ ", "", '.', ",", false),
+        "INR" => ("₹ ", "", '.', ",", true),
+        "CAD" => ("CDN$ ", "", '.', ",", false),
+        "AUD" => ("A$ ", "", '.', ",", false),
+        "CHF" => ("CHF ", "", '.', "'", false),
+        _ => return None,
+    };
+    let (units, minor) = (minor_units / 100, minor_units % 100);
+    let digits = units.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            grouped.push_str(th);
+        }
+        grouped.push(ch);
+    }
+    let frac = if whole && minor == 0 {
+        String::new()
+    } else {
+        format!("{dec}{minor:02}")
+    };
+    Some(format!("{pre}{grouped}{frac}{post}"))
+}
+
 pub(crate) fn wallet_fee_rate(currency: Option<i32>, rules: Option<&model::fees::Rules>,
     item_rate: Option<f64>) -> Result<f64, FeeUnavailable> {
     if !currency.is_some_and(known_currency) { return Err(FeeUnavailable::UnknownCurrency); }
     let rules = rules.ok_or(FeeUnavailable::MissingRules)?;
     let game = item_rate.unwrap_or(rules.game_default);
-    if [rules.percent, rules.game_default, game].iter().any(|r| !(0.0..=1.0).contains(r)) {
+    if [rules.percent, rules.game_default, game].iter().any(|r| !is_valid_fee_rate(*r)) {
         return Err(FeeUnavailable::InvalidRate);
     }
     // Rates come from a Steam page with signed 32-bit minor-unit fields.
@@ -1899,18 +2084,52 @@ pub fn checked_seller_fee_preview(buyer_pays: u64, currency: Option<i32>,
     let game = wallet_fee_rate(currency, rules, item_rate)?;
     let rules = rules.ok_or(FeeUnavailable::MissingRules)?;
     if buyer_pays == 0 || buyer_pays > i32::MAX as u64 { return Err(FeeUnavailable::InvalidAmount); }
-    // Keep even extreme but representable minimum fees logarithmic. All inputs
-    // here are bounded i32 minor units, so the model's u64 sums do not overflow.
-    let (mut lo, mut hi) = (0_u64, buyer_pays);
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if model::fees::buyer_pays(mid, game, rules) <= buyer_pays { lo = mid; }
-        else { hi = mid - 1; }
+    let you_receive = you_receive_exact(buyer_pays, game, rules)
+        .ok_or(FeeUnavailable::InvalidRate)?;
+    if you_receive == 0 { return Err(FeeUnavailable::InvalidAmount); }
+    let (steam_fee, game_fee) = split_fees_exact(you_receive, game, rules)
+        .ok_or(FeeUnavailable::InvalidAmount)?;
+    let total_fee = steam_fee.checked_add(game_fee).ok_or(FeeUnavailable::InvalidAmount)?;
+    let actual_buyer_pays = you_receive.checked_add(total_fee).ok_or(FeeUnavailable::InvalidAmount)?;
+    if actual_buyer_pays > buyer_pays || actual_buyer_pays > i32::MAX as u64 {
+        return Err(FeeUnavailable::InvalidAmount);
     }
-    if lo == 0 { return Err(FeeUnavailable::InvalidAmount); }
-    let (steam_fee, game_fee) = model::fees::split(lo, game, rules);
-    let total_fee = steam_fee + game_fee;
-    Ok(SellerFeePreview { buyer_pays: lo + total_fee, you_receive: lo, steam_fee, game_fee, total_fee })
+    Ok(SellerFeePreview {
+        buyer_pays: actual_buyer_pays,
+        you_receive,
+        steam_fee,
+        game_fee,
+        total_fee,
+    })
+}
+
+/// Strictly read-only forward fee preview from the seller-receives amount in minor units.
+/// Guarantees exact round-trip consistency with `checked_seller_fee_preview`.
+pub fn checked_buyer_fee_preview(
+    you_receive: u64,
+    currency: Option<i32>,
+    item_rate: Option<f64>,
+    rules: Option<&model::fees::Rules>,
+) -> Result<SellerFeePreview, FeeUnavailable> {
+    let game = wallet_fee_rate(currency, rules, item_rate)?;
+    let rules = rules.ok_or(FeeUnavailable::MissingRules)?;
+    if you_receive == 0 || you_receive > i32::MAX as u64 {
+        return Err(FeeUnavailable::InvalidAmount);
+    }
+    let (steam_fee, game_fee) = split_fees_exact(you_receive, game, rules)
+        .ok_or(FeeUnavailable::InvalidAmount)?;
+    let total_fee = steam_fee.checked_add(game_fee).ok_or(FeeUnavailable::InvalidAmount)?;
+    let buyer_pays = you_receive.checked_add(total_fee).ok_or(FeeUnavailable::InvalidAmount)?;
+    if buyer_pays > i32::MAX as u64 {
+        return Err(FeeUnavailable::InvalidAmount);
+    }
+    Ok(SellerFeePreview {
+        buyer_pays,
+        you_receive,
+        steam_fee,
+        game_fee,
+        total_fee,
+    })
 }
 
 /// Compute a read-only seller fee breakdown from a buyer-facing price in minor units (cents).
@@ -1919,29 +2138,33 @@ pub fn preview_seller_fees(
     game_fee_rate: f64,
     rules: &model::fees::Rules,
 ) -> SellerFeePreview {
+    let zero = SellerFeePreview {
+        buyer_pays: 0,
+        you_receive: 0,
+        steam_fee: 0,
+        game_fee: 0,
+        total_fee: 0,
+    };
     if buyer_pays == 0 {
-        return SellerFeePreview {
-            buyer_pays: 0,
-            you_receive: 0,
-            steam_fee: 0,
-            game_fee: 0,
-            total_fee: 0,
-        };
+        return zero;
     }
-    let you_receive = model::fees::you_receive(buyer_pays, game_fee_rate, rules);
+    let Some(you_receive) = you_receive_exact(buyer_pays, game_fee_rate, rules) else {
+        return zero;
+    };
     if you_receive == 0 {
-        return SellerFeePreview {
-            buyer_pays,
-            you_receive: 0,
-            steam_fee: 0,
-            game_fee: 0,
-            total_fee: 0,
-        };
+        return SellerFeePreview { buyer_pays, ..zero };
     }
-    let (steam_fee, game_fee) = model::fees::split(you_receive, game_fee_rate, rules);
-    let total_fee = steam_fee.saturating_add(game_fee);
+    let Some((steam_fee, game_fee)) = split_fees_exact(you_receive, game_fee_rate, rules) else {
+        return zero;
+    };
+    let Some(total_fee) = steam_fee.checked_add(game_fee) else {
+        return zero;
+    };
+    let Some(actual_buyer_pays) = you_receive.checked_add(total_fee) else {
+        return zero;
+    };
     SellerFeePreview {
-        buyer_pays: you_receive.saturating_add(total_fee),
+        buyer_pays: actual_buyer_pays,
         you_receive,
         steam_fee,
         game_fee,
@@ -2039,7 +2262,7 @@ fn listing(x: &Value, status: model::ListingStatus) -> Option<model::MyListing> 
         tracing::debug!("listing fields: {:?}", keys.iter().map(|k| (*k, x.get(*k))).collect::<Vec<_>>());
     }
     let receive = x.get("original_price").or_else(|| x.get("price")).and_then(num).unwrap_or(0);
-    let fee = x.get("fee").and_then(num).unwrap_or(0);
+    let fee = listing_fee(x);
     Some(model::MyListing {
         listing_id: num(x.get("listingid")?)?,
         app_id: a.get("appid").and_then(num).unwrap_or(0) as AppId,
@@ -2452,7 +2675,9 @@ fn parse_market_history_page(v: &Value) -> Result<model::MarketHistory, MyListin
             }
             model::MarketHistoryKind::Purchased => {
                 let paid = purchase.and_then(|p| p.get("paid_amount")).and_then(num).unwrap_or(0);
-                let fee = purchase.and_then(|p| p.get("paid_fee")).and_then(num).unwrap_or(0);
+                let fee = purchase
+                    .and_then(|p| p.get("paid_fee").and_then(num).or_else(|| Some(listing_fee(p))))
+                    .unwrap_or(0);
                 let cur = decode_market_currency(purchase.and_then(|p| p.get("currencyid")));
                 (paid.saturating_add(fee), cur)
             }
@@ -2461,7 +2686,7 @@ fn parse_market_history_page(v: &Value) -> Result<model::MarketHistory, MyListin
                     .and_then(|l| l.get("original_price").or_else(|| l.get("price")))
                     .and_then(num)
                     .unwrap_or(0);
-                let fee = listing_obj.and_then(|l| l.get("fee")).and_then(num).unwrap_or(0);
+                let fee = listing_obj.map(listing_fee).unwrap_or(0);
                 let cur = decode_market_currency(listing_obj.and_then(|l| l.get("currencyid")));
                 (base.saturating_add(fee), cur)
             }
@@ -4260,6 +4485,282 @@ var g_strInventoryLoadURL = "x";</script>"#;
         assert_eq!((gap.buyer_pays, gap.you_receive, gap.steam_fee, gap.game_fee), (21, 19, 1, 1));
         assert_eq!(super::checked_seller_fee_preview(0, Some(23), None, Some(&rules)), Err(super::FeeUnavailable::InvalidAmount));
         assert_eq!(super::checked_seller_fee_preview(i32::MAX as u64 + 1, Some(23), None, Some(&rules)), Err(super::FeeUnavailable::InvalidAmount));
+    }
+
+    #[test]
+    fn n0708_cny_usd_currency_formatting_and_zero_balance_boundaries() {
+        // USD (wallet 1 & market 2001) and CNY (wallet 23 & market 2023) formatting.
+        for usd in [1, 2001] {
+            assert_eq!(super::format_market_money(0, usd).as_deref(), Some("$0.00"));
+            assert_eq!(super::format_market_money(1, usd).as_deref(), Some("$0.01"));
+            assert_eq!(super::format_market_money(3, usd).as_deref(), Some("$0.03"));
+            assert_eq!(super::format_market_money(115, usd).as_deref(), Some("$1.15"));
+            assert_eq!(super::format_market_money(123_456, usd).as_deref(), Some("$1,234.56"));
+            assert_eq!(super::format_market_money(-1, usd).as_deref(), Some("-$0.01"));
+            assert_eq!(super::format_market_money(-123_456, usd).as_deref(), Some("-$1,234.56"));
+            assert_eq!(super::format_market_money(i64::MIN, usd).as_deref(), Some("-$92,233,720,368,547,758.08"));
+            assert_eq!(super::format_market_amount(0, usd).as_deref(), Some("$0.00"));
+            assert_eq!(super::format_market_amount(u64::MAX, usd).as_deref(), Some("$184,467,440,737,095,516.15"));
+        }
+        for cny in [23, 2023] {
+            assert_eq!(super::format_market_money(0, cny).as_deref(), Some("¥ 0.00"));
+            assert_eq!(super::format_market_money(1, cny).as_deref(), Some("¥ 0.01"));
+            assert_eq!(super::format_market_money(3, cny).as_deref(), Some("¥ 0.03"));
+            assert_eq!(super::format_market_money(115, cny).as_deref(), Some("¥ 1.15"));
+            assert_eq!(super::format_market_money(123_456, cny).as_deref(), Some("¥ 1,234.56"));
+            assert_eq!(super::format_market_money(-1, cny).as_deref(), Some("-¥ 0.01"));
+            assert_eq!(super::format_market_money(-123_456, cny).as_deref(), Some("-¥ 1,234.56"));
+            assert_eq!(super::format_market_amount(0, cny).as_deref(), Some("¥ 0.00"));
+            assert_eq!(super::format_market_amount(u64::MAX, cny).as_deref(), Some("¥ 184,467,440,737,095,516.15"));
+        }
+
+        // Unknown / malformed / double-offset currency codes MUST NOT silently format as USD.
+        for bad in [0, -1, 999, 2000, 4001, 4023, i32::MIN, i32::MAX] {
+            assert_eq!(super::format_market_money(0, bad), None, "bad currency {bad}");
+            assert_eq!(super::format_market_money(115, bad), None, "bad currency {bad}");
+            assert_eq!(super::format_market_amount(115, bad), None, "bad currency {bad}");
+        }
+
+        // Zero-balance active CNY & USD wallets still yield valid market fee rules for selling.
+        for (currency, balance) in [
+            (23, serde_json::json!(0)),
+            (23, serde_json::json!("0")),
+            (23, serde_json::json!("0.00")),
+            (1, serde_json::json!(0)),
+            (1, serde_json::json!("0.00")),
+        ] {
+            let wallet = serde_json::json!({
+                "wallet_currency": currency,
+                "wallet_balance": balance,
+                "wallet_delayed_balance": "0",
+                "wallet_fee": 1,
+                "wallet_fee_minimum": "0.01",
+                "wallet_fee_base": "0.00",
+                "wallet_fee_percent": "0.05",
+                "wallet_publisher_fee_percent_default": "0.10"
+            });
+            let (parsed_cur, rules) = super::validate_wallet_rates(&wallet).unwrap();
+            assert_eq!(parsed_cur, currency);
+            assert_eq!(rules, model::fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default: 0.10 });
+            let preview = super::checked_seller_fee_preview(3, Some(parsed_cur), None, Some(&rules)).unwrap();
+            assert_eq!((preview.buyer_pays, preview.you_receive, preview.steam_fee, preview.game_fee), (3, 1, 1, 1));
+        }
+
+        // Unactivated zero-balance wallet (wallet_fee: 0 or currency: 0) fails closed.
+        let unactivated = serde_json::json!({
+            "wallet_currency": 0,
+            "wallet_balance": 0,
+            "wallet_fee": 0,
+            "wallet_fee_minimum": 1,
+            "wallet_fee_base": 0,
+            "wallet_fee_percent": "0.05",
+            "wallet_publisher_fee_percent_default": "0.10"
+        });
+        assert_eq!(super::validate_wallet_rates(&unactivated).err(), Some(super::WalletFeeReject::FeesDisabled));
+        let mut zero_cur = unactivated.clone();
+        zero_cur["wallet_fee"] = serde_json::json!(1);
+        assert_eq!(super::validate_wallet_rates(&zero_cur).err(), Some(super::WalletFeeReject::InvalidCurrency));
+    }
+
+    #[test]
+    fn n0708_exact_minor_unit_fee_rounding_minimum_floors_and_overflow_guards() {
+        use super::{
+            buyer_pays_exact, checked_buyer_fee_preview, checked_seller_fee_preview,
+            preview_seller_fees, split_fees_exact, FeeUnavailable::*, SellerFeePreview,
+        };
+
+        // 1. Exact decimal minor-unit rounding fixes IEEE-754 binary-float underflow cases
+        //    where (amount as f64 * rate).floor() loses 1 minor unit:
+        //    60 * 0.15 = 8.999999999999998 (f64) vs 9 (exact)
+        //    120 * 0.15 = 17.999999999999996 (f64) vs 18 (exact)
+        //    100 * 0.29 = 28.999999999999996 (f64) vs 29 (exact)
+        //    700 * 0.03 = 20.999999999999996 (f64) vs 21 (exact)
+        //    100 * 0.58 = 57.99999999999999  (f64) vs 58 (exact)
+        let r15 = model::fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default: 0.15 };
+        assert_eq!(split_fees_exact(60, 0.15, &r15), Some((3, 9)));
+        assert_eq!(buyer_pays_exact(60, 0.15, &r15), Some(72));
+        assert_eq!(
+            checked_seller_fee_preview(72, Some(23), Some(0.15), Some(&r15)).unwrap(),
+            SellerFeePreview { buyer_pays: 72, you_receive: 60, steam_fee: 3, game_fee: 9, total_fee: 12 }
+        );
+        assert_eq!(split_fees_exact(120, 0.15, &r15), Some((6, 18)));
+        assert_eq!(buyer_pays_exact(120, 0.15, &r15), Some(144));
+
+        let r29 = model::fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default: 0.29 };
+        assert_eq!(split_fees_exact(100, 0.29, &r29), Some((5, 29)));
+        assert_eq!(buyer_pays_exact(100, 0.29, &r29), Some(134));
+
+        let r03 = model::fees::Rules { minimum: 1, percent: 0.03, base: 0, game_default: 0.10 };
+        assert_eq!(split_fees_exact(700, 0.10, &r03), Some((21, 70)));
+        assert_eq!(buyer_pays_exact(700, 0.10, &r03), Some(791));
+
+        let r58 = model::fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default: 0.58 };
+        assert_eq!(split_fees_exact(100, 0.58, &r58), Some((5, 58)));
+
+        // Large values beyond f64 53-bit significand remain exact without precision drift.
+        let std_rules = model::fees::Rules::default();
+        assert_eq!(split_fees_exact(u64::MAX, 0.10, &std_rules), Some((922_337_203_685_477_580, 1_844_674_407_370_955_161)));
+        assert_eq!(buyer_pays_exact(u64::MAX, 0.10, &std_rules), None);
+
+        // 2. Minimum 1-unit fee floor even if rules.minimum == 0 when percentage rates are positive.
+        let zero_min = model::fees::Rules { minimum: 0, percent: 0.05, base: 0, game_default: 0.10 };
+        assert_eq!(split_fees_exact(1, 0.10, &zero_min), Some((1, 1)));
+        assert_eq!(buyer_pays_exact(1, 0.10, &zero_min), Some(3));
+        assert_eq!(checked_seller_fee_preview(2, Some(1), None, Some(&zero_min)), Err(InvalidAmount));
+        assert_eq!(
+            checked_seller_fee_preview(3, Some(1), None, Some(&zero_min)).unwrap(),
+            SellerFeePreview { buyer_pays: 3, you_receive: 1, steam_fee: 1, game_fee: 1, total_fee: 2 }
+        );
+        // Zero fee rates with zero minimum produce zero fees.
+        let truly_zero = model::fees::Rules { minimum: 0, percent: 0.0, base: 0, game_default: 0.0 };
+        assert_eq!(split_fees_exact(1, 0.0, &truly_zero), Some((0, 0)));
+        assert_eq!(
+            checked_seller_fee_preview(1, Some(1), Some(0.0), Some(&truly_zero)).unwrap(),
+            SellerFeePreview { buyer_pays: 1, you_receive: 1, steam_fee: 0, game_fee: 0, total_fee: 0 }
+        );
+
+        // 3. Negative, -0.0, NaN, Infinity, >1.0, and overflow guards never panic or hang.
+        for bad_rate in [-0.0, -0.01, -1.0, 1.0001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(split_fees_exact(100, bad_rate, &std_rules), None);
+            assert_eq!(checked_seller_fee_preview(115, Some(1), Some(bad_rate), Some(&std_rules)), Err(InvalidRate));
+            assert_eq!(checked_buyer_fee_preview(100, Some(1), Some(bad_rate), Some(&std_rules)), Err(InvalidRate));
+            let p = preview_seller_fees(115, bad_rate, &std_rules);
+            assert_eq!(p, SellerFeePreview { buyer_pays: 0, you_receive: 0, steam_fee: 0, game_fee: 0, total_fee: 0 });
+            let mut bad_wallet = w42d_wallet_fixture();
+            bad_wallet["wallet_fee_percent"] = serde_json::json!(format!("{bad_rate}"));
+            assert_eq!(super::validate_wallet_rates(&bad_wallet).err(), Some(super::WalletFeeReject::InvalidPercent));
+        }
+
+        // u64::MAX / i32::MAX overflow guards in preview_seller_fees and checked_* previews.
+        let huge_base = model::fees::Rules { minimum: 1, percent: 0.05, base: u64::MAX, game_default: 0.10 };
+        assert_eq!(split_fees_exact(1, 0.10, &huge_base), None);
+        assert_eq!(buyer_pays_exact(1, 0.10, &huge_base), None);
+        let p_huge = preview_seller_fees(u64::MAX, 0.10, &huge_base);
+        assert_eq!(p_huge.you_receive, 0);
+        assert_eq!(p_huge.total_fee, 0);
+
+        let p_max = preview_seller_fees(u64::MAX, 0.10, &std_rules);
+        assert!(p_max.you_receive > 0);
+        assert_eq!(p_max.buyer_pays, p_max.you_receive + p_max.total_fee);
+        assert_eq!(p_max.total_fee, p_max.steam_fee + p_max.game_fee);
+        assert!(buyer_pays_exact(p_max.you_receive + 1, 0.10, &std_rules).is_none());
+
+        // Wire i32::MAX ceiling enforced on both forward and inverse checked previews.
+        assert_eq!(checked_buyer_fee_preview(0, Some(23), None, Some(&std_rules)), Err(InvalidAmount));
+        assert_eq!(checked_buyer_fee_preview(i32::MAX as u64, Some(23), None, Some(&std_rules)), Err(InvalidAmount));
+        let max_valid_seller = checked_seller_fee_preview(i32::MAX as u64, Some(23), None, Some(&std_rules)).unwrap();
+        assert!(max_valid_seller.buyer_pays <= i32::MAX as u64);
+        assert_eq!(
+            checked_buyer_fee_preview(max_valid_seller.you_receive, Some(23), None, Some(&std_rules)),
+            Ok(max_valid_seller)
+        );
+        assert_eq!(
+            checked_buyer_fee_preview(max_valid_seller.you_receive + 1, Some(23), None, Some(&std_rules)),
+            Err(InvalidAmount)
+        );
+    }
+
+    #[test]
+    fn n0708_buyer_pays_and_seller_receives_inverse_consistency_across_currencies() {
+        use super::{
+            buyer_pays_exact, checked_buyer_fee_preview, checked_seller_fee_preview,
+            preview_seller_fees,
+        };
+        let configs = [
+            (1, model::fees::Rules::default(), None), // USD 5% + 10%, min 1
+            (23, model::fees::Rules::default(), None), // CNY 5% + 10%, min 1
+            (23, model::fees::Rules { minimum: 1, percent: 0.05, base: 2, game_default: 0.15 }, Some(0.15)), // CNY 5% + 15% + base 2
+            (24, model::fees::Rules::default(), Some(0.0)), // INR 5% + 0% game fee
+            (37, model::fees::Rules { minimum: 400, percent: 0.05, base: 0, game_default: 0.10 }, None), // KZT min 400
+        ];
+
+        for (currency, rules, item_rate) in configs {
+            let game = item_rate.unwrap_or(rules.game_default);
+            // 1. Forward -> Inverse round-trip: strictly injective for every seller receive amount.
+            for receive in 1_u64..=1_500 {
+                let fwd = checked_buyer_fee_preview(receive, Some(currency), item_rate, Some(&rules)).unwrap();
+                assert_eq!(fwd.you_receive, receive);
+                assert_eq!(fwd.total_fee, fwd.steam_fee + fwd.game_fee);
+                assert_eq!(fwd.buyer_pays, fwd.you_receive + fwd.total_fee);
+
+                let inv = checked_seller_fee_preview(fwd.buyer_pays, Some(currency), item_rate, Some(&rules)).unwrap();
+                assert_eq!(inv, fwd, "round-trip mismatch currency={currency} receive={receive}");
+
+                let unchecked = preview_seller_fees(fwd.buyer_pays, game, &rules);
+                assert_eq!(unchecked, fwd, "preview_seller_fees mismatch currency={currency} receive={receive}");
+            }
+
+            // 2. Inverse -> Forward maximality & idempotence across all buyer amounts (including gap cents).
+            let min_buyer = buyer_pays_exact(1, game, &rules).unwrap();
+            for target_buyer in 1_u64..=min_buyer.saturating_add(800) {
+                let checked = checked_seller_fee_preview(target_buyer, Some(currency), item_rate, Some(&rules));
+                let unchecked = preview_seller_fees(target_buyer, game, &rules);
+                if target_buyer < min_buyer {
+                    assert_eq!(checked, Err(super::FeeUnavailable::InvalidAmount));
+                    assert_eq!(unchecked.you_receive, 0);
+                    assert_eq!(unchecked.total_fee, 0);
+                } else {
+                    let p = checked.unwrap();
+                    assert_eq!(unchecked, p);
+                    assert!(p.you_receive >= 1);
+                    assert!(p.buyer_pays <= target_buyer);
+                    assert_eq!(p.total_fee, p.steam_fee + p.game_fee);
+                    assert_eq!(p.buyer_pays, p.you_receive + p.total_fee);
+                    let next_buyer = buyer_pays_exact(p.you_receive + 1, game, &rules).unwrap();
+                    assert!(next_buyer > target_buyer, "not maximal at target={target_buyer}");
+                    // Re-running inverse on the snapped buyer_pays is idempotent.
+                    assert_eq!(
+                        checked_seller_fee_preview(p.buyer_pays, Some(currency), item_rate, Some(&rules)).unwrap(),
+                        p
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn n0708_sell_guards_and_legacy_fee_fallbacks() {
+        let web = n0708_fixture_web();
+        // Zero price, overflow price, zero amount, and anonymous session fail closed before HTTP.
+        assert!(super::sell(&web, 440, 2, 1, 1, 0).await.is_err());
+        assert!(super::sell(&web, 440, 2, 1, 1, i32::MAX as u64 + 1).await.is_err());
+        assert!(super::sell(&web, 440, 2, 1, 0, 100).await.is_err());
+        assert!(super::sell(&super::Web::anonymous(), 440, 2, 1, 1, 100).await.is_err());
+
+        // Legacy listing without `fee` sums `steam_fee` + `publisher_fee` and trims comma numbers.
+        let legacy = serde_json::json!({
+            "listingid": " 12345 ",
+            "original_price": "1,000",
+            "steam_fee": "50",
+            "publisher_fee": "100",
+            "currencyid": "2023",
+            "asset": { "appid": 730, "name": "Key", "market_hash_name": "Key" }
+        });
+        let row = super::listing(&legacy, model::ListingStatus::Active).unwrap();
+        assert_eq!(row.listing_id, 12345);
+        assert_eq!(row.you_receive, 1000);
+        assert_eq!(row.buyer_pays, 1150);
+        assert_eq!(row.currency, 23);
+
+        // Legacy history purchase falls back to steam_fee + publisher_fee when paid_fee is absent.
+        let hist = super::parse_market_history_page(&serde_json::json!({
+            "success": true,
+            "total_count": 1,
+            "events": [{ "listingid": "10", "purchaseid": "20", "event_type": 4, "time_event": 1700000000 }],
+            "purchases": {
+                "10_20": {
+                    "paid_amount": 1000,
+                    "steam_fee": 50,
+                    "publisher_fee": 100,
+                    "currencyid": 2023,
+                    "asset": { "appid": 730, "contextid": "2", "id": "1", "amount": "1" }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(hist.entries.len(), 1);
+        assert_eq!(hist.entries[0].price, 1150);
+        assert_eq!(hist.entries[0].currency, 23);
     }
 }
 

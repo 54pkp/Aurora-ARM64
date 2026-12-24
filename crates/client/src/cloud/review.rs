@@ -1031,6 +1031,14 @@ impl RetryJournal {
         pending.is_subset(&prior) && prior.difference(&pending).all(|item| same.contains(*item))
     }
 
+    fn all_converged(&self, converged: &[PlannedTransfer]) -> bool {
+        if self.planned.is_empty() {
+            return false;
+        }
+        let same: BTreeSet<_> = converged.iter().collect();
+        self.planned.iter().all(|item| same.contains(item))
+    }
+
     pub(crate) fn load_or_new(
         path: &Path, account: u64, app_id: u32, direction: RetryDirection,
         items: &[PlannedTransfer], converged: &[PlannedTransfer],
@@ -1039,11 +1047,32 @@ impl RetryJournal {
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(fresh),
             Err(e) => return Err(e.to_string()),
+            Ok(meta) if super::is_symlink_or_reparse(&meta) || !meta.is_file() => {
+                return Err("retry journal path is not a regular file".into());
+            }
             Ok(_) => {}
         }
-        // Never silently discard an unreadable journal or its only rollback receipt.
-        let existing = Self::load_scoped(path, Some((account, app_id)))?;
+        let existing = match Self::load_scoped(path, Some((account, app_id))) {
+            Ok(existing) => existing,
+            // Upload journals hold no local rollback backup receipt (truth is always
+            // reconciled against the fresh remote changelist). Do not let a truncated
+            // or corrupt upload journal permanently wedge post-reconnect uploads.
+            Err(_) if direction == RetryDirection::LocalWins => {
+                let _ = std::fs::remove_file(path);
+                return Ok(fresh);
+            }
+            // Never silently discard an unreadable CloudWins journal or its rollback receipt.
+            Err(e) => return Err(e),
+        };
         if existing.resumes(&fresh, converged) { return Ok(existing); }
+        // If every transfer in the previous batch was already committed or converged
+        // (e.g. a disconnect/crash happened right before removing the completed journal),
+        // cleanly supersede it instead of wedging future cloud syncs forever.
+        if !existing.planned.is_empty()
+            && (existing.is_complete(&existing.planned) || existing.all_converged(converged))
+        {
+            return Ok(fresh);
+        }
         // A disappeared companion is not proof that the interrupted batch
         // converged. Never replace its journal with a new rollback point for
         // overlapping targets unless we can prove zero files from the interrupted
@@ -1059,6 +1088,42 @@ impl RetryJournal {
             return Err(CHANGED.into());
         }
         Ok(fresh)
+    }
+
+    /// Remove a stale retry journal after a clean settled sync if and only if
+    /// it holds no unresolved partial download overwrites.
+    pub(crate) fn cleanup_if_settled(
+        path: &Path,
+        account: u64,
+        app_id: u32,
+        direction: RetryDirection,
+        converged: &[PlannedTransfer],
+    ) {
+        let Ok(meta) = std::fs::symlink_metadata(path) else { return };
+        if super::is_symlink_or_reparse(&meta) || !meta.is_file() {
+            return;
+        }
+        match Self::load_scoped(path, Some((account, app_id))) {
+            Ok(existing) if existing.direction == direction => {
+                let settled = match direction {
+                    RetryDirection::LocalWins => true,
+                    RetryDirection::CloudWins => {
+                        existing.backup.is_none()
+                            || (!existing.planned.is_empty()
+                                && (existing.is_complete(&existing.planned)
+                                    || existing.all_converged(converged)))
+                            || existing.all_originals_untouched()
+                    }
+                };
+                if settled {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            Err(_) if direction == RetryDirection::LocalWins => {
+                let _ = std::fs::remove_file(path);
+            }
+            _ => {}
+        }
     }
 
     /// True only when `committed` is empty AND every backed-up original file on disk
@@ -2432,5 +2497,89 @@ mod cloud_policy {
             RetryJournal::load_or_new(&journal_path, 7, 19, RetryDirection::CloudWins, &new_plan, &[]).unwrap_err(),
             CHANGED
         );
+    }
+
+    #[test]
+    fn s4_3_completed_download_journal_and_corrupt_upload_journal_recover_without_wedging() {
+        let root = tempfile::tempdir().unwrap();
+        let saves = root.path().join("saves");
+        let base = root.path().join("backups");
+        std::fs::create_dir(&saves).unwrap();
+        let a = saves.join("a.sav");
+        std::fs::write(&a, b"local-v1").unwrap();
+
+        let cloud_v1 = super::super::hex(&super::super::sha1(b"cloud-v1"));
+        let cloud_v2 = super::super::hex(&super::super::sha1(b"cloud-v2"));
+        let plan_v1 = vec![PlannedTransfer {
+            cloud_name: "a.sav".into(),
+            local_path: a.clone(),
+            target_sha: cloud_v1.clone(),
+        }];
+        let plan_v2 = vec![PlannedTransfer {
+            cloud_name: "a.sav".into(),
+            local_path: a.clone(),
+            target_sha: cloud_v2,
+        }];
+
+        // 1. Simulate a crash right after every download file was committed, before remove_file.
+        let dl_journal_path = base.join("retry-download-7.json");
+        let mut completed = RetryJournal::new(7, 19, RetryDirection::CloudWins, &plan_v1).unwrap();
+        completed
+            .execute_cloud_wins(&base, 1_700_000_200, &plan_v1, |_| Ok(b"cloud-v1".to_vec()))
+            .unwrap();
+        assert!(completed.is_complete(&plan_v1));
+        completed.save(&dl_journal_path).unwrap();
+        let old_backup_dir = completed.backup_receipt().unwrap().backup_dir.clone();
+
+        // Next sync has cloud v2: load_or_new must NOT wedge permanently on the completed v1 journal,
+        // and must leave the historical rollback backup intact on disk.
+        let fresh_v2 = RetryJournal::load_or_new(
+            &dl_journal_path, 7, 19, RetryDirection::CloudWins, &plan_v2, &[],
+        )
+        .expect("completed download journal must not permanently wedge future downloads");
+        assert!(fresh_v2.backup_receipt().is_none());
+        assert!(old_backup_dir.exists());
+
+        // Settled cleanup removes a completed download journal cleanly.
+        RetryJournal::cleanup_if_settled(
+            &dl_journal_path, 7, 19, RetryDirection::CloudWins, &plan_v1,
+        );
+        assert!(!dl_journal_path.exists());
+
+        // 2. Partial (incomplete) download journal must NOT be deleted by cleanup_if_settled.
+        let b = saves.join("b.sav");
+        std::fs::write(&b, b"local-b").unwrap();
+        let two_plan = vec![
+            PlannedTransfer { cloud_name: "a.sav".into(), local_path: a.clone(), target_sha: cloud_v1.clone() },
+            PlannedTransfer { cloud_name: "b.sav".into(), local_path: b.clone(), target_sha: cloud_v1.clone() },
+        ];
+        let mut partial = RetryJournal::new(7, 19, RetryDirection::CloudWins, &two_plan).unwrap();
+        assert!(partial
+            .execute_cloud_wins(&base, 1_700_000_210, &two_plan, |item| {
+                if item.cloud_name == "a.sav" { Ok(b"cloud-v1".to_vec()) } else { Err("drop".into()) }
+            })
+            .is_err());
+        partial.save(&dl_journal_path).unwrap();
+        RetryJournal::cleanup_if_settled(
+            &dl_journal_path, 7, 19, RetryDirection::CloudWins, &two_plan[..1],
+        );
+        assert!(dl_journal_path.exists(), "incomplete download journal must stay protected");
+
+        // 3. Corrupt CloudWins journal still fails closed; corrupt LocalWins journal self-heals.
+        let corrupt_dl = base.join("retry-download-corrupt.json");
+        std::fs::write(&corrupt_dl, b"{truncated").unwrap();
+        assert!(
+            RetryJournal::load_or_new(&corrupt_dl, 7, 19, RetryDirection::CloudWins, &plan_v2, &[]).is_err(),
+            "corrupt download journal must fail closed to protect rollback receipt"
+        );
+
+        let corrupt_ul = base.join("retry-upload-7.json");
+        std::fs::write(&corrupt_ul, b"{truncated").unwrap();
+        let recovered_ul = RetryJournal::load_or_new(
+            &corrupt_ul, 7, 19, RetryDirection::LocalWins, &plan_v2, &[],
+        )
+        .expect("corrupt upload journal carries no rollback receipt and must self-heal");
+        assert!(recovered_ul.backup_receipt().is_none());
+        assert!(!corrupt_ul.exists());
     }
 }

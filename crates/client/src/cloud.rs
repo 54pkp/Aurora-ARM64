@@ -84,7 +84,11 @@ impl CloudRuntimeView {
         match event {
             Event::Link(link) => {
                 s.online = *link == Link::Online;
-                if !s.online { s.active.clear(); s.conflicts.clear(); }
+                if !s.online {
+                    s.active.clear();
+                    s.conflicts.clear();
+                    s.awaiting_queue_owner = false;
+                }
             }
             Event::CloudPending(_) => { s.pending = None; s.awaiting_queue_owner = true; }
             Event::CloudPendingOwned { owner, apps } if *owner == s.owner => {
@@ -1651,13 +1655,21 @@ async fn sync_reviewed_inner(
     let mut remote: HashMap<String, RemoteFile> = HashMap::new();
     let remote_raw_empty = match transport {
         CloudTransport::Live(conn) => {
-            let list: CCloudGetAppFileChangelistResponse = match conn
-                .call("Cloud.GetAppFileChangelist#1", &CCloudGetAppFileChangelistRequest { appid: Some(t.app_id), synced_change_number: Some(0) })
-                .await
+            let list: CCloudGetAppFileChangelistResponse = match cloud_rpc(
+                conn,
+                "Cloud.GetAppFileChangelist#1",
+                &CCloudGetAppFileChangelistRequest { appid: Some(t.app_id), synced_change_number: Some(0) },
+                valid,
+            )
+            .await
             {
                 Ok(r) => r,
+                Err(e) if e.kind == CloudErrorKind::Cancelled => {
+                    report.errors.push((String::new(), e.message));
+                    return report;
+                }
                 Err(e) => {
-                    report.errors.push((String::new(), format!("Couldn't reach Steam Cloud: {e}")));
+                    report.errors.push((String::new(), format!("Couldn't reach Steam Cloud: {}", e.message)));
                     return report;
                 }
             };
@@ -1696,7 +1708,14 @@ async fn sync_reviewed_inner(
             if revoked(&mut report, valid) {
                 return report;
             }
-            if let Ok(q) = conn.call::<_, CCloudClientGetAppQuotaUsageResponse>("Cloud.ClientGetAppQuotaUsage#1", &CCloudClientGetAppQuotaUsageRequest { appid: Some(t.app_id) }).await {
+            if let Ok(q) = cloud_rpc::<_, CCloudClientGetAppQuotaUsageResponse>(
+                conn,
+                "Cloud.ClientGetAppQuotaUsage#1",
+                &CCloudClientGetAppQuotaUsageRequest { appid: Some(t.app_id) },
+                valid,
+            )
+            .await
+            {
                 if q.max_num_bytes() > 0 {
                     report.quota_bytes = q.max_num_bytes();
                 }
@@ -2142,13 +2161,10 @@ async fn sync_reviewed_inner(
             Ok(j) => j,
             Err(e) => { report.errors.push((String::new(), e)); return report; }
         };
-        if let Err(e) = upload_journal.save(&upload_journal_path) {
-            report.errors.push((String::new(), e));
-            return report;
-        }
         // An interrupted acknowledgement is reconciled against the fresh, complete
         // remote listing above: matching SHA => Same, never enqueue/submit it twice.
-        // Conversely, a stale local journal must not claim a divergent remote is synced.
+        // Do not persist an empty uncommitted upload journal before the upload starts
+        // so a disconnect/proxy drop never leaves stale upload state behind on disk.
         let pending_uploads = uploads;
         {
             let lost = std::sync::atomic::AtomicBool::new(false);
@@ -2168,9 +2184,11 @@ async fn sync_reviewed_inner(
                         report.uploaded += 1;
                         snap.record(t, clean_name(&name), sha);
                     }
-                    if let Err(e) = upload_journal.save(&upload_journal_path) {
-                        report.errors.push((String::new(), e));
-                        return report;
+                    if !upload_journal.is_complete(&planned_uploads) {
+                        if let Err(e) = upload_journal.save(&upload_journal_path) {
+                            report.errors.push((String::new(), e));
+                            return report;
+                        }
                     }
                 }
                 Err(e) => report.errors.push((String::new(), e)),
@@ -2189,6 +2207,23 @@ async fn sync_reviewed_inner(
             // The session may retire an offline queue item only after the local
             // reconciliation receipt has reached durable private storage.
             report.errors.push((String::new(), format!("Could not save the cloud sync receipt: {e}")));
+        }
+        if report.errors.is_empty() {
+            let backup_base = backups_dir(t.app_id);
+            review::RetryJournal::cleanup_if_settled(
+                &backup_base.join(format!("retry-download-{}.json", t.steam_id)),
+                t.steam_id,
+                t.app_id,
+                review::RetryDirection::CloudWins,
+                &converged,
+            );
+            review::RetryJournal::cleanup_if_settled(
+                &backup_base.join(format!("retry-upload-{}.json", t.steam_id)),
+                t.steam_id,
+                t.app_id,
+                review::RetryDirection::LocalWins,
+                &converged,
+            );
         }
     }
     revoked(&mut report, valid);
@@ -2268,18 +2303,30 @@ async fn upload_mock_local(
     Ok(done)
 }
 
-async fn bounded_body(mut response: reqwest::Response, limit: u64) -> Result<Vec<u8>, String> {
-    if response.content_length().is_some_and(|length| length > limit) {
-        return Err("Steam Cloud download exceeds size limit".into());
+async fn bounded_body_checked(mut response: reqwest::Response, limit: u64) -> Result<Vec<u8>, CloudTransferError> {
+    let expected_len = response.content_length();
+    if expected_len.is_some_and(|length| length > limit) {
+        return Err(CloudTransferError::fatal("Steam Cloud download exceeds size limit"));
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+    while let Some(chunk) = response.chunk().await.map_err(|e| classify_reqwest_error(&e))? {
         if chunk.len() as u64 > limit - bytes.len() as u64 {
-            return Err("Steam Cloud download exceeds size limit".into());
+            return Err(CloudTransferError::fatal("Steam Cloud download exceeds size limit"));
         }
         bytes.extend_from_slice(&chunk);
     }
+    if expected_len.is_some_and(|length| bytes.len() as u64 != length) {
+        return Err(CloudTransferError::transient(
+            "Steam Cloud download was truncated before completion",
+            None,
+        ));
+    }
     Ok(bytes)
+}
+
+#[cfg(test)]
+async fn bounded_body(response: reqwest::Response, limit: u64) -> Result<Vec<u8>, String> {
+    bounded_body_checked(response, limit).await.map_err(|e| e.message)
 }
 
 async fn verify_destination(path: &Path, original: Option<&str>) -> Result<(), String> {
@@ -2370,10 +2417,14 @@ async fn stage_remote_download(
     if expected != path {
         return Err("Cloud file target path mismatch".into());
     }
-    let r: CCloudClientFileDownloadResponse = conn
-        .call("Cloud.ClientFileDownload#1", &CCloudClientFileDownloadRequest { appid: Some(t.app_id), filename: Some(name.to_string()), ..Default::default() })
-        .await
-        .map_err(|e| e.to_string())?;
+    let r: CCloudClientFileDownloadResponse = cloud_rpc(
+        conn,
+        "Cloud.ClientFileDownload#1",
+        &CCloudClientFileDownloadRequest { appid: Some(t.app_id), filename: Some(name.to_string()), ..Default::default() },
+        valid,
+    )
+    .await
+    .map_err(|e| e.message)?;
     if r.encrypted() {
         return Err("This file is encrypted by Steam and can only be synced by the official client".into());
     }
@@ -2385,18 +2436,35 @@ async fn stage_remote_download(
     }
     still_allowed(valid)?;
     let url = cloud_https_url(r.use_https(), r.url_host(), r.url_path())?;
-    let mut req = http().get(url);
-    for h in &r.request_headers {
-        req = req.header(h.name(), h.value());
-    }
-    let resp = req.send().await.map_err(|e| e.to_string())?;
-    if resp.url().scheme() != "https" {
-        return Err("Refusing non-HTTPS Steam Cloud redirect".into());
-    }
-    if !resp.status().is_success() {
-        return Err(format!("Steam Cloud answered {}", resp.status()));
-    }
-    let raw = bounded_body(resp, MAX_CLOUD_UNCOMPRESSED_BYTES).await?;
+    let host = url.host_str().unwrap_or_default().to_owned();
+    let headers: Vec<(String, String)> = r
+        .request_headers
+        .iter()
+        .map(|h| (h.name().to_owned(), h.value().to_owned()))
+        .collect();
+    let raw = retry_cloud_op(CloudRetryPolicy::default(), valid, evict_http_client, || {
+        let url = url.clone();
+        let host = host.clone();
+        let headers = headers.clone();
+        async move {
+            let client = http_for_host(&host)?;
+            let mut req = client.get(url);
+            for (k, v) in &headers {
+                req = req.header(k, v);
+            }
+            let resp = req.send().await.map_err(|e| classify_reqwest_error(&e))?;
+            if resp.url().scheme() != "https" {
+                return Err(CloudTransferError::fatal("Refusing non-HTTPS Steam Cloud redirect"));
+            }
+            if !resp.status().is_success() {
+                let retry_after = parse_retry_after(resp.headers());
+                return Err(classify_http_status(resp.status(), retry_after, "Steam Cloud answered"));
+            }
+            bounded_body_checked(resp, MAX_CLOUD_UNCOMPRESSED_BYTES).await
+        }
+    })
+    .await
+    .map_err(|e| e.message)?;
     let (data, _) = verify_cloud_download_bytes(&r, raw)?;
     stage_download(t, path, name, &data, r.time_stamp(), valid, storage)
 }
@@ -2420,35 +2488,37 @@ pub(crate) async fn delete_if(
         return Ok(Vec::new());
     }
     let machine = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Aurora".into());
-    let batch: CCloudBeginAppUploadBatchResponse = conn
-        .call(
-            "Cloud.BeginAppUploadBatch#1",
-            &CCloudBeginAppUploadBatchRequest {
-                appid: Some(t.app_id),
-                machine_name: Some(machine),
-                files_to_upload: Vec::new(),
-                files_to_delete: names.to_vec(),
-                client_id: Some(now()),
-                app_build_id: Some(0),
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    let batch: CCloudBeginAppUploadBatchResponse = cloud_rpc(
+        conn,
+        "Cloud.BeginAppUploadBatch#1",
+        &CCloudBeginAppUploadBatchRequest {
+            appid: Some(t.app_id),
+            machine_name: Some(machine),
+            files_to_upload: Vec::new(),
+            files_to_delete: names.to_vec(),
+            client_id: Some(now()),
+            app_build_id: Some(0),
+        },
+        valid,
+    )
+    .await
+    .map_err(|e| e.message)?;
     let mut done = Vec::new();
     let mut failed = Vec::new();
     for name in names {
         if !valid() {
             break;
         }
-        let r = conn
-            .call::<_, CCloudClientDeleteFileResponse>(
-                "Cloud.ClientDeleteFile#1",
-                &CCloudClientDeleteFileRequest { appid: Some(t.app_id), filename: Some(name.clone()), is_explicit_delete: Some(true), upload_batch_id: batch.batch_id },
-            )
-            .await;
+        let r = cloud_rpc::<_, CCloudClientDeleteFileResponse>(
+            conn,
+            "Cloud.ClientDeleteFile#1",
+            &CCloudClientDeleteFileRequest { appid: Some(t.app_id), filename: Some(name.clone()), is_explicit_delete: Some(true), upload_batch_id: batch.batch_id },
+            valid,
+        )
+        .await;
         match r {
             Ok(_) => done.push(name.clone()),
-            Err(e) => failed.push(format!("{name}: {e}")),
+            Err(e) => failed.push(format!("{name}: {}", e.message)),
         }
     }
     complete_transfer(conn, t, &batch, names.len(), done, failed, valid).await
@@ -2468,19 +2538,30 @@ async fn complete_transfer<T>(
     require_complete_batch(expected, done.len(), &mut failed);
     let allowed = still_allowed(valid);
     let success = failed.is_empty() && allowed.is_ok();
-    let completion = conn
-        .call::<_, CCloudCompleteAppUploadBatchResponse>(
+    let req = CCloudCompleteAppUploadBatchRequest {
+        appid: Some(t.app_id),
+        batch_id: batch.batch_id,
+        batch_eresult: Some(if success { 1 } else { 2 }),
+    };
+    let completion: Result<(), String> = if allowed.is_ok() {
+        cloud_rpc::<_, CCloudCompleteAppUploadBatchResponse>(
+            conn,
             "Cloud.CompleteAppUploadBatchBlocking#1",
-            &CCloudCompleteAppUploadBatchRequest {
-                appid: Some(t.app_id),
-                batch_id: batch.batch_id,
-                batch_eresult: Some(if success { 1 } else { 2 }),
-            },
+            &req,
+            valid,
         )
-        .await;
+        .await
+        .map(|_| ())
+        .map_err(|e| e.message)
+    } else {
+        conn.call::<_, CCloudCompleteAppUploadBatchResponse>("Cloud.CompleteAppUploadBatchBlocking#1", &req)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
     allowed?;
     still_allowed(valid)?;
-    finish_batch(done, failed, completion.map(|_| ()).map_err(|e| e.to_string()))
+    finish_batch(done, failed, completion)
 }
 
 // A disconnect between two operations may be followed immediately by a
@@ -2502,20 +2583,21 @@ fn finish_batch<T>(done: Vec<T>, mut errors: Vec<String>, completion: Result<(),
 async fn upload(conn: &Connection, t: &Target, files: &[(String, PathBuf, String, u64)], valid: &(dyn Fn() -> bool + Sync)) -> Result<Vec<(String, String)>, String> {
     still_allowed(valid)?;
     let machine = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Aurora".into());
-    let batch: CCloudBeginAppUploadBatchResponse = conn
-        .call(
-            "Cloud.BeginAppUploadBatch#1",
-            &CCloudBeginAppUploadBatchRequest {
-                appid: Some(t.app_id),
-                machine_name: Some(machine),
-                files_to_upload: files.iter().map(|f| f.0.clone()).collect(),
-                files_to_delete: Vec::new(),
-                client_id: Some(now()),
-                app_build_id: Some(0),
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    let batch: CCloudBeginAppUploadBatchResponse = cloud_rpc(
+        conn,
+        "Cloud.BeginAppUploadBatch#1",
+        &CCloudBeginAppUploadBatchRequest {
+            appid: Some(t.app_id),
+            machine_name: Some(machine),
+            files_to_upload: files.iter().map(|f| f.0.clone()).collect(),
+            files_to_delete: Vec::new(),
+            client_id: Some(now()),
+            app_build_id: Some(0),
+        },
+        valid,
+    )
+    .await
+    .map_err(|e| e.message)?;
     let mut done = Vec::new();
     let mut failed = Vec::new();
     for (name, path, expected, size) in files {
@@ -2540,38 +2622,48 @@ async fn upload(conn: &Connection, t: &Target, files: &[(String, PathBuf, String
             failed.push(e);
             break;
         }
-        let begin: Result<CCloudClientBeginFileUploadResponse, _> = conn
-            .call(
-                "Cloud.ClientBeginFileUpload#1",
-                &CCloudClientBeginFileUploadRequest {
-                    appid: Some(t.app_id),
-                    file_size: Some(data.len() as u32),
-                    raw_file_size: Some(data.len() as u32),
-                    file_sha: Some(sha.clone()),
-                    time_stamp: Some(mtime(path)),
-                    filename: Some(name.clone()),
-                    cell_id: Some(t.cell_id),
-                    can_encrypt: Some(false),
-                    is_shared_file: Some(false),
-                    upload_batch_id: batch.batch_id,
-                    ..Default::default()
-                },
-            )
-            .await;
+        let begin: Result<CCloudClientBeginFileUploadResponse, _> = cloud_rpc(
+            conn,
+            "Cloud.ClientBeginFileUpload#1",
+            &CCloudClientBeginFileUploadRequest {
+                appid: Some(t.app_id),
+                file_size: Some(data.len() as u32),
+                raw_file_size: Some(data.len() as u32),
+                file_sha: Some(sha.clone()),
+                time_stamp: Some(mtime(path)),
+                filename: Some(name.clone()),
+                cell_id: Some(t.cell_id),
+                can_encrypt: Some(false),
+                is_shared_file: Some(false),
+                upload_batch_id: batch.batch_id,
+                ..Default::default()
+            },
+            valid,
+        )
+        .await;
         let ok = match begin {
             Ok(b) if valid() => send_blocks_if(&b, &data, valid).await.and_then(|_| still_allowed(valid)),
             Ok(_) => Err(CANCELLED.into()),
             Err(e) => {
-                failed.push(format!("{name}: {e}"));
+                failed.push(format!("{name}: {}", e.message));
                 break;
             }
         };
-        let commit: Result<CCloudClientCommitFileUploadResponse, _> = conn
-            .call(
-                "Cloud.ClientCommitFileUpload#1",
-                &CCloudClientCommitFileUploadRequest { transfer_succeeded: Some(ok.is_ok() && valid()), appid: Some(t.app_id), file_sha: Some(sha.clone()), filename: Some(name.clone()) },
-            )
-            .await;
+        let commit_req = CCloudClientCommitFileUploadRequest {
+            transfer_succeeded: Some(ok.is_ok() && valid()),
+            appid: Some(t.app_id),
+            file_sha: Some(sha.clone()),
+            filename: Some(name.clone()),
+        };
+        let commit: Result<CCloudClientCommitFileUploadResponse, String> = if ok.is_ok() && valid() {
+            cloud_rpc(conn, "Cloud.ClientCommitFileUpload#1", &commit_req, valid)
+                .await
+                .map_err(|e| e.message)
+        } else {
+            conn.call("Cloud.ClientCommitFileUpload#1", &commit_req)
+                .await
+                .map_err(|e| e.to_string())
+        };
         match (ok, commit) {
             (Ok(()), Ok(c)) if c.file_committed() => done.push((name.clone(), hex(&sha))),
             (Err(e), _) => failed.push(format!("{name}: {e}")),
@@ -2595,40 +2687,45 @@ pub(crate) async fn upload_shared_file(conn: &Connection, app_id: AppId, cell_id
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let begin: CCloudClientBeginFileUploadResponse = conn
-        .call(
-            "Cloud.ClientBeginFileUpload#1",
-            &CCloudClientBeginFileUploadRequest {
-                appid: Some(app_id),
-                file_size: Some(data.len() as u32),
-                raw_file_size: Some(data.len() as u32),
-                file_sha: Some(sha.clone()),
-                time_stamp: Some(now),
-                filename: Some(name.to_string()),
-                cell_id: Some(cell_id),
-                can_encrypt: Some(false),
-                is_shared_file: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    let begin: CCloudClientBeginFileUploadResponse = cloud_rpc(
+        conn,
+        "Cloud.ClientBeginFileUpload#1",
+        &CCloudClientBeginFileUploadRequest {
+            appid: Some(app_id),
+            file_size: Some(data.len() as u32),
+            raw_file_size: Some(data.len() as u32),
+            file_sha: Some(sha.clone()),
+            time_stamp: Some(now),
+            filename: Some(name.to_string()),
+            cell_id: Some(cell_id),
+            can_encrypt: Some(false),
+            is_shared_file: Some(true),
+            ..Default::default()
+        },
+        &|| true,
+    )
+    .await
+    .map_err(|e| e.message)?;
     let ok = send_blocks(&begin, data).await;
-    let commit: Result<CCloudClientCommitFileUploadResponse, _> = conn
-        .call(
-            "Cloud.ClientCommitFileUpload#1",
-            &CCloudClientCommitFileUploadRequest {
-                transfer_succeeded: Some(ok.is_ok()),
-                appid: Some(app_id),
-                file_sha: Some(sha),
-                filename: Some(name.to_string()),
-            },
-        )
-        .await;
+    let commit_req = CCloudClientCommitFileUploadRequest {
+        transfer_succeeded: Some(ok.is_ok()),
+        appid: Some(app_id),
+        file_sha: Some(sha),
+        filename: Some(name.to_string()),
+    };
+    let commit: Result<CCloudClientCommitFileUploadResponse, String> = if ok.is_ok() {
+        cloud_rpc(conn, "Cloud.ClientCommitFileUpload#1", &commit_req, &|| true)
+            .await
+            .map_err(|e| e.message)
+    } else {
+        conn.call("Cloud.ClientCommitFileUpload#1", &commit_req)
+            .await
+            .map_err(|e| e.to_string())
+    };
     match (ok, commit) {
         (Ok(()), Ok(c)) if c.file_committed() => Ok(()),
         (Err(e), _) => Err(e),
-        (_, Err(e)) => Err(e.to_string()),
+        (_, Err(e)) => Err(e),
         _ => Err("Steam didn't commit the uploaded file".into()),
     }
 }
@@ -2699,6 +2796,341 @@ fn verify_cloud_download_bytes(r: &CCloudClientFileDownloadResponse, mut data: V
     Ok((data, sha))
 }
 
+/// Classification of a Steam Cloud RPC or HTTPS storage transfer error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudErrorKind {
+    /// Retryable network/proxy interruption, timeout, truncation, or temporary 429/5xx.
+    Transient,
+    /// Non-retryable error (auth/permission, bad config/URL, checksum/size violation,
+    /// plaintext/redirect rejection, 4xx client error, or dead CM channel).
+    Fatal,
+    /// Sync was cancelled because the login, storage mount, or settings changed.
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudTransferError {
+    pub kind: CloudErrorKind,
+    pub message: String,
+    pub retry_after: Option<Duration>,
+}
+
+impl CloudTransferError {
+    fn transient(message: impl Into<String>, retry_after: Option<Duration>) -> Self {
+        Self { kind: CloudErrorKind::Transient, message: message.into(), retry_after }
+    }
+
+    fn fatal(message: impl Into<String>) -> Self {
+        Self { kind: CloudErrorKind::Fatal, message: message.into(), retry_after: None }
+    }
+
+    fn cancelled() -> Self {
+        Self { kind: CloudErrorKind::Cancelled, message: CANCELLED.into(), retry_after: None }
+    }
+}
+
+/// Bounded exponential reconnect/transfer backoff policy for Steam Cloud operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloudRetryPolicy {
+    /// Maximum attempts (including initial attempt; clamped to >= 1).
+    pub max_attempts: u32,
+    /// Backoff delay after attempt 1 fails.
+    pub base_delay: Duration,
+    /// Hard upper bound for backoff delay and server `Retry-After` hints.
+    pub max_delay: Duration,
+}
+
+impl Default for CloudRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 4,
+            base_delay: Duration::from_millis(400),
+            max_delay: Duration::from_secs(5),
+        }
+    }
+}
+
+impl CloudRetryPolicy {
+    /// Compute the bounded backoff delay after `failed_attempt` (1-indexed).
+    pub fn delay_for_attempt(&self, failed_attempt: u32, retry_after: Option<Duration>) -> Duration {
+        let shift = failed_attempt.saturating_sub(1).min(30);
+        let factor = 1u32 << shift;
+        let exp = self
+            .base_delay
+            .checked_mul(factor)
+            .unwrap_or(self.max_delay)
+            .min(self.max_delay);
+        match retry_after {
+            Some(ra) => ra.max(exp).min(self.max_delay),
+            None => exp,
+        }
+    }
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok().map(Duration::from_secs)
+}
+
+fn is_transient_io_kind(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    )
+}
+
+fn is_transient_eresult(code: i32) -> bool {
+    matches!(
+        code,
+        10 // Busy
+            | 16 // Timeout
+            | net::eresult::SERVICE_UNAVAILABLE
+            | net::eresult::TRY_ANOTHER_CM
+            | net::eresult::RATE_LIMIT_EXCEEDED
+    )
+}
+
+/// Classify a Steam CM `net::Error` as transient (retryable on a live connection)
+/// vs fatal (fail-closed immediately, including a closed/disconnected CM channel).
+pub fn classify_net_error(err: &net::Error) -> CloudTransferError {
+    match err {
+        net::Error::Timeout => CloudTransferError::transient(err.to_string(), None),
+        net::Error::Io(io) if is_transient_io_kind(io.kind()) => {
+            CloudTransferError::transient(err.to_string(), None)
+        }
+        net::Error::Http(req) => classify_reqwest_error(req),
+        net::Error::EResult(code, _) if is_transient_eresult(*code) => {
+            CloudTransferError::transient(err.to_string(), None)
+        }
+        // Disconnected/WebSocket mean this Connection instance is dead; the outer
+        // session reconnect loop establishes a new CM socket, so fail fast here.
+        net::Error::Disconnected
+        | net::Error::WebSocket(_)
+        | net::Error::Decode(_)
+        | net::Error::Truncated
+        | net::Error::NoServers
+        | net::Error::Io(_)
+        | net::Error::EResult(_, _) => CloudTransferError::fatal(err.to_string()),
+    }
+}
+
+/// Classify an HTTP error status from Steam Cloud storage.
+pub fn classify_http_status(
+    status: reqwest::StatusCode,
+    retry_after: Option<Duration>,
+    prefix: &str,
+) -> CloudTransferError {
+    let msg = format!("{prefix} {status}");
+    if matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504) {
+        CloudTransferError::transient(msg, retry_after)
+    } else {
+        CloudTransferError::fatal(msg)
+    }
+}
+
+/// Classify a `reqwest::Error` from Steam Cloud HTTPS storage / `STEAMINRUST_PROXY`.
+pub fn classify_reqwest_error(err: &reqwest::Error) -> CloudTransferError {
+    use std::error::Error as _;
+    let msg = err.to_string();
+    if err.is_redirect() || err.is_builder() {
+        return CloudTransferError::fatal(msg);
+    }
+    if err.is_timeout() || err.is_connect() || err.is_body() {
+        return CloudTransferError::transient(msg, None);
+    }
+    // Inspect the underlying cause chain before classifying `is_decode()` as fatal:
+    // reqwest wraps hyper body EOF/truncation (e.g. proxy drop before Content-Length)
+    // in `Kind::Decode` ("error decoding response body") with a transient I/O cause.
+    let mut cause = err.source();
+    while let Some(src) = cause {
+        if let Some(io) = src.downcast_ref::<std::io::Error>() {
+            if is_transient_io_kind(io.kind()) {
+                return CloudTransferError::transient(msg, None);
+            }
+        }
+        let lower = src.to_string().to_ascii_lowercase();
+        if [
+            "connection closed before message completed",
+            "end of file before message length reached",
+            "incomplete message",
+            "incomplete body",
+            "unexpected end of file",
+            "early eof",
+            "connection reset",
+            "broken pipe",
+            "unexpected eof",
+            "timed out",
+            "proxy connect",
+            "tunnel error",
+            "dns error",
+            "failed to lookup address",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        {
+            return CloudTransferError::transient(msg, None);
+        }
+        cause = src.source();
+    }
+    CloudTransferError::fatal(msg)
+}
+
+async fn sleep_while_valid(delay: Duration, valid: &(dyn Fn() -> bool + Sync)) -> bool {
+    if !valid() {
+        return false;
+    }
+    if delay.is_zero() {
+        return true;
+    }
+    const SLICE: Duration = Duration::from_millis(50);
+    let mut remaining = delay;
+    while !remaining.is_zero() {
+        let step = remaining.min(SLICE);
+        tokio::time::sleep(step).await;
+        if !valid() {
+            return false;
+        }
+        remaining = remaining.saturating_sub(step);
+    }
+    true
+}
+
+async fn retry_cloud_op<T, F, Fut>(
+    policy: CloudRetryPolicy,
+    valid: &(dyn Fn() -> bool + Sync),
+    mut on_transient: impl FnMut(),
+    mut op: F,
+) -> Result<T, CloudTransferError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, CloudTransferError>>,
+{
+    let max_attempts = policy.max_attempts.max(1);
+    let mut attempt = 0u32;
+    loop {
+        if !valid() {
+            return Err(CloudTransferError::cancelled());
+        }
+        attempt += 1;
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(err) if err.kind != CloudErrorKind::Transient => return Err(err),
+            Err(err) if attempt >= max_attempts => return Err(err),
+            Err(err) => {
+                on_transient();
+                let delay = policy.delay_for_attempt(attempt, err.retry_after);
+                tracing::debug!(
+                    attempt,
+                    max_attempts,
+                    delay_ms = delay.as_millis() as u64,
+                    error = %err.message,
+                    "transient Steam Cloud transfer error; backing off before retry"
+                );
+                if !sleep_while_valid(delay, valid).await {
+                    return Err(CloudTransferError::cancelled());
+                }
+            }
+        }
+    }
+}
+
+async fn cloud_rpc<Req: prost::Message, Resp: prost::Message + Default>(
+    conn: &Connection,
+    method: &str,
+    req: &Req,
+    valid: &(dyn Fn() -> bool + Sync),
+) -> Result<Resp, CloudTransferError> {
+    retry_cloud_op(CloudRetryPolicy::default(), valid, || {}, || async {
+        conn.call(method, req).await.map_err(|e| classify_net_error(&e))
+    })
+    .await
+}
+
+fn build_cloud_http_client(
+    proxy: &net::connection::ProxyResolution,
+) -> Result<reqwest::Client, CloudTransferError> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(120))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many redirects")
+            } else if attempt.url().scheme() != "https" {
+                attempt.error("refusing non-HTTPS redirect")
+            } else {
+                attempt.follow()
+            }
+        }));
+    builder = match proxy {
+        net::connection::ProxyResolution::Direct => builder.no_proxy(),
+        net::connection::ProxyResolution::Url(url) => {
+            let p = reqwest::Proxy::all(url).map_err(|e| {
+                CloudTransferError::fatal(format!("Invalid Steam Cloud proxy configuration: {e}"))
+            })?;
+            builder.no_proxy().proxy(p)
+        }
+    };
+    builder.build().map_err(|e| {
+        CloudTransferError::fatal(format!("Could not initialize Steam Cloud HTTPS client: {e}"))
+    })
+}
+
+struct CloudHttpCache {
+    slot: std::sync::Mutex<Option<(net::connection::ProxyResolution, reqwest::Client)>>,
+}
+
+impl CloudHttpCache {
+    fn new() -> Self {
+        Self { slot: std::sync::Mutex::new(None) }
+    }
+
+    fn get_or_build(
+        &self,
+        proxy: net::connection::ProxyResolution,
+    ) -> Result<reqwest::Client, CloudTransferError> {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_proxy, client)) = guard.as_ref()
+            && *cached_proxy == proxy
+        {
+            return Ok(client.clone());
+        }
+        let client = build_cloud_http_client(&proxy)?;
+        *guard = Some((proxy, client.clone()));
+        Ok(client)
+    }
+
+    fn evict(&self) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+}
+
+fn cloud_http_cache() -> &'static CloudHttpCache {
+    static CACHE: std::sync::OnceLock<CloudHttpCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(CloudHttpCache::new)
+}
+
+fn http_for_host(host: &str) -> Result<reqwest::Client, CloudTransferError> {
+    let proxy = net::connection::resolve_proxy_for_host(host);
+    cloud_http_cache().get_or_build(proxy)
+}
+
+fn evict_http_client() {
+    cloud_http_cache().evict();
+}
+
 /// Upload the file body to wherever Steam said, block by block.
 async fn send_blocks(b: &CCloudClientBeginFileUploadResponse, data: &[u8]) -> Result<(), String> {
     send_blocks_if(b, data, &|| true).await
@@ -2707,51 +3139,60 @@ async fn send_blocks(b: &CCloudClientBeginFileUploadResponse, data: &[u8]) -> Re
 async fn send_blocks_if(b: &CCloudClientBeginFileUploadResponse, data: &[u8], valid: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
     for block in &b.block_requests {
         let url = cloud_https_url(block.use_https(), block.url_host(), block.url_path())?;
-        // Steam's EHTTPMethod: 3 POST, 4 PUT.
-        let mut req = match block.http_method() {
-            3 => http().post(url),
-            _ => http().put(url),
-        };
-        for h in &block.request_headers {
-            req = req.header(h.name(), h.value());
-        }
-        let body = if !block.explicit_body_data().is_empty() {
+        let host = url.host_str().unwrap_or_default().to_owned();
+        let method = block.http_method();
+        let headers: Vec<(String, String)> = block
+            .request_headers
+            .iter()
+            .map(|h| (h.name().to_owned(), h.value().to_owned()))
+            .collect();
+        let body: Vec<u8> = if !block.explicit_body_data().is_empty() {
             block.explicit_body_data().to_vec()
         } else {
-            let start = block.block_offset() as usize;
-            let end = start.saturating_add(block.block_length() as usize).min(data.len());
-            data.get(start..end).ok_or("bad block range")?.to_vec()
+            let start = usize::try_from(block.block_offset()).map_err(|_| "bad block range")?;
+            let len = usize::try_from(block.block_length()).map_err(|_| "bad block range")?;
+            let end = start
+                .checked_add(len)
+                .filter(|&e| e <= data.len())
+                .ok_or("bad block range")?;
+            data[start..end].to_vec()
         };
-        still_allowed(valid)?;
-        let resp = req.body(body).send().await.map_err(|e| e.to_string())?;
-        if resp.url().scheme() != "https" {
-            return Err("Refusing non-HTTPS Steam Cloud upload redirect".into());
-        }
-        if !resp.status().is_success() {
-            return Err(format!("upload answered {}", resp.status()));
-        }
+        retry_cloud_op(CloudRetryPolicy::default(), valid, evict_http_client, || {
+            let url = url.clone();
+            let host = host.clone();
+            let headers = headers.clone();
+            let body = body.clone();
+            async move {
+                let client = http_for_host(&host)?;
+                // Steam's EHTTPMethod: 3 POST, 4 PUT.
+                let mut req = match method {
+                    3 => client.post(url),
+                    _ => client.put(url),
+                };
+                for (k, v) in &headers {
+                    req = req.header(k, v);
+                }
+                let resp = req
+                    .body(body)
+                    .send()
+                    .await
+                    .map_err(|e| classify_reqwest_error(&e))?;
+                if resp.url().scheme() != "https" {
+                    return Err(CloudTransferError::fatal(
+                        "Refusing non-HTTPS Steam Cloud upload redirect",
+                    ));
+                }
+                if !resp.status().is_success() {
+                    let retry_after = parse_retry_after(resp.headers());
+                    return Err(classify_http_status(resp.status(), retry_after, "upload answered"));
+                }
+                Ok(())
+            }
+        })
+        .await
+        .map_err(|e| e.message)?;
     }
     Ok(())
-}
-
-fn http() -> &'static reqwest::Client {
-    static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    HTTP.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 5 {
-                    attempt.error("too many redirects")
-                } else if attempt.url().scheme() != "https" {
-                    attempt.error("refusing non-HTTPS redirect")
-                } else {
-                    attempt.follow()
-                }
-            }))
-            .build()
-            .unwrap_or_default()
-    })
 }
 
 #[cfg(test)]
@@ -3199,6 +3640,359 @@ mod cloud_policy {
         assert!(done.online && done.active.is_empty());
         assert_eq!(done.last_transfer, Some((440, 200)));
         assert_eq!(done.last, Some((440, 200, CloudRunResult::Transferred)));
+    }
+
+    #[test]
+    fn s4_3_cloud_error_classification_and_backoff_bounds() {
+        use reqwest::StatusCode;
+        use std::io;
+
+        // 1. net::Error classification: transient RPC hiccups retry; dead CM / auth / decode fail fast.
+        assert_eq!(classify_net_error(&net::Error::Timeout).kind, CloudErrorKind::Transient);
+        assert_eq!(
+            classify_net_error(&net::Error::Io(io::Error::new(io::ErrorKind::ConnectionReset, "reset"))).kind,
+            CloudErrorKind::Transient
+        );
+        assert_eq!(
+            classify_net_error(&net::Error::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"))).kind,
+            CloudErrorKind::Transient
+        );
+        assert_eq!(
+            classify_net_error(&net::Error::Io(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))).kind,
+            CloudErrorKind::Fatal
+        );
+        assert_eq!(classify_net_error(&net::Error::Disconnected).kind, CloudErrorKind::Fatal);
+        assert_eq!(classify_net_error(&net::Error::Truncated).kind, CloudErrorKind::Fatal);
+        assert_eq!(classify_net_error(&net::Error::NoServers).kind, CloudErrorKind::Fatal);
+
+        for transient_er in [
+            10,
+            16,
+            net::eresult::SERVICE_UNAVAILABLE,
+            net::eresult::TRY_ANOTHER_CM,
+            net::eresult::RATE_LIMIT_EXCEEDED,
+        ] {
+            assert_eq!(
+                classify_net_error(&net::Error::EResult(transient_er, String::new())).kind,
+                CloudErrorKind::Transient,
+                "EResult {transient_er} should be transient"
+            );
+        }
+        for fatal_er in [
+            net::eresult::FAIL,
+            net::eresult::INVALID_PASSWORD,
+            net::eresult::LOGGED_IN_ELSEWHERE,
+            8,
+            9,
+            net::eresult::ACCESS_DENIED,
+            21,
+            25,
+            net::eresult::EXPIRED,
+            net::eresult::LOGON_SESSION_REPLACED,
+            35,
+        ] {
+            assert_eq!(
+                classify_net_error(&net::Error::EResult(fatal_er, String::new())).kind,
+                CloudErrorKind::Fatal,
+                "EResult {fatal_er} should be fatal"
+            );
+        }
+
+        // 2. HTTP status classification + Retry-After parsing.
+        for transient_code in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            let err = classify_http_status(transient_code, Some(Duration::from_secs(2)), "Steam Cloud answered");
+            assert_eq!(err.kind, CloudErrorKind::Transient);
+            assert_eq!(err.retry_after, Some(Duration::from_secs(2)));
+        }
+        for fatal_code in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            StatusCode::NOT_IMPLEMENTED,
+        ] {
+            let err = classify_http_status(fatal_code, None, "Steam Cloud answered");
+            assert_eq!(err.kind, CloudErrorKind::Fatal);
+        }
+
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        hdrs.insert(reqwest::header::RETRY_AFTER, " 3 ".parse().unwrap());
+        assert_eq!(parse_retry_after(&hdrs), Some(Duration::from_secs(3)));
+        hdrs.insert(reqwest::header::RETRY_AFTER, "0".parse().unwrap());
+        assert_eq!(parse_retry_after(&hdrs), Some(Duration::from_secs(0)));
+        hdrs.insert(reqwest::header::RETRY_AFTER, "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap());
+        assert_eq!(parse_retry_after(&hdrs), None);
+
+        // 3. Exponential backoff progression, overflow guard, and Retry-After clamping.
+        let policy = CloudRetryPolicy {
+            max_attempts: 4,
+            base_delay: Duration::from_millis(400),
+            max_delay: Duration::from_secs(5),
+        };
+        assert_eq!(policy.delay_for_attempt(1, None), Duration::from_millis(400));
+        assert_eq!(policy.delay_for_attempt(2, None), Duration::from_millis(800));
+        assert_eq!(policy.delay_for_attempt(3, None), Duration::from_millis(1600));
+        assert_eq!(policy.delay_for_attempt(4, None), Duration::from_millis(3200));
+        assert_eq!(policy.delay_for_attempt(5, None), Duration::from_secs(5));
+        assert_eq!(policy.delay_for_attempt(u32::MAX, None), Duration::from_secs(5));
+        assert_eq!(policy.delay_for_attempt(1, Some(Duration::from_secs(3))), Duration::from_secs(3));
+        assert_eq!(policy.delay_for_attempt(1, Some(Duration::from_secs(9999))), Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn s4_3_retry_cloud_op_enforces_limits_fatal_fast_fail_and_cancellation() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        let fast = CloudRetryPolicy {
+            max_attempts: 4,
+            base_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(20),
+        };
+
+        // 1. Transient errors recover within max_attempts and trigger on_transient pool eviction.
+        let attempts = AtomicU32::new(0);
+        let evictions = AtomicU32::new(0);
+        let ok = retry_cloud_op(
+            fast,
+            &|| true,
+            || { evictions.fetch_add(1, Ordering::SeqCst); },
+            || {
+                let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    if n < 3 {
+                        Err(CloudTransferError::transient("proxy reset", None))
+                    } else {
+                        Ok(42u32)
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, 42);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(evictions.load(Ordering::SeqCst), 2);
+
+        // 2. Fatal error aborts immediately on attempt 1 with zero retries and zero evictions.
+        let fatal_attempts = AtomicU32::new(0);
+        let fatal_evictions = AtomicU32::new(0);
+        let fatal_err = retry_cloud_op(
+            fast,
+            &|| true,
+            || { fatal_evictions.fetch_add(1, Ordering::SeqCst); },
+            || {
+                fatal_attempts.fetch_add(1, Ordering::SeqCst);
+                async { Err::<(), _>(CloudTransferError::fatal("HTTP 403 Forbidden")) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(fatal_err.kind, CloudErrorKind::Fatal);
+        assert_eq!(fatal_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(fatal_evictions.load(Ordering::SeqCst), 0);
+
+        // 3. Persistent transient outage stops cleanly at exact max_attempts (never infinite).
+        let exhausted_attempts = AtomicU32::new(0);
+        let exhausted_evictions = AtomicU32::new(0);
+        let exhausted = retry_cloud_op(
+            fast,
+            &|| true,
+            || { exhausted_evictions.fetch_add(1, Ordering::SeqCst); },
+            || {
+                exhausted_attempts.fetch_add(1, Ordering::SeqCst);
+                async { Err::<(), _>(CloudTransferError::transient("503 unavailable", None)) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(exhausted.kind, CloudErrorKind::Transient);
+        assert_eq!(exhausted_attempts.load(Ordering::SeqCst), 4);
+        assert_eq!(exhausted_evictions.load(Ordering::SeqCst), 3);
+
+        // 4. Cancellation before or during retry aborts immediately with CANCELLED.
+        let valid = AtomicBool::new(true);
+        let cancel_attempts = AtomicU32::new(0);
+        let cancelled = retry_cloud_op(
+            CloudRetryPolicy { max_attempts: 4, base_delay: Duration::from_secs(30), max_delay: Duration::from_secs(30) },
+            &|| valid.load(Ordering::SeqCst),
+            || { valid.store(false, Ordering::SeqCst); },
+            || {
+                cancel_attempts.fetch_add(1, Ordering::SeqCst);
+                async { Err::<(), _>(CloudTransferError::transient("disconnect", None)) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cancelled.kind, CloudErrorKind::Cancelled);
+        assert_eq!(cancelled.message, CANCELLED);
+        assert_eq!(cancel_attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn s4_3_proxy_client_enforces_https_fails_closed_on_bad_proxy_and_switches_on_evict() {
+        use net::connection::ProxyResolution;
+
+        // Direct and valid proxy URLs build cleanly; malformed proxy URL fails closed as Fatal
+        // (never falling back to an unconfigured default client).
+        let direct = build_cloud_http_client(&ProxyResolution::Direct).unwrap();
+        let err = direct.get("http://127.0.0.1:1/plaintext").send().await.unwrap_err();
+        assert!(err.is_builder(), "direct client must still enforce https_only(true), got {err}");
+
+        assert!(build_cloud_http_client(&ProxyResolution::Url("http://127.0.0.1:7890".into())).is_ok());
+        let bad_proxy = build_cloud_http_client(&ProxyResolution::Url("://not-a-valid-proxy".into())).unwrap_err();
+        assert_eq!(bad_proxy.kind, CloudErrorKind::Fatal);
+
+        // Cache reuses client for unchanged proxy, rebuilds on proxy switch, and drops pool on evict().
+        let cache = CloudHttpCache::new();
+        assert!(cache.get_or_build(ProxyResolution::Direct).is_ok());
+        assert!(cache.slot.lock().unwrap().as_ref().is_some_and(|(p, _)| *p == ProxyResolution::Direct));
+        let proxy_url = ProxyResolution::Url("http://127.0.0.1:7890".into());
+        assert!(cache.get_or_build(proxy_url.clone()).is_ok());
+        assert!(cache.slot.lock().unwrap().as_ref().is_some_and(|(p, _)| *p == proxy_url));
+        cache.evict();
+        assert!(cache.slot.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn s4_3_bounded_body_flags_truncated_stream_as_transient_and_send_blocks_rejects_oob() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Server announces Content-Length: 10 but closes after 3 bytes (proxy/network drop).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await;
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc").await;
+        });
+        let resp = reqwest::Client::builder().no_proxy().build().unwrap().get(format!("http://{addr}")).send().await.unwrap();
+        let err = bounded_body_checked(resp, 1024).await.unwrap_err();
+        assert_eq!(err.kind, CloudErrorKind::Transient, "truncated download must be retryable transient: {err:?}");
+        server.await.unwrap();
+
+        // Out-of-bounds upload block range fails closed as Fatal before touching the network.
+        let oob_resp = CCloudClientBeginFileUploadResponse {
+            block_requests: vec![ClientCloudFileUploadBlockDetails {
+                url_host: Some("steamcloud.example.com".into()),
+                url_path: Some("/upload/block".into()),
+                use_https: Some(true),
+                http_method: Some(4),
+                block_offset: Some(2),
+                block_length: Some(10),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = send_blocks_if(&oob_resp, b"short", &|| true).await.unwrap_err();
+        assert_eq!(err, "bad block range");
+    }
+
+    #[test]
+    fn s4_3_runtime_view_disconnect_resets_awaiting_queue_owner() {
+        use crate::{Event, Link, State};
+        use std::sync::{Arc, Mutex};
+
+        let cell = Arc::new(Mutex::new(CloudRuntimeSummary { owner: 91, ..Default::default() }));
+        let view = CloudRuntimeView(Arc::downgrade(&cell));
+        let mut st = State::default();
+
+        let mut emit = |ev: Event| {
+            view.observe(&st, &ev);
+            st.apply(&ev);
+        };
+        emit(Event::LoggedIn { steam_id: 91, account: "standalone".into() });
+        emit(Event::Link(Link::Online));
+        // Queue read started, then link drops before CloudPendingOwned arrives.
+        emit(Event::CloudPending(vec![440]));
+        emit(Event::Link(Link::Reconnecting { attempt: 1, retry_in: 2 }));
+        // Reconnect without a new CloudPending: orphaned CloudPendingOwned must not publish stale pending.
+        emit(Event::Link(Link::Online));
+        emit(Event::CloudPendingOwned { owner: 91, apps: vec![440] });
+        assert!(view.snapshot().unwrap().pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn s4_3_failed_upload_leaves_no_orphan_journal_and_reconnect_recovers_cleanly() {
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("game");
+        let steam = root.path().join("steam");
+        let mock_root = root.path().join("mock-cloud");
+        std::fs::create_dir_all(game.join("saves")).unwrap();
+        std::fs::create_dir_all(&steam).unwrap();
+        std::fs::create_dir_all(&mock_root).unwrap();
+
+        let app_id: AppId = 990_144;
+        let steam_id = 76561197960265729;
+        let slot_path = game.join("saves/slot.sav");
+        std::fs::write(&slot_path, b"local-upload-v1").unwrap();
+
+        let t = Target {
+            app_id,
+            steam_id,
+            install_dir: game,
+            steam_root: Some(steam),
+            config: Some(CloudConfig {
+                quota: 1024 * 1024,
+                max_files: 16,
+                save_files: vec![model::SaveRule {
+                    root: "GameInstall".into(),
+                    path: "saves".into(),
+                    pattern: "*.sav".into(),
+                    recursive: false,
+                    platforms: vec![],
+                }],
+                root_overrides: vec![],
+            }),
+            cell_id: 0,
+            prefix_user: None,
+        };
+
+        let _ = std::fs::remove_file(snapshot_path(&t));
+        let backup_base = backups_dir(app_id);
+        let _ = std::fs::remove_dir_all(&backup_base);
+        let upload_journal_path = backup_base.join(format!("retry-upload-{steam_id}.json"));
+
+        // Seed a corrupt upload journal from an earlier crash, then simulate a disconnect on live upload.
+        std::fs::create_dir_all(&backup_base).unwrap();
+        std::fs::write(&upload_journal_path, b"{corrupt-upload-journal").unwrap();
+        let raw_name = "%GameInstall%saves/slot.sav".to_string();
+        let claim = Ok(crate::offline::Claim::Absent);
+
+        // Live sync against closed connection fails cleanly without leaving any upload journal behind.
+        let closed = Connection::closed();
+        let mut r_fail = Review::new(&t, None, None);
+        let failed = sync_reviewed_inner(
+            CloudTransport::Live(&closed),
+            &t, Mode::Upload, &[], &[], &|| true, &mut r_fail, &claim, false,
+        ).await;
+        assert!(!failed.errors.is_empty());
+        assert_eq!(failed.uploaded, 0);
+
+        // Reconnect: check & confirm KeepLocal against MockLocal self-heals the corrupt upload journal and succeeds.
+        let mut check_rev = Review::new(&t, None, None);
+        let mut check = sync_reviewed_inner(
+            CloudTransport::MockLocal(&mock_root),
+            &t, Mode::Check, &[], &[], &|| true, &mut check_rev, &claim, false,
+        ).await;
+        let pub_rev = check_rev.publish(&mut check).expect("local-only auto-cloud needs review");
+        let mut up_rev = Review::new(&t, Some(pub_rev), check.review.as_ref());
+        let uploaded = sync_reviewed_inner(
+            CloudTransport::MockLocal(&mock_root),
+            &t, Mode::Sync, std::slice::from_ref(&raw_name), &[], &|| true, &mut up_rev, &claim, false,
+        ).await;
+        assert!(uploaded.errors.is_empty(), "upload recovery failed: {:?}", uploaded.errors);
+        assert_eq!(uploaded.uploaded, 1);
+        assert!(!upload_journal_path.exists(), "completed upload must leave no orphan retry journal");
+
+        let _ = std::fs::remove_file(snapshot_path(&t));
+        let _ = std::fs::remove_dir_all(&backup_base);
     }
 }
 
