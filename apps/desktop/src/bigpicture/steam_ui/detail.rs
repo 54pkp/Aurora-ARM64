@@ -4242,9 +4242,10 @@ mod tests {
             out.textures_delta.clear();
             let shapes = flatten_clipped_shapes(&out.shapes);
             assert!(shapes.iter().any(|s| matches!(s, Shape::Path(path)
-                if path.closed && path.fill == SpPalette::HIGH_EMPHASIS && path.points.len() == 3
+                if path.closed && path.fill == SpPalette::HIGH_EMPHASIS && path.points.len() == 15
                     && (path.points[0].x - px).abs() < 0.001
-                    && (path.points[1].y - rect.center().y).abs() < 0.001)));
+                    && (path.points[7].y - rect.center().y).abs() < 0.001
+                    && path.points[7].x > px && path.points[7].x < label_x)));
             assert!(shapes.iter().any(|shape| matches!(shape, Shape::Text(text)
                 if text.galley.text() == label && (text.pos.x - label_x).abs() < 0.001
                     && text.galley.job.sections[0].format.font_id

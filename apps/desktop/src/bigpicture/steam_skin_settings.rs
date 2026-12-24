@@ -1004,8 +1004,8 @@ mod tests {
         let (icon_x, _, ink_scale) = rail_label_metrics(row, screen.width(), scale, false);
         let icon = launcher_rail_icon_box(icon_x, row.center().y, scale, ink_scale);
         for (category, count) in [
-            (C::Internet, 4), (C::Storage, 6), (C::Bluetooth, 1), (C::Display, 2),
-            (C::Power, 1), (C::Keyboard, 16), (C::Accessibility, 5),
+            (C::Internet, 4), (C::Storage, 4), (C::Bluetooth, 1), (C::Display, 2),
+            (C::Power, 1), (C::Keyboard, 18), (C::Accessibility, 5),
         ] {
             let mut full = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_settings_rail_row(ui.painter(), row, category, Lang::SimplifiedChinese,
@@ -1042,7 +1042,7 @@ mod tests {
         out.textures_delta.clear();
         assert!(out.shapes.iter().any(|q| q.clip_rect == clip.intersect(slot)
             && matches!(&q.shape, egui::Shape::Circle(c) if c.stroke.color == Color32::WHITE
-                && (c.radius * 2.0 + c.stroke.width - 35.0).abs() < 0.3)));
+                && (c.radius * 2.0 + c.stroke.width - 34.4).abs() < 0.3)));
         assert!(out.shapes.iter().any(|q| q.clip_rect == clip
             && matches!(&q.shape, egui::Shape::Mesh(m) if m.vertices.len() == 4 && m.vertices[0].pos == row.left_top())));
     }

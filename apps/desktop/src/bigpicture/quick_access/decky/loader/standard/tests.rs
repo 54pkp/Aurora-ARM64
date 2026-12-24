@@ -2495,6 +2495,13 @@ async fn w92_a5_install_prompt_ticket_lifecycle_evicts_bounds_and_never_leaks() 
             "args": ["TargetPlugin"],
         }))
         .await;
+        for _ in 0..100 {
+            if session.events.install_counts().0 == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(session.events.install_counts().0, 1);
         let sibling = session.next_install_prompt().await.unwrap();
         assert_eq!(sibling.artifact(), "HealthyPlugin");
         assert_eq!(sibling.request_id(), "req-sibling-ok");

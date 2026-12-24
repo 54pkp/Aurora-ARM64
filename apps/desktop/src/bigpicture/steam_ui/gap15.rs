@@ -1844,6 +1844,41 @@ mod tests {
 
     #[test]
     fn w92_header_urls_prefer_2x_when_drawn_pixel_width_exceeds_460px_at_odin_1080p() {
+        let header_app = 4_012_052_921;
+        let portrait_app = 4_012_052_922;
+        let header_rows = [
+            model::art::CatalogPath {
+                language: String::new(),
+                path: "h1/header.jpg".into(),
+                double_density: false,
+                store_asset_mtime: Some(92),
+            },
+            model::art::CatalogPath {
+                language: String::new(),
+                path: "h2/header_2x.jpg".into(),
+                double_density: true,
+                store_asset_mtime: Some(92),
+            },
+        ];
+        let portrait_rows = [
+            model::art::CatalogPath {
+                language: String::new(),
+                path: "p1/library_600x900.jpg".into(),
+                double_density: false,
+                store_asset_mtime: Some(92),
+            },
+            model::art::CatalogPath {
+                language: String::new(),
+                path: "p2/library_600x900_2x.jpg".into(),
+                double_density: true,
+                store_asset_mtime: Some(92),
+            },
+        ];
+        model::art::replace_catalog(
+            [(header_app, header_rows.as_slice()), (portrait_app, portrait_rows.as_slice())].into_iter(),
+            || "english",
+        );
+
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
         let mut featured_urls = Vec::new();
@@ -1854,14 +1889,18 @@ mod tests {
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| {
                 // Odin 3 1080p featured Home card 0 (`682×319 px` @ 1.0 ppp) exceeds 460px 1× header.
-                featured_urls = header_urls(ui, None, 70300, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(682.0, 319.0)));
+                featured_urls = header_urls(ui, None, header_app, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(682.0, 319.0)));
                 // Small header (`300×140 px`) stays on 1× tier.
-                small_header_urls = header_urls(ui, None, 70300, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 140.0)));
+                small_header_urls = header_urls(ui, None, header_app, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 140.0)));
                 // Odin 3 1080p Home portrait card (`207×312 px`) fits within 300px 1× portrait.
-                portrait_207_urls = portrait_urls(ui, None, 553420, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(207.0, 312.0)));
+                portrait_207_urls = portrait_urls(ui, None, portrait_app, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(207.0, 312.0)));
                 // Large portrait (`360×540 px`) upgrades to 2× portrait.
-                portrait_360_urls = portrait_urls(ui, None, 553420, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 540.0)));
+                portrait_360_urls = portrait_urls(ui, None, portrait_app, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 540.0)));
             },
+        );
+        model::art::replace_catalog(
+            [(header_app, &[][..]), (portrait_app, &[][..])].into_iter(),
+            || "english",
         );
         out.textures_delta.clear();
         assert_eq!(featured_urls.len(), 1);
@@ -1871,21 +1910,21 @@ mod tests {
         let featured_chain = model::art::candidate_urls(&featured_urls[0]).unwrap();
         let small_chain = model::art::candidate_urls(&small_header_urls[0]).unwrap();
         assert!(
-            featured_chain.iter().any(|u| u.contains("_2x")),
-            "682px wide featured Home card must include 2x header candidates: {featured_chain:?}"
+            featured_chain[0].ends_with("/h2/header_2x.jpg?t=92"),
+            "682px wide featured Home card must prioritize 2x header candidate: {featured_chain:?}"
         );
         assert!(
-            small_chain.iter().all(|u| !u.contains("_2x")),
-            "300px wide header at 1x ppp should stay on 1x tier: {small_chain:?}"
+            small_chain[0].ends_with("/h1/header.jpg?t=92"),
+            "300px wide header at 1x ppp should prioritize 1x tier: {small_chain:?}"
         );
         let p207_chain = model::art::candidate_urls(&portrait_207_urls[0]).unwrap();
         let p360_chain = model::art::candidate_urls(&portrait_360_urls[0]).unwrap();
         assert!(
-            p207_chain.iter().all(|u| !u.contains("_2x")),
+            p207_chain[0].ends_with("/p1/library_600x900.jpg?t=92"),
             "207px portrait at 1x ppp stays on 1x tier: {p207_chain:?}"
         );
         assert!(
-            p360_chain.iter().any(|u| u.contains("_2x")),
+            p360_chain[0].ends_with("/p2/library_600x900_2x.jpg?t=92"),
             "360px portrait exceeds 300px 1x natural width and upgrades to 2x: {p360_chain:?}"
         );
     }
