@@ -305,6 +305,32 @@ fn home_has_header_2x(game: &Game) -> bool {
     game.assets.contains_key("header_2x") || game.assets.contains_key("header_2x_zh")
 }
 
+fn game_art_path<'a>(game: &'a Game, slot: &str) -> Result<&'a str, Box<dyn Error>> {
+    let local = format!("{slot}_zh");
+    let path = game
+        .assets
+        .get(&local)
+        .or_else(|| game.assets.get(slot))
+        .ok_or("required fixture art slot is missing")?;
+    // Do not allow a slot to redirect to an arbitrary manifested resource.
+    let base = format!("assets/librarycache/{}/", game.appid);
+    let filename = path
+        .strip_prefix(&base)
+        .ok_or("fixture game art belongs to another game")?;
+    let name = filename.rsplit_once('.').map(|(name, _)| name);
+    if slot == "hero" && name.is_some_and(|name| name.starts_with("hero_blur")) {
+        return Err("clear Hero cannot use the blur slot".into());
+    }
+    if ![Some(slot), Some(local.as_str())].contains(&name)
+        && !name.is_some_and(|name| {
+            name.starts_with(&format!("{slot}_")) && !name.contains('/')
+        })
+    {
+        return Err("fixture asset does not match the requested slot".into());
+    }
+    Ok(path)
+}
+
 fn captured_hushwood(
     game: Option<&Game>,
     load: impl FnOnce(&Game, &str) -> Result<FixtureTexture, Box<dyn Error>>,
@@ -327,16 +353,44 @@ fn captured_hushwood(
 
 fn bound_home_header(
     game: &Game,
-    load: impl FnOnce(&Game, &str) -> Result<FixtureTexture, Box<dyn Error>>,
-) -> Result<FixtureTexture, Box<dyn Error>> {
+    mut load: impl FnMut(&Game, &str) -> Result<FixtureTexture, Box<dyn Error>>,
+    entries: &BTreeMap<&str, &Entry>,
+) -> Result<(FixtureTexture, bool), Box<dyn Error>> {
     // The same focused AppID's expanded card uses a 920x430 header in the
     // capture. This is not the normal 1920x620 Home backdrop (Hero).
     let exact_2x = home_has_header_2x(game);
     let art = load(game, if exact_2x { "header_2x" } else { "header" })?;
-    if exact_2x && art.size() != [920, 430] {
+    if !exact_2x || art.size() == [920, 430] {
+        return Ok((art, false));
+    }
+    if art.size() != [460, 215] {
         return Err("bound Home header_2x has unexpected dimensions".into());
     }
-    Ok(art)
+    // A fake 2x alias may be accepted only when the manifested file has the
+    // same AppID, byte count and SHA-256 as the standard Header. Comparing
+    // decoded pixels alone is not byte identity and is not sufficient.
+    let declared_path = game_art_path(game, "header_2x")?;
+    let standard_path = game_art_path(game, "header")?;
+    let declared = entries
+        .get(declared_path)
+        .filter(|entry| entry.kind == "game_art")
+        .ok_or("declared Home header_2x is not a manifested game art resource")?;
+    let standard_entry = entries
+        .get(standard_path)
+        .filter(|entry| entry.kind == "game_art")
+        .ok_or("same-AppID standard Header is not a manifested game art resource")?;
+    if declared.sha256 != standard_entry.sha256 || declared.bytes != standard_entry.bytes {
+        return Err("bound Home header_2x is not a byte-identical same-AppID standard Header duplicate".into());
+    }
+    let standard = load(game, "header")?;
+    if standard.size() != [460, 215] {
+        return Err("same-AppID standard Header used by fallback is not 460x215".into());
+    }
+    eprintln!(
+        "Home AppID {}: true 920x430 header_2x unavailable; 460x215 alias is a same-AppID standard Header sha256 duplicate (1x diagnostic fallback, not true 2x)",
+        game.appid
+    );
+    Ok((standard, true))
 }
 
 // A separate publisher hero_blur is optional, never a derivation from hero.
@@ -415,28 +469,7 @@ impl FixtureSet {
         };
         let mut art = Vec::new();
         let game_art = |game: &Game, slot: &str| -> Result<FixtureTexture, Box<dyn Error>> {
-            let local = format!("{slot}_zh");
-            let path = game
-                .assets
-                .get(&local)
-                .or_else(|| game.assets.get(slot))
-                .ok_or("required fixture art slot is missing")?;
-            // Do not allow a slot to redirect to an arbitrary manifested resource.
-            let base = format!("assets/librarycache/{}/", game.appid);
-            let filename = path
-                .strip_prefix(&base)
-                .ok_or("fixture game art belongs to another game")?;
-            let name = filename.rsplit_once('.').map(|(name, _)| name);
-            if slot == "hero" && name.is_some_and(|name| name.starts_with("hero_blur")) {
-                return Err("clear Hero cannot use the blur slot".into());
-            }
-            if ![Some(slot), Some(local.as_str())].contains(&name)
-                && !name.is_some_and(|name| {
-                    name.starts_with(&format!("{slot}_")) && !name.contains('/')
-                })
-            {
-                return Err("fixture asset does not match the requested slot".into());
-            }
+            let path = game_art_path(game, slot)?;
             let bytes = get(path, "game_art", MAX_FILE)?;
             FixtureTexture::from_art(&bytes, path)
         };
@@ -521,10 +554,17 @@ impl FixtureSet {
                 art.push(game_art(game(id)?, "capsule")?);
             }
             let focused_game = home[*focused];
-            art.push(bound_home_header(focused_game, game_art)?);
+            let (header, used_standard_fallback) =
+                bound_home_header(focused_game, game_art, &entries)?;
+            art.push(header);
             if !home_has_header_2x(focused_game) {
                 missing_sources.push(format!(
                     "home.topbar.default AppID {}: header_2x (920x430); same-AppID standard header used",
+                    focused_game.appid
+                ));
+            } else if used_standard_fallback {
+                missing_sources.push(format!(
+                    "home.topbar.default AppID {}: true header_2x (920x430) unavailable; 460x215 same-AppID standard Header sha256 duplicate used as 1x diagnostic fallback (not true 2x)",
                     focused_game.appid
                 ));
             }
@@ -673,21 +713,90 @@ mod tests {
     #[test]
     fn bound_home_header_selects_only_declared_same_game_shape() {
         let mut game = Game { appid: 70300, assets: BTreeMap::new() };
+        let no_entries: BTreeMap<&str, &Entry> = BTreeMap::new();
         assert!(bound_home_header(&game, |g, slot| {
             assert_eq!((g.appid, slot), (70300, "header"));
             Ok(FixtureTexture::synthetic())
-        }).is_ok());
+        }, &no_entries).is_ok());
         game.assets.insert("header_2x".into(), "assets/librarycache/70300/header_2x.jpg".into());
         assert!(bound_home_header(&game, |g, slot| {
             assert_eq!((g.appid, slot), (70300, "header_2x"));
             Ok(FixtureTexture::synthetic())
-        }).is_err());
+        }, &no_entries).is_err());
         let bytes = make_png(920, 430, png::ColorType::Rgb, &[14, 20, 27].repeat(920 * 430));
-        let texture = bound_home_header(&game, |_, slot| {
+        let (texture, used_fallback) = bound_home_header(&game, |_, slot| {
             assert_eq!(slot, "header_2x");
             FixtureTexture::from_png(&bytes)
-        }).unwrap();
+        }, &no_entries).unwrap();
         assert_eq!(texture.size(), [920, 430]);
+        assert!(!used_fallback);
+    }
+
+    fn header_entry(path: &str, bytes: usize, sha256: &str) -> Entry {
+        Entry {
+            path: path.to_owned(),
+            bytes,
+            sha256: sha256.to_owned(),
+            kind: "game_art".to_owned(),
+        }
+    }
+
+    #[test]
+    fn bound_home_header_falls_back_only_for_sha256_identical_460x215_standard_alias() {
+        let standard_path = "assets/librarycache/70300/header.jpg";
+        let alias_path = "assets/librarycache/70300/header_2x.jpg";
+        let mut game = Game { appid: 70300, assets: BTreeMap::new() };
+        game.assets.insert("header".into(), standard_path.into());
+        game.assets.insert("header_2x".into(), alias_path.into());
+        let png = make_png(460, 215, png::ColorType::Rgb, &[14, 20, 27].repeat(460 * 215));
+        let sha = format!("{:x}", Sha256::digest(&png));
+        let standard = header_entry(standard_path, png.len(), &sha);
+        let alias = header_entry(alias_path, png.len(), &sha);
+        let entries = BTreeMap::from([(standard_path, &standard), (alias_path, &alias)]);
+
+        let mut calls = Vec::new();
+        let (texture, used_fallback) = bound_home_header(&game, |g, slot| {
+            assert_eq!(g.appid, 70300);
+            calls.push(slot.to_owned());
+            FixtureTexture::from_png(&png)
+        }, &entries).unwrap();
+        assert!(used_fallback);
+        assert_eq!(calls, vec!["header_2x".to_owned(), "header".to_owned()]);
+        assert_eq!(texture.size(), [460, 215]);
+
+        // Equal decoded pixels are insufficient: a different manifest digest
+        // must reject the alias and must not silently continue to standard.
+        let different = header_entry(alias_path, png.len(), &"0".repeat(64));
+        let mismatched = BTreeMap::from([(standard_path, &standard), (alias_path, &different)]);
+        let err = bound_home_header(&game, |_, slot| {
+            assert_eq!(slot, "header_2x", "digest mismatch must not fall through");
+            FixtureTexture::from_png(&png)
+        }, &mismatched).err().unwrap();
+        assert!(err.to_string().contains("not a byte-identical"));
+
+        // The standard Header must also decode to the verified 460x215 shape.
+        let wrong_size = make_png(460, 214, png::ColorType::Rgb, &[14, 20, 27].repeat(460 * 214));
+        let err = bound_home_header(&game, |_, slot| {
+            FixtureTexture::from_png(if slot == "header_2x" { &png } else { &wrong_size })
+        }, &entries).err().unwrap();
+        assert!(err.to_string().contains("not 460x215"));
+
+        let mut wrong_app = game;
+        wrong_app.assets.insert("header_2x".into(), "assets/librarycache/553420/header_2x.jpg".into());
+        let err = bound_home_header(&wrong_app, |_, slot| {
+            assert_eq!(slot, "header_2x");
+            FixtureTexture::from_png(&png)
+        }, &mismatched).err().unwrap();
+        assert!(err.to_string().contains("another game"));
+
+        let missing_standard = Game {
+            appid: 70300,
+            assets: BTreeMap::from([("header_2x".into(), alias_path.into())]),
+        };
+        let err = bound_home_header(&missing_standard, |_, _| {
+            FixtureTexture::from_png(&png)
+        }, &BTreeMap::new()).err().unwrap();
+        assert!(err.to_string().contains("required fixture art slot is missing"));
     }
 
     #[test]
