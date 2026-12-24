@@ -10,15 +10,29 @@
 //!   - `/run/armada/perf-state.json`
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
 /// Default Armada session Unix domain socket path on Odin 3.
 pub const DEFAULT_SESSION_SOCKET_PATH: &str = "/run/armada/session.sock";
 
+/// Factory read-only Armada tweaks defaults path (overlaid by [`DEFAULT_GAME_TWEAKS_PATH`]).
+pub const DEFAULT_FACTORY_GAME_TWEAKS_PATH: &str = "/usr/share/armada/game-tweaks.json";
+
 /// Default read-only Armada per-game tweaks configuration path.
 pub const DEFAULT_GAME_TWEAKS_PATH: &str = "/etc/armada/game-tweaks.json";
+
+/// Environment variable consumed by Mesa Turnip to control SYSMEM/GMEM and debug flags.
+pub const ENV_TU_DEBUG: &str = "TU_DEBUG";
+
+/// Upper bound on read-only `game-tweaks.json` file size (512 KiB).
+const MAX_GAME_TWEAKS_BYTES: u64 = 512 * 1024;
+
+/// Upper bound on a `TU_DEBUG` environment string length.
+const MAX_TU_DEBUG_LEN: usize = 8192;
 
 /// Default read-only Armada live performance state path.
 pub const DEFAULT_PERF_STATE_PATH: &str = "/run/armada/perf-state.json";
@@ -510,6 +524,361 @@ where
     }
 }
 
+/// Turnip Vulkan rendering path selector (`TU_DEBUG` `sysmem` / `gmem` / `auto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnipRenderPath {
+    Auto,
+    Sysmem,
+    Gmem,
+}
+
+impl TurnipRenderPath {
+    /// Parse a Turnip rendering path label (`"auto"`, `"default"`, `"sysmem"`, `"gmem"`).
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some(Self::Auto),
+            "sysmem" => Some(Self::Sysmem),
+            "gmem" => Some(Self::Gmem),
+            _ => None,
+        }
+    }
+
+    /// Return the canonical lowercase Mesa Turnip `TU_DEBUG` selector token, if forced.
+    pub const fn as_tu_debug_flag(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Sysmem => Some("sysmem"),
+            Self::Gmem => Some("gmem"),
+        }
+    }
+}
+
+/// Normalized representation of a `TU_DEBUG` token string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedTuDebug {
+    /// Canonical comma-separated deduplicated token list.
+    pub value: String,
+    /// Unambiguous rendering path (`None` if both `sysmem` and `gmem` were present).
+    pub mode: Option<TurnipRenderPath>,
+    /// `true` if `noubwc` was removed to protect UBWC direct scanout.
+    pub stripped_noubwc: bool,
+    /// `true` if conflicting `sysmem` and `gmem` tokens appeared together.
+    pub had_conflicting_selectors: bool,
+}
+
+/// Resolved Turnip `TU_DEBUG` launch directive derived from `game-tweaks.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnipTuDebugDirective {
+    /// Neither global nor per-game tweaks configure `TU_DEBUG` for this app.
+    Unchanged,
+    /// Explicitly unset `TU_DEBUG` in the child environment (e.g. `"TU_DEBUG": null`).
+    Remove,
+    /// Explicitly force Turnip auto selection (e.g. `"TU_DEBUG": ""` or `turnipRenderPath: "auto"`).
+    ForceAuto,
+    /// Apply normalized `TU_DEBUG` tokens onto the child launch environment.
+    Apply {
+        value: String,
+        mode: Option<TurnipRenderPath>,
+        stripped_noubwc: bool,
+        had_conflicting_selectors: bool,
+    },
+}
+
+/// Provenance of a [`TurnipTuDebugResolution`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnipTweakSource {
+    None,
+    Global,
+    PerGame,
+}
+
+/// End-to-end Turnip `TU_DEBUG` resolution record for one game launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnipTuDebugResolution {
+    pub app_id: u32,
+    pub source: TurnipTweakSource,
+    pub directive: TurnipTuDebugDirective,
+}
+
+/// Split a `TU_DEBUG` value into non-empty tokens on commas and whitespace
+/// (matching Mesa Turnip's `debug_control` parser).
+pub fn parse_tu_debug_tokens(value: &str) -> Vec<&str> {
+    value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|tok| !tok.is_empty())
+        .collect()
+}
+
+/// Strip `noubwc` (case-insensitive) from a tweak/inherited `TU_DEBUG` string
+/// so Qualcomm UBWC direct scanout is preserved on SM8750 `msm_dpu`.
+pub fn sanitize_tu_debug_for_scanout(value: &str) -> (String, bool) {
+    let mut kept = Vec::new();
+    let mut stripped = false;
+    for tok in parse_tu_debug_tokens(value) {
+        if tok.eq_ignore_ascii_case("noubwc") {
+            stripped = true;
+        } else {
+            kept.push(tok);
+        }
+    }
+    if stripped {
+        (kept.join(","), true)
+    } else {
+        (value.to_owned(), false)
+    }
+}
+
+/// Normalize, deduplicate, and optionally UBWC-sanitize a `TU_DEBUG` string.
+///
+/// - Canonicalizes `sysmem` / `gmem` to lowercase (required by Mesa Turnip).
+/// - Drops bare `"auto"` sentinel tokens (not a Mesa Turnip flag).
+/// - Deduplicates repeated tokens case-insensitively without losing unrelated flags.
+/// - Drops both selectors if conflicting `sysmem` and `gmem` appear together.
+pub fn normalize_tu_debug_tokens(value: &str, strip_noubwc: bool) -> NormalizedTuDebug {
+    let tokens = parse_tu_debug_tokens(value);
+    let mut has_sysmem = false;
+    let mut has_gmem = false;
+    for &tok in &tokens {
+        if tok.eq_ignore_ascii_case("sysmem") {
+            has_sysmem = true;
+        } else if tok.eq_ignore_ascii_case("gmem") {
+            has_gmem = true;
+        }
+    }
+    let had_conflicting_selectors = has_sysmem && has_gmem;
+    let mode = if had_conflicting_selectors {
+        None
+    } else if has_sysmem {
+        Some(TurnipRenderPath::Sysmem)
+    } else if has_gmem {
+        Some(TurnipRenderPath::Gmem)
+    } else {
+        Some(TurnipRenderPath::Auto)
+    };
+
+    let mut out: Vec<String> = Vec::new();
+    let mut seen_lower: BTreeSet<String> = BTreeSet::new();
+    let mut stripped_noubwc = false;
+
+    for tok in tokens {
+        if tok.eq_ignore_ascii_case("auto") {
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("sysmem") || tok.eq_ignore_ascii_case("gmem") {
+            continue;
+        }
+        if strip_noubwc && tok.eq_ignore_ascii_case("noubwc") {
+            stripped_noubwc = true;
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if seen_lower.insert(lower) {
+            out.push(tok.to_owned());
+        }
+    }
+
+    if let Some(flag) = mode.and_then(TurnipRenderPath::as_tu_debug_flag) {
+        out.push(flag.to_owned());
+    }
+
+    NormalizedTuDebug {
+        value: out.join(","),
+        mode,
+        stripped_noubwc,
+        had_conflicting_selectors,
+    }
+}
+
+/// Cleanly switch the Turnip rendering path (`sysmem` / `gmem` / `auto`) on an
+/// existing `TU_DEBUG` string without losing or duplicating unrelated flags.
+pub fn switch_tu_debug_mode(
+    existing: Option<&str>,
+    target: TurnipRenderPath,
+    strip_noubwc: bool,
+) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen_lower: BTreeSet<String> = BTreeSet::new();
+    if let Some(raw) = existing {
+        for tok in parse_tu_debug_tokens(raw) {
+            if tok.eq_ignore_ascii_case("sysmem")
+                || tok.eq_ignore_ascii_case("gmem")
+                || tok.eq_ignore_ascii_case("auto")
+            {
+                continue;
+            }
+            if strip_noubwc && tok.eq_ignore_ascii_case("noubwc") {
+                continue;
+            }
+            let lower = tok.to_ascii_lowercase();
+            if seen_lower.insert(lower) {
+                out.push(tok.to_owned());
+            }
+        }
+    }
+    if let Some(flag) = target.as_tu_debug_flag() {
+        out.push(flag.to_owned());
+    }
+    out.join(",")
+}
+
+/// Returns `true` if `value` contains an explicit `sysmem` or `gmem` token
+/// (case-insensitive).
+pub fn tu_debug_has_render_selector(value: &str) -> bool {
+    parse_tu_debug_tokens(value)
+        .iter()
+        .any(|tok| tok.eq_ignore_ascii_case("sysmem") || tok.eq_ignore_ascii_case("gmem"))
+}
+
+/// Merge an overlay `TU_DEBUG` value on top of a base `TU_DEBUG` value without
+/// losing unrelated flags or introducing duplicate/conflicting selectors.
+///
+/// - Unrelated flags from `base` and `overlay` are preserved in order and
+///   deduplicated case-insensitively.
+/// - If `overlay` specifies `sysmem` or `gmem`, it cleanly replaces any
+///   opposing selector from `base`.
+/// - If `overlay` has no selector (e.g. unrelated debug flags only), any
+///   unambiguous selector from `base` is preserved.
+pub fn merge_tu_debug_values(
+    base: Option<&str>,
+    overlay: &str,
+    strip_overlay_noubwc: bool,
+    strip_base_noubwc: bool,
+) -> String {
+    let norm_base = base.map(|raw| normalize_tu_debug_tokens(raw, strip_base_noubwc));
+    let norm_overlay = normalize_tu_debug_tokens(overlay, strip_overlay_noubwc);
+
+    let selector = match norm_overlay.mode {
+        Some(TurnipRenderPath::Sysmem) => Some(TurnipRenderPath::Sysmem),
+        Some(TurnipRenderPath::Gmem) => Some(TurnipRenderPath::Gmem),
+        Some(TurnipRenderPath::Auto) => norm_base
+            .as_ref()
+            .and_then(|b| b.mode)
+            .filter(|m| *m != TurnipRenderPath::Auto),
+        None => None,
+    };
+
+    let mut out: Vec<String> = Vec::new();
+    let mut seen_lower: BTreeSet<String> = BTreeSet::new();
+
+    for source in [
+        norm_base.as_ref().map(|b| b.value.as_str()),
+        Some(norm_overlay.value.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for tok in parse_tu_debug_tokens(source) {
+            if tok.eq_ignore_ascii_case("sysmem")
+                || tok.eq_ignore_ascii_case("gmem")
+                || tok.eq_ignore_ascii_case("auto")
+            {
+                continue;
+            }
+            let lower = tok.to_ascii_lowercase();
+            if seen_lower.insert(lower) {
+                out.push(tok.to_owned());
+            }
+        }
+    }
+
+    if let Some(flag) = selector.and_then(TurnipRenderPath::as_tu_debug_flag) {
+        out.push(flag.to_owned());
+    }
+
+    out.join(",")
+}
+
+fn validate_tu_debug_string(raw: &str) -> Result<(), String> {
+    if raw.len() > MAX_TU_DEBUG_LEN {
+        return Err("TU_DEBUG exceeds maximum length".to_string());
+    }
+    if raw.contains('\0') || raw.chars().any(|c| c.is_control() && c != '\t') {
+        return Err("TU_DEBUG contains invalid control characters".to_string());
+    }
+    Ok(())
+}
+
+fn deserialize_opt_trimmed_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            if s.contains('\0') || s.chars().any(|c| c.is_control() && c != '\t') {
+                return Err(serde::de::Error::custom("control character in string field"));
+            }
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err(serde::de::Error::custom("expected string or null")),
+    }
+}
+
+fn deserialize_opt_tu_debug_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            validate_tu_debug_string(&s).map_err(serde::de::Error::custom)?;
+            Ok(Some(s))
+        }
+        Some(_) => Err(serde::de::Error::custom("TU_DEBUG value must be string or null")),
+    }
+}
+
+fn deserialize_opt_env_map<'de, D>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Object(map)) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                let is_tu = k.eq_ignore_ascii_case(ENV_TU_DEBUG);
+                match v {
+                    serde_json::Value::String(s) => {
+                        if is_tu {
+                            validate_tu_debug_string(&s).map_err(serde::de::Error::custom)?;
+                        }
+                        out.insert(k, s);
+                    }
+                    serde_json::Value::Null => {}
+                    serde_json::Value::Bool(b) if !is_tu => {
+                        out.insert(k, b.to_string());
+                    }
+                    serde_json::Value::Number(n) if !is_tu => {
+                        out.insert(k, n.to_string());
+                    }
+                    other if !is_tu => {
+                        out.insert(k, other.to_string());
+                    }
+                    _ => {
+                        return Err(serde::de::Error::custom(
+                            "env.TU_DEBUG must be a string or null",
+                        ));
+                    }
+                }
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(serde::de::Error::custom("env must be a JSON object")),
+    }
+}
+
 /// Read-only representation of a single tweak entry from `/etc/armada/game-tweaks.json`.
 ///
 /// Unknown fields in the JSON file are ignored for forward compatibility.
@@ -552,9 +921,42 @@ pub struct ArmadaGameTweak {
     /// Turnip Vulkan driver identifier (e.g. `"builtin:turnip-25"`, `"user:custom"`).
     #[serde(default, rename = "turnipDriver", alias = "turnip_driver")]
     pub turnip_driver: Option<String>,
+    /// Optional Turnip render path selector (`"auto"`, `"sysmem"`, `"gmem"`).
+    #[serde(
+        default,
+        rename = "turnipRenderPath",
+        alias = "turnip_render_path",
+        alias = "turnipMode",
+        alias = "turnip_mode",
+        deserialize_with = "deserialize_opt_trimmed_string"
+    )]
+    pub turnip_render_path: Option<String>,
+    /// Optional direct `TU_DEBUG` knob outside `"env"` (`tuDebug` / `tu_debug`).
+    #[serde(
+        default,
+        rename = "tuDebug",
+        alias = "tu_debug",
+        deserialize_with = "deserialize_opt_tu_debug_string"
+    )]
+    pub tu_debug: Option<String>,
+    /// Optional per-entry `"env"` overrides (including `TU_DEBUG`).
+    #[serde(default, deserialize_with = "deserialize_opt_env_map")]
+    pub env: Option<BTreeMap<String, String>>,
+    /// Environment keys explicitly assigned JSON `null` in `"env"` (masking global/inherited keys).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub env_masked: BTreeSet<String>,
     /// HDR mode (`"game"`, `"auto"`, `"off"`, or boolean).
     #[serde(default)]
     pub hdr: Option<ArmadaHdrSetting>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EntryTuDebug {
+    None,
+    Masked,
+    ExplicitAuto,
+    RenderPath(TurnipRenderPath),
+    Value(String),
 }
 
 impl ArmadaGameTweak {
@@ -580,11 +982,103 @@ impl ArmadaGameTweak {
                 .turnip_driver
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .turnip_render_path
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.tu_debug.is_some()
+            || self.env.as_ref().is_some_and(|m| !m.is_empty())
+            || !self.env_masked.is_empty()
             || self.hdr.is_some()
+    }
+
+    fn raw_env_tu_debug(&self) -> Option<&str> {
+        let env = self.env.as_ref()?;
+        if let Some(exact) = env.get(ENV_TU_DEBUG) {
+            return Some(exact.as_str());
+        }
+        env.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(ENV_TU_DEBUG))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn is_tu_debug_masked(&self) -> bool {
+        self.env_masked
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(ENV_TU_DEBUG))
+    }
+
+    fn extract_tu_debug(&self) -> EntryTuDebug {
+        if self.is_tu_debug_masked() && self.raw_env_tu_debug().is_none() {
+            return EntryTuDebug::Masked;
+        }
+        let parsed_path = self
+            .turnip_render_path
+            .as_deref()
+            .and_then(TurnipRenderPath::parse_str);
+        if let Some(raw) = self.raw_env_tu_debug() {
+            if raw.trim().is_empty() {
+                return EntryTuDebug::ExplicitAuto;
+            }
+            if let Some(path_mode) = parsed_path
+                && !tu_debug_has_render_selector(raw)
+                && path_mode != TurnipRenderPath::Auto
+            {
+                return EntryTuDebug::Value(switch_tu_debug_mode(Some(raw), path_mode, false));
+            }
+            return EntryTuDebug::Value(raw.to_owned());
+        }
+        if let Some(raw) = self.tu_debug.as_deref() {
+            if raw.trim().is_empty() {
+                return EntryTuDebug::ExplicitAuto;
+            }
+            if let Some(path_mode) = parsed_path
+                && !tu_debug_has_render_selector(raw)
+                && path_mode != TurnipRenderPath::Auto
+            {
+                return EntryTuDebug::Value(switch_tu_debug_mode(Some(raw), path_mode, false));
+            }
+            return EntryTuDebug::Value(raw.to_owned());
+        }
+        if let Some(path_mode) = parsed_path {
+            return EntryTuDebug::RenderPath(path_mode);
+        }
+        EntryTuDebug::None
     }
 
     /// Merge `self` (per-game overrides) on top of `base` (global defaults).
     pub fn merged_over(&self, base: &Self) -> Self {
+        let mut merged_env = base.env.clone().unwrap_or_default();
+        let mut merged_masked = base.env_masked.clone();
+
+        for masked_key in &self.env_masked {
+            let is_tu = masked_key.eq_ignore_ascii_case(ENV_TU_DEBUG);
+            merged_env.retain(|k, _| {
+                if is_tu {
+                    !k.eq_ignore_ascii_case(ENV_TU_DEBUG)
+                } else {
+                    k != masked_key
+                }
+            });
+            merged_masked.insert(masked_key.clone());
+        }
+        if let Some(own_env) = &self.env {
+            for (k, v) in own_env {
+                if k.eq_ignore_ascii_case(ENV_TU_DEBUG) {
+                    merged_env.retain(|existing, _| !existing.eq_ignore_ascii_case(ENV_TU_DEBUG));
+                    merged_masked.retain(|existing| !existing.eq_ignore_ascii_case(ENV_TU_DEBUG));
+                } else {
+                    merged_masked.remove(k);
+                }
+                merged_env.insert(k.clone(), v.clone());
+            }
+        }
+        let env = if base.env.is_some() || self.env.is_some() || !merged_env.is_empty() {
+            Some(merged_env)
+        } else {
+            None
+        };
+
         Self {
             enabled: self.enabled.or(base.enabled),
             cores: self.cores.clone().or_else(|| base.cores.clone()),
@@ -604,6 +1098,13 @@ impl ArmadaGameTweak {
                 .turnip_driver
                 .clone()
                 .or_else(|| base.turnip_driver.clone()),
+            turnip_render_path: self
+                .turnip_render_path
+                .clone()
+                .or_else(|| base.turnip_render_path.clone()),
+            tu_debug: self.tu_debug.clone().or_else(|| base.tu_debug.clone()),
+            env,
+            env_masked: merged_masked,
             hdr: self.hdr.clone().or_else(|| base.hdr.clone()),
         }
     }
@@ -695,10 +1196,31 @@ impl ArmadaGameTweaksFile {
         self.games.get(&app_id)
     }
 
+    /// Overlay `override_file` (e.g. `/etc/armada/game-tweaks.json`) on top of
+    /// `self` (e.g. `/usr/share/armada/game-tweaks.json`).
+    pub fn overlay_with(&self, override_file: &Self) -> Self {
+        let global = match (&self.global, &override_file.global) {
+            (Some(base), Some(over)) => Some(over.merged_over(base)),
+            (None, Some(over)) => Some(over.clone()),
+            (Some(base), None) => Some(base.clone()),
+            (None, None) => None,
+        };
+        let mut games = self.games.clone();
+        for (&app_id, over) in &override_file.games {
+            let merged = match games.get(&app_id) {
+                Some(base) => over.merged_over(base),
+                None => over.clone(),
+            };
+            games.insert(app_id, merged);
+        }
+        Self { global, games }
+    }
+
     /// Resolve the effective read-only tweak for `app_id`, merging per-game
     /// settings on top of `global` defaults when active.
     pub fn effective_for_app(&self, app_id: u32) -> Option<ArmadaGameTweak> {
-        match (self.global.as_ref(), self.games.get(&app_id)) {
+        let active_global = self.global.as_ref().filter(|g| g.is_enabled());
+        match (active_global, self.games.get(&app_id)) {
             (Some(global), Some(game)) if game.is_enabled() => Some(game.merged_over(global)),
             (None, Some(game)) if game.is_enabled() => Some(game.clone()),
             (Some(global), Some(_disabled_game)) => {
@@ -709,12 +1231,146 @@ impl ArmadaGameTweaksFile {
             (None, None) => None,
         }
     }
+
+    /// Resolve the Turnip `TU_DEBUG` launch directive for `app_id`.
+    ///
+    /// - AppID `0` is never matched against per-game tweaks and returns `Unchanged`.
+    /// - Active per-game entries take precedence over `global`.
+    /// - Disabled per-game entries (`enabled: false`) fall back to `global`.
+    /// - Supports `env.TU_DEBUG` (including `""` for explicit Auto and JSON `null`
+    ///   for explicit unset/mask), `env.tu_debug`, `tuDebug`/`tu_debug`, and
+    ///   `turnipRenderPath`/`turnip_render_path`/`turnipMode`/`turnip_mode`.
+    pub fn resolve_turnip_tu_debug(&self, app_id: u32) -> TurnipTuDebugResolution {
+        if app_id == 0 {
+            return TurnipTuDebugResolution {
+                app_id,
+                source: TurnipTweakSource::None,
+                directive: TurnipTuDebugDirective::Unchanged,
+            };
+        }
+        let active_global = self.global.as_ref().filter(|g| g.is_enabled());
+        let active_game = self.games.get(&app_id).filter(|g| g.is_enabled());
+
+        let global_entry = active_global
+            .map(ArmadaGameTweak::extract_tu_debug)
+            .unwrap_or(EntryTuDebug::None);
+        let game_entry = active_game
+            .map(ArmadaGameTweak::extract_tu_debug)
+            .unwrap_or(EntryTuDebug::None);
+
+        let resolve_raw = |raw: &str| -> TurnipTuDebugDirective {
+            let norm = normalize_tu_debug_tokens(raw, true);
+            if norm.value.is_empty() {
+                if norm.stripped_noubwc || norm.had_conflicting_selectors {
+                    TurnipTuDebugDirective::Remove
+                } else {
+                    TurnipTuDebugDirective::ForceAuto
+                }
+            } else {
+                TurnipTuDebugDirective::Apply {
+                    value: norm.value,
+                    mode: norm.mode,
+                    stripped_noubwc: norm.stripped_noubwc,
+                    had_conflicting_selectors: norm.had_conflicting_selectors,
+                }
+            }
+        };
+
+        let resolve_render_path = |mode: TurnipRenderPath, base_raw: Option<&str>| {
+            let base_stripped_noubwc = base_raw
+                .is_some_and(|raw| sanitize_tu_debug_for_scanout(raw).1);
+            let switched = switch_tu_debug_mode(base_raw, mode, true);
+            if switched.is_empty() {
+                if mode == TurnipRenderPath::Auto {
+                    TurnipTuDebugDirective::ForceAuto
+                } else {
+                    TurnipTuDebugDirective::Remove
+                }
+            } else {
+                TurnipTuDebugDirective::Apply {
+                    value: switched,
+                    mode: Some(mode),
+                    stripped_noubwc: base_stripped_noubwc,
+                    had_conflicting_selectors: false,
+                }
+            }
+        };
+
+        match game_entry {
+            EntryTuDebug::Masked => TurnipTuDebugResolution {
+                app_id,
+                source: TurnipTweakSource::PerGame,
+                directive: TurnipTuDebugDirective::Remove,
+            },
+            EntryTuDebug::ExplicitAuto => TurnipTuDebugResolution {
+                app_id,
+                source: TurnipTweakSource::PerGame,
+                directive: TurnipTuDebugDirective::ForceAuto,
+            },
+            EntryTuDebug::Value(raw) => TurnipTuDebugResolution {
+                app_id,
+                source: TurnipTweakSource::PerGame,
+                directive: resolve_raw(&raw),
+            },
+            EntryTuDebug::RenderPath(mode) => {
+                let global_raw = match &global_entry {
+                    EntryTuDebug::Value(raw) => Some(raw.as_str()),
+                    _ => None,
+                };
+                TurnipTuDebugResolution {
+                    app_id,
+                    source: TurnipTweakSource::PerGame,
+                    directive: resolve_render_path(mode, global_raw),
+                }
+            }
+            EntryTuDebug::None => match global_entry {
+                EntryTuDebug::Masked => TurnipTuDebugResolution {
+                    app_id,
+                    source: TurnipTweakSource::Global,
+                    directive: TurnipTuDebugDirective::Remove,
+                },
+                EntryTuDebug::ExplicitAuto => TurnipTuDebugResolution {
+                    app_id,
+                    source: TurnipTweakSource::Global,
+                    directive: TurnipTuDebugDirective::ForceAuto,
+                },
+                EntryTuDebug::Value(raw) => TurnipTuDebugResolution {
+                    app_id,
+                    source: TurnipTweakSource::Global,
+                    directive: resolve_raw(&raw),
+                },
+                EntryTuDebug::RenderPath(mode) => TurnipTuDebugResolution {
+                    app_id,
+                    source: TurnipTweakSource::Global,
+                    directive: resolve_render_path(mode, None),
+                },
+                EntryTuDebug::None => TurnipTuDebugResolution {
+                    app_id,
+                    source: TurnipTweakSource::None,
+                    directive: TurnipTuDebugDirective::Unchanged,
+                },
+            },
+        }
+    }
+}
+
+fn parse_armada_tweak_entry(val: &serde_json::Value) -> Result<ArmadaGameTweak, String> {
+    let mut parsed: ArmadaGameTweak = serde_json::from_value(val.clone())
+        .map_err(|e| format!("{e}"))?;
+    if let Some(env_obj) = val.get("env").and_then(serde_json::Value::as_object) {
+        for (k, v) in env_obj {
+            if v.is_null() {
+                parsed.env_masked.insert(k.clone());
+            }
+        }
+    }
+    Ok(parsed)
 }
 
 /// Parse `/etc/armada/game-tweaks.json` content without touching the filesystem.
 ///
-/// Supports both Armada's structured `{ "global": {...}, "games": { "<appid>": {...} } }`
-/// layout and a flat `{ "<appid>": {...} }` map, tolerating unknown fields.
+/// Supports Armada's structured `{ "global": {...}, "games": { "<appid>": {...} } }`
+/// layout, `"apps"` alias, and a flat `{ "<appid>": {...} }` map, tolerating unknown fields.
 pub fn parse_game_tweaks_str(input: &str) -> Result<ArmadaGameTweaksFile, String> {
     let root: serde_json::Value =
         serde_json::from_str(input).map_err(|e| format!("invalid game-tweaks.json: {e}"))?;
@@ -724,22 +1380,27 @@ pub fn parse_game_tweaks_str(input: &str) -> Result<ArmadaGameTweaksFile, String
 
     let mut out = ArmadaGameTweaksFile::default();
 
-    let has_structured_keys = obj.contains_key("global") || obj.contains_key("games");
+    let has_structured_keys =
+        obj.contains_key("global") || obj.contains_key("games") || obj.contains_key("apps");
     if has_structured_keys {
         if let Some(global_val) = obj.get("global").filter(|v| v.is_object()) {
-            let parsed: ArmadaGameTweak = serde_json::from_value(global_val.clone())
+            let parsed = parse_armada_tweak_entry(global_val)
                 .map_err(|e| format!("invalid global game-tweaks entry: {e}"))?;
             out.global = Some(parsed);
         }
-        if let Some(games_obj) = obj.get("games").and_then(serde_json::Value::as_object) {
+        let games_map = obj
+            .get("games")
+            .and_then(serde_json::Value::as_object)
+            .or_else(|| obj.get("apps").and_then(serde_json::Value::as_object));
+        if let Some(games_obj) = games_map {
             for (key, val) in games_obj {
                 let Ok(app_id) = key.trim().parse::<u32>() else {
                     continue;
                 };
-                if !val.is_object() {
+                if app_id == 0 || !val.is_object() {
                     continue;
                 }
-                let parsed: ArmadaGameTweak = serde_json::from_value(val.clone())
+                let parsed = parse_armada_tweak_entry(val)
                     .map_err(|e| format!("invalid game-tweaks entry for app {app_id}: {e}"))?;
                 out.games.insert(app_id, parsed);
             }
@@ -749,10 +1410,10 @@ pub fn parse_game_tweaks_str(input: &str) -> Result<ArmadaGameTweaksFile, String
             let Ok(app_id) = key.trim().parse::<u32>() else {
                 continue;
             };
-            if !val.is_object() {
+            if app_id == 0 || !val.is_object() {
                 continue;
             }
-            let parsed: ArmadaGameTweak = serde_json::from_value(val.clone())
+            let parsed = parse_armada_tweak_entry(val)
                 .map_err(|e| format!("invalid game-tweaks entry for app {app_id}: {e}"))?;
             out.games.insert(app_id, parsed);
         }
@@ -761,20 +1422,295 @@ pub fn parse_game_tweaks_str(input: &str) -> Result<ArmadaGameTweaksFile, String
     Ok(out)
 }
 
+/// Read a regular, non-symlink, size-bounded UTF-8 file strictly read-only.
+fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Option<String>, String> {
+    use std::io::Read as _;
+
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        match std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(format!("failed to open {}: {err}", path.display())),
+        }
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(format!("failed to stat {}: {err}", path.display())),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!("refusing non-regular tweaks file {}", path.display()));
+        }
+        match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(format!("failed to open {}: {err}", path.display())),
+        }
+    };
+
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("failed to stat {}: {err}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("refusing non-regular tweaks file {}", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "tweaks file {} exceeds {} byte limit",
+            path.display(),
+            max_bytes
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "tweaks file {} exceeds {} byte limit",
+            path.display(),
+            max_bytes
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|err| format!("invalid UTF-8 in {}: {err}", path.display()))
+}
+
 /// Read and parse an Armada `game-tweaks.json` file strictly read-only.
 ///
+/// Refuses symlinks, special files, and oversized files (`> 512 KiB`).
 /// Returns `Ok(None)` when the file does not exist.
 pub fn read_game_tweaks_file(path: &Path) -> Result<Option<ArmadaGameTweaksFile>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => parse_game_tweaks_str(&content).map(Some),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!("failed to read {}: {err}", path.display())),
+    match read_bounded_regular_file(path, MAX_GAME_TWEAKS_BYTES)? {
+        Some(content) => parse_game_tweaks_str(&content).map(Some),
+        None => Ok(None),
     }
 }
 
 /// Read `/etc/armada/game-tweaks.json` strictly read-only.
 pub fn read_default_game_tweaks() -> Result<Option<ArmadaGameTweaksFile>, String> {
     read_game_tweaks_file(Path::new(DEFAULT_GAME_TWEAKS_PATH))
+}
+
+/// Read factory defaults (`factory_path`) overlaid with user overrides
+/// (`override_path`), strictly read-only.
+pub fn read_game_tweaks_layered(
+    factory_path: &Path,
+    override_path: &Path,
+) -> Result<Option<ArmadaGameTweaksFile>, String> {
+    let factory = read_game_tweaks_file(factory_path)?;
+    let custom = read_game_tweaks_file(override_path)?;
+    Ok(match (factory, custom) {
+        (Some(base), Some(over)) => Some(base.overlay_with(&over)),
+        (None, Some(over)) => Some(over),
+        (Some(base), None) => Some(base),
+        (None, None) => None,
+    })
+}
+
+/// Read `/usr/share/armada/game-tweaks.json` overlaid with
+/// `/etc/armada/game-tweaks.json`, strictly read-only.
+pub fn read_default_game_tweaks_layered() -> Result<Option<ArmadaGameTweaksFile>, String> {
+    read_game_tweaks_layered(
+        Path::new(DEFAULT_FACTORY_GAME_TWEAKS_PATH),
+        Path::new(DEFAULT_GAME_TWEAKS_PATH),
+    )
+}
+
+/// Apply resolved Turnip `TU_DEBUG` tweaks onto a launch [`Command`].
+///
+/// Precedence and safety guarantees:
+/// 1. Explicit `cmd.env_remove("TU_DEBUG")` or explicit `cmd.env("TU_DEBUG", "")`
+///    on `cmd` is authoritative and never overwritten.
+/// 2. Explicit `cmd.env("TU_DEBUG", val)` containing `sysmem` or `gmem` wins over
+///    `game-tweaks.json` (and explicit user `noubwc` is never silently stripped).
+/// 3. Explicit `cmd.env("TU_DEBUG", val)` with ONLY non-selector tokens (e.g.
+///    `perf,nobin`) is merged cleanly with the tweak's `sysmem`/`gmem` selector
+///    without losing or duplicating flags.
+/// 4. When `cmd` does not set `TU_DEBUG`, tweaks merge cleanly over
+///    `inherited_tu_debug` (stripping `noubwc` and replacing any opposing
+///    inherited selector when switching `sysmem` <-> `gmem`).
+pub fn apply_turnip_tu_debug_to_command(
+    cmd: &mut Command,
+    app_id: u32,
+    tweaks: Option<&ArmadaGameTweaksFile>,
+    inherited_tu_debug: Option<&str>,
+) -> TurnipTuDebugResolution {
+    let resolution = match tweaks {
+        Some(file) => file.resolve_turnip_tu_debug(app_id),
+        None => TurnipTuDebugResolution {
+            app_id,
+            source: TurnipTweakSource::None,
+            directive: TurnipTuDebugDirective::Unchanged,
+        },
+    };
+
+    let existing_cmd_env = cmd
+        .get_envs()
+        .find(|(k, _)| *k == OsStr::new(ENV_TU_DEBUG))
+        .map(|(_, v)| v.map(OsStr::to_os_string));
+
+    match existing_cmd_env {
+        // Explicit removal on the child command always wins.
+        Some(None) => return resolution,
+        // Explicit value already present on the child command.
+        Some(Some(existing_os)) => {
+            let Some(existing) = existing_os.to_str() else {
+                return resolution;
+            };
+            // Explicit empty string (`TU_DEBUG=`) or explicit selector wins verbatim.
+            if existing.trim().is_empty() || tu_debug_has_render_selector(existing) {
+                return resolution;
+            }
+            // Non-selector user/plugin flags (e.g. `perf,nobin`): merge tweak flags/selector cleanly.
+            if let TurnipTuDebugDirective::Apply { value, .. } = &resolution.directive {
+                let merged = merge_tu_debug_values(Some(existing), value, true, false);
+                if !merged.is_empty() {
+                    cmd.env(ENV_TU_DEBUG, merged);
+                }
+            }
+            return resolution;
+        }
+        None => {}
+    }
+
+    match &resolution.directive {
+        TurnipTuDebugDirective::Remove => {
+            cmd.env_remove(ENV_TU_DEBUG);
+        }
+        TurnipTuDebugDirective::ForceAuto => {
+            if let Some(inherited) = inherited_tu_debug {
+                let cleaned = switch_tu_debug_mode(Some(inherited), TurnipRenderPath::Auto, true);
+                if cleaned.is_empty() {
+                    cmd.env_remove(ENV_TU_DEBUG);
+                } else {
+                    cmd.env(ENV_TU_DEBUG, cleaned);
+                }
+            } else {
+                cmd.env_remove(ENV_TU_DEBUG);
+            }
+        }
+        TurnipTuDebugDirective::Apply { value, .. } => {
+            let merged = merge_tu_debug_values(inherited_tu_debug, value, true, true);
+            if merged.is_empty() {
+                cmd.env_remove(ENV_TU_DEBUG);
+            } else {
+                cmd.env(ENV_TU_DEBUG, merged);
+            }
+        }
+        TurnipTuDebugDirective::Unchanged => {
+            if let Some(inherited) = inherited_tu_debug {
+                let (sanitized, stripped) = sanitize_tu_debug_for_scanout(inherited);
+                if stripped {
+                    if sanitized.is_empty() {
+                        cmd.env_remove(ENV_TU_DEBUG);
+                    } else {
+                        cmd.env(ENV_TU_DEBUG, sanitized);
+                    }
+                }
+            }
+        }
+    }
+
+    resolution
+}
+
+/// Apply resolved Turnip `TU_DEBUG` tweaks onto a launch environment map
+/// (`BTreeMap<String, String>`), matching [`apply_turnip_tu_debug_to_command`].
+pub fn apply_turnip_tu_debug_to_env_map(
+    env: &mut BTreeMap<String, String>,
+    app_id: u32,
+    tweaks: Option<&ArmadaGameTweaksFile>,
+    inherited_tu_debug: Option<&str>,
+) -> TurnipTuDebugResolution {
+    let resolution = match tweaks {
+        Some(file) => file.resolve_turnip_tu_debug(app_id),
+        None => TurnipTuDebugResolution {
+            app_id,
+            source: TurnipTweakSource::None,
+            directive: TurnipTuDebugDirective::Unchanged,
+        },
+    };
+
+    if let Some(existing) = env.get(ENV_TU_DEBUG).cloned() {
+        if existing.trim().is_empty() || tu_debug_has_render_selector(&existing) {
+            return resolution;
+        }
+        if let TurnipTuDebugDirective::Apply { value, .. } = &resolution.directive {
+            let merged = merge_tu_debug_values(Some(&existing), value, true, false);
+            if !merged.is_empty() {
+                env.insert(ENV_TU_DEBUG.to_string(), merged);
+            }
+        }
+        return resolution;
+    }
+
+    match &resolution.directive {
+        TurnipTuDebugDirective::Remove => {
+            env.remove(ENV_TU_DEBUG);
+        }
+        TurnipTuDebugDirective::ForceAuto => {
+            if let Some(inherited) = inherited_tu_debug {
+                let cleaned = switch_tu_debug_mode(Some(inherited), TurnipRenderPath::Auto, true);
+                if cleaned.is_empty() {
+                    env.remove(ENV_TU_DEBUG);
+                } else {
+                    env.insert(ENV_TU_DEBUG.to_string(), cleaned);
+                }
+            } else {
+                env.remove(ENV_TU_DEBUG);
+            }
+        }
+        TurnipTuDebugDirective::Apply { value, .. } => {
+            let merged = merge_tu_debug_values(inherited_tu_debug, value, true, true);
+            if merged.is_empty() {
+                env.remove(ENV_TU_DEBUG);
+            } else {
+                env.insert(ENV_TU_DEBUG.to_string(), merged);
+            }
+        }
+        TurnipTuDebugDirective::Unchanged => {
+            if let Some(inherited) = inherited_tu_debug {
+                let (sanitized, stripped) = sanitize_tu_debug_for_scanout(inherited);
+                if stripped {
+                    if sanitized.is_empty() {
+                        env.remove(ENV_TU_DEBUG);
+                    } else {
+                        env.insert(ENV_TU_DEBUG.to_string(), sanitized);
+                    }
+                }
+            }
+        }
+    }
+
+    resolution
+}
+
+/// Read default layered Armada tweaks (`/usr/share/armada/game-tweaks.json`
+/// overlaid with `/etc/armada/game-tweaks.json`) and apply Turnip `TU_DEBUG`
+/// onto `cmd`. Invalid tweak files log a warning and leave `cmd` unchanged.
+pub fn apply_default_turnip_tu_debug_to_command(cmd: &mut Command, app_id: u32) {
+    if app_id == 0 {
+        return;
+    }
+    let tweaks = match read_default_game_tweaks_layered() {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::warn!(app_id, error = %err, "armada game-tweaks.json invalid; preserving launch TU_DEBUG");
+            return;
+        }
+    };
+    let inherited = std::env::var(ENV_TU_DEBUG).ok();
+    apply_turnip_tu_debug_to_command(cmd, app_id, tweaks.as_ref(), inherited.as_deref());
 }
 
 /// Read-only representation of `/run/armada/perf-state.json` (live applied perf state).
@@ -1278,5 +2214,466 @@ mod tests {
         assert_eq!(peer_pid, child_pid);
         assert_ne!(peer_pid, std::process::id());
         assert_eq!(line, "{\"action\":\"game_launched\",\"appid\":\"70300\"}\n");
+    }
+
+    fn cmd_env_state(cmd: &Command, key: &str) -> Option<Option<String>> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == OsStr::new(key))
+            .map(|(_, v)| v.map(|val| val.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn turnip_tu_debug_resolves_json_schema_and_key_variants() {
+        // 1. Standard Armada Control structured layout (global + games + env.TU_DEBUG).
+        let structured = parse_game_tweaks_str(
+            r#"{
+                "global": { "env": { "TU_DEBUG": "sysmem" } },
+                "games": {
+                    " 553420 ": { "env": { "TU_DEBUG": "GMEM" } },
+                    "70300": { "env": { "tu_debug": "perf, SYSMEM" } },
+                    "100": { "turnipRenderPath": "gmem" },
+                    "101": { "turnip_render_path": "sysmem" },
+                    "102": { "turnipMode": "SYSMEM" },
+                    "103": { "turnip_mode": "auto" },
+                    "104": { "tuDebug": "nobin,gmem" },
+                    "105": { "tu_debug": "perf", "turnipRenderPath": "sysmem" },
+                    "106": { "env": { "TU_DEBUG": "perf" }, "turnipRenderPath": "gmem" }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            structured.resolve_turnip_tu_debug(0),
+            TurnipTuDebugResolution {
+                app_id: 0,
+                source: TurnipTweakSource::None,
+                directive: TurnipTuDebugDirective::Unchanged,
+            }
+        );
+        assert_eq!(
+            structured.resolve_turnip_tu_debug(553420),
+            TurnipTuDebugResolution {
+                app_id: 553420,
+                source: TurnipTweakSource::PerGame,
+                directive: TurnipTuDebugDirective::Apply {
+                    value: "gmem".into(),
+                    mode: Some(TurnipRenderPath::Gmem),
+                    stripped_noubwc: false,
+                    had_conflicting_selectors: false,
+                },
+            }
+        );
+        assert_eq!(
+            structured.resolve_turnip_tu_debug(70300).directive,
+            TurnipTuDebugDirective::Apply {
+                value: "perf,sysmem".into(),
+                mode: Some(TurnipRenderPath::Sysmem),
+                stripped_noubwc: false,
+                had_conflicting_selectors: false,
+            }
+        );
+        assert_eq!(
+            structured.resolve_turnip_tu_debug(100).directive,
+            TurnipTuDebugDirective::Apply {
+                value: "gmem".into(),
+                mode: Some(TurnipRenderPath::Gmem),
+                stripped_noubwc: false,
+                had_conflicting_selectors: false,
+            }
+        );
+        assert_eq!(
+            structured.resolve_turnip_tu_debug(101).directive,
+            TurnipTuDebugDirective::Apply {
+                value: "sysmem".into(),
+                mode: Some(TurnipRenderPath::Sysmem),
+                stripped_noubwc: false,
+                had_conflicting_selectors: false,
+            }
+        );
+        assert_eq!(
+            structured.resolve_turnip_tu_debug(102).directive,
+            TurnipTuDebugDirective::Apply {
+                value: "sysmem".into(),
+                mode: Some(TurnipRenderPath::Sysmem),
+                stripped_noubwc: false,
+                had_conflicting_selectors: false,
+            }
+        );
+        assert_eq!(
+            structured.resolve_turnip_tu_debug(103).directive,
+            TurnipTuDebugDirective::ForceAuto
+        );
+        assert_eq!(
+            structured.resolve_turnip_tu_debug(104).directive,
+            TurnipTuDebugDirective::Apply {
+                value: "nobin,gmem".into(),
+                mode: Some(TurnipRenderPath::Gmem),
+                stripped_noubwc: false,
+                had_conflicting_selectors: false,
+            }
+        );
+        assert_eq!(
+            structured.resolve_turnip_tu_debug(105).directive,
+            TurnipTuDebugDirective::Apply {
+                value: "perf,sysmem".into(),
+                mode: Some(TurnipRenderPath::Sysmem),
+                stripped_noubwc: false,
+                had_conflicting_selectors: false,
+            }
+        );
+        assert_eq!(
+            structured.resolve_turnip_tu_debug(106).directive,
+            TurnipTuDebugDirective::Apply {
+                value: "perf,gmem".into(),
+                mode: Some(TurnipRenderPath::Gmem),
+                stripped_noubwc: false,
+                had_conflicting_selectors: false,
+            }
+        );
+
+        // 2. "apps" alias without "global".
+        let apps_alias = parse_game_tweaks_str(
+            r#"{ "apps": { "553420": { "turnip_mode": "sysmem" } } }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            apps_alias.resolve_turnip_tu_debug(553420).directive,
+            TurnipTuDebugDirective::Apply {
+                value: "sysmem".into(),
+                mode: Some(TurnipRenderPath::Sysmem),
+                stripped_noubwc: false,
+                had_conflicting_selectors: false,
+            }
+        );
+
+        // 3. Flat per-AppID JSON map.
+        let flat = parse_game_tweaks_str(
+            r#"{ "553420": { "env": { "TU_DEBUG": "sysmem" } }, "70300": { "tu_debug": "gmem" } }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            flat.resolve_turnip_tu_debug(553420).directive,
+            TurnipTuDebugDirective::Apply {
+                value: "sysmem".into(),
+                mode: Some(TurnipRenderPath::Sysmem),
+                stripped_noubwc: false,
+                had_conflicting_selectors: false,
+            }
+        );
+        assert_eq!(
+            flat.resolve_turnip_tu_debug(70300).directive,
+            TurnipTuDebugDirective::Apply {
+                value: "gmem".into(),
+                mode: Some(TurnipRenderPath::Gmem),
+                stripped_noubwc: false,
+                had_conflicting_selectors: false,
+            }
+        );
+
+        // 4. Malformed TU_DEBUG types and control characters fail closed.
+        assert!(parse_game_tweaks_str(r#"{"games":{"553420":{"env":{"TU_DEBUG":12}}}}"#).is_err());
+        assert!(parse_game_tweaks_str(r#"{"games":{"553420":{"env":["sysmem"]}}}"#).is_err());
+        assert!(parse_game_tweaks_str(r#"{"games":{"553420":{"env":{"TU_DEBUG":"sysmem\nBAD"}}}}"#).is_err());
+        assert!(parse_game_tweaks_str(r#"{"games":{"553420":{"tuDebug":"sysmem\u0000"}}}"#).is_err());
+    }
+
+    #[test]
+    fn turnip_tu_debug_per_appid_vs_global_disabled_masked_and_force_auto() {
+        let tweaks = parse_game_tweaks_str(
+            r#"{
+                "global": { "env": { "TU_DEBUG": "perf,sysmem" } },
+                "games": {
+                    "553420": { "env": { "TU_DEBUG": "gmem" } },
+                    "553421": { "enabled": false, "env": { "TU_DEBUG": "gmem" } },
+                    "553422": { "env": { "TU_DEBUG": "" } },
+                    "553423": { "env": { "TU_DEBUG": null } },
+                    "553424": { "turnipRenderPath": "gmem" }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Unlisted app inherits global.
+        let inherited = tweaks.resolve_turnip_tu_debug(99999);
+        assert_eq!(inherited.source, TurnipTweakSource::Global);
+        assert_eq!(
+            inherited.directive,
+            TurnipTuDebugDirective::Apply {
+                value: "perf,sysmem".into(),
+                mode: Some(TurnipRenderPath::Sysmem),
+                stripped_noubwc: false,
+                had_conflicting_selectors: false,
+            }
+        );
+
+        // Per-game overrides global.
+        let own = tweaks.resolve_turnip_tu_debug(553420);
+        assert_eq!(own.source, TurnipTweakSource::PerGame);
+        assert_eq!(
+            own.directive,
+            TurnipTuDebugDirective::Apply {
+                value: "gmem".into(),
+                mode: Some(TurnipRenderPath::Gmem),
+                stripped_noubwc: false,
+                had_conflicting_selectors: false,
+            }
+        );
+
+        // Disabled per-game falls back to global.
+        let disabled = tweaks.resolve_turnip_tu_debug(553421);
+        assert_eq!(disabled.source, TurnipTweakSource::Global);
+        assert_eq!(disabled.directive, inherited.directive);
+
+        // Explicit "" forces Auto, stripping inherited/global sysmem while keeping unrelated flags.
+        let mut cmd_auto = Command::new("game");
+        let res_auto = apply_turnip_tu_debug_to_command(
+            &mut cmd_auto,
+            553422,
+            Some(&tweaks),
+            Some("nobin,sysmem,noubwc"),
+        );
+        assert_eq!(res_auto.source, TurnipTweakSource::PerGame);
+        assert_eq!(res_auto.directive, TurnipTuDebugDirective::ForceAuto);
+        assert_eq!(cmd_env_state(&cmd_auto, ENV_TU_DEBUG), Some(Some("nobin".into())));
+
+        // Explicit null masks global TU_DEBUG and calls env_remove.
+        let mut cmd_mask = Command::new("game");
+        let res_mask = apply_turnip_tu_debug_to_command(
+            &mut cmd_mask,
+            553423,
+            Some(&tweaks),
+            Some("sysmem"),
+        );
+        assert_eq!(res_mask.source, TurnipTweakSource::PerGame);
+        assert_eq!(res_mask.directive, TurnipTuDebugDirective::Remove);
+        assert_eq!(cmd_env_state(&cmd_mask, ENV_TU_DEBUG), Some(None));
+
+        // Per-game turnipRenderPath switches global selector cleanly without losing global perf flag.
+        let switched = tweaks.resolve_turnip_tu_debug(553424);
+        assert_eq!(switched.source, TurnipTweakSource::PerGame);
+        assert_eq!(
+            switched.directive,
+            TurnipTuDebugDirective::Apply {
+                value: "perf,gmem".into(),
+                mode: Some(TurnipRenderPath::Gmem),
+                stripped_noubwc: false,
+                had_conflicting_selectors: false,
+            }
+        );
+
+        // Disabled global stops global fallback.
+        let disabled_global = parse_game_tweaks_str(
+            r#"{ "global": { "enabled": false, "env": { "TU_DEBUG": "sysmem" } }, "games": {} }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            disabled_global.resolve_turnip_tu_debug(99999).directive,
+            TurnipTuDebugDirective::Unchanged
+        );
+    }
+
+    #[test]
+    fn turnip_tu_debug_layered_factory_and_override_files_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let factory = tmp.path().join("factory-game-tweaks.json");
+        let custom = tmp.path().join("etc-game-tweaks.json");
+
+        assert_eq!(read_game_tweaks_layered(&factory, &custom).unwrap(), None);
+
+        std::fs::write(
+            &factory,
+            r#"{
+                "global": { "env": { "TU_DEBUG": "perf,sysmem" } },
+                "games": {
+                    "553420": { "env": { "TU_DEBUG": "sysmem" } },
+                    "70300": { "env": { "TU_DEBUG": "gmem" } }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let only_factory = read_game_tweaks_layered(&factory, &custom).unwrap().unwrap();
+        assert_eq!(
+            only_factory.resolve_turnip_tu_debug(553420).directive,
+            TurnipTuDebugDirective::Apply {
+                value: "sysmem".into(),
+                mode: Some(TurnipRenderPath::Sysmem),
+                stripped_noubwc: false,
+                had_conflicting_selectors: false,
+            }
+        );
+
+        std::fs::write(
+            &custom,
+            r#"{
+                "games": {
+                    "553420": { "env": { "TU_DEBUG": "gmem" } },
+                    "70300": { "env": { "TU_DEBUG": null } }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let layered = read_game_tweaks_layered(&factory, &custom).unwrap().unwrap();
+        // Override switches 553420 from factory sysmem -> gmem.
+        assert_eq!(
+            layered.resolve_turnip_tu_debug(553420).directive,
+            TurnipTuDebugDirective::Apply {
+                value: "gmem".into(),
+                mode: Some(TurnipRenderPath::Gmem),
+                stripped_noubwc: false,
+                had_conflicting_selectors: false,
+            }
+        );
+        // Override null masks factory 70300 TU_DEBUG.
+        assert_eq!(
+            layered.resolve_turnip_tu_debug(70300).directive,
+            TurnipTuDebugDirective::Remove
+        );
+        // Unlisted app still inherits factory global.
+        assert_eq!(
+            layered.resolve_turnip_tu_debug(12345).directive,
+            TurnipTuDebugDirective::Apply {
+                value: "perf,sysmem".into(),
+                mode: Some(TurnipRenderPath::Sysmem),
+                stripped_noubwc: false,
+                had_conflicting_selectors: false,
+            }
+        );
+
+        // Oversized file (> 512 KiB) fails closed.
+        let oversize = tmp.path().join("oversize.json");
+        std::fs::write(&oversize, vec![b' '; (MAX_GAME_TWEAKS_BYTES + 64) as usize]).unwrap();
+        assert!(read_game_tweaks_file(&oversize).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.json");
+            std::os::unix::fs::symlink(&factory, &link).unwrap();
+            assert!(read_game_tweaks_file(&link).is_err());
+        }
+    }
+
+    #[test]
+    fn turnip_tu_debug_token_merge_dedup_switch_and_noubwc_sanitization() {
+        // Case-insensitive dedup + canonical lowercase selector + drop bare "auto".
+        let norm = normalize_tu_debug_tokens("perf, SYSMEM , PERF  nobin,auto,sysmem,NOUBWC", true);
+        assert_eq!(norm.value, "perf,nobin,sysmem");
+        assert_eq!(norm.mode, Some(TurnipRenderPath::Sysmem));
+        assert!(norm.stripped_noubwc);
+        assert!(!norm.had_conflicting_selectors);
+
+        // Clean switching sysmem <-> gmem <-> auto without losing unrelated flags.
+        assert_eq!(
+            switch_tu_debug_mode(Some("perf,sysmem,nobin"), TurnipRenderPath::Gmem, true),
+            "perf,nobin,gmem"
+        );
+        assert_eq!(
+            switch_tu_debug_mode(Some("perf,gmem,nobin"), TurnipRenderPath::Sysmem, true),
+            "perf,nobin,sysmem"
+        );
+        assert_eq!(
+            switch_tu_debug_mode(Some("perf,gmem,nobin"), TurnipRenderPath::Auto, true),
+            "perf,nobin"
+        );
+        assert_eq!(
+            switch_tu_debug_mode(Some("gmem"), TurnipRenderPath::Auto, true),
+            ""
+        );
+
+        // Conflicting sysmem + gmem drops both selectors and preserves unrelated flags.
+        let conflict = normalize_tu_debug_tokens("perf,sysmem,gmem", true);
+        assert_eq!(conflict.value, "perf");
+        assert_eq!(conflict.mode, None);
+        assert!(conflict.had_conflicting_selectors);
+
+        // Merge overlay onto base: replaces opposing selector, keeps unrelated flags without duplicates.
+        assert_eq!(
+            merge_tu_debug_values(Some("nobin,gmem,noubwc"), "perf,nobin,sysmem", true, true),
+            "nobin,perf,sysmem"
+        );
+        // Merge with explicit user base keeps user's noubwc when strip_base_noubwc=false.
+        assert_eq!(
+            merge_tu_debug_values(Some("noubwc,perf"), "noubwc,gmem", true, false),
+            "noubwc,perf,gmem"
+        );
+    }
+
+    #[test]
+    fn turnip_tu_debug_command_and_env_map_precedence_and_merge() {
+        let tweaks = parse_game_tweaks_str(
+            r#"{
+                "games": {
+                    "553420": { "env": { "TU_DEBUG": "noubwc,sysmem" } },
+                    "553421": { "env": { "TU_DEBUG": "sysmem,gmem" } },
+                    "553422": { "env": { "TU_DEBUG": "noubwc" } }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // 1. Fresh Command gets sanitized sysmem.
+        let mut fresh = Command::new("game");
+        apply_turnip_tu_debug_to_command(&mut fresh, 553420, Some(&tweaks), None);
+        assert_eq!(cmd_env_state(&fresh, ENV_TU_DEBUG), Some(Some("sysmem".into())));
+
+        // 2. Inherited host TU_DEBUG=nobin,gmem,noubwc merges cleanly and switches gmem -> sysmem.
+        let mut from_host = Command::new("game");
+        apply_turnip_tu_debug_to_command(
+            &mut from_host,
+            553420,
+            Some(&tweaks),
+            Some("nobin,gmem,noubwc"),
+        );
+        assert_eq!(
+            cmd_env_state(&from_host, ENV_TU_DEBUG),
+            Some(Some("nobin,sysmem".into()))
+        );
+
+        // 3. Pre-existing non-selector TU_DEBUG on Command merges without losing or duplicating flags.
+        let mut pre_non_selector = Command::new("game");
+        pre_non_selector.env(ENV_TU_DEBUG, "perf,nobin");
+        apply_turnip_tu_debug_to_command(&mut pre_non_selector, 553420, Some(&tweaks), None);
+        assert_eq!(
+            cmd_env_state(&pre_non_selector, ENV_TU_DEBUG),
+            Some(Some("perf,nobin,sysmem".into()))
+        );
+
+        // 4. Explicit user TU_DEBUG=gmem on Command wins over tweak sysmem.
+        let mut explicit_gmem = Command::new("game");
+        explicit_gmem.env(ENV_TU_DEBUG, "noubwc,gmem");
+        apply_turnip_tu_debug_to_command(&mut explicit_gmem, 553420, Some(&tweaks), None);
+        assert_eq!(
+            cmd_env_state(&explicit_gmem, ENV_TU_DEBUG),
+            Some(Some("noubwc,gmem".into()))
+        );
+
+        // 5. Explicit user TU_DEBUG="" or env_remove("TU_DEBUG") wins verbatim.
+        let mut explicit_empty = Command::new("game");
+        explicit_empty.env(ENV_TU_DEBUG, "");
+        apply_turnip_tu_debug_to_command(&mut explicit_empty, 553420, Some(&tweaks), None);
+        assert_eq!(cmd_env_state(&explicit_empty, ENV_TU_DEBUG), Some(Some(String::new())));
+
+        let mut explicit_removed = Command::new("game");
+        explicit_removed.env_remove(ENV_TU_DEBUG);
+        apply_turnip_tu_debug_to_command(&mut explicit_removed, 553420, Some(&tweaks), None);
+        assert_eq!(cmd_env_state(&explicit_removed, ENV_TU_DEBUG), Some(None));
+
+        // 6. Conflicting sysmem,gmem or noubwc-only tweak emits env_remove.
+        for id in [553421, 553422] {
+            let mut cmd = Command::new("game");
+            apply_turnip_tu_debug_to_command(&mut cmd, id, Some(&tweaks), Some("gmem"));
+            assert_eq!(cmd_env_state(&cmd, ENV_TU_DEBUG), Some(None));
+        }
+
+        // 7. Identical behavior on BTreeMap launch env map.
+        let mut env_map = BTreeMap::from([(ENV_TU_DEBUG.to_string(), "perf,nobin".to_string())]);
+        apply_turnip_tu_debug_to_env_map(&mut env_map, 553420, Some(&tweaks), None);
+        assert_eq!(env_map.get(ENV_TU_DEBUG).map(String::as_str), Some("perf,nobin,sysmem"));
+
+        let mut host_map = BTreeMap::new();
+        apply_turnip_tu_debug_to_env_map(&mut host_map, 553420, Some(&tweaks), Some("gmem,perf"));
+        assert_eq!(host_map.get(ENV_TU_DEBUG).map(String::as_str), Some("perf,sysmem"));
     }
 }

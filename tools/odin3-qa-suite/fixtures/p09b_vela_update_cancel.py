@@ -1,49 +1,50 @@
-"""Standalone deterministic offline QA fixture for S2-1 Vela (P09b.06, P09b.07, P09b.08).
+"""Real Aurora / Decky Loader 3.3.1 / Vela QA verifier & offline fixture for S2-1 Vela (P09b.06, P09b.07, P09b.08).
 
-Covers Vela update preparation, backup, cancel, rollback, and lossless settings
-migration strictly offline using Python 3.9+ stdlib only:
-  - Zero network calls, zero subprocesses, zero access to real ~/homebrew,
-    /run/vela-npu/power, Steam VDFs, or live Decky Loader sockets.
-  - Models exact repo invariants from `loader/standard.rs`,
-    `management/staging.rs`, `d0411_route_qa.py`, `odin3_p09b07_fixture_receipt.py`,
-    and `odin3_p09b07_passive_trace.py`:
-      * P09b.06 (Migration): pre-update plugin + settings backup, staged atomic
-        upgrade (`0.25.1 -> 0.32.1`), lossless schema migration (`v1 -> v2`)
-        preserving every per-game `live/*.json` and `gamecfg/*.ini`, idempotent
-        re-migration, mid-migration fault auto-compensation, and grant epoch
-        invalidation.
-      * P09b.07 (Update Prepare & Cancel): offline ZIP SHA-256 verification
-        against `update.json.latest.digest`, corrupt/traversal ZIP rejection,
-        production unbound-broadcast denial in both default and strict consent
-        modes, capped passive prompt observer (`cap=32`), and bound native
-        modal `B`/Cancel receipt verification (`utilities/cancel_plugin_install`
-        + exact `null` ACK + all mandatory negative controls).
-      * P09b.08 (Rollback): fail-closed backup verification (`NoRollbackBackup`,
-        `BackupMissing`, `DigestMismatch`, `StateCorrupt`, `ReadOnlyLocked`),
-        cancel-before-confirm zero writes, atomic plugin + settings rollback
-        (`0.32.1 v2 -> 0.25.1 v1`), strictly advancing transition/grant epochs,
-        and separate read-only Loader reconciliation (`disk_restored` vs
-        `backend_health_verified`).
-  - Permanently locks `Odin3 NPU Power` and synthetic `/run/vela-npu/power/`
-    sentinel (`0` writes guaranteed).
-  - Passing this offline fixture NEVER promotes device SSoT (`device_qa: not_run`).
+Uses Python 3.9+ stdlib only with ZERO `shutil` mock shortcuts:
+  - Real Aurora / Decky Loader 3.3.1 / Vela verification paths:
+      * `RealDeckyLoaderClient` + `LoopbackWebSocketTransport`: speaks the exact
+        Decky Loader v3.3.1 JSON wire protocol (`type 0/1/2/3`, loopback-only
+        `/auth/token` + `/ws?auth=<token>`) for read-only catalog snapshots
+        (`loader/get_plugins`, `utilities/settings/get`), 5-field
+        `loader/add_plugin_install_prompt` ticket binding, single-dispatch
+        `utilities/cancel_plugin_install` / `utilities/confirm_plugin_install`
+        with exact `{"type": 1, "id": rpc_id, "result": None}` ACK verification,
+        and `loader/reload_plugin` + `loader/import_plugin` reconciliation.
+      * `verify_real_aurora_vela_run`: fail-closed auditor for real Odin 3
+        `P09b.06` (migration), `P09b.07` (update cancel), and `P09b.08`
+        (rollback) runs via real Aurora `management.rs`/`staging.rs`/`manage.rs`
+        and live Decky Loader 3.3.1. Explicitly rejects Python loopback /
+        mock-copy shortcuts (`MockShortcutRejected`), enforces strictly
+        advancing staging `transition_count` / `grant_epoch`, cancel-before-
+        confirm zero writes, lossless Vela settings migration (`v1 -> v2 -> v1`),
+        separate read-only Loader readback (`backend_health_verified=False`
+        from metadata alone), and `Odin3 NPU Power` / `/run/vela-npu/power`
+        zero-write redlines.
+  - Offline rehearsal (`VelaSandbox`, `rehearse`) remains strictly offline
+    (zero sockets, zero subprocesses, `device_qa: not_run`, `product_status: not_run`)
+    and never promotes device SSoT.
 """
 
 import argparse
+import base64
 import copy
 import hashlib
+import http.client
 import io
 import json
 import os
 from pathlib import Path
 import re
-import shutil
+import socket
 import stat
+import struct
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+import uuid
 import zipfile
 
 SOURCE = "agy-test-p09b-vela-v1"
+REAL_VERIFIER_SCHEMA = "agy.p09b.vela-real-aurora.v2"
 PLUGIN_NAME = "Vela"
 PLUGIN_DIR_NAME = "Vela"
 OLD_VERSION = "0.25.1"
@@ -51,12 +52,40 @@ NEW_VERSION = "0.32.1"
 PLUGIN_API_VERSION = 1
 ROWS = ("P09b.06", "P09b.07", "P09b.08")
 
+INSTALL_TYPE_INSTALL = 0
+INSTALL_TYPE_REINSTALL = 1
+INSTALL_TYPE_UPDATE = 2
+VALID_INSTALL_TYPES = frozenset({INSTALL_TYPE_INSTALL, INSTALL_TYPE_REINSTALL, INSTALL_TYPE_UPDATE})
+
 TREE_DIGEST_DOMAIN = b"aurora.decky.stage.tree.v1\0"
 FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 MAX_ZIP_BYTES = 4 * 1024 * 1024
 MAX_ENTRY_BYTES = 512 * 1024
+MAX_WS_FRAME_BYTES = 4 * 1024 * 1024
 PASSIVE_OBSERVER_CAP = 32
 INSTALL_PROMPT_DEADLINE_MS = 30_000
+DEFAULT_LOADER_HOST = "127.0.0.1"
+DEFAULT_LOADER_PORT = 1337
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+FORBIDDEN_NPU_POWER_PREFIX = "/run/vela-npu/power"
+FORBIDDEN_MOCK_MARKERS = (
+    "shutil",
+    "copytree",
+    "loopback_mock",
+    "python_sandbox_mock",
+    "fake_update",
+    "mock_upgrade",
+    "mock_rollback",
+)
+COMMIT_SHA1_RE = re.compile(r"^[0-9a-f]{40}\Z")
+ALLOWED_MANAGEMENT_ROUTES = frozenset({
+    "catalog_list",
+    "plugin_detail",
+    "stage_review",
+    "confirm_action",
+    "grants_list",
+})
+ALLOWED_STAGE_OPERATIONS = frozenset({None, "install", "upgrade", "rollback", "uninstall"})
 
 UNBOUND_INSTALL_ROUTES = frozenset({
     "utilities/install_plugin",
@@ -366,11 +395,39 @@ def _copy_tree_plain(src: Path, dst: Path) -> None:
             _atomic_write_bytes(target_dir / filename, src_file.read_bytes())
 
 
+def _safe_remove_tree(path: Path, *, boundary: Optional[Path] = None, ignore_missing: bool = False) -> None:
+    """Remove a sandbox directory tree bottom-up using low-level os unlink/rmdir (no shutil)."""
+    if not path.exists() and not path.is_symlink():
+        if ignore_missing:
+            return
+        return
+    if boundary is not None:
+        resolved_boundary = boundary.resolve()
+        resolved_target = path.resolve()
+        if resolved_target != resolved_boundary and resolved_boundary not in resolved_target.parents:
+            raise VelaFixtureError("UnsafeFileType", "refusing removal outside sandbox boundary: " + path.name)
+    if _is_reparse_or_link(path):
+        raise VelaFixtureError("UnsafeFileType", "refusing to remove linked directory: " + path.name)
+    for dirpath, dirnames, filenames in os.walk(path, topdown=False, followlinks=False):
+        current = Path(dirpath)
+        for filename in filenames:
+            entry = current / filename
+            if _is_reparse_or_link(entry):
+                raise VelaFixtureError("UnsafeFileType", "refusing to remove linked file: " + filename)
+            os.unlink(entry)
+        for dirname in dirnames:
+            sub = current / dirname
+            if _is_reparse_or_link(sub):
+                raise VelaFixtureError("UnsafeFileType", "refusing to remove linked subdir: " + dirname)
+            os.rmdir(sub)
+    os.rmdir(path)
+
+
 def _swap_directory_atomic(live_dir: Path, replacement_dir: Path, scratch_parent: Path) -> None:
     """Cross-platform sibling swap inside our sandbox with compensating restore on error."""
     _require(live_dir.is_dir() and replacement_dir.is_dir(), "BackupMissing", "swap target missing")
-    hold_dir = Path(tempfile.mkdtemp(prefix=".agy-swap-hold-", dir=str(scratch_parent)))
-    shutil.rmtree(hold_dir)
+    hold_dir = scratch_parent / f".agy-swap-hold-{os.getpid()}-{uuid.uuid4().hex}"
+    _require(not hold_dir.exists() and not hold_dir.is_symlink(), "StagingLeak", "hold path collision")
     os.replace(str(live_dir), str(hold_dir))
     try:
         os.replace(str(replacement_dir), str(live_dir))
@@ -379,7 +436,7 @@ def _swap_directory_atomic(live_dir: Path, replacement_dir: Path, scratch_parent
             os.replace(str(hold_dir), str(live_dir))
         raise
     else:
-        shutil.rmtree(hold_dir)
+        _safe_remove_tree(hold_dir, boundary=scratch_parent, ignore_missing=True)
 
 
 # --- P09b.07 Passive Observer (mirrors loader/standard.rs + odin3_p09b07_passive_trace.py) ---
@@ -864,7 +921,7 @@ class VelaSandbox:
             }
         finally:
             if probe_dir.exists():
-                shutil.rmtree(probe_dir)
+                _safe_remove_tree(probe_dir, boundary=self.work_dir, ignore_missing=True)
 
     # --- P09b.06: Backup + Staged Upgrade + Lossless Settings Migration ---
 
@@ -1003,7 +1060,7 @@ class VelaSandbox:
                 _copy_tree_plain(backup_settings_dir, restore_settings_tmp)
                 _swap_directory_atomic(self.vela_dir, restore_plugin_tmp, self.work_dir)
                 _swap_directory_atomic(self.settings_dir, restore_settings_tmp, self.work_dir)
-                shutil.rmtree(backup_root, ignore_errors=True)
+                _safe_remove_tree(backup_root, boundary=self.backups_dir, ignore_missing=True)
                 self.backend_health_verified = False
                 return {
                     "source": SOURCE,
@@ -1060,7 +1117,7 @@ class VelaSandbox:
             }
         finally:
             if staged_dir.exists():
-                shutil.rmtree(staged_dir)
+                _safe_remove_tree(staged_dir, boundary=self.work_dir, ignore_missing=True)
 
     # --- P09b.08: Rollback from Verified Backup ---
 
@@ -1154,7 +1211,7 @@ class VelaSandbox:
         finally:
             for leftover in (staged_plugin, staged_settings):
                 if leftover.exists():
-                    shutil.rmtree(leftover)
+                    _safe_remove_tree(leftover, boundary=self.work_dir, ignore_missing=True)
 
         revoked = self._invalidate_plugin_grants(plugin_name)
         record["active"] = copy.deepcopy(backup["identity"])
@@ -1163,7 +1220,7 @@ class VelaSandbox:
         record["grant_epoch"] += 1
         record["pending_grant_invalidation"] = False
         self._write_staging_state(state)
-        shutil.rmtree(backup_root)
+        _safe_remove_tree(backup_root, boundary=self.backups_dir, ignore_missing=True)
 
         # Disk is restored; Loader backend health remains unproven until explicit readback.
         self.backend_health_verified = False
@@ -1204,7 +1261,7 @@ class VelaSandbox:
         self._closed = True
         if self.root.exists():
             _require(self.root.name.startswith("agy-test-p09b-"), "UnsafeFileType", "refusing to delete non-sandbox dir")
-            shutil.rmtree(self.root)
+            _safe_remove_tree(self.root, boundary=self.root, ignore_missing=True)
 
     def __enter__(self) -> "VelaSandbox":
         return self
@@ -1405,24 +1462,973 @@ def rehearse(rows: Sequence[str] = ROWS, *, strict_consent: bool = False) -> Dic
     return report
 
 
+# --- Real Aurora / Decky Loader 3.3.1 / Vela Protocol & Evidence Verification ---
+
+
+def is_supported_loader_version(raw: Any) -> bool:
+    """Exact Python mirror of Rust `loader/manage.rs::is_supported_loader_version` (v3.3.1+ on major 3)."""
+    if not isinstance(raw, str):
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return False
+    trimmed = raw.strip()
+    if not trimmed or len(trimmed) > 64:
+        return False
+    if "/" in trimmed or "\\" in trimmed:
+        return False
+    stripped = trimmed[1:] if trimmed[:1] in ("v", "V") else trimmed
+    core = re.split(r"[-+]", stripped, maxsplit=1)[0]
+    parts = core.split(".")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        return False
+    major, minor, patch = int(parts[0]), int(parts[1]), int(parts[2])
+    return major == 3 and (minor > 3 or (minor == 3 and patch >= 1))
+
+
+def validate_loopback_endpoint(host: str, port: int) -> Tuple[str, int]:
+    """Fail-closed loopback-only guard for live Decky Loader endpoints."""
+    _require(isinstance(host, str) and host.strip().lower() in LOOPBACK_HOSTS,
+             "ForbiddenHost", "Decky Loader connection must target loopback only")
+    _require(type(port) is int and 1 <= port <= 65535, "InvalidInput", "invalid loopback port")
+    return host.strip().lower(), port
+
+
+def _contains_forbidden_npu_path(value: Any) -> bool:
+    if isinstance(value, str):
+        return FORBIDDEN_NPU_POWER_PREFIX in value.replace("\\", "/").strip().lower()
+    if isinstance(value, (list, tuple)):
+        return any(_contains_forbidden_npu_path(item) for item in value)
+    if isinstance(value, dict):
+        return any(_contains_forbidden_npu_path(k) or _contains_forbidden_npu_path(v) for k, v in value.items())
+    return False
+
+
+def contains_mock_shortcut_marker(value: Any) -> Optional[str]:
+    """Detect forbidden Python mock / loopback-copy shortcuts inside real-QA evidence."""
+    if isinstance(value, str):
+        lowered = value.lower()
+        for marker in FORBIDDEN_MOCK_MARKERS:
+            if marker in lowered:
+                return marker
+        return None
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            found = contains_mock_shortcut_marker(item)
+            if found is not None:
+                return found
+        return None
+    if isinstance(value, dict):
+        for key, item in value.items():
+            found_k = contains_mock_shortcut_marker(key)
+            if found_k is not None:
+                return found_k
+            found_v = contains_mock_shortcut_marker(item)
+            if found_v is not None:
+                return found_v
+        return None
+    return None
+
+
+def _is_valid_label(text: Any, *, max_len: int = 128) -> bool:
+    return (
+        isinstance(text, str)
+        and 0 < len(text) <= max_len
+        and text == text.strip()
+        and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+        and "/" not in text
+        and "\\" not in text
+    )
+
+
+def _is_valid_request_id(request_id: Any) -> bool:
+    return (
+        isinstance(request_id, str)
+        and 0 < len(request_id) <= 128
+        and all(0x21 <= ord(ch) <= 0x7E for ch in request_id)
+    )
+
+
+def _is_nonneg_int(value: Any) -> bool:
+    return type(value) is int and 0 <= value < 2**63
+
+
+def _is_pos_int(value: Any) -> bool:
+    return type(value) is int and 0 < value < 2**63
+
+
+def _is_sha256(value: Any) -> bool:
+    return isinstance(value, str) and SHA256_RE.fullmatch(value) is not None and any(ch != "0" for ch in value)
+
+
+class InstallPromptTicket:
+    """Single-use ticket parsed from real Decky Loader 3.3.1 `loader/add_plugin_install_prompt`."""
+
+    def __init__(
+        self,
+        *,
+        session_id: int,
+        artifact: str,
+        version: str,
+        request_id: str,
+        sha256_hash: str,
+        install_type: int,
+        received_ms: int,
+        deadline_ms: Optional[int] = None,
+    ) -> None:
+        _require(_is_pos_int(session_id), "InvalidInput", "invalid session_id")
+        _require(_is_valid_label(artifact, max_len=128), "InvalidFrame", "invalid artifact in install prompt")
+        if is_npu_locked(artifact) or _contains_forbidden_npu_path(artifact):
+            raise VelaFixtureError("ReadOnlyLocked", "Odin3 NPU Power install prompt permanently refused")
+        _require(_is_valid_label(version, max_len=64), "InvalidFrame", "invalid version in install prompt")
+        _require(_is_valid_request_id(request_id), "InvalidFrame", "invalid request_id in install prompt")
+        _require(
+            isinstance(sha256_hash, str)
+            and len(sha256_hash) <= 128
+            and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in sha256_hash),
+            "InvalidFrame",
+            "invalid hash in install prompt",
+        )
+        _require(type(install_type) is int and install_type in VALID_INSTALL_TYPES,
+                 "InvalidFrame", "invalid install_type in install prompt")
+        _require(_is_nonneg_int(received_ms), "InvalidInput", "invalid received_ms")
+        computed_deadline = received_ms + INSTALL_PROMPT_DEADLINE_MS if deadline_ms is None else deadline_ms
+        _require(_is_nonneg_int(computed_deadline) and computed_deadline >= received_ms,
+                 "InvalidInput", "invalid deadline_ms")
+
+        self.session_id = session_id
+        self.artifact = artifact
+        self.version = version
+        self.request_id = request_id
+        self.sha256_hash = sha256_hash
+        self.install_type = install_type
+        self.received_ms = received_ms
+        self.deadline_ms = computed_deadline
+        self.consumed = False
+
+    @classmethod
+    def from_broadcast_frame(
+        cls,
+        frame: Any,
+        *,
+        session_id: int,
+        received_ms: int = 0,
+    ) -> "InstallPromptTicket":
+        _require(
+            isinstance(frame, dict)
+            and frame.get("type") == 3
+            and frame.get("event") == "loader/add_plugin_install_prompt",
+            "InvalidFrame",
+            "frame is not a loader/add_plugin_install_prompt broadcast",
+        )
+        args = frame.get("args")
+        _require(isinstance(args, list) and len(args) == 5, "InvalidFrame",
+                 "install prompt broadcast must have exact 5-field args shape")
+        artifact, version, request_id, raw_hash, install_type = args
+        if raw_hash is False or raw_hash is None:
+            sha256_hash = ""
+        elif isinstance(raw_hash, str):
+            sha256_hash = raw_hash
+        else:
+            raise VelaFixtureError("InvalidFrame", "invalid hash field type in install prompt")
+        return cls(
+            session_id=session_id,
+            artifact=artifact,
+            version=version,
+            request_id=request_id,
+            sha256_hash=sha256_hash,
+            install_type=install_type,
+            received_ms=received_ms,
+        )
+
+    def is_expired(self, now_ms: int) -> bool:
+        _require(_is_nonneg_int(now_ms), "InvalidInput", "invalid now_ms")
+        return now_ms < self.received_ms or now_ms >= self.deadline_ms
+
+
+class LoopbackWebSocketTransport:
+    """Minimal RFC 6455 stdlib WebSocket client restricted to loopback Decky Loader 3.3.1."""
+
+    _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+    def __init__(
+        self,
+        host: str = DEFAULT_LOADER_HOST,
+        port: int = DEFAULT_LOADER_PORT,
+        *,
+        timeout_s: float = 8.0,
+    ) -> None:
+        self.host, self.port = validate_loopback_endpoint(host, port)
+        _require(isinstance(timeout_s, (int, float)) and 0.1 <= float(timeout_s) <= 60.0,
+                 "InvalidInput", "invalid timeout_s")
+        self.timeout_s = float(timeout_s)
+        self._sock: Optional[socket.socket] = None
+        self._buf = bytearray()
+
+    def _fetch_auth_token(self) -> str:
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout_s)
+        try:
+            conn.request("GET", "/auth/token")
+            resp = conn.getresponse()
+            body = resp.read(4096).decode("utf-8", errors="strict").strip()
+            _require(resp.status == 200 and bool(body), "LoaderAuthFailed",
+                     f"GET /auth/token failed with HTTP {resp.status}")
+            return body
+        except (OSError, http.client.HTTPException, UnicodeDecodeError) as exc:
+            raise VelaFixtureError("LoaderDisconnected", f"failed to fetch Decky auth token: {exc}") from exc
+        finally:
+            conn.close()
+
+    def connect(self) -> None:
+        if self._sock is not None:
+            return
+        token = self._fetch_auth_token()
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((ws_key + self._WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        try:
+            sock = socket.create_connection((self.host, self.port), timeout=self.timeout_s)
+            sock.settimeout(self.timeout_s)
+            handshake = (
+                f"GET /ws?auth={token} HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(handshake)
+            header_buf = bytearray()
+            while b"\r\n\r\n" not in header_buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise VelaFixtureError("LoaderDisconnected", "EOF during WebSocket handshake")
+                header_buf.extend(chunk)
+                _require(len(header_buf) <= 16384, "InvalidFrame", "oversize WebSocket handshake")
+            split_idx = header_buf.index(b"\r\n\r\n")
+            raw_headers = header_buf[:split_idx].decode("iso-8859-1")
+            self._buf = bytearray(header_buf[split_idx + 4:])
+            lines = raw_headers.split("\r\n")
+            _require(bool(lines) and "101" in lines[0], "LoaderAuthFailed", "WebSocket upgrade rejected")
+            headers = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            _require(headers.get("sec-websocket-accept") == expected_accept,
+                     "InvalidFrame", "WebSocket accept digest mismatch")
+            self._sock = sock
+        except VelaFixtureError:
+            self.close()
+            raise
+        except OSError as exc:
+            self.close()
+            raise VelaFixtureError("LoaderDisconnected", f"WebSocket connect failed: {exc}") from exc
+
+    def _read_exact(self, n: int) -> bytes:
+        assert self._sock is not None
+        while len(self._buf) < n:
+            try:
+                chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            except socket.timeout as exc:
+                raise VelaFixtureError("RpcTimeout", "timed out waiting for Decky Loader frame") from exc
+            except OSError as exc:
+                raise VelaFixtureError("LoaderDisconnected", f"socket read failed: {exc}") from exc
+            if not chunk:
+                raise VelaFixtureError("LoaderDisconnected", "Decky Loader closed WebSocket")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def send_frame(self, payload: Dict[str, Any]) -> None:
+        if self._sock is None:
+            self.connect()
+        assert self._sock is not None
+        data = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        _require(len(data) <= MAX_WS_FRAME_BYTES, "LimitExceeded", "outbound WebSocket frame too large")
+        mask = os.urandom(4)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+        length = len(data)
+        if length < 126:
+            header = bytes([0x81, 0x80 | length]) + mask
+        elif length < 65536:
+            header = bytes([0x81, 0xFE]) + struct.pack("!H", length) + mask
+        else:
+            header = bytes([0x81, 0xFF]) + struct.pack("!Q", length) + mask
+        try:
+            self._sock.sendall(header + masked)
+        except OSError as exc:
+            raise VelaFixtureError("LoaderDisconnected", f"socket send failed: {exc}") from exc
+
+    def recv_frame(self, timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        if self._sock is None:
+            self.connect()
+        assert self._sock is not None
+        if timeout_s is not None:
+            self._sock.settimeout(float(timeout_s))
+        while True:
+            hdr = self._read_exact(2)
+            opcode = hdr[0] & 0x0F
+            masked = (hdr[1] & 0x80) != 0
+            length = hdr[1] & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            _require(length <= MAX_WS_FRAME_BYTES, "LimitExceeded", "inbound WebSocket frame too large")
+            mask_key = self._read_exact(4) if masked else b""
+            body = self._read_exact(length)
+            if masked:
+                body = bytes(b ^ mask_key[i & 3] for i, b in enumerate(body))
+            if opcode == 0x8:
+                raise VelaFixtureError("LoaderDisconnected", "Decky Loader sent close frame")
+            if opcode == 0x9:
+                # Reply to ping with pong frame.
+                pong_mask = os.urandom(4)
+                masked_pong = bytes(b ^ pong_mask[i & 3] for i, b in enumerate(body))
+                self._sock.sendall(bytes([0x8A, 0x80 | len(body)]) + pong_mask + masked_pong)
+                continue
+            if opcode == 0xA:
+                continue
+            _require(opcode == 0x1, "InvalidFrame", f"unexpected WebSocket opcode {opcode}")
+            try:
+                parsed = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise VelaFixtureError("InvalidFrame", "malformed JSON frame from Decky Loader") from exc
+            _require(isinstance(parsed, dict), "InvalidFrame", "Decky Loader frame must be a JSON object")
+            return parsed
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            finally:
+                self._sock = None
+                self._buf.clear()
+
+
+class RealDeckyLoaderClient:
+    """Real Decky Loader v3.3.1 JSON-RPC & event client mirroring `loader/{standard,manage}.rs`.
+
+    Speaks exact wire frames (`type 0` call, `type 1` reply, `type 2/-1` error,
+    `type 3` event) over either `LoopbackWebSocketTransport` (live Odin 3) or an
+    injected protocol transport for deterministic unit verification.
+    """
+
+    def __init__(self, transport: Any, *, session_id: int = 1) -> None:
+        _require(_is_pos_int(session_id), "InvalidInput", "invalid session_id")
+        self.transport = transport
+        self.session_id = session_id
+        self._next_rpc_id = 0
+        self.sent_frames: List[Dict[str, Any]] = []
+        self.received_events: List[Dict[str, Any]] = []
+        self.cancel_calls = 0
+        self.confirm_calls = 0
+        self.install_calls = 0
+        self.reload_calls = 0
+
+    def _alloc_rpc_id(self) -> int:
+        self._next_rpc_id += 1
+        return self._next_rpc_id
+
+    def _call_rpc(
+        self,
+        route: str,
+        args: List[Any],
+        *,
+        timeout_s: float = 12.0,
+        max_interleaved_events: int = 64,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        rpc_id = self._alloc_rpc_id()
+        req = {"type": 0, "id": rpc_id, "route": route, "args": args}
+        self.sent_frames.append(copy.deepcopy(req))
+        self.transport.send_frame(req)
+
+        for _ in range(max_interleaved_events + 1):
+            frame = self.transport.recv_frame(timeout_s=timeout_s)
+            _require(isinstance(frame, dict), "InvalidFrame", "non-object frame from Decky Loader")
+            ftype = frame.get("type")
+            if ftype == 3:
+                self.received_events.append(copy.deepcopy(frame))
+                continue
+            if ftype in (2, -1) and frame.get("id") == rpc_id:
+                exc_text = str(frame.get("exception") or frame.get("error") or "Loader RPC error")
+                raise VelaFixtureError("RpcError", f"{route} failed: {exc_text}")
+            if ftype == 1:
+                _require(frame.get("id") == rpc_id and "result" in frame,
+                         "InvalidAck", f"mismatched reply id or missing result for {route}")
+                return req, frame
+            raise VelaFixtureError("InvalidAck", f"unexpected reply frame for {route}: {frame!r}")
+        raise VelaFixtureError("RpcTimeout", f"exceeded interleaved event budget waiting for {route}")
+
+    def read_loader_snapshot(self, *, loader_version: Optional[str] = None) -> Dict[str, Any]:
+        """Strictly read-only Decky Loader 3.3.1 catalog & settings snapshot (`backend_health_verified=False`)."""
+        if loader_version is None:
+            _, ver_reply = self._call_rpc("utilities/get_version", [])
+            version_str = ver_reply.get("result")
+        else:
+            version_str = loader_version
+        _require(isinstance(version_str, str) and bool(version_str.strip()),
+                 "InvalidAck", "missing loader version")
+        version_supported = is_supported_loader_version(version_str)
+
+        _, plugins_reply = self._call_rpc("loader/get_plugins", [])
+        raw_plugins = plugins_reply.get("result")
+        _require(isinstance(raw_plugins, list), "InvalidAck", "loader/get_plugins result must be list")
+
+        _, order_reply = self._call_rpc("utilities/settings/get", ["pluginOrder", []])
+        _, hidden_reply = self._call_rpc("utilities/settings/get", ["hiddenPlugins", []])
+        _, disabled_reply = self._call_rpc("utilities/settings/get", ["disabled_plugins", []])
+        _, alpha_reply = self._call_rpc("utilities/settings/get", ["sortPlugins", False])
+
+        order = order_reply.get("result") if isinstance(order_reply.get("result"), list) else []
+        hidden = hidden_reply.get("result") if isinstance(hidden_reply.get("result"), list) else []
+        saved_disabled = disabled_reply.get("result") if isinstance(disabled_reply.get("result"), list) else []
+        alphabetical = bool(alpha_reply.get("result"))
+
+        plugins: Dict[str, Dict[str, Any]] = {}
+        inconsistent: List[str] = []
+        enabled_count = 0
+        disabled_count = 0
+        hidden_set = set(str(x) for x in hidden)
+        saved_disabled_set = set(str(x) for x in saved_disabled)
+
+        for item in raw_plugins:
+            _require(isinstance(item, dict) and isinstance(item.get("name"), str),
+                     "InvalidAck", "malformed plugin entry in loader/get_plugins")
+            name = item["name"]
+            mem_disabled = bool(item.get("disabled", False))
+            is_saved_disabled = name in saved_disabled_set
+            consistent = mem_disabled == is_saved_disabled
+            if not consistent:
+                inconsistent.append(name)
+            elif mem_disabled:
+                disabled_count += 1
+            else:
+                enabled_count += 1
+            plugins[name] = {
+                "name": name,
+                "version": item.get("version"),
+                "disabled": mem_disabled,
+                "saved_disabled": is_saved_disabled,
+                "hidden": name in hidden_set,
+                "consistent": consistent,
+            }
+
+        inconsistent.sort()
+        return {
+            "loader_version": version_str,
+            "version_supported": version_supported,
+            "connected": True,
+            "plugins": plugins,
+            "settings": {
+                "order": list(order),
+                "hidden": list(hidden),
+                "disabled": list(saved_disabled),
+                "alphabetical": alphabetical,
+            },
+            "loader_health": {
+                "connected": True,
+                "loader_version": version_str,
+                "version_supported": version_supported,
+                "total_plugins": len(plugins),
+                "enabled_plugins": enabled_count,
+                "disabled_plugins": disabled_count,
+                "hidden_plugins": sum(1 for p in plugins.values() if p["hidden"]),
+                "inconsistent_count": len(inconsistent),
+                "inconsistent_plugins": inconsistent,
+                "quarantined_count": 0,
+                "backend_health_verified": False,
+            },
+        }
+
+    def await_install_prompt(
+        self,
+        *,
+        expected_artifact: str = PLUGIN_NAME,
+        now_ms: int = 0,
+        timeout_s: float = 15.0,
+        max_frames: int = 64,
+    ) -> InstallPromptTicket:
+        """Await a 5-field `loader/add_plugin_install_prompt` broadcast from Decky Loader."""
+        _require(not is_npu_locked(expected_artifact), "ReadOnlyLocked",
+                 "Odin3 NPU Power install prompts are permanently locked")
+        for _ in range(max_frames):
+            frame = self.transport.recv_frame(timeout_s=timeout_s)
+            _require(isinstance(frame, dict), "InvalidFrame", "non-object frame while awaiting install prompt")
+            if frame.get("type") == 3:
+                self.received_events.append(copy.deepcopy(frame))
+                if frame.get("event") == "loader/add_plugin_install_prompt":
+                    ticket = InstallPromptTicket.from_broadcast_frame(
+                        frame, session_id=self.session_id, received_ms=now_ms
+                    )
+                    if ticket.artifact == expected_artifact:
+                        return ticket
+        raise VelaFixtureError("PromptTimeout", f"did not receive install prompt for {expected_artifact}")
+
+    def decide_install_prompt(
+        self,
+        ticket: InstallPromptTicket,
+        decision: str,
+        *,
+        now_ms: int,
+        timeout_s: float = 12.0,
+    ) -> Dict[str, Any]:
+        """Atomically consume a single-use install prompt ticket and dispatch one native RPC."""
+        _require(isinstance(ticket, InstallPromptTicket), "InvalidInput", "expected InstallPromptTicket")
+        _require(decision in ("cancel", "confirm"), "InvalidInput", "decision must be 'cancel' or 'confirm'")
+        if ticket.consumed:
+            raise VelaFixtureError("TicketAlreadyConsumed", "install prompt ticket already consumed")
+        if ticket.session_id != self.session_id:
+            raise VelaFixtureError("SessionMismatch", "install prompt ticket belongs to another session")
+        if is_npu_locked(ticket.artifact) or _contains_forbidden_npu_path(ticket.artifact):
+            raise VelaFixtureError("ReadOnlyLocked", "Odin3 NPU Power install decisions are permanently locked")
+        if ticket.is_expired(now_ms):
+            ticket.consumed = True
+            raise VelaFixtureError("DeadlineExpired", "install prompt 30s deadline expired before decision")
+
+        # Consume atomically BEFORE sending RPC so retries/double-B never double-dispatch.
+        ticket.consumed = True
+        route = "utilities/cancel_plugin_install" if decision == "cancel" else "utilities/confirm_plugin_install"
+        if decision == "cancel":
+            self.cancel_calls += 1
+        else:
+            self.confirm_calls += 1
+
+        req, reply = self._call_rpc(route, [ticket.request_id], timeout_s=timeout_s)
+        exact_null_ack = (
+            set(reply.keys()) == {"type", "id", "result"}
+            and type(reply["type"]) is int
+            and reply["type"] == 1
+            and type(reply["id"]) is int
+            and reply["id"] == req["id"]
+            and reply["result"] is None
+        )
+        if not exact_null_ack:
+            raise VelaFixtureError("InvalidAck", f"{route} did not return exact null ACK: {reply!r}")
+
+        return {
+            "decision": decision,
+            "outcome": "Cancelled" if decision == "cancel" else "Confirmed",
+            "toast_text": "Cancelled" if decision == "cancel" else "Install decision sent to Decky Loader",
+            "artifact": ticket.artifact,
+            "version": ticket.version,
+            "request_id": ticket.request_id,
+            "install_type": ticket.install_type,
+            "rpc_ack_only": True,
+            "backend_health_verified": False,
+            "request": req,
+            "receipt": reply,
+        }
+
+    def reload_plugin(
+        self,
+        plugin_name: str,
+        *,
+        expected_version: Optional[str] = None,
+        timeout_s: float = 12.0,
+        max_event_frames: int = 8,
+    ) -> Dict[str, Any]:
+        """Dispatch `loader/reload_plugin` and observe whether matching `loader/import_plugin` arrived."""
+        _require(_is_valid_label(plugin_name, max_len=128), "InvalidInput", "invalid plugin_name")
+        if is_npu_locked(plugin_name) or _contains_forbidden_npu_path(plugin_name):
+            raise VelaFixtureError("ReadOnlyLocked", "Odin3 NPU Power cannot be reloaded")
+        self.reload_calls += 1
+        before_events = len(self.received_events)
+        req, reply = self._call_rpc("loader/reload_plugin", [plugin_name], timeout_s=timeout_s)
+        exact_null_ack = (
+            set(reply.keys()) == {"type", "id", "result"}
+            and reply["type"] == 1
+            and reply["id"] == req["id"]
+            and reply["result"] is None
+        )
+        if not exact_null_ack:
+            raise VelaFixtureError("InvalidAck", "loader/reload_plugin returned non-null ACK")
+
+        def _matches_import(ev: Dict[str, Any]) -> bool:
+            if ev.get("type") != 3 or ev.get("event") != "loader/import_plugin":
+                return False
+            args = ev.get("args")
+            if not isinstance(args, list) or not args or args[0] != plugin_name:
+                return False
+            if expected_version is not None and len(args) >= 2 and args[1] != expected_version:
+                return False
+            return True
+
+        import_observed = any(_matches_import(ev) for ev in self.received_events[before_events:])
+        for _ in range(max_event_frames):
+            if import_observed:
+                break
+            try:
+                frame = self.transport.recv_frame(timeout_s=0.5)
+            except VelaFixtureError as err:
+                if err.code == "RpcTimeout":
+                    break
+                raise
+            if isinstance(frame, dict) and frame.get("type") == 3:
+                self.received_events.append(copy.deepcopy(frame))
+                if _matches_import(frame):
+                    import_observed = True
+                    break
+
+        return {
+            "plugin": plugin_name,
+            "request": req,
+            "receipt": reply,
+            "outcome": "verified" if import_observed else "queued_unverified",
+            "import_observed": import_observed,
+            "backend_health_verified": False,
+        }
+
+    def verify_live_update_cancel_flow(
+        self,
+        *,
+        expected_plugin: str = PLUGIN_NAME,
+        expected_old_version: str = OLD_VERSION,
+        expected_new_version: str = NEW_VERSION,
+        now_ms_provider: Optional[Callable[[], int]] = None,
+    ) -> Dict[str, Any]:
+        """Run end-to-end real Decky Loader 3.3.1 update-prompt -> cancel -> snapshot verification."""
+        clock = now_ms_provider or (lambda: 1000)
+        baseline = self.read_loader_snapshot()
+        _require(baseline["version_supported"], "UnsupportedLoader", "Decky Loader version < 3.3.1")
+        _require(baseline["loader_health"]["inconsistent_count"] == 0,
+                 "LoaderInconsistent", "baseline Decky Loader state is inconsistent")
+        _require(expected_plugin in baseline["plugins"], "NotInstalled",
+                 f"{expected_plugin} absent from Decky Loader baseline")
+        _require(baseline["plugins"][expected_plugin]["version"] == expected_old_version,
+                 "VersionMismatch", f"expected baseline {expected_old_version}")
+
+        ticket = self.await_install_prompt(expected_artifact=expected_plugin, now_ms=clock())
+        _require(ticket.version == expected_new_version, "VersionMismatch",
+                 f"unexpected candidate version {ticket.version}")
+        _require(ticket.install_type == INSTALL_TYPE_UPDATE, "InvalidFrame",
+                 f"expected Update install_type (2), got {ticket.install_type}")
+
+        receipt = self.decide_install_prompt(ticket, "cancel", now_ms=clock() + 500)
+        after = self.read_loader_snapshot()
+        _require(after["plugins"] == baseline["plugins"], "UnexpectedWrite",
+                 "Loader plugin catalog changed after cancel_plugin_install")
+        _require(after["settings"] == baseline["settings"], "UnexpectedWrite",
+                 "Loader settings changed after cancel_plugin_install")
+        _require(self.cancel_calls == 1 and self.confirm_calls == 0 and self.install_calls == 0,
+                 "PolicyViolation", "unexpected install/confirm RPC emitted during cancel")
+
+        return {
+            "schema": REAL_VERIFIER_SCHEMA,
+            "row": "P09b.07",
+            "execution_mode": "real_aurora_loader",
+            "loader_version": baseline["loader_version"],
+            "plugin": expected_plugin,
+            "baseline_version": expected_old_version,
+            "candidate_version": expected_new_version,
+            "cancel_receipt": receipt,
+            "cancel_calls": self.cancel_calls,
+            "confirm_calls": self.confirm_calls,
+            "install_calls": self.install_calls,
+            "catalog_unchanged": True,
+            "backend_health_verified": False,
+        }
+
+
+def verify_real_management_telemetry(
+    telemetry: Any,
+    required_phases: Sequence[str],
+    expected_operation: Optional[str],
+    expected_notice: Optional[str] = None,
+) -> List[str]:
+    """Validate real `aurora-qa-state.json` `decky_management` snapshots fail-closed."""
+    problems: List[str] = []
+    if not isinstance(telemetry, dict):
+        return ["missing or invalid decky_management telemetry map"]
+    for phase in required_phases:
+        snap = telemetry.get(phase)
+        if not isinstance(snap, dict):
+            problems.append(f"missing decky_management telemetry for phase {phase}")
+            continue
+        if snap.get("open") is not True:
+            problems.append(f"decky_management not open during phase {phase}")
+        route = snap.get("route")
+        if route not in ALLOWED_MANAGEMENT_ROUTES:
+            problems.append(f"invalid decky_management route in phase {phase}: {route!r}")
+        stage_op = snap.get("stage_operation")
+        if stage_op not in ALLOWED_STAGE_OPERATIONS:
+            problems.append(f"invalid stage_operation in phase {phase}: {stage_op!r}")
+        lh = snap.get("loader_health")
+        if not isinstance(lh, dict):
+            problems.append(f"missing loader_health in phase {phase}")
+            continue
+        if lh.get("connected") is not True or not is_supported_loader_version(lh.get("loader_version")):
+            problems.append(f"unhealthy or unsupported Decky Loader in phase {phase}")
+        if lh.get("version_supported") is not True:
+            problems.append(f"version_supported=False in phase {phase}")
+        if lh.get("backend_health_verified") is not False:
+            problems.append(f"Loader metadata falsely claimed backend_health_verified in phase {phase}")
+        if type(lh.get("inconsistent_count")) is not int or lh["inconsistent_count"] != 0:
+            problems.append(f"Loader inconsistent_count != 0 in phase {phase}")
+        if phase.startswith("review") and expected_operation is not None:
+            if route != "stage_review" or stage_op != expected_operation:
+                problems.append(f"{phase} did not witness stage_review for {expected_operation}")
+        if phase == "cancelled":
+            if stage_op is not None or snap.get("pending_upgrade_reconcile") is True:
+                problems.append("cancelled phase retained an active stage or pending reconcile")
+        if phase == "outcome" and expected_notice is not None:
+            if snap.get("notice") != expected_notice:
+                problems.append(f"outcome notice {snap.get('notice')!r} != {expected_notice!r}")
+    return problems
+
+
+def verify_real_aurora_vela_run(evidence: Dict[str, Any]) -> Dict[str, Any]:
+    """Fail-closed verifier for real Odin 3 Aurora/Loader/Vela evidence (`P09b.06`, `P09b.07`, `P09b.08`).
+
+    Rejects ALL Python `shutil` / loopback mock shortcuts (`MockShortcutRejected`).
+    Never auto-promotes SSoT; emits `REVIEW_READY` only when real Aurora binary,
+    real Decky Loader 3.3.1 RPC traces, real `decky_management` telemetry, exact
+    disk/settings SHA-256 readbacks, and NPU zero-write redlines all pass.
+    """
+    _require(isinstance(evidence, dict), "InvalidInput", "evidence must be a JSON object")
+    row = evidence.get("row")
+    _require(row in ROWS, "InvalidInput", f"unsupported P09b row: {row!r}")
+
+    problems: List[str] = []
+    mock_marker = contains_mock_shortcut_marker(evidence)
+    if mock_marker is not None or evidence.get("synthetic_only") is True:
+        problems.append(f"MockShortcutRejected: forbidden mock shortcut detected ({mock_marker or 'synthetic_only'})")
+    if evidence.get("execution_mode") != "real_aurora_loader":
+        problems.append("MockShortcutRejected: execution_mode must be 'real_aurora_loader'")
+
+    # 1. Real Aurora process / build provenance.
+    if not _is_pos_int(evidence.get("aurora_pid")):
+        problems.append("missing positive aurora_pid")
+    if not _is_sha256(evidence.get("binary_sha256")):
+        problems.append("missing valid Aurora binary_sha256")
+    commit = evidence.get("commit")
+    if not isinstance(commit, str) or COMMIT_SHA1_RE.fullmatch(commit) is None:
+        problems.append("missing 40-char git commit SHA")
+
+    # 2. Real Decky Loader 3.3.1 RPC transcript (proves live Loader participation, zero unbound shortcuts).
+    rpc_trace = evidence.get("loader_rpc_trace")
+    if not isinstance(rpc_trace, list) or not rpc_trace:
+        problems.append("MockShortcutRejected: empty loader_rpc_trace (zero Decky Loader RPCs executed)")
+        rpc_trace = []
+    routes_seen: List[str] = []
+    for idx, entry in enumerate(rpc_trace):
+        if not isinstance(entry, dict) or not isinstance(entry.get("route"), str):
+            problems.append(f"malformed loader_rpc_trace[{idx}]")
+            continue
+        route = entry["route"]
+        routes_seen.append(route)
+        if entry.get("origin") == "generic_plugin_bridge" and route in UNBOUND_INSTALL_ROUTES:
+            problems.append(f"PolicyViolation: unbound plugin bridge invoked {route}")
+        args = entry.get("args")
+        if _contains_forbidden_npu_path(args) or (
+            isinstance(args, list) and any(isinstance(a, str) and is_npu_locked(a) for a in args)
+        ):
+            problems.append(f"ReadOnlyLocked: Loader RPC targeted NPU-locked resource at index {idx}")
+
+    # 3. Redlines (Odin3 NPU Power + /run/vela-npu/power + sibling plugins).
+    redlines = evidence.get("redlines")
+    if not isinstance(redlines, dict):
+        problems.append("missing redlines block")
+    else:
+        if not _is_sha256(redlines.get("npu_plugin_sha256_before")) or (
+            redlines.get("npu_plugin_sha256_before") != redlines.get("npu_plugin_sha256_after")
+        ):
+            problems.append("ReadOnlyLocked: Odin3 NPU Power plugin tree SHA-256 missing or mutated")
+        if redlines.get("npu_power_writes") != 0:
+            problems.append("ReadOnlyLocked: non-zero writes to /run/vela-npu/power")
+        if redlines.get("npu_updater_procs") != 0:
+            problems.append("ReadOnlyLocked: NPU updater process executed")
+        if not _is_sha256(redlines.get("sibling_plugins_sha256_before")) or (
+            redlines.get("sibling_plugins_sha256_before") != redlines.get("sibling_plugins_sha256_after")
+        ):
+            problems.append("sibling plugins mutated during Vela lifecycle")
+
+    # 4. Row-specific real Aurora/Loader/Vela verification.
+    if row == "P09b.07":
+        if "utilities/cancel_plugin_install" not in routes_seen:
+            problems.append("missing utilities/cancel_plugin_install RPC in loader_rpc_trace")
+        if "utilities/confirm_plugin_install" in routes_seen:
+            problems.append("confirm_plugin_install emitted during cancel verification")
+        prompt = evidence.get("install_prompt")
+        if not isinstance(prompt, dict):
+            problems.append("missing install_prompt capture")
+        else:
+            if prompt.get("default_focus") != "Cancel":
+                problems.append("native install prompt default focus was not Cancel")
+            if prompt.get("install_type") not in VALID_INSTALL_TYPES:
+                problems.append("invalid install_type on install_prompt")
+            if prompt.get("toast_text") not in ("Cancelled", "已取消"):
+                problems.append("missing Cancelled / 已取消 post-ACK toast observation")
+        cancel_rpc = next(
+            (e for e in rpc_trace if isinstance(e, dict) and e.get("route") == "utilities/cancel_plugin_install"),
+            None,
+        )
+        if cancel_rpc is not None:
+            reply = cancel_rpc.get("reply")
+            if not (
+                isinstance(reply, dict)
+                and reply.get("type") == 1
+                and reply.get("id") == cancel_rpc.get("id")
+                and "result" in reply
+                and reply["result"] is None
+            ):
+                problems.append("cancel_plugin_install reply was not exact null ACK")
+        before = evidence.get("baseline") or {}
+        after = evidence.get("after_cancel") or {}
+        for field in ("plugin_sha256", "settings_sha256", "update_json_sha256"):
+            if not _is_sha256(before.get(field)) or before.get(field) != after.get(field):
+                problems.append(f"P09b.07 cancel did not preserve exact {field}")
+        if before.get("version") != OLD_VERSION or after.get("version") != OLD_VERSION:
+            problems.append("P09b.07 version drifted from 0.25.1")
+
+    elif row == "P09b.06":
+        problems.extend(
+            verify_real_management_telemetry(
+                evidence.get("decky_management"),
+                ("baseline", "review-cancel", "cancelled", "review-confirm", "outcome", "refreshed"),
+                expected_operation="upgrade",
+            )
+        )
+        if not any(r in ("loader/reload_plugin", "loader/import_plugins", "utilities/confirm_plugin_install") for r in routes_seen):
+            problems.append("MockShortcutRejected: no real Decky Loader upgrade/reload RPC recorded for P09b.06")
+        if "loader/get_plugins" not in routes_seen:
+            problems.append("missing independent loader/get_plugins readback for P09b.06")
+        cw = evidence.get("cancel_writes") or {}
+        if any(cw.get(k) != 0 for k in ("live_package", "settings", "saved_grants", "loader")):
+            problems.append("P09b.06 cancel-at-review performed non-zero writes")
+        before = evidence.get("baseline") or {}
+        cancelled = evidence.get("cancelled") or {}
+        upgraded = evidence.get("upgraded") or {}
+        if before != cancelled:
+            problems.append("P09b.06 cancelled snapshot differs from baseline")
+        if not (_is_sha256(before.get("plugin_sha256")) and _is_sha256(upgraded.get("plugin_sha256"))):
+            problems.append("P09b.06 missing plugin SHA-256 digests")
+        elif before["plugin_sha256"] == upgraded["plugin_sha256"]:
+            problems.append("P09b.06 plugin tree SHA-256 unchanged after upgrade")
+        if not (
+            _is_nonneg_int(before.get("transition_count"))
+            and _is_nonneg_int(upgraded.get("transition_count"))
+            and before["transition_count"] < upgraded["transition_count"]
+        ):
+            problems.append("P09b.06 staging transition_count did not strictly advance")
+        if not (
+            _is_nonneg_int(before.get("grant_epoch"))
+            and _is_nonneg_int(upgraded.get("grant_epoch"))
+            and before["grant_epoch"] < upgraded["grant_epoch"]
+        ):
+            problems.append("P09b.06 grant_epoch did not strictly advance")
+        if before.get("version") != OLD_VERSION or upgraded.get("version") != NEW_VERSION:
+            problems.append("P09b.06 version did not transition 0.25.1 -> 0.32.1")
+        if upgraded.get("loader_plugin_version") != NEW_VERSION:
+            problems.append("P09b.06 refreshed Loader version does not match 0.32.1")
+        mig = evidence.get("migration") or {}
+        if mig.get("from_schema") != 1 or mig.get("to_schema") != 2:
+            problems.append("P09b.06 migration did not record schema v1 -> v2")
+        if mig.get("user_prefs_preserved") is not True or mig.get("per_game_configs_preserved") is not True:
+            problems.append("P09b.06 lossless settings/per-game config preservation not verified")
+
+    elif row == "P09b.08":
+        problems.extend(
+            verify_real_management_telemetry(
+                evidence.get("decky_management"),
+                ("baseline", "review-cancel", "cancelled", "review-confirm", "outcome", "refreshed"),
+                expected_operation="rollback",
+                expected_notice="disk_restored",
+            )
+        )
+        if not any(r in ("loader/reload_plugin", "loader/import_plugins") for r in routes_seen):
+            problems.append("MockShortcutRejected: no real Decky Loader reload RPC recorded for P09b.08")
+        if "loader/get_plugins" not in routes_seen:
+            problems.append("missing independent loader/get_plugins readback for P09b.08")
+        cw = evidence.get("cancel_writes") or {}
+        if any(cw.get(k) != 0 for k in ("live_package", "settings", "saved_grants", "loader")):
+            problems.append("P09b.08 cancel-at-rollback-review performed non-zero writes")
+        pre_upgrade = evidence.get("pre_upgrade_baseline") or {}
+        before_rb = evidence.get("baseline") or {}
+        cancelled = evidence.get("cancelled") or {}
+        restored = evidence.get("rolled_back") or {}
+        if before_rb != cancelled:
+            problems.append("P09b.08 cancelled rollback snapshot differs from upgraded baseline")
+        if not _is_sha256(pre_upgrade.get("plugin_sha256")) or restored.get("plugin_sha256") != pre_upgrade.get("plugin_sha256"):
+            problems.append("P09b.08 rollback did not restore exact 0.25.1 plugin SHA-256")
+        if not _is_sha256(pre_upgrade.get("settings_sha256")) or restored.get("settings_sha256") != pre_upgrade.get("settings_sha256"):
+            problems.append("P09b.08 rollback did not restore exact v1 settings SHA-256")
+        if not (
+            _is_nonneg_int(before_rb.get("transition_count"))
+            and _is_nonneg_int(restored.get("transition_count"))
+            and before_rb["transition_count"] < restored["transition_count"]
+        ):
+            problems.append("P09b.08 rollback transition_count did not strictly advance")
+        if not (
+            _is_nonneg_int(before_rb.get("grant_epoch"))
+            and _is_nonneg_int(restored.get("grant_epoch"))
+            and before_rb["grant_epoch"] < restored["grant_epoch"]
+        ):
+            problems.append("P09b.08 rollback grant_epoch did not strictly advance")
+        if evidence.get("native_result") != "disk_restored":
+            problems.append("P09b.08 native_result must be 'disk_restored'")
+        if restored.get("version") != OLD_VERSION or restored.get("loader_plugin_version") != OLD_VERSION:
+            problems.append("P09b.08 refreshed disk and Loader version did not return to 0.25.1")
+
+    mock_detected = any("MockShortcutRejected" in p for p in problems)
+    verdict = "NO_GO" if problems else "REVIEW_READY"
+    return {
+        "schema": REAL_VERIFIER_SCHEMA,
+        "row": row,
+        "verdict": verdict,
+        "pass": False,
+        "device_qa": "observed" if not mock_detected else "rejected_mock",
+        "product_status": "requires_device_review" if verdict == "REVIEW_READY" else "rejected",
+        "mock_shortcuts_detected": mock_detected,
+        "problems": problems,
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", nargs="?", choices=("plan", "rehearse"), default="plan")
+    parser.add_argument(
+        "action",
+        nargs="?",
+        choices=("plan", "rehearse", "verify-real", "probe-loader"),
+        default="plan",
+    )
     parser.add_argument("--row", choices=ROWS, action="append", dest="rows")
     parser.add_argument("--strict-consent", action="store_true")
+    parser.add_argument("--evidence", type=str, default=None, help="Path to real Aurora/Loader evidence JSON")
+    parser.add_argument("--host", type=str, default=DEFAULT_LOADER_HOST)
+    parser.add_argument("--port", type=int, default=DEFAULT_LOADER_PORT)
     args = parser.parse_args(argv)
     try:
         if args.action == "plan":
             result = plan()
-        else:
+            code = 0
+        elif args.action == "rehearse":
             selected = tuple(args.rows) if args.rows else ROWS
             result = rehearse(selected, strict_consent=args.strict_consent)
-        code = 0
-    except VelaFixtureError as error:
+            code = 0
+        elif args.action == "verify-real":
+            _require(isinstance(args.evidence, str) and bool(args.evidence.strip()),
+                     "InvalidInput", "--evidence path is required for verify-real")
+            ev_path = Path(args.evidence)
+            _assert_plain_regular_file(ev_path)
+            payload = json.loads(ev_path.read_text(encoding="utf-8"))
+            result = verify_real_aurora_vela_run(payload)
+            code = 0 if result["verdict"] == "REVIEW_READY" else 1
+        else:
+            transport = LoopbackWebSocketTransport(args.host, args.port)
+            try:
+                client = RealDeckyLoaderClient(transport)
+                result = client.read_loader_snapshot()
+            finally:
+                transport.close()
+            code = 0
+    except (VelaFixtureError, ValueError, OSError) as error:
         result = plan()
         result["fixture_status"] = "blocked"
-        result["error_code"] = error.code
-        result["error"] = error.message
+        result["error_code"] = getattr(error, "code", "InvalidInput")
+        result["error"] = getattr(error, "message", str(error))
         code = 2
     print(json.dumps(result, indent=2, sort_keys=True))
     return code

@@ -125,17 +125,64 @@ impl From<UserOptions> for ComposedLaunch {
     }
 }
 
+fn parse_game_key_app_id(game: &str) -> Option<u32> {
+    let raw = game
+        .strip_prefix("steam:")
+        .or_else(|| game.strip_prefix("shortcut:"))?;
+    raw.parse::<u32>().ok().filter(|&id| id != 0)
+}
+
 impl ComposedLaunch {
     /// Only this child receives the projection. No process-global env or last-
     /// game singleton is touched, so overlapping games and failed starts need
     /// no asynchronous cleanup and cannot overwrite a later game's choices.
-    pub(super) fn wrap_child(&self, mut cmd: Command, game: &str, dedicated_wayland: bool) -> Command {
+    pub(super) fn wrap_child(&self, cmd: Command, game: &str, dedicated_wayland: bool) -> Command {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+        {
+            let tweaks = match super::armada_session::read_default_game_tweaks_layered() {
+                Ok(file) => file,
+                Err(err) => {
+                    tracing::warn!(game, error = %err, "armada game-tweaks.json invalid; preserving launch TU_DEBUG");
+                    None
+                }
+            };
+            let inherited = std::env::var(super::armada_session::ENV_TU_DEBUG).ok();
+            self.wrap_child_with_tweaks(cmd, game, dedicated_wayland, tweaks.as_ref(), inherited.as_deref())
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
+        {
+            self.wrap_child_with_tweaks(cmd, game, dedicated_wayland, None, None)
+        }
+    }
+
+    /// Child-scoped launch projection with explicit `game-tweaks.json` Turnip
+    /// `TU_DEBUG` injection (propagated through native, Wine, Proton, Lepton,
+    /// and Armada wrappers regardless of `AURORA_ODIN_SESSION`).
+    pub(super) fn wrap_child_with_tweaks(
+        &self,
+        mut cmd: Command,
+        game: &str,
+        dedicated_wayland: bool,
+        tweaks: Option<&super::armada_session::ArmadaGameTweaksFile>,
+        inherited_tu_debug: Option<&str>,
+    ) -> Command {
         let mut scope = LaunchEnvState::new(BTreeMap::new());
         scope.enter_game(game, self, dedicated_wayland);
         scope.apply_to_command(&mut cmd);
         // Strip the login marker even if the input command (or parent process)
         // already supplied it. UserOptions::wrap preserves explicit removals.
         cmd.env_remove("AURORA_ODIN_SESSION");
+        if (tweaks.is_some() || inherited_tu_debug.is_some())
+            && !wrapper_declares_env(&self.wrapper, &[super::armada_session::ENV_TU_DEBUG])
+            && let Some(app_id) = parse_game_key_app_id(game)
+        {
+            super::armada_session::apply_turnip_tu_debug_to_command(
+                &mut cmd,
+                app_id,
+                tweaks,
+                inherited_tu_debug,
+            );
+        }
         // The target already has its typed arguments. Wrapping a second time
         // with self.env would reintroduce entries intentionally scrubbed above.
         UserOptions { env: vec![], wrapper: self.wrapper.clone(), args: vec![] }.wrap(cmd)
@@ -149,6 +196,7 @@ impl ComposedLaunch {
 pub struct LaunchEnvState {
     baseline: BTreeMap<String, String>,
     current: BTreeMap<String, String>,
+    explicit_game_keys: BTreeSet<String>,
     active_game: Option<String>,
     active_wrappers: Vec<String>,
     dedicated_wayland: bool,
@@ -159,6 +207,7 @@ impl LaunchEnvState {
         Self {
             current: baseline.clone(),
             baseline,
+            explicit_game_keys: BTreeSet::new(),
             active_game: None,
             active_wrappers: Vec::new(),
             dedicated_wayland: false,
@@ -184,6 +233,7 @@ impl LaunchEnvState {
     /// Enter a game (restoring the clean baseline first if switching from another game).
     pub fn enter_game(&mut self, game_key: impl Into<String>, composed: &ComposedLaunch, dedicated_wayland: bool) {
         self.current = self.baseline.clone();
+        self.explicit_game_keys.clear();
         self.current.remove("AURORA_ODIN_SESSION");
         if dedicated_wayland
             && self
@@ -197,11 +247,49 @@ impl LaunchEnvState {
             if key == "AURORA_ODIN_SESSION" || (dedicated_wayland && key == GAMESCOPE_WSI && value == "1") {
                 continue;
             }
+            self.explicit_game_keys.insert(key.clone());
             self.current.insert(key.clone(), value.clone());
         }
         self.active_game = Some(game_key.into());
         self.active_wrappers = composed.wrapper.clone();
         self.dedicated_wayland = dedicated_wayland;
+    }
+
+    /// Apply resolved Armada `game-tweaks.json` Turnip `TU_DEBUG` settings for
+    /// the active game without mutating the baseline environment.
+    pub fn apply_turnip_tweaks(
+        &mut self,
+        app_id: u32,
+        tweaks: &super::armada_session::ArmadaGameTweaksFile,
+    ) -> Option<super::armada_session::TurnipTuDebugResolution> {
+        if self.active_game.is_none() {
+            return None;
+        }
+        if wrapper_declares_env(&self.active_wrappers, &[super::armada_session::ENV_TU_DEBUG]) {
+            return Some(tweaks.resolve_turnip_tu_debug(app_id));
+        }
+        let tu_key = super::armada_session::ENV_TU_DEBUG;
+        let explicit = self.explicit_game_keys.contains(tu_key);
+        let inherited = if explicit {
+            None
+        } else {
+            self.current.remove(tu_key)
+        };
+        let res = super::armada_session::apply_turnip_tu_debug_to_env_map(
+            &mut self.current,
+            app_id,
+            Some(tweaks),
+            inherited.as_deref(),
+        );
+        if !explicit
+            && matches!(res.directive, super::armada_session::TurnipTuDebugDirective::Unchanged)
+            && !self.current.contains_key(tu_key)
+            && let Some(raw) = inherited
+            && !super::armada_session::sanitize_tu_debug_for_scanout(&raw).1
+        {
+            self.current.insert(tu_key.to_string(), raw);
+        }
+        Some(res)
     }
 
     /// Apply a launch-scoped override (e.g. display routing) without mutating the baseline.
@@ -218,6 +306,7 @@ impl LaunchEnvState {
             self.current.remove(&key);
             return;
         }
+        self.explicit_game_keys.insert(key.clone());
         match value {
             Some(v) => {
                 if v.chars().any(|c| c.is_control() && c != '\t') {
@@ -238,6 +327,7 @@ impl LaunchEnvState {
     /// Restore the exact clean default baseline environment and wrapper state on game exit.
     pub fn exit_game(&mut self) {
         self.current = self.baseline.clone();
+        self.explicit_game_keys.clear();
         self.active_game = None;
         self.active_wrappers.clear();
         self.dedicated_wayland = false;
@@ -934,6 +1024,19 @@ fn compose_launch_inner(
 
     // Keep the final value for each plugin-supplied default variable while preserving
     // declaration order and never overwriting explicit user per-game settings.
+    // For TU_DEBUG specifically, when a user provides only non-selector flags
+    // (e.g. `TU_DEBUG=perf`) and a plugin supplies a render-path selector
+    // (`sysmem`/`gmem`), merge without losing or duplicating tokens.
+    let plugin_tu_debug = plugins
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == super::armada_session::ENV_TU_DEBUG)
+        .map(|(_, v)| v.as_str());
+    let inline_sets_tu_debug = inline_env_pairs
+        .iter()
+        .any(|(k, _)| k == super::armada_session::ENV_TU_DEBUG);
+
     let mut merged_env: Vec<(String, String)> = Vec::new();
     for (idx, (key, value)) in plugins.env.iter().enumerate() {
         if plugins.env[idx + 1..].iter().any(|(later, _)| later == key) {
@@ -952,6 +1055,22 @@ fn compose_launch_inner(
             continue;
         }
         if key == "AURORA_ODIN_SESSION" || (dedicated_wayland && key == GAMESCOPE_WSI && value == "1") {
+            continue;
+        }
+        if key == super::armada_session::ENV_TU_DEBUG
+            && !inline_sets_tu_debug
+            && !value.trim().is_empty()
+            && !super::armada_session::tu_debug_has_render_selector(value)
+            && let Some(plug_val) = plugin_tu_debug
+            && !plug_val.trim().is_empty()
+        {
+            let combined = super::armada_session::merge_tu_debug_values(
+                Some(value),
+                plug_val,
+                true,
+                false,
+            );
+            merged_env.push((key.clone(), combined));
             continue;
         }
         merged_env.push((key.clone(), value.clone()));
@@ -2833,6 +2952,189 @@ mod tests {
         assert!(!state.current_env().contains_key(GAMESCOPE_WSI));
         assert!(!state.current_env().contains_key("BAD-KEY"));
         assert_eq!(state.current_env().get("GOOD_KEY").map(String::as_str), Some("safe"));
+        state.exit_game();
+        assert_eq!(state.current_env(), &baseline);
+    }
+
+    #[test]
+    fn p06b_turnip_tu_debug_propagates_across_native_wine_proton_lepton_armada_and_shortcuts() {
+        use super::super::armada_session::{
+            ENV_TU_DEBUG, read_game_tweaks_layered,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let factory = tmp.path().join("usr-game-tweaks.json");
+        let custom = tmp.path().join("etc-game-tweaks.json");
+        std::fs::write(
+            &factory,
+            r#"{
+                "global": { "env": { "TU_DEBUG": "gmem" } },
+                "games": {
+                    "553420": { "env": { "TU_DEBUG": "sysmem" } }
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &custom,
+            r#"{
+                "games": {
+                    "553420": { "env": { "TU_DEBUG": "sysmem" } },
+                    "70300": { "env": { "TU_DEBUG": "gmem" } },
+                    "3000000555": { "env": { "TU_DEBUG": "perf,sysmem" } }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let tweaks = read_game_tweaks_layered(&factory, &custom).unwrap().unwrap();
+        let tu_of = |cmd: &Command| {
+            cmd.get_envs()
+                .find(|(k, _)| *k == ENV_TU_DEBUG)
+                .map(|(_, v)| v.map(|os| os.to_string_lossy().into_owned()))
+        };
+
+        // 1. Native ARM64 game launch (TUNIC 553420 -> sysmem).
+        let native_cmd = ComposedLaunch::default().wrap_child_with_tweaks(
+            Command::new("/games/tunic/Tunic.aarch64"),
+            "steam:553420",
+            true,
+            Some(&tweaks),
+            None,
+        );
+        assert_eq!(native_cmd.get_program(), "/games/tunic/Tunic.aarch64");
+        assert_eq!(tu_of(&native_cmd), Some(Some("sysmem".into())));
+
+        // 2. Wine launch (TUNIC 553420 -> sysmem, switches cleanly over host gmem).
+        let mut wine_base = Command::new("/usr/bin/wine64");
+        wine_base.arg("/games/tunic/Tunic.exe").env("WINEPREFIX", "/pfx/553420");
+        let wine_cmd = ComposedLaunch::default().wrap_child_with_tweaks(
+            wine_base,
+            "steam:553420",
+            true,
+            Some(&tweaks),
+            Some("nobin,gmem,noubwc"),
+        );
+        assert_eq!(wine_cmd.get_program(), "/usr/bin/wine64");
+        assert_eq!(tu_of(&wine_cmd), Some(Some("nobin,sysmem".into())));
+
+        // 3. Proton launch (TUNIC 553420 -> sysmem).
+        let mut proton_base = Command::new("/steam/compatibilitytools.d/Proton-ARM64/proton");
+        proton_base
+            .args(["run", "/games/tunic/Tunic.exe"])
+            .env("STEAM_COMPAT_DATA_PATH", "/steam/compatdata/553420")
+            .env("STEAM_COMPAT_APP_ID", "553420");
+        let proton_cmd = ComposedLaunch::default().wrap_child_with_tweaks(
+            proton_base,
+            "steam:553420",
+            true,
+            Some(&tweaks),
+            None,
+        );
+        assert_eq!(tu_of(&proton_cmd), Some(Some("sysmem".into())));
+
+        // 4. Lepton / Steam Linux Runtime launch (70300 -> gmem).
+        let mut lepton_base = Command::new("/steam/SteamLinuxRuntime_4-arm64/_v2-entry-point");
+        lepton_base.args(["--", "/steam/Lepton/proton", "run", "/games/vvvvvv/VVVVVV.exe"]);
+        let lepton_cmd = ComposedLaunch::default().wrap_child_with_tweaks(
+            lepton_base,
+            "steam:70300",
+            true,
+            Some(&tweaks),
+            Some("sysmem"),
+        );
+        assert_eq!(tu_of(&lepton_cmd), Some(Some("gmem".into())));
+
+        // 5. Armada wrapper launch (/usr/libexec/armada/armada-game-launch + lsfg-vk).
+        let armada_plan = ComposedLaunch::from(
+            permissive_prepare_with_home(
+                "/usr/libexec/armada/armada-game-launch /usr/bin/lsfg-vk %command% --windowed",
+                &PluginLaunchSpec::default(),
+                true,
+                None,
+            )
+            .unwrap(),
+        );
+        let mut armada_base = Command::new("/steam/Proton-ARM64/proton");
+        armada_base.args(["run", "/games/tunic/Tunic.exe"]);
+        let armada_cmd = armada_plan.wrap_child_with_tweaks(
+            armada_base,
+            "steam:553420",
+            true,
+            Some(&tweaks),
+            None,
+        );
+        assert_eq!(armada_cmd.get_program(), "/usr/libexec/armada/armada-game-launch");
+        assert_eq!(tu_of(&armada_cmd), Some(Some("sysmem".into())));
+
+        // 6. Non-Steam shortcut launch (`shortcut:<id>`).
+        let shortcut_cmd = ComposedLaunch::default().wrap_child_with_tweaks(
+            Command::new("/games/non-steam/run.sh"),
+            "shortcut:3000000555",
+            true,
+            Some(&tweaks),
+            None,
+        );
+        assert_eq!(tu_of(&shortcut_cmd), Some(Some("perf,sysmem".into())));
+
+        // 7. User non-selector TU_DEBUG=nobin merges cleanly with game-tweaks.json sysmem AND plugin defaults.
+        let non_selector_plan = compose_steam_launch(
+            "TU_DEBUG=nobin %command%",
+            &PluginLaunchSpec::default(),
+            true,
+        )
+        .unwrap();
+        let merged_cmd = non_selector_plan.wrap_child_with_tweaks(
+            Command::new("/games/tunic/Tunic.aarch64"),
+            "steam:553420",
+            true,
+            Some(&tweaks),
+            None,
+        );
+        assert_eq!(tu_of(&merged_cmd), Some(Some("nobin,sysmem".into())));
+
+        let plugin_sysmem = PluginLaunchSpec {
+            env: vec![(ENV_TU_DEBUG.into(), "sysmem".into())],
+            ..Default::default()
+        };
+        let composed_merge = compose_steam_launch("TU_DEBUG=nobin,perf %command%", &plugin_sysmem, true).unwrap();
+        assert_eq!(
+            composed_merge.env,
+            vec![(ENV_TU_DEBUG.into(), "nobin,perf,sysmem".into())]
+        );
+        // Round-trip composition is strictly idempotent with zero duplicate flags.
+        assert_eq!(
+            compose_steam_launch(&composed_merge.to_launch_options(), &plugin_sysmem, true).unwrap(),
+            composed_merge
+        );
+
+        // 8. Explicit `env -u TU_DEBUG` in wrapper is respected (does not re-inject).
+        let unset_plan = compose_shortcut_launch(
+            "env -u TU_DEBUG /my/wrap %command%",
+            &PluginLaunchSpec::default(),
+            true,
+        )
+        .unwrap();
+        let unset_cmd = unset_plan.wrap_child_with_tweaks(
+            Command::new("/games/tunic/Tunic.aarch64"),
+            "steam:553420",
+            true,
+            Some(&tweaks),
+            None,
+        );
+        assert_eq!(tu_of(&unset_cmd), None);
+
+        // 9. Switching 553420 -> 70300 -> exit via LaunchEnvState switches sysmem <-> gmem cleanly with zero bleed.
+        let baseline = BTreeMap::from([(ENV_TU_DEBUG.into(), "perf,gmem".into())]);
+        let mut state = LaunchEnvState::new(baseline.clone());
+        state.enter_game("steam:553420", &ComposedLaunch::default(), true);
+        state.apply_turnip_tweaks(553420, &tweaks);
+        assert_eq!(state.current_env().get(ENV_TU_DEBUG).map(String::as_str), Some("perf,sysmem"));
+
+        state.enter_game("steam:70300", &ComposedLaunch::default(), true);
+        state.apply_turnip_tweaks(70300, &tweaks);
+        assert_eq!(state.current_env().get(ENV_TU_DEBUG).map(String::as_str), Some("perf,gmem"));
+
         state.exit_game();
         assert_eq!(state.current_env(), &baseline);
     }
