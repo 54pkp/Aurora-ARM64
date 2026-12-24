@@ -6406,12 +6406,12 @@ mod tests {
                 assert!(actions.is_empty(), "a held key cannot type after its dock moves");
                 state.focus.current = Some(key);
                 assert_eq!(draw(&mut state, 1.3, OskInput { confirm: true, ..Default::default() }),
-                    [OverlayAction::Char('1')]);
+                    [OverlayAction::Char('`')]);
                 assert_eq!(draw(&mut state, 1.4, OskInput { back: true, ..Default::default() }),
                     [OverlayAction::Hide]);
             } else {
                 assert_eq!(new_top, old_top);
-                assert_eq!(actions, [OverlayAction::Char('1')]);
+                assert_eq!(actions, [OverlayAction::Char('`')]);
             }
         }
     }

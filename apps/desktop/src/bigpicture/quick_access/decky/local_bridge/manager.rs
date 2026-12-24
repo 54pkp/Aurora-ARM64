@@ -2713,6 +2713,10 @@ mod tests {
         manager.config.default_write_consent = true;
         manager.last_identity = Some(super::BackendIdentity::fixture(2000, 4242));
         manager.readonly_verifier_fixture = Some(confirmed_fixture_result);
+        // Keep the host event receiver alive: production holds it for the view,
+        // while test_manager's unused receiver is dropped on return.
+        let (events_tx, _events_rx_keepalive) = mpsc::channel(8);
+        manager.events = events_tx;
         let (peer, mut forwarded) = mpsc::channel(1);
         manager.senders.insert(1, peer);
 
