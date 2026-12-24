@@ -1863,6 +1863,18 @@ fn draw_capsule_grid(
         bp.focus.moved = false;
     }
 
+    // Registration snapshots can still mark the previous card focused after
+    // pointer takeover or a trigger page jump. Paint each card once, with the
+    // final owner last. Keep the ordinary zoom fade on cards that lost focus.
+    let paint_focus = bp.focus.current;
+    let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
+    for (idx, _, hit) in &mut visible_cells {
+        hit.focused = paint_focus == Some(ids[*idx]);
+        if reduced_motion {
+            hit.glow = if hit.focused { 1.0 } else { 0.0 };
+        }
+    }
+
     let sort_open = bp.library_filter_drawer.as_ref().is_some_and(LibraryFilterDrawerState::is_sort_menu);
     let dimmed_sort_backdrop = sort_open && input.sort_backdrop_contrast == Some(false);
     let may_soften = input.sort_backdrop_contrast.map_or_else(
@@ -1934,6 +1946,9 @@ fn draw_capsule_grid(
         let item = &model.games[item_idx];
         let sheen_e = if input.reduced_motion {
             1.0
+        } else if focused.map(|(id, _)| id) != paint_focus {
+            // This target acquired focus after begin_frame sampled its clock.
+            0.0
         } else {
             ((input.now - bp.focus.changed_at) as f32 / 0.55).clamp(0.0, 1.0)
         };
@@ -5088,6 +5103,75 @@ mod tests {
         assert!(covered(&loaded, 1));
         assert!(!named(&loaded, titles[1], 1) && named(&loaded, titles[0], 0));
         assert_eq!(bp.focus.current, Some(model.games[1].focus_id));
+    }
+
+    #[test]
+    fn library_post_registration_focus_keeps_both_portraits_and_moves_the_rim() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 350.0));
+        let m = LibraryGridMetrics {
+            gutter: 20.0, cols: 2, gap: 24.0, row_gap: 20.0, card_w: 100.0, card_h: 150.0,
+        };
+        let left = m.gutter;
+        let top = 6.0;
+        let card = |i: usize| Rect::from_min_size(
+            pos2(left + (i % m.cols) as f32 * (m.card_w + m.gap),
+                top + (i / m.cols) as f32 * (m.card_h + m.row_gap)),
+            vec2(m.card_w, m.card_h),
+        );
+        let theme = Theme::default();
+        let mut model = sample_model(LibraryTab::AllGames);
+        let prototype = model.games[0].clone();
+        model.games = (0..4).map(|i| LibraryCapsuleItem {
+            app_id: 4_170_170 + i, focus_id: Id::new(("library-paint-focus", i)),
+            ..prototype.clone()
+        }).collect();
+
+        for (jump, target) in [(false, 1), (true, 2)] {
+            let ctx = egui::Context::default();
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let covers: Vec<_> = model.games.iter()
+                .map(|g| (g.app_id, FixtureArt::Ready, FixtureArt::Missing)).collect();
+            let (texture, _) = install_fixture_covers(&ctx, &covers);
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(model.games[0].focus_id);
+            let frame = |bp: &mut BigPicture, time, pointer, rt, press| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(view), time: Some(time),
+                    events: vec![egui::Event::PointerMoved(pointer)],
+                    ..Default::default()
+                };
+                let mut action = None;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    bp.focus.begin(ui, None, press);
+                    let mut input = base_draw_input(view, &theme);
+                    input.now = time;
+                    input.rt = rt;
+                    (_, action) = draw_capsule_grid(bp, ui, left, top, view.width() - left * 2.0,
+                        view, &input, &m, &model, 1.0);
+                });
+                out.textures_delta.clear();
+                (flatten_clipped_shapes(&out.shapes), action)
+            };
+            frame(&mut bp, 1.0, card(0).center(), false, false);
+            let point = if jump { card(0).center() } else { card(target).center() };
+            let (shapes, action) = frame(&mut bp, 2.0, point, jump, false);
+            assert!(action.is_none(), "focus motion must not open the old or new card");
+            assert_eq!(bp.focus.current, Some(model.games[target].focus_id));
+            for i in [0, target] {
+                assert!(shapes.iter().any(|s| s.texture_id() == texture.id()
+                    && s.visual_bounding_rect().contains(card(i).center())),
+                    "both the old and final owner's portrait must be present");
+            }
+            let rims: Vec<_> = shapes.iter().filter_map(|s| match s {
+                Shape::Rect(r) if r.stroke.color == SpPalette::FOCUS_BG
+                    && r.stroke_kind == StrokeKind::Inside => Some(r.rect),
+                _ => None,
+            }).collect();
+            assert_eq!(rims, vec![card(target)], "the only live rim belongs to the final owner");
+            assert_eq!(bp.bg_want, Some(model.games[target].app_id));
+            let (_, action) = frame(&mut bp, 3.0, point, false, true);
+            assert_eq!(action, Some(LibraryAction::OpenGame(model.games[target].app_id)));
+        }
     }
 
     fn multirow_fixture(view: Rect) -> (LibraryModel, usize, f32) {
