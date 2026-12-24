@@ -3892,7 +3892,8 @@ mod tests {
                     && (path.points[1].y - rect.center().y).abs() < 0.001)));
             assert!(shapes.iter().any(|shape| matches!(shape, Shape::Text(text)
                 if text.galley.text() == label && (text.pos.x - label_x).abs() < 0.001
-                    && text.galley.job.sections[0].format.font_id == w::font_medium(16.0 * s))));
+                    && text.galley.job.sections[0].format.font_id
+                        == w::font((SpTypography::PLAY_BUTTON - 3.0) * s))));
             assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
                 if r.rect == rect && r.fill == SpPalette::PLAY_GREEN)));
             assert_eq!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)

@@ -4544,11 +4544,14 @@ mod tests {
         item.app_id = 4_290_128;
         item.title = "Actual fixture title".to_owned();
         art::remember(item.app_id, "portrait-fixture/library_600x900_schinese.jpg");
+        let lang = client::ipc::preferred_steam_ui_language()
+            .unwrap_or_else(|| i18n::language().steam_name());
         let loader = Arc::new(Fixture {
-            portrait: art::capsule(item.app_id), header: art::header(item.app_id),
+            portrait: art::capsule_for_locale(item.app_id, lang, false), header: art::header(item.app_id),
             phase: AtomicU8::new(0), calls: Mutex::new(Vec::new()),
         });
-        assert!(loader.portrait.ends_with("/portrait-fixture/library_600x900_schinese.jpg"));
+        assert!(loader.portrait.starts_with(&art::capsule(item.app_id)));
+        assert!(loader.portrait.ends_with("?aurora_art=default"));
         ctx.add_texture_loader(loader.clone());
         let hit = Hit { focused: false, glow: 0.0, activated: false, response: None };
         for quiet_portrait_edge in [true, false] {
