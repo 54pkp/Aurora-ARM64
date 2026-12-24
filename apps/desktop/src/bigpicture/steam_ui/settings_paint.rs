@@ -149,6 +149,51 @@ impl RowColumn {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct LauncherCategoryContent {
+    pub(crate) icon: Rect,
+    pub(crate) label: Rect,
+    pub(crate) ink_scale: f32,
+}
+
+/// QA45 System/Internet PageListItem: reserve the transparent left border on
+/// every row. The 12% scale origin belongs to the inner flex box, not the
+/// complete rail. Keep 20/16/22 CSS px icon/font/line-box and the 16px gap.
+pub(crate) fn launcher_category_content(
+    row: Rect, viewport_width: f32, scale: f32, hot: bool,
+) -> LauncherCategoryContent {
+    let pad = rail_label_inset(row.width(), viewport_width, scale);
+    let border = (CATEGORY_TRANSPARENT_BORDER * scale).min(row.width() * 0.08);
+    let inner = (row.width() - border - 2.0 * pad).max(0.0);
+    let zoom = if hot { CATEGORY_SCALE } else { 1.0 };
+    let ink_scale = scale * zoom;
+    let left = row.left() + border + pad - inner * 0.12 * (zoom - 1.0);
+    let label_left = (left + 36.0 * ink_scale).min(row.right());
+    let label_right = (left + inner * zoom).clamp(label_left, row.right());
+    let cy = row.center().y;
+    LauncherCategoryContent {
+        icon: Rect::from_min_size(pos2(left, cy - 10.0 * ink_scale), vec2(20.0, 20.0) * ink_scale),
+        label: Rect::from_min_max(pos2(label_left, cy - 11.0 * ink_scale), pos2(label_right, cy + 11.0 * ink_scale)),
+        ink_scale,
+    }
+}
+
+/// One bounded line box for both hosts; callers retain their own font family,
+/// semantic label recording and input registration.
+pub(crate) fn launcher_category_galley(
+    p: &Painter, label: &str, mut font: FontId, ink: Color32, width: f32, ink_scale: f32,
+) -> std::sync::Arc<egui::Galley> {
+    font.size = 16.0 * ink_scale;
+    let mut job = LayoutJob::simple(label.to_owned(), font, ink, width.max(1.0));
+    for section in &mut job.sections {
+        section.format.line_height = Some(22.0 * ink_scale);
+    }
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    p.layout_job(job)
+}
+
 /// The 12% transform origin belongs to descendants, not to the registered hit rectangle.
 pub(crate) fn category_x(row: Rect, offset: f32, zoom: f32) -> f32 {
     let origin = row.width() * 0.12;
@@ -588,6 +633,37 @@ mod tests {
                 .any(|s| matches!(s.shape, egui::Shape::Circle(_)))
         );
     }
+}
+
+#[test]
+fn measured_category_descendants_follow_inner_flex_and_explicit_line_box() {
+    let row = Rect::from_min_size(pos2(0.0, 40.0), vec2(270.5, 42.0));
+    let idle = launcher_category_content(row, 1353.5, 1.0, false);
+    let hot = launcher_category_content(row.translate(vec2(0.0, 42.0)), 1353.5, 1.0, true);
+    assert!((idle.icon.left() - 32.5).abs() < 0.2);
+    assert!((idle.label.left() - 68.5).abs() < 0.2);
+    assert_eq!(idle.label.height(), 22.0);
+    assert!((hot.icon.left() - 30.0).abs() < 0.2);
+    assert!((hot.label.left() - 69.5).abs() < 0.2);
+    assert!((hot.label.height() - 24.2).abs() < 0.001);
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        for content in [idle, hot] {
+            let galley = launcher_category_galley(
+                ui.painter(), "A very long category label", FontId::proportional(99.0),
+                Color32::WHITE, 45.0, content.ink_scale,
+            );
+            assert_eq!(galley.job.sections[0].format.font_id.size, 16.0 * content.ink_scale);
+            assert_eq!(galley.job.sections[0].format.line_height, Some(22.0 * content.ink_scale));
+            assert_eq!(galley.rows.len(), 1);
+            assert!(galley.size().x <= 46.0);
+        }
+    });
+    output.textures_delta.clear();
+    let tiny = Rect::from_min_size(pos2(10.0, 20.0), vec2(45.0, 44.0));
+    let content = launcher_category_content(tiny, 220.0, 1.5, true);
+    assert!(content.label.right() <= tiny.right());
+    assert!(content.label.width() >= 0.0);
 }
 
 #[test]

@@ -748,6 +748,7 @@ pub(super) mod rail {
         pub(in crate::bigpicture::settings) header_top: f32,
         pub(in crate::bigpicture::settings) rows_top: f32,
         pub(in crate::bigpicture::settings) rail_scale: f32,
+        calibrated_rail: bool,
     }
 
     #[cfg(test)]
@@ -777,6 +778,7 @@ pub(super) mod rail {
             header_top,
             rows_top: header_top + 46.0 * s,
             rail_scale,
+            calibrated_rail: launcher_rail_scale.is_some(),
         }
     }
 
@@ -962,7 +964,7 @@ pub(super) mod rail {
             let on = bp.settings.section == i;
             if steam_skin {
                 let cat = section_to_steam_category(i);
-                steam_skin_settings::paint_settings_rail_row(
+                steam_skin_settings::paint_settings_rail_row_with_reference(
                     &np,
                     r,
                     cat,
@@ -974,6 +976,7 @@ pub(super) mod rail {
                     },
                     nav_scale,
                     f.view.width(),
+                    steam_layout.is_some_and(|layout| layout.calibrated_rail),
                 );
             } else {
                 let fill = if on {

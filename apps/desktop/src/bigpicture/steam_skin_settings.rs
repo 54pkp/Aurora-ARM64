@@ -337,7 +337,15 @@ fn paint_launcher_rail_icon(
 
 /// Focused rows fade from 40% Steam blue to transparent; active rows use 22%.
 /// Only glyphs and text grow. Keep the existing pointer and controller rectangle.
+#[cfg(test)]
 pub(super) fn paint_settings_rail_row(
+    painter: &Painter, rect: Rect, category: SteamSettingsCategory, lang: Lang,
+    state: SettingsRailRowState, scale: f32, viewport_w: f32,
+) {
+    paint_settings_rail_row_with_reference(painter, rect, category, lang, state, scale, viewport_w, false);
+}
+
+pub(super) fn paint_settings_rail_row_with_reference(
     painter: &Painter,
     rect: Rect,
     category: SteamSettingsCategory,
@@ -345,6 +353,7 @@ pub(super) fn paint_settings_rail_row(
     state: SettingsRailRowState,
     scale: f32,
     viewport_w: f32,
+    calibrated: bool,
 ) {
     let SettingsRailRowState { selected, focused, launcher_reference_icons } = state;
     if !rect_is_finite(rect) || !rect.is_positive() {
@@ -354,9 +363,11 @@ pub(super) fn paint_settings_rail_row(
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let internet_selected = launcher_reference_icons && selected && !focused
         && matches!(category, SteamSettingsCategory::Internet) && rect.width() >= 96.0 * s;
-    let border = if internet_selected { settings_paint::CATEGORY_TRANSPARENT_BORDER * s } else { 0.0 };
+    let measured = calibrated && launcher_reference_icons;
+    let border = if internet_selected || measured { settings_paint::CATEGORY_TRANSPARENT_BORDER * s } else { 0.0 };
     if selected || focused {
-        settings_paint::paint_category_highlight(painter, rect, border, if focused { 2.0 * s } else { 0.0 });
+        let focus_width = if !focused { 0.0 } else if measured { border } else { 2.0 * s };
+        settings_paint::paint_category_highlight(painter, rect, border, focus_width);
     }
 
     let (icon_color, text_color) = if focused || selected {
@@ -382,6 +393,29 @@ pub(super) fn paint_settings_rail_row(
             baseline: rect.center().y - line_height * 0.5 + settings_paint::CATEGORY_BASELINE * s,
         }.paint(&p, pos2(text_x, center_y), Align2::LEFT_CENTER, category.painted_title(lang),
             w::font(16.0 * ink_scale), SpPalette::HIGH_EMPHASIS);
+        return;
+    }
+
+    if measured {
+        let content = settings_paint::launcher_category_content(rect, viewport_w, s, selected || focused);
+        let p = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+        if rect.width() > 36.0 * s {
+            let custom = paint_launcher_rail_icon(
+                &p.with_clip_rect(content.icon.intersect(rect)), content.icon, category, icon_color,
+            );
+            if !custom {
+                p.text(content.icon.center(), Align2::CENTER_CENTER, category.icon(),
+                    w::font(content.icon.width()), icon_color);
+            }
+        }
+        if content.label.width() > 4.0 {
+            let label = category.painted_title(lang);
+            let galley = settings_paint::launcher_category_galley(
+                &p, label, w::font(16.0 * content.ink_scale), text_color,
+                content.label.width(), content.ink_scale,
+            );
+            paint::line_galley(&p, content.label.left_center(), Align2::LEFT_CENTER, label, galley, text_color);
+        }
         return;
     }
 

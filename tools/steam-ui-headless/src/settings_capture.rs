@@ -583,7 +583,6 @@ impl SettingsCapture {
             network_fields.push(prior.flow_at(row));
         }
 
-        let pad_rail = settings_paint::rail_label_inset(rail.width(), body.width(), 1.0);
         let mut y = rail.top();
         let mut tabs = Vec::with_capacity(self.tabs.len());
         for (index, tab) in self.tabs.iter().enumerate() {
@@ -593,21 +592,8 @@ impl SettingsCapture {
                 y += (tab.row.top() - self.tabs[index - 1].row.bottom()).clamp(0.0, 24.0);
             }
             let row = settings_paint::rail_row(rail, y, settings_paint::rail_row_height(1.0, 0.0));
-            let zoom = if index == INTERNET_INDEX { CATEGORY_SCALE } else { 1.0 };
-            let offset = |v| settings_paint::category_x(row, v, zoom);
-            let icon = Rect::from_center_size(
-                pos2(offset(pad_rail) + 11.5, row.center().y),
-                tab.icon.size(),
-            );
-            let label_left = offset(pad_rail + 36.0);
-            let label = Rect::from_min_max(
-                pos2(label_left, row.center().y - tab.label.height() * 0.5),
-                pos2(
-                    (rail.right() - pad_rail).max(label_left + 1.0),
-                    row.center().y + tab.label.height() * 0.5,
-                ),
-            );
-            tabs.push(RailTab { row, icon, label });
+            let content = settings_paint::launcher_category_content(row, body.width(), 1.0, index == INTERNET_INDEX);
+            tabs.push(RailTab { row, icon: content.icon, label: content.label });
             y = row.bottom();
         }
         Self {
@@ -656,7 +642,8 @@ impl SettingsCapture {
             }
             let active = index == INTERNET_INDEX;
             let ink = if active {
-                settings_paint::paint_category_highlight(&rail_painter, row, 0.0, 1.0);
+                let border = settings_paint::CATEGORY_TRANSPARENT_BORDER;
+                settings_paint::paint_category_highlight(&rail_painter, row, border, border);
                 SpPalette::HIGH_EMPHASIS
             } else {
                 SpPalette::GREYNEUTRAL_12
@@ -675,15 +662,12 @@ impl SettingsCapture {
                     ink,
                 );
             }
-            paint::line(
-                &rail_painter,
-                pos2(tab.label.left(), tab.label.center().y),
-                Align2::LEFT_CENTER,
-                tr_for_language(lang, key),
-                w::font(16.0 * (tab.label.height() / 22.0).clamp(0.5, 2.0)),
-                ink,
-                tab.label.width(),
+            let label = tr_for_language(lang, key);
+            let ink_scale = if active { CATEGORY_SCALE } else { 1.0 };
+            let galley = settings_paint::launcher_category_galley(
+                &rail_painter, label, w::font(16.0 * ink_scale), ink, tab.label.width(), ink_scale,
             );
+            paint::line_galley(&rail_painter, tab.label.left_center(), Align2::LEFT_CENTER, label, galley, ink);
         }
 
         let ink = Color32::from_rgb(220, 222, 223); // Settings Field foreground.
