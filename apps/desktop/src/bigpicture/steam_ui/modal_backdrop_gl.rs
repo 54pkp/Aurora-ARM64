@@ -39,6 +39,7 @@ enum TraceMode {
     Branch,
     SampleOnce,
     RoiOnce,
+    StagesOnce,
 }
 
 fn trace_mode(value: Option<&std::ffi::OsStr>) -> TraceMode {
@@ -46,6 +47,7 @@ fn trace_mode(value: Option<&std::ffi::OsStr>) -> TraceMode {
         Some("1") => TraceMode::Branch,
         Some("sample-once") => TraceMode::SampleOnce,
         Some("roi-once") => TraceMode::RoiOnce,
+        Some("stages-once") => TraceMode::StagesOnce,
         _ => TraceMode::Off,
     }
 }
@@ -82,6 +84,7 @@ struct FrameProbe {
     before: Option<PixelProbe>,
     after: Option<PixelProbe>,
     roi_enabled: bool,
+    stages_enabled: bool,
     samples: Option<i32>,
     rois: [RoiEvidence; 2],
 }
@@ -95,6 +98,7 @@ struct RoiEvidence {
     rect: Option<[i32;4]>,
     root: Option<RoiProbe>,
     copied: Option<RoiProbe>,
+    horizontal: Option<RoiProbe>,
     blurred: Option<RoiProbe>,
 }
 
@@ -136,7 +140,7 @@ struct PixelProbe {
 }
 
 fn claim_probe(mode: TraceMode, steady: bool, claimed: &AtomicBool) -> bool {
-    matches!(mode, TraceMode::SampleOnce | TraceMode::RoiOnce)
+    matches!(mode, TraceMode::SampleOnce | TraceMode::RoiOnce | TraceMode::StagesOnce)
         && steady && !claimed.swap(true, Ordering::Relaxed)
 }
 
@@ -331,7 +335,8 @@ fn same_frame_callback(
         static CLAIMED: AtomicBool = AtomicBool::new(false);
         let mode = if qam { qam_trace_mode() } else { TraceMode::Off };
         let mut probe = claim_probe(mode, settled, &CLAIMED).then(|| FrameProbe {
-            roi_enabled: mode == TraceMode::RoiOnce, ..FrameProbe::default()
+            roi_enabled: matches!(mode, TraceMode::RoiOnce | TraceMode::StagesOnce),
+            stages_enabled: mode == TraceMode::StagesOnce, ..FrameProbe::default()
         });
         let radius = kernel.as_ref().map(|kernel| kernel.radius);
         let pass = match (kernel, state.lock()) {
@@ -344,7 +349,7 @@ fn same_frame_callback(
         };
         if let Some(frame) = frame {
             qam_trace(pass, frame, Some(metrics));
-            if let Some(FrameProbe { tile, before, after, roi_enabled, samples, rois }) = probe {
+            if let Some(FrameProbe { tile, before, after, roi_enabled, stages_enabled, samples, rois }) = probe {
                 eprintln!(
                     "aurora-qam-backdrop-evidence pid={} frame={frame} pass={pass:?} \
                      surface={:?} ppp={} radius={radius:?} tile_gl={tile:?} \
@@ -358,6 +363,15 @@ fn same_frame_callback(
                         std::process::id(), metrics.0, metrics.1, sigma_points*metrics.1,
                         roi.rect, roi.root, roi.copied, roi.blurred,
                     );
+                    if stages_enabled {
+                        // Keep the existing exact ROI record stable for older
+                        // QA consumers. This companion line isolates H from V.
+                        eprintln!(
+                            "aurora-qam-backdrop-stage-evidence pid={} frame={frame} pass={pass:?} surface={:?} ppp={} sigma_points={sigma_points} sigma_px={} radius={radius:?} samples={samples:?} roi_top={roi_top:?} roi_gl={:?} copied_underlay={:?} horizontal_output={:?} vertical_pre_veil={:?} downstream=not_observed",
+                            std::process::id(), metrics.0, metrics.1, sigma_points*metrics.1,
+                            roi.rect, roi.copied, roi.horizontal, roi.blurred,
+                        );
+                    }
                 }
             }
         }
@@ -779,6 +793,16 @@ impl Resources {
             if gl.get_error() != glow::NO_ERROR {
                 return Pass::Horizontal;
             }
+            if let Some(probe) = probe.as_deref_mut().filter(|p| p.stages_enabled) {
+                // Exact same-frame intermediate texture, after H and before V.
+                // Reuse the existing FBO read guard; the attached texture is
+                // already temp and the production DRAW binding is unchanged.
+                // The fixed output ROIs are wholly inside H's expanded scissor.
+                for roi in &mut probe.rois {
+                    roi.horizontal = roi.rect.and_then(|rect| Self::probe_underlay(gl, fbo, temp,
+                        |gl| Self::read_roi(gl, rect)));
+                }
+            }
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
             gl.enable(glow::SCISSOR_TEST);
             gl.scissor(
@@ -879,6 +903,13 @@ mod tests {
         assert!(!claim_probe(roi_mode, false, &separate));
         assert!(claim_probe(roi_mode, true, &separate));
         assert!(!claim_probe(mode, true, &separate));
+        let stages_mode = trace_mode(Some(OsStr::new("stages-once")));
+        assert_eq!(stages_mode, TraceMode::StagesOnce);
+        assert!(!claim_probe(stages_mode, true, &separate));
+        let fresh_stages = AtomicBool::new(false);
+        assert!(!claim_probe(stages_mode, false, &fresh_stages));
+        assert!(claim_probe(stages_mode, true, &fresh_stages));
+        assert!(!claim_probe(roi_mode, true, &fresh_stages));
     }
 
     #[test]
@@ -948,6 +979,10 @@ mod tests {
                     }
                 }).collect();
                 assert_eq!(marks.len(), usize::from(has_glow));
+                // Caller owns one veil. The shared underlay must contribute
+                // no duplicate scrim/cover even when Glow is unavailable.
+                assert_eq!(out.shapes.iter().filter(|shape|
+                    matches!(&shape.shape, Shape::Rect(r) if r.fill == veil)).count(), 1);
                 assert!(ink(base) < ink(veil) && ink(veil) < ink(Color32::MAGENTA));
                 if let Some((i, clip, marker)) = marks.first() {
                     assert!(ink(base) < *i && *i < ink(veil));
