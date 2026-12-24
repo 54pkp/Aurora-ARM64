@@ -32,6 +32,8 @@ const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct Cache {
+    // The directory key is only the low 32 bits of the Steam ID.
+    owner: model::SteamId,
     parse_version: u32,
     /// Menu language used for names and artwork, not depot language.
     language: String,
@@ -59,27 +61,74 @@ impl Cache {
 pub(super) struct Catalog {
     pub(super) apps: Vec<OwnedApp>,
     pub(super) gaps: Gaps,
+    pub(super) checkpoint: Option<Checkpoint>,
+    pub(super) withdrawn: HashSet<AppId>,
+}
+
+pub(super) struct Checkpoint(Cache);
+
+impl Checkpoint {
+    pub(super) fn publish(self) {
+        static WRITES: std::sync::Mutex<BTreeMap<model::SteamId, u64>> =
+            std::sync::Mutex::new(BTreeMap::new());
+        let owner = self.0.owner;
+        let order = crate::offline::snapshot_number();
+        tokio::task::spawn_blocking(move || {
+            let Ok(bytes) = serde_json::to_vec(&self.0) else { return };
+            let Ok(mut writes) = WRITES.lock() else { return };
+            crate::offline::publish_in_order(&mut writes, owner, order, || {
+                if crate::offline::is_ephemeral(owner) { return false; }
+                if let Err(e) = crate::store::write_private(&cache_path(owner), &bytes) {
+                    tracing::warn!("PICS checkpoint could not be saved ({:?})", e.kind());
+                    return false;
+                }
+                true
+            });
+        });
+    }
+}
+
+fn cache_for_owner(owner: model::SteamId, cache: Cache) -> Option<Cache> {
+    (owner != 0 && cache.owner == owner).then_some(cache)
+}
+
+/// Remove known revoked memberships even when another package is incomplete.
+/// An unreturned still-licensed package remains uncertain, not revoked.
+fn withdrawn_apps(
+    prior: &BTreeMap<u32, Vec<AppId>>, observed: &BTreeMap<u32, Vec<AppId>>,
+    licenses: &[(u32, u64)],
+) -> HashSet<AppId> {
+    let owned: HashSet<_> = licenses.iter().map(|(id, _)| *id).collect();
+    let remaining: HashSet<_> = observed.values().flatten().copied().chain(
+        prior.iter().filter(|(id, _)| owned.contains(*id) && !observed.contains_key(*id))
+            .flat_map(|(_, ids)| ids.iter().copied())
+    ).collect();
+    prior.values().flatten().copied().filter(|id| !remaining.contains(id)).collect()
 }
 
 #[derive(Default)]
 pub(super) struct Gaps {
     packages: bool,
     apps: HashSet<AppId>,
+    certified_empty: bool,
 }
 
 impl Gaps {
     fn from_cache(cache: &Cache, licenses: &[(u32, u64)]) -> Self {
         let known: HashSet<_> = cache.apps.iter().map(|a| a.app_id)
             .chain(cache.others.iter().copied()).collect();
-        Self {
-            packages: licenses.iter().any(|(id, _)| !cache.packages.contains_key(id)),
-            apps: cache.packages.values().flatten().copied().filter(|id| !known.contains(id)).collect(),
-        }
+        let packages = licenses.iter().any(|(id, _)| !cache.packages.contains_key(id));
+        let apps: HashSet<_> = cache.packages.values().flatten().copied()
+            .filter(|id| !known.contains(id)).collect();
+        let certified_empty = !packages && apps.is_empty() && cache.apps.is_empty();
+        Self { packages, apps, certified_empty }
     }
 
     pub(super) fn is_empty(&self) -> bool {
         !self.packages && self.apps.is_empty()
     }
+
+    pub(super) fn certified_empty(&self) -> bool { self.certified_empty }
 
     pub(super) fn preserves(&self, previous: &[OwnedApp], fresh: &[OwnedApp]) -> bool {
         let visible: HashSet<_> = fresh.iter().map(|a| a.app_id).collect();
@@ -121,11 +170,22 @@ pub(super) fn artwork_language() -> &'static str {
 
 /// The library for these licenses. With a saved library, only the packages
 /// and apps that changed since are fetched (falls back to everything).
-pub(super) async fn resolve(conn: &Connection, licenses: &[(u32, u64)], created: &[(u32, u32)], steam_id: model::SteamId) -> Result<Catalog> {
+pub(super) async fn resolve(
+    conn: &Connection, licenses: &[(u32, u64)], created: &[(u32, u32)],
+    steam_id: model::SteamId, mut previous: HashSet<AppId>,
+) -> Result<Catalog> {
     let started = std::time::Instant::now();
-    let path = cache_path(steam_id);
     let language = artwork_language();
-    let saved: Option<Cache> = crate::offline::read(&path)
+    let prior: Option<Cache> = if crate::offline::is_ephemeral(steam_id) {
+        None
+    } else {
+        crate::offline::read(&cache_path(steam_id)).and_then(|c| cache_for_owner(steam_id, c))
+    };
+    let previous_packages = prior.as_ref().map(|c| c.packages.clone()).unwrap_or_default();
+    if let Some(c) = &prior {
+        previous.extend(c.apps.iter().map(|app| app.app_id));
+    }
+    let saved = prior
         .filter(|c: &Cache| c.app_version == env!("CARGO_PKG_VERSION") && c.change_number != 0 && c.matches_language(language))
         .filter(|c| unix_now().saturating_sub(c.full_at) < FULL_EVERY)
         .and_then(compatible_cache);
@@ -133,12 +193,13 @@ pub(super) async fn resolve(conn: &Connection, licenses: &[(u32, u64)], created:
     let current = changes.as_ref().map(|c| c.current_change_number()).unwrap_or(0);
     let (cache, how) = match (saved, changes) {
         (Some(c), Ok(ch)) if !(ch.force_full_update() || ch.force_full_app_update() || ch.force_full_package_update()) => {
-            let (c, fetched) = update(conn, licenses, c, &ch, language).await?;
+            let (c, fetched) = update(conn, licenses, c, &ch, language, &previous).await?;
             (c, format!("{fetched} changed (change {})", ch.current_change_number()))
         }
-        _ => (full(conn, licenses, language).await?, "full refresh".to_string()),
+        _ => (full(conn, licenses, language, &previous).await?, "full refresh".to_string()),
     };
     let mut cache = cache;
+    cache.owner = steam_id;
     cache.change_number = current;
     cache.parse_version = PARSE_VERSION;
     cache.language = language.into();
@@ -149,12 +210,16 @@ pub(super) async fn resolve(conn: &Connection, licenses: &[(u32, u64)], created:
     for app in &mut apps {
         app.library_sort.acquired = added.get(&app.app_id).copied();
     }
-    if current != 0 {
-        tokio::task::spawn_blocking(move || crate::offline::write(&path, &cache));
-    }
+    let withdrawn = withdrawn_apps(&previous_packages, &cache.packages, licenses);
+    // Ending the packet stream is not proof of per-ID coverage. Let only
+    // the session that accepts this generation publish a complete checkpoint.
+    let checkpoint = (current != 0 && gaps.is_empty()).then_some(Checkpoint(cache));
     apps.sort_by_key(|a| a.name.to_lowercase());
-    tracing::info!("library: {} apps in {:.1} s ({how})", apps.len(), started.elapsed().as_secs_f32());
-    Ok(Catalog { apps, gaps })
+    tracing::info!(
+        "library: {} apps in {:.1} s ({how}), complete={}",
+        apps.len(), started.elapsed().as_secs_f32(), gaps.is_empty()
+    );
+    Ok(Catalog { apps, gaps, checkpoint, withdrawn })
 }
 
 async fn changes_since(conn: &Connection, since: u32) -> Result<CMsgClientPicsChangesSinceResponse> {
@@ -163,17 +228,17 @@ async fn changes_since(conn: &Connection, since: u32) -> Result<CMsgClientPicsCh
 }
 
 /// Everything, from scratch.
-async fn full(conn: &Connection, licenses: &[(u32, u64)], language: &str) -> Result<Cache> {
+async fn full(conn: &Connection, licenses: &[(u32, u64)], language: &str, previous: &HashSet<AppId>) -> Result<Cache> {
     let packages = package_apps(conn, licenses).await?;
     let ids: BTreeSet<AppId> = packages.values().flatten().copied().collect();
     tracing::info!("{} licenses -> {} app ids", licenses.len(), ids.len());
     let mut cache = Cache { packages, full_at: unix_now(), ..Default::default() };
-    fetch_apps(conn, &mut cache, ids.into_iter().collect(), language).await?;
+    fetch_apps(conn, &mut cache, ids.into_iter().collect(), language, previous).await?;
     Ok(cache)
 }
 
 /// Only what changed: new or changed packages, then new or changed apps.
-async fn update(conn: &Connection, licenses: &[(u32, u64)], mut cache: Cache, ch: &CMsgClientPicsChangesSinceResponse, language: &str) -> Result<(Cache, usize)> {
+async fn update(conn: &Connection, licenses: &[(u32, u64)], mut cache: Cache, ch: &CMsgClientPicsChangesSinceResponse, language: &str, previous: &HashSet<AppId>) -> Result<(Cache, usize)> {
     let changed_packages: HashSet<u32> = ch.package_changes.iter().map(|p| p.packageid()).collect();
     let stale = stale_packages(&mut cache, licenses, &changed_packages);
     if !stale.is_empty() {
@@ -181,10 +246,12 @@ async fn update(conn: &Connection, licenses: &[(u32, u64)], mut cache: Cache, ch
         record_packages(&mut cache, &stale, fresh);
     }
     let changed_apps: HashSet<AppId> = ch.app_changes.iter().map(|a| a.appid()).collect();
+    // Never treat a cached negative as conclusive for a previously visible app.
+    cache.others.retain(|id| !previous.contains(id));
     let fetch = apps_to_fetch(&mut cache, &changed_apps);
     let n = fetch.len();
     if n > 0 {
-        fetch_apps(conn, &mut cache, fetch, language).await?;
+        fetch_apps(conn, &mut cache, fetch, language, previous).await?;
     }
     Ok((cache, n))
 }
@@ -233,10 +300,19 @@ fn record_packages(cache: &mut Cache, stale: &[(u32, u64)], fresh: BTreeMap<u32,
     }
 }
 
-async fn fetch_apps(conn: &Connection, cache: &mut Cache, ids: Vec<AppId>, language: &str) -> Result<()> {
-    let tokens = app_tokens(conn, &ids).await?;
-    let (apps, unknown) = app_info_status(conn, &ids, &tokens, language).await?;
+fn record_catalog_apps(
+    cache: &mut Cache, apps: Vec<OwnedApp>, mut unknown: BTreeSet<AppId>,
+    previous: &HashSet<AppId>,
+) {
+    // "Unknown app info" is not a license revocation for a verified app.
+    unknown.retain(|id| !previous.contains(id));
     record_apps(cache, apps, unknown);
+}
+
+async fn fetch_apps(conn: &Connection, cache: &mut Cache, ids: Vec<AppId>, language: &str, previous: &HashSet<AppId>) -> Result<()> {
+    let tokens = app_tokens(conn, &ids).await?;
+    let (apps, unknown) = app_info_status(conn, &ids, &tokens, language, true).await?;
+    record_catalog_apps(cache, apps, unknown, previous);
     Ok(())
 }
 
@@ -253,10 +329,24 @@ async fn product_info(
     .map_err(Error::from)
 }
 
+// Only an explicit, parseable appids object (which can be empty) is
+// authoritative; unknown packages, missing tokens and bad KV are gaps.
+fn decode_package_apps(buf: &[u8]) -> Option<Vec<AppId>> {
+    let kv = vdf::binary::parse(buf.get(4..)?).ok()?;
+    let mut tables = kv.iter().filter_map(|(_, v)| v.get("appids"));
+    let apps = tables.next()?.as_obj()?;
+    if tables.next().is_some() { return None; }
+    let ids: Option<BTreeSet<AppId>> = apps.iter()
+        .map(|(_, a)| a.as_str()?.parse::<AppId>().ok().filter(|id| *id != 0)).collect();
+    Some(ids?.into_iter().collect())
+}
+
 /// Each package's app ids.
 async fn package_apps(conn: &Connection, licenses: &[(u32, u64)]) -> Result<BTreeMap<u32, Vec<AppId>>> {
     let mut out: BTreeMap<u32, Vec<AppId>> = BTreeMap::new();
+    let mut conflicts = HashSet::new();
     for chunk in licenses.chunks(500) {
+        let expected: HashSet<_> = chunk.iter().map(|(id, _)| *id).collect();
         let req = CMsgClientPicsProductInfoRequest {
             packages: chunk
                 .iter()
@@ -268,18 +358,18 @@ async fn package_apps(conn: &Connection, licenses: &[(u32, u64)]) -> Result<BTre
             ..Default::default()
         };
         for resp in product_info(conn, &req).await? {
-            for id in resp.unknown_packageids {
-                out.entry(id).or_default();
-            }
+            if resp.meta_data_only() { continue; }
             for pkg in resp.packages {
-                // Buffer is a u32 package id followed by binary KV.
                 let id = pkg.packageid();
-                let Some(buf) = pkg.buffer.filter(|b| b.len() > 4) else { continue };
-                let Ok(kv) = vdf::binary::parse(&buf[4..]) else { continue };
-                let list = out.entry(id).or_default();
-                for (_, v) in kv.iter() {
-                    let Some(apps) = v.get("appids").and_then(|a| a.as_obj()) else { continue };
-                    list.extend(apps.iter().filter_map(|(_, a)| a.as_str()?.parse::<AppId>().ok()));
+                if !expected.contains(&id) || pkg.missing_token() || conflicts.contains(&id) {
+                    continue;
+                }
+                let Some(ids) = pkg.buffer.as_deref().and_then(decode_package_apps) else { continue };
+                if out.get(&id).is_some_and(|prior| prior != &ids) {
+                    out.remove(&id);
+                    conflicts.insert(id);
+                } else {
+                    out.insert(id, ids);
                 }
             }
         }
@@ -307,7 +397,7 @@ async fn app_info(
     ids: &[AppId],
     tokens: &HashMap<AppId, u64>,
 ) -> Result<Vec<OwnedApp>> {
-    app_info_status(conn, ids, tokens, artwork_language()).await.map(|(apps, _)| apps)
+    app_info_status(conn, ids, tokens, artwork_language(), false).await.map(|(apps, _)| apps)
 }
 
 async fn app_info_status(
@@ -315,6 +405,7 @@ async fn app_info_status(
     ids: &[AppId],
     tokens: &HashMap<AppId, u64>,
     language: &str,
+    for_catalog: bool,
 ) -> Result<(Vec<OwnedApp>, BTreeSet<AppId>)> {
     use futures_util::stream::{self, StreamExt, TryStreamExt};
     let http = crate::http();
@@ -333,32 +424,41 @@ async fn app_info_status(
             ..Default::default()
         })
         .collect();
-    let replies: Vec<Vec<CMsgClientPicsProductInfoResponse>> =
-        stream::iter(requests.into_iter().map(|req| {
-            let conn = conn.clone();
-            async move { product_info(&conn, &req).await }
-        }))
-        .buffer_unordered(4)
-        .try_collect()
-        .await?;
+    let replies: Vec<_> = stream::iter(requests.into_iter().map(|req| {
+        let conn = conn.clone();
+        async move {
+            let expected: HashSet<_> = req.apps.iter().map(|app| app.appid()).collect();
+            Ok::<_, Error>((expected, product_info(&conn, &req).await?))
+        }
+    }))
+    .buffer_unordered(4)
+    .try_collect()
+    .await?;
     let mut out = Vec::new();
     let mut remote = Vec::new();
     let mut unknown = BTreeSet::new();
-    for resp in replies.into_iter().flatten() {
-        unknown.extend(resp.unknown_appids);
-        let host = resp.http_host.clone().filter(|h| !h.is_empty());
-        for app in resp.apps {
-            let id = app.appid();
-            match app.buffer.as_deref().filter(|b| !b.is_empty()) {
-                Some(buf) => {
-                    if let Some(a) = parse_localized_app(id, String::from_utf8_lossy(buf).trim_end_matches('\0'), language) {
-                        out.push(a);
+    let mut has_record = HashSet::new();
+    for (expected, replies) in replies {
+        for resp in replies {
+            if for_catalog && resp.meta_data_only() { continue; }
+            unknown.extend(resp.unknown_appids.into_iter().filter(|id| expected.contains(id)));
+            let host = resp.http_host.filter(|h| !h.is_empty());
+            for app in resp.apps {
+                let id = app.appid();
+                if !expected.contains(&id) { continue; }
+                has_record.insert(id);
+                if for_catalog && app.missing_token() { continue; }
+                match app.buffer.as_deref().filter(|b| !b.is_empty()) {
+                    Some(buf) => {
+                        if let Some(a) = parse_localized_app(id, String::from_utf8_lossy(buf).trim_end_matches('\0'), language) {
+                            out.push(a);
+                        }
                     }
-                }
-                // Large entries are served over HTTP instead of inline.
-                None => {
-                    if let (Some(h), Some(sha)) = (host.clone(), app.sha.clone()) {
-                        remote.push((id, h, sha));
+                    // Large entries are served over HTTP instead of inline.
+                    None => {
+                        if let (Some(h), Some(sha)) = (host.clone(), app.sha.clone()) {
+                            remote.push((id, h, sha));
+                        }
                     }
                 }
             }
@@ -373,6 +473,8 @@ async fn app_info_status(
     .collect()
     .await;
     out.extend(fetched.into_iter().flatten());
+    // Contradictory unknown markers cannot mask a failed inline or HTTP row.
+    unknown.retain(|id| !has_record.contains(id));
     Ok((out, unknown))
 }
 
@@ -1446,6 +1548,7 @@ mod cache_tests {
     #[test]
     fn migrate_only_old_negative_cache_entries_on_this_platform() {
         let mut c = compatible_cache(Cache {
+            owner: 1,
             parse_version: PREVIOUS_PARSE_VERSION,
             app_version: "fixture".into(), language: "english".into(), full_at: 42, change_number: 100,
             packages: BTreeMap::from([(1, vec![10, 11]), (2, vec![])]),
@@ -1545,6 +1648,60 @@ mod cache_tests {
         let kept: Vec<AppId> = cache.apps.iter().map(|a| a.app_id).collect();
         assert_eq!(kept, vec![10, 20], "30 is gone with its package, 11 is fetched again");
         assert_eq!(cache.others, BTreeSet::from([12]));
+    }
+
+    #[test]
+    fn sparse_success_and_unknown_old_titles_are_not_complete() {
+        let ids: Vec<AppId> = (1..=21_073).collect();
+        let previous = ids.iter().copied().collect();
+        let mut cache = Cache {
+            packages: BTreeMap::from([(1, ids.clone())]),
+            apps: ids.iter().copied().map(app).collect(),
+            ..Default::default()
+        };
+        assert_eq!(apps_to_fetch(&mut cache, &previous), ids);
+        record_catalog_apps(&mut cache, (1..=35).map(app).collect(), BTreeSet::from([36]), &previous);
+        assert_eq!(cache.apps.len(), 35);
+        let gaps = Gaps::from_cache(&cache, &[(1, 0)]);
+        assert!(!gaps.is_empty());
+        assert!(gaps.apps.contains(&36) && gaps.apps.contains(&21_073));
+        assert!(!gaps.certified_empty());
+        assert!(!gaps.preserves(&[app(1), app(36)], &[app(1), app(35)]));
+        assert_eq!(apps_to_fetch(&mut cache, &HashSet::new()).len(), 21_073 - 35);
+        record_catalog_apps(&mut cache, (36..=21_073).map(app).collect(), BTreeSet::new(), &previous);
+        assert!(Gaps::from_cache(&cache, &[(1, 0)]).is_empty());
+    }
+
+    #[test]
+    fn verified_memberships_can_shrink_or_empty_without_revoking_a_missing_package() {
+        let prior = BTreeMap::from([(1, vec![10, 11]), (2, vec![20]), (3, vec![30, 11])]);
+        let licenses = [(1, 0), (2, 0)];
+        let observed = BTreeMap::from([(1, vec![11])]); // package 2 did not answer.
+        assert_eq!(withdrawn_apps(&prior, &observed, &licenses), HashSet::from([10, 30]));
+        let empty = BTreeMap::from([(1, vec![]), (2, vec![])]);
+        assert_eq!(withdrawn_apps(&prior, &empty, &licenses), HashSet::from([10, 11, 20, 30]));
+        assert!(Gaps::from_cache(&Cache { packages: empty, ..Default::default() }, &licenses).certified_empty());
+        assert!(Gaps::from_cache(&Cache::default(), &[]).certified_empty());
+        assert!(!Gaps::from_cache(&Cache::default(), &licenses).certified_empty());
+        assert!(cache_for_owner(17, Cache { owner: (1 << 32) | 17, ..Default::default() }).is_none());
+        assert!(cache_for_owner(17, Cache::default()).is_none());
+        assert!(cache_for_owner(17, Cache { owner: 17, ..Default::default() }).is_some());
+    }
+
+    #[test]
+    fn package_rows_need_explicit_valid_appids() {
+        let mut body = vec![1, 0, 0, 0];
+        body.extend_from_slice(b"\x001\x00\x00appids\x00\x08\x08\x08");
+        assert_eq!(decode_package_apps(&body), Some(vec![]));
+        let mut body = vec![1, 0, 0, 0];
+        body.extend_from_slice(b"\x001\x00\x00appids\x00\x010\x00440\x00\x08\x08\x08");
+        assert_eq!(decode_package_apps(&body), Some(vec![440]));
+        let mut invalid = vec![1, 0, 0, 0];
+        invalid.extend_from_slice(b"\x001\x00\x00appids\x00\x010\x00bad\x00\x08\x08\x08");
+        assert_eq!(decode_package_apps(&invalid), None);
+        assert_eq!(decode_package_apps(&body[..body.len()-3]), None);
+        assert_eq!(decode_package_apps(b"\x01\x00\x00\x00\x001\x00\x08\x08"), None);
+        assert_eq!(decode_package_apps(b"\x01\x00\x00\x00\x08"), None);
     }
 
     #[test]

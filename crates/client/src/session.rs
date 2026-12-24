@@ -5225,9 +5225,22 @@ async fn online(
                     }
                 }
             },
-            Some((catalog_generation, pics::Catalog { apps, gaps })) = apps_rx.recv() => {
-                if st.link != Link::Online || !st.cache_refresh.received(catalog_generation) {
+            Some((catalog_generation, pics::Catalog { apps, gaps, checkpoint, withdrawn })) = apps_rx.recv() => {
+                if st.link != Link::Online || !st.cache_refresh.accepts(catalog_generation) {
                     continue;
+                }
+                if !gaps.is_empty() {
+                    // Keep the same-account preview rather than replacing it with
+                    // sparse data. A proven withdrawal still cannot launch.
+                    st.apps.retain(|id, _| !withdrawn.contains(id));
+                    tracing::warn!("PICS catalog incomplete; keeping previous library and checkpoint");
+                    continue;
+                }
+                if !st.cache_refresh.received(catalog_generation) {
+                    continue;
+                }
+                if let Some(checkpoint) = checkpoint {
+                    checkpoint.publish();
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
@@ -5778,8 +5791,12 @@ impl Online {
         match p.emsg {
             emsg::CLIENT_LICENSE_LIST => {
                 let list: CMsgClientLicenseList = p.body()?;
-                let accepted = list.eresult() == eresult::OK;
+                // A malformed successful list cannot certify missing licenses.
+                let accepted = list.eresult() == eresult::OK
+                    && list.licenses.iter().all(|license| license.package_id.is_some());
                 let catalog_generation = self.cache_refresh.begin(accepted);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                { self.apps_fresh = false; }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if self.held.begin_catalog_refresh(&mut self.apps_fresh, &mut self.downloads_restored) {
                     self.publish_held(sink);
@@ -5797,9 +5814,10 @@ impl Online {
                     .map(|l| (l.package_id(), l.access_token()))
                     .collect();
                 sink(Event::Licenses { count: licenses.len() });
+                let previous = self.apps.keys().copied().collect();
                 let (conn, tx, sink, me) = (self.conn.clone(), apps_tx.clone(), sink.clone(), self.me);
                 tokio::spawn(async move {
-                    match pics::resolve(&conn, &licenses, &created, me).await {
+                    match pics::resolve(&conn, &licenses, &created, me, previous).await {
                         Ok(catalog) => {
                             let _ = tx.send((catalog_generation, catalog));
                         }

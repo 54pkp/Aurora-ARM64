@@ -236,7 +236,7 @@ pub fn save_account(cache: &AccountCache) {
     }
 }
 
-fn can_replace(cache: &AccountCache, text: &str) -> bool {
+fn can_replace(cache: &AccountCache, text: &str, certified_empty: bool) -> bool {
     // Ownership is the full id, not the 32-bit directory name. Check just
     // the header on regular refreshes without allocating another library.
     #[derive(Deserialize)]
@@ -244,13 +244,14 @@ fn can_replace(cache: &AccountCache, text: &str) -> bool {
 
     if cache.apps.is_empty() {
         return decode_account(cache.steam_id, text).is_some_and(|old|
-            old.matches_name(&cache.account) && old.apps.is_empty() && old.saved <= cache.saved);
+            old.matches_name(&cache.account) && (certified_empty || old.apps.is_empty())
+                && old.saved <= cache.saved);
     }
     text.trim_start().starts_with('{') && serde_json::from_str::<Owner>(text).is_ok_and(|old|
         old.steam_id == cache.steam_id && cache.matches_name(&old.account) && old.saved <= cache.saved)
 }
 
-fn snapshot_number() -> u64 {
+pub(super) fn snapshot_number() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -266,7 +267,7 @@ pub(super) fn save_online_snapshot(cache: AccountCache, gaps: std::sync::Arc<cra
     tokio::task::spawn_blocking(move || save_confirmed_account(&cache, order, &gaps));
 }
 
-fn publish_in_order(
+pub(super) fn publish_in_order(
     published: &mut BTreeMap<SteamId, u64>,
     owner: SteamId,
     order: u64,
@@ -299,7 +300,7 @@ fn save_confirmed_account_at(
     publish_in_order(writes, cache.steam_id, order, || {
         match std::fs::read_to_string(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(text) if can_replace(cache, &text) => {
+            Ok(text) if can_replace(cache, &text, gaps.certified_empty()) => {
                 // Check under the existing publication lock, including delayed
                 // writes for persona updates after a partial catalog refresh.
                 if !gaps.is_empty() && !decode_account(cache.steam_id, &text)
@@ -337,9 +338,13 @@ impl CacheRefresh {
         self.turn
     }
 
+    pub(super) fn accepts(&self, turn: u64) -> bool {
+        self.turn == turn && self.accepted && !self.ready
+    }
+
     pub(super) fn received(&mut self, turn: u64) -> bool {
         // Ignore late responses without revoking a newer successful refresh.
-        if self.turn != turn || !self.accepted || self.ready {
+        if !self.accepts(turn) {
             return false;
         }
         self.ready = true;
@@ -418,13 +423,30 @@ mod account_cache_tests {
         let empty = decode_account(OWNER, &row.to_string()).unwrap();
         row["apps"] = json!([{"app_id":42, "name":"Example", "kind":"game", "launch":[]}]);
         let full = decode_account(OWNER, &row.to_string()).unwrap();
-        assert!(!can_replace(&empty, &row.to_string()));
-        assert!(can_replace(&full, &row.to_string()));
+        assert!(!can_replace(&empty, &row.to_string(), false));
+        assert!(can_replace(&empty, &row.to_string(), true));
+        assert!(can_replace(&full, &row.to_string(), false));
         for (field, value) in [("steam_id", json!(OWNER + (1 << 32))), ("account", json!("Other")), ("saved", json!(3))] {
             let mut previous = row.clone();
             previous[field] = value;
-            assert!(!can_replace(&full, &previous.to_string()));
+            assert!(!can_replace(&full, &previous.to_string(), false));
+            assert!(!can_replace(&empty, &previous.to_string(), true));
         }
+    }
+
+    #[test]
+    fn withholding_a_partial_does_not_mark_the_catalog_ready() {
+        let mut gate = CacheRefresh::default();
+        let old = gate.begin(true);
+        let turn = gate.begin(true);
+        assert!(!gate.accepts(old));
+        assert!(gate.accepts(turn));
+        assert!(!gate.can_publish(true));
+        assert!(gate.received(turn));
+        assert!(gate.can_publish(true));
+        assert!(!gate.accepts(turn));
+        gate.disconnected();
+        assert!(!gate.can_publish(true));
     }
 
     #[test]
