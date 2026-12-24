@@ -16,6 +16,7 @@ pub(crate) const SORT_KEY: &str = "Sort by:|steam_capture_footer";
 #[derive(Clone, Copy)]
 pub(crate) enum Legend {
     Controller,
+    DeckHome,
     KeyboardLibrary,
     KeyboardNavigation,
 }
@@ -24,6 +25,7 @@ impl Legend {
     pub(crate) fn family(self) -> GlyphFamily {
         match self {
             Self::Controller => GlyphFamily::Xbox,
+            Self::DeckHome => GlyphFamily::SteamDeck,
             Self::KeyboardLibrary | Self::KeyboardNavigation => GlyphFamily::Keyboard,
         }
     }
@@ -93,28 +95,59 @@ pub(crate) fn paint(p: &Painter, bar: Rect, legend: Legend, language: Lang, dpr:
     // Every coordinate remains in CSS units until the single raster transform.
     let inset = 12.0 + 0.014 * bar.width();
     match legend {
-        Legend::Controller => controller(p, bar, inset, language),
+        Legend::Controller | Legend::DeckHome => controller(p, bar, inset, language, legend),
         Legend::KeyboardLibrary | Legend::KeyboardNavigation => {
             keyboard(p, bar, inset, legend, language, dpr)
         }
     }
 }
 
-fn controller(p: &Painter, bar: Rect, inset: f32, language: Lang) {
+fn controller(p: &Painter, bar: Rect, inset: f32, language: Lang, legend: Legend) {
+    let deck = matches!(legend, Legend::DeckHome);
     let menu = label(p, language, "Menu");
     let cy = bar.center().y + 0.75;
     let draw_badge = |glyph, x, size| {
         let rect = Rect::from_min_size(pos2(x, cy - size * 0.5), vec2(size, size));
         // The captured controller uses neutral white badges. Do not change
         // live palette choices or substitute text for the actual glyphs.
-        paint_glyph(
-            p,
-            rect,
-            glyph,
-            GlyphFamily::Xbox,
-            GlyphStyle::OdinFooterLight,
-            1.0,
-        );
+        if deck {
+            match glyph {
+                SteamGlyph::FaceConfirm | SteamGlyph::FaceBack => {
+                    p.circle_filled(rect.center(), size * 0.44, Color32::WHITE);
+                    p.text(rect.center(), egui::Align2::CENTER_CENTER,
+                        if glyph == SteamGlyph::FaceConfirm { "A" } else { "B" },
+                        FontId::new(13.0, FontFamily::Name("bold".into())), KEY_INK);
+                }
+                SteamGlyph::XboxStart => {
+                    let pill = Rect::from_center_size(rect.center(), vec2(size, 13.0));
+                    p.rect_filled(pill, 7, Color32::WHITE);
+                    for y in [-2.7, 0.0, 2.7] {
+                        let c = rect.center() + vec2(0.0, y);
+                        p.line_segment([c - vec2(4.3, 0.0), c + vec2(4.3, 0.0)],
+                            egui::Stroke::new(1.3, KEY_INK));
+                    }
+                }
+                SteamGlyph::XboxGuide => {
+                    // Steam's crank silhouette, kept entirely in the Deck
+                    // circle; the generic text pill overflows this 25pt cell.
+                    let c = rect.center();
+                    let r = size * 0.44;
+                    let joint = c + r * vec2(-0.24, 0.25);
+                    let wheel = c + r * vec2(0.32, -0.30);
+                    p.circle_filled(c, r, Color32::WHITE);
+                    p.line_segment([c + r * vec2(-0.88, -0.09), joint],
+                        egui::Stroke::new(0.20*r, KEY_INK));
+                    p.line_segment([joint, wheel], egui::Stroke::new(0.25*r, KEY_INK));
+                    p.circle_filled(joint, 0.20*r, KEY_INK);
+                    p.circle_filled(wheel, 0.31*r, KEY_INK);
+                    p.circle_filled(wheel, 0.18*r, Color32::WHITE);
+                    p.circle_filled(wheel, 0.11*r, KEY_INK);
+                }
+                _ => unreachable!("Home Deck capture has four known controls"),
+            }
+        } else {
+            paint_glyph(p, rect, glyph, GlyphFamily::Xbox, GlyphStyle::OdinFooterLight, 1.0);
+        }
     };
     let mut right = bar.right() - inset;
     let mut trailing = Vec::new();
@@ -152,7 +185,7 @@ fn keyboard(p: &Painter, bar: Rect, inset: f32, legend: Legend, language: Lang, 
             ("Esc", BACK_KEY),
         ],
         Legend::KeyboardNavigation => &[("Enter", "Select"), ("Esc", BACK_KEY)],
-        Legend::Controller => unreachable!("controller legend uses its own layout"),
+        Legend::Controller | Legend::DeckHome => unreachable!("controller legend uses its own layout"),
     };
 
     let keycap = |cap| layout(p, cap, KEY_INK, 0.0, Some(20.4));

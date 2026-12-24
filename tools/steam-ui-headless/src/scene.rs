@@ -147,6 +147,9 @@ impl Scene {
             _ => PageChrome::Home,
         };
         let home = page == PageChrome::Home;
+        let measured_home = self == Self::HomeRecentsTextured
+            && canvas.footer_css.is_some()
+            && home_captured_slots.is_some();
         let opaque = page == PageChrome::Settings;
         let chrome = Some(page);
         let top = header_height(screen, scale);
@@ -165,6 +168,9 @@ impl Scene {
         ) {
             if let (Self::HomeRecentsTextured, Some(focused)) = (self, home_focus) {
                 paint_bound_home(p, screen, canvas, textures, focused, home_captured_slots.as_ref());
+                if measured_home {
+                    paint_captured_home_labels(p, screen, canvas, language);
+                }
             } else {
                 let textured = matches!(self, Self::HomeRecentsTextured | Self::HomeMainMenu);
                 if textured {
@@ -255,14 +261,20 @@ impl Scene {
                 state.page_title = None;
                 withhold_unverified_settings_status(&mut state, &mut layout);
             }
-            paint_top_bar_chrome(
-                &p.with_clip_rect(layout.bar_rect),
-                &layout,
-                &state,
-                scale,
-                chrome,
-            );
-            if let Some(avatar) = avatar.filter(|_| layout.avatar_rect.is_positive()) {
+            if measured_home {
+                // The captured Home is at scroll zero: continuous artwork
+                // attenuation through the 40pt chrome, not a 40pt black strip.
+                paint_captured_home_status(p, screen, canvas, avatar);
+            } else {
+                paint_top_bar_chrome(
+                    &p.with_clip_rect(layout.bar_rect),
+                    &layout,
+                    &state,
+                    scale,
+                    chrome,
+                );
+            }
+            if let Some(avatar) = avatar.filter(|_| !measured_home && layout.avatar_rect.is_positive()) {
                 let p = p.with_clip_rect(layout.bar_rect);
                 image_cover(
                     &p,
@@ -283,6 +295,7 @@ impl Scene {
             let p = p.with_clip_rect(bar);
             let reference = canvas.footer_css.is_some();
             let legend = match self {
+                Self::HomeRecentsTextured if measured_home => Some(Legend::DeckHome),
                 Self::HomeRecentsTextured | Self::HomeFooter => Some(Legend::Controller),
                 Self::LibraryChrome => Some(Legend::KeyboardLibrary),
                 Self::DetailChrome | Self::SettingsChrome => Some(Legend::KeyboardNavigation),
@@ -291,6 +304,11 @@ impl Scene {
             // Library/Detail/Settings gold layouts were captured after keyboard input;
             // Home was controller-driven. Do not infer the input from output pixels.
             if let Some(legend) = legend.filter(|_| reference) {
+                if measured_home {
+                    // Take the already-composited body only. Then apply the
+                    // existing half-black bar and paint the legend above it.
+                    crate::home_capture::mark_footer_backdrop(&p, bar);
+                }
                 paint_footer_chrome_for_home(
                     &p,
                     bar,
@@ -683,15 +701,22 @@ fn paint_bound_home(
     use crate::fixture::{COVER_COUNT, HOME_FOCUS_HEADER_INDEX, HOME_HERO_INDEX};
 
     let hero = snapshot_rect(screen, canvas, [-32.0, -32.0, 1446.5, 760.0]);
-    image_cover(p, hero, HOME_HERO_INDEX, textures[HOME_HERO_INDEX].size());
-    let fade = snapshot_rect(screen, canvas, [0.0, 120.0, 1353.5, 610.0]);
-    w::gradient(
-        p,
-        fade,
-        Color32::TRANSPARENT,
-        Color32::from_rgb(14, 20, 27),
-        false,
-    );
+    let measured = captured_slots.is_some() && canvas.footer_css.is_some();
+    if measured {
+        let stage = Rect::from_min_max(screen.min, pos2(screen.right(),
+            screen.bottom() - 50.0 * snapshot_scale(canvas)));
+        if let Some(mesh) = crate::home_capture::big_art_mesh(
+            crate::fixture::id(HOME_HERO_INDEX), textures[HOME_HERO_INDEX].size(), hero, stage,
+        ) {
+            p.add(mesh);
+        }
+    } else {
+        image_cover(p, hero, HOME_HERO_INDEX, textures[HOME_HERO_INDEX].size());
+        let fade = snapshot_rect(screen, canvas, [0.0, 120.0, 1353.5, 610.0]);
+        w::gradient(
+            p, fade, Color32::TRANSPARENT, Color32::from_rgb(14, 20, 27), false,
+        );
+    }
 
     // Captured positions are valid only for the matching AppID order and focus.
     // An unstaged slot never paints pixels and never shifts a neighboring card.
@@ -724,7 +749,7 @@ fn paint_bound_home(
             },
             bound_capsule_tint(selected),
         );
-        if selected {
+        if selected && !measured {
             p.rect_stroke(
                 rect,
                 0,
@@ -744,6 +769,49 @@ fn paint_bound_home(
             paint_card(index, packed_x);
             packed_x += if index == focused { 485.0 } else { 156.5 };
         }
+    }
+}
+
+fn paint_captured_home_labels(p: &Painter, screen: Rect, canvas: CaptureCanvas, language: Lang) {
+    // Exact captured AppID/order is already required for home_captured_slots.
+    // Do not import real play duration, friends counts, or account names.
+    let s = snapshot_scale(canvas);
+    let title = snapshot_rect(screen, canvas, [29.5, 636.5, 477.5, 20.5]);
+    paint::line(p, title.left_center(), Align2::LEFT_CENTER, "VVVVVV",
+        w::font_bold(15.0 * s), SpPalette::HIGH_EMPHASIS, title.width());
+    let items = match language {
+        Lang::SimplifiedChinese => [(558.5, "\u{65b0}\u{60c5}\u{62a5}\u{901f}\u{9012}"), (665.0, "\u{597d}\u{53cb}"), (770.0, "\u{63a8}\u{8350}")],
+        _ => [(558.5, "What's New"), (665.0, "Friends"), (770.0, "Recommended")],
+    };
+    for (x, label) in items {
+        let cell = snapshot_rect(screen, canvas, [x, 682.0, 96.0, 26.0]);
+        paint::line(p, cell.left_center(), Align2::LEFT_CENTER, label,
+            w::font_semibold(12.5 * s), SpPalette::FIELD_LABEL, cell.width());
+    }
+}
+
+fn paint_captured_home_status(
+    p: &Painter, screen: Rect, canvas: CaptureCanvas, avatar: Option<&crate::FixtureTexture>,
+) {
+    // Observed stable control cells, not observed device values. Unknown
+    // network/charging/download and time remain absent, not synthetic status.
+    let rect = |r| snapshot_rect(screen, canvas, r);
+    let bar = rect([0.0, 0.0, 1353.5, 40.0]);
+    let p = p.with_clip_rect(bar);
+    let search = rect([1014.0, 11.0, 18.0, 18.0]);
+    let s = snapshot_scale(canvas);
+    let x = search.center().x - s;
+    let y = search.center().y - s;
+    let ink = SpPalette::HIGH_EMPHASIS;
+    let stroke = Stroke::new(2.3 * s, ink);
+    p.circle_stroke(pos2(x, y), 5.4 * s, stroke);
+    p.line_segment([pos2(x + 4.0*s, y + 4.0*s), pos2(x + 7.2*s, y + 7.2*s)], stroke);
+    let settings = rect([1050.0, 10.0, 20.0, 20.0]);
+    p.text(settings.center(), Align2::CENTER_CENTER, icons::GEAR,
+        FontId::proportional(18.0 * s), ink);
+    if let Some(avatar) = avatar {
+        image_cover(&p, rect([1301.5, 4.0, 32.0, 32.0]),
+            crate::fixture::AVATAR_INDEX, avatar.size());
     }
 }
 

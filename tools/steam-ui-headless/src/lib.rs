@@ -5,6 +5,7 @@ mod capture_footer;
 mod capture_viewport;
 mod controller_full;
 mod fixture;
+mod home_capture;
 mod library_capture;
 #[allow(dead_code)]
 mod scene;
@@ -268,8 +269,8 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// Accept only in-order meshes with the font atlas or the explicit fixture ID.
-    /// Unknown textures and paint callbacks never silently become white.
+    /// Accept in-order known textures and the private Home material marker.
+    /// No user-defined callback is invoked by render-only mode.
     fn from_primitives(
         primitives: &[ClippedPrimitive],
         atlas: &TexturePixels,
@@ -286,9 +287,22 @@ impl Frame {
             primitive,
         } in primitives
         {
-            let Primitive::Mesh(mesh) = primitive else {
-                return Err("paint callbacks are unsupported in render-only mode");
-            };
+            if let Primitive::Callback(mark) = primitive {
+                if !mark.callback.is::<home_capture::FooterBackdrop>() {
+                    return Err("paint callbacks are unsupported in render-only mode");
+                }
+                // Marker payload is only a type tag. There is no executable
+                // callback; coverage is clipped and the backdrop stays local.
+                let r = mark.rect.intersect(*clip_rect);
+                if r.is_finite() && r.is_positive() {
+                    home_capture::blur_footer(
+                        &mut rgba, WIDTH, HEIGHT,
+                        Rect::from_min_max(r.min * dpr, r.max * dpr), dpr,
+                    );
+                }
+                continue;
+            }
+            let Primitive::Mesh(mesh) = primitive else { unreachable!() };
             let atlas_mesh = mesh.texture_id == TextureId::Managed(0);
             let texture = match mesh.texture_id {
                 TextureId::Managed(0) => atlas,
