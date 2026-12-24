@@ -379,8 +379,17 @@ impl CustomGame {
     }
 
     fn normalize(&mut self) {
-        self.exe = self.exe.trim().trim_matches('"').to_owned();
-        self.start_dir = self.start_dir.trim().trim_matches('"').to_owned();
+        fn strip_balanced_quotes(s: &str) -> String {
+            let trimmed = s.trim();
+            for q in ['"', '\''] {
+                if let Some(inner) = trimmed.strip_prefix(q).and_then(|rest| rest.strip_suffix(q)) {
+                    return inner.to_owned();
+                }
+            }
+            trimmed.to_owned()
+        }
+        self.exe = strip_balanced_quotes(&self.exe);
+        self.start_dir = strip_balanced_quotes(&self.start_dir);
         self.name = self.name.trim().to_owned();
     }
 }
@@ -417,14 +426,10 @@ struct PluginShortcutEntry {
 
 impl PluginShortcutEntry {
     fn key(&self) -> egui::Id {
-        egui::Id::unique((
-            "aurora-plugin-shortcut",
-            self.owner,
-            self.shortcut.app_id,
-            &self.shortcut.exe,
-            &self.shortcut.launch_options,
-            &self.shortcut.start_dir,
-        ))
+        // `app_id` (> 0x8000_0000) is unique per owner in `decky-shortcuts/`, so
+        // live updates to exe/launch_options/start_dir keep selection, focus,
+        // and running-process tracking stable without restarting Aurora.
+        egui::Id::unique(("aurora-plugin-shortcut", self.owner, self.shortcut.app_id))
     }
 
     fn display_name(&self) -> String {
@@ -448,13 +453,17 @@ struct PluginShortcutFileStamp {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
 }
 
 impl PluginShortcutFileStamp {
-    fn probe(config_root: &std::path::Path, owner: SteamId) -> Self {
-        let tag = local::shortcuts::plugin_shortcut_owner_tag(owner);
-        let path = config_root.join("decky-shortcuts").join(format!("{tag}.json"));
-        match std::fs::symlink_metadata(&path) {
+    fn probe_path(path: &std::path::Path) -> Self {
+        match std::fs::symlink_metadata(path) {
             Ok(meta) => {
                 #[cfg(unix)]
                 use std::os::unix::fs::MetadataExt;
@@ -466,6 +475,12 @@ impl PluginShortcutFileStamp {
                     dev: meta.dev(),
                     #[cfg(unix)]
                     ino: meta.ino(),
+                    #[cfg(unix)]
+                    mtime_nsec: meta.mtime_nsec(),
+                    #[cfg(unix)]
+                    ctime: meta.ctime(),
+                    #[cfg(unix)]
+                    ctime_nsec: meta.ctime_nsec(),
                 }
             }
             Err(_) => Self {
@@ -476,8 +491,46 @@ impl PluginShortcutFileStamp {
                 dev: 0,
                 #[cfg(unix)]
                 ino: 0,
+                #[cfg(unix)]
+                mtime_nsec: 0,
+                #[cfg(unix)]
+                ctime: 0,
+                #[cfg(unix)]
+                ctime_nsec: 0,
             },
         }
+    }
+
+    fn probe(config_root: &std::path::Path, owner: SteamId) -> Self {
+        let tag = local::shortcuts::plugin_shortcut_owner_tag(owner);
+        let path = config_root.join("decky-shortcuts").join(format!("{tag}.json"));
+        Self::probe_path(&path)
+    }
+
+    fn probe_vdf(steam_root: &std::path::Path, account_id: u32) -> Self {
+        if account_id == 0 || steam_root.as_os_str().is_empty() {
+            return Self {
+                exists: false,
+                len: 0,
+                modified: None,
+                #[cfg(unix)]
+                dev: 0,
+                #[cfg(unix)]
+                ino: 0,
+                #[cfg(unix)]
+                mtime_nsec: 0,
+                #[cfg(unix)]
+                ctime: 0,
+                #[cfg(unix)]
+                ctime_nsec: 0,
+            };
+        }
+        let path = steam_root
+            .join("userdata")
+            .join(account_id.to_string())
+            .join("config")
+            .join("shortcuts.vdf");
+        Self::probe_path(&path)
     }
 }
 
@@ -489,6 +542,14 @@ struct PluginShortcutCache {
     last_loaded: Option<std::time::Instant>,
     entries: Vec<PluginShortcutEntry>,
     config_root_override: Option<PathBuf>,
+    /// Read-only snapshot of this account's Steam `shortcuts.vdf` app IDs and
+    /// `steam_root`, used to deterministically resolve `app_id` collisions in
+    /// favor of Steam's VDF (even before import) and resolve `userdata/.../grid/`.
+    vdf_owner: Option<SteamId>,
+    vdf_steam_root: Option<PathBuf>,
+    vdf_stamp: Option<PluginShortcutFileStamp>,
+    vdf_last_checked: Option<std::time::Instant>,
+    vdf_app_ids: HashSet<u32>,
     /// Optional per-account local custom cover overrides for plugin shortcuts
     /// (stored in memory only; never mutates `shortcuts.vdf` or plugin JSON).
     custom_covers: HashMap<(SteamId, u32), Option<String>>,
@@ -1126,6 +1187,14 @@ impl Extension for Library {
             }
             None => {
                 let parsed: Option<AppId> = arg.and_then(|a| a.parse().ok());
+                if parsed.is_some_and(|id| id > 0x8000_0000)
+                    && let Some(owner) = self.active_shortcut_owner()
+                {
+                    self.sync_plugin_shortcuts_live(owner, true);
+                    if let Some(steam_root) = self.plugin_shortcuts.vdf_steam_root.clone() {
+                        self.sync_vdf_shortcut_context(owner, &steam_root, true);
+                    }
+                }
                 let plugin_key = parsed.and_then(|id| {
                     self.visible_plugin_shortcuts_for(self.active_shortcut_owner())
                         .find(|e| e.shortcut.app_id == id)
@@ -1280,6 +1349,7 @@ impl Extension for Library {
                 if *steam_id != 0 && ctx.state.account != "demo" {
                     self.migrate_legacy_shortcuts(*steam_id);
                     self.sync_plugin_shortcuts_live(*steam_id, true);
+                    self.sync_vdf_shortcut_context(*steam_id, &ctx.local.steam_root, true);
                 } else {
                     self.clear_plugin_shortcuts();
                 }
@@ -1633,6 +1703,8 @@ impl Extension for Library {
         self.plugin_shortcuts.stamp = None;
         self.plugin_shortcuts.last_checked = None;
         self.plugin_shortcuts.last_loaded = None;
+        self.plugin_shortcuts.vdf_stamp = None;
+        self.plugin_shortcuts.vdf_last_checked = None;
         self.importing = None;
         self.importing_rx = None;
         self.collections = saved.collections;
@@ -3252,12 +3324,12 @@ impl Library {
     }
 
     fn read_account_shortcuts(root: &std::path::Path, id: u32) -> Vec<local::shortcuts::Shortcut> {
-        // The generic local reader falls back to other accounts if this file is absent.
+        // Strictly scoped to this single account via `Some(id)` (no fallback to
+        // other accounts, symlink-safe, and bounded by MAX_SHORTCUT_VDF_BYTES).
         if id == 0 || root.as_os_str().is_empty() {
             return Vec::new();
         }
-        let file = root.join("userdata").join(id.to_string()).join("config/shortcuts.vdf");
-        std::fs::read(file).map(|bytes| local::shortcuts::parse(&bytes)).unwrap_or_default()
+        local::shortcuts::load(root, Some(id))
     }
 
     fn account_shortcuts(ctx: &Ctx) -> Vec<local::shortcuts::Shortcut> {
@@ -3278,6 +3350,9 @@ impl Library {
         let owner = self.active_shortcut_owner();
         let before = self.custom.len();
         for s in picks {
+            if s.exe.trim().is_empty() {
+                continue;
+            }
             if self.custom.iter().any(|c| self.shortcut_owned_by(c, owner) && c.already_imported(&s)) {
                 continue;
             }
@@ -3803,6 +3878,8 @@ impl Library {
         self.plugin_shortcuts.stamp = None;
         self.plugin_shortcuts.last_checked = None;
         self.plugin_shortcuts.last_loaded = None;
+        self.plugin_shortcuts.vdf_stamp = None;
+        self.plugin_shortcuts.vdf_last_checked = None;
     }
 
     fn clear_plugin_shortcuts(&mut self) {
@@ -3811,6 +3888,11 @@ impl Library {
         self.plugin_shortcuts.last_checked = None;
         self.plugin_shortcuts.last_loaded = None;
         self.plugin_shortcuts.entries.clear();
+        self.plugin_shortcuts.vdf_owner = None;
+        self.plugin_shortcuts.vdf_steam_root = None;
+        self.plugin_shortcuts.vdf_stamp = None;
+        self.plugin_shortcuts.vdf_last_checked = None;
+        self.plugin_shortcuts.vdf_app_ids.clear();
         self.plugin_selected = None;
     }
 
@@ -3826,21 +3908,11 @@ impl Library {
             self.clear_plugin_shortcuts();
             return;
         }
-        let mut seen_ids = HashSet::new();
-        let mut entries = Vec::new();
-        for (shortcut, origin) in snapshot {
-            let valid_origin = matches!(
-                &origin,
-                local::shortcuts::ShortcutOrigin::Plugin { source_plugin, .. } if !source_plugin.is_empty()
-            );
-            if !valid_origin
-                || shortcut.app_id <= 0x8000_0000
-                || shortcut.name.trim().is_empty()
-                || shortcut.exe.trim().is_empty()
-                || !seen_ids.insert(shortcut.app_id)
-            {
-                continue;
-            }
+        let filtered = local::shortcuts::filter_plugin_shortcuts_against_vdf(&[], snapshot);
+        let mut seen_ids = HashSet::with_capacity(filtered.len());
+        let mut entries = Vec::with_capacity(filtered.len());
+        for (shortcut, origin) in filtered {
+            seen_ids.insert(shortcut.app_id);
             entries.push(PluginShortcutEntry { owner, shortcut, origin });
         }
         self.plugin_shortcuts.owner = Some(owner);
@@ -3889,10 +3961,74 @@ impl Library {
         if !force && !owner_changed && self.plugin_shortcuts.stamp.as_ref() == Some(&stamp) && !revalidate {
             return;
         }
-        let loaded = local::shortcuts::load_plugin_shortcuts(&root, owner);
+        let dirs = directories::BaseDirs::new();
+        let loaded = match local::shortcuts::try_load_plugin_shortcuts(
+            &root,
+            owner,
+            dirs.as_ref().map(|d| d.home_dir()),
+        ) {
+            Ok(rows) => rows,
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::Unsupported {
+                    tracing::warn!(
+                        kind = ?err.kind(),
+                        "Plugin shortcuts store malformed or unreadable; failing closed without affecting user shortcuts"
+                    );
+                }
+                Vec::new()
+            }
+        };
         self.apply_plugin_shortcuts_snapshot(owner, loaded);
         self.plugin_shortcuts.stamp = Some(stamp);
         self.plugin_shortcuts.last_loaded = Some(now);
+    }
+
+    fn sync_vdf_shortcut_context(&mut self, owner: SteamId, steam_root: &std::path::Path, force: bool) {
+        let account_id = owner as u32;
+        if owner == 0 || account_id == 0 || steam_root.as_os_str().is_empty() {
+            self.plugin_shortcuts.vdf_owner = None;
+            self.plugin_shortcuts.vdf_steam_root = None;
+            self.plugin_shortcuts.vdf_stamp = None;
+            self.plugin_shortcuts.vdf_last_checked = None;
+            self.plugin_shortcuts.vdf_app_ids.clear();
+            return;
+        }
+        let context_changed = self.plugin_shortcuts.vdf_owner != Some(owner)
+            || self.plugin_shortcuts.vdf_steam_root.as_deref() != Some(steam_root);
+        let now = std::time::Instant::now();
+        if !force
+            && !context_changed
+            && self
+                .plugin_shortcuts
+                .vdf_last_checked
+                .is_some_and(|at| now.duration_since(at) < PLUGIN_SHORTCUT_POLL_INTERVAL)
+        {
+            return;
+        }
+        let stamp = PluginShortcutFileStamp::probe_vdf(steam_root, account_id);
+        self.plugin_shortcuts.vdf_last_checked = Some(now);
+        if !force && !context_changed && self.plugin_shortcuts.vdf_stamp.as_ref() == Some(&stamp) {
+            return;
+        }
+        let ids: HashSet<u32> = if stamp.exists {
+            Self::read_account_shortcuts(steam_root, account_id)
+                .into_iter()
+                .filter_map(|s| (s.app_id != 0).then_some(s.app_id))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        self.plugin_shortcuts.vdf_owner = Some(owner);
+        self.plugin_shortcuts.vdf_steam_root = Some(steam_root.to_path_buf());
+        self.plugin_shortcuts.vdf_stamp = Some(stamp);
+        self.plugin_shortcuts.vdf_app_ids = ids;
+        if let Some(selected) = self.plugin_selected
+            && !self
+                .visible_plugin_shortcuts_for(self.active_shortcut_owner())
+                .any(|entry| entry.key() == selected)
+        {
+            self.plugin_selected = None;
+        }
     }
 
     fn sync_plugin_shortcuts_for_ctx(&mut self, ctx: &Ctx, force: bool) {
@@ -3913,17 +4049,23 @@ impl Library {
             return;
         }
         self.sync_plugin_shortcuts_live(owner, force);
+        self.sync_vdf_shortcut_context(owner, &ctx.local.steam_root, force);
     }
 
     fn visible_plugin_shortcuts_for(&self, owner: Option<SteamId>) -> impl Iterator<Item = &PluginShortcutEntry> + '_ {
         let active_owner = owner.filter(|&id| id != 0);
         let matches_owner = active_owner.is_some() && self.plugin_shortcuts.owner == active_owner;
+        let check_vdf_ids = active_owner.is_some() && self.plugin_shortcuts.vdf_owner == active_owner;
         self.plugin_shortcuts.entries.iter().filter(move |entry| {
             if !matches_owner || Some(entry.owner) != active_owner {
                 return false;
             }
-            // User-created or VDF-imported shortcuts always remain user-controlled
-            // and take precedence over a plugin shortcut sharing an app ID or target.
+            // Steam's `shortcuts.vdf` (even prior to import) and user-created
+            // Aurora shortcuts always take deterministic precedence over a
+            // plugin shortcut sharing an app ID or target.
+            if check_vdf_ids && self.plugin_shortcuts.vdf_app_ids.contains(&entry.shortcut.app_id) {
+                return false;
+            }
             !self.custom.iter().any(|c| {
                 self.shortcut_owned_by(c, active_owner)
                     && (c.steam_app_id == Some(entry.shortcut.app_id) || c.already_imported(&entry.shortcut))
@@ -3965,13 +4107,21 @@ impl Library {
         let from_icon = local::shortcuts::resolve_cover_url(
             (!entry.shortcut.icon.trim().is_empty()).then_some(entry.shortcut.icon.as_str()),
         );
+        let from_grid = from_icon.or_else(|| {
+            let root = self
+                .plugin_shortcuts
+                .vdf_steam_root
+                .as_deref()
+                .filter(|_| self.plugin_shortcuts.vdf_owner == Some(entry.owner))?;
+            local::shortcuts::resolve_grid_cover_url(root, entry.owner as u32, entry.shortcut.app_id)
+        });
         #[cfg(not(test))]
         {
-            from_icon.or_else(|| props::custom_art(entry.shortcut.app_id, "capsule"))
+            from_grid.or_else(|| props::custom_art(entry.shortcut.app_id, "capsule"))
         }
         #[cfg(test)]
         {
-            from_icon
+            from_grid
         }
     }
 
@@ -10740,6 +10890,417 @@ mod w93_a2_plugin_shortcut_tests {
             assert_eq!(library.shortcut_count(), 0);
             assert!(library.shortcut_rows(&ctx).is_empty());
             assert!(library.resolve_shortcut_launch_by_app_id(EMU_APP_ID).is_none());
+        }
+
+        assert_eq!(std::fs::read(&vdf_path).unwrap(), vdf_bytes);
+    }
+}
+
+#[cfg(test)]
+mod w95_a2_plugin_shortcut_hardening_tests {
+    use super::*;
+
+    fn sample_vdf(app_id: u32, name: &str, exe: &str) -> Vec<u8> {
+        let mut bytes = b"\x00shortcuts\x00\x000\x00\x02appid\x00".to_vec();
+        bytes.extend_from_slice(&app_id.to_le_bytes());
+        for (k, v) in [
+            ("AppName", name),
+            ("Exe", exe),
+            ("StartDir", "/synthetic-vdf"),
+            ("LaunchOptions", "--from-vdf"),
+        ] {
+            bytes.push(0x01);
+            bytes.extend_from_slice(k.as_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(v.as_bytes());
+            bytes.push(0);
+        }
+        bytes.extend_from_slice(&[0x08, 0x08, 0x08]);
+        bytes
+    }
+
+    fn plugin_row(
+        app_id: u32,
+        name: &str,
+        exe: &str,
+        start_dir: &str,
+        launch_options: &str,
+        icon: &str,
+        plugin: &str,
+    ) -> (local::shortcuts::Shortcut, local::shortcuts::ShortcutOrigin) {
+        (
+            local::shortcuts::Shortcut {
+                name: name.into(),
+                exe: exe.into(),
+                start_dir: start_dir.into(),
+                launch_options: launch_options.into(),
+                icon: icon.into(),
+                hidden: false,
+                app_id,
+            },
+            local::shortcuts::ShortcutOrigin::Plugin {
+                source_plugin: plugin.into(),
+                desktop_entry: String::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn w95_a2_melonds_and_android_apk_add_update_remove_reloads_live_without_mutating_vdf() {
+        const RAW_ACCT: u32 = 95_000_101;
+        const VDF_APP_ID: u32 = 0x8f00_0001;
+        const MELONDS_ID: u32 = 0x8f00_0010;
+        const ANDROID_APK_ID: u32 = 0x8f00_0020;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("userdata").join(RAW_ACCT.to_string()).join("config");
+        let grid_dir = cfg_dir.join("grid");
+        std::fs::create_dir_all(&grid_dir).unwrap();
+        let vdf_path = cfg_dir.join("shortcuts.vdf");
+        let original_vdf = sample_vdf(VDF_APP_ID, "User VDF Game", "/synthetic/vdf-game");
+        std::fs::write(&vdf_path, &original_vdf).unwrap();
+        let original_mtime = std::fs::metadata(&vdf_path).unwrap().modified().unwrap();
+
+        let melonds_icon = dir.path().join("melonDS_icon.png");
+        let apk_grid_art = grid_dir.join(format!("{ANDROID_APK_ID}p.png"));
+        std::fs::write(&melonds_icon, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&apk_grid_art, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        client::set_app_proton(MELONDS_ID, None);
+        client::set_app_proton(ANDROID_APK_ID, Some("lepton_armada".into()));
+
+        let owner = model::account_to_steam_id(RAW_ACCT);
+        let mut state = client::State::default();
+        let login = client::Event::LoggedIn { steam_id: owner, account: "acct_w95_live".into() };
+        state.apply(&login);
+        let local = local::LocalState {
+            steam_root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+
+        let mut library = Library::default();
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.on_event(&login, &mut ctx);
+        }
+        // Drain initial LoggedIn commands (LoadSteamCollections / LoadPlayerGames)
+        // so the RunGame assertion below verifies zero Steam Command::Launch emissions.
+        while commands.try_recv().is_ok() {}
+
+        // 1. Add melonDS (Armada Emulation) + Android .apk (Armada Store, compat_tool = lepton_armada).
+        library.apply_plugin_shortcuts_snapshot(
+            owner,
+            vec![
+                plugin_row(
+                    MELONDS_ID,
+                    "melonDS",
+                    "/synthetic-nonexistent/Applications/melonDS (ARM64).AppImage",
+                    "/synthetic-nonexistent/Applications",
+                    r#"MANGOHUD=1 %command% "/sd/roms/nds/Mario Kart DS (USA).nds""#,
+                    &melonds_icon.to_string_lossy(),
+                    "Armada Emulation",
+                ),
+                plugin_row(
+                    ANDROID_APK_ID,
+                    "agy-test-android-v1",
+                    "/synthetic-nonexistent/armada/com.example.agy_test/app-v1.apk",
+                    "/synthetic-nonexistent/armada/com.example.agy_test",
+                    "LEPTON_RES=1080p %command% --android",
+                    "",
+                    "Armada Store",
+                ),
+            ],
+        );
+
+        let melonds_key_v1 = library.resolve_shortcut_launch_by_app_id(MELONDS_ID).unwrap().key;
+        let apk_key_v1 = library.resolve_shortcut_launch_by_app_id(ANDROID_APK_ID).unwrap().key;
+        library.plugin_selected = Some(apk_key_v1);
+
+        {
+            let ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            let rows = library.shortcut_rows(&ctx);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].name, "melonDS");
+            assert!(rows[0].custom_cover.as_deref().is_some_and(|u| u.ends_with("melonDS_icon.png")));
+            assert_eq!(rows[1].name, "agy-test-android-v1");
+            // Empty `icon` falls back cleanly to Steam's `userdata/<acct>/config/grid/<appid>p.png`.
+            assert!(
+                rows[1]
+                    .custom_cover
+                    .as_deref()
+                    .is_some_and(|u| u.ends_with(&format!("{ANDROID_APK_ID}p.png"))),
+                "expected Steam grid portrait fallback, got {:?}",
+                rows[1].custom_cover
+            );
+        }
+
+        // 2. Update both shortcuts in place (e.g. melonDS args changed, APK replaced v1 -> v2):
+        //    keys and `plugin_selected` stay stable across live reload without restarting Aurora!
+        library.apply_plugin_shortcuts_snapshot(
+            owner,
+            vec![
+                plugin_row(
+                    MELONDS_ID,
+                    "melonDS",
+                    "/synthetic-nonexistent/Applications/melonDS (ARM64).AppImage",
+                    "/synthetic-nonexistent/Applications",
+                    r#"MANGOHUD=1 %command% "/sd/roms/nds/Pokemon Platinum (USA).nds""#,
+                    &melonds_icon.to_string_lossy(),
+                    "Armada Emulation",
+                ),
+                plugin_row(
+                    ANDROID_APK_ID,
+                    "agy-test-android-v2",
+                    "/synthetic-nonexistent/armada/com.example.agy_test/app-v2.apk",
+                    "/synthetic-nonexistent/armada/com.example.agy_test",
+                    "LEPTON_RES=1440p %command% --android --v2",
+                    "",
+                    "Armada Store",
+                ),
+            ],
+        );
+
+        let melonds_v2 = library.resolve_shortcut_launch_by_app_id(MELONDS_ID).unwrap();
+        let apk_v2 = library.resolve_shortcut_launch_by_app_id(ANDROID_APK_ID).unwrap();
+        assert_eq!(melonds_v2.key, melonds_key_v1, "update must keep stable key");
+        assert_eq!(apk_v2.key, apk_key_v1, "update must keep stable key");
+        assert_eq!(library.plugin_selected, Some(apk_key_v1), "selection must survive live update");
+        assert_eq!(
+            melonds_v2.launch_options,
+            r#"MANGOHUD=1 %command% "/sd/roms/nds/Pokemon Platinum (USA).nds""#
+        );
+        assert_eq!(apk_v2.exe, "/synthetic-nonexistent/armada/com.example.agy_test/app-v2.apk");
+        assert_eq!(apk_v2.launch_options, "LEPTON_RES=1440p %command% --android --v2");
+        assert_eq!(apk_v2.compat_tool.as_deref(), Some("lepton_armada"));
+
+        // RunGame routes updated Android .apk shortcut through launch_shortcut (never Steam Command::Launch).
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.run_main_action(&mut ctx, ANDROID_APK_ID);
+        }
+        assert!(commands.try_recv().is_err());
+        assert!(actions.iter().any(|a| matches!(a, extensions::Action::Toast(msg) if !msg.is_empty())));
+
+        // 3. Remove Android .apk shortcut live: disappears cleanly, clears selection, preserves melonDS.
+        library.apply_plugin_shortcuts_snapshot(
+            owner,
+            vec![plugin_row(
+                MELONDS_ID,
+                "melonDS",
+                "/synthetic-nonexistent/Applications/melonDS (ARM64).AppImage",
+                "/synthetic-nonexistent/Applications",
+                r#"MANGOHUD=1 %command% "/sd/roms/nds/Pokemon Platinum (USA).nds""#,
+                &melonds_icon.to_string_lossy(),
+                "Armada Emulation",
+            )],
+        );
+        assert_eq!(library.shortcut_count(), 1);
+        assert!(library.plugin_selected.is_none());
+        assert!(library.resolve_shortcut_launch_by_app_id(ANDROID_APK_ID).is_none());
+        assert!(library.resolve_shortcut_launch_by_app_id(MELONDS_ID).is_some());
+
+        // RunGame after RemoveShortcut fails closed: emits no Steam launch and no stale shortcut launch.
+        actions.clear();
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.run_main_action(&mut ctx, ANDROID_APK_ID);
+        }
+        assert!(commands.try_recv().is_err());
+        assert!(actions.is_empty());
+
+        // Steam's shortcuts.vdf remains completely untouched.
+        assert_eq!(std::fs::read(&vdf_path).unwrap(), original_vdf);
+        assert_eq!(std::fs::metadata(&vdf_path).unwrap().modified().unwrap(), original_mtime);
+
+        client::set_app_proton(ANDROID_APK_ID, None);
+    }
+
+    #[test]
+    fn w95_a2_unimported_vdf_appid_collision_suppresses_plugin_deterministically_and_guards_empty_exe() {
+        const RAW_ACCT: u32 = 95_000_202;
+        const VDF_APP_ID: u32 = 0x8f00_0201;
+        const PLUGIN_OK_ID: u32 = 0x8f00_0202;
+
+        let dir = tempfile::tempdir().unwrap();
+        let vdf_path = dir
+            .path()
+            .join("userdata")
+            .join(RAW_ACCT.to_string())
+            .join("config")
+            .join("shortcuts.vdf");
+        std::fs::create_dir_all(vdf_path.parent().unwrap()).unwrap();
+        let original_vdf = sample_vdf(VDF_APP_ID, "Unimported Steam Shortcut", "/synthetic/vdf-only");
+        std::fs::write(&vdf_path, &original_vdf).unwrap();
+
+        let owner = model::account_to_steam_id(RAW_ACCT);
+        let mut state = client::State::default();
+        let login = client::Event::LoggedIn { steam_id: owner, account: "acct_w95_collide".into() };
+        state.apply(&login);
+        let local = local::LocalState {
+            steam_root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+
+        let mut library = Library::default();
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.on_event(&login, &mut ctx);
+        }
+
+        // Notice VDF_APP_ID is NOT imported into `library.custom`, yet it exists in `shortcuts.vdf`.
+        // A plugin shortcut colliding with VDF_APP_ID must STILL yield deterministically to VDF.
+        library.apply_plugin_shortcuts_snapshot(
+            owner,
+            vec![
+                plugin_row(
+                    VDF_APP_ID,
+                    "Hijack Attempt",
+                    "/synthetic/hijack.apk",
+                    "",
+                    "",
+                    "",
+                    "Armada Store",
+                ),
+                plugin_row(
+                    PLUGIN_OK_ID,
+                    "Legit Android App",
+                    "/synthetic/legit.apk",
+                    "/synthetic",
+                    "%command% --android",
+                    "",
+                    "Armada Store",
+                ),
+            ],
+        );
+
+        assert_eq!(library.shortcut_count(), 1);
+        assert!(library.resolve_shortcut_launch_by_app_id(VDF_APP_ID).is_none());
+        assert_eq!(
+            library.resolve_shortcut_launch_by_app_id(PLUGIN_OK_ID).unwrap().exe,
+            "/synthetic/legit.apk"
+        );
+
+        // Guard against empty-exe imports and single-quoted manual path normalization.
+        assert_eq!(
+            library.import_shortcuts(vec![local::shortcuts::Shortcut {
+                name: "Blank Exe".into(),
+                exe: "   ".into(),
+                ..Default::default()
+            }]),
+            0
+        );
+        let idx = library
+            .save_shortcut(CustomGame {
+                name: "Single Quoted APK".into(),
+                exe: "'/home/armada/My Apps/demo.apk'".into(),
+                start_dir: "'/home/armada/My Apps'".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(library.custom[idx].exe, "/home/armada/My Apps/demo.apk");
+        assert_eq!(library.custom[idx].start_dir, "/home/armada/My Apps");
+        assert!(library
+            .save_shortcut(CustomGame {
+                name: "Quoted Empty".into(),
+                exe: "''".into(),
+                ..Default::default()
+            })
+            .is_err());
+
+        assert_eq!(std::fs::read(&vdf_path).unwrap(), original_vdf);
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[test]
+    fn w95_a2_malformed_owner_json_fails_closed_without_dropping_user_shortcuts_and_recovers_live() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const RAW_ACCT: u32 = 95_000_303;
+        const MELONDS_ID: u32 = 0x8f00_0301;
+        let owner = model::account_to_steam_id(RAW_ACCT);
+        let tag = local::shortcuts::plugin_shortcut_owner_tag(owner);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store_dir = dir.path().join("decky-shortcuts");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let vdf_path = dir
+            .path()
+            .join("userdata")
+            .join(RAW_ACCT.to_string())
+            .join("config")
+            .join("shortcuts.vdf");
+        std::fs::create_dir_all(vdf_path.parent().unwrap()).unwrap();
+        let vdf_bytes = sample_vdf(0x8d00_0303, "Existing User VDF", "/synthetic/user-vdf");
+        std::fs::write(&vdf_path, &vdf_bytes).unwrap();
+
+        let json_path = store_dir.join(format!("{tag}.json"));
+        let write_raw = |body: &str| {
+            let tmp = store_dir.join(format!("{tag}.json.tmp"));
+            std::fs::write(&tmp, body).unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::rename(&tmp, &json_path).unwrap();
+        };
+
+        // Start with malformed JSON in owner's decky-shortcuts file.
+        write_raw("{corrupt json");
+
+        let mut library = Library::default();
+        library.set_plugin_shortcuts_config_root(dir.path().to_path_buf());
+        let mut state = client::State::default();
+        let login = client::Event::LoggedIn { steam_id: owner, account: "acct_w95_malformed".into() };
+        state.apply(&login);
+        let local = local::LocalState {
+            steam_root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.on_event(&login, &mut ctx);
+            let discovered = library.steam_shortcuts(&ctx);
+            assert_eq!(library.import_shortcuts(vec![discovered[0].0.clone()]), 1);
+            // Malformed plugin JSON failed closed while user's VDF shortcut remains intact.
+            assert_eq!(library.shortcut_count(), 1);
+            let rows = library.shortcut_rows(&ctx);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, "Existing User VDF");
+        }
+
+        // Repair the owner JSON with a valid melonDS shortcut and open via NavigateApp arg:
+        // Library::on_navigate immediately force-reloads and selects it without restarting Aurora!
+        write_raw(&format!(
+            r#"{{"format":1,"owner_tag":"{tag}","records":[{{"appid":{MELONDS_ID},"plugin":"Armada Emulation","source_plugin":"Armada Emulation","name":"melonDS","exe":"/home/armada/Applications/melonDS.AppImage","start_dir":"/home/armada/Applications","launch_options":"--fullscreen","icon":"","desktop_entry":""}}]}}"#
+        ));
+        library.on_navigate("library", Some(&MELONDS_ID.to_string()));
+        assert!(library.plugin_selected.is_some());
+        assert_eq!(library.shortcut_count(), 2);
+
+        // Corrupting the file again drops only the plugin shortcut, keeping the user VDF shortcut intact.
+        write_raw(r#"{"format":999,"owner_tag":"wrong","records":[]}"#);
+        {
+            let ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.sync_plugin_shortcuts_for_ctx(&ctx, true);
+            assert_eq!(library.shortcut_count(), 1);
+            assert!(library.plugin_selected.is_none());
+            assert_eq!(library.shortcut_rows(&ctx)[0].name, "Existing User VDF");
         }
 
         assert_eq!(std::fs::read(&vdf_path).unwrap(), vdf_bytes);

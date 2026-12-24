@@ -387,6 +387,38 @@ pub fn validate_user_desktop_entry(home: &Path, desktop_entry: &str) -> Option<P
     { let _ = (home, desktop_entry); None }
 }
 
+/// Filter plugin-projected shortcuts against Steam/user `shortcuts.vdf` rows so
+/// duplicate `app_id` collisions are resolved deterministically in favor of
+/// Steam/user rows, without ever mutating `vdf_shortcuts` or any file on disk.
+///
+/// Unattributed rows, non-shortcut IDs (`<= 0x8000_0000`), empty names/exes,
+/// and duplicate plugin `app_id`s (after the first valid entry) are dropped.
+pub fn filter_plugin_shortcuts_against_vdf(
+    vdf_shortcuts: &[Shortcut],
+    plugin_shortcuts: Vec<(Shortcut, ShortcutOrigin)>,
+) -> Vec<(Shortcut, ShortcutOrigin)> {
+    let vdf_ids: std::collections::HashSet<u32> = vdf_shortcuts
+        .iter()
+        .filter_map(|s| (s.app_id != 0).then_some(s.app_id))
+        .collect();
+    let mut seen_plugin_ids = std::collections::HashSet::new();
+    plugin_shortcuts
+        .into_iter()
+        .filter(|(shortcut, origin)| {
+            let valid_origin = matches!(
+                origin,
+                ShortcutOrigin::Plugin { source_plugin, .. } if !source_plugin.is_empty()
+            );
+            valid_origin
+                && shortcut.app_id > 0x8000_0000
+                && !shortcut.name.trim().is_empty()
+                && !shortcut.exe.trim().is_empty()
+                && !vdf_ids.contains(&shortcut.app_id)
+                && seen_plugin_ids.insert(shortcut.app_id)
+        })
+        .collect()
+}
+
 /// Read one account's private, metadata-only projection. No VDF discovery, no
 /// account enumeration, no store creation, no fallback to another account.
 pub fn load_plugin_shortcuts(config_root: &Path, owner_steam_id: u64) -> Vec<(Shortcut, ShortcutOrigin)> {
@@ -1088,6 +1120,40 @@ pub fn resolve_cover_url(stored: Option<&str>) -> Option<String> {
     Some(path_to_file_url(&path))
 }
 
+/// Read-only, symlink-safe lookup of Steam's per-account custom grid cover art
+/// under `<steam_root>/userdata/<account_id>/config/grid/` for `app_id`.
+///
+/// Prefers portrait capsule art (`{app_id}p.{png,jpg,jpeg,webp}`) and falls
+/// back to standard grid art (`{app_id}.{png,jpg,jpeg,webp}`). Never mutates
+/// Steam's `userdata/` or `shortcuts.vdf`.
+pub fn resolve_grid_cover_url(steam_root: &Path, account_id: u32, app_id: u32) -> Option<String> {
+    if account_id == 0 || app_id == 0 || steam_root.as_os_str().is_empty() {
+        return None;
+    }
+    let plain_dir = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_dir() && !crate::is_symlink_or_reparse(&meta))
+    };
+    let userdata = steam_root.join("userdata");
+    let account = userdata.join(account_id.to_string());
+    let config = account.join("config");
+    let grid = config.join("grid");
+    if !plain_dir(&userdata) || !plain_dir(&account) || !plain_dir(&config) || !plain_dir(&grid) {
+        return None;
+    }
+    const GRID_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+    for suffix in ["p", ""] {
+        for ext in GRID_EXTS {
+            let candidate = grid.join(format!("{app_id}{suffix}.{ext}"));
+            let Ok(meta) = std::fs::symlink_metadata(&candidate) else { continue };
+            if meta.is_file() && !crate::is_symlink_or_reparse(&meta) {
+                return Some(path_to_file_url(&candidate));
+            }
+        }
+    }
+    None
+}
+
 /// Outcome of an idempotent non-Steam / APK shortcut upsert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpsertOutcome {
@@ -1478,7 +1544,11 @@ impl ShortcutVdfEntry {
             }
             None => return Err("invalid or empty shortcut executable"),
         };
-        if exe_clean.is_empty() || exe_clean.starts_with('"') || exe_clean.ends_with('"') {
+        if exe_clean.is_empty()
+            || exe_clean.starts_with('"')
+            || exe_clean.ends_with('"')
+            || (exe_clean.contains('"') && exe_clean.starts_with('\''))
+        {
             return Err("invalid or empty shortcut executable");
         }
         let start_dir_clean = unquote(&shortcut.start_dir);
@@ -3291,5 +3361,349 @@ mod tests {
         assert!(super::plugin_fields::validate_launch_options_strict(non_7_word_opts).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w95_a2_emulation_melonds_and_android_apk_command_icon_grid_and_quoting_roundtrip() {
+        use super::{
+            Shortcut, ShortcutVdf, ShortcutVdfEntry,
+            plugin_fields::{
+                validate_exe, validate_icon, validate_launch_options_for_mode,
+                validate_launch_options_strict, validate_start_dir,
+            },
+            resolve_cover_url, resolve_grid_cover_url,
+        };
+
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("aurora-w95-a2-grid-{}-{nonce}", std::process::id()));
+        let grid_dir = dir.join("userdata").join("4242").join("config").join("grid");
+        let icons_dir = dir.join("icons");
+        std::fs::create_dir_all(&grid_dir).unwrap();
+        std::fs::create_dir_all(&icons_dir).unwrap();
+
+        let melonds_icon = icons_dir.join("melonDS (NDS).png");
+        let apk_grid_portrait = grid_dir.join("2147551234p.png");
+        let apk_grid_landscape = grid_dir.join("2147551235.jpg");
+        std::fs::write(&melonds_icon, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&apk_grid_portrait, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&apk_grid_landscape, b"\xff\xd8\xff\xe0").unwrap();
+
+        // 1. Armada Emulation (melonDS) + Armada Store (Android .apk) field validation & %command% parity.
+        let melonds_exe = "/home/armada/Applications/melonDS (ARM64).AppImage";
+        let melonds_dir = "/home/armada/Applications";
+        let melonds_opts = r#"MANGOHUD=1 /usr/libexec/armada/armada-game-launch %command% "/run/media/mmcblk0p1/Emulation/roms/nds/Mario Kart DS (USA).nds""#;
+        let apk_exe = "/home/armada/.local/share/armada-store/apps/com.example.agy_test/App (v1.2).apk";
+        let apk_dir = "/home/armada/.local/share/armada-store/apps/com.example.agy_test";
+        let apk_opts = "LEPTON_RES=1080p %command% --android --package com.example.agy_test";
+
+        assert_eq!(validate_exe(melonds_exe).as_deref(), Some(melonds_exe));
+        assert_eq!(validate_start_dir(melonds_dir).as_deref(), Some(melonds_dir));
+        assert_eq!(validate_start_dir("/home/armada/Applications/").as_deref(), Some(melonds_dir));
+        assert_eq!(validate_launch_options_for_mode(melonds_opts, false).as_deref(), Some(melonds_opts));
+        assert!(validate_launch_options_strict(melonds_opts).is_none());
+
+        assert_eq!(validate_exe(apk_exe).as_deref(), Some(apk_exe));
+        assert_eq!(validate_start_dir(apk_dir).as_deref(), Some(apk_dir));
+        assert_eq!(validate_launch_options_for_mode(apk_opts, false).as_deref(), Some(apk_opts));
+        assert!(validate_launch_options_strict(apk_opts).is_none());
+        assert_eq!(
+            validate_icon("/home/armada/.local/share/Steam/userdata/4242/config/grid/2147551234p.png").as_deref(),
+            Some("/home/armada/.local/share/Steam/userdata/4242/config/grid/2147551234p.png")
+        );
+
+        // 2. Custom icon + Steam grid cover URL resolution (portrait preferred over landscape).
+        let icon_url = resolve_cover_url(Some(&melonds_icon.to_string_lossy())).expect("icon url");
+        assert!(
+            icon_url.starts_with("file:///") && icon_url.contains("melonDS%20%28NDS%29.png"),
+            "unexpected icon_url: {icon_url}"
+        );
+        let portrait_url = resolve_grid_cover_url(&dir, 4242, 2147551234).expect("portrait grid");
+        assert!(portrait_url.ends_with("2147551234p.png"), "got {portrait_url}");
+        let landscape_url = resolve_grid_cover_url(&dir, 4242, 2147551235).expect("landscape grid");
+        assert!(landscape_url.ends_with("2147551235.jpg"), "got {landscape_url}");
+        assert_eq!(resolve_grid_cover_url(&dir, 4242, 2147551299), None);
+        assert_eq!(resolve_grid_cover_url(&dir, 0, 2147551234), None);
+        assert_eq!(resolve_grid_cover_url(&dir, 4242, 0), None);
+        assert_eq!(resolve_grid_cover_url(std::path::Path::new(""), 4242, 2147551234), None);
+
+        // 3. Binary VDF serialization/parsing preserves Android/non-Windows paths, %command%, and icon paths
+        //    without quoting corruption or empty-exe slips.
+        let mut doc = ShortcutVdf::empty();
+        let melonds = Shortcut {
+            name: "melonDS".into(),
+            exe: melonds_exe.into(),
+            start_dir: melonds_dir.into(),
+            launch_options: melonds_opts.into(),
+            icon: melonds_icon.to_string_lossy().into_owned(),
+            hidden: false,
+            app_id: 2147551233,
+        };
+        let apk = Shortcut {
+            name: "agy-test-android".into(),
+            exe: apk_exe.into(),
+            start_dir: apk_dir.into(),
+            launch_options: apk_opts.into(),
+            icon: apk_grid_portrait.to_string_lossy().into_owned(),
+            hidden: false,
+            app_id: 2147551234,
+        };
+        doc.upsert(&melonds, &["Armada Emulation", "NDS"]).unwrap();
+        doc.upsert(&apk, &["Armada Store", "Android"]).unwrap();
+
+        let reparsed = super::parse(&doc.to_bytes());
+        assert_eq!(reparsed, vec![melonds.clone(), apk.clone()]);
+        assert_eq!(reparsed[0].exe, melonds_exe);
+        assert_eq!(reparsed[0].launch_options, melonds_opts);
+        assert_eq!(reparsed[1].exe, apk_exe);
+        assert_eq!(reparsed[1].launch_options, apk_opts);
+        assert_eq!(reparsed[1].icon, apk_grid_portrait.to_string_lossy());
+
+        // 4. Empty-exe and malformed/ambiguous quote inputs fail closed without mutating the store.
+        for bad_exe in ["", "   ", "\"\"", "''", "\"   \"", "\"/opt/unclosed", "\"'mixed\"quote\""] {
+            let bad = Shortcut {
+                name: "Bad".into(),
+                exe: bad_exe.into(),
+                ..Default::default()
+            };
+            assert!(
+                ShortcutVdfEntry::from_shortcut(&bad, &[]).is_err(),
+                "expected rejection for exe={bad_exe:?}"
+            );
+            assert!(
+                doc.upsert(&bad, &[]).is_err(),
+                "upsert must fail closed for exe={bad_exe:?}"
+            );
+        }
+        assert_eq!(doc.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w95_a2_vdf_vs_plugin_appid_collision_is_deterministic_and_preserves_vdf() {
+        use super::{Shortcut, ShortcutOrigin, filter_plugin_shortcuts_against_vdf};
+
+        let vdf_rows = vec![
+            Shortcut {
+                name: "User VDF Title".into(),
+                exe: "/home/deck/games/user.sh".into(),
+                start_dir: "/home/deck/games".into(),
+                launch_options: "--user".into(),
+                icon: "".into(),
+                hidden: false,
+                app_id: 0x8d00_1001,
+            },
+            Shortcut {
+                name: "User No-ID Entry".into(),
+                exe: "/home/deck/games/noid.sh".into(),
+                app_id: 0,
+                ..Default::default()
+            },
+        ];
+
+        let plugin_origin = |plugin: &str| ShortcutOrigin::Plugin {
+            source_plugin: plugin.into(),
+            desktop_entry: String::new(),
+        };
+
+        let plugin_rows = vec![
+            // Collides with VDF app_id 0x8d00_1001 -> must be dropped in favor of VDF.
+            (
+                Shortcut {
+                    name: "Colliding Plugin".into(),
+                    exe: "/home/deck/collide.apk".into(),
+                    app_id: 0x8d00_1001,
+                    ..Default::default()
+                },
+                plugin_origin("Armada Store"),
+            ),
+            // Valid Armada Emulation melonDS entry -> survives.
+            (
+                Shortcut {
+                    name: "melonDS".into(),
+                    exe: "/home/deck/Applications/melonDS.AppImage".into(),
+                    start_dir: "/home/deck/Applications".into(),
+                    launch_options: "MANGOHUD=1 %command% --fullscreen".into(),
+                    icon: "/home/deck/icons/melonds.png".into(),
+                    hidden: false,
+                    app_id: 0x8d00_2001,
+                },
+                plugin_origin("Armada Emulation"),
+            ),
+            // Duplicate plugin app_id 0x8d00_2001 -> first valid entry wins deterministically.
+            (
+                Shortcut {
+                    name: "melonDS Duplicate".into(),
+                    exe: "/home/deck/Applications/melonDS2.AppImage".into(),
+                    app_id: 0x8d00_2001,
+                    ..Default::default()
+                },
+                plugin_origin("Armada Emulation"),
+            ),
+            // Valid Armada Store Android .apk entry -> survives.
+            (
+                Shortcut {
+                    name: "agy-test-apk".into(),
+                    exe: "/home/deck/Armada/agy-test.apk".into(),
+                    start_dir: "/home/deck/Armada".into(),
+                    launch_options: "LEPTON_RES=1080p %command% --android".into(),
+                    icon: "/home/deck/icons/apk.png".into(),
+                    hidden: false,
+                    app_id: 0x8d00_2002,
+                },
+                plugin_origin("Armada Store"),
+            ),
+            // Empty exe -> dropped.
+            (
+                Shortcut {
+                    name: "Empty Exe".into(),
+                    exe: "   ".into(),
+                    app_id: 0x8d00_2003,
+                    ..Default::default()
+                },
+                plugin_origin("Armada Store"),
+            ),
+            // Unattributed origin -> dropped.
+            (
+                Shortcut {
+                    name: "Unattributed".into(),
+                    exe: "/home/deck/unattr.sh".into(),
+                    app_id: 0x8d00_2004,
+                    ..Default::default()
+                },
+                ShortcutOrigin::Unattributed,
+            ),
+            // Non-shortcut app_id (<= 0x8000_0000) -> dropped.
+            (
+                Shortcut {
+                    name: "Steam Range Collide".into(),
+                    exe: "/home/deck/fake.sh".into(),
+                    app_id: 440,
+                    ..Default::default()
+                },
+                plugin_origin("Armada Store"),
+            ),
+        ];
+
+        let filtered = filter_plugin_shortcuts_against_vdf(&vdf_rows, plugin_rows);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].0.app_id, 0x8d00_2001);
+        assert_eq!(filtered[0].0.name, "melonDS");
+        assert_eq!(filtered[0].0.launch_options, "MANGOHUD=1 %command% --fullscreen");
+        assert_eq!(filtered[1].0.app_id, 0x8d00_2002);
+        assert_eq!(filtered[1].0.name, "agy-test-apk");
+        assert_eq!(filtered[1].0.exe, "/home/deck/Armada/agy-test.apk");
+        // VDF input remains untouched.
+        assert_eq!(vdf_rows[0].app_id, 0x8d00_1001);
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[test]
+    fn w95_a2_malformed_owner_plugin_json_fails_closed_without_dropping_other_owners_or_vdf() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "aurora-w95-a2-malformed-owner-{}-{nonce}",
+            std::process::id()
+        ));
+        let store_dir = root.join("decky-shortcuts");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let owner_a = 76561198000095001u64;
+        let owner_b = 76561198000095002u64;
+        let tag_a = super::plugin_shortcut_owner_tag(owner_a);
+        let tag_b = super::plugin_shortcut_owner_tag(owner_b);
+        let file_a = store_dir.join(format!("{tag_a}.json"));
+        let file_b = store_dir.join(format!("{tag_b}.json"));
+
+        let write_private = |path: &std::path::Path, bytes: &[u8]| {
+            std::fs::write(path, bytes).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+
+        // Write valid shortcuts for Owner B (Armada Emulation melonDS + Armada Store Android .apk).
+        let payload_b = serde_json::json!({
+            "format": 1,
+            "owner_tag": tag_b,
+            "records": [
+                {
+                    "appid": 0x8500_0001u32,
+                    "plugin": "Armada Emulation",
+                    "source_plugin": "Armada Emulation",
+                    "name": "melonDS",
+                    "exe": "/home/armada/Applications/melonDS.AppImage",
+                    "start_dir": "/home/armada/Applications",
+                    "launch_options": "MANGOHUD=1 %command% --fullscreen",
+                    "icon": "/home/armada/icons/melonds.png",
+                    "desktop_entry": ""
+                },
+                {
+                    "appid": 0x8500_0002u32,
+                    "plugin": "Armada Store",
+                    "source_plugin": "Armada Store",
+                    "name": "agy-test-android",
+                    "exe": "/home/armada/Armada/agy-test.apk",
+                    "start_dir": "/home/armada/Armada",
+                    "launch_options": "LEPTON_RES=1080p %command% --android",
+                    "icon": "/home/armada/icons/apk.png",
+                    "desktop_entry": ""
+                }
+            ]
+        });
+        write_private(&file_b, &serde_json::to_vec(&payload_b).unwrap());
+
+        // Also place an untouched Steam shortcuts.vdf for Owner A.
+        let vdf_a = root.join("userdata").join((owner_a as u32).to_string()).join("config").join("shortcuts.vdf");
+        std::fs::create_dir_all(vdf_a.parent().unwrap()).unwrap();
+        let vdf_bytes = sample();
+        std::fs::write(&vdf_a, &vdf_bytes).unwrap();
+
+        // Corrupt Owner A's JSON with several malformed payloads: each fails closed
+        // for Owner A while Owner B's shortcuts and Owner A's shortcuts.vdf survive intact.
+        let malformed_payloads = [
+            b"{not valid json".to_vec(),
+            serde_json::to_vec(&serde_json::json!({
+                "format": 1,
+                "owner_tag": tag_b, // mismatched owner tag
+                "records": []
+            }))
+            .unwrap(),
+            serde_json::to_vec(&serde_json::json!({
+                "format": 1,
+                "owner_tag": tag_a,
+                "records": [{
+                    "appid": 0x8500_0099u32,
+                    "plugin": "Armada Store",
+                    "source_plugin": "Armada Store",
+                    "name": "Empty Exe",
+                    "exe": "",
+                    "start_dir": "",
+                    "launch_options": "",
+                    "icon": "",
+                    "desktop_entry": ""
+                }]
+            }))
+            .unwrap(),
+        ];
+        for bad in malformed_payloads {
+            write_private(&file_a, &bad);
+            assert!(super::try_load_plugin_shortcuts_for_mode(&root, owner_a, Some(&root), false).is_err());
+            assert!(super::load_plugin_shortcuts(&root, owner_a).is_empty());
+
+            // Owner B's shortcuts are completely unaffected.
+            let loaded_b = super::try_load_plugin_shortcuts_for_mode(&root, owner_b, Some(&root), false).unwrap();
+            assert_eq!(loaded_b.len(), 2);
+            assert_eq!(loaded_b[0].0.name, "melonDS");
+            assert_eq!(loaded_b[1].0.name, "agy-test-android");
+
+            // Owner A's shortcuts.vdf is still readable and byte-identical.
+            assert_eq!(std::fs::read(&vdf_a).unwrap(), vdf_bytes);
+            assert_eq!(super::load(&root, Some(owner_a as u32)).len(), 2);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
