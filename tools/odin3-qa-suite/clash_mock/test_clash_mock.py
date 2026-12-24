@@ -8,6 +8,7 @@ import socket
 import threading
 import unittest
 from unittest.mock import patch
+from xml.etree import ElementTree
 from pathlib import Path
 
 from mock_clash import FAKE_TOKEN, HOST, MARKER, MockServer
@@ -34,7 +35,7 @@ class MockTest(unittest.TestCase):
             response = client.getresponse()
             self.assertEqual(response.getheader("X-Agy-Fixture"), MARKER)
             data = response.read()
-            if data and response.getheader("Content-Type") != "application/x-ndjson":
+            if data and response.getheader("Content-Type") == "application/json":
                 data = json.loads(data)
             return response.status, data
 
@@ -221,6 +222,74 @@ class MockTest(unittest.TestCase):
         for _ in range(6):
             self.assertEqual(self.request("POST", path, {"fixture": "beta"})[0], 201)
         self.assertEqual(self.request("POST", path, {"fixture": "beta"})[0], 400)
+
+    def test_geo_revision_uses_no_sources_and_resets(self):
+        path = "/__qa__/geo"
+        self.assertEqual(self.request("GET", path), (200, {"source": "fixture", "revision": 0}))
+        self.assertEqual(self.request("POST", path, auth=False)[0], 401)
+        self.assertEqual(self.request("POST", path, {"url": "https://example.invalid"})[0], 404)
+        self.assertEqual(self.request("GET", path)[1]["revision"], 0)
+        self.assertEqual(self.request("POST", path), (200, {"source": "fixture", "revision": 1}))
+        self.assertEqual(self.request("POST", "/__qa__/reset")[0], 204)
+        self.assertEqual(self.request("GET", path)[1]["revision"], 0)
+
+    def test_dav_round_trip_restores_synthetic_state_only(self):
+        dav = "/__qa__/dav/backup.json"
+        view = "/__qa__/backup/snapshot"
+        restore = "/__qa__/backup/restore"
+        status, listing = self.request("PROPFIND", "/__qa__/dav/")
+        self.assertEqual(status, 207)
+        self.assertEqual(ElementTree.fromstring(listing).findtext(".//{DAV:}href"), "/__qa__/dav/")
+        self.assertEqual(self.request("GET", dav)[0], 404)
+        self.assertEqual(self.request("POST", restore, {})[0], 404)
+        self.assertEqual(self.request("PATCH", "/__qa__/config", {"current": "beta"})[0], 204)
+        self.assertEqual(self.request("PATCH", "/configs", {"mode": "global"})[0], 204)
+        self.assertEqual(self.request("POST", "/__qa__/geo")[0], 200)
+        status, saved = self.request("GET", view)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.request("PUT", dav, saved)[0], 201)
+        self.assertEqual(self.request("PUT", dav, saved)[0], 204)
+        self.assertEqual(self.request("GET", dav), (200, saved))
+        status, discarded = self.request("POST", "/__qa__/subscriptions", {"fixture": "alpha"})
+        self.assertEqual(status, 201)
+        self.assertEqual(self.request("PATCH", "/__qa__/config", {"current": "alpha"})[0], 204)
+        self.assertEqual(self.request("PATCH", "/configs", {"mode": "direct"})[0], 204)
+        self.assertEqual(self.request("POST", "/__qa__/geo")[0], 200)
+        self.assertNotEqual(self.request("GET", view)[1], saved)
+        self.assertEqual(self.request("POST", restore, self.request("GET", dav)[1])[0], 204)
+        self.assertEqual(self.request("GET", view), (200, saved))
+        self.assertEqual(self.request("GET", "/configs")[1]["mode"], "global")
+        self.assertEqual(self.request("GET", "/__qa__/geo")[1]["revision"], 1)
+        self.assertEqual(self.request("GET", "/__qa__/state")[1]["config"]["current"], "beta")
+        self.assertFalse(self.request("GET", "/__qa__/state")[1]["config"]["allow_remote_access"])
+        _, fresh = self.request("POST", "/__qa__/subscriptions", {"fixture": "alpha"})
+        self.assertNotEqual(fresh["id"], discarded["id"])
+        self.assertEqual(self.request("POST", "/__qa__/reset")[0], 204)
+        self.assertEqual(self.request("GET", dav)[0], 404)
+
+    def test_bad_dav_requests_preserve_state_and_backup(self):
+        dav = "/__qa__/dav/backup.json"
+        view = "/__qa__/backup/snapshot"
+        restore = "/__qa__/backup/restore"
+        _, saved = self.request("GET", view)
+        self.assertEqual(self.request("PUT", dav, saved)[0], 201)
+        self.assertEqual(self.request("POST", "/__qa__/geo")[0], 200)
+        current = self.request("GET", view)
+        for method, path, body, auth, expected in (
+            ("PROPFIND", "/__qa__/dav/", None, False, 401),
+            ("PUT", dav, saved, False, 401),
+            ("GET", dav, None, False, 401),
+            ("POST", restore, saved, False, 401),
+            ("PUT", "/__qa__/dav/other.json", saved, True, 404),
+            ("PUT", dav, saved, True, 409),
+            ("POST", restore, current[1], True, 409),
+            ("POST", restore, {**saved, "controller": "external"}, True, 409),
+        ):
+            with self.subTest(method=method, path=path, expected=expected):
+                self.assertEqual(self.request(method, path, body, auth=auth)[0], expected)
+                self.assertEqual(self.request("GET", view), current)
+                self.assertEqual(self.request("GET", dav), (200, saved))
+        self.assertEqual(self.server.server_address, (HOST, self.port))
 
     def test_stream_snapshot_and_log_redaction(self):
         status, data = self.request("GET", "/logs?level=info")

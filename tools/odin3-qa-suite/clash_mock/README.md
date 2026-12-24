@@ -42,7 +42,11 @@ stopped controller endpoints return fixture 503, not a real service stop.
 | PATCH/DELETE /__qa__/subscriptions/{id} | Change name to a synthetic agy-* label or delete that entry. |
 | POST /__qa__/subscriptions/{id}/copy or /update | Copy to a fresh ID or increment revision without fetching. |
 | PUT /__qa__/subscriptions/order | JSON object with ids in a complete new permutation. |
-| POST /__qa__/reset | Empty object or no body restores initial in-memory state. |
+| GET/POST /__qa__/geo | Report or increment a fake revision; no fetch or file access. |
+| GET /__qa__/backup/snapshot | Project only synthetic mode, profile, subscriptions and geo revision. |
+| PROPFIND /__qa__/dav/; PUT/GET /__qa__/dav/backup.json | Empty-body collection probe; store the exact current projection as one fixed in-memory JSON object; download it. No arbitrary URLs, path writes, archives or real WebDAV credentials. |
+| POST /__qa__/backup/restore | Restore only the exact saved synthetic object. Wrong/missing objects leave state untouched. Listener, token and runtime connections are not restored. |
+| POST /__qa__/reset | Empty object or no body restores initial in-memory state and clears the mock backup. |
 
 Responses carry X-Agy-Fixture: agy-clash-mock. Controller paths align with
 the repository local-bridge fixtures for /version, /configs, /proxies,
@@ -86,8 +90,8 @@ already PASS. Fixture preparation only:
 | P01a.06 | API/stream shapes; real dashboard activation/return untested. |
 | P01a.07 | Negative external-access guard only, no positive LAN test. |
 | P01b.01–.06 | Fake import/edit/copy/order/update/delete; actual plugin RPC untested. |
-| P01b.07 | Unsupported: no geo-data downloads or updates. |
-| P01b.09–.10 | Unsupported: no WebDAV endpoint. Temp recreation is not product backup/restore. |
+| P01b.07 | Synthetic geo revision and reset; arbitrary source rejected; no actual geo download. |
+| P01b.09–.10 | Fixed-path local DAV-shaped probe/PUT/GET, exact synthetic restore and zero-mutation rejection; no real archive, plugin, server, or credentials. |
 
 The round-trip regression blocks controller reads and mode writes while
 the fixture core is stopped, then checks resumed mode, profile and
@@ -95,6 +99,13 @@ connections. Mixed invalid mutations must leave both views unchanged.
 Reset restores the complete synthetic state; the original owned config
 bytes are unchanged and the temporary root is removed. This exercises
 fixture endpoints only, not production plugin RPCs or authorization.
+
+The loopback backup sequence is GET snapshot, PROPFIND the fixed collection,
+PUT the snapshot, mutate synthetic state, GET the stored object and POST it
+to restore. The suite checks exact snapshot equality, actual readback of
+its fields, and unchanged state on missing, stale or unauthorized requests.
+The external-access item has denial coverage only; this suite never opens
+a LAN listener. All 15 rows above are preparation, not product PASS.
 
 No status changes for P01a.01, P01a.08 or P01b.08. Persistent streams,
 ping/pong, unlisted dashboard/provider endpoints, plugin reconnect/device

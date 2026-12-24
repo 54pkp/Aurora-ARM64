@@ -20,6 +20,16 @@ MODES = ("rule", "global", "direct")
 STREAMS = ("/traffic", "/memory", "/logs", "/connections")
 MAX_BODY = 4096
 MAX_SUBS = 8
+DAV_DIRECTORY = "/dav/"
+DAV_OBJECT = "/dav/backup.json"
+DAV_MULTISTATUS = (
+    b'<?xml version="1.0" encoding="utf-8"?>'
+    b'<D:multistatus xmlns:D="DAV:"><D:response>'
+    b'<D:href>/__qa__/dav/</D:href><D:propstat><D:prop>'
+    b'<D:resourcetype><D:collection/></D:resourcetype>'
+    b'</D:prop><D:status>HTTP/1.1 200 OK</D:status>'
+    b'</D:propstat></D:response></D:multistatus>'
+)
 
 
 class Problem(Exception):
@@ -39,6 +49,8 @@ class Fixture:
         self.connections = ["agy-connection-1", "agy-connection-2"]
         self.subscriptions = []
         self.serial = 0
+        self.geo_revision = 0
+        self.backup_bytes = None
         self.add("alpha")
         self.add("beta")
 
@@ -114,7 +126,44 @@ class Fixture:
             "/connections": [self.connection_view()],
         }[path]
 
+    def backup_view(self):
+        return {"format": "agy-clash-backup-v1", "mode": self.mode,
+                "current": self.profile, "geo_revision": self.geo_revision,
+                "subscriptions": self.subscriptions}
+
     def qa(self, method, path, body):
+        if path == "/geo" and method == "GET":
+            return 200, {"source": "fixture", "revision": self.geo_revision}
+        if path == "/geo" and method == "POST" and not body:
+            self.geo_revision += 1
+            return 200, {"source": "fixture", "revision": self.geo_revision}
+        if path == "/backup/snapshot" and method == "GET":
+            return 200, self.backup_view()
+        if path == DAV_DIRECTORY and method == "PROPFIND" and not body:
+            return 207, DAV_MULTISTATUS
+        if path == DAV_OBJECT and method == "PUT":
+            candidate = encode(self.backup_view(), sort_keys=True)
+            if encode(body, sort_keys=True) != candidate:
+                raise Problem(409, "snapshot is not current synthetic state")
+            status = 201 if self.backup_bytes is None else 204
+            # Keep one immutable, fixture-generated object; no paths or disk writes.
+            self.backup_bytes = candidate
+            return status, None
+        if ((path == DAV_OBJECT and method == "GET")
+                or (path == "/backup/restore" and method == "POST")):
+            if self.backup_bytes is None:
+                raise Problem(404, "synthetic backup is empty")
+            if method == "GET":
+                return 200, json.loads(self.backup_bytes)
+            if encode(body, sort_keys=True) != self.backup_bytes:
+                raise Problem(409, "backup does not match stored synthetic snapshot")
+            snapshot = json.loads(self.backup_bytes)
+            self.mode = snapshot["mode"]
+            self.profile = snapshot["current"]
+            self.geo_revision = snapshot["geo_revision"]
+            self.subscriptions = snapshot["subscriptions"]
+            # Preserve the ever-increasing allocation counter across restoration.
+            return 204, None
         if path == "/state" and method == "GET":
             return 200, {"mock": MARKER, "config": {
                 "status": self.running, "current": self.profile, "allow_remote_access": False,
@@ -172,8 +221,9 @@ class Fixture:
         raise Problem(404, "unsupported mock-only route")
 
 
-def encode(obj):
-    return json.dumps(obj, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+def encode(obj, *, sort_keys=False):
+    return json.dumps(obj, ensure_ascii=True, separators=(",", ":"),
+                      sort_keys=sort_keys).encode("ascii")
 
 
 class MockServer(ThreadingHTTPServer):
@@ -296,21 +346,25 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.reply(200, b"".join(encode(row) + b"\n" for row in rows), "application/x-ndjson")
                 return
-            body = self.payload() if self.command in ("POST", "PUT", "PATCH") else {}
+            body = self.payload() if self.command in ("POST", "PUT", "PATCH", "PROPFIND") else {}
             with fixture.lock:
                 if path.startswith("/__qa__/"):
                     status, obj = fixture.qa(self.command, path[len("/__qa__"):], body)
                 else:
                     status, obj = fixture.controller(self.command, path, body)
-                data = b"" if obj is None else encode(obj)
-            self.reply(status, data)
+                if isinstance(obj, bytes):
+                    data, content_type = obj, "application/xml; charset=utf-8"
+                else:
+                    data = b"" if obj is None else encode(obj)
+                    content_type = "application/json"
+            self.reply(status, data, content_type)
         except Problem as error:
             status, message = error.args
             self.reply(status, encode({"error": message}))
         except (ValueError, UnicodeError):
             self.reply(400, encode({"error": "invalid fixture request"}))
 
-    do_GET = do_PATCH = do_PUT = do_POST = do_DELETE = dispatch
+    do_GET = do_PATCH = do_PUT = do_POST = do_DELETE = do_PROPFIND = dispatch
 
 
 def main():
