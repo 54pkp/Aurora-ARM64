@@ -1491,11 +1491,25 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - WebDAV mock 仅 127.0.0.1:43231；44/44 checks true、ALL_OK。备份 PROPFIND 父目录+Basic→PUT 精确路径 201，zip 727 B 成员/CRC 匹配，500→(False, HTTP500)，空/非 http URL 拒绝且 0 HTTP、temp 清；恢复先停（fake）core→GET→3 成员精确换入/重载，404/非 zip/`../escape`/绝对路径/反斜杠路径全拒绝且原设置字节保留、无逃逸；外部开关 False→127.0.0.1:19090 / True→0.0.0.0:19090 / 再 False→回环，0 listener，secret/controller_port 非许可键拒绝。
 - 热切 wave67 PID1212818（sha 6c617c4e…）→ 强制还原 **wave42g PID1213733**；终审 **39/39 true ALL_OK=true**；DPU/LUT/enc35=0、VDF704/userdata4085/remote421/boot10/prod84/Sway 同；清理后 state Tab/Home focus c46e… clean；**SSoT 仍 723/845**。证据 `D:\Aurora-Tools\qa-evidence\qa-dsh75\SUMMARY.md`。
 
-## Wave 68 合入：Display 父入口局部基线 + Hidden/OSK Round10 F（已部署，QA pending）
+## Wave 68 合入：Display 父入口局部基线 + Hidden/OSK Round10 F（已部署，QA76 已回）
 
 - 按 lead 放行摘 **4 commits**：`a429ac90`→`4a19cc46`（measured CSS + unboosted CJK caption ink）、`0dcfc037`→`3f001323`（Display caption relative CSS baseline）、`5885c6b9`→`2ad8b5eb`（Hidden recovery paint 仍登记 available opener）、`759ec14b`→`560ab5fb`（OSK fallback activation frame 非交互，不重放旧 Enter）。`b8a66e09..560ab5fb` = **6 files +325/−47**，无 host 改动；gates 前另测 G5 子链 `4a19cc46→3f001323`。
 - RO 两路完成（Astra + Sol 独立复算）：`0dcfc037` 固定 button ROI 227×57 无 mask **1.318565193%**、card **0.131227244%**，同框 0mask，三代 ROI/哈希匹配，schema v2 独立匿名；3/3 已有二进制测试。**只把 Display 父入口局部基线纳入可冻结，不升整页/真实功能验收、不升 SSoT**；Internet 未动。
 - `w70b` 六门禁全 exit0（gate1 15.65s、gate3 53.47s；余 .37/.49/.78s）；**steam-ui-headless full 82 passed / 0 failed / 0 ignored**（11.97s）；aurora/client compile 96.4s/1.9s；REQUIRED 98/20。
 - 最终 CI：[51487021600](https://github.com/54pkp/Aurora-ARM64/actions/runs/51487021600)（head `560ab5fb`）双绿：`linux-arm64-tests` job `159113273921`（aurora **4241 passed; 0 failed; 2 ignored; 360 filtered out** 93.28s；client **563 passed; 0 failed; 664 filtered out** 8.83s）、`linux-arm64` job `159113387311`；guest-cache 159113273494 success。
 - 绿色 artifact `Aurora-Linux-aarch64.tar.gz` **43,980,875 B / SHA-256 `65c45a21d46551abb86a3e59bb6cc1b48fd44dcb9e975dbdb5bb4c9c87713bdb`**；aurora **91,089,352 B / SHA-256 `8e1730bf93768b1194b156fc72889badef964ec12727b6db26be0ed45a665db6`**；host 未改 a080b759…/327,524。
-- 部署/红线：pre 10:07:30 → post 10:07:42 → final 10:07:52；`OLD_WAVE_REFS=0` 后仅 unlink **aurora.wave66**；final fast **aurora.wave42g / aurora.wave67 / aurora.wave68**（无 tmp）；kernel 14829→14851→14870，DPU/LUT/enc35 全 0；VDF704/userdata4085/remote421/boot10/prod84/Sway 同；runner 同 PID 1213733=wave42g；state 全程 Tab/Home focus c46e…；`REDLINE ALL_OK=True`、`EXTRA ALL_EXTRA_OK=True`；disk final **35,984,441,344 B**。**SSoT 仍 723/845**；wave68 QA pending。
+- 部署/红线：pre 10:07:30 → post 10:07:42 → final 10:07:52；`OLD_WAVE_REFS=0` 后仅 unlink **aurora.wave66**；final fast **aurora.wave42g / aurora.wave67 / aurora.wave68**（无 tmp）；kernel 14829→14851→14870，DPU/LUT/enc35 全 0；VDF704/userdata4085/remote421/boot10/prod84/Sway 同；runner 同 PID 1213733=wave42g；state 全程 Tab/Home focus c46e…；`REDLINE ALL_OK=True`、`EXTRA ALL_EXTRA_OK=True`；disk final **35,984,441,344 B**。**SSoT 仍 723/845**；wave68 QA76 已回（见下，0 新 SSoT）。
+
+## Wave 68 QA 回填：qa-dsh76（wave68；0 新 SSoT）
+
+- qa-dsh76（wave68）只读小批：**P05b.01/.02/.03/.04/.07 仍 BLOCKED**（写通道 ReadOnly 不可用，已熔断，未发 Task、未安装/移除/改版本/重启 Wine）；**P05b.05/.06 既有 PASS 不动**；**0 新 PASS/SSoT**。只读界面 + 只读接口 + 隔离 synthetic 状态 **19/19 checks**；红线 **32/32 ALL_OK**。
+- 只读验证：wave68 热切 PID1218752（sha 8e1730bf…）→ 还原 **wave42g PID1221038**，state focus c46e… clean。只读 UI 正常（0.6s 载入、无权限弹窗）；host journal prepared=1/requested=2/verified=1/error=0，10 个 compat tools；本地 bridge diff 为空，`manager.rs` 仍 WritePolicy::ReadOnly，未发送 Task 试探；synthetic 仅 /tmp。**SSoT 仍 723/845**。证据 `D:\Aurora-Tools\qa-evidence\qa-dsh76\SUMMARY.md`。
+
+## Wave 69 合入：Settings Internet 匿名滚动态切片 fcf38efa（已部署，QA pending）
+
+- 按 lead 放行审后摘 **1 commit**：`fcf38efa`→`aeeaa915`（Isolate recorded scrolled Internet peer controls），直系父 `d060175a`，7 files **+483/−3**；仅新增显式 opt-in `settings-internet-peer` 场景、匿名 state schema v1 校验/`PeerCapture`（400 行），不改旧 Internet/Display 冻结 fixture 或 `Scene::ALL`；无 host/无 unsafe/无外网。仍 partial、不升 SSoT。
+- 度量：新增 Settings Internet 匿名滚动态切片，**侧栏类别 MAE 3.434272%、10 行尾控 ROI 3.987272%**，未达冻结门→**partial，不冻结、不动旧 Internet/Display 冻结基线**。lead 报 `fcf38efa` 同 SHA 85/85 PASS、実渲0。
+- `w71a` 六门禁全 exit0（gate1 3.07s、gate3 22.18s；余 .39/.54/.77s）；**steam-ui-headless full 85 passed / 0 failed / 0 ignored**（11.84s）；aurora/client compile 2.5s/1.5s；REQUIRED 98/20。
+- 最终 CI：[51489849483](https://github.com/54pkp/Aurora-ARM64/actions/runs/51489849483)（head `aeeaa915`）双绿：`linux-arm64-tests` job `159122701695`（aurora **4241 passed; 0 failed; 2 ignored; 360 filtered out** 73.18s；client **563 passed; 0 failed; 664 filtered out** 8.64s）、`linux-arm64` job `159122816245`；guest-cache 159122702812 success。
+- 绿色 artifact `Aurora-Linux-aarch64.tar.gz` **43,981,166 B / SHA-256 `74f3655ea6fbee4dd871abf5c33bf9a14a5c5633879a4794acec68ad1f9bb208`**；aurora **91,089,352 B / SHA-256 `205b66dfbefdc05be124505a288f1ce130bf26eceba18fbf5a3e899da0c42ce7`**；host 未改 a080b759…/327,524。
+- 部署/红线：pre 10:23:57 → post 10:24:08 → final 10:24:18；`OLD_WAVE_REFS=0` 后仅 unlink **aurora.wave67**；final fast **aurora.wave42g / aurora.wave68 / aurora.wave69**（无 tmp）；kernel 15120→15142→15164，DPU/LUT/enc35 全 0；VDF704/userdata4085/remote421/boot10/prod84/Sway 同；runner 同 PID 1221038=wave42g；state 全程 Tab/Home focus c46e…；`REDLINE ALL_OK=True`、`EXTRA ALL_EXTRA_OK=True`；disk final **35,984,236,544 B**。**SSoT 仍 723/845**；wave69 QA pending。
