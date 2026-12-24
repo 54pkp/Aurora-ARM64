@@ -409,20 +409,38 @@ export function installServices({context, router, send, on, off, toasts, changed
       }
     }
     bridge.localize(data);
+    let stateChanged = false;
     if (data.readOnly === true) {
+      if (!bridge.readOnly) stateChanged = true;
       bridge.restrict();
       if (typeof emuShortcuts?.dispose === "function") emuShortcuts.dispose();
     }
-    if ("lockScreenActive" in data) lockScreenActive = Boolean(data.lockScreenActive);
-    if ("viewedAppId" in data) viewed = appId(data.viewedAppId);
+    if ("lockScreenActive" in data) {
+      const nextLock = Boolean(data.lockScreenActive);
+      if (nextLock !== lockScreenActive) {
+        lockScreenActive = nextLock;
+        stateChanged = true;
+      }
+    }
+    if ("viewedAppId" in data) {
+      const nextViewed = appId(data.viewedAppId);
+      if (nextViewed !== viewed) {
+        viewed = nextViewed;
+        stateChanged = true;
+      }
+    }
     collections.update(data);
-    apps.update(data);
-    settings.update(data);
-    if (data.appLifetime && typeof data.appLifetime === "object") appLifetime.emit(data.appLifetime);
+    const appsChanged = apps.update(data);
+    const settingsChanged = settings.update(data);
+    if (data.appLifetime && typeof data.appLifetime === "object") {
+      appLifetime.emit(data.appLifetime);
+      stateChanged = true;
+    }
     if ("displayState" in data) {
       const nextDisplay = sanitizeDisplayState(data.displayState);
       if (!sameSnapshot(displayState, nextDisplay)) {
         displayState = nextDisplay;
+        stateChanged = true;
         if (displayState) displayEvents.emit(displayState);
       }
     }
@@ -430,21 +448,27 @@ export function installServices({context, router, send, on, off, toasts, changed
       const nextPerf = sanitizePerfState(data.perfState);
       if (!sameSnapshot(perfState, nextPerf)) {
         perfState = nextPerf;
+        stateChanged = true;
         if (perfState) perfEvents.emit(perfState);
       }
     }
     if ("audioState" in data && !sameSnapshot(audioState, data.audioState)) {
       audioState = data.audioState;
+      stateChanged = true;
       if (audioState) audioEvents.emit(audioState);
     }
     if ("networkState" in data && !sameSnapshot(networkState, data.networkState)) {
       networkState = data.networkState;
+      stateChanged = true;
       if (networkState) networkEvents.emit(networkState);
     }
     if ("systemInfo" in data && data.systemInfo && typeof data.systemInfo === "object") {
-      systemInfo = data.systemInfo;
+      if (!sameSnapshot(systemInfo, data.systemInfo)) {
+        systemInfo = data.systemInfo;
+        stateChanged = true;
+      }
     }
-    changed?.();
+    if (appsChanged || settingsChanged || stateChanged) changed?.();
   }
 
   update(context);
