@@ -223,6 +223,166 @@ pub async fn sync(
     ).await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateReason {
+    UpToDate,
+    NotInstalled,
+    ManifestChanged,
+    TimestampNewer,
+    LegacySizeChanged,
+    IncompleteLocalStage,
+    MissingOrEmptyLocalDir,
+}
+
+const MAX_LOCAL_SCAN_DEPTH: usize = 16;
+const MAX_LOCAL_SCAN_ENTRIES: usize = 16_384;
+
+fn is_plain_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && plain_record_part(&m))
+}
+
+fn dir_has_any_entry(dir: &Path) -> bool {
+    std::fs::read_dir(dir).ok().and_then(|mut it| it.next()).is_some()
+}
+
+fn is_sirpart_name(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().to_ascii_lowercase().ends_with(".sirpart")
+}
+
+/// Bounded, symlink-safe scan for leftover `.sirpart` staging files inside a
+/// private Workshop item directory. Returns `true` when any `.sirpart` is
+/// found or when the directory cannot be safely inspected.
+fn has_incomplete_sirpart(dir: &Path) -> bool {
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    let mut seen = 0usize;
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else { return true };
+        if !meta.is_dir() || !plain_record_part(&meta) {
+            return true;
+        }
+        let Ok(entries) = std::fs::read_dir(&cur) else { return true };
+        for entry in entries {
+            seen += 1;
+            if seen > MAX_LOCAL_SCAN_ENTRIES {
+                return false;
+            }
+            let Ok(entry) = entry else { return true };
+            if is_sirpart_name(&entry.file_name()) {
+                return true;
+            }
+            let path = entry.path();
+            let Ok(em) = std::fs::symlink_metadata(&path) else { return true };
+            if !plain_record_part(&em) {
+                return true;
+            }
+            if em.is_dir() && depth < MAX_LOCAL_SCAN_DEPTH {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    false
+}
+
+/// Remove leftover `.sirpart` files inside a private Workshop item directory
+/// ONLY after a full `depot::install` has committed every manifest file.
+/// Never follows symlinks and never touches non-`.sirpart` mod files.
+fn cleanup_orphan_sirparts(dir: &Path) {
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    let mut seen = 0usize;
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else { continue };
+        if !meta.is_dir() || !plain_record_part(&meta) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&cur) else { continue };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > MAX_LOCAL_SCAN_ENTRIES {
+                return;
+            }
+            let path = entry.path();
+            let Ok(em) = std::fs::symlink_metadata(&path) else { continue };
+            if !plain_record_part(&em) {
+                continue;
+            }
+            if em.is_file() && is_sirpart_name(&entry.file_name()) {
+                let _ = std::fs::remove_file(&path);
+            } else if em.is_dir() && depth < MAX_LOCAL_SCAN_DEPTH {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+}
+
+/// Decide whether one Workshop item is genuinely up-to-date or requires an
+/// install/update/resume pass. Recognizes pre-isolation Aurora records in
+/// `external_dir` without trusting a Steam copy whose own ACF is stale.
+#[allow(clippy::too_many_arguments)]
+fn classify_item_update(
+    installed: Option<&Installed>,
+    external_record: Option<(Option<u64>, Option<u64>)>,
+    private_dir: &Path,
+    external_dir_exists: bool,
+    remote_manifest: u64,
+    remote_updated: u32,
+    remote_file_size: u64,
+) -> UpdateReason {
+    let private_dir_exists = is_plain_dir(private_dir);
+    let steam_current = external_dir_exists
+        && external_record.is_some_and(|(m, t)| {
+            m == Some(remote_manifest) && t.is_some_and(|n| n >= u64::from(remote_updated))
+        });
+
+    if let Some(i) = installed {
+        if i.manifest != remote_manifest {
+            return if !private_dir_exists && steam_current {
+                UpdateReason::UpToDate
+            } else {
+                UpdateReason::ManifestChanged
+            };
+        }
+        if i.updated < remote_updated {
+            return if !private_dir_exists && steam_current {
+                UpdateReason::UpToDate
+            } else {
+                UpdateReason::TimestampNewer
+            };
+        }
+        if remote_manifest == 0 && remote_file_size > 0 && i.size != remote_file_size {
+            return UpdateReason::LegacySizeChanged;
+        }
+        if private_dir_exists {
+            if has_incomplete_sirpart(private_dir) {
+                return UpdateReason::IncompleteLocalStage;
+            }
+            if i.size > 0 && !dir_has_any_entry(private_dir) {
+                return UpdateReason::MissingOrEmptyLocalDir;
+            }
+            return UpdateReason::UpToDate;
+        }
+        // Pre-isolation Aurora records may still point into Steam's content tree.
+        // Only honor that fallback when Steam's own ACF does not prove it stale.
+        let external_conflicts = external_record.is_some_and(|(m, t)| {
+            m != Some(remote_manifest) || !t.is_some_and(|n| n >= u64::from(remote_updated))
+        });
+        if external_dir_exists && !external_conflicts {
+            return UpdateReason::UpToDate;
+        }
+        return UpdateReason::MissingOrEmptyLocalDir;
+    }
+
+    if !private_dir_exists && steam_current {
+        return UpdateReason::UpToDate;
+    }
+    UpdateReason::NotInstalled
+}
+
+enum CdnState {
+    Pending,
+    Ready(Arc<depot::Cdn>),
+    Failed(String),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn sync_with_catalogue<F, Fut>(
     conn: &Connection,
@@ -233,11 +393,97 @@ async fn sync_with_catalogue<F, Fut>(
     items: Vec<u64>,
     options: SyncOptions,
     subscriptions: impl std::future::Future<Output = Result<Vec<u64>, String>>,
-    mut details: F,
+    details: F,
 ) -> Result<Report, String>
 where
     F: FnMut(Vec<u64>) -> Fut,
     Fut: std::future::Future<Output = Result<CPublishedFileGetDetailsResponse, String>>,
+{
+    let conn = conn.clone();
+    let cdn_state = Arc::new(tokio::sync::Mutex::new(CdnState::Pending));
+    sync_with_ops(me, app, library, items, subscriptions, details, move |d, dir| {
+        let conn = conn.clone();
+        let options = options.clone();
+        let cdn_state = cdn_state.clone();
+        async move {
+            let manifest = d.hcontent_file();
+            if manifest != 0 {
+                let cdn = {
+                    let mut guard = cdn_state.lock().await;
+                    match &*guard {
+                        CdnState::Ready(c) => Ok(c.clone()),
+                        CdnState::Failed(err) => Err(err.clone()),
+                        CdnState::Pending => {
+                            match crate::download::content_servers_for_app(&conn, cell_id, Some(app)).await {
+                                Ok(mut servers) => {
+                                    let valid_preferred =
+                                        options.preferred_host.clone().filter(|h| depot::cdn::valid_host(h));
+                                    if let Some(host) = valid_preferred.as_ref() {
+                                        if let Some(pos) = servers.iter().position(|s| {
+                                            s.host == *host || s.effective_vhost() == host.as_str()
+                                        }) {
+                                            let entry = servers.remove(pos);
+                                            servers.insert(0, entry);
+                                        } else {
+                                            servers.insert(0, depot::Server::simple(host.clone(), true, 0.0));
+                                        }
+                                    }
+                                    let mut builder = depot::Cdn::new(servers)
+                                        .with_proxy(crate::download::cdn_proxy_config())
+                                        .with_auth_provider(crate::download::cdn_auth_provider(conn.clone(), app));
+                                    if let Some(host) = valid_preferred {
+                                        builder = builder.with_preferred_host(host);
+                                    }
+                                    let c = Arc::new(builder);
+                                    if c.server_count() == 0 {
+                                        let msg = "Steam returned no eligible content servers".to_string();
+                                        *guard = CdnState::Failed(msg.clone());
+                                        Err(msg)
+                                    } else {
+                                        c.rank().await;
+                                        *guard = CdnState::Ready(c.clone());
+                                        Ok(c)
+                                    }
+                                }
+                                Err(err) => {
+                                    *guard = CdnState::Failed(err.clone());
+                                    Err(err)
+                                }
+                            }
+                        }
+                    }
+                }?;
+                depot_item(&conn, cdn, app, manifest, &dir, options.concurrency, options.limit_kbps).await
+            } else if !d.file_url().is_empty() {
+                if d.file_size() > MAX_LEGACY_ITEM_BYTES as u64 {
+                    Err("Workshop item exceeds 512 MiB limit".into())
+                } else {
+                    let expected_size = (d.file_size() > 0).then_some(d.file_size());
+                    legacy_item_with_size(d.file_url(), d.filename(), &[], expected_size, &dir).await
+                }
+            } else {
+                Err("Steam has no files for this item".into())
+            }
+        }
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_with_ops<F, Fut, I, IFut>(
+    me: SteamId,
+    app: AppId,
+    library: &Path,
+    items: Vec<u64>,
+    subscriptions: impl std::future::Future<Output = Result<Vec<u64>, String>>,
+    mut details: F,
+    mut install_item: I,
+) -> Result<Report, String>
+where
+    F: FnMut(Vec<u64>) -> Fut,
+    Fut: std::future::Future<Output = Result<CPublishedFileGetDetailsResponse, String>>,
+    I: FnMut(PublishedFileDetails, PathBuf) -> IFut,
+    IFut: std::future::Future<Output = Result<u64, String>>,
 {
     let ids = if items.is_empty() { subscriptions.await? } else { items };
     let mut report = Report::default();
@@ -285,7 +531,6 @@ where
     .await?;
 
     let mut pending: std::collections::BTreeSet<u64> = resolved.iter().map(|(id, _)| *id).collect();
-    let mut cdn: Option<Arc<depot::Cdn>> = None;
     for (_, d) in &resolved {
         let id = d.publishedfileid();
         match take_detail(&mut pending, app, id, d.consumer_appid(), d.banned(), d.result() == 1) {
@@ -305,61 +550,40 @@ where
                 continue;
             }
         };
-        let external_dir = external.as_deref().and_then(|ws|
-            depot::install::resolve_inside(ws, &format!("content/{app}/{id}")).ok()
-        ).is_some_and(|p| p.is_dir());
-        let owned_current = record.installed.get(&id)
-            .is_some_and(|i| i.manifest == manifest && i.updated >= d.time_updated());
-        let steam_current = external_items.get(&id).is_some_and(|(m, t)|
-            *m == Some(manifest) && t.is_some_and(|n| n >= u64::from(d.time_updated())));
-        // Also recognize pre-isolation Aurora records whose files are still
-        // in the old library. Never overwrite or purge those files.
-        if (owned_current && (dir.is_dir() || external_dir)) || (external_dir && steam_current) {
+        let external_dir = external
+            .as_deref()
+            .and_then(|ws| depot::install::resolve_inside(ws, &format!("content/{app}/{id}")).ok())
+            .is_some_and(|p| is_plain_dir(&p));
+        if classify_item_update(
+            record.installed.get(&id),
+            external_items.get(&id).copied(),
+            &dir,
+            external_dir,
+            manifest,
+            d.time_updated(),
+            d.file_size(),
+        ) == UpdateReason::UpToDate
+        {
             continue;
         }
-        let result = if manifest != 0 {
-            if cdn.is_none() {
-                let mut servers = crate::download::content_servers_for_app(conn, cell_id, Some(app)).await?;
-                let valid_preferred = options.preferred_host.clone().filter(|h| depot::cdn::valid_host(h));
-                if let Some(host) = valid_preferred.as_ref() {
-                    if let Some(pos) = servers.iter().position(|s| s.host == *host || s.effective_vhost() == host.as_str()) {
-                        let entry = servers.remove(pos);
-                        servers.insert(0, entry);
-                    } else {
-                        servers.insert(0, depot::Server::simple(host.clone(), true, 0.0));
-                    }
-                }
-                let mut builder = depot::Cdn::new(servers)
-                    .with_proxy(crate::download::cdn_proxy_config())
-                    .with_auth_provider(crate::download::cdn_auth_provider(conn.clone(), app));
-                if let Some(host) = valid_preferred {
-                    builder = builder.with_preferred_host(host);
-                }
-                let c = Arc::new(builder);
-                if c.server_count() == 0 {
-                    report.failed.push((id, title, "Steam returned no eligible content servers".into()));
-                    continue;
-                }
-                c.rank().await;
-                cdn = Some(c);
-            }
-            depot_item(conn, cdn.clone().unwrap(), app, manifest, &dir, options.concurrency, options.limit_kbps).await
-        } else if !d.file_url().is_empty() {
-            if d.file_size() > MAX_LEGACY_ITEM_BYTES as u64 {
-                Err("Workshop item exceeds 512 MiB limit".into())
-            } else {
-                legacy_item(d.file_url(), d.filename(), &[], &dir).await
-            }
-        } else {
-            Err("Steam has no files for this item".into())
-        };
+        let result = install_item(d.clone(), dir).await;
         match result {
             Ok(size) => {
                 tracing::info!("workshop {app}/{id} ({title}): {size} bytes");
                 // Merge only the completed item against the latest private
                 // record; a simultaneous sync must not revert a sibling item.
-                record_completed_item(&owned, app, id, Installed { size, updated: d.time_updated(), manifest, subscribed_by: me })?;
-                report.downloaded.push((id, title));
+                match record_completed_item(
+                    &owned,
+                    app,
+                    id,
+                    Installed { size, updated: d.time_updated(), manifest, subscribed_by: me },
+                ) {
+                    Ok(()) => report.downloaded.push((id, title)),
+                    Err(e) => {
+                        tracing::warn!("workshop {app}/{id} record commit: {e}");
+                        report.failed.push((id, title, e));
+                    }
+                }
             }
             Err(e) => {
                 tracing::warn!("workshop {app}/{id}: {e}");
@@ -401,6 +625,36 @@ fn workshop_progress(concurrency: u32, limit_kbps: u64) -> Arc<depot::Progress> 
     progress
 }
 
+fn matches_workshop_manifest(manifest: &depot::Manifest, app: AppId, gid: u64) -> bool {
+    app != 0 && gid != 0 && manifest.depot == app && manifest.gid == gid
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_depot_manifest(
+    cdn: Arc<depot::Cdn>,
+    app: AppId,
+    gid: u64,
+    mut manifest: depot::Manifest,
+    key: Vec<u8>,
+    dir: &Path,
+    concurrency: u32,
+    limit_kbps: u64,
+) -> Result<u64, String> {
+    if !matches_workshop_manifest(&manifest, app, gid) {
+        return Err("Workshop depot manifest identity mismatch".into());
+    }
+    manifest.decrypt_names(&key).map_err(|e| e.to_string())?;
+    let size = manifest.original_size;
+    depot::install::ensure_real_dir(dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let job = depot::DepotJob { depot: app, manifest, key, old: None };
+    depot::install(cdn, dir, vec![job], workshop_progress(concurrency, limit_kbps))
+        .await
+        .map_err(|e| e.to_string())?;
+    cleanup_orphan_sirparts(dir);
+    Ok(size)
+}
+
 /// An item stored as a manifest in the game's depot (depot id = app id).
 async fn depot_item(
     conn: &Connection,
@@ -414,14 +668,8 @@ async fn depot_item(
     let key = crate::download::depot_key(conn, app, app).await.map_err(|e| e.to_string())?;
     let code = crate::download::request_code(conn, app, app, gid, "public").await.map_err(|e| e.to_string())?;
     let raw = cdn.manifest(app, gid, code).await.map_err(|e| e.to_string())?;
-    let mut manifest = depot::Manifest::from_cdn(&raw).map_err(|e| e.to_string())?;
-    manifest.decrypt_names(&key).map_err(|e| e.to_string())?;
-    let size = manifest.original_size;
-    depot::install::ensure_real_dir(dir).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let job = depot::DepotJob { depot: app, manifest, key, old: None };
-    depot::install(cdn, dir, vec![job], workshop_progress(concurrency, limit_kbps)).await.map_err(|e| e.to_string())?;
-    Ok(size)
+    let manifest = depot::Manifest::from_cdn(&raw).map_err(|e| e.to_string())?;
+    install_depot_manifest(cdn, app, gid, manifest, key, dir, concurrency, limit_kbps).await
 }
 
 fn legacy_http() -> &'static reqwest::Client {
@@ -572,29 +820,318 @@ fn append_capped(buf: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> Result<()
     Ok(())
 }
 
-/// An old-style item: one file on Steam's UGC servers.
-async fn legacy_item(url: &str, filename: &str, file_sha: &[u8], dir: &Path) -> Result<u64, String> {
-    let parsed_url = validate_https_url(url)?;
-    let _ = parse_expected_sha1(file_sha)?;
-    let name = safe_legacy_filename(filename);
+const MAX_LEGACY_ATTEMPTS: usize = 3;
 
-    let mut resp = legacy_http()
-        .get(parsed_url)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| e.to_string())?;
-    if resp.url().scheme() != "https" {
-        return Err("refusing non-HTTPS Workshop redirect".into());
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LegacyRequest {
+    range_start: Option<u64>,
+    if_range: Option<String>,
+}
+
+enum LegacyFetchError {
+    Retryable(String),
+    Fatal(String),
+}
+
+enum LegacyBody {
+    Http(reqwest::Response),
+    #[cfg(test)]
+    Chunks(std::collections::VecDeque<Result<Vec<u8>, String>>),
+}
+
+impl LegacyBody {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            Self::Http(resp) => resp
+                .chunk()
+                .await
+                .map(|opt| opt.map(|b| b.to_vec()))
+                .map_err(|e| e.to_string()),
+            #[cfg(test)]
+            Self::Chunks(queue) => match queue.pop_front() {
+                Some(Ok(chunk)) => Ok(Some(chunk)),
+                Some(Err(e)) => Err(e),
+                None => Ok(None),
+            },
+        }
     }
-    if resp.content_length().is_some_and(|len| len > MAX_LEGACY_ITEM_BYTES as u64) {
+}
+
+struct LegacyResponse {
+    status: u16,
+    content_length: Option<u64>,
+    content_range: Option<String>,
+    etag: Option<String>,
+    body: LegacyBody,
+}
+
+fn strong_etag(raw: Option<&str>) -> Option<String> {
+    let tag = raw?.trim();
+    if tag.is_empty()
+        || tag.len() > 256
+        || tag.starts_with("W/")
+        || tag.starts_with("w/")
+        || tag.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(tag.to_owned())
+}
+
+fn parse_decimal_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+fn parse_content_range(header: &str) -> Option<(u64, u64, u64)> {
+    let rest = header.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start = parse_decimal_u64(start)?;
+    let end = parse_decimal_u64(end)?;
+    let total = parse_decimal_u64(total)?;
+    if start > end || end >= total || total == 0 || total > MAX_LEGACY_ITEM_BYTES as u64 {
+        return None;
+    }
+    Some((start, end, total))
+}
+
+async fn fetch_legacy_with_resume<F, Fut>(
+    expected_size: Option<u64>,
+    has_sha: bool,
+    mut fetch: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(LegacyRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<LegacyResponse, LegacyFetchError>>,
+{
+    if expected_size.is_some_and(|len| len > MAX_LEGACY_ITEM_BYTES as u64) {
         return Err("Workshop item exceeds 512 MiB limit".into());
     }
-    let init_cap = resp.content_length().unwrap_or(0).min(1024 * 1024) as usize;
-    let mut bytes = Vec::with_capacity(init_cap);
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-        append_capped(&mut bytes, &chunk, MAX_LEGACY_ITEM_BYTES)?;
+    let mut bytes = Vec::new();
+    let mut known_total = expected_size;
+    let mut validator_etag: Option<String> = None;
+    let mut allow_range = true;
+    let mut last_err = String::from("Workshop item download failed");
+
+    for _attempt in 0..MAX_LEGACY_ATTEMPTS {
+        let can_resume = allow_range
+            && !bytes.is_empty()
+            && (validator_etag.is_some() || has_sha)
+            && known_total.is_none_or(|total| (bytes.len() as u64) < total);
+        let req = if can_resume {
+            LegacyRequest {
+                range_start: Some(bytes.len() as u64),
+                if_range: validator_etag.clone(),
+            }
+        } else {
+            bytes.clear();
+            LegacyRequest { range_start: None, if_range: None }
+        };
+        allow_range = true;
+
+        let mut resp = match fetch(req.clone()).await {
+            Ok(resp) => resp,
+            Err(LegacyFetchError::Fatal(err)) => return Err(err),
+            Err(LegacyFetchError::Retryable(err)) => {
+                last_err = err;
+                continue;
+            }
+        };
+
+        match resp.status {
+            200 => {
+                if resp.content_length.is_some_and(|len| len > MAX_LEGACY_ITEM_BYTES as u64) {
+                    return Err("Workshop item exceeds 512 MiB limit".into());
+                }
+                if let (Some(cl), Some(exp)) = (resp.content_length, expected_size)
+                    && cl != exp
+                {
+                    return Err("Workshop item size mismatch".into());
+                }
+                bytes.clear();
+                let init_cap = resp.content_length.unwrap_or(0).min(1024 * 1024) as usize;
+                if bytes.capacity() < init_cap {
+                    bytes.reserve(init_cap - bytes.capacity());
+                }
+                known_total = resp.content_length.or(expected_size);
+                validator_etag = strong_etag(resp.etag.as_deref());
+
+                let mut stream_err = None;
+                loop {
+                    match resp.body.next_chunk().await {
+                        Ok(Some(chunk)) => {
+                            append_capped(&mut bytes, &chunk, MAX_LEGACY_ITEM_BYTES)?;
+                            if known_total.is_some_and(|total| bytes.len() as u64 > total) {
+                                return Err("Workshop item exceeded declared length".into());
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            stream_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = stream_err {
+                    last_err = e;
+                    continue;
+                }
+                if let Some(cl) = resp.content_length
+                    && bytes.len() as u64 != cl
+                {
+                    last_err = "truncated Workshop item download".into();
+                    continue;
+                }
+                if let Some(exp) = expected_size
+                    && bytes.len() as u64 != exp
+                {
+                    last_err = "Workshop item size mismatch".into();
+                    continue;
+                }
+                return Ok(bytes);
+            }
+            206 => {
+                let Some(offset) = req.range_start else {
+                    bytes.clear();
+                    validator_etag = None;
+                    known_total = expected_size;
+                    allow_range = false;
+                    last_err = "unexpected 206 Partial Content response".into();
+                    continue;
+                };
+                let parsed = resp.content_range.as_deref().and_then(parse_content_range);
+                let etag_ok = match (&validator_etag, resp.etag.as_deref()) {
+                    (Some(old), Some(raw_new)) => strong_etag(Some(raw_new)).as_deref() == Some(old.as_str()),
+                    _ => true,
+                };
+                let Some((_start, end, total)) = parsed.filter(|&(start, end, total)| {
+                    start == offset
+                        && known_total.is_none_or(|kt| total == kt)
+                        && expected_size.is_none_or(|exp| total == exp)
+                        && resp.content_length.is_none_or(|cl| cl == end - start + 1)
+                        && etag_ok
+                }) else {
+                    bytes.clear();
+                    validator_etag = None;
+                    known_total = expected_size;
+                    allow_range = false;
+                    last_err = "Workshop partial response range mismatch".into();
+                    continue;
+                };
+                known_total = Some(total);
+
+                let mut stream_err = None;
+                let mut overflowed = false;
+                loop {
+                    match resp.body.next_chunk().await {
+                        Ok(Some(chunk)) => {
+                            append_capped(&mut bytes, &chunk, MAX_LEGACY_ITEM_BYTES)?;
+                            if bytes.len() as u64 > end + 1 {
+                                overflowed = true;
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            stream_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if overflowed {
+                    bytes.clear();
+                    validator_etag = None;
+                    known_total = expected_size;
+                    allow_range = false;
+                    last_err = "Workshop partial response overflowed range".into();
+                    continue;
+                }
+                if let Some(e) = stream_err {
+                    last_err = e;
+                    continue;
+                }
+                if bytes.len() as u64 == total {
+                    return Ok(bytes);
+                }
+                last_err = "truncated Workshop item download".into();
+            }
+            416 if req.range_start.is_some() => {
+                bytes.clear();
+                validator_etag = None;
+                known_total = expected_size;
+                allow_range = false;
+                last_err = "Workshop HTTP status 416".into();
+            }
+            408 | 429 | 500..=599 => {
+                last_err = format!("Workshop HTTP status {}", resp.status);
+            }
+            other => {
+                return Err(format!("Workshop HTTP status {other}"));
+            }
+        }
     }
+    Err(last_err)
+}
+
+/// An old-style item: one file on Steam's UGC servers.
+#[cfg_attr(not(test), allow(dead_code))]
+async fn legacy_item(url: &str, filename: &str, file_sha: &[u8], dir: &Path) -> Result<u64, String> {
+    legacy_item_with_size(url, filename, file_sha, None, dir).await
+}
+
+async fn legacy_item_with_size(
+    url: &str,
+    filename: &str,
+    file_sha: &[u8],
+    expected_size: Option<u64>,
+    dir: &Path,
+) -> Result<u64, String> {
+    let parsed_url = validate_https_url(url)?;
+    let has_sha = parse_expected_sha1(file_sha)?.is_some();
+    let name = safe_legacy_filename(filename);
+
+    let bytes = fetch_legacy_with_resume(expected_size, has_sha, |req| {
+        let url = parsed_url.clone();
+        async move {
+            let mut builder = legacy_http().get(url);
+            if let Some(offset) = req.range_start {
+                builder = builder.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+                if let Some(etag) = req.if_range {
+                    builder = builder.header(reqwest::header::IF_RANGE, etag);
+                }
+            }
+            let resp = builder
+                .send()
+                .await
+                .map_err(|e| LegacyFetchError::Retryable(e.to_string()))?;
+            if resp.url().scheme() != "https" {
+                return Err(LegacyFetchError::Fatal("refusing non-HTTPS Workshop redirect".into()));
+            }
+            let status = resp.status().as_u16();
+            let content_length = resp.content_length();
+            let content_range = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let etag = resp
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            Ok(LegacyResponse {
+                status,
+                content_length,
+                content_range,
+                etag,
+                body: LegacyBody::Http(resp),
+            })
+        }
+    })
+    .await?;
     publish_legacy_item_bytes(dir, &name, &bytes, file_sha)
 }
 
@@ -727,6 +1264,294 @@ mod legacy_tests {
         assert!(append_capped(&mut buf, &[0u8; 1024], 2048).is_ok());
         assert!(append_capped(&mut buf, &[0u8; 1], 2048).is_err());
     }
+
+    #[test]
+    fn l11_08_legacy_stream_cut_resumes_with_etag_range_and_publishes_atomically() {
+        assert_eq!(parse_content_range("bytes 50-99/100"), Some((50, 99, 100)));
+        assert_eq!(parse_content_range("bytes */100"), None);
+        assert_eq!(parse_content_range("bytes 50-99/*"), None);
+        assert_eq!(parse_content_range("bytes 60-50/100"), None);
+        assert_eq!(parse_content_range("bytes 0-100/100"), None);
+        assert_eq!(strong_etag(Some("\"rev-2\"")), Some("\"rev-2\"".into()));
+        assert_eq!(strong_etag(Some("W/\"rev-2\"")), None);
+        assert_eq!(strong_etag(Some("\"bad\r\ntag\"")), None);
+
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let library = temp.path().canonicalize().unwrap();
+            let app: AppId = 991_001;
+            let item = 991_002;
+            let peer = 991_003;
+            let owner = 76561197960265729;
+            let owned = workshop_record_path(&library, app).unwrap();
+            let ws = owned.parent().unwrap().join("workshop/content").join(app.to_string());
+            let dir = ws.join(item.to_string());
+            let sibling = ws.join(peer.to_string());
+
+            let old = b"legacy-v1-complete-bytes";
+            let new = b"legacy-v2-complete-payload-after-resume";
+            let new_sha: [u8; 20] = Sha1::digest(new).into();
+            let split = 16usize;
+
+            let old_size = publish_legacy_item_bytes(&dir, "mod.bin", old, &[]).unwrap();
+            record_completed_item(&owned, app, item, Installed { size: old_size, updated: 10, manifest: 0, subscribed_by: owner }).unwrap();
+            let peer_size = publish_legacy_item_bytes(&sibling, "mod.bin", b"peer-v1", &[]).unwrap();
+            record_completed_item(&owned, app, peer, Installed { size: peer_size, updated: 10, manifest: 0, subscribed_by: owner }).unwrap();
+
+            let mut requests = Vec::new();
+            let body = fetch_legacy_with_resume(Some(new.len() as u64), true, |req| {
+                requests.push(req.clone());
+                let resp = match req.range_start {
+                    None => LegacyResponse {
+                        status: 200,
+                        content_length: Some(new.len() as u64),
+                        content_range: None,
+                        etag: Some("\"v2-etag\"".into()),
+                        body: LegacyBody::Chunks(
+                            [Ok(new[..split].to_vec()), Err("simulated TCP reset".into())].into(),
+                        ),
+                    },
+                    Some(offset) => {
+                        assert_eq!(offset, split as u64);
+                        assert_eq!(req.if_range.as_deref(), Some("\"v2-etag\""));
+                        let tail = new[split..].to_vec();
+                        LegacyResponse {
+                            status: 206,
+                            content_length: Some(tail.len() as u64),
+                            content_range: Some(format!("bytes {}-{}/{}", split, new.len() - 1, new.len())),
+                            etag: Some("\"v2-etag\"".into()),
+                            body: LegacyBody::Chunks([Ok(tail)].into()),
+                        }
+                    }
+                };
+                std::future::ready(Ok(resp))
+            })
+            .await
+            .unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(body, new);
+
+            let size = publish_legacy_item_bytes(&dir, "mod.bin", &body, &new_sha).unwrap();
+            record_completed_item(&owned, app, item, Installed { size, updated: 20, manifest: 0, subscribed_by: owner }).unwrap();
+            let after = Record::read(&owned, app).unwrap();
+            assert_eq!(std::fs::read(dir.join("mod.bin")).unwrap(), new);
+            assert_eq!(after.installed[&item].updated, 20);
+            assert_eq!(after.installed[&item].size, new.len() as u64);
+            assert_eq!(std::fs::read(sibling.join("mod.bin")).unwrap(), b"peer-v1");
+            assert_eq!(after.installed[&peer].updated, 10);
+        });
+    }
+
+    #[test]
+    fn l11_08_legacy_range_fallback_and_mismatch_guards_never_splice_or_corrupt() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            let full = b"0123456789abcdef0123456789abcdef";
+
+            // 1) Tampered Content-Range start offset on 206 must NOT splice; falls back to fresh 200.
+            let mut calls = 0usize;
+            let got = fetch_legacy_with_resume(Some(full.len() as u64), false, |req| {
+                calls += 1;
+                let resp = match calls {
+                    1 => {
+                        assert_eq!(req.range_start, None);
+                        LegacyResponse {
+                            status: 200,
+                            content_length: Some(full.len() as u64),
+                            content_range: None,
+                            etag: Some("\"v2\"".into()),
+                            body: LegacyBody::Chunks([Ok(full[..10].to_vec()), Err("drop".into())].into()),
+                        }
+                    }
+                    2 => {
+                        assert_eq!(req.range_start, Some(10));
+                        LegacyResponse {
+                            status: 206,
+                            content_length: Some(22),
+                            content_range: Some(format!("bytes 0-21/{}", full.len())),
+                            etag: Some("\"v2\"".into()),
+                            body: LegacyBody::Chunks([Ok(vec![b'X'; 22])].into()),
+                        }
+                    }
+                    _ => {
+                        assert_eq!(req.range_start, None);
+                        LegacyResponse {
+                            status: 200,
+                            content_length: Some(full.len() as u64),
+                            content_range: None,
+                            etag: Some("\"v2\"".into()),
+                            body: LegacyBody::Chunks([Ok(full.to_vec())].into()),
+                        }
+                    }
+                };
+                std::future::ready(Ok(resp))
+            })
+            .await
+            .unwrap();
+            assert_eq!(calls, 3);
+            assert_eq!(got, full);
+
+            // 2) Without a strong ETag or SHA-1, never splice partial bytes; retry fresh from 0.
+            let mut seen_ranges = Vec::new();
+            let got_no_validator = fetch_legacy_with_resume(Some(full.len() as u64), false, |req| {
+                seen_ranges.push(req.range_start);
+                let resp = if seen_ranges.len() == 1 {
+                    LegacyResponse {
+                        status: 200,
+                        content_length: Some(full.len() as u64),
+                        content_range: None,
+                        etag: Some("W/\"weak\"".into()),
+                        body: LegacyBody::Chunks([Ok(full[..8].to_vec()), Err("drop".into())].into()),
+                    }
+                } else {
+                    LegacyResponse {
+                        status: 200,
+                        content_length: Some(full.len() as u64),
+                        content_range: None,
+                        etag: None,
+                        body: LegacyBody::Chunks([Ok(full.to_vec())].into()),
+                    }
+                };
+                std::future::ready(Ok(resp))
+            })
+            .await
+            .unwrap();
+            assert_eq!(seen_ranges, vec![None, None]);
+            assert_eq!(got_no_validator, full);
+
+            // 3) 416 Range Not Satisfiable resets offset and recovers with fresh 200.
+            let mut step = 0usize;
+            let got_416 = fetch_legacy_with_resume(Some(full.len() as u64), true, |req| {
+                step += 1;
+                let resp = match step {
+                    1 => LegacyResponse {
+                        status: 200,
+                        content_length: Some(full.len() as u64),
+                        content_range: None,
+                        etag: Some("\"v2\"".into()),
+                        body: LegacyBody::Chunks([Ok(full[..12].to_vec()), Err("cut".into())].into()),
+                    },
+                    2 => {
+                        assert_eq!(req.range_start, Some(12));
+                        LegacyResponse {
+                            status: 416,
+                            content_length: None,
+                            content_range: None,
+                            etag: None,
+                            body: LegacyBody::Chunks([].into()),
+                        }
+                    }
+                    _ => {
+                        assert_eq!(req.range_start, None);
+                        LegacyResponse {
+                            status: 200,
+                            content_length: Some(full.len() as u64),
+                            content_range: None,
+                            etag: Some("\"v3\"".into()),
+                            body: LegacyBody::Chunks([Ok(full.to_vec())].into()),
+                        }
+                    }
+                };
+                std::future::ready(Ok(resp))
+            })
+            .await
+            .unwrap();
+            assert_eq!(step, 3);
+            assert_eq!(got_416, full);
+
+            // 4) Changed ETag on 206 is rejected instead of splicing mixed revisions.
+            let mut etag_step = 0usize;
+            let err = fetch_legacy_with_resume(Some(full.len() as u64), true, |_req| {
+                etag_step += 1;
+                let resp = match etag_step {
+                    1 => LegacyResponse {
+                        status: 200,
+                        content_length: Some(full.len() as u64),
+                        content_range: None,
+                        etag: Some("\"old\"".into()),
+                        body: LegacyBody::Chunks([Ok(full[..10].to_vec()), Err("cut".into())].into()),
+                    },
+                    2 => LegacyResponse {
+                        status: 206,
+                        content_length: Some(22),
+                        content_range: Some(format!("bytes 10-31/{}", full.len())),
+                        etag: Some("\"different\"".into()),
+                        body: LegacyBody::Chunks([Ok(vec![b'Z'; 22])].into()),
+                    },
+                    _ => {
+                        return std::future::ready(Err(LegacyFetchError::Retryable("offline".into())));
+                    }
+                };
+                std::future::ready(Ok(resp))
+            })
+            .await;
+            assert!(err.is_err());
+        });
+    }
+
+    #[test]
+    fn l11_08_legacy_truncation_size_mismatch_and_permanent_http_errors_preserve_v1() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            // 1) Close-delimited truncated body shorter than Steam's declared file_size fails closed.
+            let err = fetch_legacy_with_resume(Some(64), false, |_| {
+                std::future::ready(Ok(LegacyResponse {
+                    status: 200,
+                    content_length: None,
+                    content_range: None,
+                    etag: None,
+                    body: LegacyBody::Chunks([Ok(vec![b'a'; 32])].into()),
+                }))
+            })
+            .await;
+            assert!(err.is_err());
+
+            // 2) Content-Length disagreeing with declared expected_size stops on attempt 1.
+            let mut cl_calls = 0usize;
+            let err = fetch_legacy_with_resume(Some(64), false, |_| {
+                cl_calls += 1;
+                std::future::ready(Ok(LegacyResponse {
+                    status: 200,
+                    content_length: Some(32),
+                    content_range: None,
+                    etag: None,
+                    body: LegacyBody::Chunks([Ok(vec![b'a'; 32])].into()),
+                }))
+            })
+            .await;
+            assert!(err.is_err());
+            assert_eq!(cl_calls, 1);
+
+            // 3) Permanent HTTP 403 / 404 stops immediately without retries.
+            for status in [403u16, 404] {
+                let mut calls = 0usize;
+                let err = fetch_legacy_with_resume(None, false, |_| {
+                    calls += 1;
+                    std::future::ready(Ok(LegacyResponse {
+                        status,
+                        content_length: None,
+                        content_range: None,
+                        etag: None,
+                        body: LegacyBody::Chunks([].into()),
+                    }))
+                })
+                .await;
+                assert!(err.is_err());
+                assert_eq!(calls, 1);
+            }
+
+            // 4) Fatal security error (e.g. HTTPS downgrade) aborts immediately without retries.
+            let mut fatal_calls = 0usize;
+            let err = fetch_legacy_with_resume(None, false, |_| {
+                fatal_calls += 1;
+                std::future::ready(Err(LegacyFetchError::Fatal("refusing non-HTTPS Workshop redirect".into())))
+            })
+            .await;
+            assert!(err.is_err());
+            assert_eq!(fatal_calls, 1);
+        });
+    }
 }
 
 struct Installed {
@@ -825,7 +1650,7 @@ impl Record {
         let items = root.obj("WorkshopItemsInstalled").ok_or_else(invalid)?;
         let mut installed = BTreeMap::new();
         for (key, value) in items.iter() {
-            let id = key.parse::<u64>().ok().filter(|id| *id != 0).ok_or_else(invalid)?;
+            let id = key.parse::<u64>().ok().filter(|id| *id != 0 && id.to_string() == key).ok_or_else(invalid)?;
             let obj = value.as_obj().ok_or_else(invalid)?;
             let detail = details.obj(key).ok_or_else(invalid)?;
             let updated = obj.u64("timeupdated").and_then(|n| u32::try_from(n).ok()).ok_or_else(invalid)?;
@@ -1699,5 +2524,418 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(std::fs::read(outside.join("important.txt")).unwrap(), b"safe");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn synthetic_depot_manifest(app: AppId, gid: u64, name: &str, chunks_data: &[&[u8]]) -> depot::Manifest {
+        let mut full = Vec::new();
+        let mut chunks = Vec::new();
+        let mut offset = 0u64;
+        for part in chunks_data {
+            full.extend_from_slice(part);
+            chunks.push(depot::manifest::Chunk {
+                sha: Sha1::digest(part).to_vec(),
+                offset,
+                size: part.len() as u32,
+                compressed: part.len() as u32,
+            });
+            offset += part.len() as u64;
+        }
+        let file_sha = Sha1::digest(&full).to_vec();
+        let size = full.len() as u64;
+        depot::Manifest {
+            depot: app,
+            gid,
+            encrypted_names: false,
+            files: vec![depot::manifest::FileEntry {
+                name: name.into(),
+                size,
+                sha: file_sha,
+                chunks,
+                directory: false,
+                executable: false,
+                link: None,
+            }],
+            original_size: size,
+            compressed_size: size,
+        }
+    }
+
+    #[test]
+    fn l11_08_update_detection_covers_manifest_timestamp_legacy_size_partial_and_external() {
+        let temp = tempfile::tempdir().unwrap();
+        let populated = temp.path().join("populated");
+        std::fs::create_dir_all(&populated).unwrap();
+        std::fs::write(populated.join("mod.tmod"), b"v1").unwrap();
+        let missing = temp.path().join("missing");
+        let empty = temp.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let staged = temp.path().join("staged");
+        std::fs::create_dir_all(staged.join("nested")).unwrap();
+        std::fs::write(staged.join("mod.tmod"), b"v1").unwrap();
+        std::fs::write(staged.join("nested/mod.tmod.sirpart"), b"half").unwrap();
+
+        let rec_v1 = Installed { size: 100, updated: 1000, manifest: 501, subscribed_by: 77 };
+        let rec_legacy = Installed { size: 64, updated: 1000, manifest: 0, subscribed_by: 77 };
+
+        // Up-to-date private depot item.
+        assert_eq!(
+            classify_item_update(Some(&rec_v1), None, &populated, false, 501, 1000, 0),
+            UpdateReason::UpToDate
+        );
+        // Not installed anywhere.
+        assert_eq!(
+            classify_item_update(None, None, &missing, false, 501, 1000, 0),
+            UpdateReason::NotInstalled
+        );
+        // Newer manifest AND rollback manifest with older timestamp both trigger update.
+        assert_eq!(
+            classify_item_update(Some(&rec_v1), None, &populated, false, 502, 1001, 0),
+            UpdateReason::ManifestChanged
+        );
+        assert_eq!(
+            classify_item_update(Some(&rec_v1), None, &populated, false, 500, 900, 0),
+            UpdateReason::ManifestChanged
+        );
+        // Same manifest, newer timestamp.
+        assert_eq!(
+            classify_item_update(Some(&rec_v1), None, &populated, false, 501, 1005, 0),
+            UpdateReason::TimestampNewer
+        );
+        // Legacy item with same timestamp but changed declared file_size triggers update.
+        assert_eq!(
+            classify_item_update(Some(&rec_legacy), None, &populated, false, 0, 1000, 128),
+            UpdateReason::LegacySizeChanged
+        );
+        assert_eq!(
+            classify_item_update(Some(&rec_legacy), None, &populated, false, 0, 1000, 64),
+            UpdateReason::UpToDate
+        );
+        // Leftover .sirpart in nested subdir prevents falsely skipping as UpToDate.
+        assert_eq!(
+            classify_item_update(Some(&rec_v1), None, &staged, false, 501, 1000, 0),
+            UpdateReason::IncompleteLocalStage
+        );
+        // Empty private dir when installed.size > 0 requires re-download.
+        assert_eq!(
+            classify_item_update(Some(&rec_v1), None, &empty, false, 501, 1000, 0),
+            UpdateReason::MissingOrEmptyLocalDir
+        );
+        // Pre-isolation Aurora record in external_dir without conflicting Steam ACF is UpToDate.
+        assert_eq!(
+            classify_item_update(Some(&rec_v1), None, &missing, true, 501, 1000, 0),
+            UpdateReason::UpToDate
+        );
+        // Missing private dir MUST NOT trust external_dir when Steam ACF proves external_dir is stale!
+        assert_eq!(
+            classify_item_update(Some(&rec_v1), Some((Some(400), Some(900))), &missing, true, 501, 1000, 0),
+            UpdateReason::MissingOrEmptyLocalDir
+        );
+        // Steam-only current item (no private dir) is recognized as UpToDate.
+        assert_eq!(
+            classify_item_update(None, Some((Some(501), Some(1000))), &missing, true, 501, 1000, 0),
+            UpdateReason::UpToDate
+        );
+        // Stale private dir MUST still update even if Steam's external_dir has v2 (private dir wins receipt lookup).
+        assert_eq!(
+            classify_item_update(Some(&rec_v1), Some((Some(502), Some(2000))), &populated, true, 502, 2000, 0),
+            UpdateReason::ManifestChanged
+        );
+    }
+
+    #[tokio::test]
+    async fn l11_08_depot_manifest_identity_mismatch_is_rejected_before_disk_touch() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("content/42/101");
+        let cdn = Arc::new(depot::Cdn::new(vec![]));
+
+        assert!(!matches_workshop_manifest(&synthetic_depot_manifest(42, 777, "a.bin", &[b"ok"]), 0, 777));
+        assert!(!matches_workshop_manifest(&synthetic_depot_manifest(42, 777, "a.bin", &[b"ok"]), 42, 0));
+        assert!(!matches_workshop_manifest(&synthetic_depot_manifest(43, 777, "a.bin", &[b"ok"]), 42, 777));
+        assert!(!matches_workshop_manifest(&synthetic_depot_manifest(42, 778, "a.bin", &[b"ok"]), 42, 777));
+
+        let wrong_depot = synthetic_depot_manifest(43, 777, "a.bin", &[b"ok"]);
+        let err = install_depot_manifest(cdn.clone(), 42, 777, wrong_depot, vec![0u8; 32], &dir, 4, 0)
+            .await
+            .unwrap_err();
+        assert!(err.contains("mismatch"), "unexpected error: {err}");
+        assert!(!dir.exists(), "mismatched manifest must not create target directory");
+
+        let wrong_gid = synthetic_depot_manifest(42, 778, "a.bin", &[b"ok"]);
+        let err = install_depot_manifest(cdn, 42, 777, wrong_gid, vec![0u8; 32], &dir, 4, 0)
+            .await
+            .unwrap_err();
+        assert!(err.contains("mismatch"), "unexpected error: {err}");
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn l11_08_depot_interrupted_update_preserves_old_files_and_resumes_from_sirpart() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = temp.path().canonicalize().unwrap();
+        let app: AppId = 4200;
+        let item = 7001;
+        let peer = 7002;
+        let owner: SteamId = 76561197960265729;
+        let owned = workshop_record_path(&library, app).unwrap();
+        let ws = owned.parent().unwrap().join("workshop");
+        let item_dir = ws.join(format!("content/{app}/{item}"));
+        let peer_dir = ws.join(format!("content/{app}/{peer}"));
+
+        // Seed intact v1 and sibling item.
+        std::fs::create_dir_all(&item_dir).unwrap();
+        std::fs::create_dir_all(&peer_dir).unwrap();
+        std::fs::write(item_dir.join("mod.pak"), b"V1_OLD_CONTENT!!").unwrap();
+        std::fs::write(peer_dir.join("peer.pak"), b"PEER_UNTOUCHED").unwrap();
+        record_completed_item(&owned, app, item, Installed { size: 16, updated: 100, manifest: 1001, subscribed_by: owner }).unwrap();
+        record_completed_item(&owned, app, peer, Installed { size: 14, updated: 100, manifest: 2001, subscribed_by: owner }).unwrap();
+        let acf_before = std::fs::read(&owned).unwrap();
+
+        // v2 has two chunks; stage chunk 1 verified and chunk 2 corrupted/incomplete in `.sirpart`.
+        let v2_c1 = b"V2_CHUNK_ONE____";
+        let v2_c2 = b"V2_CHUNK_TWO____";
+        let v2_manifest = synthetic_depot_manifest(app, 1002, "mod.pak", &[v2_c1, v2_c2]);
+        let mut partial = Vec::new();
+        partial.extend_from_slice(v2_c1);
+        partial.extend_from_slice(b"CORRUPTED_TAIL!!");
+        std::fs::write(item_dir.join("mod.pak.sirpart"), &partial).unwrap();
+
+        let make_details = || {
+            CPublishedFileGetDetailsResponse {
+                publishedfiledetails: vec![PublishedFileDetails {
+                    publishedfileid: Some(item),
+                    result: Some(1),
+                    consumer_appid: Some(app),
+                    title: Some("Resumable Mod".into()),
+                    hcontent_file: Some(1002),
+                    time_updated: Some(200),
+                    ..Default::default()
+                }],
+            }
+        };
+
+        // Pass 1: offline CDN (0 servers) fails because chunk 2 is unverified.
+        // Old v1 bytes, partial `.sirpart`, private ACF, and sibling must all stay intact.
+        let m1 = v2_manifest.clone();
+        let report_cut = sync_with_ops(
+            owner,
+            app,
+            &library,
+            vec![item],
+            std::future::ready(Ok(vec![])),
+            |_| std::future::ready(Ok(make_details())),
+            move |d, dir| {
+                let m = m1.clone();
+                async move {
+                    install_depot_manifest(
+                        Arc::new(depot::Cdn::new(vec![])),
+                        app,
+                        d.hcontent_file(),
+                        m,
+                        vec![0u8; 32],
+                        &dir,
+                        4,
+                        0,
+                    )
+                    .await
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(report_cut.downloaded.is_empty());
+        assert_eq!(report_cut.failed.len(), 1);
+        assert_eq!(report_cut.failed[0].0, item);
+        assert_eq!(std::fs::read(item_dir.join("mod.pak")).unwrap(), b"V1_OLD_CONTENT!!");
+        assert!(item_dir.join("mod.pak.sirpart").is_file(), "interrupted .sirpart must be preserved for resume");
+        assert_eq!(std::fs::read(&owned).unwrap(), acf_before);
+        assert_eq!(std::fs::read(peer_dir.join("peer.pak")).unwrap(), b"PEER_UNTOUCHED");
+
+        // Pass 2: remaining chunk 2 arrives in `.sirpart`; offline depot::install verifies both chunks and commits v2.
+        let mut complete_v2 = Vec::new();
+        complete_v2.extend_from_slice(v2_c1);
+        complete_v2.extend_from_slice(v2_c2);
+        std::fs::write(item_dir.join("mod.pak.sirpart"), &complete_v2).unwrap();
+
+        let m2 = v2_manifest.clone();
+        let report_resumed = sync_with_ops(
+            owner,
+            app,
+            &library,
+            vec![item],
+            std::future::ready(Ok(vec![])),
+            |_| std::future::ready(Ok(make_details())),
+            move |d, dir| {
+                let m = m2.clone();
+                async move {
+                    install_depot_manifest(
+                        Arc::new(depot::Cdn::new(vec![])),
+                        app,
+                        d.hcontent_file(),
+                        m,
+                        vec![0u8; 32],
+                        &dir,
+                        4,
+                        0,
+                    )
+                    .await
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(report_resumed.failed.is_empty());
+        assert_eq!(report_resumed.downloaded, vec![(item, "Resumable Mod".into())]);
+        assert_eq!(std::fs::read(item_dir.join("mod.pak")).unwrap(), complete_v2);
+        assert!(!item_dir.join("mod.pak.sirpart").exists());
+        let rec_after = Record::read(&owned, app).unwrap();
+        assert_eq!(rec_after.installed[&item].manifest, 1002);
+        assert_eq!(rec_after.installed[&item].updated, 200);
+        assert_eq!(rec_after.installed[&item].size, complete_v2.len() as u64);
+        assert_eq!(rec_after.installed[&peer].manifest, 2001);
+        assert_eq!(std::fs::read(peer_dir.join("peer.pak")).unwrap(), b"PEER_UNTOUCHED");
+
+        // Pass 3: already up-to-date; installer must not be invoked again.
+        let report_noop = sync_with_ops(
+            owner,
+            app,
+            &library,
+            vec![item],
+            std::future::ready(Ok(vec![])),
+            |_| std::future::ready(Ok(make_details())),
+            |_, _| async { panic!("up-to-date item must not be re-downloaded") },
+        )
+        .await
+        .unwrap();
+        assert!(report_noop.downloaded.is_empty() && report_noop.failed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn l11_08_depot_superseded_update_cleans_orphan_sirparts_only_after_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("content/42/88");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let v3_bytes = b"V3_FRESH_FILE_BYTES";
+        let manifest = synthetic_depot_manifest(42, 3003, "new.bin", &[v3_bytes]);
+        std::fs::write(dir.join("new.bin.sirpart"), v3_bytes).unwrap();
+        std::fs::write(dir.join("sub/old_v2.bin.sirpart"), b"stale-stage").unwrap();
+        std::fs::write(dir.join("keep_user.txt"), b"preserve-me").unwrap();
+        assert!(has_incomplete_sirpart(&dir));
+
+        let size = install_depot_manifest(
+            Arc::new(depot::Cdn::new(vec![])),
+            42,
+            3003,
+            manifest,
+            vec![0u8; 32],
+            &dir,
+            4,
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(size, v3_bytes.len() as u64);
+        assert_eq!(std::fs::read(dir.join("new.bin")).unwrap(), v3_bytes);
+        assert!(!dir.join("sub/old_v2.bin.sirpart").exists());
+        assert_eq!(std::fs::read(dir.join("keep_user.txt")).unwrap(), b"preserve-me");
+        assert!(!has_incomplete_sirpart(&dir));
+    }
+
+    #[tokio::test]
+    async fn l11_08_sync_isolates_item_and_cdn_failures_while_preserving_siblings_and_gaps() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = temp.path().canonicalize().unwrap();
+        let app: AppId = 5100;
+        let owner: SteamId = 77;
+        let owned = workshop_record_path(&library, app).unwrap();
+        let ws = owned.parent().unwrap().join("workshop/content").join(app.to_string());
+
+        // Pre-install item 20 at v1 so we prove its failure leaves v1 record intact.
+        std::fs::create_dir_all(ws.join("20")).unwrap();
+        std::fs::write(ws.join("20/data.bin"), b"v1").unwrap();
+        record_completed_item(&owned, app, 20, Installed { size: 2, updated: 5, manifest: 201, subscribed_by: owner }).unwrap();
+
+        let report = sync_with_ops(
+            owner,
+            app,
+            &library,
+            vec![10, 20, 30],
+            std::future::ready(Ok(vec![])),
+            |batch| {
+                let mut rows = Vec::new();
+                for id in batch {
+                    match id {
+                        10 => rows.push(PublishedFileDetails {
+                            publishedfileid: Some(10),
+                            result: Some(1),
+                            consumer_appid: Some(app),
+                            title: Some("Item A".into()),
+                            hcontent_file: Some(101),
+                            time_updated: Some(10),
+                            children: vec![published_file_details::Child {
+                                publishedfileid: Some(40),
+                                file_type: Some(0),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }),
+                        20 => rows.push(PublishedFileDetails {
+                            publishedfileid: Some(20),
+                            result: Some(1),
+                            consumer_appid: Some(app),
+                            title: Some("Item B".into()),
+                            hcontent_file: Some(202),
+                            time_updated: Some(20),
+                            ..Default::default()
+                        }),
+                        30 => rows.push(PublishedFileDetails {
+                            publishedfileid: Some(30),
+                            result: Some(1),
+                            consumer_appid: Some(app),
+                            title: Some("Item C".into()),
+                            hcontent_file: Some(0),
+                            file_url: Some("https://example.invalid/c.bin".into()),
+                            time_updated: Some(30),
+                            ..Default::default()
+                        }),
+                        _ => {} // Child 40 intentionally omitted -> missing gap.
+                    }
+                }
+                std::future::ready(Ok(CPublishedFileGetDetailsResponse { publishedfiledetails: rows }))
+            },
+            |d, dir| async move {
+                match d.publishedfileid() {
+                    10 | 30 => {
+                        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                        std::fs::write(dir.join("ok.bin"), b"ok").map_err(|e| e.to_string())?;
+                        Ok(2)
+                    }
+                    20 => Err("CDN unavailable for item 20".into()),
+                    other => Err(format!("unexpected item {other}")),
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.downloaded, vec![(10, "Item A".into()), (30, "Item C".into())]);
+        let failed_ids: BTreeSet<u64> = report.failed.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(failed_ids, BTreeSet::from([20, 40]));
+
+        let rec = Record::read(&owned, app).unwrap();
+        assert_eq!(rec.installed[&10].manifest, 101);
+        assert_eq!(rec.installed[&20].manifest, 201);
+        assert_eq!(rec.installed[&20].updated, 5);
+        assert_eq!(rec.installed[&30].updated, 30);
+
+        // Non-canonical numeric keys in private ACF must fail closed.
+        let bad_acf = temp.path().join("bad_appworkshop.acf");
+        std::fs::write(
+            &bad_acf,
+            br#""AppWorkshop" { "appid" "5100"
+                "WorkshopItemsInstalled" { "042" { "size" "1" "timeupdated" "2" "manifest" "3" } }
+                "WorkshopItemDetails" { "042" { "subscribedby" "77" } } }"#,
+        )
+        .unwrap();
+        assert!(Record::read(&bad_acf, 5100).is_err());
     }
 }

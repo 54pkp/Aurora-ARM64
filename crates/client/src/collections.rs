@@ -341,11 +341,34 @@ pub mod local {
 
     pub fn revision() -> u64 { REVISION.load(Ordering::Acquire) }
 
+    /// Canonical case-folded, whitespace-collapsed shelf identity matching
+    /// P08 Tech Collections preview and local-shelf deduplication.
+    pub fn canonical_name(name: &str) -> String {
+        name.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().join(" ")
+    }
+
+    fn has_invisible_format_char(name: &str) -> bool {
+        name.chars().any(|c| {
+            matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{feff}'
+            )
+        })
+    }
+
     fn valid(name: &str) -> bool {
         !name.is_empty()
             && name.trim() == name
             && name.chars().count() <= MAX_NAME_CHARS
             && !name.chars().any(char::is_control)
+    }
+
+    fn valid_edit_name(name: &str) -> bool {
+        valid(name) && !has_invisible_format_char(name)
     }
 
     impl Shelf {
@@ -397,8 +420,9 @@ pub mod local {
                 Edit::Create(_, 0) | Edit::Set(_, 0, _) => return Err(Error::Stale),
                 Edit::Create(raw, id) => {
                     let name = raw.trim();
-                    if !valid(name) { return Err(Error::Name); }
-                    if next.groups.iter().any(|g| g.name.to_lowercase() == name.to_lowercase()) {
+                    if !valid_edit_name(name) { return Err(Error::Name); }
+                    let key_name = canonical_name(name);
+                    if next.groups.iter().any(|g| canonical_name(&g.name) == key_name) {
                         return Err(Error::Duplicate);
                     }
                     if next.groups.len() >= MAX_SHELVES { return Err(Error::Limit); }
@@ -408,8 +432,9 @@ pub mod local {
                 Edit::CreateMany(raw, ids) => {
                     if ids.is_empty() || ids.contains(&0) { return Err(Error::Stale); }
                     let name = raw.trim();
-                    if !valid(name) { return Err(Error::Name); }
-                    if next.groups.iter().any(|g| g.name.to_lowercase() == name.to_lowercase()) {
+                    if !valid_edit_name(name) { return Err(Error::Name); }
+                    let key_name = canonical_name(name);
+                    if next.groups.iter().any(|g| canonical_name(&g.name) == key_name) {
                         return Err(Error::Duplicate);
                     }
                     if next.groups.len() >= MAX_SHELVES { return Err(Error::Limit); }
@@ -419,8 +444,9 @@ pub mod local {
                 Edit::Rename(key, raw) => {
                     let index = self.index(key)?;
                     let name = raw.trim();
-                    if !valid(name) { return Err(Error::Name); }
-                    if self.groups.iter().enumerate().any(|(i,g)| i != index && g.name.to_lowercase() == name.to_lowercase()) {
+                    if !valid_edit_name(name) { return Err(Error::Name); }
+                    let key_name = canonical_name(name);
+                    if self.groups.iter().enumerate().any(|(i,g)| i != index && canonical_name(&g.name) == key_name) {
                         return Err(Error::Duplicate);
                     }
                     next.groups[index].name = name.into();
@@ -457,6 +483,19 @@ pub mod local {
         fn lock(path: &std::path::Path) -> Result<std::fs::File, Error> {
             let dir = path.parent().ok_or(Error::Storage)?;
             crate::store::ensure_private_dir(dir).map_err(|_| Error::Storage)?;
+            let lock_path = path.with_extension("lock");
+            if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(Error::Storage);
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if meta.file_attributes() & 0x400 != 0 {
+                        return Err(Error::Storage);
+                    }
+                }
+            }
             let mut options = std::fs::OpenOptions::new();
             options.read(true).write(true).create(true).truncate(false);
             #[cfg(unix)]
@@ -464,7 +503,7 @@ pub mod local {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
             }
-            let file = options.open(path.with_extension("lock")).map_err(|_| Error::Storage)?;
+            let file = options.open(&lock_path).map_err(|_| Error::Storage)?;
             if !file.metadata().map_err(|_| Error::Storage)?.is_file() { return Err(Error::Storage); }
             fs4::FileExt::try_lock(&file).map_err(|e| match e {
                 fs4::TryLockError::WouldBlock => Error::Busy,
@@ -618,6 +657,101 @@ pub mod local {
             assert_eq!(b.groups()[0].games.len(), 193);
             assert_eq!(b.generation, 2);
             assert_eq!(b.edited(1, Edit::SetMany(key, vec![0, 5])), Err(Error::Stale));
+        }
+
+        #[test]
+        fn p08_canonical_name_prevents_whitespace_and_invisible_duplicate_shelves() {
+            assert_eq!(canonical_name("  Steam   Deck\u{3000}Verified "), "steam deck verified");
+            let a = empty(41).edited(41, Edit::CreateMany("Steam  Deck", vec![10, 20])).unwrap();
+            let id = a.id(0);
+            // Whitespace-variant or full-width-space duplicates must be rejected so P08 replay stays unambiguous.
+            assert_eq!(a.edited(41, Edit::Create("Steam Deck", 30)), Err(Error::Duplicate));
+            assert_eq!(a.edited(41, Edit::CreateMany("steam\u{3000}deck", vec![30])), Err(Error::Duplicate));
+            // Invisible BiDi / zero-width spoofing names are rejected on create and rename.
+            for bad in ["Steam\u{200b}Deck", "DLSS\u{202e}SR", "\u{feff}FSR"] {
+                assert_eq!(a.edited(41, Edit::Create(bad, 30)), Err(Error::Name));
+                assert_eq!(a.edited(41, Edit::Rename(id, bad)), Err(Error::Name));
+            }
+            // Normalizing a shelf's own spacing via Rename is allowed, while colliding with a sibling is refused.
+            let b = a.edited(41, Edit::Rename(id, "Steam Deck")).unwrap();
+            assert_eq!(b.groups()[0].name, "Steam Deck");
+            let c = b.edited(41, Edit::Create("PCGW · FSR 3", 40)).unwrap();
+            let fsr_id = c.id(1);
+            assert_eq!(c.edited(41, Edit::Rename(fsr_id, "steam   deck")), Err(Error::Duplicate));
+        }
+
+        #[test]
+        fn p08_repeat_import_set_many_is_zero_write_idempotent_and_detects_stale_disk() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("p08-shelf.json");
+            let write = crate::store::write_private;
+            let mut shelf = empty(718);
+            shelf.apply_at(718, Edit::CreateMany("Deck Verified", vec![10, 20, 30, 10]), &path, write).unwrap();
+            let id = shelf.id(0);
+            let mut stale = shelf.clone();
+            let gen_before = shelf.generation;
+            let bytes_before = std::fs::read(&path).unwrap();
+
+            // Re-importing identical / subset / empty additions must perform zero writes and keep generation intact.
+            for replay in [vec![], vec![10, 30], vec![20, 20, 10]] {
+                shelf
+                    .apply_at(718, Edit::SetMany(id, replay), &path, |_, _| panic!("idempotent replay wrote"))
+                    .unwrap();
+                assert_eq!(shelf.generation, gen_before);
+                assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+            }
+
+            // Adding one new member writes once; stale reader's no-op replay must still detect stale disk state.
+            let mut writes = 0usize;
+            shelf
+                .apply_at(718, Edit::SetMany(id, vec![30, 40]), &path, |p, b| {
+                    writes += 1;
+                    write(p, b)
+                })
+                .unwrap();
+            assert_eq!(writes, 1);
+            assert_eq!(shelf.groups()[0].games, [10, 20, 30, 40].into_iter().collect());
+            assert_eq!(
+                stale.apply_at(718, Edit::SetMany(id, vec![]), &path, |_, _| panic!("stale replay wrote")),
+                Err(Error::Stale)
+            );
+        }
+
+        #[test]
+        fn p08_multi_category_tech_shelves_stay_isolated_from_steam_cloud_diff() {
+            let mut shelf = empty(718);
+            shelf = shelf.edited(718, Edit::CreateMany("Deck Verified", vec![10, 20])).unwrap();
+            shelf = shelf.edited(718, Edit::CreateMany("Upscaling · DLSS SR", vec![20, 30])).unwrap();
+            shelf = shelf.edited(718, Edit::CreateMany("Runtime · Linux Native", vec![40])).unwrap();
+            assert_eq!(shelf.groups().len(), 3);
+            let deck_id = shelf.id(0);
+            let dlss_id = shelf.id(1);
+            let native_id = shelf.id(2);
+
+            // Editing one category shelf never mutates sibling category memberships or IDs.
+            let updated = shelf.edited(718, Edit::ReplaceMembers(dlss_id, [30, 50].into_iter().collect())).unwrap();
+            assert_eq!(updated.id(0), deck_id);
+            assert_eq!(updated.id(1), dlss_id);
+            assert_eq!(updated.id(2), native_id);
+            assert_eq!(updated.groups()[0].games, [10, 20].into_iter().collect());
+            assert_eq!(updated.groups()[1].games, [30, 50].into_iter().collect());
+            assert_eq!(updated.groups()[2].games, [40].into_iter().collect());
+
+            // Even if a Tech collection key were ever inserted into a Steam Collections map,
+            // safe_cloud_diff holds it and guard_cloud_upload refuses writing it back to Steam.
+            let base = super::super::Collections::new();
+            let mut local = super::super::Collections::new();
+            local.insert("uc-tech-dlss".into(), Entry { name: "Upscaling · DLSS SR".into(), games: [30, 50].into() });
+            local.insert("favorite".into(), Entry { name: String::new(), games: [10].into() });
+            let (writes, deletes, held) = super::super::safe_cloud_diff(&base, &local);
+            assert!(held);
+            assert!(deletes.is_empty());
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0].0, "favorite");
+            assert!(super::super::guard_cloud_upload(
+                &[("uc-tech-dlss".into(), Entry { name: "Upscaling · DLSS SR".into(), games: [30, 50].into() })],
+                &[]
+            ).is_err());
         }
     }
 }
