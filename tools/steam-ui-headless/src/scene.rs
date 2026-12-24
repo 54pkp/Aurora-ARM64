@@ -889,37 +889,6 @@ fn bound_capsule_tint(focused: bool) -> Color32 {
     }
 }
 
-fn paint_snapshot_radial(
-    p: &Painter,
-    screen: Rect,
-    center: [f32; 2],
-    radii: [f32; 2],
-    inner: Color32,
-    outer: Color32,
-) {
-    const N: u32 = 16;
-    let mut mesh = Mesh::default();
-    for row in 0..=N {
-        for col in 0..=N {
-            let u = col as f32 / N as f32;
-            let v = row as f32 / N as f32;
-            let t = ((u - center[0]) / radii[0])
-                .hypot((v - center[1]) / radii[1])
-                .min(1.0);
-            mesh.colored_vertex(
-                screen.min + vec2(screen.width() * u, screen.height() * v),
-                w::mix(inner, outer, t),
-            );
-            if row < N && col < N {
-                let a = row * (N + 1) + col;
-                mesh.add_triangle(a, a + 1, a + N + 2);
-                mesh.add_triangle(a, a + N + 2, a + N + 1);
-            }
-        }
-    }
-    p.add(mesh);
-}
-
 fn paint_bound_home(
     p: &Painter,
     screen: Rect,
@@ -1229,14 +1198,7 @@ fn paint_bound_detail(
     // elliptical base, then adds the BasicUI body surface below the hero.
     // A missing separate same-game hero_blur retains the normal glass base.
     // Neither the sharp hero nor a golden screenshot is a substitute.
-    paint_snapshot_radial(
-        p,
-        screen,
-        [0.45, 0.35],
-        [1.0, 1.0],
-        SpPalette::GLASS_RADIAL_CENTER,
-        SpPalette::GLASS_RADIAL_EDGE,
-    );
+    detail_body_paint::paint_detail_canvas(p, screen);
     let blur = (detail_has_blur && textures.get(DETAIL_HERO_BLUR_INDEX).is_some())
         .then(|| crate::fixture::id(DETAIL_HERO_BLUR_INDEX));
     let [w, h] = textures[HERO_INDEX].size();

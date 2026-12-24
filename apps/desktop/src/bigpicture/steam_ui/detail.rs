@@ -37,7 +37,7 @@ use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
 pub(crate) use super::detail_body_paint::GameDetailHeroLayout;
 use super::detail_body_paint::{
-    detail_cover_uv, detail_hero_edge_shade, detail_hero_layout_scoped, paint_detail_hero_veil,
+    detail_cover_uv, detail_hero_edge_shade, detail_hero_layout_scoped, paint_detail_canvas, paint_detail_hero_veil,
     paint_detail_icon_face, paint_detail_installed_play_face, paint_detail_logo, paint_detail_hero_art,
     detail_sample_wash, paint_detail_sampled_wash, DetailWash,
     detail_blur_reflection_rect, paint_detail_reflected_body, detail_activity_body_area,
@@ -573,14 +573,20 @@ fn draw_inner(
         compute_detail_hero_layout(view, top, header_h, model.is_soundtrack, show_stop_square, s)
     };
 
-    // Base SteamOS `#0e141b` canvas extending behind the `40px` Top Bar.
-    let min_canvas_h = (view.height() + header_h).max(760.0 * s);
-    let canvas_rect = Rect::from_min_size(
-        pos2(view.left(), layout.hero_rect.top()),
-        vec2(view.width(), min_canvas_h),
-    );
-    ui.painter()
-        .rect_filled(canvas_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+    // BasicUI fixes its glass to the launcher viewport. Keep the original
+    // canvas for overlaid, high-contrast and non-launcher Detail states.
+    if style.native_ambient && !gear_owns_input {
+        let screen = ui.ctx().content_rect();
+        let viewport = Rect::from_min_max(pos2(view.left(), screen.top()), pos2(view.right(), screen.bottom()));
+        paint_detail_canvas(ui.painter(), viewport);
+    } else {
+        let min_canvas_h = (view.height() + header_h).max(760.0 * s);
+        let canvas = Rect::from_min_size(
+            pos2(view.left(), layout.hero_rect.top()),
+            vec2(view.width(), min_canvas_h),
+        );
+        ui.painter().rect_filled(canvas, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+    }
 
     // 2. Full-bleed Hero (`406px` max) + `75px` `.TopGradient` + smooth bottom blend + Logo.
     // The scrolling page Ui is clipped below chrome. Paint the same hero

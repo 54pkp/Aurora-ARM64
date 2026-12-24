@@ -204,6 +204,34 @@ pub(super) fn detail_hero_layout_scoped(
     }
 }
 
+/// The BasicUI Detail glass belongs to the stationary viewport, not the
+/// scrolling Hero or Activity strip. Native and measured replay share the
+/// recorded 100%/100% ellipse, centered at 45%/35%.
+pub(super) fn paint_detail_canvas(p: &Painter, viewport: Rect) {
+    if !primitives::rect_is_finite(viewport) || !viewport.intersect(p.clip_rect()).is_positive() {
+        return;
+    }
+    const N: u32 = 16;
+    let mut mesh = egui::Mesh::default();
+    for row in 0..=N {
+        for col in 0..=N {
+            let u = col as f32 / N as f32;
+            let v = row as f32 / N as f32;
+            let t = (u - 0.45).hypot(v - 0.35).min(1.0);
+            mesh.colored_vertex(
+                viewport.min + vec2(viewport.width() * u, viewport.height() * v),
+                w::mix(SpPalette::GLASS_RADIAL_CENTER, SpPalette::GLASS_RADIAL_EDGE, t),
+            );
+            if row < N && col < N {
+                let a = row * (N + 1) + col;
+                mesh.add_triangle(a, a + 1, a + N + 2);
+                mesh.add_triangle(a, a + N + 2, a + N + 1);
+            }
+        }
+    }
+    p.add(mesh);
+}
+
 pub(super) fn detail_hero_edge_shade(hero: Rect, native_edge: bool) -> (Rect, Color32) {
     let start = if native_edge { 0.84 } else { 0.42 };
     let shade = if native_edge {
@@ -994,6 +1022,36 @@ mod detail_material_tests {
         }
         assert!(detail_logo_draw_rect(slot, egui::Vec2::ZERO, Align2::CENTER_CENTER, 1.42).is_none());
         assert!(detail_logo_draw_rect(slot, source, Align2::CENTER_CENTER, f32::NAN).is_none());
+    }
+
+    #[test]
+    fn detail_glass_keeps_viewport_coordinates_under_activity_clips() {
+        let viewport = Rect::from_min_size(pos2(20.0, 40.0), vec2(960.0, 540.0));
+        let clips = [
+            viewport.shrink(4.0),
+            Rect::from_min_max(pos2(20.0, 210.0), pos2(980.0, 520.0)),
+        ];
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            for clip in clips {
+                paint_detail_canvas(&ui.painter().with_clip_rect(clip), viewport);
+            }
+            paint_detail_canvas(ui.painter(), Rect::NOTHING);
+        });
+        let meshes: Vec<_> = out.shapes.iter().filter_map(|shape| {
+            let egui::Shape::Mesh(mesh) = &shape.shape else { return None; };
+            (mesh.vertices.len() == 17 * 17).then_some((shape.clip_rect, mesh))
+        }).collect();
+        assert_eq!(meshes.len(), 2);
+        assert_eq!([meshes[0].0, meshes[1].0], clips);
+        let vertices = &meshes[0].1.vertices;
+        assert_eq!(vertices, &meshes[1].1.vertices);
+        assert_eq!(vertices.first().unwrap().pos, viewport.min);
+        assert_eq!(vertices.last().unwrap().pos, viewport.max);
+        let near_center = vertices[6 * 17 + 7].color;
+        let far_corner = vertices.last().unwrap().color;
+        assert!(near_center.r() > far_corner.r() && near_center.b() > far_corner.b());
+        out.textures_delta.clear();
     }
 
     #[test]
