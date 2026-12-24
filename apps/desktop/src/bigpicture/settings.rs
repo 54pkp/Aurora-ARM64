@@ -235,7 +235,7 @@ pub(crate) fn steam_rail_width(total_w: f32, s: f32) -> f32 {
     let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
     let total_w = if total_w.is_finite() && total_w > 0.0 { total_w } else { 0.0 };
     // total_w is already in viewport points: only the CSS px minimum scales.
-    (total_w * 0.20).max(steam_skin_settings::MIN_RAIL_WIDTH * s).min(total_w * 0.34)
+    crate::bigpicture::steam_ui::settings_paint::rail_width(total_w, steam_skin_settings::MIN_RAIL_WIDTH * s, 0.34)
 }
 /// Responsive section rail width: keeps Chinese and English section names
 /// readable while preserving right-column space at 150% UI scale.

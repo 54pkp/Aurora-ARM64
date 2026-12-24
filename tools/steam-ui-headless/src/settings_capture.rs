@@ -2,7 +2,7 @@
 //! No capture text, assets, or network/account state are deserialized.
 //! Switch appearance is measured geometry, never a live or inferred radio value.
 
-use super::{paint, w};
+use super::{paint, settings_paint::{self, CATEGORY_SCALE, CARD_GAP, RowColumn}, w};
 use crate::steam_skin::SpPalette;
 use egui::{Align2, Color32, CornerRadius, Painter, Rect, pos2, vec2};
 use i18n::{Lang, tr_for_language};
@@ -343,23 +343,15 @@ impl SwitchAppearance {
     }
 
     fn paint(&self, p: &Painter, visual: WifiVisual) {
-        let radius = (self.track.height() * 0.5).round().clamp(0.0, 255.0) as u8;
-        p.rect_filled(
-            self.track,
-            CornerRadius::same(radius),
-            if visual == WifiVisual::On {
-                SpPalette::BLUE_8
-            } else {
-                SpPalette::SURFACE_TRANSLUCENT_15
-            },
+        settings_paint::paint_switch_track(p, self.track, if visual == WifiVisual::On {
+            SpPalette::BLUE_8
+        } else {
+            SpPalette::SURFACE_TRANSLUCENT_15
+        });
+        settings_paint::paint_switch_thumb(p,
+            self.rendered_thumb(visual).map(|thumb| (thumb.center(), thumb.width() * 0.5)),
+            SpPalette::HIGH_EMPHASIS,
         );
-        if let Some(thumb) = self.rendered_thumb(visual) {
-            p.circle_filled(
-                thumb.center(),
-                thumb.width() * 0.5,
-                SpPalette::HIGH_EMPHASIS,
-            );
-        }
     }
 }
 
@@ -569,13 +561,9 @@ impl SettingsCapture {
     // components exist and their intrinsic CSS sizes, not absolute paint
     // coordinates. Calculate columns, insets and sequential rows anew.
     fn flow(&self, body: Rect) -> Self {
-        let rail_width = rail_width_for(body.width());
-        let rail = Rect::from_min_max(body.min, pos2(body.left() + rail_width, body.bottom()));
-        let panel = Rect::from_min_max(pos2(rail.right(), body.top()), body.max);
-        let pad = (body.width() * 0.028).min(panel.width() * 0.20);
-        let content_w = (panel.width() - 2.0 * pad).clamp(1.0, 1100.0);
-        let x = panel.center().x - content_w * 0.5;
-        let field = |y, h| Rect::from_min_size(pos2(x, y), vec2(content_w, h));
+        let (rail, panel) = settings_paint::columns(body, rail_width_for(body.width()));
+        let flow = RowColumn::measured(panel, body.width());
+        let field = |y, h| flow.row(y, h);
         let title = field(body.top() + 24.0, self.title.height());
         let wifi_field = field(title.bottom() + 10.0, self.wifi_field.height());
         let first_section = field(wifi_field.bottom() + 24.0, self.sections[0].height());
@@ -591,9 +579,8 @@ impl SettingsCapture {
                 y = second_section.bottom();
                 second = true;
             }
-            let row = field(y, prior.row.height());
+            let row = flow.next(&mut y, prior.row.height(), CARD_GAP);
             network_fields.push(prior.flow_at(row));
-            y = row.bottom() + 6.0;
         }
 
         let pad_rail = (12.0 + 0.014 * body.width()).min(rail.width() * 0.22);
@@ -606,9 +593,8 @@ impl SettingsCapture {
                 y += (tab.row.top() - self.tabs[index - 1].row.bottom()).clamp(0.0, 24.0);
             }
             let row = Rect::from_min_size(pos2(rail.left(), y), vec2(rail.width(), 42.0));
-            let zoom = if index == INTERNET_INDEX { 1.1 } else { 1.0 };
-            let origin = rail.width() * 0.12;
-            let offset = |v| rail.left() + origin + (v - origin) * zoom;
+            let zoom = if index == INTERNET_INDEX { CATEGORY_SCALE } else { 1.0 };
+            let offset = |v| settings_paint::category_x(row, v, zoom);
             let icon = Rect::from_center_size(
                 pos2(offset(pad_rail) + 11.5, row.center().y),
                 tab.icon.size(),
@@ -645,17 +631,11 @@ impl SettingsCapture {
         let body_painter = p.with_clip_rect(body);
         let rail_painter = body_painter.with_clip_rect(self.rail.intersect(body));
         let panel_painter = body_painter.with_clip_rect(self.panel.intersect(body));
-        body_painter.rect_filled(
+        // Include fractional raster edges outside rounded sidecar nodes.
+        settings_paint::paint_columns(
+            &body_painter,
             Rect::from_min_max(body.min, pos2(self.rail.right(), body.bottom())),
-            CornerRadius::ZERO,
-            SpPalette::PROPERTIES_NAV_BG,
-        );
-        // The compositor can represent fractional measured screen edges that
-        // layout nodes round to half a CSS pixel; fill those edges too.
-        body_painter.rect_filled(
             Rect::from_min_max(pos2(self.panel.left(), body.top()), body.max),
-            CornerRadius::ZERO,
-            SpPalette::PROPERTIES_CONTENT_BG,
         );
 
         // Group gaps come from the measured rail; use the existing production
@@ -683,18 +663,7 @@ impl SettingsCapture {
             }
             let active = index == INTERNET_INDEX;
             let ink = if active {
-                w::gradient(
-                    &rail_painter,
-                    row,
-                    SpPalette::ACTIVE_TAB_BLUE_40,
-                    Color32::TRANSPARENT,
-                    true,
-                );
-                rail_painter.rect_filled(
-                    Rect::from_min_size(row.min, vec2(1.0, row.height())),
-                    CornerRadius::ZERO,
-                    SpPalette::BLUE_8,
-                );
+                settings_paint::paint_category_highlight(&rail_painter, row, 0.0, 1.0);
                 SpPalette::HIGH_EMPHASIS
             } else {
                 SpPalette::GREYNEUTRAL_12
@@ -703,7 +672,7 @@ impl SettingsCapture {
             // them directly in CSS coordinates, not a second inferred zoom.
             if active {
                 // Static Internet category silhouette, not a signal-level icon.
-                paint_internet_category(&rail_painter, tab.icon, ink);
+                settings_paint::paint_internet_category(&rail_painter, tab.icon, ink);
             } else {
                 rail_painter.text(
                     tab.icon.center(),
@@ -750,7 +719,7 @@ impl SettingsCapture {
             .chain(std::iter::once(self.wifi_field))
         {
             if row.intersects(body) {
-                panel_painter.rect_filled(row, CornerRadius::same(2), SpPalette::GREYNEUTRAL_6);
+                settings_paint::paint_card(&panel_painter, row, false, 1.0);
             }
         }
         draw(
@@ -836,39 +805,7 @@ impl SettingsCapture {
 }
 
 fn rail_width_for(width: f32) -> f32 {
-    (width * 0.20).max(240.0).min(width * 0.65)
-}
-
-/// TC-3 PagedSettings panes extend under the transparent global header.
-/// This is the same independent column rule as the body, not a gold texture.
-pub(crate) fn paint_header_backdrop(p: &Painter, bar: Rect) {
-    let split = bar.left() + rail_width_for(bar.width());
-    p.rect_filled(
-        Rect::from_min_max(bar.min, pos2(split, bar.bottom())),
-        CornerRadius::ZERO,
-        SpPalette::PROPERTIES_NAV_BG,
-    );
-    p.rect_filled(
-        Rect::from_min_max(pos2(split, bar.top()), bar.max),
-        CornerRadius::ZERO,
-        SpPalette::PROPERTIES_CONTENT_BG,
-    );
-}
-
-fn paint_internet_category(p: &Painter, rect: Rect, ink: Color32) {
-    // The launcher category's constant three arcs (no connectivity state).
-    let u = rect.width().min(rect.height()) / 20.0;
-    let xy = |x: f32, y: f32| rect.min + vec2(x, y) * u;
-    for radius in [6.8, 11.3, 15.8] {
-        let points = (0..=12)
-            .map(|step| {
-                let a = std::f32::consts::FRAC_PI_2 * step as f32 / 12.0;
-                xy(1.7 + radius * a.sin(), 18.1 - radius * a.cos())
-            })
-            .collect();
-        p.add(egui::Shape::line(points, egui::Stroke::new(2.0 * u, ink)));
-    }
-    p.circle_filled(xy(3.6, 16.2), 1.9 * u, ink);
+    settings_paint::rail_width(width, 240.0, 0.65)
 }
 
 fn contains_box(outer: Rect, inner: Rect) -> bool {

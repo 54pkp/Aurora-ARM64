@@ -38,6 +38,7 @@ pub(crate) mod modals;
 pub(crate) mod osk;
 pub(crate) mod primitives;
 pub(crate) mod qam;
+pub(crate) mod settings_paint;
 
 use super::paint;
 use super::steam_skin::{SpMetrics, SpPalette, SpTypography};

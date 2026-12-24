@@ -5,6 +5,7 @@
 //! [`SteamSettingsCategory`] icon/title mapping, and painting primitives for
 //! rail rows, section headers, value rows, and storage breakdown bars.
 
+use super::steam_ui::settings_paint;
 use egui::{Align2, Color32, CornerRadius, Painter, Rect, pos2, vec2};
 use i18n::Lang;
 use crate::bigpicture::system::accessibility::fixed_label;
@@ -46,7 +47,9 @@ pub(super) const COLOR_SETTING_VALUE: Color32 = SpPalette::BLUE_10;
 pub(super) const COLOR_INFO_LABEL: Color32 = SpPalette::GREYNEUTRAL_12;
 pub(super) const COLOR_INFO_VALUE: Color32 = SpPalette::HIGH_EMPHASIS;
 pub(super) const COLOR_SETTING_DANGER: Color32 = Color32::from_rgb(0xff, 0xa1, 0x92);
+#[cfg(test)]
 const COLOR_SETTING_FOCUS: Color32 = SpPalette::GREYNEUTRAL_8;
+#[cfg(test)]
 const COLOR_SETTING_CARD: Color32 = SpPalette::GREYNEUTRAL_6;
 pub(super) const COLOR_SETTING_SELECTOR: Color32 = Color32::from_rgb(0x44, 0x46, 0x4d);
 
@@ -61,7 +64,7 @@ pub const MIN_TOUCH_TARGET_PX: f32 = 44.0;
 
 /// o-76/o-78/o-80: 23px field inset, 11–12px inter-card gap and a
 /// 475×76px selector at the reference ~1.9x Settings scale.
-pub(super) const SETTINGS_CARD_GAP: f32 = 6.0;
+pub(super) const SETTINGS_CARD_GAP: f32 = settings_paint::CARD_GAP;
 pub(super) const SETTINGS_FIELD_PAD: f32 = 12.0;
 pub(super) const SETTINGS_SELECTOR_WIDTH: f32 = 250.0;
 pub(super) const SETTINGS_SELECTOR_HEIGHT: f32 = 40.0;
@@ -248,9 +251,8 @@ fn rail_label_inset(rail_width: f32, viewport_width: f32, scale: f32) -> f32 {
 /// CSS viewport units use the full page width, not the rail width or physical DPI.
 pub(super) fn rail_label_metrics(rect: Rect, viewport_w: f32, s: f32, hot: bool) -> (f32, f32, f32) {
     let inset = rail_label_inset(rect.width(), viewport_w, s);
-    let origin = rect.width() * 0.12;
-    let zoom = if hot { 1.1 } else { 1.0 };
-    let x = |offset: f32| rect.left() + origin + (offset - origin) * zoom;
+    let zoom = if hot { settings_paint::CATEGORY_SCALE } else { 1.0 };
+    let x = |offset: f32| settings_paint::category_x(rect, offset, zoom);
     (x(inset), x(inset + 36.0 * s), s * zoom)
 }
 
@@ -286,17 +288,7 @@ fn paint_launcher_rail_icon(
         ));
     };
     match category {
-        C::Internet => {
-            // Three constant-width signal arcs, not Wi-Fi strength.
-            for radius in [6.8, 11.3, 15.8] {
-                let points = (0..=12).map(|step| {
-                    let a = std::f32::consts::FRAC_PI_2 * step as f32 / 12.0;
-                    xy(1.7 + radius * a.sin(), 18.1 - radius * a.cos())
-                }).collect();
-                p.add(egui::Shape::line(points, egui::Stroke::new(2.0 * u, ink)));
-            }
-            p.circle_filled(xy(3.6, 16.2), 1.9 * u, ink);
-        }
+        C::Internet => settings_paint::paint_internet_category(p, slot, ink),
         C::Storage => {
             p.add(egui::Shape::convex_polygon(
                 vec![xy(4.0, 3.0), xy(16.0, 3.0), xy(18.5, 10.6), xy(1.5, 10.6)],
@@ -368,25 +360,11 @@ pub(super) fn paint_settings_rail_row(
     }
 
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let internet_selected = launcher_reference_icons && selected && !focused
+        && matches!(category, SteamSettingsCategory::Internet) && rect.width() >= 96.0 * s;
+    let border = if internet_selected { settings_paint::CATEGORY_TRANSPARENT_BORDER * s } else { 0.0 };
     if selected || focused {
-        let shade = if focused { SpPalette::ACTIVE_TAB_BLUE_40 } else { SpPalette::ACTIVE_TAB_BLUE_22 };
-        let mut gradient = egui::Mesh::default();
-        gradient.colored_vertex(rect.left_top(), shade);
-        gradient.colored_vertex(rect.right_top(), Color32::TRANSPARENT);
-        gradient.colored_vertex(rect.right_bottom(), Color32::TRANSPARENT);
-        gradient.colored_vertex(rect.left_bottom(), shade);
-        gradient.add_triangle(0, 1, 2);
-        gradient.add_triangle(0, 2, 3);
-        painter.add(egui::Shape::mesh(gradient));
-    }
-
-    // .Active still has the 22% fade in the content pane. Only :focus has the
-    // 2px left border; a second pointer on the rail misstates gamepad focus.
-    if focused {
-        let indicator = Rect::from_min_size(rect.min, vec2((2.0 * s).min(rect.width()), rect.height()));
-        if indicator.is_positive() {
-            painter.rect_filled(indicator, CornerRadius::ZERO, COLOR_ACCENT);
-        }
+        settings_paint::paint_category_highlight(painter, rect, border, if focused { 2.0 * s } else { 0.0 });
     }
 
     let (icon_color, text_color) = if focused || selected {
@@ -397,6 +375,21 @@ pub(super) fn paint_settings_rail_row(
 
     let center_y = rect.center().y;
     let (icon_x, text_x, ink_scale) = rail_label_metrics(rect, viewport_w, s, selected || focused);
+
+    if internet_selected {
+        let pad = rail_label_inset(rect.width(), viewport_w, s);
+        let (icon_x, text_x) = settings_paint::unfocused_category_positions(rect, pad, border, s);
+        let slot = Rect::from_center_size(pos2(icon_x, center_y), vec2(20.0, 20.0) * ink_scale);
+        let p = painter.with_clip_rect(rect);
+        settings_paint::paint_wireless_geometry(&p, slot, SpPalette::HIGH_EMPHASIS, None);
+        let line_height = settings_paint::CATEGORY_LINE * s;
+        settings_paint::Caption {
+            font_size: 16.0 * ink_scale, line_height,
+            baseline: rect.center().y - line_height * 0.5 + settings_paint::CATEGORY_BASELINE * s,
+        }.paint(&p, pos2(text_x, center_y), Align2::LEFT_CENTER, category.painted_title(lang),
+            w::font(16.0 * ink_scale), SpPalette::HIGH_EMPHASIS);
+        return;
+    }
 
     if rect.width() > 36.0 * s {
         let icon_box = launcher_rail_icon_box(icon_x, center_y, s, ink_scale);
@@ -523,8 +516,7 @@ pub(super) fn paint_settings_field_card(painter: &Painter, rect: Rect, focused: 
         return;
     }
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-    let fill = if focused { COLOR_SETTING_FOCUS } else { COLOR_SETTING_CARD };
-    painter.rect_filled(rect, paint::radius(2.0 * s), fill);
+    settings_paint::paint_card(painter, rect, focused, s);
 }
 
 /// Main Settings content title, backed by the official Odin 3 System shot.
@@ -601,9 +593,9 @@ pub(super) fn paint_locked_settings_toggle(p: &Painter, track: Rect, on: bool) {
         return;
     }
     let r = track.height().min(track.width()) * 0.5;
-    p.rect_filled(track, paint::radius(track.height() * 0.5), SpPalette::GREYNEUTRAL_10);
+    settings_paint::paint_switch_track(p, track, SpPalette::GREYNEUTRAL_10);
     let x = if on { track.right() - r } else { track.left() + r };
-    p.circle_filled(pos2(x, track.center().y), r, COLOR_TEXT_SECONDARY);
+    settings_paint::paint_switch_thumb(p, Some((pos2(x, track.center().y), r)), COLOR_TEXT_SECONDARY);
 }
 
 /// Paint a standard SteamOS settings value row (52px standard height).

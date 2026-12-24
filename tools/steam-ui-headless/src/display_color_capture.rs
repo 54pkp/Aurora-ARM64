@@ -2,13 +2,9 @@
 //! This is not the uncaptured /colorsettings page, and no hardware value or
 //! interaction is represented. Only intrinsic structural geometry is read.
 
-use super::{paint, w};
+use super::{paint, settings_paint::{self, RowColumn, CARD_GAP}, w};
 use crate::steam_skin::{SpPalette, SpTypography};
-use egui::{
-    Align2, CornerRadius, FontFamily, FontId, Painter, Rect, pos2,
-    text::{LayoutJob, TextFormat},
-    vec2,
-};
+use egui::{Align2, FontFamily, FontId, Painter, Rect, pos2, vec2};
 use i18n::{Lang, tr_for_language};
 use serde::Deserialize;
 use std::{fs::File, io::Read, path::Path};
@@ -290,36 +286,18 @@ impl DisplayColorCapture {
     }
 
     fn flow(self, screen: Rect) -> Flow {
-        let rail_width = (screen.width() * 0.20)
-            .max(240.0)
-            .min(screen.width() * 0.65);
-        let rail = Rect::from_min_max(
-            screen.min,
-            pos2(screen.left() + rail_width, screen.bottom()),
-        );
-        let pane = Rect::from_min_max(pos2(rail.right(), screen.top()), screen.max);
-        let pad = (screen.width() * 0.028).min(pane.width() * 0.20);
-        let content = (pane.width() - 2.0 * pad).clamp(1.0, 1100.0);
-        let x = pane.center().x - content * 0.5;
-        let title = Rect::from_min_size(
-            pos2(x, screen.top() + 40.0 + 24.0),
-            vec2(content, self.title_height),
-        );
+        let (rail, pane) = settings_paint::columns(screen, settings_paint::rail_width(screen.width(), 240.0, 0.65));
+        let column = RowColumn::measured(pane, screen.width());
+        let title = column.row(screen.top() + 40.0 + 24.0, self.title_height);
         let y = title.bottom()
             + 10.0
             + self
                 .before_heights
                 .into_iter()
-                .map(|h| h + 6.0)
+                .map(|h| h + CARD_GAP)
                 .sum::<f32>();
-        let card = Rect::from_min_size(pos2(x, y), vec2(content, self.card_height));
-        let button = Rect::from_min_size(
-            pos2(
-                card.right() - 12.0 - self.button_width,
-                card.center().y - self.button_height * 0.5,
-            ),
-            vec2(self.button_width, self.button_height),
-        );
+        let card = column.row(y, self.card_height);
+        let button = settings_paint::action_button(card, 12.0, self.button_width, self.button_height);
         Flow {
             rail,
             pane,
@@ -337,8 +315,7 @@ impl DisplayColorCapture {
             Rect::from_min_size(screen.min, vec2(self.viewport_extent, screen.height()));
         let f = self.flow(layout_screen);
         let p = p.with_clip_rect(screen);
-        p.rect_filled(f.rail, CornerRadius::ZERO, SpPalette::PROPERTIES_NAV_BG);
-        p.rect_filled(f.pane, CornerRadius::ZERO, SpPalette::PROPERTIES_CONTENT_BG);
+        settings_paint::paint_columns(&p, f.rail, f.pane);
         paint::line(
             &p,
             pos2(f.title.left(), f.title.center().y),
@@ -350,12 +327,7 @@ impl DisplayColorCapture {
         );
         // Only the observed entry card and Secondary caption are present.
         // Other controls, current values, navigation and the child page stay absent.
-        p.rect_filled(f.card, CornerRadius::same(2), SpPalette::GREYNEUTRAL_6);
-        p.rect_filled(
-            f.button,
-            CornerRadius::same(2),
-            SpPalette::SURFACE_TRANSLUCENT_15,
-        );
+        settings_paint::paint_card(&p, f.card, false, 1.0);
         paint_button_caption(&p, f.button, lang, self.caption_baseline_css);
     }
 }
@@ -382,34 +354,9 @@ fn paint_button_caption(p: &Painter, button: Rect, lang: Lang, baseline_css: f32
     } else {
         w::font(SpTypography::FIELD_LABEL)
     };
-    let ink = SpPalette::FIELD_LABEL;
-    let content = Rect::from_min_max(button.min + vec2(24.0, 10.0), button.max - vec2(24.0, 10.0));
-    let mut job = LayoutJob::default();
-    job.append(
-        tr_for_language(lang, ENTRY_KEY),
-        0.0,
-        TextFormat {
-            font_id: font,
-            color: ink,
-            line_height: Some(20.0),
-            ..Default::default()
-        },
+    settings_paint::paint_secondary_button(
+        p, button, tr_for_language(lang, ENTRY_KEY), font, false, baseline_css, 1.0,
     );
-    job.wrap.max_rows = 1;
-    let galley = p.layout_job(job);
-    let text = Align2::CENTER_CENTER.anchor_size(content.center(), galley.size());
-    // The independent observation carries a relative typographic baseline,
-    // not an image coordinate. Anchor the shaped glyph baseline to that
-    // measured CSS line box instead of centering the fallback font's
-    // ascender/descender rectangle (which differs from the browser).
-    if let Some(line) = galley.rows.first()
-        && let Some(glyph) = line.row.glyphs.first()
-    {
-        let shaped_baseline = line.pos.y + glyph.pos.y;
-        let y = content.top() + baseline_css - shaped_baseline;
-        p.with_clip_rect(button)
-            .galley(pos2(text.min.x, y), galley, ink);
-    }
 }
 
 #[cfg(test)]

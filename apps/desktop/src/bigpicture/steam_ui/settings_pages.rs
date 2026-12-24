@@ -6,6 +6,7 @@ use ui::icons;
 
 use super::super::{self as host, Row};
 use super::ThemeIntent;
+use crate::bigpicture::steam_ui::settings_paint;
 
 pub(super) const THEME_ENTRY: &str = "appearance-open-themes";
 pub(super) const THEME_CRUMB: &str = "subpage-breadcrumb";
@@ -637,10 +638,7 @@ impl SettingsPageLayout {
         let pad = steam_skin_settings::settings_field_inset(row.width(), s);
         let button_w = (160.0 * s).min(row.width() * 0.40);
         let button_h = (40.0 * s).min(row.height());
-        let button = Rect::from_min_size(
-            pos2(row.right() - pad - button_w, row.center().y - button_h * 0.5),
-            vec2(button_w, button_h),
-        );
+        let button = settings_paint::action_button(row, pad, button_w, button_h);
         let title = Rect::from_min_max(
             pos2(row.left() + pad + 32.0 * s, row.top()),
             pos2(button.left() - 12.0 * s, row.bottom()),
@@ -656,13 +654,7 @@ impl SettingsPageLayout {
         p: &Painter, field: SettingsActionField, leading_icon: &str, title: &std::sync::Arc<egui::Galley>,
         title_color: Color32, button: &str, focused: bool, s: f32,
     ) {
-        if !title.job.text.is_empty() {
-            p.text(field.icon, Align2::CENTER_CENTER, leading_icon, w::font(24.0 * s), title_color);
-            p.with_clip_rect(field.title.intersect(p.clip_rect())).galley(
-                pos2(field.title.left(), field.title.center().y - title.size().y * 0.5),
-                title.clone(), title_color,
-            );
-        }
+        Self::paint_settings_action_title(p, field, leading_icon, title, title_color, s);
         let (fill, ink) = if focused {
             (steam_skin_settings::COLOR_FOCUS_PILL, steam_skin_settings::COLOR_FOCUS_TEXT)
         } else {
@@ -672,6 +664,37 @@ impl SettingsPageLayout {
         p.rect_filled(field.button, paint::radius(2.0 * s), fill);
         paint::line(&p, field.button.center(), Align2::CENTER_CENTER, button, w::font(16.0 * s),
             ink, (field.button.width() - 16.0 * s).max(0.0));
+    }
+
+    fn paint_settings_action_title(
+        p: &Painter, field: SettingsActionField, leading_icon: &str, title: &std::sync::Arc<egui::Galley>,
+        title_color: Color32, s: f32,
+    ) {
+        if !title.job.text.is_empty() {
+            p.text(field.icon, Align2::CENTER_CENTER, leading_icon, w::font(24.0 * s), title_color);
+            p.with_clip_rect(field.title.intersect(p.clip_rect())).galley(
+                pos2(field.title.left(), field.title.center().y - title.size().y * 0.5),
+                title.clone(), title_color,
+            );
+        }
+    }
+
+    fn paint_display_color_action_field(
+        p: &Painter, field: SettingsActionField, leading_icon: &str, title: &std::sync::Arc<egui::Galley>,
+        title_color: Color32, button: &str, focused: bool, s: f32,
+    ) {
+        // The reference supplies the relative CSS baseline; live locale and font
+        // remain authoritative, including hardware-specific alternative labels.
+        let font = w::font(16.0 * s);
+        if p.layout_no_wrap(button.to_owned(), font.clone(), title_color).size().x >
+                (field.button.width() - 16.0 * s).max(0.0) {
+            // Keep the existing clipped text fallback in a long locale.
+            Self::paint_settings_action_field(p, field, leading_icon, title, title_color, button, focused, s);
+            return;
+        }
+        Self::paint_settings_action_title(p, field, leading_icon, title, title_color, s);
+        settings_paint::paint_secondary_button(p, field.button, button, font, focused,
+            settings_paint::SECONDARY_BASELINE * s, s);
     }
 
 
@@ -740,7 +763,9 @@ mod row_renderer {
         assert_eq!(settings_text_rows(false, 2), 2);
         assert_eq!(settings_text_rows(false, 3), 3);
     }
-    use super::host::*;
+    use super::{host::*, settings_paint::{self, RowColumn}};
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    use crate::bigpicture::{steam_skin::SpPalette, system::net_diag::WifiSecurity};
 
     impl SettingsRowPass {
         pub(in crate::bigpicture::settings) fn render(
@@ -762,6 +787,7 @@ mod row_renderer {
             child.set_clip_rect(row_clip);
             let q = child.painter().clone();
             let mut y = rows_top - pos;
+            let column = RowColumn { x, width };
             let mut picked: Option<Act> = None;
             let mut picked_step: Option<(StepAct, ChoiceChange)> = None;
             let mut first_row = None;
@@ -1146,8 +1172,7 @@ mod row_renderer {
                         let show_note = note_geometry && !(gap7_screen && matches!(key.as_str(), "gap7-family-copies" | "lib-whats-new"));
                         let note_g = show_note.then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, settings_text_rows(steam_skin, 3)));
                         let h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
-                        let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                        y += h + row_gap;
+                        let r = column.next(&mut y, h, row_gap);
                         let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
                         if steam_skin {
                             let geom = steam_skin_settings::settings_toggle_geometry(shown, control_scale, note_geometry);
@@ -1298,22 +1323,71 @@ mod row_renderer {
                         {
                             let label_g = layout_wrapped(&q, title, field_label_font.clone(), c, field.title.width(), 2);
                             let h = settings_action_card_height(label_g.size().y, control_scale);
-                            let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                            y += h + row_gap;
+                            let r = column.next(&mut y, h, row_gap);
                             let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
                             if let Some(field) = action_field(shown) {
-                                SettingsPageLayout::paint_settings_action_field(&q, field, icon, &label_g, c, button, hit.focused, control_scale);
+                                if steam_launcher && reference.is_some() && section == DISPLAY && key == DISPLAY_COLOR_DISCLOSURE {
+                                    SettingsPageLayout::paint_display_color_action_field(
+                                        &q, field, icon, &label_g, c, button, hit.focused, control_scale,
+                                    );
+                                } else {
+                                    SettingsPageLayout::paint_settings_action_field(
+                                        &q, field, icon, &label_g, c, button, hit.focused, control_scale,
+                                    );
+                                }
                             }
                             // The right button is paint only; the existing row owns
                             // the one semantic focus, click and activation path.
                             route_settings_action(&mut picked, f.actions, hit.activated, None, act);
                             continue;
                         }
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        if steam_skin && steam_launcher && reference.is_some() && section == INTERNET
+                            && width >= 240.0 * s
+                            && let Some((index, bssid)) = key.strip_prefix("net-wifi-ap-")
+                                .and_then(|k| k.split_once('-'))
+                            && let Ok(index) = index.parse::<usize>()
+                            && let Some(net) = bp.sys_status.controls.wifi_networks.get(index)
+                                .filter(|net| net.bssid == bssid)
+                        {
+                            // Project only the same live scan row's data; the fixture's
+                            // neutral/anonymous presentation cannot confer state or input.
+                            let secured = !matches!(net.security, WifiSecurity::Open | WifiSecurity::Unknown);
+                            let bands = usize::from(net.signal > 0) + usize::from(net.signal >= 40)
+                                + usize::from(net.signal >= 70);
+                            let u = control_scale;
+                            let inset = 12.0 * u;
+                            let reserve = if secured { 56.0 * u } else { 24.0 * u };
+                            let label_room = (width - 3.0 * inset - reserve - if checked { 24.0 * u } else { 0.0 }).max(1.0);
+                            let galley = layout_wrapped(&q, &label, field_label_font.clone(), c, label_room, usize::MAX);
+                            let h = field_height(galley.size().y, 0.0, false);
+                            let r = column.next(&mut y, h, row_gap);
+                            let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
+                            let p = q.with_clip_rect(shown);
+                            let size = vec2(24.0, 24.0) * u;
+                            let cy = shown.center().y - 2.25 * u;
+                            let cx = shown.right() - 24.0 * u;
+                            settings_paint::PeerGlyphs {
+                                security: secured.then(|| Rect::from_center_size(pos2(cx - 32.0 * u, cy), size)),
+                                signal: Rect::from_center_size(pos2(cx, cy), size),
+                                strength_bands: Some(bands),
+                                signal_ink: c,
+                                row_surface: if hit.focused { SpPalette::GREYNEUTRAL_8 } else { SpPalette::GREYNEUTRAL_6 },
+                            }.paint(&p);
+                            let left = shown.left() + inset;
+                            let text_left = if checked {
+                                p.text(pos2(left + 9.0 * u, shown.center().y), Align2::CENTER_CENTER,
+                                    icons::CHECK, w::font(20.0 * u), SpPalette::PLAY_GREEN);
+                                left + 24.0 * u
+                            } else { left };
+                            p.galley(pos2(text_left, shown.center().y - galley.size().y * 0.5), galley, c);
+                            route_settings_action(&mut picked, f.actions, hit.activated, None, act);
+                            continue;
+                        }
                         let room = (width - 48.0 * s - 48.0 * s - if checked { 42.0 * s } else { 12.0 * s }).max(80.0);
                         let label_g = layout_wrapped(&q, &label, field_label_font.clone(), c, room, settings_text_rows(steam_skin, 2));
                         let h = field_height(label_g.size().y, 0.0, false);
-                        let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                        y += h + row_gap;
+                        let r = column.next(&mut y, h, row_gap);
                         let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
                         let pad = if steam_skin {
                             steam_skin_settings::settings_field_inset(shown.width(), s)

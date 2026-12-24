@@ -30,6 +30,8 @@ mod gap15_rules;
 mod tab_band_paint;
 #[path = "real_body.rs"]
 mod real_body;
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/settings_paint.rs"]
+mod settings_paint;
 #[path = "settings_capture.rs"]
 pub(crate) mod settings_capture;
 #[path = "display_color_capture.rs"]
@@ -267,7 +269,9 @@ impl Scene {
                 // PagedSettings retains its two full-height materials under
                 // the transparent global search/status header. The measured
                 // header has a search glyph, not a duplicate page title.
-                settings_capture::paint_header_backdrop(&p.with_clip_rect(layout.bar_rect), layout.bar_rect);
+                let bar = layout.bar_rect;
+                let (rail, pane) = settings_paint::columns(bar, settings_paint::rail_width(bar.width(), 240.0, 0.65));
+                settings_paint::paint_columns(&p.with_clip_rect(bar), rail, pane);
                 state.opaque = false;
                 state.bg_opacity = 0.0;
                 state.page_title = None;

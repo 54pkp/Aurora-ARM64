@@ -6,11 +6,8 @@ use super::{
     rail_width_for, w, within_column,
 };
 use crate::steam_skin::SpPalette;
-use egui::{
-    Align2, Color32, CornerRadius, FontFamily, FontId, Painter, Rect, Stroke, pos2,
-    text::{LayoutJob, TextFormat},
-    vec2,
-};
+use super::settings_paint::{self, Caption, CATEGORY_LINE, CATEGORY_SCALE, PeerGlyphs, RowColumn};
+use egui::{Align2, Color32, FontFamily, FontId, Painter, Rect, pos2, vec2};
 use i18n::{Lang, tr_for_language};
 use serde::Deserialize;
 use std::{fs::File, io::Read, path::Path};
@@ -20,8 +17,6 @@ const SCENE: &str = "settings.internet.scrolled1";
 // Public static SteamUI snapshot sp.css @99646, @99990:
 // selected children scale(1.1), 16px regular / 22px line-height,
 // active background 0.22 and transparent border (not focus blue).
-const CATEGORY_SCALE: f32 = 1.1;
-const CATEGORY_LINE: f32 = 22.0 * CATEGORY_SCALE;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PeerCapture {
     tab: RailTab,
@@ -266,16 +261,8 @@ impl PeerCapture {
         })
     }
     pub(crate) fn paint(self, p: &Painter, screen: Rect, lang: Lang) {
-        let rail = Rect::from_min_max(
-            screen.min,
-            pos2(
-                screen.left() + rail_width_for(screen.width()),
-                screen.bottom(),
-            ),
-        );
-        let panel = Rect::from_min_max(pos2(rail.right(), screen.top()), screen.max);
-        p.rect_filled(rail, CornerRadius::ZERO, SpPalette::PROPERTIES_NAV_BG);
-        p.rect_filled(panel, CornerRadius::ZERO, SpPalette::PROPERTIES_CONTENT_BG);
+        let (rail, panel) = settings_paint::columns(screen, rail_width_for(screen.width()));
+        settings_paint::paint_columns(p, rail, panel);
         let tab = self.tab;
         let row = Rect::from_min_size(
             pos2(rail.left(), rail.top() + self.header + tab.row.height()),
@@ -284,40 +271,23 @@ impl PeerCapture {
         let rp = p.with_clip_rect(row);
         // The selected, unfocused border is transparent. Its measured
         // relative CSS width is independent of a particular screenshot hash.
-        let inner = Rect::from_min_max(row.min + vec2(self.category_border_css, 0.0), row.max);
-        w::gradient(
-            &rp,
-            inner,
-            SpPalette::ACTIVE_TAB_BLUE_22,
-            Color32::TRANSPARENT,
-            true,
-        );
+        settings_paint::paint_category_highlight(&rp, row, self.category_border_css, 0.0);
         let pad = (12. + 0.014 * screen.width()).min(rail.width() * 0.22);
         let (icon_center, label_left) = category_positions(row, pad, self.category_border_css);
         let icon = Rect::from_center_size(pos2(icon_center, row.center().y), tab.icon.size());
-        paint_category_wireless(&rp, icon);
+        settings_paint::paint_wireless_geometry(&rp, icon, SpPalette::HIGH_EMPHASIS, None);
         paint_category_caption(&rp, row, label_left, lang, self.category_baseline_css);
         let layout_width = screen.width() * self.layout_width_ratio;
-        let layout_rail = rail_width_for(layout_width);
-        let layout_panel_width = layout_width - layout_rail;
-        let pad = (layout_width * 0.028).min(layout_panel_width * 0.20);
-        let content_w = (layout_panel_width - 2. * pad).clamp(1., 1100.);
-        let x = screen.left() + layout_rail + (layout_panel_width - content_w) * 0.5;
+        let column = RowColumn::measured_peer(layout_width, rail_width_for(layout_width), screen.left());
         let body = Rect::from_min_max(
             pos2(panel.left(), panel.top() + self.header),
             pos2(panel.right(), panel.bottom() - 41.5),
         );
         let pp = p.with_clip_rect(body);
         for i in 0..self.count {
-            let row = Rect::from_min_size(
-                pos2(
-                    x,
-                    body.top() + self.offset + i as f32 * (self.row.row.height() + self.gap),
-                ),
-                vec2(content_w, self.row.row.height()),
-            );
+            let row = column.peer(body.top() + self.offset, i, self.row.row.height(), self.gap);
             let f = self.row.flow_at(row);
-            pp.rect_filled(row, CornerRadius::same(2), SpPalette::GREYNEUTRAL_6);
+            settings_paint::paint_card(&pp, row, false, 1.0);
             let (Some(label), Some([security, signal])) = (f.label, f.trailing_markers) else {
                 continue;
             };
@@ -330,11 +300,12 @@ impl PeerCapture {
                 SpPalette::FIELD_LABEL,
                 label.width(),
             );
-            paint_neutral_lock(&pp, security);
-            // Uniformly muted bands mean unknown, never inferred per-row
-            // strength or connection. Layout lacks band opacity observations.
+            // Uniformly muted bands mean unknown, never inferred strength.
             let [r, g, b, _] = SpPalette::FIELD_LABEL.to_array();
-            paint_wireless_geometry(&pp, signal, Color32::from_rgba_unmultiplied(r, g, b, 64));
+            PeerGlyphs { security: Some(security), signal, strength_bands: None,
+                signal_ink: Color32::from_rgba_unmultiplied(r, g, b, 64),
+                row_surface: SpPalette::GREYNEUTRAL_6,
+            }.paint(&pp);
         }
     }
 }
@@ -342,65 +313,7 @@ impl PeerCapture {
 // margin are inside the flex content box scaled around 12% 50%.
 // The transparent left border still consumes layout space.
 fn category_positions(row: Rect, pad: f32, border: f32) -> (f32, f32) {
-    let child_width = (row.width() - border - 2.0 * pad).max(0.0);
-    let child_left = row.left() + border + pad - child_width * 0.12 * (CATEGORY_SCALE - 1.0);
-    (
-        child_left + 20.0 * CATEGORY_SCALE * 0.5,
-        child_left + (20.0 + 16.0) * CATEGORY_SCALE,
-    )
-}
-
-// SteamUI sp.js @14650502 selects WirelessNetwork with no strength argument
-// for this public category. Definition @7334533, viewBox 0 0 36 36:
-// quarter-disc radius 7.54, and three 4px bands [10.92,14.92],
-// [18.46,22.46], [26,30]. This static *category* icon does not assert
-// radio state or strength for any anonymous peer row.
-fn paint_category_wireless(p: &Painter, rect: Rect) {
-    paint_wireless_geometry(p, rect, SpPalette::HIGH_EMPHASIS);
-}
-fn paint_wireless_geometry(p: &Painter, rect: Rect, ink: Color32) {
-    let u = rect.width().min(rect.height()) / 36.0;
-    let center = rect.min + vec2(3.0, 33.0) * u;
-    let point = |r: f32, i: usize| {
-        let a = std::f32::consts::FRAC_PI_2 * i as f32 / 24.0;
-        center + vec2(a.sin(), -a.cos()) * r * u
-    };
-    let mut wedge = vec![center];
-    wedge.extend((0..=24).map(|i| point(7.54, i)));
-    p.add(egui::Shape::convex_polygon(wedge, ink, Stroke::NONE));
-    for radius in [12.92, 20.46, 28.0] {
-        p.add(egui::Shape::line(
-            (0..=24).map(|i| point(radius, i)).collect(),
-            Stroke::new(4.0 * u, ink),
-        ));
-    }
-}
-
-// Observed Lock silhouette (static SteamUI sp.js @14472032/@7345154,
-// 36x36 viewBox). No real security bit or action is represented.
-fn paint_neutral_lock(p: &Painter, rect: Rect) {
-    let u = rect.width().min(rect.height()) / 36.0;
-    let xy = |x: f32, y: f32| rect.min + vec2(x, y) * u;
-    let ink = SpPalette::GREYNEUTRAL_10;
-    // Shackle outer radius 8, inner radius 4, vertical legs.
-    let mut shackle = vec![xy(12.0, 16.0)];
-    shackle.extend((0..=24).map(|i| {
-        let a = std::f32::consts::PI * (1.0 - i as f32 / 24.0);
-        xy(18.0 + 6.0 * a.cos(), 10.0 - 6.0 * a.sin())
-    }));
-    shackle.push(xy(24.0, 16.0));
-    p.add(egui::Shape::line(shackle, Stroke::new(4.0 * u, ink)));
-    let mut body = vec![xy(6.0, 16.0), xy(30.0, 16.0)];
-    body.extend((0..=32).map(|i| {
-        let a = std::f32::consts::PI * i as f32 / 32.0;
-        xy(18.0 + 12.0 * a.cos(), 22.0 + 12.0 * a.sin())
-    }));
-    p.add(egui::Shape::convex_polygon(body, ink, Stroke::NONE));
-    p.rect_filled(
-        Rect::from_min_max(xy(16.0, 21.0), xy(20.0, 27.0)),
-        CornerRadius::ZERO,
-        SpPalette::GREYNEUTRAL_6,
-    );
+    settings_paint::unfocused_category_positions(row, pad, border, 1.0)
 }
 
 fn paint_category_caption(p: &Painter, row: Rect, left: f32, lang: Lang, baseline_css: f32) {
@@ -412,28 +325,10 @@ fn paint_category_caption(p: &Painter, row: Rect, left: f32, lang: Lang, baselin
     } else {
         w::font(16.0 * CATEGORY_SCALE)
     };
-    let ink = SpPalette::HIGH_EMPHASIS;
-    let mut job = LayoutJob::default();
-    job.append(
-        tr_for_language(lang, CATEGORIES[INTERNET_INDEX].0),
-        0.0,
-        TextFormat {
-            font_id: font,
-            color: ink,
-            line_height: Some(CATEGORY_LINE),
-            ..Default::default()
-        },
-    );
-    job.wrap.max_rows = 1;
-    let galley = p.layout_job(job);
-    if let Some(line) = galley.rows.first()
-        && let Some(glyph) = line.row.glyphs.first()
-    {
-        // Baseline relative to CSS line box, measured using the independent
-        // CJK regular font metrics for the public category title.
-        let baseline = row.center().y - CATEGORY_LINE * 0.5 + baseline_css;
-        p.galley(pos2(left, baseline - line.pos.y - glyph.pos.y), galley, ink);
-    }
+    Caption { font_size: 16.0 * CATEGORY_SCALE, line_height: CATEGORY_LINE,
+        baseline: row.center().y - CATEGORY_LINE * 0.5 + baseline_css,
+    }.paint(p, pos2(left, row.center().y), Align2::LEFT_CENTER,
+        tr_for_language(lang, CATEGORIES[INTERNET_INDEX].0), font, SpPalette::HIGH_EMPHASIS);
 }
 
 #[cfg(test)]

@@ -312,7 +312,6 @@ pub(crate) fn sp_toggle(
         0.0
     };
 
-    let cr = corner_radius(track.height() * 0.5);
     let track_fill = if enabled {
         SpPalette::BLUE_8
     } else if focused {
@@ -320,7 +319,7 @@ pub(crate) fn sp_toggle(
     } else {
         SpPalette::SURFACE_TRANSLUCENT_15
     };
-    p.rect_filled(track, cr, track_fill);
+    super::settings_paint::paint_switch_track(p, track, track_fill);
 
     if focused && high_contrast {
         let outline_rect = track.expand(1.5 * s);
@@ -340,7 +339,7 @@ pub(crate) fn sp_toggle(
         let max_travel = (track.width() - thumb_d).max(0.0);
         let travel = (SpMetrics::TOGGLE_TRAVEL_PX * s).min(max_travel);
         let thumb_center = pos2(track.left() + thumb_r + travel * t, track.center().y);
-        p.circle_filled(thumb_center, thumb_r, SpPalette::FOCUS_BG);
+        super::settings_paint::paint_switch_thumb(p, Some((thumb_center, thumb_r)), SpPalette::FOCUS_BG);
         let rim = if high_contrast && focused {
             SpPalette::FOCUS_INK
         } else {

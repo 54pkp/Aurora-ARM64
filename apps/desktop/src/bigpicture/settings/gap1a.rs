@@ -753,10 +753,9 @@ pub(super) mod rail {
     pub(in crate::bigpicture::settings) fn steam_settings_layout(view: Rect, scale: f32) -> SteamSettingsLayout {
         let s = primitives::sanitize_scale(scale);
         let rail_scale = steam_settings_reference_scale(s);
-        let divider = view.left() + steam_rail_width(view.width(), rail_scale);
-        let right_edge = view.right().max(divider);
-        let rail = Rect::from_min_max(view.min, pos2(divider, view.bottom()));
-        let pane = Rect::from_min_max(pos2(divider, view.top()), pos2(right_edge, view.bottom()));
+        let (rail, pane) = crate::bigpicture::steam_ui::settings_paint::columns(
+            view, steam_rail_width(view.width(), rail_scale),
+        );
         // Official o-76 / o-78: the first category starts below the global
         // chrome, with no duplicated title row inside the rail.
         let list = rail;
@@ -805,10 +804,7 @@ pub(super) mod rail {
     }
 
     pub(in crate::bigpicture::settings) fn paint_steam_settings_columns(p: &egui::Painter, layout: SteamSettingsLayout) {
-        p.rect_filled(layout.rail, CornerRadius::ZERO, steam_skin_settings::COLOR_RAIL_BG);
-        // The two official surfaces meet directly; the horizontal group rules
-        // still belong to the rail. Do not paint a third seam color.
-        p.rect_filled(layout.pane, CornerRadius::ZERO, steam_skin_settings::COLOR_CONTENT_BG);
+        crate::bigpicture::steam_ui::settings_paint::paint_columns(p, layout.rail, layout.pane);
     }
 
     pub(in crate::bigpicture::settings) fn paint_unavailable_settings_category(
