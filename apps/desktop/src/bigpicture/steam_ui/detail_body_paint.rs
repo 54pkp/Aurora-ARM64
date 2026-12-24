@@ -486,10 +486,10 @@ pub(super) fn paint_detail_hero_veil(
     native_sharp: bool,
 ) {
     if native_sharp && primitives::rect_is_finite(rect) && primitives::rect_is_finite(hero) {
-        // The measured 75 CSS point Hero veil already contains the full
-        // black-to-clear gradient, including under the transparent header.
-        // Clip the native sharp-Hero path without extending that gradient.
-        rect.max.y = rect.bottom().min(hero.bottom());
+        // QA113: 75 CSS px on a 1353.5 CSS px-wide Hero, independent of
+        // launcher control zoom. Never lengthen a smaller supplied veil.
+        let css_height = hero.width() * (SpMetrics::DETAIL_TOP_GRADIENT_HEIGHT / 1353.5);
+        rect.max.y = rect.bottom().min(hero.top() + css_height).min(hero.bottom());
     }
     primitives::sp_vertical_gradient(p, rect, SpPalette::BAR_TRANSLUCENT_BG, Color32::TRANSPARENT);
 }
@@ -934,6 +934,23 @@ fn box_pass(src: &[[u8; 3]], dst: &mut [[u8; 3]], w: usize, h: usize, r: usize, 
 #[cfg(test)]
 mod detail_material_tests {
     use super::*;
+
+    #[test]
+    fn qa113_detail_veil_uses_art_viewport_not_control_zoom() {
+        let hero = Rect::from_min_size(pos2(0.0, -25.0), vec2(1920.0, 536.0));
+        let requested = Rect::from_min_size(hero.min, vec2(hero.width(), 135.0));
+        for (sharp, height) in [(true, 106.5_f32), (false, 135.0)] {
+            let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
+                paint_detail_hero_veil(ui.painter(), hero, requested, sharp);
+            });
+            output.textures_delta.clear();
+            let mesh = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Mesh(m) => Some(m), _ => None,
+            }).expect("one veil mesh");
+            assert_eq!(mesh.vertices[0].pos, hero.min);
+            assert!((mesh.vertices[2].pos.y - hero.top() - height).abs() < 0.25);
+        }
+    }
 
     fn friends_test_text() -> DetailFriendSectionText<'static> {
         DetailFriendSectionText { friends: "Test friend list",

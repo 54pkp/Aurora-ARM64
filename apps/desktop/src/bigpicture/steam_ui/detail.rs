@@ -2616,9 +2616,8 @@ mod tests {
             mesh.vertices[2].pos.y
         };
         let remote = "https://example.invalid/hero.png";
-        // The captured transparent header and 75pt gradient share the same
-        // endpoint; native readiness must not extend the veil.
-        assert!((observe(true, false, false, remote, true, false, &layout) - origin - 135.0).abs() < 0.01);
+        // QA113: 75 CSS pixels at DPR 1.42, not 75 enlarged control units.
+        assert!((observe(true, false, false, remote, true, false, &layout) - origin - 106.5).abs() < 0.25);
         for (native, hc, covered, url, ready, gear) in [
             (false, false, false, remote, true, false),
             (true, true, false, remote, true, false),
