@@ -1471,7 +1471,11 @@ mod tests {
         for (skin, floating, cancel) in ActiveSkin::ALL.into_iter().flat_map(|skin| {
             [false, true].into_iter().flat_map(move |floating| [false, true].map(|cancel| (skin, floating, cancel)))
         }) {
-            for language in [OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin] {
+            // Empty existing_text belongs to a trusted game-supplied text
+            // request. It is not an observed save slot or a naming hook.
+            for (language, original) in [OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin]
+                .into_iter().flat_map(|language| ["", "Player-"].map(|original| (language, original)))
+            {
                 let ctx = egui::Context::default();
                 ctx.data_mut(|data| {
                     data.insert_temp(Id::unique("aurora_active_skin"), skin);
@@ -1482,7 +1486,6 @@ mod tests {
                         ..Default::default()
                     });
                 });
-                let original = "Player-";
                 let req = SteamworksTextInputRequest {
                     app_id: 25, token: "g11-synthetic-launch".into(), pid: 67,
                     request_id: 614, floating, password: false, multiline: false,
@@ -1552,6 +1555,67 @@ mod tests {
                 assert!(editor.draft.is_empty() && editor.label().is_none());
                 w07_g11_draw(&ctx, &mut editor, screen, 2.8, vec![Press::Rt, Press::B]);
                 assert!(editor.take_submission().is_none() && editor.cancel_steamworks_reply().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn g11_empty_modal_callback_distinguishes_back_from_explicit_empty_submit() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use client::ipc::protocol::GameEvent;
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        for skin in ActiveSkin::ALL {
+            for (paint_first, cancel) in [(false, true), (true, true), (true, false)] {
+                let ctx = egui::Context::default();
+                ctx.data_mut(|d| {
+                    d.insert_temp(Id::unique("aurora_active_skin"), skin);
+                    d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                        enabled_languages: vec![OskInputLanguage::EnUsQwerty],
+                        theme: OskThemePreset::SteamDeckDefault,
+                        key_hover_haptics: false,
+                        ..Default::default()
+                    });
+                });
+                // An explicit synthetic Steamworks naming request, not
+                // a detected empty game save. There is no game/IPC host.
+                let req = SteamworksTextInputRequest {
+                    app_id: 25, token: "g11-fixture-only".into(), pid: 67, request_id: 905,
+                    floating: false, password: false, multiline: false,
+                    description: "Name".into(), char_max: 32, existing_text: String::new(), rect: None,
+                };
+                let key = req.key();
+                let mut ed = Editor::for_steamworks(req);
+                ed.osk.instant_menus = true;
+                ed.osk.nav_sounds = false;
+                assert!(ed.draft.is_empty() && ed.matches_steamworks_request(&key));
+                assert!(ed.take_submission().is_none());
+                if paint_first {
+                    w07_g11_draw(&ctx, &mut ed, screen, 1.0, vec![]);
+                    w07_g11_draw(&ctx, &mut ed, screen, 1.2, vec![]);
+                    assert_eq!(ed.label(), Some("text-ready"));
+                    assert!(ed.take_submission().is_none());
+                }
+                let keys = if cancel { vec![Press::Rt, Press::B] } else { vec![Press::Rt] };
+                w07_g11_draw(&ctx, &mut ed, screen, 1.4, keys);
+                let sub = ed.take_submission().expect("one exact modal reply");
+                assert!(sub.wayland_commit.is_none() && sub.virtual_keyboard_commit.is_none());
+                let reply = sub.steamworks_reply.unwrap();
+                assert_eq!(reply.key, key);
+                assert!(!reply.floating && reply.text.is_empty());
+                // Cancel is a rejected transaction, not a submitted empty name.
+                assert_eq!(reply.submitted, !cancel);
+                let event = client::ingame::TextInputResult {
+                    app_id: reply.key.app_id, floating: false, submitted: reply.submitted, text: reply.text,
+                }.into_ipc_event(reply.key.request_id);
+                let GameEvent::GamepadTextInputDismissed { request_id, app_id, submitted, text } = event else {
+                    panic!("wrong modal completion event");
+                };
+                assert_eq!((request_id, app_id), (key.request_id, key.app_id));
+                assert_eq!(submitted, !cancel);
+                assert!(text.is_empty());
+                w07_g11_draw(&ctx, &mut ed, screen, 1.6, vec![Press::Rt, Press::B]);
+                assert!(ed.take_submission().is_none() && ed.cancel_steamworks_reply().is_none());
             }
         }
     }

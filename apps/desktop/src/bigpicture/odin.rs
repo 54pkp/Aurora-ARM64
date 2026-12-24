@@ -3624,8 +3624,11 @@ mod tests {
         for (skin, floating, has_swaysock) in ActiveSkin::ALL.into_iter().flat_map(|skin| {
             [false, true].into_iter().flat_map(move |floating| [false, true].map(|sway| (skin, floating, sway)))
         }) {
-            for mapped in [false, true] {
-                let original = "Name-原文";
+            // Blank values only come from the supplied text request. They
+            // are not a proxy for an empty game slot or any save-file event.
+            for (mapped, original) in [false, true].into_iter()
+                .flat_map(|mapped| ["", "Name-原文"].map(|original| (mapped, original)))
+            {
                 let req = SteamworksTextInputRequest {
                     app_id: 77, token: "g11-synthetic-launch".into(), pid: 67,
                     request_id: 615, floating, password: false, multiline: false,
