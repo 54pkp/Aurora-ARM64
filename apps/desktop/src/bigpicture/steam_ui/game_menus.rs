@@ -966,6 +966,41 @@ pub(crate) fn paint_launcher_detail_gear_header(
     );
 }
 
+fn qa84_gear_backdrop_key() -> Id {
+    Id::unique("launcher-detail-gear-d01-veil")
+}
+
+fn paint_qa84_detail_gear_backdrop(
+    ui: &Ui, drawer: Rect, scale: f32, extent: f32, app: AppId,
+) -> bool {
+    let viewport = ui.max_rect();
+    let p = ui.painter();
+    if ui.ctx().viewport_id() != egui::ViewportId::ROOT
+        || p.opacity() < 0.999
+        || !viewport.is_finite()
+        || !viewport.is_positive()
+        || viewport.min != drawer.min
+        || viewport.right() != drawer.right()
+        || viewport.bottom() < drawer.bottom()
+        || p.clip_rect().intersect(viewport) != viewport
+    {
+        return false;
+    }
+    // QA84 TUNIC Gear Root has one D01 (.85 / 3 CSS px) ModalOverlayBackground
+    // over the full viewport; its card/interaction viewport is separate.
+    // Reuse the same-frame transport and its explicit dim-only fallback.
+    super::modal_backdrop_gl::paint_power_backdrop(p, viewport, scale, extent, true);
+    let stamp = (ui.ctx().cumulative_pass_nr(), app, drawer);
+    ui.ctx().data_mut(|d| d.insert_temp(qa84_gear_backdrop_key(), Some(stamp)));
+    true
+}
+
+fn take_qa84_detail_gear_backdrop(ui: &Ui, drawer: Rect, app: AppId) -> bool {
+    let current = (ui.ctx().cumulative_pass_nr(), app, drawer);
+    ui.ctx().data_mut(|d| d.remove_temp::<Option<(u64, AppId, Rect)>>(qa84_gear_backdrop_key()).flatten())
+        == Some(current)
+}
+
 fn paint_launcher_detail_gear_header_if_eligible(
     bp: &mut super::super::BigPicture, ui: &Ui, screen: Rect, scale: f32, now: f64,
     state: &GameGearMenuState, steam_launcher: bool,
@@ -989,7 +1024,14 @@ fn paint_launcher_detail_gear_header_if_eligible(
         return;
     }
     let extent = gear_open_extent(now, state.opened_at, paint::is_reduced_motion_ctx(ui.ctx())).0;
-    paint_gear_header_scrim(ui.painter(), screen, gear_menu_bounds(screen, s), extent);
+    let body = gear_menu_bounds(screen, s);
+    if state.view == GearMenuView::Root
+        && body.height() >= 152.0 * s
+        && paint_qa84_detail_gear_backdrop(ui, screen, s, extent, state.app_id)
+    {
+        return;
+    }
+    paint_gear_header_scrim(ui.painter(), screen, body, extent);
 }
 
 // Cache display rows, never interaction or a destructive decision. Compare the complete
@@ -1112,7 +1154,12 @@ pub(crate) fn draw_gear_menu(
         ui.ctx().request_repaint();
     }
 
-    let modal_chrome = if flat {
+    let qa84_backdrop = take_qa84_detail_gear_backdrop(ui, screen, state.app_id)
+        && model.detail_gear
+        && external_title;
+    let modal_chrome = if qa84_backdrop {
+        super::modals::flat_context_shell_with_scrim(ui, bounds, bounds, card_rect, extent, 0.0)
+    } else if flat {
         flat_context_shell(ui, bounds, bounds, card_rect, extent)
     } else {
         primitives::sp_modal_shell(ui, bounds, card_rect, extent, Some(header_title), s)
@@ -5997,6 +6044,59 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn qa84_detail_gear_root_uses_one_full_viewport_veil_before_card() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let drawer = Rect::from_min_max(viewport.min, pos2(viewport.right(), 719.5));
+        let mut model = sample_game_gear_model(false, true);
+        model.detail_gear = true;
+        let mut state = GameGearMenuState::new(model.app_id, 0.0);
+        let mut focus_rects = Vec::new();
+        for captured_gear in [false, true] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                if captured_gear {
+                    assert_eq!(ui.max_rect(), viewport);
+                    assert!(paint_qa84_detail_gear_backdrop(ui, drawer, 1.0, 1.0, model.app_id));
+                }
+                assert_eq!(draw_gear_menu(&mut state, ui, drawer, 1.0, 1.0, 0.0, &model), (None, false));
+                assert!(!take_qa84_detail_gear_backdrop(ui, drawer, model.app_id));
+                let first = gear_row_id(model.app_id, GearMenuView::Root, "favorite", 0);
+                focus_rects.push(ui.ctx().read_response(first).unwrap().interact_rect);
+            });
+            out.textures_delta.clear();
+            let bounds = gear_menu_bounds(drawer, 1.0);
+            let target = if captured_gear { (viewport, 217) } else { (bounds, 188) };
+            let scrims = out.shapes.iter().enumerate().filter_map(|(i, shape)| match &shape.shape {
+                egui::Shape::Rect(r) if matches!(r.fill.a(), 188 | 212 | 217)
+                    && r.fill.r() == 0 && r.fill.g() == 0 && r.fill.b() == 0 => Some((i, r.rect, r.fill.a())),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(scrims.len(), 1);
+            assert_eq!((scrims[0].1, scrims[0].2), target);
+            let card = out.shapes.iter().position(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_6)).unwrap();
+            assert!(scrims[0].0 < card, "dim-only test path must veil lower pixels, not the card");
+        }
+        assert!(!focus_rects.is_empty() && focus_rects.iter().all(|r| *r == focus_rects[0]));
+        assert!(state.handle_press(Press::B, 2.0));
+    }
+
+    #[test]
+    fn qa84_gear_veil_stamp_is_consumed_only_in_its_own_pass() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let drawer = Rect::from_min_max(viewport.min, pos2(viewport.right(), 719.5));
+        let app = sample_game_gear_model(false, true).app_id;
+        ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            assert!(paint_qa84_detail_gear_backdrop(ui, drawer, 1.0, 1.0, app));
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            assert!(!take_qa84_detail_gear_backdrop(ui, drawer, app));
+        }).textures_delta.clear();
+    }
 
     #[test]
     fn w27_odin_gear_scrim_covers_reserved_header_without_overlap() {

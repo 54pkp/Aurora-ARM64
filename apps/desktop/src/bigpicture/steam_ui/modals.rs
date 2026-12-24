@@ -118,7 +118,7 @@ pub(super) fn flat_context_shell(
     flat_context_shell_with_scrim(ui, screen, scrim, card, extent, 188.0)
 }
 
-fn flat_context_shell_with_scrim(
+pub(super) fn flat_context_shell_with_scrim(
     ui: &Ui, screen: Rect, scrim: Rect, card: Rect, extent: f32, scrim_alpha: f32,
 ) -> primitives::SpModalChrome {
     let p = ui.painter().with_clip_rect(screen);
