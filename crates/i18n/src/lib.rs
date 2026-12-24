@@ -61,7 +61,11 @@ impl Lang {
         // Accept both BCP 47 tags and Linux locales such as zh_CN.UTF-8.
         // Respect an explicit script before the region, e.g. zh-Hant-CN.
         let normalized = code.trim().to_ascii_lowercase();
-        let mut parts = normalized.split(['.', '@']).next()?.split(['-', '_']);
+        let base = normalized.split(['.', '@']).next()?;
+        if matches!(base, "sc_schinese" | "sc-schinese") {
+            return Some(Lang::SimplifiedChinese);
+        }
+        let mut parts = base.split(['-', '_']);
         match parts.next()? {
             "zh" => match parts.next() {
                 None | Some("hans" | "chs" | "cn" | "sg" | "my") => Some(Lang::SimplifiedChinese),
@@ -71,9 +75,23 @@ impl Lang {
             tag => Lang::ALL.into_iter().find(|l| tag == l.code() || tag == l.steam_name()),
         }
     }
+    /// Resolve a locale tag, falling back to English for unknown or unsupported locales.
+    pub fn from_code_or_default(code: &str) -> Lang {
+        Self::from_code(code).unwrap_or(Lang::English)
+    }
     /// The system language if we have it, otherwise English.
     pub fn detect() -> Lang {
-        sys_locale::get_locale().and_then(|l| Lang::from_code(&l)).unwrap_or(Lang::English)
+        sys_locale::get_locale().map_or(Lang::English, |l| Lang::from_code_or_default(&l))
+    }
+
+    fn from_raw(raw: u8) -> Lang {
+        match raw {
+            1 => Lang::Russian,
+            2 => Lang::French,
+            3 => Lang::Spanish,
+            4 => Lang::SimplifiedChinese,
+            _ => Lang::English,
+        }
     }
 }
 
@@ -84,13 +102,7 @@ pub fn set_language(lang: Lang) {
 }
 
 pub fn language() -> Lang {
-    match CURRENT.load(Ordering::Relaxed) {
-        1 => Lang::Russian,
-        2 => Lang::French,
-        3 => Lang::Spanish,
-        4 => Lang::SimplifiedChinese,
-        _ => Lang::English,
-    }
+    Lang::from_raw(CURRENT.load(Ordering::Relaxed))
 }
 
 fn table(lang: Lang) -> Option<&'static HashMap<String, &'static str>> {
@@ -107,19 +119,31 @@ fn table(lang: Lang) -> Option<&'static HashMap<String, &'static str>> {
     }
 }
 
-fn load(src: &str) -> HashMap<String, &'static str> {
-    let parsed: toml::Table = toml::from_str(src).expect("valid locale file");
-    parsed
+fn parse_catalog_entries(src: &str) -> Result<HashMap<String, String>, toml::de::Error> {
+    let parsed: toml::Table = toml::from_str(src)?;
+    Ok(parsed
         .into_iter()
         .filter_map(|(k, v)| {
             let s = v.as_str()?;
-            let owned = if s.contains("SteamInRust") {
-                s.replace("SteamInRust", BRAND)
-            } else {
-                s.to_string()
-            };
-            Some((k, &*Box::leak(owned.into_boxed_str())))
+            // Never let an empty or whitespace-only translation blank out a non-empty UI label.
+            if !strip_context(&k).trim().is_empty() && s.trim().is_empty() {
+                return None;
+            }
+            Some((k, rebrand_owned(s)))
         })
+        .collect())
+}
+
+#[cfg(test)]
+fn load_catalog_resilient(src: &str) -> HashMap<String, String> {
+    parse_catalog_entries(src).unwrap_or_default()
+}
+
+fn load(src: &str) -> HashMap<String, &'static str> {
+    parse_catalog_entries(src)
+        .expect("valid locale file")
+        .into_iter()
+        .map(|(k, owned)| (k, &*Box::leak(owned.into_boxed_str())))
         .collect()
 }
 
@@ -133,45 +157,63 @@ fn rebrand(s: &'static str) -> &'static str {
         return s;
     }
     static CACHE: OnceLock<std::sync::Mutex<HashMap<&'static str, &'static str>>> = OnceLock::new();
-    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     cache.entry(s).or_insert_with(|| Box::leak(s.replace("SteamInRust", BRAND).into_boxed_str()))
+}
+
+fn rebrand_owned(s: &str) -> String {
+    if s.contains("SteamInRust") {
+        s.replace("SteamInRust", BRAND)
+    } else {
+        s.to_string()
+    }
 }
 
 fn strip_context(s: &str) -> &str {
     s.split_once('|').map_or(s, |(text, _)| text)
 }
 
-/// Translate a fixed English string. A trailing `|context` lets homographs
-/// keep distinct translation keys and is stripped when falling back to English.
-pub fn tr(english: &'static str) -> &'static str {
-    tr_for_language(language(), english)
+fn is_usable_translation(english: &str, candidate: &str) -> bool {
+    !candidate.trim().is_empty() || strip_context(english).trim().is_empty()
 }
 
-/// Translate using an explicit locale without changing the current application language.
-pub fn tr_for_language(lang: Lang, english: &'static str) -> &'static str {
-    if let Some(hit) = table(lang).and_then(|t| t.get(english).copied()) {
-        // Locale entries are already rebranded at load time.
-        return hit;
-    }
-    rebrand(strip_context(english))
+fn lookup(lang: Lang, english: &str) -> Option<&'static str> {
+    table(lang)
+        .and_then(|t| t.get(english).copied())
+        .filter(|hit| is_usable_translation(english, hit))
 }
 
-/// Translate a string only known at runtime (e.g. an error from the engine).
-pub fn tr_dyn(english: &str) -> String {
-    if let Some(hit) = table(language()).and_then(|t| t.get(english).copied()) {
-        return hit.to_string();
+fn extract_placeholders(s: &str) -> Option<Vec<&str>> {
+    let mut names = Vec::new();
+    let mut rest = s;
+    while let Some(pos) = rest.find(['{', '}']) {
+        if rest.as_bytes()[pos] == b'}' {
+            return None;
+        }
+        let after = &rest[pos + 1..];
+        let close = after.find('}')?;
+        let name = &after[..close];
+        if name.is_empty() || name.contains('{') {
+            return None;
+        }
+        names.push(name);
+        rest = &after[close + 1..];
     }
-    let raw = strip_context(english);
-    if raw.contains("SteamInRust") {
-        raw.replace("SteamInRust", BRAND)
-    } else {
-        raw.to_string()
+    names.sort_unstable();
+    Some(names)
+}
+
+fn placeholders_compatible(base: &str, candidate: &str) -> bool {
+    match (extract_placeholders(base), extract_placeholders(candidate)) {
+        (Some(expected), Some(actual)) => expected == actual,
+        _ => false,
     }
 }
 
-/// Translate and fill `{name}` placeholders in a single scan without temporary format strings.
-pub fn trf(english: &'static str, args: &[(&str, String)]) -> String {
-    let tmpl = tr(english);
+fn format_placeholders(tmpl: &str, args: &[(&str, String)]) -> String {
     let extra: usize = args.iter().map(|(_, v)| v.len()).sum();
     let mut out = String::with_capacity(tmpl.len() + extra);
     let mut rest = tmpl;
@@ -191,6 +233,83 @@ pub fn trf(english: &'static str, args: &[(&str, String)]) -> String {
     }
     out.push_str(rest);
     out
+}
+
+#[cfg(test)]
+fn resolve_from_catalog(catalog: &HashMap<String, String>, english: &str) -> String {
+    if let Some(hit) = catalog
+        .get(english)
+        .map(String::as_str)
+        .filter(|hit| is_usable_translation(english, hit))
+    {
+        return hit.to_string();
+    }
+    rebrand_owned(strip_context(english))
+}
+
+#[cfg(test)]
+fn format_with_catalog(catalog: &HashMap<String, String>, english: &str, args: &[(&str, String)]) -> String {
+    let base = rebrand_owned(strip_context(english));
+    let tmpl = catalog
+        .get(english)
+        .map(String::as_str)
+        .filter(|hit| is_usable_translation(english, hit) && placeholders_compatible(&base, hit))
+        .unwrap_or(base.as_str());
+    format_placeholders(tmpl, args)
+}
+
+/// Translate a fixed English string. A trailing `|context` lets homographs
+/// keep distinct translation keys and is stripped when falling back to English.
+pub fn tr(english: &'static str) -> &'static str {
+    tr_for_language(language(), english)
+}
+
+/// Translate using an explicit locale without changing the current application language.
+pub fn tr_for_language(lang: Lang, english: &'static str) -> &'static str {
+    if let Some(hit) = lookup(lang, english) {
+        // Locale entries are already rebranded at load time.
+        return hit;
+    }
+    rebrand(strip_context(english))
+}
+
+/// Translate using a locale code string, falling back cleanly to English if unknown.
+pub fn tr_for_code(code: &str, english: &'static str) -> &'static str {
+    tr_for_language(Lang::from_code_or_default(code), english)
+}
+
+/// Translate a string only known at runtime (e.g. an error from the engine).
+pub fn tr_dyn(english: &str) -> String {
+    tr_dyn_for_language(language(), english)
+}
+
+/// Translate a runtime string using an explicit locale without changing global language state.
+pub fn tr_dyn_for_language(lang: Lang, english: &str) -> String {
+    if let Some(hit) = lookup(lang, english) {
+        return hit.to_string();
+    }
+    rebrand_owned(strip_context(english))
+}
+
+/// Translate and fill `{name}` placeholders in a single scan without temporary format strings.
+pub fn trf(english: &'static str, args: &[(&str, String)]) -> String {
+    trf_for_language(language(), english, args)
+}
+
+/// Translate and fill `{name}` placeholders using an explicit locale.
+/// Falls back to the English base template if a translation drops or corrupts placeholders.
+pub fn trf_for_language(lang: Lang, english: &'static str, args: &[(&str, String)]) -> String {
+    let base = rebrand(strip_context(english));
+    let tmpl = match lookup(lang, english) {
+        Some(hit) if placeholders_compatible(base, hit) => hit,
+        _ => base,
+    };
+    format_placeholders(tmpl, args)
+}
+
+/// Translate and fill `{name}` placeholders using a locale code string, falling back to English if unknown.
+pub fn trf_for_code(code: &str, english: &'static str, args: &[(&str, String)]) -> String {
+    trf_for_language(Lang::from_code_or_default(code), english, args)
 }
 
 #[macro_export]
@@ -445,5 +564,188 @@ mod tests {
             assert_ne!(value, key, "zh-CN value must not stay raw English for {key}");
             assert!(!value.trim().is_empty());
         }
+    }
+
+    #[test]
+    fn w91_every_catalog_entry_is_non_empty_and_balanced() {
+        let raw_files = [
+            (Lang::Russian, include_str!("../locales/ru.toml")),
+            (Lang::French, include_str!("../locales/fr.toml")),
+            (Lang::Spanish, include_str!("../locales/es.toml")),
+            (Lang::SimplifiedChinese, include_str!("../locales/zh-CN.toml")),
+        ];
+        let mut empty_or_invalid = Vec::new();
+        for (lang, src) in raw_files {
+            let parsed: toml::Table = toml::from_str(src).expect("locale file must parse");
+            for (key, value) in parsed {
+                let Some(text) = value.as_str() else {
+                    empty_or_invalid.push(format!("{lang:?}: non-string value for \"{key}\""));
+                    continue;
+                };
+                if !strip_context(&key).trim().is_empty() && text.trim().is_empty() {
+                    empty_or_invalid.push(format!("{lang:?}: empty translation for \"{key}\""));
+                }
+                if !placeholders_compatible(strip_context(&key), text) {
+                    empty_or_invalid.push(format!("{lang:?}: incompatible placeholders for \"{key}\" = \"{text}\""));
+                }
+            }
+            // Every app_strings() key must also be non-empty in the loaded table.
+            let loaded = table(lang).unwrap();
+            for key in app_strings() {
+                if !loaded.get(key.as_str()).is_some_and(|v| !v.trim().is_empty()) {
+                    empty_or_invalid.push(format!("{lang:?}: missing/empty app key \"{key}\""));
+                }
+            }
+        }
+        assert!(empty_or_invalid.is_empty(), "catalog issues:\n{}", empty_or_invalid.join("\n"));
+    }
+
+    #[test]
+    fn w91_missing_and_empty_translations_fall_back_to_english_base() {
+        for lang in Lang::ALL {
+            assert_eq!(tr_for_language(lang, "__w91_missing_key__"), "__w91_missing_key__");
+            assert_eq!(tr_for_language(lang, "__w91_missing_key__|ctx"), "__w91_missing_key__");
+            assert_eq!(
+                tr_for_language(lang, "SteamInRust __w91_missing_brand__|modal"),
+                "Aurora __w91_missing_brand__"
+            );
+            assert_eq!(tr_dyn_for_language(lang, "__w91_dyn_missing__|ctx"), "__w91_dyn_missing__");
+            assert_eq!(
+                tr_dyn_for_language(lang, "SteamInRust dynamic fallback"),
+                "Aurora dynamic fallback"
+            );
+        }
+
+        // Synthetic catalog: empty, whitespace-only, and non-string entries are rejected at load time
+        // and fall back cleanly to English base text (with |context stripped and brand applied).
+        let synthetic = r#"
+"Empty Key" = ""
+"Spaces Key" = "   \t\n  "
+"Number Key" = 42
+"Valid Key" = "有效翻译"
+"Branded Key" = "欢迎使用 SteamInRust"
+"Context Empty|review" = "   "
+"#;
+        let catalog = load_catalog_resilient(synthetic);
+        assert!(!catalog.contains_key("Empty Key"));
+        assert!(!catalog.contains_key("Spaces Key"));
+        assert!(!catalog.contains_key("Number Key"));
+        assert!(!catalog.contains_key("Context Empty|review"));
+        assert_eq!(resolve_from_catalog(&catalog, "Empty Key"), "Empty Key");
+        assert_eq!(resolve_from_catalog(&catalog, "Spaces Key"), "Spaces Key");
+        assert_eq!(resolve_from_catalog(&catalog, "Number Key"), "Number Key");
+        assert_eq!(resolve_from_catalog(&catalog, "Context Empty|review"), "Context Empty");
+        assert_eq!(resolve_from_catalog(&catalog, "Valid Key"), "有效翻译");
+        assert_eq!(resolve_from_catalog(&catalog, "Branded Key"), "欢迎使用 Aurora");
+
+        // Defense in depth: even if a map directly holds an empty/whitespace entry, lookup falls back.
+        let mut raw_map = HashMap::new();
+        raw_map.insert("Play".to_string(), "   ".to_string());
+        raw_map.insert("Play|card".to_string(), String::new());
+        assert_eq!(resolve_from_catalog(&raw_map, "Play"), "Play");
+        assert_eq!(resolve_from_catalog(&raw_map, "Play|card"), "Play");
+
+        // Corrupt TOML yields an empty catalog instead of panicking.
+        let broken = load_catalog_resilient("\"Unclosed = [invalid");
+        assert!(broken.is_empty());
+        assert_eq!(resolve_from_catalog(&broken, "Sign in"), "Sign in");
+    }
+
+    #[test]
+    fn w91_unknown_locale_falls_back_to_english() {
+        assert_eq!(Lang::from_code("sc_schinese"), Some(Lang::SimplifiedChinese));
+        assert_eq!(Lang::from_code("sc-schinese"), Some(Lang::SimplifiedChinese));
+        for unknown in [
+            "", "   ", "C", "POSIX", "C.UTF-8", "de-DE", "ja-JP", "ko-KR",
+            "zh-Hant-TW", "tchinese", "xx-YY", "../etc/passwd",
+        ] {
+            assert_eq!(Lang::from_code(unknown), None, "{unknown}");
+            assert_eq!(Lang::from_code_or_default(unknown), Lang::English, "{unknown}");
+            assert_eq!(tr_for_code(unknown, "Sign in"), "Sign in", "{unknown}");
+            assert_eq!(tr_for_code(unknown, "Recommended|review"), "Recommended", "{unknown}");
+            assert_eq!(
+                trf_for_code(unknown, "Playing {game}", &[("game", "Hades".into())]),
+                "Playing Hades",
+                "{unknown}"
+            );
+        }
+        assert!(tr_for_code("zh-CN", "Sign in").contains("登录"));
+        assert_eq!(tr_for_code("ru_RU.UTF-8", "Sign in"), "Войти");
+        assert!(trf_for_code("zh_CN.UTF-8", "Playing {game}", &[("game", "Hades".into())]).contains("Hades"));
+
+        // Out-of-range raw language indices fall back safely to English.
+        assert_eq!(Lang::from_raw(0), Lang::English);
+        assert_eq!(Lang::from_raw(4), Lang::SimplifiedChinese);
+        assert_eq!(Lang::from_raw(5), Lang::English);
+        assert_eq!(Lang::from_raw(u8::MAX), Lang::English);
+    }
+
+    #[test]
+    fn w91_placeholder_formatting_resilience_and_corrupt_template_fallback() {
+        // Explicit-locale formatting works across every locale without mutating global state.
+        for lang in Lang::ALL {
+            let formatted = trf_for_language(lang, "Playing {game}", &[("game", "Celeste".into())]);
+            assert!(formatted.contains("Celeste"), "{lang:?}: {formatted}");
+            assert!(!formatted.contains("{game}"), "{lang:?}: {formatted}");
+        }
+
+        // Corrupted catalog entries (dropped, renamed, extra, unclosed, stray close, empty)
+        // must safely fall back to the English base template so arguments are never lost.
+        let mut catalog = HashMap::new();
+        catalog.insert("Playing {game}".to_string(), "正在玩".to_string()); // dropped {game}
+        catalog.insert("Copied {a} of {b}".to_string(), "已复制 {b} 中的 {a}".to_string()); // valid reordered
+        catalog.insert("Download {name}".to_string(), "下载 {wrong}".to_string()); // renamed
+        catalog.insert("Install {name}".to_string(), "安装 {name} {extra}".to_string()); // extra placeholder
+        catalog.insert("Launch {name}".to_string(), "启动 {name".to_string()); // unclosed {
+        catalog.insert("Remove {name}".to_string(), "移除 {name}}".to_string()); // stray }
+        catalog.insert("Update {name}".to_string(), "更新 {}".to_string()); // empty {}
+
+        assert_eq!(
+            format_with_catalog(&catalog, "Playing {game}", &[("game", "Dota 2".into())]),
+            "Playing Dota 2"
+        );
+        assert_eq!(
+            format_with_catalog(&catalog, "Copied {a} of {b}", &[("a", "3".into()), ("b", "5".into())]),
+            "已复制 5 中的 3"
+        );
+        assert_eq!(
+            format_with_catalog(&catalog, "Download {name}", &[("name", "Portal".into())]),
+            "Download Portal"
+        );
+        assert_eq!(
+            format_with_catalog(&catalog, "Install {name}", &[("name", "Portal".into())]),
+            "Install Portal"
+        );
+        assert_eq!(
+            format_with_catalog(&catalog, "Launch {name}", &[("name", "Portal".into())]),
+            "Launch Portal"
+        );
+        assert_eq!(
+            format_with_catalog(&catalog, "Remove {name}", &[("name", "Portal".into())]),
+            "Remove Portal"
+        );
+        assert_eq!(
+            format_with_catalog(&catalog, "Update {name}", &[("name", "Portal".into())]),
+            "Update Portal"
+        );
+
+        // Single-pass anti-injection, duplicate placeholders, missing/extra args, unbalanced braces, UTF-8.
+        assert_eq!(
+            format_placeholders("Playing {game} on {host}", &[("game", "{host}".into()), ("host", "Odin 3".into())]),
+            "Playing {host} on Odin 3"
+        );
+        assert_eq!(format_placeholders("{n} / {n}", &[("n", "7".into())]), "7 / 7");
+        assert_eq!(format_placeholders("Hello {name}", &[]), "Hello {name}");
+        assert_eq!(
+            format_placeholders("Hello {name}", &[("name", "Aurora".into()), ("unused", "x".into())]),
+            "Hello Aurora"
+        );
+        assert_eq!(format_placeholders("Unclosed {name", &[("name", "x".into())]), "Unclosed {name");
+        assert_eq!(format_placeholders("Stray } and {name}", &[("name", "ok".into())]), "Stray } and ok");
+        assert_eq!(format_placeholders("Empty {} and {x}", &[("x", "ok".into())]), "Empty {} and ok");
+        assert_eq!(
+            format_placeholders("中文 {game} — Русский {count}", &[("game", "黑神话".into()), ("count", "10".into())]),
+            "中文 黑神话 — Русский 10"
+        );
     }
 }

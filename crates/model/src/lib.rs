@@ -3233,14 +3233,23 @@ pub mod art {
     const DEFAULT_AVATAR: &str = "fef49e7fa7e1997310d705b2a6158ff8dc1cdfeb";
 
     use serde::{Deserialize, Serialize};
+    use std::borrow::Cow;
     use std::collections::HashMap;
     use std::sync::RwLock;
 
     const ASSETS: &str = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps";
     const PORTRAIT: &str = "library_600x900.jpg";
+    const LEGACY_CAPSULE: &str = "library_capsule.jpg";
     const GENERATED_PORTRAIT: &str = "portrait.png?v=2";
     const SLOTS: [&str; 4] = ["header.jpg", PORTRAIT, "library_hero.jpg", "logo.png"];
     pub const PORTRAIT_STEMS: &[&str] = &["library_600x900", "library_capsule", "game_capsule"];
+    const STEAM_LANGUAGES: &[&str] = &[
+        "arabic", "bulgarian", "schinese", "tchinese", "czech", "danish", "dutch",
+        "english", "finnish", "french", "german", "greek", "hungarian", "indonesian",
+        "italian", "japanese", "koreana", "malay", "norwegian", "polish", "portuguese",
+        "brazilian", "romanian", "russian", "spanish", "latam", "swedish", "thai",
+        "turkish", "ukrainian", "vietnamese",
+    ];
     // A client-side query, stripped by the image loader. Including the selected
     // language and the complete candidate chain also keys sized/texture caches.
     const ART_QUERY: &str = "?aurora_art=";
@@ -3277,6 +3286,19 @@ pub mod art {
         slot_variant(file).map_or(file, |(role, _)| role)
     }
 
+    fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+        s.get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &s[prefix.len()..])
+    }
+
+    fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+        let start = s.len().checked_sub(suffix.len())?;
+        s.get(start..)
+            .filter(|tail| tail.eq_ignore_ascii_case(suffix))
+            .map(|_| &s[..start])
+    }
+
     fn slot_variant(file: &str) -> Option<(&'static str, bool)> {
         let (stem, ext) = file.rsplit_once('.')?;
         if !["jpg", "jpeg", "png", "webp"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
@@ -3290,9 +3312,9 @@ pub mod art {
             let suffix = stem.strip_prefix(base)?;
             if suffix.is_empty() { return Some((role, false)); }
             let suffix = suffix.strip_prefix('_')?;
-            if suffix == "2x" { return Some((role, true)); }
-            let leading = suffix.strip_prefix("2x_");
-            let trailing = suffix.strip_suffix("_2x");
+            if suffix.eq_ignore_ascii_case("2x") { return Some((role, true)); }
+            let leading = strip_prefix_ignore_ascii_case(suffix, "2x_");
+            let trailing = strip_suffix_ignore_ascii_case(suffix, "_2x");
             if leading.is_some() && trailing.is_some() { return None; }
             let locale = leading.or(trailing).unwrap_or(suffix);
             let mut parts = locale.split(['_', '-']);
@@ -3333,7 +3355,147 @@ pub mod art {
             && language.bytes().all(|b| b.is_ascii_lowercase())
     }
 
+    fn is_known_steam_language(language: &str) -> bool {
+        STEAM_LANGUAGES.contains(&language)
+    }
+
+    /// Normalize a Steam language key, BCP 47 tag, or POSIX locale into a
+    /// canonical lowercase Steam artwork language token (e.g. `zh-CN` -> `schinese`).
+    pub fn normalize_locale(locale: &str) -> Option<String> {
+        normalize_language(locale).map(Cow::into_owned)
+    }
+
+    fn normalize_language(raw: &str) -> Option<Cow<'_, str>> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        match trimmed {
+            "简体" | "简体中文" => return Some(Cow::Borrowed("schinese")),
+            "繁體" | "繁體中文" | "繁体" | "繁体中文" => return Some(Cow::Borrowed("tchinese")),
+            _ => {}
+        }
+        if trimmed.len() > 48
+            || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.@".contains(&b))
+        {
+            return None;
+        }
+        let head = trimmed.split(['.', '@']).next()?;
+        if head.is_empty()
+            || head.len() > 32
+            || !head.as_bytes()[0].is_ascii_alphabetic()
+            || !head.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        let lower: Cow<'_, str> = if head.bytes().all(|b| !b.is_ascii_uppercase()) {
+            Cow::Borrowed(head)
+        } else {
+            Cow::Owned(head.to_ascii_lowercase())
+        };
+        if matches!(lower.as_ref(), "c" | "posix" | "und" | "none" | "null" | "unknown") {
+            return None;
+        }
+        let mapped: Option<&'static str> = match lower.as_ref() {
+            "schinese" | "sc_schinese" | "sc-schinese" | "chs" => Some("schinese"),
+            "tchinese" | "cht" => Some("tchinese"),
+            "english" => Some("english"),
+            "russian" => Some("russian"),
+            "french" => Some("french"),
+            "spanish" => Some("spanish"),
+            "latam" => Some("latam"),
+            "portuguese" => Some("portuguese"),
+            "brazilian" => Some("brazilian"),
+            "koreana" | "korean" => Some("koreana"),
+            "japanese" => Some("japanese"),
+            "german" => Some("german"),
+            "italian" => Some("italian"),
+            "polish" => Some("polish"),
+            "turkish" => Some("turkish"),
+            "ukrainian" => Some("ukrainian"),
+            "arabic" => Some("arabic"),
+            "thai" => Some("thai"),
+            "vietnamese" => Some("vietnamese"),
+            "czech" => Some("czech"),
+            "danish" => Some("danish"),
+            "dutch" => Some("dutch"),
+            "finnish" => Some("finnish"),
+            "greek" => Some("greek"),
+            "hungarian" => Some("hungarian"),
+            "indonesian" => Some("indonesian"),
+            "norwegian" => Some("norwegian"),
+            "romanian" => Some("romanian"),
+            "swedish" => Some("swedish"),
+            "bulgarian" => Some("bulgarian"),
+            "malay" => Some("malay"),
+            "default" => Some("default"),
+            _ => None,
+        };
+        if let Some(canonical) = mapped {
+            return Some(Cow::Borrowed(canonical));
+        }
+        let mut parts = lower.split(['-', '_']);
+        let primary = parts.next()?;
+        let rest: Vec<&str> = parts.collect();
+        if rest.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+        let tag_mapped: Option<&'static str> = match primary {
+            "zh" => {
+                let (mut hant, mut hans, mut trad) = (false, false, false);
+                for sub in &rest {
+                    match *sub {
+                        "hant" => hant = true,
+                        "hans" => hans = true,
+                        "tw" | "hk" | "mo" | "cht" => trad = true,
+                        _ => {}
+                    }
+                }
+                Some(if hant || (!hans && trad) { "tchinese" } else { "schinese" })
+            }
+            "en" => Some("english"),
+            "ru" => Some("russian"),
+            "fr" => Some("french"),
+            "es" => Some(
+                if rest.iter().any(|s| matches!(*s, "419" | "mx" | "ar" | "cl" | "co" | "pe" | "latam")) {
+                    "latam"
+                } else {
+                    "spanish"
+                },
+            ),
+            "pt" => Some(if rest.iter().any(|s| *s == "br") { "brazilian" } else { "portuguese" }),
+            "ja" | "jp" => Some("japanese"),
+            "ko" => Some("koreana"),
+            "de" => Some("german"),
+            "it" => Some("italian"),
+            "pl" => Some("polish"),
+            "tr" => Some("turkish"),
+            "uk" => Some("ukrainian"),
+            "ar" => Some("arabic"),
+            "th" => Some("thai"),
+            "vi" => Some("vietnamese"),
+            "cs" => Some("czech"),
+            "da" => Some("danish"),
+            "nl" => Some("dutch"),
+            "fi" => Some("finnish"),
+            "el" => Some("greek"),
+            "hu" => Some("hungarian"),
+            "id" => Some("indonesian"),
+            "no" | "nb" | "nn" => Some("norwegian"),
+            "ro" => Some("romanian"),
+            "sv" => Some("swedish"),
+            "bg" => Some("bulgarian"),
+            "ms" => Some("malay"),
+            _ => None,
+        };
+        if let Some(canonical) = tag_mapped {
+            return Some(Cow::Borrowed(canonical));
+        }
+        (lower.len() >= 2 && valid_language(&lower)).then_some(lower)
+    }
+
     pub fn remember(id: AppId, path: &str) {
+        if id == 0 { return; }
         if let Some(file) = catalog_slot(path) && path != file && let Ok(mut map) = PATHS.write() {
             map.get_or_insert_with(Default::default).insert((id, file), SlotPaths::Direct(path.to_owned()));
         }
@@ -3348,21 +3510,31 @@ pub mod art {
         if let Ok(mut map) = PATHS.write() {
             let map = map.get_or_insert_with(Default::default);
             for (id, paths) in apps {
+                if id == 0 { continue; }
                 for file in SLOTS {
                     map.remove(&(id, file));
                 }
                 for entry in paths {
                     let CatalogPath { language: locale, path, store_asset_mtime, .. } = entry;
-                    if !locale.is_empty() && !valid_language(locale) { continue; }
+                    let normalized_locale: String = if locale.trim().is_empty() || locale.trim().eq_ignore_ascii_case("default") {
+                        String::new()
+                    } else {
+                        let Some(norm) = normalize_language(locale) else { continue };
+                        norm.into_owned()
+                    };
                     let Some((file, filename_2x)) = catalog_variant(path) else { continue };
+                    let entry_mtime = (*store_asset_mtime).filter(|mtime| *mtime != 0);
                     let slot = map.entry((id, file)).or_insert_with(|| SlotPaths::Localized {
                         language,
                         paths: Vec::new(),
-                        store_asset_mtime: (*store_asset_mtime).filter(|mtime| *mtime != 0),
+                        store_asset_mtime: entry_mtime,
                     });
-                    let SlotPaths::Localized { paths, .. } = slot else { continue };
+                    let SlotPaths::Localized { paths, store_asset_mtime: slot_mtime, .. } = slot else { continue };
+                    if let Some(mtime) = entry_mtime {
+                        *slot_mtime = Some(slot_mtime.map_or(mtime, |prev| prev.max(mtime)));
+                    }
                     let double_density = entry.double_density || filename_2x;
-                    let mut same_locale = paths.iter().enumerate().filter(|(_, p)| p.language == *locale);
+                    let mut same_locale = paths.iter().enumerate().filter(|(_, p)| p.language == normalized_locale);
                     if same_locale.clone().any(|(_, p)| p.path == *path) { continue; }
                     if let (Some((_, first)), Some((second_idx, second))) = (same_locale.next(), same_locale.next()) {
                         // Keep the existing two-path limit, but do not allow
@@ -3372,17 +3544,20 @@ pub mod art {
                         }
                         paths.remove(second_idx);
                     }
-                    paths.push(CatalogPath { double_density, ..entry.clone() });
+                    paths.push(CatalogPath { language: normalized_locale, double_density, ..entry.clone() });
                 }
             }
         }
     }
 
     fn grouped_density_paths<'a>(language: &str, paths: &'a [CatalogPath], prefer_2x: bool) -> [[Vec<&'a str>; 2]; 3] {
+        let normalized = normalize_language(language);
+        let current = normalized.as_deref().filter(|locale| *locale != "default");
         let mut seen = Vec::new();
-        [language, "english", ""].map(|locale| {
+        [current, Some("english"), Some("")].map(|locale_opt| {
             [prefer_2x, !prefer_2x].map(|density| {
                 let mut group = Vec::new();
+                let Some(locale) = locale_opt else { return group; };
                 for entry in paths.iter().filter(|p| p.language == locale && p.double_density == density) {
                     let path = entry.path.as_str();
                     if !seen.contains(&path) {
@@ -3461,8 +3636,10 @@ pub mod art {
     fn localized_request(
         id: AppId, file: &'static str, language: &str, paths: &[CatalogPath], store_asset_mtime: Option<u64>, prefer_2x: bool,
     ) -> Option<String> {
-        if id == 0 || !valid_language(language) { return None; }
-        let candidates = preferred_paths(language, paths, prefer_2x);
+        if id == 0 { return None; }
+        let query_lang = normalize_language(language).unwrap_or(Cow::Borrowed("default"));
+        if !valid_language(&query_lang) { return None; }
+        let candidates = preferred_paths(&query_lang, paths, prefer_2x);
         // If the catalog contains only foreign card variants, do not
         // request those or lose the known store-asset version on the modern
         // default card. Keep the legacy fallback's own URL semantics.
@@ -3471,8 +3648,8 @@ pub mod art {
             None if matches!(file, PORTRAIT | "header.jpg") && store_asset_mtime.is_some() => (file, &[][..]),
             None => return None,
         };
-        let mut url = format!("{ASSETS}/{id}/{first}{ART_QUERY}{language}");
-        for path in fallbacks {
+        let mut url = format!("{ASSETS}/{id}/{first}{ART_QUERY}{query_lang}");
+        for path in fallbacks.iter().take(5) {
             url.push(',');
             url.push_str(path);
         }
@@ -3587,6 +3764,74 @@ pub mod art {
     }
     pub fn portrait_fallback(id: AppId) -> String {
         format!("{ASSETS}/{id}/{GENERATED_PORTRAIT}")
+    }
+
+    /// Deduplicated vertical portrait URL fallback chain for an app:
+    /// PICS-declared localized/hashed paths (or unhashed localized `library_600x900_<locale>.jpg`
+    /// when no catalog is loaded) -> `library_600x900.jpg` -> `library_capsule.jpg`
+    /// -> legacy CDN `library_600x900.jpg` -> pregenerated `portrait.png?v=2`.
+    /// Never falls back to landscape `header.jpg` and returns empty for `AppId(0)`.
+    pub fn portrait_candidates(id: AppId, locale: &str, prefer_2x: bool) -> Vec<String> {
+        if id == 0 {
+            return Vec::new();
+        }
+        let push_unique = |out: &mut Vec<String>, candidate: String| {
+            if !out.contains(&candidate) {
+                out.push(candidate);
+            }
+        };
+        let norm = normalize_language(locale);
+        let known_catalog = PATHS.read().ok().and_then(|map| {
+            let entry = map.as_ref()?.get(&(id, PORTRAIT))?;
+            let mtime = match entry {
+                SlotPaths::Direct(_) => None,
+                SlotPaths::Localized { store_asset_mtime, .. } => *store_asset_mtime,
+            };
+            Some(mtime)
+        });
+        if let Some(mtime) = known_catalog {
+            let request = capsule_for_locale(id, locale, prefer_2x);
+            if let Some((_, raw_urls)) = candidate_urls_with_slot(&request) {
+                let mut out = Vec::with_capacity(raw_urls.len() + 1);
+                let capsule_fallback = match mtime {
+                    Some(ts) => format!("{ASSETS}/{id}/{LEGACY_CAPSULE}?t={ts}"),
+                    None => format!("{ASSETS}/{id}/{LEGACY_CAPSULE}"),
+                };
+                let cdn_default = format!("{CDN}/{id}/{PORTRAIT}");
+                let mut inserted_capsule = false;
+                for url in raw_urls {
+                    if !inserted_capsule && url == cdn_default {
+                        push_unique(&mut out, capsule_fallback.clone());
+                        inserted_capsule = true;
+                    }
+                    push_unique(&mut out, url);
+                }
+                if !inserted_capsule {
+                    push_unique(&mut out, capsule_fallback);
+                }
+                return out;
+            }
+        }
+        let mut urls = Vec::with_capacity(8);
+        if let Some(lang) = norm.as_deref()
+            && lang != "english"
+            && lang != "default"
+            && is_known_steam_language(lang)
+        {
+            if prefer_2x {
+                push_unique(&mut urls, format!("{ASSETS}/{id}/library_600x900_{lang}_2x.jpg"));
+            }
+            push_unique(&mut urls, format!("{ASSETS}/{id}/library_600x900_{lang}.jpg"));
+        }
+        if prefer_2x {
+            push_unique(&mut urls, format!("{ASSETS}/{id}/library_600x900_2x.jpg"));
+        }
+        push_unique(&mut urls, format!("{ASSETS}/{id}/{PORTRAIT}"));
+        push_unique(&mut urls, format!("{ASSETS}/{id}/{LEGACY_CAPSULE}"));
+        push_unique(&mut urls, format!("{CDN}/{id}/{PORTRAIT}"));
+        push_unique(&mut urls, portrait_fallback(id));
+        push_unique(&mut urls, format!("{CDN}/{id}/{GENERATED_PORTRAIT}"));
+        urls
     }
     pub fn hero(id: AppId) -> String {
         url(id, "library_hero.jpg")
@@ -3906,6 +4151,229 @@ pub mod art {
                 format!("{CDN}/{id}/library_hero.jpg"),
             ]);
             assert_eq!(hero_unlisted, hero(id + 1));
+        }
+
+        #[test]
+        fn w91_locale_normalization_and_uppercase_2x_slot_variants() {
+            for (raw, expected) in [
+                ("schinese", "schinese"),
+                ("SChinese", "schinese"),
+                (" zh-CN ", "schinese"),
+                ("zh_CN.UTF-8", "schinese"),
+                ("zh-Hans", "schinese"),
+                ("zh-Hans-TW", "schinese"),
+                ("sc_schinese", "schinese"),
+                ("简体中文", "schinese"),
+                ("zh-TW", "tchinese"),
+                ("zh-Hant", "tchinese"),
+                ("zh-Hant-CN", "tchinese"),
+                ("zh_HK.UTF-8", "tchinese"),
+                ("en-US", "english"),
+                ("en_GB.UTF-8", "english"),
+                ("English", "english"),
+                ("ru_RU.UTF-8", "russian"),
+                ("fr-CA", "french"),
+                ("es-ES", "spanish"),
+                ("es-419", "latam"),
+                ("es_MX", "latam"),
+                ("pt-BR", "brazilian"),
+                ("pt-PT", "portuguese"),
+                ("ko-KR", "koreana"),
+                ("korean", "koreana"),
+                ("ja-JP", "japanese"),
+                ("de_DE@euro", "german"),
+            ] {
+                assert_eq!(normalize_locale(raw).as_deref(), Some(expected), "{raw}");
+            }
+            for invalid in [
+                "", "   ", "C", "POSIX", "C.UTF-8", "und", "x",
+                "../schinese", "zh--cn", "zh_", "zh-cn?t=1", "zh,en", "123",
+            ] {
+                assert_eq!(normalize_locale(invalid), None, "{invalid}");
+            }
+            for dense in [
+                "library_600x900_2X.jpg",
+                "library_capsule_schinese_2X.webp",
+                "game_capsule_2X_pt-br.png",
+                "header_schinese_2X.JPG",
+            ] {
+                let (role, is_2x) = slot_variant(dense).unwrap_or_else(|| panic!("expected valid: {dense}"));
+                assert!(is_2x, "{dense}");
+                assert!(role == PORTRAIT || role == "header.jpg", "{dense}");
+            }
+            for rejected in [
+                "library_600x900_2X_2x.jpg",
+                "game_capsule_schinese_2X_2x.jpg",
+                "library_hero_2X_blur.jpg",
+                "library_hero_blur_schinese.jpg",
+            ] {
+                assert_eq!(slot_variant(rejected), None, "{rejected}");
+            }
+        }
+
+        #[test]
+        fn w91_portrait_candidates_without_hashes_follow_localized_then_default_then_capsule_chain() {
+            let id = 4_012_091_001;
+            // Missing hashes / unlisted app in Simplified Chinese (BCP-47 & Steam aliases normalize identically).
+            let zh_expected = vec![
+                format!("{ASSETS}/{id}/library_600x900_schinese.jpg"),
+                format!("{ASSETS}/{id}/{PORTRAIT}"),
+                format!("{ASSETS}/{id}/{LEGACY_CAPSULE}"),
+                format!("{CDN}/{id}/{PORTRAIT}"),
+                portrait_fallback(id),
+                format!("{CDN}/{id}/{GENERATED_PORTRAIT}"),
+            ];
+            for alias in ["schinese", "SChinese", "zh-CN", "zh_CN.UTF-8", "zh-Hans", "简体中文"] {
+                let urls = portrait_candidates(id, alias, false);
+                assert_eq!(urls, zh_expected, "alias={alias}");
+                assert!(urls.iter().all(|u| !u.contains("header") && !u.contains("library_hero")));
+                let unique: std::collections::HashSet<&str> = urls.iter().map(String::as_str).collect();
+                assert_eq!(unique.len(), urls.len(), "duplicates for alias={alias}");
+            }
+
+            // 2x preference places 2x localized & default before 1x, ending with capsule, CDN, portrait.png?v=2.
+            let zh_2x = portrait_candidates(id, "zh-CN", true);
+            assert_eq!(zh_2x, vec![
+                format!("{ASSETS}/{id}/library_600x900_schinese_2x.jpg"),
+                format!("{ASSETS}/{id}/library_600x900_schinese.jpg"),
+                format!("{ASSETS}/{id}/library_600x900_2x.jpg"),
+                format!("{ASSETS}/{id}/{PORTRAIT}"),
+                format!("{ASSETS}/{id}/{LEGACY_CAPSULE}"),
+                format!("{CDN}/{id}/{PORTRAIT}"),
+                portrait_fallback(id),
+                format!("{CDN}/{id}/{GENERATED_PORTRAIT}"),
+            ]);
+
+            // Other locales normalize to canonical Steam suffixes before falling back to default & capsule.
+            for (input, steam_suffix) in [
+                ("ja-JP", "japanese"),
+                ("ru_RU.UTF-8", "russian"),
+                ("pt-BR", "brazilian"),
+                ("es-419", "latam"),
+                ("zh-TW", "tchinese"),
+                ("ko-KR", "koreana"),
+            ] {
+                let urls = portrait_candidates(id, input, false);
+                assert_eq!(urls[0], format!("{ASSETS}/{id}/library_600x900_{steam_suffix}.jpg"), "{input}");
+                assert_eq!(urls[1], format!("{ASSETS}/{id}/{PORTRAIT}"), "{input}");
+                assert_eq!(urls[2], format!("{ASSETS}/{id}/{LEGACY_CAPSULE}"), "{input}");
+                assert_eq!(urls[3], format!("{CDN}/{id}/{PORTRAIT}"), "{input}");
+                assert_eq!(urls[4], portrait_fallback(id), "{input}");
+                assert_eq!(urls[5], format!("{CDN}/{id}/{GENERATED_PORTRAIT}"), "{input}");
+            }
+
+            // English, empty, POSIX, and unknown locales never invent broken localized suffixes.
+            let en_expected = vec![
+                format!("{ASSETS}/{id}/{PORTRAIT}"),
+                format!("{ASSETS}/{id}/{LEGACY_CAPSULE}"),
+                format!("{CDN}/{id}/{PORTRAIT}"),
+                portrait_fallback(id),
+                format!("{CDN}/{id}/{GENERATED_PORTRAIT}"),
+            ];
+            for neutral in ["english", "en-US", "en_GB.UTF-8", "default", "", "   ", "POSIX", "C", "klingon"] {
+                assert_eq!(portrait_candidates(id, neutral, false), en_expected, "neutral={neutral}");
+            }
+
+            // AppId(0) must never produce broken CDN URLs or pollute the catalog.
+            assert!(portrait_candidates(0, "schinese", false).is_empty());
+            remember(0, "hash/library_600x900_schinese.jpg");
+            assert!(catalog_paths(0, PORTRAIT).is_empty());
+        }
+
+        #[test]
+        fn w91_hashed_catalog_normalization_mtime_merge_and_deduplication() {
+            let id = 4_012_091_002;
+            let hash = "0123456789abcdef0123456789abcdef01234567";
+            // Entry 0 omits mtime (None), entry 1 carries valid mtime, and locales use BCP-47/mixed case.
+            let rows = [
+                CatalogPath {
+                    language: "zh-CN".into(),
+                    path: format!("{hash}/library_600x900_schinese.jpg"),
+                    double_density: false,
+                    store_asset_mtime: None,
+                },
+                CatalogPath {
+                    language: "SChinese".into(),
+                    path: format!("{hash}/library_capsule_schinese_2X.jpg"),
+                    double_density: false,
+                    store_asset_mtime: Some(1_740_000_000),
+                },
+                CatalogPath {
+                    language: "en-US".into(),
+                    path: format!("{hash}/library_600x900.jpg"),
+                    double_density: false,
+                    store_asset_mtime: Some(0),
+                },
+                CatalogPath {
+                    language: "default".into(),
+                    path: LEGACY_CAPSULE.into(),
+                    double_density: false,
+                    store_asset_mtime: None,
+                },
+            ];
+            replace_catalog(std::iter::once((id, rows.as_slice())), || "zh-CN");
+            let paths_bcp = portrait_paths_by_locale(id, "zh_CN.UTF-8", false);
+            let req_bcp = capsule_for_locale(id, "zh-CN", false);
+            let candidates_zh = portrait_candidates(id, "zh-CN", false);
+            let candidates_en = portrait_candidates(id, "en-US", false);
+            let candidates_empty = portrait_candidates(id, "", false);
+            replace_catalog(std::iter::once((id, &[][..])), || "english");
+
+            // BCP-47 locale query resolves normalized catalog entries and retains merged mtime.
+            assert_eq!(paths_bcp[0], vec![
+                format!("{hash}/library_600x900_schinese.jpg"),
+                format!("{hash}/library_capsule_schinese_2X.jpg"),
+            ]);
+            assert_eq!(paths_bcp[1], vec![format!("{hash}/library_600x900.jpg")]);
+            assert_eq!(paths_bcp[2], vec![LEGACY_CAPSULE.to_owned()]);
+            assert!(req_bcp.contains("?aurora_art=schinese,") && req_bcp.ends_with("&t=1740000000"));
+
+            // `library_capsule.jpg?t=...` already in catalog is NOT duplicated before legacy CDN.
+            assert_eq!(candidates_zh, vec![
+                format!("{ASSETS}/{id}/{hash}/library_600x900_schinese.jpg?t=1740000000"),
+                format!("{ASSETS}/{id}/{hash}/library_capsule_schinese_2X.jpg?t=1740000000"),
+                format!("{ASSETS}/{id}/{hash}/library_600x900.jpg?t=1740000000"),
+                format!("{ASSETS}/{id}/{LEGACY_CAPSULE}?t=1740000000"),
+                format!("{ASSETS}/{id}/{PORTRAIT}?t=1740000000"),
+                format!("{CDN}/{id}/{PORTRAIT}"),
+                portrait_fallback(id),
+                format!("{CDN}/{id}/{GENERATED_PORTRAIT}"),
+            ]);
+            let unique: std::collections::HashSet<&str> = candidates_zh.iter().map(String::as_str).collect();
+            assert_eq!(unique.len(), candidates_zh.len());
+            assert!(candidates_zh.iter().all(|u| u.matches('?').count() <= 1));
+
+            // English request skips schinese and prefers English hashed -> default capsule -> unhashed -> CDN -> portrait.png?v=2.
+            assert!(candidates_en.iter().all(|u| !u.contains("schinese")));
+            assert_eq!(candidates_en[0], format!("{ASSETS}/{id}/{hash}/library_600x900.jpg?t=1740000000"));
+            assert_eq!(candidates_en[1], format!("{ASSETS}/{id}/{LEGACY_CAPSULE}?t=1740000000"));
+            assert_eq!(candidates_en.last().unwrap(), &format!("{CDN}/{id}/{GENERATED_PORTRAIT}"));
+
+            // Empty/invalid locale still safely falls back to English/default catalog entries with mtime intact.
+            assert_eq!(candidates_empty, candidates_en);
+        }
+
+        #[test]
+        fn w91_non_localized_foreign_catalog_never_leaks_foreign_art_and_keeps_capsule_fallback() {
+            let id = 4_012_091_003;
+            let foreign = [CatalogPath {
+                language: "french".into(),
+                path: "fr/library_600x900_french.jpg".into(),
+                double_density: false,
+                store_asset_mtime: Some(555),
+            }];
+            replace_catalog(std::iter::once((id, foreign.as_slice())), || "schinese");
+            let zh = portrait_candidates(id, "zh-CN", false);
+            replace_catalog(std::iter::once((id, &[][..])), || "english");
+
+            assert!(zh.iter().all(|u| !u.contains("french")));
+            assert_eq!(zh, vec![
+                format!("{ASSETS}/{id}/{PORTRAIT}?t=555"),
+                format!("{ASSETS}/{id}/{LEGACY_CAPSULE}?t=555"),
+                format!("{CDN}/{id}/{PORTRAIT}"),
+                portrait_fallback(id),
+                format!("{CDN}/{id}/{GENERATED_PORTRAIT}"),
+            ]);
         }
     }
 
