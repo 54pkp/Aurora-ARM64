@@ -1951,7 +1951,6 @@ pub(crate) mod zoo {
     #[cfg(test)]
     pub(crate) const BUTTON_ICON_SQUARE_CSS: f32 = 40.0;
     pub(crate) const BUTTON_PAD_X_CSS: f32 = 24.0;
-    #[cfg(test)]
     pub(crate) const BUTTON_PAD_Y_CSS: f32 = 10.0;
     pub(crate) const BUTTON_RADIUS_CSS: f32 = 2.0;
 
