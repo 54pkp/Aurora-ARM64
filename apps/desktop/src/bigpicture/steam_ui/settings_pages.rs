@@ -594,7 +594,7 @@ impl SettingsPageLayout {
         } else if stacked {
             (inner, inner)
         } else {
-            let value_width = inner * 0.50;
+            let value_width = inner * 0.58;
             ((inner - value_width - gap).max(1.0), value_width)
         };
         let layout = |text: &str, col, max_width, max_rows, break_anywhere| {
@@ -851,19 +851,31 @@ mod row_renderer {
             // When Family's heading scrolls, it contributes to the same extent and
             // focus reveal coordinates as the real rows. No synthetic page offsets.
             let row_top = if header_scrolls { area.top() - pos } else { y };
-            // The same-device official capture uses separated cards. Keep legacy
-            // spacing for AuroraDefault and use actual card bounds for focus/reveal.
-            let row_gap = if gap2 { 6.0 * s } else { gap_style.map_or_else(|| if steam_skin { SettingsPageLayout::steam_settings_card_gap(s) } else { 10.0 * s },
-                |style| 11.0 * style.unit) };
             let control_scale = steam_settings_control_scale(s, steam_skin && !bp.in_game());
-            let field_label_font = gap_style.map_or_else(|| if steam_skin { w::font(16.0 * s) } else { w::font_semibold(22.0 * s) },
-                |style| w::font(30.0 * style.unit));
-            let field_note_font = w::font(gap_style.map_or(if steam_skin { 12.0 * s } else { 17.5 * s }, |style| (if gap1b_cards { 23.0 } else { 25.0 }) * style.unit));
+            // The same-device official capture uses separated cards (6 CSS px gap).
+            // Keep legacy spacing for AuroraDefault and use actual card bounds for focus/reveal.
+            let row_gap = if gap2 {
+                super::settings_paint::CARD_GAP * control_scale
+            } else {
+                gap_style.map_or_else(
+                    || if steam_skin { SettingsPageLayout::steam_settings_card_gap(s) } else { 10.0 * s },
+                    |style| 11.0 * style.unit,
+                )
+            };
+            let field_label_font = gap_style.map_or_else(
+                || if steam_skin { w::font(16.0 * control_scale) } else { w::font_semibold(22.0 * s) },
+                |style| w::font(30.0 * style.unit),
+            );
+            let field_note_font = w::font(gap_style.map_or(
+                if steam_skin { 12.0 * control_scale } else { 17.5 * s },
+                |style| (if gap1b_cards { 23.0 } else { 25.0 }) * style.unit,
+            ));
             let field_height = |label_h, note_h, has_note| {
                 if gap2 {
-                    // Measured groups use 88px for a short action and 121-122px for
-                    // a described field at reference scale. Never truncate wrapped text.
-                    steam_field_height(label_h, note_h, has_note, s).max(if has_note { 68.0 } else { 49.0 } * s)
+                    // Measured SteamOS System fields: 64 CSS px (91px @ 1.42) for standard/described
+                    // controls and 46.5 CSS px (66px @ 1.42) for compact rows. Never truncate wrapped text.
+                    steam_field_height(label_h, note_h, has_note, s)
+                        .max(if has_note { 64.0 } else { 46.5 } * control_scale)
                 } else if let Some(style) = gap_style {
                     let min = if has_note { 122.0 } else { 87.0 } * style.unit;
                     steam_field_height(label_h, note_h, has_note, s).max(min)
@@ -917,7 +929,7 @@ mod row_renderer {
             };
 
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-            let mut update_card = false;
+            let mut update_card_remaining: u8 = 0;
             for (index, row) in list_rows.into_iter().enumerate() {
                 // A group title is neither a second tab stop nor an action. Height is part of the real scroll extent.
                 if gap19_security && index == 0 && let Some(style) = gap_style {
@@ -969,8 +981,18 @@ mod row_renderer {
                 match row {
                     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
                     Row::SystemGroupHeading { group } => {
-                        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-                        { update_card = gap2_system && matches!(group, SystemGroup::Updates | SystemGroup::ClientPackage); }
+                        // In SteamOS settings.system.default, Updates has one 64 CSS px card
+                        // followed by a compact 46.5 CSS px status card, while the channel/package
+                        // group uses two 64 CSS px cards.
+                        update_card_remaining = if !gap2_system {
+                            0
+                        } else {
+                            match group {
+                                SystemGroup::Updates => 1,
+                                SystemGroup::ClientPackage => 2,
+                                SystemGroup::Clock | SystemGroup::Device => 0,
+                            }
+                        };
                         let title = group.title();
                         let r = steam_system_group_rect(pos2(x, y), width, control_scale);
                         paint::line(&q.with_clip_rect(r), pos2(r.left(), r.center().y), Align2::LEFT_CENTER,
@@ -1043,8 +1065,12 @@ mod row_renderer {
                             };
                             let system_status = (section == SYSTEM && steam_skin && !bp.in_game())
                                 .then(|| layout_steam_system_status(&q, &label, &value, width, control_scale));
+                            let use_tall_update_card = update_card_remaining > 0;
+                            if update_card_remaining > 0 {
+                                update_card_remaining -= 1;
+                            }
                             let (h, status_galley) = if let Some(status) = system_status.as_ref() {
-                                (if update_card { gap2_system_card_height(status.height, control_scale, false) } else { status.height }, None)
+                                (if use_tall_update_card { gap2_system_card_height(status.height, control_scale, false) } else { status.height }, None)
                             } else if storage_info {
                                 (98.0 * s, None)
                             } else {
@@ -2061,6 +2087,23 @@ mod columns {
                 }
             }
             let body_top = if let Some(layout) = steam_layout {
+                if steam_launcher {
+                    let high_contrast = !standard && {
+                        let cfg = bp.settings.ensure_accessibility_loaded();
+                        cfg.high_contrast || ui.ctx().data(|d| {
+                            d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+                        })
+                    };
+                    let top_bar_policy = super::settings_paint::SettingsTopBarPolicy::for_surface(
+                        steam_launcher,
+                        high_contrast,
+                        settings_dropdown_open(bp),
+                    );
+                    if top_bar_policy.transparent_backdrop {
+                        super::settings_paint::paint_header_backdrop(&p, screen, layout.rail, layout.pane);
+                        bp.set_header_bg_opacity(0.0);
+                    }
+                }
                 paint_steam_settings_columns(&p, layout);
                 layout.list.top()
             } else {
@@ -2565,5 +2608,110 @@ mod page_session {
             }
             SettingsPageLayout::draw_columns(bp, ui, f, steam_skin, s)
         }
+    }
+}
+
+#[cfg(test)]
+mod wave89_settings_parity_tests {
+    use super::{host::*, settings_paint};
+
+    #[test]
+    fn system_body_uses_single_142_ruler_and_fits_clock_on_1080p() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 56.8), pos2(1920.0, 1022.0));
+        // Even with global bigpicture_scale=1.3 (frame_scale=1.7666), both rail
+        // and right-pane body lock to single 1.42x CSS DPR at ui_text_scale_pct==100.
+        let m = settings_paint::launcher_shell_metrics(
+            screen,
+            view,
+            1.7665554,
+            1.0,
+            1.3,
+            steam_settings_reference_scale(1.0),
+        )
+        .unwrap();
+        let control = steam_settings_control_scale(m.page_scale, true);
+        assert!((m.rail_scale - 1.42).abs() < 0.001);
+        assert!((control - 1.42).abs() < 0.001);
+
+        // Rail geometry stays locked to QA113 passing values.
+        let layout = steam_settings_paint_layout(view, m.page_scale, true, Some(m.rail_scale));
+        assert!((layout.rail.right() - 384.0).abs() < 0.01);
+        let row_h = layout.rail_row_height(1.0);
+        assert!((row_h - 59.64).abs() < 1.0);
+
+        // System right pane: language dropdown (355x57) + 91px/66px cards + 51px
+        // subheaders + 8.5px gaps allow Launcher clock/Time zone to fit inside 1080p.
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let dd_layout = dropdowns::settings_dropdown_layout(
+            layout.content_w,
+            m.page_scale,
+            steam_skin_settings::SETTINGS_SELECTOR_WIDTH,
+        );
+        let lang_row = Rect::from_min_size(
+            pos2(layout.content_x, layout.rows_top),
+            vec2(layout.content_w, 64.0 * control),
+        );
+        let dd_box = dropdowns::settings_dropdown_box(lang_row, dd_layout.paint_scale, dd_layout.columns);
+        assert!((dd_box.width() - 355.0).abs() < 0.5);
+        assert!((dd_box.height() - 56.8).abs() < 0.5);
+
+        let gap = settings_paint::CARD_GAP * control;
+        assert!((gap - 8.52).abs() < 0.05);
+
+        let mut y = layout.rows_top;
+        // Card 1: Language (64 CSS px = 90.9px)
+        y += 64.0 * control + gap;
+        // Group 1: Updates heading + 1 tall card (64 CSS) + 1 compact status card (~47 CSS)
+        let updates_hdr = SettingsPageLayout::steam_system_group_rect(pos2(layout.content_x, y), layout.content_w, control);
+        assert!((updates_hdr.height() - 51.12).abs() < 0.1);
+        y = updates_hdr.bottom();
+        let mut compact_h = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let status = SettingsPageLayout::layout_steam_system_status(
+                ui.painter(),
+                "系统与驱动更新",
+                "由操作系统单独管理；Aurora 不会安装更新或重启设备",
+                layout.content_w,
+                control,
+            );
+            assert!(!status.stacked);
+            compact_h = status.height;
+        });
+        out.textures_delta.clear();
+        assert!((compact_h - 66.74).abs() < 4.0, "expected single-line compact status ~66.7px, got {compact_h}");
+        y += 64.0 * control + gap; // Updates policy card
+        y += compact_h + gap; // System/driver owner compact card
+        // Group 2: Client package heading + 2 cards (64 CSS each)
+        let pkg_hdr = SettingsPageLayout::steam_system_group_rect(pos2(layout.content_x, y), layout.content_w, control);
+        y = pkg_hdr.bottom();
+        y += 64.0 * control + gap;
+        y += 64.0 * control + gap;
+        // Group 3: Clock heading + Time zone card must now appear inside the 1080p viewport!
+        let clock_hdr = SettingsPageLayout::steam_system_group_rect(pos2(layout.content_x, y), layout.content_w, control);
+        assert!(clock_hdr.bottom() < 870.0, "Clock heading pushed too low: {}", clock_hdr.bottom());
+        let clock_card_top = clock_hdr.bottom();
+        assert!(clock_card_top + 64.0 * control <= view.bottom(), "Clock control must remain visible on 1080p");
+    }
+
+    #[test]
+    fn settings_topbar_policy_is_transparent_only_for_uncovered_standard_steam() {
+        let standard = settings_paint::SettingsTopBarPolicy::for_surface(true, false, false);
+        assert!(standard.transparent_backdrop);
+        assert!(!standard.show_wattage);
+        assert!(standard.show_gear && standard.show_wifi && standard.show_battery && standard.show_clock);
+
+        let hc = settings_paint::SettingsTopBarPolicy::for_surface(true, true, false);
+        assert!(!hc.transparent_backdrop);
+        assert!(!hc.show_wattage);
+
+        let dropdown = settings_paint::SettingsTopBarPolicy::for_surface(true, false, true);
+        assert!(!dropdown.transparent_backdrop);
+        assert!(!dropdown.show_wattage);
+
+        let in_game = settings_paint::SettingsTopBarPolicy::for_surface(false, false, false);
+        assert!(!in_game.transparent_backdrop);
+        assert!(!in_game.show_wattage);
     }
 }

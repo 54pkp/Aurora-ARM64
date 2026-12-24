@@ -32,15 +32,17 @@ pub(crate) struct LauncherShellMetrics {
     pub(crate) rail_scale: f32,
 }
 
-/// The standard launcher rail uses viewport CSS units rather than magnifying
-/// the rail with the global Big Picture preference. The body keeps that
-/// preference and accessible/legacy callers retain their existing path.
+/// The standard launcher shell (ui_text_scale_pct == 100, non-HC) locks BOTH
+/// the left rail AND the right content pane to the same single 1.42× CSS DPR
+/// ruler rather than double-magnifying the body with the global Big Picture
+/// scale preference (e.g. 1.3×). Accessibility text scaling (>100%),
+/// high-contrast, in-game Settings, and AuroraDefault bypass this path.
 pub(crate) fn launcher_shell_metrics(
     screen: Rect,
     view: Rect,
     scale: f32,
     pixels_per_point: f32,
-    user_zoom: f32,
+    _user_zoom: f32,
     rail_bias: f32,
 ) -> Option<LauncherShellMetrics> {
     if !screen.is_finite() || !view.is_finite() || !scale.is_finite() || scale <= 0.0
@@ -53,17 +55,15 @@ pub(crate) fn launcher_shell_metrics(
     if !visible.is_positive() {
         return None;
     }
-    let unit = (visible.width() / 1920.0).min(screen.height() / 1080.0);
-    let zoom = if user_zoom.is_finite() && user_zoom > 0.0 { user_zoom } else { 1.0 };
     // A translating page is still the same size: clipping the moving view
-    // against the viewport must not resize its rail on the way in.
+    // against the viewport must not resize its rail or body on the way in.
     let rail_unit = (view.width().min(screen.width()) / 1920.0).min(screen.height() / 1080.0);
     let rail_css = (rail_unit * 1.42).max(pixels_per_point.recip());
     let rail_scale = (scale * rail_bias).min(rail_css);
     if !rail_scale.is_finite() || rail_scale <= 0.0 {
         return None;
     }
-    let page_scale = launcher_page_scale(scale, Some(unit), zoom, rail_bias);
+    let page_scale = (rail_scale / rail_bias).min(scale);
     Some(LauncherShellMetrics { page_scale, rail_scale })
 }
 
@@ -208,6 +208,64 @@ pub(crate) fn paint_columns(p: &Painter, rail: Rect, pane: Rect) {
     p.rect_filled(pane, CornerRadius::ZERO, SpPalette::PROPERTIES_CONTENT_BG);
 }
 
+/// Shared Settings top-bar status presentation contract.
+/// Default SteamOS Settings extends its two-column rail/content backdrop cleanly
+/// to `y = 0` behind the transparent global top bar and NEVER displays wattage
+/// (wattage belongs exclusively to the QAM Performance tab).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SettingsTopBarPolicy {
+    pub(crate) transparent_backdrop: bool,
+    pub(crate) show_gear: bool,
+    pub(crate) show_wifi: bool,
+    pub(crate) show_battery: bool,
+    pub(crate) show_clock: bool,
+    pub(crate) show_wattage: bool,
+}
+
+impl SettingsTopBarPolicy {
+    pub(crate) fn for_surface(steam_launcher: bool, high_contrast: bool, covered: bool) -> Self {
+        let transparent_backdrop = steam_launcher && !high_contrast && !covered;
+        Self {
+            transparent_backdrop,
+            show_gear: steam_launcher,
+            show_wifi: true,
+            show_battery: true,
+            show_clock: true,
+            show_wattage: false,
+        }
+    }
+}
+
+/// Compute the header-band continuation `(rail_top, pane_top)` directly above
+/// `rail` and `pane` up to `screen.top()`, so PagedSettings' two materials
+/// (`#2B2D33` / `#1A1C21`) extend behind the transparent global top bar.
+pub(crate) fn header_backdrop_columns(
+    screen: Rect,
+    rail: Rect,
+    pane: Rect,
+) -> Option<(Rect, Rect)> {
+    if !screen.is_finite() || !rail.is_finite() || !pane.is_finite() {
+        return None;
+    }
+    let top = screen.top();
+    let bottom = rail.top().min(pane.top()).min(screen.bottom());
+    if bottom <= top {
+        return None;
+    }
+    let rail_top = Rect::from_min_max(pos2(rail.left(), top), pos2(rail.right(), bottom));
+    let pane_top = Rect::from_min_max(pos2(pane.left(), top), pos2(pane.right(), bottom));
+    (rail_top.is_positive() && pane_top.is_positive()).then_some((rail_top, pane_top))
+}
+
+/// Paint the two-column Settings material behind the transparent top bar.
+pub(crate) fn paint_header_backdrop(p: &Painter, screen: Rect, rail: Rect, pane: Rect) {
+    let Some((rail_top, pane_top)) = header_backdrop_columns(screen, rail, pane) else {
+        return;
+    };
+    let clipped = p.with_clip_rect(p.clip_rect().intersect(screen));
+    paint_columns(&clipped, rail_top, pane_top);
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct RowColumn {
     pub(crate) x: f32,
@@ -273,9 +331,12 @@ pub(crate) fn launcher_category_content(
     let label_left = (left + 36.0 * ink_scale).min(row.right());
     let label_right = (left + inner * zoom).clamp(label_left, row.right());
     let cy = row.center().y;
+    // Align egui's 22 CSS px line-box glyph metrics with Chromium/SteamOS flex
+    // half-leading so CJK and Latin category captions sit at the measured center.
+    let label_cy = cy - 0.75 * ink_scale;
     LauncherCategoryContent {
         icon: Rect::from_min_size(pos2(left, cy - 10.0 * ink_scale), vec2(20.0, 20.0) * ink_scale),
-        label: Rect::from_min_max(pos2(label_left, cy - 11.0 * ink_scale), pos2(label_right, cy + 11.0 * ink_scale)),
+        label: Rect::from_min_max(pos2(label_left, label_cy - 11.0 * ink_scale), pos2(label_right, label_cy + 11.0 * ink_scale)),
         ink_scale,
     }
 }
@@ -289,6 +350,7 @@ pub(crate) fn launcher_category_galley(
     let mut job = LayoutJob::simple(label.to_owned(), font, ink, width.max(1.0));
     for section in &mut job.sections {
         section.format.line_height = Some(22.0 * ink_scale);
+        section.format.valign = egui::Align::Center;
     }
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
@@ -511,19 +573,9 @@ pub(crate) fn paint_secondary_button(
 }
 
 pub(crate) fn paint_internet_category(p: &Painter, rect: Rect, ink: Color32) {
-    // The launcher category's constant three arcs (no connectivity state).
-    let u = rect.width().min(rect.height()) / 20.0;
-    let xy = |x: f32, y: f32| rect.min + vec2(x, y) * u;
-    for radius in [6.8, 11.3, 15.8] {
-        let points = (0..=12)
-            .map(|step| {
-                let a = std::f32::consts::FRAC_PI_2 * step as f32 / 12.0;
-                xy(1.7 + radius * a.sin(), 18.1 - radius * a.cos())
-            })
-            .collect();
-        p.add(egui::Shape::line(points, egui::Stroke::new(2.0 * u, ink)));
-    }
-    p.circle_filled(xy(3.6, 16.2), 1.9 * u, ink);
+    // Use the exact SteamOS 36x36 solid wedge + three thick arcs vector
+    // (static category silhouette, no connectivity state).
+    paint_wireless_geometry(p, rect, ink, None);
 }
 
 // Static category or neutral/known peer arcs from the pinned Settings vector.
@@ -553,7 +605,7 @@ pub(crate) fn paint_wireless_geometry(p: &Painter, rect: Rect, ink: Color32, mar
 
 // Observed Lock silhouette (static SteamUI sp.js @14472032/@7345154,
 // 36x36 viewBox). No real security bit or action is represented.
-fn paint_lock(p: &Painter, rect: Rect, ink: Color32, surface: Color32) {
+pub(crate) fn paint_lock(p: &Painter, rect: Rect, ink: Color32, surface: Color32) {
     let u = rect.width().min(rect.height()) / 36.0;
     let xy = |x: f32, y: f32| rect.min + vec2(x, y) * u;
     // Shackle outer radius 8, inner radius 4, vertical legs.
@@ -575,6 +627,332 @@ fn paint_lock(p: &Painter, rect: Rect, ink: Color32, surface: Color32) {
         CornerRadius::ZERO,
         surface,
     );
+}
+
+/// Shared SteamOS filled/solid Settings left-rail category icons.
+/// Used by both live Settings (`steam_skin_settings.rs`) and headless
+/// `settings_capture.rs` via `#3` glue (`HL_DRIFT = 0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum RailIcon {
+    System,
+    Internet,
+    Storage,
+    Bluetooth,
+    Display,
+    Power,
+    Audio,
+    Controller,
+    Keyboard,
+    Customization,
+    Accessibility,
+    Security,
+    Notifications,
+    FriendsChat,
+    Downloads,
+    Cloud,
+    InGame,
+}
+
+#[allow(dead_code)]
+impl RailIcon {
+    pub(crate) const ALL: [Self; 17] = [
+        Self::System,
+        Self::Internet,
+        Self::Storage,
+        Self::Bluetooth,
+        Self::Display,
+        Self::Power,
+        Self::Audio,
+        Self::Controller,
+        Self::Keyboard,
+        Self::Customization,
+        Self::Accessibility,
+        Self::Security,
+        Self::Notifications,
+        Self::FriendsChat,
+        Self::Downloads,
+        Self::Cloud,
+        Self::InGame,
+    ];
+
+    pub(crate) fn from_category_key(key: &str) -> Option<Self> {
+        Some(match key {
+            "System" => Self::System,
+            "Internet" => Self::Internet,
+            "Storage" => Self::Storage,
+            "Bluetooth" => Self::Bluetooth,
+            "Display" => Self::Display,
+            "Power" => Self::Power,
+            "Audio" => Self::Audio,
+            "Controller" => Self::Controller,
+            "Keyboard" => Self::Keyboard,
+            "Customization" => Self::Customization,
+            "Accessibility" => Self::Accessibility,
+            "Security" | "Security|gap19-title" => Self::Security,
+            "Notifications" => Self::Notifications,
+            "Friends & Chat" => Self::FriendsChat,
+            "Downloads" => Self::Downloads,
+            "Cloud" | "Cloud|settings_rail" => Self::Cloud,
+            "In Game" | "In-game overlay" => Self::InGame,
+            _ => return None,
+        })
+    }
+}
+
+#[allow(dead_code)]
+fn paint_four_point_star(p: &Painter, center: Pos2, outer: f32, inner: f32, ink: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(center, ink);
+    for i in 0..8 {
+        let a = std::f32::consts::FRAC_PI_4 * i as f32;
+        let r = if i % 2 == 0 { outer } else { inner };
+        mesh.colored_vertex(center + vec2(a.cos(), a.sin()) * r, ink);
+    }
+    for i in 0..8u32 {
+        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % 8);
+    }
+    p.add(egui::Shape::mesh(mesh));
+}
+
+#[allow(dead_code)]
+fn paint_domed_torso(p: &Painter, cx: f32, top_y: f32, bottom_y: f32, half_w: f32, ink: Color32) {
+    let mut pts = Vec::with_capacity(19);
+    pts.push(pos2(cx - half_w, bottom_y));
+    let h = (bottom_y - top_y).max(0.0);
+    for i in 0..=16 {
+        let t = std::f32::consts::PI * (1.0 - i as f32 / 16.0);
+        pts.push(pos2(cx + half_w * t.cos(), bottom_y - h * t.sin()));
+    }
+    pts.push(pos2(cx + half_w, bottom_y));
+    p.add(egui::Shape::convex_polygon(pts, ink, Stroke::NONE));
+}
+
+/// Paint one filled/solid SteamOS Settings rail category glyph inside `rect`.
+#[allow(dead_code)]
+pub(crate) fn paint_rail_icon(
+    p: &Painter,
+    rect: Rect,
+    icon: RailIcon,
+    ink: Color32,
+    surface: Color32,
+) {
+    if !rect.is_finite() || !rect.is_positive() {
+        return;
+    }
+    let side = rect.width().min(rect.height());
+    let origin = rect.center() - vec2(side, side) * 0.5;
+    let square = Rect::from_min_size(origin, vec2(side, side));
+    let u = side / 20.0;
+    let xy = |x: f32, y: f32| origin + vec2(x, y) * u;
+    let box_fill = |x0, y0, x1, y1, col| {
+        p.rect_filled(Rect::from_min_max(xy(x0, y0), xy(x1, y1)), CornerRadius::ZERO, col);
+    };
+    let line = |width, points: &[(f32, f32)], col| {
+        p.add(egui::Shape::line(
+            points.iter().map(|&(x, y)| xy(x, y)).collect(),
+            Stroke::new(width * u, col),
+        ));
+    };
+
+    match icon {
+        RailIcon::System => {
+            let c = xy(10.0, 10.0);
+            for i in 0..8 {
+                let a = std::f32::consts::FRAC_PI_4 * i as f32;
+                let dir = vec2(a.cos(), a.sin());
+                let perp = vec2(-dir.y, dir.x);
+                let inner_hw = 1.65 * u;
+                let outer_hw = 1.25 * u;
+                let tooth = vec![
+                    c + dir * (5.2 * u) - perp * inner_hw,
+                    c + dir * (8.5 * u) - perp * outer_hw,
+                    c + dir * (8.5 * u) + perp * outer_hw,
+                    c + dir * (5.2 * u) + perp * inner_hw,
+                ];
+                p.add(egui::Shape::convex_polygon(tooth, ink, Stroke::NONE));
+            }
+            p.circle_filled(c, 6.2 * u, ink);
+            p.circle_filled(c, 2.75 * u, surface);
+        }
+        RailIcon::Internet => paint_wireless_geometry(p, square, ink, None),
+        RailIcon::Storage => {
+            p.add(egui::Shape::convex_polygon(
+                vec![xy(4.0, 3.0), xy(16.0, 3.0), xy(18.5, 10.6), xy(1.5, 10.6)],
+                ink,
+                Stroke::NONE,
+            ));
+            box_fill(1.5, 12.0, 18.5, 13.4, ink);
+            box_fill(1.5, 15.5, 18.5, 17.1, ink);
+            for (left, right) in [(1.5, 11.4), (13.4, 15.1), (17.1, 18.5)] {
+                box_fill(left, 13.4, right, 15.5, ink);
+            }
+        }
+        RailIcon::Bluetooth => line(
+            2.15,
+            &[
+                (4.9, 6.2),
+                (14.9, 14.0),
+                (9.3, 17.9),
+                (9.3, 2.1),
+                (14.9, 6.0),
+                (4.9, 13.8),
+            ],
+            ink,
+        ),
+        RailIcon::Display => {
+            let screen = Rect::from_min_max(xy(1.2, 2.5), xy(18.8, 14.6));
+            p.rect_stroke(screen, CornerRadius::ZERO, Stroke::new(2.15 * u, ink), egui::StrokeKind::Inside);
+            p.add(egui::Shape::convex_polygon(
+                vec![xy(6.4, 14.6), xy(13.6, 14.6), xy(14.8, 17.6), xy(5.2, 17.6)],
+                ink,
+                Stroke::NONE,
+            ));
+        }
+        RailIcon::Power => {
+            let mut bolt = egui::Mesh::default();
+            for (x, y) in [
+                (12.8, 1.5),
+                (8.9, 8.9),
+                (15.2, 8.9),
+                (7.0, 18.5),
+                (10.1, 11.2),
+                (4.8, 11.2),
+            ] {
+                bolt.colored_vertex(xy(x, y), ink);
+            }
+            for [a, b, c] in [[0, 1, 5], [1, 4, 5], [1, 2, 4], [2, 3, 4]] {
+                bolt.add_triangle(a, b, c);
+            }
+            p.add(egui::Shape::mesh(bolt));
+        }
+        RailIcon::Audio => {
+            box_fill(1.8, 7.2, 5.6, 12.8, ink);
+            p.add(egui::Shape::convex_polygon(
+                vec![xy(5.3, 7.2), xy(10.3, 3.3), xy(10.3, 16.7), xy(5.3, 12.8)],
+                ink,
+                Stroke::NONE,
+            ));
+            p.circle_filled(xy(12.5, 10.0), 1.15 * u, ink);
+            let arc = |radius: f32, span: f32, alpha: f32| {
+                let pts = (0..=14)
+                    .map(|i| {
+                        let a = -span + 2.0 * span * (i as f32 / 14.0);
+                        xy(10.3 + radius * a.cos(), 10.0 + radius * a.sin())
+                    })
+                    .collect();
+                p.add(egui::Shape::line(pts, Stroke::new(1.75 * u, ink.gamma_multiply(alpha))));
+            };
+            arc(4.8, 0.65, 0.72);
+            arc(7.6, 0.72, 0.35);
+        }
+        RailIcon::Controller => {
+            p.rect_filled(Rect::from_min_max(xy(4.2, 5.2), xy(15.8, 12.8)), radius(2.4 * u), ink);
+            p.add(egui::Shape::convex_polygon(
+                vec![xy(4.5, 5.4), xy(8.2, 5.4), xy(6.6, 12.8), xy(4.6, 16.4), xy(2.4, 16.2), xy(1.5, 13.6), xy(2.3, 7.5)],
+                ink,
+                Stroke::NONE,
+            ));
+            p.add(egui::Shape::convex_polygon(
+                vec![xy(11.8, 5.4), xy(15.5, 5.4), xy(17.7, 7.5), xy(18.5, 13.6), xy(17.6, 16.2), xy(15.4, 16.4), xy(13.4, 12.8)],
+                ink,
+                Stroke::NONE,
+            ));
+            p.circle_filled(xy(5.2, 8.0), 3.0 * u, ink);
+            p.circle_filled(xy(14.8, 8.0), 3.0 * u, ink);
+            // Cutouts for D-pad, four face buttons, and twin sticks.
+            box_fill(4.0, 8.3, 7.2, 9.5, surface);
+            box_fill(5.0, 7.3, 6.2, 10.5, surface);
+            for (dx, dy) in [(0.0, -1.35), (0.0, 1.35), (-1.35, 0.0), (1.35, 0.0)] {
+                p.circle_filled(xy(14.5 + dx, 8.9 + dy), 0.65 * u, surface);
+            }
+            p.circle_filled(xy(8.2, 11.4), 0.95 * u, surface);
+            p.circle_filled(xy(11.8, 11.4), 0.95 * u, surface);
+        }
+        RailIcon::Keyboard => {
+            let case = Rect::from_min_max(xy(1.2, 4.9), xy(18.8, 15.1));
+            p.rect_stroke(case, CornerRadius::ZERO, Stroke::new(1.7 * u, ink), egui::StrokeKind::Inside);
+            for y in [7.2, 9.4] {
+                for key in 0..7 {
+                    let x = 3.4 + 1.92 * key as f32;
+                    box_fill(x, y, x + 1.3, y + 1.25, ink);
+                }
+            }
+            box_fill(5.2, 11.7, 14.8, 13.0, ink);
+        }
+        RailIcon::Customization => {
+            p.circle_filled(xy(10.0, 9.6), 2.35 * u, ink);
+            paint_domed_torso(p, xy(10.0, 0.0).x, xy(0.0, 12.8).y, xy(0.0, 17.4).y, 4.4 * u, ink);
+            paint_four_point_star(p, xy(14.0, 4.4), 2.6 * u, 0.8 * u, ink);
+            paint_four_point_star(p, xy(4.2, 7.2), 2.0 * u, 0.6 * u, ink);
+            paint_four_point_star(p, xy(16.4, 10.6), 1.5 * u, 0.45 * u, ink);
+        }
+        RailIcon::Accessibility => {
+            p.circle_stroke(xy(10.0, 10.0), 8.2 * u, Stroke::new(1.8 * u, ink));
+            p.circle_filled(xy(10.0, 5.9), 1.45 * u, ink);
+            line(1.75, &[(5.5, 8.7), (10.0, 9.0), (14.5, 8.7)], ink);
+            line(2.1, &[(10.0, 8.9), (10.0, 12.1)], ink);
+            line(1.75, &[(7.3, 15.5), (10.0, 11.8), (12.7, 15.5)], ink);
+        }
+        RailIcon::Security => paint_lock(p, square, ink, surface),
+        RailIcon::Notifications => {
+            p.circle_filled(xy(10.0, 10.0), 7.9 * u, ink);
+            box_fill(8.8, 4.9, 11.2, 11.1, surface);
+            p.circle_filled(xy(10.0, 13.7), 1.3 * u, surface);
+        }
+        RailIcon::FriendsChat => {
+            p.circle_filled(xy(13.8, 6.2), 2.15 * u, ink);
+            paint_domed_torso(p, xy(13.8, 0.0).x, xy(0.0, 9.5).y, xy(0.0, 14.6).y, 3.6 * u, ink);
+            p.circle_filled(xy(7.4, 7.4), 2.35 * u, ink);
+            paint_domed_torso(p, xy(7.4, 0.0).x, xy(0.0, 11.0).y, xy(0.0, 16.6).y, 4.3 * u, ink);
+        }
+        RailIcon::Downloads => {
+            box_fill(8.85, 2.4, 11.15, 11.5, ink);
+            line(2.15, &[(5.6, 8.2), (10.0, 12.6), (14.4, 8.2)], ink);
+            line(2.15, &[(3.0, 12.4), (3.0, 16.4), (17.0, 16.4), (17.0, 12.4)], ink);
+        }
+        RailIcon::Cloud => {
+            p.rect_filled(Rect::from_min_max(xy(3.5, 10.2), xy(16.5, 15.6)), radius(2.5 * u), ink);
+            p.circle_filled(xy(6.6, 10.8), 3.1 * u, ink);
+            p.circle_filled(xy(10.6, 8.4), 4.0 * u, ink);
+            p.circle_filled(xy(14.4, 11.3), 2.8 * u, ink);
+        }
+        RailIcon::InGame => {
+            p.rect_filled(Rect::from_min_max(xy(5.0, 3.2), xy(17.4, 12.6)), radius(1.5 * u), ink);
+            p.rect_filled(Rect::from_min_max(xy(2.6, 6.2), xy(15.6, 16.8)), radius(1.5 * u), surface);
+            p.rect_filled(Rect::from_min_max(xy(3.4, 7.0), xy(14.8, 16.0)), radius(1.2 * u), ink);
+        }
+    }
+}
+
+/// Return the rail surface color directly beneath an icon (`x ≈ 60px`) so
+/// icon cutouts (gear center, keyhole, notification `!`, gamepad buttons)
+/// blend seamlessly on idle, selected, and focused rows alike.
+#[allow(dead_code)]
+pub(crate) fn rail_icon_surface(selected: bool, focused: bool) -> Color32 {
+    if focused {
+        Color32::from_rgb(37, 85, 122)
+    } else if selected {
+        Color32::from_rgb(40, 68, 92)
+    } else {
+        SpPalette::PROPERTIES_NAV_BG
+    }
+}
+
+/// Convenience dispatch by Settings catalog key for shared callers.
+#[allow(dead_code)]
+pub(crate) fn paint_rail_icon_by_key(
+    p: &Painter,
+    rect: Rect,
+    key: &str,
+    ink: Color32,
+    surface: Color32,
+) -> bool {
+    let Some(icon) = RailIcon::from_category_key(key) else {
+        return false;
+    };
+    paint_rail_icon(p, rect, icon, ink, surface);
+    true
 }
 
 #[cfg(test)]
@@ -793,12 +1171,15 @@ fn launcher_rail_is_reference_sized_at_native_and_fractional_density() {
 }
 
 #[test]
-fn launcher_body_keeps_user_zoom_and_compact_pane_budget() {
+fn launcher_body_locks_single_142_ruler_and_compact_pane_budget() {
     let wide = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
     let base = launcher_shell_metrics(wide, wide, 1.765, 1.0, 1.0, 1.06).unwrap();
     let zoomed = launcher_shell_metrics(wide, wide, 1.765 * 1.25, 1.0, 1.25, 1.06).unwrap();
-    assert!(zoomed.page_scale > base.page_scale);
+    // Standard Steam launcher (ui_text_scale_pct == 100): neither rail nor body
+    // double-magnifies with global bigpicture_scale.
+    assert_eq!(zoomed.page_scale, base.page_scale);
     assert_eq!(zoomed.rail_scale, base.rail_scale);
+    assert!((base.page_scale * 1.06 - 1.42).abs() < 0.001);
     let compact = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 850.0));
     let large = launcher_shell_metrics(compact, compact, 1.5, 1.0, 1.5, 1.06).unwrap();
     assert!(rail_width(compact.width(), large.rail_scale) <= 204.01);
@@ -875,7 +1256,7 @@ fn launcher_rail_trace_budget_deduplicates_and_stops_after_eight() {
 }
 
 #[test]
-fn qa109_rail_is_not_magnified_again_by_global_zoom() {
+fn qa109_rail_and_body_are_not_magnified_again_by_global_zoom() {
     for ppp in [1.0, 1.25, 1.42, 2.0] {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0) / ppp);
         let view = Rect::from_min_max(pos2(0.0, 70.7 / ppp), pos2(1920.0, 1009.3) / ppp);
@@ -887,10 +1268,81 @@ fn qa109_rail_is_not_magnified_again_by_global_zoom() {
             assert!((rail_width(moved.width(), m.rail_scale) * ppp - 384.0).abs() < 0.01);
             assert!((launcher_rail_row_height(m.rail_scale, ppp, 44.0) * ppp - 59.64).abs() < 0.01);
             assert!((16.0 * m.rail_scale * ppp - 22.72).abs() < 0.01);
-            let unit = (screen.intersect(moved).width() / 1920.0).min(screen.height() / 1080.0);
-            assert_eq!(m.page_scale, launcher_page_scale(1.7665554 / ppp, Some(unit), 1.3, 1.06));
+            // Wave 89: right-pane body also locks to the single 1.42x CSS DPR
+            // ruler (standard card 90.88px, compact card 66.03px, dropdown 355x56.8px).
+            let control_scale = m.page_scale * 1.06;
+            assert!((control_scale * ppp - 1.42).abs() < 0.001);
+            assert!((64.0 * control_scale * ppp - 90.88).abs() < 0.02);
+            assert!((46.5 * control_scale * ppp - 66.03).abs() < 0.02);
+            assert!((250.0 * control_scale * ppp - 355.0).abs() < 0.05);
+            assert!((40.0 * control_scale * ppp - 56.8).abs() < 0.02);
         }
     }
+}
+
+#[test]
+fn settings_header_backdrop_and_topbar_policy_omit_wattage() {
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+    let view = Rect::from_min_max(pos2(0.0, 56.8), pos2(1920.0, 1022.0));
+    let (rail, pane) = columns(view, rail_width(view.width(), 1.42));
+    let (rail_top, pane_top) = header_backdrop_columns(screen, rail, pane).unwrap();
+    assert_eq!(rail_top, Rect::from_min_max(pos2(0.0, 0.0), pos2(384.0, 56.8)));
+    assert_eq!(pane_top, Rect::from_min_max(pos2(384.0, 0.0), pos2(1920.0, 56.8)));
+    assert!(header_backdrop_columns(screen, screen, screen).is_none());
+
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(
+        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+        |ui| paint_header_backdrop(ui.painter(), screen, rail, pane),
+    );
+    out.textures_delta.clear();
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Rect(r) if r.rect == rail_top && r.fill == SpPalette::PROPERTIES_NAV_BG)));
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Rect(r) if r.rect == pane_top && r.fill == SpPalette::PROPERTIES_CONTENT_BG)));
+
+    let standard = SettingsTopBarPolicy::for_surface(true, false, false);
+    assert!(standard.transparent_backdrop);
+    assert!(standard.show_gear && standard.show_wifi && standard.show_battery && standard.show_clock);
+    assert!(!standard.show_wattage);
+    for (launcher, hc, covered) in [(true, true, false), (true, false, true), (false, false, false)] {
+        let p = SettingsTopBarPolicy::for_surface(launcher, hc, covered);
+        assert!(!p.transparent_backdrop);
+        assert!(!p.show_wattage);
+    }
+}
+
+#[test]
+fn solid_steamos_rail_icons_cover_all_17_categories_and_match_wireless_vector() {
+    let ctx = egui::Context::default();
+    let slot = Rect::from_min_size(pos2(30.0, 20.0), vec2(20.0, 20.0));
+    for icon in RailIcon::ALL {
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(80.0, 80.0))), ..Default::default() },
+            |ui| paint_rail_icon(ui.painter(), slot, icon, SpPalette::HIGH_EMPHASIS, SpPalette::PROPERTIES_NAV_BG),
+        );
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty(), "expected solid shapes for {icon:?}");
+    }
+    for key in [
+        "System", "Internet", "Storage", "Bluetooth", "Display", "Power", "Audio",
+        "Controller", "Keyboard", "Customization", "Accessibility", "Security|gap19-title",
+        "Notifications", "Friends & Chat", "Downloads", "Cloud|settings_rail", "In Game",
+    ] {
+        assert!(RailIcon::from_category_key(key).is_some(), "missing rail icon mapping for {key}");
+    }
+    assert!(RailIcon::from_category_key("UnknownCategory").is_none());
+    let mut inet = ctx.run_ui(
+        egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(80.0, 80.0))), ..Default::default() },
+        |ui| paint_internet_category(ui.painter(), slot, SpPalette::HIGH_EMPHASIS),
+    );
+    inet.textures_delta.clear();
+    let mut wire = ctx.run_ui(
+        egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(80.0, 80.0))), ..Default::default() },
+        |ui| paint_wireless_geometry(ui.painter(), slot, SpPalette::HIGH_EMPHASIS, None),
+    );
+    wire.textures_delta.clear();
+    assert_eq!(inet.shapes.len(), wire.shapes.len());
 }
 
 #[test]
