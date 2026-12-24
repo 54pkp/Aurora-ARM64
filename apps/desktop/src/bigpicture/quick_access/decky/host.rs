@@ -253,19 +253,20 @@ fn bridge_allowed(
     dedicated && !isolated && !preview_profile && !isolated_probe
 }
 
-// Native status text for the K09 read-only local connection. The original
-// plugin panel stays visible; this line is the host's own authorization and
-// failure report, never plugin-provided text.
+// Native status text for the K09 local connection. The original plugin panel
+// stays visible; this line is the host's own authorization and failure report,
+// never plugin-provided text. It must stay accurate in both consent modes
+// (default writes are allowed after host validation; strict is read-only).
 fn bridge_text(status: BridgeStatus) -> &'static str {
     match status {
         BridgeStatus::AuthorizedOnce => {
-            t!("Local read-only connection authorized for this view. Only backend status and notifications are shown; installation, removal, updates, restarts and external links stay disabled.")
+            t!("Local connection authorized for this view.")
         }
         BridgeStatus::AuthorizedSaved => {
-            t!("Local read-only connection authorized by a saved permission. Only backend status and notifications are shown; installation, removal, updates, restarts and external links stay disabled.")
+            t!("Local connection authorized by a saved permission.")
         }
-        BridgeStatus::Denied => t!("The local read-only connection was denied. Reopen the plugin to ask again."),
-        BridgeStatus::Revoked => t!("The local read-only connection was revoked. Reopen the plugin to ask again."),
+        BridgeStatus::Denied => t!("The local connection was denied. Reopen the plugin to ask again."),
+        BridgeStatus::Revoked => t!("The local connection was revoked. Reopen the plugin to ask again."),
         BridgeStatus::Unavailable => {
             t!("This plugin version or its content did not match the verified local connection declaration. The local connection is unavailable.")
         }
@@ -274,7 +275,7 @@ fn bridge_text(status: BridgeStatus) -> &'static str {
         }
         BridgeStatus::BackendChanged => t!("The verified local backend changed. The local connection was closed."),
         BridgeStatus::ReadOnlyRejected => {
-            t!("This local connection is read-only. Installation, removal, cancellation, update checks, backend restarts and Steam restarts are not available.")
+            t!("The local connection did not accept this operation.")
         }
         BridgeStatus::ToolsUnavailable => {
             t!("The local compatibility tool list could not be verified, so the backend state was not requested.")
@@ -286,7 +287,7 @@ fn bridge_text(status: BridgeStatus) -> &'static str {
             t!("A local backend message exceeded the safe limit or was invalid, so it was not displayed.")
         }
         BridgeStatus::TooManyConnections => {
-            t!("Too many local connections were requested. Only a small number of verified read-only connections are allowed.")
+            t!("Too many local connections were requested. Only a small number of verified local connections are allowed.")
         }
         BridgeStatus::ProtocolError => {
             t!("The local connection received an invalid message and was closed.")

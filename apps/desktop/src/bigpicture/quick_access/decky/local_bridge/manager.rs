@@ -1,11 +1,11 @@
-//! K09 first-phase runtime: one read-only local bridge manager per plugin view.
+//! K09 runtime: one local bridge manager per plugin view.
 //!
 //! The manager owns authorization, handle roles, backend verification, the
 //! single real WebSocket to the declared loopback endpoint, protocol
 //! projection and lifecycle cleanup. It never accepts a destination from the
-//! page, never forwards raw frames, never sends a Task, and exits when the
-//! plugin view closes (the command channel closes and connection tasks are
-//! aborted).
+//! page, never forwards raw frames, and only sends rebuilt task frames after
+//! the write gate validates them. It exits when the plugin view closes (the
+//! command channel closes and connection tasks are aborted).
 
 use super::declaration::{self, CAPABILITY_METHOD, Declaration, REVIEW_ID};
 use super::protocol::{self, BackendFrame, ClientError, ClientFrame, ProtocolError, RateGate, RequestGate};
@@ -150,6 +150,10 @@ pub(in super::super) struct ManagerConfig {
     root: bool,
     write_policy: WritePolicy,
     write_context: Option<CompatWriteContext>,
+    /// Default (non-strict) product mode: the host issues a fresh plan-bound
+    /// `ReviewedWrite` for each validated Wine Cellar `Task`. Strict consent
+    /// leaves this false and keeps the legacy read-only gate.
+    default_write_consent: bool,
 }
 
 pub(in super::super) enum Prepared {
@@ -230,6 +234,7 @@ fn request_state_payload(tools: Option<&Value>) -> Option<String> {
 fn prepare_for(
     gate: Gate,
     env: Option<&OsStr>,
+    strict_consent: bool,
     declaration: Option<&'static Declaration>,
     plugin: &Plugin,
     bundle: &Arc<Bundle>,
@@ -265,6 +270,7 @@ fn prepare_for(
             root: plugin.root,
             write_policy: WritePolicy::ReadOnly,
             write_context: None,
+            default_write_consent: false,
         });
     };
     let launcher = bundle.file_sha256(&["main.py"]);
@@ -290,14 +296,24 @@ fn prepare_for(
     let steam_root = local::find_steam_root();
     let raw_tools = snapshot_tools(info);
     let tools=steam_root.as_deref().and_then(|root|wine_cellar::compat_tools_snapshot(raw_tools.as_ref(),Some(root)));
-    // Keep the existing explicit opt-in for planning. It is not consent for
-    // any mutation: this host has a native read review only.
-    let planning_policy = wine_cellar::write_policy(
-        gate.fixture,
-        gate.bridge_ok,
-        std::env::var(wine_cellar::WRITE_ENV).ok().as_deref(),
-    );
-    let write_policy = WritePolicy::ReadOnly;
+    // Default product mode (`strict_consent == false`): a verified, real
+    // non-fixture Wine Cellar view gets the permission-gated write path. The
+    // host supplies the per-task receipt after validating the exact plan.
+    // Strict consent keeps the complete legacy read-only policy and its
+    // explicit planning-only opt-in.
+    let (write_policy, planning_policy) = if strict_consent {
+        (
+            WritePolicy::ReadOnly,
+            wine_cellar::write_policy(
+                gate.fixture,
+                gate.bridge_ok,
+                std::env::var(wine_cellar::WRITE_ENV).ok().as_deref(),
+            ),
+        )
+    } else {
+        let policy = wine_cellar::default_write_policy(gate.fixture, gate.bridge_ok);
+        (policy, policy)
+    };
     let write_context = (planning_policy == WritePolicy::PermissionGated).then(|| {
         let per_app = client::app_protons();
         let global_default = client::proton_override();
@@ -332,13 +348,16 @@ fn prepare_for(
         root: plugin.root,
         write_policy,
         write_context,
+        default_write_consent: !strict_consent && write_policy == WritePolicy::PermissionGated,
     })
 }
 
-/// Decide whether this plugin gets a read-only local bridge. On real Odin 3
-/// sessions the verified bridge is enabled by default and can be disabled with
+/// Decide whether this plugin gets a local bridge. On real Odin 3 sessions the
+/// verified bridge is enabled by default and can be disabled with
 /// `AURORA_DECKY_LOCAL_BRIDGE=0`; the target and identities are compiled
-/// declarations, never page input.
+/// declarations, never page input. Default consent (`strict_consent == false`)
+/// opens validated Wine Cellar writes; `AURORA_DECKY_STRICT_CONSENT=1` keeps
+/// the legacy read-only gate.
 pub(in super::super) fn prepare(
     plugin: &Plugin,
     bundle: &Arc<Bundle>,
@@ -357,9 +376,11 @@ pub(in super::super) fn prepare(
         synthetic_only: info["syntheticOnly"] == true,
     };
     let env = std::env::var_os("AURORA_DECKY_LOCAL_BRIDGE");
+    let strict_consent = grants::ConsentMode::native().strict_consent();
     prepare_for(
         gate,
         env.as_deref(),
+        strict_consent,
         declaration::candidate(plugin),
         plugin,
         bundle,
@@ -412,6 +433,11 @@ struct ReviewedWrite {
     until: Instant,
     key: (&'static str, Vec<Value>),
     fresh: CompatWriteContext,
+    /// True only for the host's automatic default-mode consent, whose key is
+    /// the canonical key of the already validated `CompatWritePlan`. A native
+    /// (future) review leaves this false and must also match the request-only
+    /// key before host validation, so validation cannot be used as an oracle.
+    plan_bound: bool,
 }
 
 impl ReviewedWrite {
@@ -593,7 +619,6 @@ impl Manager {
                     if let BridgeMode::Declared(d)=self.config.mode {
                         if self.handles.is_empty(){
                             self.last_identity=None;
-                            self.config.write_context=None;
                         }
                         if matches!(handle.state,HandleState::Connecting){
                             // This page socket never opened. Retain only its
@@ -901,9 +926,21 @@ impl Manager {
             ClientFrame::Task => {
                 if self.config.write_policy == WritePolicy::ReadOnly {
                     let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+                } else if self.config.default_write_consent {
+                    // Default (non-strict) product mode: the host itself is the
+                    // permission authority. After the same validation it issues
+                    // a fresh receipt bound to this handle, the verified backend
+                    // identity and the exact validated CompatWritePlan.
+                    match self.default_write_receipt(id, &data).await {
+                        Ok(Some(reviewed)) => self.handle_write_task(id, data, Some(reviewed)).await,
+                        Ok(None) => {
+                            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+                        }
+                        Err(err) => self.report_write_validation_error(id, err).await,
+                    }
                 } else {
-                    // The host's read-only connection review is never consent
-                    // for a write. No one-shot write receipt is available here.
+                    // Strict consent: the host's read-only connection review is
+                    // never consent for a write and no write receipt exists.
                     self.handle_write_task(id, data, None).await;
                 }
             }
@@ -975,6 +1012,68 @@ impl Manager {
         }
     }
 
+    /// Default (non-strict) product mode: validate the exact request first and
+    /// let the host issue a fresh one-shot receipt bound to this handle, the
+    /// currently verified backend identity and the validated plan's canonical
+    /// key. No page-supplied permission claim is consulted.
+    async fn default_write_receipt(
+        &mut self,
+        id: u64,
+        data: &str,
+    ) -> Result<Option<ReviewedWrite>, TaskValidationError> {
+        let declaration = match &self.config.mode {
+            BridgeMode::Declared(declaration) => *declaration,
+            BridgeMode::GeneralizedLoopback { .. } => return Ok(None),
+        };
+        let Some(identity) = self.last_identity.clone() else {
+            return Ok(None);
+        };
+        let Some(ctx) = self.config.write_context.clone() else {
+            return Ok(None);
+        };
+        let request = data.to_owned();
+        let planning_ctx = ctx.clone();
+        let planned = tokio::task::spawn_blocking(move || {
+            wine_cellar::validate_task(&planning_ctx, &request)
+        })
+        .await
+        .unwrap_or(Err(TaskValidationError::Policy(
+            CompatWriteError::UnverifiedCompatRoot,
+        )));
+        let plan = planned?;
+        let key = wine_cellar::grant_key(declaration, &plan);
+        Ok(Some(ReviewedWrite {
+            handle_id: id,
+            identity,
+            until: Instant::now() + REVIEW,
+            key,
+            fresh: ctx,
+            plan_bound: true,
+        }))
+    }
+
+    /// Same page-visible classification as the write handler's validation.
+    async fn report_write_validation_error(&mut self, id: u64, err: TaskValidationError) {
+        match err {
+            TaskValidationError::Parse(TaskParseError::Oversize) => {
+                self.fail_handle(id, BridgeStatus::ProtocolError).await;
+            }
+            TaskValidationError::Parse(_) => {
+                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
+            }
+            TaskValidationError::Policy(CompatWriteError::ReadOnlyRejected) => {
+                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+            }
+            TaskValidationError::Policy(CompatWriteError::MissingTool(_)) => {
+                // Do not return fallback settings to a plugin from a failed plan.
+                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
+            }
+            TaskValidationError::Policy(_) => {
+                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
+            }
+        }
+    }
+
     async fn handle_write_task(&mut self, id: u64, data: String, reviewed: Option<ReviewedWrite>) {
         // A receipt may narrow a write-enabled connection, never elevate a
         // read-only declaration. Keep this gate here as well as in send(Task):
@@ -1000,13 +1099,16 @@ impl Manager {
             return;
         };
         // This object supplies the request key only; never execute it. A
-        // spelling that would need host-dependent normalization is denied
-        // unless the exact request and validated plan both match the review.
+        // native review must match this request key before host validation.
+        // The host's default-mode receipt is plan-bound: it is checked against
+        // the validated plan's canonical key below instead.
         let request_only = client::compat::CompatWritePlan {
             action, confined_path: None, fallback_notice: None,
         };
         let raw_key = wine_cellar::grant_key(declaration, &request_only);
-        if !reviewed.matches(id, self.last_identity.as_ref(), &raw_key) {
+        if !reviewed.plan_bound
+            && !reviewed.matches(id, self.last_identity.as_ref(), &raw_key)
+        {
             let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
             return;
         }
@@ -1018,31 +1120,19 @@ impl Manager {
             )));
         // Planning is blocking I/O; do not classify its result against an
         // expired receipt or a closed view.
-        if !reviewed.matches(id, self.last_identity.as_ref(), &raw_key) || self.events.is_closed() {
+        let still_bound = if reviewed.plan_bound {
+            reviewed.matches_subject(id, self.last_identity.as_ref())
+        } else {
+            reviewed.matches(id, self.last_identity.as_ref(), &raw_key)
+        };
+        if !still_bound || self.events.is_closed() {
             let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
             return;
         }
         let plan = match planned {
             Ok(plan) => plan,
-            Err(TaskValidationError::Parse(TaskParseError::Oversize)) => {
-                self.fail_handle(id, BridgeStatus::ProtocolError).await;
-                return;
-            }
-            Err(TaskValidationError::Parse(_)) => {
-                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
-                return;
-            }
-            Err(TaskValidationError::Policy(CompatWriteError::ReadOnlyRejected)) => {
-                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
-                return;
-            }
-            Err(TaskValidationError::Policy(CompatWriteError::MissingTool(_))) => {
-                // Do not return fallback settings to a plugin from a failed plan.
-                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
-                return;
-            }
-            Err(TaskValidationError::Policy(_)) => {
-                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
+            Err(err) => {
+                self.report_write_validation_error(id, err).await;
                 return;
             }
         };
@@ -1054,7 +1144,14 @@ impl Manager {
         }
 
         // Re-verify backend identity before executing any approved mutation.
-        match verify_backend(&self.config, Some(&reviewed.identity)).await {
+        #[cfg(not(test))]
+        let verified = verify_backend(&self.config, Some(&reviewed.identity)).await;
+        #[cfg(test)]
+        let verified = match self.readonly_verifier_fixture {
+            Some(verify) => verify(Some(&reviewed.identity)),
+            None => verify_backend(&self.config, Some(&reviewed.identity)).await,
+        };
+        match verified {
             Ok(identity) => self.last_identity = Some(identity),
             Err(VerifyError::Changed) => {
                 self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
@@ -1456,7 +1553,6 @@ impl Manager {
         if let Some(task) = self.by_handle.remove(&id) { task.abort(); }
         if state.is_some() && self.handles.is_empty() {
             self.last_identity = None;
-            self.config.write_context = None;
         }
         if let Some(tx) = self.senders.remove(&id) {
             let _ = tx.try_send(ConnCommand::Close);
@@ -1775,6 +1871,7 @@ mod tests {
             root: false,
             write_policy,
             write_context,
+            default_write_consent: false,
         };
         let mut handles = BTreeMap::new();
         handles.insert(
@@ -1856,14 +1953,43 @@ mod tests {
         }));
 
         // Default-on on real Odin 3 session with verified hashes -> Ready.
-        let Prepared::Ready(config) = prepare_for(REAL_ODIN, None, Some(decl), &plugin, &loaded, &info, None) else {
+        let Prepared::Ready(config) = prepare_for(REAL_ODIN, None, true, Some(decl), &plugin, &loaded, &info, None) else {
             panic!("expected Ready for verified plugin on real Odin 3 session");
         };
         assert_eq!(config.advertisement(), json!({"url": "ws://localhost:8887/", "readOnly": true}));
+        assert_eq!(config.write_policy, WritePolicy::ReadOnly);
+        assert!(!config.default_write_consent);
+
+        // Default product mode (strict_consent == false): a verified real
+        // non-fixture session opens the permission-gated Wine Cellar write
+        // path and advertises that the local bridge is no longer read-only.
+        let Prepared::Ready(default_cfg) =
+            prepare_for(REAL_ODIN, None, false, Some(decl), &plugin, &loaded, &info, None)
+        else {
+            panic!("expected Ready in default consent mode");
+        };
+        assert_eq!(default_cfg.advertisement(), json!({"url": "ws://localhost:8887/", "readOnly": false}));
+        assert_eq!(default_cfg.write_policy, WritePolicy::PermissionGated);
+        assert!(default_cfg.default_write_consent);
+        assert_eq!(
+            default_cfg.write_context.as_ref().map(|ctx| ctx.policy),
+            Some(WritePolicy::PermissionGated)
+        );
+
+        // Strict consent keeps the legacy read-only execution policy even when
+        // the old planning opt-in is present.
+        let Prepared::Ready(strict_opt_in) =
+            prepare_for(REAL_ODIN, Some(OsStr::new("1")), true, Some(decl), &plugin, &loaded, &info, None)
+        else {
+            panic!("expected Ready in strict consent mode");
+        };
+        assert_eq!(strict_opt_in.write_policy, WritePolicy::ReadOnly);
+        assert_eq!(strict_opt_in.advertisement()["readOnly"], json!(true));
+        assert!(!strict_opt_in.default_write_consent);
 
         // Explicit "=1" also returns Ready.
         assert!(matches!(
-            prepare_for(REAL_ODIN, Some(OsStr::new("1")), Some(decl), &plugin, &loaded, &info, None),
+            prepare_for(REAL_ODIN, Some(OsStr::new("1")), true, Some(decl), &plugin, &loaded, &info, None),
             Prepared::Ready(_)
         ));
 
@@ -1887,7 +2013,7 @@ mod tests {
         }
         let bits = Bits::default();
         let off = tracing::subscriber::with_default(tracing_subscriber::registry().with(Capture(bits.clone())), || {
-            prepare_for(REAL_ODIN, Some(OsStr::new("0")), Some(decl), &plugin, &loaded, &info, None)
+            prepare_for(REAL_ODIN, Some(OsStr::new("0")), true, Some(decl), &plugin, &loaded, &info, None)
         });
         assert!(matches!(off, Prepared::Off));
         assert_eq!(*bits.lock().unwrap(), BTreeMap::from([
@@ -1906,7 +2032,7 @@ mod tests {
             Gate { synthetic_only: true, ..REAL_ODIN },
         ] {
             assert!(matches!(
-                prepare_for(gate, None, Some(decl), &plugin, &loaded, &info, None),
+                prepare_for(gate, None, true, Some(decl), &plugin, &loaded, &info, None),
                 Prepared::Off
             ));
         }
@@ -1916,6 +2042,7 @@ mod tests {
         let Prepared::Ready(gen_cfg) = prepare_for(
             REAL_ODIN,
             None,
+            true,
             declaration::candidate(&plugin),
             &plugin,
             &loaded,
@@ -1934,7 +2061,7 @@ mod tests {
         let mut npu_plugin = plugin.clone();
         npu_plugin.name = "Odin3 NPU Power".into();
         assert!(matches!(
-            prepare_for(REAL_ODIN, None, None, &npu_plugin, &loaded, &info, None),
+            prepare_for(REAL_ODIN, None, true, None, &npu_plugin, &loaded, &info, None),
             Prepared::Off
         ));
 
@@ -1943,25 +2070,25 @@ mod tests {
         wrong_version.version = Some("1.0.1".into());
         wrong_version.loaded_version = Some("1.0.1".into());
         assert!(matches!(
-            prepare_for(REAL_ODIN, None, Some(decl), &wrong_version, &loaded, &info, None),
+            prepare_for(REAL_ODIN, None, true, Some(decl), &wrong_version, &loaded, &info, None),
             Prepared::Unavailable
         ));
 
         let mut disabled_plugin = plugin.clone();
         disabled_plugin.status = Status::Disabled;
         assert!(matches!(
-            prepare_for(REAL_ODIN, None, Some(decl), &disabled_plugin, &loaded, &info, None),
+            prepare_for(REAL_ODIN, None, true, Some(decl), &disabled_plugin, &loaded, &info, None),
             Prepared::Unavailable
         ));
 
         fs::write(folder.join("bin/backend"), b"tampered-backend-elf").unwrap();
         assert!(matches!(
-            prepare_for(REAL_ODIN, None, Some(decl), &plugin, &loaded, &info, None),
+            prepare_for(REAL_ODIN, None, true, Some(decl), &plugin, &loaded, &info, None),
             Prepared::Unavailable
         ));
         // Kill-switch still returns Off even for a tampered candidate.
         assert!(matches!(
-            prepare_for(REAL_ODIN, Some(OsStr::new("0")), Some(decl), &plugin, &loaded, &info, None),
+            prepare_for(REAL_ODIN, Some(OsStr::new("0")), true, Some(decl), &plugin, &loaded, &info, None),
             Prepared::Off
         ));
 
@@ -1992,15 +2119,15 @@ mod tests {
         let wc_decl = declaration::candidate(&wc);
         assert!(wc_decl.is_some());
         assert!(matches!(
-            prepare_for(REAL_ODIN, None, wc_decl, &wc, &wc_bundle, &info, None),
+            prepare_for(REAL_ODIN, None, true, wc_decl, &wc, &wc_bundle, &info, None),
             Prepared::Unavailable
         ));
         assert!(matches!(
-            prepare_for(Gate { fixture: true, ..REAL_ODIN }, None, wc_decl, &wc, &wc_bundle, &info, None),
+            prepare_for(Gate { fixture: true, ..REAL_ODIN }, None, true, wc_decl, &wc, &wc_bundle, &info, None),
             Prepared::Off
         ));
         assert!(matches!(
-            prepare_for(REAL_ODIN, Some(OsStr::new("0")), wc_decl, &wc, &wc_bundle, &info, None),
+            prepare_for(REAL_ODIN, Some(OsStr::new("0")), true, wc_decl, &wc, &wc_bundle, &info, None),
             Prepared::Off
         ));
     }
@@ -2056,6 +2183,7 @@ mod tests {
                 policy: WritePolicy::PermissionGated, steam_root: None, installed: vec![],
                 global_default: None, per_app: BTreeMap::new(), active: ActiveSession::ambiguous(),
             },
+            plan_bound: false,
         };
         assert!(receipt.matches(1, Some(&id), &key));
         assert!(!receipt.matches(2, Some(&id), &key));
@@ -2097,6 +2225,7 @@ mod tests {
                 installed: vec![], global_default: None, per_app: BTreeMap::new(),
                 active: ActiveSession::idle(),
             },
+            plan_bound: false,
         };
         let task = json!({"type": "Task", "task": {
             "type": "SelectAppCompatibilityTool", "appid": 42, "tool": null,
@@ -2186,7 +2315,7 @@ mod tests {
             manager.senders.insert(1, peer);
             let receipt = super::ReviewedWrite {
                 handle_id, identity: peer_identity, until,
-                key: ("unrelated", vec![]), fresh: ctx.clone(),
+                key: ("unrelated", vec![]), fresh: ctx.clone(), plan_bound: false,
             };
             manager.handle_write_task(1, request.clone(), Some(receipt)).await;
             assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))));
@@ -2545,6 +2674,156 @@ mod tests {
                 reason: wine_cellar::BackendDisconnectReason::BackendChanged
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn default_consent_validated_write_receipt_executes_case_canonicalized_remove() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("steam");
+        let compat = root.join("compatibilitytools.d");
+        let tool_dir = compat.join("GE-Proton10-34");
+        let sibling_dir = compat.join("GE-Proton10-35");
+        fs::create_dir_all(&tool_dir).unwrap();
+        fs::create_dir_all(&sibling_dir).unwrap();
+        fs::write(tool_dir.join("proton"), b"#!/bin/sh\n").unwrap();
+        fs::write(sibling_dir.join("proton"), b"#!/bin/sh\n").unwrap();
+        let installed = vec![
+            CompatToolEntry {
+                name: "GE-Proton10-34".into(),
+                display: "GE-Proton 10-34".into(),
+                dir: Some(tool_dir.clone()),
+                valve_managed: false,
+            },
+            CompatToolEntry {
+                name: "GE-Proton10-35".into(),
+                display: "GE-Proton 10-35".into(),
+                dir: Some(sibling_dir.clone()),
+                valve_managed: false,
+            },
+        ];
+        let ctx = CompatWriteContext {
+            policy: WritePolicy::PermissionGated,
+            steam_root: Some(root.clone()),
+            installed,
+            global_default: None,
+            per_app: BTreeMap::new(),
+            active: ActiveSession::idle(),
+        };
+        let (mut manager, mut out) = test_manager(WritePolicy::PermissionGated, Some(ctx));
+        manager.config.default_write_consent = true;
+        manager.last_identity = Some(super::BackendIdentity::fixture(2000, 4242));
+        manager.readonly_verifier_fixture = Some(confirmed_fixture_result);
+        let (peer, mut forwarded) = mpsc::channel(1);
+        manager.senders.insert(1, peer);
+
+        // Non-canonical request spelling: the request-only key differs from the
+        // validated plan's canonical key, so only a plan-bound receipt works.
+        let request = json!({"type": "Task", "task": {
+            "type": "UninstallCompatibilityTool",
+            "uninstall": {"tool_name": "ge-proton10-34", "directory_name": "GE-Proton10-34"},
+        }})
+        .to_string();
+        let request_only = client::compat::CompatWritePlan {
+            action: wine_cellar::parse_task(&request).unwrap(),
+            confined_path: None,
+            fallback_notice: None,
+        };
+        let validated = wine_cellar::validate_task(manager.config.write_context.as_ref().unwrap(), &request).unwrap();
+        let request_key = wine_cellar::grant_key(declaration::wine_cellar(), &request_only);
+        let plan_key = wine_cellar::grant_key(declaration::wine_cellar(), &validated);
+        assert_ne!(request_key, plan_key, "case normalization must change the canonical key");
+
+        manager.send(1, request).await;
+        assert!(!tool_dir.exists(), "the validated default-consent remove executes");
+        assert!(sibling_dir.is_dir(), "an unrelated sibling tool is unchanged");
+        assert!(forwarded.try_recv().is_err(), "a local remove is not forwarded to the backend");
+        let Ok(BridgeOutput::Page(page)) = out.try_recv() else {
+            panic!("expected the removal result notification");
+        };
+        assert_eq!(page["id"], json!(1));
+        let envelope: Value = serde_json::from_str(page["data"].as_str().unwrap()).unwrap();
+        assert_eq!(envelope["type"], json!("Notification"));
+        assert!(envelope["notification"].as_str().unwrap().contains("GE-Proton10-34"));
+        assert!(out.try_recv().is_err());
+        let after = manager.config.write_context.as_ref().unwrap();
+        assert!(after.installed.iter().all(|tool| tool.name != "GE-Proton10-34"));
+        assert!(after.installed.iter().any(|tool| tool.name == "GE-Proton10-35"));
+    }
+
+    #[tokio::test]
+    async fn default_consent_keeps_active_tool_protection_and_compat_dir_confinement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("steam");
+        let compat = root.join("compatibilitytools.d");
+        let tool_dir = compat.join("GE-Proton10-34");
+        let outside = root.join("steamapps");
+        fs::create_dir_all(&tool_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(tool_dir.join("proton"), b"#!/bin/sh\n").unwrap();
+        let installed = vec![CompatToolEntry {
+            name: "GE-Proton10-34".into(),
+            display: "GE-Proton 10-34".into(),
+            dir: Some(tool_dir.clone()),
+            valve_managed: false,
+        }];
+        let mut active = ActiveSession::idle();
+        active.add_active_tool_name("GE-Proton10-34");
+        let active_ctx = CompatWriteContext {
+            policy: WritePolicy::PermissionGated,
+            steam_root: Some(root.clone()),
+            installed: installed.clone(),
+            global_default: None,
+            per_app: BTreeMap::new(),
+            active,
+        };
+        let (mut manager, mut out) = test_manager(WritePolicy::PermissionGated, Some(active_ctx));
+        manager.config.default_write_consent = true;
+        manager.last_identity = Some(super::BackendIdentity::fixture(2000, 4242));
+        manager.readonly_verifier_fixture = Some(confirmed_fixture_result);
+        let (peer, mut forwarded) = mpsc::channel(1);
+        manager.senders.insert(1, peer);
+        let remove = json!({"type": "Task", "task": {
+            "type": "UninstallCompatibilityTool",
+            "uninstall": {"tool_name": "GE-Proton10-34", "directory_name": "GE-Proton10-34"},
+        }})
+        .to_string();
+
+        // An in-use tool stays protected even under automatic default consent.
+        manager.send(1, remove.clone()).await;
+        assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::MessageRejected))));
+        assert!(out.try_recv().is_err());
+        assert!(forwarded.try_recv().is_err());
+        assert!(tool_dir.is_dir(), "an active tool must remain intact");
+
+        // A traversal-shaped directory name is rejected by the existing
+        // compatibilitytools.d confinement before any filesystem mutation.
+        manager.config.write_context.as_mut().unwrap().active = ActiveSession::idle();
+        manager
+            .send(
+                1,
+                json!({"type": "Task", "task": {
+                    "type": "UninstallCompatibilityTool",
+                    "uninstall": {"tool_name": "GE-Proton10-34", "directory_name": "../steamapps"},
+                }})
+                .to_string(),
+            )
+            .await;
+        assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::MessageRejected))));
+        assert!(out.try_recv().is_err());
+        assert!(forwarded.try_recv().is_err());
+        assert!(tool_dir.is_dir(), "the confined tool must remain intact");
+        assert!(outside.is_dir(), "a path outside compatibilitytools.d must be untouched");
+
+        // A read-only declaration always wins, even if a consent flag were set.
+        let (mut read_only, mut read_only_out) = test_manager(WritePolicy::ReadOnly, None);
+        read_only.config.default_write_consent = true;
+        read_only.send(1, remove).await;
+        assert!(matches!(
+            read_only_out.try_recv(),
+            Ok(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))
+        ));
+        assert!(read_only_out.try_recv().is_err());
+        assert!(tool_dir.is_dir());
     }
 }
 

@@ -1,8 +1,11 @@
 //! Permission-gated Wine Cellar write planner and validator for K09/P05b.
 //!
-//! Read-only remains the strict default (`WritePolicy::ReadOnly`). Even when
-//! `AURORA_DECKY_WINE_CELLAR_WRITE=1` is explicitly enabled in a verified
-//! non-demo/non-fixture session, every incoming `Task` frame is:
+//! The default product mode (`AURORA_DECKY_STRICT_CONSENT` unset) uses
+//! `WritePolicy::PermissionGated` for a verified real non-fixture session; the
+//! host issues a fresh `ReviewedWrite` bound to the validated plan.
+//! `AURORA_DECKY_STRICT_CONSENT=1` keeps `WritePolicy::ReadOnly` and the old
+//! explicit planning opt-in (`AURORA_DECKY_WINE_CELLAR_WRITE=1`, planning
+//! only, never execution). Every incoming `Task` frame is:
 //! 1. parsed into one of the four typed compatibility-tool operations
 //!    (`SelectAppTool`, `SetGlobalDefault`, `InstallTool`, `RemoveTool`);
 //! 2. validated against active-tool protection, missing/invalid tool fallback
@@ -408,7 +411,7 @@ impl BackendHealthTracker {
     pub(super) fn status_message(&self) -> &'static str {
         match self.state {
             BackendConnectionState::Connected => {
-                t!("Local read-only connection authorized for this view. Only backend status and notifications are shown; installation, removal, updates, restarts and external links stay disabled.")
+                t!("Local connection authorized for this view.")
             }
             BackendConnectionState::Disconnected => {
                 t!("The local backend is not running or could not be verified. The local connection is unavailable.")
@@ -424,7 +427,7 @@ impl BackendHealthTracker {
             } => t!("The verified local backend changed. The local connection was closed."),
             BackendConnectionState::HaltedUnrecoverable {
                 reason: BackendDisconnectReason::PermissionRevoked,
-            } => t!("The local read-only connection was revoked. Reopen the plugin to ask again."),
+            } => t!("The local connection was revoked. Reopen the plugin to ask again."),
             BackendConnectionState::HaltedUnrecoverable { .. } => {
                 t!("The local connection received an invalid message and was closed.")
             }
@@ -603,10 +606,23 @@ pub(super) enum TaskValidationError {
     Policy(CompatWriteError),
 }
 
-/// Read-only is the strict default. Fixtures, demos and preview sessions can
-/// never enable Wine Cellar writes.
+/// Legacy strict-consent policy (`AURORA_DECKY_STRICT_CONSENT=1`): read-only
+/// is the default and the explicit planning opt-in cannot execute a write.
+/// Fixtures, demos and preview sessions can never enable Wine Cellar writes.
 pub(super) fn write_policy(fixture: bool, bridge_ok: bool, env: Option<&str>) -> WritePolicy {
     if !fixture && bridge_ok && env == Some("1") {
+        WritePolicy::PermissionGated
+    } else {
+        WritePolicy::ReadOnly
+    }
+}
+
+/// Default product policy (`strict_consent == false`): a verified real
+/// non-fixture session may validate and execute compatibility-tool writes.
+/// The host supplies a fresh plan-bound `ReviewedWrite` for each validated
+/// task. Fixtures, demos and unverified bridge sessions stay read-only.
+pub(super) fn default_write_policy(fixture: bool, bridge_ok: bool) -> WritePolicy {
+    if !fixture && bridge_ok {
         WritePolicy::PermissionGated
     } else {
         WritePolicy::ReadOnly
@@ -1628,6 +1644,14 @@ mod tests {
         assert_eq!(write_policy(true, true, Some("1")), WritePolicy::ReadOnly);
         assert_eq!(write_policy(false, false, Some("1")), WritePolicy::ReadOnly);
         assert_eq!(write_policy(false, true, Some("1")), WritePolicy::PermissionGated);
+    }
+
+    #[test]
+    fn default_write_policy_is_permission_gated_only_for_verified_real_sessions() {
+        assert_eq!(default_write_policy(false, true), WritePolicy::PermissionGated);
+        assert_eq!(default_write_policy(true, true), WritePolicy::ReadOnly);
+        assert_eq!(default_write_policy(false, false), WritePolicy::ReadOnly);
+        assert_eq!(default_write_policy(true, false), WritePolicy::ReadOnly);
     }
 
     #[test]

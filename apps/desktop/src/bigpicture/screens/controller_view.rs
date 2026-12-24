@@ -305,6 +305,7 @@ fn draw_active(
         return Some(0.0);
     };
     let visit = view.origin.visit;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let notice_height = if crate::bigpicture::settings::game_input::layout_save_failed_for(
         crate::bigpicture::settings::game_input::Visit { owner: visit.owner, game: visit.game, opened: visit.opened },
     ) {
@@ -314,6 +315,13 @@ fn draw_active(
             w::font(18.0 * s), ui.visuals().text_color(), width, usize::MAX);
         notice.height() + 8.0 * s
     } else { 0.0 };
+    // `settings::game_input` only exists on the Odin 3 target. Other hosts have
+    // no game-input layout editor, so there is no save-failure notice to draw.
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let notice_height = {
+        let _ = visit;
+        0.0_f32
+    };
     let (height, intent) = view_only::draw(
         ui, &mut bp.focus, left, top + notice_height, width, scale, scope, &view.snapshot, choice, false, armed,
     );
