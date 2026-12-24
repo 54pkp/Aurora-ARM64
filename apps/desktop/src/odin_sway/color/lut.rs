@@ -140,6 +140,34 @@ impl Tables {
         Some(Self { curve, shaper, cube })
     }
 
+    /// Export only gamma-2.2/sRGB source -> PQ/BT.2020, 100-nit reference and
+    /// 650-nit target. Never pass the legacy native-gamma LUT off as a PQ LUT.
+    /// Caller constructs the uniform model: the shaper must be the identity.
+    pub(super) fn dsi650_pq_payloads(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        let reference = Curve::new(100., 650.)?;
+        if self.curve.sdr_range != reference.sdr_range || self.curve.hdr_range != reference.hdr_range
+            || self.shaper.len() != IGC || self.cube.len() != EDGE.pow(3)
+            || !self.shaper.iter().enumerate().all(|(i, v)| *v == entry([i as f64 / (IGC - 1) as f64; 3]))
+            || self.cube.iter().any(|v| v[3] != 0) {
+            return None;
+        }
+        let serialize = |values: &[Entry]| values.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        // ITU-R BT.2087-0, D65 BT.709 -> BT.2020 (linear RGB).
+        const MATRIX: [Rgb; 3] = [
+            [0.627403896, 0.329283038, 0.043313066],
+            [0.069097289, 0.919540395, 0.011362316],
+            [0.016391439, 0.088013308, 0.895595253],
+        ];
+        let converted: Vec<Entry> = self.cube.iter().map(|v| {
+            let rgb = [v[0], v[1], v[2]].map(|n| (f64::from(n) / f64::from(u32::MAX)).powf(GAMMA));
+            entry(MATRIX.map(|row| {
+                let light = row[0] * rgb[0] + row[1] * rgb[1] + row[2] * rgb[2];
+                pq_650(light)
+            }))
+        }).collect();
+        Some((serialize(&self.shaper), serialize(&converted)))
+    }
+
     pub(super) fn bytes(&self) -> Vec<u8> {
         self.shaper
             .iter()
@@ -148,6 +176,13 @@ impl Tables {
             .flat_map(|n| n.to_le_bytes())
             .collect()
     }
+}
+
+// ST 2084 OETF for normalized linear target light. Encode black exactly.
+fn pq_650(light: f64) -> f64 {
+    if light <= 0. { return 0.; }
+    let y = (light.clamp(0., 1.) * 650. / 10_000.).powf(2610. / 16384.);
+    ((3424. / 4096. + (2413. / 128.) * y) / (1. + (2392. / 128.) * y)).powf(2523. / 32.)
 }
 
 // These are arithmetic precision assumptions for the simulation. They
@@ -278,6 +313,29 @@ fn sweep_rgb8(table: &Tables) -> ([u64; 5], f64, [u8; 3]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pq_export_rejects_wrong_model_dimensions_and_reserved_words() {
+        let mut t = Tables::build(100., 650., Method::Uniform).unwrap();
+        let (a, b) = t.dsi650_pq_payloads().unwrap();
+        assert_eq!((a.len(), b.len()), (257 * 16, 17 * 17 * 17 * 16));
+        assert!(a.chunks_exact(16).chain(b.chunks_exact(16)).all(|v| v[12..16] == [0; 4]));
+        assert_eq!(&b[..16], &[0; 16]);
+        let last = &b[b.len()-16..];
+        let white = u32::from_le_bytes(last[..4].try_into().unwrap());
+        assert!((f64::from(white) / f64::from(u32::MAX) - 0.70496927).abs() < 0.00002);
+        assert_eq!(&last[0..4], &last[4..8]);
+        assert_eq!(&last[0..4], &last[8..12]);
+        assert!(b.chunks_exact(16).all(|v| (0..3).all(|i|
+            u32::from_le_bytes(v[4*i..4*i+4].try_into().unwrap()) <= white)));
+        t.cube[9][3] = 1;
+        assert!(t.dsi650_pq_payloads().is_none());
+        t.cube[9][3] = 0;
+        t.shaper.pop();
+        assert!(t.dsi650_pq_payloads().is_none());
+        assert!(Tables::build(100., 650., Method::Neutral).unwrap().dsi650_pq_payloads().is_none());
+        assert!(Tables::build(100., 1000., Method::Uniform).unwrap().dsi650_pq_payloads().is_none());
+    }
 
     #[test]
     fn native_rgb_peak_preserves_ratios_and_no_gray_reversal() {

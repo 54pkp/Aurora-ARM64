@@ -57,6 +57,14 @@ pub(super) struct DisplayEffectFallback {
     pub auto_hdr_overwritten: bool,
 }
 
+fn dsi_hdr_supported_by_report(configured: bool, summary: &OutputSummary, report: Option<&Report>) -> bool {
+    crate::bigpicture::color_pass::dsi_hdr_650_available(
+        configured, summary.active_connector.as_deref(),
+        summary.internal_active && !summary.external_active && !summary.virtual_active, summary.hdr,
+        report.is_some_and(Report::dsi_lut_candidate),
+    )
+}
+
 pub(super) fn availability_from_panel(
     summary: Option<&OutputSummary>,
     report: Option<&Report>,
@@ -66,9 +74,14 @@ pub(super) fn availability_from_panel(
         (s.virtual_active && !s.internal_active && !s.external_active)
             || matches!(s.view, Some(View::Virtual(_)))
     });
-    let hdr_supported = !virtual_output
-        && (summary.is_some_and(|s| s.hdr == Some(true))
-            || report.is_some_and(|r| r.hdr_metadata_property));
+    let is_dsi = summary.is_some_and(|s| s.active_connector.as_deref() == Some("DSI-1"));
+    let dsi_experiment = is_dsi && color::dsi_hdr_requested();
+    let hdr_supported = !virtual_output && if dsi_experiment {
+        summary.is_some_and(|s| dsi_hdr_supported_by_report(dsi_experiment, s, report))
+    } else {
+        // An unselected experiment must not hide stock HDR capabilities.
+        summary.is_some_and(|s| s.hdr == Some(true)) || report.is_some_and(|r| r.hdr_metadata_property)
+    };
     let vrr_supported = !virtual_output
         && summary.is_some_and(|s| s.external_active && s.refresh_mhz.is_some_and(|hz| hz > 0));
     let framegen_supported = !virtual_output && !framegen_unavailable;
@@ -309,6 +322,14 @@ impl Panel {
                 result.as_ref(),
                 framegen_unavailable,
             );
+            if !frame.app.demo && color::dsi_hdr_requested()
+                && self.summary.as_ref().and_then(|s| s.active_connector.as_deref()) == Some("DSI-1") {
+                rows.note(if avail.hdr_supported {
+                    t!("DSI-1 HDR experiment: 650 nits configured; panel brightness and scanout are not verified.")
+                } else {
+                    t!("DSI-1 HDR experiment: output or plane support is unconfirmed; HDR application status could not be verified.")
+                });
+            }
             let fallback = evaluate_display_effect_fallback(avail, &AutoHdrSettings::from_process_env());
             if let Some(notice) = fallback.fallback_notice_zh {
                 rows.note(&notice);
@@ -346,6 +367,55 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dsi_request_requires_both_exact_values() {
+        for gate in [None, Some("0"), Some("true"), Some("01")] {
+            assert!(!color::dsi_hdr_configured(gate, Some("650")));
+        }
+        for peak in [None, Some("0"), Some("650.0"), Some("1000")] {
+            assert!(!color::dsi_hdr_configured(Some("1"), peak));
+        }
+        assert!(color::dsi_hdr_configured(Some("1"), Some("650")));
+    }
+
+    fn dsi_hdr_output() -> OutputSummary {
+        OutputSummary {
+            view: Some(View::Output { frames: 60, confirmed: 60 }),
+            internal_active: true,
+            external_active: false,
+            virtual_active: false,
+            active_connector: Some("DSI-1".into()),
+            refresh_mhz: Some(120_000),
+            hdr: Some(true),
+        }
+    }
+
+    #[test]
+    fn dsi_hdr_missing_report_cannot_confirm_support() {
+        let summary = dsi_hdr_output();
+        let mut panel = Panel::default();
+        // No check yet and a check that returned no report carry no plane evidence.
+        assert!(!dsi_hdr_supported_by_report(true, &summary, panel.report()));
+        panel.result = Some(None);
+        assert!(!dsi_hdr_supported_by_report(true, &summary, panel.report()));
+    }
+
+    #[test]
+    fn dsi_hdr_report_from_previous_wake_cannot_confirm_support() {
+        let mut panel = Panel::default();
+        panel.summary = Some(dsi_hdr_output());
+        panel.result = Some(Some(Report {
+            primary: 1, overlay: 0, rotated_argb: 1, rotated_xrgb: 1,
+            plane_color_api: true, hdr_metadata_property: true, crtc_lut: false,
+        }));
+        assert!(dsi_hdr_supported_by_report(true, panel.summary().unwrap(), panel.report()));
+        assert!(panel.sync_wake_epoch(1));
+        assert!(panel.summary().is_none() && panel.report().is_none());
+        // Even a new, otherwise eligible output sample needs a fresh plane report.
+        panel.summary = Some(dsi_hdr_output());
+        assert!(!dsi_hdr_supported_by_report(true, panel.summary().unwrap(), panel.report()));
+    }
 
     fn sample_auto_hdr() -> AutoHdrSettings {
         AutoHdrSettings {
