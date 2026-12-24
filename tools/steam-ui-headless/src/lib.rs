@@ -285,7 +285,14 @@ impl RenderOnly {
         if primitives.is_empty() {
             return Err("production painter emitted no primitives");
         }
-        let mut frame = Frame::from_primitives(&primitives, &atlas, textures, out.pixels_per_point)?;
+        let mut frame =
+            if reference && scene == Scene::LibraryChrome && presentation.library_capture.is_some() {
+                Frame::from_primitives_with_library_footer(
+                    &primitives, &atlas, textures, out.pixels_per_point, true,
+                )?
+            } else {
+                Frame::from_primitives(&primitives, &atlas, textures, out.pixels_per_point)?
+            };
         if let Some(input) = footer_input {
             let bottom = canvas.footer_css.expect("measured footer");
             let bar = Rect::from_min_max(egui::pos2(screen.left(), screen.bottom() - bottom), screen.max);
@@ -311,7 +318,7 @@ impl RenderOnly {
             }
             let atlas = TexturePixels::from_delta(&mut out.textures_delta)?;
             let ink = footer_ctx.tessellate(out.shapes, out.pixels_per_point);
-            frame.paint_primitives(&ink, &atlas, &[], canvas.dpr)?;
+            frame.paint_primitives(&ink, &atlas, &[], canvas.dpr, false)?;
         }
         Ok(frame)
     }
@@ -330,8 +337,18 @@ impl Frame {
         fixtures: &[FixtureTexture],
         dpr: f32,
     ) -> Result<Self, &'static str> {
+        Self::from_primitives_with_library_footer(primitives, atlas, fixtures, dpr, false)
+    }
+
+    fn from_primitives_with_library_footer(
+        primitives: &[ClippedPrimitive],
+        atlas: &TexturePixels,
+        fixtures: &[FixtureTexture],
+        dpr: f32,
+        mut allow_library_footer: bool,
+    ) -> Result<Self, &'static str> {
         let mut frame = Self { rgba: CLEAR.repeat(WIDTH * HEIGHT) };
-        frame.paint_primitives(primitives, atlas, fixtures, dpr)?;
+        frame.paint_primitives(primitives, atlas, fixtures, dpr, allow_library_footer)?;
         Ok(frame)
     }
 
@@ -341,6 +358,7 @@ impl Frame {
         atlas: &TexturePixels,
         fixtures: &[FixtureTexture],
         dpr: f32,
+        mut allow_library_footer: bool,
     ) -> Result<(), &'static str> {
         if !dpr.is_finite() || dpr <= 0.0 {
             return Err("invalid pixel ratio");
@@ -352,21 +370,48 @@ impl Frame {
         } in primitives
         {
             if let Primitive::Callback(mark) = primitive {
-                if !mark.callback.is::<HomeFooterBackdrop>() {
-                    return Err("paint callbacks are unsupported in render-only mode");
+                if mark.callback.is::<HomeFooterBackdrop>() {
+                    // Marker payload is only a type tag. There is no executable
+                    // callback; coverage is clipped and the backdrop stays local.
+                    let r = mark.rect.intersect(*clip_rect);
+                    if r.is_finite() && r.is_positive() {
+                        home_scene_paint::blur_footer(
+                            &mut self.rgba, WIDTH, HEIGHT,
+                            Rect::from_min_max(r.min * dpr, r.max * dpr), dpr,
+                        );
+                    }
+                    continue;
                 }
-                // Marker payload is only a type tag. There is no executable
-                // callback; coverage is clipped and the backdrop stays local.
-                let r = mark.rect.intersect(*clip_rect);
-                if r.is_finite() && r.is_positive() {
-                    home_scene_paint::blur_footer(
-                        &mut rgba, WIDTH, HEIGHT,
-                        Rect::from_min_max(r.min * dpr, r.max * dpr), dpr,
+                if allow_library_footer
+                    && mark.callback.is::<library_capture::FooterBackdrop>()
+                {
+                    // Only this typed, sealed marker is accepted, once, on
+                    // the measured Library capture, in the footer band.
+                    let to_px = |r: Rect| Rect::from_min_max(
+                        egui::pos2(r.min.x * dpr, r.min.y * dpr),
+                        egui::pos2(r.max.x * dpr, r.max.y * dpr),
                     );
+                    let bar = to_px(mark.rect);
+                    if !bar.is_finite() || bar.left().abs() > 1.0
+                        || (bar.right() - screen.right()).abs() > 1.0
+                        || (bar.bottom() - screen.bottom()).abs() > 1.0
+                        || (bar.height() - 41.5 * dpr).abs() > 1.0
+                    {
+                        return Err("invalid captured Library footer bounds");
+                    }
+                    let clipped = bar.intersect(to_px(*clip_rect)).intersect(screen);
+                    if !clipped.is_positive() {
+                        return Err("empty captured Library footer bounds");
+                    }
+                    library_capture::blur_footer_band(&mut self.rgba, clipped, dpr);
+                    allow_library_footer = false;
+                    continue;
                 }
-                continue;
+                return Err("paint callbacks are unsupported in render-only mode");
             }
-            let Primitive::Mesh(mesh) = primitive else { unreachable!() };
+            let Primitive::Mesh(mesh) = primitive else {
+                unreachable!()
+            };
             let atlas_mesh = mesh.texture_id == TextureId::Managed(0);
             let texture = match mesh.texture_id {
                 TextureId::Managed(0) => atlas,

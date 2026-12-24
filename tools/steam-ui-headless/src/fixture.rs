@@ -258,6 +258,7 @@ pub(crate) struct FixturePresentation {
     pub(crate) home_news_banner: Option<usize>,
     pub(crate) home_glow: Option<usize>,
     pub(crate) library_capture: Option<crate::library_capture::LibraryCapture>,
+    pub(crate) library_focus_art: Option<crate::library_capture::FocusArt>,
     pub(crate) detail: Option<BoundDetail>,
     pub(crate) detail_has_blur: bool,
 }
@@ -633,6 +634,18 @@ impl FixtureSet {
                     missing_sources.push("home.topbar.default: recorded news banner source not staged; footer backdrop remains incomplete".into());
                 }
             }
+        }
+
+        if presentation.library_capture.is_some() {
+            // The exact capture grid pins TUNIC as its focus. Derive the
+            // material from that same verified capsule, after fixed slots,
+            // never from a screenshot, another title, or runtime state.
+            let (capsule, glow) = crate::library_capture::focus_surfaces(&art[LIBRARY_FIRST_INDEX]);
+            let capsule_index = art.len();
+            art.extend([capsule, glow]);
+            presentation.library_focus_art = Some(crate::library_capture::FocusArt {
+                capsule: capsule_index, glow: capsule_index + 1,
+            });
         }
 
         let (font_path, index) = if entries.contains_key("fonts/NotoSansCJK-Regular.ttc") {

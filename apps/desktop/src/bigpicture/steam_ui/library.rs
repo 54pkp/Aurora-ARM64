@@ -1843,7 +1843,8 @@ fn draw_capsule_grid(
         if spread == 0.0 {
             paint_capsule_vector_badges(ui.painter(), shown, item, s);
             if let Some(unix) = timestamp(item_idx) {
-                paint_recent_date_strip(ui.painter(), shown, date_h, unix, today, false, s);
+                paint_recent_date_strip(ui.painter(), shown, date_h, unix, today, false, s,
+                    reference.is_some() && quiet_portrait_edge && ui.is_enabled());
             }
         }
     }
@@ -1878,7 +1879,8 @@ fn draw_capsule_grid(
             paint_capsule_vector_badges(ui.painter(), shown, item, s);
             if let Some(unix) = timestamp(item_idx) {
                 let focus_date_h = date_h * (shown.width() / card_size.x);
-                paint_recent_date_strip(ui.painter(), shown, focus_date_h, unix, today, true, s);
+                paint_recent_date_strip(ui.painter(), shown, focus_date_h, unix, today, true, s,
+                    reference.is_some() && quiet_portrait_edge && ui.is_enabled());
             }
             // Registration includes the clickable caption. Decoration is strictly inside
             // the *painted* cover for every column, even when a newly focused card zooms.
@@ -2042,7 +2044,7 @@ fn format_recent_card_date(unix: u64, today: Option<RecentCalendarDay>) -> std::
 
 fn paint_recent_date_strip(
     p: &Painter, cover: Rect, height: f32, unix: u64, today: Option<RecentCalendarDay>,
-    focused: bool, s: f32,
+    focused: bool, s: f32, measured: bool,
 ) {
     let rect = recent_date_strip_rect(cover, height);
     let clip = rect.intersect(p.clip_rect());
@@ -2050,11 +2052,15 @@ fn paint_recent_date_strip(
         return;
     }
     let p = p.with_clip_rect(clip);
+    let text = format_recent_card_date(unix, today);
+    if measured {
+        super::library_material_paint::paint_recent_date_face(&p, rect, s, Some(text.as_ref()));
+        return;
+    }
     let fill = if focused { SpPalette::GREYNEUTRAL_7 } else { Color32::from_rgb(43, 48, 53) };
     let r = (2.0 * s).clamp(0.0, 255.0) as u8;
     p.rect_filled(rect, CornerRadius { nw: 0, ne: 0, sw: r, se: r }, fill);
     let color = SpPalette::FIELD_LABEL;
-    let text = format_recent_card_date(unix, today);
     let font = w::font((SpTypography::FIELD_DESC * s).min(height * 0.58));
     let mut job = LayoutJob::simple(text.into_owned(), font, color, (rect.width() - 12.0 * s).max(1.0));
     job.wrap.max_rows = 1;
@@ -2133,7 +2139,7 @@ fn paint_game_capsule_scoped(ui: &Ui, rect: Rect, item: &LibraryCapsuleItem, hit
         // the single-physical-pixel edge; the shared painter still requires
         // a ready portrait, so pending/placeholder/fallback art keeps its edge.
         if gap5_idle {
-            primitives::sp_capsule_card_odin_idle_portrait(ui, rect, &chain, hit, style, s, placeholder)
+            primitives::sp_capsule_card_odin_library_measured_portrait(ui, rect, &chain, hit, style, s, placeholder)
         } else {
             primitives::sp_capsule_card_odin_library_idle_portrait(ui, rect, &chain, hit, style, s, placeholder)
         }
@@ -4116,6 +4122,41 @@ mod tests {
             }
             assert!(found_right);
         }
+    }
+
+    #[test]
+    fn measured_library_real_route_preserves_logical_card_and_snaps_ready_art() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let card = Rect::from_min_size(pos2(264.0, 148.5), vec2(172.0, 258.0));
+        let mut model = sample_model(LibraryTab::AllGames);
+        let mut game = model.games.remove(0);
+        game.app_id = 4_290_130;
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.42);
+        let (texture, _waiting) = install_fixture_covers(
+            &ctx, &[(game.app_id, FixtureArt::Ready, FixtureArt::Missing)]);
+        let hit = Hit { focused: false, glow: 0.0, activated: false, response: None };
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            ui.set_clip_rect(screen);
+            let shown = paint_game_capsule_scoped(ui, card, &game, &hit,
+                LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: true, dimmed_sort_backdrop: false },
+                SpCapsuleStyle::default(), 1.0, true, None);
+            assert_eq!(shown, card);
+        });
+        out.textures_delta.clear();
+        let dpr = out.pixels_per_point;
+        let mut found = false;
+        for part in ctx.tessellate(out.shapes, dpr) {
+            if let egui::epaint::Primitive::Mesh(mesh) = part.primitive && mesh.texture_id == texture.id() {
+                found = true;
+                for v in mesh.vertices {
+                    assert_eq!(v.color, Color32::from_gray(230));
+                    assert!((v.pos.x * dpr - (v.pos.x * dpr).round()).abs() < 0.001);
+                    assert!((v.pos.y * dpr - (v.pos.y * dpr).round()).abs() < 0.001);
+                }
+            }
+        }
+        assert!(found);
     }
 
     #[test]

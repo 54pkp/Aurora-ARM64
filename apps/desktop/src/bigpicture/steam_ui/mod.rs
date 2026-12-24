@@ -23,6 +23,7 @@ pub(crate) mod controller;
 pub(crate) mod detail;
 mod detail_body_paint;
 mod library_backplate_paint;
+mod library_material_paint;
 mod main_menu_row_paint;
 mod tab_band_paint;
 mod footer_wash;

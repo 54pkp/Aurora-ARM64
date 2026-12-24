@@ -20,6 +20,8 @@ pub(crate) mod detail_body_paint;
 mod home_hero_paint;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/library_backplate_paint.rs"]
 mod library_backplate_paint;
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/library_material_paint.rs"]
+mod library_material_paint;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/main_menu_row_paint.rs"]
 mod main_menu_row_paint;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/gap5_geometry.rs"]
@@ -131,7 +133,7 @@ impl Scene {
         }
         let FixturePresentation {
             home_focus, home_captured_slots, home_news_banner, home_glow,
-            library_capture, detail, detail_has_blur,
+            library_capture, library_focus_art, detail, detail_has_blur,
         } = presentation;
         let scale = canvas.chrome_scale;
         let bottom_height = canvas
@@ -196,7 +198,7 @@ impl Scene {
 
         match self {
             Self::LibraryChrome if home_focus.is_some() => {
-                paint_bound_library(p, screen, canvas, textures, language, library_capture);
+                paint_bound_library(p, screen, canvas, textures, language, library_capture, library_focus_art);
             }
             Self::LibraryChrome if textures.len() > crate::fixture::LOGO_INDEX => {
                 real_body::paint_library(p, page_body, top, scale, textures);
@@ -265,6 +267,11 @@ impl Scene {
             // The generic smoke status values are not evidence of real network,
             // radio, account, battery or clock state in the measured Settings
             // capture. Keep the precomputed chrome cells but withhold their ink.
+            if self == Self::LibraryChrome && library_capture.is_some() && canvas.footer_css.is_some() {
+                // The captured library's black wash is painted before the
+                // rail/status ink. Do not apply a second header fill.
+                state.bg_opacity = 0.0;
+            }
             if measured_settings {
                 // PagedSettings retains its two full-height materials under
                 // the transparent global search/status header. The measured
@@ -320,21 +327,25 @@ impl Scene {
             // Library/Detail/Settings gold layouts were captured after keyboard input;
             // Home was controller-driven. Do not infer the input from output pixels.
             if let Some(legend) = legend.filter(|_| reference) {
-                if measured_home {
-                    // Take the already-composited body only. Then apply the
-                    // existing half-black bar and paint the legend above it.
-                    p.add(egui::PaintCallback { rect: bar, callback: std::sync::Arc::new(crate::HomeFooterBackdrop) });
+                if self == Self::LibraryChrome && library_capture.is_some() {
+                    paint_library_footer_glass(&p, bar);
+                } else {
+                    if measured_home {
+                        // Take the already-composited body only. Then apply the
+                        // existing half-black bar and paint the legend above it.
+                        p.add(egui::PaintCallback { rect: bar, callback: std::sync::Arc::new(crate::HomeFooterBackdrop) });
+                    }
+                    paint_footer_chrome_for_home(
+                        &p,
+                        bar,
+                        &[],
+                        legend.family(),
+                        scale,
+                        opaque,
+                        home,
+                        chrome,
+                    );
                 }
-                paint_footer_chrome_for_home(
-                    &p,
-                    bar,
-                    &[],
-                    legend.family(),
-                    scale,
-                    opaque,
-                    home,
-                    chrome,
-                );
                 capture_footer::paint(&p, bar, legend, language, canvas.dpr);
                 return;
             }
@@ -868,6 +879,32 @@ fn bound_library_date_rect(card: Rect, focused: bool, unit: f32) -> Rect {
     )
 }
 
+fn paint_library_footer_glass(p: &Painter, bar: Rect) {
+    // BasicFooter: .5 black over the already-painted grid. Do not layer
+    // the generic charcoal wash on top. The typed marker tells the
+    // render-only CPU rasterizer to sample only the already-painted
+    // Library backdrop. It never invokes an arbitrary renderer callback.
+    p.add(egui::PaintCallback {
+        rect: bar,
+        callback: std::sync::Arc::new(crate::library_capture::FooterBackdrop),
+    });
+    p.rect_filled(bar, 0, Color32::from_black_alpha(128));
+    let mut edge = Mesh::default();
+    let h = bar.height().min(1.0);
+    for (i, u) in [0.0, 0.25, 0.75, 1.0].into_iter().enumerate() {
+        let x = bar.left() + bar.width() * u;
+        let color = Color32::from_white_alpha(if i == 0 || i == 3 { 0 } else { 13 });
+        edge.colored_vertex(pos2(x, bar.top()), color);
+        edge.colored_vertex(pos2(x, bar.top() + h), color);
+        if i != 0 {
+            let n = (2 * i) as u32;
+            edge.add_triangle(n - 2, n, n + 1);
+            edge.add_triangle(n - 2, n + 1, n - 1);
+        }
+    }
+    p.add(edge);
+}
+
 fn paint_bound_library(
     p: &Painter,
     screen: Rect,
@@ -875,6 +912,7 @@ fn paint_bound_library(
     textures: &[crate::FixtureTexture],
     language: Lang,
     captured: Option<crate::library_capture::LibraryCapture>,
+    focus_art: Option<crate::library_capture::FocusArt>,
 ) {
     use crate::fixture::{LIBRARY_COUNT, LIBRARY_FIRST_INDEX};
     const COLUMNS: [f32; 6] = [46.0, 264.0, 482.0, 699.5, 917.5, 1135.5];
@@ -889,6 +927,23 @@ fn paint_bound_library(
     );
     let unit = snapshot_scale(canvas);
     if let Some(state) = captured {
+        if canvas.footer_css.is_some() {
+            // BasicUI header/tab pseudolayers both use .5 black. They
+            // abut at y=40; the tab region's 4/8 CSS shadow fades below
+            // y=98 instead of filling the Library body.
+            let cover = Rect::from_min_size(screen.min, vec2(screen.width(), 98.0 * unit));
+            p.rect_filled(cover, 0, Color32::from_black_alpha(128));
+            let fade = Rect::from_min_size(cover.left_bottom(), vec2(screen.width(), 12.0 * unit));
+            w::gradient(p, fade, Color32::from_black_alpha(128), Color32::TRANSPARENT, false);
+        }
+        if let Some(art) = focus_art {
+            let resting = snapshot_rect(screen, canvas, [46.0, 148.5, 172.0, 258.0]);
+            let glow = crate::library_capture::focus_glow_rect(resting, unit);
+            p.image(
+                crate::fixture::id(art.glow), glow,
+                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE,
+            );
+        }
         crate::library_capture::paint_rail(p, screen, canvas, language, state);
     } else {
         // Generic artwork-only bindings retain their legacy rail.
@@ -914,7 +969,11 @@ fn paint_bound_library(
         );
     }
     for index in 0..LIBRARY_COUNT {
-        let slot = LIBRARY_FIRST_INDEX + index;
+        let slot = if index == 0 {
+            focus_art.map_or(LIBRARY_FIRST_INDEX, |art| art.capsule)
+        } else {
+            LIBRARY_FIRST_INDEX + index
+        };
         let rect = if index == 0 {
             snapshot_rect(screen, canvas, [41.5, 141.5, 181.0, 271.5])
         } else {
@@ -934,38 +993,36 @@ fn paint_bound_library(
             // new per-image shadow or color to the reference.
             paint_capsule_resting_shadow(p, rect, CornerRadius::ZERO, unit);
         }
-        image_cover_tinted(
-            p,
-            rect,
-            slot,
-            textures[slot].size(),
-            bound_capsule_tint(index == 0),
-        );
+        if index != 0 && captured.is_some() && canvas.footer_css.is_some() {
+            let [w, h] = textures[slot].size();
+            library_material_paint::paint_resting_portrait(p, rect,
+                egui::load::SizedTexture { id: crate::fixture::id(slot), size: vec2(w as f32, h as f32) },
+                canvas.dpr);
+        } else {
+            image_cover_tinted(p, rect, slot, textures[slot].size(), bound_capsule_tint(index == 0));
+        }
         if index == 0 {
-            p.rect_stroke(
-                rect,
-                0,
-                Stroke::new(2.0, Color32::WHITE),
-                StrokeKind::Outside,
-            );
+            let (focused, ink, width) = if captured.is_some() {
+                // Settled BasicUI focus outline; do not claim animation.
+                (rect.expand(2.0 * unit), Color32::from_white_alpha(153), 2.0 * unit)
+            } else {
+                (rect, Color32::WHITE, 2.0)
+            };
+            p.rect_stroke(focused, 0, Stroke::new(width, ink), StrokeKind::Outside);
         }
         if index == 0 {
             if let Some(state) = captured {
                 crate::library_capture::paint_focused_badges(p, rect, unit, state);
             }
         }
+        if let Some(state) = captured {
+            crate::library_capture::paint_corner_count(p, rect, index, unit, state);
+        }
         // The strips are present in the matched DOM. Paint their neutral
         // surface without inventing any account history.
         let date_rect = bound_library_date_rect(rect, index == 0, unit);
-        let radius = primitives::corner_radius(2.0 * unit).sw;
-        p.rect_filled(
-            date_rect,
-            CornerRadius { nw: 0, ne: 0, sw: radius, se: radius },
-            SpPalette::SURFACE_TRANSLUCENT_15,
-        );
-        if let Some(state) = captured {
-            crate::library_capture::paint_date(p, date_rect, index, unit, language, state);
-        }
+        let label = captured.and_then(|state| crate::library_capture::date_label(index, language, state));
+        library_material_paint::paint_recent_date_face(p, date_rect, unit, label.as_deref());
     }
 }
 
@@ -1008,6 +1065,7 @@ mod bound_library_strip_tests {
                 CaptureCanvas::new(true),
                 &textures,
                 Lang::SimplifiedChinese,
+                None,
                 None,
             );
         });

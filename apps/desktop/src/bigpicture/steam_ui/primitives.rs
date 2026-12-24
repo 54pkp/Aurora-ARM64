@@ -572,6 +572,16 @@ pub(super) fn sp_capsule_card_odin_idle_portrait(
     paint_capsule_card(ui, rect, urls, hit, style, scale, 0.0, CapsuleArtTreatment::OdinHomeIdle, placeholder)
 }
 
+/// Measured six-column Library art shares its physical-pixel projection with
+/// the offline renderer without changing other galleries or Home.
+pub(super) fn sp_capsule_card_odin_library_measured_portrait(
+    ui: &Ui, rect: Rect, urls: &[&str], hit: &Hit, style: SpCapsuleStyle,
+    scale: f32, placeholder: impl FnOnce(&Painter, Rect),
+) -> Rect {
+    paint_capsule_card(ui, rect, urls, hit, style, scale, 0.0,
+        CapsuleArtTreatment::OdinLibraryMeasuredIdle, placeholder)
+}
+
 /// Same light edge as Odin Home, but Library covers keep their original RGB.
 pub(super) fn sp_capsule_card_odin_library_idle_portrait(
     ui: &Ui,
@@ -607,6 +617,7 @@ enum CapsuleArtTreatment {
     Standard,
     OdinHomeIdle,
     OdinLibraryIdle,
+    OdinLibraryMeasuredIdle,
     DimmedLibrarySort,
 }
 
@@ -673,6 +684,11 @@ fn paint_capsule_card(
             // Odin Home idle uses 90% gamma-space RGB, not 90% opacity.
             w::paint_tinted_cover_first(ui, shown, urls, cr, Color32::from_gray(230))
         }
+        CapsuleArtTreatment::OdinLibraryMeasuredIdle => {
+            w::cover_texture_first(ui, shown, urls).is_some_and(|texture|
+                super::library_material_paint::paint_resting_portrait(
+                    p, shown, texture, ui.pixels_per_point()))
+        }
         _ if spread > 0.0 => w::paint_soft_cover_first(ui, shown, urls, cr, spread),
         _ => w::paint_cover_first(ui, shown, urls, cr),
     };
@@ -685,7 +701,8 @@ fn paint_capsule_card(
     // changing default/animation/placeholder edges on other calls.
     let width = (1.0 * s).max(1.0);
     let quiet_idle_portrait = matches!(treatment,
-        CapsuleArtTreatment::OdinHomeIdle | CapsuleArtTreatment::OdinLibraryIdle);
+        CapsuleArtTreatment::OdinHomeIdle | CapsuleArtTreatment::OdinLibraryIdle |
+        CapsuleArtTreatment::OdinLibraryMeasuredIdle);
     let quiet_ppp = (quiet_idle_portrait && loaded).then(|| ui.ctx().pixels_per_point())
         .filter(|p| p.is_finite() && *p > 0.0);
     let edge = if let Some(ppp) = quiet_ppp {
