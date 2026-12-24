@@ -1020,11 +1020,14 @@ fn paint_launcher_detail_gear_header_if_eligible(
     let acc = bp.settings.ensure_accessibility_loaded();
     let high_contrast = acc.high_contrast;
     let standard_text_scale = acc.ui_text_scale_pct == 100;
+    let backdrop_scale = super::detail_body_paint::detail_reference_scale(
+        ui.max_rect(), screen, s, ui.ctx().pixels_per_point(), standard_text_scale,
+    );
     if !steam_launcher
         || !matches!(state.view, GearMenuView::Root | GearMenuView::Manage)
         || !primitives::rect_is_finite(screen)
-        || screen.width() < 760.0 * s
-        || screen.height() < 480.0 * s
+        || screen.width() < 760.0 * backdrop_scale
+        || screen.height() < 480.0 * backdrop_scale
         || bp.menu.is_some()
         || bp.quick_access.is_some()
         || bp.library_filter_drawer.is_some()
@@ -1038,10 +1041,7 @@ fn paint_launcher_detail_gear_header_if_eligible(
         return;
     }
     let extent = gear_open_extent(now, state.opened_at, paint::is_reduced_motion_ctx(ui.ctx())).0;
-    let body = gear_menu_bounds(screen, s);
-    let backdrop_scale = super::detail_body_paint::detail_reference_scale(
-        ui.max_rect(), screen, s, ui.ctx().pixels_per_point(), standard_text_scale,
-    );
+    let body = gear_menu_bounds(screen, backdrop_scale);
     if matches!(state.view, GearMenuView::Root | GearMenuView::Manage)
         && body.height() >= 152.0 * backdrop_scale
         && paint_qa84_detail_gear_backdrop_scoped(
@@ -1539,18 +1539,63 @@ pub(crate) fn draw_gear_menu(
     (emitted_action, close_menu)
 }
 
-/// Grow the detail panels gradually when they have room, bounded to keep the
-/// content pane readable. Other surfaces and compact windows retain the UI scale.
+/// Single logical CSS scale (`1.42×` at 1920×1080, `ppp = 1.0`) for verified
+/// launcher detail/properties panels. Replaces the legacy `1 + 1/18`
+/// (`1.8 -> 1.9×`) double-inflation so AppProperties and Gear stay locked to
+/// the `1353.5×761.5 @ DPR 1.42` official goldens. Extreme magnification and
+/// non-launcher / compact surfaces retain their incoming UI scale.
 fn detail_panel_reference_scale(view: Rect, scale: f32, ppp: f32, on_verified_launcher: bool) -> f32 {
     let s = primitives::sanitize_scale(scale);
-    if on_verified_launcher && primitives::rect_is_finite(view) && ppp.is_finite() && ppp > 0.0
-        && view.height() >= 330.0 * s
+    if !on_verified_launcher
+        || !primitives::rect_is_finite(view)
+        || !ppp.is_finite()
+        || ppp <= 0.0
+        || view.height() < 330.0 * s
     {
-        let growth = ((view.width()/s - 760.0) / 5000.0).clamp(0.0, 1.0/18.0);
-        primitives::sanitize_scale(s * (1.0 + growth))
-    } else {
-        s
+        return s;
     }
+    let w = view.width();
+    let h = view.height();
+    if w <= 0.0 || h <= 0.0 {
+        return s;
+    }
+    // `view` may be full-screen (`1920×1080`), a body viewport (`top > 0`),
+    // or a drawer viewport (`top == 0`, bottom footer trimmed). Reconstruct
+    // full viewport height so 1080p panels resolve to `unit = 1.0` (`1.42×`).
+    let full_h = if view.top() > 0.0 {
+        (h + (view.top() * 2.0).max(82.0 * s)).max(view.bottom() + view.top())
+    } else {
+        let footer_est = 42.0 * s;
+        if h < w * (9.0 / 16.0) && h + footer_est >= w * (9.0 / 16.0) - 8.0 / ppp {
+            h + footer_est
+        } else {
+            h
+        }
+    };
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, full_h));
+    let ref_s = super::detail_body_paint::detail_reference_scale(screen, view, s, ppp, true);
+    // Preserve explicit accessibility magnification (>=125% over 1.3x user_scale)
+    // when callers without accessibility state query the panel reference scale.
+    if s > ref_s * 1.35 {
+        return s;
+    }
+    ref_s
+}
+
+/// Exact single-`1.42×` Properties reference scale using the full screen rect
+/// (`ui.ctx().content_rect()`) so standard 1080p / HiDPI launchers align to
+/// `1353.5×761.5 @ DPR 1.42` while accessibility text scaling (`!= 100%`),
+/// high-contrast, in-game, and `AuroraDefault` preserve their incoming scale.
+fn properties_reference_scale(
+    screen: Rect,
+    view: Rect,
+    scale: f32,
+    ppp: f32,
+    standard_launcher: bool,
+) -> f32 {
+    super::detail_body_paint::detail_reference_scale(
+        screen, view, scale, ppp, standard_launcher,
+    )
 }
 
 pub(crate) fn launcher_detail_panel_scale(
@@ -1574,8 +1619,12 @@ pub(crate) fn properties_header_panel_scale(
         ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false))
     };
     let interface = chrome::launcher_detail_high_contrast(bp, ui, steam_launcher);
+    let acc = bp.settings.ensure_accessibility_loaded();
+    let standard_props = steam_launcher && acc.ui_text_scale_pct == 100 && !acc.high_contrast;
     properties_header_allows_substrate(steam_launcher, inherited, interface).then(|| {
-        detail_panel_reference_scale(view, s, ui.ctx().pixels_per_point(), steam_launcher)
+        properties_reference_scale(
+            ui.ctx().content_rect(), view, s, ui.ctx().pixels_per_point(), standard_props,
+        )
     })
 }
 
@@ -1586,7 +1635,9 @@ pub(crate) struct PropertiesModalLayout {
     pub content_rect: Rect,
 }
 
-/// Compute the scaled `240px` left-rail and adjacent right-pane geometry.
+/// Compute the SteamOS `PagedSettingsDialog` left-rail (`width: 20vw; min-width: 240px`)
+/// and adjacent right-pane geometry. At 1920×1080 @ single `1.42×` scale this yields a
+/// `384.0 px` left rail (`270.4 CSS px` vs `tb1d2.properties.*` golden `270.5 CSS px = 384.1 px`).
 pub(crate) fn compute_properties_layout(viewport: Rect, scale: f32) -> PropertiesModalLayout {
     if !primitives::rect_is_finite(viewport) {
         let zero = Rect::from_min_size(Pos2::ZERO, Vec2::ZERO);
@@ -1596,10 +1647,9 @@ pub(crate) fn compute_properties_layout(viewport: Rect, scale: f32) -> Propertie
         };
     }
     let s = primitives::sanitize_scale(scale);
-    let preferred_nav = SpMetrics::PROPERTIES_NAV_WIDTH * s;
-    // The scaled 240pt preference takes precedence over a nominal 20% cap,
-    // like CSS min-width. For truly compact viewports reserve the right pane
-    // at least 58% of the width so both columns remain operable.
+    let preferred_nav = (viewport.width() * 0.20).max(SpMetrics::PROPERTIES_NAV_WIDTH * s);
+    // Match CSS `width: 20vw; min-width: 240px`. For truly compact viewports
+    // reserve at least 58% of the width (and `320 * s` form goal) for the right pane.
     let compact_limit = viewport.width() * 0.42;
     // When two preferred columns cannot fit, compact the rail first.
     // Preserve the same tab IDs, selection and scroll state across resizing.
@@ -1608,8 +1658,7 @@ pub(crate) fn compute_properties_layout(viewport: Rect, scale: f32) -> Propertie
     let form_limit = (viewport.width() - form_goal).max(rail_floor);
     let nav_w = preferred_nav.min(compact_limit).min(form_limit)
         .min((viewport.width() - 1.0).max(0.0));
-    // o-46 changes directly from #2b2d33 to #1a1c21 at x456 in
-    // the 1.9x reference, in both header and body. No stroked seam.
+    // Direct #2b2d33 -> #1a1c21 seam in both header and body (384.0 px at 1080p @ 1.42×). No stroked divider.
     let seam = viewport.left() + nav_w;
     let nav_rect = Rect::from_min_max(viewport.min, pos2(seam, viewport.bottom()));
     let content_rect = Rect::from_min_max(pos2(seam, viewport.top()), viewport.max);
@@ -1972,10 +2021,20 @@ fn paint_properties_left_rail(
     p.rect_filled(layout.nav_rect, CornerRadius::ZERO, SpPalette::PROPERTIES_NAV_BG);
 
     let nav_p = p.with_clip_rect(layout.nav_rect.intersect(p.clip_rect()));
-    let pad_x = ((if native { 28.0 } else { 26.0 }) * s).min(layout.nav_rect.width() * 0.25);
-    let title_inset = profile.label(true, s, pad_x).0.min(layout.nav_rect.width() * 0.25);
-    let title_top = layout.nav_rect.top() + chrome_delta + 10.0 * s;
-    let title_max_w = (layout.nav_rect.width() - 2.0 * title_inset).max(1.0);
+    let odin_wide = profile == RailProfile::OdinWide;
+    let pad_x = ((if odin_wide { 31.0 } else if native { 28.0 } else { 26.0 }) * s)
+        .min(layout.nav_rect.width() * 0.25);
+    let title_inset = if odin_wide {
+        // tb1d2.properties.* Node 24: `padding: 48px 16px 0px 30.9493px`.
+        (31.0 * s).min(layout.nav_rect.width() * 0.25)
+    } else {
+        profile.label(true, s, pad_x).0.min(layout.nav_rect.width() * 0.25)
+    };
+    let title_top = layout.nav_rect.top() + chrome_delta + (if odin_wide { 8.0 } else { 10.0 }) * s;
+    let title_max_w = (layout.nav_rect.width()
+        - title_inset
+        - if odin_wide { 16.0 * s } else { title_inset })
+        .max(1.0);
     let heading = if game_title.trim().is_empty() {
         t!("Properties")
     } else {
@@ -1995,13 +2054,18 @@ fn paint_properties_left_rail(
     let rows_bottom = (layout.nav_rect.bottom() - 8.0 * s).max(rows_top);
     let rows = Rect::from_min_max(pos2(layout.nav_rect.left(), rows_top), pos2(layout.nav_rect.right(), rows_bottom));
     let avail_h = rows.height();
-    let floor = paint::MIN_HIT_TARGET_PX;
-    // Preserve the established 44–48px targets up to 1x; at larger
-    // text scales use the official denser rail without shrinking hit targets.
+    let ppp = ui.ctx().pixels_per_point();
+    let floor = if odin_wide && ppp.is_finite() && ppp > 0.0 {
+        paint::MIN_HIT_TARGET_PX / ppp
+    } else {
+        paint::MIN_HIT_TARGET_PX
+    };
+    // Preserve the established 44–48px targets up to 1x; on OdinWide lock
+    // to the exact 42 CSS px pitch (59.64 px at 1.42×) across HiDPI densities.
     if tabs.is_empty() { return None; }
     // Offset/focus is dynamic; pitch and both label metrics only depend on these inputs.
-    let key = (profile as u8, avail_h.to_bits(), tabs.len(), s.to_bits(), pad_x.to_bits());
-    type RailMetrics = ((u8, u32, usize, u32, u32), (f32, [(f32, f32); 2]));
+    let key = (profile as u8, avail_h.to_bits(), tabs.len(), s.to_bits(), pad_x.to_bits(), floor.to_bits());
+    type RailMetrics = ((u8, u32, usize, u32, u32, u32), (f32, [(f32, f32); 2]));
     let metrics_id = ui.make_persistent_id("sp-properties-pitch-labels-v1");
     let (row_h, labels) = ui.ctx().data_mut(|d| {
         if let Some((_, hit)) = d.get_temp::<RailMetrics>(metrics_id).filter(|(k, _)| *k == key) {
@@ -2058,16 +2122,28 @@ fn paint_properties_left_rail(
         }
 
         let active = tab == active_tab;
-        let emphasized = hit.focused || active;
+        let focused_here = hit.focused;
+        let emphasized = focused_here || active;
+        let border_w = if odin_wide { (1.41 * s).max(2.0) } else { (1.6 * s).max(2.0) };
         if emphasized {
+            let grad_rect = if active && odin_wide {
+                Rect::from_min_max(pos2((rect.left() + border_w).min(rect.right()), rect.top()), rect.max)
+            } else {
+                rect
+            };
+            let start_color = if active && (focused_here || !odin_wide) {
+                SpPalette::ACTIVE_TAB_BLUE_40
+            } else {
+                SpPalette::ACTIVE_TAB_BLUE_22
+            };
             primitives::sp_horizontal_gradient(
-                &nav_p, rect, CornerRadius::ZERO,
-                if active { SpPalette::ACTIVE_TAB_BLUE_40 } else { SpPalette::ACTIVE_TAB_BLUE_22 },
+                &nav_p, grad_rect, CornerRadius::ZERO,
+                start_color,
                 Color32::TRANSPARENT,
             );
         }
         if active {
-            let accent = Rect::from_min_size(rect.min, vec2((1.6 * s).max(2.0), rect.height()));
+            let accent = Rect::from_min_size(rect.min, vec2(border_w, rect.height()));
             nav_p.rect_filled(accent, CornerRadius::ZERO, SpPalette::BLUE_8);
         }
         let ink = if emphasized { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_12 };
@@ -2092,7 +2168,7 @@ fn wide_version_header(ui: &Ui, clip: Rect, x: f32, wdt: f32, form: WideBody) {
     let p = ui.painter().with_clip_rect(clip);
     let s = form.unit;
     let intro = Rect::from_min_size(pos2(x, form.first()), vec2(wdt, 40.0 * s));
-    p.rect_filled(intro, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
+    p.rect_filled(intro, primitives::corner_radius(2.0 * s), SpPalette::GREYNEUTRAL_6);
     paint::line(&p, intro.left_top(), Align2::LEFT_TOP, t!("Selected game version"),
         w::font(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL, wdt);
     paint::line(&p, pos2(x, intro.bottom()), Align2::LEFT_BOTTOM,
@@ -2160,23 +2236,27 @@ fn wide_update_selector(ui: &Ui, focus: &mut Focus, id: Id, clip: Rect, x: f32, 
     let p = ui.painter().with_clip_rect(clip);
     let hit = focus.item(ui, id, well, clip, Place::Page);
     if let Some(resp) = hit.response { resp.on_hover_cursor(egui::CursorIcon::PointingHand); }
-    p.rect_filled(card, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
+    let card_fill = if hit.focused { SpPalette::GREYNEUTRAL_8 } else { SpPalette::GREYNEUTRAL_6 };
+    p.rect_filled(card, primitives::corner_radius(2.0 * s), card_fill);
     paint::line(&p, pos2(x + inset, y + 19.0 * s), Align2::LEFT_CENTER, label,
-        w::font(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL, width - 2.0 * inset);
+        w::font(SpTypography::FIELD_LABEL * s),
+        if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL },
+        width - 2.0 * inset);
     if let Some(help) = help {
         paint::line(&p, pos2(x + inset, y + 50.0 * s), Align2::LEFT_CENTER, help,
             w::font(SpTypography::FIELD_DESC * s), SpPalette::GREYNEUTRAL_12, width - 2.0 * inset);
     }
-    p.rect_filled(well, primitives::corner_radius(2.0 * s), Color32::from_rgb(68, 70, 77));
+    let well_fill = if hit.focused { SpPalette::FOCUS_BG } else { Color32::from_rgb(68, 70, 77) };
+    let well_ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL };
+    p.rect_filled(well, primitives::corner_radius(2.0 * s), well_fill);
     if hit.focused {
         focus.hide_ring();
-        p.rect_stroke(well, primitives::corner_radius(2.0 * s), Stroke::new(1.5 * s, SpPalette::FOCUS_BG), egui::StrokeKind::Inside);
     }
     paint::line(&p, pos2(well.left() + 16.0 * s, well.center().y), Align2::LEFT_CENTER,
-        value, w::font(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL, well.width() - 52.0 * s);
+        value, w::font(SpTypography::FIELD_LABEL * s), well_ink, well.width() - 52.0 * s);
     let tip = pos2(well.right() - 20.0 * s, well.center().y);
     p.add(egui::Shape::convex_polygon(vec![tip + vec2(-6.0*s,-3.0*s), tip + vec2(6.0*s,-3.0*s),
-        tip + vec2(0.0,4.0*s)], SpPalette::FIELD_LABEL, Stroke::NONE));
+        tip + vec2(0.0,4.0*s)], well_ink, Stroke::NONE));
     (hit.activated, bottom)
 }
 
@@ -2750,7 +2830,15 @@ fn draw_properties_inner(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, top: f32, id: AppId,
     drawn: &mut PropertiesDrawn,
 ) -> f32 {
-    let s = primitives::sanitize_scale(f.s);
+    let frame_s = primitives::sanitize_scale(f.s);
+    let screen = ui.ctx().content_rect();
+    let ppp = ui.ctx().pixels_per_point();
+    let steam_launcher = bp.is_steam_skin() && !bp.in_game();
+    let standard_props = {
+        let acc = bp.settings.ensure_accessibility_loaded();
+        steam_launcher && acc.ui_text_scale_pct == 100 && !acc.high_contrast
+    };
+    let s = properties_reference_scale(screen, f.view, frame_s, ppp, standard_props);
     bp.bg_want = Some(id);
     let reveal_key = Id::unique(("general-fold-reveal", id));
     ui.ctx().data_mut(|d| d.remove::<(u64, f32)>(reveal_key));
@@ -2845,9 +2933,8 @@ fn draw_properties_inner(
     // 3. Adjoining Properties panes with the pinned left rail.
     let orig_view = f.view;
     let orig_pad = f.pad;
-    let props_rail_scale = launcher_detail_panel_scale(
-        orig_view, s, ui.ctx().pixels_per_point(), !bp.in_game(),
-    );
+    let orig_s = f.s;
+    let props_rail_scale = s;
     let layout = compute_properties_layout(orig_view, props_rail_scale);
     let content_pad = (orig_view.width() * SpMetrics::PAGE_GUTTER_VW)
         .clamp(20.0 * s, 48.0 * s).min(layout.content_rect.width() * 0.15);
@@ -3218,7 +3305,6 @@ fn draw_properties_inner(
     let show_workshop = owned.as_ref().is_some_and(|app| app.categories.contains(&30));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let show_workshop = show_workshop || bp.workshop.has(id);
-    let steam_launcher = bp.is_steam_skin() && !bp.in_game();
     let properties_owner = identity::viewer(&f.app.state).filter(|_| {
         steam_launcher && !f.app.demo && id != 0
             && owned.as_ref().is_some_and(|app| app.app_id == id && !app.is_dlc())
@@ -3255,7 +3341,7 @@ fn draw_properties_inner(
     // and accessibility state as the header. Full screen and usable body are
     // deliberately tested separately (the body has already lost both bars).
     let profile = RailProfile::for_view(
-        ui.ctx().content_rect().size().into(), orig_view.size().into(), s, ui.ctx().pixels_per_point(),
+        screen.size().into(), orig_view.size().into(), s, ppp,
         chrome::launcher_detail_high_contrast(bp, ui, steam_launcher),
     );
     let enter_body = properties_column_move(&mut bp.focus, bp.manage.property_tab, tabs,
@@ -3271,7 +3357,7 @@ fn draw_properties_inner(
         bp.manage.property_tab,
         &tabs,
         has_inline_confirm || bp.manage.launch.is_some(),
-        (props_rail_scale, s),
+        (props_rail_scale, frame_s),
         profile,
     ) {
         if selected_tab != bp.manage.property_tab || enter_body {
@@ -3300,17 +3386,16 @@ fn draw_properties_inner(
         None
     };
 
-    // Scope `f.view` & `f.pad` to the right content pane so nested `manage::*` helpers
-    // align strictly inside `content_rect` and never overlap the `240px` left rail.
+    // Scope `f.view`, `f.pad` & `f.s` to the calibrated right content pane so nested
+    // `manage::*` helpers align strictly inside `content_rect` at single `1.42×` scale.
     f.view = layout.content_rect;
     f.pad = content_pad;
+    f.s = s;
 
     let general_page = active_tab == GamePropertiesTab::General;
     use general_fold::Band;
-    let screen = ui.ctx().content_rect();
-    let ppp = ui.ctx().pixels_per_point();
     let verified = general_page && steam_launcher;
-    let unit = detail_panel_reference_scale(screen, s, ppp, verified);
+    let unit = s;
     // Keep offline, unsupported, secondary, conflicted, busy and accessibility views intact.
     let candidate = verified && !f.app.demo && id != 0 && !bp.in_game() && !secondary
         && installed.is_some() && !op_busy && !launch_pending && !running && !has_inline_confirm
@@ -3337,30 +3422,48 @@ fn draw_properties_inner(
     }
     bp.focus.set_first_page_entry(enter_controls);
     let compact = calibrated && !expanded;
-    let wide_fields = (profile == RailProfile::OdinWide && !f.app.demo && !secondary && owned.is_some()
+    let odin_body = profile == RailProfile::OdinWide;
+    let hit_floor = if odin_body && ppp.is_finite() && ppp > 0.0 {
+        paint::MIN_HIT_TARGET_PX / ppp
+    } else {
+        paint::MIN_HIT_TARGET_PX
+    };
+    let wide_fields = (odin_body && !f.app.demo && !secondary && owned.is_some()
         && !op_busy && !launch_pending && !running && !has_inline_confirm
         && matches!(active_tab, GamePropertiesTab::Updates | GamePropertiesTab::Betas))
         .then_some(WideBody { top, unit: props_rail_scale });
-    let mut y = if let Some(fields) = wide_fields { fields.title() }
-        else if compact { form.rect(Band::Title).top() }
-        else { top + if general_page { 32.0 * s } else { 20.0 * s } };
+    let title_y = if let Some(fields) = wide_fields {
+        fields.title()
+    } else if compact {
+        form.rect(Band::Title).top()
+    } else if odin_body {
+        WideBody { top, unit: s }.title()
+    } else {
+        top + if general_page { 32.0 * s } else { 20.0 * s }
+    };
     paint::line(
         ui.painter(),
-        pos2(left, y),
+        pos2(left, title_y),
         Align2::LEFT_TOP,
         active_tab.label(),
         w::font_bold(SpTypography::PAGE_TITLE * wide_fields.map_or(if compact { unit } else { s }, |b| b.unit)),
         SpPalette::HIGH_EMPHASIS,
         width,
     );
-    y += 34.0 * s;
-    if !general_page && wide_fields.is_none() {
-        ui.painter().line_segment(
-            [pos2(left, y), pos2(left + width, y)],
-            Stroke::new(1.0, SpPalette::FIELD_SEPARATOR),
-        );
-    }
-    y += 14.0 * s;
+    let mut y = if let Some(fields) = wide_fields {
+        fields.first()
+    } else if odin_body {
+        WideBody { top, unit: s }.first()
+    } else {
+        let line_y = title_y + 34.0 * s;
+        if !general_page {
+            ui.painter().line_segment(
+                [pos2(left, line_y), pos2(left + width, line_y)],
+                Stroke::new(1.0, SpPalette::FIELD_SEPARATOR),
+            );
+        }
+        line_y + 14.0 * s
+    };
 
     match active_tab {
         GamePropertiesTab::General => {
@@ -3368,6 +3471,7 @@ fn draw_properties_inner(
             if manage::progress_show(bp, ui, f, id, &mut y, width) {
                 f.view = orig_view;
                 f.pad = orig_pad;
+                f.s = orig_s;
                 return (y - top).max(orig_view.height());
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3378,6 +3482,7 @@ fn draw_properties_inner(
             {
                 f.view = orig_view;
                 f.pad = orig_pad;
+                f.s = orig_s;
                 return (y - top).max(orig_view.height());
             }
             let tile_h = (46.0 * s).max(paint::MIN_HIT_TARGET_PX);
@@ -4216,6 +4321,7 @@ fn draw_properties_inner(
             if manage::progress_show(bp, ui, f, id, &mut y, width) {
                 f.view = orig_view;
                 f.pad = orig_pad;
+                f.s = orig_s;
                 return (y - top).max(orig_view.height());
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4231,6 +4337,7 @@ fn draw_properties_inner(
             ) {
                 f.view = orig_view;
                 f.pad = orig_pad;
+                f.s = orig_s;
                 return (y - top).max(orig_view.height());
             }
 
@@ -4656,6 +4763,7 @@ fn draw_properties_inner(
                 if !op_busy && !launch_pending && manage::install_entry(bp, ui, f, id, &mut y, width) {
                     f.view = orig_view;
                     f.pad = orig_pad;
+                    f.s = orig_s;
                     return (y - top).max(orig_view.height());
                 }
             }
@@ -4716,7 +4824,7 @@ fn draw_properties_inner(
                             None
                         };
                         let branch_id = Id::unique(("bp-manage-beta", id, &branch.name));
-                        let height = wide_fields.map_or(row_h, |fields| fields.version_height(index, paint::MIN_HIT_TARGET_PX));
+                        let height = wide_fields.map_or(row_h, |fields| fields.version_height(index, hit_floor));
                         let rect = Rect::from_min_size(pos2(left, y), vec2(width, height));
                         let activated = if let Some(fields) = wide_fields {
                             wide_version_row(ui, &mut bp.focus, branch_id, rect, clip, branch,
@@ -5496,9 +5604,10 @@ fn draw_properties_inner(
 
     }
 
-    // Restore original Frame viewport & padding unconditionally.
+    // Restore original Frame viewport, padding & scale unconditionally.
     f.view = orig_view;
     f.pad = orig_pad;
+    f.s = orig_s;
 
     let live_scope = live_properties_dropdown_scope(bp, ui, id, dropdown_owner, has_inline_confirm);
     let new_sheet = active_dropdown.and_then(|kind| {
@@ -7038,14 +7147,17 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
         let header = Rect::from_min_max(screen.min, pos2(view.right(), view.top()));
-        assert!((detail_panel_reference_scale(view, 1.8, 1.0, true) - 1.9).abs() < 0.001);
+        // Single 1.42× scale eliminates legacy user_scale=1.3 + 1/18 (1.9× -> 456px) double-inflation.
+        assert!((detail_panel_reference_scale(view, 1.8, 1.0, true) - 1.42).abs() < 0.001);
         assert_eq!(detail_panel_reference_scale(view, 1.8, 1.0, false), 1.8);
         assert_eq!(detail_panel_reference_scale(view, 1.8, f32::NAN, true), 1.8);
         assert_eq!(detail_panel_reference_scale(Rect::from_min_size(Pos2::ZERO, vec2(650.0, 460.0)), 1.0, 1.0, true), 1.0);
+        assert_eq!(detail_panel_reference_scale(view, 2.25, 1.0, true), 2.25);
         assert_eq!(detail_panel_reference_scale(view, 3.3, 1.0, true), primitives::sanitize_scale(3.3));
         let hidpi = Rect::from_min_size(pos2(0.0, 36.0), vec2(960.0, 468.0));
         let hidpi_s = detail_panel_reference_scale(hidpi, 0.9, 2.0, true);
-        assert!((compute_properties_layout(hidpi, hidpi_s).nav_rect.width() * 2.0 - 456.0).abs() < 0.001);
+        assert!((hidpi_s - 0.71).abs() < 0.001);
+        assert!((compute_properties_layout(hidpi, hidpi_s).nav_rect.width() * 2.0 - 384.0).abs() < 0.001);
 
         for (i, (verified, inherited, interface, draw)) in [
             (true, true, Some(false), true), // FPS tint alone is not accessibility mode.
@@ -7056,7 +7168,7 @@ mod tests {
         ].into_iter().enumerate() {
             let scale = detail_panel_reference_scale(view, 1.8, 1.0, verified);
             let layout = compute_properties_layout(view, scale);
-            let seam = if verified { 456.0 } else { 432.0 };
+            let seam = if verified { 384.0 } else { 432.0 };
             assert!((layout.nav_rect.right() - seam).abs() <= 0.001);
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0 + i as f64),
                 ..Default::default() }, |ui| {
@@ -7078,6 +7190,7 @@ mod tests {
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1008.0));
         let s = detail_panel_reference_scale(screen, 1.8, 1.0, true);
+        assert!((s - 1.42).abs() < 0.001);
         let header = chrome::header_height(screen, s);
         let bounds = Rect::from_min_max(pos2(0.0, header), screen.max);
         let list = super::super::modals::FlatContextList::new(bounds, s);
@@ -7088,8 +7201,8 @@ mod tests {
         let anchor_id = gear_row_id(model.app_id, GearMenuView::Root, "manage", anchor);
         let (parent, child) = gear_manage_side_layout(bounds, list, &root, anchor, &rows).unwrap();
         assert_eq!(parent.right(), child.left());
-        assert!((child.width() - 532.0).abs() < 0.001);
-        assert!((list.row_h - 91.2).abs() < 0.001);
+        assert!((child.width() - 280.0 * 1.42).abs() < 0.01);
+        assert!((list.row_h - 48.0 * 1.42).abs() < 0.01);
         assert_eq!(rows[..3].iter().map(|r| r.key).collect::<Vec<_>>(), vec!["hide", "private", "uninstall"]);
         let mut state = GameGearMenuState::new(model.app_id, 0.0);
         state.push_submenu(GearMenuView::Manage, anchor_id);
@@ -7840,23 +7953,24 @@ mod tests {
 
     #[test]
     fn properties_modal_has_240px_left_rail_and_all_11_official_tabs() {
-        // 1280x720 @ 1.0x: exact 240px left rail, then the adjacent right pane.
+        // 1280x720 @ 1.0x: SteamOS `width: 20vw; min-width: 240px` gives 256px (20vw).
         let vp_720 = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
         let layout_720 = compute_properties_layout(vp_720, 1.0);
-        assert!((layout_720.nav_rect.width() - 240.0).abs() < 1e-4);
-        assert!(layout_720.nav_rect.width() <= vp_720.width() * 0.20 + 1e-4);
-        assert!((layout_720.nav_rect.right() - 240.0).abs() < 1e-4);
+        assert!((layout_720.nav_rect.width() - 256.0).abs() < 1e-4);
+        assert!((layout_720.nav_rect.right() - 256.0).abs() < 1e-4);
         assert_eq!(layout_720.content_rect.left(), layout_720.nav_rect.right());
         assert!((layout_720.content_rect.right() - 1280.0).abs() < 1e-4);
 
-        // 1920x1080 @ 1.5x: exact 360px left rail (`<= 20%` of 1920 = 384px).
-        let vp_1080 = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
-        let layout_1080 = compute_properties_layout(vp_1080, 1.5);
-        assert!((layout_1080.nav_rect.width() - 360.0).abs() < 1e-4);
-        assert!(layout_1080.nav_rect.width() <= vp_1080.width() * 0.20 + 1e-4);
-        assert_eq!(layout_1080.content_rect.left(), layout_1080.nav_rect.right());
+        // 1920x1080 @ 1.42x and @ 1.5x: exact 384px left rail (`20vw` = golden `384.1px`).
+        let vp_1080 = Rect::from_min_max(pos2(0.0, 57.0), pos2(1920.0, 1021.0));
+        for scale in [1.42_f32, 1.5] {
+            let layout_1080 = compute_properties_layout(vp_1080, scale);
+            assert!((layout_1080.nav_rect.width() - 384.0).abs() < 1e-4);
+            assert!((layout_1080.content_rect.width() - 1536.0).abs() < 1e-4);
+            assert_eq!(layout_1080.content_rect.left(), layout_1080.nav_rect.right());
+        }
 
-        // At normal viewport widths the minimum wins over the nominal width cap.
+        // At narrower viewport widths the `240px * s` minimum wins over `20vw`.
         let vp_narrow = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 640.0));
         let layout_narrow = compute_properties_layout(vp_narrow, 1.0);
         assert!((layout_narrow.nav_rect.width() - 240.0).abs() < 1e-4);
@@ -7906,6 +8020,72 @@ mod tests {
             assert_eq!(tab.label(), *expected);
             assert!(ids.insert(tab.id()), "duplicate tab focus ID for {tab:?}");
         }
+    }
+
+    #[test]
+    fn w90_properties_single_142_scale_matches_tb1d2_goldens_across_dpi() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let top_h = 40.0 * 1.42;
+        let body = Rect::from_min_max(pos2(0.0, top_h), pos2(1920.0, 1080.0 - 41.5 * 1.42));
+        // Standard 1080p launcher caps incoming user_scale=1.3 (1.8x) to single 1.42x.
+        let s = properties_reference_scale(screen, body, 1.8, 1.0, true);
+        assert!((s - 1.42).abs() < 1e-4);
+        // Accessibility / high-contrast / AuroraDefault preserve incoming scale unchanged.
+        assert_eq!(properties_reference_scale(screen, body, 1.8, 1.0, false), 1.8);
+
+        let layout = compute_properties_layout(body, s);
+        assert!((layout.nav_rect.width() - 384.0).abs() < 0.01);
+        assert!((layout.content_rect.width() - 1536.0).abs() < 0.01);
+        let content_pad = (body.width() * SpMetrics::PAGE_GUTTER_VW)
+            .clamp(20.0 * s, 48.0 * s)
+            .min(layout.content_rect.width() * 0.15);
+        assert!((layout.content_rect.left() + content_pad - 437.76).abs() < 0.5);
+        assert!((layout.content_rect.width() - 2.0 * content_pad - 1428.48).abs() < 0.5);
+
+        // Verify left rail geometry against tb1d2.properties.* goldens (48 CSS title, 92 CSS first row, 42 CSS pitch).
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let tabs = visible_property_tabs(false, false);
+        let mut focus = Focus::default();
+        let mut first_row = Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.current = Some(GamePropertiesTab::General.id());
+            focus.begin(ui, None, false);
+            assert_eq!(
+                paint_properties_left_rail(
+                    ui, &mut focus, layout, (553420, "TUNIC"), GamePropertiesTab::General,
+                    tabs, false, (s, 1.8), RailProfile::OdinWide,
+                ),
+                None,
+            );
+            first_row = ui.ctx().read_response(GamePropertiesTab::General.id()).unwrap().rect;
+        });
+        out.textures_delta.clear();
+        assert!((first_row.top() - 92.0 * 1.42).abs() < 0.05);
+        assert!((first_row.height() - 42.0 * 1.42).abs() < 0.05);
+        let title_pos = out.shapes.iter().find_map(|sh| match &sh.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "TUNIC" => Some(t.pos),
+            _ => None,
+        }).expect("painted TUNIC title");
+        assert!((title_pos.x - 31.0 * 1.42).abs() < 0.1);
+        assert!((title_pos.y - 48.0 * 1.42).abs() < 0.1);
+        let active_bar = out.shapes.iter().find_map(|sh| match &sh.shape {
+            egui::Shape::Rect(r) if r.fill == SpPalette::BLUE_8 => Some(r.rect),
+            _ => None,
+        }).expect("painted BLUE_8 left accent bar");
+        assert!((active_bar.width() - 2.0).abs() < 0.05);
+        assert!((active_bar.height() - 42.0 * 1.42).abs() < 0.05);
+
+        // Verify HiDPI ppp=2.0 produces identical physical pixel geometry (384px rail, 59.64px pitch).
+        let hidpi_screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let hidpi_body = Rect::from_min_max(pos2(0.0, 40.0 * 0.71), pos2(960.0, 540.0 - 41.5 * 0.71));
+        let hidpi_s = properties_reference_scale(hidpi_screen, hidpi_body, 0.9, 2.0, true);
+        assert!((hidpi_s - 0.71).abs() < 1e-4);
+        let hidpi_layout = compute_properties_layout(hidpi_body, hidpi_s);
+        assert!((hidpi_layout.nav_rect.width() * 2.0 - 384.0).abs() < 0.01);
+        let wide = WideBody { top: top_h, unit: s };
+        assert!((wide.title() - 105.08).abs() < 0.1);
+        assert!((wide.first() - 173.24).abs() < 0.1);
     }
 
     #[test]

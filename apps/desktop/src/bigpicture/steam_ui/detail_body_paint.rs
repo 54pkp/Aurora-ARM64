@@ -860,9 +860,9 @@ pub(super) fn paint_detail_installed_play_face(
     let ink = SpPalette::HIGH_EMPHASIS;
     let w = rect.width();
     let pad = (19.7 * s).min(w * 0.14);
-    let icon_w = (17.2 * s).min(w * 0.19);
-    let icon_h = (19.6 * s).min(rect.height() * 0.46);
-    let gap = (19.1 * s).min(w * 0.12);
+    let icon_w = (17.7 * s).min(w * 0.19);
+    let icon_h = (20.0 * s).min(rect.height() * 0.46);
+    let gap = (18.6 * s).min(w * 0.12);
     let x = rect.left() + pad;
     let y = rect.center().y;
     let label_x = x + icon_w + gap;
@@ -964,17 +964,18 @@ fn detail_solid_icon(icon: &str, rect: Rect, s: f32, ink: Color32) -> Option<egu
 
 fn detail_pad_mesh() -> egui::Mesh {
     // SteamOS Game Mode controller silhouette: compact rounded body with two
-    // symmetric circular trackpad/stick cutouts and soft tapered lower grips.
+    // symmetric circular trackpad/stick cutouts and soft tapered lower grips,
+    // aligned to the 48×48 CSS px action square center.
     let shell = [
-        [-0.60, -0.62], [0.60, -0.62], [0.76, -0.56], [0.85, -0.44],
-        [0.91, -0.20], [0.97, 0.08], [1.00, 0.28], [0.95, 0.50],
-        [0.86, 0.65], [0.73, 0.72], [0.60, 0.70], [0.47, 0.54],
-        [0.39, 0.34], [-0.39, 0.34], [-0.47, 0.54], [-0.60, 0.70],
-        [-0.73, 0.72], [-0.86, 0.65], [-0.95, 0.50], [-1.00, 0.28],
-        [-0.97, 0.08], [-0.91, -0.20], [-0.85, -0.44], [-0.76, -0.56],
+        [-0.58, -0.57], [0.58, -0.57], [0.73, -0.50], [0.81, -0.38],
+        [0.88, -0.18], [0.95, 0.06], [1.00, 0.28], [0.97, 0.48],
+        [0.89, 0.64], [0.76, 0.75], [0.62, 0.76], [0.50, 0.62],
+        [0.41, 0.38], [-0.41, 0.38], [-0.50, 0.62], [-0.62, 0.76],
+        [-0.76, 0.75], [-0.89, 0.64], [-0.97, 0.48], [-1.00, 0.28],
+        [-0.95, 0.06], [-0.88, -0.18], [-0.81, -0.38], [-0.73, -0.50],
     ];
-    let left_pad = detail_icon_circle::<14>(-0.52, -0.32, 0.215);
-    let right_pad = detail_icon_circle::<14>(0.52, -0.32, 0.215);
+    let left_pad = detail_icon_circle::<16>(-0.50, -0.23, 0.235);
+    let right_pad = detail_icon_circle::<16>(0.50, -0.23, 0.235);
     detail_fill_contours(&[&shell, &left_pad, &right_pad])
 }
 
