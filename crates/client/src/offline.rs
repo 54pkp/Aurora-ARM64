@@ -473,6 +473,86 @@ mod account_cache_tests {
     }
 
     #[test]
+    fn unexplained_prior_membership_keeps_large_account_bytes_and_write_order() {
+        use crate::pics::Catalog;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("account.json");
+        let ids: Vec<model::AppId> = (1..=21_073).collect();
+        let current = &ids[..27];
+        let original = super::AccountCache {
+            steam_id: OWNER, account: "agy-test-saved-library".into(), saved: 1,
+            apps: ids.iter().map(|&app_id| model::OwnedApp {
+                app_id, name: format!("Saved {app_id}"), kind: "game".into(), ..Default::default()
+            }).collect(),
+            ..Default::default()
+        };
+        let mut writes = std::collections::BTreeMap::new();
+        super::save_confirmed_account_at(&path, &mut writes, &original, 1, &Default::default());
+        let before = std::fs::read(&path).unwrap();
+        for projection in [current, &ids[..80], &[][..]] {
+            let sparse = Catalog::fixture_with_previous(&ids, None, projection);
+            let next = super::AccountCache { apps: sparse.apps, saved: 2, ..original.clone() };
+            // Even an erroneously scheduled delayed snapshot must not write
+            // either this plausible 27-row result or an ambiguous empty one.
+            super::save_confirmed_account_at(&path, &mut writes, &next, 2, &sparse.gaps);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(writes.get(&OWNER), Some(&1));
+        }
+        assert_eq!(super::inspect_account_at(&path, OWNER, &original.account).unwrap().apps.len(), ids.len());
+        let proven = Catalog::fixture_with_previous(&ids, Some(&ids), current);
+        let next = super::AccountCache { apps: proven.apps, saved: 3, ..original.clone() };
+        super::save_confirmed_account_at(&path, &mut writes, &next, 3, &proven.gaps);
+        assert_eq!(std::fs::read(&path).unwrap(), serde_json::to_vec(&next).unwrap());
+        assert_eq!(writes.get(&OWNER), Some(&3));
+        super::save_confirmed_account_at(&path, &mut writes, &original, 2, &Default::default());
+        assert_eq!(std::fs::read(&path).unwrap(), serde_json::to_vec(&next).unwrap());
+    }
+
+    #[test]
+    fn complete_multi_shard_catalog_persists_readback_and_survives_later_partial_interrupt() {
+        use crate::pics::Catalog;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("account.json");
+        let ids: Vec<model::AppId> = (1..=21_073).collect();
+        let make_apps = |slice: &[model::AppId]| -> Vec<model::OwnedApp> {
+            slice.iter().map(|&app_id| model::OwnedApp {
+                app_id, name: format!("Title {app_id}"), kind: "game".into(), ..Default::default()
+            }).collect()
+        };
+        let initial = super::AccountCache {
+            steam_id: OWNER, account: "agy-test-full-readback".into(), saved: 100,
+            apps: make_apps(&ids), ..Default::default()
+        };
+        let mut writes = std::collections::BTreeMap::new();
+        super::save_confirmed_account_at(&path, &mut writes, &initial, 1, &Default::default());
+        let saved_bytes = std::fs::read(&path).unwrap();
+        let readback = super::inspect_account_at(&path, OWNER, &initial.account).unwrap();
+        assert_eq!(readback.apps.len(), 21_073);
+        assert_eq!(readback.apps.first().unwrap().app_id, 1);
+        assert_eq!(readback.apps.last().unwrap().app_id, 21_073);
+
+        // Simulate QA112-like interrupted partial refresh (80 of 21,073 apps, complete=false).
+        let partial = Catalog::fixture(&ids, &ids[..80], &[]);
+        assert!(!partial.gaps.is_empty());
+        let partial_cache = super::AccountCache { apps: partial.apps, saved: 200, ..initial.clone() };
+        super::save_confirmed_account_at(&path, &mut writes, &partial_cache, 2, &partial.gaps);
+        assert_eq!(std::fs::read(&path).unwrap(), saved_bytes);
+        assert_eq!(writes.get(&OWNER), Some(&1));
+
+        // A later complete full refresh (21,075 apps, complete=true) cleanly replaces and reads back.
+        let expanded: Vec<model::AppId> = (1..=21_075).collect();
+        let complete = Catalog::fixture(&expanded, &expanded, &[]);
+        assert!(complete.gaps.is_empty());
+        let complete_cache = super::AccountCache { apps: make_apps(&expanded), saved: 300, ..initial.clone() };
+        super::save_confirmed_account_at(&path, &mut writes, &complete_cache, 3, &complete.gaps);
+        assert_eq!(writes.get(&OWNER), Some(&3));
+        let updated = super::inspect_account_at(&path, OWNER, &initial.account).unwrap();
+        assert_eq!(updated.apps.len(), 21_075);
+        assert_eq!(updated.apps.last().unwrap().app_id, 21_075);
+        assert_eq!(updated.saved, 300);
+    }
+
+    #[test]
     fn only_the_current_confirmed_library_can_refresh_an_offline_snapshot() {
         let mut gate = CacheRefresh::default();
         assert!(!gate.can_publish(true));

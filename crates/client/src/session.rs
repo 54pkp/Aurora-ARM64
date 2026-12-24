@@ -3053,6 +3053,38 @@ mod pics_refresh_tests {
         assert!(!refresh.can_publish(true));
     }
 
+    #[test]
+    fn self_consistent_sparse_package_receipt_cannot_publish_unexplained_loss() {
+        let owner = (1u64 << 32) | 17;
+        let mut refresh = offline::CacheRefresh::default();
+        let turn = refresh.begin(true);
+        let ids: Vec<AppId> = (1..=21_073).collect();
+        let current = &ids[..27];
+        let mut apps: HashMap<_, _> = ids.iter().map(|&app_id| {
+            (app_id, OwnedApp { app_id, name: format!("Saved {app_id}"), ..Default::default() })
+        }).collect();
+        for projection in [current, &ids[..80], &[][..]] {
+            let sparse = pics::Catalog::fixture_with_previous(&ids, None, projection);
+            assert!(!sparse.gaps.is_empty() && !sparse.gaps.certified_empty());
+            assert!(sparse.checkpoint.is_some() && sparse.withdrawn.is_empty());
+            assert!(CatalogReceipt { owner, turn, update: CatalogUpdate::Resolved(Ok(sparse)) }
+                .accept(owner, true, &mut refresh, &mut apps).is_none());
+            assert!(!refresh.can_publish(true));
+            assert_eq!(apps.len(), ids.len());
+            assert_eq!(apps[&21_073].name, "Saved 21073");
+        }
+        // Exact previous memberships prove the shrink is legitimate. The
+        // same current projection is now publishable, without weakening the
+        // rejection of missing/ownerless previous membership.
+        let proven = pics::Catalog::fixture_with_previous(&ids, Some(&ids), current);
+        assert_eq!(proven.withdrawn.len(), ids.len() - current.len());
+        let accepted = CatalogReceipt { owner, turn, update: CatalogUpdate::Resolved(Ok(proven)) }
+            .accept(owner, true, &mut refresh, &mut apps).unwrap().unwrap();
+        assert!(accepted.gaps.is_empty() && accepted.checkpoint.is_some());
+        assert_eq!(accepted.apps.len(), 27);
+        assert!(refresh.can_publish(true));
+    }
+
     // Deliberately wall-clock based: verifies a stalled worker cannot make a
     // retained account library disappear at the actual 60-second boundary.
     #[tokio::test]
