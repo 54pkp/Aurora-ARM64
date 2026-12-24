@@ -1338,6 +1338,13 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     }
     if let Some(wait) = qam_wake_delay(animating, false) { ui.ctx().request_repaint_after(wait); }
     let (panel, outside, content_pane) = if let Some(layout) = steam_layout {
+        // Only the launcher has the already-painted underlay on this surface.
+        if !bp.in_game() && !ui.ctx().data(|d| d.get_temp::<bool>(
+            Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)) {
+            super::steam_ui::modal_backdrop_gl::paint_launcher_qam_underlay(
+                ui.painter(), layout.bounds, layout.panel_rect.left(), s, e,
+            );
+        }
         let clicked = draw_steam_qam_panel(ui, layout, &palette, s, e, drawer_surface);
         (layout.panel_rect, clicked, layout.content_pane)
     } else {

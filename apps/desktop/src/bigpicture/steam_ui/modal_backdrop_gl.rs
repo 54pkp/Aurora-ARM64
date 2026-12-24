@@ -16,19 +16,29 @@ struct Cache {
     failed: bool,
 }
 type State = Arc<Mutex<Cache>>;
-fn key() -> Id {
-    Id::unique("steam-modal-backdrop-gl-cache")
+fn key(power: bool) -> Id {
+    if power {
+        Id::unique("steam-modal-backdrop-gl-cache")
+    } else {
+        Id::unique("steam-qam-backdrop-gl-cache")
+    }
 }
 
-/// Live GPU sampling is explicitly opt-in until desktop/Odin same-state
-/// validation. With no opt-in or renderer, the shared painter emits dim only.
+/// Owns the root Glow sampler for the app lifetime. Power and the launcher
+/// QAM have separate admission keys; the D01 Power opt-in remains unchanged.
 pub(crate) struct PowerBackdrop(Option<State>);
 impl PowerBackdrop {
     pub(crate) fn new(ctx: &Context, has_glow: bool) -> Self {
-        let state = (has_glow && std::env::var_os("AURORA_EXPERIMENTAL_POWER_BACKDROP").as_deref()
-            == Some(std::ffi::OsStr::new("1"))).then(State::default);
+        let state = has_glow.then(State::default);
         if let Some(state) = &state {
-            ctx.data_mut(|d| d.insert_temp(key(), state.clone()));
+            let power = std::env::var_os("AURORA_EXPERIMENTAL_POWER_BACKDROP").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
+            ctx.data_mut(|d| {
+                d.insert_temp(key(false), state.clone());
+                if power {
+                    d.insert_temp(key(true), state.clone());
+                }
+            });
         }
         Self(state)
     }
@@ -52,22 +62,41 @@ pub(crate) fn paint_power_backdrop(
     extent: f32,
     active: bool,
 ) {
-    let state = (active && p.ctx().viewport_id() == ViewportId::ROOT)
-        .then(|| p.ctx().data(|d| d.get_temp::<State>(key()))).flatten();
-    shared::paint_power_backdrop(p, rect, picture_scale, extent, |blur: BackdropBlur| {
-        let state = state?;
-        Some(Arc::new(CallbackFn::new(move |info, painter| {
-            let Some(kernel) = BlurKernel::new(blur.sigma_points, info.pixels_per_point) else {
-                return;
-            };
-            if let Ok(mut state) = state.lock() {
-                // The callback runs on the actual active Glow painter thread.
-                unsafe {
-                    state.paint(painter.gl(), info, &kernel);
-                }
-            }
-        })))
+    shared::paint_power_backdrop(p, rect, picture_scale, extent, |blur| {
+        active.then(|| same_frame_callback(p, true, blur)).flatten()
     });
+}
+
+pub(crate) fn paint_launcher_qam_underlay(
+    p: &Painter,
+    bounds: Rect,
+    panel_left: f32,
+    scale: f32,
+    extent: f32,
+) {
+    shared::paint_launcher_qam_underlay(p, bounds, panel_left, scale, extent, |blur| {
+        same_frame_callback(p, false, blur)
+    });
+}
+
+fn same_frame_callback(
+    p: &Painter,
+    power: bool,
+    blur: BackdropBlur,
+) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+    if p.ctx().viewport_id() != ViewportId::ROOT {
+        return None;
+    }
+    let state = p.ctx().data(|d| d.get_temp::<State>(key(power)))?;
+    Some(Arc::new(CallbackFn::new(move |info, painter| {
+        let Some(kernel) = BlurKernel::new(blur.sigma_points, info.pixels_per_point) else {
+            return;
+        };
+        if let Ok(mut state) = state.lock() {
+            // The callback runs on the actual active Glow painter thread.
+            unsafe { state.paint(painter.gl(), info, &kernel) };
+        }
+    })))
 }
 
 #[derive(Default)]

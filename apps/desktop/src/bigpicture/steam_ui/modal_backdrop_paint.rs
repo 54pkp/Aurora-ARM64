@@ -1,4 +1,4 @@
-//! D01 launcher Power backdrop: one same-frame blur, then one black veil.
+//! Same-frame overlay backdrop sampling for D01 Power and launcher QAM.
 //! The renderer supplies a callback for its actual composited pixels. No saved
 //! image, previous frame or reference PNG is ever an input to this effect.
 use egui::{Color32, Painter, Rect};
@@ -44,6 +44,33 @@ pub(crate) fn paint_power_backdrop(
         0.0,
         Color32::from_black_alpha((255.0 * D01_DIM * extent).round() as u8),
     );
+}
+
+/// A04 samples only the exposed launcher to the left of the drawer. The
+/// caller paints its ordinary veil next; no second tint is emitted here.
+#[allow(dead_code, reason = "production Glow and shared render regression")]
+pub(crate) fn paint_launcher_qam_underlay(
+    painter: &Painter,
+    bounds: Rect,
+    panel_left: f32,
+    scale: f32,
+    extent: f32,
+    callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
+) {
+    if !bounds.is_finite() || !panel_left.is_finite() || !extent.is_finite()
+        || !scale.is_finite() || scale <= 0.0 || painter.opacity() < 0.999
+    {
+        return;
+    }
+    let rect = Rect::from_min_max(
+        bounds.min, egui::pos2(panel_left.min(bounds.right()), bounds.bottom()),
+    ).intersect(painter.clip_rect());
+    let sigma_points = 8.0 * scale * extent.clamp(0.0, 1.0);
+    if rect.is_positive() && sigma_points > 0.0 && sigma_points.is_finite() {
+        if let Some(callback) = callback(BackdropBlur { sigma_points }) {
+            painter.with_clip_rect(rect).add(egui::PaintCallback { rect, callback });
+        }
+    }
 }
 
 pub(crate) struct BlurKernel {
@@ -200,6 +227,57 @@ mod tests {
             }).collect::<Vec<_>>();
             assert_eq!(dims, expected.map(Color32::from_black_alpha).into_iter().collect::<Vec<_>>());
             assert_eq!(calls.get(), i32::from(callback_attempted));
+        }
+    }
+
+    #[test]
+    fn qam_samples_exposed_launcher_before_foreground() {
+        let ctx = egui::Context::default();
+        let bounds = Rect::from_min_max(egui::pos2(0.0, 10.0), egui::pos2(80.0, 50.0));
+        let clip = bounds.shrink(2.0);
+        let control = Rect::from_min_size(egui::pos2(60.0, 20.0), egui::vec2(9.0, 9.0));
+        for (left, extent, supported, expected) in [
+            (55.0, 1.0, true, Some(8.0)),
+            (62.0, 0.5, true, Some(4.0)),
+            (55.0, 1.0, false, None),
+            (55.0, 0.0, true, None),
+            (55.0, f32::NAN, true, None),
+            (f32::NAN, 1.0, true, None),
+            (0.0, 1.0, true, None),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let p = ui.painter().with_clip_rect(clip);
+                paint_launcher_qam_underlay(&p, bounds, left, 1.0, extent, |blur| {
+                    supported.then(|| Arc::new(blur) as Arc<dyn Any + Send + Sync>)
+                });
+                p.rect_filled(control, 0.0, Color32::MAGENTA);
+            });
+            out.textures_delta.clear();
+            let foreground = out.shapes.iter().position(|s| matches!(&s.shape,
+                egui::Shape::Rect(r) if r.rect == control && r.fill == Color32::MAGENTA)).unwrap();
+            let markers = out.shapes.iter().enumerate().filter_map(|(i, s)| match &s.shape {
+                egui::Shape::Callback(mark) => Some((i, s.clip_rect, mark)),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(markers.len(), usize::from(expected.is_some()));
+            if let Some(sigma) = expected {
+                let (i, effective, marker) = markers[0];
+                assert!(i < foreground);
+                assert_eq!(marker.rect, effective);
+                assert_eq!(effective.min, clip.min);
+                assert_eq!(effective.max, egui::pos2(left, clip.bottom()));
+                let blur = marker.callback.downcast_ref::<BackdropBlur>().unwrap();
+                assert_eq!(blur.sigma_points, sigma);
+                let k = BlurKernel::new(blur.sigma_points, 1.0).unwrap();
+                let mut frame = vec![255; 80 * 50 * 4];
+                for row in frame.chunks_exact_mut(80 * 4) { row[..25 * 4].fill(0); }
+                let before = frame.clone();
+                assert!(blur_rgba8(&mut frame, 80, 50, marker.rect, &k));
+                assert!(frame[(25 * 80 + 24) * 4] > 0 && frame[(25 * 80 + 25) * 4] < 255);
+                assert_eq!(&frame[..80 * 4 * 10], &before[..80 * 4 * 10]);
+                assert_eq!(&frame[(25 * 80 + 60) * 4..(25 * 80 + 60) * 4 + 4],
+                    &before[(25 * 80 + 60) * 4..(25 * 80 + 60) * 4 + 4]);
+            }
         }
     }
 
