@@ -4,6 +4,7 @@
 //! files Steam itself uses.
 
 use model::AppId;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const PROTON_EXPERIMENTAL: AppId = 1_493_710;
@@ -11,8 +12,9 @@ const PROTON_EXPERIMENTAL_ARM64: AppId = 4_427_310;
 const PROTON_11: AppId = 4_628_710;
 const PROTON_11_ARM64: AppId = 4_628_740;
 const STEAMRT4_ARM64: AppId = 4_185_400;
+const MAX_COMPAT_TOOL_NAME_BYTES: usize = 128;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompatTool {
     /// Original Proton appmanifest ID. Custom registrations have no app ID.
     pub app_id: Option<AppId>,
@@ -235,6 +237,34 @@ impl CompatTool {
 
     pub fn is_arm64(&self) -> bool {
         self.arm64()
+    }
+
+    /// True when this tool's install directory and declared executable exist
+    /// and pass confinement validation on disk right now.
+    pub fn is_available_on_disk(&self) -> bool {
+        self.resolve_commandline_spec().is_some()
+    }
+
+    /// Verify right before launch that this tool's install directory and
+    /// declared executable still exist on disk, returning a structured
+    /// [`MissingToolDiagnostic`] instead of panicking or running a broken path.
+    pub fn verify_on_disk(
+        &self,
+        app_id: AppId,
+        is_per_game_override: bool,
+    ) -> Result<(), MissingToolDiagnostic> {
+        if self.is_available_on_disk() {
+            Ok(())
+        } else {
+            Err(MissingToolDiagnostic {
+                app_id,
+                configured_name: self.name.clone(),
+                is_per_game_override,
+                reason: MissingToolReason::ExecutableMissing,
+                fallback: None,
+                available_tools: Vec::new(),
+            })
+        }
     }
 
     /// True when this tool was discovered inside a Wine Cellar directory.
@@ -538,6 +568,53 @@ fn resolve_tool_entry_commandline(dir: &Path, tool_obj: &vdf::Obj) -> Option<(Pa
     Some((spec.exe, spec.template_args))
 }
 
+fn resolve_bare_folder_commandline_spec(dir: &Path) -> Option<ResolvedCommandline> {
+    let manifest_path = dir.join("toolmanifest.vdf");
+    if std::fs::symlink_metadata(&manifest_path).is_ok() {
+        let manifest = read_vdf_checked(&manifest_path)?;
+        let body = manifest.obj("manifest")?;
+        if let Some(val) = body.get("commandline") {
+            let (exe, template_args) = resolve_commandline(dir, val.as_str()?)?;
+            return Some(ResolvedCommandline {
+                exe,
+                template_args,
+                explicit: true,
+            });
+        }
+    }
+    let proton = resolve_tool_executable(dir, "proton")?;
+    Some(ResolvedCommandline {
+        exe: proton,
+        template_args: Vec::new(),
+        explicit: false,
+    })
+}
+
+fn dedup_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut unique = Vec::new();
+    let mut seen_keys = Vec::new();
+    for dir in dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !seen_keys.iter().any(|existing| existing == &key) {
+            seen_keys.push(key);
+            unique.push(dir);
+        }
+    }
+    unique
+}
+
+fn sorted_dir_entries(dir: &Path) -> Vec<std::fs::DirEntry> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<_> = read.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    entries
+}
+
 fn runtime_of(dir: &Path) -> Option<AppId> {
     let m = read_vdf_checked(&dir.join("toolmanifest.vdf"))?;
     m.obj("manifest")?.u64("require_tool_appid").map(|v| v as AppId)
@@ -559,28 +636,25 @@ fn display_label(name: &str, fallback: &str, arm64: bool) -> String {
 /// Candidate directories for custom Steam Play compatibility tools and Wine Cellar.
 fn compat_tool_dirs(root: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![root.join("compatibilitytools.d")];
-    let data_home = std::env::var_os("XDG_DATA_HOME")
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|s| !s.is_empty())
-                .map(|h| PathBuf::from(h).join(".local").join("share"))
-        });
-    if let Some(base) = data_home {
-        dirs.push(base.join("wine-cellar"));
-        dirs.push(base.join("Steam").join("compatibilitytools.d"));
+    {
+        dirs.push(xdg.join("wine-cellar"));
+        dirs.push(xdg.join("Steam").join("compatibilitytools.d"));
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        let local_share = home.join(".local").join("share");
+        dirs.push(local_share.join("wine-cellar"));
+        dirs.push(local_share.join("Steam").join("compatibilitytools.d"));
     }
     dirs.push(PathBuf::from("/usr/share/steam/compatibilitytools.d"));
     dirs.push(PathBuf::from("/usr/local/share/steam/compatibilitytools.d"));
     dirs.push(PathBuf::from("/usr/share/wine-cellar"));
-    let mut unique = Vec::with_capacity(dirs.len());
-    for dir in dirs {
-        if !unique.iter().any(|existing| existing == &dir) {
-            unique.push(dir);
-        }
-    }
-    unique
+    dedup_dirs(dirs)
 }
 
 /// Every installed tool: Valve's Proton apps in the Steam libraries, then
@@ -589,12 +663,21 @@ pub fn compat_tools(root: &Path) -> Vec<CompatTool> {
     compat_tools_in(root, compat_tool_dirs(root))
 }
 
-fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<CompatTool> {
+/// Discover and deduplicate installed compatibility tools from Steam libraries
+/// under `root` and the ordered list of custom tool / Wine Cellar directories
+/// `dirs`, without mutating any files on disk.
+pub fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<CompatTool> {
     let mut out = Vec::new();
-    for lib in crate::library_folders(root).unwrap_or_default() {
+    let mut seen_builtin_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_custom_specs: Vec<(PathBuf, PathBuf, Vec<String>)> = Vec::new();
+
+    let libs = dedup_dirs(
+        std::iter::once(root.to_path_buf())
+            .chain(crate::library_folders(root).unwrap_or_default()),
+    );
+    for lib in libs {
         let apps = lib.join("steamapps");
-        let Ok(entries) = std::fs::read_dir(&apps) else { continue };
-        for e in entries.flatten() {
+        for e in sorted_dir_entries(&apps) {
             let file = e.file_name().to_string_lossy().to_string();
             if !(file.starts_with("appmanifest_") && file.ends_with(".acf")) {
                 continue;
@@ -602,7 +685,9 @@ fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<
             let Some(m) = read_vdf(&e.path()) else { continue };
             let Some(state) = m.obj("AppState") else { continue };
             let name = state.str("name").unwrap_or_default();
-            let app_id = state.u64("appid").and_then(|id| AppId::try_from(id).ok())
+            let app_id = state
+                .u64("appid")
+                .and_then(|id| AppId::try_from(id).ok())
                 .or_else(|| file.strip_prefix("appmanifest_")?.strip_suffix(".acf")?.parse().ok());
             let internal = match app_id {
                 Some(PROTON_EXPERIMENTAL | PROTON_EXPERIMENTAL_ARM64) => "proton_experimental".to_string(),
@@ -614,32 +699,54 @@ fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<
             };
             let Some(installdir) = state.str("installdir").filter(|s| crate::is_valid_folder_name(s)) else { continue };
             let dir = apps.join("common").join(installdir);
-            if dir.join("proton").is_file() {
-                let mut tool = CompatTool { app_id, name: internal, display: name.to_string(), runtime_app: runtime_of(&dir), dir };
-                // Steam's ARM keys use two different separators. Keep the x86
-                // keys intact so explicit selections survive a second install.
-                let native_arm = tool.is_arm64();
-                if native_arm {
-                    if tool.name == "proton_experimental" {
-                        tool.name = "proton-experimental-arm64".into();
-                    } else {
-                        tool.name.push_str("-arm64");
-                    }
+            let Some(exe) = resolve_tool_executable(&dir, "proton") else { continue };
+            let canon_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            let canon_exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+            let mut tool = CompatTool {
+                app_id,
+                name: internal,
+                display: name.to_string(),
+                runtime_app: runtime_of(&dir),
+                dir,
+            };
+            // Steam's ARM keys use two different separators. Keep the x86
+            // keys intact so explicit selections survive a second install.
+            let native_arm = tool.is_arm64();
+            if native_arm {
+                if tool.name == "proton_experimental" {
+                    tool.name = "proton-experimental-arm64".into();
+                } else {
+                    tool.name.push_str("-arm64");
                 }
-                tool.display = display_label(name, &tool.name, native_arm);
-                out.push(tool);
             }
+            tool.display = display_label(name, &tool.name, native_arm);
+
+            let dup_id = app_id.is_some() && out.iter().any(|x: &CompatTool| x.app_id == app_id);
+            let dup_name = out.iter().any(|x: &CompatTool| x.name.eq_ignore_ascii_case(&tool.name));
+            let dup_dir = seen_builtin_dirs.iter().any(|existing| existing == &canon_dir);
+            if dup_id || dup_name || dup_dir {
+                continue;
+            }
+            seen_builtin_dirs.push(canon_dir.clone());
+            seen_custom_specs.push((canon_dir, canon_exe, Vec::new()));
+            out.push(tool);
         }
     }
-    for base in dirs {
-        let Ok(entries) = std::fs::read_dir(&base) else { continue };
-        for e in entries.flatten() {
+
+    for base in dedup_dirs(dirs) {
+        for e in sorted_dir_entries(&base) {
             let folder = e.path();
-            let Some(folder_name) = folder.file_name().and_then(|n| n.to_str()).filter(|n| crate::is_valid_folder_name(n)).map(str::to_owned) else {
+            let Some(folder_name) = folder
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| crate::is_valid_folder_name(n))
+                .map(str::to_owned)
+            else {
                 continue;
             };
             let vdf_path = folder.join("compatibilitytool.vdf");
-            if let Some(m) = read_vdf_checked(&vdf_path) {
+            if std::fs::symlink_metadata(&vdf_path).is_ok() {
+                let Some(m) = read_vdf_checked(&vdf_path) else { continue };
                 let Some(tools) = m.obj("compatibilitytools").and_then(|c| c.obj("compat_tools")) else { continue };
                 for (name, v) in tools.iter() {
                     if !is_valid_tool_name(name) {
@@ -654,8 +761,14 @@ fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<
                         },
                     };
                     let Some(dir) = resolve_install_dir(&folder, raw_install) else { continue };
-                    if resolve_tool_entry_commandline(&dir, t).is_none()
-                        || out.iter().any(|x: &CompatTool| x.name.eq_ignore_ascii_case(name))
+                    let Some((exe, template_args)) = resolve_tool_entry_commandline(&dir, t) else {
+                        continue;
+                    };
+                    let canon_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+                    let canon_exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+                    let spec_key = (canon_dir, canon_exe, template_args);
+                    if out.iter().any(|x: &CompatTool| x.name.eq_ignore_ascii_case(name))
+                        || seen_custom_specs.iter().any(|existing| existing == &spec_key)
                     {
                         continue;
                     }
@@ -672,15 +785,24 @@ fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<
                         .filter(|s| !s.chars().any(char::is_control))
                         .unwrap_or_default();
                     tool.display = display_label(raw_display, name, native_arm);
+                    seen_custom_specs.push(spec_key);
                     out.push(tool);
                 }
-            } else if std::fs::symlink_metadata(&vdf_path).is_err()
-                && folder
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.is_dir() && !crate::is_symlink_or_reparse(&m))
-                && resolve_tool_executable(&folder, "proton").is_some()
-                && !out.iter().any(|x: &CompatTool| x.name.eq_ignore_ascii_case(&folder_name))
+            } else if folder
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && !crate::is_symlink_or_reparse(&m))
             {
+                let Some(spec) = resolve_bare_folder_commandline_spec(&folder) else {
+                    continue;
+                };
+                let canon_dir = std::fs::canonicalize(&folder).unwrap_or_else(|_| folder.clone());
+                let canon_exe = std::fs::canonicalize(&spec.exe).unwrap_or(spec.exe);
+                let spec_key = (canon_dir, canon_exe, spec.template_args);
+                if out.iter().any(|x: &CompatTool| x.name.eq_ignore_ascii_case(&folder_name))
+                    || seen_custom_specs.iter().any(|existing| existing == &spec_key)
+                {
+                    continue;
+                }
                 let mut tool = CompatTool {
                     app_id: None,
                     name: folder_name.clone(),
@@ -690,6 +812,7 @@ fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<
                 };
                 let native_arm = tool.arm64();
                 tool.display = display_label(&folder_name, &folder_name, native_arm);
+                seen_custom_specs.push(spec_key);
                 out.push(tool);
             }
         }
@@ -721,12 +844,61 @@ fn valve_internal_name(app_name: &str) -> Option<String> {
     }
 }
 
+const STEAM_CONFIG_PATH: &[&str] = &["InstallConfigStore", "Software", "Valve", "Steam"];
+const COMPAT_MAPPING_PATH: &[&str] = &[
+    "InstallConfigStore",
+    "Software",
+    "Valve",
+    "Steam",
+    "CompatToolMapping",
+];
+
+/// Errors returned when validating or updating `CompatToolMapping` in `config/config.vdf`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompatMappingError {
+    /// Tool identifier is empty, too long, or contains unsafe/VDF-breaking characters.
+    InvalidToolName(String),
+    /// `config/config.vdf` does not exist at the expected Steam root.
+    MissingConfig(PathBuf),
+    /// `config/config.vdf` (or its target) is a symlink or non-regular file.
+    UnsafeTarget(PathBuf),
+    /// `config/config.vdf` is unreadable, non-UTF-8, corrupted, or missing Steam's section.
+    UnreadableConfig(String),
+    /// `config/config.vdf` has an ambiguous or unsupported layout that cannot be edited safely.
+    UnexpectedLayout(String),
+    /// Atomic write or filesystem I/O failed.
+    Io(String),
+}
+
+impl std::fmt::Display for CompatMappingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidToolName(name) => write!(f, "invalid compatibility tool name: {name:?}"),
+            Self::MissingConfig(path) => write!(f, "Steam config.vdf not found at {}", path.display()),
+            Self::UnsafeTarget(path) => {
+                write!(f, "refusing to modify symlink or non-regular file {}", path.display())
+            }
+            Self::UnreadableConfig(msg) => write!(f, "unreadable config.vdf: {msg}"),
+            Self::UnexpectedLayout(msg) => write!(f, "unexpected config.vdf layout: {msg}"),
+            Self::Io(msg) => write!(f, "config.vdf I/O error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CompatMappingError {}
+
+fn is_valid_compat_mapping_value(name: &str) -> bool {
+    is_valid_tool_name(name)
+        && name.len() <= MAX_COMPAT_TOOL_NAME_BYTES
+        && !name.contains(['"', '\\'])
+}
+
 /// The tool set for `app` in Steam / Armada Control (`config.vdf`
 /// `CompatToolMapping`, read-only), and whether it was chosen for this game
 /// specifically (`false` = the global `"0"` default for all games).
 pub fn mapped_tool(root: &Path, app: AppId) -> Option<(String, bool)> {
     let cfg = read_vdf(&root.join("config").join("config.vdf"))?;
-    let map = cfg.path(&["InstallConfigStore", "Software", "Valve", "Steam", "CompatToolMapping"])?;
+    let map = cfg.path(COMPAT_MAPPING_PATH)?;
     let name_of = |key: &str| {
         map.obj(key)
             .and_then(|o| o.str("name"))
@@ -735,6 +907,942 @@ pub fn mapped_tool(root: &Path, app: AppId) -> Option<(String, bool)> {
             .map(String::from)
     };
     name_of(&app.to_string()).map(|n| (n, true)).or_else(|| name_of("0").map(|n| (n, false)))
+}
+
+/// The explicit override recorded for `app` in `config.vdf` `CompatToolMapping`,
+/// without inheriting the global `"0"` entry when `app != 0`.
+pub fn mapped_tool_override(root: &Path, app: AppId) -> Option<String> {
+    let cfg = read_vdf(&root.join("config").join("config.vdf"))?;
+    let map = cfg.path(COMPAT_MAPPING_PATH)?;
+    map.obj(&app.to_string())
+        .and_then(|o| o.str("name"))
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(String::from)
+}
+
+/// All valid `AppId -> tool_name` entries present in `config.vdf` `CompatToolMapping`
+/// (including `"0"` for the global default when configured).
+pub fn mapped_tools(root: &Path) -> BTreeMap<AppId, String> {
+    let mut out = BTreeMap::new();
+    let Some(cfg) = read_vdf(&root.join("config").join("config.vdf")) else {
+        return out;
+    };
+    let Some(map) = cfg.path(COMPAT_MAPPING_PATH) else {
+        return out;
+    };
+    for (key, value) in map.iter() {
+        let Ok(app_id) = key.trim().parse::<AppId>() else {
+            continue;
+        };
+        if let Some(name) = value
+            .as_obj()
+            .and_then(|o| o.str("name"))
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            out.insert(app_id, name.to_owned());
+        }
+    }
+    out
+}
+
+/// Surgically set or clear an app's compatibility tool override in
+/// `<root>/config/config.vdf` (`CompatToolMapping`), preserving every unrelated
+/// app's override and every other Steam config section structurally intact.
+///
+/// - Pass `Some(tool_name)` to set/update the override for `app` (`0` = global default).
+/// - Pass `None` to remove the override for `app`.
+/// - Returns `Ok(true)` when the file was updated, or `Ok(false)` when the file
+///   already matched the requested state (zero disk writes).
+pub fn set_mapped_tool(
+    root: &Path,
+    app: AppId,
+    tool_name: Option<&str>,
+) -> Result<bool, CompatMappingError> {
+    if let Some(name) = tool_name
+        && !is_valid_compat_mapping_value(name)
+    {
+        return Err(CompatMappingError::InvalidToolName(name.to_owned()));
+    }
+    let path = root.join("config").join("config.vdf");
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if tool_name.is_none() {
+                return Ok(false);
+            }
+            return Err(CompatMappingError::MissingConfig(path));
+        }
+        Err(e) => return Err(CompatMappingError::Io(format!("{}: {e}", path.display()))),
+    };
+    if crate::is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err(CompatMappingError::UnsafeTarget(path));
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| CompatMappingError::UnreadableConfig(format!("{}: {e}", path.display())))?;
+    let Some(updated) = with_compat_tool_mapping(&text, app, tool_name)? else {
+        return Ok(false);
+    };
+    crate::steam_settings::write_text_vdf_atomic(&path, &updated)
+        .map_err(|e| CompatMappingError::Io(format!("{}: {e}", path.display())))?;
+    Ok(true)
+}
+
+/// Remove an explicit per-game (or global `"0"`) override from `config.vdf`
+/// `CompatToolMapping` while leaving every other app's override untouched.
+pub fn clear_mapped_tool(root: &Path, app: AppId) -> Result<bool, CompatMappingError> {
+    set_mapped_tool(root, app, None)
+}
+
+enum VdfLineKind {
+    Empty,
+    OpenBrace,
+    CloseBrace,
+    Header(String),
+    Scalar { key: String },
+    Unsupported,
+}
+
+fn parse_vdf_line_kind(line: &str) -> VdfLineKind {
+    enum Tok {
+        Open,
+        Close,
+        Str(String),
+    }
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    let mut tokens = Vec::new();
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'/') {
+            break;
+        }
+        match bytes[pos] {
+            b'{' => {
+                tokens.push(Tok::Open);
+                pos += 1;
+            }
+            b'}' => {
+                tokens.push(Tok::Close);
+                pos += 1;
+            }
+            b'"' => {
+                pos += 1;
+                let mut buf = Vec::new();
+                let mut closed = false;
+                while pos < bytes.len() {
+                    let b = bytes[pos];
+                    pos += 1;
+                    match b {
+                        b'"' => {
+                            closed = true;
+                            break;
+                        }
+                        b'\\' => {
+                            let Some(&esc) = bytes.get(pos) else {
+                                return VdfLineKind::Unsupported;
+                            };
+                            pos += 1;
+                            buf.push(match esc {
+                                b'n' => b'\n',
+                                b't' => b'\t',
+                                other => other,
+                            });
+                        }
+                        _ => buf.push(b),
+                    }
+                }
+                if !closed {
+                    return VdfLineKind::Unsupported;
+                }
+                let Ok(s) = String::from_utf8(buf) else {
+                    return VdfLineKind::Unsupported;
+                };
+                tokens.push(Tok::Str(s));
+            }
+            _ => return VdfLineKind::Unsupported,
+        }
+        if tokens.len() > 2 {
+            return VdfLineKind::Unsupported;
+        }
+    }
+    match tokens.as_slice() {
+        [] => VdfLineKind::Empty,
+        [Tok::Open] => VdfLineKind::OpenBrace,
+        [Tok::Close] => VdfLineKind::CloseBrace,
+        [Tok::Str(k)] => VdfLineKind::Header(k.clone()),
+        [Tok::Str(k), Tok::Str(_)] => VdfLineKind::Scalar { key: k.clone() },
+        _ => VdfLineKind::Unsupported,
+    }
+}
+
+fn line_leading_ws(line: &str) -> &str {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    &line[..line.len() - trimmed.len()]
+}
+
+fn line_eol(line: &str) -> &'static str {
+    if line.ends_with("\r\n") {
+        "\r\n"
+    } else if line.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    }
+}
+
+fn find_vdf_object_span(
+    lines: &[&str],
+    target_path: &[&str],
+) -> Result<Option<(usize, usize, usize)>, CompatMappingError> {
+    let mut stack: Vec<(String, usize, usize)> = Vec::new();
+    let mut pending_header: Option<(String, usize)> = None;
+    let mut matches: Vec<(usize, usize, usize)> = Vec::new();
+
+    for (idx, &line) in lines.iter().enumerate() {
+        match parse_vdf_line_kind(line) {
+            VdfLineKind::Empty => {}
+            VdfLineKind::Header(key) => {
+                if pending_header.is_some() {
+                    return Err(CompatMappingError::UnexpectedLayout(
+                        "consecutive object headers without opening brace".into(),
+                    ));
+                }
+                pending_header = Some((key, idx));
+            }
+            VdfLineKind::OpenBrace => {
+                let Some((key, hdr_idx)) = pending_header.take() else {
+                    return Err(CompatMappingError::UnexpectedLayout(
+                        "opening brace without preceding section header".into(),
+                    ));
+                };
+                stack.push((key, hdr_idx, idx));
+            }
+            VdfLineKind::CloseBrace => {
+                if pending_header.is_some() {
+                    return Err(CompatMappingError::UnexpectedLayout(
+                        "dangling header before closing brace".into(),
+                    ));
+                }
+                let Some((key, hdr_idx, open_idx)) = stack.pop() else {
+                    return Err(CompatMappingError::UnreadableConfig(
+                        "unmatched closing brace".into(),
+                    ));
+                };
+                if stack.len() + 1 == target_path.len()
+                    && stack
+                        .iter()
+                        .map(|(k, _, _)| k.as_str())
+                        .chain(std::iter::once(key.as_str()))
+                        .zip(target_path.iter().copied())
+                        .all(|(actual, want)| actual.eq_ignore_ascii_case(want))
+                {
+                    matches.push((hdr_idx, open_idx, idx));
+                }
+            }
+            VdfLineKind::Scalar { .. } => {
+                if pending_header.is_some() {
+                    return Err(CompatMappingError::UnexpectedLayout(
+                        "scalar entry immediately after unclosed header".into(),
+                    ));
+                }
+            }
+            VdfLineKind::Unsupported => {
+                return Err(CompatMappingError::UnexpectedLayout(format!(
+                    "unsupported syntax on line {}",
+                    idx + 1
+                )));
+            }
+        }
+    }
+
+    if !stack.is_empty() || pending_header.is_some() {
+        return Err(CompatMappingError::UnreadableConfig(
+            "unclosed VDF section".into(),
+        ));
+    }
+    match matches.as_slice() {
+        [] => Ok(None),
+        [span] => Ok(Some(*span)),
+        _ => Err(CompatMappingError::UnexpectedLayout(format!(
+            "ambiguous duplicate section {}",
+            target_path.join("/")
+        ))),
+    }
+}
+
+fn vdf_app_entry_preserved_except_name(
+    before: &vdf::Obj,
+    after: &vdf::Obj,
+    expected_name: &str,
+) -> bool {
+    let before_other: Vec<_> = before
+        .0
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("name"))
+        .collect();
+    let after_other: Vec<_> = after
+        .0
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("name"))
+        .collect();
+    if before_other != after_other {
+        return false;
+    }
+    let mut names = after
+        .0
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("name"))
+        .map(|(_, v)| v.as_str());
+    names.next() == Some(Some(expected_name)) && names.next().is_none()
+}
+
+fn vdf_compat_map_preserved_except(
+    before: &vdf::Obj,
+    after: &vdf::Obj,
+    app_key: &str,
+    expected: Option<&str>,
+) -> bool {
+    let before_other: Vec<_> = before
+        .0
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case(app_key))
+        .collect();
+    let after_other: Vec<_> = after
+        .0
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case(app_key))
+        .collect();
+    if before_other != after_other {
+        return false;
+    }
+    let after_matches: Vec<_> = after
+        .0
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(app_key))
+        .collect();
+    match expected {
+        None => after_matches.is_empty(),
+        Some(tool_name) => {
+            let [(_, after_val)] = after_matches.as_slice() else {
+                return false;
+            };
+            let Some(after_app) = after_val.as_obj() else {
+                return false;
+            };
+            if let Some(before_app) = before.obj(app_key) {
+                vdf_app_entry_preserved_except_name(before_app, after_app, tool_name)
+            } else {
+                after_app.str("name") == Some(tool_name)
+                    && after_app.0.iter().all(|(k, _)| {
+                        k.eq_ignore_ascii_case("name")
+                            || k.eq_ignore_ascii_case("config")
+                            || k.eq_ignore_ascii_case("priority")
+                    })
+            }
+        }
+    }
+}
+
+fn vdf_steam_preserved_except_compat_app(
+    before: &vdf::Obj,
+    after: &vdf::Obj,
+    section: &[&str],
+    app_key: &str,
+    expected: Option<&str>,
+) -> bool {
+    let Some((&head, tail)) = section.split_first() else {
+        let before_other: Vec<_> = before
+            .0
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("CompatToolMapping"))
+            .collect();
+        let after_other: Vec<_> = after
+            .0
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("CompatToolMapping"))
+            .collect();
+        if before_other != after_other {
+            return false;
+        }
+        let empty = vdf::Obj::default();
+        let before_map = before.obj("CompatToolMapping").unwrap_or(&empty);
+        let after_maps: Vec<_> = after
+            .0
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("CompatToolMapping"))
+            .collect();
+        let [(_, after_val)] = after_maps.as_slice() else {
+            return expected.is_none() && before.obj("CompatToolMapping").is_none() && after_maps.is_empty();
+        };
+        let Some(after_map) = after_val.as_obj() else {
+            return false;
+        };
+        return vdf_compat_map_preserved_except(before_map, after_map, app_key, expected);
+    };
+    if before.0.len() != after.0.len() {
+        return false;
+    }
+    let mut matched = 0usize;
+    for ((bk, bv), (ak, av)) in before.0.iter().zip(after.0.iter()) {
+        if bk != ak {
+            return false;
+        }
+        if bk.eq_ignore_ascii_case(head) {
+            matched += 1;
+            let (Some(bo), Some(ao)) = (bv.as_obj(), av.as_obj()) else {
+                return false;
+            };
+            if !vdf_steam_preserved_except_compat_app(bo, ao, tail, app_key, expected) {
+                return false;
+            }
+        } else if bv != av {
+            return false;
+        }
+    }
+    matched == 1
+}
+
+/// Pure surgical editor for `CompatToolMapping/<app>` inside Steam's `config.vdf`.
+/// Returns `Ok(None)` when the document already matches `tool_name`.
+fn with_compat_tool_mapping(
+    text: &str,
+    app: AppId,
+    tool_name: Option<&str>,
+) -> Result<Option<String>, CompatMappingError> {
+    if let Some(name) = tool_name
+        && !is_valid_compat_mapping_value(name)
+    {
+        return Err(CompatMappingError::InvalidToolName(name.to_owned()));
+    }
+    if text.contains('\0') {
+        return Err(CompatMappingError::UnreadableConfig(
+            "config.vdf contains NUL byte".into(),
+        ));
+    }
+    let (bom, body) = match text.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", text),
+    };
+    let before = vdf::parse(body)
+        .map_err(|e| CompatMappingError::UnreadableConfig(e.to_string()))?;
+    if before.path(STEAM_CONFIG_PATH).is_none() {
+        return Err(CompatMappingError::UnreadableConfig(
+            "missing InstallConfigStore/Software/Valve/Steam section".into(),
+        ));
+    }
+
+    let app_key = app.to_string();
+    let app_path = [
+        "InstallConfigStore",
+        "Software",
+        "Valve",
+        "Steam",
+        "CompatToolMapping",
+        app_key.as_str(),
+    ];
+    let existing_app = before.path(&app_path);
+    match tool_name {
+        None if existing_app.is_none() => return Ok(None),
+        Some(want) => {
+            if let Some(obj) = existing_app {
+                let name_matches: Vec<_> = obj
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("name"))
+                    .collect();
+                if name_matches.len() == 1 && name_matches[0].1.as_str() == Some(want) {
+                    return Ok(None);
+                }
+            }
+        }
+        None => {}
+    }
+
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let Some((steam_hdr, steam_open, steam_close)) =
+        find_vdf_object_span(&lines, STEAM_CONFIG_PATH)?
+    else {
+        return Err(CompatMappingError::UnreadableConfig(
+            "missing Steam section span".into(),
+        ));
+    };
+    let nl = match line_eol(lines[steam_open]) {
+        "" => "\n",
+        other => other,
+    };
+    let steam_indent = line_leading_ws(lines[steam_hdr]);
+    let indent_unit = if steam_indent.contains('\t') || steam_indent.is_empty() {
+        "\t"
+    } else if steam_indent.len() >= 3 && steam_indent.len() % 3 == 0 {
+        &steam_indent[..steam_indent.len() / 3]
+    } else {
+        "\t"
+    };
+
+    let mut out: Vec<String> = lines.iter().map(|l| (*l).to_owned()).collect();
+    let map_span = find_vdf_object_span(&lines, COMPAT_MAPPING_PATH)?;
+    let app_span = find_vdf_object_span(&lines, &app_path)?;
+
+    match tool_name {
+        None => {
+            let Some((hdr, _open, close)) = app_span else {
+                return Err(CompatMappingError::UnexpectedLayout(format!(
+                    "could not locate CompatToolMapping/{app_key} block"
+                )));
+            };
+            out.drain(hdr..=close);
+        }
+        Some(want) => {
+            let priority = if app == 0 { "75" } else { "250" };
+            if let Some((app_hdr, app_open, app_close)) = app_span {
+                let mut name_lines = Vec::new();
+                let mut nested_depth = 0usize;
+                for idx in (app_open + 1)..app_close {
+                    match parse_vdf_line_kind(lines[idx]) {
+                        VdfLineKind::OpenBrace => nested_depth += 1,
+                        VdfLineKind::CloseBrace => nested_depth = nested_depth.saturating_sub(1),
+                        VdfLineKind::Scalar { key, .. }
+                            if nested_depth == 0 && key.eq_ignore_ascii_case("name") =>
+                        {
+                            name_lines.push(idx);
+                        }
+                        _ => {}
+                    }
+                }
+                match name_lines.as_slice() {
+                    [idx] => {
+                        let indent = line_leading_ws(lines[*idx]);
+                        let eol = match line_eol(lines[*idx]) {
+                            "" => nl,
+                            other => other,
+                        };
+                        out[*idx] = format!("{indent}\"name\"\t\t\"{want}\"{eol}");
+                    }
+                    [] => {
+                        let app_indent = line_leading_ws(lines[app_hdr]);
+                        let field_indent = format!("{app_indent}{indent_unit}");
+                        out.insert(
+                            app_open + 1,
+                            format!("{field_indent}\"name\"\t\t\"{want}\"{nl}"),
+                        );
+                    }
+                    _ => {
+                        return Err(CompatMappingError::UnexpectedLayout(format!(
+                            "duplicate name entries in CompatToolMapping/{app_key}"
+                        )));
+                    }
+                }
+            } else if let Some((map_hdr, _map_open, map_close)) = map_span {
+                let map_indent = line_leading_ws(lines[map_hdr]);
+                let app_indent = format!("{map_indent}{indent_unit}");
+                let field_indent = format!("{app_indent}{indent_unit}");
+                let block = format!(
+                    "{app_indent}\"{app_key}\"{nl}\
+                     {app_indent}{{{nl}\
+                     {field_indent}\"name\"\t\t\"{want}\"{nl}\
+                     {field_indent}\"config\"\t\t\"\"{nl}\
+                     {field_indent}\"priority\"\t\t\"{priority}\"{nl}\
+                     {app_indent}}}{nl}"
+                );
+                out.insert(map_close, block);
+            } else {
+                let map_indent = format!("{steam_indent}{indent_unit}");
+                let app_indent = format!("{map_indent}{indent_unit}");
+                let field_indent = format!("{app_indent}{indent_unit}");
+                let block = format!(
+                    "{map_indent}\"CompatToolMapping\"{nl}\
+                     {map_indent}{{{nl}\
+                     {app_indent}\"{app_key}\"{nl}\
+                     {app_indent}{{{nl}\
+                     {field_indent}\"name\"\t\t\"{want}\"{nl}\
+                     {field_indent}\"config\"\t\t\"\"{nl}\
+                     {field_indent}\"priority\"\t\t\"{priority}\"{nl}\
+                     {app_indent}}}{nl}\
+                     {map_indent}}}{nl}"
+                );
+                out.insert(steam_close, block);
+            }
+        }
+    }
+
+    let new_text = format!("{bom}{}", out.concat());
+    let reparsed = vdf::parse(new_text.strip_prefix('\u{feff}').unwrap_or(&new_text))
+        .map_err(|e| CompatMappingError::UnexpectedLayout(format!("edit produced invalid VDF: {e}")))?;
+    if !vdf_steam_preserved_except_compat_app(
+        &before,
+        &reparsed,
+        STEAM_CONFIG_PATH,
+        &app_key,
+        tool_name,
+    ) {
+        return Err(CompatMappingError::UnexpectedLayout(
+            "edit verification failed: unrelated sections or app overrides would change".into(),
+        ));
+    }
+    Ok(Some(new_text))
+}
+
+/// Why a game's configured compatibility tool could not be resolved on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingToolReason {
+    /// The configured tool name is not installed in any compatibility tool directory.
+    NotInstalled,
+    /// The configured tool name is malformed or unsafe.
+    InvalidName,
+    /// The tool registration or folder exists on disk, but its declared executable is missing or invalid.
+    ExecutableMissing,
+}
+
+/// Structured, recoverable fail-closed diagnostic emitted when a game's
+/// configured compatibility tool is missing, uninstalled, or broken on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingToolDiagnostic {
+    pub app_id: AppId,
+    pub configured_name: String,
+    pub is_per_game_override: bool,
+    pub reason: MissingToolReason,
+    /// Recommended recoverable fallback tool (if a valid Proton tool is installed).
+    /// Callers must surface this as a fallback option rather than silently running it.
+    pub fallback: Option<CompatTool>,
+    /// Currently available compatibility tool internal names discovered on disk.
+    pub available_tools: Vec<String>,
+}
+
+impl std::fmt::Display for MissingToolDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let scope = if self.is_per_game_override {
+            format!("per-game compatibility tool override for app {}", self.app_id)
+        } else {
+            "global default compatibility tool".to_owned()
+        };
+        let detail = match self.reason {
+            MissingToolReason::NotInstalled => "is not installed or has been removed from disk",
+            MissingToolReason::InvalidName => "is invalid",
+            MissingToolReason::ExecutableMissing => "is missing its executable on disk",
+        };
+        write!(f, "Configured {scope} '{}' {detail}.", self.configured_name)?;
+        if let Some(fb) = &self.fallback {
+            write!(f, " Recoverable fallback available: '{}' ({}).", fb.display, fb.name)
+        } else {
+            f.write_str(" No fallback Proton compatibility tool is currently installed.")
+        }
+    }
+}
+
+impl std::error::Error for MissingToolDiagnostic {}
+
+/// Fail-closed error returned by [`CompatToolResolution::into_result`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompatResolutionError {
+    MissingConfigured(MissingToolDiagnostic),
+    NoToolsInstalled { app_id: AppId },
+}
+
+impl std::fmt::Display for CompatResolutionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingConfigured(diag) => std::fmt::Display::fmt(diag, f),
+            Self::NoToolsInstalled { app_id } => {
+                write!(f, "No compatibility tools are installed for app {app_id}.")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CompatResolutionError {}
+
+/// Structured, fail-closed result of resolving the compatibility tool for an app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompatToolResolution {
+    /// Configured per-game override or global default resolved and verified on disk.
+    Configured {
+        tool: CompatTool,
+        configured_name: String,
+        is_per_game_override: bool,
+    },
+    /// No explicit tool was configured; automatic host-architecture Proton default selected.
+    AutoDefault {
+        tool: CompatTool,
+    },
+    /// Configured tool is uninstalled, broken, or invalid on disk (fail-closed).
+    MissingConfigured(MissingToolDiagnostic),
+    /// No tool was configured and no valid Proton compatibility tool is installed.
+    NoToolsInstalled {
+        app_id: AppId,
+    },
+}
+
+impl CompatToolResolution {
+    /// Returns the verified tool ONLY when resolution succeeded cleanly (`Configured`
+    /// or `AutoDefault`). Returns `None` for `MissingConfigured` and `NoToolsInstalled`
+    /// so callers never silently launch with the wrong binary.
+    pub fn resolved_tool(&self) -> Option<&CompatTool> {
+        match self {
+            Self::Configured { tool, .. } | Self::AutoDefault { tool } => Some(tool),
+            Self::MissingConfigured(_) | Self::NoToolsInstalled { .. } => None,
+        }
+    }
+
+    /// Returns the resolved tool when healthy, or the recommended recoverable
+    /// fallback when a configured tool is missing.
+    pub fn fallback_tool(&self) -> Option<&CompatTool> {
+        match self {
+            Self::Configured { tool, .. } | Self::AutoDefault { tool } => Some(tool),
+            Self::MissingConfigured(diag) => diag.fallback.as_ref(),
+            Self::NoToolsInstalled { .. } => None,
+        }
+    }
+
+    /// Returns the structured missing-tool diagnostic when resolution failed closed
+    /// due to an uninstalled, broken, or invalid configured tool.
+    pub fn missing_diagnostic(&self) -> Option<&MissingToolDiagnostic> {
+        match self {
+            Self::MissingConfigured(diag) => Some(diag),
+            _ => None,
+        }
+    }
+
+    pub fn into_result(self) -> Result<CompatTool, CompatResolutionError> {
+        match self {
+            Self::Configured { tool, .. } | Self::AutoDefault { tool } => Ok(tool),
+            Self::MissingConfigured(diag) => Err(CompatResolutionError::MissingConfigured(diag)),
+            Self::NoToolsInstalled { app_id } => {
+                Err(CompatResolutionError::NoToolsInstalled { app_id })
+            }
+        }
+    }
+}
+
+fn has_broken_tool_declaration(root: &Path, dirs: &[PathBuf], configured_name: &str) -> bool {
+    let target_id = arm64_alias_app_id(configured_name).or_else(|| configured_name.parse().ok());
+
+    let libs = dedup_dirs(
+        std::iter::once(root.to_path_buf())
+            .chain(crate::library_folders(root).unwrap_or_default()),
+    );
+    for lib in libs {
+        let apps = lib.join("steamapps");
+        for e in sorted_dir_entries(&apps) {
+            let file = e.file_name().to_string_lossy().to_string();
+            if !(file.starts_with("appmanifest_") && file.ends_with(".acf")) {
+                continue;
+            }
+            let Some(m) = read_vdf(&e.path()) else { continue };
+            let Some(state) = m.obj("AppState") else { continue };
+            let name = state.str("name").unwrap_or_default();
+            let app_id = state
+                .u64("appid")
+                .and_then(|id| AppId::try_from(id).ok())
+                .or_else(|| file.strip_prefix("appmanifest_")?.strip_suffix(".acf")?.parse().ok());
+            let mut internal = match app_id {
+                Some(PROTON_EXPERIMENTAL | PROTON_EXPERIMENTAL_ARM64) => "proton_experimental".to_string(),
+                Some(PROTON_11 | PROTON_11_ARM64) => "proton_11".to_string(),
+                _ => match valve_internal_name(name) {
+                    Some(n) => n,
+                    None => continue,
+                },
+            };
+            let is_arm = matches!(app_id, Some(PROTON_EXPERIMENTAL_ARM64 | PROTON_11_ARM64))
+                || name.to_ascii_lowercase().contains("arm64")
+                || name.to_ascii_lowercase().contains("aarch64");
+            if is_arm {
+                if internal == "proton_experimental" {
+                    internal = "proton-experimental-arm64".into();
+                } else {
+                    internal.push_str("-arm64");
+                }
+            }
+            let matches = internal.eq_ignore_ascii_case(configured_name)
+                || (target_id.is_some() && app_id == target_id);
+            if matches {
+                return true;
+            }
+        }
+    }
+
+    for base in dirs {
+        for e in sorted_dir_entries(base) {
+            let folder = e.path();
+            let Some(folder_name) = folder
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| crate::is_valid_folder_name(n))
+            else {
+                continue;
+            };
+            let vdf_path = folder.join("compatibilitytool.vdf");
+            if std::fs::symlink_metadata(&vdf_path).is_ok() {
+                if let Some(m) = read_vdf_checked(&vdf_path)
+                    && let Some(tools) = m.obj("compatibilitytools").and_then(|c| c.obj("compat_tools"))
+                    && tools.iter().any(|(name, _)| name.eq_ignore_ascii_case(configured_name))
+                {
+                    return true;
+                }
+            } else if folder_name.eq_ignore_ascii_case(configured_name)
+                && folder
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_dir() && !crate::is_symlink_or_reparse(&m))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn diagnose_missing_configured_tool(
+    root: &Path,
+    dirs: &[PathBuf],
+    tools: &[CompatTool],
+    app: AppId,
+    configured_name: &str,
+    is_per_game_override: bool,
+    arm64: bool,
+) -> MissingToolDiagnostic {
+    let reason = if !is_valid_compat_mapping_value(configured_name) {
+        MissingToolReason::InvalidName
+    } else if has_broken_tool_declaration(root, dirs, configured_name) {
+        MissingToolReason::ExecutableMissing
+    } else {
+        MissingToolReason::NotInstalled
+    };
+    let fallback = select_tool(tools.to_vec(), None, arm64);
+    let available_tools = tools.iter().map(|t| t.name.clone()).collect();
+    MissingToolDiagnostic {
+        app_id: app,
+        configured_name: configured_name.to_owned(),
+        is_per_game_override,
+        reason,
+        fallback,
+        available_tools,
+    }
+}
+
+/// Fail-closed compatibility tool resolution for `app` using Steam's
+/// `config.vdf` `CompatToolMapping` and discovered tools on disk.
+pub fn resolve_tool_for(root: &Path, app: AppId) -> CompatToolResolution {
+    resolve_tool_with_override(root, app, None)
+}
+
+/// Fail-closed compatibility tool resolution for `app` with an optional
+/// Aurora per-game override (taking precedence over `config.vdf`).
+pub fn resolve_tool_with_override(
+    root: &Path,
+    app: AppId,
+    override_name: Option<&str>,
+) -> CompatToolResolution {
+    resolve_tool_in(
+        root,
+        compat_tool_dirs(root),
+        app,
+        override_name,
+        cfg!(target_arch = "aarch64"),
+    )
+}
+
+/// Deterministic, directory-scoped fail-closed compatibility tool resolution.
+pub fn resolve_tool_in(
+    root: &Path,
+    dirs: impl IntoIterator<Item = PathBuf>,
+    app: AppId,
+    override_name: Option<&str>,
+    arm64: bool,
+) -> CompatToolResolution {
+    let dir_list = dedup_dirs(dirs);
+    let tools = compat_tools_in(root, dir_list.clone());
+    let configured = override_name
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| (n.to_owned(), true))
+        .or_else(|| mapped_tool(root, app));
+
+    if let Some((configured_name, is_per_game_override)) = configured {
+        if let Some(found) = find_tool(&tools, &configured_name) {
+            if found.is_available_on_disk() {
+                return CompatToolResolution::Configured {
+                    tool: found.clone(),
+                    configured_name,
+                    is_per_game_override,
+                };
+            }
+            return CompatToolResolution::MissingConfigured(MissingToolDiagnostic {
+                app_id: app,
+                configured_name,
+                is_per_game_override,
+                reason: MissingToolReason::ExecutableMissing,
+                fallback: select_tool(
+                    tools
+                        .iter()
+                        .filter(|t| !t.name.eq_ignore_ascii_case(&found.name))
+                        .cloned()
+                        .collect(),
+                    None,
+                    arm64,
+                ),
+                available_tools: tools
+                    .iter()
+                    .filter(|t| t.is_available_on_disk())
+                    .map(|t| t.name.clone())
+                    .collect(),
+            });
+        }
+        return CompatToolResolution::MissingConfigured(diagnose_missing_configured_tool(
+            root,
+            &dir_list,
+            &tools,
+            app,
+            &configured_name,
+            is_per_game_override,
+            arm64,
+        ));
+    }
+
+    match select_tool(tools, None, arm64) {
+        Some(tool) => CompatToolResolution::AutoDefault { tool },
+        None => CompatToolResolution::NoToolsInstalled { app_id: app },
+    }
+}
+
+/// Audit all `CompatToolMapping` entries in `config.vdf` (global `"0"` and all
+/// per-game overrides) and return a structured diagnostic for every missing,
+/// uninstalled, or broken compatibility tool.
+pub fn audit_mapped_tools(root: &Path) -> Vec<MissingToolDiagnostic> {
+    audit_mapped_tools_in(root, compat_tool_dirs(root), cfg!(target_arch = "aarch64"))
+}
+
+/// Deterministic, directory-scoped audit of all `CompatToolMapping` entries in `config.vdf`.
+pub fn audit_mapped_tools_in(
+    root: &Path,
+    dirs: impl IntoIterator<Item = PathBuf>,
+    arm64: bool,
+) -> Vec<MissingToolDiagnostic> {
+    let dir_list = dedup_dirs(dirs);
+    let tools = compat_tools_in(root, dir_list.clone());
+    let mappings = mapped_tools(root);
+    let mut diagnostics = Vec::new();
+    for (app_id, configured_name) in mappings {
+        let is_per_game_override = app_id != 0;
+        let resolved = find_tool(&tools, &configured_name)
+            .is_some_and(CompatTool::is_available_on_disk);
+        if !resolved {
+            diagnostics.push(diagnose_missing_configured_tool(
+                root,
+                &dir_list,
+                &tools,
+                app_id,
+                &configured_name,
+                is_per_game_override,
+                arm64,
+            ));
+        }
+    }
+    diagnostics
 }
 
 /// Whether the player forced a tool on this game in Steam (e.g. Proton for
@@ -2664,6 +3772,605 @@ mod tests {
 
         // Automatic Windows tool selection still picks Proton, never Android runtimes.
         assert_eq!(select_tool(tools, None, true).unwrap().name, "GE-Proton10-34");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p05b_01_discovers_and_deduplicates_builtin_user_wine_cellar_and_system_compat_tools() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "aurora-p05b01-discover-{}-{nonce}",
+            std::process::id()
+        ));
+        let steam_root = root.join("steam");
+        let second_lib = root.join("sdcard-lib");
+        let user_compat = steam_root.join("compatibilitytools.d");
+        let wine_cellar = root.join("wine-cellar");
+        let system_compat = root.join("usr-share-steam").join("compatibilitytools.d");
+
+        // Primary Steam library built-in Proton apps (x86 + ARM64).
+        let apps1 = steam_root.join("steamapps");
+        let proton_exp_x86 = apps1.join("common").join("Proton - Experimental");
+        let proton_exp_arm = apps1.join("common").join("Proton - Experimental ARM64");
+        let proton_11_arm = apps1.join("common").join("Proton 11 ARM64");
+        for dir in [&proton_exp_x86, &proton_exp_arm, &proton_11_arm] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("proton"), b"#!/bin/sh\n# stock-proton\n").unwrap();
+        }
+        std::fs::write(
+            proton_exp_x86.join("toolmanifest.vdf"),
+            r#""manifest" { "require_tool_appid" "4183110" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proton_exp_arm.join("toolmanifest.vdf"),
+            format!(r#""manifest" {{ "require_tool_appid" "{STEAMRT4_ARM64}" }}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            proton_11_arm.join("toolmanifest.vdf"),
+            format!(r#""manifest" {{ "require_tool_appid" "{STEAMRT4_ARM64}" }}"#),
+        )
+        .unwrap();
+
+        let acf_exp_x86 = format!(
+            r#""AppState" {{ "appid" "{PROTON_EXPERIMENTAL}" "name" "Proton - Experimental" "installdir" "Proton - Experimental" }}"#
+        );
+        let acf_exp_arm = format!(
+            r#""AppState" {{ "appid" "{PROTON_EXPERIMENTAL_ARM64}" "name" "Proton - Experimental" "installdir" "Proton - Experimental ARM64" }}"#
+        );
+        let acf_p11_arm = format!(
+            r#""AppState" {{ "appid" "{PROTON_11_ARM64}" "name" "Proton 11.0" "installdir" "Proton 11 ARM64" }}"#
+        );
+        std::fs::write(
+            apps1.join(format!("appmanifest_{PROTON_EXPERIMENTAL}.acf")),
+            &acf_exp_x86,
+        )
+        .unwrap();
+        std::fs::write(
+            apps1.join(format!("appmanifest_{PROTON_EXPERIMENTAL_ARM64}.acf")),
+            &acf_exp_arm,
+        )
+        .unwrap();
+        std::fs::write(
+            apps1.join(format!("appmanifest_{PROTON_11_ARM64}.acf")),
+            &acf_p11_arm,
+        )
+        .unwrap();
+
+        // Secondary Steam library containing a duplicate built-in Proton Experimental ARM64
+        // to prove built-in Proton deduplication across multiple libraries.
+        let apps2 = second_lib.join("steamapps");
+        let dup_proton_arm = apps2.join("common").join("Proton - Experimental ARM64 Dup");
+        std::fs::create_dir_all(&dup_proton_arm).unwrap();
+        std::fs::write(dup_proton_arm.join("proton"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            dup_proton_arm.join("toolmanifest.vdf"),
+            format!(r#""manifest" {{ "require_tool_appid" "{STEAMRT4_ARM64}" }}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            apps2.join(format!("appmanifest_{PROTON_EXPERIMENTAL_ARM64}.acf")),
+            format!(
+                r#""AppState" {{ "appid" "{PROTON_EXPERIMENTAL_ARM64}" "name" "Proton - Experimental" "installdir" "Proton - Experimental ARM64 Dup" }}"#
+            ),
+        )
+        .unwrap();
+        let lib_vdf_path = apps1.join("libraryfolders.vdf");
+        let p1 = steam_root.to_string_lossy().replace('\\', "\\\\");
+        let p2 = second_lib.to_string_lossy().replace('\\', "\\\\");
+        std::fs::write(
+            &lib_vdf_path,
+            format!(
+                "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{p1}\"\n\t}}\n\t\"1\"\n\t{{\n\t\t\"path\"\t\t\"{p2}\"\n\t}}\n}}\n"
+            ),
+        )
+        .unwrap();
+
+        // User ~/.local/share/Steam/compatibilitytools.d/ tools: GE-Proton, Wine Cellar Luxtorpeda, lepton_armada.
+        let user_ge = user_compat.join("GE-Proton10-34");
+        std::fs::create_dir_all(&user_ge).unwrap();
+        std::fs::write(user_ge.join("proton"), b"#!/bin/sh\n# user-ge\n").unwrap();
+        std::fs::write(
+            user_ge.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "GE-Proton10-34" { "install_path" "." "display_name" "GE-Proton10-34 (User)" "from_oslist" "windows" "to_oslist" "linux" } } }"#,
+        )
+        .unwrap();
+
+        let user_lux = user_compat.join("Luxtorpedav76.2.0");
+        std::fs::create_dir_all(&user_lux).unwrap();
+        std::fs::write(user_lux.join("luxtorpeda"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            user_lux.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "luxtorpeda" { "install_path" "." "display_name" "Luxtorpeda" "from_oslist" "windows" "to_oslist" "linux" } } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            user_lux.join("toolmanifest.vdf"),
+            r#""manifest" { "version" "2" "commandline" "/luxtorpeda %verb%" }"#,
+        )
+        .unwrap();
+
+        let user_lepton = user_compat.join("lepton-armada");
+        std::fs::create_dir_all(user_lepton.join("bin")).unwrap();
+        std::fs::write(user_lepton.join("bin").join("lepton-armada"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            user_lepton.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "lepton_armada" { "install_path" "." "display_name" "Lepton (Armada)" "commandline" "/bin/lepton-armada --android %verb%" "from_oslist" "android" "to_oslist" "linux" } } }"#,
+        )
+        .unwrap();
+
+        // Wine Cellar directory: classic tool + bare folder with toolmanifest.vdf commandline.
+        let wc_proton = wine_cellar.join("WC-Proton-9");
+        std::fs::create_dir_all(&wc_proton).unwrap();
+        std::fs::write(wc_proton.join("proton"), b"#!/bin/sh\n").unwrap();
+        let wc_bare_manifest = wine_cellar.join("Bare-ToolManifest-Runner");
+        std::fs::create_dir_all(&wc_bare_manifest).unwrap();
+        std::fs::write(wc_bare_manifest.join("runner"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            wc_bare_manifest.join("toolmanifest.vdf"),
+            r#""manifest" { "version" "2" "commandline" "/runner %verb%" }"#,
+        )
+        .unwrap();
+
+        // System /usr/share/steam/compatibilitytools.d/:
+        // 1. Duplicate GE-Proton10-34 (must be deduplicated; user install wins).
+        let sys_ge_dup = system_compat.join("GE-Proton10-34");
+        std::fs::create_dir_all(&sys_ge_dup).unwrap();
+        std::fs::write(sys_ge_dup.join("proton"), b"#!/bin/sh\n# system-ge\n").unwrap();
+        std::fs::write(
+            sys_ge_dup.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "GE-Proton10-34" { "install_path" "." "display_name" "GE-Proton10-34 (System)" } } }"#,
+        )
+        .unwrap();
+        // 2. Shadow attempt against built-in Valve `proton_experimental` (built-in stock tool must win!).
+        let sys_shadow = system_compat.join("shadow-proton-exp");
+        std::fs::create_dir_all(&sys_shadow).unwrap();
+        std::fs::write(sys_shadow.join("proton"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            sys_shadow.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "proton_experimental" { "install_path" "." "display_name" "Shadow Experimental" } } }"#,
+        )
+        .unwrap();
+        // 3. System-only Boxtron tool (must be discovered).
+        let sys_boxtron = system_compat.join("boxtron");
+        std::fs::create_dir_all(&sys_boxtron).unwrap();
+        std::fs::write(sys_boxtron.join("run-dosbox"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            sys_boxtron.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "boxtron" { "install_path" "." "display_name" "Boxtron" "commandline" "/run-dosbox %verb%" } } }"#,
+        )
+        .unwrap();
+
+        // Pass overlapping / repeated dir entries to verify directory + tool deduplication.
+        let tools = compat_tools_in(
+            &steam_root,
+            [
+                user_compat.clone(),
+                user_compat.clone(),
+                wine_cellar.clone(),
+                system_compat.clone(),
+                system_compat.clone(),
+            ],
+        );
+
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(tools.len(), 9, "expected 9 deduplicated compat tools, got {names:?}");
+
+        // Built-in Proton apps kept intact and deduplicated across libraries.
+        let exp_x86 = find_tool(&tools, "proton_experimental").unwrap();
+        assert_eq!(exp_x86.app_id, Some(PROTON_EXPERIMENTAL));
+        assert_eq!(exp_x86.dir, proton_exp_x86);
+        assert!(!exp_x86.is_arm64());
+
+        let exp_arm = find_tool(&tools, "proton-experimental-arm64").unwrap();
+        assert_eq!(exp_arm.app_id, Some(PROTON_EXPERIMENTAL_ARM64));
+        assert_eq!(exp_arm.dir, proton_exp_arm);
+        assert!(exp_arm.is_arm64());
+
+        let p11 = find_tool(&tools, "proton_11-arm64").unwrap();
+        assert_eq!(p11.app_id, Some(PROTON_11_ARM64));
+
+        // User-installed GE-Proton wins over system duplicate.
+        let ge = find_tool(&tools, "GE-Proton10-34").unwrap();
+        assert_eq!(ge.dir, user_ge);
+        assert_eq!(ge.display, "GE-Proton10-34 (User)");
+
+        // Wine Cellar Luxtorpeda & lepton_armada discovered accurately.
+        let lux = find_tool(&tools, "luxtorpeda").unwrap();
+        assert_eq!(lux.dir, user_lux);
+        assert_eq!(lux.script(), user_lux.join("luxtorpeda"));
+        assert!(lux.is_available_on_disk());
+
+        let lepton = find_tool(&tools, "lepton_armada").unwrap();
+        assert!(lepton.is_android_runtime());
+        assert_eq!(lepton.script(), user_lepton.join("bin").join("lepton-armada"));
+
+        // Wine Cellar tools + system-only Boxtron discovered accurately.
+        let wc = find_tool(&tools, "WC-Proton-9").unwrap();
+        assert!(wc.is_wine_cellar());
+        let bare = find_tool(&tools, "Bare-ToolManifest-Runner").unwrap();
+        assert!(bare.is_wine_cellar());
+        assert_eq!(bare.script(), wc_bare_manifest.join("runner"));
+        let boxtron = find_tool(&tools, "boxtron").unwrap();
+        assert_eq!(boxtron.dir, sys_boxtron);
+        assert_eq!(boxtron.script(), sys_boxtron.join("run-dosbox"));
+
+        // Stock built-in Proton files must remain 100% untouched (zero mutation).
+        assert_eq!(
+            std::fs::read(proton_exp_x86.join("proton")).unwrap(),
+            b"#!/bin/sh\n# stock-proton\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(apps1.join(format!("appmanifest_{PROTON_EXPERIMENTAL}.acf"))).unwrap(),
+            acf_exp_x86
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p05b_02_per_game_compat_override_roundtrip_preserves_unrelated_apps_and_sections() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "aurora-p05b02-override-{}-{nonce}",
+            std::process::id()
+        ));
+        let cfg_dir = root.join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.vdf");
+
+        let base_vdf = concat!(
+            "\u{feff}\"InstallConfigStore\"\r\n",
+            "{\r\n",
+            "\t\"Software\"\r\n",
+            "\t{\r\n",
+            "\t\t\"Valve\"\r\n",
+            "\t\t{\r\n",
+            "\t\t\t\"Steam\"\r\n",
+            "\t\t\t{\r\n",
+            "\t\t\t\t\"AllowDownloadsDuringGameplay\"\t\t\"1\"\r\n",
+            "\t\t\t\t\"CompatToolMapping\"\r\n",
+            "\t\t\t\t{\r\n",
+            "\t\t\t\t\t\"0\"\r\n",
+            "\t\t\t\t\t{\r\n",
+            "\t\t\t\t\t\t\"name\"\t\t\"proton_experimental_arm64\"\r\n",
+            "\t\t\t\t\t\t\"config\"\t\t\"\"\r\n",
+            "\t\t\t\t\t\t\"priority\"\t\t\"75\"\r\n",
+            "\t\t\t\t\t}\r\n",
+            "\t\t\t\t\t\"420\"\r\n",
+            "\t\t\t\t\t{\r\n",
+            "\t\t\t\t\t\t\"name\"\t\t\"GE-Proton10-34\"\r\n",
+            "\t\t\t\t\t\t\"config\"\t\t\"keep-this-config\"\r\n",
+            "\t\t\t\t\t\t\"priority\"\t\t\"250\"\r\n",
+            "\t\t\t\t\t}\r\n",
+            "\t\t\t\t}\r\n",
+            "\t\t\t\t\"apps\"\r\n",
+            "\t\t\t\t{\r\n",
+            "\t\t\t\t\t\"553420\"\r\n",
+            "\t\t\t\t\t{\r\n",
+            "\t\t\t\t\t\t\"LaunchOptions\"\t\t\"FOO=\\\"hello world\\\" %command% --lang=\\\"zh-CN\\\"\"\r\n",
+            "\t\t\t\t\t}\r\n",
+            "\t\t\t\t}\r\n",
+            "\t\t\t\t\"ShaderCacheManager\"\r\n",
+            "\t\t\t\t{\r\n",
+            "\t\t\t\t\t\"EnableShaderManagement\"\t\t\"1\"\r\n",
+            "\t\t\t\t}\r\n",
+            "\t\t\t}\r\n",
+            "\t\t}\r\n",
+            "\t}\r\n",
+            "}\r\n",
+        );
+        std::fs::write(&cfg_path, base_vdf).unwrap();
+
+        // 1. Add a brand-new per-game override for app 553420 -> "luxtorpeda".
+        assert_eq!(set_mapped_tool(&root, 553420, Some("luxtorpeda")), Ok(true));
+        assert_eq!(mapped_tool_override(&root, 553420).as_deref(), Some("luxtorpeda"));
+        assert_eq!(mapped_tool(&root, 553420), Some(("luxtorpeda".into(), true)));
+        assert!(forced_tool(&root, 553420));
+
+        // BOM & CRLF preserved; unrelated apps and sections untouched.
+        let after_add = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(after_add.starts_with('\u{feff}'));
+        assert!(after_add.contains("\r\n"));
+        assert_eq!(mapped_tool_override(&root, 420).as_deref(), Some("GE-Proton10-34"));
+        assert_eq!(
+            mapped_tool_override(&root, 0).as_deref(),
+            Some("proton_experimental_arm64")
+        );
+        assert_eq!(
+            mapped_tools(&root),
+            BTreeMap::from([
+                (0, "proton_experimental_arm64".into()),
+                (420, "GE-Proton10-34".into()),
+                (553420, "luxtorpeda".into()),
+            ])
+        );
+
+        // 2. Writing the identical override is a strict no-op (`Ok(false)`).
+        assert_eq!(set_mapped_tool(&root, 553420, Some("luxtorpeda")), Ok(false));
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), after_add);
+
+        // 3. Updating existing app 420 preserves its custom `"config"` and `"priority"`!
+        assert_eq!(set_mapped_tool(&root, 420, Some("lepton_armada")), Ok(true));
+        let parsed = read_vdf(&cfg_path).unwrap();
+        let app_420 = parsed
+            .path(&[
+                "InstallConfigStore",
+                "Software",
+                "Valve",
+                "Steam",
+                "CompatToolMapping",
+                "420",
+            ])
+            .unwrap();
+        assert_eq!(app_420.str("name"), Some("lepton_armada"));
+        assert_eq!(app_420.str("config"), Some("keep-this-config"));
+        assert_eq!(app_420.str("priority"), Some("250"));
+        assert_eq!(
+            parsed
+                .path(&["InstallConfigStore", "Software", "Valve", "Steam", "apps", "553420"])
+                .and_then(|o| o.str("LaunchOptions")),
+            Some(r#"FOO="hello world" %command% --lang="zh-CN""#)
+        );
+        assert_eq!(
+            parsed
+                .path(&["InstallConfigStore", "Software", "Valve", "Steam", "ShaderCacheManager"])
+                .and_then(|o| o.str("EnableShaderManagement")),
+            Some("1")
+        );
+
+        // 4. Clearing app 553420 removes ONLY 553420; app 420 and global "0" stay intact.
+        assert_eq!(clear_mapped_tool(&root, 553420), Ok(true));
+        assert_eq!(mapped_tool_override(&root, 553420), None);
+        assert_eq!(
+            mapped_tool(&root, 553420),
+            Some(("proton_experimental_arm64".into(), false))
+        );
+        assert!(!forced_tool(&root, 553420));
+        assert_eq!(mapped_tool_override(&root, 420).as_deref(), Some("lepton_armada"));
+        assert_eq!(clear_mapped_tool(&root, 553420), Ok(false));
+
+        // 5. Rejects invalid / injection tool names without mutating config.vdf.
+        let snapshot = std::fs::read(&cfg_path).unwrap();
+        for bad in ["", "  ", " padded ", "../evil", "a/b", "a\\b", "x\" \"injected\" \"1", "bad\nline", "bad\0nul"] {
+            assert!(
+                matches!(
+                    set_mapped_tool(&root, 553420, Some(bad)),
+                    Err(CompatMappingError::InvalidToolName(_))
+                ),
+                "expected InvalidToolName for {bad:?}"
+            );
+        }
+        assert_eq!(std::fs::read(&cfg_path).unwrap(), snapshot);
+
+        // Zero temporary file debris left behind.
+        let dir_entries: Vec<_> = std::fs::read_dir(&cfg_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(dir_entries, vec![std::ffi::OsString::from("config.vdf")]);
+
+        // 6. Creates CompatToolMapping cleanly when Steam section has none yet.
+        let root_no_map = root.join("no-map");
+        std::fs::create_dir_all(root_no_map.join("config")).unwrap();
+        std::fs::write(
+            root_no_map.join("config").join("config.vdf"),
+            "\"InstallConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"CurrentCellID\"\t\t\"14\"\n\t\t\t}\n\t\t}\n\t}\n}\n",
+        )
+        .unwrap();
+        assert_eq!(set_mapped_tool(&root_no_map, 0, Some("proton_11-arm64")), Ok(true));
+        assert_eq!(set_mapped_tool(&root_no_map, 553420, Some("WC-Proton-9")), Ok(true));
+        assert_eq!(mapped_tool_override(&root_no_map, 0).as_deref(), Some("proton_11-arm64"));
+        assert_eq!(mapped_tool_override(&root_no_map, 553420).as_deref(), Some("WC-Proton-9"));
+        let parsed_no_map = read_vdf(&root_no_map.join("config").join("config.vdf")).unwrap();
+        assert_eq!(
+            parsed_no_map
+                .path(STEAM_CONFIG_PATH)
+                .and_then(|s| s.str("CurrentCellID")),
+            Some("14")
+        );
+        assert_eq!(
+            parsed_no_map
+                .path(&[
+                    "InstallConfigStore",
+                    "Software",
+                    "Valve",
+                    "Steam",
+                    "CompatToolMapping",
+                    "0",
+                ])
+                .and_then(|o| o.str("priority")),
+            Some("75")
+        );
+
+        // 7. Missing config.vdf fails closed on write, succeeds as no-op on clear.
+        let root_missing = root.join("missing-cfg");
+        assert!(matches!(
+            set_mapped_tool(&root_missing, 553420, Some("GE-Proton10-34")),
+            Err(CompatMappingError::MissingConfig(_))
+        ));
+        assert_eq!(clear_mapped_tool(&root_missing, 553420), Ok(false));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p05b_07_missing_uninstalled_and_broken_compat_tool_fails_closed_with_recoverable_diagnostic() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "aurora-p05b07-missing-{}-{nonce}",
+            std::process::id()
+        ));
+        let apps = root.join("steamapps");
+        let compat_dir = root.join("compatibilitytools.d");
+        std::fs::create_dir_all(root.join("config")).unwrap();
+
+        // Install built-in Proton Experimental ARM64 (healthy fallback).
+        let exp_arm_dir = apps.join("common").join("ProtonExpArm64");
+        std::fs::create_dir_all(&exp_arm_dir).unwrap();
+        std::fs::write(exp_arm_dir.join("proton"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            exp_arm_dir.join("toolmanifest.vdf"),
+            format!(r#""manifest" {{ "require_tool_appid" "{STEAMRT4_ARM64}" }}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            apps.join(format!("appmanifest_{PROTON_EXPERIMENTAL_ARM64}.acf")),
+            format!(
+                r#""AppState" {{ "appid" "{PROTON_EXPERIMENTAL_ARM64}" "name" "Proton - Experimental" "installdir" "ProtonExpArm64" }}"#
+            ),
+        )
+        .unwrap();
+
+        // Install Wine Cellar Luxtorpeda, GE-Proton10-34, and lepton_armada.
+        let lux_dir = compat_dir.join("Luxtorpedav76.2.0");
+        std::fs::create_dir_all(&lux_dir).unwrap();
+        std::fs::write(lux_dir.join("luxtorpeda"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            lux_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "luxtorpeda" { "install_path" "." "display_name" "Luxtorpeda" } } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            lux_dir.join("toolmanifest.vdf"),
+            r#""manifest" { "version" "2" "commandline" "/luxtorpeda %verb%" }"#,
+        )
+        .unwrap();
+
+        let ge_dir = compat_dir.join("GE-Proton10-34");
+        std::fs::create_dir_all(&ge_dir).unwrap();
+        std::fs::write(ge_dir.join("proton"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            ge_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "GE-Proton10-34" { "install_path" "." "display_name" "GE-Proton 10-34" } } }"#,
+        )
+        .unwrap();
+
+        let lepton_dir = compat_dir.join("lepton-armada");
+        std::fs::create_dir_all(&lepton_dir).unwrap();
+        std::fs::write(lepton_dir.join("lepton"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            lepton_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "lepton_armada" { "install_path" "." "commandline" "/lepton --android %verb%" "from_oslist" "android" } } }"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("config").join("config.vdf"),
+            "\"InstallConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"CompatToolMapping\"\n\t\t\t\t{\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n",
+        )
+        .unwrap();
+        assert_eq!(set_mapped_tool(&root, 553420, Some("luxtorpeda")), Ok(true));
+        assert_eq!(set_mapped_tool(&root, 420, Some("GE-Proton10-34")), Ok(true));
+
+        // 1. Healthy state: both apps resolve cleanly.
+        let healthy = resolve_tool_in(&root, [compat_dir.clone()], 553420, None, true);
+        assert!(matches!(
+            &healthy,
+            CompatToolResolution::Configured {
+                tool,
+                configured_name,
+                is_per_game_override: true,
+            } if tool.name == "luxtorpeda" && configured_name == "luxtorpeda"
+        ));
+        assert_eq!(healthy.resolved_tool().unwrap().name, "luxtorpeda");
+        assert!(healthy.missing_diagnostic().is_none());
+        assert!(audit_mapped_tools_in(&root, [compat_dir.clone()], true).is_empty());
+
+        // 2. Uninstall Luxtorpeda completely from disk -> fail-closed MissingConfigured(NotInstalled).
+        let cached_lux = healthy.resolved_tool().unwrap().clone();
+        std::fs::remove_dir_all(&lux_dir).unwrap();
+        assert!(!cached_lux.is_available_on_disk());
+        assert_eq!(
+            cached_lux.verify_on_disk(553420, true).unwrap_err().reason,
+            MissingToolReason::ExecutableMissing
+        );
+
+        let missing_res = resolve_tool_in(&root, [compat_dir.clone()], 553420, None, true);
+        assert!(missing_res.resolved_tool().is_none(), "must fail closed and never silently run wrong binary");
+        let diag = missing_res.missing_diagnostic().expect("must emit structured MissingToolDiagnostic");
+        assert_eq!(diag.app_id, 553420);
+        assert_eq!(diag.configured_name, "luxtorpeda");
+        assert!(diag.is_per_game_override);
+        assert_eq!(diag.reason, MissingToolReason::NotInstalled);
+        assert_eq!(
+            diag.fallback.as_ref().map(|t| t.name.as_str()),
+            Some("proton-experimental-arm64")
+        );
+        assert!(diag.available_tools.iter().any(|t| t == "proton-experimental-arm64"));
+        let msg = diag.to_string();
+        assert!(msg.contains("luxtorpeda") && msg.contains("553420") && msg.contains("Recoverable fallback"));
+        assert!(matches!(
+            missing_res.into_result(),
+            Err(CompatResolutionError::MissingConfigured(_))
+        ));
+
+        // 3. Partial uninstall / broken executable: remove ONLY GE-Proton10-34/proton.
+        std::fs::remove_file(ge_dir.join("proton")).unwrap();
+        let broken_res = resolve_tool_in(&root, [compat_dir.clone()], 420, None, true);
+        assert!(broken_res.resolved_tool().is_none());
+        let broken_diag = broken_res.missing_diagnostic().unwrap();
+        assert_eq!(broken_diag.configured_name, "GE-Proton10-34");
+        assert_eq!(broken_diag.reason, MissingToolReason::ExecutableMissing);
+        assert_eq!(
+            broken_diag.fallback.as_ref().map(|t| t.name.as_str()),
+            Some("proton-experimental-arm64")
+        );
+
+        // 4. Explicit Aurora per-game override fails closed on missing or invalid name.
+        let invalid_res = resolve_tool_in(&root, [compat_dir.clone()], 999, Some("../evil"), true);
+        assert!(invalid_res.resolved_tool().is_none());
+        let invalid_diag = invalid_res.missing_diagnostic().unwrap();
+        assert_eq!(invalid_diag.reason, MissingToolReason::InvalidName);
+        assert!(invalid_diag.is_per_game_override);
+
+        // 5. Missing global default ("0") reports is_per_game_override == false for unpinned apps,
+        //    while pinned healthy apps still resolve cleanly.
+        assert_eq!(set_mapped_tool(&root, 0, Some("Removed-Global-Proton")), Ok(true));
+        assert_eq!(set_mapped_tool(&root, 777, Some("proton-experimental-arm64")), Ok(true));
+        let global_missing = resolve_tool_in(&root, [compat_dir.clone()], 888, None, true);
+        assert!(global_missing.resolved_tool().is_none());
+        let global_diag = global_missing.missing_diagnostic().unwrap();
+        assert_eq!(global_diag.configured_name, "Removed-Global-Proton");
+        assert!(!global_diag.is_per_game_override);
+        assert_eq!(
+            global_diag.fallback.as_ref().map(|t| t.name.as_str()),
+            Some("proton-experimental-arm64")
+        );
+        let pinned_healthy = resolve_tool_in(&root, [compat_dir.clone()], 777, None, true);
+        assert_eq!(
+            pinned_healthy.resolved_tool().map(|t| t.name.as_str()),
+            Some("proton-experimental-arm64")
+        );
+
+        // 6. Audit catches all 3 stale mappings (0, 420, 553420) and skips healthy 777.
+        let audited = audit_mapped_tools_in(&root, [compat_dir.clone()], true);
+        let audited_ids: Vec<(AppId, MissingToolReason)> =
+            audited.iter().map(|d| (d.app_id, d.reason)).collect();
+        assert_eq!(
+            audited_ids,
+            vec![
+                (0, MissingToolReason::NotInstalled),
+                (420, MissingToolReason::ExecutableMissing),
+                (553420, MissingToolReason::NotInstalled),
+            ]
+        );
+
+        // 7. Zero valid Proton tools installed -> fallback is None; unconfigured app -> NoToolsInstalled.
+        std::fs::remove_dir_all(&exp_arm_dir).unwrap();
+        let no_fb = resolve_tool_in(&root, [compat_dir.clone()], 553420, None, true);
+        let no_fb_diag = no_fb.missing_diagnostic().unwrap();
+        assert!(no_fb_diag.fallback.is_none(), "Android runtime must not be suggested as Windows Proton fallback");
+        assert!(no_fb_diag.to_string().contains("No fallback Proton"));
+
+        let empty_root = root.join("empty");
+        std::fs::create_dir_all(&empty_root).unwrap();
+        assert_eq!(
+            resolve_tool_in(&empty_root, std::iter::empty::<PathBuf>(), 553420, None, true),
+            CompatToolResolution::NoToolsInstalled { app_id: 553420 }
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
