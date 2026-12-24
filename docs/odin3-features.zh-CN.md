@@ -940,7 +940,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P09a.09 | Vela · 实际补帧 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-23 qa-dsh23 实机 BLOCKED：仅只读 fg=false，未 apply（非 PASS/FAIL） |
 | P09a.10 | Vela · 全局暂停恢复 | 通过 | [Wave 56 实机回填（qa-dsh43）](odin3-game-mode.zh-CN.md#wave-56-实机回填qa-dsh43-vela-p09a040510) · 2026-12-24 qa-dsh43 在 aurora.wave53 原装 Vela 系统页「暂停所有游戏的 Vela」：ui_settings.json paused_all false→true→false，live sr=cunny,in_res=600p→off→cunny,in_res=600p，daemon active_clients 1→0→1，jobs 停增后复增；PASS。 |
 | P09a.11 | Vela · 重置 | 通过 | [Wave 56 实机回填（qa-dsh47）](odin3-game-mode.zh-CN.md#wave-56-实机回填qa-dsh47-p09a11) · 2026-12-24 qa-dsh47 在 aurora.wave55 原装 Vela 超分页先启用 CuNNy（npu_extra/553420 sr=cunny）→系统页「重置此游戏」→「确认重置」：npu_extra/553420 消失、npusr.ini sr=off、npufg.ini fg=0，邻游 live/gamecfg/npu 根 digest 未变、localconfig 前后 4104b043…；仅实机行为 PASS，离线 v2 gate 未宣 PASS。 |
-| P09a.12 | Vela · 仅修复目标窗口 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-23 qa-dsh24 实机 BLOCKED：已打开真 Vela 面板但无目标窗口控件，未执行 window_fix（非 PASS/FAIL） |
+| P09a.12 | Vela · 仅修复目标窗口 | 通过 | [Wave 70 实机回填：qa-dsh80 P09a.12](odin3-game-mode.zh-CN.md#wave-70-实机回填qa-dsh80-p09a12) · 2026-12-24 lead 接受 qa-dsh80（aurora.wave70）：3447040 有 kit、appcfg resolution_override 1280x720→Default（0.66s）；210970/553420 阴性未变、六树全量还原；红线38/38 ALL_OK；P09a.12 仅实机行为 PASS。 |
 | P09b.01 | Vela · NPU就绪状态 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | P09b.02 | Vela · 自动功耗模式显示 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | P09b.03 | Vela · 功耗切换联动 | 通过 | [Wave 20 块 C 实机大考](odin3-game-mode.zh-CN.md#wave-20-块-c-实机大考) · `aurora.wave20` 实机显式确认 Vela `set_npu_power_mode ["perf",null]` 切换性能档并还原 `["auto",null]`，全程 `/run/vela-npu/power/` 零写入。 |

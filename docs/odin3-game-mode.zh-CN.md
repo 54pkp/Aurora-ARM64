@@ -1520,11 +1520,29 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 - **关键观察**：Sora 3447040 写入临时 `appcfg resolution_override=1280x720` 后启动 0.4s 即 `launch_failure`，删 appcfg 回基线后同；localconfig LaunchOptions=`~/.local/share/vela/bin/vela-launch /usr/libexec/armada/armada-game-launch %command%`，而 `odin_wrapper::known_wrapper` / `runtime_config::canonical_safe_wrapper` 只认裸 `vela-launch` 或 `/usr/bin/vela-launch`（无 `~` 展开）→ UNKNOWN。QA58 曾同 baseline localconfig sha `4104b043…` 成功，**原因未定，勿称回归**。P09a.12 只差 Sora 详情路由，未能在预算内移到 Sora tile/详情，未伪造同态证据。
 - 六树 rsync 还原后逐文件读回 same；红线 **33/33 true ALL_OK=true**；DPU/LUT/enc35=0、VDF704/userdata4085/remote421/boot10/prod84/Sway 同；还原 **wave42g PID1240863** focus c46e… clean；**SSoT 仍 723/845**。证据 `D:\Aurora-Tools\qa-evidence\qa-dsh78\SUMMARY.md`。
 
-## Wave 70 合入：Settings Internet 未聚焦类别几何 + portrait 生成的 fallback 别名（已部署，QA pending）
+## Wave 70 合入：Settings Internet 未聚焦类别几何 + portrait 生成的 fallback 别名（已部署，QA79/QA80 已回）
 
 - 按 lead 放行摘 **3 commits**：`adf3c322`→`f5fd1860`、`934c6220`→`95019f07`（父 fcf/aeeaa915，未重摘 fcf；Settings Internet peer schema v2、未聚焦类别静态 CSS+向量与 selected flex transform origin）、`19119cc6`→`a9a9b900`（父 dfceeeab 已合 a1d99892；`crates/model` 精确 `portrait.png?v=2` renderer alias，catalog 仍拒 query）。`5e6b9eef..a9a9b900` = **4 files +169/−31**，无 host 改动；无冲突。
 - slot07 度量仍 **partial**：固定侧栏 **1.092241% ≤1.5**，尾控 **3.961903% 不冻**，旧 Internet/Display 冻结未改；lead 报 `934c6220` 同 SHA 86/86 PASS、render0。slot04 `19119cc6` 仍 partial（lead 12/12 静态，2 Rust 本轮 CI 已实际跑出 2 pass：`art::portrait_slot_tests::renderer_slot_keeps_locales_density_and_exact_generated_alias`、`generated_portrait_fallbacks_follow_modern_and_classic_capsules`）。
 - `w72a` 六门禁全 exit0（gate1 26.33s、gate3 60.48s；余 .40/.52/.79s）；**steam-ui-headless full 86 passed / 0 failed / 0 ignored**（12.06s）；aurora/client compile 121.9s/32.5s；REQUIRED 98/20。
 - 最终 CI：[51493888046](https://github.com/54pkp/Aurora-ARM64/actions/runs/51493888046)（head `a9a9b900`）双绿：`linux-arm64-tests` job `159136069526`（aurora **4241 passed; 0 failed; 2 ignored; 360 filtered out** 92.72s，含上述 2 个 portrait 测试 ok；client **563 passed; 0 failed; 664 filtered out** 8.82s）、`linux-arm64` job `159136181209`；guest-cache 159136069946 success。
 - 绿色 artifact `Aurora-Linux-aarch64.tar.gz` **43,981,327 B / SHA-256 `d2acf7fd6ae649d17a40e2c3cc0ccf5adfc8ae0cd68e0a5a92ae74fcc939c0bf`**；aurora **91,089,352 B / SHA-256 `a6a42529973b8d70dde734954215c38c23d17de257a5da1c16516907c70e9c56`**；host 未改 a080b759…/327,524。
-- 部署/红线：pre 10:51:21 → post 10:51:34 → final 10:51:44；`OLD_WAVE_REFS=0` 后仅 unlink **aurora.wave68**；final fast **aurora.wave42g / aurora.wave69 / aurora.wave70**（无 tmp）；kernel 15700→15722→15744，DPU/LUT/enc35 全 0；VDF704/userdata4085/remote421/boot10/prod84/Sway 同；runner 同 PID 1240863=wave42g；state 全程 Tab/Home focus c46e…；`REDLINE ALL_OK=True`、`EXTRA ALL_EXTRA_OK=True`；disk final **36,026,945,536 B**。**SSoT 仍 723/845**；wave70 QA pending。
+- 部署/红线：pre 10:51:21 → post 10:51:34 → final 10:51:44；`OLD_WAVE_REFS=0` 后仅 unlink **aurora.wave68**；final fast **aurora.wave42g / aurora.wave69 / aurora.wave70**（无 tmp）；kernel 15700→15722→15744，DPU/LUT/enc35 全 0；VDF704/userdata4085/remote421/boot10/prod84/Sway 同；runner 同 PID 1240863=wave42g；state 全程 Tab/Home focus c46e…；`REDLINE ALL_OK=True`、`EXTRA ALL_EXTRA_OK=True`；disk final **36,026,945,536 B**。**SSoT 723→724/845**（lead 接受 QA80 P09a.12）；wave70 QA79/QA80 已回。
+
+## Wave 70 QA 回填：qa-dsh79（wave70；0 新 SSoT）
+
+- qa-dsh79 只选 3 个安全案：**P04a.02 / P04a.03 / P04b.01 全 BLOCKED_NOT_EXECUTED，0 新 PASS/SSoT**。真实 Store `/var/lib/armada-store` root:root **0700**、armada uid1000 无 R/W/X（errno13；权限/mtime 与 QA61 同态）→ 权限门熔断：未打开 Store、未发任何键、UI 动作 0、未建/删 fixture、无 VDF 写入。红线 **37/37 true ALL_OK=true**；还原 **wave42g PID1245758** focus c46e clean。证据 `D:\Aurora-Tools\qa-evidence\qa-dsh79\SUMMARY.md`。
+
+## Wave 70 实机回填：qa-dsh80 P09a.12
+
+- **P09a.12 Vela · 仅修复目标窗口：PASS（lead 已复核接受；SSoT 723→724/845，5 failed / 108 blocked / 8 untested；场景 79/118 不变）**。qa-dsh80 在 `aurora.wave70`（a6a42529…）上：3447040 有 kit 且 `appcfg resolution_override=1280x720`（sha 9c0998b5…）；detail→F2 QAM→Decky tab→Vela 0xd410…→A 后 0.66s，3447040 appcfg resolution_override 1280x720→**Default**（sha 62a8b99e…），Vela 面板「空之轨迹 the 1st / FSR 4 Fast 就绪」。
+- 仅目标：210970.json(Native) sha 0d0eec26…、553420.json(Default) sha 62a8b99e… 全程未变；六树 rsync --delete 全量还原读回 same；红线 **38/38 true ALL_OK=true**；还原 **wave42g PID1253432** focus c46e… clean。证据 `D:\Aurora-Tools\qa-evidence\qa-dsh80\SUMMARY.md`。仅实机行为，未由此推及离线/整条 Vela 范围。
+
+## Wave 71 合入：Settings Internet 中性尾控与测行流 832194c6（已部署，QA pending）
+
+- 按 lead 放行摘 **1 commit**：`832194c6`→`024d2b87`（Use neutral static peer control vectors and measured row flow；直系父 934c6220→95019f07），1 file `settings_peer_capture.rs` **+76/−15**；仅 opt-in `settings-internet-peer` 的中性锁/信号静态向量、average pitch row flow 与 measured layout width ratio，无 host/冻结基线改动，schema v2 不变。
+- lead 度量：**原十行尾控固定 65,340px ROI 3.961903%→1.330506% ≤1.5**；侧栏 1.092241% 逐像素同；第7行仍 3.278% 不单独冻结；旧 Internet/Display 冻结未改。仍 partial，不升 SSoT。lead 报同 SHA 87/87 PASS。
+- `w73a` 六门禁全 exit0（gate1 3.28s、gate3 22.72s；余 .36/.50/.76s）；**steam-ui-headless full 87 passed / 0 failed / 0 ignored**（12.07s）；aurora/client compile 2.7s/1.5s；REQUIRED 98/20。
+- 最终 CI：[51496287617](https://github.com/54pkp/Aurora-ARM64/actions/runs/51496287617)（head `024d2b87`）双绿：`linux-arm64-tests` job `159143901901`（aurora **4241 passed; 0 failed; 2 ignored; 360 filtered out** 92.49s；client **563 passed; 0 failed; 664 filtered out** 8.67s）、`linux-arm64` job `159144013293`；guest-cache 159143902347 success。
+- 绿色 artifact `Aurora-Linux-aarch64.tar.gz` **43,981,410 B / SHA-256 `442a641be6038d9e64e0965aab51c2315c7db1f02c3986d2f76e28d5dc910415`**；aurora **91,089,352 B / SHA-256 `c53f9d5d418f1aa89ce0a653f49a9bc048c7dd3e575fe2cfdba59e51191f0a1e`**；host 未改 a080b759…/327,524。
+- 部署/红线：pre 11:10:04 → post 11:10:15 → final 11:10:26；`OLD_WAVE_REFS=0` 后仅 unlink **aurora.wave69**；final fast **aurora.wave42g / aurora.wave70 / aurora.wave71**（无 tmp）；kernel 15561→15583→15605，DPU/LUT/enc35 全 0；VDF704/userdata4085/remote421/boot10/prod84/Sway 同；runner 同 PID 1253432=wave42g；state 全程 Tab/Home focus c46e…；`REDLINE ALL_OK=True`、`EXTRA ALL_EXTRA_OK=True`；disk final **36,091,494,400 B**。**SSoT 724/845**；wave71 QA pending。
