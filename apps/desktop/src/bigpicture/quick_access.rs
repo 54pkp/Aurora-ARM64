@@ -43,6 +43,8 @@ mod color;
 mod host_controls;
 #[cfg(target_os = "linux")]
 mod decky;
+#[cfg(any(target_os = "linux", test))]
+mod decky_picker_contract;
 pub(crate) mod framegen_status;
 pub(crate) mod perf_profile;
 mod perf_status;

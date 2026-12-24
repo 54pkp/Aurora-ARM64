@@ -2201,6 +2201,7 @@ fn details(rows: &mut DrawerRows<'_>, plugin: &Plugin, runtime: Result<(), Failu
 
 pub(super) mod native_modal {
     use super::{DrawerRows, Navigation, qa_id, reconnect_button_logical_height, services};
+    use super::super::decky_picker_contract::{self, FileRules};
     use super::loader::standard::HostSafetyPolicy;
     use egui::Id;
     use i18n::t;
@@ -2391,7 +2392,7 @@ pub(super) mod native_modal {
                     // include_folders controls navigation, not the type returned to
                     // a file request (e.g. Armada Store's APK import).
                     let mut stale_selection = false;
-                    if req.selection_type == 1
+                    if decky_picker_contract::accepts_folder(req.selection_type)
                         && modal_row_button(
                             rows,
                             qa_id("decky-picker-select-dir"),
@@ -3216,24 +3217,22 @@ pub(super) mod native_modal {
 
     // Both the initial listing and the final selection use the same constraints.
     // Never return a directory from a file request, or a special filesystem node.
-    fn picker_file_matches(req: &services::FilePickerRequest, name: &str, path: &Path) -> bool {
-        if req.selection_type != 0 || !req.include_files
-            || name.is_empty() || name.chars().any(char::is_control)
-            || (!req.default_hidden && name.starts_with('.'))
-            || path.to_str().is_none()
-            || !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
-        {
-            return false;
+    fn picker_file_rules(req: &services::FilePickerRequest) -> FileRules<'_> {
+        FileRules {
+            selection_type: req.selection_type,
+            include_files: req.include_files,
+            default_hidden: req.default_hidden,
+            allow_all_files: req.allow_all_files,
+            extensions: &req.valid_file_extensions,
         }
-        let ext_ok = req.valid_file_extensions.is_empty()
-            || req.allow_all_files
-            || req.valid_file_extensions.iter().any(|ext| {
-                let clean = ext.trim_start_matches('.');
-                !clean.is_empty()
-                    && path.extension().and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case(clean))
-            });
-        ext_ok && req.file_regex.as_deref().is_none_or(|pat| matches_simple_pattern(name, pat))
+    }
+
+    fn picker_regex_matches(req: &services::FilePickerRequest, name: &str) -> bool {
+        req.file_regex.as_deref().is_none_or(|pat| matches_simple_pattern(name, pat))
+    }
+
+    fn picker_file_matches(req: &services::FilePickerRequest, name: &str, path: &Path) -> bool {
+        picker_file_rules(req).matches(name, path, || picker_regex_matches(req, name))
     }
 
     pub(super) fn validate_picker_folder_selection(
@@ -3241,12 +3240,8 @@ pub(super) mod native_modal {
         current_dir: &Path,
         req: &services::FilePickerRequest,
     ) -> Option<PathBuf> {
-        if req.selection_type != 1 {
-            return None;
-        }
         let canonical = validate_scoped_dir(home_root, current_dir)?;
-        canonical.to_str()?;
-        Some(canonical)
+        decky_picker_contract::folder_matches(req.selection_type, &canonical).then_some(canonical)
     }
 
     pub(super) fn validate_picker_file_selection(
@@ -3260,13 +3255,10 @@ pub(super) mod native_modal {
         }
         let dir = validate_scoped_dir(home_root, current_dir)?;
         let canonical = validate_scoped_path(home_root, &entry.path)?;
-        if canonical != entry.path || canonical.parent()? != dir.as_path()
-            || canonical.file_name()?.to_str()? != entry.name
-            || !picker_file_matches(req, &entry.name, &canonical)
-        {
-            return None;
-        }
-        Some(canonical)
+        picker_file_rules(req).selected(
+            &dir, &entry.name, &entry.path, entry.is_dir, &canonical,
+            || picker_regex_matches(req, &entry.name),
+        ).then_some(canonical)
     }
 
     pub(super) fn list_scoped_entries(
