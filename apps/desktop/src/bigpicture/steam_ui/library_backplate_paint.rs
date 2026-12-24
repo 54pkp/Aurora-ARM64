@@ -878,6 +878,42 @@ mod tests {
     }
 
     #[test]
+    fn library_recent_card_paints_one_stock_pulse_rim_only_for_the_focused_ready_card() {
+        use super::super::super::ui_motion::SteamFocusRingAnim;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0));
+        let card = Rect::from_min_size(pos2(80.0, 70.0), vec2(181.0, 271.5));
+        let trough = SteamFocusRingAnim::at_elapsed(1.0, false);
+        let accessible = SteamFocusRingAnim::at_elapsed(1.0, true);
+        let idle = SteamFocusRingAnim::at_elapsed(3.0, false);
+        for unit in [1.0, 1.42] {
+            for (focused, rim, alpha) in [
+                (true, Some(trough), Some(61)), (true, Some(accessible), Some(153)),
+                (true, Some(idle), Some(153)), (false, Some(trough), None), (true, None, None),
+            ] {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    paint_recent_card_decorations(ui.painter(), card, unit, RecentCardDecor {
+                        focused, rim, badges: RecentBadgeState::default(), date: None, reserve_date_strip: false,
+                    });
+                });
+                out.textures_delta.clear();
+                let strokes: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => Some(rect),
+                    _ => None,
+                }).collect();
+                assert_eq!(strokes.len(), usize::from(alpha.is_some()), "missing art or unfocused cards must not get an extra rim");
+                if let Some(alpha) = alpha {
+                    let ring = strokes[0];
+                    assert_eq!(ring.rect, card.expand(2.0 * unit));
+                    assert_eq!(ring.stroke_kind, StrokeKind::Outside);
+                    assert!((ring.stroke.width - 2.0 * unit).abs() < 0.001);
+                    assert_eq!(ring.stroke.color.a(), alpha);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fractional_footer_starts_at_first_complete_physical_row() {
         let ctx = egui::Context::default();
         let dpr = 1.42;
