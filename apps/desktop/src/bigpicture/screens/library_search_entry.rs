@@ -8,11 +8,12 @@ use projection::{AppId, FocusAnchor, Owner, PartialStatus, Projection, Scope, So
     library_projection, store_projection, store_source};
 
 use super::{
-    BigPicture, Frame, Page, capsule, global_library_hits_verified, heading,
+    BigPicture, Frame, Page, capsule, global_library_hits_verified,
     search_input_id, shelf_hit, shelf_with_input, store_tile, with_library, with_store,
 };
 use crate::bigpicture::focus::Place;
 use crate::bigpicture::paint::{self, Kind};
+use crate::bigpicture::steam_ui::primitives::sp_section_header;
 use crate::bigpicture::system::family_pin::RestrictedSurface;
 use crate::builtin::store::Store;
 use egui::{Align2, Id, Rect, Ui, pos2, vec2};
@@ -144,14 +145,14 @@ impl Entry {
         let mut focus_candidates: [Option<FocusAnchor>; 2] = [None, None];
         y = tab_end;
         if self.visit.scope == Scope::Friends {
-            heading(ui, f, &mut y, t!("Friends"));
+            section_heading(ui, f, &mut y, t!("Friends"));
             notice(ui, f, &mut y, t!("Unavailable"), false);
         } else if query.is_empty() {
             // An idle query has no provider result, not an empty result set.
             notice(ui, f, &mut y, t!("Type a game's name"), false);
         } else {
             if self.visit.scope.shows(Source::Library) {
-                heading(ui, f, &mut y, t!("Library"));
+                section_heading(ui, f, &mut y, t!("Library"));
                 // Read owner, revision and exact hidden set together. Do
                 // not authorize against one provider image then consult a
                 // different cached/borrowed image during result matching.
@@ -208,7 +209,7 @@ impl Entry {
                 }
             }
             if self.visit.scope.shows(Source::Store) {
-                heading(ui, f, &mut y, t!("Store"));
+                section_heading(ui, f, &mut y, t!("Store"));
                 let fresh = self.visit.fresh_store_slot();
                 let submitted = bp.submitted == query;
                 let (polled, rows) = store_source(self.owner.can_read_store(), || {
@@ -311,6 +312,13 @@ impl Entry {
         bp.page() == Page::Search && !bp.search_osk_open && bp.query_changed.to_bits() == epoch
             && self.visit.current(key, &owner(bp, f), bp.query.trim(), epoch)
     }
+}
+
+fn section_heading(ui: &Ui, f: &Frame, y: &mut f32, title: &str) {
+    let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, *y + 4.0 * f.s),
+        vec2((f.view.width() - 2.0 * f.pad).max(1.0), 34.0 * f.s));
+    sp_section_header(ui.painter(), rect, title, f.s);
+    *y += 58.0 * f.s;
 }
 
 fn notice(ui: &Ui, f: &Frame, y: &mut f32, text: &str, error: bool) {

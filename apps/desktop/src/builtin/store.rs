@@ -812,6 +812,17 @@ impl Store {
         self.front_data()
     }
 
+    /// The native view can retire an earlier generation even when the
+    /// query text returns to the same value before debounce dispatches B.
+    pub(crate) fn search_for_view(&mut self, ctx: &Ctx, query: &str, fresh: bool)
+        -> Option<Result<Vec<Item>, String>>
+    {
+        if fresh {
+            self.tv_search = None;
+        }
+        self.search_for(ctx, query)
+    }
+
     /// Search results for `query` (asked once per new query).
     pub(crate) fn search_for(&mut self, ctx: &Ctx, query: &str) -> Option<Result<Vec<Item>, String>> {
         if !self.sync_locale(ctx) {

@@ -3402,8 +3402,20 @@ impl BigPicture {
                             nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
                             break;
                         }
+                        let leaving_search = self.is_steam_skin() && self.page() == Page::Search;
                         self.back(now);
                         nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
+                        if self.is_steam_skin() && (leaving_search || self.page() == Page::Search) {
+                            // The prior frame's input cannot target either
+                            // the restored result list or the Search parent.
+                            press = false;
+                            submit = false;
+                            dir = None;
+                            (x, y, lt, rt, lb, rb, start) = (false, false, false, false, false, false, false);
+                            stick_scroll = 0.0;
+                            ctx.request_repaint();
+                            break;
+                        }
                     }
                     Press::X => {
                         x = true;
@@ -5543,6 +5555,28 @@ mod layout_tests {
         assert!(bp.query.is_empty() && bp.submitted.is_empty() && bp.library_query.is_empty());
         assert!(!bp.search_osk_open && !bp.library_search_open && bp.asked.is_empty());
         assert!(bp.stack.is_empty() && bp.tab == Tab::Home);
+    }
+
+    #[test]
+    fn search_route_stack_restores_query_scroll_and_result_focus() {
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.tab = Tab::Library;
+        bp.open(Page::Search, 1.0);
+        bp.close_osk();
+        bp.query = "Portal".into();
+        bp.submitted = bp.query.clone();
+        let hit = egui::Id::unique(("bp-search-test-source", 42u32));
+        bp.focus.current = Some(hit);
+        bp.scroller("global-library-hits").pos = 90.0;
+        bp.scroller("page").pos = 40.0;
+        bp.open(Page::Game(42), 2.0);
+        bp.back(3.0);
+        assert_eq!(bp.page(), Page::Search);
+        assert_eq!(bp.query.as_str(), "Portal");
+        assert_eq!(bp.submitted.as_str(), "Portal");
+        assert_eq!(bp.focus.current, Some(hit));
+        assert_eq!(bp.scroller("global-library-hits").pos, 90.0);
+        assert_eq!(bp.scroller("page").pos, 40.0);
     }
 
     #[test]
