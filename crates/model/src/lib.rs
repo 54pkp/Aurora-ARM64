@@ -3238,6 +3238,7 @@ pub mod art {
 
     const ASSETS: &str = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps";
     const PORTRAIT: &str = "library_600x900.jpg";
+    const GENERATED_PORTRAIT: &str = "portrait.png?v=2";
     const SLOTS: [&str; 4] = ["header.jpg", PORTRAIT, "library_hero.jpg", "logo.png"];
     pub const PORTRAIT_STEMS: &[&str] = &["library_600x900", "library_capsule", "game_capsule"];
     // A client-side query, stripped by the image loader. Including the selected
@@ -3270,6 +3271,9 @@ pub mod art {
 
     /// Canonical filename used by the existing renderer for localized art.
     pub fn slot(file: &str) -> &str {
+        // The exact pregenerated CDN fallback is a renderer alias, not a
+        // declared catalog path (which must still reject query strings).
+        if file == GENERATED_PORTRAIT { return PORTRAIT; }
         slot_variant(file).map_or(file, |(role, _)| role)
     }
 
@@ -3512,7 +3516,7 @@ pub mod art {
         if file == "library_600x900.jpg" {
             // These pregenerated assets are vertical, never a cropped header.
             urls.push(portrait_fallback(id));
-            urls.push(format!("{CDN}/{id}/portrait.png?v=2"));
+            urls.push(format!("{CDN}/{id}/{GENERATED_PORTRAIT}"));
         }
         Some((file, urls))
     }
@@ -3568,7 +3572,7 @@ pub mod art {
         capsule_request(id, Some(locale), prefer_2x)
     }
     pub fn portrait_fallback(id: AppId) -> String {
-        format!("{ASSETS}/{id}/portrait.png?v=2")
+        format!("{ASSETS}/{id}/{GENERATED_PORTRAIT}")
     }
     pub fn hero(id: AppId) -> String {
         url(id, "library_hero.jpg")
@@ -3637,6 +3641,49 @@ pub mod art {
         }
         format!("https://community.akamai.steamstatic.com/economy/image/{token}/{size}x{size}")
     }
+    #[cfg(test)]
+    mod portrait_slot_tests {
+        use super::*;
+
+        #[test]
+        fn renderer_slot_keeps_locales_density_and_exact_generated_alias() {
+            for file in ["library_600x900_2x.jpg", "library_capsule_schinese_2x.webp",
+                         "game_capsule_2x_pt-br.png", "library_capsule_english.jpeg"] {
+                assert_eq!(slot(file), PORTRAIT, "{file}");
+            }
+            assert_eq!(slot_variant("library_capsule_schinese_2x.webp"), Some((PORTRAIT, true)));
+            assert_eq!(slot_variant("game_capsule_2x_pt-br.png"), Some((PORTRAIT, true)));
+            assert_eq!(slot("portrait.png?v=2"), PORTRAIT);
+            assert_eq!(slot("header_schinese_2x.png"), "header.jpg");
+            for file in ["portrait.png?v=3", "portrait.png?v=2&x=1", "library_hero_blur.jpg",
+                         "https://example.test/portrait.png?v=2", "library_capsule_schinese_2x.webp?x=1"] {
+                assert_eq!(slot(file), file, "{file}");
+            }
+            assert_eq!(catalog_slot("hashed/library_capsule_schinese_2x.webp"), Some(PORTRAIT));
+            for file in ["portrait.png?v=2", "portrait.png", "hashed/portrait.png?v=2",
+                         "hashed/library_capsule_schinese_2x.webp?x=1", "../library_600x900.jpg"] {
+                assert_eq!(catalog_slot(file), None, "{file}");
+            }
+        }
+
+        #[test]
+        fn generated_portrait_fallbacks_follow_modern_and_classic_capsules() {
+            let request = format!("{ASSETS}/42/{PORTRAIT}{ART_QUERY}schinese");
+            let (role, urls) = candidate_urls_with_slot(&request).unwrap();
+            assert_eq!(role, PORTRAIT);
+            assert_eq!(urls, [
+                format!("{ASSETS}/42/{PORTRAIT}"),
+                format!("{CDN}/42/{PORTRAIT}"),
+                format!("{ASSETS}/42/portrait.png?v=2"),
+                format!("{CDN}/42/portrait.png?v=2"),
+            ]);
+            assert_eq!(urls[2], portrait_fallback(42));
+            for url in urls.iter().skip(2) {
+                assert_eq!(slot(url.rsplit('/').next().unwrap()), role);
+            }
+        }
+    }
+
     #[cfg(test)]
     mod inventory_icon_tests {
         use super::econ;
