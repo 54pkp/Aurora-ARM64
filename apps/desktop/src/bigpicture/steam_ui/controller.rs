@@ -1177,11 +1177,16 @@ mod tests {
         let inner_circles = out.shapes.iter().filter(|sh| {
             matches!(&sh.shape, egui::Shape::Circle(c) if c.fill == controller_calibration_paint::CALIBRATION_INNER_FILL)
         }).count();
+        let dot_halos = out.shapes.iter().filter(|sh| {
+            matches!(&sh.shape, egui::Shape::Circle(c) if c.fill == controller_calibration_paint::CALIBRATION_DOT_HALO)
+        }).count();
         let center_dots = out.shapes.iter().filter(|sh| {
             matches!(&sh.shape, egui::Shape::Circle(c) if c.fill == controller_calibration_paint::CALIBRATION_DOT_FILL)
         }).count();
         assert_eq!(outer_circles, 2);
         assert_eq!(inner_circles, 2);
-        assert_eq!(center_dots, 2);
+        assert_eq!(dot_halos, 2);
+        // Each stick bull's-eye dot paints outer + core `#E0E6EA` circles around `#B6C4CC` halo (2 * 2 = 4).
+        assert_eq!(center_dots, 4);
     }
 }

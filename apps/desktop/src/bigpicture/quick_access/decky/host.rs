@@ -3304,6 +3304,7 @@ mod tests {
         let mut run = |host: &mut Host, y_start: f32, press: bool| {
             let mut nav = None;
             let mut y_after = 0.0_f32;
+            let mut back_rect = None;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
                 focus.begin_drawer(ui, None, press, |_| false, false);
                 let mut rows = DrawerRows {
@@ -3320,6 +3321,8 @@ mod tests {
                 };
                 nav = host.show_prepared(&mut rows, &plugin);
                 y_after = rows.y;
+                // Read inside the active pass (egui 0.37 swaps prev/this_pass at end_pass without clearing this_pass).
+                back_rect = ui.ctx().read_response(qa_id("decky-back")).map(|r| r.interact_rect);
             });
             out.textures_delta.clear();
             let texts: Vec<String> = out
@@ -3330,12 +3333,12 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            (nav, y_after, texts, out.shapes)
+            (nav, y_after, back_rect, texts, out.shapes)
         };
 
-        let (nav, y_after, texts, shapes) = run(&mut host, 6.0, false);
+        let (nav, y_after, back_rect, texts, shapes) = run(&mut host, 6.0, false);
         assert!(nav.is_none());
-        let back_rect = ctx.read_response(qa_id("decky-back")).expect("decky-back button").interact_rect;
+        let back_rect = back_rect.expect("decky-back button");
         assert!(
             back_rect.height() >= 44.0 && back_rect.height() <= 52.0,
             "Steam plugin back button hit height must be in [44, 52], got {}",
@@ -3374,18 +3377,25 @@ mod tests {
         }
 
         // Sticky header stays pinned at viewport.top() even when scrolled (-120px).
-        let (_, _, _, _) = run(&mut host, -120.0, false);
-        let sticky_back = ctx.read_response(qa_id("decky-back")).expect("sticky decky-back").interact_rect;
-        assert!((sticky_back.top() - viewport.top()).abs() < 0.5);
+        let (_, _, sticky_back, _, _) = run(&mut host, -120.0, false);
+        let sticky_back = sticky_back.expect("sticky decky-back");
+        assert!(
+            (sticky_back.top() - viewport.top()).abs() < 0.5,
+            "sticky decky-back must pin at viewport.top()={}, got {}",
+            viewport.top(),
+            sticky_back.top()
+        );
+        assert!((sticky_back.width() - 40.0).abs() < 0.5);
+        assert!(sticky_back.height() >= 44.0 && sticky_back.height() <= 52.0);
 
         // Activating the compact back button returns to the Decky root list.
-        let (nav_back, _, _, _) = run(&mut host, 6.0, true);
+        let (nav_back, _, _, _, _) = run(&mut host, 6.0, true);
         assert!(matches!(nav_back, Some(Navigation::Back)));
 
         // G5 (RE-2): Non-benign bridge fault surfaces as non-squeezing overlay status
         // without changing WebView y_after / fit (constant viewport geometry, zero side gaps!).
         host.bridge = Some(BridgeStatus::BackendUnavailable);
-        let (_, y_with_fault, fault_texts, fault_shapes) = run(&mut host, 6.0, false);
+        let (_, y_with_fault, _, fault_texts, fault_shapes) = run(&mut host, 6.0, false);
         assert!(fault_texts.iter().any(|t| t == bridge_text(BridgeStatus::BackendUnavailable)));
         assert!(
             (y_with_fault - y_after).abs() < 0.5,
@@ -3411,7 +3421,7 @@ mod tests {
         ctx.data_mut(|d| {
             d.remove_temp::<Option<SteamFallbackTextureCache>>(egui::Id::unique(STEAM_FALLBACK_TEX_CTX_KEY));
         });
-        let (_, _, loading_texts, loading_shapes) = run(&mut host, 0.0, false);
+        let (_, _, _, loading_texts, loading_shapes) = run(&mut host, 0.0, false);
         assert!(
             !loading_texts.iter().any(|t| t == t!("Opening plugin…")),
             "Steam loading state must render borderless fallback canvas instead of bare text"
