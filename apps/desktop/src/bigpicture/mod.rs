@@ -2560,7 +2560,9 @@ pub(super) fn merged_decky_live_accessibility(
     acc: &system::accessibility::AccessibilityConfig,
 ) -> (bool, bool, u8) {
     let reduced_motion = prefs.bigpicture_instant_menus || acc.reduced_motion;
-    let high_contrast = prefs.fps_high_contrast || acc.high_contrast;
+    // FPS digits have their own overlay colors; they must never disable
+    // native launcher geometry/material or a Decky interface theme.
+    let high_contrast = acc.high_contrast;
     let prefs_scale_pct = if prefs.bigpicture_scale.is_finite() && prefs.bigpicture_scale > 0.0 {
         (prefs.bigpicture_scale * 100.0).round().clamp(100.0, 150.0) as u8
     } else {
@@ -2718,6 +2720,24 @@ impl BigPicture {
 
     pub(crate) fn compute_scale(&self, ctx: &egui::Context, screen: Rect, user: f32) -> f32 {
         picture_scale(screen, ctx.pixels_per_point(), layout_zoom(ctx), self.system.display_ppi(), user, self.deck_mode())
+    }
+
+    // Diagnostic eligibility snapshot at a real launcher drawing callsite.
+    // Mirrors the protected-route chrome gate and the material admission
+    // gate without claiming either painter/GL callback actually submitted.
+    pub(crate) fn tb0c_qam_gate_snapshot(&self, ctx: &egui::Context, interface_high_contrast: bool) -> (bool, bool) {
+        let launcher_material = self.quick_access.is_some() && quick_access::is_steam_skin(ctx)
+            && !self.in_game() && !interface_high_contrast;
+        let native_qam = self.is_steam_skin() && !self.in_game() && !interface_high_contrast
+            && ctx.viewport_id() == egui::ViewportId::ROOT
+            && matches!(self.page(), Page::Tab(Tab::Home | Tab::Library) | Page::Game(_) | Page::Settings)
+            && self.quick_access.as_ref().is_some_and(quick_access::QuickAccess::ordinary_launcher_chrome)
+            && self.menu.is_none() && self.library_filter_drawer.is_none() && self.game_gear_menu.is_none()
+            && !self.cloud_conflict.is_open() && !self.activate_product.is_open()
+            && !self.pin_modal_open() && !self.is_lock_screen_active()
+            && !self.osk_open() && !self.launch_dialog && !self.guide_chord_sheet
+            && self.shortcut_picker.is_none() && !settings::settings_dropdown_visible(self);
+        (native_qam, launcher_material)
     }
 
     fn is_steam_home_page(&self) -> bool {
@@ -3825,6 +3845,26 @@ impl BigPicture {
             menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale);
         }
         if self.quick_access.is_some() {
+            // Once per process on the first native launcher QAM admission.
+            // The rail is measured separately by the actual Settings renderer.
+            static FIRST_QAM_GATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if self.is_steam_skin() && !self.in_game()
+                && !FIRST_QAM_GATE.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                let (high_contrast, ui_text_scale_pct) = {
+                    let acc = self.settings.ensure_accessibility_loaded();
+                    (acc.high_contrast, acc.ui_text_scale_pct)
+                };
+                let interface_hc = ctx.data(|d| d.get_temp::<bool>(
+                    Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
+                let (native_qam, launcher_material) = self.tb0c_qam_gate_snapshot(&ctx, interface_hc);
+                tracing::info!(frame = ctx.cumulative_frame_nr(), scope = "qam_gate",
+                    standard = !high_contrast && ui_text_scale_pct == 100 && !interface_hc,
+                    acc_high_contrast = high_contrast, ui_text_scale_pct,
+                    fps_high_contrast = f.app.prefs.fps_high_contrast,
+                    native_qam, launcher_material, rail_right_px = ?Option::<f32>::None,
+                    eligibility_only = true, "tb0c_launcher_gates");
+            }
             quick_access::show(self, ui, &mut f, drawer_screen);
         }
         if let Some(mut gear) = self.game_gear_menu.take() {

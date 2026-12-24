@@ -1972,12 +1972,66 @@ mod columns {
             let shell = standard.then(|| super::settings_paint::launcher_shell_metrics(
                 screen, f.view, s, ppp, f.app.prefs.bigpicture_scale,
                 steam_settings_reference_scale(1.0))).flatten();
+            let frame_scale = s;
             let s = shell.map_or(s, |m| m.page_scale);
             let left = f.view.left() + f.pad;
             let top = f.view.top() + 8.0 * s - 88.0 * s * bp.bar_hide;
             let p = ui.painter().clone();
             let steam_layout = steam_skin.then(|| steam_settings_paint_layout(
                 f.view, s, steam_launcher, shell.map(|m| m.rail_scale)));
+            let first_rail_trace = steam_launcher && steam_layout.is_some()
+                && super::settings_paint::claim_first_launcher_rail_trace();
+            if steam_launcher && let Some(layout) = steam_layout
+                && (first_rail_trace || super::settings_paint::launcher_rail_trace_enabled())
+            {
+                let (high_contrast, text_scale_pct) = {
+                    let cfg = bp.settings.ensure_accessibility_loaded();
+                    (cfg.high_contrast, cfg.ui_text_scale_pct)
+                };
+                let decky_high_contrast = ui.ctx().data(|d| d.get_temp::<bool>(
+                    Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
+                let (native_qam, launcher_material) = bp.tb0c_qam_gate_snapshot(ui.ctx(), decky_high_contrast);
+                let fps_high_contrast = f.app.prefs.fps_high_contrast;
+                let calibrated = shell.is_some();
+                let row_height = if calibrated {
+                    super::settings_paint::launcher_rail_row_height(layout.rail_scale, ppp,
+                        steam_skin_settings::MIN_TOUCH_TARGET_PX)
+                } else {
+                    steam_skin_settings::scaled_rail_row_height(layout.rail_scale)
+                };
+                let sample = super::settings_paint::LauncherRailTrace {
+                    screen, view: f.view, ppp, egui_zoom: ui.ctx().zoom_factor(),
+                    user_scale: f.app.prefs.bigpicture_scale, frame_scale, page_scale: s,
+                    high_contrast, text_scale_pct, decky_high_contrast, fps_high_contrast,
+                    native_qam, launcher_material,
+                    standard, calibrated, system_selected: bp.settings.section == SYSTEM,
+                    rail_scale: layout.rail_scale, rail: layout.rail, row_height,
+                };
+                if first_rail_trace {
+                    tracing::info!(frame = ui.ctx().cumulative_frame_nr(), scope = "settings",
+                        standard, acc_high_contrast = high_contrast, ui_text_scale_pct = text_scale_pct,
+                        fps_high_contrast, native_qam, launcher_material,
+                        rail_right_px = (sample.rail.right() - sample.screen.left()) * sample.ppp,
+                        qam_eligibility_only = true, "tb0c_launcher_gates");
+                }
+                if super::settings_paint::claim_launcher_rail_trace(sample) {
+                    tracing::info!(
+                        frame = ui.ctx().cumulative_frame_nr(),
+                        screen = ?sample.screen, view = ?sample.view, ppp = sample.ppp,
+                        egui_zoom = sample.egui_zoom, user_scale = sample.user_scale,
+                        frame_scale = sample.frame_scale, page_scale = sample.page_scale,
+                        high_contrast = sample.high_contrast, text_scale_pct = sample.text_scale_pct,
+                        decky_high_contrast = sample.decky_high_contrast, fps_high_contrast = sample.fps_high_contrast,
+                        native_qam = sample.native_qam, launcher_material = sample.launcher_material,
+                        standard = sample.standard,
+                        calibrated = sample.calibrated, system_selected = sample.system_selected,
+                        rail_scale = sample.rail_scale, rail = ?sample.rail,
+                        rail_right_px = (sample.rail.right() - sample.screen.left()) * sample.ppp,
+                        row_height_px = sample.row_height * sample.ppp,
+                        "settings_launcher_rail_geometry"
+                    );
+                }
+            }
             let body_top = if let Some(layout) = steam_layout {
                 paint_steam_settings_columns(&p, layout);
                 layout.list.top()

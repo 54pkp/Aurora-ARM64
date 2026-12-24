@@ -67,6 +67,73 @@ pub(crate) fn rail_row_height(scale: f32, min_hit: f32) -> f32 {
     (42.0 * scale).max(min_hit)
 }
 
+/// In the calibrated launcher layout the native target minimum is physical
+/// pixels, not egui points. Preserve legacy point floors on every other path.
+pub(crate) fn launcher_rail_row_height(scale: f32, ppp: f32, min_hit_px: f32) -> f32 {
+    let min_hit = if ppp.is_finite() && ppp > 0.0 { min_hit_px / ppp } else { min_hit_px };
+    rail_row_height(scale, min_hit)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LauncherRailTrace {
+    pub(crate) screen: Rect,
+    pub(crate) view: Rect,
+    pub(crate) ppp: f32,
+    pub(crate) egui_zoom: f32,
+    pub(crate) user_scale: f32,
+    pub(crate) frame_scale: f32,
+    pub(crate) page_scale: f32,
+    pub(crate) high_contrast: bool,
+    pub(crate) text_scale_pct: u8,
+    pub(crate) decky_high_contrast: bool,
+    pub(crate) fps_high_contrast: bool,
+    pub(crate) native_qam: bool,
+    pub(crate) launcher_material: bool,
+    pub(crate) standard: bool,
+    pub(crate) calibrated: bool,
+    pub(crate) system_selected: bool,
+    pub(crate) rail_scale: f32,
+    pub(crate) rail: Rect,
+    pub(crate) row_height: f32,
+}
+
+#[derive(Default)]
+struct RailTraceBudget {
+    last: Option<LauncherRailTrace>,
+    emitted: u8,
+}
+
+impl RailTraceBudget {
+    fn claim(&mut self, sample: LauncherRailTrace) -> bool {
+        if self.emitted >= 8 || self.last == Some(sample) { return false; }
+        self.last = Some(sample);
+        self.emitted += 1;
+        true
+    }
+}
+
+/// Only explicitly armed diagnostic processes emit additional geometry.
+/// The normal one-time gate receipt contains no titles or identifiers.
+pub(crate) fn launcher_rail_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("AURORA_SETTINGS_RAIL_TRACE").as_deref()
+        == Some(std::ffi::OsStr::new("1")))
+}
+
+/// One first Settings frame is always recorded; changed samples after that
+/// still require the explicit, bounded diagnostic opt-in.
+pub(crate) fn claim_first_launcher_rail_trace() -> bool {
+    static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn claim_launcher_rail_trace(sample: LauncherRailTrace) -> bool {
+    if !launcher_rail_trace_enabled() { return false; }
+    static BUDGET: std::sync::Mutex<RailTraceBudget> =
+        std::sync::Mutex::new(RailTraceBudget { last: None, emitted: 0 });
+    BUDGET.lock().is_ok_and(|mut budget| budget.claim(sample))
+}
+
 pub(crate) fn rail_row(rail: Rect, top: f32, height: f32) -> Rect {
     Rect::from_min_size(pos2(rail.left(), top), vec2(rail.width(), height))
 }
@@ -676,9 +743,13 @@ fn launcher_rail_is_reference_sized_at_native_and_fractional_density() {
         assert!((rail.right() * ppp - 384.0).abs() < 0.01);
         assert_eq!(rail.right(), pane.left());
         assert!((16.0 * m.rail_scale * ppp - 22.72).abs() < 0.01);
-        let row_height = rail_row_height(m.rail_scale, 44.0);
-        assert!(row_height >= 44.0);
-        assert!((row_height * ppp - 59.64_f32.max(44.0 * ppp)).abs() < 0.01);
+        let row_height = launcher_rail_row_height(m.rail_scale, ppp, 44.0);
+        assert!(row_height * ppp >= 44.0);
+        assert!((row_height * ppp - 59.64).abs() < 0.01);
+        if ppp > 1.42 {
+            let old = rail_row_height(m.rail_scale, 44.0);
+            assert!(old * ppp > 59.64);
+        }
         if ppp == 2.0 {
             let old = launcher_page_scale(1.765 / ppp, Some(1.0 / ppp), 1.0, 1.06) * 1.06;
             assert!((rail_width(view.width(), old) * ppp - 449.016).abs() < 0.01);
@@ -700,6 +771,32 @@ fn launcher_metrics_keep_user_zoom_and_compact_pane_budget() {
     let offscreen = compact.translate(vec2(2500.0, 0.0));
     assert!(launcher_shell_metrics(wide, offscreen, 1.0, 1.0, 1.0, 1.06).is_none());
     assert!(launcher_shell_metrics(wide, wide, 1.0, f32::NAN, 1.0, 1.06).is_none());
+}
+
+#[test]
+fn launcher_rail_trace_budget_deduplicates_and_stops_after_eight() {
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+    let mut sample = LauncherRailTrace {
+        screen: rect, view: rect, ppp: 1.0, egui_zoom: 1.0, user_scale: 1.0,
+        frame_scale: 1.765, page_scale: 1.42 / 1.06, high_contrast: false,
+        text_scale_pct: 100, decky_high_contrast: false, fps_high_contrast: true,
+        native_qam: false, launcher_material: false, standard: true, calibrated: true,
+        system_selected: true, rail_scale: 1.42, rail: columns(rect, 384.0).0, row_height: 59.64,
+    };
+    let mut budget = RailTraceBudget::default();
+    assert!(budget.claim(sample));
+    assert!(!budget.claim(sample));
+    for i in 1..8 {
+        sample.user_scale = 1.0 + i as f32 * 0.05;
+        assert!(budget.claim(sample));
+        assert!(!budget.claim(sample));
+    }
+    sample.standard = false;
+    assert!(!budget.claim(sample));
+    // Magnification is intentional and remains independent of the row floor.
+    let zoomed = launcher_shell_metrics(rect, rect, 1.765 * 1.32, 1.0, 1.32, 1.06).unwrap();
+    assert!(rail_width(rect.width(), zoomed.rail_scale) > 448.0);
+    assert_eq!(rail_row_height(0.25, 44.0), 44.0);
 }
 
 #[test]

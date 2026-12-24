@@ -3525,6 +3525,41 @@ fn game_recording_and_charge_limit_state_transitions_clamp_cleanly() {
 }
 
 #[test]
+fn fps_overlay_contrast_never_suppresses_native_settings_reference() {
+    let ctx = egui::Context::default();
+    let mut bp = BigPicture::default();
+    bp.settings.accessibility_loaded = true;
+    bp.settings.accessibility_cfg = accessibility::AccessibilityConfig::default();
+    let mut prefs = crate::app::Prefs::default();
+    prefs.bigpicture_scale = 1.0;
+    prefs.fps_high_contrast = true;
+    let acc = bp.settings.ensure_accessibility_loaded();
+    assert_eq!(super::super::publish_decky_live_accessibility_keys(&ctx, &prefs, acc).1, false);
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        assert!(settings_reference_accessible(&mut bp, ui));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let metrics = crate::bigpicture::steam_ui::settings_paint::launcher_shell_metrics(
+            screen, screen, 1.765, 1.0, 1.0, steam_settings_reference_scale(1.0),
+        ).unwrap();
+        assert_eq!(steam_rail_width(screen.width(), metrics.rail_scale), 384.0);
+    });
+    out.textures_delta.clear();
+    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_theme_css"), "cached-css".to_owned()));
+    prefs.fps_high_contrast = false;
+    assert!(!super::super::publish_decky_live_accessibility_keys(&ctx, &prefs,
+        bp.settings.ensure_accessibility_loaded()).1);
+    assert_eq!(ctx.data(|d| d.get_temp::<String>(Id::unique("aurora_decky_live_theme_css"))).as_deref(), Some("cached-css"));
+    bp.settings.accessibility_cfg.high_contrast = true;
+    assert!(super::super::publish_decky_live_accessibility_keys(&ctx, &prefs,
+        bp.settings.ensure_accessibility_loaded()).1);
+    assert!(ctx.data(|d| d.get_temp::<String>(Id::unique("aurora_decky_live_theme_css"))).is_none());
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        assert!(!settings_reference_accessible(&mut bp, ui));
+    });
+    out.textures_delta.clear();
+}
+
+#[test]
 fn active_color_pass_plan_loads_accessibility_without_clobbering_merged_decky_keys() {
     let ctx = egui::Context::default();
     let mut settings = SettingsState::default();

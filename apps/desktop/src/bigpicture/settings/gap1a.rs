@@ -858,7 +858,11 @@ pub(super) mod rail {
         };
         let nav_left = rail.left();
         let nav_scale = steam_layout.map_or(s, |layout| layout.rail_scale);
-        let nav_h = if steam_skin {
+        let nav_h = if steam_layout.is_some_and(|layout| layout.calibrated_rail) {
+            crate::bigpicture::steam_ui::settings_paint::launcher_rail_row_height(
+                nav_scale, ui.ctx().pixels_per_point(), steam_skin_settings::MIN_TOUCH_TARGET_PX,
+            )
+        } else if steam_skin {
             steam_skin_settings::scaled_rail_row_height(nav_scale)
         } else {
             (64.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
