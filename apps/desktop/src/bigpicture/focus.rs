@@ -703,6 +703,8 @@ fn nearest_scoped(items: &[Item], from: Item, dir: Dir, same_place_vertical: boo
         if !ahead || gap < -2.0 {
             continue;
         }
+        // Global controls above the page are not side rails. Same-row, vertical and tab-rail navigation remain available.
+        if from.place == Place::Page && r.bottom() < from_rect.top() && super::is_bar_id(it.id) && !super::is_tab_id(it.id) { continue; }
         let score = off + gap.max(0.0) * 0.25 + off_center * 0.05;
         if cross_best.is_none_or(|(b, _)| score < b) {
             cross_best = Some((score, it.id));
@@ -881,6 +883,27 @@ pub fn since(ui: &Ui, start: f64, secs: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retirement_row_horizontal_edges_do_not_select_global_chrome() {
+        let cancel = Id::unique(("bp-manage-uninst-cancel", 553420u32));
+        let confirm = cancel.with("retain");
+        let items = [(super::super::top_bell_id(), 1497., 8., 57., 56., Place::Bar), (super::super::top_avatar_id(), 1842., 8., 64., 56., Place::Bar),
+            (super::super::top_logo_id(), 12., 8., 54., 56., Place::Bar), (cancel, 85., 315., 1750., 95., Place::Page), (confirm, 85., 421., 1750., 95., Place::Page)];
+        let ctx = egui::Context::default();
+        let mut focus = Focus { current: Some(cancel), ..Default::default() };
+        for (dir, target) in [(None,cancel),(Some(Dir::Right),cancel),(Some(Dir::Left),cancel),(Some(Dir::Down),confirm),
+            (Some(Dir::Right),confirm),(Some(Dir::Left),confirm),(Some(Dir::Up),cancel),(Some(Dir::Up),super::super::top_bell_id()),(Some(Dir::Right),super::super::top_avatar_id())] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.,1080.))), ..Default::default() }, |ui| {
+                focus.begin(ui, dir, false);
+                for (id,x,y,w,h,place) in items {
+                    let hit = focus.item(ui, id, Rect::from_min_size(egui::pos2(x,y), egui::vec2(w,h)), ui.clip_rect(), place);
+                    assert_eq!(hit.focused, id == target, "{dir:?}"); assert!(!hit.activated);
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
 
     #[test]
     fn drawer_keeps_a_button_visible_when_status_arrives() {
@@ -1741,6 +1764,8 @@ fn cross_zone_nearest_y_fallback_reaches_short_pane_from_lower_rail_tab() {
     run(Some(Dir::Left));
     assert_eq!(focus.current, Some(content_mid), "lower rail tab must fall back to nearest-Y content row");
     assert!(focus.moved);
+    focus.step(Dir::Right, 1.1);
+    assert_eq!(focus.current, Some(rail_bottom), "a page row can still return to a non-header rail");
 }
 
 #[cfg(test)]
