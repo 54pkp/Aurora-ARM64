@@ -124,7 +124,7 @@ fn title(state: &client::State, id: AppId) -> String {
 enum HoldTag {
     #[cfg(test)]
     Generic,
-    Waiting, Paused, PausedFailure, Failed, Unknown,
+    Waiting, Paused, PausedFailure, Failed, Storage, Legacy, NotReady, ReleaseChanged, Unknown,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -134,8 +134,13 @@ fn hold_tag(reason: &client::download::held::Reason) -> HoldTag {
         Reason::Saved => HoldTag::Waiting,
         Reason::Paused => HoldTag::Paused,
         Reason::PausedFailure(_) => HoldTag::PausedFailure,
-        Reason::Storage(_) | Reason::Transfer(_) => HoldTag::Failed,
-        Reason::Legacy | Reason::NotReady | Reason::ReleaseChanged => HoldTag::Unknown,
+        // Storage may be merely a not-yet-confirmed target or a rejected
+        // review before dispatch. It does not establish a failed download.
+        Reason::Storage(_) => HoldTag::Storage,
+        Reason::Transfer(_) => HoldTag::Failed,
+        Reason::Legacy => HoldTag::Legacy,
+        Reason::NotReady => HoldTag::NotReady,
+        Reason::ReleaseChanged => HoldTag::ReleaseChanged,
     }
 }
 
@@ -149,6 +154,12 @@ impl HoldTag {
             Self::Paused => t!("Paused"),
             Self::PausedFailure => t!("Download failed while paused. Review before resuming."),
             Self::Failed => t!("The last download did not finish."),
+            Self::Storage => return format!("{} · {} · {}", t!("On hold"), t!("Storage"), t!("Unknown")),
+            // These are the provider's existing typed status texts, not
+            // new controls; never return raw storage or transfer strings.
+            Self::Legacy => t!("Original location unverified. Remove this task and choose a library again."),
+            Self::NotReady => t!("Check your connection, game access and pending file operations."),
+            Self::ReleaseChanged => t!("Version changed or skipped. Check automatic updates or choose a new download."),
             Self::Unknown => t!("Unknown"),
         };
         format!("{} · {reason}", t!("On hold"))
@@ -252,6 +263,19 @@ impl ObservedAmount {
     }
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn terminal_label(d: &DownloadStatus) -> &'static str {
+    match (d.phase, d.error.as_deref()) {
+        (Phase::Done, None) => t!("Completed"),
+        (Phase::Failed, Some(text)) if crate::builtin::downloads::cancelled_result(text) =>
+            t!("Download canceled."),
+        (Phase::Failed, _) => t!("The last download did not finish."),
+        // Success and an error are contradictory snapshots; neither is
+        // safe to assert. Raw text is never returned to the settings view.
+        _ => t!("Unknown"),
+    }
+}
+
 #[cfg(test)]
 fn active_value(d: &DownloadStatus, online: bool, rate: &impl Fn(u64) -> String) -> String {
     active_with_hint(d, online, PauseHint::None, rate)
@@ -283,7 +307,9 @@ fn active_observation(
     let net = if no_wire_left { 0 } else { net };
     let disk = if !online || no_disk_left { 0 } else { disk };
     let activity = if d.error.is_some() {
-        t!("The last download did not finish.").to_owned()
+        // A normal nonterminal producer tick has no error; the result event
+        // transitions to Failed. Never invent a terminal status here.
+        t!("Unknown").to_owned()
     } else if d.phase == Phase::Finishing {
         t!("Finishing…").to_owned()
     } else if let Some(label) = hint.label() {
@@ -339,13 +365,14 @@ fn project_with_mode(
 
     // A local verification is independent of the single transfer worker.
     // A stale nonterminal record alone does not prove an active download.
-    let mut verifying: Vec<_> = state.downloads.values().filter(|d| d.verifying()).collect();
+    let mut verifying: Vec<_> = state.downloads.iter()
+        .filter_map(|(&id, d)| (id != 0 && id == d.app_id && d.verifying()).then_some(d)).collect();
     verifying.sort_unstable_by_key(|d| d.app_id);
     if let Some(WorkerView { id, pause }) = worker {
         visible.insert(id);
         let status = state.downloads.get(&id);
         let conflict = held.contains_key(&id) || state.download_queue.contains(&id)
-            || status.is_some_and(|d| d.app_id != id
+            || status.is_some_and(|d| d.app_id != id || d.error.is_some()
                 || matches!(d.phase, Phase::Queued | Phase::Done | Phase::Failed | Phase::Verifying));
         worker_conflict |= conflict;
         // A transient queue/held/worker disagreement cannot prove which
@@ -378,21 +405,23 @@ fn project_with_mode(
     for (id, tag) in suspended.into_iter().take(LIMIT) {
         out.push(info(title(state, id), tag.label()));
     }
-    let mut results: Vec<_> = state.downloads.values()
-        .filter(|d| matches!(d.phase, Phase::Done | Phase::Failed) && visible.insert(d.app_id)).collect();
+    let mut results: Vec<_> = state.downloads.iter()
+        .filter_map(|(&id, d)| (id != 0 && id == d.app_id
+            && matches!(d.phase, Phase::Done | Phase::Failed) && visible.insert(id)).then_some(d))
+        .collect();
     results.sort_unstable_by_key(|d| d.app_id);
     // A history result is not needed to describe a pending catalog and
     // could look like a new success before current-session readiness.
     if mode == SnapshotMode::Ready {
         for d in results.into_iter().take(LIMIT) {
             // Never echo a provider's raw error, URL, install path, or notes.
-            let value = if d.phase == Phase::Done && d.error.is_none() { t!("Completed") }
-                else { t!("The last download did not finish.") };
-            out.push(info(title(state, d.app_id), value));
+            out.push(info(title(state, d.app_id), terminal_label(d)));
         }
     }
-    let unresolved = worker_conflict || state.downloads.values().any(|d| d.app_id == 0 || !visible.contains(&d.app_id))
-        || state.download_queue.contains(&0) || held.contains_key(&0);
+    let unresolved = worker_conflict || state.downloads.iter().any(|(&id, d)| {
+        id == 0 || id != d.app_id || !visible.contains(&id)
+            || (d.error.is_some() && d.phase != Phase::Failed)
+    }) || state.download_queue.contains(&0) || held.contains_key(&0);
     let status = if mode == SnapshotMode::CatalogPending {
             if unresolved { format!("{} · {}", t!("Loading…"), t!("Unknown")) }
             else { t!("Loading…").to_owned() }
@@ -616,7 +645,10 @@ mod tests {
         }
         assert_eq!(hold_tag(&Reason::Saved), HoldTag::Waiting);
         assert_eq!(hold_tag(&Reason::Paused), HoldTag::Paused);
-        assert_eq!(hold_tag(&Reason::NotReady), HoldTag::Unknown);
+        assert_eq!(hold_tag(&Reason::NotReady), HoldTag::NotReady);
+        let storage = hold_tag(&Reason::Storage("private/path".into()));
+        assert_eq!(storage, HoldTag::Storage);
+        assert!(!storage.label().contains(t!("The last download did not finish.")));
     }
 
     #[test]
@@ -890,6 +922,77 @@ mod tests {
         state.apply(&client::Event::Link(client::Link::Online));
         let rows = super::read(&downloads, &state, false);
         assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Loading…"))]);
+    }
+
+
+    #[test]
+    fn storage_gate_is_not_a_failed_transfer_and_distinct_holds_are_localized() {
+        let storage = HoldTag::Storage.label();
+        assert!(storage.contains(t!("On hold")) && storage.contains(t!("Storage")) && storage.contains(t!("Unknown")));
+        assert!(!storage.contains(t!("The last download did not finish.")));
+        let state = session();
+        let held = fold_holds([(1, HoldTag::Storage), (2, HoldTag::Legacy),
+            (3, HoldTag::NotReady), (4, HoldTag::ReleaseChanged), (5, HoldTag::Failed),
+            (6, HoldTag::Storage), (6, HoldTag::Failed)]);
+        let rows = project_details(&state, &held, None, |_| unreachable!());
+        let rows = read(&rows);
+        for (index, tag) in [HoldTag::Storage, HoldTag::Legacy, HoldTag::NotReady,
+            HoldTag::ReleaseChanged, HoldTag::Failed, HoldTag::Unknown].into_iter().enumerate()
+        {
+            assert_eq!(rows[index+1].1, tag.label());
+        }
+    }
+
+    #[test]
+    fn canonical_exact_cancellation_is_not_inferred_from_arbitrary_error_text() {
+        let mut d = DownloadStatus { phase: Phase::Failed, ..Default::default() };
+        for error in ["cancelled", " Download CANCELED. ", "download cancelled"] {
+            d.error = Some(error.into());
+            assert_eq!(terminal_label(&d), t!("Download canceled."));
+        }
+        for error in ["retry cancelled game", "private/path/cancelled", ""] {
+            d.error = Some(error.into());
+            assert_eq!(terminal_label(&d), t!("The last download did not finish."));
+            assert!(!terminal_label(&d).contains("private/path"));
+        }
+        d.phase = Phase::Done;
+        assert_eq!(terminal_label(&d), t!("Unknown"));
+        d.error = None;
+        assert_eq!(terminal_label(&d), t!("Completed"));
+    }
+
+    #[test]
+    fn contradictory_success_or_active_error_never_claims_completion_or_progress() {
+        let mut state = session();
+        state.downloads.insert(1, DownloadStatus { app_id: 1, phase: Phase::Done,
+            error: Some("private/conflicting".into()), ..Default::default() });
+        state.downloads.insert(2, DownloadStatus { app_id: 2, phase: Phase::Downloading,
+            downloaded: 50, download_total: 100, speed: 63_000,
+            error: Some("private/conflicting".into()), ..Default::default() });
+        state.downloads.insert(3, DownloadStatus { app_id: 3, phase: Phase::Verifying,
+            disk_done: 50, disk_total: 100, disk_speed: 1234,
+            error: Some("private/conflicting".into()), ..Default::default() });
+        let rows = project(&state, &BTreeSet::new(), Some(2), |_| panic!("conflicting rate"));
+        let rows = read(&rows);
+        assert_eq!(rows[0], (t!("Downloads"), t!("Unknown")));
+        assert_eq!(rows[1], ("#2", t!("Unknown")));
+        assert!(rows[2].1.contains(t!("Unknown")) && !rows[2].1.contains("50%"));
+        assert_eq!(rows[3], ("#1", t!("Unknown")));
+        assert!(rows.iter().all(|(_, value)| !value.contains("private/conflicting")
+            && !value.contains("100%") && *value != t!("Completed")));
+    }
+
+    #[test]
+    fn mismatched_status_keys_never_materialize_foreign_identity_or_false_empty() {
+        let mut state = session();
+        state.downloads.insert(10, DownloadStatus { app_id: 99, phase: Phase::Done, ..Default::default() });
+        state.downloads.insert(11, DownloadStatus { app_id: 98, phase: Phase::Verifying,
+            disk_done: 50, disk_total: 100, ..Default::default() });
+        let rows = project(&state, &BTreeSet::new(), None, |_| unreachable!());
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Unknown"))]);
+        state.download_queue = vec![10];
+        let rows = project(&state, &BTreeSet::new(), None, |_| unreachable!());
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Unknown")), ("#10", t!("Queued"))]);
     }
 
 }
