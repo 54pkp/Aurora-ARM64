@@ -3,16 +3,25 @@
 use super::{
     ANONYMOUS_NETWORK_KEY, AnonymousField, AnonymousRowVisual, CATEGORIES, ConnectionVisual,
     Evidence, FIELD_CLASS, INTERNET_INDEX, RailTab, SecurityVisual, SignalVisual, icons, paint,
-    paint_internet_category, rail_width_for, w, within_column,
+    rail_width_for, w, within_column,
 };
 use crate::steam_skin::SpPalette;
-use egui::{Align2, Color32, CornerRadius, Painter, Rect, pos2, vec2};
+use egui::{
+    Align2, Color32, CornerRadius, FontFamily, FontId, Painter, Rect, Stroke, pos2,
+    text::{LayoutJob, TextFormat},
+    vec2,
+};
 use i18n::{Lang, tr_for_language};
 use serde::Deserialize;
 use std::{fs::File, io::Read, path::Path};
 
 const SELECTED: &str = "_1ELdDY5kb5jxjXe-FpWBo5";
 const SCENE: &str = "settings.internet.scrolled1";
+// Public static SteamUI snapshot sp.css @99646, @99990:
+// selected children scale(1.1), 16px regular / 22px line-height,
+// active background 0.22 and transparent border (not focus blue).
+const CATEGORY_SCALE: f32 = 1.1;
+const CATEGORY_LINE: f32 = 22.0 * CATEGORY_SCALE;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PeerCapture {
     tab: RailTab,
@@ -21,6 +30,8 @@ pub(crate) struct PeerCapture {
     count: usize,
     offset: f32,
     gap: f32,
+    category_baseline_css: f32,
+    category_border_css: f32,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +71,8 @@ struct State {
     selected_row: Unknown,
     complete_peer_rows: usize,
     peer_visual: AnonymousRowVisual,
+    category_baseline_css: f32,
+    category_border_css: f32,
 }
 
 impl PeerCapture {
@@ -114,7 +127,11 @@ impl PeerCapture {
             s.selected_row,
         );
         let visual = s.peer_visual;
-        if s.schema_version != 1
+        if s.schema_version != 2
+            || !s.category_baseline_css.is_finite()
+            || !(0.0..=CATEGORY_LINE).contains(&s.category_baseline_css)
+            || !s.category_border_css.is_finite()
+            || !(0.0..=2.0).contains(&s.category_border_css)
             || s.scene != SCENE
             || !s.locale.eq_ignore_ascii_case("zh-CN")
             || s.viewport.width != width
@@ -223,6 +240,8 @@ impl PeerCapture {
             count: rows.len(),
             offset,
             gap,
+            category_baseline_css: s.category_baseline_css,
+            category_border_css: s.category_border_css,
         })
     }
     pub(crate) fn paint(self, p: &Painter, screen: Rect, lang: Lang) {
@@ -242,34 +261,24 @@ impl PeerCapture {
             vec2(rail.width(), tab.row.height()),
         );
         let rp = p.with_clip_rect(row);
+        // The selected, unfocused border is transparent. Its measured
+        // relative CSS width is independent of a particular screenshot hash.
+        let inner = Rect::from_min_max(row.min + vec2(self.category_border_css, 0.0), row.max);
         w::gradient(
             &rp,
-            row,
+            inner,
             SpPalette::ACTIVE_TAB_BLUE_22,
             Color32::TRANSPARENT,
             true,
-        );
-        rp.rect_filled(
-            Rect::from_min_size(row.min, vec2(1., row.height())),
-            CornerRadius::ZERO,
-            SpPalette::BLUE_8,
         );
         let pad = (12. + 0.014 * screen.width()).min(rail.width() * 0.22);
         let icon = Rect::from_center_size(
             pos2(rail.left() + pad + 11., row.center().y),
             tab.icon.size(),
         );
-        paint_internet_category(&rp, icon, SpPalette::HIGH_EMPHASIS);
+        paint_category_wireless(&rp, icon);
         let label_left = rail.left() + pad + 39.;
-        paint::line(
-            &rp,
-            pos2(label_left, row.center().y),
-            Align2::LEFT_CENTER,
-            tr_for_language(lang, CATEGORIES[INTERNET_INDEX].0),
-            w::font(16.),
-            SpPalette::HIGH_EMPHASIS,
-            (rail.right() - pad - label_left).max(1.),
-        );
+        paint_category_caption(&rp, row, label_left, lang, self.category_baseline_css);
         let pad = (screen.width() * 0.028).min(panel.width() * 0.20);
         let content_w = (panel.width() - 2. * pad).clamp(1., 1100.);
         let x = panel.center().x - content_w * 0.5;
@@ -311,6 +320,63 @@ impl PeerCapture {
         }
     }
 }
+// SteamUI sp.js @14650502 selects WirelessNetwork with no strength argument
+// for this public category. Definition @7334533, viewBox 0 0 36 36:
+// quarter-disc radius 7.54, and three 4px bands [10.92,14.92],
+// [18.46,22.46], [26,30]. This static *category* icon does not assert
+// radio state or strength for any anonymous peer row.
+fn paint_category_wireless(p: &Painter, rect: Rect) {
+    let u = rect.width().min(rect.height()) / 36.0;
+    let center = rect.min + vec2(3.0, 33.0) * u;
+    let point = |r: f32, i: usize| {
+        let a = std::f32::consts::FRAC_PI_2 * i as f32 / 24.0;
+        center + vec2(a.sin(), -a.cos()) * r * u
+    };
+    let ink = SpPalette::HIGH_EMPHASIS;
+    let mut wedge = vec![center];
+    wedge.extend((0..=24).map(|i| point(7.54, i)));
+    p.add(egui::Shape::convex_polygon(wedge, ink, Stroke::NONE));
+    for radius in [12.92, 20.46, 28.0] {
+        p.add(egui::Shape::line(
+            (0..=24).map(|i| point(radius, i)).collect(),
+            Stroke::new(4.0 * u, ink),
+        ));
+    }
+}
+
+fn paint_category_caption(p: &Painter, row: Rect, left: f32, lang: Lang, baseline_css: f32) {
+    let font = if lang == Lang::SimplifiedChinese {
+        FontId::new(
+            16.0 * CATEGORY_SCALE,
+            FontFamily::Name("fixture-cjk".into()),
+        )
+    } else {
+        w::font(16.0 * CATEGORY_SCALE)
+    };
+    let ink = SpPalette::HIGH_EMPHASIS;
+    let mut job = LayoutJob::default();
+    job.append(
+        tr_for_language(lang, CATEGORIES[INTERNET_INDEX].0),
+        0.0,
+        TextFormat {
+            font_id: font,
+            color: ink,
+            line_height: Some(CATEGORY_LINE),
+            ..Default::default()
+        },
+    );
+    job.wrap.max_rows = 1;
+    let galley = p.layout_job(job);
+    if let Some(line) = galley.rows.first()
+        && let Some(glyph) = line.row.glyphs.first()
+    {
+        // Baseline relative to CSS line box, measured using the independent
+        // CJK regular font metrics for the public category title.
+        let baseline = row.center().y - CATEGORY_LINE * 0.5 + baseline_css;
+        p.galley(pos2(left, baseline - line.pos.y - glyph.pos.y), galley, ink);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,9 +413,9 @@ mod tests {
         json!({"nodes":n})
     }
     fn state() -> Value {
-        json!({"schema_version":1,"source":"synthetic_test","scene":SCENE,"locale":"zh-CN",
+        json!({"schema_version":2,"source":"synthetic_test","scene":SCENE,"locale":"zh-CN",
         "viewport":{"width":1353,"height":761,"dpr":1.42},"selected_category":"internet_unfocused",
-        "wifi_appearance":"unknown","connection":"unknown","selected_row":"unknown","complete_peer_rows":3,
+        "wifi_appearance":"unknown","connection":"unknown","selected_row":"unknown","complete_peer_rows":3,"category_baseline_css":18.5,"category_border_css":1.40845,
         "peer_visual":{"label":"hidden","connection":"unknown","security_glyph":"neutral","signal_glyph":"unknown"}})
     }
     fn parse(l: &Value, s: &Value) -> Result<PeerCapture, &'static str> {
@@ -384,6 +450,8 @@ mod tests {
             ("wifi_appearance", json!("on")),
             ("connection", json!("connected")),
             ("complete_peer_rows", json!(4)),
+            ("category_baseline_css", json!(30)),
+            ("category_border_css", json!(4)),
             ("ssid", json!("fake")),
         ] {
             let mut s = state();

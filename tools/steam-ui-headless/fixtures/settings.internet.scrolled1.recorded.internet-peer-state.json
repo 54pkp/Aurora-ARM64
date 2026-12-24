@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "source": "recorded_scrolled_peer_visuals",
   "scene": "settings.internet.scrolled1",
   "locale": "zh-CN",
@@ -18,5 +18,7 @@
     "connection": "unknown",
     "security_glyph": "neutral",
     "signal_glyph": "unknown"
-  }
+  },
+  "category_baseline_css": 18.5,
+  "category_border_css": 1.40845
 }

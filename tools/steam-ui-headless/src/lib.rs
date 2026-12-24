@@ -230,7 +230,7 @@ impl RenderOnly {
         };
         let canvas = CaptureCanvas::with_viewport(reference, &viewport);
         let ctx = egui::Context::default();
-        if scene == Scene::SettingsDisplayColorEntry {
+        if matches!(scene, Scene::SettingsDisplayColorEntry | Scene::SettingsInternetPeer) {
             scene::display_color_capture::configure_caption_context(&ctx);
         }
         if scene != Scene::HomeFooterWash {
