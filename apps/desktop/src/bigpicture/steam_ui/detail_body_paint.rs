@@ -486,8 +486,10 @@ pub(super) fn paint_detail_hero_veil(
     native_sharp: bool,
 ) {
     if native_sharp && primitives::rect_is_finite(rect) && primitives::rect_is_finite(hero) {
-        // Retain the native sharp-Hero extension; explicit measured geometry is already final.
-        rect.max.y = (rect.top() + rect.height() * (19.0 / 18.0)).min(hero.bottom());
+        // The measured 75 CSS point Hero veil already contains the full
+        // black-to-clear gradient, including under the transparent header.
+        // Clip the native sharp-Hero path without extending that gradient.
+        rect.max.y = rect.bottom().min(hero.bottom());
     }
     primitives::sp_vertical_gradient(p, rect, SpPalette::BAR_TRANSLUCENT_BG, Color32::TRANSPARENT);
 }

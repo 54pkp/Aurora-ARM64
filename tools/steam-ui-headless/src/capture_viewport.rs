@@ -19,6 +19,8 @@ pub struct CaptureViewport {
     #[serde(skip)]
     pub(crate) settings: Option<SettingsCapture>,
     #[serde(skip)]
+    pub(crate) detail_uncovered_header: bool,
+    #[serde(skip)]
     pub(crate) display_color_entry:
         Option<crate::scene::display_color_capture::DisplayColorCapture>,
     #[serde(skip)]
@@ -33,6 +35,7 @@ impl CaptureViewport {
         height: 761,
         dpr: 1.42,
         settings: None,
+        detail_uncovered_header: false,
         display_color_entry: None,
         internet_peer: None,
     };
@@ -43,6 +46,7 @@ impl CaptureViewport {
         let root = root.canonicalize()?;
         let mut measured = None;
         let mut settings = None;
+        let mut detail_uncovered_header = false;
         for name in LAYOUT_FILES {
             let path = root.join(name).canonicalize()?;
             if path.parent() != Some(root.as_path()) {
@@ -58,6 +62,9 @@ impl CaptureViewport {
                     "Home, Library, Detail and Settings disagree about viewport or DPR".into(),
                 );
             }
+            if name == "library.detail.default.layout.json" {
+                detail_uncovered_header = Self::detail_uncovered_header(&bytes);
+            }
             if name == "settings.internet.default.layout.json" {
                 settings =
                     SettingsCapture::parse(&bytes, viewport.width as f32, viewport.height as f32);
@@ -69,7 +76,19 @@ impl CaptureViewport {
         }
         let mut viewport = measured.ok_or("no measured viewport")?;
         viewport.settings = settings;
+        viewport.detail_uncovered_header = detail_uncovered_header;
         Ok(viewport)
+    }
+
+    // Only the recorded default detail sidecar may supply this state.
+    // The separately bound fixture still has to be InstalledActivity.
+    fn detail_uncovered_header(bytes: &[u8]) -> bool {
+        use sha2::{Digest, Sha256};
+        // This exact reviewed layout records scroll=(0,0), Play focus,
+        // transparent global header and a 75pt black .5-to-clear hero veil.
+        // Alternate/unknown layouts keep the conservative fallback opacity.
+        format!("{:x}", Sha256::digest(bytes))
+            == "538ae1c19bec7d3632163b1cb8cd9a717772cfcd175a93ede6de61a4b0a8fe9c"
     }
 
     /// Narrow separately measured Display parent color entry; not a

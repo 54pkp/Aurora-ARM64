@@ -1181,7 +1181,7 @@ fn paint_hero_banner(
 }
 
 
-/// Calibrate the existing 75pt reference veil only over the real native Hero.
+/// Keep the measured 75pt veil over the real native Hero without a second extension.
 /// Do not rescale the artwork, recolor the viewport, or change the fallback,
 /// focus/readability overlay, and modal paths.
 fn paint_detail_top_veil(
@@ -2616,7 +2616,9 @@ mod tests {
             mesh.vertices[2].pos.y
         };
         let remote = "https://example.invalid/hero.png";
-        assert!((observe(true, false, false, remote, true, false, &layout) - origin - 142.5).abs() < 0.01);
+        // The captured transparent header and 75pt gradient share the same
+        // endpoint; native readiness must not extend the veil.
+        assert!((observe(true, false, false, remote, true, false, &layout) - origin - 135.0).abs() < 0.01);
         for (native, hc, covered, url, ready, gear) in [
             (false, false, false, remote, true, false),
             (true, true, false, remote, true, false),

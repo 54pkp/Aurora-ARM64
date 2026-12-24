@@ -424,6 +424,15 @@ impl Scene {
                 // rail/status ink. Do not apply a second header fill.
                 state.bg_opacity = 0.0;
             }
+            if self == Self::DetailChrome
+                && canvas.detail_uncovered_header
+                && detail == Some(BoundDetail::InstalledActivity)
+            {
+                // Scroll zero, body Play focus: the real Hero veil underneath
+                // already supplies the recorded contrast. Feed that state to
+                // the shared top-bar painter rather than drawing another wash.
+                state.bg_opacity = 0.0;
+            }
             if measured_settings {
                 // PagedSettings retains its two full-height materials under
                 // the transparent global search/status header. The measured

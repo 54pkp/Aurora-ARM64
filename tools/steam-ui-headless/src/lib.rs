@@ -45,6 +45,7 @@ pub(crate) struct CaptureCanvas {
     pub(crate) chrome_scale: f32,
     pub(crate) footer_css: Option<f32>,
     pub(crate) separate_detail_footer: bool,
+    pub(crate) detail_uncovered_header: bool,
     pub(crate) display_color_entry: Option<scene::display_color_capture::DisplayColorCapture>,
     pub(crate) internet_peer: Option<scene::settings_capture::peer::PeerCapture>,
 }
@@ -64,6 +65,7 @@ impl CaptureCanvas {
                 chrome_scale: 1.0,
                 footer_css: Some(41.5),
                 separate_detail_footer: false,
+                detail_uncovered_header: viewport.detail_uncovered_header,
                 display_color_entry: viewport.display_color_entry,
                 internet_peer: viewport.internet_peer,
             }
@@ -74,6 +76,7 @@ impl CaptureCanvas {
                 chrome_scale: HEIGHT as f32 / 720.0,
                 footer_css: None,
                 separate_detail_footer: false,
+                detail_uncovered_header: false,
                 display_color_entry: None,
                 internet_peer: None,
             }
