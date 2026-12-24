@@ -2940,7 +2940,9 @@ mod tests {
             .map(|v| (v.pos.y, f32::from(v.color.a()))).collect();
         rows.sort_by(|a, b| a.0.total_cmp(&b.0));
         rows.dedup_by(|a, b| a.0 == b.0);
-        assert_eq!(rows.len(), 2 * HOME_HERO_RAMP_SEGMENTS + 2);
+        // TB-0c TopGradient inserts an extra stop inside the first ramp, so
+        // the shared mesh now has three 16-step bands plus the shared edges.
+        assert_eq!(rows.len(), 3 * HOME_HERO_RAMP_SEGMENTS + 2);
         for pair in rows.windows(2) {
             let y = (pair[0].0 + pair[1].0) * 0.5 / hero.height();
             let alpha = if y < 0.25 { 0.85 + 0.15 * y / 0.25 }

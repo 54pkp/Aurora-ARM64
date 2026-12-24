@@ -1338,11 +1338,13 @@ mod tests {
     fn w52x_home_avatar_has_separate_presence_ink_without_legacy_ring_regression() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        // TB-0c native status is shared by every routed page, not Home-only:
+        // the measured avatar strip replaces the legacy border for Detail too.
         for (page, opaque, presence, expect_strip) in [
             (Some(PageChrome::Home), false, UserPresence::Offline, true),
             (Some(PageChrome::Home), false, UserPresence::InGame, true),
             (Some(PageChrome::Home), true, UserPresence::Offline, false),
-            (Some(PageChrome::Detail), false, UserPresence::InGame, false),
+            (Some(PageChrome::Detail), false, UserPresence::InGame, true),
             (None, false, UserPresence::Offline, false),
         ] {
             let layout = compute_top_bar_layout(screen, 1.5, false, false, false, true, page);
@@ -1352,8 +1354,9 @@ mod tests {
             state.skip_avatar_fill = false;
             let image = top_avatar_ink_rect(layout.avatar_rect, layout.status_unit, expect_strip);
             let strip = home_avatar_presence_strip(image, layout.bar_rect);
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| paint_top_bar_chrome(ui.painter(), &layout, &state, 1.5, page));
+            out.textures_delta.clear();
             let shapes = collect_shapes(&out.shapes);
             let has_strip = shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
                 if r.rect == strip && r.fill == presence.accent_color()
