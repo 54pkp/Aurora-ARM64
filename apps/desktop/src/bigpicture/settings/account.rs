@@ -392,16 +392,78 @@ fn account_persona(state: &client::State, owner: Option<model::SteamId>) -> Opti
     state.me().filter(|m| Some(m.steam_id) == owner)
 }
 
+fn account_edit_matches(
+    state: &client::State, owner: Option<model::SteamId>, steam_launcher: bool, link: client::Link,
+) -> bool {
+    crate::offline_ui::matches_session(state, owner) && (!steam_launcher || state.link == link)
+}
+
+fn account_status_row(
+    steam_launcher: bool, owner: Option<model::SteamId>, link: client::Link, presence: Option<PersonaState>,
+) -> Row {
+    if steam_launcher && (owner.is_none() || link != client::Link::Online || presence.is_none()) {
+        // A missing presence receipt is not the user's selected Offline status.
+        let value = if owner.is_some() && link == client::Link::Online {
+            t!("Unknown")
+        } else {
+            t!("Unavailable")
+        };
+        return Row::Info { label: t!("Status").into(), value: value.into() };
+    }
+    let me = presence.unwrap_or(PersonaState::Offline);
+    let index = STATUSES.iter().position(|s| *s == me);
+    let status_idx = index.unwrap_or(0);
+    choice(
+        "acct-status",
+        t!("Status"),
+        "",
+        i18n::tr_dyn(me.label()),
+        status_idx == 0,
+        status_idx + 1 >= STATUSES.len(),
+        menu_step(STATUSES.iter().map(|state| i18n::tr_dyn(state.label())), index, move |_, f, _, change| {
+            if account_edit_matches(&f.app.state, owner, steam_launcher, link) {
+                f.app.client.send(Command::SetPersonaState(change.item(&STATUSES, me)));
+            }
+        }),
+    )
+}
+
+fn account_offline_row(steam_launcher: bool, owner: Option<model::SteamId>, link: client::Link) -> Row {
+    if steam_launcher {
+        let notice = match (owner, link) {
+            (None, _) => Some(t!("Unavailable")),
+            (_, client::Link::Reconnecting { .. }) => Some(t!("Reconnecting…")),
+            _ => None,
+        };
+        if let Some(value) = notice {
+            return Row::Info { label: t!("Offline mode").into(), value: value.into() };
+        }
+    }
+    let online = link == client::Link::Online;
+    toggle(
+        "acct-offline",
+        t!("Offline mode"),
+        t!("Disconnect from Steam and play installed games offline."),
+        !online,
+        act(move |_, f, _| {
+            if !account_edit_matches(&f.app.state, owner, steam_launcher, link) { return; }
+            if !f.app.login.offline_once.protected() {
+                f.app.prefs.wants_offline = online;
+            }
+            f.app.client.send(if online { Command::GoOffline } else { Command::GoOnline });
+        }),
+    )
+}
+
 pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
     let demo = f.app.demo;
     let owner = crate::offline_ui::session_owner(&f.app.state);
     let persona = account_persona(&f.app.state, owner);
-    let me = persona.map(|m| m.state).unwrap_or(PersonaState::Offline);
+    let link = f.app.state.link;
     // Prefer the owner-tagged persona, falling back only to the authenticated
     // account name from LoggedIn (never an untagged prior display name).
     let name = persona.map(|m| m.name.as_str()).filter(|s| !s.is_empty())
         .or_else(|| owner.map(|_| f.app.state.account.as_str())).unwrap_or_default().to_owned();
-    let status_idx = STATUSES.iter().position(|s| *s == me).unwrap_or(0);
     let signout_ctx = ConfirmContext {
         account: f.app.state.steam_id,
         active_download: active_download_id(&f.app.state),
@@ -428,29 +490,16 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
         .map(|(b, c)| model::format_money(b, c))
         .unwrap_or_else(|| "—".into());
     let friend_code = owner.map(|id| (id & 0xFFFF_FFFF).to_string()).unwrap_or_else(|| "—".into());
-    let online = f.app.state.online();
     let mut out = vec![
         Row::Info { label: t!("Profile name").to_string(), value: name },
         Row::Info { label: t!("Wallet balance").to_string(), value: balance },
         Row::Info { label: t!("Your friend code").to_string(), value: friend_code },
-        choice(
-            "acct-status",
-            t!("Status"),
-            "",
-            i18n::tr_dyn(me.label()),
-            status_idx == 0,
-            status_idx + 1 >= STATUSES.len(),
-            menu_step(STATUSES.iter().map(|state| i18n::tr_dyn(state.label())), STATUSES.iter().position(|state| *state == me), move |_, f, _, change| {
-                if crate::offline_ui::matches_session(&f.app.state, owner) {
-                    f.app.client.send(Command::SetPersonaState(change.item(&STATUSES, me)));
-                }
-            }),
-        ),
+        account_status_row(steam_launcher, owner, link, persona.map(|m| m.state)),
     ];
     if steam_launcher {
         // Connection status is not persona presence. Nothing personal or stale
         // is inferred from an offline cache without a current authenticated owner.
-        out.insert(0, account_connection_row(owner, f.app.state.link));
+        out.insert(0, account_connection_row(owner, link));
     }
     if !f.app.demo && let Some(expected_owner) = owner {
         out.push(Row::Button {
@@ -481,19 +530,7 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
         }),
     });
     if !f.app.demo {
-        out.push(toggle(
-            "acct-offline",
-            t!("Offline mode"),
-            t!("Disconnect from Steam and play installed games offline."),
-            !online,
-            act(move |_, f, _| {
-                if !crate::offline_ui::matches_session(&f.app.state, owner) { return; }
-                if !f.app.login.offline_once.protected() {
-                    f.app.prefs.wants_offline = online;
-                }
-                f.app.client.send(if online { Command::GoOffline } else { Command::GoOnline });
-            }),
-        ));
+        out.push(account_offline_row(steam_launcher, owner, link));
     }
     out.extend([
         toggle(
@@ -579,6 +616,52 @@ fn launcher_account_connection_distinguishes_reconnecting_and_hides_unauthentica
         assert!(matches!(account_connection_row(Some(7), link), Row::Info { value, .. } if value == expected));
         assert!(matches!(account_connection_row(None, link), Row::Info { value, .. } if value == t!("Unavailable")));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn launcher_account_does_not_show_fabricated_status_or_offline_toggle() {
+    use client::Link::{Offline, Online, Reconnecting};
+    let reconnecting = Reconnecting { attempt: 1, retry_in: 2 };
+    for (owner, link, presence, expected) in [
+        (None, Online, None, t!("Unavailable")),
+        (Some(7), Online, None, t!("Unknown")),
+        (Some(7), Offline, Some(PersonaState::Away), t!("Unavailable")),
+        (Some(7), reconnecting, Some(PersonaState::Away), t!("Unavailable")),
+    ] {
+        assert!(matches!(account_status_row(true, owner, link, presence), Row::Info { value, .. } if value == expected));
+    }
+    assert!(matches!(account_offline_row(true, None, Online), Row::Info { value, .. } if value == t!("Unavailable")));
+    assert!(matches!(account_offline_row(true, Some(7), reconnecting), Row::Info { value, .. } if value == t!("Reconnecting…")));
+    assert!(matches!(account_status_row(true, Some(7), Online, Some(PersonaState::Away)),
+        Row::Choice { key, value, .. } if key == "acct-status" && value == i18n::tr_dyn(PersonaState::Away.label())));
+    for (link, expected_on) in [(Online, false), (Offline, true)] {
+        assert!(matches!(account_offline_row(true, Some(7), link), Row::Toggle { key, on, .. }
+            if key == "acct-offline" && on == expected_on));
+    }
+    assert!(matches!(account_status_row(false, None, Online, None), Row::Choice { .. }));
+    assert!(matches!(account_offline_row(false, Some(7), reconnecting), Row::Toggle { .. }));
+}
+
+#[cfg(test)]
+#[test]
+fn launcher_account_edit_uses_the_current_owner_and_displayed_link() {
+    use client::Link::{Offline, Online, Reconnecting};
+    let mut state = client::State::default();
+    let login = |steam_id| client::Event::LoggedIn { steam_id, account: format!("account-{steam_id}") };
+    state.apply(&login(7));
+    state.apply(&client::Event::Link(Online));
+    assert!(account_edit_matches(&state, Some(7), true, Online));
+    state.apply(&client::Event::Link(Reconnecting { attempt: 1, retry_in: 2 }));
+    assert!(!account_edit_matches(&state, Some(7), true, Online));
+    assert!(!account_edit_matches(&state, Some(7), true, Offline));
+    assert!(account_edit_matches(&state, Some(7), false, Online));
+    state.apply(&login(8));
+    state.apply(&client::Event::Link(Offline));
+    assert!(!account_edit_matches(&state, Some(7), true, Offline));
+    assert!(account_edit_matches(&state, Some(8), true, Offline));
+    state.apply(&client::Event::LoggedOut { reason: String::new() });
+    assert!(!account_edit_matches(&state, Some(8), true, Offline));
 }
 
 #[cfg(test)]
