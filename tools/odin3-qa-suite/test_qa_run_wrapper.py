@@ -1188,5 +1188,321 @@ class TransientSystemdAndAppRonRestoreTests(unittest.TestCase):
                 self.assertIn(expected_err, res["errors"])
 
 
+class RollingBackupCleanupTests(unittest.TestCase):
+    def _make_dir_with_payload(self, root, name, files, mtime_sec):
+        d = root / name
+        d.mkdir(parents=True, exist_ok=True)
+        total = 0
+        for rel, content in files.items():
+            f = d / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(content)
+            total += len(content)
+        os.utime(d, (mtime_sec, mtime_sec))
+        return d, total
+
+    def test_keeps_newest_two_agy_dirs_prunes_older_and_logs_freed_space(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve() / ".local" / "share" / "aurora-qa-backups"
+            root.mkdir(parents=True)
+
+            d1, sz1 = self._make_dir_with_payload(
+                root, "agy010-w88-run", {"report.json": b"a" * 1024, "trees/app.ron": b"b" * 2048}, 1_700_000_100
+            )
+            d2, sz2 = self._make_dir_with_payload(
+                root, "agy011-w89-run", {"report.json": b"c" * 4096}, 1_700_000_200
+            )
+            d3, sz3 = self._make_dir_with_payload(
+                root, "agy012-w90-run", {"report.json": b"d" * 512, "sub/a.bin": b"e" * 512}, 1_700_000_300
+            )
+            d4, _sz4 = self._make_dir_with_payload(
+                root, "agy013-w90-run", {"report.json": b"f" * 256}, 1_700_000_400
+            )
+            d5, _sz5 = self._make_dir_with_payload(
+                root, "agy014-w92-run", {"report.json": b"g" * 128}, 1_700_000_500
+            )
+
+            # Dry run reports what would be pruned without removing anything.
+            dry_logs = []
+            dry_res = q.prune_rolling_qa_backups(root, keep=2, dry_run=True, logger=dry_logs.append)
+            self.assertTrue(dry_res["ok"])
+            self.assertEqual(dry_res["freed_bytes"], 0)
+            self.assertEqual(dry_res["would_free_bytes"], sz1 + sz2 + sz3)
+            self.assertEqual([x["name"] for x in dry_res["kept"]], ["agy014-w92-run", "agy013-w90-run"])
+            self.assertEqual(
+                {x["name"] for x in dry_res["pruned"]},
+                {"agy012-w90-run", "agy011-w89-run", "agy010-w88-run"},
+            )
+            for p in (d1, d2, d3, d4, d5):
+                self.assertTrue(p.exists())
+            self.assertTrue(any("dry-run would prune" in line for line in dry_logs))
+
+            # Real run keeps ONLY the newest 2 agy* dirs and prunes the 3 older ones.
+            logged = []
+            res = q.prune_rolling_qa_backups(root, logger=logged.append)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["exists"])
+            self.assertEqual(res["keep"], 2)
+            self.assertEqual([x["name"] for x in res["kept"]], ["agy014-w92-run", "agy013-w90-run"])
+            self.assertEqual(
+                [x["name"] for x in res["pruned"]],
+                ["agy012-w90-run", "agy011-w89-run", "agy010-w88-run"],
+            )
+            expected_freed = sz1 + sz2 + sz3
+            self.assertEqual(res["freed_bytes"], expected_freed)
+            self.assertEqual(res["pruned_count"], 3)
+            self.assertEqual(res["kept_count"], 2)
+            self.assertTrue(d4.is_dir())
+            self.assertTrue(d5.is_dir())
+            self.assertFalse(d1.exists())
+            self.assertFalse(d2.exists())
+            self.assertFalse(d3.exists())
+
+            # Logs contain every pruned path and exact freed byte count, with zero ANSI escapes.
+            joined = "\n".join(logged)
+            self.assertEqual(joined, "\n".join(res["log_lines"]))
+            self.assertEqual(joined, q.strip_ansi(joined))
+            for pruned_dir in (d1, d2, d3):
+                self.assertIn(str(pruned_dir), joined)
+            self.assertIn(f"({expected_freed} bytes)", joined)
+            self.assertIn("kept=2 pruned=3", joined)
+
+    def test_preserves_all_protected_patterns_and_non_agy_entries_even_when_oldest(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve() / "aurora-qa-backups"
+            root.mkdir()
+
+            protected_names = [
+                "s0",
+                "baseline",
+                "orig",
+                "qa-dsh45",
+                "agy013-baseline",
+                "agy-s0-save",
+                "agy009-orig",
+                "agy-qa-dsh45-anchor",
+                "agy015-BASELINE",
+                "agy-S0-UPPER",
+                "agy-OrIg-backup",
+                "agy-QA-DSH45-ref",
+                "S0-master",
+                "BASELINE-wave42g",
+                "ORIG-steamos",
+                "QA-DSH45-keep",
+                "AGY001-S0-ORIG",
+            ]
+            # Also verify exact pure-uppercase / mixed-case name classification independent of NTFS case folding.
+            for exact_variant in (
+                "S0", "BASELINE", "ORIG", "QA-DSH45",
+                "agy013-BASELINE", "agy-S0-save", "AGY-S0-SAVE", "agy-ORIG", "agy-QA-DSH45",
+            ):
+                self.assertTrue(q.is_protected_backup_name(exact_variant))
+                self.assertFalse(q.is_prunable_agy_backup_name(exact_variant))
+            non_agy_names = [
+                "wave42g-manual",
+                "steam-vdf-archive",
+                "custom-backup",
+                "AGY-manual-uppercase",
+            ]
+            # Give protected and non-agy directories ancient timestamps so they would be first to go if unguarded.
+            ancient_ts = 1_500_000_000
+            for idx, name in enumerate(protected_names + non_agy_names):
+                self._make_dir_with_payload(root, name, {"keep.bin": b"precious"}, ancient_ts + idx)
+
+            # Top-level regular files starting with agy* must also never be deleted.
+            top_file = root / "agy-index.json"
+            top_file.write_text('{"ok": true}\n', encoding="utf-8")
+
+            # Add 3 normal prunable agy* dirs -> only the oldest 1 should be pruned.
+            old_agy, old_sz = self._make_dir_with_payload(root, "agy001-old", {"x.bin": b"x" * 100}, 1_700_000_001)
+            new_agy1, _ = self._make_dir_with_payload(root, "agy002-mid", {"x.bin": b"y" * 100}, 1_700_000_002)
+            new_agy2, _ = self._make_dir_with_payload(root, "agy003-new", {"x.bin": b"z" * 100}, 1_700_000_003)
+
+            res = q.prune_rolling_qa_backups(root, keep=2)
+            self.assertTrue(res["ok"])
+            self.assertEqual([x["name"] for x in res["pruned"]], ["agy001-old"])
+            self.assertEqual([x["name"] for x in res["kept"]], ["agy003-new", "agy002-mid"])
+            self.assertEqual(res["freed_bytes"], old_sz)
+            self.assertFalse(old_agy.exists())
+            self.assertTrue(new_agy1.is_dir())
+            self.assertTrue(new_agy2.is_dir())
+            self.assertTrue(top_file.is_file())
+
+            preserved_by_name = {row["name"]: row for row in res["preserved"]}
+            for name in protected_names:
+                self.assertTrue((root / name).is_dir(), f"protected dir must never be deleted: {name}")
+                self.assertEqual(preserved_by_name[name]["reason"], "protected_pattern")
+                self.assertTrue(q.is_protected_backup_name(name))
+                self.assertFalse(q.is_prunable_agy_backup_name(name))
+            for name in non_agy_names:
+                self.assertTrue((root / name).is_dir(), f"non-agy dir must never be deleted: {name}")
+                self.assertEqual(preserved_by_name[name]["reason"], "non_agy")
+                self.assertFalse(q.is_prunable_agy_backup_name(name))
+            self.assertEqual(preserved_by_name["agy-index.json"]["reason"], "not_directory")
+
+            # Even with keep=0, EVERY protected and non-agy directory MUST still survive!
+            res0 = q.prune_rolling_qa_backups(root, keep=0)
+            self.assertEqual({x["name"] for x in res0["pruned"]}, {"agy002-mid", "agy003-new"})
+            for name in protected_names + non_agy_names:
+                self.assertTrue((root / name).is_dir())
+            self.assertTrue(top_file.is_file())
+
+    def test_symlink_escape_guards_never_delete_symlinks_or_external_targets(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            outside = base / "outside-important"
+            outside.mkdir()
+            precious = outside / "localconfig.vdf"
+            precious.write_bytes(b"MUST-SURVIVE")
+
+            root = base / "aurora-qa-backups"
+            root.mkdir()
+            self._make_dir_with_payload(root, "agy010-new1", {"a": b"1"}, 1_700_000_500)
+            self._make_dir_with_payload(root, "agy011-new2", {"a": b"2"}, 1_700_000_600)
+            sneaky_dir, _ = self._make_dir_with_payload(root, "agy001-sneaky", {"a": b"3"}, 1_700_000_100)
+            clean_old, clean_sz = self._make_dir_with_payload(root, "agy002-clean", {"a": b"4" * 64}, 1_700_000_200)
+
+            top_link = root / "agy000-top-link"
+            nested_link = sneaky_dir / "escape"
+            root_link = base / "symlink-backup-root"
+
+            try:
+                top_link.symlink_to(outside, target_is_directory=True)
+                nested_link.symlink_to(outside, target_is_directory=True)
+                root_link.symlink_to(root, target_is_directory=True)
+                symlinks_real = True
+            except OSError:
+                symlinks_real = False
+
+            if symlinks_real:
+                # Symlink backup_root itself MUST be rejected.
+                with self.assertRaisesRegex(q.Blocked, r"^backup_cleanup\.symlink_root$"):
+                    q.prune_rolling_qa_backups(root_link)
+
+                res = q.prune_rolling_qa_backups(root, keep=2)
+                self.assertTrue(res["ok"])
+                # Clean old agy* dir is pruned; escaping top-level symlink and dir containing escaping symlink survive!
+                self.assertEqual([x["name"] for x in res["pruned"]], ["agy002-clean"])
+                self.assertEqual(res["freed_bytes"], clean_sz)
+                self.assertFalse(clean_old.exists())
+                self.assertTrue(top_link.is_symlink())
+                self.assertTrue(sneaky_dir.is_dir())
+                self.assertTrue(nested_link.is_symlink())
+                self.assertEqual(precious.read_bytes(), b"MUST-SURVIVE")
+                reasons = {row["name"]: row["reason"] for row in res["preserved"]}
+                self.assertEqual(reasons["agy000-top-link"], "symlink_escape")
+                self.assertEqual(reasons["agy001-sneaky"], "contains_escaping_symlink")
+            else:
+                # Fallback when OS blocks symlinks: verify reparse-point attribute guard blocks deletion.
+                reparse_stat = types.SimpleNamespace(st_mode=sneaky_dir.stat().st_mode, st_file_attributes=0x400)
+                orig_lstat = Path.lstat
+                with mock.patch.object(
+                    Path, "lstat",
+                    lambda p: reparse_stat if p.resolve() == root.resolve() else orig_lstat(p),
+                ):
+                    with self.assertRaisesRegex(q.Blocked, r"^backup_cleanup\.symlink_root$"):
+                        q.prune_rolling_qa_backups(root)
+
+    def test_missing_empty_dirs_cli_and_post_restore_integration(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            missing = base / "does-not-exist" / "aurora-qa-backups"
+            res_missing = q.prune_rolling_qa_backups(missing)
+            self.assertTrue(res_missing["ok"])
+            self.assertFalse(res_missing["exists"])
+            self.assertEqual(res_missing["freed_bytes"], 0)
+            self.assertEqual(res_missing["pruned"], [])
+            self.assertEqual(res_missing["kept"], [])
+
+            empty = base / "empty-backups"
+            empty.mkdir()
+            res_empty = q.prune_rolling_qa_backups(empty)
+            self.assertTrue(res_empty["ok"])
+            self.assertTrue(res_empty["exists"])
+            self.assertEqual(res_empty["freed_bytes"], 0)
+            self.assertEqual(res_empty["pruned"], [])
+
+            # Invalid keep or traversal root rejected fail-closed.
+            with self.assertRaisesRegex(q.Blocked, r"^backup_cleanup\.invalid_keep$"):
+                q.prune_rolling_qa_backups(empty, keep=-1)
+            with self.assertRaisesRegex(q.Blocked, r"^backup_cleanup\.invalid_keep$"):
+                q.prune_rolling_qa_backups(empty, keep=True)
+            with self.assertRaisesRegex(q.Blocked, r"^backup_cleanup\.unsafe_root$"):
+                q.prune_rolling_qa_backups(base / ".." / "escape")
+
+            # default_qa_backup_root resolves to <home>/.local/share/aurora-qa-backups.
+            self.assertEqual(
+                q.default_qa_backup_root(base),
+                base / ".local" / "share" / "aurora-qa-backups",
+            )
+
+            # CLI cleanup-backups --json and post-restore restore_aurora_and_app_ron integration.
+            bak_root = base / "qa-bak"
+            bak_root.mkdir()
+            self._make_dir_with_payload(bak_root, "agy001-a", {"f": b"1" * 100}, 1_700_000_001)
+            self._make_dir_with_payload(bak_root, "agy002-b", {"f": b"2" * 200}, 1_700_000_002)
+            self._make_dir_with_payload(bak_root, "agy003-c", {"f": b"3" * 300}, 1_700_000_003)
+            self._make_dir_with_payload(bak_root, "agy000-baseline", {"f": b"4" * 400}, 1_600_000_000)
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = q.main(["cleanup-backups", "--backup-root", str(bak_root), "--keep", "2", "--json"])
+            self.assertEqual(rc, 0)
+            cli_payload = json.loads(out.getvalue())
+            self.assertEqual([x["name"] for x in cli_payload["pruned"]], ["agy001-a"])
+            self.assertEqual(cli_payload["freed_bytes"], 100)
+            self.assertTrue((bak_root / "agy000-baseline").is_dir())
+
+            # Hooked after restore_aurora_and_app_ron: add one more agy dir -> oldest gets pruned automatically!
+            self._make_dir_with_payload(bak_root, "agy004-d", {"f": b"5" * 500}, 1_700_000_004)
+            fake = FakeSystemdUserManager()
+            fake.seed_unit(
+                "agy-qa-aurora",
+                exec_start=["/run/user/1000/agy-qa-sway/run-aurora.sh"],
+                transient=True,
+                collect=True,
+            )
+            restore_res = q.restore_aurora_and_app_ron(
+                "agy-qa-aurora",
+                runner=fake,
+                sleep_fn=lambda _s: None,
+                cleanup_backup_root=bak_root,
+                cleanup_keep=2,
+            )
+            self.assertTrue(restore_res["ok"])
+            self.assertIn("cleanup_backups", restore_res["events"])
+            self.assertEqual([x["name"] for x in restore_res["backup_cleanup"]["pruned"]], ["agy002-b"])
+            self.assertEqual(restore_res["backup_cleanup"]["freed_bytes"], 200)
+            self.assertTrue((bak_root / "agy000-baseline").is_dir())
+            self.assertTrue((bak_root / "agy003-c").is_dir())
+            self.assertTrue((bak_root / "agy004-d").is_dir())
+
+            # Equal-mtime deterministic name tie-breaker + logging.Logger compatibility.
+            import logging
+            tie_root = base / "tie-bak"
+            tie_root.mkdir()
+            for name in ("agy001-t", "agy002-t", "agy003-t"):
+                self._make_dir_with_payload(tie_root, name, {"f": b"z" * 10}, 1_700_000_999)
+            log_records = []
+
+            class _ListHandler(logging.Handler):
+                def emit(self, record):
+                    log_records.append(record.getMessage())
+
+            py_logger = logging.getLogger("qa_run_wrapper.test_cleanup")
+            py_logger.setLevel(logging.INFO)
+            py_logger.propagate = False
+            handler = _ListHandler()
+            py_logger.addHandler(handler)
+            try:
+                tie_res = q.prune_rolling_qa_backups(tie_root, keep=2, logger=py_logger)
+            finally:
+                py_logger.removeHandler(handler)
+            self.assertEqual([x["name"] for x in tie_res["kept"]], ["agy003-t", "agy002-t"])
+            self.assertEqual([x["name"] for x in tie_res["pruned"]], ["agy001-t"])
+            self.assertEqual(len(log_records), len(tie_res["log_lines"]))
+            self.assertTrue(any("agy001-t" in msg and "10 B" in msg for msg in log_records))
+
+
 if __name__ == "__main__":
     unittest.main()

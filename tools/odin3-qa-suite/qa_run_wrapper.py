@@ -12,6 +12,9 @@ Zero-obsolescence design:
   - Idempotent transient systemd user unit recreation via `systemd-run --user` (handles `--collect`
     unload after `systemctl --user stop`, preventing `restart_rc=5`) and post-stop byte-for-byte
     `app.ron` restoration with post-restart SHA-256 verification.
+  - Safe rolling backup cleanup for `~/.local/share/aurora-qa-backups/`: retains only the newest 2
+    `agy*` backup directories after each QA run while strictly preserving `s0`/`baseline`/`orig`/`qa-dsh45`,
+    non-`agy*` directories, and refusing symlinks escaping the backup root.
   - Pure Python 3.9+ standard library only; no SSH, shell execution, input dispatch, or silent writes.
 """
 
@@ -44,6 +47,9 @@ BACKUP_MAX_TOTAL = 2 * 1024 * 1024 * 1024
 MAX_APP_RON_BYTES = 16 * 1024 * 1024
 MAX_SUMMARY_LINES = 15
 DEFAULT_AURORA_UNIT = "agy-qa-aurora.service"
+DEFAULT_QA_BACKUP_ROOT_REL = (".local", "share", "aurora-qa-backups")
+DEFAULT_ROLLING_BACKUP_KEEP = 2
+PROTECTED_BACKUP_TOKENS = ("s0", "baseline", "orig", "qa-dsh45")
 
 # Canonical Odin 3 S0-QA inventory baselines (configurable per plan/manifest, never blocking refreshes).
 CANONICAL_VDF_COUNT = 704
@@ -121,6 +127,7 @@ STEPS = (
     "In finally, check restore-guard (same boot/Sway/session, prompt clear, baseline pin, stored backup bytes).",
     "Stop Aurora first, restore wave42g/runner/app.ron exact bytes post-stop, idempotently recreate transient unit via systemd-run --user, and verify app.ron SHA-256 + Tab/Home.",
     "Audit all 5 S0-QA redlines (704 VDF, 4085 userdata, 421 saves, Sway continuity, 0 new DPU/LUT/enc35) and emit <=15-line summary.",
+    "Prune older agy* backup dirs under ~/.local/share/aurora-qa-backups/ (keep newest 2; never touch s0/baseline/orig/qa-dsh45 or escaping symlinks).",
 )
 
 FAULTS = (
@@ -498,6 +505,7 @@ def workflow_plan(p):
             ["case", "approved isolated case IDs with ANSI-stripped log capture"],
             ["finally", "check restore-guard + backup-check --phase restore-guard; stop Aurora -> restore wave42g/runner/app.ron bytes -> idempotent systemd-run recreate -> verify app.ron SHA-256 & Tab/Home"],
             ["redline_after", "audit-redlines (704 VDF/4085 userdata/421 saves/Sway/DPU) + backup-check --phase restored"],
+            ["cleanup_backups", "qa_run_wrapper.py cleanup-backups --keep 2 (prune old agy* dirs; preserve s0/baseline/orig/qa-dsh45)"],
             [
                 "validate",
                 "qa_run_wrapper.py validate --plan <plan.json> --receipt <receipt.json> "
@@ -2506,6 +2514,11 @@ def restore_aurora_and_app_ron(
     sleep_fn=time.sleep,
     monotonic_fn=time.monotonic,
     is_process_alive=None,
+    cleanup_backup_root=None,
+    cleanup_keep=DEFAULT_ROLLING_BACKUP_KEEP,
+    cleanup_dry_run=False,
+    cleanup_pinned_names=None,
+    cleanup_logger=None,
 ):
     """Safe restore flow: stop Aurora -> restore `app.ron` byte-for-byte -> idempotent systemd-run start -> verify SHA-256."""
     unit_service = normalize_systemd_unit_name(unit)
@@ -2603,7 +2616,18 @@ def restore_aurora_and_app_ron(
         restoration["app_ron_sha_match"] = app_ron_verify["app_ron_sha_match"]
     check_restoration(restoration)
 
-    return {
+    backup_cleanup = None
+    if cleanup_backup_root is not None:
+        events.append("cleanup_backups")
+        backup_cleanup = prune_rolling_qa_backups(
+            cleanup_backup_root,
+            keep=cleanup_keep,
+            dry_run=cleanup_dry_run,
+            pinned_names=cleanup_pinned_names,
+            logger=cleanup_logger,
+        )
+
+    result = {
         "ok": True,
         "unit": unit_service,
         "events": events,
@@ -2616,6 +2640,422 @@ def restore_aurora_and_app_ron(
         "app_ron": app_ron_verify,
         "app_ron_sha_match": app_ron_verify["app_ron_sha_match"] if app_ron_verify is not None else None,
         "restoration": restoration,
+    }
+    if backup_cleanup is not None:
+        result["backup_cleanup"] = backup_cleanup
+    return result
+
+
+# ---------- Safe Rolling Backup Cleanup (~/.local/share/aurora-qa-backups/) ----------
+
+def default_qa_backup_root(home=None):
+    """Return the canonical durable QA backup root `~/.local/share/aurora-qa-backups`."""
+    base = Path(home) if home is not None else Path.home()
+    return base.joinpath(*DEFAULT_QA_BACKUP_ROOT_REL)
+
+
+def matched_protected_backup_tokens(name):
+    """Return all case-insensitive protected tokens (`s0`, `baseline`, `orig`, `qa-dsh45`) matched by `name`."""
+    if not isinstance(name, str):
+        return ()
+    lowered = name.casefold()
+    return tuple(tok for tok in PROTECTED_BACKUP_TOKENS if tok in lowered)
+
+
+def is_protected_backup_name(name):
+    """Return True if `name` contains any protected token (`s0`, `baseline`, `orig`, `qa-dsh45`, case-insensitive)."""
+    return bool(matched_protected_backup_tokens(name))
+
+
+def is_prunable_agy_backup_name(name):
+    """Return True iff `name` is a safe single-segment `agy*` directory name with ZERO protected tokens."""
+    if not isinstance(name, str) or not name or name in (".", ".."):
+        return False
+    if "/" in name or "\\" in name or "\x00" in name:
+        return False
+    if is_protected_backup_name(name):
+        return False
+    return name.startswith("agy")
+
+
+def _is_link_or_reparse(st):
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _is_within_root(path_obj, resolved_root):
+    try:
+        path_obj.relative_to(resolved_root)
+        return True
+    except ValueError:
+        return False
+
+
+def _format_bytes_human(num_bytes):
+    value = float(max(0, int(num_bytes)))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024.0 or unit == "TiB":
+            return f"{int(value)} B" if unit == "B" else f"{value:.2f} {unit}"
+        value /= 1024.0
+    return f"{int(num_bytes)} B"
+
+
+def _symlink_escapes_root(link_path, resolved_root):
+    """Return (escapes: bool, target_str: str) without following the symlink to mutate anything."""
+    try:
+        raw_target = os.readlink(link_path)
+    except OSError:
+        # Unreadable symlink or Windows junction/reparse point: fail closed as escaping!
+        return True, "<unreadable-reparse-point>"
+    target_path = Path(raw_target)
+    candidate = target_path if target_path.is_absolute() else (link_path.parent / target_path)
+    try:
+        resolved_target = candidate.resolve(strict=False)
+    except OSError:
+        return True, raw_target
+    return (not _is_within_root(resolved_target, resolved_root)), raw_target
+
+
+def _inspect_backup_dir_tree(dir_path, resolved_root):
+    """Walk a backup dir without following symlinks, measuring bytes/files and flagging escaping links."""
+    total_bytes = 0
+    file_count = 0
+    escaping_links = []
+    stack = [dir_path]
+    while stack:
+        current = stack.pop()
+        cur_st = current.lstat()
+        if _is_link_or_reparse(cur_st):
+            escapes, raw_target = _symlink_escapes_root(current, resolved_root)
+            if escapes:
+                escaping_links.append({"path": str(current), "target": raw_target})
+            continue
+        if not stat.S_ISDIR(cur_st.st_mode):
+            continue
+        if not _is_within_root(current.resolve(strict=True), resolved_root):
+            escaping_links.append({"path": str(current), "target": "<outside-backup-root>"})
+            continue
+        with os.scandir(current) as it:
+            for entry in it:
+                epath = current / entry.name
+                est = entry.stat(follow_symlinks=False)
+                if entry.is_symlink() or _is_link_or_reparse(est):
+                    escapes, raw_target = _symlink_escapes_root(epath, resolved_root)
+                    if escapes:
+                        escaping_links.append({"path": str(epath), "target": raw_target})
+                    else:
+                        file_count += 1
+                    continue
+                if stat.S_ISDIR(est.st_mode):
+                    stack.append(epath)
+                else:
+                    file_count += 1
+                    if stat.S_ISREG(est.st_mode):
+                        total_bytes += max(0, int(est.st_size))
+    return total_bytes, file_count, escaping_links
+
+
+def _safe_remove_dir_within_root(dir_path, resolved_root):
+    """Bottom-up symlink-safe directory removal strictly confined inside `resolved_root`."""
+    resolved_dir = dir_path.resolve(strict=True)
+    require(
+        resolved_dir != resolved_root and _is_within_root(resolved_dir, resolved_root),
+        "backup_cleanup.escape_attempt",
+    )
+    root_st = dir_path.lstat()
+    require(not _is_link_or_reparse(root_st) and stat.S_ISDIR(root_st.st_mode), "backup_cleanup.not_directory")
+
+    # Gather directories top-down without following links, then remove files and rmdir bottom-up.
+    order = []
+    stack = [dir_path]
+    while stack:
+        current = stack.pop()
+        cur_st = current.lstat()
+        require(not _is_link_or_reparse(cur_st) and stat.S_ISDIR(cur_st.st_mode), "backup_cleanup.symlink_race")
+        require(_is_within_root(current.resolve(strict=True), resolved_root), "backup_cleanup.escape_attempt")
+        order.append(current)
+        with os.scandir(current) as it:
+            for entry in it:
+                epath = current / entry.name
+                est = entry.stat(follow_symlinks=False)
+                if entry.is_symlink() or _is_link_or_reparse(est):
+                    escapes, _raw = _symlink_escapes_root(epath, resolved_root)
+                    require(not escapes, "backup_cleanup.escaping_symlink")
+                    continue
+                if stat.S_ISDIR(est.st_mode):
+                    stack.append(epath)
+
+    removed_files = 0
+    for current in reversed(order):
+        with os.scandir(current) as it:
+            for entry in it:
+                epath = current / entry.name
+                est = entry.stat(follow_symlinks=False)
+                if entry.is_symlink() or _is_link_or_reparse(est):
+                    escapes, _raw = _symlink_escapes_root(epath, resolved_root)
+                    require(not escapes, "backup_cleanup.escaping_symlink")
+                    os.unlink(epath)
+                    removed_files += 1
+                    continue
+                require(not stat.S_ISDIR(est.st_mode), "backup_cleanup.unexpected_subdir")
+                try:
+                    os.unlink(epath)
+                except PermissionError:
+                    if stat.S_ISREG(est.st_mode):
+                        os.chmod(epath, 0o600)
+                        os.unlink(epath)
+                    else:
+                        raise
+                removed_files += 1
+        try:
+            os.rmdir(current)
+        except PermissionError:
+            os.chmod(current, 0o700)
+            os.rmdir(current)
+    return removed_files
+
+
+def _emit_cleanup_logs(logger, lines):
+    if logger is None:
+        return
+    if hasattr(logger, "info") and callable(logger.info):
+        for line in lines:
+            logger.info("%s", line)
+    elif callable(logger):
+        for line in lines:
+            logger(line)
+
+
+def prune_rolling_qa_backups(
+    backup_root=None,
+    *,
+    keep=DEFAULT_ROLLING_BACKUP_KEEP,
+    dry_run=False,
+    pinned_names=None,
+    logger=None,
+):
+    """Safely retain only the newest `keep` (default 2) `agy*` backup dirs under `~/.local/share/aurora-qa-backups/`.
+
+    CRITICAL SAFETY INVARIANTS (NEVER VIOLATED):
+      - NEVER delete any directory whose name contains (case-insensitive) `s0`, `baseline`, `orig`, or `qa-dsh45`.
+      - NEVER delete any non-`agy*` directory or top-level regular file.
+      - NEVER delete symlinks/reparse points or any directory containing symlinks escaping `backup_root`.
+      - Handle missing or empty `backup_root` safely as a zero-error no-op.
+    """
+    require(type(keep) is int and keep >= 0, "backup_cleanup.invalid_keep")
+    require(type(dry_run) is bool, "backup_cleanup.invalid_dry_run")
+    raw_root = default_qa_backup_root() if backup_root is None else Path(backup_root).expanduser()
+    require(
+        ".." not in raw_root.parts and (os.name != "nt" or not raw_root.anchor.startswith("\\\\")),
+        "backup_cleanup.unsafe_root",
+    )
+
+    pinned_set = set()
+    if pinned_names is not None:
+        for item in pinned_names:
+            require(isinstance(item, str) and bool(item), "backup_cleanup.invalid_pinned_name")
+            pinned_set.add(item)
+
+    try:
+        root_st = raw_root.lstat()
+    except FileNotFoundError:
+        log_lines = [
+            strip_ansi(
+                f"[backup-cleanup] root={raw_root} exists=False kept=0 pruned=0 preserved=0 freed=0 B (0 bytes)"
+            )
+        ]
+        _emit_cleanup_logs(logger, log_lines)
+        return {
+            "ok": True,
+            "backup_root": str(raw_root),
+            "exists": False,
+            "dry_run": dry_run,
+            "keep": keep,
+            "protected_tokens": list(PROTECTED_BACKUP_TOKENS),
+            "kept": [],
+            "pruned": [],
+            "preserved": [],
+            "errors": [],
+            "freed_bytes": 0,
+            "would_free_bytes": 0,
+            "freed_human": "0 B",
+            "kept_count": 0,
+            "pruned_count": 0,
+            "preserved_count": 0,
+            "log_lines": log_lines,
+        }
+
+    require(not _is_link_or_reparse(root_st), "backup_cleanup.symlink_root")
+    require(stat.S_ISDIR(root_st.st_mode), "backup_cleanup.not_directory")
+    resolved_root = raw_root.resolve(strict=True)
+
+    candidates = []
+    preserved = []
+    kept = []
+    pruned = []
+    errors = []
+    log_lines = []
+
+    with os.scandir(resolved_root) as it:
+        entries = sorted(it, key=lambda e: e.name)
+
+    for entry in entries:
+        child = resolved_root / entry.name
+        st = entry.stat(follow_symlinks=False)
+        if entry.is_symlink() or _is_link_or_reparse(st):
+            escapes, raw_target = _symlink_escapes_root(child, resolved_root)
+            reason = "symlink_escape" if escapes else "symlink"
+            preserved.append({
+                "name": entry.name,
+                "path": str(child),
+                "reason": reason,
+                "target": raw_target,
+                "escapes_root": escapes,
+            })
+            if escapes:
+                log_lines.append(
+                    strip_ansi(f"[backup-cleanup] PRESERVED symlink escaping root: {child} -> {raw_target}")
+                )
+            continue
+
+        if not stat.S_ISDIR(st.st_mode):
+            preserved.append({"name": entry.name, "path": str(child), "reason": "not_directory"})
+            continue
+
+        if child.resolve(strict=True).parent != resolved_root:
+            preserved.append({"name": entry.name, "path": str(child), "reason": "escapes_backup_root"})
+            continue
+
+        matched = matched_protected_backup_tokens(entry.name)
+        if matched:
+            preserved.append({
+                "name": entry.name,
+                "path": str(child),
+                "reason": "protected_pattern",
+                "matched_tokens": list(matched),
+            })
+            continue
+
+        if not is_prunable_agy_backup_name(entry.name):
+            preserved.append({"name": entry.name, "path": str(child), "reason": "non_agy"})
+            continue
+
+        if entry.name in pinned_set:
+            preserved.append({"name": entry.name, "path": str(child), "reason": "pinned"})
+            continue
+
+        candidates.append((st.st_mtime_ns, entry.name, child))
+
+    # Retain the newest `keep` agy* directories (newest mtime_ns first; name descending tie-breaker).
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    to_keep = candidates[:keep]
+    to_prune = candidates[keep:]
+
+    for mtime_ns, name, child in to_keep:
+        size_bytes, file_count, _esc = _inspect_backup_dir_tree(child, resolved_root)
+        kept.append({
+            "name": name,
+            "path": str(child),
+            "mtime_ns": mtime_ns,
+            "size_bytes": size_bytes,
+            "files": file_count,
+        })
+
+    total_freed_bytes = 0
+    total_would_free_bytes = 0
+    for mtime_ns, name, child in to_prune:
+        # Defense-in-depth re-check of name safety invariants before inspecting or touching disk.
+        if not is_prunable_agy_backup_name(name):
+            preserved.append({"name": name, "path": str(child), "reason": "protected_recheck"})
+            continue
+        size_bytes, file_count, escaping_links = _inspect_backup_dir_tree(child, resolved_root)
+        if escaping_links:
+            preserved.append({
+                "name": name,
+                "path": str(child),
+                "reason": "contains_escaping_symlink",
+                "escaping_links": escaping_links,
+            })
+            log_lines.append(
+                strip_ansi(
+                    f"[backup-cleanup] SKIPPED {child} (contains_escaping_symlink: "
+                    f"{escaping_links[0]['path']} -> {escaping_links[0]['target']})"
+                )
+            )
+            continue
+
+        if dry_run:
+            total_would_free_bytes += size_bytes
+            pruned.append({
+                "name": name,
+                "path": str(child),
+                "mtime_ns": mtime_ns,
+                "freed_bytes": 0,
+                "would_free_bytes": size_bytes,
+                "files_removed": 0,
+                "would_remove_files": file_count,
+                "dry_run": True,
+            })
+            log_lines.append(
+                strip_ansi(
+                    f"[backup-cleanup] dry-run would prune {child} "
+                    f"({_format_bytes_human(size_bytes)}, {file_count} files)"
+                )
+            )
+            continue
+
+        try:
+            removed_files = _safe_remove_dir_within_root(child, resolved_root)
+        except (Blocked, OSError) as exc:
+            err_msg = str(exc)
+            errors.append({"name": name, "path": str(child), "error": err_msg})
+            log_lines.append(strip_ansi(f"[backup-cleanup] ERROR pruning {child}: {err_msg}"))
+            continue
+
+        total_freed_bytes += size_bytes
+        pruned.append({
+            "name": name,
+            "path": str(child),
+            "mtime_ns": mtime_ns,
+            "freed_bytes": size_bytes,
+            "freed_human": _format_bytes_human(size_bytes),
+            "files_removed": removed_files,
+            "dry_run": False,
+        })
+        log_lines.append(
+            strip_ansi(
+                f"[backup-cleanup] pruned {child} "
+                f"(freed {_format_bytes_human(size_bytes)}, {removed_files} files)"
+            )
+        )
+
+    effective_freed = total_would_free_bytes if dry_run else total_freed_bytes
+    log_lines.append(
+        strip_ansi(
+            f"[backup-cleanup] root={resolved_root} kept={len(kept)} pruned={len(pruned)} "
+            f"preserved={len(preserved)} errors={len(errors)} "
+            f"freed={_format_bytes_human(total_freed_bytes)} ({total_freed_bytes} bytes) "
+            f"dry_run={dry_run}"
+        )
+    )
+    _emit_cleanup_logs(logger, log_lines)
+    return {
+        "ok": not errors,
+        "backup_root": str(resolved_root),
+        "exists": True,
+        "dry_run": dry_run,
+        "keep": keep,
+        "protected_tokens": list(PROTECTED_BACKUP_TOKENS),
+        "kept": kept,
+        "pruned": pruned,
+        "preserved": preserved,
+        "errors": errors,
+        "freed_bytes": total_freed_bytes,
+        "would_free_bytes": total_would_free_bytes if dry_run else total_freed_bytes,
+        "freed_human": _format_bytes_human(effective_freed),
+        "kept_count": len(kept),
+        "pruned_count": len(pruned),
+        "preserved_count": len(preserved),
+        "log_lines": log_lines,
     }
 
 
@@ -2734,6 +3174,17 @@ def main(argv=None):
     ru.add_argument("--app-ron-sha256", default=None)
     ru.add_argument("--no-always-recreate", action="store_true")
     ru.add_argument("--no-verify-active", action="store_true")
+    ru.add_argument("--cleanup-backup-root", default=None, help="optional rolling backup root to prune after restore")
+    ru.add_argument("--cleanup-keep", type=int, default=DEFAULT_ROLLING_BACKUP_KEEP)
+    cb = sub.add_parser(
+        "cleanup-backups",
+        help="retain only newest 2 agy* dirs under ~/.local/share/aurora-qa-backups/ while preserving s0/baseline/orig/qa-dsh45",
+    )
+    cb.add_argument("--backup-root", default=None, help="defaults to ~/.local/share/aurora-qa-backups")
+    cb.add_argument("--keep", type=int, default=DEFAULT_ROLLING_BACKUP_KEEP)
+    cb.add_argument("--dry-run", action="store_true")
+    cb.add_argument("--pin", action="append", default=None, help="directory name(s) to preserve in addition to protected tokens")
+    cb.add_argument("--json", action="store_true", dest="as_json")
 
     a = cli.parse_args(argv)
     try:
@@ -2837,9 +3288,23 @@ def main(argv=None):
                 app_ron_baseline_sha256=a.app_ron_sha256,
                 always_recreate_transient=not a.no_always_recreate,
                 verify_active=not a.no_verify_active,
+                cleanup_backup_root=a.cleanup_backup_root,
+                cleanup_keep=a.cleanup_keep,
             )
             print(json.dumps(outcome, sort_keys=True))
             return 0
+        if a.command == "cleanup-backups":
+            report = prune_rolling_qa_backups(
+                a.backup_root,
+                keep=a.keep,
+                dry_run=a.dry_run,
+                pinned_names=a.pin,
+            )
+            if a.as_json:
+                print(json.dumps(report, sort_keys=True))
+            else:
+                print("\n".join(report["log_lines"]))
+            return 0 if report["ok"] else 2
         if a.command in ("backup-create", "backup-check", "validate"):
             plan = load(a.plan)
             inventory = load(a.inventory, MAX_INVENTORY_JSON)
