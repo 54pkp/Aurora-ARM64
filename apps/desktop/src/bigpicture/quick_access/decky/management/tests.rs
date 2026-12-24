@@ -807,7 +807,9 @@ fn d0411_draw_stage_route_for_owner(
         assert_eq!(frame, if protected { FrameAction::Protected } else { FrameAction::Proceed });
         let protected_frame = frame == FrameAction::Protected;
         let rt = tokio::runtime::Handle::current();
-        let output = if page.stage_review.is_some() {
+        let output = if page.has_unconfirmed_stage() {
+            page.show_unconfirmed_stage(&mut rows, ctx, protected_frame)
+        } else if page.stage_review.is_some() {
             page.show_stage_review(&mut rows, ctx.clone(), owner, protected_frame, backend.clone(),
                 move |_| (rt, None, Vec::new()))
         } else if page.zip_picker.is_some() {
@@ -885,9 +887,23 @@ async fn d0411_select_upgrade_zip(page: &mut Management, ctx: &egui::Context, fi
     assert!(page.zip_picker.is_none());
 }
 
+async fn d0411_wait_preview_reply(page: &Management) {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while !page.stage_pending.as_ref().unwrap().task.is_finished() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("isolated ZIP preparation did not finish");
+}
+
 async fn d0411_prepare_upgrade(page: &mut Management, ctx: &egui::Context, fixture: &Arc<D0411Fixture>) {
     d0411_select_upgrade_zip(page, ctx, fixture).await;
-    assert_eq!(d0411_collect(page, ctx.cumulative_frame_nr()).await, CANCEL);
+    d0411_wait_preview_reply(page).await;
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    let backend = StageBackend::Isolated(Some(fixture.clone()));
+    assert!(matches!(
+        d0411_draw_stage_route(page, ctx, &mut focus, false, backend),
+        Some(Navigation::Focus(target)) if target == CANCEL
+    ));
     let preview = page.stage_review.as_ref().unwrap().plan.preview();
     assert_eq!(preview.operation, staging::Operation::Upgrade);
     assert_eq!(preview.current.as_ref().unwrap().version, "1.0.0");
@@ -1254,14 +1270,22 @@ async fn d0411_back_drops_queued_zip_review_before_return_to_catalog() {
     assert!(matches!(page.selected, Some(Selection::Loader(_))));
     // A ZIP prepare can complete just before Back while the detail has not
     // collected its result yet. Do not take the reply (that would show review).
-    tokio::time::timeout(Duration::from_secs(12), async {
-        while !page.stage_pending.as_ref().unwrap().task.is_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }).await.expect("isolated ZIP preparation did not finish");
+    d0411_wait_preview_reply(&page).await;
     assert_eq!(fixture.stage_entries("work").len(), before_work.len() + 1);
 
-    // Hardware B and the native Back row both route through Management::back.
+    // Model the already displayed verification page, after its opening-input
+    // fence elapsed. The active Back row must win over a ready review reply.
+    page.suppress = false;
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    focus.current = Some(qa_id(BACK));
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, true, backend.clone()).is_none());
+    assert!(page.stage_pending.is_some() && page.stage_review.is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Back)
+    ));
+    assert!(page.stage_pending.is_some() && page.stage_review.is_none());
+    // The production Panel routes Navigation::Back through this same handler.
     let mut section = SectionState::default();
     assert!(page.back(&mut section));
     assert!(page.is_open() && page.selected.is_none());
@@ -1272,7 +1296,6 @@ async fn d0411_back_drops_queued_zip_review_before_return_to_catalog() {
 
     // The cancelled reply cannot show a confirmation or accept a stray A
     // after returning to the catalog.
-    let mut focus = crate::bigpicture::focus::Focus::default();
     focus.current = Some(qa_id("decky-manage-stage-confirm").with(ctx.cumulative_frame_nr()));
     assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, true, backend.clone()).is_none());
     assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend).is_none());

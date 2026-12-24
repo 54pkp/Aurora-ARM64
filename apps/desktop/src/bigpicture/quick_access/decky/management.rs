@@ -2321,6 +2321,49 @@ impl Management {
         FrameAction::Proceed
     }
 
+    fn has_unconfirmed_stage(&self) -> bool {
+        self.stage_pending.as_ref().is_some_and(|job| !job.writing)
+    }
+
+    fn show_management_back_row(&self, rows: &mut DrawerRows<'_>) -> bool {
+        rows.button(
+            qa_id(BACK),
+            icons::BACK,
+            if self.selected.is_some() {
+                t!("Manage plugins")
+            } else {
+                t!("Back to plugins")
+            },
+            "",
+            false,
+        )
+    }
+
+    fn show_unconfirmed_stage(
+        &mut self, rows: &mut DrawerRows<'_>, ctx: &egui::Context, protected: bool,
+    ) -> Option<Navigation> {
+        let first_active_pass = !protected && ctx.current_pass_index() == 0;
+        let blocked = !first_active_pass || std::mem::take(&mut self.suppress);
+        // A prepared reply can arrive in the very frame the user activates
+        // the visible Back row. Route that input before consuming the reply;
+        // Panel::navigate then retires the preview through Management::back.
+        if self.show_management_back_row(rows) && !blocked {
+            return Some(Navigation::Back);
+        }
+        if first_active_pass && let Some(target) = self.collect_stage(ctx.cumulative_frame_nr()) {
+            self.suppress = true;
+            return Some(Navigation::Focus(target));
+        }
+        if let Some(job) = &self.stage_pending {
+            rows.note(if job.downloading {
+                t!("Downloading and verifying plugin package…")
+            } else {
+                t!("Verifying staged plugin package…")
+            });
+        }
+        None
+    }
+
     // The management page owns the route; only its live callers choose Live.
     // Offline coverage substitutes the isolated backend, not the row decisions.
     fn show_stage_review(
@@ -2467,6 +2510,9 @@ impl Management {
                 return None;
             }
             FrameAction::Protected | FrameAction::Proceed => {}
+        }
+        if self.has_unconfirmed_stage() {
+            return self.show_unconfirmed_stage(rows, &ctx, protected);
         }
         if !protected {
             let loader_done = self.collect();
@@ -2737,28 +2783,11 @@ impl Management {
             return None;
         }
         let blocked = protected || std::mem::take(&mut self.suppress) || ctx.current_pass_index() != 0;
-        if rows.button(
-            qa_id(BACK),
-            icons::BACK,
-            if self.selected.is_some() {
-                t!("Manage plugins")
-            } else {
-                t!("Back to plugins")
-            },
-            "",
-            false,
-        ) && !blocked
-        {
+        if self.show_management_back_row(rows) && !blocked {
             return Some(Navigation::Back);
         }
-        if let Some(job) = &self.stage_pending {
-            rows.note(if job.writing {
-                t!("Applying staged package change…")
-            } else if job.downloading {
-                t!("Downloading and verifying plugin package…")
-            } else {
-                t!("Verifying staged plugin package…")
-            });
+        if self.stage_pending.is_some() {
+            rows.note(t!("Applying staged package change…"));
             return None;
         }
         if let Some(job) = &self.pending {
