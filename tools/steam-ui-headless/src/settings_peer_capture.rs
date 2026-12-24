@@ -276,7 +276,7 @@ impl PeerCapture {
         let (icon_center, label_left) = category_positions(row, pad, self.category_border_css);
         let icon = Rect::from_center_size(pos2(icon_center, row.center().y), tab.icon.size());
         settings_paint::paint_wireless_geometry(
-            &rp, icon, SpPalette::HIGH_EMPHASIS, PeerSignal::STATIC_CATEGORY,
+            &rp, icon, SpPalette::HIGH_EMPHASIS, None,
         );
         paint_category_caption(&rp, row, label_left, lang, self.category_baseline_css);
         let layout_width = screen.width() * self.layout_width_ratio;
