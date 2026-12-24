@@ -1128,11 +1128,12 @@ fn paint_bound_detail(
     );
     let blur = (detail_has_blur && textures.get(DETAIL_HERO_BLUR_INDEX).is_some())
         .then(|| crate::fixture::id(DETAIL_HERO_BLUR_INDEX));
-    if let Some(texture) = blur {
-        detail_body_paint::paint_detail_hero_blur_base(p, hero, screen, texture);
-    }
-    detail_body_paint::paint_detail_reflected_body(p, hero, screen, blur);
-    image_cover(p, hero, HERO_INDEX, textures[HERO_INDEX].size());
+    let [w, h] = textures[HERO_INDEX].size();
+    let sharp = egui::load::SizedTexture {
+        id: crate::fixture::id(HERO_INDEX), size: vec2(w as f32, h as f32),
+    };
+    let reflection = detail_body_paint::paint_detail_hero_art(p, hero, screen, sharp, blur);
+    detail_body_paint::paint_detail_reflected_body(p, hero, screen, reflection);
     if canvas.footer_css.is_some() {
         let fade = snapshot_rect(screen, canvas, [0.0, 0.0, 1353.5, SpMetrics::DETAIL_TOP_GRADIENT_HEIGHT])
             .intersect(hero);
@@ -1140,12 +1141,8 @@ fn paint_bound_detail(
     }
     let logo = snapshot_rect(screen, canvas, [26.0, 89.5, 436.0, 245.5]);
     let [w, h] = textures[LOGO_INDEX].size();
-    let logo_scale = (logo.width() / w as f32).min(logo.height() / h as f32);
-    p.image(
-        crate::fixture::id(LOGO_INDEX),
-        Rect::from_center_size(logo.center(), vec2(w as f32, h as f32) * logo_scale),
-        Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-        Color32::WHITE,
+    detail_body_paint::paint_detail_logo(
+        p, logo, Align2::CENTER_CENTER, crate::fixture::id(LOGO_INDEX), vec2(w as f32, h as f32),
     );
 
     if state == BoundDetail::InstalledActivity {

@@ -406,6 +406,41 @@ pub(super) fn detail_cover_uv(image: egui::Vec2, rect: Rect) -> Option<Rect> {
     Some(Rect::from_center_size(pos2(0.5, 0.5), uv))
 }
 
+/// Apply the publisher logo's contain layout, then quantize its destination
+/// origin and size once to device pixels. Rounding both opposite edges
+/// independently would alternately grow/shrink an identical logo as it moves.
+fn detail_logo_draw_rect(slot: Rect, source: egui::Vec2, anchor: Align2, dpr: f32) -> Option<Rect> {
+    if !primitives::rect_is_finite(slot) || !slot.is_positive() || !source.x.is_finite()
+        || !source.y.is_finite() || source.x <= 0.0 || source.y <= 0.0
+        || !dpr.is_finite() || dpr <= 0.0
+    {
+        return None;
+    }
+    let scale = (slot.width() / source.x).min(slot.height() / source.y);
+    let size = source * scale;
+    let snapped_size = vec2((size.x * dpr).round(), (size.y * dpr).round()) / dpr;
+    if !snapped_size.x.is_finite() || !snapped_size.y.is_finite()
+        || snapped_size.x <= 0.0 || snapped_size.y <= 0.0
+    {
+        return None;
+    }
+    let origin = anchor.align_size_within_rect(size, slot).min;
+    let origin = pos2((origin.x * dpr).round(), (origin.y * dpr).round()) / dpr;
+    let rect = Rect::from_min_size(origin, snapped_size);
+    primitives::rect_is_finite(rect).then_some(rect)
+}
+
+pub(super) fn paint_detail_logo(
+    p: &Painter, slot: Rect, anchor: Align2, texture: egui::TextureId, source: egui::Vec2,
+) -> bool {
+    let Some(draw) = detail_logo_draw_rect(slot, source, anchor, p.ctx().pixels_per_point()) else {
+        return false;
+    };
+    let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    p.with_clip_rect(p.clip_rect().intersect(slot)).image(texture, draw, uv, Color32::WHITE);
+    true
+}
+
 pub(super) fn paint_detail_hero_veil(
     p: &Painter,
     hero: Rect,
@@ -419,17 +454,27 @@ pub(super) fn paint_detail_hero_veil(
     primitives::sp_vertical_gradient(p, rect, SpPalette::BAR_TRANSLUCENT_BG, Color32::TRANSPARENT);
 }
 
-/// Paint beneath the caller's sharp Hero without substituting a sharp image
-/// or screenshot for the optional separate, same-game blur asset.
-#[allow(dead_code)] // Used only when the caller resolves a separate base layer.
-pub(super) fn paint_detail_hero_blur_base(
-    p: &Painter, hero: Rect, clip: Rect, texture: egui::TextureId,
-) {
+/// Paint the accepted sharp Hero and its separately resolved blurred underlay
+/// for this frame. The returned texture is the only reflection input below
+/// the seam. The caller supplies only a verified same-game pair.
+pub(super) fn paint_detail_hero_art(
+    p: &Painter, hero: Rect, clip: Rect, sharp: egui::load::SizedTexture,
+    blur: Option<egui::TextureId>,
+) -> Option<egui::TextureId> {
+    if !hero.is_positive() { return None; }
+    let uv = detail_cover_uv(sharp.size, hero)?;
+    let blur = blur.filter(|id| *id != sharp.id);
     let clip = hero.intersect(clip).intersect(p.clip_rect());
     if clip.is_positive() {
-        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-        p.with_clip_rect(clip).image(texture, hero, uv, Color32::WHITE);
+        let p = p.with_clip_rect(clip);
+        if let Some(texture) = blur {
+            let full_uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+            p.image(texture, hero, full_uv, Color32::WHITE);
+        }
+        p.image(sharp.id, hero, uv, Color32::WHITE);
     }
+    // A scrolled-off Hero can still have a visible reflection below it.
+    blur
 }
 
 /// TC-6 C02: composite the actual same-game reflection before the .25 body tint.
@@ -921,6 +966,67 @@ mod detail_material_tests {
             _ => None,
         }).expect("only the explicitly resolved avatar should draw");
         assert!(mesh.vertices.iter().all(|v| (0.25..=0.75).contains(&v.uv.x)));
+    }
+
+    #[test]
+    fn detail_logo_contain_snaps_origin_and_size_once_across_dpi_and_anchors() {
+        let slot = Rect::from_min_size(pos2(25.25, 89.5), vec2(436.0, 245.5));
+        let source = vec2(640.0, 360.0);
+        for dpr in [1.0, 1.42, 2.0] {
+            let center = detail_logo_draw_rect(slot, source, Align2::CENTER_CENTER, dpr).unwrap();
+            let bottom = detail_logo_draw_rect(slot, source, Align2::LEFT_BOTTOM, dpr).unwrap();
+            let scaled = center.size() * dpr;
+            assert!((scaled.x - scaled.x.round()).abs() < 0.0001);
+            assert!((scaled.y - scaled.y.round()).abs() < 0.0001);
+            assert!(((bottom.size() - center.size()) * dpr).length() < 0.0001);
+            assert!((bottom.left() - slot.left()).abs() * dpr <= 0.5);
+            assert!((bottom.bottom() - slot.bottom()).abs() * dpr <= 1.0);
+        }
+        assert!(detail_logo_draw_rect(slot, egui::Vec2::ZERO, Align2::CENTER_CENTER, 1.42).is_none());
+        assert!(detail_logo_draw_rect(slot, source, Align2::CENTER_CENTER, f32::NAN).is_none());
+    }
+
+    #[test]
+    fn shared_hero_and_reflection_keep_pair_order_and_scroll_clip() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_max(Pos2::ZERO, pos2(192.0, 108.0));
+        let owner = Rect::from_min_max(pos2(8.0, 12.0), pos2(184.0, 92.0));
+        let sharp_id = egui::TextureId::User(55);
+        let blur_id = egui::TextureId::User(77);
+        let tint = Color32::WHITE.gamma_multiply(0.20);
+        for (top, blur, ids) in [
+            (0.0, Some(blur_id), vec![blur_id, sharp_id, blur_id]),
+            (-55.0, Some(blur_id), vec![blur_id]),
+            (0.0, Some(sharp_id), vec![sharp_id]),
+            (0.0, None, vec![sharp_id]),
+        ] {
+            let hero = Rect::from_min_size(pos2(0.0, top), vec2(192.0, 51.0));
+            let mut frame = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(viewport), ..Default::default()
+            }, |ui| {
+                let p = ui.painter().with_clip_rect(owner);
+                let sharp = egui::load::SizedTexture { id: sharp_id, size: vec2(640.0, 360.0) };
+                let pair = paint_detail_hero_art(&p, hero, viewport, sharp, blur);
+                paint_detail_reflected_body(&p, hero, viewport, pair);
+            });
+            frame.textures_delta.clear();
+            let meshes: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) if [sharp_id, blur_id].contains(&mesh.texture_id) =>
+                    Some((shape.clip_rect, mesh)),
+                _ => None,
+            }).collect();
+            assert_eq!(meshes.iter().map(|(_, m)| m.texture_id).collect::<Vec<_>>(), ids);
+            if blur == Some(blur_id) {
+                let (clip, mesh) = meshes.last().unwrap();
+                let dest = detail_blur_reflection_rect(hero).unwrap();
+                assert_eq!(mesh.vertices[0].pos.y, hero.bottom());
+                assert_eq!(mesh.vertices[0].uv.y, 1.0);
+                assert_eq!(mesh.vertices[2].uv.y, 0.0);
+                assert_eq!(mesh.vertices[0].color, tint);
+                assert_eq!(mesh.vertices[2].color, Color32::TRANSPARENT);
+                assert_eq!(*clip, owner.intersect(dest));
+            }
+        }
     }
 
     #[test]

@@ -38,7 +38,8 @@ use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
 pub(crate) use super::detail_body_paint::GameDetailHeroLayout;
 use super::detail_body_paint::{
     detail_cover_uv, detail_hero_edge_shade, detail_hero_layout_scoped, paint_detail_hero_veil,
-    paint_detail_icon_face, paint_detail_installed_play_face, detail_sample_wash, paint_detail_sampled_wash, DetailWash,
+    paint_detail_icon_face, paint_detail_installed_play_face, paint_detail_logo, paint_detail_hero_art,
+    detail_sample_wash, paint_detail_sampled_wash, DetailWash,
     detail_blur_reflection_rect, paint_detail_reflected_body, detail_activity_body_area,
     paint_detail_activity_friends, paint_detail_stock_friends_heading, DetailFriendCard,
     DetailFriendSectionText, STATS_GAP_PX, DETAIL_BODY_WASH_COLUMNS,
@@ -1068,7 +1069,7 @@ fn detail_logo_slot(
 struct DetailBodyMaterial {
     caption_below_cover: bool,
     texture: Option<egui::load::SizedTexture>,
-    reflection: Option<egui::load::SizedTexture>,
+    reflection: Option<egui::TextureId>,
     wash: Option<DetailWash>,
 }
 
@@ -1085,19 +1086,20 @@ fn paint_hero_banner(
 
     let hero_url = crate::builtin::library::game_art_hero(model.app_id);
     let header_url = art::header(model.app_id);
-    let hero_ready = w::paint_cover(ui, hero_rect, &hero_url, CornerRadius::ZERO);
-    let backdrop = if hero_ready {
-        Some(hero_url.as_str())
-    } else if w::image_state(ui, &hero_url) == w::ImageState::Missing
-        && w::paint_cover(ui, hero_rect, &header_url, CornerRadius::ZERO)
-    {
-        Some(header_url.as_str())
+    let sharp = w::cover_texture_first(ui, hero_rect, &[hero_url.as_str()]);
+    let hero_ready = sharp.is_some();
+    let (front, backdrop) = if hero_ready {
+        (sharp, Some(hero_url.as_str()))
+    } else if w::image_state(ui, &hero_url) == w::ImageState::Missing {
+        let header = w::cover_texture_first(ui, hero_rect, &[header_url.as_str()]);
+        let source = header.as_ref().map(|_| header_url.as_str());
+        (header, source)
     } else {
-        None
+        (None, None)
     };
     let hero_visible = hero_rect.intersect(ui.clip_rect()).is_positive();
     let body_visible = detail_ambient_band(hero_rect, style).intersect(page_clip).is_positive();
-    let reflection = if style.native_ambient && hero_ready && !behind_gear && !high_contrast
+    let blur = if style.native_ambient && hero_ready && !behind_gear && !high_contrast
         && detail_blur_reflection_rect(hero_rect).is_some_and(|r| r.intersect(page_clip).is_positive())
     {
         steam_art.and_then(|(root, runtime)| {
@@ -1106,6 +1108,9 @@ fn paint_hero_banner(
     } else {
         None
     };
+    let reflection = front.and_then(|art| {
+        paint_detail_hero_art(ui.painter(), hero_rect, ui.clip_rect(), art, blur.map(|tex| tex.id))
+    });
     let wants_underlay = !model.is_soundtrack && !high_contrast && (hero_visible || body_visible);
     // Only the separately sourced publisher image can be the native reflection.
     // Pending, missing and unsupported pairs keep the original soft fallback.
@@ -1156,7 +1161,10 @@ fn paint_hero_banner(
     let blurred_logo = behind_gear && w::image_state(ui, &logo_url) == w::ImageState::Ready
         && detail_soft_art_texture(ui, slot, &logo_url, true)
             .is_some_and(|art| paint_detail_art(ui, slot, art, Some(align)));
-    let missing_logo = !blurred_logo && !w::paint_contain(ui, slot, &logo_url, align);
+    let missing_logo = !blurred_logo
+        && !w::load_contained_texture(ui, &logo_url, slot.size()).is_some_and(|logo| {
+            paint_detail_logo(ui.painter(), slot, align, logo.id, logo.size)
+        });
     if missing_logo && show_detail_title_fallback(backdrop.is_some(), &model.name) {
         paint_hero_title(ui.painter(), layout.logo_rect, &model.name, s);
     }
@@ -1237,7 +1245,7 @@ fn paint_detail_body_material(
     p: &Painter, hero: Rect, page_clip: Rect, body: DetailBodyMaterial, style: DetailPaintStyle,
 ) {
     if style.native_ambient && !style.high_contrast && let Some(blur) = body.reflection {
-        paint_detail_reflected_body(p, hero, page_clip, Some(blur.id));
+        paint_detail_reflected_body(p, hero, page_clip, Some(blur));
         return;
     }
     if let Some(art) = body.texture {

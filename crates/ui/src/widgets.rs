@@ -566,9 +566,14 @@ pub fn prefetch_first(ui: &Ui, urls: &[&str], size: Vec2) {
     }
 }
 
+/// Resolve the standard contain texture without drawing it.
+pub fn load_contained_texture(ui: &Ui, url: &str, size: Vec2) -> Option<egui::load::SizedTexture> {
+    load(ui, url, size, false).1
+}
+
 /// Draw a remote image as large as fits in `rect`, anchored by `align`.
 pub fn paint_contain(ui: &Ui, rect: Rect, url: &str, align: Align2) -> bool {
-    let (_, Some(texture)) = load(ui, url, rect.size(), false) else {
+    let Some(texture) = load_contained_texture(ui, url, rect.size()) else {
         return false;
     };
     paint_contain_texture(ui, rect, texture, align);
