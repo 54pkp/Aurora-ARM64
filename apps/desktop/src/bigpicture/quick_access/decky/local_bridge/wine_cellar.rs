@@ -19,10 +19,12 @@ use crate::bigpicture::system::accessibility::fixed_label;
 use client::compat::{
     ActiveSession, CompatToolEntry, CompatWriteAction, CompatWriteContext, CompatWriteError,
     CompatWritePlan, ToolChoice, ToolHealth, WritePolicy, confine_compat_tool_dir_shallow,
-    confine_compat_tool_path, detect_missing_configured_tools, find_installed_tool,
+    confine_compat_tool_path, find_installed_tool,
     inspect_tool_selection, is_valid_dir_name, is_valid_tool_name, pick_fallback_tool,
     plan_compat_write, verified_compat_tools_dir,
 };
+#[cfg(test)]
+use client::compat::detect_missing_configured_tools;
 use i18n::t;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1556,8 +1558,9 @@ fn localized_fallback(notice: &client::compat::FallbackNotice) -> String {
     }.actionable_warning()
 }
 
-/// Surface clear fallback notifications for any configured global default or
-/// per-game tool that is currently missing or invalid.
+/// Test oracle for selecting missing configured tools. Never emit this
+/// host-only data in response to a page status query.
+#[cfg(test)]
 pub(super) fn startup_fallback_notices(
     installed: &[CompatToolEntry],
     global_default: Option<&str>,
