@@ -190,44 +190,45 @@ pub(crate) fn paint_switch_thumb(p: &Painter, thumb: Option<(Pos2, f32)>, fill: 
     }
 }
 
-/// Only a bounded number of lit parts (center, then three arcs), or no
-/// reading. This cannot carry a radio identity, a raw reading or link state.
+/// Anonymous appearance only. None/invalid scan is Unknown; zero is a
+/// real reported zero, not an assertion that the radio is disconnected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PeerSignal(Option<u8>);
+pub(crate) enum PeerSignal {
+    Unknown,
+    Zero,
+    One,
+    Two,
+    Three,
+    Four,
+}
 
 impl PeerSignal {
-    pub(crate) const UNKNOWN: Self = Self(None);
-    pub(crate) const STATIC_CATEGORY: Self = Self(Some(4));
-
-    fn from_lit_parts(parts: Option<u8>) -> Self {
-        match parts {
-            Some(0..=4) => Self(parts),
-            _ => Self::UNKNOWN,
+    pub(crate) fn from_scan_percent(percent: Option<u8>) -> Self {
+        match percent {
+            Some(0) => Self::Zero,
+            Some(1..=19) => Self::One,
+            Some(20..=39) => Self::Two,
+            Some(40..=69) => Self::Three,
+            Some(70..=100) => Self::Four,
+            _ => Self::Unknown,
         }
     }
 
-    pub(crate) fn from_scan_percent(percent: Option<u8>) -> Self {
-        // Retain the existing positive scan thresholds. One lit part can
-        // represent a typed visual tier, but is not inferred from a scan.
-        Self::from_lit_parts(match percent {
-            Some(0) => Some(0),
-            Some(1..=39) => Some(2),
-            Some(40..=69) => Some(3),
-            Some(70..=100) => Some(4),
-            _ => None,
-        })
-    }
-
-    fn ink(self, ink: Color32, part: u8) -> Color32 {
-        match self.0 {
-            Some(lit) if part < lit => ink,
-            Some(_) => ink.gamma_multiply(0.25),
-            None => {
-                // Preserve the measured neutral silhouette: 64/255 for
-                // opaque ink, including the center, without inferring bars.
+    fn treatment(self, ink: Color32) -> (Color32, Option<usize>) {
+        // Center wedge + three arcs are the four marks. Retain the old
+        // 40/70 boundaries and split the low range at 20; these are our
+        // live presentation bins, not measured reference-network states.
+        match self {
+            Self::Unknown => {
                 let [r, g, b, a] = ink.to_srgba_unmultiplied();
-                Color32::from_rgba_unmultiplied(r, g, b, ((u16::from(a) + 2) / 4) as u8)
+                let alpha = ((u16::from(a) + 2) / 4) as u8;
+                (Color32::from_rgba_unmultiplied(r, g, b, alpha), None)
             }
+            Self::Zero => (ink, Some(0)),
+            Self::One => (ink, Some(1)),
+            Self::Two => (ink, Some(2)),
+            Self::Three => (ink, Some(3)),
+            Self::Four => (ink, Some(4)),
         }
     }
 }
@@ -246,7 +247,8 @@ impl PeerGlyphs {
         if let Some(security) = self.security {
             paint_lock(p, security, SpPalette::GREYNEUTRAL_10, self.row_surface);
         }
-        paint_wireless_geometry(p, self.signal, self.signal_ink, self.strength);
+        let (ink, marks) = self.strength.treatment(self.signal_ink);
+        paint_wireless_geometry(p, self.signal, ink, marks);
     }
 }
 
@@ -341,12 +343,7 @@ pub(crate) fn paint_internet_category(p: &Painter, rect: Rect, ink: Color32) {
 }
 
 // Static category or neutral/known peer arcs from the pinned Settings vector.
-pub(crate) fn paint_wireless_geometry(
-    p: &Painter,
-    rect: Rect,
-    ink: Color32,
-    strength: PeerSignal,
-) {
+pub(crate) fn paint_wireless_geometry(p: &Painter, rect: Rect, ink: Color32, marks: Option<usize>) {
     let u = rect.width().min(rect.height()) / 36.0;
     let center = rect.min + vec2(3.0, 33.0) * u;
     let point = |r: f32, i: usize| {
@@ -355,15 +352,17 @@ pub(crate) fn paint_wireless_geometry(
     };
     let mut wedge = vec![center];
     wedge.extend((0..=24).map(|i| point(7.54, i)));
-    p.add(egui::Shape::convex_polygon(
-        wedge,
-        strength.ink(ink, 0),
-        Stroke::NONE,
-    ));
+    let mark_ink = |i| {
+        if marks.is_none_or(|n| i < n) { ink } else { ink.gamma_multiply(0.25) }
+    };
+    p.add(egui::Shape::convex_polygon(wedge, mark_ink(0), Stroke::NONE));
     for (i, radius) in [12.92, 20.46, 28.0].into_iter().enumerate() {
         p.add(egui::Shape::line(
             (0..=24).map(|i| point(radius, i)).collect(),
-            Stroke::new(4.0 * u, strength.ink(ink, i as u8 + 1)),
+            Stroke::new(
+                4.0 * u,
+                mark_ink(i + 1),
+            ),
         ));
     }
 }
@@ -399,6 +398,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peer_signal_tiers_distinguish_reported_zero_from_unknown() {
+        for (sample, tier) in [
+            (None, PeerSignal::Unknown),
+            (Some(0), PeerSignal::Zero),
+            (Some(1), PeerSignal::One), (Some(19), PeerSignal::One),
+            (Some(20), PeerSignal::Two), (Some(39), PeerSignal::Two),
+            (Some(40), PeerSignal::Three), (Some(69), PeerSignal::Three),
+            (Some(70), PeerSignal::Four), (Some(100), PeerSignal::Four),
+            (Some(101), PeerSignal::Unknown), (Some(255), PeerSignal::Unknown),
+        ] {
+            assert_eq!(PeerSignal::from_scan_percent(sample), tier);
+        }
+    }
+
+    #[test]
+    fn peer_signal_changes_ink_for_zero_to_four_marks_not_geometry() {
+        use egui::epaint::ColorMode;
+        let ctx = egui::Context::default();
+        let slot = Rect::from_min_size(pos2(10.0, 8.0), vec2(24.0, 24.0));
+        let ink = SpPalette::FIELD_LABEL;
+        let [r, g, b, _] = ink.to_array();
+        let neutral = Color32::from_rgba_unmultiplied(r, g, b, 64);
+        let paint_paths = |strength| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(80.0, 64.0))),
+                    ..Default::default()
+                },
+                |ui| PeerGlyphs {
+                    security: None, signal: slot, strength, signal_ink: ink,
+                    row_surface: SpPalette::GREYNEUTRAL_6,
+                }.paint(ui.painter()),
+            );
+            out.textures_delta.clear();
+            out.shapes.into_iter().filter_map(|item| match item.shape {
+                egui::Shape::Path(path) => Some(path), _ => None
+            }).collect::<Vec<_>>()
+        };
+        let unknown = paint_paths(PeerSignal::Unknown);
+        assert_eq!(unknown.len(), 4);
+        assert_eq!(unknown[0].fill, neutral);
+        assert!(unknown[1..].iter().all(|arc| arc.stroke.color == ColorMode::Solid(neutral)));
+        assert_eq!(PeerSignal::Zero.treatment(ink).1, Some(0));
+        assert_eq!(PeerSignal::Unknown.treatment(ink).1, None);
+        for (tier, lit) in [
+            (PeerSignal::Zero,0), (PeerSignal::One,1), (PeerSignal::Two,2),
+            (PeerSignal::Three,3), (PeerSignal::Four,4),
+        ] {
+            let paths = paint_paths(tier);
+            assert_eq!(paths.len(), 4);
+            for (i, (path, reference)) in paths.iter().zip(&unknown).enumerate() {
+                assert_eq!(path.points, reference.points);
+                assert_eq!(path.stroke.width, reference.stroke.width);
+                let color = if i < lit { ink } else { ink.gamma_multiply(0.25) };
+                if i == 0 { assert_eq!(path.fill, color); }
+                else { assert_eq!(path.stroke.color, ColorMode::Solid(color)); }
+            }
+        }
+    }
+
+    #[test]
     fn measured_launcher_density_respects_compact_fonts_zoom_and_touch() {
         let density = |natural, unit, zoom| launcher_page_scale(natural, unit, zoom, 1.06);
         let css = density(1.765, Some(1.0), 1.0) * 1.06;
@@ -410,72 +470,7 @@ mod tests {
         assert_eq!(density(1.5, Some(0.4), 1.0), 1.0);
         assert!((density(2.1, Some(1.0), 1.25) * 1.06 - 1.775).abs() < 0.001);
         assert_eq!(density(1.765, None, 1.0), 1.765);
-        assert_eq!(rail_width(600.0, 1.0), 204.0); // neither fixed 20% nor the old capture-only 240px
-    }
-
-    #[test]
-    fn peer_scan_keeps_zero_distinct_and_keeps_positive_thresholds() {
-        for (value, parts) in [
-            (None, None), (Some(0), Some(0)), (Some(1), Some(2)),
-            (Some(39), Some(2)), (Some(40), Some(3)), (Some(69), Some(3)),
-            (Some(70), Some(4)), (Some(100), Some(4)), (Some(101), None), (Some(255), None),
-        ] {
-            assert_eq!(PeerSignal::from_scan_percent(value).0, parts);
-        }
-        assert_eq!(PeerSignal::from_lit_parts(Some(5)), PeerSignal::UNKNOWN);
-    }
-
-    #[test]
-    fn peer_levels_only_change_the_four_shared_path_inks() {
-        use egui::epaint::ColorMode;
-
-        let ctx = egui::Context::default();
-        let slot = Rect::from_min_size(pos2(10.0, 8.0), vec2(24.0, 24.0));
-        let ink = SpPalette::FIELD_LABEL;
-        let [r, g, b, _] = ink.to_array();
-        let neutral = Color32::from_rgba_unmultiplied(r, g, b, 64);
-        let paths = |strength| {
-            let mut out = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(80.0, 64.0))),
-                    ..Default::default()
-                },
-                |ui| {
-                    PeerGlyphs {
-                        security: None,
-                        signal: slot,
-                        strength,
-                        signal_ink: ink,
-                        row_surface: SpPalette::GREYNEUTRAL_6,
-                    }
-                    .paint(ui.painter());
-                },
-            );
-            out.textures_delta.clear();
-            out.shapes.into_iter().filter_map(|item| match item.shape {
-                egui::Shape::Path(path) => Some(path),
-                _ => None,
-            }).collect::<Vec<_>>()
-        };
-        let unknown = paths(PeerSignal::UNKNOWN);
-        assert_eq!(unknown.len(), 4);
-        assert_eq!(unknown[0].fill, neutral);
-        assert!(unknown[1..].iter().all(|arc| arc.stroke.color == ColorMode::Solid(neutral)));
-
-        for level in 0..=4 {
-            let known = paths(PeerSignal::from_lit_parts(Some(level)));
-            assert_eq!(known.len(), 4);
-            for (i, (actual, before)) in known.iter().zip(&unknown).enumerate() {
-                assert_eq!(actual.points, before.points);
-                assert_eq!(actual.stroke.width, before.stroke.width);
-                let expected = if i < usize::from(level) { ink } else { ink.gamma_multiply(0.25) };
-                if i == 0 {
-                    assert_eq!(actual.fill, expected);
-                } else {
-                    assert_eq!(actual.stroke.color, ColorMode::Solid(expected));
-                }
-            }
-        }
+        assert_eq!(rail_width(600.0, 1.0), 204.0);
     }
 
     #[test]

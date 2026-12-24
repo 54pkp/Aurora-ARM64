@@ -302,9 +302,10 @@ impl PeerCapture {
                 SpPalette::FIELD_LABEL,
                 label.width(),
             );
-            // The measured adapter carries silhouettes, not a signal reading.
-            PeerGlyphs { security: Some(security), signal, strength: PeerSignal::UNKNOWN,
-                signal_ink: SpPalette::FIELD_LABEL, row_surface: SpPalette::GREYNEUTRAL_6,
+            // The anonymous capture supplies silhouette geometry, not a reading.
+            PeerGlyphs { security: Some(security), signal, strength: PeerSignal::Unknown,
+                signal_ink: SpPalette::FIELD_LABEL,
+                row_surface: SpPalette::GREYNEUTRAL_6,
             }.paint(&pp);
         }
     }
@@ -436,12 +437,8 @@ mod tests {
             assert!(parse(&l, &s).is_err());
         }
         for (key, value) in [
-            ("connection", json!("connected")),
-            ("signal_glyph", json!("high")),
-            ("signal_glyph", json!(0)),
-            ("signal_glyph", json!(4)),
-            ("signal_percent", json!(95)),
-            ("bssid", json!("synthetic-id")),
+            ("connection", json!("connected")), ("signal_glyph", json!("high")),
+            ("signal_percent", json!(95)), ("bssid", json!("synthetic-id")),
             ("ssid", json!("synthetic-name")),
         ] {
             let mut s = state();

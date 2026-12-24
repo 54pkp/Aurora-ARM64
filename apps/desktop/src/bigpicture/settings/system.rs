@@ -1218,6 +1218,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             let sec = net.security;
             let saved_uuid = net.saved_uuid.clone();
             let in_use = net.in_use;
+            let signal_text = net.signal.map_or_else(|| t!("Unknown").to_owned(), |n| format!("{n}%"));
             let origin = Id::unique(("bp-set-row", INTERNET, format!("net-wifi-ap-{idx}-{}", net.bssid).as_str()));
             out.push(Row::Button {
                 key: format!("net-wifi-ap-{idx}-{}", net.bssid),
@@ -1225,7 +1226,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                 label: format!(
                     "{} ({}{band_part} · {}{state_badge})",
                     net.ssid,
-                    signal,
+                    signal_text,
                     net.security.label(),
                 ),
                 danger: false,

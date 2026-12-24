@@ -381,7 +381,7 @@ impl WifiBand {
 pub(crate) struct WifiNetwork {
     pub(crate) ssid: String,
     pub(crate) bssid: String,
-    /// A valid scan percentage, not an association or connectivity claim.
+    /// NM signal percent, if this exact scan row returned a valid reading.
     pub(crate) signal: Option<u8>,
     pub(crate) band: WifiBand,
     pub(crate) security: WifiSecurity,
@@ -555,7 +555,7 @@ pub(crate) fn parse_nmcli_wifi_scan(raw: &str, saved: &[SavedWifiNetwork]) -> Ve
             .trim()
             .parse::<u8>()
             .ok()
-            .filter(|s| *s <= 100);
+            .filter(|sample| *sample <= 100);
         let band = WifiBand::from_freq_str(&fields[4]);
         let security = WifiSecurity::parse(&fields[5]);
         let saved_entry = saved.iter().find(|s| s.name == ssid);
@@ -1125,6 +1125,29 @@ BadUuid:../evil:802-11-wireless:no
         assert_eq!(nets[2].security, WifiSecurity::Wpa2);
     }
 
+
+    #[test]
+    fn wifi_scan_keeps_measured_zero_distinct_from_missing_or_invalid() {
+        let scan = concat!(
+            " :zero:probe0:0:2412:--\n",
+            " :max:probe1:100:2412:--\n",
+            " :empty:probe2::2412:--\n",
+            " :invalid:probe3:bad:2412:--\n",
+            " :outside:probe4:101:2412:--\n",
+            " :duplicate:probe5:0:2412:--\n",
+            " :duplicate:probe6:999:2412:--\n",
+        );
+        let nets = parse_nmcli_wifi_scan(scan, &[]);
+        let reading = |label: &str| nets.iter().find(|n| n.ssid == label).unwrap().signal;
+        assert_eq!(reading("zero"), Some(0));
+        assert_eq!(reading("max"), Some(100));
+        assert_eq!(reading("duplicate"), Some(0));
+        for name in ["empty", "invalid", "outside"] {
+            assert_eq!(reading(name), None);
+        }
+        assert_eq!(nets[0].ssid, "max");
+        assert!(nets.iter().take(3).all(|n| n.signal.is_some()));
+    }
 
     #[test]
     fn hidden_profiles_keep_ssid_bytes_and_refuse_unsupported_security() {
