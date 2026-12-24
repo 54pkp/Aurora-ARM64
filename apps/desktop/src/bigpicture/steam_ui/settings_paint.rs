@@ -105,28 +105,34 @@ impl LauncherRailTrace {
     pub(crate) fn view_settled(self) -> bool {
         (self.view.center().x - self.screen.center().x).abs() * self.ppp <= 1.0
     }
+
+    // A geometry sample is eligible for correlation with a separate live
+    // capture, not proof of pixels, focus, or release acceptance.
+    pub(crate) fn reference_frame_candidate(self) -> bool {
+        self.standard && self.calibrated && self.system_selected && self.view_settled()
+    }
 }
 
 #[derive(Default)]
 struct RailTraceBudget {
     last: Option<LauncherRailTrace>,
     emitted: u8,
-    saw_settled: bool,
+    saw_reference_frame: bool,
 }
 
 impl RailTraceBudget {
     fn claim(&mut self, sample: LauncherRailTrace) -> bool {
-        let settled = sample.view_settled();
-        // The QA109 slide used up every sample before the captured rail had
-        // settled. Reserve one of the original eight for stable geometry.
+        let reference = sample.reference_frame_candidate();
+        // A slide, different section or accessibility fallback must not use
+        // up the last slot before the settled standard System rail is seen.
         if self.emitted >= 8 || self.last == Some(sample)
-            || (!self.saw_settled && !settled && self.emitted == 7)
+            || (!self.saw_reference_frame && !reference && self.emitted == 7)
         {
             return false;
         }
         self.last = Some(sample);
         self.emitted += 1;
-        self.saw_settled |= settled;
+        self.saw_reference_frame |= reference;
         true
     }
 }
@@ -149,7 +155,7 @@ pub(crate) fn claim_first_launcher_rail_trace() -> bool {
 pub(crate) fn claim_launcher_rail_trace(sample: LauncherRailTrace) -> bool {
     if !launcher_rail_trace_enabled() { return false; }
     static BUDGET: std::sync::Mutex<RailTraceBudget> =
-        std::sync::Mutex::new(RailTraceBudget { last: None, emitted: 0, saw_settled: false });
+        std::sync::Mutex::new(RailTraceBudget { last: None, emitted: 0, saw_reference_frame: false });
     BUDGET.lock().is_ok_and(|mut budget| budget.claim(sample))
 }
 
@@ -813,12 +819,24 @@ fn launcher_rail_trace_budget_deduplicates_and_stops_after_eight() {
     sample.standard = false;
     assert!(!budget.claim(sample));
     let mut slide_budget = RailTraceBudget::default();
+    sample.standard = true;
     for dx in (2..=9).rev() {
         sample.view = rect.translate(vec2(dx as f32, 0.0));
+        assert!(!sample.reference_frame_candidate());
         assert_eq!(slide_budget.claim(sample), dx != 2);
     }
     sample.view = rect;
-    assert!(slide_budget.claim(sample), "reserve a sample for the captured settled view");
+    sample.system_selected = false;
+    assert!(sample.view_settled());
+    assert!(!slide_budget.claim(sample), "a different section cannot spend the last sample");
+    sample.system_selected = true;
+    sample.standard = false;
+    sample.calibrated = false;
+    assert!(!slide_budget.claim(sample), "an accessible fallback cannot spend the last sample");
+    sample.standard = true;
+    sample.calibrated = true;
+    assert!(sample.reference_frame_candidate());
+    assert!(slide_budget.claim(sample), "reserve a sample for settled calibrated System");
     sample.user_scale = 1.2;
     assert!(!slide_budget.claim(sample), "stay within the original eight samples");
     assert_eq!(rail_row_height(0.25, 44.0), 44.0);

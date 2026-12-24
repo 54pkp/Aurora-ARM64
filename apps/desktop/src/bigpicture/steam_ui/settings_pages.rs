@@ -2030,6 +2030,7 @@ mod columns {
                         standard, acc_high_contrast = high_contrast, ui_text_scale_pct = text_scale_pct,
                         fps_high_contrast, native_qam, launcher_material,
                         rail_right_px = (sample.rail.right() - sample.screen.left()) * sample.ppp,
+                        view_settled = sample.view_settled(),
                         qam_eligibility_only = true, "tb0c_launcher_gates");
                 }
                 if super::settings_paint::claim_launcher_rail_trace(sample) {
@@ -2047,6 +2048,7 @@ mod columns {
                         rail_right_px = (sample.rail.right() - sample.screen.left()) * sample.ppp,
                         rail_width_px = sample.rail.width() * sample.ppp,
                         view_settled = sample.view_settled(),
+                        reference_frame_candidate = sample.reference_frame_candidate(),
                         row_height_px = sample.row_height * sample.ppp,
                         "settings_launcher_rail_geometry"
                     );

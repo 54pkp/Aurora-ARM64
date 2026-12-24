@@ -2475,9 +2475,10 @@ fn qa109_native_settings_draws_calibrated_rail_at_130_percent() {
         bp.open_settings_at(SYSTEM, 1.0);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 70.7), pos2(1920.0, 1009.3));
-        let mut paint_page = |high_contrast, text_scale_pct, now| {
+        let mut paint_page = |high_contrast, text_scale_pct, decky_high_contrast, now| {
             bp.settings.accessibility_cfg.high_contrast = high_contrast;
             bp.settings.accessibility_cfg.ui_text_scale_pct = text_scale_pct;
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), decky_high_contrast));
             bp.settings.hw_probe = Some((Instant::now(), HardwareProbeSnapshot::default()));
             let mut actions = Vec::new();
             let raw = egui::RawInput { screen_rect: Some(screen), time: Some(now),
@@ -2496,8 +2497,8 @@ fn qa109_native_settings_draws_calibrated_rail_at_130_percent() {
             output.shapes
         };
         // Warm the context and take the frame with real focus registered.
-        paint_page(false, 100, 1.1);
-        let shapes = paint_page(false, 100, 1.2);
+        paint_page(false, 100, false, 1.1);
+        let shapes = paint_page(false, 100, false, 1.2);
         let rail_right = |shapes: &[egui::epaint::ClippedShape]| {
             shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Rect(rect) if rect.fill == steam_skin_settings::COLOR_RAIL_BG
@@ -2526,8 +2527,10 @@ fn qa109_native_settings_draws_calibrated_rail_at_130_percent() {
         let (_, _, ink_bottom, rail_clip_bottom) = label(t!("Downloads"));
         assert!(ink_bottom <= rail_clip_bottom && rail_clip_bottom <= view.bottom());
         // Accessibility opts out of standard geometry instead of losing its scale.
-        assert!(rail_right(&paint_page(true, 100, 1.3)) > 440.0);
-        assert!(rail_right(&paint_page(false, 125, 1.4)) > 440.0);
+        assert!(rail_right(&paint_page(true, 100, false, 1.3)) > 440.0);
+        assert!(rail_right(&paint_page(false, 125, false, 1.4)) > 440.0);
+        assert!(rail_right(&paint_page(false, 100, true, 1.5)) > 440.0);
+        assert_eq!(rail_right(&paint_page(false, 100, false, 1.6)), 384.0);
         assert_eq!(app.prefs.bigpicture_scale, 1.3);
     });
 }
