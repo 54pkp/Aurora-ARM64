@@ -22,7 +22,7 @@ const LIBRARY_TYPES: &[&str] = &["game", "demo", "application", "tool", "music",
 /// fetched again in full instead of missing the new field.
 // Preserve the Linux/Windows split when migrating the old negative cache.
 const PREVIOUS_PARSE_VERSION: u32 = if cfg!(target_os = "linux") { 5 } else { 4 };
-const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 14;
+const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 16;
 /// A full refresh at least this often, whatever the change numbers say.
 const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 
@@ -94,7 +94,7 @@ impl Gaps {
 fn compatible_cache(mut cache: Cache) -> Option<Cache> {
     if [PREVIOUS_PARSE_VERSION, PREVIOUS_PARSE_VERSION + 2, PREVIOUS_PARSE_VERSION + 4,
         PREVIOUS_PARSE_VERSION + 6, PREVIOUS_PARSE_VERSION + 8, PREVIOUS_PARSE_VERSION + 10,
-        PREVIOUS_PARSE_VERSION + 12]
+        PREVIOUS_PARSE_VERSION + 12, PREVIOUS_PARSE_VERSION + 14]
         .contains(&cache.parse_version) {
         // Reuse known packages, but refresh older app-info projections (such
         // as single-language artwork) once for this account.
@@ -661,14 +661,26 @@ fn art_paths(common: &vdf::Obj) -> Vec<model::art::CatalogPath> {
         ] {
             if let Some(value) = assets.get(asset) {
                 let low = value.get("image");
-                let high = value.get("image2x").or_else(|| value.get("image_2x"));
-                if low.is_none() && high.is_none() {
+                let high = value.get("image2x");
+                let high_alias = value.get("image_2x");
+                if low.is_none() && high.is_none() && high_alias.is_none() {
                     collect(value, file, store_asset_mtime, false, &mut paths);
                 } else {
-                    for (image, dense) in [(low, false), (high, true)] {
-                        if let Some(image) = image {
-                            collect(image, file, store_asset_mtime, dense, &mut paths);
-                        }
+                    if let Some(image) = low {
+                        collect(image, file, store_asset_mtime, false, &mut paths);
+                    }
+                    let preferred_start = paths.len();
+                    if let Some(image) = high {
+                        collect(image, file, store_asset_mtime, true, &mut paths);
+                    }
+                    if let Some(image) = high_alias {
+                        // A sparse image2x table wins only where it supplies a
+                        // valid path for this slot and locale.
+                        let mut fallback = Vec::new();
+                        collect(image, file, store_asset_mtime, true, &mut fallback);
+                        let preferred = &paths[preferred_start..];
+                        fallback.retain(|entry| !preferred.iter().any(|p| p.language == entry.language));
+                        paths.extend(fallback);
                     }
                 }
             }
@@ -1154,6 +1166,46 @@ mod tests {
     }
 
     #[test]
+    fn artwork_dense_alias_fills_only_missing_valid_locales() {
+        let text = r#""appinfo" { "common" { "name" "Mixed density tables" "type" "Game"
+            "library_assets_full" { "library_header" {
+                "image" { "schinese" "zh/library_header_schinese.png" }
+                "image2x" {
+                    "english" "en/library_header_english_2x.png"
+                    "schinese" "wrong/library_capsule_2x_schinese.png"
+                }
+                "image_2x" {
+                    "zh-CN" "zh/library_header_2x_schinese.webp"
+                    "english" "duplicate/library_header_2x_english.png"
+                    "tchinese" "tw/library_header_tchinese_2x.png"
+                }
+            } }
+        } }"#;
+        let id = 4_001_770_016;
+        let app = super::parse_localized_app(id, text, "schinese").unwrap();
+        assert_eq!(model::art::slot("library_header_2x_schinese.webp"), "header.jpg");
+        assert_eq!(model::art::slot("library_header_schinese_2x.png"), "header.jpg");
+        assert_eq!(model::art::slot("library_capsule_2x_schinese.png"), "library_600x900.jpg");
+        assert!(app.artwork.iter().all(|p| !p.path.starts_with("wrong/") && !p.path.starts_with("duplicate/")));
+        model::art::replace_catalog(std::iter::once((id, app.artwork.as_slice())), || "schinese");
+        let tiers = model::art::catalog_paths_by_locale_and_density(id, "header.jpg", "schinese", true);
+        assert_eq!(tiers[0][0], ["zh/library_header_2x_schinese.webp"]);
+        assert_eq!(tiers[0][1], ["zh/library_header_schinese.png"]);
+        assert_eq!(tiers[1][0], ["en/library_header_english_2x.png"]);
+        assert!(tiers[2].iter().all(Vec::is_empty));
+        let traditional = model::art::catalog_paths_by_locale_and_density(id, "header.jpg", "tchinese", true);
+        assert_eq!(traditional[0][0], ["tw/library_header_tchinese_2x.png"]);
+        let other =
+            model::art::catalog_paths_by_locale_and_density(id, "library_600x900.jpg", "schinese", true);
+        assert!(other.iter().flatten().all(Vec::is_empty));
+        let url = model::art::header_for_locale(id, "schinese", true);
+        let chain = model::art::candidate_urls(&url).unwrap();
+        assert!(chain[0].ends_with("/zh/library_header_2x_schinese.webp"));
+        assert!(chain[1].ends_with("/zh/library_header_schinese.png"));
+        assert!(chain[2].ends_with("/en/library_header_english_2x.png"));
+    }
+
+    #[test]
     fn artwork_density_keeps_pics_metadata_and_rejects_clear_hero_blur_aliasing() {
         // Metadata fixture: names reflect the recorded slot shapes, not claims
         // that this account possesses these game images at a given density.
@@ -1218,7 +1270,7 @@ mod tests {
         assert_eq!(slot, "library_hero.jpg");
         assert!(candidates[0].ends_with("/en/library_hero.jpg?t=1234567"));
         assert!(candidates.iter().all(|u| !u.contains("blur") && !u.contains("capsule")));
-        let previous = super::Cache { parse_version: super::PREVIOUS_PARSE_VERSION + 12,
+        let previous = super::Cache { parse_version: super::PREVIOUS_PARSE_VERSION + 14,
             apps: vec![app], packages: [(1, vec![id])].into(), ..Default::default() };
         let migrated = super::compatible_cache(previous).unwrap();
         assert!(migrated.apps.is_empty());

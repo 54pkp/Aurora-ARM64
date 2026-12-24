@@ -984,7 +984,10 @@ mod tests {
             (CachedArtwork::Portrait, "library_capsule", (21, 46), format!("{app}p.png")),
         ] {
             let low = format!("current/{stem}.png");
-            let high = format!("current2x/{stem}.png");
+            let high = match kind {
+                CachedArtwork::Header => format!("current2x/{stem}_2x_schinese.png"),
+                _ => format!("current2x/{stem}.png"), // explicit PICS density without a suffix
+            };
             let english = format!("english/{stem}.png");
             let named = hashed.join(format!("{stem}_schinese_2x.png"));
             let paths = [(&low, "schinese", false), (&high, "schinese", true), (&english, "english", true)]
