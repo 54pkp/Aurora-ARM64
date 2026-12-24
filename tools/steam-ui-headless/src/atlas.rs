@@ -1,5 +1,5 @@
 use egui::{
-    Color32, Pos2, TextureId,
+    Color32, Pos2, TextureId, TextureOptions,
     epaint::{ImageData, textures::TexturesDelta},
 };
 
@@ -26,6 +26,12 @@ impl TexturePixels {
         }
         let mut atlas: Option<Self> = None;
         for patch in delta.set.get(&id).ok_or("missing fixture font atlas")? {
+            // The offline sampler is bilinear, clamped to the edge, and has
+            // no mipmaps. Reject other options rather than rendering silently
+            // with a different sampler than the requested one.
+            if patch.options != TextureOptions::LINEAR {
+                return Err("fixture font atlas requires linear clamp-to-edge sampling without mipmaps");
+            }
             let ImageData::Color(image) = &patch.image;
             let [w, h] = image.size;
             if w == 0 || h == 0 || w > 4096 || h > 4096 || w * h != image.pixels.len() {
@@ -71,7 +77,46 @@ impl TexturePixels {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{ColorImage, TextureOptions, epaint::ImageDelta};
+    use egui::{ColorImage, TextureFilter, epaint::ImageDelta};
+
+    #[test]
+    fn atlas_rejects_incompatible_sampler_on_full_upload_or_patch() {
+        let id = TextureId::Managed(0);
+        let full = || ColorImage::filled([2, 1], Color32::WHITE);
+        for options in [
+            TextureOptions::NEAREST,
+            TextureOptions::LINEAR_REPEAT,
+            TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear)),
+        ] {
+            for is_partial in [false, true] {
+                let mut delta = TexturesDelta::default();
+                if is_partial {
+                    delta.push(id, ImageDelta::full(full(), TextureOptions::LINEAR));
+                    delta.push(
+                        id,
+                        ImageDelta::partial(
+                            [1, 0],
+                            ColorImage::filled([1, 1], Color32::TRANSPARENT),
+                            options,
+                        ),
+                    );
+                } else {
+                    delta.push(id, ImageDelta::full(full(), options));
+                }
+                assert!(matches!(
+                    TexturePixels::from_delta(&mut delta),
+                    Err("fixture font atlas requires linear clamp-to-edge sampling without mipmaps")
+                ));
+                assert!(delta.is_empty());
+
+                // A later, valid frame still uses the usual linear sampler.
+                delta.push(id, ImageDelta::full(full(), TextureOptions::LINEAR));
+                let atlas = TexturePixels::from_delta(&mut delta).unwrap();
+                assert_eq!(atlas.sample(Pos2::ZERO), [255.0; 4]);
+                assert!(delta.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn atlas_accepts_bounded_patches_and_interpolates_coverage() {
