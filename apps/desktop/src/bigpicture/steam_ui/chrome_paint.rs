@@ -157,34 +157,58 @@ struct ChromeAppearance {
     page: Option<PageChrome>,
     launcher_qam: bool,
     launcher_main_menu: bool,
+    expanded_search: bool,
+    two_column_rail: bool,
+    overlay_suppressed: bool,
+    unified_footer: bool,
 }
 
 impl From<Option<PageChrome>> for ChromeAppearance {
     fn from(page: Option<PageChrome>) -> Self {
-        Self { page, launcher_qam: false, launcher_main_menu: false }
+        Self {
+            page,
+            launcher_qam: false,
+            launcher_main_menu: false,
+            expanded_search: page == Some(PageChrome::Library),
+            two_column_rail: page == Some(PageChrome::Settings),
+            overlay_suppressed: false,
+            unified_footer: page.is_some(),
+        }
     }
 }
 
 impl ChromeAppearance {
     fn ordinary_launcher_qam() -> Self {
-        Self { page: None, launcher_qam: true, launcher_main_menu: false }
+        Self {
+            page: None,
+            launcher_qam: true,
+            launcher_main_menu: false,
+            expanded_search: false,
+            two_column_rail: false,
+            overlay_suppressed: true,
+            unified_footer: true,
+        }
     }
 
     #[allow(dead_code, reason = "used by native chrome.rs and shared headless glue")]
     fn ordinary_launcher_main_menu() -> Self {
-        Self { page: None, launcher_qam: false, launcher_main_menu: true }
+        Self {
+            page: None,
+            launcher_qam: false,
+            launcher_main_menu: true,
+            expanded_search: false,
+            two_column_rail: false,
+            overlay_suppressed: true,
+            unified_footer: true,
+        }
     }
 
     fn launcher_drawer(self) -> bool {
         self.launcher_qam || self.launcher_main_menu
     }
 
-    fn native(self) -> bool {
-        self.launcher_drawer() || self.page.is_some()
-    }
-
-    fn native_ink(self, opaque: bool) -> bool {
-        self.launcher_drawer() || (self.page.is_some() && !opaque)
+    fn unified_footer(self) -> bool {
+        self.unified_footer || self.launcher_drawer() || self.page.is_some()
     }
 }
 
@@ -199,31 +223,16 @@ mod status_flow {
         recording: bool,
         bluetooth: bool,
         battery: bool,
-        native: bool,
     ) -> f32 {
-        let mut budget = if native {
-            // Measured SteamOS flex cells: 20 right pad + 64 search/left + 32 avatar + 10 gap
-            // + 86 clock + 38 wifi + 38 bell + 6 margin = 294 CSS px base.
-            294.0
-        } else {
-            let gap = 10.0;
-            44.0 + 48.0 + 32.0 + 58.0 + 22.0 + 32.0 + 4.0 * gap
-        };
-        let optional = if native {
-            [
-                (download, 76.0),
-                (recording, 28.0),
-                (bluetooth, 26.0),
-                (battery, 48.0),
-            ]
-        } else {
-            [
-                (download, 82.0),
-                (recording, 32.0),
-                (bluetooth, 28.0),
-                (battery, 58.0),
-            ]
-        };
+        // Measured SteamOS flex cells: 20 right pad + 64 search/left + 32 avatar + 10 gap
+        // + 86 clock + 38 wifi + 38 bell + 6 margin = 294 CSS px base.
+        let mut budget = 294.0;
+        let optional = [
+            (download, 76.0),
+            (recording, 28.0),
+            (bluetooth, 26.0),
+            (battery, 48.0),
+        ];
         for (present, points) in optional {
             if present {
                 budget += points;
@@ -243,34 +252,31 @@ mod status_flow {
                 (1007.0, 661.0),
             ] {
                 for dpi in [1.0, 1.5] {
-                    for skin in [false, true] {
-                        for bits in 0u8..16 {
-                            let fit = |width| {
-                                unit(
-                                    2.6,
-                                    width,
-                                    40.0_f32.min(h / dpi * 0.25),
-                                    bits & 1 != 0,
-                                    bits & 2 != 0,
-                                    bits & 4 != 0,
-                                    bits & 8 != 0,
-                                    skin,
-                                )
-                            };
-                            let s = fit(w / dpi);
-                            assert!(s > 0.0 && s <= 2.6 && fit(w / dpi + 1.0) >= s);
-                        }
+                    for bits in 0u8..16 {
+                        let fit = |width| {
+                            unit(
+                                2.6,
+                                width,
+                                40.0_f32.min(h / dpi * 0.25),
+                                bits & 1 != 0,
+                                bits & 2 != 0,
+                                bits & 4 != 0,
+                                bits & 8 != 0,
+                            )
+                        };
+                        let s = fit(w / dpi);
+                        assert!(s > 0.0 && s <= 2.6 && fit(w / dpi + 1.0) >= s);
                     }
                 }
             }
-            let fit = |all| unit(3.0, 760.0, 120.0, all, all, all, all, true);
+            let fit = |all| unit(3.0, 760.0, 120.0, all, all, all, all);
             assert!(fit(true) < fit(false));
         }
     }
 }
 
 /// Compute pure, strictly non-overlapping `40px` Top Bar layout with ZERO Aurora nav tabs
-/// and right status cluster strictly L→R:
+/// and the single unified SteamOS right status cluster strictly L→R:
 /// `[Download*] [Bell] [Recording*] [BT*] [Wi-Fi] [Battery*] [Clock] [32×32 Square Avatar]`.
 fn compute_top_bar_layout(
     screen: Rect,
@@ -282,8 +288,6 @@ fn compute_top_bar_layout(
     appearance: impl Into<ChromeAppearance>,
 ) -> TopBarLayout {
     let appearance = appearance.into();
-    let odin = appearance.page;
-    let native = appearance.native();
     let s = primitives::sanitize_scale(scale);
     let safe_screen=screen;
     if !primitives::rect_is_finite(screen) {
@@ -297,21 +301,16 @@ fn compute_top_bar_layout(
         safe_screen.min,
         pos2(safe_screen.right(), safe_screen.top() + bar_h),
     );
-    let s = status_flow::unit(s,bar_rect.width(),bar_h,has_download,is_recording,has_bluetooth,has_battery,native);
+    let s = status_flow::unit(s,bar_rect.width(),bar_h,has_download,is_recording,has_bluetooth,has_battery);
     let cy = bar_rect.center().y;
-    let pad_right = if native {
-        // The measured native routes share a 20 CSS px trailing inset.
-        20.0 * home_css_unit(s)
-    } else {
-        (10.0 * s).min(bar_rect.width() * 0.04)
-    };
-    let inline_library = odin == Some(PageChrome::Library);
-    let pad_left = if inline_library { 0.0 } else {
+    // Unconditional 20 CSS px trailing inset across every SteamGameMode route & overlay.
+    let pad_right = 20.0 * home_css_unit(s);
+    let inline_search = appearance.expanded_search;
+    let pad_left = if inline_search { 0.0 } else {
         (bar_rect.width() * SpMetrics::PAGE_GUTTER_VW)
             .clamp(8.0 * s, (bar_rect.width() * 0.08).max(8.0 * s))
     };
-    let gap = if native { 14.0 * s } else { 10.0 * s }
-        .min(bar_rect.width() * 0.015);
+    let gap = (14.0 * s).min(bar_rect.width() * 0.015);
 
     let slot = |right: f32, w: f32, h: f32| {
         let h = h.min(bar_h).max(1.0);
@@ -323,31 +322,19 @@ fn compute_top_bar_layout(
     // Reserve the same square at the trailing edge on every route.
     let side = (SpMetrics::AVATAR_SIZE * s).min(bar_h).max(1.0);
     let avatar_rect = slot(rx, side, side);
-    rx = avatar_rect.left() - if native {
-        // Measured SteamOS gap between avatar image left (1301.5 CSS) and clock cell right (1291.5 CSS).
-        (10.0 * s).min(bar_rect.width() * 0.015)
-    } else {
-        gap
-    };
+    // Measured SteamOS gap between avatar image left (1301.5 CSS) and clock cell right (1291.5 CSS).
+    rx = avatar_rect.left() - (10.0 * s).min(bar_rect.width() * 0.015);
 
-    // 7. Tabular-nums Clock (.Clock: 86 CSS px cell with 10px horizontal padding).
-    let clock_w = if native {
-        (86.0 * s).min((bar_rect.width() * 0.14).max(32.0 * s))
-    } else {
-        (58.0 * s).min((bar_rect.width() * 0.12).max(24.0 * s))
-    };
+    // 7. Clock (.Clock: 86 CSS px cell with 10px horizontal padding).
+    let clock_w = (86.0 * s).min((bar_rect.width() * 0.14).max(32.0 * s));
     let clock_rect = slot(rx, clock_w, 24.0 * s);
-    rx = clock_rect.left() - if native { 0.0 } else { gap };
+    rx = clock_rect.left();
 
     // 6. Battery icon in its own 48 CSS px cell; no percentage text or wattage.
     let battery_rect = if has_battery {
-        let bat_w = if native {
-            48.0 * s
-        } else {
-            48.0 * home_css_unit(s)
-        };
+        let bat_w = 48.0 * s;
         let r = slot(rx, bat_w, SpMetrics::HEADER_BATTERY_HEIGHT * s);
-        rx = r.left() - if native { 0.0 } else { gap };
+        rx = r.left();
         Some(r)
     } else {
         None
@@ -355,20 +342,16 @@ fn compute_top_bar_layout(
 
     // 5. Wi-Fi Signal Icon (18px fan glyph centered in measured 38 CSS px cell).
     let wifi_size = (SpMetrics::HEADER_ICON_SIZE * s + 4.0 * s).min(bar_h).max(1.0);
-    let wifi_w = if native {
-        (38.0 * s).min((bar_rect.width() * 0.08).max(wifi_size))
-    } else {
-        wifi_size
-    };
+    let wifi_w = (38.0 * s).min((bar_rect.width() * 0.08).max(wifi_size));
     let wifi_rect = slot(rx, wifi_w, wifi_size);
-    rx = wifi_rect.left() - if native { 0.0 } else { gap };
+    rx = wifi_rect.left();
 
     // 4. Optional Bluetooth Indicator.
     let bt_rect = if has_bluetooth {
         let bt_h = (SpMetrics::HEADER_ICON_SIZE * s).min(bar_h).max(1.0);
-        let bt_w = if native { (26.0 * s).min(bar_h).max(bt_h) } else { bt_h };
+        let bt_w = (26.0 * s).min(bar_h).max(bt_h);
         let r = slot(rx, bt_w, bt_h);
-        rx = r.left() - if native { 0.0 } else { gap };
+        rx = r.left();
         Some(r)
     } else {
         None
@@ -376,14 +359,10 @@ fn compute_top_bar_layout(
 
     // 3. Optional Game Recording Indicator.
     let recording_rect = if is_recording {
-        let rec_w = if native {
-            (28.0 * s).min(bar_h).max(1.0)
-        } else {
-            (22.0 * s).min(bar_h).max(1.0)
-        };
+        let rec_w = (28.0 * s).min(bar_h).max(1.0);
         let rec_h = (SpMetrics::HEADER_ICON_SIZE * s).min(bar_h).max(1.0);
         let r = slot(rx, rec_w, rec_h);
-        rx = r.left() - if native { 0.0 } else { gap };
+        rx = r.left();
         Some(r)
     } else {
         None
@@ -391,17 +370,10 @@ fn compute_top_bar_layout(
 
     // 2. Notification Bell (.NotificationsIcon: 18px solid silhouette in 38 CSS px cell).
     let bell_side = (SpMetrics::AVATAR_SIZE * s).min(bar_h).max(1.0);
-    let bell_w = if native {
-        (38.0 * s).min((bar_rect.width() * 0.08).max(bell_side))
-    } else {
-        bell_side
-    };
-    let bell_h = if native {
-        // Keep the wide focus cell while matching the measured vertical baseline.
-        bell_side.min(bar_h * 0.74)
-    } else { bell_side };
+    let bell_w = (38.0 * s).min((bar_rect.width() * 0.08).max(bell_side));
+    let bell_h = bell_side.min(bar_h * 0.74);
     let bell_rect = slot(rx, bell_w, bell_h);
-    rx = bell_rect.left() - if native { 2.0 * s } else { gap };
+    rx = bell_rect.left() - 2.0 * s;
 
     // 1. Optional Download Progress Capsule (.HeaderDownloadContainer).
     let download_rect = if has_download {
@@ -415,7 +387,7 @@ fn compute_top_bar_layout(
     };
 
     // Left flex-grow Search / Title Container (.SearchAndTitleContainer).
-    let search_h = if inline_library { bar_h } else {
+    let search_h = if inline_search { bar_h } else {
         (SpMetrics::AVATAR_SIZE * s).min(bar_h).max(1.0)
     };
     let search_right = (rx - 4.0 * s).max(bar_rect.left() + 1.0);
@@ -441,18 +413,11 @@ fn compute_top_bar_layout(
     }
 }
 
-#[inline]
-fn tabular_status_font(scale: f32) -> FontId {
-    FontId::new(SpTypography::HEADER_STATUS * scale, FontFamily::Monospace)
-}
-
-
 // home.topbar.default.layout.json /nodes/13: avatar image 32 CSS px.
-// Keep the existing focus/hit slot and trailing reservation; only the ink
-// follows the measured Home image size. The actual texture and fallback
-// use this same rectangle.
-fn top_avatar_ink_rect(slot: Rect, s: f32, measured_home: bool) -> Rect {
-    if !measured_home || !primitives::rect_is_finite(slot) { return slot; }
+// Keep the focus/hit slot and trailing reservation; every SteamGameMode route
+// and overlay shares the same 32 CSS px square avatar rect.
+fn top_avatar_ink_rect(slot: Rect, s: f32) -> Rect {
+    if !primitives::rect_is_finite(slot) { return slot; }
     let side = (32.0 * home_css_unit(s)).min(slot.width()).min(slot.height());
     if !side.is_finite() || side <= 0.0 { return slot; }
     Rect::from_min_size(pos2(slot.right() - side, slot.center().y - side * 0.5), vec2(side, side))
@@ -471,22 +436,11 @@ fn home_avatar_presence_strip(avatar: Rect, bar: Rect) -> Rect {
     ).intersect(bar)
 }
 
-fn paint_top_avatar_presence(
-    p: &Painter, avatar: Rect, bar: Rect, presence: UserPresence, scale: f32,
-    native: bool, measured_home: bool,
-) {
-    if measured_home {
-        let strip = home_avatar_presence_strip(avatar, bar);
-        if strip.is_positive() {
-            p.rect_filled(strip, CornerRadius::ZERO, presence.accent_color());
-            return;
-        }
+fn paint_top_avatar_presence(p: &Painter, avatar: Rect, bar: Rect, presence: UserPresence) {
+    let strip = home_avatar_presence_strip(avatar, bar);
+    if strip.is_positive() {
+        p.rect_filled(strip, CornerRadius::ZERO, presence.accent_color());
     }
-    paint_avatar_presence_border(p, avatar, presence, scale, native);
-}
-
-fn solid_native_status_bell(odin: Option<PageChrome>, opaque: bool) -> bool {
-    !opaque && odin.is_some()
 }
 
 fn paint_translucent_top_band(p: &Painter, bar: Rect, opacity: f32) {
@@ -649,13 +603,12 @@ fn paint_top_bar_with_home_marks(
     // This route is encoded only for uncovered Settings. Older snapshot
     // callers supplied a generic opaque flag before native chrome unified.
     let opaque = state.opaque && odin != Some(PageChrome::Settings);
-    let title = if odin == Some(PageChrome::Settings) { None } else { state.page_title };
-    let native_status = appearance.native_ink(opaque);
-    let odin_home = odin == Some(PageChrome::Home) && native_status;
+    let title = if appearance.two_column_rail { None } else { state.page_title };
+    let is_home_header = odin == Some(PageChrome::Home) && !opaque;
 
     // 1. Dynamic backdrop: SteamOS Left Menu dark scrim `rgba(0,0,0,0.886)` (matching
     //    `home.steam-menu.home.png` composite of blurred 0.70 dim + 0.50 header),
-    //    solid `#000000` when opaque (QAM / modal / HC), else scroll-faded `rgba(0,0,0,0.5)`.
+    //    solid `#000000` when opaque (OpaqueBlack / QAM / modal / HC), else scroll-faded `rgba(0,0,0,0.5)`.
     if appearance.launcher_main_menu {
         p.rect_filled(layout.bar_rect, CornerRadius::ZERO, Color32::from_black_alpha(226));
     } else if opaque {
@@ -665,11 +618,11 @@ fn paint_top_bar_with_home_marks(
     }
 
     // 2. Left Search / Title container and uncovered Home (or Left Menu over Home) Settings shortcut.
-    let home_marks = home_marks.filter(|_| odin_home || appearance.launcher_main_menu);
+    let home_marks = home_marks.filter(|_| is_home_header || appearance.launcher_main_menu);
     if let Some((marks, _)) = home_marks.filter(|_| !state.search_focused && state.page_title.is_none()) {
         paint_home_top_search(p, marks);
     } else if layout.search_rect.is_positive()
-        && (odin_home || appearance.launcher_drawer() || (odin == Some(PageChrome::Settings) && !opaque))
+        && (is_home_header || appearance.launcher_drawer() || (appearance.two_column_rail && !opaque))
         && !state.search_focused && state.page_title.is_none()
     {
         let slot = layout.search_rect;
@@ -686,7 +639,7 @@ fn paint_top_bar_with_home_marks(
             title,
             s,
             state.home_edge_search,
-            odin == Some(PageChrome::Library),
+            appearance.expanded_search,
         );
     }
 
@@ -701,12 +654,9 @@ fn paint_top_bar_with_home_marks(
         paint_download_capsule(p, dl_rect, label, progress, state.download_focused, s);
     }
 
-    // 4. Notification bell cell.
+    // 4. Notification bell cell (unconditionally solid 18px SteamOS silhouette).
     if layout.bell_rect.is_positive() {
-        paint_bell_cell(
-            p, layout.bell_rect, state.unread_notifications, state.bell_focused, s,
-            solid_native_status_bell(odin, opaque) || appearance.launcher_drawer(),
-        );
+        paint_bell_cell(p, layout.bell_rect, state.unread_notifications, state.bell_focused, s);
     }
 
     // 5. Optional Game Recording indicator.
@@ -725,36 +675,27 @@ fn paint_top_bar_with_home_marks(
         paint_bluetooth_icon(p, bt_rect, s);
     }
 
-    // 7. Wi-Fi signal bars.
+    // 7. Wi-Fi quarter-circle fan signal icon (unconditionally single SteamOS engine).
     if layout.wifi_rect.is_positive() {
-        paint_status_wifi(p, layout.wifi_rect, state.wifi_strength, appearance.native(), s);
+        paint_status_wifi(p, layout.wifi_rect, state.wifi_strength, s);
     }
 
-    // 8. Optional Host Battery (% + 22px icon).
+    // 8. Optional Host Battery (25.5×22 CSS SVG, 0 wattage / 0 % text).
     if let (Some(bat_rect), Some(pct)) = (layout.battery_rect, state.battery_percent)
         && bat_rect.is_positive()
     {
         paint_battery_indicator(p, bat_rect, pct, state.battery_charging, s);
     }
 
-    // 9. Tabular-nums clock.
+    // 9. Clock (unconditionally 16 CSS px Medium inside 86 CSS px cell).
     if layout.clock_rect.is_positive() && !state.clock_text.is_empty() {
         let cell = layout.clock_rect;
-        let pad_x = if native_status {
-            (10.0 * home_css_unit(s)).min(cell.width() * 0.18)
-        } else {
-            0.0
-        };
+        let pad_x = (10.0 * home_css_unit(s)).min(cell.width() * 0.18);
         let inner = Rect::from_min_max(
             pos2(cell.left() + pad_x, cell.top()),
             pos2((cell.right() - pad_x).max(cell.left() + pad_x + 1.0), cell.bottom()),
         );
-        let mut font = if native_status {
-            // The recorded four headers use the same 16 CSS px medium clock.
-            w::font_medium(16.0 * home_css_unit(s))
-        } else {
-            tabular_status_font(s)
-        };
+        let mut font: FontId = w::font_medium(16.0 * home_css_unit(s));
         // Keep the complete localized clock (including AM/PM) in its own
         // cell at fractional scale; do not elide digits or steal avatar space.
         let ink = SpPalette::HIGH_EMPHASIS;
@@ -769,7 +710,7 @@ fn paint_top_bar_with_home_marks(
         p.with_clip_rect(cell).galley(origin, galley, ink);
     }
 
-    // 10. Square 32×32px user avatar with 2px micro-radius & focused cell inversion.
+    // 10. Square 32 CSS px user avatar with 2px micro-radius + 3px right presence strip.
     if layout.avatar_rect.is_positive() {
         let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
         if state.avatar_focused {
@@ -777,11 +718,9 @@ fn paint_top_bar_with_home_marks(
             p.rect_filled(focus_cell, r_sm, SpPalette::FOCUS_BG);
         }
         if !state.skip_avatar_fill {
-            let ink_rect = top_avatar_ink_rect(layout.avatar_rect, s, native_status);
+            let ink_rect = top_avatar_ink_rect(layout.avatar_rect, s);
             paint_avatar_fallback(p, ink_rect, state.avatar_initials, s);
-            paint_top_avatar_presence(
-                p, ink_rect, layout.bar_rect, state.presence, s, appearance.native(), native_status,
-            );
+            paint_top_avatar_presence(p, ink_rect, layout.bar_rect, state.presence);
         }
     }
 }
@@ -934,65 +873,51 @@ fn paint_download_capsule(
     );
 }
 
-fn paint_bell_cell(
-    p: &Painter, rect: Rect, unread: usize, focused: bool, s: f32, solid_native: bool,
-) {
+fn paint_bell_cell(p: &Painter, rect: Rect, unread: usize, focused: bool, s: f32) {
     let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
     let fg = if focused {
         p.rect_filled(rect, r_sm, SpPalette::FOCUS_BG);
         SpPalette::FOCUS_INK
-    } else if solid_native || unread > 0 {
-        SpPalette::HIGH_EMPHASIS
     } else {
-        SpPalette::FIELD_LABEL
+        SpPalette::HIGH_EMPHASIS
     };
 
-    if solid_native {
-        // Measured SteamOS 18×18 CSS solid bell (20×22px @ 1.42x): subtle crown,
-        // rounded dome, vertical barrel, gently flared brim, and flat-topped
-        // semicircular clapper centered vertically on the status bar baseline.
-        let c = rect.center();
-        let u = (7.0 * s).min(rect.height() * 0.26).min(rect.width() * 0.26);
-        let pt = |x, y| c + vec2(u * x, u * y);
-        p.circle_filled(pt(0.0, -0.88), u * 0.14, fg);
-        p.circle_filled(pt(0.0, -0.32), u * 0.66, fg);
-        p.rect_filled(
-            Rect::from_min_max(pt(-0.66, -0.32), pt(0.66, 0.18)),
-            CornerRadius::ZERO,
-            fg,
-        );
-        p.add(egui::Shape::convex_polygon(
-            vec![
-                pt(-0.66, 0.12),
-                pt(0.66, 0.12),
-                pt(0.82, 0.36),
-                pt(0.95, 0.56),
-                pt(-0.95, 0.56),
-                pt(-0.82, 0.36),
-            ],
-            fg,
-            Stroke::NONE,
-        ));
-        p.add(egui::Shape::convex_polygon(
-            vec![
-                pt(-0.35, 0.84),
-                pt(0.35, 0.84),
-                pt(0.24, 1.02),
-                pt(0.0, 1.11),
-                pt(-0.24, 1.02),
-            ],
-            fg,
-            Stroke::NONE,
-        ));
-    } else {
-        p.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            icons::BELL,
-            w::font(SpMetrics::HEADER_ICON_SIZE * s),
-            fg,
-        );
-    }
+    // Measured SteamOS 18×18 CSS solid bell (20×22px @ 1.42x): subtle crown,
+    // rounded dome, vertical barrel, gently flared brim, and flat-topped
+    // semicircular clapper centered vertically on the status bar baseline.
+    let c = rect.center();
+    let u = (7.0 * s).min(rect.height() * 0.26).min(rect.width() * 0.26);
+    let pt = |x, y| c + vec2(u * x, u * y);
+    p.circle_filled(pt(0.0, -0.88), u * 0.14, fg);
+    p.circle_filled(pt(0.0, -0.32), u * 0.66, fg);
+    p.rect_filled(
+        Rect::from_min_max(pt(-0.66, -0.32), pt(0.66, 0.18)),
+        CornerRadius::ZERO,
+        fg,
+    );
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            pt(-0.66, 0.12),
+            pt(0.66, 0.12),
+            pt(0.82, 0.36),
+            pt(0.95, 0.56),
+            pt(-0.95, 0.56),
+            pt(-0.82, 0.36),
+        ],
+        fg,
+        Stroke::NONE,
+    ));
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            pt(-0.35, 0.84),
+            pt(0.35, 0.84),
+            pt(0.24, 1.02),
+            pt(0.0, 1.11),
+            pt(-0.24, 1.02),
+        ],
+        fg,
+        Stroke::NONE,
+    ));
 
     if unread > 0 {
         let dot_pos = pos2(rect.center().x + 5.8 * s, rect.center().y - 5.8 * s);
@@ -1030,46 +955,8 @@ fn paint_bluetooth_icon(p: &Painter, rect: Rect, s: f32) {
     }
 }
 
-fn paint_status_wifi(p: &Painter, rect: Rect, signal: Option<u8>, native: bool, s: f32) {
-    if native {
-        paint_odin_wifi_icon(p, rect, signal, s);
-    } else if let Some(strength) = signal {
-        // Unknown radio data must not become a red disconnect slash when
-        // an Odin detail overlay temporarily uses the legacy painter.
-        paint_wifi_icon(p, rect, strength, s);
-    }
-}
-
-fn paint_wifi_icon(p: &Painter, rect: Rect, strength: u8, s: f32) {
-    let bars = 4usize;
-    let gap = 2.0 * s;
-    let bar_w = ((rect.width() - gap * (bars as f32 - 1.0)) / bars as f32).max(2.0);
-    let bottom = rect.bottom() - 3.0 * s;
-    let max_h = (rect.height() - 6.0 * s).max(4.0);
-
-    for i in 0..bars {
-        let frac = (i as f32 + 1.0) / bars as f32;
-        let h = max_h * (0.30 + 0.70 * frac);
-        let x = rect.left() + i as f32 * (bar_w + gap);
-        let r = Rect::from_min_max(pos2(x, bottom - h), pos2(x + bar_w, bottom));
-        let active = (i as u8) < strength.min(4);
-        let color = if active {
-            SpPalette::HIGH_EMPHASIS
-        } else {
-            SpPalette::GREYNEUTRAL_11.gamma_multiply(0.35)
-        };
-        p.rect_filled(r, primitives::corner_radius(1.0 * s), color);
-    }
-
-    if strength == 0 {
-        p.line_segment(
-            [
-                pos2(rect.left() + 2.0 * s, rect.bottom() - 2.0 * s),
-                pos2(rect.right() - 2.0 * s, rect.top() + 2.0 * s),
-            ],
-            Stroke::new((1.5 * s).clamp(1.0, 2.5), SpPalette::DESTRUCTIVE_RED),
-        );
-    }
+fn paint_status_wifi(p: &Painter, rect: Rect, signal: Option<u8>, s: f32) {
+    paint_odin_wifi_icon(p, rect, signal, s);
 }
 
 fn paint_odin_wifi_icon(p: &Painter, rect: Rect, strength: Option<u8>, s: f32) {
@@ -1190,6 +1077,7 @@ fn paint_avatar_fallback(p: &Painter, rect: Rect, initials: &str, s: f32) {
     }
 }
 
+#[allow(dead_code, reason = "called by tools/steam-ui-headless/src/scene.rs")]
 fn paint_avatar_presence_border(
     p: &Painter, rect: Rect, presence: UserPresence, s: f32, odin: bool,
 ) {
@@ -1216,7 +1104,7 @@ pub(crate) struct FooterPrompt<'a> {
 fn footer_glyph(glyph: SteamGlyph, family: GlyphFamily, appearance: impl Into<ChromeAppearance>, home: bool) -> SteamGlyph {
     let appearance = appearance.into();
     match (family, glyph) {
-        (GlyphFamily::Xbox, SteamGlyph::Steam) if appearance.native() => SteamGlyph::XboxGuide,
+        (GlyphFamily::Xbox, SteamGlyph::Steam) if appearance.unified_footer() => SteamGlyph::XboxGuide,
         (GlyphFamily::Xbox, SteamGlyph::Menu) if home && appearance.page == Some(PageChrome::Home) => SteamGlyph::XboxStart,
         _ => glyph,
     }
@@ -1240,9 +1128,7 @@ fn native_menu_glyph_uses_actual_family_on_each_route() {
 fn launcher_qam_uses_native_status_but_preserves_opaque_backdrop_and_input_family() {
     let mode = ChromeAppearance::ordinary_launcher_qam();
     assert_eq!(mode.page, None);
-    assert!(mode.native_ink(true));
-    assert!(!ChromeAppearance::from(None).native_ink(true));
-    assert!(!ChromeAppearance::from(Some(PageChrome::Home)).native_ink(true));
+    assert!(mode.unified_footer());
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.0));
     let qam = compute_top_bar_layout(screen, 1.0, false, false, false, true, mode);
     let native = compute_top_bar_layout(screen, 1.0, false, false, false, true, Some(PageChrome::Home));
@@ -1288,9 +1174,7 @@ fn launcher_qam_uses_native_status_but_preserves_opaque_backdrop_and_input_famil
 fn launcher_main_menu_uses_modern_status_cluster_zero_wattage_and_dynamic_glyphs() {
     let mode = ChromeAppearance::ordinary_launcher_main_menu();
     assert_eq!(mode.page, None);
-    assert!(mode.native());
-    assert!(mode.native_ink(true));
-    assert!(mode.native_ink(false));
+    assert!(mode.unified_footer());
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
     let scale = steam_launcher_css_scale(screen, 1.7665, 1.0);
     assert!((scale - 1.42).abs() < 1e-4);
@@ -1446,7 +1330,7 @@ fn paint_footer_chrome_with_material(
 ) -> Vec<(usize, Rect)> {
     let appearance = appearance.into();
     let odin = appearance.page;
-    let native = appearance.native();
+    let unified = appearance.unified_footer();
     if !primitives::rect_is_finite(bar_rect) {
         return Vec::new();
     }
@@ -1460,7 +1344,7 @@ fn paint_footer_chrome_with_material(
         SpPalette::BAR_TRANSLUCENT_BG
     };
     let dpr = p.ctx().pixels_per_point();
-    let snapped_bar = if odin.is_some() && !opaque && dpr.is_finite() && dpr > 1.0 {
+    let snapped_bar = if unified && !opaque && dpr.is_finite() && dpr > 1.0 {
         // Align the translucent `.BasicFooter` top seam and 1px hairline to the
         // first complete physical framebuffer row (e.g. y=1022 at 1080p DPR 1.42),
         // matching SteamOS `sp.css` and `library_backplate_paint`.
@@ -1503,8 +1387,8 @@ fn paint_footer_chrome_with_material(
     }
 
     // 2. Top 1px gradient hairline (`rgba(255,255,255,0.05)` peak across 25%..75%
-    //    on native `.BasicFooter`, center-peaked on legacy/protected routes).
-    let hairline_h = if native && dpr.is_finite() && dpr > 0.0 {
+    //    on unified `.BasicFooter`, center-peaked on standalone/protected routes).
+    let hairline_h = if unified && dpr.is_finite() && dpr > 0.0 {
         1.0 / dpr
     } else {
         1.0
@@ -1514,23 +1398,25 @@ fn paint_footer_chrome_with_material(
         pos2(snapped_bar.right(), (snapped_bar.top() + hairline_h).min(snapped_bar.bottom())),
     );
     if material.is_none() && !shared_detail {
-        if native {
+        if unified {
             primitives::sp_footer_hairline(p, hairline_rect, SpPalette::FOOTER_TOP_HAIRLINE);
         } else {
             primitives::sp_gradient_divider(p, hairline_rect, SpPalette::FOOTER_TOP_HAIRLINE);
         }
     }
 
-    // 3. Preserve the old keyboard, covered, and non-Home routes. Only
-    // the uncovered native Home controller legend has matching goldens.
-    let item_inset = if native { 1.35 } else { 8.0 };
-    let glyph_scale = if native { s.min(bar_rect.height()/30.0) } else { s };
-    let measured_controller = appearance.native_ink(opaque) && family != GlyphFamily::Keyboard;
+    // 3. Preserve keyboard and standalone footer geometry; unified SteamOS
+    // controller legends share the measured 31 CSS px safe inset & 16 CSS gap.
+    let item_inset = if unified { 1.35 } else { 8.0 };
+    let glyph_scale = if unified { s.min(bar_rect.height()/30.0) } else { s };
+    let measured_controller = unified
+        && (appearance.launcher_drawer() || appearance.overlay_suppressed || !opaque)
+        && family != GlyphFamily::Keyboard;
     let (s, pad_x, item_gap) = if measured_controller {
         home_controller_footer_geometry(bar_rect.width(), glyph_scale, item_inset)
     } else {
-        (glyph_scale, footer_safe_inset(bar_rect.width(), s, native || (home && !opaque)),
-            if native { 16.0 * glyph_scale } else { 12.0 * glyph_scale })
+        (glyph_scale, footer_safe_inset(bar_rect.width(), s, unified || (home && !opaque)),
+            if unified { 16.0 * glyph_scale } else { 12.0 * glyph_scale })
     };
     let inner = Rect::from_min_max(
         pos2(bar_rect.left() + pad_x, bar_rect.top()),
@@ -1552,9 +1438,9 @@ fn paint_footer_chrome_with_material(
     let style_for = |item: &FooterPrompt<'_>| {
         if item.flashed {
             GlyphStyle::PressedFlash
-        } else if native && family == GlyphFamily::SteamDeck {
+        } else if unified && family == GlyphFamily::SteamDeck {
             GlyphStyle::OdinHomeDeckLight
-        } else if native {
+        } else if unified {
             GlyphStyle::OdinFooterLight
         } else {
             GlyphStyle::FooterLight
@@ -1974,7 +1860,7 @@ mod chrome_footer_material_tests {
         // bright white clock, green charging lightning battery (ZERO wattage), and
         // dynamic bottom-left Menu prompt switching across controller families.
         let mode = ChromeAppearance::ordinary_launcher_qam();
-        assert!(mode.native() && mode.native_ink(true) && mode.native_ink(false));
+        assert!(mode.unified_footer());
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let scale = steam_launcher_css_scale(screen, 1.7665, 1.0);
         let layout = compute_top_bar_layout(screen, scale, false, false, false, true, mode);

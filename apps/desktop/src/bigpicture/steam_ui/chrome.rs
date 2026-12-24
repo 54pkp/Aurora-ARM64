@@ -13,8 +13,8 @@
 //!   strings in gamepad mode).
 
 use egui::{
-    Align2, Color32, CornerRadius, FontFamily, FontId, Id, Painter, Pos2, Rect, Sense, Stroke,
-    StrokeKind, Ui, pos2, vec2,
+    Align2, Color32, CornerRadius, FontId, Id, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
+    pos2, vec2,
 };
 use i18n::t;
 use ui::{icons, widgets as w};
@@ -93,34 +93,328 @@ fn w33_compact_footer_reserves_touch_height_in_layout() {
     }
 }
 
-// ---------- Pure Top Bar Geometry & Painter (headlessly unit-testable) ----------
+// ---------- Persistent `<Header>` Four-Group State Machine (`sp.js:11106550` HeaderStore) ----------
 
+/// Left-hand slot behavior for visible `<Header>` groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SteamHeaderLeftSlot {
+    /// Home: magnifier search icon + Settings gear (`show-icon`, expands on focus).
+    SearchIconWithGear,
+    /// Library / Search / Store / LocalCollections: inline expanded universal search (`show-expanded`).
+    ExpandedSearch,
+    /// Two-column `PagedSettingsDialog` (`Settings`, `GameManage` / AppProperties):
+    /// `#2B2D33 | #1A1C21` rail & pane reach `y = 0` under a transparent header.
+    HiddenOverTwoColumnRail,
+    /// Subpages & web hosts showing search icon (and optional title).
+    Title,
+}
 
-impl PageChrome {
-    fn for_page(
-        page: &Page, steam_skin: bool, covered: bool, screen: Rect, pixels_per_point: f32,
-    ) -> Option<Self> {
-        // The Steam skin owns this route. Layout is in logical points; output
-        // density is only a validity check, never a device or resolution selector.
-        if !steam_skin || covered || !primitives::rect_is_finite(screen)
-            || !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
-            return None;
-        }
-        Self::route(page)
-    }
+/// Backdrop policy while an overlay covers `<RouteOutlet>` (Group C).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SteamOverlayBackdrop {
+    /// Left Steam Main Menu: dark translucent scrim `rgba(0,0,0,0.886)` (226).
+    LeftMenuScrim,
+    /// Right Quick Access Menu (all 7 tabs, Decky subpages & file pickers): solid `#000000`.
+    QamPassThrough,
+    /// Centered modals / dropdowns / sort-filter / gear menu / file picker / OSK: solid `#000000`.
+    ModalPassThrough,
+}
 
-    fn route(page: &Page) -> Option<Self> {
+/// Active overlay covering `<RouteOutlet>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SteamOverlayKind {
+    None,
+    LeftMenu,
+    Qam,
+    Modal,
+}
+
+/// Pure inputs to [`SteamHeaderGroup::resolve`] (headlessly testable across all 39+ routes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SteamHeaderContext<'a> {
+    pub page: &'a Page,
+    pub is_login: bool,
+    pub in_game_normal_play: bool,
+    pub controller_view_fullscreen: bool,
+    pub overlay: SteamOverlayKind,
+}
+
+/// Declarative `<Header>` 4-group state machine aligned 1:1 with `sp.js:11106550` `HeaderStore`.
+///
+/// Exhaustively covers every Aurora `Page::*` variant without any route whitelist or
+/// competing per-overlay booleans; every visible group shares the single `1.42×` SteamOS
+/// right-hand status cluster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SteamHeaderGroup {
+    /// Group A (`Ai` @ `sp.js:11106560`): transparent at scroll=0, fades to `rgba(0,0,0,0.5)` on scroll/focus.
+    ScrollFade { left: SteamHeaderLeftSlot },
+    /// Group B (`rn` @ `sp.js:11106810`): solid `#000000` `.HeaderOpaque` backdrop + standard status cluster.
+    OpaqueBlack { left: SteamHeaderLeftSlot },
+    /// Group C (`GamepadModalPosition` / `MenuStore`): header focus disabled, left search suppressed,
+    /// right-hand status cluster painted at 100% full brightness without icon degradation.
+    OverlaySuppressed { backdrop: SteamOverlayBackdrop },
+    /// Group D (`BShowHeader() == false`): `0px` height (`--basicui-header-height: 0px`).
+    Hidden,
+}
+
+impl SteamHeaderGroup {
+    /// Exhaustively classify every `Page::*` route (zero wildcard fallback).
+    pub(crate) fn for_route(page: &Page) -> Self {
+        use SteamHeaderLeftSlot::*;
         match page {
-            Page::Tab(Tab::Home) => Some(Self::Home),
-            Page::Tab(Tab::Library) => Some(Self::Library),
-            Page::Game(_) => Some(Self::Detail),
-            Page::Settings => Some(Self::Settings),
-            Page::Market(_) => Some(Self::Community),
-            Page::Embedded(name, _) if matches!(name.as_str(), "community" | "market" | "inventory") => Some(Self::Community),
-            _ => None,
+            // Group A (`Ai` @ `sp.js:11106560`): Transparent / scroll-faded shell routes.
+            Page::Tab(Tab::Home) => Self::ScrollFade { left: SearchIconWithGear },
+            Page::Tab(Tab::Library) | Page::Search => Self::ScrollFade { left: ExpandedSearch },
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Page::LocalCollections(..) => Self::ScrollFade { left: ExpandedSearch },
+            Page::Settings | Page::GameManage(_) => {
+                Self::ScrollFade { left: HiddenOverTwoColumnRail }
+            }
+            Page::Tab(Tab::Downloads | Tab::Friends)
+            | Page::Game(_)
+            | Page::GameLanguage(_)
+            | Page::HiddenGames(_)
+            | Page::LanguageUpdate(_)
+            | Page::ControllerCalibration(..)
+            | Page::Notifications
+            | Page::Friend(_)
+            | Page::Group(_)
+            | Page::Chat(_)
+            | Page::Install(_) => Self::ScrollFade { left: Title },
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Page::DeviceCollections(..) | Page::CancelDownload(..) => {
+                Self::ScrollFade { left: Title }
+            }
+            #[cfg(target_os = "linux")]
+            Page::Compatibility(_) | Page::Media(_) => Self::ScrollFade { left: Title },
+
+            // Group B (`rn` @ `sp.js:11106810`): Opaque `#000000` SteamWeb / Store / Community / Profile routes.
+            Page::Tab(Tab::Store) => Self::OpaqueBlack { left: ExpandedSearch },
+            Page::StoreApp(_)
+            | Page::DiscoveryQueue(_)
+            | Page::Cart
+            | Page::Wishlist
+            | Page::Market(_)
+            | Page::Review(..)
+            | Page::News(..)
+            | Page::Profile(_)
+            | Page::ProfileGames(_)
+            | Page::ProfileBadges(_)
+            | Page::ProfileCards(..)
+            | Page::ProfileReviews(_)
+            | Page::ProfileGroups(_)
+            | Page::ProfileEdit
+            | Page::Support(..)
+            | Page::Embedded(..) => Self::OpaqueBlack { left: Title },
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Page::Workshop(..) | Page::Broadcasts(..) | Page::CommunityNews(..) => {
+                Self::OpaqueBlack { left: Title }
+            }
+
+            // Group D (`BShowHeader() == false`): Fullscreen headerless surfaces (`0px`).
+            Page::Controller(_) | Page::Shots(..) | Page::Video(..) => Self::Hidden,
         }
     }
 
+    /// Resolve the live `<Header>` group from route, fullscreen mode, and active overlay.
+    pub(crate) fn resolve(ctx: SteamHeaderContext<'_>) -> Self {
+        if ctx.is_login || ctx.in_game_normal_play || ctx.controller_view_fullscreen {
+            return Self::Hidden;
+        }
+        let route_group = Self::for_route(ctx.page);
+        if route_group == Self::Hidden {
+            return Self::Hidden;
+        }
+        match ctx.overlay {
+            SteamOverlayKind::None => route_group,
+            SteamOverlayKind::LeftMenu => Self::OverlaySuppressed {
+                backdrop: SteamOverlayBackdrop::LeftMenuScrim,
+            },
+            SteamOverlayKind::Qam => Self::OverlaySuppressed {
+                backdrop: SteamOverlayBackdrop::QamPassThrough,
+            },
+            SteamOverlayKind::Modal => Self::OverlaySuppressed {
+                backdrop: SteamOverlayBackdrop::ModalPassThrough,
+            },
+        }
+    }
+
+    pub(crate) fn is_opaque_backdrop(self, high_contrast: bool) -> bool {
+        match self {
+            Self::ScrollFade { .. } => high_contrast,
+            Self::OpaqueBlack { .. } => true,
+            Self::OverlaySuppressed { backdrop } => {
+                high_contrast || backdrop != SteamOverlayBackdrop::LeftMenuScrim
+            }
+            Self::Hidden => false,
+        }
+    }
+}
+
+fn properties_subsheet_open(bp: &BigPicture, ui: &Ui, page: &Page) -> bool {
+    if let Page::GameManage(app) = page {
+        #[cfg(target_os = "linux")]
+        let tool_sheet = bp.manage.gap5_tools.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let tool_sheet = false;
+        tool_sheet
+            || bp.manage.confirm_uninstall
+            || bp.manage.cleanup_plan.is_some()
+            || bp.manage.beta_preview.is_some()
+            || bp.manage.dlc_plan.is_some()
+            || bp.manage.launch.is_some()
+            || super::game_menus::properties_dropdown_is_open(ui, *app)
+    } else {
+        false
+    }
+}
+
+fn active_overlay_kind(bp: &BigPicture, ui: &Ui, page: &Page) -> SteamOverlayKind {
+    let blocking_modal = bp.cloud_conflict.is_open()
+        || bp.activate_product.is_open()
+        || bp.pin_modal_open()
+        || bp.is_lock_screen_active()
+        || bp.game_gear_menu.is_some()
+        || bp.library_filter_drawer.is_some()
+        || bp.osk_open()
+        || bp.launch_dialog
+        || bp.guide_chord_sheet
+        || super::super::settings::settings_dropdown_visible(bp)
+        || properties_subsheet_open(bp, ui, page);
+    if blocking_modal {
+        SteamOverlayKind::Modal
+    } else if bp.quick_access.is_some() {
+        SteamOverlayKind::Qam
+    } else if let Some(menu) = &bp.menu {
+        if menu.ordinary_launcher_chrome() {
+            SteamOverlayKind::LeftMenu
+        } else {
+            SteamOverlayKind::Modal
+        }
+    } else if bp.shortcut_picker.is_some() {
+        SteamOverlayKind::Modal
+    } else {
+        SteamOverlayKind::None
+    }
+}
+
+fn resolve_header_group(
+    bp: &BigPicture,
+    ui: &Ui,
+    page: &Page,
+    controller_view_fullscreen: bool,
+) -> SteamHeaderGroup {
+    let overlay = active_overlay_kind(bp, ui, page);
+    let in_game_normal_play = bp.in_game_normal_play() && overlay == SteamOverlayKind::None;
+    SteamHeaderGroup::resolve(SteamHeaderContext {
+        page,
+        is_login: false,
+        in_game_normal_play,
+        controller_view_fullscreen,
+        overlay,
+    })
+}
+
+fn appearance_for_header_group(
+    group: SteamHeaderGroup,
+    page: &Page,
+    high_contrast: bool,
+) -> ChromeAppearance {
+    match group {
+        SteamHeaderGroup::ScrollFade { left } => {
+            let page_chrome = match page {
+                Page::Tab(Tab::Home) if !high_contrast => Some(PageChrome::Home),
+                Page::Tab(Tab::Library) => Some(PageChrome::Library),
+                Page::Game(_) => Some(PageChrome::Detail),
+                Page::Settings if !high_contrast => Some(PageChrome::Settings),
+                _ => None,
+            };
+            ChromeAppearance {
+                page: page_chrome,
+                launcher_qam: false,
+                launcher_main_menu: false,
+                expanded_search: left == SteamHeaderLeftSlot::ExpandedSearch,
+                two_column_rail: !high_contrast
+                    && left == SteamHeaderLeftSlot::HiddenOverTwoColumnRail,
+                overlay_suppressed: false,
+                unified_footer: true,
+            }
+        }
+        SteamHeaderGroup::OpaqueBlack { left } => ChromeAppearance {
+            page: None,
+            launcher_qam: false,
+            launcher_main_menu: false,
+            expanded_search: left == SteamHeaderLeftSlot::ExpandedSearch,
+            two_column_rail: false,
+            overlay_suppressed: false,
+            unified_footer: true,
+        },
+        SteamHeaderGroup::OverlaySuppressed { backdrop } => ChromeAppearance {
+            page: None,
+            launcher_qam: backdrop == SteamOverlayBackdrop::QamPassThrough,
+            launcher_main_menu: !high_contrast && backdrop == SteamOverlayBackdrop::LeftMenuScrim,
+            expanded_search: false,
+            two_column_rail: false,
+            overlay_suppressed: true,
+            unified_footer: true,
+        },
+        SteamHeaderGroup::Hidden => ChromeAppearance {
+            page: None,
+            launcher_qam: false,
+            launcher_main_menu: false,
+            expanded_search: false,
+            two_column_rail: false,
+            overlay_suppressed: false,
+            unified_footer: true,
+        },
+    }
+}
+
+/// True interface accessibility high-contrast setting. Completely decoupled from
+/// `aurora_decky_live_high_contrast` (which tracks FPS-counter ink preferences).
+fn chrome_high_contrast(bp: &mut BigPicture) -> bool {
+    bp.settings.ensure_accessibility_loaded().high_contrast
+}
+
+/// Unified reserved `<Header>` height shared by `mod.rs::frame` (`top_h`) and
+/// `chrome::draw_top_bar`, eliminating the `74px` vs `57px` `17px` `full_top_band` seam.
+/// Returns `0.0` for [`SteamHeaderGroup::Hidden`].
+pub(crate) fn reserved_header_height(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    screen: Rect,
+    scale: f32,
+    controller_view_fullscreen: bool,
+) -> f32 {
+    let page = bp.page();
+    let group = resolve_header_group(bp, ui, &page, controller_view_fullscreen);
+    if group == SteamHeaderGroup::Hidden {
+        return 0.0;
+    }
+    let steam_skin = bp.is_steam_skin();
+    let high_contrast = chrome_high_contrast(bp);
+    let chrome_s = standard_launcher_chrome_scale(bp, ui, screen, scale, steam_skin, high_contrast)
+        .unwrap_or(scale);
+    header_height(screen, chrome_s)
+}
+
+/// Unified reserved `<BasicFooter>` height shared by `mod.rs::frame` (`hint_h`),
+/// `chrome::draw_footer_items`, and `home_footer_art_band`.
+pub(crate) fn reserved_footer_height(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    screen: Rect,
+    scale: f32,
+) -> f32 {
+    let steam_skin = bp.is_steam_skin();
+    let high_contrast = chrome_high_contrast(bp);
+    if let Some(css_s) =
+        standard_launcher_chrome_scale(bp, ui, screen, scale, steam_skin, high_contrast)
+    {
+        standard_launcher_footer_height(screen, css_s)
+    } else {
+        footer_height(screen, scale)
+    }
 }
 
 #[derive(Clone)]
@@ -203,27 +497,6 @@ fn paint_detail_blur(ui: &Ui, bar: Rect, app_id: model::AppId, opacity: f32) {
     ) && let Some(shape) = detail_blur_shape(texture, data.hero_rect, bar, opacity) {
         ui.painter().add(shape);
     }
-}
-
-/// Determine whether SteamOS global chrome bars (`40px` top & bottom) must paint
-/// solid `#000000` opaque backdrops (`GameManage` Properties modal, drawers,
-/// modals, Gear menu, Library Filter drawer, or high-contrast mode).
-pub(crate) fn is_chrome_opaque(
-    page: &Page,
-    drawer_open: bool,
-    modal_open: bool,
-    high_contrast: bool,
-) -> bool {
-    matches!(page, Page::GameManage(_)) || drawer_open || modal_open || high_contrast
-}
-
-fn properties_header_owns_fill(
-    page: &Page, drawer_open: bool, modal_open: bool, high_contrast: bool,
-    focus_in_bar: bool, bg_opacity: f32,
-) -> bool {
-    matches!(page, Page::GameManage(_))
-        && !drawer_open && !modal_open && !high_contrast && !focus_in_bar
-        && bg_opacity.is_finite() && bg_opacity <= 0.001
 }
 
 /// Build the pure contextual SteamOS footer prompt list for M3/M2 screens (testable headlessly).
@@ -311,29 +584,6 @@ fn steam_page_footer_prompts(
     hints
 }
 
-fn home_chrome_visible(
-    is_home: bool, drawer_open: bool, modal_open: bool, osk_open: bool, high_contrast: bool,
-) -> bool {
-    is_home && !drawer_open && !modal_open && !osk_open && !high_contrast
-}
-
-fn use_home_chrome(bp: &BigPicture, high_contrast: bool) -> bool {
-    home_chrome_visible(
-        bp.is_steam_home_page(),
-        bp.quick_access.is_some() || bp.menu.is_some() || bp.library_filter_drawer.is_some(),
-        bp.cloud_conflict.is_open() || bp.activate_product.is_open() || bp.pin_modal_open()
-            || bp.game_gear_menu.is_some(),
-        bp.osk_open(),
-        high_contrast,
-    )
-}
-
-fn home_chrome_high_contrast(
-    steam_home: bool, inherited: bool, interface: impl FnOnce() -> bool,
-) -> bool {
-    if steam_home { interface() } else { inherited }
-}
-
 fn launcher_detail_interface_contrast(
     page: &Page,
     steam_skin: bool,
@@ -345,155 +595,39 @@ fn launcher_detail_interface_contrast(
 }
 
 /// Detail and its chrome must agree on the live interface setting, not the
-/// merged Decky flag (which also includes the FPS-counter ink preference).
-/// Covered routes keep their legacy contrast and existing safety paint.
+/// FPS-counter ink preference. Covered routes return `None`.
 pub(super) fn launcher_detail_high_contrast(
     bp: &mut BigPicture, ui: &Ui, steam_skin: bool,
 ) -> Option<bool> {
     let page = bp.page();
-    let properties_covered = if let Page::GameManage(app) = &page {
-        #[cfg(target_os = "linux")]
-        let tool_sheet = bp.manage.gap5_tools.is_some();
-        #[cfg(not(target_os = "linux"))]
-        let tool_sheet = false;
-        tool_sheet || bp.manage.confirm_uninstall
-            || bp.manage.cleanup_plan.is_some()
-            || bp.manage.beta_preview.is_some()
-            || bp.manage.dlc_plan.is_some()
-            || bp.manage.launch.is_some()
-            || super::game_menus::properties_dropdown_is_open(ui, *app)
-    } else {
-        false
-    };
-    let covered = properties_covered
-        || bp.in_game()
-        || bp.menu.is_some()
-        || bp.quick_access.is_some()
-        || bp.library_filter_drawer.is_some()
-        || bp.game_gear_menu.is_some()
-        || bp.cloud_conflict.is_open()
-        || bp.activate_product.is_open()
-        || bp.pin_modal_open()
-        || bp.osk_open()
-        || bp.shortcut_picker.is_some();
+    let covered = bp.in_game() || active_overlay_kind(bp, ui, &page) != SteamOverlayKind::None;
     launcher_detail_interface_contrast(&page, steam_skin && bp.is_steam_skin(), covered, || {
         bp.settings.ensure_accessibility_loaded().high_contrast
     })
 }
 
 pub(super) fn home_footer_art_band(bp: &mut BigPicture, ui: &Ui, scale: f32) -> Option<Rect> {
-    if !ui.is_enabled() || ui.painter().opacity() < 0.999
-        || !bp.is_steam_skin() || bp.launch_dialog
-        || bp.in_game() || bp.shortcut_picker.is_some()
-        || super::super::settings::settings_dropdown_visible(bp)
+    if !ui.is_enabled()
+        || ui.painter().opacity() < 0.999
+        || !bp.is_steam_skin()
+        || bp.in_game()
     {
         return None;
     }
-    let high_contrast = chrome_high_contrast(bp, ui, true);
-    if !use_home_chrome(bp, high_contrast) { return None; }
-    let screen = ui.ctx().content_rect();
-    let h = footer_height(screen, scale);
-    if !screen.is_finite() || h <= 0.0 { return None; }
-    Some(Rect::from_min_max(pos2(screen.left(),screen.bottom()-h), screen.max))
-}
-
-fn chrome_high_contrast(bp: &mut BigPicture, ui: &Ui, steam_skin: bool) -> bool {
-    if let Some(actual) = launcher_detail_high_contrast(bp, ui, steam_skin) {
-        return actual;
-    }
-    let inherited = ui.ctx().data(|d| {
-        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
-    });
-    // The inherited Decky key also combines the FPS ink switch. An ordinary
-    // launcher page should use actual interface contrast, not that signal.
+    let high_contrast = chrome_high_contrast(bp);
     let page = bp.page();
-    let launcher_chrome = steam_skin && !bp.in_game()
-        && (use_home_chrome(bp, false)
-            || launcher_qam_chrome(bp, ui, steam_skin, false)
-            || launcher_file_picker_chrome(bp, ui, steam_skin, false)
-            || launcher_main_menu_chrome(bp, ui, steam_skin, false)
-            || (matches!(PageChrome::route(&page), Some(PageChrome::Library | PageChrome::Settings | PageChrome::Community))
-                && bp.menu.is_none() && bp.quick_access.is_none()
-                && bp.library_filter_drawer.is_none() && bp.game_gear_menu.is_none()
-                && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
-                && !bp.pin_modal_open() && !bp.osk_open()
-                && bp.shortcut_picker.is_none()));
-    home_chrome_high_contrast(launcher_chrome, inherited, || {
-        bp.settings.ensure_accessibility_loaded().high_contrast
-    })
-}
-
-/// Visual-only SteamOS unified chrome gate for the launcher Quick Access Menu
-/// (including Decky plugin subpages, Decky native file/folder pickers, return
-/// protection frames, preset previews, and slide-out transitions) so the top
-/// and bottom bars never degrade to legacy 4-bar grey Wi-Fi / hollow outline
-/// bell or drop the bottom-left dynamic controller Menu prompt.
-/// Protected lock/PIN/OSK/in-game/high-contrast/AuroraDefault routes stay unchanged.
-fn launcher_qam_chrome(bp: &BigPicture, ui: &Ui, steam_skin: bool, high_contrast: bool) -> bool {
-    steam_skin && !high_contrast && !bp.in_game()
-        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
-        && bp.quick_access.is_some()
-        && bp.menu.is_none() && bp.library_filter_drawer.is_none() && bp.game_gear_menu.is_none()
-        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
-        && !bp.pin_modal_open() && !bp.is_lock_screen_active()
-        && !bp.osk_open() && !bp.launch_dialog && !bp.guide_chord_sheet
-        && !super::super::settings::settings_dropdown_visible(bp)
-}
-
-#[inline]
-fn launcher_file_picker_chrome_eligible(
-    steam_skin: bool,
-    high_contrast: bool,
-    in_game: bool,
-    root_viewport: bool,
-    picker_open: bool,
-    other_overlay_or_modal: bool,
-) -> bool {
-    steam_skin && !high_contrast && !in_game && root_viewport && picker_open && !other_overlay_or_modal
-}
-
-/// Visual-only SteamOS unified chrome gate for the launcher shortcut / cover /
-/// create-program file picker (`bp.shortcut_picker.is_some()`), keeping modern
-/// fan Wi-Fi, solid bell, bright white clock, green charging lightning battery
-/// (zero wattage), and dynamic bottom-left controller Menu prompt.
-fn launcher_file_picker_chrome(bp: &BigPicture, ui: &Ui, steam_skin: bool, high_contrast: bool) -> bool {
-    let blocked = bp.quick_access.is_some()
-        || bp.menu.is_some()
-        || bp.library_filter_drawer.is_some()
-        || bp.game_gear_menu.is_some()
-        || bp.cloud_conflict.is_open()
-        || bp.activate_product.is_open()
-        || bp.pin_modal_open()
-        || bp.is_lock_screen_active()
-        || bp.osk_open()
-        || bp.launch_dialog
-        || bp.guide_chord_sheet
-        || super::super::settings::settings_dropdown_visible(bp);
-    launcher_file_picker_chrome_eligible(
-        steam_skin,
-        high_contrast,
-        bp.in_game(),
-        ui.ctx().viewport_id() == egui::ViewportId::ROOT,
-        bp.shortcut_picker.is_some(),
-        blocked,
-    )
-}
-
-/// Ordinary launcher Left Steam Main Menu shares the modern SteamOS top/bottom
-/// status chrome (fan Wi-Fi, solid bell + blue dot, green charging battery,
-/// zero wattage, full-brightness status ink) instead of degrading to legacy
-/// 4-bar signal / hollow outline icons. Protected Power/confirm modals,
-/// in-game overlays, and high-contrast keep the protected policy.
-fn launcher_main_menu_chrome(bp: &BigPicture, ui: &Ui, steam_skin: bool, high_contrast: bool) -> bool {
-    steam_skin && !high_contrast && !bp.in_game()
-        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
-        && PageChrome::route(&bp.page()).is_some()
-        && bp.menu.as_ref().is_some_and(super::super::menu::Menu::ordinary_launcher_chrome)
-        && bp.quick_access.is_none() && bp.library_filter_drawer.is_none() && bp.game_gear_menu.is_none()
-        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
-        && !bp.pin_modal_open() && !bp.is_lock_screen_active()
-        && !bp.osk_open() && !bp.launch_dialog && !bp.guide_chord_sheet
-        && bp.shortcut_picker.is_none() && !super::super::settings::settings_dropdown_visible(bp)
+    let group = resolve_header_group(bp, ui, &page, false);
+    if high_contrast
+        || group != (SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::SearchIconWithGear })
+    {
+        return None;
+    }
+    let screen = ui.ctx().content_rect();
+    let h = reserved_footer_height(bp, ui, screen, scale);
+    if !screen.is_finite() || h <= 0.0 {
+        return None;
+    }
+    Some(Rect::from_min_max(pos2(screen.left(), screen.bottom() - h), screen.max))
 }
 
 fn standard_launcher_chrome_scale(
@@ -512,17 +646,30 @@ fn standard_launcher_chrome_scale(
         .then(|| steam_launcher_css_scale(screen, scale, ui.ctx().pixels_per_point()))
 }
 
-fn drawer_chrome_appearance(
-    native_qam: bool,
-    native_main_menu: bool,
-    odin: Option<PageChrome>,
-) -> ChromeAppearance {
-    if native_qam {
-        ChromeAppearance::ordinary_launcher_qam()
-    } else if native_main_menu {
-        ChromeAppearance::ordinary_launcher_main_menu()
-    } else {
-        odin.into()
+fn overlay_shows_menu_prompt(bp: &BigPicture, group: SteamHeaderGroup, high_contrast: bool) -> bool {
+    if high_contrast || bp.in_game() {
+        return false;
+    }
+    match group {
+        SteamHeaderGroup::OverlaySuppressed {
+            backdrop: SteamOverlayBackdrop::LeftMenuScrim | SteamOverlayBackdrop::QamPassThrough,
+        } => true,
+        SteamHeaderGroup::OverlaySuppressed {
+            backdrop: SteamOverlayBackdrop::ModalPassThrough,
+        } => {
+            bp.shortcut_picker.is_some()
+                && !bp.cloud_conflict.is_open()
+                && !bp.activate_product.is_open()
+                && !bp.pin_modal_open()
+                && !bp.is_lock_screen_active()
+                && bp.game_gear_menu.is_none()
+                && bp.library_filter_drawer.is_none()
+                && !bp.osk_open()
+                && !bp.launch_dialog
+                && !bp.guide_chord_sheet
+                && !super::super::settings::settings_dropdown_visible(bp)
+        }
+        _ => false,
     }
 }
 
@@ -564,6 +711,13 @@ fn measured_wifi_strength(signal: Option<u8>, known_disconnected: bool) -> Optio
 /// Stateful Top Bar entry point called from `BigPicture::top_bar()` when `self.is_steam_skin()`.
 pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, screen: Rect) {
     let s = f.s;
+    let steam_skin = bp.is_steam_skin();
+    let route_page = bp.page();
+    let initial_group = resolve_header_group(bp, ui, &route_page, false);
+    if initial_group == SteamHeaderGroup::Hidden {
+        return;
+    }
+
     let dl_summary = super::super::active_download_summary(&f.app.state.downloads);
     let is_recording = super::super::system::recording::RecordingManager::global()
         .try_lock()
@@ -576,32 +730,15 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let bt_active = false;
     let battery_percent = bp.sys_status.battery_percent;
-    let steam_skin = bp.is_steam_skin();
-    let high_contrast = chrome_high_contrast(bp, ui, steam_skin);
-    let standard_chrome_s = standard_launcher_chrome_scale(bp, ui, screen, s, steam_skin, high_contrast);
+    let high_contrast = chrome_high_contrast(bp);
+    let standard_chrome_s =
+        standard_launcher_chrome_scale(bp, ui, screen, s, steam_skin, high_contrast);
     let chrome_s = standard_chrome_s.unwrap_or(s);
-    let home_edge_search = use_home_chrome(bp, high_contrast);
-    let drawer_open = bp.quick_access.is_some()
-        || bp.menu.is_some()
-        || bp.library_filter_drawer.is_some();
-    let modal_open = bp.cloud_conflict.is_open()
-        || bp.activate_product.is_open()
-        || bp.pin_modal_open()
-        || bp.game_gear_menu.is_some();
-    let route_page = bp.page();
-    let native_qam = launcher_qam_chrome(bp, ui, steam_skin, high_contrast);
-    let native_picker = launcher_file_picker_chrome(bp, ui, steam_skin, high_contrast);
-    let native_main_menu = launcher_main_menu_chrome(bp, ui, steam_skin, high_contrast);
-    let native_drawer = native_qam || native_main_menu;
-    let sort_chrome = matches!(route_page, Page::Tab(Tab::Library))
-        && bp.library_filter_drawer.as_ref().is_some_and(|d| d.is_sort_menu())
-        && super::library::w201_sort_chrome_unit(ui, screen, s).is_some();
-    let odin = if sort_chrome { Some(PageChrome::Library) } else { PageChrome::for_page(
-        &route_page, steam_skin,
-        drawer_open || modal_open || bp.osk_open() || high_contrast || bp.in_game()
-            || bp.shortcut_picker.is_some() || super::super::settings::settings_dropdown_visible(bp),
-        screen, ui.ctx().pixels_per_point(),
-    ) };
+    let initial_appearance = appearance_for_header_group(initial_group, &route_page, high_contrast);
+    let home_edge_search = matches!(
+        initial_group,
+        SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::SearchIconWithGear }
+    ) && !high_contrast;
 
     let mut layout = compute_top_bar_layout(
         screen,
@@ -610,71 +747,102 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         is_recording,
         bt_active,
         battery_percent.is_some(),
-        drawer_chrome_appearance(native_qam || native_picker, native_main_menu, odin),
+        initial_appearance,
     );
-
     layout.search_rect = home_search_area(layout.bar_rect, layout.search_rect, home_edge_search);
     // Watts remain available in QAM Performance, not global Chrome.
 
+    let interactive = !matches!(initial_group, SteamHeaderGroup::OverlaySuppressed { .. });
     // Use the real Settings route (including its family gate), never register
     // a decorative icon as a dead target or overlap a live status control.
-    let home_marks = (odin == Some(PageChrome::Home) && home_edge_search && ui.is_enabled()
-        && !bp.launch_dialog)
-        .then(|| home_top_marks(layout.bar_rect, home_css_unit(layout.status_unit), layout.search_rect.right()))
+    let home_marks = (interactive && home_edge_search && ui.is_enabled() && !bp.launch_dialog)
+        .then(|| {
+            home_top_marks(
+                layout.bar_rect,
+                home_css_unit(layout.status_unit),
+                layout.search_rect.right(),
+            )
+        })
         .flatten();
     if let Some(marks) = home_marks {
         layout.search_rect.max.x = marks.settings.left() - marks.css;
     }
-    let search_hit = bp.focus.item(ui, top_search_id(), layout.search_rect, screen, Place::Bar);
-    if search_hit.focused {
-        bp.focus.hide_ring();
-    }
-    if search_hit.activated {
-        bp.open(Page::Search, f.now);
-    }
 
-    let gear_focused = if let Some(marks) = home_marks {
-        let hit = bp.focus.item(ui, top_settings_id(), marks.settings, screen, Place::Bar);
-        if let Some(resp) = &hit.response {
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), t!("Settings")));
-        }
-        if hit.focused { bp.focus.hide_ring(); }
-        if hit.activated && bp.page() == route_page { bp.open(Page::Settings, f.now); }
-        hit.focused
-    } else {
-        false
-    };
-
+    let mut search_focused = false;
+    let mut gear_focused = false;
     let mut dl_focused = false;
-    if let Some(dl_rect) = layout.download_rect {
-        let dl_hit = bp.focus.item(ui, top_download_id(), dl_rect, screen, Place::Bar);
-        dl_focused = dl_hit.focused;
-        if dl_hit.focused {
+    let mut bell_focused = false;
+    let mut avatar_focused = false;
+    if interactive {
+        let search_hit = bp.focus.item(ui, top_search_id(), layout.search_rect, screen, Place::Bar);
+        search_focused = search_hit.focused;
+        if search_hit.focused {
             bp.focus.hide_ring();
         }
-        if dl_hit.activated {
-            bp.switch_tab(Tab::Downloads, f.now, true);
-            nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, bp.nav_sound_policy(f.app));
+        if search_hit.activated {
+            bp.open(Page::Search, f.now);
+        }
+
+        if let Some(marks) = home_marks {
+            let hit = bp.focus.item(ui, top_settings_id(), marks.settings, screen, Place::Bar);
+            if let Some(resp) = &hit.response {
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), t!("Settings"))
+                });
+            }
+            if hit.focused {
+                bp.focus.hide_ring();
+            }
+            if hit.activated && bp.page() == route_page {
+                bp.open(Page::Settings, f.now);
+            }
+            gear_focused = hit.focused;
+        }
+
+        if let Some(dl_rect) = layout.download_rect {
+            let dl_hit = bp.focus.item(ui, top_download_id(), dl_rect, screen, Place::Bar);
+            dl_focused = dl_hit.focused;
+            if dl_hit.focused {
+                bp.focus.hide_ring();
+            }
+            if dl_hit.activated {
+                bp.switch_tab(Tab::Downloads, f.now, true);
+                nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, bp.nav_sound_policy(f.app));
+            }
+        }
+
+        let bell_hit = bp.focus.item(ui, top_bell_id(), layout.bell_rect, screen, Place::Bar);
+        bell_focused = bell_hit.focused;
+        if bell_hit.focused {
+            bp.focus.hide_ring();
+        }
+        if bell_hit.activated {
+            bp.open_quick_access(&ui.ctx().clone(), quick_access::Section::Notifications, f.now);
+        }
+
+        // An anonymous avatar is a status icon, not a dead-end profile button.
+        if f.app.state.steam_id != 0 {
+            let hit = bp.focus.item(ui, top_avatar_id(), layout.avatar_rect, screen, Place::Bar);
+            if hit.focused {
+                bp.focus.hide_ring();
+            }
+            if hit.activated {
+                bp.open(Page::Profile(f.app.state.steam_id), f.now);
+            }
+            avatar_focused = hit.focused;
         }
     }
 
-    let bell_hit = bp.focus.item(ui, top_bell_id(), layout.bell_rect, screen, Place::Bar);
-    if bell_hit.focused {
-        bp.focus.hide_ring();
+    // Focus activation can open QAM or navigate in this frame. Re-resolve the live
+    // `<Header>` group before painting the backdrop and left slot.
+    let page = bp.page();
+    let high_contrast = chrome_high_contrast(bp);
+    let group = resolve_header_group(bp, ui, &page, false);
+    if group == SteamHeaderGroup::Hidden {
+        return;
     }
-    if bell_hit.activated {
-        bp.open_quick_access(&ui.ctx().clone(), quick_access::Section::Notifications, f.now);
-    }
-
-    // An anonymous avatar is a status icon, not a dead-end profile button.
-    let avatar_focused = if f.app.state.steam_id != 0 {
-        let hit = bp.focus.item(ui, top_avatar_id(), layout.avatar_rect, screen, Place::Bar);
-        if hit.focused { bp.focus.hide_ring(); }
-        if hit.activated { bp.open(Page::Profile(f.app.state.steam_id), f.now); }
-        hit.focused
-    } else {
-        false
-    };
+    let suppressed = matches!(group, SteamHeaderGroup::OverlaySuppressed { .. });
+    let appearance = appearance_for_header_group(group, &page, high_contrast);
 
     // Animate right-to-left white search expansion over `SpMotion::SEARCH_EXPAND_SECS` (`160ms`).
     let expand_secs = if paint::is_reduced_motion_ctx(ui.ctx()) {
@@ -684,59 +852,50 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     };
     let expand_t = ui
         .ctx()
-        .animate_bool_with_time(top_search_id().with("expand"), search_hit.focused, expand_secs)
+        .animate_bool_with_time(
+            top_search_id().with("expand"),
+            search_focused && !suppressed,
+            expand_secs,
+        )
         .clamp(0.0, 1.0);
     let mut paint_layout = layout;
-    if search_hit.focused && !native_drawer && expand_t < 0.999 {
+    if search_focused && !suppressed && expand_t < 0.999 {
         let min_w = (36.0 * chrome_s).min(layout.search_rect.width());
         let cur_w = min_w + (layout.search_rect.width() - min_w) * expand_t;
         let rect = layout.search_rect;
-        paint_layout.search_rect = if odin == Some(PageChrome::Library) {
+        paint_layout.search_rect = if appearance.expanded_search {
             rect.with_max_x(rect.left() + cur_w)
         } else {
             rect.with_min_x(rect.right() - cur_w)
         };
     }
 
-    // Focus activation can open the notification drawer or navigate in this
-    // frame. Re-read the live cover state before painting the backdrop.
-    let drawer_open = bp.quick_access.is_some()
-        || bp.menu.is_some()
-        || bp.library_filter_drawer.is_some();
-    let modal_open = bp.cloud_conflict.is_open()
-        || bp.activate_product.is_open()
-        || bp.pin_modal_open()
-        || bp.game_gear_menu.is_some();
-    let focus_in_bar = search_hit.focused || gear_focused || dl_focused || bell_hit.focused || avatar_focused;
-    let page = bp.page();
-    let high_contrast = chrome_high_contrast(bp, ui, steam_skin);
-    let native_qam = native_qam && launcher_qam_chrome(bp, ui, steam_skin, high_contrast);
-    let native_picker = native_picker && launcher_file_picker_chrome(bp, ui, steam_skin, high_contrast);
-    let native_main_menu = native_main_menu && launcher_main_menu_chrome(bp, ui, steam_skin, high_contrast);
-    let native_drawer = native_qam || native_main_menu;
+    let focus_in_bar =
+        !suppressed && (search_focused || gear_focused || dl_focused || bell_focused || avatar_focused);
     let raw_bg_opacity = if focus_in_bar {
         1.0
     } else {
         (bp.header_bg_opacity / super::super::DEFAULT_HEADER_BG_OPACITY).clamp(0.0, 1.0)
     };
-    let opaque = (is_chrome_opaque(&page, drawer_open, modal_open, high_contrast)
-        || (matches!(page, Page::Settings) && odin != Some(PageChrome::Settings)))
-        && !properties_header_owns_fill(&page, drawer_open, modal_open, high_contrast, focus_in_bar, raw_bg_opacity);
-    let odin = odin.filter(|o| !matches!(o, PageChrome::Home | PageChrome::Settings)
-        || (page == route_page && !opaque && !bp.osk_open()));
-    // Uncovered Settings keeps a transparent top header to y=0 over its two-column
+    let opaque = group.is_opaque_backdrop(high_contrast);
+    // Uncovered Settings keeps a transparent header to y=0 over its two-column
     // backdrop (#2B2D33 rail | #1A1C21 content) unless focus enters the top bar.
-    let uncovered_settings = odin == Some(PageChrome::Settings) && !opaque && !focus_in_bar;
+    let uncovered_settings = matches!(
+        group,
+        SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::HiddenOverTwoColumnRail }
+    ) && matches!(page, Page::Settings)
+        && !opaque
+        && !focus_in_bar;
     let bg_opacity = if uncovered_settings { 0.0 } else { raw_bg_opacity };
 
-    let appearance = drawer_chrome_appearance(native_qam || native_picker, native_main_menu, odin);
     let unread = f.app.state.notification_badge();
 
     // A Steam login (including Ethernet) tells us nothing about the radio.
     // Unknown stays unknown on pages and platforms without a measurement.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let wifi_strength = measured_wifi_strength(
-        bp.sys_status.health.wifi_details.signal, bp.sys_status.wifi_known_disconnected(),
+        bp.sys_status.health.wifi_details.signal,
+        bp.sys_status.wifi_known_disconnected(),
     );
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let wifi_strength = None;
@@ -761,7 +920,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     };
 
     let session_clock = (!bp.in_game() && !high_contrast && steam_skin)
-        .then(|| bp.settings.gap2_session_clock()).flatten();
+        .then(|| bp.settings.gap2_session_clock())
+        .flatten();
     let clock_text = if let Some(text) = session_clock.as_deref() {
         text
     } else if bp.sys_status.clock.is_empty() {
@@ -774,14 +934,15 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let state = TopBarState {
         bg_opacity,
         opaque,
-        page_title: (matches!(route_page, Page::Settings) && opaque && !native_drawer).then(|| t!("Settings")),
-        search_focused: search_hit.focused && !native_drawer,
-        home_edge_search,
+        page_title: (matches!(page, Page::Settings) && high_contrast && !suppressed)
+            .then(|| t!("Settings")),
+        search_focused: search_focused && !suppressed,
+        home_edge_search: home_edge_search && !suppressed,
         search_placeholder: t!("Search games"),
         download_summary,
-        download_focused: dl_focused && !native_drawer,
+        download_focused: dl_focused && !suppressed,
         unread_notifications: unread,
-        bell_focused: bell_hit.focused && !native_drawer,
+        bell_focused: bell_focused && !suppressed,
         is_recording,
         bluetooth_active: bt_active,
         wifi_strength,
@@ -790,33 +951,40 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         clock_text,
         avatar_initials: &initials,
         presence,
-        avatar_focused: avatar_focused && !native_drawer,
+        avatar_focused: avatar_focused && !suppressed,
         skip_avatar_fill: true,
     };
 
-    if !state.opaque && let Page::Game(app_id) = bp.page() {
+    if !state.opaque && let Page::Game(app_id) = page {
         paint_detail_blur(ui, paint_layout.bar_rect, app_id, state.bg_opacity);
     }
-    if sort_chrome {
-        // The official sort modal suppresses Search but keeps the real status
-        // strip bright. Undo ONLY the disabled painter factor, not disabled
-        // input or transition opacity; timings/identity/radio data stay live.
+
+    let passive_menu_home_marks = if let SteamHeaderGroup::OverlaySuppressed { backdrop } = group {
+        // Every overlay (Left Menu, QAM / Decky subpages, centered modals,
+        // dropdowns, sort/filter, gear menu, file pickers, OSK) restores full
+        // brightness on the right status cluster and suppresses left search.
+        restore_covered_status_ink(ui);
+        let home_marks_under_menu = (backdrop == SteamOverlayBackdrop::LeftMenuScrim
+            && matches!(page, Page::Tab(Tab::Home))
+            && !high_contrast)
+            .then(|| {
+                home_top_marks(
+                    paint_layout.bar_rect,
+                    home_css_unit(paint_layout.status_unit),
+                    paint_layout.search_rect.right(),
+                )
+            })
+            .flatten();
         paint_layout.search_rect = Rect::NOTHING;
-        restore_covered_status_ink(ui);
-    } else if native_drawer || native_picker {
-        // Left Menu, QAM (including Decky subpages & file pickers), and launcher
-        // file-picker top-bar icons paint at full brightness (luma=255), undoing
-        // only bar_ui's disabled alpha factor without altering input gating.
-        restore_covered_status_ink(ui);
-    }
+        home_marks_under_menu
+    } else {
+        None
+    };
+
     let p = ui.painter().clone();
-    let full_top_band = Rect::from_min_size(
-        screen.min,
-        vec2(screen.width(), header_height(screen, s).max(paint_layout.bar_rect.height())),
-    );
-    if uncovered_settings && full_top_band.is_positive() {
+    if uncovered_settings && paint_layout.bar_rect.is_positive() {
         // Extend Settings' left rail (#2B2D33) and right pane (#1A1C21) cleanly to y=0
-        // under the transparent header, eliminating the opaque #0A0D10 top strip.
+        // across the unified reserved header band (zero 17px `full_top_band` seam).
         let rail_scale = standard_chrome_s
             .and_then(|_| {
                 super::settings_paint::launcher_shell_metrics(
@@ -830,41 +998,35 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             })
             .map_or(s, |m| m.rail_scale);
         let (rail, pane) = super::settings_paint::columns(
-            full_top_band,
-            super::settings_paint::rail_width(full_top_band.width(), rail_scale),
+            paint_layout.bar_rect,
+            super::settings_paint::rail_width(paint_layout.bar_rect.width(), rail_scale),
         );
-        super::settings_paint::paint_columns(&p.with_clip_rect(full_top_band), rail, pane);
-    } else if state.opaque && !native_main_menu && full_top_band.bottom() > paint_layout.bar_rect.bottom() {
-        p.rect_filled(full_top_band, CornerRadius::ZERO, SpPalette::FOOTER_QAM_BG);
+        super::settings_paint::paint_columns(
+            &p.with_clip_rect(paint_layout.bar_rect),
+            rail,
+            pane,
+        );
     }
-    let passive_menu_home_marks = (native_main_menu && matches!(route_page, Page::Tab(Tab::Home)))
-        .then(|| {
-            home_top_marks(
-                paint_layout.bar_rect,
-                home_css_unit(paint_layout.status_unit),
-                paint_layout.search_rect.right(),
-            )
-        })
-        .flatten();
-    let marks_to_paint = home_marks
+
+    let marks_to_paint = (!suppressed)
+        .then_some(home_marks)
+        .flatten()
         .map(|marks| (marks, gear_focused))
         .or_else(|| passive_menu_home_marks.map(|marks| (marks, false)));
     paint_top_bar_with_home_marks(&p, &paint_layout, &state, appearance, marks_to_paint);
 
-    // Paint real square 32×32px avatar texture (fallback to `#2d323d` square + initials when unloaded).
-    let avatar_url = me.and_then(|m| m.avatar_hash.as_deref())
+    // Paint real square 32 CSS px avatar texture + 3px right presence strip unconditionally.
+    let avatar_url = me
+        .and_then(|m| m.avatar_hash.as_deref())
         .filter(|hash| !hash.is_empty() && !hash.bytes().all(|byte| byte == b'0'))
         .map(|hash| model::art::avatar_full(Some(hash)));
-    let measured_status = appearance.native_ink(state.opaque);
-    let av_rect = top_avatar_ink_rect(layout.avatar_rect, paint_layout.status_unit, measured_status);
+    let av_rect = top_avatar_ink_rect(layout.avatar_rect, paint_layout.status_unit);
     if av_rect.is_positive() {
         let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * chrome_s);
         if !avatar_url.as_deref().is_some_and(|url| w::paint_cover(ui, av_rect, url, cr)) {
             paint_avatar_fallback(&p, av_rect, &initials, chrome_s);
         }
-        paint_top_avatar_presence(
-            &p, av_rect, paint_layout.bar_rect, presence, paint_layout.status_unit, appearance.native(), measured_status,
-        );
+        paint_top_avatar_presence(&p, av_rect, paint_layout.bar_rect, presence);
     }
 }
 
@@ -909,7 +1071,7 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
         super::library::w201_sort_chrome_unit(ui, screen, f.s)
     } else { gap6_keyboard_unit(bp, ui, screen, f.s, keyboard) };
     let Some(u) = profile else { return false; };
-    let bar_h = footer_height(screen, f.s);
+    let bar_h = reserved_footer_height(bp, ui, screen, f.s);
     let mut card = None;
     let options = if overlay { false } else if home {
         match bp.steam_home_navigation.footer(&bp.focus) {
@@ -1017,11 +1179,9 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         bp.is_steam_home_page().then(|| bp.steam_home_navigation.footer(&bp.focus)),
     );
     let mut hints = hints;
-    let steam_skin = bp.is_steam_skin();
-    let high_contrast = chrome_high_contrast(bp, ui, steam_skin);
-    if (launcher_qam_chrome(bp, ui, steam_skin, high_contrast)
-        || launcher_file_picker_chrome(bp, ui, steam_skin, high_contrast)
-        || launcher_main_menu_chrome(bp, ui, steam_skin, high_contrast))
+    let high_contrast = chrome_high_contrast(bp);
+    let group = resolve_header_group(bp, ui, &page, false);
+    if overlay_shows_menu_prompt(bp, group, high_contrast)
         && !hints.iter().any(|(p, _)| *p == Press::Guide)
     {
         // QAM (including Decky plugin subpages & file pickers), file pickers,
@@ -1083,15 +1243,10 @@ pub(crate) fn draw_footer_items(
     hints: &[(Press, String)],
 ) {
     let steam_skin = bp.is_steam_skin();
-    let high_contrast = chrome_high_contrast(bp, ui, steam_skin);
+    let high_contrast = chrome_high_contrast(bp);
     let standard_footer_s = standard_launcher_chrome_scale(bp, ui, screen, s, steam_skin, high_contrast);
     let footer_s = standard_footer_s.unwrap_or(s);
-    let bar_h = if let Some(css_s) = standard_footer_s {
-        // Unified SteamOS `.BasicFooter`: 41.5 CSS px * 1.42 = 58.93px (~59px, y=1021..1080).
-        standard_launcher_footer_height(screen, css_s)
-    } else {
-        footer_height(screen, s)
-    };
+    let bar_h = reserved_footer_height(bp, ui, screen, s);
     let bar_rect = Rect::from_min_max(pos2(screen.left(), screen.bottom() - bar_h), screen.max);
     let family = bp.active_glyph_family(pad_mode);
     // Preserve physical A/B labels under the existing input preference.
@@ -1133,66 +1288,41 @@ pub(crate) fn draw_footer_items(
         })
         .collect();
 
-    let drawer_open = bp.quick_access.is_some()
-        || bp.menu.is_some()
-        || bp.library_filter_drawer.is_some();
-    let modal_open = bp.cloud_conflict.is_open()
-        || bp.activate_product.is_open()
-        || bp.pin_modal_open()
-        || bp.game_gear_menu.is_some();
-    let odin = PageChrome::for_page(
-        &page, steam_skin,
-        drawer_open || modal_open || bp.osk_open() || high_contrast || bp.in_game()
-            || bp.shortcut_picker.is_some() || super::super::settings::settings_dropdown_visible(bp),
-        screen, ui.ctx().pixels_per_point(),
-    );
-    let opaque = is_chrome_opaque(&page, drawer_open, modal_open, high_contrast)
-        || (matches!(page, Page::Settings) && odin != Some(PageChrome::Settings));
-    let p = ui.painter().with_clip_rect(screen);
-    let native_qam = launcher_qam_chrome(bp, ui, steam_skin, high_contrast);
-    let native_picker = launcher_file_picker_chrome(bp, ui, steam_skin, high_contrast);
-    let native_main_menu = launcher_main_menu_chrome(bp, ui, steam_skin, high_contrast);
-    let home = use_home_chrome(bp, high_contrast);
-    if odin == Some(PageChrome::Settings) && !opaque {
-        let top = screen.bottom() - footer_height(screen, s).max(bar_h);
-        if top < bar_rect.top() {
-            // Paint only any narrow band above `bar_rect` (e.g. inflated scale);
-            // `paint_footer_chrome_with_material` paints the shared two-column
-            // backdrop inside `bar_rect` itself (`HL_DRIFT = 0`).
-            let gap_band = Rect::from_min_max(
-                pos2(screen.left(), top),
-                pos2(screen.right(), bar_rect.top()),
-            );
-            let rail_scale = standard_footer_s.map_or(s, |css_s| (s * 1.06).min(css_s));
-            let (rail, pane) = settings_paint::columns(
-                gap_band,
-                settings_paint::rail_width(gap_band.width(), rail_scale),
-            );
-            settings_paint::paint_columns(&p.with_clip_rect(gap_band), rail, pane);
+    let group = resolve_header_group(bp, ui, &page, false);
+    let appearance = appearance_for_header_group(group, &page, high_contrast);
+    let translucent_overlay_footer = overlay_shows_menu_prompt(bp, group, high_contrast);
+    let opaque = match group {
+        SteamHeaderGroup::ScrollFade { .. } | SteamHeaderGroup::OpaqueBlack { .. } | SteamHeaderGroup::Hidden => {
+            high_contrast || (matches!(page, Page::GameManage(_)) && bp.in_game())
         }
-    }
-    let library_material = (odin == Some(PageChrome::Library) && !opaque
-        && bp.steam_library_tab == super::library::LibraryTab::Installed && !bp.library_search_open)
-        .then_some(super::library_backplate_paint::paint_live_library_footer_glass as fn(&Painter, Rect));
-    let hit_rects = if native_qam || native_picker || native_main_menu {
-        // Translucent rgba(0,0,0,0.50) footer composite over the live drawer/backdrop
-        // (solid #000000 only in high-contrast), preserving dynamic controller glyphs.
-        paint_footer_chrome_with_material(
-            &p,
-            bar_rect,
-            &prompts,
-            family,
-            footer_s,
-            high_contrast,
-            false,
-            drawer_chrome_appearance(native_qam || native_picker, native_main_menu, odin),
-            None,
-        )
-    } else if home || odin.is_some() {
-        paint_footer_chrome_with_material(&p, bar_rect, &prompts, family, footer_s, opaque, home, odin, library_material)
-    } else {
-        paint_footer_chrome(&p, bar_rect, &prompts, family, footer_s, opaque)
+        SteamHeaderGroup::OverlaySuppressed { .. } => {
+            if translucent_overlay_footer {
+                high_contrast
+            } else {
+                true
+            }
+        }
     };
+    let home = !high_contrast
+        && group == (SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::SearchIconWithGear });
+    let p = ui.painter().with_clip_rect(screen);
+    let library_material = (matches!(page, Page::Tab(Tab::Library))
+        && matches!(group, SteamHeaderGroup::ScrollFade { .. })
+        && !opaque
+        && bp.steam_library_tab == super::library::LibraryTab::Installed
+        && !bp.library_search_open)
+        .then_some(super::library_backplate_paint::paint_live_library_footer_glass as fn(&Painter, Rect));
+    let hit_rects = paint_footer_chrome_with_material(
+        &p,
+        bar_rect,
+        &prompts,
+        family,
+        footer_s,
+        opaque,
+        home,
+        appearance,
+        library_material,
+    );
 
     let min_target = (44.0 * footer_s).max(paint::MIN_HIT_TARGET_PX);
     for (i, &(hint_index, item_rect)) in hit_rects.iter().enumerate() {
@@ -1324,60 +1454,80 @@ mod tests {
 
     #[test]
     fn w20_home_chrome_selects_real_room() {
-        let page = Page::Tab(Tab::Home);
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(768.0, 432.0));
-        assert_eq!(PageChrome::for_page(&page, true, false, screen, 2.5), Some(PageChrome::Home));
-        for p in [Page::Embedded("community".into(), None), Page::Embedded("inventory".into(), Some("90/440".into())),
-            Page::Embedded("market".into(), None), Page::Market(super::super::super::MarketTab::Listings)] {
-            assert_eq!(PageChrome::for_page(&p, true, false, screen, 1.0), Some(PageChrome::Community));
-            assert_eq!(PageChrome::for_page(&p, true, true, screen, 1.0), None);
+        assert_eq!(
+            SteamHeaderGroup::for_route(&Page::Tab(Tab::Home)),
+            SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::SearchIconWithGear }
+        );
+        assert_eq!(
+            SteamHeaderGroup::for_route(&Page::Tab(Tab::Library)),
+            SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::ExpandedSearch }
+        );
+        for p in [
+            Page::Embedded("community".into(), None),
+            Page::Embedded("inventory".into(), Some("90/440".into())),
+            Page::Embedded("market".into(), None),
+            Page::Embedded("bp-family-management".into(), None),
+            Page::Market(super::super::super::MarketTab::Listings),
+        ] {
+            assert_eq!(
+                SteamHeaderGroup::for_route(&p),
+                SteamHeaderGroup::OpaqueBlack { left: SteamHeaderLeftSlot::Title }
+            );
+            assert_eq!(
+                SteamHeaderGroup::resolve(SteamHeaderContext {
+                    page: &p,
+                    is_login: false,
+                    in_game_normal_play: false,
+                    controller_view_fullscreen: false,
+                    overlay: SteamOverlayKind::Modal,
+                }),
+                SteamHeaderGroup::OverlaySuppressed {
+                    backdrop: SteamOverlayBackdrop::ModalPassThrough,
+                }
+            );
         }
-        assert!(PageChrome::route(&Page::Embedded("bp-family-management".into(), None)).is_none());
-        for scale in [0.0, f32::NAN, f32::INFINITY] {
-            assert_eq!(PageChrome::for_page(&page, true, false, screen, scale), None);
-        }
-        assert_eq!(PageChrome::for_page(&page, true, true, screen, 2.5), None);
-        assert_eq!(PageChrome::for_page(&page, false, false, screen, 2.5), None);
-        assert_eq!(PageChrome::for_page(&Page::Tab(Tab::Library), true, false, screen, 2.5), Some(PageChrome::Library));
     }
 
-
     #[test]
-    fn w26_detail_chrome_paints_only_measured_wifi_and_reuses_native_bell() {
+    fn w26_detail_chrome_paints_only_measured_wifi_and_always_uses_solid_steamos_bell() {
         assert_eq!(measured_wifi_strength(None, false), None);
         assert_eq!(measured_wifi_strength(Some(0), false), None);
         assert_eq!(measured_wifi_strength(Some(99), true), Some(0));
         assert_eq!(measured_wifi_strength(Some(42), false), Some(2));
-        assert!(solid_native_status_bell(Some(PageChrome::Detail), false));
-        assert!(solid_native_status_bell(Some(PageChrome::Home), false));
-        assert!(!solid_native_status_bell(Some(PageChrome::Detail), true));
-        assert!(solid_native_status_bell(Some(PageChrome::Library), false));
 
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let bell = Rect::from_min_size(pos2(1395.0, 10.0), vec2(76.0, 52.0));
         let wifi = Rect::from_min_size(pos2(1512.0, 10.0), vec2(72.0, 52.0));
-        for (i, (odin, covered, value, expected_arc, slash)) in [
-            (Some(PageChrome::Detail), false, None, true, false),
-            (Some(PageChrome::Detail), false, Some(2), true, false),
-            (None, true, None, false, false),
-            (None, true, Some(0), false, true),
-        ].into_iter().enumerate() {
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0 + i as f64),
-                ..Default::default() }, |ui| {
-                paint_bell_cell(ui.painter(), bell, 1, false, 1.8, solid_native_status_bell(odin, covered));
-                paint_status_wifi(ui.painter(), wifi, value, odin.is_some(), 1.8);
-            });
+        for (i, (value, slash)) in [(None, false), (Some(2), false), (Some(0), true), (Some(4), false)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1.0 + i as f64),
+                    ..Default::default()
+                },
+                |ui| {
+                    paint_bell_cell(ui.painter(), bell, 1, false, 1.8);
+                    paint_status_wifi(ui.painter(), wifi, value, 1.8);
+                },
+            );
             out.textures_delta.clear();
-            // Foreground geometry only: do not claim a screenshot-pass with
-            // modeled telemetry or satisfy it with a red/white fabricated icon.
+            // Always solid SteamOS bell silhouette (zero hollow Phosphor BELL fallback).
             let solid = out.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Path(path)
                 if path.closed && path.fill == SpPalette::HIGH_EMPHASIS && path.points.iter().all(|p| bell.contains(*p))));
-            assert_eq!(solid, odin == Some(PageChrome::Detail) && !covered);
-            let has_arcs = out.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Path(path)
-                if !path.closed && path.points.len() == 9 && path.points.iter().all(|p| wifi.contains(*p))));
-            assert_eq!(has_arcs, expected_arc);
+            assert!(solid, "bell must always paint solid SteamOS silhouette");
+            assert!(!out.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Text(t)
+                if t.galley.job.text == icons::BELL)));
+            // Always 3-arc quarter-circle fan Wi-Fi (zero legacy 4-bar vertical rectangles).
+            let arc_count = out.shapes.iter().filter(|item| matches!(&item.shape, egui::Shape::Path(path)
+                if !path.closed && path.points.len() == 9 && path.points.iter().all(|p| wifi.contains(*p)))).count();
+            assert_eq!(arc_count, 3, "wifi must always paint 3 concentric fan arcs");
+            assert!(!out.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Rect(r)
+                if wifi.contains_rect(r.rect))));
             let has_slash = out.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::LineSegment { points, stroke }
                 if stroke.color == SpPalette::DESTRUCTIVE_RED && points.iter().all(|p| wifi.contains(*p))));
             assert_eq!(has_slash, slash);
@@ -1386,32 +1536,22 @@ mod tests {
 
     #[test]
     fn w22_odin_detail_and_properties_use_real_accessibility_without_unmasking_overlays() {
-        // The inherited flag is true even when only FPS ink is configured.
-        let inherited = true;
         for page in [Page::Game(440), Page::GameManage(440)] {
             let normal = launcher_detail_interface_contrast(&page, true, false, || false)
-                .unwrap_or(inherited);
+                .expect("uncovered steam route");
             let accessibility = launcher_detail_interface_contrast(&page, true, false, || true)
-                .unwrap_or(inherited);
+                .expect("uncovered steam route");
             assert!(!normal);
             assert!(accessibility);
-            if matches!(page, Page::Game(_)) {
-                assert!(!is_chrome_opaque(&page, false, false, normal));
-                assert!(is_chrome_opaque(&page, false, false, accessibility));
-                assert!(is_chrome_opaque(&page, true, false, normal));
-                assert!(is_chrome_opaque(&page, false, true, normal));
-            } else {
-                assert!(properties_header_owns_fill(&page, false, false, normal, false, 0.0));
-                assert!(!properties_header_owns_fill(&page, false, false, accessibility, false, 0.0));
-                assert!(!properties_header_owns_fill(&page, false, true, normal, false, 0.0));
-                assert!(!properties_header_owns_fill(&page, false, false, normal, true, 0.0));
-            }
+            let group = SteamHeaderGroup::for_route(&page);
+            assert!(!group.is_opaque_backdrop(normal));
+            assert!(group.is_opaque_backdrop(accessibility));
             assert_eq!(
                 launcher_detail_interface_contrast(&page, true, true, || panic!("covered")),
                 None,
             );
             assert_eq!(
-                launcher_detail_interface_contrast(&page, false, false, || panic!("non-Odin")),
+                launcher_detail_interface_contrast(&page, false, false, || panic!("non-Steam")),
                 None,
             );
         }
@@ -1423,9 +1563,25 @@ mod tests {
 
     #[test]
     fn w20_home_uses_interface_contrast_not_fps_tint() {
-        assert!(!home_chrome_high_contrast(true, true, || false), "FPS digits are not interface contrast");
-        assert!(home_chrome_high_contrast(true, false, || true), "actual accessibility takes precedence");
-        assert!(home_chrome_high_contrast(false, true, || panic!("other panels must not read it")));
+        use crate::bigpicture::{
+            merged_decky_live_accessibility,
+            steam_skin_switch::ActiveSkin,
+            system::accessibility::AccessibilityConfig,
+        };
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        assert!(
+            !chrome_high_contrast(&mut bp),
+            "FPS ink temp key must never pollute chrome_high_contrast"
+        );
+        let mut prefs = crate::app::Prefs::default();
+        prefs.fps_high_contrast = true;
+        let mut acc = AccessibilityConfig::default();
+        assert!(!merged_decky_live_accessibility(&prefs, &acc).1, "FPS ink must not flip interface contrast");
+        acc.high_contrast = true;
+        assert!(merged_decky_live_accessibility(&prefs, &acc).1, "actual accessibility.high_contrast takes effect");
     }
 
     #[test]
@@ -1553,13 +1709,13 @@ mod tests {
     }
 
 #[test]
-    fn w52w_home_avatar_ink_fits_reserved_hit_slot_and_only_home_uses_css_scale() {
+    fn w52w_home_avatar_ink_fits_reserved_hit_slot_and_always_uses_32css_scale() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let layout = compute_top_bar_layout(screen, 1.5, false, false, false, true,
             Some(PageChrome::Home));
         let slot = layout.avatar_rect;
-        let ink = top_avatar_ink_rect(slot, layout.status_unit, true);
+        let ink = top_avatar_ink_rect(slot, layout.status_unit);
         assert!((ink.width() - 45.44).abs() < 0.001);
         assert!((ink.height() - 45.44).abs() < 0.001);
         assert!((slot.width() - 48.0).abs() < 0.001);
@@ -1567,7 +1723,6 @@ mod tests {
         assert!((slot.center().y - ink.center().y).abs() < 0.001);
         assert!(slot.contains_rect(ink));
         assert!(!ink.intersect(layout.clock_rect).is_positive());
-        assert_eq!(top_avatar_ink_rect(slot, layout.status_unit, false), slot);
         let mut state = sample_top_state();
         state.opaque = false;
         state.avatar_focused = true;
@@ -1582,28 +1737,27 @@ mod tests {
             if r.rect == slot.expand(2.0 * layout.status_unit).intersect(layout.bar_rect)
                 && r.fill == SpPalette::FOCUS_BG)));
         let tiny = Rect::from_min_size(pos2(12.0, 8.0), vec2(18.0, 18.0));
-        assert_eq!(top_avatar_ink_rect(tiny, 1.5, true), tiny);
+        assert_eq!(top_avatar_ink_rect(tiny, 1.5), tiny);
     }
 
     #[test]
-    fn w52x_home_avatar_has_separate_presence_ink_without_legacy_ring_regression() {
+    fn w52x_avatar_always_paints_3px_right_presence_strip_with_zero_legacy_4sided_ring() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
-        // TB-0c native status is shared by every routed page, not Home-only:
-        // the measured avatar strip replaces the legacy border for Detail too.
-        for (page, opaque, presence, expect_strip) in [
-            (Some(PageChrome::Home), false, UserPresence::Offline, true),
-            (Some(PageChrome::Home), false, UserPresence::InGame, true),
-            (Some(PageChrome::Home), true, UserPresence::Offline, false),
-            (Some(PageChrome::Detail), false, UserPresence::InGame, true),
-            (None, false, UserPresence::Offline, false),
+        for (page, opaque, presence) in [
+            (Some(PageChrome::Home), false, UserPresence::Offline),
+            (Some(PageChrome::Home), false, UserPresence::InGame),
+            (Some(PageChrome::Home), true, UserPresence::Offline),
+            (Some(PageChrome::Detail), false, UserPresence::InGame),
+            (None, false, UserPresence::Offline),
+            (None, true, UserPresence::Online),
         ] {
             let layout = compute_top_bar_layout(screen, 1.5, false, false, false, true, page);
             let mut state = sample_top_state();
             state.opaque = opaque;
             state.presence = presence;
             state.skip_avatar_fill = false;
-            let image = top_avatar_ink_rect(layout.avatar_rect, layout.status_unit, expect_strip);
+            let image = top_avatar_ink_rect(layout.avatar_rect, layout.status_unit);
             let strip = home_avatar_presence_strip(image, layout.bar_rect);
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| paint_top_bar_chrome(ui.painter(), &layout, &state, 1.5, page));
@@ -1614,15 +1768,13 @@ mod tests {
                     && r.corner_radius == CornerRadius::ZERO));
             let has_border = shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
                 if r.rect == image && r.stroke.color == presence.accent_color()));
-            assert_eq!(has_strip, expect_strip);
-            assert_eq!(has_border, !expect_strip);
-            if expect_strip {
-                assert!((strip.width() - 4.26).abs() < 0.001);
-                assert_eq!(strip.height(), image.height());
-                assert_eq!(strip.left(), image.right());
-                assert!(!strip.intersect(layout.avatar_rect).is_positive());
-                assert!(layout.bar_rect.contains_rect(strip));
-            }
+            assert!(has_strip, "every SteamGameMode header must paint 3px right presence strip");
+            assert!(!has_border, "legacy 4-sided presence ring must never be painted");
+            assert!((strip.width() - 4.26).abs() < 0.001);
+            assert_eq!(strip.height(), image.height());
+            assert_eq!(strip.left(), image.right());
+            assert!(!strip.intersect(layout.avatar_rect).is_positive());
+            assert!(layout.bar_rect.contains_rect(strip));
         }
     }
 
@@ -1661,15 +1813,27 @@ mod tests {
     }
 
     #[test]
-    fn odin_reference_chrome_does_not_opt_in_overlays_compact_or_other_platforms() {
-        let wide = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
-        let compact = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+    fn odin_reference_chrome_classifies_overlays_and_two_column_routes_via_header_group() {
         let library = Page::Tab(Tab::Library);
-        assert_eq!(PageChrome::for_page(&library, true, false, wide, 1.0), Some(PageChrome::Library));
-        assert_eq!(PageChrome::for_page(&library, true, true, wide, 1.0), None);
-        assert_eq!(PageChrome::for_page(&library, false, false, wide, 1.0), None);
-        assert_eq!(PageChrome::for_page(&library, true, false, compact, 1.0), Some(PageChrome::Library));
-        assert_eq!(PageChrome::for_page(&Page::GameManage(1), true, false, wide, 1.0), None);
+        assert_eq!(
+            SteamHeaderGroup::for_route(&library),
+            SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::ExpandedSearch }
+        );
+        assert_eq!(
+            SteamHeaderGroup::resolve(SteamHeaderContext {
+                page: &library,
+                is_login: false,
+                in_game_normal_play: false,
+                controller_view_fullscreen: false,
+                overlay: SteamOverlayKind::Qam,
+            }),
+            SteamHeaderGroup::OverlaySuppressed { backdrop: SteamOverlayBackdrop::QamPassThrough }
+        );
+        assert_eq!(
+            SteamHeaderGroup::for_route(&Page::GameManage(1)),
+            SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::HiddenOverTwoColumnRail }
+        );
+        assert_eq!(SteamHeaderGroup::for_route(&Page::Controller(1)), SteamHeaderGroup::Hidden);
     }
 
     #[test]
@@ -1773,11 +1937,14 @@ mod tests {
                 for zoom in [1.,1.25,1.5,1.75,2.] {
                     let s = bp.launcher_page_scale(bp.compute_scale(&ctx, screen, zoom));
                     let (_, inset) = bp.toast_metrics(&ctx, screen, zoom);
-                    let chrome = PageChrome::for_page(&page,bp.is_steam_skin(),false,screen,1.);
+                    let group = SteamHeaderGroup::for_route(&page);
                     let footer = if skin.is_steam_game_mode() {
-                        assert_eq!(chrome,Some(PageChrome::Library));
-                        for page_chrome in [chrome,None] {
-                            let g = compute_top_bar_layout(screen,s,true,true,true,true,page_chrome);
+                        assert_eq!(group, SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::ExpandedSearch });
+                        for appearance in [
+                            appearance_for_header_group(group, &page, false),
+                            ChromeAppearance::ordinary_launcher_qam(),
+                        ] {
+                            let g = compute_top_bar_layout(screen,s,true,true,true,true,appearance);
                             let cells = [g.search_rect,g.download_rect.unwrap(),g.bell_rect,g.recording_rect.unwrap(),
                                 g.bt_rect.unwrap(),g.wifi_rect,g.battery_rect.unwrap(),g.clock_rect,g.avatar_rect];
                             assert!(cells.iter().all(|r| r.is_positive() && g.bar_rect.contains_rect(*r)));
@@ -1785,7 +1952,6 @@ mod tests {
                         }
                         footer_height(screen,s)
                     } else {
-                        assert_eq!(chrome,None);
                         hint_bar_height(screen,s)
                     };
                     assert!((inset - footer - 14.0*s).abs() < 0.001 && inset < h);
@@ -1875,14 +2041,15 @@ mod tests {
         out.textures_delta.clear();
         let shapes = collect_shapes(&out.shapes);
 
-        // Square 32×32 avatar with CornerRadius::same(2), NEVER circular.
+        // Square 32 CSS px avatar with CornerRadius::same(2), NEVER circular.
+        let avatar_ink = top_avatar_ink_rect(layout.avatar_rect, layout.status_unit);
         let has_square_avatar = shapes.iter().any(|s| match s {
             egui::Shape::Rect(r) => {
-                r.rect == layout.avatar_rect && r.corner_radius == CornerRadius::same(2)
+                r.rect == avatar_ink && r.corner_radius == CornerRadius::same(2)
             }
             _ => false,
         });
-        assert!(has_square_avatar, "avatar must paint as 32×32 square with 2px radius");
+        assert!(has_square_avatar, "avatar must paint as 32 CSS px square with 2px radius");
         let has_circular_avatar = shapes.iter().any(|s| match s {
             egui::Shape::Circle(c) => {
                 (c.center - layout.avatar_rect.center()).length() < 1.0 && c.radius >= 10.0
@@ -2073,13 +2240,29 @@ mod tests {
 
     #[test]
     fn w13_only_uncovered_home_enables_wider_footer_pad_and_accent_wash() {
-        let visible = |r: (bool, bool, bool, bool, bool)| home_chrome_visible(r.0, r.1, r.2, r.3, r.4);
-        assert!(visible((true, false, false, false, false)));
-        assert!(!visible((false, false, false, false, false)));
-        assert!(!visible((true, true, false, false, false)));
-        assert!(!visible((true, false, true, false, false)));
-        assert!(!visible((true, false, false, true, false)));
-        assert!(!visible((true, false, false, false, true)));
+        let home = Page::Tab(Tab::Home);
+        assert_eq!(
+            SteamHeaderGroup::resolve(SteamHeaderContext {
+                page: &home,
+                is_login: false,
+                in_game_normal_play: false,
+                controller_view_fullscreen: false,
+                overlay: SteamOverlayKind::None,
+            }),
+            SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::SearchIconWithGear }
+        );
+        for overlay in [SteamOverlayKind::LeftMenu, SteamOverlayKind::Qam, SteamOverlayKind::Modal] {
+            assert!(matches!(
+                SteamHeaderGroup::resolve(SteamHeaderContext {
+                    page: &home,
+                    is_login: false,
+                    in_game_normal_play: false,
+                    controller_view_fullscreen: false,
+                    overlay,
+                }),
+                SteamHeaderGroup::OverlaySuppressed { .. }
+            ));
+        }
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let bar = Rect::from_min_max(pos2(0.0, 1020.0), screen.max);
@@ -2115,8 +2298,11 @@ mod tests {
         let bar = Rect::from_min_max(pos2(0.0, 1020.0), screen.max);
         let mut bp = BigPicture::default();
         bp.skin.set_skin(super::super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
-        assert!(use_home_chrome(&bp, false));
         let home = Page::Tab(Tab::Home);
+        assert_eq!(
+            SteamHeaderGroup::for_route(&home),
+            SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::SearchIconWithGear }
+        );
         for (region, want_presses, click) in [
             (HomeFooter::Carousel { options: true }, vec![Press::Guide, Press::Start, Press::A, Press::QuickAccess], Press::Start),
             (HomeFooter::LowerTabs, vec![Press::Guide, Press::Lb, Press::Rb, Press::A, Press::B], Press::B),
@@ -2347,12 +2533,20 @@ mod tests {
 
     #[test]
     fn m3_chrome_opacity_and_library_detail_properties_footer_prompts_exact() {
-        // Opaque on Settings, GameManage (Properties modal), overlays, and high-contrast.
-        assert!(is_chrome_opaque(&Page::GameManage(570), false, false, false));
-        assert!(is_chrome_opaque(&Page::Tab(Tab::Library), true, false, false));
-        assert!(is_chrome_opaque(&Page::Game(570), false, true, false));
-        assert!(!is_chrome_opaque(&Page::Tab(Tab::Library), false, false, false));
-        assert!(!is_chrome_opaque(&Page::Game(570), false, false, false));
+        // Group A (ScrollFade): transparent unless high-contrast. Group B (OpaqueBlack) & Group C overlays: opaque.
+        assert!(!SteamHeaderGroup::for_route(&Page::GameManage(570)).is_opaque_backdrop(false));
+        assert!(SteamHeaderGroup::for_route(&Page::GameManage(570)).is_opaque_backdrop(true));
+        assert!(!SteamHeaderGroup::for_route(&Page::Tab(Tab::Library)).is_opaque_backdrop(false));
+        assert!(!SteamHeaderGroup::for_route(&Page::Game(570)).is_opaque_backdrop(false));
+        assert!(SteamHeaderGroup::for_route(&Page::Tab(Tab::Store)).is_opaque_backdrop(false));
+        assert!(
+            SteamHeaderGroup::OverlaySuppressed { backdrop: SteamOverlayBackdrop::QamPassThrough }
+                .is_opaque_backdrop(false)
+        );
+        assert!(
+            SteamHeaderGroup::OverlaySuppressed { backdrop: SteamOverlayBackdrop::ModalPassThrough }
+                .is_opaque_backdrop(false)
+        );
 
         // Library footer: Menu, Sort, Filters, Search, Select, Back, Quick Access.
         let lib = steam_page_footer_prompts(
@@ -2412,18 +2606,33 @@ mod tests {
         assert_eq!(props_presses, vec![Press::A, Press::B]);
     }
     #[test]
-    fn w17_properties_background_only_replaces_opaque_bar_in_its_normal_state() {
+    fn w17_properties_header_lives_in_scroll_fade_two_column_rail_group() {
         let game = Page::GameManage(440);
-        assert!(properties_header_owns_fill(&game, false, false, false, false, 0.0));
-        for (drawer, modal, contrast, focus, fade) in [
-            (true, false, false, false, 0.0), (false, true, false, false, 0.0),
-            (false, false, true, false, 0.0), (false, false, false, true, 0.0),
-            (false, false, false, false, 1.0), (false, false, false, false, f32::NAN),
-        ] {
-            assert!(!properties_header_owns_fill(&game, drawer, modal, contrast, focus, fade));
-        }
-        assert!(!properties_header_owns_fill(&Page::Settings, false, false, false, false, 0.0));
-        assert!(!properties_header_owns_fill(&Page::Game(440), false, false, false, false, 0.0));
+        let group = SteamHeaderGroup::for_route(&game);
+        assert_eq!(
+            group,
+            SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::HiddenOverTwoColumnRail }
+        );
+        assert!(!group.is_opaque_backdrop(false));
+        assert!(group.is_opaque_backdrop(true));
+        assert!(
+            SteamHeaderGroup::resolve(SteamHeaderContext {
+                page: &game,
+                is_login: false,
+                in_game_normal_play: false,
+                controller_view_fullscreen: false,
+                overlay: SteamOverlayKind::Modal,
+            })
+            .is_opaque_backdrop(false)
+        );
+        assert_eq!(
+            SteamHeaderGroup::for_route(&Page::Settings),
+            SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::HiddenOverTwoColumnRail }
+        );
+        assert_eq!(
+            SteamHeaderGroup::for_route(&Page::Game(440)),
+            SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::Title }
+        );
     }
 
     #[test]
@@ -2434,19 +2643,35 @@ mod tests {
         let mut bp = BigPicture::default();
         bp.skin.set_skin(ActiveSkin::SteamGameMode);
         bp.menu = Some(Menu::new(0.0));
-        let mut eligible = false;
         let mut disabled_restored_opacity = 0.0;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            eligible = launcher_main_menu_chrome(&bp, ui, true, false);
-            assert!(!launcher_main_menu_chrome(&bp, ui, false, false), "AuroraDefault must not claim Steam chrome");
-            assert!(!launcher_main_menu_chrome(&bp, ui, true, true), "high-contrast keeps protected chrome");
+            // Left Menu resolves to OverlaySuppressed { LeftMenuScrim } on ANY visible route
+            // (including Downloads / Store / Friends / Search, not just 5 whitelisted routes).
+            for page in [
+                Page::Tab(Tab::Home),
+                Page::Tab(Tab::Downloads),
+                Page::Tab(Tab::Store),
+                Page::Tab(Tab::Friends),
+                Page::Search,
+                Page::GameManage(570),
+            ] {
+                let group = resolve_header_group(&bp, ui, &page, false);
+                assert_eq!(
+                    group,
+                    SteamHeaderGroup::OverlaySuppressed {
+                        backdrop: SteamOverlayBackdrop::LeftMenuScrim,
+                    },
+                    "open Left Menu over {page:?} must stay in OverlaySuppressed"
+                );
+                assert!(overlay_shows_menu_prompt(&bp, group, false));
+                assert!(!overlay_shows_menu_prompt(&bp, group, true));
+            }
             let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
             bar_ui.disable();
             restore_covered_status_ink(&mut bar_ui);
             disabled_restored_opacity = bar_ui.opacity();
         });
         out.textures_delta.clear();
-        assert!(eligible, "open Left Menu on Home must use unified SteamOS top-bar chrome");
         assert!((disabled_restored_opacity - 1.0).abs() < 0.001, "covered status ink must restore to full luma=255");
     }
 
@@ -2493,13 +2718,7 @@ mod tests {
         let mut bp = BigPicture::default();
         bp.skin.set_skin(ActiveSkin::AuroraDefault);
         assert!(!bp.is_steam_skin());
-        for page in [Page::Tab(Tab::Home), Page::Tab(Tab::Library), Page::Settings, Page::Game(553420)] {
-            assert_eq!(PageChrome::for_page(&page, bp.is_steam_skin(), false, screen, 1.0), None);
-        }
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            assert!(!launcher_qam_chrome(&bp, ui, false, false));
-            assert!(!launcher_file_picker_chrome(&bp, ui, false, false));
-            assert!(!launcher_main_menu_chrome(&bp, ui, false, false));
             assert!(standard_launcher_chrome_scale(&mut bp, ui, screen, 1.5, false, false).is_none());
             assert!(home_footer_art_band(&mut bp, ui, 1.5).is_none());
         });
@@ -2535,18 +2754,16 @@ mod tests {
         let scale = steam_launcher_css_scale(screen, 1.7665, 1.0);
         let mut restored_opacity = 0.0;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            assert!(
-                launcher_qam_chrome(&bp, ui, true, false),
-                "QAM Decky subpage / native file picker must retain modern SteamOS chrome"
+            let group = resolve_header_group(&bp, ui, &Page::Tab(Tab::Downloads), false);
+            assert_eq!(
+                group,
+                SteamHeaderGroup::OverlaySuppressed {
+                    backdrop: SteamOverlayBackdrop::QamPassThrough,
+                },
+                "QAM Decky subpage / native file picker must map to OverlaySuppressed QamPassThrough"
             );
-            assert!(
-                !launcher_qam_chrome(&bp, ui, false, false),
-                "AuroraDefault must never claim SteamOS QAM chrome"
-            );
-            assert!(
-                !launcher_qam_chrome(&bp, ui, true, true),
-                "high-contrast must stay on the protected chrome path"
-            );
+            assert!(overlay_shows_menu_prompt(&bp, group, false));
+            assert!(!overlay_shows_menu_prompt(&bp, group, true));
 
             // Simulate `bar_ui.disable()` from `mod.rs::frame` when overlay covers background.
             let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
@@ -2555,7 +2772,7 @@ mod tests {
             restored_opacity = bar_ui.opacity();
             assert!(!bar_ui.is_enabled(), "restoring ink must not re-enable covered input");
 
-            let appearance = drawer_chrome_appearance(true, false, None);
+            let appearance = appearance_for_header_group(group, &Page::Tab(Tab::Downloads), false);
             let layout = compute_top_bar_layout(screen, scale, false, false, false, true, appearance);
             let state = TopBarState {
                 bg_opacity: 1.0,
@@ -2585,7 +2802,11 @@ mod tests {
         assert!((restored_opacity - 1.0).abs() < 0.001, "covered status ink must restore to full brightness");
 
         let shapes = collect_shapes(&out.shapes);
-        let appearance = drawer_chrome_appearance(true, false, None);
+        let appearance = appearance_for_header_group(
+            SteamHeaderGroup::OverlaySuppressed { backdrop: SteamOverlayBackdrop::QamPassThrough },
+            &Page::Tab(Tab::Downloads),
+            false,
+        );
         let layout = compute_top_bar_layout(screen, scale, false, false, false, true, appearance);
         // 1. Quarter-circle fan Wi-Fi (10-vertex wedge mesh + 3 concentric 9-point arcs), NOT 4 vertical bars.
         assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Mesh(m)
@@ -2614,16 +2835,6 @@ mod tests {
 
     #[test]
     fn w92_b5_shortcut_file_picker_chrome_preserves_dynamic_controller_menu_prompt() {
-        // Pure file-picker eligibility gate: active on SteamGameMode root launcher,
-        // rejected on AuroraDefault, high-contrast, in-game, non-root, or modal conflict.
-        assert!(launcher_file_picker_chrome_eligible(true, false, false, true, true, false));
-        assert!(!launcher_file_picker_chrome_eligible(false, false, false, true, true, false));
-        assert!(!launcher_file_picker_chrome_eligible(true, true, false, true, true, false));
-        assert!(!launcher_file_picker_chrome_eligible(true, false, true, true, true, false));
-        assert!(!launcher_file_picker_chrome_eligible(true, false, false, false, true, false));
-        assert!(!launcher_file_picker_chrome_eligible(true, false, false, true, false, false));
-        assert!(!launcher_file_picker_chrome_eligible(true, false, false, true, true, true));
-
         // Verify unified footer renders dynamic bottom-left Menu prompt across all controller
         // families (NEVER hardcoding a STEAM pill on Xbox / PlayStation / Nintendo / Keyboard).
         let ctx = egui::Context::default();
@@ -2632,7 +2843,11 @@ mod tests {
         let scale = steam_launcher_css_scale(screen, 1.7665, 1.0);
         let bar_h = standard_launcher_footer_height(screen, scale);
         let bar = Rect::from_min_max(pos2(0.0, screen.bottom() - bar_h), screen.max);
-        let appearance = drawer_chrome_appearance(true, false, None);
+        let appearance = appearance_for_header_group(
+            SteamHeaderGroup::OverlaySuppressed { backdrop: SteamOverlayBackdrop::ModalPassThrough },
+            &Page::Tab(Tab::Library),
+            false,
+        );
 
         for (family, expected_menu_text) in [
             (GlyphFamily::SteamDeck, Some("STEAM")),
@@ -2698,6 +2913,301 @@ mod tests {
                     "Xbox must paint XboxGuide X arcs instead of STEAM pill"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sh1_steam_header_group_exhaustively_covers_all_routes_and_all_four_groups() {
+        use crate::bigpicture::{ChatTarget, MarketTab};
+        use SteamHeaderGroup::*;
+        use SteamHeaderLeftSlot::*;
+
+        #[allow(unused_mut)]
+        let mut cases: Vec<(Page, SteamHeaderGroup)> = vec![
+            // Group A: ScrollFade (`Ai`)
+            (Page::Tab(Tab::Home), ScrollFade { left: SearchIconWithGear }),
+            (Page::Tab(Tab::Library), ScrollFade { left: ExpandedSearch }),
+            (Page::Search, ScrollFade { left: ExpandedSearch }),
+            (Page::Settings, ScrollFade { left: HiddenOverTwoColumnRail }),
+            (Page::GameManage(570), ScrollFade { left: HiddenOverTwoColumnRail }),
+            (Page::Tab(Tab::Downloads), ScrollFade { left: Title }),
+            (Page::Tab(Tab::Friends), ScrollFade { left: Title }),
+            (Page::Game(570), ScrollFade { left: Title }),
+            (Page::GameLanguage(570), ScrollFade { left: Title }),
+            (Page::HiddenGames(1), ScrollFade { left: Title }),
+            (Page::ControllerCalibration(1, 570), ScrollFade { left: Title }),
+            (Page::Notifications, ScrollFade { left: Title }),
+            (Page::Friend(2), ScrollFade { left: Title }),
+            (Page::Group(3), ScrollFade { left: Title }),
+            (Page::Chat(ChatTarget::Friend(2)), ScrollFade { left: Title }),
+            (Page::Install(570), ScrollFade { left: Title }),
+            // Group B: OpaqueBlack (`rn`)
+            (Page::Tab(Tab::Store), OpaqueBlack { left: ExpandedSearch }),
+            (Page::StoreApp(570), OpaqueBlack { left: Title }),
+            (Page::DiscoveryQueue(0), OpaqueBlack { left: Title }),
+            (Page::Cart, OpaqueBlack { left: Title }),
+            (Page::Wishlist, OpaqueBlack { left: Title }),
+            (Page::Market(MarketTab::Listings), OpaqueBlack { left: Title }),
+            (Page::Review(570, "r1".into()), OpaqueBlack { left: Title }),
+            (Page::News(570, 0), OpaqueBlack { left: Title }),
+            (Page::Profile(1), OpaqueBlack { left: Title }),
+            (Page::ProfileGames(1), OpaqueBlack { left: Title }),
+            (Page::ProfileBadges(1), OpaqueBlack { left: Title }),
+            (Page::ProfileCards(1, 570, false), OpaqueBlack { left: Title }),
+            (Page::ProfileReviews(1), OpaqueBlack { left: Title }),
+            (Page::ProfileGroups(1), OpaqueBlack { left: Title }),
+            (Page::ProfileEdit, OpaqueBlack { left: Title }),
+            (Page::Support(1, Some(570)), OpaqueBlack { left: Title }),
+            (Page::Embedded("community".into(), None), OpaqueBlack { left: Title }),
+            (Page::Embedded("bp-family-management".into(), None), OpaqueBlack { left: Title }),
+            // Group D: Hidden (`0px`)
+            (Page::Controller(570), Hidden),
+            (Page::Shots(570, 0), Hidden),
+            (Page::Video(570, 0), Hidden),
+        ];
+        #[cfg(target_os = "linux")]
+        cases.extend([
+            (Page::Compatibility(570), ScrollFade { left: Title }),
+            (Page::Media(570), ScrollFade { left: Title }),
+        ]);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        cases.extend([
+            (Page::LocalCollections(1, 570), ScrollFade { left: ExpandedSearch }),
+            (Page::DeviceCollections(1, None), ScrollFade { left: Title }),
+            (Page::Workshop(1, 570, None), OpaqueBlack { left: Title }),
+            (Page::Broadcasts(1, None), OpaqueBlack { left: Title }),
+            (
+                Page::CommunityNews(1, screens::community_news::View::Headlines(0)),
+                OpaqueBlack { left: Title },
+            ),
+        ]);
+
+        assert!(cases.len() >= 37, "expected comprehensive Page::* coverage, got {}", cases.len());
+        for (page, expected) in &cases {
+            assert_eq!(SteamHeaderGroup::for_route(page), *expected, "route mismatch for {page:?}");
+            // Group D: Login, in-game normal play, and fullscreen controller view always resolve Hidden.
+            assert_eq!(
+                SteamHeaderGroup::resolve(SteamHeaderContext {
+                    page,
+                    is_login: true,
+                    in_game_normal_play: false,
+                    controller_view_fullscreen: false,
+                    overlay: SteamOverlayKind::None,
+                }),
+                Hidden
+            );
+            assert_eq!(
+                SteamHeaderGroup::resolve(SteamHeaderContext {
+                    page,
+                    is_login: false,
+                    in_game_normal_play: true,
+                    controller_view_fullscreen: false,
+                    overlay: SteamOverlayKind::None,
+                }),
+                Hidden
+            );
+            assert_eq!(
+                SteamHeaderGroup::resolve(SteamHeaderContext {
+                    page,
+                    is_login: false,
+                    in_game_normal_play: false,
+                    controller_view_fullscreen: true,
+                    overlay: SteamOverlayKind::None,
+                }),
+                Hidden
+            );
+            // Group C: overlays suppress every visible route without dropping into legacy fallback.
+            if *expected != Hidden {
+                for (overlay, backdrop) in [
+                    (SteamOverlayKind::LeftMenu, SteamOverlayBackdrop::LeftMenuScrim),
+                    (SteamOverlayKind::Qam, SteamOverlayBackdrop::QamPassThrough),
+                    (SteamOverlayKind::Modal, SteamOverlayBackdrop::ModalPassThrough),
+                ] {
+                    assert_eq!(
+                        SteamHeaderGroup::resolve(SteamHeaderContext {
+                            page,
+                            is_login: false,
+                            in_game_normal_play: false,
+                            controller_view_fullscreen: false,
+                            overlay,
+                        }),
+                        OverlaySuppressed { backdrop },
+                        "overlay {overlay:?} over {page:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sh1_decouples_decky_fps_high_contrast_and_unifies_reserved_chrome_heights() {
+        use crate::bigpicture::{
+            merged_decky_live_accessibility,
+            steam_skin_switch::ActiveSkin,
+            system::accessibility::AccessibilityConfig,
+        };
+        let ctx = egui::Context::default();
+        // Pollute ctx with the Decky FPS high-contrast key while accessibility.high_contrast is false.
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+
+        let mut prefs = crate::app::Prefs::default();
+        prefs.fps_high_contrast = true;
+        let mut acc = AccessibilityConfig::default();
+        assert!(!merged_decky_live_accessibility(&prefs, &acc).1);
+        acc.high_contrast = true;
+        assert!(merged_decky_live_accessibility(&prefs, &acc).1);
+
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            // Visible routes lock to 40 * 1.42 = 56.8px header & 41.5 * 1.42 = 58.93px footer
+            // even under inflated scale 1.85 and polluted `aurora_decky_live_high_contrast == true`
+            // (eliminating the 74px vs 57px 17px `full_top_band` jump).
+            for page in [
+                Page::Tab(Tab::Home),
+                Page::Tab(Tab::Library),
+                Page::Tab(Tab::Downloads),
+                Page::Tab(Tab::Store),
+                Page::Tab(Tab::Friends),
+                Page::Settings,
+                Page::GameManage(570),
+                Page::Search,
+                Page::Profile(1),
+            ] {
+                bp.stack = vec![page.clone()];
+                assert!(!chrome_high_contrast(&mut bp));
+                let top_h = reserved_header_height(&mut bp, ui, screen, 1.85, false);
+                let hint_h = reserved_footer_height(&mut bp, ui, screen, 1.85);
+                let css_s = standard_launcher_chrome_scale(&mut bp, ui, screen, 1.85, true, false)
+                    .expect("standard 1.42x scale");
+                assert!((css_s - 1.42).abs() < 1e-4);
+                assert!((top_h - 40.0 * 1.42).abs() < 1e-3, "route {page:?} header jumped to {top_h}");
+                assert!((hint_h - 41.5 * 1.42).abs() < 1e-3, "route {page:?} footer jumped to {hint_h}");
+                let layout = compute_top_bar_layout(
+                    screen,
+                    css_s,
+                    false,
+                    false,
+                    false,
+                    true,
+                    appearance_for_header_group(SteamHeaderGroup::for_route(&page), &page, false),
+                );
+                assert!((top_h - layout.bar_rect.height()).abs() < 1e-4, "zero seam between mod.rs and chrome.rs");
+            }
+            // Group D (`Hidden`) reserves exactly 0px top bar height.
+            for hidden_page in [Page::Controller(570), Page::Shots(570, 0), Page::Video(570, 0)] {
+                bp.stack = vec![hidden_page.clone()];
+                assert_eq!(reserved_header_height(&mut bp, ui, screen, 1.85, false), 0.0, "{hidden_page:?}");
+            }
+            // Controller fullscreen preview also reserves 0px.
+            bp.stack = vec![Page::Tab(Tab::Home)];
+            assert_eq!(reserved_header_height(&mut bp, ui, screen, 1.85, true), 0.0);
+
+            // Real accessibility.high_contrast == true disables 1.42x lock cleanly.
+            assert!(standard_launcher_chrome_scale(&mut bp, ui, screen, 1.85, true, true).is_none());
+            assert!((header_height(screen, 1.85) - 40.0 * 1.85).abs() < 1e-3);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn sh1_single_status_icon_engine_zero_degraded_4bar_wifi_hollow_bell_mono_clock_or_ring_across_all_groups() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let scale = steam_launcher_css_scale(screen, 1.85, 1.0);
+        let samples = [
+            (Page::Tab(Tab::Downloads), SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::Title }, false),
+            (Page::Search, SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::ExpandedSearch }, false),
+            (Page::Tab(Tab::Store), SteamHeaderGroup::OpaqueBlack { left: SteamHeaderLeftSlot::ExpandedSearch }, true),
+            (Page::Profile(1), SteamHeaderGroup::OpaqueBlack { left: SteamHeaderLeftSlot::Title }, true),
+            (
+                Page::Tab(Tab::Downloads),
+                SteamHeaderGroup::OverlaySuppressed { backdrop: SteamOverlayBackdrop::LeftMenuScrim },
+                false,
+            ),
+            (
+                Page::Tab(Tab::Store),
+                SteamHeaderGroup::OverlaySuppressed { backdrop: SteamOverlayBackdrop::QamPassThrough },
+                true,
+            ),
+            (
+                Page::Tab(Tab::Friends),
+                SteamHeaderGroup::OverlaySuppressed { backdrop: SteamOverlayBackdrop::ModalPassThrough },
+                true,
+            ),
+        ];
+
+        for (page, group, opaque) in samples {
+            let appearance = appearance_for_header_group(group, &page, false);
+            let layout = compute_top_bar_layout(screen, scale, false, false, false, true, appearance);
+            // Unconditional 20 CSS px right inset and single 1.42x cell metrics.
+            assert!(
+                (screen.right() - layout.avatar_rect.right() - 20.0 * home_css_unit(layout.status_unit)).abs() < 0.02,
+                "trailing inset mismatch for {page:?} / {group:?}"
+            );
+            let state = TopBarState {
+                bg_opacity: 1.0,
+                opaque,
+                page_title: None,
+                search_focused: false,
+                home_edge_search: false,
+                search_placeholder: "Search games",
+                download_summary: None,
+                download_focused: false,
+                unread_notifications: 1,
+                bell_focused: false,
+                is_recording: false,
+                bluetooth_active: false,
+                wifi_strength: Some(4),
+                battery_percent: Some(88),
+                battery_charging: true,
+                clock_text: "2:35 AM",
+                avatar_initials: "A",
+                presence: UserPresence::Online,
+                avatar_focused: false,
+                skip_avatar_fill: false,
+            };
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_top_bar_with_home_marks(ui.painter(), &layout, &state, appearance, None);
+            });
+            out.textures_delta.clear();
+            let shapes = collect_shapes(&out.shapes);
+            // 1. Fan Wi-Fi (wedge + 3 arcs), ZERO legacy 4-bar rectangles inside wifi_rect.
+            assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Mesh(m)
+                if m.vertices.len() == 10 && m.vertices.iter().all(|v| layout.wifi_rect.contains(v.pos)))));
+            assert_eq!(shapes.iter().filter(|s| matches!(s, egui::Shape::Path(path)
+                if !path.closed && path.points.len() == 9
+                    && path.points.iter().all(|pt| layout.wifi_rect.contains(*pt)))).count(), 3);
+            assert!(!shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r)
+                if layout.wifi_rect.contains_rect(r.rect))));
+            // 2. Solid SteamOS bell silhouette, ZERO hollow Phosphor `\u{E0CE}` fallback.
+            assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Path(path)
+                if path.closed && path.fill == SpPalette::HIGH_EMPHASIS
+                    && path.points.iter().all(|pt| layout.bell_rect.contains(*pt)))));
+            assert!(!shapes.iter().any(|s| matches!(s, egui::Shape::Text(t)
+                if t.galley.job.text == icons::BELL)));
+            // 3. 16px Medium clock (NEVER Monospace).
+            let clock_font = shapes.iter().find_map(|s| match s {
+                egui::Shape::Text(t) if t.galley.job.text == "2:35 AM" => {
+                    Some(&t.galley.job.sections[0].format.font_id)
+                }
+                _ => None,
+            }).expect("clock text");
+            assert_ne!(clock_font.family, egui::FontFamily::Monospace);
+            assert_eq!(clock_font.family, w::font_medium(16.0).family);
+            // 4. 32 CSS px square avatar + 3px right presence strip (ZERO 4-sided border ring).
+            let ink = top_avatar_ink_rect(layout.avatar_rect, layout.status_unit);
+            let strip = home_avatar_presence_strip(ink, layout.bar_rect);
+            assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r)
+                if r.rect == strip && r.fill == UserPresence::Online.accent_color()
+                    && r.corner_radius == CornerRadius::ZERO)));
+            assert!(!shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r)
+                if r.rect == ink && r.stroke.color == UserPresence::Online.accent_color())));
+            // 5. ZERO wattage / percentage text anywhere in top bar.
+            assert!(!shapes.iter().any(|s| matches!(s, egui::Shape::Text(t)
+                if t.galley.job.text.contains('W') || t.galley.job.text.contains('%'))));
         }
     }
 

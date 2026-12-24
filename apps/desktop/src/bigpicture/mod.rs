@@ -574,6 +574,10 @@ impl BigPicture {
         self.surface != PictureSurface::Launcher
     }
 
+    pub(crate) fn in_game_normal_play(&self) -> bool {
+        self.surface == PictureSurface::Drawer
+    }
+
     fn select_page(&mut self) {
         if self.surface == PictureSurface::Drawer {
             self.surface = PictureSurface::Pages;
@@ -2723,22 +2727,17 @@ impl BigPicture {
     }
 
     // Diagnostic eligibility snapshot at a real launcher drawing callsite.
-    // Mirrors the protected-route chrome gate and the material admission
+    // Mirrors the unified `SteamHeaderGroup` chrome gate and the material admission
     // gate without claiming either painter/GL callback actually submitted.
     pub(crate) fn tb0c_qam_gate_snapshot(&self, ctx: &egui::Context, interface_high_contrast: bool) -> (bool, bool) {
         let launcher_material = self.quick_access.is_some() && quick_access::is_steam_skin(ctx)
             && !self.in_game() && !interface_high_contrast;
-        // Keep the diagnostic route list in parity with chrome::PageChrome::route,
-        // including its restricted native Community/embedded surfaces.
-        let chrome_route = match self.page() {
-            Page::Tab(Tab::Home | Tab::Library) | Page::Game(_) | Page::Settings | Page::Market(_) => true,
-            Page::Embedded(name, _) => matches!(name.as_str(), "community" | "market" | "inventory"),
-            _ => false,
-        };
+        let chrome_route = steam_ui::chrome::SteamHeaderGroup::for_route(&self.page())
+            != steam_ui::chrome::SteamHeaderGroup::Hidden;
         let native_qam = self.is_steam_skin() && !self.in_game() && !interface_high_contrast
             && ctx.viewport_id() == egui::ViewportId::ROOT
             && chrome_route
-            && self.quick_access.as_ref().is_some_and(quick_access::QuickAccess::ordinary_launcher_chrome)
+            && self.quick_access.is_some()
             && self.menu.is_none() && self.library_filter_drawer.is_none() && self.game_gear_menu.is_none()
             && !self.cloud_conflict.is_open() && !self.activate_product.is_open()
             && !self.pin_modal_open() && !self.is_lock_screen_active()
@@ -3687,12 +3686,12 @@ impl BigPicture {
         // ---- draw ----
         let steam_skin = self.is_steam_skin();
         let top_h = if steam_skin {
-            steam_ui::chrome::header_height(screen, s)
+            steam_ui::chrome::reserved_header_height(self, ui, screen, s, view_layout_frame)
         } else {
             (98.0 * s).min(screen.height() * 0.32).max(0.0)
         };
         let hint_h = if steam_skin {
-            steam_ui::chrome::footer_height(screen, s)
+            steam_ui::chrome::reserved_footer_height(self, ui, screen, s)
         } else {
             hint_bar_height(screen, s)
         };
@@ -3904,12 +3903,12 @@ impl BigPicture {
                     let acc = self.settings.ensure_accessibility_loaded();
                     (acc.high_contrast, acc.ui_text_scale_pct)
                 };
-                let interface_hc = ctx.data(|d| d.get_temp::<bool>(
-                    Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
-                let (native_qam, launcher_material) = self.tb0c_qam_gate_snapshot(&ctx, interface_hc);
+                // Decouple launcher chrome gates from `aurora_decky_live_high_contrast`
+                // (FPS counter high-contrast ink); rely solely on `accessibility.high_contrast`.
+                let (native_qam, launcher_material) = self.tb0c_qam_gate_snapshot(&ctx, high_contrast);
                 let live_scale_pct = ctx.data(|d| d.get_temp::<u8>(Id::unique("aurora_decky_live_scale_pct")));
                 tracing::info!(frame = ctx.cumulative_frame_nr(), scope = "qam_gate",
-                    standard = !high_contrast && ui_text_scale_pct == 100 && !interface_hc,
+                    standard = !high_contrast && ui_text_scale_pct == 100,
                     acc_high_contrast = high_contrast, ui_text_scale_pct,
                     fps_high_contrast = f.app.prefs.fps_high_contrast,
                     user_scale = f.app.prefs.bigpicture_scale, live_scale_pct = ?live_scale_pct,
@@ -4837,15 +4836,16 @@ mod tb0c_gate_tests {
         cfg.ui_text_scale_pct = 100;
         assert_eq!(publish_decky_live_accessibility_keys(&ctx, &prefs, &cfg).1, false);
         assert_eq!(ctx.data(|d| d.get_temp::<u8>(Id::unique("aurora_decky_live_scale_pct"))), Some(130));
-        for page in [Page::Tab(Tab::Home), Page::Tab(Tab::Library), Page::Game(1), Page::Settings,
-            Page::Market(MarketTab::BuyOrders), Page::Embedded("community".into(), None),
-            Page::Embedded("market".into(), None), Page::Embedded("inventory".into(), None)] {
+        for page in [Page::Tab(Tab::Home), Page::Tab(Tab::Library), Page::Tab(Tab::Store),
+            Page::Tab(Tab::Downloads), Page::Tab(Tab::Friends), Page::Game(1), Page::GameManage(1),
+            Page::Settings, Page::Search, Page::Market(MarketTab::BuyOrders),
+            Page::Embedded("community".into(), None), Page::Embedded("market".into(), None),
+            Page::Embedded("inventory".into(), None), Page::Embedded("workshop".into(), None)] {
             bp.stack = vec![page];
             assert_eq!(bp.tb0c_qam_gate_snapshot(&ctx, false), (true, true), "{:?}", bp.page());
             assert_eq!(bp.tb0c_qam_gate_snapshot(&ctx, true), (false, false));
         }
-        for page in [Page::Tab(Tab::Store), Page::GameManage(1), Page::Search,
-            Page::Embedded("workshop".into(), None)] {
+        for page in [Page::Controller(1), Page::Shots(1, 0), Page::Video(1, 0)] {
             bp.stack = vec![page];
             assert_eq!(bp.tb0c_qam_gate_snapshot(&ctx, false), (false, true), "{:?}", bp.page());
         }
