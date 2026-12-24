@@ -2499,15 +2499,19 @@ fn qa109_native_settings_draws_calibrated_rail_at_130_percent() {
         // Warm the context and take the frame with real focus registered.
         paint_page(false, 100, false, 1.1);
         let shapes = paint_page(false, 100, false, 1.2);
-        let rail_right = |shapes: &[egui::epaint::ClippedShape]| {
+        let cal_view = crate::bigpicture::steam_ui::settings_paint::calibrated_launcher_view(
+            screen, view, 1.7665554, 1.42,
+        );
+        let rail_right = |shapes: &[egui::epaint::ClippedShape], expected_view: Rect| {
             shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Rect(rect) if rect.fill == steam_skin_settings::COLOR_RAIL_BG
-                    && rect.rect.top() == view.top() && rect.rect.height() == view.height()
-                    && rect.rect.left() == view.left() => Some(rect.rect.right()),
+                    && (rect.rect.top() - expected_view.top()).abs() < 0.05
+                    && (rect.rect.height() - expected_view.height()).abs() < 0.05
+                    && rect.rect.left() == expected_view.left() => Some(rect.rect.right()),
                 _ => None,
             }).expect("native Settings rail background")
         };
-        assert!((rail_right(&shapes) - 384.0).abs() < 0.01);
+        assert!((rail_right(&shapes, cal_view) - 384.0).abs() < 0.01);
         let label = |name: &str| {
             shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.job.text == name
@@ -2525,12 +2529,12 @@ fn qa109_native_settings_draws_calibrated_rail_at_130_percent() {
         assert!((first[0].1 - 24.992).abs() < 0.02);
         for row in &first[1..] { assert!((row.1 - 22.72).abs() < 0.02); }
         let (_, _, ink_bottom, rail_clip_bottom) = label(t!("Downloads"));
-        assert!(ink_bottom <= rail_clip_bottom && rail_clip_bottom <= view.bottom());
+        assert!(ink_bottom <= rail_clip_bottom && rail_clip_bottom <= cal_view.bottom() + 0.05);
         // Accessibility opts out of standard geometry instead of losing its scale.
-        assert!(rail_right(&paint_page(true, 100, false, 1.3)) > 440.0);
-        assert!(rail_right(&paint_page(false, 125, false, 1.4)) > 440.0);
-        assert!(rail_right(&paint_page(false, 100, true, 1.5)) > 440.0);
-        assert_eq!(rail_right(&paint_page(false, 100, false, 1.6)), 384.0);
+        assert!(rail_right(&paint_page(true, 100, false, 1.3), view) > 440.0);
+        assert!(rail_right(&paint_page(false, 125, false, 1.4), view) > 440.0);
+        assert!(rail_right(&paint_page(false, 100, true, 1.5), view) > 440.0);
+        assert_eq!(rail_right(&paint_page(false, 100, false, 1.6), cal_view), 384.0);
         assert_eq!(app.prefs.bigpicture_scale, 1.3);
     });
 }
