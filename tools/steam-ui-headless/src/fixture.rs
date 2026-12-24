@@ -608,9 +608,11 @@ impl FixtureSet {
                 // the dense focus image. Filter only this verified same-game
                 // source and append texture indices after the shared slots.
                 if let Ok(glow_source) = game_art(focused_game, "header") {
-                    if let Some(glow) = crate::home_capture::header_glow(&glow_source.0) {
+                    if let Some(glow) = crate::home_scene_paint::header_glow(
+                        glow_source.0.size, &glow_source.0.pixels,
+                    ) {
                         presentation.home_glow = Some(art.len());
-                        art.push(FixtureTexture(glow));
+                        art.push(FixtureTexture(TexturePixels { size: glow.size, pixels: glow.pixels }));
                     }
                 }
                 if presentation.home_glow.is_none() {

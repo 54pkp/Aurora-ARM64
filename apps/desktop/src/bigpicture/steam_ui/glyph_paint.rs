@@ -37,6 +37,8 @@ pub(crate) enum GlyphStyle {
     FooterLight,
     /// Colored face badges on the uncovered Odin launcher, not overlay/OSK glyphs.
     OdinFooterLight,
+    /// Same steady-state Deck art as the measured Home footer.
+    OdinHomeDeckLight,
     /// Active press flash (`bp.flash` within `0.3s`): `#1a9fff` fill with `#0e141b` ink.
     PressedFlash,
     /// Subtle flanking shoulder badge beside tab bars (`LB`/`RB`, `mod 62645`):
@@ -48,7 +50,7 @@ impl GlyphStyle {
     #[inline]
     const fn colors(self) -> (Color32, Color32) {
         match self {
-            Self::FooterLight | Self::OdinFooterLight =>
+            Self::FooterLight | Self::OdinFooterLight | Self::OdinHomeDeckLight =>
                 (SpPalette::HIGH_EMPHASIS, SpPalette::FOCUS_INK),
             Self::PressedFlash => (SpPalette::BLUE_8, SpPalette::FOCUS_INK),
             Self::TabFlank => (SpPalette::SURFACE_TRANSLUCENT_15, SpPalette::FIELD_LABEL),
@@ -317,6 +319,46 @@ fn paint_dpad(p: &Painter, rect: Rect, horizontal: bool, fill: Color32, ink: Col
     }
 }
 
+/// Steam Deck's settled Home badges. Other controls keep their ordinary
+/// glyphs; flash retains the production style and actions stay in chrome.
+pub(crate) fn paint_home_deck_badge(p: &Painter, rect: Rect, glyph: SteamGlyph, s: f32) -> bool {
+    let size = rect.width().min(rect.height());
+    let c = rect.center();
+    let ink = Color32::from_rgb(35, 38, 46);
+    match glyph {
+        SteamGlyph::FaceConfirm | SteamGlyph::FaceBack => {
+            p.circle_filled(c, size * 0.44, Color32::WHITE);
+            p.text(c, Align2::CENTER_CENTER,
+                if glyph == SteamGlyph::FaceConfirm { "A" } else { "B" },
+                FontId::new(13.0 * s, egui::FontFamily::Name("bold".into())), ink);
+        }
+        SteamGlyph::XboxStart => {
+            let pill = Rect::from_center_size(c, vec2(rect.width(), 13.0 * s));
+            p.rect_filled(pill, corner_radius(7.0 * s), Color32::WHITE);
+            for y in [-2.7, 0.0, 2.7] {
+                let row = c + vec2(0.0, y * s);
+                p.line_segment([row - vec2(4.3 * s, 0.0), row + vec2(4.3 * s, 0.0)],
+                    Stroke::new(1.3 * s, ink));
+            }
+        }
+        SteamGlyph::XboxGuide => {
+            // The old text pill does not fit this 25 CSS-pixel cell.
+            let r = size * 0.44;
+            let joint = c + r * vec2(-0.24, 0.25);
+            let wheel = c + r * vec2(0.32, -0.30);
+            p.circle_filled(c, r, Color32::WHITE);
+            p.line_segment([c + r * vec2(-0.88, -0.09), joint], Stroke::new(0.20*r, ink));
+            p.line_segment([joint, wheel], Stroke::new(0.25*r, ink));
+            p.circle_filled(joint, 0.20*r, ink);
+            p.circle_filled(wheel, 0.31*r, ink);
+            p.circle_filled(wheel, 0.18*r, Color32::WHITE);
+            p.circle_filled(wheel, 0.11*r, ink);
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// Paint `glyph` strictly inside `rect` using vector `egui::Painter` primitives.
 /// Guards non-finite/degenerate `rect` and `scale`.
 pub(crate) fn paint_glyph(
@@ -335,6 +377,11 @@ pub(crate) fn paint_glyph(
     let w = rect.width();
     let c = rect.center();
     let contrast = p.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
+    if !contrast && family == GlyphFamily::SteamDeck && style == GlyphStyle::OdinHomeDeckLight
+        && paint_home_deck_badge(p, rect, glyph, s)
+    {
+        return;
+    }
     let (fill, ink) = badge_colors(glyph, family, style, contrast);
 
     match glyph {
@@ -408,7 +455,7 @@ pub(crate) fn paint_glyph(
         }
         SteamGlyph::FaceConfirm | SteamGlyph::FaceBack | SteamGlyph::FaceX | SteamGlyph::FaceY => {
             let r = h.min(w) * 0.5;
-            if matches!(style, GlyphStyle::FooterLight | GlyphStyle::OdinFooterLight | GlyphStyle::PressedFlash) {
+            if matches!(style, GlyphStyle::FooterLight | GlyphStyle::OdinFooterLight | GlyphStyle::OdinHomeDeckLight | GlyphStyle::PressedFlash) {
                 let face = Rect::from_center_size(c, vec2(2.0*r, 2.0*r));
                 p.rect_filled(face, corner_radius(r * 0.54), fill);
             } else {

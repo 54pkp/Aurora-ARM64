@@ -5,7 +5,8 @@ mod capture_footer;
 mod capture_viewport;
 mod controller_full;
 mod fixture;
-mod home_capture;
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/home_scene_paint.rs"]
+mod home_scene_paint;
 mod library_capture;
 #[allow(dead_code)]
 mod scene;
@@ -14,6 +15,9 @@ mod scene;
 mod steam_skin;
 
 use atlas::TexturePixels;
+
+/// Marker for the CPU renderer's paint order, not executable callback code.
+pub(crate) struct HomeFooterBackdrop;
 pub use capture_viewport::CaptureViewport;
 pub use fixture::{FixtureSet, FixtureTexture};
 pub use scene::Scene;
@@ -288,14 +292,14 @@ impl Frame {
         } in primitives
         {
             if let Primitive::Callback(mark) = primitive {
-                if !mark.callback.is::<home_capture::FooterBackdrop>() {
+                if !mark.callback.is::<HomeFooterBackdrop>() {
                     return Err("paint callbacks are unsupported in render-only mode");
                 }
                 // Marker payload is only a type tag. There is no executable
                 // callback; coverage is clipped and the backdrop stays local.
                 let r = mark.rect.intersect(*clip_rect);
                 if r.is_finite() && r.is_positive() {
-                    home_capture::blur_footer(
+                    home_scene_paint::blur_footer(
                         &mut rgba, WIDTH, HEIGHT,
                         Rect::from_min_max(r.min * dpr, r.max * dpr), dpr,
                     );

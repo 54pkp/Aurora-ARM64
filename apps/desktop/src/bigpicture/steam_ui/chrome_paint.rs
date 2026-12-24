@@ -376,6 +376,38 @@ fn solid_native_status_bell(odin: Option<PageChrome>, opaque: bool) -> bool {
     !opaque && matches!(odin, Some(PageChrome::Home | PageChrome::Detail))
 }
 
+fn paint_translucent_top_band(p: &Painter, bar: Rect, opacity: f32) {
+    // The uncovered Home header lets the hero show through and uses
+    // the same scroll/focus opacity input, not a coloured scene wash.
+    let op = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if op > 0.001 {
+        let bg = if op >= 0.999 {
+            SpPalette::BAR_TRANSLUCENT_BG
+        } else {
+            let a = (f32::from(SpPalette::BAR_TRANSLUCENT_BG.a()) * op)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            Color32::from_rgba_unmultiplied(0, 0, 0, a)
+        };
+        p.rect_filled(bar, CornerRadius::ZERO, bg);
+    }
+}
+
+fn paint_home_search_mark(
+    p: &Painter, center: Pos2, radius: f32, weight: f32, inner: f32, tail: f32,
+) {
+    let stroke = Stroke::new(weight, SpPalette::HIGH_EMPHASIS);
+    p.circle_stroke(center, radius, stroke);
+    p.line_segment(
+        [center + vec2(inner, inner), center + vec2(tail, tail)],
+        stroke,
+    );
+}
+
 /// Pure painter for the SteamOS `40px` Top Bar.
 fn paint_top_bar_chrome(
     p: &Painter,
@@ -401,24 +433,7 @@ fn paint_top_bar_chrome(
         };
         p.rect_filled(layout.bar_rect, CornerRadius::ZERO, fill);
     } else {
-        // The uncovered Home header lets the hero show through and uses
-        // the same scroll/focus opacity input, not a coloured scene wash.
-        let op = if state.bg_opacity.is_finite() {
-            state.bg_opacity.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        if op > 0.001 {
-            let bg = if op >= 0.999 {
-                SpPalette::BAR_TRANSLUCENT_BG
-            } else {
-                let a = (f32::from(SpPalette::BAR_TRANSLUCENT_BG.a()) * op)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                Color32::from_rgba_unmultiplied(0, 0, 0, a)
-            };
-            p.rect_filled(layout.bar_rect, CornerRadius::ZERO, bg);
-        }
+        paint_translucent_top_band(p, layout.bar_rect, state.bg_opacity);
     }
 
     // 2. Left Search / Title container.
@@ -428,13 +443,8 @@ fn paint_top_bar_chrome(
         let slot = layout.search_rect;
         let center = pos2(slot.right() - 11.5 * s, layout.bell_rect.center().y - s);
         let r = (5.7 * s).min(slot.height() * 0.20);
-        let stroke = Stroke::new((2.5 * s).min(r * 0.50), SpPalette::HIGH_EMPHASIS);
-        let clipped = p.with_clip_rect(slot);
-        clipped.circle_stroke(center, r, stroke);
-        clipped.line_segment(
-            [center + vec2(r * 0.70, r * 0.70), center + vec2(r * 1.36, r * 1.36)],
-            stroke,
-        );
+        paint_home_search_mark(&p.with_clip_rect(slot), center, r, (2.5 * s).min(r * 0.50),
+            r * 0.70, r * 1.36);
     } else if layout.search_rect.is_positive() {
         paint_search_bar(
             p,
@@ -1061,6 +1071,8 @@ fn paint_footer_chrome_for_home(
     let style_for = |item: &FooterPrompt<'_>| {
         if item.flashed {
             GlyphStyle::PressedFlash
+        } else if odin_home && family == GlyphFamily::SteamDeck {
+            GlyphStyle::OdinHomeDeckLight
         } else if odin.is_some() {
             GlyphStyle::OdinFooterLight
         } else {
@@ -1071,6 +1083,10 @@ fn paint_footer_chrome_for_home(
         match (odin, family, item.glyph) {
             (Some(_), GlyphFamily::Xbox, SteamGlyph::Steam) => SteamGlyph::XboxGuide,
             (Some(PageChrome::Home), GlyphFamily::Xbox, SteamGlyph::Menu) if odin_home =>
+                SteamGlyph::XboxStart,
+            (Some(PageChrome::Home), GlyphFamily::SteamDeck, SteamGlyph::Steam) if odin_home =>
+                SteamGlyph::XboxGuide,
+            (Some(PageChrome::Home), GlyphFamily::SteamDeck, SteamGlyph::Menu) if odin_home =>
                 SteamGlyph::XboxStart,
             _ => item.glyph,
         }

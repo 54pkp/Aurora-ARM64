@@ -1,6 +1,6 @@
 //! Measured input legends for the Odin reference captures only.
 
-use crate::scene::{GlyphFamily, GlyphStyle, SteamGlyph, paint_glyph};
+use crate::scene::{GlyphFamily, GlyphStyle, SteamGlyph, paint_glyph, paint_home_deck_badge};
 use egui::{
     Color32, FontFamily, FontId, Galley, Painter, Rect, pos2,
     text::{LayoutJob, TextFormat},
@@ -108,44 +108,7 @@ fn controller(p: &Painter, bar: Rect, inset: f32, language: Lang, legend: Legend
     let cy = bar.center().y + 0.75;
     let draw_badge = |glyph, x, size| {
         let rect = Rect::from_min_size(pos2(x, cy - size * 0.5), vec2(size, size));
-        // The captured controller uses neutral white badges. Do not change
-        // live palette choices or substitute text for the actual glyphs.
-        if deck {
-            match glyph {
-                SteamGlyph::FaceConfirm | SteamGlyph::FaceBack => {
-                    p.circle_filled(rect.center(), size * 0.44, Color32::WHITE);
-                    p.text(rect.center(), egui::Align2::CENTER_CENTER,
-                        if glyph == SteamGlyph::FaceConfirm { "A" } else { "B" },
-                        FontId::new(13.0, FontFamily::Name("bold".into())), KEY_INK);
-                }
-                SteamGlyph::XboxStart => {
-                    let pill = Rect::from_center_size(rect.center(), vec2(size, 13.0));
-                    p.rect_filled(pill, 7, Color32::WHITE);
-                    for y in [-2.7, 0.0, 2.7] {
-                        let c = rect.center() + vec2(0.0, y);
-                        p.line_segment([c - vec2(4.3, 0.0), c + vec2(4.3, 0.0)],
-                            egui::Stroke::new(1.3, KEY_INK));
-                    }
-                }
-                SteamGlyph::XboxGuide => {
-                    // Steam's crank silhouette, kept entirely in the Deck
-                    // circle; the generic text pill overflows this 25pt cell.
-                    let c = rect.center();
-                    let r = size * 0.44;
-                    let joint = c + r * vec2(-0.24, 0.25);
-                    let wheel = c + r * vec2(0.32, -0.30);
-                    p.circle_filled(c, r, Color32::WHITE);
-                    p.line_segment([c + r * vec2(-0.88, -0.09), joint],
-                        egui::Stroke::new(0.20*r, KEY_INK));
-                    p.line_segment([joint, wheel], egui::Stroke::new(0.25*r, KEY_INK));
-                    p.circle_filled(joint, 0.20*r, KEY_INK);
-                    p.circle_filled(wheel, 0.31*r, KEY_INK);
-                    p.circle_filled(wheel, 0.18*r, Color32::WHITE);
-                    p.circle_filled(wheel, 0.11*r, KEY_INK);
-                }
-                _ => unreachable!("Home Deck capture has four known controls"),
-            }
-        } else {
+        if !(deck && paint_home_deck_badge(p, rect, glyph, 1.0)) {
             paint_glyph(p, rect, glyph, GlyphFamily::Xbox, GlyphStyle::OdinFooterLight, 1.0);
         }
     };

@@ -330,7 +330,7 @@ fn paint_cover_texture(ui: &Ui, rect: Rect, texture: egui::load::SizedTexture, r
 
 /// The first available cover uses the same ordinary decoded texture in
 /// either rendering mode. Do not start a fallback while its primary loads.
-fn cover_texture_first(ui: &Ui, rect: Rect, urls: &[&str]) -> Option<egui::load::SizedTexture> {
+pub fn cover_texture_first(ui: &Ui, rect: Rect, urls: &[&str]) -> Option<egui::load::SizedTexture> {
     for url in urls {
         match load(ui, url, rect.size(), true) {
             (_, Some(texture)) => return Some(texture),

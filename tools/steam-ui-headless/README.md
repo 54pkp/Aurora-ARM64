@@ -10,6 +10,16 @@ artwork through the CPU rasterizer. `--list-scenes` lists the stable names and
 `--all NEW_DIRECTORY` writes one fresh 1920x1080 PNG per scene. It never
 overwrites an image, and refuses an existing batch directory.
 
+For measured Home, the BigArt mask/crop, standard Header-derived CSS glow,
+and news art cover use the production Home painters. The harness supplies
+the recorded viewport and manifested assets, not account data or golden PNG
+pixels. The desktop uses the same painters with current-focus Hero/Header and
+live news images; it does not import a historical seasonal Store banner.
+Home chrome shares the translucent material and Deck badges. Only the
+windowless compositor can supply a same-frame pixel surface to the shared
+footer blur today; in the desktop renderer the bar retains its translucent
+scrim rather than substituting a fake backdrop.
+
 The headers/footers, Home recents/real Hero projection, Library background,
 category tabs and shelf, Detail Hero/action band and lower tabs, and the
 home-main-menu row faces share

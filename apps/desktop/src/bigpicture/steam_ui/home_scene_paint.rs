@@ -1,6 +1,14 @@
-//! Same-state Home offline material. Reference pixels are never inputs.
-use egui::{Color32, Mesh, Painter, Pos2, Rect, TextureId, pos2, vec2};
-use std::sync::Arc;
+//! Shared Steam Home image materials. Layout, asset ownership and input stay with the callers.
+use egui::{Color32, ColorImage, Mesh, Painter, Pos2, Rect, Shape, TextureId, Vec2, pos2, vec2};
+
+/// BigArt's stage is viewport height minus 50 CSS pixels, independent of
+/// the footer and the actual art crop.
+pub(crate) fn big_art_stage_height(viewport_height: f32, css: f32) -> f32 {
+    if !viewport_height.is_finite() || viewport_height <= 0.0 {
+        return 0.0;
+    }
+    (viewport_height - 50.0 * css).max(0.0)
+}
 
 // TC-5 M06 / TC-6 L02: two independently applied BigArt art opacity
 // ramps are anchored to the stage viewport, not the overscanned image.
@@ -8,15 +16,17 @@ use std::sync::Arc;
 const STOPS: [(f32, f32); 4] = [(0.0, 0.85), (0.25, 1.0), (0.80, 1.0), (1.0, 0.0)];
 
 pub(crate) fn big_art_mesh(
-    id: TextureId, [w, h]: [usize; 2], art: Rect, stage: Rect,
+    id: TextureId, size: Vec2, art: Rect, stage: Rect, clip: Rect,
 ) -> Option<Mesh> {
-    if w <= h || h == 0 || !art.is_finite() || !art.is_positive()
+    let (w, h) = (size.x, size.y);
+    if w <= h || h <= 0.0 || !w.is_finite() || !h.is_finite()
+        || !art.is_finite() || !art.is_positive()
         || !stage.is_finite() || !stage.is_positive() {
         return None;
     }
-    let vis = art.intersect(stage);
+    let vis = art.intersect(stage).intersect(clip);
     if !vis.is_positive() { return None; }
-    let a = w as f32 / h as f32;
+    let a = w / h;
     let b = art.width() / art.height();
     let extent = vec2((b / a).min(1.0), (a / b).min(1.0));
     let origin = (vec2(1.0, 1.0) - extent) * 0.5;
@@ -48,11 +58,10 @@ pub(crate) fn big_art_mesh(
     (!mesh.vertices.is_empty()).then_some(mesh)
 }
 
-// The exact dsh44 measured Home carousel's compositor starts one
+// The measured settled Home carousel's compositor starts one
 // physical row earlier than the rounded CSS DOM boxes. Raw-frame QA
 // observed the same phase on all seven same-source faces (including TUNIC,
-// HushWood and the focused Header), not a per-image correction. Retain X,
-// aspect and coverage; alter only the measured fixture's common row origin.
+// HushWood and the focused Header), not a per-image correction. Retain X, aspect and coverage; alter only the paint origin, never the hit rect.
 pub(crate) fn snap_measured_card_origin(rect: Rect, dpr: f32) -> Rect {
     if rect.is_finite() && rect.is_positive() && dpr.is_finite() && dpr > 0.0 {
         rect.translate(vec2(0.0, -1.0 / dpr))
@@ -64,9 +73,9 @@ pub(crate) fn snap_measured_card_origin(rect: Rect, dpr: f32) -> Rect {
 // M03 static steady-focus glyph wash is not a drawn replacement image.
 // CSS: 10×30 element with saturate(3) brightness(200%) blur(3px),
 // then its transformed geometry; pad 4 sigma for transparent convolution.
-pub(crate) const GLOW_PAD: usize = 12;
-pub(crate) fn header_glow(src: &crate::atlas::TexturePixels) -> Option<crate::atlas::TexturePixels> {
-    if src.size != [460, 215] || src.pixels.len() != 460*215 {
+const GLOW_PAD: usize = 12;
+pub(crate) fn header_glow(size: [usize; 2], source: &[Color32]) -> Option<ColorImage> {
+    if size != [460, 215] || source.len() != 460*215 {
         return None;
     }
     const X: usize = GLOW_PAD*2+10;
@@ -74,7 +83,7 @@ pub(crate) fn header_glow(src: &crate::atlas::TexturePixels) -> Option<crate::at
     let mut layers = vec![[0.0_f64;4]; X*Y];
     for y in 0..30 {
         for x in 0..10 {
-            let pix = src.sample(pos2((x as f32+0.5)/10.0, (y as f32+0.5)/30.0));
+            let pix = sample_color_pixels(size, source, pos2((x as f32+0.5)/10.0, (y as f32+0.5)/30.0));
             let l = 0.213*pix[0]+0.715*pix[1]+0.072*pix[2];
             let dst = &mut layers[(y+GLOW_PAD)*X+x+GLOW_PAD];
             for c in 0..3 {
@@ -109,18 +118,42 @@ pub(crate) fn header_glow(src: &crate::atlas::TexturePixels) -> Option<crate::at
         let [r,g,b,a]=z.map(|v|v.round().clamp(0.0,255.0) as u8);
         Color32::from_rgba_premultiplied(r.min(a),g.min(a),b.min(a),a)
     }).collect();
-    Some(crate::atlas::TexturePixels {size:[X,Y],pixels})
+    Some(ColorImage::new([X,Y], pixels))
 }
 
-/// Private inert marker, never invokes third-party paint code.
-pub(crate) struct FooterBackdrop;
+/// Fixture and live callers place the CSS field using their own layout;
+/// this expands its UV-bearing shape only, never the cover or its hit cell.
+pub(crate) fn header_glow_shape(id: TextureId, card_origin: Pos2, css: f32) -> Shape {
+    // One transform from the settled Header origin into the CSS glow field.
+    let field = Rect::from_min_size(card_origin + vec2(-104.0, 94.5) * css, vec2(356.5, 178.5) * css);
+    let padding = vec2(field.width() / 10.0, field.height() / 30.0) * GLOW_PAD as f32;
+    Shape::image(
+        id, field.expand2(padding),
+        Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+        Color32::from_white_alpha(128),
+    )
+}
 
-pub(crate) fn mark_footer_backdrop(p: &Painter, rect: Rect) {
-    p.add(egui::PaintCallback { rect, callback: Arc::new(FooterBackdrop) });
+/// Paint already-vetted news art. The client owns the current-story source
+/// and clip; the fixture adapter can supply its separately manifested banner.
+pub(crate) fn paint_news_art(p: &Painter, rect: Rect, id: TextureId, pixels: Vec2) -> bool {
+    if !rect.is_finite() || !rect.is_positive() || !rect.intersect(p.clip_rect()).is_positive()
+        || !pixels.x.is_finite() || !pixels.y.is_finite() || pixels.x <= 0.0 || pixels.y <= 0.0
+    {
+        return false;
+    }
+    let source = pixels.x / pixels.y;
+    let dest = rect.width() / rect.height();
+    let extent = vec2((dest / source).min(1.0), (source / dest).min(1.0));
+    let uv = Rect::from_center_size(pos2(0.5, 0.5), extent);
+    p.image(id, rect, uv, Color32::WHITE);
+    true
 }
 
 /// CSS blur(100px), separable Gaussian with 8px block averaging and linear
-/// sampling. Sample only this same frame before the bar tint/foreground ink.
+/// sampling. Requires a caller-owned composited same-frame surface; there is
+/// no substitute image and the GPU path uses the shared tint when unavailable.
+#[allow(dead_code, reason = "only the headless compositor has same-frame pixels today")]
 pub(crate) fn blur_footer(rgba: &mut [u8], width: usize, height: usize, rect: Rect, dpr: f32) {
     if !rect.is_finite() || !rect.is_positive() || !dpr.is_finite() || dpr <= 0.0
         || rgba.len() != width.saturating_mul(height).saturating_mul(4)
@@ -199,6 +232,25 @@ pub(crate) fn blur_footer(rgba: &mut [u8], width: usize, height: usize, rect: Re
     }
 }
 
+pub(crate) fn sample_color_pixels(size: [usize; 2], pixels: &[Color32], uv: Pos2) -> [f64; 4] {
+    // Clamp-to-edge bilinear sampling of premultiplied atlas colors. Pixel
+    // centers are half a texel in from the texture bounds.
+    let [w, h] = size;
+    let x = (f64::from(uv.x) * w as f64 - 0.5).clamp(0.0, (w - 1) as f64);
+    let y = (f64::from(uv.y) * h as f64 - 0.5).clamp(0.0, (h - 1) as f64);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let dx = x - x0 as f64;
+    let dy = y - y0 as f64;
+    let [a, b, c, d] = [y0 * w + x0, y0 * w + x1, y1 * w + x0, y1 * w + x1]
+        .map(|i| pixels[i].to_array().map(f64::from));
+    std::array::from_fn(|i| {
+        (a[i] * (1.0 - dx) + b[i] * dx) * (1.0 - dy) + (c[i] * (1.0 - dx) + d[i] * dx) * dy
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,7 +259,7 @@ mod tests {
     fn home_big_art_retains_cover_uv_and_both_stage_alpha_ramps() {
         let stage = Rect::from_min_max(pos2(0.0, 0.0), pos2(120.0, 100.0));
         let art = Rect::from_min_max(pos2(-10.0,-12.0),pos2(130.0,106.0));
-        let mesh = big_art_mesh(TextureId::User(1), [1920,620], art, stage).unwrap();
+        let mesh = big_art_mesh(TextureId::User(1), vec2(1920.0,620.0), art, stage, stage).unwrap();
         let row = |y: f32, alpha: u8| assert!(mesh.vertices.iter().any(|v| {
             (v.pos.y - y).abs() < 0.001 && v.color.a() == alpha
         }));
@@ -218,7 +270,7 @@ mod tests {
         row(100.0,0);
         assert!(mesh.vertices.iter().all(|v| stage.contains(v.pos)
             && (0.0..=1.0).contains(&v.uv.x) && (0.0..=1.0).contains(&v.uv.y)));
-        assert!(big_art_mesh(TextureId::User(1),[300,450],art,stage).is_none());
+        assert!(big_art_mesh(TextureId::User(1),vec2(300.0,450.0),art,stage,stage).is_none());
     }
 
     #[test]
@@ -236,17 +288,41 @@ mod tests {
         }
     }
     #[test]
-    fn home_header_glow_has_source_bound_color_and_transparent_padding() {
-        let source=crate::atlas::TexturePixels{
-            size:[460,215],pixels:vec![Color32::from_rgb(0,90,120);460*215],
+    fn home_stage_anchors_mask_before_clip_and_never_from_art_height() {
+        assert_eq!(big_art_stage_height(760.0, 1.0), 710.0);
+        assert_eq!(big_art_stage_height(1240.0, 2.0), 1140.0);
+        assert_eq!(big_art_stage_height(40.0, 1.0), 0.0);
+        let art = Rect::from_min_max(pos2(-10.0, -20.0), pos2(140.0, 120.0));
+        let stage = Rect::from_min_max(Pos2::ZERO, pos2(120.0, 100.0));
+        let clip = Rect::from_min_max(pos2(20.0, 80.0), pos2(100.0, 90.0));
+        let mesh = big_art_mesh(TextureId::User(7), vec2(600.0, 200.0), art, stage, clip).unwrap();
+        assert!(mesh.vertices.iter().all(|v| clip.contains(v.pos)));
+        assert!(mesh.vertices.iter().any(|v| v.pos.y == 90.0 && v.color.a() == 64));
+    }
+
+    #[test]
+    fn glow_field_reuses_css_offsets_without_moving_or_resizing_the_cover() {
+        let id = TextureId::User(7);
+        let Shape::Mesh(mesh) = header_glow_shape(id, pos2(26.5, 406.0), 1.0) else {
+            panic!("expected a texture-backed glow quad");
         };
-        let out=header_glow(&source).unwrap();
+        let actual = mesh.calc_bounds();
+        let field = Rect::from_min_size(pos2(-77.5, 500.5), vec2(356.5, 178.5));
+        assert_eq!(actual, field.expand2(vec2(field.width() / 10.0, field.height() / 30.0) * 12.0));
+        assert_eq!(mesh.texture_id, id);
+        assert!(mesh.vertices.iter().all(|v| v.color.a() == 128));
+    }
+
+    #[test]
+    fn home_header_glow_has_source_bound_color_and_transparent_padding() {
+        let source=vec![Color32::from_rgb(0,90,120);460*215];
+        let out=header_glow([460,215], &source).unwrap();
         assert_eq!(out.size,[34,54]);
         assert_eq!(out.pixels[0],Color32::TRANSPARENT);
         let center=out.pixels[27*34+17];
         assert!(center.a()>200 && center.b()>center.r() && center.g()>center.r());
-        let wrong=crate::atlas::TexturePixels{size:[1,1],pixels:vec![Color32::WHITE]};
-        assert!(header_glow(&wrong).is_none());
+        assert!(header_glow([1,1], &[Color32::WHITE]).is_none());
+        assert!(header_glow([460,215], &[Color32::WHITE]).is_none());
     }
     #[test]
     fn home_footer_blurs_actual_scene_only_within_footer_clip() {

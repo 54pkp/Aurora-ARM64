@@ -10,7 +10,7 @@ use egui::{
     Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Mesh, Painter,
     Pos2, Rect, Stroke, StrokeKind, pos2, vec2,
 };
-pub(crate) use glyphs::{GlyphStyle, SteamGlyph, paint_glyph};
+pub(crate) use glyphs::{GlyphStyle, SteamGlyph, paint_glyph, paint_home_deck_badge};
 use i18n::{Lang, tr_for_language};
 pub(crate) use paint::GlyphFamily;
 
@@ -176,7 +176,11 @@ impl Scene {
                         // Real lower news art extends below the footer. The
                         // later backdrop pass samples this composited layer.
                         let news = snapshot_rect(screen, canvas, [38.0, 732.5, 1277.5, 418.0]);
-                        image_cover(&p.with_clip_rect(screen), news, index, textures[index].size());
+                        let [w, h] = textures[index].size();
+                        crate::home_scene_paint::paint_news_art(
+                            &p.with_clip_rect(screen), news, crate::fixture::id(index),
+                            vec2(w as f32, h as f32),
+                        );
                     }
                 }
             } else {
@@ -315,7 +319,7 @@ impl Scene {
                 if measured_home {
                     // Take the already-composited body only. Then apply the
                     // existing half-black bar and paint the legend above it.
-                    crate::home_capture::mark_footer_backdrop(&p, bar);
+                    p.add(egui::PaintCallback { rect: bar, callback: std::sync::Arc::new(crate::HomeFooterBackdrop) });
                 }
                 paint_footer_chrome_for_home(
                     &p,
@@ -712,10 +716,12 @@ fn paint_bound_home(
     let hero = snapshot_rect(screen, canvas, [-32.0, -32.0, 1446.5, 760.0]);
     let measured = captured_slots.is_some() && canvas.footer_css.is_some();
     if measured {
+        let s = snapshot_scale(canvas);
         let stage = Rect::from_min_max(screen.min, pos2(screen.right(),
-            screen.bottom() - 50.0 * snapshot_scale(canvas)));
-        if let Some(mesh) = crate::home_capture::big_art_mesh(
-            crate::fixture::id(HOME_HERO_INDEX), textures[HOME_HERO_INDEX].size(), hero, stage,
+            screen.top() + crate::home_scene_paint::big_art_stage_height(screen.height(), s)));
+        let [w, h] = textures[HOME_HERO_INDEX].size();
+        if let Some(mesh) = crate::home_scene_paint::big_art_mesh(
+            crate::fixture::id(HOME_HERO_INDEX), vec2(w as f32, h as f32), hero, stage, screen,
         ) {
             p.add(mesh);
         }
@@ -724,14 +730,9 @@ fn paint_bound_home(
             // element and its saturate/brightness/blur CSS filter. The
             // expanded destination is only glow; actual capsule dimensions
             // and its cover UV never change.
-            let field = snapshot_rect(screen, canvas, [-77.5, 500.5, 356.5, 178.5]);
-            let padding = vec2(field.width() / 10.0, field.height() / 30.0)
-                * crate::home_capture::GLOW_PAD as f32;
-            p.with_clip_rect(stage).image(
-                crate::fixture::id(index),
-                field.expand2(padding),
-                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-                Color32::from_white_alpha(128),
+            let card = snapshot_rect(screen, canvas, [26.5, 406.0, 480.5, 224.5]);
+            p.with_clip_rect(stage).add(
+                crate::home_scene_paint::header_glow_shape(crate::fixture::id(index), card.min, s),
             );
         }
     } else {
@@ -762,7 +763,7 @@ fn paint_bound_home(
             )
         };
         let rect = if measured {
-            crate::home_capture::snap_measured_card_origin(rect, canvas.dpr)
+            crate::home_scene_paint::snap_measured_card_origin(rect, canvas.dpr)
         } else {
             rect
         };
@@ -832,9 +833,8 @@ fn paint_captured_home_status(
     let x = search.center().x - s;
     let y = search.center().y - s;
     let ink = SpPalette::HIGH_EMPHASIS;
-    let stroke = Stroke::new(2.3 * s, ink);
-    p.circle_stroke(pos2(x, y), 5.4 * s, stroke);
-    p.line_segment([pos2(x + 4.0*s, y + 4.0*s), pos2(x + 7.2*s, y + 7.2*s)], stroke);
+    paint_translucent_top_band(&p, bar, 0.0);
+    paint_home_search_mark(&p, pos2(x, y), 5.4 * s, 2.3 * s, 4.0 * s, 7.2 * s);
     let settings = rect([1050.0, 10.0, 20.0, 20.0]);
     p.text(settings.center(), Align2::CENTER_CENTER, icons::GEAR,
         FontId::proportional(18.0 * s), ink);

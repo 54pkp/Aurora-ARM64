@@ -33,6 +33,8 @@ use super::library::gap15;
 use super::primitives::{self, SpCapsuleStyle, SpTabItem};
 #[path = "gap16_home.rs"]
 pub(super) mod gap16;
+#[path = "home_scene_paint.rs"]
+mod home_scene_paint;
 
 const MAX_BACKDROP_LRU: usize = 6;
 
@@ -497,6 +499,7 @@ fn draw_inner_with_art(
 
     // 2. An empty recent-games strip must not hide independent news/friends/recommendations.
     if model.carousel.is_empty() {
+        clear_home_header_glow(ui.ctx());
         sync_home_backdrop(ui.ctx(), &mut bp.home_backdrop, None);
         if let Some(empty_action) = paint_empty_state(bp, ui, view, top, s, model.installed_ready)
             && action.is_none()
@@ -587,7 +590,7 @@ fn draw_inner_with_art(
     // game Hero for one frame, nor replace it with the first card's art.
     let hero_slot = (backdrop == HomeBackdropStyle::Live && ui.is_enabled()
         && primitives::rect_is_finite(hero.intersect(clip))).then(|| {
-        let painter = ui.painter().clone();
+        let painter = ui.painter().with_clip_rect(hero);
         let slot = painter.add(egui::Shape::Noop);
         (painter, slot)
     });
@@ -595,6 +598,11 @@ fn draw_inner_with_art(
     let show_heading = show_recents_heading(input.odin_recents, model.installed_ready, view.top() - top);
     let odin_resting = ui.is_enabled() && !show_heading;
     let news_heading = news_unit.filter(|_| view.top() - top <= 1.0);
+    let density = ui.ctx().pixels_per_point();
+    let measured_card_rect = |rect| if news_heading.is_some() {
+        home_scene_paint::snap_measured_card_origin(rect, density)
+    } else { rect };
+    let mut measured_header = None;
     if show_heading || news_heading.is_some() {
         paint::line(
             ui.painter(),
@@ -669,7 +677,7 @@ fn draw_inner_with_art(
             let max_glow = if card_layout.is_featured_wide { 0.35 } else { 0.50 };
             let _ = paint_carousel_game_capsule_with_art(
                 ui,
-                card_layout.rect,
+                measured_card_rect(card_layout.rect),
                 card,
                 home_capsule_art(card_layout.is_featured_wide, odin_resting),
                 hit,
@@ -713,7 +721,7 @@ fn draw_inner_with_art(
             };
             let shown = paint_carousel_game_capsule_with_art(
                 ui,
-                art_rect,
+                measured_card_rect(art_rect),
                 card,
                 home_capsule_art(card_layout.is_featured_wide, odin_resting),
                 hit,
@@ -726,6 +734,10 @@ fn draw_inner_with_art(
                 portrait_art,
             );
             if let Some(u) = news_heading.filter(|_| card_layout.is_featured_wide) {
+                // Save the paint anchor only. Final focus is checked again
+                // after the lower regions have registered pointer focus.
+                measured_header = Some((card.app_id,
+                    shown.min + vec2(0.0, if density.is_finite() && density > 0.0 { 1.0 / density } else { 0.0 })));
                 ui.painter().rect_stroke(shown.expand(3.0*u), CornerRadius::ZERO,
                     Stroke::new(2.5*u, Color32::from_white_alpha(118)), StrokeKind::Outside);
                 bp.focus.hide_ring();
@@ -764,14 +776,28 @@ fn draw_inner_with_art(
 
     let tab_top = layout.label_band_rect.bottom() + LOWER_TABS_GAP * s;
     let result = draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, news_unit);
+    let mut glow_bound = false;
     let uri = hero_slot.and_then(|(painter, slot)| {
         let focus = bp.focus.current?;
         let app = model.carousel.iter().find(|card| card.focus_id == focus && card.app_id != 0)?.app_id;
+        let glow = measured_header
+            .filter(|(owner, ..)| *owner == app)
+            .and_then(|(_, origin)| live_header_glow(ui.ctx(), app, origin, super::chrome::home_css_unit(s)));
+        glow_bound = glow.is_some();
         let urls = gap15::hero_urls(ui, portrait_art.map(|(root, rt, _)| (root, rt)), app);
-        paint_focused_home_hero(ui, hero, &urls, |mesh| {
-            painter.set(slot, egui::Shape::mesh(mesh));
-        })
+        let mut shapes = Vec::with_capacity(2);
+        let uri = paint_focused_home_hero(ui, hero, &urls, |mesh| {
+            shapes.push(egui::Shape::mesh(mesh));
+        });
+        shapes.extend(glow);
+        match shapes.len() {
+            0 => {}
+            1 => { painter.set(slot, shapes.pop().expect("one Home backdrop shape")); }
+            _ => { painter.set(slot, egui::Shape::Vec(shapes)); }
+        }
+        uri
     });
+    if !glow_bound { clear_home_header_glow(ui.ctx()); }
     sync_home_backdrop(ui.ctx(), &mut bp.home_backdrop, uri);
     result
 }
@@ -1470,71 +1496,53 @@ fn draw_lower_tabs(
 
 // ---------- Internal Painting Helpers ----------
 
-fn home_cover_uv(tex: egui::Vec2, rect: Rect, visible: Rect) -> Option<Rect> {
-    if !primitives::rect_is_finite(rect) || !primitives::rect_is_finite(visible)
-        || !tex.x.is_finite() || !tex.y.is_finite() || tex.x <= 0.0 || tex.y <= 0.0
-    {
-        return None;
-    }
-    let ta = tex.x / tex.y;
-    let ra = rect.width() / rect.height();
-    let crop = if ta > ra { vec2(ra / ta, 1.0) } else { vec2(1.0, ta / ra) };
-    let uv0 = (egui::Vec2::splat(1.0) - crop) * 0.5;
-    let uv = |point: Pos2| pos2(
-        uv0.x + (point.x - rect.left()) / rect.width() * crop.x,
-        uv0.y + (point.y - rect.top()) / rect.height() * crop.y,
-    );
-    Some(Rect::from_min_max(uv(visible.min), uv(visible.max)))
-}
-
-/// BigArt's relative recents stage (sp.css:328) is viewport-height minus
-/// 50 CSS px, not the art image's (possibly animated) bounds or the footer.
 fn home_big_art_stage_height(viewport_height: f32, scale: f32) -> f32 {
-    if !viewport_height.is_finite() || viewport_height <= 0.0 { return 0.0; }
-    let css = super::chrome::home_css_unit(primitives::sanitize_scale(scale));
-    (viewport_height - 50.0 * css).max(0.0)
+    home_scene_paint::big_art_stage_height(
+        viewport_height, super::chrome::home_css_unit(primitives::sanitize_scale(scale)))
 }
-
-/// Steam BigArt's vertical art mask (sp.css:328; stops expressed top-down).
-/// Both the outer RecentGamesBackgroundContainer and its nested
-/// RecentGamesBackgroundImages layer own this same stage-sized alpha mask
-/// (sp.js:216). Composite their coverage on the true image, not the canvas.
-const HOME_HERO_MASK: [(f32, f32); 4] = [(0.0, 0.85), (0.25, 1.0), (0.8, 1.0), (1.0, 0.0)];
-// The product of two linear ramps is quadratic. With 16 segments the
-// worst linear approximation error is 1/(4*16^2), below one alpha byte
-// even including vertex quantization.
-const HOME_HERO_RAMP_SEGMENTS: usize = 16;
 
 fn home_hero_mesh(texture: egui::load::SizedTexture, rect: Rect, clip: Rect) -> Option<Mesh> {
-    if texture.size.x <= texture.size.y { return None; }
-    let visible = rect.intersect(clip);
-    let uv = home_cover_uv(texture.size, rect, visible)?;
-    let row = |y: f32| uv.top() + (y - visible.top()) / visible.height() * uv.height();
-    let mut mesh = Mesh::with_texture(texture.id);
-    for pair in HOME_HERO_MASK.windows(2) {
-        let [(begin, start), (end, finish)] = [pair[0], pair[1]];
-        let y0 = rect.top() + begin * rect.height();
-        let y1 = rect.top() + end * rect.height();
-        if y1 <= y0 { continue; }
-        let segments = if begin == end || start == finish { 1 } else { HOME_HERO_RAMP_SEGMENTS };
-        for step in 0..segments {
-            let a = y0 + (y1 - y0) * (step as f32 / segments as f32);
-            let b = y0 + (y1 - y0) * ((step + 1) as f32 / segments as f32);
-            let top = a.max(visible.top());
-            let bottom = b.min(visible.bottom());
-            if top >= bottom { continue; }
-            let band = Rect::from_min_max(pos2(visible.left(), top), pos2(visible.right(), bottom));
-            let band_uv = Rect::from_min_max(pos2(uv.left(), row(top)), pos2(uv.right(), row(bottom)));
-            let first = mesh.vertices.len();
-            mesh.add_rect_with_uv(band, band_uv, Color32::WHITE);
-            for vertex in &mut mesh.vertices[first..] {
-                let t = ((vertex.pos.y - y0) / (y1 - y0)).clamp(0.0, 1.0);
-                let single = start + (finish - start) * t;
-                vertex.color = Color32::from_white_alpha((single * single * 255.0).round() as u8);
-            }
-        }
+    home_scene_paint::big_art_mesh(texture.id, texture.size, rect, rect, clip)
+}
+
+/// At most one small derivative. The weak source identifies the currently
+/// decoded bytes without retaining a full-size image or a foreign game's glow.
+#[derive(Clone)]
+struct HomeHeaderGlow {
+    app: AppId,
+    source: std::sync::Weak<egui::ColorImage>,
+    handle: egui::TextureHandle,
+}
+
+fn home_header_glow_cache_id() -> Id {
+    Id::unique("steam-home-header-glow")
+}
+
+fn clear_home_header_glow(ctx: &egui::Context) {
+    ctx.data_mut(|d| { d.remove::<HomeHeaderGlow>(home_header_glow_cache_id()); });
+}
+
+fn live_header_glow(ctx: &egui::Context, app: AppId, origin: Pos2, css: f32) -> Option<egui::Shape> {
+    if app == 0 || !origin.x.is_finite() || !origin.y.is_finite() || !css.is_finite() || css <= 0.0 {
+        return None;
     }
-    (!mesh.vertices.is_empty()).then_some(mesh)
+    let header = art::header(app);
+    let egui::load::ImagePoll::Ready { image } =
+        ctx.try_load_image(&header, egui::load::SizeHint::default()).ok()?
+    else { return None };
+    let id = home_header_glow_cache_id();
+    let source = std::sync::Arc::downgrade(&image);
+    let cached = ctx.data(|d| d.get_temp::<HomeHeaderGlow>(id));
+    let texture = if let Some(cached) = cached.filter(|c| c.app == app && c.source.ptr_eq(&source)) {
+        cached.handle.id()
+    } else {
+        let glow = home_scene_paint::header_glow(image.size, &image.pixels)?;
+        let handle = ctx.load_texture("steam-home-header-glow", glow, egui::TextureOptions::LINEAR);
+        let texture = handle.id();
+        ctx.data_mut(|d| d.insert_temp(id, HomeHeaderGlow { app, source, handle }));
+        texture
+    };
+    Some(home_scene_paint::header_glow_shape(texture, origin, css))
 }
 
 fn home_hero_uri(url: &str, logical_size: egui::Vec2, pixels_per_point: f32) -> String {
@@ -2250,7 +2258,15 @@ fn draw_whats_new_panel(
         let fallback_header = art::header(item.app_id);
         let mut urls: Vec<&str> = item.image_urls.iter().map(String::as_str).collect();
         urls.push(fallback_header.as_str());
-        if !w::paint_cover_first(ui, img_rect, &urls, cr) {
+        let painted = if odin && cr == CornerRadius::ZERO {
+            img_rect.intersect(clip).is_positive()
+                && w::cover_texture_first(ui, img_rect, &urls).is_some_and(|texture|
+                    home_scene_paint::paint_news_art(
+                        &p.with_clip_rect(clip), img_rect, texture.id, texture.size))
+        } else {
+            w::paint_cover_first(ui, img_rect, &urls, cr)
+        };
+        if !painted {
             paint_art_placeholder(ui.painter(), img_rect, cr);
         }
 
