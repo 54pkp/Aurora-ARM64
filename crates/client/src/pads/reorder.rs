@@ -1328,6 +1328,7 @@ mod tests {
         // Player holds A + stick + trigger + touchpad.
         let held = LauncherPadSample {
             id: 7,
+            glyph_family: None,
             buttons: 0x1000,
             misc: true,
             lx: 0.95,
