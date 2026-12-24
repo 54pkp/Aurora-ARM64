@@ -190,50 +190,11 @@ pub(crate) fn paint_switch_thumb(p: &Painter, thumb: Option<(Pos2, f32)>, fill: 
     }
 }
 
-/// Appearance only: no radio identity, association state, or raw reading
-/// crosses the painter boundary. These are the local scan's existing bins,
-/// not an inference about any captured peer or the reference device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PeerSignal {
-    Unknown,
-    Low,
-    Medium,
-    High,
-}
-
-impl PeerSignal {
-    pub(crate) fn from_scan_percent(percent: u8) -> Self {
-        match percent {
-            1..=39 => Self::Low,
-            40..=69 => Self::Medium,
-            70..=100 => Self::High,
-            // The scan also uses zero when SIGNAL is absent or unparseable.
-            // It cannot establish a measured weak or disconnected network.
-            _ => Self::Unknown,
-        }
-    }
-
-    fn treatment(self, ink: Color32) -> (Color32, Option<usize>) {
-        match self {
-            Self::Unknown => {
-                let [r, g, b, a] = ink.to_srgba_unmultiplied();
-                // Preserve the recorded neutral silhouette (64/255 for
-                // opaque ink). Mute the center as well as all three arcs.
-                let alpha = ((u16::from(a) + 2) / 4) as u8;
-                (Color32::from_rgba_unmultiplied(r, g, b, alpha), None)
-            }
-            Self::Low => (ink, Some(1)),
-            Self::Medium => (ink, Some(2)),
-            Self::High => (ink, Some(3)),
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct PeerGlyphs {
     pub(crate) security: Option<Rect>,
     pub(crate) signal: Rect,
-    pub(crate) strength: PeerSignal,
+    pub(crate) strength_bands: Option<usize>,
     pub(crate) signal_ink: Color32,
     pub(crate) row_surface: Color32,
 }
@@ -243,8 +204,7 @@ impl PeerGlyphs {
         if let Some(security) = self.security {
             paint_lock(p, security, SpPalette::GREYNEUTRAL_10, self.row_surface);
         }
-        let (ink, bands) = self.strength.treatment(self.signal_ink);
-        paint_wireless_geometry(p, self.signal, ink, bands);
+        paint_wireless_geometry(p, self.signal, self.signal_ink, self.strength_bands);
     }
 }
 
@@ -393,85 +353,6 @@ fn paint_lock(p: &Painter, rect: Rect, ink: Color32, surface: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn peer_scan_strength_becomes_only_a_bounded_visual_tier() {
-        for (sample, tier) in [
-            (0, PeerSignal::Unknown),
-            (1, PeerSignal::Low),
-            (39, PeerSignal::Low),
-            (40, PeerSignal::Medium),
-            (69, PeerSignal::Medium),
-            (70, PeerSignal::High),
-            (100, PeerSignal::High),
-            (101, PeerSignal::Unknown),
-            (255, PeerSignal::Unknown),
-        ] {
-            assert_eq!(PeerSignal::from_scan_percent(sample), tier);
-        }
-    }
-
-    #[test]
-    fn peer_unknown_mutes_the_center_and_arcs_without_moving_any_path() {
-        use egui::epaint::ColorMode;
-
-        let ctx = egui::Context::default();
-        let slot = Rect::from_min_size(pos2(10.0, 8.0), vec2(24.0, 24.0));
-        let ink = SpPalette::FIELD_LABEL;
-        let [r, g, b, _] = ink.to_array();
-        let neutral = Color32::from_rgba_unmultiplied(r, g, b, 64);
-        let paint_paths = |strength| {
-            let mut out = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(80.0, 64.0))),
-                    ..Default::default()
-                },
-                |ui| {
-                    PeerGlyphs {
-                        security: None,
-                        signal: slot,
-                        strength,
-                        signal_ink: ink,
-                        row_surface: SpPalette::GREYNEUTRAL_6,
-                    }
-                    .paint(ui.painter());
-                },
-            );
-            out.textures_delta.clear();
-            out.shapes
-                .into_iter()
-                .filter_map(|item| match item.shape {
-                    egui::Shape::Path(path) => Some(path),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-
-        let unknown = paint_paths(PeerSignal::Unknown);
-        assert_eq!(unknown.len(), 4);
-        assert_eq!(unknown[0].fill, neutral);
-        assert!(unknown[1..]
-            .iter()
-            .all(|arc| arc.stroke.color == ColorMode::Solid(neutral)));
-
-        for (tier, lit_arcs) in [
-            (PeerSignal::Low, 1),
-            (PeerSignal::Medium, 2),
-            (PeerSignal::High, 3),
-        ] {
-            let paths = paint_paths(tier);
-            assert_eq!(paths.len(), unknown.len());
-            assert_eq!(paths[0].fill, ink);
-            for (i, (path, reference)) in paths.iter().zip(&unknown).enumerate() {
-                assert_eq!(path.points, reference.points);
-                assert_eq!(path.stroke.width, reference.stroke.width);
-                if i > 0 {
-                    let expected = if i <= lit_arcs { ink } else { ink.gamma_multiply(0.25) };
-                    assert_eq!(path.stroke.color, ColorMode::Solid(expected));
-                }
-            }
-        }
-    }
 
     #[test]
     fn measured_launcher_density_respects_compact_fonts_zoom_and_touch() {

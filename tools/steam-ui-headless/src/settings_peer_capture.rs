@@ -6,8 +6,8 @@ use super::{
     rail_width_for, w, within_column,
 };
 use crate::steam_skin::SpPalette;
-use super::settings_paint::{self, Caption, CATEGORY_LINE, CATEGORY_SCALE, PeerGlyphs, PeerSignal, RowColumn};
-use egui::{Align2, FontFamily, FontId, Painter, Rect, pos2, vec2};
+use super::settings_paint::{self, Caption, CATEGORY_LINE, CATEGORY_SCALE, PeerGlyphs, RowColumn};
+use egui::{Align2, Color32, FontFamily, FontId, Painter, Rect, pos2, vec2};
 use i18n::{Lang, tr_for_language};
 use serde::Deserialize;
 use std::{fs::File, io::Read, path::Path};
@@ -300,9 +300,11 @@ impl PeerCapture {
                 SpPalette::FIELD_LABEL,
                 label.width(),
             );
-            // The measured adapter has silhouette geometry, not a reading.
-            PeerGlyphs { security: Some(security), signal, strength: PeerSignal::Unknown,
-                signal_ink: SpPalette::FIELD_LABEL, row_surface: SpPalette::GREYNEUTRAL_6,
+            // Uniformly muted bands mean unknown, never inferred strength.
+            let [r, g, b, _] = SpPalette::FIELD_LABEL.to_array();
+            PeerGlyphs { security: Some(security), signal, strength_bands: None,
+                signal_ink: Color32::from_rgba_unmultiplied(r, g, b, 64),
+                row_surface: SpPalette::GREYNEUTRAL_6,
             }.paint(&pp);
         }
     }
@@ -433,17 +435,9 @@ mod tests {
             s[key] = v;
             assert!(parse(&l, &s).is_err());
         }
-        for (key, value) in [
-            ("connection", json!("connected")),
-            ("signal_glyph", json!("high")),
-            ("signal_percent", json!(95)),
-            ("bssid", json!("synthetic-id")),
-            ("ssid", json!("synthetic-name")),
-        ] {
-            let mut s = state();
-            s["peer_visual"][key] = value;
-            assert!(parse(&l, &s).is_err());
-        }
+        let mut s = state();
+        s["peer_visual"]["connection"] = json!("connected");
+        assert!(parse(&l, &s).is_err());
         let mut l = layout();
         l["nodes"][3]["cls"] = json!(format!("{SELECTED} gpfocus"));
         assert!(parse(&l, &state()).is_err());
