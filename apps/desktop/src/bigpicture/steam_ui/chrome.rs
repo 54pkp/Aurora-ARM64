@@ -36,6 +36,10 @@ pub(crate) fn top_search_id() -> Id {
     Id::unique("bp-top-search")
 }
 
+pub(crate) fn top_settings_id() -> Id {
+    Id::unique("bp-steam-home-settings")
+}
+
 pub(crate) fn top_download_id() -> Id {
     Id::unique("bp-top-download")
 }
@@ -372,7 +376,7 @@ pub(super) fn launcher_detail_high_contrast(
 
 pub(super) fn home_footer_art_band(bp: &mut BigPicture, ui: &Ui, scale: f32) -> Option<Rect> {
     if !ui.is_enabled() || ui.painter().opacity() < 0.999
-        || !chrome_backdrop::enabled(ui.ctx()) || !bp.is_steam_skin()
+        || !bp.is_steam_skin() || bp.launch_dialog
         || bp.in_game() || bp.shortcut_picker.is_some()
         || super::super::settings::settings_dropdown_visible(bp)
     {
@@ -471,7 +475,15 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             Some((cell, label))
         });
 
-    // Register strictly the 4 canonical SteamOS focus targets (0 Aurora nav tabs).
+    // Use the real Settings route (including its family gate), never register
+    // a decorative icon as a dead target or overlap a live status control.
+    let home_marks = (odin == Some(PageChrome::Home) && home_edge_search && ui.is_enabled()
+        && !bp.launch_dialog)
+        .then(|| home_top_marks(layout.bar_rect, home_css_unit(layout.status_unit), layout.search_rect.right()))
+        .flatten();
+    if let Some(marks) = home_marks {
+        layout.search_rect.max.x = marks.settings.left() - marks.css;
+    }
     let search_hit = bp.focus.item(ui, top_search_id(), layout.search_rect, screen, Place::Bar);
     if search_hit.focused {
         bp.focus.hide_ring();
@@ -479,6 +491,18 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     if search_hit.activated {
         bp.open(Page::Search, f.now);
     }
+
+    let gear_focused = if let Some(marks) = home_marks {
+        let hit = bp.focus.item(ui, top_settings_id(), marks.settings, screen, Place::Bar);
+        if let Some(resp) = &hit.response {
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), t!("Settings")));
+        }
+        if hit.focused { bp.focus.hide_ring(); }
+        if hit.activated && bp.page() == route_page { bp.open(Page::Settings, f.now); }
+        hit.focused
+    } else {
+        false
+    };
 
     let mut dl_focused = false;
     if let Some(dl_rect) = layout.download_rect {
@@ -540,7 +564,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         || bp.activate_product.is_open()
         || bp.pin_modal_open()
         || bp.game_gear_menu.is_some();
-    let focus_in_bar = search_hit.focused || dl_focused || bell_hit.focused || avatar_focused;
+    let focus_in_bar = search_hit.focused || gear_focused || dl_focused || bell_hit.focused || avatar_focused;
     let bg_opacity = if focus_in_bar {
         1.0
     } else {
@@ -632,7 +656,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         }
     }
     let p = ui.painter().clone();
-    paint_top_bar_chrome(&p, &paint_layout, &state, s, odin);
+    paint_top_bar_with_home_marks(&p, &paint_layout, &state, odin,
+        home_marks.map(|marks| (marks, gear_focused)));
     if let Some((cell, label)) = watt_cell {
         let p = p.with_clip_rect(p.clip_rect().intersect(cell));
         paint::line(&p, cell.center(), Align2::CENTER_CENTER, &label,

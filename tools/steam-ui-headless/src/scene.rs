@@ -227,8 +227,11 @@ impl Scene {
                         // later backdrop pass samples this composited layer.
                         let news = snapshot_rect(screen, canvas, [38.0, 732.5, 1277.5, 418.0]);
                         let [w, h] = textures[index].size();
-                        crate::home_scene_paint::paint_news_art(
-                            &p.with_clip_rect(screen), news, crate::fixture::id(index),
+                        let footer = Rect::from_min_max(page_body.left_bottom(), screen.max);
+                        let material = home_scene_paint::footer_material_painter(
+                            &p.with_clip_rect(page_body), Some(footer), news);
+                        home_scene_paint::paint_news_art(
+                            &material, news, crate::fixture::id(index),
                             vec2(w as f32, h as f32),
                         );
                     }
@@ -333,7 +336,23 @@ impl Scene {
             if measured_home {
                 // The captured Home is at scroll zero: continuous artwork
                 // attenuation through the 40pt chrome, not a 40pt black strip.
-                paint_captured_home_status(p, screen, canvas, avatar);
+                let s = snapshot_scale(canvas);
+                layout.bar_rect = snapshot_rect(screen, canvas, [0.0, 0.0, 1353.5, 40.0]);
+                let marks = home_top_marks(layout.bar_rect, s, layout.bar_rect.right());
+                // Only stable control inputs are bound; device, notification
+                // and account presence values remain unknown in this snapshot.
+                withhold_unverified_settings_status(&mut state, &mut layout);
+                state.bg_opacity = 0.0;
+                layout.search_rect = Rect::NOTHING;
+                layout.bell_rect = Rect::NOTHING;
+                layout.avatar_rect = Rect::NOTHING;
+                let header = p.with_clip_rect(layout.bar_rect);
+                paint_top_bar_with_home_marks(&header, &layout, &state, chrome,
+                    marks.map(|marks| (marks, false)));
+                if let Some(avatar) = avatar {
+                    image_cover(&header, snapshot_rect(screen, canvas, [1301.5, 4.0, 32.0, 32.0]),
+                        crate::fixture::AVATAR_INDEX, avatar.size());
+                }
             } else {
                 paint_top_bar_chrome(
                     &p.with_clip_rect(layout.bar_rect),
@@ -913,30 +932,6 @@ fn paint_captured_home_labels(p: &Painter, screen: Rect, canvas: CaptureCanvas, 
         let cell = snapshot_rect(screen, canvas, [x, 682.0, 96.0, 26.0]);
         paint::line(p, cell.left_center(), Align2::LEFT_CENTER, label,
             w::font_semibold(12.5 * s), SpPalette::FIELD_LABEL, cell.width());
-    }
-}
-
-fn paint_captured_home_status(
-    p: &Painter, screen: Rect, canvas: CaptureCanvas, avatar: Option<&crate::FixtureTexture>,
-) {
-    // Observed stable control cells, not observed device values. Unknown
-    // network/charging/download and time remain absent, not synthetic status.
-    let rect = |r| snapshot_rect(screen, canvas, r);
-    let bar = rect([0.0, 0.0, 1353.5, 40.0]);
-    let p = p.with_clip_rect(bar);
-    let search = rect([1014.0, 11.0, 18.0, 18.0]);
-    let s = snapshot_scale(canvas);
-    let x = search.center().x - s;
-    let y = search.center().y - s;
-    let ink = SpPalette::HIGH_EMPHASIS;
-    paint_translucent_top_band(&p, bar, 0.0);
-    paint_home_search_mark(&p, pos2(x, y), 5.4 * s, 2.3 * s, 4.0 * s, 7.2 * s);
-    let settings = rect([1050.0, 10.0, 20.0, 20.0]);
-    p.text(settings.center(), Align2::CENTER_CENTER, icons::GEAR,
-        FontId::proportional(18.0 * s), ink);
-    if let Some(avatar) = avatar {
-        image_cover(&p, rect([1301.5, 4.0, 32.0, 32.0]),
-            crate::fixture::AVATAR_INDEX, avatar.size());
     }
 }
 

@@ -200,6 +200,37 @@ pub(crate) fn footer_art_clip(page: Rect, bar: Rect) -> Option<Rect> {
     } else { None }
 }
 
+// Enlarge only the paint of a material intersecting the adjacent reserved
+// band. Focus, text, hit testing, scrolling and source selection stay with
+// the original page clip and may not inherit this painter.
+pub(crate) fn footer_material_painter(p: &Painter, footer: Option<Rect>, art: Rect) -> Painter {
+    let Some(extended) = footer.filter(|bar| art.is_finite() && art.intersect(*bar).is_positive())
+        .and_then(|bar| footer_art_clip(p.clip_rect(), bar))
+    else { return p.clone(); };
+    let mut paint_only = p.clone();
+    paint_only.set_clip_rect(extended);
+    paint_only
+}
+
+// The product can sample the real Store tile it painted, even when no
+// current campaign image is available. This does not claim seasonal parity.
+pub(crate) fn paint_store_underlay(p: &Painter, rect: Rect) {
+    if !rect.is_finite() || !rect.is_positive() || !rect.intersect(p.clip_rect()).is_positive() {
+        return;
+    }
+    let mut mesh = Mesh::default();
+    let left = Color32::from_rgb(24, 48, 65);
+    let right = Color32::from_rgb(17, 31, 49);
+    mesh.colored_vertex(rect.left_top(), left);
+    mesh.colored_vertex(rect.right_top(), right);
+    mesh.colored_vertex(rect.right_bottom(), right);
+    mesh.colored_vertex(rect.left_bottom(), left);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.add(mesh);
+    record_footer_underlay(p, rect);
+}
+
 pub(crate) const FOOTER_BLOCK: usize = 8;
 pub(crate) const MAX_FOOTER_RADIUS: i32 = 96;
 
@@ -320,6 +351,27 @@ pub(crate) fn sample_color_pixels(size: [usize; 2], pixels: &[Color32], uv: Pos2
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_underlay_entirely_below_body_is_eligible_only_when_painted_in_footer() {
+        let ctx = egui::Context::default();
+        let page = Rect::from_min_max(pos2(0.0, 40.0), pos2(220.0, 120.0));
+        let bar = Rect::from_min_max(page.left_bottom(), pos2(220.0, 160.0));
+        let store = Rect::from_min_max(pos2(10.0, 130.0), pos2(210.0, 220.0));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let body = ui.painter().with_clip_rect(page);
+            paint_store_underlay(&body, store);
+            assert!(!footer_underlay_present(&body, bar));
+            let extended = footer_material_painter(&body, Some(bar), store);
+            paint_store_underlay(&extended, store);
+            assert!(footer_underlay_present(&body, bar));
+            assert_eq!(body.clip_rect(), page);
+            assert_eq!(extended.clip_rect().bottom(), bar.bottom());
+            let distant = bar.translate(vec2(0.0, 100.0));
+            assert_eq!(footer_material_painter(&body, Some(distant), store).clip_rect(), page);
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn footer_image_extension_is_paint_only_and_requires_adjacent_reserved_geometry() {

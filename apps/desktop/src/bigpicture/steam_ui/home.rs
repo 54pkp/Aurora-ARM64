@@ -1422,7 +1422,7 @@ fn draw_lower_tabs(
         bp.steam_home_navigation.news_anchor = Some(gap16::anchor(tab_bar_top, top, u));
         let banner = Rect::from_min_size(pos2(content_left, tab_bar_rect.bottom()+g.tab_gap),
             vec2(content_w,g.banner_h));
-        if paint_news_store_entry(bp, ui, banner, feed_clip, u) && action.is_none() {
+        if paint_news_store_entry(bp, ui, banner, feed_clip, u, s) && action.is_none() {
             action = Some(HomeAction::OpenStore);
         }
         panel_top = banner.bottom()+g.row_gap;
@@ -2039,16 +2039,19 @@ fn paint_news_entry_border(p: &Painter, rect: Rect, clip: Rect, u: f32, focused:
 /// Steam's campaign capture leads to the store, not to a library announcement.
 /// Aurora has no trusted live seasonal banner field: use a clearly labeled native
 /// store surface rather than claiming a sale or borrowing a game's event artwork.
-fn paint_news_store_entry(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, u: f32) -> bool {
+fn paint_news_store_entry(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, u: f32, scale: f32) -> bool {
     let id = news_store_id();
     let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
     if let Some(resp) = &hit.response {
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), t!("Store")));
     }
+    let p = ui.painter().with_clip_rect(clip);
+    let footer = super::chrome::home_footer_art_band(bp, ui, scale);
+    let material = home_scene_paint::footer_material_painter(&p, footer, rect);
+    // The Store tile can begin below the content clip yet contribute real
+    // pixels to glass. Its icon, text and hit remain clipped to the page.
+    home_scene_paint::paint_store_underlay(&material, rect);
     if rect.intersect(clip).is_positive() {
-        let p = ui.painter().with_clip_rect(clip);
-        primitives::sp_horizontal_gradient(&p, rect, CornerRadius::ZERO,
-            Color32::from_rgb(24,48,65), Color32::from_rgb(17,31,49));
         let ink = SpPalette::HIGH_EMPHASIS;
         p.text(rect.center()-vec2(0.0,28.0*u), Align2::CENTER_CENTER, icons::STOREFRONT,
             w::font(54.0*u), ink);
@@ -2212,6 +2215,11 @@ fn draw_whats_new_panel(
         );
     }
 
+    let footer = if odin && cr == CornerRadius::ZERO {
+        super::chrome::home_footer_art_band(bp, ui, s)
+    } else {
+        None
+    };
     let scroll_x = bp.scroller("steam-home-news").pos;
     let mut action = None;
     for (i, item) in model.news.iter().enumerate() {
@@ -2235,10 +2243,14 @@ fn draw_whats_new_panel(
         if rect.right() < clip.left() - 40.0 * s || rect.left() > clip.right() + 40.0 * s {
             continue;
         }
-        // A long continuation can take the entire story row off screen. Keep
-        // registering focus for navigation, but do not fetch or paint hidden art.
+        // A hidden story still registers focus. Its image can be fetched
+        // only if visible on the page or beneath the real translucent band.
         let whole_story = Rect::from_min_max(pos2(rect.left(), rect.top() - date_h), rect.max);
-        if odin && !whole_story.expand(5.0 * s).intersect(clip).is_positive() {
+        let image = Rect::from_min_size(rect.min, vec2(rect.width(), img_h.max(1.0)));
+        let footer_visible = footer.is_some_and(|bar| {
+            image.intersect(bar).is_positive() && home_scene_paint::footer_art_clip(clip, bar).is_some()
+        });
+        if odin && !footer_visible && !whole_story.expand(5.0 * s).intersect(clip).is_positive() {
             if hit.focused { bp.focus.hide_ring(); }
             continue;
         }
@@ -2258,17 +2270,10 @@ fn draw_whats_new_panel(
         let fallback_header = art::header(item.app_id);
         let mut urls: Vec<&str> = item.image_urls.iter().map(String::as_str).collect();
         urls.push(fallback_header.as_str());
-        let mut news_painter = p.with_clip_rect(clip);
-        if odin && cr == CornerRadius::ZERO
-            && let Some(footer) = super::chrome::home_footer_art_band(bp, ui, s)
-            && let Some(extended) = home_scene_paint::footer_art_clip(news_painter.clip_rect(), footer)
-        {
-            // Only the real image extends under the chrome; all inputs, titles
-            // and focus remain on their original content clip.
-            news_painter.set_clip_rect(extended);
-        }
+        let news_body = p.with_clip_rect(clip);
+        let news_painter = home_scene_paint::footer_material_painter(&news_body, footer, img_rect);
         let painted = if odin && cr == CornerRadius::ZERO {
-            img_rect.intersect(clip).is_positive()
+            img_rect.intersect(news_painter.clip_rect()).is_positive()
                 && w::cover_texture_first(ui, img_rect, &urls).is_some_and(|texture|
                     home_scene_paint::paint_news_art(
                         &news_painter, img_rect, texture.id, texture.size))

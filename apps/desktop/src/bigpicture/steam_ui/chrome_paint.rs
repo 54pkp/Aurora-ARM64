@@ -408,6 +408,61 @@ fn paint_home_search_mark(
     );
 }
 
+// Stable Home controls share ink and spacing; callers reserve the actual
+// live status cells first and pass only the remaining usable interval.
+#[derive(Clone, Copy)]
+struct HomeTopMarks {
+    search: Rect,
+    settings: Rect,
+    css: f32,
+}
+
+fn home_top_marks(bar: Rect, css: f32, available_right: f32) -> Option<HomeTopMarks> {
+    if !bar.is_finite() || !bar.is_positive() || !css.is_finite() || css <= 0.0
+        || !available_right.is_finite() || bar.height() < 36.0 * css
+    {
+        return None;
+    }
+    let gear_x = (bar.right() - 293.5 * css).min(available_right - 21.0 * css);
+    let search_x = gear_x - 37.0 * css;
+    if search_x - 20.0 * css < bar.left() { return None; }
+    let y = bar.center().y;
+    Some(HomeTopMarks {
+        search: Rect::from_center_size(pos2(search_x, y), vec2(18.0, 18.0) * css),
+        settings: Rect::from_center_size(pos2(gear_x, y), vec2(36.0, 36.0) * css),
+        css,
+    })
+}
+
+fn paint_home_top_search(p: &Painter, marks: HomeTopMarks) {
+    let s = marks.css;
+    paint_home_search_mark(p, marks.search.center() - vec2(s, s),
+        5.4 * s, 2.3 * s, 4.0 * s, 7.2 * s);
+}
+
+fn paint_home_top_settings(p: &Painter, marks: HomeTopMarks, focused: bool) {
+    if focused {
+        p.rect_filled(marks.settings, primitives::corner_radius(4.0 * marks.css), SpPalette::FOCUS_BG);
+    }
+    p.text(marks.settings.center(), Align2::CENTER_CENTER, icons::GEAR,
+        FontId::proportional(18.0 * marks.css),
+        if focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS });
+}
+
+#[cfg(test)]
+#[test]
+fn home_top_controls_keep_known_positions_and_reserve_live_status_space() {
+    let bar = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.5, 40.0));
+    let marks = home_top_marks(bar, 1.0, bar.right()).unwrap();
+    assert_eq!(marks.search.center(), pos2(1023.0, 20.0));
+    assert_eq!(marks.settings.center(), pos2(1060.0, 20.0));
+    let busy = home_top_marks(bar, 1.0, 620.0).unwrap();
+    assert!(busy.settings.right() < 620.0);
+    assert!(busy.search.right() < busy.settings.left());
+    assert!(home_top_marks(bar, 1.0, 70.0).is_none());
+    assert!(home_top_marks(bar, f32::NAN, bar.right()).is_none());
+}
+
 /// Pure painter for the SteamOS `40px` Top Bar.
 fn paint_top_bar_chrome(
     p: &Painter,
@@ -415,6 +470,16 @@ fn paint_top_bar_chrome(
     state: &TopBarState<'_>,
     _scale: f32,
     odin: Option<PageChrome>,
+) {
+    paint_top_bar_with_home_marks(p, layout, state, odin, None);
+}
+
+fn paint_top_bar_with_home_marks(
+    p: &Painter,
+    layout: &TopBarLayout,
+    state: &TopBarState<'_>,
+    odin: Option<PageChrome>,
+    home_marks: Option<(HomeTopMarks, bool)>,
 ) {
     if !primitives::rect_is_finite(layout.bar_rect) {
         return;
@@ -436,8 +501,11 @@ fn paint_top_bar_chrome(
         paint_translucent_top_band(p, layout.bar_rect, state.bg_opacity);
     }
 
-    // 2. Left Search / Title container.
-    if layout.search_rect.is_positive() && odin_home
+    // 2. Left Search / Title container and uncovered Home Settings shortcut.
+    let home_marks = home_marks.filter(|_| odin_home);
+    if let Some((marks, _)) = home_marks.filter(|_| !state.search_focused && state.page_title.is_none()) {
+        paint_home_top_search(p, marks);
+    } else if layout.search_rect.is_positive() && odin_home
         && !state.search_focused && state.page_title.is_none()
     {
         let slot = layout.search_rect;
@@ -456,6 +524,10 @@ fn paint_top_bar_chrome(
             state.home_edge_search,
             odin == Some(PageChrome::Library),
         );
+    }
+
+    if let Some((marks, focused)) = home_marks {
+        paint_home_top_settings(p, marks, focused);
     }
 
     // 3. Optional Download progress capsule.

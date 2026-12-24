@@ -77,7 +77,7 @@ use input::{Device, PadEvent, Press};
 use model::{AppId, ChatRoomId, GroupChatId, SteamId};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
-use steam_ui::chrome::{top_avatar_id, top_bell_id, top_download_id, top_search_id};
+use steam_ui::chrome::{top_avatar_id, top_bell_id, top_download_id, top_search_id, top_settings_id};
 use ui::{Theme, icons, widgets as w};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -5052,6 +5052,7 @@ fn is_bar_id(id: Id) -> bool {
         || id == top_avatar_id()
         || id == top_search_id()
         || id == top_download_id()
+        || id == top_settings_id()
         || id == clock_sync_now_id()
 }
 
