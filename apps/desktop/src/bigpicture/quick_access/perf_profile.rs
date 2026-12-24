@@ -19,6 +19,10 @@ use super::super::steam_skin_panels::SteamSkinPalette;
 use super::super::system::armada_power::{
     self, ArmadaPowerError, ArmadaPowerProfile, ArmadaPowerTelemetry, ArgvCommand,
 };
+use super::super::system::panel_refresh::{
+    self, OdinRefreshRate, PanelRefreshError, PanelRefreshReceipt, PanelRefreshRequest,
+    PanelRefreshScope,
+};
 use super::{
     DrawerRows, Frame, Step, game_name, paint, qa_button, qa_caption, qa_choice, qa_id, qa_tile,
     qa_notch_slider, qa_perf_reset, qa_steam_perf_notches, qa_steam_perf_preset, qa_toggle, stepped,
@@ -43,9 +47,8 @@ use model::AppId;
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
-#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use ui::{icons, widgets as w};
@@ -525,6 +528,104 @@ fn armada_target(profile: PerformanceProfile) -> ArmadaPowerProfile {
     profile.armada_power_profile.map(armada_from_preset).unwrap_or_default()
 }
 
+pub(super) const fn panel_refresh_request_from_target(target: RefreshTarget) -> PanelRefreshRequest {
+    match target {
+        RefreshTarget::Auto => PanelRefreshRequest::Auto,
+        RefreshTarget::Hz60 => PanelRefreshRequest::Explicit(OdinRefreshRate::Hz60),
+        RefreshTarget::Hz120 => PanelRefreshRequest::Explicit(OdinRefreshRate::Hz120),
+    }
+}
+
+pub(super) const fn panel_refresh_scope_from_profile(scope: ProfileScope) -> PanelRefreshScope {
+    match scope {
+        ProfileScope::Global => PanelRefreshScope::Global,
+        ProfileScope::PerGame(id) => PanelRefreshScope::PerGame(id),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PanelRefreshSyncPlan {
+    pub(super) scope: PanelRefreshScope,
+    pub(super) request: PanelRefreshRequest,
+    pub(super) apply_hardware: bool,
+}
+
+pub(super) fn plan_refresh_target_sync(
+    scope: ProfileScope,
+    target: RefreshTarget,
+    active_app: Option<AppId>,
+    running: Option<AppId>,
+) -> PanelRefreshSyncPlan {
+    PanelRefreshSyncPlan {
+        scope: panel_refresh_scope_from_profile(scope),
+        request: panel_refresh_request_from_target(target),
+        apply_hardware: pre_launch_target(active_app, running).is_none(),
+    }
+}
+
+fn plan_scope_refresh_sync(
+    before_scope: ProfileScope,
+    before_target: RefreshTarget,
+    after_scope: ProfileScope,
+    after_target: RefreshTarget,
+    active_app: Option<AppId>,
+    running: Option<AppId>,
+    edit: ScopeEdit,
+) -> Option<PanelRefreshSyncPlan> {
+    let live = pre_launch_target(active_app, running).is_none();
+    match edit {
+        ScopeEdit::PerGame(false) => {
+            let ProfileScope::PerGame(app_id) = before_scope else {
+                return None;
+            };
+            if before_target == RefreshTarget::Auto {
+                return None;
+            }
+            Some(PanelRefreshSyncPlan {
+                scope: PanelRefreshScope::PerGame(app_id),
+                request: PanelRefreshRequest::Auto,
+                apply_hardware: live && before_target != after_target,
+            })
+        }
+        ScopeEdit::PerGame(true) => {
+            let ProfileScope::PerGame(app_id) = after_scope else {
+                return None;
+            };
+            if after_target == RefreshTarget::Auto {
+                return None;
+            }
+            Some(PanelRefreshSyncPlan {
+                scope: PanelRefreshScope::PerGame(app_id),
+                request: panel_refresh_request_from_target(after_target),
+                apply_hardware: live && before_target != after_target,
+            })
+        }
+        ScopeEdit::Reset => {
+            if before_target == RefreshTarget::Auto {
+                return None;
+            }
+            Some(PanelRefreshSyncPlan {
+                scope: panel_refresh_scope_from_profile(before_scope),
+                request: PanelRefreshRequest::Auto,
+                apply_hardware: live,
+            })
+        }
+    }
+}
+
+fn format_refresh_error_note(err: &PanelRefreshError) -> String {
+    match err {
+        PanelRefreshError::PersistFailed(_) | PanelRefreshError::StoreLockPoisoned => {
+            t!("Could not save the display refresh rate.").to_owned()
+        }
+        PanelRefreshError::InvalidAppId
+        | PanelRefreshError::ApplyFailed(_)
+        | PanelRefreshError::ReadbackMismatch { .. } => {
+            t!("Hardware did not confirm the requested performance settings.").to_owned()
+        }
+    }
+}
+
 /// Mutate the saved scope first. Only the resulting effective profile describes
 /// the hardware target. A pre-launch edit still persists but never touches the device.
 fn edit_scope(
@@ -741,6 +842,11 @@ pub(super) struct Panel {
     armada_telemetry: Option<ArmadaPowerTelemetry>,
     armada_apply_pending: Option<(ArmadaPowerProfile, oneshot::Receiver<(bool, Option<ArmadaPowerTelemetry>)>)>,
     armada_unconfirmed: Option<ArmadaPowerProfile>,
+    refresh_write_seq: Arc<AtomicU64>,
+    refresh_apply_pending: Option<oneshot::Receiver<Result<PanelRefreshReceipt, PanelRefreshError>>>,
+    #[cfg(test)]
+    refresh_receipt: Option<PanelRefreshReceipt>,
+    refresh_error: Option<PanelRefreshError>,
     #[cfg(target_os = "linux")]
     armada_write_lock: Arc<Mutex<()>>,
     #[cfg(target_os = "linux")]
@@ -808,6 +914,13 @@ impl Panel {
         self.armada_telemetry = None;
         self.armada_apply_pending = None;
         self.armada_unconfirmed = None;
+        self.refresh_write_seq.fetch_add(1, Ordering::SeqCst);
+        self.refresh_apply_pending = None;
+        #[cfg(test)]
+        {
+            self.refresh_receipt = None;
+        }
+        self.refresh_error = None;
         #[cfg(target_os = "linux")]
         {
             self.armada_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -852,6 +965,7 @@ impl Panel {
                 self.armada_tweaks_active = false;
             }
             self.save_error = false;
+            self.refresh_error = None;
             #[cfg(test)]
             self.sync_active_override(normalized);
             true
@@ -919,6 +1033,29 @@ impl Panel {
         }
     }
 
+    fn accept_refresh_reply(&mut self, reply: Result<PanelRefreshReceipt, PanelRefreshError>) {
+        match reply {
+            Ok(receipt) => {
+                tracing::info!(
+                    target: "aurora-perf",
+                    target_hz = receipt.target.as_hz(),
+                    observed_hz = ?receipt.observed_live.map(OdinRefreshRate::as_hz),
+                    persisted = receipt.persisted,
+                    "panel refresh change confirmed"
+                );
+                #[cfg(test)]
+                {
+                    self.refresh_receipt = Some(receipt);
+                }
+                self.refresh_error = None;
+            }
+            Err(err) => {
+                tracing::warn!(target: "aurora-perf", error = %err, "panel refresh change failed");
+                self.refresh_error = Some(err);
+            }
+        }
+    }
+
     fn poll_background(&mut self) {
         self.poll_store_load();
         if let Some(rx) = self.armada_pending.as_mut() {
@@ -946,6 +1083,19 @@ impl Panel {
                 self.armada_checked = Some(Instant::now());
                 self.accept_armada_sample(sample);
                 self.armada_unconfirmed = (!confirmed).then_some(expected);
+            }
+        }
+        if let Some(rx) = self.refresh_apply_pending.as_mut() {
+            let receipt = match rx.try_recv() {
+                Ok(reply) => Some(reply),
+                Err(oneshot::error::TryRecvError::Closed) => Some(Err(
+                    PanelRefreshError::ApplyFailed("panel refresh worker cancelled"),
+                )),
+                Err(oneshot::error::TryRecvError::Empty) => None,
+            };
+            if let Some(reply) = receipt {
+                self.refresh_apply_pending = None;
+                self.accept_refresh_reply(reply);
             }
         }
         let (failed, succeeded) = self.saver.poll_status();
@@ -1171,6 +1321,45 @@ impl Panel {
         }
     }
 
+    fn apply_panel_refresh(
+        &mut self,
+        plan: PanelRefreshSyncPlan,
+        isolated: bool,
+        frame: &Frame<'_>,
+        ctx: egui::Context,
+    ) {
+        if isolated || client::store::preview_root().is_some() {
+            return;
+        }
+        self.refresh_error = None;
+        let seq = Arc::clone(&self.refresh_write_seq);
+        let ticket = seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        let (tx, rx) = oneshot::channel();
+        self.refresh_apply_pending = Some(rx);
+        let apply_hardware = plan.apply_hardware && cfg!(target_os = "linux");
+        frame.app._rt.spawn(async move {
+            let reply = tokio::task::spawn_blocking(move || {
+                if seq.load(Ordering::SeqCst) != ticket {
+                    return Err(PanelRefreshError::ApplyFailed(
+                        "superseded by newer refresh selection",
+                    ));
+                }
+                panel_refresh::apply_and_persist_refresh_global(
+                    plan.scope,
+                    plan.request,
+                    apply_hardware,
+                )
+            })
+            .await
+            .unwrap_or(Err(PanelRefreshError::ApplyFailed(
+                "panel refresh worker panicked",
+            )));
+            if tx.send(reply).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
     // Keep profile edits on the real store while leaving hardware I/O to the host.
     fn profile_header(
         &mut self, rows: &mut DrawerRows<'_>, step: Step, active_app: Option<AppId>,
@@ -1187,6 +1376,7 @@ impl Panel {
         let mut scope_changed = false;
         let mut live_edit = false;
         let mut apply = None;
+        let mut refresh_sync = None;
 
         if let Some(app_id) = active_app {
             if pre_launch_target(active_app, state.playing).is_some() {
@@ -1202,11 +1392,24 @@ impl Panel {
                 t!("Use per-game profile"),
                 per_game_on,
             ) {
+                let before_scope = self.store.active_scope(Some(app_id));
+                let before_refresh = self.store.active_profile(Some(app_id)).refresh_target;
                 let (edited, request) = edit_scope(&mut self.store, Some(app_id), state.playing, ScopeEdit::PerGame(next));
                 changed |= edited;
                 scope_changed |= edited;
                 live_edit |= edited && state.playing == active_app;
                 if edited {
+                    let after_scope = self.store.active_scope(Some(app_id));
+                    let after_refresh = self.store.active_profile(Some(app_id)).refresh_target;
+                    refresh_sync = plan_scope_refresh_sync(
+                        before_scope,
+                        before_refresh,
+                        after_scope,
+                        after_refresh,
+                        Some(app_id),
+                        state.playing,
+                        ScopeEdit::PerGame(next),
+                    );
                     trace_scope(&self.store, active_app, if next { "enable_per_game" } else { "disable_per_game" },
                                 self.loaded && self.pending_load.is_none(), request);
                 }
@@ -1253,7 +1456,7 @@ impl Panel {
             profile_heading(rows, self.store.active_scope(active_app), false, state);
         }
 
-        ProfileHeaderEdit { changed, scope_changed, live_edit, apply, displayed_armada }
+        ProfileHeaderEdit { changed, scope_changed, live_edit, apply, refresh_sync, displayed_armada }
     }
 
     pub(super) fn show(
@@ -1290,8 +1493,15 @@ impl Panel {
         }
 
         let steam_skin = super::is_steam_skin(rows.ui.ctx());
-        let ProfileHeaderEdit { mut changed, mut scope_changed, mut live_edit, apply, displayed_armada } =
-            self.profile_header(rows, step, active_app, &f.app.state, steam_skin, f.app.demo);
+        let ProfileHeaderEdit {
+            mut changed,
+            mut scope_changed,
+            mut live_edit,
+            apply,
+            refresh_sync,
+            displayed_armada,
+        } = self.profile_header(rows, step, active_app, &f.app.state, steam_skin, f.app.demo);
+        let mut pending_refresh_sync = refresh_sync;
         if let Some(next) = apply {
             self.apply_armada_profile(next, isolated, f, rows.ui.ctx().clone());
         }
@@ -1408,7 +1618,16 @@ impl Panel {
             );
             if refresh_delta != 0 {
                 let next = stepped(&RefreshTarget::ALL, profile.refresh_target, refresh_delta);
-                changed |= self.store.update_active(active_app, |p| p.refresh_target = next);
+                if self.store.update_active(active_app, |p| p.refresh_target = next) {
+                    changed = true;
+                    let scope = self.store.active_scope(active_app);
+                    pending_refresh_sync = Some(plan_refresh_target_sync(
+                        scope,
+                        next,
+                        active_app,
+                        f.app.state.playing,
+                    ));
+                }
             }
 
             if let Some(next) = qa_toggle(
@@ -1488,11 +1707,26 @@ impl Panel {
             let current_profile = self.store.active_profile(active_app);
             if qa_perf_reset(rows, current_profile != PerformanceProfile::default()) && rows.active
             {
+                let before_scope = self.store.active_scope(active_app);
+                let before_refresh = current_profile.refresh_target;
                 let (edited, request) = edit_scope(&mut self.store, active_app, f.app.state.playing, ScopeEdit::Reset);
                 changed |= edited;
                 scope_changed |= edited;
                 live_edit |= edited && active_app.is_some() && active_app == f.app.state.playing && self.store.is_per_game_enabled(active_app);
                 if edited {
+                    let after_scope = self.store.active_scope(active_app);
+                    let after_refresh = self.store.active_profile(active_app).refresh_target;
+                    if let Some(plan) = plan_scope_refresh_sync(
+                        before_scope,
+                        before_refresh,
+                        after_scope,
+                        after_refresh,
+                        active_app,
+                        f.app.state.playing,
+                        ScopeEdit::Reset,
+                    ) {
+                        pending_refresh_sync = Some(plan);
+                    }
                     trace_scope(&self.store, active_app, "reset", self.loaded && self.pending_load.is_none(), request);
                 }
                 if !live_edit && let Some(next_armada) = request {
@@ -1512,8 +1746,15 @@ impl Panel {
                 armada_power::sync_hardware_profiles(&self.store);
                 self.armada_checked = None;
             }
-            self.persist(isolated, Some(rows.ui.ctx().clone()), scope_changed || self.store.is_per_game_enabled(active_app));
+            self.persist(
+                isolated,
+                Some(rows.ui.ctx().clone()),
+                scope_changed || pending_refresh_sync.is_some() || self.store.is_per_game_enabled(active_app),
+            );
             rows.ui.ctx().request_repaint();
+        }
+        if let Some(plan) = pending_refresh_sync {
+            self.apply_panel_refresh(plan, isolated, f, rows.ui.ctx().clone());
         }
 
         #[cfg(target_os = "linux")]
@@ -1570,6 +1811,9 @@ impl Panel {
             rows.note(t!("Could not save performance profile. Changes remain active for this session."));
         } else if self.corrupt_fallback {
             rows.note(t!("Saved performance profiles could not be read. Defaults were restored."));
+        }
+        if let Some(err) = &self.refresh_error {
+            rows.note(&format_refresh_error_note(err));
         }
         if !env_overrides.is_empty() {
             rows.note(&t!(
@@ -1645,6 +1889,7 @@ struct ProfileHeaderEdit {
     scope_changed: bool,
     live_edit: bool,
     apply: Option<ArmadaPowerProfile>,
+    refresh_sync: Option<PanelRefreshSyncPlan>,
     displayed_armada: ArmadaPowerProfile,
 }
 
@@ -3268,5 +3513,274 @@ mod w21_timing_tests {
                 assert!(rows.focus.current.is_none());
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod w94_p02b05_perf_refresh_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn w94_p02b05_refresh_target_plans_and_syncs_60hz_120hz_auto_across_scopes() {
+        // Home (no active game): stepping Auto -> 60 Hz -> 120 Hz -> Auto always applies live + persists Global.
+        let mut store = ProfileStore::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let panel_path = dir.path().join("panel_refresh.json");
+        let mut panel_store =
+            panel_refresh::PanelRefreshStore::load_or_init_from_path(panel_path.clone(), || {
+                Some(OdinRefreshRate::Hz120)
+            });
+        let live = Cell::new(Some(OdinRefreshRate::Hz120));
+
+        let mut target = store.active_profile(None).refresh_target;
+        assert_eq!(target, RefreshTarget::Auto);
+        for (delta, expected_target, expected_hz) in [
+            (1, RefreshTarget::Hz60, OdinRefreshRate::Hz60),
+            (1, RefreshTarget::Hz120, OdinRefreshRate::Hz120),
+            (2, RefreshTarget::Auto, OdinRefreshRate::Hz120),
+            (1, RefreshTarget::Hz60, OdinRefreshRate::Hz60),
+            (-1, RefreshTarget::Auto, OdinRefreshRate::Hz120),
+        ] {
+            target = stepped(&RefreshTarget::ALL, target, delta);
+            assert_eq!(target, expected_target);
+            assert!(store.update_active(None, |p| p.refresh_target = target));
+            let plan = plan_refresh_target_sync(store.active_scope(None), target, None, None);
+            assert_eq!(plan.scope, PanelRefreshScope::Global);
+            assert!(plan.apply_hardware);
+            let receipt = panel_store
+                .apply_and_persist_with(
+                    plan.scope,
+                    plan.request,
+                    plan.apply_hardware,
+                    |rate| {
+                        live.set(Some(rate));
+                        Ok(())
+                    },
+                    || live.get(),
+                )
+                .expect("home refresh sync must succeed");
+            assert_eq!(receipt.target, expected_hz);
+            assert_eq!(receipt.observed_live, Some(expected_hz));
+            assert!(receipt.persisted);
+            assert_eq!(live.get(), Some(expected_hz));
+            assert_eq!(
+                panel_refresh::read_config_from_path(&panel_path).unwrap().baseline,
+                expected_hz
+            );
+        }
+
+        // Running game with per-game profile enabled: writes per_game[553420] and switches DSI-1 live.
+        let game = Some(553420);
+        assert!(store.set_per_game_enabled(553420, true));
+        assert!(store.update_active(game, |p| p.refresh_target = RefreshTarget::Hz60));
+        let running_plan = plan_refresh_target_sync(
+            store.active_scope(game),
+            RefreshTarget::Hz60,
+            game,
+            game,
+        );
+        assert_eq!(
+            running_plan,
+            PanelRefreshSyncPlan {
+                scope: PanelRefreshScope::PerGame(553420),
+                request: PanelRefreshRequest::Explicit(OdinRefreshRate::Hz60),
+                apply_hardware: true,
+            }
+        );
+        let receipt = panel_store
+            .apply_and_persist_with(
+                running_plan.scope,
+                running_plan.request,
+                running_plan.apply_hardware,
+                |rate| {
+                    live.set(Some(rate));
+                    Ok(())
+                },
+                || live.get(),
+            )
+            .unwrap();
+        assert_eq!(receipt.observed_live, Some(OdinRefreshRate::Hz60));
+        assert_eq!(
+            panel_refresh::read_config_from_path(&panel_path).unwrap().per_game.get(&553420),
+            Some(&OdinRefreshRate::Hz60)
+        );
+
+        // Pre-launch Detail/Manage edit: persists to panel_refresh.json without touching live hardware.
+        let pre_plan = plan_refresh_target_sync(
+            store.active_scope(game),
+            RefreshTarget::Hz120,
+            game,
+            None,
+        );
+        assert_eq!(
+            pre_plan,
+            PanelRefreshSyncPlan {
+                scope: PanelRefreshScope::PerGame(553420),
+                request: PanelRefreshRequest::Explicit(OdinRefreshRate::Hz120),
+                apply_hardware: false,
+            }
+        );
+        let pre_other_running = plan_refresh_target_sync(
+            store.active_scope(game),
+            RefreshTarget::Hz120,
+            game,
+            Some(730),
+        );
+        assert!(!pre_other_running.apply_hardware);
+    }
+
+    #[test]
+    fn w94_p02b05_scope_toggle_and_reset_sync_panel_refresh_without_redundant_writes() {
+        let game = Some(570);
+        // 1. First-time enable seeded from Auto global must NOT emit a redundant refresh sync.
+        assert_eq!(
+            plan_scope_refresh_sync(
+                ProfileScope::Global,
+                RefreshTarget::Auto,
+                ProfileScope::PerGame(570),
+                RefreshTarget::Auto,
+                game,
+                game,
+                ScopeEdit::PerGame(true),
+            ),
+            None
+        );
+
+        // 2. Re-enabling a saved 60 Hz per-game profile on a running game applies 60 Hz live.
+        assert_eq!(
+            plan_scope_refresh_sync(
+                ProfileScope::Global,
+                RefreshTarget::Auto,
+                ProfileScope::PerGame(570),
+                RefreshTarget::Hz60,
+                game,
+                game,
+                ScopeEdit::PerGame(true),
+            ),
+            Some(PanelRefreshSyncPlan {
+                scope: PanelRefreshScope::PerGame(570),
+                request: PanelRefreshRequest::Explicit(OdinRefreshRate::Hz60),
+                apply_hardware: true,
+            })
+        );
+
+        // 3. Disabling a 60 Hz per-game profile on a running game clears per-game override and restores baseline.
+        assert_eq!(
+            plan_scope_refresh_sync(
+                ProfileScope::PerGame(570),
+                RefreshTarget::Hz60,
+                ProfileScope::Global,
+                RefreshTarget::Auto,
+                game,
+                game,
+                ScopeEdit::PerGame(false),
+            ),
+            Some(PanelRefreshSyncPlan {
+                scope: PanelRefreshScope::PerGame(570),
+                request: PanelRefreshRequest::Auto,
+                apply_hardware: true,
+            })
+        );
+
+        // 4. Disabling a 60 Hz per-game profile pre-launch clears per-game override without touching live DSI-1.
+        assert_eq!(
+            plan_scope_refresh_sync(
+                ProfileScope::PerGame(570),
+                RefreshTarget::Hz60,
+                ProfileScope::Global,
+                RefreshTarget::Auto,
+                game,
+                None,
+                ScopeEdit::PerGame(false),
+            ),
+            Some(PanelRefreshSyncPlan {
+                scope: PanelRefreshScope::PerGame(570),
+                request: PanelRefreshRequest::Auto,
+                apply_hardware: false,
+            })
+        );
+
+        // 5. Resetting Global 60 Hz restores Auto (120 Hz baseline); resetting Auto emits None.
+        assert_eq!(
+            plan_scope_refresh_sync(
+                ProfileScope::Global,
+                RefreshTarget::Hz60,
+                ProfileScope::Global,
+                RefreshTarget::Auto,
+                None,
+                None,
+                ScopeEdit::Reset,
+            ),
+            Some(PanelRefreshSyncPlan {
+                scope: PanelRefreshScope::Global,
+                request: PanelRefreshRequest::Auto,
+                apply_hardware: true,
+            })
+        );
+        assert_eq!(
+            plan_scope_refresh_sync(
+                ProfileScope::Global,
+                RefreshTarget::Auto,
+                ProfileScope::Global,
+                RefreshTarget::Auto,
+                None,
+                None,
+                ScopeEdit::Reset,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn w94_p02b05_refresh_errors_are_never_swallowed_and_surface_in_panel() {
+        let mut panel = Panel::default();
+
+        for err in [
+            PanelRefreshError::ApplyFailed("swaymsg rejected output mode command"),
+            PanelRefreshError::ReadbackMismatch {
+                requested: OdinRefreshRate::Hz60,
+                observed: Some(OdinRefreshRate::Hz120),
+            },
+            PanelRefreshError::PersistFailed("permission denied".to_owned()),
+            PanelRefreshError::StoreLockPoisoned,
+            PanelRefreshError::InvalidAppId,
+        ] {
+            let (tx, rx) = oneshot::channel();
+            panel.refresh_apply_pending = Some(rx);
+            tx.send(Err(err.clone())).unwrap();
+            panel.poll_background();
+            assert!(panel.refresh_apply_pending.is_none());
+            assert_eq!(panel.refresh_error.as_ref(), Some(&err));
+            assert!(!format_refresh_error_note(&err).trim().is_empty());
+        }
+
+        // Cancelled worker channel must also surface an explicit error instead of succeeding silently.
+        let (tx, rx) = oneshot::channel::<Result<PanelRefreshReceipt, PanelRefreshError>>();
+        panel.refresh_apply_pending = Some(rx);
+        drop(tx);
+        panel.poll_background();
+        assert!(matches!(
+            panel.refresh_error,
+            Some(PanelRefreshError::ApplyFailed("panel refresh worker cancelled"))
+        ));
+
+        // Subsequent verified receipt clears error and records receipt cleanly.
+        let ok_receipt = PanelRefreshReceipt {
+            target: OdinRefreshRate::Hz60,
+            observed_live: Some(OdinRefreshRate::Hz60),
+            persisted: true,
+        };
+        let (tx, rx) = oneshot::channel();
+        panel.refresh_apply_pending = Some(rx);
+        tx.send(Ok(ok_receipt)).unwrap();
+        panel.poll_background();
+        assert_eq!(panel.refresh_error, None);
+        assert_eq!(panel.refresh_receipt, Some(ok_receipt));
+
+        // Invalidate clears pending/error/receipt cleanly.
+        panel.invalidate();
+        assert_eq!(panel.refresh_receipt, None);
+        assert_eq!(panel.refresh_error, None);
     }
 }

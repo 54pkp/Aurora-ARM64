@@ -7,7 +7,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -35,6 +37,9 @@ pub(crate) const ODIN3_LAUNCHER_BASELINE_RATE: OdinRefreshRate = OdinRefreshRate
 
 /// Filename for persisted panel refresh baseline & per-game overrides.
 const PANEL_REFRESH_FILENAME: &str = "panel_refresh.json";
+
+/// Upper size bound for `panel_refresh.json` to guard against corrupt/oversized files.
+const MAX_PANEL_REFRESH_BYTES: u64 = 1024 * 1024;
 
 /// Upper sanity bound for refresh rates in Hz.
 #[cfg(any(test, target_os = "linux"))]
@@ -526,6 +531,77 @@ impl Default for PanelRefreshConfig {
     }
 }
 
+/// Target scope for a unified panel refresh update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PanelRefreshScope {
+    /// Global launcher baseline (`panel_refresh.json` `baseline`).
+    Global,
+    /// Per-game override (`panel_refresh.json` `per_game[app_id]`).
+    PerGame(u32),
+}
+
+/// Requested panel refresh mode from QAM / Performance Profile controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PanelRefreshRequest {
+    /// Automatic: restores [`ODIN3_LAUNCHER_BASELINE_RATE`] (120 Hz) for Global,
+    /// or clears the per-game override and follows the saved baseline for PerGame.
+    Auto,
+    /// Explicit discrete panel refresh rate (`60 Hz` or `120 Hz`).
+    Explicit(OdinRefreshRate),
+}
+
+/// Verified outcome of a panel refresh switch and/or persistence operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PanelRefreshReceipt {
+    /// Effective discrete refresh rate resolved for the scope (`60 Hz` or `120 Hz`).
+    pub target: OdinRefreshRate,
+    /// Live `DSI-1` refresh rate confirmed via readback, if hardware switching ran.
+    pub observed_live: Option<OdinRefreshRate>,
+    /// Whether `panel_refresh.json` was atomically written and verified via disk readback.
+    pub persisted: bool,
+}
+
+/// Explicit, non-swallowed error returned when applying or persisting panel refresh settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PanelRefreshError {
+    /// Per-game refresh override was requested with invalid `AppId(0)`.
+    InvalidAppId,
+    /// Global `PanelRefreshStore` mutex was poisoned.
+    StoreLockPoisoned,
+    /// Atomic write or disk readback verification of `panel_refresh.json` failed.
+    PersistFailed(String),
+    /// Compositor (`swaymsg` / `kscreen-doctor`) failed or rejected the mode command.
+    ApplyFailed(&'static str),
+    /// Live `DSI-1` probe did not confirm the requested refresh rate after applying.
+    ReadbackMismatch {
+        requested: OdinRefreshRate,
+        observed: Option<OdinRefreshRate>,
+    },
+}
+
+impl fmt::Display for PanelRefreshError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidAppId => write!(f, "invalid AppId 0 for per-game panel refresh override"),
+            Self::StoreLockPoisoned => write!(f, "panel refresh store lock poisoned"),
+            Self::PersistFailed(detail) => write!(f, "failed to persist panel_refresh.json: {detail}"),
+            Self::ApplyFailed(detail) => write!(f, "failed to apply DSI-1 refresh rate: {detail}"),
+            Self::ReadbackMismatch { requested, observed } => match observed {
+                Some(live) => write!(
+                    f,
+                    "DSI-1 refresh readback mismatch: requested {requested}, observed {live}"
+                ),
+                None => write!(
+                    f,
+                    "DSI-1 refresh readback unavailable after requesting {requested}"
+                ),
+            },
+        }
+    }
+}
+
+impl std::error::Error for PanelRefreshError {}
+
 /// Process-wide persisted panel refresh store shared between QAM, Settings,
 /// and post-wake reconciliation.
 #[derive(Clone, Debug)]
@@ -538,14 +614,275 @@ pub(crate) struct PanelRefreshStore {
 }
 
 static PANEL_REFRESH_STORE: OnceLock<Mutex<PanelRefreshStore>> = OnceLock::new();
+static REFRESH_APPLY_LOCK: Mutex<()> = Mutex::new(());
+
+fn open_unique_temp(dir: &Path, base_name: &str) -> std::io::Result<(std::fs::File, PathBuf)> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{base_name}.{pid}-{seq}.tmp"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => return Ok((file, candidate)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique temporary file for panel_refresh.json",
+    ))
+}
 
 fn save_json_atomic(path: &Path, json: &str) -> Result<(), std::io::Error> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let dir = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
+    })?;
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json.as_bytes())?;
-    std::fs::rename(&tmp, path)
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to overwrite symlink panel_refresh.json",
+        ));
+    }
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(PANEL_REFRESH_FILENAME);
+    let (mut file, tmp) = open_unique_temp(dir, base_name)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        if let Err(rm_err) = std::fs::remove_file(&tmp) {
+            tracing::warn!(
+                path = %tmp.display(),
+                error = %rm_err,
+                "failed to clean up temporary panel_refresh file"
+            );
+        }
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        if let Err(rm_err) = std::fs::remove_file(&tmp) {
+            tracing::warn!(
+                path = %tmp.display(),
+                error = %rm_err,
+                "failed to clean up temporary panel_refresh file"
+            );
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Read and parse `panel_refresh.json` safely, rejecting symlinks, non-files, and oversized payloads.
+pub(crate) fn read_config_from_path(path: &Path) -> Result<PanelRefreshConfig, std::io::Error> {
+    use std::io::{Error, ErrorKind};
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PANEL_REFRESH_BYTES {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "unsafe or oversized panel_refresh.json",
+        ));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(16 * 1024));
+    std::fs::File::open(path)?
+        .take(MAX_PANEL_REFRESH_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PANEL_REFRESH_BYTES {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "oversized panel_refresh.json",
+        ));
+    }
+    serde_json::from_slice::<PanelRefreshConfig>(&bytes)
+        .map_err(|err| Error::new(ErrorKind::InvalidData, err))
+}
+
+fn save_config_verified(path: &Path, config: &PanelRefreshConfig) -> Result<(), std::io::Error> {
+    let mut json = serde_json::to_string_pretty(config)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    json.push('\n');
+    save_json_atomic(path, &json)?;
+    let readback = read_config_from_path(path)?;
+    if readback != *config {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "persisted panel_refresh.json readback mismatch",
+        ));
+    }
+    Ok(())
+}
+
+fn plan_config_update(
+    current: &PanelRefreshConfig,
+    scope: PanelRefreshScope,
+    request: PanelRefreshRequest,
+) -> Result<(PanelRefreshConfig, OdinRefreshRate), PanelRefreshError> {
+    let mut next = current.clone();
+    let target = match (scope, request) {
+        (PanelRefreshScope::Global, PanelRefreshRequest::Auto) => {
+            next.baseline = ODIN3_LAUNCHER_BASELINE_RATE;
+            next.baseline
+        }
+        (PanelRefreshScope::Global, PanelRefreshRequest::Explicit(rate)) => {
+            next.baseline = rate;
+            rate
+        }
+        (PanelRefreshScope::PerGame(0), _) => {
+            return Err(PanelRefreshError::InvalidAppId);
+        }
+        (PanelRefreshScope::PerGame(app_id), PanelRefreshRequest::Auto) => {
+            next.per_game.remove(&app_id);
+            next.baseline
+        }
+        (PanelRefreshScope::PerGame(app_id), PanelRefreshRequest::Explicit(rate)) => {
+            next.per_game.insert(app_id, rate);
+            rate
+        }
+    };
+    Ok((next, target))
+}
+
+fn apply_platform_refresh_rate(rate: OdinRefreshRate) -> Result<(), &'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        apply_odin3_refresh_rate(rate)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = rate;
+        Err("panel refresh switching is only supported on Linux")
+    }
+}
+
+fn apply_and_persist_candidate(
+    path: &Path,
+    current: &PanelRefreshConfig,
+    scope: PanelRefreshScope,
+    request: PanelRefreshRequest,
+    apply_hardware: bool,
+    mut apply_fn: impl FnMut(OdinRefreshRate) -> Result<(), &'static str>,
+    mut probe_fn: impl FnMut() -> Option<OdinRefreshRate>,
+) -> Result<(PanelRefreshConfig, PanelRefreshReceipt), PanelRefreshError> {
+    let (candidate, target) = plan_config_update(current, scope, request)?;
+    let mut switched_from: Option<OdinRefreshRate> = None;
+    let observed_live = if apply_hardware {
+        let previous = probe_fn();
+        if previous == Some(target) {
+            Some(target)
+        } else {
+            apply_fn(target).map_err(PanelRefreshError::ApplyFailed)?;
+            let observed = probe_fn();
+            if observed != Some(target) {
+                return Err(PanelRefreshError::ReadbackMismatch {
+                    requested: target,
+                    observed,
+                });
+            }
+            if let Some(prev) = previous
+                && prev != target
+            {
+                switched_from = Some(prev);
+            }
+            observed
+        }
+    } else {
+        None
+    };
+
+    if let Err(err) = save_config_verified(path, &candidate) {
+        let mut detail = err.to_string();
+        if let Some(prev) = switched_from {
+            match apply_fn(prev) {
+                Ok(()) => {
+                    if probe_fn() != Some(prev) {
+                        detail.push_str("; hardware rollback could not be confirmed");
+                    }
+                }
+                Err(rb_err) => {
+                    tracing::warn!(
+                        target_hz = prev.as_hz(),
+                        error = rb_err,
+                        "failed to roll back panel refresh rate after persistence error"
+                    );
+                    detail.push_str("; rollback failed: ");
+                    detail.push_str(rb_err);
+                }
+            }
+        }
+        return Err(PanelRefreshError::PersistFailed(detail));
+    }
+
+    Ok((
+        candidate,
+        PanelRefreshReceipt {
+            target,
+            observed_live,
+            persisted: true,
+        },
+    ))
+}
+
+/// Unified, readback-verified, error-propagating entry point for persisting
+/// `panel_refresh.json` and (when `apply_hardware` is true on Linux) applying
+/// the discrete 60/120 Hz mode to Odin 3 `DSI-1`.
+///
+/// Must be called from a blocking background worker (never the UI thread).
+pub(crate) fn apply_and_persist_refresh_global(
+    scope: PanelRefreshScope,
+    request: PanelRefreshRequest,
+    apply_hardware: bool,
+) -> Result<PanelRefreshReceipt, PanelRefreshError> {
+    let _writer = REFRESH_APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (path, current) = {
+        let store = PanelRefreshStore::global()
+            .lock()
+            .map_err(|_| PanelRefreshError::StoreLockPoisoned)?;
+        (store.path.clone(), store.config.clone())
+    };
+    let (candidate, receipt) = apply_and_persist_candidate(
+        &path,
+        &current,
+        scope,
+        request,
+        apply_hardware,
+        apply_platform_refresh_rate,
+        probe_live_odin3_refresh_rate,
+    )?;
+    let mut store = PanelRefreshStore::global()
+        .lock()
+        .map_err(|_| PanelRefreshError::StoreLockPoisoned)?;
+    store.commit_verified(candidate);
+    Ok(receipt)
 }
 
 impl PanelRefreshStore {
@@ -578,9 +915,7 @@ impl PanelRefreshStore {
         path: PathBuf,
         live_probe: impl FnOnce() -> Option<OdinRefreshRate>,
     ) -> Self {
-        let persisted = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<PanelRefreshConfig>(&raw).ok());
+        let persisted = read_config_from_path(&path).ok();
         let (config, baseline_user_modified) = match persisted {
             Some(cfg) => (cfg, true),
             None => (
@@ -598,6 +933,35 @@ impl PanelRefreshStore {
             #[cfg(any(test, target_os = "linux"))]
             last_active_app: None,
         }
+    }
+
+    fn commit_verified(&mut self, config: PanelRefreshConfig) {
+        self.config = config;
+        self.baseline_user_modified = true;
+    }
+
+    /// Apply and persist a scoped refresh update against an injectable hardware
+    /// backend and live readback probe (used for deterministic regression tests).
+    #[cfg(test)]
+    pub(crate) fn apply_and_persist_with(
+        &mut self,
+        scope: PanelRefreshScope,
+        request: PanelRefreshRequest,
+        apply_hardware: bool,
+        apply_fn: impl FnMut(OdinRefreshRate) -> Result<(), &'static str>,
+        probe_fn: impl FnMut() -> Option<OdinRefreshRate>,
+    ) -> Result<PanelRefreshReceipt, PanelRefreshError> {
+        let (candidate, receipt) = apply_and_persist_candidate(
+            &self.path,
+            &self.config,
+            scope,
+            request,
+            apply_hardware,
+            apply_fn,
+            probe_fn,
+        )?;
+        self.commit_verified(candidate);
+        Ok(receipt)
     }
 
     /// Global launcher baseline refresh rate (`60 Hz` or `120 Hz`).
@@ -619,11 +983,13 @@ impl PanelRefreshStore {
         self.effective_rate(self.last_active_app)
     }
 
-    /// Persist a new global baseline refresh rate atomically.
+    /// Persist a new global baseline refresh rate atomically with disk readback verification.
     pub(crate) fn set_baseline(&mut self, rate: OdinRefreshRate) -> Result<(), std::io::Error> {
-        self.baseline_user_modified = true;
-        self.config.baseline = rate;
-        self.save()
+        let mut candidate = self.config.clone();
+        candidate.baseline = rate;
+        save_config_verified(&self.path, &candidate)?;
+        self.commit_verified(candidate);
+        Ok(())
     }
 
     /// Apply a late-arriving detached live probe result unless the baseline was
@@ -637,22 +1003,40 @@ impl PanelRefreshStore {
         true
     }
 
-    /// Persist a per-game refresh override for `app_id` atomically.
+    /// Persist a per-game refresh override for `app_id` atomically with disk readback verification.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(crate) fn set_game_override(
         &mut self,
         app_id: u32,
         rate: OdinRefreshRate,
     ) -> Result<(), std::io::Error> {
-        self.config.per_game.insert(app_id, rate);
-        self.save()
+        if app_id == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid AppId 0 for panel refresh override",
+            ));
+        }
+        let mut candidate = self.config.clone();
+        candidate.per_game.insert(app_id, rate);
+        save_config_verified(&self.path, &candidate)?;
+        self.commit_verified(candidate);
+        Ok(())
     }
 
-    /// Remove a per-game refresh override for `app_id` atomically.
+    /// Remove a per-game refresh override for `app_id` atomically with disk readback verification.
     #[cfg(test)]
     pub(crate) fn clear_game_override(&mut self, app_id: u32) -> Result<(), std::io::Error> {
-        self.config.per_game.remove(&app_id);
-        self.save()
+        if app_id == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid AppId 0 for panel refresh override",
+            ));
+        }
+        let mut candidate = self.config.clone();
+        candidate.per_game.remove(&app_id);
+        save_config_verified(&self.path, &candidate)?;
+        self.commit_verified(candidate);
+        Ok(())
     }
 
     /// Read a per-game refresh override if present.
@@ -674,23 +1058,20 @@ impl PanelRefreshStore {
         let next = self.effective_rate(active_app);
         (prev != next).then_some(next)
     }
-
-    fn save(&self) -> Result<(), std::io::Error> {
-        let json = serde_json::to_string_pretty(&self.config)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        save_json_atomic(&self.path, &json)
-    }
 }
 
 fn spawn_background_refresh_probe(store: &'static Mutex<PanelRefreshStore>) {
-    let _ = std::thread::Builder::new()
+    if let Err(err) = std::thread::Builder::new()
         .name("aurora-refresh-probe".to_owned())
         .spawn(move || {
             if let Some(rate) = probe_live_odin3_refresh_rate() {
                 let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
                 guard.apply_probed_baseline(rate);
             }
-        });
+        })
+    {
+        tracing::warn!(%err, "could not start background panel refresh probe");
+    }
 }
 
 /// Observe active game transitions on Linux and spawn a non-blocking refresh-rate
@@ -700,23 +1081,30 @@ fn spawn_background_refresh_probe(store: &'static Mutex<PanelRefreshStore>) {
 pub(crate) fn reconcile_active_game_refresh_background(active_app: Option<u32>) {
     if client::store::preview_root().is_some()
         || std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1")
-    { return; }
+    {
+        return;
+    }
     let transition = PanelRefreshStore::global().lock().ok().and_then(|mut store| {
         let from = store.last_active_app;
         store.observe_active_game(active_app).map(|rate| (from, rate))
     });
     if let Some((from, expected)) = transition {
-        tracing::info!(from_app = ?from, to_app = ?active_app, target_hz = expected.as_hz(),
-            "panel refresh transition queued");
-        let _ = std::thread::Builder::new()
+        tracing::info!(
+            from_app = ?from,
+            to_app = ?active_app,
+            target_hz = expected.as_hz(),
+            "panel refresh transition queued"
+        );
+        if let Err(err) = std::thread::Builder::new()
             .name("aurora-panel-refresh".to_owned())
             .spawn(move || {
-                // Serialize mode changes. Drop a superseded event rather than
-                // writing it after another game has already been selected.
-                static APPLY: Mutex<()> = Mutex::new(());
-                let _writer = APPLY.lock().unwrap_or_else(|e| e.into_inner());
+                // Serialize mode changes with manual QAM switches. Drop a superseded
+                // event rather than writing it after another game has been selected.
+                let _writer = REFRESH_APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let rate = {
-                    let store = PanelRefreshStore::global().lock().unwrap_or_else(|e| e.into_inner());
+                    let store = PanelRefreshStore::global()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     // A -> B -> C can leave B and C with equal rates and only
                     // one queued worker. Always converge on C in that case.
                     store.effective_rate(store.last_active_app)
@@ -733,11 +1121,30 @@ pub(crate) fn reconcile_active_game_refresh_background(active_app: Option<u32>) 
                     }
                 }
                 match apply_odin3_refresh_rate(rate) {
-                    Ok(()) if probe_live_odin3_refresh_rate() == Some(rate) =>
-                        tracing::info!(target_hz = rate.as_hz(), "panel refresh confirmed"),
-                    _ => tracing::warn!(target_hz = rate.as_hz(), "panel refresh not confirmed"),
+                    Ok(()) => match probe_live_odin3_refresh_rate() {
+                        Some(observed) if observed == rate => {
+                            tracing::info!(target_hz = rate.as_hz(), "panel refresh confirmed");
+                        }
+                        observed => {
+                            tracing::warn!(
+                                target_hz = rate.as_hz(),
+                                observed_hz = ?observed.map(OdinRefreshRate::as_hz),
+                                "panel refresh readback mismatch"
+                            );
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(
+                            target_hz = rate.as_hz(),
+                            error = err,
+                            "panel refresh apply failed"
+                        );
+                    }
                 }
-            }).map_err(|err| tracing::warn!(%err, "could not start panel refresh worker"));
+            })
+        {
+            tracing::warn!(%err, "could not start panel refresh worker");
+        }
     }
 }
 
@@ -1013,5 +1420,365 @@ mod w21_refresh_tests {
             assert!(!sway_mode_accepted(raw));
         }
         assert_eq!(OdinRefreshRate::from_mhz(u32::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod w94_p02b05_refresh_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn w94_p02b05_60hz_120hz_auto_apply_verify_and_roundtrip_panel_refresh_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("panel_refresh.json");
+        let mut store = PanelRefreshStore::load_or_init_from_path(path.clone(), || None);
+        assert_eq!(store.baseline(), ODIN3_LAUNCHER_BASELINE_RATE);
+        assert!(!path.exists());
+
+        let live = Cell::new(Some(OdinRefreshRate::Hz120));
+        let mut applied_cmds: Vec<String> = Vec::new();
+        let applier = SwayRefreshApplier::odin3();
+
+        // 1. Global Auto -> 60 Hz: switches DSI-1 to 60 Hz, confirms live readback, writes & reads back panel_refresh.json.
+        let r60 = store
+            .apply_and_persist_with(
+                PanelRefreshScope::Global,
+                PanelRefreshRequest::Explicit(OdinRefreshRate::Hz60),
+                true,
+                |rate| {
+                    applied_cmds.push(applier.command_for(rate)?);
+                    live.set(Some(rate));
+                    Ok(())
+                },
+                || live.get(),
+            )
+            .expect("60 Hz apply and persist must succeed");
+        assert_eq!(
+            r60,
+            PanelRefreshReceipt {
+                target: OdinRefreshRate::Hz60,
+                observed_live: Some(OdinRefreshRate::Hz60),
+                persisted: true,
+            }
+        );
+        assert_eq!(applied_cmds, vec!["output DSI-1 mode 1080x1920@60Hz"]);
+        assert_eq!(store.baseline(), OdinRefreshRate::Hz60);
+        let on_disk = read_config_from_path(&path).expect("read back panel_refresh.json");
+        assert_eq!(on_disk.baseline, OdinRefreshRate::Hz60);
+        assert!(on_disk.per_game.is_empty());
+        // Atomic rename leaves zero temporary files behind.
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["panel_refresh.json".to_owned()]);
+        // Late startup probe must never overwrite explicit 60 Hz persistence.
+        assert!(!store.apply_probed_baseline(OdinRefreshRate::Hz120));
+
+        // 2. Global 60 Hz -> 120 Hz: switches DSI-1 back to 120 Hz and updates panel_refresh.json.
+        let r120 = store
+            .apply_and_persist_with(
+                PanelRefreshScope::Global,
+                PanelRefreshRequest::Explicit(OdinRefreshRate::Hz120),
+                true,
+                |rate| {
+                    applied_cmds.push(applier.command_for(rate)?);
+                    live.set(Some(rate));
+                    Ok(())
+                },
+                || live.get(),
+            )
+            .expect("120 Hz apply and persist must succeed");
+        assert_eq!(r120.target, OdinRefreshRate::Hz120);
+        assert_eq!(r120.observed_live, Some(OdinRefreshRate::Hz120));
+        assert_eq!(
+            applied_cmds,
+            vec![
+                "output DSI-1 mode 1080x1920@60Hz",
+                "output DSI-1 mode 1080x1920@120Hz",
+            ]
+        );
+        assert_eq!(read_config_from_path(&path).unwrap().baseline, OdinRefreshRate::Hz120);
+
+        // 3. Global 60 Hz -> Auto: restores ODIN3_LAUNCHER_BASELINE_RATE (120 Hz) on both hardware and disk.
+        store
+            .apply_and_persist_with(
+                PanelRefreshScope::Global,
+                PanelRefreshRequest::Explicit(OdinRefreshRate::Hz60),
+                true,
+                |rate| {
+                    live.set(Some(rate));
+                    Ok(())
+                },
+                || live.get(),
+            )
+            .unwrap();
+        assert_eq!(live.get(), Some(OdinRefreshRate::Hz60));
+        let r_auto = store
+            .apply_and_persist_with(
+                PanelRefreshScope::Global,
+                PanelRefreshRequest::Auto,
+                true,
+                |rate| {
+                    live.set(Some(rate));
+                    Ok(())
+                },
+                || live.get(),
+            )
+            .expect("Global Auto must restore 120 Hz baseline");
+        assert_eq!(r_auto.target, OdinRefreshRate::Hz120);
+        assert_eq!(r_auto.observed_live, Some(OdinRefreshRate::Hz120));
+        assert_eq!(live.get(), Some(OdinRefreshRate::Hz120));
+        assert_eq!(read_config_from_path(&path).unwrap().baseline, OdinRefreshRate::Hz120);
+
+        // 4. Stale disk baseline=hz60 while live DSI-1 is already 120 Hz: Auto skips redundant modeset
+        //    yet STILL rewrites and verifies panel_refresh.json to hz120.
+        store.set_baseline(OdinRefreshRate::Hz60).unwrap();
+        let mut modeset_calls = 0usize;
+        let r_sync = store
+            .apply_and_persist_with(
+                PanelRefreshScope::Global,
+                PanelRefreshRequest::Auto,
+                true,
+                |_| {
+                    modeset_calls += 1;
+                    Ok(())
+                },
+                || Some(OdinRefreshRate::Hz120),
+            )
+            .expect("already-at-mode switch must still persist panel_refresh.json");
+        assert_eq!(modeset_calls, 0);
+        assert_eq!(r_sync.observed_live, Some(OdinRefreshRate::Hz120));
+        assert_eq!(read_config_from_path(&path).unwrap().baseline, OdinRefreshRate::Hz120);
+
+        // 5. Per-game 60 Hz override isolates baseline, and Per-game Auto clears override & restores baseline.
+        let r_game = store
+            .apply_and_persist_with(
+                PanelRefreshScope::PerGame(553420),
+                PanelRefreshRequest::Explicit(OdinRefreshRate::Hz60),
+                true,
+                |rate| {
+                    live.set(Some(rate));
+                    Ok(())
+                },
+                || live.get(),
+            )
+            .expect("per-game 60 Hz override must succeed");
+        assert_eq!(r_game.target, OdinRefreshRate::Hz60);
+        assert_eq!(r_game.observed_live, Some(OdinRefreshRate::Hz60));
+        let disk_game = read_config_from_path(&path).unwrap();
+        assert_eq!(disk_game.baseline, OdinRefreshRate::Hz120);
+        assert_eq!(disk_game.per_game.get(&553420), Some(&OdinRefreshRate::Hz60));
+
+        let r_game_auto = store
+            .apply_and_persist_with(
+                PanelRefreshScope::PerGame(553420),
+                PanelRefreshRequest::Auto,
+                true,
+                |rate| {
+                    live.set(Some(rate));
+                    Ok(())
+                },
+                || live.get(),
+            )
+            .expect("per-game Auto must clear override and restore baseline");
+        assert_eq!(r_game_auto.target, OdinRefreshRate::Hz120);
+        assert_eq!(r_game_auto.observed_live, Some(OdinRefreshRate::Hz120));
+        assert!(read_config_from_path(&path).unwrap().per_game.is_empty());
+
+        // 6. Pre-launch edit (`apply_hardware = false`): persists panel_refresh.json without touching live DSI-1.
+        let hw_touched = Cell::new(false);
+        let r_pre = store
+            .apply_and_persist_with(
+                PanelRefreshScope::PerGame(553420),
+                PanelRefreshRequest::Explicit(OdinRefreshRate::Hz60),
+                false,
+                |_| {
+                    hw_touched.set(true);
+                    Ok(())
+                },
+                || {
+                    hw_touched.set(true);
+                    None
+                },
+            )
+            .expect("pre-launch persist must succeed without touching hardware");
+        assert!(!hw_touched.get());
+        assert_eq!(r_pre.observed_live, None);
+        assert!(r_pre.persisted);
+        assert_eq!(
+            read_config_from_path(&path).unwrap().per_game.get(&553420),
+            Some(&OdinRefreshRate::Hz60)
+        );
+    }
+
+    #[test]
+    fn w94_p02b05_errors_propagate_and_never_corrupt_panel_refresh_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("panel_refresh.json");
+        let mut store = PanelRefreshStore::load_or_init_from_path(path.clone(), || {
+            Some(OdinRefreshRate::Hz120)
+        });
+        store.set_baseline(OdinRefreshRate::Hz120).unwrap();
+
+        // 1. Invalid AppId(0) rejected explicitly.
+        let err = store
+            .apply_and_persist_with(
+                PanelRefreshScope::PerGame(0),
+                PanelRefreshRequest::Explicit(OdinRefreshRate::Hz60),
+                true,
+                |_| panic!("must not call apply for AppId 0"),
+                || panic!("must not probe for AppId 0"),
+            )
+            .unwrap_err();
+        assert_eq!(err, PanelRefreshError::InvalidAppId);
+        assert_eq!(read_config_from_path(&path).unwrap().baseline, OdinRefreshRate::Hz120);
+
+        // 2. swaymsg refusal propagates ApplyFailed without overwriting panel_refresh.json.
+        let err = store
+            .apply_and_persist_with(
+                PanelRefreshScope::Global,
+                PanelRefreshRequest::Explicit(OdinRefreshRate::Hz60),
+                true,
+                |_| Err("swaymsg rejected output mode command"),
+                || Some(OdinRefreshRate::Hz120),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            PanelRefreshError::ApplyFailed("swaymsg rejected output mode command")
+        );
+        assert_eq!(store.baseline(), OdinRefreshRate::Hz120);
+        assert_eq!(read_config_from_path(&path).unwrap().baseline, OdinRefreshRate::Hz120);
+
+        // 3. Live DSI-1 readback mismatch (stays 120 Hz or returns None) propagates ReadbackMismatch.
+        for bad_readback in [Some(OdinRefreshRate::Hz120), None] {
+            let mut probe_step = 0u8;
+            let err = store
+                .apply_and_persist_with(
+                    PanelRefreshScope::Global,
+                    PanelRefreshRequest::Explicit(OdinRefreshRate::Hz60),
+                    true,
+                    |_| Ok(()),
+                    || {
+                        probe_step += 1;
+                        if probe_step == 1 {
+                            Some(OdinRefreshRate::Hz120)
+                        } else {
+                            bad_readback
+                        }
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(
+                err,
+                PanelRefreshError::ReadbackMismatch {
+                    requested: OdinRefreshRate::Hz60,
+                    observed: bad_readback,
+                }
+            );
+            assert_eq!(store.baseline(), OdinRefreshRate::Hz120);
+            assert_eq!(read_config_from_path(&path).unwrap().baseline, OdinRefreshRate::Hz120);
+        }
+
+        // 4. Disk persistence failure rolls back live hardware to previous mode and preserves store.
+        let blocker = dir.path().join("blocked-parent");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let blocked_path = blocker.join("panel_refresh.json");
+        let mut blocked_store =
+            PanelRefreshStore::load_or_init_from_path(blocked_path, || Some(OdinRefreshRate::Hz120));
+        let live = Cell::new(Some(OdinRefreshRate::Hz120));
+        let mut apply_history = Vec::new();
+        let err = blocked_store
+            .apply_and_persist_with(
+                PanelRefreshScope::Global,
+                PanelRefreshRequest::Explicit(OdinRefreshRate::Hz60),
+                true,
+                |rate| {
+                    apply_history.push(rate);
+                    live.set(Some(rate));
+                    Ok(())
+                },
+                || live.get(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, PanelRefreshError::PersistFailed(_)), "got {err:?}");
+        assert_eq!(
+            apply_history,
+            vec![OdinRefreshRate::Hz60, OdinRefreshRate::Hz120],
+            "failed persistence must roll back hardware to 120 Hz"
+        );
+        assert_eq!(live.get(), Some(OdinRefreshRate::Hz120));
+        assert_eq!(blocked_store.baseline(), OdinRefreshRate::Hz120);
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn w94_p02b05_panel_calibration_modal_compatibility_preserved() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("panel_refresh.json");
+        let mut store = PanelRefreshStore::load_or_init_from_path(path.clone(), || {
+            Some(OdinRefreshRate::Hz120)
+        });
+
+        // Verify Sway mode commands stay strictly within the enumerated 60/120 Hz PanelCalibrationModal contract.
+        let sway = SwayRefreshApplier::odin3();
+        assert_eq!(
+            sway.command_for(OdinRefreshRate::Hz60),
+            Ok("output DSI-1 mode 1080x1920@60Hz".to_owned())
+        );
+        assert_eq!(
+            sway.command_for(OdinRefreshRate::Hz120),
+            Ok("output DSI-1 mode 1080x1920@120Hz".to_owned())
+        );
+        // Never synthesize unsupported 90 Hz or touch panel-calibration write commands.
+        assert_eq!(OdinRefreshRate::from_hz(90), None);
+        assert_eq!(OdinRefreshRate::from_mhz(90_000), None);
+
+        // Real Odin 3 panel-calibration status JSON remains parseable and read-only across mode switches.
+        let cal_raw = r#"{"supported": true, "saved": {"frame_len_120": null, "frame_len_60": null}, "live": {"frame_len_120": 56, "frame_len_60": 2006}, "defaults": {"frame_len_120": 56, "frame_len_60": 2006}}"#;
+        let cal_before = PanelCalibrationStatus::parse_json(cal_raw).expect("parse calibration status");
+        assert!(cal_before.supported);
+        assert!(!cal_before.has_saved_overrides());
+        assert_eq!(
+            cal_before.format_timing_summary().as_deref(),
+            Some("120Hz 56 / 60Hz 2006")
+        );
+
+        let live = Cell::new(Some(OdinRefreshRate::Hz120));
+        store
+            .apply_and_persist_with(
+                PanelRefreshScope::Global,
+                PanelRefreshRequest::Explicit(OdinRefreshRate::Hz60),
+                true,
+                |rate| {
+                    live.set(Some(rate));
+                    Ok(())
+                },
+                || live.get(),
+            )
+            .unwrap();
+        let raw_json = std::fs::read_to_string(&path).unwrap();
+        let parsed_val: Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(parsed_val["baseline"], Value::String("hz60".to_owned()));
+        assert_eq!(parsed_val["per_game"], serde_json::json!({}));
+
+        // Verify live Sway GET_OUTPUTS readback parses both 60.09 Hz and 120.09 Hz real Odin 3 timings.
+        let sway_60 = r#"[{"name":"DSI-1","active":true,"current_mode":{"width":1080,"height":1920,"refresh":60090}}]"#;
+        let sway_120 = r#"[{"name":"DSI-1","active":true,"current_mode":{"width":1080,"height":1920,"refresh":120088}}]"#;
+        assert_eq!(
+            parse_sway_get_outputs_refresh(sway_60, ODIN3_SWAY_OUTPUT),
+            Some(OdinRefreshRate::Hz60)
+        );
+        assert_eq!(
+            parse_sway_get_outputs_refresh(sway_120, ODIN3_SWAY_OUTPUT),
+            Some(OdinRefreshRate::Hz120)
+        );
+        assert_eq!(
+            PanelCalibrationStatus::parse_json(cal_raw).expect("parse after switch"),
+            cal_before
+        );
     }
 }
