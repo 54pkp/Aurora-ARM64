@@ -80,7 +80,19 @@ pub async fn subscribed(conn: &Connection, me: SteamId, app: AppId) -> Result<Ve
             return_vote_data: Some(false),
             ..Default::default()
         };
-        let r: CPublishedFileGetUserFilesResponse = conn.call("PublishedFile.GetUserFiles#1", &req).await.map_err(|e| e.to_string())?;
+        let r: CPublishedFileGetUserFilesResponse = conn.call("PublishedFile.GetUserFiles#1", &req).await.map_err(|e| {
+            let diag = e.diagnostic();
+            tracing::warn!(
+                app_id = app,
+                page,
+                error_class = diag.class.code(),
+                retryable = diag.retryable,
+                http_status = diag.http_status,
+                eresult = diag.eresult,
+                "workshop: PublishedFile.GetUserFiles failed"
+            );
+            e.to_string()
+        })?;
         let got = r.publishedfiledetails.len();
         ids.extend(r.publishedfiledetails.iter().map(|d| d.publishedfileid()));
         if got < 100 || ids.len() as u32 >= r.total() {
@@ -218,7 +230,18 @@ pub async fn sync(
                 includechildren: Some(true),
                 ..Default::default()
             };
-            conn.call("PublishedFile.GetDetails#1", &req).await.map_err(|e| e.to_string())
+            conn.call("PublishedFile.GetDetails#1", &req).await.map_err(|e| {
+                let diag = e.diagnostic();
+                tracing::warn!(
+                    app_id = app,
+                    error_class = diag.class.code(),
+                    retryable = diag.retryable,
+                    http_status = diag.http_status,
+                    eresult = diag.eresult,
+                    "workshop: PublishedFile.GetDetails failed"
+                );
+                e.to_string()
+            })
         },
     ).await
 }
@@ -423,6 +446,36 @@ enum CdnState {
     Failed(String),
 }
 
+struct WorkshopServerRefresher {
+    conn: Connection,
+    cell_id: u32,
+    app: AppId,
+}
+
+impl depot::cdn::ServerPoolRefresher for WorkshopServerRefresher {
+    fn refresh(&self) -> depot::cdn::ServerRefreshFuture {
+        let conn = self.conn.clone();
+        let cell_id = self.cell_id;
+        let app = self.app;
+        Box::pin(async move {
+            crate::download::content_servers_for_apps(&conn, cell_id, &[app])
+                .await
+                .map_err(|e| {
+                    let diag = e.diagnostic();
+                    tracing::warn!(
+                        app_id = app,
+                        cell_id,
+                        error_class = diag.class.code(),
+                        retryable = diag.retryable,
+                        http_status = diag.http_status,
+                        "workshop: mid-sync CDN server pool refresh failed"
+                    );
+                    e.to_string()
+                })
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn sync_with_catalogue<F, Fut>(
     conn: &Connection,
@@ -441,10 +494,12 @@ where
 {
     let conn = conn.clone();
     let cdn_state = Arc::new(tokio::sync::Mutex::new(CdnState::Pending));
+    let owned_record = workshop_record_path(library, app);
     sync_with_ops(me, app, library, items, subscriptions, details, move |d, dir| {
         let conn = conn.clone();
         let options = options.clone();
         let cdn_state = cdn_state.clone();
+        let owned_record = owned_record.clone();
         async move {
             let manifest = d.hcontent_file();
             if manifest != 0 {
@@ -454,7 +509,7 @@ where
                         CdnState::Ready(c) => Ok(c.clone()),
                         CdnState::Failed(err) => Err(err.clone()),
                         CdnState::Pending => {
-                            match crate::download::content_servers_for_app(&conn, cell_id, Some(app)).await {
+                            match crate::download::content_servers_for_apps(&conn, cell_id, &[app]).await {
                                 Ok(mut servers) => {
                                     let valid_preferred =
                                         options.preferred_host.clone().filter(|h| depot::cdn::valid_host(h));
@@ -470,7 +525,12 @@ where
                                     }
                                     let mut builder = depot::Cdn::new(servers)
                                         .with_proxy(crate::download::cdn_proxy_config())
-                                        .with_auth_provider(crate::download::cdn_auth_provider(conn.clone(), app));
+                                        .with_auth_provider(crate::download::cdn_auth_provider(conn.clone(), app))
+                                        .with_server_refresher(Arc::new(WorkshopServerRefresher {
+                                            conn: conn.clone(),
+                                            cell_id,
+                                            app,
+                                        }));
                                     if let Some(host) = valid_preferred {
                                         builder = builder.with_preferred_host(host);
                                     }
@@ -492,21 +552,45 @@ where
                                     }
                                 }
                                 Err(err) => {
+                                    let diag = err.diagnostic();
+                                    let msg = err.to_string();
                                     tracing::warn!(
                                         app_id = app,
                                         publishedfileid = d.publishedfileid(),
                                         cell_id,
-                                        error = %err,
+                                        error_class = diag.class.code(),
+                                        retryable = diag.retryable,
+                                        http_status = diag.http_status,
                                         "workshop: CDN server discovery failed"
                                     );
-                                    *guard = CdnState::Failed(err.clone());
-                                    Err(err)
+                                    if !diag.retryable {
+                                        *guard = CdnState::Failed(msg.clone());
+                                    }
+                                    Err(msg)
                                 }
                             }
                         }
                     }
                 }?;
-                depot_item_with_id(&conn, cdn, app, d.publishedfileid(), manifest, &dir, options.concurrency, options.limit_kbps).await
+                let ws_root = owned_record.as_deref().and_then(|p| p.parent()).map(|p| p.join("workshop"));
+                let prev_gid = owned_record
+                    .as_deref()
+                    .and_then(|p| Record::read(p, app).ok())
+                    .and_then(|r| r.installed.get(&d.publishedfileid()).map(|i| i.manifest))
+                    .filter(|&m| m != 0 && m != manifest);
+                depot_item_with_id_and_cache(
+                    &conn,
+                    cdn,
+                    app,
+                    d.publishedfileid(),
+                    manifest,
+                    prev_gid,
+                    ws_root.as_deref(),
+                    &dir,
+                    options.concurrency,
+                    options.limit_kbps,
+                )
+                .await
             } else if !d.file_url().is_empty() {
                 if d.file_size() > MAX_LEGACY_ITEM_BYTES as u64 {
                     tracing::warn!(
@@ -799,12 +883,67 @@ fn matches_workshop_manifest(manifest: &depot::Manifest, app: AppId, gid: u64) -
     app != 0 && gid != 0 && manifest.depot == app && manifest.gid == gid
 }
 
+fn workshop_manifest_cache_path(
+    ws: &Path,
+    app: AppId,
+    publishedfileid: u64,
+    gid: u64,
+) -> Option<PathBuf> {
+    if app == 0 || publishedfileid == 0 || gid == 0 {
+        return None;
+    }
+    depot::install::resolve_inside(ws, &format!("manifests/{app}_{publishedfileid}_{gid}.manifest")).ok()
+}
+
+/// Fetch, unzip, parse, and identity-verify a Workshop depot manifest via
+/// [`depot::Cdn::manifest_verified`], resetting the pooled HTTP/proxy client
+/// and retrying once on transient proxy/transport failures while failing fast
+/// on terminal auth (HTTP 401/403/407, MRC denied) or integrity errors.
+async fn fetch_depot_manifest_verified(
+    cdn: &depot::Cdn,
+    app: AppId,
+    publishedfileid: u64,
+    gid: u64,
+    request_code: u64,
+) -> Result<depot::Manifest, depot::Error> {
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        match cdn.manifest_verified(app, gid, request_code).await {
+            Ok(manifest) => return Ok(manifest),
+            Err(err) => {
+                let diag = err.diagnostic();
+                tracing::warn!(
+                    app_id = app,
+                    publishedfileid,
+                    manifest_gid = gid,
+                    attempt,
+                    uses_proxy = cdn.uses_proxy(),
+                    error_class = diag.class.code(),
+                    retryable = diag.retryable,
+                    http_status = diag.http_status,
+                    "workshop: verified manifest fetch failed"
+                );
+                if diag.class.should_reset_pool() {
+                    cdn.reset_http_pool();
+                }
+                if attempt < 2 && diag.retryable && !diag.class.is_terminal_auth() && cdn.server_count() > 0 {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn install_depot_manifest_ctx(
+async fn install_depot_manifest_atomic(
     cdn: Arc<depot::Cdn>,
     app: AppId,
     publishedfileid: u64,
     gid: u64,
+    prev_gid: Option<u64>,
+    ws_root: Option<&Path>,
     mut manifest: depot::Manifest,
     key: Vec<u8>,
     dir: &Path,
@@ -822,33 +961,109 @@ async fn install_depot_manifest_ctx(
         );
         return Err("Workshop depot manifest identity mismatch".into());
     }
-    manifest.decrypt_names(&key).map_err(|e| e.to_string())?;
+    manifest.decrypt_names(&key).map_err(|e| {
+        let diag = e.diagnostic();
+        tracing::warn!(
+            app_id = app,
+            publishedfileid,
+            manifest_gid = gid,
+            error_class = diag.class.code(),
+            "workshop: depot manifest filename decryption failed"
+        );
+        e.to_string()
+    })?;
     let size = manifest.original_size;
-    let resuming = is_plain_dir(dir) && has_incomplete_sirpart(dir);
+    let prev_manifest_path = ws_root.and_then(|ws| {
+        prev_gid
+            .filter(|&prev| prev != 0 && prev != gid)
+            .and_then(|prev| workshop_manifest_cache_path(ws, app, publishedfileid, prev))
+    });
+    let old_manifest = prev_manifest_path.as_deref().and_then(|path| {
+        let prev = prev_gid?;
+        match depot::Manifest::read_verified(path, app, prev) {
+            Ok(old) => Some(old),
+            Err(err) => {
+                tracing::debug!(
+                    app_id = app,
+                    publishedfileid,
+                    previous_manifest_gid = prev,
+                    error_class = err.classify().code(),
+                    "workshop: previous cached manifest unavailable; skipping obsolete diff"
+                );
+                None
+            }
+        }
+    });
+    let mut resuming = is_plain_dir(dir) && has_incomplete_sirpart(dir);
     tracing::debug!(
         app_id = app,
         publishedfileid,
         manifest_gid = gid,
         original_size = size,
         resuming,
+        has_previous_manifest = old_manifest.is_some(),
+        uses_proxy = cdn.uses_proxy(),
         "workshop: starting depot manifest install"
     );
     depot::install::ensure_real_dir(dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let job = depot::DepotJob { depot: app, manifest, key, old: None };
-    depot::install(cdn, dir, vec![job], workshop_progress(concurrency, limit_kbps))
-        .await
-        .map_err(|e| {
+
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        let job = depot::DepotJob {
+            depot: app,
+            manifest: manifest.clone(),
+            key: key.clone(),
+            old: old_manifest.clone(),
+        };
+        match depot::install(cdn.clone(), dir, vec![job], workshop_progress(concurrency, limit_kbps)).await {
+            Ok(_) => break,
+            Err(err) => {
+                let diag = err.diagnostic();
+                tracing::warn!(
+                    app_id = app,
+                    publishedfileid,
+                    manifest_gid = gid,
+                    attempt,
+                    resuming,
+                    uses_proxy = cdn.uses_proxy(),
+                    error_class = diag.class.code(),
+                    retryable = diag.retryable,
+                    http_status = diag.http_status,
+                    "workshop: depot manifest install failed; preserving staged files for resume"
+                );
+                if diag.class.should_reset_pool() {
+                    cdn.reset_http_pool();
+                }
+                if attempt < 2 && diag.retryable && !diag.class.is_terminal_auth() && cdn.server_count() > 0 {
+                    resuming = true;
+                    continue;
+                }
+                return Err(err.to_string());
+            }
+        }
+    }
+
+    if let Some(cur_manifest_path) = ws_root.and_then(|ws| workshop_manifest_cache_path(ws, app, publishedfileid, gid)) {
+        if let Err(err) = manifest.write_atomic(&cur_manifest_path) {
             tracing::warn!(
                 app_id = app,
                 publishedfileid,
                 manifest_gid = gid,
-                resuming,
-                error = %e,
-                "workshop: depot manifest install failed; preserving staged files for resume"
+                error_class = err.classify().code(),
+                "workshop: failed to persist verified manifest cache after commit"
             );
-            e.to_string()
-        })?;
+        } else if let Some(prev_path) = prev_manifest_path
+            && prev_path != cur_manifest_path
+            && let Ok(meta) = std::fs::symlink_metadata(&prev_path)
+            && meta.is_file()
+            && plain_record_part(&meta)
+        {
+            let _ = std::fs::remove_file(&prev_path);
+        }
+    }
+
     let (removed, failed, truncated) = cleanup_orphan_sirparts(dir);
     if removed > 0 || failed > 0 || truncated {
         tracing::debug!(
@@ -864,7 +1079,7 @@ async fn install_depot_manifest_ctx(
     Ok(size)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn install_depot_manifest(
     cdn: Arc<depot::Cdn>,
@@ -876,46 +1091,156 @@ async fn install_depot_manifest(
     concurrency: u32,
     limit_kbps: u64,
 ) -> Result<u64, String> {
-    install_depot_manifest_ctx(cdn, app, 0, gid, manifest, key, dir, concurrency, limit_kbps).await
+    install_depot_manifest_atomic(cdn, app, 0, gid, None, None, manifest, key, dir, concurrency, limit_kbps).await
 }
 
 /// An item stored as a manifest in the game's depot (depot id = app id).
 #[allow(clippy::too_many_arguments)]
-async fn depot_item_with_id(
+async fn depot_item_with_id_and_cache(
     conn: &Connection,
     cdn: Arc<depot::Cdn>,
     app: AppId,
     publishedfileid: u64,
     gid: u64,
+    prev_gid: Option<u64>,
+    ws_root: Option<&Path>,
     dir: &Path,
     concurrency: u32,
     limit_kbps: u64,
 ) -> Result<u64, String> {
-    let key = crate::download::depot_key(conn, app, app).await.map_err(|e| e.to_string())?;
-    let code = crate::download::request_code(conn, app, app, gid, "public").await.map_err(|e| e.to_string())?;
-    let raw = cdn.manifest(app, gid, code).await.map_err(|e| e.to_string())?;
-    let manifest = depot::Manifest::from_cdn(&raw).map_err(|e| e.to_string())?;
-    install_depot_manifest_ctx(cdn, app, publishedfileid, gid, manifest, key, dir, concurrency, limit_kbps).await
+    let key = crate::download::depot_key(conn, app, app).await.map_err(|e| {
+        if let crate::download::DepotKeyError::Transport(ref err) = e {
+            let diag = err.diagnostic();
+            tracing::warn!(
+                app_id = app,
+                publishedfileid,
+                manifest_gid = gid,
+                error_class = diag.class.code(),
+                retryable = diag.retryable,
+                "workshop: depot key RPC failed"
+            );
+        }
+        e.to_string()
+    })?;
+    let code = crate::download::request_code(conn, app, app, gid, "public").await.map_err(|e| {
+        let diag = e.diagnostic();
+        tracing::warn!(
+            app_id = app,
+            publishedfileid,
+            manifest_gid = gid,
+            error_class = diag.class.code(),
+            retryable = diag.retryable,
+            "workshop: manifest request code denied or failed"
+        );
+        e.to_string()
+    })?;
+    let manifest = fetch_depot_manifest_verified(&cdn, app, publishedfileid, gid, code)
+        .await
+        .map_err(|e| e.to_string())?;
+    install_depot_manifest_atomic(
+        cdn,
+        app,
+        publishedfileid,
+        gid,
+        prev_gid,
+        ws_root,
+        manifest,
+        key,
+        dir,
+        concurrency,
+        limit_kbps,
+    )
+    .await
 }
 
-fn legacy_http() -> &'static reqwest::Client {
-    static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    HTTP.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(LEGACY_TIMEOUT)
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 5 {
-                    attempt.error("too many redirects")
-                } else if attempt.url().scheme() != "https" {
-                    attempt.error("refusing non-HTTPS redirect")
-                } else {
-                    attempt.follow()
+fn normalize_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+fn build_legacy_http_client(proxy: &net::connection::ProxyResolution) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(LEGACY_TIMEOUT)
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many redirects")
+            } else if attempt.url().scheme() != "https" {
+                attempt.error("refusing non-HTTPS redirect")
+            } else {
+                attempt.follow()
+            }
+        }));
+    builder = match proxy {
+        net::connection::ProxyResolution::Direct => builder.no_proxy(),
+        net::connection::ProxyResolution::Url(raw) => {
+            let normalized = normalize_proxy_url(raw);
+            match reqwest::Proxy::all(&normalized) {
+                Ok(p) => builder.no_proxy().proxy(p),
+                Err(_) => {
+                    tracing::warn!("workshop: invalid legacy proxy URL configured; falling back to direct");
+                    builder.no_proxy()
                 }
-            }))
-            .build()
-            .unwrap_or_default()
-    })
+            }
+        }
+    };
+    builder.build().unwrap_or_default()
+}
+
+struct LegacyHttpPool {
+    state: std::sync::Mutex<Option<(u64, net::connection::ProxyResolution, reqwest::Client)>>,
+}
+
+impl LegacyHttpPool {
+    fn new() -> Self {
+        Self { state: std::sync::Mutex::new(None) }
+    }
+
+    fn client_for_proxy(
+        &self,
+        proxy: net::connection::ProxyResolution,
+    ) -> (u64, net::connection::ProxyResolution, reqwest::Client) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((pool_gen, ref cached_proxy, ref client)) = *guard
+            && *cached_proxy == proxy
+        {
+            return (pool_gen, cached_proxy.clone(), client.clone());
+        }
+        let next_gen = guard.as_ref().map_or(1, |(g, _, _)| g.saturating_add(1));
+        let client = build_legacy_http_client(&proxy);
+        *guard = Some((next_gen, proxy.clone(), client.clone()));
+        (next_gen, proxy, client)
+    }
+
+    fn client_for_host(&self, host: &str) -> (u64, net::connection::ProxyResolution, reqwest::Client) {
+        let proxy = net::connection::resolve_proxy_for_host(host);
+        self.client_for_proxy(proxy)
+    }
+
+    fn reset_if_gen(&self, seen_gen: u64) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((pool_gen, ref proxy, _)) = *guard else {
+            return false;
+        };
+        if pool_gen != seen_gen {
+            return false;
+        }
+        let next_gen = pool_gen.saturating_add(1);
+        let proxy_clone = proxy.clone();
+        let client = build_legacy_http_client(&proxy_clone);
+        *guard = Some((next_gen, proxy_clone, client));
+        true
+    }
+}
+
+fn legacy_http_pool() -> &'static LegacyHttpPool {
+    static POOL: std::sync::OnceLock<LegacyHttpPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(LegacyHttpPool::new)
 }
 
 fn validate_https_url(url: &str) -> Result<reqwest::Url, String> {
@@ -1561,21 +1886,61 @@ async fn legacy_item_with_context(
     let bytes = fetch_legacy_with_resume_ctx(ctx, expected_size, has_sha, |req| {
         let url = parsed_url.clone();
         async move {
-            let mut builder = legacy_http().get(url);
+            let host = url.host_str().unwrap_or("steamusercontent.com");
+            let (client_gen, proxy, client) = legacy_http_pool().client_for_host(host);
+            let uses_proxy = !matches!(proxy, net::connection::ProxyResolution::Direct);
+            let mut builder = client.get(url);
             if let Some(offset) = req.range_start {
                 builder = builder.header(reqwest::header::RANGE, format!("bytes={offset}-"));
                 if let Some(etag) = req.if_range {
                     builder = builder.header(reqwest::header::IF_RANGE, etag);
                 }
             }
-            let resp = builder
-                .send()
-                .await
-                .map_err(|e| LegacyFetchError::Retryable(e.to_string()))?;
+            let resp = match builder.send().await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    let depot_err = depot::Error::Http(e);
+                    let diag = depot_err.diagnostic();
+                    tracing::warn!(
+                        app_id = ctx.app_id,
+                        publishedfileid = ctx.publishedfileid,
+                        uses_proxy,
+                        error_class = diag.class.code(),
+                        retryable = diag.retryable,
+                        http_status = diag.http_status,
+                        "workshop: legacy HTTP request failed"
+                    );
+                    if diag.class == depot::ErrorClass::ProxyAuthRequired {
+                        return Err(LegacyFetchError::Fatal("Workshop proxy authentication required (HTTP 407)".into()));
+                    }
+                    if diag.class.should_reset_pool() {
+                        legacy_http_pool().reset_if_gen(client_gen);
+                    }
+                    return Err(if diag.retryable {
+                        LegacyFetchError::Retryable(depot_err.to_string())
+                    } else {
+                        LegacyFetchError::Fatal(depot_err.to_string())
+                    });
+                }
+            };
             if resp.url().scheme() != "https" {
                 return Err(LegacyFetchError::Fatal("refusing non-HTTPS Workshop redirect".into()));
             }
             let status = resp.status().as_u16();
+            if status == 407 {
+                tracing::warn!(
+                    app_id = ctx.app_id,
+                    publishedfileid = ctx.publishedfileid,
+                    uses_proxy,
+                    error_class = depot::ErrorClass::ProxyAuthRequired.code(),
+                    http_status = 407,
+                    "workshop: legacy proxy authentication required"
+                );
+                return Err(LegacyFetchError::Fatal("Workshop proxy authentication required (HTTP 407)".into()));
+            }
+            if matches!(status, 502 | 503 | 504) {
+                legacy_http_pool().reset_if_gen(client_gen);
+            }
             let content_length = resp.content_length();
             let content_range = resp
                 .headers()
@@ -3771,5 +4136,343 @@ mod tests {
         )
         .await;
         assert!(err.is_err());
+    }
+
+    fn zip_manifest_for_cdn(manifest: &depot::Manifest) -> Vec<u8> {
+        use std::io::Write;
+        let raw = manifest.to_bytes();
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            z.start_file(
+                "manifest",
+                zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+            z.write_all(&raw).unwrap();
+            z.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    async fn spawn_mock_workshop_cdn<F>(handler: F) -> (String, Arc<std::sync::atomic::AtomicUsize>)
+    where
+        F: Fn(usize, String) -> (u16, Vec<u8>) + Send + Sync + 'static,
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let hits_conn = hits_srv.clone();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let call_idx = hits_conn.fetch_add(1, Ordering::SeqCst);
+                    let (status, body) = handler(call_idx, target);
+                    let reason = match status {
+                        200 => "OK",
+                        407 => "Proxy Authentication Required",
+                        502 => "Bad Gateway",
+                        _ => "Error",
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+        (addr.to_string(), hits)
+    }
+
+    #[tokio::test]
+    async fn w94_s4_3_manifest_verified_fails_over_corrupt_and_wrong_gid_origins_and_rejects_407_fast() {
+        use std::sync::atomic::Ordering;
+
+        let valid_manifest = synthetic_depot_manifest(4200, 7001, "mod.pak", &[b"VERIFIED_MOD_BYTES"]);
+        let valid_zip = zip_manifest_for_cdn(&valid_manifest);
+        let wrong_gid_zip = zip_manifest_for_cdn(&synthetic_depot_manifest(4200, 9999, "wrong.pak", &[b"BAD"]));
+
+        // 1. Corrupt/wrong-GID primary origin fails over cleanly to healthy secondary origin via cdn.manifest_verified().
+        let wrong_clone = wrong_gid_zip.clone();
+        let (bad_host, bad_hits) = spawn_mock_workshop_cdn(move |idx, _| {
+            if idx == 0 {
+                (200, wrong_clone.clone())
+            } else {
+                (200, b"PK\x03\x04corrupt-truncated-zip".to_vec())
+            }
+        })
+        .await;
+        let good_clone = valid_zip.clone();
+        let (good_host, good_hits) = spawn_mock_workshop_cdn(move |_, _| (200, good_clone.clone())).await;
+
+        let mut bad_server = depot::Server::simple(bad_host, false, 1.0);
+        bad_server.priority_class = 0;
+        let mut good_server = depot::Server::simple(good_host, false, 2.0);
+        good_server.priority_class = 1;
+        let cdn = depot::Cdn::new(vec![bad_server, good_server]).with_proxy(depot::ProxyConfig::Direct);
+
+        let fetched = fetch_depot_manifest_verified(&cdn, 4200, 9001, 7001, 555_123)
+            .await
+            .expect("manifest_verified must fail over from wrong-GID origin to healthy origin");
+        assert_eq!((fetched.depot, fetched.gid, fetched.files.len()), (4200, 7001, 1));
+        assert_eq!(fetched.files[0].name, "mod.pak");
+        assert!(bad_hits.load(Ordering::SeqCst) >= 1);
+        assert_eq!(good_hits.load(Ordering::SeqCst), 1);
+
+        // 2. request_code == 0 fails fast with ManifestRequestCodeDenied without issuing HTTP requests.
+        let (unused_host, unused_hits) = spawn_mock_workshop_cdn(|_, _| (200, vec![])).await;
+        let cdn_zero = depot::Cdn::new(vec![depot::Server::simple(unused_host, false, 0.0)])
+            .with_proxy(depot::ProxyConfig::Direct);
+        let zero_err = fetch_depot_manifest_verified(&cdn_zero, 4200, 9001, 7001, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(zero_err.classify(), depot::ErrorClass::ManifestRequestCodeDenied);
+        assert_eq!(unused_hits.load(Ordering::SeqCst), 0);
+
+        // 3. HTTP 407 Proxy Authentication Required fails fast on attempt 1 without retrying.
+        let (auth_host, auth_hits) = spawn_mock_workshop_cdn(|_, _| (407, vec![])).await;
+        let cdn_407 = depot::Cdn::new(vec![depot::Server::simple(auth_host, false, 0.0)])
+            .with_proxy(depot::ProxyConfig::Direct);
+        let err_407 = fetch_depot_manifest_verified(&cdn_407, 4200, 9001, 7001, 555_123)
+            .await
+            .unwrap_err();
+        assert_eq!(err_407.classify(), depot::ErrorClass::ProxyAuthRequired);
+        assert_eq!(err_407.http_status(), Some(407));
+        assert_eq!(auth_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn w94_s4_3_proxy_disconnect_502_evicts_pool_and_recovers_manifest_and_legacy_pool() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Real loopback HTTP proxy: attempt 0 returns HTTP 502 (stale proxy gateway fault);
+        //    attempt 1 serves valid zipped manifest over the proxied CDN request.
+        let manifest = synthetic_depot_manifest(4200, 8002, "proxied.pak", &[b"PROXIED_PAYLOAD"]);
+        let manifest_zip = zip_manifest_for_cdn(&manifest);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = proxy_hits.clone();
+        let zip_srv = manifest_zip.clone();
+        let proxy_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap_or(Err(std::io::Error::other("timeout"))) else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = match sock.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => continue,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req.contains("/depot/4200/manifest/8002/5/998877"),
+                    "expected proxied manifest request, got: {req}"
+                );
+                let hit = hits_srv.fetch_add(1, Ordering::SeqCst);
+                if hit == 0 {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        zip_srv.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&zip_srv).await;
+                    break;
+                }
+            }
+        });
+
+        let cdn = depot::Cdn::new(vec![depot::Server::simple("cdn.workshop.invalid", false, 0.0)])
+            .with_proxy(depot::ProxyConfig::Url(proxy_addr.to_string()));
+        assert!(cdn.uses_proxy());
+
+        let recovered = fetch_depot_manifest_verified(&cdn, 4200, 9002, 8002, 998877)
+            .await
+            .expect("proxy 502 must evict pool and recover on retry");
+        let _ = proxy_task.await;
+        assert_eq!((recovered.depot, recovered.gid), (4200, 8002));
+        assert_eq!(recovered.files[0].name, "proxied.pak");
+        assert!(proxy_hits.load(Ordering::SeqCst) >= 2);
+
+        // 2. LegacyHttpPool generation tracking & proxy normalization.
+        assert_eq!(normalize_proxy_url(" 127.0.0.1:7897 "), "http://127.0.0.1:7897");
+        assert_eq!(normalize_proxy_url("http://127.0.0.1:7897"), "http://127.0.0.1:7897");
+
+        let pool = LegacyHttpPool::new();
+        let (g1, p1, _) = pool.client_for_proxy(net::connection::ProxyResolution::Url("127.0.0.1:7897".into()));
+        let (g1_same, _, _) = pool.client_for_proxy(net::connection::ProxyResolution::Url("127.0.0.1:7897".into()));
+        assert_eq!(g1, g1_same);
+        assert_eq!(p1, net::connection::ProxyResolution::Url("127.0.0.1:7897".into()));
+
+        // Resetting the active generation evicts stale sockets; stale generation reset is ignored.
+        assert!(pool.reset_if_gen(g1));
+        assert!(!pool.reset_if_gen(g1));
+        let (g2, _, _) = pool.client_for_proxy(net::connection::ProxyResolution::Url("127.0.0.1:7897".into()));
+        assert_eq!(g2, g1 + 1);
+
+        // Switching proxy resolution cleanly advances generation.
+        let (g3, p3, _) = pool.client_for_proxy(net::connection::ProxyResolution::Direct);
+        assert_eq!(g3, g2 + 1);
+        assert_eq!(p3, net::connection::ProxyResolution::Direct);
+    }
+
+    #[tokio::test]
+    async fn w94_s4_3_atomic_update_manifest_cache_removes_obsolete_files_and_survives_interrupted_resume() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = temp.path().canonicalize().unwrap();
+        let app: AppId = 4200;
+        let item = 7001;
+        let owned = workshop_record_path(&library, app).unwrap();
+        let ws = owned.parent().unwrap().join("workshop");
+        let dir = ws.join(format!("content/{app}/{item}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_multi_file_manifest = |gid: u64, files: &[(&str, &[u8])]| -> depot::Manifest {
+            let mut entries = Vec::new();
+            let mut total = 0u64;
+            for &(name, data) in files {
+                let sha = Sha1::digest(data).to_vec();
+                let len = data.len() as u64;
+                total += len;
+                entries.push(depot::manifest::FileEntry {
+                    name: name.into(),
+                    size: len,
+                    sha: sha.clone(),
+                    chunks: vec![depot::manifest::Chunk {
+                        sha,
+                        offset: 0,
+                        size: data.len() as u32,
+                        compressed: data.len() as u32,
+                    }],
+                    directory: false,
+                    executable: false,
+                    link: None,
+                });
+            }
+            depot::Manifest {
+                depot: app,
+                gid,
+                encrypted_names: false,
+                files: entries,
+                original_size: total,
+                compressed_size: total,
+            }
+        };
+
+        // Phase 1: Install v1 (old_only.pak + shared.pak) via staged `.sirpart` and persist verified v1 manifest atomically.
+        let v1_old = b"V1_OBSOLETE_MOD_FILE";
+        let v1_shared = b"V1_SHARED_DATA";
+        let m_v1 = make_multi_file_manifest(1001, &[("old_only.pak", v1_old), ("shared.pak", v1_shared)]);
+        std::fs::write(dir.join("old_only.pak.sirpart"), v1_old).unwrap();
+        std::fs::write(dir.join("shared.pak.sirpart"), v1_shared).unwrap();
+        std::fs::write(dir.join("user_config.ini"), b"keep_user_settings=1").unwrap();
+
+        let size_v1 = install_depot_manifest_atomic(
+            Arc::new(depot::Cdn::new(vec![])),
+            app,
+            item,
+            1001,
+            None,
+            Some(&ws),
+            m_v1,
+            vec![0u8; 32],
+            &dir,
+            4,
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(size_v1, (v1_old.len() + v1_shared.len()) as u64);
+        assert_eq!(std::fs::read(dir.join("old_only.pak")).unwrap(), v1_old);
+        assert_eq!(std::fs::read(dir.join("shared.pak")).unwrap(), v1_shared);
+
+        let v1_cache = workshop_manifest_cache_path(&ws, app, item, 1001).unwrap();
+        let cached_v1 = depot::Manifest::read_verified(&v1_cache, app, 1001).unwrap();
+        assert_eq!(cached_v1.files.len(), 2);
+
+        // Phase 2: Interrupted v2 update (shared.pak updated + new_v2.pak added, old_only.pak dropped).
+        // Only shared.pak.sirpart is verified; new_v2.pak.sirpart is missing -> fails with 0-server offline CDN.
+        // Atomic barrier must leave v1 files, v1 cached manifest, and user_config.ini completely intact!
+        let v2_shared = b"V2_SHARED_DATA_UPDATED";
+        let v2_new = b"V2_NEW_CONTENT_FILE";
+        let m_v2 = make_multi_file_manifest(1002, &[("shared.pak", v2_shared), ("new_v2.pak", v2_new)]);
+        std::fs::write(dir.join("shared.pak.sirpart"), v2_shared).unwrap();
+
+        let cut_err = install_depot_manifest_atomic(
+            Arc::new(depot::Cdn::new(vec![])),
+            app,
+            item,
+            1002,
+            Some(1001),
+            Some(&ws),
+            m_v2.clone(),
+            vec![0u8; 32],
+            &dir,
+            4,
+            0,
+        )
+        .await
+        .unwrap_err();
+        assert!(!cut_err.is_empty());
+        assert_eq!(std::fs::read(dir.join("old_only.pak")).unwrap(), v1_old);
+        assert_eq!(std::fs::read(dir.join("shared.pak")).unwrap(), v1_shared);
+        assert!(!dir.join("new_v2.pak").exists());
+        assert!(dir.join("shared.pak.sirpart").is_file(), "staged .sirpart preserved for resume");
+        assert!(depot::Manifest::read_verified(&v1_cache, app, 1001).is_ok());
+
+        // Phase 3: Complete v2 stage and resume -> commits v2 atomically, removes obsolete old_only.pak,
+        // preserves user_config.ini, atomically caches v2 manifest, and removes superseded v1 manifest cache!
+        std::fs::write(dir.join("new_v2.pak.sirpart"), v2_new).unwrap();
+        let size_v2 = install_depot_manifest_atomic(
+            Arc::new(depot::Cdn::new(vec![])),
+            app,
+            item,
+            1002,
+            Some(1001),
+            Some(&ws),
+            m_v2,
+            vec![0u8; 32],
+            &dir,
+            4,
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(size_v2, (v2_shared.len() + v2_new.len()) as u64);
+        assert_eq!(std::fs::read(dir.join("shared.pak")).unwrap(), v2_shared);
+        assert_eq!(std::fs::read(dir.join("new_v2.pak")).unwrap(), v2_new);
+        assert!(!dir.join("old_only.pak").exists(), "obsolete v1 file must be removed after atomic v2 commit");
+        assert_eq!(std::fs::read(dir.join("user_config.ini")).unwrap(), b"keep_user_settings=1");
+        assert!(!has_incomplete_sirpart(&dir));
+
+        let v2_cache = workshop_manifest_cache_path(&ws, app, item, 1002).unwrap();
+        let cached_v2 = depot::Manifest::read_verified(&v2_cache, app, 1002).unwrap();
+        assert_eq!(cached_v2.files.len(), 2);
+        assert!(!v1_cache.exists(), "superseded v1 manifest cache must be removed after v2 commit");
     }
 }
