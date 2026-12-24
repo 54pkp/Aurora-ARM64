@@ -143,6 +143,57 @@ pub(crate) fn compute_home_carousel_layout_calibrated(
     }
 }
 
+/// Shared SteamOS Home calibrated subtitle layout (`home.topbar.default.layout.json`
+/// node 26: `12px/700`, `line-height: 14px`, `letter-spacing: 0.5px`).
+#[allow(dead_code)]
+pub(crate) fn home_calibrated_subtitle_job(
+    text: String,
+    max_width: f32,
+    css: f32,
+    color: Color32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::simple_format(
+        text,
+        egui::text::TextFormat {
+            font_id: w::font_bold(12.0 * css),
+            line_height: Some(14.0 * css),
+            extra_letter_spacing: 0.5 * css,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = max_width.max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('\u{2026}');
+    job
+}
+
+/// Shared tracked single-line galley helper using `Color32::PLACEHOLDER` so callers
+/// supply the final ink via `Painter::galley(..., ink)` while preserving exact
+/// SteamOS CSS `letter-spacing: 0.5px` (`home.topbar.default` & `home.tab.*.default`).
+#[allow(dead_code)]
+pub(crate) fn home_tracked_no_wrap(
+    p: &Painter,
+    text: String,
+    font: egui::FontId,
+    letter_spacing: f32,
+    line_height: Option<f32>,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_format(
+        text,
+        egui::text::TextFormat {
+            font_id: font,
+            line_height,
+            extra_letter_spacing: letter_spacing,
+            color: Color32::PLACEHOLDER,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = f32::INFINITY;
+    p.layout_job(job)
+}
+
 /// Shared SteamOS first-screen focused caption painter (`home.topbar.default.layout.json`
 /// nodes 24–26: title `18px/800` at `y=636.5`, play mark `10×10` `#59BF40` at `y=657.5`,
 /// playtime `12px/700` `white 50%` at `x=45, y=657`).
@@ -182,27 +233,14 @@ pub(crate) fn paint_home_captured_caption_shared(
         let text_x = title_x + 15.5 * css;
         let text_w = (max_width - 15.5 * css).max(1.0);
         let ink = SpPalette::LABEL_SUBTEXT.gamma_multiply(alpha);
-        let mut job = egui::text::LayoutJob::simple_format(
-            sub.to_owned(),
-            egui::text::TextFormat {
-                font_id: w::font_bold(12.0 * css),
-                line_height: Some(14.0 * css),
-                extra_letter_spacing: 0.5 * css,
-                color: ink,
-                ..Default::default()
-            },
-        );
-        job.wrap.max_width = text_w;
-        job.wrap.max_rows = 1;
-        job.wrap.break_anywhere = true;
-        job.wrap.overflow_character = Some('\u{2026}');
-        let galley = p.layout_job(job);
+        let galley = p.layout_job(home_calibrated_subtitle_job(sub.to_owned(), text_w, css, ink));
         p.galley(pos2(text_x, meta_y), galley, ink);
     }
 }
 
 /// Shared SteamOS first-screen lower 3-tab legend (`home.topbar.default.layout.json`
-/// nodes 64–70: `新情报速递` + blue unread dot `10×10`, `好友` + green `22px` online pill, `推荐`).
+/// nodes 64–70: `新情报速递` + blue unread dot `10×10`, `好友` + green `22px` online pill, `推荐`,
+/// `12px/700`, `letter-spacing: 0.5px`).
 #[allow(dead_code)]
 pub(crate) fn paint_home_lower_tabs_legend_shared(
     p: &Painter,
@@ -218,6 +256,7 @@ pub(crate) fn paint_home_lower_tabs_legend_shared(
     }
     let label_font = w::font_bold(12.0 * css);
     let count_font = w::font_bold(12.0 * css);
+    let tracking = 0.5 * css;
     let addon_gap = 8.0 * css;
     let tab_gap = 26.0 * css;
     let dot_d = 10.0 * css;
@@ -226,10 +265,11 @@ pub(crate) fn paint_home_lower_tabs_legend_shared(
     let badge_icon = 16.0 * css;
     let badge_icon_gap = 2.5 * css;
 
-    let label_galleys: [_; 3] = labels.map(|l| p.layout_no_wrap(l.to_owned(), label_font.clone(), Color32::PLACEHOLDER));
+    let label_galleys: [_; 3] =
+        labels.map(|l| home_tracked_no_wrap(p, l.to_owned(), label_font.clone(), tracking, None));
     let count_galley = online_friends
         .filter(|&n| n > 0)
-        .map(|n| p.layout_no_wrap(n.to_string(), count_font.clone(), Color32::PLACEHOLDER));
+        .map(|n| home_tracked_no_wrap(p, n.to_string(), count_font.clone(), tracking, Some(10.0 * css)));
     let badge_w = count_galley
         .as_ref()
         .map_or(0.0, |g| 2.0 * badge_pad + badge_icon + badge_icon_gap + g.size().x);
@@ -250,11 +290,11 @@ pub(crate) fn paint_home_lower_tabs_legend_shared(
         let mut right = x + lw;
         if idx == 0 && unread_news {
             right += addon_gap;
-            p.circle_filled(pos2(right + dot_d * 0.5, center_y), dot_d * 0.5, Color32::from_rgb(23, 125, 198));
+            p.circle_filled(pos2(right + dot_d * 0.5, center_y), dot_d * 0.5, Color32::from_rgb(22, 124, 198));
         } else if idx == 1 && let Some(count) = count_galley.as_ref() {
             right += addon_gap;
             let badge = Rect::from_min_size(pos2(right, center_y - badge_h * 0.5), vec2(badge_w, badge_h));
-            p.rect_filled(badge, primitives::corner_radius(badge_h * 0.5), Color32::from_rgb(30, 86, 50));
+            p.rect_filled(badge, primitives::corner_radius(badge_h * 0.5), Color32::from_rgb(29, 86, 50));
             let icon_center = pos2(badge.left() + badge_pad + 0.5 * badge_icon, center_y);
             home_scene_paint::paint_home_friend_silhouettes(
                 p,
@@ -536,4 +576,67 @@ fn paint_home_library_tail(p: &Painter, shown: Rect, focused: bool, s: f32, labe
         .anchor_size(pos2(shown.center().x, shown.center().y + 8.0 * s), galley.size())
         .min;
     p.with_clip_rect(shown.intersect(p.clip_rect())).galley(text_pos, galley, fg);
+}
+
+#[cfg(test)]
+mod home_recents_paint_tests {
+    use super::*;
+
+    #[test]
+    fn w91_home_shared_caption_and_tab_legend_enforce_steamos_tracking_and_bounds() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(screen);
+            paint_home_captured_caption_shared(
+                &p,
+                26.5,
+                630.5,
+                480.5,
+                1.0,
+                "VVVVVV",
+                Some("60 min past 2 weeks"),
+                1.0,
+            );
+            paint_home_lower_tabs_legend_shared(
+                &p,
+                screen.center().x,
+                695.5,
+                1.0,
+                ["What's New", "Friends", "Recommended"],
+                true,
+                Some(36),
+            );
+        });
+        frame.textures_delta.clear();
+        let mut has_subtitle_tracking = false;
+        let mut has_tab_tracking = false;
+        let mut has_blue_dot = false;
+        let mut has_green_pill = false;
+        for clipped in &frame.shapes {
+            match &clipped.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "60 min past 2 weeks" => {
+                    let fmt = &t.galley.job.sections[0].format;
+                    assert!((fmt.extra_letter_spacing - 0.5).abs() < 0.001);
+                    assert_eq!(fmt.line_height, Some(14.0));
+                    has_subtitle_tracking = true;
+                }
+                egui::Shape::Text(t) if t.galley.job.text == "Friends" => {
+                    let fmt = &t.galley.job.sections[0].format;
+                    assert!((fmt.extra_letter_spacing - 0.5).abs() < 0.001);
+                    has_tab_tracking = true;
+                }
+                egui::Shape::Circle(c) if c.fill == Color32::from_rgb(22, 124, 198) => {
+                    assert!((c.radius - 5.0).abs() < 0.01);
+                    has_blue_dot = true;
+                }
+                egui::Shape::Rect(r) if r.fill == Color32::from_rgb(29, 86, 50) => {
+                    assert!((r.rect.height() - 22.0).abs() < 0.01);
+                    has_green_pill = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(has_subtitle_tracking && has_tab_tracking && has_blue_dot && has_green_pill);
+    }
 }

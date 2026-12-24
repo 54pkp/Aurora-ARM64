@@ -819,7 +819,7 @@ fn draw_inner_calibrated(
                 card_layout.rect
             };
             let painted_target = measured_card_rect(art_rect);
-            if odin_resting && card_layout.is_featured_wide {
+            if odin_resting && (card_layout.is_featured_wide || calibrated_resting) {
                 home_scene_paint::paint_featured_card_shadow(ui.painter(), painted_target, layout_css);
             }
             let shown = paint_carousel_game_capsule_with_art(
@@ -836,7 +836,7 @@ fn draw_inner_calibrated(
                 s,
                 portrait_art,
             );
-            if odin_resting && card_layout.is_featured_wide {
+            if odin_resting && (card_layout.is_featured_wide || calibrated_resting) {
                 home_scene_paint::paint_featured_card_shine(ui.painter(), shown);
             }
             if let Some(&(controller_full, deck_verified)) = card_compat.get(card_layout.index)
@@ -858,10 +858,12 @@ fn draw_inner_calibrated(
                     card.friends_playing,
                 );
             }
-            if card_layout.is_featured_wide && (news_heading.is_some() || calibrated_resting) {
-                // Save the paint anchor for the focused header glow regardless of
-                // whether news items have loaded yet; final focus is verified after
-                // lower regions register pointer focus.
+            if (card_layout.is_featured_wide && (news_heading.is_some() || calibrated_resting))
+                || calibrated_resting
+            {
+                // Save the paint anchor for the focused capsule glow (M03 portrait
+                // or M04 featured header) regardless of whether news items have
+                // loaded yet; final focus is verified after lower regions register.
                 let snap_back = if news_heading.is_some() && density.is_finite() && density > 0.0 {
                     1.0 / density
                 } else {
@@ -869,6 +871,7 @@ fn draw_inner_calibrated(
                 };
                 measured_header = Some((
                     card.app_id,
+                    card_layout.is_featured_wide,
                     shown.min + vec2(0.0, snap_back),
                     shown,
                 ));
@@ -878,6 +881,9 @@ fn draw_inner_calibrated(
                 // wide aspect, drop shadow, ambient header glow, specular lift,
                 // and below-card caption—without a detached white outer border.
                 bp.focus.hide_ring();
+            } else if calibrated_resting {
+                // Sharp `r = 0` outer focus ring matching SteamOS sharp capsules.
+                bp.focus.ring_around_clipped(shown, 0.0, clip.intersect(view));
             } else if let Some(u) = news_heading.filter(|_| card_layout.is_featured_wide) {
                 ui.painter().rect_stroke(shown.expand(3.0*u), CornerRadius::ZERO,
                     Stroke::new(2.5*u, Color32::from_white_alpha(118)), StrokeKind::Outside);
@@ -938,7 +944,9 @@ fn draw_inner_calibrated(
         let app = model.carousel.iter().find(|card| card.focus_id == focus && card.app_id != 0)?.app_id;
         let glow = measured_header
             .filter(|(owner, ..)| *owner == app)
-            .and_then(|(_, origin, card_rect)| live_header_glow(ui, app, origin, layout_css, portrait_art, card_rect));
+            .and_then(|(_, featured, origin, card_rect)| {
+                live_capsule_glow(ui, app, featured, origin, layout_css, portrait_art, card_rect)
+            });
         glow_bound = glow.is_some();
         let urls = gap15::hero_urls(ui, portrait_art.map(|(root, rt, _)| (root, rt)), app);
         let mut shapes = Vec::with_capacity(2);
@@ -1321,6 +1329,9 @@ fn draw_odin_home_tab_row(
     let label_font = w::font_bold(if news || cal_resting { 12.0 * css } else { 16.0 * s });
     let count_font = w::font_bold(slot_addon.count_size);
 
+    let tracking = if news || cal_resting { 0.5 * css } else { 0.0 };
+    let count_lh = (news || cal_resting).then_some(10.0 * css);
+
     struct TabRun {
         label: std::sync::Arc<egui::Galley>,
         count: Option<std::sync::Arc<egui::Galley>>,
@@ -1328,9 +1339,17 @@ fn draw_odin_home_tab_row(
         pill_w: f32,
     }
     let runs: Vec<_> = tabs.iter().map(|tab| {
-        let label = p.layout_no_wrap(tab.label.to_string(), label_font.clone(), Color32::PLACEHOLDER);
+        let label = if tracking > 0.0 {
+            home_tracked_no_wrap(p, tab.label.to_string(), label_font.clone(), tracking, None)
+        } else {
+            p.layout_no_wrap(tab.label.to_string(), label_font.clone(), Color32::PLACEHOLDER)
+        };
         let count = tab.count.filter(|&n| n > 0).map(|n| {
-            p.layout_no_wrap(n.to_string(), count_font.clone(), Color32::PLACEHOLDER)
+            if tracking > 0.0 {
+                home_tracked_no_wrap(p, n.to_string(), count_font.clone(), tracking, count_lh)
+            } else {
+                p.layout_no_wrap(n.to_string(), count_font.clone(), Color32::PLACEHOLDER)
+            }
         });
         let badge_w = count.as_ref().map_or(0.0, |g| {
             slot_addon.badge_width(g.size().x)
@@ -1422,13 +1441,23 @@ fn draw_odin_home_tab_row(
             let d = ink_addon.dot_diameter;
             p.circle_filled(
                 pos2(right + d * 0.5, cy), d * 0.5,
-                if news { Color32::from_rgb(26, 159, 255) } else { Color32::from_rgb(23, 125, 198) },
+                if news { Color32::from_rgb(26, 159, 255) } else { Color32::from_rgb(22, 124, 198) },
             );
             right += d;
         }
         if let Some(count) = run.count {
             let count = if resting {
-                p.layout_no_wrap(count.job.text.clone(), w::font_bold(ink_addon.count_size), Color32::PLACEHOLDER)
+                if tracking > 0.0 {
+                    home_tracked_no_wrap(
+                        p,
+                        count.job.text.clone(),
+                        w::font_bold(ink_addon.count_size),
+                        tracking,
+                        count_lh,
+                    )
+                } else {
+                    p.layout_no_wrap(count.job.text.clone(), w::font_bold(ink_addon.count_size), Color32::PLACEHOLDER)
+                }
             } else {
                 count
             };
@@ -1456,7 +1485,7 @@ fn draw_odin_home_tab_row(
             } else if news {
                 Color32::from_rgb(35, 108, 57)
             } else {
-                Color32::from_rgb(30, 86, 50)
+                Color32::from_rgb(29, 86, 50)
             };
             p.rect_filled(badge, primitives::corner_radius(badge_h * 0.5), badge_bg);
             let icon_w = ink_addon.badge_icon;
@@ -1507,24 +1536,6 @@ fn draw_lower_tabs(
         let l = bands.map_or(view.center().x - w * 0.5, |(_, g)| view.left() + g.side);
         (l, w)
     };
-    let tab_bar_h = if let Some(css) = cal_css {
-        (39.0 * css).max(paint::MIN_HIT_TARGET_PX)
-    } else {
-        bands.map_or_else(|| home_tab_bar_height(s), |(_, g)| g.tab_h)
-    };
-    let tab_bar_rect =
-        Rect::from_min_size(pos2(content_left, tab_bar_top), vec2(content_w, tab_bar_h));
-
-    let tab_items: [SpTabItem<'_>; 3] = HomeTab::ALL.map(|tab| SpTabItem {
-        id: tab.id(),
-        label: tab.label(),
-        count: match tab {
-            HomeTab::Friends if model.online_friends_count > 0 => Some(model.online_friends_count),
-            _ => None,
-        },
-        unread_dot: matches!(tab, HomeTab::WhatsNew) && model.show_whats_new && !model.news.is_empty(),
-    });
-
     let odin_tabs = input.odin_recents && model.installed_ready && !model.carousel.is_empty();
     // Retain the underlying first-screen legend while a side drawer owns input.
     let resting_badge =
@@ -1535,13 +1546,49 @@ fn draw_lower_tabs(
         && (scrolled_to_lower || bp.focus.current.is_some_and(|id| model.lower_pane_focus(id)));
     let news_focus = lower_pane_active
         || (bands.is_some() && bp.focus.current.is_some_and(|id| model.news_feed_focus(id)));
+
+    // Official `home.topbar.default.layout.json` centers the resting 3-tab
+    // legend at `cy = 695.5 CSS` (`tab_bar_top + 19.5 CSS`), while all 3
+    // pinned lower-tab goldens (`home.tab.*.default.layout.json` node 108)
+    // expand the sticky tab header to `58 CSS` (`y = 40..98 CSS`, pill
+    // `52..86 CSS`, content `+8 CSS` below at `y = 106 CSS`).
+    let tab_bar_h = if let Some(css) = cal_css {
+        if lower_pane_active {
+            (58.0 * css).max(paint::MIN_HIT_TARGET_PX)
+        } else {
+            (39.0 * css).max(paint::MIN_HIT_TARGET_PX)
+        }
+    } else {
+        bands.map_or_else(|| home_tab_bar_height(s), |(_, g)| g.tab_h)
+    };
+    let effective_tab_top = if let Some(css) = cal_css.filter(|_| !lower_pane_active) {
+        (tab_bar_top + 19.5 * css) - tab_bar_h * 0.5
+    } else {
+        tab_bar_top
+    };
+    let tab_bar_rect =
+        Rect::from_min_size(pos2(content_left, effective_tab_top), vec2(content_w, tab_bar_h));
+
+    let show_news_dot = model.show_whats_new
+        && !model.news.is_empty()
+        && !(lower_pane_active && model.active_tab == HomeTab::WhatsNew);
+    let tab_items: [SpTabItem<'_>; 3] = HomeTab::ALL.map(|tab| SpTabItem {
+        id: tab.id(),
+        label: tab.label(),
+        count: match tab {
+            HomeTab::Friends if model.online_friends_count > 0 => Some(model.online_friends_count),
+            _ => None,
+        },
+        unread_dot: matches!(tab, HomeTab::WhatsNew) && show_news_dot,
+    });
+
     if news_focus {
         let pane_pad = cal_css.map(|css| 10.0 * css).or_else(|| bands.map(|(u, _)| 10.0 * u)).unwrap_or(0.0);
         let pane_top = (tab_bar_top - pane_pad).max(view.top());
         let pane = Rect::from_min_max(pos2(view.left(), pane_top), view.max);
         if pane.is_positive() {
             let pane_bg = if cal_css.is_some() {
-                Color32::from_rgb(9, 13, 18)
+                Color32::from_rgb(9, 13, 19)
             } else {
                 Color32::from_rgb(12, 16, 20)
             };
@@ -1581,14 +1628,20 @@ fn draw_lower_tabs(
     let sticky = visible_tabs != tab_bar_rect;
     if sticky {
         let backing = Rect::from_min_max(view.min, pos2(view.right(), visible_tabs.bottom()));
-        let color = if cal_css.is_some() {
-            Color32::from_rgb(9, 13, 18)
-        } else if bands.is_some() {
-            Color32::from_rgb(12, 16, 20)
+        if let Some(css) = cal_css {
+            home_scene_paint::paint_home_sticky_tab_backdrop(
+                &ui.painter().with_clip_rect(clip.intersect(view)),
+                backing,
+                css,
+            );
         } else {
-            SpPalette::GREYNEUTRAL_2
-        };
-        ui.painter().rect_filled(backing, CornerRadius::ZERO, color);
+            let color = if bands.is_some() {
+                Color32::from_rgb(12, 16, 20)
+            } else {
+                SpPalette::GREYNEUTRAL_2
+            };
+            ui.painter().rect_filled(backing, CornerRadius::ZERO, color);
+        }
     }
     let activated = if odin_tabs {
         draw_odin_home_tab_row(
@@ -1627,14 +1680,14 @@ fn draw_lower_tabs(
     if sticky { ui.set_clip_rect(feed_clip); }
     let panel_s = cal_css.unwrap_or(s);
     let mut panel_top = if let Some(css) = cal_css {
-        tab_bar_rect.bottom() + 20.0 * css
+        tab_bar_rect.bottom() + if lower_pane_active { 8.0 } else { 20.0 } * css
     } else {
         home_lower_panel_top(tab_bar_rect.bottom(), s, !model.carousel.is_empty())
     };
     if let Some(css) = cal_css.filter(|_| model.active_tab == HomeTab::WhatsNew && model.show_whats_new && !model.news.is_empty()) {
-        bp.steam_home_navigation.news_anchor = Some((tab_bar_top - top - 12.0 * css).max(0.0));
+        bp.steam_home_navigation.news_anchor = Some((tab_bar_top - top).max(0.0));
         let banner = Rect::from_min_size(
-            pos2(content_left, tab_bar_rect.bottom() + 20.0 * css),
+            pos2(content_left, panel_top),
             vec2(content_w, 215.0 * css),
         );
         if paint_news_store_entry(bp, ui, banner, feed_clip, css, s) && action.is_none() {
@@ -1727,7 +1780,17 @@ fn draw_lower_tabs(
             if action.is_none() { action = next; }
         }
     }
-    if sticky { ui.set_clip_rect(clip); }
+    if sticky {
+        ui.set_clip_rect(clip);
+        if let Some(css) = cal_css {
+            let backing = Rect::from_min_max(view.min, pos2(view.right(), visible_tabs.bottom()));
+            home_scene_paint::paint_home_sticky_tab_fade(
+                &ui.painter().with_clip_rect(clip.intersect(view)),
+                backing,
+                css,
+            );
+        }
+    }
 
     bp.steam_home_navigation.lower_top = Some(tab_bar_rect.top());
     let options = model.focused_options_target(bp.focus.current).filter(|_| {
@@ -1760,6 +1823,7 @@ fn home_hero_mesh(texture: egui::load::SizedTexture, rect: Rect, clip: Rect) -> 
 #[derive(Clone)]
 struct HomeHeaderGlow {
     app: AppId,
+    featured: bool,
     source: std::sync::Weak<egui::ColorImage>,
     handle: egui::TextureHandle,
 }
@@ -1772,9 +1836,10 @@ fn clear_home_header_glow(ctx: &egui::Context) {
     ctx.data_mut(|d| { d.remove::<HomeHeaderGlow>(home_header_glow_cache_id()); });
 }
 
-fn live_header_glow(
+fn live_capsule_glow(
     ui: &Ui,
     app: AppId,
+    featured: bool,
     origin: Pos2,
     css: f32,
     portrait_art: Option<gap15::PortraitArt<'_>>,
@@ -1784,8 +1849,12 @@ fn live_header_glow(
         return None;
     }
     let ctx = ui.ctx();
-    let mut candidates = gap15::header_urls(ui, portrait_art, app, card_rect);
-    let fallback = art::header(app);
+    let mut candidates = if featured {
+        gap15::header_urls(ui, portrait_art, app, card_rect)
+    } else {
+        gap15::portrait_urls(ui, portrait_art, app, card_rect)
+    };
+    let fallback = if featured { art::header(app) } else { art::capsule(app) };
     if !candidates.contains(&fallback) {
         candidates.push(fallback);
     }
@@ -1798,16 +1867,24 @@ fn live_header_glow(
     let id = home_header_glow_cache_id();
     let source = std::sync::Arc::downgrade(&image);
     let cached = ctx.data(|d| d.get_temp::<HomeHeaderGlow>(id));
-    let texture = if let Some(cached) = cached.filter(|c| c.app == app && c.source.ptr_eq(&source)) {
+    let texture = if let Some(cached) = cached.filter(|c| c.app == app && c.featured == featured && c.source.ptr_eq(&source)) {
         cached.handle.id()
     } else {
-        let glow = home_scene_paint::header_glow(image.size, &image.pixels)?;
+        let glow = if featured {
+            home_scene_paint::header_glow(image.size, &image.pixels)?
+        } else {
+            home_scene_paint::portrait_glow(image.size, &image.pixels)?
+        };
         let handle = ctx.load_texture("steam-home-header-glow", glow, egui::TextureOptions::LINEAR);
         let texture = handle.id();
-        ctx.data_mut(|d| d.insert_temp(id, HomeHeaderGlow { app, source, handle }));
+        ctx.data_mut(|d| d.insert_temp(id, HomeHeaderGlow { app, featured, source, handle }));
         texture
     };
-    Some(home_scene_paint::header_glow_shape(texture, origin, css))
+    Some(if featured {
+        home_scene_paint::header_glow_shape(texture, origin, css)
+    } else {
+        home_scene_paint::portrait_glow_shape(texture, origin, css)
+    })
 }
 
 fn home_hero_uri(url: &str, logical_size: egui::Vec2, pixels_per_point: f32) -> String {
@@ -2000,21 +2077,7 @@ fn carousel_social_caption(running: bool, status: &str, friends: &str) -> String
 fn home_recent_duration_job(minutes: u64, max_w: f32, s: f32, color: Color32) -> egui::text::LayoutJob {
     // Steam shows the localized minute form at exactly 60 minutes.
     let time = if minutes <= 60 { t!("{n} min", n = minutes) } else { ui::playtime(minutes) };
-    let mut job = egui::text::LayoutJob::simple_format(
-        t!("{time} past 2 weeks|steam-home", time = time),
-        egui::text::TextFormat {
-            font_id: w::font_bold(12.0 * s),
-            line_height: Some(14.0 * s),
-            extra_letter_spacing: 0.5 * s,
-            color,
-            ..Default::default()
-        },
-    );
-    job.wrap.max_width = max_w.max(1.0);
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    job.wrap.overflow_character = Some('…');
-    job
+    home_calibrated_subtitle_job(t!("{time} past 2 weeks|steam-home", time = time), max_w, s, color)
 }
 
 /// Paint the focused game's title and real status underneath its artwork.
@@ -2163,15 +2226,21 @@ fn paint_focused_carousel_label(
     if card.friends_playing > 0 {
         let friends_text = t!("Friends playing right now: {n}", n = card.friends_playing);
         let combined = carousel_social_caption(card.running, &card.status_label, &friends_text);
-        paint::line(
-            &clipped,
-            pos2(meta_x, meta_y),
-            Align2::LEFT_TOP,
-            &combined,
-            w::font(SpTypography::ACTIVITY_META * s),
-            SpPalette::PLAY_GREEN.gamma_multiply(alpha),
-            meta_w,
-        );
+        let ink = SpPalette::PLAY_GREEN.gamma_multiply(alpha);
+        if calibrated {
+            let galley = clipped.layout_job(home_calibrated_subtitle_job(combined, meta_w, s, ink));
+            clipped.galley(pos2(meta_x, meta_y), galley, ink);
+        } else {
+            paint::line(
+                &clipped,
+                pos2(meta_x, meta_y),
+                Align2::LEFT_TOP,
+                &combined,
+                w::font(SpTypography::ACTIVITY_META * s),
+                ink,
+                meta_w,
+            );
+        }
     } else if (featured.is_some() || portrait.is_some())
         && card.installed && !card.running && !card.soundtrack
         && let Some(minutes) = card.recent_minutes.filter(|&minutes| minutes > 0)
@@ -2185,15 +2254,26 @@ fn paint_focused_carousel_label(
         } else {
             SpPalette::LABEL_SUBTEXT
         };
-        paint::line(
-            &clipped,
-            pos2(meta_x, meta_y),
-            Align2::LEFT_TOP,
-            &card.status_label,
-            w::font(SpTypography::ACTIVITY_META * s),
-            meta_col.gamma_multiply(alpha),
-            meta_w,
-        );
+        let ink = meta_col.gamma_multiply(alpha);
+        if calibrated {
+            let galley = clipped.layout_job(home_calibrated_subtitle_job(
+                card.status_label.clone(),
+                meta_w,
+                s,
+                ink,
+            ));
+            clipped.galley(pos2(meta_x, meta_y), galley, ink);
+        } else {
+            paint::line(
+                &clipped,
+                pos2(meta_x, meta_y),
+                Align2::LEFT_TOP,
+                &card.status_label,
+                w::font(SpTypography::ACTIVITY_META * s),
+                ink,
+                meta_w,
+            );
+        }
     }
 }
 
@@ -2383,6 +2463,7 @@ struct NewsRail {
     date_h: f32,
     gap: f32,
     odin: bool,
+    calibrated: bool,
 }
 
 impl NewsRail {
@@ -2399,6 +2480,7 @@ impl NewsRail {
             date_h: 22.0 * css,
             gap: 12.0 * css,
             odin: true,
+            calibrated: true,
         }
     }
 
@@ -2406,19 +2488,19 @@ impl NewsRail {
         if let Some(g) = bands {
             Self {
                 left, width: g.width, card_w: g.story_w, img_h: g.art_h,
-                meta_h: g.meta_h, date_h: g.date_h, gap: g.story_gap, odin: true,
+                meta_h: g.meta_h, date_h: g.date_h, gap: g.story_gap, odin: true, calibrated: false,
             }
         } else if let Some(view) = view {
             let inset = (36.0 * s).min(view.width() * 0.1);
             Self {
                 left: view.left() + inset, width: (view.width() - inset).max(1.0),
                 card_w: 380.0 * s, img_h: (640.0 / 3.0) * s,
-                meta_h: 122.0 * s, date_h: 0.0, gap: 15.0 * s, odin: true,
+                meta_h: 122.0 * s, date_h: 0.0, gap: 15.0 * s, odin: true, calibrated: false,
             }
         } else {
             Self {
                 left, width, card_w: 320.0 * s, img_h: 180.0 * s,
-                meta_h: 62.0 * s, date_h: 0.0, gap: SpMetrics::CAROUSEL_CARD_GAP * s, odin: false,
+                meta_h: 62.0 * s, date_h: 0.0, gap: SpMetrics::CAROUSEL_CARD_GAP * s, odin: false, calibrated: false,
             }
         }
     }
@@ -2447,14 +2529,27 @@ fn news_continuation(
     key: &'static str, heading: &str, cards: &[HomeRecommendedCard], wide_art: bool, s: f32,
 ) -> (f32, Option<HomeAction>) {
     let p = ui.painter_at(clip);
-    paint::line(&p, pos2(rail.left, top), Align2::LEFT_TOP, heading, w::font(22.0 * s),
+    let (heading_font, heading_h) = if rail.calibrated {
+        (w::font_medium(18.0 * s), 32.0 * s)
+    } else {
+        (w::font(22.0 * s), 42.0 * s)
+    };
+    paint::line(&p, pos2(rail.left, top), Align2::LEFT_TOP, heading, heading_font,
         SpPalette::HIGH_EMPHASIS, rail.width);
-    let heading_h = 42.0 * s;
-    let (cw, ch) = if wide_art { (296.0 * s, 172.0 * s) } else { (rail.card_w, 138.0 * s) };
+    let (cw, ch, card_gap) = if rail.calibrated {
+        // Official `home.newsinfo.scrolled.layout.json`:
+        // - Recently updated: `300×106 CSS` (`gap 12 CSS`), `rgba(255,255,255,0.15)`
+        // - Popular with friends: `228×136 CSS` (`gap 20 CSS`), `#23262E` + `#3C5D84` 28 CSS bar
+        if wide_art { (228.0 * s, 136.0 * s, 20.0 * s) } else { (rail.card_w, 106.0 * s, 12.0 * s) }
+    } else if wide_art {
+        (296.0 * s, 172.0 * s, rail.gap)
+    } else {
+        (rail.card_w, 138.0 * s, rail.gap)
+    };
     let scroll = bp.scroller(key).pos;
     let mut action = None;
     for (i, card) in cards.iter().enumerate() {
-        let offset = i as f32 * (cw + rail.gap);
+        let offset = i as f32 * (cw + card_gap);
         let rect = Rect::from_min_size(pos2(rail.left + offset - scroll, top + heading_h), vec2(cw, ch));
         let hit = bp.focus.item(ui, Id::unique((key, card.app_id)), rect, clip, Place::Page);
         if let Some(r) = &hit.response {
@@ -2471,9 +2566,38 @@ fn news_continuation(
         // behind the sticky strip for a frame while the page scroll catches up.
         if hit.focused { bp.focus.ring_around_clipped(rect, 0.0, clip); }
         if !rect.intersect(clip).is_positive() { continue; }
-        p.rect_filled(rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
         let inset = 10.0 * s;
-        if wide_art {
+        if rail.calibrated && wide_art {
+            p.rect_filled(rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
+            let bar_h = 28.0 * s;
+            let image = Rect::from_min_size(rect.min, vec2(cw, (ch - bar_h).max(1.0)));
+            if !w::paint_cover_first(ui, image, &[&art::header(card.app_id)], CornerRadius::ZERO) {
+                paint_art_placeholder(&p, image, CornerRadius::ZERO);
+            }
+            let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - bar_h), rect.max);
+            p.rect_filled(bar, CornerRadius::ZERO, Color32::from_rgb(60, 93, 132));
+            paint::line(&p, pos2(bar.left() + inset, bar.center().y), Align2::LEFT_CENTER,
+                &card.title, w::font(14.0 * s), Color32::WHITE, (cw - 2.0 * inset).max(1.0));
+        } else if rail.calibrated {
+            let bg = if hit.focused {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 58)
+            } else {
+                SpPalette::SURFACE_TRANSLUCENT_15
+            };
+            p.rect_filled(rect, CornerRadius::ZERO, bg);
+            let icon_rect = Rect::from_min_size(rect.min + vec2(10.0 * s, 16.0 * s), vec2(32.0 * s, 32.0 * s));
+            if !w::paint_cover_first(ui, icon_rect, &[&art::header(card.app_id)], CornerRadius::ZERO) {
+                p.rect_filled(icon_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+            }
+            let title_x = icon_rect.right() + 8.0 * s;
+            paint::line(&p, pos2(title_x, icon_rect.center().y), Align2::LEFT_CENTER,
+                &card.title, w::font(16.0 * s), Color32::WHITE, (rect.right() - title_x - inset).max(1.0));
+            if !card.subtitle.is_empty() {
+                paint::line(&p, pos2(rect.left() + inset, rect.bottom() - 24.0 * s), Align2::LEFT_CENTER,
+                    &card.subtitle, w::font(14.0 * s), SpPalette::GREYNEUTRAL_11, (cw - 2.0 * inset).max(1.0));
+            }
+        } else if wide_art {
+            p.rect_filled(rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
             let image = Rect::from_min_size(rect.min, vec2(cw, ch - 32.0 * s));
             if !w::paint_cover_first(ui, image, &[&art::header(card.app_id)], CornerRadius::ZERO) {
                 paint_art_placeholder(&p, image, CornerRadius::ZERO);
@@ -2481,6 +2605,7 @@ fn news_continuation(
             paint::line(&p, pos2(rect.left() + inset, image.bottom() + 4.0 * s), Align2::LEFT_TOP,
                 &card.title, w::font(16.0 * s), SpPalette::HIGH_EMPHASIS, cw - 2.0 * inset);
         } else {
+            p.rect_filled(rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
             let split = rect.top() + ch * 0.65;
             paint::line(&p, pos2(rect.left() + inset, (rect.top() + split) * 0.5), Align2::LEFT_CENTER,
                 &card.title, w::font(20.0 * s), SpPalette::HIGH_EMPHASIS, cw - 2.0 * inset);
@@ -2490,7 +2615,7 @@ fn news_continuation(
                 &card.subtitle, w::font(15.0 * s), SpPalette::LABEL_SUBTEXT, cw - 2.0 * inset);
         }
     }
-    let content_w = (cards.len() as f32 * (cw + rail.gap) - rail.gap).max(0.0);
+    let content_w = (cards.len() as f32 * (cw + card_gap) - card_gap).max(0.0);
     let row = Rect::from_min_size(pos2(rail.left, top + heading_h), vec2(rail.width, ch)).intersect(clip);
     advance_horizontal_scroller(bp.scroller(key), ui, row, content_w, rail.width);
     (heading_h + ch, action)
@@ -2503,7 +2628,7 @@ fn draw_whats_new_panel(
     reduced_motion: bool,
     s: f32,
 ) -> (f32, Option<HomeAction>) {
-    let NewsRail { left, width, card_w, img_h, meta_h, date_h, gap, odin } = rail;
+    let NewsRail { left, width, card_w, img_h, meta_h, date_h, gap, odin, .. } = rail;
     if !model.show_whats_new {
         return (
             paint_lower_empty_notice(ui.painter(), left, top, width, t!("Nothing here yet"), s),
@@ -2690,14 +2815,19 @@ fn draw_whats_new_panel(
                     w::font(SpTypography::ACTIVITY_META * s), SpPalette::LABEL_SUBTEXT, max_text_w);
             }
         }
-        p.rect_stroke(
-            shown,
-            cr,
-            Stroke::new(1.0, SpPalette::GREYNEUTRAL_8.gamma_multiply(0.6)),
-            StrokeKind::Inside,
-        );
+        if !rail.calibrated {
+            p.rect_stroke(
+                shown,
+                cr,
+                Stroke::new(1.0, SpPalette::GREYNEUTRAL_8.gamma_multiply(0.6)),
+                StrokeKind::Inside,
+            );
+        }
         if hit.focused {
-            if odin {
+            if rail.calibrated {
+                bp.focus.hide_ring();
+                paint_news_entry_border(p, shown, clip, s, true);
+            } else if odin {
                 bp.focus.hide_ring();
                 let clip = clip.intersect(p.clip_rect());
                 let ring = news_focus_bounds(shown, shown.expand(14.0 / 3.0 * s), clip);
@@ -2794,9 +2924,9 @@ fn draw_friends_panel_calibrated(
             }
             let p = ui.painter();
             p.rect_filled(rect, CornerRadius::ZERO, if hit.focused { card_bg_focused } else { card_bg });
-            let av_side = 32.0 * css;
+            let av_side = 31.0 * css;
             let av_rect = Rect::from_min_size(
-                pos2(rect.left() + 12.0 * css, rect.center().y - av_side * 0.5),
+                pos2(rect.left() + 16.5 * css, rect.top() + 15.5 * css),
                 vec2(av_side, av_side),
             );
             let av_url = art::avatar(friend.avatar_hash.as_deref());
@@ -2928,9 +3058,9 @@ fn draw_friends_panel_calibrated(
                 max_text_w,
             );
 
-            let av_side = 32.0 * css;
+            let av_side = 31.0 * css;
             let av_rect = Rect::from_min_size(
-                pos2(text_x, rect.top() + 72.5 * css),
+                pos2(text_x + 8.5 * css, rect.top() + 72.5 * css),
                 vec2(av_side, av_side),
             );
             let av_url = art::avatar(friend.avatar_hash.as_deref());
@@ -7467,5 +7597,121 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn w91_home_calibrated_sticky_58css_tabs_tracked_subtitles_and_continuation_rows() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 57.0), pos2(1920.0, 1021.0));
+        let css = home_calibrated_css_unit(screen, view, 1.95, 1.0, 100).expect("1.42x unit");
+
+        // 1. Pinned WhatsNew pane uses 58 CSS sticky tab backdrop (`rgba(0,0,0,0.5)`),
+        //    hides the unread dot while viewing WhatsNew, and tracks tab labels at 0.5*css.
+        let ctx = egui::Context::default();
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        model.updates.push(HomeRecommendedCard {
+            app_id: 70300,
+            title: "VVVVVV".into(),
+            subtitle: "103.6 MB".into(),
+            owned_play_next: true,
+        });
+        model.popular.push(HomeRecommendedCard {
+            app_id: 553420,
+            title: "TUNIC".into(),
+            subtitle: "".into(),
+            owned_play_next: true,
+        });
+        let mut bp = BigPicture::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+            |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.current = Some(HomeTab::WhatsNew.id());
+                bp.focus.begin(ui, None, false);
+                draw_inner_calibrated(
+                    &mut bp,
+                    ui,
+                    HomeDrawInput {
+                        view,
+                        top: view.top() - 920.0,
+                        scale: 1.95,
+                        now: 1.0,
+                        lb: false,
+                        rb: false,
+                        start: false,
+                        glyph_family: GlyphFamily::SteamDeck,
+                        reduced_motion: true,
+                        odin_recents: true,
+                    },
+                    &model,
+                    HomeBackdropStyle::Off,
+                    Some(1.0),
+                    None,
+                    Some(css),
+                    &[],
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let shapes = flatten_clipped_shapes(&out.shapes);
+        assert!(
+            shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+                if r.fill == Color32::from_black_alpha(128) && (r.rect.height() - 58.0 * css).abs() < 1.5)),
+            "pinned lower-tab header must paint 58 CSS rgba(0,0,0,0.5) backdrop"
+        );
+        assert!(
+            !shapes.iter().any(|s| matches!(s, Shape::Circle(c) if c.fill == Color32::from_rgb(26, 159, 255))),
+            "active WhatsNew pane must hide the unread blue dot"
+        );
+        assert!(
+            shapes.iter().any(|s| matches!(s, Shape::Text(t)
+                if t.galley.job.text == HomeTab::WhatsNew.label()
+                    && (t.galley.job.sections[0].format.extra_letter_spacing - 0.5 * css).abs() < 0.05)),
+            "calibrated lower-tab labels must apply 0.5 CSS letter-spacing"
+        );
+        // 2. Calibrated focused status subtitle uses 0.5 CSS tracking even without recent_minutes.
+        let mut model2 = sample_home_model(HomeTab::WhatsNew);
+        model2.carousel[1].recent_minutes = None;
+        model2.carousel[1].friends_playing = 0;
+        model2.carousel[1].status_label = "Installed".into();
+        let mut bp2 = BigPicture::default();
+        let mut out2 = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+            |ui| {
+                ui.set_clip_rect(view);
+                bp2.focus.current = Some(model2.carousel[1].focus_id);
+                bp2.focus.begin(ui, None, false);
+                draw_inner_calibrated(
+                    &mut bp2,
+                    ui,
+                    HomeDrawInput {
+                        view,
+                        top: view.top(),
+                        scale: 1.95,
+                        now: 1.0,
+                        lb: false,
+                        rb: false,
+                        start: false,
+                        glyph_family: GlyphFamily::Xbox,
+                        reduced_motion: true,
+                        odin_recents: true,
+                    },
+                    &model2,
+                    HomeBackdropStyle::Off,
+                    Some(1.0),
+                    None,
+                    Some(css),
+                    &[],
+                );
+            },
+        );
+        out2.textures_delta.clear();
+        let shapes2 = flatten_clipped_shapes(&out2.shapes);
+        assert!(
+            shapes2.iter().any(|s| matches!(s, Shape::Text(t)
+                if t.galley.job.text == "Installed"
+                    && (t.galley.job.sections[0].format.extra_letter_spacing - 0.5 * css).abs() < 0.05)),
+            "calibrated status_label subtitle must apply 0.5 CSS tracking"
+        );
     }
 }

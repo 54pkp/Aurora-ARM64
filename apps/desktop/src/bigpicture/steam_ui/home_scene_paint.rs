@@ -88,7 +88,11 @@ pub(crate) fn paint_home_tab_pill_shadow(p: &Painter, pill: Rect, css: f32) {
     if !pill.is_finite() || !pill.is_positive() || !css.is_finite() || css <= 0.0 {
         return;
     }
-    for (expand_css, offset_y_css, alpha) in [(4.0, 3.0, 26_u8), (1.5, 2.0, 44_u8)] {
+    for (expand_css, offset_y_css, alpha) in [
+        (5.0, 3.5, 14_u8),
+        (2.75, 3.0, 26_u8),
+        (1.0, 2.5, 42_u8),
+    ] {
         let shadow = pill
             .translate(vec2(0.0, offset_y_css * css))
             .expand(expand_css * css);
@@ -97,8 +101,40 @@ pub(crate) fn paint_home_tab_pill_shadow(p: &Painter, pill: Rect, css: f32) {
     }
 }
 
-/// SteamOS Friends tab vertical presence bar immediately to the right of the
-/// square avatar (`home.tab.friends.default.layout.json`: `2.5 × 31 CSS` bar).
+/// SteamOS pinned lower-tab header scrim (`M10` / `sp:116`: `rgba(0, 0, 0, 0.5)`
+/// translucent top veil yielding `[3, 6, 8]` over `#060A0E`).
+#[allow(dead_code)]
+pub(crate) fn paint_home_sticky_tab_backdrop(p: &Painter, strip: Rect, css: f32) {
+    if !strip.is_finite() || !strip.is_positive() || !css.is_finite() || css <= 0.0 {
+        return;
+    }
+    p.rect_filled(strip, CornerRadius::ZERO, Color32::from_black_alpha(128));
+}
+
+/// SteamOS `8 CSS` downward dissolve shadow immediately beneath the pinned
+/// lower-tab header (`M10` / `home.newsinfo.scrolled.png`), painted after the
+/// scrolled content panels so cards dissolve smoothly into the sticky bar.
+#[allow(dead_code)]
+pub(crate) fn paint_home_sticky_tab_fade(p: &Painter, strip: Rect, css: f32) {
+    if !strip.is_finite() || !strip.is_positive() || !css.is_finite() || css <= 0.0 {
+        return;
+    }
+    let fade = Rect::from_min_size(strip.left_bottom(), vec2(strip.width(), 8.0 * css));
+    let top = Color32::from_black_alpha(128);
+    let bottom = Color32::TRANSPARENT;
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(fade.left_top(), top);
+    mesh.colored_vertex(fade.right_top(), top);
+    mesh.colored_vertex(fade.right_bottom(), bottom);
+    mesh.colored_vertex(fade.left_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.add(mesh);
+}
+
+/// SteamOS Friends tab vertical presence bar flush against the right edge of
+/// the square avatar (`home.tab.friends.default.layout.json` nodes 127-128,
+/// 135-136, 194-195, 205-206: `2.5 × 31 CSS` bar at `avatar.right()`).
 #[allow(dead_code)]
 pub(crate) fn paint_home_friend_presence_bar(p: &Painter, avatar: Rect, css: f32, color: Color32) -> Rect {
     if !avatar.is_finite() || !avatar.is_positive() || !css.is_finite() || css <= 0.0 {
@@ -107,7 +143,7 @@ pub(crate) fn paint_home_friend_presence_bar(p: &Painter, avatar: Rect, css: f32
     let bar_w = (2.5 * css).max(1.5);
     let bar_h = (31.0 * css).min(avatar.height());
     let bar = Rect::from_min_size(
-        pos2(avatar.right() + 2.5 * css, avatar.center().y - bar_h * 0.5),
+        pos2(avatar.right(), avatar.center().y - bar_h * 0.5),
         vec2(bar_w, bar_h),
     );
     p.rect_filled(bar, CornerRadius::ZERO, color);
@@ -254,7 +290,7 @@ pub(crate) fn paint_home_compat_badge(
 
 /// Official bottom-left circular count badge on Home carousel portrait cards
 /// (`home.topbar.default.layout.json` nodes 48 & 55: `20×20` CSS, 50% radius,
-/// `rgba(0,0,0,0.3)`, `0.704225px solid rgb(220,222,223)`).
+/// `rgba(0,0,0,0.3)`, `0.704225px solid rgb(220,222,223)`, `14px/400` count).
 #[allow(dead_code)]
 pub(crate) fn paint_home_card_count_badge(p: &Painter, card: Rect, css: f32, count: usize) -> Option<Rect> {
     if count == 0 || !card.is_finite() || !card.is_positive() || !css.is_finite() || css <= 0.0 {
@@ -270,18 +306,19 @@ pub(crate) fn paint_home_card_count_badge(p: &Painter, card: Rect, css: f32, cou
         return None;
     }
     let p = p.with_clip_rect(clip);
+    let stroke_w = (0.704225 * css).max(0.75);
     p.circle(
         rect.center(),
-        diam * 0.5,
+        (diam * 0.5 - stroke_w * 0.5).max(1.0),
         Color32::from_black_alpha(77),
-        Stroke::new((0.704225 * css).max(0.75), BADGE_LIGHT_INK),
+        Stroke::new(stroke_w, BADGE_LIGHT_INK),
     );
     let label = if count > 99 { "99".to_owned() } else { count.to_string() };
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(12.0 * css),
+        FontId::proportional(14.0 * css),
         BADGE_LIGHT_INK,
     );
     Some(rect)
@@ -428,13 +465,15 @@ pub(crate) fn snap_measured_card_origin(rect: Rect, dpr: f32) -> Rect {
     }
 }
 
-// M03 static steady-focus glyph wash is not a drawn replacement image.
-// CSS (`home.topbar.default.layout.json` nodes 22-23): 10×30 element whose child
-// `<img>` uses `object-fit: cover` (aspect 1:3) before `saturate(3) brightness(200%)
-// blur(3px)`, then its transformed geometry; pad 4 sigma for transparent convolution.
+// M03/M04 static steady-focus glyph wash is not a drawn replacement image.
+// CSS (`home.topbar.default.layout.json` nodes 22-23 & 28/35/42/50/57/63):
+// 10×30 element whose child `<img>` uses `object-fit: cover` (aspect 1:3)
+// before `saturate(3) brightness(200%) blur(3px)`, then its transformed
+// geometry; pad 4 sigma for transparent convolution.
 const GLOW_PAD: usize = 12;
-pub(crate) fn header_glow(size: [usize; 2], source: &[Color32]) -> Option<ColorImage> {
-    if !matches!(size, [460, 215] | [920, 430]) || source.len() != size[0] * size[1] {
+
+fn capsule_glow_core(size: [usize; 2], source: &[Color32]) -> Option<ColorImage> {
+    if size[0] == 0 || size[1] == 0 || source.len() != size[0].saturating_mul(size[1]) {
         return None;
     }
     const X: usize = GLOW_PAD*2+10;
@@ -488,17 +527,46 @@ pub(crate) fn header_glow(size: [usize; 2], source: &[Color32]) -> Option<ColorI
     Some(ColorImage::new([X,Y], pixels))
 }
 
-/// Fixture and live callers place the CSS field using their own layout;
-/// this expands its UV-bearing shape only, never the cover or its hit cell.
-pub(crate) fn header_glow_shape(id: TextureId, card_origin: Pos2, css: f32) -> Shape {
-    // One transform from the settled Header origin into the CSS glow field.
-    let field = Rect::from_min_size(card_origin + vec2(-104.0, 94.5) * css, vec2(356.5, 178.5) * css);
+pub(crate) fn header_glow(size: [usize; 2], source: &[Color32]) -> Option<ColorImage> {
+    if !matches!(size, [460, 215] | [920, 430]) {
+        return None;
+    }
+    capsule_glow_core(size, source)
+}
+
+/// Portrait capsule ambient glow (`M03`, `home.topbar.default.layout.json`
+/// nodes 28/35/42/50/57/63): accepts same-game portrait art (`w < h`).
+#[allow(dead_code)]
+pub(crate) fn portrait_glow(size: [usize; 2], source: &[Color32]) -> Option<ColorImage> {
+    if size[0] == 0 || size[1] == 0 || size[0] >= size[1] {
+        return None;
+    }
+    capsule_glow_core(size, source)
+}
+
+fn glow_field_shape(id: TextureId, field: Rect) -> Shape {
     let padding = vec2(field.width() / 10.0, field.height() / 30.0) * GLOW_PAD as f32;
     Shape::image(
         id, field.expand2(padding),
         Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
         Color32::from_white_alpha(128),
     )
+}
+
+/// Fixture and live callers place the CSS field using their own layout;
+/// this expands its UV-bearing shape only, never the cover or its hit cell.
+pub(crate) fn header_glow_shape(id: TextureId, card_origin: Pos2, css: f32) -> Shape {
+    // One transform from the settled Header origin into the CSS glow field.
+    let field = Rect::from_min_size(card_origin + vec2(-104.0, 94.5) * css, vec2(356.5, 178.5) * css);
+    glow_field_shape(id, field)
+}
+
+/// Portrait capsule CSS glow transform (`home.topbar.default.layout.json`
+/// nodes 28/35/42/50/57/63: `card_origin + (-41.5, +71.5)`, `187.0 × 178.5` CSS).
+#[allow(dead_code)]
+pub(crate) fn portrait_glow_shape(id: TextureId, card_origin: Pos2, css: f32) -> Shape {
+    let field = Rect::from_min_size(card_origin + vec2(-41.5, 71.5) * css, vec2(187.0, 178.5) * css);
+    glow_field_shape(id, field)
 }
 
 /// Paint already-vetted news art. The client owns the current-story source
@@ -958,15 +1026,39 @@ mod tests {
             assert!((count.height() - 20.0).abs() < 0.01);
             let pill = Rect::from_min_size(pos2(644.5, 52.0), vec2(103.0, 34.0));
             paint_home_tab_pill_shadow(&p, pill, 1.0);
-            let avatar = Rect::from_min_size(pos2(50.0, 153.0), vec2(32.0, 32.0));
+            let sticky_strip = Rect::from_min_size(pos2(0.0, 40.0), vec2(1353.5, 58.0));
+            paint_home_sticky_tab_backdrop(&p, sticky_strip, 1.0);
+            paint_home_sticky_tab_fade(&p, sticky_strip, 1.0);
+            let avatar = Rect::from_min_size(pos2(54.5, 153.5), vec2(31.0, 31.0));
             let bar = paint_home_friend_presence_bar(&p, avatar, 1.0, Color32::from_rgb(89, 191, 64));
-            assert!((bar.left() - 84.5).abs() < 0.01);
+            assert!((bar.left() - 85.5).abs() < 0.01);
             assert!((bar.width() - 2.5).abs() < 0.01);
             assert!((bar.height() - 31.0).abs() < 0.01);
         });
         frame.textures_delta.clear();
         assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
             if m.vertices.iter().any(|v| v.color == STEAMOS_COMPAT_BLUE))));
+        assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
+            if r.fill == Color32::from_black_alpha(128) && (r.rect.height() - 58.0).abs() < 0.01)));
+        assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
+            if (m.calc_bounds().top() - 98.0).abs() < 0.01 && (m.calc_bounds().height() - 8.0).abs() < 0.01)));
+    }
+
+    #[test]
+    fn portrait_glow_matches_steamos_m03_offsets_and_rejects_landscape_sources() {
+        let portrait = vec![Color32::from_rgb(20, 110, 160); 300 * 450];
+        let out = portrait_glow([300, 450], &portrait).unwrap();
+        assert_eq!(out.size, [34, 54]);
+        assert_eq!(out.pixels[0], Color32::TRANSPARENT);
+        assert!(out.pixels[27 * 34 + 17].a() > 200);
+        assert!(portrait_glow([460, 215], &vec![Color32::WHITE; 460 * 215]).is_none());
+        let id = TextureId::User(9);
+        let Shape::Mesh(mesh) = portrait_glow_shape(id, pos2(511.5, 408.5), 1.0) else {
+            panic!("expected a texture-backed portrait glow quad");
+        };
+        let field = Rect::from_min_size(pos2(470.0, 480.0), vec2(187.0, 178.5));
+        assert_eq!(mesh.calc_bounds(), field.expand2(vec2(field.width() / 10.0, field.height() / 30.0) * 12.0));
+        assert!(mesh.vertices.iter().all(|v| v.color.a() == 128));
     }
     #[test]
     fn home_footer_blurs_actual_scene_only_within_footer_clip() {
