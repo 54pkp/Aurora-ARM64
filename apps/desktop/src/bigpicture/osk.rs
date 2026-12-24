@@ -426,6 +426,13 @@ impl OskState {
         self.pinyin.clear();
     }
 
+    /// Committed physical text is literal; an old OSK word or held cap cannot join it.
+    #[cfg(target_os = "linux")]
+    pub(super) fn retire_for_physical_text(&mut self) {
+        self.cancel_preedit();
+        self.cancel_confirm();
+    }
+
     /// Unconditionally clear any active Pinyin composition string and candidate page state.
     #[cfg(test)]
     pub fn clear_composition(&mut self) {

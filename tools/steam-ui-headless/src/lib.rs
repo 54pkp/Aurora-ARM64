@@ -7,6 +7,9 @@ mod fixture;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/home_scene_paint.rs"]
 mod home_scene_paint;
 mod library_capture;
+#[cfg(test)]
+#[path = "../../../apps/desktop/src/bigpicture/osk_draft_text.rs"]
+mod osk_draft_text;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/modal_backdrop_paint.rs"]
 mod modal_backdrop_paint;
 #[allow(dead_code)]

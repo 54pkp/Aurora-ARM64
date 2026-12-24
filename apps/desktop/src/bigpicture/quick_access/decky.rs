@@ -980,7 +980,7 @@ impl Panel {
     }
     pub(super) fn keyboard(
         &mut self, ui: &egui::Ui, screen: egui::Rect, s: f32, t: &ui::Theme, now: f64,
-        owner: Option<u64>, text_frame: bool,
+        owner: Option<u64>, text_frame: bool, web_physical: bool,
     ) -> Option<Id> {
         if self.has_receipt_text() {
             let drawn = self.tech_review.as_ref().and_then(|p| p.text_edit.as_ref()).is_some_and(|edit| {
@@ -1015,7 +1015,7 @@ impl Panel {
             return None;
         }
         if let Some(h) = self.host.as_mut().filter(|h| h.editing()) {
-            h.keyboard(ui, screen, s, t, now);
+            h.keyboard(ui, screen, s, t, now, web_physical);
         }
         None
     }

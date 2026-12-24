@@ -860,6 +860,13 @@ impl QuickAccess {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn owns_web_text(&self, ctx: &egui::Context, owner: Option<u64>) -> bool {
+        owner.is_some() && super::handoff::focused(ctx) && self.section == Section::Decky
+            && !self.help_active && self.closing.is_none() && !self.protect_decky
+            && !self.receipt_text_shield && self.decky.editing()
+    }
+
     fn preset_owns_input(&self) -> bool {
         self.perf_profile.preset_preview.is_open() || self.pending.preset_back
     }
@@ -1861,7 +1868,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                 && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
                 && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none()
                 && f.app.state.phase == client::state::Phase::LoggedIn).then_some(f.app.state.steam_id);
-            if let Some(id) = drawer.decky.keyboard(ui, screen, s, &theme, now, owner, drawer.receipt_text_shield) {
+            let web_physical = drawer.owns_web_text(ui.ctx(), owner);
+            if let Some(id) = drawer.decky.keyboard(ui, screen, s, &theme, now, owner, drawer.receipt_text_shield, web_physical) {
                 drawer.pending = PendingInput::default();
                 let focus = drawer.active_focus_mut();
                 focus.current = Some(id);

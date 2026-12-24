@@ -1532,9 +1532,23 @@ fn w181_footer_bindings_are_contextual() {
 }
 
 pub fn keyboard(ctx: &egui::Context, typing: bool) -> Vec<Press> {
+    keyboard_with_draft(ctx, typing, false)
+}
+
+/// A focused Web OSK gets the actual Enter edge, never a simulated pad A
+/// that would activate whichever cap happens to be highlighted.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn keyboard_for_web_draft(ctx: &egui::Context) -> Vec<Press> {
+    keyboard_with_draft(ctx, true, true)
+}
+
+fn keyboard_with_draft(ctx: &egui::Context, typing: bool, reserve_enter: bool) -> Vec<Press> {
     let mut out = Vec::new();
     ctx.input_mut(|i| {
-        let map = key_map(typing);
+        let mut map = key_map(typing);
+        if reserve_enter {
+            map.retain(|(key, _)| *key != Key::Enter);
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         // The compositor can continue repeating a pre-sleep key. Preserve
         // navigation and text repeats without replaying one-shot actions.
@@ -1560,6 +1574,29 @@ pub fn keyboard(ctx: &egui::Context, typing: bool) -> Vec<Press> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qa102_web_draft_keeps_raw_enter_out_of_pad_a_and_letters_out_of_nav() {
+        use egui::Event;
+        let edge = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false,
+            modifiers: Modifiers::NONE };
+        let raw = || egui::RawInput {
+            events: vec![edge(Key::A), Event::Text("a".into()), edge(Key::Enter), edge(Key::F2)],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(raw(), |ui| {
+            assert_eq!(keyboard_for_web_draft(ui.ctx()), [Press::QuickAccess]);
+            assert!(ui.input(|i| i.events.contains(&edge(Key::Enter))));
+            assert!(ui.input(|i| i.events.contains(&Event::Text("a".into()))));
+        });
+        out.textures_delta.clear();
+        let mut out = egui::Context::default().run_ui(raw(), |ui| {
+            assert!(keyboard(ui.ctx(), false).contains(&Press::A));
+            assert!(!ui.input(|i| i.events.contains(&edge(Key::Enter))));
+        });
+        out.textures_delta.clear();
+    }
 
     #[test]
     fn confirm_requires_a_single_continuous_owner_and_an_actual_edge() {

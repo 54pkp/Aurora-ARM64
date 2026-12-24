@@ -1228,10 +1228,16 @@ impl Drawer {
             let receipt_owner = (!bp.chat_input_blocked && bp.menu.is_none() && !bp.pin_modal_open()
                 && !bp.is_lock_screen_active() && app.state.phase == client::state::Phase::LoggedIn)
                 .then_some(app.state.steam_id);
-            if let Some(qa) = &mut bp.quick_access {
+            let web_owns_enter = bp.quick_access.as_mut().is_some_and(|qa| {
                 qa.capture_receipt_text(ui.ctx(), receipt_owner);
-            }
-            let mut presses: Vec<_> = input::keyboard(ui.ctx(), false).into_iter().map(|p| (p, true)).collect();
+                qa.owns_web_text(ui.ctx(), receipt_owner)
+            });
+            let physical = if web_owns_enter {
+                input::keyboard_for_web_draft(ui.ctx())
+            } else {
+                input::keyboard(ui.ctx(), false)
+            };
+            let mut presses: Vec<_> = physical.into_iter().map(|p| (p, true)).collect();
             presses.extend(self.keys.drain(..).map(|p| (p, false)));
             if let Some((_, from_keyboard)) = presses.last() {
                 bp.device = if *from_keyboard { Device::Keyboard } else { Device::Pad };

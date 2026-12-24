@@ -36,6 +36,8 @@ pub(crate) mod remote_play;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod odin;
 mod osk;
+#[cfg(target_os = "linux")]
+mod osk_draft_text;
 pub(crate) mod osk_prefs;
 #[cfg(target_os = "linux")]
 pub(crate) mod web_input;
@@ -3137,21 +3139,31 @@ impl BigPicture {
         let family_owns_input = family && !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open && !self.launch_dialog;
         let embedded_typing = matches!(page, Page::Embedded(..)) && !drawer_open && ctx.egui_wants_keyboard_input()
             && (!family || ctx.data(|d| d.get_temp::<bool>(Id::unique("bp_family_text_editing"))).unwrap_or(false));
-        // Leave the physical keyboard and the next frame's injected Tab/Enter for egui.
+        // Leave raw text/Enter for the authorized native Web editor instead
+        // of mapping them to navigation or to a simulated controller A.
         #[cfg(target_os = "linux")]
-        {
+        let web_owns_enter = {
             let receipt_owner = (!conflict_open && !activate_open && !pin_open && !self.launch_dialog
                 && !self.is_lock_screen_active() && !self.guide_chord_sheet && self.menu.is_none()
                 && !self.chat_input_blocked && app.state.phase == client::state::Phase::LoggedIn)
                 .then_some(app.state.steam_id);
-            if let Some(qa) = &mut self.quick_access {
+            self.quick_access.as_mut().is_some_and(|qa| {
                 qa.capture_receipt_text(&ctx, receipt_owner);
-            }
-        }
+                qa.owns_web_text(&ctx, receipt_owner)
+            })
+        };
         let mut presses = if family_owns_input || embedded_typing || self.launch_dialog {
             self.drain_presses(Vec::new(), now)
         } else {
-            self.drain_pad_and_keys(&ctx, typing)
+            #[cfg(target_os = "linux")]
+            let presses = if web_owns_enter {
+                self.drain_presses(input::keyboard_for_web_draft(&ctx), now)
+            } else {
+                self.drain_pad_and_keys(&ctx, typing)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let presses = self.drain_pad_and_keys(&ctx, typing);
+            presses
         };
 
         if !self.in_game() {

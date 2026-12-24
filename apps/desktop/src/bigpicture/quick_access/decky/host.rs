@@ -706,8 +706,9 @@ impl Host {
     pub(super) fn editing(&self) -> bool {
         self.editor.is_open()
     }
-    pub(super) fn keyboard(&mut self, ui: &Ui, screen: Rect, s: f32, t: &Theme, now: f64) {
-        if let Some(result) = self.editor.web_frame(ui, screen, s, t, now, &mut self.keys) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn keyboard(&mut self, ui: &Ui, screen: Rect, s: f32, t: &Theme, now: f64, physical: bool) {
+        if let Some(result) = self.editor.web_frame(ui, screen, s, t, now, &mut self.keys, physical) {
             self.page("input", result);
         }
         self.keys.clear();

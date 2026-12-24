@@ -5,6 +5,7 @@
 use super::{
     Press,
     osk::{self, OskInput, OskState, OverlayAction},
+    osk_draft_text::DraftTextInput,
     paint,
 };
 use egui::{Align2, Id, Rect, Ui, pos2, vec2};
@@ -60,6 +61,7 @@ struct Draft {
     value: String,
     secret: bool,
     fresh: bool,
+    physical: DraftTextInput,
     // A selection always ends at osk.caret. Both offsets count Rust chars.
     anchor: Option<usize>,
     limit: usize,
@@ -169,6 +171,7 @@ impl Draft {
             value: value.to_owned(),
             secret,
             fresh: true,
+            physical: DraftTextInput::default(),
             anchor: (first != last).then_some(first),
             limit,
             too_long: false,
@@ -337,10 +340,11 @@ impl WebInput {
         t: &Theme,
         now: f64,
         keys: &mut Vec<Press>,
+        physical: bool,
     ) -> Option<Value> {
         let id = self.draft.as_ref()?.web_id?;
         let generation = self.generation;
-        if let Some(done) = self.frame(ui, screen, s, t, now, keys, Some(generation)) {
+        if let Some(done) = self.frame(ui, screen, s, t, now, keys, Some(generation), physical) {
             if done.focus != generation {
                 return Some(serde_json::json!({"id": id, "cancel": true}));
             }
@@ -441,6 +445,7 @@ impl WebInput {
         now: f64,
         keys: &mut Vec<Press>,
         focus: Option<u64>,
+        physical: bool,
     ) -> Option<WebCommit> {
         if !self.is_open() {
             return None;
@@ -455,31 +460,52 @@ impl WebInput {
         let mut active = !keys.is_empty();
         for press in keys.drain(..) {
             if matches!(press, Press::B | Press::Guide | Press::QuickAccess | Press::ToggleOsk) {
+                draft.physical.take_frame(ui.ctx(), false);
                 self.cancel();
                 ui.ctx().request_repaint();
                 return None;
             }
             input.handle_press(press, false);
         }
-        if !screen.is_positive() || !draft.osk.accepts_input(ui.ctx()) {
+        if !screen.is_finite() || !screen.is_positive() || !draft.osk.accepts_input(ui.ctx()) {
+            draft.physical.take_frame(ui.ctx(), false);
             self.cancel();
             ui.ctx().request_repaint();
             return None;
         }
         // The key that opened a field, or a late press from its predecessor,
         // must not edit or immediately confirm a freshly bound draft.
-        if std::mem::take(&mut draft.fresh) {
+        let fresh = std::mem::take(&mut draft.fresh);
+        if fresh {
             input = OskInput::default();
+        }
+        if fresh || !physical {
+            // A just-revoked Web view cannot confirm from a reserved raw edge.
             ui.ctx().input_mut(|i| i.events.retain(|e| !matches!(e,
                 egui::Event::Key { key: egui::Key::Enter, .. })));
         }
+        let escape = ui.input(|i| i.events.iter().any(osk::draft_escape_edge));
+        let (text, typing) = draft.physical.take_frame(
+            ui.ctx(), physical && !fresh && !draft.secret && !escape && ui.is_enabled(),
+        );
+        let physical_changed = !text.is_empty();
+        if physical_changed {
+            draft.osk.retire_for_physical_text();
+            draft.replace(&text);
+        }
+        // A physical edit or a platform IME preedit may race Enter, a
+        // trigger, or a touch on Done. Only a later confirmation submits.
+        if typing {
+            input.rt = false;
+        }
+        active |= physical_changed;
         let spelling = draft.osk.draft_spelling();
         let input = web_shortcuts(input, draft.osk.composing());
         let navigating = input.dir.is_some() || input.lt || input.l3;
         let mut actions = draft.draw(ui, screen, s, t, now, input);
         // A shoulder shortcut and a tap on Done can both emit actions.
         // Deliver only an isolated confirmation, never a mixed edit.
-        if navigating || actions.len() > 1 {
+        if typing || navigating || actions.len() > 1 {
             actions.retain(|action| *action != OverlayAction::Submit);
         }
         active |= !actions.is_empty() || ui.input(|i| i.pointer.primary_pressed());
@@ -492,7 +518,7 @@ impl WebInput {
         {
             draft.osk.retry_rejected_word(spelling, &actions);
         }
-        if !actions.is_empty() || !self.is_open() {
+        if physical_changed || !actions.is_empty() || !self.is_open() {
             ui.ctx().request_repaint();
         } else if let Some(draft) = &self.draft {
             ui.ctx().request_repaint_after(draft.expires.saturating_duration_since(Instant::now()));
@@ -620,7 +646,7 @@ mod tests {
             let mut keys = Some(vec![key]);
             ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 if let Some(mut keys) = keys.take() {
-                    reply = editor.web_frame(ui, screen, 0.72, &Theme::default(), 1.0, &mut keys);
+                    reply = editor.web_frame(ui, screen, 0.72, &Theme::default(), 1.0, &mut keys, true);
                 }
             })
             .textures_delta
@@ -727,7 +753,7 @@ mod tests {
             let mut out = self.ctx.run_ui(raw, |ui| {
                 if let Some(mut keys) = keys.take() {
                     let focus = Some(self.editor.generation);
-                    done = self.editor.frame(ui, screen, 0.72, &Theme::default(), self.now, &mut keys, focus);
+                    done = self.editor.frame(ui, screen, 0.72, &Theme::default(), self.now, &mut keys, focus, true);
                     assert!(keys.is_empty());
                 }
             });
@@ -955,6 +981,65 @@ mod tests {
         assert!(pad.frame_with_events(&[], true, vec![enter(false, false)]).is_none());
         let done = pad.frame_with_events(&[], true, vec![enter(true, false)]).unwrap();
         assert_eq!((done.value.as_str(), done.caret), ("A你好中", 3));
+    }
+
+    fn enter_edge() -> egui::Event {
+        egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true,
+            repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    fn enter_up() -> egui::Event {
+        let mut event = enter_edge();
+        if let egui::Event::Key { pressed, .. } = &mut event { *pressed = false; }
+        event
+    }
+
+    #[test]
+    fn qa102_physical_search_only_submits_the_later_enter() {
+        let mut pad = Pad::default();
+        let msg = json!({"type":"keyboard","secret":false,"inputType":"search","value":""});
+        assert!(pad.editor.open(9, &msg));
+        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        assert!(pad.frame_with_events(&[], true, vec![egui::Event::Text("old owner".into()), enter_edge(), enter_up()]).is_none());
+        assert_eq!(pad.editor.draft.as_ref().unwrap().value, "");
+        pad.type_letters("ni"); // An old OSK preedit must not change literal physical text.
+        assert!(pad.frame_with_events(&[Press::Rt], true, vec![egui::Event::Text("firefox".into()), enter_edge(), enter_up()]).is_none());
+        let draft = pad.editor.draft.as_ref().unwrap();
+        assert_eq!(draft.value, "firefox");
+        assert!(!draft.osk.composing());
+        let done = pad.frame_with_events(&[], true, vec![enter_edge(), enter_up()]).unwrap();
+        assert_eq!((done.focus, done.value.as_str(), done.caret), (9, "firefox", 7));
+        assert!(pad.frame_with_events(&[], true, vec![enter_edge(), enter_up()]).is_none());
+    }
+
+    #[test]
+    fn qa102_physical_ime_is_atomic_and_keeps_the_document_selection() {
+        let mut pad = Pad::default();
+        let mut msg = request();
+        msg["maxLength"] = json!(4);
+        assert!(pad.editor.open(1, &msg));
+        pad.press(Press::A);
+        let commit = |value: &str| egui::Event::Ime(egui::ImeEvent::Commit(value.into()));
+        assert!(pad.frame_with_events(&[], true, vec![commit("長度超出"), enter_edge(), enter_up()]).is_none());
+        let draft = pad.editor.draft.as_ref().unwrap();
+        assert!(draft.too_long);
+        assert_eq!((draft.value.as_str(), draft.anchor, draft.osk.caret), ("A😀中", Some(1), 2));
+        assert!(pad.frame_with_events(&[], true, vec![enter_edge(), enter_up()]).is_none());
+        assert!(pad.frame_with_events(&[], true, vec![commit("🦀"), enter_edge(), enter_up()]).is_none());
+        let done = pad.frame_with_events(&[], true, vec![enter_edge(), enter_up()]).unwrap();
+        assert_eq!((done.value.as_str(), done.caret), ("A🦀中", 3));
+    }
+
+    #[test]
+    fn qa102_physical_text_cannot_escape_after_cancel_or_blur() {
+        for (focused, keys) in [(true, &[Press::B, Press::Rt][..]), (false, &[][..])] {
+            let mut pad = Pad::default();
+            assert!(pad.editor.open(1, &request()));
+            pad.press(Press::A);
+            assert!(pad.frame_with_events(keys, focused,
+                vec![egui::Event::Text("do not deliver".into()), enter_edge(), enter_up()]).is_none());
+            assert!(!pad.editor.is_open());
+        }
     }
 
     #[test]
