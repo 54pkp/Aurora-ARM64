@@ -48,7 +48,7 @@ pub(super) const COLOR_INFO_LABEL: Color32 = SpPalette::GREYNEUTRAL_12;
 pub(super) const COLOR_INFO_VALUE: Color32 = SpPalette::HIGH_EMPHASIS;
 pub(super) const COLOR_SETTING_DANGER: Color32 = Color32::from_rgb(0xff, 0xa1, 0x92);
 #[cfg(test)]
-const COLOR_SETTING_FOCUS: Color32 = SpPalette::GREYNEUTRAL_8;
+const COLOR_SETTING_FOCUS: Color32 = SpPalette::SETTINGS_FOCUS_END;
 #[cfg(test)]
 const COLOR_SETTING_CARD: Color32 = SpPalette::GREYNEUTRAL_6;
 pub(super) const COLOR_SETTING_SELECTOR: Color32 = Color32::from_rgb(0x44, 0x46, 0x4d);
@@ -822,10 +822,13 @@ mod tests {
             assert_eq!(emitted.clip_rect, g.label);
         }
         let circles: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
-            egui::Shape::Circle(c) if c.fill.a() > 0 => Some(c),
+            egui::Shape::Circle(c) if c.fill.a() == 255 => Some(c),
             _ => None,
         }).collect();
+        let shadows = out.shapes.iter().filter(|s| matches!(&s.shape,
+            egui::Shape::Circle(c) if c.fill.a() > 0 && c.fill.a() < 255)).count();
         assert_eq!(circles.len(), 2);
+        assert_eq!(shadows, 6);
         let on = circles[0];
         let off = circles[1];
         assert_eq!((on.fill, off.fill), (COLOR_TEXT_SECONDARY, COLOR_TEXT_SECONDARY));
@@ -964,7 +967,7 @@ mod tests {
         }
         assert!(!has_rect(rail[2], None) && mesh_for(rail[2]).is_none());
         assert!(has_rect(idle, Some(Color32::from_rgb(0x23, 0x26, 0x2e))));
-        assert!(has_rect(focused, Some(Color32::from_rgb(0x3d, 0x44, 0x50))));
+        assert!(has_rect(focused, Some(Color32::from_rgb(0x38, 0x3a, 0x41))));
         for rect in [idle, focused] {
             let rule = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 1.0), rect.max);
             assert!(!has_rect(rule, None), "cards must not draw the old line over their gap");

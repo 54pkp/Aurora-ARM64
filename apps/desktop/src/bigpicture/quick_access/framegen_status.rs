@@ -500,7 +500,7 @@ fn game_pipeline_intent_with_strict(raw: &str, strict: bool) -> PipelineIntent {
     for word in &parsed.wrapper {
         let name = word.rsplit('/').next().unwrap_or(word);
         fg |= name == "lsfg-vk";
-        vela |= matches!(name, "vela" | "vela-run");
+        vela |= matches!(name, "vela" | "vela-run" | "vela-launch");
     }
     for (key, value) in parsed.env.iter().map(|(k, v)| (k.as_str(), v.as_str()))
         .chain(parsed.wrapper.iter().filter_map(|s| s.split_once('=')))
@@ -525,6 +525,11 @@ fn game_pipeline_intent_with_strict(raw: &str, strict: bool) -> PipelineIntent {
             "ENABLE_VELA" | "VELA_ENABLED" | "VELA_FRAMEGEN" => {
                 vela |= is_env_flag_enabled(Some(v));
                 vela_disabled |= matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no");
+            }
+            // Vela NPU SR (`VELA_NPUSR=1`) coexists with LSFG-VK without framegen
+            // conflict; `VELA_NPUFG=0` must not suppress an active Vela SR request.
+            "VELA_NPUSR" | "VELA_NPUFG" => {
+                vela |= is_env_flag_enabled(Some(v));
             }
             "DISABLE_VELA" => {
                 vela |= v == "0";
@@ -1038,9 +1043,19 @@ mod w21_launch_scope_tests {
         assert!(invalid.invalid && !invalid.rejected_conflict);
         let accepted = game_pipeline_intent_with_strict("not-an-allowed-wrapper %command%", false);
         assert!(!accepted.invalid);
-        let both = game_pipeline_intent("ENABLE_LSFG_VK=true VELA_ENABLED=true %command%");
+        let rejected_true = game_pipeline_intent("ENABLE_LSFG_VK=true VELA_ENABLED=true %command%");
+        assert!(rejected_true.rejected_conflict);
+        assert!(!rejected_true.overlap());
+        assert_eq!(rejected_true.label(), t!("Conflicting flags"));
+        let rejected_npufg = game_pipeline_intent("VELA_NPUFG=1 lsfg-vk %command%");
+        assert!(rejected_npufg.rejected_conflict);
+        assert!(!rejected_npufg.overlap());
+        let both = game_pipeline_intent("ENABLE_LSFG_VK=1 VELA_NPUSR=1 %command%");
         assert!(both.overlap());
         assert_eq!(both.label(), "LSFG-VK + Vela");
+        let sr_and_lsfg = game_pipeline_intent("VELA_NPUSR=1 VELA_NPUFG=0 lsfg-vk %command%");
+        assert!(sr_and_lsfg.overlap());
+        assert_eq!(sr_and_lsfg.label(), "LSFG-VK + Vela");
         for raw in ["VELA_ENABLED=1 %command%", "ENABLE_LSFG_VK=1 %command% VELA_ENABLED=1",
                     "ENABLE_LSFG_VK=1 VELA_ENABLED=OFF %command%",
                     "DISABLE_VELA=1 ENABLE_LSFG_VK=1 VELA_ENABLED=1 %command%"] {

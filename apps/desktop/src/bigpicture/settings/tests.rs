@@ -198,7 +198,7 @@ fn w16_controller_actions_are_compact_and_paint_once_without_covering_device_nam
     });
     result.textures_delta.clear();
     assert_eq!(result.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r)
-        if r.rect == f.button && r.fill == Color32::from_rgb(68,70,77))).count(), 1);
+        if r.rect == f.button && r.fill == super::super::steam_skin::SpPalette::SURFACE_TRANSLUCENT_15)).count(), 1);
     assert!(result.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
         if t.galley.job.text == "Test controller" && s.clip_rect.right() < f.button.left())));
     assert!((steam_step_value_font(true, 1.9).size - 30.4).abs() < 0.01);
@@ -302,7 +302,7 @@ fn w17_display_adjustment_has_only_the_compact_real_action_ink() {
     }).collect();
     assert_eq!(texts, [caption]);
     assert!(result.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(shape)
-        if shape.rect == f.button && shape.fill == Color32::from_rgb(68,70,77))));
+        if shape.rect == f.button && shape.fill == super::super::steam_skin::SpPalette::SURFACE_TRANSLUCENT_15)));
 }
 
 #[test]

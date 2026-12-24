@@ -2107,7 +2107,7 @@ async fn stage_verifying_polls_boundedly_and_surfaces_timeout_without_stalling()
     assert!(STAGE_STORE_DOWNLOAD_TIMEOUT >= Duration::from_secs(45));
     assert!(STAGE_ZIP_PREPARE_TIMEOUT >= Duration::from_secs(20));
 
-    let ctx = egui::Context::default();
+    let ctx = d0411_ui_context();
     let mut section = SectionState::default();
     let mut page = Management::default();
     page.open(&mut section);
@@ -2129,7 +2129,7 @@ async fn stage_verifying_polls_boundedly_and_surfaces_timeout_without_stalling()
     // 1. While download/verify is still in progress on an active frame,
     // show_unconfirmed_stage schedules a bounded repaint so coalesced wakeups cannot stall.
     let mut active_out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
-        focus.begin_drawer(ui, None, true, |_| false, true);
+        focus.begin_drawer(ui, None, false, |_| false, true);
         let mut rows = DrawerRows {
             ui, theme: &theme, focus: &mut focus, clip: viewport, span: viewport.x_range(),
             y: viewport.top() + 12.0, s: 1.0, active: true, place: Place::Page, open_style: true,
@@ -2148,7 +2148,7 @@ async fn stage_verifying_polls_boundedly_and_surfaces_timeout_without_stalling()
     tx.send(StageReply::Prepared(Err(staging::StageError::Io("verification timed out".into())))).unwrap();
     let mut done_nav = None;
     let mut done_out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
-        focus.begin_drawer(ui, None, true, |_| false, true);
+        focus.begin_drawer(ui, None, false, |_| false, true);
         let mut rows = DrawerRows {
             ui, theme: &theme, focus: &mut focus, clip: viewport, span: viewport.x_range(),
             y: viewport.top() + 12.0, s: 1.0, active: true, place: Place::Page, open_style: true,

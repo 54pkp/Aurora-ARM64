@@ -3334,27 +3334,33 @@ fn env_flag_falsy(value: &str) -> bool {
 
 fn evaluate_frame_generation_env(effective: &BTreeMap<&str, &str>) -> (bool, bool) {
     let mut lsfg_on = false;
+    let mut lsfg_implicit = false;
+    let mut lsfg_off = false;
     let mut vela_on = false;
     for (&key, &value) in effective {
         match key {
             "DISABLE_LSFG_SGSR" | "DISABLE_LSFG_VK" => {
                 if value == "0" {
                     lsfg_on = true;
+                } else if value == "1" && key == "DISABLE_LSFG_VK" {
+                    lsfg_off = true;
                 }
             }
             "ENABLE_LSFG_VK" | "ENABLE_LSFG" => {
                 if env_flag_truthy(value) {
                     lsfg_on = true;
+                } else if env_flag_falsy(value) {
+                    lsfg_off = true;
                 }
             }
             "LSFG_PROCESS" => {
                 if !value.is_empty() {
-                    lsfg_on = true;
+                    lsfg_implicit = true;
                 }
             }
             "LSFG_MULTIPLIER" => {
                 if !value.is_empty() && value != "0" && value != "1" {
-                    lsfg_on = true;
+                    lsfg_implicit = true;
                 }
             }
             "ENABLE_VELA" | "VELA_ENABLED" | "VELA_FRAMEGEN" | "VELA_NPUFG" => {
@@ -3379,7 +3385,7 @@ fn evaluate_frame_generation_env(effective: &BTreeMap<&str, &str>) -> (bool, boo
             _ => {}
         }
     }
-    (lsfg_on, vela_on)
+    (lsfg_on || (lsfg_implicit && !lsfg_off), vela_on)
 }
 
 fn collect_effective_wrapper_env<'a>(
