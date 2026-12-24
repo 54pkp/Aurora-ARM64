@@ -361,6 +361,9 @@ pub(super) struct Editor {
     draft: String,
     status: Status,
     fallback: bool,
+    // The waiting surface owns all input in its transition frame, even
+    // if egui requests another pass of that same layer frame.
+    fallback_opened_at: Option<f64>,
     wait_started: Instant,
     closed: bool,
     submit: bool,
@@ -391,6 +394,7 @@ impl Editor {
             draft: String::new(),
             status: Status::Waiting,
             fallback: false,
+            fallback_opened_at: None,
             wait_started: Instant::now(),
             closed: false,
             submit: false,
@@ -445,6 +449,7 @@ impl Editor {
             draft,
             status: Status::Waiting,
             fallback: false,
+            fallback_opened_at: None,
             wait_started: Instant::now(),
             closed: false,
             submit: false,
@@ -606,6 +611,7 @@ impl Editor {
         self.osk.discard_presses();
         self.prefs_cache.last_applied = None;
         self.fallback = false;
+        self.fallback_opened_at = None;
         self.too_long = false;
         self.delivery_rejected = false;
         self.submit = false;
@@ -686,7 +692,7 @@ impl Editor {
         if self.closed {
             return None;
         }
-        if self.is_steamworks_modal() || self.fallback {
+        if self.is_steamworks_modal() || (self.fallback && self.fallback_opened_at.is_none()) {
             return Some("text-ready");
         }
         Some(match self.status {
@@ -932,6 +938,18 @@ impl Editor {
     }
 
     pub(super) fn frame(&mut self, ui: &Ui, screen: Rect, s: f32, t: &Theme, now: f64, keys: &mut Vec<Press>) {
+        self.frame_with_wait(ui, screen, s, t, now, keys, |started| {
+            (started.elapsed().as_secs_f64(), xwayland_fallback_allowed())
+        });
+    }
+
+    // The actual paint path accepts a clock/availability probe so its
+    // transition can be tested without an environment variable or live host.
+    #[allow(clippy::too_many_arguments)]
+    fn frame_with_wait(
+        &mut self, ui: &Ui, screen: Rect, s: f32, t: &Theme, now: f64, keys: &mut Vec<Press>,
+        wait: impl FnOnce(Instant) -> (f64, bool),
+    ) {
         if self.closed {
             keys.clear();
             return;
@@ -941,7 +959,10 @@ impl Editor {
         // candidate selection (RT may arrive in the same controller batch).
         // Manual Guide+X and recovered drafts use the same real game-layer
         // policy. Only an unbound editor keeps the local preedit behavior.
-        if self.osk.game_layer_back_cancels() && keys.iter().any(|key| matches!(key, Press::B)) {
+        if self.osk.game_layer_back_cancels()
+            && (keys.iter().any(|key| matches!(key, Press::B | Press::Guide | Press::QuickAccess | Press::ToggleOsk))
+                || ui.input(|i| i.events.iter().any(osk::draft_escape_edge)))
+        {
             keys.clear();
             self.cancel();
             return;
@@ -957,12 +978,25 @@ impl Editor {
         let steam_skin = is_steam_skin_ctx(ui.ctx());
         let skin = GameKeyboardSkin::resolve(steam_skin, self.osk.theme_preset, t);
         let p = ui.painter();
-        if !self.can_edit() {
+        let same_fallback_frame = self.fallback_opened_at == Some(now);
+        if !self.can_edit() || same_fallback_frame {
             // Measure from opening/status transition, not the first painted
             // frame: a delayed layer configure must not add a second 180 ms.
-            let elapsed = self.wait_started.elapsed().as_secs_f64();
-            let fallback_allowed = xwayland_fallback_allowed();
-            if !self.poll_wait(elapsed, fallback_allowed, keys) {
+            let (elapsed, fallback_allowed) = wait(self.wait_started);
+            let activated = if same_fallback_frame {
+                keys.clear();
+                true
+            } else {
+                self.poll_wait(elapsed, fallback_allowed, keys)
+            };
+            if activated && self.osk.game_layer_back_cancels() {
+                self.fallback_opened_at = Some(now);
+            }
+            // poll_wait retired the controller edges, but egui already read
+            // raw Enter and pointer events while the waiting surface owned
+            // them. Keep painting that surface for this frame, including
+            // extra layout passes; only a fresh frame may edit or submit.
+            if !activated || self.fallback_opened_at == Some(now) {
                 if self.closed { return; }
                 let msg = match self.status {
                     Status::Busy => t!("Another input method is already active."),
@@ -991,11 +1025,15 @@ impl Editor {
                 } else {
                     (2.3 - elapsed).max(0.01)
                 };
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_secs_f64(next_wait));
+                if activated {
+                    ui.ctx().request_repaint();
+                } else {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(next_wait));
+                }
                 return;
             }
         }
+        self.fallback_opened_at = None;
         self.osk.sync_target(Id::unique("odin-native-draft"), &self.draft);
         if self.exercise.is_some()
             && keys.is_empty()
@@ -2801,6 +2839,98 @@ mod tests {
             let reply = sub.steamworks_reply.unwrap();
             assert!(reply.floating && !reply.submitted && reply.text.is_empty());
             assert!(e.take_submission().is_none());
+        }
+    }
+
+    #[test]
+    fn g11_fallback_activation_frame_never_replays_waiting_raw_enter() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let key = |key| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        for skin in ActiveSkin::ALL {
+            for status in [Status::Waiting, Status::Unsupported] {
+                for (floating, finish) in [(false, 0), (false, 1), (false, 2), (true, 0), (true, 1)] {
+                    // finish 0: Escape in the activation frame; 1: Back on a
+                    // fresh frame; 2: fresh explicit RT confirms review draft.
+                    let ctx = egui::Context::default();
+                    ctx.data_mut(|data| {
+                        data.insert_temp(Id::unique("aurora_active_skin"), skin);
+                        data.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                            enabled_languages: vec![OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin],
+                            theme: OskThemePreset::SteamDeckDefault, key_hover_haptics: false,
+                            ..Default::default()
+                        });
+                    });
+                    let mut e = if floating {
+                        Editor::for_steamworks(SteamworksTextInputRequest {
+                            app_id: 77, token: "g11-waiting-fixture".into(), pid: 67, request_id: 919,
+                            floating: true, password: false, multiline: false, description: String::new(),
+                            char_max: 32, existing_text: String::new(), rect: None,
+                        })
+                    } else {
+                        Editor::with_recovered_draft("Review draft".into())
+                    };
+                    e.change(status);
+                    e.osk.instant_menus = true;
+                    e.osk.nav_sounds = false;
+                    let original = e.draft.clone();
+                    let mut keys = vec![Press::A, Press::Rt];
+                    let mut events = vec![key(egui::Key::Enter)];
+                    if finish == 0 { events.push(key(egui::Key::Escape)); }
+                    let paint = |e: &mut Editor, keys: &mut Vec<Press>, events, input_time| {
+                        let mut raw = egui::RawInput {
+                            screen_rect: Some(screen), time: Some(input_time), focused: true, events,
+                            ..Default::default()
+                        };
+                        let vp = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+                        vp.focused = Some(true);
+                        vp.native_pixels_per_point = Some(1.5);
+                        ctx.run_ui(raw, |ui| {
+                            // This is the real paint path. No live host,
+                            // environment change, system input or IPC.
+                            e.frame_with_wait(ui, screen, 1.0, &Theme::default(), 1.0, keys,
+                                |_| (FALLBACK_WAIT_SECS, true));
+                        }).textures_delta.clear();
+                    };
+                    paint(&mut e, &mut keys, events, 1.0);
+                    assert!(keys.is_empty());
+                    if finish != 0 {
+                        assert!(e.fallback && !e.closed && !e.submit);
+                        assert_eq!(e.draft, original);
+                        assert!(e.osk.rendered_key_bounds().is_none());
+                        assert_eq!(e.label(), Some(if status == Status::Waiting { "text-waiting" } else { "text-unsupported" }));
+                        assert!(e.take_submission().is_none());
+                        // A second paint of the same layer time still cannot
+                        // interpret the raw Enter as the new keyboard's Send.
+                        paint(&mut e, &mut vec![Press::Rt], vec![key(egui::Key::Enter)], 1.01);
+                        assert!(!e.closed && e.draft == original);
+                        w07_g11_draw(&ctx, &mut e, screen, 1.2, vec![]);
+                        assert!(e.osk.rendered_key_bounds().is_some());
+                        assert_eq!(e.label(), Some("text-ready"));
+                        assert!(!e.closed && e.draft == original);
+                        w07_g11_draw(&ctx, &mut e, screen, 1.4,
+                            if finish == 2 { vec![Press::Rt] } else { vec![Press::Rt, Press::B] });
+                    }
+                    assert!(e.closed);
+                    let sub = e.take_submission();
+                    if finish == 2 {
+                        let sub = sub.expect("fresh explicit RT");
+                        assert_eq!(sub.virtual_keyboard_commit.as_deref(), Some("Review draft"));
+                        assert!(sub.wayland_commit.is_none() && sub.steamworks_reply.is_none());
+                    } else if floating {
+                        let sub = sub.expect("floating dismissal");
+                        assert!(sub.virtual_keyboard_commit.is_none() && sub.wayland_commit.is_none());
+                        let reply = sub.steamworks_reply.unwrap();
+                        assert_eq!(reply.key.request_id, 919);
+                        assert!(reply.floating && !reply.submitted && reply.text.is_empty());
+                    } else {
+                        assert!(sub.is_none());
+                    }
+                    assert!(e.take_submission().is_none());
+                }
+            }
         }
     }
 
