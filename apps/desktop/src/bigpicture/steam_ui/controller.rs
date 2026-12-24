@@ -639,9 +639,40 @@ pub(crate) fn draw_calibration_readback(
         observation: 0,
     };
     let deep_layout = layout.after_rows(rows.len());
-    let total_h = paint_calibration_deep_section(
+    let mut total_h = paint_calibration_deep_section(
         &p, &deep_layout, ROUTE_CAL_LEFT_INPUTS, device_scope, None,
     );
+    // On full handheld/desktop viewports, render passive concentric deadzone rings
+    // visualizing the saved global left/right deadzone settings (zero fake live stick motion).
+    if let Some(cal) = values
+        && view.width() >= 900.0 * s
+        && view.height() >= 600.0 * s
+    {
+        let section_w = (view.width() * 0.90).min(800.0 * s);
+        let section_left = view.center().x - section_w * 0.5;
+        let gauge_top = top + total_h + 8.0 * s;
+        let gap = 16.0 * s;
+        let half_w = ((section_w - gap) * 0.5).max(1.0);
+        let gauge_h = (half_w * (controller_calibration_paint::CALIBRATION_STAGE_H_CSS
+            / controller_calibration_paint::CALIBRATION_STAGE_W_CSS))
+            .min(controller_calibration_paint::CALIBRATION_STAGE_H_CSS * s);
+        for (idx, (side, dz_frac)) in [
+            (controller_calibration_paint::StickCalibrationSide::Left, cal.left_deadzone),
+            (controller_calibration_paint::StickCalibrationSide::Right, cal.right_deadzone),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stage = Rect::from_min_size(
+                pos2(section_left + idx as f32 * (half_w + gap), gauge_top),
+                vec2(half_w, gauge_h),
+            );
+            let gauge = controller_calibration_paint::StickDeadzoneGaugeLayout::compute(stage, side, s);
+            let raw = controller_calibration_paint::calibration_deadzone_raw_from_fraction(dz_frac);
+            controller_calibration_paint::paint_stick_deadzone_gauge(&p, &gauge, side, raw, (0.0, 0.0));
+        }
+        total_h += gauge_h + 24.0 * s;
+    }
     (total_h, close)
 }
 
@@ -1097,5 +1128,60 @@ mod tests {
         let expected_meta = format!("{}: {} · {}: {}", t!("Gyro"), t!("Unknown"), t!("Game rumble"), t!("Unknown"));
         assert!(labels.contains(&expected_live), "missing {expected_live:?} in {labels:?}");
         assert!(labels.contains(&expected_meta), "missing {expected_meta:?} in {labels:?}");
+    }
+
+    #[test]
+    fn tb1d3_controller_tokens_and_calibration_readback_gauges_match_official_spec() {
+        use overview_paint::configurator as cfg;
+        // Core TB-1d-3 constants: #3D4450 summary focus, 200+10+40 binding+gear, r=64 h=34 pills,
+        // and 91.5 / 28.9 / 10 concentric calibration rings.
+        assert_eq!(cfg::SUMMARY_FOCUS_BG, egui::Color32::from_rgb(0x3D, 0x44, 0x50));
+        assert_eq!(cfg::SUMMARY_ROW_RADIUS_CSS, 2.0);
+        assert_eq!(cfg::BINDING_BTN_W_CSS, 200.0);
+        assert_eq!(cfg::BINDING_GEAR_GAP_CSS, 10.0);
+        assert_eq!(cfg::GEAR_BTN_SIZE_CSS, 40.0);
+        assert_eq!(cfg::CHOOSE_PILL_RADIUS_CSS, 64.0);
+        assert_eq!(cfg::CHOOSE_PILL_H_CSS, 34.0);
+        assert_eq!(controller_calibration_paint::CALIBRATION_OUTER_RADIUS_CSS, 91.5);
+        assert_eq!(controller_calibration_paint::CALIBRATION_DEFAULT_DEADZONE_RADIUS_CSS, 28.9);
+        assert_eq!(controller_calibration_paint::CALIBRATION_CENTER_DOT_DIAMETER_CSS, 10.0);
+        assert_eq!(
+            controller_calibration_paint::CALIBRATION_OUTER_FILL,
+            egui::Color32::from_rgb(0x3A, 0x40, 0x4C)
+        );
+        assert_eq!(
+            controller_calibration_paint::CALIBRATION_INNER_FILL,
+            egui::Color32::from_rgb(0x57, 0x78, 0x89)
+        );
+
+        // On full 1080p calibration readback, twin concentric deadzone gauges emit #3A404C / #577889 / #E0E6EA.
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 56.8), pos2(1920.0, 1021.1));
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), false);
+            d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+        });
+        let mut cal = client::PadCalibration::default();
+        cal.left_deadzone = 10_000.0 / 32_768.0;
+        cal.right_deadzone = 10_000.0 / 32_768.0;
+        let mut focus = Focus::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            draw_calibration_readback(ui, &mut focus, view, view.top(), 1.42, 42, Some(cal));
+        });
+        out.textures_delta.clear();
+        let outer_circles = out.shapes.iter().filter(|sh| {
+            matches!(&sh.shape, egui::Shape::Circle(c) if c.fill == controller_calibration_paint::CALIBRATION_OUTER_FILL)
+        }).count();
+        let inner_circles = out.shapes.iter().filter(|sh| {
+            matches!(&sh.shape, egui::Shape::Circle(c) if c.fill == controller_calibration_paint::CALIBRATION_INNER_FILL)
+        }).count();
+        let center_dots = out.shapes.iter().filter(|sh| {
+            matches!(&sh.shape, egui::Shape::Circle(c) if c.fill == controller_calibration_paint::CALIBRATION_DOT_FILL)
+        }).count();
+        assert_eq!(outer_circles, 2);
+        assert_eq!(inner_circles, 2);
+        assert_eq!(center_dots, 2);
     }
 }

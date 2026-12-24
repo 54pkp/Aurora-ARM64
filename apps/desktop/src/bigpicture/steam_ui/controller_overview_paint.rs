@@ -1,7 +1,10 @@
 //! Passive Controller Layout visuals shared by the live page and diagnostics.
 //! Device evidence, commands, pointer actions and focus remain in the host.
-use super::{SpMetrics, SpPalette, icons, paint, primitives, w};
+use super::{SpMetrics, SpPalette, glyphs, icons, paint, primitives, w};
 use egui::{Align2, Color32, CornerRadius, Painter, Rect, pos2, vec2};
+
+#[path = "controller_configurator_paint.rs"]
+pub(crate) mod configurator;
 
 const TOP_BACKGROUND: Color32 = Color32::from_rgb(0x0a, 0x0e, 0x13);
 
@@ -58,14 +61,14 @@ pub(crate) fn overview_layout(view: Rect, top: f32, s: f32) -> OverviewLayout {
         .clamp(580.0 * s, 800.0 * s)
         .min((view.width() - 32.0 * s).max(1.0));
     let left = view.center().x - width * 0.5;
-    let current = Rect::from_min_size(pos2(left, top + 72.0 * s), vec2(width, 58.0 * s));
+    let current = Rect::from_min_size(pos2(left, top + 72.0 * s), vec2(width, 56.0 * s));
     // sp_button expands the painted rectangle to the input floor on both axes.
     // Leave one point between hits if that expansion is larger than the normal gap.
     let hit_growth = |length: f32| (paint::MIN_HIT_TARGET_PX - length).max(0.0) * 0.5;
     let button_h = 40.0 * s;
     let gear_w = 40.0 * s;
     let toolbar_top = current.bottom()
-        + (12.0 * s).max(hit_growth(current.height()) + hit_growth(button_h) + 1.0);
+        + (24.0 * s).max(hit_growth(current.height()) + hit_growth(button_h) + 1.0);
     let gap = 10.0 * s;
     let gear_gap = gap.max(hit_growth(gear_w) + 1.0);
     let inline_w = (width - gear_w - gap - gear_gap) * 0.5;
@@ -89,7 +92,7 @@ pub(crate) fn overview_layout(view: Rect, top: f32, s: f32) -> OverviewLayout {
                 tail,
             )
         };
-    let top_h = last_toolbar_top - top + button_h + 16.0 * s;
+    let top_h = last_toolbar_top - top + button_h + 44.0 * s;
     OverviewLayout {
         left,
         width,
@@ -138,19 +141,19 @@ pub(crate) fn paint_overview_shell(
     );
     paint::line(
         p,
-        pos2(left, top + 13.0 * s),
+        pos2(left, top + 14.0 * s),
         Align2::LEFT_TOP,
         heading,
-        w::font(14.0 * s),
+        w::font(15.0 * s),
         SpPalette::GREYNEUTRAL_12,
         section_w,
     );
     paint::line(
         p,
-        pos2(left, top + 32.0 * s),
+        pos2(left, top + 35.0 * s),
         Align2::LEFT_TOP,
         game_title,
-        w::font_bold(26.0 * s),
+        w::font_bold(22.0 * s),
         SpPalette::HIGH_EMPHASIS,
         section_w,
     );
@@ -175,7 +178,7 @@ pub(crate) fn paint_current_layout_labels(
     primary: Color32,
     secondary: Color32,
 ) {
-    let pad = (14.0 * s).min(rect.width() * 0.1);
+    let pad = (24.0 * s).min(rect.width() * 0.1);
     let mut left = rect.left() + pad;
     let mut right = rect.right() - pad;
     if rect.width() >= 160.0 * s {
@@ -183,37 +186,37 @@ pub(crate) fn paint_current_layout_labels(
             pos2(left, rect.center().y),
             Align2::LEFT_CENTER,
             icons::CONTROLLER,
-            w::font(26.0 * s),
+            w::font(28.0 * s),
             primary,
         );
-        left += 38.0 * s;
+        left += 44.0 * s;
         if let Some(caret_right) = caret_right {
             p.text(
                 pos2(right, rect.center().y),
                 Align2::RIGHT_CENTER,
                 caret_right,
-                w::font(18.0 * s),
+                w::font(16.0 * s),
                 primary,
             );
-            right -= 26.0 * s;
+            right -= 24.0 * s;
         }
     }
     let width = (right - left).max(1.0);
     paint::line(
         p,
-        pos2(left, rect.center().y - 11.0 * s),
+        pos2(left, rect.center().y - 9.0 * s),
         Align2::LEFT_CENTER,
         caption,
-        w::font(13.0 * s),
+        w::font(12.0 * s),
         secondary,
         width,
     );
     paint::line(
         p,
-        pos2(left, rect.center().y + 10.0 * s),
+        pos2(left, rect.center().y + 9.0 * s),
         Align2::LEFT_CENTER,
         layout_name,
-        w::font_semibold(19.0 * s),
+        w::font_semibold(16.0 * s),
         primary,
         width,
     );
@@ -273,5 +276,18 @@ mod tests {
         assert_eq!(launcher_controller_scale(compact, compact, 0.55, 1.0, true), 0.55);
         let uhd = Rect::from_min_size(pos2(0.0, 0.0), vec2(3840.0, 2160.0));
         assert_eq!(launcher_controller_scale(uhd, uhd, 2.0, 1.0, true), 2.0);
+    }
+
+    #[test]
+    fn tb1d3_overview_shell_matches_56_card_and_236_header_metrics() {
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let s = STEAMOS_CONTROLLER_DPR;
+        let layout = overview_layout(view, 40.0 * s, s);
+        assert!((layout.current.width() - 800.0 * s).abs() < 0.1);
+        assert!((layout.current.height() - 56.0 * s).abs() < 0.1);
+        assert!((layout.edit.width() - 370.0 * s).abs() < 0.1);
+        assert!((layout.inspect.width() - 370.0 * s).abs() < 0.1);
+        assert!((layout.settings.width() - 40.0 * s).abs() < 0.1);
+        assert!((layout.top_h - 236.0 * s).abs() < 0.1);
     }
 }
