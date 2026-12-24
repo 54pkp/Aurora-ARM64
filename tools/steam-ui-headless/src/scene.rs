@@ -280,9 +280,13 @@ impl Scene {
             paint_game_menu_row_diagnostic(p, screen, canvas);
             return;
         }
+        if let Some(projection) = presentation.tb15_projection {
+            projection.paint(p, screen, canvas, language, textures);
+            return;
+        }
         let FixturePresentation {
             home_focus, home_captured_slots, home_news_banner, home_glow,
-            library_capture, library_focus_art, detail, detail_has_blur, detail_activity,
+            library_capture, library_focus_art, detail, detail_has_blur, detail_activity, ..
         } = presentation;
         let scale = canvas.chrome_scale;
         let bottom_height = canvas
@@ -556,6 +560,8 @@ impl Scene {
                 (PageChrome::Settings, _) => {
                     &[(FaceConfirm, "Select", false), (FaceBack, "Back", false)]
                 }
+                // No headless Community scene is currently admitted.
+                (PageChrome::Community, _) => &[],
             };
             let prompts = hints
                 .iter()
@@ -1025,6 +1031,16 @@ const BOUND_LIBRARY_TABS: [&str; 7] = [
     "Non-Steam",
     "Soundtracks",
 ];
+
+pub(crate) fn paint_tb15_resting_card(
+    p: &Painter, rect: Rect, canvas: CaptureCanvas, id: egui::TextureId, [w, h]: [usize; 2],
+) {
+    paint_capsule_resting_shadow(p, rect, CornerRadius::ZERO, snapshot_scale(canvas));
+    let portrait = egui::load::SizedTexture::new(id, vec2(w as f32, h as f32));
+    if !library_material_paint::paint_resting_portrait(p, rect, portrait, canvas.dpr) {
+        library_backplate_paint::paint_recent_card_art(p, rect, id, [w, h], false);
+    }
+}
 
 fn paint_bound_library(
     p: &Painter,

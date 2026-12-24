@@ -7,6 +7,7 @@ mod fixture;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/home_scene_paint.rs"]
 mod home_scene_paint;
 mod library_capture;
+mod tb15_batch;
 #[cfg(test)]
 #[path = "../../../apps/desktop/src/bigpicture/osk_draft_text.rs"]
 mod osk_draft_text;

@@ -249,3 +249,26 @@ Omit the switch for immediate rollback. Keep the before/after raw frames
 and zero-mask metrics; do not promote this probe on threshold alone. This
 path cannot attest to native scroll, owner routing, Gear/QAM/menu/OSK/modal
 stacking or device acceptance.
+
+
+## TB-1.5 archive ordinals 08–14: Library projection diagnostics
+
+The separate, opt-in CLI is:
+
+    --tb15-library-batch NEW_DIRECTORY --fixture-dir DIR --evidence JSON
+
+Use the original W52CI I2 scene-bindings-and-diff.json and its pinned,
+sanitized fixture directory. The slice is not part of --all. Run offline
+with AURORA_HEADLESS_RENDER_ONLY=1, the existing shared Windows target,
+a fresh LaneId directory, and the normal Global\AuroraWinUiHarnessBuildLock
+mutex. Do not run retention cleanup against other lanes' evidence.
+
+The four projections use the shared Library backplate, rail and resting
+portrait painters. Only exact owner/slot capsule or capsule_zh bytes are
+read and checked, and missing cards do not shift order. The legacy
+GreatOnDeck route in this archive visibly says SteamOS Compatible.
+Downloads, Collections, and Non-Steam have held output (no placeholder PNG).
+The report never certifies focus, account status, counts, independent
+same-state equivalence, pixel or device passes. The four PNGs intentionally
+omit dynamic chrome, focus and other unbound state. They are diagnostics,
+not candidates for the W52CI independent-witness gate.

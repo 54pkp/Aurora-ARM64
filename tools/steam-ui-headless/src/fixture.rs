@@ -366,6 +366,7 @@ pub(crate) struct FixturePresentation {
     pub(crate) home_news_banner: Option<usize>,
     pub(crate) home_glow: Option<usize>,
     pub(crate) library_capture: Option<crate::library_capture::LibraryCapture>,
+    pub(crate) tb15_projection: Option<crate::tb15_batch::Projection>,
     pub(crate) library_focus_art: Option<crate::library_capture::FocusArt>,
     pub(crate) detail: Option<BoundDetail>,
     pub(crate) detail_has_blur: bool,
@@ -583,12 +584,19 @@ impl FixtureSet {
     /// Read selected resources from the sanitized local QA manifest. Source locations,
     /// game titles, account metadata and anything not selected below are never used.
     pub fn read(root: &Path) -> Result<Self, Box<dyn Error>> {
+        Self::read_pinned(root, None)
+    }
+
+    pub(crate) fn read_pinned(root: &Path, sha: Option<&str>) -> Result<Self, Box<dyn Error>> {
         let root = fs::canonicalize(root)?;
         if !root.is_dir() {
             return Err("fixture root must be a directory".into());
         }
-        let manifest: Manifest =
-            serde_json::from_slice(&read_limited(&root, "fixture.json", 1024 * 1024)?)?;
+        let bytes = read_limited(&root, "fixture.json", 1024 * 1024)?;
+        if sha.is_some_and(|want| format!("{:x}", Sha256::digest(&bytes)) != want) {
+            return Err("TB1.5 fixture manifest SHA-256 changed".into());
+        }
+        let manifest: Manifest = serde_json::from_slice(&bytes)?;
         if manifest.schema_version != 1
             || manifest.credentials_included
             || manifest.files.len() > 4096
@@ -871,6 +879,24 @@ impl FixtureSet {
         })
 
     }
+}
+
+/// Only exact same-AppID capsule bytes from a separately pinned scene archive.
+pub(crate) fn read_pinned_capsule(root: &Path, appid: u32, slot: &str, name: &str, size: usize, sha: &str)
+    -> Result<FixtureTexture, Box<dyn Error>>
+{
+    if appid == 0 || !matches!(slot, "capsule" | "capsule_zh")
+        || name != format!("assets/librarycache/{appid}/{slot}.jpg") || size == 0 || sha.len() != 64 {
+        return Err("invalid TB1.5 capsule identity".into());
+    }
+    let bytes = read_limited(root, name, MAX_FILE.min(size))?;
+    if bytes.len() != size || format!("{:x}", Sha256::digest(&bytes)) != sha {
+        return Err("TB1.5 capsule byte count or SHA-256 changed".into());
+    }
+    let art = FixtureTexture::from_art(&bytes, name)?;
+    let [w, h] = art.size();
+    if w >= h { return Err("TB1.5 capsule is not portrait art".into()); }
+    Ok(art)
 }
 
 fn safe_relative(name: &str) -> bool {

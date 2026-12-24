@@ -12,6 +12,7 @@ usage: aurora-steam-ui-headless OUTPUT.png
        aurora-steam-ui-headless SCENE OUTPUT.png [--fixture-dir DIR | --texture PNG_OR_JPEG]
        aurora-steam-ui-headless --all NEW_DIRECTORY [--fixture-dir DIR | --texture PNG_OR_JPEG]
        aurora-steam-ui-headless --list-scenes
+       aurora-steam-ui-headless --tb15-library-batch NEW_DIRECTORY --fixture-dir DIR --evidence JSON
 All outputs must be fresh. --texture overrides only home-recents-textured.\nOptional --detail-footer-probe (last argument): measured TUNIC detail-chrome with --fixture-dir only; diagnostic, not parity.
 Fixture settings-chrome and --all require AURORA_HEADLESS_CAPTURE_LAYOUT_DIR.
 Optional recorded state: AURORA_HEADLESS_SETTINGS_STATE_FILE (anonymous .settings-state.json).
@@ -73,6 +74,11 @@ fn parse_assets(args: &[OsString], scene: Option<Scene>) -> Result<Assets, Box<d
 fn main() -> Result<(), Box<dyn Error>> {
     let mut gate = RenderOnly::from_flag(env::var_os("AURORA_HEADLESS_RENDER_ONLY").as_deref())?;
     let mut args: Vec<_> = env::args_os().skip(1).collect();
+    if let [cmd, out, fixture, root, evidence, index] = args.as_slice() {
+        if cmd == "--tb15-library-batch" && fixture == "--fixture-dir" && evidence == "--evidence" {
+            return gate.write_tb15_batch(Path::new(out), Path::new(root), Path::new(index));
+        }
+    }
     let detail_probe = args.last().is_some_and(|a| a == "--detail-footer-probe");
     if detail_probe {
         args.pop();
