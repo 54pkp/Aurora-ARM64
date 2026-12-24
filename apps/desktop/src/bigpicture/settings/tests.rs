@@ -2421,9 +2421,10 @@ fn w23_system_status_is_readable_in_two_fields_or_stacked_when_narrow() {
 fn calibrated_launcher_rail_pointer_and_pad_use_the_painted_row() {
     use crate::bigpicture::steam_ui::settings_paint as shared;
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
-    let m = shared::launcher_shell_metrics(screen, screen, 1.765, 1.0, 1.0, steam_settings_reference_scale(1.0)).unwrap();
-    let layout = steam_settings_paint_layout(screen, m.page_scale, true, Some(m.rail_scale));
-    let h = steam_skin_settings::scaled_rail_row_height(layout.rail_scale);
+    let view = Rect::from_min_max(pos2(0.0, 70.7), pos2(1920.0, 1009.3));
+    let m = shared::launcher_shell_metrics(screen, view, 1.7665554, 1.0, 1.3, steam_settings_reference_scale(1.0)).unwrap();
+    let layout = steam_settings_paint_layout(view, m.page_scale, true, Some(m.rail_scale));
+    let h = layout.rail_row_height(1.0);
     let rows = [0, 1].map(|i| shared::rail_row(layout.rail, layout.list.top() + i as f32 * h, h));
     let ids = [nav_id(SYSTEM), nav_id(INTERNET)];
     let ctx = egui::Context::default();
@@ -2456,6 +2457,106 @@ fn calibrated_launcher_rail_pointer_and_pad_use_the_painted_row() {
     assert_eq!(frame(click(inside, false), None, false), (Some(ids[1]), vec![ids[1]]));
     assert_eq!(frame(vec![], Some(Dir::Up), false).0, Some(ids[0]));
     assert_eq!(frame(vec![], None, true).1, vec![ids[0]]);
+}
+
+#[test]
+fn qa109_native_settings_draws_calibrated_rail_at_130_percent() {
+    with_slim_settings_host(|ctx, app| {
+        i18n::set_language(i18n::Lang::SimplifiedChinese);
+        ui::install_fonts(ctx);
+        app.prefs.bigpicture_scale = 1.3;
+        app.prefs.fps_high_contrast = true;
+        app.prefs.bigpicture_instant_menus = true;
+        let mut bp = BigPicture::default();
+        apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(ctx);
+        bp.settings.accessibility_loaded = true;
+        bp.settings.accessibility_cfg = accessibility::AccessibilityConfig::default();
+        bp.open_settings_at(SYSTEM, 1.0);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 70.7), pos2(1920.0, 1009.3));
+        let mut paint_page = |high_contrast, text_scale_pct, now| {
+            bp.settings.accessibility_cfg.high_contrast = high_contrast;
+            bp.settings.hw_probe = Some((Instant::now(), HardwareProbeSnapshot::default()));
+            let mut actions = Vec::new();
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(now),
+                focused: true, ..Default::default() };
+            let mut output = ctx.run_ui(raw, |ui| {
+                bp.focus.begin(ui, None, false);
+                let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                    s: 1.7665554, view, pad: 24.0, now, x: false, y: false, lt: false,
+                    rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                page(&mut bp, ui, &mut f);
+                bp.focus.end(&[], nav_id(SYSTEM));
+            });
+            output.textures_delta.clear();
+            assert!(actions.is_empty());
+            assert_eq!(bp.focus.current, Some(nav_id(SYSTEM)));
+            output.shapes
+        };
+        // Warm the context and take the frame with real focus registered.
+        paint_page(false, 100, 1.1);
+        let shapes = paint_page(false, 100, 1.2);
+        let rail_right = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == steam_skin_settings::COLOR_RAIL_BG
+                    && rect.rect.top() == view.top() && rect.rect.height() == view.height()
+                    && rect.rect.left() == view.left() => Some(rect.rect.right()),
+                _ => None,
+            }).expect("native Settings rail background")
+        };
+        assert!((rail_right(&shapes) - 384.0).abs() < 0.01);
+        let label = |name: &str| {
+            shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == name
+                    && text.pos.x < 384.0 && shape.clip_rect.right() <= 384.0 =>
+                    Some((text.pos + text.galley.size() * 0.5,
+                        text.galley.job.sections[0].format.font_id.size,
+                        text.pos.y + text.galley.size().y, shape.clip_rect.bottom())),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing native rail label {name}"))
+        };
+        let first = [t!("System"), t!("Internet"), t!("Storage"), t!("Bluetooth")].map(label);
+        for pair in first.windows(2) {
+            assert!((pair[1].0.y - pair[0].0.y - 58.85).abs() < 1.0);
+        }
+        assert!((first[0].1 - 24.992).abs() < 0.02);
+        for row in &first[1..] { assert!((row.1 - 22.72).abs() < 0.02); }
+        let (_, _, ink_bottom, rail_clip_bottom) = label(t!("Downloads"));
+        assert!(ink_bottom <= rail_clip_bottom && rail_clip_bottom <= view.bottom());
+        // Accessibility opts out of standard geometry instead of losing its scale.
+        assert!(rail_right(&paint_page(true, 100, 1.3)) > 440.0);
+        assert_eq!(app.prefs.bigpicture_scale, 1.3);
+    });
+}
+
+#[test]
+fn qa109_prefix_keeps_downloads_hit_inside_list_and_tail_scrollable() {
+    use crate::bigpicture::steam_ui::settings_paint as shared;
+    for ppp in [1.0, 1.25, 1.42, 2.0] {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0) / ppp);
+        let view = Rect::from_min_max(pos2(0.0, 70.7 / ppp), pos2(1920.0, 1009.3) / ppp);
+        let m = shared::launcher_shell_metrics(screen, view, 1.7665554 / ppp, ppp, 1.3, 1.06).unwrap();
+        let layout = steam_settings_paint_layout(view, m.page_scale, true, Some(m.rail_scale));
+        let h = layout.rail_row_height(ppp);
+        assert!((h * ppp - 58.85).abs() < 0.05);
+        let (slots, extent) = steam_theme_nav::layout_launcher_rail_rows(
+            steam_theme_nav::launcher_rail_entries(), h, m.rail_scale,
+        );
+        let row = |section| {
+            let slot = slots.iter().find(|slot| slot.entry.section() == Some(section)).unwrap();
+            shared::rail_row(layout.rail, layout.list.top() + slot.top, slot.height)
+        };
+        assert!(layout.list.contains_rect(row(DOWNLOADS)));
+        assert!(row(CLOUD_READOUT).bottom() > layout.list.bottom());
+        assert!(row(ACCOUNT).top() > layout.list.bottom());
+        let mut scroll = crate::bigpicture::focus::Scroller::default();
+        let account = row(ACCOUNT);
+        scroll.reveal(account.top() - layout.list.top(), account.bottom() - layout.list.top(),
+            layout.list.height(), 0.0);
+        scroll.clamp(extent, layout.list.height());
+        assert!(layout.list.expand(0.001).contains_rect(account.translate(vec2(0.0, -scroll.target))));
+    }
 }
 
 #[test]

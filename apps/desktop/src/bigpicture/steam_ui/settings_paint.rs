@@ -30,8 +30,9 @@ pub(crate) struct LauncherShellMetrics {
     pub(crate) rail_scale: f32,
 }
 
-/// Resolve launcher-rail CSS units from the viewport, not optional body
-/// references. A high-DPI body text floor must not widen the rail or its ink.
+/// The standard launcher rail uses viewport CSS units rather than magnifying
+/// the rail with the global Big Picture preference. The body keeps that
+/// preference and accessible/legacy callers retain their existing path.
 pub(crate) fn launcher_shell_metrics(
     screen: Rect,
     view: Rect,
@@ -52,8 +53,11 @@ pub(crate) fn launcher_shell_metrics(
     }
     let unit = (visible.width() / 1920.0).min(screen.height() / 1080.0);
     let zoom = if user_zoom.is_finite() && user_zoom > 0.0 { user_zoom } else { 1.0 };
-    let css = (unit * 1.42).max(pixels_per_point.recip()) * zoom;
-    let rail_scale = (scale * rail_bias).min(css);
+    // A translating page is still the same size: clipping the moving view
+    // against the viewport must not resize its rail on the way in.
+    let rail_unit = (view.width().min(screen.width()) / 1920.0).min(screen.height() / 1080.0);
+    let rail_css = (rail_unit * 1.42).max(pixels_per_point.recip());
+    let rail_scale = (scale * rail_bias).min(rail_css);
     if !rail_scale.is_finite() || rail_scale <= 0.0 {
         return None;
     }
@@ -97,17 +101,32 @@ pub(crate) struct LauncherRailTrace {
     pub(crate) row_height: f32,
 }
 
+impl LauncherRailTrace {
+    pub(crate) fn view_settled(self) -> bool {
+        (self.view.center().x - self.screen.center().x).abs() * self.ppp <= 1.0
+    }
+}
+
 #[derive(Default)]
 struct RailTraceBudget {
     last: Option<LauncherRailTrace>,
     emitted: u8,
+    saw_settled: bool,
 }
 
 impl RailTraceBudget {
     fn claim(&mut self, sample: LauncherRailTrace) -> bool {
-        if self.emitted >= 8 || self.last == Some(sample) { return false; }
+        let settled = sample.view_settled();
+        // The QA109 slide used up every sample before the captured rail had
+        // settled. Reserve one of the original eight for stable geometry.
+        if self.emitted >= 8 || self.last == Some(sample)
+            || (!self.saw_settled && !settled && self.emitted == 7)
+        {
+            return false;
+        }
         self.last = Some(sample);
         self.emitted += 1;
+        self.saw_settled |= settled;
         true
     }
 }
@@ -130,7 +149,7 @@ pub(crate) fn claim_first_launcher_rail_trace() -> bool {
 pub(crate) fn claim_launcher_rail_trace(sample: LauncherRailTrace) -> bool {
     if !launcher_rail_trace_enabled() { return false; }
     static BUDGET: std::sync::Mutex<RailTraceBudget> =
-        std::sync::Mutex::new(RailTraceBudget { last: None, emitted: 0 });
+        std::sync::Mutex::new(RailTraceBudget { last: None, emitted: 0, saw_settled: false });
     BUDGET.lock().is_ok_and(|mut budget| budget.claim(sample))
 }
 
@@ -758,12 +777,12 @@ fn launcher_rail_is_reference_sized_at_native_and_fractional_density() {
 }
 
 #[test]
-fn launcher_metrics_keep_user_zoom_and_compact_pane_budget() {
+fn launcher_body_keeps_user_zoom_and_compact_pane_budget() {
     let wide = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
     let base = launcher_shell_metrics(wide, wide, 1.765, 1.0, 1.0, 1.06).unwrap();
     let zoomed = launcher_shell_metrics(wide, wide, 1.765 * 1.25, 1.0, 1.25, 1.06).unwrap();
     assert!(zoomed.page_scale > base.page_scale);
-    assert!((zoomed.rail_scale / base.rail_scale - 1.25).abs() < 0.001);
+    assert_eq!(zoomed.rail_scale, base.rail_scale);
     let compact = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 850.0));
     let large = launcher_shell_metrics(compact, compact, 1.5, 1.0, 1.5, 1.06).unwrap();
     assert!(rail_width(compact.width(), large.rail_scale) <= 204.01);
@@ -793,10 +812,35 @@ fn launcher_rail_trace_budget_deduplicates_and_stops_after_eight() {
     }
     sample.standard = false;
     assert!(!budget.claim(sample));
-    // Magnification is intentional and remains independent of the row floor.
-    let zoomed = launcher_shell_metrics(rect, rect, 1.765 * 1.32, 1.0, 1.32, 1.06).unwrap();
-    assert!(rail_width(rect.width(), zoomed.rail_scale) > 448.0);
+    let mut slide_budget = RailTraceBudget::default();
+    for dx in (2..=9).rev() {
+        sample.view = rect.translate(vec2(dx as f32, 0.0));
+        assert_eq!(slide_budget.claim(sample), dx != 2);
+    }
+    sample.view = rect;
+    assert!(slide_budget.claim(sample), "reserve a sample for the captured settled view");
+    sample.user_scale = 1.2;
+    assert!(!slide_budget.claim(sample), "stay within the original eight samples");
     assert_eq!(rail_row_height(0.25, 44.0), 44.0);
+}
+
+#[test]
+fn qa109_rail_is_not_magnified_again_by_global_zoom() {
+    for ppp in [1.0, 1.25, 1.42, 2.0] {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0) / ppp);
+        let view = Rect::from_min_max(pos2(0.0, 70.7 / ppp), pos2(1920.0, 1009.3) / ppp);
+        let old_rail_scale = (1.42_f32 / ppp) * 1.3;
+        assert!((rail_width(view.width(), old_rail_scale) * ppp - 443.04).abs() < 0.01);
+        for dx in [136.9, 5.8, 0.0] {
+            let moved = view.translate(vec2(dx / ppp, 0.0));
+            let m = launcher_shell_metrics(screen, moved, 1.7665554 / ppp, ppp, 1.3, 1.06).unwrap();
+            assert!((rail_width(moved.width(), m.rail_scale) * ppp - 384.0).abs() < 0.01);
+            assert!((launcher_rail_row_height(m.rail_scale, ppp, 44.0) * ppp - 59.64).abs() < 0.01);
+            assert!((16.0 * m.rail_scale * ppp - 22.72).abs() < 0.01);
+            let unit = (screen.intersect(moved).width() / 1920.0).min(screen.height() / 1080.0);
+            assert_eq!(m.page_scale, launcher_page_scale(1.7665554 / ppp, Some(unit), 1.3, 1.06));
+        }
+    }
 }
 
 #[test]

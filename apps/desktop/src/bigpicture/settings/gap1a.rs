@@ -751,6 +751,18 @@ pub(super) mod rail {
         calibrated_rail: bool,
     }
 
+    impl SteamSettingsLayout {
+        pub(in crate::bigpicture::settings) fn rail_row_height(self, ppp: f32) -> f32 {
+            if self.calibrated_rail {
+                steam_theme_nav::fit_launcher_rail_row_height(
+                    self.list.height(), self.rail_scale, ppp, steam_skin_settings::MIN_TOUCH_TARGET_PX,
+                )
+            } else {
+                steam_skin_settings::scaled_rail_row_height(self.rail_scale)
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(in crate::bigpicture::settings) fn steam_settings_layout(view: Rect, scale: f32) -> SteamSettingsLayout {
         settings_layout(view, scale, None)
@@ -858,15 +870,10 @@ pub(super) mod rail {
         };
         let nav_left = rail.left();
         let nav_scale = steam_layout.map_or(s, |layout| layout.rail_scale);
-        let nav_h = if steam_layout.is_some_and(|layout| layout.calibrated_rail) {
-            crate::bigpicture::steam_ui::settings_paint::launcher_rail_row_height(
-                nav_scale, ui.ctx().pixels_per_point(), steam_skin_settings::MIN_TOUCH_TARGET_PX,
-            )
-        } else if steam_skin {
-            steam_skin_settings::scaled_rail_row_height(nav_scale)
-        } else {
-            (64.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
-        };
+        let nav_h = steam_layout.map_or_else(
+            || (64.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX),
+            |layout| layout.rail_row_height(ui.ctx().pixels_per_point()),
+        );
         let nav_gap = if steam_skin { 0.0 } else { 6.0 * s };
         let nav_area = steam_layout.map_or_else(|| Rect::from_min_max(
             pos2(nav_left - 8.0 * s, body_top - 6.0 * s),

@@ -145,6 +145,32 @@ pub(crate) fn layout_rail_rows(
     layout_rail_rows_with_gaps(entries, row_height, row_gap, |_| divider_height)
 }
 
+fn launcher_group_gap(index: usize, rail_scale: f32) -> f32 {
+    const GROUP_GAPS: [f32; 3] = [17.0, 16.5, 17.0];
+    GROUP_GAPS.get(index).copied().unwrap_or(16.0) * rail_scale
+}
+
+/// Fit the measured first-screen prefix through Downloads when our chrome
+/// leaves slightly less room. Keep the same hit/paint pitch, at least 40 CSS px
+/// and the physical touch floor. Tail categories still scroll as before.
+pub(crate) fn fit_launcher_rail_row_height(height: f32, scale: f32, ppp: f32, min_hit_px: f32) -> f32 {
+    let mut rows = 0;
+    let mut dividers = 0;
+    let mut gap_height = 0.0;
+    for entry in launcher_rail_entries() {
+        if entry == Divider {
+            gap_height += launcher_group_gap(dividers, scale);
+            dividers += 1;
+        } else {
+            rows += 1;
+        }
+        if entry == Live(host::DOWNLOADS) { break; }
+    }
+    let fitted = (height - gap_height - 1.0 / ppp) / rows as f32;
+    let floor = settings_paint::launcher_rail_row_height(scale * (40.0 / 42.0), ppp, min_hit_px);
+    settings_paint::launcher_rail_row_height(scale, ppp, min_hit_px).min(fitted.max(floor))
+}
+
 /// Captured CSS advances after Bluetooth, Security and Game Recording
 /// in qa-dsh45. Convert once with the existing rail scale, not CSS DPR.
 pub(crate) fn layout_launcher_rail_rows(
@@ -152,10 +178,7 @@ pub(crate) fn layout_launcher_rail_rows(
     row_height: f32,
     rail_scale: f32,
 ) -> (Vec<RailSlot>, f32) {
-    const GROUP_GAPS: [f32; 3] = [17.0, 16.5, 17.0];
-    layout_rail_rows_with_gaps(entries, row_height, 0.0, |i| {
-        GROUP_GAPS.get(i).copied().unwrap_or(16.0) * rail_scale
-    })
+    layout_rail_rows_with_gaps(entries, row_height, 0.0, |i| launcher_group_gap(i, rail_scale))
 }
 
 fn layout_rail_rows_with_gaps(
@@ -1993,12 +2016,7 @@ mod columns {
                 let (native_qam, launcher_material) = bp.tb0c_qam_gate_snapshot(ui.ctx(), decky_high_contrast);
                 let fps_high_contrast = f.app.prefs.fps_high_contrast;
                 let calibrated = shell.is_some();
-                let row_height = if calibrated {
-                    super::settings_paint::launcher_rail_row_height(layout.rail_scale, ppp,
-                        steam_skin_settings::MIN_TOUCH_TARGET_PX)
-                } else {
-                    steam_skin_settings::scaled_rail_row_height(layout.rail_scale)
-                };
+                let row_height = layout.rail_row_height(ppp);
                 let sample = super::settings_paint::LauncherRailTrace {
                     screen, view: f.view, ppp, egui_zoom: ui.ctx().zoom_factor(),
                     user_scale: f.app.prefs.bigpicture_scale, frame_scale, page_scale: s,
@@ -2027,6 +2045,8 @@ mod columns {
                         calibrated = sample.calibrated, system_selected = sample.system_selected,
                         rail_scale = sample.rail_scale, rail = ?sample.rail,
                         rail_right_px = (sample.rail.right() - sample.screen.left()) * sample.ppp,
+                        rail_width_px = sample.rail.width() * sample.ppp,
+                        view_settled = sample.view_settled(),
                         row_height_px = sample.row_height * sample.ppp,
                         "settings_launcher_rail_geometry"
                     );
