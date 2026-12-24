@@ -15,21 +15,15 @@ pub(crate) const CATEGORY_LINE: f32 = 22.0 * CATEGORY_SCALE;
 pub(crate) const CATEGORY_BASELINE: f32 = 18.5;
 pub(crate) const CATEGORY_TRANSPARENT_BORDER: f32 = 1.40845;
 pub(crate) const SECONDARY_BASELINE: f32 = 15.125;
-#[allow(dead_code)]
 pub(crate) const CALIBRATED_TOP_BAR_CSS: f32 = 40.0;
-#[allow(dead_code)]
 pub(crate) const CALIBRATED_FOOTER_CSS: f32 = 41.5;
-#[allow(dead_code)]
 pub(crate) const CALIBRATED_HEADER_TOP_CSS: f32 = 24.0;
-#[allow(dead_code)]
 pub(crate) const CALIBRATED_HEADER_HEIGHT_CSS: f32 = 28.0;
-#[allow(dead_code)]
 pub(crate) const CALIBRATED_ROWS_TOP_CSS: f32 = 62.0;
 
 /// Align a calibrated 1.42× launcher Settings view vertically to the painted
 /// 40 CSS px top bar and 41.5 CSS px bottom bar while preserving horizontal
 /// slide translation (`dx` / `view_settled`) and any larger OSK bottom reserve.
-#[allow(dead_code)]
 pub(crate) fn calibrated_launcher_view(
     screen: Rect,
     view: Rect,
@@ -464,7 +458,6 @@ pub(crate) fn footer_backdrop_columns(
 }
 
 /// Paint the two-column Settings material behind the translucent bottom bar.
-#[allow(dead_code)]
 pub(crate) fn paint_footer_backdrop(p: &Painter, screen: Rect, rail: Rect, pane: Rect) {
     let Some((rail_bottom, pane_bottom)) = footer_backdrop_columns(screen, rail, pane) else {
         return;
@@ -632,7 +625,6 @@ pub(crate) fn paint_card(p: &Painter, row: Rect, focused: bool, scale: f32) {
 
 /// Convert legacy 1.90× reference-unit helpers (`gap1a`/`gap7`/`gap8`) onto
 /// the single 1.42× Settings control ruler across every host pixel density.
-#[allow(dead_code)]
 pub(crate) fn calibrated_gap_unit(control_scale: f32) -> f32 {
     if control_scale.is_finite() && control_scale > 0.0 {
         (control_scale / 1.90).max(0.01)
@@ -887,10 +879,9 @@ pub(crate) fn paint_lock(p: &Painter, rect: Rect, ink: Color32, surface: Color32
 }
 
 /// Shared SteamOS filled/solid Settings left-rail category icons.
-/// Used by both live Settings (`steam_skin_settings.rs`) and headless
-/// `settings_capture.rs` via `#3` glue (`HL_DRIFT = 0`).
+/// Used directly by both live Settings (`steam_skin_settings.rs`) and headless
+/// `settings_capture.rs` (`HL_DRIFT = 0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum RailIcon {
     System,
     Internet,
@@ -919,8 +910,8 @@ pub(crate) enum RailIcon {
     Account,
 }
 
-#[allow(dead_code)]
 impl RailIcon {
+    #[cfg(test)]
     pub(crate) const ALL: [Self; 25] = [
         Self::System,
         Self::Internet,
@@ -981,7 +972,6 @@ impl RailIcon {
     }
 }
 
-#[allow(dead_code)]
 fn paint_four_point_star(p: &Painter, center: Pos2, outer: f32, inner: f32, ink: Color32) {
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(center, ink);
@@ -996,7 +986,6 @@ fn paint_four_point_star(p: &Painter, center: Pos2, outer: f32, inner: f32, ink:
     p.add(egui::Shape::mesh(mesh));
 }
 
-#[allow(dead_code)]
 fn paint_domed_torso(p: &Painter, cx: f32, top_y: f32, bottom_y: f32, half_w: f32, ink: Color32) {
     let mut pts = Vec::with_capacity(19);
     pts.push(pos2(cx - half_w, bottom_y));
@@ -1010,7 +999,6 @@ fn paint_domed_torso(p: &Painter, cx: f32, top_y: f32, bottom_y: f32, half_w: f3
 }
 
 /// Paint one filled/solid SteamOS Settings rail category glyph inside `rect`.
-#[allow(dead_code)]
 pub(crate) fn paint_rail_icon(
     p: &Painter,
     rect: Rect,
@@ -1348,7 +1336,6 @@ pub(crate) fn paint_rail_icon(
 /// Return the rail surface color directly beneath an icon (`x ≈ 60px`) so
 /// icon cutouts (gear center, keyhole, notification `!`, gamepad buttons)
 /// blend seamlessly on idle, selected, and focused rows alike.
-#[allow(dead_code)]
 pub(crate) fn rail_icon_surface(selected: bool, focused: bool) -> Color32 {
     if focused {
         Color32::from_rgb(37, 85, 122)
@@ -1361,7 +1348,6 @@ pub(crate) fn rail_icon_surface(selected: bool, focused: bool) -> Color32 {
 
 /// SteamOS `SettingsDialogSubHeader` band (`36 CSS px` box, `18 CSS px` top gap
 /// after a preceding `6 CSS px` card gap, `#DCDEDF` `16 CSS px` medium, zero underline).
-#[allow(dead_code)]
 pub(crate) fn section_subheader_rect(origin: Pos2, width: f32, scale: f32, first_under_title: bool) -> Rect {
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let top_gap = if first_under_title { 0.0 } else { 18.0 * s };
@@ -1371,7 +1357,6 @@ pub(crate) fn section_subheader_rect(origin: Pos2, width: f32, scale: f32, first
 /// Paint a SteamOS `SettingsDialogSubHeader` label (`16 CSS px` medium `#DCDEDF`,
 /// aligned `-0.5 CSS px` above box center to match Chromium/SteamOS half-leading,
 /// with zero divider underline).
-#[allow(dead_code)]
 pub(crate) fn paint_section_subheader(
     p: &Painter,
     rect: Rect,
@@ -1394,7 +1379,6 @@ pub(crate) fn paint_section_subheader(
 
 /// Paint the SteamOS Storage segmented usage bar (`8 CSS px` = `11.4px @ 1.42x`,
 /// `#3D4450` free track, `2 CSS px` outer radius, crisp flush category segments).
-#[allow(dead_code)]
 pub(crate) fn paint_storage_bar(
     p: &Painter,
     rect: Rect,
@@ -1428,7 +1412,6 @@ pub(crate) fn paint_storage_bar(
 }
 
 /// Convenience dispatch by Settings catalog key for shared callers.
-#[allow(dead_code)]
 pub(crate) fn paint_rail_icon_by_key(
     p: &Painter,
     rect: Rect,
