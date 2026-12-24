@@ -257,9 +257,11 @@ pub(crate) fn draw_help(
             focus.hide_ring();
             p.rect_filled(rect, CornerRadius::same(2), SpPalette::GREYNEUTRAL_8);
         }
-        let divider = Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR);
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
+        let sep_y = ((rect.bottom() * ppp - 0.55).floor() + 0.5) / ppp;
+        let divider = Stroke::new(1.0 / ppp, SpPalette::FIELD_SEPARATOR);
         p.line_segment(
-            [pos2(rect.left(), rect.bottom()), rect.right_bottom()],
+            [pos2(rect.left(), sep_y), pos2(rect.right(), sep_y)],
             divider,
         );
 

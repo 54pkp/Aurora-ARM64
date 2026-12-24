@@ -58,9 +58,11 @@ pub(crate) fn draw(ui: &Ui, rect: Rect, clip: Rect, scale: f32, model: &Performa
         paint_value(&p, pos2(x, value_top), value, size, width, fg);
     }
 
+    let ppp = ui.ctx().pixels_per_point().max(1.0);
+    let sep_y = ((rect.bottom() * ppp - 0.55).floor() + 0.5) / ppp;
     p.line_segment(
-        [pos2(rect.left(), rect.bottom()), rect.right_bottom()],
-        Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR),
+        [pos2(rect.left(), sep_y), pos2(rect.right(), sep_y)],
+        Stroke::new(1.0 / ppp, SpPalette::FIELD_SEPARATOR),
     );
 }
 
@@ -292,7 +294,7 @@ pub(crate) fn draw_readout(
             icon_fg,
         )
     };
-    p.rect_filled(rect, primitives::corner_radius(4.0 * s), bg);
+    p.rect_filled(rect, primitives::corner_radius(2.0 * s), bg);
     p.text(
         rect.left_center() + egui::vec2(22.0 * s, 0.0),
         Align2::CENTER_CENTER,

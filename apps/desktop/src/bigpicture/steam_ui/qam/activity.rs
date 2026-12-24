@@ -267,9 +267,11 @@ impl Rows<'_> {
                 p.rect_filled(rect, CornerRadius::same(2), SpPalette::GREYNEUTRAL_8);
             }
             if !friend {
+                let ppp = self.ui.ctx().pixels_per_point().max(1.0);
+                let sep_y = ((rect.bottom() * ppp - 0.55).floor() + 0.5) / ppp;
                 p.line_segment(
-                    [pos2(rect.left(), rect.bottom()), rect.right_bottom()],
-                    Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR),
+                    [pos2(rect.left(), sep_y), pos2(rect.right(), sep_y)],
+                    Stroke::new(1.0 / ppp, SpPalette::FIELD_SEPARATOR),
                 );
             }
             if let Some(text) = text {
@@ -495,7 +497,7 @@ pub(crate) fn draw_notifications(
                     // legacy private=true suppresses the avatar but can still
                     // fall back to app art if the record carries an app ID.
                     let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-                    p.rect_filled(rect, CornerRadius::same(4), SpPalette::GREYNEUTRAL_7);
+                    p.rect_filled(rect, CornerRadius::same(2), SpPalette::GREYNEUTRAL_7);
                     p.text(
                         rect.center(),
                         Align2::CENTER_CENTER,

@@ -9,10 +9,11 @@ pub(crate) mod rail;
 
 #[allow(unused_imports, reason = "public shared QAM painter API for production aurora & steam-ui-headless")]
 pub use panel_paint::{
-    DEFAULT_RAIL_TABS_6, DEFAULT_RAIL_TABS_7, PerformanceView, QamExtraRow, QamOverlayState,
+    DEFAULT_RAIL_TABS_6, DEFAULT_RAIL_TABS_7, FriendCard, FriendsView, NotificationCard,
+    NotificationsView, PerformanceView, PluginCard, PluginsView, QamExtraRow, QamOverlayState,
     QamPaintResult, QamPalette, QamRowIcon, QamShellGeometry, QamTabContent, QamTabIcon,
-    QuickSettingsView, compute_rail_slots, compute_steam_qam_layout, paint_qam_overlay,
-    qam_calibrated_scale, row_clip_decision,
+    QuickSettingsView, compute_rail_slots, compute_steam_qam_layout, paint_qam_dropdown_overlay,
+    paint_qam_overlay, qam_calibrated_scale, row_clip_decision,
 };
 
 use crate::bigpicture::menu::DrawerRows;
@@ -531,6 +532,14 @@ mod w194_gap12_tests {
                     half_rate: true,
                     manual_gpu_label: "手动 GPU 频率",
                     manual_gpu: false,
+                    scaling_mode_label: Some("缩放模式"),
+                    scaling_mode_index: 0,
+                    scaling_mode_ticks: &["自动", "整数", "适应", "拉伸", "填充"],
+                    scaling_filter_label: Some("缩放滤波器"),
+                    scaling_filter_index: 0,
+                    scaling_filter_ticks: &["线性", "像素", "锐化"],
+                    overlay_in_steam_label: Some("在 Steam 内显示性能叠加界面"),
+                    overlay_in_steam: true,
                     reset_label: "重置为默认设置",
                     reset_focused: false,
                 }),

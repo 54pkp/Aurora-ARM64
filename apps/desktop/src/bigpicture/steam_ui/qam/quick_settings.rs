@@ -184,10 +184,11 @@ pub(crate) fn draw_quick_settings_sections(
 ) -> (f32, Option<QuickSettingsSectionIntent>) {
     use QuickSettingsSectionIntent as Intent;
     let s = panel_paint::sanitize_scale(scale);
-    let pad_x = (panel_paint::CONTENT_PAD_X_CSS * s).min(content_pane.width() * 0.12);
+    let pad_l = ((panel_paint::CONTENT_PAD_X_CSS + 0.5) * s).min(content_pane.width() * 0.12);
+    let pad_r = ((panel_paint::CONTENT_PAD_X_CSS - 1.0) * s).min(content_pane.width() * 0.12);
     let span = egui::Rangef::new(
-        content_pane.left() + pad_x,
-        (content_pane.right() - pad_x).max(content_pane.left() + pad_x),
+        content_pane.left() + pad_l,
+        (content_pane.right() - pad_r).max(content_pane.left() + pad_l),
     );
     let clip = viewport.intersect(ui.clip_rect());
     let active = active && ui.is_enabled();
