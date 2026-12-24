@@ -538,19 +538,20 @@ fn dsh44_installed_recent_css(view: Rect, cols: usize, model: &LibraryModel) -> 
     (cols == 6 && model.active_tab == LibraryTab::Installed
         && show_recent_gallery(model) && gap15::candidate(model)
         && primitives::rect_is_finite(view) && view.width() > 0.0)
-        .then(|| view.width() / gallery_paint::RECENT_REFERENCE_WIDTH)
+        .then(|| view.width() / super::library_material_paint::INSTALLED_RECENT_CONTENT_WIDTH)
 }
 
 fn shelf_metrics_for_model(view: Rect, scale: f32, model: &LibraryModel) -> LibraryGridMetrics {
     let mut m = shelf_metrics(view, scale);
-    let Some(css) = dsh44_installed_recent_css(view, m.cols, model) else { return m; };
+    if dsh44_installed_recent_css(view, m.cols, model).is_none() { return m; }
+    let Some(g) = super::library_material_paint::installed_recent_metrics(view.width()) else { return m; };
 
-    // library.grid.default.layout.json, nodes 0/58/68/103/111:
-    // 1353.5-wide content; x=46..1135.5, 172x258 cards, 300px row pitch.
-    // Use the fractions in native logical points, not the PNG's DPR or the
-    // focused card's transformed size. Preserve real reflow at other zooms.
-    let (gutter, gap, card, row_gap) = gallery_paint::recent_grid_metrics(css);
-    (m.gutter, m.gap, m.card_w, m.card_h, m.row_gap) = (gutter, gap, card.x, card.y, row_gap);
+    // Same unrounded CSS geometry and measured narrow gate as capture.
+    m.gutter = g.edge;
+    m.gap = g.gap;
+    m.card_w = g.width;
+    m.card_h = g.height;
+    m.row_gap = g.row_gap;
     m
 }
 

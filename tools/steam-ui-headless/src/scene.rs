@@ -917,6 +917,10 @@ fn paint_bound_library(
 ) {
     use crate::fixture::{LIBRARY_COUNT, LIBRARY_FIRST_INDEX};
     use library_backplate_paint as gallery;
+    const COLUMNS: [f32; 6] = [46.0, 264.0, 482.0, 699.5, 917.5, 1135.5];
+    let measured_grid = (captured.is_some() && canvas.footer_css.is_some()).then(||
+        library_material_paint::installed_recent_metrics(library_material_paint::INSTALLED_RECENT_CONTENT_WIDTH)
+    ).flatten();
     let unit = snapshot_scale(canvas);
     gallery::paint_recent_backplate(p, screen, unit, captured.is_some() && canvas.footer_css.is_some());
     if let Some(state) = captured {
@@ -954,7 +958,25 @@ fn paint_bound_library(
         } else {
             LIBRARY_FIRST_INDEX + index
         };
-        let rect = gallery::captured_card_rect(screen.min, unit, index, index == 0);
+        let rect = if index == 0 {
+            snapshot_rect(screen, canvas, [41.5, 141.5, 181.0, 271.5])
+        } else if let Some(g) = &measured_grid {
+            snapshot_rect(screen, canvas, [
+                g.edge + (index % 6) as f32 * (g.width + g.gap),
+                148.5 + (index / 6) as f32 * (g.height + g.row_gap), g.width, g.height,
+            ])
+        } else {
+            snapshot_rect(
+                screen,
+                canvas,
+                [
+                    COLUMNS[index % 6],
+                    148.5 + 300.0 * (index / 6) as f32,
+                    172.0,
+                    258.0,
+                ],
+            )
+        };
         if index != 0 {
             // Reuse live resting-capsule elevation rather than fitting a
             // new per-image shadow or color to the reference.

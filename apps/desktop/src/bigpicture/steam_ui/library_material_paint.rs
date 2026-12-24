@@ -5,17 +5,43 @@ use super::{SpPalette, primitives};
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Rect, pos2, vec2,
     text::{LayoutJob, TextFormat}};
 
+/// The capture records a 1353.5-point CSS content box, not the cropped
+/// physical framebuffer. The actual computed inset is 2.8vw + 8px and
+/// the portrait's unrounded 2:3 content height is 257.989px.
+pub(super) const INSTALLED_RECENT_CONTENT_WIDTH: f32 = 1353.5;
+pub(super) struct InstalledRecentMetrics {
+    pub(super) edge: f32,
+    pub(super) gap: f32,
+    pub(super) width: f32,
+    pub(super) height: f32,
+    pub(super) row_gap: f32,
+}
+pub(super) fn installed_recent_metrics(content_width: f32) -> Option<InstalledRecentMetrics> {
+    if !content_width.is_finite() || content_width <= 0.0 { return None; }
+    let css = content_width / INSTALLED_RECENT_CONTENT_WIDTH;
+    let edge = content_width * 0.028 + 8.0 * css;
+    let height = 257.989 * css;
+    let width = height * (2.0 / 3.0);
+    // Six equal cards fill the actual available width. Preserve subpixel
+    // layout until painting; do not quantize the serialized DOM bounds.
+    let gap = (content_width - 2.0 * edge - 6.0 * width) / 5.0;
+    Some(InstalledRecentMetrics { edge, gap, width, height, row_gap: 42.0 * css })
+}
+
 fn snap_resting_raster(rect: Rect, dpr: f32) -> Rect {
     if !dpr.is_finite() || dpr <= 0.0 { return rect; }
     let snap = |x: f32| (x * dpr).round() / dpr;
-    let raster = Rect::from_min_max(pos2(snap(rect.left()), snap(rect.top())),
-                                    pos2(snap(rect.right()), snap(rect.bottom())));
+    // CSS lays out equal local image layers. Snap the origin and the
+    // layer's own size independently, not two absolute endpoints: an
+    // equal-width column must not alternate between unequal raster widths.
+    let raster = Rect::from_min_size(pos2(snap(rect.left()), snap(rect.top())),
+                                    vec2(snap(rect.width()), snap(rect.height())));
     if raster.is_positive() { raster } else { rect }
 }
 
 /// Stable measured portraits use BasicUI brightness(.9), not a veil.
-/// UV is determined by the unsnapped shape; both absolute raster edges
-/// land on physical pixels. Focus transforms and interactions stay logical.
+/// UV is determined by the unsnapped shape; equal local layers have equal
+/// device-pixel sizes. Focus transforms and interactions stay logical.
 pub(super) fn paint_resting_portrait(
     p: &Painter, card: Rect, texture: egui::load::SizedTexture, dpr: f32,
 ) -> bool {
@@ -56,17 +82,33 @@ pub(super) fn paint_recent_date_face(p: &Painter, rect: Rect, s: f32, label: Opt
 mod tests {
     use super::*;
     #[test]
-    fn resting_edges_snap_uniformly_without_moving_logical_geometry() {
-        let rect = Rect::from_min_size(pos2(264.0, 148.5), vec2(172.0, 258.0));
+    fn resting_layer_origin_and_size_snap_uniformly_without_moving_layout() {
+        let g = installed_recent_metrics(INSTALLED_RECENT_CONTENT_WIDTH).unwrap();
         for dpr in [1.0_f32, 1.25, 1.42, 1.5, 2.0] {
-            let snapped = snap_resting_raster(rect, dpr);
-            for (got, source) in [(snapped.left(), rect.left()), (snapped.right(), rect.right()),
-                                  (snapped.top(), rect.top()), (snapped.bottom(), rect.bottom())] {
-                assert!((got * dpr - (source * dpr).round()).abs() < 0.001);
-                assert!((got - source).abs() * dpr <= 0.501);
+            for column in 0..6 {
+                let rect = Rect::from_min_size(pos2(g.edge + column as f32 * (g.width + g.gap), 148.5),
+                    vec2(g.width, g.height));
+                let snapped = snap_resting_raster(rect, dpr);
+                for (got, source) in [(snapped.left(), rect.left()), (snapped.width(), rect.width()),
+                                      (snapped.top(), rect.top()), (snapped.height(), rect.height())] {
+                    assert!((got * dpr - (source * dpr).round()).abs() < 0.001);
+                    assert!((got - source).abs() * dpr <= 0.501);
+                }
+                assert_eq!(snap_resting_raster(rect, 0.0), rect);
+                assert_eq!(snap_resting_raster(rect, f32::NAN), rect);
             }
         }
-        assert_eq!(snap_resting_raster(rect, 0.0), rect);
-        assert_eq!(snap_resting_raster(rect, f32::NAN), rect);
+        assert!((2.0 * g.edge + 6.0 * g.width + 5.0 * g.gap - INSTALLED_RECENT_CONTENT_WIDTH).abs() < 0.001);
+    }
+    #[test]
+    fn installed_recent_metrics_reflow_without_rounded_dom_card_offsets() {
+        let g = installed_recent_metrics(INSTALLED_RECENT_CONTENT_WIDTH).unwrap();
+        let x: Vec<_> = (0..6).map(|i| ((g.edge + i as f32 * (g.width + g.gap)) * 1.42).round() as i32).collect();
+        assert_eq!(x, vec![65, 375, 684, 994, 1303, 1613]);
+        assert_eq!((g.width * 1.42).round(), 244.0);
+        let larger = installed_recent_metrics(INSTALLED_RECENT_CONTENT_WIDTH * 2.0).unwrap();
+        assert!((larger.width - g.width * 2.0).abs() < 0.001);
+        assert!((larger.row_gap - g.row_gap * 2.0).abs() < 0.001);
+        assert!(installed_recent_metrics(0.0).is_none());
     }
 }
