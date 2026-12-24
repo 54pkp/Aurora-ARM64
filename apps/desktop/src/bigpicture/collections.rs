@@ -1141,8 +1141,13 @@ fn draw_create_preview(ui: &mut Ui, focus: &mut super::focus::Focus, input: &mut
     screen: Rect, scale: f32, cancel_id: Id) -> Option<bool> {
     use super::steam_ui::primitives::{sp_modal_dialog_shell, sp_row_info, sp_button, SpButtonKind};
 
-    let [card, title, name, disabled, cancel] = create_preview_layout(screen, scale)?;
     let active = preview_ui_active(ui);
+    let Some([card, title, name, disabled, cancel]) = create_preview_layout(screen, scale) else {
+        input.suspend(ui.ctx().cumulative_frame_nr());
+        // An inactive paint can have an empty or transiently clipped view.
+        // It may suspend input, but cannot dismiss the live visit.
+        return (!active).then_some(false);
+    };
     let ready = preview_input_ready(input, focus, ui, cancel_id);
     let mut inactive_ui;
     let paint_ui = if active {
@@ -1824,6 +1829,39 @@ mod tests {
         assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.3, false, vec![], id).0);
         assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.35, false, pointer_at(cancel.center(), true), id).0);
         assert!(preview_frame(&ctx, &mut focus, &mut guard, screen, 1.4, false, pointer_at(cancel.center(), false), id).0);
+    }
+
+    #[test]
+    fn create_preview_invalid_background_layout_does_not_dismiss_or_replay_a() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 480.0));
+        let cancel = Id::unique("collection-preview-clipped-background");
+        let small = Rect::from_min_size(screen.min, vec2(219.0, 159.0));
+        for (case, (enabled, focused, clipped)) in [(false, true, Rect::ZERO), (true, false, small)].into_iter().enumerate() {
+            let mut focus = super::super::focus::Focus::default();
+            let mut guard = PreviewInput::default();
+            let mut frame = |tick: u32, view: Rect, enabled: bool, focused: bool, press: bool| {
+                let mut result = None;
+                let _ = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some((case as u32 * 8 + tick) as f64),
+                    focused, ..Default::default()
+                }, |ui| {
+                    focus.current = Some(cancel);
+                    focus.begin(ui, None, press);
+                    if !enabled { ui.disable(); }
+                    result = draw_create_preview(ui, &mut focus, &mut guard, view, 1.0, cancel);
+                });
+                result
+            };
+            assert_eq!(frame(1, screen, true, true, false), Some(false));
+            assert_eq!(frame(2, screen, true, true, false), Some(false));
+            // The parent backs only on None (no safe actual Cancel layout)
+            // or on Some(true). An inactive clipped paint is neither.
+            assert_eq!(frame(3, clipped, enabled, focused, true), Some(false));
+            assert_eq!(frame(4, screen, true, true, true), Some(false));
+            assert_eq!(frame(5, screen, true, true, true), Some(true));
+            assert_eq!(frame(6, Rect::ZERO, true, true, false), None);
+        }
     }
 
     #[test]
