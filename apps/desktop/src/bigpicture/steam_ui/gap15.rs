@@ -1,5 +1,5 @@
 //! Responsive shelves for the account-backed Installed and Soundtracks tabs.
-use egui::{Id, Rect, Ui};
+use egui::{Id, Rect, Ui, load::{Bytes, BytesLoadResult, BytesLoader, BytesPoll, LoadError}};
 use std::{
     path::Path,
     sync::Arc,
@@ -149,13 +149,16 @@ fn library_cache(root: &Path) -> Option<std::path::PathBuf> {
 
 fn dimensions(path: &Path) -> Option<(u32, u32)> {
     let m = path.symlink_metadata().ok()?;
-    if !m.is_file() || local::is_symlink_or_reparse(&m) || m.len() > 8 * 1024 * 1024 { return None; }
-    // Steam cache filenames can keep a JPEG suffix around PNG content.
-    // Match the sized-image decoder's byte sniffing, without accepting
-    // formats outside the existing static artwork set.
+    if !m.is_file() || local::is_symlink_or_reparse(&m) || m.len() > LOCAL_ART_MAX_BYTES { return None; }
     let file = std::fs::File::open(path).ok()?;
-    let reader = image::ImageReader::new(std::io::BufReader::new(file))
-        .with_guessed_format().ok()?;
+    static_art_dimensions(std::io::BufReader::new(file))
+}
+
+const LOCAL_ART_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+fn static_art_dimensions(reader: impl std::io::BufRead + std::io::Seek) -> Option<(u32, u32)> {
+    // Steam cache filenames can keep a JPEG suffix around PNG content.
+    let reader = image::ImageReader::new(reader).with_guessed_format().ok()?;
     match reader.format()? {
         image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::WebP =>
             reader.into_dimensions().ok(),
@@ -546,6 +549,75 @@ fn named_cached_game_art(
     })
 }
 
+/// Bytes supplied only by the same-app portrait resolver, not a general file loader.
+/// Keep a small compressed LRU so a texture can reload after a GPU eviction.
+#[derive(Default)]
+struct LocalPortraitBytes(egui::mutex::Mutex<std::collections::VecDeque<(String, Bytes)>>);
+
+impl LocalPortraitBytes {
+    fn contains(&self, uri: &str) -> bool {
+        self.0.lock().iter().any(|(key, _)| key == uri)
+    }
+
+    fn insert(&self, uri: String, bytes: Bytes) {
+        const MAX_BYTES: usize = 24 * 1024 * 1024;
+        let mut entries = self.0.lock();
+        entries.retain(|(key, _)| key != &uri);
+        let mut total = bytes.len() + entries.iter().map(|(_, data)| data.len()).sum::<usize>();
+        while total > MAX_BYTES || entries.len() >= 64 {
+            let Some((_, oldest)) = entries.pop_front() else { break };
+            total -= oldest.len();
+        }
+        entries.push_back((uri, bytes));
+    }
+}
+
+impl BytesLoader for LocalPortraitBytes {
+    fn id(&self) -> &str { egui::generate_loader_id!(LocalPortraitBytes) }
+
+    fn load(&self, _: &egui::Context, uri: &str) -> BytesLoadResult {
+        let mut entries = self.0.lock();
+        let index = entries.iter().position(|(key, _)| key == uri).ok_or(LoadError::NotSupported)?;
+        let entry = entries.remove(index).expect("the portrait LRU is locked");
+        let bytes = entry.1.clone();
+        entries.push_back(entry);
+        Ok(BytesPoll::Ready { size: None, bytes, mime: None })
+    }
+
+    // egui also calls this when uploading a texture. Keep the bounded source
+    // cache across uploads; a full image reset still drops all sources.
+    fn forget(&self, _: &str) {}
+    fn forget_all(&self) { self.0.lock().clear(); }
+    fn byte_size(&self) -> usize { self.0.lock().iter().map(|(_, data)| data.len()).sum() }
+}
+
+fn read_selected_portrait(root: &Path, uri: &str) -> Option<Bytes> {
+    use std::io::Read as _;
+    let path = reqwest::Url::parse(uri).ok()?.to_file_path().ok()?;
+    let relative = path.strip_prefix(root).ok()?;
+    if !relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) { return None; }
+    if path.ancestors().skip(1).take_while(|dir| *dir != root).any(|dir| !plain_dir(dir)) { return None; }
+    let metadata = path.symlink_metadata().ok()?;
+    if !metadata.is_file() || local::is_symlink_or_reparse(&metadata) || metadata.len() > LOCAL_ART_MAX_BYTES {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || local::is_symlink_or_reparse(&opened) { return None; }
+    let mut bytes = Vec::new();
+    file.take(LOCAL_ART_MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LOCAL_ART_MAX_BYTES { return None; }
+    let (w, h) = static_art_dimensions(std::io::Cursor::new(&bytes))?;
+    (w > 0 && w < h && h <= 8192).then(|| Bytes::from(bytes))
+}
+
 /// Shared portrait-only order for Steam Home and Library: a verified local
 /// portrait first, then the language-aware CDN/sized-image cache. While a
 /// local lookup runs, keep the normal title placeholder rather than race it.
@@ -580,15 +652,26 @@ fn card_art_urls(
         return vec![remote];
     };
     if !rect.intersect(ui.clip_rect()).is_positive() { return Vec::new(); }
+    let portraits = matches!(kind, CachedArtwork::Portrait).then(|| {
+        let loader = ui.data_mut(|d| d.get_temp_mut_or_default::<Arc<LocalPortraitBytes>>(
+            Id::new("steam-local-portrait-loader"),
+        ).clone());
+        if !ui.ctx().is_loader_installed(loader.id()) {
+            ui.ctx().add_bytes_loader(loader.clone());
+        }
+        loader
+    });
     #[derive(Clone)]
     enum Lookup { Pending, Checked(Option<String>) }
     type Entry = (Instant, Lookup);
     let key = Id::new(("steam-card-art", kind.slot(), root, account, app, lang, prefer_2x, &remote));
     match ui.data(|d| d.get_temp::<Entry>(key)).filter(|(at, _)| at.elapsed() < Duration::from_secs(180)) {
         Some((_, Lookup::Pending)) => return Vec::new(),
-        Some((_, Lookup::Checked(Some(local)))) => return vec![local, remote],
+        Some((_, Lookup::Checked(Some(local)))) if portraits.as_ref().is_none_or(|p| p.contains(&local)) => {
+            return vec![local, remote];
+        }
         Some((_, Lookup::Checked(None))) => return vec![remote],
-        None => {}
+        _ => {} // Reprobe if egui or the bounded cache dropped the local bytes.
     }
     let throttle = ui.data_mut(|d| {
         d.get_temp_mut_or_insert_with(Id::new(("steam-card-art-workers", kind.slot())), || {
@@ -601,7 +684,13 @@ fn card_art_urls(
     let ctx = ui.ctx().clone();
     runtime.spawn_blocking(move || {
         let catalog = model::art::catalog_paths_by_locale_and_density(app, kind.slot(), lang, prefer_2x);
-        let local = card_file_with_tiers(&root, account, app, kind, lang, &catalog, prefer_2x);
+        let local = card_file_with_tiers(&root, account, app, kind, lang, &catalog, prefer_2x)
+            .and_then(|uri| {
+                if let Some(loader) = portraits {
+                    loader.insert(uri.clone(), read_selected_portrait(&root, &uri)?);
+                }
+                Some(uri)
+            });
         ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Checked(local))));
         drop(permit);
         ctx.request_repaint();
@@ -773,6 +862,69 @@ mod tests {
         assert!(game_cache_file(temp.path(), 42, true, "english").unwrap().ends_with("/42/library_600x900.png"));
         assert!(game_cache_file(temp.path(), 43, true, "english").unwrap().ends_with("/43_library_600x900.png"));
         assert!(game_cache_file(temp.path(), 44, true, "english").is_none());
+    }
+
+    #[test]
+    fn shared_portrait_loader_decodes_selected_file_without_general_file_access() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let grid = root.join("userdata/7/config/grid");
+        std::fs::create_dir_all(&grid).unwrap();
+        let app = 983_706;
+        let portrait = grid.join(format!("{app}p.png"));
+        let unrelated = grid.join("983707p.png");
+        for path in [&portrait, &unrelated] {
+            image::RgbImage::new(60, 90).save(path).unwrap();
+        }
+        let local_uri = file_url(portrait).unwrap();
+        let unrelated_uri = file_url(unrelated).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx); // production flags, no general file loader
+        assert!(ctx.try_load_bytes(&local_uri).is_err());
+
+        let resolve = |account| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut urls = Vec::new();
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+                let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let rect = Rect::from_min_size(ui.clip_rect().min, egui::vec2(60.0, 90.0));
+                    urls = portrait_urls(ui, Some((root, rt.handle(), account)), app, rect);
+                });
+                frame.textures_delta.clear();
+                if !urls.is_empty() { break urls; }
+                assert!(Instant::now() < deadline, "portrait source lookup timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let owned = resolve(7);
+        assert_eq!(owned.len(), 2);
+        assert_eq!(owned[0], local_uri);
+        assert!(matches!(ctx.try_load_bytes(&local_uri), Ok(BytesPoll::Ready { .. })));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match ctx.try_load_texture(&local_uri, egui::TextureOptions::LINEAR, egui::load::SizeHint::default()).unwrap() {
+                egui::load::TexturePoll::Ready { texture } => {
+                    assert_eq!(texture.size, egui::vec2(60.0, 90.0));
+                    break;
+                }
+                egui::load::TexturePoll::Pending { .. } => {
+                    assert!(Instant::now() < deadline, "selected image did not decode");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        assert!(ctx.try_load_bytes(&unrelated_uri).is_err());
+        assert_eq!(resolve(8), owned[1..]);
+        ctx.forget_all_images();
+        assert_eq!(resolve(7), owned, "a texture reset must permit the approved source to reload");
+
+        let cdn = model::art::candidate_urls(&owned[1]).unwrap();
+        assert_eq!(cdn.last().unwrap().split('/').next_back(), Some("portrait.png?v=2"));
+        let app_segment = format!("/{app}/");
+        assert!(cdn.iter().all(|uri| uri.contains(&app_segment) && !uri.contains("header") && !uri.contains("hero")));
     }
 
     #[test]

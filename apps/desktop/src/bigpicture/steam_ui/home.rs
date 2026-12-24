@@ -4415,6 +4415,10 @@ mod tests {
                 out.textures_delta.clear();
                 let calls = loader.calls.lock().unwrap();
                 if !calls.is_empty() {
+                    if owner == 7 {
+                        assert!(matches!(ctx.try_load_bytes(&local_url), Ok(egui::load::BytesPoll::Ready { .. })),
+                            "the live painter's local candidate must have real bytes, not just a URL");
+                    }
                     assert!(calls.iter().all(|uri| if owner == 7 {
                         uri == expected // file:// requests use the original URI.
                     } else {
