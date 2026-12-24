@@ -201,8 +201,8 @@ impl Resources {
         target: Option<glow::Framebuffer>,
     ) -> bool {
         unsafe {
-            let [w, h] = info.screen_size_px.map(|n| n as i32);
-            let clip = info.clip_rect_in_pixels();
+            let [Ok(w), Ok(h)] = info.screen_size_px.map(i32::try_from) else { return false };
+            let clip = PaintCallbackInfo { clip_rect: info.clip_rect.intersect(info.viewport), ..info }.clip_rect_in_pixels();
             if w <= 0
                 || h <= 0
                 || clip.width_px <= 0
@@ -258,7 +258,11 @@ impl Resources {
                 return false;
             }
             gl.bind_texture(glow::TEXTURE_2D, Some(source));
-            gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+            let write = [clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px];
+            let pad = kernel.radius as i32 + 1; // bilinear edge guard, including fractional DPR
+            let [tx, ty, tw, th] = shared::expand_scissor(write, [w, h], 1, pad);
+            let [sx, sy, sw, sh] = shared::expand_scissor([tx, ty, tw, th], [w, h], pad, 1);
+            gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, sx, sy, sx, sy, sw, sh);
             if gl.get_error() != glow::NO_ERROR {
                 return false;
             }
@@ -273,7 +277,8 @@ impl Resources {
             if gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
                 return false;
             }
-            gl.disable(glow::SCISSOR_TEST);
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(tx, ty, tw, th);
             gl.disable(glow::BLEND);
             gl.viewport(0, 0, w, h);
             gl.bind_vertex_array(Some(vao));

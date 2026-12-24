@@ -73,6 +73,13 @@ pub(crate) fn paint_launcher_qam_underlay(
     }
 }
 
+/// Grow a bottom-left GL scissor by the kernel's input halo, clamped to the live framebuffer.
+#[allow(dead_code, reason = "shared native transport geometry and offline regression")]
+pub(crate) fn expand_scissor([x, y, dx, dy]: [i32; 4], [w, h]: [i32; 2], px: i32, py: i32) -> [i32; 4] {
+    let (l, b) = ((x - px).max(0), (y - py).max(0));
+    [l, b, (x + dx).saturating_add(px).min(w) - l, (y + dy).saturating_add(py).min(h) - b]
+}
+
 pub(crate) struct BlurKernel {
     pub radius: usize,
     pub weights: [f32; MAX_RADIUS + 1],
@@ -283,6 +290,10 @@ mod tests {
 
     #[test]
     fn kernel_dpr_and_pair_weights() {
+        let pad = BlurKernel::new(8.0, 1.5).unwrap().radius as i32 + 1;
+        let rows = expand_scissor([31, 17, 134, 65], [250, 100], 1, pad);
+        assert_eq!(rows, [30, 0, 136, 100]);
+        assert_eq!(expand_scissor(rows, [250, 100], pad, 1), [0, 0, 203, 100]);
         for (sigma, ppp) in [(3.0, 1.0), (3.0, 1.42), (8.0, 1.42)] {
             let k = BlurKernel::new(sigma, ppp).unwrap();
             assert_eq!(k.radius, (3.0_f32 * sigma * ppp).ceil() as usize);
