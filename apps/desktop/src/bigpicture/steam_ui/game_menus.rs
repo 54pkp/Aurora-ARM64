@@ -28,7 +28,6 @@ use super::super::{BigPicture, Frame, Page, game_language, identity, manage, men
 mod gear_detail_profile;
 #[path = "gear_manage_paint.rs"]
 mod gear_manage_paint;
-use gear_manage_paint::paint_gear_context_chevron;
 #[path = "properties_rail_profile.rs"]
 mod properties_rail_profile;
 use properties_rail_profile::{RailProfile, WideBody};

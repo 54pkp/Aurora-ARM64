@@ -374,7 +374,7 @@ pub(super) fn paint_settings_rail_row(
         let slot = Rect::from_center_size(pos2(icon_x, center_y), vec2(20.0, 20.0) * ink_scale);
         let p = painter.with_clip_rect(rect);
         settings_paint::paint_wireless_geometry(
-            &p, slot, SpPalette::HIGH_EMPHASIS, settings_paint::PeerSignal::STATIC_CATEGORY,
+            &p, slot, SpPalette::HIGH_EMPHASIS, None,
         );
         let line_height = settings_paint::CATEGORY_LINE * s;
         settings_paint::Caption {
