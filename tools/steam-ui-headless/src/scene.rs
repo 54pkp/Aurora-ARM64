@@ -1032,15 +1032,6 @@ const BOUND_LIBRARY_TABS: [&str; 7] = [
     "Soundtracks",
 ];
 
-pub(crate) fn paint_tb15_resting_card(
-    p: &Painter, rect: Rect, canvas: CaptureCanvas, id: egui::TextureId, [w, h]: [usize; 2],
-) {
-    paint_capsule_resting_shadow(p, rect, CornerRadius::ZERO, snapshot_scale(canvas));
-    let portrait = egui::load::SizedTexture::new(id, vec2(w as f32, h as f32));
-    if !library_material_paint::paint_resting_portrait(p, rect, portrait, canvas.dpr) {
-        library_backplate_paint::paint_recent_card_art(p, rect, id, [w, h], false);
-    }
-}
 
 fn paint_bound_library(
     p: &Painter,
@@ -1327,8 +1318,13 @@ fn image_cover_tinted(p: &Painter, shown: Rect, index: usize, [w, h]: [usize; 2]
 
 mod primitives {
     use egui::{Color32, CornerRadius, Painter, Rect, pos2};
+    use super::paint_capsule_resting_shadow;
     include!("../../../apps/desktop/src/bigpicture/steam_ui/chrome_geometry.rs");
+    pub(crate) mod library_projection_paint {
+        include!("../../../apps/desktop/src/bigpicture/steam_ui/library_projection_paint.rs");
+    }
 }
+pub(crate) use primitives::library_projection_paint;
 
 mod glyphs {
     use super::{

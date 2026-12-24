@@ -1,0 +1,147 @@
+// Paint-only Library projection shared with the measured live Library path.
+// Callers own selection, validated asset identity, locale, focus and input.
+// No fixture IO, capture state, hard-coded labels or synthetic focus here.
+use super::super::{
+    glyphs::SteamGlyph, library_backplate_paint as gallery, library_material_paint,
+    paint::GlyphFamily,
+};
+use egui::{CornerRadius, Painter, Rect, load::SizedTexture};
+
+/// The same resting-art implementation the live measured capsule uses.
+/// This deliberately has no unverified-art fallback.
+pub(crate) fn paint_measured_resting_art(
+    p: &Painter,
+    rect: Rect,
+    texture: SizedTexture,
+    dpr: f32,
+) -> bool {
+    library_material_paint::paint_resting_portrait(p, rect, texture, dpr)
+}
+
+/// Keep the resting shadow on the same source as the native capsule.
+pub(crate) fn paint_measured_resting_shadow(
+    p: &Painter,
+    rect: Rect,
+    corner: CornerRadius,
+    unit: f32,
+) {
+    super::paint_capsule_resting_shadow(p, rect, corner, unit)
+}
+
+/// Only admitted, passive front-card cells. Missing art stays empty at the
+/// original ordinal. The host owns the route, inventory count, actual focus,
+/// dynamic chrome, and whether a viewport is eligible for comparison.
+#[allow(dead_code)]
+pub(crate) struct PassiveLibraryProjection<'a> {
+    pub(crate) tabs: [gallery::RailTab<'a>; 7],
+    pub(crate) active: usize,
+    pub(crate) family: GlyphFamily,
+    pub(crate) flanks: [SteamGlyph; 2],
+    pub(crate) heading: &'a str,
+    pub(crate) cards: [Option<SizedTexture>; 12],
+}
+
+#[allow(dead_code)]
+pub(crate) fn paint_passive_library_projection(
+    p: &Painter,
+    screen: Rect,
+    unit: f32,
+    dpr: f32,
+    projection: PassiveLibraryProjection<'_>,
+) {
+    if !screen.is_finite()
+        || !screen.is_positive()
+        || !unit.is_finite()
+        || unit <= 0.0
+        || !dpr.is_finite()
+        || dpr <= 0.0
+        || projection.active >= projection.tabs.len()
+    {
+        return;
+    }
+    let p = p.with_clip_rect(screen.intersect(p.clip_rect()));
+    gallery::paint_recent_backplate(&p, screen, unit, true);
+    gallery::paint_recent_rail(
+        &p,
+        screen.min,
+        unit,
+        projection.tabs,
+        projection.active,
+        projection.family,
+        projection.flanks,
+        |_, _| false,
+    );
+    gallery::paint_recent_heading(&p, screen.min, unit, projection.heading);
+    for (index, card) in projection.cards.into_iter().enumerate() {
+        let Some(texture) = card else { continue };
+        let rect = gallery::captured_card_rect(screen.min, unit, index, false);
+        let _ = paint_staged_portrait(&p, rect, unit, dpr, texture);
+    }
+}
+
+#[allow(dead_code)]
+fn paint_staged_portrait(
+    p: &Painter,
+    rect: Rect,
+    unit: f32,
+    dpr: f32,
+    texture: SizedTexture,
+) -> bool {
+    if !texture.size.x.is_finite()
+        || !texture.size.y.is_finite()
+        || texture.size.x <= 0.0
+        || texture.size.y <= texture.size.x
+    {
+        return false;
+    }
+    paint_measured_resting_shadow(p, rect, CornerRadius::ZERO, unit);
+    // Raster and UV both come from the native resting-art painter. No
+    // placeholder, unbound texture, date, focus or other decorations.
+    paint_measured_resting_art(p, rect, texture, dpr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Pos2, Shape, TextureId, vec2};
+
+    #[test]
+    fn staged_projection_rejects_non_portraits_and_preserves_the_slot_origin() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.0));
+        let rect = gallery::captured_card_rect(view.min, 1.0, 7, false);
+        assert_eq!([rect.left(), rect.top()], [264.0, 448.5]);
+        for (size, admitted) in [
+            (vec2(20.0, 30.0), true),
+            (vec2(30.0, 20.0), false),
+            (vec2(0.0, 30.0), false),
+            (vec2(f32::NAN, 30.0), false),
+        ] {
+            let ctx = egui::Context::default();
+            let id = TextureId::User(77);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(view),
+                    ..Default::default()
+                },
+                |ui| {
+                    assert_eq!(
+                        paint_staged_portrait(
+                            ui.painter(),
+                            rect,
+                            1.0,
+                            1.42,
+                            SizedTexture::new(id, size)
+                        ),
+                        admitted
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            let mesh = out.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Mesh(mesh) if mesh.texture_id == id => Some(mesh),
+                _ => None,
+            });
+            assert_eq!(mesh.is_some(), admitted);
+        }
+    }
+}

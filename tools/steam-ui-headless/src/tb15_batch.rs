@@ -2,7 +2,7 @@
 //! The capture images and witness schema are deliberately not inputs to paint.
 use crate::{CaptureCanvas, FixtureSet, FixtureTexture, RenderOnly, Scene};
 use crate::scene::{GlyphFamily, SteamGlyph, library_backplate_paint as gallery,
-    paint_tb15_resting_card, snapshot_scale};
+    library_projection_paint as shared, snapshot_scale};
 use egui::{Painter, Rect};
 use i18n::{Lang, tr_for_language};
 use serde::Deserialize;
@@ -192,7 +192,6 @@ impl Projection {
     pub(crate) fn paint(self, p: &Painter, screen: Rect, canvas: CaptureCanvas, lang: Lang, textures: &[FixtureTexture]) {
         use gallery::RecentRailCategory as C;
         let unit = snapshot_scale(canvas);
-        gallery::paint_recent_backplate(p, screen, unit, true);
         // This archive labels its legacy GreatOnDeck route as SteamOS Compatible.
         // Selection is observed; focus and counts are not independently bound.
         let cats = [C::SteamOsCompatible, C::AllGames, C::Installed, C::Favorites,
@@ -203,13 +202,15 @@ impl Projection {
         let tabs = std::array::from_fn(|i| gallery::RailTab {
             category: cats[i], label: labels[i], count: None,
         });
-        gallery::paint_recent_rail(p, screen.min, unit, tabs, self.active, GlyphFamily::Keyboard,
-            [SteamGlyph::KeyCap("F6"), SteamGlyph::KeyCap("F7")], |_, _| false);
-        gallery::paint_recent_heading(p, screen.min, unit, tr_for_language(lang, "Recent"));
-        for (index, slot) in self.slots.into_iter().enumerate() {
-            let Some(slot) = slot else { continue };
-            let rect = gallery::captured_card_rect(screen.min, unit, index, false);
-            paint_tb15_resting_card(p, rect, canvas, crate::fixture::id(slot), textures[slot].size());
-        }
+        let cards = self.slots.map(|slot| slot.map(|slot| {
+            let [w, h] = textures[slot].size();
+            egui::load::SizedTexture::new(crate::fixture::id(slot), egui::vec2(w as f32, h as f32))
+        }));
+        shared::paint_passive_library_projection(p, screen, unit, canvas.dpr,
+            shared::PassiveLibraryProjection {
+                tabs, active: self.active, family: GlyphFamily::Keyboard,
+                flanks: [SteamGlyph::KeyCap("F6"), SteamGlyph::KeyCap("F7")],
+                heading: tr_for_language(lang, "Recent"), cards,
+            });
     }
 }
