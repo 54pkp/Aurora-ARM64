@@ -1239,7 +1239,13 @@ fn launcher_chrome_rejects_preview_protected_and_closing_drawer() {
     drawer.close(2.0);
     assert!(!drawer.ordinary_launcher_chrome());
     #[cfg(target_os = "linux")]
-    assert!(!QuickAccess::new(1.0, Section::Decky).ordinary_launcher_chrome());
+    {
+        // The constructor omits Decky unless the dedicated session is active.
+        // Exercise the chrome gate with the section the real Odin runner uses.
+        let mut decky = QuickAccess::new(1.0, Section::System);
+        decky.section = Section::Decky;
+        assert!(!decky.ordinary_launcher_chrome());
+    }
 }
 
 #[test]
