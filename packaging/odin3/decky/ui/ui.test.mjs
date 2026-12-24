@@ -2543,9 +2543,9 @@ test("sticky tabs pin to the host scrollport while the plugin body supplies the 
   const rules = new Map([...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, head, props]) =>
     [head.trim(), new Map(props.split(";").map(d => d.trim().split(/:\s*/, 2)))]));
   const wrapped = ".plugin-content:has(> .plugin-content-body)";
-  assert.equal(rules.get(".plugin-content")?.get("padding"), "12px 18px 24px");
+  assert.equal(rules.get(".plugin-content")?.get("padding"), "16px 16px 24px");
   assert.equal(rules.get(wrapped)?.get("padding"), "0");
-  assert.equal(rules.get(".plugin-content-body")?.get("padding"), "12px 18px 24px");
+  assert.equal(rules.get(".plugin-content-body")?.get("padding"), "16px 16px 24px");
   assert.equal(rules.get(".plugin-content-body")?.get("min-height"), "100%");
   assert.equal(rules.get(".plugin-content-body")?.get("box-sizing"), "border-box");
   assert.equal(rules.get(wrapped + " :where(.dfl-tab-row)")?.get("top"), "0");

@@ -4679,19 +4679,25 @@ fn panel_rate_row(
         let next = stepped(&ODIN_RATES, *selected_refresh, delta);
         if next != *selected_refresh {
             *selected_refresh = next;
-            if let Ok(mut store) = panel_refresh::PanelRefreshStore::global().lock() {
-                let _ = if let Some(app_id) = playing {
-                    store.set_game_override(app_id, next)
-                } else {
-                    store.set_baseline(next)
-                };
-            }
+            let scope = playing.map_or(
+                panel_refresh::PanelRefreshScope::Global,
+                panel_refresh::PanelRefreshScope::PerGame,
+            );
             let ctx = rows.ui.ctx().clone();
             frame.app._rt.spawn(async move {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = panel_refresh::apply_odin3_refresh_rate(next);
+                let outcome = tokio::task::spawn_blocking(move || {
+                    panel_refresh::apply_and_persist_refresh_global(
+                        scope,
+                        panel_refresh::PanelRefreshRequest::Explicit(next),
+                        true,
+                    )
                 })
                 .await;
+                match outcome {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => tracing::warn!(?scope, ?next, %err, "failed to apply and persist Odin 3 panel refresh rate"),
+                    Err(err) => tracing::warn!(?scope, ?next, %err, "panel refresh worker panicked"),
+                }
                 ctx.request_repaint();
             });
             rows.ui.ctx().request_repaint();
