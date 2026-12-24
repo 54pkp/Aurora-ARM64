@@ -128,7 +128,8 @@ impl Scene {
             return; // narrow ROI only, not complete Display or /colorsettings
         }
         let FixturePresentation {
-            home_focus, home_captured_slots, library_capture, detail, detail_has_blur,
+            home_focus, home_captured_slots, home_news_banner, home_glow,
+            library_capture, detail, detail_has_blur,
         } = presentation;
         let scale = canvas.chrome_scale;
         let bottom_height = canvas
@@ -167,9 +168,16 @@ impl Scene {
                 | Self::HomeMainMenu
         ) {
             if let (Self::HomeRecentsTextured, Some(focused)) = (self, home_focus) {
-                paint_bound_home(p, screen, canvas, textures, focused, home_captured_slots.as_ref());
+                paint_bound_home(p, screen, canvas, textures, focused,
+                    home_captured_slots.as_ref(), home_glow);
                 if measured_home {
                     paint_captured_home_labels(p, screen, canvas, language);
+                    if let Some(index) = home_news_banner.filter(|&i| textures.get(i).is_some()) {
+                        // Real lower news art extends below the footer. The
+                        // later backdrop pass samples this composited layer.
+                        let news = snapshot_rect(screen, canvas, [38.0, 732.5, 1277.5, 418.0]);
+                        image_cover(&p.with_clip_rect(screen), news, index, textures[index].size());
+                    }
                 }
             } else {
                 let textured = matches!(self, Self::HomeRecentsTextured | Self::HomeMainMenu);
@@ -697,6 +705,7 @@ fn paint_bound_home(
     textures: &[crate::FixtureTexture],
     focused: usize,
     captured_slots: Option<&[Option<usize>; CAPTURED_HOME_COUNT]>,
+    home_glow: Option<usize>,
 ) {
     use crate::fixture::{COVER_COUNT, HOME_FOCUS_HEADER_INDEX, HOME_HERO_INDEX};
 
@@ -709,6 +718,21 @@ fn paint_bound_home(
             crate::fixture::id(HOME_HERO_INDEX), textures[HOME_HERO_INDEX].size(), hero, stage,
         ) {
             p.add(mesh);
+        }
+        if let Some(index) = home_glow.filter(|&i| textures.get(i).is_some()) {
+            // M03: derived from the standard Header through the 10×30
+            // element and its saturate/brightness/blur CSS filter. The
+            // expanded destination is only glow; actual capsule dimensions
+            // and its cover UV never change.
+            let field = snapshot_rect(screen, canvas, [-77.5, 500.5, 356.5, 178.5]);
+            let padding = vec2(field.width() / 10.0, field.height() / 30.0)
+                * crate::home_capture::GLOW_PAD as f32;
+            p.with_clip_rect(stage).image(
+                crate::fixture::id(index),
+                field.expand2(padding),
+                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                Color32::from_white_alpha(128),
+            );
         }
     } else {
         image_cover(p, hero, HOME_HERO_INDEX, textures[HOME_HERO_INDEX].size());
@@ -736,6 +760,11 @@ fn paint_bound_home(
                 snapshot_rect(screen, canvas, [x, 408.5, 146.0, 219.5]),
                 index,
             )
+        };
+        let rect = if measured {
+            crate::home_capture::snap_measured_card_origin(rect, canvas.dpr)
+        } else {
+            rect
         };
         paint_capsule_resting_shadow(p, rect, CornerRadius::ZERO, snapshot_scale(canvas));
         image_cover_tinted(

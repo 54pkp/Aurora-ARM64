@@ -17,6 +17,10 @@ use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOpt
 pub(crate) const COVER_COUNT: usize = 6;
 pub(crate) const CAPTURED_HOME_COUNT: usize = COVER_COUNT + 1;
 const HUSHWOOD_APPID: u32 = 4_842_880;
+// Exact, recorded zh-CN Home news asset. Optional by design: no sharp Hero,
+// generic banner, arbitrary path or reference-image substitute is admissible.
+const CAPTURED_HOME_NEWS: &str =
+    "assets/home/news_5a4b2fe3e162654a9d88f213522c1d4759db6f7e_1797545956.png";
 const CAPTURED_HOME_APPIDS: [u32; CAPTURED_HOME_COUNT] =
     [70300, 553420, 3405340, HUSHWOOD_APPID, 210970, 460950, 736260];
 const LEGACY_CAPTURED_HOME_APPIDS: [u32; COVER_COUNT] =
@@ -206,6 +210,8 @@ struct HomeBinding {
     focused_appid: u32,
     hero_appid: u32,
     carousel_appids: Vec<u32>,
+    #[serde(default)]
+    news_banner_path: Option<String>,
 }
 
 impl HomeBinding {
@@ -249,6 +255,8 @@ impl DetailBinding {
 pub(crate) struct FixturePresentation {
     pub(crate) home_focus: Option<usize>,
     pub(crate) home_captured_slots: Option<[Option<usize>; CAPTURED_HOME_COUNT]>,
+    pub(crate) home_news_banner: Option<usize>,
+    pub(crate) home_glow: Option<usize>,
     pub(crate) library_capture: Option<crate::library_capture::LibraryCapture>,
     pub(crate) detail: Option<BoundDetail>,
     pub(crate) detail_has_blur: bool,
@@ -284,6 +292,11 @@ impl BindingFile {
             || scenes.home.hero_appid != scenes.home.focused_appid
         {
             return Err("golden scene has duplicate games or inconsistent focus/Hero".into());
+        }
+        if let Some(path) = scenes.home.news_banner_path.as_deref()
+            && (!scenes.home.uses_captured_positions() || path != CAPTURED_HOME_NEWS)
+        {
+            return Err("news art must be the exact captured Home source and state".into());
         }
         let focused = scenes
             .home
@@ -591,6 +604,29 @@ impl FixtureSet {
                     );
                 }
                 presentation.home_captured_slots = Some(captured_home_slots(index));
+                // The measured CSS glow references the standard Header, not
+                // the dense focus image. Filter only this verified same-game
+                // source and append texture indices after the shared slots.
+                if let Ok(glow_source) = game_art(focused_game, "header") {
+                    if let Some(glow) = crate::home_capture::header_glow(&glow_source.0) {
+                        presentation.home_glow = Some(art.len());
+                        art.push(FixtureTexture(glow));
+                    }
+                }
+                if presentation.home_glow.is_none() {
+                    missing_sources.push("home.topbar.default: verified standard Header glow source unavailable".into());
+                }
+                if let Some(path) = scenes.home.news_banner_path.as_deref() {
+                    let bytes = get(path, "home_news_banner", MAX_FILE)?;
+                    let banner = FixtureTexture::from_art(&bytes, path)?;
+                    if banner.size() != [1882, 616] {
+                        return Err("captured Home news banner dimensions changed".into());
+                    }
+                    presentation.home_news_banner = Some(art.len());
+                    art.push(banner);
+                } else {
+                    missing_sources.push("home.topbar.default: recorded news banner source not staged; footer backdrop remains incomplete".into());
+                }
             }
         }
 
@@ -708,6 +744,22 @@ mod tests {
                 },
             }
         })
+    }
+
+    #[test]
+    fn home_news_banner_can_only_bind_exact_captured_state_and_path() {
+        let mut wrong = example_binding();
+        wrong["scenes"]["home.topbar.default"]["news_banner_path"] =
+            serde_json::json!(CAPTURED_HOME_NEWS);
+        assert!(BindingFile::read(&serde_json::to_vec(&wrong).unwrap()).is_err());
+        let scene = &mut wrong["scenes"]["home.topbar.default"];
+        scene["focused_appid"] = serde_json::json!(CAPTURED_HOME_APPIDS[0]);
+        scene["hero_appid"] = serde_json::json!(CAPTURED_HOME_APPIDS[0]);
+        scene["carousel_appids"] = serde_json::json!(CAPTURED_HOME_APPIDS);
+        assert!(BindingFile::read(&serde_json::to_vec(&wrong).unwrap()).is_ok());
+        wrong["scenes"]["home.topbar.default"]["news_banner_path"] =
+            serde_json::json!("assets/home/other.png");
+        assert!(BindingFile::read(&serde_json::to_vec(&wrong).unwrap()).is_err());
     }
 
     #[test]
