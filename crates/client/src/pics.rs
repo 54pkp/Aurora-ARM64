@@ -165,6 +165,10 @@ fn withdrawn_apps(
 pub(super) struct Gaps {
     packages: bool,
     apps: HashSet<AppId>,
+    // An older visible app may be absent from even an apparently complete
+    // sparse package reply. Without its verified prior membership there is
+    // no proof that the user lost that app.
+    unexplained_previous: HashSet<AppId>,
     certified_empty: bool,
 }
 
@@ -176,11 +180,28 @@ impl Gaps {
         let apps: HashSet<_> = cache.packages.values().flatten().copied()
             .filter(|id| !known.contains(id)).collect();
         let certified_empty = !packages && apps.is_empty() && cache.apps.is_empty();
-        Self { packages, apps, certified_empty }
+        Self { packages, apps, unexplained_previous: HashSet::new(), certified_empty }
+    }
+
+    fn for_refresh(
+        cache: &Cache, licenses: &[(u32, u64)], previous: &HashSet<AppId>,
+        withdrawn: &HashSet<AppId>,
+    ) -> Self {
+        let mut gaps = Self::from_cache(cache, licenses);
+        let visible: HashSet<_> = cache.apps.iter().map(|a| a.app_id).collect();
+        // The preview can be larger than pics.json (especially legacy
+        // checkpoints without a verified owner). Do not equate an absent
+        // app with a certified refund just because every returned package
+        // and app-info row was accounted for.
+        gaps.unexplained_previous = previous.iter().copied()
+            .filter(|id| !visible.contains(id) && !withdrawn.contains(id))
+            .collect();
+        gaps.certified_empty &= gaps.unexplained_previous.is_empty();
+        gaps
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        !self.packages && self.apps.is_empty()
+        !self.packages && self.apps.is_empty() && self.unexplained_previous.is_empty()
     }
 
     pub(super) fn certified_empty(&self) -> bool { self.certified_empty }
@@ -188,7 +209,7 @@ impl Gaps {
     pub(super) fn preserves(&self, previous: &[OwnedApp], fresh: &[OwnedApp]) -> bool {
         let visible: HashSet<_> = fresh.iter().map(|a| a.app_id).collect();
         previous.iter().all(|a| visible.contains(&a.app_id)
-            || (!self.packages && !self.apps.contains(&a.app_id)))
+            || (!self.packages && !self.apps.contains(&a.app_id) && !self.unexplained_previous.contains(&a.app_id)))
     }
 }
 
@@ -260,7 +281,7 @@ pub(super) async fn resolve(
     cache.parse_version = PARSE_VERSION;
     cache.language = language.into();
     cache.app_version = env!("CARGO_PKG_VERSION").to_string();
-    let mut gaps = Gaps::from_cache(&cache, licenses);
+    let gaps = Gaps::from_cache(&cache, licenses);
     if !gaps.is_empty() {
         // Do not defer an already proven withdrawal while the retry is on
         // the wire. This update carries no new apps or checkpoint.
@@ -277,7 +298,6 @@ pub(super) async fn resolve(
             Ok(Err(_)) => tracing::warn!("PICS gap retry failed"),
             Err(_) => tracing::warn!("PICS gap retry deadline elapsed"),
         }
-        gaps = Gaps::from_cache(&cache, licenses);
     }
     let mut apps = cache.apps.clone();
     let added = first_acquisition(&cache.packages, created);
@@ -285,6 +305,11 @@ pub(super) async fn resolve(
         app.library_sort.acquired = added.get(&app.app_id).copied();
     }
     let withdrawn = withdrawn_apps(&previous_packages, &cache.packages, licenses);
+    let gaps = Gaps::for_refresh(&cache, licenses, &previous, &withdrawn);
+    if !gaps.unexplained_previous.is_empty() {
+        tracing::warn!(unexplained_previous = gaps.unexplained_previous.len(),
+            "PICS refresh does not account for the previous visible library");
+    }
     // Ending the packet stream is not proof of per-ID coverage. Let only
     // the session that accepts this generation publish a complete checkpoint.
     let checkpoint = (current != 0 && gaps.is_empty()).then_some(Checkpoint(cache));
@@ -381,11 +406,14 @@ fn record_packages(cache: &mut Cache, stale: &[(u32, u64)], fresh: BTreeMap<u32,
 }
 
 fn record_catalog_apps(
-    cache: &mut Cache, apps: Vec<OwnedApp>, mut unknown: BTreeSet<AppId>,
+    cache: &mut Cache, mut apps: Vec<OwnedApp>, mut unknown: BTreeSet<AppId>,
     previous: &HashSet<AppId>,
 ) {
-    // "Unknown app info" is not a license revocation for a verified app.
+    // Neither an unknown marker nor a non-library projection is evidence
+    // that a previously visible licensed app was withdrawn. Leave the ID
+    // unresolved until a usable row or verified membership removal.
     unknown.retain(|id| !previous.contains(id));
+    apps.retain(|a| !previous.contains(&a.app_id) || LIBRARY_TYPES.contains(&a.kind.as_str()));
     record_apps(cache, apps, unknown);
 }
 
@@ -593,23 +621,42 @@ async fn app_info_status(
     .buffer_unordered(4)
     .try_collect()
     .await?;
+    Ok(resolve_app_info_rows(replies, language, for_catalog, |id, host, sha| {
+        let http = http.clone();
+        async move { fetch_http(&http, &host, id, &sha).await }
+    }).await)
+}
+
+// Inline and verified HTTP bodies use the same refresh-local UI language.
+// No secondary lookup can fall back to a different current locale halfway
+// through a catalog refresh (e.g. schinese becoming english in sparse rows).
+async fn resolve_app_info_rows<F, Fut>(
+    replies: Vec<(HashSet<AppId>, Vec<CMsgClientPicsProductInfoResponse>)>,
+    language: &str, for_catalog: bool, fetch: F,
+) -> (Vec<OwnedApp>, BTreeSet<AppId>)
+where
+    F: Fn(AppId, String, Vec<u8>) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Option<String>> + Send,
+{
+    use futures_util::stream::{self, StreamExt};
+    let requested: usize = replies.iter().map(|(ids, _)| ids.len()).sum();
     let (mut out, remote, unknown) = app_info_rows(replies, language, for_catalog);
     let (inline, locators) = (out.len(), remote.len());
     // Four catalog batches are already concurrent; cap their combined HTTP
     // fanout at the previous 16. Non-catalog callers keep their old limit.
-    let fetched: Vec<Option<OwnedApp>> = stream::iter(remote.into_iter().map(|(id, h, sha)| {
-        let http = http.clone();
-        async move { fetch_http(&http, &h, id, &sha).await.and_then(|t| parse_localized_app(id, t.trim_end_matches('\0'), language)) }
+    let fetched: Vec<Option<OwnedApp>> = stream::iter(remote.into_iter().map(|(id, host, sha)| {
+        let body = fetch(id, host, sha);
+        async move { body.await.and_then(|text| parse_localized_app(id, text.trim_end_matches('\0'), language)) }
     }))
     .buffer_unordered(if for_catalog { 16 / CATALOG_PARALLEL } else { 16 })
     .collect()
     .await;
     out.extend(fetched.into_iter().flatten());
     if for_catalog {
-        tracing::debug!(requested = ids.len(), inline, locators, verified_http = out.len() - inline,
+        tracing::debug!(requested, inline, locators, verified_http = out.len() - inline,
             unknown = unknown.len(), "PICS catalog batch response classification");
     }
-    Ok((out, unknown))
+    (out, unknown)
 }
 
 type AppInfoLocator = (AppId, String, Vec<u8>);
@@ -2078,6 +2125,119 @@ mod cache_tests {
         assert_eq!(apps_to_fetch(&mut cache, &HashSet::new()).len(), 21_073 - 35);
         record_catalog_apps(&mut cache, (36..=21_073).map(app).collect(), BTreeSet::new(), &previous);
         assert!(Gaps::from_cache(&cache, &[(1, 0)]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn qa104_sparse_successful_batches_do_not_replace_saved_catalog() {
+        let ids: Vec<AppId> = (1..=21_467).collect();
+        let previous: HashSet<_> = (1..=21_073).collect();
+        let licenses = [(1, 0)];
+        let mut cache = Cache { packages: BTreeMap::from([(1, ids.clone())]), ..Default::default() };
+        // Both passes succeed at the transport level, but return only 44
+        // then 23 additional rows. Neither a terminal reply nor a successful
+        // retry may turn the 67-row projection into a replacement.
+        fetch_catalog_batches(&mut cache, &ids, &previous, |chunk: Vec<AppId>| async move {
+            Ok((chunk.into_iter().filter(|id| *id <= 44).map(app).collect(), BTreeSet::new()))
+        }).await;
+        assert_eq!(cache.apps.len(), 44);
+        retry_catalog_gaps(&mut cache, &licenses, &previous,
+            async |_| panic!("already verified package"),
+            |chunk: Vec<AppId>| async move {
+                Ok((chunk.into_iter().filter(|id| *id <= 67).map(app).collect(), BTreeSet::new()))
+            },
+        ).await.unwrap();
+        assert_eq!(cache.apps.len(), 67);
+        let withdrawn = HashSet::new();
+        let gaps = Gaps::for_refresh(&cache, &licenses, &previous, &withdrawn);
+        assert_eq!(gaps.apps.len(), 21_400);
+        assert_eq!(gaps.unexplained_previous.len(), 21_006);
+        assert!(!gaps.is_empty() && !gaps.certified_empty());
+        assert!(!gaps.preserves(&[app(1), app(21_073)], &cache.apps));
+    }
+
+    #[test]
+    fn sparse_membership_without_verified_previous_packages_cannot_certify_removal() {
+        let licenses = [(1, 0)];
+        let previous = HashSet::from([10, 11, 12]);
+        let mut cache = Cache {
+            packages: BTreeMap::from([(1, vec![10])]),
+            apps: vec![app(10)], ..Default::default()
+        };
+        // A legacy/ownerless PICS checkpoint supplied no verified old
+        // package mapping. Even a self-consistent small reply is not enough.
+        let withdrawn = withdrawn_apps(&BTreeMap::new(), &cache.packages, &licenses);
+        assert!(Gaps::from_cache(&cache, &licenses).is_empty());
+        let gaps = Gaps::for_refresh(&cache, &licenses, &previous, &withdrawn);
+        assert_eq!(gaps.unexplained_previous, HashSet::from([11, 12]));
+        assert!(!gaps.is_empty() && !gaps.certified_empty());
+        assert!(!gaps.preserves(&[app(11)], &cache.apps));
+
+        // The same shrink is legitimate when the prior memberships are
+        // proven and the currently licensed package explicitly removed IDs.
+        let prior = BTreeMap::from([(1, vec![10, 11, 12])]);
+        let withdrawn = withdrawn_apps(&prior, &cache.packages, &licenses);
+        assert_eq!(withdrawn, HashSet::from([11, 12]));
+        assert!(Gaps::for_refresh(&cache, &licenses, &previous, &withdrawn).is_empty());
+
+        cache.apps.clear();
+        cache.packages.insert(1, vec![]);
+        assert!(!Gaps::for_refresh(&cache, &licenses, &previous, &HashSet::new()).certified_empty());
+        let withdrawn = withdrawn_apps(&prior, &cache.packages, &licenses);
+        let empty = Gaps::for_refresh(&cache, &licenses, &previous, &withdrawn);
+        assert!(empty.is_empty() && empty.certified_empty());
+    }
+
+    #[test]
+    fn prior_library_app_non_library_projection_remains_an_unresolved_gap() {
+        let previous = HashSet::from([10]);
+        let mut cache = Cache { packages: BTreeMap::from([(1, vec![10, 11])]), ..Default::default() };
+        let mut stale_type = app(10);
+        stale_type.kind = "config".into();
+        let mut non_library = app(11);
+        non_library.kind = "config".into();
+        record_catalog_apps(&mut cache, vec![stale_type, non_library], BTreeSet::from([10]), &previous);
+        assert_eq!(cache.others, BTreeSet::from([11]));
+        let gaps = Gaps::for_refresh(&cache, &[(1, 0)], &previous, &HashSet::new());
+        assert_eq!(gaps.apps, HashSet::from([10]));
+        assert!(!gaps.is_empty());
+        record_catalog_apps(&mut cache, vec![app(10)], BTreeSet::new(), &previous);
+        assert!(Gaps::for_refresh(&cache, &[(1, 0)], &previous, &HashSet::new()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn localized_schinese_inline_and_verified_http_use_same_refresh_locale() {
+        use c_msg_client_pics_product_info_response::AppInfo;
+        let text = |id| format!(r#""appinfo" {{
+            "appid" "{id}" "common" {{ "name" "English" "type" "Game"
+            "name_localized" {{ "schinese" "合成中文名" "english" "English" }}
+            "header_image" {{ "english" "en/header.jpg" "schinese" "zh/header.jpg" }} }}
+        }}"#);
+        let inline = text(101);
+        let remote = text(102);
+        let hash = Sha1::digest(remote.as_bytes()).to_vec();
+        let wrong_body = text(999);
+        let wrong_hash = Sha1::digest(wrong_body.as_bytes()).to_vec();
+        let reply = CMsgClientPicsProductInfoResponse {
+            http_host: Some("fixture.example".into()),
+            apps: vec![
+                AppInfo { appid: Some(101), buffer: Some(inline.into_bytes()), ..Default::default() },
+                AppInfo { appid: Some(102), sha: Some(hash), ..Default::default() },
+                AppInfo { appid: Some(103), sha: Some(wrong_hash), ..Default::default() },
+                AppInfo { appid: Some(104), sha: Some(vec![1; 20]), ..Default::default() },
+            ], ..Default::default()
+        };
+        let (rows, unknown) = resolve_app_info_rows(
+            vec![(HashSet::from([101, 102, 103, 104]), vec![reply])],
+            "schinese", true, |id, host, sha| {
+                assert_eq!(host, "fixture.example");
+                let bytes = if id == 103 { wrong_body.clone() } else { remote.clone() };
+                async move { decode_and_verify_pics(bytes.as_bytes(), &sha) }
+            },
+        ).await;
+        assert!(unknown.is_empty());
+        assert_eq!(rows.iter().map(|a| a.app_id).collect::<BTreeSet<_>>(), BTreeSet::from([101, 102]));
+        assert!(rows.iter().all(|a| a.name == "合成中文名" && a.art == ["zh/header.jpg"]));
+        assert!(rows.iter().all(|a| a.artwork.iter().any(|p| p.language == "schinese" && p.path == "zh/header.jpg")));
     }
 
     #[test]
