@@ -115,9 +115,25 @@ impl Local {
         true
     }
 
+    fn rebind_shelf_owner(&mut self, owner: SteamId) {
+        if self.owner != owner {
+            // Preview routes are bound to the signed-in owner, independently
+            // of the lazily loaded Shelf. A background root model may first
+            // bind that owner while a verified return is awaiting foreground.
+            // Preserve only that matching, one-shot UI marker from an
+            // uninitialized cache, never the Shelf, draft or active input.
+            let preview_return = if self.owner == 0 && owner != 0 {
+                self.preview_return.filter(|marker| marker.owner == owner)
+            } else { None };
+            *self = Self { owner, preview_return, ..Self::default() };
+        } else if self.preview_return.is_some_and(|marker| owner == 0 || marker.owner != owner) {
+            self.preview_return = None;
+        }
+    }
+
     fn refresh(&mut self, owner: SteamId) {
         let revision = local::revision();
-        if self.owner != owner { *self = Self { owner, ..Self::default() }; }
+        self.rebind_shelf_owner(owner);
         if owner != 0 && self.mode == Mode::Browse && self.revision != revision {
             self.revision = revision;
             self.shelf = Shelf::load(owner).ok();
@@ -838,11 +854,15 @@ fn discard_preview_return(bp: &mut BigPicture) {
     }
 }
 
+fn preview_return_scope(bp: &BigPicture, marker: PreviewReturn, owner: SteamId, parent: PreviewParent) -> bool {
+    owner != 0 && marker.owner == owner && marker.parent == parent
+        && bp.page() == marker.parent_page()
+        && (parent != PreviewParent::LibraryRoot || collection_root(bp))
+}
+
 fn take_preview_return(bp: &mut BigPicture, owner: SteamId, parent: PreviewParent) -> Option<Id> {
     let marker = bp.local_groups.preview_return.take()?;
-    if marker.owner != owner || marker.parent != parent || bp.page() != marker.parent_page()
-        || (parent == PreviewParent::LibraryRoot && !collection_root(bp))
-    {
+    if !preview_return_scope(bp, marker, owner, parent) {
         remove_preview_return_anchor(bp, marker);
         return None;
     }
@@ -932,7 +952,14 @@ pub(super) fn open_create_preview_from_library(bp: &mut BigPicture, ui: &Ui, f: 
 // #3 calls before building/drawing the Library root, then validates the
 // registered row after drawing. No new dependency on the shared painter here.
 fn take_visible_preview_return(bp: &mut BigPicture, ui: &Ui, owner: SteamId, parent: PreviewParent) -> Option<Id> {
-    // Disabled background paint must not spend the only return marker or
+    // Retire a wrong account/parent even while another surface owns input;
+    // only a still-scoped return may wait for foreground.
+    let marker = bp.local_groups.preview_return?;
+    if !preview_return_scope(bp, marker, owner, parent) {
+        discard_preview_return(bp);
+        return None;
+    }
+    // Disabled background paint must not spend the valid return marker or
     // move focus while a real overlay/window owns it.
     if !preview_ui_active(ui) { return None; }
     take_preview_return(bp, owner, parent)
@@ -1210,7 +1237,8 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             ui.ctx().request_repaint();
             return 0.0;
         }
-    } else if bp.local_groups.preview_return.is_some() && !preview_ui_active(ui) {
+    } else if bp.local_groups.preview_return.is_some_and(|marker| preview_return_scope(bp, marker, owner, PreviewParent::Manager))
+        && !preview_ui_active(ui) {
         // Defer both marker consumption and generic memory restoration until
         // the parent actually owns input again.
     } else if let Some(id) = take_visible_preview_return(bp, ui, owner, PreviewParent::Manager) {
@@ -1561,6 +1589,106 @@ mod tests {
         vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
             pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
         }]
+    }
+
+    #[test]
+    fn lazy_shelf_owner_bind_keeps_only_matching_retired_preview_marker() {
+        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::LibraryRoot).unwrap();
+        let marker = PreviewReturn::from_visit(visit);
+        let shelf: Shelf = serde_json::from_str(r#"{"owner":7,"ids":[1],"groups":[{"name":"Old","games":[8]}]}"#).unwrap();
+        let mut local = Local { shelf: Some(shelf), draft: "old draft".into(),
+            mode: Mode::Rename(1), revision: 99, preview_return: Some(marker), preview_visit: Some(visit),
+            ..Default::default() };
+        assert!(!local.preview_input.begin(1, false));
+        assert!(local.preview_input.begin(2, false));
+        local.rebind_shelf_owner(41); // lazy read cache binding is not a new login
+        assert_eq!(local.owner, 41);
+        assert_eq!(local.preview_return, Some(marker));
+        assert!(local.shelf.is_none() && local.draft.is_empty() && local.preview_visit.is_none());
+        assert!(local.mode == Mode::Browse && local.revision == 0);
+        assert!(!local.preview_input.begin(2, false), "only return marker survives, never input");
+        local.rebind_shelf_owner(41);
+        assert_eq!(local.preview_return, Some(marker));
+        local.rebind_shelf_owner(42);
+        assert!(local.preview_return.is_none() && local.shelf.is_none());
+
+        let next = PreviewReturn::from_visit(PreviewVisit::new(42, ACCOUNT_HIDDEN_DETAIL,
+            PreviewParent::LibraryRoot).unwrap());
+        let mut wrong = Local { owner: 41, preview_return: Some(next), ..Default::default() };
+        wrong.rebind_shelf_owner(42);
+        assert!(wrong.preview_return.is_none(), "a nonzero cache-owner change cannot carry a return");
+        let mut lazy_wrong = Local { preview_return: Some(marker), ..Default::default() };
+        lazy_wrong.rebind_shelf_owner(42);
+        assert!(lazy_wrong.preview_return.is_none());
+        let mut logged_out = Local { preview_return: Some(marker), ..Default::default() };
+        logged_out.rebind_shelf_owner(0);
+        assert!(logged_out.preview_return.is_none());
+    }
+
+    #[test]
+    fn disabled_background_still_retires_wrong_owner_or_parent_return() {
+        let mut bp = BigPicture::default();
+        bp.tab = super::super::Tab::Library;
+        bp.steam_library_tab = super::super::steam_ui::library::LibraryTab::Collections;
+        let visit = PreviewVisit::new(41, ACCOUNT_HIDDEN_DETAIL, PreviewParent::LibraryRoot).unwrap();
+        let parent = visit.parent_page();
+        let overlay = Id::unique("owner-of-disabled-background");
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0));
+        for (n, (owner, source)) in [(42, PreviewParent::LibraryRoot), (41, PreviewParent::Manager)]
+            .into_iter().enumerate()
+        {
+            assert!(open_bound_preview(&mut bp, visit, n as f64 * 3.0 + 1.0));
+            bp.back(n as f64 * 3.0 + 2.0);
+            bp.focus.current = Some(overlay);
+            assert!(bp.local_groups.preview_return.is_some());
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(n as f64 + 1.0), focused: true, ..Default::default()
+            }, |ui| {
+                ui.disable();
+                assert_eq!(take_visible_preview_return(&mut bp, ui, owner, source), None);
+            });
+            out.textures_delta.clear();
+            assert!(bp.local_groups.preview_return.is_none());
+            assert!(!bp.memory.contains_key(&parent.key()));
+            assert_eq!(bp.focus.current, Some(overlay), "invalid retirement cannot steal overlay focus");
+        }
+    }
+
+    #[test]
+    fn lazy_cache_binding_keeps_real_return_waiting_until_visible() {
+        let mut bp = BigPicture::default();
+        bp.tab = super::super::Tab::Library;
+        bp.steam_library_tab = super::super::steam_ui::library::LibraryTab::Collections;
+        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::LibraryRoot).unwrap();
+        assert!(open_bound_preview(&mut bp, visit, 1.0));
+        bp.back(2.0);
+        assert_eq!(bp.local_groups.owner, 0, "the Shelf cache is not loaded by preview open/cancel");
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0));
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(3.0), focused: true, ..Default::default()
+        }, |ui| {
+            ui.disable();
+            assert_eq!(take_visible_preview_return(&mut bp, ui, 41, PreviewParent::LibraryRoot), None);
+            // The root subsequently binds its read cache in a background frame.
+            // Exercise only the pure owner-binding operation, never Shelf::load.
+            bp.local_groups.rebind_shelf_owner(41);
+        });
+        out.textures_delta.clear();
+        assert_eq!(bp.local_groups.preview_return, Some(PreviewReturn::from_visit(visit)));
+        let mut target = None;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(4.0), focused: true, ..Default::default()
+        }, |ui| {
+            if target.is_none() {
+                target = take_visible_preview_return(&mut bp, ui, 41, PreviewParent::LibraryRoot);
+            }
+        });
+        out.textures_delta.clear();
+        assert_eq!(target, Some(visit.opener()));
+        assert!(bp.local_groups.preview_return.is_none());
+        assert!(bp.local_groups.shelf.is_none() && bp.local_groups.draft.is_empty());
     }
 
     #[test]
