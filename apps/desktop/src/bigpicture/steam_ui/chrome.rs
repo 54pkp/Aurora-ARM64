@@ -48,6 +48,12 @@ pub(crate) fn top_avatar_id() -> Id {
     Id::unique("bp-top-avatar")
 }
 
+#[path = "chrome_backdrop.rs"]
+mod chrome_backdrop;
+use super::home::home_scene_paint;
+use chrome_backdrop::paint as paint_home_footer_backdrop;
+pub(crate) use chrome_backdrop::set_enabled as set_glow_backdrop_enabled;
+
 include!("chrome_paint.rs");
 
 /// Lay out the whole localized string within its own action cell. Prefer
@@ -362,6 +368,22 @@ pub(super) fn launcher_detail_high_contrast(
     launcher_detail_interface_contrast(&page, steam_skin && bp.is_steam_skin(), covered, || {
         bp.settings.ensure_accessibility_loaded().high_contrast
     })
+}
+
+pub(super) fn home_footer_art_band(bp: &mut BigPicture, ui: &Ui, scale: f32) -> Option<Rect> {
+    if !ui.is_enabled() || ui.painter().opacity() < 0.999
+        || !chrome_backdrop::enabled(ui.ctx()) || !bp.is_steam_skin()
+        || bp.in_game() || bp.shortcut_picker.is_some()
+        || super::super::settings::settings_dropdown_visible(bp)
+    {
+        return None;
+    }
+    let high_contrast = chrome_high_contrast(bp, ui, true);
+    if !use_home_chrome(bp, high_contrast) { return None; }
+    let screen = ui.ctx().content_rect();
+    let h = footer_height(screen, scale);
+    if !screen.is_finite() || h <= 0.0 { return None; }
+    Some(Rect::from_min_max(pos2(screen.left(),screen.bottom()-h), screen.max))
 }
 
 fn chrome_high_contrast(bp: &mut BigPicture, ui: &Ui, steam_skin: bool) -> bool {

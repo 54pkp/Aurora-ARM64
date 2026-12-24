@@ -367,11 +367,6 @@ impl Scene {
                 if self == Self::LibraryChrome && library_capture.is_some() {
                     library_backplate_paint::paint_library_footer_glass(&p, bar, true);
                 } else {
-                    if measured_home {
-                        // Take the already-composited body only. Then apply the
-                        // existing half-black bar and paint the legend above it.
-                        p.add(egui::PaintCallback { rect: bar, callback: std::sync::Arc::new(crate::HomeFooterBackdrop) });
-                    }
                     paint_footer_chrome_for_home(
                         &p,
                         bar,
@@ -508,6 +503,8 @@ fn measured_settings_status_redaction_suppresses_signal_without_reflow() {
 }
 
 use crate::footer_wash::paint_home_footer_wash;
+use crate::home_scene_paint;
+use crate::home_scene_paint::enqueue_software_footer as paint_home_footer_backdrop;
 
 pub(crate) fn fixture_fonts(cjk: bool, external: Option<&FixtureFonts>) -> FontDefinitions {
     const REGULAR: &[u8] = include_bytes!("../../../crates/ui/assets/fonts/Inter-Regular.ttf");

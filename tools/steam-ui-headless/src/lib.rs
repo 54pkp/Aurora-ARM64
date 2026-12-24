@@ -17,8 +17,6 @@ mod steam_skin;
 
 use atlas::TexturePixels;
 
-/// Marker for the CPU renderer's paint order, not executable callback code.
-pub(crate) struct HomeFooterBackdrop;
 pub use capture_viewport::CaptureViewport;
 pub use fixture::{FixtureSet, FixtureTexture};
 pub use scene::Scene;
@@ -380,7 +378,7 @@ impl Frame {
         } in primitives
         {
             if let Primitive::Callback(mark) = primitive {
-                if mark.callback.is::<HomeFooterBackdrop>() {
+                if mark.callback.is::<home_scene_paint::HomeFooterBackdrop>() {
                     // Marker payload is only a type tag. There is no executable
                     // callback; coverage is clipped and the backdrop stays local.
                     let r = mark.rect.intersect(*clip_rect);
