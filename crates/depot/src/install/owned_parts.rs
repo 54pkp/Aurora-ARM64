@@ -373,14 +373,18 @@ impl Parts {
         let mut written = vec![false; entry.chunks.len()];
         let last = if self.resumable.is_some() {
             let existing = inspect(&part_path)?;
-            if existing.is_some_and(|m| m.len == size) {
+            if let Some(expected) = existing.filter(|m| m.len <= size) {
                 let file = OpenOptions::new().read(true).write(true).open(&part_path)?;
-                let verified_stamp = stamp(file.metadata()?)?;
-                if verified_stamp.len != size {
+                if stamp(file.metadata()?)? != expected {
                     return Err(changed());
                 }
                 let mut buf = Vec::new();
                 for (ci, c) in entry.chunks.iter().enumerate() {
+                    // Verify complete chunks against the *original* physical length.
+                    // A torn tail must not gain credit from the zeroes added below.
+                    if c.offset.checked_add(u64::from(c.size)).is_none_or(|end| end > expected.len) {
+                        continue;
+                    }
                     let len = c.size as usize;
                     buf.resize(len, 0);
                     if file.read_exact_at(&mut buf, c.offset).is_ok()
@@ -389,7 +393,21 @@ impl Parts {
                         written[ci] = true;
                     }
                 }
-                verified_stamp
+                if stamp(file.metadata()?)? != expected || inspect(&part_path)? != Some(expected) {
+                    return Err(changed());
+                }
+                if expected.len == size {
+                    expected
+                } else {
+                    file.set_len(size)?;
+                    let extended = stamp(file.metadata()?)?;
+                    if extended.file != expected.file || extended.len != size
+                        || inspect(&part_path)? != Some(extended)
+                    {
+                        return Err(changed());
+                    }
+                    extended
+                }
             } else {
                 if existing.is_some() {
                     let _ = fs::remove_file(&part_path);
@@ -933,6 +951,52 @@ mod tests {
             assert!(!dir.join("first").exists());
             fs::remove_file(&replacement).unwrap();
             fs::remove_dir(replacement.parent().unwrap()).unwrap();
+        });
+    }
+
+    #[test]
+    fn short_resumable_stage_reuses_only_intact_chunks_before_extending() {
+        example("resumable-short", |dir| {
+            let open = || {
+                let root = dir.to_owned();
+                Parts::resumable(777, vec![(100, 1)], "1111222233334444".into(),
+                    move || Ok(File::open(&root)?))
+            };
+            let data = b"aaabbb\0\0\0";
+            let plan = Arc::new(entry("pak.bin", data));
+            let dest = dir.join("pak.bin");
+            let progress = Progress::default();
+            let first = open();
+            first.begin(dir).unwrap();
+            assert!(!first.intact(&dest, &plan, &progress, false).unwrap());
+            assert_eq!(first.allocate(0, "pak.bin", plan.clone()).unwrap(), [false; 3]);
+            let part = first.planned(dir, 0);
+            fs::write(&part, b"aaaBAD\0").unwrap(); // one valid, one corrupt, one torn zero chunk
+            let before = inspect(&part).unwrap().unwrap();
+            first.flush_journal();
+            drop(first);
+
+            let resumed = open();
+            resumed.begin(dir).unwrap();
+            assert!(!resumed.intact(&dest, &plan, &progress, false).unwrap());
+            assert_eq!(resumed.allocate(0, "pak.bin", plan).unwrap(), [true, false, false]);
+            let after = inspect(&part).unwrap().unwrap();
+            assert_eq!((after.file, after.len), (before.file, 9)); // extended, not replaced
+            assert_eq!(fs::read(&part).unwrap(), b"aaaBAD\0\0\0");
+            assert!(resumed.commit(&progress, 1).is_err());
+            assert!(!dest.exists());
+
+            let staged = resumed.open(0).unwrap();
+            for (offset, bytes) in [(3, b"bbb"), (6, b"\0\0\0")] {
+                staged.write_all_at(bytes, offset).unwrap();
+                resumed.check(0, &staged, Some((offset, bytes.len()))).unwrap();
+            }
+            drop(staged);
+            resumed.commit(&progress, 1).unwrap();
+            resumed.cleanup();
+            assert!(!part.exists());
+            assert_eq!(fs::read(&dest).unwrap(), data);
+            fs::remove_file(dest).unwrap();
         });
     }
 
