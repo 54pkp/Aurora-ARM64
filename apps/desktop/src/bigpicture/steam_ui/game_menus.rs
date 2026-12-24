@@ -841,21 +841,25 @@ fn gear_collection_selection_retired(
 
 fn gear_row_icon(key: &'static str, checked: Option<bool>) -> Option<&'static str> {
     match key {
+        "play_ready" => Some(icons::PLAY),
         "back" => Some(icons::CARET_LEFT),
         "favorite" => Some(icons::STAR),
         "collections" | "remove_collections" | "manage_local_collections" => Some(icons::TAG),
         "local_collection" | "remove_local_collection" => Some(if checked == Some(true) { icons::CHECK } else { icons::TAG }),
         "steam_static" => Some(if checked == Some(true) { icons::CHECK } else { icons::TAG }),
         "steam_collection_readonly" => Some(icons::LOCK),
-        "manage" => Some(icons::SLIDERS),
+        "manage" | "device_preferences" => Some(icons::SLIDERS),
         "browse" => Some(icons::FOLDER),
         "move" => Some(icons::DRIVES),
         "choose_copy" => Some(icons::COPY),
         "hide" => Some(if checked == Some(true) { icons::EYE } else { icons::EYE_SLASH }),
+        "private" => Some(icons::EYE_SLASH),
+        "controller" => Some(icons::CONTROLLER),
+        "developer" | "properties" => Some(icons::GEAR),
         "uninstall" => Some(icons::TRASH),
-        "properties" => Some(icons::GEAR),
         "store" => Some(icons::STORE),
         "support" => Some(icons::QUESTION),
+        "cancel" => Some(icons::BACK),
         _ => None,
     }
 }
@@ -961,8 +965,15 @@ fn qa84_gear_backdrop_key() -> Id {
     Id::unique("launcher-detail-gear-d01-veil")
 }
 
+#[cfg(test)]
 fn paint_qa84_detail_gear_backdrop(
     ui: &Ui, drawer: Rect, scale: f32, extent: f32, app: AppId,
+) -> bool {
+    paint_qa84_detail_gear_backdrop_scoped(ui, drawer, scale, extent, app, false)
+}
+
+fn paint_qa84_detail_gear_backdrop_scoped(
+    ui: &Ui, drawer: Rect, scale: f32, extent: f32, app: AppId, standard_text_scale: bool,
 ) -> bool {
     let viewport = ui.max_rect();
     let p = ui.painter();
@@ -977,19 +988,28 @@ fn paint_qa84_detail_gear_backdrop(
     {
         return false;
     }
-    // QA84 TUNIC Gear Root has one D01 (.85 / 3 CSS px) ModalOverlayBackground
-    // over the full viewport; its card/interaction viewport is separate.
-    // Reuse the same-frame transport and its explicit dim-only fallback.
+    // Official SteamOS tb1d1.detail.gear-menu.layout.json Node 1: one D01
+    // (.85 / 3 CSS px blur) ModalOverlayBackground over the full viewport for
+    // both Gear Root and its Manage side-submenu.
     super::modal_backdrop_gl::paint_power_backdrop(p, viewport, scale, extent, true);
-    let stamp = (ui.ctx().cumulative_pass_nr(), app, drawer);
+    let stamp = (ui.ctx().cumulative_pass_nr(), app, drawer, standard_text_scale);
     ui.ctx().data_mut(|d| d.insert_temp(qa84_gear_backdrop_key(), Some(stamp)));
     true
 }
 
+#[cfg(test)]
 fn take_qa84_detail_gear_backdrop(ui: &Ui, drawer: Rect, app: AppId) -> bool {
-    let current = (ui.ctx().cumulative_pass_nr(), app, drawer);
-    ui.ctx().data_mut(|d| d.remove_temp::<Option<(u64, AppId, Rect)>>(qa84_gear_backdrop_key()).flatten())
-        == Some(current)
+    take_qa84_detail_gear_backdrop_scoped(ui, drawer, app).is_some()
+}
+
+fn take_qa84_detail_gear_backdrop_scoped(ui: &Ui, drawer: Rect, app: AppId) -> Option<bool> {
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.ctx()
+        .data_mut(|d| d.remove_temp::<Option<(u64, AppId, Rect, bool)>>(qa84_gear_backdrop_key()).flatten())
+        .and_then(|(stamped_pass, stamped_app, stamped_drawer, standard_text)| {
+            (stamped_pass == pass && stamped_app == app && stamped_drawer == drawer)
+                .then_some(standard_text)
+        })
 }
 
 fn paint_launcher_detail_gear_header_if_eligible(
@@ -997,6 +1017,9 @@ fn paint_launcher_detail_gear_header_if_eligible(
     state: &GameGearMenuState, steam_launcher: bool,
 ) {
     let s = primitives::sanitize_scale(scale);
+    let acc = bp.settings.ensure_accessibility_loaded();
+    let high_contrast = acc.high_contrast;
+    let standard_text_scale = acc.ui_text_scale_pct == 100;
     if !steam_launcher
         || !matches!(state.view, GearMenuView::Root | GearMenuView::Manage)
         || !primitives::rect_is_finite(screen)
@@ -1010,15 +1033,20 @@ fn paint_launcher_detail_gear_header_if_eligible(
         || bp.pin_modal_open()
         || bp.osk_open()
         || bp.shortcut_picker.is_some()
-        || bp.settings.ensure_accessibility_loaded().high_contrast
+        || high_contrast
     {
         return;
     }
     let extent = gear_open_extent(now, state.opened_at, paint::is_reduced_motion_ctx(ui.ctx())).0;
     let body = gear_menu_bounds(screen, s);
-    if state.view == GearMenuView::Root
-        && body.height() >= 152.0 * s
-        && paint_qa84_detail_gear_backdrop(ui, screen, s, extent, state.app_id)
+    let backdrop_scale = super::detail_body_paint::detail_reference_scale(
+        ui.max_rect(), screen, s, ui.ctx().pixels_per_point(), standard_text_scale,
+    );
+    if matches!(state.view, GearMenuView::Root | GearMenuView::Manage)
+        && body.height() >= 152.0 * backdrop_scale
+        && paint_qa84_detail_gear_backdrop_scoped(
+            ui, screen, backdrop_scale, extent, state.app_id, standard_text_scale,
+        )
     {
         return;
     }
@@ -1059,7 +1087,7 @@ pub(crate) fn draw_gear_menu(
     stick_delta: f32,
     model: &GameGearMenuModel,
 ) -> (Option<GameGearAction>, bool) {
-    let s = primitives::sanitize_scale(scale);
+    let frame_s = primitives::sanitize_scale(scale);
     if !primitives::rect_is_finite(screen) {
         return (None, false);
     }
@@ -1070,6 +1098,18 @@ pub(crate) fn draw_gear_menu(
         return (None, true);
     }
     state.bound_owner = Some(model.steam_account);
+
+    let backdrop_stamp = take_qa84_detail_gear_backdrop_scoped(ui, screen, state.app_id);
+    // When opened from Detail Gear at standard 100% text scale, lock to the
+    // single 1.42x SteamOS CSS scale (280x48 CSS -> 398x68px) instead of
+    // inheriting user_scale=1.3 double-inflation.
+    let s = super::detail_body_paint::detail_reference_scale(
+        ui.max_rect(),
+        screen,
+        frame_s,
+        ui.ctx().pixels_per_point(),
+        model.detail_gear && !model.is_soundtrack && backdrop_stamp == Some(true),
+    );
 
     if (model.is_soundtrack && state.view != GearMenuView::Root)
         || (state.view == GearMenuView::RemoveFromCollection && !can_open_remove_collections(model))
@@ -1152,13 +1192,26 @@ pub(crate) fn draw_gear_menu(
         ui.ctx().request_repaint();
     }
 
-    let qa84_backdrop = take_qa84_detail_gear_backdrop(ui, screen, state.app_id)
+    let qa84_backdrop = backdrop_stamp.is_some()
         && model.detail_gear
-        && external_title;
+        && flat;
+    let paint_flat_shadow = |painter: &egui::Painter, rect: Rect| {
+        let shadow = egui::epaint::Shadow {
+            offset: [0, (10.0 * s).clamp(0.0, 127.0) as i8],
+            blur: (32.0 * s).clamp(1.0, 255.0) as u8,
+            spread: 0,
+            color: Color32::from_black_alpha((171.0 * extent.clamp(0.0, 1.0)).round() as u8),
+        };
+        painter.with_clip_rect(bounds).add(shadow.as_shape(rect, CornerRadius::ZERO));
+    };
+    if qa84_backdrop {
+        paint_flat_shadow(ui.painter(), card_rect);
+    }
     let modal_chrome = if qa84_backdrop {
         super::modals::flat_context_shell_with_scrim(ui, bounds, bounds, card_rect, extent, 0.0)
     } else if flat {
-        flat_context_shell(ui, bounds, bounds, card_rect, extent)
+        let shell = flat_context_shell(ui, bounds, bounds, card_rect, extent);
+        shell
     } else {
         primitives::sp_modal_shell(ui, bounds, card_rect, extent, Some(header_title), s)
     };
@@ -1177,6 +1230,9 @@ pub(crate) fn draw_gear_menu(
     }
     let p = ui.painter().with_clip_rect(bounds);
     if let (Some((parent, _)), Some(root)) = (side, parent_rows.as_ref()) {
+        if qa84_backdrop {
+            paint_flat_shadow(ui.painter(), parent);
+        }
         gear_manage_paint::paint_parent(
             ui.painter(), bounds, parent, list.row_h, list.gap, s,
             root.rows.iter().enumerate().map(|(i, row)| gear_manage_paint::ParentRow {
@@ -1263,7 +1319,20 @@ pub(crate) fn draw_gear_menu(
         let mut trailing_w = 0.0;
         if row.has_submenu {
             if flat {
-                paint_gear_context_chevron(p, rect, s);
+                if hit.focused {
+                    // Maintain high contrast on the focused white row face.
+                    let at = pos2(rect.right() - 13.0 * s, cy);
+                    p.line(
+                        vec![
+                            at + vec2(-2.0 * s, -4.0 * s),
+                            at + vec2(2.0 * s, 0.0),
+                            at + vec2(-2.0 * s, 4.0 * s),
+                        ],
+                        Stroke::new((1.4 * s).max(1.0), SpPalette::FOCUS_INK),
+                    );
+                } else {
+                    paint_gear_context_chevron(p, rect, s);
+                }
             } else {
                 p.text(pos2(rect.right() - pad_x, cy), Align2::RIGHT_CENTER,
                     icons::CARET_RIGHT, w::font(14.0 * s), ink);
@@ -1303,7 +1372,7 @@ pub(crate) fn draw_gear_menu(
             paint::line(p, pos2(text_x, cy + 10.0 * s), Align2::LEFT_CENTER,
                 t!("Local only"), scope_font, ink, max_w);
         }
-        let font = if hit.focused { w::font_semibold(SpTypography::FIELD_LABEL * s) }
+        let font = if !flat && hit.focused { w::font_semibold(SpTypography::FIELD_LABEL * s) }
             else { w::font(SpTypography::FIELD_LABEL * s) };
         let bottom = if local_scope && !inline_scope { cy + 1.0 * s } else { rect.bottom() };
         let cell = Rect::from_min_max(pos2(text_x, rect.top()), pos2(text_x + max_w, bottom));
@@ -6047,6 +6116,57 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn w89_gear_manage_overlay_shares_d01_backdrop_142_geometry_and_focused_chevron() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let drawer = Rect::from_min_max(viewport.min, pos2(viewport.right(), 1021.0));
+        let mut model = sample_game_gear_model(false, true);
+        model.detail_gear = true;
+        // 1. Root with standard 100% text scale: locks to 1.42x (280*1.42=397.6w, 48*1.42=68.16h)
+        //    and draws high-contrast FOCUS_INK chevron when focused on a submenu row.
+        let mut state = GameGearMenuState::new(model.app_id, 0.0);
+        let manage_id = gear_row_id(model.app_id, GearMenuView::Root, "manage", 0);
+        state.focus.current = Some(manage_id);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            assert!(paint_qa84_detail_gear_backdrop_scoped(ui, drawer, 1.42, 1.0, model.app_id, true));
+            assert_eq!(draw_gear_menu(&mut state, ui, drawer, 1.8, 1.0, 0.0, &model), (None, false));
+            let r = ui.ctx().read_response(manage_id).unwrap().interact_rect;
+            assert!((r.width() - 280.0 * 1.42).abs() < 0.5, "got w={}", r.width());
+            assert!((r.height() - 48.0 * 1.42).abs() < 0.5, "got h={}", r.height());
+        });
+        out.textures_delta.clear();
+        let scrims = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect == viewport && r.fill == Color32::from_black_alpha(217))).count();
+        assert_eq!(scrims, 1, "one 0.85 full-viewport D01 veil");
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(path)
+            if path.points.len() == 3
+                && path.stroke.color == egui::epaint::ColorMode::Solid(SpPalette::FOCUS_INK))),
+            "focused submenu row must paint FOCUS_INK chevron");
+
+        // 2. Manage side-panel keeps the single 0.85 D01 veil (no double 188-alpha scrim)
+        //    and locks both parent & child to 1.42x geometry.
+        state.push_submenu(GearMenuView::Manage, manage_id);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            assert!(paint_qa84_detail_gear_backdrop_scoped(ui, drawer, 1.42, 1.0, model.app_id, true));
+            assert_eq!(draw_gear_menu(&mut state, ui, drawer, 1.8, 1.0, 0.0, &model), (None, false));
+            let hide = ui.ctx().read_response(gear_row_id(model.app_id, GearMenuView::Manage, "hide", 0)).unwrap().interact_rect;
+            assert!((hide.width() - 280.0 * 1.42).abs() < 0.5);
+            assert!((hide.height() - 48.0 * 1.42).abs() < 0.5);
+        });
+        out.textures_delta.clear();
+        let d01_veils = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect == viewport && r.fill == Color32::from_black_alpha(217))).count();
+        let body_scrims = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.fill == Color32::from_black_alpha(188))).count();
+        assert_eq!(d01_veils, 1);
+        assert_eq!(body_scrims, 0, "Manage must not double-dim over the D01 veil");
+        for key in ["play_ready", "private", "controller", "developer", "cancel"] {
+            assert!(gear_row_icon(key, None).is_some(), "missing icon for {key}");
+        }
+    }
 
     #[test]
     fn qa84_detail_gear_root_uses_one_full_viewport_veil_before_card() {

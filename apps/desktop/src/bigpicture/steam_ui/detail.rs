@@ -37,9 +37,11 @@ use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
 pub(crate) use super::detail_body_paint::GameDetailHeroLayout;
 use super::detail_body_paint::{
-    detail_cover_uv, detail_hero_edge_shade, detail_hero_layout_scoped, paint_detail_canvas, paint_detail_hero_veil,
-    paint_detail_icon_face, paint_detail_installed_play_face, paint_detail_logo, paint_detail_hero_art,
-    detail_sample_wash, paint_detail_sampled_wash, DetailWash,
+    detail_cover_uv, detail_hero_edge_shade, detail_hero_layout_golden, detail_hero_layout_scoped,
+    detail_reference_scale, paint_detail_activity_date_header,
+    paint_detail_activity_event_surface, paint_detail_canvas, paint_detail_hero_veil,
+    paint_detail_icon_face, paint_detail_installed_play_face, paint_detail_logo,
+    paint_detail_hero_art, detail_sample_wash, paint_detail_sampled_wash, DetailWash,
     detail_blur_reflection_rect, paint_detail_reflected_body, detail_activity_body_area,
     paint_detail_activity_friends, paint_detail_stock_friends_heading, DetailFriendCard,
     DetailFriendSectionText, STATS_GAP_PX, DETAIL_BODY_WASH_COLUMNS,
@@ -374,6 +376,7 @@ struct DetailDrawInput<'a> {
     logo_anchor: Option<LibraryLogoAnchor>,
     interface_high_contrast: Option<bool>,
     steam_launcher: bool,
+    standard_text_scale: bool,
     steam_art: Option<DetailArtRoot<'a>>,
     store_shots: Vec<(usize, String)>,
 }
@@ -474,6 +477,7 @@ pub(crate) fn draw(
     let glyph_family = bp.active_glyph_family(pad_mode);
     let steam_surface = bp.is_steam_skin();
     let steam_launcher = steam_surface && !bp.in_game();
+    let standard_text_scale = bp.settings.ensure_accessibility_loaded().ui_text_scale_pct == 100;
     let interface_high_contrast = super::chrome::launcher_detail_high_contrast(bp, ui, steam_surface);
     // The client has a real storefront gallery and a separate local media
     // library, but no public user-submission feed. Never relabel store media
@@ -505,6 +509,7 @@ pub(crate) fn draw(
             logo_anchor,
             interface_high_contrast,
             steam_launcher,
+            standard_text_scale,
             steam_art: (!f.app.demo).then_some((
                 f.app.local.steam_root.as_path(),
                 f.app._rt.handle(),
@@ -535,8 +540,17 @@ fn draw_inner(
     // for Back, but never paint or consume the detail focus behind the Gear drawer.
     let gear_owns_input = bp.game_gear_menu.as_ref().is_some_and(|g| g.app_id == model.app_id);
     let opener = if gear_owns_input { bp.focus.current.take() } else { None };
-    let s = primitives::sanitize_scale(input.scale);
+    let frame_scale = primitives::sanitize_scale(input.scale);
     let view = input.view;
+    let screen = ui.ctx().content_rect();
+    let standard_142 = input.steam_launcher
+        && !model.is_soundtrack
+        && input.standard_text_scale
+        && input.interface_high_contrast == Some(false)
+        && primitives::rect_is_finite(view)
+        && view.width() >= 760.0 * frame_scale.min(1.42)
+        && view.height() >= 330.0 * frame_scale.min(1.42);
+    let s = detail_reference_scale(screen, view, frame_scale, ui.ctx().pixels_per_point(), standard_142);
     let style = DetailPaintStyle::for_frame(ui, s, input.interface_high_contrast)
         .with_odin_rail(input.steam_launcher, model.is_soundtrack, view, input.interface_high_contrast);
     let now_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
@@ -562,10 +576,14 @@ fn draw_inner(
         None
     };
 
-    let header_h = super::chrome::header_height(view, s);
+    // Use the frame header extent so hero_rect.top() always reaches screen y=0
+    // behind the transparent top bar even when frame_scale != 1.42.
+    let header_h = super::chrome::header_height(view, frame_scale);
     let show_stop_square =
         !model.is_soundtrack && matches!(model.primary_cta, PrimaryCtaKind::Running { .. });
-    let layout = if style.native_rail {
+    let layout = if standard_142 && style.native_rail {
+        detail_hero_layout_golden(view, top, header_h, model.is_soundtrack, show_stop_square, s)
+    } else if style.native_rail {
         let install = matches!(model.primary_cta, PrimaryCtaKind::Install) && !model.is_soundtrack
             && super::gap2_wide(view,s);
         detail_hero_layout_scoped(view, top, header_h, model.is_soundtrack, show_stop_square, s, true, install)
@@ -1256,14 +1274,25 @@ fn paint_detail_body_material(
         paint_detail_reflected_body(p, hero, page_clip, Some(blur));
         return;
     }
+    let paint_native_tint = |p: &Painter| {
+        if style.native_ambient && !style.high_contrast {
+            // Apply the same BasicUI .25 dark body veil (`rgba(14,20,27,0.25)`)
+            // used by `paint_detail_reflected_body` so fallback/pending blur never
+            // renders +15..20 RGB brighter than SteamOS.
+            paint_detail_reflected_body(p, hero, page_clip, None);
+        }
+    };
     if let Some(art) = body.texture {
         paint_detail_art_underlay(p, hero, page_clip, art, style);
+        paint_native_tint(p);
         return;
     }
     if !style.native_ambient || style.high_contrast { return; }
-    let Some(wash) = body.wash else { return; };
-    let band = detail_ambient_band(hero, style);
-    paint_detail_sampled_wash(p, band, page_clip, wash);
+    if let Some(wash) = body.wash {
+        let band = detail_ambient_band(hero, style);
+        paint_detail_sampled_wash(p, band, page_clip, wash);
+    }
+    paint_native_tint(p);
 }
 
 /// Ambient color behind the action/tabs, not a second copy of the visible hero.
@@ -1278,7 +1307,7 @@ fn paint_detail_art_underlay(
     let clipped = band.intersect(clip).intersect(p.clip_rect());
     if !clipped.is_positive() { return; }
     let stops: &[(f32, u8)] = if style.native_ambient {
-        &[(0.0, 76), (0.42, 64), (0.84, 42), (1.0, 0)]
+        &[(0.0, 56), (0.42, 48), (0.84, 40), (1.0, 0)]
     } else {
         &[(0.0, 76), (0.42, 56), (1.0, 0)]
     };
@@ -1391,7 +1420,29 @@ fn detail_real_blur_image(root: &Path, app: AppId) -> Option<egui::ColorImage> {
         file.take(DETAIL_BLUR_MAX_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
         detail_decode_blur_bytes(&bytes)
     };
-    plain_dir(&app_dir).then(|| decode(&app_dir.join("library_hero_blur.jpg"))).flatten()
+    plain_dir(&app_dir)
+        .then(|| {
+            decode(&app_dir.join("library_hero_blur.jpg")).or_else(|| {
+                // Modern Steam librarycache stores hashed asset subfolders:
+                // appcache/librarycache/<appid>/<40-hex>/library_hero_blur.jpg.
+                let entries = std::fs::read_dir(&app_dir).ok()?;
+                for entry in entries.take(16).flatten() {
+                    let name = entry.file_name();
+                    let Some(s) = name.to_str() else { continue; };
+                    if s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        continue;
+                    }
+                    let sub = entry.path();
+                    if plain_dir(&sub)
+                        && let Some(img) = decode(&sub.join("library_hero_blur.jpg"))
+                    {
+                        return Some(img);
+                    }
+                }
+                None
+            })
+        })
+        .flatten()
         .or_else(|| decode(&cache.join(format!("{app}_library_hero_blur.jpg"))))
 }
 
@@ -1535,11 +1586,13 @@ fn detail_last_played_date(
     unix: u64, native: bool, now: Option<u64>, simplified_chinese: bool,
 ) -> Option<String> {
     let now = now.filter(|&now| native && unix > 0 && unix <= now)?;
-    if simplified_chinese {
-        let (year, month, day) = ui::calendar_date(unix);
-        if year == ui::calendar_date(now).0 {
-            return Some(format!("{month}月{day}日"));
-        }
+    let date = ui::calendar_date(unix);
+    let today = ui::calendar_date(now);
+    if date == today {
+        return Some(t!("Today").to_string());
+    }
+    if simplified_chinese && date.0 == today.0 {
+        return Some(format!("{}月{}日", date.1, date.2));
     }
     Some(ui::date(unix))
 }
@@ -1634,9 +1687,10 @@ fn paint_detail_facts(p: &Painter, stats_rect: Rect, entries: &[FactPaint], styl
         ),
     };
     let col_gap = STATS_GAP_PX * s;
-    let label_y = stats_rect.center().y - (if native_rail { 13.0 } else { 9.0 }) * s;
-    let value_y = stats_rect.center().y + 10.0 * s;
+    let label_y = stats_rect.center().y - (if native_rail { 12.0 } else { 9.0 }) * s;
+    let value_y = stats_rect.center().y + (if native_rail { 9.5 } else { 10.0 }) * s;
     let clipped = p.with_clip_rect(stats_rect.intersect(p.clip_rect()));
+    let cloud_header = t!("Steam Cloud").to_uppercase();
 
     let mut x = stats_rect.left();
     for (i, (label, value, progress)) in entries.iter().enumerate() {
@@ -1646,6 +1700,7 @@ fn paint_detail_facts(p: &Painter, stats_rect: Rect, entries: &[FactPaint], styl
         }
         let lw = paint::text_width(p, label, label_font.clone());
         let vw = paint::text_width(p, value, value_font.clone());
+        let is_cloud = *label == cloud_header;
         // Before painting a long status/date, reserve readable slots for all
         // following facts, including when play time is absent. Never fabricate a
         // positive column when the strip cannot actually fit another one.
@@ -1653,7 +1708,8 @@ fn paint_detail_facts(p: &Painter, stats_rect: Rect, entries: &[FactPaint], styl
         let hi = inline_metadata_cap(remaining, following, col_gap, s);
         let lo = (64.0 * s).min(hi);
         let desired = if progress.is_some() { vw.ceil() + 72.0 * s + 1.0 } else { vw };
-        let col_w = lw.max(desired).clamp(lo, hi);
+        let badge_w = if is_cloud { 16.0 * s } else { 0.0 };
+        let col_w = (lw + badge_w).max(desired).clamp(lo, hi);
         // Bound the glyph ink to its own fact; a fractional wrap width can
         // round up in the galley cache even when the strip's clip is exact.
         let column = Rect::from_min_max(pos2(x, stats_rect.top()), pos2(x + col_w, stats_rect.bottom()));
@@ -1670,6 +1726,14 @@ fn paint_detail_facts(p: &Painter, stats_rect: Rect, entries: &[FactPaint], styl
             label_ink,
             col_w,
         );
+        if is_cloud && lw + 16.0 * s <= col_w {
+            paint_detail_cloud_badge(
+                &fact_painter,
+                pos2(x + lw + 8.0 * s, label_y),
+                s,
+                if native_rail { SpPalette::AMBER } else { SpPalette::BLUE_8 },
+            );
+        }
         let _ = paint::line(
             &fact_painter,
             pos2(x, value_y),
@@ -1692,6 +1756,22 @@ fn paint_detail_facts(p: &Painter, stats_rect: Rect, entries: &[FactPaint], styl
         }
         x += col_w + col_gap;
     }
+}
+
+/// Compact vector Steam Cloud sync glyph drawn beside the Steam Cloud metadata header.
+fn paint_detail_cloud_badge(p: &Painter, center: Pos2, s: f32, color: Color32) {
+    let r = 2.4 * s;
+    p.circle_filled(center + vec2(-2.2 * s, 0.8 * s), r, color);
+    p.circle_filled(center + vec2(0.2 * s, -0.8 * s), r * 1.25, color);
+    p.circle_filled(center + vec2(2.8 * s, 0.8 * s), r * 0.95, color);
+    p.rect_filled(
+        Rect::from_min_max(
+            center + vec2(-2.2 * s, 0.2 * s),
+            center + vec2(2.8 * s, 0.8 * s + r),
+        ),
+        CornerRadius::ZERO,
+        color,
+    );
 }
 
 fn inline_metadata_cap(remaining: f32, following: usize, gap: f32, scale: f32) -> f32 {
@@ -1891,9 +1971,10 @@ fn draw_activity_tab(
         if open { action = Some(GameDetailAction::OpenFullGameStore); }
     }
 
-    // The stock social block gets only selected-game records already admitted by
-    // the live model. Legacy density retains its existing photo row path.
-    if !model.friends_playing.is_empty() && stock_friends_heading {
+    // The stock social block shares the exact same SteamOS Friends heading +
+    // translucent card band as headless `detail-chrome` (HL_DRIFT = 0).
+    // Absent rows never invent friend names, statuses, or avatar requests.
+    if stock_friends_heading {
         let friends: Vec<_> = model.friends_playing.iter().map(|friend| DetailFriendCard {
             name: &friend.name,
             in_game_now: friend.in_game_now,
@@ -1924,15 +2005,30 @@ fn draw_activity_tab(
         y += 14.0 * s;
     }
 
-    // In the native demo timeline the posts themselves follow the Activity
-    // heading. The general News destination remains accessible after the feed.
-    primitives::sp_section_header(
-        ui.painter(),
-        Rect::from_min_size(pos2(left, y), vec2(width, header_h)),
-        if demo_unit.is_some() { t!("Activity") } else { t!("Updates") },
-        s,
-    );
-    y += header_h + 4.0 * s;
+    // In the native timeline use SteamOS's 18px medium white section heading
+    // (matching `scrolled1` Node 198); preserve legacy uppercase header elsewhere.
+    let feed_title = if demo_unit.is_some() || stock_friends_heading {
+        t!("Activity")
+    } else {
+        t!("Updates")
+    };
+    if stock_friends_heading {
+        paint_detail_stock_friends_heading(
+            ui.painter(),
+            Rect::from_min_size(pos2(left, y), vec2(width, 22.0 * s)),
+            feed_title,
+            s,
+        );
+        y += 32.0 * s;
+    } else {
+        primitives::sp_section_header(
+            ui.painter(),
+            Rect::from_min_size(pos2(left, y), vec2(width, header_h)),
+            feed_title,
+            s,
+        );
+        y += header_h + 4.0 * s;
+    }
 
     let news_link = |bp: &mut BigPicture, y| {
         primitives::sp_row_action(
@@ -1952,7 +2048,7 @@ fn draw_activity_tab(
         if news_link(bp, y) && action.is_none() {
             action = Some(GameDetailAction::OpenCommunityNews);
         }
-        y += row_h;
+        y += row_h + if stock_friends_heading { 10.0 * s } else { 0.0 };
     }
 
     let mut previous_news = None;
@@ -1981,6 +2077,54 @@ fn draw_activity_tab(
                 y += h + 10.0 * s;
                 continue;
             }
+            if stock_friends_heading {
+                if let Some(date_hdr) = sub {
+                    let hdr_rect = Rect::from_min_size(pos2(left, y), vec2(width, 21.0 * s));
+                    paint_detail_activity_date_header(ui.painter(), hdr_rect, date_hdr, s);
+                    y = hdr_rect.bottom() + 4.0 * s;
+                }
+                let card_h = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
+                let card_rect = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
+                let hit = bp.focus.item(
+                    ui,
+                    Id::unique(("bp-steam-detail-activity-post", model.app_id, idx)),
+                    card_rect,
+                    clip,
+                    super::super::focus::Place::Page,
+                );
+                if hit.focused {
+                    bp.focus.hide_ring();
+                }
+                if card_rect.intersects(clip) {
+                    let p = ui.painter().with_clip_rect(clip.intersect(card_rect));
+                    let ink = paint_detail_activity_event_surface(&p, card_rect, hit.focused, hit.glow);
+                    let pad = 12.0 * s;
+                    let open_w = paint::text_width(&p, t!("Open"), w::font(SpTypography::ACTIVITY_META * s)) + 16.0 * s;
+                    paint::line(
+                        &p,
+                        pos2(card_rect.left() + pad, card_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &item.title,
+                        w::font(15.0 * s),
+                        ink,
+                        (card_rect.width() - pad * 2.0 - open_w).max(1.0),
+                    );
+                    paint::line(
+                        &p,
+                        pos2(card_rect.right() - pad, card_rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        t!("Open"),
+                        w::font(SpTypography::ACTIVITY_META * s),
+                        if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::GREYNEUTRAL_11 },
+                        open_w,
+                    );
+                }
+                if hit.activated && action.is_none() {
+                    action = Some(GameDetailAction::OpenNewsPost(news_idx));
+                }
+                y += card_h + 12.0 * s;
+                continue;
+            }
             let h = if sub.is_some() { sub_row_h } else { row_h };
             let hit = primitives::sp_row_action(
                 ui,
@@ -1998,6 +2142,28 @@ fn draw_activity_tab(
                 action = Some(GameDetailAction::OpenNewsPost(news_idx));
             }
             y += h;
+        } else if stock_friends_heading {
+            if let Some(date_hdr) = sub {
+                let hdr_rect = Rect::from_min_size(pos2(left, y), vec2(width, 21.0 * s));
+                paint_detail_activity_date_header(ui.painter(), hdr_rect, date_hdr, s);
+                y = hdr_rect.bottom() + 4.0 * s;
+            }
+            let card_h = 44.0 * s;
+            let card_rect = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
+            if card_rect.intersects(clip) {
+                let p = ui.painter().with_clip_rect(clip.intersect(card_rect));
+                let ink = paint_detail_activity_event_surface(&p, card_rect, false, 0.0);
+                paint::line(
+                    &p,
+                    pos2(card_rect.left() + 12.0 * s, card_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    &item.title,
+                    w::font(15.0 * s),
+                    ink,
+                    (card_rect.width() - 24.0 * s).max(1.0),
+                );
+            }
+            y += card_h + 12.0 * s;
         } else {
             primitives::sp_row_info(
                 ui.painter(),
@@ -2701,11 +2867,12 @@ mod tests {
             let mut bp = BigPicture::default();
             let ctx = egui::Context::default();
             ui::install_fonts(&ctx);
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 // An empty card clip suppresses artwork requests; headers paint on the panel.
                 bp.focus.begin(ui, None, false);
                 let _ = draw_community_tab(&mut bp, ui, screen, Rect::NOTHING, &model, 1.0, true, &shots);
             });
+            out.textures_delta.clear();
             let header = expected.to_uppercase();
             assert!(flatten_clipped_shapes(&out.shapes).iter().any(|shape|
                 matches!(shape, Shape::Text(text) if text.galley.text() == header.as_str())
@@ -2824,10 +2991,11 @@ mod tests {
             let mut bp = BigPicture::default();
             let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
             input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(density);
-            let out = ctx.run_ui(input, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
                 bp.focus.begin(ui, None, false);
                 gap2_card(&mut bp, ui, rect, clip, Id::unique("w32-story"), &title, None, "", None, 1.0);
             });
+            out.textures_delta.clear();
             assert!(flatten_clipped_shapes(&out.shapes).iter().any(|s| matches!(s, Shape::Text(t)
                 if t.galley.text() == title.as_str() && t.galley.elided
                 && clip.expand(0.5).contains_rect(t.galley.rect.translate(t.pos.to_vec2())))));
@@ -3008,7 +3176,8 @@ mod tests {
                 result = draw_inner(&mut bp, ui, DetailDrawInput {
                     view, top: view.top() - 880.0, scale: 1.8, lb: false, rb: false, start: false,
                     glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
-                    interface_high_contrast: Some(false), steam_launcher: true, steam_art: None,
+                    interface_high_contrast: Some(false), steam_launcher: true,
+                    standard_text_scale: false, steam_art: None,
                     store_shots: Vec::new(),
                 }, &model).1;
                 let rect = ui.ctx().read_response(target.id()).expect("single real pinned tab").interact_rect;
@@ -3047,10 +3216,11 @@ mod tests {
             // A passive friend card is not an invented profile action.
             bp.focus.current = Some(Id::new("w52ai-unbound-friend-action"));
             let mut result = None;
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, true);
                 result = draw_activity_tab(&mut bp, ui, area, screen, &model, s, true, true).1;
             });
+            out.textures_delta.clear();
             assert_eq!(result, None);
             let shapes = flatten_clipped_shapes(&out.shapes);
             let matching = |label: &str, font: egui::FontId| {
@@ -3059,7 +3229,7 @@ mod tests {
                     && t.galley.job.sections.first().is_some_and(|sec| sec.format.font_id == font)
                 )).count()
             };
-            assert_eq!(matching(t!("Friends"), w::font_medium(18.0*s)), usize::from(count != 0));
+            assert_eq!(matching(t!("Friends"), w::font_medium(18.0*s)), 1);
             // Distinguish the group header from individual status even if a
             // particular translation uses the same words for both.
             assert_eq!(matching(&t!("Playing now").to_uppercase(), w::font_bold(SpTypography::FIELD_DESC*s)),
@@ -3070,7 +3240,7 @@ mod tests {
             assert_eq!(marker_count, count, "no invented or lost anonymous rows");
             let panel_count = shapes.iter().filter(|shape| matches!(shape, Shape::Rect(r)
                 if r.fill == SpPalette::GREYNEUTRAL_10.gamma_multiply(0.20))).count();
-            assert_eq!(panel_count, usize::from(count != 0), "no blank social panel when the source is absent");
+            assert_eq!(panel_count, 1, "stock Activity Friends section keeps its translucent surface band without inventing rows");
         }
     }
 
@@ -3198,6 +3368,78 @@ mod tests {
         assert_eq!(detail_real_blur_image(root,553420).unwrap().size,[8,3]);
         std::fs::write(app.join("library_hero_blur.jpg"), &modern).unwrap();
         assert_eq!(detail_real_blur_image(root,553420).unwrap().size,[16,6]);
+        // Hashed librarycache/<appid>/<40-hex>/library_hero_blur.jpg resolves when top-level is absent.
+        std::fs::remove_file(app.join("library_hero_blur.jpg")).unwrap();
+        std::fs::remove_file(cache.join("553420_library_hero_blur.jpg")).unwrap();
+        let hashed = app.join("0123456789abcdef0123456789abcdef01234567");
+        std::fs::create_dir_all(&hashed).unwrap();
+        std::fs::write(hashed.join("library_hero_blur.jpg"), &modern).unwrap();
+        assert_eq!(detail_real_blur_image(root, 553420).unwrap().size, [16, 6]);
+    }
+
+    #[test]
+    fn w89_detail_activity_body_info_strip_reflection_and_142_layout() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+
+        // 1. Standard 100% text scale launcher locks to 1.42x (Hero bottom ~498, Play ~298x68, icons ~68x68)
+        //    even when frame scale arrives inflated at 1.8 and view.top() is 72px.
+        let mut bp = BigPicture::default();
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.friends_playing.clear();
+        model.cloud_requires_attention = true;
+        let now_unix = 1_797_465_600 + 3600;
+        model.last_played_unix = Some(1_797_465_600);
+        assert_eq!(
+            detail_last_played_date(1_797_465_600, true, Some(now_unix), true).as_deref(),
+            Some(t!("Today")),
+        );
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            ui.set_clip_rect(view);
+            bp.focus.begin(ui, None, false);
+            let _ = draw_inner(&mut bp, ui, DetailDrawInput {
+                view, top: view.top(), scale: 1.8, lb: false, rb: false, start: false,
+                glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                interface_high_contrast: Some(false), steam_launcher: true,
+                standard_text_scale: true, steam_art: None, store_shots: Vec::new(),
+            }, &model);
+            let play = ui.ctx().read_response(detail_play_id(model.app_id)).unwrap().interact_rect;
+            let ctrl = ui.ctx().read_response(detail_controller_id(model.app_id)).unwrap().interact_rect;
+            let gear = ui.ctx().read_response(detail_gear_id(model.app_id)).unwrap().interact_rect;
+            assert!((play.width() - 298.2).abs() < 1.0, "play w={}", play.width());
+            assert!((play.height() - 68.16).abs() < 1.0, "play h={}", play.height());
+            assert!((play.top() - 520.4).abs() < 1.0, "play top={}", play.top());
+            assert!((ctrl.width() - 68.16).abs() < 1.0 && (gear.width() - 68.16).abs() < 1.0);
+        });
+        out.textures_delta.clear();
+        let shapes = flatten_clipped_shapes(&out.shapes);
+        // Translucent Friends band + .25 dark body veil + cloud badge circles at scroll=0.
+        assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+            if r.fill == SpPalette::GREYNEUTRAL_10.gamma_multiply(0.20))));
+        assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+            if r.fill == Color32::from_rgba_unmultiplied(14, 20, 27, 64))));
+        assert!(shapes.iter().filter(|s| matches!(s, Shape::Circle(c)
+            if c.fill == SpPalette::AMBER)).count() >= 3, "cloud badge vector circles");
+
+        // 2. Scrolled Activity feed reveals date header + SteamOS ICON_BTN_BG event card surface.
+        let mut out_scrolled = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            ui.set_clip_rect(view);
+            bp.focus.begin(ui, None, false);
+            let _ = draw_inner(&mut bp, ui, DetailDrawInput {
+                view, top: view.top() - 240.0, scale: 1.8, lb: false, rb: false, start: false,
+                glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                interface_high_contrast: Some(false), steam_launcher: true,
+                standard_text_scale: true, steam_art: None, store_shots: Vec::new(),
+            }, &model);
+        });
+        out_scrolled.textures_delta.clear();
+        let scrolled_shapes = flatten_clipped_shapes(&out_scrolled.shapes);
+        assert!(scrolled_shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+            if r.fill == SpPalette::ICON_BTN_BG && r.rect.top() > 600.0)));
+        assert!(scrolled_shapes.iter().any(|s| matches!(s, Shape::LineSegment { stroke, .. }
+            if stroke.color == SpPalette::FIELD_SEPARATOR)));
     }
 
     #[test]
@@ -3230,9 +3472,10 @@ mod tests {
             assert_eq!(reflection.top(), hero.bottom());
             assert_eq!(reflection.center().x, hero.center().x);
             assert_eq!(reflection.size(), hero.size() * 2.0);
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_detail_blur_reflection(ui.painter(), hero, ancestor, id);
             });
+            out.textures_delta.clear();
             let (clip, mesh) = out.shapes.iter().find_map(|row| match &row.shape {
                 Shape::Mesh(mesh) if mesh.texture_id == id => Some((row.clip_rect, mesh)),
                 _ => None,
@@ -3883,7 +4126,7 @@ mod tests {
         let id = detail_play_id(21_704_183);
         let rect = Rect::from_min_size(pos2(54.0, 567.0), vec2(399.0, 91.0));
         let s = 1.9;
-        let (px, label_x) = (rect.left() + 20.0 * s, rect.left() + 57.0 * s);
+        let (px, label_x) = (rect.left() + 19.7 * s, rect.left() + 56.0 * s);
         for (at, label, high_contrast) in [(1.0, "Play", false), (1.1, "Iniciar el juego", false),
             (1.2, "Play", true)]
         {
@@ -3908,7 +4151,7 @@ mod tests {
             assert!(shapes.iter().any(|shape| matches!(shape, Shape::Text(text)
                 if text.galley.text() == label && (text.pos.x - label_x).abs() < 0.001
                     && text.galley.job.sections[0].format.font_id
-                        == w::font((SpTypography::PLAY_BUTTON - 3.0) * s))));
+                        == w::font_medium(SpTypography::FIELD_LABEL * s))));
             assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
                 if r.rect == rect && r.fill == SpPalette::PLAY_GREEN)));
             assert_eq!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
@@ -4225,7 +4468,7 @@ mod tests {
                         glyph_family: GlyphFamily::SteamDeck,
                         logo_anchor: None,
                         interface_high_contrast: None,
-                        steam_launcher: false, steam_art: None, store_shots: Vec::new(),
+                        steam_launcher: false, standard_text_scale: false, steam_art: None, store_shots: Vec::new(),
                     },
                     model,
                 );
@@ -4366,11 +4609,12 @@ mod tests {
             }
             let ctx = egui::Context::default();
             let safe = Rect::from_min_size(pos2(8.0, 4.0), vec2(136.0*s, 35.0*s));
-            let _out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let r = paint_hero_title(ui.painter(), safe, "Long Game Title 这是游戏名称 ".repeat(6).as_str(), s);
                 assert!(r.is_positive() && safe.contains_rect(r));
                 assert!((r.bottom() - safe.bottom()).abs() < 0.01);
             });
+            out.textures_delta.clear();
         }
     }
 
@@ -4783,7 +5027,7 @@ mod tests {
                     glyph_family: GlyphFamily::SteamDeck,
                     logo_anchor: None,
                     interface_high_contrast: None,
-                    steam_launcher: false, steam_art: None, store_shots: Vec::new(),
+                    steam_launcher: false, standard_text_scale: false, steam_art: None, store_shots: Vec::new(),
                 }, &model).1;
             });
             out.textures_delta.clear();

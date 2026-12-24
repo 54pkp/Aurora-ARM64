@@ -11,6 +11,53 @@ const ACTION_ROW_PAD_Y_PX: f32 = 16.0;
 const ACTION_ICON_GAP_PX: f32 = 10.0;
 pub(super) const STATS_GAP_PX: f32 = 20.0;
 
+/// Official SteamOS 1080p Detail CSS viewport (`1353.5×761.5 @ DPR 1.42`).
+pub(super) const DETAIL_REFERENCE_DPR: f32 = 1.42;
+pub(super) const DETAIL_GOLDEN_HERO_HEIGHT_CSS: f32 = 350.5;
+pub(super) const DETAIL_GOLDEN_PLAY_WIDTH_CSS: f32 = 210.0;
+pub(super) const DETAIL_GOLDEN_CONTROL_SIDE_CSS: f32 = 48.0;
+pub(super) const DETAIL_GOLDEN_ROW_LEADING_PAD_CSS: f32 = 16.0;
+/// Reserves the 48px family/subtitle strip plus spacing so the 4-tab bar
+/// lands at 493.5 CSS px (`350.5 + 16 + 48 + 75 + 4 = 493.5`), matching golden.
+pub(super) const DETAIL_GOLDEN_ROW_TRAILING_PAD_CSS: f32 = 75.0;
+pub(super) const DETAIL_GOLDEN_ICON_GAP_CSS: f32 = 10.0;
+pub(super) const DETAIL_GOLDEN_STATS_GAP_CSS: f32 = 16.0;
+
+/// Single logical CSS scale (`1.42×` at 1920×1080, `ppp = 1.0`) for the
+/// standard uncovered SteamOS launcher (`ui_text_scale_pct == 100`, non-HC).
+/// Prevents `user_scale = 1.3` from double-inflating Detail by `1.315×`, while
+/// keeping `scale` unchanged for accessibility zoom, high-contrast, in-game
+/// overlay, and `AuroraDefault`.
+#[allow(dead_code)]
+pub(super) fn detail_reference_scale(
+    screen: Rect,
+    view: Rect,
+    scale: f32,
+    pixels_per_point: f32,
+    standard_launcher: bool,
+) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    if !standard_launcher
+        || !primitives::rect_is_finite(screen)
+        || !primitives::rect_is_finite(view)
+        || !pixels_per_point.is_finite()
+        || pixels_per_point <= 0.0
+    {
+        return s;
+    }
+    let w = view.width().min(screen.width());
+    let h = screen.height();
+    if w <= 0.0 || h <= 0.0 {
+        return s;
+    }
+    let unit = (w / 1920.0).min(h / 1080.0);
+    let css_scale = (unit * DETAIL_REFERENCE_DPR).max(pixels_per_point.recip());
+    if !css_scale.is_finite() || css_scale <= 0.0 {
+        return s;
+    }
+    s.min(css_scale)
+}
+
 /// Measured in o-40/41/42: a 399×91 play face, two 91-square
 /// controls, a 19px icon gap and a larger gap before the lower tabs.
 /// These are detail-only logical dimensions, not a second UI scale.
@@ -204,6 +251,126 @@ pub(super) fn detail_hero_layout_scoped(
     }
 }
 
+/// 1:1 SteamOS 1080p (`1353.5×761.5 @ DPR 1.42`) Hero + Action Row geometry
+/// for the calibrated standard launcher (`ui_text_scale_pct == 100`, non-HC):
+/// Hero seam at `350.5 CSS px` (`y = 498px`), Play CTA `210×48 CSS px`
+/// (`298×68px`), right Controller/Gear squares `48×48 CSS px` (`68×68px`),
+/// and Logo slot `[26, 89.5, 436, 245.5] CSS px`.
+#[allow(dead_code)]
+pub(super) fn detail_hero_layout_golden(
+    viewport: Rect,
+    top_y: f32,
+    header_h: f32,
+    is_soundtrack: bool,
+    show_stop_square: bool,
+    scale: f32,
+) -> GameDetailHeroLayout {
+    let s = primitives::sanitize_scale(scale);
+    let safe_vp = if primitives::rect_is_finite(viewport) {
+        viewport
+    } else {
+        Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))
+    };
+    let safe_top_y = if top_y.is_finite() { top_y } else { safe_vp.top() };
+    let safe_header_h = if header_h.is_finite() && header_h >= 0.0 { header_h } else { 0.0 };
+
+    let gutter = (safe_vp.width() * SpMetrics::PAGE_GUTTER_VW)
+        .clamp(12.0 * s, (safe_vp.width() * 0.08).max(12.0 * s));
+    let inner_left = safe_vp.left() + gutter;
+    let inner_right = (safe_vp.right() - gutter).max(inner_left + 1.0);
+    let inner_w = (inner_right - inner_left).max(1.0);
+
+    let hero_top = safe_top_y - safe_header_h;
+    let full_view_h = safe_vp.height() + 2.0 * safe_header_h;
+    let hero_h = (DETAIL_GOLDEN_HERO_HEIGHT_CSS * s)
+        .min(full_view_h * 0.5)
+        .max(1.0);
+    let hero_rect = Rect::from_min_size(
+        pos2(safe_vp.left(), hero_top),
+        vec2(safe_vp.width(), hero_h),
+    );
+
+    let top_grad_h = (SpMetrics::DETAIL_TOP_GRADIENT_HEIGHT * s).min(hero_rect.height());
+    let top_gradient_rect = Rect::from_min_size(hero_rect.min, vec2(hero_rect.width(), top_grad_h));
+
+    // Official library.detail.default.layout.json logo box: [26, 89.5, 436, 245.5] CSS px.
+    let logo_left = safe_vp.left() + (26.0 * s).min(gutter);
+    let logo_top_bound = hero_rect.top() + safe_header_h.min(hero_rect.height() * 0.35);
+    let logo_bottom = (hero_rect.bottom() - 15.5 * s).max(logo_top_bound + 24.0 * s);
+    let logo_band = Rect::from_min_max(
+        pos2(logo_left, logo_top_bound),
+        pos2(inner_right, logo_bottom),
+    );
+    let logo_h = (245.5 * s).min((logo_bottom - logo_top_bound).max(24.0 * s));
+    let logo_w = (436.0 * s).min(inner_w);
+    let logo_top = (hero_rect.top() + 89.5 * s)
+        .clamp(logo_top_bound, (logo_bottom - logo_h).max(logo_top_bound));
+    let logo_rect = Rect::from_min_size(pos2(logo_left, logo_top), vec2(logo_w, logo_h));
+
+    let play_h = (DETAIL_GOLDEN_CONTROL_SIDE_CSS * s).max(paint::MIN_HIT_TARGET_PX);
+    let icon_side = (DETAIL_GOLDEN_CONTROL_SIDE_CSS * s).max(paint::MIN_HIT_TARGET_PX);
+    let row_h = play_h.max(icon_side);
+    let lead = DETAIL_GOLDEN_ROW_LEADING_PAD_CSS * s;
+    let trail = DETAIL_GOLDEN_ROW_TRAILING_PAD_CSS * s;
+    let action_row_rect = Rect::from_min_size(
+        pos2(safe_vp.left(), hero_rect.bottom()),
+        vec2(safe_vp.width(), row_h + lead + trail),
+    );
+    let row_cy = action_row_rect.top() + lead + row_h * 0.5;
+
+    let play_w = (DETAIL_GOLDEN_PLAY_WIDTH_CSS * s)
+        .min((inner_w * 0.45).max(paint::MIN_HIT_TARGET_PX))
+        .max(paint::MIN_HIT_TARGET_PX);
+    let play_btn_rect = Rect::from_min_size(
+        pos2(inner_left, row_cy - play_h * 0.5),
+        vec2(play_w, play_h),
+    );
+
+    let icon_gap = DETAIL_GOLDEN_ICON_GAP_CSS * s;
+    let icon_y = row_cy - icon_side * 0.5;
+    let stop_btn_rect = if show_stop_square && !is_soundtrack {
+        Some(Rect::from_min_size(
+            pos2(play_btn_rect.right() + icon_gap, icon_y),
+            vec2(icon_side, icon_side),
+        ))
+    } else {
+        None
+    };
+
+    let gear_x = (inner_right - icon_side).max(inner_left);
+    let other_x = (gear_x - icon_gap - icon_side).max(inner_left);
+    let icon_btn_rects = [
+        Some(Rect::from_min_size(pos2(other_x, icon_y), vec2(icon_side, icon_side))),
+        Some(Rect::from_min_size(pos2(gear_x, icon_y), vec2(icon_side, icon_side))),
+        None,
+    ];
+
+    let left_after_cta = stop_btn_rect.map_or(play_btn_rect.right(), |r| r.right());
+    let right_before_icons = icon_btn_rects
+        .iter()
+        .flatten()
+        .map(|r| r.left())
+        .fold(inner_right, f32::min);
+    let stats_left = (left_after_cta + DETAIL_GOLDEN_STATS_GAP_CSS * s).min(right_before_icons);
+    let stats_right = (right_before_icons - 16.0 * s).max(stats_left);
+    let stats_rect = Rect::from_min_max(
+        pos2(stats_left, row_cy - play_h * 0.5),
+        pos2(stats_right, row_cy + play_h * 0.5),
+    );
+
+    GameDetailHeroLayout {
+        hero_rect,
+        top_gradient_rect,
+        logo_rect,
+        logo_band,
+        action_row_rect,
+        play_btn_rect,
+        stop_btn_rect,
+        stats_rect,
+        icon_btn_rects,
+    }
+}
+
 /// The BasicUI Detail glass belongs to the stationary viewport, not the
 /// scrolling Hero or Activity strip. Native and measured replay share the
 /// recorded 100%/100% ellipse, centered at 45%/35%.
@@ -332,16 +499,89 @@ pub(super) struct DetailFriendSectionText<'a> {
 }
 
 pub(super) fn detail_activity_body_area(flow_strip: Rect, s: f32) -> Rect {
+    // Official library.detail.default.layout.json: strip [38, 493.5, 1277.5, 44]
+    // (bottom 537.5) -> Friends heading [38, 552.5, *, 22] (+15.0 CSS px).
     Rect::from_min_size(
-        pos2(flow_strip.left(), flow_strip.bottom() + 18.0 * s),
+        pos2(flow_strip.left(), flow_strip.bottom() + 15.0 * s),
         vec2(flow_strip.width(), 1.0),
     )
 }
 
 pub(super) fn paint_detail_stock_friends_heading(p: &Painter, rect: Rect, label: &str, s: f32) {
-    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
-    paint::line(&p, rect.left_center(), Align2::LEFT_CENTER, label,
-        w::font_medium(18.0 * s), SpPalette::HIGH_EMPHASIS, rect.width());
+    if label.is_empty() || !primitives::rect_is_finite(rect) || !rect.is_positive() {
+        return;
+    }
+    let clipped = rect.intersect(p.clip_rect());
+    if !clipped.is_positive() {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::default();
+    job.append(label, 0.0, egui::text::TextFormat {
+        font_id: w::font_medium(18.0 * s),
+        color: SpPalette::HIGH_EMPHASIS,
+        line_height: Some(22.0 * s),
+        ..Default::default()
+    });
+    job.wrap.max_width = rect.width().max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = p.layout_job(job);
+    let pos = Align2::LEFT_CENTER
+        .anchor_size(pos2(rect.left(), rect.center().y - 1.0 * s), galley.size())
+        .min;
+    p.with_clip_rect(clipped).galley(pos, galley, SpPalette::HIGH_EMPHASIS);
+}
+
+/// Official SteamOS Detail Activity date/section header (`scrolled1` Node 207:
+/// `14px` `#8b929a` label with a subtle bottom hairline).
+#[allow(dead_code)]
+pub(super) fn paint_detail_activity_date_header(p: &Painter, rect: Rect, label: &str, s: f32) {
+    if label.is_empty() || !primitives::rect_is_finite(rect) || !rect.is_positive() {
+        return;
+    }
+    let clipped = rect.intersect(p.clip_rect());
+    if !clipped.is_positive() {
+        return;
+    }
+    let p = p.with_clip_rect(clipped);
+    paint::line(
+        &p,
+        rect.left_center(),
+        Align2::LEFT_CENTER,
+        label,
+        w::font(SpTypography::ACTIVITY_META * s),
+        SpPalette::GREYNEUTRAL_11,
+        rect.width(),
+    );
+    p.line_segment(
+        [pos2(rect.left(), rect.bottom() - 0.5), pos2(rect.right(), rect.bottom() - 0.5)],
+        Stroke::new((1.0 * s).min(1.5).max(1.0), SpPalette::FIELD_SEPARATOR),
+    );
+}
+
+/// Official SteamOS Detail Activity feed event card surface (`scrolled1` Node 209:
+/// `rgba(172, 178, 201, 0.14)` fill = `SpPalette::ICON_BTN_BG`, crisp `0px` corners).
+#[allow(dead_code)]
+pub(super) fn paint_detail_activity_event_surface(
+    p: &Painter,
+    rect: Rect,
+    focused: bool,
+    glow: f32,
+) -> Color32 {
+    let fill = if focused {
+        SpPalette::FOCUS_BG
+    } else if glow.is_finite() && glow > 0.01 {
+        w::mix(SpPalette::ICON_BTN_BG, SpPalette::SURFACE_TRANSLUCENT_20, glow.clamp(0.0, 1.0))
+    } else {
+        SpPalette::ICON_BTN_BG
+    };
+    p.rect_filled(rect, 0, fill);
+    if focused {
+        SpPalette::FOCUS_INK
+    } else {
+        SpPalette::GREYNEUTRAL_12
+    }
 }
 
 fn paint_detail_playing_heading(p: &Painter, rect: Rect, label: &str, scale: f32) {
@@ -363,34 +603,43 @@ fn paint_detail_playing_heading(p: &Painter, rect: Rect, label: &str, scale: f32
     p.with_clip_rect(rect.intersect(p.clip_rect())).galley(pos, galley, SpPalette::LABEL_SUBTEXT);
 }
 
-/// Draw the stock Detail friend body only from the selected view's supplied rows.
-/// This has no action/identity lookup and never substitutes a generic avatar.
-/// The native loader and offline fixtures may resolve art differently; visual
-/// geometry, crop, clipping and status rendering are owned here in both cases.
+/// Draw the stock Detail Activity Friends section from the selected view's
+/// supplied rows and localized section heading. When `friends` is empty, renders
+/// the official SteamOS Friends section heading and empty translucent card band
+/// (`rgba(103, 112, 123, 0.20)`, `72px * s`) without fabricating any friend
+/// names, counts, statuses, or avatar requests.
 pub(super) fn paint_detail_activity_friends<A>(
     p: &Painter, area: Rect, clip: Rect, friends: &[DetailFriendCard<'_, A>],
     text: DetailFriendSectionText<'_>, s: f32,
     mut resolve_avatar: impl FnMut(&A, Rect) -> Option<egui::load::SizedTexture>,
 ) -> f32 {
-    if friends.is_empty() || !primitives::rect_is_finite(area) || !s.is_finite() || s <= 0.0 {
+    if (friends.is_empty() && text.friends.is_empty())
+        || !primitives::rect_is_finite(area)
+        || !s.is_finite()
+        || s <= 0.0
+    {
         return 0.0;
     }
     let layer_clip = p.clip_rect();
     let p = p.with_clip_rect(clip.intersect(layer_clip));
     let row = |top, h| Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), h));
 
-    let title = row(area.top(), 28.0 * s);
+    // Official library.detail.default.layout.json geometry:
+    //   heading [38, 552.5, *, 22] + 10px gap -> subheading [38, 584.5, *, 22]
+    //   -> translucent panel [38, 606.5, 1277.5, 72] + 18px gap -> 696.5.
+    let title = row(area.top(), 22.0 * s);
     paint_detail_stock_friends_heading(&p, title, text.friends, s);
-    let mut y = title.bottom() + 4.0 * s;
-    if friends.iter().all(|friend| friend.in_game_now) {
-        let label = row(y, 22.0 * s);
+    let sub_top = title.bottom() + 10.0 * s;
+    let label = row(sub_top, 22.0 * s);
+    if !friends.is_empty() && friends.iter().all(|friend| friend.in_game_now) {
         paint_detail_playing_heading(&p, label, text.playing_now, s);
-        y = label.bottom();
     }
-    let cards_area = row(y, 1.0);
+    let cards_area = row(label.bottom(), 1.0);
     let cards = detail_friend_card_rects(cards_area, friends.len(), s);
-    let Some(last) = cards.last() else { return y - area.top() + 14.0 * s; };
-    let panel = Rect::from_min_max(cards_area.min, pos2(area.right(), last.bottom() + 10.0 * s));
+    let panel_bottom = cards
+        .last()
+        .map_or(cards_area.top() + 72.0 * s, |last| last.bottom() + 10.0 * s);
+    let panel = Rect::from_min_max(cards_area.min, pos2(area.right(), panel_bottom));
     let clipped = panel.intersect(p.clip_rect());
     if clipped.is_positive() {
         let p = p.with_clip_rect(clipped);
@@ -399,35 +648,58 @@ pub(super) fn paint_detail_activity_friends<A>(
             let visible_card = card.intersect(clipped);
             if !visible_card.is_positive() { continue; }
             let p = p.with_clip_rect(visible_card);
-            let side = (36.0 * s).min(card.height() - 8.0 * s);
+            let frame_side = (36.0 * s).min(card.height() - 8.0 * s);
+            let avatar_side = (31.0 * s).min(frame_side);
+            let status_w = (2.5 * s).max(1.5);
+            let art_left = card.left() + 8.5 * s;
             let art = Rect::from_center_size(
-                pos2(card.left() + 6.0 * s + side * 0.5, card.center().y), vec2(side, side),
+                pos2(art_left + avatar_side * 0.5, card.center().y),
+                vec2(avatar_side, avatar_side),
             );
             // Hold the text position while a supplied avatar is still loading.
-            let reserve_art = friend.avatar.is_some() && side > 0.0
-                && card.right() - art.right() >= 40.0 * s;
+            let reserve_art = friend.avatar.is_some() && avatar_side > 0.0
+                && card.right() - (art.right() + status_w) >= 40.0 * s;
             let visible_art = art.intersect(clipped);
-            let can_paint_art = side > 0.0 && visible_art.is_positive()
+            let can_paint_art = avatar_side > 0.0 && visible_art.is_positive()
                 && (clipped.contains_rect(art) || art.intersect(layer_clip) == visible_art);
             if reserve_art && can_paint_art
                 && let Some(texture) = friend.avatar.as_ref().and_then(|avatar| resolve_avatar(avatar, art))
                 && let Some(uv) = detail_cover_uv(texture.size, art)
             {
                 p.image(texture.id, art, uv, Color32::WHITE);
+                let bar = Rect::from_min_size(
+                    pos2(art.right(), art.top()),
+                    vec2(status_w, art.height()),
+                );
+                let bar_color = if friend.in_game_now {
+                    SpPalette::FRIEND_IN_GAME
+                } else {
+                    SpPalette::GREYNEUTRAL_10
+                };
+                p.rect_filled(bar, 0, bar_color);
             }
-            let left = if reserve_art { art.right() + 6.0 * s } else { card.left() + 6.0 * s };
+            let left = if reserve_art {
+                art.right() + status_w + 6.0 * s
+            } else {
+                card.left() + 6.0 * s
+            };
             let width = card.right() - left - 6.0 * s;
             if width <= 0.0 { continue; }
             let y = card.center().y;
+            let name_ink = if friend.in_game_now {
+                SpPalette::HIGH_EMPHASIS
+            } else {
+                SpPalette::GREYNEUTRAL_12
+            };
             paint::line(&p, pos2(left, if friend.in_game_now { y - 7.0*s } else { y }),
-                Align2::LEFT_CENTER, friend.name, w::font_medium(15.0*s), SpPalette::HIGH_EMPHASIS, width);
+                Align2::LEFT_CENTER, friend.name, w::font_medium(15.0*s), name_ink, width);
             if friend.in_game_now {
-                paint::line(&p, pos2(left, y + 11.0*s), Align2::LEFT_CENTER, text.in_game,
+                paint::line(&p, pos2(left, y + 10.0*s), Align2::LEFT_CENTER, text.in_game,
                     w::font(12.0*s), SpPalette::GREYNEUTRAL_11, width);
             }
         }
     }
-    panel.bottom() - area.top() + 14.0 * s
+    panel.bottom() - area.top() + 18.0 * s
 }
 
 pub(super) fn detail_cover_uv(image: egui::Vec2, rect: Rect) -> Option<Rect> {
@@ -583,24 +855,30 @@ pub(super) fn paint_detail_installed_play_face(
         );
     }
 
-    // o-40/o-41/o-42: a solid start triangle in a fixed leading slot,
-    // never a glyph/text group that shifts when translation width changes.
+    // Official library.detail.default.layout.json Nodes 33-35:
+    // solid start triangle in fixed leading slot + 16px/20px medium label at +56 CSS px.
     let ink = SpPalette::HIGH_EMPHASIS;
     let w = rect.width();
-    let pad = (20.0 * s).min(w * 0.14);
-    let icon_w = (18.0 * s).min(w * 0.19);
-    let icon_h = (20.0 * s).min(rect.height() * 0.46);
-    let gap = (19.0 * s).min(w * 0.12);
+    let pad = (19.7 * s).min(w * 0.14);
+    let icon_w = (17.2 * s).min(w * 0.19);
+    let icon_h = (19.6 * s).min(rect.height() * 0.46);
+    let gap = (19.1 * s).min(w * 0.12);
     let x = rect.left() + pad;
     let y = rect.center().y;
     let label_x = x + icon_w + gap;
-    let size = (SpTypography::PLAY_BUTTON - 3.0) * s;
-    let mut job = egui::text::LayoutJob::simple(
-        label.to_owned(),
-        w::font(size),
-        ink,
-        (rect.right() - pad - label_x).max(1.0),
+    let size = SpTypography::FIELD_LABEL * s;
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        label,
+        0.0,
+        egui::text::TextFormat {
+            font_id: w::font_medium(size),
+            color: ink,
+            line_height: Some(20.0 * s),
+            ..Default::default()
+        },
     );
+    job.wrap.max_width = (rect.right() - pad - label_x).max(1.0);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('…');
@@ -616,7 +894,7 @@ pub(super) fn paint_detail_installed_play_face(
         Stroke::NONE,
     ));
     let title_pos = Align2::LEFT_CENTER
-        .anchor_size(pos2(label_x, y), title.size())
+        .anchor_size(pos2(label_x, y - 1.0 * s), title.size())
         .min;
     clipped.galley(title_pos, title, ink);
 }
@@ -668,8 +946,8 @@ fn detail_solid_icon(icon: &str, rect: Rect, s: f32, ink: Color32) -> Option<egu
     static PAD: OnceLock<egui::Mesh> = OnceLock::new();
     static GEAR: OnceLock<egui::Mesh> = OnceLock::new();
     let (template, diameter) = match icon {
-        icons::CONTROLLER => (PAD.get_or_init(detail_pad_mesh), 25.0),
-        icons::GEAR => (GEAR.get_or_init(detail_gear_mesh), 21.6),
+        icons::CONTROLLER => (PAD.get_or_init(detail_pad_mesh), 21.2),
+        icons::GEAR => (GEAR.get_or_init(detail_gear_mesh), 20.4),
         _ => return None,
     };
     let radius = 0.5 * (diameter * s).min(0.62 * rect.width().min(rect.height()));
@@ -685,24 +963,19 @@ fn detail_solid_icon(icon: &str, rect: Rect, s: f32, ink: Color32) -> Option<egu
 }
 
 fn detail_pad_mesh() -> egui::Mesh {
-    // Positive outer contour, with the directional pad and four button
-    // apertures cut out. Normalized half-width=1; grips have a central notch.
+    // SteamOS Game Mode controller silhouette: compact rounded body with two
+    // symmetric circular trackpad/stick cutouts and soft tapered lower grips.
     let shell = [
-        [-0.98, 0.39], [-0.94, 0.09], [-0.83, -0.26], [-0.72, -0.50],
-        [-0.57, -0.64], [-0.42, -0.70], [0.42, -0.70], [0.57, -0.64],
-        [0.72, -0.50], [0.83, -0.26], [0.94, 0.09], [0.98, 0.39],
-        [1.0, 0.58], [0.95, 0.70], [0.85, 0.72], [0.76, 0.68],
-        [0.48, 0.39], [0.36, 0.32], [-0.36, 0.32], [-0.48, 0.39],
-        [-0.76, 0.68], [-0.85, 0.72], [-0.95, 0.70], [-1.0, 0.58],
+        [-0.60, -0.62], [0.60, -0.62], [0.76, -0.56], [0.85, -0.44],
+        [0.91, -0.20], [0.97, 0.08], [1.00, 0.28], [0.95, 0.50],
+        [0.86, 0.65], [0.73, 0.72], [0.60, 0.70], [0.47, 0.54],
+        [0.39, 0.34], [-0.39, 0.34], [-0.47, 0.54], [-0.60, 0.70],
+        [-0.73, 0.72], [-0.86, 0.65], [-0.95, 0.50], [-1.00, 0.28],
+        [-0.97, 0.08], [-0.91, -0.20], [-0.85, -0.44], [-0.76, -0.56],
     ];
-    let cross = [
-        [-0.48, -0.40], [-0.37, -0.40], [-0.37, -0.29], [-0.27, -0.29],
-        [-0.27, -0.18], [-0.37, -0.18], [-0.37, -0.07], [-0.48, -0.07],
-        [-0.48, -0.18], [-0.59, -0.18], [-0.59, -0.29], [-0.48, -0.29],
-    ];
-    let cutouts = [(0.48, -0.45), (0.63, -0.30), (0.33, -0.30), (0.48, -0.15)]
-        .map(|(x, y)| detail_icon_circle::<8>(x, y, 0.068));
-    detail_fill_contours(&[&shell, &cross, &cutouts[0], &cutouts[1], &cutouts[2], &cutouts[3]])
+    let left_pad = detail_icon_circle::<14>(-0.52, -0.32, 0.215);
+    let right_pad = detail_icon_circle::<14>(0.52, -0.32, 0.215);
+    detail_fill_contours(&[&shell, &left_pad, &right_pad])
 }
 
 fn detail_icon_circle<const N: usize>(x: f32, y: f32, radius: f32) -> [[f32; 2]; N] {
@@ -715,12 +988,12 @@ fn detail_icon_circle<const N: usize>(x: f32, y: f32, radius: f32) -> [[f32; 2];
 
 fn detail_gear_mesh() -> egui::Mesh {
     let shell: [[f32; 2]; 32] = std::array::from_fn(|i| {
-        let (offset, radius) = [(-22.5, 0.78), (-10.0, 1.0), (10.0, 1.0), (22.0, 0.78)][i % 4];
+        let (offset, radius) = [(-15.5, 0.74), (-10.0, 1.0), (10.0, 1.0), (15.5, 0.74)][i % 4];
         let a = (i / 4) as f32 * std::f32::consts::FRAC_PI_4 + offset * std::f32::consts::PI / 180.0;
         let (sin, cos) = a.sin_cos();
         [radius * cos, radius * sin]
     });
-    let hub = detail_icon_circle::<16>(0.0, 0.0, 0.34);
+    let hub = detail_icon_circle::<16>(0.0, 0.0, 0.29);
     detail_fill_contours(&[&shell, &hub])
 }
 
@@ -1019,7 +1292,7 @@ mod detail_material_tests {
     }
 
     #[test]
-    fn unbound_detail_friends_reserve_no_space_request_no_asset_and_paint_no_state() {
+    fn unbound_detail_friends_paint_section_shell_without_inventing_rows_or_assets() {
         let ctx = friends_test_context();
         let view = Rect::from_min_max(Pos2::ZERO, pos2(620.0, 450.0));
         let bounds = Rect::from_min_size(pos2(20.0, 50.0), vec2(580.0, 1.0));
@@ -1028,13 +1301,20 @@ mod detail_material_tests {
                 ui.painter(), bounds, view, &[], friends_test_text(), 1.0,
                 |_, _| panic!("absent rows must not resolve assets"),
             );
-            assert_eq!(height, 0.0);
+            assert_eq!(height, 144.0);
         });
         frame.textures_delta.clear();
-        assert!(!frame.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Text(_) | egui::Shape::Mesh(_)
-        ) || matches!(&shape.shape, egui::Shape::Rect(r)
-            if r.fill == SpPalette::GREYNEUTRAL_10.gamma_multiply(0.20))));
+        let text: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        }).collect();
+        assert_eq!(text, vec!["Test friend list"]);
+        assert!(!frame.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Mesh(_))));
+        let panel = frame.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_10.gamma_multiply(0.20) => Some(r.rect),
+            _ => None,
+        }).expect("translucent Activity Friends card band");
+        assert_eq!(panel, Rect::from_min_size(pos2(20.0, 104.0), vec2(580.0, 72.0)));
     }
 
     #[test]
@@ -1056,7 +1336,7 @@ mod detail_material_tests {
                     Some(egui::load::SizedTexture { id: *id, size: vec2(96.0, 48.0) })
                 },
             );
-            assert_eq!(height, 118.0);
+            assert_eq!(height, 144.0);
         });
         frame.textures_delta.clear();
         assert_eq!(resolved, 1);
@@ -1073,6 +1353,35 @@ mod detail_material_tests {
             _ => None,
         }).expect("only the explicitly resolved avatar should draw");
         assert!(mesh.vertices.iter().all(|v| (0.25..=0.75).contains(&v.uv.x)));
+    }
+
+    #[test]
+    fn w89_detail_reference_scale_and_golden_layout_eliminate_double_inflation() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 57.0), pos2(1920.0, 1021.0));
+        // Standard Odin 3 launcher (ppp=1.0, incoming inflated scale=1.8) caps to 1.42x.
+        let s = detail_reference_scale(screen, view, 1.8, 1.0, true);
+        assert!((s - 1.42).abs() < 1e-4);
+        // Non-standard (accessibility zoom != 100%, high-contrast, AuroraDefault) preserves scale.
+        assert_eq!(detail_reference_scale(screen, view, 1.8, 1.0, false), 1.8);
+        // Headless CSS-space viewport (1353.5x761.5 @ ppp=1.42, scale=1.0) never enlarges.
+        let css_screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        assert_eq!(detail_reference_scale(css_screen, css_screen, 1.0, 1.42, true), 1.0);
+
+        let header = 40.0 * s;
+        let layout = detail_hero_layout_golden(view, header, header, false, false, s);
+        // Hero bottom seam hits y=498px (350.5 * 1.42 = 497.71), not inflated y=536px.
+        assert!((layout.hero_rect.bottom() - 497.71).abs() < 0.5);
+        // Play CTA hits 298x68px at y=520..589 (not 392x89 at y=566).
+        assert!((layout.play_btn_rect.width() - 298.2).abs() < 0.5);
+        assert!((layout.play_btn_rect.height() - 68.16).abs() < 0.5);
+        assert!((layout.play_btn_rect.top() - 520.43).abs() < 0.5);
+        // Controller & Gear squares hit 68x68px aligned on the same action row.
+        let [Some(ctrl), Some(gear), None] = layout.icon_btn_rects else { panic!("two icons"); };
+        assert!((ctrl.width() - 68.16).abs() < 0.5 && (ctrl.height() - 68.16).abs() < 0.5);
+        assert!((gear.width() - 68.16).abs() < 0.5 && (gear.height() - 68.16).abs() < 0.5);
+        assert!((ctrl.center().y - layout.play_btn_rect.center().y).abs() < 0.1);
+        assert!((gear.left() - ctrl.right() - 14.2).abs() < 0.5);
     }
 
     #[test]
