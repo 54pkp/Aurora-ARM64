@@ -15,7 +15,7 @@ use super::{
     web_input_guard::{self, CloseReason, GestureOrigin, HostEventQueueAction, KEYBOARD_GESTURE_WINDOW},
 };
 use crate::bigpicture::web_input::WebInput;
-use egui::{Align2, Color32, ColorImage, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
+use egui::{Color32, ColorImage, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use i18n::{t, tr};
 use runtime::Fault;
 use serde_json::{Value, json};
@@ -244,10 +244,15 @@ impl Drop for Host {
     }
 }
 
-const STEAM_PLUGIN_BACK_BAR_HEIGHT: f32 = 44.0;
-const STEAM_PLUGIN_BACK_BAR_GAP: f32 = 4.0;
-const STEAM_PLUGIN_BACK_BAR_ADVANCE: f32 = STEAM_PLUGIN_BACK_BAR_HEIGHT + STEAM_PLUGIN_BACK_BAR_GAP;
-const STEAM_PLUGIN_VIEW_BOTTOM_MARGIN: f32 = 8.0;
+const LOADING_STEP_INTERVAL: Duration = Duration::from_millis(120);
+const STEAM_FALLBACK_TEX_CTX_KEY: &str = "decky-host-steam-fallback-tex";
+const STEAM_LAST_TOAST_CTX_KEY: &str = "decky-host-steam-last-toast";
+
+#[derive(Clone)]
+struct SteamFallbackTextureCache {
+    key: (u8, [usize; 2]),
+    texture: TextureHandle,
+}
 
 fn steam_plugin_panel_span(rows: &DrawerRows<'_>) -> egui::Rangef {
     if rows.clip.is_positive() && rows.clip.width() >= rows.span.span() {
@@ -257,73 +262,41 @@ fn steam_plugin_panel_span(rows: &DrawerRows<'_>) -> egui::Rangef {
     }
 }
 
-fn steam_plugin_back_bar(rows: &mut DrawerRows<'_>, name: &str, status: &str) -> bool {
-    let s = rows.s;
-    let span = steam_plugin_panel_span(rows);
-    let rect = Rect::from_min_size(
-        pos2(span.min, rows.y),
-        vec2(span.span().max(1.0), STEAM_PLUGIN_BACK_BAR_HEIGHT * s),
-    );
-    rows.y = rect.bottom() + STEAM_PLUGIN_BACK_BAR_GAP * s;
-    let clip = if rows.active { rows.clip } else { Rect::NOTHING };
-    let hit = rows.focus.item(rows.ui, qa_id("decky-back"), rect, clip, rows.place);
-    if rect.intersects(rows.clip) {
-        let p = rows.ui.painter();
-        let palette = crate::bigpicture::steam_skin_panels::SteamSkinPalette::steam_deck_dark();
-        if hit.glow > 0.001 {
-            let fill = w::mix(Color32::TRANSPARENT, palette.focus_fill, hit.glow);
-            p.rect_filled(rect, paint::radius(2.0 * s), fill);
-        }
-        let fg = w::mix(palette.text_primary, palette.focus_text, hit.glow);
-        let sub_fg = w::mix(palette.text_secondary, palette.focus_subtext, hit.glow);
-        let pad_x = 12.0 * s;
-        p.text(
-            pos2(rect.left() + pad_x + 7.0 * s, rect.center().y),
-            Align2::CENTER_CENTER,
-            icons::BACK,
-            w::font(18.0 * s),
-            fg,
-        );
-        let status_w = if status.is_empty() {
-            0.0
-        } else {
-            paint::text_width(p, status, w::font_medium(13.5 * s)).min(rect.width() * 0.36)
-        };
-        let title_x = rect.left() + pad_x + 24.0 * s;
-        let title_max_w = (rect.right()
-            - pad_x
-            - title_x
-            - if status_w > 0.0 { status_w + 8.0 * s } else { 0.0 })
-        .max(1.0);
-        paint::line(
-            p,
-            pos2(title_x, rect.center().y),
-            Align2::LEFT_CENTER,
-            name,
-            w::font_semibold(18.0 * s),
-            fg,
-            title_max_w,
-        );
-        if status_w > 0.0 {
-            paint::line(
-                p,
-                pos2(rect.right() - pad_x, rect.center().y),
-                Align2::RIGHT_CENTER,
-                status,
-                w::font_medium(13.5 * s),
-                sub_fg,
-                status_w,
-            );
-        }
-        if !hit.focused {
-            let line_y = rect.bottom() - 0.5 * s;
-            p.line_segment(
-                [pos2(rect.left(), line_y), pos2(rect.right(), line_y)],
-                egui::Stroke::new(1.0 * s, crate::bigpicture::steam_skin::SpPalette::FIELD_SEPARATOR),
-            );
-        }
+/// Paint a non-squeezing status pill docked to the bottom edge of `full_rect`
+/// so non-blocking warnings never shift or rescale the Steam WebView viewport.
+fn paint_steam_overlay_notice(painter: &egui::Painter, full_rect: Rect, notice: &str, s: f32) {
+    if !full_rect.is_positive() || full_rect.width() < 40.0 || full_rect.height() < 40.0 {
+        return;
     }
-    hit.activated
+    let margin = 12.0 * s;
+    let pad_x = 12.0 * s;
+    let pad_y = 8.0 * s;
+    let max_w = (full_rect.width() - margin * 2.0).max(40.0);
+    let inner_w = (max_w - pad_x * 2.0 - 4.0 * s).max(24.0);
+    let galley = painter.layout(
+        notice.to_owned(),
+        w::font(13.5 * s),
+        crate::bigpicture::steam_skin::SpPalette::HIGH_EMPHASIS,
+        inner_w,
+    );
+    let banner_h = (galley.size().y + pad_y * 2.0)
+        .min((full_rect.height() - margin * 2.0).max(28.0 * s))
+        .max(28.0 * s);
+    let banner = Rect::from_min_max(
+        pos2(full_rect.left() + margin, (full_rect.bottom() - margin - banner_h).max(full_rect.top() + margin)),
+        pos2(full_rect.right() - margin, full_rect.bottom() - margin),
+    );
+    painter.rect_filled(banner, paint::radius(4.0 * s), super::renderer::presentation::STEAM_SURFACE_BG);
+    painter.rect_filled(
+        Rect::from_min_size(banner.min, vec2((3.0 * s).max(2.0), banner.height())),
+        egui::CornerRadius::ZERO,
+        crate::bigpicture::steam_skin::SpPalette::AMBER,
+    );
+    painter.galley(
+        pos2(banner.left() + pad_x + 4.0 * s, banner.top() + pad_y),
+        galley,
+        crate::bigpicture::steam_skin::SpPalette::HIGH_EMPHASIS,
+    );
 }
 
 fn draw_size(width: f32, height: f32) -> [u32; 2] {
@@ -474,8 +447,12 @@ impl Host {
             let panel_span = steam_plugin_panel_span(rows);
             let css_w = (panel_span.span() / rows.s).clamp(325., 768.);
             let eff_s = (panel_span.span() / css_w).max(0.1);
-            let reserved = (STEAM_PLUGIN_BACK_BAR_ADVANCE + STEAM_PLUGIN_VIEW_BOTTOM_MARGIN) * rows.s;
-            let avail_px = (rows.clip.bottom() - rows.y - reserved).max(120. * rows.s);
+            let viewport = rows.clip.intersect(rows.ui.clip_rect());
+            let header_y = if viewport.is_positive() { rows.y.max(viewport.top()) } else { rows.y };
+            let header_h = (super::STEAM_DECKY_HEADER_HEIGHT * rows.s).max(paint::MIN_HIT_TARGET_PX);
+            let reserved = header_h + super::STEAM_DECKY_HEADER_PAD * rows.s;
+            let clip_bottom = if viewport.is_positive() { viewport.bottom() } else { rows.clip.bottom() };
+            let avail_px = (clip_bottom - (header_y + reserved)).max(120. * rows.s);
             draw_size(css_w, avail_px / eff_s)
         } else {
             draw_size(rows.span.span() / rows.s, (rows.clip.bottom() - rows.y) / rows.s - 82.)
@@ -762,6 +739,10 @@ impl Host {
         self.editor.cancel();
         self.keys.clear();
         self.image = None;
+        self.ctx.data_mut(|d| {
+            d.remove_temp::<Option<SteamFallbackTextureCache>>(egui::Id::unique(STEAM_FALLBACK_TEX_CTX_KEY));
+            d.remove_temp::<Option<&'static str>>(egui::Id::unique(STEAM_LAST_TOAST_CTX_KEY));
+        });
         self.reviews.clear();
         self.focused_review = None;
         self.session_sweep = None;
@@ -1126,6 +1107,9 @@ impl Host {
             } else {
                 self.image = Some(ctx.load_texture("decky-panel", frame, TextureOptions::LINEAR))
             }
+            ctx.data_mut(|d| {
+                d.remove_temp::<Option<SteamFallbackTextureCache>>(egui::Id::unique(STEAM_FALLBACK_TEX_CTX_KEY));
+            });
             if self.probe_changed == Some(false) {
                 self.probe_changed = Some(true);
             }
@@ -1444,7 +1428,83 @@ impl Host {
                 }
             }
         }
+        let steam_skin = self
+            .ctx
+            .data(|d| {
+                d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(egui::Id::unique("aurora_active_skin"))
+            })
+            .is_some_and(|skin| skin.is_steam_game_mode());
+        let toast_key = egui::Id::unique(STEAM_LAST_TOAST_CTX_KEY);
+        if steam_skin {
+            let notice = self.steam_non_blocking_notice();
+            let prev = self
+                .ctx
+                .data(|d| d.get_temp::<Option<&'static str>>(toast_key))
+                .flatten();
+            if notice != prev {
+                self.ctx.data_mut(|d| d.insert_temp(toast_key, notice));
+                if let Some(msg) = notice {
+                    f.actions.push(extensions::Action::Toast(msg.into()));
+                }
+            }
+        } else {
+            self.ctx.data_mut(|d| d.remove_temp::<Option<&'static str>>(toast_key));
+        }
         self.sync_live_telemetry(f);
+    }
+
+    fn steam_non_blocking_notice(&self) -> Option<&'static str> {
+        if self.save_failed.is_some() {
+            return Some(t!("Could not save permanent permission. The request was not run."));
+        }
+        if let Some(status) = self.bridge
+            && !matches!(status, BridgeStatus::AuthorizedOnce | BridgeStatus::AuthorizedSaved)
+        {
+            return Some(bridge_text(status));
+        }
+        if self.socket_warning {
+            return Some(t!("This plugin needs a separate connection. Its backend is unavailable."));
+        }
+        if self.warning {
+            return Some(t!("Some plugin features are unavailable."));
+        }
+        None
+    }
+
+    fn ensure_steam_fallback_texture(&self, ctx: &egui::Context) -> Option<TextureHandle> {
+        let step = ((self.started_at.elapsed().as_millis() / LOADING_STEP_INTERVAL.as_millis()) % 8) as u8;
+        let size = [self.size[0].max(1) as usize, self.size[1].max(1) as usize];
+        let key = (step, size);
+        let cache_id = egui::Id::unique(STEAM_FALLBACK_TEX_CTX_KEY);
+        let cached = ctx
+            .data(|d| d.get_temp::<Option<SteamFallbackTextureCache>>(cache_id))
+            .flatten();
+        if let Some(hit) = cached.as_ref()
+            && hit.key == key
+        {
+            return Some(hit.texture.clone());
+        }
+        let mut presentation = super::renderer::presentation::ViewPresentation::new();
+        for _ in 0..step {
+            presentation.advance_loading();
+        }
+        let img = presentation.fallback_image_for_skin(size, true)?.clone();
+        let texture = if let Some(mut prev) = cached {
+            prev.texture.set(img, TextureOptions::LINEAR);
+            prev.texture
+        } else {
+            ctx.load_texture("decky-panel-fallback", img, TextureOptions::LINEAR)
+        };
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                cache_id,
+                Some(SteamFallbackTextureCache {
+                    key,
+                    texture: texture.clone(),
+                }),
+            );
+        });
+        Some(texture)
     }
 
     fn sync_live_telemetry(&mut self, f: &mut Frame<'_>) {
@@ -1537,13 +1597,107 @@ impl Host {
             })
             .is_some_and(|skin| skin.is_steam_game_mode());
         let view_read_only = self.view_read_only.load(Ordering::Relaxed);
-        let status = super::power_view_badge(self.read_only, view_read_only);
         let name = if displayable(&plugin.name) { plugin.name.as_str() } else { t!("Unknown") };
-        let back_clicked = if steam_skin {
-            steam_plugin_back_bar(rows, name, status)
-        } else {
-            rows.button(qa_id("decky-back"), icons::BACK, name, status, false)
-        };
+        if steam_skin {
+            let pill = super::view_access_badge(view_read_only);
+            let spec = super::SteamDeckyHeaderSpec {
+                back_id: Some(qa_id("decky-back")),
+                title: name,
+                pill,
+                actions: &[],
+            };
+            return super::with_steam_decky_header(rows, "decky-plugin-body", spec, |body, header| {
+                let panel_span = steam_plugin_panel_span(body);
+                let view_top = if body.clip.is_positive() { body.clip.top() } else { body.y };
+                let view_bottom = if body.clip.is_positive() {
+                    body.clip.bottom().max(view_top)
+                } else {
+                    view_top + 120.0 * body.s
+                };
+                let full_rect = Rect::from_min_max(
+                    pos2(panel_span.min, view_top),
+                    pos2(panel_span.max, view_bottom),
+                );
+                // Always fill the entire full-width viewport beneath the sticky 48px
+                // header with `#0e141b` (0px border, 0px radius) before mounting content.
+                super::renderer::presentation::paint_panel_surface(
+                    body.ui.painter(),
+                    full_rect,
+                    true,
+                    body.active,
+                );
+                if self.loopback_view.is_some() {
+                    if let Some(view) = self.loopback_view.as_mut()
+                        && view.show(body.ui.ctx(), body.theme, body.s, body.active) == LoopbackAction::Close
+                    {
+                        self.close_loopback_webview();
+                    }
+                    return None;
+                }
+                if header.back_activated {
+                    return Some(Navigation::Back);
+                }
+                if let Some(err) = self.failure {
+                    body.note(match err {
+                        Fault::Source => t!("The plugin interface could not be verified. Refresh the plugin list."),
+                        Fault::Renderer => t!("The isolated plugin view stopped. Reopen the plugin to try again."),
+                        Fault::Loader(failure) => error_text(failure),
+                    });
+                    if let Some(target) = self.recoverable_focus()
+                        && super::reconnect_button(body, qa_id(target))
+                    {
+                        return Some(Navigation::Reconnect);
+                    }
+                    return None;
+                }
+                if body.active && self.image.is_some() {
+                    self.sync_language(i18n::language().steam_name());
+                }
+                let space = full_rect.height().max(1.0);
+                let size = vec2(self.size[0].max(1) as f32, self.size[1].max(1) as f32);
+                let fit = (panel_span.span() / size.x).min(space / size.y);
+                let rect = Rect::from_min_size(
+                    pos2(panel_span.center() - size.x * fit * 0.5, full_rect.top()),
+                    size * fit,
+                );
+                let overlay_notice = self.steam_non_blocking_notice();
+                if let Some(image) = &self.image {
+                    body.ui.painter().image(
+                        image.id(),
+                        rect,
+                        Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+                        Color32::WHITE,
+                    );
+                    body.y = rect.bottom();
+                    if let Some(notice) = overlay_notice {
+                        paint_steam_overlay_notice(body.ui.painter(), full_rect, notice, body.s);
+                    }
+                    self.point(body, rect);
+                } else {
+                    let ctx = body.ui.ctx().clone();
+                    if let Some(fallback) = self.ensure_steam_fallback_texture(&ctx) {
+                        body.ui.painter().image(
+                            fallback.id(),
+                            rect,
+                            Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+                            Color32::WHITE,
+                        );
+                    }
+                    if let Some(notice) = overlay_notice {
+                        paint_steam_overlay_notice(body.ui.painter(), full_rect, notice, body.s);
+                    }
+                    body.y = full_rect.bottom();
+                    let remaining = self
+                        .startup_timeout
+                        .saturating_sub(self.started_at.elapsed())
+                        .max(Duration::from_millis(50));
+                    body.ui.ctx().request_repaint_after(LOADING_STEP_INTERVAL.min(remaining));
+                }
+                None
+            });
+        }
+        let status = super::power_view_badge(self.read_only, view_read_only);
+        let back_clicked = rows.button(qa_id("decky-back"), icons::BACK, name, status, false);
         if self.loopback_view.is_some() {
             if let Some(view) = self.loopback_view.as_mut()
                 && view.show(rows.ui.ctx(), rows.theme, rows.s, rows.active) == LoopbackAction::Close
@@ -1571,9 +1725,7 @@ impl Host {
         if self.save_failed.is_some() {
             rows.note(t!("Could not save permanent permission. The request was not run."));
         }
-        if let Some(status) = self.bridge
-            && (!steam_skin || !matches!(status, BridgeStatus::AuthorizedOnce | BridgeStatus::AuthorizedSaved))
-        {
+        if let Some(status) = self.bridge {
             rows.note(bridge_text(status));
         }
         if self.socket_warning {
@@ -1593,25 +1745,11 @@ impl Host {
             rows.ui.ctx().request_repaint_after(remaining);
             return None;
         };
-        // In Steam mode leave a tight bottom margin below the embedded frame
-        // and span the full right pane flush beneath the compact back bar.
-        let space = if steam_skin {
-            let gutter = STEAM_PLUGIN_VIEW_BOTTOM_MARGIN * rows.s;
-            let usable = (rows.clip.height() - gutter).max(1.);
-            (rows.clip.bottom() - rows.y.max(rows.clip.top()) - gutter)
-                .max((120. * rows.s).min(usable))
-        } else {
-            (rows.clip.bottom() - rows.y - 16. * rows.s).max(rows.s * 120.)
-        };
-        let panel_span = if steam_skin {
-            steam_plugin_panel_span(rows)
-        } else {
-            rows.span
-        };
+        let space = (rows.clip.bottom() - rows.y - 16. * rows.s).max(rows.s * 120.);
+        let panel_span = rows.span;
         let size = vec2(self.size[0] as f32, self.size[1] as f32);
         let fit = (panel_span.span() / size.x).min(space / size.y);
         let rect = Rect::from_min_size(pos2(panel_span.center() - size.x * fit * 0.5, rows.y), size * fit);
-        super::renderer::presentation::paint_panel_surface(rows.ui.painter(), rect, steam_skin, rows.active);
         rows.ui.painter().image(
             image.id(),
             rect,
@@ -3163,7 +3301,7 @@ mod tests {
         let mut focus = Focus::default();
         focus.current = Some(qa_id("decky-back"));
 
-        let mut run = |host: &mut Host, press: bool| {
+        let mut run = |host: &mut Host, y_start: f32, press: bool| {
             let mut nav = None;
             let mut y_after = 0.0_f32;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
@@ -3173,8 +3311,8 @@ mod tests {
                     theme: &Theme::default(),
                     focus: &mut focus,
                     clip: viewport,
-                    span: viewport.x_range().shrink(24.0),
-                    y: 6.0,
+                    span: viewport.x_range().shrink(16.0),
+                    y: y_start,
                     s: 1.0,
                     active: true,
                     place: Place::Page,
@@ -3192,22 +3330,35 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            (nav, y_after, texts)
+            (nav, y_after, texts, out.shapes)
         };
 
-        let (nav, y_after, texts) = run(&mut host, false);
+        let (nav, y_after, texts, shapes) = run(&mut host, 6.0, false);
         assert!(nav.is_none());
-        let back_rect = ctx.read_response(qa_id("decky-back")).expect("decky-back bar").interact_rect;
+        let back_rect = ctx.read_response(qa_id("decky-back")).expect("decky-back button").interact_rect;
         assert!(
             back_rect.height() >= 44.0 && back_rect.height() <= 52.0,
-            "Steam plugin back bar height must be in [44, 52], got {}",
+            "Steam plugin back button hit height must be in [44, 52], got {}",
             back_rect.height()
         );
-        // Full right 420px pane width and flush below the 48px compact bar (6 + 48 + 658 = 712).
-        assert!((back_rect.width() - 420.0).abs() < 0.5);
+        // G4 (RE-2): ONLY the left 40px back button takes focus (NOT the full 420px bar!).
         assert!(
-            (y_after - (6.0 + STEAM_PLUGIN_BACK_BAR_ADVANCE + 658.0)).abs() < 1.0,
+            (back_rect.width() - 40.0).abs() < 0.5,
+            "Steam plugin back button must be compact 40px wide, not full-width focus bar, got {}",
+            back_rect.width()
+        );
+        // Flush below the 48px compact bar (6 + 48 + 658 = 712) with zero bottom hairline.
+        assert!(
+            (y_after - (6.0 + super::super::STEAM_DECKY_HEADER_TOTAL + 658.0)).abs() < 1.0,
             "WebView must sit flush beneath compact 48px back bar, got y_after={y_after}"
+        );
+        assert!(
+            !shapes.iter().any(|s| matches!(
+                &s.shape,
+                egui::Shape::LineSegment { stroke, .. }
+                    if stroke.color == crate::bigpicture::steam_skin::SpPalette::FIELD_SEPARATOR
+            )),
+            "Steam plugin sticky header must not paint a hard 1px FIELD_SEPARATOR bottom line"
         );
         assert!(texts.iter().any(|t| t == "Vela"));
         for forbidden in [
@@ -3222,14 +3373,59 @@ mod tests {
             );
         }
 
-        // Activating the compact back bar returns to the Decky root list.
-        let (nav_back, _, _) = run(&mut host, true);
+        // Sticky header stays pinned at viewport.top() even when scrolled (-120px).
+        let (_, _, _, _) = run(&mut host, -120.0, false);
+        let sticky_back = ctx.read_response(qa_id("decky-back")).expect("sticky decky-back").interact_rect;
+        assert!((sticky_back.top() - viewport.top()).abs() < 0.5);
+
+        // Activating the compact back button returns to the Decky root list.
+        let (nav_back, _, _, _) = run(&mut host, 6.0, true);
         assert!(matches!(nav_back, Some(Navigation::Back)));
 
-        // Non-benign bridge fault notices still render when present.
+        // G5 (RE-2): Non-benign bridge fault surfaces as non-squeezing overlay status
+        // without changing WebView y_after / fit (constant viewport geometry, zero side gaps!).
         host.bridge = Some(BridgeStatus::BackendUnavailable);
-        let (_, _, fault_texts) = run(&mut host, false);
+        let (_, y_with_fault, fault_texts, fault_shapes) = run(&mut host, 6.0, false);
         assert!(fault_texts.iter().any(|t| t == bridge_text(BridgeStatus::BackendUnavailable)));
+        assert!(
+            (y_with_fault - y_after).abs() < 0.5,
+            "non-blocking fault notice must NEVER squeeze WebView geometry (expected {y_after}, got {y_with_fault})"
+        );
+        // Full viewport backdrop below sticky header is filled with #0e141b (CornerRadius::ZERO).
+        assert!(
+            fault_shapes.iter().any(|s| matches!(
+                &s.shape,
+                egui::Shape::Rect(r)
+                    if r.fill == super::super::renderer::presentation::STEAM_CANVAS_BG
+                        && r.rect.width() >= 419.5
+                        && r.rect.bottom() >= 719.5
+                        && r.rect.top() <= 55.0
+            )),
+            "Steam WebView must fill full back_bar.bottom()..clip.bottom() with #0e141b"
+        );
+
+        // G5 (RE-2): When self.image is None in Steam mode, render ViewPresentation borderless
+        // fallback texture instead of bare "Opening plugin…" text.
+        host.bridge = None;
+        host.image = None;
+        ctx.data_mut(|d| {
+            d.remove_temp::<Option<SteamFallbackTextureCache>>(egui::Id::unique(STEAM_FALLBACK_TEX_CTX_KEY));
+        });
+        let (_, _, loading_texts, loading_shapes) = run(&mut host, 0.0, false);
+        assert!(
+            !loading_texts.iter().any(|t| t == t!("Opening plugin…")),
+            "Steam loading state must render borderless fallback canvas instead of bare text"
+        );
+        assert!(
+            ctx.data(|d| d.get_temp::<Option<SteamFallbackTextureCache>>(egui::Id::unique(STEAM_FALLBACK_TEX_CTX_KEY)))
+                .flatten()
+                .is_some(),
+            "fallback texture must be created from ViewPresentation"
+        );
+        assert!(
+            loading_shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(_))),
+            "Steam loading state must paint the fallback texture mesh"
+        );
     }
 }
 

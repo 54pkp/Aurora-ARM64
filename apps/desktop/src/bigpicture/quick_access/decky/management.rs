@@ -34,6 +34,33 @@ fn mgmt_is_steam(rows: &DrawerRows<'_>) -> bool {
     crate::bigpicture::quick_access::is_steam_skin(rows.ui.ctx())
 }
 
+/// Reuse the unified 48px sticky SteamOS Decky header across Management and all
+/// its subpages in `SteamGameMode`, while retaining `mgmt_button` for `AuroraDefault`.
+fn with_mgmt_header<T>(
+    rows: &mut DrawerRows<'_>,
+    ui_id_salt: &str,
+    title: &str,
+    aurora_back_label: &str,
+    actions: &[super::SteamHeaderAction<'_>],
+    body: impl FnOnce(&mut DrawerRows<'_>, bool, Option<usize>) -> T,
+) -> T {
+    if !mgmt_is_steam(rows) {
+        let back = mgmt_button(rows, qa_id(BACK), icons::BACK, aurora_back_label, "", false);
+        return body(rows, back, None);
+    }
+    super::with_steam_decky_header(
+        rows,
+        ui_id_salt,
+        super::SteamDeckyHeaderSpec {
+            back_id: Some(qa_id(BACK)),
+            title,
+            pill: "",
+            actions,
+        },
+        |body_rows, outcome| body(body_rows, outcome.back_activated, outcome.action_activated),
+    )
+}
+
 /// SteamOS `/zoo/*` flat white-inversion row for Decky management inside the QAM/drawer.
 /// Preserves exact `rows.active` clip gating, `rows.place`, `qa_id(...)` identity, and
 /// `AuroraDefault` 0-regression fallback.
@@ -996,6 +1023,7 @@ pub(super) struct Management {
     stage_review: Option<StageReview>,
     zip_picker: Option<ZipPicker>,
     store: StoreBrowser,
+    store_direct_entry: bool,
     pending: Option<Pending>,
     stage_pending: Option<StagePending>,
     stage_view: Option<Arc<AtomicBool>>,
@@ -1782,12 +1810,22 @@ impl Management {
         section.focus.current = Some(qa_id(BACK));
         section.focus.by_pointer = false;
         self.returned = false;
+        self.store_direct_entry = false;
         self.catalog = None;
         self.stage_review = None;
         self.suppress = true;
         if !matches!(self.notice, Notice::Unknown | Notice::Queued) && !self.has_upgrade_disk_receipt() {
             self.notice = Notice::Start;
         }
+    }
+
+    pub(super) fn open_store(&mut self, section: &mut SectionState) {
+        if self.is_open() {
+            return;
+        }
+        self.open(section);
+        self.store.open_fresh();
+        self.store_direct_entry = true;
     }
 
     fn has_upgrade_disk_receipt(&self) -> bool {
@@ -1837,9 +1875,22 @@ impl Management {
             section.focus.by_pointer = false;
         } else if self.store.open {
             self.store.close();
-            *section = self.list.take().unwrap_or_default();
-            section.focus.current = Some(qa_id("decky-manage-install-store"));
-            section.focus.by_pointer = false;
+            if std::mem::take(&mut self.store_direct_entry) {
+                *section = self.parent.take().unwrap_or_default();
+                if section
+                    .focus
+                    .current
+                    .is_none_or(|id| super::super::is_qa_tab(id) || id == qa_id("close"))
+                {
+                    section.focus.current = Some(qa_id("decky-store"));
+                }
+                section.focus.by_pointer = false;
+                self.leave();
+            } else {
+                *section = self.list.take().unwrap_or_default();
+                section.focus.current = Some(qa_id("decky-manage-install-store"));
+                section.focus.by_pointer = false;
+            }
         } else if let Some(review) = self.grants.review.take() {
             *section = self.grants.saved_list.take().unwrap_or_default();
             section.focus.current = self
@@ -1883,6 +1934,7 @@ impl Management {
         self.stage_review = None;
         self.zip_picker = None;
         self.store.close();
+        self.store_direct_entry = false;
         self.grants.blur();
         self.suppress = true;
         if (self.pending.as_ref().is_some_and(|p| !p.writing)
@@ -1921,6 +1973,7 @@ impl Management {
         self.stage_review = None;
         self.zip_picker = None;
         self.store.close();
+        self.store_direct_entry = false;
         self.selected = None;
         self.list = None;
         self.grants.close();
@@ -2200,6 +2253,7 @@ impl Management {
         self.stage_review = None;
         self.zip_picker = None;
         self.store.close();
+        self.store_direct_entry = false;
         self.refresh_error = None;
         self.suppress = true;
         let (tx, rx) = mpsc::channel();
@@ -2253,6 +2307,7 @@ impl Management {
         self.stage_review = None;
         self.zip_picker = None;
         self.store.close();
+        self.store_direct_entry = false;
         self.refresh_error = None;
         self.suppress = true;
         let (tx, rx) = mpsc::channel();
@@ -2321,6 +2376,7 @@ impl Management {
         self.stage_review = None;
         self.zip_picker = None;
         self.store.close();
+        self.store_direct_entry = false;
         self.refresh_error = None;
         self.suppress = true;
         let (tx, rx) = mpsc::channel();
@@ -2775,19 +2831,22 @@ impl Management {
         self.stage_pending.as_ref().is_some_and(|job| !job.writing)
     }
 
-    fn show_management_back_row(&self, rows: &mut DrawerRows<'_>) -> bool {
-        mgmt_button(
-            rows,
-            qa_id(BACK),
-            icons::BACK,
-            if self.selected.is_some() {
-                t!("Manage plugins")
-            } else {
-                t!("Back to plugins")
-            },
-            "",
-            false,
-        )
+    fn management_header_title(&self) -> String {
+        if let (Some(catalog), Some(selected)) = (&self.catalog, self.selected)
+            && let Some(name) = selected_plugin_name(catalog, selected)
+            && super::inventory::displayable(&name)
+        {
+            return name;
+        }
+        t!("Manage plugins").to_owned()
+    }
+
+    fn management_aurora_back_label(&self) -> &'static str {
+        if self.selected.is_some() {
+            t!("Manage plugins")
+        } else {
+            t!("Back to plugins")
+        }
     }
 
     fn show_unconfirmed_stage(
@@ -2795,39 +2854,57 @@ impl Management {
     ) -> Option<Navigation> {
         let first_active_pass = !protected && ctx.current_pass_index() == 0;
         let blocked = !first_active_pass || std::mem::take(&mut self.suppress);
-        // A prepared reply can arrive in the very frame the user activates
-        // the visible Back row. Route that input before consuming the reply;
-        // Panel::navigate then retires the preview through Management::back.
-        if self.show_management_back_row(rows) && !blocked {
+        let title = self.management_header_title();
+        let aurora_back = self.management_aurora_back_label();
+        let (back_clicked, collected) = with_mgmt_header(
+            rows,
+            "decky-mgmt-stage-verify",
+            &title,
+            aurora_back,
+            &[],
+            |body, back, _| {
+                // A prepared reply can arrive in the very frame the user activates
+                // the visible Back row. Route that input before consuming the reply;
+                // Panel::navigate then retires the preview through Management::back.
+                if back && !blocked {
+                    return (true, None);
+                }
+                if first_active_pass && let Some(target) = self.collect_stage(ctx.cumulative_frame_nr()) {
+                    return (false, Some(target));
+                }
+                if let Some(job) = &self.stage_pending {
+                    if !first_active_pass {
+                        // If a worker completion wakeup arrived during a protected frame
+                        // or secondary pass, schedule an immediate active follow-up frame.
+                        ctx.request_repaint();
+                    } else {
+                        // Keep polling boundedly so coalesced wakeups can never stall
+                        // on the verification screen before opening the review dialog.
+                        ctx.request_repaint_after(STAGE_VERIFY_POLL_REPAINT);
+                    }
+                    mgmt_status_card(
+                        body,
+                        if job.downloading {
+                            t!("Downloading and verifying plugin package…")
+                        } else {
+                            t!("Verifying staged plugin package…")
+                        },
+                        SpPalette::BLUE_8,
+                    );
+                }
+                (false, None)
+            },
+        );
+        if back_clicked {
             return Some(Navigation::Back);
         }
-        if first_active_pass && let Some(target) = self.collect_stage(ctx.cumulative_frame_nr()) {
+        if let Some(target) = collected {
             self.suppress = true;
             // Always schedule the next frame so the newly populated confirmation
             // review (or failure notice) paints immediately instead of stalling
             // on the verification screen until the next user input event.
             ctx.request_repaint();
             return Some(Navigation::Focus(target));
-        }
-        if let Some(job) = &self.stage_pending {
-            if !first_active_pass {
-                // If a worker completion wakeup arrived during a protected frame
-                // or secondary pass, schedule an immediate active follow-up frame.
-                ctx.request_repaint();
-            } else {
-                // Keep polling boundedly so coalesced wakeups can never stall
-                // on the verification screen before opening the review dialog.
-                ctx.request_repaint_after(STAGE_VERIFY_POLL_REPAINT);
-            }
-            mgmt_status_card(
-                rows,
-                if job.downloading {
-                    t!("Downloading and verifying plugin package…")
-                } else {
-                    t!("Verifying staged plugin package…")
-                },
-                SpPalette::BLUE_8,
-            );
         }
         None
     }
@@ -2871,37 +2948,52 @@ impl Management {
         rt: &tokio::runtime::Handle,
     ) -> Option<Navigation> {
         let blocked = protected || std::mem::take(&mut self.suppress) || ctx.current_pass_index() != 0;
-        if mgmt_button(rows, qa_id(BACK), icons::BACK, t!("Cancel"), "", false) && !blocked {
-            return Some(Navigation::Back);
-        }
-        mgmt_heading(rows, t!("Select plugin ZIP package"));
         let mut next_dir: Option<PathBuf> = None;
         let mut picked: Option<(PathBuf, ZipPickerMode)> = None;
-        if let Some(picker) = &self.zip_picker {
-            if let ZipPickerMode::Upgrade { plugin_name, .. } = &picker.mode {
-                mgmt_note(rows, plugin_name);
-            }
-            mgmt_status_card(rows, &picker.current_dir.display().to_string(), SpPalette::GREYNEUTRAL_11);
-            if picker.current_dir != picker.home_root
-                && let Some(parent) = picker.current_dir.parent()
-                && parent.starts_with(picker.home_root.as_path())
-                && mgmt_button(rows, qa_id("decky-zip-picker-up"), icons::ARROW_LEFT, "..", "", false)
-                && !blocked
-            {
-                next_dir = Some(parent.to_path_buf());
-            }
-            for (idx, entry) in picker.entries.iter().enumerate() {
-                let icon = if entry.is_dir { icons::FOLDER } else { icons::PACKAGE };
-                if mgmt_button(rows, qa_id("decky-zip-picker-entry").with(idx), icon, &entry.name, "", false)
-                    && !blocked
-                {
-                    if entry.is_dir {
-                        next_dir = Some(entry.path.clone());
-                    } else if let Some(selection) = picker.select_file(entry) {
-                        picked = Some(selection);
+        let back_clicked = with_mgmt_header(
+            rows,
+            "decky-mgmt-zip-picker",
+            t!("Select plugin ZIP package"),
+            t!("Cancel"),
+            &[],
+            |body, back, _| {
+                if back && !blocked {
+                    return true;
+                }
+                if !mgmt_is_steam(body) {
+                    mgmt_heading(body, t!("Select plugin ZIP package"));
+                }
+                if let Some(picker) = &self.zip_picker {
+                    if let ZipPickerMode::Upgrade { plugin_name, .. } = &picker.mode {
+                        mgmt_note(body, plugin_name);
+                    }
+                    mgmt_status_card(body, &picker.current_dir.display().to_string(), SpPalette::GREYNEUTRAL_11);
+                    if picker.current_dir != picker.home_root
+                        && let Some(parent) = picker.current_dir.parent()
+                        && parent.starts_with(picker.home_root.as_path())
+                        && mgmt_button(body, qa_id("decky-zip-picker-up"), icons::ARROW_LEFT, "..", "", false)
+                        && !blocked
+                    {
+                        next_dir = Some(parent.to_path_buf());
+                    }
+                    for (idx, entry) in picker.entries.iter().enumerate() {
+                        let icon = if entry.is_dir { icons::FOLDER } else { icons::PACKAGE };
+                        if mgmt_button(body, qa_id("decky-zip-picker-entry").with(idx), icon, &entry.name, "", false)
+                            && !blocked
+                        {
+                            if entry.is_dir {
+                                next_dir = Some(entry.path.clone());
+                            } else if let Some(selection) = picker.select_file(entry) {
+                                picked = Some(selection);
+                            }
+                        }
                     }
                 }
-            }
+                false
+            },
+        );
+        if back_clicked {
+            return Some(Navigation::Back);
         }
         if let Some(dir) = next_dir
             && let Some(picker) = &mut self.zip_picker
@@ -2973,16 +3065,37 @@ impl Management {
                 rows.focus.current = Some(qa_id(BACK));
                 let active = rows.active;
                 rows.active = false;
-                mgmt_button(rows, qa_id(BACK), icons::BACK, t!("Back to plugins"), "", false);
+                let _ = with_mgmt_header(
+                    rows,
+                    "decky-mgmt-blur",
+                    t!("Manage plugins"),
+                    t!("Back to plugins"),
+                    &[],
+                    |_, _, _| {},
+                );
                 rows.active = active;
                 return None;
             }
             FrameAction::Unavailable => {
-                if mgmt_button(rows, qa_id(BACK), icons::BACK, t!("Back to plugins"), "", false) {
-                    return Some(Navigation::Back);
-                }
-                mgmt_status_card(rows, t!("Plugin management is unavailable in this session."), SpPalette::GREYNEUTRAL_11);
-                return None;
+                let back = with_mgmt_header(
+                    rows,
+                    "decky-mgmt-unavail",
+                    t!("Manage plugins"),
+                    t!("Back to plugins"),
+                    &[],
+                    |body, back, _| {
+                        if back {
+                            return true;
+                        }
+                        mgmt_status_card(
+                            body,
+                            t!("Plugin management is unavailable in this session."),
+                            SpPalette::GREYNEUTRAL_11,
+                        );
+                        false
+                    },
+                );
+                return back.then_some(Navigation::Back);
             }
             FrameAction::Protected | FrameAction::Proceed => {}
         }
@@ -3046,39 +3159,55 @@ impl Management {
                 rows.focus.current = Some(id);
             }
             let blocked = protected || std::mem::take(&mut self.suppress) || ctx.current_pass_index() != 0;
-            if mgmt_button(rows, qa_id(BACK), icons::BACK, t!("Manage plugins"), "", false) && !blocked {
-                return Some(Navigation::Back);
+            enum GrantsOutcome {
+                Back,
+                Intent(controls::GrantIntent),
+                None,
             }
-            if let Some(job) = &self.grants.pending {
-                mgmt_status_card(
-                    rows,
-                    if job.writing {
-                        t!("Revoking saved permission…")
-                    } else {
-                        t!("Checking saved permissions…")
-                    },
-                    SpPalette::BLUE_8,
-                );
-                return None;
-            }
-            let intent = controls::grants_list(
+            let outcome = with_mgmt_header(
                 rows,
-                self.grants.notice,
-                self.grants.refresh_error,
-                self.grants.entries.as_deref(),
+                "decky-mgmt-grants",
+                t!("Saved permissions"),
+                t!("Manage plugins"),
+                &[],
+                |body, back, _| {
+                    if back && !blocked {
+                        return GrantsOutcome::Back;
+                    }
+                    if let Some(job) = &self.grants.pending {
+                        mgmt_status_card(
+                            body,
+                            if job.writing {
+                                t!("Revoking saved permission…")
+                            } else {
+                                t!("Checking saved permissions…")
+                            },
+                            SpPalette::BLUE_8,
+                        );
+                        return GrantsOutcome::None;
+                    }
+                    match controls::grants_list(
+                        body,
+                        self.grants.notice,
+                        self.grants.refresh_error,
+                        self.grants.entries.as_deref(),
+                    ) {
+                        Some(intent) if !blocked => GrantsOutcome::Intent(intent),
+                        _ => GrantsOutcome::None,
+                    }
+                },
             );
-            if blocked {
-                return None;
-            }
-            return match intent? {
-                controls::GrantIntent::Refresh => {
+            return match outcome {
+                GrantsOutcome::Back => Some(Navigation::Back),
+                GrantsOutcome::None => None,
+                GrantsOutcome::Intent(controls::GrantIntent::Refresh) => {
                     if let Some(owner) = owner {
                         self.grants.launch_list(f, ctx, owner);
                     }
                     self.suppress = true;
                     Some(Navigation::Focus(BACK))
                 }
-                controls::GrantIntent::Review(index) => {
+                GrantsOutcome::Intent(controls::GrantIntent::Review(index)) => {
                     let entry = self.grants.entries.as_ref()?.get(index)?.clone();
                     self.grants.review = Some(GrantReview {
                         entry,
@@ -3175,237 +3304,325 @@ impl Management {
                 self.store.launch_fetch(f, ctx.clone());
             }
             let blocked = protected || std::mem::take(&mut self.suppress) || ctx.current_pass_index() != 0;
-            if mgmt_button(rows, qa_id(BACK), icons::BACK, t!("Manage plugins"), "", false) && !blocked {
-                return Some(Navigation::Back);
+            let store_loading = self.store.pending.is_some();
+            let store_actions = [super::SteamHeaderAction {
+                id: qa_id("decky-store-refresh"),
+                glyph: icons::REFRESH,
+                tooltip: t!("Refresh"),
+                dimmed: store_loading,
+                warning_dot: false,
+            }];
+            enum StoreOutcome {
+                Back,
+                Refresh,
+                ToggleFilter,
+                Choose(staging::StorePluginEntry),
+                None,
             }
-            mgmt_heading(rows, t!("Decky Store"));
-            if self.store.pending.is_some() {
-                mgmt_status_card(rows, t!("Loading Decky Store catalog…"), SpPalette::BLUE_8);
-                return None;
-            }
-            if mgmt_button(rows, qa_id("decky-store-refresh"), icons::REFRESH, t!("Refresh"), "", false) && !blocked {
-                self.store.launch_fetch(f, ctx);
-                self.suppress = true;
-                return Some(Navigation::Focus(BACK));
-            }
-            if self.store.failed {
-                mgmt_status_card(rows, t!("Could not load Decky Store catalog. Refresh to try again."), SpPalette::DESTRUCTIVE_RED);
-                return None;
-            }
-            let installed_versions = installed_plugin_versions(self.catalog.as_ref());
-            let available_updates = self
-                .store
-                .entries
-                .as_deref()
-                .map(|entries| staging::compute_available_updates(&installed_versions, entries))
-                .unwrap_or_default();
-            if mgmt_store_filter_bar(rows, qa_id("decky-store-filter"), self.store.updates_only_filter) && !blocked {
-                self.store.updates_only_filter = !self.store.updates_only_filter;
-                rows.ui.ctx().request_repaint();
-            }
-            let mut chosen: Option<staging::StorePluginEntry> = None;
-            if let Some(entries) = &self.store.entries {
-                if entries.is_empty() {
-                    mgmt_note(rows, t!("No plugins available in Decky Store."));
-                } else {
-                    let mut shown = 0usize;
-                    for (idx, entry) in entries.iter().enumerate() {
-                        let update = available_updates
-                            .iter()
-                            .find(|u| u.plugin_name.eq_ignore_ascii_case(&entry.name));
-                        if self.store.updates_only_filter && update.is_none() {
-                            continue;
-                        }
-                        shown += 1;
-                        let detail = if let Some(u) = update {
-                            format!("{} -> {}", u.installed_version, entry.version)
-                        } else if installed_versions
-                            .iter()
-                            .any(|(n, _)| n.eq_ignore_ascii_case(&entry.name))
-                        {
-                            format!("{} · {}", entry.version, t!("Installed"))
+            let outcome = with_mgmt_header(
+                rows,
+                "decky-mgmt-store",
+                t!("Decky Store"),
+                t!("Manage plugins"),
+                &store_actions,
+                |body, back, header_action| {
+                    if back && !blocked {
+                        return StoreOutcome::Back;
+                    }
+                    if header_action == Some(0) && !store_loading && !blocked {
+                        return StoreOutcome::Refresh;
+                    }
+                    let steam = mgmt_is_steam(body);
+                    if !steam {
+                        mgmt_heading(body, t!("Decky Store"));
+                    }
+                    if store_loading {
+                        mgmt_status_card(body, t!("Loading Decky Store catalog…"), SpPalette::BLUE_8);
+                        return StoreOutcome::None;
+                    }
+                    if !steam
+                        && mgmt_button(body, qa_id("decky-store-refresh"), icons::REFRESH, t!("Refresh"), "", false)
+                        && !blocked
+                    {
+                        return StoreOutcome::Refresh;
+                    }
+                    if self.store.failed {
+                        mgmt_status_card(
+                            body,
+                            t!("Could not load Decky Store catalog. Refresh to try again."),
+                            SpPalette::DESTRUCTIVE_RED,
+                        );
+                        return StoreOutcome::None;
+                    }
+                    let installed_versions = installed_plugin_versions(self.catalog.as_ref());
+                    let available_updates = self
+                        .store
+                        .entries
+                        .as_deref()
+                        .map(|entries| staging::compute_available_updates(&installed_versions, entries))
+                        .unwrap_or_default();
+                    if mgmt_store_filter_bar(body, qa_id("decky-store-filter"), self.store.updates_only_filter)
+                        && !blocked
+                    {
+                        return StoreOutcome::ToggleFilter;
+                    }
+                    if let Some(entries) = &self.store.entries {
+                        if entries.is_empty() {
+                            mgmt_note(body, t!("No plugins available in Decky Store."));
                         } else {
-                            format!("{} · {}", entry.version, entry.author)
-                        };
-                        if mgmt_button(
-                            rows,
-                            qa_id("decky-store-entry").with(idx),
-                            icons::DOWNLOAD,
-                            &entry.name,
-                            &detail,
-                            false,
-                        ) && !blocked
-                        {
-                            chosen = Some(entry.clone());
-                            break;
-                        }
-                        if !entry.description.is_empty() {
-                            mgmt_note(rows, &entry.description);
+                            let mut shown = 0usize;
+                            for (idx, entry) in entries.iter().enumerate() {
+                                let update = available_updates
+                                    .iter()
+                                    .find(|u| u.plugin_name.eq_ignore_ascii_case(&entry.name));
+                                if self.store.updates_only_filter && update.is_none() {
+                                    continue;
+                                }
+                                shown += 1;
+                                let detail = if let Some(u) = update {
+                                    format!("{} -> {}", u.installed_version, entry.version)
+                                } else if installed_versions
+                                    .iter()
+                                    .any(|(n, _)| n.eq_ignore_ascii_case(&entry.name))
+                                {
+                                    format!("{} · {}", entry.version, t!("Installed"))
+                                } else {
+                                    format!("{} · {}", entry.version, entry.author)
+                                };
+                                if mgmt_button(
+                                    body,
+                                    qa_id("decky-store-entry").with(idx),
+                                    icons::DOWNLOAD,
+                                    &entry.name,
+                                    &detail,
+                                    false,
+                                ) && !blocked
+                                {
+                                    return StoreOutcome::Choose(entry.clone());
+                                }
+                                if !entry.description.is_empty() {
+                                    mgmt_note(body, &entry.description);
+                                }
+                            }
+                            if shown == 0 {
+                                mgmt_note(body, t!("All installed plugins are up to date."));
+                            }
                         }
                     }
-                    if shown == 0 {
-                        mgmt_note(rows, t!("All installed plugins are up to date."));
-                    }
+                    StoreOutcome::None
+                },
+            );
+            return match outcome {
+                StoreOutcome::Back => Some(Navigation::Back),
+                StoreOutcome::Refresh => {
+                    self.store.launch_fetch(f, ctx);
+                    self.suppress = true;
+                    Some(Navigation::Focus(BACK))
                 }
-            }
-            if let Some(entry) = chosen {
-                self.launch_stage_store_entry(f, ctx, entry);
-                return Some(Navigation::Focus(BACK));
-            }
-            return None;
+                StoreOutcome::ToggleFilter => {
+                    self.store.updates_only_filter = !self.store.updates_only_filter;
+                    rows.ui.ctx().request_repaint();
+                    None
+                }
+                StoreOutcome::Choose(entry) => {
+                    self.launch_stage_store_entry(f, ctx, entry);
+                    Some(Navigation::Focus(BACK))
+                }
+                StoreOutcome::None => None,
+            };
         }
         let blocked = protected || std::mem::take(&mut self.suppress) || ctx.current_pass_index() != 0;
-        if self.show_management_back_row(rows) && !blocked {
-            return Some(Navigation::Back);
+        let header_title = self.management_header_title();
+        let aurora_back = self.management_aurora_back_label();
+        enum MainOutcome {
+            Back,
+            ReviewQuarantine(String),
+            StageStoreEntry(staging::StorePluginEntry),
+            Intent(controls::Intent),
+            None,
         }
-        if self.stage_pending.is_some() {
-            mgmt_status_card(rows, t!("Applying staged package change…"), SpPalette::BLUE_8);
-            return None;
-        }
-        if let Some(job) = &self.pending {
-            if let Some(entry) = &self.verified_entry {
-                controls::show_verified_entry(rows, entry);
-                return None; // Report the accepted state; keep all actions gated until scans finish.
-            }
-            mgmt_status_card(
-                rows,
-                if job.writing {
-                    t!("Applying the confirmed change…")
-                } else {
-                    t!("Checking installed plugins and Decky Loader…")
-                },
-                SpPalette::BLUE_8,
-            );
-            return None;
-        }
-        let intent = if let (Some(catalog), Some(index)) = (&self.catalog, self.selected) {
-            if let Some(plugin_name) = selected_plugin_name(catalog, index) {
-                if is_npu_protected(&plugin_name) {
-                    mgmt_status_card(rows, t!("Odin3 NPU Power is read-only."), SpPalette::BLUE_8);
+        let main_outcome = with_mgmt_header(
+            rows,
+            "decky-mgmt-main",
+            &header_title,
+            aurora_back,
+            &[],
+            |body, back, _| {
+                if back && !blocked {
+                    return MainOutcome::Back;
                 }
-                let health = lock_health_guard().health(&plugin_name);
-                if health.quarantined && !is_npu_protected(&plugin_name) {
-                    mgmt_status_card(rows, &controls::quarantine_reason(health), SpPalette::DESTRUCTIVE_RED);
-                    if let Some(notice) = health.notice {
-                        mgmt_note(rows, i18n::tr(notice));
+                if self.stage_pending.is_some() {
+                    mgmt_status_card(body, t!("Applying staged package change…"), SpPalette::BLUE_8);
+                    return MainOutcome::None;
+                }
+                if let Some(job) = &self.pending {
+                    if let Some(entry) = &self.verified_entry {
+                        controls::show_verified_entry(body, entry);
+                        return MainOutcome::None; // Report the accepted state; keep all actions gated until scans finish.
                     }
-                    let reset_label = t!("Reset quarantine & retry");
-                    if mgmt_button(
-                        rows,
-                        qa_id("decky-health-reset-detail").with(&plugin_name),
-                        icons::REFRESH,
-                        reset_label,
-                        "",
-                        true,
-                    ) && !blocked
-                    {
-                        return Some(self.review_quarantine(plugin_name, ctx.cumulative_frame_nr()));
-                    }
-                } else if health.crashes_in_window > 0 || health.rpc_timeouts_in_window > 0 {
                     mgmt_status_card(
-                        rows,
+                        body,
+                        if job.writing {
+                            t!("Applying the confirmed change…")
+                        } else {
+                            t!("Checking installed plugins and Decky Loader…")
+                        },
+                        SpPalette::BLUE_8,
+                    );
+                    return MainOutcome::None;
+                }
+                if let (Some(catalog), Some(index)) = (&self.catalog, self.selected) {
+                    if let Some(plugin_name) = selected_plugin_name(catalog, index) {
+                        if is_npu_protected(&plugin_name) {
+                            mgmt_status_card(body, t!("Odin3 NPU Power is read-only."), SpPalette::BLUE_8);
+                        }
+                        let health = lock_health_guard().health(&plugin_name);
+                        if health.quarantined && !is_npu_protected(&plugin_name) {
+                            mgmt_status_card(body, &controls::quarantine_reason(health), SpPalette::DESTRUCTIVE_RED);
+                            if let Some(notice) = health.notice {
+                                mgmt_note(body, i18n::tr(notice));
+                            }
+                            let reset_label = t!("Reset quarantine & retry");
+                            if mgmt_button(
+                                body,
+                                qa_id("decky-health-reset-detail").with(&plugin_name),
+                                icons::REFRESH,
+                                reset_label,
+                                "",
+                                true,
+                            ) && !blocked
+                            {
+                                return MainOutcome::ReviewQuarantine(plugin_name);
+                            }
+                        } else if health.crashes_in_window > 0 || health.rpc_timeouts_in_window > 0 {
+                            mgmt_status_card(
+                                body,
+                                &t!(
+                                    "Recent health faults: {crashes} crashes · {timeouts} RPC timeouts",
+                                    crashes = health.crashes_in_window,
+                                    timeouts = health.rpc_timeouts_in_window,
+                                ),
+                                SpPalette::DESTRUCTIVE_RED,
+                            );
+                        }
+                    }
+                    return match catalog.details(body, index) {
+                        Some(intent) if !blocked => MainOutcome::Intent(intent),
+                        _ => MainOutcome::None,
+                    };
+                }
+                let quarantined: Vec<String> = {
+                    let guard = lock_health_guard();
+                    guard
+                        .quarantined_plugins()
+                        .into_iter()
+                        .filter(|name| !is_npu_protected(name))
+                        .map(str::to_owned)
+                        .collect()
+                };
+                if !quarantined.is_empty() {
+                    mgmt_status_card(
+                        body,
                         &t!(
-                            "Recent health faults: {crashes} crashes · {timeouts} RPC timeouts",
-                            crashes = health.crashes_in_window,
-                            timeouts = health.rpc_timeouts_in_window,
+                            "Quarantined crash-loop plugins: {names}",
+                            names = quarantined.join(", "),
                         ),
                         SpPalette::DESTRUCTIVE_RED,
                     );
-                }
-            }
-            catalog.details(rows, index)
-        } else {
-            let quarantined: Vec<String> = {
-                let guard = lock_health_guard();
-                guard
-                    .quarantined_plugins()
-                    .into_iter()
-                    .filter(|name| !is_npu_protected(name))
-                    .map(str::to_owned)
-                    .collect()
-            };
-            if !quarantined.is_empty() {
-                mgmt_status_card(
-                    rows,
-                    &t!(
-                        "Quarantined crash-loop plugins: {names}",
-                        names = quarantined.join(", "),
-                    ),
-                    SpPalette::DESTRUCTIVE_RED,
-                );
-                for plugin_name in quarantined {
-                    let health = plugin_health(&plugin_name);
-                    mgmt_note(rows, &controls::quarantine_reason(health));
-                    let reset_label = t!("Reset quarantine: {name}", name = plugin_name);
-                    if mgmt_button(
-                        rows,
-                        qa_id("decky-health-reset-list").with(&plugin_name),
-                        icons::REFRESH,
-                        &reset_label,
-                        "",
-                        true,
-                    ) && !blocked
-                    {
-                        return Some(self.review_quarantine(plugin_name, ctx.cumulative_frame_nr()));
+                    for plugin_name in quarantined {
+                        let health = plugin_health(&plugin_name);
+                        mgmt_note(body, &controls::quarantine_reason(health));
+                        let reset_label = t!("Reset quarantine: {name}", name = plugin_name);
+                        if mgmt_button(
+                            body,
+                            qa_id("decky-health-reset-list").with(&plugin_name),
+                            icons::REFRESH,
+                            &reset_label,
+                            "",
+                            true,
+                        ) && !blocked
+                        {
+                            return MainOutcome::ReviewQuarantine(plugin_name);
+                        }
                     }
                 }
-            }
-            let installed_versions = installed_plugin_versions(self.catalog.as_ref());
-            let computed_updates = if self.store.updates_checked {
-                self.store
-                    .entries
-                    .as_deref()
-                    .map(|entries| staging::compute_available_updates(&installed_versions, entries))
-            } else {
-                None
-            };
-            let update_view = controls::UpdateCheckView {
-                checking: self.store.updates_checked && self.store.pending.is_some(),
-                failed: self.store.updates_checked && self.store.failed,
-                candidates: computed_updates.as_deref(),
-            };
-            let active_app = active_app_for(f, &ctx);
-            let launch_options = super::context::read_launch_options(f, active_app);
-            let overlap = controls::OverlapContext {
-                launch_options: launch_options.as_deref(),
-                armada_tweaks_active: self.armada_tweaks_active,
-            };
-            if self.notice == Notice::ReadbackMismatch && let Some(receipt) = &self.readback_mismatch {
-                controls::show_live_mismatch(rows, receipt);
-            }
-            let (notice, disk_only) = self.stage_receipt.list_notice(self.notice);
-            if let Some(message) = disk_only {
-                mgmt_status_card(rows, message, SpPalette::DESTRUCTIVE_RED);
-                if matches!(self.notice, Notice::StageApplied {
-                    grants: staging::GrantInvalidation::Incomplete { .. } | staging::GrantInvalidation::DeferredNoOwner, ..
-                }) {
-                    mgmt_note(rows, t!("Plugin package updated, but some saved permissions still need cleanup. Refresh Saved permissions."));
-                }
-            }
-            let list_intent = controls::list(
-                rows,
-                notice,
-                self.refresh_error,
-                self.catalog.as_ref(),
-                owner.is_some(),
-                update_view,
-                overlap,
-            );
-            if let Some(controls::Intent::StageStoreUpdate(idx)) = list_intent {
-                if !blocked
-                    && let Some(candidate) = computed_updates.as_ref().and_then(|u| u.get(idx))
+                let installed_versions = installed_plugin_versions(self.catalog.as_ref());
+                let computed_updates = if self.store.updates_checked {
+                    self.store
+                        .entries
+                        .as_deref()
+                        .map(|entries| staging::compute_available_updates(&installed_versions, entries))
+                } else {
+                    None
+                };
+                let update_view = controls::UpdateCheckView {
+                    checking: self.store.updates_checked && self.store.pending.is_some(),
+                    failed: self.store.updates_checked && self.store.failed,
+                    candidates: computed_updates.as_deref(),
+                };
+                let active_app = active_app_for(f, &ctx);
+                let launch_options = super::context::read_launch_options(f, active_app);
+                let overlap = controls::OverlapContext {
+                    launch_options: launch_options.as_deref(),
+                    armada_tweaks_active: self.armada_tweaks_active,
+                };
+                if self.notice == Notice::ReadbackMismatch
+                    && let Some(receipt) = &self.readback_mismatch
                 {
-                    self.launch_stage_store_entry(f, ctx, candidate.available.clone());
-                    return Some(Navigation::Focus(BACK));
+                    controls::show_live_mismatch(body, receipt);
                 }
-                return None;
+                let (notice, disk_only) = self.stage_receipt.list_notice(self.notice);
+                if let Some(message) = disk_only {
+                    mgmt_status_card(body, message, SpPalette::DESTRUCTIVE_RED);
+                    if matches!(
+                        self.notice,
+                        Notice::StageApplied {
+                            grants: staging::GrantInvalidation::Incomplete { .. }
+                                | staging::GrantInvalidation::DeferredNoOwner,
+                            ..
+                        }
+                    ) {
+                        mgmt_note(
+                            body,
+                            t!("Plugin package updated, but some saved permissions still need cleanup. Refresh Saved permissions."),
+                        );
+                    }
+                }
+                let list_intent = controls::list(
+                    body,
+                    notice,
+                    self.refresh_error,
+                    self.catalog.as_ref(),
+                    owner.is_some(),
+                    update_view,
+                    overlap,
+                );
+                if blocked {
+                    return MainOutcome::None;
+                }
+                match list_intent {
+                    Some(controls::Intent::StageStoreUpdate(idx)) => computed_updates
+                        .as_ref()
+                        .and_then(|u| u.get(idx))
+                        .map_or(MainOutcome::None, |c| MainOutcome::StageStoreEntry(c.available.clone())),
+                    Some(intent) => MainOutcome::Intent(intent),
+                    None => MainOutcome::None,
+                }
+            },
+        );
+        let intent = match main_outcome {
+            MainOutcome::Back => return Some(Navigation::Back),
+            MainOutcome::ReviewQuarantine(name) => {
+                return Some(self.review_quarantine(name, ctx.cumulative_frame_nr()));
             }
-            list_intent
+            MainOutcome::StageStoreEntry(entry) => {
+                self.launch_stage_store_entry(f, ctx, entry);
+                return Some(Navigation::Focus(BACK));
+            }
+            MainOutcome::Intent(intent) => intent,
+            MainOutcome::None => return None,
         };
-        if blocked {
-            return None;
-        }
-        match intent? {
+        match intent {
             controls::Intent::Refresh => self.launch_refresh(f, ctx),
             controls::Intent::Grants => {
                 if owner.is_some() {
@@ -4547,5 +4764,86 @@ mod health_and_rollback_tests {
         assert!(is_npu_protected("odin3-npu-power"));
         assert!(is_npu_protected("Odin3 NPU Power 0.1.1"));
         assert!(!is_npu_protected("Alpha"));
+    }
+
+    #[test]
+    fn w94_re2_management_direct_store_roundtrip_and_sticky_48px_header() {
+        use crate::bigpicture::{
+            focus::{Focus, Place},
+            steam_skin_switch::ActiveSkin,
+        };
+
+        // 1. Direct Store entry from root Store icon opens StoreBrowser and Back pops
+        //    directly back to root picker restoring focus on decky-store.
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        section.focus.current = Some(qa_id("decky-store"));
+        section.scroll.pos = 42.0;
+        page.open_store(&mut section);
+        assert!(page.is_open());
+        assert_eq!(page.qa_telemetry().route, ManagementRouteStage::StoreBrowser);
+        assert_eq!(section.focus.current, Some(qa_id(BACK)));
+        assert!(page.back(&mut section));
+        assert!(!page.is_open());
+        assert_eq!(section.focus.current, Some(qa_id("decky-store")));
+        assert_eq!(section.scroll.pos, 42.0);
+
+        // 2. Store opened from inside Manage plugins returns to Manage plugins list.
+        let mut section2 = SectionState::default();
+        section2.focus.current = Some(qa_id("decky-manage"));
+        page.open(&mut section2);
+        page.store.open_fresh();
+        assert_eq!(page.qa_telemetry().route, ManagementRouteStage::StoreBrowser);
+        assert!(page.back(&mut section2));
+        assert!(page.is_open());
+        assert_eq!(page.qa_telemetry().route, ManagementRouteStage::CatalogList);
+        assert_eq!(section2.focus.current, Some(qa_id("decky-manage-install-store")));
+        assert!(page.back(&mut section2));
+        assert!(!page.is_open());
+
+        // 3. Unified sticky 48px management header in SteamGameMode stays pinned at
+        //    viewport.top() with compact 40px left back button and zero bottom hairline.
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        for font in [w::font(16.0), w::font_medium(16.0), w::font_bold(20.0)] {
+            fonts.families.insert(font.family, fallback.clone());
+        }
+        ctx.set_fonts(fonts);
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+        });
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 720.0));
+        let theme = ui::Theme::default();
+        let mut focus = Focus::default();
+        focus.current = Some(qa_id(BACK));
+        let mut body_clip_top = 0.0_f32;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            focus.begin_drawer(ui, None, false, |_| false, false);
+            let mut rows = DrawerRows {
+                ui,
+                theme: &theme,
+                focus: &mut focus,
+                clip: viewport,
+                span: viewport.x_range().shrink(16.0),
+                y: -96.0,
+                s: 1.0,
+                active: true,
+                place: Place::Page,
+                open_style: true,
+            };
+            with_mgmt_header(&mut rows, "w94-mgmt-test", t!("Manage plugins"), t!("Back to plugins"), &[], |body, _, _| {
+                body_clip_top = body.clip.top();
+            });
+        });
+        out.textures_delta.clear();
+        let back_rect = ctx.read_response(qa_id(BACK)).expect("mgmt sticky back").interact_rect;
+        assert!((back_rect.top() - viewport.top()).abs() < 0.5, "management header must stick at viewport.top()");
+        assert!((back_rect.width() - 40.0).abs() < 0.5, "management back button must be compact 40px");
+        assert!((body_clip_top - super::super::STEAM_DECKY_HEADER_TOTAL).abs() < 0.5);
+        assert!(!out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            egui::Shape::LineSegment { stroke, .. } if stroke.color == SpPalette::FIELD_SEPARATOR
+        )));
     }
 }

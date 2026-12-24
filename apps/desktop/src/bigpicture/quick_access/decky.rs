@@ -158,6 +158,7 @@ struct Snapshot {
 pub(super) enum Navigation {
     Open(usize),
     Manage,
+    Store,
     Focus(&'static str),
     Back,
     Reconnect,
@@ -734,24 +735,54 @@ impl Panel {
         }
         if self.pending.is_some() || self.snapshot.is_none() {
             if steam_picker {
-                let _ = steam_decky_root_header(rows, false, 0, false, true);
-                let has_cached = self
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|s| context_ready && !s.local.unavailable && !s.local.plugins.is_empty());
-                if !has_cached {
-                    rows.note(t!("Checking installed plugins and Decky Loader…"));
-                }
-            } else {
-                rows.heading(t!("Decky"));
-                rows.note(t!("Checking installed plugins and Decky Loader…"));
+                let actions = [SteamHeaderAction {
+                    id: qa_id("decky-refresh"),
+                    glyph: icons::REFRESH,
+                    tooltip: t!("Refresh"),
+                    dimmed: true,
+                    warning_dot: false,
+                }];
+                let spec = SteamDeckyHeaderSpec {
+                    back_id: None,
+                    title: t!("Decky"),
+                    pill: "",
+                    actions: &actions,
+                };
+                return with_steam_decky_header(rows, "decky-root-loading", spec, |body, _| {
+                    let mut opened = None;
+                    let mut visible_count = 0usize;
+                    if let Some(snapshot) = self.snapshot.as_ref()
+                        && context_ready
+                        && !snapshot.local.unavailable
+                    {
+                        for (i, plugin) in snapshot.local.plugins.iter().enumerate() {
+                            if plugin.status == Status::Disabled {
+                                continue;
+                            }
+                            visible_count += 1;
+                            if plugin_row(body, plugin, true, self.row_cache.entry(plugin_id(plugin)).or_default())
+                                && !returning
+                                && opened.is_none()
+                            {
+                                self.bound = Some(current);
+                                opened = Some(Navigation::Open(i));
+                            }
+                        }
+                    }
+                    if visible_count == 0 {
+                        body.note(t!("Checking installed plugins and Decky Loader…"));
+                    }
+                    opened
+                });
             }
+            rows.heading(t!("Decky"));
+            rows.note(t!("Checking installed plugins and Decky Loader…"));
             if let Some(snapshot) = self.snapshot.as_ref()
                 && context_ready
                 && !snapshot.local.unavailable
             {
                 for (i, plugin) in snapshot.local.plugins.iter().enumerate() {
-                    if plugin_row(rows, plugin, steam_picker, self.row_cache.entry(plugin_id(plugin)).or_default()) && !returning {
+                    if plugin_row(rows, plugin, false, self.row_cache.entry(plugin_id(plugin)).or_default()) && !returning {
                         self.bound = Some(current);
                         return Some(Navigation::Open(i));
                     }
@@ -819,6 +850,10 @@ impl Panel {
             PickerAction::Manage => {
                 self.bound = Some(current);
                 Some(Navigation::Manage)
+            }
+            PickerAction::Store => {
+                self.bound = Some(current);
+                Some(Navigation::Store)
             }
             PickerAction::Open(i) => {
                 self.bound = Some(current);
@@ -1036,7 +1071,7 @@ impl Panel {
 
     pub(super) fn navigate(&mut self, action: Navigation, section: &mut SectionState) {
         match action {
-            Navigation::Manage => {
+            Navigation::Manage | Navigation::Store => {
                 if self.host.is_none()
                     && self.pending.is_none()
                     && !self.fixture
@@ -1050,7 +1085,11 @@ impl Panel {
                         self.tech_review = None;
                         self.bound = None;
                     }
-                    self.management.open(section);
+                    if matches!(action, Navigation::Store) {
+                        self.management.open_store(section);
+                    } else {
+                        self.management.open(section);
+                    }
                 }
             }
             Navigation::Open(i) => {
@@ -1188,23 +1227,48 @@ fn status_label(status: Status) -> &'static str {
     }
 }
 
-const STEAM_DECKY_ROOT_HEADER_HEIGHT: f32 = 44.0;
-const STEAM_DECKY_ROOT_HEADER_GAP: f32 = 4.0;
+pub(super) const STEAM_DECKY_HEADER_HEIGHT: f32 = 44.0;
+pub(super) const STEAM_DECKY_HEADER_PAD: f32 = 4.0;
+pub(super) const STEAM_DECKY_HEADER_TOTAL: f32 = STEAM_DECKY_HEADER_HEIGHT + STEAM_DECKY_HEADER_PAD;
+const STEAM_HEADER_BTN_WIDTH: f32 = 40.0;
+const STEAM_HEADER_BTN_HEIGHT: f32 = 28.0;
+const STEAM_HEADER_BTN_GAP: f32 = 10.0;
+const STEAM_HEADER_WARN_DOT_DIAMETER: f32 = 6.0;
+const STEAM_PLUGIN_ROW_HEIGHT: f32 = 46.0;
+const STEAM_PLUGIN_ROW_GAP: f32 = 4.0;
+const STEAM_MUTED_FOOTER_COLOR: egui::Color32 = egui::Color32::from_rgb(0x8b, 0x92, 0x9a);
+
+#[derive(Clone, Copy)]
+pub(super) struct SteamHeaderAction<'a> {
+    pub id: Id,
+    pub glyph: &'a str,
+    pub tooltip: &'a str,
+    pub dimmed: bool,
+    pub warning_dot: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SteamDeckyHeaderSpec<'a> {
+    pub back_id: Option<Id>,
+    pub title: &'a str,
+    pub pill: &'a str,
+    pub actions: &'a [SteamHeaderAction<'a>],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SteamHeaderOutcome {
+    pub back_activated: bool,
+    pub action_activated: Option<usize>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PickerAction {
     None,
     Refresh,
     Reconnect,
+    Store,
     Manage,
     Open(usize),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RootHeaderAction {
-    None,
-    Refresh,
-    Manage,
 }
 
 fn should_surface_status_toast(msg: &str) -> bool {
@@ -1233,128 +1297,336 @@ fn count_root_warning_notices(
         .count()
 }
 
-fn steam_decky_root_header(
-    rows: &mut DrawerRows<'_>,
-    can_manage: bool,
-    badge_count: usize,
-    has_warning: bool,
-    loading: bool,
-) -> RootHeaderAction {
-    let s = rows.s;
-    let bar = egui::Rect::from_min_size(
-        egui::pos2(rows.span.min, rows.y),
-        vec2(rows.span.span().max(1.0), STEAM_DECKY_ROOT_HEADER_HEIGHT * s),
-    );
-    rows.y = bar.bottom() + STEAM_DECKY_ROOT_HEADER_GAP * s;
+fn hidden_plugins_footer_label(count: usize) -> String {
+    match i18n::language() {
+        i18n::Lang::SimplifiedChinese => format!("{count} 个插件已隐藏"),
+        i18n::Lang::Russian => format!("Скрыто плагинов: {count}"),
+        i18n::Lang::French => {
+            if count == 1 {
+                "1 plugin masqué".to_owned()
+            } else {
+                format!("{count} plugins masqués")
+            }
+        }
+        i18n::Lang::Spanish => {
+            if count == 1 {
+                "1 complemento oculto".to_owned()
+            } else {
+                format!("{count} complementos ocultos")
+            }
+        }
+        i18n::Lang::English => {
+            if count == 1 {
+                "1 plugin hidden".to_owned()
+            } else {
+                format!("{count} plugins hidden")
+            }
+        }
+    }
+}
 
-    let palette = crate::bigpicture::steam_skin_panels::SteamSkinPalette::steam_deck_dark();
-    let btn_w = (40.0 * s).min((bar.width() * 0.28).max(24.0 * s));
-    let gap = 6.0 * s;
-    let (refresh_rect, manage_rect) = if can_manage {
-        let manage = egui::Rect::from_min_max(
-            egui::pos2(bar.right() - btn_w, bar.top()),
-            egui::pos2(bar.right(), bar.bottom()),
-        );
-        let refresh = egui::Rect::from_min_max(
-            egui::pos2((manage.left() - gap - btn_w).max(bar.left()), bar.top()),
-            egui::pos2((manage.left() - gap).max(bar.left()), bar.bottom()),
-        );
-        (refresh, Some(manage))
+fn disabled_plugins_footer_label(count: usize) -> String {
+    match i18n::language() {
+        i18n::Lang::SimplifiedChinese => format!("{count} 个插件已禁用"),
+        i18n::Lang::Russian => format!("Отключено плагинов: {count}"),
+        i18n::Lang::French => {
+            if count == 1 {
+                "1 plugin désactivé".to_owned()
+            } else {
+                format!("{count} plugins désactivés")
+            }
+        }
+        i18n::Lang::Spanish => {
+            if count == 1 {
+                "1 complemento desactivado".to_owned()
+            } else {
+                format!("{count} complementos desactivados")
+            }
+        }
+        i18n::Lang::English => {
+            if count == 1 {
+                "1 plugin disabled".to_owned()
+            } else {
+                format!("{count} plugins disabled")
+            }
+        }
+    }
+}
+
+/// Paint the unified sticky 48px SteamOS Decky header (`44px` content + `4px`
+/// pad, `#0e141b` bg, zero 1px hard bottom hairline) pinned at `viewport.top()`,
+/// then run `body` inside an independently clipped child `DrawerRows` below the
+/// header while preserving unpinned content height for the outer QAM scroller.
+pub(super) fn with_steam_decky_header<T>(
+    rows: &mut DrawerRows<'_>,
+    ui_id_salt: &str,
+    spec: SteamDeckyHeaderSpec<'_>,
+    body: impl FnOnce(&mut DrawerRows<'_>, SteamHeaderOutcome) -> T,
+) -> T {
+    let s = rows.s;
+    let viewport = rows.clip.intersect(rows.ui.clip_rect());
+    let header_y = if viewport.is_positive() {
+        rows.y.max(viewport.top())
     } else {
-        let refresh = egui::Rect::from_min_max(
-            egui::pos2(bar.right() - btn_w, bar.top()),
-            egui::pos2(bar.right(), bar.bottom()),
-        );
-        (refresh, None)
+        rows.y
     };
+    let header_h = (STEAM_DECKY_HEADER_HEIGHT * s).max(paint::MIN_HIT_TARGET_PX);
+    let pad_h = STEAM_DECKY_HEADER_PAD * s;
+    let total_h = header_h + pad_h;
+    let header_bottom = header_y + total_h;
+
+    let full_x = if viewport.is_positive() && viewport.width() >= rows.span.span() {
+        viewport.x_range()
+    } else {
+        rows.span
+    };
+    let bar = egui::Rect::from_min_size(
+        egui::pos2(rows.span.min, header_y),
+        vec2(rows.span.span().max(1.0), header_h),
+    );
+    let backdrop = egui::Rect::from_min_max(
+        egui::pos2(
+            full_x.min,
+            if viewport.is_positive() { viewport.top().min(header_y) } else { header_y },
+        ),
+        egui::pos2(full_x.max, header_bottom),
+    );
+
+    let header_visible = !viewport.is_positive() || backdrop.intersects(viewport);
+    if header_visible {
+        rows.ui.painter().rect_filled(
+            backdrop,
+            egui::CornerRadius::ZERO,
+            renderer::presentation::STEAM_CANVAS_BG,
+        );
+    }
 
     let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
-    let refresh_hit = rows.focus.item(rows.ui, qa_id("decky-refresh"), refresh_rect, clip, rows.place);
-    if let Some(resp) = refresh_hit.response {
-        resp.on_hover_text(t!("Refresh"));
-    }
-    let manage_hit = manage_rect.map(|rect| {
-        let mut hit = rows.focus.item(rows.ui, qa_id("decky-manage"), rect, clip, rows.place);
-        if let Some(resp) = hit.response.take() {
-            resp.on_hover_text(t!("Manage plugins"));
-        }
-        (rect, hit)
-    });
+    let palette = crate::bigpicture::steam_skin_panels::SteamSkinPalette::steam_deck_dark();
+    let btn_count = spec.actions.len() + usize::from(spec.back_id.is_some());
+    let btn_w = if btn_count > 0 {
+        (STEAM_HEADER_BTN_WIDTH * s).min((bar.width() / (btn_count as f32 + 1.5)).max(24.0 * s))
+    } else {
+        STEAM_HEADER_BTN_WIDTH * s
+    };
+    let btn_h = (STEAM_HEADER_BTN_HEIGHT * s).min((header_h - 4.0 * s).max(20.0 * s));
+    let gap = (STEAM_HEADER_BTN_GAP * s).min((bar.width() * 0.04).max(4.0 * s));
 
-    if bar.intersects(rows.clip) {
+    let paint_icon_btn = |p: &egui::Painter, hit_rect: egui::Rect, glow: f32, glyph: &str, dimmed: bool, warn_dot: bool| {
+        let vis = egui::Rect::from_center_size(hit_rect.center(), vec2(btn_w, btn_h));
+        let idle_bg = renderer::presentation::STEAM_SURFACE_BG;
+        let idle_fg = if dimmed { palette.text_secondary } else { palette.text_primary };
+        p.rect_filled(vis, paint::radius(3.0 * s), w::mix(idle_bg, palette.focus_fill, glow));
+        p.text(
+            vis.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            w::font(16.0 * s),
+            w::mix(idle_fg, palette.focus_text, glow),
+        );
+        if warn_dot {
+            let radius = STEAM_HEADER_WARN_DOT_DIAMETER * 0.5 * s;
+            let dot_center = egui::pos2(vis.right() - radius - 1.0 * s, vis.top() + radius + 1.0 * s);
+            p.circle_filled(dot_center, radius, crate::bigpicture::steam_skin::SpPalette::AMBER);
+        }
+    };
+
+    let mut title_left = bar.left();
+    let mut back_activated = false;
+    if let Some(back_id) = spec.back_id {
+        let back_rect = egui::Rect::from_min_size(bar.min, vec2(btn_w, header_h));
+        let hit = rows.focus.item(rows.ui, back_id, back_rect, clip, rows.place);
+        if hit.focused {
+            rows.focus.hide_ring();
+        }
+        if let Some(resp) = hit.response {
+            resp.on_hover_text(t!("Back"));
+        }
+        if header_visible && bar.intersects(rows.clip) {
+            paint_icon_btn(rows.ui.painter(), back_rect, hit.glow, icons::ARROW_LEFT, false, false);
+        }
+        back_activated = hit.activated;
+        title_left = back_rect.right() + gap;
+    }
+
+    let mut action_activated = None;
+    let total_actions_w = if spec.actions.is_empty() {
+        0.0
+    } else {
+        spec.actions.len() as f32 * btn_w + (spec.actions.len().saturating_sub(1) as f32) * gap
+    };
+    let actions_start_x = (bar.right() - total_actions_w).max(title_left);
+    for (idx, act) in spec.actions.iter().enumerate() {
+        let x = actions_start_x + idx as f32 * (btn_w + gap);
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(x, bar.top()),
+            egui::pos2((x + btn_w).min(bar.right()), bar.bottom()),
+        );
+        let hit = rows.focus.item(rows.ui, act.id, rect, clip, rows.place);
+        if hit.focused {
+            rows.focus.hide_ring();
+        }
+        if let Some(resp) = hit.response
+            && !act.tooltip.is_empty()
+        {
+            resp.on_hover_text(act.tooltip);
+        }
+        if header_visible && bar.intersects(rows.clip) {
+            paint_icon_btn(rows.ui.painter(), rect, hit.glow, act.glyph, act.dimmed, act.warning_dot);
+        }
+        if hit.activated && action_activated.is_none() {
+            action_activated = Some(idx);
+        }
+    }
+
+    let mut title_right = if spec.actions.is_empty() {
+        bar.right()
+    } else {
+        (actions_start_x - gap).max(title_left)
+    };
+    if header_visible && bar.intersects(rows.clip) {
         let p = rows.ui.painter();
-        let title_max_w = (refresh_rect.left() - bar.left() - 8.0 * s).max(1.0);
+        if !spec.pill.is_empty() && title_right > title_left + 48.0 * s {
+            let pill_font = w::font_medium(12.0 * s);
+            let max_pill_text = ((title_right - title_left) * 0.36).max(24.0 * s);
+            let text_w = paint::text_width(p, spec.pill, pill_font.clone()).min(max_pill_text);
+            let pill_pad_x = 8.0 * s;
+            let pill_w = text_w + pill_pad_x * 2.0;
+            let pill_h = (22.0 * s).min(header_h - 8.0 * s);
+            let pill_rect = egui::Rect::from_min_size(
+                egui::pos2(title_right - pill_w, bar.center().y - pill_h * 0.5),
+                vec2(pill_w, pill_h),
+            );
+            p.rect_filled(pill_rect, paint::radius(3.0 * s), renderer::presentation::STEAM_SURFACE_BG);
+            paint::line(
+                p,
+                pill_rect.center(),
+                Align2::CENTER_CENTER,
+                spec.pill,
+                pill_font,
+                STEAM_MUTED_FOOTER_COLOR,
+                text_w,
+            );
+            title_right = (pill_rect.left() - 8.0 * s).max(title_left);
+        }
+        let title_font = if spec.back_id.is_none() {
+            w::font_bold(21.0 * s)
+        } else {
+            w::font_bold(20.0 * s)
+        };
+        let title_max_w = (title_right - title_left).max(1.0);
         paint::line(
             p,
-            egui::pos2(bar.left() + 2.0 * s, bar.center().y),
+            egui::pos2(title_left, bar.center().y),
             Align2::LEFT_CENTER,
-            t!("Decky"),
-            w::font_semibold(18.0 * s),
+            spec.title,
+            title_font,
             palette.text_primary,
             title_max_w,
         );
+    }
 
-        let paint_icon_btn = |rect: egui::Rect, glow: f32, glyph: &str, dimmed: bool| {
-            let vis = egui::Rect::from_center_size(
-                rect.center(),
-                vec2(
-                    (rect.width() - 4.0 * s).max(20.0 * s),
-                    (rect.height() - 8.0 * s).max(20.0 * s),
-                ),
-            );
-            let idle_bg = egui::Color32::from_white_alpha(12);
-            let idle_fg = if dimmed { palette.text_secondary } else { palette.text_primary };
-            p.rect_filled(vis, paint::radius(4.0 * s), w::mix(idle_bg, palette.focus_fill, glow));
-            p.text(
-                vis.center(),
-                Align2::CENTER_CENTER,
-                glyph,
-                w::font(18.0 * s),
-                w::mix(idle_fg, palette.focus_text, glow),
-            );
-            vis
-        };
+    let body_y = rows.y + total_h;
+    let mut body_clip = if viewport.is_positive() {
+        viewport
+    } else {
+        rows.clip
+    };
+    if body_clip.is_positive() {
+        body_clip.min.y = header_bottom.min(body_clip.bottom());
+    }
+    let mut body_ui = egui::Ui::new(
+        rows.ui.ctx().clone(),
+        rows.ui.scope_id().with(ui_id_salt),
+        egui::UiBuilder::new()
+            .max_rect(rows.ui.max_rect())
+            .layer_id(rows.ui.layer_id()),
+    );
+    body_ui.set_clip_rect(body_clip);
+    let mut body_rows = DrawerRows {
+        ui: &body_ui,
+        theme: rows.theme,
+        focus: &mut *rows.focus,
+        clip: body_clip,
+        span: rows.span,
+        y: body_y,
+        s: rows.s,
+        active: rows.active,
+        place: rows.place,
+        open_style: rows.open_style,
+    };
+    let outcome = SteamHeaderOutcome {
+        back_activated,
+        action_activated,
+    };
+    let result = body(&mut body_rows, outcome);
+    rows.y = body_rows.y;
+    result
+}
 
-        let _ = paint_icon_btn(refresh_rect, refresh_hit.glow, icons::REFRESH, loading);
-        if let Some((m_rect, ref m_hit)) = manage_hit {
-            let _ = paint_icon_btn(m_rect, m_hit.glow, icons::GEAR, false);
-            if badge_count > 0 {
-                let badge_bg = if has_warning {
-                    crate::bigpicture::steam_skin::SpPalette::AMBER
-                } else {
-                    palette.accent_blue
-                };
-                let badge_fg = if has_warning {
-                    egui::Color32::from_rgb(14, 20, 27)
-                } else {
-                    egui::Color32::WHITE
-                };
-                let label = if badge_count > 9 {
-                    "9+".to_owned()
-                } else {
-                    badge_count.to_string()
-                };
-                let radius = 7.0 * s;
-                let center = egui::pos2(bar.right() - radius, bar.top() + radius);
-                p.circle_filled(center, radius, badge_bg);
-                p.text(center, Align2::CENTER_CENTER, &label, w::font_bold(9.5 * s), badge_fg);
-            }
+fn steam_muted_footer_row(
+    rows: &mut DrawerRows<'_>,
+    id: Id,
+    icon: &str,
+    label: &str,
+    clickable: bool,
+) -> bool {
+    let s = rows.s;
+    let row_h = if clickable {
+        (36.0 * s).max(paint::MIN_HIT_TARGET_PX)
+    } else {
+        28.0 * s
+    };
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(rows.span.min, rows.y),
+        vec2(rows.span.span().max(1.0), row_h),
+    );
+    rows.y = rect.bottom() + 2.0 * s;
+
+    let (focused, activated) = if clickable {
+        let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
+        let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
+        if hit.focused {
+            rows.focus.hide_ring();
         }
+        (hit.focused, hit.activated)
+    } else {
+        (false, false)
+    };
 
-        let line_y = bar.bottom() - 0.5 * s;
-        p.line_segment(
-            [egui::pos2(bar.left(), line_y), egui::pos2(bar.right(), line_y)],
-            egui::Stroke::new(1.0 * s, crate::bigpicture::steam_skin::SpPalette::FIELD_SEPARATOR),
+    if rect.intersects(rows.clip) {
+        let p = rows.ui.painter();
+        let ink = if focused {
+            crate::bigpicture::steam_ui::modals::zoo::paint_zoo_focus_ring(
+                p,
+                rect,
+                crate::bigpicture::steam_ui::modals::zoo::ZooFocusStyle::WhiteInversionMenuRow,
+                s,
+            );
+            crate::bigpicture::steam_ui::modals::zoo::CONTEXT_MENU_FOCUSED_INK
+        } else {
+            STEAM_MUTED_FOOTER_COLOR
+        };
+        let pad_x = 12.0 * s;
+        p.text(
+            egui::pos2(rect.left() + pad_x + 7.0 * s, rect.center().y),
+            Align2::CENTER_CENTER,
+            icon,
+            w::font(14.0 * s),
+            ink,
+        );
+        let text_x = rect.left() + pad_x + 22.0 * s;
+        paint::line(
+            p,
+            egui::pos2(text_x, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            w::font(13.0 * s),
+            ink,
+            (rect.right() - pad_x - text_x).max(1.0),
         );
     }
-
-    if !loading && refresh_hit.activated {
-        RootHeaderAction::Refresh
-    } else if manage_hit.as_ref().is_some_and(|(_, hit)| hit.activated) {
-        RootHeaderAction::Manage
-    } else {
-        RootHeaderAction::None
-    }
+    activated
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1378,48 +1650,122 @@ fn render_picker_body(
         } else {
             0
         };
-        let badge_count = warning_count + installed.hidden_count;
-        match steam_decky_root_header(rows, can_manage, badge_count, warning_count > 0, false) {
-            RootHeaderAction::Refresh if !returning => return PickerAction::Refresh,
-            RootHeaderAction::Manage if !returning => return PickerAction::Manage,
-            _ => {}
-        }
-        if let Some(notice) = status_notice {
-            rows.note(notice);
-        }
-        if offer_reconnect && reconnect_button(rows, qa_id("decky-reconnect")) && !returning {
-            return PickerAction::Reconnect;
-        }
-        if installed.unavailable {
-            if runtime_ok {
-                rows.note(t!("Cannot read the local Decky plugins folder."));
+        let has_warning = warning_count > 0 || status_notice.is_some();
+        let refresh_action = SteamHeaderAction {
+            id: qa_id("decky-refresh"),
+            glyph: icons::REFRESH,
+            tooltip: t!("Refresh"),
+            dimmed: false,
+            warning_dot: false,
+        };
+        let manage_actions = [
+            refresh_action,
+            SteamHeaderAction {
+                id: qa_id("decky-store"),
+                glyph: icons::STORE,
+                tooltip: t!("Decky Store"),
+                dimmed: false,
+                warning_dot: false,
+            },
+            SteamHeaderAction {
+                id: qa_id("decky-manage"),
+                glyph: icons::GEAR,
+                tooltip: t!("Manage plugins"),
+                dimmed: false,
+                warning_dot: has_warning,
+            },
+        ];
+        let refresh_only = [refresh_action];
+        let spec = SteamDeckyHeaderSpec {
+            back_id: None,
+            title: t!("Decky"),
+            pill: "",
+            actions: if can_manage { &manage_actions } else { &refresh_only },
+        };
+        return with_steam_decky_header(rows, "decky-root-body", spec, |body, header| {
+            let mut action = match header.action_activated {
+                Some(0) if !returning => PickerAction::Refresh,
+                Some(1) if can_manage && !returning => PickerAction::Store,
+                Some(2) if can_manage && !returning => PickerAction::Manage,
+                _ => PickerAction::None,
+            };
+            let mut visible_count = 0usize;
+            let mut disabled_count = 0usize;
+            if context_ready && !installed.unavailable {
+                for (i, plugin) in installed.plugins.iter().enumerate() {
+                    if plugin.status == Status::Disabled {
+                        disabled_count += 1;
+                        continue;
+                    }
+                    visible_count += 1;
+                    if plugin_row(body, plugin, true, row_cache.entry(plugin_id(plugin)).or_default())
+                        && !returning
+                        && action == PickerAction::None
+                    {
+                        action = PickerAction::Open(i);
+                    }
+                }
             }
-        } else if installed.plugins.is_empty() && installed.unreadable == 0 {
-            rows.note(if runtime_ok {
-                t!("No plugins are visible.")
-            } else {
-                t!("No Decky plugins are installed.")
-            });
-        }
-        if installed.unreadable > 0 {
-            rows.note(&t!(
-                "Skipped unavailable or duplicate plugin entries: {n}",
-                n = installed.unreadable
-            ));
-        }
-        if installed.truncated {
-            rows.note(t!("Showing the first 256 plugins."));
-        }
-        if !context_ready {
-            rows.note(t!("Loading…"));
-            return PickerAction::None;
-        }
-        for (i, plugin) in installed.plugins.iter().enumerate() {
-            if plugin_row(rows, plugin, true, row_cache.entry(plugin_id(plugin)).or_default()) && !returning {
-                return PickerAction::Open(i);
+            if !context_ready {
+                body.note(t!("Loading…"));
+                return action;
             }
-        }
-        return PickerAction::None;
+            if visible_count == 0 && installed.hidden_count == 0 && disabled_count == 0 {
+                if installed.unavailable {
+                    if runtime_ok {
+                        body.note(t!("Cannot read the local Decky plugins folder."));
+                    }
+                } else if installed.unreadable == 0 {
+                    body.note(if runtime_ok {
+                        t!("No plugins are visible.")
+                    } else {
+                        t!("No Decky plugins are installed.")
+                    });
+                }
+            }
+            if installed.hidden_count > 0 || disabled_count > 0 {
+                body.y += 6.0 * body.s;
+            }
+            if installed.hidden_count > 0 {
+                let label = hidden_plugins_footer_label(installed.hidden_count);
+                if steam_muted_footer_row(body, qa_id("decky-hidden-footer"), icons::EYE_SLASH, &label, can_manage)
+                    && !returning
+                    && action == PickerAction::None
+                {
+                    action = PickerAction::Manage;
+                }
+            }
+            if disabled_count > 0 {
+                let label = disabled_plugins_footer_label(disabled_count);
+                if steam_muted_footer_row(body, qa_id("decky-disabled-footer"), icons::STOP, &label, can_manage)
+                    && !returning
+                    && action == PickerAction::None
+                {
+                    action = PickerAction::Manage;
+                }
+            }
+            if offer_reconnect
+                && reconnect_button(body, qa_id("decky-reconnect"))
+                && !returning
+                && action == PickerAction::None
+            {
+                action = PickerAction::Reconnect;
+            }
+            if let Some(notice) = status_notice {
+                let s = body.s;
+                let rect = paint::wrapped(
+                    body.ui.painter(),
+                    egui::pos2(body.span.min + 12.0 * s, body.y + 4.0 * s),
+                    notice,
+                    w::font(13.0 * s),
+                    STEAM_MUTED_FOOTER_COLOR,
+                    (body.span.span() - 24.0 * s).max(40.0),
+                    4,
+                );
+                body.y = rect.bottom() + 8.0 * s;
+            }
+            action
+        });
     }
 
     let loader_label = installed
@@ -1618,55 +1964,77 @@ struct RowMetrics {
     // Picker-only badge. Never substitute this for the fresh plugin_can_load
     // check that protects host creation, recovery and permission decisions.
     quarantined: Option<bool>,
-    height: Option<((u32, u32, &'static str), f32)>,
 }
 
 fn steam_plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, item: &mut RowMetrics) -> bool {
+    use crate::bigpicture::steam_skin::SpPalette;
+    use crate::bigpicture::steam_ui::modals::zoo;
+
     let s = rows.s;
-    let shape = (rows.span.span().to_bits(), s.to_bits(), i18n::language().steam_name());
-    let known = item.height.filter(|(k, _)| *k == shape).map(|(_, h)| h);
-    if rows.y > rows.clip.bottom() || known.is_some_and(|h| rows.y + h * s < rows.clip.top()) {
-        let r = rows.next_rect(known.unwrap_or(70.0));
-        return rows.tile(plugin_id(plugin), r).activated;
+    let row_h = (STEAM_PLUGIN_ROW_HEIGHT * s).max(paint::MIN_HIT_TARGET_PX);
+    let r = egui::Rect::from_min_size(
+        egui::pos2(rows.span.min, rows.y),
+        vec2(rows.span.span().max(1.0), row_h),
+    );
+    rows.y = r.bottom() + STEAM_PLUGIN_ROW_GAP * s;
+
+    let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
+    let hit = rows.focus.item(rows.ui, plugin_id(plugin), r, clip, rows.place);
+    if hit.focused {
+        rows.focus.hide_ring();
     }
-    let quarantined = *item.quarantined.get_or_insert_with(|| management::plugin_is_quarantined(&plugin.name));
-    let status = if quarantined { t!("Quarantined") } else { status_label(plugin.status) };
-    let status_color = if quarantined { rows.theme.danger } else if plugin.status == Status::Loaded {
-        rows.theme.accent
-    } else { rows.theme.text_dim };
-    let version = plugin.version.as_deref().unwrap_or_else(|| t!("Unknown"));
-    let text_width = (rows.span.span() - 75.0 * s).max(1.0);
-    let layout = |text: &str, font, color| {
-        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, text_width);
-        job.wrap.max_rows = 3;
-        job.wrap.break_anywhere = true;
-        rows.ui.painter().layout_job(job)
-    };
-    let title = layout(&plugin.name, w::font_semibold(20.0 * s), rows.theme.text);
-    let version = layout(version, w::font_medium(15.5 * s), rows.theme.text_dim);
-    let badge = layout(status, w::font_medium(15.5 * s), status_color);
-    let inline = version.rows.len() == 1 && badge.rows.len() == 1
-        && version.size().x + badge.size().x + 12.0 * s <= text_width;
-    let footer_height = if inline { version.size().y.max(badge.size().y) }
-        else { version.size().y + 3.0 * s + badge.size().y };
-    let height = (title.size().y + footer_height + 22.0 * s).max(70.0 * s);
-    item.height = Some((shape, height / s));
-    let r = rows.next_rect(height / s);
-    let hit = rows.tile(plugin_id(plugin), r);
     if r.intersects(rows.clip) {
         let p = rows.ui.painter();
-        p.text(r.left_center() + vec2(22.0 * s, 0.0), Align2::CENTER_CENTER, icons::PUZZLE,
-               w::font(22.0 * s), rows.theme.text);
-        p.text(r.right_center() - vec2(16.0 * s, 0.0), Align2::CENTER_CENTER, icons::CARET_RIGHT,
-               w::font(17.0 * s), rows.theme.text_dim);
-        let x = r.left() + 44.0 * s;
-        let y = r.center().y - (title.size().y + 4.0 * s + footer_height) * 0.5;
-        let footer = y + title.size().y + 4.0 * s;
-        let badge_pos = if inline { egui::pos2(x + text_width - badge.size().x, footer) }
-            else { egui::pos2(x, footer + version.size().y + 3.0 * s) };
-        p.galley(egui::pos2(x, y), title, rows.theme.text);
-        p.galley(egui::pos2(x, footer), version, rows.theme.text_dim);
-        p.galley(badge_pos, badge, status_color);
+        if hit.focused {
+            zoo::paint_zoo_focus_ring(p, r, zoo::ZooFocusStyle::WhiteInversionMenuRow, s);
+        } else {
+            p.rect_filled(r, egui::CornerRadius::ZERO, renderer::presentation::STEAM_SURFACE_BG);
+        }
+        let quarantined = *item.quarantined.get_or_insert_with(|| management::plugin_is_quarantined(&plugin.name));
+        let (ink, icon_ink, caret_ink) = if hit.focused {
+            (zoo::CONTEXT_MENU_FOCUSED_INK, zoo::CONTEXT_MENU_FOCUSED_INK, SpPalette::GREYNEUTRAL_6)
+        } else {
+            (SpPalette::HIGH_EMPHASIS, SpPalette::GREYNEUTRAL_11, SpPalette::GREYNEUTRAL_11)
+        };
+        let pad_x = 16.0 * s;
+        let cy = r.center().y;
+        p.text(
+            egui::pos2(r.left() + pad_x + 10.0 * s, cy),
+            Align2::CENTER_CENTER,
+            icons::PUZZLE,
+            w::font(18.0 * s),
+            icon_ink,
+        );
+        let chevron_x = r.right() - pad_x;
+        p.text(
+            egui::pos2(chevron_x - 5.0 * s, cy),
+            Align2::CENTER_CENTER,
+            icons::CARET_RIGHT,
+            w::font(14.0 * s),
+            caret_ink,
+        );
+        let mut text_right = chevron_x - 18.0 * s;
+        if quarantined {
+            let dot_r = 4.0 * s;
+            let dot_x = text_right - dot_r;
+            p.circle_filled(egui::pos2(dot_x, cy), dot_r, SpPalette::DESTRUCTIVE_RED);
+            text_right = dot_x - dot_r - 8.0 * s;
+        }
+        let text_x = r.left() + pad_x + 32.0 * s;
+        let font = if hit.focused {
+            w::font_semibold(16.5 * s)
+        } else {
+            w::font_medium(16.5 * s)
+        };
+        paint::line(
+            p,
+            egui::pos2(text_x, cy),
+            Align2::LEFT_CENTER,
+            &plugin.name,
+            font,
+            ink,
+            (text_right - text_x).max(1.0),
+        );
     }
     hit.activated
 }
@@ -4078,10 +4446,30 @@ mod tests {
                     span: size.x_range(), y: 0.0, s: scale, active: true, place: Place::Page, open_style: true };
                 assert!(!plugin_row(&mut rows, &plugin, true, &mut RowMetrics::default()));
             });
-            for label in [name, version] {
-                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
-                    egui::Shape::Text(t) if t.galley.text() == label && !t.galley.elided)));
-            }
+            // G2 (RE-2): Steam root picker renders compact single-row 46px flat rows
+            // with full unelided plugin name and no version/status clutter.
+            let hit = ctx.read_response(plugin_id(&plugin)).expect("steam plugin row").interact_rect;
+            assert!(
+                (hit.height() - (STEAM_PLUGIN_ROW_HEIGHT * scale).max(paint::MIN_HIT_TARGET_PX)).abs() < 0.5,
+                "expected 46px compact Steam plugin row at scale={scale}, got {}",
+                hit.height()
+            );
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.text() == name && !t.galley.elided)));
+            assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.text() == version || t.galley.text() == t!("Loaded"))));
+
+            // AuroraDefault retains full 70px two-line row with both name and version.
+            let out_aurora = ctx.run_ui(egui::RawInput { screen_rect: Some(size), ..Default::default() }, |ui| {
+                focus.begin_drawer(ui, None, false, |_| false, true);
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: size,
+                    span: size.x_range(), y: 0.0, s: scale, active: true, place: Place::Page, open_style: true };
+                assert!(!plugin_row(&mut rows, &plugin, false, &mut RowMetrics::default()));
+            });
+            assert!(out_aurora.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.text() == name)));
+            assert!(out_aurora.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.text() == version)));
         }
     }
 
@@ -5054,12 +5442,16 @@ mod tests {
             "Steam Decky root header advance must be <= 52px, got {header_height}"
         );
         let refresh_rect = ctx.read_response(qa_id("decky-refresh")).expect("refresh icon button").interact_rect;
+        let store_rect = ctx.read_response(qa_id("decky-store")).expect("store icon button").interact_rect;
         let manage_rect = ctx.read_response(qa_id("decky-manage")).expect("manage gear icon button").interact_rect;
         let vela_rect = ctx.read_response(plugin_id(&installed.plugins[0])).expect("first plugin row").interact_rect;
         assert!(refresh_rect.height() >= 44.0 && refresh_rect.height() <= 52.0);
+        assert!(store_rect.height() >= 44.0 && store_rect.height() <= 52.0);
         assert!(manage_rect.height() >= 44.0 && manage_rect.height() <= 52.0);
-        assert!(!refresh_rect.intersects(manage_rect));
+        assert!(!refresh_rect.intersects(store_rect));
+        assert!(!store_rect.intersects(manage_rect));
         assert!(vela_rect.top() <= 56.0, "first plugin must appear directly below compact bar");
+        assert!((vela_rect.height() - STEAM_PLUGIN_ROW_HEIGHT).abs() < 0.5);
 
         assert!(texts.iter().any(|t| t == t!("Decky")));
         assert!(texts.iter().any(|t| t == "Vela"));
@@ -5073,30 +5465,42 @@ mod tests {
             "双帧生成",
             "Manage plugins",
             "管理插件",
+            "1.0.0",
+            "Loaded",
+            "Not verified",
+            "4",
         ] {
             assert!(
-                !texts.iter().any(|t| t.contains(forbidden)),
+                !texts.iter().any(|t| t == forbidden || (forbidden.len() > 2 && t.contains(forbidden))),
                 "Steam Decky root must not render forbidden clutter '{forbidden}', got: {texts:?}"
             );
         }
 
-        // Controller focus traversal: decky-refresh -> decky-manage -> Vela -> Armada Control.
+        // Controller focus traversal: decky-refresh -> decky-store -> decky-manage -> Vela -> Armada Control -> hidden footer.
         focus.current = Some(qa_id("decky-refresh"));
         let (_, _, _) = draw(&mut focus, true, None, false);
+        let (_, _, _) = draw(&mut focus, true, Some(Dir::Down), false);
+        assert_eq!(focus.current, Some(qa_id("decky-store")));
         let (_, _, _) = draw(&mut focus, true, Some(Dir::Down), false);
         assert_eq!(focus.current, Some(qa_id("decky-manage")));
         let (_, _, _) = draw(&mut focus, true, Some(Dir::Down), false);
         assert_eq!(focus.current, Some(plugin_id(&installed.plugins[0])));
         let (_, _, _) = draw(&mut focus, true, Some(Dir::Down), false);
         assert_eq!(focus.current, Some(plugin_id(&installed.plugins[1])));
+        let (_, _, _) = draw(&mut focus, true, Some(Dir::Down), false);
+        assert_eq!(focus.current, Some(qa_id("decky-hidden-footer")));
 
-        // Activation semantics preserved for refresh icon, manage gear icon (D04.11), and plugin row.
+        // Activation semantics preserved for refresh, store, manage gear, plugin row, and hidden footer.
         focus.current = Some(qa_id("decky-refresh"));
         assert_eq!(draw(&mut focus, true, None, true).0, PickerAction::Refresh);
+        focus.current = Some(qa_id("decky-store"));
+        assert_eq!(draw(&mut focus, true, None, true).0, PickerAction::Store);
         focus.current = Some(qa_id("decky-manage"));
         assert_eq!(draw(&mut focus, true, None, true).0, PickerAction::Manage);
         focus.current = Some(plugin_id(&installed.plugins[0]));
         assert_eq!(draw(&mut focus, true, None, true).0, PickerAction::Open(0));
+        focus.current = Some(qa_id("decky-hidden-footer"));
+        assert_eq!(draw(&mut focus, true, None, true).0, PickerAction::Manage);
 
         // AuroraDefault retains full controls & loader version, while still suppressing the retired NPU blue card.
         let expected_loader = t!("Decky Loader {version}", version = "v3.3.1");
@@ -5107,6 +5511,147 @@ mod tests {
             !aurora_texts.iter().any(|t| t.contains("Odin3 NPU Power") || t.contains("/run/vela-npu/power/")),
             "retired Odin3 NPU Power blue card must not render in AuroraDefault root either"
         );
+    }
+
+    #[test]
+    fn w94_re2_decky_root_sticky_header_8_plugins_first_screen_and_muted_footer() {
+        use super::super::super::focus::{Focus, Place};
+        use client::perf_profile::{PluginConflictKind, PluginConflictNotice, PluginConflictSeverity};
+
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let mut plugins: Vec<Plugin> = (1..=8)
+                .map(|i| loaded_plugin(&format!("Odin Plugin {i}")))
+                .collect();
+            let mut disabled = loaded_plugin("Disabled Plugin");
+            disabled.status = Status::Disabled;
+            plugins.push(disabled);
+
+            let installed = Inventory {
+                version: Some("v3.3.1".into()),
+                loader_installed: true,
+                hidden_count: 1,
+                unreadable: 2,
+                plugins,
+                ..Default::default()
+            };
+            let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 640.0));
+            let theme = ui::Theme::default();
+            let ctx = wave10_test_context();
+            let mut focus = Focus::default();
+            let mut row_cache = std::collections::HashMap::new();
+
+            let run = |y_start: f32,
+                       warnings: &[PluginConflictNotice],
+                       status_notice: Option<&str>,
+                       focus: &mut Focus,
+                       row_cache: &mut std::collections::HashMap<Id, RowMetrics>| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                    focus.begin_drawer(ui, None, false, |_| false, false);
+                    let mut rows = DrawerRows {
+                        ui,
+                        theme: &theme,
+                        focus,
+                        clip: viewport,
+                        span: viewport.x_range().shrink(16.0),
+                        y: y_start,
+                        s: 1.0,
+                        active: true,
+                        place: Place::Page,
+                        open_style: true,
+                    };
+                    let _ = render_picker_body(
+                        &mut rows,
+                        &installed,
+                        true,
+                        false,
+                        status_notice,
+                        warnings,
+                        row_cache,
+                        true,
+                        true,
+                        false,
+                        true,
+                        false,
+                    );
+                });
+                out.textures_delta.clear();
+                out.shapes
+            };
+
+            // 1. No warnings + 1 hidden + 1 disabled + status_notice + unreadable:
+            //    - All 8 visible plugins fit cleanly in first screen (bottom <= 520px).
+            //    - status_notice / unreadable NEVER push first plugin row down.
+            //    - Disabled plugin is excluded from main rows and shown in bottom muted footer.
+            //    - Gear has NO amber dot when no warnings exist (status_notice == None).
+            let shapes = run(0.0, &[], None, &mut focus, &mut row_cache);
+            let first = ctx.read_response(plugin_id(&installed.plugins[0])).expect("plugin 1").interact_rect;
+            let eighth = ctx.read_response(plugin_id(&installed.plugins[7])).expect("plugin 8").interact_rect;
+            assert!((first.top() - STEAM_DECKY_HEADER_TOTAL).abs() < 0.5, "first plugin must start at y=48, got {}", first.top());
+            assert!(eighth.bottom() <= 520.0, "all 8 visible plugins must fit first screen, got bottom={}", eighth.bottom());
+            assert!(ctx.read_response(plugin_id(&installed.plugins[8])).is_none(), "disabled plugin must not render as main row");
+
+            let texts: Vec<String> = shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            }).collect();
+            assert!(texts.iter().any(|t| t == "1 个插件已隐藏"), "missing zh-CN hidden footer: {texts:?}");
+            assert!(texts.iter().any(|t| t == "1 个插件已禁用"), "missing zh-CN disabled footer: {texts:?}");
+            let hidden_rect = ctx.read_response(qa_id("decky-hidden-footer")).expect("hidden footer").interact_rect;
+            let disabled_rect = ctx.read_response(qa_id("decky-disabled-footer")).expect("disabled footer").interact_rect;
+            assert!(hidden_rect.top() >= eighth.bottom(), "hidden footer must sit below all visible plugins");
+            assert!(disabled_rect.top() >= hidden_rect.bottom(), "disabled footer must sit below hidden footer");
+
+            // No hard 1px FIELD_SEPARATOR bottom line under header.
+            assert!(
+                !shapes.iter().any(|s| matches!(
+                    &s.shape,
+                    egui::Shape::LineSegment { stroke, .. }
+                        if stroke.color == crate::bigpicture::steam_skin::SpPalette::FIELD_SEPARATOR
+                )),
+                "Steam Decky sticky header must not paint a hard 1px FIELD_SEPARATOR bottom line"
+            );
+            // No amber dot when there are zero warnings (hidden_count alone never adds a dot).
+            assert!(
+                !shapes.iter().any(|s| matches!(
+                    &s.shape,
+                    egui::Shape::Circle(c) if c.fill == crate::bigpicture::steam_skin::SpPalette::AMBER
+                )),
+                "Gear must not paint an amber dot when only hidden_count > 0 and warnings == 0"
+            );
+
+            // 2. With real warning + status_notice:
+            //    - Gear paints a 6px (radius=3.0) amber dot.
+            //    - status_notice NEVER pushes plugin 1 down below y=48!
+            let warning = [PluginConflictNotice {
+                kind: PluginConflictKind::DualFrameGen,
+                severity: PluginConflictSeverity::Warning,
+                plugins: vec!["Odin Plugin 1".into()],
+                armada_tweaks_active: false,
+            }];
+            let warn_shapes = run(0.0, &warning, Some(error_text(Failure::NoLoader)), &mut focus, &mut row_cache);
+            let first_with_notice = ctx.read_response(plugin_id(&installed.plugins[0])).expect("plugin 1").interact_rect;
+            assert!(
+                (first_with_notice.top() - STEAM_DECKY_HEADER_TOTAL).abs() < 0.5,
+                "status_notice must never push first plugin row down, got {}",
+                first_with_notice.top()
+            );
+            assert!(
+                warn_shapes.iter().any(|s| matches!(
+                    &s.shape,
+                    egui::Shape::Circle(c)
+                        if c.fill == crate::bigpicture::steam_skin::SpPalette::AMBER
+                            && (c.radius - 3.0).abs() < 0.25
+                )),
+                "Gear must paint a clean 6px (r=3px) amber dot when real warnings exist"
+            );
+
+            // 3. Sticky header remains pinned at viewport.top() == 0.0 when scrolled (-120px).
+            let _ = run(-120.0, &[], None, &mut focus, &mut row_cache);
+            let sticky_gear = ctx.read_response(qa_id("decky-manage")).expect("sticky gear").interact_rect;
+            let sticky_store = ctx.read_response(qa_id("decky-store")).expect("sticky store").interact_rect;
+            assert!((sticky_gear.top() - viewport.top()).abs() < 0.5, "header must stay sticky at viewport.top()");
+            assert!((sticky_store.top() - viewport.top()).abs() < 0.5, "store button must stay sticky at viewport.top()");
+        });
     }
 
     #[test]

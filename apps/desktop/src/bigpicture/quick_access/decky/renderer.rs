@@ -99,8 +99,8 @@ pub(super) mod presentation {
 
     /// Steam Game Mode QAM surface tokens (`sp.css`): `#23262e` elevated surface,
     /// `#0e141b` recessed canvas, `#1a9fff` active accent.
-    pub(super) const STEAM_SURFACE_BG: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
-    pub(super) const STEAM_CANVAS_BG: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+    pub(in super::super) const STEAM_SURFACE_BG: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
+    pub(in super::super) const STEAM_CANVAS_BG: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
     pub(super) const STEAM_BORDER: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
     pub(super) const STEAM_FOCUS_BORDER: Color32 = Color32::WHITE;
     pub(super) const STEAM_ACCENT: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
@@ -214,14 +214,14 @@ pub(super) mod presentation {
     /// Immediate visual loading/error fallback surface cache. Reuses the
     /// underlying pixel buffer across loading steps and releases it once the
     /// first live plugin frame paints.
-    pub(super) struct ViewPresentation {
+    pub(in super::super) struct ViewPresentation {
         phase: RenderPhase,
         fallback: Option<ColorImage>,
         fallback_key: Option<(RenderPhase, [usize; 2], bool)>,
     }
 
     impl ViewPresentation {
-        pub(super) const fn new() -> Self {
+        pub(in super::super) const fn new() -> Self {
             Self {
                 phase: RenderPhase::Loading { mounted: false, step: 0 },
                 fallback: None,
@@ -253,7 +253,7 @@ pub(super) mod presentation {
             self.phase = RenderPhase::Loading { mounted: false, step: 0 };
         }
 
-        pub(super) fn advance_loading(&mut self) {
+        pub(in super::super) fn advance_loading(&mut self) {
             if let RenderPhase::Loading { step, .. } = &mut self.phase {
                 *step = step.wrapping_add(1) % 8;
             }
@@ -267,7 +267,7 @@ pub(super) mod presentation {
 
         /// Skin-aware fallback surface (`#23262e` / `#0e141b` borderless canvas
         /// when `steam_skin` is active).
-        pub(super) fn fallback_image_for_skin(&mut self, size: [usize; 2], steam_skin: bool) -> Option<&ColorImage> {
+        pub(in super::super) fn fallback_image_for_skin(&mut self, size: [usize; 2], steam_skin: bool) -> Option<&ColorImage> {
             if self.phase == RenderPhase::Ready {
                 return None;
             }

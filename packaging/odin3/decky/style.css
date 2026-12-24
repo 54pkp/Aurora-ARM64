@@ -1,3 +1,11 @@
+/* Zero-border WebView root reset: prevent WebKitGTK default white flash & margins. */
+html, body, #root {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: #0e141b;
+  outline: none;
+}
 /* These rules apply only to Decky content, detached dialogs and the host toast. */
 #root:has(> .plugin-content) {
   position: fixed;
@@ -66,7 +74,7 @@
 .plugin-content, .dfl-layer, #toast, .aurora-toast, #root > [role=alert] {
   color: var(--decky-text, var(--gpSystemLightestGrey, #dcdedf));
   color-scheme: dark;
-  font: 17px/1.42 "Noto Sans CJK SC", "Noto Sans", "Microsoft YaHei", sans-serif;
+  font: 16px/1.42 "Noto Sans CJK SC", "Noto Sans", "Microsoft YaHei", sans-serif;
   overflow-wrap: anywhere;
   box-sizing: border-box;
   -webkit-user-select: none;
@@ -75,10 +83,10 @@
 #root > [role=alert] { background: var(--dfl-base); padding: 20px; }
 .plugin-content {
   height: 100%;
-  padding: 12px 18px 24px;
+  padding: 16px 16px 24px;
   overflow: hidden auto;
   overscroll-behavior: contain;
-  scroll-padding: 12px;
+  scroll-padding: 16px;
   background: var(--dfl-base);
   isolation: isolate;
 }
@@ -86,7 +94,7 @@
    Legacy direct mounts still use the scrollport padding above. */
 .plugin-content:has(> .plugin-content-body) { padding: 0; }
 .plugin-content-body {
-  padding: 12px 18px 24px;
+  padding: 16px 16px 24px;
   min-height: 100%;
   box-sizing: border-box;
 }
@@ -276,7 +284,7 @@
 :is(.plugin-content, .dfl-layer) :where(.dfl-marquee) { display: block; white-space: normal; overflow-wrap: anywhere; }
 :is(.plugin-content, .dfl-layer) :where(.dfl-tab-row) {
   position: sticky;
-  top: -12px;
+  top: -16px;
   z-index: 2;
   display: flex;
   gap: 6px;
