@@ -1245,6 +1245,18 @@ fn ladder(v: Option<&Value>) -> Vec<(u64, u64)> {
     nums.chunks(2).filter(|c| c.len() == 2).map(|c| (c[0], c[1])).collect()
 }
 
+// The ordered listing/home lookup already validated fees against this quote's
+// currency. Failure to load the optional order book must not discard a real
+// price overview and those fees (nor invent an order-book price).
+fn optional_histogram<T, E>(quote: &model::MarketPrice, result: Result<T, E>) -> Result<Option<T>, E> {
+    match result {
+        Ok(response) => Ok(Some(response)),
+        Err(_) if known_currency(quote.currency) && quote.fee_rules.is_some()
+            && quote.lowest.as_deref().is_some_and(|price| !price.trim().is_empty()) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32, country: &str, full: bool) -> Result<model::MarketPrice, String> {
     if !known_currency(currency) {
         return Err("Wallet currency unavailable.".into());
@@ -1300,7 +1312,7 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
     }
     if out.lowest_sell.is_none() {
         if let Some(id) = page.name_id {
-            let h: Value = http
+            let response = http
                 .get(format!("{COMMUNITY}/market/itemordershistogram"))
                 .query(&[
                     ("country", country.to_uppercase()),
@@ -1310,11 +1322,14 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
                     ("two_factor", "0".into()),
                 ])
                 .send()
-                .await
-                .map_err(|e| e.to_string())?
-                .json()
-                .await
-                .unwrap_or(Value::Null);
+                .await;
+            let h: Value = match optional_histogram(&out, response).map_err(|e| e.to_string())? {
+                Some(response) => response.json().await.unwrap_or(Value::Null),
+                None => {
+                    tracing::debug!("market histogram unavailable; preserving verified quote");
+                    Value::Null
+                }
+            };
             if matches_request(&h, currency) {
                 out.highest_buy = h.get("highest_buy_order").and_then(num);
                 out.lowest_sell = h.get("lowest_sell_order").and_then(num);
@@ -2701,6 +2716,33 @@ mod tests {
         std::sync::Arc::new(super::Web {
             http: crate::http(), me: 42, session_id: "synthetic-session".into(),
         })
+    }
+
+    #[test]
+    fn n0708_optional_histogram_failure_preserves_only_verified_quote() {
+        let rules = model::fees::Rules { minimum: 1, base: 0, percent: 0.05, game_default: 0.1 };
+        let verified = super::quote_wallet_rules(Ok((23, rules)), 23, true).unwrap();
+        let mut quote = model::MarketPrice { currency: 23, lowest: Some("synthetic-price".into()),
+            fee_rules: Some(verified), ..Default::default() };
+        let unavailable = || Err::<u32, _>("transport failed");
+        assert_eq!(super::optional_histogram(&quote, unavailable()), Ok(None));
+        assert_eq!(super::optional_histogram(&quote, Ok::<_, &str>(7)), Ok(Some(7)));
+        assert_eq!(quote.fee_rules, Some(rules));
+        assert!(quote.lowest_sell.is_none() && quote.highest_buy.is_none());
+
+        // Price only is not a verified fee quote; a fee-only result must
+        // still fail rather than inventing a price or enabling a shortcut.
+        quote.fee_rules = None;
+        assert_eq!(super::optional_histogram(&quote, unavailable()), Err("transport failed"));
+        quote.fee_rules = Some(rules);
+        quote.lowest = None;
+        quote.volume = Some(10);
+        assert_eq!(super::optional_histogram(&quote, unavailable()), Err("transport failed"));
+        quote.lowest = Some("  ".into());
+        assert_eq!(super::optional_histogram(&quote, unavailable()), Err("transport failed"));
+        quote.lowest = Some("synthetic-price".into());
+        quote.currency = 0;
+        assert_eq!(super::optional_histogram(&quote, unavailable()), Err("transport failed"));
     }
 
     #[tokio::test]
