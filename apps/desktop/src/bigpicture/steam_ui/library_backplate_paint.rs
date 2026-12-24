@@ -4,6 +4,7 @@
 mod library_controller_glyph_paint;
 
 use super::{SpPalette, glyphs, paint::GlyphFamily, primitives, w};
+use super::super::ui_motion::SteamFocusRingSample;
 use glyphs::{GlyphStyle, SteamGlyph};
 use egui::{
     Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Mesh, Painter,
@@ -262,9 +263,10 @@ pub(crate) fn paint_focus_glow(
         Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
 }
 
-pub(crate) fn paint_recent_focus_rim(p: &Painter, shown: Rect, unit: f32) {
+fn paint_recent_focus_rim(p: &Painter, shown: Rect, unit: f32, ring: SteamFocusRingSample) {
     p.rect_stroke(shown.expand(2.0 * unit), 0,
-        Stroke::new(2.0 * unit, Color32::from_white_alpha(153)), StrokeKind::Outside);
+        Stroke::new(ring.outline_width_px * unit,
+            Color32::from_white_alpha((ring.outline_alpha * 255.0).round() as u8)), StrokeKind::Outside);
 }
 
 pub(crate) fn paint_recent_date_strip(
@@ -357,6 +359,14 @@ pub(crate) fn paint_live_library_footer_glass(p: &Painter, bar: Rect) {
 }
 
 pub(crate) fn paint_library_footer_glass(p: &Painter, bar: Rect, sample_backdrop: bool) {
+    let dpr = p.pixels_per_point();
+    if !dpr.is_finite() || dpr <= 0.0 || !bar.is_finite() { return; }
+    // Both the existing blur marker and the wash begin on the first complete
+    // framebuffer row. Keep the one-physical-pixel edge on that same seam.
+    let top = (bar.top() * dpr - 1e-4).ceil() / dpr;
+    let bar = Rect::from_min_max(pos2(bar.left(), top), bar.max);
+    if !bar.is_positive() { return; }
+    let p = p.with_clip_rect(bar.intersect(p.clip_rect()));
     // BasicFooter: .5 black over the already-painted grid. Do not layer
     // the generic charcoal wash on top. The typed marker tells the
     // render-only CPU rasterizer to sample only the already-painted
@@ -369,7 +379,7 @@ pub(crate) fn paint_library_footer_glass(p: &Painter, bar: Rect, sample_backdrop
     }
     p.rect_filled(bar, 0, Color32::from_black_alpha(128));
     let mut edge = Mesh::default();
-    let h = bar.height().min(1.0);
+    let h = bar.height().min(1.0 / dpr);
     for (i, u) in [0.0, 0.25, 0.75, 1.0].into_iter().enumerate() {
         let x = bar.left() + bar.width() * u;
         let color = Color32::from_white_alpha(if i == 0 || i == 3 { 0 } else { 13 });
@@ -693,7 +703,7 @@ impl RecentBadgeState {
 
 pub(crate) struct RecentCardDecor<'a> {
     pub(crate) focused: bool,
-    pub(crate) show_rim: bool,
+    pub(crate) rim: Option<SteamFocusRingSample>,
     pub(crate) badges: RecentBadgeState,
     pub(crate) date: Option<&'a str>,
     pub(crate) reserve_date_strip: bool,
@@ -701,8 +711,8 @@ pub(crate) struct RecentCardDecor<'a> {
 
 pub(crate) fn paint_recent_card_decorations(p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>) {
     if !card.is_finite() || !card.is_positive() || !unit.is_finite() || unit <= 0.0 { return; }
-    if decor.focused && decor.show_rim {
-        paint_recent_focus_rim(p, card, unit);
+    if decor.focused && let Some(rim) = decor.rim {
+        paint_recent_focus_rim(p, card, unit, rim);
     }
     if decor.focused && let Some((shell, controller, steam_os)) = decor.badges.focused_layout(card, unit) {
         p.rect_filled(shell, (shell.height() / 2.).round() as u8, Color32::from_black_alpha(179));
@@ -814,6 +824,44 @@ mod tests {
             assert!(has_base);
             assert_eq!(markers, usize::from(sample));
         }
+    }
+
+    #[test]
+    fn library_focus_pulse_uses_stock_trough_and_reduced_motion_rest() {
+        use super::super::super::ui_motion::SteamFocusRingAnim;
+        let trough = SteamFocusRingAnim::at_elapsed(1.0, false);
+        let accessible = SteamFocusRingAnim::at_elapsed(1.0, true);
+        let idle = SteamFocusRingAnim::at_elapsed(3.0, false);
+        assert_eq!(trough.outline_width_px, 2.0);
+        assert!((trough.outline_alpha - 0.24).abs() < 1e-5 && trough.animating);
+        assert_eq!(accessible, idle);
+        assert_eq!(idle.outline_alpha, 0.6);
+        assert!(!idle.animating);
+    }
+
+    #[test]
+    fn fractional_footer_starts_at_first_complete_physical_row() {
+        let ctx = egui::Context::default();
+        let dpr = 1.42;
+        let screen = Rect::from_min_max(Pos2::ZERO, pos2(1920.0 / dpr, 1080.0 / dpr));
+        let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+        let mut out = ctx.run_ui(input, |ui| {
+            let bar = Rect::from_min_max(pos2(0.0, screen.bottom() - 41.5), screen.max);
+            paint_library_footer_glass(ui.painter(), bar, true);
+        });
+        out.textures_delta.clear();
+        let mark = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Callback(cb) if cb.callback.is::<FooterBackdrop>() => Some((cb.rect, s.clip_rect)),
+            _ => None,
+        }).unwrap();
+        assert!((mark.0.top() * dpr - 1022.0).abs() < 0.001);
+        assert!((mark.1.top() - mark.0.top()).abs() < 0.001);
+        assert!(mark.0.expand(0.001).contains_rect(mark.1));
+        let edge = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Mesh(mesh) => Some(mesh), _ => None,
+        }).unwrap();
+        assert!((edge.calc_bounds().height() * dpr - 1.0).abs() < 0.001);
     }
 
     #[test]

@@ -1974,9 +1974,19 @@ fn draw_capsule_grid(
                 paint_capsule_vector_badges(ui.painter(), shown, item, s,
                     badges.focused_right_reserve(painted, unit));
                 let date = timestamp(item_idx).map(|unix| format_recent_card_date(unix, today));
+                let rim = ready_material.map(|_| {
+                    let accessible = input.reduced_motion
+                        || input.gallery_contrast.unwrap_or_else(|| is_high_contrast_ctx(ui.ctx()));
+                    let sample = super::super::ui_motion::SteamFocusRingAnim::at_elapsed(
+                        (input.now - bp.focus.changed_at) as f32, accessible);
+                    if sample.animating {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(32));
+                    }
+                    sample
+                });
                 gallery_paint::paint_recent_card_decorations(ui.painter(), painted, unit,
                     gallery_paint::RecentCardDecor {
-                        focused: true, show_rim: ready_material.is_some(), badges,
+                        focused: true, rim, badges,
                         date: date.as_deref(), reserve_date_strip: false,
                     });
             } else {

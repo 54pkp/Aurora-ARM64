@@ -490,6 +490,15 @@ impl SteamFocusRingAnim {
         self.sample()
     }
 
+    /// Sample the same bounded Steam ring for a painter that already owns its focus clock.
+    pub(crate) fn at_elapsed(elapsed_secs: f32, reduced_motion: bool) -> SteamFocusRingSample {
+        Self {
+            elapsed_secs,
+            animating: elapsed_secs.is_finite() && elapsed_secs < FOCUS_RING_TOTAL_SECS,
+            reduced_motion,
+        }.sample()
+    }
+
     /// Sample the current `.FocusRing` visual parameters without advancing time.
     pub fn sample(&self) -> SteamFocusRingSample {
         if self.reduced_motion || !self.animating {

@@ -17,6 +17,9 @@ mod steam_skin;
 
 use atlas::TexturePixels;
 
+#[path = "../../../apps/desktop/src/bigpicture/ui_motion.rs"]
+#[allow(dead_code)]
+mod ui_motion;
 pub use capture_viewport::CaptureViewport;
 pub use fixture::{FixtureSet, FixtureTexture};
 pub use scene::Scene;

@@ -1127,14 +1127,26 @@ fn paint_bound_library(
             // new per-image shadow or color to the reference.
             paint_capsule_resting_shadow(p, rect, CornerRadius::ZERO, unit);
         }
-        gallery::paint_recent_card_art(p, rect, crate::fixture::id(slot), textures[slot].size(), index == 0);
         let focused = index == 0;
+        // The measured Installed/Recent grid now has the same continuous CSS
+        // geometry as live. Use the live equal-local-raster resting material
+        // rather than the generic artwork-only capture helper on these cells.
+        let painted_resting = if !focused && measured_grid.is_some() {
+            let [w, h] = textures[slot].size();
+            let cover = egui::load::SizedTexture::new(crate::fixture::id(slot), vec2(w as f32, h as f32));
+            library_material_paint::paint_resting_portrait(p, rect, cover, canvas.dpr)
+        } else { false };
+        if !painted_resting {
+            gallery::paint_recent_card_art(p, rect, crate::fixture::id(slot), textures[slot].size(), focused);
+        }
         if focused && captured.is_none() {
             p.rect_stroke(rect, 0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Outside);
         }
         let date = captured.and_then(|state| state.date_label(index, language));
         gallery::paint_recent_card_decorations(p, rect, unit, gallery::RecentCardDecor {
-            focused, show_rim: captured.is_some(),
+            focused,
+            rim: (focused && captured.is_some())
+                .then(|| crate::ui_motion::SteamFocusRingAnim::at_elapsed(1.0, false)),
             badges: captured.map(|state| state.badges(index, focused)).unwrap_or_default(),
             date: date.as_deref(), reserve_date_strip: true,
         });
