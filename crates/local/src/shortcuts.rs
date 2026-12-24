@@ -687,15 +687,42 @@ fn norm_dir(s: &str) -> &str {
     if trimmed.is_empty() || trimmed.ends_with(':') { s } else { trimmed }
 }
 
+/// Collapse redundant `/` and `/./` segments in a single-slash absolute POSIX
+/// path for canonical deduplication, without ever resolving `..` traversal or
+/// altering Windows/UNC paths or backslashes.
+fn norm_posix_path(s: &str) -> String {
+    if !s.starts_with('/') || s.starts_with("//") || s.contains("..") || s.ends_with('/') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    for seg in s[1..].split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        out.push('/');
+        out.push_str(seg);
+    }
+    if out.is_empty() { "/".to_owned() } else { out }
+}
+
 /// Normalize launch options for deduplication: trim outer whitespace and
 /// collapse runs of whitespace outside single/double quotes into a single
-/// space, while preserving quoted arguments verbatim.
+/// space, while preserving quoted arguments and escaped quotes verbatim.
 pub fn normalize_launch_options(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut quote: Option<char> = None;
+    let mut escaped_in_dq = false;
     let mut pending_space = false;
     for c in raw.trim().chars() {
         match (quote, c) {
+            (Some('"'), c) if escaped_in_dq => {
+                out.push(c);
+                escaped_in_dq = false;
+            }
+            (Some('"'), '\\') => {
+                out.push('\\');
+                escaped_in_dq = true;
+            }
             (Some(q), c) if c == q => {
                 out.push(c);
                 quote = None;
@@ -726,11 +753,25 @@ pub fn normalize_launch_options(raw: &str) -> String {
 
 /// Canonical deduplication key `(exe, start_dir, normalized_launch_options)`
 /// so shortcuts sharing the same executable path with different launch options
-/// are always treated as distinct entries.
+/// are always treated as distinct entries, while quoted inline arguments,
+/// redundant POSIX path separators, trailing `start_dir` slashes, and extra
+/// unquoted whitespace match canonically.
 pub fn dedup_key(exe: &str, start_dir: &str, launch_options: &str) -> (String, String, String) {
-    let exe = path_payload(exe.trim()).to_owned();
-    let start_dir = norm_dir(path_payload(start_dir.trim())).to_owned();
-    let launch_options = normalize_launch_options(launch_options);
+    let trimmed_opts = launch_options.trim();
+    let (canonical_exe, merged_opts) = match split_exe(exe) {
+        Some((path, inline)) if !inline.is_empty() => {
+            if let Some(merged) = merge_launch_options(inline, trimmed_opts) {
+                (path, merged)
+            } else {
+                (path_payload(exe.trim()), trimmed_opts.to_owned())
+            }
+        }
+        Some((path, _)) => (path, trimmed_opts.to_owned()),
+        None => (path_payload(exe.trim()), trimmed_opts.to_owned()),
+    };
+    let exe = norm_posix_path(canonical_exe);
+    let start_dir = norm_posix_path(norm_dir(path_payload(start_dir.trim())));
+    let launch_options = normalize_launch_options(&merged_opts);
     (exe, start_dir, launch_options)
 }
 
@@ -780,10 +821,18 @@ fn normalize_shortcuts(items: Vec<Shortcut>) -> Vec<Shortcut> {
 /// Retain the original byte offsets so no other option is reformatted.
 fn command_end(s: &str) -> Result<Option<usize>, ()> {
     let mut quote = None;
+    let mut escaped_in_dq = false;
     let mut word = String::new();
     let mut found = None;
     for (at, c) in s.char_indices().chain(std::iter::once((s.len(), ' '))) {
         match quote {
+            Some('"') if escaped_in_dq => {
+                word.push(c);
+                escaped_in_dq = false;
+            }
+            Some('"') if c == '\\' => {
+                escaped_in_dq = true;
+            }
             Some(q) if c == q => quote = None,
             Some(_) => word.push(c),
             None if c == '"' || c == '\'' => quote = Some(c),
@@ -796,7 +845,7 @@ fn command_end(s: &str) -> Result<Option<usize>, ()> {
             None => word.push(c),
         }
     }
-    if quote.is_some() { Err(()) } else { Ok(found) }
+    if quote.is_some() || escaped_in_dq { Err(()) } else { Ok(found) }
 }
 
 fn merge_launch_options(inline: &str, options: &str) -> Option<String> {
@@ -1037,6 +1086,984 @@ fn path_to_file_url(path: &Path) -> String {
 pub fn resolve_cover_url(stored: Option<&str>) -> Option<String> {
     let path = validate_cover_path(stored?).ok()??;
     Some(path_to_file_url(&path))
+}
+
+/// Outcome of an idempotent non-Steam / APK shortcut upsert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpsertOutcome {
+    /// A genuinely new shortcut entry was appended at `index`.
+    Inserted { index: usize, app_id: u32 },
+    /// An existing canonically matching shortcut at `index` had missing metadata
+    /// (empty icon/name, zero app_id, or new tags) backfilled in place without
+    /// altering entry order or existing tags/icons.
+    Updated { index: usize, app_id: u32 },
+    /// An identical shortcut already existed at `index`; zero mutations applied.
+    Unchanged { index: usize, app_id: u32 },
+}
+
+/// Idempotently upsert `incoming` into an in-memory `Shortcut` list using
+/// canonical [`dedup_key`] matching.
+///
+/// Re-adding an identical APK / non-Steam shortcut preserves entry order,
+/// existing non-zero `app_id`, existing non-empty `name` and `icon`, and never
+/// duplicates entries.
+pub fn upsert_shortcut(shortcuts: &mut Vec<Shortcut>, incoming: Shortcut) -> UpsertOutcome {
+    let target_key = incoming.dedup_key();
+    let id_in_use_elsewhere = |id: u32, skip_idx: usize, list: &[Shortcut]| {
+        id != 0
+            && list
+                .iter()
+                .enumerate()
+                .any(|(i, s)| i != skip_idx && s.app_id == id)
+    };
+    if let Some(index) = shortcuts.iter().position(|s| s.dedup_key() == target_key) {
+        let mut changed = false;
+        let can_fill_id = shortcuts[index].app_id == 0
+            && incoming.app_id != 0
+            && !id_in_use_elsewhere(incoming.app_id, index, shortcuts);
+        let existing = &mut shortcuts[index];
+        if can_fill_id {
+            existing.app_id = incoming.app_id;
+            changed = true;
+        }
+        if existing.name.trim().is_empty() && !incoming.name.trim().is_empty() {
+            existing.name = incoming.name.trim().to_owned();
+            changed = true;
+        }
+        if existing.icon.is_empty() && !incoming.icon.is_empty() {
+            existing.icon = unquote(&incoming.icon);
+            changed = true;
+        }
+        let app_id = existing.app_id;
+        return if changed {
+            UpsertOutcome::Updated { index, app_id }
+        } else {
+            UpsertOutcome::Unchanged { index, app_id }
+        };
+    }
+    let index = shortcuts.len();
+    let app_id = incoming.app_id;
+    shortcuts.push(incoming);
+    UpsertOutcome::Inserted { index, app_id }
+}
+
+const BIN_OBJECT: u8 = 0x00;
+const BIN_STRING: u8 = 0x01;
+const BIN_INT32: u8 = 0x02;
+const BIN_FLOAT32: u8 = 0x03;
+const BIN_POINTER: u8 = 0x04;
+const BIN_COLOR: u8 = 0x06;
+const BIN_UINT64: u8 = 0x07;
+const BIN_END: u8 = 0x08;
+const BIN_INT64: u8 = 0x0A;
+const BIN_END_ALT: u8 = 0x0B;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BinaryKvField {
+    key: Vec<u8>,
+    value: BinaryKvValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BinaryKvValue {
+    Object { fields: Vec<BinaryKvField>, end_tag: u8 },
+    String(Vec<u8>),
+    Int32(i32),
+    Float32([u8; 4]),
+    Pointer([u8; 4]),
+    Color([u8; 4]),
+    Uint64(u64),
+    Int64(i64),
+}
+
+fn kv_read_cstr(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, &'static str> {
+    let rest = data.get(*pos..).ok_or("unexpected EOF in binary VDF string")?;
+    let end = rest.iter().position(|&b| b == 0).ok_or("unterminated binary VDF string")?;
+    *pos += end + 1;
+    Ok(rest[..end].to_vec())
+}
+
+fn kv_read_bytes<const N: usize>(data: &[u8], pos: &mut usize) -> Result<[u8; N], &'static str> {
+    let end = pos.checked_add(N).ok_or("binary VDF offset overflow")?;
+    let slice = data.get(*pos..end).ok_or("truncated binary VDF scalar")?;
+    *pos = end;
+    slice.try_into().map_err(|_| "truncated binary VDF scalar")
+}
+
+fn kv_read_object(
+    data: &[u8],
+    pos: &mut usize,
+    depth: usize,
+) -> Result<(Vec<BinaryKvField>, Option<u8>), &'static str> {
+    if depth >= vdf::MAX_DEPTH {
+        return Err("binary VDF nesting depth exceeded");
+    }
+    let mut fields = Vec::new();
+    loop {
+        let Some(&kind) = data.get(*pos) else {
+            return if depth == 0 {
+                Ok((fields, None))
+            } else {
+                Err("unexpected EOF inside binary VDF object")
+            };
+        };
+        *pos += 1;
+        if kind == BIN_END || kind == BIN_END_ALT {
+            return Ok((fields, Some(kind)));
+        }
+        let key = kv_read_cstr(data, pos)?;
+        let value = match kind {
+            BIN_OBJECT => {
+                let (children, end_tag) = kv_read_object(data, pos, depth + 1)?;
+                let end_tag = end_tag.ok_or("unterminated nested binary VDF object")?;
+                BinaryKvValue::Object { fields: children, end_tag }
+            }
+            BIN_STRING => BinaryKvValue::String(kv_read_cstr(data, pos)?),
+            BIN_INT32 => BinaryKvValue::Int32(i32::from_le_bytes(kv_read_bytes::<4>(data, pos)?)),
+            BIN_FLOAT32 => BinaryKvValue::Float32(kv_read_bytes::<4>(data, pos)?),
+            BIN_POINTER => BinaryKvValue::Pointer(kv_read_bytes::<4>(data, pos)?),
+            BIN_COLOR => BinaryKvValue::Color(kv_read_bytes::<4>(data, pos)?),
+            BIN_UINT64 => BinaryKvValue::Uint64(u64::from_le_bytes(kv_read_bytes::<8>(data, pos)?)),
+            BIN_INT64 => BinaryKvValue::Int64(i64::from_le_bytes(kv_read_bytes::<8>(data, pos)?)),
+            _ => return Err("unsupported binary VDF type byte"),
+        };
+        fields.push(BinaryKvField { key, value });
+    }
+}
+
+fn kv_write_field(out: &mut Vec<u8>, field: &BinaryKvField, depth: usize) {
+    if depth >= vdf::MAX_DEPTH {
+        return;
+    }
+    match &field.value {
+        BinaryKvValue::Object { fields, end_tag } => {
+            out.push(BIN_OBJECT);
+            out.extend_from_slice(&field.key);
+            out.push(0);
+            for child in fields {
+                kv_write_field(out, child, depth + 1);
+            }
+            out.push(*end_tag);
+        }
+        BinaryKvValue::String(bytes) => {
+            out.push(BIN_STRING);
+            out.extend_from_slice(&field.key);
+            out.push(0);
+            out.extend_from_slice(bytes);
+            out.push(0);
+        }
+        BinaryKvValue::Int32(val) => {
+            out.push(BIN_INT32);
+            out.extend_from_slice(&field.key);
+            out.push(0);
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        BinaryKvValue::Float32(raw) => {
+            out.push(BIN_FLOAT32);
+            out.extend_from_slice(&field.key);
+            out.push(0);
+            out.extend_from_slice(raw);
+        }
+        BinaryKvValue::Pointer(raw) => {
+            out.push(BIN_POINTER);
+            out.extend_from_slice(&field.key);
+            out.push(0);
+            out.extend_from_slice(raw);
+        }
+        BinaryKvValue::Color(raw) => {
+            out.push(BIN_COLOR);
+            out.extend_from_slice(&field.key);
+            out.push(0);
+            out.extend_from_slice(raw);
+        }
+        BinaryKvValue::Uint64(val) => {
+            out.push(BIN_UINT64);
+            out.extend_from_slice(&field.key);
+            out.push(0);
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        BinaryKvValue::Int64(val) => {
+            out.push(BIN_INT64);
+            out.extend_from_slice(&field.key);
+            out.push(0);
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+}
+
+fn validate_vdf_text_field(s: &str, allow_tab: bool) -> Result<(), &'static str> {
+    if s.contains('\0') {
+        return Err("binary VDF string contains NUL byte");
+    }
+    if s.chars().any(|c| c.is_control() && !(allow_tab && c == '\t')) {
+        return Err("binary VDF string contains forbidden control character");
+    }
+    Ok(())
+}
+
+/// One lossless binary KeyValues entry inside `shortcuts.vdf`.
+///
+/// Preserves exact field order, key casing, binary scalar types, `tags`, and
+/// any Steam/third-party fields (`LastPlayTime`, `AllowDesktopConfig`,
+/// `AllowOverlay`, `OpenVR`, `Devkit`, etc.) verbatim across read/write cycles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutVdfEntry {
+    key: Vec<u8>,
+    fields: Vec<BinaryKvField>,
+    end_tag: u8,
+}
+
+impl ShortcutVdfEntry {
+    fn find_field(&self, name: &str) -> Option<&BinaryKvField> {
+        self.fields
+            .iter()
+            .find(|f| std::str::from_utf8(&f.key).is_ok_and(|k| k.eq_ignore_ascii_case(name)))
+    }
+
+    fn find_field_mut(&mut self, name: &str) -> Option<&mut BinaryKvField> {
+        self.fields
+            .iter_mut()
+            .find(|f| std::str::from_utf8(&f.key).is_ok_and(|k| k.eq_ignore_ascii_case(name)))
+    }
+
+    fn str_field(&self, name: &str) -> Option<String> {
+        match &self.find_field(name)?.value {
+            BinaryKvValue::String(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+            BinaryKvValue::Int32(n) => Some(n.to_string()),
+            BinaryKvValue::Uint64(n) => Some(n.to_string()),
+            BinaryKvValue::Int64(n) => Some(n.to_string()),
+            _ => None,
+        }
+    }
+
+    /// The entry's Steam non-Steam app ID (0 if missing or out of range).
+    pub fn app_id(&self) -> u32 {
+        match self.find_field("appid").map(|f| &f.value) {
+            Some(BinaryKvValue::Int32(id)) => *id as u32,
+            Some(BinaryKvValue::String(bytes)) => {
+                let s = String::from_utf8_lossy(bytes);
+                let a = s.trim();
+                a.parse::<u32>()
+                    .ok()
+                    .or_else(|| a.parse::<i32>().ok().map(|id| id as u32))
+                    .unwrap_or(0)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Display name (`AppName`), trimmed.
+    pub fn name(&self) -> String {
+        self.str_field("AppName").unwrap_or_default().trim().to_owned()
+    }
+
+    /// Raw `Exe` string from VDF (may include Steam's outer quotes / inline args).
+    pub fn raw_exe(&self) -> Option<String> {
+        self.str_field("Exe")
+    }
+
+    /// Parsed executable path (unquoted, without inline args), if valid.
+    pub fn exe(&self) -> Option<String> {
+        let raw = self.raw_exe()?;
+        let (exe, _) = split_exe(&raw)?;
+        Some(exe.to_owned())
+    }
+
+    /// Parsed `StartDir` (unquoted).
+    pub fn start_dir(&self) -> String {
+        unquote(&self.str_field("StartDir").unwrap_or_default())
+    }
+
+    /// Effective `LaunchOptions` (merging any inline arguments from `Exe`).
+    pub fn launch_options(&self) -> String {
+        let options = self.str_field("LaunchOptions").unwrap_or_default();
+        let options = options.trim();
+        let raw_exe = self.raw_exe();
+        let inline = raw_exe
+            .as_deref()
+            .and_then(split_exe)
+            .map(|(_, inline)| inline)
+            .unwrap_or("");
+        merge_launch_options(inline, options).unwrap_or_else(|| options.to_owned())
+    }
+
+    /// Parsed `icon` path (unquoted).
+    pub fn icon(&self) -> String {
+        unquote(&self.str_field("icon").unwrap_or_default())
+    }
+
+    /// Whether `IsHidden` is set.
+    pub fn hidden(&self) -> bool {
+        self.str_field("IsHidden").is_some_and(|h| {
+            let h = h.trim();
+            !h.is_empty() && h != "0" && !h.eq_ignore_ascii_case("false")
+        })
+    }
+
+    /// Ordered list of tag strings in the entry's `tags` sub-object.
+    pub fn tags(&self) -> Vec<String> {
+        let Some(BinaryKvValue::Object { fields, .. }) = self.find_field("tags").map(|f| &f.value) else {
+            return Vec::new();
+        };
+        fields
+            .iter()
+            .filter_map(|f| match &f.value {
+                BinaryKvValue::String(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Canonical deduplication key `(exe, start_dir, normalized_launch_options)`,
+    /// or `None` when the entry lacks a valid executable.
+    pub fn canonical_dedup_key(&self) -> Option<(String, String, String)> {
+        let raw_exe = self.raw_exe()?;
+        if raw_exe.trim().is_empty() {
+            return None;
+        }
+        let raw_start_dir = self.str_field("StartDir").unwrap_or_default();
+        let raw_opts = self.str_field("LaunchOptions").unwrap_or_default();
+        Some(dedup_key(&raw_exe, &raw_start_dir, &raw_opts))
+    }
+
+    /// Project this binary VDF entry to a [`Shortcut`] using the exact same
+    /// validation rules as [`parse`].
+    pub fn to_shortcut(&self) -> Option<Shortcut> {
+        let raw_exe = self.raw_exe()?;
+        let (exe, inline) = split_exe(&raw_exe)?;
+        if exe.starts_with('"')
+            || exe.ends_with('"')
+            || exe.chars().any(char::is_control)
+            || inline.chars().any(|c| c.is_control() && c != '\t')
+        {
+            return None;
+        }
+        let raw_opts = self.str_field("LaunchOptions").unwrap_or_default();
+        let options = raw_opts.trim();
+        if options.chars().any(|c| c.is_control() && c != '\t') {
+            return None;
+        }
+        let start_dir = self.start_dir();
+        if start_dir.trim() != start_dir
+            || start_dir.starts_with('"')
+            || start_dir.ends_with('"')
+            || start_dir.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(Shortcut {
+            name: self.name(),
+            exe: exe.to_owned(),
+            start_dir,
+            launch_options: merge_launch_options(inline, options)?,
+            icon: self.icon(),
+            hidden: self.hidden(),
+            app_id: self.app_id(),
+        })
+    }
+
+    /// Build a Steam-format binary VDF entry from a [`Shortcut`] and tags.
+    pub fn from_shortcut(shortcut: &Shortcut, tags: &[&str]) -> Result<Self, &'static str> {
+        let name = shortcut.name.trim();
+        validate_vdf_text_field(name, false)?;
+        let (exe_clean, merged_opts) = match split_exe(&shortcut.exe) {
+            Some((path, inline)) => {
+                validate_vdf_text_field(path, false)?;
+                validate_vdf_text_field(inline, true)?;
+                let opts_trimmed = shortcut.launch_options.trim();
+                validate_vdf_text_field(opts_trimmed, true)?;
+                let merged = merge_launch_options(inline, opts_trimmed)
+                    .ok_or("invalid launch options or unmatched quote")?;
+                (path.to_owned(), merged)
+            }
+            None => return Err("invalid or empty shortcut executable"),
+        };
+        if exe_clean.is_empty() || exe_clean.starts_with('"') || exe_clean.ends_with('"') {
+            return Err("invalid or empty shortcut executable");
+        }
+        let start_dir_clean = unquote(&shortcut.start_dir);
+        validate_vdf_text_field(&start_dir_clean, false)?;
+        if start_dir_clean.trim() != start_dir_clean
+            || start_dir_clean.starts_with('"')
+            || start_dir_clean.ends_with('"')
+        {
+            return Err("invalid shortcut start directory");
+        }
+        let icon_clean = unquote(&shortcut.icon);
+        validate_vdf_text_field(&icon_clean, false)?;
+
+        let mut tag_fields = Vec::new();
+        for raw_tag in tags {
+            let tag = raw_tag.trim();
+            if tag.is_empty() {
+                continue;
+            }
+            validate_vdf_text_field(tag, false)?;
+            if !tag_fields.iter().any(|f: &BinaryKvField| {
+                matches!(&f.value, BinaryKvValue::String(b) if b.as_slice() == tag.as_bytes())
+            }) {
+                tag_fields.push(BinaryKvField {
+                    key: tag_fields.len().to_string().into_bytes(),
+                    value: BinaryKvValue::String(tag.as_bytes().to_vec()),
+                });
+            }
+        }
+
+        let formatted_exe = if exe_clean.contains('"') {
+            exe_clean
+        } else {
+            format!("\"{exe_clean}\"")
+        };
+        let formatted_start_dir = if start_dir_clean.is_empty() {
+            String::new()
+        } else if start_dir_clean.contains('"') {
+            start_dir_clean
+        } else {
+            format!("\"{start_dir_clean}\"")
+        };
+
+        let fields = vec![
+            BinaryKvField { key: b"appid".to_vec(), value: BinaryKvValue::Int32(shortcut.app_id as i32) },
+            BinaryKvField { key: b"AppName".to_vec(), value: BinaryKvValue::String(name.as_bytes().to_vec()) },
+            BinaryKvField { key: b"Exe".to_vec(), value: BinaryKvValue::String(formatted_exe.into_bytes()) },
+            BinaryKvField {
+                key: b"StartDir".to_vec(),
+                value: BinaryKvValue::String(formatted_start_dir.into_bytes()),
+            },
+            BinaryKvField { key: b"icon".to_vec(), value: BinaryKvValue::String(icon_clean.into_bytes()) },
+            BinaryKvField { key: b"ShortcutPath".to_vec(), value: BinaryKvValue::String(Vec::new()) },
+            BinaryKvField {
+                key: b"LaunchOptions".to_vec(),
+                value: BinaryKvValue::String(merged_opts.into_bytes()),
+            },
+            BinaryKvField {
+                key: b"IsHidden".to_vec(),
+                value: BinaryKvValue::Int32(i32::from(shortcut.hidden)),
+            },
+            BinaryKvField { key: b"AllowDesktopConfig".to_vec(), value: BinaryKvValue::Int32(1) },
+            BinaryKvField { key: b"AllowOverlay".to_vec(), value: BinaryKvValue::Int32(1) },
+            BinaryKvField { key: b"OpenVR".to_vec(), value: BinaryKvValue::Int32(0) },
+            BinaryKvField { key: b"LastPlayTime".to_vec(), value: BinaryKvValue::Int32(0) },
+            BinaryKvField {
+                key: b"tags".to_vec(),
+                value: BinaryKvValue::Object { fields: tag_fields, end_tag: BIN_END },
+            },
+        ];
+
+        Ok(Self {
+            key: Vec::new(),
+            fields,
+            end_tag: BIN_END,
+        })
+    }
+
+    fn set_str_field(&mut self, canonical_name: &str, value: &str) {
+        let bytes = value.as_bytes().to_vec();
+        if let Some(field) = self.find_field_mut(canonical_name) {
+            field.value = BinaryKvValue::String(bytes);
+        } else {
+            self.fields.push(BinaryKvField {
+                key: canonical_name.as_bytes().to_vec(),
+                value: BinaryKvValue::String(bytes),
+            });
+        }
+    }
+
+    fn set_app_id(&mut self, app_id: u32) {
+        if let Some(field) = self.find_field_mut("appid") {
+            field.value = BinaryKvValue::Int32(app_id as i32);
+        } else {
+            self.fields.insert(
+                0,
+                BinaryKvField {
+                    key: b"appid".to_vec(),
+                    value: BinaryKvValue::Int32(app_id as i32),
+                },
+            );
+        }
+    }
+
+    fn merge_tags(&mut self, incoming_tags: &[&str]) -> Result<bool, &'static str> {
+        let mut to_add: Vec<&str> = Vec::new();
+        let existing = self.tags();
+        for raw in incoming_tags {
+            let tag = raw.trim();
+            if tag.is_empty() {
+                continue;
+            }
+            validate_vdf_text_field(tag, false)?;
+            if !existing.iter().any(|t| t == tag) && !to_add.contains(&tag) {
+                to_add.push(tag);
+            }
+        }
+        if to_add.is_empty() {
+            return Ok(false);
+        }
+        if let Some(BinaryKvValue::Object { fields, .. }) =
+            self.find_field_mut("tags").map(|f| &mut f.value)
+        {
+            for tag in to_add {
+                fields.push(BinaryKvField {
+                    key: fields.len().to_string().into_bytes(),
+                    value: BinaryKvValue::String(tag.as_bytes().to_vec()),
+                });
+            }
+        } else {
+            let tag_fields = to_add
+                .into_iter()
+                .enumerate()
+                .map(|(idx, tag)| BinaryKvField {
+                    key: idx.to_string().into_bytes(),
+                    value: BinaryKvValue::String(tag.as_bytes().to_vec()),
+                })
+                .collect();
+            self.fields.push(BinaryKvField {
+                key: b"tags".to_vec(),
+                value: BinaryKvValue::Object {
+                    fields: tag_fields,
+                    end_tag: BIN_END,
+                },
+            });
+        }
+        Ok(true)
+    }
+
+    fn matches_agy_test_prefix(&self, prefix: &str) -> bool {
+        if prefix.is_empty() {
+            return false;
+        }
+        let lower_prefix = prefix.to_ascii_lowercase();
+        if self.name().to_ascii_lowercase().starts_with(&lower_prefix) {
+            return true;
+        }
+        if let Some(exe) = self.exe()
+            && exe_file_name(&exe).to_ascii_lowercase().starts_with(&lower_prefix)
+        {
+            return true;
+        }
+        self.tags()
+            .iter()
+            .any(|tag| tag.to_ascii_lowercase().starts_with(&lower_prefix))
+    }
+}
+
+/// Lossless binary `shortcuts.vdf` document supporting idempotent APK /
+/// non-Steam deduplication, clean test-entry removal with zero byte pollution,
+/// and atomic persistence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutVdf {
+    prefix_fields: Vec<BinaryKvField>,
+    shortcuts_key: Vec<u8>,
+    entries: Vec<ShortcutVdfEntry>,
+    shortcuts_end_tag: u8,
+    suffix_fields: Vec<BinaryKvField>,
+    root_end_tag: Option<u8>,
+}
+
+impl Default for ShortcutVdf {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl ShortcutVdf {
+    /// Construct a valid empty `shortcuts.vdf` (`\x00shortcuts\x00\x08\x08`).
+    pub fn empty() -> Self {
+        Self {
+            prefix_fields: Vec::new(),
+            shortcuts_key: b"shortcuts".to_vec(),
+            entries: Vec::new(),
+            shortcuts_end_tag: BIN_END,
+            suffix_fields: Vec::new(),
+            root_end_tag: Some(BIN_END),
+        }
+    }
+
+    /// Parse a binary `shortcuts.vdf` buffer losslessly, rejecting truncated,
+    /// oversized, or structurally corrupted inputs.
+    pub fn parse_bytes(data: &[u8]) -> Result<Self, &'static str> {
+        if data.is_empty() {
+            return Err("empty binary VDF buffer");
+        }
+        if (data.len() as u64) > MAX_SHORTCUT_VDF_BYTES {
+            return Err("binary VDF exceeds maximum allowed size");
+        }
+        let mut pos = 0;
+        let (root_fields, root_end_tag) = kv_read_object(data, &mut pos, 0)?;
+        if pos != data.len() {
+            return Err("trailing bytes after binary VDF root");
+        }
+        let shortcuts_idx = root_fields
+            .iter()
+            .position(|f| {
+                std::str::from_utf8(&f.key).is_ok_and(|k| k.eq_ignore_ascii_case("shortcuts"))
+            })
+            .ok_or("missing shortcuts root object")?;
+
+        let mut iter = root_fields.into_iter();
+        let mut prefix_fields = Vec::with_capacity(shortcuts_idx);
+        for _ in 0..shortcuts_idx {
+            if let Some(f) = iter.next() {
+                prefix_fields.push(f);
+            }
+        }
+        let shortcuts_field = iter.next().ok_or("missing shortcuts root object")?;
+        let suffix_fields: Vec<BinaryKvField> = iter.collect();
+        let shortcuts_key = shortcuts_field.key;
+        let BinaryKvValue::Object {
+            fields: raw_entries,
+            end_tag: shortcuts_end_tag,
+        } = shortcuts_field.value
+        else {
+            return Err("shortcuts root value is not an object");
+        };
+
+        let mut entries = Vec::with_capacity(raw_entries.len());
+        for entry in raw_entries {
+            let BinaryKvValue::Object { fields, end_tag } = entry.value else {
+                return Err("shortcut entry is not an object");
+            };
+            entries.push(ShortcutVdfEntry {
+                key: entry.key,
+                fields,
+                end_tag,
+            });
+        }
+
+        Ok(Self {
+            prefix_fields,
+            shortcuts_key,
+            entries,
+            shortcuts_end_tag,
+            suffix_fields,
+            root_end_tag,
+        })
+    }
+
+    /// Serialize this document back into binary KeyValues `shortcuts.vdf` bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.entries.len().saturating_mul(160) + 16);
+        for field in &self.prefix_fields {
+            kv_write_field(&mut out, field, 1);
+        }
+        out.push(BIN_OBJECT);
+        out.extend_from_slice(&self.shortcuts_key);
+        out.push(0);
+        for entry in &self.entries {
+            out.push(BIN_OBJECT);
+            out.extend_from_slice(&entry.key);
+            out.push(0);
+            for field in &entry.fields {
+                kv_write_field(&mut out, field, 3);
+            }
+            out.push(entry.end_tag);
+        }
+        out.push(self.shortcuts_end_tag);
+        for field in &self.suffix_fields {
+            kv_write_field(&mut out, field, 1);
+        }
+        if let Some(tag) = self.root_end_tag {
+            out.push(tag);
+        }
+        out
+    }
+
+    /// Load a binary `shortcuts.vdf` from disk.
+    ///
+    /// Returns [`ShortcutVdf::empty`] when the file does not yet exist or is 0
+    /// bytes. Rejects symlinks/reparse points, oversized files, and corrupt
+    /// non-empty VDF payloads fail-closed.
+    pub fn load_file(path: &Path) -> std::io::Result<Self> {
+        use std::io::Read;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let parent_meta = std::fs::symlink_metadata(parent)?;
+            if !parent_meta.is_dir() || crate::is_symlink_or_reparse(&parent_meta) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "parent directory is not a real directory",
+                ));
+            }
+        }
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::empty()),
+            Err(e) => return Err(e),
+        };
+        if !meta.is_file() || crate::is_symlink_or_reparse(&meta) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "shortcuts.vdf is not a regular file",
+            ));
+        }
+        if meta.len() > MAX_SHORTCUT_VDF_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "shortcuts.vdf exceeds maximum allowed size",
+            ));
+        }
+        let file = std::fs::File::open(path)?;
+        let file_meta = file.metadata()?;
+        if !file_meta.is_file() || crate::is_symlink_or_reparse(&file_meta) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "shortcuts.vdf changed during validation",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (file_meta.dev(), file_meta.ino()) != (meta.dev(), meta.ino()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "shortcuts.vdf changed during read",
+                ));
+            }
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_SHORTCUT_VDF_BYTES + 1).read_to_end(&mut bytes)?;
+        if (bytes.len() as u64) > MAX_SHORTCUT_VDF_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "shortcuts.vdf exceeds maximum allowed size",
+            ));
+        }
+        if bytes.is_empty() {
+            return Ok(Self::empty());
+        }
+        Self::parse_bytes(&bytes)
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
+    }
+
+    /// Verify serialization round-trip and atomically persist `shortcuts.vdf`.
+    pub fn save_file(&self, path: &Path) -> std::io::Result<()> {
+        let bytes = self.to_bytes();
+        if (bytes.len() as u64) > MAX_SHORTCUT_VDF_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "serialized shortcuts.vdf exceeds maximum allowed size",
+            ));
+        }
+        // Fail closed before touching disk if serialization is not cleanly parseable.
+        Self::parse_bytes(&bytes)
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg))?;
+        crate::steam_settings::write_vdf_atomic(path, &bytes)
+    }
+
+    pub fn entries(&self) -> &[ShortcutVdfEntry] {
+        &self.entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Project all valid entries into normalized [`Shortcut`] records matching [`parse`].
+    pub fn to_shortcuts(&self) -> Vec<Shortcut> {
+        let raw: Vec<Shortcut> = self
+            .entries
+            .iter()
+            .filter_map(ShortcutVdfEntry::to_shortcut)
+            .collect();
+        normalize_shortcuts(raw)
+    }
+
+    fn next_entry_key(&self) -> Vec<u8> {
+        let candidate = self.entries.len().to_string().into_bytes();
+        if !self.entries.iter().any(|e| e.key == candidate) {
+            return candidate;
+        }
+        let max_num = self
+            .entries
+            .iter()
+            .filter_map(|e| std::str::from_utf8(&e.key).ok()?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(self.entries.len());
+        max_num.saturating_add(1).to_string().into_bytes()
+    }
+
+    fn reindex_sequential(&mut self) {
+        for (idx, entry) in self.entries.iter_mut().enumerate() {
+            entry.key = idx.to_string().into_bytes();
+        }
+    }
+
+    fn remove_matching(&mut self, mut predicate: impl FnMut(&ShortcutVdfEntry) -> bool) -> usize {
+        let before = self.entries.len();
+        let mut removed_before_tail = false;
+        let mut saw_removed = false;
+        let mut kept = Vec::with_capacity(before);
+        for entry in self.entries.drain(..) {
+            if predicate(&entry) {
+                saw_removed = true;
+            } else {
+                if saw_removed {
+                    removed_before_tail = true;
+                }
+                kept.push(entry);
+            }
+        }
+        self.entries = kept;
+        let removed = before - self.entries.len();
+        // Removing tail entries leaves prior keys bit-for-bit identical;
+        // removing interior entries re-indexes contiguously so Steam sees no gaps.
+        if removed_before_tail {
+            self.reindex_sequential();
+        }
+        removed
+    }
+
+    /// Idempotently add or update a non-Steam / APK shortcut using canonical
+    /// [`dedup_key`] matching.
+    ///
+    /// Re-adding an identical APK/app never creates duplicates, never alters
+    /// entry order, never wipes existing icons/names/tags/app_ids, and never
+    /// disturbs untouched binary VDF fields (`LastPlayTime`, `AllowOverlay`, etc.).
+    pub fn upsert(&mut self, shortcut: &Shortcut, tags: &[&str]) -> Result<UpsertOutcome, &'static str> {
+        // Validate the incoming payload up front so invalid/NUL data never mutates state.
+        let built = ShortcutVdfEntry::from_shortcut(shortcut, tags)?;
+        let target_key = built
+            .canonical_dedup_key()
+            .ok_or("invalid or empty shortcut executable")?;
+
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.canonical_dedup_key().as_ref() == Some(&target_key))
+        {
+            let mut changed = false;
+            let incoming_id = shortcut.app_id;
+            let id_collision = incoming_id != 0
+                && self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .any(|(i, e)| i != index && e.app_id() == incoming_id);
+
+            let existing = &mut self.entries[index];
+            if existing.app_id() == 0 && incoming_id != 0 && !id_collision {
+                existing.set_app_id(incoming_id);
+                changed = true;
+            }
+            let incoming_name = shortcut.name.trim();
+            if existing.name().is_empty() && !incoming_name.is_empty() {
+                existing.set_str_field("AppName", incoming_name);
+                changed = true;
+            }
+            let incoming_icon = unquote(&shortcut.icon);
+            if existing.icon().is_empty() && !incoming_icon.is_empty() {
+                existing.set_str_field("icon", &incoming_icon);
+                changed = true;
+            }
+            if existing.merge_tags(tags)? {
+                changed = true;
+            }
+            let app_id = existing.app_id();
+            return Ok(if changed {
+                UpsertOutcome::Updated { index, app_id }
+            } else {
+                UpsertOutcome::Unchanged { index, app_id }
+            });
+        }
+
+        let mut entry = built;
+        entry.key = self.next_entry_key();
+        let index = self.entries.len();
+        let app_id = entry.app_id();
+        self.entries.push(entry);
+        Ok(UpsertOutcome::Inserted { index, app_id })
+    }
+
+    /// Collapse pre-existing canonical duplicates in place while preserving
+    /// the first occurrence's order, non-zero `app_id`, non-empty icon/name,
+    /// and union of tags. Returns the number of duplicate entries removed.
+    pub fn dedup(&mut self) -> usize {
+        let mut kept: Vec<ShortcutVdfEntry> = Vec::with_capacity(self.entries.len());
+        let mut removed = 0usize;
+        let drained: Vec<ShortcutVdfEntry> = self.entries.drain(..).collect();
+        for (pos, entry) in drained.iter().enumerate() {
+            let Some(key) = entry.canonical_dedup_key() else {
+                kept.push(entry.clone());
+                continue;
+            };
+            let entry_id = entry.app_id();
+            let dup_idx = kept.iter().position(|existing| {
+                existing.canonical_dedup_key().as_ref() == Some(&key)
+                    && (existing.app_id() == entry_id || existing.app_id() == 0 || entry_id == 0)
+            });
+            if let Some(idx) = dup_idx {
+                let id_used_elsewhere = entry_id != 0
+                    && (kept
+                        .iter()
+                        .enumerate()
+                        .any(|(i, e)| i != idx && e.app_id() == entry_id)
+                        || drained[pos + 1..].iter().any(|e| {
+                            e.app_id() == entry_id && e.canonical_dedup_key().as_ref() != Some(&key)
+                        }));
+                let target = &mut kept[idx];
+                if target.app_id() == 0 && entry_id != 0 && !id_used_elsewhere {
+                    target.set_app_id(entry_id);
+                }
+                if target.name().is_empty() {
+                    let name = entry.name();
+                    if !name.is_empty() {
+                        target.set_str_field("AppName", &name);
+                    }
+                }
+                if target.icon().is_empty() {
+                    let icon = entry.icon();
+                    if !icon.is_empty() {
+                        target.set_str_field("icon", &icon);
+                    }
+                }
+                let tags = entry.tags();
+                let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+                let _ = target.merge_tags(&tag_refs);
+                removed += 1;
+            } else {
+                kept.push(entry.clone());
+            }
+        }
+        self.entries = kept;
+        if removed > 0 {
+            self.reindex_sequential();
+        }
+        removed
+    }
+
+    /// Remove all entries matching a non-zero `app_id`. Returns count removed.
+    pub fn remove_by_app_id(&mut self, app_id: u32) -> usize {
+        if app_id == 0 {
+            return 0;
+        }
+        self.remove_matching(|entry| entry.app_id() == app_id)
+    }
+
+    /// Remove all entries matching the canonical [`dedup_key`]. Returns count removed.
+    pub fn remove_by_dedup_key(&mut self, exe: &str, start_dir: &str, launch_options: &str) -> usize {
+        let key = dedup_key(exe, start_dir, launch_options);
+        self.remove_matching(|entry| entry.canonical_dedup_key().as_ref() == Some(&key))
+    }
+
+    /// Remove entries whose `AppName` starts with `prefix` (ASCII case-insensitive).
+    /// An empty `prefix` is a safe no-op returning 0.
+    pub fn remove_by_name_prefix(&mut self, prefix: &str) -> usize {
+        if prefix.is_empty() {
+            return 0;
+        }
+        let lower = prefix.to_ascii_lowercase();
+        self.remove_matching(|entry| entry.name().to_ascii_lowercase().starts_with(&lower))
+    }
+
+    /// Remove synthetic QA shortcuts matching the `agy-test-` isolation prefix
+    /// (in `AppName`, executable filename, or tags), leaving all user shortcuts
+    /// and their binary VDF bytes completely intact.
+    pub fn remove_agy_test_shortcuts(&mut self) -> usize {
+        self.remove_matching(|entry| entry.matches_agy_test_prefix("agy-test-"))
+    }
 }
 
 #[cfg(test)]
@@ -1895,5 +2922,374 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "Good Wine");
         assert_eq!(parsed[0].launch_options, "PROTON_LOG=1\t%command% --fullscreen");
+    }
+
+    #[test]
+    fn p03b_p04b_apk_and_non_steam_idempotent_dedup_preserves_tags_icons_and_order() {
+        use super::{Shortcut, ShortcutVdf, UpsertOutcome, dedup_key, upsert_shortcut};
+
+        // Canonical dedup_key matches quoted inline args, trailing slashes,
+        // redundant POSIX slashes, escaped quotes, and extra unquoted whitespace.
+        assert_eq!(
+            dedup_key(
+                r#""/usr/libexec/armada/armada-android-launch" --apk "/home/deck/Downloads/My App.apk""#,
+                r#""/home/deck/Android/""#,
+                "",
+            ),
+            dedup_key(
+                "/usr/libexec/armada//armada-android-launch",
+                "/home/deck/./Android",
+                r#"  --apk   "/home/deck/Downloads/My App.apk"  "#,
+            )
+        );
+        // Distinct APK packages on the same Android launcher stay distinct.
+        assert_ne!(
+            dedup_key("/usr/bin/waydroid", "/home/deck", "app launch com.example.alpha"),
+            dedup_key("/usr/bin/waydroid", "/home/deck", "app launch com.example.beta"),
+        );
+        // Escaped quotes inside double quotes preserve internal spacing verbatim.
+        assert_eq!(
+            super::normalize_launch_options(r#"  --title  "say \"hi\"  there"   --flag  "#),
+            r#"--title "say \"hi\"  there" --flag"#
+        );
+        assert_ne!(
+            super::normalize_launch_options(r#"--title "say \"hi\"  there""#),
+            super::normalize_launch_options(r#"--title "say \"hi\" there""#),
+        );
+        // Traversal segments are never silently collapsed.
+        assert_ne!(
+            dedup_key("/home/deck/../etc/app.apk", "", ""),
+            dedup_key("/etc/app.apk", "", ""),
+        );
+
+        // Start from a pre-populated shortcuts.vdf with existing user entries.
+        let mut doc = ShortcutVdf::parse_bytes(&sample()).unwrap();
+        let initial_len = doc.len();
+        assert_eq!(initial_len, 3);
+
+        let apk_v1 = Shortcut {
+            name: "RetroPad Android".into(),
+            exe: "/usr/libexec/armada/armada-android-launch".into(),
+            start_dir: "/home/deck/Android/".into(),
+            launch_options: r#"--apk "/home/deck/Downloads/RetroPad (ARM64).apk""#.into(),
+            icon: "/home/deck/icons/retropad.png".into(),
+            hidden: false,
+            app_id: 0x8000_2101,
+        };
+        assert_eq!(
+            doc.upsert(&apk_v1, &["Android", "Armada Store", "Favorites"]).unwrap(),
+            UpsertOutcome::Inserted { index: 3, app_id: 0x8000_2101 }
+        );
+
+        let second_apk = Shortcut {
+            name: "File Manager APK".into(),
+            exe: "/usr/libexec/armada/armada-android-launch".into(),
+            start_dir: "/home/deck/Android".into(),
+            launch_options: r#"--apk "/home/deck/Downloads/Files.apk""#.into(),
+            icon: "/home/deck/icons/files.png".into(),
+            hidden: false,
+            app_id: 0x8000_2102,
+        };
+        assert_eq!(
+            doc.upsert(&second_apk, &["Android"]).unwrap(),
+            UpsertOutcome::Inserted { index: 4, app_id: 0x8000_2102 }
+        );
+        let bytes_before_readd = doc.to_bytes();
+
+        // Repeated APK addition using quoted inline-args Exe, normalized StartDir,
+        // empty icon, zero app_id, and subset of existing tags MUST be a strict no-op:
+        // zero duplicates, zero byte delta, preserved icon/tags/app_id/order.
+        let apk_readd_same = Shortcut {
+            name: "Overwritten Name Should Not Clobber".into(),
+            exe: r#""/usr/libexec/armada/armada-android-launch" --apk "/home/deck/Downloads/RetroPad (ARM64).apk""#.into(),
+            start_dir: "/home/deck/./Android".into(),
+            launch_options: "".into(),
+            icon: "".into(),
+            hidden: false,
+            app_id: 0,
+        };
+        assert_eq!(
+            doc.upsert(&apk_readd_same, &["Android"]).unwrap(),
+            UpsertOutcome::Unchanged { index: 3, app_id: 0x8000_2101 }
+        );
+        assert_eq!(doc.len(), 5);
+        assert_eq!(doc.to_bytes(), bytes_before_readd);
+        assert_eq!(doc.entries()[3].name(), "RetroPad Android");
+        assert_eq!(doc.entries()[3].icon(), "/home/deck/icons/retropad.png");
+        assert_eq!(doc.entries()[3].tags(), vec!["Android", "Armada Store", "Favorites"]);
+        assert_eq!(doc.entries()[4].name(), "File Manager APK");
+
+        // Re-adding with an additional new tag merges in place without duplicating
+        // existing tags, wiping the icon, or moving index 3 behind index 4.
+        assert_eq!(
+            doc.upsert(&apk_readd_same, &["Android", "Installed"]).unwrap(),
+            UpsertOutcome::Updated { index: 3, app_id: 0x8000_2101 }
+        );
+        assert_eq!(doc.len(), 5);
+        assert_eq!(
+            doc.entries()[3].tags(),
+            vec!["Android", "Armada Store", "Favorites", "Installed"]
+        );
+        assert_eq!(doc.entries()[3].icon(), "/home/deck/icons/retropad.png");
+        assert_eq!(doc.entries()[4].name(), "File Manager APK");
+
+        // Pre-existing duplicate entries in a loaded VDF collapse cleanly with dedup().
+        let mut raw_dup = sample();
+        // Rebuild a VDF with two canonical copies of the same APK (one missing icon, different tags).
+        let mut with_dups = ShortcutVdf::parse_bytes(&raw_dup).unwrap();
+        with_dups.entries.push(
+            super::ShortcutVdfEntry::from_shortcut(
+                &Shortcut { icon: String::new(), app_id: 0x8000_3001, ..apk_v1.clone() },
+                &["Android"],
+            )
+            .unwrap(),
+        );
+        with_dups.entries.push(
+            super::ShortcutVdfEntry::from_shortcut(
+                &Shortcut { app_id: 0, ..apk_v1.clone() },
+                &["Android", "Handheld"],
+            )
+            .unwrap(),
+        );
+        with_dups.reindex_sequential();
+        raw_dup = with_dups.to_bytes();
+        let mut loaded_dup = ShortcutVdf::parse_bytes(&raw_dup).unwrap();
+        assert_eq!(loaded_dup.dedup(), 1);
+        assert_eq!(loaded_dup.len(), 4);
+        assert_eq!(loaded_dup.entries()[3].app_id(), 0x8000_3001);
+        assert_eq!(loaded_dup.entries()[3].icon(), "/home/deck/icons/retropad.png");
+        assert_eq!(loaded_dup.entries()[3].tags(), vec!["Android", "Handheld"]);
+
+        // Also when the first duplicate had app_id == 0 and the second had a real app_id,
+        // dedup() backfills the non-zero app_id onto the surviving entry.
+        let mut rev_dups = ShortcutVdf::empty();
+        rev_dups
+            .entries
+            .push(super::ShortcutVdfEntry::from_shortcut(&Shortcut { app_id: 0, ..apk_v1.clone() }, &["Android"]).unwrap());
+        rev_dups
+            .entries
+            .push(super::ShortcutVdfEntry::from_shortcut(&Shortcut { app_id: 0x8000_3002, ..apk_v1.clone() }, &["Favorites"]).unwrap());
+        rev_dups.reindex_sequential();
+        assert_eq!(rev_dups.dedup(), 1);
+        assert_eq!(rev_dups.entries()[0].app_id(), 0x8000_3002);
+        assert_eq!(rev_dups.entries()[0].tags(), vec!["Android", "Favorites"]);
+
+        // In-memory Vec<Shortcut> upsert helper shares identical canonical idempotency.
+        let mut list = vec![apk_v1.clone(), second_apk.clone()];
+        assert_eq!(
+            upsert_shortcut(&mut list, apk_readd_same),
+            UpsertOutcome::Unchanged { index: 0, app_id: 0x8000_2101 }
+        );
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "RetroPad Android");
+        assert_eq!(list[0].icon, "/home/deck/icons/retropad.png");
+        assert_eq!(list[1].name, "File Manager APK");
+    }
+
+    #[test]
+    fn p03b_p04b_agy_test_add_persist_remove_persist_zero_byte_pollution_prepopulated_and_empty() {
+        use sha2::{Digest, Sha256};
+        use super::{Shortcut, ShortcutVdf, UpsertOutcome};
+
+        fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+            !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+        }
+
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-shortcuts-agy-test-zero-pollution-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let agy_apk = Shortcut {
+            name: "agy-test-store-apk-01".into(),
+            exe: "/usr/libexec/armada/armada-android-launch".into(),
+            start_dir: "/home/deck/Android".into(),
+            launch_options: r#"PROTON_LOG=1 %command% --apk "/tmp/agy-test-demo.apk""#.into(),
+            icon: "/home/deck/icons/agy-test-icon.png".into(),
+            hidden: false,
+            app_id: 0x8000_7771,
+        };
+        let agy_emu = Shortcut {
+            name: "agy-test-emu-melonds-02".into(),
+            exe: "/home/deck/Applications/melonDS.AppImage".into(),
+            start_dir: "/home/deck/Applications".into(),
+            launch_options: r#"MANGOHUD=1 /usr/libexec/armada/armada-game-launch %command% --fullscreen"#.into(),
+            icon: "".into(),
+            hidden: false,
+            app_id: 0x8000_7772,
+        };
+
+        // 1. Pre-populated shortcuts.vdf: add agy-test-* -> persist -> remove -> persist
+        //    MUST restore byte-for-byte & SHA-256 identical file with zero residual bytes.
+        let prepop_dir = dir.join("prepopulated");
+        std::fs::create_dir_all(&prepop_dir).unwrap();
+        let prepop_path = prepop_dir.join("shortcuts.vdf");
+        let original_bytes = sample();
+        let original_sha = Sha256::digest(&original_bytes).to_vec();
+        std::fs::write(&prepop_path, &original_bytes).unwrap();
+
+        let mut store = ShortcutVdf::load_file(&prepop_path).unwrap();
+        assert_eq!(store.to_bytes(), original_bytes);
+        assert_eq!(
+            store.upsert(&agy_apk, &["agy-test-tag", "Android"]).unwrap(),
+            UpsertOutcome::Inserted { index: 3, app_id: 0x8000_7771 }
+        );
+        assert_eq!(
+            store.upsert(&agy_emu, &["Armada Emulation"]).unwrap(),
+            UpsertOutcome::Inserted { index: 4, app_id: 0x8000_7772 }
+        );
+        // Repeated add of the same agy-test entry stays idempotent.
+        assert_eq!(
+            store.upsert(&agy_apk, &["agy-test-tag"]).unwrap(),
+            UpsertOutcome::Unchanged { index: 3, app_id: 0x8000_7771 }
+        );
+        store.save_file(&prepop_path).unwrap();
+
+        let persisted_with_test = std::fs::read(&prepop_path).unwrap();
+        assert!(contains_bytes(&persisted_with_test, b"agy-test-store-apk-01"));
+        assert!(contains_bytes(&persisted_with_test, b"agy-test-emu-melonds-02"));
+        assert_eq!(super::parse(&persisted_with_test).len(), 4); // 2 valid from sample() + 2 agy-test
+
+        let mut reloaded = ShortcutVdf::load_file(&prepop_path).unwrap();
+        assert_eq!(reloaded.remove_agy_test_shortcuts(), 2);
+        reloaded.save_file(&prepop_path).unwrap();
+
+        let restored_bytes = std::fs::read(&prepop_path).unwrap();
+        assert_eq!(restored_bytes, original_bytes, "pre-populated shortcuts.vdf must restore byte-for-byte");
+        assert_eq!(Sha256::digest(&restored_bytes).as_slice(), original_sha.as_slice());
+        assert!(!contains_bytes(&restored_bytes, b"agy-test-"));
+        let files_in_prepop: Vec<_> = std::fs::read_dir(&prepop_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(files_in_prepop, vec![std::ffi::OsString::from("shortcuts.vdf")]);
+
+        // 2. Canonical empty shortcuts.vdf (\x00shortcuts\x00\x08\x08):
+        //    add -> persist -> remove -> persist restores exact 13-byte empty VDF.
+        let empty_vdf_dir = dir.join("empty-vdf");
+        std::fs::create_dir_all(&empty_vdf_dir).unwrap();
+        let empty_vdf_path = empty_vdf_dir.join("shortcuts.vdf");
+        let canonical_empty = ShortcutVdf::empty().to_bytes();
+        assert_eq!(canonical_empty, b"\x00shortcuts\x00\x08\x08");
+        std::fs::write(&empty_vdf_path, &canonical_empty).unwrap();
+
+        let mut empty_store = ShortcutVdf::load_file(&empty_vdf_path).unwrap();
+        assert!(empty_store.is_empty());
+        empty_store.upsert(&agy_apk, &["agy-test-tag"]).unwrap();
+        empty_store.save_file(&empty_vdf_path).unwrap();
+        assert_eq!(super::parse(&std::fs::read(&empty_vdf_path).unwrap()).len(), 1);
+
+        let mut empty_reloaded = ShortcutVdf::load_file(&empty_vdf_path).unwrap();
+        assert_eq!(empty_reloaded.remove_by_name_prefix("agy-test-"), 1);
+        empty_reloaded.save_file(&empty_vdf_path).unwrap();
+
+        let empty_restored = std::fs::read(&empty_vdf_path).unwrap();
+        assert_eq!(empty_restored, canonical_empty);
+        assert!(super::parse(&empty_restored).is_empty());
+        assert!(!contains_bytes(&empty_restored, b"agy-test-"));
+
+        // 3. Zero-byte empty file and non-existent file both handle add -> persist -> remove -> persist cleanly.
+        for label in ["zero-byte", "missing-file"] {
+            let sub = dir.join(label);
+            std::fs::create_dir_all(&sub).unwrap();
+            let path = sub.join("shortcuts.vdf");
+            if label == "zero-byte" {
+                std::fs::write(&path, b"").unwrap();
+            }
+            let mut s = ShortcutVdf::load_file(&path).unwrap();
+            assert!(s.is_empty());
+            s.upsert(&agy_apk, &["Android"]).unwrap();
+            s.save_file(&path).unwrap();
+            assert_eq!(super::parse(&std::fs::read(&path).unwrap()).len(), 1);
+
+            let mut s2 = ShortcutVdf::load_file(&path).unwrap();
+            assert_eq!(s2.remove_by_app_id(0x8000_7771), 1);
+            s2.save_file(&path).unwrap();
+
+            let final_bytes = std::fs::read(&path).unwrap();
+            assert_eq!(final_bytes, canonical_empty);
+            assert!(super::parse(&final_bytes).is_empty());
+            assert!(!contains_bytes(&final_bytes, b"agy-test-"));
+            assert_eq!(std::fs::read_dir(&sub).unwrap().count(), 1);
+        }
+
+        // 4. Corrupt existing shortcuts.vdf fails closed without mutating disk;
+        //    NUL-corrupted shortcut input is rejected before altering store state.
+        let corrupt_path = dir.join("corrupt.vdf");
+        let corrupt_bytes = b"\x00shortcuts\x00\x7fcorrupt";
+        std::fs::write(&corrupt_path, corrupt_bytes).unwrap();
+        assert!(ShortcutVdf::load_file(&corrupt_path).is_err());
+        assert_eq!(std::fs::read(&corrupt_path).unwrap(), corrupt_bytes);
+
+        let mut guard_store = ShortcutVdf::empty();
+        let bad_nul = Shortcut {
+            name: "agy-test-bad\0nul".into(),
+            exe: "/usr/bin/true".into(),
+            ..Default::default()
+        };
+        assert!(guard_store.upsert(&bad_nul, &[]).is_err());
+        assert!(guard_store.is_empty());
+        assert_eq!(guard_store.remove_by_name_prefix(""), 0);
+        assert_eq!(guard_store.remove_by_app_id(0), 0);
+
+        // 5. Interior agy-test- removal re-indexes remaining entries contiguously
+        //    with zero agy-test- bytes and preserves surrounding user entries/tags/icons,
+        //    and remove_by_dedup_key matches canonically across quoting/slash differences.
+        let mut interior = ShortcutVdf::empty();
+        let user_first = Shortcut {
+            name: "User First".into(),
+            exe: "/opt/games/first.sh".into(),
+            start_dir: "/opt/games".into(),
+            launch_options: "--first".into(),
+            icon: "/opt/icons/first.png".into(),
+            hidden: false,
+            app_id: 0x8000_9001,
+        };
+        let user_second = Shortcut {
+            name: "User Second".into(),
+            exe: "/opt/games/second.sh".into(),
+            start_dir: "/opt/games".into(),
+            launch_options: "--second".into(),
+            icon: "/opt/icons/second.png".into(),
+            hidden: false,
+            app_id: 0x8000_9002,
+        };
+        interior.upsert(&user_first, &["RPG"]).unwrap();
+        interior.upsert(&agy_apk, &["agy-test-mid"]).unwrap();
+        interior.upsert(&user_second, &["Action", "Favorites"]).unwrap();
+        assert_eq!(interior.remove_agy_test_shortcuts(), 1);
+        let interior_bytes = interior.to_bytes();
+        assert!(!contains_bytes(&interior_bytes, b"agy-test-"));
+        let reparsed_interior = ShortcutVdf::parse_bytes(&interior_bytes).unwrap();
+        assert_eq!(reparsed_interior.len(), 2);
+        assert_eq!(reparsed_interior.entries()[0].key, b"0");
+        assert_eq!(reparsed_interior.entries()[0].name(), "User First");
+        assert_eq!(reparsed_interior.entries()[0].tags(), vec!["RPG"]);
+        assert_eq!(reparsed_interior.entries()[1].key, b"1");
+        assert_eq!(reparsed_interior.entries()[1].name(), "User Second");
+        assert_eq!(reparsed_interior.entries()[1].tags(), vec!["Action", "Favorites"]);
+        assert_eq!(
+            interior.remove_by_dedup_key(
+                r#""/opt/games//second.sh" --second"#,
+                "/opt/games/",
+                "",
+            ),
+            1
+        );
+        assert_eq!(interior.len(), 1);
+        assert_eq!(interior.entries()[0].name(), "User First");
+
+        // 6. Steam-parity default mode accepts non-7-word quoted wrappers in plugin_fields,
+        //    while strict-consent mode still rejects %command% without breaking legacy tests.
+        let non_7_word_opts = r#"FOO="hello world" BAR='a b' gamescope -W 1920 -H 1080 -r 60 --adaptive-sync -- gamemoderun %command% --opt="x y" --flag"#;
+        assert_eq!(
+            super::plugin_fields::validate_launch_options_for_mode(non_7_word_opts, false).as_deref(),
+            Some(non_7_word_opts)
+        );
+        assert!(super::plugin_fields::validate_launch_options_strict(non_7_word_opts).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

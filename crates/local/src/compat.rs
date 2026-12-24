@@ -373,6 +373,540 @@ pub fn prefix_user_dir(install_dir: &Path, app: AppId) -> Option<PathBuf> {
     (data.is_dir() || steamapps.is_dir()).then_some(dir)
 }
 
+/// Errors returned when parsing or mutating `%command%` launch options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchOptionsError {
+    /// Input contains a NUL byte or disallowed control character (such as `\n` or `\r`).
+    NullOrControlChar,
+    /// Input ended with an unmatched single or double quote.
+    UnclosedQuote(char),
+    /// Input ended with a trailing unquoted backslash escape.
+    TrailingEscape,
+    /// Environment variable name is not a valid POSIX identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+    InvalidEnvName(String),
+    /// Wrapper token is empty, contains disallowed control characters, or is `%command%`.
+    InvalidWrapperToken,
+    /// Wrapper layer template omitted the required `%command%` placeholder.
+    MissingCommandPlaceholder,
+}
+
+impl std::fmt::Display for LaunchOptionsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NullOrControlChar => f.write_str("launch options contain NUL or control character"),
+            Self::UnclosedQuote(q) => write!(f, "launch options contain unclosed quote ({q})"),
+            Self::TrailingEscape => f.write_str("launch options end with an incomplete escape"),
+            Self::InvalidEnvName(name) => write!(f, "invalid environment variable name: {name:?}"),
+            Self::InvalidWrapperToken => f.write_str("invalid wrapper token"),
+            Self::MissingCommandPlaceholder => {
+                f.write_str("wrapper layer template must contain %command%")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LaunchOptionsError {}
+
+/// Structured Steam `%command%` launch options supporting lossless round-trip
+/// parsing, wrapper injection/stripping, multi-layer `%command%` composition,
+/// and arbitrary Steam-parity (non-7-word) wrappers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchOptions {
+    /// Leading `NAME=value` environment assignments before the wrapper command / `%command%`.
+    pub env: Vec<(String, String)>,
+    /// Wrapper command argv tokens before `%command%` (supports arbitrary custom wrappers).
+    pub wrapper: Vec<String>,
+    /// Game arguments after `%command%` (or all tokens when `%command%` is absent).
+    pub args: Vec<String>,
+}
+
+struct LexToken {
+    value: String,
+    unquoted_eq: Option<usize>,
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn has_forbidden_control(s: &str) -> bool {
+    s.chars().any(|c| c == '\0' || (c.is_control() && c != '\t'))
+}
+
+fn tokenize_launch_options(raw: &str) -> Result<Vec<LexToken>, LaunchOptionsError> {
+    if has_forbidden_control(raw) {
+        return Err(LaunchOptionsError::NullOrControlChar);
+    }
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut has_token = false;
+    let mut unquoted_eq: Option<usize> = None;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            Some('"') => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\' {
+                    match chars.peek().copied() {
+                        Some(next @ ('"' | '\\' | '$' | '`')) => {
+                            chars.next();
+                            cur.push(next);
+                        }
+                        None => return Err(LaunchOptionsError::UnclosedQuote('"')),
+                        Some(_) => cur.push('\\'),
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    has_token = true;
+                }
+                '\\' => {
+                    let Some(next) = chars.next() else {
+                        return Err(LaunchOptionsError::TrailingEscape);
+                    };
+                    cur.push(next);
+                    has_token = true;
+                }
+                c if c.is_whitespace() => {
+                    if has_token {
+                        tokens.push(LexToken {
+                            value: std::mem::take(&mut cur),
+                            unquoted_eq: unquoted_eq.take(),
+                        });
+                        has_token = false;
+                    }
+                }
+                _ => {
+                    if c == '=' && unquoted_eq.is_none() {
+                        unquoted_eq = Some(cur.len());
+                    }
+                    cur.push(c);
+                    has_token = true;
+                }
+            },
+        }
+    }
+
+    if let Some(q) = quote {
+        return Err(LaunchOptionsError::UnclosedQuote(q));
+    }
+    if has_token {
+        tokens.push(LexToken {
+            value: cur,
+            unquoted_eq,
+        });
+    }
+    Ok(tokens)
+}
+
+fn is_safe_bare_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./-+:,@%=".contains(&b))
+}
+
+fn quote_shell_word_force(s: &str) -> String {
+    if !s.contains('"') && !s.contains('\\') && !s.contains('$') && !s.contains('`') {
+        return format!("\"{s}\"");
+    }
+    if !s.contains('\'') {
+        return format!("'{s}'");
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    out.push('"');
+    for c in s.chars() {
+        if matches!(c, '"' | '\\' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+fn quote_shell_word(s: &str) -> String {
+    if s.is_empty() {
+        return "\"\"".to_owned();
+    }
+    if is_safe_bare_token(s) {
+        return s.to_owned();
+    }
+    quote_shell_word_force(s)
+}
+
+fn format_word(word: &str, protect_env_assignment: bool) -> String {
+    if word.is_empty() {
+        return "\"\"".to_owned();
+    }
+    if protect_env_assignment
+        && word
+            .split_once('=')
+            .is_some_and(|(key, _)| is_valid_env_name(key))
+    {
+        return quote_shell_word_force(word);
+    }
+    if let Some((prefix, val)) = word.split_once('=')
+        && !prefix.is_empty()
+        && is_safe_bare_token(prefix)
+        && !val.is_empty()
+        && !is_safe_bare_token(val)
+    {
+        return format!("{prefix}={}", quote_shell_word(val));
+    }
+    quote_shell_word(word)
+}
+
+fn contains_subslice(haystack: &[String], needle: &[String]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn contains_subslice_str(haystack: &[String], needle: &[&str]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|w| w.iter().map(String::as_str).eq(needle.iter().copied()))
+}
+
+impl LaunchOptions {
+    /// Parse a Steam Launch Options string into `(env, wrapper, args)`.
+    ///
+    /// Preserves single/double quotes, embedded spaces, POSIX backslash escapes,
+    /// empty quoted arguments, environment assignments, and arbitrary custom
+    /// wrappers (Steam-parity policy: no 7-word allowlist or token-count cap).
+    pub fn parse(raw: &str) -> Result<Self, LaunchOptionsError> {
+        let tokens = tokenize_launch_options(raw)?;
+        let Some(cmd_pos) = tokens
+            .iter()
+            .position(|tok| tok.value.eq_ignore_ascii_case("%command%"))
+        else {
+            return Ok(Self {
+                env: Vec::new(),
+                wrapper: Vec::new(),
+                args: tokens.into_iter().map(|t| t.value).collect(),
+            });
+        };
+
+        let mut env = Vec::new();
+        let mut wrapper = Vec::new();
+        let mut in_wrapper = false;
+        for tok in tokens.iter().take(cmd_pos) {
+            if !in_wrapper
+                && let Some(eq) = tok.unquoted_eq
+                && is_valid_env_name(&tok.value[..eq])
+            {
+                env.push((tok.value[..eq].to_owned(), tok.value[eq + 1..].to_owned()));
+                continue;
+            }
+            in_wrapper = true;
+            wrapper.push(tok.value.clone());
+        }
+
+        // Extra standalone %command% tokens after the first placeholder are dropped
+        // (matching Steam and client::launch::UserOptions::parse), while literal
+        // embedded substrings such as `--hint="%command%"` are preserved intact.
+        let args = tokens[cmd_pos + 1..]
+            .iter()
+            .filter(|tok| !tok.value.eq_ignore_ascii_case("%command%"))
+            .map(|tok| tok.value.clone())
+            .collect();
+
+        Ok(Self { env, wrapper, args })
+    }
+
+    /// True when no environment variables, wrappers, or game arguments are set.
+    pub fn is_empty(&self) -> bool {
+        self.env.is_empty() && self.wrapper.is_empty() && self.args.is_empty()
+    }
+
+    /// True when serialization emits a `%command%` prefix (`env` or `wrapper` non-empty).
+    pub fn has_command_prefix(&self) -> bool {
+        !self.env.is_empty() || !self.wrapper.is_empty()
+    }
+
+    /// True when any wrapper command invokes a Steam client binary (recursion guard),
+    /// without restricting arbitrary non-7-word wrappers or `STEAM_*` env variables.
+    pub fn invokes_steam_wrapper(&self) -> bool {
+        self.wrapper.iter().any(|token| {
+            if token
+                .split_once('=')
+                .is_some_and(|(key, _)| is_valid_env_name(key))
+            {
+                return false;
+            }
+            let base = token
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            matches!(
+                base.as_str(),
+                "steam" | "steam.exe" | "steam.sh" | "steamwebhelper" | "steamhost" | "steam-jupiter"
+            )
+        })
+    }
+
+    /// Look up the effective value of an environment variable (last wins if repeated).
+    pub fn get_env(&self, key: &str) -> Option<&str> {
+        self.env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Set or update an environment variable in place without disturbing other
+    /// env vars, wrappers, or game arguments. Collapses any shadowed duplicate
+    /// entries for `key` so [`LaunchOptions::get_env`] always observes `value`.
+    pub fn set_env(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<(), LaunchOptionsError> {
+        let key = key.into();
+        let value = value.into();
+        if !is_valid_env_name(&key) {
+            return Err(LaunchOptionsError::InvalidEnvName(key));
+        }
+        if has_forbidden_control(&value) {
+            return Err(LaunchOptionsError::NullOrControlChar);
+        }
+        let mut replaced = false;
+        self.env.retain_mut(|(k, v)| {
+            if k == &key {
+                if !replaced {
+                    *v = value.clone();
+                    replaced = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        });
+        if !replaced {
+            self.env.push((key, value));
+        }
+        Ok(())
+    }
+
+    /// Remove all leading environment entries for `key`, returning the last removed value.
+    pub fn remove_env(&mut self, key: &str) -> Option<String> {
+        let mut removed = None;
+        self.env.retain(|(k, v)| {
+            if k == key {
+                removed = Some(v.clone());
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+
+    /// Idempotently prepend a wrapper command token sequence (1 word or arbitrary
+    /// multi-word non-7-word wrapper) before `%command%`.
+    ///
+    /// Returns `Ok(true)` if inserted, or `Ok(false)` if the exact sequence is
+    /// already present in `self.wrapper`.
+    pub fn inject_wrapper<I, S>(&mut self, tokens: I) -> Result<bool, LaunchOptionsError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let seq: Vec<String> = tokens.into_iter().map(Into::into).collect();
+        if seq.is_empty() {
+            return Ok(false);
+        }
+        for tok in &seq {
+            if tok.is_empty() || tok.eq_ignore_ascii_case("%command%") {
+                return Err(LaunchOptionsError::InvalidWrapperToken);
+            }
+            if has_forbidden_control(tok) {
+                return Err(LaunchOptionsError::NullOrControlChar);
+            }
+        }
+        if contains_subslice(&self.wrapper, &seq).is_some() {
+            return Ok(false);
+        }
+        let mut next = Vec::with_capacity(seq.len() + self.wrapper.len());
+        next.extend(seq);
+        next.append(&mut self.wrapper);
+        self.wrapper = next;
+        Ok(true)
+    }
+
+    /// Remove the first exact contiguous occurrence of `tokens` from `self.wrapper`
+    /// without altering other wrapper layers, env vars, or game arguments.
+    pub fn strip_wrapper(&mut self, tokens: &[&str]) -> bool {
+        let Some(pos) = contains_subslice_str(&self.wrapper, tokens) else {
+            return false;
+        };
+        self.wrapper.drain(pos..pos + tokens.len());
+        true
+    }
+
+    /// Compose an outer `%command%` wrapper layer template around `self`
+    /// (e.g. `MANGOHUD=1 gamescope -W 1920 -H 1080 -- %command% --extra="a b"`).
+    ///
+    /// - Outer layer env vars are prepended as defaults without overwriting
+    ///   existing explicit inner/user overrides for the same key.
+    /// - Outer layer wrapper tokens are prepended idempotently before existing wrappers.
+    /// - Outer layer trailing args are appended idempotently after existing game args.
+    pub fn inject_wrapper_layer(&mut self, layer_template: &str) -> Result<bool, LaunchOptionsError> {
+        if layer_template.trim().is_empty() {
+            return Ok(false);
+        }
+        let raw_tokens = tokenize_launch_options(layer_template)?;
+        if !raw_tokens
+            .iter()
+            .any(|tok| tok.value.eq_ignore_ascii_case("%command%"))
+        {
+            return Err(LaunchOptionsError::MissingCommandPlaceholder);
+        }
+        let layer = Self::parse(layer_template)?;
+        let mut changed = false;
+
+        let mut new_env: Vec<(String, String)> = Vec::with_capacity(layer.env.len() + self.env.len());
+        for (k, v) in layer.env {
+            if !self.env.iter().any(|(ek, _)| ek == &k) {
+                if let Some((_, existing)) = new_env.iter_mut().find(|(ek, _)| ek == &k) {
+                    *existing = v;
+                } else {
+                    new_env.push((k, v));
+                }
+                changed = true;
+            }
+        }
+        if !new_env.is_empty() {
+            new_env.append(&mut self.env);
+            self.env = new_env;
+        }
+
+        if !layer.wrapper.is_empty() && self.inject_wrapper(layer.wrapper)? {
+            changed = true;
+        }
+
+        if !layer.args.is_empty() && contains_subslice(&self.args, &layer.args).is_none() {
+            self.args.extend(layer.args);
+            changed = true;
+        }
+
+        Ok(changed)
+    }
+
+    /// Strip a previously injected `%command%` wrapper layer template from `self`.
+    ///
+    /// Removes matching contiguous wrapper tokens, removes env vars only when
+    /// both key AND value match the layer (preserving explicit user overrides),
+    /// and removes matching contiguous layer args.
+    pub fn strip_wrapper_layer(&mut self, layer_template: &str) -> Result<bool, LaunchOptionsError> {
+        if layer_template.trim().is_empty() {
+            return Ok(false);
+        }
+        let raw_tokens = tokenize_launch_options(layer_template)?;
+        if !raw_tokens
+            .iter()
+            .any(|tok| tok.value.eq_ignore_ascii_case("%command%"))
+        {
+            return Err(LaunchOptionsError::MissingCommandPlaceholder);
+        }
+        let layer = Self::parse(layer_template)?;
+        let mut changed = false;
+
+        if !layer.wrapper.is_empty()
+            && let Some(pos) = contains_subslice(&self.wrapper, &layer.wrapper)
+        {
+            self.wrapper.drain(pos..pos + layer.wrapper.len());
+            changed = true;
+        }
+
+        for (k, v) in &layer.env {
+            let before = self.env.len();
+            self.env.retain(|(ek, ev)| !(ek == k && ev == v));
+            if self.env.len() != before {
+                changed = true;
+            }
+        }
+
+        if !layer.args.is_empty()
+            && let Some(pos) = contains_subslice(&self.args, &layer.args)
+        {
+            self.args.drain(pos..pos + layer.args.len());
+            changed = true;
+        }
+
+        Ok(changed)
+    }
+
+    /// Compose an ordered stack of launch option layers from outermost wrapper
+    /// layer to innermost game/user options into a single normalized [`LaunchOptions`].
+    pub fn compose_layers(outer_to_inner: &[&str]) -> Result<Self, LaunchOptionsError> {
+        let Some((&innermost, outer_layers)) = outer_to_inner.split_last() else {
+            return Ok(Self::default());
+        };
+        let mut composed = Self::parse(innermost)?;
+        for &layer in outer_layers.iter().rev() {
+            composed.inject_wrapper_layer(layer)?;
+        }
+        Ok(composed)
+    }
+
+    /// Render back into a shell-quoted Steam Launch Options string that
+    /// round-trips losslessly through [`LaunchOptions::parse`].
+    pub fn serialize(&self) -> String {
+        let mut parts = Vec::with_capacity(self.env.len() + self.wrapper.len() + self.args.len() + 1);
+        for (key, value) in &self.env {
+            if value.is_empty() {
+                parts.push(format!("{key}="));
+            } else {
+                parts.push(format!("{key}={}", quote_shell_word(value)));
+            }
+        }
+        for (idx, word) in self.wrapper.iter().enumerate() {
+            parts.push(format_word(word, idx == 0));
+        }
+        if self.has_command_prefix() {
+            parts.push("%command%".to_owned());
+        }
+        for arg in &self.args {
+            parts.push(format_word(arg, false));
+        }
+        parts.join(" ")
+    }
+}
+
+impl std::fmt::Display for LaunchOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.serialize())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -729,6 +1263,265 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p03b_p04b_command_launch_options_complex_quoting_env_escapes_and_roundtrip() {
+        // Canonical brief scenario: mixed double/single quotes, embedded spaces,
+        // wrapper, %command%, and quoted flag values + bare flags.
+        let raw = r#"FOO="hello world" BAR='a b' gamemoderun %command% --opt="x y" --flag"#;
+        let parsed = LaunchOptions::parse(raw).unwrap();
+        assert_eq!(
+            parsed.env,
+            vec![
+                ("FOO".into(), "hello world".into()),
+                ("BAR".into(), "a b".into()),
+            ]
+        );
+        assert_eq!(parsed.wrapper, vec!["gamemoderun"]);
+        assert_eq!(parsed.args, vec!["--opt=x y", "--flag"]);
+
+        let serialized = parsed.serialize();
+        assert_eq!(
+            LaunchOptions::parse(&serialized).unwrap(),
+            parsed,
+            "round-trip failed for serialized: {serialized}"
+        );
+
+        // Escaped quotes, backslashes, Windows paths, single-quote literals,
+        // unquoted escapes, adjacent quotes, empty values/args, and Unicode.
+        let escaped_raw = concat!(
+            r#"ESCAPED="say \"hi\" \\ \$5 \`ok\`" "#,
+            r#"WIN_PATH="C:\Games\My Game" "#,
+            r#"WIN_DIR="C:\Games\\" "#,
+            r#"SINGLE='keep \n "quotes" $RAW' "#,
+            r#"UNQUOTED=hello\ world "#,
+            r#"MIXED='can'\''t '"stop \"now\"" "#,
+            r#"EMPTY= EMPTY_Q="" "#,
+            r#"LANG="zh_CN.UTF-8" "#,
+            r#"/opt/My\ Wrappers/run.sh "/opt/dir with spaces/tool" "#,
+            r#"%COMMAND% "#,
+            r#"--save '存档 1' --empty "" --empty2 '' --msg='it'\''s "ok" \ $1 `x`'"#,
+        );
+        let complex = LaunchOptions::parse(escaped_raw).unwrap();
+        assert_eq!(complex.get_env("ESCAPED"), Some(r#"say "hi" \ $5 `ok`"#));
+        assert_eq!(complex.get_env("WIN_PATH"), Some(r#"C:\Games\My Game"#));
+        assert_eq!(complex.get_env("WIN_DIR"), Some(r#"C:\Games\"#));
+        assert_eq!(complex.get_env("SINGLE"), Some(r#"keep \n "quotes" $RAW"#));
+        assert_eq!(complex.get_env("UNQUOTED"), Some("hello world"));
+        assert_eq!(complex.get_env("MIXED"), Some(r#"can't stop "now""#));
+        assert_eq!(complex.get_env("EMPTY"), Some(""));
+        assert_eq!(complex.get_env("EMPTY_Q"), Some(""));
+        assert_eq!(complex.get_env("LANG"), Some("zh_CN.UTF-8"));
+        assert_eq!(
+            complex.wrapper,
+            vec!["/opt/My Wrappers/run.sh", "/opt/dir with spaces/tool"]
+        );
+        assert_eq!(
+            complex.args,
+            vec![
+                "--save",
+                "存档 1",
+                "--empty",
+                "",
+                "--empty2",
+                "",
+                r#"--msg=it's "ok" \ $1 `x`"#,
+            ]
+        );
+        let rt = complex.serialize();
+        assert_eq!(
+            LaunchOptions::parse(&rt).unwrap(),
+            complex,
+            "complex escaped round-trip failed for: {rt}"
+        );
+
+        // Quoted wrapper token resembling NAME=VAL stays in wrapper (not promoted to env).
+        let literal_eq_wrapper = LaunchOptions::parse(r#""FOO=not an env" %command% --ok"#).unwrap();
+        assert!(literal_eq_wrapper.env.is_empty());
+        assert_eq!(literal_eq_wrapper.wrapper, vec!["FOO=not an env"]);
+        assert_eq!(
+            LaunchOptions::parse(&literal_eq_wrapper.serialize()).unwrap(),
+            literal_eq_wrapper
+        );
+
+        // Quoted/uppercase %command% markers split cleanly while embedded literals stay args.
+        for marker in ["%command%", "%COMMAND%", "\"%command%\"", "'%Command%'"] {
+            let s = format!(r#"FOO="a b" gamemoderun {marker} --hint="%command%" 'a %command% b' %command%2"#);
+            let p = LaunchOptions::parse(&s).unwrap();
+            assert_eq!(p.env, vec![("FOO".into(), "a b".into())]);
+            assert_eq!(p.wrapper, vec!["gamemoderun"]);
+            assert_eq!(p.args, vec!["--hint=%command%", "a %command% b", "%command%2"]);
+            assert_eq!(LaunchOptions::parse(&p.serialize()).unwrap(), p);
+        }
+    }
+
+    #[test]
+    fn p03b_p04b_command_wrapper_inject_strip_multi_layer_and_non_7_word_steam_parity() {
+        let base_raw = r#"FOO="hello world" BAR='a b' gamemoderun %command% --opt="x y" --flag"#;
+        let base = LaunchOptions::parse(base_raw).unwrap();
+
+        // Steam-parity non-7-word wrappers (arbitrary custom binaries and >7 wrapper tokens).
+        let non_7_word_layer = concat!(
+            r#"DXVK_HUD="fps,frametimes" "#,
+            r#"gamescope -W 1920 -H 1080 -r 60 --adaptive-sync --hdr-enabled -- "#,
+            r#""/opt/custom tools/my wrapper.sh" --profile "Odin 3" --threads 8 %command% --extra="z w""#,
+        );
+        let armada_layer = r#"ENABLE_GAMESCOPE_WSI=1 /usr/libexec/armada/armada-game-launch %command%"#;
+
+        // Multi-layer composition (outermost -> middle -> innermost).
+        let composed = LaunchOptions::compose_layers(&[non_7_word_layer, armada_layer, base_raw]).unwrap();
+        assert!(!composed.invokes_steam_wrapper());
+        assert!(
+            composed.wrapper.len() > 7,
+            "must preserve arbitrary >7-word non-allowlist wrappers: {:?}",
+            composed.wrapper
+        );
+        assert_eq!(composed.get_env("FOO"), Some("hello world"));
+        assert_eq!(composed.get_env("BAR"), Some("a b"));
+        assert_eq!(composed.get_env("DXVK_HUD"), Some("fps,frametimes"));
+        assert_eq!(composed.get_env("ENABLE_GAMESCOPE_WSI"), Some("1"));
+        assert_eq!(composed.args, vec!["--opt=x y", "--flag", "--extra=z w"]);
+
+        // Serializing and re-parsing the multi-layer stack is 100% lossless.
+        let serialized = composed.serialize();
+        let mut reparsed = LaunchOptions::parse(&serialized).unwrap();
+        assert_eq!(reparsed, composed);
+
+        // Re-injecting the same wrapper or layer is strictly idempotent (zero duplication).
+        assert!(!reparsed.inject_wrapper(["/usr/libexec/armada/armada-game-launch"]).unwrap());
+        assert!(!reparsed.inject_wrapper_layer(non_7_word_layer).unwrap());
+        assert_eq!(reparsed, composed);
+
+        // Strip injected layers back out -> restores original base options losslessly!
+        assert!(reparsed.strip_wrapper_layer(non_7_word_layer).unwrap());
+        let mid_serialized = reparsed.serialize();
+        let mut mid_reparsed = LaunchOptions::parse(&mid_serialized).unwrap();
+        assert_eq!(mid_reparsed, reparsed);
+        assert!(mid_reparsed.strip_wrapper_layer(armada_layer).unwrap());
+        assert_eq!(mid_reparsed, base);
+        assert_eq!(LaunchOptions::parse(&mid_reparsed.serialize()).unwrap(), base);
+
+        // Direct inject_wrapper / strip_wrapper + set_env / remove_env preserve unrelated entries.
+        let mut custom = base.clone();
+        assert!(custom.inject_wrapper(["box64", "--dynarec", "1"]).unwrap());
+        custom.set_env("BOX64_LOG", "1").unwrap();
+        let rt_custom = LaunchOptions::parse(&custom.serialize()).unwrap();
+        assert_eq!(rt_custom, custom);
+        assert!(custom.strip_wrapper(&["box64", "--dynarec", "1"]));
+        assert_eq!(custom.remove_env("BOX64_LOG").as_deref(), Some("1"));
+        assert_eq!(custom, base);
+
+        // Outer layer default env must NOT overwrite explicit user env override,
+        // and stripping the outer layer must NOT delete the user's explicit override.
+        let mut user_override = LaunchOptions::parse("MANGOHUD=0 %command% --novid").unwrap();
+        let hud_layer = "MANGOHUD=1 mangohud --dlsym %command%";
+        assert!(user_override.inject_wrapper_layer(hud_layer).unwrap());
+        assert_eq!(user_override.get_env("MANGOHUD"), Some("0"));
+        assert_eq!(user_override.wrapper, vec!["mangohud", "--dlsym"]);
+        assert!(user_override.strip_wrapper_layer(hud_layer).unwrap());
+        assert_eq!(user_override.get_env("MANGOHUD"), Some("0"));
+        assert!(user_override.wrapper.is_empty());
+        assert_eq!(user_override.args, vec!["--novid"]);
+
+        // Duplicate standalone %command% in raw input collapses cleanly without mangling args.
+        let dup_cmd = LaunchOptions::parse(r#"FOO="a b" gamemoderun %command% --one %COMMAND% --two="c d""#).unwrap();
+        assert_eq!(dup_cmd.env, vec![("FOO".into(), "a b".into())]);
+        assert_eq!(dup_cmd.wrapper, vec!["gamemoderun"]);
+        assert_eq!(dup_cmd.args, vec!["--one", "--two=c d"]);
+        assert_eq!(LaunchOptions::parse(&dup_cmd.serialize()).unwrap(), dup_cmd);
+
+        // Repeated env keys in raw input: set_env updates cleanly without leaving shadowed duplicates,
+        // and `env KEY=VAL` prefix commands + mixed quote/backslash wrapper paths round-trip losslessly.
+        let mut dup_env = LaunchOptions::parse("FOO=1 BAR=ok FOO=2 %command% --flag").unwrap();
+        assert_eq!(dup_env.get_env("FOO"), Some("2"));
+        dup_env.set_env("FOO", "hello world").unwrap();
+        assert_eq!(dup_env.get_env("FOO"), Some("hello world"));
+        assert_eq!(dup_env.env, vec![("FOO".into(), "hello world".into()), ("BAR".into(), "ok".into())]);
+
+        let env_cmd = LaunchOptions::parse(
+            r#"WINEDLLOVERRIDES="dinput8=n,b;dbghelp=n,b" FOO="hello world" BAR='a b' env MANGOHUD=1 "/opt/Odin's \"3\" \\Wrap/run.sh" %command% --opt="x y" --flag"#,
+        )
+        .unwrap();
+        assert_eq!(env_cmd.get_env("WINEDLLOVERRIDES"), Some("dinput8=n,b;dbghelp=n,b"));
+        assert_eq!(env_cmd.get_env("FOO"), Some("hello world"));
+        assert_eq!(env_cmd.get_env("BAR"), Some("a b"));
+        assert_eq!(
+            env_cmd.wrapper,
+            vec!["env", "MANGOHUD=1", r#"/opt/Odin's "3" \Wrap/run.sh"#]
+        );
+        assert_eq!(env_cmd.args, vec!["--opt=x y", "--flag"]);
+        assert_eq!(LaunchOptions::parse(&env_cmd.serialize()).unwrap(), env_cmd);
+    }
+
+    #[test]
+    fn p03b_p04b_command_launch_options_empty_whitespace_args_only_and_error_boundaries() {
+        // Empty and whitespace-only options round-trip cleanly to empty.
+        for empty in ["", "   ", "\t  \t"] {
+            let mut opts = LaunchOptions::parse(empty).unwrap();
+            assert!(opts.is_empty());
+            assert!(!opts.has_command_prefix());
+            assert_eq!(opts.serialize(), "");
+            assert!(opts.inject_wrapper(["gamemoderun"]).unwrap());
+            assert_eq!(opts.serialize(), "gamemoderun %command%");
+            assert_eq!(LaunchOptions::parse(&opts.serialize()).unwrap(), opts);
+            assert!(opts.strip_wrapper(&["gamemoderun"]));
+            assert!(opts.is_empty());
+            assert_eq!(opts.serialize(), "");
+        }
+
+        // Args-only (no %command%) -> inject wrapper -> strip wrapper restores args-only cleanly.
+        let mut args_only = LaunchOptions::parse(r#"--opt="x y" --flag"#).unwrap();
+        assert!(!args_only.has_command_prefix());
+        assert_eq!(args_only.args, vec!["--opt=x y", "--flag"]);
+        assert!(args_only.inject_wrapper(["/opt/custom/my wrapper", "--fast"]).unwrap());
+        let with_wrapper = args_only.serialize();
+        assert_eq!(with_wrapper, r#""/opt/custom/my wrapper" --fast %command% --opt="x y" --flag"#);
+        let mut reparsed = LaunchOptions::parse(&with_wrapper).unwrap();
+        assert_eq!(reparsed, args_only);
+        assert!(reparsed.strip_wrapper(&["/opt/custom/my wrapper", "--fast"]));
+        assert!(!reparsed.has_command_prefix());
+        assert_eq!(reparsed.serialize(), r#"--opt="x y" --flag"#);
+
+        // Steam recursion detector catches Steam wrapper binaries, ignores STEAM_* env vars.
+        assert!(LaunchOptions::parse("steam %command%").unwrap().invokes_steam_wrapper());
+        assert!(LaunchOptions::parse("/usr/bin/steam.sh %command%").unwrap().invokes_steam_wrapper());
+        assert!(LaunchOptions::parse("mangohud /usr/bin/steamwebhelper %command%").unwrap().invokes_steam_wrapper());
+        assert!(!LaunchOptions::parse("STEAM_DIR=/home/deck/.local/share/Steam gamemoderun %command%").unwrap().invokes_steam_wrapper());
+
+        // Malformed inputs fail closed with typed errors.
+        assert_eq!(
+            LaunchOptions::parse(r#"FOO="unclosed %command%"#),
+            Err(LaunchOptionsError::UnclosedQuote('"'))
+        );
+        assert_eq!(
+            LaunchOptions::parse("BAR='unclosed %command%"),
+            Err(LaunchOptionsError::UnclosedQuote('\''))
+        );
+        assert_eq!(
+            LaunchOptions::parse(r#"gamemoderun %command% --bad\"#),
+            Err(LaunchOptionsError::TrailingEscape)
+        );
+        assert_eq!(
+            LaunchOptions::parse("FOO=1\0%command%"),
+            Err(LaunchOptionsError::NullOrControlChar)
+        );
+        assert_eq!(
+            LaunchOptions::parse("FOO=1\n%command%"),
+            Err(LaunchOptionsError::NullOrControlChar)
+        );
+        assert_eq!(
+            LaunchOptions::default().set_env("1BAD", "x"),
+            Err(LaunchOptionsError::InvalidEnvName("1BAD".into()))
+        );
+        assert_eq!(
+            LaunchOptions::default().inject_wrapper(["%command%"]),
+            Err(LaunchOptionsError::InvalidWrapperToken)
+        );
+        assert_eq!(
+            LaunchOptions::default().inject_wrapper_layer("gamemoderun --no-placeholder"),
+            Err(LaunchOptionsError::MissingCommandPlaceholder)
+        );
     }
 
     /// Reads this machine's Steam install when there is one (no assertions
