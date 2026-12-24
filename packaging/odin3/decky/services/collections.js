@@ -11,6 +11,10 @@ function validateCollectionName(raw) {
   return trimmed;
 }
 
+function normalizeCollectionName(name) {
+  return name.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
 function extractAppId(entry) {
   if (entry && typeof entry === "object" && Object.hasOwn(entry, "appid")) {
     return appId(entry.appid);
@@ -41,9 +45,10 @@ function snapshot(data, scope) {
     if (!row || typeof row !== "object" ||
         !Object.hasOwn(row, "id") || !Object.hasOwn(row, "name") || !Object.hasOwn(row, "appids")) continue;
     const {id, name, dynamic, appids} = row;
+    const normalizedName = typeof name === "string" ? normalizeCollectionName(name) : "";
     if (typeof id !== "string" || !id || id.trim() !== id || /\p{Cc}/u.test(id) || records.has(id) ||
         typeof name !== "string" || !name || name.trim() !== name || /\p{Cc}/u.test(name) ||
-        [...name].length > MAX_COLLECTION_NAME_LEN || names.has(name.toLowerCase()) ||
+        [...name].length > MAX_COLLECTION_NAME_LEN || !normalizedName || names.has(normalizedName) ||
         (dynamic !== undefined && dynamic !== false) || !Array.isArray(appids)) continue;
     const members = new Set(appids);
     if (members.size !== appids.length) continue;
@@ -55,7 +60,7 @@ function snapshot(data, scope) {
       }
     }
     if (!validMembers) continue;
-    names.add(name.toLowerCase());
+    names.add(normalizedName);
     records.set(id, {id, name, members, disclosed: true});
   }
   return {records, visible};
@@ -68,7 +73,7 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
     const id = extractAppId(value);
     return id && visible?.has(id) ? id : undefined;
   };
-  const keyFor = name => name.toLowerCase();
+  const keyFor = normalizeCollectionName;
   // Share only an identical, still-pending request for this projection. Never
   // convert a staged proposal/denial into a successful durable receipt.
   function submit(source, name, method, appids, validate) {
@@ -322,7 +327,7 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
         result => receipt(result, matches.name, matches.id));
       if (records) {
         for (const row of records.values()) {
-          if (row.name.toLowerCase() === cleanName.toLowerCase()) {
+          if (keyFor(row.name) === keyFor(cleanName)) {
             const members = new Set(row.members);
             for (const id of distinct) members.delete(id);
             records.set(row.id, {...row, members, disclosed: false});

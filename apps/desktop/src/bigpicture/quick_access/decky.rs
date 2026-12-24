@@ -2422,7 +2422,7 @@ impl TechPanel {
         self.notice = None;
     }
     fn refresh(&mut self, f: &mut Frame<'_>, plugin: &Plugin) {
-        self.preview = None;
+        let prev_filter = self.preview.take().map(|p| p.filter().clone());
         let owner = self.source.owner;
         let result = context::p08_catalog(f, owner).and_then(|(apps, mut inputs)| {
             inputs.extend(self.source.proposals());
@@ -2431,7 +2431,13 @@ impl TechPanel {
                 .into_iter().map(|(_,row)|row)
                 .filter(|r| r.appids.is_subset(&visible) && context::title(&r.name) == Some(r.name.as_str()))
                 .collect::<Vec<_>>();
-            collection_preview::ManualPreview::new(owner, Some(owner), &plugin.name, &visible, &existing, &inputs)
+            let mut preview = collection_preview::ManualPreview::new(
+                owner, Some(owner), &plugin.name, &visible, &existing, &inputs,
+            )?;
+            if let Some(filter) = prev_filter {
+                preview.set_filter(filter);
+            }
+            Some(preview)
         });
         self.notice = result.is_none().then(|| t!("Collection preview unavailable"));
         self.preview = result;
@@ -2658,13 +2664,7 @@ impl TechPanel {
             if rows.button(qa_id("p08-next-category"), icons::LIST, t!("Next category"),
                 filter.category.as_deref().unwrap_or(t!("All")), false)
             {
-                let categories: std::collections::BTreeSet<_> = preview.candidates().iter()
-                    .filter_map(|row| row.category.as_deref()).collect();
-                let next = match filter.category.as_deref() {
-                    None => categories.first().copied(),
-                    Some(old) => categories.iter().copied().find(|c| *c > old),
-                };
-                filter.category = next.map(str::to_owned);
+                filter.category = preview.next_category(filter.category.as_deref());
             }
             rows.caption(t!("Minimum games"));
             let rect = rows.next_rect(36.);
@@ -2680,7 +2680,7 @@ impl TechPanel {
             {
                 filter.min_games = next_p08_min_games(
                     filter.min_games,
-                    preview.candidates().iter().map(|candidate| candidate.appids.len()),
+                    preview.min_games_candidate_counts_for(&filter),
                 );
             }
             if rows.button(qa_id("p08-hide"),icons::LIST,t!("Hide existing collections"),
@@ -2736,14 +2736,21 @@ impl TechPanel {
         }
         true
     }
-    fn preview_summary(rows: &mut DrawerRows<'_>, preview: &collection_preview::ManualPreview) {
+    fn preview_summary_lines(preview: &collection_preview::ManualPreview) -> [String; 2] {
         let summary = preview.summary();
-        rows.note(&t!("Showing {visible}/{total}; selected {selected} ({games} games)",
-            visible=summary.visible_candidates, total=summary.total_candidates,
-            selected=summary.selected_candidates, games=summary.selected_unique_apps));
-        rows.note(&t!("Ignoring current filters: eligible {eligible}; existing {duplicates}; skipped {skipped}",
-            eligible=summary.eligible_candidates, duplicates=summary.duplicate_candidates,
-            skipped=summary.skipped_empty+summary.skipped_invalid+summary.skipped_duplicate_candidates));
+        [
+            t!("Showing {visible}/{total}; selected {selected} ({games} games)",
+                visible=summary.visible_candidates, total=summary.total_candidates,
+                selected=summary.selected_candidates, games=summary.selected_unique_apps),
+            t!("Ignoring current filters: eligible {eligible}; existing {duplicates}; skipped {skipped}",
+                eligible=summary.eligible_candidates, duplicates=summary.duplicate_candidates,
+                skipped=summary.skipped_empty+summary.skipped_invalid+summary.skipped_duplicate_candidates),
+        ]
+    }
+    fn preview_summary(rows: &mut DrawerRows<'_>, preview: &collection_preview::ManualPreview) {
+        for line in Self::preview_summary_lines(preview) {
+            rows.note(&line);
+        }
     }
 }
 
@@ -4102,6 +4109,131 @@ mod tests {
             );
             preview.set_filter(filter);
         }
+    }
+
+    #[test]
+    fn p08_multi_category_and_hidden_duplicates_threshold_sweep_preserves_footer() {
+        use collection_preview::{
+            CandidateInput, ExistingCollection, ManualPreview, PreviewError, PreviewFilter,
+        };
+
+        let visible = (1..=150).collect();
+        let existing = [ExistingCollection {
+            name: "Deck Verified".into(),
+            appids: (1..=60).collect(),
+        }];
+        let inputs = [
+            CandidateInput {
+                name: "Deck Verified".into(),
+                category: Some("Steam Deck".into()),
+                appids: (1..=60).collect(),
+            },
+            CandidateInput {
+                name: "Deck Playable".into(),
+                category: Some("Steam Deck".into()),
+                appids: (1..=120).collect(),
+            },
+            CandidateInput {
+                name: "DX12".into(),
+                category: Some("Graphics API".into()),
+                appids: (1..=70).collect(),
+            },
+            CandidateInput {
+                name: "Hidden Empty".into(),
+                category: Some("Graphics API".into()),
+                appids: vec![9999],
+            },
+        ];
+        let mut preview = ManualPreview::new(
+            41,
+            Some(41),
+            "Tech Collections",
+            &visible,
+            &existing,
+            &inputs,
+        )
+        .expect("authorized multi-category preview");
+
+        // Category filter "Graphics API" sweeps only DX12 (70 -> 71 -> 0), skipping Steam Deck's 61/121.
+        preview.set_filter(PreviewFilter {
+            category: Some("graphics  api".into()),
+            min_games: 50,
+            ..Default::default()
+        });
+        crate::builtin::with_language(i18n::Lang::English, || {
+            for (expected_min, expected_visible) in [(50, 1), (71, 0), (0, 1)] {
+                assert_eq!(preview.filter().min_games, expected_min);
+                assert_eq!(preview.filtered_candidates().len(), expected_visible);
+                let summary = preview.summary();
+                assert_eq!(summary.visible_candidates, expected_visible);
+                assert_eq!(summary.eligible_candidates, 2);
+                assert_eq!(summary.duplicate_candidates, 1);
+                assert_eq!(
+                    summary.skipped_empty + summary.skipped_invalid + summary.skipped_duplicate_candidates,
+                    1
+                );
+                assert_eq!(
+                    TechPanel::preview_summary_lines(&preview),
+                    [
+                        format!("Showing {expected_visible}/3; selected 0 (0 games)"),
+                        "Ignoring current filters: eligible 2; existing 1; skipped 1".to_owned(),
+                    ]
+                );
+                assert_eq!(preview.clone().commit_plan(41, &[]), Err(PreviewError::NothingSelected));
+
+                let mut filter = preview.filter().clone();
+                filter.min_games = next_p08_min_games(
+                    filter.min_games,
+                    preview.min_games_candidate_counts_for(&filter),
+                );
+                preview.set_filter(filter);
+            }
+
+            // Select DX12 (70 games) and verify the footer preserves selection while Steam Deck + hide_duplicates sweeps.
+            let dx12_id = preview
+                .candidates()
+                .iter()
+                .find(|c| c.name == "DX12")
+                .expect("DX12 candidate")
+                .id
+                .clone();
+            assert!(preview.set_selected(&dx12_id, true));
+
+            // Steam Deck + hide_duplicates skips the hidden duplicate Deck Verified's 61 breakpoint.
+            preview.set_filter(PreviewFilter {
+                category: Some("Steam Deck".into()),
+                min_games: 50,
+                hide_duplicates: true,
+                query: String::new(),
+            });
+            for (expected_min, expected_visible, expected_hidden_dups) in
+                [(50, 1, 1), (121, 0, 0), (0, 1, 1)]
+            {
+                assert_eq!(preview.filter().min_games, expected_min);
+                assert_eq!(preview.filtered_candidates().len(), expected_visible);
+                assert_eq!(preview.hidden_duplicate_count(), expected_hidden_dups);
+                let summary = preview.summary();
+                assert_eq!(summary.visible_candidates, expected_visible);
+                assert_eq!(summary.eligible_candidates, 2);
+                assert_eq!(summary.duplicate_candidates, 1);
+                assert_eq!(summary.selected_candidates, 1);
+                assert_eq!(summary.selected_unique_apps, 70);
+                assert_eq!(
+                    TechPanel::preview_summary_lines(&preview),
+                    [
+                        format!("Showing {expected_visible}/3; selected 1 (70 games)"),
+                        "Ignoring current filters: eligible 2; existing 1; skipped 1".to_owned(),
+                    ]
+                );
+
+                let mut filter = preview.filter().clone();
+                filter.min_games = next_p08_min_games(
+                    filter.min_games,
+                    preview.min_games_candidate_counts_for(&filter),
+                );
+                preview.set_filter(filter);
+            }
+        });
     }
 
     #[test]

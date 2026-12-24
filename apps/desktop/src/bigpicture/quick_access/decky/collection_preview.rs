@@ -586,9 +586,12 @@ impl ManualPreview {
     }
 
     pub(super) fn filtered_candidates(&self) -> Vec<&PreviewCandidate> {
-        let query = normalize_collection_name(&self.filter.query);
-        let category_filter = self
-            .filter
+        self.filtered_candidates_for(&self.filter)
+    }
+
+    pub(super) fn filtered_candidates_for(&self, filter: &PreviewFilter) -> Vec<&PreviewCandidate> {
+        let query = normalize_collection_name(&filter.query);
+        let category_filter = filter
             .category
             .as_deref()
             .map(normalize_collection_name)
@@ -606,10 +609,10 @@ impl ManualPreview {
                 if only_installed && !self.installed.as_ref().is_some_and(|ids| !ids.is_disjoint(&candidate.appids)) {
                     return false;
                 }
-                if self.filter.hide_duplicates && candidate.duplicate != DuplicateStatus::Unique {
+                if filter.hide_duplicates && candidate.duplicate != DuplicateStatus::Unique {
                     return false;
                 }
-                if candidate.appids.len() < self.filter.min_games {
+                if candidate.appids.len() < filter.min_games {
                     return false;
                 }
                 if !by_category && let Some(wanted_cat) = category_filter.as_deref() {
@@ -636,6 +639,82 @@ impl ManualPreview {
                 true
             })
             .collect()
+    }
+
+    fn normalized_categories(&self) -> BTreeMap<String, &str> {
+        let mut by_norm: BTreeMap<String, &str> = BTreeMap::new();
+        for row in &self.candidates {
+            if let Some(cat) = row.category.as_deref() {
+                let norm = normalize_collection_name(cat);
+                if !norm.is_empty() {
+                    by_norm
+                        .entry(norm)
+                        .and_modify(|existing| {
+                            if cat.len().cmp(&existing.len()).then_with(|| cat.cmp(existing)).is_lt() {
+                                *existing = cat;
+                            }
+                        })
+                        .or_insert(cat);
+                }
+            }
+        }
+        by_norm
+    }
+
+    /// Deterministic, case/whitespace-deduplicated category list ordered by
+    /// normalized category key across all preview candidates.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn categories(&self) -> Vec<&str> {
+        self.normalized_categories().into_values().collect()
+    }
+
+    /// Advance the category picker deterministically using normalized category
+    /// keys so case/whitespace variants never produce duplicate steps and
+    /// manually typed categories still step cleanly through remaining categories.
+    pub(super) fn next_category(&self, current: Option<&str>) -> Option<String> {
+        let by_norm = self.normalized_categories();
+        let current_norm = current
+            .map(normalize_collection_name)
+            .filter(|s| !s.is_empty());
+        match current_norm.as_deref() {
+            None => by_norm.values().next().copied(),
+            Some(old) => by_norm
+                .iter()
+                .find(|(norm, _)| norm.as_str() > old)
+                .map(|(_, label)| *label),
+        }
+        .map(str::to_owned)
+    }
+
+    /// Member counts of candidates matching all active filters other than
+    /// `min_games`, preventing dead threshold breakpoints from excluded
+    /// categories or hidden duplicate groups.
+    pub(super) fn min_games_candidate_counts_for(&self, filter: &PreviewFilter) -> Vec<usize> {
+        let without_min = PreviewFilter {
+            min_games: 0,
+            ..filter.clone()
+        };
+        self.filtered_candidates_for(&without_min)
+            .into_iter()
+            .map(|candidate| candidate.appids.len())
+            .collect()
+    }
+
+    /// Number of existing/duplicate candidate groups matching the current
+    /// query/category/min-games filters that are suppressed by `hide_duplicates`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn hidden_duplicate_count(&self) -> usize {
+        if !self.filter.hide_duplicates {
+            return 0;
+        }
+        let with_duplicates = PreviewFilter {
+            hide_duplicates: false,
+            ..self.filter.clone()
+        };
+        self.filtered_candidates_for(&with_duplicates)
+            .into_iter()
+            .filter(|candidate| candidate.duplicate != DuplicateStatus::Unique)
+            .count()
     }
 
     pub(super) fn summary(&self) -> PreviewSummary {
@@ -1259,5 +1338,275 @@ mod tests {
         assert_eq!(preview2.selected_count(), 0);
         assert_eq!(std::fs::read(&aurora_file).unwrap(), aurora_before);
         assert_eq!(std::fs::read(&steam_vdf).unwrap(), steam_before);
+    }
+
+    #[test]
+    fn p08_multi_category_cycling_deduplicates_case_and_whitespace_and_handles_manual_input() {
+        let visible: BTreeSet<u32> = (1..=20).collect();
+        let inputs = [
+            CandidateInput {
+                name: "DX12".into(),
+                category: Some("graphics  api".into()),
+                appids: vec![1, 2, 3],
+            },
+            CandidateInput {
+                name: "Vulkan".into(),
+                category: Some("Graphics API".into()),
+                appids: vec![4, 5],
+            },
+            CandidateInput {
+                name: "Deck Verified".into(),
+                category: Some("Steam Deck".into()),
+                appids: vec![6, 7, 8, 9],
+            },
+            CandidateInput {
+                name: "DLSS".into(),
+                category: Some("api".into()),
+                appids: vec![10],
+            },
+            CandidateInput {
+                name: "FSR".into(),
+                category: Some("API".into()),
+                appids: vec![11, 12],
+            },
+            CandidateInput {
+                name: "Proton".into(),
+                category: Some("runtime  core".into()),
+                appids: vec![14],
+            },
+            CandidateInput {
+                name: "Wine".into(),
+                category: Some("runtime core".into()),
+                appids: vec![15],
+            },
+            CandidateInput {
+                name: "Uncategorized".into(),
+                category: None,
+                appids: vec![13],
+            },
+        ];
+        let preview =
+            ManualPreview::new(718, Some(718), "Tech Collections", &visible, &[], &inputs).unwrap();
+
+        // Case/whitespace variants collapse to one canonical category each, sorted by normalized key.
+        assert_eq!(preview.categories(), vec!["API", "Graphics API", "runtime core", "Steam Deck"]);
+
+        // Full cycle from All -> API -> Graphics API -> runtime core -> Steam Deck -> All without duplicate steps.
+        let mut cur: Option<String> = None;
+        let mut visited = Vec::new();
+        for _ in 0..5 {
+            cur = preview.next_category(cur.as_deref());
+            visited.push(cur.clone());
+        }
+        assert_eq!(
+            visited,
+            vec![
+                Some("API".to_owned()),
+                Some("Graphics API".to_owned()),
+                Some("runtime core".to_owned()),
+                Some("Steam Deck".to_owned()),
+                None,
+            ]
+        );
+
+        // Manually typed lowercase or padded categories still advance to the next distinct category.
+        assert_eq!(preview.next_category(Some("  api ")), Some("Graphics API".to_owned()));
+        assert_eq!(preview.next_category(Some("graphics   api")), Some("runtime core".to_owned()));
+        assert_eq!(preview.next_category(Some("RUNTIME  CORE")), Some("Steam Deck".to_owned()));
+        assert_eq!(preview.next_category(Some("STEAM DECK")), None);
+        assert_eq!(preview.next_category(Some("fps")), Some("Graphics API".to_owned()));
+        assert_eq!(preview.next_category(Some("   ")), Some("API".to_owned()));
+    }
+
+    #[test]
+    fn p08_multi_category_hidden_duplicates_and_threshold_sweep_keep_unfiltered_footer_invariant() {
+        let visible: BTreeSet<u32> = (1..=200).collect();
+        let existing = vec![
+            ExistingCollection {
+                name: "Deck Verified".into(),
+                appids: (1..=60).collect(),
+            },
+            ExistingCollection {
+                name: "Vulkan".into(),
+                appids: (1..=40).collect(),
+            },
+            ExistingCollection {
+                name: "Proton GE".into(),
+                appids: (101..=110).collect(),
+            },
+        ];
+        let inputs = vec![
+            // Steam Deck: 1 existing (Unchanged, 60) + 1 unique (120)
+            CandidateInput {
+                name: "Deck Verified".into(),
+                category: Some("Steam Deck".into()),
+                appids: (1..=60).collect(),
+            },
+            CandidateInput {
+                name: "Deck Playable".into(),
+                category: Some("Steam Deck".into()),
+                appids: (1..=120).collect(),
+            },
+            // Graphics API: 1 existing (ExistingCollection with different members, 30) + 1 unique (80)
+            CandidateInput {
+                name: "  vulkan  ".into(),
+                category: Some("Graphics API".into()),
+                appids: (1..=30).collect(),
+            },
+            CandidateInput {
+                name: "DX12".into(),
+                category: Some("graphics  api".into()),
+                appids: (1..=80).collect(),
+            },
+            // Runtime: 1 unique with same_members_as existing "Proton GE" (10) -> still eligible!
+            CandidateInput {
+                name: "Proton Mirror".into(),
+                category: Some("Runtime".into()),
+                appids: (101..=110).collect(),
+            },
+            // Skipped rows: 1 duplicate candidate in batch, 1 empty/hidden, 1 invalid (owner leak)
+            CandidateInput {
+                name: "  dx12 ".into(),
+                category: Some("Graphics API".into()),
+                appids: vec![1, 2],
+            },
+            CandidateInput {
+                name: "Hidden Only".into(),
+                category: Some("Runtime".into()),
+                appids: vec![9999],
+            },
+            CandidateInput {
+                name: "Owner 718 Leak".into(),
+                category: Some("Runtime".into()),
+                appids: vec![1],
+            },
+        ];
+
+        let mut preview =
+            ManualPreview::new(718, Some(718), "Tech Collections", &visible, &existing, &inputs).unwrap();
+
+        let base = preview.summary();
+        assert_eq!(base.total_candidates, 5);
+        assert_eq!(base.eligible_candidates, 3);
+        assert_eq!(base.duplicate_candidates, 2);
+        assert_eq!(base.eligible_candidates + base.duplicate_candidates, base.total_candidates);
+        assert_eq!(base.skipped_empty, 1);
+        assert_eq!(base.skipped_invalid, 1);
+        assert_eq!(base.skipped_duplicate_candidates, 1);
+        assert_eq!(base.skipped_empty + base.skipped_invalid + base.skipped_duplicate_candidates, 3);
+        assert_eq!(base.visible_candidates, 5);
+        assert_eq!(preview.hidden_duplicate_count(), 0);
+
+        // Select one unique candidate ("Proton Mirror", 10 games) to verify selection survives filtering.
+        let mirror_id = preview
+            .candidates()
+            .iter()
+            .find(|c| c.name == "Proton Mirror")
+            .unwrap()
+            .id
+            .clone();
+        assert_eq!(
+            preview
+                .candidates()
+                .iter()
+                .find(|c| c.id == mirror_id)
+                .unwrap()
+                .same_members_as
+                .as_deref(),
+            Some("Proton GE")
+        );
+        assert!(preview.set_selected(&mirror_id, true));
+
+        let expected_selected_summary = PreviewSummary {
+            selected_candidates: 1,
+            selected_unique_apps: 10,
+            ..base
+        };
+
+        // Sweep heterogeneous categories, queries, hide_duplicates, and min_games thresholds.
+        let matrix: [(&str, Option<&str>, usize, bool, usize, usize, &[&str]); 13] = [
+            // (query, category, min_games, hide_dups, expected_visible, expected_hidden_dups, expected_names)
+            ("", None, 0, false, 5, 0, &["Deck Playable", "Deck Verified", "DX12", "Proton Mirror", "vulkan"]),
+            ("", None, 0, true, 3, 2, &["Deck Playable", "DX12", "Proton Mirror"]),
+            ("", Some("Graphics API"), 0, false, 2, 0, &["DX12", "vulkan"]),
+            ("", Some("Graphics API"), 0, true, 1, 1, &["DX12"]),
+            ("", Some("Graphics API"), 31, false, 1, 0, &["DX12"]),
+            ("", Some("Graphics API"), 31, true, 1, 0, &["DX12"]),
+            ("", Some("Graphics API"), 81, false, 0, 0, &[]),
+            ("", Some("Steam Deck"), 0, true, 1, 1, &["Deck Playable"]),
+            ("", Some("Steam Deck"), 61, true, 1, 0, &["Deck Playable"]),
+            ("", Some("Runtime"), 0, true, 1, 0, &["Proton Mirror"]),
+            ("vulkan", None, 0, true, 0, 1, &[]),
+            ("deck", Some("Steam Deck"), 0, true, 1, 1, &["Deck Playable"]),
+            ("", Some("Unknown Category"), 0, true, 0, 0, &[]),
+        ];
+
+        for (query, category, min_games, hide_duplicates, expected_visible, expected_hidden_dups, expected_names) in matrix {
+            let filter = PreviewFilter {
+                query: query.to_owned(),
+                category: category.map(str::to_owned),
+                min_games,
+                hide_duplicates,
+            };
+            preview.set_filter(filter.clone());
+            let names: Vec<_> = preview
+                .filtered_candidates()
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect();
+            assert_eq!(names.as_slice(), expected_names, "{filter:?}");
+            assert_eq!(preview.hidden_duplicate_count(), expected_hidden_dups, "{filter:?}");
+
+            // Exact accounting identity: visible(hide=true) + hidden_dups == visible(hide=false).
+            if hide_duplicates {
+                let with_dups = PreviewFilter {
+                    hide_duplicates: false,
+                    ..filter.clone()
+                };
+                assert_eq!(
+                    names.len() + expected_hidden_dups,
+                    preview.filtered_candidates_for(&with_dups).len(),
+                    "{filter:?}",
+                );
+            }
+
+            // Unfiltered footer counts (eligible / existing / skipped / total / selected) never drift!
+            assert_eq!(
+                preview.summary(),
+                PreviewSummary {
+                    visible_candidates: expected_visible,
+                    ..expected_selected_summary
+                },
+                "{filter:?}",
+            );
+        }
+
+        // min_games_candidate_counts_for excludes hidden categories and hidden duplicates.
+        let api_hide_dups = PreviewFilter {
+            category: Some("Graphics API".into()),
+            min_games: 50,
+            hide_duplicates: true,
+            query: String::new(),
+        };
+        assert_eq!(preview.min_games_candidate_counts_for(&api_hide_dups), vec![80]);
+        let api_show_dups = PreviewFilter {
+            hide_duplicates: false,
+            ..api_hide_dups.clone()
+        };
+        assert_eq!(preview.min_games_candidate_counts_for(&api_show_dups), vec![80, 30]);
+        let all_hide_dups = PreviewFilter {
+            category: None,
+            min_games: 100,
+            hide_duplicates: true,
+            query: String::new(),
+        };
+        assert_eq!(preview.min_games_candidate_counts_for(&all_hide_dups), vec![120, 80, 10]);
+
+        // Selection survived every filter sweep and commits cleanly to AuroraLocalOnly.
+        let plan = preview.commit_plan(718, &[]).unwrap();
+        assert_eq!(plan.target, ImportTarget::AuroraLocalOnly);
+        assert!(!plan.touches_steam_files);
+        assert_eq!(plan.collections.len(), 1);
+        assert_eq!(plan.collections[0].name, "Proton Mirror");
     }
 }

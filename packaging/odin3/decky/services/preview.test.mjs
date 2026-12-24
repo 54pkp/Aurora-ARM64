@@ -146,3 +146,23 @@ test("private preview filters malformed individual rows and empty-name apps with
     [second.id, second.name],
   ]);
 });
+
+test("private preview deduplicates whitespace/case-equivalent shelf names like Rust normalized_shelf_name", t => {
+  const api = harness(t);
+  api.update({
+    accountScope: scope,
+    apps: [game],
+    collections: [
+      { id: "1", name: "Graphics  API", appids: [11] },
+      { id: "2", name: "graphics api", appids: [11] }, // duplicate after whitespace collapse + case-fold
+      { id: "3", name: "Steam Deck", appids: [11] },
+    ],
+  });
+  const rows = api.preview();
+  assert.deepEqual(rows.map(row => [row.id, row.displayName]), [
+    ["1", "Graphics  API"],
+    ["3", "Steam Deck"],
+  ]);
+  assert.equal(api.store.GetUserCollectionsByName("  graphics   api ").length, 1);
+  assert.equal(api.store.GetUserCollectionsByName("  graphics   api ")[0].id, "1");
+});
