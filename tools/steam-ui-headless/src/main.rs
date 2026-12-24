@@ -85,6 +85,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("{}", Scene::SettingsDisplayColorEntry.name());
         println!("{}", Scene::SettingsInternetPeer.name());
         println!("{}", Scene::PowerBackdropDiagnostic.name());
+        println!("{}", Scene::ControllerLayoutShellDiagnostic.name());
         return Ok(());
     }
     let (scene, output, assets) = match args.as_slice() {

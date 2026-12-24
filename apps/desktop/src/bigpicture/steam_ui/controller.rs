@@ -2,7 +2,7 @@
 //! while this renderer emits intents from the real focus and pointer targets.
 
 use client::{ControllerFamily, DetectedController, DetectionSnapshot};
-use egui::{Align2, Color32, CornerRadius, Id, Rect, Ui, pos2, vec2};
+use egui::{Align2, CornerRadius, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
 use model::AppId;
 use ui::{icons, widgets as w};
@@ -11,13 +11,12 @@ use super::super::focus::Focus;
 use super::super::paint::{self, GlyphFamily};
 use super::super::steam_skin::{SpMetrics, SpPalette};
 use super::super::steam_skin_controller::ControllerBindingSection;
+use super::controller_overview_paint::{self as overview_paint, overview_layout};
 use super::glyphs::{self, GlyphStyle, SteamGlyph};
 use super::primitives::{self, SpButtonKind};
 
 #[path = "controller_calibration_paint.rs"]
 mod controller_calibration_paint;
-
-const TOP_BACKGROUND: Color32 = Color32::from_rgb(0x0a, 0x0e, 0x13);
 const MAX_VISIBLE_PADS: usize = 4;
 const CALIBRATION_READBACK: &str = "calibration-readback";
 
@@ -189,34 +188,6 @@ pub(crate) fn overview_entry_focus(id: AppId, can_edit: bool, can_view: bool) ->
     else { settings_id(id) }
 }
 
-struct OverviewLayout {
-    left: f32,
-    width: f32,
-    current: Rect,
-    edit: Rect,
-    inspect: Rect,
-    settings: Rect,
-    top_h: f32,
-}
-
-fn overview_layout(view: Rect, top: f32, s: f32) -> OverviewLayout {
-    let width = (view.width() * 0.66)
-        .clamp(580.0 * s, 800.0 * s)
-        .min((view.width() - 32.0 * s).max(1.0));
-    let left = view.center().x - width * 0.5;
-    let current = Rect::from_min_size(pos2(left, top + 72.0 * s), vec2(width, 58.0 * s));
-    let toolbar_top = current.bottom() + 12.0 * s;
-    let (edit, inspect, settings, top_h) = if width >= 280.0 * s {
-        let w = (width - 60.0 * s) / 2.0;
-        let row = |x: f32, w: f32| Rect::from_min_size(pos2(x, toolbar_top), vec2(w, 40.0 * s));
-        (row(left, w), row(left + w + 10.0 * s, w), row(left + width - 40.0 * s, 40.0 * s), 198.0 * s)
-    } else {
-        let row = |offset: f32, w: f32| Rect::from_min_size(pos2(left, toolbar_top + offset * s), vec2(w, 40.0 * s));
-        (row(0.0, width), row(48.0, width), row(96.0, width.min(40.0 * s)), 294.0 * s)
-    };
-    OverviewLayout { left, width, current, edit, inspect, settings, top_h }
-}
-
 pub(crate) fn view_layout_hit_rect(view: Rect, top: f32, scale: f32) -> Rect {
     overview_layout(view, top, primitives::sanitize_scale(scale)).inspect
 }
@@ -232,29 +203,17 @@ fn current_layout_card(
             None, "", SpButtonKind::Neutral, None, s);
         (hit.focused, hit.activated)
     } else {
-        p.rect_filled(rect, primitives::corner_radius(SpMetrics::RADIUS_SM * s), SpPalette::GREYNEUTRAL_5);
+        overview_paint::paint_passive_layout_plate(&p, rect, s);
         (false, false)
     };
     let primary = if focused { SpPalette::FOCUS_INK }
         else if model.can_edit || model.can_view { SpPalette::HIGH_EMPHASIS }
         else { SpPalette::GREYNEUTRAL_11 };
     let secondary = if focused { SpPalette::FOCUS_INK } else { SpPalette::GREYNEUTRAL_12 };
-    let pad = (14.0 * s).min(rect.width() * 0.1);
-    let mut left = rect.left() + pad;
-    let mut right = rect.right() - pad;
-    if rect.width() >= 160.0 * s {
-        p.text(pos2(left, rect.center().y), Align2::LEFT_CENTER, icons::CONTROLLER, w::font(26.0 * s), primary);
-        left += 38.0 * s;
-        if model.can_edit {
-            p.text(pos2(right, rect.center().y), Align2::RIGHT_CENTER, icons::CARET_RIGHT, w::font(18.0 * s), primary);
-            right -= 26.0 * s;
-        }
-    }
-    let width = (right - left).max(1.0);
-    paint::line(&p, pos2(left, rect.center().y - 11.0 * s), Align2::LEFT_CENTER,
-        t!("Current Layout"), w::font(13.0 * s), secondary, width);
-    paint::line(&p, pos2(left, rect.center().y + 10.0 * s), Align2::LEFT_CENTER,
-        model.layout_name, w::font_semibold(19.0 * s), primary, width);
+    overview_paint::paint_current_layout_labels(
+        &p, rect, s, t!("Current Layout"), model.layout_name, model.can_edit.then_some(icons::CARET_RIGHT),
+        primary, secondary,
+    );
     ui.is_enabled() && rect.intersect(clip).is_positive() && active
 }
 
@@ -313,24 +272,8 @@ pub(crate) fn draw_controller_overview(
         else if model.virtual_target_label.is_some() { 28.0 * s } else { 0.0 };
     let target_h = target_rows_h + target_hint.as_ref().map_or(0.0, |hint| hint.size().y + 8.0 * s);
     let bottom_layout_h = (100.0 + 44.0 * shown as f32) * s + step * quick_rows as f32 + target_h;
-    p.rect_filled(
-        Rect::from_min_max(pos2(view.left(), top), pos2(view.right(), top + layout.top_h)),
-        CornerRadius::ZERO, TOP_BACKGROUND,
-    );
-    p.rect_filled(
-        Rect::from_min_max(
-            pos2(view.left(), top + layout.top_h),
-            pos2(view.right(), (top + layout.top_h + bottom_layout_h).max(view.bottom())),
-        ),
-        CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2,
-    );
-    paint::line(
-        &p, pos2(left, top + 13.0 * s), Align2::LEFT_TOP, t!("Controller Layout"),
-        w::font(14.0 * s), SpPalette::GREYNEUTRAL_12, section_w,
-    );
-    paint::line(
-        &p, pos2(left, top + 32.0 * s), Align2::LEFT_TOP, model.game_title,
-        w::font_bold(26.0 * s), SpPalette::HIGH_EMPHASIS, section_w,
+    overview_paint::paint_overview_shell(
+        &p, view, top, &layout, bottom_layout_h, s, t!("Controller Layout"), model.game_title,
     );
 
     let id = model.app_id;

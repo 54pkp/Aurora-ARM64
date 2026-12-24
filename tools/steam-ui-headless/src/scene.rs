@@ -34,6 +34,8 @@ mod gap5_geometry;
 mod gap15_rules;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/tab_band_paint.rs"]
 mod tab_band_paint;
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/controller_overview_paint.rs"]
+mod controller_overview_paint;
 #[path = "real_body.rs"]
 mod real_body;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/settings_paint.rs"]
@@ -44,6 +46,24 @@ pub(crate) mod settings_capture;
 pub(crate) mod display_color_capture;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/osk_wash_paint.rs"]
 mod osk_wash_paint;
+
+/// Explicitly synthetic, paint-only diagnostic. No fake inventory, device
+/// detection, calibration or actions, and not eligible for page comparison.
+fn paint_controller_layout_shell_diagnostic(p: &Painter, screen: Rect, scale: f32, language: Lang) {
+    use controller_overview_paint as shared;
+    let top = screen.top();
+    let layout = shared::overview_layout(screen, top, scale);
+    shared::paint_overview_shell(
+        p, screen, top, &layout, 0.0, scale,
+        tr_for_language(language, "Controller Layout"), "Paint-only diagnostic",
+    );
+    shared::paint_passive_layout_plate(p, layout.current, scale);
+    shared::paint_current_layout_labels(
+        p, layout.current, scale, tr_for_language(language, "Current Layout"),
+        tr_for_language(language, "Unavailable"), None,
+        SpPalette::GREYNEUTRAL_11, SpPalette::GREYNEUTRAL_12,
+    );
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scene {
@@ -73,6 +93,7 @@ pub enum Scene {
     OskWashDiagnosticTop,
     OskWashDiagnosticBottom,
     QamVeilDiagnostic,
+    ControllerLayoutShellDiagnostic,
 }
 
 impl Scene {
@@ -105,6 +126,8 @@ impl Scene {
             Some(Self::OskWashDiagnosticTop)
         } else if name == Self::OskWashDiagnosticBottom.name() {
             Some(Self::OskWashDiagnosticBottom)
+        } else if name == Self::ControllerLayoutShellDiagnostic.name() {
+            Some(Self::ControllerLayoutShellDiagnostic)
         } else if name == Self::SettingsInternetPeer.name() {
             Some(Self::SettingsInternetPeer)
         } else if name == Self::SettingsDisplayColorEntry.name() {
@@ -140,6 +163,7 @@ impl Scene {
             Self::OskWashDiagnosticTop => "osk-wash-diagnostic-top",
             Self::OskWashDiagnosticBottom => "osk-wash-diagnostic-bottom",
             Self::QamVeilDiagnostic => "qam-veil-diagnostic",
+            Self::ControllerLayoutShellDiagnostic => "controller-layout-shell-diagnostic",
         }
     }
 
@@ -194,6 +218,13 @@ impl Scene {
                 pos2(screen.center().x, y + h / 2.0), vec2(screen.width() * 0.8, h),
             );
             osk_wash_paint::paint_osk_wash(p, screen, panel, canvas.chrome_scale, false, |_, _, _, _| {});
+            return;
+        }
+        if self == Self::ControllerLayoutShellDiagnostic {
+            // Only a synthetic probe, never a measured product capture.
+            if canvas.footer_css.is_none() {
+                paint_controller_layout_shell_diagnostic(p, screen, canvas.chrome_scale, language);
+            }
             return;
         }
         if self == Self::SettingsInternetPeer {
@@ -1389,4 +1420,39 @@ mod icons {
     pub const IMAGE: &str = "\u{E2CA}";
     pub const GEAR: &str = "\u{E270}";
     pub const POWER: &str = "\u{E3DA}";
+}
+
+#[cfg(test)]
+mod controller_bridge_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn diagnostic_is_explicit_and_renders_the_live_shell_and_card() {
+        let scene = Scene::from_name("controller-layout-shell-diagnostic").unwrap();
+        assert_eq!(scene, Scene::ControllerLayoutShellDiagnostic);
+        assert!(!Scene::ALL.contains(&scene));
+        let frame = crate::RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap().capture(scene).unwrap();
+        let px = |x, y| {
+            let i = (y * crate::WIDTH + x) * 4;
+            &frame.rgba[i..i+4]
+        };
+        assert_eq!(px(8, 8), &[0x0a, 0x0e, 0x13, 255]);
+        assert_eq!(px(8, crate::HEIGHT - 8), &SpPalette::GREYNEUTRAL_2.to_array());
+        assert_eq!(px(crate::WIDTH / 2, 145), &SpPalette::GREYNEUTRAL_5.to_array());
+    }
+
+    #[test]
+    fn controller_toolbar_keeps_desktop_and_compact_geometry() {
+        let bounds = |w| Rect::from_min_size(pos2(0.0, 0.0), vec2(w, 720.0));
+        let wide = controller_overview_paint::overview_layout(bounds(1280.0), 32.0, 1.0);
+        assert_eq!(wide.current.width(), 800.0);
+        assert_eq!(wide.edit.center().y, wide.inspect.center().y);
+        assert!(wide.edit.right() < wide.inspect.left());
+        assert!(wide.inspect.right() < wide.settings.left());
+        let compact = controller_overview_paint::overview_layout(bounds(240.0), 32.0, 1.0);
+        assert!(compact.edit.bottom() < compact.inspect.top());
+        assert!(compact.inspect.bottom() < compact.settings.top());
+        assert!(bounds(240.0).contains_rect(compact.settings));
+    }
 }

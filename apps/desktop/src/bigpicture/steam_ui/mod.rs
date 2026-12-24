@@ -20,6 +20,7 @@
 
 pub(crate) mod chrome;
 pub(crate) mod controller;
+mod controller_overview_paint;
 pub(crate) mod detail;
 mod detail_body_paint;
 mod library_backplate_paint;
