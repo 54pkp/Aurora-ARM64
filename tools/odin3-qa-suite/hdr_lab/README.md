@@ -12,6 +12,8 @@ From the repository root (Python 3.9+, standard library only):
     python -B tools/odin3-qa-suite/hdr_lab/hdr_lab.py plan
     python -B tools/odin3-qa-suite/hdr_lab/hdr_lab.py template > hdr-evidence.json
     python -B tools/odin3-qa-suite/hdr_lab/hdr_lab.py validate hdr-evidence.json
+    python -B tools/odin3-qa-suite/hdr_lab/hdr_lab.py stage3-contract
+    python -B tools/odin3-qa-suite/hdr_lab/hdr_lab.py review-stage3 report.json --scope panel
     python -B -m unittest discover -s tools/odin3-qa-suite/hdr_lab -p test_hdr_lab.py -v
 
 The template is the v1 schema layout; for a nonexistent or unproven field keep
@@ -89,20 +91,37 @@ sample completeness, calibration, or actual hardware effects.
 
 ## Stage 3 runner contract alignment (`stage3-hdr-lab-v1`)
 
-`hdr_lab.py` provides pure offline helpers (`map_stage3_core_counts` and
-`from_stage3_report`) to map an already-saved Stage 3 Lab runner report
-(`stage3-hdr-lab-v1`) into a draft `odin3-hdr-lab-evidence-v1` record without
-executing device commands or fabricating missing hardware/optical evidence:
+`hdr_lab.py` provides pure offline helpers (`stage3_contract`,
+`map_stage3_core_counts`, `from_stage3_report`, `parse_stage3`,
+`read_saved_stage3`, and `review_stage3`) plus the `stage3-contract` and
+`review-stage3` CLI subcommands to audit an already-saved Stage 3 Lab runner
+report (`stage3-hdr-lab-v1`) without executing device commands or fabricating
+missing hardware/optical evidence:
 
-- **Aligned hard gates**: `DSI-1`, nominal `120 Hz` (`120000 mHz`), target
-  `650 nits`, three phases (`baseline` / `trial` / `restored`), same-boot check,
-  single primary-plane direct scanout, and core kernel error buckets
-  (`dpu <- dpu_plane_atomic_update`, `lut <- lut_skip + lut_timeout`,
-  `enc35 <- enc35`) with fail-closed rollback.
-- **Preserved strict boundaries**: a clean software/DRM Stage 3 report maps to
-  `BLOCKED` (exit 2) until independent raw backlight readings, cryptographic
-  journal prefix digests, same-window plane-LUT commit binding, and calibrated
-  photometer measurements (`peak - uncertainty >= 650 cd/m²`) are supplied. Any
-  kernel/watchdog abort, 60 Hz drop, lost direct scanout, or compositor swap
-  (`--sway-lab-dir` changing `libwlroots-0.20.so` SHA-256) maps directly to
-  `STOP` (exit 1).
+- **Aligned step & schema contract**: `S0` (`s0_baseline`), `Step 1`
+  (`step1_static_and_120hz_baseline`), `Step 2` (`step2_optin_650nit_stress`,
+  omitted cleanly in `--step1-only` runs), and `Step 3`
+  (`step3_rollback_and_redlines`); clauses `S03.05`, `W06.05`, `W17.10`,
+  `W21.05`; `DSI-1` internal-only `1080x1920 @ 120000 mHz` (`120 Hz`);
+  `650 nits` 82,720-byte PQ LUT (`257` 1D + `17^3` 3D, `/etc/aurora/odin3/dsi650-pq.lut`);
+  core kernel error buckets (`dpu <- dpu_plane_atomic_update`,
+  `lut <- lut_skip + lut_timeout`, `enc35 <- enc35`) and extended kernel error
+  keys (`flip_done_timeout`, `dpu_underrun`, `dsi_error`,
+  `dpu_colorop_or_crtc_err`) with fail-closed rollback to `aurora.wave42g`.
+- **Preflight & HDR safety guards**: enforces that HDR is **never** enabled
+  prematurely in Step 1 (`sway_outputs_baseline.dsi1.hdr` must not be `true`),
+  all four default-off fail-closed gates (`unset_both`, `only_gate`,
+  `only_nits`, `wrong_nits`) pass before opt-in (`WLR_ODIN_DSI_HDR=1`,
+  `ARMADA_HDR_NITS=650`, `ENABLE_HDR_WSI=1`), Step 3 restores SDR
+  (`hdr_restored_sdr=true`), redlines (`boot_same`, `sway_wlroots_restored_exact`,
+  `vela_power_ro_zero_writes`, `hostjs_same`, `loader_same`, `prod_same`,
+  `manifests_same`, `app_ron_restored_exact`) remain intact, and `clause_verdicts`
+  never claim `PASS` without active HDR, valid LUT, and zero DPU/watchdog errors.
+- **Preserved strict boundaries**: a clean full or `--step1-only` Stage 3
+  report maps to `BLOCKED` (exit 2) until independent raw backlight readings,
+  cryptographic journal prefix digests, same-window plane-LUT commit binding,
+  and calibrated photometer measurements (`peak - uncertainty >= 650 cd/m²`)
+  are supplied. Any premature HDR, default-off gate failure, un-restored SDR,
+  kernel/watchdog abort, runner error, redline drift, false-pass verdict,
+  60 Hz/vblank drop, lost direct scanout, or compositor swap (`--sway-lab-dir`
+  changing `libwlroots-0.20.so` SHA-256) maps directly to `STOP` (exit 1).

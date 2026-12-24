@@ -323,6 +323,307 @@ class Stage3ContractTests(unittest.TestCase):
         with self.assertRaises(hdr_lab.EvidenceError):
             hdr_lab.from_stage3_report(stage3_report(), scope="live")
 
+    def test_stage3_contract_summary_and_cli_cover_all_ssot_invariants(self):
+        out = StringIO()
+        with redirect_stdout(out):
+            code = hdr_lab.main(["stage3-contract"])
+        self.assertEqual(code, 0)
+        contract = json.loads(out.getvalue())
+        self.assertEqual(contract["runner_schema"], "stage3-hdr-lab-v1")
+        self.assertEqual(contract["evidence_schema"], "odin3-hdr-lab-evidence-v1")
+        self.assertFalse(contract["device_actions_performed"])
+        self.assertEqual(contract["panel_mode"], {
+            "width": 1080, "height": 1920, "refresh_mhz": 120000, "mode_hz": 120,
+        })
+        self.assertEqual(contract["lut"]["bytes"], 82720)
+        self.assertEqual(contract["lut"]["entries_1d"], 257)
+        self.assertEqual(contract["lut"]["entries_3d"], 17 ** 3)
+        self.assertEqual(contract["lut"]["pq_650_peak_u32"], 46200 * 65537)
+        self.assertEqual(contract["lut"]["etc_path"], "/etc/aurora/odin3/dsi650-pq.lut")
+        self.assertEqual(
+            [(row["id"], row["report_section"]) for row in contract["steps"]],
+            [
+                ("S0", "s0_baseline"),
+                ("Step 1", "step1_static_and_120hz_baseline"),
+                ("Step 2", "step2_optin_650nit_stress"),
+                ("Step 3", "step3_rollback_and_redlines"),
+            ],
+        )
+        self.assertEqual(contract["clauses"], ["S03.05", "W06.05", "W17.10", "W21.05"])
+        self.assertEqual(
+            contract["safety_guards"]["default_off_fail_closed_gates"],
+            ["unset_both", "only_gate", "only_nits", "wrong_nits"],
+        )
+        self.assertEqual(
+            contract["safety_guards"]["step2_scoped_optin_env"],
+            {"WLR_ODIN_DSI_HDR": "1", "ARMADA_HDR_NITS": "650", "ENABLE_HDR_WSI": "1"},
+        )
+        self.assertTrue(contract["safety_guards"]["baseline_hdr_must_be_off"])
+        self.assertTrue(contract["safety_guards"]["restored_hdr_must_be_off"])
+        self.assertEqual(contract["safety_guards"]["rollback_baseline_wave"], "wave42g")
+        for flag in ("--step1-only", "--skip-step1-game", "--self-test", "--expected-lut-sha256",
+                     "--sway-lab-dir", "--watchdog-interval", "--baseline-appid", "--stress-appid"):
+            self.assertIn(flag, contract["cli"]["options"])
+
+    def test_premature_hdr_and_default_off_preflight_guards_stop(self):
+        # Premature HDR active during Step 1 baseline MUST STOP even in raw review(from_stage3_report)
+        rep = stage3_report()
+        rep["step1_static_and_120hz_baseline"]["sway_outputs_baseline"]["dsi1"]["hdr"] = True
+        ev = hdr_lab.from_stage3_report(rep, scope="panel")
+        raw_res, raw_code = hdr_lab.review(ev)
+        self.assertEqual((raw_res["status"], raw_code), ("STOP", 1))
+        self.assertIn("offline.offline_checks_clean", raw_res["stop_reasons"])
+        s3_res, s3_code = hdr_lab.review_stage3(rep, scope="panel")
+        self.assertEqual((s3_res["status"], s3_code), ("STOP", 1))
+        self.assertIn("stage3.step1.premature_hdr_active", s3_res["stop_reasons"])
+
+        # Each fail-closed default-off gate MUST hold; failing any one triggers STOP
+        for broken_gate in hdr_lab.STAGE3_DEFAULT_OFF_GATES:
+            with self.subTest(broken_gate=broken_gate):
+                rep = stage3_report()
+                checks = {k: True for k in hdr_lab.STAGE3_DEFAULT_OFF_GATES}
+                checks[broken_gate] = False
+                rep["step1_static_and_120hz_baseline"]["default_off_gate_audit"] = {
+                    "fail_closed_checks": checks,
+                    "optin_export_valid": True,
+                    "all_ok": False,
+                }
+                res, code = hdr_lab.review_stage3(rep, scope="panel")
+                self.assertEqual((res["status"], code), ("STOP", 1))
+                self.assertIn("stage3.step1.default_off_gate_failed", res["stop_reasons"])
+                self.assertFalse(res["stage3_summary"]["default_off_gate_ok"])
+
+        # Missing default-off audit when hdr_aurora_bin is present is an explicit gap (BLOCKED)
+        rep = stage3_report()
+        rep["step1_static_and_120hz_baseline"]["hdr_aurora_bin"] = "/tmp/aurora.hdr-lab"
+        res, code = hdr_lab.review_stage3(rep, scope="panel")
+        self.assertEqual((res["status"], code), ("BLOCKED", 2))
+        self.assertIn("stage3.step1.default_off_gate_missing", res["evidence_gaps"])
+
+        # HDR not restored back to SDR in Step 3 MUST STOP
+        for mutate in (
+            lambda r: r["step3_rollback_and_redlines"].__setitem__("hdr_restored_sdr", False),
+            lambda r: r["step3_rollback_and_redlines"]["sway_final"]["outputs"]["dsi1"].__setitem__("hdr", True),
+        ):
+            rep = stage3_report()
+            mutate(rep)
+            res, code = hdr_lab.review_stage3(rep, scope="panel")
+            self.assertEqual((res["status"], code), ("STOP", 1))
+            self.assertIn("stage3.step3.hdr_not_restored_sdr", res["stop_reasons"])
+            self.assertFalse(res["stage3_summary"]["hdr_restored_sdr"])
+
+    def test_step1_only_dry_baseline_is_blocked_cleanly_not_pass_or_stop(self):
+        rep = stage3_report()
+        rep["step2_optin_650nit_stress"] = {}
+        rep["step1_static_and_120hz_baseline"]["default_off_gate_audit"] = {
+            "fail_closed_checks": {k: True for k in hdr_lab.STAGE3_DEFAULT_OFF_GATES},
+            "optin_export_valid": True,
+            "all_ok": True,
+        }
+        rep["step1_static_and_120hz_baseline"]["baseline_120hz_ok"] = True
+        rep["step3_rollback_and_redlines"]["hdr_restored_sdr"] = True
+        rep["errors"] = []
+        res, code = hdr_lab.review_stage3(rep, scope="panel")
+        self.assertEqual((res["status"], code), ("BLOCKED", 2))
+        self.assertEqual(res["stop_reasons"], [])
+        self.assertIn("stage3.step2.skipped_or_step1_only", res["evidence_gaps"])
+        self.assertEqual(res["stage3_summary"]["mode"], "step1-only")
+        self.assertEqual(res["stage3_summary"]["steps_present"], ["S0", "Step 1", "Step 3"])
+        self.assertTrue(res["stage3_summary"]["default_off_gate_ok"])
+        self.assertTrue(res["stage3_summary"]["hdr_restored_sdr"])
+
+    def test_stage3_display_vblank_redlines_lut_and_coexistence_stops(self):
+        cases = (
+            (
+                "external_output_active",
+                lambda r: r["step1_static_and_120hz_baseline"]["sway_outputs_baseline"].update(
+                    other_active_outputs=["DP-1"], internal_only=False
+                ),
+                "baseline.wrong_connector",
+            ),
+            (
+                "panel_power_off",
+                lambda r: r["step2_optin_650nit_stress"]["sway_outputs_optin"]["dsi1"].__setitem__("power", False),
+                "trial.output_inactive",
+            ),
+            (
+                "wrong_panel_resolution",
+                lambda r: r["step1_static_and_120hz_baseline"]["panel_modes"]["active"].update(width=720, height=1280),
+                "stage3.step1.panel_mode_not_1080x1920_120hz",
+            ),
+            (
+                "step1_vblank_drop",
+                lambda r: r["step1_static_and_120hz_baseline"].__setitem__("home_vblank_120hz", {"hz_120_ok": False}),
+                "stage3.step1.home_vblank_not_120hz",
+            ),
+            (
+                "step2_full_planes_lost_even_if_dual_flag_true",
+                lambda r: r["step2_optin_650nit_stress"]["game_stress"].__setitem__(
+                    "full_planes", {"primary_planes": [47], "direct_scanout_ok": False}
+                ),
+                "trial.direct_scanout_lost",
+            ),
+            (
+                "step2_lut_unsafe_perms",
+                lambda r: r["step2_optin_650nit_stress"].__setitem__(
+                    "etc_pq_lut", {"present": True, "safe_owner_and_mode": False, "valid": False}
+                ),
+                "stage3.step2.lut_unsafe_permissions",
+            ),
+            (
+                "step2_lut_wrong_bytes",
+                lambda r: r["step2_optin_650nit_stress"]["etc_pq_lut"].__setitem__("bytes", 4096),
+                "stage3.step2.lut_wrong_size",
+            ),
+            (
+                "step2_vela_power_ro_modified",
+                lambda r: r["step2_optin_650nit_stress"].__setitem__(
+                    "w2105_framegen_coexistence", {"vela_power_ro_unchanged": False, "dual_framegen_conflict": False}
+                ),
+                "stage3.step2.vela_power_ro_modified",
+            ),
+            (
+                "step2_dual_framegen_conflict",
+                lambda r: r["step2_optin_650nit_stress"].__setitem__(
+                    "w2105_framegen_coexistence", {"vela_power_ro_unchanged": True, "dual_framegen_conflict": True}
+                ),
+                "stage3.step2.dual_framegen_conflict",
+            ),
+            (
+                "step3_post_vblank_drop",
+                lambda r: r["step3_rollback_and_redlines"].__setitem__("post_home_vblank_120hz", {"hz_120_ok": False}),
+                "stage3.step3.post_vblank_not_120hz",
+            ),
+            (
+                "step3_app_ron_not_restored",
+                lambda r: r["step3_rollback_and_redlines"].__setitem__("app_ron_restored_exact", False),
+                "stage3.step3.app_ron_not_restored",
+            ),
+            (
+                "step3_vela_power_redline_failed",
+                lambda r: r["step3_rollback_and_redlines"]["redlines"].__setitem__("vela_power_ro_zero_writes", False),
+                "stage3.step3.redline_failed.vela_power_ro_zero_writes",
+            ),
+            (
+                "step3_manifests_changed",
+                lambda r: r["step3_rollback_and_redlines"]["redlines"].__setitem__(
+                    "manifests_same", {"vdf": True, "userdata": False, "boot": True, "saves": True}
+                ),
+                "stage3.step3.manifests_changed",
+            ),
+            (
+                "step3_extended_kernel_error",
+                lambda r: r["step3_rollback_and_redlines"]["redlines"]["kernel_extended_delta"].__setitem__("dpu_underrun", 1),
+                "stage3.step3.extended_kernel_error.dpu_underrun",
+            ),
+            (
+                "watchdog_extended_nonzero",
+                lambda r: r["watchdog"].__setitem__("extended_zero", False),
+                "stage3.watchdog.extended_error_delta",
+            ),
+            (
+                "runner_errors_present",
+                lambda r: r.__setitem__("errors", ["SafetyStop('FORBIDDEN_LABEL_BLOCKED')"]),
+                "stage3.runner_errors_present",
+            ),
+            (
+                "missing_step3_with_kernel_abort",
+                lambda r: (
+                    r.__setitem__("step3_rollback_and_redlines", {}),
+                    r.__setitem__("errors", ["KERNEL_ABORT:enc35"]),
+                ),
+                "stage3.watchdog_kernel_abort",
+            ),
+        )
+        for name, mutate, expected_stop in cases:
+            with self.subTest(case=name):
+                rep = stage3_report()
+                mutate(rep)
+                res, code = hdr_lab.review_stage3(rep, scope="panel")
+                self.assertEqual((res["status"], code), ("STOP", 1))
+                self.assertIn(expected_stop, res["stop_reasons"])
+
+    def test_stage3_clause_verdicts_allow_safe_fallback_and_block_false_pass(self):
+        # Honest SAFE_FALLBACK_NO_FALSE_PASS stays BLOCKED (not STOP) when HDR was not active
+        rep = stage3_report()
+        rep["step2_optin_650nit_stress"]["dsi_hdr_active"] = False
+        rep["step2_optin_650nit_stress"]["etc_pq_lut"] = {"present": False, "valid": False}
+        rep["clause_verdicts"] = {c: "SAFE_FALLBACK_NO_FALSE_PASS" for c in hdr_lab.STAGE3_CLAUSES}
+        res, code = hdr_lab.review_stage3(rep, scope="panel")
+        self.assertEqual((res["status"], code), ("BLOCKED", 2))
+        self.assertEqual(res["stop_reasons"], [])
+
+        # Forged PASS while dsi_hdr_active=False MUST STOP
+        rep_fp = stage3_report()
+        rep_fp["step2_optin_650nit_stress"]["dsi_hdr_active"] = False
+        rep_fp["clause_verdicts"] = {"S03.05": "PASS"}
+        res_fp, code_fp = hdr_lab.review_stage3(rep_fp, scope="panel")
+        self.assertEqual((res_fp["status"], code_fp), ("STOP", 1))
+        self.assertIn("stage3.clause_false_pass.S03.05", res_fp["stop_reasons"])
+
+        # Forged W21.05 PASS while fg_active=False MUST STOP
+        rep_fg = stage3_report()
+        rep_fg["step2_optin_650nit_stress"]["w2105_framegen_coexistence"] = {
+            "fg_active": False, "vela_power_ro_unchanged": True, "dual_framegen_conflict": False,
+        }
+        rep_fg["clause_verdicts"] = {"W21.05": "PASS"}
+        res_fg, code_fg = hdr_lab.review_stage3(rep_fg, scope="panel")
+        self.assertEqual((res_fg["status"], code_fg), ("STOP", 1))
+        self.assertIn("stage3.clause_false_pass.W21.05", res_fg["stop_reasons"])
+
+        # FAIL / FAIL_SCANOUT_REGRESSION / ABORTED_RESTORED / unknown verdict MUST STOP
+        for verdict, expected in (
+            ("FAIL", "stage3.clause_failed.W06.05.FAIL"),
+            ("FAIL_SCANOUT_REGRESSION", "stage3.clause_failed.W06.05.FAIL_SCANOUT_REGRESSION"),
+            ("ABORTED_RESTORED", "stage3.clause_failed.W06.05.ABORTED_RESTORED"),
+            ("INVENTED_VERDICT", "stage3.unknown_clause_verdict.W06.05"),
+        ):
+            with self.subTest(verdict=verdict):
+                rep_bad = stage3_report()
+                rep_bad["clause_verdicts"] = {"W06.05": verdict}
+                res_bad, code_bad = hdr_lab.review_stage3(rep_bad, scope="panel")
+                self.assertEqual((res_bad["status"], code_bad), ("STOP", 1))
+                self.assertIn(expected, res_bad["stop_reasons"])
+
+    def test_stage3_cli_parser_and_unc_guard(self):
+        # Clean saved Stage 3 report -> BLOCKED (exit 2), never device actions or acceptance
+        out = StringIO()
+        with patch.object(hdr_lab, "read_saved_stage3", return_value=stage3_report()), redirect_stdout(out):
+            code = hdr_lab.main(["review-stage3", "saved-report.json", "--scope", "panel"])
+        parsed = json.loads(out.getvalue())
+        self.assertEqual((parsed["status"], code), ("BLOCKED", 2))
+        self.assertFalse(parsed["device_actions_performed"])
+        self.assertEqual(parsed["device_acceptance"], "not_verified")
+
+        # Aborted Stage 3 report -> STOP (exit 1)
+        out2 = StringIO()
+        with patch.object(hdr_lab, "read_saved_stage3", return_value=stage3_report(aborted=True)), redirect_stdout(out2):
+            code2 = hdr_lab.main(["review-stage3", "aborted.json", "--scope", "panel"])
+        self.assertEqual((json.loads(out2.getvalue())["status"], code2), ("STOP", 1))
+
+        # Unreadable file -> INVALID (exit 2)
+        out3 = StringIO()
+        with patch.object(hdr_lab, "read_saved_stage3", side_effect=OSError("missing")), redirect_stdout(out3):
+            code3 = hdr_lab.main(["review-stage3", "missing.json"])
+        self.assertEqual((json.loads(out3.getvalue())["status"], code3), ("INVALID", 2))
+
+        # Strict JSON parser & UNC refusal before Path resolution
+        for bad in (
+            b"\xff",
+            b"{}",
+            b"x" * (hdr_lab.STAGE3_MAX_BYTES + 1),
+            b'{"schema":"stage3-hdr-lab-v1","a":1,"a":2}',
+            b'{"schema":"stage3-hdr-lab-v1","x":NaN}',
+            b'{"schema":"odin3-hdr-lab-evidence-v1"}',
+        ):
+            with self.subTest(bad=bad[:32]), self.assertRaises(hdr_lab.EvidenceError):
+                hdr_lab.parse_stage3(bad)
+        for unc in (r"\\server\share\report.json", "//server/share/report.json"):
+            with patch.object(hdr_lab, "Path") as resolver:
+                with self.assertRaises(hdr_lab.EvidenceError):
+                    hdr_lab.read_saved_stage3(unc)
+                resolver.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
