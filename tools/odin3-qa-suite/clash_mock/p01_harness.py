@@ -11,11 +11,17 @@ from pathlib import Path
 import posixpath
 import re
 import shutil
+import sys
 import tempfile
 import threading
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import urlparse
 import zipfile
+
+_SUITE_DIR = str(Path(__file__).resolve().parent.parent)
+if _SUITE_DIR not in sys.path:
+    sys.path.insert(0, _SUITE_DIR)
+from safe_fs_guard import assert_safe_delete_path
 
 try:
     from .live_server import LiveLoopbackServer, WEBDAV_COLLECTION, WEBDAV_DEFAULT_OBJECT
@@ -156,7 +162,8 @@ def create_settings_zip_bytes(settings_dir: Union[str, Path]) -> bytes:
 
 
 def replace_settings_from_zip_bytes(settings_dir: Union[str, Path], raw_bytes: bytes) -> List[str]:
-    """Mirror Decky Clash webdav_backup.py:_replace_settings_from_archive safely."""
+    """Mirror Decky Clash webdav_backup.py:_replace_settings_from_archive safely (strictly `/tmp` only)."""
+    assert_safe_delete_path(settings_dir, is_dir=True, allow_host_tempdir=True)
     members = validate_webdav_zip_bytes(raw_bytes)
     dest = Path(settings_dir)
     with tempfile.TemporaryDirectory(prefix="agy-webdav-extract-") as extract_dir:
@@ -165,6 +172,7 @@ def replace_settings_from_zip_bytes(settings_dir: Union[str, Path], raw_bytes: b
         dest.mkdir(parents=True, exist_ok=True)
         for name in os.listdir(dest):
             child = dest / name
+            assert_safe_delete_path(child, is_dir=child.is_dir(), allow_host_tempdir=True)
             if child.is_dir() and not child.is_symlink():
                 shutil.rmtree(child)
             else:

@@ -25,6 +25,19 @@ import sys
 import zipfile
 import zlib
 
+try:
+    from safe_fs_guard import (
+        SafetyViolationError,
+        assert_safe_delete_path,
+        is_forbidden_delete_path,
+    )
+except ImportError:
+    from .safe_fs_guard import (  # type: ignore
+        SafetyViolationError,
+        assert_safe_delete_path,
+        is_forbidden_delete_path,
+    )
+
 DEFAULT_PACKAGE = "dev.agy.test.sandbox"
 DEFAULT_LABEL = "AGY Test Sandbox"
 DEFAULT_VERSION_CODE = 1
@@ -579,6 +592,10 @@ def create_sandbox_apk(
 ):
     """Exclusively create a verified offline sandbox APK at path (O_CREAT|O_EXCL; never overwrites)."""
     raw_path = Path(path)
+    if is_forbidden_delete_path(raw_path):
+        raise SafetyViolationError(
+            f"FORBIDDEN_DELETE_PREFIX: refusing to create sandbox APK inside protected path '{raw_path}'"
+        )
     validate_sandbox_filename(raw_path.name)
     p = _check_safe_path(raw_path, is_dir=False)
     _require(not p.exists() and not p.is_symlink(), "apk.target_already_exists")
@@ -617,8 +634,10 @@ def create_sandbox_apk(
 def cleanup_sandbox_apk(path, *, expected_sha256=None):
     """Safely remove an agy-test-*.apk fixture and confirm 100% deletion."""
     raw_path = Path(path)
+    assert_safe_delete_path(raw_path, is_dir=False, allow_host_tempdir=True)
     validate_sandbox_filename(raw_path.name)
     p = _check_safe_path(raw_path, is_dir=False)
+    assert_safe_delete_path(p, is_dir=False, allow_host_tempdir=True)
     if not p.exists():
         return {"path": str(p), "removed": False, "already_absent": True}
     if expected_sha256 is not None:

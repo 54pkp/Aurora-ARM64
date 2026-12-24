@@ -38,10 +38,16 @@ import re
 import socket
 import stat
 import struct
+import sys
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import uuid
 import zipfile
+
+_SUITE_DIR = str(Path(__file__).resolve().parent.parent)
+if _SUITE_DIR not in sys.path:
+    sys.path.insert(0, _SUITE_DIR)
+from safe_fs_guard import assert_safe_delete_path
 
 SOURCE = "agy-test-p09b-vela-v1"
 REAL_VERIFIER_SCHEMA = "agy.p09b.vela-real-aurora.v2"
@@ -1261,6 +1267,7 @@ class VelaSandbox:
         self._closed = True
         if self.root.exists():
             _require(self.root.name.startswith("agy-test-p09b-"), "UnsafeFileType", "refusing to delete non-sandbox dir")
+            assert_safe_delete_path(self.root, is_dir=True, allow_host_tempdir=True)
             _safe_remove_tree(self.root, boundary=self.root, ignore_missing=True)
 
     def __enter__(self) -> "VelaSandbox":

@@ -9,8 +9,18 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import sys
 import tempfile
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+
+_SUITE_DIR = str(Path(__file__).resolve().parent.parent)
+if _SUITE_DIR not in sys.path:
+    sys.path.insert(0, _SUITE_DIR)
+from safe_fs_guard import (
+    SafetyViolationError,
+    assert_safe_delete_path,
+    is_forbidden_delete_path,
+)
 
 try:
     from .redaction import assert_redacted
@@ -240,7 +250,8 @@ def _write_atomic(dst: Path, src: Path, mode: int) -> None:
 
 
 def _remove_tree_safe(path: Path) -> None:
-    """Delete a file, symlink, or directory tree without following symlinks."""
+    """Delete a file, symlink, or directory tree strictly inside `/tmp` without following symlinks."""
+    assert_safe_delete_path(path, is_dir=True, allow_host_tempdir=True)
     if _is_link_or_reparse(path):
         path.unlink()
         return
@@ -287,6 +298,10 @@ class ByteExactRestoreGuard:
             if not isinstance(label, str) or not label.strip():
                 raise ValueError("target label must be a non-empty string")
             target_path = Path(raw_path)
+            if is_forbidden_delete_path(raw_path):
+                raise SafetyViolationError(
+                    f"FORBIDDEN_DELETE_PREFIX: refusing restore_guard target '{raw_path}' for {label}"
+                )
             if _is_link_or_reparse(target_path):
                 raise ValueError(f"refusing symlink target for {label}")
             self.targets[label] = target_path
@@ -449,23 +464,28 @@ class ByteExactRestoreGuard:
             for depth in range(1, len(parts) + 1):
                 expected_dirs.add("/".join(parts[:depth]))
 
-        # Step 1: Remove unexpected files, symlinks, and unexpected directories.
+        # Step 1: Directory-level unknown/extra-file removal is ONLY allowed inside `/tmp` sandboxes;
+        # NEVER delete unknown/extra files outside `/tmp` (Charter §10 Rule 11).
         for dirpath, dirnames, filenames in os.walk(target, topdown=False, followlinks=False):
             cur = Path(dirpath)
             for fname in filenames:
                 child = cur / fname
                 rel = child.relative_to(target).as_posix()
                 if _is_link_or_reparse(child):
+                    assert_safe_delete_path(target, is_dir=True, allow_host_tempdir=True)
                     child.unlink()
                 elif rel not in expected_files:
+                    assert_safe_delete_path(target, is_dir=True, allow_host_tempdir=True)
                     _ensure_writable(child)
                     child.unlink()
             for dname in dirnames:
                 child = cur / dname
                 rel = child.relative_to(target).as_posix()
                 if _is_link_or_reparse(child):
+                    assert_safe_delete_path(target, is_dir=True, allow_host_tempdir=True)
                     child.unlink()
                 elif rel not in expected_dirs:
+                    assert_safe_delete_path(target, is_dir=True, allow_host_tempdir=True)
                     _remove_tree_safe(child)
 
         # Step 2: Recreate any missing expected empty directories.

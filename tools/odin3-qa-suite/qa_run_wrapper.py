@@ -38,6 +38,31 @@ try:
 except ImportError:
     _redline_audit = None
 
+try:
+    from safe_fs_guard import (
+        FORBIDDEN_DELETE_PREFIXES,
+        FORBIDDEN_PREFIXES,
+        PROTECTED_TMP_INFRA_PATHS,
+        SafetyViolationError,
+        assert_no_directory_extra_cleanup,
+        assert_safe_delete_path,
+        is_forbidden_delete_path,
+        safe_rmtree,
+        safe_unlink,
+    )
+except ImportError:
+    from .safe_fs_guard import (  # type: ignore
+        FORBIDDEN_DELETE_PREFIXES,
+        FORBIDDEN_PREFIXES,
+        PROTECTED_TMP_INFRA_PATHS,
+        SafetyViolationError,
+        assert_no_directory_extra_cleanup,
+        assert_safe_delete_path,
+        is_forbidden_delete_path,
+        safe_rmtree,
+        safe_unlink,
+    )
+
 SCHEMA_VERSION = 3
 MAX_JSON = 128 * 1024
 MAX_HELPER_BYTES = 512 * 1024

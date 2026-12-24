@@ -6,7 +6,13 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import tempfile
+
+_SUITE_DIR = str(Path(__file__).resolve().parent.parent)
+if _SUITE_DIR not in sys.path:
+    sys.path.insert(0, _SUITE_DIR)
+from safe_fs_guard import SafetyViolationError, is_forbidden_delete_path
 
 HERE = Path(__file__).absolute().parent
 PRODUCTS = ("emulation", "store", "wine")
@@ -180,8 +186,11 @@ class FixtureGate:
         self.verify()
         for name in (*FILES, MANIFEST):
             self._assert_root()
-            _plain_file(self.root / name)
-            (self.root / name).unlink()
+            target = self.root / name
+            if is_forbidden_delete_path(target):
+                raise SafetyViolationError(f"FORBIDDEN_DELETE_PREFIX: refusing fixture close unlink on '{target}'")
+            _plain_file(target)
+            target.unlink()
         self._assert_root()
         self.root.rmdir()  # Refuse a nonempty directory; never recurse.
 

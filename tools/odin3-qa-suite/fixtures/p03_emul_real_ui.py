@@ -38,6 +38,11 @@ import sys
 import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+_SUITE_DIR = str(Path(__file__).resolve().parent.parent)
+if _SUITE_DIR not in sys.path:
+    sys.path.insert(0, _SUITE_DIR)
+from safe_fs_guard import assert_safe_delete_path
+
 SOURCE = "agy-test-p03-emul-real-ui-v1"
 PLUGIN_NAME = "Armada Emulation"
 PLUGIN_VERSION = "0.1.2"
@@ -860,6 +865,7 @@ class EmulationSandbox:
         self._closed = True
         if self.root.exists():
             _require(self.root.name.startswith("agy-test-p03-"), "refusing to remove non-sandbox path")
+            assert_safe_delete_path(self.root, is_dir=True, allow_host_tempdir=True)
             shutil.rmtree(self.root)
 
     def __enter__(self) -> "EmulationSandbox":
