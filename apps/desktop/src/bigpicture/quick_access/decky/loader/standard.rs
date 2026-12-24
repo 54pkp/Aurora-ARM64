@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant as StdInstant};
@@ -40,11 +40,18 @@ pub(in super::super) const INSTALL_PROMPT_DEADLINE: Duration = Duration::from_se
 const INSTALL_PROMPT_QUEUE_CAPACITY: usize = 8;
 const MAX_INSTALL_ORIGINS: usize = 8;
 const MAX_SETTLED_INSTALL_IDS: usize = 64;
+const MAX_LIFECYCLE_EPOCHS: usize = 64;
 const MAX_RETIRED_IDS: usize = 64;
 const MAX_IN_FLIGHT_CALLS: usize = 16;
 const MAX_CONSECUTIVE_NONFATAL_TIMEOUTS: u8 = 3;
+const AUTH_CIRCUIT_THRESHOLD: u8 = 2;
+const AUTH_BURST_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_BACKOFF_ESCALATE_STEPS: usize = 8;
 const NPU: &str = "Odin3 NPU Power";
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_INSTALL_ORIGIN_ID: AtomicU64 = AtomicU64::new(1);
+static AUTH_RETRY_GUARD: std::sync::Mutex<AuthRetryGuard> =
+    std::sync::Mutex::new(AuthRetryGuard::new());
 /// Bounded drop-oldest ring buffer capacity for `decky.emit` bursts.
 pub(in super::super) const EVENT_RING_CAPACITY: usize = 64;
 
@@ -123,6 +130,23 @@ impl InstallDecision {
     }
 }
 
+#[derive(Default)]
+struct TicketLease(Option<Weak<EventRing>>);
+
+impl std::fmt::Debug for TicketLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TicketLease")
+    }
+}
+
+impl PartialEq for TicketLease {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for TicketLease {}
+
 /// Native-only, single-use (non-Clone, non-Deserialize) install prompt ticket
 /// parsed from `loader/add_plugin_install_prompt` and bound to one live `Session`.
 #[allow(dead_code)]
@@ -138,8 +162,18 @@ pub(in super::super) struct InstallPromptTicket {
     matches_session_plugin: bool,
     during_rpc: bool,
     origin_matched: bool,
+    artifact_epoch: u64,
     received_at: Instant,
     deadline: Instant,
+    lease: TicketLease,
+}
+
+impl Drop for InstallPromptTicket {
+    fn drop(&mut self) {
+        if let Some(ring) = self.lease.0.take().and_then(|weak| weak.upgrade()) {
+            ring.release_dequeued_ticket(self.session_id, &self.request_id);
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -256,10 +290,23 @@ impl InstallBeginRequest {
 }
 
 struct InstallOrigin {
+    origin_id: u64,
     artifact: String,
     version: String,
     install_type: InstallType,
     expires_at: Instant,
+}
+
+#[allow(dead_code)]
+struct InstallOriginGuard {
+    events: Arc<EventRing>,
+    origin_id: u64,
+}
+
+impl Drop for InstallOriginGuard {
+    fn drop(&mut self) {
+        self.events.remove_install_origin(self.origin_id);
+    }
 }
 
 fn valid_install_request_id(id: &str) -> bool {
@@ -320,6 +367,32 @@ struct EventRingState {
     install_prompts: VecDeque<InstallPromptTicket>,
     install_origins: VecDeque<InstallOrigin>,
     settled_install_ids: VecDeque<String>,
+    plugin_lifecycle_epochs: BTreeMap<String, u64>,
+    outstanding_install_tickets: usize,
+}
+
+fn record_settled_install_id(settled: &mut VecDeque<String>, request_id: &str) {
+    if !valid_install_request_id(request_id) || settled.iter().any(|id| id == request_id) {
+        return;
+    }
+    while settled.len() >= MAX_SETTLED_INSTALL_IDS {
+        settled.pop_front();
+    }
+    settled.push_back(request_id.to_owned());
+}
+
+fn prune_expired_install_state_locked(state: &mut EventRingState, now: Instant) {
+    state.install_origins.retain(|origin| origin.expires_at > now);
+    let mut idx = 0;
+    while idx < state.install_prompts.len() {
+        if state.install_prompts[idx].is_expired(now) {
+            if let Some(expired) = state.install_prompts.remove(idx) {
+                record_settled_install_id(&mut state.settled_install_ids, &expired.request_id);
+            }
+        } else {
+            idx += 1;
+        }
+    }
 }
 
 /// Bounded drop-oldest ring buffer for `loader/plugin_event` bursts.
@@ -349,6 +422,8 @@ impl EventRing {
                 install_prompts: VecDeque::with_capacity(INSTALL_PROMPT_QUEUE_CAPACITY),
                 install_origins: VecDeque::with_capacity(MAX_INSTALL_ORIGINS),
                 settled_install_ids: VecDeque::with_capacity(MAX_SETTLED_INSTALL_IDS),
+                plugin_lifecycle_epochs: BTreeMap::new(),
+                outstanding_install_tickets: 0,
             }),
             notify: Notify::new(),
             install_notify: Notify::new(),
@@ -357,22 +432,95 @@ impl EventRing {
     }
 
     #[allow(dead_code)]
-    fn record_install_origin(&self, req: &InstallBeginRequest, now: Instant) -> Result<(), Failure> {
+    fn record_install_origin(
+        self: &Arc<Self>,
+        req: &InstallBeginRequest,
+        now: Instant,
+    ) -> Result<InstallOriginGuard, Failure> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
             return Err(state.close_reason.unwrap_or(Failure::Interrupted));
         }
-        state.install_origins.retain(|origin| origin.expires_at > now);
+        prune_expired_install_state_locked(&mut state, now);
         while state.install_origins.len() >= MAX_INSTALL_ORIGINS {
             state.install_origins.pop_front();
         }
+        let origin_id = NEXT_INSTALL_ORIGIN_ID.fetch_add(1, Ordering::Relaxed);
         state.install_origins.push_back(InstallOrigin {
+            origin_id,
             artifact: req.artifact.clone(),
             version: req.version.clone(),
             install_type: req.install_type,
             expires_at: now + INSTALL_PROMPT_DEADLINE,
         });
-        Ok(())
+        drop(state);
+        Ok(InstallOriginGuard {
+            events: Arc::clone(self),
+            origin_id,
+        })
+    }
+
+    fn remove_install_origin(&self, origin_id: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.install_origins.retain(|origin| origin.origin_id != origin_id);
+    }
+
+    fn release_dequeued_ticket(&self, ticket_session_id: u64, request_id: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if ticket_session_id != self.session_id {
+            return;
+        }
+        state.outstanding_install_tickets = state.outstanding_install_tickets.saturating_sub(1);
+        if !state.closed {
+            record_settled_install_id(&mut state.settled_install_ids, request_id);
+        }
+    }
+
+    fn next_install_expiry(&self) -> Option<Instant> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return None;
+        }
+        let prompt_min = state.install_prompts.iter().map(|t| t.deadline).min();
+        let origin_min = state.install_origins.iter().map(|o| o.expires_at).min();
+        match (prompt_min, origin_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn prune_expired_install_state(&self, now: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            prune_expired_install_state_locked(&mut state, now);
+        }
+    }
+
+    fn evict_install_state_for_plugin(&self, plugin: &str, now: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return;
+        }
+        prune_expired_install_state_locked(&mut state, now);
+        state.install_origins.retain(|origin| origin.artifact != plugin);
+        let mut idx = 0;
+        while idx < state.install_prompts.len() {
+            if state.install_prompts[idx].artifact == plugin {
+                if let Some(evicted) = state.install_prompts.remove(idx) {
+                    record_settled_install_id(&mut state.settled_install_ids, &evicted.request_id);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        if !state.plugin_lifecycle_epochs.contains_key(plugin)
+            && state.plugin_lifecycle_epochs.len() >= MAX_LIFECYCLE_EPOCHS
+            && let Some(oldest_key) = state.plugin_lifecycle_epochs.keys().next().cloned()
+        {
+            state.plugin_lifecycle_epochs.remove(&oldest_key);
+        }
+        let epoch = state.plugin_lifecycle_epochs.entry(plugin.to_owned()).or_insert(0);
+        *epoch = epoch.saturating_add(1);
     }
 
     fn enqueue_install_prompt(
@@ -390,8 +538,7 @@ impl EventRing {
             return;
         }
         // Expire stale queued prompts and origins before deduplication.
-        state.install_prompts.retain(|ticket| !ticket.is_expired(now));
-        state.install_origins.retain(|origin| origin.expires_at > now);
+        prune_expired_install_state_locked(&mut state, now);
         if state.settled_install_ids.iter().any(|id| id == &request_id)
             || state.install_prompts.iter().any(|p| p.request_id == request_id)
         {
@@ -410,6 +557,7 @@ impl EventRing {
         } else {
             false
         };
+        let artifact_epoch = state.plugin_lifecycle_epochs.get(&artifact).copied().unwrap_or(0);
         let matches_session_plugin = artifact == session_plugin;
         state.install_prompts.push_back(InstallPromptTicket {
             session_id: self.session_id,
@@ -422,29 +570,30 @@ impl EventRing {
             matches_session_plugin,
             during_rpc,
             origin_matched,
+            artifact_epoch,
             received_at: now,
             deadline: now + INSTALL_PROMPT_DEADLINE,
+            lease: TicketLease::default(),
         });
         drop(state);
         self.install_notify.notify_one();
     }
 
     #[allow(dead_code)]
-    fn try_recv_install_prompt(&self, now: Instant) -> Option<InstallPromptTicket> {
+    fn try_recv_install_prompt(self: &Arc<Self>, now: Instant) -> Option<InstallPromptTicket> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
             return None;
         }
-        while let Some(ticket) = state.install_prompts.pop_front() {
-            if !ticket.is_expired(now) {
-                return Some(ticket);
-            }
-        }
-        None
+        prune_expired_install_state_locked(&mut state, now);
+        let mut ticket = state.install_prompts.pop_front()?;
+        ticket.lease = TicketLease(Some(Arc::downgrade(self)));
+        state.outstanding_install_tickets = state.outstanding_install_tickets.saturating_add(1);
+        Some(ticket)
     }
 
     #[allow(dead_code)]
-    async fn recv_install_prompt(&self) -> Result<InstallPromptTicket, Failure> {
+    async fn recv_install_prompt(self: &Arc<Self>) -> Result<InstallPromptTicket, Failure> {
         loop {
             let notified = self.install_notify.notified();
             {
@@ -453,10 +602,11 @@ impl EventRing {
                     return Err(state.close_reason.unwrap_or(Failure::Interrupted));
                 }
                 let now = Instant::now();
-                while let Some(ticket) = state.install_prompts.pop_front() {
-                    if !ticket.is_expired(now) {
-                        return Ok(ticket);
-                    }
+                prune_expired_install_state_locked(&mut state, now);
+                if let Some(mut ticket) = state.install_prompts.pop_front() {
+                    ticket.lease = TicketLease(Some(Arc::downgrade(self)));
+                    state.outstanding_install_tickets = state.outstanding_install_tickets.saturating_add(1);
+                    return Ok(ticket);
                 }
             }
             notified.await;
@@ -466,28 +616,34 @@ impl EventRing {
     #[allow(dead_code)]
     fn claim_install_decision(
         &self,
-        ticket_session_id: u64,
-        request_id: &str,
+        ticket: &InstallPromptTicket,
         now: Instant,
-        deadline: Instant,
     ) -> Result<(), Failure> {
-        if ticket_session_id != self.session_id || !valid_install_request_id(request_id) {
+        if ticket.session_id != self.session_id || !valid_install_request_id(&ticket.request_id) {
             return Err(Failure::Rejected);
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
             return Err(state.close_reason.unwrap_or(Failure::Interrupted));
         }
-        if now >= deadline {
+        prune_expired_install_state_locked(&mut state, now);
+        if now >= ticket.deadline {
+            record_settled_install_id(&mut state.settled_install_ids, &ticket.request_id);
             return Err(Failure::Timeout);
         }
-        if state.settled_install_ids.iter().any(|id| id == request_id) {
+        let current_epoch = state
+            .plugin_lifecycle_epochs
+            .get(&ticket.artifact)
+            .copied()
+            .unwrap_or(0);
+        if ticket.artifact_epoch != current_epoch {
+            record_settled_install_id(&mut state.settled_install_ids, &ticket.request_id);
+            return Err(Failure::Unavailable);
+        }
+        if state.settled_install_ids.iter().any(|id| id == &ticket.request_id) {
             return Err(Failure::Rejected);
         }
-        while state.settled_install_ids.len() >= MAX_SETTLED_INSTALL_IDS {
-            state.settled_install_ids.pop_front();
-        }
-        state.settled_install_ids.push_back(request_id.to_owned());
+        record_settled_install_id(&mut state.settled_install_ids, &ticket.request_id);
         Ok(())
     }
 
@@ -573,6 +729,8 @@ impl EventRing {
         state.install_observation = None;
         state.install_prompts.clear();
         state.install_origins.clear();
+        state.settled_install_ids.clear();
+        state.plugin_lifecycle_epochs.clear();
         drop(state);
         self.notify.notify_waiters();
         self.install_notify.notify_waiters();
@@ -592,6 +750,18 @@ impl EventRing {
     #[cfg(test)]
     fn dropped_count(&self) -> u64 {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).dropped
+    }
+
+    #[cfg(test)]
+    fn install_counts(&self) -> (usize, usize, usize, usize, bool) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            state.install_prompts.len(),
+            state.install_origins.len(),
+            state.outstanding_install_tickets,
+            state.settled_install_ids.len(),
+            state.closed,
+        )
     }
 }
 
@@ -1072,12 +1242,170 @@ pub(in super::super) fn format_loader_error(failure: Failure, detail: Option<&st
     }
 }
 
+/// Guards against authentication / handshake retry loops across plugin
+/// reload, disable -> enable, and list refresh transitions.
+///
+/// - Preserves `Failure::Auth` / `Failure::NotDeckyService` during cooldown
+///   instead of masking them as auto-recoverable `Failure::Busy` (which would
+///   otherwise re-trigger `DisconnectRecovery` automatic retries).
+/// - Escalates consecutive auth/handshake rejections within `AUTH_BURST_WINDOW`
+///   directly to full `BACKOFF_MAX` cooldown while still allowing an explicit
+///   manual `reset_connect_backoff()` to clear the circuit immediately.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AuthRetryGuard {
+    last_auth_failure: Option<Failure>,
+    consecutive_auth_failures: u8,
+    last_auth_at: Option<StdInstant>,
+    circuit_open_until: Option<StdInstant>,
+}
+
+impl AuthRetryGuard {
+    pub(super) const fn new() -> Self {
+        Self {
+            last_auth_failure: None,
+            consecutive_auth_failures: 0,
+            last_auth_at: None,
+            circuit_open_until: None,
+        }
+    }
+
+    pub(super) const fn is_auth_failure(failure: Failure) -> bool {
+        matches!(failure, Failure::Auth | Failure::NotDeckyService)
+    }
+
+    pub(super) fn check(
+        &mut self,
+        backoff_check: Result<(), Failure>,
+        now: StdInstant,
+    ) -> Result<(), Failure> {
+        match backoff_check {
+            Err(Failure::Steam) => Err(Failure::Steam),
+            Err(Failure::Busy) => {
+                if let Some(auth_err) = self.last_auth_failure {
+                    Err(auth_err)
+                } else {
+                    Err(Failure::Busy)
+                }
+            }
+            Err(other) => Err(other),
+            Ok(()) => {
+                // If shared connect backoff was cleared before our recorded
+                // cooldown expired, an explicit manual reset occurred.
+                if self.circuit_open_until.is_some_and(|until| now < until) {
+                    self.reset();
+                } else {
+                    self.circuit_open_until = None;
+                    if self
+                        .last_auth_at
+                        .is_some_and(|prev| now.saturating_duration_since(prev) > AUTH_BURST_WINDOW)
+                    {
+                        self.reset();
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Updates auth-loop state and returns the number of `record_connect_outcome`
+    /// steps to apply to the shared `CONNECT_BACKOFF`.
+    pub(super) fn record_outcome(
+        &mut self,
+        result: Result<(), Failure>,
+        cancelled: bool,
+        now: StdInstant,
+    ) -> usize {
+        match result {
+            Ok(()) => {
+                self.reset();
+                1
+            }
+            Err(_) if cancelled => 0,
+            Err(failure) if Self::is_auth_failure(failure) => {
+                if self
+                    .last_auth_at
+                    .is_some_and(|prev| now.saturating_duration_since(prev) > AUTH_BURST_WINDOW)
+                {
+                    self.consecutive_auth_failures = 0;
+                }
+                self.consecutive_auth_failures = self.consecutive_auth_failures.saturating_add(1);
+                self.last_auth_failure = Some(failure);
+                self.last_auth_at = Some(now);
+                if self.consecutive_auth_failures >= AUTH_CIRCUIT_THRESHOLD {
+                    self.circuit_open_until = now.checked_add(super::BACKOFF_MAX);
+                    AUTH_BACKOFF_ESCALATE_STEPS
+                } else {
+                    self.circuit_open_until = now.checked_add(super::BACKOFF_BASE);
+                    1
+                }
+            }
+            Err(failure) => {
+                // Non-auth outcomes clear the auth label so transient Busy/Timeout
+                // or plugin-level Unavailable errors are never misreported as Auth.
+                if !super::ReconnectBackoff::should_backoff(failure) {
+                    self.reset();
+                } else {
+                    self.last_auth_failure = None;
+                    self.circuit_open_until = None;
+                }
+                1
+            }
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.last_auth_failure = None;
+        self.consecutive_auth_failures = 0;
+        self.last_auth_at = None;
+        self.circuit_open_until = None;
+    }
+
+    #[cfg(test)]
+    pub(super) const fn consecutive_auth_failures(&self) -> u8 {
+        self.consecutive_auth_failures
+    }
+
+    #[cfg(test)]
+    pub(super) const fn is_circuit_tripped(&self) -> bool {
+        self.consecutive_auth_failures >= AUTH_CIRCUIT_THRESHOLD
+    }
+}
+
+pub(super) fn check_guarded_connect_backoff(now: StdInstant) -> Result<(), Failure> {
+    let backoff = check_connect_backoff(now);
+    let mut guard = AUTH_RETRY_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    guard.check(backoff, now)
+}
+
+pub(super) fn record_guarded_connect_outcome<T>(
+    result: &Result<T, Failure>,
+    cancelled: bool,
+    now: StdInstant,
+) {
+    let unit = result.as_ref().map(|_| ()).map_err(|&e| e);
+    let steps = {
+        let mut guard = AUTH_RETRY_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        guard.record_outcome(unit, cancelled, now)
+    };
+    if steps == 0 {
+        return;
+    }
+    match unit {
+        Ok(()) => record_connect_outcome(&Ok(()), false, now),
+        Err(failure) => {
+            for _ in 0..steps {
+                record_connect_outcome::<()>(&Err(failure), false, now);
+            }
+        }
+    }
+}
+
 fn check_open_backoff(now: StdInstant) -> Result<(), Failure> {
-    check_connect_backoff(now)
+    check_guarded_connect_backoff(now)
 }
 
 fn finish_open_attempt(result: &Result<Session, Failure>, view_closed: bool, now: StdInstant) {
-    record_connect_outcome(result, view_closed, now);
+    record_guarded_connect_outcome(result, view_closed, now);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1502,6 +1830,7 @@ struct Call {
     response: oneshot::Sender<Result<Value, Failure>>,
     multiplex: bool,
     non_fatal_timeout: bool,
+    invalidates_verify: bool,
 }
 
 struct InFlightCall {
@@ -1668,7 +1997,7 @@ impl Session {
         if self.strict_consent && req.artifact != self.identity.name {
             return Err(Failure::Rejected);
         }
-        self.events.record_install_origin(&req, Instant::now())?;
+        let _origin_guard = self.events.record_install_origin(&req, Instant::now())?;
         let id = request_id();
         let payload = json!({
             "type": 0,
@@ -1708,12 +2037,7 @@ impl Session {
             return Err(Failure::Rejected);
         }
         let now = Instant::now();
-        self.events.claim_install_decision(
-            ticket.session_id,
-            &ticket.request_id,
-            now,
-            ticket.deadline,
-        )?;
+        self.events.claim_install_decision(&ticket, now)?;
         let remaining = ticket.remaining(now);
         if remaining.is_zero() {
             return Err(Failure::Timeout);
@@ -1723,7 +2047,7 @@ impl Session {
             "type": 0,
             "id": id,
             "route": decision.route(),
-            "args": [ticket.request_id],
+            "args": [ticket.request_id.clone()],
         });
         let reply = self.dispatch_install_tx(id, payload, remaining).await?;
         if !reply.is_null() {
@@ -1731,9 +2055,9 @@ impl Session {
         }
         Ok(InstallDecisionReceipt {
             decision,
-            artifact: ticket.artifact,
-            version: ticket.version,
-            request_id: ticket.request_id,
+            artifact: ticket.artifact.clone(),
+            version: ticket.version.clone(),
+            request_id: ticket.request_id.clone(),
             rpc_ack_only: true,
         })
     }
@@ -1794,10 +2118,29 @@ impl Session {
         }
         let id = request_id();
         let request = json!({"type": 0, "id": id, "route": route, "args": args});
-        self.dispatch_request(id, request, self.call_timeout(true)).await
+        let invalidates_verify = matches!(
+            route,
+            "loader/reload_plugin"
+                | "utilities/disable_plugin"
+                | "utilities/enable_plugin"
+                | "utilities/uninstall_plugin"
+                | "loader/import_plugins"
+        );
+        self.dispatch_request_with_verify(id, request, self.call_timeout(true), invalidates_verify)
+            .await
     }
 
     async fn dispatch_request(&self, id: u64, request: Value, limit: Duration) -> Result<Value, Failure> {
+        self.dispatch_request_with_verify(id, request, limit, false).await
+    }
+
+    async fn dispatch_request_with_verify(
+        &self,
+        id: u64,
+        request: Value,
+        limit: Duration,
+        invalidates_verify: bool,
+    ) -> Result<Value, Failure> {
         let text = request.to_string();
         if text.len() > LIMIT {
             return Err(Failure::Invalid);
@@ -1809,6 +2152,7 @@ impl Session {
             limit,
             allow_multiplex,
             allow_multiplex,
+            invalidates_verify,
         )
         .await
     }
@@ -1825,12 +2169,14 @@ impl Session {
             limit,
             true,
             !self.strict_consent,
+            false,
         )
         .await
     }
 
     async fn dispatch(&self, id: u64, dispatch: Dispatch, limit: Duration) -> Result<Value, Failure> {
-        self.dispatch_with_options(id, dispatch, limit, false, false).await
+        self.dispatch_with_options(id, dispatch, limit, false, false, false)
+            .await
     }
 
     async fn dispatch_with_options(
@@ -1840,6 +2186,7 @@ impl Session {
         limit: Duration,
         multiplex: bool,
         non_fatal_timeout: bool,
+        invalidates_verify: bool,
     ) -> Result<Value, Failure> {
         let (response, rx) = oneshot::channel();
         let deadline = Instant::now() + limit;
@@ -1850,6 +2197,7 @@ impl Session {
             response,
             multiplex,
             non_fatal_timeout,
+            invalidates_verify,
         };
         self.commands.try_send(call).map_err(|e| match e {
             mpsc::error::TrySendError::Closed(_) => Failure::Interrupted,
@@ -2121,6 +2469,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.events.close();
         self.worker.abort();
     }
 }
@@ -2155,6 +2504,26 @@ pub(in super::super) async fn open<T: Send + 'static>(
     result
 }
 
+async fn wait_cancelled_in_flight(in_flight: &mut BTreeMap<u64, InFlightCall>) -> u64 {
+    std::future::poll_fn(|cx| {
+        for (&id, entry) in in_flight.iter_mut() {
+            if entry.response.poll_closed(cx).is_ready() {
+                return std::task::Poll::Ready(id);
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+async fn wait_cancelled_deferred(deferred: &mut Option<Call>) {
+    std::future::poll_fn(|cx| match deferred.as_mut() {
+        Some(call) => call.response.poll_closed(cx),
+        None => std::task::Poll::Pending,
+    })
+    .await
+}
+
 // Exactly one task owns the socket, including during idle event delivery.
 // Waiting for a method never blocks the host from consuming progress events,
 // native install prompts, or multiplexed concurrent RPCs.
@@ -2183,6 +2552,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
         result = wire.verify() => result?,
     }
     wire.bound = true;
+    let events_watch = Arc::clone(&wire.events);
     let task = async move {
         let _lease = lease;
         let mut close_reason = Failure::Interrupted;
@@ -2191,16 +2561,29 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
         let mut deferred_seq: Option<Call> = None;
         let mut consecutive_timeouts: u8 = 0;
         loop {
-            // Reclaim any caller-cancelled multiplexed RPC slots without killing the session.
+            // Reclaim any caller-cancelled multiplexed RPC slots immediately;
+            // strict (non_fatal_timeout == false) cancellations fail closed.
             let cancelled_ids: Vec<u64> = in_flight
                 .iter()
-                .filter_map(|(&id, entry)| {
-                    (entry.non_fatal_timeout && entry.response.is_closed()).then_some(id)
-                })
+                .filter_map(|(&id, entry)| entry.response.is_closed().then_some(id))
                 .collect();
+            let mut fatal_cancel = false;
             for id in cancelled_ids {
-                in_flight.remove(&id);
-                wire.retire_id(id);
+                if let Some(entry) = in_flight.remove(&id) {
+                    wire.retire_id(id);
+                    if !entry.non_fatal_timeout {
+                        close_reason = Failure::Interrupted;
+                        disconnect_cause = Some("call_cancelled");
+                        fatal_cancel = true;
+                        break;
+                    }
+                }
+            }
+            if fatal_cancel {
+                break;
+            }
+            if deferred_seq.as_ref().is_some_and(|call| call.response.is_closed()) {
+                deferred_seq = None;
             }
 
             // If a non-multiplexed call was deferred until in_flight drained, run it now.
@@ -2212,12 +2595,34 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
             let next_call = if let Some(call) = ready_call {
                 Some(call)
             } else {
-                let next_deadline = in_flight.values().map(|entry| entry.deadline).min();
-                let can_accept = deferred_seq.is_none() && in_flight.len() < MAX_IN_FLIGHT_CALLS;
+                let has_deferred = deferred_seq.is_some();
+                let has_in_flight = !in_flight.is_empty();
+                let next_rpc_deadline = in_flight.values().map(|entry| entry.deadline).min();
+                let next_install_deadline = wire.events.next_install_expiry();
+                let next_deadline = match (next_rpc_deadline, next_install_deadline) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                let can_accept = !has_deferred && in_flight.len() < MAX_IN_FLIGHT_CALLS;
                 tokio::select! {
                     biased;
                     _ = &mut revoked => break,
                     _ = wire.events.closed() => break,
+                    _ = wait_cancelled_deferred(&mut deferred_seq), if has_deferred => {
+                        deferred_seq = None;
+                        None
+                    }
+                    cancelled_id = wait_cancelled_in_flight(&mut in_flight), if has_in_flight => {
+                        if let Some(entry) = in_flight.remove(&cancelled_id) {
+                            wire.retire_id(cancelled_id);
+                            if !entry.non_fatal_timeout {
+                                close_reason = Failure::Interrupted;
+                                disconnect_cause = Some("call_cancelled");
+                                break;
+                            }
+                        }
+                        None
+                    }
                     _ = async {
                         match next_deadline {
                             Some(deadline) => sleep_until(deadline).await,
@@ -2225,10 +2630,11 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                         }
                     }, if next_deadline.is_some() => {
                         let now = Instant::now();
+                        wire.events.prune_expired_install_state(now);
                         let expired_ids: Vec<u64> = in_flight
                             .iter()
                             .filter_map(|(&id, entry)| {
-                                (entry.deadline <= now || (entry.non_fatal_timeout && entry.response.is_closed()))
+                                (entry.deadline <= now || entry.response.is_closed())
                                     .then_some(id)
                             })
                             .collect();
@@ -2336,6 +2742,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                     tokio::select! {
                         biased;
                         _ = &mut revoked => break,
+                        _ = events_watch.closed() => break,
                         _ = call.response.closed() => break,
                         result = timeout_at(call.deadline, check) => result.unwrap_or(Err(Failure::Timeout)),
                     }
@@ -2343,6 +2750,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                     tokio::select! {
                         biased;
                         _ = &mut revoked => break,
+                        _ = events_watch.closed() => break,
                         _ = call.response.closed() => {
                             if call.non_fatal_timeout {
                                 continue;
@@ -2376,6 +2784,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                 let sent = tokio::select! {
                     biased;
                     _ = &mut revoked => break,
+                    _ = events_watch.closed() => break,
                     result = timeout_at(send_limit, wire.send_frame(msg)) => result.unwrap_or(Err(Failure::Timeout)),
                 };
                 if let Err(error) = sent {
@@ -2383,6 +2792,9 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                     disconnect_cause = Some("call_send_failed");
                     let _ = call.response.send(Err(error));
                     break;
+                }
+                if call.invalidates_verify {
+                    wire.post_bind_verified_at = None;
                 }
                 in_flight.insert(
                     call.id,
@@ -2412,6 +2824,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                 tokio::select! {
                     biased;
                     _ = &mut revoked => break,
+                    _ = events_watch.closed() => break,
                     _ = call.response.closed() => break,
                     result = timeout_at(call.deadline, check) => result.unwrap_or(Err(Failure::Timeout)),
                 }
@@ -2419,6 +2832,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                 tokio::select! {
                     biased;
                     _ = &mut revoked => break,
+                    _ = events_watch.closed() => break,
                     _ = call.response.closed() => break,
                     result = timeout_at(call.deadline, gate()) => result.unwrap_or(Err(Failure::Timeout)),
                 }
@@ -2438,6 +2852,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                 let _ = call.response.send(Err(Failure::Timeout));
                 continue;
             }
+            let invalidates_verify = call.invalidates_verify;
             let run_call = async {
                 match call.dispatch {
                     Dispatch::Loader(msg) => wire.request(call.id, msg).await,
@@ -2475,9 +2890,13 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
             let result = tokio::select! {
                 biased;
                 _ = &mut revoked => break,
+                _ = events_watch.closed() => break,
                 _ = call.response.closed() => break,
                 result = timeout_at(call.deadline, run_call) => result.unwrap_or(Err(Failure::Timeout)),
             };
+            if invalidates_verify {
+                wire.post_bind_verified_at = None;
+            }
             let fatal = if is_npu_profile {
                 matches!(result, Err(Failure::Interrupted | Failure::Timeout))
             } else {
@@ -2499,7 +2918,12 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
                 "decky standard session worker terminated"
             );
         }
-        // Fail any remaining in-flight or deferred calls cleanly before close handshake.
+        // Close the command queue first and fail every queued, in-flight, or
+        // deferred call with the exact terminal reason before closing the socket.
+        rx.close();
+        while let Ok(queued) = rx.try_recv() {
+            let _ = queued.response.send(Err(close_reason));
+        }
         for (_, entry) in in_flight {
             let _ = entry.response.send(Err(close_reason));
         }
@@ -2682,6 +3106,9 @@ impl Wire {
                 let target = msg["args"][0].as_str().ok_or(Failure::Invalid)?;
                 if target == name {
                     return Err(Failure::Unavailable);
+                }
+                if self.bound {
+                    self.events.evict_install_state_for_plugin(target, Instant::now());
                 }
             }
             // Record passive QA observation counters and enqueue a native-only,

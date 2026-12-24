@@ -2005,3 +2005,568 @@ async fn qa_agy007_default_mode_single_rpc_timeout_keeps_session_alive_and_acks_
     })
     .await;
 }
+
+#[tokio::test]
+async fn w92_a5_reload_and_disable_clear_in_flight_queued_and_deferred_rpcs_without_orphans() {
+    run(async {
+        for event in [
+            "loader/disable_plugin",
+            "loader/unload_plugin",
+            "loader/import_plugin",
+        ] {
+            {
+                let (mut session, mut peer) = pair().await;
+                session.set_strict_consent(false);
+
+                let call_a = session.call("pending_a", vec![json!(1)], Approval::Allow);
+                let call_b = session.call("pending_b", vec![json!(2)], Approval::Allow);
+                tokio::pin!(call_a);
+                tokio::pin!(call_b);
+
+                // Drive both multiplexed RPCs onto the wire so both sit in `in_flight`.
+                let (read_done_tx, read_done_rx) = oneshot::channel::<()>();
+                let server = async {
+                    peer.verify(json!([])).await;
+                    let first = peer.read().await;
+                    let second = peer.read().await;
+                    assert!(matches!(
+                        first["args"][1].as_str(),
+                        Some("pending_a" | "pending_b")
+                    ));
+                    assert!(matches!(
+                        second["args"][1].as_str(),
+                        Some("pending_a" | "pending_b")
+                    ));
+                    let _ = read_done_tx.send(());
+                    // Wait briefly for the deferred sequential and queued commands to land.
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    peer.send(json!({
+                        "type": 5,
+                        "event": event,
+                        "args": [NAME, VERSION],
+                    }))
+                    .await;
+                    peer.closed().await;
+                };
+
+                let client = async {
+                    let mut res_a = None;
+                    let mut res_b = None;
+                    tokio::select! {
+                        biased;
+                        r = &mut call_a => res_a = Some(r),
+                        r = &mut call_b => res_b = Some(r),
+                        _ = read_done_rx => {}
+                    }
+                    assert!(res_a.is_none() && res_b.is_none(), "in-flight calls should still be pending");
+
+                    // Enqueue a non-multiplexed call (parked in `deferred_seq`) and a
+                    // follow-up call (buffered in `rx` while `can_accept == false`).
+                    let seq_msg = Message::Text(
+                        json!({
+                            "type": 0,
+                            "id": 999_001,
+                            "route": "loader/call_plugin_method",
+                            "args": [NAME, "deferred_seq_op"],
+                        })
+                        .to_string()
+                        .into(),
+                    );
+                    let seq_call = session.dispatch(999_001, Dispatch::Loader(seq_msg), Duration::from_secs(5));
+                    let queued_call = session.call("queued_after_seq", vec![], Approval::Allow);
+
+                    let (ra, rb, rseq, rqueued) = tokio::join!(call_a, call_b, seq_call, queued_call);
+                    assert_eq!(ra, Err(Failure::Unavailable), "{event}: in-flight A");
+                    assert_eq!(rb, Err(Failure::Unavailable), "{event}: in-flight B");
+                    assert_eq!(rseq, Err(Failure::Unavailable), "{event}: deferred sequential call");
+                    assert_eq!(rqueued, Err(Failure::Unavailable), "{event}: queued rx call");
+                    assert_eq!(session.next_event().await.err(), Some(Failure::Unavailable));
+                    assert_eq!(session.events.install_counts(), (0, 0, 0, 0, true));
+                };
+
+                tokio::join!(client, server);
+            }
+
+            // Re-enabling / reloading cleanly opens a fresh session with zero stale state.
+            let (mut fresh, mut fresh_peer) = pair().await;
+            fresh.set_strict_consent(false);
+            let (ok, ()) = tokio::join!(
+                fresh.call("ping_after_reload", vec![], Approval::Allow),
+                async {
+                    fresh_peer.verify(json!([])).await;
+                    let req = fresh_peer.read().await;
+                    assert_eq!(req["args"], json!([NAME, "ping_after_reload"]));
+                    fresh_peer
+                        .answer(req["id"].as_u64().unwrap(), json!({"healthy": true}))
+                        .await;
+                }
+            );
+            assert_eq!(ok, Ok(json!({"healthy": true})));
+            tokio::join!(fresh.close(), fresh_peer.closed());
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn w92_a5_cancelled_in_flight_reclaims_all_slots_immediately_without_starvation() {
+    run(async {
+        let (mut session, mut peer) = pair().await;
+        session.set_strict_consent(false);
+
+        // Fill ALL MAX_IN_FLIGHT_CALLS (16) slots, then drop every caller future.
+        let cancelled_ids: Vec<u64> = {
+            let mut futs = Vec::with_capacity(MAX_IN_FLIGHT_CALLS);
+            for i in 0..MAX_IN_FLIGHT_CALLS {
+                futs.push(session.call("slow_slot", vec![json!(i)], Approval::Allow));
+            }
+            let all_calls = futures_util::future::join_all(futs);
+            tokio::pin!(all_calls);
+            let server_read = async {
+                peer.verify(json!([])).await;
+                let mut ids = Vec::with_capacity(MAX_IN_FLIGHT_CALLS);
+                for _ in 0..MAX_IN_FLIGHT_CALLS {
+                    let req = peer.read().await;
+                    assert_eq!(req["args"][1], json!("slow_slot"));
+                    ids.push(req["id"].as_u64().unwrap());
+                }
+                ids
+            };
+            tokio::select! {
+                _ = &mut all_calls => panic!("slow_slot calls should remain pending until dropped"),
+                ids = server_read => ids,
+            }
+        };
+        assert_eq!(cancelled_ids.len(), MAX_IN_FLIGHT_CALLS);
+
+        // Without immediate cancellation reclamation in select!, a 17th call
+        // would starve until the 60s RPC deadline. It must dispatch immediately,
+        // and late replies for retired IDs must be cleanly acknowledged.
+        let late_id = cancelled_ids[0];
+        let (res, ()) = tokio::join!(
+            session.call("slot_17_after_cancel", vec![], Approval::Allow),
+            async {
+                peer.send(json!({"type": 1, "id": late_id, "result": {"stale": true}}))
+                    .await;
+                let f1 = peer.read().await;
+                let f2 = peer.read().await;
+                let live_id = if f1 == acknowledge(late_id) {
+                    assert_eq!(f2["args"], json!([NAME, "slot_17_after_cancel"]));
+                    f2["id"].as_u64().unwrap()
+                } else {
+                    assert_eq!(f1["args"], json!([NAME, "slot_17_after_cancel"]));
+                    assert_eq!(f2, acknowledge(late_id));
+                    f1["id"].as_u64().unwrap()
+                };
+                peer.answer(live_id, json!({"recovered": true})).await;
+            }
+        );
+        assert_eq!(res, Ok(json!({"recovered": true})));
+        tokio::join!(session.close(), peer.closed());
+
+        // In strict mode (non_fatal_timeout == false), cancelling a multiplexed
+        // install tx must fail closed immediately instead of lingering for 30s.
+        let (strict_session, mut strict_peer) = pair().await;
+        {
+            let begin = strict_session.begin_plugin_install(InstallBeginRequest {
+                artifact: NAME.into(),
+                version: "2.0.0".into(),
+                download_url: "https://example.invalid/sample.zip".into(),
+                hash: "deadbeef".into(),
+                install_type: InstallType::Update,
+            });
+            tokio::pin!(begin);
+            tokio::select! {
+                _ = &mut begin => panic!("begin_plugin_install should remain pending"),
+                () = async {
+                    strict_peer.verify(json!([])).await;
+                    let req = strict_peer.read().await;
+                    assert_eq!(req["route"], json!("utilities/install_plugin"));
+                } => {}
+            }
+        }
+        assert_eq!(strict_session.next_event().await.err(), Some(Failure::Interrupted));
+        assert_eq!(strict_session.events.install_counts(), (0, 0, 0, 0, true));
+        strict_peer.closed().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn w92_a5_session_drop_and_close_immediately_clear_pending_install_tickets_and_origins() {
+    run(async {
+        // 1. Abrupt Session drop (without calling .close().await) closes EventRing
+        // and clears all queued InstallPromptTickets / InstallOrigins immediately.
+        let (mut session, mut peer) = pair().await;
+        session.set_strict_consent(false);
+        let events = Arc::clone(&session.events);
+        peer.send(json!({
+            "type": 5,
+            "event": "loader/add_plugin_install_prompt",
+            "args": [NAME, "2.0.0", "req-drop-cleanup", "hash-drop", 2],
+        }))
+        .await;
+        // Wait until the prompt is queued.
+        for _ in 0..50 {
+            if events.install_counts().0 == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(events.install_counts().0, 1);
+        drop(session);
+        assert_eq!(events.install_counts(), (0, 0, 0, 0, true));
+        assert!(events.recv_install_prompt().await.is_err());
+        peer.closed().await;
+
+        // 2. Session::close() while a sequential call is waiting exits promptly
+        // without hitting abort timeout and leaves zero leaked prompts.
+        let (session2, mut peer2) = pair().await;
+        let (sent_tx, sent_rx) = oneshot::channel::<()>();
+        let call = tokio::spawn({
+            let events_ref = Arc::clone(&session2.events);
+            let commands_ref = session2.commands.clone();
+            async move {
+                let (resp_tx, resp_rx) = oneshot::channel();
+                let msg = Message::Text(
+                    json!({
+                        "type": 0,
+                        "id": 777_001,
+                        "route": "loader/call_plugin_method",
+                        "args": [NAME, "slow_seq"],
+                    })
+                    .to_string()
+                    .into(),
+                );
+                commands_ref
+                    .try_send(Call {
+                        id: 777_001,
+                        dispatch: Dispatch::Loader(msg),
+                        deadline: Instant::now() + Duration::from_secs(10),
+                        response: resp_tx,
+                        multiplex: false,
+                        non_fatal_timeout: false,
+                        invalidates_verify: false,
+                    })
+                    .unwrap();
+                let res = resp_rx.await.unwrap_or(Err(Failure::Interrupted));
+                (res, events_ref.install_counts().4)
+            }
+        });
+        let server = async {
+            peer2.verify(json!([])).await;
+            let req = peer2.read().await;
+            assert_eq!(req["id"], json!(777_001));
+            let _ = sent_tx.send(());
+            peer2.closed().await;
+        };
+        let ((), (call_res, closed_flag)) = tokio::join!(
+            server,
+            async {
+                sent_rx.await.unwrap();
+                session2.close().await;
+                call.await.unwrap()
+            }
+        );
+        assert_eq!(call_res, Err(Failure::Interrupted));
+        assert!(closed_flag);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn w92_a5_lifecycle_mutating_route_invalidates_verify_cache_for_subsequent_rpc() {
+    run(async {
+        let (mut session, mut peer) = pair().await;
+        session.set_strict_consent(false);
+
+        // First call populates the 30s post-bind verify cache.
+        let (r1, ()) = tokio::join!(
+            session.call_allowlisted_route("loader/reload_plugin", vec![json!("OtherPlugin")]),
+            async {
+                peer.verify(json!([])).await;
+                let req = peer.read().await;
+                assert_eq!(req["route"], json!("loader/reload_plugin"));
+                assert_eq!(req["args"], json!(["OtherPlugin"]));
+                peer.answer(req["id"].as_u64().unwrap(), Value::Null).await;
+            }
+        );
+        assert_eq!(r1, Ok(Value::Null));
+
+        // Because the previous route mutated Loader lifecycle state, the very
+        // next RPC MUST re-verify instead of reusing the 30s verify cache.
+        let (r2, ()) = tokio::join!(
+            session.call("post_reload_read", vec![], Approval::Allow),
+            async {
+                peer.verify(json!([])).await;
+                let req = peer.read().await;
+                assert_eq!(req["route"], json!("loader/call_plugin_method"));
+                assert_eq!(req["args"], json!([NAME, "post_reload_read"]));
+                peer.answer(req["id"].as_u64().unwrap(), json!({"fresh": true}))
+                    .await;
+            }
+        );
+        assert_eq!(r2, Ok(json!({"fresh": true})));
+        tokio::join!(session.close(), peer.closed());
+    })
+    .await;
+}
+
+#[test]
+fn w92_a5_auth_retry_guard_prevents_runaway_reauth_loops_and_honors_manual_reset() {
+    use super::super::super::health_guard::DisconnectRecovery;
+    use super::super::{BACKOFF_BASE, BACKOFF_MAX, ReconnectBackoff};
+
+    let mut backoff = ReconnectBackoff::new();
+    let mut auth_guard = AuthRetryGuard::new();
+    let mut recovery = DisconnectRecovery::new();
+    let t0 = StdInstant::now();
+
+    // 1. First Failure::Auth during reload/re-enable sets backoff AND preserves
+    // Failure::Auth (NEVER masking as auto-recoverable Failure::Busy).
+    let steps = auth_guard.record_outcome(Err(Failure::Auth), false, t0);
+    assert_eq!(steps, 1);
+    assert_eq!(auth_guard.consecutive_auth_failures(), 1);
+    assert!(!auth_guard.is_circuit_tripped());
+    for _ in 0..steps {
+        let _ = backoff.record_failure(Failure::Auth, t0);
+    }
+    let during_cooldown = auth_guard.check(backoff.check(t0 + Duration::from_millis(100)), t0 + Duration::from_millis(100));
+    assert_eq!(during_cooldown, Err(Failure::Auth));
+    // Verify DisconnectRecovery does NOT auto-retry on Failure::Auth.
+    assert!(!DisconnectRecovery::is_auto_recoverable(Failure::Auth));
+    assert_eq!(recovery.record_failure(Failure::Auth, t0), None);
+    assert_eq!(
+        recovery.poll(t0 + Duration::from_secs(10)),
+        super::super::super::health_guard::RecoveryDecision::ManualRequired
+    );
+
+    // 2. Second consecutive Failure::Auth within AUTH_BURST_WINDOW trips the
+    // auth circuit breaker directly to full BACKOFF_MAX (30s) — no retry storm!
+    let t1 = t0 + BACKOFF_BASE;
+    assert_eq!(auth_guard.check(backoff.check(t1), t1), Ok(()));
+    let steps2 = auth_guard.record_outcome(Err(Failure::Auth), false, t1);
+    assert_eq!(steps2, AUTH_BACKOFF_ESCALATE_STEPS);
+    assert!(auth_guard.is_circuit_tripped());
+    for _ in 0..steps2 {
+        let _ = backoff.record_failure(Failure::Auth, t1);
+    }
+    assert_eq!(backoff.remaining(t1), BACKOFF_MAX);
+    assert_eq!(
+        auth_guard.check(backoff.check(t1 + Duration::from_secs(29)), t1 + Duration::from_secs(29)),
+        Err(Failure::Auth)
+    );
+
+    // 3. Explicit manual reconnect (`reset_connect_backoff` -> `backoff.record_success()`)
+    // clears the tripped auth circuit immediately so the user can retry once.
+    backoff.record_success();
+    let t2 = t1 + Duration::from_secs(2);
+    assert_eq!(auth_guard.check(backoff.check(t2), t2), Ok(()));
+    assert_eq!(auth_guard.consecutive_auth_failures(), 0);
+    assert!(!auth_guard.is_circuit_tripped());
+
+    // 4. NotDeckyService is also preserved during cooldown and trips on repeat.
+    let steps_nds = auth_guard.record_outcome(Err(Failure::NotDeckyService), false, t2);
+    for _ in 0..steps_nds {
+        let _ = backoff.record_failure(Failure::NotDeckyService, t2);
+    }
+    assert_eq!(
+        auth_guard.check(backoff.check(t2 + Duration::from_millis(50)), t2 + Duration::from_millis(50)),
+        Err(Failure::NotDeckyService)
+    );
+
+    // 5. Official Steam failure is always preserved as Failure::Steam (never Auth/Busy).
+    let t3 = t2 + BACKOFF_BASE;
+    let steps_steam = auth_guard.record_outcome(Err(Failure::Steam), false, t3);
+    for _ in 0..steps_steam {
+        let _ = backoff.record_failure(Failure::Steam, t3);
+    }
+    assert_eq!(
+        auth_guard.check(backoff.check(t3 + Duration::from_millis(50)), t3 + Duration::from_millis(50)),
+        Err(Failure::Steam)
+    );
+
+    // 6. Healthy connect clears all backoff and auth-guard counters cleanly.
+    let t4 = t3 + BACKOFF_MAX;
+    let _ = auth_guard.record_outcome(Ok(()), false, t4);
+    backoff.record_success();
+    assert_eq!(auth_guard.consecutive_auth_failures(), 0);
+    assert_eq!(auth_guard.check(backoff.check(t4), t4), Ok(()));
+}
+
+#[tokio::test]
+async fn w92_a5_install_prompt_ticket_lifecycle_evicts_bounds_and_never_leaks() {
+    run(async {
+        let store = Identity {
+            name: "Armada Store".into(),
+            version: "0.2.0".into(),
+            api_version: 1,
+            root: false,
+        };
+        let (mut session, mut peer) = pair_with(store).await;
+        session.set_strict_consent(false);
+
+        // 1. Failed begin_plugin_install cleans up its InstallOrigin immediately via RAII
+        // so a later unsolicited prompt cannot inherit `origin_matched == true`.
+        let begin_req = InstallBeginRequest {
+            artifact: "TargetPlugin".into(),
+            version: "1.2.0".into(),
+            download_url: "https://example.invalid/target.zip".into(),
+            hash: "0123456789abcdef".into(),
+            install_type: InstallType::Update,
+        };
+        let (rejected, ()) = tokio::join!(
+            session.begin_plugin_install(begin_req.clone()),
+            async {
+                peer.verify(json!([])).await;
+                let req = peer.read().await;
+                let id = req["id"].as_u64().unwrap();
+                peer.send(json!({"type": -1, "id": id, "error": {"message": "denied"}}))
+                    .await;
+                assert_eq!(peer.read().await, acknowledge(id));
+            }
+        );
+        assert_eq!(rejected, Err(Failure::Rejected));
+        assert_eq!(session.events.install_counts().1, 0, "InstallOrigin must be removed on failure");
+
+        // Unsolicited prompt now arrives without matching the already-cleaned origin.
+        peer.send(json!({
+            "type": 5,
+            "event": "loader/add_plugin_install_prompt",
+            "args": ["TargetPlugin", "1.2.0", "req-after-fail", "0123456789abcdef", 2],
+        }))
+        .await;
+        let ticket = session.next_install_prompt().await.unwrap();
+        assert!(!ticket.origin_matched(), "failed begin must not leak InstallOrigin");
+        assert_eq!(session.events.install_counts().2, 1, "one outstanding ticket");
+
+        // 2. Dropping a dequeued InstallPromptTicket without calling decide_install_prompt
+        // decrements outstanding count to 0 AND retires its request_id against replays.
+        drop(ticket);
+        assert_eq!(session.events.install_counts().2, 0, "dropped ticket must release lease");
+        peer.send(json!({
+            "type": 5,
+            "event": "loader/add_plugin_install_prompt",
+            "args": ["TargetPlugin", "1.2.0", "req-after-fail", "0123456789abcdef", 2],
+        }))
+        .await;
+        assert!(
+            timeout(Duration::from_millis(60), session.next_install_prompt())
+                .await
+                .is_err(),
+            "abandoned ticket request_id must not re-enqueue"
+        );
+
+        // 3. Cross-plugin disable/reload evicts queued prompts for TargetPlugin while
+        // preserving sibling HealthyPlugin AND invalidating already-dequeued tickets for TargetPlugin.
+        peer.send(json!({
+            "type": 5,
+            "event": "loader/add_plugin_install_prompt",
+            "args": ["TargetPlugin", "1.2.0", "req-target-dequeued", "h1", 2],
+        }))
+        .await;
+        let dequeued_target = session.next_install_prompt().await.unwrap();
+        peer.send(json!({
+            "type": 5,
+            "event": "loader/add_plugin_install_prompt",
+            "args": ["TargetPlugin", "1.2.0", "req-target-queued", "h2", 2],
+        }))
+        .await;
+        peer.send(json!({
+            "type": 5,
+            "event": "loader/add_plugin_install_prompt",
+            "args": ["HealthyPlugin", "3.0.0", "req-sibling-ok", "h3", 0],
+        }))
+        .await;
+        for _ in 0..50 {
+            if session.events.install_counts().0 == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(session.events.install_counts().0, 2);
+
+        // TargetPlugin is disabled/reloaded -> its queued prompt is evicted,
+        // its dequeued ticket fails closed with Unavailable (0 wire frames),
+        // and HealthyPlugin's ticket survives cleanly.
+        peer.send(json!({
+            "type": 5,
+            "event": "loader/disable_plugin",
+            "args": ["TargetPlugin"],
+        }))
+        .await;
+        let sibling = session.next_install_prompt().await.unwrap();
+        assert_eq!(sibling.artifact(), "HealthyPlugin");
+        assert_eq!(sibling.request_id(), "req-sibling-ok");
+        assert_eq!(
+            session
+                .decide_install_prompt(dequeued_target, InstallDecision::Confirm)
+                .await,
+            Err(Failure::Unavailable)
+        );
+        assert!(timeout(Duration::from_millis(50), peer.read()).await.is_err());
+        drop(sibling);
+        assert_eq!(session.events.install_counts().0, 0);
+        assert_eq!(session.events.install_counts().2, 0);
+
+        // 4. Burst flood stays strictly bounded at INSTALL_PROMPT_QUEUE_CAPACITY
+        // and idle expiry pruning evicts all stale tickets + records settled IDs.
+        for i in 0..(INSTALL_PROMPT_QUEUE_CAPACITY + 20) {
+            peer.send(json!({
+                "type": 5,
+                "event": "loader/add_plugin_install_prompt",
+                "args": ["BurstPlugin", "1.0.0", format!("req-burst-{i}"), "hb", 0],
+            }))
+            .await;
+        }
+        // Sync via a quick RPC so all burst frames are processed by the worker.
+        let (sync_ok, ()) = tokio::join!(
+            session.call("sync_burst", vec![], Approval::Allow),
+            async {
+                let req = peer.read().await;
+                peer.answer(req["id"].as_u64().unwrap(), json!(true)).await;
+            }
+        );
+        assert_eq!(sync_ok, Ok(json!(true)));
+        let (queued_prompts, _, _, _, _) = session.events.install_counts();
+        assert_eq!(queued_prompts, INSTALL_PROMPT_QUEUE_CAPACITY);
+
+        // Simulate deadline expiry -> all 8 expired tickets are evicted cleanly
+        // and settled_install_ids stays bounded (<= MAX_SETTLED_INSTALL_IDS).
+        session
+            .events
+            .prune_expired_install_state(Instant::now() + INSTALL_PROMPT_DEADLINE + Duration::from_secs(1));
+        let (queued_after, origins_after, outstanding_after, settled_after, closed_after) =
+            session.events.install_counts();
+        assert_eq!(queued_after, 0);
+        assert_eq!(origins_after, 0);
+        assert_eq!(outstanding_after, 0);
+        assert!(settled_after <= MAX_SETTLED_INSTALL_IDS);
+        assert!(!closed_after);
+
+        // 5. Own-plugin disable closes the session and wakes awaiting prompt receiver.
+        peer.send(json!({
+            "type": 5,
+            "event": "loader/add_plugin_install_prompt",
+            "args": ["Armada Store", "0.3.0", "req-self-before-disable", "hs", 2],
+        }))
+        .await;
+        let own_ticket = session.next_install_prompt().await.unwrap();
+        peer.send(json!({
+            "type": 5,
+            "event": "loader/disable_plugin",
+            "args": ["Armada Store"],
+        }))
+        .await;
+        assert_eq!(session.next_install_prompt().await.err(), Some(Failure::Unavailable));
+        assert_eq!(
+            session
+                .decide_install_prompt(own_ticket, InstallDecision::Cancel)
+                .await,
+            Err(Failure::Unavailable)
+        );
+        assert_eq!(session.events.install_counts(), (0, 0, 0, 0, true));
+        peer.closed().await;
+    })
+    .await;
+}

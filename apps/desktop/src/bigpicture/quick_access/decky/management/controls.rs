@@ -632,6 +632,7 @@ pub(super) fn plugin_controls(
     if !loader_version_supported(loader_version) { return None; }
     let (_, plugin) = verified_plugin(entries, local, index).ok()?;
     let complete = inventory_complete(local);
+    let supported_api = matches!(plugin.api_version, Some(0..=3));
     let mut actions = Vec::new();
     for (action, show) in [
         (Action::MoveUp, !alphabetical && index > 0),
@@ -644,7 +645,8 @@ pub(super) fn plugin_controls(
     ] {
         let choice = Choice::Plugin(action);
         if show && (!choice.lifecycle() || complete)
-            && !(matches!(action, Action::Enable | Action::Reload) && (plugin.root || super::plugin_is_quarantined(&entry.name)))
+            && !(matches!(action, Action::Enable | Action::Reload)
+                && (plugin.root || !supported_api || super::plugin_is_quarantined(&entry.name)))
         {
             actions.push(action);
         }
@@ -693,8 +695,17 @@ pub(super) fn validate_plugin_action(
     if Choice::Plugin(action).lifecycle() && !inventory_complete(local) {
         return Err(Failure::Unavailable);
     }
-    if matches!(action, Action::MoveUp | Action::MoveDown) && alphabetical {
-        return Err(Failure::Unavailable);
+    if matches!(action, Action::Enable | Action::Reload) && !matches!(plugin.api_version, Some(0..=3)) {
+        return Err(Failure::Version);
+    }
+    match action {
+        Action::MoveUp if alphabetical || index == 0 => return Err(Failure::Unavailable),
+        Action::MoveDown if alphabetical || index + 1 >= entries.len() => return Err(Failure::Unavailable),
+        Action::Hide if entry.disabled || entry.hidden => return Err(Failure::Unavailable),
+        Action::Show if entry.disabled || !entry.hidden => return Err(Failure::Unavailable),
+        Action::Enable if !entry.disabled => return Err(Failure::Unavailable),
+        Action::Disable | Action::Reload if entry.disabled => return Err(Failure::Unavailable),
+        _ => {}
     }
     Ok(())
 }
@@ -1465,6 +1476,105 @@ mod tests {
         assert!(
             notices.iter().any(|n| n.kind == PluginConflictKind::NpuReadOnlyInvariant),
             "Odin3 NPU Power read-only coexistence badge must remain active"
+        );
+    }
+
+    #[test]
+    fn w92_a5_disable_enable_and_reload_control_transitions_fail_closed() {
+        let mut local = Inventory {
+            plugins: vec![
+                Plugin {
+                    name: "Alpha".into(),
+                    version: Some("1.0.0".into()),
+                    api_version: Some(1),
+                    root: false,
+                    status: super::super::Status::Loaded,
+                    loaded_version: Some("1.0.0".into()),
+                },
+                Plugin {
+                    name: "LegacyFuture".into(),
+                    version: Some("1.0.0".into()),
+                    api_version: Some(4),
+                    root: false,
+                    status: super::super::Status::Loaded,
+                    loaded_version: Some("1.0.0".into()),
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Enabled plugin: Disable/Reload allowed; redundant Enable, Show, and out-of-bounds MoveUp rejected.
+        let enabled_entries = vec![entry("Alpha", false), entry("LegacyFuture", false)];
+        assert_eq!(
+            validate_plugin_action("v3.3.1", false, &enabled_entries, &local, 0, Action::Disable),
+            Ok(())
+        );
+        assert_eq!(
+            validate_plugin_action("v3.3.1", false, &enabled_entries, &local, 0, Action::Reload),
+            Ok(())
+        );
+        assert_eq!(
+            validate_plugin_action("v3.3.1", false, &enabled_entries, &local, 0, Action::Enable),
+            Err(Failure::Unavailable)
+        );
+        assert_eq!(
+            validate_plugin_action("v3.3.1", false, &enabled_entries, &local, 0, Action::Show),
+            Err(Failure::Unavailable)
+        );
+        assert_eq!(
+            validate_plugin_action("v3.3.1", false, &enabled_entries, &local, 0, Action::MoveUp),
+            Err(Failure::Unavailable)
+        );
+        assert_eq!(
+            validate_plugin_action("v3.3.1", false, &enabled_entries, &local, 1, Action::MoveDown),
+            Err(Failure::Unavailable)
+        );
+
+        // 2. Disabled plugin: Enable allowed; Disable/Reload/Hide/Show rejected cleanly.
+        let disabled_entries = vec![entry("Alpha", true), entry("LegacyFuture", true)];
+        let disabled_controls =
+            plugin_controls("v3.3.1", false, &disabled_entries, &local, None, 0).unwrap();
+        assert!(disabled_controls.actions.contains(&Action::Enable));
+        assert!(!disabled_controls.actions.contains(&Action::Disable));
+        assert!(!disabled_controls.actions.contains(&Action::Reload));
+        assert_eq!(
+            validate_plugin_action("v3.3.1", false, &disabled_entries, &local, 0, Action::Enable),
+            Ok(())
+        );
+        for invalid in [Action::Disable, Action::Reload, Action::Hide, Action::Show] {
+            assert_eq!(
+                validate_plugin_action("v3.3.1", false, &disabled_entries, &local, 0, invalid),
+                Err(Failure::Unavailable),
+                "disabled plugin must reject {invalid:?}"
+            );
+        }
+
+        // 3. Unsupported api_version (4): Disable stays available, Enable/Reload omitted & rejected with Version.
+        let unsupported_enabled =
+            plugin_controls("v3.3.1", false, &enabled_entries, &local, None, 1).unwrap();
+        assert!(unsupported_enabled.actions.contains(&Action::Disable));
+        assert!(!unsupported_enabled.actions.contains(&Action::Reload));
+        assert_eq!(
+            validate_plugin_action("v3.3.1", false, &enabled_entries, &local, 1, Action::Disable),
+            Ok(())
+        );
+        assert_eq!(
+            validate_plugin_action("v3.3.1", false, &enabled_entries, &local, 1, Action::Reload),
+            Err(Failure::Version)
+        );
+        let unsupported_disabled =
+            plugin_controls("v3.3.1", false, &disabled_entries, &local, None, 1).unwrap();
+        assert!(!unsupported_disabled.actions.contains(&Action::Enable));
+        assert_eq!(
+            validate_plugin_action("v3.3.1", false, &disabled_entries, &local, 1, Action::Enable),
+            Err(Failure::Version)
+        );
+
+        // 4. Missing api_version (None) also rejects Enable/Reload with Failure::Version.
+        local.plugins[1].api_version = None;
+        assert_eq!(
+            validate_plugin_action("v3.3.1", false, &disabled_entries, &local, 1, Action::Enable),
+            Err(Failure::Version)
         );
     }
 }

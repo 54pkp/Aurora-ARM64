@@ -383,8 +383,15 @@ impl Plan {
     /// An Err is a preflight failure. After dispatch only Outcome is returned.
     pub(in super::super) async fn apply_confirmed(self) -> Result<Outcome, Failure> {
         protected(async {
-            let mut ws = timeout(READ_TIMEOUT, connect()).await.map_err(|_| Failure::Timeout)??;
+            let mut ws = connect_guarded().await?;
             let result = self.apply_on(&mut ws, self.check_local(), WRITE_TIMEOUT, EVENT_TIMEOUT).await;
+            if matches!(result, Err(Failure::Steam)) {
+                super::standard::record_guarded_connect_outcome(
+                    &result,
+                    false,
+                    std::time::Instant::now(),
+                );
+            }
             close(&mut ws).await;
             result
         })
@@ -517,7 +524,10 @@ impl Plan {
                     if saved != expected.disabled { return false; }
                     expected.disabled.clone_from(&after.settings.disabled);
                 }
-                Operation::Enable if expected.disabled.contains(&target.name) => {
+                Operation::Enable
+                    if expected.disabled.contains(&target.name)
+                        || self.before.memory_disabled.get(&target.name) == Some(&true) =>
+                {
                     expected.disabled.retain(|name| name != &target.name);
                 }
                 Operation::Disable | Operation::Enable => return false,
@@ -766,8 +776,13 @@ async fn staged_reload_write_on(
                 break;
             }
         }
-        while !wire.observed { wire.receive(None).await?; }
+        while !wire.observed && wire.expected.is_some() {
+            wire.receive(None).await?;
+        }
         wire.expected = None;
+        if !wire.observed {
+            return Err(Failure::Unavailable);
+        }
         let state = wire.snapshot().await?;
         if !state.lists_enabled_version(name, version) {
             return Err(Failure::Unavailable);
@@ -783,7 +798,7 @@ pub(in super::super) async fn staged_reload_write(
 ) -> Result<ReloadWriteReceipt, Failure> {
     protected(async {
         check_session().await?;
-        let mut ws = timeout(READ_TIMEOUT, connect()).await.map_err(|_| Failure::Timeout)??;
+        let mut ws = connect_guarded().await?;
         let result = staged_reload_write_on(
             &mut ws, name, dir, version, upgrade_source_version, WRITE_TIMEOUT, verify_published, view_active,
         ).await;
@@ -803,7 +818,7 @@ pub(in super::super) async fn sync_after_stage_commit(
     let plugin_name = plugin_name.to_owned();
     let dir_name = dir_name.to_owned();
     protected(async move {
-        let mut ws = timeout(READ_TIMEOUT, connect()).await.map_err(|_| Failure::Timeout)??;
+        let mut ws = connect_guarded().await?;
         let result = verified_stage_commit_on(&mut ws, op, &plugin_name, &dir_name, WRITE_TIMEOUT).await;
         close(&mut ws).await;
         result
@@ -872,7 +887,7 @@ pub(in super::super) async fn call_allowlisted_backend_route(route: &str, args: 
     let is_write = route == "loader/reload_plugin";
     let limit = if is_write { WRITE_TIMEOUT } else { READ_TIMEOUT };
     protected(async move {
-        let mut ws = timeout(READ_TIMEOUT, connect()).await.map_err(|_| Failure::Timeout)??;
+        let mut ws = connect_guarded().await?;
         let result = call_allowlisted_backend_route_on(&mut ws, &route, args, limit).await;
         close(&mut ws).await;
         result
@@ -880,9 +895,19 @@ pub(in super::super) async fn call_allowlisted_backend_route(route: &str, args: 
     .await
 }
 
+async fn connect_guarded() -> Result<Socket, Failure> {
+    super::standard::check_guarded_connect_backoff(std::time::Instant::now())?;
+    let result = timeout(READ_TIMEOUT, connect())
+        .await
+        .map_err(|_| Failure::Timeout)
+        .and_then(|inner| inner);
+    super::standard::record_guarded_connect_outcome(&result, false, std::time::Instant::now());
+    result
+}
+
 pub(in super::super) async fn inspect() -> Result<Snapshot, Failure> {
     protected(async {
-        super::check_connect_backoff(std::time::Instant::now())?;
+        super::standard::check_guarded_connect_backoff(std::time::Instant::now())?;
         let result = timeout(READ_TIMEOUT, async {
             let mut socket = connect().await?;
             let result = Wire {
@@ -899,7 +924,7 @@ pub(in super::super) async fn inspect() -> Result<Snapshot, Failure> {
         .await
         .map_err(|_| Failure::Timeout)
         .and_then(|inner| inner);
-        super::record_connect_outcome(&result, false, std::time::Instant::now());
+        super::standard::record_guarded_connect_outcome(&result, false, std::time::Instant::now());
         result
     })
     .await
@@ -1066,7 +1091,8 @@ impl Wire<'_> {
             _ => return Err(Failure::Interrupted),
         };
         let mut msg: Value = serde_json::from_str(&text).map_err(|_| Failure::Invalid)?;
-        if msg["type"] == 5 {
+        let kind = msg["type"].as_i64().ok_or(Failure::Invalid)?;
+        if kind == 5 {
             if matches!(
                 msg["event"].as_str(),
                 Some("loader/import_plugin" | "loader/unload_plugin" | "loader/disable_plugin")
@@ -1102,14 +1128,22 @@ impl Wire<'_> {
             }
             return Ok(None);
         }
-        let id = msg["id"].as_u64().ok_or(Failure::Invalid)?;
+        let Some(raw_id) = msg.get("id").filter(|v| !v.is_null()) else {
+            // Tolerate benign id-less broadcasts/notifications from Decky
+            // Loader v3.3.1, while still rejecting malformed id-less replies.
+            if matches!(kind, 1 | -1 | 2) {
+                return Err(Failure::Invalid);
+            }
+            return Ok(None);
+        };
+        let id = raw_id.as_u64().ok_or(Failure::Invalid)?;
         if active != Some(id) {
             return Ok(None);
         }
-        let result = match msg["type"].as_i64() {
-            Some(1) if msg.get("result").is_some() => Ok(Some(msg["result"].take())),
-            Some(-1) => Err(Failure::Rejected),
-            Some(2) => Err(Failure::Interrupted),
+        let result = match kind {
+            1 if msg.get("result").is_some() => Ok(Some(msg["result"].take())),
+            -1 => Err(Failure::Rejected),
+            2 => Err(Failure::Interrupted),
             _ => return Err(Failure::Invalid),
         };
         self.socket

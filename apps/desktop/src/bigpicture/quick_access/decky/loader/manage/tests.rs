@@ -837,3 +837,170 @@ fn qa_agy007_manage_timeouts_exceed_legacy_5s_and_stay_bounded() {
     assert!(WRITE_TIMEOUT >= Duration::from_secs(20) && WRITE_TIMEOUT <= Duration::from_secs(30));
     assert!(EVENT_TIMEOUT >= Duration::from_secs(5) && EVENT_TIMEOUT <= Duration::from_secs(12));
 }
+
+#[tokio::test]
+async fn w92_a5_disable_enable_reload_and_list_refresh_tolerates_idless_frames_and_recovers_memory_disabled() {
+    run(async {
+        let mut base = data();
+        base["disabled_plugins"] = json!([]);
+        let initial = read(&base).await;
+
+        // 1. Disable -> list refresh -> Enable -> Reload with interleaved benign
+        // id-less broadcast frames from Decky Loader v3.3.1.
+        let disable_plan = initial.prepare(&plugin("A"), Action::Disable).unwrap();
+        let mut after_disable_json = base.clone();
+        after_disable_json["disabled_plugins"] = json!(["A"]);
+        let (mut socket, mut peer) = sockets().await;
+        let server = async {
+            peer.snapshot(&base).await;
+            let id = peer.expect("utilities/disable_plugin", json!(["A"])).await;
+            peer.send(json!({"type": 3, "event": "heartbeat"})).await;
+            peer.send(json!({"type": 4, "id": null})).await;
+            peer.send(json!({"type": 5, "event": "loader/disable_plugin", "args": ["A"]}))
+                .await;
+            peer.answer(id, &Value::Null).await;
+            peer.snapshot(&after_disable_json).await;
+        };
+        let (out, ()) = tokio::join!(
+            disable_plan.apply_on(&mut socket, async { Ok(()) }, LIMIT_TEST, SHORT),
+            server
+        );
+        let Outcome::Verified(disabled_snap) = out.unwrap() else {
+            panic!("disable with benign id-less frames must verify cleanly");
+        };
+        assert!(disabled_snap.plugins().iter().any(|p| p.name == "A" && p.disabled));
+
+        // Enable round-trip from the disabled snapshot.
+        let enable_plan = disabled_snap.prepare(&plugin("A"), Action::Enable).unwrap();
+        let (mut socket, mut peer) = sockets().await;
+        let server = async {
+            peer.snapshot(&after_disable_json).await;
+            let id = peer.expect("utilities/enable_plugin", json!(["A"])).await;
+            peer.send(json!({"type": 4})).await;
+            peer.answer(id, &Value::Null).await;
+            peer.send(json!({"type": 5, "event": "loader/import_plugin", "args": ["A", "1", 1, true, 15000]}))
+                .await;
+            peer.snapshot(&base).await;
+        };
+        let (out, ()) = tokio::join!(
+            enable_plan.apply_on(&mut socket, async { Ok(()) }, LIMIT_TEST, SHORT),
+            server
+        );
+        let Outcome::Verified(enabled_snap) = out.unwrap() else {
+            panic!("enable after disable must verify cleanly");
+        };
+        assert!(enabled_snap.plugins().iter().any(|p| p.name == "A" && !p.disabled));
+
+        // Reload round-trip after re-enable (unload -> import -> readback).
+        let reload_plan = enabled_snap.prepare(&plugin("A"), Action::Reload).unwrap();
+        let (mut socket, mut peer) = sockets().await;
+        let server = async {
+            peer.snapshot(&base).await;
+            let id = peer.expect("loader/reload_plugin", json!(["A"])).await;
+            peer.send(json!({"type": 5, "event": "loader/unload_plugin", "args": ["A"]}))
+                .await;
+            peer.answer(id, &Value::Null).await;
+            peer.send(json!({"type": 5, "event": "loader/import_plugin", "args": ["A", "1", 1, true, 15000]}))
+                .await;
+            peer.snapshot(&base).await;
+        };
+        let (out, ()) = tokio::join!(
+            reload_plan.apply_on(&mut socket, async { Ok(()) }, LIMIT_TEST, SHORT),
+            server
+        );
+        assert!(matches!(out, Ok(Outcome::Verified(_))));
+
+        // 2. Enable recovery when a plugin was disabled in memory only
+        // (`memory_disabled == true`, absent from `disabled_plugins`).
+        let mut mem_disabled_json = base.clone();
+        mem_disabled_json["plugins"][0]["disabled"] = json!(true);
+        let mem_disabled_snap = read(&mem_disabled_json).await;
+        assert_eq!(
+            mem_disabled_snap.plugin_loader_state("A", Some("1")),
+            PluginLoaderState::StateInconsistent {
+                memory_disabled: true,
+                saved_disabled: false,
+            }
+        );
+        let recover_plan = mem_disabled_snap.prepare(&plugin("A"), Action::Enable).unwrap();
+        let (mut socket, mut peer) = sockets().await;
+        let server = async {
+            peer.snapshot(&mem_disabled_json).await;
+            let id = peer.expect("utilities/enable_plugin", json!(["A"])).await;
+            peer.answer(id, &Value::Null).await;
+            peer.send(json!({"type": 5, "event": "loader/import_plugin", "args": ["A", "1", 1, true, 15000]}))
+                .await;
+            peer.snapshot(&base).await;
+        };
+        let (out, ()) = tokio::join!(
+            recover_plan.apply_on(&mut socket, async { Ok(()) }, LIMIT_TEST, SHORT),
+            server
+        );
+        let Outcome::Verified(recovered) = out.unwrap() else {
+            panic!("enable recovery from memory-disabled inconsistent state must verify");
+        };
+        assert_eq!(
+            recovered.plugin_loader_state("A", Some("1")),
+            PluginLoaderState::EnabledConsistent
+        );
+
+        // 3. Malformed id-less RPC reply (type 1 without id) still fails closed.
+        let (mut client, mut peer) = sockets().await;
+        let mut wire = Wire {
+            socket: &mut client,
+            expected: None,
+            observed: false,
+            ignore_unsolicited_lifecycle_events: false,
+        };
+        let (res, ()) = tokio::join!(wire.snapshot(), async {
+            let _ = peer.expect("updater/get_version_info", json!([])).await;
+            peer.send(json!({"type": 1, "result": {"current": "v3.3.1"}}))
+                .await;
+        });
+        assert_eq!(res, Err(Failure::Invalid));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn w92_a5_staged_reload_exits_promptly_when_disarmed_by_conflicting_lifecycle_event() {
+    run(async {
+        for bad_event in [
+            json!({"type": 5, "event": "loader/import_plugin", "args": ["A", "1"]}),
+            json!({"type": 5, "event": "loader/disable_plugin", "args": ["A"]}),
+            json!({"type": 5, "event": "loader/import_plugin", "args": ["B", "1"]}),
+        ] {
+            let (mut socket, mut peer) = sockets().await;
+            let started = std::time::Instant::now();
+            let server = async {
+                let id = peer.expect("loader/reload_plugin", json!(["A"])).await;
+                peer.answer(id, &Value::Null).await;
+                peer.send(bad_event).await;
+                peer.closed().await;
+            };
+            let client = async move {
+                // Give a large 10s write limit: if disarmed wait hung until
+                // timeout, this would return Timeout after 10s instead of
+                // returning Unavailable immediately.
+                staged_reload_write_on(
+                    &mut socket,
+                    "A",
+                    "a",
+                    "2",
+                    None,
+                    Duration::from_secs(10),
+                    std::future::ready(Ok(())),
+                    || true,
+                )
+                .await
+            };
+            let (res, ()) = tokio::join!(client, server);
+            assert_eq!(res, Err(Failure::Unavailable));
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "disarmed staged reload must fail promptly instead of waiting for WRITE_TIMEOUT"
+            );
+        }
+    })
+    .await;
+}
