@@ -176,6 +176,126 @@ mod tests {
         }
     }
 
+    fn painted_deep_rows<'a>(
+        ctx: &egui::Context,
+        page: controller_deep_bridge::DeepPage,
+        scope: controller_deep_bridge::ReadbackScope,
+        snapshot: Option<&'a controller_deep_bridge::PageReadback<'a>>,
+    ) -> (f32, Vec<String>) {
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0));
+        let layout = CalibrationReadbackLayout::new(view, 0.0, 1.0);
+        let labels = controller_deep_bridge::PanelLabels {
+            status: "Status",
+            empty: "Empty",
+            missing: "Unavailable",
+            stale: "Stale",
+            unknown: "Unknown",
+            unsupported: "Unsupported",
+        };
+        let mut height = 0.0;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(view),
+                ..Default::default()
+            },
+            |ui| height = layout.paint_deep_rows(ui.painter(), page, scope, snapshot, &labels),
+        );
+        out.textures_delta.clear();
+        let text = out
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        (height, text)
+    }
+
+    #[test]
+    fn controller_deep_readback_all_nineteen_paint_unavailable_without_provider() {
+        use controller_deep_bridge::{
+            CalibrationPage as K, ConfiguratorPage as C, DeepPage, ReadbackScope,
+        };
+        let cfg = ReadbackScope::Configuration {
+            owner: 1,
+            app: 42,
+            visit: 7,
+            revision: 9,
+        };
+        let pad = ReadbackScope::Device {
+            owner: 1,
+            app: 42,
+            visit: 7,
+            instance: 3,
+            observation: 9,
+        };
+        let configurations = [
+            C::Summary, C::Preview, C::ActionSets, C::Buttons, C::Dpad, C::Triggers,
+            C::Sticks, C::Touchpads, C::Gyroscopes, C::VirtualMenus,
+            C::ChooseConfiguration, C::ChooseCommunity,
+        ];
+        let calibrations = [
+            K::LeftInputs, K::RightInputs, K::Trackpads, K::Gyro, K::Sensors, K::Outputs, K::Leds,
+        ];
+        let pages = configurations
+            .into_iter()
+            .map(|p| (DeepPage::Configurator(p), cfg, pad))
+            .chain(
+                calibrations
+                    .into_iter()
+                    .map(|p| (DeepPage::Calibration(p), pad, cfg)),
+            );
+        let ctx = egui::Context::default();
+        for (page, valid, wrong_kind) in pages {
+            let (missing_h, missing) = painted_deep_rows(&ctx, page, valid, None);
+            assert_eq!(missing, ["Status", "Unavailable"], "{}", page.route_id());
+            let rows = [controller_deep_bridge::ReadbackRow {
+                label: "Do not display",
+                value: controller_deep_bridge::ReadbackValue::Observed("not current"),
+            }];
+            let snapshot = controller_deep_bridge::PageReadback { page, scope: wrong_kind, rows: &rows };
+            let (invalid_h, invalid) = painted_deep_rows(&ctx, page, wrong_kind, Some(&snapshot));
+            assert_eq!(invalid, missing, "{}", page.route_id());
+            assert_eq!(invalid_h, missing_h);
+        }
+    }
+
+    #[test]
+    fn controller_deep_readback_repaints_device_changes_without_old_values() {
+        use controller_deep_bridge::{
+            CalibrationPage, DeepPage, PageReadback, ReadbackRow, ReadbackScope, ReadbackValue,
+        };
+        let page = DeepPage::Calibration(CalibrationPage::Gyro);
+        let scope = ReadbackScope::Device {
+            owner: 1,
+            app: 42,
+            visit: 7,
+            instance: 3,
+            observation: 9,
+        };
+        let rows = [
+            ReadbackRow { label: "Sample", value: ReadbackValue::Observed("0.000 dps") },
+            ReadbackRow { label: "Sensor", value: ReadbackValue::Unknown },
+            ReadbackRow { label: "Output", value: ReadbackValue::Unsupported },
+        ];
+        let snap = PageReadback { page, scope, rows: &rows };
+        let ctx = egui::Context::default();
+        let (observed_h, observed) = painted_deep_rows(&ctx, page, scope, Some(&snap));
+        assert_eq!(observed, ["Sample", "0.000 dps", "Sensor", "Unknown", "Output", "Unsupported"]);
+        for next in [
+            ReadbackScope::Device { owner: 2, app: 42, visit: 7, instance: 3, observation: 9 },
+            ReadbackScope::Device { owner: 1, app: 43, visit: 7, instance: 3, observation: 9 },
+            ReadbackScope::Device { owner: 1, app: 42, visit: 8, instance: 3, observation: 9 },
+            ReadbackScope::Device { owner: 1, app: 42, visit: 7, instance: 4, observation: 9 },
+            ReadbackScope::Device { owner: 1, app: 42, visit: 7, instance: 3, observation: 10 },
+        ] {
+            let (stale_h, stale) = painted_deep_rows(&ctx, page, next, Some(&snap));
+            assert_eq!(stale, ["Status", "Stale"]);
+            assert!(stale_h < observed_h);
+        }
+    }
+
     #[test]
     fn compact_calibration_rows_do_not_change_back_hit_or_overlap() {
         let view = Rect::from_min_size(pos2(25.0, 10.0), vec2(250.0, 500.0));
