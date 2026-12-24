@@ -14,7 +14,8 @@ usage: aurora-steam-ui-headless OUTPUT.png
        aurora-steam-ui-headless --list-scenes
 All outputs must be fresh. --texture overrides only home-recents-textured.
 Fixture settings-chrome and --all require AURORA_HEADLESS_CAPTURE_LAYOUT_DIR.
-Optional recorded state: AURORA_HEADLESS_SETTINGS_STATE_FILE (anonymous .settings-state.json).";
+Optional recorded state: AURORA_HEADLESS_SETTINGS_STATE_FILE (anonymous .settings-state.json).
+Opt-in settings-display-color-entry (narrow parent ROI, not --all): AURORA_HEADLESS_DISPLAY_COLOR_STATE_FILE.";
 
 enum Assets {
     Synthetic,
@@ -76,6 +77,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         for scene in Scene::ALL {
             println!("{}", scene.name());
         }
+        println!("{}", Scene::SettingsDisplayColorEntry.name());
         return Ok(());
     }
     let (scene, output, assets) = match args.as_slice() {
@@ -95,24 +97,41 @@ fn main() -> Result<(), Box<dyn Error>> {
         _ => return Err(USAGE.into()),
     };
     let settings_state = env::var_os("AURORA_HEADLESS_SETTINGS_STATE_FILE");
-    let viewport = match env::var_os("AURORA_HEADLESS_CAPTURE_LAYOUT_DIR") {
-        Some(dir) if matches!(&assets, Assets::Directory(_)) => {
-            let mut measured = CaptureViewport::read_odin_layout_set(Path::new(&dir))?;
-            if let Some(state) = &settings_state {
-                measured = measured.with_settings_state(Path::new(state))?;
-                println!("verified independent anonymous Settings observation document");
+    let viewport = if scene == Some(Scene::SettingsDisplayColorEntry) {
+        if !matches!(&assets, Assets::Directory(_)) {
+            return Err("Display color entry requires --fixture-dir".into());
+        }
+        let dir = env::var_os("AURORA_HEADLESS_CAPTURE_LAYOUT_DIR")
+            .ok_or("Display entry layout directory required")?;
+        let state = env::var_os("AURORA_HEADLESS_DISPLAY_COLOR_STATE_FILE")
+            .ok_or("explicit anonymous Display entry state required")?;
+        let measured =
+            CaptureViewport::read_display_color_entry(Path::new(&dir), Path::new(&state))?;
+        println!(
+            "verified measured Display parent color entry ROI only (not /colorsettings), DPR={}",
+            measured.dpr()
+        );
+        Some(measured)
+    } else {
+        match env::var_os("AURORA_HEADLESS_CAPTURE_LAYOUT_DIR") {
+            Some(dir) if matches!(&assets, Assets::Directory(_)) => {
+                let mut measured = CaptureViewport::read_odin_layout_set(Path::new(&dir))?;
+                if let Some(state) = &settings_state {
+                    measured = measured.with_settings_state(Path::new(state))?;
+                    println!("verified independent anonymous Settings observation document");
+                }
+                println!(
+                    "verified four zh-CN layout sidecars, DPR={}",
+                    measured.dpr()
+                );
+                Some(measured)
             }
-            println!(
-                "verified four zh-CN layout sidecars, DPR={}",
-                measured.dpr()
-            );
-            Some(measured)
-        }
-        Some(_) => return Err("measured capture layout requires --fixture-dir".into()),
-        None if settings_state.is_some() => {
-            return Err("Settings state requires measured capture layout".into());
-        }
-        None => None,
+            Some(_) => return Err("measured capture layout requires --fixture-dir".into()),
+            None if settings_state.is_some() => {
+                return Err("Settings state requires measured capture layout".into());
+            }
+            None => None,
+        };
     };
     // Do not leave a partial --all output directory or misleading Settings
     // PNG if the manifest fixture is missing the measured Internet body.

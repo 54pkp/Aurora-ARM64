@@ -74,6 +74,26 @@ Without scene bindings, the six legacy fixture covers and first-game Detail art
 do not guarantee matched games in the reference. No missing art may be read from
 golden screenshots or hidden with masks.
 
+## Optional Display parent color-entry ROI (not a complete page)
+
+The five requested Settings child routes account/interface/voice/store and
+/colorsettings have no official same-state gold layout in the TC-3 route tree.
+The Display parent default capture does prove the public Adjust Display Colors
+secondary button and its owning field. This narrow scene is explicit only:
+settings-display-color-entry is excluded from --all and never emits a synthetic
+or missing-state placeholder. It uses the TC-3 column/row flow, observed
+intrinsic field sizes, zh-CN catalog caption and a separate strict anonymous
+observation document. It does not capture hardware values, grant input, prove
+navigation to /colorsettings, or represent the rest of Display's body.
+
+To render this entry only, set AURORA_HEADLESS_CAPTURE_LAYOUT_DIR to the
+approved golden directory and AURORA_HEADLESS_DISPLAY_COLOR_STATE_FILE to
+tools/steam-ui-headless/fixtures/settings.display.color-entry.recorded.display-entry-state.json
+in the current checkout. Invoke settings-display-color-entry OUTPUT.png
+--fixture-dir DIR. Compare only the evidenced parent entry ROI; a whole-page
+MAE would not signify a completed Display or /colorsettings page.
+The frozen Internet fixture and its --all scene set are unchanged.
+
 ## Approved local Windows fixture
 
 From a configured MSVC shell with the approved shared target available:

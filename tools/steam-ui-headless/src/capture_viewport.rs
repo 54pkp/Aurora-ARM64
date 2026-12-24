@@ -18,6 +18,9 @@ pub struct CaptureViewport {
     dpr: f32,
     #[serde(skip)]
     pub(crate) settings: Option<SettingsCapture>,
+    #[serde(skip)]
+    pub(crate) display_color_entry:
+        Option<crate::scene::display_color_capture::DisplayColorCapture>,
 }
 
 impl CaptureViewport {
@@ -28,6 +31,7 @@ impl CaptureViewport {
         height: 761,
         dpr: 1.42,
         settings: None,
+        display_color_entry: None,
     };
 
     /// Verify the four known same-display captures before rendering. Read
@@ -62,6 +66,30 @@ impl CaptureViewport {
         }
         let mut viewport = measured.ok_or("no measured viewport")?;
         viewport.settings = settings;
+        Ok(viewport)
+    }
+
+    /// Narrow separately measured Display parent color entry; not a
+    /// /colorsettings child or one of the frozen batch fixtures.
+    pub fn read_display_color_entry(root: &Path, state: &Path) -> Result<Self, Box<dyn Error>> {
+        let root = root.canonicalize()?;
+        let layout = root
+            .join("settings.display.default.layout.json")
+            .canonicalize()?;
+        if layout.parent() != Some(root.as_path()) {
+            return Err("Display layout must remain in the reference root".into());
+        }
+        let bytes = Self::read_sidecar(&layout)?;
+        let mut viewport = Self::from_sidecar(&bytes)?;
+        viewport.display_color_entry = Some(
+            crate::scene::display_color_capture::DisplayColorCapture::read_state(
+                &bytes,
+                state,
+                viewport.width,
+                viewport.height,
+                viewport.dpr,
+            )?,
+        );
         Ok(viewport)
     }
 

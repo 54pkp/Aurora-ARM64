@@ -32,6 +32,8 @@ mod tab_band_paint;
 mod real_body;
 #[path = "settings_capture.rs"]
 pub(crate) mod settings_capture;
+#[path = "display_color_capture.rs"]
+pub(crate) mod display_color_capture;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scene {
@@ -49,6 +51,7 @@ pub enum Scene {
     LibraryChrome,
     DetailChrome,
     SettingsChrome,
+    SettingsDisplayColorEntry,
     HomeMainMenu,
 }
 
@@ -72,7 +75,11 @@ impl Scene {
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|scene| scene.name() == name)
+        if name == Self::SettingsDisplayColorEntry.name() {
+            Some(Self::SettingsDisplayColorEntry)
+        } else {
+            Self::ALL.into_iter().find(|scene| scene.name() == name)
+        }
     }
 
     pub fn name(self) -> &'static str {
@@ -91,6 +98,7 @@ impl Scene {
             Self::LibraryChrome => "library-chrome",
             Self::DetailChrome => "detail-chrome",
             Self::SettingsChrome => "settings-chrome",
+            Self::SettingsDisplayColorEntry => "settings-display-color-entry",
             Self::HomeMainMenu => "home-main-menu",
         }
     }
@@ -105,6 +113,12 @@ impl Scene {
         presentation: FixturePresentation,
         settings: Option<&settings_capture::SettingsCapture>,
     ) {
+        if self == Self::SettingsDisplayColorEntry {
+            if let Some(entry) = canvas.display_color_entry {
+                entry.paint(p, screen, language);
+            }
+            return; // narrow ROI only, not complete Display or /colorsettings
+        }
         let FixturePresentation {
             home_focus, home_captured_slots, library_capture, detail, detail_has_blur,
         } = presentation;
