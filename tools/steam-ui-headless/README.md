@@ -85,7 +85,12 @@ or missing-state placeholder. It uses the TC-3 column/row flow, observed
 intrinsic field sizes, zh-CN catalog caption and a separate strict anonymous
 observation document. The Secondary caption uses its measured 16/20 CSS
 regular line, field ink and native CJK face baseline; only this isolated
-entry scene uses unboosted grayscale glyph coverage. Its layout width uses
+entry scene uses unboosted grayscale glyph coverage. Schema v2 records a
+relative caption baseline in the 20 CSS px line box (15.125 CSS px for the
+observed public label). It was independently measured from both ink edges
+and the manifest Noto SC Regular outline at captured DPI; no screenshot
+pixels or absolute caption positions are consumed by the painter.
+Its layout width uses
 the measured full-pane CSS extent (the raster is still clipped once). It does not capture hardware values, grant input, prove
 navigation to /colorsettings, or represent the rest of Display's body.
 

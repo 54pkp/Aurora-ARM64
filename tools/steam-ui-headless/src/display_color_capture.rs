@@ -25,6 +25,7 @@ pub(crate) struct DisplayColorCapture {
     card_height: f32,
     button_width: f32,
     button_height: f32,
+    caption_baseline_css: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,6 +115,7 @@ struct Observation {
     appearance: Appearance,
     navigation: Unknown,
     hardware_values: Withheld,
+    caption_baseline_css: f32,
 }
 
 fn inside(outer: Rect, inner: Rect) -> bool {
@@ -182,11 +184,13 @@ impl DisplayColorCapture {
             state.navigation,
             state.hardware_values,
         );
-        if state.schema_version != 1
+        if state.schema_version != 2
             || state.scene != "settings.display.default"
             || !state.locale.eq_ignore_ascii_case("zh-CN")
             || state.viewport.width != width
             || state.viewport.height != height
+            || !state.caption_baseline_css.is_finite()
+            || !(0.0..=20.0).contains(&state.caption_baseline_css)
             || !state.viewport.dpr.is_finite()
             || (state.viewport.dpr - dpr).abs() > 0.0001
         {
@@ -281,6 +285,7 @@ impl DisplayColorCapture {
             card_height: card.height(),
             button_width: button.width(),
             button_height: button.height(),
+            caption_baseline_css: state.caption_baseline_css,
         })
     }
 
@@ -351,7 +356,7 @@ impl DisplayColorCapture {
             CornerRadius::same(2),
             SpPalette::SURFACE_TRANSLUCENT_15,
         );
-        paint_button_caption(&p, f.button, lang);
+        paint_button_caption(&p, f.button, lang, self.caption_baseline_css);
     }
 }
 
@@ -365,7 +370,7 @@ pub(crate) fn configure_caption_context(ctx: &egui::Context) {
     });
 }
 
-fn paint_button_caption(p: &Painter, button: Rect, lang: Lang) {
+fn paint_button_caption(p: &Painter, button: Rect, lang: Lang, baseline_css: f32) {
     // DialogButton Secondary CSS: 16px regular, line-height 20px,
     // padding 10px 24px, center, #dcdedf. Use the actual CJK face metrics
     // for Han, not the proportional family's Latin primary baseline.
@@ -393,7 +398,18 @@ fn paint_button_caption(p: &Painter, button: Rect, lang: Lang) {
     job.wrap.max_rows = 1;
     let galley = p.layout_job(job);
     let text = Align2::CENTER_CENTER.anchor_size(content.center(), galley.size());
-    p.with_clip_rect(button).galley(text.min, galley, ink);
+    // The independent observation carries a relative typographic baseline,
+    // not an image coordinate. Anchor the shaped glyph baseline to that
+    // measured CSS line box instead of centering the fallback font's
+    // ascender/descender rectangle (which differs from the browser).
+    if let Some(line) = galley.rows.first()
+        && let Some(glyph) = line.row.glyphs.first()
+    {
+        let shaped_baseline = line.pos.y + glyph.pos.y;
+        let y = content.top() + baseline_css - shaped_baseline;
+        p.with_clip_rect(button)
+            .galley(pos2(text.min.x, y), galley, ink);
+    }
 }
 
 #[cfg(test)]
@@ -438,9 +454,9 @@ mod tests {
         json!({"nodes":nodes})
     }
     fn state() -> Value {
-        json!({"schema_version":1,"source_kind":"synthetic_test",
+        json!({"schema_version":2,"source_kind":"synthetic_test",
             "scene":"settings.display.default","locale":"zh-CN","viewport":{"width":1353,"height":761,"dpr":1.42},
-            "entry":"adjust_display_colors","appearance":"secondary","navigation":"unknown","hardware_values":"withheld"})
+            "entry":"adjust_display_colors","appearance":"secondary","navigation":"unknown","hardware_values":"withheld","caption_baseline_css":15.125})
     }
     fn parse(l: Value, s: Value) -> Result<DisplayColorCapture, &'static str> {
         DisplayColorCapture::parse(
@@ -493,6 +509,9 @@ mod tests {
         let mut s = state();
         s["temperature"] = json!(6500);
         assert!(parse(layout(), s).is_err());
+        let mut s = state();
+        s["caption_baseline_css"] = json!(25.0);
+        assert!(parse(layout(), s).is_err());
     }
     #[test]
     fn painter_projects_public_caption_only_no_unproven_values() {
@@ -530,6 +549,10 @@ mod tests {
         assert_eq!(fmt.color, SpPalette::FIELD_LABEL);
         assert_eq!(fmt.font_id.size, 16.0);
         assert_eq!(fmt.line_height, Some(20.0));
+        let row = button.galley.rows.first().unwrap();
+        let actual_baseline = button.pos.y + row.pos.y + row.row.glyphs[0].pos.y;
+        let expected_baseline = cap.flow(screen).button.top() + 10.0 + cap.caption_baseline_css;
+        assert!((actual_baseline - expected_baseline).abs() < 0.001);
         assert_eq!(
             ctx.global_style()
                 .visuals

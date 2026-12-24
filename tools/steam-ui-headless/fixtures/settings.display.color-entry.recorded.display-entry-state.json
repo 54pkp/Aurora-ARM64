@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "source_kind": "recorded_parent_entry",
   "scene": "settings.display.default",
   "locale": "zh-CN",
@@ -11,5 +11,6 @@
   "entry": "adjust_display_colors",
   "appearance": "secondary",
   "navigation": "unknown",
-  "hardware_values": "withheld"
+  "hardware_values": "withheld",
+  "caption_baseline_css": 15.125
 }
