@@ -567,15 +567,18 @@ mod tests {
             (1.14, vec![], Some(Dir::Right), false, None),
             (1.19, vec![], None, true, Some(Action::OpenControllerSettings)),
         ] {
-            let _ = ctx.run_ui(egui::RawInput {
+            let mut actual = None;
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(view), time: Some(time), events, ..Default::default()
             }, |ui| {
                 focus.begin(ui, direction, press);
-                assert_eq!(draw_controller_overview(ui, &mut focus, view, 0.0, s, &fixture).1, expected);
-                if direction.is_some() {
-                    assert_eq!(focus.current, Some(settings_id(fixture.app_id)));
-                }
+                actual = draw_controller_overview(ui, &mut focus, view, 0.0, s, &fixture).1;
             });
+            out.textures_delta.clear();
+            assert_eq!(actual, expected);
+            if direction.is_some() {
+                assert_eq!(focus.current, Some(settings_id(fixture.app_id)));
+            }
         }
     }
 
