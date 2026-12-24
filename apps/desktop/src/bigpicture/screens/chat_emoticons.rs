@@ -7,9 +7,9 @@
 use super::super::focus::{Dir, Place};
 use super::super::osk::{self, OskState};
 use super::super::paint;
-use super::super::steam_skin_views as ssv;
+use super::super::steam_skin::SpPalette;
+use super::super::steam_ui::modals::zoo;
 use super::super::{BigPicture, Frame};
-use super::chat_history;
 use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
 use model::AppId;
@@ -270,14 +270,14 @@ pub(super) fn draw_draft_preview(
     let gap = 10.0 * s;
     let rect = Rect::from_min_max(pos2(left, bottom - strip_h), pos2(right, bottom));
     let p = ui.painter().clone();
-    let rad = paint::radius(if steam_skin { 2.0 * s } else { 14.0 * s });
+    let rad = paint::radius(if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 14.0 * s });
     let fill = if steam_skin {
-        ssv::STEAM_SURFACE_ELEVATED
+        SpPalette::GREYNEUTRAL_6
     } else {
         Color32::from_black_alpha(110)
     };
     let border = if steam_skin {
-        chat_history::STEAM_BORDER_SUBTLE
+        SpPalette::GREYNEUTRAL_8
     } else {
         f.t.border
     };
@@ -287,7 +287,7 @@ pub(super) fn draw_draft_preview(
     let label = t!("Preview");
     let label_font = w::font_semibold(16.0 * s);
     let label_col = if steam_skin {
-        chat_history::STEAM_TEXT_SECONDARY
+        SpPalette::GREYNEUTRAL_12
     } else {
         f.t.text_dim
     };
@@ -311,11 +311,21 @@ pub(super) fn draw_draft_preview(
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         child.set_clip_rect(child.clip_rect().intersect(content_rect));
-        let preview_fg = if steam_skin { ssv::STEAM_TEXT_PRIMARY } else { f.t.text };
-        let _ = steam_text::show_pieces(&mut child, &f.t, &pieces, 20.0 * s, preview_fg);
+        let skin_t = steam_skin.then(|| super::super::steam_skin_modals::steam_surface_theme(&f.t));
+        let pt = skin_t.as_ref().unwrap_or(&f.t);
+        let preview_fg = if steam_skin { SpPalette::HIGH_EMPHASIS } else { f.t.text };
+        let _ = steam_text::show_pieces(&mut child, pt, &pieces, 20.0 * s, preview_fg);
     }
 
     strip_h + gap
+}
+
+fn emoticon_cell_fg(steam_skin: bool, focused: bool, theme: &ui::Theme) -> Color32 {
+    if steam_skin {
+        if focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS }
+    } else {
+        theme.text
+    }
 }
 
 fn apply_cell_focus_ring(bp: &mut BigPicture, cell: Rect, s: f32, steam_skin: bool, focused: bool) {
@@ -419,14 +429,14 @@ pub(super) fn draw_tray(
     let tray = Rect::from_min_max(pos2(left, bottom - tray_h), pos2(right, bottom));
 
     let p = ui.painter().clone();
-    let rad = paint::radius(if steam_skin { 6.0 * s } else { 16.0 * s });
+    let rad = paint::radius(if steam_skin { zoo::MODAL_DIALOG_RADIUS_CSS * s } else { 16.0 * s });
     let fill = if steam_skin {
-        ssv::STEAM_BG_DEEP
+        SpPalette::GREYNEUTRAL_2
     } else {
         Color32::from_black_alpha(150)
     };
     let border = if steam_skin {
-        chat_history::STEAM_BORDER_SUBTLE
+        SpPalette::GREYNEUTRAL_8
     } else {
         f.t.border
     };
@@ -434,9 +444,9 @@ pub(super) fn draw_tray(
     p.rect_stroke(tray, rad, Stroke::new(1.0 * s, border), StrokeKind::Inside);
 
     let title = format!("{}  {}", icons::SPARKLE, t!("Emoticons"));
-    let title_col = if steam_skin { Color32::WHITE } else { f.t.text };
+    let title_col = if steam_skin { SpPalette::HIGH_EMPHASIS } else { f.t.text };
     let hint_col = if steam_skin {
-        chat_history::STEAM_TEXT_SECONDARY
+        SpPalette::GREYNEUTRAL_12
     } else {
         f.t.text_dim
     };
@@ -463,7 +473,7 @@ pub(super) fn draw_tray(
     let grid_top = tray.top() + pad_y + header_h + 8.0 * s;
     let cell_w = ((grid_w - gap * (cols - 1) as f32) / cols as f32).max(1.0);
     let clip = ui.clip_rect().intersect(tray);
-    let cell_rad = paint::radius(if steam_skin { 2.0 * s } else { 10.0 * s });
+    let cell_rad = paint::radius(if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 10.0 * s });
 
     let mut picked = None;
     let mut cells = Vec::with_capacity(visible_count);
@@ -488,16 +498,16 @@ pub(super) fn draw_tray(
 
         if steam_skin {
             let cell_fill = if focused {
-                Color32::WHITE
+                SpPalette::FOCUS_BG
             } else {
-                ssv::STEAM_SURFACE_ELEVATED
+                SpPalette::GREYNEUTRAL_6
             };
             p.rect_filled(cell, cell_rad, cell_fill);
             if !focused {
                 p.rect_stroke(
                     cell,
                     cell_rad,
-                    Stroke::new(1.0, chat_history::STEAM_BORDER_SUBTLE),
+                    Stroke::new(1.0, SpPalette::GREYNEUTRAL_8),
                     StrokeKind::Inside,
                 );
             }
@@ -505,11 +515,7 @@ pub(super) fn draw_tray(
             p.rect_filled(cell, cell_rad, w::mix(f.t.surface, f.t.surface_hover, if focused { glow } else { 0.0 }));
         }
 
-        let fg = if steam_skin && focused {
-            ssv::STEAM_TEXT_ON_FOCUS
-        } else {
-            f.t.text
-        };
+        let fg = emoticon_cell_fg(steam_skin, focused, &f.t);
         let icon_side = (cell_h - 14.0 * s).max(24.0 * s);
         let icon_rect = Rect::from_center_size(cell.center(), vec2(icon_side, icon_side));
 
@@ -761,5 +767,14 @@ mod tests {
         assert_eq!(count_ring_shapes(true, true), 0);
         assert!(count_ring_shapes(false, true) > 0);
         assert!(count_ring_shapes(true, false) > 0);
+    }
+
+    #[test]
+    fn steam_skin_emoticon_cell_fg_uses_sp_palette_without_theme_leak() {
+        let light = ui::Theme::daylight();
+        assert_eq!(emoticon_cell_fg(true, true, &light), SpPalette::FOCUS_INK);
+        assert_eq!(emoticon_cell_fg(true, false, &light), SpPalette::HIGH_EMPHASIS);
+        assert_eq!(emoticon_cell_fg(false, false, &light), light.text);
+        assert_eq!(emoticon_cell_fg(false, true, &light), light.text);
     }
 }

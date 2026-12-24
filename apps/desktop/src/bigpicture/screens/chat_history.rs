@@ -1,5 +1,7 @@
 //! One request window per chat view. The client only publishes successful
 //! histories, so elapsed time permits retry but does not prove a server error.
+use crate::bigpicture::steam_skin::SpPalette;
+use crate::bigpicture::steam_ui::modals::zoo;
 use std::time::{Duration, Instant};
 
 const RETRY_AFTER: Duration = Duration::from_secs(30);
@@ -10,19 +12,19 @@ const MAX_PREVIEW_CHARS: usize = 160;
 pub(super) const BUBBLE_GROUP_WINDOW_SECS: u64 = 300;
 pub(super) const SECONDS_PER_DAY: i64 = 86_400;
 
-/// Exact Steam Game Mode Friends & Chat color tokens (`sp.css` / `steam_skin_views.rs`).
-pub(super) const STEAM_ROSTER_BG: egui::Color32 = egui::Color32::from_rgb(0x17, 0x1D, 0x25);
-pub(super) const STEAM_TRANSCRIPT_BG: egui::Color32 = egui::Color32::from_rgb(0x14, 0x1A, 0x21);
+/// Exact Steam Game Mode Friends & Chat color tokens (`sp.css` / `SpPalette`).
+pub(super) const STEAM_ROSTER_BG: egui::Color32 = SpPalette::GREYNEUTRAL_4;
+pub(super) const STEAM_TRANSCRIPT_BG: egui::Color32 = SpPalette::GREYNEUTRAL_3;
 pub(super) const STEAM_BUBBLE_INCOMING: egui::Color32 = egui::Color32::from_rgb(0x24, 0x2A, 0x34);
 pub(super) const STEAM_BUBBLE_OUTGOING: egui::Color32 = egui::Color32::from_rgb(0x1A, 0x4B, 0x73);
-pub(super) const STEAM_FRIEND_IN_GAME: egui::Color32 = egui::Color32::from_rgb(0x90, 0xBA, 0x3C);
-pub(super) const STEAM_FRIEND_ONLINE: egui::Color32 = egui::Color32::from_rgb(0x57, 0xCB, 0xDE);
-pub(super) const STEAM_FRIEND_OFFLINE: egui::Color32 = egui::Color32::from_rgb(0x89, 0x89, 0x89);
-pub(super) const STEAM_BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(0x3D, 0x44, 0x50);
-pub(super) const STEAM_TEXT_SECONDARY: egui::Color32 = egui::Color32::from_rgb(0xB8, 0xBC, 0xBF);
-pub(super) const STEAM_WARNING_AMBER: egui::Color32 = egui::Color32::from_rgb(0xFF, 0xC5, 0x3D);
+pub(super) const STEAM_FRIEND_IN_GAME: egui::Color32 = SpPalette::FRIEND_IN_GAME;
+pub(super) const STEAM_FRIEND_ONLINE: egui::Color32 = SpPalette::FRIEND_ONLINE;
+pub(super) const STEAM_FRIEND_OFFLINE: egui::Color32 = SpPalette::FRIEND_OFFLINE;
+pub(super) const STEAM_BORDER_SUBTLE: egui::Color32 = SpPalette::GREYNEUTRAL_8;
+pub(super) const STEAM_TEXT_SECONDARY: egui::Color32 = SpPalette::GREYNEUTRAL_12;
+pub(super) const STEAM_WARNING_AMBER: egui::Color32 = SpPalette::AMBER;
 pub(super) const STEAM_DANGER_RED: egui::Color32 = egui::Color32::from_rgb(0xE9, 0x3D, 0x82);
-pub(super) const STEAM_ACCENT_BLUE: egui::Color32 = egui::Color32::from_rgb(0x1A, 0x9F, 0xFF);
+pub(super) const STEAM_ACCENT_BLUE: egui::Color32 = SpPalette::BLUE_8;
 
 /// Returns `true` when the active Big Picture skin is `ActiveSkin::SteamGameMode`.
 #[inline]
@@ -579,12 +581,14 @@ pub(super) fn unavailable(bp: &mut super::BigPicture, ui: &super::Ui, f: &super:
         bp.drafts.cancel_confirmation();
     }
     let s = f.s;
+    let steam_skin = is_steam_skin(ui.ctx());
     let rect = egui::Rect::from_min_size(pos2(f.view.left() + f.pad, top + 16.0 * s), vec2(f.view.width() - 2.0 * f.pad, 64.0 * s));
-    if is_steam_skin(ui.ctx()) {
+    if steam_skin {
         let p = ui.painter();
         let frame_rect = rect.expand2(vec2(8.0 * s, 8.0 * s));
-        p.rect_filled(frame_rect, super::paint::radius(4.0 * s), STEAM_TRANSCRIPT_BG);
-        p.rect_stroke(frame_rect, super::paint::radius(4.0 * s), egui::Stroke::new(1.0, STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
+        let rad = super::paint::radius(zoo::CARD_RADIUS_CSS * s);
+        p.rect_filled(frame_rect, rad, SpPalette::GREYNEUTRAL_3);
+        p.rect_stroke(frame_rect, rad, egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8), egui::StrokeKind::Inside);
     }
     // A room and its parent group can disappear together. A release on the
     // old room's Back row must not also pop the group below it.
@@ -597,8 +601,24 @@ pub(super) fn unavailable(bp: &mut super::BigPicture, ui: &super::Ui, f: &super:
     };
     let voice = group_id.and_then(|g| f.app.state.chat_groups.get(&g))
         .and_then(crate::builtin::group_chat::voice_summary);
-    let hit = compact_row(bp, ui, f, id, rect, icons::CARET_LEFT,
-        voice.as_deref().unwrap_or_else(|| t!("Chat unavailable")), t!("Back"));
+    let label = voice.as_deref().unwrap_or_else(|| t!("Chat unavailable"));
+    let hit = if steam_skin {
+        zoo::zoo_action_row(
+            ui,
+            &mut bp.focus,
+            id,
+            rect,
+            ui.clip_rect(),
+            Some(icons::CARET_LEFT),
+            label,
+            t!("Back"),
+            false,
+            false,
+            s,
+        )
+    } else {
+        compact_row(bp, ui, f, id, rect, icons::CARET_LEFT, label, t!("Back"))
+    };
     ui.ctx().data_mut(|d| d.insert_temp(Id::unique(("bp-chat-history-request", bp.in_game())), History::default()));
     if hit.activated && !bp.focus.moved && ui.ctx().current_pass_index() == 0 {
         bp.back(f.now);
@@ -834,7 +854,14 @@ pub(super) fn header(
                 let label = if rejected { t!("Refresh chat history") } else if cached { t!("Refresh") } else { t!("Retry") };
                 (label, icons::REFRESH)
             };
-            let preferred = paint::pill_width(ui, true, label, s);
+            let preferred = if steam_skin {
+                let text = format!("{icon}  {label}");
+                (paint::text_width(ui.painter(), &text, super::w::font(16.0 * s))
+                    + zoo::BUTTON_PAD_X_CSS * 2.0 * s)
+                    .max(88.0 * s)
+            } else {
+                paint::pill_width(ui, true, label, s)
+            };
             let width = action_width(available, preferred, refresh && show_older, s);
             if width < 60.0 * s {
                 continue;
@@ -844,13 +871,39 @@ pub(super) fn header(
             } else {
                 Id::unique(("bp-chat-refresh", state.steam_id, target, cached, rejected))
             };
-            let at = pos2(right - width, center.y - 36.0 * s);
-            let hit = if width < preferred {
-                let rect = egui::Rect::from_min_size(at, egui::vec2(width, 72.0 * s));
-                let short = if older { t!("Older") } else if rejected { t!("Refresh") } else { label };
-                compact_row(bp, ui, f, id, rect, icon, short, "")
+            let (at, hit) = if steam_skin {
+                let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
+                let at = pos2(right - width, center.y - btn_h * 0.5);
+                let rect = egui::Rect::from_min_size(at, egui::vec2(width, btn_h));
+                let shown_label = if width < preferred {
+                    if older { t!("Older") } else if rejected { t!("Refresh") } else { label }
+                } else {
+                    label
+                };
+                let hit = zoo::zoo_focus_button(
+                    ui,
+                    &mut bp.focus,
+                    id,
+                    rect,
+                    ui.clip_rect(),
+                    Some(icon),
+                    shown_label,
+                    zoo::ZooButtonState::Idle,
+                    false,
+                    true,
+                    s,
+                );
+                (at, hit)
             } else {
-                button(bp, ui, f, id, at, width, Some(icon), label, Kind::Secondary, None).1
+                let at = pos2(right - width, center.y - 36.0 * s);
+                let hit = if width < preferred {
+                    let rect = egui::Rect::from_min_size(at, egui::vec2(width, 72.0 * s));
+                    let short = if older { t!("Older") } else if rejected { t!("Refresh") } else { label };
+                    compact_row(bp, ui, f, id, rect, icon, short, "")
+                } else {
+                    button(bp, ui, f, id, at, width, Some(icon), label, Kind::Secondary, None).1
+                };
+                (at, hit)
             };
             right = at.x - 16.0 * s;
             if hit.activated && ui.ctx().current_pass_index() == 0
@@ -913,8 +966,9 @@ pub(super) fn header(
     {
         let width = notice_width(right - center.x, paint::text_width(ui.painter(), &voice, super::w::font_medium(16.0 * s)));
         if width > 0.0 {
+            let voice_col = if steam_skin { SpPalette::GREYNEUTRAL_12 } else { f.t.text_dim };
             let label = paint::line(ui.painter(), pos2(right, center.y), egui::Align2::RIGHT_CENTER,
-                &voice, super::w::font_medium(16.0 * s), f.t.text_dim, width);
+                &voice, super::w::font_medium(16.0 * s), voice_col, width);
             right = label.left() - 16.0 * s;
         }
     }
@@ -1487,5 +1541,56 @@ mod tests {
         // Extreme timestamps and offsets never panic.
         assert!(format_day_separator_for_lang(u64::MAX, now_utc, i64::MAX, i18n::Lang::English).is_some());
         assert_eq!(format_message_timestamp(10, i64::MIN).len(), 5);
+    }
+
+    #[test]
+    fn w95_chat_history_tokens_and_zoo_controls_match_sp_palette_with_zero_cyan_ring() {
+        assert_eq!(STEAM_ROSTER_BG, SpPalette::GREYNEUTRAL_4);
+        assert_eq!(STEAM_TRANSCRIPT_BG, SpPalette::GREYNEUTRAL_3);
+        assert_eq!(STEAM_FRIEND_IN_GAME, SpPalette::FRIEND_IN_GAME);
+        assert_eq!(STEAM_FRIEND_ONLINE, SpPalette::FRIEND_ONLINE);
+        assert_eq!(STEAM_FRIEND_OFFLINE, SpPalette::FRIEND_OFFLINE);
+        assert_eq!(STEAM_BORDER_SUBTLE, SpPalette::GREYNEUTRAL_8);
+        assert_eq!(STEAM_TEXT_SECONDARY, SpPalette::GREYNEUTRAL_12);
+        assert_eq!(STEAM_WARNING_AMBER, SpPalette::AMBER);
+        assert_eq!(STEAM_ACCENT_BLUE, SpPalette::BLUE_8);
+
+        let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(640.0, 240.0));
+        let theme = ui::Theme::daylight();
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::unique("aurora_active_skin"),
+                crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+        });
+        let btn_id = egui::Id::unique("w95-chat-history-btn");
+        let row_id = egui::Id::unique("w95-chat-history-row");
+
+        for (focus_id, is_row) in [(btn_id, false), (row_id, true)] {
+            let mut bp = super::super::BigPicture::default();
+            bp.focus.current = Some(focus_id);
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    bp.focus.begin(ui, None, false);
+                    if is_row {
+                        let r = egui::Rect::from_min_size(egui::pos2(20.0, 40.0), egui::vec2(480.0, 64.0));
+                        let hit = zoo::zoo_action_row(ui, &mut bp.focus, row_id, r, screen, Some(super::super::icons::CARET_LEFT), "Chat unavailable", "Back", false, false, 1.0);
+                        assert!(hit.focused);
+                    } else {
+                        let r = egui::Rect::from_min_size(egui::pos2(20.0, 40.0), egui::vec2(160.0, 44.0));
+                        let hit = zoo::zoo_focus_button(ui, &mut bp.focus, btn_id, r, screen, Some(super::super::icons::REFRESH), "Refresh", zoo::ZooButtonState::Idle, false, true, 1.0);
+                        assert!(hit.focused);
+                    }
+                    bp.focus.paint_ring(ui, &theme, 1.0, 4.0, screen);
+                },
+            );
+            out.textures_delta.clear();
+            let ring_strokes = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0)).count();
+            assert_eq!(ring_strokes, 0, "SteamGameMode chat_history zoo control must suppress cyan ring");
+            let has_white_fill = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG));
+            assert!(has_white_fill, "SteamGameMode chat_history zoo control must use SpPalette::FOCUS_BG inversion");
+        }
     }
 }

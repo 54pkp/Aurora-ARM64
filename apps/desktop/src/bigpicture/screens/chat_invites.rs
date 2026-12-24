@@ -2,6 +2,7 @@
 //! Only navigate locally. The existing friend page owns explicit join actions.
 use super::{AppId, BigPicture, ChatTarget, Frame, Id, Page, Ui, compact_row, icons};
 use crate::bigpicture::steam_skin::SpPalette;
+use crate::bigpicture::steam_ui::modals::zoo;
 use egui::{Rect, pos2, vec2};
 use i18n::t;
 use model::{GameInvite, InstallState, PersonaState, Relationship, SteamId};
@@ -517,9 +518,14 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
             && let Some((text, remaining)) = guard.local_feedback(tail_id, std::time::Instant::now())
         {
             // Local acknowledgement only: declining never sends or launches anything.
+            let feedback_col = if super::chat_history::is_steam_skin(ui.ctx()) {
+                SpPalette::GREYNEUTRAL_12
+            } else {
+                f.t.text_dim
+            };
             let at = pos2(area.left(), area.bottom() - 16.0 * s);
             super::paint::line(ui.painter(), at, egui::Align2::LEFT_CENTER, text,
-                super::w::font_medium(17.0 * s), f.t.text_dim, area.width());
+                super::w::font_medium(17.0 * s), feedback_col, area.width());
             area.max.y = (area.bottom() - 32.0 * s).max(area.top());
             ui.ctx().request_repaint_after(remaining);
         }
@@ -569,7 +575,7 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
             let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::Place::Page);
             suppress_outer_ring_if_steam(bp, true, hit.focused);
             let p = ui.painter();
-            let rad = super::paint::radius(2.0 * s);
+            let rad = super::paint::radius(zoo::CARD_RADIUS_CSS * s);
             let (fill, text_col, val_col, icon_col, border_col) =
                 steam_invite_row_colors(hit.focused, hit.glow, accent);
             p.rect_filled(rect, rad, fill);
@@ -584,7 +590,7 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
             );
             if let Some(bar_col) = accent_bar {
                 let bar = Rect::from_min_size(rect.min, vec2(3.0 * s, rect.height()));
-                p.rect_filled(bar, super::paint::radius(2.0 * s), bar_col);
+                p.rect_filled(bar, rad, bar_col);
             }
             let text_x = rect.left() + 49.0 * s;
             p.text(pos2(rect.left() + 26.0 * s, rect.center().y), egui::Align2::CENTER_CENTER, icon, super::w::font(22.0 * s), icon_col);
