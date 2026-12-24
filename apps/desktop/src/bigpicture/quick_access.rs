@@ -1157,11 +1157,7 @@ fn draw_steam_qam_panel(
     is_ingame: bool,
 ) -> bool {
     let p = ui.painter().with_clip_rect(layout.bounds);
-    // The launcher's covered page already has ambient color and is disabled.
-    // Use a near-black neutral veil rather than adding a second blue tint.
-    // The in-game backdrop is a different surface, so keep its existing veil.
-    let [r, g, b] = if is_ingame { [6, 10, 14] } else { [3, 3, 3] };
-    p.rect_filled(layout.bounds, 0.0, Color32::from_rgba_unmultiplied(r, g, b, (184.0 * extent) as u8));
+    primitives::paint_qam_veil(&p, layout.bounds, extent, is_ingame);
     // A narrow linear edge fades into the existing veil without painting the whole panel.
     let edge = layout.panel_rect;
     let mut shadow = egui::Mesh::default();

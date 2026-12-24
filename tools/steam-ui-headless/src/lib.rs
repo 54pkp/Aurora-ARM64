@@ -146,6 +146,7 @@ impl RenderOnly {
         if scene == Some(Scene::GameMenuRowDiagnostic) {
             return Err("Gear row diagnostic requires synthetic input; not a parity scene");
         }
+        if scene == Some(Scene::QamVeilDiagnostic) { return Err("QAM veil diagnostic is synthetic only"); }
         if scene == Some(Scene::SettingsInternetPeer)
             && !viewport.is_some_and(|v| v.internet_peer.is_some())
         {

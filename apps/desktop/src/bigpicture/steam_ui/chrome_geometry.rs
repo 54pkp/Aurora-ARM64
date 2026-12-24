@@ -34,6 +34,14 @@ pub(crate) fn corner_radius(r: f32) -> CornerRadius {
     CornerRadius::same(v)
 }
 
+/// QAM fallback only: launcher-neutral versus independent-game slate; no blur.
+pub(crate) fn paint_qam_veil(p: &Painter, bounds: Rect, extent: f32, game_overlay: bool) {
+    let alpha = (184.0 * extent.clamp(0.0, 1.0)) as u8;
+    if alpha == 0 || !extent.is_finite() || !rect_is_finite(bounds) { return; }
+    let [r, g, b] = if game_overlay { [6, 10, 14] } else { [3, 3, 3] };
+    p.with_clip_rect(bounds).rect_filled(bounds, 0.0, Color32::from_rgba_unmultiplied(r, g, b, alpha));
+}
+
 /// Paint a horizontal center-peaked gradient hairline mesh (`transparent -> peak_color -> transparent`)
 /// spanning `rect` (`1px`–`2px` tall).
 pub(crate) fn sp_gradient_divider(p: &Painter, rect: Rect, peak_color: Color32) {

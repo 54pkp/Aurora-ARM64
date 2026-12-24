@@ -68,6 +68,7 @@ pub enum Scene {
     /// Material-only synthetic probes. Never in the golden comparison batch.
     OskWashDiagnosticTop,
     OskWashDiagnosticBottom,
+    QamVeilDiagnostic,
 }
 
 impl Scene {
@@ -92,6 +93,8 @@ impl Scene {
     pub fn from_name(name: &str) -> Option<Self> {
         if name == Self::PowerBackdropDiagnostic.name() {
             Some(Self::PowerBackdropDiagnostic)
+        } else if name == Self::QamVeilDiagnostic.name() {
+            Some(Self::QamVeilDiagnostic)
         } else if name == Self::OskWashDiagnosticTop.name() {
             Some(Self::OskWashDiagnosticTop)
         } else if name == Self::OskWashDiagnosticBottom.name() {
@@ -129,6 +132,7 @@ impl Scene {
             Self::PowerBackdropDiagnostic => "power-backdrop-diagnostic",
             Self::OskWashDiagnosticTop => "osk-wash-diagnostic-top",
             Self::OskWashDiagnosticBottom => "osk-wash-diagnostic-bottom",
+            Self::QamVeilDiagnostic => "qam-veil-diagnostic",
         }
     }
 
@@ -142,6 +146,12 @@ impl Scene {
         presentation: FixturePresentation,
         settings: Option<&settings_capture::SettingsCapture>,
     ) {
+        if self == Self::QamVeilDiagnostic {
+            for (game, left, right) in [(false, screen.left(), screen.center().x), (true, screen.center().x, screen.right())] {
+                primitives::paint_qam_veil(p, Rect::from_min_max(pos2(left, screen.top()), pos2(right, screen.bottom())), 1.0, game);
+            }
+            return;
+        }
         if self == Self::PowerBackdropDiagnostic {
             let rect = Rect::from_min_max(pos2(100.0, 100.0), pos2(300.0, 200.0));
             p.rect_filled(rect, 0.0, Color32::BLACK);
