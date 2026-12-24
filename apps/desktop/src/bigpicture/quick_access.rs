@@ -867,6 +867,19 @@ impl QuickAccess {
             && !self.receipt_text_shield && self.decky.editing()
     }
 
+    /// Visual-only chrome eligibility. A closing drawer, preview/receipt,
+    /// plugin scope or pending protection keeps the existing covered route.
+    pub(super) fn ordinary_launcher_chrome(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.section == Section::Decky || self.receipt_text_shield
+            || self.decky.has_receipt_text() || self.decky.editing()
+        {
+            return false;
+        }
+        self.closing.is_none() && !self.protect_decky
+            && !self.preset_owns_input() && self.stop.0.is_none()
+    }
+
     fn preset_owns_input(&self) -> bool {
         self.perf_profile.preset_preview.is_open() || self.pending.preset_back
     }
@@ -1204,6 +1217,29 @@ fn qam_wake_delay(animating: bool, poll_pending: bool) -> Option<Duration> {
 
 fn qam_close_settle_delay(retired_this_frame: bool, layer: bool) -> Option<Duration> {
     (retired_this_frame && !layer).then_some(Duration::from_millis(16))
+}
+
+#[test]
+fn launcher_chrome_rejects_preview_protected_and_closing_drawer() {
+    let mut drawer = QuickAccess::new(1.0, Section::System);
+    assert!(drawer.ordinary_launcher_chrome());
+    drawer.protect_decky = true;
+    assert!(!drawer.ordinary_launcher_chrome());
+    drawer.protect_decky = false;
+    drawer.stop.0 = Some((42, 2.0));
+    assert!(!drawer.ordinary_launcher_chrome());
+    drawer.stop.0 = None;
+    drawer.select(Section::Performance);
+    drawer.perf_profile.preset_preview.open(1);
+    assert!(!drawer.ordinary_launcher_chrome());
+    drawer.perf_profile.preset_preview.dismiss();
+    drawer.pending.preset_back = true;
+    assert!(!drawer.ordinary_launcher_chrome());
+    drawer.pending.preset_back = false;
+    drawer.close(2.0);
+    assert!(!drawer.ordinary_launcher_chrome());
+    #[cfg(target_os = "linux")]
+    assert!(!QuickAccess::new(1.0, Section::Decky).ordinary_launcher_chrome());
 }
 
 #[test]

@@ -109,6 +109,35 @@ enum PageChrome {
     Settings,
 }
 
+/// Visual projection of an already-routed surface. QAM has no underlying
+/// page chrome (search/options/glass), but shares native launcher status ink.
+/// This does not grant focus, contacts, actions or a new backdrop transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChromeAppearance {
+    page: Option<PageChrome>,
+    launcher_qam: bool,
+}
+
+impl From<Option<PageChrome>> for ChromeAppearance {
+    fn from(page: Option<PageChrome>) -> Self {
+        Self { page, launcher_qam: false }
+    }
+}
+
+impl ChromeAppearance {
+    fn ordinary_launcher_qam() -> Self {
+        Self { page: None, launcher_qam: true }
+    }
+
+    fn native(self) -> bool {
+        self.launcher_qam || self.page.is_some()
+    }
+
+    fn native_ink(self, opaque: bool) -> bool {
+        self.launcher_qam || (self.page.is_some() && !opaque)
+    }
+}
+
 // Reserve the actual optional cells, a usable leading search target, gaps
 // and safe edges before allocating one shared icon/text scale to the cluster.
 mod status_flow {
@@ -184,8 +213,11 @@ fn compute_top_bar_layout(
     is_recording: bool,
     has_bluetooth: bool,
     has_battery: bool,
-    odin: Option<PageChrome>,
+    appearance: impl Into<ChromeAppearance>,
 ) -> TopBarLayout {
+    let appearance = appearance.into();
+    let odin = appearance.page;
+    let native = appearance.native();
     let s = primitives::sanitize_scale(scale);
     let safe_screen=screen;
     if !primitives::rect_is_finite(screen) {
@@ -199,9 +231,9 @@ fn compute_top_bar_layout(
         safe_screen.min,
         pos2(safe_screen.right(), safe_screen.top() + bar_h),
     );
-    let s = status_flow::unit(s,bar_rect.width(),bar_h,has_download,is_recording,has_bluetooth,has_battery,odin.is_some());
+    let s = status_flow::unit(s,bar_rect.width(),bar_h,has_download,is_recording,has_bluetooth,has_battery,native);
     let cy = bar_rect.center().y;
-    let pad_right = if odin.is_some() {
+    let pad_right = if native {
         // The measured native routes share a 20 CSS px trailing inset.
         20.0 * home_css_unit(s)
     } else {
@@ -212,7 +244,7 @@ fn compute_top_bar_layout(
         (bar_rect.width() * SpMetrics::PAGE_GUTTER_VW)
             .clamp(8.0 * s, (bar_rect.width() * 0.08).max(8.0 * s))
     };
-    let gap = if odin.is_some() { 14.0 * s } else { 10.0 * s }
+    let gap = if native { 14.0 * s } else { 10.0 * s }
         .min(bar_rect.width() * 0.015);
 
     let slot = |right: f32, w: f32, h: f32| {
@@ -236,7 +268,7 @@ fn compute_top_bar_layout(
     let battery_rect = if has_battery {
         let bat_w = 48.0 * home_css_unit(s);
         let r = slot(rx, bat_w, SpMetrics::HEADER_BATTERY_HEIGHT * s);
-        rx = r.left() - if odin.is_some() { 5.0 * s } else { gap };
+        rx = r.left() - if native { 5.0 * s } else { gap };
         Some(r)
     } else {
         None
@@ -245,7 +277,7 @@ fn compute_top_bar_layout(
     // 5. Wi-Fi Signal Icon (18px glyph in 22px slot).
     let wifi_size = (SpMetrics::HEADER_ICON_SIZE * s + 4.0 * s).min(bar_h).max(1.0);
     let wifi_rect = slot(rx, wifi_size, wifi_size);
-    rx = wifi_rect.left() - if odin.is_some() { 7.0 * s } else { gap };
+    rx = wifi_rect.left() - if native { 7.0 * s } else { gap };
 
     // 4. Optional Bluetooth Indicator.
     let bt_rect = if has_bluetooth {
@@ -270,13 +302,13 @@ fn compute_top_bar_layout(
 
     // 2. Notification Bell (.NotificationsIcon).
     let bell_side = (SpMetrics::AVATAR_SIZE * s).min(bar_h).max(1.0);
-    let bell_h = if odin.is_some() {
+    let bell_h = if native {
         // Keep the wide focus cell, but leave vertical room for the
         // measured lower baseline instead of clamping it back to the center.
         bell_side.min(bar_h * 0.74)
     } else { bell_side };
     let bell_rect = slot(rx, bell_side, bell_h);
-    rx = bell_rect.left() - if odin.is_some() { 5.0 * s } else { gap };
+    rx = bell_rect.left() - if native { 5.0 * s } else { gap };
 
     // 1. Optional Download Progress Capsule (.HeaderDownloadContainer).
     let download_rect = if has_download {
@@ -466,9 +498,11 @@ fn paint_top_bar_with_home_marks(
     p: &Painter,
     layout: &TopBarLayout,
     state: &TopBarState<'_>,
-    odin: Option<PageChrome>,
+    appearance: impl Into<ChromeAppearance>,
     home_marks: Option<(HomeTopMarks, bool)>,
 ) {
+    let appearance = appearance.into();
+    let odin = appearance.page;
     if !primitives::rect_is_finite(layout.bar_rect) {
         return;
     }
@@ -477,7 +511,7 @@ fn paint_top_bar_with_home_marks(
     // callers supplied a generic opaque flag before native chrome unified.
     let opaque = state.opaque && odin != Some(PageChrome::Settings);
     let title = if odin == Some(PageChrome::Settings) { None } else { state.page_title };
-    let native_status = odin.is_some() && !opaque;
+    let native_status = appearance.native_ink(opaque);
     let odin_home = odin == Some(PageChrome::Home) && native_status;
 
     // 1. Dynamic backdrop: solid `#000000` when opaque, else scroll-faded `rgba(0,0,0,0.5)`.
@@ -491,7 +525,7 @@ fn paint_top_bar_with_home_marks(
     let home_marks = home_marks.filter(|_| odin_home);
     if let Some((marks, _)) = home_marks.filter(|_| !state.search_focused && state.page_title.is_none()) {
         paint_home_top_search(p, marks);
-    } else if layout.search_rect.is_positive() && odin_home
+    } else if layout.search_rect.is_positive() && (odin_home || appearance.launcher_qam)
         && !state.search_focused && state.page_title.is_none()
     {
         let slot = layout.search_rect;
@@ -527,7 +561,7 @@ fn paint_top_bar_with_home_marks(
     if layout.bell_rect.is_positive() {
         paint_bell_cell(
             p, layout.bell_rect, state.unread_notifications, state.bell_focused, s,
-            solid_native_status_bell(odin, opaque),
+            solid_native_status_bell(odin, opaque) || appearance.launcher_qam,
         );
     }
 
@@ -549,7 +583,7 @@ fn paint_top_bar_with_home_marks(
 
     // 7. Wi-Fi signal bars.
     if layout.wifi_rect.is_positive() {
-        paint_status_wifi(p, layout.wifi_rect, state.wifi_strength, odin.is_some(), s);
+        paint_status_wifi(p, layout.wifi_rect, state.wifi_strength, appearance.native(), s);
     }
 
     // 8. Optional Host Battery (% + 22px icon).
@@ -593,7 +627,7 @@ fn paint_top_bar_with_home_marks(
             let ink_rect = top_avatar_ink_rect(layout.avatar_rect, s, native_status);
             paint_avatar_fallback(p, ink_rect, state.avatar_initials, s);
             paint_top_avatar_presence(
-                p, ink_rect, layout.bar_rect, state.presence, s, odin.is_some(), native_status,
+                p, ink_rect, layout.bar_rect, state.presence, s, appearance.native(), native_status,
             );
         }
     }
@@ -970,10 +1004,11 @@ pub(crate) struct FooterPrompt<'a> {
     pub hint_index: usize,
 }
 
-fn footer_glyph(glyph: SteamGlyph, family: GlyphFamily, page: Option<PageChrome>, home: bool) -> SteamGlyph {
-    match (page, family, glyph) {
-        (Some(_), GlyphFamily::Xbox, SteamGlyph::Steam) => SteamGlyph::XboxGuide,
-        (Some(PageChrome::Home), GlyphFamily::Xbox, SteamGlyph::Menu) if home => SteamGlyph::XboxStart,
+fn footer_glyph(glyph: SteamGlyph, family: GlyphFamily, appearance: impl Into<ChromeAppearance>, home: bool) -> SteamGlyph {
+    let appearance = appearance.into();
+    match (family, glyph) {
+        (GlyphFamily::Xbox, SteamGlyph::Steam) if appearance.native() => SteamGlyph::XboxGuide,
+        (GlyphFamily::Xbox, SteamGlyph::Menu) if home && appearance.page == Some(PageChrome::Home) => SteamGlyph::XboxStart,
         _ => glyph,
     }
 }
@@ -988,6 +1023,54 @@ fn native_menu_glyph_uses_actual_family_on_each_route() {
         assert_eq!(footer_glyph(SteamGlyph::Steam, GlyphFamily::Xbox, route, home), SteamGlyph::XboxGuide);
         assert_eq!(footer_glyph(SteamGlyph::Steam, GlyphFamily::PlayStation, route, home), SteamGlyph::Steam);
         assert_eq!(footer_glyph(SteamGlyph::KeyCap("Home"), GlyphFamily::Keyboard, route, home), SteamGlyph::KeyCap("Home"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn launcher_qam_uses_native_status_but_preserves_opaque_backdrop_and_input_family() {
+    let mode = ChromeAppearance::ordinary_launcher_qam();
+    assert_eq!(mode.page, None);
+    assert!(mode.native_ink(true));
+    assert!(!ChromeAppearance::from(None).native_ink(true));
+    assert!(!ChromeAppearance::from(Some(PageChrome::Home)).native_ink(true));
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.0));
+    let qam = compute_top_bar_layout(screen, 1.0, false, false, false, true, mode);
+    let native = compute_top_bar_layout(screen, 1.0, false, false, false, true, Some(PageChrome::Home));
+    assert_eq!(qam, native);
+    for (family, expected) in [
+        (GlyphFamily::SteamDeck, SteamGlyph::Steam),
+        (GlyphFamily::Xbox, SteamGlyph::XboxGuide),
+        (GlyphFamily::PlayStation, SteamGlyph::Steam),
+        (GlyphFamily::Keyboard, SteamGlyph::KeyCap("Home")),
+    ] {
+        let menu = if family == GlyphFamily::Keyboard { SteamGlyph::KeyCap("Home") } else { SteamGlyph::Steam };
+        assert_eq!(footer_glyph(menu, family, mode, false), expected);
+    }
+    let ctx = egui::Context::default();
+    for (level, slash) in [(Some(4), false), (None, false), (Some(0), true)] {
+        let mut f = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let state = TopBarState {
+                bg_opacity: 0.0, opaque: true, page_title: None,
+                search_focused: false, home_edge_search: false, search_placeholder: "",
+                download_summary: None, download_focused: false, unread_notifications: 0,
+                bell_focused: false, is_recording: false, bluetooth_active: false,
+                wifi_strength: level, battery_percent: Some(100), battery_charging: true,
+                clock_text: "", avatar_initials: "", presence: UserPresence::Offline,
+                avatar_focused: false, skip_avatar_fill: true,
+            };
+            paint_top_bar_with_home_marks(ui.painter(), &qam, &state, mode, None);
+        });
+        f.textures_delta.clear();
+        assert!(f.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect == qam.bar_rect && r.fill == SpPalette::FOOTER_QAM_BG)));
+        assert_eq!(f.shapes.iter().filter(|s| matches!(&s.shape,
+            egui::Shape::Path(path) if path.points.len() == 9
+                && path.points.iter().all(|pt| qam.wifi_rect.contains(*pt)))).count(), 3);
+        assert_eq!(f.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::LineSegment { points, stroke }
+                if qam.wifi_rect.contains(points[0]) && qam.wifi_rect.contains(points[1])
+                    && stroke.color == SpPalette::DESTRUCTIVE_RED)), slash);
     }
 }
 
@@ -1086,9 +1169,12 @@ fn paint_footer_chrome_with_material(
     scale: f32,
     opaque: bool,
     home: bool,
-    odin: Option<PageChrome>,
+    appearance: impl Into<ChromeAppearance>,
     material: Option<fn(&Painter, Rect)>,
 ) -> Vec<(usize, Rect)> {
+    let appearance = appearance.into();
+    let odin = appearance.page;
+    let native = appearance.native();
     if !primitives::rect_is_finite(bar_rect) {
         return Vec::new();
     }
@@ -1139,14 +1225,14 @@ fn paint_footer_chrome_with_material(
 
     // 3. Preserve the old keyboard, covered, and non-Home routes. Only
     // the uncovered native Home controller legend has matching goldens.
-    let item_inset = if odin.is_some() { 1.35 } else { 8.0 };
-    let glyph_scale = odin.map_or(s, |_| s.min(bar_rect.height()/30.0));
-    let measured_controller = odin.is_some() && !opaque && family != GlyphFamily::Keyboard;
+    let item_inset = if native { 1.35 } else { 8.0 };
+    let glyph_scale = if native { s.min(bar_rect.height()/30.0) } else { s };
+    let measured_controller = appearance.native_ink(opaque) && family != GlyphFamily::Keyboard;
     let (s, pad_x, item_gap) = if measured_controller {
         home_controller_footer_geometry(bar_rect.width(), glyph_scale, item_inset)
     } else {
-        (glyph_scale, footer_safe_inset(bar_rect.width(), s, odin.is_some() || (home && !opaque)),
-            if odin.is_some() { 16.0 * glyph_scale } else { 12.0 * glyph_scale })
+        (glyph_scale, footer_safe_inset(bar_rect.width(), s, native || (home && !opaque)),
+            if native { 16.0 * glyph_scale } else { 12.0 * glyph_scale })
     };
     let inner = Rect::from_min_max(
         pos2(bar_rect.left() + pad_x, bar_rect.top()),
@@ -1168,15 +1254,15 @@ fn paint_footer_chrome_with_material(
     let style_for = |item: &FooterPrompt<'_>| {
         if item.flashed {
             GlyphStyle::PressedFlash
-        } else if odin.is_some() && family == GlyphFamily::SteamDeck {
+        } else if native && family == GlyphFamily::SteamDeck {
             GlyphStyle::OdinHomeDeckLight
-        } else if odin.is_some() {
+        } else if native {
             GlyphStyle::OdinFooterLight
         } else {
             GlyphStyle::FooterLight
         }
     };
-    let glyph_for = |item: &FooterPrompt<'_>| footer_glyph(item.glyph, family, odin, odin_home);
+    let glyph_for = |item: &FooterPrompt<'_>| footer_glyph(item.glyph, family, appearance, odin_home);
 
     let ordered: Vec<_> = prompts.iter().filter(|i| i.align_left)
         .chain(prompts.iter().filter(|i| !i.align_left)).collect();
