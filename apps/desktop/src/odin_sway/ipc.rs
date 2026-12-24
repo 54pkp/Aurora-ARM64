@@ -103,6 +103,7 @@ struct Restore {
 
 enum Outcome {
     Parked(Lease),
+    Promoted(View),
     Restore(RestoreFlow),
 }
 
@@ -686,8 +687,9 @@ impl<S: CommandSocket> Events<S> {
                         let action = async {
                             match reason {
                                 Action::Focus(why) => {
-                                    correct(&mut self.commands, watch, why).await?;
-                                    Ok::<Option<Outcome>, Box<dyn std::error::Error>>(None)
+                                    Ok::<Option<Outcome>, Box<dyn std::error::Error>>(
+                                        correct(&mut self.commands, watch, why).await?.map(Outcome::Promoted),
+                                    )
                                 }
                                 Action::Park(game) => Ok(park(&mut self.commands, watch, game).await?.map(Outcome::Parked)),
                                 Action::RefocusParked(game) => {
@@ -726,6 +728,17 @@ impl<S: CommandSocket> Events<S> {
                                 restore = None;
                                 restore_wait_retries = 0;
                                 watchdog.begin_game_launch(started.elapsed().as_millis() as u64);
+                            }
+                            BoundedAction::Ok(Some(Outcome::Promoted(promoted))) => {
+                                if restore.is_none()
+                                    && let Some(lease) = parked.as_mut()
+                                    && lease.pair.game() != promoted
+                                    && watch.view_in_scope(promoted, lease.pair.scope())
+                                    && let Some((next, game_started, xwayland)) =
+                                        watch.real_window_info(promoted)
+                                {
+                                    lease.pair.rebind_game(next, game_started, xwayland);
+                                }
                             }
                             BoundedAction::Ok(Some(Outcome::Restore(RestoreFlow::Release { foreground }))) => {
                                 if foreground { watchdog.record_present(PresentOutcome::OkForeground, started.elapsed().as_millis() as u64); }
@@ -926,14 +939,16 @@ impl<S: CommandSocket> Events<S> {
                         pending = Some((tokio::time::Instant::now(), Action::Restore));
                     }
                 } else if close && view == Some(pair.game()) {
-                    if let Some((next_role, next_view, next_started, next_xwayland)) =
-                        watch.next_real_window_in_scope(pair.scope())
+                    if watch.scope_has_real_windows(pair.scope())
+                        && let Some((next_role, next_view, next_started, next_xwayland)) =
+                            watch.next_real_window_in_scope(pair.scope())
                     {
                         // Another real owned window remains in this launch scope:
                         // rebind the lease and promote it instead of restoring Home.
                         if let Some(lease) = parked.as_mut() {
                             lease.pair.rebind_game(next_view, next_started, next_xwayland);
                         }
+                        watch.clear_applied(next_view);
                         parked_home_focused = false;
                         let next_reason = match reason {
                             Some(why @ (Reason::PromoteGameFullscreen { .. } | Reason::RevealGameWindow { .. })) => why,
@@ -959,6 +974,17 @@ impl<S: CommandSocket> Events<S> {
                         pending = Some((tokio::time::Instant::now() + delay, Action::Restore));
                     }
                 } else {
+                    if matches!(change, Some("new" | "fullscreen_mode"))
+                        && node["fullscreen_mode"] == 1
+                        && !super::focus::is_transient_or_placeholder_focus(node)
+                        && let Some(v) = view
+                        && v != pair.game()
+                        && watch.view_in_scope(v, pair.scope())
+                        && let Some((next, game_started, xwayland)) = watch.real_window_info(v)
+                        && let Some(lease) = parked.as_mut()
+                    {
+                        lease.pair.rebind_game(next, game_started, xwayland);
+                    }
                     if (close || change == Some("new"))
                         && matches!(pending, Some((_, Action::Focus(_))))
                         && should_cancel_pending_on_new_or_close(
@@ -989,14 +1015,15 @@ impl<S: CommandSocket> Events<S> {
                     if let Some(why) = same_scope_present {
                         let preserve = match pending {
                             Some((_, Action::Focus(a))) if a == why => true,
-                            Some((_, Action::Focus(Reason::PromoteGameFullscreen { .. })))
-                                if matches!(why, Reason::RevealGameWindow { .. }) => true,
+                            Some((_, Action::Focus(Reason::PromoteGameFullscreen { game: cur })))
+                                if matches!(why, Reason::RevealGameWindow { game: next } if cur != next) => true,
                             _ => false,
                         };
                         if !preserve {
                             pending = Some((tokio::time::Instant::now() + DEBOUNCE, Action::Focus(why)));
                         }
                     } else if from_home && reason == Some(Reason::RefocusGame { game: pair.game() })
+                        && watch.scope_real_window_count(pair.scope()) == 1
                         && matches!(event["container"]["shell"].as_str(), Some("xdg_shell" | "xwayland"))
                         && parked.as_ref().is_some_and(|lease| watch.parked_game_is_live(lease))
                     {
@@ -1006,9 +1033,10 @@ impl<S: CommandSocket> Events<S> {
                         pending = Some((tokio::time::Instant::now() + DEBOUNCE, Action::RefocusParked(pair.game())));
                     } else if from_home
                         && let Some(Reason::RefocusGame { game }) = reason
-                        && game != pair.game()
+                        && (game != pair.game() || watch.scope_real_window_count(pair.scope()) > 1)
                         && watch.view_in_scope(game, pair.scope())
                         && matches!(event["container"]["shell"].as_str(), Some("xdg_shell" | "xwayland"))
+                        && parked.as_ref().is_some_and(|lease| lease.populated() == Some(true))
                     {
                         watch.clear_applied(game);
                         pending = Some((
@@ -1053,8 +1081,8 @@ impl<S: CommandSocket> Events<S> {
             // or a launcher/console event displace a newly mapped main.
             let preserve = match (pending, focus) {
                 (Some((_, Action::Focus(a))), Some(Action::Focus(b))) if a == b => true,
-                (Some((_, Action::Focus(Reason::PromoteGameFullscreen { .. }))),
-                    Some(Action::Focus(Reason::RevealGameWindow { .. }))) => true,
+                (Some((_, Action::Focus(Reason::PromoteGameFullscreen { game: cur }))),
+                    Some(Action::Focus(Reason::RevealGameWindow { game: next }))) if cur != next => true,
                 (Some((_, Action::Focus(Reason::PromoteGameFullscreen { .. } | Reason::RevealGameWindow { .. }))),
                     Some(Action::Focus(Reason::Console { .. } | Reason::Return { .. }))) => true,
                 _ => false,
@@ -1374,20 +1402,20 @@ async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpi
     commands: &mut S,
     watch: &mut Watch<F>,
     reason: Reason,
-) -> Result<()> {
+) -> Result<Option<View>> {
     let tree = window_tree(commands).await?;
     if matches!(reason, Reason::RevealGameWindow { .. } | Reason::PromoteGameFullscreen { .. }) {
-        let Some(plan) = watch.presentation(&tree, reason) else { return Ok(()) };
-        if watch.presentation(&window_tree(commands).await?, reason).as_ref() != Some(&plan) { return Ok(()); }
+        let Some(plan) = watch.presentation(&tree, reason) else { return Ok(None) };
+        if watch.presentation(&window_tree(commands).await?, reason).as_ref() != Some(&plan) { return Ok(None); }
         let mut lowered_any = false;
         if plan.lower_home
             && let Some(home) = plan.home
         {
-            if !lower_fullscreen(commands, home).await? { return Ok(()); }
+            if !lower_fullscreen(commands, home).await? { return Ok(None); }
             lowered_any = true;
         }
         for &sibling in &plan.lower_siblings {
-            if !lower_fullscreen(commands, sibling).await? { return Ok(()); }
+            if !lower_fullscreen(commands, sibling).await? { return Ok(None); }
             watch.note_sibling_lowered(sibling);
             lowered_any = true;
         }
@@ -1402,7 +1430,7 @@ async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpi
                         && p.lower_siblings.is_empty()
                 })
             {
-                return Ok(());
+                return Ok(None);
             }
         }
         let main = matches!(reason, Reason::PromoteGameFullscreen { .. });
@@ -1411,17 +1439,18 @@ async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpi
             eprintln!("aurora-sway: {} con={} pid={}",
                 if main { "promote-game-fullscreen" } else { "reveal-game-window" },
                 plan.target.id, plan.target.pid);
+            return Ok(main.then_some(plan.target));
         }
-        return Ok(());
+        return Ok(None);
     }
     let Some(target) = watch.select(&tree, reason, Instant::now()) else {
-        return Ok(());
+        return Ok(None);
     };
     // Verify the scope, process identity, launcher, and scene again. In
     // particular a modal mapping invalidates even a pending correction.
     let fresh = window_tree(commands).await?;
     if watch.select(&fresh, reason, Instant::now()) != Some(target) {
-        return Ok(());
+        return Ok(None);
     }
     watch.consume(reason);
     #[cfg(test)]
@@ -1448,7 +1477,7 @@ async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpi
     if !ok {
         eprintln!("aurora-sway: game no longer eligible");
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn restore_launcher_if_needed<S: AsyncRead + AsyncWrite + Unpin>(

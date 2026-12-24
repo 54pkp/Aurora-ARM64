@@ -28,6 +28,12 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
         let role = reason.role()?;
         let own = self.still_owned(game)?;
         if own.applied == Some(role) { return None; }
+        let own_app_id = own
+            .process
+            .scope
+            .rsplit('/')
+            .next()
+            .and_then(|u| super::launch_unit_id(u, self.launcher))?;
 
         let mut target_ws = None;
         let mut duplicate = false;
@@ -82,8 +88,10 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
                 // launcher, console, or fullscreen parent/sibling) is allowed;
                 // foreign scopes or unidentified/global-fullscreen containers still veto.
                 let same_scope = other.is_some_and(|p| p.scope == own.process.scope);
+                let label_ok = super::steam_app_id(node).is_none_or(|label| label == own_app_id);
                 let known_shell = matches!(node["shell"].as_str(), Some("xdg_shell" | "xwayland"));
                 if same_scope
+                    && label_ok
                     && (known_shell || super::is_placeholder_surface(node))
                     && node["fullscreen_mode"] != 2
                 {

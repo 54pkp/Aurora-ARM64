@@ -245,12 +245,28 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         if w.process.console || w.placeholder {
             return None;
         }
-        w.role.or_else(|| w.ever_fullscreen.then_some(SurfaceRole::Main))
+        w.role
+            .or_else(|| (w.ever_fullscreen || w.pending_size).then_some(SurfaceRole::Main))
     }
 
     pub(super) fn view_in_scope(&self, view: View, scope: &str) -> bool {
         self.still_owned(view)
             .is_some_and(|w| w.process.scope == scope && !w.process.console && !w.placeholder)
+    }
+
+    pub(super) fn scope_has_real_windows(&self, scope: &str) -> bool {
+        self.next_real_window_in_scope(scope).is_some()
+    }
+
+    pub(super) fn scope_real_window_count(&self, scope: &str) -> usize {
+        self.mapped
+            .values()
+            .filter(|w| {
+                w.process.scope == scope
+                    && self.still_owned(w.view).is_some()
+                    && Self::effective_role(w).is_some()
+            })
+            .count()
     }
 
     pub(super) fn real_window_info(&self, view: View) -> Option<(View, u64, bool)> {
@@ -344,6 +360,24 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 self.push_scope_stack(&scope, view);
             }
         });
+        let fullscreen_views: Vec<(String, View)> = self
+            .mapped
+            .values()
+            .filter(|w| w.fullscreen && !w.process.console)
+            .map(|w| (w.process.scope.clone(), w.view))
+            .collect();
+        for (scope, view) in fullscreen_views {
+            self.touch_scope_stack(&scope, view);
+        }
+        if let Some(focused) = self.last_focused
+            && let Some(scope) = self
+                .mapped
+                .get(&focused.id)
+                .filter(|w| w.view == focused && !w.process.console)
+                .map(|w| w.process.scope.clone())
+        {
+            self.touch_scope_stack(&scope, focused);
+        }
     }
 
     pub(super) fn has_mapped_games(&self) -> bool {
@@ -437,9 +471,29 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     .map(|w| w.view);
                 let placeholder = is_placeholder_surface(window);
                 let xwayland = window["shell"] == "xwayland";
+                let valid_app_label = launch_unit_id(
+                    process.scope.rsplit('/').next().unwrap_or(""),
+                    self.launcher,
+                )
+                .is_some_and(|id| steam_app_id(window).is_none_or(|label| label == id));
                 let pending_size = !is_fullscreen
                     && !process.console
                     && !placeholder
+                    && !is_transient_or_placeholder_focus(window)
+                    && valid_app_label
+                    && window["window_properties"]["window_type"]
+                        .as_str()
+                        .is_none_or(|t| t == "normal")
+                    && window["window_properties"]["window_role"]
+                        .as_str()
+                        .is_none_or(|r| !matches!(r, "tooltip" | "menu" | "popup" | "splash"))
+                    && ![
+                        window["window_properties"]["class"].as_str(),
+                        window["app_id"].as_str(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(is_console)
                     && role.is_none()
                     && size(&window["rect"]).is_none()
                     && matches!(window["shell"].as_str(), Some("xdg_shell" | "xwayland"));
@@ -476,9 +530,10 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     if let Some(role) = role {
                         return Some(role.reason(view));
                     }
-                    // A new X11 event may precede its first geometry. Only a
-                    // fully identified, correctly sized fresh tree can promote.
-                    if xwayland && window["rect"].is_null() && !is_console {
+                    // A new xdg_shell or XWayland event may precede its first
+                    // measured geometry. Only a fully identified, correctly
+                    // sized fresh tree can promote.
+                    if pending_size {
                         return Some(Reason::PromoteGameFullscreen { game: view });
                     }
                 }
@@ -628,7 +683,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 if self.last_focused == Some(view) {
                     self.last_focused = None;
                 }
-                if (old.role.is_some() || old.ever_fullscreen) && !old.process.console {
+                if Self::effective_role(&old).is_some() {
                     if let Some((role, next, _, _)) = self.next_real_window_in_scope(&old.process.scope) {
                         let remaining = self.mapped.get_mut(&next.id)?;
                         remaining.self_unset_pending = false;
@@ -862,12 +917,16 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 }
             }
             Reason::PromoteGameFullscreen { game } | Reason::RevealGameWindow { game } => {
-                if let Some(w) = self.mapped.get_mut(&game.id) {
+                let scope = self.mapped.get_mut(&game.id).and_then(|w| {
                     w.self_unset_pending = false;
                     w.focus_promote_pending = false;
                     w.pending_size = false;
                     w.role = reason.role();
                     w.applied = w.role;
+                    (!w.process.console).then(|| w.process.scope.clone())
+                });
+                if let Some(scope) = scope {
+                    self.touch_scope_stack(&scope, game);
                 }
             }
             Reason::Return { .. } | Reason::RefocusGame { .. } => {}
@@ -925,15 +984,33 @@ fn eligible_known_game(v: &Value) -> bool {
 }
 
 /// Geometry or labels alone never identify a game. Once ownership is checked,
-/// a console class or missing/placeholder dimensions still veto a focus target.
+/// a console class, transient/dialog type, tiny surface (<44px), or small
+/// floating launcher still veto a fullscreen focus target.
 fn refocus_surface_is_real(v: &Value) -> bool {
-    !is_transient_or_placeholder_focus(v)
-        && size(&v["rect"]).or_else(|| size(&v["geometry"])).is_some_and(|(w, h)| w > 1 && h > 1)
-        && ![v["window_properties"]["class"].as_str(), v["app_id"].as_str()]
+    if is_transient_or_placeholder_focus(v)
+        || [v["window_properties"]["class"].as_str(), v["app_id"].as_str()]
             .into_iter().flatten().any(is_console)
+    {
+        return false;
+    }
+    let rect = size(&v["rect"]);
+    let geom = size(&v["geometry"]);
+    let Some((w, h)) = rect.or(geom) else { return false };
+    if w < 44 || h < 44 {
+        return false;
+    }
+    let floating = v["type"] == "floating_con"
+        || matches!(v["floating"].as_str(), Some("user_on" | "auto_on"));
+    if floating {
+        let large = |sw, sh| sw >= 960 && sh >= 540 && sw >= sh;
+        rect.is_some_and(|(rw, rh)| large(rw, rh))
+            || geom.is_some_and(|(gw, gh)| large(gw, gh))
+    } else {
+        true
+    }
 }
 
-fn is_transient_or_placeholder_focus(v: &Value) -> bool {
+pub(super) fn is_transient_or_placeholder_focus(v: &Value) -> bool {
     if is_placeholder_surface(v) {
         return true;
     }
@@ -949,7 +1026,11 @@ fn is_harmless_refocus_companion<F: Fn(u32) -> Option<Process>>(
     key: View,
     game_scope: &str,
 ) -> bool {
-    if view["fullscreen_mode"] != 0 || view["focused"] == true {
+    if view["fullscreen_mode"] != 0
+        || view["focused"] == true
+        || view["sticky"] == true
+        || view["scratchpad_state"].as_str().is_some_and(|s| s != "none")
+    {
         return false;
     }
     if is_placeholder_surface(view) {
@@ -1122,7 +1203,7 @@ fn scene_all<'a>(v: &'a Value, mut workspace: Option<&'a Value>, found: &mut Vec
         workspace = Some(v);
     }
     if !v["pid"].is_null() || v["shell"].is_string() || v["window"].is_number() {
-        if found.len() >= 4 {
+        if found.len() >= MAX_WINDOWS {
             return None;
         }
         found.push((workspace?, v));
@@ -1197,9 +1278,14 @@ fn focus_search_root(root: &Value) -> Option<&Value> {
     }
 }
 
-/// Match a unique live game view independently of tree order, visibility,
-/// and fullscreen state. Native Wayland apps need not advertise a Steam ID:
-/// their surface PID can identify the exact Aurora launch scope instead.
+/// Match the active live Main game view in one verified Aurora launch scope
+/// independently of tree order, visibility, and fullscreen state.
+///
+/// Same-scope sibling Main windows are resolved deterministically (preferring
+/// fullscreen, focused, visible, tiled, largest area, and newest container ID),
+/// while foreign-scope ambiguity, duplicate IDs, transient dialogs, <=1x1
+/// placeholders, <44px helpers, small/portrait floating windows, and console
+/// helpers (`conhost.exe`/`wineconsole.exe`) are strictly rejected.
 fn find_game_focus_view(
     tree: &Value,
     launcher_pid: u32,
@@ -1212,21 +1298,82 @@ fn find_game_focus_view(
     let app_id = app_id.filter(|&id| id != 0);
     let mut nodes = vec![focus_search_root(tree)?];
     let mut processes = HashMap::new();
+    let mut seen_ids = std::collections::HashSet::new();
     let mut candidates = 0;
-    let mut found = None;
+    let mut matched_scope: Option<String> = None;
+    let mut best: Option<((bool, bool, bool, bool, u64, u64), View)> = None;
     while let Some(node) = nodes.pop() {
         for key in ["nodes", "floating_nodes"] {
             nodes.extend(node[key].as_array().into_iter().flatten());
+        }
+        if matches!(node["type"].as_str(), Some("con" | "floating_con"))
+            && let Some(id) = node["id"].as_u64().filter(|&n| n > 0)
+            && !seen_ids.insert(id)
+        {
+            return None;
         }
         if !matches!(node["type"].as_str(), Some("con" | "floating_con"))
             || node["app_id"] == "SteamInRust"
             || node["scratchpad_state"].as_str().is_some_and(|v| v != "none")
             || node["sticky"] == true
+            || (node["fullscreen_mode"].is_number()
+                && !matches!(node["fullscreen_mode"].as_u64(), Some(0 | 1)))
             || is_transient_or_placeholder_focus(node)
         {
             continue;
         }
-        if !matches!(node["shell"].as_str(), Some("xdg_shell" | "xwayland")) { continue; }
+        if !matches!(node["shell"].as_str(), Some("xdg_shell" | "xwayland")) {
+            continue;
+        }
+        let p = &node["window_properties"];
+        if p["window_type"].as_str().is_some_and(|t| t != "normal")
+            || p["window_role"].as_str().is_some_and(|r| {
+                matches!(
+                    r.to_ascii_lowercase().as_str(),
+                    "tooltip" | "menu" | "popup" | "pop-up" | "splash" | "dialog" | "utility" | "notification"
+                )
+            })
+            || [p["class"].as_str(), node["app_id"].as_str()]
+                .into_iter()
+                .flatten()
+                .any(is_console)
+        {
+            continue;
+        }
+        let floating = node["type"] == "floating_con"
+            || matches!(node["floating"].as_str(), Some("user_on" | "auto_on"));
+        let measured_rect = size(&node["rect"]);
+        let measured_geom = size(&node["geometry"]);
+        let (w, h) = match (measured_rect, measured_geom) {
+            (Some((rw, rh)), Some((gw, gh))) => {
+                if rw.min(gw) < 44 || rh.min(gh) < 44 {
+                    continue;
+                }
+                (rw.max(gw), rh.max(gh))
+            }
+            (Some((w, h)), None) | (None, Some((w, h))) => {
+                if w < 44 || h < 44 {
+                    continue;
+                }
+                (w, h)
+            }
+            (None, None) => {
+                // Floating windows must prove Main dimensions; tiled minimal
+                // surfaces without rect metadata remain eligible.
+                if floating {
+                    continue;
+                }
+                (0, 0)
+            }
+        };
+        if floating {
+            let large = |sw, sh| sw >= 960 && sh >= 540 && sw >= sh;
+            if !(measured_rect.is_some_and(|(rw, rh)| large(rw, rh))
+                || measured_geom.is_some_and(|(gw, gh)| large(gw, gh)))
+            {
+                continue;
+            }
+        }
         let Some(view) = View::from(node).filter(|view| view.pid != launcher_pid) else {
             continue;
         };
@@ -1240,14 +1387,34 @@ fn find_game_focus_view(
         if process.console {
             continue;
         }
-        let Some(owned_app) = process.scope.rsplit('/').next().and_then(|u| launch_unit_id(u, launcher_pid)) else { continue };
+        let Some(owned_app) = process.scope.rsplit('/').next().and_then(|u| launch_unit_id(u, launcher_pid)) else {
+            continue;
+        };
         let matches_game = app_id.is_none_or(|id| id == owned_app)
             && steam_app_id(node).is_none_or(|id| id == owned_app);
-        if matches_game && found.replace(view).is_some() {
-            return None;
+        if !matches_game {
+            continue;
+        }
+        if let Some(ref scope) = matched_scope {
+            if scope != &process.scope {
+                return None;
+            }
+        } else {
+            matched_scope = Some(process.scope.clone());
+        }
+        let rank = (
+            node["fullscreen_mode"] == 1,
+            node["focused"] == true,
+            node["visible"] == true,
+            !floating,
+            w.saturating_mul(h),
+            view.id,
+        );
+        if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+            best = Some((rank, view));
         }
     }
-    found
+    best.map(|(_, view)| view)
 }
 
 const FOCUS_RUN_COMMAND: u32 = 0;
@@ -1705,14 +1872,25 @@ mod robustness_tests {
                 (FOCUS_RUN_COMMAND, "[con_id=201 pid=8123] focus".to_owned())
             ]);
         }
-        // A second eligible surface from the same process is ambiguous even
-        // when one of them is fullscreen or focused.
+        // A same-scope fullscreen sibling Main window (multi-window launcher +
+        // game child) deterministically selects the active fullscreen surface
+        // regardless of tree order, while foreign-scope ambiguity (app_id=None
+        // across two distinct verified scopes) still refuses to guess.
         let mut twin = native.clone();
         twin["id"] = json!(202);
         twin["fullscreen_mode"] = json!(1);
         twin["focused"] = json!(true);
-        let tree = json!({"type":"root","nodes":[native, twin]});
-        let (ok, trace) = restore_trace(&tree, Some(APP_ID), live_process);
+        for nodes in [[native.clone(), twin.clone()], [twin.clone(), native.clone()]] {
+            let tree = json!({"type":"root","nodes":nodes});
+            let (ok, trace) = restore_trace(&tree, Some(APP_ID), live_process);
+            assert!(ok);
+            assert_eq!(trace, [
+                (FOCUS_GET_TREE, String::new()),
+                (FOCUS_RUN_COMMAND, "[con_id=202 pid=8123] focus".to_owned())
+            ]);
+        }
+        let foreign_ambiguous = json!({"type":"root","nodes":[{"type":"workspace","nodes":[native, unrelated.clone()]}]});
+        let (ok, trace) = restore_trace(&foreign_ambiguous, None, live_process);
         assert!(!ok);
         assert_eq!(trace, [(FOCUS_GET_TREE, String::new())]);
 
@@ -1873,5 +2051,108 @@ mod robustness_tests {
         let external = |_| Some(Process::test_game("", 2));
         assert_eq!(find_game_focus_view(&tree, APP, Some(553420), external), None);
         assert_eq!(find_game_focus_view(&tree, APP, None, external), None);
+    }
+
+    #[test]
+    fn find_game_focus_view_tolerates_same_scope_main_siblings_and_rejects_foreign_and_non_main() {
+        let same_scope = |pid| match pid {
+            201 | 202 => Some(Process::test_game("app.slice/app-aurora-game42-57.scope", u64::from(pid))),
+            203 => Some(Process {
+                scope: "app.slice/app-aurora-game42-57.scope".to_owned(),
+                started: 203,
+                console: true,
+            }),
+            901 => Some(Process::test_game("app.slice/app-aurora-game99-57.scope", 901)),
+            _ => None,
+        };
+        let parent = json!({
+            "id": 216, "pid": 201, "type": "con", "shell": "xdg_shell",
+            "app_id": "generic-parent", "fullscreen_mode": 0, "focused": false, "visible": false,
+            "rect": {"width": 1920, "height": 1080}
+        });
+        let child = json!({
+            "id": 220, "pid": 202, "type": "con", "shell": "xdg_shell",
+            "app_id": "generic-child", "fullscreen_mode": 1, "focused": false, "visible": true,
+            "rect": {"width": 1920, "height": 1080}
+        });
+        let dialog = json!({
+            "id": 221, "pid": 202, "type": "floating_con", "shell": "xwayland",
+            "fullscreen_mode": 0, "focused": false, "visible": true,
+            "window_properties": {"class": "steam_app_42", "window_type": "dialog", "transient_for": 220},
+            "rect": {"width": 1280, "height": 720}
+        });
+        let placeholder = json!({
+            "id": 222, "pid": 202, "type": "floating_con", "shell": "xwayland",
+            "fullscreen_mode": 0, "focused": false, "visible": true,
+            "rect": {"width": 1, "height": 1}
+        });
+        let tiny = json!({
+            "id": 223, "pid": 202, "type": "con", "shell": "xdg_shell",
+            "fullscreen_mode": 0, "focused": false, "visible": true,
+            "rect": {"width": 32, "height": 32}
+        });
+        let small_float = json!({
+            "id": 224, "pid": 202, "type": "floating_con", "shell": "xdg_shell",
+            "fullscreen_mode": 0, "focused": false, "visible": true,
+            "rect": {"width": 640, "height": 400}
+        });
+        let portrait_float = json!({
+            "id": 225, "pid": 202, "type": "floating_con", "shell": "xdg_shell",
+            "fullscreen_mode": 0, "focused": false, "visible": true,
+            "rect": {"width": 600, "height": 960}
+        });
+        let console_proc = json!({
+            "id": 226, "pid": 203, "type": "con", "shell": "xwayland",
+            "fullscreen_mode": 1, "focused": false, "visible": true,
+            "rect": {"width": 1920, "height": 1080}
+        });
+        let console_class = json!({
+            "id": 227, "pid": 202, "type": "con", "shell": "xwayland",
+            "fullscreen_mode": 1, "focused": false, "visible": true,
+            "window_properties": {"class": "wineconsole.exe", "window_type": "normal", "transient_for": null},
+            "rect": {"width": 1920, "height": 1080}
+        });
+        let conhost_class = json!({
+            "id": 228, "pid": 202, "type": "con", "shell": "xwayland",
+            "fullscreen_mode": 1, "focused": false, "visible": true,
+            "window_properties": {"class": "conhost.exe", "window_type": "normal", "transient_for": null},
+            "rect": {"width": 1920, "height": 1080}
+        });
+
+        // Multi-window same-scope tree with companions picks fullscreen child Main regardless of order.
+        for nodes in [
+            vec![parent.clone(), child.clone(), tiny.clone(), console_proc.clone(), console_class.clone(), conhost_class.clone()],
+            vec![child.clone(), parent.clone(), tiny.clone(), console_proc.clone(), console_class.clone(), conhost_class.clone()],
+        ] {
+            let tree = json!({
+                "type": "root",
+                "nodes": [{
+                    "type": "workspace",
+                    "nodes": nodes,
+                    "floating_nodes": [dialog.clone(), placeholder.clone(), small_float.clone(), portrait_float.clone()]
+                }]
+            });
+            assert_eq!(find_game_focus_view(&tree, APP, Some(42), same_scope), Some(View { id: 220, pid: 202 }));
+            assert_eq!(find_game_focus_view(&tree, APP, None, same_scope), Some(View { id: 220, pid: 202 }));
+        }
+
+        // Non-Main surfaces alone are NEVER selected as focus targets.
+        for rejected in [dialog, placeholder, tiny, small_float, portrait_float, console_proc, console_class, conhost_class] {
+            let tree = json!({"type": "root", "nodes": [{"type": "workspace", "nodes": [rejected.clone()]}]});
+            assert_eq!(find_game_focus_view(&tree, APP, Some(42), same_scope), None, "{rejected}");
+        }
+
+        // Foreign-scope co-resident makes app_id=None ambiguous, while explicit app_id still resolves.
+        let foreign = json!({
+            "id": 900, "pid": 901, "type": "con", "shell": "xdg_shell",
+            "app_id": "foreign-game", "fullscreen_mode": 0, "focused": false, "visible": true,
+            "rect": {"width": 1920, "height": 1080}
+        });
+        let mixed = json!({
+            "type": "root",
+            "nodes": [{"type": "workspace", "nodes": [parent, child, foreign]}]
+        });
+        assert_eq!(find_game_focus_view(&mixed, APP, None, same_scope), None);
+        assert_eq!(find_game_focus_view(&mixed, APP, Some(42), same_scope), Some(View { id: 220, pid: 202 }));
     }
 }
