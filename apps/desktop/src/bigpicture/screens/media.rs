@@ -3,8 +3,11 @@
 use super::*;
 use crate::bigpicture::steam_skin_switch::ActiveSkin;
 use crate::bigpicture::steam_skin_views::{
-    self, LOCAL_ONLY_BADGE_TEXT, MediaFilterState, MediaGalleryLayout, MediaItemView,
+    self, LOCAL_ONLY_BADGE_TEXT, MediaFilterState, MediaItemView,
 };
+#[cfg(test)]
+use crate::bigpicture::steam_skin_views::MediaGalleryLayout;
+use crate::bigpicture::steam_ui::modals::zoo;
 use crate::bigpicture::system::recording::{
     self, ClipTrimRange, RecordingManager,
 };
@@ -1310,12 +1313,77 @@ fn validated_share_copy_path(album: &Album) -> Option<String> {
 // or missing-provenance row must not retarget a later tile to another file.
 struct SteamMediaRow {
     index: usize,
+    app_id: Option<AppId>,
+    modified: SystemTime,
     view: MediaItemView,
+}
+
+fn album_entry_app_id(album: &Album, index: usize, scope_id: AppId) -> Option<AppId> {
+    if scope_id != 0 {
+        return Some(scope_id);
+    }
+    match album.sources.get(index)? {
+        EntrySource::GameShots(slot) => album
+            .game_shots
+            .get(*slot)?
+            .1
+            .parent()?
+            .file_name()?
+            .to_str()?
+            .parse::<AppId>()
+            .ok()
+            .filter(|&id| id != 0),
+        EntrySource::Recordings => album
+            .names
+            .get(index)
+            .and_then(|name| local::media_manager::recording_in_scope(name, None))
+            .and_then(|(app_id, _)| app_id)
+            .filter(|&id| id != 0),
+        EntrySource::Primary => None,
+    }
+}
+
+fn civil_ymd_from_unix_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    // Howard Hinnant's civil-from-days algorithm (UTC).
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+fn format_media_date_group(modified: SystemTime, now_unix: u64) -> String {
+    let ts = modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if ts == 0 {
+        return t!("Never").to_owned();
+    }
+    let today = now_unix / 86_400;
+    let item_day = ts / 86_400;
+    let diff = today.saturating_sub(item_day);
+    match diff {
+        0 => t!("Today").to_owned(),
+        1 => t!("Yesterday").to_owned(),
+        2..=30 => t!("{n} days ago", n = diff),
+        _ => {
+            let (year, month, day) = civil_ymd_from_unix_days(item_day as i64);
+            format!("{year:04}-{month:02}-{day:02}")
+        }
+    }
 }
 
 fn build_steam_media_items(
     album: &Album,
     game_name: &str,
+    scope_id: AppId,
     window: PageWindow,
     tab: MediaTab,
 ) -> Vec<SteamMediaRow> {
@@ -1325,6 +1393,8 @@ fn build_steam_media_items(
             if !matches_media_tab(&path, tab) {
                 return None;
             }
+            let modified = album.modified.get(index).copied().unwrap_or(SystemTime::UNIX_EPOCH);
+            let app_id = album_entry_app_id(album, index, scope_id);
             let timestamp = if is_clip_file(&path) {
                 let size = album.sizes.get(index).copied().unwrap_or(0);
                 if size > 0 {
@@ -1340,6 +1410,8 @@ fn build_steam_media_items(
             };
             Some(SteamMediaRow {
                 index,
+                app_id,
+                modified,
                 view: MediaItemView {
                     title: display_name(&album.names, index),
                     game_name: game_name.to_owned(),
@@ -1395,8 +1467,9 @@ fn use_steam_media_loading_grid(same_scope: bool, pending: bool, failed: bool, e
     same_scope && pending && !failed && error.is_none()
 }
 
-/// Compute the Steam Game Mode 3-column 16:9 media gallery layout inside
+/// Compute the Steam Game Mode 4-column 16:9 media gallery layout inside
 /// `stage_area`, ensuring header filter pills meet the `>= 44 px` ergonomic floor.
+#[cfg(test)]
 fn layout_steam_media_stage(
     stage_area: Rect,
     item_count: usize,
@@ -1626,6 +1699,13 @@ fn cached_media_caption(ui: &Ui, slot: &'static str, version: Id, make: impl FnO
     text
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SteamMediaOverlay {
+    SelectGame,
+    Filter,
+    Options,
+}
+
 #[derive(Default)]
 pub(in crate::bigpicture) struct Gallery {
     scope: Option<(u64, AppId, PathBuf)>,
@@ -1646,6 +1726,8 @@ pub(in crate::bigpicture) struct Gallery {
     steam_grid_window: Option<PageWindow>,
     fullscreen: bool,
     focus_before_fullscreen: Option<Id>,
+    steam_overlay: Option<SteamMediaOverlay>,
+    focus_before_overlay: Option<Id>,
     pending_focus: Option<Id>,
     confirm: Option<ConfirmState>,
     trim: Option<TrimModalState>,
@@ -1680,20 +1762,17 @@ fn screenshot_action_direction(focus: &mut crate::bigpicture::focus::Focus, shar
     focus.redirect_direction(target);
 }
 
+#[cfg(test)]
 fn media_tab_id(tab: MediaTab) -> Id {
     Id::unique(("media-tab", tab as u8))
-}
-
-fn filter_dropdown_option_id(index: usize) -> Id {
-    Id::unique(("media-filter-dropdown-opt", index))
 }
 
 fn steam_tile_id(index: usize) -> Id {
     Id::unique(("media-steam-tile", index))
 }
 
-fn media_view_toggle_id() -> Id {
-    Id::unique("media-steam-view-mode")
+fn steam_overlay_row_id(overlay: SteamMediaOverlay, index: usize) -> Id {
+    Id::unique(("media-steam-d01-row", overlay as u8, index))
 }
 
 fn fullscreen_close_id() -> Id {
@@ -1836,7 +1915,7 @@ impl Gallery {
             && hit.matches(id, name, window, self.tab, lang, valid, shared, open, count) {
             return Arc::clone(hit);
         }
-        let rows = album.map(|a| build_steam_media_items(a, name, window, self.tab)).unwrap_or_default();
+        let rows = album.map(|a| build_steam_media_items(a, name, id, window, self.tab)).unwrap_or_default();
         let filter = MediaFilterState {
             selected_game: Some(if shared { t!("Shared local screenshots").to_owned() } else { name.to_owned() }),
             dropdown_open: open, total_matching: count,
@@ -1872,11 +1951,35 @@ impl Gallery {
         restore_focus(focus, target);
     }
 
+    fn open_steam_overlay(&mut self, focus: &mut super::super::focus::Focus, kind: SteamMediaOverlay) {
+        self.focus_before_overlay = focus.current;
+        self.steam_overlay = Some(kind);
+        let first = steam_overlay_row_id(kind, 0);
+        self.pending_focus = Some(first);
+        restore_focus(focus, first);
+    }
+
+    fn close_steam_overlay(&mut self, focus: &mut super::super::focus::Focus) {
+        self.steam_overlay = None;
+        let target = self.focus_before_overlay.take().unwrap_or_else(|| steam_tile_id(0));
+        self.pending_focus = Some(target);
+        restore_focus(focus, target);
+    }
+
+    pub(in crate::bigpicture) fn overlay_open(&self) -> bool {
+        self.fullscreen || self.media_modal_open()
+    }
+
     /// Dismiss any active confirmation modal (Delete / Share), clip trim modal,
-    /// or fullscreen preview without exiting the Media page, clearing any armed
-    /// destructive flag and scheduling focus restoration to the triggering control (Q-P0-4).
+    /// D01 context menu overlay, or fullscreen preview without exiting the Media page,
+    /// clearing any armed destructive flag and scheduling focus restoration to the triggering control (Q-P0-4).
     pub(crate) fn dismiss_active_dialog_or_fullscreen(&mut self) -> bool {
         if self.cancel_playback() { return true; }
+        if self.steam_overlay.take().is_some() {
+            let target = self.focus_before_overlay.take().unwrap_or_else(|| steam_tile_id(0));
+            self.pending_focus = Some(target);
+            return true;
+        }
         if self.filter_dropdown_open {
             self.filter_dropdown_open = false;
             self.pending_focus = Some(control_id(0));
@@ -1912,7 +2015,10 @@ impl Gallery {
     }
 
     fn media_modal_open(&self) -> bool {
-        self.has_open_confirm() || self.filter_dropdown_open || self.pending_playback.is_some()
+        self.has_open_confirm()
+            || self.filter_dropdown_open
+            || self.steam_overlay.is_some()
+            || self.pending_playback.is_some()
     }
 
     fn selection_ready(&self, same_scope: bool) -> bool {
@@ -2078,9 +2184,14 @@ impl Gallery {
     }
 
     fn reset_for_scope_change(&mut self, focus: &mut super::super::focus::Focus) {
-        let was_modal = self.fullscreen || self.confirm.is_some() || self.trim.is_some();
+        let was_modal = self.fullscreen
+            || self.confirm.is_some()
+            || self.trim.is_some()
+            || self.steam_overlay.is_some();
         self.fullscreen = false;
         self.filter_dropdown_open = false;
+        self.steam_overlay = None;
+        self.focus_before_overlay = None;
         self.focus_before_fullscreen = None;
         self.pending_focus = None;
         self.confirm = None;
@@ -2186,10 +2297,11 @@ impl Gallery {
                     if focus_new_clip && !tab_changed && !sort_changed && self.step == 0
                         && self.page_step == 0 && self.select_index.is_none()
                         && !self.fullscreen && !self.filter_dropdown_open
+                        && self.steam_overlay.is_none()
                         && self.confirm.is_none() && self.trim.is_none()
                     {
                         self.pending_focus = Some(if album.names.is_empty() {
-                            if is_steam_skin(ctx) { media_tab_id(tab) } else { control_id(0) }
+                            if is_steam_skin(ctx) { shot_focus_id() } else { control_id(0) }
                         } else if is_steam_skin(ctx) {
                             steam_tile_id(album.at)
                         } else {
@@ -2544,7 +2656,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                         bp.media.focus_after_delete = deleted;
                         let interim = if is_steam_skin(ui.ctx()) {
                             bp.media.album.as_ref().filter(|a| !deleted || a.names.len() > 1)
-                                .map_or(media_tab_id(bp.media.tab), |a| steam_tile_id(a.at))
+                                .map_or_else(shot_focus_id, |a| steam_tile_id(a.at))
                         } else { shot_focus_id() };
                         bp.media.pending_focus = Some(interim);
                         restore_focus(&mut bp.focus, interim);
@@ -2827,7 +2939,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     }
 
     if steam_skin {
-        return page_steam(bp, ui, f, id, area, same);
+        return page_steam(bp, ui, f, id, f.view, same);
     }
 
     let mut stage_area = area;
@@ -3102,29 +3214,77 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     f.view.height()
 }
 
-/// SteamOS Game Mode 4-column `316.5×176` Local Media Gallery + Dual-Card List view
-/// with All/Screenshots/Clips filter tabs, crisp `#ffffff` focus rings, `>= 44 px` action pills,
-/// and mandatory local-only read-only VDF disclosure (zero auto-upload, preserving G17.03 / G17.06).
+struct MediaD01Row {
+    label: String,
+    divider_after: bool,
+    enabled: bool,
+    action: MediaD01Action,
+}
+
+#[derive(Clone, Copy)]
+enum MediaD01Action {
+    PickGame(AppId),
+    ToggleShared(bool),
+    SetTab(MediaTab),
+    CycleSort,
+    ToggleViewMode,
+    OpenOptions,
+    PlayVideo,
+    OpenFullscreen,
+    TrimClip,
+    SharePath,
+    DeleteShot,
+    ToggleRecording,
+    SaveRecentClip,
+    Refresh,
+    Cancel,
+}
+
+enum MediaListEntry {
+    DateHeader {
+        rect: Rect,
+        label: String,
+    },
+    GameSubheader {
+        rect: Rect,
+        app_id: Option<AppId>,
+        game_name: String,
+    },
+    Item {
+        row_idx: usize,
+        layout: steam_skin_views::MediaListRowLayout,
+    },
+}
+
+/// SteamOS Game Mode 4-column `316.5×176` (`r=0px`) Local Media Gallery (`y = header_bottom + 16*vs = 56 CSS px`)
+/// + Dual-Card List view with date group headers (`16px fw=800 #67707B`) and game subheaders (`24×24` icon +
+/// `14px fw=500 #67707B`). Zero redundant top/bottom inline control bars: `Select Game (Y)`, `Filters (X)`,
+/// and `Options (Start / F9)` live cleanly in Footer hints + centered `D01` context menu overlays.
 fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: Rect, same: bool) -> f32 {
-    let base_s = super::steam_views_scale(bp, ui, f);
-    let scale = base_s.min(area.height() / 540.0).min(area.width() / 490.0).max(0.1);
-    let (row_pitch, pill_h, pill_gap) = media_action_pill_metrics(scale);
-    let selection_ready = bp.media.selection_ready(same);
-    let has_inspected = selection_ready
+    use super::super::steam_skin::SpPalette;
+
+    let scale = super::steam_views_scale(bp, ui, f);
+    let overlay = bp.media.steam_overlay;
+    let browse = ui.is_enabled() && overlay.is_none() && !bp.media.filter_dropdown_open;
+    let base_ready = same
+        && bp.media.pending.is_none()
+        && !bp.media.has_open_confirm()
+        && bp.media.pending_playback.is_none();
+    let has_inspected = base_ready
         && bp.media.album.as_ref().is_some_and(|a| a.inspected.is_some() && a.at < a.names.len());
     let has_decoded = bp.media.texture.is_some() && has_inspected;
-    let has_entry = selection_ready && bp.media.album.as_ref().is_some_and(|a| a.at < a.names.len());
+    let has_entry = base_ready && bp.media.album.as_ref().is_some_and(|a| a.at < a.names.len());
     let (show_shared, show_share) = frame_controls(same, bp.media.shared, has_inspected);
     let show_play = has_inspected
         && bp.media.album.as_ref().is_some_and(|a| a.current_kind() == Some(MediaKind::Clip));
-    let show_trim = show_play && bp.media.album.as_ref().is_some_and(|a|
-        a.sources.get(a.at) == Some(&EntrySource::Recordings) && a.durations.get(a.at).copied().flatten().is_some());
+    let show_trim = show_play
+        && bp.media.album.as_ref().is_some_and(|a| {
+            a.sources.get(a.at) == Some(&EntrySource::Recordings)
+                && a.durations.get(a.at).copied().flatten().is_some()
+        });
     let show_delete = has_entry
         && !show_shared
         && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
-    if !bp.media.media_modal_open() {
-        screenshot_action_direction(&mut bp.focus, show_share, show_delete);
-    }
     let (rec_active, rec_elapsed_secs) = {
         let mgr = RecordingManager::global()
             .lock()
@@ -3137,29 +3297,30 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         };
         (active, elapsed)
     };
-    let on_clips_tab = bp.media.tab == MediaTab::Clips;
-    let show_rec_controls = same && on_clips_tab;
 
     let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
     // Align with `tb1d1.media.grid` / `tb1d1.media.list`: deep `#0E141B` SteamOS canvas.
-    p.rect_filled(area, egui::CornerRadius::ZERO, super::super::steam_skin::SpPalette::GREYNEUTRAL_2);
+    p.rect_filled(area, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
 
-    let bottom_bar_h = if show_share || show_play || show_trim || show_delete || show_rec_controls {
-        row_pitch + 8.0 * scale
-    } else {
-        0.0
+    let resolve_game_name = |app_id: AppId| -> String {
+        if app_id == 0 {
+            return t!("All Games").to_owned();
+        }
+        f.app
+            .state
+            .app_name(app_id)
+            .or_else(|| {
+                f.app
+                    .local
+                    .games
+                    .iter()
+                    .find(|g| g.app_id == app_id)
+                    .map(|g| g.name.as_str())
+            })
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("App #{app_id}"))
     };
-    let tab_bar_h = pill_h + 10.0 * scale;
-    let notice_bar_h = if rec_active { 32.0 * scale } else { 22.0 * scale };
-    let mut gallery_area = area;
-    gallery_area.max.y = (gallery_area.max.y - bottom_bar_h).max(gallery_area.top() + 180.0 * scale);
-
-    let game_title = f
-        .app
-        .state
-        .app_name(id)
-        .or_else(|| f.app.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.as_str()))
-        .unwrap_or(t!("Screenshots"));
+    let game_title = resolve_game_name(id);
     let total_shots = bp.media.album.as_ref().filter(|_| same).map_or(0, |a| a.names.len());
     let active_idx = bp
         .media
@@ -3167,276 +3328,109 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         .as_ref()
         .map_or(0, |a| a.at.min(a.names.len().saturating_sub(1)));
     let win = page_window(active_idx, total_shots, PAGE_SIZE);
-    let page = bp.media.page_paint(same, id, game_title, win, total_shots);
-    let game_title = page.name.as_str();
+    let page = bp.media.page_paint(same, id, &game_title, win, total_shots);
     let page_items = &page.rows;
 
-    let mut grid_layout = layout_steam_media_stage(gallery_area, page_items.len(), scale);
-    let tab_top = grid_layout.header_rect.bottom() + 8.0 * scale;
-    let notice_top = tab_top + tab_bar_h;
-    let desired_grid_top = notice_top + notice_bar_h + 6.0 * scale;
-    let extra_shift = (desired_grid_top - grid_layout.grid_rect.top()).max(0.0);
-    if extra_shift > 0.0 {
-        grid_layout.grid_rect = grid_layout.grid_rect.translate(vec2(0.0, extra_shift));
-        for tile in &mut grid_layout.tiles {
-            tile.rect = tile.rect.translate(vec2(0.0, extra_shift));
-            tile.local_badge_rect = tile.local_badge_rect.translate(vec2(0.0, extra_shift));
+    let pad_x = (steam_skin_views::MEDIA_GRID_PAD_X_CSS * scale).min(area.width() * 0.12);
+    let view_mode = bp.media.view_mode;
+    let viewport_top = match view_mode {
+        steam_skin_views::MediaViewMode::Grid => {
+            area.top() + steam_skin_views::MEDIA_GRID_TOP_OFFSET_CSS * scale
         }
-        grid_layout.content_height += extra_shift;
-    }
-
-    // Header game/media filter dropdown pill (opens interactive SteamOS filter dropdown).
-    let filter_hit = bp.focus.item(ui, control_id(0), grid_layout.filter_pill_rect, ui.clip_rect(), Place::Page);
-    if filter_hit.focused {
-        bp.focus.hide_ring();
-    }
-    steam_skin_views::paint_filter_dropdown_pill(&p, grid_layout.filter_pill_rect, &page.filter, filter_hit.focused, scale);
-    let mut toggle = false;
-    if filter_hit.activated && !bp.focus.moved {
-        bp.media.filter_dropdown_open = !bp.media.filter_dropdown_open;
-        if bp.media.filter_dropdown_open {
-            restore_focus(&mut bp.focus, filter_dropdown_option_id(0));
-        }
-        ui.ctx().request_repaint();
-    }
-
-    // Sort filter pill + Grid/List toggle pill (>= 44 px tall) placed cleanly beside the game filter pill.
-    let sort_left = grid_layout.filter_pill_rect.right() + 12.0 * scale;
-    let local_badge_w = (72.0 * scale).min((grid_layout.header_rect.width() * 0.2).max(0.0));
-    let badge_rect = Rect::from_min_size(
-        pos2(
-            (grid_layout.header_rect.right() - local_badge_w).max(sort_left),
-            grid_layout.header_rect.center().y - (26.0 * scale) * 0.5,
-        ),
-        vec2(local_badge_w, 26.0 * scale),
-    );
-    let view_toggle_w = (108.0 * scale).min((badge_rect.left() - sort_left - 24.0 * scale).max(0.0));
-    let view_toggle_rect = Rect::from_min_size(
-        pos2(
-            (badge_rect.left() - 12.0 * scale - view_toggle_w).max(sort_left),
-            grid_layout.filter_pill_rect.top(),
-        ),
-        vec2(view_toggle_w, grid_layout.filter_pill_rect.height()),
-    );
-    let sort_max_w = (view_toggle_rect.left() - sort_left - 12.0 * scale).max(0.0);
-    let sort_w = (200.0 * scale).min(sort_max_w);
-    let sort_rect = Rect::from_min_size(
-        pos2(sort_left, grid_layout.filter_pill_rect.top()),
-        vec2(sort_w, grid_layout.filter_pill_rect.height()),
-    );
-    let cycle_sort = if sort_rect.width() > 24.0 {
-        use super::super::steam_skin::SpPalette;
-        let sort_hit = bp.focus.item(ui, control_id(1), sort_rect, ui.clip_rect(), Place::Page);
-        let sr = paint::radius(2.0 * scale);
-        let (sbg, sink) = if sort_hit.focused {
-            bp.focus.hide_ring();
-            (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
-        } else {
-            (SpPalette::GREYNEUTRAL_6, SpPalette::HIGH_EMPHASIS)
-        };
-        p.rect_filled(sort_rect, sr, sbg);
-        if !sort_hit.focused {
-            p.rect_stroke(
-                sort_rect,
-                sr,
-                egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8),
-                egui::StrokeKind::Inside,
-            );
-        }
-        let sort_label = format!("{} · {}", t!("Sort"), bp.media.sort.label());
-        paint::line(
-            &p,
-            sort_rect.center(),
-            Align2::CENTER_CENTER,
-            &sort_label,
-            w::font_semibold(14.0 * scale),
-            sink,
-            (sort_rect.width() - 20.0 * scale).max(1.0),
-        );
-        sort_hit.activated && !bp.focus.moved
-    } else {
-        false
+        steam_skin_views::MediaViewMode::List => area.top() + 3.0 * scale,
     };
-
-    if view_toggle_rect.width() > 32.0 {
-        use super::super::steam_skin::SpPalette;
-        let vt_hit = bp.focus.item(ui, media_view_toggle_id(), view_toggle_rect, ui.clip_rect(), Place::Page);
-        let vr = paint::radius(2.0 * scale);
-        let (vbg, vink) = if vt_hit.focused {
-            bp.focus.hide_ring();
-            (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
-        } else {
-            (SpPalette::GREYNEUTRAL_6, SpPalette::HIGH_EMPHASIS)
-        };
-        p.rect_filled(view_toggle_rect, vr, vbg);
-        if !vt_hit.focused {
-            p.rect_stroke(
-                view_toggle_rect,
-                vr,
-                egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8),
-                egui::StrokeKind::Inside,
-            );
-        }
-        let vt_label = match bp.media.view_mode {
-            steam_skin_views::MediaViewMode::Grid => format!("{}  {}", icons::GRID, t!("Grid")),
-            steam_skin_views::MediaViewMode::List => format!("{}  {}", icons::LIST, t!("List")),
-        };
-        paint::line(
-            &p,
-            view_toggle_rect.center(),
-            Align2::CENTER_CENTER,
-            &vt_label,
-            w::font_semibold(13.5 * scale),
-            vink,
-            (view_toggle_rect.width() - 16.0 * scale).max(1.0),
-        );
-        if vt_hit.activated && !bp.focus.moved {
-            bp.media.view_mode = match bp.media.view_mode {
-                steam_skin_views::MediaViewMode::Grid => steam_skin_views::MediaViewMode::List,
-                steam_skin_views::MediaViewMode::List => steam_skin_views::MediaViewMode::Grid,
-            };
-            bp.media.steam_grid_offset = 0.0;
-            ui.ctx().request_repaint();
-        }
-    }
-
-    // Mandatory local-only badge in header bar.
-    if badge_rect.width() > 8.0 {
-        use super::super::steam_skin::SpPalette;
-        let br = paint::radius(2.0 * scale);
-        p.rect_filled(badge_rect, br, SpPalette::GREYNEUTRAL_6);
-        p.rect_stroke(
-            badge_rect,
-            br,
-            egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8),
-            egui::StrokeKind::Inside,
-        );
-        paint::line(
-            &p,
-            badge_rect.center(),
-            Align2::CENTER_CENTER,
-            LOCAL_ONLY_BADGE_TEXT,
-            w::font_bold(12.0 * scale),
-            SpPalette::HIGH_EMPHASIS,
-            (badge_rect.width() - 8.0 * scale).max(1.0),
-        );
-    }
-
-    // Media kind filter tabs (`GamepadTabbedPage` straight-edge `2px` tabs, >= 44 px tall): All / Screenshots / Game clips.
-    let mut next_tab = same.then(|| bp.media.shoulder_tab(f.lb, f.rb)).flatten();
-    if let Some(tab) = next_tab { restore_focus(&mut bp.focus, media_tab_id(tab)); }
-    {
-        use super::super::steam_skin::SpPalette;
-        let tab_gap = 8.0 * scale;
-        let tab_count = MediaTab::ALL.len();
-        let tab_w = ((grid_layout.header_rect.width() - tab_gap * (tab_count - 1) as f32)
-            / tab_count as f32)
-            .max(0.0);
-        let mut tx = grid_layout.header_rect.left();
-        for tab in MediaTab::ALL {
-            let tab_rect = Rect::from_min_size(pos2(tx, tab_top), vec2(tab_w, pill_h));
-            tx += tab_w + tab_gap;
-            let tab_hit = bp.focus.item(ui, media_tab_id(tab), tab_rect, ui.clip_rect(), Place::Page);
-            let active = bp.media.tab == tab;
-            let tr = paint::radius(2.0 * scale);
-            let (fill, ink) = if tab_hit.focused {
-                bp.focus.hide_ring();
-                (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
-            } else if active {
-                (SpPalette::SURFACE_TRANSLUCENT_15, SpPalette::HIGH_EMPHASIS)
-            } else {
-                (SpPalette::GREYNEUTRAL_6, SpPalette::GREYNEUTRAL_11)
-            };
-            p.rect_filled(tab_rect, tr, fill);
-            if !tab_hit.focused && active {
-                p.line_segment(
-                    [pos2(tab_rect.left(), tab_rect.bottom()), pos2(tab_rect.right(), tab_rect.bottom())],
-                    egui::Stroke::new((2.0 * scale).max(1.5), SpPalette::BLUE_8),
-                );
-            }
-            paint::line(
-                &p,
-                tab_rect.center(),
-                Align2::CENTER_CENTER,
-                tab.label(),
-                w::font_bold(13.0 * scale),
-                ink,
-                (tab_rect.width() - 14.0 * scale).max(1.0),
-            );
-            if tab_hit.activated && !bp.focus.moved && !active {
-                next_tab = Some(tab);
-            }
-        }
-    }
-
-    // Explicit read-only VDF disclosure line, or live Recording Active banner when capturing.
-    if rec_active {
-        let banner_rect = Rect::from_min_size(
-            pos2(grid_layout.header_rect.left(), notice_top + 2.0 * scale),
-            vec2(grid_layout.header_rect.width().max(1.0), (notice_bar_h - 4.0 * scale).max(20.0)),
-        );
-        let br = paint::radius(4.0 * scale);
-        p.rect_filled(banner_rect, br, Color32::from_rgba_unmultiplied(0xd9, 0x41, 0x26, 48));
-        p.rect_stroke(
-            banner_rect,
-            br,
-            egui::Stroke::new(1.0, Color32::from_rgb(0xd9, 0x41, 0x26)),
-            egui::StrokeKind::Inside,
-        );
-        let banner_text = format!(
-            "{}  {} · {}",
-            icons::CIRCLE,
-            t!("Recording active"),
-            recording::format_duration_secs(rec_elapsed_secs.min(u32::MAX as u64) as u32),
-        );
-        paint::line(
-            &p,
-            pos2(banner_rect.left() + 10.0 * scale, banner_rect.center().y),
-            Align2::LEFT_CENTER,
-            &banner_text,
-            w::font_semibold(13.5 * scale),
-            steam_skin_views::STEAM_TEXT_PRIMARY,
-            (banner_rect.width() - 20.0 * scale).max(1.0),
-        );
-    } else {
-        paint::line(
-            &p,
-            pos2(grid_layout.header_rect.left(), notice_top + notice_bar_h * 0.5),
-            Align2::LEFT_CENTER,
-            t!("Local media only (never modifies Steam VDF)"),
-            w::font(13.0 * scale),
-            steam_skin_views::STEAM_TEXT_SECONDARY,
-            grid_layout.header_rect.width().max(1.0),
-        );
-    }
-
-    // Use the same viewport for pixels and pointer hits. Offscreen rows remain
-    // in the D-pad graph, so a move can reveal a real row rather than a fake tile.
     let viewport = Rect::from_min_max(
-        pos2(grid_layout.header_rect.left(), desired_grid_top.min(gallery_area.bottom())),
-        pos2(grid_layout.header_rect.right(), gallery_area.bottom()),
+        pos2(area.left() + pad_x, viewport_top.min(area.bottom())),
+        pos2((area.right() - pad_x).max(area.left() + pad_x), area.bottom()),
     );
     let grid_clip = viewport.intersect(p.clip_rect());
     let grid_p = p.with_clip_rect(grid_clip);
+
     let page_changed = bp.media.steam_grid_window != Some(win);
     if page_changed {
         bp.media.steam_grid_window = Some(win);
         bp.media.steam_grid_offset = 0.0;
     }
     let old_offset = bp.media.steam_grid_offset;
-    let view_mode = bp.media.view_mode;
-    let mut list_layout = (view_mode == steam_skin_views::MediaViewMode::List && !page_items.is_empty())
-        .then(|| steam_skin_views::layout_media_list(viewport, page_items.len(), scale));
+
+    let mut grid_tiles = if view_mode == steam_skin_views::MediaViewMode::Grid && !page_items.is_empty() {
+        steam_skin_views::layout_media_grid_direct(area, page_items.len(), scale)
+    } else {
+        Vec::new()
+    };
+
+    // Build List view timeline interleaved with official date group headers (`16px fw=800 #67707B`)
+    // and game subheaders (`24×24` icon + `14px fw=500 #67707B`).
+    let mut list_entries: Vec<MediaListEntry> = Vec::new();
+    let mut list_item_positions: Vec<usize> = Vec::new();
+    if view_mode == steam_skin_views::MediaViewMode::List && !page_items.is_empty() {
+        let now_unix = recording::now_unix_secs();
+        let row_h = (steam_skin_views::MEDIA_LIST_ROW_HEIGHT_CSS * scale)
+            .max(steam_skin_views::MIN_INTERACTIVE_HEIGHT);
+        let date_h = steam_skin_views::MEDIA_LIST_DATE_HEADER_H_CSS * scale;
+        let game_h = steam_skin_views::MEDIA_LIST_GAME_SUBHEADER_H_CSS * scale;
+        let mut ly = viewport.top();
+        let mut last_date: Option<String> = None;
+        let mut last_game: Option<(Option<AppId>, String)> = None;
+
+        for (row_idx, row) in page_items.iter().enumerate() {
+            let date_label = format_media_date_group(row.modified, now_unix);
+            let item_game = row
+                .app_id
+                .map(&resolve_game_name)
+                .unwrap_or_else(|| row.view.game_name.clone());
+            let date_changed = last_date.as_deref() != Some(date_label.as_str());
+            if date_changed {
+                if last_date.is_some() {
+                    ly += 14.0 * scale;
+                }
+                let rect = Rect::from_min_size(pos2(viewport.left(), ly), vec2(viewport.width(), date_h));
+                list_entries.push(MediaListEntry::DateHeader {
+                    rect,
+                    label: date_label.clone(),
+                });
+                ly = rect.bottom() + 6.0 * scale;
+                last_date = Some(date_label);
+                last_game = None;
+            }
+            if last_game
+                .as_ref()
+                .is_none_or(|(prev_id, prev_name)| *prev_id != row.app_id || prev_name != &item_game)
+            {
+                let rect = Rect::from_min_size(pos2(viewport.left(), ly), vec2(viewport.width(), game_h));
+                list_entries.push(MediaListEntry::GameSubheader {
+                    rect,
+                    app_id: row.app_id,
+                    game_name: item_game.clone(),
+                });
+                ly = rect.bottom() + 6.0 * scale;
+                last_game = Some((row.app_id, item_game));
+            }
+            let container = Rect::from_min_size(pos2(viewport.left(), ly), vec2(viewport.width(), row_h));
+            let layout = steam_skin_views::layout_media_list_single_row(container, scale);
+            list_item_positions.push(list_entries.len());
+            list_entries.push(MediaListEntry::Item { row_idx, layout });
+            ly = container.bottom() + 8.0 * scale;
+        }
+    }
 
     let content_bottom_rel = match view_mode {
-        steam_skin_views::MediaViewMode::Grid => grid_layout.tiles.last().map(|t| t.rect.bottom() - viewport.top()),
-        steam_skin_views::MediaViewMode::List => list_layout.as_ref().and_then(|l| l.rows.last()).map(|r| r.container.bottom() - viewport.top()),
+        steam_skin_views::MediaViewMode::Grid => {
+            grid_tiles.last().map(|t| t.rect.bottom() - viewport.top())
+        }
+        steam_skin_views::MediaViewMode::List => list_entries.last().map(|entry| match entry {
+            MediaListEntry::DateHeader { rect, .. }
+            | MediaListEntry::GameSubheader { rect, .. } => rect.bottom() - viewport.top(),
+            MediaListEntry::Item { layout, .. } => layout.container.bottom() - viewport.top(),
+        }),
     };
     if let Some(content_h) = content_bottom_rel {
-        let allow_scroll = same && !bp.media.filter_dropdown_open;
-        let focused_pos = page_items.iter().enumerate().find(|(_, row)| {
-            bp.focus.current == Some(steam_tile_id(row.index))
-        }).map(|(i, _)| i);
+        let allow_scroll = same && browse;
+        let focused_pos = page_items
+            .iter()
+            .enumerate()
+            .find(|(_, row)| bp.focus.current == Some(steam_tile_id(row.index)))
+            .map(|(i, _)| i);
         let wheel = ui.input(|i| {
             if i.pointer.hover_pos().is_some_and(|pt| grid_clip.contains(pt)) {
                 i.smooth_scroll_delta.y
@@ -3461,31 +3455,44 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             None
         };
         let reveal = reveal_pos.and_then(|pos| match view_mode {
-            steam_skin_views::MediaViewMode::Grid => grid_layout.tiles.get(pos)
+            steam_skin_views::MediaViewMode::Grid => grid_tiles
+                .get(pos)
                 .map(|tile| (tile.rect.top() - viewport.top(), tile.rect.bottom() - viewport.top())),
-            steam_skin_views::MediaViewMode::List => list_layout.as_ref()
-                .and_then(|l| l.rows.get(pos))
-                .map(|r| (r.container.top() - viewport.top(), r.container.bottom() - viewport.top())),
+            steam_skin_views::MediaViewMode::List => list_item_positions
+                .get(pos)
+                .and_then(|&entry_idx| list_entries.get(entry_idx))
+                .and_then(|entry| match entry {
+                    MediaListEntry::Item { layout, .. } => Some((
+                        layout.container.top() - viewport.top(),
+                        layout.container.bottom() - viewport.top(),
+                    )),
+                    _ => None,
+                }),
         });
-        bp.media.steam_grid_offset = steam_grid_scroll(
-            old_offset, viewport.height(), content_h, manual, reveal,
-        );
+        bp.media.steam_grid_offset =
+            steam_grid_scroll(old_offset, viewport.height(), content_h, manual, reveal);
         let shift = vec2(0.0, -bp.media.steam_grid_offset);
         match view_mode {
             steam_skin_views::MediaViewMode::Grid => {
-                for tile in &mut grid_layout.tiles {
+                for tile in &mut grid_tiles {
                     tile.rect = tile.rect.translate(shift);
                     tile.local_badge_rect = tile.local_badge_rect.translate(shift);
                 }
             }
             steam_skin_views::MediaViewMode::List => {
-                if let Some(list) = list_layout.as_mut() {
-                    for row in &mut list.rows {
-                        row.container = row.container.translate(shift);
-                        row.left_card = row.left_card.translate(shift);
-                        row.right_card = row.right_card.translate(shift);
-                        row.thumb_rect = row.thumb_rect.translate(shift);
-                        row.local_badge_rect = row.local_badge_rect.translate(shift);
+                for entry in &mut list_entries {
+                    match entry {
+                        MediaListEntry::DateHeader { rect, .. }
+                        | MediaListEntry::GameSubheader { rect, .. } => {
+                            *rect = rect.translate(shift);
+                        }
+                        MediaListEntry::Item { layout, .. } => {
+                            layout.container = layout.container.translate(shift);
+                            layout.left_card = layout.left_card.translate(shift);
+                            layout.right_card = layout.right_card.translate(shift);
+                            layout.thumb_rect = layout.thumb_rect.translate(shift);
+                            layout.local_badge_rect = layout.local_badge_rect.translate(shift);
+                        }
                     }
                 }
             }
@@ -3498,18 +3505,29 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     }
 
     let mut tile_play_origin: Option<Id> = None;
+    let mut open_options_for_tile: Option<usize> = None;
     if !page_items.is_empty() {
         match view_mode {
             steam_skin_views::MediaViewMode::Grid => {
-                for (tile, row) in grid_layout.tiles.iter().zip(page_items) {
+                for (tile, row) in grid_tiles.iter().zip(page_items) {
                     let abs_idx = row.index;
                     let tile_id = steam_tile_id(abs_idx);
-                    if abs_idx == active_idx {
+                    if browse && abs_idx == active_idx {
                         bp.preferred = Some(tile_id);
                     }
-                    let tile_hit = bp.focus.item(ui, tile_id, tile.rect, grid_clip, Place::Page);
+                    let tile_hit = shelf_hit(browse, || {
+                        bp.focus.item(ui, tile_id, tile.rect, grid_clip, Place::Page)
+                    });
                     if tile_hit.focused {
                         bp.focus.hide_ring();
+                    }
+                    if browse
+                        && tile_hit
+                            .response
+                            .as_ref()
+                            .is_some_and(egui::Response::secondary_clicked)
+                    {
+                        open_options_for_tile = Some(abs_idx);
                     }
                     let tex = (abs_idx == active_idx)
                         .then(|| bp.media.texture.as_ref().map(|t| (t.id(), t.size())))
@@ -3523,16 +3541,22 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                         tile_hit.focused,
                         scale,
                     );
-                    if abs_idx == active_idx && selection_ready && tex.is_none()
+                    if abs_idx == active_idx
+                        && base_ready
+                        && tex.is_none()
                         && (has_inspected || bp.media.shot_error.is_some())
                     {
                         paint::line(
-                            &grid_p, tile.rect.center(), Align2::CENTER_CENTER, t!("Preview unavailable"),
-                            w::font(14.0 * scale), steam_skin_views::STEAM_TEXT_SECONDARY,
+                            &grid_p,
+                            tile.rect.center(),
+                            Align2::CENTER_CENTER,
+                            t!("Preview unavailable"),
+                            w::font(14.0 * scale),
+                            steam_skin_views::STEAM_TEXT_SECONDARY,
                             (tile.rect.width() - 16.0 * scale).max(1.0),
                         );
                     }
-                    if bp.media.selection_ready(same) && tile_hit.activated && !bp.focus.moved {
+                    if browse && bp.media.selection_ready(same) && tile_hit.activated && !bp.focus.moved {
                         if abs_idx == active_idx && show_play {
                             tile_play_origin = Some(tile_id);
                         } else if abs_idx == active_idx && has_decoded {
@@ -3546,38 +3570,76 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                 }
             }
             steam_skin_views::MediaViewMode::List => {
-                if let Some(list) = list_layout.as_ref() {
-                    for (list_row, row) in list.rows.iter().zip(page_items) {
-                        let abs_idx = row.index;
-                        let tile_id = steam_tile_id(abs_idx);
-                        if abs_idx == active_idx {
-                            bp.preferred = Some(tile_id);
+                for entry in &list_entries {
+                    match entry {
+                        MediaListEntry::DateHeader { rect, label } => {
+                            if rect.intersects(grid_clip) {
+                                steam_skin_views::paint_media_list_date_header(&grid_p, *rect, label, scale);
+                            }
                         }
-                        let tile_hit = bp.focus.item(ui, tile_id, list_row.container, grid_clip, Place::Page);
-                        if tile_hit.focused {
-                            bp.focus.hide_ring();
+                        MediaListEntry::GameSubheader {
+                            rect,
+                            app_id,
+                            game_name,
+                        } => {
+                            if rect.intersects(grid_clip) {
+                                steam_skin_views::paint_media_list_game_subheader(
+                                    ui,
+                                    &grid_p,
+                                    *rect,
+                                    *app_id,
+                                    game_name,
+                                    scale,
+                                );
+                            }
                         }
-                        let tex = (abs_idx == active_idx)
-                            .then(|| bp.media.texture.as_ref().map(|t| (t.id(), t.size())))
-                            .flatten();
-                        steam_skin_views::paint_media_list_row(
-                            &grid_p,
-                            list_row,
-                            &row.view,
-                            tex,
-                            abs_idx == active_idx,
-                            tile_hit.focused,
-                            scale,
-                        );
-                        if bp.media.selection_ready(same) && tile_hit.activated && !bp.focus.moved {
-                            if abs_idx == active_idx && show_play {
-                                tile_play_origin = Some(tile_id);
-                            } else if abs_idx == active_idx && has_decoded {
-                                bp.media.open_fullscreen(&mut bp.focus, tile_id);
-                                ui.ctx().request_repaint();
-                                return f.view.height();
-                            } else {
-                                bp.media.select_index = Some(abs_idx);
+                        MediaListEntry::Item { row_idx, layout } => {
+                            let row = &page_items[*row_idx];
+                            let abs_idx = row.index;
+                            let tile_id = steam_tile_id(abs_idx);
+                            if browse && abs_idx == active_idx {
+                                bp.preferred = Some(tile_id);
+                            }
+                            let tile_hit = shelf_hit(browse, || {
+                                bp.focus.item(ui, tile_id, layout.container, grid_clip, Place::Page)
+                            });
+                            if tile_hit.focused {
+                                bp.focus.hide_ring();
+                            }
+                            if browse
+                                && tile_hit
+                                    .response
+                                    .as_ref()
+                                    .is_some_and(egui::Response::secondary_clicked)
+                            {
+                                open_options_for_tile = Some(abs_idx);
+                            }
+                            let tex = (abs_idx == active_idx)
+                                .then(|| bp.media.texture.as_ref().map(|t| (t.id(), t.size())))
+                                .flatten();
+                            steam_skin_views::paint_media_list_row(
+                                &grid_p,
+                                layout,
+                                &row.view,
+                                tex,
+                                abs_idx == active_idx,
+                                tile_hit.focused,
+                                scale,
+                            );
+                            if browse
+                                && bp.media.selection_ready(same)
+                                && tile_hit.activated
+                                && !bp.focus.moved
+                            {
+                                if abs_idx == active_idx && show_play {
+                                    tile_play_origin = Some(tile_id);
+                                } else if abs_idx == active_idx && has_decoded {
+                                    bp.media.open_fullscreen(&mut bp.focus, tile_id);
+                                    ui.ctx().request_repaint();
+                                    return f.view.height();
+                                } else {
+                                    bp.media.select_index = Some(abs_idx);
+                                }
                             }
                         }
                     }
@@ -3586,17 +3648,22 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         }
     } else {
         let shot_id = shot_focus_id();
-        bp.preferred = Some(shot_id);
+        if browse {
+            bp.preferred = Some(shot_id);
+        }
         let empty_rect = viewport;
-        let empty_hit = bp.focus.item(ui, shot_id, empty_rect, grid_clip, Place::Page);
-        let show_loading_grid =
-            use_steam_media_loading_grid(same, bp.media.pending.is_some(), bp.media.failed, bp.media.shot_error);
+        let empty_hit = shelf_hit(browse, || {
+            bp.focus.item(ui, shot_id, empty_rect, grid_clip, Place::Page)
+        });
+        let show_loading_grid = use_steam_media_loading_grid(
+            same,
+            bp.media.pending.is_some(),
+            bp.media.failed,
+            bp.media.shot_error,
+        );
         if show_loading_grid {
             steam_skin_views::paint_media_loading_grid(&p, empty_rect, empty_hit.focused);
         } else {
-            // Keep the genuine empty, unreadable and failed states distinct
-            // from a loading screen. Do not introduce stand-in items or IDs.
-            use super::super::steam_skin::SpPalette;
             p.rect_filled(empty_rect, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
             p.rect_stroke(
                 empty_rect,
@@ -3611,11 +3678,14 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         if empty_hit.focused {
             bp.focus.hide_ring();
         }
-        if same && empty_hit.activated && !bp.focus.moved && (bp.media.failed || bp.media.shot_error.is_some()) {
+        if browse && same && empty_hit.activated && !bp.focus.moved && (bp.media.failed || bp.media.shot_error.is_some()) {
             bp.media.refresh = true;
         }
         let text = steam_media_empty_message(
-            bp.media.tab, show_loading_grid, bp.media.failed, bp.media.shot_error,
+            bp.media.tab,
+            show_loading_grid,
+            bp.media.failed,
+            bp.media.shot_error,
         );
         paint::line(
             &p,
@@ -3628,58 +3698,413 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         );
     }
 
-    // Bottom action pills (>= 44 px tall): Game Recording controls, Play video, Trim clip, Share path, Delete.
+    let mut toggle = false;
+    let mut cycle_sort = false;
+    let mut next_tab = if browse && same {
+        bp.media.shoulder_tab(f.lb, f.rb)
+    } else {
+        None
+    };
     let mut share_req = false;
     let mut play_req = tile_play_origin.is_some();
     let mut trim_req = false;
     let mut delete_req = false;
     let mut rec_toggle_req = false;
     let mut rec_save_clip_req = false;
-    let show_save_clip = show_rec_controls && rec_active;
-    if show_share || show_play || show_trim || show_delete || show_rec_controls {
-        let count = usize::from(show_rec_controls)
-            + usize::from(show_save_clip)
-            + usize::from(show_play)
-            + usize::from(show_trim)
-            + usize::from(show_share)
-            + usize::from(show_delete);
-        let bar_y = gallery_area.bottom() + pill_gap * 0.5 + 4.0 * scale;
-        let btn_gap = 12.0 * scale;
-        let total_w = grid_layout.header_rect.width();
-        let btn_w = ((total_w - btn_gap * (count.saturating_sub(1)) as f32) / count as f32).max(0.0);
-        let mut bx = grid_layout.header_rect.left();
-        use super::super::steam_ui::primitives::{SpButtonKind, sp_button};
-        let mut steam_action = |bp: &mut BigPicture, id_idx: usize, label: &str, kind: SpButtonKind| {
-            let rect = Rect::from_min_size(pos2(bx, bar_y), vec2(btn_w, pill_h));
-            bx += btn_w + btn_gap;
-            let hit = sp_button(ui, &mut bp.focus, control_id(id_idx), rect, ui.clip_rect(), None, label, kind, None, scale);
-            hit.activated && !bp.focus.moved
+    let mut open_fullscreen_req = false;
+
+    // Footer & gamepad/keyboard overlay triggers:
+    // Y -> Select Game (D01), X -> Filter/Sort/Tab/Grid-List (D01), Start/F9/Right-Click -> Options (D01).
+    let f9_pressed = browse && ui.input(|i| i.key_pressed(egui::Key::F9));
+    if let Some(idx) = open_options_for_tile {
+        if idx != active_idx {
+            bp.media.select_index = Some(idx);
+        }
+        bp.media.open_steam_overlay(&mut bp.focus, SteamMediaOverlay::Options);
+        ui.ctx().request_repaint();
+    } else if browse && same && !bp.focus.moved {
+        if f.start || f9_pressed {
+            bp.media.open_steam_overlay(&mut bp.focus, SteamMediaOverlay::Options);
+            ui.ctx().request_repaint();
+        } else if f.y {
+            bp.media.open_steam_overlay(&mut bp.focus, SteamMediaOverlay::SelectGame);
+            ui.ctx().request_repaint();
+        } else if f.x {
+            bp.media.open_steam_overlay(&mut bp.focus, SteamMediaOverlay::Filter);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    if browse && same && f.lt {
+        bp.media.page_step = -1;
+    } else if browse && same && f.rt {
+        bp.media.page_step = 1;
+    }
+
+    // Centered `D01` context menu overlays for Select Game (Y), Filter (X), and Options (Start).
+    if let Some(active_overlay) = bp.media.steam_overlay {
+        let mut rows: Vec<MediaD01Row> = Vec::new();
+        let caption = match active_overlay {
+            SteamMediaOverlay::SelectGame => {
+                rows.push(MediaD01Row {
+                    label: if id == 0 {
+                        format!("{}  {}", icons::CHECK, t!("All Games"))
+                    } else {
+                        t!("All Games").to_owned()
+                    },
+                    divider_after: true,
+                    enabled: true,
+                    action: MediaD01Action::PickGame(0),
+                });
+                let mut candidates: Vec<(AppId, String)> = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                if id != 0 && seen.insert(id) {
+                    candidates.push((id, resolve_game_name(id)));
+                }
+                for g in &f.app.local.games {
+                    if g.app_id != 0 && seen.insert(g.app_id) {
+                        candidates.push((g.app_id, g.name.clone()));
+                    }
+                }
+                if let Some(apps) = &f.app.state.apps {
+                    for app in apps.values() {
+                        if !app.is_dlc() && app.app_id != 0 && seen.insert(app.app_id) {
+                            candidates.push((app.app_id, app.name.clone()));
+                        }
+                    }
+                }
+                candidates.sort_by(|a, b| {
+                    (b.0 == id)
+                        .cmp(&(a.0 == id))
+                        .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+                });
+                candidates.truncate(8);
+                let has_shared = can_choose_shared_source(id);
+                let last_idx = candidates.len().saturating_sub(1);
+                for (i, (gid, gname)) in candidates.into_iter().enumerate() {
+                    let selected = gid == id && !show_shared;
+                    rows.push(MediaD01Row {
+                        label: if selected {
+                            format!("{}  {gname}", icons::CHECK)
+                        } else {
+                            gname
+                        },
+                        divider_after: i == last_idx && !has_shared,
+                        enabled: true,
+                        action: MediaD01Action::PickGame(gid),
+                    });
+                }
+                if has_shared {
+                    rows.push(MediaD01Row {
+                        label: if show_shared {
+                            format!("{}  {}", icons::CHECK, t!("Shared local screenshots"))
+                        } else {
+                            t!("Shared local screenshots").to_owned()
+                        },
+                        divider_after: true,
+                        enabled: true,
+                        action: MediaD01Action::ToggleShared(!show_shared),
+                    });
+                }
+                rows.push(MediaD01Row {
+                    label: t!("Cancel").to_owned(),
+                    divider_after: false,
+                    enabled: true,
+                    action: MediaD01Action::Cancel,
+                });
+                t!("Games").to_owned()
+            }
+            SteamMediaOverlay::Filter => {
+                for (i, tab) in MediaTab::ALL.into_iter().enumerate() {
+                    let selected = bp.media.tab == tab;
+                    rows.push(MediaD01Row {
+                        label: if selected {
+                            format!("{}  {}", icons::CHECK, tab.label())
+                        } else {
+                            tab.label().to_owned()
+                        },
+                        divider_after: i + 1 == MediaTab::ALL.len(),
+                        enabled: true,
+                        action: MediaD01Action::SetTab(tab),
+                    });
+                }
+                rows.push(MediaD01Row {
+                    label: format!("{} · {}", t!("Sort"), bp.media.sort.label()),
+                    divider_after: false,
+                    enabled: true,
+                    action: MediaD01Action::CycleSort,
+                });
+                let view_label = match bp.media.view_mode {
+                    steam_skin_views::MediaViewMode::Grid => {
+                        format!("{} · {}", t!("View"), t!("Grid"))
+                    }
+                    steam_skin_views::MediaViewMode::List => {
+                        format!("{} · {}", t!("View"), t!("List"))
+                    }
+                };
+                rows.push(MediaD01Row {
+                    label: view_label,
+                    divider_after: true,
+                    enabled: true,
+                    action: MediaD01Action::ToggleViewMode,
+                });
+                rows.push(MediaD01Row {
+                    label: t!("Options").to_owned(),
+                    divider_after: false,
+                    enabled: true,
+                    action: MediaD01Action::OpenOptions,
+                });
+                rows.push(MediaD01Row {
+                    label: t!("Cancel").to_owned(),
+                    divider_after: false,
+                    enabled: true,
+                    action: MediaD01Action::Cancel,
+                });
+                format!("{} · {}", t!("Filters"), LOCAL_ONLY_BADGE_TEXT)
+            }
+            SteamMediaOverlay::Options => {
+                if show_play {
+                    rows.push(MediaD01Row {
+                        label: t!("Play video").to_owned(),
+                        divider_after: false,
+                        enabled: true,
+                        action: MediaD01Action::PlayVideo,
+                    });
+                } else if has_decoded {
+                    rows.push(MediaD01Row {
+                        label: t!("Full screen").to_owned(),
+                        divider_after: false,
+                        enabled: true,
+                        action: MediaD01Action::OpenFullscreen,
+                    });
+                }
+                if show_trim {
+                    rows.push(MediaD01Row {
+                        label: t!("Trim clip").to_owned(),
+                        divider_after: false,
+                        enabled: true,
+                        action: MediaD01Action::TrimClip,
+                    });
+                }
+                if show_share {
+                    rows.push(MediaD01Row {
+                        label: t!("Share screenshot path").to_owned(),
+                        divider_after: false,
+                        enabled: true,
+                        action: MediaD01Action::SharePath,
+                    });
+                }
+                if show_delete {
+                    rows.push(MediaD01Row {
+                        label: t!("Delete screenshot").to_owned(),
+                        divider_after: false,
+                        enabled: true,
+                        action: MediaD01Action::DeleteShot,
+                    });
+                }
+                if let Some(last) = rows.last_mut() {
+                    last.divider_after = true;
+                }
+                if same {
+                    let rec_label = if rec_active {
+                        format!(
+                            "{} ({})",
+                            t!("Stop recording"),
+                            recording::format_duration_secs(rec_elapsed_secs.min(u32::MAX as u64) as u32)
+                        )
+                    } else {
+                        t!("Start recording").to_owned()
+                    };
+                    rows.push(MediaD01Row {
+                        label: rec_label,
+                        divider_after: false,
+                        enabled: true,
+                        action: MediaD01Action::ToggleRecording,
+                    });
+                    if rec_active {
+                        rows.push(MediaD01Row {
+                            label: t!("Save 30s clip").to_owned(),
+                            divider_after: false,
+                            enabled: true,
+                            action: MediaD01Action::SaveRecentClip,
+                        });
+                    }
+                    rows.push(MediaD01Row {
+                        label: t!("Refresh").to_owned(),
+                        divider_after: true,
+                        enabled: true,
+                        action: MediaD01Action::Refresh,
+                    });
+                }
+                rows.push(MediaD01Row {
+                    label: t!("Cancel").to_owned(),
+                    divider_after: false,
+                    enabled: true,
+                    action: MediaD01Action::Cancel,
+                });
+                let item_name = bp
+                    .media
+                    .album
+                    .as_ref()
+                    .filter(|a| same && a.at < a.names.len() && !a.label.is_empty())
+                    .map(|a| a.label.as_str())
+                    .unwrap_or(&game_title);
+                format!("{item_name} · {LOCAL_ONLY_BADGE_TEXT}")
+            }
         };
-        if show_rec_controls {
-            let rec_label = if rec_active {
-                t!("Stop recording")
-            } else {
-                t!("Start recording")
-            };
-            let rec_kind = if rec_active { SpButtonKind::Danger } else { SpButtonKind::InstallBlue };
-            rec_toggle_req = steam_action(bp, 6, rec_label, rec_kind);
+
+        let screen = ui.max_rect();
+        let row_h = (super::super::steam_skin::SpMetrics::FIELD_ROW_HEIGHT * scale)
+            .max(paint::MIN_HIT_TARGET_PX);
+        let div_h = (2.0 * scale).max(1.0);
+        let div_count = rows.iter().filter(|r| r.divider_after).count();
+        let menu_w = (320.0 * scale).min((screen.width() - 32.0 * scale).max(200.0));
+        let header_h = 40.0 * scale;
+        let max_body_h = (screen.height() - 80.0 * scale - header_h).max(row_h);
+        let raw_body_h = row_h * rows.len() as f32 + div_h * div_count as f32;
+        let card_h = (header_h + raw_body_h.min(max_body_h)).min(screen.height() - 32.0 * scale);
+        let card = Rect::from_center_size(screen.center(), vec2(menu_w, card_h));
+        let chrome = zoo::paint_d01_modal_shell(ui, screen, card, 1.0, scale, ui.is_enabled());
+        let mp = ui.painter().with_clip_rect(card.intersect(screen));
+        let head_r = Rect::from_min_size(card.min, vec2(card.width(), header_h));
+        mp.rect_filled(head_r, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_4);
+        paint::line(
+            &mp,
+            pos2(head_r.left() + zoo::CONTEXT_MENU_PAD_CSS * scale, head_r.center().y),
+            Align2::LEFT_CENTER,
+            &caption,
+            w::font_semibold(14.5 * scale),
+            SpPalette::FIELD_LABEL,
+            (head_r.width() - zoo::CONTEXT_MENU_PAD_CSS * 2.0 * scale).max(1.0),
+        );
+        mp.rect_filled(
+            Rect::from_min_size(pos2(card.left(), head_r.bottom()), vec2(card.width(), div_h)),
+            egui::CornerRadius::ZERO,
+            Color32::BLACK,
+        );
+
+        let mut my = head_r.bottom() + div_h;
+        let mut chosen: Option<MediaD01Action> = None;
+        let high_contrast = super::is_high_contrast(f);
+        for (idx, row) in rows.iter().enumerate() {
+            let rid = steam_overlay_row_id(active_overlay, idx);
+            if idx == 0 {
+                bp.preferred = Some(rid);
+            }
+            let r = Rect::from_min_size(pos2(card.left(), my), vec2(card.width(), row_h));
+            let hit = bp.focus.item(ui, rid, r, card.intersect(screen), Place::Page);
+            if hit.focused {
+                bp.focus.hide_ring();
+            }
+            zoo::paint_context_menu_row(
+                &mp,
+                r,
+                &row.label,
+                hit.focused,
+                row.enabled,
+                high_contrast,
+                scale,
+            );
+            if row.enabled && hit.activated && !bp.focus.moved {
+                chosen = Some(row.action);
+            }
+            my = r.bottom();
+            if row.divider_after {
+                mp.rect_filled(
+                    Rect::from_min_size(pos2(card.left(), my), vec2(card.width(), div_h)),
+                    egui::CornerRadius::ZERO,
+                    Color32::BLACK,
+                );
+                my += div_h;
+            }
         }
-        if show_save_clip {
-            rec_save_clip_req = steam_action(bp, 7, t!("Save 30s clip"), SpButtonKind::Neutral);
+
+        if chrome.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            bp.media.close_steam_overlay(&mut bp.focus);
+            ui.ctx().request_repaint();
+        } else if let Some(action) = chosen {
+            match action {
+                MediaD01Action::PickGame(target_id) => {
+                    bp.media.close_steam_overlay(&mut bp.focus);
+                    if target_id != id {
+                        bp.replace_top(Page::Media(target_id), f.now);
+                        ui.ctx().request_repaint();
+                        return f.view.height();
+                    } else if show_shared {
+                        toggle = true;
+                    }
+                }
+                MediaD01Action::ToggleShared(want_shared) => {
+                    bp.media.close_steam_overlay(&mut bp.focus);
+                    if want_shared != show_shared {
+                        toggle = true;
+                    }
+                }
+                MediaD01Action::SetTab(tab) => {
+                    bp.media.close_steam_overlay(&mut bp.focus);
+                    if tab != bp.media.tab {
+                        next_tab = Some(tab);
+                    }
+                }
+                MediaD01Action::CycleSort => {
+                    cycle_sort = true;
+                }
+                MediaD01Action::ToggleViewMode => {
+                    bp.media.view_mode = match bp.media.view_mode {
+                        steam_skin_views::MediaViewMode::Grid => steam_skin_views::MediaViewMode::List,
+                        steam_skin_views::MediaViewMode::List => steam_skin_views::MediaViewMode::Grid,
+                    };
+                    bp.media.steam_grid_offset = 0.0;
+                    bp.media.close_steam_overlay(&mut bp.focus);
+                }
+                MediaD01Action::OpenOptions => {
+                    bp.media.open_steam_overlay(&mut bp.focus, SteamMediaOverlay::Options);
+                }
+                MediaD01Action::PlayVideo => {
+                    bp.media.close_steam_overlay(&mut bp.focus);
+                    play_req = true;
+                    tile_play_origin = Some(steam_tile_id(active_idx));
+                }
+                MediaD01Action::OpenFullscreen => {
+                    bp.media.close_steam_overlay(&mut bp.focus);
+                    open_fullscreen_req = true;
+                }
+                MediaD01Action::TrimClip => {
+                    bp.media.close_steam_overlay(&mut bp.focus);
+                    trim_req = true;
+                }
+                MediaD01Action::SharePath => {
+                    bp.media.close_steam_overlay(&mut bp.focus);
+                    share_req = true;
+                }
+                MediaD01Action::DeleteShot => {
+                    bp.media.close_steam_overlay(&mut bp.focus);
+                    delete_req = true;
+                }
+                MediaD01Action::ToggleRecording => {
+                    bp.media.close_steam_overlay(&mut bp.focus);
+                    rec_toggle_req = true;
+                }
+                MediaD01Action::SaveRecentClip => {
+                    bp.media.close_steam_overlay(&mut bp.focus);
+                    rec_save_clip_req = true;
+                }
+                MediaD01Action::Refresh => {
+                    bp.media.close_steam_overlay(&mut bp.focus);
+                    bp.media.refresh = true;
+                }
+                MediaD01Action::Cancel => {
+                    bp.media.close_steam_overlay(&mut bp.focus);
+                }
+            }
+            ui.ctx().request_repaint();
         }
-        if show_play && steam_action(bp, 8, t!("Play video"), SpButtonKind::InstallBlue) {
-            play_req = true;
-            tile_play_origin = Some(clip_play_action_id());
-        }
-        if show_trim {
-            trim_req = steam_action(bp, 5, t!("Trim clip"), SpButtonKind::Neutral);
-        }
-        if show_share {
-            share_req = steam_action(bp, 2, t!("Share screenshot path"), SpButtonKind::Neutral);
-        }
-        if show_delete {
-            delete_req = steam_action(bp, 3, t!("Delete screenshot"), SpButtonKind::Danger);
-        }
+    }
+
+    if open_fullscreen_req && has_decoded {
+        bp.media.open_fullscreen(&mut bp.focus, steam_tile_id(active_idx));
+        ui.ctx().request_repaint();
+        return f.view.height();
     }
 
     if rec_toggle_req {
@@ -3719,18 +4144,29 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         && bp.media.page_step == 0
         && let Some(source_path) = bp.media.album.as_ref().and_then(Album::current_local_path)
     {
-        let return_focus = tile_play_origin.unwrap_or_else(clip_play_action_id);
+        let return_focus = tile_play_origin.unwrap_or_else(|| steam_tile_id(active_idx));
         bp.media.start_playback(return_focus, source_path, f, ui.ctx());
     }
 
-    if trim_req && bp.media.selection_ready(same) && !toggle && !cycle_sort
-        && next_tab.is_none() && bp.media.step == 0 && bp.media.page_step == 0
+    if trim_req
+        && bp.media.selection_ready(same)
+        && !toggle
+        && !cycle_sort
+        && next_tab.is_none()
+        && bp.media.step == 0
+        && bp.media.page_step == 0
     {
         let pending_trim = bp.media.album.as_ref().and_then(|album| {
             let source_path = album.current_local_path()?;
             let size_bytes = album.current_size_bytes().unwrap_or(0);
             let duration = album.durations.get(album.at).copied().flatten()?;
-            TrimModalState::open(source_path, album.label.clone(), size_bytes, duration, clip_trim_action_id())
+            TrimModalState::open(
+                source_path,
+                album.label.clone(),
+                size_bytes,
+                duration,
+                steam_tile_id(active_idx),
+            )
         });
         if let Some(trim_state) = pending_trim {
             bp.media.begin_trim(&mut bp.focus, trim_state);
@@ -3739,24 +4175,19 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         }
     }
 
-    if same && f.lt {
-        bp.media.page_step = -1;
-    } else if same && f.rt {
-        bp.media.page_step = 1;
-    }
-    if same && f.y && !bp.focus.moved {
-        bp.media.refresh = true;
-    }
-
-    if bp.media.selection_ready(same) && !toggle && !cycle_sort
-        && next_tab.is_none() && bp.media.step == 0 && bp.media.page_step == 0
+    if bp.media.selection_ready(same)
+        && !toggle
+        && !cycle_sort
+        && next_tab.is_none()
+        && bp.media.step == 0
+        && bp.media.page_step == 0
     {
         let owner = f.app.state.steam_id;
         let shared = bp.media.shared;
         let requested = if share_req {
-            Some((ConfirmKind::Share, control_id(2)))
+            Some((ConfirmKind::Share, steam_tile_id(active_idx)))
         } else if delete_req {
-            Some((ConfirmKind::Delete, control_id(3)))
+            Some((ConfirmKind::Delete, steam_tile_id(active_idx)))
         } else {
             None
         };
@@ -3764,7 +4195,18 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             let pending_confirm = bp.media.album.as_ref().and_then(|album| {
                 let name = album.names.get(album.at)?.clone();
                 let local_path = album.current_local_path().map(|p| display_local_path(&p));
-                ConfirmState::open(kind, owner, id, shared, name, album.label.clone(), local_path, album.selected_id, album.inspected, origin)
+                ConfirmState::open(
+                    kind,
+                    owner,
+                    id,
+                    shared,
+                    name,
+                    album.label.clone(),
+                    local_path,
+                    album.selected_id,
+                    album.inspected,
+                    origin,
+                )
             });
             if let Some(confirm) = pending_confirm {
                 bp.media.begin_confirm(&mut bp.focus, confirm);
@@ -3773,89 +4215,6 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             } else {
                 bp.media.refresh = true;
                 f.app.toast(f.now, t!("Unable to load local screenshots"), "");
-            }
-        }
-    }
-
-    // Interactive Media Filter Dropdown overlay rendered above grid tiles.
-    if bp.media.filter_dropdown_open {
-        let options: [(&str, bool, Option<bool>, Option<MediaTab>); 5] = [
-            (game_title, !show_shared, Some(false), None),
-            (t!("Shared local screenshots"), show_shared, Some(true), None),
-            (MediaTab::All.label(), bp.media.tab == MediaTab::All, None, Some(MediaTab::All)),
-            (MediaTab::Screenshots.label(), bp.media.tab == MediaTab::Screenshots, None, Some(MediaTab::Screenshots)),
-            (MediaTab::Clips.label(), bp.media.tab == MediaTab::Clips, None, Some(MediaTab::Clips)),
-        ];
-        // The global gallery never has a legacy shared provider. Keep option
-        // IDs stable, but do not expose a row that cannot change the source.
-        let has_shared = can_choose_shared_source(id);
-        let rows = steam_skin_views::layout_media_filter_dropdown(
-            grid_layout.filter_pill_rect,
-            options.len() - usize::from(!has_shared),
-            gallery_area,
-            scale,
-        );
-        if let (Some(first_r), Some(last_r)) = (rows.first(), rows.last()) {
-            use super::super::steam_skin::SpPalette;
-            let panel_rect = Rect::from_min_max(first_r.min, last_r.max);
-            p.rect_filled(panel_rect, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
-            p.rect_stroke(
-                panel_rect,
-                egui::CornerRadius::ZERO,
-                egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8),
-                egui::StrokeKind::Inside,
-            );
-            for ((idx, (label, selected, target_shared, target_tab)), row_rect) in
-                options.into_iter().enumerate().filter(|(idx, _)| has_shared || *idx != 1).zip(rows)
-            {
-                let opt_id = filter_dropdown_option_id(idx);
-                let hit = bp.focus.item(ui, opt_id, row_rect, ui.clip_rect(), Place::Page);
-                let (fill, ink) = if hit.focused {
-                    (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
-                } else if selected {
-                    (SpPalette::SURFACE_TRANSLUCENT_15, SpPalette::HIGH_EMPHASIS)
-                } else {
-                    (Color32::TRANSPARENT, SpPalette::GREYNEUTRAL_12)
-                };
-                if fill != Color32::TRANSPARENT {
-                    p.rect_filled(row_rect, egui::CornerRadius::ZERO, fill);
-                }
-                if hit.focused {
-                    bp.focus.hide_ring();
-                }
-                let text = if selected {
-                    format!("{}  {label}", icons::CHECK)
-                } else {
-                    label.to_owned()
-                };
-                paint::line(
-                    &p,
-                    pos2(row_rect.left() + 12.0 * scale, row_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    &text,
-                    if selected || hit.focused {
-                        w::font_semibold(14.0 * scale)
-                    } else {
-                        w::font(14.0 * scale)
-                    },
-                    ink,
-                    (row_rect.width() - 24.0 * scale).max(1.0),
-                );
-                if hit.activated && !bp.focus.moved {
-                    if let Some(want_shared) = target_shared
-                        && want_shared != show_shared
-                    {
-                        toggle = true;
-                    }
-                    if let Some(want_tab) = target_tab
-                        && want_tab != bp.media.tab
-                    {
-                        next_tab = Some(want_tab);
-                    }
-                    bp.media.filter_dropdown_open = false;
-                    restore_focus(&mut bp.focus, control_id(0));
-                    ui.ctx().request_repaint();
-                }
             }
         }
     }
@@ -4414,6 +4773,7 @@ mod tests {
         let all_views = build_steam_media_items(
             &all_album,
             "Counter-Strike 2",
+            730,
             page_window(0, all_album.names.len(), PAGE_SIZE),
             MediaTab::All,
         );
@@ -4427,6 +4787,7 @@ mod tests {
         let shot_views = build_steam_media_items(
             &all_album,
             "Counter-Strike 2",
+            730,
             page_window(0, all_album.names.len(), PAGE_SIZE),
             MediaTab::Screenshots,
         );
@@ -4442,6 +4803,7 @@ mod tests {
         let clip_views = build_steam_media_items(
             &all_album,
             "Counter-Strike 2",
+            730,
             page_window(0, all_album.names.len(), PAGE_SIZE),
             MediaTab::Clips,
         );
@@ -4493,7 +4855,7 @@ mod tests {
         assert_eq!(album.names.len(), 1);
         let mut unbound = album.clone();
         unbound.sources.clear();
-        assert!(build_steam_media_items(&unbound, "Fixture", page_window(0, 1, PAGE_SIZE), MediaTab::All).is_empty());
+        assert!(build_steam_media_items(&unbound, "Fixture", 730, page_window(0, 1, PAGE_SIZE), MediaTab::All).is_empty());
         std::fs::remove_file(file).unwrap();
         assert!(matches!(album.load_current_with(|_, _| panic!("no thumbnail")), Some(Err(ShotError::Missing))));
         assert!(album.names.is_empty());
@@ -4576,7 +4938,7 @@ mod tests {
         let mut album = scan(&root, 42, 730, false, SortOrder::Newest).unwrap().unwrap();
         let meta = std::fs::symlink_metadata(&shot_path).unwrap();
         album.inspected = stamp(&meta);
-        let items = build_steam_media_items(&album, "Counter-Strike 2", page_window(0, 1, PAGE_SIZE), MediaTab::All);
+        let items = build_steam_media_items(&album, "Counter-Strike 2", 730, page_window(0, 1, PAGE_SIZE), MediaTab::All);
         assert_eq!(items.len(), 1);
         assert!(items[0].view.local_only);
         assert_eq!(items[0].view.game_name, "Counter-Strike 2");
@@ -5267,5 +5629,31 @@ mod tests {
         assert!(gallery.dismiss_active_dialog_or_fullscreen());
         assert!(!gallery.filter_dropdown_open);
         assert_eq!(gallery.pending_focus, Some(control_id(0)));
+    }
+
+    #[test]
+    fn re3_media_d01_overlay_dismiss_and_relative_date_headers() {
+        let mut bp = BigPicture::default();
+        let mut gallery = Gallery::default();
+        bp.focus.current = Some(steam_tile_id(2));
+        gallery.open_steam_overlay(&mut bp.focus, SteamMediaOverlay::Options);
+        assert!(gallery.overlay_open());
+        assert_eq!(bp.focus.current, Some(steam_overlay_row_id(SteamMediaOverlay::Options, 0)));
+        assert!(gallery.dismiss_active_dialog_or_fullscreen());
+        assert!(!gallery.overlay_open());
+        assert_eq!(gallery.pending_focus, Some(steam_tile_id(2)));
+
+        let day = 86_400u64;
+        let now = 20_500 * day + 3600;
+        let today = SystemTime::UNIX_EPOCH + Duration::from_secs(now - 60);
+        let yesterday = SystemTime::UNIX_EPOCH + Duration::from_secs(now - day);
+        let three_days = SystemTime::UNIX_EPOCH + Duration::from_secs(now - 3 * day);
+        let older = SystemTime::UNIX_EPOCH + Duration::from_secs(now - 60 * day);
+        crate::builtin::with_language(i18n::Lang::English, || {
+            assert_eq!(format_media_date_group(today, now), "Today");
+            assert_eq!(format_media_date_group(yesterday, now), "Yesterday");
+            assert_eq!(format_media_date_group(three_days, now), "3 days ago");
+            assert!(format_media_date_group(older, now).contains('-'));
+        });
     }
 }

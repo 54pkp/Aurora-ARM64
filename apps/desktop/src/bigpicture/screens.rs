@@ -117,14 +117,33 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
 
 /// What X does on this page, for the hints.
 pub fn x_hint(bp: &BigPicture) -> Option<String> {
+    let steam_skin = matches!(
+        bp.skin.active_skin(),
+        super::steam_skin_switch::ActiveSkin::SteamGameMode
+    );
     match bp.page() {
         Page::Tab(Tab::Library) => {
-            if matches!(bp.skin.active_skin(), super::steam_skin_switch::ActiveSkin::SteamGameMode) {
+            if steam_skin {
                 Some(t!("Filter & Sort").into())
             } else {
                 Some(t!("Search games").into())
             }
         }
+        #[cfg(target_os = "linux")]
+        Page::Media(_) if steam_skin && !bp.media.overlay_open() => Some(t!("Filters").into()),
+        Page::HiddenGames(_) if steam_skin => Some(t!("Options").into()),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Page::LocalCollections(..) if steam_skin && !bp.library_search_open => {
+            Some(t!("Options").into())
+        }
+        Page::Tab(Tab::Friends) if steam_skin => Some(
+            if bp.friends_collapsed.len() >= 3 {
+                t!("Expand all")
+            } else {
+                t!("Collapse all")
+            }
+            .into(),
+        ),
         Page::Game(_) => Some(t!("Favorite").into()),
         Page::Install(_) => Some(t!("Desktop shortcut").into()),
         Page::Search | Page::Chat(_) => Some(t!("Keyboard").into()),
@@ -134,11 +153,22 @@ pub fn x_hint(bp: &BigPicture) -> Option<String> {
 
 /// What Y does on this page, for the hints.
 pub fn y_hint(bp: &BigPicture) -> Option<String> {
+    let steam_skin = matches!(
+        bp.skin.active_skin(),
+        super::steam_skin_switch::ActiveSkin::SteamGameMode
+    );
     match bp.page() {
         Page::Tab(Tab::Library) if bp.shortcut_picker.is_some() => Some(t!("Import").into()),
         Page::Tab(Tab::Library) if bp.library_filter == Some(super::LibraryFilter::NonSteam) => Some(t!("Import from Steam").into()),
         Page::Tab(Tab::Library) => Some(t!("Sort").into()),
         Page::Tab(Tab::Home) if bp.home_manage.is_some_and(|(_, key, _)| bp.focus.current == Some(key)) => Some(t!("Manage").into()),
+        #[cfg(target_os = "linux")]
+        Page::Media(_) if steam_skin && !bp.media.overlay_open() => Some(t!("Games").into()),
+        Page::Tab(Tab::Downloads) if steam_skin => Some(t!("Manage Downloads").into()),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Page::LocalCollections(..) if steam_skin && !bp.library_search_open => {
+            Some(t!("New collection").into())
+        }
         Page::Game(_) => Some(t!("Manage").into()),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::Install(_) => Some(t!("Recheck storage").into()),
@@ -173,8 +203,117 @@ fn paint_steam_viewport_bg(ui: &Ui, f: &Frame, top: f32) -> bool {
     }
 }
 
+/// Shared Library centered `GamepadTabbedPage` pill bar (`y = 52 CSS`, `h = 34 CSS`, `r = 64px`,
+/// `Collections` active, flanked by `[LB]` / `[RB]` at `38 CSS` margins) matching
+/// `tb1d1.library.tab.collections.layout.json` and `tb1d1.library.collection.hidden.layout.json`.
+pub(super) fn draw_steam_library_collections_tab_bar(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &mut Frame,
+    top: f32,
+    active: bool,
+    vs: f32,
+) -> f32 {
+    use super::input::Press;
+    use super::steam_skin_views as ssv;
+    use super::steam_ui::glyphs::{self, GlyphStyle, SteamGlyph};
+    use super::steam_ui::library::LibraryTab;
+
+    const TABS: [LibraryTab; 7] = [
+        LibraryTab::GreatOnDeck,
+        LibraryTab::AllGames,
+        LibraryTab::Installed,
+        LibraryTab::Favorites,
+        LibraryTab::Collections,
+        LibraryTab::NonSteam,
+        LibraryTab::Soundtracks,
+    ];
+    let pad_x = (38.0 * vs).min(f.view.width() * 0.08);
+    let left = f.view.left() + pad_x;
+    let content_w = (f.view.width() - 2.0 * pad_x).max(1.0);
+    let bar_y = top + 12.0 * vs;
+    let pill_h = (ssv::SEARCH_PILL_HEIGHT_CSS * vs).max(paint::MIN_HIT_TARGET_PX);
+    let flank_side = 32.0 * vs;
+    let p = ui.painter().clone();
+    let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
+    let family = bp.active_glyph_family(pad_mode);
+    let lb_rect = Rect::from_min_size(
+        pos2(left, bar_y + (pill_h - flank_side) * 0.5),
+        vec2(flank_side, flank_side),
+    );
+    let rb_rect = Rect::from_min_size(
+        pos2((left + content_w - flank_side).max(lb_rect.right()), bar_y + (pill_h - flank_side) * 0.5),
+        vec2(flank_side, flank_side),
+    );
+    glyphs::paint_glyph(&p, lb_rect, SteamGlyph::from_press(Press::Lb, family), family, GlyphStyle::TabFlank, vs);
+    glyphs::paint_glyph(&p, rb_rect, SteamGlyph::from_press(Press::Rb, family), family, GlyphStyle::TabFlank, vs);
+
+    let font = w::font_bold(12.0 * vs);
+    let gap = 8.0 * vs;
+    let widths: [f32; 7] = std::array::from_fn(|i| {
+        let lbl = TABS[i].label();
+        (paint::text_width(&p, lbl, font.clone()) + 28.0 * vs).max(54.0 * vs)
+    });
+    let total_w: f32 = widths.iter().sum::<f32>() + gap * (TABS.len() - 1) as f32;
+    let avail_left = lb_rect.right() + 12.0 * vs;
+    let avail_right = (rb_rect.left() - 12.0 * vs).max(avail_left);
+    let avail_w = (avail_right - avail_left).max(1.0);
+    let scale_x = if total_w > avail_w { avail_w / total_w } else { 1.0 };
+    let fitted_total = total_w * scale_x;
+    let mut x = avail_left + ((avail_w - fitted_total) * 0.5).max(0.0);
+
+    let mut picked_tab: Option<LibraryTab> = None;
+    if active {
+        if f.lb {
+            picked_tab = Some(LibraryTab::Collections.step_visible(&TABS, -1));
+        } else if f.rb {
+            picked_tab = Some(LibraryTab::Collections.step_visible(&TABS, 1));
+        }
+    }
+    let clip = ui.clip_rect();
+    for (tab, raw_w) in TABS.into_iter().zip(widths) {
+        let w = (raw_w * scale_x).max(24.0);
+        let rect = Rect::from_min_size(pos2(x, bar_y), vec2(w, pill_h));
+        x = rect.right() + gap * scale_x;
+        let is_active = tab == LibraryTab::Collections;
+        let hit = shelf_hit(active, || bp.focus.item(ui, tab.id(), rect, clip, Place::Page));
+        if hit.focused {
+            bp.focus.hide_ring();
+        }
+        ssv::paint_search_category_pill(&p, rect, tab.label(), None, is_active, hit.focused, vs);
+        if active && hit.activated && !is_active {
+            picked_tab = Some(tab);
+        }
+    }
+    if let Some(target_tab) = picked_tab {
+        bp.steam_library_tab = target_tab;
+        bp.switch_tab(Tab::Library, f.now, true);
+        ui.ctx().request_repaint();
+    }
+    bar_y + pill_h
+}
+
+fn hidden_year_and_date_from_unix(ts: u64) -> Option<(i64, String)> {
+    if ts == 0 {
+        return None;
+    }
+    let days = (ts / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    Some((year, format!("{year:04}-{m:02}-{d:02}")))
+}
+
 fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: model::SteamId) -> f32 {
     use super::steam_skin::{SpMetrics, SpPalette, SpTypography};
+    use super::steam_ui::modals::zoo;
     use super::steam_ui::primitives::{SpCapsuleStyle, sp_capsule_card, sp_row_action, sp_row_info};
     let steam_skin = is_steam_skin(ui.ctx());
     if steam_skin {
@@ -203,13 +342,28 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
     let clip = ui.clip_rect();
     let mut restore = None;
     if steam_skin {
-        // Align with `tb1d1.library.collection.hidden`: `#0E141B` canvas, bold title,
-        // hairline group divider, and 6-column 2:3 sharp portrait capsules with dark footer bar.
+        // Align with `tb1d1.library.collection.hidden`: `#0E141B` canvas, centered Library
+        // `GamepadTabbedPage` pill bar (`y=52, h=34`), bold title at `y=114`, crisp year-group
+        // separator headers, pure 6-col `172×258` vertical covers (zero welded 46px Unhide block),
+        // and `D01` Options context menu triggered by `A` / `Start` / `X` / right-click.
         let vs = steam_views_scale(bp, ui, f);
+        let menu_key = Id::unique(("bp-hidden-d01-menu", owner));
+        let mut menu_target = ui
+            .ctx()
+            .data(|d| d.get_temp::<Option<(AppId, String)>>(menu_key))
+            .flatten();
+        if let Some((tid, _)) = &menu_target
+            && !rows.as_ref().is_some_and(|list| list.iter().any(|(_, id)| id == tid))
+        {
+            menu_target = None;
+        }
+        let browse = ui.is_enabled() && menu_target.is_none();
+
+        let tab_bottom = draw_steam_library_collections_tab_bar(bp, ui, f, top, browse, vs);
         let pad_x = (38.0 * vs).min(f.view.width() * 0.08);
         let left = f.view.left() + pad_x;
         let width = (f.view.width() - 2.0 * pad_x).max(1.0);
-        y += 18.0 * vs;
+        y = tab_bottom + 28.0 * vs;
         paint::line(
             ui.painter(),
             pos2(left, y),
@@ -219,26 +373,7 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
             SpPalette::HIGH_EMPHASIS,
             width,
         );
-        y += 36.0 * vs;
-        let count_n = rows.as_ref().map_or(0, Vec::len);
-        let count_lbl = format!("{count_n}");
-        let lbl_w = paint::text_width(ui.painter(), &count_lbl, w::font_medium(14.0 * vs));
-        paint::line(
-            ui.painter(),
-            pos2(left, y),
-            Align2::LEFT_TOP,
-            &count_lbl,
-            w::font_medium(14.0 * vs),
-            SpPalette::GREYNEUTRAL_11,
-            width,
-        );
-        if width > lbl_w + 16.0 * vs {
-            ui.painter().line_segment(
-                [pos2(left + lbl_w + 12.0 * vs, y + 9.0 * vs), pos2(left + width, y + 9.0 * vs)],
-                egui::Stroke::new((1.0 * vs).max(1.0), SpPalette::FILTER_LINE),
-            );
-        }
-        y += 28.0 * vs;
+        y += 32.0 * vs;
 
         if rows.as_ref().is_none_or(Vec::is_empty) {
             let status = if rows.is_none() { t!("Unavailable") } else { t!("No hidden games") };
@@ -253,82 +388,239 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
             y += row_h;
         } else {
             let rows = rows.unwrap_or_default();
-            let gap_x = (16.0 * vs).min(width * 0.04);
-            let gap_y = 20.0 * vs;
-            let cols = (((width + gap_x) / (172.0 * vs + gap_x)).floor() as usize).clamp(2, 6);
-            let card_w = ((width - gap_x * (cols - 1) as f32) / cols as f32).max(1.0);
-            let art_h = card_w / SpMetrics::CAPSULE_PORTRAIT_ASPECT;
-            let foot_h = 46.0 * vs;
-            let card_h = art_h + foot_h;
-            let action = t!("Unhide");
-            let count = rows.len();
-            for (i, (name, id)) in rows.into_iter().enumerate() {
-                let focus_id = Id::unique(("bp-restore-hidden", owner, id));
-                if i == 0 { bp.preferred = Some(focus_id); }
-                let (row_idx, col_idx) = (i / cols, i % cols);
-                let cx = left + col_idx as f32 * (card_w + gap_x);
-                let cy = y + row_idx as f32 * (card_h + gap_y);
-                let art = Rect::from_min_size(pos2(cx, cy), vec2(card_w, art_h));
-                let card = Rect::from_min_size(pos2(cx, cy), vec2(card_w, card_h));
-                let hit = bp.focus.item(ui, focus_id, card, clip, Place::Page);
-                if hit.focused {
-                    bp.focus.hide_ring();
-                    bp.bg_want = Some(id);
-                }
-                if hit.activated { restore = Some(id); }
-                if card.intersects(clip) {
-                    let urls = [art::capsule(id), art::header(id)];
-                    let _ = sp_capsule_card(
-                        ui,
-                        art,
-                        &[&urls[0], &urls[1]],
-                        &hit,
-                        SpCapsuleStyle { glow_alpha: 0.0, sheen_e: 1.0, ring_sample: None },
-                        vs,
-                    );
-                    let foot = Rect::from_min_size(pos2(cx, art.bottom()), vec2(card_w, foot_h));
-                    let (fbg, title_col, act_col) = if hit.focused {
-                        (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK, SpPalette::GREYNEUTRAL_6)
-                    } else {
-                        (SpPalette::GREYNEUTRAL_6, SpPalette::HIGH_EMPHASIS, SpPalette::GREYNEUTRAL_11)
-                    };
-                    ui.painter().rect_filled(foot, egui::CornerRadius::ZERO, fbg);
-                    paint::line(
-                        ui.painter(),
-                        pos2(foot.left() + 8.0 * vs, foot.top() + 6.0 * vs),
-                        Align2::LEFT_TOP,
-                        &name,
-                        w::font_semibold(13.0 * vs),
-                        title_col,
-                        (card_w - 16.0 * vs).max(1.0),
-                    );
-                    paint::line(
-                        ui.painter(),
-                        pos2(foot.left() + 8.0 * vs, foot.bottom() - 6.0 * vs),
-                        Align2::LEFT_BOTTOM,
-                        action,
-                        w::font(11.5 * vs),
-                        act_col,
-                        (card_w - 16.0 * vs).max(1.0),
-                    );
-                    if hit.focused {
-                        ui.painter().rect_stroke(
-                            card,
-                            egui::CornerRadius::ZERO,
-                            egui::Stroke::new((2.0 * vs).max(1.5), SpPalette::FOCUS_BG),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
+            let played_map: std::collections::HashMap<AppId, u64> = f
+                .app
+                .state
+                .player_games
+                .get(&owner)
+                .and_then(|res| res.as_ref().ok())
+                .into_iter()
+                .flatten()
+                .filter_map(|g| g.last_played.map(|ts| (g.app_id, ts)))
+                .collect();
+
+            // Partition into descending year groups + trailing `Never` group.
+            let mut by_year: std::collections::BTreeMap<i64, Vec<(String, AppId, String)>> =
+                std::collections::BTreeMap::new();
+            let mut never_played: Vec<(String, AppId, String)> = Vec::new();
+            for (name, id) in rows {
+                let ts = played_map.get(&id).copied().unwrap_or(0);
+                if let Some((year, date_label)) = hidden_year_and_date_from_unix(ts) {
+                    by_year.entry(year).or_default().push((name, id, date_label));
+                } else {
+                    never_played.push((name, id, String::new()));
                 }
             }
-            y += count.div_ceil(cols) as f32 * (card_h + gap_y);
+            let mut groups: Vec<(String, Vec<(String, AppId, String)>)> = by_year
+                .into_iter()
+                .rev()
+                .map(|(year, items)| (year.to_string(), items))
+                .collect();
+            if !never_played.is_empty() {
+                groups.push((t!("Never").to_owned(), never_played));
+            }
+
+            let grid_pad = (46.0 * vs).min(f.view.width() * 0.08);
+            let grid_left = f.view.left() + grid_pad;
+            let grid_width = (f.view.width() - 2.0 * grid_pad).max(1.0);
+            let gap_x = (46.0 * vs).min(grid_width * 0.05);
+            let gap_y = 26.0 * vs;
+            let cols = (((grid_width + gap_x) / (172.0 * vs + gap_x)).floor() as usize).clamp(2, 6);
+            let card_w = ((grid_width - gap_x * (cols - 1) as f32) / cols as f32).max(1.0);
+            let art_h = card_w / SpMetrics::CAPSULE_PORTRAIT_ASPECT;
+            let date_bar_h = 24.0 * vs;
+            let mut first_set = false;
+            let open_opts_key = browse
+                && (f.start || f.x || ui.input(|i| i.key_pressed(egui::Key::F9)))
+                && !bp.focus.moved;
+
+            for (group_label, items) in groups {
+                // Crisp year-group separator header (`12px rgba(255,255,255,0.6)` + `1px` hairline).
+                let hdr_font = w::font(12.0 * vs);
+                let lbl_w = paint::text_width(ui.painter(), &group_label, hdr_font.clone());
+                let hdr_y = y + 6.0 * vs;
+                paint::line(
+                    ui.painter(),
+                    pos2(left, hdr_y),
+                    Align2::LEFT_TOP,
+                    &group_label,
+                    hdr_font,
+                    Color32::from_white_alpha(153),
+                    width,
+                );
+                if width > lbl_w + 16.0 * vs {
+                    ui.painter().line_segment(
+                        [
+                            pos2(left + lbl_w + 12.0 * vs, hdr_y + 7.5 * vs),
+                            pos2(left + width, hdr_y + 7.5 * vs),
+                        ],
+                        egui::Stroke::new((1.0 * vs).max(1.0), SpPalette::FILTER_LINE),
+                    );
+                }
+                y = hdr_y + 26.0 * vs;
+
+                let has_dates = items.iter().any(|(_, _, d)| !d.is_empty());
+                let row_card_h = art_h + if has_dates { date_bar_h } else { 0.0 };
+                let count = items.len();
+                for (i, (name, id, date_label)) in items.into_iter().enumerate() {
+                    let focus_id = Id::unique(("bp-restore-hidden", owner, id));
+                    if browse && !first_set {
+                        bp.preferred = Some(focus_id);
+                        first_set = true;
+                    }
+                    let (row_idx, col_idx) = (i / cols, i % cols);
+                    let cx = grid_left + col_idx as f32 * (card_w + gap_x);
+                    let cy = y + row_idx as f32 * (row_card_h + gap_y);
+                    let art = Rect::from_min_size(pos2(cx, cy), vec2(card_w, art_h));
+                    let card = Rect::from_min_size(pos2(cx, cy), vec2(card_w, row_card_h));
+                    let hit = shelf_hit(browse, || bp.focus.item(ui, focus_id, card, clip, Place::Page));
+                    if hit.focused {
+                        bp.focus.hide_ring();
+                        bp.bg_want = Some(id);
+                    }
+                    let right_clicked = browse
+                        && hit
+                            .response
+                            .as_ref()
+                            .is_some_and(egui::Response::secondary_clicked);
+                    if browse && (hit.activated || right_clicked || (hit.focused && open_opts_key)) {
+                        menu_target = Some((id, name.clone()));
+                        bp.focus.current = Some(Id::unique(("bp-hidden-d01-opt", owner, id, 0usize)));
+                        bp.focus.by_pointer = false;
+                        ui.ctx().request_repaint();
+                    }
+                    if card.intersects(clip) {
+                        let urls = [art::capsule(id), art::header(id)];
+                        let _ = sp_capsule_card(
+                            ui,
+                            art,
+                            &[&urls[0], &urls[1]],
+                            &hit,
+                            SpCapsuleStyle { glow_alpha: 0.0, sheen_e: 1.0, ring_sample: None },
+                            vs,
+                        );
+                        if has_dates {
+                            let strip = Rect::from_min_size(pos2(cx, art.bottom()), vec2(card_w, date_bar_h));
+                            ui.painter().rect_filled(
+                                strip,
+                                egui::CornerRadius::ZERO,
+                                if hit.focused { SpPalette::FOCUS_BG } else { SpPalette::SURFACE_TRANSLUCENT_15 },
+                            );
+                            if !date_label.is_empty() {
+                                paint::line(
+                                    ui.painter(),
+                                    strip.center(),
+                                    Align2::CENTER_CENTER,
+                                    &date_label,
+                                    w::font(11.5 * vs),
+                                    if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL },
+                                    (card_w - 10.0 * vs).max(1.0),
+                                );
+                            }
+                        }
+                        if hit.focused {
+                            ui.painter().rect_stroke(
+                                card,
+                                egui::CornerRadius::ZERO,
+                                egui::Stroke::new((2.0 * vs).max(1.5), SpPalette::FOCUS_BG),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    }
+                }
+                y += count.div_ceil(cols) as f32 * (row_card_h + gap_y);
+            }
         }
+
+        // Centered D01 context menu overlay for Unhide / View page / Cancel.
+        if let Some((target_id, ref target_name)) = menu_target.clone() {
+            let screen = ui.max_rect();
+            let row_h = (SpMetrics::FIELD_ROW_HEIGHT * vs).max(paint::MIN_HIT_TARGET_PX);
+            let div_h = (2.0 * vs).max(1.0);
+            let header_h = 40.0 * vs;
+            let menu_w = (300.0 * vs).min((screen.width() - 32.0 * vs).max(200.0));
+            let card_h = header_h + row_h * 3.0 + div_h * 2.0;
+            let card = Rect::from_center_size(screen.center(), vec2(menu_w, card_h));
+            let chrome = zoo::paint_d01_modal_shell(ui, screen, card, 1.0, vs, ui.is_enabled());
+            let mp = ui.painter().with_clip_rect(card.intersect(screen));
+            let head_r = Rect::from_min_size(card.min, vec2(card.width(), header_h));
+            mp.rect_filled(head_r, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_4);
+            paint::line(
+                &mp,
+                pos2(head_r.left() + zoo::CONTEXT_MENU_PAD_CSS * vs, head_r.center().y),
+                Align2::LEFT_CENTER,
+                target_name,
+                w::font_semibold(14.5 * vs),
+                SpPalette::FIELD_LABEL,
+                (head_r.width() - zoo::CONTEXT_MENU_PAD_CSS * 2.0 * vs).max(1.0),
+            );
+            mp.rect_filled(
+                Rect::from_min_size(pos2(card.left(), head_r.bottom()), vec2(card.width(), div_h)),
+                egui::CornerRadius::ZERO,
+                Color32::BLACK,
+            );
+
+            let high_contrast = is_high_contrast(f);
+            let opts = [
+                (0usize, t!("Unhide"), false),
+                (1usize, t!("View page"), true),
+                (2usize, t!("Cancel"), false),
+            ];
+            let mut my = head_r.bottom() + div_h;
+            let mut close_menu = chrome.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape));
+            for (idx, label, div_after) in opts {
+                let rid = Id::unique(("bp-hidden-d01-opt", owner, target_id, idx));
+                if idx == 0 {
+                    bp.preferred = Some(rid);
+                }
+                let r = Rect::from_min_size(pos2(card.left(), my), vec2(card.width(), row_h));
+                let hit = bp.focus.item(ui, rid, r, card.intersect(screen), Place::Page);
+                if hit.focused {
+                    bp.focus.hide_ring();
+                }
+                zoo::paint_context_menu_row(&mp, r, label, hit.focused, true, high_contrast, vs);
+                if hit.activated && !bp.focus.moved {
+                    match idx {
+                        0 => {
+                            restore = Some(target_id);
+                            close_menu = true;
+                        }
+                        1 => {
+                            menu_target = None;
+                            ui.ctx().data_mut(|d| d.insert_temp(menu_key, menu_target));
+                            bp.open(Page::Game(target_id), f.now);
+                            return (y - top + 24.0 * vs).max(f.view.height());
+                        }
+                        _ => {
+                            close_menu = true;
+                        }
+                    }
+                }
+                my = r.bottom();
+                if div_after {
+                    mp.rect_filled(
+                        Rect::from_min_size(pos2(card.left(), my), vec2(card.width(), div_h)),
+                        egui::CornerRadius::ZERO,
+                        Color32::BLACK,
+                    );
+                    my += div_h;
+                }
+            }
+            if close_menu {
+                menu_target = None;
+                bp.focus.current = Some(Id::unique(("bp-restore-hidden", owner, target_id)));
+                bp.focus.by_pointer = false;
+                ui.ctx().request_repaint();
+            }
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(menu_key, menu_target));
+
         if let Some(id) = restore {
             if !f.app.demo && with_library(f.app, f.actions, |lib, cx| lib.restore_managed_hidden(cx, owner, id)) == Some(true) {
                 bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
             }
         }
-        return y - top + 24.0 * vs;
+        return (y - top + 24.0 * vs).max(f.view.height());
     }
 
     heading(ui, f, &mut y, t!("Hidden Games"));
@@ -1023,7 +1315,7 @@ fn is_high_contrast(f: &Frame) -> bool {
 
 /// Single-`1.42×` SteamOS CSS scale for Downloads / Media / Search views under
 /// standard 100% text scale and non-high-contrast mode.
-fn steam_views_scale(bp: &mut BigPicture, ui: &Ui, f: &Frame) -> f32 {
+pub(super) fn steam_views_scale(bp: &mut BigPicture, ui: &Ui, f: &Frame) -> f32 {
     let standard_text_scale = bp.settings.ensure_accessibility_loaded().ui_text_scale_pct == 100;
     super::steam_skin_views::steam_views_css_scale(
         ui.ctx().content_rect(),
@@ -10069,13 +10361,20 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let dl_left = if steam_skin { f.view.left() + dl_pad } else { left };
     let dl_width = if steam_skin { (f.view.width() - 2.0 * dl_pad).max(1.0) } else { width };
     let reduced_motion = f.app.prefs.bigpicture_instant_menus;
+    let scroll_pos = (f.view.top() - top).max(0.0);
+    let hero_top = ui.max_rect().top() - scroll_pos;
     if steam_skin {
-        // Align with `tb1d1.library.downloads`: full-bleed `#0E141B` canvas with top hero/graph wash.
-        let vp_fill = Rect::from_min_size(pos2(f.view.left(), top), vec2(f.view.width(), f.view.height().max(720.0 * vs)));
+        // Align with `tb1d1.library.downloads`: full-bleed `#0E141B` canvas and `240 CSS px`
+        // Hero starting from `y=0` (`screen.top()`) behind transparent Group A Header.
+        bp.header_bg_opacity = if scroll_pos > 4.0 * vs { 0.5 } else { 0.0 };
+        let vp_fill = Rect::from_min_size(
+            pos2(f.view.left(), hero_top),
+            vec2(f.view.width(), (f.view.bottom() - hero_top).max(720.0 * vs)),
+        );
         ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, super::steam_skin::SpPalette::GREYNEUTRAL_2);
         let hero_band = Rect::from_min_size(
-            pos2(f.view.left(), top),
-            vec2(f.view.width(), (super::steam_skin_views::DOWNLOADS_BANNER_HEIGHT_CSS + 24.0) * vs),
+            pos2(f.view.left(), hero_top),
+            vec2(f.view.width(), super::steam_skin_views::DOWNLOADS_BANNER_HEIGHT_CSS * vs),
         );
         super::steam_ui::primitives::sp_radial_backdrop(
             ui.painter(),
@@ -10085,6 +10384,11 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             (0.45, 0.25),
             is_high_contrast(f),
         );
+        if ui.is_enabled() && f.y && !bp.focus.moved {
+            bp.settings.open_at(super::settings::DOWNLOADS);
+            bp.open(Page::Settings, f.now);
+            return f.view.height();
+        }
     }
     let online = f.app.state.online();
     let mut active: Vec<model::DownloadStatus> = f.app.state.downloads.values().filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).cloned().collect();
@@ -10120,15 +10424,15 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let clear = true;
     if clear && active.is_empty() && queue.is_empty() && updates.is_empty() && completed.is_empty() {
         if steam_skin {
-            // Official `tb1d1.library.downloads` empty state: top hero banner + Manage Downloads pill
-            // + `Up next (0)` hairline header with `Automatic updates` tag + quiet empty copy.
+            // Official `tb1d1.library.downloads` empty state: full-bleed 240px Hero from y=0 +
+            // bottom-left Manage Downloads target pill (y=206.5) + `Up next (0)` hairline header
+            // with `Automatic updates` tag + quiet empty copy (zero inline Aurora library CTA button).
             use super::steam_skin::SpPalette;
             use super::steam_skin_views as ssv;
-            use super::steam_ui::primitives::{SpButtonKind, sp_button};
             let p = ui.painter().clone();
             let dl_bounds = Rect::from_min_size(
-                pos2(f.view.left(), top + 6.0 * vs),
-                vec2(f.view.width(), f.view.height().max(540.0 * vs)),
+                pos2(f.view.left(), hero_top),
+                vec2(f.view.width(), (f.view.bottom() - hero_top).max(540.0 * vs)),
             );
             let dl_layout = ssv::layout_downloads_page(
                 dl_bounds,
@@ -10144,18 +10448,25 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             );
             let stats = ssv::ThroughputStats::default();
             ssv::paint_throughput_graph(&p, &dl_layout.graph, &stats, vs);
+            let device_label = t!("This PC");
+            let pill_w = ssv::manage_downloads_pill_width(&p, device_label, vs)
+                .min((dl_bounds.width() - 20.0 * vs).max(80.0));
+            let manage_rect = Rect::from_min_size(
+                dl_layout.manage_pill.min,
+                vec2(pill_w, dl_layout.manage_pill.height()),
+            );
             let manage_id = Id::unique("bp-dl-manage-downloads");
             bp.preferred = Some(manage_id);
-            let manage_hit = bp.focus.item(ui, manage_id, dl_layout.manage_pill, ui.clip_rect(), Place::Page);
+            let manage_hit = bp.focus.item(ui, manage_id, manage_rect, ui.clip_rect(), Place::Page);
             if manage_hit.focused {
                 bp.focus.hide_ring();
             }
-            ssv::paint_manage_downloads_pill(&p, dl_layout.manage_pill, t!("Local"), manage_hit.focused, vs);
+            ssv::paint_manage_downloads_pill(&p, manage_rect, device_label, manage_hit.focused, vs);
             if manage_hit.activated {
                 bp.settings.open_at(super::settings::DOWNLOADS);
                 bp.open(Page::Settings, f.now);
             }
-            let mut ey = dl_layout.manage_pill.bottom() + 18.0 * vs;
+            let mut ey = dl_layout.hero_bottom + ssv::DOWNLOADS_SECTION_GAP_CSS * vs;
             let hdr = Rect::from_min_size(pos2(dl_left, ey), vec2(dl_width, 30.0 * vs));
             ssv::paint_download_section_header(
                 &p,
@@ -10175,15 +10486,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 SpPalette::GREYNEUTRAL_11,
                 dl_width,
             );
-            ey += 34.0 * vs;
-            let lib_label = t!("Go to your library");
-            let btn_w = (paint::text_width(&p, lib_label, w::font_bold(15.0 * vs)) + 52.0 * vs).max(160.0 * vs).min(dl_width);
-            let btn_h = (44.0 * vs).max(paint::MIN_HIT_TARGET_PX);
-            let btn_r = Rect::from_min_size(pos2(dl_left, ey), vec2(btn_w, btn_h));
-            if sp_button(ui, &mut bp.focus, Id::unique(("bp-empty", t!("Nothing is downloading"))), btn_r, ui.clip_rect(), Some(icons::BOOKS), lib_label, SpButtonKind::Neutral, None, vs).activated {
-                bp.switch_tab(Tab::Library, f.now, true);
-            }
-            return (btn_r.bottom() - top + 30.0 * vs).max(f.view.height());
+            return (ey - top + 64.0 * vs).max(f.view.height());
         }
         if empty(bp, ui, f, y, icons::DOWNLOAD, t!("Nothing is downloading"), t!("Games you install or update show up here."), Some((icons::BOOKS, t!("Go to your library")))) == Some(true) {
             bp.switch_tab(Tab::Library, f.now, true);
@@ -10209,8 +10512,8 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         ui.ctx().data_mut(|d| d.insert_temp(hist_key, hist.clone()));
 
         let dl_bounds = Rect::from_min_size(
-            pos2(f.view.left(), top + 6.0 * vs),
-            vec2(f.view.width(), f.view.height().max(540.0 * vs)),
+            pos2(f.view.left(), hero_top),
+            vec2(f.view.width(), (f.view.bottom() - hero_top).max(540.0 * vs)),
         );
         let dl_layout = ssv::layout_downloads_page(
             dl_bounds,
@@ -10232,18 +10535,25 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         };
         ssv::paint_throughput_graph(&p, &dl_layout.graph, &stats, vs);
 
-        // Top-banner Manage Downloads capsule (`rgba(0,0,0,0.667)`, `r=5 CSS`).
+        // Hero bottom-left Manage Downloads device target capsule (`r=[10, 206.5]`, `rgba(0,0,0,0.667)`, `r=5 CSS`).
+        let device_label = t!("This PC");
+        let pill_w = ssv::manage_downloads_pill_width(&p, device_label, vs)
+            .min((dl_bounds.width() - 20.0 * vs).max(80.0));
+        let manage_rect = Rect::from_min_size(
+            dl_layout.manage_pill.min,
+            vec2(pill_w, dl_layout.manage_pill.height()),
+        );
         let manage_id = Id::unique("bp-dl-manage-downloads");
-        let manage_hit = bp.focus.item(ui, manage_id, dl_layout.manage_pill, ui.clip_rect(), Place::Page);
+        let manage_hit = bp.focus.item(ui, manage_id, manage_rect, ui.clip_rect(), Place::Page);
         if manage_hit.focused {
             bp.focus.hide_ring();
         }
-        ssv::paint_manage_downloads_pill(&p, dl_layout.manage_pill, t!("Local"), manage_hit.focused, vs);
+        ssv::paint_manage_downloads_pill(&p, manage_rect, device_label, manage_hit.focused, vs);
         if manage_hit.activated {
             bp.settings.open_at(super::settings::DOWNLOADS);
             bp.open(Page::Settings, f.now);
         }
-        y = dl_layout.manage_pill.bottom() + 16.0 * vs;
+        y = dl_layout.hero_bottom + ssv::DOWNLOADS_SECTION_GAP_CSS * vs;
 
         if let (Some(d), Some(mut hero_layout)) = (active.first(), dl_layout.hero) {
             let id = d.app_id;
@@ -11266,6 +11576,32 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             return (sy - top + 300.0 * vs).max(f.view.height());
         }
 
+        // `X` toggles the focused collapsible friend group (or collapses/expands all groups).
+        if active && f.x && !bp.focus.moved {
+            let focused_group = bp.focus.current.and_then(|cur| {
+                roster.sections.iter().find_map(|sec| {
+                    (sec.group.header_id() == cur || sec.row_by_focus.contains_key(&cur))
+                        .then_some(sec.group)
+                })
+            });
+            if let Some(group) = focused_group {
+                toggle_friend_group(bp, group);
+            } else {
+                let all_collapsed = roster
+                    .sections
+                    .iter()
+                    .all(|sec| bp.friends_collapsed.contains(&sec.group.key()));
+                if all_collapsed {
+                    bp.friends_collapsed.clear();
+                } else {
+                    for sec in &roster.sections {
+                        bp.friends_collapsed.insert(sec.group.key());
+                    }
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+
         let mut first_focus = roster.first;
         for section in &roster.sections {
             let header_id = section.group.header_id();
@@ -11293,33 +11629,14 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 ui.ctx().request_repaint();
             }
             if header_rect.bottom() >= clip.top() && header_rect.top() <= clip.bottom() {
-                let p = ui.painter();
-                let (h_bg, h_ink) = if header_hit.focused {
-                    (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
-                } else {
-                    (SpPalette::GREYNEUTRAL_5, status_kind.accent_color())
-                };
-                p.rect_filled(header_rect, egui::CornerRadius::ZERO, h_bg);
-                if !header_hit.focused {
-                    p.line_segment(
-                        [pos2(header_rect.left(), header_rect.bottom()), pos2(header_rect.right(), header_rect.bottom())],
-                        egui::Stroke::new((1.0 * vs).max(1.0), SpPalette::FIELD_SEPARATOR),
-                    );
-                }
-                let inner_hdr = header_rect.shrink2(vec2(14.0 * vs, 0.0));
-                let chevron_size = 9.0 * vs;
-                let chevron_center = pos2(inner_hdr.left() + chevron_size * 0.5, inner_hdr.center().y);
-                paint::chevron_triangle(p, chevron_center, chevron_size, !collapsed, h_ink);
-                let text_offset = chevron_size + 8.0 * vs;
-                let header_label = format!("{} ({})", status_kind.section_label(), section.members.len());
-                paint::line(
-                    p,
-                    pos2(inner_hdr.left() + text_offset, inner_hdr.center().y),
-                    Align2::LEFT_CENTER,
-                    &header_label,
-                    w::font_bold(15.0 * vs),
-                    h_ink,
-                    (inner_hdr.width() - text_offset).max(1.0),
+                ssv::paint_collapsable_friend_group_row(
+                    ui.painter(),
+                    header_rect,
+                    status_kind,
+                    section.members.len(),
+                    collapsed,
+                    header_hit.focused,
+                    vs,
                 );
             }
             sy += header_h + 4.0 * vs;
@@ -11879,28 +12196,64 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
 
     // Who you're talking to.
     let head_y = f.view.top() + 6.0 * s;
-    let av = Rect::from_min_size(pos2(left, head_y), vec2(64.0 * s, 64.0 * s));
+    let av_side = if steam_skin { 52.0 * s } else { 64.0 * s };
+    let av = Rect::from_min_size(pos2(left, head_y), vec2(av_side, av_side));
+    let head_bottom = av.bottom() + if steam_skin { 12.0 * s } else { 18.0 * s };
     if steam_skin {
+        let top_bar = Rect::from_min_max(pos2(f.view.left(), f.view.top()), pos2(f.view.right(), head_bottom));
+        p.rect_filled(top_bar, egui::CornerRadius::ZERO, super::steam_skin::SpPalette::GREYNEUTRAL_4);
+        p.line_segment(
+            [pos2(top_bar.left(), top_bar.bottom()), pos2(top_bar.right(), top_bar.bottom())],
+            egui::Stroke::new((1.0 * s).max(1.0), super::steam_skin::SpPalette::FIELD_SEPARATOR),
+        );
         let av_r = paint::radius(2.0 * s);
         if !w::paint_cover(ui, av, &avatar, av_r) {
             p.rect_filled(av, av_r, super::steam_skin::SpPalette::GREYNEUTRAL_6);
         }
-        p.rect_stroke(av, av_r, egui::Stroke::new(3.0 * s, color), egui::StrokeKind::Inside);
+        p.rect_stroke(av, av_r, egui::Stroke::new((2.5 * s).max(1.5), color), egui::StrokeKind::Inside);
     } else {
         if !w::paint_cover(ui, av, &avatar, paint::radius(32.0 * s)) {
             p.circle_filled(av.center(), 32.0 * s, f.t.raised);
         }
         p.circle_stroke(av.center(), 34.0 * s, egui::Stroke::new(3.0 * s, color));
     }
-    let tx = av.right() + 22.0 * s;
+    let tx = av.right() + if steam_skin { 16.0 * s } else { 22.0 * s };
     let (header_right, empty_history) = if f.app.demo {
         (right, t!("No messages yet"))
     } else {
         chat_history::header(bp, ui, f, target, opened, pos2(tx, av.center().y))
     };
-    paint::line(&p, pos2(tx, av.center().y - 2.0 * s), Align2::LEFT_BOTTOM, &name, w::font_bold(32.0 * s), f.t.text, header_right - tx);
-    paint::line(&p, pos2(tx, av.center().y + 4.0 * s), Align2::LEFT_TOP, &status, w::font_medium(20.0 * s), color, header_right - tx);
-    let head_bottom = av.bottom() + 18.0 * s;
+    let name_col = if steam_skin {
+        super::steam_skin::SpPalette::HIGH_EMPHASIS
+    } else {
+        f.t.text
+    };
+    paint::line(
+        &p,
+        pos2(tx, av.center().y - 2.0 * s),
+        Align2::LEFT_BOTTOM,
+        &name,
+        w::font_bold(if steam_skin { 22.0 * s } else { 32.0 * s }),
+        name_col,
+        header_right - tx,
+    );
+    paint::line(
+        &p,
+        pos2(tx, av.center().y + 4.0 * s),
+        Align2::LEFT_TOP,
+        &status,
+        w::font_medium(if steam_skin { 15.0 * s } else { 20.0 * s }),
+        color,
+        header_right - tx,
+    );
+
+    let pending_url_key = Id::unique(("bp-chat-pending-url", target));
+    let mut pending_url = ui
+        .ctx()
+        .data(|d| d.get_temp::<Option<String>>(pending_url_key))
+        .flatten();
+    let url_modal_open = steam_skin && pending_url.is_some();
+    let chat_interactive = ui.is_enabled() && !url_modal_open;
 
     let input_id = chat_input_id();
     let screen = ui.max_rect();
@@ -11912,12 +12265,23 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
 
     // The message box grows to four lines and keeps the caret visible.
     let emo_label = t!("Emoticons");
-    let emo_w = paint::pill_width(ui, true, emo_label, s);
     let send_label = t!("Send");
-    let send_w = paint::pill_width(ui, true, send_label, s);
-    let field_w = (right - left - emo_w - send_w - 32.0 * s).max(160.0 * s);
-    let font = w::font_semibold(26.0 * s);
-    let text_w = (field_w - 64.0 * s).max(60.0 * s);
+    let steam_btn_h = (42.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let emo_w = if steam_skin {
+        (paint::text_width(&p, emo_label, w::font_bold(14.5 * s)) + 48.0 * s).max(112.0 * s)
+    } else {
+        paint::pill_width(ui, true, emo_label, s)
+    };
+    let send_w = if steam_skin {
+        (paint::text_width(&p, send_label, w::font_bold(14.5 * s)) + 48.0 * s).max(96.0 * s)
+    } else {
+        paint::pill_width(ui, true, send_label, s)
+    };
+    let btn_gap = if steam_skin { 10.0 * s } else { 14.0 * s };
+    let field_w = (right - left - emo_w - send_w - 2.0 * btn_gap - 4.0 * s).max(160.0 * s);
+    let font = w::font_semibold(if steam_skin { 18.0 * s } else { 26.0 * s });
+    let text_pad_x = if steam_skin { 16.0 * s } else { 32.0 * s };
+    let text_w = (field_w - 2.0 * text_pad_x).max(60.0 * s);
     let input_active_steam = steam_skin && (bp.focus.current == Some(input_id) || bp.chat_keys);
     let input_fg = if input_active_steam {
         super::steam_skin::SpPalette::FOCUS_INK
@@ -11929,10 +12293,27 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(egui::text::LayoutJob::simple(bp.drafts.text.clone(), font.clone(), input_fg, text_w)));
     let line_h = ui.fonts_mut(|fonts| fonts.row_height(&font));
     let lines = (galley.size().y / line_h).round().clamp(1.0, 4.0);
-    let field_h = (lines * line_h + 34.0 * s).max(72.0 * s);
-    let bottom = input_bottom - 20.0 * s;
+    let field_h = if steam_skin {
+        (lines * line_h + 18.0 * s).max(steam_btn_h)
+    } else {
+        (lines * line_h + 34.0 * s).max(72.0 * s)
+    };
+    let bottom = input_bottom - if steam_skin { 12.0 * s } else { 20.0 * s };
     let field = Rect::from_min_max(pos2(left, bottom - field_h), pos2(left + field_w, bottom));
-    let hit = bp.focus.item(ui, input_id, field, ui.clip_rect(), Place::Page);
+    if steam_skin {
+        let composer_bar = Rect::from_min_max(
+            pos2(f.view.left(), field.top() - 10.0 * s),
+            pos2(f.view.right(), input_bottom),
+        );
+        p.rect_filled(composer_bar, egui::CornerRadius::ZERO, super::steam_skin::SpPalette::GREYNEUTRAL_4);
+        p.line_segment(
+            [pos2(composer_bar.left(), composer_bar.top()), pos2(composer_bar.right(), composer_bar.top())],
+            egui::Stroke::new((1.0 * s).max(1.0), super::steam_skin::SpPalette::FIELD_SEPARATOR),
+        );
+    }
+    let hit = shelf_hit(chat_interactive, || {
+        bp.focus.item(ui, input_id, field, ui.clip_rect(), Place::Page)
+    });
     let steam_foc_field = steam_skin && (hit.focused || bp.chat_keys);
     let r = if steam_skin { 2.0 * s } else { (36.0 * s).min(field.height() / 2.0) };
     p.rect_filled(
@@ -11961,7 +12342,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             bp.focus.ring_around(field, r);
         }
     }
-    let inner = field.shrink2(vec2(32.0 * s, 17.0 * s));
+    let inner = field.shrink2(vec2(text_pad_x, if steam_skin { 9.0 * s } else { 17.0 * s }));
     let placeholder_col = if steam_foc_field {
         super::steam_skin::SpPalette::GREYNEUTRAL_10
     } else if steam_skin {
@@ -11970,8 +12351,14 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         f.t.text_faint
     };
     let caret = if bp.drafts.text.is_empty() {
-        p.text(pos2(inner.left(), inner.bottom() - line_h / 2.0), Align2::LEFT_CENTER, t!("Message {name}", name = name), w::font(26.0 * s), placeholder_col);
-        Rect::from_min_size(pos2(inner.left(), inner.bottom() - line_h), vec2(0.0, line_h))
+        p.text(
+            pos2(inner.left(), inner.center().y),
+            Align2::LEFT_CENTER,
+            t!("Message {name}", name = name),
+            w::font(if steam_skin { 17.0 * s } else { 26.0 * s }),
+            placeholder_col,
+        );
+        Rect::from_min_size(pos2(inner.left(), inner.center().y - line_h * 0.5), vec2(0.0, line_h))
     } else {
         let cursor = galley.pos_from_cursor(egui::text::CCursor::new(bp.osk.caret));
         let scroll = (cursor.bottom() - inner.height())
@@ -11980,7 +12367,12 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         let at = pos2(inner.left(), inner.top() - scroll);
         let painter = p.with_clip_rect(inner);
         if bp.osk.selected_all {
-            painter.rect_filled(inner, 3.0, f.t.accent.gamma_multiply(0.30));
+            let sel_col = if steam_skin {
+                super::steam_skin::SpPalette::BLUE_8.gamma_multiply(0.30)
+            } else {
+                f.t.accent.gamma_multiply(0.30)
+            };
+            painter.rect_filled(inner, 3.0, sel_col);
         }
         painter.galley(at, galley, input_fg);
         cursor.translate(at.to_vec2())
@@ -11990,25 +12382,97 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         let caret_col = if steam_skin { chat_history::STEAM_ACCENT_BLUE } else { f.t.accent };
         p.vline(caret.right() + 3.0 * s, (caret.top() + 3.0 * s)..=(caret.bottom() - 3.0 * s), egui::Stroke::new(3.0 * s, caret_col.gamma_multiply(blink)));
     }
-    if hit.activated || (!bp.chat_keys && f.x && ui.is_enabled()) {
+    if chat_interactive && (hit.activated || (!bp.chat_keys && f.x)) {
         bp.chat_emoticon_picker = false;
         bp.chat_keys = true;
         bp.osk.reset_focus();
         bp.focus.current = Some(input_id);
     }
-    let (emo_rect, emo_hit) = button(
-        bp,
-        ui,
-        f,
-        chat_emoticons::button_id(),
-        pos2(field.right() + 14.0 * s, bottom - 72.0 * s),
-        emo_w,
-        Some(icons::SPARKLE),
-        emo_label,
-        if bp.chat_emoticon_picker { Kind::Primary } else { Kind::Secondary },
-        None,
-    );
-    if emo_hit.activated || (!bp.chat_keys && f.y && ui.is_enabled()) {
+    let empty_box = !connected || bp.drafts.text.trim().is_empty();
+    let (emo_hit, send_hit) = if steam_skin {
+        use super::steam_ui::primitives::{SpButtonKind, sp_button};
+        let emo_rect = Rect::from_min_size(
+            pos2(field.right() + btn_gap, bottom - steam_btn_h),
+            vec2(emo_w, steam_btn_h),
+        );
+        let send_rect = Rect::from_min_size(
+            pos2(emo_rect.right() + btn_gap, bottom - steam_btn_h),
+            vec2(send_w, steam_btn_h),
+        );
+        let emo_kind = if bp.chat_emoticon_picker {
+            SpButtonKind::InstallBlue
+        } else {
+            SpButtonKind::Neutral
+        };
+        let send_kind = if empty_box {
+            SpButtonKind::Neutral
+        } else {
+            SpButtonKind::InstallBlue
+        };
+        let eh = shelf_hit(chat_interactive, || {
+            sp_button(
+                ui,
+                &mut bp.focus,
+                chat_emoticons::button_id(),
+                emo_rect,
+                ui.clip_rect(),
+                Some(icons::SPARKLE),
+                emo_label,
+                emo_kind,
+                None,
+                s,
+            )
+        });
+        let sh = shelf_hit(chat_interactive, || {
+            sp_button(
+                ui,
+                &mut bp.focus,
+                Id::unique(("bp-chat-send", target)),
+                send_rect,
+                ui.clip_rect(),
+                Some(icons::SEND),
+                send_label,
+                send_kind,
+                None,
+                s,
+            )
+        });
+        if !chat_interactive {
+            let r = paint::radius(2.0 * s);
+            p.rect_filled(emo_rect, r, super::steam_skin::SpPalette::GREYNEUTRAL_7);
+            paint::line(&p, emo_rect.center(), Align2::CENTER_CENTER, emo_label, w::font_bold(14.5 * s), super::steam_skin::SpPalette::HIGH_EMPHASIS, (emo_rect.width() - 12.0 * s).max(1.0));
+            p.rect_filled(send_rect, r, if empty_box { super::steam_skin::SpPalette::GREYNEUTRAL_7 } else { super::steam_skin::SpPalette::BLUE_8 });
+            paint::line(&p, send_rect.center(), Align2::CENTER_CENTER, send_label, w::font_bold(14.5 * s), super::steam_skin::SpPalette::HIGH_EMPHASIS, (send_rect.width() - 12.0 * s).max(1.0));
+        }
+        (eh, sh)
+    } else {
+        let (emo_rect, eh) = button(
+            bp,
+            ui,
+            f,
+            chat_emoticons::button_id(),
+            pos2(field.right() + btn_gap, bottom - 72.0 * s),
+            emo_w,
+            Some(icons::SPARKLE),
+            emo_label,
+            if bp.chat_emoticon_picker { Kind::Primary } else { Kind::Secondary },
+            None,
+        );
+        let (_, sh) = button(
+            bp,
+            ui,
+            f,
+            Id::unique(("bp-chat-send", target)),
+            pos2(emo_rect.right() + btn_gap, bottom - 72.0 * s),
+            send_w,
+            Some(icons::SEND),
+            send_label,
+            if empty_box { Kind::Secondary } else { Kind::Primary },
+            None,
+        );
+        (eh, sh)
+    };
+    if chat_interactive && (emo_hit.activated || (!bp.chat_keys && f.y)) {
         bp.chat_emoticon_picker = !bp.chat_emoticon_picker;
         if bp.chat_emoticon_picker {
             bp.chat_keys = false;
@@ -12018,27 +12482,24 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         }
         ui.ctx().request_repaint();
     }
-    let empty_box = !connected || bp.drafts.text.trim().is_empty();
-    let (_, send_hit) = button(bp, ui, f, Id::unique(("bp-chat-send", target)), pos2(emo_rect.right() + 14.0 * s, bottom - 72.0 * s), send_w, Some(icons::SEND), send_label, if empty_box { Kind::Secondary } else { Kind::Primary }, None);
-    if connected && send_hit.activated && !bp.osk.composing() {
+    if chat_interactive && connected && send_hit.activated && !bp.osk.composing() {
         bp.drafts.request(target);
     }
-    bp.preferred = Some(input_id);
+    if chat_interactive {
+        bp.preferred = Some(input_id);
+    }
 
     // Inline draft preview strip + optional 6-column emoticon picker tray above the composer.
+    // (In Steam mode, external URL confirmation renders as a centered D01 modal shell below.)
     let mut stack_bottom = field.top() - 12.0 * s;
-    let pending_url_key = Id::unique(("bp-chat-pending-url", target));
-    let mut pending_url = ui.ctx().data(|d| d.get_temp::<Option<String>>(pending_url_key)).flatten();
-    if let Some(confirm_url) = pending_url.clone() {
+    if !steam_skin
+        && let Some(confirm_url) = pending_url.clone()
+    {
         let bar_h = 92.0 * s;
         let bar = Rect::from_min_max(pos2(left, stack_bottom - bar_h), pos2(right, stack_bottom));
-        let rad = paint::radius(if steam_skin { 6.0 * s } else { 14.0 * s });
-        let fill = if steam_skin { super::steam_skin_views::STEAM_SURFACE_ELEVATED } else { f.t.surface };
-        let border = if steam_skin { chat_history::STEAM_BORDER_SUBTLE } else { f.t.border };
-        let fg = if steam_skin { super::steam_skin_views::STEAM_TEXT_PRIMARY } else { f.t.text };
-        let fg_dim = if steam_skin { chat_history::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
-        p.rect_filled(bar, rad, fill);
-        p.rect_stroke(bar, rad, egui::Stroke::new(1.0 * s, border), egui::StrokeKind::Inside);
+        let rad = paint::radius(14.0 * s);
+        p.rect_filled(bar, rad, f.t.surface);
+        p.rect_stroke(bar, rad, egui::Stroke::new(1.0 * s, f.t.border), egui::StrokeKind::Inside);
 
         let cancel_label = t!("Cancel");
         let open_label = t!("Open in browser");
@@ -12054,7 +12515,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             Align2::LEFT_TOP,
             t!("Open in browser"),
             w::font_semibold(18.0 * s),
-            fg,
+            f.t.text,
             text_w,
         );
         paint::line(
@@ -12063,7 +12524,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             Align2::LEFT_TOP,
             &confirm_url,
             w::font(16.0 * s),
-            fg_dim,
+            f.t.text_dim,
             text_w,
         );
         let cancel_id = Id::unique(("bp-chat-url-cancel", target));
@@ -12114,7 +12575,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                 (m.from, m.time, text, m.invite.is_some())
             }).collect(),
     };
-    let hist = bp.focus.item(ui, chat_history_id(), area, ui.clip_rect(), Place::Page);
+    let hist = shelf_hit(chat_interactive, || {
+        bp.focus.item(ui, chat_history_id(), area, ui.clip_rect(), Place::Page)
+    });
     if steam_skin {
         use super::steam_skin_views as ssv;
         let frame_layout = ssv::FriendsChatLayout {
@@ -12273,8 +12736,32 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         }
     }
     let clip = p.with_clip_rect(area.shrink(2.0));
+    let chat_dim_col = if steam_skin {
+        super::steam_skin::SpPalette::GREYNEUTRAL_11
+    } else {
+        f.t.text_dim
+    };
+    let chat_faint_col = if steam_skin {
+        super::steam_skin::SpPalette::GREYNEUTRAL_11
+    } else {
+        f.t.text_faint
+    };
+    let chat_sender_col = if steam_skin {
+        super::steam_skin::SpPalette::GREYNEUTRAL_12
+    } else {
+        f.t.text_dim
+    };
+    let mut rich_theme = f.t.clone();
+    if steam_skin {
+        rich_theme.text = super::steam_skin::SpPalette::HIGH_EMPHASIS;
+        rich_theme.text_dim = super::steam_skin::SpPalette::GREYNEUTRAL_11;
+        rich_theme.text_faint = super::steam_skin::SpPalette::GREYNEUTRAL_11;
+        rich_theme.accent = super::steam_skin::SpPalette::BLUE_8;
+        rich_theme.surface = super::steam_skin::SpPalette::GREYNEUTRAL_6;
+        rich_theme.border = super::steam_skin::SpPalette::GREYNEUTRAL_8;
+    }
     if messages.is_empty() {
-        paint::line(&p, area.center(), Align2::CENTER_CENTER, empty_history, w::font(22.0 * s), f.t.text_faint, area.width() - 24.0 * s);
+        paint::line(&p, area.center(), Align2::CENTER_CENTER, empty_history, w::font(22.0 * s), chat_faint_col, area.width() - 24.0 * s);
     }
     // Borrow cache temporarily without cloning the entire layout vector.
     let cache = bp.chat_layout_cache.take();
@@ -12292,12 +12779,12 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             let bubble = Rect::from_min_size(pos2(bx, y), size);
             if let Some(label) = separator {
                 paint::line(&clip, pos2(area.center().x, y - sender_h - day_h * 0.5),
-                    Align2::CENTER_CENTER, label, w::font(17.0 * s), f.t.text_dim, area.width() - 2.0 * pad);
+                    Align2::CENTER_CENTER, label, w::font(17.0 * s), chat_dim_col, area.width() - 2.0 * pad);
             }
             if sender_h > 0.0 {
                 let label = chat_history::sanitize_display_text(&f.app.state.persona(*from).display_name());
                 let (x, align) = if mine { (bubble.right(), Align2::RIGHT_BOTTOM) } else { (bx, Align2::LEFT_BOTTOM) };
-                paint::line(&clip, pos2(x, y - 2.0 * s), align, &label, w::font(16.0 * s), f.t.text_dim, wrap);
+                paint::line(&clip, pos2(x, y - 2.0 * s), align, &label, w::font(16.0 * s), chat_sender_col, wrap);
             }
             let link = if *invited { None } else { text.split_whitespace().find_map(|word| {
                 crate::builtin::hub::route(word.trim_matches(|ch| matches!(ch, '(' | ')' | '<' | '>' | ',' | '.')))
@@ -12316,7 +12803,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             let message_id = Id::unique(("bp-message", target, time, at.to_bits()));
             let mut steam_bubble_focused = false;
             let response = if let Some(link) = link {
-                let hit = bp.focus.item(ui, message_id, bubble.intersect(area), area, Place::Page);
+                let hit = shelf_hit(chat_interactive, || {
+                    bp.focus.item(ui, message_id, bubble.intersect(area), area, Place::Page)
+                });
                 if hit.focused {
                     if steam_skin {
                         bp.focus.hide_ring();
@@ -12325,13 +12814,15 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                         bp.focus.ring_around(bubble.intersect(area), 16.0 * s);
                     }
                 }
-                if hit.activated {
+                if chat_interactive && hit.activated {
                     let (page, arg) = link.to_page();
                     f.actions.push(Action::Navigate { page, arg });
                 }
                 hit.response
             } else if let Some(ext_url) = external_url {
-                let hit = bp.focus.item(ui, message_id, bubble.intersect(area), area, Place::Page);
+                let hit = shelf_hit(chat_interactive, || {
+                    bp.focus.item(ui, message_id, bubble.intersect(area), area, Place::Page)
+                });
                 if hit.focused {
                     if steam_skin {
                         bp.focus.hide_ring();
@@ -12340,7 +12831,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                         bp.focus.ring_around(bubble.intersect(area), 16.0 * s);
                     }
                 }
-                if hit.activated {
+                if chat_interactive && hit.activated {
                     // A7: opening any external URL from Big Picture requires explicit confirmation.
                     pending_url = Some(ext_url);
                     ui.ctx().request_repaint();
@@ -12348,7 +12839,8 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                 hit.response
             } else {
                 let visible = bubble.intersect(area);
-                visible.is_positive().then(|| ui.interact(visible, message_id, egui::Sense::click()))
+                (chat_interactive && visible.is_positive())
+                    .then(|| ui.interact(visible, message_id, egui::Sense::click()))
             };
             if let Some(response) = response {
                 response.context_menu(|ui| {
@@ -12375,7 +12867,10 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                 let inner = bubble.shrink2(vec2(18.0 * s, 12.0 * s));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
                 child.set_clip_rect(child.clip_rect().intersect(area.shrink(2.0)));
-                if let Some(clicked_url) = ui::steam_text::show_pieces(&mut child, &f.t, &pieces, 22.0 * s, bubble_fg) {
+                if !chat_interactive {
+                    child.disable();
+                }
+                if let Some(clicked_url) = ui::steam_text::show_pieces(&mut child, &rich_theme, &pieces, 22.0 * s, bubble_fg) {
                     if let Some(hub_link) = crate::builtin::hub::route(&clicked_url) {
                         let (page, arg) = hub_link.to_page();
                         f.actions.push(Action::Navigate { page, arg });
@@ -12389,10 +12884,94 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             }
             let (anchor, align) = if mine { (bubble.right_bottom() + vec2(-4.0 * s, 4.0 * s), Align2::RIGHT_TOP) } else { (bubble.left_bottom() + vec2(4.0 * s, 4.0 * s), Align2::LEFT_TOP) };
             if meta.show_timestamp && time != 0 {
-                clip.text(anchor, align, chat_history::format_message_timestamp(time, tz), w::font(15.0 * s), f.t.text_faint);
+                clip.text(anchor, align, chat_history::format_message_timestamp(time, tz), w::font(15.0 * s), chat_faint_col);
             }
         }
         bp.chat_layout_cache = Some(cache);
+    }
+
+    // Centered SteamOS `D01` external-URL confirmation modal (Cancel strictly first & default-focused).
+    if steam_skin
+        && let Some(confirm_url) = pending_url.clone()
+    {
+        use super::steam_skin::SpPalette;
+        use super::steam_ui::modals::{confirm_card_width, zoo};
+        let modal_screen = ui.max_rect();
+        let card_w = confirm_card_width(modal_screen, s);
+        let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
+        let card_h = (220.0 * s).min((modal_screen.height() - 32.0 * s).max(160.0));
+        let card = Rect::from_center_size(modal_screen.center(), vec2(card_w, card_h));
+        let chrome = zoo::paint_d01_modal_shell(ui, modal_screen, card, 1.0, s, ui.is_enabled());
+        let pad_x = 28.0 * s;
+        let inner_w = (card_w - 2.0 * pad_x).max(120.0 * s);
+        let mut cy = card.top() + 24.0 * s;
+        zoo::paint_zoo_section_heading(
+            ui.painter(),
+            card.left() + pad_x,
+            &mut cy,
+            inner_w,
+            t!("Open in browser"),
+            true,
+            s,
+        );
+        paint::wrapped(
+            ui.painter(),
+            pos2(card.left() + pad_x, cy),
+            &confirm_url,
+            w::font(15.5 * s),
+            SpPalette::FIELD_LABEL,
+            inner_w,
+            3,
+        );
+        let btn_gap = zoo::MODAL_BUTTON_ROW_GAP_CSS * s;
+        let btn_w = ((inner_w - btn_gap) * 0.5).max(80.0 * s);
+        let by = card.bottom() - 24.0 * s - btn_h;
+        let cancel_r = Rect::from_min_size(pos2(card.left() + pad_x, by), vec2(btn_w, btn_h));
+        let open_r = Rect::from_min_size(pos2(cancel_r.right() + btn_gap, by), vec2(btn_w, btn_h));
+        let modal_clip = card.intersect(modal_screen);
+        let cancel_id = Id::unique(("bp-chat-url-cancel", target));
+        let open_id = Id::unique(("bp-chat-url-open", target));
+        bp.preferred = Some(cancel_id);
+        let cancel_hit = zoo::zoo_focus_button(
+            ui,
+            &mut bp.focus,
+            cancel_id,
+            cancel_r,
+            modal_clip,
+            Some(icons::X),
+            t!("Cancel"),
+            zoo::ZooButtonState::Idle,
+            false,
+            true,
+            s,
+        );
+        let open_hit = zoo::zoo_focus_button(
+            ui,
+            &mut bp.focus,
+            open_id,
+            open_r,
+            modal_clip,
+            Some(icons::EXTERNAL),
+            t!("Open in browser"),
+            zoo::ZooButtonState::PrimaryBlue,
+            false,
+            true,
+            s,
+        );
+        if cancel_hit.activated || chrome.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            pending_url = None;
+            bp.focus.current = Some(chat_history_id());
+            bp.focus.by_pointer = false;
+            ui.ctx().request_repaint();
+        } else if open_hit.activated {
+            if let Some(safe_url) = ui::steam_text::validate_chat_url(&confirm_url) {
+                crate::links::open_http(&safe_url);
+            }
+            pending_url = None;
+            bp.focus.current = Some(chat_history_id());
+            bp.focus.by_pointer = false;
+            ui.ctx().request_repaint();
+        }
     }
     ui.ctx().data_mut(|d| d.insert_temp(pending_url_key, pending_url));
     // Where you are in a long conversation.
