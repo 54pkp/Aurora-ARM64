@@ -67,6 +67,14 @@ pub(crate) fn paint_power_backdrop(
     });
 }
 
+pub(crate) fn paint_notification_backdrop(
+    p: &Painter, bounds: Rect, panel_left: f32, scale: f32, extent: f32,
+) {
+    shared::paint_notification_backdrop(p, bounds, panel_left, scale, extent, |blur| {
+        same_frame_callback(p, false, blur)
+    });
+}
+
 pub(crate) fn paint_launcher_qam_underlay(
     p: &Painter,
     bounds: Rect,

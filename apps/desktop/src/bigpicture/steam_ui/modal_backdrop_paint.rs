@@ -6,6 +6,8 @@ use std::{any::Any, sync::Arc};
 
 const D01_DIM: f32 = 0.85;
 const D01_BLUR_CSS_PX: f32 = 3.0;
+const D02_DIM: f32 = 0.70;
+const D02_BLUR_CSS_PX: f32 = 8.0;
 const MAX_RADIUS: usize = 48;
 #[allow(dead_code, reason = "GPU transport uses the paired taps; CPU raster uses full taps")]
 pub(crate) const MAX_PAIRS: usize = MAX_RADIUS / 2 + 1;
@@ -22,6 +24,40 @@ pub(crate) fn paint_power_backdrop(
     extent: f32,
     callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
 ) {
+    paint_dimmed_backdrop(painter, rect, points_per_css_px, extent, D01_DIM, D01_BLUR_CSS_PX, callback);
+}
+
+/// Notification is D02, not a D01 modal or a second A04 veil. Only the
+/// exposed part of the launcher is visible beside the opaque drawer.
+#[allow(dead_code, reason = "production Glow and shared render regression")]
+pub(crate) fn paint_notification_backdrop(
+    painter: &Painter,
+    bounds: Rect,
+    panel_left: f32,
+    scale: f32,
+    extent: f32,
+    callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
+) {
+    if !bounds.is_finite() || !panel_left.is_finite() {
+        return;
+    }
+    let exposed = Rect::from_min_max(bounds.min,
+        egui::pos2(panel_left.min(bounds.right()), bounds.bottom()));
+    let sample = extent.is_finite() && painter.opacity() >= 0.999;
+    paint_dimmed_backdrop(painter, exposed, scale, extent, D02_DIM, D02_BLUR_CSS_PX, |blur| {
+        if sample { callback(blur) } else { None }
+    });
+}
+
+fn paint_dimmed_backdrop(
+    painter: &Painter,
+    rect: Rect,
+    points_per_css_px: f32,
+    extent: f32,
+    dim: f32,
+    blur_css_px: f32,
+    callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
+) {
     let rect = rect.intersect(painter.clip_rect());
     if !rect.is_finite() || !rect.is_positive() {
         return;
@@ -32,7 +68,7 @@ pub(crate) fn paint_power_backdrop(
         return;
     }
     let p = painter.with_clip_rect(rect);
-    let sigma_points = D01_BLUR_CSS_PX * points_per_css_px * extent;
+    let sigma_points = blur_css_px * points_per_css_px * extent;
     if sigma_points.is_finite() && sigma_points > 0.0 {
         if let Some(callback) = callback(BackdropBlur { sigma_points }) {
             p.add(egui::PaintCallback { rect, callback });
@@ -42,7 +78,7 @@ pub(crate) fn paint_power_backdrop(
     p.rect_filled(
         rect,
         0.0,
-        Color32::from_black_alpha((255.0 * D01_DIM * extent).round() as u8),
+        Color32::from_black_alpha((255.0 * dim * extent).round() as u8),
     );
 }
 
@@ -234,6 +270,53 @@ mod tests {
             }).collect::<Vec<_>>();
             assert_eq!(dims, expected.map(Color32::from_black_alpha).into_iter().collect::<Vec<_>>());
             assert_eq!(calls.get(), i32::from(callback_attempted));
+        }
+    }
+
+    #[test]
+    fn notification_d02_has_one_exposed_dim_and_its_own_blur() {
+        let ctx = egui::Context::default();
+        let bounds = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 80.0));
+        let exposed = Rect::from_min_max(bounds.min, egui::pos2(60.0, 80.0));
+        for (supported, extent, alpha, sigma) in [(true, 1.0, 179, 8.0), (false, 1.0, 179, 8.0), (true, 0.5, 89, 4.0)] {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint_notification_backdrop(ui.painter(), bounds, 60.0, 1.0, extent, |blur| {
+                    assert_eq!(blur.sigma_points, sigma);
+                    supported.then(|| Arc::new(blur) as Arc<dyn Any + Send + Sync>)
+                });
+            });
+            out.textures_delta.clear();
+            let dims: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.rect == exposed => Some(r.fill),
+                _ => None,
+            }).collect();
+            assert_eq!(dims, vec![Color32::from_black_alpha(alpha)]);
+            let markers: Vec<_> = out.shapes.iter().enumerate().filter_map(|(i, shape)| match &shape.shape {
+                egui::Shape::Callback(m) => Some((i, m)),
+                _ => None,
+            }).collect();
+            assert_eq!(markers.len(), usize::from(supported));
+            if let Some((i, mark)) = markers.first() {
+                assert_eq!(mark.rect, exposed);
+                let dim = out.shapes.iter().position(|shape| matches!(&shape.shape,
+                    egui::Shape::Rect(r) if r.rect == exposed)).unwrap();
+                assert!(*i < dim);
+                let blur = mark.callback.downcast_ref::<BackdropBlur>().unwrap();
+                let kernel = BlurKernel::new(blur.sigma_points, 1.0).unwrap();
+                let mut frame = vec![255u8; 100 * 80 * 4];
+                for row in frame.chunks_exact_mut(100 * 4) {
+                    for pixel in row[..30 * 4].chunks_exact_mut(4) {
+                        pixel.copy_from_slice(&[0, 0, 0, 255]);
+                    }
+                }
+                let original = frame.clone();
+                assert!(blur_rgba8(&mut frame, 100, 80, mark.rect, &kernel));
+                assert!(frame[(40 * 100 + 29) * 4] > 0);
+                assert!(frame[(40 * 100 + 30) * 4] < 255);
+                for (a, b) in frame.chunks_exact(100 * 4).zip(original.chunks_exact(100 * 4)) {
+                    assert_eq!(&a[60 * 4..], &b[60 * 4..]);
+                }
+            }
         }
     }
 

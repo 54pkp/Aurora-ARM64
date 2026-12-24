@@ -1155,9 +1155,12 @@ fn draw_steam_qam_panel(
     s: f32,
     extent: f32,
     is_ingame: bool,
+    draw_legacy_veil: bool,
 ) -> bool {
     let p = ui.painter().with_clip_rect(layout.bounds);
-    primitives::paint_qam_veil(&p, layout.bounds, extent, is_ingame);
+    if draw_legacy_veil {
+        primitives::paint_qam_veil(&p, layout.bounds, extent, is_ingame);
+    }
     // A narrow linear edge fades into the existing veil without painting the whole panel.
     let edge = layout.panel_rect;
     let mut shadow = egui::Mesh::default();
@@ -1335,13 +1338,23 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if let Some(wait) = qam_wake_delay(animating, false) { ui.ctx().request_repaint_after(wait); }
     let (panel, outside, content_pane) = if let Some(layout) = steam_layout {
         // Only the launcher has the already-painted underlay on this surface.
-        if !bp.in_game() && !ui.ctx().data(|d| d.get_temp::<bool>(
-            Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)) {
+        let launcher_material = !bp.in_game() && !ui.ctx().data(|d| d.get_temp::<bool>(
+            Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
+        let d02_notification = launcher_material && !drawer_surface
+            && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+            && drawer.active_steam_tab() == SteamRailTab::Notifications;
+        if d02_notification {
+            // D02 owns its exact .70 + 8 material before foreground ink;
+            // don't also submit the generic QAM sampler or legacy veil.
+            super::steam_ui::modal_backdrop_gl::paint_notification_backdrop(
+                ui.painter(), layout.bounds, layout.panel_rect.left(), s, e,
+            );
+        } else if launcher_material {
             super::steam_ui::modal_backdrop_gl::paint_launcher_qam_underlay(
                 ui.painter(), layout.bounds, layout.panel_rect.left(), s, e,
             );
         }
-        let clicked = draw_steam_qam_panel(ui, layout, &palette, s, e, drawer_surface);
+        let clicked = draw_steam_qam_panel(ui, layout, &palette, s, e, drawer_surface, !d02_notification);
         (layout.panel_rect, clicked, layout.content_pane)
     } else {
         let (panel, clicked) = drawer_panel(ui, &theme, screen, width, s, e, "bp-qa");
@@ -5954,7 +5967,7 @@ fn steam_qam_old_close_area_is_inert_and_scrim_still_dismisses() {
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), focused: true, time: Some(time), events, ..Default::default() },
                 |ui| {
-                    let clicked = draw_steam_qam_panel(ui, layout, &palette, 1.0, 1.0, in_game);
+                    let clicked = draw_steam_qam_panel(ui, layout, &palette, 1.0, 1.0, in_game, true);
                     outside_clicked |= clicked;
                     if clicked {
                         drawer.dismiss_outside(time, super::handoff::focused(ui.ctx()), false);
@@ -6027,7 +6040,7 @@ fn w15_qam_real_rail_click_uses_widened_panel_not_the_scrim() {
             screen_rect: Some(screen), focused: true, time: Some(time), events,
             ..Default::default()
         }, |ui| {
-            let outside = draw_steam_qam_panel(ui, qam, &pal, s, 1.0, true);
+            let outside = draw_steam_qam_panel(ui, qam, &pal, s, 1.0, true, true);
             let mut clip = clipped_child(ui, qam.panel_rect, qam.panel_rect.intersect(qam.bounds));
             rail::begin_focus(&clip, &mut focus, rail::RailInput {
                 preferred_entry: &[],
@@ -6110,7 +6123,7 @@ fn w16_qam_neutralizes_only_the_launcher_scrim_without_changing_extent_or_panels
             let qam = rail::compute_qam_layout(screen, s, extent, ingame);
             let ctx = egui::Context::default();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                assert!(!draw_steam_qam_panel(ui, qam, &palette, s, extent, ingame));
+                assert!(!draw_steam_qam_panel(ui, qam, &palette, s, extent, ingame, true));
             });
             out.textures_delta.clear();
             let rects: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -6145,7 +6158,7 @@ fn w181_qam_media_fills_native_band_and_dpad_down_reaches_media() {
             screen_rect: Some(screen), focused: true, time: Some(time), events,
             ..Default::default()
         }, |ui| {
-            let _ = draw_steam_qam_panel(ui, qam, &palette, s, 1.0, true);
+            let _ = draw_steam_qam_panel(ui, qam, &palette, s, 1.0, true, true);
             let mut clip = clipped_child(ui, qam.panel_rect, qam.panel_rect.intersect(qam.bounds));
             rail::begin_focus(&clip, &mut focus, rail::RailInput {
                 preferred_entry: &[],
