@@ -21,8 +21,10 @@ pub(crate) use extra_paint::{
     EMOJI_CATEGORY_BAR_HEIGHT_CSS, EMOJI_CATEGORY_COUNT, EMOJI_PANEL_HEIGHT_CSS,
     EMOJI_TAB_ACTIVE_BG, EMOJI_TAB_IDLE_BG, EMOJI_TAB_SEPARATOR_BG, EmojiPanelLayout,
     STEAM_EMOJI_CATEGORIES, STEAM_EMOJI_KEYS, STEAM_OSK_SHIFT_LABEL_ALPHA, STEAM_SYMBOL_KEYS,
-    SteamOskCapStyle, SteamOskShiftVisual, layout_candidate_bar, layout_emoji_panel,
-    paint_candidate_bar, paint_emoji_panel_chrome, steam_osk_shift_style,
+    SteamOskActionPlacement, SteamOskCapStyle, SteamOskShiftVisual, SteamOskUtilityIcon,
+    layout_candidate_bar, layout_emoji_panel, paint_candidate_bar, paint_emoji_panel_chrome,
+    paint_steam_osk_utility_icon, steam_osk_badge_rect, steam_osk_label_anchor,
+    steam_osk_shift_style,
 };
 #[allow(unused_imports)]
 pub(crate) use wash::{
@@ -193,7 +195,8 @@ pub(crate) fn paint_host_cap(
     if !rect_is_finite(rect) || !rect.is_positive() {
         return;
     }
-    let clip = rect.intersect(p.clip_rect());
+    let panel_clip = p.clip_rect();
+    let clip = rect.intersect(panel_clip);
     if !clip.is_positive() {
         return;
     }
@@ -257,22 +260,55 @@ pub(crate) fn paint_host_cap(
         }
     }
     let family = family.filter(|family| *family != GlyphFamily::Keyboard);
+    let action_placement = if ordinary_reference && legend == 0.0 && cap.secondary_label.is_none() {
+        match (cap.kind, cap.badge) {
+            (SteamOskKeyKind::Character, Some(SteamGlyph::FaceY)) => SteamOskActionPlacement::Spacebar,
+            (_, Some(SteamGlyph::L3)) => SteamOskActionPlacement::LeftModifier,
+            (_, Some(SteamGlyph::Lt)) => {
+                if rect.center().x < panel_clip.center().x {
+                    SteamOskActionPlacement::LeftModifier
+                } else {
+                    SteamOskActionPlacement::RightModifier
+                }
+            }
+            (_, Some(SteamGlyph::FaceX | SteamGlyph::Rt)) => SteamOskActionPlacement::RightModifier,
+            (SteamOskKeyKind::Modifier, None) if matches!(cap.label, "Tab" | "⇧ Tab") => {
+                SteamOskActionPlacement::LeftModifier
+            }
+            _ => SteamOskActionPlacement::Centered,
+        }
+    } else {
+        SteamOskActionPlacement::Centered
+    };
     let mut badge_w = 0.0;
+    let mut painted_badge = false;
     if let Some((glyph, family)) = cap.badge.zip(family)
         && rect.width() >= 34.0 * s
     {
-        let badge_dim = if ordinary_reference { 20.0 * s } else { 18.0 * s };
-        badge_w = badge_dim + 4.0 * s;
-        let box_rect = Rect::from_center_size(
-            pos2(rect.left() + badge_w * 0.5 + 4.0 * s, rect.center().y), vec2(badge_dim, badge_dim),
-        );
+        painted_badge = true;
+        let box_rect = if ordinary_reference && action_placement != SteamOskActionPlacement::Centered {
+            badge_w = 26.0 * s;
+            steam_osk_badge_rect(rect, action_placement, s)
+        } else {
+            let badge_dim = if ordinary_reference { 20.0 * s } else { 18.0 * s };
+            badge_w = badge_dim + 4.0 * s;
+            Rect::from_center_size(
+                pos2(rect.left() + badge_w * 0.5 + 4.0 * s, rect.center().y),
+                vec2(badge_dim, badge_dim),
+            )
+        };
         paint_glyph(&p, box_rect, remap_face(glyph, family, swapped_ab), family, glyph_style, s);
     }
     let ordinary_character = ordinary_reference && single && matches!(cap.kind, SteamOskKeyKind::Character);
+    let spacebar_caption = ordinary_reference && action_placement == SteamOskActionPlacement::Spacebar;
     // The 24–28px compact IME strip is not evidence for the ordinary cap's font.
     let reference_font = colors.reference_action_label && (!single
         || !matches!(cap.kind, SteamOskKeyKind::Character) || ordinary_character);
     let (mut size, medium) = cap_primary_style(cap.kind, single, reference_font, s);
+    if spacebar_caption {
+        // tb1d3.osk.{symbols-shift,emoji}: spacebar layout caption is 16 CSS regular centered.
+        size = (16.0 * s).clamp(12.0, 24.0);
+    }
     let shift_bold = ordinary_reference
         && !single
         && (matches!(cap.kind, SteamOskKeyKind::OneShotShift) || shift_or_caps_lock);
@@ -280,22 +316,33 @@ pub(crate) fn paint_host_cap(
         // tb1d3.osk.{shift,symbols}: 12/16 CSS w700 bold on active Shift/Caps caps.
         size = (12.0 * s).clamp(10.0, 18.0);
     }
-    let font = |size| if ordinary_character { w::font(size) }
+    let font = |size| if ordinary_character || spacebar_caption { w::font(size) }
         else if shift_bold { w::font_bold(size) }
         else if medium { w::font_medium(size) } else { w::font_semibold(size) };
     if !single || legend > 0.0 {
         let width = p.layout_no_wrap(cap.label.to_owned(), font(size), ink).size().x;
-        let cap = (rect.width() - 8.0 * s - badge_w - legend).max(1.0);
-        if width > cap {
-            size = (size * cap / width).clamp(if legend > 0.0 { 1.0 } else { 9.0 }, size);
+        let max_w = if spacebar_caption {
+            (rect.width() - 2.0 * badge_w - 8.0 * s).max(1.0)
+        } else {
+            (rect.width() - 8.0 * s - badge_w - legend).max(1.0)
+        };
+        if width > max_w {
+            size = (size * max_w / width).clamp(if legend > 0.0 { 1.0 } else { 9.0 }, size);
         }
     }
-    let text_area = Rect::from_min_max(pos2(rect.left() + badge_w + legend, rect.top()), rect.max);
-    // Long localized Cancel/Done labels and IME words must never paint over
-    // the physical-key badge or the candidate index in a narrow Steam cap.
-    if text_area.is_positive() {
-        p.with_clip_rect(text_area).text(text_area.center(), Align2::CENTER_CENTER,
-            cap.label, font(size), ink);
+    if ordinary_reference && action_placement != SteamOskActionPlacement::Centered {
+        let (anchor, align, text_area) = steam_osk_label_anchor(rect, action_placement, painted_badge, s);
+        if text_area.is_positive() {
+            p.with_clip_rect(text_area).text(anchor, align, cap.label, font(size), ink);
+        }
+    } else {
+        let text_area = Rect::from_min_max(pos2(rect.left() + badge_w + legend, rect.top()), rect.max);
+        // Long localized Cancel/Done labels and IME words must never paint over
+        // the physical-key badge or the candidate index in a narrow Steam cap.
+        if text_area.is_positive() {
+            p.with_clip_rect(text_area).text(text_area.center(), Align2::CENTER_CENTER,
+                cap.label, font(size), ink);
+        }
     }
 }
 
@@ -835,5 +882,61 @@ mod tests {
         )));
         // Pick 1st retains DARK_TEXT for WCAG parity
         assert_eq!(text_color("Pick 1st"), Some(SpOskPalette::DARK_TEXT));
+    }
+
+    #[test]
+    fn w92_b7_host_cap_steamos_action_alignment_and_spacebar_centering() {
+        let ctx = egui::Context::default();
+        let colors = OskSkinColors::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.5, 761.5));
+        let r_tab = Rect::from_min_size(pos2(38.0, 574.0), vec2(89.5, 44.0));
+        let r_bksp = Rect::from_min_size(pos2(1165.0, 527.0), vec2(150.0, 44.0));
+        let r_space = Rect::from_min_size(pos2(254.0, 715.0), vec2(629.5, 44.0));
+        let r_shift_l = Rect::from_min_size(pos2(38.0, 668.0), vec2(179.0, 44.0));
+        let r_shift_r = Rect::from_min_size(pos2(1136.0, 668.0), vec2(179.0, 44.0));
+
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            paint_host_cap(p, r_tab, SteamOskHostKey {
+                label: "Tab", secondary_label: None, badge: None,
+                kind: SteamOskKeyKind::Modifier, compact_ime_face: false,
+            }, &colors, false, false, Some(GlyphFamily::SteamDeck), false, 1.0);
+            paint_host_cap(p, r_bksp, SteamOskHostKey {
+                label: "Backspace", secondary_label: None, badge: Some(SteamGlyph::FaceX),
+                kind: SteamOskKeyKind::Modifier, compact_ime_face: false,
+            }, &colors, false, false, Some(GlyphFamily::SteamDeck), false, 1.0);
+            paint_host_cap(p, r_space, SteamOskHostKey {
+                label: "English (QWERTY)", secondary_label: None, badge: Some(SteamGlyph::FaceY),
+                kind: SteamOskKeyKind::Character, compact_ime_face: false,
+            }, &colors, false, false, Some(GlyphFamily::SteamDeck), false, 1.0);
+            paint_host_cap(p, r_shift_l, SteamOskHostKey {
+                label: "ShiftL", secondary_label: None, badge: Some(SteamGlyph::Lt),
+                kind: SteamOskKeyKind::OneShotShift, compact_ime_face: false,
+            }, &colors, false, false, Some(GlyphFamily::Xbox), false, 1.0);
+            paint_host_cap(p, r_shift_r, SteamOskHostKey {
+                label: "ShiftR", secondary_label: None, badge: Some(SteamGlyph::Lt),
+                kind: SteamOskKeyKind::OneShotShift, compact_ime_face: false,
+            }, &colors, false, false, Some(GlyphFamily::Xbox), false, 1.0);
+        });
+        out.textures_delta.clear();
+
+        let text_rect = |target: &str| {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == target => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+        };
+        let tab = text_rect("Tab").expect("Tab label");
+        assert!(tab.left() < r_tab.center().x && tab.bottom() > r_tab.center().y, "Tab bottom-left: {tab:?}");
+        let bksp = text_rect("Backspace").expect("Backspace label");
+        assert!(bksp.right() > r_bksp.center().x && bksp.bottom() > r_bksp.center().y, "Backspace bottom-right: {bksp:?}");
+        let space = text_rect("English (QWERTY)").expect("Space caption");
+        assert!((space.center().x - r_space.center().x).abs() < 2.0, "Space caption dead-centered: {space:?}");
+        let sl = text_rect("ShiftL").expect("Left Shift label");
+        let sr = text_rect("ShiftR").expect("Right Shift label");
+        assert!(sl.left() < r_shift_l.center().x, "Left Shift bottom-left: {sl:?}");
+        assert!(sr.right() > r_shift_r.center().x, "Right Shift bottom-right: {sr:?}");
     }
 }

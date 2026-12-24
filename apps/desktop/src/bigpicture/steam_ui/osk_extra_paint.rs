@@ -19,7 +19,8 @@ pub(crate) const CANDIDATE_BANNER_YELLOW: Color32 = Color32::from_rgb(0xff, 0xc8
 
 /// Exact `TB-1d-3` Emoji panel metrics (`tb1d3.osk.emoji.layout.json`: `1353.5×761.5 @ 1.42×`).
 pub(crate) const EMOJI_PANEL_HEIGHT_CSS: f32 = 230.0;
-pub(crate) const EMOJI_CATEGORY_COUNT: usize = 12;
+/// 4 Steam category tabs + 9 standard Emoji category tabs (separated by 1 black divider slot = 14 slots).
+pub(crate) const EMOJI_CATEGORY_COUNT: usize = 13;
 pub(crate) const EMOJI_CATEGORY_BAR_HEIGHT_CSS: f32 = 47.0;
 pub(crate) const EMOJI_CATEGORY_TAB_W_CSS: f32 = 75.5;
 pub(crate) const EMOJI_CATEGORY_TAB_H_CSS: f32 = 44.0;
@@ -34,22 +35,351 @@ pub(crate) const EMOJI_TAB_ACTIVE_BG: Color32 = Color32::from_rgb(0x3d, 0x44, 0x
 pub(crate) const EMOJI_TAB_IDLE_BG: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
 pub(crate) const EMOJI_TAB_SEPARATOR_BG: Color32 = Color32::BLACK;
 
-/// 12 local, account-free Emoji category tabs with ASCII fallbacks matching
-/// the 12-tab top strip in `tb1d3.osk.emoji.png`.
+/// 13 local, account-free Emoji category tabs (4 Steam + 9 Unicode Emoji) matching
+/// the 14-slot (`4 + divider + 9`) top strip in `tb1d3.osk.emoji.png`.
 pub(crate) const STEAM_EMOJI_CATEGORIES: [(&str, &str); EMOJI_CATEGORY_COUNT] = [
     ("🕒", "Rec"),
+    ("💬", "Emote"),
+    ("🏷", "Stick"),
+    ("✨", "Fx"),
+    ("🕘", "Freq"),
     ("😀", "Face"),
-    ("👍", "Hand"),
-    ("❤️", "Heart"),
     ("🧑", "Ppl"),
-    ("🐱", "Anim"),
-    ("🍎", "Food"),
-    ("⚽", "Act"),
-    ("🚀", "Trvl"),
-    ("💡", "Obj"),
-    ("★", "Sym"),
-    ("🏳️", "Flag"),
+    ("🐻", "Anim"),
+    ("🍉", "Food"),
+    ("📍", "Trvl"),
+    ("🎈", "Act"),
+    ("&", "Sym"),
+    ("⚑", "Flag"),
 ];
+
+/// Shared SteamOS OSK keycap action alignment (`osk.default.layout.json` & `tb1d3.osk.*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SteamOskActionPlacement {
+    /// Centered primary glyph / utility label (character caps, `粘贴`, `ABC`).
+    Centered,
+    /// Left-hand modifier cap (`Tab`, `Caps`, left `Shift`): label bottom-left, optional badge bottom-right.
+    LeftModifier,
+    /// Right-hand modifier cap (`Backspace`, `Enter`/`搜索`, right `Shift`): optional badge bottom-left, label bottom-right.
+    RightModifier,
+    /// Spacebar (`Y` glyph bottom-left, layout label dead-centered in full cap).
+    Spacebar,
+}
+
+/// Shared SteamOS OSK utility vector icons for bottom-row caps (`osk.default` & `tb1d3.osk.*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SteamOskUtilityIcon {
+    Emoji,
+    Globe,
+    ArrowsUpLeft { shift_only: bool },
+    ArrowsDownRight { shift_only: bool },
+    DismissKeyboard,
+}
+
+/// Compute exact `20×20 CSS` controller badge rect inside a SteamOS OSK keycap.
+pub(crate) fn steam_osk_badge_rect(
+    rect: Rect,
+    placement: SteamOskActionPlacement,
+    scale: f32,
+) -> Rect {
+    let s = if scale.is_finite() && scale > 0.0 { scale.clamp(0.5, 3.0) } else { 1.0 };
+    let dim = (20.0 * s).min(rect.height() - 4.0 * s).min(rect.width() * 0.4).max(1.0);
+    let side_inset = 6.0 * s;
+    let bottom_inset = match placement {
+        SteamOskActionPlacement::Spacebar => 7.0 * s,
+        _ => 5.0 * s,
+    };
+    let cy = rect.bottom() - bottom_inset - dim * 0.5;
+    let cx = match placement {
+        SteamOskActionPlacement::LeftModifier => rect.right() - side_inset - dim * 0.5,
+        SteamOskActionPlacement::RightModifier | SteamOskActionPlacement::Spacebar => {
+            rect.left() + side_inset + dim * 0.5
+        }
+        SteamOskActionPlacement::Centered => rect.left() + side_inset + dim * 0.5,
+    };
+    Rect::from_center_size(pos2(cx, cy), vec2(dim, dim))
+}
+
+/// Compute exact text anchor `(Pos2, Align2, clip_rect)` for a SteamOS OSK cap label.
+pub(crate) fn steam_osk_label_anchor(
+    rect: Rect,
+    placement: SteamOskActionPlacement,
+    has_badge: bool,
+    scale: f32,
+) -> (Pos2, Align2, Rect) {
+    let s = if scale.is_finite() && scale > 0.0 { scale.clamp(0.5, 3.0) } else { 1.0 };
+    let pad_x = 8.0 * s;
+    let pad_b = 6.0 * s;
+    let badge_reserve = if has_badge { 28.0 * s } else { 0.0 };
+    match placement {
+        SteamOskActionPlacement::LeftModifier => {
+            let max_x = (rect.right() - badge_reserve).max(rect.left() + pad_x);
+            let clip = Rect::from_min_max(pos2(rect.left(), rect.top()), pos2(max_x, rect.bottom()));
+            (pos2(rect.left() + pad_x, rect.bottom() - pad_b), Align2::LEFT_BOTTOM, clip)
+        }
+        SteamOskActionPlacement::RightModifier => {
+            let min_x = (rect.left() + badge_reserve).min(rect.right() - pad_x);
+            let clip = Rect::from_min_max(pos2(min_x, rect.top()), pos2(rect.right(), rect.bottom()));
+            (pos2(rect.right() - pad_x, rect.bottom() - pad_b), Align2::RIGHT_BOTTOM, clip)
+        }
+        SteamOskActionPlacement::Spacebar => {
+            let min_x = (rect.left() + badge_reserve).min(rect.right());
+            let clip = Rect::from_min_max(pos2(min_x, rect.top()), rect.max);
+            (rect.center(), Align2::CENTER_CENTER, clip)
+        }
+        SteamOskActionPlacement::Centered => {
+            let min_x = (rect.left() + badge_reserve).min(rect.right());
+            let clip = Rect::from_min_max(pos2(min_x, rect.top()), rect.max);
+            (clip.center(), Align2::CENTER_CENTER, clip)
+        }
+    }
+}
+
+/// Paint geometric SteamOS monochrome utility icons inside OSK bottom-row caps
+/// (`Emoji`, `Globe`, `▲/◀`, `▼/▶`, `DismissKeyboard`) using pure vector shapes.
+pub(crate) fn paint_steam_osk_utility_icon(
+    p: &Painter,
+    rect: Rect,
+    icon: SteamOskUtilityIcon,
+    ink: Color32,
+    scale: f32,
+) {
+    if !rect.is_finite() || !rect.is_positive() {
+        return;
+    }
+    let s = if scale.is_finite() && scale > 0.0 { scale.clamp(0.5, 3.0) } else { 1.0 };
+    let c = rect.center();
+    let stroke = egui::Stroke::new((1.6 * s).max(1.2), ink);
+    match icon {
+        SteamOskUtilityIcon::Emoji => {
+            let r = (10.5 * s).min(rect.height() * 0.34);
+            p.circle_filled(c, r, ink);
+            let hole = if ink == Color32::WHITE { Color32::BLACK } else { Color32::WHITE };
+            p.circle_filled(c + vec2(-r * 0.34, -r * 0.16), (1.7 * s).max(1.2), hole);
+            p.circle_filled(c + vec2(r * 0.34, -r * 0.16), (1.7 * s).max(1.2), hole);
+            let smile_pts: Vec<Pos2> = (0..=8).map(|i| {
+                let t = std::f32::consts::PI * (0.18 + 0.64 * (i as f32 / 8.0));
+                c + vec2(t.cos() * r * 0.52, t.sin() * r * 0.46 + r * 0.04)
+            }).collect();
+            p.add(egui::Shape::line(smile_pts, egui::Stroke::new((1.7 * s).max(1.2), hole)));
+        }
+        SteamOskUtilityIcon::Globe => {
+            let r = (10.5 * s).min(rect.height() * 0.34);
+            p.circle_stroke(c, r, stroke);
+            // Vertical meridian ellipse + center line
+            let merid_l: Vec<Pos2> = (0..=12).map(|i| {
+                let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / 12.0);
+                c + vec2(-a.cos() * r * 0.48, a.sin() * r)
+            }).collect();
+            let merid_r: Vec<Pos2> = (0..=12).map(|i| {
+                let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / 12.0);
+                c + vec2(a.cos() * r * 0.48, a.sin() * r)
+            }).collect();
+            p.add(egui::Shape::line(merid_l, egui::Stroke::new((1.3 * s).max(1.0), ink)));
+            p.add(egui::Shape::line(merid_r, egui::Stroke::new((1.3 * s).max(1.0), ink)));
+            p.line_segment([c + vec2(-r, 0.0), c + vec2(r, 0.0)], egui::Stroke::new((1.3 * s).max(1.0), ink));
+            let y_lat = r * 0.46;
+            let x_lat = (r * r - y_lat * y_lat).max(0.0).sqrt();
+            p.line_segment([c + vec2(-x_lat, -y_lat), c + vec2(x_lat, -y_lat)], egui::Stroke::new((1.2 * s).max(1.0), ink));
+            p.line_segment([c + vec2(-x_lat, y_lat), c + vec2(x_lat, y_lat)], egui::Stroke::new((1.2 * s).max(1.0), ink));
+        }
+        SteamOskUtilityIcon::ArrowsUpLeft { shift_only } => {
+            let tri_w = 5.5 * s;
+            let tri_h = 4.5 * s;
+            if shift_only {
+                let cy = c.y;
+                p.add(egui::Shape::convex_polygon(
+                    vec![pos2(c.x, cy - tri_h * 0.6), pos2(c.x - tri_w, cy + tri_h * 0.6), pos2(c.x + tri_w, cy + tri_h * 0.6)],
+                    ink, egui::Stroke::NONE,
+                ));
+            } else {
+                let up_y = rect.top() + rect.height() * 0.27;
+                let sub_ink = Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), STEAM_OSK_SHIFT_LABEL_ALPHA);
+                p.add(egui::Shape::convex_polygon(
+                    vec![pos2(c.x, up_y - tri_h * 0.55), pos2(c.x - tri_w * 0.85, up_y + tri_h * 0.55), pos2(c.x + tri_w * 0.85, up_y + tri_h * 0.55)],
+                    sub_ink, egui::Stroke::NONE,
+                ));
+                let lo_y = rect.top() + rect.height() * 0.72;
+                p.add(egui::Shape::convex_polygon(
+                    vec![pos2(c.x - tri_h * 0.7, lo_y), pos2(c.x + tri_h * 0.6, lo_y - tri_w * 0.85), pos2(c.x + tri_h * 0.6, lo_y + tri_w * 0.85)],
+                    ink, egui::Stroke::NONE,
+                ));
+            }
+        }
+        SteamOskUtilityIcon::ArrowsDownRight { shift_only } => {
+            let tri_w = 5.5 * s;
+            let tri_h = 4.5 * s;
+            if shift_only {
+                let cy = c.y;
+                p.add(egui::Shape::convex_polygon(
+                    vec![pos2(c.x, cy + tri_h * 0.6), pos2(c.x - tri_w, cy - tri_h * 0.6), pos2(c.x + tri_w, cy - tri_h * 0.6)],
+                    ink, egui::Stroke::NONE,
+                ));
+            } else {
+                let up_y = rect.top() + rect.height() * 0.27;
+                let sub_ink = Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), STEAM_OSK_SHIFT_LABEL_ALPHA);
+                p.add(egui::Shape::convex_polygon(
+                    vec![pos2(c.x, up_y + tri_h * 0.55), pos2(c.x - tri_w * 0.85, up_y - tri_h * 0.55), pos2(c.x + tri_w * 0.85, up_y - tri_h * 0.55)],
+                    sub_ink, egui::Stroke::NONE,
+                ));
+                let lo_y = rect.top() + rect.height() * 0.72;
+                p.add(egui::Shape::convex_polygon(
+                    vec![pos2(c.x + tri_h * 0.7, lo_y), pos2(c.x - tri_h * 0.6, lo_y - tri_w * 0.85), pos2(c.x - tri_h * 0.6, lo_y + tri_w * 0.85)],
+                    ink, egui::Stroke::NONE,
+                ));
+            }
+        }
+        SteamOskUtilityIcon::DismissKeyboard => {
+            let kb = Rect::from_center_size(c - vec2(0.0, 2.5 * s), vec2(20.0 * s, 12.0 * s));
+            p.rect_filled(kb, CornerRadius::same((1.5 * s).max(1.0) as u8), ink);
+            let hole = if ink == Color32::WHITE { STEAM_OSK_DARK_INK } else { Color32::WHITE };
+            // 2 rows of miniature key dots + spacebar slit
+            for row in 0..2 {
+                let ky = kb.top() + (2.5 + row as f32 * 3.5) * s;
+                for col in 0..5 {
+                    let kx = kb.left() + (2.2 + col as f32 * 3.4) * s;
+                    p.rect_filled(Rect::from_min_size(pos2(kx, ky), vec2(2.0 * s, 1.8 * s)), CornerRadius::ZERO, hole);
+                }
+            }
+            p.rect_filled(Rect::from_min_size(pos2(kb.left() + 5.0 * s, kb.bottom() - 2.6 * s), vec2(10.0 * s, 1.6 * s)), CornerRadius::ZERO, hole);
+            // Down chevron underneath keyboard
+            let ay = kb.bottom() + 4.5 * s;
+            p.add(egui::Shape::convex_polygon(
+                vec![pos2(c.x, ay + 2.5 * s), pos2(c.x - 4.0 * s, ay - 1.5 * s), pos2(c.x + 4.0 * s, ay - 1.5 * s)],
+                ink, egui::Stroke::NONE,
+            ));
+        }
+    }
+}
+
+/// Paint one of the 13 geometric monochrome Emoji category icons matching `tb1d3.osk.emoji.png`.
+fn paint_emoji_category_icon(p: &Painter, rect: Rect, idx: usize, ink: Color32, scale: f32) {
+    let s = if scale.is_finite() && scale > 0.0 { scale.clamp(0.5, 3.0) } else { 1.0 };
+    let c = rect.center();
+    let stroke = egui::Stroke::new((1.6 * s).max(1.2), ink);
+    let bg_hole = if ink == Color32::WHITE { EMOJI_TAB_IDLE_BG } else { Color32::WHITE };
+    match idx {
+        0 => {
+            // Recent clock (outline circle + hands)
+            let r = 8.5 * s;
+            p.circle_stroke(c, r, stroke);
+            p.line_segment([c, c + vec2(0.0, -4.8 * s)], stroke);
+            p.line_segment([c, c + vec2(3.6 * s, 2.2 * s)], stroke);
+        }
+        1 => {
+            // Steam Emoticon speech bubble with smiley
+            let r = 8.5 * s;
+            p.circle_filled(c, r, ink);
+            p.add(egui::Shape::convex_polygon(
+                vec![c + vec2(-5.5 * s, 4.5 * s), c + vec2(-8.5 * s, 9.0 * s), c + vec2(-1.5 * s, 7.0 * s)],
+                ink, egui::Stroke::NONE,
+            ));
+            p.circle_filled(c + vec2(-2.8 * s, -1.5 * s), 1.4 * s, bg_hole);
+            p.circle_filled(c + vec2(2.8 * s, -1.5 * s), 1.4 * s, bg_hole);
+            let pts: Vec<Pos2> = (0..=6).map(|i| {
+                let a = std::f32::consts::PI * (0.2 + 0.6 * i as f32 / 6.0);
+                c + vec2(a.cos() * 4.2 * s, a.sin() * 3.6 * s + 0.8 * s)
+            }).collect();
+            p.add(egui::Shape::line(pts, egui::Stroke::new((1.5 * s).max(1.1), bg_hole)));
+        }
+        2 => {
+            // Sticker page with peeled corner
+            let sq = Rect::from_center_size(c, vec2(15.0 * s, 15.0 * s));
+            p.rect_filled(sq, CornerRadius::same((2.5 * s) as u8), ink);
+            p.add(egui::Shape::convex_polygon(
+                vec![sq.right_bottom(), pos2(sq.right() - 6.0 * s, sq.bottom()), pos2(sq.right(), sq.bottom() - 6.0 * s)],
+                bg_hole, egui::Stroke::NONE,
+            ));
+            p.add(egui::Shape::convex_polygon(
+                vec![pos2(sq.right() - 6.0 * s, sq.bottom() - 6.0 * s), pos2(sq.right() - 6.0 * s, sq.bottom()), pos2(sq.right(), sq.bottom() - 6.0 * s)],
+                bg_hole.gamma_multiply(0.5), egui::Stroke::NONE,
+            ));
+        }
+        3 => {
+            // Sparkles / Effects (4-point star + small satellite star)
+            let star4 = |ctr: Pos2, ro: f32, ri: f32| {
+                let pts = vec![
+                    ctr + vec2(0.0, -ro), ctr + vec2(ri, -ri), ctr + vec2(ro, 0.0), ctr + vec2(ri, ri),
+                    ctr + vec2(0.0, ro), ctr + vec2(-ri, ri), ctr + vec2(-ro, 0.0), ctr + vec2(-ri, -ri),
+                ];
+                p.add(egui::Shape::convex_polygon(vec![pts[0], pts[2], pts[4], pts[6]], ink, egui::Stroke::NONE));
+                p.circle_filled(ctr, ri * 1.15, ink);
+            };
+            star4(c + vec2(-1.5 * s, 1.0 * s), 7.5 * s, 2.2 * s);
+            star4(c + vec2(5.5 * s, -5.0 * s), 3.6 * s, 1.1 * s);
+        }
+        4 => {
+            // Filled clock (recent Unicode emoji)
+            let r = 8.5 * s;
+            p.circle_filled(c, r, ink);
+            let hstroke = egui::Stroke::new((1.7 * s).max(1.2), bg_hole);
+            p.line_segment([c, c + vec2(0.0, -5.0 * s)], hstroke);
+            p.line_segment([c, c + vec2(3.8 * s, 2.0 * s)], hstroke);
+        }
+        5 => {
+            // Smiley face
+            paint_steam_osk_utility_icon(p, Rect::from_center_size(c, vec2(22.0 * s, 22.0 * s)), SteamOskUtilityIcon::Emoji, ink, s * 0.86);
+        }
+        6 => {
+            // People / Baby stroller icon
+            p.rect_filled(Rect::from_center_size(c + vec2(0.0, -1.0 * s), vec2(12.0 * s, 7.5 * s)), CornerRadius::same((3.0 * s) as u8), ink);
+            p.line_segment([c + vec2(-6.0 * s, -4.5 * s), c + vec2(-8.5 * s, -7.5 * s)], stroke);
+            p.circle_filled(c + vec2(-4.0 * s, 6.0 * s), 2.2 * s, ink);
+            p.circle_filled(c + vec2(4.0 * s, 6.0 * s), 2.2 * s, ink);
+        }
+        7 => {
+            // Animals / Bear head
+            p.circle_filled(c + vec2(-6.0 * s, -5.5 * s), 3.2 * s, ink);
+            p.circle_filled(c + vec2(6.0 * s, -5.5 * s), 3.2 * s, ink);
+            p.circle_filled(c + vec2(0.0, 1.0 * s), 7.8 * s, ink);
+            p.circle_filled(c + vec2(-2.6 * s, -0.5 * s), 1.3 * s, bg_hole);
+            p.circle_filled(c + vec2(2.6 * s, -0.5 * s), 1.3 * s, bg_hole);
+            p.circle_filled(c + vec2(0.0, 2.8 * s), 2.0 * s, bg_hole);
+        }
+        8 => {
+            // Food / Watermelon slice
+            let r = 9.0 * s;
+            let mut pts = vec![c + vec2(-r * 0.85, -r * 0.35)];
+            for i in 0..=10 {
+                let a = std::f32::consts::PI * (0.12 + 0.76 * i as f32 / 10.0);
+                pts.push(c + vec2(a.cos() * r, a.sin() * r - 1.5 * s));
+            }
+            p.add(egui::Shape::convex_polygon(pts, ink, egui::Stroke::NONE));
+            for dx in [-3.2 * s, 0.0, 3.2 * s] {
+                p.circle_filled(c + vec2(dx, 1.2 * s), 1.1 * s, bg_hole);
+            }
+        }
+        9 => {
+            // Travel / Map pin
+            p.circle_filled(c + vec2(0.0, -2.5 * s), 6.2 * s, ink);
+            p.add(egui::Shape::convex_polygon(
+                vec![c + vec2(-5.2 * s, 0.0), c + vec2(5.2 * s, 0.0), c + vec2(0.0, 9.0 * s)],
+                ink, egui::Stroke::NONE,
+            ));
+            p.circle_filled(c + vec2(0.0, -2.5 * s), 2.5 * s, bg_hole);
+        }
+        10 => {
+            // Activities / Balloon
+            p.circle_filled(c + vec2(0.0, -2.8 * s), 6.4 * s, ink);
+            p.line_segment([c + vec2(0.0, 3.6 * s), c + vec2(0.0, 9.2 * s)], stroke);
+        }
+        11 => {
+            // Symbols (`&`)
+            let font = FontId::new((18.0 * s).clamp(12.0, 26.0), FontFamily::Proportional);
+            p.text(c, Align2::CENTER_CENTER, "&", font, ink);
+        }
+        _ => {
+            // Flags
+            let pole_x = c.x - 6.0 * s;
+            p.line_segment([pos2(pole_x, c.y - 8.0 * s), pos2(pole_x, c.y + 8.5 * s)], stroke);
+            p.rect_filled(
+                Rect::from_min_size(pos2(pole_x, c.y - 7.5 * s), vec2(12.5 * s, 8.5 * s)),
+                CornerRadius::ZERO,
+                ink,
+            );
+        }
+    }
+}
 
 /// Shift / Caps visual state for `TB-1d-3` OSK states 1 (One-Shot) and 2 (Lock).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,6 +562,27 @@ pub(crate) fn paint_candidate_bar(
     let num_font = FontId::proportional((11.0 * s).clamp(8.5, 16.0));
     let muted = Color32::from_rgb(0x8b, 0x92, 0x9a);
 
+    // Idle status / preview notice mode (`osk.zh-pinyin`, `tb1d3.osk.symbols*`):
+    // center the full `16 CSS` bold `#FFC82C` notice across the entire 24 CSS strip.
+    if candidates.is_empty() && page_count == 0 {
+        if !preedit.is_empty() {
+            let banner_family = if p.fonts_mut(|f| f.families().contains(&FontFamily::Name("bold".into()))) {
+                FontFamily::Name("bold".into())
+            } else {
+                FontFamily::Proportional
+            };
+            let banner_font = FontId::new((16.0 * s).clamp(11.0, 24.0), banner_family);
+            p.text(
+                layout.bar_rect.center(),
+                Align2::CENTER_CENTER,
+                preedit,
+                banner_font,
+                CANDIDATE_BANNER_YELLOW,
+            );
+        }
+        return;
+    }
+
     if !preedit.is_empty() && layout.preedit_rect.is_positive() {
         p.with_clip_rect(layout.preedit_rect.intersect(clip)).text(
             pos2(layout.preedit_rect.left() + 8.0 * s, layout.preedit_rect.center().y),
@@ -370,24 +721,27 @@ pub(crate) fn layout_emoji_panel(panel_rect: Rect, cols: usize, scale: f32) -> E
         vec2(bumper_w, cat_bar_h),
     );
 
-    // 12 category tabs + 1 black separator slot after index 3 (matching tb1d3.osk.emoji.png)
+    // 13 category tabs + 1 black separator slot after index 3 (matching tb1d3.osk.emoji.png:
+    // 14 slots at 78.28 CSS pitch = 75.5 CSS cap + 2.78 CSS seam, centered on shell).
     let total_slots = EMOJI_CATEGORY_COUNT + 1;
     let tabs_avail_left = lb_rect.right() + (16.0 * s).min(inner_w * 0.03);
     let tabs_avail_right = (rb_rect.left() - (16.0 * s).min(inner_w * 0.03)).max(tabs_avail_left);
     let tabs_avail_w = (tabs_avail_right - tabs_avail_left).max(0.0);
+    let slot_gap = 2.78 * s;
     let ideal_slot_w = EMOJI_CATEGORY_TAB_W_CSS * s;
-    let total_gap = gap * (total_slots - 1) as f32;
+    let total_gap = slot_gap * (total_slots - 1) as f32;
     let slot_w = ideal_slot_w.min(((tabs_avail_w - total_gap) / total_slots as f32).max(0.0));
     let used_w = slot_w * total_slots as f32 + total_gap;
-    let start_x = tabs_avail_left + ((tabs_avail_w - used_w) * 0.5).max(0.0);
-    let tab_y = category_bar.top() + 1.0 * s;
-    let tab_h = (EMOJI_CATEGORY_TAB_H_CSS * s).min((cat_bar_h - 2.0 * s).max(0.0));
+    let centered_x = panel_rect.center().x - used_w * 0.5;
+    let start_x = centered_x.clamp(tabs_avail_left, (tabs_avail_right - used_w).max(tabs_avail_left));
+    let tab_y = category_bar.top() + 1.75 * s;
+    let tab_h = (EMOJI_CATEGORY_TAB_H_CSS * s).min((category_bar.bottom() - tab_y).max(0.0));
 
     let mut category_tabs = [Rect::NOTHING; EMOJI_CATEGORY_COUNT];
     let mut separator_slot = Rect::NOTHING;
     let mut cat_i = 0usize;
     for slot_idx in 0..total_slots {
-        let sx = start_x + slot_idx as f32 * (slot_w + gap);
+        let sx = start_x + slot_idx as f32 * (slot_w + slot_gap);
         let r = Rect::from_min_size(pos2(sx, tab_y), vec2(slot_w, tab_h));
         if slot_idx == 4 {
             separator_slot = r;
@@ -397,14 +751,14 @@ pub(crate) fn layout_emoji_panel(panel_rect: Rect, cols: usize, scale: f32) -> E
         }
     }
 
-    // Bottom 7-key action row (`h = 47 CSS`, caps `h = 44 CSS`).
+    // Bottom 7-key action row (`h = 47 CSS`, caps `h = 44 CSS`, aligned flush above 2.25 CSS bottom seam).
     let bot_row_h = (EMOJI_CATEGORY_BAR_HEIGHT_CSS * s).min(panel_rect.height() * 0.30);
     let bot_top = (panel_rect.bottom() - pad_b - bot_row_h).max(category_bar.bottom());
-    let cap_y = bot_top + 1.0 * s;
     let cap_h = (EMOJI_CATEGORY_TAB_H_CSS * s).min((bot_row_h - 2.0 * s).max(0.0));
+    let cap_y = (panel_rect.bottom() - 2.25 * s - cap_h).max(bot_top);
     let raw_weights: [f32; 7] = [105.0, 540.0, 150.0, 150.0, 105.0, 105.0, 105.0];
     let sum_w: f32 = raw_weights.iter().sum();
-    let bot_left = inner_left + 2.0 * s;
+    let bot_left = inner_left + 2.5 * s;
     let bot_w = (inner_w - 3.0 * s).max(0.0);
     let bot_avail = (bot_w - gap * 6.0).max(0.0);
     let mut bx = bot_left;
@@ -486,12 +840,22 @@ pub(crate) fn paint_emoji_panel_chrome(
     let p = p.with_clip_rect(clip);
     p.rect_filled(layout.panel_rect, CornerRadius::ZERO, STEAM_OSK_SHELL_BG);
 
-    // Bumper badges (`LB` / `RB`)
-    let bumper_font = FontId::proportional((11.0 * s).clamp(9.0, 16.0));
+    // Bumper badges (`LB` / `RB`: exact 31.5×19.5 CSS white rounded capsules aligned with tabs)
+    let bumper_family = if p.fonts_mut(|f| f.families().contains(&FontFamily::Name("bold".into()))) {
+        FontFamily::Name("bold".into())
+    } else {
+        FontFamily::Proportional
+    };
+    let bumper_font = FontId::new((11.5 * s).clamp(9.0, 16.0), bumper_family);
+    let tab_cy = layout.category_tabs[0].center().y;
     for (rect, text) in [(layout.lb_rect, "LB"), (layout.rb_rect, "RB")] {
         if rect.is_positive() {
-            let pill = Rect::from_center_size(rect.center(), vec2((28.0 * s).min(rect.width()), (18.0 * s).min(rect.height())));
-            p.rect_filled(pill, CornerRadius::same((9.0 * s).clamp(4.0, 18.0) as u8), Color32::WHITE);
+            let cy = if tab_cy.is_finite() && tab_cy > 0.0 { tab_cy } else { rect.center().y };
+            let pill = Rect::from_center_size(
+                pos2(rect.center().x, cy),
+                vec2((31.5 * s).min(rect.width()), (19.5 * s).min(rect.height())),
+            );
+            p.rect_filled(pill, CornerRadius::same((9.75 * s).clamp(4.0, 20.0) as u8), Color32::WHITE);
             p.text(pill.center(), Align2::CENTER_CENTER, text, bumper_font.clone(), STEAM_OSK_DARK_INK);
         }
     }
@@ -500,12 +864,7 @@ pub(crate) fn paint_emoji_panel_chrome(
         p.rect_filled(layout.separator_slot, CornerRadius::ZERO, EMOJI_TAB_SEPARATOR_BG);
     }
 
-    for (idx, (&tab_rect, &(glyph, fallback))) in layout
-        .category_tabs
-        .iter()
-        .zip(STEAM_EMOJI_CATEGORIES.iter())
-        .enumerate()
-    {
+    for (idx, &tab_rect) in layout.category_tabs.iter().enumerate() {
         if !tab_rect.is_positive() {
             continue;
         }
@@ -519,7 +878,7 @@ pub(crate) fn paint_emoji_panel_chrome(
             (EMOJI_TAB_IDLE_BG, Color32::WHITE)
         };
         p.rect_filled(tab_rect, CornerRadius::ZERO, fill);
-        paint_label(&p, tab_rect, glyph, Some(fallback), s, ink, FontFamily::Proportional);
+        paint_emoji_category_icon(&p, tab_rect, idx, ink, s);
     }
 }
 
@@ -999,7 +1358,7 @@ mod tests {
         let layout = layout_emoji_panel(panel, 16, 1.0);
         assert!((layout.panel_rect.height() - 230.0).abs() < 1e-3);
         assert!((layout.category_bar.height() - 47.0).abs() < 1e-3);
-        assert_eq!(layout.category_tabs.len(), 12);
+        assert_eq!(layout.category_tabs.len(), EMOJI_CATEGORY_COUNT);
         assert!(layout.separator_slot.is_positive());
         for tab in layout.category_tabs {
             assert!((tab.height() - 44.0).abs() < 1e-3);
@@ -1028,5 +1387,401 @@ mod tests {
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.category_tabs[1] && r.fill == Color32::WHITE)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.category_tabs[2] && r.fill == EMOJI_TAB_IDLE_BG)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.separator_slot && r.fill == EMOJI_TAB_SEPARATOR_BG)));
+    }
+
+    #[test]
+    fn tb1d3_osk_6state_lane_c_verify() {
+        use egui::epaint::{ClippedPrimitive, ImageData, Primitive, Vertex, WHITE_UV};
+        use egui::{Align2, FontData, FontDefinitions, FontFamily, FontId, Pos2, TexturesDelta};
+
+        const W: usize = 1920;
+        const H: usize = 1080;
+        const DPR: f32 = 1.42;
+
+        struct Atlas { w: usize, h: usize, rgba: Vec<u8> }
+        impl Atlas {
+            fn from_delta(delta: &mut TexturesDelta) -> Self {
+                let mut a = Self { w: 0, h: 0, rgba: Vec::new() };
+                for (id, imgs) in std::mem::take(&mut delta.set) {
+                    if id != egui::TextureId::Managed(0) { continue; }
+                    for img in imgs {
+                        let ImageData::Color(c) = img.image;
+                        let [iw, ih] = c.size;
+                        if let Some([ox, oy]) = img.pos {
+                            for y in 0..ih {
+                                for x in 0..iw {
+                                    let dst = ((oy + y) * a.w + (ox + x)) * 4;
+                                    a.rgba[dst..dst + 4].copy_from_slice(&c.pixels[y * iw + x].to_array());
+                                }
+                            }
+                        } else {
+                            a.w = iw; a.h = ih;
+                            a.rgba = c.pixels.iter().flat_map(|p| p.to_array()).collect();
+                        }
+                    }
+                }
+                a
+            }
+            fn sample(&self, uv: Pos2) -> [f64; 4] {
+                if self.w == 0 || self.h == 0 { return [255.0; 4]; }
+                let fx = (f64::from(uv.x) * self.w as f64 - 0.5).clamp(0.0, (self.w - 1) as f64);
+                let fy = (f64::from(uv.y) * self.h as f64 - 0.5).clamp(0.0, (self.h - 1) as f64);
+                let x0 = fx.floor() as usize; let y0 = fy.floor() as usize;
+                let x1 = (x0 + 1).min(self.w - 1); let y1 = (y0 + 1).min(self.h - 1);
+                let (tx, ty) = (fx - x0 as f64, fy - y0 as f64);
+                let px = |x, y| {
+                    let i = (y * self.w + x) * 4;
+                    [f64::from(self.rgba[i]), f64::from(self.rgba[i + 1]), f64::from(self.rgba[i + 2]), f64::from(self.rgba[i + 3])]
+                };
+                let (c00, c10, c01, c11) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
+                let mut out = [0.0; 4];
+                for ch in 0..4 {
+                    out[ch] = (c00[ch] * (1.0 - tx) + c10[ch] * tx) * (1.0 - ty)
+                        + (c01[ch] * (1.0 - tx) + c11[ch] * tx) * ty;
+                }
+                out
+            }
+        }
+        fn edge(a: Pos2, b: Pos2, x: f64, y: f64) -> f64 {
+            (f64::from(b.x) - f64::from(a.x)) * (y - f64::from(a.y))
+                - (f64::from(b.y) - f64::from(a.y)) * (x - f64::from(a.x))
+        }
+        fn inside(w: f64, a: Pos2, b: Pos2) -> bool {
+            w > 0.0 || (w == 0.0 && (b.y < a.y || (b.y == a.y && b.x > a.x)))
+        }
+        fn rasterize(rgba: &mut [u8], primitives: &[ClippedPrimitive], atlas: &Atlas, dpr: f32) {
+            let screen = Rect::from_min_max(Pos2::ZERO, pos2(W as f32, H as f32));
+            for ClippedPrimitive { clip_rect, primitive } in primitives {
+                let Primitive::Mesh(mesh) = primitive else { continue };
+                let to_px = |p: Pos2| pos2(p.x * dpr, p.y * dpr);
+                let clip = Rect::from_min_max(to_px(clip_rect.min), to_px(clip_rect.max)).intersect(screen);
+                if !clip.is_positive() { continue; }
+                for tri in mesh.triangles() {
+                    let mut v: [Vertex; 3] = tri.map(|i| { let mut vx = mesh.vertices[i as usize]; vx.pos = to_px(vx.pos); vx });
+                    let mut area = edge(v[0].pos, v[1].pos, f64::from(v[2].pos.x), f64::from(v[2].pos.y));
+                    if area == 0.0 { continue; }
+                    if area < 0.0 { v.swap(1, 2); area = -area; }
+                    let [a, b, c] = v.map(|vx| vx.pos);
+                    let min_x = clip.min.x.max(a.x.min(b.x).min(c.x));
+                    let max_x = clip.max.x.min(a.x.max(b.x).max(c.x));
+                    let min_y = clip.min.y.max(a.y.min(b.y).min(c.y));
+                    let max_y = clip.max.y.min(a.y.max(b.y).max(c.y));
+                    let lo = |coord: f32| ((f64::from(coord) - 0.5).ceil().max(0.0)) as usize;
+                    let colors = v.map(|vx| vx.color.to_array().map(f64::from));
+                    let uv = v.map(|vx| vx.uv);
+                    let untextured = uv.iter().all(|p| *p == WHITE_UV);
+                    for py in lo(min_y)..lo(max_y).min(H) {
+                        let y = py as f64 + 0.5;
+                        for px in lo(min_x)..lo(max_x).min(W) {
+                            let x = px as f64 + 0.5;
+                            let w = [edge(b, c, x, y), edge(c, a, x, y), edge(a, b, x, y)];
+                            if !inside(w[0], b, c) || !inside(w[1], c, a) || !inside(w[2], a, b) { continue; }
+                            let wts = w.map(|val| val / area);
+                            let tex = if untextured { [255.0; 4] } else {
+                                let ux = wts[0] * f64::from(uv[0].x) + wts[1] * f64::from(uv[1].x) + wts[2] * f64::from(uv[2].x);
+                                let uy = wts[0] * f64::from(uv[0].y) + wts[1] * f64::from(uv[1].y) + wts[2] * f64::from(uv[2].y);
+                                atlas.sample(pos2(ux as f32, uy as f32))
+                            };
+                            let src = |ch: usize| {
+                                (wts[0] * colors[0][ch] + wts[1] * colors[1][ch] + wts[2] * colors[2][ch]) * tex[ch] / 255.0
+                            };
+                            let dst_w = 1.0 - src(3) / 255.0;
+                            let off = (py * W + px) * 4;
+                            for ch in 0..3 {
+                                rgba[off + ch] = (src(ch) + dst_w * f64::from(rgba[off + ch])).round().clamp(0.0, 255.0) as u8;
+                            }
+                            rgba[off + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+        fn write_ppm(path: &std::path::Path, rgba: &[u8]) {
+            use std::io::Write;
+            let mut f = std::fs::File::create(path).expect("create ppm");
+            write!(f, "P6\n{W} {H}\n255\n").expect("ppm header");
+            let mut rgb = Vec::with_capacity(W * H * 3);
+            for p in rgba.chunks_exact(4) { rgb.extend_from_slice(&p[..3]); }
+            f.write_all(&rgb).expect("ppm data");
+        }
+        fn load_fonts() -> FontDefinitions {
+            let mut defs = FontDefinitions::empty();
+            let try_add = |defs: &mut FontDefinitions, key: &str, path: &str, idx: u32| -> bool {
+                if let Ok(bytes) = std::fs::read(path) {
+                    let mut fd = FontData::from_owned(bytes);
+                    fd.index = idx;
+                    defs.font_data.insert(key.into(), Arc::new(fd));
+                    true
+                } else { false }
+            };
+            let _ = try_add(&mut defs, "inter-reg", concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Regular.ttf"), 0);
+            let _ = try_add(&mut defs, "inter-med", concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Medium.ttf"), 0);
+            let _ = try_add(&mut defs, "inter-bold", concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Bold.ttf"), 0);
+            let cjk_reg = try_add(&mut defs, "cjk-reg", r"D:\Aurora-Tools\win-ui-fixture\fonts\NotoSansCJK-Regular.ttc", 2);
+            let cjk_med = try_add(&mut defs, "cjk-med", r"D:\Aurora-Tools\win-ui-fixture\fonts\NotoSansCJK-Medium.ttc", 2);
+            let cjk_bold = try_add(&mut defs, "cjk-bold", r"D:\Aurora-Tools\win-ui-fixture\fonts\NotoSansCJK-Bold.ttc", 2);
+            let mk = |pri: &str, cjk: Option<&str>| {
+                let mut v = vec![pri.to_string()];
+                if let Some(c) = cjk { v.push(c.to_string()); }
+                v
+            };
+            defs.families.insert(FontFamily::Proportional, mk("inter-reg", cjk_reg.then_some("cjk-reg")));
+            defs.families.insert(FontFamily::Name("medium".into()), mk("inter-med", cjk_med.then_some("cjk-med")));
+            defs.families.insert(FontFamily::Name("bold".into()), mk("inter-bold", cjk_bold.then_some("cjk-bold")));
+            defs
+        }
+
+        // Fast CI-safe in-memory pixel check.
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(W as f32 / DPR, H as f32 / DPR));
+        let emoji_shell = Rect::from_min_size(pos2(35.0, screen.bottom() - EMOJI_PANEL_HEIGHT_CSS), vec2(1284.0, EMOJI_PANEL_HEIGHT_CSS));
+        let quick_ctx = text_only();
+        let mut q_inp = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        q_inp.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(DPR);
+        let el = layout_emoji_panel(emoji_shell, 16, 1.0);
+        let mut q_out = quick_ctx.run_ui(q_inp, |ui| {
+            paint_emoji_panel_chrome(ui.painter(), &el, 0, None, 1.0);
+        });
+        let q_atlas = Atlas::from_delta(&mut q_out.textures_delta);
+        let q_prims = quick_ctx.tessellate(q_out.shapes, q_out.pixels_per_point);
+        let mut q_rgba = vec![0u8; W * H * 4];
+        for px in q_rgba.chunks_exact_mut(4) { px.copy_from_slice(&[14, 20, 27, 255]); }
+        rasterize(&mut q_rgba, &q_prims, &q_atlas, DPR);
+        let qpx = |x: usize, y: usize| [q_rgba[(y * W + x) * 4], q_rgba[(y * W + x) * 4 + 1], q_rgba[(y * W + x) * 4 + 2]];
+        assert_eq!(qpx((el.category_tabs[0].left() + 6.0) as usize * 142 / 100, (el.category_tabs[0].top() + 6.0) as usize * 142 / 100), [61, 68, 80]);
+
+        let Ok(out_dir) = std::env::var("AURORA_W92_B7_VERIFY_OUT_DIR") else { return; };
+        let out_dir = std::path::PathBuf::from(out_dir);
+        std::fs::create_dir_all(&out_dir).expect("create osk verify dir");
+
+        let fonts = load_fonts();
+        let split_row = |row: Rect, widths: &[f32]| -> Vec<Rect> {
+            let gap = 3.0_f32;
+            let total_w: f32 = widths.iter().sum();
+            let avail = (row.width() - gap * (widths.len().saturating_sub(1)) as f32).max(0.0);
+            let mut x = row.left();
+            let mut out = Vec::with_capacity(widths.len());
+            for (i, &w) in widths.iter().enumerate() {
+                let rw = if i + 1 == widths.len() { (row.right() - x).max(0.0) } else { avail * (w / total_w) };
+                out.push(Rect::from_min_size(pos2(x, row.top()), vec2(rw, row.height())));
+                x += rw + gap;
+            }
+            out
+        };
+        let render = |name: &str, total_h: f32, has_cand: bool, draw: &dyn Fn(&Painter, Rect, Option<Rect>, [Rect; 5])| {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(fonts.clone());
+            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(DPR);
+            let band_y = screen.bottom() - total_h;
+            let shell_x = screen.center().x - 642.0;
+            let shell = Rect::from_min_size(pos2(shell_x, band_y), vec2(1284.0, total_h));
+            let inner = Rect::from_min_size(pos2(shell_x + 1.0, band_y + 3.0), vec2(1280.0, total_h - 4.0));
+            let cand = has_cand.then(|| Rect::from_min_size(inner.min, vec2(1280.0, CANDIDATE_BAR_HEIGHT_CSS)));
+            let rows_top = cand.map_or(inner.top(), |c| c.bottom());
+            let rows = std::array::from_fn(|i| {
+                let y = rows_top + i as f32 * 47.0 + 1.75;
+                Rect::from_min_size(pos2(inner.left() + 2.5, y), vec2(1277.0, 44.0))
+            });
+            let mut out = ctx.run_ui(raw, |ui| {
+                let p = ui.painter();
+                // Flanking gutters
+                p.rect_filled(Rect::from_min_max(pos2(0.0, band_y), pos2(shell.left(), screen.bottom())), CornerRadius::ZERO, Color32::from_black_alpha(179));
+                p.rect_filled(Rect::from_min_max(pos2(shell.right(), band_y), screen.max), CornerRadius::ZERO, Color32::from_black_alpha(179));
+                p.rect_filled(shell, CornerRadius::ZERO, STEAM_OSK_SHELL_BG);
+                draw(&p.with_clip_rect(shell), shell, cand, rows);
+            });
+            let atlas = Atlas::from_delta(&mut out.textures_delta);
+            let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let mut rgba = vec![0u8; W * H * 4];
+            for px in rgba.chunks_exact_mut(4) { px.copy_from_slice(&[14, 20, 27, 255]); }
+            rasterize(&mut rgba, &prims, &atlas, DPR);
+            write_ppm(&out_dir.join(format!("{name}.ppm")), &rgba);
+        };
+
+        // Round 1 refined shared OSK cap painter (using shared steam_osk_badge_rect,
+        // steam_osk_label_anchor, paint_steam_osk_utility_icon, paint_candidate_bar, paint_emoji_panel_chrome).
+        #[derive(Clone, Copy)]
+        enum MockBadge { XBlue, XWhite, YYellow, YWhite, L3Deck, L3Xbox, L2Deck, LtXbox, R2Deck, RtXbox }
+        let paint_badge = |p: &Painter, b: MockBadge, br: Rect| {
+            let bold_f = FontId::new(9.5, FontFamily::Name("bold".into()));
+            let c = br.center();
+            match b {
+                MockBadge::XBlue | MockBadge::XWhite | MockBadge::YYellow | MockBadge::YWhite => {
+                    let (bg, fg, ch) = match b {
+                        MockBadge::XBlue => (Color32::from_rgb(0x28, 0x99, 0xee), Color32::BLACK, "X"),
+                        MockBadge::XWhite => (Color32::WHITE, Color32::BLACK, "X"),
+                        MockBadge::YYellow => (Color32::from_rgb(0xf4, 0xc4, 0x24), Color32::BLACK, "Y"),
+                        MockBadge::YWhite => (Color32::WHITE, Color32::BLACK, "Y"),
+                        _ => unreachable!(),
+                    };
+                    p.circle_filled(c, 8.5, bg);
+                    p.text(c, Align2::CENTER_CENTER, ch, FontId::new(11.0, FontFamily::Name("bold".into())), fg);
+                }
+                MockBadge::L2Deck | MockBadge::R2Deck | MockBadge::LtXbox | MockBadge::RtXbox => {
+                    let lbl = match b {
+                        MockBadge::L2Deck => "L2", MockBadge::R2Deck => "R2",
+                        MockBadge::LtXbox => "LT", MockBadge::RtXbox => "RT",
+                        _ => unreachable!(),
+                    };
+                    let pill = Rect::from_center_size(c, vec2(18.0, 16.0));
+                    p.rect_filled(pill, CornerRadius::same(3), Color32::WHITE);
+                    p.text(pill.center(), Align2::CENTER_CENTER, lbl, bold_f, Color32::BLACK);
+                }
+                MockBadge::L3Deck | MockBadge::L3Xbox => {
+                    let lbl = if matches!(b, MockBadge::L3Deck) { "L3" } else { "L" };
+                    let pill = Rect::from_center_size(c + vec2(0.0, 1.5), vec2(16.0, 13.0));
+                    p.rect_filled(pill, CornerRadius::same(4), Color32::WHITE);
+                    p.text(pill.center(), Align2::CENTER_CENTER, lbl, FontId::new(8.5, FontFamily::Name("bold".into())), Color32::BLACK);
+                }
+            }
+        };
+
+        let paint_cap = |p: &Painter, r: Rect, prim: &str, sec: Option<&str>, bg: Color32, ink: Color32, placement: SteamOskActionPlacement, badge: Option<MockBadge>, weight: u16| {
+            p.rect_filled(r, CornerRadius::ZERO, bg);
+            if let Some(s_lbl) = sec {
+                let sec_ink = if bg == Color32::WHITE { Color32::BLACK } else { Color32::from_rgba_unmultiplied(255, 255, 255, STEAM_OSK_SHIFT_LABEL_ALPHA) };
+                let g1 = p.layout_no_wrap(s_lbl.to_owned(), FontId::proportional(14.0), sec_ink);
+                let g2 = p.layout_no_wrap(prim.to_owned(), FontId::proportional(16.0), ink);
+                p.galley(pos2(r.center().x, r.top() + r.height() * (10.5 / 44.0)) - g1.size() * 0.5, g1, sec_ink);
+                p.galley(pos2(r.center().x, r.top() + r.height() * (29.75 / 44.0)) - g2.size() * 0.5, g2, ink);
+                return;
+            }
+            if let Some(b) = badge {
+                paint_badge(p, b, steam_osk_badge_rect(r, placement, 1.0));
+            }
+            if !prim.is_empty() {
+                let (anchor, align, clip) = steam_osk_label_anchor(r, placement, badge.is_some(), 1.0);
+                let font = match (placement, weight) {
+                    (SteamOskActionPlacement::Centered | SteamOskActionPlacement::Spacebar, 0) => FontId::proportional(16.0),
+                    (_, 700) => FontId::new(12.0, FontFamily::Name("bold".into())),
+                    (_, 500) => FontId::new(12.0, FontFamily::Name("medium".into())),
+                    _ => FontId::proportional(12.0),
+                };
+                p.with_clip_rect(clip).text(anchor, align, prim, font, ink);
+            }
+        };
+
+        let paint_qwerty = |p: &Painter, rows: [Rect; 5], shift_state: SteamOskShiftVisual, zh: bool, enter_lbl: &str, space_lbl: &str, focus_rc: (usize, usize), xbox: bool| {
+            let shifted = shift_state != SteamOskShiftVisual::Idle;
+            let shift_st = steam_osk_shift_style(shift_state, false, false);
+            let b_x = if xbox { MockBadge::XBlue } else { MockBadge::XWhite };
+            let b_y = if xbox { MockBadge::YYellow } else { MockBadge::YWhite };
+            let b_l3 = if xbox { MockBadge::L3Xbox } else { MockBadge::L3Deck };
+            let b_l2 = if xbox { MockBadge::LtXbox } else { MockBadge::L2Deck };
+            let b_r2 = if xbox { MockBadge::RtXbox } else { MockBadge::R2Deck };
+
+            let r0_w = [42.0, 87.0, 87.0, 87.0, 87.0, 87.0, 87.0, 87.0, 87.0, 87.0, 87.0, 87.0, 87.0, 150.0];
+            let r0_lo = ["`","1","2","3","4","5","6","7","8","9","0","-","="];
+            let r0_hi = ["~","!","@","#","$","%","^","&","*","(",")","_","+"];
+            let r0 = split_row(rows[0], &r0_w);
+            for i in 0..13 {
+                let (bg, ink) = if focus_rc == (0, i) { (Color32::WHITE, STEAM_OSK_DARK_INK) } else { (STEAM_OSK_DARK_INK, Color32::WHITE) };
+                let (pr, sc) = if shifted { (r0_hi[i], None) } else { (r0_lo[i], Some(r0_hi[i])) };
+                paint_cap(p, r0[i], pr, sc, bg, ink, SteamOskActionPlacement::Centered, None, 0);
+            }
+            paint_cap(p, r0[13], "Backspace", None, Color32::BLACK, Color32::WHITE, SteamOskActionPlacement::RightModifier, Some(b_x), 400);
+
+            let r1_w = [89.5, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5];
+            let r1_a = if shifted { ["Q","W","E","R","T","Y","U","I","O","P"] } else { ["q","w","e","r","t","y","u","i","o","p"] };
+            let r1_lo = if zh { ["「","」","、"] } else { ["[","]","\\"] };
+            let r1_hi = if zh { ["『","』","|"] } else { ["{","}","|"] };
+            let r1 = split_row(rows[1], &r1_w);
+            paint_cap(p, r1[0], "Tab", None, Color32::BLACK, Color32::WHITE, SteamOskActionPlacement::LeftModifier, None, 400);
+            for i in 0..10 {
+                paint_cap(p, r1[i + 1], r1_a[i], None, STEAM_OSK_DARK_INK, Color32::WHITE, SteamOskActionPlacement::Centered, None, 0);
+            }
+            for i in 0..3 {
+                let (pr, sc) = if shifted { (r1_hi[i], None) } else { (r1_lo[i], Some(r1_hi[i])) };
+                paint_cap(p, r1[11 + i], pr, sc, STEAM_OSK_DARK_INK, Color32::WHITE, SteamOskActionPlacement::Centered, None, 0);
+            }
+
+            let r2_w = [120.5, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5, 150.0];
+            let r2_a = if shifted { ["A","S","D","F","G","H","J","K","L"] } else { ["a","s","d","f","g","h","j","k","l"] };
+            let r2_p = [(";",":"), ("'","\"")];
+            let r2 = split_row(rows[2], &r2_w);
+            paint_cap(p, r2[0], "Caps", None, Color32::BLACK, Color32::WHITE, SteamOskActionPlacement::LeftModifier, Some(b_l3), 400);
+            for i in 0..9 {
+                let (bg, ink) = if focus_rc == (2, i + 1) { (Color32::WHITE, STEAM_OSK_DARK_INK) } else { (STEAM_OSK_DARK_INK, Color32::WHITE) };
+                paint_cap(p, r2[i + 1], r2_a[i], None, bg, ink, SteamOskActionPlacement::Centered, None, 0);
+            }
+            for i in 0..2 {
+                let (pr, sc) = if shifted { (r2_p[i].1, None) } else { (r2_p[i].0, Some(r2_p[i].1)) };
+                paint_cap(p, r2[10 + i], pr, sc, STEAM_OSK_DARK_INK, Color32::WHITE, SteamOskActionPlacement::Centered, None, 0);
+            }
+            paint_cap(p, r2[12], enter_lbl, None, Color32::BLACK, Color32::WHITE, SteamOskActionPlacement::RightModifier, Some(b_r2), 500);
+
+            let r3_w = [179.0, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5, 88.5, 179.0];
+            let r3_a = if shifted { ["Z","X","C","V","B","N","M"] } else { ["z","x","c","v","b","n","m"] };
+            let r3_p = if zh { [("，","，"), ("。","。"), ("/","?")] } else { [(",","<"), (".",">"), ("/","?")] };
+            let r3 = split_row(rows[3], &r3_w);
+            let sw = if shift_st.bold { 700 } else { 400 };
+            paint_cap(p, r3[0], "Shift", None, shift_st.fill, shift_st.ink, SteamOskActionPlacement::LeftModifier, Some(b_l2), sw);
+            for i in 0..7 {
+                paint_cap(p, r3[i + 1], r3_a[i], None, STEAM_OSK_DARK_INK, Color32::WHITE, SteamOskActionPlacement::Centered, None, 0);
+            }
+            for i in 0..3 {
+                let (pr, sc) = if shifted { (r3_p[i].1, None) } else if r3_p[i].0 == r3_p[i].1 { (r3_p[i].0, None) } else { (r3_p[i].0, Some(r3_p[i].1)) };
+                paint_cap(p, r3[8 + i], pr, sc, STEAM_OSK_DARK_INK, Color32::WHITE, SteamOskActionPlacement::Centered, None, 0);
+            }
+            paint_cap(p, r3[11], "Shift", None, shift_st.fill, shift_st.ink, SteamOskActionPlacement::RightModifier, Some(b_l2), sw);
+
+            let r4_w = [105.0, 105.0, 629.5, 105.0, 105.0, 105.0, 105.0];
+            let r4 = split_row(rows[4], &r4_w);
+            p.rect_filled(r4[0], CornerRadius::ZERO, Color32::BLACK);
+            paint_steam_osk_utility_icon(p, r4[0], SteamOskUtilityIcon::Emoji, Color32::WHITE, 1.0);
+            let (gbg, gink) = if focus_rc == (4, 1) { (Color32::WHITE, STEAM_OSK_DARK_INK) } else { (Color32::BLACK, Color32::WHITE) };
+            p.rect_filled(r4[1], CornerRadius::ZERO, gbg);
+            paint_steam_osk_utility_icon(p, r4[1], SteamOskUtilityIcon::Globe, gink, 1.0);
+            paint_cap(p, r4[2], space_lbl, None, STEAM_OSK_DARK_INK, Color32::WHITE, SteamOskActionPlacement::Spacebar, Some(b_y), 0);
+            p.rect_filled(r4[3], CornerRadius::ZERO, Color32::BLACK);
+            paint_steam_osk_utility_icon(p, r4[3], SteamOskUtilityIcon::ArrowsUpLeft { shift_only: shifted }, Color32::WHITE, 1.0);
+            p.rect_filled(r4[4], CornerRadius::ZERO, Color32::BLACK);
+            paint_steam_osk_utility_icon(p, r4[4], SteamOskUtilityIcon::ArrowsDownRight { shift_only: shifted }, Color32::WHITE, 1.0);
+            paint_cap(p, r4[5], "粘贴", None, Color32::BLACK, Color32::WHITE, SteamOskActionPlacement::Centered, None, 400);
+            p.rect_filled(r4[6], CornerRadius::ZERO, STEAM_OSK_DARK_INK);
+            paint_steam_osk_utility_icon(p, r4[6], SteamOskUtilityIcon::DismissKeyboard, Color32::WHITE, 1.0);
+        };
+
+        render("osk.default", 239.0, false, &|p, _, _, rows| {
+            paint_qwerty(p, rows, SteamOskShiftVisual::Idle, false, "Enter", "", (2, 5), false);
+        });
+        render("osk.zh-pinyin", 263.0, true, &|p, _, cand, rows| {
+            if let Some(bar) = cand {
+                let cl = layout_candidate_bar(bar, 0, 1.0);
+                paint_candidate_bar(p, &cl, "若要使用此键盘，请于“设置”>“系统”中选择加入预览通道。", &[], 0, None, 0, 0, 1.0);
+            }
+            paint_qwerty(p, rows, SteamOskShiftVisual::Idle, true, "Enter", "", (4, 1), false);
+        });
+        render("tb1d3.osk.shift", 239.0, false, &|p, _, _, rows| {
+            paint_qwerty(p, rows, SteamOskShiftVisual::OneShot, false, "搜索", "", (2, 5), true);
+        });
+        render("tb1d3.osk.symbols", 263.0, true, &|p, _, cand, rows| {
+            if let Some(bar) = cand {
+                let cl = layout_candidate_bar(bar, 0, 1.0);
+                paint_candidate_bar(p, &cl, "若要使用此键盘，请于“设置”>“系统”中选择加入预览通道。", &[], 0, None, 0, 0, 1.0);
+            }
+            paint_qwerty(p, rows, SteamOskShiftVisual::Locked, true, "搜索", "", (2, 5), true);
+        });
+        render("tb1d3.osk.symbols-shift", 263.0, true, &|p, _, cand, rows| {
+            if let Some(bar) = cand {
+                let cl = layout_candidate_bar(bar, 0, 1.0);
+                paint_candidate_bar(p, &cl, "若要使用此键盘，请于“设置”>“系统”中选择加入预览通道。", &[], 0, None, 0, 0, 1.0);
+            }
+            paint_qwerty(p, rows, SteamOskShiftVisual::Idle, true, "搜索", "简体中文（拼音）", (2, 5), true);
+        });
+        render("tb1d3.osk.emoji", EMOJI_PANEL_HEIGHT_CSS, false, &|p, shell, _, _| {
+            let el = layout_emoji_panel(shell, 16, 1.0);
+            paint_emoji_panel_chrome(p, &el, 0, None, 1.0);
+            paint_cap(p, el.bottom_row[0], "ABC", None, Color32::BLACK, Color32::WHITE, SteamOskActionPlacement::Centered, None, 400);
+            paint_cap(p, el.bottom_row[1], "英语（QWERTY）", None, STEAM_OSK_DARK_INK, Color32::WHITE, SteamOskActionPlacement::Spacebar, Some(MockBadge::YYellow), 0);
+            paint_cap(p, el.bottom_row[2], "Backspace", None, Color32::BLACK, Color32::WHITE, SteamOskActionPlacement::RightModifier, Some(MockBadge::XBlue), 400);
+            paint_cap(p, el.bottom_row[3], "搜索", None, Color32::BLACK, Color32::WHITE, SteamOskActionPlacement::RightModifier, Some(MockBadge::RtXbox), 500);
+            p.rect_filled(el.bottom_row[4], CornerRadius::ZERO, Color32::BLACK);
+            paint_steam_osk_utility_icon(p, el.bottom_row[4], SteamOskUtilityIcon::ArrowsUpLeft { shift_only: false }, Color32::WHITE, 1.0);
+            p.rect_filled(el.bottom_row[5], CornerRadius::ZERO, Color32::BLACK);
+            paint_steam_osk_utility_icon(p, el.bottom_row[5], SteamOskUtilityIcon::ArrowsDownRight { shift_only: false }, Color32::WHITE, 1.0);
+            p.rect_filled(el.bottom_row[6], CornerRadius::ZERO, STEAM_OSK_DARK_INK);
+            paint_steam_osk_utility_icon(p, el.bottom_row[6], SteamOskUtilityIcon::DismissKeyboard, Color32::WHITE, 1.0);
+        });
     }
 }

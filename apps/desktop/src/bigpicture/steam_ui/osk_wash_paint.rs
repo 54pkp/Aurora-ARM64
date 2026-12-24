@@ -151,9 +151,9 @@ pub(crate) fn layout_steam_osk_panel(
         SteamOskPanelMode::Standard | SteamOskPanelMode::Emoji => (None, inner_rect.top()),
     };
 
-    let cap_inset_l = 2.0 * s;
-    let cap_inset_r = 1.0 * s;
-    let cap_inset_t = 1.0 * s;
+    let cap_inset_l = 2.5 * s;
+    let cap_inset_r = 0.5 * s;
+    let cap_inset_t = 1.75 * s;
     let cap_w = (inner_w - cap_inset_l - cap_inset_r).max(0.0);
     let rows = std::array::from_fn(|i| {
         let y = rows_top + i as f32 * row_pitch + cap_inset_t;
