@@ -1,4 +1,4 @@
-"""Unit tests for Wave 91 bridge.py 60Hz pacing, zero-copy PNG reuse, and check.py pin invariants."""
+"""Unit tests for Wave 92 bridge.py 120Hz (8ms) pacing, zero-copy PNG reuse, and check.py pin invariants."""
 import ast
 import hashlib
 import importlib.util
@@ -303,10 +303,10 @@ class BridgePacingAndPinTests(unittest.TestCase):
             get_drawing=get_drawing,
         )
 
-    def test_pacing_16ms_budget_heavy_yield_idle_wakeup_and_64hz_ceiling(self):
+    def test_pacing_8ms_120hz_budget_heavy_yield_idle_wakeup_and_160hz_ceiling(self):
         h = self._make_harness()
-        self.assertEqual(h.interval_init, 16)
-        self.assertEqual(h.get_interval(), 16)
+        self.assertEqual(h.interval_init, 8)
+        self.assertEqual(h.get_interval(), 8)
 
         frame_seq = [0]
 
@@ -317,54 +317,66 @@ class BridgePacingAndPinTests(unittest.TestCase):
             tex = NS(get_width=lambda: 4, get_height=lambda: 2)
             cb(NS(get_snapshot_finish=lambda _: tex), object())
 
-        # Initial dirty before first draw (draw_start == 0.0): coalesce at 16ms.
+        # Initial dirty before first draw (draw_start == 0.0): coalesce at 8ms (120Hz).
         h.schedule()
         self.assertEqual(len(h.timers), 1)
         delay, cb = h.timers.pop(0)
-        self.assertEqual(delay, 16)
+        self.assertEqual(delay, 8)
 
-        # Normal 8.2ms draw with pending dirty -> remaining budget = 8ms (~16ms total period).
+        # Normal 3.2ms draw with pending dirty -> remaining budget = max(1, 8 - 3) = 5ms (~8.2ms total period).
         h.clock[0] += delay / 1000.0
         cb()
         h.schedule()  # dirty while drawing
-        finish_current_frame(8.2)
+        finish_current_frame(3.2)
         delay, cb = h.timers.pop(0)
-        self.assertEqual(delay, 8)
-        self.assertEqual(h.get_interval(), 8)
+        self.assertEqual(delay, 5)
+        self.assertEqual(h.get_interval(), 5)
 
-        # Very fast 1.2ms draw -> remaining budget = 15ms (~16ms period, stays <64/s).
+        # Very fast 1.2ms draw -> remaining budget = max(1, 8 - 1) = 7ms (~8.2ms period, 120Hz native).
         h.clock[0] += delay / 1000.0
         cb()
         h.schedule()
         finish_current_frame(1.2)
         delay, cb = h.timers.pop(0)
-        self.assertEqual(delay, 15)
+        self.assertEqual(delay, 7)
 
-        # Heavy 18.2ms draw -> yields 2ms instead of old 33ms double-wait (~20ms vs 51ms).
+        # Near-budget 7.2ms draw -> remaining budget = max(1, 8 - 7) = 1ms.
         h.clock[0] += delay / 1000.0
         cb()
         h.schedule()
-        finish_current_frame(18.2)
+        finish_current_frame(7.2)
         delay, cb = h.timers.pop(0)
-        self.assertEqual(delay, 2)
+        self.assertEqual(delay, 1)
 
-        # Complete frame cleanly, go idle for 250ms, then dirty -> 2ms immediate response.
+        # Heavy 12.2ms draw -> yields 1ms floor instead of double-waiting.
         h.clock[0] += delay / 1000.0
         cb()
-        finish_current_frame(6)
+        h.schedule()
+        finish_current_frame(12.2)
+        delay, cb = h.timers.pop(0)
+        self.assertEqual(delay, 1)
+
+        # Complete frame cleanly, stay idle -> 0 timers, 0 frames, 0 power; dirty later wakes in 1ms.
+        h.clock[0] += delay / 1000.0
+        cb()
+        finish_current_frame(3.2)
         self.assertEqual(h.timers, [])
-        h.clock[0] += 0.250
+        sent_before_idle = len(h.sent)
+        h.clock[0] += 5.0
+        self.assertEqual(h.timers, [])
+        self.assertEqual(h.snapshots, [])
+        self.assertEqual(len(h.sent), sent_before_idle)
         h.schedule()
         delay, cb = h.timers.pop(0)
-        self.assertEqual(delay, 2)
+        self.assertEqual(delay, 1)
 
-        # Verify renderer.rs 64 frames/sec ceiling is never exceeded across draw durations.
-        for draw_ms in (0, 1, 8, 16, 18, 25):
+        # Verify 120Hz native throughput is unlocked and renderer.rs 160 frames/sec ceiling is never exceeded.
+        for draw_ms in (0, 1, 1.2, 3.2, 4.2, 7.2, 8, 12, 18, 25):
             with self.subTest(draw_ms=draw_ms):
                 sim = self._make_harness()
                 delivery_times = []
                 sim.schedule()
-                for _ in range(100):
+                for _ in range(200):
                     delay, cap = sim.timers.pop(0)
                     sim.clock[0] += delay / 1000.0
                     cap()
@@ -374,13 +386,52 @@ class BridgePacingAndPinTests(unittest.TestCase):
                     tex = NS(get_width=lambda: 4, get_height=lambda: 2)
                     cb(NS(get_snapshot_finish=lambda _: tex), object())
                     delivery_times.append(sim.clock[0])
+                max_in_window = 0
                 for i, t0 in enumerate(delivery_times):
                     in_window = sum(1 for t in delivery_times[i:] if t - t0 < 1.0)
+                    if in_window > max_in_window:
+                        max_in_window = in_window
                     self.assertLessEqual(
                         in_window,
-                        64,
-                        f"exceeded 64 frames/s for draw_ms={draw_ms}: {in_window}",
+                        160,
+                        f"exceeded 160 frames/s for draw_ms={draw_ms}: {in_window}",
                     )
+                if draw_ms in (0, 1.2, 3.2, 4.2, 7.2):
+                    self.assertGreaterEqual(
+                        max_in_window,
+                        120,
+                        f"expected >=120 frames/s for draw_ms={draw_ms}, got {max_in_window}",
+                    )
+
+    def test_idle_static_page_emits_zero_frames_and_coalesces_dirty(self):
+        h = self._make_harness()
+        # Before any dirty notification: zero timers and zero frames.
+        self.assertEqual(h.timers, [])
+        self.assertEqual(h.sent, [])
+
+        # Multiple dirty signals before capture coalesce into a single 8ms timer.
+        h.schedule()
+        h.schedule()
+        h.schedule()
+        self.assertEqual(len(h.timers), 1)
+        delay, cap = h.timers.pop(0)
+        self.assertEqual(delay, 8)
+
+        # Render the single dirty frame; once static, no follow-up timer is scheduled.
+        h.clock[0] += delay / 1000.0
+        cap()
+        h.clock[0] += 0.002
+        tex = NS(get_width=lambda: 4, get_height=lambda: 2)
+        h.snapshots.pop(0)(NS(get_snapshot_finish=lambda _: tex), object())
+        self.assertEqual(len(h.sent), 1)
+        self.assertEqual(h.timers, [])
+        self.assertFalse(h.get_drawing())
+
+        # Long static idle period emits 0 additional frames and schedules 0 timers.
+        h.clock[0] += 60.0
+        self.assertEqual(len(h.sent), 1)
+        self.assertEqual(h.timers, [])
+        self.assertEqual(h.snapshots, [])
 
     def test_identical_frame_skips_png_encode_and_send(self):
         encoded = []

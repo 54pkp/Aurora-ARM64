@@ -22,7 +22,7 @@ snippet = """def synthetic(buf, boot):
     last = 0.0
     prev_frame = None
     draw_start = 0.0
-    interval_ms = 16
+    interval_ms = 8
     host_document = "https://aurora.invalid/"
     document_sealed = False
     source_token = "test-token"
@@ -349,7 +349,7 @@ class Bridge(unittest.TestCase):
         self.env["os"].read = lambda *_: b'{"action":"visible","data":true}\n'
         self.assertTrue(self.receive(None, 1))
         self.assertEqual(self.trace[-2][0], "visible")
-        self.assertEqual(self.trace[-1][0], "timeout")
+        self.assertEqual(self.trace[-1], ("timeout", 8))
         self.assertEqual(len(self.timers), 1)
 
     def test_storage_sync_forwarded_while_live_and_dropped_when_stopping(self):

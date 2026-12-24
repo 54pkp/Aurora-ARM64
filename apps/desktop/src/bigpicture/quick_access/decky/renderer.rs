@@ -95,30 +95,24 @@ impl Error {
 #[allow(dead_code)]
 pub(super) mod presentation {
     use super::Error;
-    use egui::{Color32, ColorImage, CornerRadius, Painter, Rect, Stroke, StrokeKind, pos2, vec2};
+    use egui::{Color32, ColorImage, CornerRadius, Painter, Rect, pos2, vec2};
 
     /// Steam Game Mode QAM surface tokens (`sp.css`): `#23262e` elevated surface,
-    /// `#0e141b` recessed canvas, `#ffffff` crisp focus border, `#1a9fff` active accent.
+    /// `#0e141b` recessed canvas, `#1a9fff` active accent.
     pub(super) const STEAM_SURFACE_BG: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
     pub(super) const STEAM_CANVAS_BG: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
     pub(super) const STEAM_BORDER: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
     pub(super) const STEAM_FOCUS_BORDER: Color32 = Color32::WHITE;
     pub(super) const STEAM_ACCENT: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
 
-    /// Paint the isolated Decky plugin viewport backdrop and crisp focus border
-    /// when `ActiveSkin::SteamGameMode` is active (zero Aurora rounded pill bleed).
-    pub(in super::super) fn paint_panel_surface(painter: &Painter, rect: Rect, steam_skin: bool, focused: bool) {
+    /// Paint the isolated Decky plugin viewport backdrop when
+    /// `ActiveSkin::SteamGameMode` is active (borderless full-width canvas,
+    /// zero white hard border or Aurora rounded pill bleed).
+    pub(in super::super) fn paint_panel_surface(painter: &Painter, rect: Rect, steam_skin: bool, _focused: bool) {
         if !steam_skin {
             return;
         }
-        let radius = CornerRadius::same(2);
-        painter.rect_filled(rect, radius, STEAM_CANVAS_BG);
-        let border = if focused {
-            Stroke::new(2.0_f32, STEAM_FOCUS_BORDER)
-        } else {
-            Stroke::new(1.0_f32, STEAM_BORDER)
-        };
-        painter.rect_stroke(rect, radius, border, StrokeKind::Outside);
+        painter.rect_filled(rect, CornerRadius::ZERO, STEAM_CANVAS_BG);
     }
 
     pub(super) const MIN_BRIDGE_WIDTH: usize = 260;
@@ -271,7 +265,7 @@ pub(super) mod presentation {
             self.fallback_image_for_skin(size, false)
         }
 
-        /// Skin-aware fallback surface (`#23262e` / `#0e141b` / `#ffffff` border
+        /// Skin-aware fallback surface (`#23262e` / `#0e141b` borderless canvas
         /// when `steam_skin` is active).
         pub(super) fn fallback_image_for_skin(&mut self, size: [usize; 2], steam_skin: bool) -> Option<&ColorImage> {
             if self.phase == RenderPhase::Ready {
@@ -286,7 +280,7 @@ pub(super) mod presentation {
                 return self.fallback.as_ref();
             }
             let bg = if steam_skin { STEAM_CANVAS_BG } else { Color32::from_rgb(20, 24, 33) };
-            let border = if steam_skin { STEAM_FOCUS_BORDER } else { Color32::from_rgb(46, 54, 70) };
+            let border = if steam_skin { STEAM_CANVAS_BG } else { Color32::from_rgb(46, 54, 70) };
             let image = match &mut self.fallback {
                 Some(existing) if existing.size == clamped => {
                     existing.pixels.fill(bg);
@@ -484,6 +478,16 @@ mod codec {
     // through json.dumps(ensure_ascii=True) on the bridge's wire.
     const MAX_POST: usize = 192 * 1024;
     pub(super) const MAX_HEADER: usize = MAX_POST * 12 + 1;
+    pub(super) const MAX_FRAMES_PER_SEC: usize = 160;
+    pub(super) const MAX_MESSAGES_PER_SEC: usize = 512;
+    pub(super) const MAX_BYTES_PER_SEC: usize = 8 * 1024 * 1024;
+
+    /// Per-second receive-loop rate guard: allows native 120 Hz OLED bursts
+    /// with headroom (up to 160 frames/s) while still stopping runaway redraw
+    /// loops, tiny-message floods, and very large repeated posts.
+    pub(super) const fn exceeds_receive_rate(frames: usize, messages: usize, bytes: usize) -> bool {
+        frames > MAX_FRAMES_PER_SEC || messages > MAX_MESSAGES_PER_SEC || bytes > MAX_BYTES_PER_SEC
+    }
 
     pub(super) fn size(boot: &Value) -> Result<[usize; 2], Error> {
         let w = boot["width"].as_u64().filter(|n| (260..=1920).contains(n));
@@ -924,7 +928,7 @@ mod linux {
         .map_err(|_| Error::Timeout)?
     }
 
-    async fn receive<R: AsyncBufRead + Unpin>(reader: &mut R, size: [usize; 2], output: &Sender<Event>) -> Result<(), Error> {
+    pub(super) async fn receive<R: AsyncBufRead + Unpin>(reader: &mut R, size: [usize; 2], output: &Sender<Event>) -> Result<(), Error> {
         const MAX_RETAINED_LINE: usize = 64 * 1024;
         let first_frame = Instant::now() + STARTUP;
         let mut ready = false;
@@ -959,9 +963,10 @@ mod linux {
                     frames += 1;
                 }
             }
-            // Well above the bridge's 30 Hz dirty-page coalescing, while
-            // bounding tiny-message floods and very large repeated posts.
-            if frames > 64 || messages > 512 || bytes > 8 * 1024 * 1024 {
+            // Well above the bridge's 120 Hz dirty-page coalescing (8 ms),
+            // leaving burst headroom (up to 160 frames/s) while still bounding
+            // runaway redraw loops, tiny-message floods, and repeated huge posts.
+            if codec::exceeds_receive_rate(frames, messages, bytes) {
                 return Err(Error::Protocol);
             }
             let Some(event) = event else {
@@ -1274,6 +1279,68 @@ mod tests {
         assert!(scroll.target() <= 100.0);
     }
 
+    #[test]
+    fn steam_panel_surface_has_no_white_or_hard_border_stroke() {
+        use presentation::{STEAM_CANVAS_BG, ViewPresentation, paint_panel_surface};
+
+        let rect = egui::Rect::from_min_size(egui::pos2(1500.0, 64.0), egui::vec2(420.0, 960.0));
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
+
+        for focused in [false, true] {
+            let ctx = egui::Context::default();
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_panel_surface(ui.painter(), rect, true, focused);
+            });
+            let rects: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|d| match &d.shape {
+                    egui::Shape::Rect(r) => Some(r),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rects.len(), 1, "expected a single full-width backdrop rect for focused={focused}");
+            assert_eq!(rects[0].rect, rect);
+            assert_eq!(rects[0].fill, STEAM_CANVAS_BG);
+            assert_eq!(rects[0].stroke, egui::Stroke::NONE, "Steam Decky viewport must not draw any border stroke");
+            assert_eq!(rects[0].corner_radius, egui::CornerRadius::ZERO);
+            assert!(
+                !out.shapes.iter().any(|d| matches!(&d.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0)),
+                "regression guard: no border stroke allowed around Decky WebView in Steam skin"
+            );
+        }
+
+        // Non-Steam skin paints no Steam backdrop.
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_panel_surface(ui.painter(), rect, false, true);
+        });
+        assert!(out.shapes.is_empty(), "non-Steam skin should not paint Steam panel surface");
+
+        // Steam loading fallback is also borderless (no white perimeter pixels).
+        let mut view = ViewPresentation::new();
+        let img = view.fallback_image_for_skin(SIZE, true).expect("loading phase renders fallback");
+        assert_eq!(img.pixels[0], STEAM_CANVAS_BG);
+        assert_eq!(img.pixels[SIZE[0] - 1], STEAM_CANVAS_BG);
+        assert!(img.pixels.iter().any(|p| *p != STEAM_CANVAS_BG), "loading progress bar remains visible");
+    }
+
+    #[test]
+    fn receive_rate_guard_allows_120hz_and_blocks_over_160_fps() {
+        assert_eq!(codec::MAX_FRAMES_PER_SEC, 160);
+        // Native 60 Hz, 120 Hz, and exact 160 frames/s burst ceiling are permitted.
+        assert!(!codec::exceeds_receive_rate(64, 0, 0));
+        assert!(!codec::exceeds_receive_rate(65, 0, 0));
+        assert!(!codec::exceeds_receive_rate(120, 0, 0));
+        assert!(!codec::exceeds_receive_rate(160, 0, 0));
+        // Exceeding 160 frames/s triggers the runaway-redraw protocol guard.
+        assert!(codec::exceeds_receive_rate(161, 0, 0));
+        // Message-count and byte-volume ceilings remain intact.
+        assert!(!codec::exceeds_receive_rate(0, codec::MAX_MESSAGES_PER_SEC, codec::MAX_BYTES_PER_SEC));
+        assert!(codec::exceeds_receive_rate(0, codec::MAX_MESSAGES_PER_SEC + 1, 0));
+        assert!(codec::exceeds_receive_rate(0, 0, codec::MAX_BYTES_PER_SEC + 1));
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[tokio::test]
     async fn unsupported_platform_never_spawns() {
@@ -1463,6 +1530,61 @@ IFS= read -r line < "$dir/block"
                 assert_eq!(completed(owner, &tmp).await, Err(Error::Frame));
             };
             tokio::join!(stalled, partial, corrupt);
+        }
+
+        #[tokio::test]
+        async fn receive_allows_120hz_and_rejects_over_160_frames_per_second() {
+            let first = png(false);
+            let steady = png(true);
+            let packet_bytes = |data: &[u8]| {
+                let mut pkt = codec::line(&json!({"type": "frame", "bytes": data.len()})).unwrap();
+                pkt.extend_from_slice(data);
+                pkt
+            };
+            let first_pkt = packet_bytes(&first);
+            let steady_pkt = packet_bytes(&steady);
+
+            let build_stream = |count: usize, flip_last: bool| {
+                let mut stream = Vec::with_capacity(count * steady_pkt.len());
+                for idx in 0..count {
+                    if idx == 0 || (flip_last && idx + 1 == count) {
+                        stream.extend_from_slice(&first_pkt);
+                    } else {
+                        stream.extend_from_slice(&steady_pkt);
+                    }
+                }
+                stream
+            };
+
+            // 120 Hz native full-rate burst is accepted cleanly until EOF.
+            {
+                let mut reader = tokio::io::BufReader::new(std::io::Cursor::new(build_stream(120, false)));
+                let (tx, mut rx) = mpsc::channel(4);
+                assert_eq!(linux::receive(&mut reader, SIZE, &tx).await, Err(Error::Exited));
+                assert!(matches!(rx.try_recv(), Ok(Event::Frame(img)) if img.size == SIZE));
+                assert!(matches!(rx.try_recv(), Ok(Event::Frame(img)) if img.size == SIZE));
+                assert!(rx.try_recv().is_err());
+            }
+
+            // Exact 160 frames/s burst boundary is accepted cleanly until EOF.
+            {
+                let mut reader = tokio::io::BufReader::new(std::io::Cursor::new(build_stream(160, false)));
+                let (tx, mut rx) = mpsc::channel(4);
+                assert_eq!(linux::receive(&mut reader, SIZE, &tx).await, Err(Error::Exited));
+                assert!(matches!(rx.try_recv(), Ok(Event::Frame(img)) if img.size == SIZE));
+                assert!(matches!(rx.try_recv(), Ok(Event::Frame(img)) if img.size == SIZE));
+                assert!(rx.try_recv().is_err());
+            }
+
+            // 161st frame inside the 1-second window is rejected with Error::Protocol.
+            {
+                let mut reader = tokio::io::BufReader::new(std::io::Cursor::new(build_stream(161, true)));
+                let (tx, mut rx) = mpsc::channel(4);
+                assert_eq!(linux::receive(&mut reader, SIZE, &tx).await, Err(Error::Protocol));
+                assert!(matches!(rx.try_recv(), Ok(Event::Frame(img)) if img.size == SIZE));
+                assert!(matches!(rx.try_recv(), Ok(Event::Frame(img)) if img.size == SIZE));
+                assert!(rx.try_recv().is_err(), "blocked 161st frame must not reach host output");
+            }
         }
 
         #[tokio::test]

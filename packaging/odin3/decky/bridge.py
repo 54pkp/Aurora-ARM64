@@ -199,7 +199,7 @@ def main():
     scheduled = False
     prev_frame = None
     draw_start = 0.0
-    interval_ms = 16
+    interval_ms = 8
 
     def snapshot_done(view, result):
         nonlocal changed, drawing, prev_frame, interval_ms
@@ -245,7 +245,7 @@ def main():
             return
         finally:
             drawing = False
-            interval_ms = max(2, 16 - int((time.monotonic() - draw_start) * 1000))
+            interval_ms = max(1, 8 - int((time.monotonic() - draw_start) * 1000))
         if changed and visible:
             schedule()
 
@@ -270,8 +270,8 @@ def main():
         changed = True
         if visible and not scheduled and not drawing and not stopping and terminal is None:
             scheduled = True
-            # Coalesce only dirty pages. No periodic screenshot or JS timer.
-            delay = 16 if draw_start <= 0.0 else max(2, 16 - int((time.monotonic() - draw_start) * 1000))
+            # Coalesce only dirty pages (120 Hz / 8 ms budget). No periodic screenshot or JS timer.
+            delay = 8 if draw_start <= 0.0 else max(1, 8 - int((time.monotonic() - draw_start) * 1000))
             interval_ms = delay
             GLib.timeout_add(delay, capture)
 
