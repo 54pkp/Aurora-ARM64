@@ -31,6 +31,7 @@ struct SettingsRowPass {
     header_scrolls: bool,
     steam_skin: bool,
     steam_launcher: bool,
+    launcher_page_scale: Option<f32>,
     reference: Option<gap1a::Reference>,
     gap_style: Option<gap1a::Reference>,
     gap_group: Option<gap1a::Group>,

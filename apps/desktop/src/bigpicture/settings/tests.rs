@@ -2421,8 +2421,8 @@ fn w23_system_status_is_readable_in_two_fields_or_stacked_when_narrow() {
 fn calibrated_launcher_rail_pointer_and_pad_use_the_painted_row() {
     use crate::bigpicture::steam_ui::settings_paint as shared;
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
-    let page = shared::launcher_page_scale(1.765, Some(1.0), 1.0, steam_settings_reference_scale(1.0));
-    let layout = steam_settings_paint_layout(screen, page, true);
+    let m = shared::launcher_shell_metrics(screen, screen, 1.765, 1.0, 1.0, steam_settings_reference_scale(1.0)).unwrap();
+    let layout = steam_settings_paint_layout(screen, m.page_scale, true, Some(m.rail_scale));
     let h = steam_skin_settings::scaled_rail_row_height(layout.rail_scale);
     let rows = [0, 1].map(|i| shared::rail_row(layout.rail, layout.list.top() + i as f32 * h, h));
     let ids = [nav_id(SYSTEM), nav_id(INTERNET)];
@@ -2463,7 +2463,7 @@ fn w24_settings_rail_inset_aligns_to_reference_without_moving_the_right_cards() 
     let scale = 430.0 / 240.0;
     let view = Rect::from_min_size(pos2(0.0, 72.0), vec2(1920.0, 936.0));
     let old = steam_settings_layout(view, scale);
-    let layout = steam_settings_paint_layout(view, scale, true);
+    let layout = steam_settings_paint_layout(view, scale, true, None);
     assert!((layout.list.top() - 76.0).abs() < 0.6);
     assert!((layout.list.bottom() - 1003.0).abs() < 0.6);
     assert!((layout.list.width() - 456.0).abs() < 1.0);
@@ -2495,7 +2495,7 @@ fn w24_settings_rail_inset_aligns_to_reference_without_moving_the_right_cards() 
 fn w24_settings_heading_uses_larger_ink_on_the_same_column_and_keeps_the_clip() {
     let s = 430.0 / 240.0;
     let view = Rect::from_min_size(pos2(0.0, 72.0), vec2(1920.0, 936.0));
-    let layout = steam_settings_paint_layout(view, s, true);
+    let layout = steam_settings_paint_layout(view, s, true, None);
     let (legacy, old_scale) = steam_settings_heading_geometry(layout, s, false);
     let (header, title_scale) = steam_settings_heading_geometry(layout, s, true);
     assert!((title_scale / old_scale - 1.08).abs() < 0.001);
@@ -2520,8 +2520,8 @@ fn w24_settings_heading_uses_larger_ink_on_the_same_column_and_keeps_the_clip() 
 #[test]
 fn w24_settings_overlay_boundaries_and_tiny_launcher_remain_safe() {
     let tiny = Rect::from_min_size(pos2(10.0, 7.0), vec2(96.0, 28.0));
-    let overlay = steam_settings_paint_layout(tiny, 3.2, false);
-    let launcher = steam_settings_paint_layout(tiny, 3.2, true);
+    let overlay = steam_settings_paint_layout(tiny, 3.2, false, None);
+    let launcher = steam_settings_paint_layout(tiny, 3.2, true, None);
     assert_eq!(overlay.list, overlay.rail);
     let (header, scale) = steam_settings_heading_geometry(overlay, 3.2, false);
     assert_eq!(header.top(), overlay.header_top);
@@ -4104,7 +4104,7 @@ fn wave5_settings_layout_at_desktop_and_dock_resolutions() {
         for (density, zoom) in [(1.0, 1.0), (1.0, 1.5), (1.5, 1.25), (2.0, 2.0)] {
             let view = Rect::from_min_size(pos2(31.0, 17.0), vec2(px_w / density, px_h / density));
             let (aurora_rail, aurora_pane) = default_settings_columns(view, 36.0 * zoom, zoom);
-            let steam = steam_settings_paint_layout(view, zoom, true);
+            let steam = steam_settings_paint_layout(view, zoom, true, None);
             let steam_pane = Rect::from_min_max(pos2(steam.content_x, steam.pane.top()),
                 pos2(steam.content_x + steam.content_w, steam.pane.bottom()));
             for (rail, pane, rail_h, row_gap, divider_h) in [
@@ -4383,7 +4383,7 @@ fn with_slim_settings_host(run: impl FnOnce(&egui::Context, &mut crate::app::Ste
 fn slim_row_pass(area: Rect, steam_skin: bool) -> SettingsRowPass {
     SettingsRowPass {
         area, rows_top: area.top(), x: area.left(), width: area.width(), header_scrolls: false,
-        reduced_motion: true, steam_skin, steam_launcher: true, reference: None, gap_style: None,
+        reduced_motion: true, steam_skin, steam_launcher: true, launcher_page_scale: None, reference: None, gap_style: None,
         gap_group: None, gap2: false, gap2_system: false, gap7_screen: false,
         gap8_downloads: false, gap1b_cards: false, gap19_security: false, download_unit: None,
         controller_inventory: false, visible_controller_cards: 0, gap18_inventory: false,

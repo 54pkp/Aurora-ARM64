@@ -24,6 +24,43 @@ pub(crate) fn launcher_page_scale(scale: f32, unit: Option<f32>, zoom: f32, rail
     scale.min((unit * 1.42 / rail_bias).max(1.0) * zoom)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct LauncherShellMetrics {
+    pub(crate) page_scale: f32,
+    pub(crate) rail_scale: f32,
+}
+
+/// Resolve launcher-rail CSS units from the viewport, not optional body
+/// references. A high-DPI body text floor must not widen the rail or its ink.
+pub(crate) fn launcher_shell_metrics(
+    screen: Rect,
+    view: Rect,
+    scale: f32,
+    pixels_per_point: f32,
+    user_zoom: f32,
+    rail_bias: f32,
+) -> Option<LauncherShellMetrics> {
+    if !screen.is_finite() || !view.is_finite() || !scale.is_finite() || scale <= 0.0
+        || !pixels_per_point.is_finite() || pixels_per_point <= 0.0
+        || !rail_bias.is_finite() || rail_bias <= 0.0
+    {
+        return None;
+    }
+    let visible = screen.intersect(view);
+    if !visible.is_positive() {
+        return None;
+    }
+    let unit = (visible.width() / 1920.0).min(screen.height() / 1080.0);
+    let zoom = if user_zoom.is_finite() && user_zoom > 0.0 { user_zoom } else { 1.0 };
+    let css = (unit * 1.42).max(pixels_per_point.recip()) * zoom;
+    let rail_scale = (scale * rail_bias).min(css);
+    if !rail_scale.is_finite() || rail_scale <= 0.0 {
+        return None;
+    }
+    let page_scale = launcher_page_scale(scale, Some(unit), zoom, rail_bias);
+    Some(LauncherShellMetrics { page_scale, rail_scale })
+}
+
 /// Capture rows have 22 CSS px of line height and 10 px vertical padding.
 /// Native interactive rows additionally keep their absolute touch target.
 pub(crate) fn rail_row_height(scale: f32, min_hit: f32) -> f32 {
@@ -551,6 +588,42 @@ mod tests {
                 .any(|s| matches!(s.shape, egui::Shape::Circle(_)))
         );
     }
+}
+
+#[test]
+fn launcher_rail_is_reference_sized_at_native_and_fractional_density() {
+    for ppp in [1.0, 1.25, 1.42, 2.0] {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0) / ppp);
+        let view = Rect::from_min_max(pos2(0.0, 84.0 / ppp), screen.max);
+        let m = launcher_shell_metrics(screen, view, 1.765 / ppp, ppp, 1.0, 1.06).unwrap();
+        let (rail, pane) = columns(view, rail_width(view.width(), m.rail_scale));
+        assert!((rail.right() * ppp - 384.0).abs() < 0.01);
+        assert_eq!(rail.right(), pane.left());
+        assert!((16.0 * m.rail_scale * ppp - 22.72).abs() < 0.01);
+        let row_height = rail_row_height(m.rail_scale, 44.0);
+        assert!(row_height >= 44.0);
+        assert!((row_height * ppp - 59.64_f32.max(44.0 * ppp)).abs() < 0.01);
+        if ppp == 2.0 {
+            let old = launcher_page_scale(1.765 / ppp, Some(1.0 / ppp), 1.0, 1.06) * 1.06;
+            assert!((rail_width(view.width(), old) * ppp - 449.016).abs() < 0.01);
+        }
+    }
+}
+
+#[test]
+fn launcher_metrics_keep_user_zoom_and_compact_pane_budget() {
+    let wide = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+    let base = launcher_shell_metrics(wide, wide, 1.765, 1.0, 1.0, 1.06).unwrap();
+    let zoomed = launcher_shell_metrics(wide, wide, 1.765 * 1.25, 1.0, 1.25, 1.06).unwrap();
+    assert!(zoomed.page_scale > base.page_scale);
+    assert!((zoomed.rail_scale / base.rail_scale - 1.25).abs() < 0.001);
+    let compact = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 850.0));
+    let large = launcher_shell_metrics(compact, compact, 1.5, 1.0, 1.5, 1.06).unwrap();
+    assert!(rail_width(compact.width(), large.rail_scale) <= 204.01);
+    assert_eq!(rail_row_height(0.25, 44.0), 44.0);
+    let offscreen = compact.translate(vec2(2500.0, 0.0));
+    assert!(launcher_shell_metrics(wide, offscreen, 1.0, 1.0, 1.0, 1.06).is_none());
+    assert!(launcher_shell_metrics(wide, wide, 1.0, f32::NAN, 1.0, 1.06).is_none());
 }
 
 #[test]

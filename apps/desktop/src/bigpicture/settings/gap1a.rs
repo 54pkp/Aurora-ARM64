@@ -750,9 +750,14 @@ pub(super) mod rail {
         pub(in crate::bigpicture::settings) rail_scale: f32,
     }
 
+    #[cfg(test)]
     pub(in crate::bigpicture::settings) fn steam_settings_layout(view: Rect, scale: f32) -> SteamSettingsLayout {
+        settings_layout(view, scale, None)
+    }
+
+    fn settings_layout(view: Rect, scale: f32, launcher_rail_scale: Option<f32>) -> SteamSettingsLayout {
         let s = primitives::sanitize_scale(scale);
-        let rail_scale = steam_settings_reference_scale(s);
+        let rail_scale = launcher_rail_scale.unwrap_or_else(|| steam_settings_reference_scale(s));
         let (rail, pane) = crate::bigpicture::steam_ui::settings_paint::columns(
             view, steam_rail_width(view.width(), rail_scale),
         );
@@ -777,10 +782,15 @@ pub(super) mod rail {
 
     /// The launcher reference leaves a small additional inset inside the legacy
     /// chrome bounds. Reserve it in the rail only: right cards are already aligned.
-    pub(in crate::bigpicture::settings) fn steam_settings_paint_layout(view: Rect, scale: f32, launcher: bool) -> SteamSettingsLayout {
-        let mut layout = steam_settings_layout(view, scale);
+    pub(in crate::bigpicture::settings) fn steam_settings_paint_layout(
+        view: Rect, scale: f32, launcher: bool, launcher_rail_scale: Option<f32>,
+    ) -> SteamSettingsLayout {
+        let mut layout = settings_layout(view, scale, launcher_rail_scale);
         if launcher && layout.list.is_positive() {
-            let s = primitives::sanitize_scale(scale);
+            let s = launcher_rail_scale.map_or_else(
+                || primitives::sanitize_scale(scale),
+                |rail| rail / steam_settings_reference_scale(1.0),
+            );
             let cap = layout.list.height() * 0.12;
             let top = (2.5 * s).min(cap);
             let bottom = (2.8 * s).min(cap);

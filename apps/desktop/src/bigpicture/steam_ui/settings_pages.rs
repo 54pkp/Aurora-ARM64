@@ -792,7 +792,9 @@ mod row_renderer {
         assert_eq!(settings_text_rows(false, 2), 2);
         assert_eq!(settings_text_rows(false, 3), 3);
     }
-    use super::{host::*, settings_paint::{self, RowColumn}};
+    use super::{host::*, settings_paint::RowColumn};
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    use super::settings_paint;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     use crate::bigpicture::{steam_skin::SpPalette, system::net_diag::WifiSecurity};
 
@@ -802,15 +804,14 @@ mod row_renderer {
         ) -> RenderedSettingsRows {
             let Self {
                 area, rows_top, x, width, header_scrolls, reduced_motion,
-                steam_skin, steam_launcher, reference, gap_style, gap_group,
+                steam_skin, steam_launcher, launcher_page_scale, reference, gap_style, gap_group,
                 gap2, gap2_system, gap7_screen, gap8_downloads, gap1b_cards,
                 gap19_security, download_unit, controller_inventory, visible_controller_cards, gap18_inventory,
                 gap18_advanced, security_grouped, security_more_open, security_more_id, skin_overlay,
                 dir,
             } = self;
-            let s = settings_paint::launcher_page_scale(
-                f.s, reference.filter(|_| gap_style.is_none()).map(|r| r.unit),
-                f.app.prefs.bigpicture_scale, steam_settings_reference_scale(1.0));
+            // Reference body cards retain their existing metrics.
+            let s = launcher_page_scale.filter(|_| gap_style.is_none()).unwrap_or(f.s);
             let section = bp.settings.section;
             let pos = bp.scroller("rows").pos;
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -1961,13 +1962,22 @@ mod columns {
     impl SettingsPageLayout {
         pub(in crate::bigpicture::settings) fn draw_columns(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, steam_skin: bool, s: f32) -> f32 {
             let steam_launcher = !bp.in_game();
-            let reference = settings_shell_reference(bp, ui, f.view, s, steam_skin && steam_launcher);
-            let s = super::settings_paint::launcher_page_scale(
-                s, reference.map(|r| r.unit), f.app.prefs.bigpicture_scale, steam_settings_reference_scale(1.0));
+            let screen = ui.ctx().content_rect();
+            let ppp = ui.ctx().pixels_per_point();
+            let standard = steam_skin && steam_launcher && settings_reference_accessible(bp, ui);
+            let reference = gap1a::Reference::detect(
+                screen, f.view, s, ppp, standard && bp.is_steam_skin(), || true);
+            // The native Steam launcher shell owns its scale even when an
+            // optional page-body reference is not available on this frame.
+            let shell = standard.then(|| super::settings_paint::launcher_shell_metrics(
+                screen, f.view, s, ppp, f.app.prefs.bigpicture_scale,
+                steam_settings_reference_scale(1.0))).flatten();
+            let s = shell.map_or(s, |m| m.page_scale);
             let left = f.view.left() + f.pad;
             let top = f.view.top() + 8.0 * s - 88.0 * s * bp.bar_hide;
             let p = ui.painter().clone();
-            let steam_layout = steam_skin.then(|| steam_settings_paint_layout(f.view, s, steam_launcher));
+            let steam_layout = steam_skin.then(|| steam_settings_paint_layout(
+                f.view, s, steam_launcher, shell.map(|m| m.rail_scale)));
             let body_top = if let Some(layout) = steam_layout {
                 paint_steam_settings_columns(&p, layout);
                 layout.list.top()
@@ -2156,8 +2166,8 @@ mod columns {
             let RenderedSettingsRows { height, first_row, mut reveal, rendered_rows, picked, picked_step } =
                 SettingsRowPass {
                     area, rows_top, x, width, header_scrolls, reduced_motion,
-                    steam_skin, steam_launcher, reference, gap_style, gap_group,
-                    gap2, gap2_system, gap7_screen, gap8_downloads, gap1b_cards,
+                    steam_skin, steam_launcher, launcher_page_scale: shell.map(|m| m.page_scale),
+                    reference, gap_style, gap_group, gap2, gap2_system, gap7_screen, gap8_downloads, gap1b_cards,
                     gap19_security, download_unit, controller_inventory, visible_controller_cards, gap18_inventory,
                     gap18_advanced, security_grouped, security_more_open, security_more_id, skin_overlay,
                     dir,
