@@ -30,6 +30,9 @@ pub mod reorder;
 pub mod templates;
 pub mod chords;
 pub mod haptics;
+mod sdl_mapping;
+
+pub(crate) use sdl_mapping::repair_sdl_mapping_line;
 
 use model::AppId;
 use std::collections::BTreeMap;
@@ -1368,6 +1371,7 @@ mod sdl_dyn {
         pub boolean_property: Option<unsafe extern "C" fn(u32, *const c_char, bool) -> bool>,
         pub add_mappings_from_file: Option<unsafe extern "C" fn(*const c_char) -> i32>,
         pub add_mapping: Option<unsafe extern "C" fn(*const c_char) -> i32>,
+        pub get_mapping: Option<unsafe extern "C" fn(Gp) -> *mut c_char>,
         pub get_mapping_for_id: Option<unsafe extern "C" fn(u32) -> *mut c_char>,
         pub get_joysticks: Option<unsafe extern "C" fn(*mut i32) -> *mut u32>,
         pub joystick_name_for_id: Option<unsafe extern "C" fn(u32) -> *const c_char>,
@@ -1505,6 +1509,7 @@ mod sdl_dyn {
             boolean_property: opt!("SDL_GetBooleanProperty"),
             add_mappings_from_file: opt!("SDL_AddGamepadMappingsFromFile"),
             add_mapping: opt!("SDL_AddGamepadMapping"),
+            get_mapping: opt!("SDL_GetGamepadMapping"),
             get_mapping_for_id: opt!("SDL_GetGamepadMappingForID"),
             get_joysticks: opt!("SDL_GetJoysticks"),
             joystick_name_for_id: opt!("SDL_GetJoystickNameForID"),
@@ -1557,6 +1562,17 @@ mod sdl_dyn {
         }
     }
 
+    pub fn mapping_for_gamepad(sdl: &Sdl, gp: Gp) -> Option<String> {
+        let f = sdl.get_mapping?;
+        let p = unsafe { f(gp) };
+        if p.is_null() {
+            return None;
+        }
+        let s = cstr_lossy(p);
+        unsafe { (sdl.free)(p.cast()) };
+        (!s.is_empty()).then_some(s)
+    }
+
     pub fn mapping_for_id(sdl: &Sdl, id: u32) -> Option<String> {
         let f = sdl.get_mapping_for_id?;
         let p = unsafe { f(id) };
@@ -1566,6 +1582,17 @@ mod sdl_dyn {
         let s = cstr_lossy(p);
         unsafe { (sdl.free)(p.cast()) };
         (!s.is_empty()).then_some(s)
+    }
+
+    #[cfg(not(windows))]
+    pub fn add_mapping(sdl: &Sdl, mapping: &str) -> bool {
+        let Some(add_one) = sdl.add_mapping else {
+            return false;
+        };
+        let Ok(c) = std::ffi::CString::new(mapping) else {
+            return false;
+        };
+        unsafe { add_one(c.as_ptr()) >= 0 }
     }
 
     /// Log any connected raw SDL joystick that did not match a gamepad mapping
@@ -2457,7 +2484,8 @@ mod platform {
                         continue;
                     }
                     let family = ControllerFamily::classify(kind, vendor, &name);
-                    let mapping = sdl_dyn::mapping_for_id(sdl, id);
+                    let mapping = sdl_dyn::mapping_for_gamepad(sdl, gp)
+                        .or_else(|| sdl_dyn::mapping_for_id(sdl, id));
                     let has_hid_path = sdl.get_path.is_some_and(|f| {
                         let s = sdl_dyn::cstr_lossy(unsafe { f(gp) }).to_ascii_lowercase();
                         s.contains("hid#") || s.contains("usb#") || s.contains("bthenum#")
@@ -3619,6 +3647,66 @@ mod platform {
         }
     }
 
+    fn sanitize_linux_sdl_mapping(
+        raw: Option<String>,
+        evdev_kernel: Option<&Path>,
+        vendor: u16,
+        product: u16,
+        name: &str,
+    ) -> (Option<String>, bool) {
+        let Some(raw) = raw else {
+            return (None, false);
+        };
+        if let Some(dir) = evdev_kernel
+            && let (Ok(key_caps), Ok(abs_caps)) = (
+                std::fs::read_to_string(dir.join("capabilities/key")),
+                std::fs::read_to_string(dir.join("capabilities/abs")),
+            )
+            && let Some(layout) = super::sdl_mapping::EvdevGamepadLayout::from_sysfs_caps(
+                &key_caps, &abs_caps, vendor, product, name,
+            )
+        {
+            return match super::sdl_mapping::repair_linux_evdev_sdl_mapping(&raw, &layout) {
+                Some(fixed) => (Some(fixed), true),
+                None => (Some(raw), false),
+            };
+        }
+        match super::sdl_mapping::repair_sdl_mapping_line(&raw) {
+            std::borrow::Cow::Owned(fixed) => (Some(fixed), true),
+            std::borrow::Cow::Borrowed(_) => (Some(raw), false),
+        }
+    }
+
+    #[test]
+    fn linux_sysfs_evdev_sanitize_repairs_broken_xb360_mapping() {
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-evdev-cap-test-{}",
+            std::process::id()
+        ));
+        let caps = dir.join("capabilities");
+        std::fs::create_dir_all(&caps).unwrap();
+        std::fs::write(caps.join("key"), "7cdb000000000000 0 0 0 0\n").unwrap();
+        std::fs::write(caps.join("abs"), "3003f\n").unwrap();
+        let broken = "030093c45e0400008e02000001000000,Microsoft X-Box 360 pad,a:b0,b:b1,back:b6,dpdown:b10,dpleft:b11,dpright:b12,dpup:b9,guide:b8,leftshoulder:b4,rightshoulder:b5,start:b7,x:b2,y:b3,platform:Linux,".to_owned();
+        let (fixed, repaired) = sanitize_linux_sdl_mapping(
+            Some(broken),
+            Some(&dir),
+            0x045e,
+            0x028e,
+            "Microsoft X-Box 360 pad",
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(repaired);
+        let fixed = fixed.expect("repaired mapping");
+        assert!(fixed.contains("leftx:a0") && fixed.contains("lefty:a1"));
+        assert!(fixed.contains("rightx:a3") && fixed.contains("righty:a4"));
+        assert!(fixed.contains("lefttrigger:a2") && fixed.contains("righttrigger:a5"));
+        assert!(fixed.contains("dpup:h0.1") && fixed.contains("dpdown:h0.4"));
+        assert!(fixed.contains("dpleft:h0.8") && fixed.contains("dpright:h0.2"));
+        assert!(fixed.contains("leftstick:b9") && fixed.contains("rightstick:b10"));
+        assert!(!fixed.contains("dpup:b9") && !fixed.contains("dpright:b12"));
+    }
+
     fn run_sdl_linux(sdl: &'static Sdl) {
         sdl_dyn::load_user_mappings(sdl);
         tracing::info!("controllers: SDL3 unified host reader active (Linux)");
@@ -3744,7 +3832,28 @@ mod platform {
                     let vendor = unsafe { (sdl.vendor_for_id)(id) };
                     let product = sdl.product_for_id.map_or(0, |f| unsafe { f(id) });
                     let family = ControllerFamily::classify(kind, vendor, &name);
-                    let mapping = sdl_dyn::mapping_for_id(sdl, id);
+                    let evdev_kernel = evdev_identity(Path::new(&path_str));
+                    let kernel_input = evdev_kernel
+                        .clone()
+                        .or_else(|| sdl_kernel_input(Path::new(&path_str)));
+                    let raw_mapping = sdl_dyn::mapping_for_gamepad(sdl, gp)
+                        .or_else(|| sdl_dyn::mapping_for_id(sdl, id));
+                    let (mapping, repaired) = sanitize_linux_sdl_mapping(
+                        raw_mapping,
+                        evdev_kernel.as_deref(),
+                        vendor,
+                        product,
+                        &name,
+                    );
+                    if repaired && let Some(ref fixed) = mapping {
+                        tracing::warn!(
+                            "controllers: repaired incomplete SDL mapping for \"{}\" (vid={:04x}, pid={:04x})",
+                            name,
+                            vendor,
+                            product
+                        );
+                        sdl_dyn::add_mapping(sdl, fixed);
+                    }
                     let has_gyro = sdl_dyn::enable_sensors(sdl, gp);
                     tracing::info!(
                         "controllers: detected \"{}\" ({}, vid={:04x}, pid={:04x})",
@@ -3755,7 +3864,6 @@ mod platform {
                     );
                     let launcher_id = next_sdl_connection();
                     let cal_key = device_calibration_key(vendor, product, &name);
-                    let kernel_input = sdl_kernel_input(Path::new(&path_str));
                     let hardware = sysfs_hardware(kernel_input.as_deref()).or_else(|| sdl_dyn::serial(sdl, gp));
                     let conn_id = super::with_hardware_token(sdl_connection_id(id, launcher_id), hardware.as_deref());
                     pads.push(SdlPad {

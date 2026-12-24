@@ -144,20 +144,25 @@ pub(super) fn may_project(
 pub(super) fn merge(inherited: &std::ffi::OsStr, mappings: &[String]) -> Option<String> {
     let existing = inherited.to_str()?;
     let mut protected = inherited_guids(existing)?;
+    let repaired: Vec<std::borrow::Cow<'_, str>> = mappings
+        .iter()
+        .map(|line| crate::pads::repair_sdl_mapping_line(line))
+        .collect();
     // Projection may have rolled back to the raw inventory. Do not give
     // whichever of two conflicting records happened to come last priority.
     let mut seen = BTreeMap::new();
-    for line in mappings {
+    for line in &repaired {
         if let Some(id) = guid(line)
-            && let Some(other) = seen.insert(id.clone(), line)
-            && other != line
+            && let Some(other) = seen.insert(id.clone(), line.as_ref())
+            && other != line.as_ref()
         {
             protected.insert(id);
         }
     }
     let mut value = existing.to_owned();
     let mut added = BTreeSet::new();
-    for line in mappings {
+    for line in &repaired {
+        let line = line.as_ref();
         if line.chars().any(char::is_control)
             || guid(line).is_none_or(|id| protected.contains(&id))
             || !added.insert(line)
@@ -254,7 +259,8 @@ pub(super) fn apply(
             mapped.push(line.clone());
             continue;
         }
-        let Some(next) = remap(line, &map) else { return };
+        let sanitized = crate::pads::repair_sdl_mapping_line(line);
+        let Some(next) = remap(&sanitized, &map) else { return };
         mapped.push(next);
     }
     summary.sdl_mappings = mapped;
@@ -699,5 +705,77 @@ mod tests {
         ] {
             assert_eq!(merge(custom.as_ref(), &inventory), Some(format!("{custom}\n{replacement}")));
         }
+    }
+
+    #[test]
+    fn xb360_launch_injection_repairs_missing_axes_and_hat_dpad_never_emits_dpup_b9_b12() {
+        use crate::pads::{ConnectedPadSummary, ControllerFamily, FamilyToggles};
+        use std::process::Command;
+
+        let broken_xb360 = "030093c45e0400008e02000001000000,Microsoft X-Box 360 pad,a:b0,b:b1,back:b6,dpdown:b10,dpleft:b11,dpright:b12,dpup:b9,guide:b8,leftshoulder:b4,rightshoulder:b5,start:b7,x:b2,y:b3,platform:Linux,";
+
+        // 1. Direct ARM guest launch env injection via `apply_guest_mapping_env`
+        let mut cmd = Command::new("/inert/game");
+        apply_guest_mapping_env(&mut cmd, &[], &[broken_xb360.to_owned()], |_| None);
+        let injected = command_value(&cmd, SDL_MAPPING)
+            .flatten()
+            .and_then(|v| v.to_str())
+            .expect("SDL_GAMECONTROLLERCONFIG injected");
+        for required in [
+            "a:b0", "b:b1", "x:b2", "y:b3",
+            "back:b6", "guide:b8", "start:b7",
+            "leftshoulder:b4", "rightshoulder:b5",
+            "leftstick:b9", "rightstick:b10",
+            "dpup:h0.1", "dpdown:h0.4", "dpleft:h0.8", "dpright:h0.2",
+            "leftx:a0", "lefty:a1", "rightx:a3", "righty:a4",
+            "lefttrigger:a2", "righttrigger:a5",
+            "platform:Linux",
+        ] {
+            assert!(injected.contains(required), "missing {required} in {injected}");
+        }
+        for forbidden in ["dpup:b9", "dpdown:b10", "dpleft:b11", "dpright:b12"] {
+            assert!(!injected.contains(forbidden), "unexpected {forbidden} in {injected}");
+        }
+
+        // 2. Per-game digital swap (A<->B + Up<->Down) repairs broken 045e:028e
+        //    first and preserves all 6 axes, stick clicks, and swapped hat D-pad.
+        let mut summary = ConnectedPadSummary {
+            total: 1,
+            xbox_enabled: 1,
+            sdl_active: true,
+            sdl_mappings: vec![broken_xb360.to_owned()],
+            sdl_mapping_families: vec![Some(ControllerFamily::Xbox)],
+            ..Default::default()
+        };
+        let mut doc = LayoutDocument::automatic();
+        doc.set_binding(A, &Output::Pad(B));
+        doc.set_binding(B, &Output::Pad(A));
+        doc.set_binding(Up, &Output::Pad(Down));
+        doc.set_binding(Down, &Output::Pad(Up));
+        apply(&mut summary, 1, &FamilyToggles::default(), || Some(doc));
+        let merged = merge("".as_ref(), &summary.sdl_mappings).expect("merged xb360 mapping");
+        assert!(merged.contains("b:b0") && merged.contains("a:b1"), "{merged}");
+        assert!(merged.contains("dpdown:h0.1") && merged.contains("dpup:h0.4"), "{merged}");
+        assert!(merged.contains("dpleft:h0.8") && merged.contains("dpright:h0.2"), "{merged}");
+        assert!(merged.contains("leftstick:b9") && merged.contains("rightstick:b10"), "{merged}");
+        for axis in ["leftx:a0", "lefty:a1", "rightx:a3", "righty:a4", "lefttrigger:a2", "righttrigger:a5"] {
+            assert!(merged.contains(axis), "missing {axis} after swap in {merged}");
+        }
+        assert!(!merged.contains("dpup:b9") && !merged.contains("dpdown:b10"), "{merged}");
+
+        // 3. Explicit inherited override for the same 045e:028e GUID still wins.
+        let custom_inherited = "030093c45e0400008e02000001000000,Custom 360,a:b1,b:b0,leftx:a0,platform:Linux,";
+        assert_eq!(merge(custom_inherited.as_ref(), &[broken_xb360.to_owned()]), None);
+
+        // 4. Legacy launch route (`apply_legacy_sdl_mapping_env`) also repairs broken 045e:028e.
+        let mut legacy = Command::new("/inert/game");
+        super::super::apply_legacy_sdl_mapping_env(&mut legacy, &[broken_xb360.to_owned()], || None);
+        let legacy_val = command_value(&legacy, SDL_MAPPING)
+            .flatten()
+            .and_then(|v| v.to_str())
+            .expect("legacy SDL_GAMECONTROLLERCONFIG");
+        assert!(legacy_val.contains("leftx:a0") && legacy_val.contains("righttrigger:a5"), "{legacy_val}");
+        assert!(legacy_val.contains("dpup:h0.1") && legacy_val.contains("dpright:h0.2"), "{legacy_val}");
+        assert!(!legacy_val.contains("dpup:b9") && !legacy_val.contains("dpright:b12"), "{legacy_val}");
     }
 }

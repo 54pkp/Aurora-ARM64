@@ -1421,8 +1421,9 @@ fn apply_legacy_sdl_mapping_env(
             .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
             .unwrap_or_default();
         for m in mappings {
-            if !lines.iter().any(|existing| existing == m) {
-                lines.push(m.clone());
+            let m = crate::pads::repair_sdl_mapping_line(m);
+            if !lines.iter().any(|existing| existing == m.as_ref()) {
+                lines.push(m.into_owned());
             }
         }
         cmd.env("SDL_GAMECONTROLLERCONFIG", lines.join("\n"));

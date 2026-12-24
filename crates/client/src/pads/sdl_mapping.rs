@@ -1,0 +1,841 @@
+//! Linux `evdev` capability-grounded validation and repair for SDL gamepad
+//! mapping strings (`SDL_GAMECONTROLLERCONFIG`).
+//!
+//! Why this exists:
+//! Aurora exports connected controllers' SDL3 mapping strings to launched games
+//! via `SDL_GAMECONTROLLERCONFIG`. If SDL3's `SDL_GetGamepadMappingForID`
+//! returns an incomplete or mismatched entry (for example, an `045e:028e` Xbox
+//! 360 Controller mapping that omits all analog stick/trigger axes and maps
+//! D-pad to `dpup:b9..b12` instead of Linux `xpad`'s hat `h0.1/h0.4/h0.8/h0.2`),
+//! injecting that broken line into `SDL_GAMECONTROLLERCONFIG` actively overrides
+//! SDL2/SDL3/Proton's built-in mappings in-game and kills sticks, triggers, and
+//! D-pad.
+//!
+//! Two complementary layers prevent this cleanly:
+//! 1. **General Linux `evdev` capability repair** ([`repair_linux_evdev_sdl_mapping`]):
+//!    Reads the real kernel `capabilities/key` and `capabilities/abs` bitmasks
+//!    and derives SDL's exact `SDL_sysjoystick.c` (`ConfigJoystick`) button,
+//!    axis, and hat indices. Any missing/out-of-range axes, broken D-pad
+//!    bindings, or missing buttons are repaired generically for all Linux
+//!    `evdev` gamepads while preserving valid existing bindings and metadata.
+//! 2. **Cross-platform launch-time guard** ([`repair_sdl_mapping_line`]):
+//!    Pure string-level safety net ensuring a broken Linux USB `xpad`
+//!    (`045e:028e`) mapping can never be injected into `SDL_GAMECONTROLLERCONFIG`
+//!    even when sysfs capabilities are unavailable.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+const BTN_JOYSTICK: usize = 0x120;
+const KEY_MAX: usize = 0x2ff;
+
+const BTN_SOUTH: u16 = 0x130;
+const BTN_EAST: u16 = 0x131;
+const BTN_NORTH: u16 = 0x133; // Linux UAPI alias: BTN_X on xpad
+const BTN_WEST: u16 = 0x134;  // Linux UAPI alias: BTN_Y on xpad
+const BTN_TL: u16 = 0x136;
+const BTN_TR: u16 = 0x137;
+const BTN_SELECT: u16 = 0x13a;
+const BTN_START: u16 = 0x13b;
+const BTN_MODE: u16 = 0x13c;
+const BTN_THUMBL: u16 = 0x13d;
+const BTN_THUMBR: u16 = 0x13e;
+const BTN_DPAD_UP: u16 = 0x220;
+const BTN_DPAD_DOWN: u16 = 0x221;
+const BTN_DPAD_LEFT: u16 = 0x222;
+const BTN_DPAD_RIGHT: u16 = 0x223;
+
+const ABS_X: u16 = 0x00;
+const ABS_Y: u16 = 0x01;
+const ABS_Z: u16 = 0x02;
+const ABS_RX: u16 = 0x03;
+const ABS_RY: u16 = 0x04;
+const ABS_RZ: u16 = 0x05;
+const ABS_GAS: u16 = 0x09;
+const ABS_BRAKE: u16 = 0x0a;
+const ABS_HAT0X: usize = 0x10;
+const ABS_HAT3Y: usize = 0x17;
+const ABS_MT_SLOT: usize = 0x2f;
+
+/// Canonical Linux `xpad` (`045e:028e`) sysfs `capabilities/key` bitmap (64-bit
+/// words, MSW first): `BTN_SOUTH`, `BTN_EAST`, `BTN_X`/`BTN_NORTH`,
+/// `BTN_Y`/`BTN_WEST`, `BTN_TL`, `BTN_TR`, `BTN_SELECT`, `BTN_START`,
+/// `BTN_MODE`, `BTN_THUMBL`, `BTN_THUMBR`.
+const XPAD_360_KEY_CAPS: &str = "7cdb000000000000 0 0 0 0";
+/// Canonical Linux `xpad` (`045e:028e`) sysfs `capabilities/abs` bitmap:
+/// `ABS_X`, `ABS_Y`, `ABS_Z`, `ABS_RX`, `ABS_RY`, `ABS_RZ`, `ABS_HAT0X`, `ABS_HAT0Y`.
+const XPAD_360_ABS_CAPS: &str = "3003f";
+
+/// Linux `evdev` capability-derived SDL joystick indices matching
+/// `SDL_sysjoystick.c` (`ConfigJoystick`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EvdevGamepadLayout {
+    pub nbuttons: u16,
+    pub naxes: u16,
+    pub nhats: u16,
+    pub a: Option<u16>,
+    pub b: Option<u16>,
+    pub x: Option<u16>,
+    pub y: Option<u16>,
+    pub leftshoulder: Option<u16>,
+    pub rightshoulder: Option<u16>,
+    pub back: Option<u16>,
+    pub start: Option<u16>,
+    pub guide: Option<u16>,
+    pub leftstick: Option<u16>,
+    pub rightstick: Option<u16>,
+    /// `[up, down, left, right]` button indices when `BTN_DPAD_UP..RIGHT` are advertised.
+    pub dpad_buttons: Option<[u16; 4]>,
+    /// Hat index (normally `0`) when `ABS_HAT0X` and `ABS_HAT0Y` are advertised.
+    pub hat0: Option<u16>,
+    pub leftx: Option<u16>,
+    pub lefty: Option<u16>,
+    pub rightx: Option<u16>,
+    pub righty: Option<u16>,
+    pub lefttrigger: Option<u16>,
+    pub righttrigger: Option<u16>,
+}
+
+/// Check a bit in a Linux sysfs `/sys/class/input/*/device/capabilities/*`
+/// bitmap (space-separated hex `unsigned long` words, most-significant word first).
+pub(crate) fn cap_bit(caps: &str, bit: usize) -> bool {
+    let bits_per_word = usize::BITS as usize;
+    let words: Vec<&str> = caps.split_whitespace().collect();
+    let word_from_lsb = bit / bits_per_word;
+    if word_from_lsb >= words.len() {
+        return false;
+    }
+    let idx = words.len() - 1 - word_from_lsb;
+    usize::from_str_radix(words[idx], 16).is_ok_and(|w| (w >> (bit % bits_per_word)) & 1 != 0)
+}
+
+fn is_steam_deck_evdev(vendor: u16, product: u16, name: &str) -> bool {
+    vendor == 0x28de && (product == 0x1205 || product == 0x12f0 || name.to_ascii_lowercase().contains("steam deck"))
+}
+
+impl EvdevGamepadLayout {
+    /// Derive SDL's exact Linux `evdev` button/axis/hat numbering from sysfs
+    /// `capabilities/key` and `capabilities/abs` bitmaps.
+    pub(crate) fn from_sysfs_caps(
+        key_caps: &str,
+        abs_caps: &str,
+        vendor: u16,
+        product: u16,
+        name: &str,
+    ) -> Option<Self> {
+        // `hid-steam` repurposes ABS_HAT0X..ABS_HAT2Y for trackpads and triggers.
+        if is_steam_deck_evdev(vendor, product, name) {
+            return None;
+        }
+
+        // Mirror SDL's `SDL_sysjoystick.c` (`ConfigJoystick`) button scan order:
+        // `BTN_JOYSTICK..=KEY_MAX` first, then `0..BTN_JOYSTICK`.
+        let mut key_map: BTreeMap<u16, u16> = BTreeMap::new();
+        let mut nbuttons = 0u16;
+        for code in BTN_JOYSTICK..=KEY_MAX {
+            if cap_bit(key_caps, code) {
+                key_map.insert(code as u16, nbuttons);
+                nbuttons = nbuttons.saturating_add(1);
+            }
+        }
+        for code in 0..BTN_JOYSTICK {
+            if cap_bit(key_caps, code) {
+                key_map.insert(code as u16, nbuttons);
+                nbuttons = nbuttons.saturating_add(1);
+            }
+        }
+
+        // Mirror `ConfigJoystick` axis & hat scan order: `0..ABS_MT_SLOT`
+        // skipping `ABS_HAT0X..=ABS_HAT3Y`, followed by hat pairs.
+        let mut abs_map: BTreeMap<u16, u16> = BTreeMap::new();
+        let mut naxes = 0u16;
+        for code in 0..ABS_MT_SLOT {
+            if (ABS_HAT0X..=ABS_HAT3Y).contains(&code) {
+                continue;
+            }
+            if cap_bit(abs_caps, code) {
+                abs_map.insert(code as u16, naxes);
+                naxes = naxes.saturating_add(1);
+            }
+        }
+        let mut nhats = 0u16;
+        let mut hat0 = None;
+        for hat_pair in 0..4usize {
+            let hx = ABS_HAT0X + hat_pair * 2;
+            let hy = hx + 1;
+            let has_x = cap_bit(abs_caps, hx);
+            let has_y = cap_bit(abs_caps, hy);
+            if has_x || has_y {
+                if hat_pair == 0 && has_x && has_y {
+                    hat0 = Some(nhats);
+                }
+                nhats = nhats.saturating_add(1);
+            }
+        }
+
+        if nbuttons == 0 && naxes == 0 && nhats == 0 {
+            return None;
+        }
+
+        // Linux `xpad` uses `BTN_X` (`0x133`) for X and `BTN_Y` (`0x134`) for Y;
+        // positional Linux gamepad drivers (`hid-playstation`, etc.) use
+        // `BTN_WEST` (`0x134`) for X and `BTN_NORTH` (`0x133`) for Y.
+        let lower_name = name.to_ascii_lowercase();
+        let xpad_xy = vendor == 0x045e || lower_name.contains("xbox") || lower_name.contains("x-box");
+        let (x_code, y_code) = if xpad_xy { (BTN_NORTH, BTN_WEST) } else { (BTN_WEST, BTN_NORTH) };
+
+        let dpad_buttons = match (
+            key_map.get(&BTN_DPAD_UP).copied(),
+            key_map.get(&BTN_DPAD_DOWN).copied(),
+            key_map.get(&BTN_DPAD_LEFT).copied(),
+            key_map.get(&BTN_DPAD_RIGHT).copied(),
+        ) {
+            (Some(up), Some(down), Some(left), Some(right)) => Some([up, down, left, right]),
+            _ => None,
+        };
+
+        let leftx = abs_map.get(&ABS_X).copied();
+        let lefty = abs_map.get(&ABS_Y).copied();
+        let rightx = abs_map.get(&ABS_RX).copied();
+        let righty = abs_map.get(&ABS_RY).copied();
+        let has_right_stick = rightx.is_some() && righty.is_some();
+        // Only treat ABS_Z/ABS_RZ as triggers when ABS_RX/ABS_RY are also
+        // present (Linux Gamepad Spec); legacy HID pads without ABS_RX/ABS_RY
+        // use ABS_Z/ABS_RZ for the right stick.
+        let lefttrigger = if has_right_stick {
+            abs_map.get(&ABS_Z).copied()
+        } else {
+            None
+        }
+        .or_else(|| abs_map.get(&ABS_BRAKE).copied());
+        let righttrigger = if has_right_stick {
+            abs_map.get(&ABS_RZ).copied()
+        } else {
+            None
+        }
+        .or_else(|| abs_map.get(&ABS_GAS).copied());
+
+        Some(Self {
+            nbuttons,
+            naxes,
+            nhats,
+            a: key_map.get(&BTN_SOUTH).copied(),
+            b: key_map.get(&BTN_EAST).copied(),
+            x: key_map.get(&x_code).copied(),
+            y: key_map.get(&y_code).copied(),
+            leftshoulder: key_map.get(&BTN_TL).copied(),
+            rightshoulder: key_map.get(&BTN_TR).copied(),
+            back: key_map.get(&BTN_SELECT).copied(),
+            start: key_map.get(&BTN_START).copied(),
+            guide: key_map.get(&BTN_MODE).copied(),
+            leftstick: key_map.get(&BTN_THUMBL).copied(),
+            rightstick: key_map.get(&BTN_THUMBR).copied(),
+            dpad_buttons,
+            hat0,
+            leftx,
+            lefty,
+            rightx,
+            righty,
+            lefttrigger,
+            righttrigger,
+        })
+    }
+
+    /// Canonical Linux `xpad` / InputPlumber `xb360` (`045e:028e`) layout.
+    pub(crate) fn linux_xpad_360() -> Self {
+        Self::from_sysfs_caps(
+            XPAD_360_KEY_CAPS,
+            XPAD_360_ABS_CAPS,
+            0x045e,
+            0x028e,
+            "Microsoft X-Box 360 pad",
+        )
+        .expect("canonical xpad 360 capability bitmaps are non-empty")
+    }
+}
+
+fn parse_btn(raw: &str) -> Option<u16> {
+    let digits = raw.strip_prefix('b')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn parse_hat(raw: &str) -> Option<(u16, u8)> {
+    let rest = raw.strip_prefix('h')?;
+    let (hat_str, mask_str) = rest.split_once('.')?;
+    if hat_str.is_empty() || !hat_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hat: u16 = hat_str.parse().ok()?;
+    let mask: u8 = match mask_str {
+        "1" => 1,
+        "2" => 2,
+        "4" => 4,
+        "8" => 8,
+        _ => return None,
+    };
+    Some((hat, mask))
+}
+
+fn parse_axis(raw: &str) -> Option<u16> {
+    let s = raw.strip_prefix('+').or_else(|| raw.strip_prefix('-')).unwrap_or(raw);
+    let s = s.strip_suffix('~').unwrap_or(s);
+    let digits = s.strip_prefix('a')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn binding_valid_for_layout(raw: &str, layout: &EvdevGamepadLayout) -> bool {
+    if let Some(b) = parse_btn(raw) {
+        b < layout.nbuttons
+    } else if let Some((h, _)) = parse_hat(raw) {
+        h < layout.nhats
+    } else if let Some(a) = parse_axis(raw) {
+        a < layout.naxes
+    } else {
+        false
+    }
+}
+
+fn is_linux_usb_xbox360_guid(guid: &str) -> bool {
+    if guid.len() != 32 || !guid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    // Linux evdev USB GUID (16 bytes LE):
+    // [0..4]   bustype = 0x0003 (USB)
+    // [4..8]   crc16 (any 4 hex chars)
+    // [8..16]  vendor  = 0x045e -> "5e040000"
+    // [16..24] product = 0x028e -> "8e020000"
+    // [24..28] version (0100 InputPlumber, 1001/1401 xpad, 0001, etc.)
+    // [28..32] driver_signature + driver_data = "0000" (Linux evdev)
+    guid[0..4].eq_ignore_ascii_case("0300")
+        && guid[8..16].eq_ignore_ascii_case("5e040000")
+        && guid[16..24].eq_ignore_ascii_case("8e020000")
+        && &guid[28..32] == "0000"
+}
+
+fn parse_mapping_line(raw: &str) -> Option<(&str, &str, Vec<(String, String)>)> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let mut parts = raw.split(',');
+    let guid = parts.next()?;
+    if guid.len() != 32 || !guid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let name = parts.next()?;
+    let mut fields = Vec::new();
+    for field in parts {
+        if field.is_empty() {
+            continue;
+        }
+        let (k, v) = field.split_once(':')?;
+        if k.is_empty() || v.is_empty() {
+            return None;
+        }
+        fields.push((k.to_owned(), v.to_owned()));
+    }
+    Some((guid, name, fields))
+}
+
+fn find_field<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str())
+}
+
+fn has_non_linux_platform(fields: &[(String, String)]) -> bool {
+    fields
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("platform") && !v.eq_ignore_ascii_case("Linux"))
+}
+
+fn has_valid_hat_dpad(fields: &[(String, String)], nhats: u16) -> bool {
+    let mut seen = BTreeSet::new();
+    for key in ["dpup", "dpdown", "dpleft", "dpright"] {
+        let Some(val) = find_field(fields, key) else {
+            return false;
+        };
+        let Some((h, mask)) = parse_hat(val) else {
+            return false;
+        };
+        if h >= nhats || !seen.insert((h, mask)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_valid_button_dpad(
+    fields: &[(String, String)],
+    nbuttons: u16,
+    forbidden: &[Option<u16>],
+) -> bool {
+    let mut seen = BTreeSet::new();
+    for key in ["dpup", "dpdown", "dpleft", "dpright"] {
+        let Some(val) = find_field(fields, key) else {
+            return false;
+        };
+        let Some(btn) = parse_btn(val) else {
+            return false;
+        };
+        if btn >= nbuttons
+            || forbidden.iter().any(|&f| f == Some(btn))
+            || !seen.insert(btn)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_valid_split_stick_axis(fields: &[(String, String)], key: &str, layout: &EvdevGamepadLayout) -> bool {
+    let pos = format!("+{key}");
+    let neg = format!("-{key}");
+    match (find_field(fields, &pos), find_field(fields, &neg)) {
+        (Some(vp), Some(vn)) => binding_valid_for_layout(vp, layout) && binding_valid_for_layout(vn, layout),
+        _ => false,
+    }
+}
+
+fn insert_before_platform(fields: &mut Vec<(String, String)>, key: &str, val: String) {
+    if let Some(pos) = fields.iter().position(|(k, _)| k.eq_ignore_ascii_case("platform")) {
+        fields.insert(pos, (key.to_owned(), val));
+    } else {
+        fields.push((key.to_owned(), val));
+    }
+}
+
+/// Validate and repair an SDL mapping string against real Linux `evdev`
+/// capabilities (`layout`). Returns `Some(repaired)` if any missing/broken
+/// axes, D-pad bindings, or standard buttons were repaired, or `None` when
+/// `raw` is already consistent with `layout` (or targets another OS).
+pub(crate) fn repair_linux_evdev_sdl_mapping(
+    raw: &str,
+    layout: &EvdevGamepadLayout,
+) -> Option<String> {
+    let (guid, name, mut fields) = parse_mapping_line(raw)?;
+    if has_non_linux_platform(&fields) {
+        return None;
+    }
+
+    let mut changed = false;
+
+    // 1. Repair D-pad first so any erroneously claimed buttons (such as
+    //    `dpup:b9,dpdown:b10,dpleft:b11,dpright:b12` colliding with
+    //    `leftstick:b9,rightstick:b10`) are released before button repair.
+    let stick_clicks = [layout.leftstick, layout.rightstick];
+    match (layout.hat0, layout.dpad_buttons) {
+        (Some(hat), None) => {
+            if !has_valid_hat_dpad(&fields, layout.nhats) {
+                fields.retain(|(k, _)| {
+                    !matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "dpup" | "dpdown" | "dpleft" | "dpright"
+                    )
+                });
+                for (key, mask) in [("dpup", 1u8), ("dpdown", 4), ("dpleft", 8), ("dpright", 2)] {
+                    insert_before_platform(&mut fields, key, format!("h{hat}.{mask}"));
+                }
+                changed = true;
+            }
+        }
+        (None, Some([up, down, left, right])) => {
+            if !has_valid_button_dpad(&fields, layout.nbuttons, &stick_clicks) {
+                fields.retain(|(k, _)| {
+                    !matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "dpup" | "dpdown" | "dpleft" | "dpright"
+                    )
+                });
+                for (key, btn) in [("dpup", up), ("dpdown", down), ("dpleft", left), ("dpright", right)] {
+                    insert_before_platform(&mut fields, key, format!("b{btn}"));
+                }
+                changed = true;
+            }
+        }
+        (Some(hat), Some(_)) => {
+            if !has_valid_hat_dpad(&fields, layout.nhats)
+                && !has_valid_button_dpad(&fields, layout.nbuttons, &stick_clicks)
+            {
+                fields.retain(|(k, _)| {
+                    !matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "dpup" | "dpdown" | "dpleft" | "dpright"
+                    )
+                });
+                for (key, mask) in [("dpup", 1u8), ("dpdown", 4), ("dpleft", 8), ("dpright", 2)] {
+                    insert_before_platform(&mut fields, key, format!("h{hat}.{mask}"));
+                }
+                changed = true;
+            }
+        }
+        (None, None) => {}
+    }
+
+    // 2. Repair missing or out-of-range standard buttons while preserving
+    //    existing valid bindings (e.g. DualSense `x:b3,y:b2` or user swaps).
+    let mut used_buttons: BTreeSet<u16> = fields
+        .iter()
+        .filter_map(|(_, v)| parse_btn(v))
+        .filter(|&b| b < layout.nbuttons)
+        .collect();
+
+    for (key, expected) in [
+        ("a", layout.a),
+        ("b", layout.b),
+        ("x", layout.x),
+        ("y", layout.y),
+        ("leftshoulder", layout.leftshoulder),
+        ("rightshoulder", layout.rightshoulder),
+        ("back", layout.back),
+        ("start", layout.start),
+        ("guide", layout.guide),
+        ("leftstick", layout.leftstick),
+        ("rightstick", layout.rightstick),
+    ] {
+        let Some(btn) = expected else {
+            continue;
+        };
+        let valid_existing = find_field(&fields, key)
+            .is_some_and(|v| binding_valid_for_layout(v, layout));
+        if valid_existing {
+            continue;
+        }
+        let had_invalid = find_field(&fields, key).is_some();
+        if had_invalid {
+            fields.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
+        }
+        if !used_buttons.contains(&btn) {
+            insert_before_platform(&mut fields, key, format!("b{btn}"));
+            used_buttons.insert(btn);
+            changed = true;
+        } else if had_invalid {
+            changed = true;
+        }
+    }
+
+    // 3. Repair missing or out-of-range analog stick & trigger axes.
+    for (key, expected) in [
+        ("leftx", layout.leftx),
+        ("lefty", layout.lefty),
+        ("rightx", layout.rightx),
+        ("righty", layout.righty),
+        ("lefttrigger", layout.lefttrigger),
+        ("righttrigger", layout.righttrigger),
+    ] {
+        let Some(axis) = expected else {
+            continue;
+        };
+        let valid_existing = find_field(&fields, key)
+            .is_some_and(|v| parse_axis(v).is_some_and(|a| a < layout.naxes))
+            || (!key.ends_with("trigger") && has_valid_split_stick_axis(&fields, key, layout));
+        if valid_existing {
+            continue;
+        }
+        fields.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
+        insert_before_platform(&mut fields, key, format!("a{axis}"));
+        changed = true;
+    }
+
+    if !changed {
+        return None;
+    }
+
+    let mut out = format!("{guid},{name},");
+    for (k, v) in fields {
+        out.push_str(&k);
+        out.push(':');
+        out.push_str(&v);
+        out.push(',');
+    }
+    Some(out)
+}
+
+/// Pure launch-time safety net: if `raw` is a Linux USB `xpad` (`045e:028e`)
+/// mapping that is missing standard analog axes (`leftx/lefty/rightx/righty/
+/// lefttrigger/righttrigger`), missing `leftstick`/`rightstick`, or maps the
+/// D-pad to erroneous buttons (`dpup:b9..b12`), repair it to the canonical
+/// Linux `xpad` layout while preserving GUID, name, CRC, platform, and valid
+/// user button bindings.
+///
+/// Leaves all healthy mappings and all non-`045e:028e` mappings untouched.
+pub(crate) fn repair_sdl_mapping_line(raw: &str) -> Cow<'_, str> {
+    let Some((guid, _, fields)) = parse_mapping_line(raw) else {
+        return Cow::Borrowed(raw);
+    };
+    if !is_linux_usb_xbox360_guid(guid) || has_non_linux_platform(&fields) {
+        return Cow::Borrowed(raw);
+    }
+
+    // Respect a complete `xpad dpad_to_buttons=1` layout (all 6 axes +
+    // `leftstick:b9,rightstick:b10` + 4 distinct D-pad buttons in `b11..=b14`).
+    let all_six_axes = ["leftx", "lefty", "rightx", "righty", "lefttrigger", "righttrigger"]
+        .into_iter()
+        .all(|k| find_field(&fields, k).and_then(parse_axis).is_some_and(|a| a < 6));
+    let has_stick_clicks = find_field(&fields, "leftstick").and_then(parse_btn) == Some(9)
+        && find_field(&fields, "rightstick").and_then(parse_btn) == Some(10);
+    let dpad_b11_14 = {
+        let mut seen = BTreeSet::new();
+        ["dpup", "dpdown", "dpleft", "dpright"].into_iter().all(|k| {
+            find_field(&fields, k)
+                .and_then(parse_btn)
+                .is_some_and(|b| (11..=14).contains(&b) && seen.insert(b))
+        })
+    };
+    if all_six_axes && has_stick_clicks && dpad_b11_14 {
+        return Cow::Borrowed(raw);
+    }
+
+    match repair_linux_evdev_sdl_mapping(raw, &EvdevGamepadLayout::linux_xpad_360()) {
+        Some(repaired) => Cow::Owned(repaired),
+        None => Cow::Borrowed(raw),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token_map(line: &str) -> BTreeMap<String, String> {
+        let (_, _, fields) = parse_mapping_line(line).expect("valid SDL mapping");
+        fields.into_iter().collect()
+    }
+
+    #[test]
+    fn xpad_360_evdev_capabilities_match_linux_kernel_contract() {
+        let layout = EvdevGamepadLayout::linux_xpad_360();
+        assert_eq!((layout.nbuttons, layout.naxes, layout.nhats), (11, 6, 1));
+        assert_eq!(layout.a, Some(0));
+        assert_eq!(layout.b, Some(1));
+        assert_eq!(layout.x, Some(2));
+        assert_eq!(layout.y, Some(3));
+        assert_eq!(layout.leftshoulder, Some(4));
+        assert_eq!(layout.rightshoulder, Some(5));
+        assert_eq!(layout.back, Some(6));
+        assert_eq!(layout.start, Some(7));
+        assert_eq!(layout.guide, Some(8));
+        assert_eq!(layout.leftstick, Some(9));
+        assert_eq!(layout.rightstick, Some(10));
+        assert_eq!(layout.dpad_buttons, None);
+        assert_eq!(layout.hat0, Some(0));
+        assert_eq!(layout.leftx, Some(0));
+        assert_eq!(layout.lefty, Some(1));
+        assert_eq!(layout.lefttrigger, Some(2));
+        assert_eq!(layout.rightx, Some(3));
+        assert_eq!(layout.righty, Some(4));
+        assert_eq!(layout.righttrigger, Some(5));
+    }
+
+    #[test]
+    fn repairs_broken_xb360_mapping_missing_all_axes_and_having_b9_b12_dpad() {
+        let broken = "030093c45e0400008e02000001000000,Microsoft X-Box 360 pad,a:b0,b:b1,back:b6,dpdown:b10,dpleft:b11,dpright:b12,dpup:b9,guide:b8,leftshoulder:b4,rightshoulder:b5,start:b7,x:b2,y:b3,platform:Linux,";
+        let repaired = repair_sdl_mapping_line(broken);
+        assert!(matches!(repaired, Cow::Owned(_)));
+        let s = repaired.as_ref();
+        assert!(s.starts_with("030093c45e0400008e02000001000000,Microsoft X-Box 360 pad,"));
+        assert!(!s.contains("dpup:b9"));
+        assert!(!s.contains("dpdown:b10"));
+        assert!(!s.contains("dpleft:b11"));
+        assert!(!s.contains("dpright:b12"));
+
+        let map = token_map(s);
+        // Full 6 analog axes
+        assert_eq!(map.get("leftx").map(String::as_str), Some("a0"));
+        assert_eq!(map.get("lefty").map(String::as_str), Some("a1"));
+        assert_eq!(map.get("lefttrigger").map(String::as_str), Some("a2"));
+        assert_eq!(map.get("rightx").map(String::as_str), Some("a3"));
+        assert_eq!(map.get("righty").map(String::as_str), Some("a4"));
+        assert_eq!(map.get("righttrigger").map(String::as_str), Some("a5"));
+        // Standard Linux xpad hat D-pad
+        assert_eq!(map.get("dpup").map(String::as_str), Some("h0.1"));
+        assert_eq!(map.get("dpdown").map(String::as_str), Some("h0.4"));
+        assert_eq!(map.get("dpleft").map(String::as_str), Some("h0.8"));
+        assert_eq!(map.get("dpright").map(String::as_str), Some("h0.2"));
+        // Full 11 buttons (face, shoulders, menu, stick clicks)
+        assert_eq!(map.get("a").map(String::as_str), Some("b0"));
+        assert_eq!(map.get("b").map(String::as_str), Some("b1"));
+        assert_eq!(map.get("x").map(String::as_str), Some("b2"));
+        assert_eq!(map.get("y").map(String::as_str), Some("b3"));
+        assert_eq!(map.get("leftshoulder").map(String::as_str), Some("b4"));
+        assert_eq!(map.get("rightshoulder").map(String::as_str), Some("b5"));
+        assert_eq!(map.get("back").map(String::as_str), Some("b6"));
+        assert_eq!(map.get("start").map(String::as_str), Some("b7"));
+        assert_eq!(map.get("guide").map(String::as_str), Some("b8"));
+        assert_eq!(map.get("leftstick").map(String::as_str), Some("b9"));
+        assert_eq!(map.get("rightstick").map(String::as_str), Some("b10"));
+        assert_eq!(map.get("platform").map(String::as_str), Some("Linux"));
+
+        // Idempotent on second pass.
+        assert!(matches!(repair_sdl_mapping_line(s), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn healthy_xb360_mapping_and_user_button_swaps_stay_untouched() {
+        let healthy = "030000005e0400008e02000014010000,Xbox 360 Controller,a:b1,b:b0,x:b2,y:b3,back:b6,guide:b8,start:b7,leftstick:b9,rightstick:b10,leftshoulder:b4,rightshoulder:b5,dpup:h0.4,dpdown:h0.1,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5,platform:Linux,";
+        assert!(matches!(repair_sdl_mapping_line(healthy), Cow::Borrowed(s) if s == healthy));
+
+        // Windows platform entry is never altered.
+        let win = "030000005e0400008e02000000000000,Xbox 360 Controller,a:b0,b:b1,dpup:b9,platform:Windows,";
+        assert!(matches!(repair_sdl_mapping_line(win), Cow::Borrowed(s) if s == win));
+
+        // Complete xpad dpad_to_buttons=1 entry is preserved.
+        let dpad_btns = "030000005e0400008e02000014010000,Xbox 360 Controller,a:b0,b:b1,x:b2,y:b3,back:b6,guide:b8,start:b7,leftstick:b9,rightstick:b10,leftshoulder:b4,rightshoulder:b5,dpup:b11,dpdown:b12,dpleft:b13,dpright:b14,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5,platform:Linux,";
+        assert!(matches!(repair_sdl_mapping_line(dpad_btns), Cow::Borrowed(s) if s == dpad_btns));
+    }
+
+    #[test]
+    fn generic_evdev_repair_fixes_other_controllers_too() {
+        // 1. Xbox Series BLE (`045e:0b13`) with ABS_GAS (9) and ABS_BRAKE (10)
+        //    instead of ABS_Z/ABS_RZ: abs bitmap = 0x3061b (0,1,3,4,9,10,16,17).
+        let ble_layout = EvdevGamepadLayout::from_sysfs_caps(
+            XPAD_360_KEY_CAPS,
+            "3061b",
+            0x045e,
+            0x0b13,
+            "Xbox Wireless Controller",
+        )
+        .unwrap();
+        let broken_ble = "050000005e040000130b000009050000,Xbox Wireless Controller,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,guide:b8,dpup:b9,dpdown:b10,dpleft:b11,dpright:b12,platform:Linux,";
+        let fixed_ble = repair_linux_evdev_sdl_mapping(broken_ble, &ble_layout).unwrap();
+        let m = token_map(&fixed_ble);
+        assert_eq!(m.get("leftx").map(String::as_str), Some("a0"));
+        assert_eq!(m.get("lefty").map(String::as_str), Some("a1"));
+        assert_eq!(m.get("rightx").map(String::as_str), Some("a2"));
+        assert_eq!(m.get("righty").map(String::as_str), Some("a3"));
+        assert_eq!(m.get("righttrigger").map(String::as_str), Some("a4"));
+        assert_eq!(m.get("lefttrigger").map(String::as_str), Some("a5"));
+        assert_eq!(m.get("dpup").map(String::as_str), Some("h0.1"));
+        assert_eq!(m.get("leftstick").map(String::as_str), Some("b9"));
+        assert_eq!(m.get("rightstick").map(String::as_str), Some("b10"));
+
+        // 2. DualSense (`054c:0ce6`) over evdev preserves `x:b3,y:b2` while
+        //    restoring missing axes, hat D-pad, and `leftstick:b11,rightstick:b12`.
+        //    Buttons: 0x130,131,133,134,136,137,138,139,13a,13b,13c,13d,13e -> 0x7fdb000000000000
+        let ds5_layout = EvdevGamepadLayout::from_sysfs_caps(
+            "7fdb000000000000 0 0 0 0",
+            "3003f",
+            0x054c,
+            0x0ce6,
+            "Sony Interactive Entertainment DualSense Wireless Controller",
+        )
+        .unwrap();
+        let broken_ds5 = "030000004c050000e60c000011810000,DualSense,a:b0,b:b1,x:b3,y:b2,leftshoulder:b4,rightshoulder:b5,back:b8,start:b9,guide:b10,platform:Linux,";
+        let fixed_ds5 = repair_linux_evdev_sdl_mapping(broken_ds5, &ds5_layout).unwrap();
+        let dm = token_map(&fixed_ds5);
+        assert_eq!(dm.get("x").map(String::as_str), Some("b3"));
+        assert_eq!(dm.get("y").map(String::as_str), Some("b2"));
+        assert_eq!(dm.get("leftstick").map(String::as_str), Some("b11"));
+        assert_eq!(dm.get("rightstick").map(String::as_str), Some("b12"));
+        assert_eq!(dm.get("leftx").map(String::as_str), Some("a0"));
+        assert_eq!(dm.get("lefttrigger").map(String::as_str), Some("a2"));
+        assert_eq!(dm.get("rightx").map(String::as_str), Some("a3"));
+        assert_eq!(dm.get("righttrigger").map(String::as_str), Some("a5"));
+        assert_eq!(dm.get("dpup").map(String::as_str), Some("h0.1"));
+
+        // 3. Button-only D-pad evdev device (`BTN_DPAD_UP..RIGHT`, no ABS_HAT0X/Y)
+        //    maps D-pad to its real button indices `b11..b14`, NOT hats.
+        let btn_dpad_layout = EvdevGamepadLayout::from_sysfs_caps(
+            "f00000000 0 0 0 7cdb000000000000 0 0 0 0",
+            "3f",
+            0x045e,
+            0x02a1,
+            "Xbox 360 Wireless Receiver",
+        )
+        .unwrap();
+        let broken_wireless = "030000005e040000a102000000010000,Xbox 360 Wireless,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,guide:b8,dpup:h0.1,platform:Linux,";
+        let fixed_wireless = repair_linux_evdev_sdl_mapping(broken_wireless, &btn_dpad_layout).unwrap();
+        let wm = token_map(&fixed_wireless);
+        assert_eq!(wm.get("dpup").map(String::as_str), Some("b11"));
+        assert_eq!(wm.get("dpdown").map(String::as_str), Some("b12"));
+        assert_eq!(wm.get("dpleft").map(String::as_str), Some("b13"));
+        assert_eq!(wm.get("dpright").map(String::as_str), Some("b14"));
+        assert_eq!(wm.get("leftstick").map(String::as_str), Some("b9"));
+        assert_eq!(wm.get("rightstick").map(String::as_str), Some("b10"));
+        assert_eq!(wm.get("leftx").map(String::as_str), Some("a0"));
+        assert_eq!(wm.get("righttrigger").map(String::as_str), Some("a5"));
+
+        // 4. Steam Deck evdev is skipped so hid-steam trackpad/trigger hats aren't misread.
+        assert!(EvdevGamepadLayout::from_sysfs_caps(
+            XPAD_360_KEY_CAPS,
+            "3f003f",
+            0x28de,
+            0x1205,
+            "Steam Deck"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn rejects_control_characters_and_preserves_crc_metadata() {
+        let with_ctrl = "030000005e0400008e02000001000000,Pad,a:b0\n,";
+        assert!(matches!(repair_sdl_mapping_line(with_ctrl), Cow::Borrowed(s) if s == with_ctrl));
+
+        let with_crc = "030000005e0400008e02000001000000,Microsoft X-Box 360 pad,crc:93c4,a:b0,b:b1,dpup:b9,dpdown:b10,dpleft:b11,dpright:b12,platform:Linux,";
+        let repaired = repair_sdl_mapping_line(with_crc);
+        assert!(repaired.contains("crc:93c4,"));
+        assert!(repaired.contains("dpup:h0.1,"));
+        assert!(repaired.contains("leftx:a0,"));
+        assert!(repaired.contains("righttrigger:a5,"));
+    }
+
+    #[test]
+    fn repairs_partial_xb360_variants_and_preserves_xbox_series_share_and_legacy_4axis_pads() {
+        // 1. Axes present, only D-pad broken (b9..b12) + out-of-range stick clicks (b13/b14)
+        //    and digital triggers colliding with back/start (b6/b7).
+        let broken_dpad_and_trig = "030000005e0400008e02000010010000,Microsoft X-Box 360 pad,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,guide:b8,dpup:b9,dpdown:b10,dpleft:b11,dpright:b12,leftstick:b13,rightstick:b14,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:b6,righttrigger:b7,";
+        let fixed = repair_sdl_mapping_line(broken_dpad_and_trig);
+        let m = token_map(&fixed);
+        assert_eq!(m.get("dpup").map(String::as_str), Some("h0.1"));
+        assert_eq!(m.get("dpdown").map(String::as_str), Some("h0.4"));
+        assert_eq!(m.get("dpleft").map(String::as_str), Some("h0.8"));
+        assert_eq!(m.get("dpright").map(String::as_str), Some("h0.2"));
+        assert_eq!(m.get("leftstick").map(String::as_str), Some("b9"));
+        assert_eq!(m.get("rightstick").map(String::as_str), Some("b10"));
+        assert_eq!(m.get("lefttrigger").map(String::as_str), Some("a2"));
+        assert_eq!(m.get("righttrigger").map(String::as_str), Some("a5"));
+
+        // 2. Xbox Series (`045e:0b12`) with KEY_RECORD (0xa7 = bit 167 -> word 2 bit 39 = 0x8000000000)
+        //    assigns Share to b11 AFTER BTN_JOYSTICK..KEY_MAX (`b0..b10`), never shifting a..rightstick.
+        let series_layout = EvdevGamepadLayout::from_sysfs_caps(
+            "7cdb000000000000 0 8000000000 0 0",
+            "3003f",
+            0x045e,
+            0x0b12,
+            "Microsoft Xbox Series S|X Controller",
+        )
+        .unwrap();
+        assert_eq!(series_layout.nbuttons, 12);
+        assert_eq!(series_layout.a, Some(0));
+        assert_eq!(series_layout.leftstick, Some(9));
+        assert_eq!(series_layout.rightstick, Some(10));
+        let broken_series = "030000005e040000120b000001000000,Microsoft Xbox Series S|X Controller,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,guide:b8,misc1:b11,dpup:b9,dpdown:b10,dpleft:b11,dpright:b12,platform:Linux,";
+        let fixed_series = repair_linux_evdev_sdl_mapping(broken_series, &series_layout).unwrap();
+        let sm = token_map(&fixed_series);
+        assert_eq!(sm.get("misc1").map(String::as_str), Some("b11"));
+        assert_eq!(sm.get("dpup").map(String::as_str), Some("h0.1"));
+        assert_eq!(sm.get("leftstick").map(String::as_str), Some("b9"));
+        assert_eq!(sm.get("rightstick").map(String::as_str), Some("b10"));
+        assert_eq!(sm.get("leftx").map(String::as_str), Some("a0"));
+        assert_eq!(sm.get("righttrigger").map(String::as_str), Some("a5"));
+
+        // 3. Legacy 4-axis HID pad (`ABS_X, ABS_Y, ABS_Z, ABS_RZ`, NO `ABS_RX/ABS_RY`):
+        //    must NOT misclassify ABS_Z/ABS_RZ as analog triggers.
+        let legacy4 = EvdevGamepadLayout::from_sysfs_caps(
+            XPAD_360_KEY_CAPS,
+            "30027", // bits 0,1,2,5,16,17
+            0x0079,
+            0x0006,
+            "Generic USB Joystick",
+        )
+        .unwrap();
+        assert_eq!(legacy4.leftx, Some(0));
+        assert_eq!(legacy4.lefty, Some(1));
+        assert_eq!(legacy4.rightx, None);
+        assert_eq!(legacy4.righty, None);
+        assert_eq!(legacy4.lefttrigger, None);
+        assert_eq!(legacy4.righttrigger, None);
+    }
+}
