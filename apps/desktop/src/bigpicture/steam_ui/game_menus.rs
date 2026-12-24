@@ -1764,9 +1764,13 @@ struct PropertiesRailScroll {
 impl PropertiesRailScroll {
     fn update(&mut self, anchor: usize, rows: usize, row_h: f32, height: f32, wheel: f32) -> f32 {
         let limit = (rows as f32 * row_h - height).max(0.0);
-        if wheel != 0.0 && wheel.is_finite() {
+        let anchor_changed = self.anchor != Some(anchor);
+        // A new rail selection must become visible even if wheel inertia
+        // arrives in the same frame. Wheel-only frames (including the first
+        // one) still scroll without snapping back to the selected row.
+        if wheel != 0.0 && wheel.is_finite() && (!anchor_changed || self.anchor.is_none()) {
             self.offset -= wheel;
-        } else if self.anchor != Some(anchor) || self.height != height || self.row_h != row_h {
+        } else if anchor_changed || self.height != height || self.row_h != row_h {
             // Reveal just enough to show the selected tab. If even one row does
             // not fit, align its top; do not reduce its logical hit target.
             let top = anchor as f32 * row_h;
@@ -8099,6 +8103,20 @@ mod tests {
         assert_eq!(state.update(3, 11, 44.0, 298.0, 0.0), 88.0);
         assert_eq!(state.update(3, 11, 44.0, 298.0, -10_000.0), 186.0);
         assert_eq!(state.update(3, 11, 44.0, 298.0, 10_000.0), 0.0);
+    }
+
+    #[test]
+    fn properties_new_anchor_wins_over_same_frame_wheel() {
+        let mut state = PropertiesRailScroll::default();
+        assert_eq!(state.update(0, 11, 44.0, 298.0, -96.0), 96.0);
+        // Controller/shoulder activation moves to the tail while a wheel
+        // sample in the opposite direction is still delivered this frame.
+        assert_eq!(state.update(10, 11, 44.0, 298.0, 500.0), 186.0);
+        assert_eq!(state.update(10, 11, 44.0, 298.0, 0.0), 186.0);
+        // Wheel-only scrolling stays independent and does not snap back.
+        assert_eq!(state.update(10, 11, 44.0, 298.0, 100.0), 86.0);
+        assert_eq!(state.update(10, 11, 44.0, 298.0, 0.0), 86.0);
+        assert_eq!(state.update(0, 11, 44.0, 298.0, -500.0), 0.0);
     }
 
     #[test]
