@@ -887,13 +887,21 @@ mod row_renderer {
                     |style| (if gap1b_cards { 23.0 } else { 25.0 }) * style.unit,
                 ))
             };
-            let field_height = |label_h, note_h, has_note| {
+            let field_height = |label_h: f32, note_h: f32, has_note: bool| -> f32 {
                 if calibrated || gap2 {
                     // Measured SteamOS `/zoo/fieldlayouts` fields: 64 CSS px (90.9px @ 1.42) for
                     // described/standard controls and 46/46.5 CSS px (65.3/66.0px @ 1.42) for compact rows.
+                    // SteamOS `.Field` uses ~9 CSS px vertical inset + 3 CSS px label-note gap so
+                    // single-line described cards stay locked to exact 64 CSS px while multi-line notes expand.
                     let compact_css = if gap2 { 46.5 } else { 46.0 };
-                    steam_field_height(label_h, note_h, has_note, s)
-                        .max(if has_note { 64.0 } else { compact_css } * control_scale)
+                    let min_h = (if has_note { 64.0 } else { compact_css } * control_scale)
+                        .max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                    let content_h: f32 = if has_note {
+                        label_h + 3.0 * control_scale + note_h + 18.0 * control_scale
+                    } else {
+                        label_h + 18.0 * control_scale
+                    };
+                    content_h.max(min_h)
                 } else if let Some(style) = gap_style {
                     let min = if has_note { 122.0 } else { 87.0 } * style.unit;
                     steam_field_height(label_h, note_h, has_note, s).max(min)
@@ -2251,13 +2259,27 @@ mod columns {
                 steam_settings_reference_scale(1.0))).flatten();
             let frame_scale = s;
             let s = shell.map_or(s, |m| m.page_scale);
-            let left = f.view.left() + f.pad;
-            let top = f.view.top() + 8.0 * s - 88.0 * s * bp.bar_hide;
+            let body_view = shell.map_or(f.view, |m| {
+                super::settings_paint::calibrated_launcher_view(screen, f.view, frame_scale, m.rail_scale)
+            });
+            let left = body_view.left() + f.pad;
+            let top = body_view.top() + 8.0 * s - 88.0 * s * bp.bar_hide;
             let p = ui.painter().clone();
-            let steam_layout = steam_skin.then(|| steam_settings_paint_layout(
-                f.view, s, steam_launcher, shell.map(|m| m.rail_scale)));
+            let steam_layout = steam_skin.then(|| {
+                let mut layout = steam_settings_paint_layout(
+                    body_view, s, steam_launcher, shell.map(|m| m.rail_scale),
+                );
+                if let Some(m) = shell {
+                    // Align calibrated 1.42× launcher rail & right pane directly to the
+                    // painted 40 CSS px top bar / 41.5 CSS px footer (`settings.{system,internet}.default`).
+                    layout.list = layout.rail;
+                    layout.header_top = body_view.top() + super::settings_paint::CALIBRATED_HEADER_TOP_CSS * m.rail_scale;
+                    layout.rows_top = body_view.top() + super::settings_paint::CALIBRATED_ROWS_TOP_CSS * m.rail_scale;
+                }
+                layout
+            });
             let first_rail_trace = steam_launcher && steam_layout.is_some()
-                && super::settings_paint::claim_first_launcher_rail_trace(screen, f.view, ppp);
+                && super::settings_paint::claim_first_launcher_rail_trace(screen, body_view, ppp);
             if steam_launcher && let Some(layout) = steam_layout
                 && (first_rail_trace || super::settings_paint::launcher_rail_trace_enabled())
             {
@@ -2272,7 +2294,7 @@ mod columns {
                 let calibrated = shell.is_some();
                 let row_height = layout.rail_row_height(ppp);
                 let sample = super::settings_paint::LauncherRailTrace {
-                    screen, view: f.view, ppp, egui_zoom: ui.ctx().zoom_factor(),
+                    screen, view: body_view, ppp, egui_zoom: ui.ctx().zoom_factor(),
                     user_scale: f.app.prefs.bigpicture_scale, frame_scale, page_scale: s,
                     high_contrast, text_scale_pct, decky_high_contrast, fps_high_contrast,
                     native_qam, launcher_material,
@@ -2314,6 +2336,7 @@ mod columns {
                     );
                 }
             }
+            let mut footer_backdrop_columns: Option<(Rect, Rect)> = None;
             let body_top = if let Some(layout) = steam_layout {
                 if steam_launcher {
                     let high_contrast = !standard && {
@@ -2329,7 +2352,7 @@ mod columns {
                     );
                     if top_bar_policy.transparent_backdrop {
                         super::settings_paint::paint_header_backdrop(&p, screen, layout.rail, layout.pane);
-                        super::settings_paint::paint_footer_backdrop(&p, screen, layout.rail, layout.pane);
+                        footer_backdrop_columns = Some((layout.rail, layout.pane));
                         bp.set_header_bg_opacity(0.0);
                     }
                 }
@@ -2341,6 +2364,9 @@ mod columns {
             };
 
             if let Some(reference) = reference && gap3::show(bp, ui, f, reference) {
+                if let Some((rail, pane)) = footer_backdrop_columns {
+                    super::settings_paint::paint_footer_backdrop(&p, screen, rail, pane);
+                }
                 return f.view.height();
             }
             if reference.is_none() {
@@ -2448,7 +2474,17 @@ mod columns {
             let header_scrolls = scroll_shell_heading || (gap_style.is_some() && gap1a::heading_scrolls(bp.settings.section));
             // The rows on the right, scrolling on their own with semantic IDs & clipped focus ring.
             let rows_top = if let Some(layout) = steam_layout {
-                let (header_rect, title_scale) = steam_settings_heading_geometry(layout, s, steam_launcher);
+                let (header_rect, title_scale) = if let Some(m) = shell {
+                    (
+                        Rect::from_min_size(
+                            pos2(layout.content_x, layout.header_top),
+                            vec2(layout.content_w, super::settings_paint::CALIBRATED_HEADER_HEIGHT_CSS * m.rail_scale),
+                        ),
+                        m.rail_scale,
+                    )
+                } else {
+                    steam_settings_heading_geometry(layout, s, steam_launcher)
+                };
                 let active_title = match bp.settings.section {
                     APPEARANCE if bp.settings.steam_theme_nav.is_open() => t!("Themes"),
                     CONTROLLER if bp.settings.controller_hub.is_some() => hub_title(bp.settings.controller_hub.as_ref().unwrap().pane),
@@ -2461,14 +2497,14 @@ mod columns {
                     i => list.get(i).map(|(_, l)| *l).unwrap_or(""),
                 };
                 if let Some(style) = gap_style.filter(|_| !calibrated_launcher) {
-                    let pane = Rect::from_min_max(pos2(x, f.view.top()), pos2(x + width, f.view.bottom()));
+                    let pane = Rect::from_min_max(pos2(x, body_view.top()), pos2(x + width, body_view.bottom()));
                     let pos = bp.scroller("rows").pos;
                     style.heading(&p, pane, active_title, bp.settings.section, pos)
                 } else {
                     if header_scrolls {
                         // Scroll the heading and rows in the same coordinates. Do not paint into the top bar.
                         let offset = bp.scroller("rows").pos;
-                        let clip = Rect::from_min_max(pos2(x, f.view.top()), pos2(x + width, f.view.bottom()));
+                        let clip = Rect::from_min_max(pos2(x, body_view.top()), pos2(x + width, body_view.bottom()));
                         steam_skin_settings::paint_settings_page_title(&p.with_clip_rect(p.clip_rect().intersect(clip)),
                             header_rect.translate(vec2(0.0, -offset)), active_title, title_scale);
                     } else {
@@ -2483,12 +2519,12 @@ mod columns {
             let area = if display_pane {
                 // Deep Display scrolls the title with its fields. Keep the bounded
                 // pane shared by registration, clipped painting and reveal.
-                let viewport_top = if header_scrolls { f.view.top() } else { rows_top };
-                steam_skin_settings::display_rows_viewport(f.view, x, width, viewport_top, s)
+                let viewport_top = if header_scrolls { body_view.top() } else { rows_top };
+                steam_skin_settings::display_rows_viewport(body_view, x, width, viewport_top, s)
             } else {
                 Rect::from_min_max(
-                    pos2(x - 12.0 * s, if header_scrolls { f.view.top() } else { rows_top - 8.0 * s }),
-                    pos2(x + width + 12.0 * s, if calibrated_launcher { f.view.bottom() } else { f.view.bottom() - 6.0 * s }),
+                    pos2(x - 12.0 * s, if header_scrolls { body_view.top() } else { rows_top - 8.0 * s }),
+                    pos2(x + width + 12.0 * s, if calibrated_launcher { body_view.bottom() } else { body_view.bottom() - 6.0 * s }),
                 )
             };
             let gap2 = steam_skin && steam_launcher && matches!(bp.settings.section, SYSTEM | CONTROLLER)
@@ -2541,6 +2577,9 @@ mod columns {
                     gap18_advanced, security_grouped, security_more_open, security_more_id, skin_overlay,
                     dir,
                 }.render(bp, ui, f, list_rows);
+            if let Some((rail, pane)) = footer_backdrop_columns {
+                super::settings_paint::paint_footer_backdrop(&p, screen, rail, pane);
+            }
             // Keep the existing Settings scroll endpoints and do not replay background
             // input on the picker open/dismiss frame.
             if skin_overlay || settings_dropdown_open(bp) {
@@ -3010,5 +3049,41 @@ mod wave89_settings_parity_tests {
         assert!((sub_next.top() - (layout.rows_top + 100.0 + 25.56)).abs() < 0.05);
         assert!((8.0 * control - 11.36).abs() < 0.05);
         assert!((82.0 * control - 116.44).abs() < 0.05);
+    }
+
+    #[test]
+    fn calibrated_142_launcher_view_eliminates_17px_rail_and_card_vertical_drift() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        // Real Odin 3 passes f.view derived from frame_scale=1.7666 (`70.66..1009.34`).
+        let uncalibrated = Rect::from_min_max(pos2(0.0, 70.66), pos2(1920.0, 1009.34));
+        let m = settings_paint::launcher_shell_metrics(
+            screen,
+            uncalibrated,
+            1.7665554,
+            1.0,
+            1.3,
+            steam_settings_reference_scale(1.0),
+        )
+        .unwrap();
+        let body_view = settings_paint::calibrated_launcher_view(screen, uncalibrated, 1.7665554, m.rail_scale);
+        let mut layout = steam_settings_paint_layout(body_view, m.page_scale, true, Some(m.rail_scale));
+        layout.list = layout.rail;
+        layout.header_top = body_view.top() + settings_paint::CALIBRATED_HEADER_TOP_CSS * m.rail_scale;
+        layout.rows_top = body_view.top() + settings_paint::CALIBRATED_ROWS_TOP_CSS * m.rail_scale;
+
+        assert!((layout.rail.right() - 384.0).abs() < 0.01);
+        assert!((layout.list.top() - 56.8).abs() < 0.01);
+        assert!((layout.list.bottom() - 1021.07).abs() < 0.02);
+        assert!((layout.header_top - 90.88).abs() < 0.02);
+        assert!((layout.rows_top - 144.84).abs() < 0.02);
+        // Full 42 CSS px = 59.64px pitch with zero compression; Downloads fits and Cloud peeks cleanly.
+        let row_h = layout.rail_row_height(1.0);
+        assert!((row_h - 59.64).abs() < 0.01);
+        let (slots, _) = super::layout_launcher_rail_rows(super::launcher_rail_entries(), row_h, m.rail_scale);
+        let downloads = slots.iter().find(|s| s.entry.section() == Some(DOWNLOADS)).unwrap();
+        let cloud = slots.iter().find(|s| s.entry.section() == Some(CLOUD_READOUT)).unwrap();
+        assert!((layout.list.top() + downloads.top + downloads.height - 998.97).abs() < 0.1);
+        assert!(layout.list.top() + cloud.top < layout.list.bottom());
+        assert!(layout.list.top() + cloud.top + cloud.height > layout.list.bottom());
     }
 }

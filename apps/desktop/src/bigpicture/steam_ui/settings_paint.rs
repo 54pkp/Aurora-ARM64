@@ -15,6 +15,52 @@ pub(crate) const CATEGORY_LINE: f32 = 22.0 * CATEGORY_SCALE;
 pub(crate) const CATEGORY_BASELINE: f32 = 18.5;
 pub(crate) const CATEGORY_TRANSPARENT_BORDER: f32 = 1.40845;
 pub(crate) const SECONDARY_BASELINE: f32 = 15.125;
+#[allow(dead_code)]
+pub(crate) const CALIBRATED_TOP_BAR_CSS: f32 = 40.0;
+#[allow(dead_code)]
+pub(crate) const CALIBRATED_FOOTER_CSS: f32 = 41.5;
+#[allow(dead_code)]
+pub(crate) const CALIBRATED_HEADER_TOP_CSS: f32 = 24.0;
+#[allow(dead_code)]
+pub(crate) const CALIBRATED_HEADER_HEIGHT_CSS: f32 = 28.0;
+#[allow(dead_code)]
+pub(crate) const CALIBRATED_ROWS_TOP_CSS: f32 = 62.0;
+
+/// Align a calibrated 1.42× launcher Settings view vertically to the painted
+/// 40 CSS px top bar and 41.5 CSS px bottom bar while preserving horizontal
+/// slide translation (`dx` / `view_settled`) and any larger OSK bottom reserve.
+#[allow(dead_code)]
+pub(crate) fn calibrated_launcher_view(
+    screen: Rect,
+    view: Rect,
+    frame_scale: f32,
+    rail_scale: f32,
+) -> Rect {
+    if !screen.is_finite()
+        || !view.is_finite()
+        || !frame_scale.is_finite()
+        || !rail_scale.is_finite()
+        || frame_scale <= 0.0
+        || rail_scale <= 0.0
+    {
+        return view;
+    }
+    let cal_top = (screen.top() + CALIBRATED_TOP_BAR_CSS * rail_scale).min(screen.bottom());
+    let top = if view.top() > cal_top { cal_top } else { view.top() };
+    let cal_bottom = (screen.bottom() - CALIBRATED_FOOTER_CSS * rail_scale).max(top);
+    let bottom_reserve = screen.bottom() - view.bottom();
+    let max_footer_reserve = (44.0 * frame_scale).max(44.0 * rail_scale) + 2.0;
+    let bottom = if view.bottom() < cal_bottom && bottom_reserve <= max_footer_reserve {
+        cal_bottom
+    } else {
+        view.bottom()
+    };
+    if bottom > top {
+        Rect::from_min_max(pos2(view.left(), top), pos2(view.right(), bottom))
+    } else {
+        view
+    }
+}
 
 /// The 1920x1080 System reference has 1353 CSS columns (DPR 1.42).
 /// Only cap automatic launcher enlargement: never shrink an already smaller
@@ -233,30 +279,91 @@ fn is_footer_column_strip(p: &Painter, rail: Rect, pane: Rect) -> bool {
         && (rail.right() - pane.left()).abs() <= 1.5
 }
 
+#[derive(Clone, Copy)]
+struct FooterCardSpan {
+    frame: u64,
+    x0: f32,
+    x1: f32,
+    bottom: f32,
+}
+
+fn footer_card_span_id() -> egui::Id {
+    egui::Id::unique("sp_settings_footer_card_span")
+}
+
+fn record_footer_card_span(p: &Painter, row: Rect) {
+    let frame = p.ctx().cumulative_frame_nr();
+    let id = footer_card_span_id();
+    p.ctx().data_mut(|d| {
+        let replace = match d.get_temp::<FooterCardSpan>(id) {
+            Some(prev) if prev.frame == frame => row.bottom() >= prev.bottom,
+            _ => true,
+        };
+        if replace {
+            d.insert_temp(
+                id,
+                FooterCardSpan {
+                    frame,
+                    x0: row.left(),
+                    x1: row.right(),
+                    bottom: row.bottom(),
+                },
+            );
+        }
+    });
+}
+
+fn footer_card_span(p: &Painter, rail: Rect, pane: Rect) -> Option<(f32, f32)> {
+    let frame = p.ctx().cumulative_frame_nr();
+    let span = p.ctx().data(|d| d.get_temp::<FooterCardSpan>(footer_card_span_id()))?;
+    if span.frame == frame
+        && span.bottom >= rail.top() - 2.0
+        && span.x0 >= pane.left()
+        && span.x1 > span.x0
+        && span.x1 <= pane.right() + 2.0
+    {
+        Some((span.x0, span.x1.min(pane.right())))
+    } else {
+        None
+    }
+}
+
 /// SteamOS `.BasicFooter` applies a CSS `backdrop-filter: blur(...)` (`sigma ≈ 88 CSS px`
-/// = `0.325 * rail.width()`) across the `#2B2D33 | #1A1C21` rail/pane seam beneath the
-/// translucent `rgba(0,0,0,0.5)` overlay, while body and header seams remain razor-sharp.
+/// = `0.325 * rail.width()`) across the rail (`#2B2D33`), pane (`#1A1C21`), and any
+/// scrolling `#23262E` field column reaching the footer beneath `rgba(0,0,0,0.5)`,
+/// while body and header seams remain razor-sharp.
 fn paint_footer_seam_blur(p: &Painter, rail: Rect, pane: Rect) {
     let split = rail.right();
     let sigma = (rail.width() * 0.325).max(1.0);
+    let card = footer_card_span(p, rail, pane);
     let x0 = (split - 2.6 * sigma).max(rail.left());
-    let x1 = (split + 2.6 * sigma).min(pane.right());
+    let x1 = if card.is_some() {
+        pane.right()
+    } else {
+        (split + 2.6 * sigma).min(pane.right())
+    };
     if x1 <= x0 {
         return;
     }
-    const STEPS: usize = 24;
+    let steps: usize = if card.is_some() { 64 } else { 24 };
     let [rr, rg, rb, _] = SpPalette::PROPERTIES_NAV_BG.to_array();
     let [pr, pg, pb, _] = SpPalette::PROPERTIES_CONTENT_BG.to_array();
+    let [cr, cg, cb, _] = SpPalette::GREYNEUTRAL_6.to_array();
     let mut mesh = egui::Mesh::default();
     let inv_denom = 1.0 / (sigma * std::f32::consts::SQRT_2);
-    for i in 0..=STEPS {
-        let frac = i as f32 / STEPS as f32;
+    let cdf_below = |x: f32, edge: f32| (0.5 * erfc_approx((x - edge) * inv_denom)).clamp(0.0, 1.0);
+    for i in 0..=steps {
+        let frac = i as f32 / steps as f32;
         let x = x0 + (x1 - x0) * frac;
-        let w = (0.5 * erfc_approx((x - split) * inv_denom)).clamp(0.0, 1.0);
-        let mix = |a: u8, b: u8| -> u8 {
-            (f32::from(a) + (f32::from(b) - f32::from(a)) * w).round().clamp(0.0, 255.0) as u8
+        let w_nav = cdf_below(x, split);
+        let w_card = card.map_or(0.0, |(cx0, cx1)| (cdf_below(x, cx1) - cdf_below(x, cx0)).clamp(0.0, 1.0));
+        let w_pane = (1.0 - w_nav - w_card).clamp(0.0, 1.0);
+        let mix = |nav: u8, bg: u8, cd: u8| -> u8 {
+            (f32::from(nav) * w_nav + f32::from(bg) * w_pane + f32::from(cd) * w_card)
+                .round()
+                .clamp(0.0, 255.0) as u8
         };
-        let col = Color32::from_rgb(mix(pr, rr), mix(pg, rg), mix(pb, rb));
+        let col = Color32::from_rgb(mix(rr, pr, cr), mix(rg, pg, cg), mix(rb, pb, cb));
         mesh.colored_vertex(pos2(x, rail.top()), col);
         mesh.colored_vertex(pos2(x, rail.bottom()), col);
         if i > 0 {
@@ -433,7 +540,7 @@ pub(crate) fn launcher_category_content(
     let cy = row.center().y;
     // Align egui's 22 CSS px line-box glyph metrics with Chromium/SteamOS flex
     // half-leading so CJK and Latin category captions sit at the measured center.
-    let label_cy = cy - 0.75 * ink_scale;
+    let label_cy = cy - 0.90 * ink_scale;
     LauncherCategoryContent {
         icon: Rect::from_min_size(pos2(left, cy - 10.0 * ink_scale), vec2(20.0, 20.0) * ink_scale),
         label: Rect::from_min_max(pos2(label_left, label_cy - 11.0 * ink_scale), pos2(label_right, label_cy + 11.0 * ink_scale)),
@@ -514,6 +621,7 @@ pub(crate) fn paint_card(p: &Painter, row: Rect, focused: bool, scale: f32) {
     {
         return;
     }
+    record_footer_card_span(p, row);
     let fill = if focused {
         SpPalette::SETTINGS_FOCUS_END
     } else {
@@ -730,22 +838,22 @@ pub(crate) fn paint_internet_category(p: &Painter, rect: Rect, ink: Color32) {
 // Static category or neutral/known peer arcs from the pinned Settings vector.
 pub(crate) fn paint_wireless_geometry(p: &Painter, rect: Rect, ink: Color32, marks: Option<usize>) {
     let u = rect.width().min(rect.height()) / 36.0;
-    let center = rect.min + vec2(3.5, 32.5) * u;
+    let center = rect.min + vec2(3.4, 32.7) * u;
     let point = |r: f32, i: usize| {
         let a = std::f32::consts::FRAC_PI_2 * i as f32 / 24.0;
         center + vec2(a.sin(), -a.cos()) * r * u
     };
     let mut wedge = vec![center];
-    wedge.extend((0..=24).map(|i| point(6.8, i)));
+    wedge.extend((0..=24).map(|i| point(7.2, i)));
     let mark_ink = |i| {
         if marks.is_none_or(|n| i < n) { ink } else { ink.gamma_multiply(0.25) }
     };
     p.add(egui::Shape::convex_polygon(wedge, mark_ink(0), Stroke::NONE));
-    for (i, radius) in [12.3, 19.8, 27.3].into_iter().enumerate() {
+    for (i, radius) in [12.5, 20.0, 27.5].into_iter().enumerate() {
         p.add(egui::Shape::line(
             (0..=24).map(|i| point(radius, i)).collect(),
             Stroke::new(
-                3.8 * u,
+                4.15 * u,
                 mark_ink(i + 1),
             ),
         ));
@@ -772,7 +880,7 @@ pub(crate) fn paint_lock(p: &Painter, rect: Rect, ink: Color32, surface: Color32
     }));
     p.add(egui::Shape::convex_polygon(body, ink, Stroke::NONE));
     p.rect_filled(
-        Rect::from_min_max(xy(16.0, 21.0), xy(20.0, 27.0)),
+        Rect::from_min_max(xy(15.8, 21.0), xy(20.2, 26.2)),
         CornerRadius::ZERO,
         surface,
     );
@@ -930,7 +1038,7 @@ pub(crate) fn paint_rail_icon(
 
     match icon {
         RailIcon::System => {
-            let c = xy(9.9, 9.7);
+            let c = xy(10.0, 9.5);
             for i in 0..8 {
                 let a = std::f32::consts::FRAC_PI_4 * i as f32;
                 let dir = vec2(a.cos(), a.sin());
@@ -946,18 +1054,18 @@ pub(crate) fn paint_rail_icon(
                 p.add(egui::Shape::convex_polygon(tooth, ink, Stroke::NONE));
             }
             p.circle_filled(c, 6.25 * u, ink);
-            p.circle_filled(c, 2.85 * u, surface);
+            p.circle_filled(c, 3.0 * u, surface);
         }
         RailIcon::Internet => paint_wireless_geometry(p, square, ink, None),
         RailIcon::Storage => {
             p.add(egui::Shape::convex_polygon(
-                vec![xy(4.1, 2.8), xy(15.7, 2.8), xy(18.2, 10.4), xy(1.5, 10.4)],
+                vec![xy(4.1, 3.0), xy(15.7, 3.0), xy(18.2, 10.5), xy(1.5, 10.5)],
                 ink,
                 Stroke::NONE,
             ));
-            box_fill(1.5, 12.6, 18.2, 16.9, ink);
-            box_fill(12.2, 14.0, 14.0, 15.6, surface);
-            box_fill(15.7, 14.0, 17.4, 15.6, surface);
+            box_fill(1.5, 12.6, 18.2, 17.0, ink);
+            box_fill(12.2, 14.0, 13.9, 15.6, surface);
+            box_fill(15.5, 14.0, 17.2, 15.6, surface);
         }
         RailIcon::Bluetooth => line(
             2.25,
@@ -983,12 +1091,12 @@ pub(crate) fn paint_rail_icon(
         RailIcon::Power => {
             let mut bolt = egui::Mesh::default();
             for (x, y) in [
-                (12.8, 1.4),
-                (11.3, 7.9),
-                (15.6, 7.9),
-                (7.2, 17.8),
-                (9.7, 10.1),
-                (5.1, 10.1),
+                (13.3, 1.0),
+                (11.6, 7.5),
+                (16.5, 7.5),
+                (6.8, 17.8),
+                (8.7, 10.7),
+                (4.6, 10.7),
             ] {
                 bolt.colored_vertex(xy(x, y), ink);
             }
@@ -998,75 +1106,75 @@ pub(crate) fn paint_rail_icon(
             p.add(egui::Shape::mesh(bolt));
         }
         RailIcon::Audio => {
-            box_fill(0.8, 7.0, 4.6, 13.0, ink);
+            box_fill(0.9, 6.9, 4.4, 13.1, ink);
             p.add(egui::Shape::convex_polygon(
-                vec![xy(4.3, 7.0), xy(8.4, 3.6), xy(8.4, 16.4), xy(4.3, 13.0)],
+                vec![xy(4.1, 6.9), xy(8.0, 3.3), xy(8.0, 16.7), xy(4.1, 13.1)],
                 ink,
                 Stroke::NONE,
             ));
-            p.circle_filled(xy(10.7, 10.0), 1.05 * u, ink);
+            p.circle_filled(xy(11.1, 10.0), 1.1 * u, ink);
             let arc = |radius: f32, span: f32, alpha: f32| {
                 let pts = (0..=14)
                     .map(|i| {
                         let a = -span + 2.0 * span * (i as f32 / 14.0);
-                        xy(8.6 + radius * a.cos(), 10.0 + radius * a.sin())
+                        xy(9.0 + radius * a.cos(), 10.0 + radius * a.sin())
                     })
                     .collect();
-                p.add(egui::Shape::line(pts, Stroke::new(1.7 * u, ink.gamma_multiply(alpha))));
+                p.add(egui::Shape::line(pts, Stroke::new(1.9 * u, ink.gamma_multiply(alpha))));
             };
-            arc(5.1, 0.62, 0.72);
-            arc(8.4, 0.68, 0.30);
+            arc(5.4, 0.62, 0.72);
+            arc(8.6, 0.66, 0.32);
         }
         RailIcon::Controller => {
-            // Smooth arched SteamOS gamepad silhouette spanning rows 2.7..15.8 (`28x20` @ 1.42x).
-            p.rect_filled(Rect::from_min_max(xy(3.4, 2.8), xy(16.6, 11.4)), radius(2.7 * u), ink);
+            // Smooth arched SteamOS gamepad silhouette spanning rows 2.7..15.9 (`28x20` @ 1.42x).
+            p.rect_filled(Rect::from_min_max(xy(3.3, 2.7), xy(16.7, 12.6)), radius(2.8 * u), ink);
             p.add(egui::Shape::convex_polygon(
                 vec![
-                    xy(3.6, 2.9),
-                    xy(8.0, 2.9),
-                    xy(6.4, 11.8),
-                    xy(3.8, 15.8),
-                    xy(1.3, 15.8),
-                    xy(0.4, 12.2),
-                    xy(1.6, 5.4),
+                    xy(3.5, 2.8),
+                    xy(8.2, 2.8),
+                    xy(6.4, 12.3),
+                    xy(3.7, 15.9),
+                    xy(1.2, 15.9),
+                    xy(0.3, 12.2),
+                    xy(1.5, 5.4),
                 ],
                 ink,
                 Stroke::NONE,
             ));
             p.add(egui::Shape::convex_polygon(
                 vec![
-                    xy(12.0, 2.9),
-                    xy(16.4, 2.9),
-                    xy(18.4, 5.4),
-                    xy(19.6, 12.2),
-                    xy(18.7, 15.8),
-                    xy(16.2, 15.8),
-                    xy(13.6, 11.8),
+                    xy(11.8, 2.8),
+                    xy(16.5, 2.8),
+                    xy(18.5, 5.4),
+                    xy(19.7, 12.2),
+                    xy(18.8, 15.9),
+                    xy(16.3, 15.9),
+                    xy(13.6, 12.3),
                 ],
                 ink,
                 Stroke::NONE,
             ));
-            p.circle_filled(xy(10.0, 16.0), 4.4 * u, surface);
-            box_fill(3.2, 6.2, 6.6, 7.5, surface);
-            box_fill(4.3, 5.0, 5.5, 8.7, surface);
-            for (dx, dy) in [(0.0, -1.55), (0.0, 1.55), (-1.55, 0.0), (1.55, 0.0)] {
-                p.circle_filled(xy(14.9 + dx, 6.4 + dy), 0.72 * u, surface);
+            p.circle_filled(xy(10.0, 17.5), 4.0 * u, surface);
+            box_fill(3.3, 6.1, 6.4, 7.3, surface);
+            box_fill(4.3, 5.0, 5.4, 8.4, surface);
+            for (dx, dy) in [(0.0, -1.45), (0.0, 1.45), (-1.45, 0.0), (1.45, 0.0)] {
+                p.circle_filled(xy(15.0 + dx, 6.4 + dy), 0.68 * u, surface);
             }
-            p.circle_filled(xy(7.8, 9.5), 1.05 * u, surface);
-            p.circle_filled(xy(12.2, 9.5), 1.05 * u, surface);
+            p.circle_filled(xy(7.8, 9.6), 1.0 * u, surface);
+            p.circle_filled(xy(12.2, 9.6), 1.0 * u, surface);
         }
         RailIcon::Keyboard => {
-            // Solid slab (`rows 4.6..14.4`) with 3 fine key rows + centered spacebar.
-            box_fill(1.0, 4.6, 18.9, 14.4, ink);
+            // Solid slab (`rows 4.7..14.7`) with 3 fine key rows + centered spacebar.
+            box_fill(1.0, 4.7, 19.0, 14.7, ink);
             for y in [6.9, 9.1] {
                 for key in 0..7 {
-                    let x = 2.6 + 2.15 * key as f32;
-                    box_fill(x, y, x + 1.1, y + 1.1, surface);
+                    let x = 2.6 + 2.18 * key as f32;
+                    box_fill(x, y, x + 0.9, y + 0.9, surface);
                 }
             }
-            box_fill(2.6, 11.3, 4.2, 12.4, surface);
-            box_fill(5.5, 11.3, 14.4, 12.4, surface);
-            box_fill(15.7, 11.3, 17.3, 12.4, surface);
+            box_fill(2.6, 11.5, 4.2, 12.5, surface);
+            box_fill(5.5, 11.5, 14.4, 12.5, surface);
+            box_fill(15.7, 11.5, 17.3, 12.5, surface);
         }
         RailIcon::Customization => {
             p.circle_filled(xy(9.9, 11.2), 2.35 * u, ink);
@@ -1079,20 +1187,20 @@ pub(crate) fn paint_rail_icon(
             // Exact `r = 7.45u` ring centered at `(9.9, 9.5)` matching official Accessibility silhouette.
             p.circle_stroke(xy(9.9, 9.5), 7.45 * u, Stroke::new(1.55 * u, ink));
             p.circle_filled(xy(9.9, 5.2), 1.35 * u, ink);
-            line(1.6, &[(5.0, 7.9), (9.9, 8.0), (14.8, 7.9)], ink);
-            line(1.95, &[(9.9, 7.9), (9.9, 11.6)], ink);
-            line(1.6, &[(7.6, 15.0), (9.9, 11.2), (12.2, 15.0)], ink);
+            line(1.6, &[(5.2, 7.9), (9.9, 8.0), (14.6, 7.9)], ink);
+            line(1.95, &[(9.9, 7.9), (9.9, 11.4)], ink);
+            line(1.6, &[(7.7, 14.7), (9.9, 11.1), (12.1, 14.7)], ink);
         }
         RailIcon::Security => paint_lock(p, square.translate(vec2(0.0, -0.5 * u)), ink, surface),
         RailIcon::Notifications => {
-            p.circle_filled(xy(9.9, 10.0), 8.2 * u, ink);
+            p.circle_filled(xy(9.9, 10.1), 8.3 * u, ink);
             // Tapered exclamation bar + bold dot matching official SteamOS Notifications glyph.
             p.add(egui::Shape::convex_polygon(
-                vec![xy(8.3, 4.7), xy(11.5, 4.7), xy(10.9, 11.0), xy(8.9, 11.0)],
+                vec![xy(8.3, 4.8), xy(11.5, 4.8), xy(10.9, 11.1), xy(8.9, 11.1)],
                 surface,
                 Stroke::NONE,
             ));
-            p.circle_filled(xy(9.9, 13.9), 1.55 * u, surface);
+            p.circle_filled(xy(9.9, 14.0), 1.55 * u, surface);
         }
         RailIcon::FriendsChat => {
             // Left person in foreground + slightly higher right person behind (`26x22` @ 1.42x).
@@ -1105,9 +1213,9 @@ pub(crate) fn paint_rail_icon(
         RailIcon::Downloads => {
             box_fill(8.9, 1.3, 10.9, 9.8, ink);
             line(2.2, &[(5.3, 6.2), (9.9, 10.8), (14.5, 6.2)], ink);
-            box_fill(1.2, 13.0, 3.6, 17.6, ink);
-            box_fill(16.2, 13.0, 18.6, 17.6, ink);
-            box_fill(1.2, 15.4, 18.6, 17.6, ink);
+            box_fill(1.1, 12.8, 3.6, 17.8, ink);
+            box_fill(16.3, 12.8, 18.8, 17.8, ink);
+            box_fill(1.1, 15.4, 18.8, 17.8, ink);
         }
         RailIcon::Cloud => {
             p.rect_filled(Rect::from_min_max(xy(1.8, 9.9), xy(18.2, 16.3)), radius(2.8 * u), ink);
@@ -1871,4 +1979,70 @@ fn launcher_scale_fits_qa92_rail_and_keeps_user_zoom() {
     assert!((rail_row_height(scale, 44.0) - 59.64).abs() < 0.01);
     assert_eq!(launcher_page_scale(1.765, None, 1.0, 1.06), 1.765);
     assert!(launcher_page_scale(1.765, Some(1.0), 1.25, 1.06) * 1.06 > scale);
+}
+
+#[test]
+fn calibrated_launcher_view_aligns_vertical_chrome_while_preserving_slide_and_osk() {
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+    let uncalibrated = Rect::from_min_max(pos2(0.0, 70.66), pos2(1920.0, 1009.34));
+    let settled = calibrated_launcher_view(screen, uncalibrated, 1.7665554, 1.42);
+    assert!((settled.top() - 56.8).abs() < 0.01);
+    assert!((settled.bottom() - 1021.07).abs() < 0.01);
+    assert_eq!(settled.left(), 0.0);
+    assert_eq!(settled.right(), 1920.0);
+    assert!(launcher_rail_view_settled(screen, settled, 1.0));
+
+    // Horizontal page slide animation must stay identical so view_settled remains false.
+    let sliding = uncalibrated.translate(vec2(48.0, 0.0));
+    let cal_slide = calibrated_launcher_view(screen, sliding, 1.7665554, 1.42);
+    assert_eq!(cal_slide.left(), sliding.left());
+    assert_eq!(cal_slide.right(), sliding.right());
+    assert!(!launcher_rail_view_settled(screen, cal_slide, 1.0));
+
+    // An active OSK reserves a large bottom band; never cover the keyboard.
+    let with_osk = Rect::from_min_max(pos2(0.0, 70.66), pos2(1920.0, 620.0));
+    let cal_osk = calibrated_launcher_view(screen, with_osk, 1.7665554, 1.42);
+    assert!((cal_osk.top() - 56.8).abs() < 0.01);
+    assert_eq!(cal_osk.bottom(), 620.0);
+}
+
+#[test]
+fn footer_blur_blends_scrolling_card_column_only_when_cards_reach_footer() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1352.11, 760.56));
+    let body = Rect::from_min_max(pos2(0.0, 40.0), pos2(screen.right(), 719.06));
+    let footer = Rect::from_min_max(pos2(0.0, 719.06), screen.max);
+    let rw = rail_width(screen.width(), 1.0);
+    let flow = RowColumn::measured(columns(body, rw).1, screen.width());
+
+    // Frame 1: scrollable page where bottom card extends into the footer band.
+    let mut out_scroll = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let (fr, fp) = columns(footer, rw);
+        paint_card(ui.painter(), flow.row(682.0, 46.5), false, 1.0);
+        paint_columns(ui.painter(), fr, fp);
+    });
+    out_scroll.textures_delta.clear();
+    let scroll_mesh = out_scroll.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Mesh(m) => Some(m),
+        _ => None,
+    }).expect("scrollable footer blur mesh");
+    let mid_col = scroll_mesh.vertices.iter()
+        .min_by(|a, b| (a.pos.x - 800.0).abs().total_cmp(&(b.pos.x - 800.0).abs()))
+        .unwrap()
+        .color;
+    assert_eq!(mid_col, SpPalette::GREYNEUTRAL_6, "card column should carry #23262E under footer");
+
+    // Frame 2: short page whose lowest card stops well above the footer.
+    let mut out_short = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let (fr, fp) = columns(footer, rw);
+        paint_card(ui.painter(), flow.row(200.0, 46.5), false, 1.0);
+        paint_columns(ui.painter(), fr, fp);
+    });
+    out_short.textures_delta.clear();
+    let short_mesh = out_short.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Mesh(m) => Some(m),
+        _ => None,
+    }).expect("short-page footer seam blur mesh");
+    let max_x = short_mesh.vertices.iter().map(|v| v.pos.x).fold(0.0_f32, f32::max);
+    assert!(max_x < 650.0, "short page blur should stay localized to the rail seam, got max_x={max_x}");
 }
