@@ -165,6 +165,9 @@ impl RenderOnly {
         {
             return Err("fixture Settings requires measured Internet layout; set AURORA_HEADLESS_CAPTURE_LAYOUT_DIR");
         }
+        if scene == Some(Scene::GearManageDiagnostic) {
+            return Err("Gear Manage diagnostic is synthetic only; no measured fixture support");
+        }
         Ok(())
     }
 

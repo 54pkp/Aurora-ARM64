@@ -48,6 +48,8 @@ pub(crate) mod settings_capture;
 pub(crate) mod display_color_capture;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/osk_wash_paint.rs"]
 mod osk_wash_paint;
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/gear_manage_paint.rs"]
+mod gear_manage_paint;
 
 /// Explicitly synthetic, paint-only diagnostic. No fake inventory, device
 /// detection, calibration or actions, and not eligible for page comparison.
@@ -97,6 +99,8 @@ pub enum Scene {
     QamVeilDiagnostic,
     ControllerLayoutShellDiagnostic,
     OskExtraLabelsDiagnostic,
+    /// Synthetic side-aperture/parent/scope probe; never a parity screenshot.
+    GearManageDiagnostic,
 }
 
 impl Scene {
@@ -131,6 +135,8 @@ impl Scene {
             Some(Self::OskWashDiagnosticBottom)
         } else if name == Self::ControllerLayoutShellDiagnostic.name() {
             Some(Self::ControllerLayoutShellDiagnostic)
+        } else if name == Self::GearManageDiagnostic.name() {
+            Some(Self::GearManageDiagnostic)
         } else if name == Self::SettingsInternetPeer.name() {
             Some(Self::SettingsInternetPeer)
         } else if name == Self::SettingsDisplayColorEntry.name() {
@@ -170,6 +176,7 @@ impl Scene {
             Self::QamVeilDiagnostic => "qam-veil-diagnostic",
             Self::ControllerLayoutShellDiagnostic => "controller-layout-shell-diagnostic",
             Self::OskExtraLabelsDiagnostic => "osk-extra-labels-diagnostic",
+            Self::GearManageDiagnostic => "gear-manage-diagnostic",
         }
     }
 
@@ -254,6 +261,10 @@ impl Scene {
                     FontFamily::Proportional,
                 );
             }
+            return;
+        }
+        if self == Self::GearManageDiagnostic {
+            paint_gear_manage_diagnostic(p, screen);
             return;
         }
         if self == Self::SettingsInternetPeer {
@@ -1484,4 +1495,42 @@ mod controller_bridge_tests {
         assert!(compact.inspect.bottom() < compact.settings.top());
         assert!(bounds(240.0).contains_rect(compact.settings));
     }
+}
+fn paint_gear_manage_diagnostic(p: &Painter, screen: Rect) {
+    use gear_manage_paint::{ParentRow, SideMetrics, paint_parent, paint_private_scope, side_panels};
+    let metrics = SideMetrics { width: 280.0, row_h: 48.0, margin: 16.0, center_bias: 3.0 };
+    let centered = Rect::from_center_size(screen.center(), vec2(metrics.width, 244.0));
+    if let Some((parent, child)) = side_panels(screen, centered, metrics, 96.0, 146.0) {
+        // Exercise material and clipping only. There is no game, account,
+        // child input target, or production fixture bound to this scene.
+        paint_parent(p, screen, parent, metrics.row_h, 2.0, 1.0, [
+            ParentRow { label: "Favorites", manage: false, submenu: false, gap_after: false },
+            ParentRow { label: "Collections", manage: false, submenu: true, gap_after: false },
+            ParentRow { label: "Manage", manage: true, submenu: true, gap_after: true },
+            ParentRow { label: "Properties", manage: false, submenu: false, gap_after: true },
+            ParentRow { label: "Cancel", manage: false, submenu: false, gap_after: false },
+        ]);
+        let row = Rect::from_min_size(child.min + vec2(0.0, metrics.row_h), vec2(child.width(), metrics.row_h));
+        paint_private_scope(&p.with_clip_rect(child), row, 1.0, "Local only", w::font(12.0), false, SpPalette::GREYNEUTRAL_12);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn gear_manage_diagnostic_shares_passive_breadcrumb_and_rejects_scoring() {
+    let s = Scene::GearManageDiagnostic;
+    assert_eq!(Scene::from_name("gear-manage-diagnostic"), Some(s));
+    assert!(!Scene::ALL.contains(&s));
+    let gate = crate::RenderOnly::from_flag(Some(std::ffi::OsStr::new("1"))).unwrap();
+    assert!(gate.validate_fixture_request(Some(s), None).is_err());
+    let frame = gate.capture(s).unwrap();
+    let px = |x: usize, y: usize| {
+        let i = (y * crate::WIDTH + x) * 4;
+        &frame.rgba[i..i + 4]
+    };
+    assert_eq!(px(900, 440), &SpPalette::GREYNEUTRAL_6.to_array());
+    assert_eq!(px(900, 536), &SpPalette::GREYNEUTRAL_7.to_array());
+    assert_eq!(px(900, 563), &Color32::BLACK.to_array());
+    assert_eq!(px(679, 536), px(670, 536));
+    assert!((550..569).any(|y| (1160..1226).any(|x| px(x, y) != px(1250, y))));
 }

@@ -26,6 +26,9 @@ use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use super::super::{BigPicture, Frame, Page, game_language, identity, manage, menu, osk, paint, remote_play};
 #[path = "gear_detail_profile.rs"]
 mod gear_detail_profile;
+#[path = "gear_manage_paint.rs"]
+mod gear_manage_paint;
+use gear_manage_paint::paint_gear_context_chevron;
 #[path = "properties_rail_profile.rs"]
 mod properties_rail_profile;
 use properties_rail_profile::{RailProfile, WideBody};
@@ -866,10 +869,7 @@ fn gear_manage_side_layout(
     {
         return None;
     }
-    let parent = list.centered(bounds, parent_h).translate(vec2(-0.5 * list.width, 0.0));
     let gaps_before = (0..anchor).filter(|&i| gear_gap_after(root, i, GearMenuView::Root)).count();
-    let anchor_y = parent.top() + list.body_height(anchor, gaps_before);
-    let bottom = bounds.bottom() - list.margin;
     // Do not promote an unrelated local action into the native aperture
     // when this game lacks private/install capability. Its row remains in
     // the same content and is reachable by scrolling or D-pad.
@@ -877,46 +877,15 @@ fn gear_manage_side_layout(
     if core == 0 { return None; }
     let core_gaps = (0..core.saturating_sub(1)).filter(|&i| gear_gap_after(children, i, GearMenuView::Manage)).count();
     let min_child_h = list.body_height(core, core_gaps);
-    // The native Manage child begins half a row above the highlighted
-    // parent plus the small outer-list optical baseline offset.
-    if bottom - min_child_h < bounds.top() + list.margin { return None; }
-    let child_top = (anchor_y - 0.5 * list.row_h - list.center_bias)
-        .clamp(bounds.top() + list.margin, bottom - min_child_h);
-    // Match the native three-row aperture rather than making a seven-row
-    // popup for Aurora extras. All rows are still in the same scroll content.
-    let child_h = min_child_h.min(bottom - child_top);
-    Some((parent, Rect::from_min_size(pos2(parent.right(), child_top), vec2(list.width, child_h))))
-}
-
-fn paint_gear_manage_parent(
-    ui: &Ui, bounds: Rect, rect: Rect, rows: &[GearMenuRowSpec], list: super::modals::FlatContextList, s: f32,
-) {
-    let p = ui.painter().with_clip_rect(bounds.intersect(rect));
-    p.rect_filled(rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
-    let mut top = rect.top();
-    for (i, row) in rows.iter().enumerate() {
-        let cell = Rect::from_min_size(pos2(rect.left(), top), vec2(rect.width(), list.row_h));
-        let manage = row.key == "manage";
-        if manage {
-            // A breadcrumb, not a second focused action. Only the child owns the focus face.
-            p.rect_filled(cell, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_7);
-        }
-        let ink = if manage { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_12 };
-        paint::line(
-            &p, pos2(cell.left() + 14.0 * s, cell.center().y), Align2::LEFT_CENTER,
-            &row.label, w::font(SpTypography::FIELD_LABEL * s), ink, (cell.width() - 48.0 * s).max(1.0),
-        );
-        if row.has_submenu {
-            paint_gear_context_chevron(&p, cell, s);
-        }
-        top += list.row_h;
-        if gear_gap_after(rows, i, GearMenuView::Root) {
-            super::modals::paint_flat_context_gap(&p, Rect::from_min_size(
-                pos2(rect.left(), top), vec2(rect.width(), list.gap),
-            ));
-            top += list.gap;
-        }
-    }
+    gear_manage_paint::side_panels(
+        bounds,
+        list.centered(bounds, parent_h),
+        gear_manage_paint::SideMetrics {
+            width: list.width, row_h: list.row_h, margin: list.margin, center_bias: list.center_bias,
+        },
+        list.body_height(anchor, gaps_before),
+        min_child_h,
+    )
 }
 
 /// Authoritative SteamOS `⚙` Gear Context Menu renderer (drawn inside `drawer_screen`).
@@ -1179,7 +1148,15 @@ pub(crate) fn draw_gear_menu(
     }
     let p = ui.painter().with_clip_rect(bounds);
     if let (Some((parent, _)), Some(root)) = (side, parent_rows.as_ref()) {
-        paint_gear_manage_parent(ui, bounds, parent, &root.rows, list, s);
+        gear_manage_paint::paint_parent(
+            ui.painter(), bounds, parent, list.row_h, list.gap, s,
+            root.rows.iter().enumerate().map(|(i, row)| gear_manage_paint::ParentRow {
+                label: &row.label,
+                manage: row.key == "manage",
+                submenu: row.has_submenu,
+                gap_after: gear_gap_after(&root.rows, i, GearMenuView::Root),
+            }),
+        );
         paint_flat_context_caption(&p, parent, parent.right(), header_title, s);
     } else if external_title {
         paint_flat_context_caption(&p, card_rect, card_rect.center().x, header_title, s);
@@ -1288,12 +1265,9 @@ pub(crate) fn draw_gear_menu(
         let inline_scope = local_scope && flat && rect.width() >= 240.0 * s;
         let scope_font = w::font(12.0 * s);
         if inline_scope {
-            let scope = t!("Local only");
-            let scope_w = p.layout_no_wrap(scope.to_owned(), scope_font.clone(), ink).size().x.min(rect.width() * 0.28);
-            let scope_ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::GREYNEUTRAL_11 };
-            paint::line(p, pos2(rect.right() - pad_x, cy), Align2::RIGHT_CENTER,
-                scope, scope_font.clone(), scope_ink, scope_w.max(1.0));
-            trailing_w += scope_w + 10.0 * s;
+            trailing_w += gear_manage_paint::paint_private_scope(
+                p, rect, s, t!("Local only"), scope_font.clone(), hit.focused, ink,
+            );
         }
         let max_w = (rect.right() - pad_x - trailing_w - text_x).max(1.0);
         if local_scope && !inline_scope {
