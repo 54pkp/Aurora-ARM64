@@ -75,10 +75,6 @@ fn external_navigation_action(url: &str, open: impl FnOnce(&str) -> bool) -> Opt
     }
 }
 
-fn ui_language_code() -> &'static str {
-    if i18n::language() == i18n::Lang::SimplifiedChinese { "zh" } else { "en" }
-}
-
 enum Action {
     Page(Value),
     Decide(u64, bool),
@@ -3272,6 +3268,7 @@ mod tests {
             w::font_medium(18.0),
             w::font_semibold(18.0),
             w::font_semibold(20.5),
+            w::font_bold(20.0),
         ] {
             fonts.families.insert(font.family, fallback.clone());
         }

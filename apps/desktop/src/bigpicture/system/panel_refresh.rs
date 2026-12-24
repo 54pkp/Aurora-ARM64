@@ -98,6 +98,7 @@ impl PanelCalibrationStatus {
     ///
     /// Resolves `saved` overrides ahead of `live` values and never emits raw Rust
     /// `Debug` strings (`Some(...)` / `None`).
+    #[cfg(test)]
     pub(crate) fn format_timing_summary(&self) -> Option<String> {
         let v120 = self.saved_120.or(self.live_120);
         let v60 = self.saved_60.or(self.live_60);
@@ -1004,7 +1005,7 @@ impl PanelRefreshStore {
     }
 
     /// Persist a per-game refresh override for `app_id` atomically with disk readback verification.
-    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    #[cfg(test)]
     pub(crate) fn set_game_override(
         &mut self,
         app_id: u32,
