@@ -8,22 +8,33 @@
 //! anti-cheat Proton games (DXVK / vkd3d-proton) as well as native Linux Vulkan
 //! games.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 #[path = "../../steamclient/src/overlay/wire.rs"]
 pub mod wire;
 
 #[cfg(target_os = "linux")]
 mod input;
-#[cfg(target_os = "linux")]
+#[cfg(all(test, not(target_os = "linux")))]
+mod input {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum SurfaceKind {
+        X11(u64),
+        Wayland,
+    }
+    pub fn set_surface(_kind: Option<SurfaceKind>) {}
+    pub fn ensure_started() {}
+}
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod net;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 mod renderer;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 mod spv;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 mod vk_abi;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 mod layer {
     use crate::input::{self, SurfaceKind};
     use crate::net;
@@ -531,6 +542,18 @@ mod layer {
         }
     }
 
+    /// Usage flags the overlay layer requests on top of the game's swapchain:
+    /// `COLOR_ATTACHMENT_BIT` for overlay drawing and `TRANSFER_SRC_BIT` for F12 screenshots.
+    const OVERLAY_SWAPCHAIN_USAGE_BITS: VkFlags =
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+
+    /// Attach only the missing overlay usage bits explicitly advertised by
+    /// `VkSurfaceCapabilitiesKHR::supportedUsageFlags`.
+    fn augment_swapchain_usage(orig_usage: VkFlags, supported_usage_flags: VkFlags) -> VkFlags {
+        let missing = OVERLAY_SWAPCHAIN_USAGE_BITS & !orig_usage;
+        orig_usage | (supported_usage_flags & missing)
+    }
+
     unsafe extern "C" fn hooked_create_swapchain(
         device: VkDevice,
         p_create_info: *const VkSwapchainCreateInfoKHR,
@@ -544,15 +567,20 @@ mod layer {
             (st.dd.create_swapchain, st.phys, st.inst_key)
         };
         let Some(create_fn) = create_fn else { return -3 };
+        // When the overlay is disabled, forward swapchain creation verbatim with
+        // zero mutation of imageUsage, surface capability queries, or state tracking.
+        if !net::is_enabled() {
+            return unsafe { create_fn(device, p_create_info, p_allocator, p_swapchain) };
+        }
         if p_create_info.is_null() {
             return unsafe { create_fn(device, p_create_info, p_allocator, p_swapchain) };
         }
 
         let mut ci = unsafe { *p_create_info };
-        // Ensure COLOR_ATTACHMENT_BIT (drawing overlay) and TRANSFER_SRC_BIT (F12 screenshot copy)
-        // are enabled when the surface supports them.
-        let need_bits = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        if (ci.imageUsage & need_bits) != need_bits {
+        let orig_usage = ci.imageUsage;
+        // Only attach COLOR_ATTACHMENT_BIT / TRANSFER_SRC_BIT when supported by
+        // surface capabilities.
+        if (orig_usage & OVERLAY_SWAPCHAIN_USAGE_BITS) != OVERLAY_SWAPCHAIN_USAGE_BITS {
             let caps_fn = INSTANCES
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -561,20 +589,32 @@ mod layer {
             if let Some(caps_fn) = caps_fn {
                 let mut caps: VkSurfaceCapabilitiesKHR = unsafe { std::mem::zeroed() };
                 if unsafe { caps_fn(phys, ci.surface, &mut caps) } == VK_SUCCESS {
-                    ci.imageUsage |= caps.supportedUsageFlags & need_bits;
+                    ci.imageUsage = augment_swapchain_usage(orig_usage, caps.supportedUsageFlags);
                 }
             }
         }
+        let mutated_usage = ci.imageUsage != orig_usage;
 
         // Retire at the creation attempt, including when the downstream creation fails.
         // Already-acquired images are still passed through until the application destroys it.
         if ci.oldSwapchain != 0 {
             SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).retire((dev_key, ci.oldSwapchain));
         }
-        let res = unsafe { create_fn(device, &ci, p_allocator, p_swapchain) };
+        let mut res = if mutated_usage {
+            unsafe { create_fn(device, &ci, p_allocator, p_swapchain) }
+        } else {
+            unsafe { create_fn(device, p_create_info, p_allocator, p_swapchain) }
+        };
+        if res != VK_SUCCESS && mutated_usage {
+            // If adding TRANSFER_SRC_BIT / COLOR_ATTACHMENT_BIT caused swapchain
+            // creation to fail, retry once with the caller's original create info.
+            ci.imageUsage = orig_usage;
+            res = unsafe { create_fn(device, p_create_info, p_allocator, p_swapchain) };
+        }
         if res == VK_SUCCESS && !p_swapchain.is_null() {
             let sw = unsafe { *p_swapchain };
             if sw != 0 {
+                let can_color_att = (ci.imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
                 SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).live.insert((dev_key, sw), Arc::new(Entry {
                     surface: (inst_key, ci.surface),
                     retired: AtomicBool::new(false),
@@ -582,7 +622,7 @@ mod layer {
                         device, device_key: dev_key, format: ci.imageFormat,
                         can_copy_src: (ci.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0,
                         width: ci.imageExtent.width, height: ci.imageExtent.height,
-                        renderer: None, init_failed: false,
+                        renderer: None, init_failed: !can_color_att,
                     }),
                 }));
             }
@@ -829,6 +869,7 @@ mod layer {
 
         #[test]
         fn w17_09_mock_180_presents_recreate_then_destroy() {
+            let _enabled = net::set_enabled_for_test(true);
             let mut d = FakeDriver {
                 dispatch_key: 0, next_chain: AtomicU64::new(1),
                 presents: AtomicU32::new(0), destroys: AtomicU32::new(0),
@@ -917,6 +958,405 @@ mod layer {
                 assert_eq!(counts.destroy_calls.load(Ordering::Relaxed), freed);
             }
         }
+
+        #[test]
+        fn create_swapchain_disabled_is_zero_mutation_passthrough() {
+            use std::sync::atomic::AtomicUsize;
+
+            #[repr(C)]
+            struct PassthroughDriver {
+                dispatch_key: usize,
+                create_calls: AtomicU32,
+                caps_calls: AtomicU32,
+                last_ci_ptr: AtomicUsize,
+                last_usage: AtomicU32,
+                fail_next: AtomicBool,
+            }
+
+            unsafe extern "C" fn stub_gipa(_: VkInstance, _: *const c_char) -> PFN_vkVoidFunction { None }
+            unsafe extern "C" fn stub_destroy_inst(_: VkInstance, _: *const c_void) {}
+            unsafe extern "C" fn mock_caps(
+                phys: VkPhysicalDevice,
+                _: VkSurfaceKHR,
+                out: *mut VkSurfaceCapabilitiesKHR,
+            ) -> VkResult {
+                let d = unsafe { &*phys.cast::<PassthroughDriver>() };
+                d.caps_calls.fetch_add(1, Ordering::Relaxed);
+                unsafe {
+                    (*out).supportedUsageFlags =
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                }
+                VK_SUCCESS
+            }
+            unsafe extern "C" fn mock_create(
+                dev: VkDevice,
+                ci: *const VkSwapchainCreateInfoKHR,
+                _: *const c_void,
+                out: *mut VkSwapchainKHR,
+            ) -> VkResult {
+                let d = unsafe { &*dev.cast::<PassthroughDriver>() };
+                d.create_calls.fetch_add(1, Ordering::Relaxed);
+                d.last_ci_ptr.store(ci as usize, Ordering::Relaxed);
+                d.last_usage.store(unsafe { (*ci).imageUsage }, Ordering::Relaxed);
+                if d.fail_next.load(Ordering::Relaxed) {
+                    return VK_ERROR_OUT_OF_DATE_KHR;
+                }
+                unsafe { *out = 4001 };
+                VK_SUCCESS
+            }
+
+            let _disabled = net::set_enabled_for_test(false);
+            let mut drv = PassthroughDriver {
+                dispatch_key: 0,
+                create_calls: AtomicU32::new(0),
+                caps_calls: AtomicU32::new(0),
+                last_ci_ptr: AtomicUsize::new(0),
+                last_usage: AtomicU32::new(0),
+                fail_next: AtomicBool::new(false),
+            };
+            let dev = (&mut drv as *mut PassthroughDriver).cast::<c_void>();
+            let key = dev as usize;
+            drv.dispatch_key = key;
+
+            INSTANCES.lock().unwrap().insert(key, InstanceDispatch {
+                get_instance_proc_addr: stub_gipa,
+                destroy_instance: stub_destroy_inst,
+                create_xlib_surface: None,
+                create_xcb_surface: None,
+                create_wayland_surface: None,
+                destroy_surface: None,
+                queue_family_properties: None,
+                get_physical_device_memory_properties: None,
+                get_physical_device_surface_capabilities: Some(mock_caps),
+            });
+            let mut dd = mock_dispatch();
+            dd.create_swapchain = Some(mock_create);
+            DEVICES.lock().unwrap().insert(key, DeviceState {
+                device: dev,
+                dd,
+                phys: dev,
+                inst_key: key,
+                mem_props: Default::default(),
+                graphics_families: Vec::new(),
+            });
+
+            unsafe {
+                let mut ci: VkSwapchainCreateInfoKHR = std::mem::zeroed();
+                ci.surface = key as u64;
+                ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                let mut sw = 0;
+                let res = hooked_create_swapchain(dev, &ci, ptr::null(), &mut sw);
+                assert_eq!(res, VK_SUCCESS);
+                assert_eq!(sw, 4001);
+                assert_eq!(drv.create_calls.load(Ordering::Relaxed), 1);
+                assert_eq!(drv.caps_calls.load(Ordering::Relaxed), 0);
+                assert_eq!(drv.last_ci_ptr.load(Ordering::Relaxed), (&ci as *const VkSwapchainCreateInfoKHR) as usize);
+                assert_eq!(drv.last_usage.load(Ordering::Relaxed), VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+                assert!(!SWAPCHAINS.lock().unwrap().live.contains_key(&(key, sw)));
+
+                // Errors while disabled also pass straight through with zero retries.
+                drv.fail_next.store(true, Ordering::Relaxed);
+                let mut sw2 = 0;
+                assert_eq!(hooked_create_swapchain(dev, &ci, ptr::null(), &mut sw2), VK_ERROR_OUT_OF_DATE_KHR);
+                assert_eq!(drv.create_calls.load(Ordering::Relaxed), 2);
+                assert_eq!(drv.caps_calls.load(Ordering::Relaxed), 0);
+            }
+
+            DEVICES.lock().unwrap().remove(&key);
+            INSTANCES.lock().unwrap().remove(&key);
+        }
+
+        #[test]
+        fn create_swapchain_attaches_only_supported_usage_bits() {
+            #[repr(C)]
+            struct CapsDriver {
+                dispatch_key: usize,
+                supported_usage: AtomicU32,
+                caps_result: std::sync::atomic::AtomicI32,
+                last_usage: AtomicU32,
+                create_calls: AtomicU32,
+                next_sw: AtomicU64,
+            }
+
+            unsafe extern "C" fn stub_gipa(_: VkInstance, _: *const c_char) -> PFN_vkVoidFunction { None }
+            unsafe extern "C" fn stub_destroy_inst(_: VkInstance, _: *const c_void) {}
+            unsafe extern "C" fn mock_caps(
+                phys: VkPhysicalDevice,
+                _: VkSurfaceKHR,
+                out: *mut VkSurfaceCapabilitiesKHR,
+            ) -> VkResult {
+                let d = unsafe { &*phys.cast::<CapsDriver>() };
+                let res = d.caps_result.load(Ordering::Relaxed);
+                if res == VK_SUCCESS {
+                    unsafe { (*out).supportedUsageFlags = d.supported_usage.load(Ordering::Relaxed) };
+                }
+                res
+            }
+            unsafe extern "C" fn mock_create(
+                dev: VkDevice,
+                ci: *const VkSwapchainCreateInfoKHR,
+                _: *const c_void,
+                out: *mut VkSwapchainKHR,
+            ) -> VkResult {
+                let d = unsafe { &*dev.cast::<CapsDriver>() };
+                d.create_calls.fetch_add(1, Ordering::Relaxed);
+                d.last_usage.store(unsafe { (*ci).imageUsage }, Ordering::Relaxed);
+                unsafe { *out = d.next_sw.fetch_add(1, Ordering::Relaxed) };
+                VK_SUCCESS
+            }
+
+            // Pure helper checks.
+            assert_eq!(
+                augment_swapchain_usage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+            );
+            assert_eq!(
+                augment_swapchain_usage(
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                ),
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+            );
+            assert_eq!(
+                augment_swapchain_usage(VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_USAGE_SAMPLED_BIT),
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT
+            );
+
+            let _enabled = net::set_enabled_for_test(true);
+            let mut drv = CapsDriver {
+                dispatch_key: 0,
+                supported_usage: AtomicU32::new(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+                caps_result: std::sync::atomic::AtomicI32::new(VK_SUCCESS),
+                last_usage: AtomicU32::new(0),
+                create_calls: AtomicU32::new(0),
+                next_sw: AtomicU64::new(5001),
+            };
+            let dev = (&mut drv as *mut CapsDriver).cast::<c_void>();
+            let key = dev as usize;
+            drv.dispatch_key = key;
+
+            INSTANCES.lock().unwrap().insert(key, InstanceDispatch {
+                get_instance_proc_addr: stub_gipa,
+                destroy_instance: stub_destroy_inst,
+                create_xlib_surface: None,
+                create_xcb_surface: None,
+                create_wayland_surface: None,
+                destroy_surface: None,
+                queue_family_properties: None,
+                get_physical_device_memory_properties: None,
+                get_physical_device_surface_capabilities: Some(mock_caps),
+            });
+            let mut dd = mock_dispatch();
+            dd.create_swapchain = Some(mock_create);
+            DEVICES.lock().unwrap().insert(key, DeviceState {
+                device: dev,
+                dd,
+                phys: dev,
+                inst_key: key,
+                mem_props: Default::default(),
+                graphics_families: Vec::new(),
+            });
+
+            unsafe {
+                let mut ci: VkSwapchainCreateInfoKHR = std::mem::zeroed();
+                ci.surface = key as u64;
+
+                // Surface lacks TRANSFER_SRC_BIT: must not force it.
+                ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                let mut sw1 = 0;
+                assert_eq!(hooked_create_swapchain(dev, &ci, ptr::null(), &mut sw1), VK_SUCCESS);
+                assert_eq!(drv.last_usage.load(Ordering::Relaxed), VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+                {
+                    let chains = SWAPCHAINS.lock().unwrap();
+                    let st = chains.live[&(key, sw1)].state.lock().unwrap();
+                    assert!(!st.can_copy_src);
+                    assert!(!st.init_failed);
+                }
+
+                // Surface supports both: attaches TRANSFER_SRC_BIT and marks can_copy_src.
+                drv.supported_usage.store(
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                    Ordering::Relaxed,
+                );
+                let mut sw2 = 0;
+                assert_eq!(hooked_create_swapchain(dev, &ci, ptr::null(), &mut sw2), VK_SUCCESS);
+                assert_eq!(
+                    drv.last_usage.load(Ordering::Relaxed),
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                );
+                {
+                    let chains = SWAPCHAINS.lock().unwrap();
+                    let st = chains.live[&(key, sw2)].state.lock().unwrap();
+                    assert!(st.can_copy_src);
+                    assert!(!st.init_failed);
+                }
+
+                // Surface supports neither COLOR_ATTACHMENT nor TRANSFER_SRC: keep caller usage
+                // and mark init_failed so overlay never binds a non-color-attachment framebuffer.
+                drv.supported_usage.store(VK_IMAGE_USAGE_TRANSFER_DST_BIT, Ordering::Relaxed);
+                ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                let mut sw3 = 0;
+                assert_eq!(hooked_create_swapchain(dev, &ci, ptr::null(), &mut sw3), VK_SUCCESS);
+                assert_eq!(drv.last_usage.load(Ordering::Relaxed), VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+                {
+                    let chains = SWAPCHAINS.lock().unwrap();
+                    let st = chains.live[&(key, sw3)].state.lock().unwrap();
+                    assert!(!st.can_copy_src);
+                    assert!(st.init_failed);
+                }
+
+                // Surface capability query error: leave caller usage untouched.
+                drv.caps_result.store(-3, Ordering::Relaxed);
+                ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                let mut sw4 = 0;
+                assert_eq!(hooked_create_swapchain(dev, &ci, ptr::null(), &mut sw4), VK_SUCCESS);
+                assert_eq!(drv.last_usage.load(Ordering::Relaxed), VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+                {
+                    let chains = SWAPCHAINS.lock().unwrap();
+                    let st = chains.live[&(key, sw4)].state.lock().unwrap();
+                    assert!(!st.can_copy_src);
+                    assert!(!st.init_failed);
+                }
+            }
+
+            SWAPCHAINS.lock().unwrap().take_device(key);
+            DEVICES.lock().unwrap().remove(&key);
+            INSTANCES.lock().unwrap().remove(&key);
+        }
+
+        #[test]
+        fn create_swapchain_retries_once_with_original_usage_when_added_transfer_src_fails() {
+            #[repr(C)]
+            struct RetryDriver {
+                dispatch_key: usize,
+                usages: Mutex<Vec<VkFlags>>,
+                ptrs: Mutex<Vec<usize>>,
+                always_fail: AtomicBool,
+                next_sw: AtomicU64,
+            }
+
+            unsafe extern "C" fn stub_gipa(_: VkInstance, _: *const c_char) -> PFN_vkVoidFunction { None }
+            unsafe extern "C" fn stub_destroy_inst(_: VkInstance, _: *const c_void) {}
+            unsafe extern "C" fn mock_caps(
+                _: VkPhysicalDevice,
+                _: VkSurfaceKHR,
+                out: *mut VkSurfaceCapabilitiesKHR,
+            ) -> VkResult {
+                unsafe {
+                    (*out).supportedUsageFlags =
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                }
+                VK_SUCCESS
+            }
+            unsafe extern "C" fn mock_create(
+                dev: VkDevice,
+                ci: *const VkSwapchainCreateInfoKHR,
+                _: *const c_void,
+                out: *mut VkSwapchainKHR,
+            ) -> VkResult {
+                let d = unsafe { &*dev.cast::<RetryDriver>() };
+                let usage = unsafe { (*ci).imageUsage };
+                d.usages.lock().unwrap().push(usage);
+                d.ptrs.lock().unwrap().push(ci as usize);
+                if d.always_fail.load(Ordering::Relaxed)
+                    || (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0
+                {
+                    return -11; // VK_ERROR_FORMAT_NOT_SUPPORTED
+                }
+                unsafe { *out = d.next_sw.fetch_add(1, Ordering::Relaxed) };
+                VK_SUCCESS
+            }
+
+            let _enabled = net::set_enabled_for_test(true);
+            let mut drv = RetryDriver {
+                dispatch_key: 0,
+                usages: Mutex::new(Vec::new()),
+                ptrs: Mutex::new(Vec::new()),
+                always_fail: AtomicBool::new(false),
+                next_sw: AtomicU64::new(6001),
+            };
+            let dev = (&mut drv as *mut RetryDriver).cast::<c_void>();
+            let key = dev as usize;
+            drv.dispatch_key = key;
+
+            INSTANCES.lock().unwrap().insert(key, InstanceDispatch {
+                get_instance_proc_addr: stub_gipa,
+                destroy_instance: stub_destroy_inst,
+                create_xlib_surface: None,
+                create_xcb_surface: None,
+                create_wayland_surface: None,
+                destroy_surface: None,
+                queue_family_properties: None,
+                get_physical_device_memory_properties: None,
+                get_physical_device_surface_capabilities: Some(mock_caps),
+            });
+            let mut dd = mock_dispatch();
+            dd.create_swapchain = Some(mock_create);
+            DEVICES.lock().unwrap().insert(key, DeviceState {
+                device: dev,
+                dd,
+                phys: dev,
+                inst_key: key,
+                mem_props: Default::default(),
+                graphics_families: Vec::new(),
+            });
+
+            unsafe {
+                let mut ci: VkSwapchainCreateInfoKHR = std::mem::zeroed();
+                ci.surface = key as u64;
+                ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+
+                // Driver rejects added TRANSFER_SRC_BIT -> retries once with original usage and succeeds.
+                let mut sw1 = 0;
+                assert_eq!(hooked_create_swapchain(dev, &ci, ptr::null(), &mut sw1), VK_SUCCESS);
+                assert_eq!(sw1, 6001);
+                assert_eq!(
+                    *drv.usages.lock().unwrap(),
+                    vec![
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                    ]
+                );
+                assert_eq!(drv.ptrs.lock().unwrap()[1], (&ci as *const VkSwapchainCreateInfoKHR) as usize);
+                {
+                    let chains = SWAPCHAINS.lock().unwrap();
+                    let st = chains.live[&(key, sw1)].state.lock().unwrap();
+                    assert!(!st.can_copy_src);
+                    assert!(!st.init_failed);
+                }
+
+                // Driver rejects both attempts -> stops after exactly 1 retry and returns error.
+                drv.usages.lock().unwrap().clear();
+                drv.ptrs.lock().unwrap().clear();
+                drv.always_fail.store(true, Ordering::Relaxed);
+                let mut sw2 = 0;
+                assert_eq!(hooked_create_swapchain(dev, &ci, ptr::null(), &mut sw2), -11);
+                assert_eq!(
+                    *drv.usages.lock().unwrap(),
+                    vec![
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                    ]
+                );
+                assert_eq!(drv.ptrs.lock().unwrap()[1], (&ci as *const VkSwapchainCreateInfoKHR) as usize);
+
+                // Caller already requested both bits (no mutation) -> zero retries on failure.
+                drv.usages.lock().unwrap().clear();
+                drv.ptrs.lock().unwrap().clear();
+                ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                let mut sw3 = 0;
+                assert_eq!(hooked_create_swapchain(dev, &ci, ptr::null(), &mut sw3), -11);
+                assert_eq!(
+                    *drv.usages.lock().unwrap(),
+                    vec![VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT]
+                );
+                assert_eq!(drv.ptrs.lock().unwrap()[0], (&ci as *const VkSwapchainCreateInfoKHR) as usize);
+            }
+
+            SWAPCHAINS.lock().unwrap().take_device(key);
+            DEVICES.lock().unwrap().remove(&key);
+            INSTANCES.lock().unwrap().remove(&key);
+        }
     }
 
     // vkQueueWaitIdle is externally synchronized on its queue. A teardown may be
@@ -988,7 +1428,7 @@ mod layer {
 
     // ---- Khronos Loader Layer Interface v2 Entry Points --------------------
 
-    #[unsafe(no_mangle)]
+    #[cfg_attr(target_os = "linux", unsafe(no_mangle))]
     pub unsafe extern "C" fn vkGetInstanceProcAddr(
         instance: VkInstance,
         p_name: *const c_char,
@@ -1029,7 +1469,7 @@ mod layer {
         } else { next })
     }
 
-    #[unsafe(no_mangle)]
+    #[cfg_attr(target_os = "linux", unsafe(no_mangle))]
     pub unsafe extern "C" fn vkGetDeviceProcAddr(
         device: VkDevice,
         p_name: *const c_char,
@@ -1062,7 +1502,7 @@ mod layer {
         } else { next })
     }
 
-    #[unsafe(no_mangle)]
+    #[cfg_attr(target_os = "linux", unsafe(no_mangle))]
     pub unsafe extern "C" fn vkNegotiateLoaderLayerInterfaceVersion(
         p_version_struct: *mut VkNegotiateLayerInterface,
     ) -> VkResult {
@@ -1083,7 +1523,7 @@ mod layer {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1093,6 +1533,7 @@ mod tests {
         assert_eq!(spv::FS_SPV[0], 0x0723_0203);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn keysym_mapping_covers_nav_and_alnum() {
         assert_eq!(input::keysym_to_vk(0xff1b), Some(0x1B)); // Esc

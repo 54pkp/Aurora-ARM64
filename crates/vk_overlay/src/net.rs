@@ -358,9 +358,34 @@ pub fn shared() -> &'static Shared {
     SHARED.get_or_init(Shared::new)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_ENABLED_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestEnabledGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for TestEnabledGuard {
+    fn drop(&mut self) {
+        TEST_ENABLED_OVERRIDE.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_enabled_for_test(enabled: bool) -> TestEnabledGuard {
+    let prev = TEST_ENABLED_OVERRIDE.with(|c| c.replace(Some(enabled)));
+    TestEnabledGuard(prev)
+}
+
 /// Returns true if the Aurora Vulkan overlay env vars are present and enabled.
 /// Cached once per process so `vkQueuePresentKHR` avoids per-frame env lookups.
 pub fn is_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(override_val) = TEST_ENABLED_OVERRIDE.with(|c| c.get()) {
+        return override_val;
+    }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         if std::env::var_os("DISABLE_AURORA_OVERLAY").is_some_and(|v| v == "1") {

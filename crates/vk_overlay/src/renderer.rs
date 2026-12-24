@@ -181,6 +181,66 @@ fn frame_visible(frame: &Frame, width: u32, height: u32, has_texture: impl Fn(u6
         && has_texture(mesh.texture) && visible_scissor(mesh.clip, frame.pixels_per_point, width, height).is_some())
 }
 
+/// Render-pass subpass dependencies for blending the overlay onto a swapchain
+/// image in `PRESENT_SRC_KHR` with `LOAD_OP_LOAD`:
+/// - Entry (`VK_SUBPASS_EXTERNAL -> 0`): flush all prior game writes (color,
+///   `TRANSFER` blit/copy, `COMPUTE` storage writes, and Adreno 830 Turnip
+///   CCU/UBWC metadata) before `LOAD_OP_LOAD`.
+/// - Exit (`0 -> VK_SUBPASS_EXTERNAL`): make overlay color writes available and
+///   flush CCU/UBWC caches before the final transition to `PRESENT_SRC_KHR`.
+pub(crate) fn overlay_subpass_dependencies() -> [VkSubpassDependency; 2] {
+    [
+        VkSubpassDependency {
+            srcSubpass: VK_SUBPASS_EXTERNAL,
+            dstSubpass: 0,
+            srcStageMask: VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            dstStageMask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            srcAccessMask: VK_ACCESS_MEMORY_WRITE_BIT,
+            dstAccessMask: VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            dependencyFlags: 0,
+        },
+        VkSubpassDependency {
+            srcSubpass: 0,
+            dstSubpass: VK_SUBPASS_EXTERNAL,
+            srcStageMask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            dstStageMask: VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            srcAccessMask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            dstAccessMask: 0,
+            dependencyFlags: 0,
+        },
+    ]
+}
+
+/// Source/destination pipeline stages for transitioning the swapchain image
+/// from `PRESENT_SRC_KHR` to `TRANSFER_SRC_OPTIMAL` before an F12 screenshot.
+pub(crate) const SCREENSHOT_TO_SRC_SRC_STAGE: VkFlags = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+pub(crate) const SCREENSHOT_TO_SRC_DST_STAGE: VkFlags = VK_PIPELINE_STAGE_TRANSFER_BIT;
+
+/// Image memory barrier flushing all prior writes (including Turnip CCU/UBWC)
+/// before copying a swapchain image for an F12 screenshot.
+pub(crate) fn screenshot_to_src_barrier(
+    image: VkImage,
+    subresource_range: VkImageSubresourceRange,
+) -> VkImageMemoryBarrier {
+    VkImageMemoryBarrier {
+        sType: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        pNext: ptr::null(),
+        srcAccessMask: VK_ACCESS_MEMORY_WRITE_BIT,
+        dstAccessMask: VK_ACCESS_TRANSFER_READ_BIT,
+        oldLayout: VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+        newLayout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        srcQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED,
+        dstQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED,
+        image,
+        subresourceRange: subresource_range,
+    }
+}
+
+/// Wait stage mask for chaining the application's present wait semaphores into
+/// the overlay command buffer submission. Covers all commands (`TRANSFER`,
+/// `COMPUTE`, `COLOR_ATTACHMENT_OUTPUT`, and barriers).
+pub(crate) const SUBMIT_WAIT_STAGE_MASK: VkFlags = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+
 impl OverlayRenderer {
     pub unsafe fn new(
         device: VkDevice,
@@ -237,15 +297,7 @@ impl OverlayRenderer {
             preserveAttachmentCount: 0,
             pPreserveAttachments: ptr::null(),
         };
-        let dep = VkSubpassDependency {
-            srcSubpass: VK_SUBPASS_EXTERNAL,
-            dstSubpass: 0,
-            srcStageMask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            dstStageMask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            srcAccessMask: 0,
-            dstAccessMask: VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-            dependencyFlags: 0,
-        };
+        let deps = overlay_subpass_dependencies();
         let rp_ci = VkRenderPassCreateInfo {
             sType: VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
             pNext: ptr::null(),
@@ -254,8 +306,8 @@ impl OverlayRenderer {
             pAttachments: &att,
             subpassCount: 1,
             pSubpasses: &subpass,
-            dependencyCount: 1,
-            pDependencies: &dep,
+            dependencyCount: deps.len() as u32,
+            pDependencies: deps.as_ptr(),
         };
         let mut render_pass = 0u64;
         if unsafe { (dd.create_render_pass)(device, &rp_ci, ptr::null(), &mut render_pass) } != VK_SUCCESS {
@@ -976,23 +1028,12 @@ impl OverlayRenderer {
                             baseArrayLayer: 0,
                             layerCount: 1,
                         };
-                        let to_src = VkImageMemoryBarrier {
-                            sType: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                            pNext: ptr::null(),
-                            srcAccessMask: 0,
-                            dstAccessMask: VK_ACCESS_TRANSFER_READ_BIT,
-                            oldLayout: VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                            newLayout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                            srcQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED,
-                            dstQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED,
-                            image: sw_image,
-                            subresourceRange: subrange,
-                        };
+                        let to_src = screenshot_to_src_barrier(sw_image, subrange);
                         unsafe {
                             (self.dd.cmd_pipeline_barrier)(
                                 cmd,
-                                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                SCREENSHOT_TO_SRC_SRC_STAGE,
+                                SCREENSHOT_TO_SRC_DST_STAGE,
                                 0,
                                 0,
                                 ptr::null(),
@@ -1412,7 +1453,7 @@ impl OverlayRenderer {
             return (None, take_shot.then_some(Err(())));
         }
 
-        const STAGE_MASK: VkFlags = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        const STAGE_MASK: VkFlags = SUBMIT_WAIT_STAGE_MASK;
         let wait_stages_stack = [STAGE_MASK; 8];
         let wait_stages_heap: Vec<VkFlags>;
         let wait_stages_ptr = if wait_sems.is_empty() {
@@ -1921,5 +1962,333 @@ pub(crate) mod tests {
             vk_pixels_to_rgb(PixelKind::Bgra8, &[30, 20, 10, 255], u32::MAX, u32::MAX),
             vec![10, 20, 30]
         );
+    }
+
+    #[test]
+    fn vulkan_sync_abi_bitmasks_match_spec() {
+        assert_eq!(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0x0000_2000);
+        assert_eq!(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0x0001_0000);
+        assert_eq!(VK_ACCESS_MEMORY_WRITE_BIT, 0x0001_0000);
+    }
+
+    #[test]
+    fn render_pass_subpass_dependencies_flush_all_commands_and_exit_to_present() {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static CAPTURED_DEPS: RefCell<Vec<VkSubpassDependency>> = const { RefCell::new(Vec::new()) };
+        }
+
+        unsafe extern "C" fn mock_get_images(
+            _: VkDevice,
+            _: VkSwapchainKHR,
+            count: *mut u32,
+            out: *mut VkImage,
+        ) -> VkResult {
+            unsafe {
+                if out.is_null() {
+                    *count = 1;
+                } else {
+                    *count = 1;
+                    *out = 42;
+                }
+            }
+            VK_SUCCESS
+        }
+
+        unsafe extern "C" fn mock_create_sm(
+            _: VkDevice,
+            _: *const VkShaderModuleCreateInfo,
+            _: *const c_void,
+            out: *mut u64,
+        ) -> VkResult {
+            unsafe { *out = 77 };
+            VK_SUCCESS
+        }
+
+        unsafe extern "C" fn mock_create_rp_capture(
+            _: VkDevice,
+            ci: *const VkRenderPassCreateInfo,
+            _: *const c_void,
+            out: *mut u64,
+        ) -> VkResult {
+            let ci = unsafe { &*ci };
+            let slice = if ci.dependencyCount == 0 || ci.pDependencies.is_null() {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(ci.pDependencies, ci.dependencyCount as usize) }
+            };
+            CAPTURED_DEPS.with(|c| *c.borrow_mut() = slice.to_vec());
+            unsafe { *out = 100 };
+            VK_SUCCESS
+        }
+
+        let expected = overlay_subpass_dependencies();
+        assert_eq!(expected.len(), 2);
+        assert_eq!(expected[0].srcSubpass, VK_SUBPASS_EXTERNAL);
+        assert_eq!(expected[0].dstSubpass, 0);
+        assert_eq!(expected[0].srcStageMask, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        assert_eq!(expected[0].srcAccessMask, VK_ACCESS_MEMORY_WRITE_BIT);
+        assert_eq!(expected[0].dstStageMask, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        assert_eq!(
+            expected[0].dstAccessMask,
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+        );
+
+        assert_eq!(expected[1].srcSubpass, 0);
+        assert_eq!(expected[1].dstSubpass, VK_SUBPASS_EXTERNAL);
+        assert_eq!(expected[1].srcStageMask, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        assert_eq!(expected[1].srcAccessMask, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        assert_eq!(expected[1].dstStageMask, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        assert_eq!(expected[1].dstAccessMask, 0);
+
+        let c = MockCounters::new(VK_SUCCESS);
+        let mut dd = mock_dispatch();
+        dd.get_swapchain_images = Some(mock_get_images);
+        dd.create_render_pass = mock_create_rp_capture;
+        dd.create_shader_module = mock_create_sm;
+
+        CAPTURED_DEPS.with(|v| v.borrow_mut().clear());
+        let renderer = unsafe {
+            OverlayRenderer::new(
+                (&c as *const MockCounters) as VkDevice,
+                dd,
+                VkPhysicalDeviceMemoryProperties::default(),
+                0,
+                99,
+                VK_FORMAT_B8G8R8A8_UNORM,
+                true,
+                1920,
+                1080,
+            )
+        };
+        assert!(renderer.is_some());
+        let captured = CAPTURED_DEPS.with(|v| v.borrow().clone());
+        assert_eq!(captured.as_slice(), &expected);
+        drop(renderer);
+    }
+
+    #[test]
+    fn screenshot_to_src_barrier_and_queue_submit_stage_mask_cover_all_commands() {
+        use std::cell::RefCell;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct RecordedBarrier {
+            src_stage: VkFlags,
+            dst_stage: VkFlags,
+            src_access: VkFlags,
+            dst_access: VkFlags,
+            old_layout: i32,
+            new_layout: i32,
+            image: VkImage,
+        }
+
+        thread_local! {
+            static BARRIERS: RefCell<Vec<RecordedBarrier>> = const { RefCell::new(Vec::new()) };
+            static WAIT_STAGES: RefCell<Vec<Vec<VkFlags>>> = const { RefCell::new(Vec::new()) };
+            static SHOT_MEM: RefCell<[u8; 256]> = const { RefCell::new([0u8; 256]) };
+        }
+
+        unsafe extern "C" fn mock_create_buf(
+            _: VkDevice,
+            _: *const VkBufferCreateInfo,
+            _: *const c_void,
+            out: *mut u64,
+        ) -> VkResult {
+            unsafe { *out = 501 };
+            VK_SUCCESS
+        }
+
+        unsafe extern "C" fn mock_buf_mem_req(_: VkDevice, _: u64, req: *mut VkMemoryRequirements) {
+            unsafe {
+                (*req).size = 256;
+                (*req).alignment = 16;
+                (*req).memoryTypeBits = 1;
+            }
+        }
+
+        unsafe extern "C" fn mock_alloc_mem(
+            _: VkDevice,
+            _: *const VkMemoryAllocateInfo,
+            _: *const c_void,
+            out: *mut u64,
+        ) -> VkResult {
+            unsafe { *out = 601 };
+            VK_SUCCESS
+        }
+
+        unsafe extern "C" fn mock_map_mem(
+            _: VkDevice,
+            _: VkDeviceMemory,
+            _: VkDeviceSize,
+            _: VkDeviceSize,
+            _: VkFlags,
+            out: *mut *mut c_void,
+        ) -> VkResult {
+            SHOT_MEM.with(|buf| {
+                let mut b = buf.borrow_mut();
+                for px in b.chunks_exact_mut(4) {
+                    px.copy_from_slice(&[10, 20, 30, 255]);
+                }
+                unsafe { *out = b.as_mut_ptr().cast() };
+            });
+            VK_SUCCESS
+        }
+
+        unsafe extern "C" fn mock_copy_i2b(
+            _: VkCommandBuffer,
+            _: VkImage,
+            _: i32,
+            _: VkBuffer,
+            _: u32,
+            _: *const VkBufferImageCopy,
+        ) {
+        }
+
+        unsafe extern "C" fn record_barrier(
+            _: VkCommandBuffer,
+            src_stage: VkFlags,
+            dst_stage: VkFlags,
+            _: VkFlags,
+            _: u32,
+            _: *const c_void,
+            _: u32,
+            _: *const c_void,
+            img_count: u32,
+            img_barriers: *const VkImageMemoryBarrier,
+        ) {
+            let slice = if img_count == 0 || img_barriers.is_null() {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(img_barriers, img_count as usize) }
+            };
+            BARRIERS.with(|b| {
+                let mut list = b.borrow_mut();
+                for ib in slice {
+                    list.push(RecordedBarrier {
+                        src_stage,
+                        dst_stage,
+                        src_access: ib.srcAccessMask,
+                        dst_access: ib.dstAccessMask,
+                        old_layout: ib.oldLayout,
+                        new_layout: ib.newLayout,
+                        image: ib.image,
+                    });
+                }
+            });
+        }
+
+        unsafe extern "C" fn record_submit(
+            _: VkQueue,
+            count: u32,
+            submits: *const VkSubmitInfo,
+            _: VkFence,
+        ) -> VkResult {
+            let slice = if count == 0 || submits.is_null() {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(submits, count as usize) }
+            };
+            WAIT_STAGES.with(|w| {
+                let mut list = w.borrow_mut();
+                for s in slice {
+                    let stages = if s.waitSemaphoreCount == 0 || s.pWaitDstStageMask.is_null() {
+                        Vec::new()
+                    } else {
+                        unsafe {
+                            std::slice::from_raw_parts(
+                                s.pWaitDstStageMask,
+                                s.waitSemaphoreCount as usize,
+                            )
+                            .to_vec()
+                        }
+                    };
+                    list.push(stages);
+                }
+            });
+            VK_SUCCESS
+        }
+
+        // Verify pure constants/helpers first.
+        assert_eq!(SCREENSHOT_TO_SRC_SRC_STAGE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        assert_eq!(SCREENSHOT_TO_SRC_DST_STAGE, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        assert_eq!(SUBMIT_WAIT_STAGE_MASK, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        let subrange = VkImageSubresourceRange {
+            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
+            baseMipLevel: 0,
+            levelCount: 1,
+            baseArrayLayer: 0,
+            layerCount: 1,
+        };
+        let helper_b = screenshot_to_src_barrier(20, subrange);
+        assert_eq!(helper_b.srcAccessMask, VK_ACCESS_MEMORY_WRITE_BIT);
+        assert_eq!(helper_b.dstAccessMask, VK_ACCESS_TRANSFER_READ_BIT);
+        assert_eq!(helper_b.oldLayout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        assert_eq!(helper_b.newLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+        // End-to-end verification through process_present (both <=8 stack and >8 heap wait_sems).
+        let c = MockCounters::new(VK_SUCCESS);
+        let mut r = mock_renderer(&c);
+        r.width = 2;
+        r.height = 2;
+        r.format = VK_FORMAT_R8G8B8A8_UNORM;
+        r.slots[0].fence_pending = false;
+        r.mem_props.memoryTypeCount = 1;
+        r.mem_props.memoryTypes[0].propertyFlags =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        r.dd.create_buffer = mock_create_buf;
+        r.dd.get_buffer_memory_requirements = mock_buf_mem_req;
+        r.dd.allocate_memory = mock_alloc_mem;
+        r.dd.map_memory = mock_map_mem;
+        r.dd.cmd_copy_image_to_buffer = Some(mock_copy_i2b);
+        r.dd.cmd_pipeline_barrier = record_barrier;
+        r.dd.queue_submit = record_submit;
+
+        let q = (&c as *const MockCounters) as VkQueue;
+        for wait_sems in [&[101u64, 102u64][..], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10][..]] {
+            BARRIERS.with(|b| b.borrow_mut().clear());
+            WAIT_STAGES.with(|w| w.borrow_mut().clear());
+
+            let (done_sem, shot_res) =
+                unsafe { r.process_present(q, 0, wait_sems, None, vec![], true) };
+            assert_eq!(done_sem, Some(24));
+            let Ok((w, h, rgb)) = shot_res.expect("screenshot result") else {
+                panic!("screenshot capture should succeed");
+            };
+            assert_eq!((w, h), (2, 2));
+            assert_eq!(rgb, vec![10, 20, 30, 10, 20, 30, 10, 20, 30, 10, 20, 30]);
+
+            let barriers = BARRIERS.with(|b| b.borrow().clone());
+            assert_eq!(barriers.len(), 2);
+            assert_eq!(
+                barriers[0],
+                RecordedBarrier {
+                    src_stage: VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    dst_stage: VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    src_access: VK_ACCESS_MEMORY_WRITE_BIT,
+                    dst_access: VK_ACCESS_TRANSFER_READ_BIT,
+                    old_layout: VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                    new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    image: 20,
+                }
+            );
+            assert_eq!(
+                barriers[1],
+                RecordedBarrier {
+                    src_stage: VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    dst_stage: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    src_access: VK_ACCESS_TRANSFER_READ_BIT,
+                    dst_access: VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                    old_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    new_layout: VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                    image: 20,
+                }
+            );
+
+            let submits = WAIT_STAGES.with(|w| w.borrow().clone());
+            assert_eq!(submits.len(), 1);
+            assert_eq!(submits[0], vec![VK_PIPELINE_STAGE_ALL_COMMANDS_BIT; wait_sems.len()]);
+        }
+        r.destroy();
     }
 }
