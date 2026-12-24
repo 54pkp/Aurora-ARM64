@@ -1776,13 +1776,16 @@ pub(super) fn validate_store_zip_url(raw: &str) -> Result<(), StageError> {
     Ok(())
 }
 
+const STORE_DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+const STORE_CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Bounded HTTPS `.zip` downloader reusing workspace `reqwest`.
 pub(super) async fn download_zip_bounded(url: &str, dest_path: &Path) -> Result<u64, StageError> {
     validate_store_zip_url(url)?;
     let client = reqwest::Client::builder()
         .dns_resolver(Arc::new(PublicOnlyDnsResolver))
         .redirect(public_https_redirect_policy())
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(STORE_DOWNLOAD_TIMEOUT)
         .build()
         .map_err(|e| StageError::Io(e.to_string()))?;
     let mut resp = client
@@ -1855,7 +1858,7 @@ pub(super) async fn fetch_decky_store_catalog() -> Result<Vec<StorePluginEntry>,
     let client = reqwest::Client::builder()
         .dns_resolver(Arc::new(PublicOnlyDnsResolver))
         .redirect(public_https_redirect_policy())
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(STORE_CATALOG_TIMEOUT)
         .build()
         .map_err(|e| StageError::Io(e.to_string()))?;
     let mut resp = client

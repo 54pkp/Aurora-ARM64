@@ -31,6 +31,18 @@ const BACK: &str = "decky-manage-back";
 const CANCEL: &str = "decky-manage-cancel";
 const GRANTS_BTN: &str = "decky-manage-grants";
 const REVIEW_LIMIT: Duration = Duration::from_secs(30);
+const STAGE_ROLLBACK_PREPARE_TIMEOUT: Duration = Duration::from_secs(15);
+const STAGE_ZIP_PREPARE_TIMEOUT: Duration = Duration::from_secs(30);
+const STAGE_STORE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+const STAGE_UNINSTALL_PREPARE_TIMEOUT: Duration = Duration::from_secs(15);
+const STAGE_VERIFY_POLL_REPAINT: Duration = Duration::from_millis(250);
+
+struct RepaintOnDrop(egui::Context);
+impl Drop for RepaintOnDrop {
+    fn drop(&mut self) {
+        self.0.request_repaint();
+    }
+}
 
 struct Catalog {
     local: Inventory,
@@ -1951,6 +1963,7 @@ impl Management {
         self.suppress = true;
         let (tx, rx) = mpsc::channel();
         let task = rt.spawn(async move {
+            let _repaint = RepaintOnDrop(ctx.clone());
             let reply = if !backend.available() {
                 StageReply::Prepared(Err(staging::StageError::PreconditionChanged))
             } else {
@@ -1960,14 +1973,13 @@ impl Management {
                         .ok_or(staging::StageError::PreconditionChanged)?;
                     lifecycle.preview_rollback(&plugin_name)
                 });
-                match tokio::time::timeout(Duration::from_secs(10), res).await {
+                match tokio::time::timeout(STAGE_ROLLBACK_PREPARE_TIMEOUT, res).await {
                     Ok(Ok(result)) => StageReply::Prepared(result),
-                    _ => StageReply::Prepared(Err(staging::StageError::PreconditionChanged)),
+                    Err(_) => StageReply::Prepared(Err(staging::StageError::Io("verification timed out".into()))),
+                    Ok(Err(_)) => StageReply::Prepared(Err(staging::StageError::PreconditionChanged)),
                 }
             };
-            if tx.send(reply).is_ok() {
-                ctx.request_repaint();
-            }
+            let _ = tx.send(reply);
         });
         self.stage_pending = Some(StagePending {
             task,
@@ -2020,6 +2032,7 @@ impl Management {
         self.suppress = true;
         let (tx, rx) = mpsc::channel();
         let task = rt.spawn(async move {
+            let _repaint = RepaintOnDrop(ctx.clone());
             let reply = if !backend.available() {
                 StageReply::Prepared(Err(staging::StageError::PreconditionChanged))
             } else {
@@ -2040,14 +2053,13 @@ impl Management {
                         }
                     }
                 });
-                match tokio::time::timeout(Duration::from_secs(20), res).await {
+                match tokio::time::timeout(STAGE_ZIP_PREPARE_TIMEOUT, res).await {
                     Ok(Ok(result)) => StageReply::Prepared(result),
-                    _ => StageReply::Prepared(Err(staging::StageError::PreconditionChanged)),
+                    Err(_) => StageReply::Prepared(Err(staging::StageError::Io("verification timed out".into()))),
+                    Ok(Err(_)) => StageReply::Prepared(Err(staging::StageError::PreconditionChanged)),
                 }
             };
-            if tx.send(reply).is_ok() {
-                ctx.request_repaint();
-            }
+            let _ = tx.send(reply);
         });
         self.stage_pending = Some(StagePending {
             task,
@@ -2073,6 +2085,7 @@ impl Management {
         self.suppress = true;
         let (tx, rx) = mpsc::channel();
         let task = f.app._rt.spawn(async move {
+            let _repaint = RepaintOnDrop(ctx.clone());
             let reply = if !available() {
                 StageReply::Prepared(Err(staging::StageError::PreconditionChanged))
             } else {
@@ -2109,14 +2122,12 @@ impl Management {
                     .await
                     .map_err(|_| staging::StageError::PreconditionChanged)?
                 };
-                match tokio::time::timeout(Duration::from_secs(45), prep).await {
+                match tokio::time::timeout(STAGE_STORE_DOWNLOAD_TIMEOUT, prep).await {
                     Ok(result) => StageReply::Prepared(result),
-                    Err(_) => StageReply::Prepared(Err(staging::StageError::PreconditionChanged)),
+                    Err(_) => StageReply::Prepared(Err(staging::StageError::Io("verification timed out".into()))),
                 }
             };
-            if tx.send(reply).is_ok() {
-                ctx.request_repaint();
-            }
+            let _ = tx.send(reply);
         });
         self.stage_pending = Some(StagePending {
             task,
@@ -2142,6 +2153,7 @@ impl Management {
         self.suppress = true;
         let (tx, rx) = mpsc::channel();
         let task = f.app._rt.spawn(async move {
+            let _repaint = RepaintOnDrop(ctx.clone());
             let reply = if !available() {
                 StageReply::Prepared(Err(staging::StageError::PreconditionChanged))
             } else {
@@ -2150,14 +2162,13 @@ impl Management {
                         .ok_or(staging::StageError::PreconditionChanged)?;
                     lifecycle.preview_uninstall(&plugin_name)
                 });
-                match tokio::time::timeout(Duration::from_secs(10), res).await {
+                match tokio::time::timeout(STAGE_UNINSTALL_PREPARE_TIMEOUT, res).await {
                     Ok(Ok(result)) => StageReply::Prepared(result),
-                    _ => StageReply::Prepared(Err(staging::StageError::PreconditionChanged)),
+                    Err(_) => StageReply::Prepared(Err(staging::StageError::Io("verification timed out".into()))),
+                    Ok(Err(_)) => StageReply::Prepared(Err(staging::StageError::PreconditionChanged)),
                 }
             };
-            if tx.send(reply).is_ok() {
-                ctx.request_repaint();
-            }
+            let _ = tx.send(reply);
         });
         self.stage_pending = Some(StagePending {
             task,
@@ -2630,6 +2641,10 @@ impl Management {
                 // If a worker completion wakeup arrived during a protected frame
                 // or secondary pass, schedule an immediate active follow-up frame.
                 ctx.request_repaint();
+            } else {
+                // Keep polling boundedly so coalesced wakeups can never stall
+                // on the verification screen before opening the review dialog.
+                ctx.request_repaint_after(STAGE_VERIFY_POLL_REPAINT);
             }
             rows.note(if job.downloading {
                 t!("Downloading and verifying plugin package…")

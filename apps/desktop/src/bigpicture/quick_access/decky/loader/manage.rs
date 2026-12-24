@@ -16,9 +16,9 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::instrument::WithSubscriber;
 
-const READ_TIMEOUT: Duration = Duration::from_secs(5);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(16);
-const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_TIMEOUT: Duration = Duration::from_secs(12);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(24);
+const EVENT_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_NAMES: usize = MAX_PLUGINS * 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

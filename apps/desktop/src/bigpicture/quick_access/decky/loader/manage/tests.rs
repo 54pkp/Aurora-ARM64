@@ -830,3 +830,10 @@ pub(in super::super::super) async fn d0411_reload_on_loopback(
 pub(in super::super::super) async fn d0411_inspect_on_loopback(values: &Value) -> Result<Snapshot, Failure> {
     timeout(LIMIT_TEST, read(values)).await.map_err(|_| Failure::Timeout)
 }
+
+#[test]
+fn qa_agy007_manage_timeouts_exceed_legacy_5s_and_stay_bounded() {
+    assert!(READ_TIMEOUT >= Duration::from_secs(10) && READ_TIMEOUT <= Duration::from_secs(15));
+    assert!(WRITE_TIMEOUT >= Duration::from_secs(20) && WRITE_TIMEOUT <= Duration::from_secs(30));
+    assert!(EVENT_TIMEOUT >= Duration::from_secs(5) && EVENT_TIMEOUT <= Duration::from_secs(12));
+}

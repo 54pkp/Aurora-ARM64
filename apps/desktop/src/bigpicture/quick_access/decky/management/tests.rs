@@ -2099,3 +2099,65 @@ async fn d0411_stage_review_transition_and_protected_frame_always_request_repain
         Some(Navigation::Focus(target)) if target == BACK
     ));
 }
+
+#[tokio::test]
+async fn stage_verifying_polls_boundedly_and_surfaces_timeout_without_stalling() {
+    use crate::bigpicture::focus::Place;
+
+    assert!(STAGE_STORE_DOWNLOAD_TIMEOUT >= Duration::from_secs(45));
+    assert!(STAGE_ZIP_PREPARE_TIMEOUT >= Duration::from_secs(20));
+
+    let ctx = egui::Context::default();
+    let mut section = SectionState::default();
+    let mut page = Management::default();
+    page.open(&mut section);
+
+    let (tx, rx) = mpsc::channel();
+    page.stage_pending = Some(StagePending {
+        task: tokio::spawn(async {}),
+        rx,
+        writing: false,
+        downloading: true,
+    });
+    page.suppress = false;
+
+    let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(960.0, 920.0));
+    let theme = ui::Theme::default();
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    focus.current = Some(qa_id(BACK));
+
+    // 1. While download/verify is still in progress on an active frame,
+    // show_unconfirmed_stage schedules a bounded repaint so coalesced wakeups cannot stall.
+    let mut active_out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+        focus.begin_drawer(ui, None, true, |_| false, true);
+        let mut rows = DrawerRows {
+            ui, theme: &theme, focus: &mut focus, clip: viewport, span: viewport.x_range(),
+            y: viewport.top() + 12.0, s: 1.0, active: true, place: Place::Page, open_style: true,
+        };
+        assert!(page.show_unconfirmed_stage(&mut rows, ui.ctx(), false).is_none());
+    });
+    active_out.textures_delta.clear();
+    assert_eq!(page.qa_telemetry().route, ManagementRouteStage::StageVerifying);
+    assert!(
+        active_out.viewport_output.values().any(|v| v.repaint_delay <= STAGE_VERIFY_POLL_REPAINT),
+        "active StageVerifying frame must schedule a bounded follow-up repaint"
+    );
+
+    // 2. When download/verify times out, collect_stage exits StageVerifying cleanly
+    // into StageFailed(Other) rather than staying stuck or misreporting PreconditionChanged.
+    tx.send(StageReply::Prepared(Err(staging::StageError::Io("verification timed out".into())))).unwrap();
+    let mut done_nav = None;
+    let mut done_out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+        focus.begin_drawer(ui, None, true, |_| false, true);
+        let mut rows = DrawerRows {
+            ui, theme: &theme, focus: &mut focus, clip: viewport, span: viewport.x_range(),
+            y: viewport.top() + 12.0, s: 1.0, active: true, place: Place::Page, open_style: true,
+        };
+        done_nav = page.show_unconfirmed_stage(&mut rows, ui.ctx(), false);
+    });
+    done_out.textures_delta.clear();
+    assert!(matches!(done_nav, Some(Navigation::Focus(target)) if target == BACK));
+    assert!(page.stage_pending.is_none());
+    assert_eq!(page.notice, Notice::StageFailed(StageFailure::Other));
+    assert_ne!(page.qa_telemetry().route, ManagementRouteStage::StageVerifying);
+}

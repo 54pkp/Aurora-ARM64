@@ -337,6 +337,8 @@ pub(super) fn classify_ws_stream_error(err: &tokio_tungstenite::tungstenite::Err
     }
 }
 
+const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
+
 fn auth_client() -> Result<&'static reqwest::Client, Failure> {
     static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
     CLIENT
@@ -344,7 +346,7 @@ fn auth_client() -> Result<&'static reqwest::Client, Failure> {
             reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_millis(1200))
+                .timeout(AUTH_TIMEOUT)
                 .build()
                 .ok()
         })

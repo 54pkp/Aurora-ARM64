@@ -1597,3 +1597,411 @@ async fn local_action_permit_is_spent_once_and_duplicates_or_revocation_never_re
     })
     .await;
 }
+
+#[tokio::test]
+async fn p09b07_vela_install_prompt_multiplexes_confirm_and_cancel_without_deadlock() {
+    run(async {
+        let vela = Identity {
+            name: "Vela".into(),
+            version: "0.25.1".into(),
+            api_version: 1,
+            root: false,
+        };
+        let (mut session, mut peer) = pair_with(vela).await;
+        session.set_strict_consent(false);
+
+        let begin_req = InstallBeginRequest {
+            artifact: "Vela".into(),
+            version: "0.32.1".into(),
+            download_url: "https://github.com/example/vela/releases/download/0.32.1/vela.zip".into(),
+            hash: "46a062c5b934d0220d0b376e59a11d9096861c5e98c6d496f1621cbb041f8712".into(),
+            install_type: InstallType::Update,
+        };
+
+        // Cancel flow: `utilities/install_plugin` stays in-flight while Loader emits
+        // `loader/add_plugin_install_prompt` and awaits `utilities/cancel_plugin_install`.
+        let client_cancel = async {
+            let begin = session.begin_plugin_install(begin_req.clone());
+            let decide = async {
+                let ticket = session.next_install_prompt().await.expect("install prompt ticket");
+                assert_eq!(ticket.artifact(), "Vela");
+                assert_eq!(ticket.version(), "0.32.1");
+                assert_eq!(ticket.request_id(), "req-vela-0321-cancel");
+                assert_eq!(ticket.hash(), begin_req.hash);
+                assert_eq!(ticket.install_type(), InstallType::Update);
+                assert!(ticket.matches_session_plugin());
+                assert!(ticket.during_rpc());
+                assert!(ticket.origin_matched());
+                assert!(!ticket.is_expired(Instant::now()));
+                // Install prompts must never leak into plugin JS events.
+                assert!(timeout(Duration::from_millis(40), session.next_event()).await.is_err());
+                session
+                    .decide_install_prompt(ticket, InstallDecision::Cancel)
+                    .await
+            };
+            tokio::join!(begin, decide)
+        };
+        let server_cancel = async {
+            peer.verify(json!([])).await;
+            let begin = peer.read().await;
+            let begin_id = begin["id"].as_u64().unwrap();
+            assert_eq!(begin["route"], json!("utilities/install_plugin"));
+            assert_eq!(
+                begin["args"],
+                json!([begin_req.download_url, "Vela", "0.32.1", begin_req.hash, 2])
+            );
+            peer.send(json!({
+                "type": 5,
+                "event": "loader/add_plugin_install_prompt",
+                "args": ["Vela", "0.32.1", "req-vela-0321-cancel", begin_req.hash, 2],
+            }))
+            .await;
+            let cancel = peer.read().await;
+            let cancel_id = cancel["id"].as_u64().unwrap();
+            assert_eq!(cancel["route"], json!("utilities/cancel_plugin_install"));
+            assert_eq!(cancel["args"], json!(["req-vela-0321-cancel"]));
+            peer.answer(cancel_id, Value::Null).await;
+            peer.answer(begin_id, Value::Null).await;
+        };
+        let ((begin_out, cancel_out), ()) = tokio::join!(client_cancel, server_cancel);
+        assert_eq!(begin_out, Ok(Value::Null));
+        assert_eq!(
+            cancel_out,
+            Ok(InstallDecisionReceipt {
+                decision: InstallDecision::Cancel,
+                artifact: "Vela".into(),
+                version: "0.32.1".into(),
+                request_id: "req-vela-0321-cancel".into(),
+                rpc_ack_only: true,
+            })
+        );
+
+        // Confirm flow on the same live session.
+        let client_confirm = async {
+            let begin = session.begin_plugin_install(begin_req.clone());
+            let decide = async {
+                let ticket = session.next_install_prompt().await.expect("confirm prompt ticket");
+                assert_eq!(ticket.request_id(), "req-vela-0321-confirm");
+                assert!(ticket.origin_matched());
+                session
+                    .decide_install_prompt(ticket, InstallDecision::Confirm)
+                    .await
+            };
+            tokio::join!(begin, decide)
+        };
+        let server_confirm = async {
+            let begin = peer.read().await;
+            let begin_id = begin["id"].as_u64().unwrap();
+            assert_eq!(begin["route"], json!("utilities/install_plugin"));
+            peer.send(json!({
+                "type": 5,
+                "event": "loader/add_plugin_install_prompt",
+                "args": ["Vela", "0.32.1", "req-vela-0321-confirm", begin_req.hash, 2],
+            }))
+            .await;
+            let confirm = peer.read().await;
+            let confirm_id = confirm["id"].as_u64().unwrap();
+            assert_eq!(confirm["route"], json!("utilities/confirm_plugin_install"));
+            assert_eq!(confirm["args"], json!(["req-vela-0321-confirm"]));
+            peer.answer(confirm_id, Value::Null).await;
+            peer.answer(begin_id, Value::Null).await;
+        };
+        let ((begin_out, confirm_out), ()) = tokio::join!(client_confirm, server_confirm);
+        assert_eq!(begin_out, Ok(Value::Null));
+        assert_eq!(
+            confirm_out,
+            Ok(InstallDecisionReceipt {
+                decision: InstallDecision::Confirm,
+                artifact: "Vela".into(),
+                version: "0.32.1".into(),
+                request_id: "req-vela-0321-confirm".into(),
+                rpc_ack_only: true,
+            })
+        );
+
+        tokio::join!(session.close(), peer.closed());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn p09b07_install_prompt_rejects_expired_duplicate_wrong_session_and_npu() {
+    run(async {
+        let vela = || Identity {
+            name: "Vela".into(),
+            version: "0.25.1".into(),
+            api_version: 1,
+            root: false,
+        };
+        // Session A: capture a bound ticket, then close A before opening Session B.
+        let (session_a, mut peer_a) = pair_with(vela()).await;
+        peer_a
+            .send(json!({
+                "type": 5,
+                "event": "loader/add_plugin_install_prompt",
+                "args": ["Vela", "0.32.1", "req-session-a", "abcd", 2],
+            }))
+            .await;
+        let foreign_ticket = session_a.next_install_prompt().await.unwrap();
+        tokio::join!(session_a.close(), peer_a.closed());
+
+        // Session B (strict mode by default).
+        let (mut session_b, mut peer_b) = pair_with(vela()).await;
+
+        // 1. Foreign ticket from Session A cannot dispatch on Session B.
+        assert_eq!(
+            session_b
+                .decide_install_prompt(foreign_ticket, InstallDecision::Cancel)
+                .await,
+            Err(Failure::Rejected)
+        );
+        assert!(timeout(Duration::from_millis(60), peer_b.read()).await.is_err());
+
+        // 2. Protected NPU install begin and prompt are unconditionally rejected/ignored.
+        assert_eq!(
+            session_b
+                .begin_plugin_install(InstallBeginRequest {
+                    artifact: NPU.into(),
+                    version: "0.2.0".into(),
+                    download_url: "https://example.invalid/npu.zip".into(),
+                    hash: "deadbeef".into(),
+                    install_type: InstallType::Update,
+                })
+                .await,
+            Err(Failure::Rejected)
+        );
+        peer_b
+            .send(json!({
+                "type": 5,
+                "event": "loader/add_plugin_install_prompt",
+                "args": [NPU, "0.2.0", "req-npu-blocked", "deadbeef", 2],
+            }))
+            .await;
+
+        // 3. Unsolicited prompt in strict mode: Confirm is rejected (unproven),
+        // while explicit Cancel of a live bound ticket still succeeds.
+        peer_b
+            .send(json!({
+                "type": 5,
+                "event": "loader/add_plugin_install_prompt",
+                "args": ["Vela", "0.32.1", "req-strict-unproven", "hash1", 2],
+            }))
+            .await;
+        let strict_ticket = session_b.next_install_prompt().await.unwrap();
+        assert_eq!(strict_ticket.request_id(), "req-strict-unproven");
+        assert!(!strict_ticket.during_rpc());
+        assert!(!strict_ticket.origin_matched());
+        assert_eq!(
+            session_b
+                .decide_install_prompt(strict_ticket, InstallDecision::Confirm)
+                .await,
+            Err(Failure::Rejected)
+        );
+        assert!(timeout(Duration::from_millis(60), peer_b.read()).await.is_err());
+
+        // 4. Expired ticket returns Timeout with zero wire frames.
+        session_b.set_strict_consent(false);
+        peer_b
+            .send(json!({
+                "type": 5,
+                "event": "loader/add_plugin_install_prompt",
+                "args": ["Vela", "0.32.1", "req-expired", "hash2", 2],
+            }))
+            .await;
+        let mut expired_ticket = session_b.next_install_prompt().await.unwrap();
+        expired_ticket.expire_for_test();
+        assert_eq!(
+            session_b
+                .decide_install_prompt(expired_ticket, InstallDecision::Cancel)
+                .await,
+            Err(Failure::Timeout)
+        );
+        assert!(timeout(Duration::from_millis(60), peer_b.read()).await.is_err());
+
+        // 5. Duplicate request_id after settlement is ignored by queue.
+        peer_b
+            .send(json!({
+                "type": 5,
+                "event": "loader/add_plugin_install_prompt",
+                "args": ["Vela", "0.32.1", "req-once", "hash3", 2],
+            }))
+            .await;
+        let once_ticket = session_b.next_install_prompt().await.unwrap();
+        let (settled, ()) = tokio::join!(
+            session_b.decide_install_prompt(once_ticket, InstallDecision::Cancel),
+            async {
+                peer_b.verify(json!([])).await;
+                let msg = peer_b.read().await;
+                assert_eq!(msg["route"], json!("utilities/cancel_plugin_install"));
+                assert_eq!(msg["args"], json!(["req-once"]));
+                peer_b.answer(msg["id"].as_u64().unwrap(), Value::Null).await;
+            }
+        );
+        assert!(settled.is_ok());
+        peer_b
+            .send(json!({
+                "type": 5,
+                "event": "loader/add_plugin_install_prompt",
+                "args": ["Vela", "0.32.1", "req-once", "hash3", 2],
+            }))
+            .await;
+        assert!(timeout(Duration::from_millis(60), session_b.next_install_prompt()).await.is_err());
+
+        tokio::join!(session_b.close(), peer_b.closed());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn qa_agy007_default_mode_timeout_ceilings_and_concurrent_store_rpcs() {
+    run(async {
+        let store = Identity {
+            name: "Armada Store".into(),
+            version: "0.1.0".into(),
+            api_version: 1,
+            root: false,
+        };
+        let (mut session, mut peer) = pair_with(store).await;
+
+        // Verify safe bounded RPC timeout policy across strict and default modes.
+        assert_eq!(session.call_timeout(false), Duration::from_secs(15));
+        assert_eq!(session.call_timeout(true), Duration::from_secs(15));
+        session.set_strict_consent(false);
+        assert_eq!(session.call_timeout(false), Duration::from_secs(60));
+        assert_eq!(session.call_timeout(true), Duration::from_secs(25));
+        assert!(OPEN_TIME >= Duration::from_secs(5) && OPEN_TIME <= Duration::from_secs(10));
+
+        // Concurrent Armada Store calls: slow remote "popular" catalog must not
+        // head-of-line block a fast local "categories" RPC on the same socket.
+        let slow = session.call("get_popular_apps", vec![json!("android")], Approval::Allow);
+        let fast = session.call("get_categories", vec![], Approval::Allow);
+        let server = async {
+            peer.verify(json!([])).await;
+            let first = peer.read().await;
+            let second = peer.read().await;
+            let (popular_id, cat_id) = if first["args"][1] == json!("get_popular_apps") {
+                assert_eq!(second["args"][1], json!("get_categories"));
+                (first["id"].as_u64().unwrap(), second["id"].as_u64().unwrap())
+            } else {
+                assert_eq!(first["args"][1], json!("get_categories"));
+                assert_eq!(second["args"][1], json!("get_popular_apps"));
+                (second["id"].as_u64().unwrap(), first["id"].as_u64().unwrap())
+            };
+            // Reply out-of-order: fast categories resolves before slow remote popular list.
+            peer.answer(cat_id, json!(["popular", "android"])).await;
+            peer.answer(popular_id, json!({"apps": ["fdroid-1"]})).await;
+        };
+        let (slow_res, fast_res, ()) = tokio::join!(slow, fast, server);
+        assert_eq!(fast_res, Ok(json!(["popular", "android"])));
+        assert_eq!(slow_res, Ok(json!({"apps": ["fdroid-1"]})));
+
+        tokio::join!(session.close(), peer.closed());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn qa_agy007_default_mode_single_rpc_timeout_keeps_session_alive_and_acks_late_reply() {
+    run(async {
+        let store = Identity {
+            name: "Armada Store".into(),
+            version: "0.1.0".into(),
+            api_version: 1,
+            root: false,
+        };
+        let (mut session, mut peer) = pair_with(store).await;
+        session.set_strict_consent(false);
+
+        // 1. A slow Store RPC times out cleanly without tearing down the plugin session.
+        let (timed_out, slow_id) = tokio::join!(
+            session.call_with_timeout(
+                "get_popular_apps",
+                vec![json!("fdroid")],
+                Approval::Allow,
+                Duration::from_millis(80),
+            ),
+            async {
+                peer.verify(json!([])).await;
+                let req = peer.read().await;
+                assert_eq!(req["args"], json!(["Armada Store", "get_popular_apps", "fdroid"]));
+                req["id"].as_u64().unwrap()
+            }
+        );
+        assert_eq!(timed_out, Err(Failure::Timeout));
+
+        // 2. Late reply for the timed-out ID is cleanly acknowledged and discarded,
+        // while a fresh call succeeds on the still-healthy session (resetting timeout streak).
+        let (fresh_res, ()) = tokio::join!(
+            session.call("get_installed_apps", vec![], Approval::Allow),
+            async {
+                // Late reply for timed-out slow_id arrives before fresh call completes.
+                peer.send(json!({"type": 1, "id": slow_id, "result": {"stale": true}})).await;
+                let frame1 = peer.read().await;
+                let frame2 = peer.read().await;
+                let fresh_id = if frame1 == acknowledge(slow_id) {
+                    assert_eq!(frame2["args"], json!(["Armada Store", "get_installed_apps"]));
+                    frame2["id"].as_u64().unwrap()
+                } else {
+                    assert_eq!(frame1["args"], json!(["Armada Store", "get_installed_apps"]));
+                    assert_eq!(frame2, acknowledge(slow_id));
+                    frame1["id"].as_u64().unwrap()
+                };
+                peer.answer(fresh_id, json!({"installed": ["demo"]})).await;
+            }
+        );
+        assert_eq!(fresh_res, Ok(json!({"installed": ["demo"]})));
+
+        // 2b. Caller cancellation (dropping an in-flight RPC future in default mode)
+        // keeps the session alive, retires its ID, and acknowledges any late reply.
+        let cancelled_id = {
+            let fut = session.call("get_slow_banner", vec![], Approval::Allow);
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("caller-cancelled rpc should remain pending"),
+                req = peer.read() => {
+                    assert_eq!(req["args"], json!(["Armada Store", "get_slow_banner"]));
+                    req["id"].as_u64().unwrap()
+                }
+            }
+        };
+        let (after_cancel, ()) = tokio::join!(
+            session.call("get_categories", vec![], Approval::Allow),
+            async {
+                peer.send(json!({"type": 1, "id": cancelled_id, "result": {"late": true}})).await;
+                let frame1 = peer.read().await;
+                let frame2 = peer.read().await;
+                let cat_id = if frame1 == acknowledge(cancelled_id) {
+                    assert_eq!(frame2["args"], json!(["Armada Store", "get_categories"]));
+                    frame2["id"].as_u64().unwrap()
+                } else {
+                    assert_eq!(frame1["args"], json!(["Armada Store", "get_categories"]));
+                    assert_eq!(frame2, acknowledge(cancelled_id));
+                    frame1["id"].as_u64().unwrap()
+                };
+                peer.answer(cat_id, json!(["popular"])).await;
+            }
+        );
+        assert_eq!(after_cancel, Ok(json!(["popular"])));
+
+        // 3. Three consecutive RPC timeouts with zero healthy replies trip the
+        // circuit breaker and close the session with Failure::Timeout.
+        for attempt in 0..MAX_CONSECUTIVE_NONFATAL_TIMEOUTS {
+            let (res, ()) = tokio::join!(
+                session.call_with_timeout(
+                    "hung_remote",
+                    vec![json!(attempt)],
+                    Approval::Allow,
+                    Duration::from_millis(50),
+                ),
+                async {
+                    let req = peer.read().await;
+                    assert_eq!(req["args"], json!(["Armada Store", "hung_remote", attempt]));
+                }
+            );
+            assert_eq!(res, Err(Failure::Timeout));
+        }
+        assert!(matches!(session.next_event().await, Err(Failure::Timeout)));
+        peer.closed().await;
+    })
+    .await;
+}
