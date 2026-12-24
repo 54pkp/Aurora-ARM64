@@ -4838,14 +4838,14 @@ mod tb0c_gate_tests {
         assert_eq!(ctx.data(|d| d.get_temp::<u8>(Id::unique("aurora_decky_live_scale_pct"))), Some(130));
         for page in [Page::Tab(Tab::Home), Page::Tab(Tab::Library), Page::Tab(Tab::Store),
             Page::Tab(Tab::Downloads), Page::Tab(Tab::Friends), Page::Game(1), Page::GameManage(1),
-            Page::Settings, Page::Search, Page::Market(MarketTab::BuyOrders),
+            Page::Controller(1), Page::Settings, Page::Search, Page::Market(MarketTab::BuyOrders),
             Page::Embedded("community".into(), None), Page::Embedded("market".into(), None),
             Page::Embedded("inventory".into(), None), Page::Embedded("workshop".into(), None)] {
             bp.stack = vec![page];
             assert_eq!(bp.tb0c_qam_gate_snapshot(&ctx, false), (true, true), "{:?}", bp.page());
             assert_eq!(bp.tb0c_qam_gate_snapshot(&ctx, true), (false, false));
         }
-        for page in [Page::Controller(1), Page::Shots(1, 0), Page::Video(1, 0)] {
+        for page in [Page::Shots(1, 0), Page::Video(1, 0)] {
             bp.stack = vec![page];
             assert_eq!(bp.tb0c_qam_gate_snapshot(&ctx, false), (false, true), "{:?}", bp.page());
         }
