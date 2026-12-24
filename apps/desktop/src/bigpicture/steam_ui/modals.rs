@@ -115,9 +115,15 @@ pub(super) fn paint_flat_context_gap(p: &Painter, rect: Rect) {
 pub(super) fn flat_context_shell(
     ui: &Ui, screen: Rect, scrim: Rect, card: Rect, extent: f32,
 ) -> primitives::SpModalChrome {
+    flat_context_shell_with_scrim(ui, screen, scrim, card, extent, 188.0)
+}
+
+fn flat_context_shell_with_scrim(
+    ui: &Ui, screen: Rect, scrim: Rect, card: Rect, extent: f32, scrim_alpha: f32,
+) -> primitives::SpModalChrome {
     let p = ui.painter().with_clip_rect(screen);
     let opacity = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
-    p.rect_filled(scrim, CornerRadius::ZERO, Color32::from_black_alpha((188.0 * opacity).round() as u8));
+    p.rect_filled(scrim, CornerRadius::ZERO, Color32::from_black_alpha((scrim_alpha * opacity).round() as u8));
     p.rect_filled(card, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
     let inside = card.intersect(screen);
     let strips = [
@@ -428,9 +434,8 @@ fn draw_context_menu_modal(
         return (None, false);
     }
     let external_title = launcher_scale.is_some() && screen.height() >= 152.0 * page_scale;
-    // The Home page intentionally scales its own chrome and carousel down.
-    // Its launcher Power menu uses the normal picture scale, but its scrim
-    // still starts below the actual current page chrome.
+    // The launcher Power card uses the normal picture scale and stays below
+    // Home's chrome. QA44 D01 measures the scrim and card viewport separately.
     let s = if external_title {
         primitives::sanitize_scale(launcher_scale.unwrap_or(page_scale))
     } else {
@@ -460,7 +465,16 @@ fn draw_context_menu_modal(
     let card = flat.map_or_else(|| centered_card(screen, card_w, card_h, s), |list| list.centered(flat_bounds, card_h));
 
     let chrome = if external_title {
-        flat_context_shell(ui, screen, flat_bounds, card, extent)
+        let high_contrast = ui.ctx().data(|d| {
+            d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+        });
+        if high_contrast {
+            flat_context_shell(ui, screen, flat_bounds, card, extent)
+        } else {
+            // Only the evidenced launcher Power branch gets the D01 full
+            // viewport 85% dim. This egui fallback does not sample/blur.
+            flat_context_shell_with_scrim(ui, screen, screen, card, extent, 0.85 * 255.0)
+        }
     } else {
         primitives::sp_modal_shell(ui, screen, card, extent, None, s)
     };
@@ -1845,7 +1859,7 @@ mod tests {
     }
 
     #[test]
-    fn w16_launcher_power_uses_picture_scale_and_keeps_home_chrome_clear() {
+    fn d01_launcher_power_keeps_card_geometry_and_dims_full_viewport() {
         let ctx = egui::Context::default();
         let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1020.0));
         let page_scale = 1.5;
@@ -1866,6 +1880,16 @@ mod tests {
             let row = ui.ctx().read_response(power_row_id(PowerAction::Sleep)).unwrap().rect;
             assert!((row.width() - CONFIRM_CARD_WIDTH * 1.8).abs() < 1e-3);
             assert!((row.height() - 86.4).abs() < 1e-3);
+        });
+        out.textures_delta.clear();
+        assert!(flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
+            if r.fill == Color32::from_black_alpha(217) && r.rect == viewport)));
+        assert!(!flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
+            if r.fill == Color32::from_black_alpha(188))));
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            assert_eq!(draw_power_modal(ui, &mut focus, &mut scroll, viewport, page_scale, picture_scale, 1.0, 0.0, true, &model), (None, false));
         });
         out.textures_delta.clear();
         assert!(flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Rect(r)

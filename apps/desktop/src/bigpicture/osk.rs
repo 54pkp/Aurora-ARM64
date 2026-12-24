@@ -2318,6 +2318,30 @@ fn aurora_default_pinyin_hint(local_draft: bool, go_label: &str, swap_ab: bool) 
     }
 }
 
+// QA46 D03: the louvers beside the centered keyboard are a separate black
+// 70% dock band. Paint only the exposed sides in the no-blur fallback so a
+// user's shell-opacity setting is not darkened twice. The edge wash and hit
+// region are unchanged. This is alpha blending, not a backdrop blur.
+fn paint_steam_launcher_osk_gutters(p: &Painter, screen: Rect, panel: Rect) {
+    if !screen.is_finite() || !panel.is_finite() {
+        return;
+    }
+    let panel = panel.intersect(screen);
+    if !panel.is_positive() {
+        return;
+    }
+    let clip = p.clip_rect().intersect(screen);
+    if !clip.is_positive() {
+        return;
+    }
+    for (left, right) in [(screen.left(), panel.left()), (panel.right(), screen.right())] {
+        let gutter = Rect::from_min_max(pos2(left, panel.top()), pos2(right, panel.bottom()));
+        if gutter.intersect(clip).is_positive() {
+            p.with_clip_rect(clip).rect_filled(gutter, 0.0, Color32::from_black_alpha(179));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_panel(
     state: &mut OskState,
@@ -2357,6 +2381,14 @@ fn draw_panel(
     let osk_colors = OskSkinColors::for_preset(preset);
     let custom_palette = preset != OskThemePreset::default();
     if steam_skin {
+        let high_contrast = ui.ctx().data(|d| {
+            d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+        });
+        if !custom_palette && !state.cancel_owner && !high_contrast
+            && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+        {
+            paint_steam_launcher_osk_gutters(&p, screen, panel);
+        }
         let mut backdrop_colors = osk_colors;
         backdrop_colors.shell_bg = apply_panel_opacity(osk_colors.shell_bg, state);
         steam_skin_osk::paint_osk_overlay_backdrop(&p, screen, panel, s, &backdrop_colors, dock_top);
@@ -6862,6 +6894,33 @@ mod tests {
         let legacy = egui::Context::default();
         assert_eq!(overlay_height_for_ctx(&legacy, screen, 0.9, &state),
                    overlay_metrics(screen, 0.9, &state).0);
+    }
+
+    #[test]
+    fn d03_launcher_backdrop_gutters_are_paint_only_and_track_either_dock() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(12.0, 20.0), vec2(1354.0, 762.0));
+        for dock_top in [false, true] {
+            let y = if dock_top { screen.top() - 25.0 } else { screen.bottom() - 214.0 };
+            let panel = Rect::from_min_size(pos2(47.0, y), vec2(1284.0, 239.0));
+            let visible = panel.intersect(screen);
+            let left = Rect::from_min_max(pos2(screen.left(), visible.top()), pos2(visible.left(), visible.bottom()));
+            let right = Rect::from_min_max(pos2(visible.right(), visible.top()), pos2(screen.right(), visible.bottom()));
+            let clip = Rect::from_min_max(screen.min, pos2(screen.right() - 8.0, screen.bottom()));
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(clip);
+                paint_steam_launcher_osk_gutters(&p, screen, panel);
+                // At a width with no exposed sides, there is nothing to tint.
+                paint_steam_launcher_osk_gutters(&p, screen, screen);
+            });
+            let gutters: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == Color32::from_black_alpha(179) => {
+                    Some((r.rect, s.clip_rect))
+                }
+                _ => None,
+            }).collect();
+            assert_eq!(gutters, vec![(left, clip), (right, clip)]);
+        }
     }
 
     #[test]
