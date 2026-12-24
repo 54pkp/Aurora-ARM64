@@ -1148,6 +1148,22 @@ impl WalletQuoteTrace {
         }
     }
 
+    // Called only after a successful, endpoint-checked listing response.
+    // None permits Market Home; an unrecognized or incomplete scan is not
+    // evidence of absence and must not be replaced by another page's wallet.
+    fn listing_rates(&mut self, body: &str) -> Option<WalletRates> {
+        if !self.authenticated {
+            return Some(Err(WalletFeeReject::Unauthenticated));
+        }
+        self.listing.read_rates(body).or_else(|| {
+            let scanned_absence = self.listing.evidence.html_structure.as_ref().is_some_and(|scan| {
+                scan.scan_complete && !scan.limit_reached && scan.legacy_candidates == 0
+                    && matches!(scan.shape, WalletProbeShape::NoKnownObject | WalletProbeShape::OnlyReferenceOrInert)
+            });
+            (!scanned_absence).then_some(Err(WalletFeeReject::WalletAssignmentUnavailable))
+        })
+    }
+
     fn finish(self, source: WalletQuoteSource, rates: WalletRates, currency: i32) -> Option<model::fees::Rules> {
         let currency_match = rates.as_ref().ok().map(|(wallet_currency, _)| *wallet_currency == currency);
         let rules = quote_wallet_rules(rates, currency, self.authenticated);
@@ -1179,10 +1195,8 @@ async fn listing_page(http: &reqwest::Client, app: AppId, hash_name: &str, quote
     let Ok(body) = community_page(http, &listing_url(app, hash_name), true, Some(&mut quote.listing)).await else {
         return Page { name_id: None, rules: Err(WalletFeeReject::ListingPageUnavailable), rules_from: Listing, book: None, history: None };
     };
-    let (rules_from, rules) = if !quote.authenticated {
-        (Listing, Err(WalletFeeReject::Unauthenticated))
-    } else if let Some(rates) = quote.listing.read_rates(&body) {
-        // A present listing wallet is authoritative even when its rates fail validation.
+    let (rules_from, rules) = if let Some(rates) = quote.listing_rates(&body) {
+        // A wallet or ambiguous listing is authoritative even on rejection.
         (Listing, rates)
     } else {
         // Only the authenticated wallet can supply fee rules; never synthesize them.
@@ -2968,6 +2982,47 @@ mod tests {
         wallet["currencyid"] = serde_json::json!("2001");
         let conflict = format!("<script>var g_rgWalletInfo = {wallet};</script>");
         assert_eq!(super::checked_wallet_rates(&conflict).err(), Some(ConflictingCurrency));
+    }
+
+    #[test]
+    fn n0708_listing_fallback_requires_complete_benign_absence() {
+        use super::{WalletFeeReject::*, WalletQuoteTrace};
+        for body in ["<p>ordinary listing</p>", "<p>inert g_rgWalletInfo text</p>"] {
+            assert!(WalletQuoteTrace::new(true).listing_rates(body).is_none());
+        }
+
+        let oversized = format!("<p>{}</p>", "x".repeat(super::WALLET_PROBE_BODY_LIMIT));
+        let unrecognized = format!(
+            r#"<script type="application/json">{{"other":{}}}</script>"#,
+            w42d_wallet_fixture()
+        );
+        for body in [
+            "<SCRIPT>const incomplete = true;",
+            "<script>var g_rgWalletInfo = {invalid};</script>",
+            unrecognized.as_str(),
+            oversized.as_str(),
+        ] {
+            assert_eq!(
+                WalletQuoteTrace::new(true).listing_rates(body).and_then(Result::err),
+                Some(WalletAssignmentUnavailable)
+            );
+        }
+        assert_eq!(
+            WalletQuoteTrace::new(false).listing_rates("<p>ordinary listing</p>").and_then(Result::err),
+            Some(Unauthenticated)
+        );
+
+        let mut wallet = w42d_wallet_fixture();
+        wallet["wallet_fee"] = serde_json::json!(false);
+        let disabled = format!("<script>var g_rgWalletInfo = {wallet};</script>");
+        assert_eq!(
+            WalletQuoteTrace::new(true).listing_rates(&disabled).and_then(Result::err),
+            Some(FeesDisabled)
+        );
+        wallet["wallet_fee"] = serde_json::json!(true);
+        let valid = format!("<script>var g_rgWalletInfo = {wallet};</script>");
+        let rates = WalletQuoteTrace::new(true).listing_rates(&valid).expect("use the listing wallet");
+        assert_eq!(super::quote_wallet_rules(rates, 1, true).err(), Some(QuoteCurrencyMismatch));
     }
 
     #[test]
