@@ -52,6 +52,7 @@ pub enum Scene {
     DetailChrome,
     SettingsChrome,
     SettingsDisplayColorEntry,
+    SettingsInternetPeer,
     HomeMainMenu,
 }
 
@@ -75,7 +76,9 @@ impl Scene {
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
-        if name == Self::SettingsDisplayColorEntry.name() {
+        if name == Self::SettingsInternetPeer.name() {
+            Some(Self::SettingsInternetPeer)
+        } else if name == Self::SettingsDisplayColorEntry.name() {
             Some(Self::SettingsDisplayColorEntry)
         } else {
             Self::ALL.into_iter().find(|scene| scene.name() == name)
@@ -99,6 +102,7 @@ impl Scene {
             Self::DetailChrome => "detail-chrome",
             Self::SettingsChrome => "settings-chrome",
             Self::SettingsDisplayColorEntry => "settings-display-color-entry",
+            Self::SettingsInternetPeer => "settings-internet-peer",
             Self::HomeMainMenu => "home-main-menu",
         }
     }
@@ -113,6 +117,10 @@ impl Scene {
         presentation: FixturePresentation,
         settings: Option<&settings_capture::SettingsCapture>,
     ) {
+        if self == Self::SettingsInternetPeer {
+            if let Some(peer) = canvas.internet_peer { peer.paint(p, screen, language); }
+            return; // narrow scrolled rows and selected category only
+        }
         if self == Self::SettingsDisplayColorEntry {
             if let Some(entry) = canvas.display_color_entry {
                 entry.paint(p, screen, language);

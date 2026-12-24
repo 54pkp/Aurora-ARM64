@@ -15,7 +15,7 @@ usage: aurora-steam-ui-headless OUTPUT.png
 All outputs must be fresh. --texture overrides only home-recents-textured.
 Fixture settings-chrome and --all require AURORA_HEADLESS_CAPTURE_LAYOUT_DIR.
 Optional recorded state: AURORA_HEADLESS_SETTINGS_STATE_FILE (anonymous .settings-state.json).
-Opt-in settings-display-color-entry (narrow parent ROI, not --all): AURORA_HEADLESS_DISPLAY_COLOR_STATE_FILE.";
+Opt-in settings-display-color-entry (narrow parent ROI, not --all): AURORA_HEADLESS_DISPLAY_COLOR_STATE_FILE.\nOpt-in settings-internet-peer (anonymous scrolled rows, not --all): AURORA_HEADLESS_INTERNET_PEER_STATE_FILE.";
 
 enum Assets {
     Synthetic,
@@ -78,6 +78,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("{}", scene.name());
         }
         println!("{}", Scene::SettingsDisplayColorEntry.name());
+        println!("{}", Scene::SettingsInternetPeer.name());
         return Ok(());
     }
     let (scene, output, assets) = match args.as_slice() {
@@ -97,7 +98,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         _ => return Err(USAGE.into()),
     };
     let settings_state = env::var_os("AURORA_HEADLESS_SETTINGS_STATE_FILE");
-    let viewport = if scene == Some(Scene::SettingsDisplayColorEntry) {
+    let viewport = if scene == Some(Scene::SettingsInternetPeer) {
+        if !matches!(&assets, Assets::Directory(_)) { return Err("Internet peer requires --fixture-dir".into()); }
+        let dir = env::var_os("AURORA_HEADLESS_CAPTURE_LAYOUT_DIR").ok_or("Internet peer layout directory required")?;
+        let state = env::var_os("AURORA_HEADLESS_INTERNET_PEER_STATE_FILE").ok_or("explicit anonymous Internet peer state required")?;
+        let measured = CaptureViewport::read_internet_peer(Path::new(&dir), Path::new(&state))?;
+        println!("verified measured scrolled anonymous Internet peer ROI only, DPR={}", measured.dpr());
+        Some(measured)
+    } else if scene == Some(Scene::SettingsDisplayColorEntry) {
         if !matches!(&assets, Assets::Directory(_)) {
             return Err("Display color entry requires --fixture-dir".into());
         }

@@ -21,6 +21,8 @@ pub struct CaptureViewport {
     #[serde(skip)]
     pub(crate) display_color_entry:
         Option<crate::scene::display_color_capture::DisplayColorCapture>,
+    #[serde(skip)]
+    pub(crate) internet_peer: Option<crate::scene::settings_capture::peer::PeerCapture>,
 }
 
 impl CaptureViewport {
@@ -32,6 +34,7 @@ impl CaptureViewport {
         dpr: 1.42,
         settings: None,
         display_color_entry: None,
+        internet_peer: None,
     };
 
     /// Verify the four known same-display captures before rendering. Read
@@ -90,6 +93,21 @@ impl CaptureViewport {
                 viewport.dpr,
             )?,
         );
+        Ok(viewport)
+    }
+
+    /// Independent narrow scrolled peer capture, not the frozen default.
+    pub fn read_internet_peer(root: &Path, state: &Path) -> Result<Self, Box<dyn Error>> {
+        let root = root.canonicalize()?;
+        let layout = root.join("settings.internet.scrolled1.layout.json").canonicalize()?;
+        if layout.parent() != Some(root.as_path()) {
+            return Err("Internet peer layout must remain inside the reference root".into());
+        }
+        let bytes = Self::read_sidecar(&layout)?;
+        let mut viewport = Self::from_sidecar(&bytes)?;
+        viewport.internet_peer = Some(crate::scene::settings_capture::peer::PeerCapture::read_state(
+            &bytes, state, viewport.width, viewport.height, viewport.dpr,
+        )?);
         Ok(viewport)
     }
 

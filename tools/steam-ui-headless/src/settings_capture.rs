@@ -12,6 +12,9 @@ use serde::Deserialize;
 #[path = "../../../crates/ui/src/icons.rs"]
 mod icons;
 
+#[path = "settings_peer_capture.rs"]
+pub(crate) mod peer;
+
 // "settings.internet.default" PageListColumn order. Catalog and icons are
 // installed product assets; neither arbitrary DOM text nor CSS is rendered.
 const CATEGORIES: [(&str, &str); 17] = [

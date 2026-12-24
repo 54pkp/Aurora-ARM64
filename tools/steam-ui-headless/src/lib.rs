@@ -35,6 +35,7 @@ pub(crate) struct CaptureCanvas {
     pub(crate) chrome_scale: f32,
     pub(crate) footer_css: Option<f32>,
     pub(crate) display_color_entry: Option<scene::display_color_capture::DisplayColorCapture>,
+    pub(crate) internet_peer: Option<scene::settings_capture::peer::PeerCapture>,
 }
 
 impl CaptureCanvas {
@@ -52,6 +53,7 @@ impl CaptureCanvas {
                 chrome_scale: 1.0,
                 footer_css: Some(41.5),
                 display_color_entry: viewport.display_color_entry,
+                internet_peer: viewport.internet_peer,
             }
         } else {
             // Keep the independent pre-reference smoke geometry.
@@ -60,6 +62,7 @@ impl CaptureCanvas {
                 chrome_scale: HEIGHT as f32 / 720.0,
                 footer_css: None,
                 display_color_entry: None,
+                internet_peer: None,
             }
         }
     }
@@ -124,6 +127,11 @@ impl RenderOnly {
         scene: Option<Scene>,
         viewport: Option<&CaptureViewport>,
     ) -> Result<(), &'static str> {
+        if scene == Some(Scene::SettingsInternetPeer)
+            && !viewport.is_some_and(|v| v.internet_peer.is_some())
+        {
+            return Err("Internet peer requires separate measured layout and anonymous state");
+        }
         if scene == Some(Scene::SettingsDisplayColorEntry)
             && !viewport.is_some_and(|v| v.display_color_entry.is_some())
         {
@@ -204,6 +212,9 @@ impl RenderOnly {
             .then(FixtureTexture::synthetic);
         let textures = synthetic.as_ref().map_or(textures, std::slice::from_ref);
         let reference = fonts.is_some() && scene != Scene::HomeFooterWash;
+        if scene == Scene::SettingsInternetPeer && !reference {
+            return Err("Internet peer requires an explicit measured fixture");
+        }
         if scene == Scene::SettingsDisplayColorEntry && !reference {
             return Err("Display color entry requires an explicit measured fixture");
         }
@@ -453,6 +464,16 @@ mod tests {
         let gate = RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap();
         let scene = Scene::SettingsDisplayColorEntry;
         assert_eq!(Scene::from_name("settings-display-color-entry"), Some(scene));
+        assert!(!Scene::ALL.contains(&scene));
+        assert!(gate.capture(scene).is_err());
+        assert!(gate.validate_fixture_request(Some(scene), Some(&CaptureViewport::ODIN_1080P)).is_err());
+    }
+
+    #[test]
+    fn internet_peer_is_explicit_and_never_emits_unverified_smoke() {
+        let gate = RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap();
+        let scene = Scene::SettingsInternetPeer;
+        assert_eq!(Scene::from_name("settings-internet-peer"), Some(scene));
         assert!(!Scene::ALL.contains(&scene));
         assert!(gate.capture(scene).is_err());
         assert!(gate.validate_fixture_request(Some(scene), Some(&CaptureViewport::ODIN_1080P)).is_err());

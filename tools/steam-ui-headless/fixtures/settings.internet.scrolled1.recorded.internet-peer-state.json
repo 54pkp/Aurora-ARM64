@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "source": "recorded_scrolled_peer_visuals",
+  "scene": "settings.internet.scrolled1",
+  "locale": "zh-CN",
+  "viewport": {
+    "width": 1353,
+    "height": 761,
+    "dpr": 1.42
+  },
+  "selected_category": "internet_unfocused",
+  "wifi_appearance": "unknown",
+  "connection": "unknown",
+  "selected_row": "unknown",
+  "complete_peer_rows": 10,
+  "peer_visual": {
+    "label": "hidden",
+    "connection": "unknown",
+    "security_glyph": "neutral",
+    "signal_glyph": "unknown"
+  }
+}
