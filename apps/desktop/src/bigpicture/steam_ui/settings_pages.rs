@@ -1118,10 +1118,39 @@ mod row_renderer {
                             continue;
                         }
                         if controller_inventory && index == 0 {
-                            let title = steam_controller_heading_rect(pos2(x, y), width, control_scale, false);
-                            paint_steam_controller_heading(&q, title, &label,
-                                Some((&value, field_note_font.clone())), control_scale);
-                            y = title.bottom() + row_gap;
+                            if calibrated {
+                                let title = settings_paint::section_subheader_rect(pos2(x, y), width, control_scale, true);
+                                let title_rect = if value.is_empty() {
+                                    title
+                                } else {
+                                    Rect::from_min_max(title.min, pos2(title.left() + title.width() * 0.8, title.bottom()))
+                                };
+                                settings_paint::paint_section_subheader(
+                                    &q,
+                                    title_rect,
+                                    &label,
+                                    w::font_medium(16.0 * control_scale),
+                                    control_scale,
+                                );
+                                if !value.is_empty() {
+                                    let cy = title.center().y - 0.5 * control_scale;
+                                    paint::line(
+                                        &q,
+                                        pos2(title.right(), cy),
+                                        Align2::RIGHT_CENTER,
+                                        &value,
+                                        field_note_font.clone(),
+                                        steam_skin_settings::COLOR_SETTING_SECONDARY,
+                                        title.width() * 0.18,
+                                    );
+                                }
+                                y = title.bottom();
+                            } else {
+                                let title = steam_controller_heading_rect(pos2(x, y), width, control_scale, false);
+                                paint_steam_controller_heading(&q, title, &label,
+                                    Some((&value, field_note_font.clone())), control_scale);
+                                y = title.bottom() + row_gap;
+                            }
                             continue;
                         }
                         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1542,14 +1571,18 @@ mod row_renderer {
                             || (!gap18_inventory && steam_controller_advanced_heading(controller_inventory, &key)) {
                             // Advance the normal scroll cursor before registering the
                             // original action, never adding a focus stop or a second button.
-                            let heading = if gap18_inventory {
-                                steam_controller_heading_rect(pos2(x, y), width, control_scale, true)
+                            if calibrated {
+                                paint_calibrated_subheader(&mut y, t!("Advanced Settings"), false);
                             } else {
-                                steam_controller_advanced_heading_rect(pos2(x, y), width, control_scale, visible_controller_cards)
-                            };
-                            paint_steam_controller_heading(&q, heading, t!("Advanced Settings"),
-                                None, control_scale);
-                            y = heading.bottom();
+                                let heading = if gap18_inventory {
+                                    steam_controller_heading_rect(pos2(x, y), width, control_scale, true)
+                                } else {
+                                    steam_controller_advanced_heading_rect(pos2(x, y), width, control_scale, visible_controller_cards)
+                                };
+                                paint_steam_controller_heading(&q, heading, t!("Advanced Settings"),
+                                    None, control_scale);
+                                y = heading.bottom();
+                            }
                         }
                         let affordance: Option<(&str, &str)> = if controller_inventory && reference.is_some() && key == HUB_ENTRY {
                             // The real global route previews templates; do not promise a desktop editor.
