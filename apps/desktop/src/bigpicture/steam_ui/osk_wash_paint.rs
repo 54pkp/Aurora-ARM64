@@ -90,7 +90,7 @@ pub(crate) fn steam_osk_single_css_scale(
         return s;
     }
     let unit = (screen.width() / 1920.0).min(screen.height() / 1080.0);
-    let reference_css = (unit * OSK_REFERENCE_DPR).max(pixels_per_point.recip());
+    let reference_css = (unit * OSK_REFERENCE_DPR).max(1.0);
     s.min(reference_css)
 }
 
@@ -151,8 +151,8 @@ pub(crate) fn layout_steam_osk_panel(
         SteamOskPanelMode::Standard | SteamOskPanelMode::Emoji => (None, inner_rect.top()),
     };
 
-    let cap_inset_l = 2.5 * s;
-    let cap_inset_r = 0.5 * s;
+    let cap_inset_l = 3.0 * s;
+    let cap_inset_r = 0.0 * s;
     let cap_inset_t = 1.75 * s;
     let cap_w = (inner_w - cap_inset_l - cap_inset_r).max(0.0);
     let rows = std::array::from_fn(|i| {

@@ -35,24 +35,6 @@ pub(crate) const EMOJI_TAB_ACTIVE_BG: Color32 = Color32::from_rgb(0x3d, 0x44, 0x
 pub(crate) const EMOJI_TAB_IDLE_BG: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
 pub(crate) const EMOJI_TAB_SEPARATOR_BG: Color32 = Color32::BLACK;
 
-/// 13 local, account-free Emoji category tabs (4 Steam + 9 Unicode Emoji) matching
-/// the 14-slot (`4 + divider + 9`) top strip in `tb1d3.osk.emoji.png`.
-pub(crate) const STEAM_EMOJI_CATEGORIES: [(&str, &str); EMOJI_CATEGORY_COUNT] = [
-    ("🕒", "Rec"),
-    ("💬", "Emote"),
-    ("🏷", "Stick"),
-    ("✨", "Fx"),
-    ("🕘", "Freq"),
-    ("😀", "Face"),
-    ("🧑", "Ppl"),
-    ("🐻", "Anim"),
-    ("🍉", "Food"),
-    ("📍", "Trvl"),
-    ("🎈", "Act"),
-    ("&", "Sym"),
-    ("⚑", "Flag"),
-];
-
 /// Shared SteamOS OSK keycap action alignment (`osk.default.layout.json` & `tb1d3.osk.*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SteamOskActionPlacement {
@@ -109,7 +91,7 @@ pub(crate) fn steam_osk_label_anchor(
 ) -> (Pos2, Align2, Rect) {
     let s = if scale.is_finite() && scale > 0.0 { scale.clamp(0.5, 3.0) } else { 1.0 };
     let pad_x = 8.0 * s;
-    let pad_b = 6.0 * s;
+    let pad_b = 7.25 * s;
     let badge_reserve = if has_badge { 28.0 * s } else { 0.0 };
     match placement {
         SteamOskActionPlacement::LeftModifier => {
@@ -125,7 +107,7 @@ pub(crate) fn steam_osk_label_anchor(
         SteamOskActionPlacement::Spacebar => {
             let min_x = (rect.left() + badge_reserve).min(rect.right());
             let clip = Rect::from_min_max(pos2(min_x, rect.top()), rect.max);
-            (rect.center(), Align2::CENTER_CENTER, clip)
+            (pos2(rect.center().x, rect.center().y - 0.7 * s), Align2::CENTER_CENTER, clip)
         }
         SteamOskActionPlacement::Centered => {
             let min_x = (rect.left() + badge_reserve).min(rect.right());
@@ -149,43 +131,51 @@ pub(crate) fn paint_steam_osk_utility_icon(
     }
     let s = if scale.is_finite() && scale > 0.0 { scale.clamp(0.5, 3.0) } else { 1.0 };
     let c = rect.center();
-    let stroke = egui::Stroke::new((1.6 * s).max(1.2), ink);
     match icon {
         SteamOskUtilityIcon::Emoji => {
-            let r = (10.5 * s).min(rect.height() * 0.34);
+            let r = (9.6 * s).min(rect.height() * 0.34);
             p.circle_filled(c, r, ink);
             let hole = if ink == Color32::WHITE { Color32::BLACK } else { Color32::WHITE };
-            p.circle_filled(c + vec2(-r * 0.34, -r * 0.16), (1.7 * s).max(1.2), hole);
-            p.circle_filled(c + vec2(r * 0.34, -r * 0.16), (1.7 * s).max(1.2), hole);
-            let smile_pts: Vec<Pos2> = (0..=8).map(|i| {
-                let t = std::f32::consts::PI * (0.18 + 0.64 * (i as f32 / 8.0));
-                c + vec2(t.cos() * r * 0.52, t.sin() * r * 0.46 + r * 0.04)
-            }).collect();
-            p.add(egui::Shape::line(smile_pts, egui::Stroke::new((1.7 * s).max(1.2), hole)));
+            p.circle_filled(c + vec2(-r * 0.35, -r * 0.20), (1.75 * s).max(1.2), hole);
+            p.circle_filled(c + vec2(r * 0.35, -r * 0.20), (1.75 * s).max(1.2), hole);
+            // Filled D-shaped happy mouth matching SteamOS Emoji glyph
+            let mut mouth = Vec::with_capacity(14);
+            let my = c.y + r * 0.14;
+            let mw = r * 0.50;
+            let mh = r * 0.40;
+            mouth.push(pos2(c.x - mw, my));
+            mouth.push(pos2(c.x + mw, my));
+            for i in 1..10 {
+                let a = std::f32::consts::PI * (i as f32 / 10.0);
+                mouth.push(pos2(c.x + a.cos() * mw, my + a.sin() * mh));
+            }
+            p.add(egui::Shape::convex_polygon(mouth, hole, egui::Stroke::NONE));
         }
         SteamOskUtilityIcon::Globe => {
-            let r = (10.5 * s).min(rect.height() * 0.34);
-            p.circle_stroke(c, r, stroke);
-            // Vertical meridian ellipse + center line
-            let merid_l: Vec<Pos2> = (0..=12).map(|i| {
-                let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / 12.0);
-                c + vec2(-a.cos() * r * 0.48, a.sin() * r)
+            // Exact 20x20 CSS SteamOS Globe: circle_stroke centerline radius 7.75 + 2.4 stroke = 17.9..20 CSS.
+            let r = (7.75 * s).min(rect.height() * 0.30);
+            let outer_w = (2.4 * s).max(1.5);
+            let inner_w = (2.1 * s).max(1.3);
+            p.circle_stroke(c, r, egui::Stroke::new(outer_w, ink));
+            let merid_l: Vec<Pos2> = (0..=14).map(|i| {
+                let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / 14.0);
+                c + vec2(-a.cos() * r * 0.42, a.sin() * r)
             }).collect();
-            let merid_r: Vec<Pos2> = (0..=12).map(|i| {
-                let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / 12.0);
-                c + vec2(a.cos() * r * 0.48, a.sin() * r)
+            let merid_r: Vec<Pos2> = (0..=14).map(|i| {
+                let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / 14.0);
+                c + vec2(a.cos() * r * 0.42, a.sin() * r)
             }).collect();
-            p.add(egui::Shape::line(merid_l, egui::Stroke::new((1.3 * s).max(1.0), ink)));
-            p.add(egui::Shape::line(merid_r, egui::Stroke::new((1.3 * s).max(1.0), ink)));
-            p.line_segment([c + vec2(-r, 0.0), c + vec2(r, 0.0)], egui::Stroke::new((1.3 * s).max(1.0), ink));
-            let y_lat = r * 0.46;
-            let x_lat = (r * r - y_lat * y_lat).max(0.0).sqrt();
-            p.line_segment([c + vec2(-x_lat, -y_lat), c + vec2(x_lat, -y_lat)], egui::Stroke::new((1.2 * s).max(1.0), ink));
-            p.line_segment([c + vec2(-x_lat, y_lat), c + vec2(x_lat, y_lat)], egui::Stroke::new((1.2 * s).max(1.0), ink));
+            p.add(egui::Shape::line(merid_l, egui::Stroke::new(inner_w, ink)));
+            p.add(egui::Shape::line(merid_r, egui::Stroke::new(inner_w, ink)));
+            p.rect_filled(
+                Rect::from_center_size(c, vec2((r + outer_w * 0.42) * 2.0, (2.4 * s).max(1.5))),
+                CornerRadius::ZERO,
+                ink,
+            );
         }
         SteamOskUtilityIcon::ArrowsUpLeft { shift_only } => {
-            let tri_w = 5.5 * s;
-            let tri_h = 4.5 * s;
+            let tri_w = 5.0 * s;
+            let tri_h = 4.2 * s;
             if shift_only {
                 let cy = c.y;
                 p.add(egui::Shape::convex_polygon(
@@ -193,22 +183,24 @@ pub(crate) fn paint_steam_osk_utility_icon(
                     ink, egui::Stroke::NONE,
                 ));
             } else {
-                let up_y = rect.top() + rect.height() * 0.27;
+                let up_y = rect.top() + rect.height() * 0.23;
                 let sub_ink = Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), STEAM_OSK_SHIFT_LABEL_ALPHA);
                 p.add(egui::Shape::convex_polygon(
                     vec![pos2(c.x, up_y - tri_h * 0.55), pos2(c.x - tri_w * 0.85, up_y + tri_h * 0.55), pos2(c.x + tri_w * 0.85, up_y + tri_h * 0.55)],
                     sub_ink, egui::Stroke::NONE,
                 ));
                 let lo_y = rect.top() + rect.height() * 0.72;
+                let lw = 5.2 * s;
+                let lh = 3.8 * s;
                 p.add(egui::Shape::convex_polygon(
-                    vec![pos2(c.x - tri_h * 0.7, lo_y), pos2(c.x + tri_h * 0.6, lo_y - tri_w * 0.85), pos2(c.x + tri_h * 0.6, lo_y + tri_w * 0.85)],
+                    vec![pos2(c.x - lh, lo_y), pos2(c.x + lh * 0.7, lo_y - lw), pos2(c.x + lh * 0.7, lo_y + lw)],
                     ink, egui::Stroke::NONE,
                 ));
             }
         }
         SteamOskUtilityIcon::ArrowsDownRight { shift_only } => {
-            let tri_w = 5.5 * s;
-            let tri_h = 4.5 * s;
+            let tri_w = 5.0 * s;
+            let tri_h = 4.2 * s;
             if shift_only {
                 let cy = c.y;
                 p.add(egui::Shape::convex_polygon(
@@ -216,36 +208,40 @@ pub(crate) fn paint_steam_osk_utility_icon(
                     ink, egui::Stroke::NONE,
                 ));
             } else {
-                let up_y = rect.top() + rect.height() * 0.27;
+                let up_y = rect.top() + rect.height() * 0.23;
                 let sub_ink = Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), STEAM_OSK_SHIFT_LABEL_ALPHA);
                 p.add(egui::Shape::convex_polygon(
                     vec![pos2(c.x, up_y + tri_h * 0.55), pos2(c.x - tri_w * 0.85, up_y - tri_h * 0.55), pos2(c.x + tri_w * 0.85, up_y - tri_h * 0.55)],
                     sub_ink, egui::Stroke::NONE,
                 ));
                 let lo_y = rect.top() + rect.height() * 0.72;
+                let lw = 5.2 * s;
+                let lh = 3.8 * s;
                 p.add(egui::Shape::convex_polygon(
-                    vec![pos2(c.x + tri_h * 0.7, lo_y), pos2(c.x - tri_h * 0.6, lo_y - tri_w * 0.85), pos2(c.x - tri_h * 0.6, lo_y + tri_w * 0.85)],
+                    vec![pos2(c.x + lh, lo_y), pos2(c.x - lh * 0.7, lo_y - lw), pos2(c.x - lh * 0.7, lo_y + lw)],
                     ink, egui::Stroke::NONE,
                 ));
             }
         }
         SteamOskUtilityIcon::DismissKeyboard => {
-            let kb = Rect::from_center_size(c - vec2(0.0, 2.5 * s), vec2(20.0 * s, 12.0 * s));
-            p.rect_filled(kb, CornerRadius::same((1.5 * s).max(1.0) as u8), ink);
+            // Exact 21.0 x 11.2 CSS sharp-cornered miniature keyboard + 3 rows of key cutouts + down triangle.
+            let kb = Rect::from_center_size(c - vec2(0.0, 2.3 * s), vec2(21.0 * s, 11.2 * s));
+            p.rect_filled(kb, CornerRadius::ZERO, ink);
             let hole = if ink == Color32::WHITE { STEAM_OSK_DARK_INK } else { Color32::WHITE };
-            // 2 rows of miniature key dots + spacebar slit
             for row in 0..2 {
-                let ky = kb.top() + (2.5 + row as f32 * 3.5) * s;
-                for col in 0..5 {
-                    let kx = kb.left() + (2.2 + col as f32 * 3.4) * s;
-                    p.rect_filled(Rect::from_min_size(pos2(kx, ky), vec2(2.0 * s, 1.8 * s)), CornerRadius::ZERO, hole);
+                let ky = kb.top() + (2.1 + row as f32 * 2.8) * s;
+                for col in 0..7 {
+                    let kx = kb.left() + (2.1 + col as f32 * 2.55) * s;
+                    p.rect_filled(Rect::from_min_size(pos2(kx, ky), vec2(1.5 * s, 1.5 * s)), CornerRadius::ZERO, hole);
                 }
             }
-            p.rect_filled(Rect::from_min_size(pos2(kb.left() + 5.0 * s, kb.bottom() - 2.6 * s), vec2(10.0 * s, 1.6 * s)), CornerRadius::ZERO, hole);
-            // Down chevron underneath keyboard
-            let ay = kb.bottom() + 4.5 * s;
+            let r2_y = kb.top() + 7.7 * s;
+            p.rect_filled(Rect::from_min_size(pos2(kb.left() + 2.1 * s, r2_y), vec2(1.5 * s, 1.5 * s)), CornerRadius::ZERO, hole);
+            p.rect_filled(Rect::from_min_size(pos2(kb.left() + 4.7 * s, r2_y), vec2(11.6 * s, 1.5 * s)), CornerRadius::ZERO, hole);
+            p.rect_filled(Rect::from_min_size(pos2(kb.left() + 17.4 * s, r2_y), vec2(1.5 * s, 1.5 * s)), CornerRadius::ZERO, hole);
+            let ay = kb.bottom() + 2.7 * s;
             p.add(egui::Shape::convex_polygon(
-                vec![pos2(c.x, ay + 2.5 * s), pos2(c.x - 4.0 * s, ay - 1.5 * s), pos2(c.x + 4.0 * s, ay - 1.5 * s)],
+                vec![pos2(c.x, ay + 3.4 * s), pos2(c.x - 3.6 * s, ay), pos2(c.x + 3.6 * s, ay)],
                 ink, egui::Stroke::NONE,
             ));
         }
@@ -255,128 +251,216 @@ pub(crate) fn paint_steam_osk_utility_icon(
 /// Paint one of the 13 geometric monochrome Emoji category icons matching `tb1d3.osk.emoji.png`.
 fn paint_emoji_category_icon(p: &Painter, rect: Rect, idx: usize, ink: Color32, scale: f32) {
     let s = if scale.is_finite() && scale > 0.0 { scale.clamp(0.5, 3.0) } else { 1.0 };
-    let c = rect.center();
-    let stroke = egui::Stroke::new((1.6 * s).max(1.2), ink);
+    let c = pos2(rect.center().x, rect.center().y - 0.7 * s);
+    let stroke = egui::Stroke::new((2.1 * s).max(1.4), ink);
     let bg_hole = if ink == Color32::WHITE { EMOJI_TAB_IDLE_BG } else { Color32::WHITE };
     match idx {
         0 => {
-            // Recent clock (outline circle + hands)
-            let r = 8.5 * s;
-            p.circle_stroke(c, r, stroke);
-            p.line_segment([c, c + vec2(0.0, -4.8 * s)], stroke);
-            p.line_segment([c, c + vec2(3.6 * s, 2.2 * s)], stroke);
+            // Recent clock (thick outline circle centerline r = 8.2 CSS + 12/4:30 hands)
+            let r = 8.2 * s;
+            p.circle_stroke(c, r, egui::Stroke::new((2.2 * s).max(1.5), ink));
+            let hstroke = egui::Stroke::new((2.1 * s).max(1.4), ink);
+            p.line_segment([c, c + vec2(0.0, -4.8 * s)], hstroke);
+            p.line_segment([c, c + vec2(3.4 * s, 2.8 * s)], hstroke);
         }
         1 => {
-            // Steam Emoticon speech bubble with smiley
-            let r = 8.5 * s;
+            // Steam Emoticon speech bubble with dark inner face + white eyes & smile
+            let r = 9.6 * s;
             p.circle_filled(c, r, ink);
             p.add(egui::Shape::convex_polygon(
-                vec![c + vec2(-5.5 * s, 4.5 * s), c + vec2(-8.5 * s, 9.0 * s), c + vec2(-1.5 * s, 7.0 * s)],
+                vec![c + vec2(-6.5 * s, 4.5 * s), c + vec2(-9.5 * s, 9.6 * s), c + vec2(-1.5 * s, 7.8 * s)],
                 ink, egui::Stroke::NONE,
             ));
-            p.circle_filled(c + vec2(-2.8 * s, -1.5 * s), 1.4 * s, bg_hole);
-            p.circle_filled(c + vec2(2.8 * s, -1.5 * s), 1.4 * s, bg_hole);
-            let pts: Vec<Pos2> = (0..=6).map(|i| {
-                let a = std::f32::consts::PI * (0.2 + 0.6 * i as f32 / 6.0);
-                c + vec2(a.cos() * 4.2 * s, a.sin() * 3.6 * s + 0.8 * s)
-            }).collect();
-            p.add(egui::Shape::line(pts, egui::Stroke::new((1.5 * s).max(1.1), bg_hole)));
+            p.circle_filled(c, r * 0.56, bg_hole);
+            p.circle_filled(c + vec2(-2.1 * s, -1.2 * s), 1.3 * s, ink);
+            p.circle_filled(c + vec2(2.1 * s, -1.2 * s), 1.3 * s, ink);
+            let mut mouth = vec![c + vec2(-2.9 * s, 0.8 * s), c + vec2(2.9 * s, 0.8 * s)];
+            for i in 1..7 {
+                let a = std::f32::consts::PI * (i as f32 / 7.0);
+                mouth.push(c + vec2(a.cos() * 2.9 * s, 0.8 * s + a.sin() * 2.6 * s));
+            }
+            p.add(egui::Shape::convex_polygon(mouth, ink, egui::Stroke::NONE));
         }
         2 => {
-            // Sticker page with peeled corner
-            let sq = Rect::from_center_size(c, vec2(15.0 * s, 15.0 * s));
-            p.rect_filled(sq, CornerRadius::same((2.5 * s) as u8), ink);
+            // Sticker rounded square with curved peeled bottom-right flap
+            let sq = Rect::from_center_size(c, vec2(17.5 * s, 17.5 * s));
+            p.rect_filled(sq, CornerRadius::same((3.5 * s) as u8), ink);
+            let cut = Rect::from_min_max(pos2(c.x - 1.0 * s, c.y - 1.0 * s), sq.max);
+            p.rect_filled(cut, CornerRadius::ZERO, bg_hole);
+            // Peeled triangle flap: curved white outer fold with crisp diagonal edge
             p.add(egui::Shape::convex_polygon(
-                vec![sq.right_bottom(), pos2(sq.right() - 6.0 * s, sq.bottom()), pos2(sq.right(), sq.bottom() - 6.0 * s)],
-                bg_hole, egui::Stroke::NONE,
+                vec![
+                    pos2(c.x - 1.0 * s, sq.bottom()),
+                    pos2(c.x - 1.0 * s, c.y - 1.0 * s),
+                    pos2(sq.right(), c.y - 1.0 * s),
+                ],
+                ink, egui::Stroke::NONE,
             ));
             p.add(egui::Shape::convex_polygon(
-                vec![pos2(sq.right() - 6.0 * s, sq.bottom() - 6.0 * s), pos2(sq.right() - 6.0 * s, sq.bottom()), pos2(sq.right(), sq.bottom() - 6.0 * s)],
-                bg_hole.gamma_multiply(0.5), egui::Stroke::NONE,
+                vec![
+                    pos2(c.x + 1.1 * s, sq.bottom() - 2.6 * s),
+                    pos2(c.x + 1.1 * s, c.y + 1.1 * s),
+                    pos2(sq.right() - 2.6 * s, c.y + 1.1 * s),
+                ],
+                bg_hole, egui::Stroke::NONE,
             ));
         }
         3 => {
-            // Sparkles / Effects (4-point star + small satellite star)
+            // Sparkles: concave 4-point main star + 2 smaller 4-point stars
             let star4 = |ctr: Pos2, ro: f32, ri: f32| {
-                let pts = vec![
-                    ctr + vec2(0.0, -ro), ctr + vec2(ri, -ri), ctr + vec2(ro, 0.0), ctr + vec2(ri, ri),
-                    ctr + vec2(0.0, ro), ctr + vec2(-ri, ri), ctr + vec2(-ro, 0.0), ctr + vec2(-ri, -ri),
-                ];
-                p.add(egui::Shape::convex_polygon(vec![pts[0], pts[2], pts[4], pts[6]], ink, egui::Stroke::NONE));
-                p.circle_filled(ctr, ri * 1.15, ink);
+                // Vertical & horizontal concave diamond lobes via 4 overlapping triangles
+                for (dx, dy) in [(0.0, -ro), (ro, 0.0), (0.0, ro), (-ro, 0.0)] {
+                    let (px, py) = if dx == 0.0 { (ri, 0.0) } else { (0.0, ri) };
+                    p.add(egui::Shape::convex_polygon(
+                        vec![ctr + vec2(dx, dy), ctr + vec2(px, py), ctr - vec2(px, py)],
+                        ink, egui::Stroke::NONE,
+                    ));
+                }
             };
-            star4(c + vec2(-1.5 * s, 1.0 * s), 7.5 * s, 2.2 * s);
-            star4(c + vec2(5.5 * s, -5.0 * s), 3.6 * s, 1.1 * s);
+            star4(c + vec2(-2.2 * s, 1.5 * s), 8.2 * s, 2.3 * s);
+            star4(c + vec2(5.6 * s, -5.0 * s), 4.2 * s, 1.2 * s);
+            star4(c + vec2(6.5 * s, 5.2 * s), 2.8 * s, 0.9 * s);
         }
         4 => {
             // Filled clock (recent Unicode emoji)
-            let r = 8.5 * s;
+            let r = 9.6 * s;
             p.circle_filled(c, r, ink);
-            let hstroke = egui::Stroke::new((1.7 * s).max(1.2), bg_hole);
-            p.line_segment([c, c + vec2(0.0, -5.0 * s)], hstroke);
-            p.line_segment([c, c + vec2(3.8 * s, 2.0 * s)], hstroke);
+            let hstroke = egui::Stroke::new((2.5 * s).max(1.5), bg_hole);
+            p.line_segment([c, c + vec2(0.0, -5.2 * s)], hstroke);
+            p.line_segment([c, c + vec2(3.6 * s, 3.2 * s)], hstroke);
         }
         5 => {
-            // Smiley face
-            paint_steam_osk_utility_icon(p, Rect::from_center_size(c, vec2(22.0 * s, 22.0 * s)), SteamOskUtilityIcon::Emoji, ink, s * 0.86);
+            // Smiley face matching bottom-row Emoji glyph (filled D-mouth)
+            paint_steam_osk_utility_icon(p, Rect::from_center_size(c, vec2(28.0 * s, 28.0 * s)), SteamOskUtilityIcon::Emoji, ink, s);
         }
         6 => {
-            // People / Baby stroller icon
-            p.rect_filled(Rect::from_center_size(c + vec2(0.0, -1.0 * s), vec2(12.0 * s, 7.5 * s)), CornerRadius::same((3.0 * s) as u8), ink);
-            p.line_segment([c + vec2(-6.0 * s, -4.5 * s), c + vec2(-8.5 * s, -7.5 * s)], stroke);
-            p.circle_filled(c + vec2(-4.0 * s, 6.0 * s), 2.2 * s, ink);
-            p.circle_filled(c + vec2(4.0 * s, 6.0 * s), 2.2 * s, ink);
+            // Roller skate / boot facing left + 2 round wheels underneath
+            // Upper ankle shaft (right side)
+            p.rect_filled(
+                Rect::from_min_max(c + vec2(0.0, -9.2 * s), c + vec2(8.2 * s, 3.2 * s)),
+                CornerRadius::same((1.5 * s) as u8),
+                ink,
+            );
+            // Rounded boot foot extending left
+            p.rect_filled(
+                Rect::from_min_max(c + vec2(-8.6 * s, -2.5 * s), c + vec2(8.2 * s, 4.0 * s)),
+                CornerRadius::same((3.5 * s) as u8),
+                ink,
+            );
+            // Smooth instep wedge connecting ankle to toe
+            p.add(egui::Shape::convex_polygon(
+                vec![c + vec2(-5.0 * s, -2.5 * s), c + vec2(0.2 * s, -6.0 * s), c + vec2(0.2 * s, -2.5 * s)],
+                ink, egui::Stroke::NONE,
+            ));
+            // Two round wheels underneath
+            p.circle_filled(c + vec2(-4.4 * s, 7.6 * s), 2.2 * s, ink);
+            p.circle_filled(c + vec2(4.4 * s, 7.6 * s), 2.2 * s, ink);
         }
         7 => {
-            // Animals / Bear head
-            p.circle_filled(c + vec2(-6.0 * s, -5.5 * s), 3.2 * s, ink);
-            p.circle_filled(c + vec2(6.0 * s, -5.5 * s), 3.2 * s, ink);
-            p.circle_filled(c + vec2(0.0, 1.0 * s), 7.8 * s, ink);
-            p.circle_filled(c + vec2(-2.6 * s, -0.5 * s), 1.3 * s, bg_hole);
-            p.circle_filled(c + vec2(2.6 * s, -0.5 * s), 1.3 * s, bg_hole);
-            p.circle_filled(c + vec2(0.0, 2.8 * s), 2.0 * s, bg_hole);
+            // Animals / Bear head with ears, eyes, and dark snout circle with white T-nose
+            p.circle_filled(c + vec2(-5.9 * s, -6.0 * s), 3.1 * s, ink);
+            p.circle_filled(c + vec2(5.9 * s, -6.0 * s), 3.1 * s, ink);
+            p.rect_filled(
+                Rect::from_center_size(c + vec2(0.0, 0.8 * s), vec2(17.4 * s, 15.2 * s)),
+                CornerRadius::same((6.8 * s) as u8),
+                ink,
+            );
+            p.circle_filled(c + vec2(-3.5 * s, -1.6 * s), 1.4 * s, bg_hole);
+            p.circle_filled(c + vec2(3.5 * s, -1.6 * s), 1.4 * s, bg_hole);
+            let snout_c = c + vec2(0.0, 3.0 * s);
+            p.circle_filled(snout_c, 4.0 * s, bg_hole);
+            p.circle_filled(snout_c + vec2(0.0, -1.1 * s), 1.5 * s, ink);
+            p.line_segment([snout_c + vec2(0.0, -0.2 * s), snout_c + vec2(0.0, 2.0 * s)], egui::Stroke::new((1.4 * s).max(1.0), ink));
+            p.line_segment([snout_c + vec2(-1.7 * s, 1.9 * s), snout_c + vec2(1.7 * s, 1.9 * s)], egui::Stroke::new((1.3 * s).max(1.0), ink));
         }
         8 => {
-            // Food / Watermelon slice
-            let r = 9.0 * s;
-            let mut pts = vec![c + vec2(-r * 0.85, -r * 0.35)];
-            for i in 0..=10 {
-                let a = std::f32::consts::PI * (0.12 + 0.76 * i as f32 / 10.0);
-                pts.push(c + vec2(a.cos() * r, a.sin() * r - 1.5 * s));
+            // Food / Quarter-circle watermelon wedge (top-left apex, curved bottom-right + separate outer rind arc)
+            let apex = c + vec2(-8.2 * s, -8.5 * s);
+            let r_flesh = 13.8 * s;
+            let mut flesh = vec![apex];
+            for i in 0..=12 {
+                let a = std::f32::consts::FRAC_PI_2 * (i as f32 / 12.0);
+                flesh.push(apex + vec2(a.cos() * r_flesh, a.sin() * r_flesh));
             }
-            p.add(egui::Shape::convex_polygon(pts, ink, egui::Stroke::NONE));
-            for dx in [-3.2 * s, 0.0, 3.2 * s] {
-                p.circle_filled(c + vec2(dx, 1.2 * s), 1.1 * s, bg_hole);
-            }
+            p.add(egui::Shape::convex_polygon(flesh, ink, egui::Stroke::NONE));
+            p.circle_filled(apex + vec2(3.6 * s, 3.4 * s), 1.15 * s, bg_hole);
+            p.circle_filled(apex + vec2(8.2 * s, 3.4 * s), 1.15 * s, bg_hole);
+            p.circle_filled(apex + vec2(3.6 * s, 8.0 * s), 1.15 * s, bg_hole);
+            let r_rind = 17.2 * s;
+            let rind_pts: Vec<Pos2> = (0..=14).map(|i| {
+                let a = std::f32::consts::FRAC_PI_2 * (i as f32 / 14.0);
+                apex + vec2(a.cos() * r_rind, a.sin() * r_rind)
+            }).collect();
+            p.add(egui::Shape::line(rind_pts, egui::Stroke::new((2.5 * s).max(1.6), ink)));
         }
         9 => {
             // Travel / Map pin
-            p.circle_filled(c + vec2(0.0, -2.5 * s), 6.2 * s, ink);
+            p.circle_filled(c + vec2(0.0, -2.5 * s), 6.8 * s, ink);
             p.add(egui::Shape::convex_polygon(
-                vec![c + vec2(-5.2 * s, 0.0), c + vec2(5.2 * s, 0.0), c + vec2(0.0, 9.0 * s)],
+                vec![c + vec2(-5.8 * s, 0.2 * s), c + vec2(5.8 * s, 0.2 * s), c + vec2(0.0, 9.6 * s)],
                 ink, egui::Stroke::NONE,
             ));
-            p.circle_filled(c + vec2(0.0, -2.5 * s), 2.5 * s, bg_hole);
+            p.circle_filled(c + vec2(0.0, -2.5 * s), 3.1 * s, bg_hole);
         }
         10 => {
-            // Activities / Balloon
-            p.circle_filled(c + vec2(0.0, -2.8 * s), 6.4 * s, ink);
-            p.line_segment([c + vec2(0.0, 3.6 * s), c + vec2(0.0, 9.2 * s)], stroke);
+            // Activities / Teardrop balloon + knot + S-curved string
+            let bc = c + vec2(0.0, -3.2 * s);
+            let mut oval = Vec::with_capacity(20);
+            for i in 0..20 {
+                let a = std::f32::consts::TAU * (i as f32 / 20.0);
+                let rx = if a.sin() > 0.0 { 5.4 * s * (1.0 - 0.16 * a.sin()) } else { 5.7 * s };
+                let ry = 6.7 * s;
+                oval.push(bc + vec2(a.cos() * rx, a.sin() * ry));
+            }
+            p.add(egui::Shape::convex_polygon(oval, ink, egui::Stroke::NONE));
+            p.add(egui::Shape::convex_polygon(
+                vec![c + vec2(0.0, 3.0 * s), c + vec2(-2.2 * s, 5.2 * s), c + vec2(2.2 * s, 5.2 * s)],
+                ink, egui::Stroke::NONE,
+            ));
+            let str_pts = vec![
+                c + vec2(0.0, 5.0 * s),
+                c + vec2(1.4 * s, 7.0 * s),
+                c + vec2(-0.8 * s, 8.6 * s),
+                c + vec2(1.6 * s, 10.2 * s),
+            ];
+            p.add(egui::Shape::line(str_pts, egui::Stroke::new((1.6 * s).max(1.2), ink)));
         }
         11 => {
-            // Symbols (`&`)
-            let font = FontId::new((18.0 * s).clamp(12.0, 26.0), FontFamily::Proportional);
+            // Symbols (`&` bold matching 28px REF height)
+            let fam = if p.fonts_mut(|f| f.families().contains(&FontFamily::Name("bold".into()))) {
+                FontFamily::Name("bold".into())
+            } else {
+                FontFamily::Proportional
+            };
+            let font = FontId::new((25.0 * s).clamp(15.0, 34.0), fam);
             p.text(c, Align2::CENTER_CENTER, "&", font, ink);
         }
         _ => {
-            // Flags
-            let pole_x = c.x - 6.0 * s;
-            p.line_segment([pos2(pole_x, c.y - 8.0 * s), pos2(pole_x, c.y + 8.5 * s)], stroke);
-            p.rect_filled(
-                Rect::from_min_size(pos2(pole_x, c.y - 7.5 * s), vec2(12.5 * s, 8.5 * s)),
-                CornerRadius::ZERO,
-                ink,
-            );
+            // Waving flag banner (no tall pole; 0.35 CSS overlap eliminates subpixel quad seams)
+            let mut flag = Vec::with_capacity(22);
+            let w = 9.4 * s;
+            let h = 6.2 * s;
+            for i in 0..=10 {
+                let t = i as f32 / 10.0;
+                let x = c.x - w + 2.0 * w * t;
+                let wave = (t * std::f32::consts::TAU).sin() * 1.4 * s;
+                flag.push(pos2(x, c.y - h - wave));
+            }
+            for i in (0..=10).rev() {
+                let t = i as f32 / 10.0;
+                let x = c.x - w + 2.0 * w * t;
+                let wave = (t * std::f32::consts::TAU).sin() * 1.4 * s;
+                flag.push(pos2(x, c.y + h - wave));
+            }
+            for i in 0..10 {
+                let pad = if i + 1 < 10 { 0.35 * s } else { 0.0 };
+                let tl = flag[i];
+                let tr = pos2(flag[i + 1].x + pad, flag[i + 1].y);
+                let br = pos2(flag[21 - (i + 1)].x + pad, flag[21 - (i + 1)].y);
+                let bl = flag[21 - i];
+                p.add(egui::Shape::convex_polygon(vec![tl, tr, br, bl], ink, egui::Stroke::NONE));
+            }
+            let _ = stroke;
         }
     }
 }
@@ -571,9 +655,9 @@ pub(crate) fn paint_candidate_bar(
             } else {
                 FontFamily::Proportional
             };
-            let banner_font = FontId::new((16.0 * s).clamp(11.0, 24.0), banner_family);
+            let banner_font = FontId::new((15.8 * s).clamp(11.0, 24.0), banner_family);
             p.text(
-                layout.bar_rect.center(),
+                pos2(layout.bar_rect.center().x + 0.9 * s, layout.bar_rect.center().y - 0.8 * s),
                 Align2::CENTER_CENTER,
                 preedit,
                 banner_font,
@@ -714,10 +798,10 @@ pub(crate) fn layout_emoji_panel(panel_rect: Rect, cols: usize, scale: f32) -> E
     let cat_bar_h = (EMOJI_CATEGORY_BAR_HEIGHT_CSS * s).min(panel_rect.height() * 0.30);
     let category_bar = Rect::from_min_size(pos2(inner_left, panel_rect.top() + pad_t), vec2(inner_w, cat_bar_h));
     let bumper_w = (EMOJI_CATEGORY_BUMPER_W_CSS * s).min(inner_w * 0.08);
-    let bumper_inset = (10.0 * s).min(inner_w * 0.03);
+    let bumper_inset = (10.7 * s).min(inner_w * 0.03);
     let lb_rect = Rect::from_min_size(pos2(inner_left + bumper_inset, category_bar.top()), vec2(bumper_w, cat_bar_h));
     let rb_rect = Rect::from_min_size(
-        pos2((inner_left + inner_w - bumper_inset - bumper_w).max(lb_rect.right()), category_bar.top()),
+        pos2((inner_left + inner_w - (9.3 * s).min(inner_w * 0.03) - bumper_w).max(lb_rect.right()), category_bar.top()),
         vec2(bumper_w, cat_bar_h),
     );
 
@@ -758,8 +842,8 @@ pub(crate) fn layout_emoji_panel(panel_rect: Rect, cols: usize, scale: f32) -> E
     let cap_y = (panel_rect.bottom() - 2.25 * s - cap_h).max(bot_top);
     let raw_weights: [f32; 7] = [105.0, 540.0, 150.0, 150.0, 105.0, 105.0, 105.0];
     let sum_w: f32 = raw_weights.iter().sum();
-    let bot_left = inner_left + 2.5 * s;
-    let bot_w = (inner_w - 3.0 * s).max(0.0);
+    let bot_left = inner_left + 3.0 * s;
+    let bot_w = (inner_w - 3.5 * s).max(0.0);
     let bot_avail = (bot_w - gap * 6.0).max(0.0);
     let mut bx = bot_left;
     let mut bottom_row = [Rect::NOTHING; 7];
@@ -840,7 +924,7 @@ pub(crate) fn paint_emoji_panel_chrome(
     let p = p.with_clip_rect(clip);
     p.rect_filled(layout.panel_rect, CornerRadius::ZERO, STEAM_OSK_SHELL_BG);
 
-    // Bumper badges (`LB` / `RB`: exact 31.5×19.5 CSS white rounded capsules aligned with tabs)
+    // Bumper badges (`LB` / `RB`: SteamOS angled shoulder-button capsules aligned with tabs)
     let bumper_family = if p.fonts_mut(|f| f.families().contains(&FontFamily::Name("bold".into()))) {
         FontFamily::Name("bold".into())
     } else {
@@ -848,14 +932,21 @@ pub(crate) fn paint_emoji_panel_chrome(
     };
     let bumper_font = FontId::new((11.5 * s).clamp(9.0, 16.0), bumper_family);
     let tab_cy = layout.category_tabs[0].center().y;
-    for (rect, text) in [(layout.lb_rect, "LB"), (layout.rb_rect, "RB")] {
+    for (rect, text, is_left) in [(layout.lb_rect, "LB", true), (layout.rb_rect, "RB", false)] {
         if rect.is_positive() {
             let cy = if tab_cy.is_finite() && tab_cy > 0.0 { tab_cy } else { rect.center().y };
             let pill = Rect::from_center_size(
                 pos2(rect.center().x, cy),
-                vec2((31.5 * s).min(rect.width()), (19.5 * s).min(rect.height())),
+                vec2((31.2 * s).min(rect.width()), (19.5 * s).min(rect.height())),
             );
-            p.rect_filled(pill, CornerRadius::same((9.75 * s).clamp(4.0, 20.0) as u8), Color32::WHITE);
+            let r_big = (11.5 * s).clamp(4.0, 22.0) as u8;
+            let r_small = (6.0 * s).clamp(3.0, 12.0) as u8;
+            let cr = if is_left {
+                CornerRadius { nw: r_big, ne: r_small, sw: r_small, se: r_small }
+            } else {
+                CornerRadius { nw: r_small, ne: r_big, sw: r_small, se: r_small }
+            };
+            p.rect_filled(pill, cr, Color32::WHITE);
             p.text(pill.center(), Align2::CENTER_CENTER, text, bumper_font.clone(), STEAM_OSK_DARK_INK);
         }
     }
@@ -1576,11 +1667,11 @@ mod tests {
             let shell_x = screen.center().x - 642.0;
             let shell = Rect::from_min_size(pos2(shell_x, band_y), vec2(1284.0, total_h));
             let inner = Rect::from_min_size(pos2(shell_x + 1.0, band_y + 3.0), vec2(1280.0, total_h - 4.0));
-            let cand = has_cand.then(|| Rect::from_min_size(inner.min, vec2(1280.0, CANDIDATE_BAR_HEIGHT_CSS)));
-            let rows_top = cand.map_or(inner.top(), |c| c.bottom());
+            let cand = has_cand.then(|| Rect::from_min_size(pos2(inner.left(), inner.top() + 0.75), vec2(1280.0, CANDIDATE_BAR_HEIGHT_CSS)));
+            let rows_top = cand.map_or(inner.top(), |c| c.bottom() - 0.75);
             let rows = std::array::from_fn(|i| {
                 let y = rows_top + i as f32 * 47.0 + 1.75;
-                Rect::from_min_size(pos2(inner.left() + 2.5, y), vec2(1277.0, 44.0))
+                Rect::from_min_size(pos2(inner.left() + 3.0, y), vec2(1276.5, 44.0))
             });
             let mut out = ctx.run_ui(raw, |ui| {
                 let p = ui.painter();

@@ -675,6 +675,12 @@ impl OskState {
             // from EN to Pinyin does not uppercase the first Pinyin key.
             self.reset_preedit_keys();
         }
+        // Retire held confirm state, stale physical-edit fences, and old cap
+        // rectangles so rapid EN <-> Pinyin toggling never leaks a release or
+        // wraps focus onto a vanished candidate/123 cap on the next frame.
+        self.cancel_confirm();
+        self.preedit_edit_frame = None;
+        self.last_caps.clear();
         let cycle = self.allowed_layout_cycle();
         let current = self.current_language();
         let next = match cycle.iter().position(|&lang| lang == current) {
@@ -682,6 +688,16 @@ impl OskState {
             None => cycle[0],
         };
         self.set_active_layout(next);
+        // If focus sat on a Pinyin candidate slot or the EN-only `123` cap
+        // that disappears across the layout boundary, anchor cleanly on Lang.
+        let dangling_focus = self.focus.current.is_some_and(|id| {
+            id == SteamExtraPage::Symbols.entry_id()
+                || (1usize..=7).any(|slot| id == Id::unique(("bp-osk-pinyin", slot)))
+        });
+        if dangling_focus {
+            self.focus.current = Some(Id::unique(("bp-osk-k", 4usize, 1usize)));
+            self.focus.by_pointer = false;
+        }
     }
 
     pub fn rows(&self) -> [&'static str; 4] {
@@ -1986,17 +2002,52 @@ fn wrap_focus_target(caps: &[(Id, Rect)], current: Option<Id>, dir: Dir) -> Opti
     target.filter(|&id| id != cur_id)
 }
 
+/// Resolve the single effective CSS scale shared by both `draw_overlay` and
+/// `overlay_height_for_ctx` so in-game `draft_roi` / `draft_band` inset height
+/// always matches the actual painted OSK panel with zero gap or overlap.
+fn effective_steam_osk_scale(ctx: &egui::Context, screen: Rect, s: f32, state: &OskState) -> f32 {
+    let preset = active_osk_theme(ctx, state);
+    let live_high_contrast = ctx.data(|d| {
+        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+    });
+    let scale_pct = ctx
+        .data(|d| {
+            d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))
+                .map(|prefs| prefs.sanitized().scale_pct)
+        })
+        .unwrap_or(state.prefs.scale_pct);
+    if preset == OskThemePreset::SteamDeckDefault && !live_high_contrast && scale_pct == 100 {
+        steam_osk_single_css_scale(screen, s, ctx.pixels_per_point())
+    } else {
+        s
+    }
+}
+
 /// Explicit first-frame measurement for hosts (e.g. standalone game OSK)
 /// outside the Big Picture frame guard, including before any OSK has painted.
 pub(super) fn overlay_height_for_ctx(ctx: &egui::Context, screen: Rect, s: f32, state: &OskState) -> f32 {
-    if is_steam_skin(ctx) { SteamOskGeometry::measure(s, state).total }
-    else { overlay_metrics(screen, s, state).0 }
+    if is_steam_skin(ctx) {
+        let effective_s = effective_steam_osk_scale(ctx, screen, s, state);
+        SteamOskGeometry::measure(effective_s, state).total
+    } else {
+        overlay_metrics(screen, s, state).0
+    }
 }
 
 /// Compatibility entry point for existing Big Picture frame callers.
 pub fn overlay_height(screen: Rect, s: f32, state: &OskState) -> f32 {
-    if super::FRAME_STEAM_SKIN.with(std::cell::Cell::get) { SteamOskGeometry::measure(s, state).total }
-    else { overlay_metrics(screen, s, state).0 }
+    if super::FRAME_STEAM_SKIN.with(std::cell::Cell::get) {
+        let effective_s = if state.theme_preset == OskThemePreset::SteamDeckDefault
+            && state.prefs.scale_pct == 100
+        {
+            steam_osk_single_css_scale(screen, s, 1.0)
+        } else {
+            s
+        };
+        SteamOskGeometry::measure(effective_s, state).total
+    } else {
+        overlay_metrics(screen, s, state).0
+    }
 }
 
 fn first_char(s: &str) -> char {
@@ -2170,16 +2221,8 @@ pub fn draw_overlay(
         return Vec::new();
     }
     let steam_progress = steam_skin.then(|| overlay_slide_progress(state, ui.ctx(), now));
-    let preset = active_osk_theme(ui.ctx(), state);
-    let live_high_contrast = ui.ctx().data(|d| {
-        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
-    });
-    let effective_s = if steam_skin
-        && preset == OskThemePreset::SteamDeckDefault
-        && !live_high_contrast
-        && state.prefs.scale_pct == 100
-    {
-        steam_osk_single_css_scale(screen, s, ui.ctx().pixels_per_point())
+    let effective_s = if steam_skin {
+        effective_steam_osk_scale(ui.ctx(), screen, s, state)
     } else {
         s
     };
@@ -2216,7 +2259,12 @@ pub fn draw_overlay(
         });
     });
     if !armed {
-        input = OskInput::default();
+        // An active game-layer overlay must still honor immediate B/ToggleOsk
+        // dismissal during its 160ms slide-in animation so focus returns cleanly
+        // to the game without stalling, while blocking all edits/submits.
+        let dismiss_back = state.game_layer_back_cancels() && input.back;
+        let dismiss_toggle = state.game_layer_back_cancels() && input.toggle;
+        input = OskInput { back: dismiss_back, toggle: dismiss_toggle, ..Default::default() };
         state.discard_presses();
         state.cancel_confirm();
     }
@@ -3292,6 +3340,15 @@ fn draw_panel(
             if let Some(cap) = caps.iter().find(|c| c.id == id)
                 && let Some(sec) = cap.secondary_op.or_else(|| cap.extended_base.map(|_| op))
             {
+                // Rapid controller taps can activate a second cap before a
+                // release frame is polled; commit the previous unfired primary
+                // (mirroring pad_holds) so letters like `d` -> `a` never drop.
+                if let Some(prev) = state.confirm_hold.take()
+                    && !prev.long_fired
+                    && prev.id != id
+                {
+                    operations.push((prev.id, prev.primary));
+                }
                 let threshold = if cap.extended_base.is_some() {
                     EXTENDED_KEY_LONG_PRESS_SECS
                 } else {
@@ -3307,6 +3364,20 @@ fn draw_panel(
                 });
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(threshold));
             } else {
+                // Non-hold activation (e.g. Candidate/Submit/ToggleLang/Space):
+                // flush an unfired prior character tap unless we are cancelling
+                // or switching layouts, which atomically discards pending holds.
+                if let Some(prev) = state.confirm_hold.take()
+                    && !prev.long_fired
+                    && !matches!(
+                        op,
+                        KeyOp::ToggleLang
+                            | KeyOp::SteamPage(_)
+                            | KeyOp::Action(OverlayAction::Hide | OverlayAction::Escape)
+                    )
+                {
+                    operations.push((prev.id, prev.primary));
+                }
                 operations.push((id, op));
             }
         } else if !suppress_pointer_click {
@@ -3597,13 +3668,20 @@ fn draw_panel(
         ui.ctx().request_repaint();
         return actions;
     }
-    // A panel change invalidates the old caps. Never commit an old release or
-    // same-frame shortcut (including RT) under the new layout.
+    // A panel or language change invalidates the old caps/IME mode. Never
+    // commit an old release or same-frame shortcut (including RT/Y/X/LB/RB)
+    // under the stale layout, and never let a preedit shortcut swallow a
+    // user-initiated EN <-> Pinyin toggle.
     if let Some(page) = operations.iter().find_map(|&(_, op)| match op {
         KeyOp::SteamPage(page) => Some(page),
         _ => None,
     }) {
         state.set_steam_extra_page(page);
+        ui.ctx().request_repaint();
+        return actions;
+    }
+    if operations.iter().any(|(_, op)| matches!(op, KeyOp::ToggleLang)) {
+        state.switch_layout();
         ui.ctx().request_repaint();
         return actions;
     }
@@ -7562,5 +7640,226 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(actions, vec![OverlayAction::Hide]);
         assert!(state.extended_popup().is_none());
+    }
+
+    #[test]
+    fn g11_draft_roi_height_matches_drawn_panel_on_1080p_scaled_and_720p_with_pinyin() {
+        // Verify overlay_height_for_ctx (which anchors game_keyboard's draft_roi /
+        // draft_band) matches the exact painted OSK panel height in draw_overlay
+        // across Odin 3 1080p @ 1.3x scale (s = 1.7665, ppp = 1.0) and 720p @ 1.5x,
+        // both idle and with active Pinyin preedit ("da").
+        let cases = [
+            (Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0)), 1.7665_f32, 1.0_f32),
+            (Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0)), 1.0_f32, 1.5_f32),
+        ];
+        for (screen, s, ppp) in cases {
+            let ctx = m5_steam_context();
+            let mut state = OskState::owned_game_layer_draft();
+            state.instant_menus = true;
+            state.nav_sounds = false;
+            state.apply_preferences(OskPreferences {
+                enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],
+                scale_pct: 100,
+                opacity_pct: 100,
+                ..Default::default()
+            });
+            state.allow_pinyin(true);
+
+            let run_and_panel_h = |st: &mut OskState, now: f64| -> (f32, Option<f32>) {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(now),
+                    focused: true,
+                    ..Default::default()
+                };
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+                let mut reported = 0.0;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    reported = overlay_height_for_ctx(ui.ctx(), screen, s, st);
+                    let _ = draw_overlay(st, ui, &Theme::default(), s, screen, now, "Insert text", OskInput::default());
+                });
+                out.textures_delta.clear();
+                fn find_shell_h(shape: &egui::Shape, min_w: f32) -> Option<f32> {
+                    match shape {
+                        egui::Shape::Rect(r) if r.fill == SpOskPalette::SHELL && r.rect.width() > min_w => {
+                            Some(r.rect.height())
+                        }
+                        egui::Shape::Vec(children) => children.iter().find_map(|c| find_shell_h(c, min_w)),
+                        _ => None,
+                    }
+                }
+                let painted_h = out.shapes.iter().find_map(|item| find_shell_h(&item.shape, screen.width() * 0.6));
+                (reported, painted_h)
+            };
+
+            // Warmup sizing pass (egui::Area sizes itself invisibly on frame 1), then settled idle frame
+            let _ = run_and_panel_h(&mut state, 1.0);
+            let (idle_reported, idle_painted) = run_and_panel_h(&mut state, 1.1);
+            let idle_painted = idle_painted.expect("painted Steam OSK shell backdrop on settled idle frame");
+            assert!(
+                (idle_reported - idle_painted).abs() < 0.05,
+                "idle draft_roi inset ({idle_reported}) must match painted OSK height ({idle_painted}) at {screen:?} s={s}"
+            );
+
+            // Active Pinyin preedit ("da") expands candidate strip deterministically
+            preedit(&mut state, "da");
+            let (zh_reported, zh_painted) = run_and_panel_h(&mut state, 1.2);
+            let zh_painted = zh_painted.expect("painted Steam OSK shell backdrop with Pinyin candidate bar");
+            assert!(zh_reported > idle_reported);
+            assert!(
+                (zh_reported - zh_painted).abs() < 0.05,
+                "composing draft_roi inset ({zh_reported}) must match painted OSK height ({zh_painted}) at {screen:?} s={s}"
+            );
+
+            // Clearing preedit returns flush to idle height
+            state.cancel_preedit();
+            let (after_reported, after_painted) = run_and_panel_h(&mut state, 1.3);
+            let after_painted = after_painted.expect("painted Steam OSK shell backdrop after clearing preedit");
+            assert!((after_reported - idle_reported).abs() < 0.05);
+            assert!((after_reported - after_painted).abs() < 0.05);
+        }
+    }
+
+    #[test]
+    fn g11_en_pinyin_rapid_toggle_is_atomic_and_beats_competing_shortcuts() {
+        let ctx = m5_steam_context();
+        let mut state = OskState::owned_game_layer_draft();
+        state.instant_menus = true;
+        state.nav_sounds = false;
+        state.apply_preferences(OskPreferences {
+            enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],
+            ..Default::default()
+        });
+        state.allow_pinyin(true);
+        let lang_id = Id::unique(("bp-osk-k", 4usize, 1usize));
+        assert!(state.pinyin_enabled);
+
+        // Settle initial frame
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.0, OskInput::default(), true).is_empty());
+
+        // Rapidly toggle Pinyin -> EN -> Pinyin -> EN -> Pinyin across consecutive frames
+        // while injecting competing same-frame shortcuts (X/Y/RT/LB) and held confirm state.
+        let mut t = 1.05;
+        let expected_seq = [false, true, false, true];
+        for &expect_pinyin in &expected_seq {
+            if state.pinyin_enabled {
+                preedit(&mut state, "da");
+                assert!(state.composing());
+            }
+            state.focus.current = Some(lang_id);
+            state.set_confirm_down(true);
+            let actions = m5_run_real_overlay(
+                &ctx,
+                &mut state,
+                t,
+                OskInput { confirm: true, x: true, y: true, rt: true, lb: true, ..Default::default() },
+                true,
+            );
+            assert!(actions.is_empty(), "rapid ToggleLang must not leak actions: {actions:?}");
+            assert_eq!(state.pinyin_enabled, expect_pinyin);
+            assert!(!state.composing());
+            assert!(!state.confirm_down);
+            assert!(state.confirm_hold.is_none());
+            assert!(!state.shift && !state.ctrl && !state.alt);
+            t += 0.02;
+            // Render a settle frame to rebuild caps under the new layout
+            assert!(m5_run_real_overlay(&ctx, &mut state, t, OskInput::default(), true).is_empty());
+            t += 0.02;
+        }
+
+        // Verify EN mode emits literal ASCII immediately after switching from Pinyin
+        state.focus.current = Some(lang_id);
+        assert!(m5_run_real_overlay(&ctx, &mut state, t, OskInput { confirm: true, ..Default::default() }, true).is_empty());
+        assert!(!state.pinyin_enabled);
+        t += 0.02;
+        assert!(m5_run_real_overlay(&ctx, &mut state, t, OskInput::default(), true).is_empty());
+        t += 0.02;
+        state.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 3usize))); // 'd'
+        let en_actions = m5_run_real_overlay(&ctx, &mut state, t, OskInput { confirm: true, ..Default::default() }, true);
+        assert_eq!(en_actions, vec![OverlayAction::Char('d')]);
+        assert!(!state.composing());
+    }
+
+    #[test]
+    fn g11_pinyin_da_candidate_commit_and_rapid_confirm_tap_produce_da_hanzi() {
+        let ctx = m5_steam_context();
+        let mut state = OskState::owned_game_layer_draft();
+        state.instant_menus = true;
+        state.nav_sounds = false;
+        state.apply_preferences(OskPreferences {
+            enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],
+            ..Default::default()
+        });
+        state.allow_pinyin(true);
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.0, OskInput::default(), true).is_empty());
+
+        let key_d = Id::unique(("bp-osk-k", 2usize, 3usize));
+        let key_a = Id::unique(("bp-osk-k", 2usize, 1usize));
+        // Rapid confirm_down taps on 'd' then 'a' (before a release frame is polled)
+        // must never drop 'd' when confirm_hold transitions to 'a'.
+        state.focus.current = Some(key_d);
+        state.set_confirm_down(true);
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.10, OskInput { confirm: true, ..Default::default() }, true).is_empty());
+        state.focus.current = Some(key_a);
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.14, OskInput { confirm: true, ..Default::default() }, true).is_empty());
+        // Release confirm_down to commit 'a'
+        state.set_confirm_down(false);
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.18, OskInput::default(), true).is_empty());
+        assert_eq!(state.demo_composition(), Some(("da", 1)));
+        assert_eq!(state.pinyin.candidates().first().copied(), Some("打"));
+
+        // Commit candidate #1 ("打") via RT (Pick 1st) without prematurely submitting the draft
+        let committed = m5_run_real_overlay(&ctx, &mut state, 1.24, OskInput { rt: true, ..Default::default() }, true);
+        let text: String = committed
+            .iter()
+            .filter_map(|a| match a {
+                OverlayAction::Char(ch) => Some(*ch),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "打");
+        assert!(!committed.contains(&OverlayAction::Submit));
+        assert!(!state.composing());
+
+        // Subsequent RT on empty preedit submits cleanly
+        let submit = m5_run_real_overlay(&ctx, &mut state, 1.30, OskInput { rt: true, ..Default::default() }, true);
+        assert_eq!(submit, vec![OverlayAction::Submit]);
+    }
+
+    #[test]
+    fn g11_ingame_b_cancel_dismisses_during_preedit_slidein_and_returns_clean_focus() {
+        let ctx = m5_steam_context();
+        let mut state = OskState::owned_game_layer_draft();
+        state.instant_menus = false; // exercise real 160ms slide-in animation
+        state.nav_sounds = false;
+        state.apply_preferences(OskPreferences {
+            enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],
+            ..Default::default()
+        });
+        state.allow_pinyin(true);
+
+        // During slide-in animation (now = 1.0, progress = 0.0 -> !armed), single B
+        // on an owned game-layer draft must still dismiss immediately and return focus.
+        let actions = m5_run_real_overlay(&ctx, &mut state, 1.0, OskInput { back: true, rt: true, ..Default::default() }, true);
+        assert_eq!(actions, vec![OverlayAction::Hide]);
+        assert!(state.focus.current.is_none());
+        assert!(!state.composing());
+
+        // Reopen, settle animation, type "da" preedit, then single B cancels everything
+        // and resets focus so reopening starts cleanly on home key 'g'.
+        assert!(m5_run_real_overlay(&ctx, &mut state, 2.0, OskInput::default(), true).is_empty());
+        assert!(m5_run_real_overlay(&ctx, &mut state, 2.2, OskInput::default(), true).is_empty());
+        preedit(&mut state, "da");
+        assert!(state.composing());
+        let cancel = m5_run_real_overlay(&ctx, &mut state, 2.25, OskInput { back: true, ..Default::default() }, true);
+        assert_eq!(cancel, vec![OverlayAction::Hide]);
+        assert!(!state.composing());
+        assert!(state.focus.current.is_none());
+        assert!(state.opened_at.is_none());
+
+        // Reopen starts cleanly at home key 'g' (row 2, col 5)
+        assert!(m5_run_real_overlay(&ctx, &mut state, 3.0, OskInput::default(), true).is_empty());
+        assert!(m5_run_real_overlay(&ctx, &mut state, 3.2, OskInput::default(), true).is_empty());
+        assert_eq!(state.focus.current, Some(Id::unique(("bp-osk-k", 2usize, 5usize))));
     }
 }
