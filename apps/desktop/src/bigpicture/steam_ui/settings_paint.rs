@@ -18,6 +18,22 @@ pub(crate) fn rail_width(width: f32, minimum: f32, max_fraction: f32) -> f32 {
     (width * 0.20).max(minimum).min(width * max_fraction)
 }
 
+/// PageListItem horizontal padding uses the full logical Settings viewport;
+/// a narrow rail caps the inset without changing the focus rectangle.
+pub(crate) fn rail_label_inset(rail_width: f32, viewport_width: f32, scale: f32) -> f32 {
+    (12.0 * scale + 0.014 * viewport_width.max(0.0)).min(rail_width * 0.22)
+}
+
+/// Paint a Settings group separator with the caller's measured center and
+/// thickness. Group membership, scrolling and hit areas remain caller-owned.
+pub(crate) fn paint_rail_divider(p: &Painter, rail: Rect, y: f32, inset: f32, thickness: f32) {
+    let line = Rect::from_min_max(
+        pos2(rail.left() + inset, y - thickness * 0.5),
+        pos2(rail.right() - inset, y + thickness * 0.5),
+    );
+    p.rect_filled(line, CornerRadius::ZERO, SpPalette::FIELD_SEPARATOR);
+}
+
 pub(crate) fn columns(screen: Rect, rail_width: f32) -> (Rect, Rect) {
     let split = screen.left() + rail_width;
     (
@@ -330,6 +346,28 @@ mod tests {
             assert_eq!(observed.width(), column.width);
         }
         assert_eq!(cursor, 577.5);
+    }
+
+    #[test]
+    fn rail_divider_shares_viewport_padding_and_preserves_caller_thickness() {
+        let rail = Rect::from_min_size(pos2(4.0, 10.0), vec2(100.0, 80.0));
+        assert!((rail_label_inset(320.0, 1600.0, 1.0) - 34.4).abs() < 0.001);
+        let inset = rail_label_inset(rail.width(), 960.0, 2.0);
+        assert!((inset - 22.0).abs() < 0.001);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(160.0, 120.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            paint_rail_divider(ui.painter(), rail, 40.0, inset, 2.0);
+        });
+        out.textures_delta.clear();
+        let expected = Rect::from_min_max(pos2(26.0, 39.0), pos2(82.0, 41.0));
+        assert!(out.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Rect(r)
+                if r.rect == expected && r.fill == SpPalette::FIELD_SEPARATOR)
+        }));
     }
 
     #[test]

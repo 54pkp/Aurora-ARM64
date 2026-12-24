@@ -34,7 +34,7 @@ use super::primitives::{self, SpCapsuleStyle, SpTabItem};
 #[path = "gap16_home.rs"]
 pub(super) mod gap16;
 #[path = "home_scene_paint.rs"]
-mod home_scene_paint;
+pub(super) mod home_scene_paint;
 
 const MAX_BACKDROP_LRU: usize = 6;
 
@@ -2258,11 +2258,20 @@ fn draw_whats_new_panel(
         let fallback_header = art::header(item.app_id);
         let mut urls: Vec<&str> = item.image_urls.iter().map(String::as_str).collect();
         urls.push(fallback_header.as_str());
+        let mut news_painter = p.with_clip_rect(clip);
+        if odin && cr == CornerRadius::ZERO
+            && let Some(footer) = super::chrome::home_footer_art_band(bp, ui, s)
+            && let Some(extended) = home_scene_paint::footer_art_clip(news_painter.clip_rect(), footer)
+        {
+            // Only the real image extends under the chrome; all inputs, titles
+            // and focus remain on their original content clip.
+            news_painter.set_clip_rect(extended);
+        }
         let painted = if odin && cr == CornerRadius::ZERO {
             img_rect.intersect(clip).is_positive()
                 && w::cover_texture_first(ui, img_rect, &urls).is_some_and(|texture|
                     home_scene_paint::paint_news_art(
-                        &p.with_clip_rect(clip), img_rect, texture.id, texture.size))
+                        &news_painter, img_rect, texture.id, texture.size))
         } else {
             w::paint_cover_first(ui, img_rect, &urls, cr)
         };
@@ -4415,6 +4424,10 @@ mod tests {
                 out.textures_delta.clear();
                 let calls = loader.calls.lock().unwrap();
                 if !calls.is_empty() {
+                    if owner == 7 {
+                        assert!(matches!(ctx.try_load_bytes(&local_url), Ok(egui::load::BytesPoll::Ready { .. })),
+                            "the live painter's local candidate must have real bytes, not just a URL");
+                    }
                     assert!(calls.iter().all(|uri| if owner == 7 {
                         uri == expected // file:// requests use the original URI.
                     } else {

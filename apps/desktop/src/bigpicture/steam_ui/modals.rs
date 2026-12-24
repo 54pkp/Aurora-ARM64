@@ -123,7 +123,9 @@ fn flat_context_shell_with_scrim(
 ) -> primitives::SpModalChrome {
     let p = ui.painter().with_clip_rect(screen);
     let opacity = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
-    p.rect_filled(scrim, CornerRadius::ZERO, Color32::from_black_alpha((scrim_alpha * opacity).round() as u8));
+    if scrim_alpha > 0.0 {
+        p.rect_filled(scrim, CornerRadius::ZERO, Color32::from_black_alpha((scrim_alpha * opacity).round() as u8));
+    }
     p.rect_filled(card, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
     let inside = card.intersect(screen);
     let strips = [
@@ -471,9 +473,10 @@ fn draw_context_menu_modal(
         if high_contrast {
             flat_context_shell(ui, screen, flat_bounds, card, extent)
         } else {
-            // Only the evidenced launcher Power branch gets the D01 full
-            // viewport 85% dim. This egui fallback does not sample/blur.
-            flat_context_shell_with_scrim(ui, screen, screen, card, extent, 0.85 * 255.0)
+            // This D01 viewport is independent of ModalPosition and its hit
+            // strips. Draw one veil before the sharp card; do not reuse for Gear.
+            super::modal_backdrop_gl::paint_power_backdrop(ui.painter(), screen, s, extent, active);
+            flat_context_shell_with_scrim(ui, screen, screen, card, extent, 0.0)
         }
     } else {
         primitives::sp_modal_shell(ui, screen, card, extent, None, s)

@@ -38,6 +38,8 @@ mod settings_paint;
 pub(crate) mod settings_capture;
 #[path = "display_color_capture.rs"]
 pub(crate) mod display_color_capture;
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/osk_wash_paint.rs"]
+mod osk_wash_paint;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scene {
@@ -58,6 +60,11 @@ pub enum Scene {
     SettingsDisplayColorEntry,
     SettingsInternetPeer,
     HomeMainMenu,
+    // Synthetic D01 material diagnostic; excluded from standard screenshot batches.
+    PowerBackdropDiagnostic,
+    /// Material-only synthetic probes. Never in the golden comparison batch.
+    OskWashDiagnosticTop,
+    OskWashDiagnosticBottom,
 }
 
 impl Scene {
@@ -80,7 +87,13 @@ impl Scene {
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
-        if name == Self::SettingsInternetPeer.name() {
+        if name == Self::PowerBackdropDiagnostic.name() {
+            Some(Self::PowerBackdropDiagnostic)
+        } else if name == Self::OskWashDiagnosticTop.name() {
+            Some(Self::OskWashDiagnosticTop)
+        } else if name == Self::OskWashDiagnosticBottom.name() {
+            Some(Self::OskWashDiagnosticBottom)
+        } else if name == Self::SettingsInternetPeer.name() {
             Some(Self::SettingsInternetPeer)
         } else if name == Self::SettingsDisplayColorEntry.name() {
             Some(Self::SettingsDisplayColorEntry)
@@ -108,6 +121,9 @@ impl Scene {
             Self::SettingsDisplayColorEntry => "settings-display-color-entry",
             Self::SettingsInternetPeer => "settings-internet-peer",
             Self::HomeMainMenu => "home-main-menu",
+            Self::PowerBackdropDiagnostic => "power-backdrop-diagnostic",
+            Self::OskWashDiagnosticTop => "osk-wash-diagnostic-top",
+            Self::OskWashDiagnosticBottom => "osk-wash-diagnostic-bottom",
         }
     }
 
@@ -121,6 +137,27 @@ impl Scene {
         presentation: FixturePresentation,
         settings: Option<&settings_capture::SettingsCapture>,
     ) {
+        if self == Self::PowerBackdropDiagnostic {
+            let rect = Rect::from_min_max(pos2(100.0, 100.0), pos2(300.0, 200.0));
+            p.rect_filled(rect, 0.0, Color32::BLACK);
+            p.rect_filled(Rect::from_min_max(pos2(200.0, 100.0), rect.max), 0.0, Color32::WHITE);
+            crate::modal_backdrop_paint::paint_power_backdrop(p, rect, 1.0, 1.0, |marker| {
+                Some(std::sync::Arc::new(marker))
+            });
+            p.rect_filled(Rect::from_min_max(pos2(200.0, 140.0), pos2(220.0, 160.0)), 0.0, Color32::MAGENTA);
+            return;
+        }
+        if matches!(self, Self::OskWashDiagnosticTop | Self::OskWashDiagnosticBottom) {
+            // Synthetic panel placement input for the material regression,
+            // not the production keyboard layout or a SteamOS parity page.
+            let h = screen.height() * 0.25;
+            let y = if self == Self::OskWashDiagnosticTop { screen.top() } else { screen.bottom() - h };
+            let panel = Rect::from_center_size(
+                pos2(screen.center().x, y + h / 2.0), vec2(screen.width() * 0.8, h),
+            );
+            osk_wash_paint::paint_osk_wash(p, screen, panel, canvas.chrome_scale, false, |_, _, _, _| {});
+            return;
+        }
         if self == Self::SettingsInternetPeer {
             if let Some(peer) = canvas.internet_peer { peer.paint(p, screen, language); }
             return; // narrow scrolled rows and selected category only
@@ -330,11 +367,6 @@ impl Scene {
                 if self == Self::LibraryChrome && library_capture.is_some() {
                     library_backplate_paint::paint_library_footer_glass(&p, bar, true);
                 } else {
-                    if measured_home {
-                        // Take the already-composited body only. Then apply the
-                        // existing half-black bar and paint the legend above it.
-                        p.add(egui::PaintCallback { rect: bar, callback: std::sync::Arc::new(crate::HomeFooterBackdrop) });
-                    }
                     paint_footer_chrome_for_home(
                         &p,
                         bar,
@@ -471,6 +503,8 @@ fn measured_settings_status_redaction_suppresses_signal_without_reflow() {
 }
 
 use crate::footer_wash::paint_home_footer_wash;
+use crate::home_scene_paint;
+use crate::home_scene_paint::enqueue_software_footer as paint_home_footer_backdrop;
 
 pub(crate) fn fixture_fonts(cjk: bool, external: Option<&FixtureFonts>) -> FontDefinitions {
     const REGULAR: &[u8] = include_bytes!("../../../crates/ui/assets/fonts/Inter-Regular.ttf");
@@ -880,6 +914,10 @@ fn paint_bound_library(
 ) {
     use crate::fixture::{LIBRARY_COUNT, LIBRARY_FIRST_INDEX};
     use library_backplate_paint as gallery;
+    const COLUMNS: [f32; 6] = [46.0, 264.0, 482.0, 699.5, 917.5, 1135.5];
+    let measured_grid = (captured.is_some() && canvas.footer_css.is_some()).then(||
+        library_material_paint::installed_recent_metrics(library_material_paint::INSTALLED_RECENT_CONTENT_WIDTH)
+    ).flatten();
     let unit = snapshot_scale(canvas);
     gallery::paint_recent_backplate(p, screen, unit, captured.is_some() && canvas.footer_css.is_some());
     if let Some(state) = captured {
@@ -917,28 +955,41 @@ fn paint_bound_library(
         } else {
             LIBRARY_FIRST_INDEX + index
         };
-        let rect = gallery::captured_card_rect(screen.min, unit, index, index == 0);
+        let rect = if index == 0 {
+            snapshot_rect(screen, canvas, [41.5, 141.5, 181.0, 271.5])
+        } else if let Some(g) = &measured_grid {
+            snapshot_rect(screen, canvas, [
+                g.edge + (index % 6) as f32 * (g.width + g.gap),
+                148.5 + (index / 6) as f32 * (g.height + g.row_gap), g.width, g.height,
+            ])
+        } else {
+            snapshot_rect(
+                screen,
+                canvas,
+                [
+                    COLUMNS[index % 6],
+                    148.5 + 300.0 * (index / 6) as f32,
+                    172.0,
+                    258.0,
+                ],
+            )
+        };
         if index != 0 {
             // Reuse live resting-capsule elevation rather than fitting a
             // new per-image shadow or color to the reference.
             paint_capsule_resting_shadow(p, rect, CornerRadius::ZERO, unit);
         }
         gallery::paint_recent_card_art(p, rect, crate::fixture::id(slot), textures[slot].size(), index == 0);
-        if index == 0 {
-            if let Some(state) = captured {
-                gallery::paint_recent_focus_rim(p, rect, unit);
-                let (controller, compatible) = state.badges();
-                gallery::paint_focused_badges(p, rect, unit, controller, compatible);
-            } else {
-                p.rect_stroke(rect, 0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Outside);
-            }
+        let focused = index == 0;
+        if focused && captured.is_none() {
+            p.rect_stroke(rect, 0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Outside);
         }
-        if let Some(count) = captured.and_then(|state| state.corner_count(index)) {
-            gallery::paint_corner_count(p, rect, unit, count);
-        }
-        // Neutral strip geometry is visible even when no verified date is staged.
         let date = captured.and_then(|state| state.date_label(index, language));
-        gallery::paint_recent_date_strip(p, rect, index == 0, unit, date.as_deref());
+        gallery::paint_recent_card_decorations(p, rect, unit, gallery::RecentCardDecor {
+            focused, show_rim: captured.is_some(),
+            badges: captured.map(|state| state.badges(index, focused)).unwrap_or_default(),
+            date: date.as_deref(), reserve_date_strip: true,
+        });
     }
 }
 
@@ -1097,6 +1148,18 @@ fn paint_bound_installed_activity(
         p, strip, screen, &tabs, 0, GlyphFamily::Keyboard,
         tab_band_paint::DetailTabStyle { scale, high_contrast: false, native_rail: true },
         None, |_, _, _| Default::default(),
+    );
+    // This installed projection has no independently bound, same-state social
+    // records. Call the stock production body painter with that absence: no
+    // names, generic avatar, status, panel or space are synthesized.
+    detail_body_paint::paint_detail_activity_friends::<()>(
+        p, detail_body_paint::detail_activity_body_area(strip, scale), screen, &[],
+        detail_body_paint::DetailFriendSectionText {
+            friends: tr_for_language(language, "Friends"),
+            playing_now: tr_for_language(language, "Playing now"),
+            in_game: tr_for_language(language, "In-Game"),
+        },
+        scale, |_, _| None,
     );
 }
 

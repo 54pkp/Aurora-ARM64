@@ -1,4 +1,8 @@
 //! Shared Steam Library gallery material, rail, portrait and footer painting.
+
+#[path = "library_controller_glyph_paint.rs"]
+mod library_controller_glyph_paint;
+
 use super::{SpPalette, glyphs, paint::GlyphFamily, primitives, w};
 use glyphs::{GlyphStyle, SteamGlyph};
 use egui::{
@@ -132,18 +136,40 @@ pub(crate) fn recent_column_offset(column: usize, scale: f32) -> f32 {
 }
 
 pub(crate) fn captured_card_rect(origin: Pos2, unit: f32, index: usize, focused: bool) -> Rect {
-    let rect = if index == 0 && focused {
-        [41.5, 141.5, 181.0, 271.5]
-    } else {
-        [COLUMNS[index % COLUMNS.len()], 148.5 + 300.0 * (index / COLUMNS.len()) as f32, 172.0, 258.0]
-    };
-    css_rect(origin, unit, rect)
+    let resting = css_rect(origin, unit, [
+        COLUMNS[index % COLUMNS.len()], 148.5 + 300.0 * (index / COLUMNS.len()) as f32, 172.0, 258.0,
+    ]);
+    if focused { settled_recent_focus_rect(resting, unit, false) } else { resting }
+}
+
+/// The measured focus transform is relative to the real resting cell (172脳258 to
+/// 181脳271.5 CSS, including the half-pixel vertical bias). It never changes hit
+/// registration, scroll or focus identity, and is not applied during animation.
+pub(crate) fn settled_recent_focus_rect(resting: Rect, unit: f32, reduced_motion: bool) -> Rect {
+    if reduced_motion || !resting.is_finite() || !resting.is_positive() || !unit.is_finite() || unit <= 0.0 {
+        return resting;
+    }
+    Rect::from_min_size(resting.min - vec2(4.5, 7.0) * unit,
+        resting.size() + vec2(9.0, 13.5) * unit)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecentRailCategory {
+    GreatOnDeck, SteamOsCompatible, AllGames, Installed, Favorites, Collections, NonSteam, Soundtracks, RemotePlay,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct RailTab<'a> {
+    pub(crate) category: RecentRailCategory,
     pub(crate) label: &'a str,
     pub(crate) count: Option<usize>,
+}
+
+fn recent_rail_has_canonical_slots(tabs: &[RailTab<'_>; 7]) -> bool {
+    use RecentRailCategory::*;
+    let lead = tabs[0].category;
+    matches!(lead, GreatOnDeck | SteamOsCompatible)
+        && tabs.map(|tab| tab.category) == [lead, AllGames, Installed, Favorites, Collections, NonSteam, Soundtracks]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -152,6 +178,7 @@ pub(crate) fn paint_recent_rail(
     family: GlyphFamily, flanks: [SteamGlyph; 2],
     mut register_focus: impl FnMut(usize, Rect) -> bool,
 ) {
+    if !recent_rail_has_canonical_slots(&tabs) { return; }
     let bold = FontId::new(12.0 * s, FontFamily::Name("bold".into()));
     for (bounds, glyph) in [[38.0, 58.5, 27.0, 20.5], [1289.5, 58.5, 26.0, 20.5]]
         .into_iter().zip(flanks)
@@ -270,6 +297,7 @@ fn tracked_layout(p: &Painter, label: &str, font: FontId, tracking: f32, ink: Co
 
 #[allow(dead_code)] // Native semantic labels/counts may be wider than the measured capture.
 pub(crate) fn recent_rail_fits(p: &Painter, unit: f32, tabs: &[RailTab<'_>; 7]) -> bool {
+    if !recent_rail_has_canonical_slots(tabs) { return false; }
     let font = FontId::new(12.0 * unit, FontFamily::Name("bold".into()));
     let fits = |value: &str, width: f32| {
         tracked_layout(p, value, font.clone(), 0.5 * unit, Color32::WHITE).size().x <= width * unit + 0.5
@@ -579,7 +607,7 @@ pub(crate) fn controller_mesh(rect: Rect) -> Mesh {
     // Default SVG preserveAspectRatio xMidYMid meet keeps the source ratio.
     let side = rect.width().min(rect.height());
     let square = Rect::from_center_size(rect.center(), vec2(side, side));
-    even_odd_mesh(square, 36., crate::controller_full::CONTOURS, CONTROLLER_FULL_COLOR)
+    even_odd_mesh(square, 36., library_controller_glyph_paint::CONTOURS, CONTROLLER_FULL_COLOR)
 }
 
 fn even_odd_mesh(rect: Rect, viewbox: f32, contours: &[&[[f32; 2]]], color: Color32) -> Mesh {
@@ -629,14 +657,67 @@ fn even_odd_mesh(rect: Rect, viewbox: f32, contours: &[&[[f32; 2]]], color: Colo
 
 pub(crate) const STEAMOS_COMPAT_COLOR: Color32 = Color32::from_rgb(25, 159, 255);
 pub(crate) const CONTROLLER_FULL_COLOR: Color32 = Color32::from_rgb(220, 222, 223);
-pub(crate) fn paint_focused_badges(p: &Painter, card: Rect, s: f32, controller: bool, compatible: bool) {
-    if !controller && !compatible { return; }
-    let shell = focused_badge_shell(card, s);
-    p.rect_filled(shell, (shell.height() / 2.).round() as u8, Color32::from_black_alpha(179));
-    if controller { p.add(controller_mesh(left_badge_rect(shell, s))); }
-    if compatible { p.add(compatible_mesh(right_badge_rect(shell, s))); }
+/// Only explicitly observed positive indications are drawn. Deck Verified,
+/// installation state and friend counts are not substitutes for these inputs.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RecentBadgeState {
+    pub(crate) controller_full: bool,
+    pub(crate) steam_os_compatible: bool,
+    pub(crate) group_count: Option<u8>,
 }
-pub(crate) fn paint_corner_count(
+
+impl RecentBadgeState {
+    fn focused_layout(self, card: Rect, unit: f32) -> Option<(Rect, Option<Rect>, Option<Rect>)> {
+        let pair = focused_badge_shell(card, unit);
+        let controller = left_badge_rect(pair, unit);
+        let steam_os = right_badge_rect(pair, unit);
+        match (self.controller_full, self.steam_os_compatible) {
+            (false, false) => None,
+            (true, true) => Some((pair, Some(controller), Some(steam_os))),
+            (show_controller, _) => {
+                let icon = if show_controller { controller } else { steam_os };
+                let width = icon.width() + 9.0 * unit;
+                let shell = Rect::from_min_max(pos2(pair.right() - width, pair.top()), pair.max);
+                let icon = icon.translate(vec2(shell.center().x - icon.center().x, 0.0));
+                Some((shell, show_controller.then_some(icon), (!show_controller).then_some(icon)))
+            }
+        }
+    }
+
+    /// Leave room for the existing live status badges without relabeling
+    /// them or covering them with a controller/SteamOS indication.
+    pub(crate) fn focused_right_reserve(self, card: Rect, unit: f32) -> f32 {
+        self.focused_layout(card, unit).map_or(0.0, |(shell, _, _)| card.right() - shell.left())
+    }
+}
+
+pub(crate) struct RecentCardDecor<'a> {
+    pub(crate) focused: bool,
+    pub(crate) show_rim: bool,
+    pub(crate) badges: RecentBadgeState,
+    pub(crate) date: Option<&'a str>,
+    pub(crate) reserve_date_strip: bool,
+}
+
+pub(crate) fn paint_recent_card_decorations(p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>) {
+    if !card.is_finite() || !card.is_positive() || !unit.is_finite() || unit <= 0.0 { return; }
+    if decor.focused && decor.show_rim {
+        paint_recent_focus_rim(p, card, unit);
+    }
+    if decor.focused && let Some((shell, controller, steam_os)) = decor.badges.focused_layout(card, unit) {
+        p.rect_filled(shell, (shell.height() / 2.).round() as u8, Color32::from_black_alpha(179));
+        if let Some(icon) = controller { p.add(controller_mesh(icon)); }
+        if let Some(icon) = steam_os { p.add(compatible_mesh(icon)); }
+    }
+    if let Some(count) = decor.badges.group_count.filter(|count| (2..=99).contains(count)) {
+        paint_corner_count(p, card, unit, count);
+    }
+    if decor.reserve_date_strip || decor.date.is_some() {
+        paint_recent_date_strip(p, card, decor.focused, unit, decor.date);
+    }
+}
+
+fn paint_corner_count(
     p: &Painter, card: Rect, s: f32, count: u8,
 ) {
     let center = card.left_bottom() + vec2((4.0 + 11.75) * s, -(4.0 + 11.75) * s);
@@ -665,6 +746,53 @@ mod tests {
             }
             assert!(COLUMNS[5] * unit + card.x < RECENT_REFERENCE_WIDTH * unit);
         }
+    }
+
+    #[test]
+    fn settled_focus_is_relative_for_every_column_and_respects_reduced_motion() {
+        let origin = pos2(10.0, 20.0);
+        for column in 0..6 {
+            let rest = captured_card_rect(origin, 1.0, column, false);
+            let focus = settled_recent_focus_rect(rest, 1.0, false);
+            assert_eq!(focus.size(), vec2(181.0, 271.5));
+            assert_eq!(focus.min, rest.min - vec2(4.5, 7.0));
+            assert_eq!(focus, captured_card_rect(origin, 1.0, column, true));
+            assert_eq!(settled_recent_focus_rect(rest, 1.0, true), rest);
+        }
+    }
+
+    #[test]
+    fn recent_rail_keeps_actual_lead_identity_and_rejects_misordered_tabs() {
+        use RecentRailCategory::*;
+        for lead in [GreatOnDeck, SteamOsCompatible] {
+            let mut tabs = [lead, AllGames, Installed, Favorites, Collections, NonSteam, Soundtracks]
+                .map(|category| RailTab { category, label: "real label", count: None });
+            assert!(recent_rail_has_canonical_slots(&tabs));
+            assert_eq!(tabs[0].category, lead);
+            tabs.swap(2, 3);
+            assert!(!recent_rail_has_canonical_slots(&tabs));
+            tabs.swap(2, 3);
+            tabs[0].category = RemotePlay;
+            assert!(!recent_rail_has_canonical_slots(&tabs));
+        }
+    }
+
+    #[test]
+    fn recent_focus_badges_omit_unknown_inputs_and_reserve_legacy_status_space() {
+        let card = captured_card_rect(Pos2::ZERO, 1.0, 0, true);
+        let none = RecentBadgeState::default();
+        assert!(none.focused_layout(card, 1.0).is_none());
+        assert_eq!(none.focused_right_reserve(card, 1.0), 0.0);
+        let observed_controller = RecentBadgeState { controller_full: true, ..none };
+        let (shell, controller, steam_os) = observed_controller.focused_layout(card, 1.0).unwrap();
+        assert!(shell.contains_rect(controller.unwrap()));
+        assert!(steam_os.is_none() && observed_controller.group_count.is_none());
+        assert_eq!(card.right() - observed_controller.focused_right_reserve(card, 1.0), shell.left());
+        let pair = RecentBadgeState { steam_os_compatible: true, ..observed_controller };
+        let (shell, controller, steam_os) = pair.focused_layout(card, 1.0).unwrap();
+        assert_eq!(shell, focused_badge_shell(card, 1.0));
+        assert_eq!(controller, Some(left_badge_rect(shell, 1.0)));
+        assert_eq!(steam_os, Some(right_badge_rect(shell, 1.0)));
     }
 
     #[test]

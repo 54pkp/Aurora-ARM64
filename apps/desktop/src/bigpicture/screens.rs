@@ -6,6 +6,7 @@ mod broadcasts;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod community_news;
 pub(super) mod library_search;
+mod library_search_entry;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) mod controller_layout;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -2952,6 +2953,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
                 soundtrack,
                 last_played_unix: played.last,
                 never_played: played.never,
+                full_controller: game && e.owned.is_some_and(|o| o.categories.contains(&28)),
                 deck_badge: if soundtrack || !draw_deck_badges {
                     super::steam_ui::library::CapsuleDeckBadge::None
                 } else {
@@ -8889,24 +8891,55 @@ type GlobalSearchHits = std::sync::Arc<Vec<(AppId, String, bool)>>;
 /// Retain only the last search, including empty results. Typing must not depend
 /// on Store connectivity, and idle frames must not rescan a large library.
 fn global_library_hits(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, raw: &str) -> GlobalSearchHits {
-    let Some(collections_rev) = with_library(f.app, f.actions, |lib, _| lib.collections_rev()) else {
-        // A missing visibility provider is not equivalent to a valid revision zero.
-        return Default::default();
+    // AuroraDefault retains its existing fallback and cache.
+    global_library_hits_impl(bp, ui, f, raw, None).unwrap_or_default()
+}
+
+fn global_library_hits_verified(bp: &mut BigPicture, ui: &Ui, f: &mut Frame,
+    raw: &str, visibility: library_search_entry::LibraryVisibility,
+) -> Option<GlobalSearchHits> {
+    if visibility.owner != f.app.state.steam_id {
+        return None;
+    }
+    global_library_hits_impl(bp, ui, f, raw, Some(visibility))
+}
+
+fn global_library_hits_impl(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, raw: &str,
+    visibility: Option<library_search_entry::LibraryVisibility>,
+) -> Option<GlobalSearchHits> {
+    type NativeProof = (String, library_search_entry::LibraryVisibility);
+    let collections_rev = if let Some(proof) = &visibility {
+        proof.revision
+    } else {
+        with_library(f.app, f.actions, |lib, _| lib.collections_rev())?
     };
     let prefer_han = i18n::language() == i18n::Lang::SimplifiedChinese;
     let signature = Id::unique((raw, f.app.state.steam_id, f.app.apps_rev, f.app.local_rev,
         f.app.player_games_rev, collections_rev, prefer_han, f.app.demo));
-    let key = Id::unique("bp-global-library-hits");
-    if let Some((old, hits)) = ui.ctx().data(|d| d.get_temp::<(Id, GlobalSearchHits)>(key))
-        && old == signature
+    // A replaced provider can repeat its revision. Only an exact owner,
+    // query and hidden snapshot comparison may validate a native cache hit.
+    let proof = visibility.as_ref().map(|v| (raw.to_owned(), v.clone()));
+    let key = Id::unique(if visibility.is_some() {
+        "bp-native-global-library-hits"
+    } else {
+        "bp-global-library-hits"
+    });
+    if let Some((old, old_proof, hits)) =
+        ui.ctx().data(|d| d.get_temp::<(Id, Option<NativeProof>, GlobalSearchHits)>(key))
+        && old == signature && old_proof == proof
     {
-        return hits;
+        return Some(hits);
     }
-    *bp.scroller("global-library-hits") = Default::default();
-    *bp.scroller("global-store-hits") = Default::default();
-    let Some(hidden) = with_library(f.app, f.actions, |lib, _| lib.hidden_set()) else {
-        // Do not expose hidden titles when the per-account visibility data is unavailable.
-        return Default::default();
+    // The native visit owns scroll restoration. A visibility refresh in
+    // one source must not reset the other source's same-query return anchor.
+    if visibility.is_none() {
+        *bp.scroller("global-library-hits") = Default::default();
+        *bp.scroller("global-store-hits") = Default::default();
+    }
+    let hidden = if let Some(proof) = &visibility {
+        proof.hidden.clone()
+    } else {
+        std::sync::Arc::new(with_library(f.app, f.actions, |lib, _| lib.hidden_set())?)
     };
     let query = library_search::Query::new(raw);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -8925,8 +8958,8 @@ fn global_library_hits(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, raw: &str) -
     }).collect();
     library_search::rank_filtered_entries(raw, &mut rows, |(id, title, installed)| (*id, title.as_str(), *installed, 0));
     let hits = std::sync::Arc::new(rows);
-    ui.ctx().data_mut(|d| d.insert_temp(key, (signature, hits.clone())));
-    hits
+    ui.ctx().data_mut(|d| d.insert_temp(key, (signature, proof, hits.clone())));
+    Some(hits)
 }
 
 #[cfg(test)]
@@ -9015,6 +9048,7 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
     let steam_skin = paint_steam_viewport_bg(ui, f, top);
+    let native = steam_skin.then(|| library_search_entry::Entry::prepare(bp, ui, f));
     // Search a moment after typing stops.
     debounce_store_query(&mut bp.submitted, bp.query.trim(), f.now - bp.query_changed);
 
@@ -9057,7 +9091,9 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     if hit.focused {
         bp.focus.ring_around(field, field_r);
     }
-    if !bp.search_osk_open && ui.is_enabled() && (hit.activated || f.x) {
+    if !bp.search_osk_open && ui.is_enabled() && (hit.activated || f.x)
+        && native.as_ref().is_none_or(|entry| entry.accepts_inputs())
+    {
         bp.search_osk_open = true;
         bp.osk.reset_focus();
     }
@@ -9068,6 +9104,9 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         bp.focus.current = Some(box_id);
     }
 
+    if let Some(entry) = native {
+        return entry.draw(bp, ui, f, top, y, browse_hits, Store::search_for_view);
+    }
     let query = bp.query.trim().to_owned();
     if query.is_empty() {
         return y - top;
@@ -12423,6 +12462,7 @@ mod steam_skin_screens_tests {
                 last_played_unix: None,
                 never_played: false,
                 deck_badge: steam_capsule_deck_badge(deck),
+                full_controller: false,
             },
             playtime_mins: 0,
             size_bytes: 0,

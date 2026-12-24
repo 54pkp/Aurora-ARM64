@@ -35,6 +35,8 @@ pub(crate) mod glyphs;
 pub(crate) mod home;
 pub(crate) mod library;
 pub(crate) mod main_menu;
+pub(crate) mod modal_backdrop_gl;
+pub(crate) mod modal_backdrop_paint;
 pub(crate) mod modals;
 pub(crate) mod osk;
 pub(crate) mod primitives;

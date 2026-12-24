@@ -5,9 +5,6 @@ mod app;
 mod perf_trace;
 mod autoscroll;
 mod bigpicture;
-// SteamUI full-controller glyph contours, shared with the headless shell.
-#[path = "../../../tools/steam-ui-headless/src/controller_full.rs"]
-mod controller_full;
 mod builtin;
 mod chrome;
 mod demo;
@@ -185,6 +182,7 @@ fn main() -> eframe::Result {
     ui::native::run("SteamInRust", options, Box::new(move |cc| {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         odin_session::verify_window(cc)?;
+        bigpicture::steam_ui::chrome::set_glow_backdrop_enabled(&cc.egui_ctx, cc.gl.as_deref());
         Ok(Box::new(app::SteamApp::new(cc, link)))
     }))
 }

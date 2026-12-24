@@ -494,6 +494,94 @@ mod tests {
         assert!(!stage.exists());
     }
 
+    #[tokio::test]
+    async fn torn_recorded_update_keeps_old_files_until_all_parts_verify() {
+        use depot::manifest::{Chunk, FileEntry};
+        use sha1::{Digest, Sha1};
+        use std::{os::unix::fs::FileExt, sync::Arc, sync::atomic::Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let cases = [
+            ("ready.bin", b"oldready", b"AAAABBBB"),
+            ("torn.bin", b"oldtorn!", b"CCCCDDDD"),
+        ];
+        for (name, previous, _) in cases {
+            fs::write(game.join(name), previous).unwrap();
+        }
+
+        let entry = |name: &str, data: &[u8]| FileEntry {
+            name: name.into(),
+            size: data.len() as u64,
+            sha: Sha1::digest(data).to_vec(),
+            chunks: data.chunks_exact(4).enumerate().map(|(i, bytes)| Chunk {
+                sha: Sha1::digest(bytes).to_vec(), offset: (i * 4) as u64,
+                size: 4, compressed: 4,
+            }).collect(),
+            directory: false, executable: false, link: None,
+        };
+        let job = || depot::DepotJob {
+            depot: 5, key: vec![0; 32],
+            old: Some(depot::Manifest {
+                depot: 5, gid: 8,
+                files: cases.iter().map(|&(name, old, _)| entry(name, old)).collect(),
+                ..Default::default()
+            }),
+            manifest: depot::Manifest {
+                depot: 5, gid: 9,
+                files: cases.iter().map(|&(name, _, new)| entry(name, new)).collect(),
+                ..Default::default()
+            },
+        };
+        let parts = || {
+            let g = game.clone();
+            Arc::new(depot::install::owned_parts::Parts::resumable(
+                7, vec![(5, 9)], depot::install::manifest_hash_for_jobs(&[job()]),
+                move || Ok(File::open(&g)?),
+            ))
+        };
+        let writer = lock_directory(&File::open(root.path()).unwrap()).unwrap();
+        let attempt = |progress| depot::install::install_recorded(
+            Arc::new(depot::Cdn::new(Vec::new())), &game, vec![job()],
+            progress, writer.clone(), parts(), |_| Ok(()),
+        );
+        let stage = game.join(parts().stage_name());
+
+        assert!(matches!(attempt(Arc::new(depot::Progress::default())).await, Err(depot::Error::NoServers)));
+        fs::write(stage.join("0"), cases[0].2).unwrap();
+        let torn = stage.join("1");
+        fs::write(&torn, b"CCCCD").unwrap();
+
+        let failed = Arc::new(depot::Progress::default());
+        assert!(matches!(attempt(failed.clone()).await, Err(depot::Error::NoServers)));
+        assert_eq!(failed.files_total.load(Ordering::Relaxed), 2);
+        assert_eq!(failed.files_done.load(Ordering::Relaxed), 1);
+        assert_eq!(failed.bytes_reused.load(Ordering::Relaxed), 12);
+        assert_eq!(failed.disk_done.load(Ordering::Relaxed), 12);
+        assert_eq!(failed.download_total.load(Ordering::Relaxed), 4);
+        assert_eq!(failed.downloaded.load(Ordering::Relaxed), 0);
+        assert_eq!(failed.written.load(Ordering::Relaxed), 0);
+        // The fully verified sibling must not replace its installed copy early.
+        for (name, previous, _) in cases {
+            assert_eq!(fs::read(game.join(name)).unwrap().as_slice(), previous);
+        }
+        assert_eq!(fs::read(stage.join("0")).unwrap(), cases[0].2.as_slice());
+        assert_eq!(fs::read(&torn).unwrap(), b"CCCCD\0\0\0");
+
+        fs::OpenOptions::new().write(true).open(&torn).unwrap().write_all_at(b"DDDD", 4).unwrap();
+        let ready = Arc::new(depot::Progress::default());
+        let report = attempt(ready.clone()).await.unwrap();
+        assert_eq!((report.reused_bytes, report.downloaded_bytes), (16, 0));
+        assert_eq!(ready.files_done.load(Ordering::Relaxed), 2);
+        assert_eq!(ready.download_total.load(Ordering::Relaxed), 0);
+        assert_eq!(ready.written.load(Ordering::Relaxed), 0);
+        for (name, _, new) in cases {
+            assert_eq!(fs::read(game.join(name)).unwrap().as_slice(), new);
+        }
+        assert!(!stage.exists());
+    }
+
     #[test]
     fn full_length_sparse_part_does_not_reduce_the_peak() {
         assert_eq!(additional(8192, Some((8192, 0)), 4096), 8192);

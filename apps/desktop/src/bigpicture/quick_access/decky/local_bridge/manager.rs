@@ -454,7 +454,6 @@ struct Manager {
     events: mpsc::Sender<Notice>,
     open_window: Instant,
     opens: u32,
-    sent_fallback_notices: bool,
 }
 
 pub(in super::super) fn start(
@@ -482,7 +481,6 @@ pub(in super::super) fn start(
         events,
         open_window: Instant::now(),
         opens: 0,
-        sent_fallback_notices: false,
     };
     tokio::spawn(async move { manager.run(commands, conn_rx, revocations).await })
 }
@@ -596,7 +594,6 @@ impl Manager {
                         if self.handles.is_empty(){
                             self.last_identity=None;
                             self.config.write_context=None;
-                            self.sent_fallback_notices=false;
                         }
                         if matches!(handle.state,HandleState::Connecting){
                             // This page socket never opened. Retain only its
@@ -966,18 +963,8 @@ impl Manager {
                 if let Some(HandleState::Open { role, .. }) = self.handles.get_mut(&id).map(|handle| &mut handle.state) {
                     *role = Role::Manager;
                 }
-                if !self.sent_fallback_notices
-                    && let Some(ctx) = &self.config.write_context
-                {
-                    self.sent_fallback_notices = true;
-                    for envelope in wine_cellar::startup_fallback_notices(
-                        &ctx.installed,
-                        ctx.global_default.as_deref(),
-                        &ctx.per_app,
-                    ) {
-                        let _ = self.output.send(BridgeOutput::Page(page_message(id, &envelope))).await;
-                    }
-                }
+                // A state query authorizes backend status, not disclosure
+                // of host preference diagnostics from the planning snapshot.
             }
         }
     }
@@ -1470,7 +1457,6 @@ impl Manager {
         if state.is_some() && self.handles.is_empty() {
             self.last_identity = None;
             self.config.write_context = None;
-            self.sent_fallback_notices = false;
         }
         if let Some(tx) = self.senders.remove(&id) {
             let _ = tx.try_send(ConnCommand::Close);
@@ -1819,7 +1805,6 @@ mod tests {
             events: events_tx,
             open_window: Instant::now(),
             opens: 0,
-            sent_fallback_notices: false,
         };
         (manager, out_rx)
     }
@@ -2375,6 +2360,16 @@ mod tests {
         let (mut manager, mut out, mut requesting, mut observing) =
             manager_with_inert_verified_endpoints(confirmed_fixture_result);
         assert_eq!(manager.config.advertisement()["readOnly"], json!(true));
+        // A planning opt-in can populate this snapshot without a write review.
+        let planning = CompatWriteContext {
+            policy: WritePolicy::PermissionGated, steam_root: None, installed: vec![],
+            global_default: None, per_app: BTreeMap::from([(42, "Fixture-Removed".into())]),
+            active: ActiveSession::idle(),
+        };
+        assert!(!wine_cellar::startup_fallback_notices(
+            &planning.installed, planning.global_default.as_deref(), &planning.per_app,
+        ).is_empty());
+        manager.config.write_context = Some(planning);
         manager_deliver_fixture_opened(&mut manager, &mut out, 1).await;
         manager_deliver_fixture_opened(&mut manager, &mut out, 2).await;
         assert!(out.try_recv().is_err());
@@ -2382,7 +2377,7 @@ mod tests {
         manager_request_read_only_status(&mut manager, 1).await;
         assert_one_read_only_request(&mut requesting);
         assert!(observing.try_recv().is_err());
-        assert!(out.try_recv().is_err(), "a local tools snapshot is not an UpdateState reply");
+        assert!(out.try_recv().is_err(), "no host preference diagnostic or synthetic state");
         assert!(matches!(&manager.handles[&1].state, HandleState::Open { role: Role::Manager, .. }));
 
         let state = fixture_backend_state();

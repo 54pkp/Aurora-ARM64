@@ -279,6 +279,119 @@ pub(super) fn detail_friend_card_rects(area: Rect, count: usize, s: f32) -> Vec<
     }).collect()
 }
 
+/// A verified Activity row; missing data is represented as absence, not placeholder ink.
+/// Artwork identity stays with the caller until a texture is resolved.
+pub(super) struct DetailFriendCard<'a, A> {
+    pub name: &'a str,
+    pub in_game_now: bool,
+    pub avatar: Option<A>,
+}
+
+pub(super) struct DetailFriendSectionText<'a> {
+    pub friends: &'a str,
+    pub playing_now: &'a str,
+    pub in_game: &'a str,
+}
+
+pub(super) fn detail_activity_body_area(flow_strip: Rect, s: f32) -> Rect {
+    Rect::from_min_size(
+        pos2(flow_strip.left(), flow_strip.bottom() + 18.0 * s),
+        vec2(flow_strip.width(), 1.0),
+    )
+}
+
+pub(super) fn paint_detail_stock_friends_heading(p: &Painter, rect: Rect, label: &str, s: f32) {
+    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    paint::line(&p, rect.left_center(), Align2::LEFT_CENTER, label,
+        w::font_medium(18.0 * s), SpPalette::HIGH_EMPHASIS, rect.width());
+}
+
+fn paint_detail_playing_heading(p: &Painter, rect: Rect, label: &str, scale: f32) {
+    if label.is_empty() { return; }
+    let s = primitives::sanitize_scale(scale);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&label.to_uppercase(), 0.0, egui::text::TextFormat {
+        font_id: w::font_bold(SpTypography::FIELD_DESC * s),
+        extra_letter_spacing: 0.5 * s,
+        color: SpPalette::LABEL_SUBTEXT,
+        ..Default::default()
+    });
+    job.wrap.max_width = rect.width().max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = p.layout_job(job);
+    let pos = Align2::LEFT_CENTER.anchor_size(rect.left_center(), galley.size()).min;
+    p.with_clip_rect(rect.intersect(p.clip_rect())).galley(pos, galley, SpPalette::LABEL_SUBTEXT);
+}
+
+/// Draw the stock Detail friend body only from the selected view's supplied rows.
+/// This has no action/identity lookup and never substitutes a generic avatar.
+/// The native loader and offline fixtures may resolve art differently; visual
+/// geometry, crop, clipping and status rendering are owned here in both cases.
+pub(super) fn paint_detail_activity_friends<A>(
+    p: &Painter, area: Rect, clip: Rect, friends: &[DetailFriendCard<'_, A>],
+    text: DetailFriendSectionText<'_>, s: f32,
+    mut resolve_avatar: impl FnMut(&A, Rect) -> Option<egui::load::SizedTexture>,
+) -> f32 {
+    if friends.is_empty() || !primitives::rect_is_finite(area) || !s.is_finite() || s <= 0.0 {
+        return 0.0;
+    }
+    let layer_clip = p.clip_rect();
+    let p = p.with_clip_rect(clip.intersect(layer_clip));
+    let row = |top, h| Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), h));
+
+    let title = row(area.top(), 28.0 * s);
+    paint_detail_stock_friends_heading(&p, title, text.friends, s);
+    let mut y = title.bottom() + 4.0 * s;
+    if friends.iter().all(|friend| friend.in_game_now) {
+        let label = row(y, 22.0 * s);
+        paint_detail_playing_heading(&p, label, text.playing_now, s);
+        y = label.bottom();
+    }
+    let cards_area = row(y, 1.0);
+    let cards = detail_friend_card_rects(cards_area, friends.len(), s);
+    let Some(last) = cards.last() else { return y - area.top() + 14.0 * s; };
+    let panel = Rect::from_min_max(cards_area.min, pos2(area.right(), last.bottom() + 10.0 * s));
+    let clipped = panel.intersect(p.clip_rect());
+    if clipped.is_positive() {
+        let p = p.with_clip_rect(clipped);
+        p.rect_filled(panel, 0, SpPalette::GREYNEUTRAL_10.gamma_multiply(0.20));
+        for (friend, card) in friends.iter().zip(cards) {
+            let visible_card = card.intersect(clipped);
+            if !visible_card.is_positive() { continue; }
+            let p = p.with_clip_rect(visible_card);
+            let side = (36.0 * s).min(card.height() - 8.0 * s);
+            let art = Rect::from_center_size(
+                pos2(card.left() + 6.0 * s + side * 0.5, card.center().y), vec2(side, side),
+            );
+            // Hold the text position while a supplied avatar is still loading.
+            let reserve_art = friend.avatar.is_some() && side > 0.0
+                && card.right() - art.right() >= 40.0 * s;
+            let visible_art = art.intersect(clipped);
+            let can_paint_art = side > 0.0 && visible_art.is_positive()
+                && (clipped.contains_rect(art) || art.intersect(layer_clip) == visible_art);
+            if reserve_art && can_paint_art
+                && let Some(texture) = friend.avatar.as_ref().and_then(|avatar| resolve_avatar(avatar, art))
+                && let Some(uv) = detail_cover_uv(texture.size, art)
+            {
+                p.image(texture.id, art, uv, Color32::WHITE);
+            }
+            let left = if reserve_art { art.right() + 6.0 * s } else { card.left() + 6.0 * s };
+            let width = card.right() - left - 6.0 * s;
+            if width <= 0.0 { continue; }
+            let y = card.center().y;
+            paint::line(&p, pos2(left, if friend.in_game_now { y - 7.0*s } else { y }),
+                Align2::LEFT_CENTER, friend.name, w::font_medium(15.0*s), SpPalette::HIGH_EMPHASIS, width);
+            if friend.in_game_now {
+                paint::line(&p, pos2(left, y + 11.0*s), Align2::LEFT_CENTER, text.in_game,
+                    w::font(12.0*s), SpPalette::GREYNEUTRAL_11, width);
+            }
+        }
+    }
+    panel.bottom() - area.top() + 14.0 * s
+}
+
 pub(super) fn detail_cover_uv(image: egui::Vec2, rect: Rect) -> Option<Rect> {
     if !primitives::rect_is_finite(rect)
         || !image.x.is_finite()
@@ -736,6 +849,79 @@ fn box_pass(src: &[[u8; 3]], dst: &mut [[u8; 3]], w: usize, h: usize, r: usize, 
 #[cfg(test)]
 mod detail_material_tests {
     use super::*;
+
+    fn friends_test_text() -> DetailFriendSectionText<'static> {
+        DetailFriendSectionText { friends: "Test friend list",
+            playing_now: "Test active list", in_game: "Test in game" }
+    }
+
+    fn friends_test_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        for family in [w::font_medium(18.0).family, w::font_bold(18.0).family] {
+            fonts.families.entry(family).or_insert_with(|| fallback.clone());
+        }
+        ctx.set_fonts(fonts);
+        ctx
+    }
+
+    #[test]
+    fn unbound_detail_friends_reserve_no_space_request_no_asset_and_paint_no_state() {
+        let ctx = friends_test_context();
+        let view = Rect::from_min_max(Pos2::ZERO, pos2(620.0, 450.0));
+        let bounds = Rect::from_min_size(pos2(20.0, 50.0), vec2(580.0, 1.0));
+        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let height = paint_detail_activity_friends::<()>(
+                ui.painter(), bounds, view, &[], friends_test_text(), 1.0,
+                |_, _| panic!("absent rows must not resolve assets"),
+            );
+            assert_eq!(height, 0.0);
+        });
+        frame.textures_delta.clear();
+        assert!(!frame.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(_) | egui::Shape::Mesh(_)
+        ) || matches!(&shape.shape, egui::Shape::Rect(r)
+            if r.fill == SpPalette::GREYNEUTRAL_10.gamma_multiply(0.20))));
+    }
+
+    #[test]
+    fn shared_detail_friends_paint_only_supplied_rows_and_proven_status() {
+        let ctx = friends_test_context();
+        let view = Rect::from_min_max(Pos2::ZERO, pos2(620.0, 450.0));
+        let bounds = Rect::from_min_size(pos2(20.0, 50.0), vec2(580.0, 1.0));
+        let texture = egui::TextureId::User(42);
+        let rows = [
+            DetailFriendCard { name: "Test row active", in_game_now: true, avatar: Some(texture) },
+            DetailFriendCard { name: "Test row unknown", in_game_now: false, avatar: None },
+        ];
+        let mut resolved = 0;
+        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let height = paint_detail_activity_friends(
+                ui.painter(), bounds, view, &rows, friends_test_text(), 1.0,
+                |id, _| {
+                    resolved += 1;
+                    Some(egui::load::SizedTexture { id: *id, size: vec2(96.0, 48.0) })
+                },
+            );
+            assert_eq!(height, 118.0);
+        });
+        frame.textures_delta.clear();
+        assert_eq!(resolved, 1);
+        let text: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        }).collect();
+        assert!(text.contains(&"Test friend list"));
+        assert!(text.contains(&"Test row active") && text.contains(&"Test row unknown"));
+        assert_eq!(text.iter().filter(|label| **label == "Test in game").count(), 1);
+        assert!(!text.contains(&"TEST ACTIVE LIST"));
+        let mesh = frame.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Mesh(mesh) if mesh.texture_id == texture => Some(mesh),
+            _ => None,
+        }).expect("only the explicitly resolved avatar should draw");
+        assert!(mesh.vertices.iter().all(|v| (0.25..=0.75).contains(&v.uv.x)));
+    }
 
     #[test]
     fn shared_body_material_uses_reflection_then_body_tint() {

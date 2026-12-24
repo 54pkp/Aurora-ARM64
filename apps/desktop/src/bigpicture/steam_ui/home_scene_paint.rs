@@ -147,13 +147,86 @@ pub(crate) fn paint_news_art(p: &Painter, rect: Rect, id: TextureId, pixels: Vec
     let extent = vec2((dest / source).min(1.0), (source / dest).min(1.0));
     let uv = Rect::from_center_size(pos2(0.5, 0.5), extent);
     p.image(id, rect, uv, Color32::WHITE);
+    record_footer_underlay(p, rect);
     true
 }
 
+// Draw-only eligibility: a successfully loaded, actually painted news image
+// overlapping the reserved footer. Never infer a backdrop from the page name,
+// obsolete texture, a screenshot, or an earlier layout pass.
+#[derive(Clone)]
+struct FooterUnderlay {
+    pass: u64,
+    visible: Vec<Rect>,
+}
+
+fn footer_underlay_id(p: &Painter) -> egui::Id {
+    egui::Id::unique(("steam-home-footer-underlay", p.ctx().viewport_id()))
+}
+
+fn record_footer_underlay(p: &Painter, rect: Rect) {
+    let visible = rect.intersect(p.clip_rect());
+    let pass = p.ctx().cumulative_pass_nr();
+    let id = footer_underlay_id(p);
+    p.ctx().data_mut(|d| {
+        let state = d.get_temp_mut_or_insert_with(id, || FooterUnderlay { pass, visible: Vec::new() });
+        if state.pass != pass {
+            *state = FooterUnderlay { pass, visible: Vec::new() };
+        }
+        if visible.is_finite() && visible.is_positive() && state.visible.len() < 64 {
+            state.visible.push(visible);
+        }
+    });
+}
+
+pub(crate) fn footer_underlay_present(p: &Painter, bar: Rect) -> bool {
+    let id = footer_underlay_id(p);
+    let pass = p.ctx().cumulative_pass_nr();
+    bar.is_finite() && bar.is_positive() && p.ctx().data(|d| {
+        d.get_temp::<FooterUnderlay>(id).is_some_and(|state| {
+            state.pass == pass && state.visible.iter().any(|r| r.intersect(bar).is_positive())
+        })
+    })
+}
+
+// Only the texture painter may extend below the page clip. It is not used for
+// hit rectangles, focus, text, or scrolling. Refuse nonadjacent/covered geometry.
+pub(crate) fn footer_art_clip(page: Rect, bar: Rect) -> Option<Rect> {
+    if page.is_finite() && page.is_positive() && bar.is_finite() && bar.is_positive()
+        && (page.bottom() - bar.top()).abs() <= 0.5
+        && page.left() >= bar.left() && page.right() <= bar.right()
+    {
+        Some(page.with_max_y(bar.bottom()))
+    } else { None }
+}
+
+pub(crate) const FOOTER_BLOCK: usize = 8;
+pub(crate) const MAX_FOOTER_RADIUS: i32 = 96;
+
+pub(crate) fn footer_blur_kernel(dpr: f32) -> Option<(isize, Vec<f32>)> {
+    if !dpr.is_finite() || dpr <= 0.0 { return None; }
+    let sigma = (100.0 * dpr / FOOTER_BLOCK as f32).clamp(0.5, 32.0);
+    let rad = (3.0 * sigma).ceil() as isize;
+    let mut kernel: Vec<f32> = (-rad..=rad).map(|q| {
+        let u = q as f32 / sigma;
+        (-0.5 * u * u).exp()
+    }).collect();
+    let total = kernel.iter().sum::<f32>();
+    kernel.iter_mut().for_each(|w| *w /= total);
+    Some((rad, kernel))
+}
+
+// The headless compositor consumes this specific shared marker only. Native
+// creates an executable Glow callback at precisely the same shared paint site.
+pub(crate) struct HomeFooterBackdrop;
+#[allow(dead_code)]
+pub(crate) fn enqueue_software_footer(p: &Painter, bar: Rect) {
+    p.add(egui::PaintCallback { rect: bar, callback: std::sync::Arc::new(HomeFooterBackdrop) });
+}
+
 /// CSS blur(100px), separable Gaussian with 8px block averaging and linear
-/// sampling. Requires a caller-owned composited same-frame surface; there is
-/// no substitute image and the GPU path uses the shared tint when unavailable.
-#[allow(dead_code, reason = "only the headless compositor has same-frame pixels today")]
+/// sampling. Requires a caller-owned, composited same-frame surface.
+#[allow(dead_code, reason = "software compositor implementation")]
 pub(crate) fn blur_footer(rgba: &mut [u8], width: usize, height: usize, rect: Rect, dpr: f32) {
     if !rect.is_finite() || !rect.is_positive() || !dpr.is_finite() || dpr <= 0.0
         || rgba.len() != width.saturating_mul(height).saturating_mul(4)
@@ -164,16 +237,9 @@ pub(crate) fn blur_footer(rgba: &mut [u8], width: usize, height: usize, rect: Re
     let (x0, x1) = (edge(rect.left(), width), edge(rect.right(), width));
     let (y0, y1) = (edge(rect.top(), height), edge(rect.bottom(), height));
     if x0 == x1 || y0 == y1 { return; }
-    const B: usize = 8;
+    const B: usize = FOOTER_BLOCK;
     let (nw, nh) = (width.div_ceil(B), height.div_ceil(B));
-    let sigma = (100.0 * dpr / B as f32).clamp(0.5, 32.0);
-    let rad = (3.0 * sigma).ceil() as isize;
-    let mut kernel: Vec<f32> = (-rad..=rad).map(|q| {
-        let u = q as f32 / sigma;
-        (-0.5 * u * u).exp()
-    }).collect();
-    let total = kernel.iter().sum::<f32>();
-    kernel.iter_mut().for_each(|w| *w /= total);
+    let Some((rad, kernel)) = footer_blur_kernel(dpr) else { return };
     let mut grid = vec![[0.0; 3]; nw * nh];
     for gy in 0..nh {
         for gx in 0..nw {
@@ -254,6 +320,37 @@ pub(crate) fn sample_color_pixels(size: [usize; 2], pixels: &[Color32], uv: Pos2
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn footer_image_extension_is_paint_only_and_requires_adjacent_reserved_geometry() {
+        let page=Rect::from_min_max(pos2(0.0,0.0),pos2(200.0,120.0));
+        let bar=Rect::from_min_max(pos2(0.0,120.0),pos2(200.0,160.0));
+        assert_eq!(footer_art_clip(page,bar),Some(page.with_max_y(160.0)));
+        assert!(footer_art_clip(page.with_max_y(100.0),bar).is_none());
+        assert!(footer_art_clip(page.with_max_x(210.0),bar).is_none());
+        // Callers retain the original hit/content rectangle.
+        assert_eq!(page.bottom(),120.0);
+    }
+
+    #[test]
+    fn footer_qualification_is_bound_to_this_paint_pass_and_visible_art() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_max(pos2(0.0,0.0),pos2(200.0,160.0));
+        let bar=Rect::from_min_max(pos2(0.0,120.0),pos2(200.0,160.0));
+        let img=Rect::from_min_max(pos2(8.0,110.0),pos2(192.0,150.0));
+        for actual in [true,false] {
+            let mut frame=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
+                assert!(!footer_underlay_present(ui.painter(),bar));
+                if actual {
+                    let p=ui.painter().with_clip_rect(screen);
+                    assert!(paint_news_art(&p,img,TextureId::Managed(19),vec2(400.0,100.0)));
+                    assert!(footer_underlay_present(&p,bar));
+                    assert!(!footer_underlay_present(&p,bar.translate(vec2(0.0,80.0))));
+                }
+            });
+            frame.textures_delta.clear();
+        }
+    }
 
     #[test]
     fn home_big_art_retains_cover_uv_and_both_stage_alpha_ramps() {

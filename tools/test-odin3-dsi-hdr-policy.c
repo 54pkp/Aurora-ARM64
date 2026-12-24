@@ -7,6 +7,17 @@
 #include <string.h>
 #include "odin_hdr_policy.h"
 
+static void exact_mode_policy(void) {
+    assert(odin_dsi_mode_ready(1080, 1920, 120000));
+    assert(!odin_dsi_mode_ready(1080, 1920, 0));
+    assert(!odin_dsi_mode_ready(1080, 1920, -1));
+    assert(!odin_dsi_mode_ready(1080, 1920, 60000));
+    assert(!odin_dsi_mode_ready(1080, 1920, 90000));
+    assert(!odin_dsi_mode_ready(1080, 1920, 119999));
+    assert(!odin_dsi_mode_ready(1080, 1920, 120001));
+    assert(!odin_dsi_mode_ready(1920, 1080, 120000));
+}
+
 static void keep_lut_truth_table(void) {
     /* Index = active:8, explicit request:4, prior bound:2, replacement:1.
      * Inactive always bypasses. An active replacement without a new request
@@ -86,8 +97,9 @@ static void bad_table_cases(void) {
 }
 
 int main(void) {
+    exact_mode_policy();
     keep_lut_truth_table();
     bad_table_cases();
-    puts("16 binding states and malformed table policy checks passed (synthetic only)");
+    puts("Exact mode, 16 binding states and malformed table policy checks passed (synthetic only)");
     return 0;
 }

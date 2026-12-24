@@ -272,7 +272,7 @@ impl PeerCapture {
         // The selected, unfocused border is transparent. Its measured
         // relative CSS width is independent of a particular screenshot hash.
         settings_paint::paint_category_highlight(&rp, row, self.category_border_css, 0.0);
-        let pad = (12. + 0.014 * screen.width()).min(rail.width() * 0.22);
+        let pad = settings_paint::rail_label_inset(rail.width(), screen.width(), 1.0);
         let (icon_center, label_left) = category_positions(row, pad, self.category_border_css);
         let icon = Rect::from_center_size(pos2(icon_center, row.center().y), tab.icon.size());
         settings_paint::paint_wireless_geometry(&rp, icon, SpPalette::HIGH_EMPHASIS, None);

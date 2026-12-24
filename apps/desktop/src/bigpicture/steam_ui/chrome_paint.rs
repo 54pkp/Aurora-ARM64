@@ -984,6 +984,10 @@ pub(crate) fn paint_footer_chrome(
     paint_footer_chrome_for_home(p, bar_rect, prompts, family, scale, opaque, false, None)
 }
 
+fn eligible_footer_backdrop(odin_home: bool, p: &Painter, bar: Rect) -> bool {
+    odin_home && home_scene_paint::footer_underlay_present(p, bar)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_footer_chrome_for_home(
     p: &Painter,
@@ -1024,7 +1028,11 @@ fn paint_footer_chrome_with_material(
     let odin_home = home && !opaque && odin == Some(PageChrome::Home);
     // BasicFooter in the Home sample has a black 50% fill over the live
     // scene. Do not bake the colour of the previous reference or bleed
-    // above the reserved bar into the last row of content.
+    // above the reserved bar into the last row of content. A live Home news
+    // texture must actually overlap this reservation in this same paint pass.
+    if eligible_footer_backdrop(odin_home, p, bar_rect) {
+        paint_home_footer_backdrop(p, bar_rect);
+    }
     let shared_detail = !opaque && odin == Some(PageChrome::Detail);
     if let Some(paint_material) = material {
         paint_material(p, bar_rect);
@@ -1310,5 +1318,25 @@ mod footer_flow {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod chrome_footer_material_tests {
+    use super::*;
+    #[test]
+    fn only_an_uncovered_home_can_use_recorded_same_pass_news() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_max(pos2(0.0,0.0),pos2(200.0,160.0));
+        let bar=Rect::from_min_max(pos2(0.0,120.0),pos2(200.0,160.0));
+        let mut frame=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui| {
+            let p=ui.painter();
+            assert!(!eligible_footer_backdrop(true,p,bar));
+            let art=bar.shrink(2.0);
+            assert!(home_scene_paint::paint_news_art(p,art,egui::TextureId::Managed(19),vec2(100.0,100.0)));
+            assert!(eligible_footer_backdrop(true,p,bar));
+            assert!(!eligible_footer_backdrop(false,p,bar));
+        });
+        frame.textures_delta.clear();
     }
 }

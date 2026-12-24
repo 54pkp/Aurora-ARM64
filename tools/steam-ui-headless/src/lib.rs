@@ -3,11 +3,12 @@
 mod atlas;
 mod capture_footer;
 mod capture_viewport;
-mod controller_full;
 mod fixture;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/home_scene_paint.rs"]
 mod home_scene_paint;
 mod library_capture;
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/modal_backdrop_paint.rs"]
+mod modal_backdrop_paint;
 #[allow(dead_code)]
 mod scene;
 #[allow(dead_code)]
@@ -16,8 +17,6 @@ mod steam_skin;
 
 use atlas::TexturePixels;
 
-/// Marker for the CPU renderer's paint order, not executable callback code.
-pub(crate) struct HomeFooterBackdrop;
 pub use capture_viewport::CaptureViewport;
 pub use fixture::{FixtureSet, FixtureTexture};
 pub use scene::Scene;
@@ -285,14 +284,16 @@ impl RenderOnly {
         if primitives.is_empty() {
             return Err("production painter emitted no primitives");
         }
-        let mut frame =
-            if reference && scene == Scene::LibraryChrome && presentation.library_capture.is_some() {
-                Frame::from_primitives_with_library_footer(
-                    &primitives, &atlas, textures, out.pixels_per_point, true,
-                )?
-            } else {
-                Frame::from_primitives(&primitives, &atlas, textures, out.pixels_per_point)?
-            };
+        let backdrop = if scene == Scene::PowerBackdropDiagnostic {
+            BackdropPass::PowerDiagnostic
+        } else if reference && scene == Scene::LibraryChrome && presentation.library_capture.is_some() {
+            BackdropPass::LibraryFooter
+        } else {
+            BackdropPass::None
+        };
+        let mut frame = Frame::from_primitives_with_backdrop(
+            &primitives, &atlas, textures, out.pixels_per_point, backdrop,
+        )?;
         if let Some(input) = footer_input {
             let bottom = canvas.footer_css.expect("measured footer");
             let bar = Rect::from_min_max(egui::pos2(screen.left(), screen.bottom() - bottom), screen.max);
@@ -318,7 +319,7 @@ impl RenderOnly {
             }
             let atlas = TexturePixels::from_delta(&mut out.textures_delta)?;
             let ink = footer_ctx.tessellate(out.shapes, out.pixels_per_point);
-            frame.paint_primitives(&ink, &atlas, &[], canvas.dpr, false)?;
+            frame.paint_primitives(&ink, &atlas, &[], canvas.dpr, BackdropPass::None)?;
         }
         Ok(frame)
     }
@@ -328,27 +329,34 @@ pub struct Frame {
     rgba: Vec<u8>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackdropPass {
+    None,
+    LibraryFooter,
+    PowerDiagnostic,
+}
+
 impl Frame {
-    /// Accept in-order known textures and the private Home material marker.
     /// No user-defined callback is invoked by render-only mode.
+    #[cfg(test)]
     fn from_primitives(
         primitives: &[ClippedPrimitive],
         atlas: &TexturePixels,
         fixtures: &[FixtureTexture],
         dpr: f32,
     ) -> Result<Self, &'static str> {
-        Self::from_primitives_with_library_footer(primitives, atlas, fixtures, dpr, false)
+        Self::from_primitives_with_backdrop(primitives, atlas, fixtures, dpr, BackdropPass::None)
     }
 
-    fn from_primitives_with_library_footer(
+    fn from_primitives_with_backdrop(
         primitives: &[ClippedPrimitive],
         atlas: &TexturePixels,
         fixtures: &[FixtureTexture],
         dpr: f32,
-        allow_library_footer: bool,
+        backdrop: BackdropPass,
     ) -> Result<Self, &'static str> {
         let mut frame = Self { rgba: CLEAR.repeat(WIDTH * HEIGHT) };
-        frame.paint_primitives(primitives, atlas, fixtures, dpr, allow_library_footer)?;
+        frame.paint_primitives(primitives, atlas, fixtures, dpr, backdrop)?;
         Ok(frame)
     }
 
@@ -358,7 +366,7 @@ impl Frame {
         atlas: &TexturePixels,
         fixtures: &[FixtureTexture],
         dpr: f32,
-        mut allow_library_footer: bool,
+        mut backdrop: BackdropPass,
     ) -> Result<(), &'static str> {
         if !dpr.is_finite() || dpr <= 0.0 {
             return Err("invalid pixel ratio");
@@ -370,7 +378,7 @@ impl Frame {
         } in primitives
         {
             if let Primitive::Callback(mark) = primitive {
-                if mark.callback.is::<HomeFooterBackdrop>() {
+                if mark.callback.is::<home_scene_paint::HomeFooterBackdrop>() {
                     // Marker payload is only a type tag. There is no executable
                     // callback; coverage is clipped and the backdrop stays local.
                     let r = mark.rect.intersect(*clip_rect);
@@ -382,7 +390,7 @@ impl Frame {
                     }
                     continue;
                 }
-                if allow_library_footer
+                if backdrop == BackdropPass::LibraryFooter
                     && mark.callback.is::<scene::library_backplate_paint::FooterBackdrop>()
                 {
                     // Only this typed, sealed marker is accepted, once, on
@@ -404,8 +412,22 @@ impl Frame {
                         return Err("empty captured Library footer bounds");
                     }
                     scene::library_backplate_paint::blur_footer_band(&mut self.rgba, [WIDTH, HEIGHT], clipped, dpr);
-                    allow_library_footer = false;
+                    backdrop = BackdropPass::None;
                     continue;
+                }
+                if backdrop == BackdropPass::PowerDiagnostic {
+                    if let Some(blur) = mark.callback.downcast_ref::<modal_backdrop_paint::BackdropBlur>() {
+                        let rect = mark.rect.intersect(*clip_rect);
+                        let rect = Rect::from_min_max(rect.min * dpr, rect.max * dpr).intersect(screen);
+                        let kernel = modal_backdrop_paint::BlurKernel::new(blur.sigma_points, dpr)
+                            .ok_or("invalid diagnostic Power blur radius")?;
+                        if !modal_backdrop_paint::blur_rgba8(&mut self.rgba, WIDTH, HEIGHT, rect, &kernel) {
+                            return Err("invalid diagnostic Power blur clip");
+                        }
+                        // Test-only data, one typed marker, not arbitrary executable callbacks.
+                        backdrop = BackdropPass::None;
+                        continue;
+                    }
                 }
                 return Err("paint callbacks are unsupported in render-only mode");
             }
@@ -1237,5 +1259,24 @@ mod detail_footer_probe_tests {
         let gate = RenderOnly::from_flag(Some(std::ffi::OsStr::new("1"))).unwrap().with_detail_footer_probe();
         assert!(gate.capture(Scene::DetailChrome).is_err());
         assert!(gate.capture(Scene::HomeFooterWash).is_err());
+    }
+}
+
+#[cfg(test)]
+mod power_backdrop_diagnostic_tests {
+    #[test]
+    fn power_marker_is_opt_in_and_blurs_only_behind_the_foreground() {
+        use super::{RenderOnly, Scene, WIDTH};
+        use std::ffi::OsStr;
+
+        let scene = Scene::PowerBackdropDiagnostic;
+        assert!(!Scene::ALL.contains(&scene));
+        assert_eq!(Scene::from_name(scene.name()), Some(scene));
+        let frame = RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap().capture(scene).unwrap();
+        let px = |x: usize, y: usize| &frame.rgba[(y * WIDTH + x) * 4..(y * WIDTH + x) * 4 + 4];
+        assert!(px(199, 130)[0] > 0 && px(199, 130)[0] < 38);
+        assert!(px(200, 130)[0] > px(199, 130)[0] && px(200, 130)[0] < 38);
+        assert_eq!(px(210, 150), &[255, 0, 255, 255]);
+        assert_eq!(px(199, 150)[3], 255);
     }
 }
