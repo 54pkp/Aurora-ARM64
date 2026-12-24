@@ -993,6 +993,31 @@ fn dedup_plain_p10_wrappers(words: &mut Vec<String>) {
     words.retain(|word| kept.insert(known_wrapper(word).expect("validated canonical chain").1));
 }
 
+/// Return only explicit assignments that the default composer can safely
+/// recognize as preceding every executable. Nested env or an opaque tail is
+/// not a basis for shadowing a conflicting plugin default at preflight.
+fn leading_composed_env_keys(words: &[String]) -> BTreeSet<&str> {
+    let mut keys = BTreeSet::new();
+    let mut tail = words;
+    while tail.first().is_some_and(|word| is_env_wrapper(word)) {
+        tail = &tail[1..];
+        if tail.first().is_some_and(|word| word == "--") {
+            tail = &tail[1..];
+        }
+        while let Some((word, rest)) = tail.split_first() {
+            let Some((key, _)) = word.split_once('=').filter(|(key, _)| is_env_name(key)) else {
+                break;
+            };
+            keys.insert(key);
+            tail = rest;
+        }
+    }
+    if known_prefix(tail) != tail.len() || tail.iter().any(|word| is_env_wrapper(word)) {
+        keys.clear();
+    }
+    keys
+}
+
 /// Product-default (`AURORA_DECKY_STRICT_CONSENT` unset/`0`/`false`) launch
 /// wrapper policy, matching official Steam: accept arbitrary user and plugin
 /// `%command%` wrappers and arguments. Keep only three hard guards: NUL/control
@@ -1010,7 +1035,8 @@ fn permissive_prepare_with_home(
         }
     }
     let user_sig = permissive_user_signals(&parsed.env, &parsed.wrapper);
-    let explicit: BTreeSet<&str> = parsed.env.iter().map(|(key, _)| key.as_str()).collect();
+    let explicit: BTreeSet<&str> = parsed.env.iter().map(|(key, _)| key.as_str())
+        .chain(leading_composed_env_keys(&parsed.wrapper)).collect();
     let plugin_sig = FrameGenSignals::from_plugins(plugins, &explicit);
     let combined = user_sig.combined(plugin_sig);
     if combined.lsfg_on && combined.vela_on {
@@ -1021,13 +1047,20 @@ fn permissive_prepare_with_home(
         *word = super::runtime_config::expand_default_wrapper_home(word, home);
     }
 
-    // An arbitrary wrapper (such as Vela's `~/.../vela-launch`) already
-    // satisfies the same frame-generation engine; do not prepend a second one.
+    // An existing engine wrapper (including a third-party vela-launch path)
+    // satisfies the same typed request. An env setting alone, however, is not
+    // a program: a typed selection must still add its requested wrapper.
+    // Keep the existing conservative basename observation for opaque tails.
     let mut effective_plugins = plugins.clone();
-    if user_sig.vela_on && effective_plugins.framegen == FrameGenPlugin::Vela {
-        effective_plugins.framegen = FrameGenPlugin::None;
-    }
-    if user_sig.lsfg_on && effective_plugins.framegen == FrameGenPlugin::LsfgVk {
+    let has_requested_wrapper = parsed.wrapper.iter().any(|word| {
+        let base = wrapper_base_name(word);
+        match effective_plugins.framegen {
+            FrameGenPlugin::Vela => matches!(base.as_str(), "vela" | "vela-run" | "vela-launch"),
+            FrameGenPlugin::LsfgVk => matches!(base.as_str(), "lsfg-vk" | "lsfg"),
+            FrameGenPlugin::None => false,
+        }
+    });
+    if has_requested_wrapper {
         effective_plugins.framegen = FrameGenPlugin::None;
     }
     if effective_plugins == PluginLaunchSpec::default() {
@@ -2293,6 +2326,109 @@ mod tests {
             let opts = permissive_prepare_with_home(raw, &default, true, None).unwrap();
             assert_eq!(opts, UserOptions::parse(raw), "{raw}");
         }
+    }
+
+    #[test]
+    fn p10_default_typed_engine_env_is_not_an_existing_wrapper() {
+        for (engine, flag, expected) in [
+            (FrameGenPlugin::LsfgVk, "LSFG_MULTIPLIER=2", "/usr/bin/lsfg-vk"),
+            (FrameGenPlugin::Vela, "ENABLE_VELA=1", "/usr/bin/vela"),
+        ] {
+            let spec = PluginLaunchSpec { framegen: engine, ..Default::default() };
+            for raw in [
+                format!(r#"{flag} %command% --label "a b" """#),
+                format!(r#"env -- {flag} %command% --label "a b" """#),
+            ] {
+                let plan = ComposedLaunch::from(permissive_prepare_with_home(&raw, &spec, true, None).unwrap());
+                assert_eq!(plan.wrapper.iter().filter(|word| word.as_str() == expected).count(), 1);
+                assert_eq!(plan.args, ["--label", "a b", ""]);
+                assert_eq!(*plan.wrapper.last().unwrap(), expected);
+                assert_eq!(ComposedLaunch::from(permissive_prepare_with_home(
+                    &plan.to_launch_options(), &spec, true, None).unwrap()), plan);
+                assert_eq!(UserOptions::parse(&raw).args, plan.args);
+            }
+        }
+    }
+
+    #[test]
+    fn p10_default_leading_env_shadows_only_proven_composed_defaults() {
+        for (engine, opposing, expected) in [
+            (FrameGenPlugin::LsfgVk, "ENABLE_VELA", "/usr/bin/lsfg-vk"),
+            (FrameGenPlugin::Vela, "ENABLE_LSFG_VK", "/usr/bin/vela"),
+        ] {
+            let spec = PluginLaunchSpec {
+                armada_control: true, npu_wrapper: true, framegen: engine,
+                env: vec![(opposing.into(), "1".into()), ("TU_DEBUG".into(), "sysmem".into())],
+                ..Default::default()
+            };
+            let raw = format!(r#"TU_DEBUG=gmem env -- {opposing}=0 /usr/bin/armada-run /usr/bin/armada-run %command% --profile "slot one" """#);
+            let plan = ComposedLaunch::from(permissive_prepare_with_home(&raw, &spec, true, None).unwrap());
+            assert_eq!(plan.env, [("TU_DEBUG".into(), "gmem".into())]);
+            assert_eq!(plan.wrapper, ["/usr/bin/env", "--", &format!("{opposing}=0"),
+                "/usr/bin/armada-run", "/usr/bin/odin3-npu-run", expected]);
+            assert_eq!(plan.args, ["--profile", "slot one", ""]);
+            assert_eq!(ComposedLaunch::from(permissive_prepare_with_home(
+                &plan.to_launch_options(), &spec, true, None).unwrap()), plan);
+
+            // Neither an assignment in opaque argv nor a nested env can be
+            // inferred to shadow a plugin default. Actual dual-on, recursion,
+            // and invalid control text still fail before composition.
+            for bad in [
+                format!("%command% {opposing}=0"),
+                format!("env {opposing}=0 /fixture/custom %command%"),
+                format!("env {opposing}=0 armada-run env {opposing}=0 %command%"),
+                format!("env {opposing}=1 armada-run %command%"),
+                format!("env {opposing}=0 steam %command%"),
+                format!("env {opposing}=0 armada-run\0 %command%"),
+                format!("env {opposing}=0 armada-run\n %command%"),
+            ] {
+                assert!(permissive_prepare_with_home(&bad, &spec, true, None).is_err(), "{bad:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn p10_default_typed_engine_switch_and_plain_restore_are_child_local() {
+        let baseline = BTreeMap::from([("DXVK_HDR".into(), "0".into()), ("KEEP".into(), "base".into())]);
+        let mut state = LaunchEnvState::new(baseline.clone());
+        let lsfg = PluginLaunchSpec { framegen: FrameGenPlugin::LsfgVk, ..Default::default() };
+        let vela = PluginLaunchSpec { framegen: FrameGenPlugin::Vela, ..Default::default() };
+        let a = ComposedLaunch::from(permissive_prepare_with_home(
+            "DXVK_HDR=1 LSFG_MULTIPLIER=2 %command% --slot", &lsfg, true, None).unwrap());
+        let b = ComposedLaunch::from(permissive_prepare_with_home(
+            "DXVK_HDR=0 ENABLE_VELA=1 %command% --slot", &vela, true, None).unwrap());
+        let plain = ComposedLaunch::from(permissive_prepare_with_home(
+            "%command% --slot", &PluginLaunchSpec::default(), true, None).unwrap());
+        let child = |plan: &ComposedLaunch, key: &str| {
+            let mut cmd = Command::new("/fixture/game");
+            cmd.args(&plan.args).env("KEEP", "base").env("AURORA_ODIN_SESSION", "fixture");
+            plan.wrap_child(cmd, key, true)
+        };
+        let a_child = child(&a, "steam:A");
+        state.enter_game("steam:A", &a, true);
+        assert_eq!(state.active_wrappers(), ["/usr/bin/lsfg-vk"]);
+        state.enter_game("shortcut:B", &b, true);
+        assert_eq!(state.active_wrappers(), ["/usr/bin/vela"]);
+        assert!(!state.current_env().contains_key("LSFG_MULTIPLIER"));
+        let b_child = child(&b, "shortcut:B");
+        state.exit_game();
+        assert_eq!(state.current_env(), &baseline);
+        state.enter_game("steam:plain", &plain, true);
+        assert!(state.active_wrappers().is_empty());
+        assert_eq!(state.current_env(), &baseline);
+        let plain_child = child(&plain, "steam:plain");
+        assert_eq!(plain_child.get_program(), "/fixture/game");
+        assert_eq!(a_child.get_program(), "/usr/bin/lsfg-vk");
+        assert_eq!(b_child.get_program(), "/usr/bin/vela");
+        assert!(!a_child.get_envs().any(|(key, _)| key == "ENABLE_VELA"));
+        assert!(!b_child.get_envs().any(|(key, _)| key == "LSFG_MULTIPLIER"));
+        assert!(!plain_child.get_envs().any(|(key, _)| key == "LSFG_MULTIPLIER" || key == "ENABLE_VELA"));
+        for cmd in [&a_child, &b_child, &plain_child] {
+            assert!(cmd.get_envs().any(|(k, v)| k == "KEEP" && v == Some("base".as_ref())));
+            assert!(cmd.get_envs().any(|(k, v)| k == "AURORA_ODIN_SESSION" && v.is_none()));
+        }
+        state.exit_game();
+        assert_eq!(state.current_env(), &baseline);
     }
 
     #[test]
