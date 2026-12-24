@@ -40,6 +40,8 @@
 //! `"separator"`, `#{type: "row", items: [...]}`, `#{type: "progress", value: 0.5}`,
 //! `#{type: "game", app_id: 440}` (a game card).
 
+pub mod transaction;
+
 use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, ImmutableString, Map, Scope};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};

@@ -28,27 +28,199 @@ pub struct CompatTool {
     pub runtime_app: Option<AppId>,
 }
 
+struct ResolvedCommandline {
+    exe: PathBuf,
+    template_args: Vec<String>,
+    explicit: bool,
+}
+
 impl CompatTool {
-    /// Resolve this tool's declared executable and template arguments from
-    /// `compatibilitytool.vdf`, `toolmanifest.vdf`, or the classic `proton`
-    /// script strictly within `self.dir`.
-    pub fn commandline(&self) -> Option<(PathBuf, Vec<String>)> {
+    fn resolve_commandline_spec(&self) -> Option<ResolvedCommandline> {
         if self.dir.as_os_str().is_empty() || !self.dir.is_dir() {
             return None;
         }
         if let Some(entry) = self.compatibilitytool_entry() {
-            return resolve_tool_entry_commandline(&self.dir, &entry);
+            return resolve_tool_entry_commandline_spec(&self.dir, &entry);
         }
         let manifest_path = self.dir.join("toolmanifest.vdf");
         if std::fs::symlink_metadata(&manifest_path).is_ok() {
             let manifest = read_vdf_checked(&manifest_path)?;
             let body = manifest.obj("manifest")?;
             if let Some(val) = body.get("commandline") {
-                return resolve_commandline(&self.dir, val.as_str()?);
+                let (exe, template_args) = resolve_commandline(&self.dir, val.as_str()?)?;
+                return Some(ResolvedCommandline {
+                    exe,
+                    template_args,
+                    explicit: true,
+                });
             }
         }
         let proton = resolve_tool_executable(&self.dir, "proton")?;
-        Some((proton, Vec::new()))
+        Some(ResolvedCommandline {
+            exe: proton,
+            template_args: Vec::new(),
+            explicit: false,
+        })
+    }
+
+    /// Resolve this tool's declared executable and template arguments from
+    /// `compatibilitytool.vdf`, `toolmanifest.vdf`, or the classic `proton`
+    /// script strictly within `self.dir`.
+    pub fn commandline(&self) -> Option<(PathBuf, Vec<String>)> {
+        let spec = self.resolve_commandline_spec()?;
+        Some((spec.exe, spec.template_args))
+    }
+
+    /// Expand this tool's validated `compatibilitytool.vdf` / `toolmanifest.vdf`
+    /// `commandline` template into `(executable, argv)` using `verb` and
+    /// appending `target_args`.
+    ///
+    /// - Templates containing `%verb%` (case-insensitive, standalone or embedded
+    ///   such as `--verb=%verb%`) substitute `verb` in place before appending
+    ///   `target_args`.
+    /// - Explicit `commandline` templates without `%verb%` (for example
+    ///   `"/bin/lepton-armada --android"`) preserve their declared flags verbatim
+    ///   without injecting `waitforexitandrun`.
+    /// - Classic Proton layouts without an explicit `commandline` fall back to
+    ///   `[verb, target_args...]`.
+    /// - Fails closed (`None`) on control/NUL characters in `verb`, NUL bytes in
+    ///   `target_args`, empty `verb` when a verb is required, or unsafe/invalid
+    ///   tool manifests.
+    pub fn build_command_argv(
+        &self,
+        verb: &str,
+        target_args: &[String],
+    ) -> Option<(PathBuf, Vec<String>)> {
+        if target_args.iter().any(|arg| arg.contains('\0')) {
+            return None;
+        }
+        let (exe, mut argv) = self.expand_commandline_prefix(verb)?;
+        argv.extend(target_args.iter().cloned());
+        Some((exe, argv))
+    }
+
+    /// Lossless `OsString` variant of [`CompatTool::build_command_argv`] for
+    /// callers passing arbitrary filesystem paths on Unix/Linux.
+    pub fn build_command_argv_os(
+        &self,
+        verb: &str,
+        target_args: &[std::ffi::OsString],
+    ) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+        if target_args
+            .iter()
+            .any(|arg| arg.to_string_lossy().contains('\0'))
+        {
+            return None;
+        }
+        let (exe, prefix) = self.expand_commandline_prefix(verb)?;
+        let mut argv: Vec<std::ffi::OsString> =
+            Vec::with_capacity(prefix.len() + target_args.len());
+        argv.extend(prefix.into_iter().map(std::ffi::OsString::from));
+        argv.extend(target_args.iter().cloned());
+        Some((exe, argv))
+    }
+
+    fn expand_commandline_prefix(&self, verb: &str) -> Option<(PathBuf, Vec<String>)> {
+        if verb.chars().any(char::is_control) {
+            return None;
+        }
+        let spec = self.resolve_commandline_spec()?;
+        let mut argv = Vec::with_capacity(spec.template_args.len() + 1);
+        if !spec.explicit {
+            if verb.is_empty() {
+                return None;
+            }
+            argv.push(verb.to_owned());
+            return Some((spec.exe, argv));
+        }
+        for token in &spec.template_args {
+            let (expanded, replaced) = replace_verb_placeholder(token, verb);
+            if replaced && verb.is_empty() {
+                return None;
+            }
+            argv.push(expanded);
+        }
+        Some((spec.exe, argv))
+    }
+
+    /// Lowercased, deduplicated `from_oslist` entries declared by this tool in
+    /// `compatibilitytool.vdf` (or `toolmanifest.vdf`), if any.
+    pub fn from_oslist(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let push_raw = |raw: &str, out: &mut Vec<String>| {
+            for os in raw.split(|c: char| c.is_whitespace() || c == ',') {
+                let trimmed = os.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                if !out.iter().any(|existing| existing == &lower) {
+                    out.push(lower);
+                }
+            }
+        };
+        if let Some(entry) = self.compatibilitytool_entry()
+            && let Some(raw) = entry.str("from_oslist")
+        {
+            push_raw(raw, &mut out);
+        }
+        if out.is_empty()
+            && !self.dir.as_os_str().is_empty()
+            && let Some(manifest) = read_vdf_checked(&self.dir.join("toolmanifest.vdf"))
+            && let Some(raw) = manifest.obj("manifest").and_then(|m| m.str("from_oslist"))
+        {
+            push_raw(raw, &mut out);
+        }
+        out
+    }
+
+    /// True when this compatibility tool targets Android apps/packages (such as
+    /// `lepton_armada` via `from_oslist "android"`, `--android` commandline flag,
+    /// or tool identity).
+    pub fn is_android_runtime(&self) -> bool {
+        let oslist = self.from_oslist();
+        if oslist.iter().any(|os| os == "android") {
+            return true;
+        }
+        if let Some((_, args)) = self.commandline()
+            && args.iter().any(|arg| {
+                let lower = arg.to_ascii_lowercase();
+                lower == "--android" || lower.starts_with("--android=")
+            })
+        {
+            return true;
+        }
+        if is_lepton_tool_name(&self.name) {
+            return true;
+        }
+        oslist.is_empty() && has_ascii_token(&self.name, "android")
+    }
+
+    /// Whether this compatibility tool should wrap `target`.
+    ///
+    /// - Android packages (`.apk`, `.xapk`, `.apkm`, `.apks`) are accepted only
+    ///   by Android runtimes (e.g. `lepton_armada`), never by Windows Proton.
+    /// - Windows executables (`.exe`/`.bat`/`.cmd`/`.msi`/`.com` or PE `MZ`)
+    ///   are accepted when the tool supports Windows (declared `from_oslist`
+    ///   includes `"windows"`, or non-Android default).
+    /// - Other non-Windows targets (e.g. Android launch entries or custom
+    ///   native-engine targets) are accepted when an explicit compatibility tool
+    ///   is configured (`explicit_tool == true`).
+    pub fn supports_target(&self, target: &Path, explicit_tool: bool) -> bool {
+        if target.as_os_str().is_empty() {
+            return false;
+        }
+        if is_android_package(target) {
+            return self.is_android_runtime();
+        }
+        if is_windows_executable(target) {
+            let oslist = self.from_oslist();
+            if !oslist.is_empty() {
+                return oslist.iter().any(|os| os == "windows");
+            }
+            return !self.is_android_runtime();
+        }
+        explicit_tool
     }
 
     /// Executable script/binary path for launching this compatibility tool.
@@ -252,11 +424,91 @@ fn resolve_commandline(dir: &Path, raw: &str) -> Option<(PathBuf, Vec<String>)> 
     Some((exe, args))
 }
 
-fn resolve_tool_entry_commandline(dir: &Path, tool_obj: &vdf::Obj) -> Option<(PathBuf, Vec<String>)> {
+fn replace_verb_placeholder(token: &str, verb: &str) -> (String, bool) {
+    const NEEDLE: &str = "%verb%";
+    let lower = token.to_ascii_lowercase();
+    if !lower.contains(NEEDLE) {
+        return (token.to_owned(), false);
+    }
+    let mut out = String::with_capacity(token.len() + verb.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(NEEDLE) {
+        let start = cursor + rel;
+        out.push_str(&token[cursor..start]);
+        out.push_str(verb);
+        cursor = start + NEEDLE.len();
+    }
+    out.push_str(&token[cursor..]);
+    (out, true)
+}
+
+fn is_lepton_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "lepton"
+        || lower == "lepton_armada"
+        || lower.starts_with("lepton_")
+        || lower.starts_with("lepton-")
+}
+
+fn has_ascii_token(haystack: &str, needle_lower: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part.eq_ignore_ascii_case(needle_lower))
+}
+
+/// True when `path` refers to an Android package file (`.apk`, `.xapk`, `.apkm`, `.apks`).
+pub fn is_android_package(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("apk")
+                || ext.eq_ignore_ascii_case("xapk")
+                || ext.eq_ignore_ascii_case("apkm")
+                || ext.eq_ignore_ascii_case("apks")
+        })
+}
+
+/// True when `path` is a Windows executable by extension (`.exe`, `.bat`,
+/// `.cmd`, `.msi`, `.com`) or by PE `"MZ"` header on a regular non-symlink file.
+pub fn is_windows_executable(path: &Path) -> bool {
+    if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("exe")
+            || ext.eq_ignore_ascii_case("bat")
+            || ext.eq_ignore_ascii_case("cmd")
+            || ext.eq_ignore_ascii_case("msi")
+            || ext.eq_ignore_ascii_case("com")
+    }) {
+        return true;
+    }
+    if is_android_package(path) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || crate::is_symlink_or_reparse(&meta) {
+        return false;
+    }
+    let mut head = [0u8; 2];
+    std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+        .is_ok()
+        && &head == b"MZ"
+}
+
+fn resolve_tool_entry_commandline_spec(
+    dir: &Path,
+    tool_obj: &vdf::Obj,
+) -> Option<ResolvedCommandline> {
     // 1. Explicit `commandline` in `compatibilitytool.vdf` takes precedence;
     //    if present it must parse and resolve cleanly (fail closed).
     if let Some(val) = tool_obj.get("commandline") {
-        return resolve_commandline(dir, val.as_str()?);
+        let (exe, template_args) = resolve_commandline(dir, val.as_str()?)?;
+        return Some(ResolvedCommandline {
+            exe,
+            template_args,
+            explicit: true,
+        });
     }
     // 2. Otherwise inspect `<dir>/toolmanifest.vdf` if present on disk.
     let manifest_path = dir.join("toolmanifest.vdf");
@@ -264,12 +516,26 @@ fn resolve_tool_entry_commandline(dir: &Path, tool_obj: &vdf::Obj) -> Option<(Pa
         let manifest = read_vdf_checked(&manifest_path)?;
         let body = manifest.obj("manifest")?;
         if let Some(val) = body.get("commandline") {
-            return resolve_commandline(dir, val.as_str()?);
+            let (exe, template_args) = resolve_commandline(dir, val.as_str()?)?;
+            return Some(ResolvedCommandline {
+                exe,
+                template_args,
+                explicit: true,
+            });
         }
     }
     // 3. Classic Proton / GE-Proton / Wine Cellar layout without explicit `commandline`.
     let proton = resolve_tool_executable(dir, "proton")?;
-    Some((proton, Vec::new()))
+    Some(ResolvedCommandline {
+        exe: proton,
+        template_args: Vec::new(),
+        explicit: false,
+    })
+}
+
+fn resolve_tool_entry_commandline(dir: &Path, tool_obj: &vdf::Obj) -> Option<(PathBuf, Vec<String>)> {
+    let spec = resolve_tool_entry_commandline_spec(dir, tool_obj)?;
+    Some((spec.exe, spec.template_args))
 }
 
 fn runtime_of(dir: &Path) -> Option<AppId> {
@@ -490,6 +756,19 @@ pub fn named_tool(root: &Path, name: &str) -> Option<CompatTool> {
     find_tool(&compat_tools(root), name).cloned()
 }
 
+/// Find the preferred installed Android compatibility runtime (preferring
+/// `lepton_armada`, then any other discovered Android runtime).
+pub fn android_tool(root: &Path) -> Option<CompatTool> {
+    select_android_tool(compat_tools(root))
+}
+
+fn select_android_tool(tools: Vec<CompatTool>) -> Option<CompatTool> {
+    if let Some(lepton) = find_tool(&tools, "lepton_armada") {
+        return Some(lepton.clone());
+    }
+    tools.into_iter().find(CompatTool::is_android_runtime)
+}
+
 fn arm64_alias_app_id(name: &str) -> Option<AppId> {
     // Only map explicit ARM64 key variants (written by Steam or Armada Control);
     // never collapse x86 keys like `proton_11` or `proton_experimental` onto ARM64.
@@ -515,6 +794,9 @@ fn find_tool<'a>(tools: &'a [CompatTool], name: &str) -> Option<&'a CompatTool> 
 }
 
 fn is_auto_proton_candidate(tool: &CompatTool) -> bool {
+    if tool.is_android_runtime() {
+        return false;
+    }
     if tool.app_id.is_some() || tool.dir.as_os_str().is_empty() || !tool.dir.is_dir() {
         return true;
     }
@@ -2035,6 +2317,353 @@ mod tests {
         assert_eq!(tools.len(), 1, "unsafe compat tools must all be rejected; got: {tools:?}");
         assert_eq!(tools[0].name, "lepton_armada");
         assert_eq!(tools[0].script(), good.join("lepton"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p04b_build_command_argv_expands_lepton_armada_toolmanifest_and_quoted_templates() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aurora-compat-argv-{}-{nonce}", std::process::id()));
+        let compat_dir = root.join("compatibilitytools.d");
+
+        // 1. lepton_armada declaring `--android %verb%` in compatibilitytool.vdf.
+        let lepton_dir = compat_dir.join("lepton-armada");
+        std::fs::create_dir_all(lepton_dir.join("bin")).unwrap();
+        let lepton_bin = lepton_dir.join("bin").join("lepton-armada");
+        std::fs::write(&lepton_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            lepton_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools"
+{
+	"compat_tools"
+	{
+		"lepton_armada"
+		{
+			"install_path"	"."
+			"display_name"	"Lepton (Armada)"
+			"commandline"	"/bin/lepton-armada --android %verb%"
+			"from_oslist"	"android"
+			"to_oslist"	"linux"
+		}
+	}
+}
+"#,
+        )
+        .unwrap();
+
+        // 2. toolmanifest.vdf declaring quoted flags, embedded %VERB%, and standalone %verb%.
+        let quoted_dir = compat_dir.join("quoted-android");
+        std::fs::create_dir_all(quoted_dir.join("my bin")).unwrap();
+        let quoted_bin = quoted_dir.join("my bin").join("run-android.sh");
+        std::fs::write(&quoted_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            quoted_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "quoted_android" { "install_path" "." "from_oslist" "android" } } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            quoted_dir.join("toolmanifest.vdf"),
+            r#""manifest" { "version" "2" "commandline" "\"/my bin/run-android.sh\" --profile \"Odin 3\" --opt='a b' --mode=%VERB% %verb% --" }"#,
+        )
+        .unwrap();
+
+        // 3. Explicit commandline WITHOUT `%verb%` must NOT inject `waitforexitandrun`.
+        let direct_dir = compat_dir.join("direct-android");
+        std::fs::create_dir_all(&direct_dir).unwrap();
+        let direct_bin = direct_dir.join("lepton-direct");
+        std::fs::write(&direct_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            direct_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "direct_android" { "install_path" "." "commandline" "/lepton-direct --android --gpu vulkan" } } }"#,
+        )
+        .unwrap();
+
+        // 4. toolmanifest.vdf with classic `/proton %verb%`.
+        let proton_manifest_dir = compat_dir.join("proton-manifest");
+        std::fs::create_dir_all(&proton_manifest_dir).unwrap();
+        let proton_manifest_bin = proton_manifest_dir.join("proton");
+        std::fs::write(&proton_manifest_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            proton_manifest_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "Proton-Manifest" { "install_path" "." "from_oslist" "windows" } } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proton_manifest_dir.join("toolmanifest.vdf"),
+            r#""manifest" { "version" "2" "commandline" "/proton %verb%" }"#,
+        )
+        .unwrap();
+
+        // 5. Classic Proton WITHOUT explicit commandline -> implicit verb fallback.
+        let classic_dir = compat_dir.join("GE-Proton-Classic");
+        std::fs::create_dir_all(&classic_dir).unwrap();
+        let classic_bin = classic_dir.join("proton");
+        std::fs::write(&classic_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            classic_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "GE-Proton-Classic" { "install_path" "." } } }"#,
+        )
+        .unwrap();
+
+        let tools = compat_tools_in(&root, [compat_dir]);
+        assert_eq!(tools.len(), 5, "discovered tools: {tools:?}");
+
+        let target_apk = vec!["/games/demo.apk".to_owned(), "--fullscreen".to_owned()];
+        let target_exe = vec!["/games/demo.exe".to_owned(), "-dx12".to_owned()];
+
+        let lepton = find_tool(&tools, "lepton_armada").unwrap();
+        assert_eq!(
+            lepton.build_command_argv("waitforexitandrun", &target_apk),
+            Some((
+                lepton_bin.clone(),
+                vec![
+                    "--android".into(),
+                    "waitforexitandrun".into(),
+                    "/games/demo.apk".into(),
+                    "--fullscreen".into(),
+                ]
+            ))
+        );
+        assert_eq!(
+            lepton.build_command_argv("run", &[]),
+            Some((lepton_bin.clone(), vec!["--android".into(), "run".into()]))
+        );
+
+        let quoted = find_tool(&tools, "quoted_android").unwrap();
+        assert_eq!(
+            quoted.build_command_argv("waitforexitandrun", &target_apk),
+            Some((
+                quoted_bin,
+                vec![
+                    "--profile".into(),
+                    "Odin 3".into(),
+                    "--opt=a b".into(),
+                    "--mode=waitforexitandrun".into(),
+                    "waitforexitandrun".into(),
+                    "--".into(),
+                    "/games/demo.apk".into(),
+                    "--fullscreen".into(),
+                ]
+            ))
+        );
+
+        // Explicit template without `%verb%` omits `waitforexitandrun` and accepts empty verb.
+        let direct = find_tool(&tools, "direct_android").unwrap();
+        assert_eq!(
+            direct.build_command_argv("waitforexitandrun", &target_apk),
+            Some((
+                direct_bin.clone(),
+                vec![
+                    "--android".into(),
+                    "--gpu".into(),
+                    "vulkan".into(),
+                    "/games/demo.apk".into(),
+                    "--fullscreen".into(),
+                ]
+            ))
+        );
+        assert_eq!(
+            direct.build_command_argv("", &target_apk),
+            Some((
+                direct_bin,
+                vec![
+                    "--android".into(),
+                    "--gpu".into(),
+                    "vulkan".into(),
+                    "/games/demo.apk".into(),
+                    "--fullscreen".into(),
+                ]
+            ))
+        );
+
+        // toolmanifest.vdf `/proton %verb%` and classic Proton fallback both expand cleanly.
+        let proton_m = find_tool(&tools, "Proton-Manifest").unwrap();
+        assert_eq!(
+            proton_m.build_command_argv("waitforexitandrun", &target_exe),
+            Some((
+                proton_manifest_bin,
+                vec!["waitforexitandrun".into(), "/games/demo.exe".into(), "-dx12".into()]
+            ))
+        );
+        let classic = find_tool(&tools, "GE-Proton-Classic").unwrap();
+        assert_eq!(
+            classic.build_command_argv("waitforexitandrun", &target_exe),
+            Some((
+                classic_bin,
+                vec!["waitforexitandrun".into(), "/games/demo.exe".into(), "-dx12".into()]
+            ))
+        );
+
+        // OsString variant matches exactly.
+        let os_targets = vec![
+            std::ffi::OsString::from("/games/demo.apk"),
+            std::ffi::OsString::from("--fullscreen"),
+        ];
+        assert_eq!(
+            lepton.build_command_argv_os("waitforexitandrun", &os_targets),
+            Some((
+                lepton_bin,
+                vec![
+                    std::ffi::OsString::from("--android"),
+                    std::ffi::OsString::from("waitforexitandrun"),
+                    std::ffi::OsString::from("/games/demo.apk"),
+                    std::ffi::OsString::from("--fullscreen"),
+                ]
+            ))
+        );
+
+        // Fail-closed validation: empty verb when `%verb%` or classic fallback needs one,
+        // control characters in verb, NUL in target_args, or missing/unsafe tool dir.
+        assert_eq!(lepton.build_command_argv("", &target_apk), None);
+        assert_eq!(classic.build_command_argv("", &target_exe), None);
+        assert_eq!(lepton.build_command_argv("wait\nrun", &target_apk), None);
+        assert_eq!(lepton.build_command_argv("wait\0run", &target_apk), None);
+        assert_eq!(
+            lepton.build_command_argv("waitforexitandrun", &["bad\0arg".into()]),
+            None
+        );
+        let missing_tool = CompatTool {
+            app_id: None,
+            name: "missing".into(),
+            display: "Missing".into(),
+            dir: root.join("does-not-exist"),
+            runtime_app: None,
+        };
+        assert_eq!(missing_tool.build_command_argv("waitforexitandrun", &target_exe), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p04b_android_runtime_detection_and_target_compatibility_for_apk_and_explicit_tools() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aurora-compat-android-{}-{nonce}", std::process::id()));
+        let compat_dir = root.join("compatibilitytools.d");
+        let files_dir = root.join("targets");
+        std::fs::create_dir_all(&files_dir).unwrap();
+
+        let apk_path = files_dir.join("OdinGame.apk");
+        let xapk_path = files_dir.join("Bundle.XAPK");
+        let exe_path = files_dir.join("Game.exe");
+        let pe_no_ext = files_dir.join("pe_binary");
+        let elf_path = files_dir.join("native_game");
+        let android_entry = files_dir.join("com.example.android_entry");
+        let zip_path = files_dir.join("archive.zip");
+        std::fs::write(&apk_path, b"PK\x03\x04fake-apk").unwrap();
+        std::fs::write(&xapk_path, b"PK\x03\x04fake-xapk").unwrap();
+        std::fs::write(&exe_path, b"MZ\x90\x00").unwrap();
+        std::fs::write(&pe_no_ext, b"MZ\x90\x00").unwrap();
+        std::fs::write(&elf_path, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        std::fs::write(&android_entry, b"android-entry").unwrap();
+        std::fs::write(&zip_path, b"PK\x03\x04regular-zip").unwrap();
+
+        assert!(is_android_package(&apk_path));
+        assert!(is_android_package(&xapk_path));
+        assert!(!is_android_package(&exe_path));
+        assert!(!is_android_package(&zip_path));
+        assert!(!is_android_package(&elf_path));
+
+        assert!(is_windows_executable(&exe_path));
+        assert!(is_windows_executable(&pe_no_ext));
+        assert!(!is_windows_executable(&apk_path));
+        assert!(!is_windows_executable(&elf_path));
+        assert!(!is_windows_executable(&android_entry));
+
+        // Tool 1: lepton_armada (from_oslist = android + --android)
+        let lepton_dir = compat_dir.join("lepton-armada");
+        std::fs::create_dir_all(&lepton_dir).unwrap();
+        std::fs::write(lepton_dir.join("lepton"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            lepton_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "lepton_armada" { "install_path" "." "commandline" "/lepton --android %verb%" "from_oslist" "android" } } }"#,
+        )
+        .unwrap();
+
+        // Tool 2: custom Android runner identified only via `--android` in toolmanifest.vdf
+        let flag_dir = compat_dir.join("waydroid-runner");
+        std::fs::create_dir_all(&flag_dir).unwrap();
+        std::fs::write(flag_dir.join("runner"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            flag_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "waydroid_runner" { "install_path" "." } } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            flag_dir.join("toolmanifest.vdf"),
+            r#""manifest" { "commandline" "/runner --android=1 %verb%" }"#,
+        )
+        .unwrap();
+
+        // Tool 3: Proton (Windows-only)
+        let proton_dir = compat_dir.join("GE-Proton10-34");
+        std::fs::create_dir_all(&proton_dir).unwrap();
+        std::fs::write(proton_dir.join("proton"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            proton_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "GE-Proton10-34" { "install_path" "." "from_oslist" "windows" } } }"#,
+        )
+        .unwrap();
+
+        // Tool 4: Luxtorpeda (non-Proton Windows-to-Linux tool)
+        let lux_dir = compat_dir.join("luxtorpeda");
+        std::fs::create_dir_all(&lux_dir).unwrap();
+        std::fs::write(lux_dir.join("luxtorpeda"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            lux_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "luxtorpeda" { "install_path" "." "commandline" "/luxtorpeda %verb%" "from_oslist" "windows" } } }"#,
+        )
+        .unwrap();
+
+        let tools = compat_tools_in(&root, [compat_dir]);
+        let lepton = find_tool(&tools, "lepton_armada").unwrap();
+        let waydroid = find_tool(&tools, "waydroid_runner").unwrap();
+        let proton = find_tool(&tools, "GE-Proton10-34").unwrap();
+        let lux = find_tool(&tools, "luxtorpeda").unwrap();
+
+        assert!(lepton.is_android_runtime());
+        assert_eq!(lepton.from_oslist(), vec!["android"]);
+        assert!(waydroid.is_android_runtime());
+        assert!(!proton.is_android_runtime());
+        assert!(!lux.is_android_runtime());
+
+        // Android packages (.apk/.xapk): accepted ONLY by Android runtimes.
+        assert!(lepton.supports_target(&apk_path, false));
+        assert!(lepton.supports_target(&apk_path, true));
+        assert!(lepton.supports_target(&xapk_path, true));
+        assert!(waydroid.supports_target(&apk_path, false));
+        assert!(!proton.supports_target(&apk_path, false));
+        assert!(!proton.supports_target(&apk_path, true));
+        assert!(!lux.supports_target(&apk_path, true));
+
+        // Non-Windows non-APK entries (e.g. Android launch entry / native binary):
+        // wrapped ONLY when an explicit compat tool is configured.
+        assert!(!lepton.supports_target(&android_entry, false));
+        assert!(lepton.supports_target(&android_entry, true));
+        assert!(!lux.supports_target(&elf_path, false));
+        assert!(lux.supports_target(&elf_path, true));
+        assert!(!proton.supports_target(&elf_path, false));
+        assert!(proton.supports_target(&elf_path, true));
+
+        // Windows executables: accepted by Proton / Luxtorpeda, rejected by Android-only runtime.
+        assert!(proton.supports_target(&exe_path, false));
+        assert!(proton.supports_target(&pe_no_ext, false));
+        assert!(lux.supports_target(&exe_path, true));
+        assert!(!lepton.supports_target(&exe_path, false));
+        assert!(!lepton.supports_target(&exe_path, true));
+
+        // Empty target always rejected.
+        assert!(!lepton.supports_target(Path::new(""), true));
+
+        // select_android_tool prefers lepton_armada, falls back to other Android runtime,
+        // and never picks Windows Proton.
+        assert_eq!(select_android_tool(tools.clone()).unwrap().name, "lepton_armada");
+        let without_lepton: Vec<_> = tools.iter().filter(|t| t.name != "lepton_armada").cloned().collect();
+        assert_eq!(select_android_tool(without_lepton).unwrap().name, "waydroid_runner");
+        assert!(select_android_tool(vec![proton.clone(), lux.clone()]).is_none());
+
+        // Automatic Windows tool selection still picks Proton, never Android runtimes.
+        assert_eq!(select_tool(tools, None, true).unwrap().name, "GE-Proton10-34");
 
         let _ = std::fs::remove_dir_all(&root);
     }
