@@ -871,7 +871,7 @@ impl QuickAccess {
     /// plugin scope or pending protection keeps the existing covered route.
     pub(super) fn ordinary_launcher_chrome(&self) -> bool {
         #[cfg(target_os = "linux")]
-        if self.section == Section::Decky || self.receipt_text_shield
+        if (self.section == Section::Decky && self.decky.in_subpage()) || self.receipt_text_shield
             || self.decky.has_receipt_text() || self.decky.editing()
         {
             return false;
@@ -1244,6 +1244,8 @@ fn launcher_chrome_rejects_preview_protected_and_closing_drawer() {
         // Exercise the chrome gate with the section the real Odin runner uses.
         let mut decky = QuickAccess::new(1.0, Section::System);
         decky.section = Section::Decky;
+        assert!(decky.ordinary_launcher_chrome());
+        decky.decky.enter_manage_for_test(&mut decky.sections[Section::Decky.index()]);
         assert!(!decky.ordinary_launcher_chrome());
     }
 }

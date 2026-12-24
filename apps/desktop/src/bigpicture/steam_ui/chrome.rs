@@ -105,11 +105,17 @@ impl PageChrome {
             || !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
             return None;
         }
+        Self::route(page)
+    }
+
+    fn route(page: &Page) -> Option<Self> {
         match page {
             Page::Tab(Tab::Home) => Some(Self::Home),
             Page::Tab(Tab::Library) => Some(Self::Library),
             Page::Game(_) => Some(Self::Detail),
             Page::Settings => Some(Self::Settings),
+            Page::Market(_) => Some(Self::Community),
+            Page::Embedded(name, _) if matches!(name.as_str(), "community" | "market" | "inventory") => Some(Self::Community),
             _ => None,
         }
     }
@@ -402,7 +408,8 @@ fn chrome_high_contrast(bp: &mut BigPicture, ui: &Ui, steam_skin: bool) -> bool 
     let page = bp.page();
     let launcher_chrome = steam_skin && !bp.in_game()
         && (use_home_chrome(bp, false)
-            || (matches!(page, Page::Tab(Tab::Library) | Page::Settings)
+            || launcher_qam_chrome(bp, ui, steam_skin, false)
+            || (matches!(PageChrome::route(&page), Some(PageChrome::Library | PageChrome::Settings | PageChrome::Community))
                 && bp.menu.is_none() && bp.quick_access.is_none()
                 && bp.library_filter_drawer.is_none() && bp.game_gear_menu.is_none()
                 && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
@@ -418,7 +425,7 @@ fn chrome_high_contrast(bp: &mut BigPicture, ui: &Ui, steam_skin: bool) -> bool 
 fn launcher_qam_chrome(bp: &BigPicture, ui: &Ui, steam_skin: bool, high_contrast: bool) -> bool {
     steam_skin && !high_contrast && !bp.in_game()
         && ui.ctx().viewport_id() == egui::ViewportId::ROOT
-        && matches!(bp.page(), Page::Tab(Tab::Home | Tab::Library) | Page::Game(_) | Page::Settings)
+        && PageChrome::route(&bp.page()).is_some()
         && bp.quick_access.as_ref().is_some_and(quick_access::QuickAccess::ordinary_launcher_chrome)
         && bp.menu.is_none() && bp.library_filter_drawer.is_none() && bp.game_gear_menu.is_none()
         && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
@@ -1133,6 +1140,12 @@ mod tests {
         let page = Page::Tab(Tab::Home);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(768.0, 432.0));
         assert_eq!(PageChrome::for_page(&page, true, false, screen, 2.5), Some(PageChrome::Home));
+        for p in [Page::Embedded("community".into(), None), Page::Embedded("inventory".into(), Some("90/440".into())),
+            Page::Embedded("market".into(), None), Page::Market(super::super::super::MarketTab::Listings)] {
+            assert_eq!(PageChrome::for_page(&p, true, false, screen, 1.0), Some(PageChrome::Community));
+            assert_eq!(PageChrome::for_page(&p, true, true, screen, 1.0), None);
+        }
+        assert!(PageChrome::route(&Page::Embedded("bp-family-management".into(), None)).is_none());
         for scale in [0.0, f32::NAN, f32::INFINITY] {
             assert_eq!(PageChrome::for_page(&page, true, false, screen, scale), None);
         }

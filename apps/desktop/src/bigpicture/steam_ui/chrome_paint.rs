@@ -107,6 +107,7 @@ enum PageChrome {
     Library,
     Detail,
     Settings,
+    Community,
 }
 
 /// Visual projection of an already-routed surface. QAM has no underlying
@@ -1016,7 +1017,7 @@ fn footer_glyph(glyph: SteamGlyph, family: GlyphFamily, appearance: impl Into<Ch
 #[cfg(test)]
 #[test]
 fn native_menu_glyph_uses_actual_family_on_each_route() {
-    for page in [PageChrome::Home, PageChrome::Library, PageChrome::Detail, PageChrome::Settings] {
+    for page in [PageChrome::Home, PageChrome::Library, PageChrome::Detail, PageChrome::Settings, PageChrome::Community] {
         let route = Some(page);
         let home = page == PageChrome::Home;
         assert_eq!(footer_glyph(SteamGlyph::Steam, GlyphFamily::SteamDeck, route, home), SteamGlyph::Steam);
