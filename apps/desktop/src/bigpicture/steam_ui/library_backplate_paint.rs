@@ -365,13 +365,15 @@ pub(crate) fn paint_library_footer_glass(p: &Painter, bar: Rect, sample_backdrop
     // framebuffer row. Keep the one-physical-pixel edge on that same seam.
     let top = (bar.top() * dpr - 1e-4).ceil() / dpr;
     let bar = Rect::from_min_max(pos2(bar.left(), top), bar.max);
-    if !bar.is_positive() { return; }
-    let p = p.with_clip_rect(bar.intersect(p.clip_rect()));
+    let clip = bar.intersect(p.clip_rect());
+    if !bar.is_positive() || !clip.is_finite() || !clip.is_positive() { return; }
+    let p = p.with_clip_rect(clip);
     // BasicFooter: .5 black over the already-painted grid. Do not layer
     // the generic charcoal wash on top. The typed marker tells the
     // render-only CPU rasterizer to sample only the already-painted
-    // Library backdrop. It never invokes an arbitrary renderer callback.
-    if sample_backdrop {
+    // Library backdrop. A sample replaces pixels, so only request it on
+    // a fully opaque painter; during a fade retain the scaled wash/edge.
+    if sample_backdrop && p.opacity() >= 0.999 {
         p.add(egui::PaintCallback {
             rect: bar,
             callback: std::sync::Arc::new(FooterBackdrop),
@@ -823,6 +825,42 @@ mod tests {
                 if cb.rect == bar && cb.callback.is::<FooterBackdrop>())).count();
             assert!(has_base);
             assert_eq!(markers, usize::from(sample));
+        }
+    }
+
+
+    #[test]
+    fn footer_does_not_sample_hidden_or_fading_regions() {
+        use egui::Shape;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 150.0));
+        let bar = Rect::from_min_max(pos2(0.0, 110.0), screen.max);
+        let hidden = Rect::from_min_max(screen.min, pos2(screen.right(), 100.0));
+        let clipped = Rect::from_min_max(pos2(10.0, 115.0), pos2(290.0, 145.0));
+        for (clip, opacity, marker_count) in
+            [(hidden, 1.0, 0), (clipped, 0.5, 0), (clipped, 1.0, 1)]
+        {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut painter = ui.painter().with_clip_rect(clip);
+                painter.set_opacity(opacity);
+                paint_library_footer_glass(&painter, bar, true);
+            });
+            out.textures_delta.clear();
+            let markers: Vec<_> = out.shapes.iter().filter(|s| matches!(&s.shape, Shape::Callback(cb)
+                if cb.rect == bar && cb.callback.is::<FooterBackdrop>())).collect();
+            let washes: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect == bar => Some((r.fill.a(), s.clip_rect)),
+                _ => None,
+            }).collect();
+            assert_eq!(markers.len(), marker_count);
+            if marker_count == 1 {
+                assert_eq!(markers[0].clip_rect, clipped);
+            }
+            if clip == hidden {
+                assert!(washes.is_empty());
+            } else {
+                assert_eq!(washes, vec![(if opacity == 1.0 { 128 } else { 64 }, clipped)]);
+            }
         }
     }
 
