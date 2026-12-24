@@ -45,6 +45,12 @@ mod host_controls;
 mod decky;
 #[cfg(target_os = "linux")]
 pub(super) use decky::{ManagementTelemetry, QA_DECKY_MANAGEMENT_TELEMETRY_CTX_KEY};
+#[cfg(target_os = "linux")]
+pub(crate) use decky::web_input_guard;
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+#[path = "quick_access/decky/web_input_guard.rs"]
+pub(crate) mod web_input_guard;
 #[cfg(any(target_os = "linux", test))]
 mod decky_picker_contract;
 #[cfg(any(target_os = "linux", test))]
@@ -463,6 +469,8 @@ pub struct QuickAccess {
     receipt_text_shield: bool,
     #[cfg(target_os = "linux")]
     receipt_text_retired: bool,
+    #[cfg(target_os = "linux")]
+    web_shield: web_input_guard::WebInputKeyShield,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     color: color::Panel,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -516,6 +524,7 @@ impl QuickAccess {
         }
         self.receipt_text_retired |= editing;
         self.receipt_text_shield |= editing;
+        self.web_shield.reset();
         self.protect_decky = true;
         true
     }
@@ -543,6 +552,8 @@ impl QuickAccess {
             receipt_text_shield: false,
             #[cfg(target_os = "linux")]
             receipt_text_retired: false,
+            #[cfg(target_os = "linux")]
+            web_shield: web_input_guard::WebInputKeyShield::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             color: color::Panel::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -587,7 +598,10 @@ impl QuickAccess {
 
     pub fn close(&mut self, now: f64) {
         #[cfg(target_os = "linux")]
-        self.decky.pause_or_cancel();
+        {
+            self.decky.pause_or_cancel();
+            self.web_shield.reset();
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             self.controls.cancel();
@@ -660,6 +674,7 @@ impl QuickAccess {
             self.stop.0 = None;
         }
         if detached {
+            self.web_shield.reset();
             self.pending = PendingInput::default();
             let page = &mut self.sections[self.section.index()];
             *page = SectionState::default();
@@ -871,6 +886,63 @@ impl QuickAccess {
         owner.is_some() && super::handoff::focused(ctx) && self.section == Section::Decky
             && !self.help_active && self.closing.is_none() && !self.protect_decky
             && !self.receipt_text_shield && self.decky.editing()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn classify_shield_press(press: Press) -> web_input_guard::ShieldPressKind {
+        use web_input_guard::ShieldPressKind;
+        match press {
+            Press::A => ShieldPressKind::Confirm,
+            Press::B => ShieldPressKind::Back,
+            Press::Start | Press::Guide => ShieldPressKind::MenuHijack,
+            Press::QuickAccess => ShieldPressKind::QuickAccess,
+            Press::Rt => ShieldPressKind::RightTriggerFallback,
+            Press::Move(_) | Press::Lb | Press::Rb | Press::X | Press::Y | Press::Lt => {
+                ShieldPressKind::LetterNavOrShortcut
+            }
+            _ => ShieldPressKind::Other,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn sync_web_input_shield(
+        &mut self,
+        ctx: &egui::Context,
+        now: std::time::Instant,
+    ) -> web_input_guard::KeyboardRouteMode {
+        let active_decky = self.section == Section::Decky
+            && !self.help_active
+            && self.closing.is_none()
+            && !self.protect_decky
+            && !self.receipt_text_shield;
+        let editing = active_decky && self.decky.editing();
+        let pending_kb = active_decky && self.decky.has_pending_keyboard_notice();
+        let frame_nr = ctx.cumulative_frame_nr();
+        self.web_shield.begin_frame(frame_nr, now, editing, pending_kb);
+        self.web_shield.route_mode(frame_nr, now)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn blocks_menu_hijack(&self, ctx: &egui::Context, now: std::time::Instant) -> bool {
+        self.web_shield.blocks_menu_hijack(ctx.cumulative_frame_nr(), now)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn filter_web_shield_presses(
+        &self,
+        ctx: &egui::Context,
+        now: std::time::Instant,
+        presses: &mut Vec<(Press, bool)>,
+    ) {
+        let frame_nr = ctx.cumulative_frame_nr();
+        presses.retain(|&(press, from_keyboard)| {
+            !self.web_shield.absorb_post_close_press(
+                frame_nr,
+                now,
+                Self::classify_shield_press(press),
+                from_keyboard,
+            )
+        });
     }
 
     /// Visual-only chrome eligibility. A closing drawer, preview/receipt,
@@ -1925,6 +1997,13 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                 focus.current = Some(id);
                 focus.by_pointer = false;
                 focus.take_press();
+            }
+            if let Some(reason) = drawer.decky.take_web_close_reason() {
+                drawer.web_shield.on_closed(
+                    ui.ctx().cumulative_frame_nr(),
+                    std::time::Instant::now(),
+                    reason,
+                );
             }
         }
         drawer.receipt_text_shield = false;

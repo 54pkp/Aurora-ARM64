@@ -3166,27 +3166,42 @@ impl BigPicture {
         let family_owns_input = family && !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open && !self.launch_dialog;
         let embedded_typing = matches!(page, Page::Embedded(..)) && !drawer_open && ctx.egui_wants_keyboard_input()
             && (!family || ctx.data(|d| d.get_temp::<bool>(Id::unique("bp_family_text_editing"))).unwrap_or(false));
-        // Leave raw text/Enter for the authorized native Web editor instead
-        // of mapping them to navigation or to a simulated controller A.
+        // Leave raw text/Enter for the authorized native Web editor and shield
+        // opening/post-close frames from Enter or menu-hijack leaks.
         #[cfg(target_os = "linux")]
-        let web_owns_enter = {
+        let shield_now = std::time::Instant::now();
+        #[cfg(target_os = "linux")]
+        let web_route = {
             let receipt_owner = (!conflict_open && !activate_open && !pin_open && !self.launch_dialog
                 && !self.is_lock_screen_active() && !self.guide_chord_sheet && self.menu.is_none()
                 && !self.chat_input_blocked && app.state.phase == client::state::Phase::LoggedIn)
                 .then_some(app.state.steam_id);
-            self.quick_access.as_mut().is_some_and(|qa| {
-                qa.capture_receipt_text(&ctx, receipt_owner);
-                qa.owns_web_text(&ctx, receipt_owner)
-            })
+            self.quick_access.as_mut().map_or(
+                quick_access::web_input_guard::KeyboardRouteMode::Normal,
+                |qa| {
+                    qa.capture_receipt_text(&ctx, receipt_owner);
+                    qa.sync_web_input_shield(&ctx, shield_now)
+                },
+            )
         };
         let mut presses = if family_owns_input || embedded_typing || self.launch_dialog {
             self.drain_presses(Vec::new(), now)
         } else {
             #[cfg(target_os = "linux")]
-            let presses = if web_owns_enter {
-                self.drain_presses(input::keyboard_for_web_draft(&ctx), now)
-            } else {
-                self.drain_pad_and_keys(&ctx, typing)
+            let presses = match web_route {
+                quick_access::web_input_guard::KeyboardRouteMode::WebDraftExclusive => {
+                    self.drain_presses(input::keyboard_for_web_draft(&ctx), now)
+                }
+                quick_access::web_input_guard::KeyboardRouteMode::PostCloseDrain => {
+                    let mut p = self.drain_presses(input::keyboard_post_close_drain(&ctx), now);
+                    if let Some(qa) = &self.quick_access {
+                        qa.filter_web_shield_presses(&ctx, shield_now, &mut p);
+                    }
+                    p
+                }
+                quick_access::web_input_guard::KeyboardRouteMode::Normal => {
+                    self.drain_pad_and_keys(&ctx, typing)
+                }
             };
             #[cfg(not(target_os = "linux"))]
             let presses = self.drain_pad_and_keys(&ctx, typing);
@@ -3300,7 +3315,11 @@ impl BigPicture {
                 }
             }
         } else if let Some(qa) = &mut self.quick_access {
-            if presses.iter().any(|(p, _)| matches!(p, Press::Start | Press::Guide)) {
+            #[cfg(target_os = "linux")]
+            let blocks_menu = qa.blocks_menu_hijack(&ctx, shield_now);
+            #[cfg(not(target_os = "linux"))]
+            let blocks_menu = false;
+            if !blocks_menu && presses.iter().any(|(p, _)| matches!(p, Press::Start | Press::Guide)) {
                 self.open_menu(now);
             } else {
                 qa.input(&presses, now);

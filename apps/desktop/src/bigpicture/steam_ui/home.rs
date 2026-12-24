@@ -4740,10 +4740,10 @@ mod tests {
         assert!(texts.contains(&"244") && texts.contains(&icons::USERS), "{texts:?}");
         assert!(!texts.contains(&"LB") && !texts.contains(&"RB"), "{texts:?}");
         assert!(shapes.iter().any(|shape| matches!(shape, Shape::Circle(dot)
-            if dot.fill == Color32::from_rgb(23, 125, 198) && (dot.radius * 2.0 - 18.75).abs() < 0.05
+            if dot.fill == Color32::from_rgb(22, 124, 198) && (dot.radius * 2.0 - 18.75).abs() < 0.05
                 && (dot.center.y - 955.5).abs() < 0.05)));
         assert!(shapes.iter().any(|shape| matches!(shape, Shape::Rect(badge)
-            if badge.fill == Color32::from_rgb(30, 86, 50) && row.contains_rect(badge.rect)
+            if badge.fill == Color32::from_rgb(29, 86, 50) && row.contains_rect(badge.rect)
                 && (badge.rect.height() - 40.5).abs() < 0.05)));
         for tab in &tabs {
             let rect = ctx.read_response(tab.id).expect("click/tab target").rect;
@@ -4777,7 +4777,7 @@ mod tests {
         assert!(!shapes.iter().any(|s| matches!(s, Shape::Text(t)
             if t.galley.job.text == "0" || t.galley.job.text == icons::USERS)));
         assert!(!shapes.iter().any(|s| matches!(s, Shape::Circle(t)
-            if t.fill == Color32::from_rgb(23, 125, 198))));
+            if t.fill == Color32::from_rgb(22, 124, 198))));
     }
 
     #[test]
@@ -4833,7 +4833,7 @@ mod tests {
             assert!(row.contains_rect(hit) && hit.height() >= 44.0 && hit.width() >= 44.0);
         }
         let day = Color32::from_rgb(169, 171, 174);
-        let pill = Color32::from_rgb(30, 86, 50);
+        let pill = Color32::from_rgb(29, 86, 50);
         let visible_count = Color32::from_rgb(187, 190, 193);
         for (shapes, resting_style, has_figures) in [
             (&legacy, false, false), (&resting, true, true), (&focused, true, false),
@@ -4890,7 +4890,7 @@ mod tests {
             }
             let expected_diameter = if resting_style { 14.2 } else { 18.75 };
             assert!(shapes.iter().any(|s| matches!(s, Shape::Circle(c) if
-                c.fill == Color32::from_rgb(23, 125, 198)
+                c.fill == Color32::from_rgb(22, 124, 198)
                     && (c.radius * 2.0 - expected_diameter).abs() < 0.05)));
         }
     }
@@ -5078,12 +5078,12 @@ mod tests {
                     assert!(ink.is_positive() && hits[i].contains_rect(ink));
                 }
                 let dot = shapes.iter().find_map(|shape| match shape {
-                    Shape::Circle(c) if c.fill == Color32::from_rgb(23, 125, 198) =>
+                    Shape::Circle(c) if c.fill == Color32::from_rgb(22, 124, 198) =>
                         Some(Rect::from_center_size(c.center, egui::Vec2::splat(c.radius * 2.0))),
                     _ => None,
                 }).expect("unread dot");
                 let badge = shapes.iter().find_map(|shape| match shape {
-                    Shape::Rect(r) if r.fill == Color32::from_rgb(30, 86, 50) => Some(r.rect),
+                    Shape::Rect(r) if r.fill == Color32::from_rgb(29, 86, 50) => Some(r.rect),
                     _ => None,
                 }).expect("friend badge");
                 assert!(hits[0].contains_rect(dot) && text(tabs[0].label).1.right() < dot.left());

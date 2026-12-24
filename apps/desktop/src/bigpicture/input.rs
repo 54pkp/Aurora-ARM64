@@ -1540,10 +1540,52 @@ pub fn keyboard(ctx: &egui::Context, typing: bool) -> Vec<Press> {
 }
 
 /// A focused Web OSK gets the actual Enter edge, never a simulated pad A
-/// that would activate whichever cap happens to be highlighted.
+/// that would activate whichever cap happens to be highlighted, and never
+/// lets `F1`/`Home` hijack QAM via Left Menu.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn keyboard_for_web_draft(ctx: &egui::Context) -> Vec<Press> {
     keyboard_with_draft(ctx, true, true)
+}
+
+/// Scrub trailing physical text/Enter/shortcut keys during the brief post-close
+/// shield window after a Decky `WebInput` closes or revokes, while keeping `F2`
+/// (`Press::QuickAccess`) responsive.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn keyboard_post_close_drain(ctx: &egui::Context) -> Vec<Press> {
+    let mut out = Vec::new();
+    ctx.input_mut(|i| {
+        if i.consume_key(Modifiers::NONE, Key::F2) {
+            out.push(Press::QuickAccess);
+        }
+        i.events.retain(|event| {
+            !matches!(
+                event,
+                egui::Event::Text(_)
+                    | egui::Event::Ime(_)
+                    | egui::Event::Key {
+                        key: Key::Enter
+                            | Key::Backspace
+                            | Key::Delete
+                            | Key::Space
+                            | Key::M
+                            | Key::F1
+                            | Key::Home
+                            | Key::E
+                            | Key::Q
+                            | Key::W
+                            | Key::A
+                            | Key::S
+                            | Key::D
+                            | Key::X
+                            | Key::Y
+                            | Key::OpenBracket
+                            | Key::CloseBracket,
+                        ..
+                    }
+            )
+        });
+    });
+    out
 }
 
 fn keyboard_with_draft(ctx: &egui::Context, typing: bool, reserve_enter: bool) -> Vec<Press> {
@@ -1551,7 +1593,7 @@ fn keyboard_with_draft(ctx: &egui::Context, typing: bool, reserve_enter: bool) -
     ctx.input_mut(|i| {
         let mut map = key_map(typing);
         if reserve_enter {
-            map.retain(|(key, _)| *key != Key::Enter);
+            map.retain(|(key, _)| !matches!(key, Key::Enter | Key::F1 | Key::Home));
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         // The compositor can continue repeating a pre-sleep key. Preserve

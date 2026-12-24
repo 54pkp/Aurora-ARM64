@@ -5,8 +5,10 @@
 use super::{
     Press,
     osk::{self, OskInput, OskState, OverlayAction},
-    osk_draft_text::DraftTextInput,
     paint,
+    quick_access::web_input_guard::{
+        DirectEdit, RawWebKey, admit_input_type, plan_physical_web_frame,
+    },
 };
 use egui::{Align2, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
@@ -61,7 +63,7 @@ struct Draft {
     value: String,
     secret: bool,
     fresh: bool,
-    physical: DraftTextInput,
+    physical_preedit: bool,
     // A selection always ends at osk.caret. Both offsets count Rust chars.
     anchor: Option<usize>,
     limit: usize,
@@ -103,13 +105,11 @@ impl Draft {
                 return None;
             }
         }
-        if secret {
-            if msg.get("inputType")?.as_str()? != "password" {
-                return None;
-            }
-        } else if let Some(kind) = msg.get("inputType")
-            && !matches!(kind.as_str()?, "text" | "search")
-        {
+        let input_type = match msg.get("inputType") {
+            Some(v) => Some(v.as_str()?),
+            None => None,
+        };
+        if !admit_input_type(secret, input_type) {
             return None;
         }
         for key in ["autocomplete", "autoComplete"] {
@@ -171,7 +171,7 @@ impl Draft {
             value: value.to_owned(),
             secret,
             fresh: true,
-            physical: DraftTextInput::default(),
+            physical_preedit: false,
             anchor: (first != last).then_some(first),
             limit,
             too_long: false,
@@ -460,7 +460,7 @@ impl WebInput {
         let mut active = !keys.is_empty();
         for press in keys.drain(..) {
             if matches!(press, Press::B | Press::Guide | Press::QuickAccess | Press::ToggleOsk) {
-                draft.physical.take_frame(ui.ctx(), false);
+                drain_web_physical_events(ui.ctx());
                 self.cancel();
                 ui.ctx().request_repaint();
                 return None;
@@ -468,7 +468,7 @@ impl WebInput {
             input.handle_press(press, false);
         }
         if !screen.is_finite() || !screen.is_positive() || !draft.osk.accepts_input(ui.ctx()) {
-            draft.physical.take_frame(ui.ctx(), false);
+            drain_web_physical_events(ui.ctx());
             self.cancel();
             ui.ctx().request_repaint();
             return None;
@@ -479,44 +479,76 @@ impl WebInput {
         if fresh {
             input = OskInput::default();
         }
-        if fresh || !physical {
-            // A just-revoked Web view cannot confirm from a reserved raw edge.
-            ui.ctx().input_mut(|i| i.events.retain(|e| !matches!(e,
-                egui::Event::Key { key: egui::Key::Enter, .. })));
+        let raw = collect_raw_web_keys(ui.ctx());
+        let plan = plan_physical_web_frame(
+            &raw,
+            fresh,
+            physical && !input.back && ui.is_enabled(),
+            draft.secret,
+            draft.physical_preedit,
+        );
+        draft.physical_preedit = plan.preedit_active;
+        if plan.cancel {
+            drain_web_physical_events(ui.ctx());
+            self.cancel();
+            ui.ctx().request_repaint();
+            return None;
         }
-        let escape = ui.input(|i| i.events.iter().any(osk::draft_escape_edge));
-        let accept_physical = physical && !fresh && !draft.secret && !input.back && !escape && ui.is_enabled();
-        let (text, mut typing) = draft.physical.take_frame(ui.ctx(), accept_physical);
-        let physical_changed = !text.is_empty();
-        if physical_changed {
-            draft.osk.retire_for_physical_text();
-            draft.replace(&text);
-        }
-        let physical_backspace = accept_physical && ui.ctx().input_mut(|i| {
-            let hit = i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace);
-            if hit {
-                i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter, .. }));
+        let physical_changed = !plan.edits.is_empty();
+        for edit in plan.edits {
+            match edit {
+                DirectEdit::InsertText(text) => {
+                    draft.osk.retire_for_physical_text();
+                    draft.replace(&text);
+                }
+                DirectEdit::Backspace => {
+                    draft.osk.retire_for_physical_text();
+                    draft.edit(OverlayAction::Backspace);
+                }
+                DirectEdit::ForwardDelete => {
+                    draft.osk.retire_for_physical_text();
+                    draft.edit(OverlayAction::ForwardDelete);
+                }
+                DirectEdit::Home => {
+                    draft.osk.retire_for_physical_text();
+                    draft.edit(OverlayAction::Home);
+                }
+                DirectEdit::End => {
+                    draft.osk.retire_for_physical_text();
+                    draft.edit(OverlayAction::End);
+                }
+                DirectEdit::SelectAll => {
+                    draft.osk.retire_for_physical_text();
+                    draft.edit(OverlayAction::SelectAll);
+                }
             }
-            hit
-        });
-        if physical_backspace {
-            input.x = true;
-            typing = true;
+        }
+        let composing_before_draw = draft.osk.composing();
+        // Keep physical Key::Enter ONLY when Pinyin composition is active and an
+        // isolated unmodified Enter is picking candidate #1 inside `draw_overlay`.
+        // In all other cases scrub Key::Enter so it can never leak or double-fire.
+        if !(plan.submit && composing_before_draw) {
+            ui.ctx().input_mut(|i| {
+                i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter, .. }));
+            });
         }
         // A physical edit or a platform IME preedit may race Enter, a
         // trigger, or a touch on Done. Only a later confirmation submits.
-        if typing {
+        if plan.inhibit_submit {
             input.rt = false;
         }
-        active |= physical_changed || physical_backspace;
+        active |= physical_changed || plan.consumed_any;
         let spelling = draft.osk.draft_spelling();
-        let input = web_shortcuts(input, draft.osk.composing());
+        let input = web_shortcuts(input, composing_before_draw);
         let navigating = input.dir.is_some() || input.lt || input.l3;
         let mut actions = draft.draw(ui, screen, s, t, now, input);
         // A shoulder shortcut and a tap on Done can both emit actions.
         // Deliver only an isolated confirmation, never a mixed edit.
-        if typing || navigating || actions.len() > 1 {
+        if plan.inhibit_submit || navigating || actions.len() > 1 {
             actions.retain(|action| *action != OverlayAction::Submit);
+        }
+        if plan.submit && !composing_before_draw && !navigating && actions.is_empty() {
+            actions.push(OverlayAction::Submit);
         }
         active |= !actions.is_empty() || ui.input(|i| i.pointer.primary_pressed());
         if active {
@@ -535,6 +567,126 @@ impl WebInput {
         }
         result
     }
+}
+
+fn drain_web_physical_events(ctx: &egui::Context) {
+    ctx.input_mut(|i| {
+        i.events.retain(|e| {
+            !matches!(
+                e,
+                egui::Event::Text(_)
+                    | egui::Event::Ime(_)
+                    | egui::Event::Paste(_)
+                    | egui::Event::Copy
+                    | egui::Event::Cut
+                    | egui::Event::Key {
+                        key: egui::Key::Enter
+                            | egui::Key::Escape
+                            | egui::Key::Backspace
+                            | egui::Key::Delete
+                            | egui::Key::Home
+                            | egui::Key::End,
+                        ..
+                    }
+            )
+        });
+    });
+}
+
+fn collect_raw_web_keys(ctx: &egui::Context) -> Vec<RawWebKey> {
+    let mut raw = Vec::new();
+    ctx.input_mut(|i| {
+        i.events.retain(|event| {
+            match event {
+                egui::Event::Text(text) => {
+                    raw.push(RawWebKey::Text(text.clone()));
+                    false
+                }
+                egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                    raw.push(RawWebKey::ImeCommit(text.clone()));
+                    false
+                }
+                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                    raw.push(RawWebKey::ImePreedit(text.clone()));
+                    false
+                }
+                egui::Event::Ime(_) => {
+                    raw.push(RawWebKey::ImeOther);
+                    false
+                }
+                egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut => {
+                    raw.push(RawWebKey::Clipboard);
+                    false
+                }
+                e if osk::draft_escape_edge(e) => {
+                    raw.push(RawWebKey::Escape);
+                    false
+                }
+                egui::Event::Key {
+                    key: egui::Key::Backspace,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.matches_logically(egui::Modifiers::NONE) => {
+                    raw.push(RawWebKey::Backspace);
+                    false
+                }
+                egui::Event::Key {
+                    key: egui::Key::Delete,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.matches_logically(egui::Modifiers::NONE) => {
+                    raw.push(RawWebKey::Delete);
+                    false
+                }
+                egui::Event::Key {
+                    key: egui::Key::Home,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.matches_logically(egui::Modifiers::NONE) => {
+                    raw.push(RawWebKey::Home);
+                    false
+                }
+                egui::Event::Key {
+                    key: egui::Key::End,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.matches_logically(egui::Modifiers::NONE) => {
+                    raw.push(RawWebKey::End);
+                    false
+                }
+                egui::Event::Key {
+                    key: egui::Key::A,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.command_only() => {
+                    raw.push(RawWebKey::SelectAll);
+                    false
+                }
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } => {
+                    raw.push(RawWebKey::Enter {
+                        repeat: *repeat,
+                        unmodified: modifiers.matches_logically(egui::Modifiers::NONE),
+                    });
+                    // Keep Key::Enter temporarily until we know whether Pinyin
+                    // composition needs it to pick candidate #1.
+                    true
+                }
+                _ => true,
+            }
+        });
+    });
+    raw
 }
 
 #[cfg(test)]

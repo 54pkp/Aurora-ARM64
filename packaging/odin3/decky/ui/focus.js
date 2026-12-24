@@ -1,5 +1,6 @@
 import {flushSync} from "react-dom";
 import {requestWebKeyboard} from "../keyboard.js";
+import {commitControlledValue, resolveCommitTarget} from "./keyboard_input.js";
 import {dirty, readOnly, toast, updateVisibility, visible} from "./runtime.js";
 
 export const GamepadButton = Object.freeze({
@@ -401,14 +402,25 @@ export function clearInput(node) {
   focus(node);
   writeValue(node, "");
 }
-export function change(text) {
-  const node = editing;
+export function change(text, pendingNode = null, opts = {}) {
+  const editingNode = editing;
   editing = null;
-  if (!node || !visible || readOnly || node !== currentFocus() || !scope()?.contains(node)
-    || !usable(node) || node.readOnly || typeof text !== "string") return;
-  const value = node.maxLength >= 0 ? text.slice(0, node.maxLength) : text;
-  // HTML limits count UTF-16 units. Avoid retaining half a supplementary glyph.
-  writeValue(node, value.replace(/[\uD800-\uDBFF]$/, ""));
+  if (!visible || readOnly || typeof text !== "string") return;
+  const focused = currentFocus();
+  if (!focused) return;
+  const node = resolveCommitTarget(
+    pendingNode ?? editingNode,
+    editingNode,
+    focused,
+    candidate => Boolean(scope()?.contains(candidate) && usable(candidate) && !candidate.readOnly),
+  );
+  if (!node) return;
+  commitControlledValue(node, text, {
+    caret: opts?.caret ?? null,
+    secret: Boolean(opts?.secret),
+    flushSync,
+    onDirty: dirty,
+  });
 }
 
 function dispatch(node, key) {

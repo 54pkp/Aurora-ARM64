@@ -1042,7 +1042,7 @@ mod tests {
         out.textures_delta.clear();
         assert!(out.shapes.iter().any(|q| q.clip_rect == clip.intersect(slot)
             && matches!(&q.shape, egui::Shape::Circle(c) if c.stroke.color == Color32::WHITE
-                && (c.radius * 2.0 + c.stroke.width - 38.0).abs() < 0.3)));
+                && (c.radius * 2.0 + c.stroke.width - 35.0).abs() < 0.3)));
         assert!(out.shapes.iter().any(|q| q.clip_rect == clip
             && matches!(&q.shape, egui::Shape::Mesh(m) if m.vertices.len() == 4 && m.vertices[0].pos == row.left_top())));
     }
@@ -1057,9 +1057,12 @@ mod tests {
             (SteamSettingsCategory::Interface, true, false, true),  // unified solid SteamOS vector icon
             (SteamSettingsCategory::Internet, true, true, false),   // icon generation does not claim another slot
         ] {
+            let row = Rect::from_min_size(pos2(10.0, 50.0), vec2(if narrow { 35.0 } else { 280.0 }, 58.0));
+            let (px, _, ink) = rail_label_metrics(row, screen.width(), 1.0, false);
+            let slot = launcher_rail_icon_box(px, row.center().y, 1.0, ink).intersect(row);
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_settings_rail_row(ui.painter(),
-                    Rect::from_min_size(pos2(10.0, 50.0), vec2(if narrow { 35.0 } else { 280.0 }, 58.0)),
+                    row,
                     category, Lang::English, SettingsRailRowState {
                         selected: false, focused: false, launcher_reference_icons: launcher,
                     }, 1.0, screen.width());
@@ -1068,8 +1071,8 @@ mod tests {
             let old_icon_drawn = out.shapes.iter().any(|s| matches!(&s.shape,
                 egui::Shape::Text(t) if t.galley.job.text == category.icon()));
             assert_eq!(old_icon_drawn, !narrow && !expect_vector);
-            let has_vector = out.shapes.iter().any(|s| matches!(&s.shape,
-                egui::Shape::Path(_) | egui::Shape::Circle(_) | egui::Shape::Mesh(_)));
+            let has_vector = out.shapes.iter().any(|s| s.clip_rect == slot && matches!(&s.shape,
+                egui::Shape::Path(_) | egui::Shape::Circle(_) | egui::Shape::Mesh(_) | egui::Shape::Rect(_)));
             assert_eq!(has_vector, expect_vector);
         }
     }

@@ -2104,7 +2104,7 @@ pub(crate) fn paint_media_tile_with_texture(
     }
     let s = clamp_scale(scale);
     let texture = texture.filter(|(_, size)| media_texture_is_drawable(tile.rect, *size));
-    let rounding = 0.0;
+    let rounding: f32 = 0.0;
     let fill = if texture.is_some() {
         STEAM_SURFACE
     } else {
@@ -2471,7 +2471,7 @@ pub(crate) fn paint_search_landscape_card(
     let title_ink = if focused {
         STEAM_TEXT_PRIMARY
     } else {
-        SpPalette::GREYNEUTRAL_13
+        SpPalette::GREYNEUTRAL_12
     };
     let sub_ink = if focused {
         STEAM_TEXT_PRIMARY

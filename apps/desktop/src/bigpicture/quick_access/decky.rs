@@ -18,6 +18,7 @@ mod redaction;
 mod renderer;
 mod services;
 pub(crate) mod theme_bridge;
+pub(crate) mod web_input_guard;
 
 use super::{Dir, DrawerRows, Frame, Press, SectionState, paint, qa_id};
 use crate::bigpicture::osk;
@@ -980,6 +981,14 @@ impl Panel {
 
     pub(super) fn editing(&self) -> bool {
         self.host.as_ref().is_some_and(host::Host::editing)
+    }
+
+    pub(super) fn has_pending_keyboard_notice(&mut self) -> bool {
+        self.host.as_mut().is_some_and(host::Host::has_pending_keyboard_notice)
+    }
+
+    pub(super) fn take_web_close_reason(&mut self) -> Option<web_input_guard::CloseReason> {
+        self.host.as_mut().and_then(host::Host::take_web_close_reason)
     }
     pub(super) fn keyboard(
         &mut self, ui: &egui::Ui, screen: egui::Rect, s: f32, t: &ui::Theme, now: f64,

@@ -8309,6 +8309,7 @@ mod tests {
         let mut host = Host {
             actions: Some(actions),
             events,
+            pending_notices: VecDeque::new(),
             ui_actions,
             frames: client.frames.clone(),
             image: None,
@@ -8340,6 +8341,8 @@ mod tests {
             editor: Default::default(),
             keys: Vec::new(),
             gesture: None,
+            gesture_origin: None,
+            last_web_close: None,
             pointer: None,
             ctx: egui::Context::default(),
             loopback_view: None,

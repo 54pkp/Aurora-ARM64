@@ -12,6 +12,7 @@ use super::{
     inventory::{Plugin, displayable},
     local_bridge::BridgeStatus,
     paint, qa_id,
+    web_input_guard::{self, CloseReason, GestureOrigin, HostEventQueueAction, KEYBOARD_GESTURE_WINDOW},
 };
 use crate::bigpicture::web_input::WebInput;
 use egui::{Color32, ColorImage, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
@@ -161,6 +162,7 @@ enum HostUiAction {
 pub(super) struct Host {
     actions: Option<mpsc::Sender<Action>>,
     events: mpsc::Receiver<Notice>,
+    pending_notices: VecDeque<Notice>,
     ui_actions: mpsc::Receiver<HostUiAction>,
     frames: Arc<Mutex<Option<ColorImage>>>,
     image: Option<TextureHandle>,
@@ -194,6 +196,8 @@ pub(super) struct Host {
     editor: WebInput,
     keys: Vec<Press>,
     gesture: Option<Instant>,
+    gesture_origin: Option<GestureOrigin>,
+    last_web_close: Option<CloseReason>,
     pointer: Option<touch::Contact>,
     ctx: egui::Context,
     loopback_view: Option<LoopbackWebView>,
@@ -232,8 +236,7 @@ fn catalog_refresh_requires_changed_identity_or_expired_unversioned_data() {
     assert!(telemetry_catalog_due(Some(&previous), &previous, CATALOG_RECHECK));
 }
 // Bounded recent user-interaction window permitting modal auto-focused inputs
-// without allowing unsolicited background keyboard popups.
-const KEYBOARD_GESTURE_WINDOW: Duration = Duration::from_millis(2500);
+// without allowing unsolicited background keyboard popups (defined in `web_input_guard`).
 
 impl Drop for Host {
     fn drop(&mut self) {
@@ -568,6 +571,7 @@ impl Host {
         Self {
             actions: Some(actions),
             events,
+            pending_notices: VecDeque::new(),
             ui_actions,
             frames,
             image: None,
@@ -599,6 +603,8 @@ impl Host {
             editor: WebInput::default(),
             keys: Vec::new(),
             gesture: None,
+            gesture_origin: None,
+            last_web_close: None,
             pointer: None,
             ctx: rows.ui.ctx().clone(),
             loopback_view: None,
@@ -649,6 +655,7 @@ impl Host {
         self.actions = None;
         self.events.close();
         while self.events.try_recv().is_ok() {}
+        self.pending_notices.clear();
         self.ui_actions.close();
         while self.ui_actions.try_recv().is_ok() {}
         if let Ok(mut frame) = self.frames.try_lock() {
@@ -665,6 +672,8 @@ impl Host {
         self.always_render = false;
         self.paused = false;
         self.gesture = None;
+        self.gesture_origin = None;
+        self.last_web_close = None;
         self.pointer = None;
         self.loopback_view = None;
     }
@@ -677,6 +686,7 @@ impl Host {
         self.editor.cancel();
         self.keys.clear();
         self.gesture = None;
+        self.gesture_origin = None;
         if !self.paused && self.failure.is_none() {
             self.paused = true;
             self.page_best_effort("visible", Value::Bool(false));
@@ -729,6 +739,7 @@ impl Host {
     }
     fn respond_to_review(&mut self, id: u64, decision: ReviewDecision, now: Instant) {
         self.gesture = None;
+        self.gesture_origin = None;
         let Some(review) = self.reviews.front().filter(|review| review.id == id) else {
             return;
         };
@@ -783,10 +794,37 @@ impl Host {
     pub(super) fn editing(&self) -> bool {
         self.editor.is_open()
     }
+
+    pub(super) fn has_pending_keyboard_notice(&mut self) -> bool {
+        if self.failure.is_some() {
+            return false;
+        }
+        while let Ok(ev) = self.events.try_recv() {
+            self.pending_notices.push_back(ev);
+        }
+        self.pending_notices
+            .iter()
+            .any(|n| matches!(n, Notice::Keyboard(v) if v["cancel"] != true))
+    }
+
+    pub(super) fn take_web_close_reason(&mut self) -> Option<CloseReason> {
+        self.last_web_close.take()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn keyboard(&mut self, ui: &Ui, screen: Rect, s: f32, t: &Theme, now: f64, physical: bool) {
+        let was_open = self.editing();
         if let Some(result) = self.editor.web_frame(ui, screen, s, t, now, &mut self.keys, physical) {
+            if was_open && !self.editing() {
+                self.last_web_close = Some(if result.get("value").is_some() {
+                    CloseReason::Commit
+                } else {
+                    CloseReason::Cancelled
+                });
+            }
             self.page("input", result);
+        } else if was_open && !self.editing() {
+            self.last_web_close = Some(CloseReason::Cancelled);
         }
         self.keys.clear();
     }
@@ -795,12 +833,13 @@ impl Host {
         self.image.is_some()
             && self.failure.is_none()
             && !self.paused
-            && !self.events.is_closed()
+            && (!self.events.is_closed() || !self.pending_notices.is_empty())
             && !self.preempts_collection_input()
     }
 
     pub(super) fn preempts_collection_input(&self) -> bool {
         !self.events.is_empty()
+            || !self.pending_notices.is_empty()
             || self.editing()
             || !self.reviews.is_empty()
             || self.focused_review.is_some()
@@ -822,15 +861,27 @@ impl Host {
             };
         }
         // A new consent sheet or changed field can be in the inbox between
-        // controller polling and this frame. Consume those notices first.
-        if !self.events.is_empty() {
-            return true;
-        }
-        if self.editing() {
-            if self.keys.len() < 32 {
-                self.keys.push(p);
+        // controller polling and this frame. Keep active WebInput presses
+        // flowing unless a review sheet is pending/active.
+        let events_non_empty = !self.events.is_empty() || !self.pending_notices.is_empty();
+        let has_pending_review = !self.reviews.is_empty()
+            || self.focused_review.is_some()
+            || self.pending_notices.iter().any(|n| matches!(n, Notice::Ask(_)));
+        match web_input_guard::route_press_with_pending_events(
+            events_non_empty,
+            self.editing(),
+            has_pending_review,
+        ) {
+            HostEventQueueAction::QueueForWebInput => {
+                if self.keys.len() < 32 {
+                    self.keys.push(p);
+                }
+                return true;
             }
-            return true;
+            HostEventQueueAction::DeferForNotice if events_non_empty || self.editing() => {
+                return true;
+            }
+            HostEventQueueAction::DeferForNotice | HostEventQueueAction::Continue => {}
         }
         // A second press from the same input batch must not be able to click
         // an approval left selected on the previous sheet.
@@ -866,6 +917,7 @@ impl Host {
             )
         {
             self.gesture = Some(Instant::now());
+            self.gesture_origin = Some(GestureOrigin::PadOrKey);
         }
         self.page_best_effort("key", json!(k));
         true
@@ -902,14 +954,23 @@ impl Host {
                 && self.reviews.is_empty()
                 && self.gesture.take().is_some_and(|t| t.elapsed() <= KEYBOARD_GESTURE_WINDOW))
         {
+            if v["cancel"] != true {
+                self.gesture_origin = None;
+            }
             let was_open = self.editing();
             if let Some(result) = self.editor.message(&v) {
                 self.page("input", result);
+            }
+            if was_open && !self.editing() && v["cancel"] == true {
+                self.last_web_close = Some(CloseReason::Revoked);
             }
             if was_open != self.editing() || (self.editing() && v["cancel"] != true) {
                 self.keys.clear();
             }
         } else if let Some(id) = v["id"].as_u64() {
+            if self.gesture.is_none() {
+                self.gesture_origin = None;
+            }
             self.page("input", json!({"id":id,"cancel":true}));
         }
     }
@@ -917,7 +978,7 @@ impl Host {
         if self.failure.is_some() {
             return None;
         }
-        while let Ok(event) = self.events.try_recv() {
+        while let Some(event) = self.pending_notices.pop_front().or_else(|| self.events.try_recv().ok()) {
             match event {
                 Notice::Back => {
                     self.teardown();
@@ -949,7 +1010,7 @@ impl Host {
                 Notice::AlwaysRender(flag) => self.always_render = flag,
             }
         }
-        if self.events.is_closed() && self.events.is_empty() {
+        if self.events.is_closed() && self.events.is_empty() && self.pending_notices.is_empty() {
             self.fail(Fault::Renderer);
             return None;
         }
@@ -991,6 +1052,7 @@ impl Host {
             self.focused_review = current;
             self.cancel_touch();
             self.gesture = None;
+            self.gesture_origin = None;
             return Some(Navigation::Focus(if self.reviews.is_empty() {
                 "decky-back"
             } else {
@@ -1001,10 +1063,16 @@ impl Host {
     }
 
     pub(super) fn cancel_touch(&mut self) {
-        self.gesture = None;
-        if let Some(contact) = self.pointer.take() {
+        let had_contact = if let Some(contact) = self.pointer.take() {
             let [x, y] = contact.last;
             self.page_best_effort("pointer", json!({"kind":"cancel","x":x,"y":y}));
+            true
+        } else {
+            false
+        };
+        if had_contact || self.gesture_origin == Some(GestureOrigin::Touch) {
+            self.gesture = None;
+            self.gesture_origin = None;
         }
     }
 
@@ -1030,7 +1098,13 @@ impl Host {
         }
         self.pointer = next;
         if let Some(tap) = batch.tap {
-            self.gesture = (tap && !self.read_only).then(Instant::now);
+            if tap && !self.read_only {
+                self.gesture = Some(Instant::now());
+                self.gesture_origin = Some(GestureOrigin::Touch);
+            } else {
+                self.gesture = None;
+                self.gesture_origin = None;
+            }
         }
         for (kind, [x, y]) in batch.events {
             self.page_best_effort("pointer", json!({"kind":kind,"x":x,"y":y}));
@@ -1452,6 +1526,7 @@ mod tests {
         let host = Host {
             actions: Some(actions),
             events,
+            pending_notices: VecDeque::new(),
             ui_actions,
             frames: Arc::default(),
             image: None,
@@ -1483,6 +1558,8 @@ mod tests {
             editor: WebInput::default(),
             keys: Vec::new(),
             gesture: None,
+            gesture_origin: None,
+            last_web_close: None,
             pointer: None,
             ctx: egui::Context::default(),
             loopback_view: None,

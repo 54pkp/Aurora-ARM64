@@ -1,14 +1,18 @@
 // The focus module owns activation and React's value setter. This module
 // binds one asynchronous reply to that exact element and original value.
 import {readOnly, visible} from "./ui/runtime.js";
+import {
+  ADMITTED_INPUT_TYPES,
+  captureInputIdentity,
+  isInvalidatedMutationBatch,
+  isSafeSingleLineText,
+  isUtf16Boundary,
+  normalizeSelectionBounds,
+} from "./ui/keyboard_input.js";
 
 let serial = 0, pending = null;
 const hostToken = globalThis.__AURORA_HOST_TOKEN;
 const send = packet => window.webkit.messageHandlers.aurora.postMessage(JSON.stringify(hostToken ? {...packet, __aurora_host: hostToken} : packet));
-const safeText = text => typeof text === "string" && text.length <= 4096 &&
-  !/[\u0000-\u001f\u007f-\u009f\u2028\u2029\ud800-\udfff]/u.test(text);
-const boundary = (text, offset) => Number.isInteger(offset) && offset >= 0 && offset <= text.length &&
-  !(offset < text.length && /[\udc00-\udfff]/.test(text[offset]));
 
 const sensitive = /password|passcode|mot[ -]?de[ -]?passe|contrase(?:ñ|n)a|парол[ьяею]|user.?name|account|login|one.?time|api.?key|token|secret|(?:^|\W)(?:pin|otp|cvv|cvc)(?:$|\W)|密码|口令|密钥|令牌|验证码|账号|账户|用户名/i;
 
@@ -25,35 +29,11 @@ function isSecret(node) {
 function eligible(node) {
   if (!visible || readOnly || !node?.isConnected || node.ownerDocument !== document ||
       !(node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) ||
-      !["text", "search", "password", "textarea", "url", "email", "number", "tel"].includes(node.type) || node.readOnly ||
+      !ADMITTED_INPUT_TYPES.includes(node.type) || node.readOnly ||
       node.closest("[hidden],[inert],:disabled,[aria-hidden=true],[aria-disabled=true],[aria-readonly=true]") ||
       !node.hasAttribute("data-decky-focus") || !node.getClientRects().length) return false;
   const style = getComputedStyle(node);
   return style.visibility === "visible";
-}
-
-// React can detach and reinsert the same node, or retarget it, before
-// MutationObserver runs. A synchronous reply must also see these changes.
-function invalidated(records, {node, stableType}) {
-  // React can rewrite the same type and clear/remove an already absent name.
-  // Only a complete empty-name pair is harmless; old values expose retargeting.
-  const stable = stableType !== undefined && node.getAttribute("type") === stableType &&
-    node.getAttribute("name") === null;
-  let nameWrites = 0;
-  return records.some(record => {
-    if (record.type === "childList") {
-      return [...record.removedNodes].some(removed => removed.contains(node));
-    }
-    if (record.target !== node) return false;
-    const {attributeName, oldValue} = record;
-    if (stable && attributeName === "type" && oldValue === stableType) return false;
-    if (stable && attributeName === "name") {
-      nameWrites++;
-      return nameWrites > 2 || oldValue !== (nameWrites === 1 ? null : "");
-    }
-    return ["type", "data-decky-focus", "data-decky-secret", "autocomplete",
-      "disabled", "readonly", "name", "id", "maxlength"].includes(attributeName);
-  }) || nameWrites === 1;
 }
 
 function detach() {
@@ -79,28 +59,23 @@ export function requestWebKeyboard(node) {
   let value = "", selectionStart = 0, selectionEnd = 0;
   const {maxLength} = node;
   if (!secret) {
-    ({value, selectionStart, selectionEnd} = node);
-    if (!safeText(value) || (maxLength >= 0 && value.length > maxLength)) return false;
-    if (selectionStart == null && selectionEnd == null && (node.type === "email" || node.type === "number")) {
-      selectionStart = 0;
-      selectionEnd = value.length;
-    }
-    if (!boundary(value, selectionStart) || !boundary(value, selectionEnd) || selectionStart > selectionEnd) return false;
+    ({value} = node);
+    if (!isSafeSingleLineText(value) || (maxLength >= 0 && value.length > maxLength)) return false;
+    const bounds = normalizeSelectionBounds(node, value);
+    if (!bounds) return false;
+    ({selectionStart, selectionEnd} = bounds);
   }
 
   const id = ++serial;
-  const typeAttribute = node.getAttribute("type");
-  const stableType = !secret && node instanceof HTMLInputElement && ["text", "search"].includes(node.type) &&
-    (typeAttribute === null || typeAttribute === node.type) && node.getAttribute("name") === null
-    ? typeAttribute : undefined;
+  const identity = captureInputIdentity(node, secret);
   const events = new AbortController();
   const revoke = () => { if (pending?.id === id) cancelWebKeyboard(); };
   const observer = new MutationObserver(records => {
     if (pending?.id !== id) return;
-    if (invalidated(records, pending) || !eligible(node) || isSecret(node) !== secret ||
+    if (isInvalidatedMutationBatch(records, pending.identity) || !eligible(node) || isSecret(node) !== secret ||
         (!secret && node.value !== value)) revoke();
   });
-  pending = {id, node, secret, stableType, value: secret ? null : value, events, observer};
+  pending = {id, node, secret, identity, value: secret ? null : value, events, observer};
   try {
     for (const name of ["blur", "aurora-blur", "input", "change"]) {
       node.addEventListener(name, revoke, {signal: events.signal});
@@ -110,7 +85,7 @@ export function requestWebKeyboard(node) {
       attributeFilter: ["type", "disabled", "readonly", "autocomplete", "data-decky-secret", "data-decky-focus",
         "inert", "hidden", "aria-hidden", "aria-disabled", "aria-readonly", "value", "name", "id", "maxlength",
         "aria-label", "placeholder"]});
-    if (stableType !== undefined) {
+    if (identity.canReconcileTypeName) {
       // Old values are needed only for this input's type/name, not other fields or text.
       observer.observe(node, {attributeOldValue: true, attributeFilter: ["type", "name"]});
     }
@@ -211,16 +186,16 @@ function dispatchEnterSubmit(node) {
 export function finishWebKeyboard(reply, change) {
   if (!pending || reply?.id !== pending.id) return;
   // Consume before firing any event. A React callback can open a new editor.
-  const stale = invalidated(pending.observer.takeRecords(), pending);
+  const stale = isInvalidatedMutationBatch(pending.observer.takeRecords(), pending.identity);
   const {node, secret, value: original} = detach();
   const {value, caret} = reply;
   if ("cancel" in reply || stale || !eligible(node) || isSecret(node) !== secret ||
-      (!secret && node.value !== original) || !safeText(value) ||
-      (node.maxLength >= 0 && value.length > node.maxLength) || !boundary(value, caret)) {
-    change(null);
+      (!secret && node.value !== original) || !isSafeSingleLineText(value) ||
+      (node.maxLength >= 0 && value.length > node.maxLength) || !isUtf16Boundary(value, caret)) {
+    change(null, node, {caret: null, secret});
     return;
   }
-  change(value);
+  change(value, node, {caret, secret});
   if (!secret && !pending && eligible(node) && node.value === value) {
     try { node.setSelectionRange(caret, caret); } catch {}
   }

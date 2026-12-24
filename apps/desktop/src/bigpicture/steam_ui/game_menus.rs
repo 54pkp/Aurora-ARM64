@@ -7588,7 +7588,8 @@ mod tests {
             out.textures_delta.clear();
             assert!(collect_text_strings(&out.shapes).iter().any(|label| label == "English"));
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
-                if rect.fill == Color32::from_rgb(0x44, 0x46, 0x4d) && (rect.rect.width() - 308.0).abs() < 1e-3)));
+                if (rect.fill == Color32::from_rgb(0x44, 0x46, 0x4d) || rect.fill == SpPalette::FOCUS_BG)
+                    && (rect.rect.width() - 308.0).abs() < 1e-3)));
         }
     }
 

@@ -316,7 +316,7 @@ fn compute_top_bar_layout(
     let slot = |right: f32, w: f32, h: f32| {
         let h = h.min(bar_h).max(1.0);
         let y = (cy - h * 0.5).max(bar_rect.top()).min(bar_rect.bottom() - h);
-        Rect::from_min_size(pos2(right - w, y), vec2(w, h))
+        Rect::from_min_max(pos2(right - w, y), pos2(right, y + h))
     };
     let mut rx = bar_rect.right() - pad_right;
 

@@ -251,7 +251,7 @@ for (const delivery of ["observer", "reply"]) {
       ["actual name", field => { field.name = "query"; }],
       ["transient nonempty name", field => { field.name = "account"; field.removeAttribute("name"); }],
       ["incomplete name pair", field => { field.name = ""; }],
-      ["extra name writes", field => { rewriteControlledInput(field, "search"); }],
+      ["unpaired extra name write", field => { rewriteControlledInput(field, "search"); field.name = ""; }],
       ["read-only transit", field => { field.setAttribute("readonly", ""); field.removeAttribute("readonly"); }],
       ["disabled transit", field => { field.setAttribute("disabled", ""); field.removeAttribute("disabled"); }],
       ["hidden", field => { field.setAttribute("hidden", ""); }],
@@ -292,14 +292,28 @@ test("old values are recorded only for the eligible editor's type and name", () 
     [["value", null], ["type", null], ["type", "search"]]);
 });
 
-test("the exemption never applies to an already named or protected input", () => {
-  for (const props of [{name: "query"}, {placeholder: "Access token"}, {type: "url"}]) {
+test("React 19 controlled-input reconciliation survives multiple cycles across named, url, and protected inputs", () => {
+  for (const props of [{type: "text", name: "query"}, {type: "password", placeholder: "Access token"}, {type: "url"}]) {
     const field = Object.assign(new Field(), props);
     const id = open(field);
     const [observer] = observers;
-    field.type = field.type;
+    // Two complete React 19 reconciliation cycles in one observer batch stay open.
+    for (let cycle = 0; cycle < 2; cycle++) {
+      const prevName = field.getAttribute("name");
+      const prevType = field.getAttribute("type");
+      field.setAttribute("name", "");
+      if (prevType === null) field.removeAttribute("type");
+      else field.setAttribute("type", prevType);
+      if (prevName === null) field.removeAttribute("name");
+      else field.setAttribute("name", prevName);
+    }
+    observer.deliver();
+    assert.equal(packets.filter(packet => packet.cancel).length, 0);
+    // A real attribute mutation on the same field still revokes immediately.
+    field.setAttribute("name", "retargeted");
     observer.deliver();
     assert.deepEqual(packets.at(-1), {type: "keyboard", id, cancel: true});
+    packets.length = 0;
   }
 });
 
