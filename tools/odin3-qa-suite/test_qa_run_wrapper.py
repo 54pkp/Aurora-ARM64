@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -409,6 +410,782 @@ class LifecycleAndByteBackupTests(unittest.TestCase):
                 # Restore original bytes -> verify() succeeds again.
                 f_vdf.write_bytes(b"vdf-bytes")
                 self.assertEqual(store.verify(), token)
+
+
+def _systemd_quote(token):
+    escaped = token.replace("\\", "\\\\").replace('"', '\\"')
+    if any(c in token for c in (' ', '\t', '"', ';')):
+        return f'"{escaped}"'
+    return escaped
+
+
+class FakeSystemdUserManager:
+    """In-memory simulator of `systemctl --user` and `systemd-run --user` (including `--collect` unload)."""
+
+    def __init__(self, *, wrap_ansi=False, on_stop=None, on_start=None,
+                 collect_race_on_start=False, crash_on_start=False):
+        self.units = {}
+        self.commands = []
+        self.next_pid = 1805000
+        self.wrap_ansi = wrap_ansi
+        self.on_stop = on_stop
+        self.on_start = on_start
+        self.collect_race_on_start = collect_race_on_start
+        self.crash_on_start = crash_on_start
+
+    def seed_unit(
+        self,
+        unit,
+        *,
+        exec_start,
+        working_directory=None,
+        environment=None,
+        environment_files=None,
+        transient=True,
+        collect=True,
+        active_state="active",
+        sub_state="running",
+        description=None,
+        timeout_stop=None,
+    ):
+        name = q.normalize_systemd_unit_name(unit)
+        self.next_pid += 1
+        self.units[name] = {
+            "id": name,
+            "load_state": "loaded",
+            "active_state": active_state,
+            "sub_state": sub_state,
+            "main_pid": self.next_pid if active_state == "active" else 0,
+            "transient": transient,
+            "collect": collect,
+            "exec_start": list(exec_start),
+            "working_directory": working_directory,
+            "environment": list(environment or []),
+            "environment_files": list(environment_files or []),
+            "description": description,
+            "timeout_stop": timeout_stop,
+        }
+        return name
+
+    def _format_show(self, name):
+        u = self.units.get(name)
+        if u is None:
+            lines = [
+                f"Id={name}",
+                "LoadState=not-found",
+                "ActiveState=inactive",
+                "SubState=dead",
+                "MainPID=0",
+                "Transient=no",
+                "CollectMode=inactive",
+                "WorkingDirectory=",
+                "Environment=",
+                "EnvironmentFiles=",
+                "ExecStartEx=",
+                "ExecStart=",
+                f"Description={name}",
+                "TimeoutStopUSec=",
+            ]
+        else:
+            argv_ex = " ".join(_systemd_quote(t) for t in u["exec_start"])
+            argv_plain = " ".join(u["exec_start"])
+            path = u["exec_start"][0]
+            env_str = " ".join(_systemd_quote(e) for e in u["environment"])
+            ef_parts = []
+            for ef in u["environment_files"]:
+                if ef.startswith("-"):
+                    ef_parts.append(f"{_systemd_quote(ef[1:])} (ignore_errors=yes)")
+                else:
+                    ef_parts.append(f"{_systemd_quote(ef)} (ignore_errors=no)")
+            lines = [
+                f"Id={u['id']}",
+                f"LoadState={u['load_state']}",
+                f"ActiveState={u['active_state']}",
+                f"SubState={u['sub_state']}",
+                f"MainPID={u['main_pid']}",
+                f"Transient={'yes' if u['transient'] else 'no'}",
+                f"CollectMode={'inactive-or-failed' if u['collect'] else 'inactive'}",
+                f"WorkingDirectory={u['working_directory'] or ''}",
+                f"Environment={env_str}",
+                f"EnvironmentFiles={' '.join(ef_parts)}",
+                (
+                    f"ExecStartEx={{ path={path} ; argv[]={argv_ex} ; flags= ; "
+                    f"start_time=[n/a] ; stop_time=[n/a] ; pid={u['main_pid']} ; code=(null) ; status=0/0 }}"
+                ),
+                (
+                    f"ExecStart={{ path={path} ; argv[]={argv_plain} ; ignore_errors=no ; "
+                    f"start_time=[n/a] ; stop_time=[n/a] ; pid={u['main_pid']} ; code=(null) ; status=0/0 }}"
+                ),
+                f"Description={u['description'] or u['id']}",
+                f"TimeoutStopUSec={u['timeout_stop'] or ''}",
+            ]
+        text = "\n".join(lines) + "\n"
+        if self.wrap_ansi:
+            text = "\x1b[32m" + text.replace("\n", "\x1b[0m\n\x1b[32m") + "\x1b[0m"
+        return text
+
+    def __call__(self, argv, timeout=25):
+        self.commands.append(list(argv))
+        if argv[:2] == ["systemctl", "--user"]:
+            action = argv[2]
+            unit = q.normalize_systemd_unit_name(argv[3])
+            if action == "show":
+                return 0, self._format_show(unit), ""
+            if action == "stop":
+                u = self.units.get(unit)
+                if u is None:
+                    return 5, "", f"Failed to stop {unit}: Unit {unit} not loaded.\n"
+                if self.on_stop is not None:
+                    self.on_stop(unit)
+                if u["transient"] and u["collect"]:
+                    # Exact real-device QA-AGY009 behavior: --collect unloads transient unit on stop!
+                    del self.units[unit]
+                else:
+                    u["active_state"] = "inactive"
+                    u["sub_state"] = "dead"
+                    u["main_pid"] = 0
+                return 0, "", ""
+            if action in ("start", "restart"):
+                u = self.units.get(unit)
+                if u is None:
+                    # Exact QA-AGY009 failure: exit code 5 when unit was unloaded!
+                    return 5, "", f"Failed to {action} {unit}: Unit {unit} not found.\n"
+                if self.collect_race_on_start:
+                    self.collect_race_on_start = False
+                    del self.units[unit]
+                    return 5, "", f"Failed to {action} {unit}: Unit {unit} not found.\n"
+                self.next_pid += 1
+                u["active_state"] = "active"
+                u["sub_state"] = "running"
+                u["main_pid"] = self.next_pid
+                if self.on_start is not None:
+                    self.on_start(unit, list(argv))
+                return 0, "", ""
+            if action == "reset-failed":
+                u = self.units.get(unit)
+                if u is None:
+                    return 5, "", f"Failed to reset failed state of unit {unit}: Unit {unit} not loaded.\n"
+                if u["transient"]:
+                    del self.units[unit]
+                else:
+                    u["active_state"] = "inactive"
+                    u["sub_state"] = "dead"
+                    u["main_pid"] = 0
+                return 0, "", ""
+            return 1, "", f"unsupported systemctl action: {action}\n"
+
+        if argv[:2] == ["systemd-run", "--user"]:
+            unit_name = None
+            collect = False
+            cwd = None
+            desc = None
+            envs = []
+            env_files = []
+            timeout_stop = None
+            idx = 2
+            while idx < len(argv):
+                tok = argv[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok.startswith("--unit="):
+                    unit_name = q.normalize_systemd_unit_name(tok.split("=", 1)[1])
+                elif tok == "--collect":
+                    collect = True
+                elif tok.startswith("--working-directory="):
+                    cwd = tok.split("=", 1)[1]
+                elif tok.startswith("--description="):
+                    desc = tok.split("=", 1)[1]
+                elif tok.startswith("--setenv="):
+                    envs.append(tok.split("=", 1)[1])
+                elif tok.startswith("--property="):
+                    prop = tok.split("=", 1)[1]
+                    pk, _, pv = prop.partition("=")
+                    if pk == "EnvironmentFile":
+                        env_files.append(pv)
+                    elif pk == "TimeoutStopSec":
+                        timeout_stop = pv
+                idx += 1
+            exec_argv = argv[idx:]
+            if not unit_name or not exec_argv:
+                return 1, "", "missing unit or command\n"
+            if unit_name in self.units:
+                return 1, "", f"Failed to start transient service unit: Unit {unit_name} already exists.\n"
+            self.seed_unit(
+                unit_name,
+                exec_start=exec_argv,
+                working_directory=cwd,
+                environment=envs,
+                environment_files=env_files,
+                transient=True,
+                collect=collect,
+                active_state="failed" if self.crash_on_start else "active",
+                sub_state="failed" if self.crash_on_start else "running",
+                description=desc,
+                timeout_stop=timeout_stop,
+            )
+            if self.on_start is not None:
+                self.on_start(unit_name, list(argv))
+            return 0, f"Running as unit: {unit_name}\n", ""
+
+        return 127, "", "unexpected command\n"
+
+
+class TransientSystemdAndAppRonRestoreTests(unittest.TestCase):
+    def test_collect_transient_unit_stop_unloads_and_recreates_idempotently_no_rc5(self):
+        fake = FakeSystemdUserManager(wrap_ansi=True)
+        orig_exec = ["/run/user/1000/agy-qa-sway/run-aurora.sh", "--profile", "Odin 3; QA"]
+        orig_env = [
+            "WAYLAND_DISPLAY=wayland-1",
+            'AURORA_LABEL=Odin 3 "QA"',
+            "SWAYSOCK=/run/user/1000/sway-ipc.1000.61791.sock",
+        ]
+        orig_ef = ["/run/user/1000/agy-qa-sway/aurora.env", "-/etc/aurora/optional.env"]
+        fake.seed_unit(
+            "agy-qa-aurora",
+            exec_start=orig_exec,
+            working_directory="/var/home/armada/Applications",
+            environment=orig_env,
+            environment_files=orig_ef,
+            transient=True,
+            collect=True,
+            description="Aurora QA Session",
+            timeout_stop="25s",
+        )
+        initial_pid = fake.units["agy-qa-aurora.service"]["main_pid"]
+
+        # Confirm the exact QA-AGY009 failure mode: stopping a --collect unit unloads it so raw start returns rc=5.
+        captured_before = q.capture_systemd_unit_spec("agy-qa-aurora", runner=fake)
+        self.assertEqual(captured_before["exec_start"], orig_exec)
+        self.assertEqual(captured_before["working_directory"], "/var/home/armada/Applications")
+        self.assertEqual(captured_before["environment"], orig_env)
+        self.assertEqual(captured_before["environment_files"], orig_ef)
+        self.assertTrue(captured_before["collect"])
+        self.assertEqual(captured_before["properties"], ["TimeoutStopSec=25s"])
+
+        # Restart via qa_run_wrapper: stop unloads --collect unit, then systemd-run --user recreates with rc=0!
+        res = q.restart_systemd_unit("agy-qa-aurora", runner=fake)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["restart_rc"], 0)
+        self.assertTrue(res["recreated"])
+        self.assertEqual(res["method"], "systemd-run")
+        self.assertTrue(res["stop"]["unloaded"])
+        self.assertEqual(
+            res["start"]["command"],
+            [
+                "systemd-run",
+                "--user",
+                "--unit=agy-qa-aurora",
+                "--collect",
+                "--description=Aurora QA Session",
+                "--working-directory=/var/home/armada/Applications",
+                "--setenv=WAYLAND_DISPLAY=wayland-1",
+                '--setenv=AURORA_LABEL=Odin 3 "QA"',
+                "--setenv=SWAYSOCK=/run/user/1000/sway-ipc.1000.61791.sock",
+                "--property=EnvironmentFile=/run/user/1000/agy-qa-sway/aurora.env",
+                "--property=EnvironmentFile=-/etc/aurora/optional.env",
+                "--property=TimeoutStopSec=25s",
+                "--",
+                "/run/user/1000/agy-qa-sway/run-aurora.sh",
+                "--profile",
+                "Odin 3; QA",
+            ],
+        )
+        recreated_unit = fake.units["agy-qa-aurora.service"]
+        self.assertNotEqual(recreated_unit["main_pid"], initial_pid)
+        self.assertEqual(recreated_unit["exec_start"], orig_exec)
+        self.assertEqual(recreated_unit["working_directory"], "/var/home/armada/Applications")
+        self.assertEqual(recreated_unit["environment"], orig_env)
+        self.assertEqual(recreated_unit["environment_files"], orig_ef)
+        self.assertTrue(recreated_unit["collect"])
+
+        # Idempotency check 1: calling start_or_recreate while already active is a clean rc=0 no-op (no "already exists").
+        res_noop = q.start_or_recreate_systemd_unit(res["spec"], force_recreate=False, runner=fake)
+        self.assertEqual(res_noop["restart_rc"], 0)
+        self.assertEqual(res_noop["method"], "already-active")
+        self.assertFalse(res_noop["recreated"])
+
+        # Idempotency check 2: force_recreate=True stops (unloading --collect) and recreates cleanly with rc=0.
+        res_force = q.start_or_recreate_systemd_unit(res["spec"], force_recreate=True, runner=fake)
+        self.assertEqual(res_force["restart_rc"], 0)
+        self.assertEqual(res_force["method"], "systemd-run")
+        self.assertTrue(res_force["recreated"])
+
+        # Idempotency check 3: unit already stopped externally -> raw systemctl start WOULD be rc=5,
+        # but wrapper handles stop rc=5 + recreates via systemd-run with restart_rc=0.
+        self.assertEqual(fake(["systemctl", "--user", "stop", "agy-qa-aurora.service"])[0], 0)
+        self.assertEqual(fake(["systemctl", "--user", "start", "agy-qa-aurora.service"])[0], 5)
+        res_after_external_stop = q.restart_systemd_unit(
+            "agy-qa-aurora.service",
+            unit_spec=captured_before,
+            runner=fake,
+        )
+        self.assertEqual(res_after_external_stop["stop"]["stop_rc"], 5)
+        self.assertEqual(res_after_external_stop["restart_rc"], 0)
+        self.assertTrue(res_after_external_stop["recreated"])
+        self.assertEqual(res_after_external_stop["method"], "systemd-run")
+
+    def test_systemd_failed_transient_reset_and_start_rc5_race_fallback(self):
+        # A: Failed non-collect transient unit -> reset-failed unloads it -> systemd-run recreates with rc=0.
+        fake_failed = FakeSystemdUserManager()
+        fake_failed.seed_unit(
+            "agy-qa-aurora",
+            exec_start=["/run/user/1000/agy-qa-sway/run-aurora.sh"],
+            transient=True,
+            collect=False,
+            active_state="failed",
+            sub_state="failed",
+        )
+        spec = q.capture_systemd_unit_spec("agy-qa-aurora", runner=fake_failed)
+        res = q.start_or_recreate_systemd_unit(spec, force_recreate=False, runner=fake_failed)
+        self.assertEqual(res["restart_rc"], 0)
+        self.assertTrue(res["recreated"])
+        self.assertEqual(res["actions"], ["reset-failed", "systemd-run"])
+
+        # B: Race where unit was loaded/inactive during `show` but collected before `systemctl start` (rc=5)
+        # -> immediately falls back to `systemd-run --user` with rc=0.
+        fake_race = FakeSystemdUserManager(collect_race_on_start=True)
+        fake_race.seed_unit(
+            "agy-qa-aurora",
+            exec_start=["/run/user/1000/agy-qa-sway/run-aurora.sh"],
+            transient=True,
+            collect=False,
+            active_state="inactive",
+            sub_state="dead",
+        )
+        res_race = q.start_or_recreate_systemd_unit(spec, force_recreate=False, runner=fake_race)
+        self.assertEqual(res_race["restart_rc"], 0)
+        self.assertTrue(res_race["recreated"])
+        self.assertEqual(res_race["method"], "systemd-run")
+        self.assertEqual(res_race["actions"], ["systemctl-start", "systemd-run"])
+
+        # C: Persistent non-transient unit starts cleanly via `systemctl --user start`.
+        fake_persist = FakeSystemdUserManager()
+        fake_persist.seed_unit(
+            "aurora-persistent",
+            exec_start=["/usr/bin/aurora"],
+            transient=False,
+            collect=False,
+            active_state="active",
+        )
+        res_persist = q.restart_systemd_unit("aurora-persistent", runner=fake_persist)
+        self.assertEqual(res_persist["restart_rc"], 0)
+        self.assertFalse(res_persist["recreated"])
+        self.assertEqual(res_persist["method"], "systemctl-start")
+
+        # D: Missing spec on already-unloaded unit fails closed; crash on start fails loudly.
+        empty_mgr = FakeSystemdUserManager()
+        with self.assertRaisesRegex(q.Blocked, "systemd.unit_not_found"):
+            q.restart_systemd_unit("agy-qa-aurora", runner=empty_mgr)
+        crash_mgr = FakeSystemdUserManager(crash_on_start=True)
+        with self.assertRaisesRegex(q.Blocked, "systemd.unit_not_active"):
+            q.start_or_recreate_systemd_unit(spec, runner=crash_mgr)
+
+    def test_systemd_parsers_and_spec_validation_reject_unsafe_inputs(self):
+        # Unquoted ExecStart fallback works too.
+        plain = "{ path=/run/user/1000/run.sh ; argv[]=/run/user/1000/run.sh --fast ; ignore_errors=no }"
+        self.assertEqual(q.parse_systemd_exec_start(plain), ["/run/user/1000/run.sh", "--fast"])
+        # Multiple ExecStart blocks and malformed quotes are rejected.
+        with self.assertRaisesRegex(q.Blocked, "systemd.multiple_exec_start"):
+            q.parse_systemd_exec_start("{ path=/bin/a ; argv[]=/bin/a } { path=/bin/b ; argv[]=/bin/b }")
+        with self.assertRaisesRegex(q.Blocked, "systemd.malformed_quoted_tokens"):
+            q.parse_systemd_environment('FOO="unterminated')
+        # Invalid unit names and unsafe paths/commands are rejected.
+        for bad_unit in ("", "../evil", "--unit", "foo.scope", "bad unit"):
+            with self.subTest(bad_unit=bad_unit):
+                with self.assertRaises(q.Blocked):
+                    q.normalize_systemd_unit_name(bad_unit)
+        with self.assertRaisesRegex(q.Blocked, "systemd.invalid_exec_start"):
+            q.check_systemd_unit_spec({"unit": "agy-qa-aurora", "exec_start": ["relative/run.sh"]})
+        with self.assertRaisesRegex(q.Blocked, "systemd.invalid_working_directory"):
+            q.check_systemd_unit_spec({
+                "unit": "agy-qa-aurora",
+                "exec_start": ["/bin/true"],
+                "working_directory": "/var/home/../etc",
+            })
+        with self.assertRaisesRegex(q.Blocked, "systemd.invalid_command"):
+            q._run_systemd_cmd(["systemctl", "--system", "stop", "agy-qa-aurora.service"])
+        with self.assertRaisesRegex(q.Blocked, "systemd.invalid_command"):
+            q._run_systemd_cmd(["sh", "--user", "-c", "true"])
+
+    def test_qa_agy008_stop_then_restore_app_ron_then_recreate_and_verify_sha(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            app_ron = base / "steaminrust" / "app.ron"
+            app_ron.parent.mkdir()
+            bak_dir = base / "durable-backups"
+            bak_dir.mkdir(mode=0o700)
+            app_ron_bak = bak_dir / "app.ron.orig"
+
+            orig_bytes = b'(version: 42, display: "wayland", theme: "steam_dark", layout: "home")\n'
+            baseline_sha = hashlib.sha256(orig_bytes).hexdigest()
+            app_ron.write_bytes(orig_bytes)
+
+            # Volatile temp root MUST be refused before durable mock.
+            with self.assertRaisesRegex(q.Blocked, "backup.volatile_root"):
+                q.seal_app_ron_backup(app_ron, app_ron_bak)
+
+            with mock.patch.object(q, "volatile_backup_root", return_value=False), \
+                 mock.patch.object(q, "verified_backup_mount", return_value=None):
+                sealed = q.seal_app_ron_backup(app_ron, app_ron_bak)
+                self.assertEqual(sealed["sha256"], baseline_sha)
+                self.assertEqual(sealed["size"], len(orig_bytes))
+                # Exclusive O_CREAT|O_EXCL refuses overwriting existing sealed backup.
+                with self.assertRaisesRegex(q.Blocked, "backup.already_exists"):
+                    q.seal_app_ron_backup(app_ron, app_ron_bak)
+
+                # Simulate live QA run mutating app.ron on disk.
+                app_ron.write_bytes(b'(version: 42, display: "xwayland", dirty: true)\n')
+
+                timeline = []
+                clobber_bytes = b'(version: 42, clobbered_by_graceful_shutdown: true)\n'
+                alive_polls = iter([True, False])
+
+                def simulate_aurora_shutdown_clobber(_unit):
+                    # Exact QA-AGY008 root cause: Aurora flushes its dirty state to app.ron on SIGTERM!
+                    app_ron.write_bytes(clobber_bytes)
+                    timeline.append("aurora_shutdown_clobbered_app_ron")
+
+                def simulate_aurora_startup(_unit, _cmd):
+                    # By the time Aurora starts again, app.ron MUST already hold the restored original bytes!
+                    self.assertEqual(app_ron.read_bytes(), orig_bytes)
+                    timeline.append("aurora_started_with_restored_app_ron")
+
+                def verify_clobber_present_before_app_ron_restore():
+                    self.assertEqual(app_ron.read_bytes(), clobber_bytes)
+                    timeline.append("post_stop_hook_saw_shutdown_clobber")
+
+                fake = FakeSystemdUserManager(
+                    on_stop=simulate_aurora_shutdown_clobber,
+                    on_start=simulate_aurora_startup,
+                )
+                fake.seed_unit(
+                    "agy-qa-aurora",
+                    exec_start=["/run/user/1000/agy-qa-sway/run-aurora.sh"],
+                    working_directory="/var/home/armada",
+                    environment=["WAYLAND_DISPLAY=wayland-1", "AURORA_ODIN_SESSION=1"],
+                    transient=True,
+                    collect=True,
+                )
+
+                outcome = q.restore_aurora_and_app_ron(
+                    "agy-qa-aurora.service",
+                    app_ron_path=app_ron,
+                    app_ron_backup_path=app_ron_bak,
+                    app_ron_baseline_sha256=baseline_sha,
+                    post_stop_restore=verify_clobber_present_before_app_ron_restore,
+                    runner=fake,
+                    sleep_fn=lambda _s: None,
+                    is_process_alive=lambda: next(alive_polls, False),
+                )
+
+                self.assertTrue(outcome["ok"])
+                self.assertEqual(outcome["restart_rc"], 0)
+                self.assertTrue(outcome["unit_recreated"])
+                self.assertEqual(outcome["unit_method"], "systemd-run")
+                self.assertTrue(outcome["app_ron_sha_match"])
+                self.assertEqual(outcome["app_ron"]["actual_sha256"], baseline_sha)
+                self.assertEqual(app_ron.read_bytes(), orig_bytes)
+                self.assertEqual(
+                    outcome["events"],
+                    ["stop_aurora", "post_stop_restore", "restore_app_ron", "start_aurora", "verify_app_ron"],
+                )
+                self.assertEqual(
+                    timeline,
+                    [
+                        "aurora_shutdown_clobbered_app_ron",
+                        "post_stop_hook_saw_shutdown_clobber",
+                        "aurora_started_with_restored_app_ron",
+                    ],
+                )
+                q.check_restoration(outcome["restoration"])
+
+    def test_app_ron_restore_fails_loudly_on_post_start_mismatch_corrupt_backup_or_stop_timeout(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            app_ron = base / "app.ron"
+            app_ron_bak = base / "app.ron.orig"
+            orig_bytes = b'(version: 42, baseline: true)\n'
+            baseline_sha = hashlib.sha256(orig_bytes).hexdigest()
+            app_ron.write_bytes(orig_bytes)
+
+            with mock.patch.object(q, "volatile_backup_root", return_value=False), \
+                 mock.patch.object(q, "verified_backup_mount", return_value=None):
+                q.seal_app_ron_backup(app_ron, app_ron_bak)
+
+            # 1. Post-start mutation of app.ron MUST fail loudly with app_ron_sha_match=False!
+            def mutate_on_start(_unit, _cmd):
+                app_ron.write_bytes(b'(version: 42, mutated_after_start: true)\n')
+
+            fake_mut = FakeSystemdUserManager(on_start=mutate_on_start)
+            fake_mut.seed_unit(
+                "agy-qa-aurora",
+                exec_start=["/run/user/1000/agy-qa-sway/run-aurora.sh"],
+                transient=True,
+                collect=True,
+            )
+            with self.assertRaisesRegex(q.Blocked, r"^restore\.app_ron_sha_mismatch$") as ctx:
+                q.restore_aurora_and_app_ron(
+                    "agy-qa-aurora",
+                    app_ron_path=app_ron,
+                    app_ron_backup_path=app_ron_bak,
+                    app_ron_baseline_sha256=baseline_sha,
+                    runner=fake_mut,
+                    sleep_fn=lambda _s: None,
+                )
+            self.assertFalse(ctx.exception.details["app_ron_sha_match"])
+            self.assertEqual(ctx.exception.details["expected_sha256"], baseline_sha)
+            self.assertNotEqual(ctx.exception.details["actual_sha256"], baseline_sha)
+
+            # 2. Aurora refuses to exit -> stop timeout fails loudly BEFORE overwriting app.ron!
+            dirty = b'(dirty_while_still_running: true)\n'
+            app_ron.write_bytes(dirty)
+            fake_stuck = FakeSystemdUserManager()
+            fake_stuck.seed_unit(
+                "agy-qa-aurora",
+                exec_start=["/run/user/1000/agy-qa-sway/run-aurora.sh"],
+                transient=True,
+                collect=True,
+            )
+            ticks = iter([0.0, 0.5, 1.5])
+            with self.assertRaisesRegex(q.Blocked, r"^systemd\.stop_timeout$"):
+                q.restore_aurora_and_app_ron(
+                    "agy-qa-aurora",
+                    app_ron_path=app_ron,
+                    app_ron_backup_path=app_ron_bak,
+                    app_ron_baseline_sha256=baseline_sha,
+                    runner=fake_stuck,
+                    wait_timeout=1.0,
+                    sleep_fn=lambda _s: None,
+                    monotonic_fn=lambda: next(ticks, 99.0),
+                    is_process_alive=lambda: True,
+                )
+            self.assertEqual(app_ron.read_bytes(), dirty)
+
+            # 3. Corrupt backup is caught BEFORE stopping Aurora (zero `stop` command sent!).
+            app_ron_bak.write_bytes(b'(corrupted_backup: true)\n')
+            fake_live = FakeSystemdUserManager()
+            fake_live.seed_unit(
+                "agy-qa-aurora",
+                exec_start=["/run/user/1000/agy-qa-sway/run-aurora.sh"],
+                transient=True,
+                collect=True,
+            )
+            with self.assertRaisesRegex(q.Blocked, r"^restore\.app_ron_backup_corrupt$"):
+                q.restore_aurora_and_app_ron(
+                    "agy-qa-aurora",
+                    app_ron_path=app_ron,
+                    app_ron_backup_path=app_ron_bak,
+                    app_ron_baseline_sha256=baseline_sha,
+                    runner=fake_live,
+                )
+            self.assertEqual(fake_live.commands, [])
+
+            # 4. Symlink / reparse point at app.ron target is rejected.
+            app_ron_bak.write_bytes(orig_bytes)
+            reparse_stat = types.SimpleNamespace(st_mode=app_ron.stat().st_mode, st_file_attributes=0x400)
+            orig_lstat = Path.lstat
+
+            def fake_lstat(path_obj):
+                if path_obj.resolve() == app_ron.resolve():
+                    return reparse_stat
+                return orig_lstat(path_obj)
+
+            with mock.patch.object(Path, "lstat", fake_lstat):
+                with self.assertRaisesRegex(q.Blocked, r"^backup\.path_kind$"):
+                    q.restore_app_ron_from_backup(app_ron, app_ron_bak, baseline_sha)
+
+    def test_restoration_validation_redline_audit_and_cli_integration(self):
+        # check_restoration enforces restart_rc == 0 and app_ron_sha_match is True when present.
+        q.check_restoration({
+            "complete": True,
+            "in_flight": False,
+            "restart_rc": 0,
+            "app_ron_sha_match": True,
+            "unit_recreated": True,
+            "unit_method": "systemd-run",
+        })
+        with self.assertRaisesRegex(q.Blocked, r"^restore\.restart_failed$"):
+            q.check_restoration({"complete": True, "in_flight": False, "restart_rc": 5})
+        with self.assertRaisesRegex(q.Blocked, r"^restore\.app_ron_sha_mismatch$"):
+            q.check_restoration({"complete": True, "in_flight": False, "app_ron_sha_match": False})
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            app_ron = base / "app.ron"
+            app_ron_bak = base / "app.ron.orig"
+            spec_file = base / "unit_spec.json"
+            orig_bytes = b'(version: 99, qa: "cli")\n'
+            app_ron.write_bytes(orig_bytes)
+            baseline_sha = hashlib.sha256(orig_bytes).hexdigest()
+
+            fake = FakeSystemdUserManager(
+                on_stop=lambda _u: app_ron.write_bytes(b'(shutdown_clobber: true)\n'),
+            )
+            fake.seed_unit(
+                "agy-qa-aurora",
+                exec_start=["/run/user/1000/agy-qa-sway/run-aurora.sh"],
+                working_directory="/var/home/armada",
+                environment=["WAYLAND_DISPLAY=wayland-1"],
+                transient=True,
+                collect=True,
+            )
+
+            with mock.patch.object(q, "_default_systemd_runner", side_effect=fake), \
+                 mock.patch.object(q, "volatile_backup_root", return_value=False), \
+                 mock.patch.object(q, "verified_backup_mount", return_value=None):
+                out_cap = io.StringIO()
+                with contextlib.redirect_stdout(out_cap):
+                    self.assertEqual(q.main(["capture-unit", "--unit", "agy-qa-aurora"]), 0)
+                spec_file.write_text(out_cap.getvalue(), encoding="utf-8")
+
+                out_bak = io.StringIO()
+                with contextlib.redirect_stdout(out_bak):
+                    self.assertEqual(
+                        q.main(["backup-app-ron", "--app-ron", str(app_ron), "--backup", str(app_ron_bak)]),
+                        0,
+                    )
+                self.assertEqual(json.loads(out_bak.getvalue())["sha256"], baseline_sha)
+
+                out_res = io.StringIO()
+                with contextlib.redirect_stdout(out_res):
+                    rc = q.main([
+                        "restore-unit",
+                        "--unit", "agy-qa-aurora",
+                        "--unit-spec", str(spec_file),
+                        "--app-ron", str(app_ron),
+                        "--app-ron-backup", str(app_ron_bak),
+                        "--app-ron-sha256", baseline_sha,
+                    ])
+                self.assertEqual(rc, 0)
+                payload = json.loads(out_res.getvalue())
+                self.assertEqual(payload["restart_rc"], 0)
+                self.assertTrue(payload["unit_recreated"])
+                self.assertTrue(payload["app_ron_sha_match"])
+                self.assertEqual(app_ron.read_bytes(), orig_bytes)
+
+                # CLI restore-unit fails loudly (rc=2) if post-start app.ron mismatches baseline.
+                fake.on_start = lambda _u, _c: app_ron.write_bytes(b'(bad_after_start: true)\n')
+                out_fail = io.StringIO()
+                with contextlib.redirect_stdout(out_fail):
+                    rc_fail = q.main([
+                        "restore-unit",
+                        "--unit", "agy-qa-aurora",
+                        "--unit-spec", str(spec_file),
+                        "--app-ron", str(app_ron),
+                        "--app-ron-backup", str(app_ron_bak),
+                        "--app-ron-sha256", baseline_sha,
+                    ])
+                self.assertEqual(rc_fail, 2)
+                self.assertIn("BLOCKED: restore.app_ron_sha_mismatch", out_fail.getvalue())
+
+            # audit_s0_redlines surfaces both app_ron_sha_match and restart_rc within 15-line budget.
+            ident = {
+                "boot_id": "c2c2c2c2-a1a1-4321-a123-123456789aba",
+                "sway_pid": 61791,
+                "sway_starttime": 12345,
+                "session": "qa-test",
+            }
+            manifests = {
+                "all_ok": True,
+                "manifests": {
+                    "vdf": {"ok": True, "matched": 704, "total": 704, "expected_count": 704},
+                    "userdata": {"ok": True, "matched": 4085, "total": 4085, "expected_count": 4085},
+                    "saves": {"ok": True, "matched": 421, "total": 421, "expected_count": 421},
+                },
+            }
+            ok_rep = q.audit_s0_redlines(
+                ident, ident,
+                manifest_results=manifests,
+                kernel_before_text="ok\n",
+                kernel_after_text="ok\n",
+                app_ron_before_sha256=baseline_sha,
+                app_ron_after_sha256=baseline_sha,
+                restart_rc=0,
+            )
+            self.assertTrue(ok_rep["all_ok"])
+            self.assertTrue(ok_rep["app_ron_sha_match"])
+            self.assertEqual(ok_rep["restart_rc"], 0)
+            self.assertLessEqual(len(ok_rep["summary_lines"]), 15)
+
+            bad_sha_rep = q.audit_s0_redlines(
+                ident, ident,
+                manifest_results=manifests,
+                kernel_before_text="ok\n",
+                kernel_after_text="ok\n",
+                app_ron_before_sha256=baseline_sha,
+                app_ron_after_sha256="1" * 64,
+                restart_rc=0,
+            )
+            self.assertFalse(bad_sha_rep["all_ok"])
+            self.assertFalse(bad_sha_rep["app_ron_sha_match"])
+            self.assertEqual(bad_sha_rep["checks"]["app_ron"]["status"], "FAIL")
+
+            bad_rc_rep = q.audit_s0_redlines(
+                ident, ident,
+                manifest_results=manifests,
+                kernel_before_text="ok\n",
+                kernel_after_text="ok\n",
+                app_ron_before_sha256=baseline_sha,
+                app_ron_after_sha256=baseline_sha,
+                restart_rc=5,
+            )
+            self.assertFalse(bad_rc_rep["all_ok"])
+            self.assertEqual(bad_rc_rep["checks"]["unit_restart"]["status"], "FAIL")
+
+            # CLI audit-redlines --app-ron-before-sha + --app-ron + --restart-rc
+            root = base / "src"
+            mdir = base / "m"
+            root.mkdir()
+            mdir.mkdir()
+            for rel, content, mname in (
+                ("a.vdf", b"a", "vdf.sha"),
+                ("u.bin", b"u", "ud.sha"),
+                ("s.sav", b"s", "sav.sha"),
+            ):
+                (root / rel).write_bytes(content)
+                (mdir / mname).write_text(f"{hashlib.sha256(content).hexdigest()}  {rel}\n", encoding="utf-8")
+            bi = mdir / "bi.json"
+            kb = mdir / "kb.log"
+            bi.write_text(json.dumps(ident), encoding="utf-8")
+            kb.write_text("ok\n", encoding="utf-8")
+            app_ron.write_bytes(orig_bytes)
+            base_args = [
+                "audit-redlines",
+                "--before-identity", str(bi),
+                "--after-identity", str(bi),
+                "--vdf", str(mdir / "vdf.sha"), "--vdf-count", "1",
+                "--userdata", str(mdir / "ud.sha"), "--userdata-count", "1",
+                "--saves", str(mdir / "sav.sha"), "--saves-count", "1",
+                "--root-dir", str(root),
+                "--kernel-before", str(kb),
+                "--kernel-after", str(kb),
+                "--app-ron-before-sha", baseline_sha,
+                "--app-ron", str(app_ron),
+            ]
+            out_ok = io.StringIO()
+            with contextlib.redirect_stdout(out_ok):
+                self.assertEqual(q.main(base_args + ["--restart-rc", "0"]), 0)
+            self.assertIn("app_ron_sha_match=true", out_ok.getvalue())
+            self.assertIn("restart_rc=0", out_ok.getvalue())
+            out_bad_rc = io.StringIO()
+            with contextlib.redirect_stdout(out_bad_rc):
+                self.assertEqual(q.main(base_args + ["--restart-rc", "5"]), 2)
+            self.assertIn("unit_restart: FAIL (restart_rc=5)", out_bad_rc.getvalue())
+
+        # run_workflow rejects an adapter whose restore reports restart_rc=5 or app_ron_sha_match=False.
+        for bad_restoration, expected_err in (
+            ({"complete": True, "in_flight": False, "restart_rc": 5}, "restore.restart_failed"),
+            ({"complete": True, "in_flight": False, "app_ron_sha_match": False}, "restore.app_ron_sha_mismatch"),
+        ):
+            with self.subTest(expected_err=expected_err):
+                data = q.example()
+                plan, receipt = data["plan"], data["receipt"]
+                adapter = q._SyntheticAdapter(plan, receipt, "none")
+                adapter.restore = lambda _b, _g, _r=bad_restoration: dict(_r)
+                res = q.run_workflow(plan, adapter, backup=q._SyntheticBackup(plan))
+                self.assertFalse(res["ok"])
+                self.assertIn(expected_err, res["errors"])
 
 
 if __name__ == "__main__":

@@ -9,6 +9,9 @@ Zero-obsolescence design:
     continuity (dynamic baseline PID/starttime/boot_id), and zero new DPU/LUT/enc35 kernel errors.
   - Immutable O_CREAT|O_EXCL durable byte backup (refuses /tmp and volatile roots) with read-back
     SHA-256 verification and try/finally guarded baseline restoration.
+  - Idempotent transient systemd user unit recreation via `systemd-run --user` (handles `--collect`
+    unload after `systemctl --user stop`, preventing `restart_rc=5`) and post-stop byte-for-byte
+    `app.ron` restoration with post-restart SHA-256 verification.
   - Pure Python 3.9+ standard library only; no SSH, shell execution, input dispatch, or silent writes.
 """
 
@@ -21,8 +24,11 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
 import stat
+import subprocess
 import sys
+import time
 
 try:
     import redline_audit as _redline_audit
@@ -35,7 +41,9 @@ MAX_HELPER_BYTES = 512 * 1024
 MAX_INVENTORY_JSON = 8 * 1024 * 1024
 BACKUP_MAX_FILE = 128 * 1024 * 1024
 BACKUP_MAX_TOTAL = 2 * 1024 * 1024 * 1024
+MAX_APP_RON_BYTES = 16 * 1024 * 1024
 MAX_SUMMARY_LINES = 15
+DEFAULT_AURORA_UNIT = "agy-qa-aurora.service"
 
 # Canonical Odin 3 S0-QA inventory baselines (configurable per plan/manifest, never blocking refreshes).
 CANONICAL_VDF_COUNT = 704
@@ -63,6 +71,29 @@ SHA256_RE = re.compile(r"[0-9a-f]{64}")
 IDENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 CURSOR_RE = re.compile(r"[!-~]{1,640}")
 MODE_RE = re.compile(r"0o[0-7]{3}")
+SYSTEMD_UNIT_RE = re.compile(r"[A-Za-z0-9:_@][A-Za-z0-9:_@.-]{0,199}")
+SYSTEMD_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+SYSTEMD_PROP_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*")
+SYSTEMD_NON_SERVICE_SUFFIXES = (
+    ".socket", ".device", ".mount", ".automount", ".swap", ".target",
+    ".path", ".timer", ".slice", ".scope",
+)
+SYSTEMD_SHOW_PROPERTIES = (
+    "Id",
+    "LoadState",
+    "ActiveState",
+    "SubState",
+    "MainPID",
+    "Transient",
+    "CollectMode",
+    "WorkingDirectory",
+    "Environment",
+    "EnvironmentFiles",
+    "ExecStartEx",
+    "ExecStart",
+    "Description",
+    "TimeoutStopUSec",
+)
 BENIGN_DISPLAY_RE = re.compile(
     r"\b(?:0|no|zero)\s+(?:errors?|faults?|failures?|timeouts?)\b"
     r"|\b(?:errors?|faults?|failures?|timeouts?)\s*[:=]\s*0\b",
@@ -88,7 +119,7 @@ STEPS = (
     "Perform the approved candidate switch and confirm active candidate/runner plus named non-Unknown screen.",
     "Run only approved isolated case IDs with ANSI-stripped log parsing; stop immediately on unexpected modal or drift.",
     "In finally, check restore-guard (same boot/Sway/session, prompt clear, baseline pin, stored backup bytes).",
-    "Restore wave42g, runner, and original bytes; confirm Tab/Home with no modal, plugin, or running game.",
+    "Stop Aurora first, restore wave42g/runner/app.ron exact bytes post-stop, idempotently recreate transient unit via systemd-run --user, and verify app.ron SHA-256 + Tab/Home.",
     "Audit all 5 S0-QA redlines (704 VDF, 4085 userdata, 421 saves, Sway continuity, 0 new DPU/LUT/enc35) and emit <=15-line summary.",
 )
 
@@ -103,6 +134,11 @@ LINUX_VOLATILE_ROOTS = tuple(map(PurePosixPath, ("/tmp", "/var/tmp", "/run", "/d
 
 class Blocked(ValueError):
     """A missing, ambiguous, unsafe, or mismatched S0-QA observation."""
+
+    def __init__(self, code, *, details=None):
+        super().__init__(code)
+        self.code = code
+        self.details = details
 
 
 def require(condition, code):
@@ -242,8 +278,22 @@ def check_guard(p, g):
 
 
 def check_restoration(value):
-    record(value, ("complete", "in_flight"), "restore.unacknowledged")
+    require(type(value) is dict, "restore.unacknowledged")
+    required_keys = {"complete", "in_flight"}
+    optional_keys = {"restart_rc", "app_ron_sha_match", "unit_recreated", "unit_method"}
+    require(required_keys <= set(value) <= (required_keys | optional_keys), "restore.unacknowledged")
     require(value["complete"] is True and value["in_flight"] is False, "restore.in_flight")
+    if "restart_rc" in value:
+        require(type(value["restart_rc"]) is int and value["restart_rc"] == 0, "restore.restart_failed")
+    if "app_ron_sha_match" in value:
+        require(value["app_ron_sha_match"] is True, "restore.app_ron_sha_mismatch")
+    if "unit_recreated" in value:
+        require(type(value["unit_recreated"]) is bool, "restore.unacknowledged")
+    if "unit_method" in value:
+        require(
+            value["unit_method"] in ("systemctl-start", "systemctl-restart", "systemd-run", "already-active"),
+            "restore.unacknowledged",
+        )
 
 
 def check_redline(p, value, code):
@@ -446,7 +496,7 @@ def workflow_plan(p):
             ["switch", "approved candidate switch after fresh UI guard and byte readback"],
             ["observe", "verify active candidate/runner and named non-Unknown screen"],
             ["case", "approved isolated case IDs with ANSI-stripped log capture"],
-            ["finally", "check restore-guard + backup-check --phase restore-guard; restore wave42g and Tab/Home"],
+            ["finally", "check restore-guard + backup-check --phase restore-guard; stop Aurora -> restore wave42g/runner/app.ron bytes -> idempotent systemd-run recreate -> verify app.ron SHA-256 & Tab/Home"],
             ["redline_after", "audit-redlines (704 VDF/4085 userdata/421 saves/Sway/DPU) + backup-check --phase restored"],
             [
                 "validate",
@@ -751,6 +801,9 @@ def audit_s0_redlines(
     restored_state=None,
     protected_before_digest=None,
     protected_after_digest=None,
+    app_ron_before_sha256=None,
+    app_ron_after_sha256=None,
+    restart_rc=None,
     continuous=True,
     suppressed=False,
     before_cursor=None,
@@ -821,6 +874,26 @@ def audit_s0_redlines(
             "status": "PASS" if prot_ok else "FAIL",
             "detail": "digest unchanged" if prot_ok else "digest mismatch or invalid",
         }
+    app_ron_ok = None
+    if app_ron_before_sha256 is not None or app_ron_after_sha256 is not None:
+        app_ron_ok = (
+            sha(app_ron_before_sha256) and sha(app_ron_after_sha256)
+            and app_ron_before_sha256 == app_ron_after_sha256
+        )
+        checks["app_ron"] = {
+            "status": "PASS" if app_ron_ok else "FAIL",
+            "detail": (
+                f"app_ron_sha_match=true sha={app_ron_after_sha256[:16]}"
+                if app_ron_ok
+                else "app_ron_sha_match=false"
+            ),
+        }
+    if restart_rc is not None:
+        restart_ok = type(restart_rc) is int and restart_rc == 0
+        checks["unit_restart"] = {
+            "status": "PASS" if restart_ok else "FAIL",
+            "detail": f"restart_rc={restart_rc}",
+        }
     statuses = {c["status"] for c in checks.values()}
     overall = "FAIL" if "FAIL" in statuses else "UNKNOWN" if "UNKNOWN" in statuses else "PASS"
     report = {
@@ -830,6 +903,10 @@ def audit_s0_redlines(
         "sway": sway,
         "dpu": dpu,
     }
+    if app_ron_ok is not None:
+        report["app_ron_sha_match"] = app_ron_ok
+    if restart_rc is not None:
+        report["restart_rc"] = restart_rc
     report["summary_lines"] = format_summary(report)
     return report
 
@@ -1400,6 +1477,1148 @@ def backup_call(method):
         raise Blocked("backup.missing_or_io") from None
 
 
+# ---------- Transient Systemd User Unit & Post-Stop app.ron Restore ----------
+
+def normalize_systemd_unit_name(unit):
+    """Validate and normalize a systemd user service unit name to '<base>.service'."""
+    require(isinstance(unit, str), "systemd.invalid_unit_name")
+    clean = strip_ansi(unit).strip()
+    require(
+        bool(clean)
+        and SYSTEMD_UNIT_RE.fullmatch(clean) is not None
+        and ".." not in clean
+        and "/" not in clean
+        and "\\" not in clean
+        and not clean.startswith("-"),
+        "systemd.invalid_unit_name",
+    )
+    require(not clean.endswith(SYSTEMD_NON_SERVICE_SUFFIXES), "systemd.non_service_unit")
+    if clean.endswith(".service"):
+        require(len(clean) > len(".service"), "systemd.invalid_unit_name")
+        return clean
+    return clean + ".service"
+
+
+def systemd_unit_base_name(unit):
+    """Return the unit name without the '.service' suffix for `systemd-run --unit=...`."""
+    service = normalize_systemd_unit_name(unit)
+    return service[: -len(".service")]
+
+
+def _unescape_systemd_escape(text, idx):
+    """Decode one backslash escape starting at index `idx` (character after '\\')."""
+    require(idx < len(text), "systemd.malformed_escape")
+    ch = text[idx]
+    simple = {
+        "\\": "\\",
+        '"': '"',
+        "'": "'",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        "a": "\a",
+        "b": "\b",
+        "f": "\f",
+        "v": "\v",
+        "s": " ",
+    }
+    if ch in simple:
+        return simple[ch], idx + 1
+    if ch == "x":
+        require(idx + 3 <= len(text), "systemd.malformed_escape")
+        hex_digits = text[idx + 1 : idx + 3]
+        require(all(c in "0123456789abcdefABCDEF" for c in hex_digits), "systemd.malformed_escape")
+        return chr(int(hex_digits, 16)), idx + 3
+    if ch in "01234567":
+        end = idx + 1
+        while end < len(text) and end < idx + 3 and text[end] in "01234567":
+            end += 1
+        return chr(int(text[idx:end], 8)), end
+    return ch, idx + 1
+
+
+def _split_systemd_quoted_tokens(raw):
+    """Split systemd show Environment/ExecStartEx tokens with C-escape and quote handling."""
+    tokens = []
+    buf = []
+    in_token = False
+    quote = None
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if quote is None:
+            if ch in (" ", "\t", "\r", "\n"):
+                if in_token:
+                    tokens.append("".join(buf))
+                    buf = []
+                    in_token = False
+                i += 1
+                continue
+            if ch in ('"', "'"):
+                quote = ch
+                in_token = True
+                i += 1
+                continue
+            if ch == "\\":
+                decoded, i = _unescape_systemd_escape(raw, i + 1)
+                buf.append(decoded)
+                in_token = True
+                continue
+            buf.append(ch)
+            in_token = True
+            i += 1
+        elif quote == "'":
+            if ch == "'":
+                quote = None
+            else:
+                buf.append(ch)
+            i += 1
+        else:  # quote == '"'
+            if ch == '"':
+                quote = None
+                i += 1
+            elif ch == "\\":
+                decoded, i = _unescape_systemd_escape(raw, i + 1)
+                buf.append(decoded)
+            else:
+                buf.append(ch)
+                i += 1
+    require(quote is None, "systemd.malformed_quoted_tokens")
+    if in_token:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def parse_systemd_exec_start(raw):
+    """Parse a systemd `ExecStart=` or `ExecStartEx=` `{ path=... ; argv[]=... ; ... }` block."""
+    require(isinstance(raw, str), "systemd.malformed_exec_start")
+    s = strip_ansi(raw).strip()
+    require(s.startswith("{") and s.endswith("}"), "systemd.malformed_exec_start")
+    depth = 0
+    quote = None
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if quote is not None:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                require(i == n - 1, "systemd.multiple_exec_start")
+                break
+        i += 1
+    require(depth == 0 and quote is None, "systemd.malformed_exec_start")
+
+    inner = s[1:-1]
+    fields = []
+    start = 0
+    quote = None
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if quote is not None:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == ";":
+            fields.append(inner[start:i].strip())
+            start = i + 1
+        i += 1
+    fields.append(inner[start:].strip())
+
+    parsed = {}
+    for field in fields:
+        if not field:
+            continue
+        key, sep, val = field.partition("=")
+        if sep:
+            parsed[key.strip()] = val.strip()
+
+    path = parsed.get("path", "").strip()
+    argv_raw = parsed.get("argv[]", "").strip()
+    if argv_raw:
+        argv = _split_systemd_quoted_tokens(argv_raw)
+        if path and path.startswith("/") and argv and not argv[0].startswith("/"):
+            argv[0] = path
+    elif path:
+        argv = [path]
+    else:
+        raise Blocked("systemd.missing_exec_start")
+    require(
+        bool(argv)
+        and all(isinstance(tok, str) and "\x00" not in tok for tok in argv)
+        and argv[0].startswith("/")
+        and ".." not in PurePosixPath(argv[0]).parts,
+        "systemd.invalid_exec_start",
+    )
+    return argv
+
+
+def parse_systemd_environment(raw):
+    """Parse systemd `Environment=` property text into validated `KEY=VALUE` strings."""
+    require(isinstance(raw, str), "systemd.invalid_environment")
+    clean = strip_ansi(raw).strip()
+    if not clean:
+        return []
+    entries = _split_systemd_quoted_tokens(clean)
+    out = []
+    for entry in entries:
+        key, sep, _val = entry.partition("=")
+        require(
+            sep == "="
+            and SYSTEMD_ENV_NAME_RE.fullmatch(key) is not None
+            and "\x00" not in entry,
+            "systemd.invalid_environment",
+        )
+        out.append(entry)
+    return out
+
+
+def parse_systemd_environment_files(raw):
+    """Parse systemd `EnvironmentFiles=` property text into `EnvironmentFile` specs."""
+    require(isinstance(raw, str), "systemd.invalid_environment_file")
+    clean = strip_ansi(raw).strip()
+    if not clean:
+        return []
+    tokens = _split_systemd_quoted_tokens(clean)
+    files = []
+    for tok in tokens:
+        if tok == "(ignore_errors=yes)":
+            require(bool(files), "systemd.invalid_environment_file")
+            if not files[-1].startswith("-"):
+                files[-1] = "-" + files[-1]
+            continue
+        if tok == "(ignore_errors=no)":
+            require(bool(files), "systemd.invalid_environment_file")
+            continue
+        bare = tok[1:] if tok.startswith("-") else tok
+        require(
+            bare.startswith("/")
+            and "\x00" not in tok
+            and ".." not in PurePosixPath(bare).parts,
+            "systemd.invalid_environment_file",
+        )
+        files.append(tok)
+    return files
+
+
+def parse_systemd_unit_show(text, *, fallback_unit=None):
+    """Parse ANSI-stripped `systemctl --user show` output into runtime state + recreation fields."""
+    props = {}
+    for line in sanitize_log_lines(text):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        key, sep, val = stripped.partition("=")
+        if not sep:
+            continue
+        props.setdefault(key.strip(), []).append(val)
+
+    unit_raw = props.get("Id", [""])[-1].strip() or fallback_unit
+    unit_service = normalize_systemd_unit_name(unit_raw)
+    load_state = props.get("LoadState", [""])[-1].strip() or "unknown"
+    active_state = props.get("ActiveState", [""])[-1].strip() or "unknown"
+    sub_state = props.get("SubState", [""])[-1].strip() or "unknown"
+    pid_raw = props.get("MainPID", ["0"])[-1].strip() or "0"
+    require(pid_raw.isdigit(), "systemd.invalid_main_pid")
+    main_pid = int(pid_raw)
+    transient = props.get("Transient", [""])[-1].strip().lower() == "yes"
+    collect_mode = props.get("CollectMode", [""])[-1].strip()
+    collect = (collect_mode == "inactive-or-failed") if collect_mode else True
+    wd_raw = props.get("WorkingDirectory", [""])[-1].strip()
+    working_directory = wd_raw or None
+    desc_raw = props.get("Description", [""])[-1].strip()
+    description = desc_raw if (desc_raw and desc_raw != unit_service) else None
+
+    environment = []
+    for raw_env in props.get("Environment", []):
+        environment.extend(parse_systemd_environment(raw_env))
+    environment_files = []
+    for raw_ef in props.get("EnvironmentFiles", []):
+        environment_files.extend(parse_systemd_environment_files(raw_ef))
+
+    exec_blocks = [v for v in props.get("ExecStartEx", []) if v.strip()]
+    if not exec_blocks:
+        exec_blocks = [v for v in props.get("ExecStart", []) if v.strip()]
+    require(len(exec_blocks) <= 1, "systemd.multiple_exec_start")
+    exec_start = parse_systemd_exec_start(exec_blocks[0]) if exec_blocks else None
+
+    extra_properties = []
+    timeout_stop = props.get("TimeoutStopUSec", [""])[-1].strip()
+    if timeout_stop and timeout_stop not in ("n/a", "(null)", "0"):
+        extra_properties.append(f"TimeoutStopSec={timeout_stop}")
+
+    return {
+        "unit": unit_service,
+        "load_state": load_state,
+        "active_state": active_state,
+        "sub_state": sub_state,
+        "main_pid": main_pid,
+        "transient": transient,
+        "collect_mode": collect_mode,
+        "collect": collect,
+        "working_directory": working_directory,
+        "environment": environment,
+        "environment_files": environment_files,
+        "exec_start": exec_start,
+        "description": description,
+        "properties": extra_properties,
+    }
+
+
+def check_systemd_unit_spec(spec, *, expected_unit=None):
+    """Validate and normalize a transient systemd user service recreation spec."""
+    require(type(spec) is dict, "systemd.spec_shape")
+    required_keys = {"unit", "exec_start"}
+    optional_keys = {
+        "working_directory", "environment", "environment_files",
+        "collect", "transient", "description", "properties",
+    }
+    require(required_keys <= set(spec) <= (required_keys | optional_keys), "systemd.spec_shape")
+
+    unit_service = normalize_systemd_unit_name(spec["unit"])
+    if expected_unit is not None:
+        require(unit_service == normalize_systemd_unit_name(expected_unit), "systemd.unit_mismatch")
+
+    exec_start = spec["exec_start"]
+    require(
+        type(exec_start) is list
+        and bool(exec_start)
+        and all(type(tok) is str and "\x00" not in tok for tok in exec_start)
+        and exec_start[0].startswith("/")
+        and not exec_start[0].startswith("-")
+        and ".." not in PurePosixPath(exec_start[0]).parts,
+        "systemd.invalid_exec_start",
+    )
+
+    wd = spec.get("working_directory")
+    if wd is not None:
+        require(
+            type(wd) is str
+            and wd.startswith("/")
+            and "\x00" not in wd
+            and ".." not in PurePosixPath(wd).parts,
+            "systemd.invalid_working_directory",
+        )
+
+    raw_env = spec.get("environment", [])
+    env_list = []
+    if type(raw_env) is dict:
+        for k, v in raw_env.items():
+            require(
+                type(k) is str and type(v) is str
+                and SYSTEMD_ENV_NAME_RE.fullmatch(k) is not None
+                and "\x00" not in k and "\x00" not in v,
+                "systemd.invalid_environment",
+            )
+            env_list.append(f"{k}={v}")
+    elif type(raw_env) is list:
+        for item in raw_env:
+            require(type(item) is str and "\x00" not in item, "systemd.invalid_environment")
+            k, sep, _v = item.partition("=")
+            require(sep == "=" and SYSTEMD_ENV_NAME_RE.fullmatch(k) is not None, "systemd.invalid_environment")
+            env_list.append(item)
+    else:
+        raise Blocked("systemd.invalid_environment")
+
+    raw_ef = spec.get("environment_files", [])
+    require(type(raw_ef) is list, "systemd.invalid_environment_file")
+    ef_list = []
+    for item in raw_ef:
+        require(type(item) is str and "\x00" not in item, "systemd.invalid_environment_file")
+        bare = item[1:] if item.startswith("-") else item
+        require(
+            bare.startswith("/") and ".." not in PurePosixPath(bare).parts,
+            "systemd.invalid_environment_file",
+        )
+        ef_list.append(item)
+
+    collect = spec.get("collect", True)
+    require(type(collect) is bool, "systemd.spec_shape")
+    transient = spec.get("transient", True)
+    require(type(transient) is bool, "systemd.spec_shape")
+
+    desc = spec.get("description")
+    if desc is not None:
+        require(
+            type(desc) is str
+            and bool(desc.strip())
+            and "\x00" not in desc
+            and "\n" not in desc
+            and "\r" not in desc,
+            "systemd.invalid_description",
+        )
+        desc = strip_ansi(desc).strip()
+
+    raw_props = spec.get("properties", [])
+    prop_list = []
+    if type(raw_props) is dict:
+        for k, v in raw_props.items():
+            require(
+                type(k) is str and type(v) is str
+                and SYSTEMD_PROP_NAME_RE.fullmatch(k) is not None
+                and "\x00" not in v and "\n" not in v and "\r" not in v,
+                "systemd.invalid_property",
+            )
+            prop_list.append(f"{k}={v}")
+    elif type(raw_props) is list:
+        for item in raw_props:
+            require(
+                type(item) is str and "\x00" not in item and "\n" not in item and "\r" not in item,
+                "systemd.invalid_property",
+            )
+            k, sep, _v = item.partition("=")
+            require(sep == "=" and SYSTEMD_PROP_NAME_RE.fullmatch(k) is not None, "systemd.invalid_property")
+            prop_list.append(item)
+    else:
+        raise Blocked("systemd.invalid_property")
+
+    return {
+        "unit": unit_service,
+        "exec_start": list(exec_start),
+        "working_directory": wd,
+        "environment": env_list,
+        "environment_files": ef_list,
+        "collect": collect,
+        "transient": transient,
+        "description": desc,
+        "properties": prop_list,
+    }
+
+
+def build_systemd_run_argv(spec):
+    """Build an explicit shell-free `systemd-run --user` argv preserving unit, ExecStart, cwd, env, and properties."""
+    clean = check_systemd_unit_spec(spec)
+    cmd = ["systemd-run", "--user", f"--unit={systemd_unit_base_name(clean['unit'])}"]
+    if clean["collect"]:
+        cmd.append("--collect")
+    if clean["description"] is not None:
+        cmd.append(f"--description={clean['description']}")
+    if clean["working_directory"] is not None:
+        cmd.append(f"--working-directory={clean['working_directory']}")
+    for env_entry in clean["environment"]:
+        cmd.append(f"--setenv={env_entry}")
+    for env_file in clean["environment_files"]:
+        cmd.append(f"--property=EnvironmentFile={env_file}")
+    for prop in clean["properties"]:
+        cmd.append(f"--property={prop}")
+    cmd.append("--")
+    cmd.extend(clean["exec_start"])
+    return cmd
+
+
+def _default_systemd_runner(argv, *, timeout=25):
+    proc = subprocess.run(
+        list(argv),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        shell=False,
+        check=False,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _run_systemd_cmd(argv, *, runner=None, timeout=25):
+    """Run ONLY explicit `systemctl --user` or `systemd-run --user` commands without shell."""
+    require(
+        type(argv) is list
+        and len(argv) >= 2
+        and argv[0] in ("systemctl", "systemd-run")
+        and argv[1] == "--user"
+        and all(type(tok) is str and "\x00" not in tok for tok in argv),
+        "systemd.invalid_command",
+    )
+    fn = _default_systemd_runner if runner is None else runner
+    try:
+        try:
+            res = fn(list(argv), timeout=timeout)
+        except TypeError:
+            res = fn(list(argv))
+    except subprocess.TimeoutExpired as exc:
+        raise Blocked("systemd.command_timeout", details={"command": list(argv)}) from exc
+    except OSError as exc:
+        raise Blocked("systemd.command_os_error", details={"command": list(argv), "error": str(exc)}) from exc
+
+    if hasattr(res, "returncode"):
+        rc, out, err = res.returncode, getattr(res, "stdout", ""), getattr(res, "stderr", "")
+    else:
+        require(isinstance(res, tuple) and len(res) == 3, "systemd.invalid_runner_result")
+        rc, out, err = res
+    require(type(rc) is int, "systemd.invalid_runner_result")
+    out_s = strip_ansi(out.decode("utf-8", errors="replace") if isinstance(out, bytes) else (out or ""))
+    err_s = strip_ansi(err.decode("utf-8", errors="replace") if isinstance(err, bytes) else (err or ""))
+    return rc, out_s, err_s
+
+
+def query_systemd_unit_state(unit, *, runner=None, timeout=15):
+    """Query live `LoadState`/`ActiveState`/`SubState`/`MainPID`/`Transient` of a user service."""
+    unit_service = normalize_systemd_unit_name(unit)
+    cmd = [
+        "systemctl", "--user", "show", unit_service,
+        "--property=Id,LoadState,ActiveState,SubState,MainPID,Transient,CollectMode",
+    ]
+    rc, out, err = _run_systemd_cmd(cmd, runner=runner, timeout=timeout)
+    if rc == 5:
+        return {
+            "unit": unit_service,
+            "load_state": "not-found",
+            "active_state": "inactive",
+            "sub_state": "dead",
+            "main_pid": 0,
+            "transient": False,
+            "collect_mode": "",
+        }
+    if rc != 0:
+        raise Blocked(
+            f"systemd.show_failed_rc_{rc}",
+            details={"unit": unit_service, "rc": rc, "stderr": err.strip()},
+        )
+    parsed = parse_systemd_unit_show(out, fallback_unit=unit_service)
+    return {
+        "unit": parsed["unit"],
+        "load_state": parsed["load_state"],
+        "active_state": parsed["active_state"],
+        "sub_state": parsed["sub_state"],
+        "main_pid": parsed["main_pid"],
+        "transient": parsed["transient"],
+        "collect_mode": parsed["collect_mode"],
+    }
+
+
+def capture_systemd_unit_spec(unit, *, runner=None, timeout=15):
+    """Capture a live user service's ExecStart, WorkingDirectory, Environment, and properties before stopping it."""
+    unit_service = normalize_systemd_unit_name(unit)
+    cmd = [
+        "systemctl", "--user", "show", unit_service,
+        "--property=" + ",".join(SYSTEMD_SHOW_PROPERTIES),
+    ]
+    rc, out, err = _run_systemd_cmd(cmd, runner=runner, timeout=timeout)
+    if rc == 5:
+        raise Blocked("systemd.unit_not_found", details={"unit": unit_service})
+    if rc != 0:
+        raise Blocked(
+            f"systemd.show_failed_rc_{rc}",
+            details={"unit": unit_service, "rc": rc, "stderr": err.strip()},
+        )
+    parsed = parse_systemd_unit_show(out, fallback_unit=unit_service)
+    if parsed["load_state"] == "not-found":
+        raise Blocked("systemd.unit_not_found", details={"unit": unit_service})
+    if not parsed["exec_start"]:
+        raise Blocked("systemd.missing_exec_start", details={"unit": unit_service})
+    return check_systemd_unit_spec(
+        {
+            "unit": parsed["unit"],
+            "exec_start": parsed["exec_start"],
+            "working_directory": parsed["working_directory"],
+            "environment": parsed["environment"],
+            "environment_files": parsed["environment_files"],
+            "collect": parsed["collect"],
+            "transient": parsed["transient"],
+            "description": parsed["description"],
+            "properties": parsed["properties"],
+        },
+        expected_unit=unit_service,
+    )
+
+
+def stop_systemd_unit(
+    unit,
+    *,
+    runner=None,
+    timeout=25,
+    wait_timeout=15.0,
+    poll_interval=0.25,
+    sleep_fn=time.sleep,
+    monotonic_fn=time.monotonic,
+    is_process_alive=None,
+):
+    """Idempotently stop a systemd user unit (tolerating rc=5 if already unloaded) and wait until fully exited."""
+    unit_service = normalize_systemd_unit_name(unit)
+    rc, _out, err = _run_systemd_cmd(["systemctl", "--user", "stop", unit_service], runner=runner, timeout=timeout)
+    if rc not in (0, 5):
+        raise Blocked(
+            f"systemd.stop_failed_rc_{rc}",
+            details={"unit": unit_service, "stop_rc": rc, "stderr": err.strip()},
+        )
+    deadline = monotonic_fn() + wait_timeout
+    while True:
+        state = query_systemd_unit_state(unit_service, runner=runner, timeout=timeout)
+        unit_stopped = (
+            state["load_state"] == "not-found"
+            or (state["active_state"] in ("inactive", "failed") and state["main_pid"] == 0)
+        )
+        proc_alive = bool(is_process_alive()) if is_process_alive is not None else False
+        if unit_stopped and not proc_alive:
+            return {
+                "unit": unit_service,
+                "stop_rc": rc,
+                "stopped": True,
+                "unloaded": state["load_state"] == "not-found",
+                "load_state": state["load_state"],
+                "active_state": state["active_state"],
+                "main_pid": state["main_pid"],
+            }
+        if monotonic_fn() >= deadline:
+            raise Blocked(
+                "systemd.stop_timeout",
+                details={
+                    "unit": unit_service,
+                    "stop_rc": rc,
+                    "state": state,
+                    "process_alive": proc_alive,
+                },
+            )
+        sleep_fn(poll_interval)
+
+
+def start_or_recreate_systemd_unit(
+    unit_spec,
+    *,
+    force_recreate=False,
+    verify_active=True,
+    runner=None,
+    timeout=25,
+    wait_timeout=15.0,
+    poll_interval=0.25,
+    sleep_fn=time.sleep,
+    monotonic_fn=time.monotonic,
+    is_process_alive=None,
+):
+    """Idempotently start a user unit or recreate an unloaded `--collect` transient unit via `systemd-run --user`."""
+    spec = check_systemd_unit_spec(unit_spec)
+    unit_service = spec["unit"]
+    state = query_systemd_unit_state(unit_service, runner=runner, timeout=timeout)
+    actions = []
+
+    if force_recreate and state["load_state"] != "not-found" and state["active_state"] not in ("inactive", "failed"):
+        stop_systemd_unit(
+            unit_service,
+            runner=runner,
+            timeout=timeout,
+            wait_timeout=wait_timeout,
+            poll_interval=poll_interval,
+            sleep_fn=sleep_fn,
+            monotonic_fn=monotonic_fn,
+            is_process_alive=is_process_alive,
+        )
+        actions.append("stop")
+        state = query_systemd_unit_state(unit_service, runner=runner, timeout=timeout)
+
+    if state["load_state"] != "not-found" and state["active_state"] == "failed":
+        rf_rc, _rf_out, rf_err = _run_systemd_cmd(
+            ["systemctl", "--user", "reset-failed", unit_service],
+            runner=runner,
+            timeout=timeout,
+        )
+        if rf_rc not in (0, 5):
+            raise Blocked(
+                f"systemd.reset_failed_rc_{rf_rc}",
+                details={"unit": unit_service, "rc": rf_rc, "stderr": rf_err.strip()},
+            )
+        actions.append("reset-failed")
+        state = query_systemd_unit_state(unit_service, runner=runner, timeout=timeout)
+
+    command = None
+    recreated = False
+    method = None
+    restart_rc = None
+
+    if state["load_state"] == "not-found":
+        command = build_systemd_run_argv(spec)
+        rc, _out, err = _run_systemd_cmd(command, runner=runner, timeout=timeout)
+        actions.append("systemd-run")
+        restart_rc = rc
+        method = "systemd-run"
+        recreated = True
+        if rc != 0:
+            raise Blocked(
+                f"systemd.recreate_failed_rc_{rc}",
+                details={
+                    "unit": unit_service,
+                    "restart_rc": rc,
+                    "method": method,
+                    "command": command,
+                    "stderr": err.strip(),
+                },
+            )
+    elif state["load_state"] == "loaded" and state["active_state"] in ("active", "activating", "reloading"):
+        restart_rc = 0
+        method = "already-active"
+        recreated = False
+        actions.append("already-active")
+    elif state["load_state"] == "loaded" and state["active_state"] == "inactive":
+        start_cmd = ["systemctl", "--user", "start", unit_service]
+        rc, _out, err = _run_systemd_cmd(start_cmd, runner=runner, timeout=timeout)
+        actions.append("systemctl-start")
+        if rc == 5:
+            # Transient unit was collected between `show` and `start`: fall back to `systemd-run --user`.
+            command = build_systemd_run_argv(spec)
+            rc2, _out2, err2 = _run_systemd_cmd(command, runner=runner, timeout=timeout)
+            actions.append("systemd-run")
+            restart_rc = rc2
+            method = "systemd-run"
+            recreated = True
+            if rc2 != 0:
+                raise Blocked(
+                    f"systemd.recreate_failed_rc_{rc2}",
+                    details={
+                        "unit": unit_service,
+                        "restart_rc": rc2,
+                        "method": method,
+                        "command": command,
+                        "stderr": err2.strip(),
+                    },
+                )
+        elif rc == 0:
+            command = start_cmd
+            restart_rc = 0
+            method = "systemctl-start"
+            recreated = False
+        else:
+            raise Blocked(
+                f"systemd.start_failed_rc_{rc}",
+                details={
+                    "unit": unit_service,
+                    "restart_rc": rc,
+                    "method": "systemctl-start",
+                    "command": start_cmd,
+                    "stderr": err.strip(),
+                },
+            )
+    else:
+        raise Blocked(
+            f"systemd.unexpected_load_state_{state['load_state']}",
+            details={"unit": unit_service, "state": state},
+        )
+
+    post_state = state
+    if verify_active:
+        deadline = monotonic_fn() + wait_timeout
+        while True:
+            post_state = query_systemd_unit_state(unit_service, runner=runner, timeout=timeout)
+            if post_state["load_state"] == "loaded" and post_state["active_state"] == "active":
+                break
+            if post_state["active_state"] == "failed" or post_state["load_state"] == "not-found":
+                raise Blocked(
+                    "systemd.unit_not_active",
+                    details={
+                        "unit": unit_service,
+                        "restart_rc": restart_rc,
+                        "method": method,
+                        "state": post_state,
+                    },
+                )
+            if monotonic_fn() >= deadline:
+                raise Blocked(
+                    "systemd.start_timeout",
+                    details={
+                        "unit": unit_service,
+                        "restart_rc": restart_rc,
+                        "method": method,
+                        "state": post_state,
+                    },
+                )
+            sleep_fn(poll_interval)
+
+    return {
+        "ok": True,
+        "unit": unit_service,
+        "restart_rc": restart_rc,
+        "method": method,
+        "recreated": recreated,
+        "actions": actions,
+        "command": command,
+        "spec": spec,
+        "state": post_state,
+    }
+
+
+def restart_systemd_unit(
+    unit,
+    *,
+    unit_spec=None,
+    always_recreate_transient=True,
+    verify_active=True,
+    runner=None,
+    timeout=25,
+    wait_timeout=15.0,
+    poll_interval=0.25,
+    sleep_fn=time.sleep,
+    monotonic_fn=time.monotonic,
+    is_process_alive=None,
+):
+    """Stop and idempotently restart/recreate a user unit (never failing with rc=5 on `--collect` unload)."""
+    unit_service = normalize_systemd_unit_name(unit)
+    if unit_spec is None:
+        spec = capture_systemd_unit_spec(unit_service, runner=runner, timeout=timeout)
+    else:
+        spec = check_systemd_unit_spec(unit_spec, expected_unit=unit_service)
+
+    stop_info = stop_systemd_unit(
+        unit_service,
+        runner=runner,
+        timeout=timeout,
+        wait_timeout=wait_timeout,
+        poll_interval=poll_interval,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+        is_process_alive=is_process_alive,
+    )
+    start_info = start_or_recreate_systemd_unit(
+        spec,
+        force_recreate=bool(always_recreate_transient and spec["transient"]),
+        verify_active=verify_active,
+        runner=runner,
+        timeout=timeout,
+        wait_timeout=wait_timeout,
+        poll_interval=poll_interval,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+        is_process_alive=is_process_alive,
+    )
+    return {
+        "ok": True,
+        "unit": unit_service,
+        "restart_rc": start_info["restart_rc"],
+        "recreated": start_info["recreated"],
+        "method": start_info["method"],
+        "stop": stop_info,
+        "start": start_info,
+        "spec": spec,
+    }
+
+
+def _resolve_non_symlink_regular_file(path, *, must_exist=True):
+    """Validate absolute local path and forbid symlink/reparse leaf while allowing OS ancestor symlinks (/home -> /var/home)."""
+    p = Path(path)
+    require(
+        p.is_absolute()
+        and ".." not in p.parts
+        and (os.name != "nt" or not p.anchor.startswith("\\\\")),
+        "backup.absolute_local_path",
+    )
+    require(bool(p.name) and p.name not in (".", ".."), "backup.path_kind")
+    try:
+        parent = p.parent.resolve(strict=True)
+    except OSError as exc:
+        raise Blocked("backup.missing_or_io") from exc
+    target = parent / p.name
+    try:
+        st = target.lstat()
+    except FileNotFoundError:
+        if must_exist:
+            raise Blocked("backup.missing_or_io") from None
+        return target, None
+    require(
+        not (getattr(st, "st_file_attributes", 0) & 0x400)
+        and stat.S_ISREG(st.st_mode),
+        "backup.path_kind",
+    )
+    return target, st
+
+
+def _read_pinned_regular_bytes(target, st, *, max_size=MAX_APP_RON_BYTES):
+    """Read bounded regular file bytes without following symlinks and verify stat stability."""
+    require(0 < st.st_size <= max_size, "artifact.size_out_of_bounds")
+    fd = os.open(
+        target,
+        os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+    )
+    with os.fdopen(fd, "rb") as f:
+        opened = os.fstat(fd)
+        require(file_stamp(opened) == file_stamp(st), "artifact.changed_before_read")
+        data = f.read(max_size + 1)
+        require(len(data) == st.st_size and file_stamp(os.fstat(fd)) == file_stamp(st), "artifact.changed_during_read")
+    after = target.lstat()
+    require(file_stamp(after) == file_stamp(st), "artifact.changed_after_read")
+    return data, hashlib.sha256(data).hexdigest(), st
+
+
+def seal_app_ron_backup(app_ron_path, backup_path, *, max_size=MAX_APP_RON_BYTES):
+    """Seal an immutable O_CREAT|O_EXCL backup of `app.ron` in durable storage with readback verification."""
+    src_target, src_st = _resolve_non_symlink_regular_file(app_ron_path, must_exist=True)
+    bak_target, bak_st = _resolve_non_symlink_regular_file(backup_path, must_exist=False)
+    require(bak_st is None, "backup.already_exists")
+    require(bak_target != src_target, "backup.overlapping_roots")
+    require(not volatile_backup_root(bak_target.parent), "backup.volatile_root")
+    verified_backup_mount(bak_target.parent, bak_target.parent.lstat())
+
+    data, baseline_sha, _ = _read_pinned_regular_bytes(src_target, src_st, max_size=max_size)
+    try:
+        with new_backup_file(bak_target) as out:
+            written = out.write(data)
+            require(written == len(data), "backup.short_write")
+            out.flush()
+            os.fsync(out.fileno())
+    except FileExistsError as exc:
+        raise Blocked("backup.already_exists") from exc
+    sync_backup_directory(bak_target.parent)
+
+    rb_target, rb_st = _resolve_non_symlink_regular_file(bak_target, must_exist=True)
+    rb_data, rb_sha, _ = _read_pinned_regular_bytes(rb_target, rb_st, max_size=max_size)
+    require(rb_data == data and rb_sha == baseline_sha, "backup.original_bytes_mismatch")
+    mode_str = f"0o{stat.S_IMODE(src_st.st_mode):03o}"
+    return {
+        "app_ron_path": str(src_target),
+        "backup_path": str(bak_target),
+        "sha256": baseline_sha,
+        "size": len(data),
+        "mode": mode_str,
+    }
+
+
+def _parse_file_mode(mode, fallback):
+    if mode is None:
+        return fallback
+    if type(mode) is int:
+        require(0 <= mode <= 0o777, "restore.invalid_mode")
+        return mode
+    require(isinstance(mode, str) and MODE_RE.fullmatch(mode) is not None, "restore.invalid_mode")
+    return int(mode, 8)
+
+
+def restore_app_ron_from_backup(app_ron_path, backup_path, expected_sha256, *, mode=None, max_size=MAX_APP_RON_BYTES):
+    """Restore `app.ron` byte-for-byte from its verified backup using atomic fsync+replace and readback verification."""
+    require(sha(expected_sha256), "restore.invalid_expected_sha256")
+    bak_target, bak_st = _resolve_non_symlink_regular_file(backup_path, must_exist=True)
+    backup_bytes, backup_sha, _ = _read_pinned_regular_bytes(bak_target, bak_st, max_size=max_size)
+    if backup_sha != expected_sha256:
+        raise Blocked(
+            "restore.app_ron_backup_corrupt",
+            details={
+                "backup_path": str(bak_target),
+                "expected_sha256": expected_sha256,
+                "actual_sha256": backup_sha,
+                "app_ron_sha_match": False,
+            },
+        )
+
+    dst_target, dst_st = _resolve_non_symlink_regular_file(app_ron_path, must_exist=False)
+    require(dst_target != bak_target, "restore.app_ron_overlapping_backup")
+    fallback_mode = stat.S_IMODE(dst_st.st_mode) if dst_st is not None else 0o644
+    target_mode = _parse_file_mode(mode, fallback_mode)
+
+    tmp = dst_target.parent / f".{dst_target.name}.restore.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        with os.fdopen(fd, "wb") as out:
+            written = out.write(backup_bytes)
+            require(written == len(backup_bytes), "backup.short_write")
+            out.flush()
+            os.fsync(out.fileno())
+        if os.name != "nt":
+            os.chmod(tmp, target_mode)
+        os.replace(tmp, dst_target)
+        sync_backup_directory(dst_target.parent)
+    except BaseException:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+    rb_target, rb_st = _resolve_non_symlink_regular_file(dst_target, must_exist=True)
+    rb_bytes, rb_sha, _ = _read_pinned_regular_bytes(rb_target, rb_st, max_size=max_size)
+    if rb_bytes != backup_bytes or rb_sha != expected_sha256:
+        raise Blocked(
+            "restore.app_ron_write_mismatch",
+            details={
+                "app_ron_path": str(rb_target),
+                "expected_sha256": expected_sha256,
+                "actual_sha256": rb_sha,
+                "app_ron_sha_match": False,
+            },
+        )
+    return {
+        "app_ron_path": str(rb_target),
+        "backup_path": str(bak_target),
+        "expected_sha256": expected_sha256,
+        "restored_sha256": rb_sha,
+        "size": len(backup_bytes),
+        "app_ron_sha_match": True,
+    }
+
+
+def verify_app_ron_sha256(app_ron_path, expected_sha256, *, max_size=MAX_APP_RON_BYTES, raise_on_mismatch=True):
+    """Verify current `app.ron` SHA-256 against the pre-run baseline; fails loudly by default on mismatch."""
+    require(sha(expected_sha256), "restore.invalid_expected_sha256")
+    target, st = _resolve_non_symlink_regular_file(app_ron_path, must_exist=True)
+    data, actual_sha, _ = _read_pinned_regular_bytes(target, st, max_size=max_size)
+    matched = actual_sha == expected_sha256
+    result = {
+        "app_ron_path": str(target),
+        "expected_sha256": expected_sha256,
+        "actual_sha256": actual_sha,
+        "size": len(data),
+        "app_ron_sha_match": matched,
+    }
+    if not matched and raise_on_mismatch:
+        raise Blocked("restore.app_ron_sha_mismatch", details=result)
+    return result
+
+
+def restore_aurora_and_app_ron(
+    unit,
+    *,
+    unit_spec=None,
+    app_ron_path=None,
+    app_ron_backup_path=None,
+    app_ron_baseline_sha256=None,
+    app_ron_mode=None,
+    post_stop_restore=None,
+    post_start_wait=None,
+    always_recreate_transient=True,
+    verify_active=True,
+    runner=None,
+    timeout=25,
+    wait_timeout=15.0,
+    poll_interval=0.25,
+    sleep_fn=time.sleep,
+    monotonic_fn=time.monotonic,
+    is_process_alive=None,
+):
+    """Safe restore flow: stop Aurora -> restore `app.ron` byte-for-byte -> idempotent systemd-run start -> verify SHA-256."""
+    unit_service = normalize_systemd_unit_name(unit)
+    app_ron_args = (app_ron_path, app_ron_backup_path, app_ron_baseline_sha256)
+    has_app_ron = any(x is not None for x in app_ron_args)
+    if has_app_ron:
+        require(all(x is not None for x in app_ron_args), "restore.app_ron_args_incomplete")
+        require(sha(app_ron_baseline_sha256), "restore.invalid_expected_sha256")
+        # Pre-verify backup integrity BEFORE stopping Aurora so a corrupt backup never leaves Aurora stopped.
+        bak_target, bak_st = _resolve_non_symlink_regular_file(app_ron_backup_path, must_exist=True)
+        _bak_bytes, bak_sha, _ = _read_pinned_regular_bytes(bak_target, bak_st)
+        if bak_sha != app_ron_baseline_sha256:
+            raise Blocked(
+                "restore.app_ron_backup_corrupt",
+                details={
+                    "backup_path": str(bak_target),
+                    "expected_sha256": app_ron_baseline_sha256,
+                    "actual_sha256": bak_sha,
+                    "app_ron_sha_match": False,
+                },
+            )
+
+    if unit_spec is None:
+        spec = capture_systemd_unit_spec(unit_service, runner=runner, timeout=timeout)
+    else:
+        spec = check_systemd_unit_spec(unit_spec, expected_unit=unit_service)
+
+    events = []
+
+    # 1. Stop Aurora FIRST so graceful shutdown writes to `app.ron` finish before restoration.
+    events.append("stop_aurora")
+    stop_info = stop_systemd_unit(
+        unit_service,
+        runner=runner,
+        timeout=timeout,
+        wait_timeout=wait_timeout,
+        poll_interval=poll_interval,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+        is_process_alive=is_process_alive,
+    )
+
+    # 2. Restore runner/aux files and `app.ron` byte-for-byte strictly AFTER Aurora has stopped.
+    if post_stop_restore is not None:
+        events.append("post_stop_restore")
+        post_stop_restore()
+
+    app_ron_restore = None
+    if has_app_ron:
+        events.append("restore_app_ron")
+        app_ron_restore = restore_app_ron_from_backup(
+            app_ron_path,
+            app_ron_backup_path,
+            app_ron_baseline_sha256,
+            mode=app_ron_mode,
+        )
+
+    # 3. Idempotently start/recreate Aurora (using `systemd-run --user` when `--collect` unloaded the unit).
+    events.append("start_aurora")
+    start_info = start_or_recreate_systemd_unit(
+        spec,
+        force_recreate=bool(always_recreate_transient and spec["transient"]),
+        verify_active=verify_active,
+        runner=runner,
+        timeout=timeout,
+        wait_timeout=wait_timeout,
+        poll_interval=poll_interval,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+        is_process_alive=is_process_alive,
+    )
+
+    if post_start_wait is not None:
+        events.append("post_start_wait")
+        post_start_wait(start_info)
+
+    # 4. Verify restored `app.ron` SHA-256 AFTER Aurora has restarted (fails loudly if mismatched).
+    app_ron_verify = None
+    if has_app_ron:
+        events.append("verify_app_ron")
+        app_ron_verify = verify_app_ron_sha256(
+            app_ron_path,
+            app_ron_baseline_sha256,
+            raise_on_mismatch=True,
+        )
+
+    restoration = {
+        "complete": True,
+        "in_flight": False,
+        "restart_rc": start_info["restart_rc"],
+        "unit_recreated": start_info["recreated"],
+        "unit_method": start_info["method"],
+    }
+    if app_ron_verify is not None:
+        restoration["app_ron_sha_match"] = app_ron_verify["app_ron_sha_match"]
+    check_restoration(restoration)
+
+    return {
+        "ok": True,
+        "unit": unit_service,
+        "events": events,
+        "stop": stop_info,
+        "start": start_info,
+        "restart_rc": start_info["restart_rc"],
+        "unit_recreated": start_info["recreated"],
+        "unit_method": start_info["method"],
+        "app_ron_restore": app_ron_restore,
+        "app_ron": app_ron_verify,
+        "app_ron_sha_match": app_ron_verify["app_ron_sha_match"] if app_ron_verify is not None else None,
+        "restoration": restoration,
+    }
+
+
 def no_duplicates(pairs):
     out = {}
     for k, v in pairs:
@@ -1494,7 +2713,27 @@ def main(argv=None):
     ar.add_argument("--kernel-before", required=True)
     ar.add_argument("--kernel-after", required=True)
     ar.add_argument("--sway-pids", default=None)
+    ar.add_argument("--app-ron-before-sha", default=None)
+    ar.add_argument("--app-ron-after-sha", default=None)
+    ar.add_argument("--app-ron", default=None, help="live app.ron path to hash as post-run SHA")
+    ar.add_argument("--restart-rc", type=int, default=None)
     ar.add_argument("--json", action="store_true", dest="as_json")
+    cu = sub.add_parser("capture-unit", help="capture live systemd --user unit spec JSON before stopping")
+    cu.add_argument("--unit", default=DEFAULT_AURORA_UNIT)
+    ba = sub.add_parser("backup-app-ron", help="seal immutable O_CREAT|O_EXCL backup of app.ron in durable storage")
+    ba.add_argument("--app-ron", required=True)
+    ba.add_argument("--backup", required=True)
+    ru = sub.add_parser(
+        "restore-unit",
+        help="stop Aurora -> restore app.ron exact bytes -> idempotent systemd-run recreate -> verify SHA-256",
+    )
+    ru.add_argument("--unit", default=DEFAULT_AURORA_UNIT)
+    ru.add_argument("--unit-spec", default=None, help="optional saved capture-unit JSON file")
+    ru.add_argument("--app-ron", default=None)
+    ru.add_argument("--app-ron-backup", default=None)
+    ru.add_argument("--app-ron-sha256", default=None)
+    ru.add_argument("--no-always-recreate", action="store_true")
+    ru.add_argument("--no-verify-active", action="store_true")
 
     a = cli.parse_args(argv)
     try:
@@ -1559,6 +2798,11 @@ def main(argv=None):
                 regular_bytes(a.sway_pids, MAX_JSON).decode("utf-8", errors="replace")
                 if a.sway_pids else None
             )
+            app_ron_after = a.app_ron_after_sha
+            if a.app_ron is not None:
+                require(app_ron_after is None, "cli.conflicting_app_ron_after")
+                target, st = _resolve_non_symlink_regular_file(a.app_ron, must_exist=True)
+                _, app_ron_after, _ = _read_pinned_regular_bytes(target, st)
             report = audit_s0_redlines(
                 load(a.before_identity),
                 load(a.after_identity),
@@ -1566,12 +2810,36 @@ def main(argv=None):
                 kernel_before_text=kb,
                 kernel_after_text=ka,
                 sway_pids_text=sp,
+                app_ron_before_sha256=a.app_ron_before_sha,
+                app_ron_after_sha256=app_ron_after,
+                restart_rc=a.restart_rc,
             )
             if a.as_json:
                 print(json.dumps(report, sort_keys=True))
             else:
                 print("\n".join(report["summary_lines"]))
             return 0 if report["all_ok"] else 2
+        if a.command == "capture-unit":
+            spec = capture_systemd_unit_spec(a.unit)
+            print(json.dumps(spec, sort_keys=True))
+            return 0
+        if a.command == "backup-app-ron":
+            info = seal_app_ron_backup(a.app_ron, a.backup)
+            print(json.dumps(info, sort_keys=True))
+            return 0
+        if a.command == "restore-unit":
+            spec = load(a.unit_spec) if a.unit_spec else None
+            outcome = restore_aurora_and_app_ron(
+                a.unit,
+                unit_spec=spec,
+                app_ron_path=a.app_ron,
+                app_ron_backup_path=a.app_ron_backup,
+                app_ron_baseline_sha256=a.app_ron_sha256,
+                always_recreate_transient=not a.no_always_recreate,
+                verify_active=not a.no_verify_active,
+            )
+            print(json.dumps(outcome, sort_keys=True))
+            return 0
         if a.command in ("backup-create", "backup-check", "validate"):
             plan = load(a.plan)
             inventory = load(a.inventory, MAX_INVENTORY_JSON)
