@@ -1,7 +1,7 @@
 //! Native counterpart of the shared Home footer material. No CPU readback,
 //! other-window capture, opaque replacement, or stale fallback texture.
 
-use super::home_scene_paint::{FOOTER_BLOCK, MAX_FOOTER_RADIUS, footer_blur_kernel};
+use super::home_scene_paint::{FOOTER_BLOCK, MAX_FOOTER_RADIUS, footer_blur_kernel, footer_source_blocks};
 use eframe::{
     egui_glow::CallbackFn,
     glow::{self, HasContext as _},
@@ -101,10 +101,11 @@ impl Region {
         {
             return None;
         }
-        // Only the footer and enough rows for the full Gaussian convolution
-        // plus bilinear edge sampling, never a full-screen readback.
-        let height = (v.height_px + (radius as i32 + 2) * b + b - 1) / b * b;
-        let height = height.min(h as i32);
+        // GL reads bottom-up, with the block grid aligned to the screen.
+        // Keep all source rows needed by the same Gaussian and bilinear plan.
+        let blocks = h as usize / FOOTER_BLOCK;
+        let source = footer_source_blocks(0..v.height_px as usize, blocks, radius as usize);
+        let height = (source.len() * FOOTER_BLOCK) as i32;
         Some(Self {
             width: w as i32,
             height,

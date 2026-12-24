@@ -165,6 +165,7 @@ fn footer_underlay_id(p: &Painter) -> egui::Id {
 }
 
 fn record_footer_underlay(p: &Painter, rect: Rect) {
+    if !p.is_visible() || p.opacity() < 0.999 { return; }
     let visible = rect.intersect(p.clip_rect());
     let pass = p.ctx().cumulative_pass_nr();
     let id = footer_underlay_id(p);
@@ -255,6 +256,21 @@ pub(crate) fn enqueue_software_footer(p: &Painter, bar: Rect) {
     p.add(egui::PaintCallback { rect: bar, callback: std::sync::Arc::new(HomeFooterBackdrop) });
 }
 
+fn footer_sample(pixel: usize, blocks: usize) -> (usize, usize, f32) {
+    let f = ((pixel as f32 + 0.5) / FOOTER_BLOCK as f32 - 0.5).clamp(0.0, (blocks - 1) as f32);
+    (f as usize, (f as usize + 1).min(blocks - 1), f.fract())
+}
+
+/// The globally aligned source blocks needed by an output span, including
+/// both bilinear neighbors and the full Gaussian support. Nonempty bounds.
+pub(crate) fn footer_source_blocks(
+    pixels: std::ops::Range<usize>, blocks: usize, radius: usize,
+) -> std::ops::Range<usize> {
+    let (first, _, _) = footer_sample(pixels.start, blocks);
+    let (_, last, _) = footer_sample(pixels.end - 1, blocks);
+    first.saturating_sub(radius)..(last + 1 + radius).min(blocks)
+}
+
 /// CSS blur(100px), separable Gaussian with 8px block averaging and linear
 /// sampling. Requires a caller-owned, composited same-frame surface.
 #[allow(dead_code, reason = "software compositor implementation")]
@@ -271,59 +287,61 @@ pub(crate) fn blur_footer(rgba: &mut [u8], width: usize, height: usize, rect: Re
     const B: usize = FOOTER_BLOCK;
     let (nw, nh) = (width.div_ceil(B), height.div_ceil(B));
     let Some((rad, kernel)) = footer_blur_kernel(dpr) else { return };
-    let mut grid = vec![[0.0; 3]; nw * nh];
-    for gy in 0..nh {
-        for gx in 0..nw {
+    let mx = footer_source_blocks(x0..x1, nw, 0);
+    let my = footer_source_blocks(y0..y1, nh, 0);
+    let sx = footer_source_blocks(x0..x1, nw, rad as usize);
+    let sy = footer_source_blocks(y0..y1, nh, rad as usize);
+    let raw = |x, y| (y - sy.start) * sx.len() + x - sx.start;
+    let intermediate = |x, y| (y - sy.start) * mx.len() + x - mx.start;
+    let output = |x, y| (y - my.start) * mx.len() + x - mx.start;
+
+    let mut grid = vec![[0.0; 3]; sx.len() * sy.len()];
+    for gy in sy.clone() {
+        for gx in sx.clone() {
             let (x, y) = (gx * B, gy * B);
-            let (ex, ey) = ((x+B).min(width), (y+B).min(height));
+            let (ex, ey) = ((x + B).min(width), (y + B).min(height));
             let mut rgb = [0.0; 3];
             for py in y..ey {
                 for px in x..ex {
                     let i = (py * width + px) * 4;
-                    for c in 0..3 { rgb[c] += rgba[i+c] as f32; }
+                    for c in 0..3 { rgb[c] += rgba[i + c] as f32; }
                 }
             }
-            grid[gy*nw+gx] = rgb.map(|v| v / ((ex-x)*(ey-y)) as f32);
+            grid[raw(gx, gy)] = rgb.map(|v| v / ((ex - x) * (ey - y)) as f32);
         }
     }
     let clamp = |i: usize, delta: isize, len: usize| (i as isize + delta).clamp(0, len as isize - 1) as usize;
-    let mut horizontal = vec![[0.0; 3]; nw*nh];
-    for y in 0..nh {
-        for x in 0..nw {
-            let dst = &mut horizontal[y*nw+x];
+    let mut horizontal = vec![[0.0; 3]; mx.len() * sy.len()];
+    for y in sy.clone() {
+        for x in mx.clone() {
+            let dst = &mut horizontal[intermediate(x, y)];
             for (k, w) in (-rad..=rad).zip(&kernel) {
-                let px = grid[y*nw+clamp(x,k,nw)];
+                let px = grid[raw(clamp(x, k, nw), y)];
                 for c in 0..3 { dst[c] += w * px[c]; }
             }
         }
     }
-    let sample = |p: usize, limit: usize| {
-        let f = ((p as f32 + 0.5) / B as f32 - 0.5).clamp(0.0, (limit - 1) as f32);
-        (f as usize, (f as usize + 1).min(limit - 1), f.fract())
-    };
-    let (gy0, _, _) = sample(y0, nh);
-    let (_, gy1, _) = sample(y1-1, nh);
-    let mut backdrop = vec![[0.0; 3]; (gy1-gy0+1)*nw];
-    for y in gy0..=gy1 {
-        for x in 0..nw {
-            let dst = &mut backdrop[(y-gy0)*nw+x];
-            for (k,w) in (-rad..=rad).zip(&kernel) {
-                let px = horizontal[clamp(y,k,nh)*nw+x];
+    let mut backdrop = vec![[0.0; 3]; mx.len() * my.len()];
+    for y in my.clone() {
+        for x in mx.clone() {
+            let dst = &mut backdrop[output(x, y)];
+            for (k, w) in (-rad..=rad).zip(&kernel) {
+                let px = horizontal[intermediate(x, clamp(y, k, nh))];
                 for c in 0..3 { dst[c] += w * px[c]; }
             }
         }
     }
-    let lerp = |a: f32, b: f32, f: f32| a + (b-a)*f;
+    let lerp = |a: f32, b: f32, f: f32| a + (b - a) * f;
     for py in y0..y1 {
-        let (a,b,fy) = sample(py,nh);
+        let (a, b, fy) = footer_sample(py, nh);
         for px in x0..x1 {
-            let (l,r,fx) = sample(px,nw);
-            let i = (py*width+px)*4;
-            let [tl,tr,bl,br] = [backdrop[(a-gy0)*nw+l], backdrop[(a-gy0)*nw+r],
-                backdrop[(b-gy0)*nw+l], backdrop[(b-gy0)*nw+r]];
+            let (l, r, fx) = footer_sample(px, nw);
+            let i = (py * width + px) * 4;
+            let [tl, tr, bl, br] = [backdrop[output(l, a)], backdrop[output(r, a)],
+                backdrop[output(l, b)], backdrop[output(r, b)]];
             for c in 0..3 {
-                let value: f32 = lerp(lerp(tl[c],tr[c],fx),lerp(bl[c],br[c],fx),fy);
-                rgba[i+c] = value.round().clamp(0.0,255.0) as u8;
+                let value: f32 = lerp(lerp(tl[c], tr[c], fx), lerp(bl[c], br[c], fx), fy);
+                rgba[i + c] = value.round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -383,6 +401,61 @@ mod tests {
         // Callers retain the original hit/content rectangle.
         assert_eq!(page.bottom(),120.0);
     }
+
+    #[test]
+    fn footer_block_span_matches_exact_blur_and_bilinear_support() {
+        let (rad, _) = footer_blur_kernel(1.42).unwrap();
+        assert_eq!(rad, 54);
+        assert_eq!(footer_source_blocks(1021..1080, 135, 0), 127..135);
+        assert_eq!(footer_source_blocks(1021..1080, 135, rad as usize), 73..135);
+        assert_eq!(footer_source_blocks(0..59, 135, rad as usize), 0..62);
+        assert_eq!(footer_source_blocks(0..1, 1, 96), 0..1);
+    }
+
+    #[test]
+    fn footer_local_blur_matches_full_surface_with_fractional_clip_and_odd_dimensions() {
+        let (w, h) = (145, 111);
+        let original: Vec<u8> = (0..w * h).flat_map(|i| {
+            [(i * 43 % 253) as u8, (i * 17 % 251) as u8, (i * 7 % 249) as u8, (i % 256) as u8]
+        }).collect();
+        let clip = Rect::from_min_max(pos2(60.6, 85.7), pos2(108.4, 111.0));
+        let mut full = original.clone();
+        let mut local = original.clone();
+        blur_footer(&mut full, w, h, Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32)), 0.125);
+        blur_footer(&mut local, w, h, clip, 0.125);
+        assert_ne!(local, original);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let want = if (61..108).contains(&x) && (86..111).contains(&y) { &full } else { &original };
+                assert_eq!(local[i..i + 4], want[i..i + 4], "pixel ({x},{y})");
+                assert_eq!(local[i + 3], original[i + 3], "alpha ({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_or_fading_painters_do_not_record_footer_underlays() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(220.0, 160.0));
+        let bar = screen.with_min_y(120.0);
+        let img = screen.with_min_y(100.0);
+        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(screen);
+            let mut hidden = p.clone();
+            hidden.set_invisible();
+            paint_store_underlay(&hidden, img);
+            assert!(!footer_underlay_present(&p, bar));
+            let mut fading = p.clone();
+            fading.set_opacity(0.5);
+            paint_news_art(&fading, img, TextureId::Managed(19), vec2(420.0, 100.0));
+            assert!(!footer_underlay_present(&p, bar));
+            paint_store_underlay(&p, img);
+            assert!(footer_underlay_present(&p, bar));
+        });
+        frame.textures_delta.clear();
+    }
+
 
     #[test]
     fn footer_qualification_is_bound_to_this_paint_pass_and_visible_art() {
