@@ -13,17 +13,35 @@ pub enum Block {
 }
 
 /// Plain text with tags removed and entities decoded.
+/// Unclosed or non-tag `<` sequences (e.g. `"HP < 50%"`) are preserved instead of truncating the rest of the text.
 pub fn text(s: &str) -> String {
-    let mut out = String::new();
-    let mut in_tag = false;
-    for c in s.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let after_lt = &rest[start + 1..];
+        let starts_tag = after_lt
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?'));
+        if !starts_tag {
+            out.push('<');
+            rest = after_lt;
+            continue;
         }
+        let Some(end) = after_lt.find('>') else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        if after_lt[..end].contains('<') {
+            out.push('<');
+            rest = after_lt;
+            continue;
+        }
+        rest = &after_lt[end + 1..];
     }
+    out.push_str(rest);
     decode(&out)
         .chars()
         .filter(|c| !matches!(c, '\u{200B}'..='\u{200F}' | '\u{FEFF}' | '\u{2028}' | '\u{2029}') && !c.is_control() || *c == ' ' || *c == '\n')
@@ -87,9 +105,24 @@ fn decode(s: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn attr(tag: &str, name: &str) -> Option<String> {
-    let i = tag.find(&format!("{name}=\""))? + name.len() + 2;
-    let rest = &tag[i..];
-    Some(rest[..rest.find('"')?].to_string())
+    let lower = tag.to_ascii_lowercase();
+    let needle = name.to_ascii_lowercase();
+    let mut offset = 0;
+    while let Some(pos) = lower[offset..].find(&needle) {
+        let start = offset + pos;
+        let boundary_ok = start == 0 || lower.as_bytes()[start - 1].is_ascii_whitespace();
+        let after = start + needle.len();
+        if boundary_ok && let Some(rest) = tag[after..].strip_prefix('=') {
+            if let Some(inner) = rest.strip_prefix('"') {
+                return Some(inner[..inner.find('"')?].to_string());
+            }
+            if let Some(inner) = rest.strip_prefix('\'') {
+                return Some(inner[..inner.find('\'')?].to_string());
+            }
+        }
+        offset = after;
+    }
+    None
 }
 
 pub fn valid_http_url(raw: &str) -> Option<String> {
@@ -276,5 +309,13 @@ mod tests {
                 Block::Paragraph(vec![("普通段落 HP < 50%".into(), false)]),
             ]
         );
+    }
+
+    #[test]
+    fn text_preserves_unclosed_angle_bracket_and_img_respects_attribute_boundaries() {
+        assert_eq!(text("HP < 50% &amp; <b>safe</b>"), "HP < 50% & safe");
+        assert_eq!(text("<unclosed"), "<unclosed");
+        let blocks = parse(r#"<IMG DATA-SRC="https://wrong.example/x.png" SRC='https://ok.example/y.png' />"#);
+        assert_eq!(blocks, vec![Block::Image("https://ok.example/y.png".into())]);
     }
 }

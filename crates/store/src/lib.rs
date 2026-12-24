@@ -48,7 +48,7 @@ pub struct Price {
 impl Price {
     /// Like Steam writes it: "$19.99", "4 480₸", "1 999 ₽"…
     pub fn format(cents: u64, currency: &str) -> String {
-        model::format_price(cents as i64, currency)
+        model::format_price(i64::try_from(cents).unwrap_or(i64::MAX), currency)
     }
     pub fn label(&self) -> String {
         match self.final_ {
@@ -205,8 +205,16 @@ impl StoreClient {
         Self { transport: self.transport.clone(), country: country.to_lowercase(), language: language.into() }
     }
 
-    async fn get<T: for<'de> Deserialize<'de>>(&self, url: &str) -> Result<T> {
-        Ok(self.http()?.get(url).send().await?.error_for_status()?.json().await?)
+    async fn get_locale<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T> {
+        Ok(self
+            .http()?
+            .get(format!("{BASE}/{path}"))
+            .query(&[("cc", self.country.as_str()), ("l", self.language.as_str())])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
     }
 
     /// JSON through the disk cache ([`disk`]): an answer saved less than
@@ -231,37 +239,25 @@ impl StoreClient {
 
     /// Store front page: spotlight items plus the standard rows.
     pub async fn front(&self) -> Result<(Vec<Item>, Vec<Section>)> {
-        let q = format!("cc={}&l={}", self.country, self.language);
-        let featured: RawFeatured = self.get(&format!("{BASE}/featured?{q}")).await?;
-        let mut spotlight: Vec<Item> = featured
-            .large_capsules
-            .into_iter()
-            .chain(featured.featured_win)
-            .filter(|i| i.kind == 0)
-            .map(Item::from)
-            .collect();
-        dedup(&mut spotlight);
-
-        let cats: HashMap<String, serde_json::Value> = self.get(&format!("{BASE}/featuredcategories?{q}")).await?;
-        let mut sections = Vec::new();
-        for key in ["specials", "top_sellers", "new_releases", "coming_soon"] {
-            let Some(v) = cats.get(key) else { continue };
-            let Ok(cat) = serde_json::from_value::<RawCategory>(v.clone()) else { continue };
-            let mut items: Vec<Item> = cat.items.into_iter().filter(|i| i.kind == 0).map(Item::from).collect();
-            dedup(&mut items);
-            if !items.is_empty() {
-                sections.push(Section { id: key.into(), title: cat.name, items });
-            }
-        }
-        Ok((spotlight, sections))
+        let featured: RawFeatured = self.get_locale("featured").await?;
+        let cats: HashMap<String, serde_json::Value> = self.get_locale("featuredcategories").await?;
+        Ok(parse_front(featured, &cats))
     }
 
     /// Everything by one developer or publisher (`kind` is "developer" or
     /// "publisher"), like the store's developer and publisher pages.
     pub async fn creator(&self, kind: &str, name: &str) -> Result<Vec<Item>> {
+        let Some(kind) = sanitize_creator_kind(kind) else {
+            return Ok(Vec::new());
+        };
+        let Some(name) = sanitize_search_term(name) else {
+            return Ok(Vec::new());
+        };
+        const CREATOR_PAGE_SIZE: u32 = 50;
         let mut ids: Vec<AppId> = Vec::new();
         // Steam's search pages give 50 at a time; a few pages covers almost anyone.
         for page in 0..4u32 {
+            let start = page.saturating_mul(CREATOR_PAGE_SIZE);
             let resp: serde_json::Value = self
                 .http()?
                 .get("https://store.steampowered.com/search/results/")
@@ -269,8 +265,8 @@ impl StoreClient {
                     (kind, name),
                     ("json", "1"),
                     ("infinite", "1"),
-                    ("start", &(page * 50).to_string()),
-                    ("count", "50"),
+                    ("start", &start.to_string()),
+                    ("count", &CREATOR_PAGE_SIZE.to_string()),
                     ("cc", &self.country),
                     ("l", &self.language),
                 ])
@@ -279,19 +275,8 @@ impl StoreClient {
                 .error_for_status()?
                 .json()
                 .await?;
-            let html = resp.get("results_html").and_then(|h| h.as_str()).unwrap_or_default();
-            let before = ids.len();
-            for part in html.split("data-ds-appid=\"").skip(1) {
-                // Bundles list several ids ("10,20"); the first is the main app.
-                let first = part.split(['"', ',']).next().unwrap_or_default();
-                if let Ok(id) = first.parse::<AppId>() {
-                    if !ids.contains(&id) {
-                        ids.push(id);
-                    }
-                }
-            }
-            let total = resp.get("total_count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            if ids.len() == before || ids.len() >= total {
+            let (added, total) = parse_creator_page(&resp, &mut ids);
+            if added == 0 || total.is_some_and(|t| ids.len() >= t) {
                 break;
             }
         }
@@ -305,6 +290,9 @@ impl StoreClient {
     }
 
     pub async fn search(&self, term: &str) -> Result<Vec<Item>> {
+        let Some(term) = sanitize_search_term(term) else {
+            return Ok(Vec::new());
+        };
         let resp: RawSearch = self
             .http()?
             .get(format!("{BASE}/storesearch/"))
@@ -314,27 +302,7 @@ impl StoreClient {
             .error_for_status()?
             .json()
             .await?;
-        Ok(resp
-            .items
-            .into_iter()
-            .filter(|i| i.kind == "app")
-            .map(|i| Item {
-                app_id: i.id,
-                header: model::art::header(i.id),
-                large: None,
-                name: i.name,
-                windows: i.platforms.windows,
-                price: i
-                    .price
-                    .map(|p| Price {
-                        discount: discount(p.initial, p.final_),
-                        initial: Some(p.initial),
-                        final_: Some(p.final_),
-                        currency: p.currency,
-                    })
-                    .unwrap_or_default(),
-            })
-            .collect())
+        Ok(parse_search_items(resp))
     }
 
     pub async fn details(&self, id: AppId) -> Result<Details> {
@@ -347,8 +315,14 @@ impl StoreClient {
     }
 
     async fn details_with_cache(&self, id: AppId, max_age: std::time::Duration) -> Result<Details> {
-        let url = format!("{BASE}/appdetails?appids={id}&cc={}&l={}", self.country, self.language);
-        let mut raw: HashMap<String, RawEnvelope> = self.cached_json(self.http()?.get(&url), max_age).await?;
+        if id == 0 {
+            return Err(Error::NotFound(0));
+        }
+        let req = self
+            .http()?
+            .get(format!("{BASE}/appdetails"))
+            .query(&[("appids", id.to_string()), ("cc", self.country.clone()), ("l", self.language.clone())]);
+        let mut raw: HashMap<String, RawEnvelope> = self.cached_json(req, max_age).await?;
         let d = raw.remove(&id.to_string()).filter(|e| e.success).and_then(|e| e.data).ok_or(Error::NotFound(id))?;
         let (min, rec) = match d.pc_requirements {
             serde_json::Value::Object(m) => (
@@ -378,7 +352,7 @@ impl StoreClient {
             price: d.price_overview.map(|p| Price {
                 initial: Some(p.initial),
                 final_: Some(p.final_),
-                discount: p.discount_percent,
+                discount: p.discount_percent.min(100),
                 currency: p.currency,
             }),
             screenshots: d
@@ -485,13 +459,117 @@ fn requirements(src: &str) -> Vec<html::Block> {
     blocks
 }
 
+fn sanitize_search_term(term: &str) -> Option<&str> {
+    let trimmed = term.trim();
+    if trimmed.is_empty() || trimmed.chars().all(|c| c.is_control() || c.is_whitespace()) {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn sanitize_creator_kind(kind: &str) -> Option<&'static str> {
+    let trimmed = kind.trim();
+    if trimmed.eq_ignore_ascii_case("developer") {
+        Some("developer")
+    } else if trimmed.eq_ignore_ascii_case("publisher") {
+        Some("publisher")
+    } else {
+        None
+    }
+}
+
+fn parse_front(featured: RawFeatured, cats: &HashMap<String, serde_json::Value>) -> (Vec<Item>, Vec<Section>) {
+    let mut spotlight: Vec<Item> = featured
+        .large_capsules
+        .into_iter()
+        .chain(featured.featured_win)
+        .filter(|i| i.kind == 0 && i.id != 0)
+        .map(Item::from)
+        .collect();
+    dedup(&mut spotlight);
+
+    let mut sections = Vec::new();
+    for key in ["specials", "top_sellers", "new_releases", "coming_soon"] {
+        let Some(v) = cats.get(key) else { continue };
+        let Ok(cat) = serde_json::from_value::<RawCategory>(v.clone()) else { continue };
+        let mut items: Vec<Item> = cat
+            .items
+            .into_iter()
+            .filter(|i| i.kind == 0 && i.id != 0)
+            .map(Item::from)
+            .collect();
+        dedup(&mut items);
+        if !items.is_empty() {
+            sections.push(Section { id: key.into(), title: cat.name, items });
+        }
+    }
+    (spotlight, sections)
+}
+
+fn parse_search_items(resp: RawSearch) -> Vec<Item> {
+    let mut items: Vec<Item> = resp
+        .items
+        .into_iter()
+        .filter(|i| i.kind.eq_ignore_ascii_case("app") && i.id != 0)
+        .map(|i| Item {
+            app_id: i.id,
+            header: model::art::header(i.id),
+            large: None,
+            name: i.name,
+            windows: i.platforms.windows,
+            price: i
+                .price
+                .map(|p| Price {
+                    discount: discount(p.initial, p.final_),
+                    initial: Some(p.initial),
+                    final_: Some(p.final_),
+                    currency: p.currency,
+                })
+                .unwrap_or_default(),
+        })
+        .collect();
+    dedup(&mut items);
+    items
+}
+
+fn parse_creator_page(resp: &serde_json::Value, ids: &mut Vec<AppId>) -> (usize, Option<usize>) {
+    let html = resp.get("results_html").and_then(|h| h.as_str()).unwrap_or_default();
+    let before = ids.len();
+    for part in html.split("data-ds-appid=\"").skip(1) {
+        // Require a closing quote so truncated HTML at EOF never parses a partial app ID.
+        let Some((attr_val, _)) = part.split_once('"') else {
+            continue;
+        };
+        // Bundles list several ids ("10,20"); the first non-zero valid app id is the main app.
+        let first = attr_val.split(',').next().unwrap_or_default().trim();
+        if let Ok(id) = first.parse::<AppId>()
+            && id != 0
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    let total = resp.get("total_count").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+    });
+    (ids.len().saturating_sub(before), total)
+}
+
 fn dedup(items: &mut Vec<Item>) {
     let mut seen = std::collections::HashSet::new();
     items.retain(|i| seen.insert(i.app_id));
 }
 
 fn discount(initial: u64, final_: u64) -> u8 {
-    if initial == 0 || final_ >= initial { 0 } else { (100 - final_ * 100 / initial) as u8 }
+    if initial == 0 || final_ >= initial {
+        0
+    } else {
+        let saved = u128::from(initial - final_);
+        ((saved * 100) / u128::from(initial)).min(100) as u8
+    }
 }
 
 /// Store page URL, used for checkout in the browser.
@@ -676,7 +754,7 @@ impl From<RawItem> for Item {
             price: Price {
                 initial: i.original_price,
                 final_: i.final_price,
-                discount: i.discount_percent,
+                discount: i.discount_percent.min(100),
                 currency: i.currency,
             },
         }
@@ -723,11 +801,22 @@ struct RawPlatforms {
     linux: bool,
 }
 
+fn opt_raw_details<'de, D>(d: D) -> std::result::Result<Option<RawDetails>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(d)?;
+    if !val.is_object() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_value::<RawDetails>(val).ok())
+}
+
 #[derive(Deserialize)]
 struct RawEnvelope {
     #[serde(default, deserialize_with = "null_default")]
     success: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_raw_details")]
     data: Option<RawDetails>,
 }
 
@@ -1077,5 +1166,143 @@ mod tests {
         assert_eq!(sp.initial, 499);
         assert_eq!(sp.final_, 374);
         assert!(!search.items[0].platforms.windows);
+    }
+
+    #[test]
+    fn discount_and_price_format_handle_overflow_bounds() {
+        assert_eq!(super::discount(u64::MAX, u64::MAX - 1), 0);
+        assert_eq!(super::discount(u64::MAX, 0), 100);
+        assert_eq!(super::discount(1000, 1500), 0);
+        assert_eq!(super::discount(0, 500), 0);
+        // Huge cents must not wrap negative when formatted.
+        let formatted = super::Price::format(u64::MAX, "USD");
+        assert!(!formatted.contains('-'), "price format wrapped negative: {formatted}");
+    }
+
+    #[test]
+    fn search_and_front_parsing_filter_malformed_and_duplicate_entries() {
+        let raw_search: super::RawSearch = serde_json::from_str(
+            r#"{
+                "items": [
+                    {"type": "app", "id": 0, "name": "Zero"},
+                    {"type": "app", "id": "bad", "name": "BadId"},
+                    {"type": "bundle", "id": 100, "name": "Bundle"},
+                    {"type": "APP", "id": 440, "name": "TF2", "price": {"currency": "USD", "initial": 18446744073709551615, "final": 9223372036854775807}},
+                    {"type": "app", "id": 440, "name": "TF2 Dup"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let items = super::parse_search_items(raw_search);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].app_id, 440);
+        assert_eq!(items[0].price.discount, 50);
+
+        let featured: super::RawFeatured = serde_json::from_str(
+            r#"{
+                "large_capsules": [
+                    {"id": 0, "type": 0, "name": "Missing"},
+                    {"id": 620, "type": 0, "name": "Portal 2", "discount_percent": 250}
+                ],
+                "featured_win": [
+                    {"id": 620, "type": 0, "name": "Portal 2 Dup"},
+                    {"id": 570, "type": 1, "name": "NotAnApp"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut cats = std::collections::HashMap::new();
+        cats.insert("specials".into(), serde_json::json!("malformed-not-object"));
+        cats.insert("top_sellers".into(), serde_json::Value::Null);
+        cats.insert(
+            "new_releases".into(),
+            serde_json::json!({
+                "name": "New Releases",
+                "items": [
+                    {"id": 0, "type": 0, "name": "Zero"},
+                    {"id": 730, "type": 0, "name": "CS2"}
+                ]
+            }),
+        );
+        let (spotlight, sections) = super::parse_front(featured, &cats);
+        assert_eq!(spotlight.len(), 1);
+        assert_eq!(spotlight[0].app_id, 620);
+        assert_eq!(spotlight[0].price.discount, 100);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].id, "new_releases");
+        assert_eq!(sections[0].items.len(), 1);
+        assert_eq!(sections[0].items[0].app_id, 730);
+    }
+
+    #[test]
+    fn creator_html_parser_handles_partial_truncated_and_string_totals() {
+        let mut ids = Vec::new();
+        let page1 = serde_json::json!({
+            "results_html": concat!(
+                r#"<a data-ds-appid="0">zero</a>"#,
+                r#"<a data-ds-appid=" 440,570 ">bundle</a>"#,
+                r#"<a data-ds-appid="440">dup</a>"#,
+                r#"<a data-ds-appid="620">portal</a>"#,
+                r#"<a data-ds-appid="1942"# // truncated mid-attribute at EOF
+            ),
+            "total_count": "12"
+        });
+        let (added, total) = super::parse_creator_page(&page1, &mut ids);
+        assert_eq!(added, 2);
+        assert_eq!(total, Some(12));
+        assert_eq!(ids, vec![440, 620]);
+
+        // Malformed/empty JSON page adds nothing and yields total None.
+        let empty = serde_json::json!({"results_html": null, "total_count": null});
+        let (added2, total2) = super::parse_creator_page(&empty, &mut ids);
+        assert_eq!(added2, 0);
+        assert_eq!(total2, None);
+    }
+
+    #[test]
+    fn appdetails_envelope_tolerates_non_object_data_array() {
+        let raw: std::collections::HashMap<String, super::RawEnvelope> =
+            serde_json::from_str(r#"{"440":{"success":true,"data":[]}}"#).unwrap();
+        assert!(raw["440"].success);
+        assert!(raw["440"].data.is_none());
+    }
+
+    #[tokio::test]
+    async fn empty_whitespace_and_zero_boundaries_short_circuit_without_http() {
+        let offline = super::StoreClient { transport: None, country: "us".into(), language: "english".into() };
+
+        // Empty / whitespace / control-only search terms return empty without touching HTTP.
+        assert!(offline.search("").await.unwrap().is_empty());
+        assert!(offline.search("   \t\r\n  ").await.unwrap().is_empty());
+        assert!(offline.search("\u{0000}\u{0007}").await.unwrap().is_empty());
+        // Non-empty search DOES hit transport and fails with OfflinePreview.
+        assert!(matches!(offline.search("portal").await, Err(super::Error::OfflinePreview)));
+
+        // Creator boundaries.
+        assert!(offline.creator("developer", "").await.unwrap().is_empty());
+        assert!(offline.creator("publisher", "   ").await.unwrap().is_empty());
+        assert!(offline.creator("arbitrary_param", "Valve").await.unwrap().is_empty());
+        assert!(matches!(offline.creator("developer", "Valve").await, Err(super::Error::OfflinePreview)));
+
+        // Query / browse / packages / events / news / points / details zero boundaries.
+        assert_eq!(offline.query(&super::query::Filters::default(), 0, 0).await.unwrap().1, 0);
+        assert!(offline.items(&[]).await.unwrap().is_empty());
+        assert!(offline.items(&[0, 0]).await.unwrap().is_empty());
+        assert!(offline.packages(&[]).await.unwrap().is_empty());
+        assert!(offline.packages(&[0]).await.unwrap().is_empty());
+        assert!(offline.browse(&[]).await.unwrap().is_empty());
+        assert!(offline.browse(&[0]).await.unwrap().is_empty());
+        assert!(offline.news(440, 0).await.unwrap().is_empty());
+        assert!(offline.news(0, 10).await.unwrap().is_empty());
+        assert!(offline.events(440, 0).await.unwrap().is_empty());
+        assert!(offline.events(0, 10).await.unwrap().is_empty());
+        assert_eq!(offline.current_players(0).await.unwrap(), None);
+        assert!(offline.workshop_details(&[]).await.unwrap().is_empty());
+        assert!(offline.workshop_details(&[0]).await.unwrap().is_empty());
+        assert_eq!(offline.reward_items(&[], &[], None, 0).await.unwrap(), super::points::RewardPage::default());
+        assert!(matches!(offline.details(0).await, Err(super::Error::NotFound(0))));
+        assert_eq!(offline.profile_country(0).await.unwrap(), None);
+        assert_eq!(offline.base_price(0, "us").await.unwrap(), None);
+        assert_eq!(offline.base_price(440, "   ").await.unwrap(), None);
     }
 }

@@ -265,9 +265,28 @@ const MAX_OPERATIONS: u64 = 2_000_000;
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const MAX_SCRIPT_BYTES: u64 = 512 * 1024;
 
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn read_bounded_string(path: &Path, max_bytes: u64, what: &str) -> Result<String, Error> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(|e| Error::Io(path.to_path_buf(), e))?;
+    let meta = file.metadata().map_err(|e| Error::Io(path.to_path_buf(), e))?;
+    if !meta.is_file() {
+        return Err(Error::Manifest(format!("{what} must be a regular file")));
+    }
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
@@ -276,6 +295,14 @@ fn read_bounded_string(path: &Path, max_bytes: u64, what: &str) -> Result<String
         return Err(Error::Manifest(format!("{what} exceeds {} KiB limit", max_bytes / 1024)));
     }
     String::from_utf8(buf).map_err(|e| Error::Manifest(format!("{what} is not valid UTF-8: {e}")))
+}
+
+fn resolve_plugin_dir(dir: &Path) -> Result<PathBuf, Error> {
+    let dir_meta = std::fs::symlink_metadata(dir).map_err(|e| Error::Io(dir.to_path_buf(), e))?;
+    if is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+        return Err(Error::Manifest("plugin folder must not use symlinks or reparse points".into()));
+    }
+    std::fs::canonicalize(dir).map_err(|e| Error::Io(dir.to_path_buf(), e))
 }
 
 fn resolve_main_path(dir: &Path, main: &str) -> Result<(PathBuf, PathBuf), Error> {
@@ -294,13 +321,13 @@ fn resolve_main_path(dir: &Path, main: &str) -> Result<(PathBuf, PathBuf), Error
             return Err(Error::Manifest("invalid main script path".into()));
         }
     }
-    let canon_dir = std::fs::canonicalize(dir).map_err(|e| Error::Io(dir.to_path_buf(), e))?;
+    let canon_dir = resolve_plugin_dir(dir)?;
     let mut cur = canon_dir.clone();
     for seg in &parts {
         cur.push(seg);
         let meta = std::fs::symlink_metadata(&cur).map_err(|e| Error::Io(cur.clone(), e))?;
-        if meta.file_type().is_symlink() {
-            return Err(Error::Manifest("main script path must not use symlinks".into()));
+        if is_symlink_or_reparse(&meta) {
+            return Err(Error::Manifest("main script path must not use symlinks or reparse points".into()));
         }
     }
     let canon_file = std::fs::canonicalize(&cur).map_err(|e| Error::Io(cur, e))?;
@@ -312,13 +339,22 @@ fn resolve_main_path(dir: &Path, main: &str) -> Result<(PathBuf, PathBuf), Error
 
 impl Plugin {
     pub fn load(dir: &Path) -> Result<Plugin, Error> {
-        let manifest_path = dir.join("plugin.toml");
-        let text = read_bounded_string(&manifest_path, MAX_MANIFEST_BYTES, "plugin.toml")?;
+        let canon_dir = resolve_plugin_dir(dir)?;
+        let manifest_path = canon_dir.join("plugin.toml");
+        let manifest_meta = std::fs::symlink_metadata(&manifest_path).map_err(|e| Error::Io(manifest_path.clone(), e))?;
+        if is_symlink_or_reparse(&manifest_meta) || !manifest_meta.is_file() {
+            return Err(Error::Manifest("plugin.toml must not use symlinks or reparse points".into()));
+        }
+        let canon_manifest = std::fs::canonicalize(&manifest_path).map_err(|e| Error::Io(manifest_path.clone(), e))?;
+        if !canon_manifest.starts_with(&canon_dir) || !canon_manifest.is_file() {
+            return Err(Error::Manifest("plugin.toml must be a file inside plugin folder".into()));
+        }
+        let text = read_bounded_string(&canon_manifest, MAX_MANIFEST_BYTES, "plugin.toml")?;
         let raw: RawManifest = toml::from_str(&text).map_err(|e| Error::Manifest(e.to_string()))?;
         if raw.id.is_empty() || !raw.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
             return Err(Error::Manifest("id must be letters, digits, '-' or '_'".into()));
         }
-        let (canon_dir, _) = resolve_main_path(dir, &raw.main)?;
+        let (canon_dir, _) = resolve_main_path(&canon_dir, &raw.main)?;
         let mut permissions = Vec::new();
         for p in &raw.permissions {
             permissions.push(Permission::parse(p).ok_or_else(|| Error::Manifest(format!("unknown permission '{p}'")))?);
@@ -520,6 +556,27 @@ fn widgets_bounded(d: Dynamic, depth: usize, budget: &mut usize) -> Vec<Widget> 
     out
 }
 
+fn sanitize_progress(value: Option<&Dynamic>) -> f32 {
+    let Some(v) = value else {
+        return 0.0;
+    };
+    let num = v.as_float().ok().or_else(|| v.as_int().ok().map(|i| i as f64));
+    match num {
+        Some(f) if f.is_finite() => {
+            let clamped = (f.clamp(0.0, 1.0) as f32).clamp(0.0, 1.0);
+            if clamped == 0.0 { 0.0 } else { clamped }
+        }
+        _ => 0.0,
+    }
+}
+
+fn sanitize_app_id(value: Option<&Dynamic>) -> u32 {
+    value
+        .and_then(|v| v.as_int().ok())
+        .and_then(|id| u32::try_from(id).ok())
+        .unwrap_or(0)
+}
+
 fn widget(d: Dynamic, depth: usize, budget: &mut usize) -> Option<Widget> {
     if *budget == 0 {
         return None;
@@ -538,8 +595,8 @@ fn widget(d: Dynamic, depth: usize, budget: &mut usize) -> Option<Widget> {
         "button" => Widget::Button { id: s("id"), text: s("text") },
         "stat" => Widget::Stat { label: s("label"), value: s("value") },
         "separator" => Widget::Separator,
-        "progress" => Widget::Progress(m.get("value").and_then(|v| v.as_float().ok()).unwrap_or(0.0).clamp(0.0, 1.0) as f32),
-        "game" => Widget::Game(m.get("app_id").and_then(|v| v.as_int().ok()).unwrap_or(0) as u32),
+        "progress" => Widget::Progress(sanitize_progress(m.get("value"))),
+        "game" => Widget::Game(sanitize_app_id(m.get("app_id"))),
         "row" => Widget::Row(m.get("items").cloned().map(|v| widgets_bounded(v, depth + 1, budget)).unwrap_or_default()),
         _ => {
             *budget += 1;
@@ -567,7 +624,11 @@ fn sandboxed_engine(host: Arc<Mutex<Host>>) -> Engine {
     let h = host.clone();
     e.register_fn("log", move |s: &str| h.lock().unwrap().log(s.to_string()));
     e.register_fn("now", || {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(0)
     });
 
     let h = host.clone();
@@ -620,7 +681,7 @@ fn sandboxed_engine(host: Arc<Mutex<Host>>) -> Engine {
                     ("app_id", (*id as i64).into()),
                     ("name", name.clone().into()),
                     ("installed", (*installed).into()),
-                    ("playtime_minutes", (*minutes as i64).into()),
+                    ("playtime_minutes", i64::try_from(*minutes).unwrap_or(i64::MAX).into()),
                 ])
                 .into()
             })
@@ -720,7 +781,7 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
 pub fn install_examples(dir: &Path) {
     for (id, manifest, script) in EXAMPLES {
         let d = dir.join(id);
-        if d.exists() {
+        if d.symlink_metadata().is_ok() {
             continue;
         }
         if std::fs::create_dir_all(&d).is_ok() {
@@ -941,5 +1002,182 @@ mod tests {
         p.start(&BTreeSet::from([Permission::Notifications]), Default::default());
         p.click("test");
         assert_eq!(p.drain().len(), 32, "outbox must cap at 32 items");
+    }
+
+    #[test]
+    fn progress_widget_sanitizes_nan_inf_and_out_of_range_values() {
+        let mut p = plugin(
+            "id = \"prog\"\nname = \"Prog\"\n[page]\ntitle = \"Prog\"\n",
+            r#"
+            fn page() {
+                [
+                    #{ type: "progress", value: 0.0 / 0.0 },
+                    #{ type: "progress", value: 1.0 / 0.0 },
+                    #{ type: "progress", value: -1.0 / 0.0 },
+                    #{ type: "progress", value: -0.0 },
+                    #{ type: "progress", value: -2.5 },
+                    #{ type: "progress", value: 0.0 },
+                    #{ type: "progress", value: 0.42 },
+                    #{ type: "progress", value: 1.0 },
+                    #{ type: "progress", value: 3.5 },
+                    #{ type: "progress", value: 1 },
+                    #{ type: "progress", value: -7 },
+                    #{ type: "progress", value: "bad" },
+                    #{ type: "progress" },
+                ]
+            }
+            "#,
+        );
+        p.start(&BTreeSet::new(), Default::default());
+        assert!(p.error.is_none(), "unexpected script error: {:?}", p.error);
+        let ws = p.page();
+        let expected = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.42, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+        assert_eq!(ws.len(), expected.len());
+        for (idx, (w, exp)) in ws.iter().zip(expected).enumerate() {
+            match *w {
+                Widget::Progress(v) => {
+                    assert!(v.is_finite(), "case {idx}: progress {v} must be finite");
+                    assert!((0.0..=1.0).contains(&v), "case {idx}: progress {v} out of [0.0, 1.0]");
+                    assert!(!v.is_sign_negative(), "case {idx}: progress must not be -0.0");
+                    assert!((v - exp).abs() < 1e-6, "case {idx}: expected {exp}, got {v}");
+                }
+                ref other => panic!("case {idx}: expected Widget::Progress, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn game_widget_guards_negative_and_overflowing_app_ids() {
+        let mut p = plugin(
+            "id = \"gameid\"\nname = \"GameId\"\n[page]\ntitle = \"GameId\"\n",
+            r#"
+            fn page() {
+                [
+                    #{ type: "game", app_id: -1 },
+                    #{ type: "game", app_id: -440 },
+                    #{ type: "game", app_id: -9223372036854775807 - 1 },
+                    #{ type: "game", app_id: 0 },
+                    #{ type: "game", app_id: 440 },
+                    #{ type: "game", app_id: 4294967295 },
+                    #{ type: "game", app_id: 4294967296 },
+                    #{ type: "game", app_id: 4294967736 },
+                    #{ type: "game", app_id: 9223372036854775807 },
+                    #{ type: "game", app_id: "440" },
+                    #{ type: "game" },
+                ]
+            }
+            "#,
+        );
+        p.start(&BTreeSet::new(), Default::default());
+        assert!(p.error.is_none(), "unexpected script error: {:?}", p.error);
+        let ws = p.page();
+        assert_eq!(
+            ws,
+            vec![
+                Widget::Game(0),
+                Widget::Game(0),
+                Widget::Game(0),
+                Widget::Game(0),
+                Widget::Game(440),
+                Widget::Game(u32::MAX),
+                Widget::Game(0),
+                Widget::Game(0),
+                Widget::Game(0),
+                Widget::Game(0),
+                Widget::Game(0),
+            ]
+        );
+    }
+
+    #[test]
+    fn library_snapshot_saturates_huge_playtime_without_negative_wrap() {
+        let mut p = plugin(
+            "id = \"libcap\"\nname = \"LibCap\"\npermissions = [\"library.read\"]\n[page]\ntitle = \"LibCap\"\n",
+            r#"fn page() { let mins = library()[0].playtime_minutes; [#{ type: "text", text: "" + (mins > 0) }] }"#,
+        );
+        p.start(&BTreeSet::from([Permission::LibraryRead]), Default::default());
+        p.set_snapshot(Snapshot {
+            me: None,
+            friends: Vec::new(),
+            library: vec![(440, "TF2".into(), true, u64::MAX)],
+        });
+        assert_eq!(p.page(), vec![Widget::Text("true".into())]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reparse_point_junction_traversal_is_rejected() {
+        fn make_junction(link: &Path, target: &Path) {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .expect("run cmd mklink /J");
+            assert!(
+                status.status.success(),
+                "mklink /J failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&status.stdout),
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+
+        let base = std::env::temp_dir().join(format!("sir-plugin-reparse-{}", rand_id()));
+        let outside = base.join("outside");
+        let plug_out = base.join("plug-out");
+        let plug_in = base.join("plug-in");
+        let plug_in_real = plug_in.join("real");
+        let plug_toctou = base.join("plug-toctou");
+        let plug_toctou_sub = plug_toctou.join("sub");
+        let plug_target = base.join("plug-target");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&plug_out).unwrap();
+        std::fs::create_dir_all(&plug_in_real).unwrap();
+        std::fs::create_dir_all(&plug_toctou_sub).unwrap();
+        std::fs::create_dir_all(&plug_target).unwrap();
+
+        std::fs::write(outside.join("secret.rhai"), "fn on_load() { log(\"escaped\"); }").unwrap();
+        std::fs::write(plug_in_real.join("main.rhai"), "fn on_load() { log(\"inside\"); }").unwrap();
+        std::fs::write(plug_target.join("plugin.toml"), "id = \"tgt\"\nname = \"Tgt\"\n").unwrap();
+        std::fs::write(plug_target.join("main.rhai"), "fn on_load() { log(\"target\"); }").unwrap();
+
+        // 1. Junction escaping outside the plugin folder
+        let junc_out = plug_out.join("sub");
+        make_junction(&junc_out, &outside);
+        std::fs::write(plug_out.join("plugin.toml"), "id = \"jout\"\nname = \"JOut\"\nmain = \"sub/secret.rhai\"\n").unwrap();
+        let meta_junc = std::fs::symlink_metadata(&junc_out).unwrap();
+        assert!(is_symlink_or_reparse(&meta_junc), "Windows junction must trigger FILE_ATTRIBUTE_REPARSE_POINT");
+        let err_out = Plugin::load(&plug_out).err().expect("escaping junction must fail");
+        assert!(err_out.to_string().contains("reparse"), "unexpected error: {err_out}");
+
+        // 2. Intra-folder junction (canonicalize stays inside plugin dir, so only reparse-point check catches it)
+        let junc_in = plug_in.join("alias");
+        make_junction(&junc_in, &plug_in_real);
+        std::fs::write(plug_in.join("plugin.toml"), "id = \"jin\"\nname = \"JIn\"\nmain = \"alias/main.rhai\"\n").unwrap();
+        let err_in = Plugin::load(&plug_in).err().expect("intra-folder junction must fail");
+        assert!(err_in.to_string().contains("reparse"), "unexpected error: {err_in}");
+
+        // 3. TOCTOU directory-to-junction swap between load() and start()
+        std::fs::write(plug_toctou.join("plugin.toml"), "id = \"jtc\"\nname = \"JTC\"\nmain = \"sub/secret.rhai\"\n").unwrap();
+        std::fs::write(plug_toctou_sub.join("secret.rhai"), "fn on_load() { log(\"legit\"); }").unwrap();
+        let mut tp = Plugin::load(&plug_toctou).unwrap();
+        std::fs::remove_dir_all(&plug_toctou_sub).unwrap();
+        make_junction(&plug_toctou_sub, &outside);
+        tp.start(&BTreeSet::new(), Default::default());
+        assert!(!tp.is_running(), "TOCTOU junction swap must fail start()");
+        assert!(!tp.logs().iter().any(|l| l == "escaped"));
+
+        // 4. Plugin folder itself is a junction
+        let junc_dir = base.join("plug-dir-junc");
+        make_junction(&junc_dir, &plug_target);
+        let err_dir = Plugin::load(&junc_dir).err().expect("junction plugin dir must fail");
+        assert!(err_dir.to_string().contains("reparse"), "unexpected error: {err_dir}");
+
+        // Clean up junctions before removing temp tree
+        let _ = std::fs::remove_dir(&junc_out);
+        let _ = std::fs::remove_dir(&junc_in);
+        let _ = std::fs::remove_dir(&plug_toctou_sub);
+        let _ = std::fs::remove_dir(&junc_dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

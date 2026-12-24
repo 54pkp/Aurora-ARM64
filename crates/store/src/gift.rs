@@ -35,25 +35,58 @@ pub struct GiftCheck {
     pub verdict: Verdict,
 }
 
+fn parse_profile_country(html: &str) -> Option<String> {
+    html.split("countryflags/")
+        .nth(1)
+        .and_then(|rest| rest.split('.').next())
+        .filter(|c| c.len() == 2 && c.chars().all(|ch| ch.is_ascii_alphabetic()))
+        .map(|c| c.to_lowercase())
+}
+
+fn parse_base_price(v: &serde_json::Value, app: AppId) -> Option<(u64, String)> {
+    let p = &v[app.to_string()]["data"]["price_overview"];
+    let initial = p["initial"]
+        .as_u64()
+        .or_else(|| p["initial"].as_str().and_then(|s| s.trim().parse::<u64>().ok()))?;
+    let currency = p["currency"].as_str().map(str::trim).filter(|c| !c.is_empty())?.to_string();
+    Some((initial, currency))
+}
+
 impl StoreClient {
     /// The two-letter country on someone's public profile (its flag), if set.
     pub async fn profile_country(&self, steam_id: u64) -> Result<Option<String>> {
+        if steam_id == 0 {
+            return Ok(None);
+        }
         let html = self.http()?.get(format!("https://steamcommunity.com/profiles/{steam_id}")).send().await?.error_for_status()?.text().await?;
-        Ok(html.split("countryflags/").nth(1).and_then(|rest| rest.split('.').next()).filter(|c| c.len() == 2 && c.chars().all(|ch| ch.is_ascii_alphabetic())).map(|c| c.to_lowercase()))
+        Ok(parse_profile_country(&html))
     }
 
     /// The game's price before discounts in a country: (cents, currency).
     pub async fn base_price(&self, app: AppId, country: &str) -> Result<Option<(u64, String)>> {
-        let url = format!("https://store.steampowered.com/api/appdetails?appids={app}&cc={country}&filters=price_overview");
-        let v: serde_json::Value = self.http()?.get(url).send().await?.error_for_status()?.json().await?;
-        let p = &v[app.to_string()]["data"]["price_overview"];
-        Ok(p["initial"].as_u64().zip(p["currency"].as_str().map(str::to_string)))
+        let country = country.trim();
+        if app == 0 || country.is_empty() {
+            return Ok(None);
+        }
+        let v: serde_json::Value = self
+            .http()?
+            .get("https://store.steampowered.com/api/appdetails")
+            .query(&[("appids", app.to_string()), ("cc", country.to_string()), ("filters", "price_overview".to_string())])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(parse_base_price(&v, app))
     }
 
     /// Units of each currency per US dollar (free public rates, no key).
     pub async fn usd_rates(&self) -> Result<HashMap<String, f64>> {
         let v: serde_json::Value = self.http()?.get("https://open.er-api.com/v6/latest/USD").send().await?.error_for_status()?.json().await?;
-        Ok(v["rates"].as_object().map(|m| m.iter().filter_map(|(k, r)| r.as_f64().map(|r| (k.clone(), r))).collect()).unwrap_or_default())
+        Ok(v["rates"]
+            .as_object()
+            .map(|m| m.iter().filter_map(|(k, r)| r.as_f64().filter(|r| r.is_finite() && *r > 0.0).map(|r| (k.clone(), r))).collect())
+            .unwrap_or_default())
     }
 
     /// Can `app` bought in `my_country` be gifted to `friend`?
@@ -86,14 +119,24 @@ pub fn compare(mine: u64, my_cur: &str, theirs: u64, their_cur: &str, usd_rates:
         if cur == "USD" {
             return Some(cents as f64);
         }
-        usd_rates.get(cur).filter(|r| **r > 0.0).map(|r| cents as f64 / r)
+        usd_rates.get(cur).filter(|r| r.is_finite() && **r > 0.0).map(|r| cents as f64 / r)
     };
     let (a, b) = if my_cur == their_cur { (mine as f64, theirs as f64) } else { (usd(mine, my_cur)?, usd(theirs, their_cur)?) };
-    (a > 0.0).then(|| (b - a) / a * 100.0)
+    if !(a.is_finite() && b.is_finite() && a > 0.0) {
+        return None;
+    }
+    let diff = (b - a) / a * 100.0;
+    diff.is_finite().then_some(diff)
 }
 
 pub fn verdict(difference_percent: f64) -> Verdict {
-    if difference_percent < -LIMIT * 100.0 { Verdict::Blocked } else { Verdict::Ok }
+    if !difference_percent.is_finite() {
+        Verdict::Unknown("invalid price comparison".into())
+    } else if difference_percent < -LIMIT * 100.0 {
+        Verdict::Blocked
+    } else {
+        Verdict::Ok
+    }
 }
 
 #[cfg(test)]
@@ -114,5 +157,25 @@ mod tests {
         assert_eq!(verdict(25.0), Verdict::Ok);
         // No rate for a currency: can't tell.
         assert_eq!(compare(1000, "USD", 100, "XYZ", &rates), None);
+    }
+
+    #[test]
+    fn rejects_non_finite_rates_and_parses_partial_profile_or_price_responses() {
+        let bad_rates: HashMap<String, f64> = [("INF".into(), f64::INFINITY), ("NAN".into(), f64::NAN), ("ZERO".into(), 0.0)].into();
+        assert_eq!(compare(1000, "USD", 1000, "INF", &bad_rates), None);
+        assert_eq!(compare(1000, "USD", 1000, "NAN", &bad_rates), None);
+        assert_eq!(compare(1000, "USD", 1000, "ZERO", &bad_rates), None);
+        assert!(matches!(verdict(f64::NAN), Verdict::Unknown(_)));
+        assert!(matches!(verdict(f64::INFINITY), Verdict::Unknown(_)));
+
+        assert_eq!(parse_profile_country(r#"<img src=".../countryflags/JP.gif">"#).as_deref(), Some("jp"));
+        assert_eq!(parse_profile_country(r#"<img src=".../countryflags/12.gif">"#), None);
+        assert_eq!(parse_profile_country(r#"<img src=".../countryflags/USA.gif">"#), None);
+        assert_eq!(parse_profile_country(""), None);
+
+        let v = serde_json::json!({"440":{"data":{"price_overview":{"initial":"1999","currency":"USD"}}}});
+        assert_eq!(parse_base_price(&v, 440), Some((1999, "USD".into())));
+        let bad = serde_json::json!({"440":{"data":[]}});
+        assert_eq!(parse_base_price(&bad, 440), None);
     }
 }

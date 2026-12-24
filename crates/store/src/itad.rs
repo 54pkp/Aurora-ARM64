@@ -29,6 +29,10 @@ pub struct PriceHistory {
 }
 
 pub async fn history(http: &reqwest::Client, key: &str, app: AppId, country: &str) -> Result<PriceHistory> {
+    let key = key.trim();
+    if key.is_empty() || app == 0 {
+        return Err(Error::NotFound(app));
+    }
     let lookup: Lookup = http
         .get(format!("{API}/games/lookup/v1"))
         .query(&[("key", key), ("appid", &app.to_string())])
@@ -73,18 +77,48 @@ pub async fn history(http: &reqwest::Client, key: &str, app: AppId, country: &st
 
 /// "2022-12-27T11:21:08+01:00" -> unix seconds (UTC).
 fn parse_time(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if !s.is_ascii() {
+        return None;
+    }
     let (date, rest) = s.split_once('T')?;
-    let mut d = date.split('-').map(|x| x.parse::<i64>().ok());
-    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
-    let time = &rest[..8.min(rest.len())];
-    let mut t = time.split(':').map(|x| x.parse::<i64>().ok());
-    let (hh, mm, ss) = (t.next()??, t.next()??, t.next()??);
-    let tz = &rest[8.min(rest.len())..];
-    let offset = if tz.len() >= 6 {
-        let sign = if tz.starts_with('-') { -1 } else { 1 };
-        sign * (tz[1..3].parse::<i64>().ok()? * 3600 + tz[4..6].parse::<i64>().ok()? * 60)
-    } else {
+    let mut d = date.split('-');
+    let y: i64 = d.next()?.parse().ok()?;
+    let m: i64 = d.next()?.parse().ok()?;
+    let day: i64 = d.next()?.parse().ok()?;
+    if d.next().is_some() || !(1..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let time = rest.get(..8)?;
+    let mut t = time.split(':');
+    let hh: i64 = t.next()?.parse().ok()?;
+    let mm: i64 = t.next()?.parse().ok()?;
+    let ss: i64 = t.next()?.parse().ok()?;
+    if t.next().is_some() || !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=60).contains(&ss) {
+        return None;
+    }
+    let mut tz = rest.get(8..).unwrap_or("");
+    if let Some(frac) = tz.strip_prefix('.') {
+        let digits = frac.bytes().take_while(|b| b.is_ascii_digit()).count();
+        tz = &frac[digits..];
+    }
+    let offset = if tz.is_empty() || tz.eq_ignore_ascii_case("Z") {
         0
+    } else if let Some(body) = tz.strip_prefix('+').or_else(|| tz.strip_prefix('-')) {
+        let sign = if tz.starts_with('-') { -1 } else { 1 };
+        let (off_h, off_m) = if body.len() == 5 && body.as_bytes()[2] == b':' {
+            (body[..2].parse::<i64>().ok()?, body[3..5].parse::<i64>().ok()?)
+        } else if body.len() == 4 {
+            (body[..2].parse::<i64>().ok()?, body[2..4].parse::<i64>().ok()?)
+        } else {
+            return None;
+        };
+        if !(0..=23).contains(&off_h) || !(0..=59).contains(&off_m) {
+            return None;
+        }
+        sign * (off_h * 3600 + off_m * 60)
+    } else {
+        return None;
     };
     // Days from civil (Howard Hinnant).
     let (y2, m2) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
@@ -92,8 +126,12 @@ fn parse_time(s: &str) -> Option<u64> {
     let yoe = y2 - era * 400;
     let doy = (153 * m2 + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some((days * 86_400 + hh * 3600 + mm * 60 + ss - offset).max(0) as u64)
+    let days = era.checked_mul(146_097)?.checked_add(doe)?.checked_sub(719_468)?;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(hh * 3600 + mm * 60 + ss)?
+        .checked_sub(offset)?;
+    Some(secs.max(0) as u64)
 }
 
 #[derive(Deserialize)]
@@ -151,5 +189,25 @@ mod tests {
     fn parses_iso_times() {
         assert_eq!(super::parse_time("1970-01-01T00:00:00+00:00"), Some(0));
         assert_eq!(super::parse_time("2022-12-27T11:21:08+01:00"), Some(1_672_136_468));
+        assert_eq!(super::parse_time("2022-12-27T11:21:08.456+01:00"), Some(1_672_136_468));
+        assert_eq!(super::parse_time("2022-12-27T10:21:08.999Z"), Some(1_672_136_468));
+    }
+
+    #[test]
+    fn rejects_malformed_non_ascii_and_overflow_iso_times_without_panicking() {
+        for bad in [
+            "",
+            "not-a-date",
+            "2022-12-27T11:21:中文",
+            "2022-12-27T11:21:08+中文",
+            "999999999999999-01-01T00:00:00Z",
+            "2022-13-01T00:00:00Z",
+            "2022-00-01T00:00:00Z",
+            "2022-12-27T25:00:00Z",
+            "2022-12-27T11:21:08+29:00",
+            "2022-12-27T11:21:08garbage",
+        ] {
+            assert_eq!(super::parse_time(bad), None, "expected None for malformed timestamp {bad:?}");
+        }
     }
 }

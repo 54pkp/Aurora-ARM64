@@ -122,49 +122,94 @@ pub struct QueryItem {
     pub discount_ends: u64,
 }
 
+/// Maximum number of items requested per `IStoreQueryService/Query` page.
+pub const MAX_QUERY_COUNT: u32 = 100;
+
+/// Clamp a requested page limit into `[0, MAX_QUERY_COUNT]`.
+pub fn clamp_limit(limit: u32) -> u32 {
+    limit.min(MAX_QUERY_COUNT)
+}
+
+/// Compute `(start, count)` for a 0-based page index without offset overflow.
+///
+/// `page = 0` maps to `start = 0`; `limit` is clamped to [`MAX_QUERY_COUNT`],
+/// and large `page * count` saturates at `u32::MAX`.
+pub fn page_window(page: u32, limit: u32) -> (u32, u32) {
+    let count = clamp_limit(limit);
+    (page.saturating_mul(count), count)
+}
+
+/// Compute `(start, count)` for a 1-based page number without underflow or overflow.
+///
+/// `page = 0` safely clamps to the first page (`start = 0`).
+pub fn page_window_1based(page: u32, limit: u32) -> (u32, u32) {
+    page_window(page.saturating_sub(1), limit)
+}
+
+/// Advance a pagination offset safely without `u32` overflow.
+pub fn next_offset(start: u32, count: u32) -> u32 {
+    start.saturating_add(clamp_limit(count))
+}
+
+fn build_query_input(f: &Filters, start: u32, count: u32, language: &str, country: &str) -> serde_json::Value {
+    let mut filters = serde_json::json!({
+        "released_only": !f.coming_soon,
+        "coming_soon_only": f.coming_soon,
+        "type_filters": {
+            "include_games": f.games,
+            "include_dlc": f.dlc,
+            "include_software": f.software,
+            "include_demos": f.demos,
+            "include_soundtracks": f.soundtracks,
+        },
+        "content_descriptors_excluded": f.hidden_descriptors,
+    });
+    if !f.tags.is_empty() {
+        filters["tagids_must_match"] = f.tags.iter().map(|t| serde_json::json!({ "tagids": [t] })).collect();
+    }
+    if !f.exclude_tags.is_empty() {
+        filters["tagids_exclude"] = serde_json::json!(f.exclude_tags);
+    }
+    let mut price = serde_json::Map::new();
+    if let Some(max) = f.max_price {
+        price.insert("max_price_cents".into(), max.into());
+    }
+    if f.only_discounted {
+        price.insert("only_discounted".into(), true.into());
+    }
+    if f.only_free {
+        price.insert("only_free_items".into(), true.into());
+    }
+    if !price.is_empty() {
+        filters["price_filters"] = price.into();
+    }
+    if let Some(min) = f.min_review_score {
+        filters["review_score_filter"] = serde_json::json!({ "review_score_min": min.clamp(1, 9) });
+    }
+    serde_json::json!({
+        "query_name": "Aurora",
+        "query": { "start": start, "count": clamp_limit(count), "sort": f.sort.id(), "filters": filters },
+        "context": { "language": language, "country_code": country.to_uppercase() },
+        "data_request": { "include_basic_info": true, "include_assets": true, "include_reviews": true, "include_platforms": true, "include_release": true, "include_tag_count": 12 }
+    })
+}
+
+fn decode_query_response(resp: Envelope) -> (Vec<QueryItem>, u64) {
+    let total = resp.response.metadata.map(|m| m.total_matching_records).unwrap_or(0);
+    let mut items = decode_store_items(resp.response.store_items);
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    items.retain(|i| seen.insert(i.app_id));
+    (items, total)
+}
+
 impl StoreClient {
     /// One page of results and the total number of matches.
     pub async fn query(&self, f: &Filters, start: u32, count: u32) -> Result<(Vec<QueryItem>, u64)> {
-        let mut filters = serde_json::json!({
-            "released_only": !f.coming_soon,
-            "coming_soon_only": f.coming_soon,
-            "type_filters": {
-                "include_games": f.games,
-                "include_dlc": f.dlc,
-                "include_software": f.software,
-                "include_demos": f.demos,
-                "include_soundtracks": f.soundtracks,
-            },
-            "content_descriptors_excluded": f.hidden_descriptors,
-        });
-        if !f.tags.is_empty() {
-            filters["tagids_must_match"] = f.tags.iter().map(|t| serde_json::json!({ "tagids": [t] })).collect();
+        let count = clamp_limit(count);
+        if count == 0 {
+            return Ok((Vec::new(), 0));
         }
-        if !f.exclude_tags.is_empty() {
-            filters["tagids_exclude"] = serde_json::json!(f.exclude_tags);
-        }
-        let mut price = serde_json::Map::new();
-        if let Some(max) = f.max_price {
-            price.insert("max_price_cents".into(), max.into());
-        }
-        if f.only_discounted {
-            price.insert("only_discounted".into(), true.into());
-        }
-        if f.only_free {
-            price.insert("only_free_items".into(), true.into());
-        }
-        if !price.is_empty() {
-            filters["price_filters"] = price.into();
-        }
-        if let Some(min) = f.min_review_score {
-            filters["review_score_filter"] = serde_json::json!({ "review_score_min": min });
-        }
-        let input = serde_json::json!({
-            "query_name": "Aurora",
-            "query": { "start": start, "count": count, "sort": f.sort.id(), "filters": filters },
-            "context": { "language": self.language, "country_code": self.country.to_uppercase() },
-            "data_request": { "include_basic_info": true, "include_assets": true, "include_reviews": true, "include_platforms": true, "include_release": true, "include_tag_count": 12 }
-        });
+        let input = build_query_input(f, start, count, &self.language, &self.country);
         let resp: Envelope = self
             .http()?
             .get("https://api.steampowered.com/IStoreQueryService/Query/v1/")
@@ -174,8 +219,7 @@ impl StoreClient {
             .error_for_status()?
             .json()
             .await?;
-        let total = resp.response.metadata.map(|m| m.total_matching_records).unwrap_or(0);
-        Ok((resp.response.store_items.into_iter().filter(|i| i.appid != 0).map(QueryItem::from).collect(), total))
+        Ok(decode_query_response(resp))
     }
 }
 
@@ -233,8 +277,18 @@ impl StoreClient {
     /// Names and art for packages (cart lines are packages, not apps).
     /// (package id, name, header art, first app in it) for each package.
     pub async fn packages(&self, ids: &[u32]) -> Result<Vec<(u32, String, String, AppId)>> {
+        let mut unique = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for &id in ids {
+            if id != 0 && seen.insert(id) {
+                unique.push(id);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
         let input = serde_json::json!({
-            "ids": ids.iter().map(|id| serde_json::json!({ "packageid": id })).collect::<Vec<_>>(),
+            "ids": unique.iter().map(|id| serde_json::json!({ "packageid": id })).collect::<Vec<_>>(),
             "context": { "language": self.language, "country_code": self.country.to_uppercase() },
             "data_request": { "include_assets": true }
         });
@@ -247,20 +301,39 @@ impl StoreClient {
             .error_for_status()?
             .json()
             .await?;
-        Ok(resp
-            .response
-            .store_items
-            .into_iter()
-            .map(|p| {
-                let art = p
-                    .assets
-                    .as_ref()
-                    .and_then(|a| Some(format!("{ASSETS}{}", a.asset_url_format.as_deref()?.replace("${FILENAME}", a.header.as_deref()?))))
-                    .unwrap_or_else(|| model::art::header(p.included_appids.first().copied().unwrap_or(0)));
-                (if p.id != 0 { p.id } else { p.packageid }, p.name, art, p.included_appids.first().copied().unwrap_or(0))
-            })
-            .collect())
+        Ok(decode_packages(resp.response.store_items))
     }
+}
+
+fn resolve_asset_url(fmt: Option<&str>, file: Option<&str>) -> Option<String> {
+    let fmt = fmt?.trim().trim_start_matches('/');
+    let file = file?.trim().trim_start_matches('/');
+    if fmt.is_empty() || file.is_empty() || fmt.contains("..") || file.contains("..") {
+        return None;
+    }
+    let path = fmt.replace("${FILENAME}", file);
+    if path.contains("..") {
+        return None;
+    }
+    crate::html::valid_http_url(&format!("{ASSETS}{path}"))
+}
+
+fn decode_packages(raw: Vec<RawPackage>) -> Vec<(u32, String, String, AppId)> {
+    raw.into_iter()
+        .filter_map(|p| {
+            let pkg_id = if p.id != 0 { p.id } else { p.packageid };
+            if pkg_id == 0 {
+                return None;
+            }
+            let first_app = p.included_appids.iter().copied().find(|&id| id != 0).unwrap_or(0);
+            let art = p
+                .assets
+                .as_ref()
+                .and_then(|a| resolve_asset_url(a.asset_url_format.as_deref(), a.header.as_deref()))
+                .unwrap_or_else(|| model::art::header(first_app));
+            Some((pkg_id, p.name, art, first_app))
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -275,21 +348,21 @@ struct GetPackages {
 
 #[derive(Deserialize)]
 struct RawPackages {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     store_items: Vec<RawPackage>,
 }
 
 #[derive(Deserialize)]
 struct RawPackage {
     /// Steam answers with the package id in `id` (older answers: `packageid`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "u32_string_or_num")]
     id: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "u32_string_or_num")]
     packageid: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     name: String,
     assets: Option<RawAssets>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "vec_u32_string_or_num")]
     included_appids: Vec<AppId>,
 }
 
@@ -370,7 +443,7 @@ where
             Ok(items) => {
                 let mut fresh = Vec::new();
                 for item in items {
-                    if item.app_id != 0 && !by_id.contains_key(&item.app_id) {
+                    if item.app_id != 0 && seen_req.contains(&item.app_id) && !by_id.contains_key(&item.app_id) {
                         fresh.push(item.clone());
                         by_id.insert(item.app_id, item);
                     }
@@ -416,7 +489,7 @@ where
                     }
                     let mut fresh = Vec::new();
                     for item in items {
-                        if item.app_id != 0 && !by_id.contains_key(&item.app_id) {
+                        if item.app_id != 0 && seen_req.contains(&item.app_id) && !by_id.contains_key(&item.app_id) {
                             fresh.push(item.clone());
                             by_id.insert(item.app_id, item);
                         }
@@ -464,24 +537,85 @@ where
     }
     Ok(match Option::<StrOrNum>::deserialize(d)? {
         Some(StrOrNum::Num(n)) => Some(n),
-        Some(StrOrNum::Str(s)) => s.parse::<u64>().ok(),
+        Some(StrOrNum::Str(s)) => s.trim().parse::<u64>().ok(),
         None => None,
     })
+}
+
+fn u64_string_or_num<'de, D>(d: D) -> std::result::Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(opt_u64_string_or_num(d)?.unwrap_or(0))
+}
+
+fn opt_u32_string_or_num<'de, D>(d: D) -> std::result::Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(opt_u64_string_or_num(d)?.and_then(|n| u32::try_from(n).ok()))
+}
+
+fn u32_string_or_num<'de, D>(d: D) -> std::result::Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(opt_u32_string_or_num(d)?.unwrap_or(0))
+}
+
+fn opt_u8_discount_str_or_num<'de, D>(d: D) -> std::result::Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StrOrNum {
+        Num(i64),
+        Str(String),
+    }
+    Ok(match Option::<StrOrNum>::deserialize(d)? {
+        Some(StrOrNum::Num(n)) => Some(n.clamp(0, 100) as u8),
+        Some(StrOrNum::Str(s)) => s.trim().parse::<i64>().ok().map(|n| n.clamp(0, 100) as u8),
+        None => None,
+    })
+}
+
+fn vec_u32_string_or_num<'de, D>(d: D) -> std::result::Result<Vec<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Item {
+        Num(u64),
+        Str(String),
+    }
+    let Some(items) = Option::<Vec<Option<Item>>>::deserialize(d)? else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .into_iter()
+        .flatten()
+        .filter_map(|item| match item {
+            Item::Num(n) => u32::try_from(n).ok(),
+            Item::Str(s) => s.trim().parse::<u32>().ok(),
+        })
+        .collect())
 }
 
 impl From<RawItem> for QueryItem {
     fn from(i: RawItem) -> Self {
         let app_id = i.resolved_app_id();
         let asset = |file: &Option<String>| -> Option<String> {
-            let fmt = i.assets.as_ref()?.asset_url_format.as_deref()?;
-            Some(format!("{ASSETS}{}", fmt.replace("${FILENAME}", file.as_deref()?)))
+            let fmt = i.assets.as_ref()?.asset_url_format.as_deref();
+            resolve_asset_url(fmt, file.as_deref())
         };
         let assets = i.assets.as_ref();
         let header = assets.and_then(|a| asset(&a.header)).unwrap_or_else(|| model::art::header(app_id));
         let capsule = assets.and_then(|a| asset(&a.main_capsule));
         let bpo = i.best_purchase_option;
         let (final_, initial, discount) = match &bpo {
-            Some(b) => (b.final_price_in_cents, b.original_price_in_cents, b.discount_pct.unwrap_or(0)),
+            Some(b) => (b.final_price_in_cents, b.original_price_in_cents, b.discount_pct.unwrap_or(0).min(100)),
             None => (Some(0), None, 0),
         };
         let reviews = i.reviews.and_then(|r| r.summary_filtered);
@@ -525,15 +659,15 @@ struct RawResponse {
 
 #[derive(Deserialize)]
 struct RawMeta {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "u64_string_or_num")]
     total_matching_records: u64,
 }
 
 #[derive(Deserialize)]
 struct RawItem {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "u32_string_or_num")]
     id: AppId,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "u32_string_or_num")]
     appid: AppId,
     #[serde(default, deserialize_with = "null_default")]
     name: String,
@@ -542,7 +676,7 @@ struct RawItem {
     reviews: Option<RawReviews>,
     platforms: Option<RawPlatforms>,
     release: Option<RawRelease>,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "vec_u32_string_or_num")]
     tagids: Vec<u32>,
     is_free: Option<bool>,
     related_items: Option<RawRelated>,
@@ -556,7 +690,9 @@ impl RawItem {
 
 #[derive(Deserialize)]
 struct RawRelease {
+    #[serde(default, deserialize_with = "opt_u64_string_or_num")]
     steam_release_date: Option<u64>,
+    #[serde(default, deserialize_with = "opt_u64_string_or_num")]
     original_release_date: Option<u64>,
     is_coming_soon: Option<bool>,
     custom_release_date_message: Option<String>,
@@ -617,7 +753,7 @@ mod release_tests {
 
 #[derive(Deserialize)]
 struct RawRelated {
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "vec_u32_string_or_num")]
     demo_appid: Vec<AppId>,
 }
 
@@ -630,11 +766,13 @@ struct RawAssets {
 
 #[derive(Deserialize)]
 struct RawPurchase {
+    #[serde(default, deserialize_with = "opt_u32_string_or_num")]
     packageid: Option<u32>,
     #[serde(default, deserialize_with = "opt_u64_string_or_num")]
     final_price_in_cents: Option<u64>,
     #[serde(default, deserialize_with = "opt_u64_string_or_num")]
     original_price_in_cents: Option<u64>,
+    #[serde(default, deserialize_with = "opt_u8_discount_str_or_num")]
     discount_pct: Option<u8>,
     formatted_final_price: Option<String>,
     formatted_original_price: Option<String>,
@@ -645,6 +783,7 @@ struct RawPurchase {
 
 #[derive(Deserialize)]
 struct RawDiscount {
+    #[serde(default, deserialize_with = "opt_u64_string_or_num")]
     discount_end_date: Option<u64>,
 }
 
@@ -655,13 +794,13 @@ struct RawReviews {
 
 #[derive(Deserialize)]
 struct RawSummary {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "u32_string_or_num")]
     percent_positive: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "u32_string_or_num")]
     review_score: u32,
     #[serde(default, deserialize_with = "null_default")]
     review_score_label: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "u64_string_or_num")]
     review_count: u64,
 }
 
@@ -852,5 +991,124 @@ mod package_tests {
         let chunks = emitted.lock().unwrap();
         assert_eq!(chunks.as_slice(), &[vec![500, 100], vec![300, 200], vec![400]]);
         assert_eq!(res.iter().map(|i| i.app_id).collect::<Vec<_>>(), vec![500, 100, 300, 200, 400]);
+    }
+
+    #[test]
+    fn pagination_boundaries_clamp_limits_handle_page_zero_and_prevent_overflow() {
+        assert_eq!(clamp_limit(0), 0);
+        assert_eq!(clamp_limit(48), 48);
+        assert_eq!(clamp_limit(MAX_QUERY_COUNT), MAX_QUERY_COUNT);
+        assert_eq!(clamp_limit(MAX_QUERY_COUNT + 500), MAX_QUERY_COUNT);
+        assert_eq!(clamp_limit(u32::MAX), MAX_QUERY_COUNT);
+
+        // 0-based page_window
+        assert_eq!(page_window(0, 48), (0, 48));
+        assert_eq!(page_window(0, 0), (0, 0));
+        assert_eq!(page_window(1, 48), (48, 48));
+        assert_eq!(page_window(u32::MAX, 48), (u32::MAX, 48));
+        assert_eq!(page_window(100_000_000, 10_000), (u32::MAX, MAX_QUERY_COUNT));
+
+        // 1-based page_window_1based: page=0 must not underflow
+        assert_eq!(page_window_1based(0, 48), (0, 48));
+        assert_eq!(page_window_1based(1, 48), (0, 48));
+        assert_eq!(page_window_1based(2, 48), (48, 48));
+        assert_eq!(page_window_1based(u32::MAX, u32::MAX), (u32::MAX, MAX_QUERY_COUNT));
+
+        // Offset advancement saturates instead of overflowing
+        assert_eq!(next_offset(0, 48), 48);
+        assert_eq!(next_offset(u32::MAX - 10, 48), u32::MAX);
+        assert_eq!(next_offset(u32::MAX, u32::MAX), u32::MAX);
+
+        // build_query_input clamps count and min_review_score
+        let mut f = Filters::default();
+        f.min_review_score = Some(99);
+        let input = build_query_input(&f, u32::MAX, 9999, "english", "us");
+        assert_eq!(input["query"]["count"], MAX_QUERY_COUNT);
+        assert_eq!(input["query"]["start"], u32::MAX);
+        assert_eq!(input["query"]["filters"]["review_score_filter"]["review_score_min"], 9);
+
+        f.min_review_score = Some(0);
+        let input_low = build_query_input(&f, 0, 10, "english", "us");
+        assert_eq!(input_low["query"]["filters"]["review_score_filter"]["review_score_min"], 1);
+    }
+
+    #[test]
+    fn query_and_package_decoders_handle_malformed_partial_json_and_asset_paths() {
+        let json = r#"{
+            "response": {
+                "metadata": { "total_matching_records": "42" },
+                "store_items": [
+                    {
+                        "id": "570",
+                        "name": "Dota 2",
+                        "assets": { "asset_url_format": "steam/apps/570/${FILENAME}", "header": "../evil.png", "main_capsule": "   " },
+                        "best_purchase_option": { "packageid": "123", "discount_pct": 150, "final_price_in_cents": "0" },
+                        "reviews": { "summary_filtered": { "percent_positive": "90", "review_score": "8", "review_count": "1000" } }
+                    },
+                    { "appid": 570, "name": "Dota 2 Duplicate" },
+                    { "id": 0, "appid": 0, "name": "Invalid Zero" }
+                ]
+            }
+        }"#;
+        let env: Envelope = serde_json::from_str(json).unwrap();
+        let (items, total) = decode_query_response(env);
+        assert_eq!(total, 42);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].app_id, 570);
+        assert_eq!(items[0].price.discount, 100);
+        assert_eq!(items[0].package_id, Some(123));
+        assert_eq!(items[0].review_count, 1000);
+        // Traversal header falls back to canonical Steam header URL, blank capsule becomes None.
+        assert!(items[0].header.starts_with("https://") && !items[0].header.contains(".."));
+        assert_eq!(items[0].capsule, None);
+
+        // Missing metadata defaults total to 0; malformed packages drop zero IDs.
+        let env_no_meta: Envelope = serde_json::from_str(r#"{"response":{"store_items":null}}"#).unwrap();
+        let (empty_items, empty_total) = decode_query_response(env_no_meta);
+        assert!(empty_items.is_empty());
+        assert_eq!(empty_total, 0);
+
+        let pkgs: GetPackages = serde_json::from_str(
+            r#"{"response":{"store_items":[
+                {"id":0,"packageid":0,"name":"Bad"},
+                {"id":"244390","name":null,"included_appids":["252490",null],"assets":{"asset_url_format":"../bad/${FILENAME}","header":"h.jpg"}}
+            ]}}"#,
+        )
+        .unwrap();
+        let decoded = decode_packages(pkgs.response.store_items);
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].0, 244390);
+        assert_eq!(decoded[0].3, 252490);
+        assert!(!decoded[0].2.contains(".."));
+    }
+
+    #[tokio::test]
+    async fn progressive_fetch_ignores_unsolicited_app_ids() {
+        use std::sync::{Arc, Mutex};
+        let emitted = Arc::new(Mutex::new(Vec::<Vec<AppId>>::new()));
+        let emit_ref = emitted.clone();
+        let res = fetch_items_chunked_progressive(
+            &[10, 20],
+            2,
+            2,
+            |batch| async move {
+                let mut out: Vec<QueryItem> = batch.into_iter().map(fake_item).collect();
+                out.push(fake_item(9999)); // unsolicited item from backend
+                Ok(out)
+            },
+            || false,
+            move |chunk| emit_ref.lock().unwrap().push(chunk.iter().map(|i| i.app_id).collect()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.iter().map(|i| i.app_id).collect::<Vec<_>>(), vec![10, 20]);
+        assert_eq!(emitted.lock().unwrap().as_slice(), &[vec![10, 20]]);
+    }
+
+    #[test]
+    fn ymd_handles_extreme_timestamps_without_overflow() {
+        assert_eq!(ymd(0), (1970, 1, 1));
+        let (y, m, d) = ymd(u64::MAX);
+        assert!(y > 1970 && (1..=12).contains(&m) && (1..=31).contains(&d));
     }
 }

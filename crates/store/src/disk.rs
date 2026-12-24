@@ -26,7 +26,9 @@ pub fn init(dir: PathBuf) {
 /// Total size of the saved answers (Settings → Storage).
 pub fn size() -> u64 {
     let Some(dir) = DIR.get() else { return 0 };
-    std::fs::read_dir(dir).map(|r| r.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0)
+    std::fs::read_dir(dir)
+        .map(|r| r.flatten().filter_map(|e| e.metadata().ok()).fold(0u64, |acc, m| acc.saturating_add(m.len())))
+        .unwrap_or(0)
 }
 
 /// Delete every saved answer.
@@ -89,7 +91,7 @@ fn trim(dir: &Path) {
             Some((m.modified().ok()?, m.len(), e.path()))
         })
         .collect();
-    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    let mut total: u64 = files.iter().fold(0u64, |acc, f| acc.saturating_add(f.1));
     if total <= MAX_BYTES {
         return;
     }
@@ -99,7 +101,7 @@ fn trim(dir: &Path) {
             break;
         }
         if std::fs::remove_file(path).is_ok() {
-            total -= len;
+            total = total.saturating_sub(len);
         }
     }
 }

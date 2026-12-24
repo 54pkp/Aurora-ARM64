@@ -7,6 +7,8 @@ use model::AppId;
 use serde::Deserialize;
 
 const CLAN_IMAGES: &str = "https://clan.akamai.steamstatic.com/images";
+/// Maximum update posts requested in a single `events` call.
+pub const MAX_EVENTS_COUNT: u32 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventKind {
@@ -114,6 +116,10 @@ fn news_locale_prefers_interface_then_english_and_handles_sparse_images() {
 impl StoreClient {
     /// Recent update posts for a game, newest first.
     pub async fn events(&self, app: AppId, count: u32) -> Result<Vec<GameEvent>> {
+        let count = count.min(MAX_EVENTS_COUNT);
+        if app == 0 || count == 0 {
+            return Ok(Vec::new());
+        }
         let (index, lang) = event_locale(&self.language);
         // Saved for an hour: news doesn't change that often.
         let req = self
@@ -127,8 +133,18 @@ impl StoreClient {
 
     /// Titles, previews and sizes for workshop items.
     pub async fn workshop_details(&self, ids: &[u64]) -> Result<Vec<WorkshopItem>> {
-        let mut form: Vec<(String, String)> = vec![("itemcount".into(), ids.len().to_string())];
-        for (i, id) in ids.iter().enumerate() {
+        let mut unique = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for &id in ids {
+            if id != 0 && seen.insert(id) {
+                unique.push(id);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut form: Vec<(String, String)> = vec![("itemcount".into(), unique.len().to_string())];
+        for (i, id) in unique.iter().enumerate() {
             form.push((format!("publishedfileids[{i}]"), id.to_string()));
         }
         let resp: RawFileEnvelope = self
@@ -320,20 +336,46 @@ pub fn parse_bbcode(src: &str) -> Vec<Block> {
         }
     }
     buf.push_str(rest);
-    push(&mut runs, &mut buf, bold > 0);
-    flush(&mut blocks, &mut runs, in_item);
+    if heading {
+        let t = crate::html::text(&buf);
+        if !t.is_empty() {
+            blocks.push(Block::Heading(t));
+        }
+    } else {
+        push(&mut runs, &mut buf, bold > 0);
+        flush(&mut blocks, &mut runs, in_item);
+    }
     blocks
 }
 
 fn attr(tag: &str, name: &str) -> Option<String> {
-    let i = tag.find(&format!("{name}=\""))? + name.len() + 2;
-    let r = &tag[i..];
-    Some(r[..r.find('"')?].to_string())
+    let lower = tag.to_ascii_lowercase();
+    let needle = name.to_ascii_lowercase();
+    let mut offset = 0;
+    while let Some(pos) = lower[offset..].find(&needle) {
+        let start = offset + pos;
+        let boundary_ok = start == 0 || lower.as_bytes()[start - 1].is_ascii_whitespace();
+        let after = start + needle.len();
+        if boundary_ok && let Some(rest) = tag[after..].strip_prefix('=') {
+            if let Some(inner) = rest.strip_prefix('"') {
+                return Some(inner[..inner.find('"')?].to_string());
+            }
+            if let Some(inner) = rest.strip_prefix('\'') {
+                return Some(inner[..inner.find('\'')?].to_string());
+            }
+        }
+        offset = after;
+    }
+    None
 }
 
 fn int_or_str<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u64, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
-    Ok(v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).unwrap_or(0))
+    Ok(v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).unwrap_or(0))
+}
+
+fn u32_or_str<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u32, D::Error> {
+    Ok(u32::try_from(int_or_str(d)?).unwrap_or(0))
 }
 
 fn null_default<'de, D: serde::Deserializer<'de>, T: Default + Deserialize<'de>>(d: D) -> std::result::Result<T, D::Error> {
@@ -346,9 +388,9 @@ struct RawEvent {
     gid: String,
     #[serde(default, deserialize_with = "null_default")]
     event_name: String,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "u32_or_str")]
     event_type: u32,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "int_or_str")]
     rtime32_start_time: u64,
     #[serde(default, deserialize_with = "null_default")]
     jsondata: String,
@@ -475,5 +517,33 @@ mod tests {
         assert_eq!(list[0].summary, "简体摘要");
         assert_eq!(list[1].title, "Live Event");
         assert_eq!(list[1].capsule, None);
+    }
+
+    #[test]
+    fn bbcode_handles_unclosed_headings_case_insensitive_src_and_string_event_fields() {
+        let blocks = parse_bbcode(r#"[IMG DATA-SRC="https://bad.example/x.png" SRC='https://ok.example/a.png'][/IMG][h2]Unclosed Title"#);
+        assert_eq!(
+            blocks,
+            vec![
+                Block::Image("https://ok.example/a.png".into()),
+                Block::Heading("Unclosed Title".into()),
+            ]
+        );
+
+        let payload = serde_json::json!({
+            "events": [
+                {
+                    "gid": "201",
+                    "event_name": "String Fields",
+                    "event_type": "14",
+                    "rtime32_start_time": "1700000000"
+                },
+                "not-an-object"
+            ]
+        });
+        let list = parse_events(&payload, 0);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].kind, EventKind::MajorUpdate);
+        assert_eq!(list[0].time, 1_700_000_000);
     }
 }

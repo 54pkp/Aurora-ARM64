@@ -10,6 +10,8 @@ use std::collections::HashMap;
 const API: &str = "https://api.steampowered.com";
 const VIDEO: &str = "https://video.akamai.steamstatic.com/store_trailers";
 const IMAGES: &str = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps";
+/// Maximum news entries requested in a single `ISteamNews` call.
+pub const MAX_NEWS_COUNT: u32 = 100;
 
 #[derive(Debug, Clone, Default)]
 pub struct Reviews {
@@ -55,8 +57,18 @@ pub struct NewsItem {
 impl StoreClient {
     /// Review summary, tags and trailers for a batch of apps.
     pub async fn browse(&self, ids: &[AppId]) -> Result<Vec<BrowseInfo>> {
+        let mut unique = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for &id in ids {
+            if id != 0 && seen.insert(id) {
+                unique.push(id);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
         let input = serde_json::json!({
-            "ids": ids.iter().map(|id| serde_json::json!({ "appid": id })).collect::<Vec<_>>(),
+            "ids": unique.iter().map(|id| serde_json::json!({ "appid": id })).collect::<Vec<_>>(),
             "context": { "language": self.language, "country_code": self.country.to_uppercase() },
             "data_request": { "include_reviews": true, "include_tag_count": 12, "include_trailers": true }
         });
@@ -99,6 +111,9 @@ impl StoreClient {
     /// How many people are playing a game on Steam right now (Steam's own
     /// count, the one SteamDB charts). `None` when Steam has no count for it.
     pub async fn current_players(&self, id: AppId) -> Result<Option<u32>> {
+        if id == 0 {
+            return Ok(None);
+        }
         #[derive(Deserialize)]
         struct Raw {
             #[serde(default)]
@@ -120,6 +135,10 @@ impl StoreClient {
 
     /// Latest news and patch notes for a game.
     pub async fn news(&self, id: AppId, count: u32) -> Result<Vec<NewsItem>> {
+        let count = count.min(MAX_NEWS_COUNT);
+        if id == 0 || count == 0 {
+            return Ok(Vec::new());
+        }
         let resp: RawNewsEnvelope = self
             .http()?
             .get(format!("{API}/ISteamNews/GetNewsForApp/v2/"))
@@ -129,19 +148,7 @@ impl StoreClient {
             .error_for_status()?
             .json()
             .await?;
-        Ok(resp
-            .appnews
-            .newsitems
-            .into_iter()
-            .map(|n| NewsItem {
-                title: n.title,
-                url: n.url,
-                author: n.author,
-                excerpt: crate::html::text(&strip_bbcode(&n.contents)),
-                date: n.date,
-                feed: n.feedlabel,
-            })
-            .collect())
+        Ok(parse_news(resp))
     }
 }
 
@@ -186,7 +193,7 @@ struct Envelope<T> {
 
 #[derive(Deserialize)]
 struct RawItems {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     store_items: Vec<RawItem>,
 }
 
@@ -229,9 +236,9 @@ struct RawTrailers {
 
 #[derive(Deserialize)]
 struct RawTrailer {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     trailer_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     screenshot_full: String,
     #[serde(default, deserialize_with = "null_default")]
     microtrailer: Vec<RawFile>,
@@ -241,15 +248,26 @@ struct RawTrailer {
 
 #[derive(Deserialize)]
 struct RawFile {
+    #[serde(default, deserialize_with = "null_default")]
     filename: String,
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "null_default")]
     kind: String,
 }
 
 #[derive(Deserialize)]
 struct RawAdaptive {
+    #[serde(default, deserialize_with = "null_default")]
     cdn_path: String,
+    #[serde(default, deserialize_with = "null_default")]
     encoding: String,
+}
+
+fn join_cdn_path(base: &str, raw: &str) -> Option<String> {
+    let clean = raw.trim().trim_start_matches('/');
+    if clean.is_empty() || clean.contains("..") || clean.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    crate::html::valid_http_url(&format!("{base}/{clean}"))
 }
 
 impl From<RawItem> for BrowseInfo {
@@ -261,9 +279,9 @@ impl From<RawItem> for BrowseInfo {
             .into_iter()
             .map(|t| Trailer {
                 name: t.trailer_name,
-                thumbnail: format!("{IMAGES}/{}", t.screenshot_full),
-                micro_mp4: t.microtrailer.iter().find(|f| f.kind == "video/mp4").map(|f| format!("{VIDEO}/{}", f.filename)),
-                hls: t.adaptive_trailers.iter().find(|a| a.encoding == "hls_h264").map(|a| format!("{VIDEO}/{}", a.cdn_path)),
+                thumbnail: join_cdn_path(IMAGES, &t.screenshot_full).unwrap_or_default(),
+                micro_mp4: t.microtrailer.iter().find(|f| f.kind == "video/mp4").and_then(|f| join_cdn_path(VIDEO, &f.filename)),
+                hls: t.adaptive_trailers.iter().find(|a| a.encoding == "hls_h264").and_then(|a| join_cdn_path(VIDEO, &a.cdn_path)),
             })
             .collect();
         BrowseInfo {
@@ -306,22 +324,38 @@ fn parse_tags(tags: Vec<RawTag>) -> HashMap<u32, String> {
     out
 }
 
-#[derive(Deserialize)]
-struct RawNewsEnvelope {
-    appnews: RawNews,
+fn parse_news(resp: RawNewsEnvelope) -> Vec<NewsItem> {
+    resp.appnews
+        .newsitems
+        .into_iter()
+        .map(|n| NewsItem {
+            title: n.title,
+            url: crate::html::valid_http_url(&n.url).unwrap_or_default(),
+            author: n.author,
+            excerpt: crate::html::text(&strip_bbcode(&n.contents)),
+            date: n.date,
+            feed: n.feedlabel,
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
+struct RawNewsEnvelope {
+    #[serde(default, deserialize_with = "null_default")]
+    appnews: RawNews,
+}
+
+#[derive(Deserialize, Default)]
 struct RawNews {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     newsitems: Vec<RawNewsItem>,
 }
 
 #[derive(Deserialize)]
 struct RawNewsItem {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     url: String,
     #[serde(default, deserialize_with = "null_default")]
     author: String,
@@ -371,5 +405,41 @@ mod tests {
         let map = parse_tags(vec![RawTag { tagid: 19, name: "Action".into() }, RawTag { tagid: 21, name: "  ".into() }]);
         assert_eq!(map.get(&19).map(String::as_str), Some("Action"));
         assert!(!map.contains_key(&21));
+    }
+
+    #[test]
+    fn malformed_trailers_null_batches_and_non_http_news_urls_are_sanitized() {
+        let items: super::RawItems = serde_json::from_str(r#"{"store_items":null}"#).unwrap();
+        assert!(items.store_items.is_empty());
+
+        let item: super::RawItem = serde_json::from_str(r#"{
+            "appid": 440,
+            "trailers": {
+                "highlights": [{
+                    "trailer_name": "Broken",
+                    "screenshot_full": "   ",
+                    "microtrailer": [{"filename": "../bad.mp4", "type": "video/mp4"}],
+                    "adaptive_trailers": [{"cdn_path": "", "encoding": "hls_h264"}]
+                }]
+            }
+        }"#).unwrap();
+        let info = super::BrowseInfo::from(item);
+        assert_eq!(info.trailers.len(), 1);
+        assert_eq!(info.trailers[0].thumbnail, "");
+        assert_eq!(info.trailers[0].micro_mp4, None);
+        assert_eq!(info.trailers[0].hls, None);
+
+        let news: super::RawNewsEnvelope = serde_json::from_str(r#"{
+            "appnews": {
+                "newsitems": [
+                    {"title": "Good", "url": "https://store.steampowered.com/news/1", "contents": "Hello"},
+                    {"title": "BadUrl", "url": "javascript:alert(1)", "contents": null}
+                ]
+            }
+        }"#).unwrap();
+        let parsed = super::parse_news(news);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].url, "https://store.steampowered.com/news/1");
+        assert_eq!(parsed[1].url, "");
     }
 }
