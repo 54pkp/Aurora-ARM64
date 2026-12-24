@@ -323,11 +323,12 @@ fn paint_power_row(
     s: f32,
     flat_labels: bool,
 ) -> bool {
-    let hit = row.enabled.then(|| focus.item(ui, row.id, rect, clip, Place::Page));
-    let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+    // A covered/translucent parent may retain its visual selection, but it owns no input row.
+    let hit = (active && row.enabled).then(|| focus.item(ui, row.id, rect, clip, Place::Page));
+    let focused = hit.as_ref().is_some_and(|hit| hit.focused) || (!active && row.enabled && focus.current == Some(row.id));
     let strong = contrast_buttons(ui);
     let glow = hit.as_ref().map_or(0.0, |hit| hit.glow);
-    if focused {
+    if active && focused {
         focus.hide_ring();
     }
     if let Some(resp) = hit.as_ref().and_then(|hit| hit.response.as_ref()) {
@@ -435,6 +436,18 @@ fn draw_context_menu_modal(
     if !primitives::rect_is_finite(screen) || rows.is_empty() {
         return (None, false);
     }
+    let active = active && ui.is_enabled() && extent.is_finite() && extent > 0.0;
+    let mut disabled;
+    let ui = if !active {
+        focus.take_press();
+        if !rows.iter().any(|row| row.enabled && Some(row.id) == focus.current) {
+            focus.current = rows.iter().find(|row| row.enabled && row.id == default_id)
+                .or_else(|| rows.iter().find(|row| row.enabled)).map(|row| row.id);
+        }
+        disabled = ui.new_child(egui::UiBuilder::new().max_rect(screen));
+        disabled.disable();
+        &mut disabled
+    } else { ui };
     let external_title = launcher_scale.is_some() && screen.height() >= 152.0 * page_scale;
     // The launcher Power card uses the normal picture scale and stays below
     // Home's chrome. QA44 D01 measures the scrim and card viewport separately.
@@ -495,7 +508,7 @@ fn draw_context_menu_modal(
 
     let viewport = Rect::from_min_max(pos2(card.left(), card.top() + header_h), card.max);
     let clip = viewport.intersect(screen);
-    let offset = scroll_offset(scroll, stick_delta, content_h, viewport.height());
+    let offset = scroll_offset(scroll, if active { stick_delta } else { 0.0 }, content_h, viewport.height());
     let mut y = viewport.top() - offset + pad_y;
     for note in notes {
         let rect = paint_wrapped(
@@ -527,10 +540,12 @@ fn draw_context_menu_modal(
     // Capability loss must not select a positional neighbor (e.g. Change
     // Account). Resolve the deterministic fallback after processing input,
     // so a press on a disappearing item cannot activate the replacement.
-    if focus.current.is_some_and(|id| !focus.exists(id)) {
-        focus.current = None;
+    if active {
+        if focus.current.is_some_and(|id| !focus.exists(id)) {
+            focus.current = None;
+        }
+        focus.end(&[default_id], default_id);
     }
-    focus.end(&[default_id], default_id);
     // The in-game card can overflow just like the launcher card at high zoom.
     // Let D-pad focus reveal its row; a manual stick gesture still takes precedence.
     if active && content_h > viewport.height() {
@@ -1032,6 +1047,7 @@ fn draw_confirm_modal_with_style(
     if !primitives::rect_is_finite(screen) {
         return SpConfirmOutcome::dismissed(false);
     }
+    let active = active && ui.is_enabled() && extent.is_finite() && extent > 0.0;
     // Invalid or missing focus must not inherit a destructive choice.
     if focus.current != Some(spec.cancel_id) && focus.current != Some(spec.confirm_id) {
         // Entry or a changed request: paint Cancel as primary on this frame,
@@ -1096,7 +1112,7 @@ fn draw_confirm_modal_with_style(
     }
     let chrome = primitives::sp_modal_dialog_shell(ui, screen, card, extent, s);
     let clip = card.intersect(screen);
-    let offset = scroll_offset(scroll, stick_delta, content_h, card.height());
+    let offset = scroll_offset(scroll, if active { stick_delta } else { 0.0 }, content_h, card.height());
     let (button_y, visible_button_h) = confirm_footer(card.top(), card.bottom(), pad_y, btn_h);
     let body_bottom = (button_y - button_gap_y).max(clip.top());
     let body_clip = Rect::from_min_max(clip.min, pos2(clip.right(), body_bottom));
@@ -1131,9 +1147,14 @@ fn draw_confirm_modal_with_style(
         }
     }
     let buttons = Rect::from_min_size(pos2(card.left() + pad_x, button_y), vec2(inner_w, visible_button_h));
+    // Retain Cancel's visual state on the disabled child without registering
+    // hidden button targets in the live modal's focus graph.
+    let mut paint_only_focus = Focus::default();
+    paint_only_focus.current = Some(spec.cancel_id);
+    let paint_focus = if active { focus } else { &mut paint_only_focus };
     let outcome = paint_cancel_confirm_pair(
         ui,
-        focus,
+        paint_focus,
         clip,
         buttons,
         spec.cancel_id,
@@ -2428,6 +2449,39 @@ mod tests {
                     assert!(!focus.take_press());
                 },
             );
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn tc7_covered_and_zero_extent_layers_do_not_register_live_hits_or_replay_a() {
+        let spec = restart_confirm_spec();
+        let model = SystemPowerModalModel {
+            available_actions: vec![(power_row_id(PowerAction::Restart), icons::REFRESH,
+                "Restart".into(), true, PowerAction::Restart)],
+            pending_focus_id: None, notes: Vec::new(),
+        };
+        let ctx = egui::Context::default();
+        for (active, extent) in [(false, 1.0), (true, 0.0)] {
+            let mut parent = Focus::default();
+            parent.current = Some(power_row_id(PowerAction::Restart));
+            let mut scroll = Scroller::default();
+            let mut child = Focus::default();
+            child.current = Some(spec.confirm_id);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
+                parent.begin(ui, None, true);
+                assert_eq!(draw_system_power_modal(ui, &mut parent, &mut scroll, screen(),
+                    1.0, extent, 0.0, active, &model), (None, false));
+                assert!(!parent.exists(power_row_id(PowerAction::Restart)) && !parent.exists(menu_id("back")));
+                assert!(!parent.take_press());
+                child.begin(ui, None, true);
+                let outcome = draw_confirm_modal(ui, &mut child, &mut scroll, screen(),
+                    1.0, extent, 0.0, active, &spec);
+                assert!(!outcome.confirm_activated && !outcome.cancel_activated);
+                assert!(!child.exists(spec.cancel_id) && !child.exists(spec.confirm_id));
+                assert_eq!(child.current, Some(spec.cancel_id));
+                assert!(!child.take_press());
+            });
             out.textures_delta.clear();
         }
     }

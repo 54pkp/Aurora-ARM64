@@ -454,6 +454,8 @@ pub(crate) enum GearMenuView {
 /// (owned by `BigPicture::game_gear_menu`, synced with `FocusArbitratorState`).
 pub(crate) struct GameGearMenuState {
     pub app_id: AppId,
+    // A retained Gear stack belongs to its original account and app, not the next model.
+    bound_owner: Option<model::SteamId>,
     pub view: GearMenuView,
     pub focus: Focus,
     pub scroll: Scroller,
@@ -469,6 +471,7 @@ impl GameGearMenuState {
     pub(crate) fn new(app_id: AppId, now: f64) -> Self {
         Self {
             app_id,
+            bound_owner: None,
             view: GearMenuView::Root,
             focus: Focus::default(),
             scroll: Scroller::default(),
@@ -1040,6 +1043,13 @@ pub(crate) fn draw_gear_menu(
     if !primitives::rect_is_finite(screen) {
         return (None, false);
     }
+    if state.app_id != model.app_id || state.bound_owner.is_some_and(|owner| owner != model.steam_account) {
+        state.pending_dir = None;
+        state.pending_press = false;
+        state.focus.take_press();
+        return (None, true);
+    }
+    state.bound_owner = Some(model.steam_account);
 
     if (model.is_soundtrack && state.view != GearMenuView::Root)
         || (state.view == GearMenuView::RemoveFromCollection && !can_open_remove_collections(model))
@@ -6447,6 +6457,35 @@ mod tests {
             steam_account: 42,
             steam_static_rows: vec![],
             steam_read_only_collections: vec!["Valve Classics".to_owned()],
+        }
+    }
+
+    #[test]
+    fn tc7_gear_retires_on_app_or_account_change_before_a_reaches_new_model() {
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        for change_account in [false, true] {
+            let ctx = egui::Context::default();
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut model = sample_game_gear_model(false, true);
+            model.gap6_keyboard_play = Some(true);
+            let mut gear = GameGearMenuState::new(model.app_id, 0.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                assert_eq!(draw_gear_menu(&mut gear, ui, viewport, 1.0, 1.0, 0.0, &model), (None, false));
+            });
+            out.textures_delta.clear();
+            let old = gear.focus.current.expect("old model registered a real row");
+            if change_account { model.steam_account += 1; } else { model.app_id += 1; }
+            gear.handle_press(Press::A, 2.0);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                assert_eq!(draw_gear_menu(&mut gear, ui, viewport, 1.0, 2.0, 0.0, &model), (None, true));
+                assert!(!gear.pending_press && !gear.focus.take_press());
+                assert_eq!(gear.focus.current, Some(old));
+                let mut fresh = GameGearMenuState::new(model.app_id, 2.0);
+                assert_eq!(draw_gear_menu(&mut fresh, ui, viewport, 1.0, 2.0, 0.0, &model), (None, false));
+                assert_eq!(fresh.bound_owner, Some(model.steam_account));
+                assert!(fresh.focus.current.is_some());
+            });
+            out.textures_delta.clear();
         }
     }
 
