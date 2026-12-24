@@ -298,9 +298,44 @@ impl PropertyPerformance {
 fn paint_property_performance(
     painter: &egui::Painter, first: Rect, readout: PropertyPerformance, s: f32,
 ) -> f32 {
+    paint_property_performance_inner(painter, first, readout, s, false)
+}
+
+fn paint_property_performance_inner(
+    painter: &egui::Painter, first: Rect, readout: PropertyPerformance, s: f32, card_style: bool,
+) -> f32 {
+    let total_rows = if matches!(readout, PropertyPerformance::Resolved(..)) { 10 } else { 2 };
     let mut rect = first;
+    let mut row_idx = 0usize;
     let mut row = |label: &str, value: &str| {
-        primitives::sp_row_info(painter, rect, label, value, s);
+        if card_style {
+            let visible = rect.intersect(painter.clip_rect());
+            if visible.is_positive() {
+                let row_p = painter.with_clip_rect(visible);
+                let pad = (12.0 * s).min(rect.width() * 0.08);
+                let inner_w = (rect.width() - 2.0 * pad).max(1.0);
+                let val_font = w::font(SpTypography::ACTIVITY_META * s);
+                let val_w = paint::text_width(&row_p, value, val_font.clone()).min(inner_w * 0.55);
+                let lbl_w = (inner_w - val_w - 12.0 * s).max(1.0);
+                paint::line(
+                    &row_p, pos2(rect.left() + pad, rect.center().y), Align2::LEFT_CENTER,
+                    label, w::font(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL, lbl_w,
+                );
+                paint::line(
+                    &row_p, pos2(rect.right() - pad, rect.center().y), Align2::RIGHT_CENTER,
+                    value, val_font, SpPalette::HIGH_EMPHASIS, val_w.max(1.0),
+                );
+                if row_idx + 1 < total_rows {
+                    row_p.line_segment(
+                        [pos2(rect.left() + pad, rect.bottom() - 0.5), pos2(rect.right() - pad, rect.bottom() - 0.5)],
+                        Stroke::new(1.0, SpPalette::FIELD_SEPARATOR),
+                    );
+                }
+            }
+        } else {
+            primitives::sp_row_info(painter, rect, label, value, s);
+        }
+        row_idx += 1;
         rect = rect.translate(vec2(0.0, first.height()));
     };
     match readout {
@@ -2249,15 +2284,17 @@ fn wide_update_selector(ui: &Ui, focus: &mut Focus, id: Id, clip: Rect, x: f32, 
     let p = ui.painter().with_clip_rect(clip);
     let hit = focus.item(ui, id, well, clip, Place::Page);
     if let Some(resp) = hit.response { resp.on_hover_cursor(egui::CursorIcon::PointingHand); }
-    let card_fill = if hit.focused { SpPalette::GREYNEUTRAL_8 } else { SpPalette::GREYNEUTRAL_6 };
+    let card_fill = if hit.focused { SpPalette::SETTINGS_FOCUS_END } else { SpPalette::GREYNEUTRAL_6 };
     p.rect_filled(card, primitives::corner_radius(2.0 * s), card_fill);
-    paint::line(&p, pos2(x + inset, y + 19.0 * s), Align2::LEFT_CENTER, label,
+    paint::line(&p, pos2(x + inset, y + 22.0 * s), Align2::LEFT_CENTER, label,
         w::font(SpTypography::FIELD_LABEL * s),
         if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL },
         width - 2.0 * inset);
     if let Some(help) = help {
         paint::line(&p, pos2(x + inset, y + 50.0 * s), Align2::LEFT_CENTER, help,
-            w::font(SpTypography::FIELD_DESC * s), SpPalette::GREYNEUTRAL_12, width - 2.0 * inset);
+            w::font(SpTypography::FIELD_DESC * s),
+            if hit.focused { SpPalette::FIELD_LABEL } else { SpPalette::GREYNEUTRAL_12 },
+            width - 2.0 * inset);
     }
     let well_fill = if hit.focused { SpPalette::FOCUS_BG } else { Color32::from_rgb(68, 70, 77) };
     let well_ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL };
@@ -2334,11 +2371,12 @@ fn paint_properties_card_toggle(
         let text_x = rect.left() + pad;
         let text_w = (track.left() - text_x - 12.0 * s).max(1.0);
         let ink = if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
+        let sub_ink = if hit.focused { SpPalette::FIELD_LABEL } else { SpPalette::GREYNEUTRAL_12 };
         if let Some(sub) = sub {
             paint::line(&p, pos2(text_x, rect.top() + 22.0 * s), Align2::LEFT_CENTER,
                 label, w::font(SpTypography::FIELD_LABEL * s), ink, text_w);
             paint::line(&p, pos2(text_x, rect.top() + 44.0 * s), Align2::LEFT_CENTER,
-                sub, w::font(SpTypography::FIELD_DESC * s), SpPalette::GREYNEUTRAL_12, text_w);
+                sub, w::font(SpTypography::FIELD_DESC * s), sub_ink, text_w);
         } else {
             paint::line(&p, pos2(text_x, rect.center().y), Align2::LEFT_CENTER,
                 label, w::font(SpTypography::FIELD_LABEL * s), ink, text_w);
@@ -2369,7 +2407,8 @@ fn paint_properties_card_dropdown(
         p.rect_filled(rect, cr, card_fill);
         let pad = (12.0 * s).min(rect.width() * 0.08);
         let inner_w = (rect.width() - 2.0 * pad).max(1.0);
-        let well_w = (rect.width() * 0.28).clamp(180.0 * s, 290.0 * s).min(inner_w * 0.5);
+        // Official sp.css `--gamepad-field-control-min-width: 250px`, capped at 50% inner width.
+        let well_w = (rect.width() * 0.28).clamp(250.0 * s, 290.0 * s).min(inner_w * 0.5);
         let well_h = (40.0 * s).min((rect.height() - 6.0 * s).max(0.0)).min(rect.height());
         let well = Rect::from_center_size(
             pos2(rect.right() - pad - well_w * 0.5, rect.center().y),
@@ -2381,11 +2420,12 @@ fn paint_properties_card_dropdown(
         let text_x = rect.left() + pad;
         let text_w = (well.left() - text_x - 12.0 * s).max(1.0);
         let title_ink = if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
+        let sub_ink = if hit.focused { SpPalette::FIELD_LABEL } else { SpPalette::GREYNEUTRAL_12 };
         if let Some(sub) = sub {
             paint::line(&p, pos2(text_x, rect.center().y - 10.0 * s), Align2::LEFT_CENTER,
                 label, w::font(SpTypography::FIELD_LABEL * s), title_ink, text_w);
             paint::line(&p, pos2(text_x, rect.center().y + 12.0 * s), Align2::LEFT_CENTER,
-                sub, w::font(SpTypography::FIELD_DESC * s), SpPalette::GREYNEUTRAL_11, text_w);
+                sub, w::font(SpTypography::FIELD_DESC * s), sub_ink, text_w);
         } else {
             paint::line(&p, pos2(text_x, rect.center().y), Align2::LEFT_CENTER,
                 label, w::font(SpTypography::FIELD_LABEL * s), title_ink, text_w);
@@ -2454,11 +2494,12 @@ fn paint_properties_card_action(
         } else {
             SpPalette::FIELD_LABEL
         };
+        let sub_ink = if hit.focused { SpPalette::FIELD_LABEL } else { SpPalette::GREYNEUTRAL_12 };
         if let Some(sub) = sub {
             paint::line(&p, pos2(text_x, rect.center().y - 10.0 * s), Align2::LEFT_CENTER,
                 label, font, title_ink, text_w);
             paint::line(&p, pos2(text_x, rect.center().y + 12.0 * s), Align2::LEFT_CENTER,
-                sub, w::font(SpTypography::FIELD_DESC * s), SpPalette::GREYNEUTRAL_11, text_w);
+                sub, w::font(SpTypography::FIELD_DESC * s), sub_ink, text_w);
         } else {
             paint::line(&p, pos2(text_x, rect.center().y), Align2::LEFT_CENTER,
                 label, font, title_ink, text_w);
@@ -2467,13 +2508,28 @@ fn paint_properties_card_action(
     hit.activated
 }
 
+/// SteamOS `tb1d2.properties.*` read-only `#23262e` card (`2px` radius, `12px` padding,
+/// zero bottom hairline) so passive info cards stay visually seamless with toggle/action cards.
 fn paint_properties_card_info(ui: &Ui, rect: Rect, clip: Rect, label: &str, value: &str, s: f32) {
     let visible = rect.intersect(clip);
     if !visible.is_positive() {
         return;
     }
-    property_field_background(ui, rect, visible, s, SpPalette::GREYNEUTRAL_6);
-    primitives::sp_row_info(&ui.painter().with_clip_rect(visible), rect, label, value, s);
+    let p = ui.painter().with_clip_rect(visible);
+    p.rect_filled(rect, primitives::corner_radius(2.0 * s), SpPalette::GREYNEUTRAL_6);
+    let pad = (12.0 * s).min(rect.width() * 0.08);
+    let inner_w = (rect.width() - 2.0 * pad).max(1.0);
+    let val_font = w::font(SpTypography::ACTIVITY_META * s);
+    let val_w = paint::text_width(&p, value, val_font.clone()).min(inner_w * 0.55);
+    let lbl_w = (inner_w - val_w - 12.0 * s).max(1.0);
+    paint::line(
+        &p, pos2(rect.left() + pad, rect.center().y), Align2::LEFT_CENTER,
+        label, w::font(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL, lbl_w,
+    );
+    paint::line(
+        &p, pos2(rect.right() - pad, rect.center().y), Align2::RIGHT_CENTER,
+        value, val_font, SpPalette::HIGH_EMPHASIS, val_w.max(1.0),
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2549,8 +2605,7 @@ fn paint_property_language_entry(
             activation_ready && !focus.moved && hit.activated && (already_focused || hit.primary_clicked)
         }
         PropertyLanguageAccess::ReadOnly => {
-            primitives::sp_row_info(&ui.painter().with_clip_rect(clip), rect,
-                t!("Installed"), value, s);
+            paint_properties_card_info(ui, rect, clip, t!("Installed"), value, s);
             false
         }
         PropertyLanguageAccess::Hidden => false,
@@ -2748,8 +2803,28 @@ fn paint_soundtrack_readonly_properties(
 
 /// Render the Launch Preview, optional Reset Compatibility Preference callout, and
 /// Refresh Launch Preview action inside `Properties -> Compatibility` (relocated off Game Detail).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 fn paint_launch_preview_section(
+    ui: &Ui,
+    focus: &mut Focus,
+    left: f32,
+    width: f32,
+    y: f32,
+    id: AppId,
+    preview_text: &str,
+    missing_tool: Option<&str>,
+    show_refresh: bool,
+    s: f32,
+) -> (f32, LaunchPreviewAction) {
+    let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
+    paint_launch_preview_section_inner(
+        ui, focus, left, width, y, id, preview_text, missing_tool, show_refresh,
+        false, (row_h, row_h, 36.0 * s, 6.0 * s), s,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_launch_preview_section_inner(
     ui: &Ui,
     focus: &mut Focus,
     left: f32,
@@ -2759,19 +2834,29 @@ fn paint_launch_preview_section(
     preview_text: &str,
     missing_tool: Option<&str>,
     show_refresh: bool,
+    odin_body: bool,
+    card_metrics: (f32, f32, f32, f32),
     s: f32,
 ) -> (f32, LaunchPreviewAction) {
     let clip = ui.clip_rect();
     let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
+    let (card_single_h, card_detail_h, card_sub_h, card_gap) = card_metrics;
     let mut action = LaunchPreviewAction::None;
 
-    let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 28.0 * s));
-    primitives::sp_section_header(ui.painter(), hdr, t!("Launch preview"), s);
-    y = hdr.bottom() + 4.0 * s;
+    if odin_body {
+        y = paint_properties_subheading(ui, clip, left, y, width, t!("Launch preview"), card_sub_h, s);
+        let info_rect = Rect::from_min_size(pos2(left, y), vec2(width, card_single_h));
+        paint_properties_card_info(ui, info_rect, clip, t!("Launch preview"), preview_text, s);
+        y += card_single_h + card_gap;
+    } else {
+        let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 28.0 * s));
+        primitives::sp_section_header(ui.painter(), hdr, t!("Launch preview"), s);
+        y = hdr.bottom() + 4.0 * s;
 
-    let info_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-    primitives::sp_row_info(ui.painter(), info_rect, t!("Launch preview"), preview_text, s);
-    y += row_h + 6.0 * s;
+        let info_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+        primitives::sp_row_info(ui.painter(), info_rect, t!("Launch preview"), preview_text, s);
+        y += row_h + 6.0 * s;
+    }
 
     if let Some(tool) = missing_tool {
         let warn_h = 56.0 * s;
@@ -2785,45 +2870,49 @@ fn paint_launch_preview_section(
         );
         y = warn_rect.bottom() + 8.0 * s;
 
-        let reset_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-        if primitives::sp_row_action(
-            ui,
-            focus,
-            Id::unique(("bp-manage-reset-compat", id)),
-            reset_rect,
-            clip,
-            t!("Reset compatibility preference"),
-            None,
-            Some(tool),
-            false,
-            s,
-        )
-        .activated
-        {
+        let reset_act = if odin_body {
+            let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
+            y += card_detail_h + card_gap;
+            paint_properties_card_action(
+                ui, focus, Id::unique(("bp-manage-reset-compat", id)), r, clip,
+                t!("Reset compatibility preference"), Some(tool), Some(t!("Reset")), false, s,
+            )
+        } else {
+            let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+            y += row_h + 6.0 * s;
+            primitives::sp_row_action(
+                ui, focus, Id::unique(("bp-manage-reset-compat", id)), r, clip,
+                t!("Reset compatibility preference"), None, Some(tool), false, s,
+            ).activated
+        };
+        if reset_act {
             action = LaunchPreviewAction::ResetCompat;
         }
-        y += row_h + 6.0 * s;
     }
 
     if show_refresh {
-        let refresh_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-        let hit = primitives::sp_row_action(
-            ui,
-            focus,
-            Id::unique(("bp-props-refresh-preview", id)),
-            refresh_rect,
-            clip,
-            t!("Refresh launch preview without starting"),
-            None,
-            None,
-            false,
-            s,
-        );
-        y += row_h + 6.0 * s;
-        if hit.activated {
+        let refresh_id = Id::unique(("bp-props-refresh-preview", id));
+        let (activated, focused) = if odin_body {
+            let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
+            y += card_detail_h + card_gap;
+            let act = paint_properties_card_action(
+                ui, focus, refresh_id, r, clip,
+                t!("Refresh launch preview without starting"), None, Some(t!("Refresh")), false, s,
+            );
+            (act, focus.current == Some(refresh_id))
+        } else {
+            let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+            let hit = primitives::sp_row_action(
+                ui, focus, refresh_id, r, clip,
+                t!("Refresh launch preview without starting"), None, None, false, s,
+            );
+            y += row_h + 6.0 * s;
+            (hit.activated, hit.focused)
+        };
+        if activated {
             action = LaunchPreviewAction::RefreshPreview;
         }
-        if hit.focused {
+        if focused {
             let advice = t!(
                 "If the launcher closed early, check the library drive and Compatibility. For x86 Linux games, also check FEX and guest libraries. Press Play to retry."
             );
@@ -3702,12 +3791,17 @@ fn draw_properties_inner(
                 f.s = orig_s;
                 return (y - top).max(orig_view.height());
             }
-            let tile_h = (46.0 * s).max(paint::MIN_HIT_TARGET_PX);
+            let tile_h = if odin_body { card_single_h } else { (46.0 * s).max(paint::MIN_HIT_TARGET_PX) };
             let overlay_tile = Rect::from_min_size(pos2(left, y), vec2(width, tile_h));
             let overlay_id = Id::unique(("bp-manage-overlay", id));
             let overlay_hit = if compact {
                 general_fold::toggle(ui, &mut bp.focus, overlay_id, form.rect(Band::Overlay), clip,
                     t!("Enable the Steam Overlay while in-game"), snap.overlay_on, unit)
+            } else if odin_body {
+                paint_properties_card_toggle(
+                    ui, &mut bp.focus, overlay_id, overlay_tile, clip,
+                    t!("Enable the Steam Overlay while in-game"), None, snap.overlay_on, s,
+                )
             } else {
                 property_field_background(ui, overlay_tile, clip, s, SpPalette::GREYNEUTRAL_6);
                 primitives::sp_row_toggle(
@@ -3720,7 +3814,7 @@ fn draw_properties_inner(
                     lib.set_game_overlay(id, !snap.overlay_on)
                 });
             }
-            y += tile_h + 6.0 * s;
+            y += tile_h + if odin_body { card_gap } else { 6.0 * s };
 
             if !compact && show_language {
                 let status = if language_access == PropertyLanguageAccess::Select && !snap.language.is_empty() {
@@ -3729,7 +3823,7 @@ fn draw_properties_inner(
                     installed_language.as_deref().map(game_language::label)
                         .unwrap_or_else(|| t!("Keep game language")).to_owned()
                 };
-                let lang_h = (64.0 * s).max(paint::MIN_HIT_TARGET_PX);
+                let lang_h = if odin_body { card_detail_h } else { (64.0 * s).max(paint::MIN_HIT_TARGET_PX) };
                 let rect = Rect::from_min_size(pos2(left, y), vec2(width, lang_h));
                 let ready = property_language_row_ready(ui.ctx(), language_scope, rect, clip, &mut drawn.language);
                 if paint_property_language_entry(
@@ -3738,7 +3832,7 @@ fn draw_properties_inner(
                     drawn.language = false;
                     bp.open(Page::GameLanguage(id), f.now);
                 }
-                y += lang_h;
+                y += lang_h + if odin_body { card_gap } else { 0.0 };
             }
 
             #[cfg(target_os = "linux")]
@@ -3746,9 +3840,20 @@ fn draw_properties_inner(
                 let cfg = client::runtime_config::get(id);
                 let value = resolution_label(cfg.resolution_override.as_deref().unwrap_or("Default"));
                 let resolution_id = Id::unique(("bp-manage-resolution", id));
+                if !compact && odin_body {
+                    y += 14.0 * s;
+                    y = paint_properties_subheading(ui, clip, left, y, width, t!("Maximum game resolution"), card_sub_h, s);
+                }
+                let res_h = if !compact && odin_body { card_detail_h } else { row_h };
                 let resolution_hit = if compact {
                     form.text(ui, clip, Band::ResolutionTitle, t!("Maximum game resolution"), false, false);
                     general_fold::resolution(ui, &mut bp.focus, resolution_id, form.rect(Band::Resolution), clip, value, unit)
+                } else if odin_body {
+                    paint_properties_card_dropdown(
+                        ui, &mut bp.focus, resolution_id,
+                        Rect::from_min_size(pos2(left, y), vec2(width, res_h)), clip,
+                        t!("Maximum game resolution"), Some(t!("Requires Gamescope at launch")), value, s,
+                    )
                 } else { primitives::sp_row_action(ui, &mut bp.focus, resolution_id,
                     Rect::from_min_size(pos2(left, y), vec2(width, row_h)), clip, t!("Maximum game resolution"),
                     Some(t!("Requires Gamescope at launch")), Some(value), false, s).activated };
@@ -3756,16 +3861,29 @@ fn draw_properties_inner(
                     active_dropdown = Some(PropertiesDropdownKind::Resolution);
                     ui.ctx().request_repaint();
                 }
-                y += row_h;
+                y += res_h + if !compact && odin_body { card_gap } else { 0.0 };
                 let internal_id = Id::unique(("bp-manage-resolution-internal", id));
+                let int_h = if !compact && odin_body { card_single_h } else { row_h };
                 let internal_hit = if cfg.resolution_override.is_none() {
-                    let rect = if compact { form.rect(Band::Internal) }
-                        else { Rect::from_min_size(pos2(left,y),vec2(width,row_h)) };
-                    primitives::sp_row_info(ui.painter(),rect,t!("Apply to internal display"),t!("Use global display setting"),s);
+                    if compact {
+                        primitives::sp_row_info(ui.painter(), form.rect(Band::Internal), t!("Apply to internal display"), t!("Use global display setting"), s);
+                    } else if odin_body {
+                        paint_properties_card_info(ui, Rect::from_min_size(pos2(left, y), vec2(width, int_h)), clip,
+                            t!("Apply to internal display"), t!("Use global display setting"), s);
+                    } else {
+                        primitives::sp_row_info(ui.painter(), Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                            t!("Apply to internal display"), t!("Use global display setting"), s);
+                    }
                     false
                 } else if compact {
                     general_fold::toggle(ui, &mut bp.focus, internal_id, form.rect(Band::Internal), clip,
                         t!("Apply to internal display"), cfg.apply_resolution_to_internal, unit)
+                } else if odin_body {
+                    paint_properties_card_toggle(
+                        ui, &mut bp.focus, internal_id,
+                        Rect::from_min_size(pos2(left, y), vec2(width, int_h)), clip,
+                        t!("Apply to internal display"), None, cfg.apply_resolution_to_internal, s,
+                    )
                 } else { primitives::sp_row_toggle(ui, &mut bp.focus, internal_id,
                     Rect::from_min_size(pos2(left, y), vec2(width, row_h)), clip, t!("Apply to internal display"),
                     None, cfg.apply_resolution_to_internal, s).activated };
@@ -3774,7 +3892,7 @@ fn draw_properties_inner(
                         f.actions.push(extensions::Action::Toast(t!("Display preference could not be saved: {err}", err = err.to_string())));
                     }
                 }
-                y += row_h;
+                y += int_h + if !compact && odin_body { card_gap } else { 0.0 };
             }
 
             // Steam Cloud section.
@@ -3793,10 +3911,15 @@ fn draw_properties_inner(
                     + 12.0 * s;
             } else if let Some(cloud_cfg) = owned.as_ref().and_then(|o| o.cloud.as_ref()) {
                 if !compact {
-                    y += 28.0 * s;
-                    paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, t!("Steam Cloud"),
-                        w::font_semibold(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL, width);
-                    y += 28.0 * s;
+                    if odin_body {
+                        y += 14.0 * s;
+                        y = paint_properties_subheading(ui, clip, left, y, width, t!("Steam Cloud"), card_sub_h, s);
+                    } else {
+                        y += 28.0 * s;
+                        paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, t!("Steam Cloud"),
+                            w::font_semibold(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL, width);
+                        y += 28.0 * s;
+                    }
                 }
 
                 if compact {
@@ -3836,14 +3959,24 @@ fn draw_properties_inner(
                 }
                 let report = f.app.state.cloud.get(&id).cloned();
                 let syncing = f.app.state.cloud_syncing.contains(&id);
-                let cloud_tile = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+                let note = (cloud_on && !global_on).then(|| t!("On (global sync off)"));
+                let cloud_h = if !compact && odin_body {
+                    if note.is_some() { card_detail_h } else { card_single_h }
+                } else {
+                    row_h
+                };
+                let cloud_tile = Rect::from_min_size(pos2(left, y), vec2(width, cloud_h));
                 let cloud_id = Id::unique(("bp-manage-cloud-toggle", id));
                 let cloud_hit = if compact {
                     let label = t!("Keep {game} saves in Steam Cloud", game = name.clone());
                     general_fold::toggle(ui, &mut bp.focus, cloud_id, form.rect(Band::Cloud), clip, &label, cloud_on, unit)
+                } else if odin_body {
+                    paint_properties_card_toggle(
+                        ui, &mut bp.focus, cloud_id, cloud_tile, clip,
+                        t!("Keep saves in sync with Steam Cloud"), note, cloud_on, s,
+                    )
                 } else {
                     property_field_background(ui, cloud_tile, clip, s, SpPalette::GREYNEUTRAL_6);
-                    let note = (cloud_on && !global_on).then(|| t!("On (global sync off)"));
                     primitives::sp_row_toggle(
                         ui, &mut bp.focus, cloud_id, cloud_tile, clip,
                         t!("Keep saves in sync with Steam Cloud"), note, cloud_on, s,
@@ -3854,7 +3987,7 @@ fn draw_properties_inner(
                         lib.set_game_cloud(cx, id, !cloud_on)
                     });
                 }
-                y += row_h;
+                y += cloud_h + if !compact && odin_body { card_gap } else { 0.0 };
 
                 let quota = report
                     .as_ref()
@@ -3893,14 +4026,22 @@ fn draw_properties_inner(
                     format!("{used} / {}", ui::bytes(quota))
                 };
                 if !compact {
-                    primitives::sp_row_info(
-                        ui.painter(),
-                        Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                        t!("Steam Cloud"),
-                        &summary,
-                        s,
-                    );
-                    y += row_h;
+                    if odin_body {
+                        paint_properties_card_info(
+                            ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
+                            clip, t!("Steam Cloud"), &summary, s,
+                        );
+                        y += card_single_h + card_gap;
+                    } else {
+                        primitives::sp_row_info(
+                            ui.painter(),
+                            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                            t!("Steam Cloud"),
+                            &summary,
+                            s,
+                        );
+                        y += row_h;
+                    }
                 }
 
                 if compact { form.text(ui, clip, Band::Quota, &summary, true, true); }
@@ -4186,37 +4327,42 @@ fn draw_properties_inner(
                 // Keep Aurora-specific options reachable without putting them ahead
                 // of the official overlay / language / cloud controls.
                 y += 14.0 * s;
-                let extra = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
-                primitives::sp_section_header(ui.painter(), extra, t!("Options"), s);
-                y = extra.bottom() + 4.0 * s;
+                if odin_body {
+                    y = paint_properties_subheading(ui, clip, left, y, width, t!("Options"), card_sub_h, s);
+                } else {
+                    let extra = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+                    primitives::sp_section_header(ui.painter(), extra, t!("Options"), s);
+                    y = extra.bottom() + 4.0 * s;
+                }
 
                 let fav_id = Id::unique(("bp-manage-fav", id));
-                if primitives::sp_row_toggle(
-                    ui,
-                    &mut bp.focus,
-                    fav_id,
-                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                    clip,
-                    t!("Favorite"),
-                    None,
-                    snap.favorite,
-                    s,
-                )
-                .activated
-                {
+                let fav_act = if odin_body {
+                    let r = Rect::from_min_size(pos2(left, y), vec2(width, card_single_h));
+                    y += card_single_h + card_gap;
+                    paint_properties_card_toggle(ui, &mut bp.focus, fav_id, r, clip, t!("Favorite"), None, snap.favorite, s)
+                } else {
+                    let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+                    y += row_h;
+                    primitives::sp_row_toggle(ui, &mut bp.focus, fav_id, r, clip, t!("Favorite"), None, snap.favorite, s).activated
+                };
+                if fav_act {
                     with_library(f.app, f.actions, |lib, cx| lib.toggle_favorite(cx, id));
                     bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
                 }
-                y += row_h;
             }
 
             // Launch options row (supports active OSK draft).
             let edit_id = Id::unique(("bp-launch-options", id));
+            if !compact && odin_body {
+                y += 14.0 * s;
+                y = paint_properties_subheading(ui, clip, left, y, width, t!("Launch options"), card_sub_h, s);
+            }
+            let edit_h = if !compact && odin_body { (40.0 * s).max(hit_floor) } else { row_h };
             let edit_rect = if compact {
                 form.text(ui, clip, Band::LaunchTitle, t!("Launch options"), false, false);
                 form.text(ui, clip, Band::LaunchCopy, t!("Advanced users may enter their launch options here."), true, false);
                 form.rect(Band::Launch)
-            } else { Rect::from_min_size(pos2(left, y), vec2(width, row_h)) };
+            } else { Rect::from_min_size(pos2(left, y), vec2(width, edit_h)) };
             let current_opts = with_library(f.app, f.actions, |lib, _| {
                 lib.game_launch_options(id).to_owned()
             })
@@ -4231,6 +4377,8 @@ fn draw_properties_inner(
             };
             let edit_hit = if compact {
                 general_fold::launch(ui, &mut bp.focus, edit_id, edit_rect, clip, &current_opts, editing, unit)
+            } else if odin_body {
+                general_fold::launch(ui, &mut bp.focus, edit_id, edit_rect, clip, &current_opts, editing, s)
             } else { primitives::sp_row_action(
                 ui,
                 &mut bp.focus,
@@ -4272,7 +4420,7 @@ fn draw_properties_inner(
                 ));
                 ui.ctx().request_repaint();
             }
-            y += row_h;
+            y += edit_h;
 
             if !compact && let Some(notice) = remote_play::game_notice(
                 owned.as_ref().map_or(&[], |a| a.categories.as_slice()),
@@ -4355,7 +4503,7 @@ fn draw_properties_inner(
                     && f.app.state.launching.is_none()
                     && f.app.state.playing.is_none();
 
-                let (next_y, preview_action) = paint_launch_preview_section(
+                let (next_y, preview_action) = paint_launch_preview_section_inner(
                     ui,
                     &mut bp.focus,
                     left,
@@ -4365,6 +4513,8 @@ fn draw_properties_inner(
                     &hint,
                     missing_tool.as_deref(),
                     show_refresh,
+                    odin_body,
+                    (card_single_h, card_detail_h, card_sub_h, card_gap),
                     s,
                 );
                 y = next_y;
@@ -4429,6 +4579,13 @@ fn draw_properties_inner(
                     }
                     LaunchPreviewAction::None => {}
                 }
+            } else if odin_body {
+                y = paint_properties_subheading(ui, clip, left, y, width, t!("Launch preview"), card_sub_h, s);
+                paint_properties_card_info(
+                    ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
+                    clip, t!("Launch preview"), t!("Not installed"), s,
+                );
+                y += card_single_h + card_gap;
             } else {
                 let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
                 primitives::sp_section_header(ui.painter(), hdr, t!("Launch preview"), s);
@@ -4506,6 +4663,28 @@ fn draw_properties_inner(
                     ui.ctx().request_repaint();
                 }
                 y = bottom + 16.0 * fields.unit;
+            } else if odin_body {
+                let auto_r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
+                if paint_properties_card_dropdown(
+                    ui, &mut bp.focus, auto_id, auto_r, clip,
+                    t!("Automatic updates"), None,
+                    manage::auto_update_label(normalize_update_policy(snap.auto_update)), s,
+                ) {
+                    active_dropdown = Some(PropertiesDropdownKind::AutoUpdate);
+                    ui.ctx().request_repaint();
+                }
+                y += card_detail_h + card_gap;
+
+                let bg_r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
+                if paint_properties_card_dropdown(
+                    ui, &mut bp.focus, background_id, bg_r, clip,
+                    t!("Background downloads"), None,
+                    manage::background_dl_label(snap.background), s,
+                ) {
+                    active_dropdown = Some(PropertiesDropdownKind::BackgroundDownloads);
+                    ui.ctx().request_repaint();
+                }
+                y += card_detail_h + 14.0 * s;
             } else {
                 let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
                 primitives::sp_section_header(ui.painter(), hdr, t!("Updates"), s);
@@ -4740,20 +4919,22 @@ fn draw_properties_inner(
                         } else {
                             free_str
                         };
-                        if primitives::sp_row_action(
-                            ui,
-                            &mut bp.focus,
-                            Id::unique(("bp-manage-move", id, &dest)),
-                            Rect::from_min_size(pos2(left, y), vec2(width, move_h)),
-                            clip,
-                            &label,
-                            None,
-                            Some(&status),
-                            false,
-                            s,
-                        )
-                        .activated
-                        {
+                        let move_act = if odin_body {
+                            let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
+                            y += card_detail_h + card_gap;
+                            paint_properties_card_action(
+                                ui, &mut bp.focus, Id::unique(("bp-manage-move", id, &dest)),
+                                r, clip, &label, None, Some(&status), false, s,
+                            )
+                        } else {
+                            let r = Rect::from_min_size(pos2(left, y), vec2(width, move_h));
+                            y += move_h + move_gap;
+                            primitives::sp_row_action(
+                                ui, &mut bp.focus, Id::unique(("bp-manage-move", id, &dest)),
+                                r, clip, &label, None, Some(&status), false, s,
+                            ).activated
+                        };
+                        if move_act {
                             if op_busy {
                                 manage::notify_locked(bp, f, manage::busy_message());
                             } else {
@@ -4788,7 +4969,6 @@ fn draw_properties_inner(
                                 }
                             }
                         }
-                        y += move_h + move_gap;
                     }
                 }
 
@@ -5092,7 +5272,7 @@ fn draw_properties_inner(
             }
         }
         GamePropertiesTab::Betas => {
-            if wide_fields.is_none() {
+            if wide_fields.is_none() && !odin_body {
                 let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
                 primitives::sp_section_header(ui.painter(), hdr, t!("Game Versions & Betas"), s);
                 y = hdr.bottom() + 4.0 * s;
@@ -5106,14 +5286,22 @@ fn draw_properties_inner(
                 let mut public_branches = manage::version_rows(&o.branches, installed_branch, chosen);
                 sort_public_versions(&mut public_branches);
                 if public_branches.is_empty() {
-                    primitives::sp_row_info(
-                        ui.painter(),
-                        Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                        t!("Versions & betas"),
-                        t!("None (default version)"),
-                        s,
-                    );
-                    y += row_h;
+                    if odin_body {
+                        paint_properties_card_info(
+                            ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
+                            clip, t!("Versions & betas"), t!("None (default version)"), s,
+                        );
+                        y += card_single_h + card_gap;
+                    } else {
+                        primitives::sp_row_info(
+                            ui.painter(),
+                            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                            t!("Versions & betas"),
+                            t!("None (default version)"),
+                            s,
+                        );
+                        y += row_h;
+                    }
                 } else {
                     let switch = (chosen != installed_branch)
                         .then(|| {
@@ -5147,11 +5335,14 @@ fn draw_properties_inner(
                             None
                         };
                         let branch_id = Id::unique(("bp-manage-beta", id, &branch.name));
-                        let height = wide_fields.map_or(row_h, |fields| fields.version_height(index, hit_floor));
+                        let height = wide_fields.map_or(if odin_body { card_detail_h } else { row_h }, |fields| fields.version_height(index, hit_floor));
                         let rect = Rect::from_min_size(pos2(left, y), vec2(width, height));
                         let activated = if let Some(fields) = wide_fields {
                             wide_version_row(ui, &mut bp.focus, branch_id, rect, clip, branch,
                                 status, selected, index, fields.unit)
+                        } else if odin_body {
+                            paint_properties_card_action(ui, &mut bp.focus, branch_id, rect,
+                                clip, &label, None, status, false, s)
                         } else {
                             primitives::sp_row_action(ui, &mut bp.focus, branch_id, rect,
                                 clip, &label, None, status, false, s).activated
@@ -5164,7 +5355,7 @@ fn draw_properties_inner(
                             let target = branch.name.clone();
                             with_library(f.app, f.actions, |lib, _| lib.set_game_branch(id, target));
                         }
-                        y += height;
+                        y += height + if wide_fields.is_none() && odin_body { card_gap } else { 0.0 };
                     }
 
                     if let (Some(g), Some(switch)) = (&installed, switch) {
@@ -5321,6 +5512,12 @@ fn draw_properties_inner(
                         }
                     }
                 }
+            } else if odin_body {
+                paint_properties_card_info(
+                    ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
+                    clip, t!("Versions & betas"), t!("None (default version)"), s,
+                );
+                y += card_single_h + card_gap;
             } else {
                 primitives::sp_row_info(
                     ui.painter(),
@@ -5455,9 +5652,13 @@ fn draw_properties_inner(
                 .as_ref()
                 .map(|apps| manage::dlc_rows(apps.values(), id))
                 .unwrap_or_default();
-            let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
-            primitives::sp_section_header(ui.painter(), hdr, &t!("DLC ({n})", n = dlcs.len()), s);
-            y = hdr.bottom() + 4.0 * s;
+            if odin_body {
+                y = paint_properties_subheading(ui, clip, left, y, width, &t!("DLC ({n})", n = dlcs.len()), card_sub_h, s);
+            } else {
+                let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+                primitives::sp_section_header(ui.painter(), hdr, &t!("DLC ({n})", n = dlcs.len()), s);
+                y = hdr.bottom() + 4.0 * s;
+            }
 
             if dlcs.is_empty() {
                 if odin_body {
@@ -5859,10 +6060,12 @@ fn draw_properties_inner(
             ] {
                 let preview = Rect::from_min_size(pos2(left, y), vec2((width * 0.34).min(214.0 * s), 58.0 * s));
                 if preview.intersect(clip).is_positive() {
-                    ui.painter().rect_filled(preview, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_5);
+                    let cr = if odin_body { primitives::corner_radius(2.0 * s) } else { CornerRadius::ZERO };
+                    let fill = if odin_body { SpPalette::GREYNEUTRAL_6 } else { SpPalette::GREYNEUTRAL_5 };
+                    ui.painter().with_clip_rect(clip).rect_filled(preview, cr, fill);
                     w::paint_contain(ui, preview, &art, Align2::LEFT_CENTER);
                 }
-                y += 62.0 * s;
+                y += if odin_body { 58.0 * s + card_gap } else { 62.0 * s };
                 let change_id = Id::unique(("bp-game-change-art", id, kind));
                 if first {
                     bp.preferred = Some(change_id);
@@ -5963,11 +6166,12 @@ fn draw_properties_inner(
                 let card = Rect::from_min_size(pos2(left, y), vec2(width, row_h * perf_rows));
                 property_field_background(ui, card, clip.intersect(card), s, SpPalette::GREYNEUTRAL_6);
             }
-            y = paint_property_performance(
+            y = paint_property_performance_inner(
                 &ui.painter().with_clip_rect(clip),
                 Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
                 readout,
                 s,
+                odin_body,
             );
         }
         GamePropertiesTab::Shortcut | GamePropertiesTab::Feedback => {
@@ -8618,6 +8822,73 @@ mod tests {
             if r.rect == r0 && r.fill == SpPalette::GREYNEUTRAL_6)));
         assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
             if r.rect == r2 && r.fill == SpPalette::GREYNEUTRAL_6)));
+    }
+
+    #[test]
+    fn w92_app_properties_15_page_cards_have_zero_hairlines_and_gpfocus_parity() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let s = 1.42;
+        let card = Rect::from_min_size(pos2(438.0, 173.0), vec2(1428.0, 65.3));
+
+        // 1. paint_properties_card_info paints a #23262e card with ZERO stray bottom hairlines.
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_properties_card_info(ui, card, screen, "Size on disk", "1.63 GB", s);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
+            if r.rect == card && r.fill == SpPalette::GREYNEUTRAL_6)));
+        assert!(!out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::LineSegment { .. })),
+            "AppProperties info card must not paint a stray sp_row_info bottom hairline");
+
+        // 2. Card-style Performance readout paints only N-1 internal dividers (no trailing bottom hairline).
+        let first = Rect::from_min_size(pos2(438.0, 173.0), vec2(1428.0, 48.0 * s));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let end_y = paint_property_performance_inner(
+                ui.painter(), first, PropertyPerformance::NotSaved, s, true,
+            );
+            assert!((end_y - (first.top() + 2.0 * first.height())).abs() < 0.01);
+        });
+        out.textures_delta.clear();
+        let dividers = out.shapes.iter().filter(|sh| matches!(&sh.shape, egui::Shape::LineSegment { .. })).count();
+        assert_eq!(dividers, 1, "2-row Performance card must emit exactly 1 internal divider");
+
+        // 3. wide_update_selector uses SETTINGS_FOCUS_END on focus (not GREYNEUTRAL_8) and brightens subtext.
+        let mut focus = Focus::default();
+        let upd_id = Id::unique("w92-wide-upd-focus");
+        focus.current = Some(upd_id);
+        let form = WideBody { top: 40.0 * s, unit: s };
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            let _ = wide_update_selector(
+                ui, &mut focus, upd_id, screen, 438.0, form.first(), 1428.0,
+                "Background downloads", Some("Allow downloads while running?"), "Pause", form,
+            );
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
+            if r.fill == SpPalette::SETTINGS_FOCUS_END)));
+        assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Text(t)
+            if t.galley.job.text == "Allow downloads while running?"
+                && t.galley.job.sections[0].format.color == SpPalette::FIELD_LABEL)));
+
+        // 4. Dropdown card enforces official SteamOS 250 CSS px minimum control well width.
+        let dd_id = Id::unique("w92-dd-min-width");
+        let dd_card = Rect::from_min_size(pos2(438.0, 250.0), vec2(1007.0 * s, 64.0 * s));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            let _ = paint_properties_card_dropdown(
+                ui, &mut focus, dd_id, dd_card, screen, "Override", Some("Requires restart"), "Default", s,
+            );
+        });
+        out.textures_delta.clear();
+        let well_rect = out.shapes.iter().find_map(|sh| match &sh.shape {
+            egui::Shape::Rect(r) if r.fill == Color32::from_rgb(0x44, 0x46, 0x4d) => Some(r.rect),
+            _ => None,
+        }).expect("unfocused dropdown well");
+        assert!(well_rect.width() >= 250.0 * s - 0.1, "well_w={}", well_rect.width());
     }
 
     #[test]

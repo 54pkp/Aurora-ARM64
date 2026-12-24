@@ -528,7 +528,7 @@ pub(super) fn paint_detail_stock_friends_heading(p: &Painter, rect: Rect, label:
     job.wrap.overflow_character = Some('…');
     let galley = p.layout_job(job);
     let pos = Align2::LEFT_CENTER
-        .anchor_size(pos2(rect.left(), rect.center().y - 1.0 * s), galley.size())
+        .anchor_size(pos2(rect.left(), rect.center().y - 1.35 * s), galley.size())
         .min;
     p.with_clip_rect(clipped).galley(pos, galley, SpPalette::HIGH_EMPHASIS);
 }
@@ -639,7 +639,10 @@ pub(super) fn paint_detail_activity_friends<A>(
     let panel_bottom = cards
         .last()
         .map_or(cards_area.top() + 72.0 * s, |last| last.bottom() + 10.0 * s);
-    let panel = Rect::from_min_max(cards_area.min, pos2(area.right(), panel_bottom));
+    let panel = snap_fractional_dpr_panel_rect(
+        Rect::from_min_max(cards_area.min, pos2(area.right(), panel_bottom)),
+        p.ctx().pixels_per_point(),
+    );
     let clipped = panel.intersect(p.clip_rect());
     if clipped.is_positive() {
         let p = p.with_clip_rect(clipped);
@@ -849,6 +852,29 @@ fn snap_fractional_dpr_rect(rect: Rect, dpr: f32) -> Rect {
     )
 }
 
+/// Quantize a full-width container band (such as the Detail Activity Friends
+/// panel) to device pixels on fractional HiDPI viewports so the bottom edge
+/// matches Chromium's enclosing layout snap (`y=861..964` at 1.42×) without
+/// altering exact logical coordinates at 1.0× DPR.
+fn snap_fractional_dpr_panel_rect(rect: Rect, dpr: f32) -> Rect {
+    if !primitives::rect_is_finite(rect)
+        || !rect.is_positive()
+        || !dpr.is_finite()
+        || dpr <= 0.0
+        || (dpr - 1.0).abs() <= 1e-3
+    {
+        return rect;
+    }
+    let left = (rect.left() * dpr).round() / dpr;
+    let right = (rect.right() * dpr).round() / dpr;
+    let top = (rect.top() * dpr).round() / dpr;
+    let bottom = (rect.bottom() * dpr).ceil() / dpr;
+    if right <= left || bottom <= top {
+        return rect;
+    }
+    Rect::from_min_max(pos2(left, top), pos2(right, bottom))
+}
+
 pub(super) fn paint_detail_installed_play_face(
     p: &Painter,
     rect: Rect,
@@ -885,17 +911,18 @@ pub(super) fn paint_detail_installed_play_face(
         );
     }
 
-    // Official library.detail.default.layout.json Nodes 33-35:
-    // solid start triangle in fixed leading slot + 16px/20px medium label at +56 CSS px.
+    // Official SteamOS library.detail.default.layout.json Nodes 33-35:
+    // 24×24 CSS px Play SVG (`viewBox="0 0 36 36"`, rounded-corner triangle) at
+    // +16 CSS px leading inset + 16px/20px medium label at +56 CSS px (`16+24+16`).
     let ink = SpPalette::HIGH_EMPHASIS;
     let w = rect.width();
-    let pad = (19.7 * s).min(w * 0.14);
-    let icon_w = (17.7 * s).min(w * 0.19);
-    let icon_h = (20.4 * s).min(rect.height() * 0.46);
-    let gap = (18.6 * s).min(w * 0.12);
-    let x = rect.left() + pad;
+    let svg_lead = (16.0 * s).min(w * 0.12);
+    let svg_side = (24.0 * s).min(rect.height() * 0.56).min(w * 0.25);
+    let svg_left = raw_left + svg_lead;
+    let svg_top = rect.center().y - svg_side * 0.5;
     let y = rect.center().y;
-    let label_x = raw_left + pad + icon_w + gap;
+    let label_x = raw_left + (56.0 * s).min(w * 0.38);
+    let pad = (16.0 * s).min(w * 0.12);
     let size = SpTypography::FIELD_LABEL * s;
     let mut job = egui::text::LayoutJob::default();
     job.append(
@@ -915,11 +942,7 @@ pub(super) fn paint_detail_installed_play_face(
     let title = p.layout_job(job);
     let clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
     clipped.add(egui::Shape::convex_polygon(
-        vec![
-            pos2(x, y - icon_h * 0.5),
-            pos2(x + icon_w, y),
-            pos2(x, y + icon_h * 0.5),
-        ],
+        detail_play_triangle_points(svg_left, svg_top, svg_side),
         ink,
         Stroke::NONE,
     ));
@@ -927,6 +950,29 @@ pub(super) fn paint_detail_installed_play_face(
         .anchor_size(pos2(label_x, y - 1.35 * s), title.size())
         .min;
     clipped.galley(title_pos, title, ink);
+}
+
+/// Official SteamOS GamepadUI Play SVG (`viewBox="0 0 36 36"`): convex
+/// rounded-corner triangle (`r = 1.0` arcs at the 3 vertices), expanded by
+/// `0.45` SVG units along its boundary so egui's inward 0.5px convex-polygon
+/// feathering centers on the true SteamOS silhouette (`x=[82..106]`, `y=[541..568]`).
+fn detail_play_triangle_points(svg_left: f32, svg_top: f32, svg_side: f32) -> Vec<Pos2> {
+    const ARCS: [([f32; 2], f32, f32); 3] = [
+        ([7.0, 4.73], 180.0, 300.0),
+        ([30.0, 18.0], 300.0, 420.0),
+        ([7.0, 31.27], 60.0, 180.0),
+    ];
+    let k = svg_side / 36.0;
+    let r = 1.45;
+    let mut pts = Vec::with_capacity(15);
+    for ([cx, cy], a0, a1) in ARCS {
+        for i in 0..=4 {
+            let rad = (a0 + (a1 - a0) * (i as f32 / 4.0)).to_radians();
+            let (sin, cos) = rad.sin_cos();
+            pts.push(pos2(svg_left + (cx + r * cos) * k, svg_top + (cy + r * sin) * k));
+        }
+    }
+    pts
 }
 
 /// Paint the existing Detail action square without registering input.
@@ -977,7 +1023,7 @@ fn detail_solid_icon(icon: &str, rect: Rect, s: f32, ink: Color32) -> Option<egu
     static PAD: OnceLock<egui::Mesh> = OnceLock::new();
     static GEAR: OnceLock<egui::Mesh> = OnceLock::new();
     let (template, diameter) = match icon {
-        icons::CONTROLLER => (PAD.get_or_init(detail_pad_mesh), 21.2),
+        icons::CONTROLLER => (PAD.get_or_init(detail_pad_mesh), 24.0),
         icons::GEAR => (GEAR.get_or_init(detail_gear_mesh), 20.0),
         _ => return None,
     };
@@ -994,19 +1040,23 @@ fn detail_solid_icon(icon: &str, rect: Rect, s: f32, ink: Color32) -> Option<egu
 }
 
 fn detail_pad_mesh() -> egui::Mesh {
-    // SteamOS Game Mode controller silhouette: compact rounded body with two
-    // symmetric circular trackpad/stick cutouts and soft tapered lower grips,
-    // aligned to the 48×48 CSS px action square center.
+    // Official SteamOS Game Mode controller silhouette (`SVGIcon_BigPicture`,
+    // `viewBox="0 0 256 256"` mapped to `[-1, 1]` inside the 24×24 CSS px icon box).
     let shell = [
-        [-0.58, -0.60], [0.58, -0.60], [0.74, -0.54], [0.83, -0.40],
-        [0.90, -0.18], [0.96, 0.06], [1.00, 0.28], [0.99, 0.50],
-        [0.92, 0.67], [0.80, 0.76], [0.65, 0.75], [0.53, 0.60],
-        [0.45, 0.36], [-0.45, 0.36], [-0.53, 0.60], [-0.65, 0.75],
-        [-0.80, 0.76], [-0.92, 0.67], [-0.99, 0.50], [-1.00, 0.28],
-        [-0.96, 0.06], [-0.90, -0.18], [-0.83, -0.40], [-0.74, -0.54],
+        [-0.2850, -0.5201], [-0.3891, -0.5177], [-0.5617, -0.5028], [-0.6701, -0.4636],
+        [-0.7680, -0.2444], [-0.8342, 0.0174], [-0.8717, 0.2418], [-0.8832, 0.3490],
+        [-0.8739, 0.4306], [-0.8370, 0.5301], [-0.7535, 0.6237], [-0.6747, 0.6632],
+        [-0.5932, 0.6740], [-0.5263, 0.6519], [-0.4827, 0.5964], [-0.4319, 0.5042],
+        [-0.3774, 0.4003], [-0.3331, 0.3323], [-0.3031, 0.3108], [-0.2760, 0.3053],
+        [-0.1240, 0.2995], [0.0000, 0.2995], [0.1240, 0.2995], [0.2760, 0.3053],
+        [0.3031, 0.3108], [0.3331, 0.3323], [0.3774, 0.4003], [0.4319, 0.5042],
+        [0.4827, 0.5964], [0.5263, 0.6519], [0.5932, 0.6740], [0.6747, 0.6632],
+        [0.7535, 0.6237], [0.8370, 0.5301], [0.8739, 0.4306], [0.8832, 0.3490],
+        [0.8717, 0.2418], [0.8342, 0.0174], [0.7680, -0.2444], [0.6701, -0.4636],
+        [0.5617, -0.5028], [0.3891, -0.5177], [0.2850, -0.5201],
     ];
-    let left_pad = detail_icon_circle::<16>(-0.53, -0.24, 0.24);
-    let right_pad = detail_icon_circle::<16>(0.53, -0.24, 0.24);
+    let left_pad = detail_icon_circle::<16>(-0.4746, -0.2107, 0.2118);
+    let right_pad = detail_icon_circle::<16>(0.4746, -0.2107, 0.2118);
     detail_fill_contours(&[&shell, &left_pad, &right_pad])
 }
 
@@ -1446,6 +1496,26 @@ mod detail_material_tests {
         let cog = detail_gear_mesh();
         assert!(pad.is_valid() && !pad.vertices.is_empty() && pad.indices.len() < 1200);
         assert!(cog.is_valid() && !cog.vertices.is_empty() && cog.indices.len() < 1200);
+    }
+
+    #[test]
+    fn w92_detail_panel_snap_and_play_triangle_match_steamos_142_geometry() {
+        // 1. Fractional DPR panel snap preserves 1.0x identically and snaps
+        //    [38, 606.5, 1277.5, 72] @ 1.42x to exact physical x=54..1868, y=861..964.
+        let panel = Rect::from_min_size(pos2(38.0, 606.5), vec2(1277.5, 72.0));
+        assert_eq!(snap_fractional_dpr_panel_rect(panel, 1.0), panel);
+        let dpr = 1.42;
+        let snapped = snap_fractional_dpr_panel_rect(panel, dpr);
+        assert!((snapped.left() * dpr - 54.0).abs() < 1e-3);
+        assert!((snapped.right() * dpr - 1868.0).abs() < 1e-3);
+        assert!((snapped.top() * dpr - 861.0).abs() < 1e-3);
+        assert!((snapped.bottom() * dpr - 964.0).abs() < 1e-3);
+
+        // 2. Official SteamOS Play rounded triangle has 15 finite convex vertices inside its 24×24 SVG slot.
+        let pts = detail_play_triangle_points(54.0, 378.5, 24.0);
+        assert_eq!(pts.len(), 15);
+        assert!(pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()
+            && (54.0..=78.0).contains(&p.x) && (378.5..=402.5).contains(&p.y)));
     }
 
     #[test]

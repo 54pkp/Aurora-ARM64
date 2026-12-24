@@ -751,7 +751,10 @@ fn draw_inner(
             bp, content_ui, panel_area, body_clip, model, s, gap2,
             style.native_rail && !style.high_contrast,
         ),
-        DetailTab::YourStuff => draw_your_stuff_tab(bp, content_ui, panel_area, body_clip, model, s),
+        DetailTab::YourStuff => draw_your_stuff_tab(
+            bp, content_ui, panel_area, body_clip, model, s,
+            style.native_rail && !style.high_contrast,
+        ),
         DetailTab::Community => draw_community_tab(bp, content_ui, panel_area, body_clip, model, s, gap2, &input.store_shots),
         DetailTab::GameInfo => draw_game_info_tab(bp, content_ui, panel_area, body_clip, model, s),
     };
@@ -2207,12 +2210,14 @@ fn draw_your_stuff_tab(
     clip: Rect,
     model: &GameDetailModel,
     s: f32,
+    stock_heading: bool,
 ) -> (f32, Option<GameDetailAction>) {
     let left = area.left();
     let width = area.width();
     let mut y = area.top();
     let mut action = None;
-    let header_h = 28.0 * s;
+    let header_h = if stock_heading { 22.0 * s } else { 28.0 * s };
+    let header_gap = if stock_heading { 10.0 * s } else { 4.0 * s };
     let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
     let sub_row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT + 16.0, s);
 
@@ -2228,14 +2233,15 @@ fn draw_your_stuff_tab(
         return (y - area.top(), None);
     }
 
-    // Achievements progress & shelf.
-    primitives::sp_section_header(
+    // Achievements progress & shelf (tb1d1.detail.tabs.yourstuff: 18px medium white heading).
+    paint_detail_friends_heading(
         ui.painter(),
         Rect::from_min_size(pos2(left, y), vec2(width, header_h)),
         t!("Achievements"),
         s,
+        stock_heading,
     );
-    y += header_h + 4.0 * s;
+    y += header_h + header_gap;
 
     if model.achievements_total > 0 {
         // Official tb1d1.detail.achievements.layout.json Nodes 17-20:
@@ -2320,13 +2326,14 @@ fn draw_your_stuff_tab(
     // DLC summary.
     if model.dlc_count > 0 {
         y += 14.0 * s;
-        primitives::sp_section_header(
+        paint_detail_friends_heading(
             ui.painter(),
             Rect::from_min_size(pos2(left, y), vec2(width, header_h)),
             t!("DLC"),
             s,
+            stock_heading,
         );
-        y += header_h + 4.0 * s;
+        y += header_h + header_gap;
         let dlc_val = model.dlc_count.to_string();
         primitives::sp_row_info(
             ui.painter(),
@@ -2341,13 +2348,14 @@ fn draw_your_stuff_tab(
     // Screenshots / Media shortcut.
     if model.has_media_page {
         y += 14.0 * s;
-        primitives::sp_section_header(
+        paint_detail_friends_heading(
             ui.painter(),
             Rect::from_min_size(pos2(left, y), vec2(width, header_h)),
             t!("Media"),
             s,
+            stock_heading,
         );
-        y += header_h + 4.0 * s;
+        y += header_h + header_gap;
         let hit = primitives::sp_row_action(
             ui,
             &mut bp.focus,
@@ -2368,13 +2376,14 @@ fn draw_your_stuff_tab(
 
     // Notes preview.
     y += 14.0 * s;
-    primitives::sp_section_header(
+    paint_detail_friends_heading(
         ui.painter(),
         Rect::from_min_size(pos2(left, y), vec2(width, header_h)),
         t!("Notes"),
         s,
+        stock_heading,
     );
-    y += header_h + 4.0 * s;
+    y += header_h + header_gap;
     primitives::sp_row_info(
         ui.painter(),
         Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
