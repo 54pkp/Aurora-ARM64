@@ -836,7 +836,10 @@ async function boot(data){
   started=true;
   const {source,storage,qaArmadaDeviceTrace,qaArmadaPanelUiTrace,armadaPanelSupportGuard,...config}=data;
   context=Object.freeze(config);
-  if(hostToken && armadaPanelSupportGuard===true)rpc.requireTypedArmadaPanelSupport();
+  if(hostToken && armadaPanelSupportGuard===true){
+    rpc.requireTypedArmadaPanelSupport();
+    rpc.setPanelVisible(config.visible!==false);
+  }
   if(hostToken && qaArmadaDeviceTrace===true){
     if(qaArmadaPanelUiTrace===true&&armadaPanelSupportGuard===true)qaPanelProbe=armadaPanelTrace((id,kind)=>{
       send({type:"warning",code:"qa_armada_panel_ui",id,class:kind});
@@ -950,6 +953,7 @@ window.AuroraDecky=Object.freeze({
   key(k){if(!alive||failed||!ready)return;if(k==="back")back();else move(k);changed()},
   visible(visible){
     if(!alive||failed)return;
+    rpc.setPanelVisible(visible);
     if(!visible){cancelWebKeyboard();qaPanelProbe?.invalidate()}
     setView(visible)
   },

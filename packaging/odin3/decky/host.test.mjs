@@ -751,3 +751,52 @@ test("host bridge packets carry the per-document token only when the bridge prov
   assert.ok(plain.packets.length > 0);
   assert.ok(plain.packets.every(p => !("__aurora_host" in p)));
 });
+
+test("native Armada Modal cannot reuse calibration readback after host pause", async t => {
+  const calibration = {supported:true,live:{frame_len_60:2006,frame_len_120:56}};
+  for (const scenario of ["settled", "in-flight", "started hidden"]) {
+    await t.test(scenario, async st => {
+      const {bridge, api, sent} = await bootHost(st, {
+        hostToken:"panel-document-token",
+        bootExtra:{name:"Armada Control", armadaPanelSupportGuard:true},
+      });
+      const read = () => {
+        const result = api.call("get_panel_calibration");
+        const {id} = sent("call").at(-1);
+        return [result, () => bridge.reply({id,result:calibration})];
+      };
+      if (scenario === "started hidden") bridge.visible(false);
+      const [old, replyOld] = read();
+      if (scenario === "settled") {
+        replyOld();
+        assert.deepEqual(await old, calibration);
+      }
+      if (scenario !== "started hidden") bridge.visible(false);
+      if (scenario === "started hidden") {
+        replyOld();
+        assert.deepEqual(await old, calibration); // The existing read still works.
+      }
+      bridge.visible(true);
+      if (scenario === "in-flight") {
+        replyOld();
+        assert.deepEqual(await old, calibration);
+      }
+      const calls = sent("call").length;
+      const refused = api.call("set_panel", "frame_len_60", 2007);
+      // On old code settle the unexpected wire call so the test fails promptly.
+      if (sent("call").length > calls) bridge.reply({id:sent("call").at(-1).id,result:null});
+      await assert.rejects(refused, /no usable live readback/);
+      assert.equal(sent("call").length, calls);
+
+      const [fresh, replyFresh] = read();
+      replyFresh();
+      assert.deepEqual(await fresh, calibration);
+      const restore = api.call("set_panel", "frame_len_60", 2007);
+      const sentRestore = sent("call").at(-1);
+      assert.equal(sentRestore.method, "set_panel");
+      assert.deepEqual(sentRestore.args, ["frame_len_60", 2007]);
+      bridge.reply({id:sentRestore.id,result:null});
+      assert.equal(await restore, null);
+    });
+  }
+});

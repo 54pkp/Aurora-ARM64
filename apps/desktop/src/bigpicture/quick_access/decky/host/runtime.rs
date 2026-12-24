@@ -3417,6 +3417,32 @@ fn runtime_bridge_ok(
     caller_bridge_ok && !fixture && !has_preview && has_session && !synthetic_only
 }
 
+// Armada's typed capability and Cancel interlock are response restrictions,
+// not local-bridge eligibility or authorization. A collection preview is an
+// additive Shelf projection in an otherwise verified native Loader view.
+// In particular, the default non-root view can have one and still needs the
+// same real panel flag and safe Cancel handling as an unprojected view.
+fn native_armada_panel_guard(
+    plugin: &Plugin,
+    document_bridge: bool,
+    fixture: bool,
+    has_owner: bool,
+    verified_session: bool,
+    synthetic_only: bool,
+) -> bool {
+    use super::super::inventory::Status;
+    document_bridge
+        && !fixture
+        && has_owner
+        && verified_session
+        && !synthetic_only
+        && plugin.name == ARMADA_PLUGIN
+        && plugin.version.as_deref() == Some("0.1.0")
+        && plugin.api_version == Some(1)
+        && matches!(plugin.status, Status::Unknown | Status::Loaded)
+        && !plugin.loaded_version.as_ref().is_some_and(|loaded| Some(loaded) != plugin.version.as_ref())
+}
+
 /// Default (non-strict) product policy: a real local Decky plugin view that
 /// reached the host through the document-token bridge is allowed every method
 /// without native review. A missing document token / bridge (`bridge_ok ==
@@ -3661,10 +3687,14 @@ async fn run_inner(
         // and its Cancel may try to restore both modes after a failed read.
         // Scope its reply adapter and restore interlock to this native Loader
         // view. Neither authorizes calls or adds a hardware probe.
-        let armada_panel_support_guard = bridge_eligible
-            && plugin.name == ARMADA_PLUGIN
-            && plugin.version.as_deref() == Some("0.1.0")
-            && plugin.api_version == Some(1);
+        let armada_panel_support_guard = native_armada_panel_guard(
+            &plugin,
+            bridge_ok,
+            fixture,
+            owner.is_some(),
+            session.is_some(),
+            info["syntheticOnly"] == true,
+        );
         let armada_ui_qa = armada_qa && armada_panel_support_guard
             && plugin.loaded_version == plugin.version
             && plugin.status == super::super::inventory::Status::Loaded;
@@ -6915,6 +6945,50 @@ mod tests {
         assert!(!runtime_bridge_ok(true, false, true, true, false), "collection preview");
         assert!(!runtime_bridge_ok(true, false, false, false, false), "no loader session");
         assert!(!runtime_bridge_ok(true, false, false, true, true), "syntheticOnly info");
+    }
+
+    #[test]
+    fn armada_panel_guard_stays_on_with_additive_collection_preview() {
+        use super::super::super::inventory::Status;
+        let mut p = Plugin {
+            name: ARMADA_PLUGIN.into(), version: Some("0.1.0".into()),
+            api_version: Some(1), root: false, status: Status::Loaded,
+            loaded_version: Some("0.1.0".into()),
+        };
+        // The generic local bridge must still refuse a collection preview.
+        // A verified owned native Loader session with that additive projection
+        // nevertheless needs the typed reply and Cancel interlock.
+        assert!(!runtime_bridge_ok(true, false, true, true, false));
+        assert!(native_armada_panel_guard(&p, true, false, true, true, false));
+        for (bridge, fixture, owner, session, synthetic) in [
+            (false, false, true, true, false),
+            (true, true, true, true, false),
+            (true, false, false, true, false),
+            (true, false, true, false, false),
+            (true, false, true, true, true),
+        ] {
+            assert!(!native_armada_panel_guard(&p, bridge, fixture, owner, session, synthetic));
+        }
+        // Unknown inventory status is allowed only with a live verified session.
+        p.status = Status::Unknown;
+        p.loaded_version = None;
+        assert!(native_armada_panel_guard(&p, true, false, true, true, false));
+        p.loaded_version = Some("0.0.9".into());
+        assert!(!native_armada_panel_guard(&p, true, false, true, true, false));
+        p.loaded_version = None;
+        for status in [Status::Disabled, Status::Missing] {
+            p.status = status;
+            assert!(!native_armada_panel_guard(&p, true, false, true, true, false));
+        }
+        p.status = Status::Loaded;
+        p.version = Some("0.2.0".into());
+        assert!(!native_armada_panel_guard(&p, true, false, true, true, false));
+        p.version = Some("0.1.0".into());
+        p.api_version = Some(2);
+        assert!(!native_armada_panel_guard(&p, true, false, true, true, false));
+        p.api_version = Some(1);
+        p.name = "Armada Store".into();
+        assert!(!native_armada_panel_guard(&p, true, false, true, true, false));
     }
 
     #[test]

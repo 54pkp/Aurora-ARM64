@@ -41,7 +41,11 @@ export function requests(send,clock=globalThis){
   const stream={seq:prior?.seq??0,dispose};
   streams.set(send,stream);
   let live=true, guardArmadaPanel=false, deviceConfigObserver=null, deviceConfigStartObserver=null, observedDeviceCalls=0;
-  let panelReadCount=0, latestPanelRead=null, panelReadback=null;
+  let panelVisible=true, panelReadCount=0, latestPanelRead=null, panelReadback=null;
+  function retirePanelReadback(){
+    latestPanelRead=null;
+    panelReadback=null;
+  }
   function finishPanelRead(id,entry,result){
     if(!entry.panelRead)return;
     panelReadCount--;
@@ -64,8 +68,7 @@ export function requests(send,clock=globalThis){
     const panelRead=guardArmadaPanel && type==="call" && method==="get_panel_calibration";
     if(panelRead){
       // Even a read that fails to post must invalidate previous evidence.
-      latestPanelRead=null;
-      panelReadback=null;
+      retirePanelReadback();
     }
     if(!live || pending.size>=LIMIT || stream.seq>=Number.MAX_SAFE_INTEGER ||
       typeof method!=="string" || !/^[a-zA-Z][a-zA-Z0-9_]{0,95}$/.test(method) ||
@@ -82,7 +85,7 @@ export function requests(send,clock=globalThis){
       panelReadback.delete(attr);
     }
     const id=++stream.seq;
-    const canArmPanelRead=panelRead && panelReadCount===0 && noLoaderArgs(args);
+    const canArmPanelRead=panelRead && panelVisible && panelReadCount===0 && noLoaderArgs(args);
     if(panelRead){
       panelReadCount++;
       latestPanelRead=id;
@@ -159,6 +162,10 @@ export function requests(send,clock=globalThis){
   }
   return {request,reply,dispose,requireTypedArmadaPanelSupport(){
     if(live)guardArmadaPanel=true;
+  },setPanelVisible(visible){
+    panelVisible=!!visible;
+    // Hiding dismisses popups without reusing their restore evidence.
+    if(!panelVisible)retirePanelReadback();
   },setDeviceConfigObserver(observer,startObserver){
     if(live){
       deviceConfigObserver=typeof observer==="function"?observer:null;
