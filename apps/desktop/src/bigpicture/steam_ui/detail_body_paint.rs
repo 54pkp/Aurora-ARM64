@@ -482,16 +482,31 @@ pub(super) fn paint_detail_logo(
 pub(super) fn paint_detail_hero_veil(
     p: &Painter,
     hero: Rect,
-    mut rect: Rect,
+    rect: Rect,
     native_sharp: bool,
 ) {
-    if native_sharp && primitives::rect_is_finite(rect) && primitives::rect_is_finite(hero) {
-        // QA113: 75 CSS px on a 1353.5 CSS px-wide Hero, independent of
-        // launcher control zoom. Never lengthen a smaller supplied veil.
-        let css_height = hero.width() * (SpMetrics::DETAIL_TOP_GRADIENT_HEIGHT / 1353.5);
-        rect.max.y = rect.bottom().min(hero.top() + css_height).min(hero.bottom());
+    // Other surfaces still use their original control-scaled veil.
+    if !native_sharp {
+        primitives::sp_vertical_gradient(p, rect, SpPalette::BAR_TRANSLUCENT_BG, Color32::TRANSPARENT);
+        return;
     }
-    primitives::sp_vertical_gradient(p, rect, SpPalette::BAR_TRANSLUCENT_BG, Color32::TRANSPARENT);
+    if !primitives::rect_is_finite(hero) || !hero.is_positive() {
+        return;
+    }
+    // The official QA113 .TopGradient is [0, 0, 1353.5, 75] CSS px,
+    // 50% black to transparent. A control-scaled layout rect is not a
+    // second height cap: lowering control zoom must not shorten this veil.
+    // Anchor to the same full Hero and keep its gradient when scrolled;
+    // clip the paint rather than refitting the fade to the visible slice.
+    let height = (hero.width() * (SpMetrics::DETAIL_TOP_GRADIENT_HEIGHT / 1353.5))
+        .min(hero.height());
+    let veil = Rect::from_min_size(hero.min, vec2(hero.width(), height));
+    let clip = hero.intersect(p.clip_rect());
+    if !primitives::rect_is_finite(veil) || !veil.intersect(clip).is_positive() {
+        return;
+    }
+    primitives::sp_vertical_gradient(&p.with_clip_rect(clip), veil,
+        SpPalette::BAR_TRANSLUCENT_BG, Color32::TRANSPARENT);
 }
 
 /// Paint the accepted sharp Hero and its separately resolved blurred underlay
@@ -950,6 +965,41 @@ mod detail_material_tests {
             assert_eq!(mesh.vertices[0].pos, hero.min);
             assert!((mesh.vertices[2].pos.y - hero.top() - height).abs() < 0.25);
         }
+    }
+
+    #[test]
+    fn r54_detail_veil_is_zoom_independent_and_preserves_full_fade_under_clip() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let hero = Rect::from_min_size(pos2(0.0, -30.0), vec2(1920.0, 536.0));
+        let ancestor = Rect::from_min_max(pos2(100.0, 20.0), pos2(1800.0, 600.0));
+        for height in [56.25, 75.0, 97.5, 135.0, 150.0] {
+            let request = Rect::from_min_size(hero.min, vec2(hero.width(), height));
+            let mut expected_clip = Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(ancestor);
+                expected_clip = p.clip_rect().intersect(hero);
+                paint_detail_hero_veil(&p, hero, request, true);
+            });
+            out.textures_delta.clear();
+            let meshes: Vec<_> = out.shapes.iter().filter_map(|item| match &item.shape {
+                egui::Shape::Mesh(mesh) => Some((item.clip_rect, mesh)), _ => None,
+            }).collect();
+            assert_eq!(meshes.len(), 1, "no duplicate or viewport-fixed veil");
+            let (clip, mesh) = meshes[0];
+            assert_eq!(clip, expected_clip);
+            assert_eq!(mesh.vertices[0].pos, hero.min);
+            assert!((mesh.vertices[2].pos.y - hero.top() - 106.5).abs() < 0.25);
+            assert_eq!(mesh.vertices[0].color, SpPalette::BAR_TRANSLUCENT_BG);
+            assert_eq!(mesh.vertices[2].color, Color32::TRANSPARENT);
+        }
+        // If the fade has fully scrolled out, no invisible overlay mesh is needed.
+        let hidden = hero.translate(vec2(0.0, -150.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_detail_hero_veil(ui.painter(), hidden, hidden, true);
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Mesh(_))));
     }
 
     fn friends_test_text() -> DetailFriendSectionText<'static> {

@@ -1181,9 +1181,9 @@ fn paint_hero_banner(
 }
 
 
-/// Keep the measured 75pt veil over the real native Hero without a second extension.
-/// Do not rescale the artwork, recolor the viewport, or change the fallback,
-/// focus/readability overlay, and modal paths.
+/// Keep the measured artwork-space 75 CSS px veil on the uncovered native Hero.
+/// The shared painter owns its extent and clip, independently of control zoom.
+/// Do not rescale artwork or change fallback, focus/readability or modal paths.
 fn paint_detail_top_veil(
     p: &Painter, layout: &GameDetailHeroLayout, style: DetailPaintStyle,
     hero_url: &str, hero_ready: bool, behind_gear: bool,
@@ -2628,6 +2628,12 @@ mod tests {
         ] {
             assert!((observe(native, hc, covered, url, ready, gear, &layout) - origin - 135.0).abs() < 0.01);
         }
+        // Same artwork, lower control zoom: the old 75px control-scaled
+        // rectangle must not shorten the measured 106.5px native fade.
+        let mut lower_zoom = layout;
+        lower_zoom.top_gradient_rect.max.y = origin + 75.0;
+        assert!((observe(true, false, false, remote, true, false, &lower_zoom) - origin - 106.5).abs() < 0.25);
+        assert!((observe(false, false, false, remote, true, false, &lower_zoom) - origin - 75.0).abs() < 0.01);
         let mut short = layout;
         short.hero_rect.max.y = origin + 28.0;
         short.top_gradient_rect.max.y = short.hero_rect.bottom();
