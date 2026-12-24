@@ -496,10 +496,9 @@ pub(crate) fn snap_measured_card_origin(rect: Rect, dpr: f32) -> Rect {
 }
 
 // M03/M04 static steady-focus glyph wash is not a drawn replacement image.
-// CSS (`home.topbar.default.layout.json` nodes 22-23 & 28/35/42/50/57/63):
-// 10×30 element whose child `<img>` uses `object-fit: cover` (aspect 1:3)
-// before `saturate(3) brightness(200%) blur(3px)`, then its transformed
-// geometry; pad 4 sigma for transparent convolution.
+// CSS (`sp.css` `._1H3KfkJV5jxe2CR41DtUi0`): 10×30 element with
+// `object-fit: fill; filter: saturate(3) brightness(200%) blur(3px)`,
+// then its transformed geometry; pad 4 sigma for transparent convolution.
 const GLOW_PAD: usize = 12;
 
 fn capsule_glow_core(size: [usize; 2], source: &[Color32]) -> Option<ColorImage> {
@@ -508,17 +507,11 @@ fn capsule_glow_core(size: [usize; 2], source: &[Color32]) -> Option<ColorImage>
     }
     const X: usize = GLOW_PAD*2+10;
     const Y: usize = GLOW_PAD*2+30;
-    let source_aspect = size[0] as f32 / size[1] as f32;
-    let dest_aspect = 10.0_f32 / 30.0_f32;
-    let extent_u = (dest_aspect / source_aspect).min(1.0);
-    let extent_v = (source_aspect / dest_aspect).min(1.0);
-    let origin_u = (1.0 - extent_u) * 0.5;
-    let origin_v = (1.0 - extent_v) * 0.5;
     let mut layers = vec![[0.0_f64;4]; X*Y];
     for y in 0..30 {
         for x in 0..10 {
-            let u = origin_u + ((x as f32 + 0.5) / 10.0) * extent_u;
-            let v = origin_v + ((y as f32 + 0.5) / 30.0) * extent_v;
+            let u = (x as f32 + 0.5) / 10.0;
+            let v = (y as f32 + 0.5) / 30.0;
             let pix = sample_color_pixels(size, source, pos2(u, v));
             let l = 0.213*pix[0]+0.715*pix[1]+0.072*pix[2];
             let dst = &mut layers[(y+GLOW_PAD)*X+x+GLOW_PAD];
@@ -1010,17 +1003,18 @@ mod tests {
         let out_2x = header_glow([920, 430], &source_2x).unwrap();
         assert_eq!(out_2x.size, [34, 54]);
         assert_eq!(out_2x.pixels[27 * 34 + 17], center);
-        // CSS `object-fit: cover` into 10×30 samples the centered vertical strip
-        // (middle ~15.6% width), so far-edge colors do not pollute the glow center.
+        // CSS `object-fit: fill` (`sp.css` `._1H3KfkJV5jxe2CR41DtUi0`) samples
+        // across the full header width so left/right art regions contribute to
+        // the ambient glow color.
         let mut striped = vec![Color32::from_rgb(160, 20, 20); 460 * 215];
         for y in 0..215 {
             for x in 190..270 {
                 striped[y * 460 + x] = Color32::from_rgb(0, 90, 120);
             }
         }
-        let cover_out = header_glow([460, 215], &striped).unwrap();
-        let cover_center = cover_out.pixels[27 * 34 + 17];
-        assert!(cover_center.b() > cover_center.r() && cover_center.g() > cover_center.r());
+        let fill_out = header_glow([460, 215], &striped).unwrap();
+        let fill_left = fill_out.pixels[27 * 34 + 13];
+        assert!(fill_left.r() > fill_left.b() && fill_left.a() > 150);
         assert!(header_glow([1, 1], &[Color32::WHITE]).is_none());
         assert!(header_glow([460, 215], &[Color32::WHITE]).is_none());
     }

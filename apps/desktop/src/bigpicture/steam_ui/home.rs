@@ -553,15 +553,22 @@ fn draw_inner_calibrated(
         None
     };
 
-    // Base SteamOS canvas extending behind the `40px` Top Bar: official
-    // radial `#060A0E -> #0E141B` gradient for calibrated SteamOS Home,
-    // retaining `#0E141B` on high-contrast/legacy paths.
+    // Base SteamOS canvas extending behind both the `40px` Top Bar and the
+    // adjacent translucent Bottom Footer: official radial `#060A0E -> #0E141B`
+    // gradient for calibrated SteamOS Home, retaining `#0E141B` on high-contrast/legacy paths.
     let header_h = super::chrome::header_height(view, s);
+    let footer_band = if input.odin_recents && home_visuals_enabled(bp, ui) {
+        super::chrome::home_footer_art_band(bp, ui, s)
+    } else {
+        None
+    };
     let full_top = top - header_h;
-    let min_canvas_h = (view.height() + header_h).max(760.0 * s);
+    let footer_bottom = footer_band.map_or(view.bottom(), |bar| bar.bottom());
+    let min_canvas_h = (footer_bottom - full_top).max(view.height() + header_h).max(760.0 * s);
     let canvas_rect = Rect::from_min_size(pos2(view.left(), full_top), vec2(view.width(), min_canvas_h));
     if input.odin_recents && home_visuals_enabled(bp, ui) {
-        home_scene_paint::paint_home_radial_backplate(ui.painter(), canvas_rect);
+        let canvas_painter = home_scene_paint::footer_material_painter(ui.painter(), footer_band, canvas_rect);
+        home_scene_paint::paint_home_radial_backplate(&canvas_painter, canvas_rect);
     } else {
         ui.painter()
             .rect_filled(canvas_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
@@ -592,7 +599,7 @@ fn draw_inner_calibrated(
             action = Some(empty_action);
         }
         let tab_top = top + 288.0 * s + (44.0 * s).max(paint::MIN_HIT_TARGET_PX) * 0.5;
-        return draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, None, calibrated_css);
+        return draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, None, calibrated_css, portrait_art);
     }
 
 
@@ -940,7 +947,7 @@ fn draw_inner_calibrated(
     } else {
         layout.label_band_rect.bottom() + LOWER_TABS_GAP * s
     };
-    let result = draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, news_unit, calibrated_css);
+    let result = draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, news_unit, calibrated_css, portrait_art);
     let mut glow_bound = false;
     let uri = hero_slot.and_then(|(painter, slot)| {
         let focus = bp.focus.current?;
@@ -1538,6 +1545,7 @@ fn draw_lower_tabs(
     mut action: Option<HomeAction>,
     news_unit: Option<f32>,
     calibrated_css: Option<f32>,
+    portrait_art: Option<gap15::PortraitArt<'_>>,
 ) -> (f32, Option<HomeAction>) {
     let view = input.view;
     let top = input.top;
@@ -1754,6 +1762,7 @@ fn draw_lower_tabs(
                 feed_clip,
                 model,
                 css,
+                portrait_art,
             )
         } else {
             draw_friends_panel(
@@ -2938,6 +2947,7 @@ fn draw_friends_panel_calibrated(
     clip: Rect,
     model: &HomeModel,
     css: f32,
+    portrait_art: Option<gap15::PortraitArt<'_>>,
 ) -> (f32, Option<HomeAction>) {
     if model.friends.is_empty() {
         return (
@@ -3094,14 +3104,16 @@ fn draw_friends_panel_calibrated(
             p.rect_filled(rect, CornerRadius::ZERO, if hit.focused { card_bg_focused } else { card_bg });
 
             // Left 86×129 CSS (2:3 portrait) game cover (`home.tab.friends.default.layout.json` node 178).
+            // Strictly follow TB-0 portrait chain (local `_schinese`/hash/custom override ->
+            // localized CDN -> `portrait.png?v=2`), never stretching a horizontal `header` image.
             let cover_rect = Rect::from_min_size(
                 rect.min + vec2(12.0 * css, 11.0 * css),
                 vec2(86.0 * css, 129.0 * css),
             );
             let painted_cover = if let Some(gid) = friend.game_app_id.filter(|&g| g != 0) {
-                let cap_u = art::capsule(gid);
-                let hdr_u = art::header(gid);
-                w::paint_cover_first(ui, cover_rect, &[cap_u.as_str(), hdr_u.as_str()], CornerRadius::ZERO)
+                let urls = gap15::portrait_urls(ui, portrait_art, gid, cover_rect);
+                let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+                !refs.is_empty() && w::paint_cover_first(ui, cover_rect, &refs, CornerRadius::ZERO)
             } else {
                 false
             };
@@ -6367,7 +6379,7 @@ mod tests {
                 let original = ui.clip_rect();
                 bp.focus.current = Some(id);
                 bp.focus.begin(ui, None, true);
-                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &model, -500.0, 1400.0, None, Some(1.0), None);
+                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &model, -500.0, 1400.0, None, Some(1.0), None, None);
                 assert_eq!(ui.clip_rect(), original, "leaking the sticky body clip hides the page chrome");
                 assert_eq!(got, Some(action));
                 assert!(bp.focus.exists(news_store_id()));
@@ -6387,7 +6399,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 ui.set_clip_rect(outer);
                 bp.focus.begin(ui, None, false);
-                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -500.0, 1400.0, None, Some(1.0), None);
+                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -500.0, 1400.0, None, Some(1.0), None, None);
                 assert_eq!(got, None);
                 assert!(!bp.focus.exists(news_store_id()));
                 assert!(!bp.focus.exists(Id::unique((NEWS_UPDATES, 42_u32))));
@@ -7806,6 +7818,121 @@ mod tests {
                 if t.galley.job.text == "103.6 MB"
                     && (t.galley.job.sections[0].format.font_id.size - 12.0 * css).abs() < 0.2)),
             "calibrated Recently updated subtitle must use 12 CSS px typography"
+        );
+    }
+
+    #[test]
+    fn w94_home_calibrated_friends_portrait_uses_tb0_chain_without_header_fallback() {
+        use std::time::{Duration, Instant};
+
+        let app_id: AppId = 984_716;
+        let root = tempfile::tempdir().unwrap();
+        let hash_dir = root.path().join(format!(
+            "appcache/librarycache/{app_id}/0123456789abcdef0123456789abcdef01234567"
+        ));
+        std::fs::create_dir_all(&hash_dir).unwrap();
+        let local_portrait = hash_dir.join("library_600x900.jpg");
+        image::RgbImage::new(60, 90).save(&local_portrait).unwrap();
+        // Stage a horizontal header alongside to ensure the vertical 2:3 slot never picks it.
+        image::RgbImage::new(460, 215)
+            .save(root.path().join(format!("appcache/librarycache/{app_id}/header.jpg")))
+            .unwrap();
+        let local_url = reqwest::Url::from_file_path(&local_portrait).unwrap().to_string();
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 57.0), pos2(1920.0, 1021.0));
+        let css = home_calibrated_css_unit(screen, view, 1.95, 1.0, 100).expect("1.42x unit");
+        let mut model = sample_home_model(HomeTab::Friends);
+        model.friends = vec![HomeFriendCard {
+            steam_id: 76561198000000099,
+            name: "Alice".into(),
+            status_text: "Playing Test Game".into(),
+            game_app_id: Some(app_id),
+            owns_game: true,
+            avatar_hash: None,
+            in_game: true,
+        }];
+
+        // 1. Local `<40-hex-hash>/library_600x900.jpg` resolves via `gap15::portrait_urls`.
+        let lang = client::ipc::preferred_steam_ui_language()
+            .unwrap_or_else(|| i18n::language().steam_name());
+        let mut fixture = W24PortraitLoader::new(app_id, 2);
+        fixture.portrait = art::capsule_for_locale(app_id, lang, false);
+        fixture.local_portrait = Some(local_url.clone());
+        let loader = Arc::new(fixture);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        ctx.add_texture_loader(loader.clone());
+        let mut bp = BigPicture::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui, None, false);
+                    let _ = draw_friends_panel_calibrated(
+                        &mut bp,
+                        ui,
+                        38.0 * css,
+                        view.top() + 80.0 * css,
+                        view.width() - 76.0 * css,
+                        view,
+                        &model,
+                        css,
+                        Some((root.path(), rt.handle(), 7)),
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            let calls = loader.calls.lock().unwrap();
+            if !calls.is_empty() {
+                assert!(
+                    calls.iter().any(|u| u == &local_url || w::parse_sized(u).is_some_and(|(s, ..)| s == local_url)),
+                    "expected local hashed portrait via gap15::portrait_urls, got {calls:?}"
+                );
+                assert!(
+                    calls.iter().all(|u| !u.contains("/header")),
+                    "2:3 friends cover must never request horizontal header art: {calls:?}"
+                );
+                break;
+            }
+            drop(calls);
+            assert!(Instant::now() < deadline, "local hashed portrait lookup timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 2. Without a local root and with portrait returning HTTP 404, never fall back to horizontal `header`.
+        let mut remote_fixture = W24PortraitLoader::new(app_id, 2);
+        remote_fixture.portrait = art::capsule_for_locale(app_id, lang, false);
+        let remote_loader = Arc::new(remote_fixture);
+        let ctx2 = egui::Context::default();
+        ctx2.add_texture_loader(remote_loader.clone());
+        let mut bp2 = BigPicture::default();
+        let mut out2 = ctx2.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+            |ui| {
+                ui.set_clip_rect(view);
+                bp2.focus.begin(ui, None, false);
+                let _ = draw_friends_panel_calibrated(
+                    &mut bp2,
+                    ui,
+                    38.0 * css,
+                    view.top() + 80.0 * css,
+                    view.width() - 76.0 * css,
+                    view,
+                    &model,
+                    css,
+                    None,
+                );
+            },
+        );
+        out2.textures_delta.clear();
+        let calls2 = remote_loader.calls.lock().unwrap();
+        assert!(!calls2.is_empty(), "expected remote portrait request");
+        assert!(
+            calls2.iter().all(|u| !u.contains("/header")),
+            "2:3 friends cover must never fall back to horizontal header art on 404: {calls2:?}"
         );
     }
 }

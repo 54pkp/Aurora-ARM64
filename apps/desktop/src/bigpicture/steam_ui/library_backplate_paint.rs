@@ -468,10 +468,8 @@ pub(crate) fn paint_focus_glow(
 }
 
 fn paint_recent_focus_rim(p: &Painter, shown: Rect, unit: f32, ring: SteamFocusRingSample) {
-    // Match Chromium's integer device-pixel outline snapping (`floor(css * dpr) / dpr`)
-    // in the resting layer, then scale uniformly by the compositor's `1 / 0.95`
-    // focus transform. At fractional DPR, Chromium bilinearly antialiases the
-    // scaled 2px outline across ~3 physical pixels (core + inner/outer AA fringe).
+    // Match Chromium's compositor promotion for `outline: 2px solid rgba(255,255,255,0.6);
+    // outline-offset: 2px;` scaled by `1 / 0.95` around the focused card.
     const FOCUS_SCALE: f32 = 1.0 / 0.95;
     let dpr = p.pixels_per_point();
     let snap_outline = |logical: f32| {
@@ -485,21 +483,38 @@ fn paint_recent_focus_rim(p: &Painter, shown: Rect, unit: f32, ring: SteamFocusR
     let offset = snap_outline(2.0 * unit);
     let width = snap_outline(ring.outline_width_px * unit);
     if dpr.is_finite() && (dpr - 1.0).abs() > 0.01 {
-        let center_rect = shown.expand(offset + 0.5 * width);
-        let fringe_alpha = (ring.outline_alpha * 0.48 * 255.0).round().clamp(0.0, 255.0) as u8;
-        let core_alpha = (ring.outline_alpha * 0.52 * 255.0).round().clamp(0.0, 255.0) as u8;
-        p.rect_stroke(
-            center_rect,
-            0,
-            Stroke::new(width + 0.85 / dpr, Color32::from_white_alpha(fringe_alpha)),
-            StrokeKind::Middle,
-        );
-        p.rect_stroke(
-            center_rect,
-            0,
-            Stroke::new((width - 0.95 / dpr).max(1.0 / dpr), Color32::from_white_alpha(core_alpha)),
-            StrokeKind::Middle,
-        );
+        // Direct float mesh avoids `rect_stroke`'s integer pixel-center snapping
+        // at fractional DPR. Symmetric ±0.6px bilinear AA ramps centered on the
+        // inner/outer edges conserve exact `width` integrated opacity with zero
+        // width bloat.
+        let inner_r = shown.expand(offset);
+        let outer_r = shown.expand(offset + width);
+        let aa = 0.60 / dpr;
+        let peak = Color32::from_white_alpha((ring.outline_alpha * 255.0).round().clamp(0.0, 255.0) as u8);
+        let zero = Color32::TRANSPARENT;
+        let bands = [
+            (inner_r.shrink(aa), zero),
+            (inner_r.expand(aa), peak),
+            (outer_r.shrink(aa), peak),
+            (outer_r.expand(aa), zero),
+        ];
+        let mut mesh = Mesh::default();
+        for (rect, col) in bands {
+            mesh.colored_vertex(rect.left_top(), col);
+            mesh.colored_vertex(rect.right_top(), col);
+            mesh.colored_vertex(rect.right_bottom(), col);
+            mesh.colored_vertex(rect.left_bottom(), col);
+        }
+        for ring_i in 0..3u32 {
+            let a = ring_i * 4;
+            let b = (ring_i + 1) * 4;
+            for side in 0..4u32 {
+                let next = (side + 1) % 4;
+                mesh.add_triangle(a + side, a + next, b + next);
+                mesh.add_triangle(a + side, b + next, b + side);
+            }
+        }
+        p.add(mesh);
         return;
     }
     p.rect_stroke(shown.expand(offset), 0,
@@ -785,27 +800,27 @@ fn settled_sheen_at(p: Color32, u: f64, v: f64) -> Color32 {
     Color32::from_rgba_premultiplied(blend(p.r()), blend(p.g()), blend(p.b()), p.a())
 }
 
-// `filter: blur(50px)` executes in local element coordinates before
-// `transform: translateY(20%) scale(0.8)`, yielding a 40 CSS px screen-space
-// Gaussian sigma while keeping the expanded padding envelope unchanged.
+// `filter: blur(50px)` executes in the 172×258 local element frame BEFORE
+// `transform: translateY(20%) scale(0.8)`, so both the portrait and its 3σ
+// blur padding scale uniformly by `0.8` onto the screen.
 const GLOW_BLUR_CSS: f32 = 50.0;
-const GLOW_SCALED_SIGMA_CSS: f32 = GLOW_BLUR_CSS * 0.8;
 const GLOW_SAMPLE_CSS: f32 = 4.0;
 const GLOW_PADDING_CSS: f32 = 3.0 * GLOW_BLUR_CSS;
 
 pub(crate) fn focus_glow_rect(resting_card: Rect, s: f32) -> Rect {
-    // CSS translateY(20%) scale(.8) transforms the resting portrait as a unit.
+    // CSS translateY(20%) scale(.8) transforms the filtered portrait + blur pad as a unit.
     Rect::from_center_size(
         resting_card.center() + vec2(0.0, 0.2 * resting_card.height()),
         resting_card.size() * 0.8,
-    ).expand(GLOW_PADDING_CSS * s)
+    ).expand(GLOW_PADDING_CSS * 0.8 * s)
 }
 
 fn separable_glow(sample: impl Fn(Pos2) -> [f64; 4]) -> ColorImage {
-    // One low-frequency premultiplied material sample per 4 CSS px.
+    // One low-frequency premultiplied material sample per 4 local CSS px
+    // (172×258 local art + 3σ = 150px blur pad -> 43×65 art, 38 pad, σ = 12.5).
     // The input's 2:3 aspect is retained; no reference or output frame pixels.
-    const ART_W: usize = 34;
-    const ART_H: usize = 52;
+    const ART_W: usize = 43;
+    const ART_H: usize = 65;
     const PAD: usize = 38;
     const W: usize = ART_W + 2 * PAD;
     const H: usize = ART_H + 2 * PAD;
@@ -826,7 +841,7 @@ fn separable_glow(sample: impl Fn(Pos2) -> [f64; 4]) -> ColorImage {
             ];
         }
     }
-    let sigma = f64::from(GLOW_SCALED_SIGMA_CSS / GLOW_SAMPLE_CSS);
+    let sigma = f64::from(GLOW_BLUR_CSS / GLOW_SAMPLE_CSS);
     let radius = (3.0 * sigma).ceil() as isize;
     let mut weights: Vec<_> = (-radius..=radius)
         .map(|i| (-0.5 * (i as f64 / sigma).powi(2)).exp()).collect();
@@ -1197,18 +1212,23 @@ pub(crate) fn paint_recent_card_decorations(p: &Painter, card: Rect, unit: f32, 
         } else {
             p.rect_filled(shell, radius, Color32::from_black_alpha(179));
         }
-        let aa_pad = if dpr.is_finite() && dpr > 0.0 { 0.55 / dpr } else { 0.0 };
+        let aa_step = if dpr.is_finite() && dpr > 0.0 { 0.42 / dpr } else { 0.0 };
         let paint_aa_badge = |build: fn(Rect) -> Mesh, icon: Rect, base_color: Color32, u: f64| {
             // BasicUI's `::after` focus sheen overlays the entire focused card
-            // including its badge icons.
+            // including its badge icons. Use 4-tap 2×2 subpixel MSAA + center tap
+            // so both outer contours and inner checkmark/button cutouts receive
+            // smooth compositor-equivalent antialiasing without distorting holes.
             let tinted = settled_sheen_at(base_color, u, 0.92);
-            if aa_pad > 0.0 && icon.width() > 4.0 * aa_pad && icon.height() > 4.0 * aa_pad {
-                let mut outer = build(icon.expand(aa_pad));
-                let fringe = Color32::from_rgba_unmultiplied(tinted.r(), tinted.g(), tinted.b(), 96);
-                for v in &mut outer.vertices { v.color = fringe; }
-                p.add(outer);
-                let mut core = build(icon.shrink(aa_pad * 0.85));
-                for v in &mut core.vertices { v.color = tinted; }
+            if aa_step > 0.0 && icon.width() > 4.0 * aa_step && icon.height() > 4.0 * aa_step {
+                let tap_col = Color32::from_rgba_unmultiplied(tinted.r(), tinted.g(), tinted.b(), 112);
+                for (dx, dy) in [(-aa_step, -aa_step), (aa_step, -aa_step), (-aa_step, aa_step), (aa_step, aa_step)] {
+                    let mut tap = build(icon.translate(vec2(dx, dy)));
+                    for v in &mut tap.vertices { v.color = tap_col; }
+                    p.add(tap);
+                }
+                let center_col = Color32::from_rgba_unmultiplied(tinted.r(), tinted.g(), tinted.b(), 216);
+                let mut core = build(icon);
+                for v in &mut core.vertices { v.color = center_col; }
                 p.add(core);
             } else {
                 let mut mesh = build(icon);
@@ -1454,23 +1474,28 @@ mod tests {
                     });
                 });
                 out.textures_delta.clear();
-                let strokes: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
-                    egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => Some(rect),
-                    _ => None,
-                }).collect();
-                let expected_strokes = if alpha.is_some() {
-                    if (dpr - 1.0).abs() > 0.01 { 2 } else { 1 }
-                } else { 0 };
-                assert_eq!(strokes.len(), expected_strokes, "missing art or unfocused cards must not get an extra rim");
-                if let Some(alpha) = alpha {
-                    let ring = strokes[0];
-                    let promoted = super::super::library_material_paint::focused_compositor_rect(card, dpr);
-                    if (dpr - 1.0).abs() > 0.01 {
-                        let center_off = expected_offset + 0.5 * expected_width;
-                        assert!((ring.rect.left() - (promoted.left() - center_off)).abs() < 0.001);
-                        assert!((ring.rect.right() - (promoted.right() + center_off)).abs() < 0.001);
-                        assert_eq!(ring.stroke_kind, StrokeKind::Middle);
-                    } else {
+                let promoted = super::super::library_material_paint::focused_compositor_rect(card, dpr);
+                if (dpr - 1.0).abs() > 0.01 {
+                    let meshes: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Mesh(m) if m.vertices.len() == 16 => Some(m),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(meshes.len(), usize::from(alpha.is_some()), "missing art or unfocused cards must not get an extra rim");
+                    if let Some(alpha) = alpha {
+                        let m = meshes[0];
+                        let outer_pad = expected_offset + expected_width + 0.60 / dpr;
+                        assert!((m.calc_bounds().left() - (promoted.left() - outer_pad)).abs() < 0.001);
+                        assert!((m.calc_bounds().right() - (promoted.right() + outer_pad)).abs() < 0.001);
+                        assert_eq!(m.vertices[4].color.a(), alpha);
+                    }
+                } else {
+                    let strokes: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => Some(rect),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(strokes.len(), usize::from(alpha.is_some()), "missing art or unfocused cards must not get an extra rim");
+                    if let Some(alpha) = alpha {
+                        let ring = strokes[0];
                         assert!((ring.rect.left() - (promoted.left() - expected_offset)).abs() < 0.001);
                         assert!((ring.rect.right() - (promoted.right() + expected_offset)).abs() < 0.001);
                         assert_eq!(ring.stroke_kind, StrokeKind::Outside);

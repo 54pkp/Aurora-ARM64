@@ -256,12 +256,13 @@ pub(super) fn paint_recent_date_face(
     let rounding = CornerRadius { nw: 0, ne: 0, sw: r, se: r };
     let dpr = p.pixels_per_point();
     // Focused date strips scale from a 24.0 CSS resting layer by `1 / 0.95`
-    // (`25.26 CSS` vs the 0.5-rounded `25.5 CSS` DOM box); trim the 0.24 CSS
-    // bottom rounding overhang at fractional DPR while keeping the top edge anchored.
+    // (`25.26 CSS` vs the 0.5-rounded `25.5 CSS` DOM box); trim only the true
+    // 0.24 CSS (~0.34px @ 1.42x) bottom rounding overhang at fractional DPR so
+    // the top stays anchored and the bottom edge retains its full raster row.
     let face_rect = if focused && dpr.is_finite() && (dpr - 1.0).abs() > 0.01 && rect.height() > 4.0 / dpr {
         Rect::from_min_max(
             rect.min,
-            pos2(rect.right(), rect.bottom() - (0.24 * s).max(0.75 / dpr)),
+            pos2(rect.right(), rect.bottom() - (0.24 * s).min(0.40 / dpr)),
         )
     } else {
         rect
