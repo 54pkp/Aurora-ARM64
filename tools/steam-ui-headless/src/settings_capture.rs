@@ -4,7 +4,7 @@
 
 use super::{paint, settings_paint::{self, CATEGORY_SCALE, CARD_GAP, RowColumn}, w};
 use crate::steam_skin::SpPalette;
-use egui::{Align2, Color32, CornerRadius, Painter, Rect, pos2, vec2};
+use egui::{Align2, Color32, Painter, Rect, pos2, vec2};
 use i18n::{Lang, tr_for_language};
 use serde::Deserialize;
 
@@ -583,7 +583,7 @@ impl SettingsCapture {
             network_fields.push(prior.flow_at(row));
         }
 
-        let pad_rail = (12.0 + 0.014 * body.width()).min(rail.width() * 0.22);
+        let pad_rail = settings_paint::rail_label_inset(rail.width(), body.width(), 1.0);
         let mut y = rail.top();
         let mut tabs = Vec::with_capacity(self.tabs.len());
         for (index, tab) in self.tabs.iter().enumerate() {
@@ -640,19 +640,12 @@ impl SettingsCapture {
 
         // Group gaps come from the measured rail; use the existing production
         // separator token only where there is evidence for a real group break.
-        let rail_inset = (12.0 + 0.014 * body.width()).min(self.rail.width() * 0.22);
+        let rail_inset = settings_paint::rail_label_inset(self.rail.width(), body.width(), 1.0);
         for pair in self.tabs.windows(2) {
             let gap = pair[1].row.top() - pair[0].row.bottom();
             if gap >= 8.0 {
                 let y = pair[0].row.bottom() + gap * 0.5;
-                rail_painter.rect_filled(
-                    Rect::from_min_max(
-                        pos2(self.rail.left() + rail_inset, y - 0.5),
-                        pos2(self.rail.right() - rail_inset, y + 0.5),
-                    ),
-                    CornerRadius::ZERO,
-                    SpPalette::FIELD_SEPARATOR,
-                );
+                settings_paint::paint_rail_divider(&rail_painter, self.rail, y, rail_inset, 1.0);
             }
         }
 

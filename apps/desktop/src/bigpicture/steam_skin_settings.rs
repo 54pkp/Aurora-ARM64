@@ -242,15 +242,10 @@ pub(super) fn display_rows_viewport(view: Rect, content_x: f32, width: f32, rows
     Rect::from_min_max(pos2(left, top), pos2(right, bottom))
 }
 
-// PageListItem uses the full viewport for its horizontal CSS padding.
-fn rail_label_inset(rail_width: f32, viewport_width: f32, scale: f32) -> f32 {
-    (12.0 * scale + 0.014 * viewport_width.max(0.0)).min(rail_width * 0.22)
-}
-
 /// PageListItem contents scale around 12% horizontally, but not the hit area.
 /// CSS viewport units use the full page width, not the rail width or physical DPI.
 pub(super) fn rail_label_metrics(rect: Rect, viewport_w: f32, s: f32, hot: bool) -> (f32, f32, f32) {
-    let inset = rail_label_inset(rect.width(), viewport_w, s);
+    let inset = settings_paint::rail_label_inset(rect.width(), viewport_w, s);
     let zoom = if hot { settings_paint::CATEGORY_SCALE } else { 1.0 };
     let x = |offset: f32| settings_paint::category_x(rect, offset, zoom);
     (x(inset), x(inset + 36.0 * s), s * zoom)
@@ -377,7 +372,7 @@ pub(super) fn paint_settings_rail_row(
     let (icon_x, text_x, ink_scale) = rail_label_metrics(rect, viewport_w, s, selected || focused);
 
     if internet_selected {
-        let pad = rail_label_inset(rect.width(), viewport_w, s);
+        let pad = settings_paint::rail_label_inset(rect.width(), viewport_w, s);
         let (icon_x, text_x) = settings_paint::unfocused_category_positions(rect, pad, border, s);
         let slot = Rect::from_center_size(pos2(icon_x, center_y), vec2(20.0, 20.0) * ink_scale);
         let p = painter.with_clip_rect(rect);
@@ -437,14 +432,10 @@ pub(super) fn paint_settings_rail_divider(
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let inset = launcher_viewport_width.map_or_else(
         || (26.0 * s).min(rect.width() * 0.19),
-        |width| rail_label_inset(rect.width(), width, s),
+        |width| settings_paint::rail_label_inset(rect.width(), width, s),
     );
     let h = s.max(1.0).min(rect.height());
-    let line = Rect::from_min_max(
-        pos2(rect.left() + inset, rect.center().y - h * 0.5),
-        pos2(rect.right() - inset, rect.center().y + h * 0.5),
-    );
-    p.rect_filled(line, CornerRadius::ZERO, SpPalette::FIELD_SEPARATOR);
+    settings_paint::paint_rail_divider(p, rect, rect.center().y, inset, h);
 }
 
 /// Scaled typography and rule metrics for the SteamOS settings section header.
