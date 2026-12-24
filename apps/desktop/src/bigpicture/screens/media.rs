@@ -2438,20 +2438,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let target_name = confirm.name.as_os_str();
             let target_id = confirm.file_id;
             let s = f.s.min(area.height() / 460.0).min(area.width() / 490.0).max(0.1);
-            let card_w = area.width().min(720.0 * s);
+            let card_w = area.width().min(if steam_skin { 660.0 * s } else { 720.0 * s });
             let card_h = area.height().min(420.0 * s);
             let card = Rect::from_center_size(area.center(), vec2(card_w, card_h));
-            let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+            let mut dismissed_outside = false;
             if steam_skin {
-                p.rect_filled(area, egui::CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0x06, 0x0a, 0x0e, 184));
-                p.rect_filled(card, paint::radius(8.0 * s), steam_skin_views::STEAM_SURFACE_ELEVATED);
-                p.rect_stroke(
-                    card,
-                    paint::radius(8.0 * s),
-                    egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE),
-                    egui::StrokeKind::Inside,
-                );
-            } else {
+                ui.painter().rect_filled(area, egui::CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 115));
+                let chrome = super::super::steam_ui::primitives::sp_modal_dialog_shell(ui, area, card, 1.0, s);
+                dismissed_outside = chrome.dismissed_outside;
+            }
+            let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+            if !steam_skin {
                 p.rect_filled(card, paint::radius(16.0 * s), f.t.surface);
                 p.rect_stroke(card, paint::radius(16.0 * s), egui::Stroke::new(1.5 * s, f.t.border), egui::StrokeKind::Inside);
             }
@@ -2471,18 +2468,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             };
             let inner = card.shrink2(vec2(28.0 * s, 24.0 * s));
             let mut y = inner.top();
-            let title_col = if steam_skin { steam_skin_views::STEAM_TEXT_PRIMARY } else { f.t.text };
-            let accent_col = if steam_skin { steam_skin_views::STEAM_DOWNLOAD_NET_BLUE } else { f.t.accent };
-            let dim_col = if steam_skin { steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
-            paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, title_text, w::font_bold(26.0 * s), title_col, inner.width());
+            let title_col = if steam_skin { super::super::steam_skin::SpPalette::HIGH_EMPHASIS } else { f.t.text };
+            let accent_col = if steam_skin { super::super::steam_skin::SpPalette::BLUE_8 } else { f.t.accent };
+            let dim_col = if steam_skin { super::super::steam_skin::SpPalette::GREYNEUTRAL_11 } else { f.t.text_dim };
+            paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, title_text, w::font_bold(24.0 * s), title_col, inner.width());
             if steam_skin {
                 let badge_w = 66.0 * s;
                 let badge_h = 24.0 * s;
                 let badge_rect = Rect::from_min_size(pos2(inner.right() - badge_w, y + 2.0 * s), vec2(badge_w, badge_h));
-                let br = paint::radius(badge_h * 0.5);
-                p.rect_filled(badge_rect, br, steam_skin_views::STEAM_BG_DEEP);
-                p.rect_stroke(badge_rect, br, egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
-                paint::line(&p, badge_rect.center(), Align2::CENTER_CENTER, LOCAL_ONLY_BADGE_TEXT, w::font_bold(11.5 * s), steam_skin_views::STEAM_TEXT_PRIMARY, badge_w - 8.0 * s);
+                let br = paint::radius(2.0 * s);
+                p.rect_filled(badge_rect, br, super::super::steam_skin::SpPalette::GREYNEUTRAL_6);
+                p.rect_stroke(badge_rect, br, egui::Stroke::new(1.0, super::super::steam_skin::SpPalette::GREYNEUTRAL_8), egui::StrokeKind::Inside);
+                paint::line(&p, badge_rect.center(), Align2::CENTER_CENTER, LOCAL_ONLY_BADGE_TEXT, w::font_bold(11.5 * s), super::super::steam_skin::SpPalette::HIGH_EMPHASIS, badge_w - 8.0 * s);
             }
             y += 38.0 * s;
             paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, &label, w::font_semibold(20.0 * s), accent_col, inner.width());
@@ -2496,32 +2493,30 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let cancel_id = confirm_cancel_id();
             let ok_id = confirm_ok_id(kind);
             bp.preferred = Some(cancel_id);
-            let pill_t = steam_skin.then(|| super::super::steam_skin_modals::steam_surface_theme(&f.t));
-            let pill_theme = pill_t.as_ref().unwrap_or(&f.t);
             let cancel_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), btn_h));
-            let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, ui.clip_rect(), Place::Page);
-            let cancel_shown = paint::pill(ui, pill_theme, cancel_rect, Some(icons::X), t!("Cancel"), Kind::Secondary, &cancel_hit, s, None);
-            if cancel_hit.focused {
-                if steam_skin {
-                    // `paint::pill` already renders SteamGameMode white-inverted focus; hide extra ring.
-                    bp.focus.hide_ring();
-                } else {
+            let ok_rect = Rect::from_min_size(pos2(inner.left(), y + btn_h + 12.0 * s), vec2(inner.width(), btn_h));
+            let ok_icon = if kind == ConfirmKind::Delete { icons::TRASH } else { icons::COPY };
+            let (cancel_hit, ok_hit) = if steam_skin {
+                use super::super::steam_ui::primitives::{SpButtonKind, sp_button};
+                let sp_ok = if kind == ConfirmKind::Delete { SpButtonKind::Danger } else { SpButtonKind::InstallBlue };
+                let c = sp_button(ui, &mut bp.focus, cancel_id, cancel_rect, ui.clip_rect(), Some(icons::X), t!("Cancel"), SpButtonKind::Neutral, None, s);
+                let o = sp_button(ui, &mut bp.focus, ok_id, ok_rect, ui.clip_rect(), Some(ok_icon), ok_label, sp_ok, None, s);
+                (c, o)
+            } else {
+                let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, ui.clip_rect(), Place::Page);
+                let cancel_shown = paint::pill(ui, &f.t, cancel_rect, Some(icons::X), t!("Cancel"), Kind::Secondary, &cancel_hit, s, None);
+                if cancel_hit.focused {
                     bp.focus.ring_around(cancel_shown, cancel_shown.height() / 2.0);
                 }
-            }
-            let ok_rect = Rect::from_min_size(pos2(inner.left(), y + btn_h + 12.0 * s), vec2(inner.width(), btn_h));
-            let ok_hit = bp.focus.item(ui, ok_id, ok_rect, ui.clip_rect(), Place::Page);
-            let ok_icon = if kind == ConfirmKind::Delete { icons::TRASH } else { icons::COPY };
-            let ok_shown = paint::pill(ui, pill_theme, ok_rect, Some(ok_icon), ok_label, ok_kind, &ok_hit, s, None);
-            if ok_hit.focused {
-                if steam_skin {
-                    bp.focus.hide_ring();
-                } else {
+                let ok_hit = bp.focus.item(ui, ok_id, ok_rect, ui.clip_rect(), Place::Page);
+                let ok_shown = paint::pill(ui, &f.t, ok_rect, Some(ok_icon), ok_label, ok_kind, &ok_hit, s, None);
+                if ok_hit.focused {
                     bp.focus.ring_around(ok_shown, ok_shown.height() / 2.0);
                 }
-            }
+                (cancel_hit, ok_hit)
+            };
 
-            if cancel_hit.activated && !bp.focus.moved {
+            if (cancel_hit.activated && !bp.focus.moved) || dismissed_outside {
                 bp.media.cancel_confirm(&mut bp.focus);
                 ui.ctx().request_repaint();
             } else if ready && ok_hit.activated && !bp.focus.moved {
@@ -2589,20 +2584,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 )
             };
             let s = f.s.min(area.height() / 520.0).min(area.width() / 540.0).max(0.1);
-            let card_w = area.width().min(760.0 * s);
+            let card_w = area.width().min(if steam_skin { 680.0 * s } else { 760.0 * s });
             let card_h = area.height().min(500.0 * s);
             let card = Rect::from_center_size(area.center(), vec2(card_w, card_h));
-            let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+            let mut trim_dismissed = false;
             if steam_skin {
-                p.rect_filled(area, egui::CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0x06, 0x0a, 0x0e, 184));
-                p.rect_filled(card, paint::radius(8.0 * s), steam_skin_views::STEAM_SURFACE_ELEVATED);
-                p.rect_stroke(
-                    card,
-                    paint::radius(8.0 * s),
-                    egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE),
-                    egui::StrokeKind::Inside,
-                );
-            } else {
+                ui.painter().rect_filled(area, egui::CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 115));
+                let chrome = super::super::steam_ui::primitives::sp_modal_dialog_shell(ui, area, card, 1.0, s);
+                trim_dismissed = chrome.dismissed_outside;
+            }
+            let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+            if !steam_skin {
                 p.rect_filled(card, paint::radius(16.0 * s), f.t.surface);
                 p.rect_stroke(
                     card,
@@ -2613,9 +2605,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             }
             let inner = card.shrink2(vec2(26.0 * s, 22.0 * s));
             let mut y = inner.top();
-            let title_col = if steam_skin { steam_skin_views::STEAM_TEXT_PRIMARY } else { f.t.text };
-            let accent_col = if steam_skin { steam_skin_views::STEAM_DOWNLOAD_NET_BLUE } else { f.t.accent };
-            let dim_col = if steam_skin { steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
+            let title_col = if steam_skin { super::super::steam_skin::SpPalette::HIGH_EMPHASIS } else { f.t.text };
+            let accent_col = if steam_skin { super::super::steam_skin::SpPalette::BLUE_8 } else { f.t.accent };
+            let dim_col = if steam_skin { super::super::steam_skin::SpPalette::GREYNEUTRAL_11 } else { f.t.text_dim };
 
             paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, t!("Trim clip"), w::font_bold(24.0 * s), title_col, inner.width());
             y += 32.0 * s;
@@ -2635,8 +2627,6 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let val_w = (96.0 * s).min(inner.width() * 0.22).max(64.0);
             let label_w = (inner.width() - step_w * 2.0 - val_w - 24.0 * s).max(40.0);
 
-            let pill_t = steam_skin.then(|| super::super::steam_skin_modals::steam_surface_theme(&f.t));
-            let pill_theme = pill_t.as_ref().unwrap_or(&f.t);
             let step_row = |bp: &mut BigPicture, row_y: f32, row_label: &str, secs: u32, dec_id: Id, inc_id: Id| -> i32 {
                 paint::line(
                     &p,
@@ -2649,15 +2639,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 );
                 let dec_x = inner.left() + label_w + 8.0 * s;
                 let dec_rect = Rect::from_min_size(pos2(dec_x, row_y), vec2(step_w, btn_h));
-                let dec_hit = bp.focus.item(ui, dec_id, dec_rect, ui.clip_rect(), Place::Page);
-                let dec_shown = paint::pill(ui, pill_theme, dec_rect, Some(icons::MINUS), "-5s", Kind::Secondary, &dec_hit, s, None);
-                if dec_hit.focused {
-                    if steam_skin {
-                        bp.focus.hide_ring();
-                    } else {
+                let dec_hit = if steam_skin {
+                    super::super::steam_ui::primitives::sp_button(
+                        ui, &mut bp.focus, dec_id, dec_rect, ui.clip_rect(), Some(icons::MINUS), "-5s",
+                        super::super::steam_ui::primitives::SpButtonKind::Neutral, None, s,
+                    )
+                } else {
+                    let h = bp.focus.item(ui, dec_id, dec_rect, ui.clip_rect(), Place::Page);
+                    let dec_shown = paint::pill(ui, &f.t, dec_rect, Some(icons::MINUS), "-5s", Kind::Secondary, &h, s, None);
+                    if h.focused {
                         bp.focus.ring_around(dec_shown, dec_shown.height() / 2.0);
                     }
-                }
+                    h
+                };
                 let val_x = dec_rect.right() + 8.0 * s;
                 paint::line(
                     &p,
@@ -2670,15 +2664,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 );
                 let inc_x = val_x + val_w + 8.0 * s;
                 let inc_rect = Rect::from_min_size(pos2(inc_x, row_y), vec2(step_w, btn_h));
-                let inc_hit = bp.focus.item(ui, inc_id, inc_rect, ui.clip_rect(), Place::Page);
-                let inc_shown = paint::pill(ui, pill_theme, inc_rect, Some(icons::PLUS), "+5s", Kind::Secondary, &inc_hit, s, None);
-                if inc_hit.focused {
-                    if steam_skin {
-                        bp.focus.hide_ring();
-                    } else {
+                let inc_hit = if steam_skin {
+                    super::super::steam_ui::primitives::sp_button(
+                        ui, &mut bp.focus, inc_id, inc_rect, ui.clip_rect(), Some(icons::PLUS), "+5s",
+                        super::super::steam_ui::primitives::SpButtonKind::Neutral, None, s,
+                    )
+                } else {
+                    let h = bp.focus.item(ui, inc_id, inc_rect, ui.clip_rect(), Place::Page);
+                    let inc_shown = paint::pill(ui, &f.t, inc_rect, Some(icons::PLUS), "+5s", Kind::Secondary, &h, s, None);
+                    if h.focused {
                         bp.focus.ring_around(inc_shown, inc_shown.height() / 2.0);
                     }
-                }
+                    h
+                };
                 if dec_hit.activated && !bp.focus.moved {
                     -TrimModalState::STEP_SECS
                 } else if inc_hit.activated && !bp.focus.moved {
@@ -2708,28 +2706,27 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let export_id = trim_export_id();
             bp.preferred = Some(cancel_id);
             let cancel_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), btn_h));
-            let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, ui.clip_rect(), Place::Page);
-            let cancel_shown = paint::pill(ui, pill_theme, cancel_rect, Some(icons::X), t!("Cancel"), Kind::Secondary, &cancel_hit, s, None);
-            if cancel_hit.focused {
-                if steam_skin {
-                    bp.focus.hide_ring();
-                } else {
+            let export_rect = Rect::from_min_size(pos2(inner.left(), y + btn_h + row_gap), vec2(inner.width(), btn_h));
+            let (cancel_hit, export_hit) = if steam_skin {
+                use super::super::steam_ui::primitives::{SpButtonKind, sp_button};
+                let c = sp_button(ui, &mut bp.focus, cancel_id, cancel_rect, ui.clip_rect(), Some(icons::X), t!("Cancel"), SpButtonKind::Neutral, None, s);
+                let e = sp_button(ui, &mut bp.focus, export_id, export_rect, ui.clip_rect(), Some(icons::CHECK), t!("Export trimmed clip"), SpButtonKind::InstallBlue, None, s);
+                (c, e)
+            } else {
+                let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, ui.clip_rect(), Place::Page);
+                let cancel_shown = paint::pill(ui, &f.t, cancel_rect, Some(icons::X), t!("Cancel"), Kind::Secondary, &cancel_hit, s, None);
+                if cancel_hit.focused {
                     bp.focus.ring_around(cancel_shown, cancel_shown.height() / 2.0);
                 }
-            }
-
-            let export_rect = Rect::from_min_size(pos2(inner.left(), y + btn_h + row_gap), vec2(inner.width(), btn_h));
-            let export_hit = bp.focus.item(ui, export_id, export_rect, ui.clip_rect(), Place::Page);
-            let export_shown = paint::pill(ui, pill_theme, export_rect, Some(icons::CHECK), t!("Export trimmed clip"), Kind::Primary, &export_hit, s, None);
-            if export_hit.focused {
-                if steam_skin {
-                    bp.focus.hide_ring();
-                } else {
+                let export_hit = bp.focus.item(ui, export_id, export_rect, ui.clip_rect(), Place::Page);
+                let export_shown = paint::pill(ui, &f.t, export_rect, Some(icons::CHECK), t!("Export trimmed clip"), Kind::Primary, &export_hit, s, None);
+                if export_hit.focused {
                     bp.focus.ring_around(export_shown, export_shown.height() / 2.0);
                 }
-            }
+                (cancel_hit, export_hit)
+            };
 
-            if cancel_hit.activated && !bp.focus.moved {
+            if (cancel_hit.activated && !bp.focus.moved) || trim_dismissed {
                 bp.media.cancel_trim(&mut bp.focus);
                 ui.ctx().request_repaint();
             } else if ready && export_hit.activated && !bp.focus.moved && bp.media.pending_clip_op.is_none() {
@@ -2800,21 +2797,27 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                     paint::line(&p, pos2(stage.center().x, stage.top() + 14.0 * s), Align2::CENTER_CENTER, &caption, w::font(18.0 * s), cap_col, stage.width());
                 }
                 if steam_skin {
+                    use super::super::steam_skin::SpPalette;
                     let badge_w = 66.0 * s;
                     let badge_h = 24.0 * s;
                     let badge_rect = Rect::from_min_size(pos2(stage.right() - badge_w - 8.0 * s, stage.top() + 4.0 * s), vec2(badge_w, badge_h));
-                    let br = paint::radius(badge_h * 0.5);
-                    p.rect_filled(badge_rect, br, steam_skin_views::STEAM_SURFACE_ELEVATED);
-                    p.rect_stroke(badge_rect, br, egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
-                    paint::line(&p, badge_rect.center(), Align2::CENTER_CENTER, LOCAL_ONLY_BADGE_TEXT, w::font_bold(11.5 * s), steam_skin_views::STEAM_TEXT_PRIMARY, badge_w - 8.0 * s);
-                }
-                let pill_t = steam_skin.then(|| super::super::steam_skin_modals::steam_surface_theme(&f.t));
-                let pill_theme = pill_t.as_ref().unwrap_or(&f.t);
-                let shown = paint::pill(ui, pill_theme, close_rect, Some(icons::X), t!("Exit full screen"), Kind::Secondary, &close_hit, s, None);
-                if close_hit.focused {
-                    if steam_skin {
+                    let br = paint::radius(2.0 * s);
+                    p.rect_filled(badge_rect, br, SpPalette::GREYNEUTRAL_6);
+                    p.rect_stroke(badge_rect, br, egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8), egui::StrokeKind::Inside);
+                    paint::line(&p, badge_rect.center(), Align2::CENTER_CENTER, LOCAL_ONLY_BADGE_TEXT, w::font_bold(11.5 * s), SpPalette::HIGH_EMPHASIS, badge_w - 8.0 * s);
+                    let r = paint::radius(2.0 * s);
+                    let (fill, ink) = if close_hit.focused {
                         bp.focus.hide_ring();
+                        (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
                     } else {
+                        (SpPalette::GREYNEUTRAL_7, SpPalette::HIGH_EMPHASIS)
+                    };
+                    p.rect_filled(close_rect, r, fill);
+                    let exit_txt = format!("{}  {}", icons::X, t!("Exit full screen"));
+                    paint::line(&p, close_rect.center(), Align2::CENTER_CENTER, &exit_txt, w::font_bold(16.0 * s), ink, (close_rect.width() - 24.0 * s).max(1.0));
+                } else {
+                    let shown = paint::pill(ui, &f.t, close_rect, Some(icons::X), t!("Exit full screen"), Kind::Secondary, &close_hit, s, None);
+                    if close_hit.focused {
                         bp.focus.ring_around(shown, shown.height() / 2.0);
                     }
                 }
@@ -3138,7 +3141,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let show_rec_controls = same && on_clips_tab;
 
     let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
-    p.rect_filled(area, egui::CornerRadius::ZERO, steam_skin_views::STEAM_SURFACE);
+    // Align with `tb1d1.media.grid` / `tb1d1.media.list`: deep `#0E141B` SteamOS canvas.
+    p.rect_filled(area, egui::CornerRadius::ZERO, super::super::steam_skin::SpPalette::GREYNEUTRAL_2);
 
     let bottom_bar_h = if show_share || show_play || show_trim || show_delete || show_rec_controls {
         row_pitch + 8.0 * scale
@@ -3221,23 +3225,23 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         vec2(sort_w, grid_layout.filter_pill_rect.height()),
     );
     let cycle_sort = if sort_rect.width() > 24.0 {
+        use super::super::steam_skin::SpPalette;
         let sort_hit = bp.focus.item(ui, control_id(1), sort_rect, ui.clip_rect(), Place::Page);
-        let sr = paint::radius(sort_rect.height() * 0.5);
-        let sbg = if sort_hit.focused {
-            steam_skin_views::STEAM_SURFACE_HOVER
+        let sr = paint::radius(2.0 * scale);
+        let (sbg, sink) = if sort_hit.focused {
+            bp.focus.hide_ring();
+            (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
         } else {
-            steam_skin_views::STEAM_SURFACE_ELEVATED
+            (SpPalette::GREYNEUTRAL_6, SpPalette::HIGH_EMPHASIS)
         };
         p.rect_filled(sort_rect, sr, sbg);
-        p.rect_stroke(
-            sort_rect,
-            sr,
-            egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE),
-            egui::StrokeKind::Inside,
-        );
-        if sort_hit.focused {
-            bp.focus.hide_ring();
-            steam_skin_views::paint_focus_glow_ring(&p, sort_rect, sort_rect.height() * 0.5, scale);
+        if !sort_hit.focused {
+            p.rect_stroke(
+                sort_rect,
+                sr,
+                egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8),
+                egui::StrokeKind::Inside,
+            );
         }
         let sort_label = format!("{} · {}", t!("Sort"), bp.media.sort.label());
         paint::line(
@@ -3246,7 +3250,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             Align2::CENTER_CENTER,
             &sort_label,
             w::font_semibold(14.0 * scale),
-            steam_skin_views::STEAM_TEXT_PRIMARY,
+            sink,
             (sort_rect.width() - 20.0 * scale).max(1.0),
         );
         sort_hit.activated && !bp.focus.moved
@@ -3255,24 +3259,23 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     };
 
     if view_toggle_rect.width() > 32.0 {
+        use super::super::steam_skin::SpPalette;
         let vt_hit = bp.focus.item(ui, media_view_toggle_id(), view_toggle_rect, ui.clip_rect(), Place::Page);
-        let vr = paint::radius(view_toggle_rect.height() * 0.5);
+        let vr = paint::radius(2.0 * scale);
         let (vbg, vink) = if vt_hit.focused {
-            (steam_skin_views::STEAM_FOCUS_RING, steam_skin_views::STEAM_TEXT_ON_FOCUS)
+            bp.focus.hide_ring();
+            (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
         } else {
-            (steam_skin_views::STEAM_SURFACE_ELEVATED, steam_skin_views::STEAM_TEXT_PRIMARY)
+            (SpPalette::GREYNEUTRAL_6, SpPalette::HIGH_EMPHASIS)
         };
         p.rect_filled(view_toggle_rect, vr, vbg);
         if !vt_hit.focused {
             p.rect_stroke(
                 view_toggle_rect,
                 vr,
-                egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE),
+                egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8),
                 egui::StrokeKind::Inside,
             );
-        } else {
-            bp.focus.hide_ring();
-            steam_skin_views::paint_focus_glow_ring(&p, view_toggle_rect, view_toggle_rect.height() * 0.5, scale);
         }
         let vt_label = match bp.media.view_mode {
             steam_skin_views::MediaViewMode::Grid => format!("{}  {}", icons::GRID, t!("Grid")),
@@ -3299,12 +3302,13 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
 
     // Mandatory local-only badge in header bar.
     if badge_rect.width() > 8.0 {
-        let br = paint::radius(badge_rect.height() * 0.5);
-        p.rect_filled(badge_rect, br, steam_skin_views::STEAM_BG_DEEP);
+        use super::super::steam_skin::SpPalette;
+        let br = paint::radius(2.0 * scale);
+        p.rect_filled(badge_rect, br, SpPalette::GREYNEUTRAL_6);
         p.rect_stroke(
             badge_rect,
             br,
-            egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE),
+            egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8),
             egui::StrokeKind::Inside,
         );
         paint::line(
@@ -3313,16 +3317,17 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             Align2::CENTER_CENTER,
             LOCAL_ONLY_BADGE_TEXT,
             w::font_bold(12.0 * scale),
-            steam_skin_views::STEAM_TEXT_PRIMARY,
+            SpPalette::HIGH_EMPHASIS,
             (badge_rect.width() - 8.0 * scale).max(1.0),
         );
     }
 
-    // Media kind filter tabs (>= 44 px tall): All media / Screenshots / Game clips.
+    // Media kind filter tabs (`GamepadTabbedPage` straight-edge `2px` tabs, >= 44 px tall): All / Screenshots / Game clips.
     let mut next_tab = same.then(|| bp.media.shoulder_tab(f.lb, f.rb)).flatten();
     if let Some(tab) = next_tab { restore_focus(&mut bp.focus, media_tab_id(tab)); }
     {
-        let tab_gap = 10.0 * scale;
+        use super::super::steam_skin::SpPalette;
+        let tab_gap = 8.0 * scale;
         let tab_count = MediaTab::ALL.len();
         let tab_w = ((grid_layout.header_rect.width() - tab_gap * (tab_count - 1) as f32)
             / tab_count as f32)
@@ -3333,33 +3338,28 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             tx += tab_w + tab_gap;
             let tab_hit = bp.focus.item(ui, media_tab_id(tab), tab_rect, ui.clip_rect(), Place::Page);
             let active = bp.media.tab == tab;
-            let tr = paint::radius(4.0 * scale);
+            let tr = paint::radius(2.0 * scale);
             let (fill, ink) = if tab_hit.focused {
-                (steam_skin_views::STEAM_FOCUS_RING, steam_skin_views::STEAM_TEXT_ON_FOCUS)
+                bp.focus.hide_ring();
+                (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
             } else if active {
-                (steam_skin_views::STEAM_DOWNLOAD_NET_BLUE, steam_skin_views::STEAM_TEXT_PRIMARY)
+                (SpPalette::SURFACE_TRANSLUCENT_15, SpPalette::HIGH_EMPHASIS)
             } else {
-                (steam_skin_views::STEAM_SURFACE_ELEVATED, steam_skin_views::STEAM_TEXT_SECONDARY)
+                (SpPalette::GREYNEUTRAL_6, SpPalette::GREYNEUTRAL_11)
             };
             p.rect_filled(tab_rect, tr, fill);
-            if !tab_hit.focused && !active {
-                p.rect_stroke(
-                    tab_rect,
-                    tr,
-                    egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE),
-                    egui::StrokeKind::Inside,
+            if !tab_hit.focused && active {
+                p.line_segment(
+                    [pos2(tab_rect.left(), tab_rect.bottom()), pos2(tab_rect.right(), tab_rect.bottom())],
+                    egui::Stroke::new((2.0 * scale).max(1.5), SpPalette::BLUE_8),
                 );
-            }
-            if tab_hit.focused {
-                bp.focus.hide_ring();
-                steam_skin_views::paint_focus_glow_ring(&p, tab_rect, 4.0 * scale, scale);
             }
             paint::line(
                 &p,
                 tab_rect.center(),
                 Align2::CENTER_CENTER,
                 tab.label(),
-                w::font_semibold(14.0 * scale),
+                w::font_bold(13.0 * scale),
                 ink,
                 (tab_rect.width() - 14.0 * scale).max(1.0),
             );
@@ -3596,17 +3596,17 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         } else {
             // Keep the genuine empty, unreadable and failed states distinct
             // from a loading screen. Do not introduce stand-in items or IDs.
-            let er = paint::radius(6.0 * scale);
-            p.rect_filled(empty_rect, er, steam_skin_views::STEAM_SURFACE_ELEVATED);
+            use super::super::steam_skin::SpPalette;
+            p.rect_filled(empty_rect, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
             p.rect_stroke(
                 empty_rect,
-                er,
-                egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE),
+                egui::CornerRadius::ZERO,
+                egui::Stroke::new(
+                    if empty_hit.focused { (2.0 * scale).max(1.5) } else { 1.0 },
+                    if empty_hit.focused { SpPalette::FOCUS_BG } else { SpPalette::GREYNEUTRAL_8 },
+                ),
                 egui::StrokeKind::Inside,
             );
-            if empty_hit.focused {
-                steam_skin_views::paint_focus_glow_ring(&p, empty_rect, 6.0 * scale, scale);
-            }
         }
         if empty_hit.focused {
             bp.focus.hide_ring();
@@ -3648,36 +3648,11 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         let total_w = grid_layout.header_rect.width();
         let btn_w = ((total_w - btn_gap * (count.saturating_sub(1)) as f32) / count as f32).max(0.0);
         let mut bx = grid_layout.header_rect.left();
-        let mut steam_action = |bp: &mut BigPicture, id_idx: usize, label: &str, bg: Color32| {
+        use super::super::steam_ui::primitives::{SpButtonKind, sp_button};
+        let mut steam_action = |bp: &mut BigPicture, id_idx: usize, label: &str, kind: SpButtonKind| {
             let rect = Rect::from_min_size(pos2(bx, bar_y), vec2(btn_w, pill_h));
             bx += btn_w + btn_gap;
-            let hit = bp.focus.item(ui, control_id(id_idx), rect, ui.clip_rect(), Place::Page);
-            let rr = paint::radius(4.0 * scale);
-            let (fill, ink) = if hit.focused {
-                (steam_skin_views::STEAM_FOCUS_RING, steam_skin_views::STEAM_TEXT_ON_FOCUS)
-            } else {
-                (bg, steam_skin_views::STEAM_TEXT_PRIMARY)
-            };
-            p.rect_filled(rect, rr, fill);
-            p.rect_stroke(
-                rect,
-                rr,
-                egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE),
-                egui::StrokeKind::Inside,
-            );
-            if hit.focused {
-                bp.focus.hide_ring();
-                steam_skin_views::paint_focus_glow_ring(&p, rect, 4.0 * scale, scale);
-            }
-            paint::line(
-                &p,
-                rect.center(),
-                Align2::CENTER_CENTER,
-                label,
-                w::font_semibold(15.0 * scale),
-                ink,
-                (rect.width() - 16.0 * scale).max(1.0),
-            );
+            let hit = sp_button(ui, &mut bp.focus, control_id(id_idx), rect, ui.clip_rect(), None, label, kind, None, scale);
             hit.activated && !bp.focus.moved
         };
         if show_rec_controls {
@@ -3686,28 +3661,24 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             } else {
                 t!("Start recording")
             };
-            let rec_bg = if rec_active {
-                Color32::from_rgb(0xd9, 0x41, 0x26)
-            } else {
-                steam_skin_views::STEAM_DOWNLOAD_NET_BLUE
-            };
-            rec_toggle_req = steam_action(bp, 6, rec_label, rec_bg);
+            let rec_kind = if rec_active { SpButtonKind::Danger } else { SpButtonKind::InstallBlue };
+            rec_toggle_req = steam_action(bp, 6, rec_label, rec_kind);
         }
         if show_save_clip {
-            rec_save_clip_req = steam_action(bp, 7, t!("Save 30s clip"), steam_skin_views::STEAM_SURFACE_ELEVATED);
+            rec_save_clip_req = steam_action(bp, 7, t!("Save 30s clip"), SpButtonKind::Neutral);
         }
-        if show_play && steam_action(bp, 8, t!("Play video"), steam_skin_views::STEAM_DOWNLOAD_NET_BLUE) {
+        if show_play && steam_action(bp, 8, t!("Play video"), SpButtonKind::InstallBlue) {
             play_req = true;
             tile_play_origin = Some(clip_play_action_id());
         }
         if show_trim {
-            trim_req = steam_action(bp, 5, t!("Trim clip"), steam_skin_views::STEAM_SURFACE_ELEVATED);
+            trim_req = steam_action(bp, 5, t!("Trim clip"), SpButtonKind::Neutral);
         }
         if show_share {
-            share_req = steam_action(bp, 2, t!("Share screenshot path"), steam_skin_views::STEAM_SURFACE_ELEVATED);
+            share_req = steam_action(bp, 2, t!("Share screenshot path"), SpButtonKind::Neutral);
         }
         if show_delete {
-            delete_req = steam_action(bp, 3, t!("Delete screenshot"), Color32::from_rgb(0xd9, 0x41, 0x26));
+            delete_req = steam_action(bp, 3, t!("Delete screenshot"), SpButtonKind::Danger);
         }
     }
 
@@ -3825,13 +3796,13 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             scale,
         );
         if let (Some(first_r), Some(last_r)) = (rows.first(), rows.last()) {
+            use super::super::steam_skin::SpPalette;
             let panel_rect = Rect::from_min_max(first_r.min, last_r.max);
-            let panel_r = paint::radius(4.0 * scale);
-            p.rect_filled(panel_rect, panel_r, steam_skin_views::STEAM_SURFACE_ELEVATED);
+            p.rect_filled(panel_rect, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
             p.rect_stroke(
                 panel_rect,
-                panel_r,
-                egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE),
+                egui::CornerRadius::ZERO,
+                egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8),
                 egui::StrokeKind::Inside,
             );
             for ((idx, (label, selected, target_shared, target_tab)), row_rect) in
@@ -3840,14 +3811,14 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                 let opt_id = filter_dropdown_option_id(idx);
                 let hit = bp.focus.item(ui, opt_id, row_rect, ui.clip_rect(), Place::Page);
                 let (fill, ink) = if hit.focused {
-                    (steam_skin_views::STEAM_FOCUS_RING, steam_skin_views::STEAM_TEXT_ON_FOCUS)
+                    (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
                 } else if selected {
-                    (steam_skin_views::STEAM_SURFACE_HOVER, steam_skin_views::STEAM_TEXT_PRIMARY)
+                    (SpPalette::SURFACE_TRANSLUCENT_15, SpPalette::HIGH_EMPHASIS)
                 } else {
-                    (Color32::TRANSPARENT, steam_skin_views::STEAM_TEXT_SECONDARY)
+                    (Color32::TRANSPARENT, SpPalette::GREYNEUTRAL_12)
                 };
                 if fill != Color32::TRANSPARENT {
-                    p.rect_filled(row_rect, paint::radius(4.0 * scale), fill);
+                    p.rect_filled(row_rect, egui::CornerRadius::ZERO, fill);
                 }
                 if hit.focused {
                     bp.focus.hide_ring();

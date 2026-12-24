@@ -171,7 +171,7 @@ fn support_row(
     let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
     suppress_outer_ring_if_steam(bp, true, hit.focused);
     let p = ui.painter();
-    let r = paint::radius(4.0 * s);
+    let r = paint::radius(2.0 * s);
     let (fill, ink, sub_ink, border, icon_color) = steam_row_colors(hit.focused);
     p.rect_filled(rect, r, fill);
     p.rect_stroke(rect, r, Stroke::new(1.0, border), StrokeKind::Inside);

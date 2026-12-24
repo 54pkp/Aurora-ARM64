@@ -8,16 +8,18 @@ use projection::{AppId, FocusAnchor, Owner, PartialStatus, Projection, Scope, So
     library_projection, store_projection, store_source};
 
 use super::{
-    BigPicture, Frame, Page, global_library_hits_verified, search_input_id, shelf_hit,
+    BigPicture, Frame, Page, global_library_hits_verified, shelf_hit,
     steam_views_scale, store_tile_discount, store_tile_price, with_library, with_store,
 };
 use crate::bigpicture::focus::Place;
 use crate::bigpicture::input::Press;
-use crate::bigpicture::paint::{self, Kind};
+use crate::bigpicture::paint;
+use crate::bigpicture::steam_skin::SpPalette;
 use crate::bigpicture::steam_skin_store_extra;
 use crate::bigpicture::steam_skin_views as ssv;
+use crate::bigpicture::steam_ui::chrome::top_search_id;
 use crate::bigpicture::steam_ui::glyphs::{self, GlyphStyle, SteamGlyph};
-use crate::bigpicture::steam_ui::primitives::sp_section_header;
+use crate::bigpicture::steam_ui::primitives::{SpButtonKind, sp_button, sp_section_header};
 use crate::bigpicture::system::family_pin::RestrictedSurface;
 use crate::builtin::store::Store;
 use egui::{Align2, CornerRadius, Id, Rect, Ui, pos2, vec2};
@@ -69,7 +71,11 @@ impl Entry {
             *bp.scroller("global-library-hits") = Default::default();
             *bp.scroller("global-store-hits") = Default::default();
             *bp.scroller("page") = Default::default();
-            bp.focus.current = Some(search_input_id());
+            bp.focus.current = Some(if bp.search_osk_open {
+                top_search_id()
+            } else {
+                Id::unique(("bp-search-source", visit.scope))
+            });
             bp.focus.moved = true;
         } else if return_from_result && bp.focus.current.is_some() {
             bp.search_osk_open = false;
@@ -112,6 +118,9 @@ impl Entry {
         });
         let pill_bounds = Rect::from_min_size(pos2(left, y), vec2(content, ssv::SEARCH_PILL_HEIGHT_CSS * s));
         let pills_layout = ssv::layout_centered_search_pills(pill_bounds, &pill_widths, s);
+        if !bp.search_osk_open {
+            bp.preferred = Some(Id::unique(("bp-search-source", self.visit.scope)));
+        }
 
         let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
         let family = bp.active_glyph_family(pad_mode);
@@ -343,15 +352,33 @@ impl Entry {
                         if let Some(retry_key) = self.visit.store_retry_key() {
                             let label = t!("Try again");
                             let retry_h = (44.0 * s).max(ssv::MIN_INTERACTIVE_HEIGHT);
-                            let rect = Rect::from_min_size(pos2(left, y),
-                                vec2(paint::pill_width(ui, false, label, s).min(content), retry_h));
+                            let retry_w = (paint::text_width(&p, label, w::font_bold(16.0 * s)) + 36.0 * s)
+                                .max(140.0 * s)
+                                .min(content);
+                            let rect = Rect::from_min_size(pos2(left, y), vec2(retry_w, retry_h));
                             let anchor = FocusAnchor::Retry(retry_key);
-                            let hit = shelf_hit(browse, || bp.focus.item(ui,
-                                focus_id(anchor), rect, ui.clip_rect(), Place::Page));
+                            let hit = shelf_hit(browse, || {
+                                sp_button(
+                                    ui,
+                                    &mut bp.focus,
+                                    focus_id(anchor),
+                                    rect,
+                                    ui.clip_rect(),
+                                    Some(icons::REFRESH),
+                                    label,
+                                    SpButtonKind::Neutral,
+                                    None,
+                                    s,
+                                )
+                            });
+                            if !browse {
+                                let r = paint::radius(2.0 * s);
+                                p.rect_filled(rect, r, SpPalette::GREYNEUTRAL_7);
+                                paint::line(&p, rect.center(), Align2::CENTER_CENTER, label, w::font_bold(16.0 * s), SpPalette::HIGH_EMPHASIS, (rect.width() - 16.0 * s).max(1.0));
+                            }
                             if browse && bp.focus.current == Some(focus_id(anchor)) {
                                 focus_candidates[1] = Some(anchor);
                             }
-                            paint::pill(ui, &f.t, rect, None, label, Kind::Secondary, &hit, s, None);
                             if activate && hit.activated && bp.page() == Page::Search
                                 && !bp.search_osk_open
                                 && self.visit.retry_store(retry_key, &owner(bp, f),
@@ -415,10 +442,10 @@ fn section_heading(ui: &Ui, left: f32, content: f32, s: f32, y: &mut f32, title:
     *y += 38.0 * s;
 }
 
-fn notice(ui: &Ui, f: &Frame, left: f32, s: f32, y: &mut f32, text: &str, error: bool) {
+fn notice(ui: &Ui, _f: &Frame, left: f32, s: f32, y: &mut f32, text: &str, error: bool) {
     ui.painter().text(
         pos2(left, *y), Align2::LEFT_TOP, text, w::font(16.0 * s),
-        if error { f.t.danger } else { f.t.text_dim },
+        if error { SpPalette::DANGER } else { SpPalette::GREYNEUTRAL_11 },
     );
     *y += 34.0 * s;
 }

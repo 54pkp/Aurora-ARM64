@@ -569,7 +569,7 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
             let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::Place::Page);
             suppress_outer_ring_if_steam(bp, true, hit.focused);
             let p = ui.painter();
-            let rad = super::paint::radius(4.0 * s);
+            let rad = super::paint::radius(2.0 * s);
             let (fill, text_col, val_col, icon_col, border_col) =
                 steam_invite_row_colors(hit.focused, hit.glow, accent);
             p.rect_filled(rect, rad, fill);

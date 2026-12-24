@@ -270,7 +270,7 @@ pub(super) fn draw_draft_preview(
     let gap = 10.0 * s;
     let rect = Rect::from_min_max(pos2(left, bottom - strip_h), pos2(right, bottom));
     let p = ui.painter().clone();
-    let rad = paint::radius(if steam_skin { 6.0 * s } else { 14.0 * s });
+    let rad = paint::radius(if steam_skin { 2.0 * s } else { 14.0 * s });
     let fill = if steam_skin {
         ssv::STEAM_SURFACE_ELEVATED
     } else {
@@ -463,7 +463,7 @@ pub(super) fn draw_tray(
     let grid_top = tray.top() + pad_y + header_h + 8.0 * s;
     let cell_w = ((grid_w - gap * (cols - 1) as f32) / cols as f32).max(1.0);
     let clip = ui.clip_rect().intersect(tray);
-    let cell_rad = paint::radius(if steam_skin { 4.0 * s } else { 10.0 * s });
+    let cell_rad = paint::radius(if steam_skin { 2.0 * s } else { 10.0 * s });
 
     let mut picked = None;
     let mut cells = Vec::with_capacity(visible_count);

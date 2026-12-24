@@ -75,9 +75,6 @@ pub(crate) const MEDIA_LIST_CARD_BG: Color32 =
     Color32::from_rgba_unmultiplied_const(61, 68, 80, 85);
 
 /// Global Search constants (`tb1d1.search.all` & `tb1d3.osk.*` @ `1.42×`).
-pub(crate) const SEARCH_BAR_HEIGHT_CSS: f32 = 40.0;
-pub(crate) const SEARCH_BAR_UNFOCUSED_BG: Color32 = SpPalette::GREYNEUTRAL_12;
-pub(crate) const SEARCH_BAR_FOCUSED_BG: Color32 = Color32::WHITE;
 pub(crate) const SEARCH_PILL_HEIGHT_CSS: f32 = 34.0;
 pub(crate) const SEARCH_PILL_RADIUS_CSS: f32 = 64.0;
 pub(crate) const SEARCH_GRID_COLUMNS: usize = 7;
@@ -238,6 +235,7 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn paint_focus_glow_ring(p: &Painter, rect: Rect, rounding: f32, scale: f32) {
     if !rect_is_finite(rect) || !rect.is_positive() {
         return;
@@ -247,6 +245,21 @@ pub(crate) fn paint_focus_glow_ring(p: &Painter, rect: Rect, rounding: f32, scal
     let r = paint::radius(rounding);
     // Keep the only focus outline inside the hit box, even at fractional DPI.
     p.rect_stroke(rect, r, Stroke::new(2.5 * s, STEAM_FOCUS_RING), StrokeKind::Inside);
+}
+
+/// Sharp 0px SteamOS white focus border for artwork tiles/cards (zero rounded glow ring).
+#[inline]
+fn paint_sharp_focus_frame(p: &Painter, rect: Rect, scale: f32) {
+    if !rect_is_finite(rect) || !rect.is_positive() {
+        return;
+    }
+    let s = clamp_scale(scale);
+    p.rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new((2.0 * s).max(1.5), SpPalette::FOCUS_BG),
+        StrokeKind::Inside,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -716,14 +729,11 @@ pub(crate) fn paint_manage_downloads_pill(
     let rounding = DOWNLOADS_MANAGE_PILL_RADIUS_CSS * s;
     let r = paint::radius(rounding);
     let bg = if focused {
-        STEAM_FOCUS_RING
+        SpPalette::FOCUS_BG
     } else {
         Color32::from_black_alpha(170)
     };
     p.rect_filled(rect, r, bg);
-    if focused {
-        paint_focus_glow_ring(p, rect, rounding, s);
-    }
 
     let primary_ink = if focused {
         STEAM_TEXT_ON_FOCUS
@@ -999,14 +1009,11 @@ pub(crate) fn paint_active_download_hero(
         let focused = focused_btn == Some(idx);
         let br = paint::radius(2.0 * s);
         let (fill, ink) = if focused {
-            (STEAM_FOCUS_RING, STEAM_TEXT_ON_FOCUS)
+            (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
         } else {
             (bg, STEAM_TEXT_PRIMARY)
         };
         p.rect_filled(rect, br, fill);
-        if focused {
-            paint_focus_glow_ring(p, rect, 2.0 * s, s);
-        }
         paint::line(
             p,
             rect.center(),
@@ -1412,17 +1419,22 @@ pub(crate) fn paint_friend_section_window(
         if !row.container.intersect(clip).is_positive() {
             continue;
         }
-        let rr = paint::radius(8.0 * s);
-        let bg = if focused_row == Some(idx) {
-            STEAM_SURFACE_HOVER
+        let focused = focused_row == Some(idx);
+        let bg = if focused {
+            SpPalette::FOCUS_BG
         } else {
-            STEAM_SURFACE_ELEVATED
+            SpPalette::GREYNEUTRAL_6
         };
-        let stroke = if focused_row == Some(idx) { Stroke::new(2.5 * s, STEAM_FOCUS_RING) } else { Stroke::NONE };
-        p.rect(row.container, rr, bg, stroke, StrokeKind::Inside);
+        p.rect_filled(row.container, CornerRadius::ZERO, bg);
+        if !focused {
+            p.line_segment(
+                [pos2(row.container.left(), row.container.bottom()), pos2(row.container.right(), row.container.bottom())],
+                Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
+            );
+        }
 
-        // Avatar tile with exact Steam status accent ring.
-        let av_r = paint::radius(6.0 * s);
+        // Square SteamOS avatar tile with exact Steam status accent border.
+        let av_r = paint::radius(2.0 * s);
         p.rect(
             row.avatar_rect,
             av_r,
@@ -1431,6 +1443,8 @@ pub(crate) fn paint_friend_section_window(
             StrokeKind::Inside,
         );
 
+        let name_ink = if focused { SpPalette::FOCUS_INK } else { entry.status.accent_color() };
+        let sub_ink = if focused { SpPalette::GREYNEUTRAL_6 } else { STEAM_TEXT_SECONDARY };
         if row.text_rect.width() > 4.0 {
             paint::line(
                 p,
@@ -1438,7 +1452,7 @@ pub(crate) fn paint_friend_section_window(
                 Align2::LEFT_TOP,
                 &entry.name,
                 w::font_semibold(15.0 * s),
-                entry.status.accent_color(),
+                name_ink,
                 row.text_rect.width(),
             );
             let sub = match &entry.last_preview {
@@ -1451,7 +1465,7 @@ pub(crate) fn paint_friend_section_window(
                 Align2::LEFT_TOP,
                 &sub,
                 w::font(12.5 * s),
-                STEAM_TEXT_SECONDARY,
+                sub_ink,
                 row.text_rect.width(),
             );
         }
@@ -1943,7 +1957,7 @@ pub(crate) fn paint_media_list_row(
     }
 
     if focused {
-        paint_focus_glow_ring(p, row.container, 0.0, s);
+        paint_sharp_focus_frame(p, row.container, s);
     } else if selected {
         p.rect_stroke(
             row.container,
@@ -2041,7 +2055,7 @@ pub(crate) fn layout_media_filter_dropdown(
     out
 }
 
-/// Paint the filterable game dropdown pill (`全部游戏 ▾` or selected game name).
+/// Paint the SteamOS flat filterable game dropdown trigger (`全部游戏 ▾` or selected game name).
 pub(crate) fn paint_filter_dropdown_pill(
     p: &Painter,
     rect: Rect,
@@ -2053,12 +2067,14 @@ pub(crate) fn paint_filter_dropdown_pill(
         return;
     }
     let s = clamp_scale(scale);
-    let r = paint::radius(rect.height() * 0.5);
-    let bg = if focused { STEAM_SURFACE_HOVER } else { STEAM_SURFACE_ELEVATED };
-    p.rect_filled(rect, r, bg);
-    if focused {
-        paint_focus_glow_ring(p, rect, rect.height() * 0.5, s);
+    let r = paint::radius(2.0 * s);
+    let (bg, ink) = if focused {
+        (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
     } else {
+        (SpPalette::GREYNEUTRAL_6, STEAM_TEXT_PRIMARY)
+    };
+    p.rect_filled(rect, r, bg);
+    if !focused {
         p.rect_stroke(rect, r, Stroke::new(1.0, STEAM_BORDER_SUBTLE), StrokeKind::Inside);
     }
 
@@ -2073,11 +2089,11 @@ pub(crate) fn paint_filter_dropdown_pill(
         pos2(rect.left() + arrow_right_pad, rect.top()),
         pos2(arrow_center.x - arrow_size * 0.5 - 8.0 * s, rect.bottom()),
     );
-    fit_label(p, label_band, Align2::LEFT_CENTER, &label, w::font_semibold(14.5 * s), STEAM_TEXT_PRIMARY);
+    fit_label(p, label_band, Align2::LEFT_CENTER, &label, w::font_semibold(14.5 * s), ink);
     if filter.dropdown_open {
-        paint::chevron_triangle_up(p, arrow_center, arrow_size, STEAM_TEXT_PRIMARY);
+        paint::chevron_triangle_up(p, arrow_center, arrow_size, ink);
     } else {
-        paint::chevron_triangle(p, arrow_center, arrow_size, true, STEAM_TEXT_PRIMARY);
+        paint::chevron_triangle(p, arrow_center, arrow_size, true, ink);
     }
 }
 
@@ -2183,9 +2199,9 @@ pub(crate) fn paint_media_tile_with_texture(
         );
     }
 
-    // Crisp #ffffff focus ring when focused.
+    // Crisp sharp 0px #ffffff focus frame when focused (zero rounded glow ring).
     if focused {
-        paint_focus_glow_ring(p, tile.rect, rounding, s);
+        paint_sharp_focus_frame(p, tile.rect, s);
     }
 }
 
@@ -2214,50 +2230,6 @@ pub(crate) struct SearchGridLayout {
     pub columns: usize,
     pub cards: Vec<SearchCardLayout>,
     pub bottom: f32,
-}
-
-/// Paint the SteamOS top-bar white/light-grey search input (`h = 40 CSS`, `r = 0`,
-/// `#FFFFFF` focused / `#B8BCBF` idle, dark `#0E141B` leading search icon) and
-/// return the inner rect for the single-line text editor.
-pub(crate) fn paint_search_top_bar_box(
-    p: &Painter,
-    field: Rect,
-    search_icon: &str,
-    active_or_focused: bool,
-    scale: f32,
-) -> Rect {
-    let s = clamp_scale(scale);
-    if !rect_is_finite(field) || !field.is_positive() {
-        return Rect::NOTHING;
-    }
-    let bg = if active_or_focused {
-        SEARCH_BAR_FOCUSED_BG
-    } else {
-        SEARCH_BAR_UNFOCUSED_BG
-    };
-    p.rect_filled(field, CornerRadius::ZERO, bg);
-    if active_or_focused {
-        let accent_h = (2.0 * s).max(1.5).min(field.height());
-        let bar = safe_rect(
-            pos2(field.left(), field.bottom() - accent_h),
-            vec2(field.width(), accent_h),
-        );
-        p.rect_filled(bar, CornerRadius::ZERO, STEAM_DOWNLOAD_NET_BLUE);
-    }
-    p.text(
-        pos2(field.left() + 16.0 * s, field.center().y),
-        Align2::LEFT_CENTER,
-        search_icon,
-        w::font(18.0 * s),
-        STEAM_TEXT_ON_FOCUS,
-    );
-    let inner_left = (field.left() + 44.0 * s).min(field.right());
-    let inner_right = (field.right() - 16.0 * s).max(inner_left);
-    let pad_y = (6.0 * s).min(field.height() * 0.25);
-    safe_rect(
-        pos2(inner_left, field.top() + pad_y),
-        vec2((inner_right - inner_left).max(0.0), (field.height() - 2.0 * pad_y).max(0.0)),
-    )
 }
 
 /// Compute centered SteamOS Search category/result-count pills (`h = 34 CSS`, `r = 64 CSS`,
@@ -2358,9 +2330,6 @@ pub(crate) fn paint_search_category_pill(
     };
     if bg != Color32::TRANSPARENT {
         p.rect_filled(rect, r, bg);
-    }
-    if focused {
-        paint_focus_glow_ring(p, rect, rounding, s);
     }
 
     let font = w::font_bold(12.5 * s);
@@ -2519,7 +2488,7 @@ pub(crate) fn paint_search_landscape_card(
     }
 
     if focused {
-        paint_focus_glow_ring(p, card.art_rect, 0.0, s);
+        paint_sharp_focus_frame(p, card.art_rect, s);
     }
 }
 
@@ -2719,28 +2688,32 @@ mod tests {
 
     #[test]
     fn friends_status_exact_steamos_colors_and_labels() {
-        assert_eq!(
-            FriendStatus::InGame.accent_color(),
-            Color32::from_rgb(0x90, 0xba, 0x3c)
-        );
-        assert_eq!(
-            FriendStatus::Online.accent_color(),
-            Color32::from_rgb(0x57, 0xcb, 0xde)
-        );
-        assert_eq!(
-            FriendStatus::Offline.accent_color(),
-            Color32::from_rgb(0x89, 0x89, 0x89)
-        );
-        assert_eq!(FriendStatus::InGame.section_label(), i18n::t!("In-Game"));
-        assert_eq!(FriendStatus::Online.section_label(), i18n::t!("Online"));
-        assert_eq!(FriendStatus::Offline.section_label(), i18n::t!("Offline"));
+        crate::builtin::with_language(i18n::Lang::English, || {
+            assert_eq!(
+                FriendStatus::InGame.accent_color(),
+                Color32::from_rgb(0x90, 0xba, 0x3c)
+            );
+            assert_eq!(
+                FriendStatus::Online.accent_color(),
+                Color32::from_rgb(0x57, 0xcb, 0xde)
+            );
+            assert_eq!(
+                FriendStatus::Offline.accent_color(),
+                Color32::from_rgb(0x89, 0x89, 0x89)
+            );
+            assert_eq!(FriendStatus::InGame.section_label(), i18n::t!("In-Game"));
+            assert_eq!(FriendStatus::Online.section_label(), i18n::t!("Online"));
+            assert_eq!(FriendStatus::Offline.section_label(), i18n::t!("Offline"));
+        });
     }
 
     #[test]
     fn friends_collapsible_sections_and_privacy_redaction() {
-        assert_eq!(redact_preview("一起打黑神话吗？", false), "一起打黑神话吗？");
-        assert_eq!(redact_preview("一起打黑神话吗？", true), i18n::t!("Message preview hidden"));
-        assert_eq!(redact_preview("", true), "");
+        crate::builtin::with_language(i18n::Lang::English, || {
+            assert_eq!(redact_preview("一起打黑神话吗？", false), "一起打黑神话吗？");
+            assert_eq!(redact_preview("一起打黑神话吗？", true), i18n::t!("Message preview hidden"));
+            assert_eq!(redact_preview("", true), "");
+        });
 
         let bounds = logical_viewport(1280.0, 800.0, 1.0);
         let msgs = vec![
@@ -3059,6 +3032,7 @@ mod tests {
 
     #[test]
     fn w36_friends_300_clip_has_bounded_mesh_and_real_total() {
+        crate::builtin::with_language(i18n::Lang::English, || {
         let ctx = egui::Context::default();
         // Use deterministic egui fonts without reading system fonts or a user profile.
         let mut defs = egui::FontDefinitions::default();
@@ -3104,6 +3078,7 @@ mod tests {
         assert!(render(0.0, 0, true).2, "collapsed header must still say 300");
         assert_eq!(render(800.0, 300, false), (0, 0, false));
         eprintln!("W36 300-friend section 1280x720: {} shapes, {} vertices", full.0, full.1);
+        });
     }
 
     #[test]
@@ -3321,5 +3296,75 @@ mod tests {
         assert!((grid.cards[7].art_rect.top() - grid.cards[0].art_rect.top() - SEARCH_CARD_ROW_PITCH_CSS * s).abs() < 0.5);
         let card_pairs: Vec<(&str, Rect)> = grid.cards.iter().map(|c| ("card", c.container)).collect();
         assert_pairwise_non_overlapping(&card_pairs);
+    }
+
+    #[test]
+    fn sh5_views_focus_uses_white_inversion_and_sharp_frame_without_cyan_glow() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            // 1. Focused filter dropdown pill -> `#FFFFFF` fill, zero cyan glow ring.
+            let pill = Rect::from_min_size(pos2(20.0, 20.0), vec2(260.0, 44.0));
+            let filter = MediaFilterState { selected_game: None, dropdown_open: false, total_matching: 3 };
+            paint_filter_dropdown_pill(p, pill, &filter, true, 1.0);
+
+            // 2. Focused friend row -> `#FFFFFF` fill, zero cyan glow ring.
+            let sec = FriendSectionLayout {
+                status: FriendStatus::Online,
+                collapsed: false,
+                header_rect: Rect::from_min_size(pos2(20.0, 80.0), vec2(400.0, 32.0)),
+                rows: vec![FriendRowLayout {
+                    container: Rect::from_min_size(pos2(20.0, 120.0), vec2(400.0, 56.0)),
+                    avatar_rect: Rect::from_min_size(pos2(28.0, 128.0), vec2(40.0, 40.0)),
+                    text_rect: Rect::from_min_size(pos2(80.0, 128.0), vec2(300.0, 40.0)),
+                    badge_rect: None,
+                }],
+            };
+            let entry = FriendEntryView {
+                name: "Gordon".into(),
+                status: FriendStatus::Online,
+                activity: "Online".into(),
+                last_preview: None,
+                unread_count: 0,
+            };
+            paint_friend_section_window(p, &sec, &[entry], 1, false, Some(0), 1.0);
+
+            // 3. Focused media list row & search card -> sharp 0px `#FFFFFF` inside stroke, zero cyan glow.
+            let list = layout_media_list(Rect::from_min_size(pos2(20.0, 200.0), vec2(900.0, 200.0)), 1, 1.0);
+            let media_entry = MediaItemView {
+                title: "Shot".into(),
+                game_name: "Half-Life 2".into(),
+                timestamp: "Today".into(),
+                local_only: true,
+            };
+            paint_media_list_row(p, &list.rows[0], &media_entry, None, false, true, 1.0);
+
+            let grid = layout_search_results_grid(20.0, 420.0, 900.0, 1, 1.0);
+            paint_search_landscape_card(p, &grid.cards[0], "Portal 2", None, "Library", true, 1.0);
+        });
+        out.textures_delta.clear();
+
+        // Zero legacy Aurora cyan glow strokes (`#66C0F4` / `#1A9FFF` outline) across all four surfaces.
+        let cyan_strokes = out.shapes.iter().filter(|s| matches!(&s.shape,
+            Shape::Rect(r) if r.stroke.width > 0.0
+                && (r.stroke.color == Color32::from_rgb(0x66, 0xc0, 0xf4)
+                    || r.stroke.color == STEAM_DOWNLOAD_NET_BLUE)
+        )).count();
+        assert_eq!(cyan_strokes, 0, "SteamGameMode views must emit zero cyan glow focus rings");
+
+        // White inversion fills present for focused filter pill & focused friend row.
+        let white_fills = out.shapes.iter().filter(|s| matches!(&s.shape,
+            Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG
+        )).count();
+        assert!(white_fills >= 2, "expected >= 2 white focus inversion fills, got {white_fills}");
+
+        // Crisp sharp white inside strokes present for focused media list row & search card.
+        let sharp_white_strokes = out.shapes.iter().filter(|s| matches!(&s.shape,
+            Shape::Rect(r) if r.stroke.color == SpPalette::FOCUS_BG
+                && r.stroke_kind == StrokeKind::Inside
+                && r.corner_radius == CornerRadius::ZERO
+        )).count();
+        assert!(sharp_white_strokes >= 2, "expected >= 2 sharp white inside focus frames, got {sharp_white_strokes}");
     }
 }

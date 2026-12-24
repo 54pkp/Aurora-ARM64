@@ -478,7 +478,7 @@ fn draw_unsubscribe_confirmation(
             SpPalette::GREYNEUTRAL_8,
             SpPalette::HIGH_EMPHASIS,
             SpPalette::FIELD_LABEL,
-            SpPalette::GREYNEUTRAL_8,
+            SpPalette::FOCUS_BG,
         )
     } else {
         (
@@ -500,7 +500,7 @@ fn draw_unsubscribe_confirmation(
     let padding = (12.0 * scale).min(width * 0.1);
     let button_width = (width - 2.0 * padding).max(1.0);
     let button_x = start.x + padding;
-    let radius = paint::radius(if steam { 4.0 * scale } else { 12.0 * scale });
+    let radius = paint::radius(if steam { 2.0 * scale } else { 12.0 * scale });
     let heading = p.layout(
         t!("Unsubscribe").to_owned(),
         w::font_semibold(17.0 * scale),
@@ -520,7 +520,7 @@ fn draw_unsubscribe_confirmation(
         let mut job = egui::text::LayoutJob::simple(
             choice.label().to_owned(),
             w::font_semibold(15.0 * scale),
-            ink,
+            egui::Color32::WHITE,
             (button_width - 2.0 * padding).max(1.0),
         );
         job.wrap.break_anywhere = true;
@@ -547,6 +547,9 @@ fn draw_unsubscribe_confirmation(
             ui.clip_rect(),
             Place::Page,
         );
+        if hit.focused && steam {
+            focus.hide_ring();
+        }
         qa_record(qa.as_deref_mut(), ui, id, match choice {
             UnsubscribeChoice::Cancel => QaAction::CancelUnsubscribe,
             UnsubscribeChoice::Keep => QaAction::ConfirmUnsubscribe,
@@ -557,13 +560,20 @@ fn draw_unsubscribe_confirmation(
                 .as_ref()
                 .is_some_and(|r| r.is_pointer_button_down_on());
         let fill = if focused { highlight } else { button };
+        let draw_ink = if steam && focused {
+            if enabled { SpPalette::FOCUS_INK } else { SpPalette::GREYNEUTRAL_6 }
+        } else {
+            ink
+        };
         p.rect_filled(rect, radius, fill);
-        p.rect_stroke(rect, radius, Stroke::new(1.0, outline), StrokeKind::Inside);
+        if !(steam && focused) {
+            p.rect_stroke(rect, radius, Stroke::new(1.0, outline), StrokeKind::Inside);
+        }
         let text_position = pos2(rect.left() + padding, rect.center().y - text.size().y * 0.5);
         let text_rect = Rect::from_min_size(text_position, text.size());
         let clip = rect.intersect(ui.clip_rect());
         let readable = !text.elided && clip.expand(0.5).contains_rect(text_rect);
-        p.with_clip_rect(clip).galley(text_position, text, ink);
+        p.with_clip_rect(clip).galley(text_position, text, draw_ink);
         // A controller press already in flight cannot activate a clipped
         // or disabled option. Treat competing inputs as no decision.
         if hit.activated && enabled && readable {
@@ -1181,7 +1191,7 @@ fn ws_row(
         bp.focus.hide_ring();
     }
     let p = ui.painter();
-    let r = paint::radius(4.0 * s);
+    let r = paint::radius(2.0 * s);
     let (fill, ink, sub_ink, border) = if hit.focused {
         (
             SpPalette::FOCUS_BG,
@@ -1405,10 +1415,12 @@ fn draw_search_bar(
 
     let editing = bp.workshop.search_osk_open;
     let p = ui.painter();
-    let r = paint::radius(if f.is_steam_skin() { 4.0 * s } else { 10.0 * s });
-    let (fill, border, icon_col) = if f.is_steam_skin() {
-        if hit.focused || editing {
-            (SpPalette::GREYNEUTRAL_7, SpPalette::FOCUS_BG, SpPalette::BLUE_8)
+    let steam_skin = f.is_steam_skin();
+    let r = paint::radius(if steam_skin { 2.0 * s } else { 10.0 * s });
+    let active_steam = steam_skin && (hit.focused || editing);
+    let (fill, border, icon_col) = if steam_skin {
+        if active_steam {
+            (SpPalette::FOCUS_BG, SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
         } else {
             (SpPalette::GREYNEUTRAL_6, SpPalette::GREYNEUTRAL_8, SpPalette::GREYNEUTRAL_11)
         }
@@ -1417,13 +1429,15 @@ fn draw_search_bar(
     } else {
         (f.t.surface, f.t.border, f.t.text_dim)
     };
-    if hit.focused && f.is_steam_skin() {
+    if hit.focused && steam_skin {
         bp.focus.hide_ring();
     } else if hit.focused {
         bp.focus.ring_around(field, 10.0 * s);
     }
     p.rect_filled(field, r, fill);
-    p.rect_stroke(field, r, Stroke::new(if hit.focused || editing { 2.0 } else { 1.0 }, border), StrokeKind::Inside);
+    if !active_steam {
+        p.rect_stroke(field, r, Stroke::new(if hit.focused || editing { 2.0 } else { 1.0 }, border), StrokeKind::Inside);
+    }
     p.text(
         pos2(field.left() + 18.0 * s, field.center().y),
         Align2::LEFT_CENTER,
@@ -1440,13 +1454,28 @@ fn draw_search_bar(
     } else {
         bp.workshop.search_text.chars().count()
     };
+    let field_theme = if active_steam {
+        let mut t = f.t.clone();
+        t.text = SpPalette::FOCUS_INK;
+        t.text_faint = SpPalette::GREYNEUTRAL_10;
+        t.accent = SpPalette::BLUE_8;
+        Some(t)
+    } else if steam_skin {
+        let mut t = f.t.clone();
+        t.text = SpPalette::HIGH_EMPHASIS;
+        t.text_faint = SpPalette::GREYNEUTRAL_11;
+        t.accent = SpPalette::BLUE_8;
+        Some(t)
+    } else {
+        None
+    };
     osk::paint_single_line_field(
         p,
         inner,
         &bp.workshop.search_text,
         t!("Search the Workshop"),
         w::font_semibold(18.0 * s),
-        &f.t,
+        field_theme.as_ref().unwrap_or(&f.t),
         f.now,
         editing,
         caret,

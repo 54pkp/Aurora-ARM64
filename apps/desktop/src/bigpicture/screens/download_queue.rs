@@ -362,12 +362,14 @@ fn confirm_layout(left: f32, top: f32, width: f32, s: f32, state: QueueVisualSta
     }
 }
 
+#[cfg(test)]
 fn suppress_confirm_ring(focus: &mut super::super::focus::Focus, steam_skin: bool, focused: bool) {
     if steam_skin && focused {
         focus.hide_ring();
     }
 }
 
+#[cfg(test)]
 fn steam_cancel_button_style(focused: bool) -> (egui::Color32, egui::Color32, f32, egui::Color32) {
     if focused {
         (SpPalette::DANGER, SpPalette::HIGH_EMPHASIS, 2.0, SpPalette::FOCUS_BG)
@@ -381,7 +383,21 @@ fn steam_cancel_button_style(focused: bool) -> (egui::Color32, egui::Color32, f3
     }
 }
 
+/// Compute centered SteamOS `D01` modal card rect for `Page::CancelDownload` (`660 CSS` wide).
+fn d01_cancel_modal_rect(view: egui::Rect, s: f32, has_bar: bool) -> egui::Rect {
+    let s = sanitize_scale(s);
+    let max_w = (view.width() - 32.0 * s).max(1.0);
+    let max_h = (view.height() - 32.0 * s).max(1.0);
+    let card_w = (660.0 * s).min(max_w);
+    let card_h = ((if has_bar { 410.0 } else { 340.0 }) * s).min(max_h);
+    egui::Rect::from_center_size(view.center(), egui::vec2(card_w, card_h))
+}
+
 pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review: Review) -> f32 {
+    use super::super::steam_skin::{SpMetrics, SpTypography};
+    use super::super::steam_ui::primitives::{
+        SpButtonKind, sp_button, sp_modal_dialog_shell, sp_warning_callout,
+    };
     let input = input(ui);
     if !available(bp, ui, f) || Review::current(&f.app.state, review.id, input.as_ref()) != Some(review) {
         bp.back(f.now);
@@ -390,36 +406,169 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
     }
     let steam_skin = super::is_steam_skin(ui.ctx());
     let s = if steam_skin { super::steam_views_scale(bp, ui, f) } else { f.s };
-    let pad = if steam_skin { (24.0 * s).min(f.view.width() * 0.12) } else { f.pad };
-    let left = f.view.left() + pad;
-    let width = (f.view.width() - 2.0 * pad).max(1.0);
-    let mut y = top + 28.0 * s;
     let (label, warning) = match review.target {
         Target::Queued { .. } => (t!("Remove from queue"), t!("Removing this task may stop automatic updates for this version.")),
         Target::Active { .. } => (t!("Cancel download"), t!("Canceling may delete partial files and stop automatic updates for this version.")),
     };
-    heading(ui, f, &mut y, label);
-
     let status = f.app.state.downloads.get(&review.id);
     let state = transfer_state_for_app(&f.app.state, review.id, review.target, status);
-    let layout = confirm_layout(left, y, width, s, state, steam_skin);
-    let p = ui.painter();
-    if steam_skin {
-        let card_r = paint::radius(4.0 * s);
-        p.rect_filled(layout.card, card_r, super::super::steam_skin_views::STEAM_SURFACE_ELEVATED);
-        p.rect_stroke(
-            layout.card,
-            card_r,
-            egui::Stroke::new(1.0, super::super::steam_skin_views::STEAM_BORDER_SUBTLE),
-            egui::StrokeKind::Inside,
-        );
-    } else {
-        p.rect_filled(layout.card, paint::radius(16.0 * s), egui::Color32::from_black_alpha(110));
+
+    let key = Id::unique(("bp-download-review", review.owner, review.id, bp.page_since.to_bits()));
+    let back = key.with("back");
+    let accept = key.with("accept");
+    bp.preferred = Some(back);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let first = ui.ctx().data_mut(|data| {
+        let last = data.get_temp::<u64>(key);
+        data.insert_temp(key, frame);
+        !last.is_some_and(|n| n == frame || n.saturating_add(1) == frame)
+    });
+    if first {
+        bp.focus.current = Some(back);
+        ui.ctx().request_repaint();
     }
-    let steam_t = steam_skin.then(|| super::super::steam_skin_modals::steam_surface_theme(&f.t));
-    let away_color = if steam_skin { SpPalette::AMBER } else { f.t.away };
-    let dim_color = if steam_skin { super::super::steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
-    let title_color = if steam_skin { super::super::steam_skin_views::STEAM_TEXT_PRIMARY } else { f.t.text };
+
+    if steam_skin {
+        let has_bar = matches!(
+            state,
+            QueueVisualState::Active
+                | QueueVisualState::Paused
+                | QueueVisualState::AutoPausedForGameplay
+                | QueueVisualState::PausedFailure
+                | QueueVisualState::OfflineRetry
+                | QueueVisualState::Forbidden
+                | QueueVisualState::Error
+        );
+        let screen = f.view;
+        let modal_rect = d01_cancel_modal_rect(screen, s, has_bar);
+        // Official `D01` `rgba(0,0,0,0.85)` scrim + `#0E141B` modal card with `2px #23262E` border.
+        ui.painter().rect_filled(
+            screen,
+            egui::CornerRadius::ZERO,
+            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 115),
+        );
+        let chrome = sp_modal_dialog_shell(ui, screen, modal_rect, 1.0, s);
+        let card = chrome.content_rect;
+        let pad = (24.0 * s).min(card.width() * 0.12);
+        let left = card.left() + pad;
+        let width = (card.width() - 2.0 * pad).max(1.0);
+        let mut y = card.top() + pad;
+        let p = ui.painter().with_clip_rect(card.intersect(ui.clip_rect()));
+
+        paint::line(
+            &p,
+            pos2(left, y),
+            egui::Align2::LEFT_TOP,
+            label,
+            w::font_bold(SpTypography::PAGE_TITLE * s),
+            SpPalette::HIGH_EMPHASIS,
+            width,
+        );
+        y += 34.0 * s;
+        p.line_segment(
+            [pos2(left, y), pos2(left + width, y)],
+            egui::Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
+        );
+        y += 14.0 * s;
+
+        let layout = confirm_layout(left, y, width, s, state, true);
+        p.rect_filled(layout.card, paint::radius(SpMetrics::RADIUS_SM * s), SpPalette::GREYNEUTRAL_6);
+        let away_color = SpPalette::AMBER;
+        let dim_color = SpPalette::GREYNEUTRAL_11;
+        paint_review_identity(&p, &layout, review.id, f.app.state.app_name(review.id), s, SpPalette::HIGH_EMPHASIS);
+        let (badge, badge_color) = match state {
+            QueueVisualState::Queued => (t!("Queued").to_owned(), dim_color),
+            QueueVisualState::Paused => (t!("Paused").to_owned(), away_color),
+            QueueVisualState::AutoPausedForGameplay => (t!("Downloads paused while you play").to_owned(), away_color),
+            QueueVisualState::OfflineRetry => (
+                if status.is_some_and(|d| d.error.is_some() || d.phase == model::DownloadPhase::Failed) {
+                    t!("Temporary network error. You can retry shortly.").to_owned()
+                } else {
+                    t!("Offline").to_owned()
+                },
+                away_color,
+            ),
+            QueueVisualState::Forbidden => (
+                status
+                    .and_then(|d| d.error.as_deref())
+                    .map(crate::builtin::downloads::format_download_error)
+                    .unwrap_or_else(|| t!("The last download did not finish.").to_owned()),
+                away_color,
+            ),
+            QueueVisualState::PausedFailure => (
+                t!("Download failed while paused. Review before resuming.").to_owned(),
+                away_color,
+            ),
+            QueueVisualState::Active => (
+                status.map(|d| i18n::tr_dyn(held_ui::activity(d))).unwrap_or_default(),
+                SpPalette::BLUE_8,
+            ),
+            QueueVisualState::Error => (t!("Failed").to_owned(), away_color),
+            QueueVisualState::Empty => (String::new(), dim_color),
+        };
+        if !badge.is_empty() {
+            paint::line(&p, layout.badge_pos, egui::Align2::LEFT_TOP, &badge, w::font_medium(16.0 * s), badge_color, layout.text_w);
+        }
+        if let (Some(bar), Some(d)) = (layout.bar, status) {
+            let metrics = transfer_metrics(d, f.app.state.online(), state);
+            if metrics.known_total {
+                let steam_t = super::super::steam_skin_modals::steam_surface_theme(&f.t);
+                paint::bar(ui, &steam_t, bar, metrics.fraction, state == QueueVisualState::Active);
+            }
+            if !metrics.bytes_line.is_empty() {
+                paint::line(&p, layout.bytes_pos, egui::Align2::LEFT_TOP, &metrics.bytes_line, w::font(14.5 * s), dim_color, layout.bytes_w);
+            }
+            if !metrics.rate_eta_line.is_empty() {
+                paint::line(
+                    &p,
+                    layout.rate_pos,
+                    egui::Align2::RIGHT_TOP,
+                    &metrics.rate_eta_line,
+                    w::font_medium(14.5 * s),
+                    if state == QueueVisualState::Paused { away_color } else { dim_color },
+                    layout.rate_w,
+                );
+            }
+        }
+
+        let btn_h = (46.0 * s).max(MIN_HIT_TARGET_PX);
+        let btn_gap = 12.0 * s;
+        let btn_top = (card.bottom() - pad - btn_h).max(layout.card.bottom() + 12.0 * s);
+        let warn_h = (btn_top - layout.card.bottom() - 24.0 * s).clamp(44.0 * s, 72.0 * s);
+        let warn_rect = egui::Rect::from_min_size(pos2(left, layout.card.bottom() + 12.0 * s), egui::vec2(width, warn_h));
+        sp_warning_callout(&p, warn_rect, warning, matches!(review.target, Target::Active { .. }), s);
+
+        let btn_w = ((width - btn_gap) * 0.5).max(1.0);
+        let back_rect = egui::Rect::from_min_size(pos2(left, btn_top), egui::vec2(btn_w, btn_h));
+        let accept_rect = egui::Rect::from_min_size(pos2(back_rect.right() + btn_gap, btn_top), egui::vec2(btn_w, btn_h));
+        let clip = card.intersect(ui.clip_rect());
+        let keep = sp_button(ui, &mut bp.focus, back, back_rect, clip, None, t!("Cancel"), SpButtonKind::Neutral, None, s);
+        let focused = bp.focus.current == Some(accept);
+        let cancel = sp_button(ui, &mut bp.focus, accept, accept_rect, clip, Some(icons::TRASH), label, SpButtonKind::Danger, None, s);
+        let clicked = cancel.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        match cancel_decision(first, bp.focus.moved, keep.activated || chrome.dismissed_outside, cancel.activated, focused, clicked) {
+            Some(CancelDecision::Dismiss) => { bp.back(f.now); }
+            Some(CancelDecision::StopTransfer) if ui.ctx().current_pass_index() == 0 => {
+                review.send(input.as_ref(), |command| f.app.client.send(command));
+                bp.back(f.now);
+            }
+            _ => {}
+        }
+        return f.view.height();
+    }
+
+    let pad = f.pad;
+    let left = f.view.left() + pad;
+    let width = (f.view.width() - 2.0 * pad).max(1.0);
+    let mut y = top + 28.0 * s;
+    heading(ui, f, &mut y, label);
+
+    let layout = confirm_layout(left, y, width, s, state, false);
+    let p = ui.painter();
+    p.rect_filled(layout.card, paint::radius(16.0 * s), egui::Color32::from_black_alpha(110));
+    let away_color = f.t.away;
+    let dim_color = f.t.text_dim;
+    let title_color = f.t.text;
     paint_review_identity(p, &layout, review.id, f.app.state.app_name(review.id), s, title_color);
     let (badge, badge_color) = match state {
         QueueVisualState::Queued => (t!("Queued").to_owned(), dim_color),
@@ -442,7 +591,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
         ),
         QueueVisualState::Active => (
             status.map(|d| i18n::tr_dyn(held_ui::activity(d))).unwrap_or_default(),
-            if steam_skin { super::super::steam_skin_views::STEAM_DOWNLOAD_NET_BLUE } else { f.t.accent },
+            f.t.accent,
         ),
         QueueVisualState::Error => (t!("Failed").to_owned(), away_color),
         QueueVisualState::Empty => (String::new(), dim_color),
@@ -453,7 +602,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
     if let (Some(bar), Some(d)) = (layout.bar, status) {
         let metrics = transfer_metrics(d, f.app.state.online(), state);
         if metrics.known_total {
-            paint::bar(ui, steam_t.as_ref().unwrap_or(&f.t), bar, metrics.fraction, state == QueueVisualState::Active);
+            paint::bar(ui, &f.t, bar, metrics.fraction, state == QueueVisualState::Active);
         }
         if !metrics.bytes_line.is_empty() {
             paint::line(
@@ -480,72 +629,15 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
     }
     y = paint::wrapped(ui.painter(), pos2(left, layout.warning_top), warning, w::font(23.0 * s), away_color, width, 6).bottom() + 34.0 * s;
 
-    let key = Id::unique(("bp-download-review", review.owner, review.id, bp.page_since.to_bits()));
-    let back = key.with("back");
-    let accept = key.with("accept");
-    bp.preferred = Some(back);
-    let frame = ui.ctx().cumulative_frame_nr();
-    let first = ui.ctx().data_mut(|data| {
-        let last = data.get_temp::<u64>(key);
-        data.insert_temp(key, frame);
-        !last.is_some_and(|n| n == frame || n.saturating_add(1) == frame)
-    });
-    if first {
-        bp.focus.current = Some(back);
-        ui.ctx().request_repaint();
-    }
     let back_label = t!("Cancel");
     let btn_w = paint::pill_width(ui, false, back_label, s)
         .max(paint::pill_width(ui, true, label, s))
         .max(layout.button_min_w)
         .min(width);
-    let keep = if steam_skin {
-        let btn_h = min_button_height(s);
-        let rect = egui::Rect::from_min_size(pos2(left, y), egui::vec2(btn_w, btn_h));
-        let hit = bp.focus.item(ui, back, rect, ui.clip_rect(), super::Place::Page);
-        suppress_confirm_ring(&mut bp.focus, steam_skin, hit.focused);
-        let rad = paint::radius(4.0 * s);
-        let (fill, fg) = if hit.focused {
-            (SpPalette::FOCUS_BG, super::super::steam_skin_views::STEAM_TEXT_ON_FOCUS)
-        } else {
-            (super::super::steam_skin_views::STEAM_SURFACE_ELEVATED, super::super::steam_skin_views::STEAM_TEXT_PRIMARY)
-        };
-        ui.painter().rect_filled(rect, rad, fill);
-        if !hit.focused {
-            ui.painter().rect_stroke(
-                rect,
-                rad,
-                egui::Stroke::new(1.0, super::super::steam_skin_views::STEAM_BORDER_SUBTLE),
-                egui::StrokeKind::Inside,
-            );
-        }
-        paint::line(ui.painter(), rect.center(), egui::Align2::CENTER_CENTER, back_label, w::font_bold(20.0 * s), fg, (rect.width() - 20.0 * s).max(16.0));
-        hit
-    } else {
-        button(bp, ui, f, back, pos2(left, y), btn_w, None, back_label, Kind::Primary, None).1
-    };
+    let keep = button(bp, ui, f, back, pos2(left, y), btn_w, None, back_label, Kind::Primary, None).1;
     y += layout.button_step;
     let focused = bp.focus.current == Some(accept);
-    let cancel = if steam_skin {
-        let btn_h = min_button_height(s);
-        let rect = egui::Rect::from_min_size(pos2(left, y), egui::vec2(btn_w, btn_h));
-        let hit = bp.focus.item(ui, accept, rect, ui.clip_rect(), super::Place::Page);
-        suppress_confirm_ring(&mut bp.focus, steam_skin, hit.focused);
-        let rad = paint::radius(4.0 * s);
-        let (fill, fg, border_w, border_col) = steam_cancel_button_style(hit.focused);
-        ui.painter().rect_filled(rect, rad, fill);
-        ui.painter().rect_stroke(
-            rect,
-            rad,
-            egui::Stroke::new(border_w, border_col),
-            egui::StrokeKind::Inside,
-        );
-        let text = format!("{}  {label}", icons::TRASH);
-        paint::line(ui.painter(), rect.center(), egui::Align2::CENTER_CENTER, &text, w::font_semibold(20.0 * s), fg, (rect.width() - 20.0 * s).max(16.0));
-        hit
-    } else {
-        button(bp, ui, f, accept, pos2(left, y), btn_w, Some(icons::TRASH), label, Kind::Danger, None).1
-    };
+    let cancel = button(bp, ui, f, accept, pos2(left, y), btn_w, Some(icons::TRASH), label, Kind::Danger, None).1;
     let clicked = cancel.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
     match cancel_decision(first, bp.focus.moved, keep.activated, cancel.activated, focused, clicked) {
         Some(CancelDecision::Dismiss) => { bp.back(f.now); }
@@ -661,15 +753,20 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
         );
         let act_r = paint::radius(2.0 * vs);
         let (abg, aink) = if hit.focused {
-            (ssv::STEAM_FOCUS_RING, ssv::STEAM_TEXT_ON_FOCUS)
+            (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
         } else {
-            (ssv::STEAM_BORDER_SUBTLE, ssv::STEAM_TEXT_PRIMARY)
+            (SpPalette::GREYNEUTRAL_8, SpPalette::HIGH_EMPHASIS)
         };
         p.rect_filled(rl.action_rect, act_r, abg);
         p.text(rl.action_rect.center(), egui::Align2::CENTER_CENTER, icon, w::font(16.0 * vs), aink);
         if hit.focused {
             bp.focus.hide_ring();
-            ssv::paint_focus_glow_ring(&p, rect, 0.0, vs);
+            p.rect_stroke(
+                rect,
+                egui::CornerRadius::ZERO,
+                egui::Stroke::new((2.0 * vs).max(1.5), SpPalette::FOCUS_BG),
+                egui::StrokeKind::Inside,
+            );
         }
         *y = rect.bottom() + 6.0 * vs;
         hit.activated
@@ -1198,5 +1295,19 @@ mod tests {
         assert!(count_ring_shapes(true, None) > 0);
         assert!(count_ring_shapes(false, Some(0)) > 0);
         assert!(count_ring_shapes(false, Some(1)) > 0);
+    }
+
+    #[test]
+    fn sh5_d01_cancel_modal_rect_centers_and_clamps_across_viewports() {
+        for (w, h, s) in [(1920.0, 1080.0, 1.5), (1280.0, 720.0, 1.0), (500.0, 320.0, 1.0)] {
+            let view = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(w, h));
+            for has_bar in [false, true] {
+                let card = d01_cancel_modal_rect(view, s, has_bar);
+                assert!(view.contains_rect(card), "card {card:?} must fit inside {view:?}");
+                assert!((card.center().x - view.center().x).abs() < 0.5);
+                assert!((card.center().y - view.center().y).abs() < 0.5);
+                assert!(card.width() > 0.0 && card.height() > 0.0);
+            }
+        }
     }
 }
