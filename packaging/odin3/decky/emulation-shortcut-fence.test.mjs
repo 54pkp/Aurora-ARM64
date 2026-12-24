@@ -6,6 +6,7 @@ import {readFileSync} from "node:fs";
 import {createHash} from "node:crypto";
 import {Script} from "node:vm";
 import {emulationShortcutFence} from "./emulation-shortcut-fence.js";
+import {installServices} from "./services.js";
 import {createBridge} from "./services/bridge.js";
 import {createApps} from "./services/apps.js";
 
@@ -15,29 +16,16 @@ function deferred() {
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return {promise, resolve, reject};
 }
-function setup({onAdd} = {}) {
+function setup({onAdd, strictConsent} = {}) {
   const fence = emulationShortcutFence(), native = deferred(), calls = [];
-  const bridge = createBridge({context: {language: "en"}, request(method, args) {
+  const context = strictConsent === undefined ? {language: "en"} : {language: "en", strictConsent};
+  const bridge = createBridge({context, request(method, args) {
     calls.push([method, args]);
     if (method === "remove_shortcut") return native.promise;
     if (method === "add_shortcut") return onAdd ? onAdd(args) : two;
     throw Error("unexpected native service");
   }});
-  const rawApps = createApps(bridge);
-  // Mirror the exact host-bridge wiring contract without depending on apps.js
-  // already taking the optional emuShortcuts parameter.
-  const Apps = Object.assign(Object.create(rawApps.Apps), {
-    AddShortcut: (...args) => fence.add(() => rawApps.Apps.AddShortcut(...args)),
-    RemoveShortcut: id => fence.remove(id, () => rawApps.Apps.RemoveShortcut(id)),
-  });
-  const apps = {
-    Apps,
-    update: data => rawApps.update(data),
-    reset() {
-      fence.dispose();
-      rawApps.reset();
-    },
-  };
+  const apps = createApps(bridge, fence);
   apps.update({apps: [
     {appid: one, display_name: "Synthetic", app_type: 0x40000000},
     {appid: two, display_name: "Synthetic two", app_type: 0x40000000},
@@ -223,6 +211,150 @@ test("read-only bridge restriction paired with dispose retires pending clear and
   assert.equal(ledger(c).length, 0);
   assert.throws(() => c.apps.Apps.RemoveShortcut(one));
   await assert.rejects(c.clear());
+});
+
+test("createApps(bridge, fence) normalizes string IDs, rejects Steam apps before fencing, and preserves %command% parity", async () => {
+  const c = setup({strictConsent: false});
+  c.apps.update({apps: [
+    {appid: 11, display_name: "Steam Game", app_type: 1},
+    {appid: one, display_name: "Synthetic", app_type: 0x40000000},
+    {appid: two, display_name: "Synthetic two", app_type: 0x40000000},
+  ]});
+  await c.observe({[app]: one});
+  assert.throws(() => c.apps.Apps.RemoveShortcut(11));
+  assert.equal(c.calls.length, 0);
+
+  const removal = c.apps.Apps.RemoveShortcut(String(one));
+  const clearing = c.clear();
+  assert.deepEqual(c.calls, [["remove_shortcut", {appid: one}]]);
+  c.native.resolve(true);
+  assert.equal(await removal, true);
+  assert.equal(await clearing, true);
+  assert.deepEqual(ledger(c), [["clear_shortcut", [app, false, null]]]);
+
+  // Steam-parity mode allows standalone %command% in AddShortcut while still
+  // routing through fence.add to retire any pending removal receipt.
+  const c2 = setup({strictConsent: false});
+  await c2.observe({[app]: one});
+  c2.apps.Apps.RemoveShortcut(one);
+  const retired = c2.clear();
+  const added = await c2.apps.Apps.AddShortcut("Wrapper", "/usr/bin/flatpak", "/home/deck", "FOO=1 %command%");
+  assert.equal(added, two);
+  assert.deepEqual(c2.calls.at(-1), ["add_shortcut", {
+    name: "Wrapper", exe: "/usr/bin/flatpak", start_dir: "/home/deck", launch_options: "FOO=1 %command%",
+  }]);
+  c2.native.resolve(true);
+  await assert.rejects(retired);
+  assert.equal(ledger(c2).length, 0);
+
+  // Strict mode keeps %command% rejected before dispatching add_shortcut.
+  const strict = setup({strictConsent: true});
+  assert.throws(
+    () => strict.apps.Apps.AddShortcut("Strict", "/usr/bin/flatpak", "/home/deck", "FOO=1 %command%"),
+    {name: "TypeError", message: "Invalid shortcut launch options"},
+  );
+  assert.equal(strict.calls.length, 0);
+});
+
+function setupServices(t, {context = {}, useFence = true, onAdd} = {}) {
+  const fence = useFence ? emulationShortcutFence() : null;
+  const native = deferred(), calls = [], notices = [];
+  const router = {Navigate: () => {}, CloseSideMenus: () => {}};
+  globalThis.window = {Router: router};
+  globalThis.document = {documentElement: {lang: "en"}};
+  const fullContext = Object.freeze({
+    language: "en",
+    apps: [
+      {appid: 11, display_name: "Steam Game", app_type: 1},
+      {appid: one, display_name: "Synthetic", app_type: 0x40000000},
+      {appid: two, display_name: "Synthetic two", app_type: 0x40000000},
+    ],
+    ...context,
+  });
+  const services = installServices({
+    context: fullContext,
+    router,
+    send: msg => notices.push(msg),
+    toasts: msg => notices.push(msg),
+    emuShortcuts: fence ?? undefined,
+    request(method, args) {
+      calls.push([method, args]);
+      if (method === "remove_shortcut") return native.promise;
+      if (method === "add_shortcut") return onAdd ? onAdd(args) : two;
+      throw Error("unexpected native service");
+    },
+  });
+  t.after(() => {
+    services.dispose();
+    delete globalThis.window;
+    delete globalThis.document;
+  });
+  const call = (method, ...args) => fence
+    ? fence.call(method, args, () => { calls.push([method, args]); return true; })
+    : (calls.push([method, args]), Promise.resolve(true));
+  const observe = shortcuts => fence.call("get_status", [], () => Promise.resolve({shortcuts}));
+  const clear = (id = app, keep = false, expected = null) => call("clear_shortcut", id, keep, expected);
+  return {services, fence, native, calls, notices, Apps: window.SteamClient.Apps, call, observe, clear};
+}
+
+test("installServices enforces emuShortcuts in both Steam-parity and strict modes and disposes on lifecycle edges", async t => {
+  for (const strictConsent of [false, true]) {
+    const c = setupServices(t, {context: {strictConsent}});
+    await c.observe({[app]: one});
+    const removal = c.Apps.RemoveShortcut(one);
+    const clearing = c.clear();
+    assert.deepEqual(c.calls, [["remove_shortcut", {appid: one}]]);
+    c.native.resolve(true);
+    assert.equal(await removal, true);
+    assert.equal(await clearing, true);
+    assert.deepEqual(ledger(c), [["clear_shortcut", [app, false, null]]]);
+    c.services.dispose();
+  }
+
+  // Lifecycle transitions: readOnly, accountScope change, account logout, dispose.
+  for (const edge of ["readOnly", "accountScope", "logout", "dispose"]) {
+    const c = setupServices(t, {
+      context: {
+        strictConsent: false,
+        accountScope: "acct-a",
+        account: {accountName: "player_a", steamId: "76561198000000001"},
+      },
+    });
+    await c.observe({[app]: one});
+    c.Apps.RemoveShortcut(one);
+    const clearing = c.clear();
+    if (edge === "readOnly") c.services.update({readOnly: true});
+    if (edge === "accountScope") c.services.update({accountScope: "acct-b"});
+    if (edge === "logout") c.services.update({account: null});
+    if (edge === "dispose") c.services.dispose();
+    c.native.resolve(true);
+    await assert.rejects(clearing);
+    assert.equal(ledger(c).length, 0, edge);
+    assert.throws(() => c.Apps.RemoveShortcut(one));
+    await assert.rejects(c.clear());
+    c.services.dispose();
+  }
+
+  // Booting with readOnly: true immediately disposes emuShortcuts during initial update(context).
+  const ro = setupServices(t, {context: {readOnly: true, strictConsent: false}});
+  await ro.observe({[app]: one});
+  assert.throws(() => ro.Apps.RemoveShortcut(one));
+  await assert.rejects(ro.clear());
+  assert.equal(ro.calls.length, 0);
+  ro.services.dispose();
+
+  // Unguarded plugins (no emuShortcuts) continue dispatching AddShortcut / RemoveShortcut directly.
+  const plain = setupServices(t, {context: {strictConsent: false}, useFence: false});
+  const added = await plain.Apps.AddShortcut("Plain", "/usr/bin/flatpak", "/home/deck", "FOO=1 %command%");
+  assert.equal(added, two);
+  const rem = plain.Apps.RemoveShortcut(one);
+  plain.native.resolve(true);
+  assert.equal(await rem, true);
+  assert.deepEqual(plain.calls, [
+    ["add_shortcut", {name: "Plain", exe: "/usr/bin/flatpak", start_dir: "/home/deck", launch_options: "FOO=1 %command%"}],
+    ["remove_shortcut", {appid: one}],
+  ]);
+  plain.services.dispose();
 });
 
 test("stock actual archive call sites against real compatibility API", {skip: !process.env.AURORA_EMULATION_ARCHIVE}, async () => {

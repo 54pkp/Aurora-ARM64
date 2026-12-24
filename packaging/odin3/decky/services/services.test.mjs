@@ -3,12 +3,13 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {setImmediate as flush} from "node:timers/promises";
 import {installServices} from "../services.js";
+import {emulationShortcutFence} from "../emulation-shortcut-fence.js";
 
 const game = {appid: 11, display_name: "A", app_type: 1, installed: true};
 const shortcut = {appid: 0xf0012345, display_name: "B", app_type: 0x40000000, launch_options: ""};
 const gameid = ((BigInt(shortcut.appid) << 32n) | 0x02000000n).toString();
 
-function setup(t, data = {}, handle = () => { throw Error("Unexpected request"); }) {
+function setup(t, data = {}, handle = () => { throw Error("Unexpected request"); }, extra = {}) {
   const calls = [], notices = [], paths = [];
   const router = {Navigate: path => paths.push(path), CloseSideMenus: () => paths.push("closed")};
   globalThis.window = {Router: router};
@@ -20,6 +21,7 @@ function setup(t, data = {}, handle = () => { throw Error("Unexpected request");
       calls.push([method, args]);
       return handle(method, args);
     },
+    ...extra,
   });
   t.after(() => {
     services.dispose();
@@ -1023,5 +1025,70 @@ test("Steam-parity shortcut launch options allow standalone %command% while stri
       () => strict.Apps.SetShortcutLaunchOptions(shortcut.appid, cmd),
       {name: "TypeError", message: "Invalid shortcut launch options"},
     );
+  }
+});
+
+test("installServices wires optional emuShortcuts RemoveShortcut fence and disposes on readOnly, revoke, and dispose", async t => {
+  const app = "emu-shortcut";
+  function mount(context = {}) {
+    let settleRemove;
+    const fence = emulationShortcutFence(), clears = [];
+    const view = setup(t, {strictConsent: false, ...context}, (method, args) => {
+      if (method === "remove_shortcut") return new Promise(resolve => { settleRemove = resolve; });
+      if (method === "add_shortcut") return 0xf0012346;
+      throw Error("Unexpected method: " + method);
+    }, {emuShortcuts: fence});
+    const observe = shortcuts => fence.call("get_status", [], () => Promise.resolve({shortcuts}));
+    const clear = (id = app, keep = false, expected = null) =>
+      fence.call("clear_shortcut", [id, keep, expected], () => { clears.push([id, keep, expected]); return true; });
+    return {...view, fence, clears, observe, clear, finishRemove: value => settleRemove(value)};
+  }
+
+  // Unobserved removal fails closed; Steam app ID fails shortcut check before fence;
+  // observed string shortcut ID waits for native settlement before clear_shortcut.
+  const ok = mount();
+  assert.throws(() => ok.Apps.RemoveShortcut(shortcut.appid));
+  await ok.observe({[app]: shortcut.appid});
+  assert.throws(() => ok.Apps.RemoveShortcut(game.appid));
+  assert.equal(ok.calls.length, 0);
+
+  const removal = ok.Apps.RemoveShortcut(String(shortcut.appid));
+  const clearing = ok.clear();
+  assert.deepEqual(ok.calls, [["remove_shortcut", {appid: shortcut.appid}]]);
+  assert.equal(ok.clears.length, 0);
+  ok.finishRemove(true);
+  assert.equal(await removal, true);
+  assert.equal(await clearing, true);
+  assert.deepEqual(ok.clears, [[app, false, null]]);
+
+  // AddShortcut preserves Steam-parity %command% and retires an in-flight removal via fence.add.
+  await ok.observe({[app]: shortcut.appid});
+  ok.Apps.RemoveShortcut(shortcut.appid);
+  const retiredByAdd = ok.clear();
+  const addedId = await ok.Apps.AddShortcut("Emu", "/usr/bin/flatpak", "/home/deck", "FOO=1 %command%");
+  assert.equal(addedId, 0xf0012346);
+  assert.deepEqual(ok.calls.at(-1), ["add_shortcut", {
+    name: "Emu", exe: "/usr/bin/flatpak", start_dir: "/home/deck", launch_options: "FOO=1 %command%",
+  }]);
+  ok.finishRemove(true);
+  await assert.rejects(retiredByAdd);
+  assert.equal(ok.clears.length, 1);
+  ok.services.dispose();
+
+  // readOnly transition, account revoke (apps.reset), and dispose all dispose the fence.
+  for (const edge of ["readOnly", "revoke", "dispose"]) {
+    const v = mount({accountScope: "scope-1"});
+    await v.observe({[app]: shortcut.appid});
+    v.Apps.RemoveShortcut(shortcut.appid);
+    const pending = v.clear();
+    if (edge === "readOnly") v.services.update({readOnly: true});
+    if (edge === "revoke") v.services.update({accountScope: "scope-2"});
+    if (edge === "dispose") v.services.dispose();
+    v.finishRemove(true);
+    await assert.rejects(pending);
+    assert.equal(v.clears.length, 0, edge);
+    assert.throws(() => v.Apps.RemoveShortcut(shortcut.appid));
+    await assert.rejects(v.clear());
+    v.services.dispose();
   }
 });

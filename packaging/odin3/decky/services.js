@@ -17,9 +17,9 @@ function parseAccount(raw) {
   return Object.freeze({accountName: name.trim(), steamId: cleanSteamId});
 }
 
-export function installServices({context, router, send, on, off, toasts, changed, request}) {
+export function installServices({context, router, send, on, off, toasts, changed, request, emuShortcuts}) {
   const bridge = createBridge({context, send, toasts, request});
-  const apps = createApps(bridge), settings = createSettings(bridge, apps);
+  const apps = createApps(bridge, emuShortcuts), settings = createSettings(bridge, apps);
   const scope = Object.hasOwn(context, "accountScope") ? context.accountScope : undefined;
   const initialAccount = Object.hasOwn(context, "account") ? parseAccount(context.account) : undefined;
   let login = initialAccount;
@@ -323,7 +323,10 @@ export function installServices({context, router, send, on, off, toasts, changed
       }
     }
     bridge.localize(data);
-    if (data.readOnly === true) bridge.restrict();
+    if (data.readOnly === true) {
+      bridge.restrict();
+      emuShortcuts?.dispose();
+    }
     if ("lockScreenActive" in data) lockScreenActive = Boolean(data.lockScreenActive);
     if ("viewedAppId" in data) viewed = appId(data.viewedAppId);
     collections.update(data);

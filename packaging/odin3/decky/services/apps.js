@@ -100,7 +100,7 @@ function gameAppId(gameid) {
   throw new TypeError("Invalid GameID");
 }
 
-export function createApps(bridge) {
+export function createApps(bridge, emuShortcuts) {
   const library = new Map(), rows = new Map(), listeners = new Map(), loading = new Map();
   const gameActionStart = channel(bridge), gameActionEnd = channel(bridge);
   const summaries = new WeakMap(), fieldEpochs = new Map();
@@ -287,7 +287,8 @@ export function createApps(bridge) {
         launch_options: shortcutArgs(options, {allowCommand: !bridge.strictConsent}),
       };
       if (icon !== undefined) args.icon = shortcutIcon(icon);
-      return bridge.write("add_shortcut", args, result => Number.isInteger(result) && !!appId(result));
+      const add = () => bridge.write("add_shortcut", args, result => Number.isInteger(result) && !!appId(result));
+      return emuShortcuts ? emuShortcuts.add(add) : add();
     },
     UpdateShortcut(id, fields) {
       if (!fields || typeof fields !== "object" || Array.isArray(fields)) {
@@ -322,7 +323,11 @@ export function createApps(bridge) {
     SetShortcutIcon: (id, icon) => bridge.write("set_shortcut_icon", {
       appid: shortcutId(id), icon: shortcutIcon(icon),
     }),
-    RemoveShortcut: id => bridge.write("remove_shortcut", {appid: shortcutId(id)}),
+    RemoveShortcut(id) {
+      const appid = shortcutId(id);
+      const remove = () => bridge.write("remove_shortcut", {appid});
+      return emuShortcuts ? emuShortcuts.remove(appid, remove) : remove();
+    },
     ListPluginShortcuts: () => readShortcuts("list_plugin_shortcuts"),
     ReloadPluginShortcuts() {
       if (reload) return reload;
@@ -438,6 +443,7 @@ export function createApps(bridge) {
       }
     },
     reset() {
+      emuShortcuts?.dispose();
       for (const group of listeners.values()) group.clear();
       listeners.clear();
       gameActionStart.clear();
