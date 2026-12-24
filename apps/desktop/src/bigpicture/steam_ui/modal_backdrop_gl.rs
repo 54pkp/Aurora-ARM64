@@ -38,12 +38,14 @@ enum TraceMode {
     Off,
     Branch,
     SampleOnce,
+    RoiOnce,
 }
 
 fn trace_mode(value: Option<&std::ffi::OsStr>) -> TraceMode {
     match value.and_then(std::ffi::OsStr::to_str) {
         Some("1") => TraceMode::Branch,
         Some("sample-once") => TraceMode::SampleOnce,
+        Some("roi-once") => TraceMode::RoiOnce,
         _ => TraceMode::Off,
     }
 }
@@ -79,6 +81,52 @@ struct FrameProbe {
     tile: Option<[i32; 4]>,
     before: Option<PixelProbe>,
     after: Option<PixelProbe>,
+    roi_enabled: bool,
+    samples: Option<i32>,
+    rois: [RoiEvidence; 2],
+}
+
+// Separate fixed physical top-left windows; never rescale or admit a partial
+// window/panel pixels to the pre-veil comparison.
+const QA_ROIS_TOP: [[i32;4];2] = [[560,530,870,830],[870,530,1180,830]];
+
+#[derive(Default)]
+struct RoiEvidence {
+    rect: Option<[i32;4]>,
+    root: Option<RoiProbe>,
+    copied: Option<RoiProbe>,
+    blurred: Option<RoiProbe>,
+}
+
+#[derive(Debug,PartialEq,Eq)]
+struct RoiProbe {
+    pixels: u32,
+    rgb_sum: u64,
+    horizontal_rgb_delta: u64,
+    vertical_rgb_delta: u64,
+}
+
+fn qa_roi_gl(surface: [i32;2], write: [i32;4], [l,t,r,b]: [i32;4]) -> Option<[i32;4]> {
+    if surface != [1920,1080] || r-l != 310 || b-t != 300
+        || l < 0 || t < 0 || r > surface[0] || b > surface[1] { return None; }
+    let y = surface[1] - b;
+    let [x,bottom,w,h] = write;
+    (l >= x && y >= bottom && r <= x.saturating_add(w)
+        && surface[1]-t <= bottom.saturating_add(h)).then_some([l,y,r-l,b-t])
+}
+
+fn summarize_roi(rgba: &[u8], w: usize, h: usize) -> Option<RoiProbe> {
+    if w == 0 || h == 0 || w > 310 || h > 300 || rgba.len() != w*h*4 { return None; }
+    let mut out = RoiProbe { pixels:(w*h) as u32, rgb_sum:0,
+        horizontal_rgb_delta:0, vertical_rgb_delta:0 };
+    for (i,px) in rgba.chunks_exact(4).enumerate() {
+        out.rgb_sum += px[..3].iter().map(|&x| u64::from(x)).sum::<u64>();
+        let delta = |j| px[..3].iter().zip(&rgba[j..j+3])
+            .map(|(&a,&b)| u64::from(a.abs_diff(b))).sum::<u64>();
+        if i % w != 0 { out.horizontal_rgb_delta += delta((i-1)*4); }
+        if i >= w { out.vertical_rgb_delta += delta((i-w)*4); }
+    }
+    Some(out)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -88,7 +136,8 @@ struct PixelProbe {
 }
 
 fn claim_probe(mode: TraceMode, steady: bool, claimed: &AtomicBool) -> bool {
-    mode == TraceMode::SampleOnce && steady && !claimed.swap(true, Ordering::Relaxed)
+    matches!(mode, TraceMode::SampleOnce | TraceMode::RoiOnce)
+        && steady && !claimed.swap(true, Ordering::Relaxed)
 }
 
 fn probe_tile([x, y, w, h]: [i32; 4]) -> Option<[i32; 4]> {
@@ -280,8 +329,10 @@ fn same_frame_callback(
         let kernel = blur.kernel(info.pixels_per_point);
         let metrics = (info.screen_size_px, info.pixels_per_point);
         static CLAIMED: AtomicBool = AtomicBool::new(false);
-        let mut probe = (qam && claim_probe(qam_trace_mode(), settled, &CLAIMED))
-            .then(FrameProbe::default);
+        let mode = if qam { qam_trace_mode() } else { TraceMode::Off };
+        let mut probe = claim_probe(mode, settled, &CLAIMED).then(|| FrameProbe {
+            roi_enabled: mode == TraceMode::RoiOnce, ..FrameProbe::default()
+        });
         let radius = kernel.as_ref().map(|kernel| kernel.radius);
         let pass = match (kernel, state.lock()) {
             (Some(kernel), Ok(mut state)) => {
@@ -293,13 +344,21 @@ fn same_frame_callback(
         };
         if let Some(frame) = frame {
             qam_trace(pass, frame, Some(metrics));
-            if let Some(FrameProbe { tile, before, after }) = probe {
+            if let Some(FrameProbe { tile, before, after, roi_enabled, samples, rois }) = probe {
                 eprintln!(
                     "aurora-qam-backdrop-evidence pid={} frame={frame} pass={pass:?} \
                      surface={:?} ppp={} radius={radius:?} tile_gl={tile:?} \
                      copied_underlay={before:?} blurred_pre_veil={after:?}",
                     std::process::id(), metrics.0, metrics.1,
                 );
+                let sigma_points = blur.sigma_points();
+                for (roi_top, roi) in QA_ROIS_TOP.into_iter().zip(rois).filter(|_| roi_enabled) {
+                    eprintln!(
+                        "aurora-qam-backdrop-roi-evidence pid={} frame={frame} pass={pass:?} surface={:?} ppp={} sigma_points={sigma_points} sigma_px={} radius={radius:?} samples={samples:?} roi_top={roi_top:?} roi_gl={:?} root_pre_blur={:?} copied_underlay={:?} blurred_pre_veil={:?} downstream=not_observed",
+                        std::process::id(), metrics.0, metrics.1, sigma_points*metrics.1,
+                        roi.rect, roi.root, roi.copied, roi.blurred,
+                    );
+                }
             }
         }
     })))
@@ -514,9 +573,26 @@ impl Resources {
         }
     }
 
-    unsafe fn probe_underlay(
-        gl: &glow::Context, fbo: glow::Framebuffer, source: glow::Texture, tile: [i32; 4],
-    ) -> Option<PixelProbe> {
+    unsafe fn read_roi(gl: &glow::Context, [x,y,w,h]: [i32;4]) -> Option<RoiProbe> {
+        unsafe {
+            // At most 372000 bytes per read, 6 reads once per process.
+            // Raw pixels are discarded; only the aggregate can escape.
+            if w != 310 || h != 300 || [glow::PIXEL_PACK_BUFFER_BINDING,
+                glow::PACK_ROW_LENGTH, glow::PACK_SKIP_PIXELS, glow::PACK_SKIP_ROWS]
+                .into_iter().any(|key| gl.get_parameter_i32(key) != 0)
+            { return None; }
+            let mut rgba = vec![0; (w*h*4) as usize];
+            gl.read_pixels(x,y,w,h,glow::RGBA,glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut rgba)));
+            if gl.get_error() != glow::NO_ERROR { return None; }
+            summarize_roi(&rgba,w as usize,h as usize)
+        }
+    }
+
+    unsafe fn probe_underlay<T>(
+        gl: &glow::Context, fbo: glow::Framebuffer, source: glow::Texture,
+        read: impl FnOnce(&glow::Context) -> Option<T>,
+    ) -> Option<T> {
         unsafe {
             // Read the fresh, single-sample texture used by the horizontal
             // pass, not another read buffer, and never a previous frame.
@@ -527,7 +603,7 @@ impl Resources {
             let probe = if gl.get_error() == glow::NO_ERROR
                 && gl.check_framebuffer_status(glow::READ_FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE
             {
-                Self::read_probe(gl, tile)
+                read(gl)
             } else {
                 None
             };
@@ -536,10 +612,11 @@ impl Resources {
         }
     }
 
-    unsafe fn probe_blurred(gl: &glow::Context, tile: [i32; 4]) -> Option<PixelProbe> {
+    unsafe fn probe_root<T>(gl: &glow::Context,
+        read: impl FnOnce(&glow::Context) -> Option<T>) -> Option<T> {
         unsafe {
-            // The vertical pass just drew into the root draw buffer. Reject
-            // unsupported selectors instead of sampling the previous front.
+            // Read only the current root draw buffer at the requested stage,
+            // not a stale front buffer.
             let previous = gl.get_parameter_i32(glow::READ_BUFFER) as u32;
             let draw = gl.get_parameter_i32(glow::DRAW_BUFFER0) as u32;
             let wanted = same_draw_read_buffer(draw, previous, true, gl.version().is_embedded)?;
@@ -547,7 +624,7 @@ impl Resources {
                 gl.read_buffer(wanted);
             }
             let probe = if gl.get_error() == glow::NO_ERROR {
-                Self::read_probe(gl, tile)
+                read(gl)
             } else {
                 None
             };
@@ -589,7 +666,8 @@ impl Resources {
             {
                 return Pass::Bounds;
             }
-            let Some(strategy) = capture_strategy(qam, gl.get_parameter_i32(glow::SAMPLES)) else {
+            let samples = gl.get_parameter_i32(glow::SAMPLES);
+            let Some(strategy) = capture_strategy(qam, samples) else {
                 return Pass::Resolve;
             };
             let (Some(source), Some(temp), Some(fbo), Some(program), Some(vao)) =
@@ -633,6 +711,14 @@ impl Resources {
                 clip.width_px,
                 clip.height_px,
             ];
+            if let Some(probe) = probe.as_deref_mut() {
+                if probe.roi_enabled {
+                    probe.samples = Some(samples);
+                    for (roi,top) in probe.rois.iter_mut().zip(QA_ROIS_TOP) {
+                        roi.rect = qa_roi_gl([w,h],write,top);
+                    }
+                }
+            }
             let pad = kernel.radius as i32 + 1; // bilinear edge guard, including fractional DPR
             let [tx, ty, tw, th] = shared::expand_scissor(write, [w, h], 1, pad);
             let input = shared::expand_scissor([tx, ty, tw, th], [w, h], pad, 1);
@@ -642,7 +728,21 @@ impl Resources {
             };
             if let Some(probe) = probe.as_deref_mut() {
                 probe.tile = probe_tile(write);
-                probe.before = probe.tile.and_then(|tile| Self::probe_underlay(gl, fbo, source, tile));
+                probe.before = probe.tile.and_then(|tile| Self::probe_underlay(gl,fbo,source,
+                    |gl| Self::read_probe(gl,tile)));
+                for roi in &mut probe.rois {
+                    roi.copied = roi.rect.and_then(|rect| Self::probe_underlay(gl,fbo,source,
+                        |gl| Self::read_roi(gl,rect)));
+                }
+                // After successful copy/resolve and before blur, root is still
+                // unchanged. Never read it directly on multisample surfaces.
+                if samples == 0 && probe.rois.iter().any(|r| r.rect.is_some()) {
+                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER,None);
+                    for roi in &mut probe.rois {
+                        roi.root = roi.rect.and_then(|rect| Self::probe_root(gl,
+                            |gl| Self::read_roi(gl,rect)));
+                    }
+                }
             }
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(fbo));
             gl.framebuffer_texture_2d(
@@ -699,7 +799,12 @@ impl Resources {
                 return Pass::Vertical;
             }
             if let Some(probe) = probe {
-                probe.after = probe.tile.and_then(|tile| Self::probe_blurred(gl, tile));
+                probe.after = probe.tile.and_then(|tile| Self::probe_root(gl,
+                    |gl| Self::read_probe(gl,tile)));
+                for roi in &mut probe.rois {
+                    roi.blurred = roi.rect.and_then(|rect| Self::probe_root(gl,
+                        |gl| Self::read_roi(gl,rect)));
+                }
             }
             if blitted { Pass::Blitted } else { Pass::Copied }
         }
@@ -767,6 +872,13 @@ mod tests {
         assert!(!claim_probe(TraceMode::Branch, true, &fresh));
         assert!(claim_probe(mode, true, &fresh));
         assert!(!claim_probe(mode, true, &fresh));
+        let roi_mode = trace_mode(Some(OsStr::new("roi-once")));
+        assert_eq!(roi_mode, TraceMode::RoiOnce);
+        assert!(!claim_probe(roi_mode, true, &fresh));
+        let separate = AtomicBool::new(false);
+        assert!(!claim_probe(roi_mode, false, &separate));
+        assert!(claim_probe(roi_mode, true, &separate));
+        assert!(!claim_probe(mode, true, &separate));
     }
 
     #[test]
@@ -784,6 +896,25 @@ mod tests {
             horizontal_rgb_delta: 240,
             vertical_rgb_delta: 480,
         });
+    }
+
+    #[test]
+    fn qam_fixed_roi_requires_exact_surface_and_full_exposed_clip() {
+        let all = [0,0,1180,1080];
+        assert_eq!(qa_roi_gl([1920,1080],all,QA_ROIS_TOP[0]),Some([560,250,310,300]));
+        assert_eq!(qa_roi_gl([1920,1080],all,QA_ROIS_TOP[1]),Some([870,250,310,300]));
+        assert_eq!(qa_roi_gl([1920,1080],[0,0,1179,1080],QA_ROIS_TOP[1]),None);
+        assert_eq!(qa_roi_gl([1920,1080],[0,251,1180,829],QA_ROIS_TOP[0]),None);
+        assert_eq!(qa_roi_gl([1280,720],all,QA_ROIS_TOP[0]),None);
+    }
+
+    #[test]
+    fn qam_roi_aggregate_counts_rgb_and_neighbors_not_alpha() {
+        let pixels = [0,0,0,255, 1,0,0,0, 0,2,0,99, 1,2,0,3];
+        assert_eq!(summarize_roi(&pixels,2,2),Some(RoiProbe { pixels:4,rgb_sum:6,
+            horizontal_rgb_delta:2,vertical_rgb_delta:4 }));
+        assert_eq!(summarize_roi(&pixels,2,3),None);
+        assert_eq!(summarize_roi(&pixels,0,0),None);
     }
 
     #[test]

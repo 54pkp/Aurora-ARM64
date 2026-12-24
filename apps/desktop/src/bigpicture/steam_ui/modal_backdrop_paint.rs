@@ -22,6 +22,8 @@ pub(crate) struct BackdropBlur {
 }
 
 impl BackdropBlur {
+    pub(crate) fn sigma_points(self) -> f32 { self.sigma_points }
+
     pub(crate) fn kernel(self, pixels_per_point: f32) -> Option<BlurKernel> {
         if self.launcher_qam {
             BlurKernel::launcher_qam(self.sigma_points, pixels_per_point)
