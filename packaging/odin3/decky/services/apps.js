@@ -246,7 +246,9 @@ export function createApps(bridge) {
     const revision = displayRevision;
     return bridge.write("set_launch_options", {
       appid,
-      launch_options: isShortcut ? shortcutArgs(options) : string(options, true),
+      launch_options: isShortcut
+        ? shortcutArgs(options, {allowCommand: !bridge.strictConsent})
+        : string(options, true),
       shortcut: isShortcut,
     }, writeOk).then(res => acknowledged(appid, revision, "launch_options", res, validOptions));
   }
@@ -282,7 +284,7 @@ export function createApps(bridge) {
         name: shortcutName(name),
         exe: shortcutExe(exe),
         start_dir: shortcutPath(startDir, {allowEmpty: true, allowTrailingSlash: true}),
-        launch_options: shortcutArgs(options),
+        launch_options: shortcutArgs(options, {allowCommand: !bridge.strictConsent}),
       };
       if (icon !== undefined) args.icon = shortcutIcon(icon);
       return bridge.write("add_shortcut", args, result => Number.isInteger(result) && !!appId(result));
@@ -302,7 +304,9 @@ export function createApps(bridge) {
       if (Object.hasOwn(fields, "start_dir")) {
         args.start_dir = shortcutPath(fields.start_dir, {allowEmpty: true, allowTrailingSlash: true});
       }
-      if (Object.hasOwn(fields, "launch_options")) args.launch_options = shortcutArgs(fields.launch_options);
+      if (Object.hasOwn(fields, "launch_options")) {
+        args.launch_options = shortcutArgs(fields.launch_options, {allowCommand: !bridge.strictConsent});
+      }
       if (Object.hasOwn(fields, "icon")) args.icon = shortcutIcon(fields.icon);
       return bridge.write("update_shortcut", args);
     },

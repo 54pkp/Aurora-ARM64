@@ -223,8 +223,15 @@ export function ButtonItem({label, description, bottomSeparator, layout, childre
       <DialogButton {...props}>{label}</DialogButton>
     </Field>;
   }
+  const labelText = typeof label === "string" ? label.trim() : "";
+  const contentText = typeof content === "string" ? content.trim() : "";
+  const ariaLabel = props["aria-label"] ?? (
+    labelText
+      ? (contentText && contentText !== labelText ? `${labelText} · ${contentText}` : labelText)
+      : undefined
+  );
   return <Field {...{label, description, bottomSeparator, layout, childrenContainerWidth}} disabled={props.disabled}>
-    {hasContent(content) && <DialogButton {...props}>{content}</DialogButton>}
+    {hasContent(content) && <DialogButton {...props} aria-label={ariaLabel}>{content}</DialogButton>}
   </Field>;
 }
 

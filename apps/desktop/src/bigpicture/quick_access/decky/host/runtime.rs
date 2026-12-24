@@ -3472,6 +3472,93 @@ pub(super) fn default_full_local_allow(
         && !synthetic_only
 }
 
+/// Classification for `open_external_url` (`NavigateToExternalWeb` / `Browser.OpenURL`).
+/// Loopback HTTP UIs (such as Decky Clash `yacd` on `127.0.0.1:9090`) can be
+/// routed into Aurora's embedded WebView instead of invoking an external desktop
+/// browser blocked by `AURORA_ODIN_SESSION=1`, while Decky Loader (`1337`),
+/// Wine Cellar (`8887`), `file://`, userinfo, traversal, and NPU paths stay
+/// rejected fail-closed.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ExternalUrlTarget {
+    LoopbackWebUi(String),
+    ExternalBrowser(String),
+    Rejected,
+}
+
+pub(super) fn classify_external_url_target(raw: &str) -> ExternalUrlTarget {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains('\\')
+    {
+        return ExternalUrlTarget::Rejected;
+    }
+    let lower_full = trimmed.to_ascii_lowercase();
+    if lower_full.contains("/run/vela-npu/power") {
+        return ExternalUrlTarget::Rejected;
+    }
+    let (is_http, rest) = if let Some(rest) = trimmed.strip_prefix("http://") {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("https://") {
+        (false, rest)
+    } else {
+        return ExternalUrlTarget::Rejected;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.is_empty() || authority.contains('@') {
+        return ExternalUrlTarget::Rejected;
+    }
+    let path_and_more = &rest[end..];
+    let path = path_and_more.split(['?', '#']).next().unwrap_or("");
+    if path
+        .split('/')
+        .any(|seg| seg == ".." || seg.eq_ignore_ascii_case("%2e%2e"))
+    {
+        return ExternalUrlTarget::Rejected;
+    }
+    let lower_auth = authority.to_ascii_lowercase();
+    let (host, port) = if let Some(after) = lower_auth.strip_prefix("[::1]") {
+        match after {
+            "" => ("[::1]", None),
+            _ => match after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()) {
+                Some(p) => ("[::1]", Some(p)),
+                None => return ExternalUrlTarget::Rejected,
+            },
+        }
+    } else if let Some((h, p)) = lower_auth.rsplit_once(':') {
+        match p.parse::<u16>() {
+            Ok(port) => (h, Some(port)),
+            Err(_) => return ExternalUrlTarget::Rejected,
+        }
+    } else {
+        (lower_auth.as_str(), None)
+    };
+    if matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "0.0.0.0") && port == Some(1337) {
+        return ExternalUrlTarget::Rejected;
+    }
+    if is_http && matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+        match port {
+            Some(p) if p >= 1024 && p != 1337 && p != 8887 => {
+                return ExternalUrlTarget::LoopbackWebUi(trimmed.to_owned());
+            }
+            _ => return ExternalUrlTarget::Rejected,
+        }
+    }
+    ExternalUrlTarget::ExternalBrowser(trimmed.to_owned())
+}
+
+/// Resolved `strictConsent` flag passed into the isolated Decky page boot
+/// context. Cross-plugin `connect()` in `host.jsx` only opens when this is
+/// `false`, which requires the full native `default_full_local_allow` gate
+/// (including a live Loader session, document-token bridge, owner and
+/// non-fixture/non-synthetic context).
+pub(super) fn boot_strict_consent(full_local_allow: bool) -> bool {
+    !full_local_allow
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_with_hooks(
     plugin: Plugin,
@@ -3705,6 +3792,7 @@ async fn run_inner(
             obj.remove("qaArmadaDeviceTrace");
             obj.remove("qaArmadaPanelUiTrace");
             obj.remove("armadaPanelSupportGuard");
+            obj.insert("strictConsent".into(), Value::Bool(boot_strict_consent(full_local_allow)));
             if armada_panel_support_guard {
                 obj.insert("armadaPanelSupportGuard".into(), Value::Bool(true));
             }
@@ -4546,6 +4634,16 @@ async fn serve<'a>(
                         let flag=if socket{1}else{2};
                         if warnings & flag==0{
                             warnings|=flag;
+                            let code = msg.get("code").and_then(Value::as_str).filter(|s| {
+                                s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            });
+                            tracing::debug!(
+                                target: "aurora-decky-host",
+                                plugin = plugin_name,
+                                socket,
+                                code = code.unwrap_or("runtime_warning"),
+                                "Decky plugin view latched warning banner"
+                            );
                             client.post(Notice::Warning(socket))?;
                         }
                     }
@@ -5346,6 +5444,10 @@ async fn serve<'a>(
                                 // Default (non-strict) full local allow: every
                                 // cross-plugin call (including NPU, root or a
                                 // protected process target) is dispatched directly.
+                                if calls.len() >= PENDING {
+                                    reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                    continue;
+                                }
                                 let req = Request {
                                     id,
                                     method: target_method.to_owned(),
@@ -5436,6 +5538,20 @@ async fn serve<'a>(
                             if allow_all {
                                 // Default (non-strict) full local allow: host
                                 // actions run directly without a review sheet.
+                                if method == "open_external_url"
+                                    && msg["args"]
+                                        .get("url")
+                                        .and_then(Value::as_str)
+                                        .is_none_or(|url| {
+                                            matches!(
+                                                classify_external_url_target(url),
+                                                ExternalUrlTarget::Rejected
+                                            )
+                                        })
+                                {
+                                    reply(write, id, Err(t!("Permission denied"))).await?;
+                                    continue;
+                                }
                                 if let Some(dispatch) = hooks.service_dispatch.as_ref()
                                     && let Some(fut) = dispatch(method, &msg["args"])
                                 {
@@ -8540,5 +8656,72 @@ mod tests {
         }
         // Strict mode never obtains the default allow, preview or not.
         assert!(!default_full_local_allow(strict, true, false, true, true, true, false));
+    }
+
+    #[test]
+    fn p06b_boot_strict_consent_only_opens_cross_plugin_connect_when_full_local_allow_passes() {
+        use std::ffi::OsStr;
+        let default = grants::ConsentMode::from_setting(None);
+        let strict = grants::ConsentMode::from_setting(Some(OsStr::new("1")));
+        let full_real = default_full_local_allow(default, true, false, false, true, true, false);
+        assert!(!boot_strict_consent(full_real));
+
+        // Strict consent, fixtures, ownerless, unbridged, missing-session, and
+        // synthetic views must ALWAYS advertise strictConsent=true to JS.
+        for disallowed in [
+            default_full_local_allow(strict, true, false, false, true, true, false),
+            default_full_local_allow(default, false, false, false, true, true, false),
+            default_full_local_allow(default, true, true, false, true, true, false),
+            default_full_local_allow(default, true, false, false, false, true, false),
+            default_full_local_allow(default, true, false, false, true, false, false),
+            default_full_local_allow(default, true, false, false, true, true, true),
+        ] {
+            assert!(boot_strict_consent(disallowed));
+        }
+    }
+
+    #[test]
+    fn p01a_06_classify_external_url_target_distinguishes_loopback_webui_and_blocks_unsafe_targets() {
+        assert_eq!(
+            classify_external_url_target(
+                "http://127.0.0.1:9090/ui/yacd/#/proxies?hostname=127.0.0.1&port=9090&secret=tok"
+            ),
+            ExternalUrlTarget::LoopbackWebUi(
+                "http://127.0.0.1:9090/ui/yacd/#/proxies?hostname=127.0.0.1&port=9090&secret=tok"
+                    .into()
+            )
+        );
+        assert_eq!(
+            classify_external_url_target("http://localhost:9090/ui/yacd/"),
+            ExternalUrlTarget::LoopbackWebUi("http://localhost:9090/ui/yacd/".into())
+        );
+        assert_eq!(
+            classify_external_url_target("http://[::1]:9090/ui/metacubexd/"),
+            ExternalUrlTarget::LoopbackWebUi("http://[::1]:9090/ui/metacubexd/".into())
+        );
+        assert_eq!(
+            classify_external_url_target("https://example.org/docs"),
+            ExternalUrlTarget::ExternalBrowser("https://example.org/docs".into())
+        );
+        for blocked in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://127.0.0.1:1337/auth/token",
+            "http://localhost:1337/plugins",
+            "http://0.0.0.0:1337/plugins",
+            "http://127.0.0.1:8887/",
+            "http://127.0.0.1:80/",
+            "http://127.0.0.1/ui",
+            "http://user:pass@127.0.0.1:9090/ui",
+            "http://127.0.0.1:9090/ui/../secret",
+            "http://127.0.0.1:9090/run/vela-npu/power/mode",
+            "http://127.0.0.1:9090/ui\nX-Injected: 1",
+        ] {
+            assert_eq!(
+                classify_external_url_target(blocked),
+                ExternalUrlTarget::Rejected,
+                "{blocked}"
+            );
+        }
     }
 }

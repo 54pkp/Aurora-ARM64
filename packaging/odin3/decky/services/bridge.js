@@ -1,5 +1,14 @@
 import {interfaceLanguage, translator} from "../ui/locale.js";
 
+// Suppress speculative unknown-property warnings during DFL.findModule*
+// module scans without silencing direct plugin accesses to missing APIs.
+let silentApiProbeDepth = 0;
+export function withSilentApiProbe(fn) {
+  silentApiProbeDepth++;
+  try { return fn(); }
+  finally { silentApiProbeDepth--; }
+}
+
 // Only service methods chosen here and by the adapters reach the host.
 // Authorization, ownership and user confirmation belong in the native handler.
 export function createBridge({request, send, toasts, context}) {
@@ -18,7 +27,7 @@ export function createBridge({request, send, toasts, context}) {
   function api(name, target) {
     return new Proxy(target, {
       get(obj, key, receiver) {
-        if (!(key in obj) && typeof key === "string" && key !== "then" && key !== "toJSON") {
+        if (!silentApiProbeDepth && !(key in obj) && typeof key === "string" && key !== "then" && key !== "toJSON") {
           warn("SteamUI unavailable: " + name + "." + (/^[A-Za-z]\w{0,63}$/.test(key) ? key : "?"));
         }
         return Reflect.get(obj, key, receiver);
@@ -67,6 +76,7 @@ export function createBridge({request, send, toasts, context}) {
     warn, api, failure,
     get live() { return live; },
     get readOnly() { return readOnly; },
+    get strictConsent() { return context.strictConsent !== false; },
     restrict() { readOnly = true; },
     localize(data) {
       if ("language" in data && language !== interfaceLanguage(data.language)) {
@@ -197,14 +207,25 @@ function hasTraversalSegment(value) {
   return value.split(/[\/\\]/).some(seg => seg === "..");
 }
 
-function validLaunchToken(token) {
-  if (token.toLowerCase() === "%command%" || hasTraversalSegment(token)) return false;
+function isSteamRecursionWrapper(token) {
+  const normalized = token.replace(/\\/g, "/").toLowerCase();
+  return /(?:^|\/)(?:steam|steam\.sh|aurora)$/.test(normalized);
+}
+
+function validLaunchToken(token, allowCommand) {
+  const lower = token.toLowerCase();
+  const normalized = lower.replace(/\\/g, "/");
+  if (normalized.includes("/run/vela-npu/power")) return false;
+  if (lower === "%command%") return allowCommand;
+  // Never admit embedded %command% tricks (e.g. /home/deck/%command% or FOO=%command%).
+  if (lower.includes("%command%")) return false;
+  if (hasTraversalSegment(token)) return false;
   const eq = token.indexOf("=");
   if (eq !== -1 && hasTraversalSegment(token.slice(eq + 1))) return false;
   return true;
 }
 
-export function shortcutArgs(value) {
+export function shortcutArgs(value, {allowCommand = false} = {}) {
   if (typeof value !== "string" || value.length > 1024 || INVISIBLE.test(value)) {
     throw new TypeError("Invalid shortcut launch options");
   }
@@ -212,7 +233,8 @@ export function shortcutArgs(value) {
   if (value.includes("`") || value.includes("$(") || value.includes("${")) {
     throw new TypeError("Invalid shortcut launch options");
   }
-  let quote = null, token = "", hasToken = false;
+  let quote = null, token = "", hasToken = false, commandCount = 0;
+  const tokens = [];
   for (const ch of value + " ") {
     if (quote !== null) {
       if (ch === quote) {
@@ -229,7 +251,12 @@ export function shortcutArgs(value) {
       throw new TypeError("Invalid shortcut launch options");
     } else if (/\s/.test(ch)) {
       if (hasToken) {
-        if (!validLaunchToken(token)) throw new TypeError("Invalid shortcut launch options");
+        if (!validLaunchToken(token, allowCommand)) throw new TypeError("Invalid shortcut launch options");
+        if (token.toLowerCase() === "%command%") {
+          commandCount++;
+          if (commandCount > 1) throw new TypeError("Invalid shortcut launch options");
+        }
+        tokens.push(token);
         token = "";
         hasToken = false;
       }
@@ -239,5 +266,11 @@ export function shortcutArgs(value) {
     }
   }
   if (quote !== null) throw new TypeError("Invalid shortcut launch options");
+  if (commandCount === 1) {
+    const cmdIdx = tokens.findIndex(tok => tok.toLowerCase() === "%command%");
+    if (tokens.slice(0, cmdIdx).some(isSteamRecursionWrapper)) {
+      throw new TypeError("Invalid shortcut launch options");
+    }
+  }
   return value.trim();
 }

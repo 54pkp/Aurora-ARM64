@@ -941,3 +941,87 @@ test("NewUnsavedCollection assigns provisional local ID before Save and switches
   assert.equal(store.GetCollection("shelf-42").displayName, "Offline Tech");
   assert.deepEqual(calls, [["collection_sync_local", {name:"Offline Tech", appids:[game.appid]}]]);
 });
+
+// P03b.01/.02/.03 + P04b: Steam-parity default mode (strictConsent === false)
+// permits standalone %command% tokens in shortcut launch options while keeping
+// strictConsent === true/omitted fail-closed and blocking embedded/traversal/
+// control-char/shell/Steam-recursion tricks in every mode.
+test("Steam-parity shortcut launch options allow standalone %command% while strict mode and unsafe tricks stay rejected", async t => {
+  const {Apps, router, calls} = setup(t, {strictConsent: false}, (method, args) => {
+    if (method === "add_shortcut") return 0xf0012346;
+    if (method === "set_launch_options") return {ok: true, appid: args.appid, launch_options: args.launch_options};
+    return true;
+  });
+
+  const validSamples = [
+    "FOO=1 %command%",
+    'wrapper %command% "/home/deck/roms/Sonic & Knuckles.md"',
+    '"%command%"',
+    "ARMADA_EMU=1 %COMMAND% --fullscreen",
+  ];
+  for (const opts of validSamples) {
+    const added = await Apps.AddShortcut("Emulator Game", "/usr/bin/flatpak", "/home/deck", opts);
+    assert.equal(added, 0xf0012346);
+    assert.equal(calls.at(-1)[0], "add_shortcut");
+    assert.equal(calls.at(-1)[1].launch_options, opts);
+
+    await Apps.SetShortcutLaunchOptions(shortcut.appid, opts);
+    assert.deepEqual(calls.at(-1), ["set_launch_options", {
+      appid: shortcut.appid,
+      launch_options: opts,
+      shortcut: true,
+    }]);
+
+    await Apps.UpdateShortcut(shortcut.appid, {launch_options: opts});
+    assert.deepEqual(calls.at(-1), ["update_shortcut", {
+      appid: shortcut.appid,
+      launch_options: opts,
+    }]);
+  }
+
+  for (const unsafe of [
+    "/home/deck/%command%",
+    "FOO=%command%",
+    "%command% %command%",
+    "steam %command%",
+    "/usr/bin/steam %command%",
+    "aurora %command%",
+    "FOO=1 %command% ../etc/passwd",
+    "FOO=1 %command%\0",
+    "FOO=1 %command%\nrm -rf /",
+    "FOO=1 %command% ; id",
+    "FOO=1 %command% && id",
+    "FOO=1 %command% $(id)",
+    "FOO=1 %command% /run/vela-npu/power/mode",
+    '"unterminated %command%',
+  ]) {
+    assert.throws(
+      () => Apps.AddShortcut("Bad Game", "/usr/bin/flatpak", "/home/deck", unsafe),
+      {name: "TypeError", message: "Invalid shortcut launch options"},
+      `AddShortcut must reject ${JSON.stringify(unsafe)}`,
+    );
+    assert.throws(
+      () => Apps.SetShortcutLaunchOptions(shortcut.appid, unsafe),
+      {name: "TypeError", message: "Invalid shortcut launch options"},
+      `SetShortcutLaunchOptions must reject ${JSON.stringify(unsafe)}`,
+    );
+  }
+
+  // P01a.06: NavigateToExternalWeb preserves loopback yacd URL with SPA hash fragment.
+  const yacd = "http://127.0.0.1:9090/ui/yacd/#/proxies?hostname=127.0.0.1&port=9090";
+  await router.NavigateToExternalWeb(yacd);
+  assert.deepEqual(calls.at(-1), ["open_external_url", {url: yacd}]);
+
+  // Explicit strictConsent === true keeps %command% rejected on shortcuts.
+  const strict = setup(t, {strictConsent: true}, () => true);
+  for (const cmd of ["FOO=1 %command%", '"%command%"', "wrapper %command% /path/to/rom"]) {
+    assert.throws(
+      () => strict.Apps.AddShortcut("Strict Game", "/usr/bin/flatpak", "/home/deck", cmd),
+      {name: "TypeError", message: "Invalid shortcut launch options"},
+    );
+    assert.throws(
+      () => strict.Apps.SetShortcutLaunchOptions(shortcut.appid, cmd),
+      {name: "TypeError", message: "Invalid shortcut launch options"},
+    );
+  }
+});

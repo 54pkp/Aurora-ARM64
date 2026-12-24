@@ -285,8 +285,15 @@ export function Dropdown({rgOptions = [], selectedOption, strDefaultLabel, onCha
     occurrences.set(id, count + 1);
     return count + ":" + id;
   }
+  const labelText = typeof label === "string" ? label.trim() : "";
+  const valueText = typeof value === "string" ? value.trim() : "";
+  const ariaLabel = props["aria-label"] ?? (
+    labelText
+      ? (valueText && valueText !== labelText ? `${labelText} · ${valueText}` : labelText)
+      : undefined
+  );
   return <>
-    <DialogButton {...props} className={classes("dfl-dropdown", props.className)}
+    <DialogButton {...props} aria-label={ariaLabel} className={classes("dfl-dropdown", props.className)}
       aria-haspopup="menu" aria-expanded={open} disabled={disabled} onClick={show}>
       <span>{renderButtonValue ? renderButtonValue(value) : value}</span><span aria-hidden="true">▾</span>
     </DialogButton>

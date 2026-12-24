@@ -49,9 +49,17 @@ export function armadaPanelTrace(emit){
         if(body.length>65536||!body.includes("device.panelCalibrationSupported")||
           !body.includes("SP_JSX.jsx(PanelCalibration")||
           !body.includes("supported: device.panelCalibrationSupported"))return;
-        note("loaded-"+bit(own(props,"loaded")));
+        const loaded=bit(own(props,"loaded"));
+        const regressed=loaded!=="true"&&attempt.seen.has("loaded-true");
+        note("loaded-"+loaded);
+        // A previous positive row must not prove a later layout after a gate
+        // closes. Require a new correlated getter rather than reusing JSX.
+        if(regressed)invalidate();
       }else if(named(type,"PanelCalibration")&&attempt.seen.has("loaded-true")){
-        note("panel-"+bit(own(props,"supported")));
+        const supported=bit(own(props,"supported"));
+        const regressed=supported!=="true"&&attempt.seen.has("panel-true");
+        note("panel-"+supported);
+        if(regressed)invalidate();
       }else if(named(type,"ButtonRow")&&attempt.seen.has("panel-true")&&
         own(props,"layout")==="below"&&own(props,"bottomSeparator")==="none"&&
         rowLabels.has(own(props,"label"))&&typeof own(props,"onClick")==="function"){

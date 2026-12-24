@@ -473,6 +473,8 @@ struct Manager {
     #[cfg(test)]
     readonly_verifier_fixture: Option<fn(Option<&BackendIdentity>) -> Result<BackendIdentity, VerifyError>>,
     health: wine_cellar::BackendHealthTracker,
+    known_releases: BTreeMap<(String, String), Value>,
+    known_installed_tools: Vec<protocol::BackendToolRef>,
     pending_open: BTreeMap<u64,String>,
     view_id_high_water:u64,
     conn_tx: mpsc::Sender<ConnEvent>,
@@ -501,7 +503,10 @@ pub(in super::super) fn start(
         last_identity: None,
         #[cfg(test)]
         readonly_verifier_fixture: None,
-        health: wine_cellar::BackendHealthTracker::new(), pending_open:BTreeMap::new(), view_id_high_water:0,
+        health: wine_cellar::BackendHealthTracker::new(),
+        known_releases: BTreeMap::new(),
+        known_installed_tools: Vec::new(),
+        pending_open:BTreeMap::new(), view_id_high_water:0,
         conn_tx,
         output,
         events,
@@ -639,6 +644,8 @@ impl Manager {
                         // (new PID/inode, same verified on-disk hashes) to reconnect
                         // cleanly instead of failing closed as BackendChanged.
                         self.last_identity = None;
+                        self.known_releases.clear();
+                        self.known_installed_tools.clear();
                     }
                     let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
                     let _ = self.output.send(BridgeOutput::Status(status)).await;
@@ -931,8 +938,9 @@ impl Manager {
                     // permission authority. After the same validation it issues
                     // a fresh receipt bound to this handle, the verified backend
                     // identity and the exact validated CompatWritePlan.
-                    match self.default_write_receipt(id, &data).await {
-                        Ok(Some(reviewed)) => self.handle_write_task(id, data, Some(reviewed)).await,
+                    let resolved = self.resolve_default_write_task(data);
+                    match self.default_write_receipt(id, &resolved).await {
+                        Ok(Some(reviewed)) => self.handle_write_task(id, resolved, Some(reviewed)).await,
                         Ok(None) => {
                             let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
                         }
@@ -1012,6 +1020,96 @@ impl Manager {
         }
     }
 
+    /// Default-mode only: resolve Wine Cellar 0.1.7's `steam_compatibility_tool`
+    /// uninstall payload to a validated `(tool_name, directory_name)` using the
+    /// verified backend's own `UpdateState` tool map or on-disk `compatibilitytools.d`
+    /// metadata. Strict `compatibilitytools.d` confinement and active-tool guards
+    /// still run unconditionally on the resolved target.
+    fn resolve_default_write_task(&self, data: String) -> String {
+        let Some((flavor, display_name, release_url, tag_name)) =
+            wine_cellar::parse_uninstall_tool_descriptor(&data)
+        else {
+            return data;
+        };
+        let from_backend = self.known_installed_tools.iter().find(|entry| {
+            entry.directory_name.is_some()
+                && entry.display_name.eq_ignore_ascii_case(&display_name)
+                && flavor
+                    .as_deref()
+                    .is_none_or(|f| f == "Unknown" || entry.flavor.eq_ignore_ascii_case(f))
+                && release_url
+                    .as_deref()
+                    .is_none_or(|url| entry.release_url.as_deref() == Some(url))
+                && tag_name
+                    .as_deref()
+                    .is_none_or(|tag| entry.tag_name.as_deref().is_none_or(|t| t == tag))
+        });
+        if let Some(entry) = from_backend
+            && let Some(dir_name) = entry.directory_name.as_deref()
+        {
+            let tool_name = entry
+                .internal_name
+                .as_deref()
+                .filter(|name| client::compat::is_valid_tool_name(name))
+                .or_else(|| client::compat::is_valid_tool_name(dir_name).then_some(dir_name))
+                .unwrap_or(dir_name);
+            return json!({
+                "type": "Task",
+                "task": {
+                    "type": "UninstallCompatibilityTool",
+                    "uninstall": {
+                        "tool_name": tool_name,
+                        "directory_name": dir_name,
+                    }
+                }
+            })
+            .to_string();
+        }
+        let Some(ctx) = self.config.write_context.as_ref() else {
+            return data;
+        };
+        let mut candidates = ctx.installed.clone();
+        if let Some(root) = ctx.steam_root.as_deref() {
+            for live in wine_cellar::installed_tools(None, Some(root)) {
+                if !candidates
+                    .iter()
+                    .any(|existing| existing.name.eq_ignore_ascii_case(&live.name))
+                {
+                    candidates.push(live);
+                }
+            }
+        }
+        let matched = candidates.iter().find(|entry| {
+            !entry.valve_managed
+                && (entry.display.eq_ignore_ascii_case(&display_name)
+                    || entry.name.eq_ignore_ascii_case(&display_name)
+                    || tag_name
+                        .as_deref()
+                        .is_some_and(|tag| entry.name.eq_ignore_ascii_case(tag)))
+        });
+        if let Some(entry) = matched
+            && let Some(leaf) = entry
+                .dir
+                .as_deref()
+                .and_then(|dir| dir.file_name())
+                .and_then(|leaf| leaf.to_str())
+                .filter(|leaf| client::compat::is_valid_dir_name(leaf))
+        {
+            return json!({
+                "type": "Task",
+                "task": {
+                    "type": "UninstallCompatibilityTool",
+                    "uninstall": {
+                        "tool_name": entry.name,
+                        "directory_name": leaf,
+                    }
+                }
+            })
+            .to_string();
+        }
+        data
+    }
+
     /// Default (non-strict) product mode: validate the exact request first and
     /// let the host issue a fresh one-shot receipt bound to this handle, the
     /// currently verified backend identity and the validated plan's canonical
@@ -1028,18 +1126,31 @@ impl Manager {
         let Some(identity) = self.last_identity.clone() else {
             return Ok(None);
         };
-        let Some(ctx) = self.config.write_context.clone() else {
+        let Some(mut ctx) = self.config.write_context.clone() else {
             return Ok(None);
         };
         let request = data.to_owned();
-        let planning_ctx = ctx.clone();
-        let planned = tokio::task::spawn_blocking(move || {
-            wine_cellar::validate_task(&planning_ctx, &request)
+        let Ok((ctx, planned)) = tokio::task::spawn_blocking(move || {
+            if let Some(root) = ctx.steam_root.as_deref() {
+                for live in wine_cellar::installed_tools(None, Some(root)) {
+                    if !ctx
+                        .installed
+                        .iter()
+                        .any(|existing| existing.name.eq_ignore_ascii_case(&live.name))
+                    {
+                        ctx.installed.push(live);
+                    }
+                }
+            }
+            let planned = wine_cellar::validate_task(&ctx, &request);
+            (ctx, planned)
         })
         .await
-        .unwrap_or(Err(TaskValidationError::Policy(
-            CompatWriteError::UnverifiedCompatRoot,
-        )));
+        else {
+            return Err(TaskValidationError::Policy(
+                CompatWriteError::UnverifiedCompatRoot,
+            ));
+        };
         let plan = planned?;
         let key = wine_cellar::grant_key(declaration, &plan);
         Ok(Some(ReviewedWrite {
@@ -1112,6 +1223,7 @@ impl Manager {
             let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
             return;
         }
+        let raw_request = data.clone();
         let ctx = reviewed.fresh.clone();
         let planned = tokio::task::spawn_blocking(move || wine_cellar::validate_task(&ctx, &data))
             .await
@@ -1231,8 +1343,29 @@ impl Manager {
                     }
                 }
             }
-            CompatWriteAction::InstallTool { .. } => {
-                let Some(rebuilt) = wine_cellar::build_backend_install_task(&plan) else {
+            CompatWriteAction::InstallTool {
+                flavor,
+                tag,
+                release_url,
+                ..
+            } => {
+                let validated_release = self
+                    .known_releases
+                    .get(&(flavor.clone(), release_url.clone()))
+                    .filter(|rel| {
+                        rel.get("tag_name").and_then(Value::as_str) == Some(tag.as_str())
+                    })
+                    .cloned()
+                    .or_else(|| {
+                        wine_cellar::extract_install_release(&raw_request).filter(|rel| {
+                            rel.get("url").and_then(Value::as_str) == Some(release_url.as_str())
+                                && rel.get("tag_name").and_then(Value::as_str) == Some(tag.as_str())
+                        })
+                    });
+                let Some(rebuilt) = wine_cellar::build_backend_install_task_with_release(
+                    &plan,
+                    validated_release.as_ref(),
+                ) else {
                     let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
                     return;
                 };
@@ -1275,6 +1408,10 @@ impl Manager {
         match protocol::backend_frame(&text) {
             Ok(BackendFrame::UpdateState(value)) => {
                 if role == Role::Manager {
+                    if let Some(catalog) = protocol::extract_backend_catalog(&text) {
+                        self.known_releases = catalog.releases;
+                        self.known_installed_tools = catalog.installed_tools;
+                    }
                     let body = value.to_string();
                     let allowed = match self.handles.get_mut(&id).map(|handle| &mut handle.state) {
                         Some(HandleState::Open { gate, .. }) => gate.allow(now, body.len()),
@@ -1553,6 +1690,8 @@ impl Manager {
         if let Some(task) = self.by_handle.remove(&id) { task.abort(); }
         if state.is_some() && self.handles.is_empty() {
             self.last_identity = None;
+            self.known_releases.clear();
+            self.known_installed_tools.clear();
         }
         if let Some(tx) = self.senders.remove(&id) {
             let _ = tx.try_send(ConnCommand::Close);
@@ -1580,6 +1719,8 @@ impl Manager {
         self.tasks.abort_all();
         self.by_handle.clear();
         self.last_identity = None;
+        self.known_releases.clear();
+        self.known_installed_tools.clear();
         self.finish_pending().await;
         self.config.write_context=None;
         self.health.on_bridge_status(status, Instant::now());
@@ -1896,7 +2037,10 @@ mod tests {
             review: None,
             last_identity: None,
             readonly_verifier_fixture: None,
-            health: wine_cellar::BackendHealthTracker::new(), pending_open:BTreeMap::new(), view_id_high_water:0,
+            health: wine_cellar::BackendHealthTracker::new(),
+        known_releases: BTreeMap::new(),
+        known_installed_tools: Vec::new(),
+        pending_open:BTreeMap::new(), view_id_high_water:0,
             conn_tx,
             output: out_tx,
             events: events_tx,
@@ -2828,6 +2972,185 @@ mod tests {
         ));
         assert!(read_only_out.try_recv().is_err());
         assert!(tool_dir.is_dir());
+    }
+
+    #[tokio::test]
+    async fn p05b_03_04_default_consent_preserves_release_assets_for_wine_cask_and_resolves_steam_compat_tool_uninstall() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("steam");
+        let compat = root.join("compatibilitytools.d");
+        fs::create_dir_all(&compat).unwrap();
+
+        let ctx = CompatWriteContext {
+            policy: WritePolicy::PermissionGated,
+            steam_root: Some(root.clone()),
+            installed: vec![],
+            global_default: None,
+            per_app: BTreeMap::new(),
+            active: ActiveSession::idle(),
+        };
+        let (mut manager, mut out) = test_manager(WritePolicy::PermissionGated, Some(ctx));
+        manager.config.default_write_consent = true;
+        manager.last_identity = Some(super::BackendIdentity::fixture(2000, 4242));
+        manager.readonly_verifier_fixture = Some(confirmed_fixture_result);
+        let (events_tx, _events_rx_keepalive) = mpsc::channel(8);
+        manager.events = events_tx;
+        let (peer, mut forwarded) = mpsc::channel(4);
+        manager.senders.insert(1, peer);
+
+        // 1. Verified backend sends UpdateState with real GitHub release assets
+        //    plus an unsafe non-GitHub asset that must be filtered out.
+        let backend_state = json!({
+            "type": "UpdateState",
+            "app_state": {
+                "available_flavors": [{
+                    "flavor": "Luxtorpeda",
+                    "releases": [{
+                        "url": "https://api.github.com/repos/luxtorpeda-dev/luxtorpeda/releases/290704256",
+                        "assets_url": "https://api.github.com/repos/luxtorpeda-dev/luxtorpeda/releases/290704256/assets",
+                        "upload_url": "https://uploads.github.com/repos/luxtorpeda-dev/luxtorpeda/releases/290704256/assets{?name,label}",
+                        "html_url": "https://github.com/luxtorpeda-dev/luxtorpeda/releases/tag/v73",
+                        "id": 290704256_u64,
+                        "node_id": "RE_kwDOC123",
+                        "tag_name": "v73",
+                        "target_commitish": "master",
+                        "name": "v73",
+                        "draft": false,
+                        "prerelease": false,
+                        "created_at": "2026-02-01T12:00:00Z",
+                        "published_at": "2026-02-01T12:05:00Z",
+                        "tarball_url": "https://api.github.com/repos/luxtorpeda-dev/luxtorpeda/tarball/v73",
+                        "zipball_url": "https://api.github.com/repos/luxtorpeda-dev/luxtorpeda/zipball/v73",
+                        "body": "Luxtorpeda v73",
+                        "assets": [
+                            {
+                                "url": "https://api.github.com/repos/luxtorpeda-dev/luxtorpeda/releases/assets/991",
+                                "id": 991_u64,
+                                "node_id": "RA_991",
+                                "name": "luxtorpeda-v73.tar.xz",
+                                "label": null,
+                                "content_type": "application/x-xz",
+                                "state": "uploaded",
+                                "size": 1_234_567_u64,
+                                "download_count": 42_u64,
+                                "created_at": "2026-02-01T12:01:00Z",
+                                "updated_at": "2026-02-01T12:02:00Z",
+                                "browser_download_url": "https://github.com/luxtorpeda-dev/luxtorpeda/releases/download/v73/luxtorpeda-v73.tar.xz"
+                            },
+                            {
+                                "name": "evil.tar.xz",
+                                "browser_download_url": "https://evil.example/evil.tar.xz"
+                            }
+                        ]
+                    }]
+                }],
+                "installed_compatibility_tools": [],
+                "task_queue": [],
+                "in_progress": null,
+                "updater_state": "Idle",
+                "updater_last_check": 1_700_000_123_u64
+            }
+        });
+        manager.event(super::ConnEvent::Frame(1, backend_state.to_string())).await;
+        let Ok(BridgeOutput::Page(page)) = out.try_recv() else {
+            panic!("expected projected UpdateState for page");
+        };
+        let page_state: Value = serde_json::from_str(page["data"].as_str().unwrap()).unwrap();
+        let page_release = &page_state["app_state"]["available_flavors"][0]["releases"][0];
+        assert_eq!(page_release["assets"].as_array().unwrap().len(), 1);
+        assert_eq!(page_release["assets"][0]["name"], "luxtorpeda-v73.tar.xz");
+
+        // 2. Page clicks Install using the projected GitHubRelease object.
+        let install_task = json!({
+            "type": "Task",
+            "task": {
+                "type": "InstallCompatibilityTool",
+                "install": {
+                    "flavor": "Luxtorpeda",
+                    "release": page_release
+                }
+            }
+        })
+        .to_string();
+        manager.send(1, install_task).await;
+
+        let Ok(super::ConnCommand::Send(sent_json)) = forwarded.try_recv() else {
+            panic!("expected Wine Cask install Task frame to be forwarded");
+        };
+        let sent: Value = serde_json::from_str(&sent_json).unwrap();
+        assert_eq!(sent["type"], "Task");
+        assert_eq!(sent["task"]["type"], "InstallCompatibilityTool");
+        assert_eq!(sent["task"]["install"]["flavor"], "Luxtorpeda");
+        assert!(sent["task"]["install"].get("directory_name").is_none());
+        let sent_release = &sent["task"]["install"]["release"];
+        assert_eq!(sent_release["tag_name"], "v73");
+        assert_eq!(sent_release["id"], 290704256_u64);
+        assert_eq!(sent_release["html_url"], "https://github.com/luxtorpeda-dev/luxtorpeda/releases/tag/v73");
+        let sent_assets = sent_release["assets"].as_array().expect("Wine Cask install frame MUST carry release.assets");
+        assert_eq!(sent_assets.len(), 1);
+        assert_eq!(sent_assets[0]["name"], "luxtorpeda-v73.tar.xz");
+        assert_eq!(
+            sent_assets[0]["browser_download_url"],
+            "https://github.com/luxtorpeda-dev/luxtorpeda/releases/download/v73/luxtorpeda-v73.tar.xz"
+        );
+        assert_eq!(sent_assets[0]["size"], 1_234_567_u64);
+        assert!(out.try_recv().is_err());
+
+        // 3. Simulate Wine Cask extracting Luxtorpeda into compatibilitytools.d/luxtorpeda
+        //    and sending an updated UpdateState listing the installed tool.
+        let lux_dir = compat.join("luxtorpeda");
+        fs::create_dir_all(&lux_dir).unwrap();
+        fs::write(lux_dir.join("luxtorpeda"), b"bin").unwrap();
+        let after_install_state = json!({
+            "type": "UpdateState",
+            "app_state": {
+                "available_flavors": backend_state["app_state"]["available_flavors"],
+                "installed_compatibility_tools": [{
+                    "flavor": "Luxtorpeda",
+                    "display_name": "Luxtorpeda",
+                    "internal_name": "luxtorpeda",
+                    "directory_name": "luxtorpeda",
+                    "path": lux_dir.to_string_lossy(),
+                    "requires_restart": true,
+                    "used_by_games": [],
+                    "github_release": page_release
+                }],
+                "task_queue": [],
+                "in_progress": null,
+                "updater_state": "Idle",
+                "updater_last_check": 1_700_000_200_u64
+            }
+        });
+        manager.event(super::ConnEvent::Frame(1, after_install_state.to_string())).await;
+        let Ok(BridgeOutput::Page(updated_page)) = out.try_recv() else {
+            panic!("expected post-install UpdateState");
+        };
+        let updated_state: Value = serde_json::from_str(updated_page["data"].as_str().unwrap()).unwrap();
+        let page_tool = &updated_state["app_state"]["installed_compatibility_tools"][0];
+        // Host path and directory_name remain stripped from the page-facing UpdateState.
+        assert!(page_tool.get("path").is_none());
+        assert!(page_tool.get("directory_name").is_none());
+
+        // 4. Page clicks Uninstall using real Wine Cellar 0.1.7's steam_compatibility_tool payload.
+        let uninstall_task = json!({
+            "type": "Task",
+            "task": {
+                "type": "UninstallCompatibilityTool",
+                "uninstall": {
+                    "flavor": "Luxtorpeda",
+                    "steam_compatibility_tool": page_tool
+                }
+            }
+        })
+        .to_string();
+        manager.send(1, uninstall_task).await;
+        assert!(!lux_dir.exists(), "confined luxtorpeda directory must be removed");
+        assert!(forwarded.try_recv().is_err(), "local uninstall must not forward raw task");
+        let Ok(BridgeOutput::Page(notice_page)) = out.try_recv() else {
+            panic!("expected uninstall confirmation notification");
+        };
+        let notice: Value = serde_json::from_str(notice_page["data"].as_str().unwrap()).unwrap();
+        assert_eq!(notice["type"], "Notification");
     }
 }
 

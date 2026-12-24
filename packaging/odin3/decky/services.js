@@ -257,6 +257,7 @@ export function installServices({context, router, send, on, off, toasts, changed
       IsLockScreenActive: () => lockScreenActive,
       BIsLockScreenActive: () => lockScreenActive,
       IsScreenLocked: () => lockScreenActive,
+      m_Settings: Object.freeze({bLockOnWake: false, strPIN: ""}),
     })),
     SteamUIStore: bridge.api("SteamUIStore", {
       ActiveWindowInstance: main, GetFocusedWindowInstance: () => main,
@@ -266,6 +267,8 @@ export function installServices({context, router, send, on, off, toasts, changed
     // Let clients attach their existing hooks without repeatedly probing for
     // a sleep service. Neither operation may claim to have suspended Aurora.
     SuspendResumeStore: bridge.api("SuspendResumeStore", {
+      get suspending() { return false; },
+      get ShowConfirmSleepModal() { return false; },
       InitiateSleep() { throw bridge.failure("SuspendResumeStore.InitiateSleep"); },
       SetShowConfirmSleepModal() { throw bridge.failure("SuspendResumeStore.SetShowConfirmSleepModal"); },
     }),

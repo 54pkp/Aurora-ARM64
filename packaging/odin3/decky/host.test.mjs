@@ -4,7 +4,14 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {fileURLToPath} from "node:url";
 import {Script} from "node:vm";
-import {build, buildSync} from "esbuild";
+import {createRequire} from "node:module";
+import {delimiter} from "node:path";
+
+// Isolated worktrees may share an existing locked node_modules via NODE_PATH.
+const esbuild = createRequire(import.meta.url)("esbuild");
+const nodePaths = process.env.NODE_PATH?.split(delimiter).filter(Boolean);
+const build = options => esbuild.build({...options, nodePaths});
+const buildSync = options => esbuild.buildSync({...options, nodePaths});
 
 const decky = fileURLToPath(new URL(".", import.meta.url));
 const hostScript = new Script(buildSync({
@@ -799,4 +806,132 @@ test("native Armada Modal cannot reuse calibration readback after host pause", a
       assert.equal(await restore, null);
     });
   }
+});
+
+// P02b.05: speculative DFL.findModule* scans and read-only sleep/lock state
+// probes must not emit false SteamUI unavailable warnings, while direct
+// accesses to unknown SteamUI APIs still warn.
+test("Armada module discovery and lock-watcher probes emit zero false warnings", async t => {
+  const {env, sent} = await bootHost(t, {
+    bootExtra: {
+      name: "Armada Control",
+      strictConsent: false,
+      plugins: [{name: "Armada Control"}],
+    },
+  });
+  const found = env.DFL.findModuleExport(
+    value => Number.isFinite(value?.LeftBumper) && Number.isFinite(value?.RightBumper),
+  );
+  assert.equal(found, undefined);
+  assert.equal(env.DFL.findModuleExport(value => typeof value?.Init === "function"), undefined);
+  assert.equal(env.DFL.findModuleChild(mod => mod?.NonExistentProbe), undefined);
+  assert.equal(env.SuspendResumeStore.suspending, false);
+  assert.equal(env.SuspendResumeStore.ShowConfirmSleepModal, false);
+  assert.equal(env.securitystore.m_Settings.bLockOnWake, false);
+  assert.throws(() => env.SuspendResumeStore.InitiateSleep());
+  const nonSleepWarnings = sent("warning").filter(
+    w => w.message !== "SteamUI unavailable: SuspendResumeStore.InitiateSleep",
+  );
+  assert.deepEqual(nonSleepWarnings, []);
+  // Direct unknown SteamUI property access outside findModule* still warns.
+  assert.equal(env.SteamClient.Apps.DirectUnknownMethod, undefined);
+  assert.ok(
+    sent("warning").some(w => w.message === "SteamUI unavailable: SteamClient.Apps.DirectUnknownMethod"),
+  );
+});
+
+// P02b.05: ButtonItem and DropdownItem expose combined row label + value on
+// their focusable DialogButton so QA / accessibility readout preserves rows
+// such as "刷新率 · 校准控制器" and "Turnip 渲染路径 · ...".
+test("ButtonItem and DropdownItem expose combined accessible row labels", async t => {
+  const {document} = await bootHost(t, {
+    bootExtra: {name: "Armada Control", strictConsent: false},
+    pluginFactory: env => () => ({
+      content: env.SP_REACT.createElement(
+        env.DFL.PanelSection,
+        {title: "Device"},
+        env.SP_REACT.createElement(
+          env.DFL.ButtonItem,
+          {label: "刷新率", layout: "below", onClick: () => {}},
+          "校准控制器",
+        ),
+        env.SP_REACT.createElement(env.DFL.DropdownItem, {
+          label: "Turnip 渲染路径",
+          rgOptions: [{data: "auto", label: "自动"}, {data: "sysmem", label: "强制 SYSMEM"}],
+          selectedOption: "auto",
+          onChange: () => {},
+        }),
+      ),
+    }),
+  });
+  const buttons = document.querySelectorAll("button.dfl-button");
+  const refresh = buttons.find(btn => btn.textContent.includes("校准控制器"));
+  assert.equal(refresh?.getAttribute("aria-label"), "刷新率 · 校准控制器");
+  const turnip = buttons.find(btn => btn.textContent.includes("自动"));
+  assert.equal(turnip?.getAttribute("aria-label"), "Turnip 渲染路径 · 自动");
+});
+
+// P06b.02-.06: Steam-parity default mode (strictConsent === false) lets LSFG-VK
+// connect to installed Armada Control and dispatch patch_tweaks through
+// call_plugin_method, while strictConsent === true and uninstalled targets stay
+// blocked fail-closed.
+test("Steam-parity cross-plugin connect routes LSFG patch_tweaks while strict mode denies", async t => {
+  const source = "LSFG-VK + SGSR";
+  const target = "Armada Control";
+  const {bridge, env, sent} = await bootHost(t, {
+    bootExtra: {
+      name: source,
+      strictConsent: false,
+      plugins: [{name: source}, {name: target}],
+    },
+  });
+  const loader = env.__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit;
+  for (const version of [2, 1]) {
+    const peer = loader.connect(version, target);
+    assert.equal(peer._version, version);
+    const readPromise = peer.call("patch_tweaks", []);
+    const readReq = sent("service").at(-1);
+    assert.equal(readReq.method, "call_plugin_method");
+    assert.deepEqual(readReq.args, {
+      plugin: target,
+      method: "patch_tweaks",
+      args: [[]],
+      legacy: false,
+    });
+    const tweaks = {tweaks: {global: {env: {}}, games: {"553420": {enabled: true, env: {}}}}};
+    bridge.reply({id: readReq.id, result: tweaks});
+    assert.deepEqual(await readPromise, tweaks);
+
+    const write = peer.callable("patch_tweaks");
+    const ops = [{path: ["games", "553420", "env", "TU_DEBUG"], value: "sysmem"}];
+    const writePromise = write(ops);
+    const writeReq = sent("service").at(-1);
+    assert.equal(writeReq.method, "call_plugin_method");
+    assert.deepEqual(writeReq.args, {
+      plugin: target,
+      method: "patch_tweaks",
+      args: [ops],
+      legacy: false,
+    });
+    bridge.reply({id: writeReq.id, result: {tweaks: {global: {env: {}}, games: {"553420": {enabled: true, env: {TU_DEBUG: "sysmem"}}}}}});
+    assert.equal((await writePromise).tweaks.games["553420"].env.TU_DEBUG, "sysmem");
+  }
+  // Uninstalled targets and invalid method names remain rejected even in default mode.
+  assert.throws(() => loader.connect(2, "Not Installed"), {message: "Decky module identity mismatch"});
+  assert.throws(() => loader.connect(2, "Bad\nPlugin"), {message: "Decky module identity mismatch"});
+  await assert.rejects(loader.connect(2, target).call("bad\nmethod"), {message: "Invalid Decky method"});
+
+  // Explicit strictConsent === true keeps foreign connect blocked.
+  const strict = await bootHost(t, {
+    bootExtra: {
+      name: source,
+      strictConsent: true,
+      plugins: [{name: source}, {name: target}],
+    },
+  });
+  const strictLoader = strict.env.__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit;
+  for (const version of [2, 1]) {
+    assert.throws(() => strictLoader.connect(version, target), {message: "Decky module identity mismatch"});
+  }
+  assert.deepEqual(strict.sent("service"), []);
 });

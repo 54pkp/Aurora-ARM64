@@ -180,3 +180,21 @@ test("a sender that settles synchronously and then throws does not duplicate its
     assert.deepEqual(warnings,[{type:"warning",code:"qa_armada_device_result",id:1,class:"true"}]);
   }finally{api.dispose();s.probe.dispose()}
 });
+
+test("a regressed Armada support gate cannot attach old row evidence to later layout",()=>{
+  for(const regress of [s=>s.gate(false),s=>s.gate(undefined),s=>s.panel(false),s=>s.panel("false")]){
+    const s=setup();
+    initialize(s);
+    s.gate(true);s.panel(true);s.row();
+    regress(s);
+    const old=layout();
+    s.probe.observeDom(old.container,old.styleFor);
+    s.gate(true);s.panel(true);s.row();
+    s.probe.observeDom(old.container,old.styleFor);
+    assert.equal(s.records.some(([,kind])=>kind==="row-layout-present"),false);
+    initialize(s,2);
+    s.gate(true);s.panel(true);s.row();
+    s.probe.observeDom(old.container,old.styleFor);
+    assert.deepEqual(s.records.at(-1),[2,"row-layout-present"]);
+  }
+});

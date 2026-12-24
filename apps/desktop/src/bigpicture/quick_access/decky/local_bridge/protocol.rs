@@ -8,9 +8,10 @@
 //! update checks, cancellation) are refused before any backend write.
 
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-pub(super) const MAX_CLIENT_FRAME: usize = 16 * 1024;
+pub(super) const MAX_CLIENT_FRAME: usize = 128 * 1024;
 pub(super) const MAX_REQUEST_STATE: usize = 64 * 1024;
 pub(super) const MAX_BACKEND_FRAME: usize = 2 * 1024 * 1024;
 pub(super) const MAX_PROJECTED_STATE: usize = 1024 * 1024;
@@ -19,6 +20,8 @@ pub(super) const MAX_TOOLS: usize = 128;
 pub(super) const MAX_FLAVORS: usize = 8;
 pub(super) const MAX_RELEASES_PER_FLAVOR: usize = 256;
 pub(super) const MAX_RELEASES_TOTAL: usize = 512;
+pub(super) const MAX_RELEASE_ASSETS: usize = 64;
+pub(super) const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 pub(super) const MAX_INSTALLED: usize = 512;
 pub(super) const MAX_GAMES: usize = 512;
 pub(super) const MAX_TASK_QUEUE: usize = 256;
@@ -30,7 +33,7 @@ pub(super) const MAX_UNIX_SECONDS: u64 = 1 << 53;
 pub(super) const MAX_REQUEST_STATES: u8 = 8;
 pub(super) const REQUEST_STATE_INTERVAL: Duration = Duration::from_secs(2);
 
-const FLAVORS: [&str; 5] = ["Unknown", "ProtonGE", "Luxtorpeda", "Boxtron", "SteamTinkerLaunch"];
+pub(super) const FLAVORS: [&str; 5] = ["Unknown", "ProtonGE", "Luxtorpeda", "Boxtron", "SteamTinkerLaunch"];
 const PROGRESS_STATES: [&str; 4] = ["Waiting", "Downloading", "Extracting", "Cancelling"];
 const UPDATER_STATES: [&str; 2] = ["Idle", "Checking"];
 const GITHUB_HOSTS: [&str; 5] = [
@@ -40,6 +43,8 @@ const GITHUB_HOSTS: [&str; 5] = [
     "release-assets.githubusercontent.com",
     "raw.githubusercontent.com",
 ];
+const GITHUB_UPLOAD_HOSTS: [&str; 1] = ["uploads.github.com"];
+const GITHUB_AVATAR_HOSTS: [&str; 1] = ["avatars.githubusercontent.com"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ClientFrame {
@@ -119,11 +124,14 @@ fn valid_flavor(value: &str) -> bool {
     FLAVORS.contains(&value)
 }
 
-fn valid_url(value: &str) -> bool {
+fn valid_github_url_with_hosts(value: &str, extra_hosts: &[&str], allow_template: bool) -> bool {
     if value.len() > MAX_URL_CHARS || value.len() <= "https://".len() || !value.starts_with("https://") {
         return false;
     }
     if value.contains('#') || value.bytes().any(|b| b.is_ascii_control() || b == b'\\' || b == b' ') {
+        return false;
+    }
+    if !allow_template && value.bytes().any(|b| b == b'{' || b == b'}') {
         return false;
     }
     let rest = &value["https://".len()..];
@@ -143,10 +151,10 @@ fn valid_url(value: &str) -> bool {
         return false;
     }
     let host = host.to_ascii_lowercase();
-    if !GITHUB_HOSTS.contains(&host.as_str()) {
+    if !GITHUB_HOSTS.contains(&host.as_str()) && !extra_hosts.contains(&host.as_str()) {
         return false;
     }
-    // Only display/compare URLs: reject traversal-looking path segments anyway.
+    // Reject traversal-looking path segments.
     let path = &rest[end..];
     let path = path.split('?').next().unwrap_or(path);
     if path.split('/').any(|segment| segment == "." || segment == ".." || segment.eq_ignore_ascii_case("%2e%2e")) {
@@ -155,7 +163,131 @@ fn valid_url(value: &str) -> bool {
     true
 }
 
-fn project_release(value: &Value) -> Result<Value, ProtocolError> {
+fn valid_url(value: &str) -> bool {
+    valid_github_url_with_hosts(value, &[], false)
+}
+
+fn project_github_user(value: &Value) -> Option<Value> {
+    let map = value.as_object()?;
+    let login = string(map, "login")?;
+    if login.is_empty() || !inert_text(login, 128, false) {
+        return None;
+    }
+    let mut out = Map::new();
+    out.insert("login".into(), Value::String(login.to_owned()));
+    if let Some(id) = map.get("id").and_then(Value::as_u64) {
+        out.insert("id".into(), json!(id));
+    }
+    for (key, max) in [
+        ("node_id", 128),
+        ("gravatar_id", 128),
+        ("type", 64),
+        ("user_view_type", 64),
+    ] {
+        if let Some(val) = string(map, key)
+            && inert_text(val, max, false)
+        {
+            out.insert(key.into(), Value::String(val.to_owned()));
+        }
+    }
+    if let Some(admin) = map.get("site_admin").and_then(Value::as_bool) {
+        out.insert("site_admin".into(), Value::Bool(admin));
+    }
+    if let Some(avatar) = string(map, "avatar_url") {
+        if !valid_github_url_with_hosts(avatar, &GITHUB_AVATAR_HOSTS, false) {
+            return None;
+        }
+        out.insert("avatar_url".into(), Value::String(avatar.to_owned()));
+    }
+    for (key, allow_template) in [
+        ("url", false),
+        ("html_url", false),
+        ("followers_url", false),
+        ("following_url", true),
+        ("gists_url", true),
+        ("starred_url", true),
+        ("subscriptions_url", false),
+        ("organizations_url", false),
+        ("repos_url", false),
+        ("events_url", true),
+        ("received_events_url", false),
+    ] {
+        if let Some(url) = string(map, key) {
+            if !valid_github_url_with_hosts(url, &[], allow_template) {
+                return None;
+            }
+            out.insert(key.into(), Value::String(url.to_owned()));
+        }
+    }
+    Some(Value::Object(out))
+}
+
+fn project_release_asset(value: &Value, include_uploader: bool) -> Option<Value> {
+    let map = value.as_object()?;
+    let name = string(map, "name")?;
+    if name.is_empty() || !inert_text(name, MAX_NAME_CHARS, false) {
+        return None;
+    }
+    let mut out = Map::new();
+    out.insert("name".into(), Value::String(name.to_owned()));
+
+    let mut has_download_url = false;
+    for key in ["browser_download_url", "download_url", "url"] {
+        match map.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(raw)) if valid_url(raw) => {
+                has_download_url = true;
+                out.insert(key.into(), Value::String(raw.clone()));
+            }
+            Some(_) => return None,
+        }
+    }
+    if !has_download_url {
+        return None;
+    }
+    if let Some(val) = map.get("size") {
+        let bytes = val.as_u64().filter(|n| *n <= MAX_ASSET_BYTES)?;
+        out.insert("size".into(), json!(bytes));
+    }
+    if let Some(val) = map.get("id") {
+        let id = val.as_u64()?;
+        out.insert("id".into(), json!(id));
+    }
+    if let Some(val) = map.get("download_count") {
+        let count = val.as_u64()?;
+        out.insert("download_count".into(), json!(count));
+    }
+    for (key, max, nullable) in [
+        ("node_id", 128, false),
+        ("label", MAX_NAME_CHARS, true),
+        ("content_type", 128, false),
+        ("state", 64, false),
+        ("created_at", 64, false),
+        ("updated_at", 64, false),
+        ("digest", 256, true),
+    ] {
+        match map.get(key) {
+            None => {}
+            Some(Value::Null) if nullable => {
+                out.insert(key.into(), Value::Null);
+            }
+            Some(Value::String(val)) if inert_text(val, max, false) => {
+                out.insert(key.into(), Value::String(val.clone()));
+            }
+            Some(_) => return None,
+        }
+    }
+    if include_uploader
+        && let Some(raw_uploader) = map.get("uploader")
+        && !raw_uploader.is_null()
+        && let Some(uploader) = project_github_user(raw_uploader)
+    {
+        out.insert("uploader".into(), uploader);
+    }
+    Some(Value::Object(out))
+}
+
+fn project_release_inner(value: &Value, include_users: bool) -> Result<Value, ProtocolError> {
     let map = value.as_object().ok_or(ProtocolError::Invalid)?;
     let url = required_text(map, "url", MAX_URL_CHARS, false)?;
     if !valid_url(&url) {
@@ -167,7 +299,189 @@ fn project_release(value: &Value) -> Result<Value, ProtocolError> {
     }
     let name = optional_text(map, "name", MAX_NAME_CHARS, false)?;
     let body = optional_text(map, "body", MAX_RELEASE_BODY_CHARS, true)?;
-    Ok(json!({"url": url, "tag_name": tag, "name": name, "body": body}))
+    let mut out = Map::new();
+    out.insert("url".into(), Value::String(url));
+    out.insert("tag_name".into(), Value::String(tag));
+    out.insert("name".into(), Value::String(name));
+    out.insert("body".into(), Value::String(body));
+
+    for key in ["html_url", "assets_url", "tarball_url", "zipball_url"] {
+        if let Some(raw) = string(map, key)
+            && valid_url(raw)
+        {
+            out.insert(key.into(), Value::String(raw.to_owned()));
+        }
+    }
+    if let Some(upload) = string(map, "upload_url")
+        && valid_github_url_with_hosts(upload, &GITHUB_UPLOAD_HOSTS, true)
+    {
+        out.insert("upload_url".into(), Value::String(upload.to_owned()));
+    }
+    if let Some(id) = map.get("id").and_then(Value::as_u64) {
+        out.insert("id".into(), json!(id));
+    }
+    for (key, max) in [
+        ("node_id", 128),
+        ("target_commitish", 128),
+        ("created_at", 64),
+        ("published_at", 64),
+    ] {
+        if let Some(val) = string(map, key)
+            && inert_text(val, max, false)
+        {
+            out.insert(key.into(), Value::String(val.to_owned()));
+        }
+    }
+    for key in ["draft", "prerelease"] {
+        if let Some(flag) = map.get(key).and_then(Value::as_bool) {
+            out.insert(key.into(), Value::Bool(flag));
+        }
+    }
+    match map.get("assets") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            if items.len() > MAX_RELEASE_ASSETS {
+                return Err(ProtocolError::Invalid);
+            }
+            let mut assets = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(asset) = project_release_asset(item, include_users) {
+                    assets.push(asset);
+                }
+            }
+            if !assets.is_empty() {
+                out.insert("assets".into(), Value::Array(assets));
+            }
+        }
+        Some(_) => return Err(ProtocolError::Invalid),
+    }
+    if include_users
+        && let Some(raw_author) = map.get("author")
+        && !raw_author.is_null()
+        && let Some(author) = project_github_user(raw_author)
+    {
+        out.insert("author".into(), author);
+    }
+    Ok(Value::Object(out))
+}
+
+pub(super) fn project_release(value: &Value) -> Result<Value, ProtocolError> {
+    project_release_inner(value, false)
+}
+
+pub(super) fn project_backend_release_for_task(value: &Value) -> Result<Value, ProtocolError> {
+    project_release_inner(value, true)
+}
+
+/// Host-only metadata extracted from a verified Wine Cask `UpdateState` frame
+/// so real `UninstallCompatibilityTool` (`steam_compatibility_tool`) tasks can
+/// resolve their confined `compatibilitytools.d` directory without exposing
+/// host paths or internal directory names to the page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BackendToolRef {
+    pub flavor: String,
+    pub display_name: String,
+    pub internal_name: Option<String>,
+    pub directory_name: Option<String>,
+    pub release_url: Option<String>,
+    pub tag_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct BackendCatalog {
+    pub releases: BTreeMap<(String, String), Value>,
+    pub installed_tools: Vec<BackendToolRef>,
+}
+
+fn leaf_dir_from_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    let leaf = trimmed.rsplit(['/', '\\']).next()?;
+    client::compat::is_valid_dir_name(leaf).then(|| leaf.to_owned())
+}
+
+/// Extract bounded, validated host-only release and installed-tool catalogs
+/// from a verified Wine Cask `UpdateState` text frame.
+pub(super) fn extract_backend_catalog(text: &str) -> Option<BackendCatalog> {
+    if text.len() > MAX_BACKEND_FRAME {
+        return None;
+    }
+    let value: Value = serde_json::from_str(text).ok()?;
+    let map = value.as_object()?;
+    if string(map, "type") != Some("UpdateState") {
+        return None;
+    }
+    let state = map.get("app_state")?.as_object()?;
+    let mut catalog = BackendCatalog::default();
+
+    if let Some(flavors) = state.get("available_flavors").and_then(Value::as_array) {
+        for item in flavors.iter().take(MAX_FLAVORS) {
+            let Some(flavor_obj) = item.as_object() else {
+                continue;
+            };
+            let Some(flavor) = string(flavor_obj, "flavor").filter(|f| valid_flavor(f)) else {
+                continue;
+            };
+            let Some(releases) = flavor_obj.get("releases").and_then(Value::as_array) else {
+                continue;
+            };
+            for raw in releases.iter().take(MAX_RELEASES_PER_FLAVOR) {
+                if catalog.releases.len() >= MAX_RELEASES_TOTAL {
+                    break;
+                }
+                if let Ok(projected) = project_backend_release_for_task(raw)
+                    && let Some(url) = projected.get("url").and_then(Value::as_str)
+                {
+                    catalog
+                        .releases
+                        .insert((flavor.to_owned(), url.to_owned()), projected);
+                }
+            }
+        }
+    }
+
+    if let Some(installed) = state
+        .get("installed_compatibility_tools")
+        .and_then(Value::as_array)
+    {
+        for item in installed.iter().take(MAX_INSTALLED) {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(flavor) = string(obj, "flavor").filter(|f| valid_flavor(f)) else {
+                continue;
+            };
+            let Some(display) = string(obj, "display_name")
+                .filter(|d| !d.is_empty() && inert_text(d, MAX_DISPLAY_CHARS, false))
+            else {
+                continue;
+            };
+            let internal_name = string(obj, "internal_name")
+                .filter(|n| client::compat::is_valid_tool_name(n))
+                .map(str::to_owned);
+            let directory_name = string(obj, "directory_name")
+                .filter(|d| client::compat::is_valid_dir_name(d))
+                .map(str::to_owned)
+                .or_else(|| string(obj, "path").and_then(leaf_dir_from_path));
+            let (release_url, tag_name) = match obj.get("github_release").and_then(Value::as_object) {
+                Some(rel) => (
+                    string(rel, "url").filter(|u| valid_url(u)).map(str::to_owned),
+                    string(rel, "tag_name")
+                        .filter(|t| !t.is_empty() && inert_text(t, MAX_NAME_CHARS, false))
+                        .map(str::to_owned),
+                ),
+                None => (None, None),
+            };
+            catalog.installed_tools.push(BackendToolRef {
+                flavor: flavor.to_owned(),
+                display_name: display.to_owned(),
+                internal_name,
+                directory_name,
+                release_url,
+                tag_name,
+            });
+        }
+    }
+    Some(catalog)
 }
 
 fn project_tool(value: &Value) -> Result<Value, ProtocolError> {
@@ -855,5 +1169,89 @@ mod tests {
                 assert_eq!(backend_frame(&bad.to_string()).err(), Some(ProtocolError::Invalid), "{state}");
             }
         }
+    }
+
+    #[test]
+    fn project_release_preserves_valid_github_assets_and_metadata_while_dropping_unsafe_assets() {
+        let mut frame = empty_state();
+        frame["app_state"]["available_flavors"] = json!([{
+            "flavor": "Luxtorpeda",
+            "releases": [{
+                "url": "https://api.github.com/repos/luxtorpeda-dev/luxtorpeda/releases/290704256",
+                "assets_url": "https://api.github.com/repos/luxtorpeda-dev/luxtorpeda/releases/290704256/assets",
+                "upload_url": "https://uploads.github.com/repos/luxtorpeda-dev/luxtorpeda/releases/290704256/assets{?name,label}",
+                "html_url": "https://github.com/luxtorpeda-dev/luxtorpeda/releases/tag/v73",
+                "id": 290704256_u64,
+                "node_id": "RE_kwDOC123",
+                "tag_name": "v73",
+                "target_commitish": "master",
+                "name": "v73",
+                "draft": false,
+                "prerelease": false,
+                "created_at": "2026-02-01T12:00:00Z",
+                "published_at": "2026-02-01T12:05:00Z",
+                "tarball_url": "https://api.github.com/repos/luxtorpeda-dev/luxtorpeda/tarball/v73",
+                "zipball_url": "https://api.github.com/repos/luxtorpeda-dev/luxtorpeda/zipball/v73",
+                "body": "Luxtorpeda v73",
+                "unknown_secret": "drop-me",
+                "assets": [
+                    {
+                        "url": "https://api.github.com/repos/luxtorpeda-dev/luxtorpeda/releases/assets/991",
+                        "id": 991_u64,
+                        "node_id": "RA_991",
+                        "name": "luxtorpeda-v73.tar.xz",
+                        "label": null,
+                        "content_type": "application/x-xz",
+                        "state": "uploaded",
+                        "size": 1_234_567_u64,
+                        "download_count": 42_u64,
+                        "created_at": "2026-02-01T12:01:00Z",
+                        "updated_at": "2026-02-01T12:02:00Z",
+                        "browser_download_url": "https://github.com/luxtorpeda-dev/luxtorpeda/releases/download/v73/luxtorpeda-v73.tar.xz",
+                        "extra_asset_field": "drop-me"
+                    },
+                    {
+                        "name": "evil.tar.xz",
+                        "browser_download_url": "https://evil.example/payload.tar.xz",
+                        "size": 100
+                    },
+                    {
+                        "name": "mixed-evil.tar.xz",
+                        "url": "https://evil.example/assets/1",
+                        "browser_download_url": "https://github.com/luxtorpeda-dev/luxtorpeda/releases/download/v73/ok.tar.xz"
+                    }
+                ]
+            }]
+        }]);
+
+        let BackendFrame::UpdateState(projected) = backend_frame(&frame.to_string()).unwrap() else {
+            panic!("expected UpdateState");
+        };
+        let rel = &projected["app_state"]["available_flavors"][0]["releases"][0];
+        assert_eq!(rel["tag_name"], "v73");
+        assert_eq!(rel["id"], 290704256_u64);
+        assert_eq!(rel["html_url"], "https://github.com/luxtorpeda-dev/luxtorpeda/releases/tag/v73");
+        assert_eq!(rel["tarball_url"], "https://api.github.com/repos/luxtorpeda-dev/luxtorpeda/tarball/v73");
+        assert_eq!(rel["upload_url"], "https://uploads.github.com/repos/luxtorpeda-dev/luxtorpeda/releases/290704256/assets{?name,label}");
+        assert!(rel.get("unknown_secret").is_none());
+
+        let assets = rel["assets"].as_array().expect("valid GitHub assets must be preserved");
+        assert_eq!(assets.len(), 1, "unsafe non-GitHub assets must be filtered out");
+        assert_eq!(assets[0]["name"], "luxtorpeda-v73.tar.xz");
+        assert_eq!(
+            assets[0]["browser_download_url"],
+            "https://github.com/luxtorpeda-dev/luxtorpeda/releases/download/v73/luxtorpeda-v73.tar.xz"
+        );
+        assert_eq!(assets[0]["size"], 1_234_567_u64);
+        assert_eq!(assets[0]["content_type"], "application/x-xz");
+        assert!(assets[0].get("extra_asset_field").is_none());
+
+        // Non-array assets field fails closed.
+        let mut bad = empty_state();
+        bad["app_state"]["available_flavors"] = json!([{
+            "flavor": "Luxtorpeda",
+            "releases": [{"url": "https://github.com/x/y/releases/tag/v1", "tag_name": "v1", "assets": "not-array"}]
+        }]);
+        assert_eq!(backend_frame(&bad.to_string()).err(), Some(ProtocolError::Invalid));
     }
 }

@@ -730,6 +730,70 @@ fn parse_remove(task: &Map<String, Value>) -> Result<CompatWriteAction, TaskPars
         (Some(Value::Object(obj)), None) | (None, Some(Value::Object(obj))) => obj,
         _ => return Err(TaskParseError::Malformed),
     };
+    if let Some(steam_tool_val) = body.get("steam_compatibility_tool") {
+        // Real Wine Cellar 0.1.7 frontend payload:
+        // { "flavor": "Luxtorpeda", "steam_compatibility_tool": { ... } }
+        if body
+            .keys()
+            .any(|k| !matches!(k.as_str(), "flavor" | "steam_compatibility_tool"))
+        {
+            return Err(TaskParseError::Malformed);
+        }
+        if let Some(flavor) = body.get("flavor") {
+            let Some(flavor_str) = flavor.as_str() else {
+                return Err(TaskParseError::Malformed);
+            };
+            if !protocol::FLAVORS.contains(&flavor_str) {
+                return Err(TaskParseError::Malformed);
+            }
+        }
+        let tool = steam_tool_val
+            .as_object()
+            .ok_or(TaskParseError::Malformed)?;
+        if tool.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "flavor"
+                    | "display_name"
+                    | "requires_restart"
+                    | "used_by_games"
+                    | "github_release"
+                    | "directory_name"
+                    | "internal_name"
+            )
+        }) {
+            return Err(TaskParseError::Malformed);
+        }
+        let display_name = tool
+            .get("display_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && protocol::inert_text(s, protocol::MAX_DISPLAY_CHARS, false))
+            .ok_or(TaskParseError::Malformed)?;
+        let internal_name = tool
+            .get("internal_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let explicit_dir = tool
+            .get("directory_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let tag_name = tool
+            .get("github_release")
+            .and_then(Value::as_object)
+            .and_then(|rel| rel.get("tag_name"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let dir_name = explicit_dir
+            .or(internal_name)
+            .or(tag_name)
+            .unwrap_or(display_name)
+            .to_owned();
+        let tool_name = internal_name.unwrap_or(display_name).to_owned();
+        return Ok(CompatWriteAction::RemoveTool {
+            tool_name,
+            dir_name,
+        });
+    }
     if body.keys().any(|k| {
         !matches!(
             k.as_str(),
@@ -753,6 +817,72 @@ fn parse_remove(task: &Map<String, Value>) -> Result<CompatWriteAction, TaskPars
         tool_name,
         dir_name,
     })
+}
+
+/// Extract Wine Cellar 0.1.7's `steam_compatibility_tool` uninstall descriptor
+/// `(flavor, display_name, release_url, tag_name)` so the host manager can
+/// map it to a verified `compatibilitytools.d` directory before planning.
+pub(super) fn parse_uninstall_tool_descriptor(
+    data: &str,
+) -> Option<(Option<String>, String, Option<String>, Option<String>)> {
+    if data.len() > protocol::MAX_CLIENT_FRAME {
+        return None;
+    }
+    let value: Value = serde_json::from_str(data).ok()?;
+    let map = value.as_object()?;
+    if map.get("type").and_then(Value::as_str) != Some("Task")
+        || map.keys().any(|k| k != "type" && k != "task")
+    {
+        return None;
+    }
+    let task = map.get("task")?.as_object()?;
+    if !matches!(
+        task.get("type").and_then(Value::as_str),
+        Some("UninstallCompatibilityTool" | "RemoveCompatibilityTool")
+    ) {
+        return None;
+    }
+    let body = task.get("uninstall")?.as_object()?;
+    let tool = body.get("steam_compatibility_tool")?.as_object()?;
+    if tool.get("directory_name").and_then(Value::as_str).is_some() {
+        return None;
+    }
+    let display_name = tool
+        .get("display_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && protocol::inert_text(s, protocol::MAX_DISPLAY_CHARS, false))?
+        .to_owned();
+    let flavor = body
+        .get("flavor")
+        .and_then(Value::as_str)
+        .or_else(|| tool.get("flavor").and_then(Value::as_str))
+        .filter(|f| protocol::FLAVORS.contains(f))
+        .map(str::to_owned);
+    let release = tool.get("github_release").and_then(Value::as_object);
+    let release_url = release
+        .and_then(|r| r.get("url"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let tag_name = release
+        .and_then(|r| r.get("tag_name"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some((flavor, display_name, release_url, tag_name))
+}
+
+/// Extract and strictly validate the `release` object from a page-originated
+/// `InstallCompatibilityTool` frame using `protocol::project_release`.
+pub(super) fn extract_install_release(data: &str) -> Option<Value> {
+    if data.len() > protocol::MAX_CLIENT_FRAME {
+        return None;
+    }
+    let value: Value = serde_json::from_str(data).ok()?;
+    let task = value.get("task")?.as_object()?;
+    if task.get("type").and_then(Value::as_str) != Some("InstallCompatibilityTool") {
+        return None;
+    }
+    let release = task.get("install")?.as_object()?.get("release")?;
+    protocol::project_release(release).ok()
 }
 
 /// Parse one page-originated Wine Cellar `Task` JSON frame into a typed
@@ -1519,9 +1649,14 @@ pub(super) fn grant_key(
     (plan.permission_method(), vec![args])
 }
 
-/// Rebuild a minimal, strictly validated backend `InstallCompatibilityTool`
-/// frame from an approved `CompatWritePlan`. Never forwards raw client JSON.
-pub(super) fn build_backend_install_task(plan: &CompatWritePlan) -> Option<String> {
+/// Rebuild a strictly validated backend `InstallCompatibilityTool` frame from
+/// an approved `CompatWritePlan` and an optional validated GitHub release
+/// projection (carrying `assets` and GitHub release metadata required by Wine
+/// Cask). Never forwards raw client JSON or non-GitHub asset URLs.
+pub(super) fn build_backend_install_task_with_release(
+    plan: &CompatWritePlan,
+    projected_release: Option<&Value>,
+) -> Option<String> {
     let CompatWriteAction::InstallTool {
         flavor,
         tag,
@@ -1532,22 +1667,47 @@ pub(super) fn build_backend_install_task(plan: &CompatWritePlan) -> Option<Strin
     else {
         return None;
     };
+    let release = if let Some(candidate) = projected_release {
+        let mut validated = protocol::project_backend_release_for_task(candidate).ok()?;
+        let obj = validated.as_object_mut()?;
+        if obj.get("url").and_then(Value::as_str) != Some(release_url.as_str())
+            || obj.get("tag_name").and_then(Value::as_str) != Some(tag.as_str())
+        {
+            return None;
+        }
+        obj.insert("url".into(), Value::String(release_url.clone()));
+        obj.insert("tag_name".into(), Value::String(tag.clone()));
+        validated
+    } else {
+        json!({
+            "url": release_url,
+            "tag_name": tag,
+        })
+    };
+    let mut install = Map::new();
+    install.insert("flavor".into(), Value::String(flavor.clone()));
+    if projected_release.is_none() || dir_name != tag {
+        install.insert("directory_name".into(), Value::String(dir_name.clone()));
+    }
+    if projected_release.is_none() || *overwrite {
+        install.insert("overwrite".into(), Value::Bool(*overwrite));
+    }
+    install.insert("release".into(), release);
     let envelope = json!({
         "type": "Task",
         "task": {
             "type": "InstallCompatibilityTool",
-            "install": {
-                "flavor": flavor,
-                "directory_name": dir_name,
-                "overwrite": overwrite,
-                "release": {
-                    "url": release_url,
-                    "tag_name": tag,
-                }
-            }
+            "install": Value::Object(install),
         }
     });
     serde_json::to_string(&envelope).ok()
+}
+
+/// Rebuild a minimal, strictly validated backend `InstallCompatibilityTool`
+/// frame from an approved `CompatWritePlan`. Never forwards raw client JSON.
+#[cfg(test)]
+pub(super) fn build_backend_install_task(plan: &CompatWritePlan) -> Option<String> {
+    build_backend_install_task_with_release(plan, None)
 }
 
 /// Build a bounded, safe host-authored Wine Cellar `Notification` JSON frame
@@ -2667,6 +2827,114 @@ mod tests {
             .expect_err("invalid tool name must fail");
         let zh_control = err_control.actionable_warning_for(i18n::Lang::SimplifiedChinese);
         assert!(notification_envelope(&zh_control).is_some());
+    }
+
+    #[test]
+    fn p05b_03_04_install_task_preserves_validated_release_assets_and_parses_steam_compat_tool_uninstall() {
+        let (_tmp, root, _compat) = setup_root();
+        let ctx = test_ctx(root, WritePolicy::PermissionGated, ActiveSession::idle());
+        let install_json = json!({
+            "type": "Task",
+            "task": {
+                "type": "InstallCompatibilityTool",
+                "install": {
+                    "flavor": "Luxtorpeda",
+                    "release": {
+                        "url": "https://api.github.com/repos/luxtorpeda-dev/luxtorpeda/releases/290704256",
+                        "tag_name": "v73",
+                        "name": "v73",
+                        "body": "Luxtorpeda v73",
+                        "html_url": "https://github.com/luxtorpeda-dev/luxtorpeda/releases/tag/v73",
+                        "assets": [
+                            {
+                                "name": "luxtorpeda-v73.tar.xz",
+                                "browser_download_url": "https://github.com/luxtorpeda-dev/luxtorpeda/releases/download/v73/luxtorpeda-v73.tar.xz",
+                                "url": "https://api.github.com/repos/luxtorpeda-dev/luxtorpeda/releases/assets/991",
+                                "size": 1_234_567_u64,
+                                "content_type": "application/x-xz"
+                            },
+                            {
+                                "name": "evil.tar.xz",
+                                "browser_download_url": "https://evil.example/evil.tar.xz"
+                            }
+                        ]
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let plan = validate_task(&ctx, &install_json).unwrap();
+        let release = extract_install_release(&install_json).expect("valid release projection");
+        let rebuilt = build_backend_install_task_with_release(&plan, Some(&release)).unwrap();
+        let parsed: Value = serde_json::from_str(&rebuilt).unwrap();
+        assert_eq!(parsed["type"], "Task");
+        assert_eq!(parsed["task"]["type"], "InstallCompatibilityTool");
+        assert_eq!(parsed["task"]["install"]["flavor"], "Luxtorpeda");
+        assert!(parsed["task"]["install"].get("directory_name").is_none());
+        assert!(parsed["task"]["install"].get("overwrite").is_none());
+        let assets = parsed["task"]["install"]["release"]["assets"].as_array().unwrap();
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0]["name"], "luxtorpeda-v73.tar.xz");
+        assert_eq!(
+            assets[0]["browser_download_url"],
+            "https://github.com/luxtorpeda-dev/luxtorpeda/releases/download/v73/luxtorpeda-v73.tar.xz"
+        );
+        assert_eq!(assets[0]["size"], 1_234_567_u64);
+
+        // Mismatched release projection is rejected fail-closed.
+        let wrong_release = json!({
+            "url": "https://api.github.com/repos/luxtorpeda-dev/luxtorpeda/releases/999",
+            "tag_name": "v99"
+        });
+        assert!(build_backend_install_task_with_release(&plan, Some(&wrong_release)).is_none());
+
+        // Real Wine Cellar 0.1.7 UninstallCompatibilityTool payload parses cleanly.
+        let wc_uninstall = json!({
+            "type": "Task",
+            "task": {
+                "type": "UninstallCompatibilityTool",
+                "uninstall": {
+                    "flavor": "ProtonGE",
+                    "steam_compatibility_tool": {
+                        "flavor": "ProtonGE",
+                        "display_name": "GE-Proton10-34",
+                        "requires_restart": false,
+                        "used_by_games": [],
+                        "github_release": null
+                    }
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_task(&wc_uninstall),
+            Ok(CompatWriteAction::RemoveTool {
+                tool_name: "GE-Proton10-34".into(),
+                dir_name: "GE-Proton10-34".into(),
+            })
+        );
+        assert_eq!(
+            parse_uninstall_tool_descriptor(&wc_uninstall),
+            Some((Some("ProtonGE".into()), "GE-Proton10-34".into(), None, None))
+        );
+
+        // Unknown extra keys on steam_compatibility_tool uninstall still fail closed.
+        let bad_uninstall = json!({
+            "type": "Task",
+            "task": {
+                "type": "UninstallCompatibilityTool",
+                "uninstall": {
+                    "flavor": "ProtonGE",
+                    "extra": true,
+                    "steam_compatibility_tool": {
+                        "display_name": "GE-Proton10-34"
+                    }
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(parse_task(&bad_uninstall), Err(TaskParseError::Malformed));
     }
 }
 

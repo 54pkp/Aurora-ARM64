@@ -662,11 +662,32 @@ function createLegacyPluginAPI(pluginName){
   });
 }
 function connect(version,name){
-  if(!alive||![1,2].includes(version)||name!==context?.name)throw new Error("Decky module identity mismatch");
-  return Object.freeze({_version:version,call,callable:method=>(...args)=>call(method,...args),
-    useQuickAccessVisible:window.DFL.useQuickAccessVisible,addEventListener:on,removeEventListener:off,toaster,routerHook,
-    openFilePicker,openFilePickerV2,fetchNoCors,getExternalResourceURL,
-    executeInTab:unavailable,injectCssIntoTab,removeCssFromTab});
+  if(!alive||![1,2].includes(version))throw new Error("Decky module identity mismatch");
+  if(name===context?.name){
+    return Object.freeze({_version:version,call,callable:method=>(...args)=>call(method,...args),
+      useQuickAccessVisible:window.DFL.useQuickAccessVisible,addEventListener:on,removeEventListener:off,toaster,routerHook,
+      openFilePicker,openFilePickerV2,fetchNoCors,getExternalResourceURL,
+      executeInTab:unavailable,injectCssIntoTab,removeCssFromTab});
+  }
+  // Steam-parity default mode (strictConsent === false) lets plugins such as
+  // LSFG-VK connect to installed peer plugins (e.g. Armada Control) via the
+  // host's call_plugin_method bridge. Strict / unbridged / legacy contexts
+  // keep rejecting foreign identities fail-closed.
+  if(context?.strictConsent!==false||typeof name!=="string"||!name||name.length>128||/[\u0000-\u001f\u007f]/.test(name))
+    throw new Error("Decky module identity mismatch");
+  const knownPlugins=Array.isArray(context?.plugins)&&context.plugins.length>0?context.plugins:null;
+  if(knownPlugins&&!knownPlugins.some(entry=>(typeof entry==="string"?entry:entry?.name)===name))
+    throw new Error("Decky module identity mismatch");
+  const callPeer=(method,...args)=>{
+    if(typeof method!=="string"||!method||method.length>128||/[\u0000-\u001f\u007f]/.test(method))
+      return Promise.reject(new Error("Invalid Decky method"));
+    return request("call_plugin_method",{plugin:name,method,args,legacy:false},"service");
+  };
+  return Object.freeze({
+    _version:version,
+    call:callPeer,
+    callable:method=>(...args)=>callPeer(method,...args),
+  });
 }
 function installStorageSync(initial){
   const storage=window.localStorage;

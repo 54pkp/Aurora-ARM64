@@ -1,5 +1,6 @@
 import * as React from "react";
 import {classes, configure, toast, useQuickAccessVisible} from "./ui/runtime.js";
+import {withSilentApiProbe} from "./services/bridge.js";
 import {GamepadButton, GamepadEvent} from "./ui/focus.js";
 import * as controls from "./ui/controls.jsx";
 import * as layers from "./ui/layers.jsx";
@@ -87,7 +88,9 @@ function patch(target, key, callback, mode) {
 }
 
 function safeFilter(filter, item) {
-  try { return !!filter(item); } catch { return false; }
+  return withSilentApiProbe(() => {
+    try { return !!filter(item); } catch { return false; }
+  });
 }
 
 const GLOBAL_STORE_NAMES = [
@@ -141,13 +144,15 @@ function createModuleFinders(baseModules) {
   }
   function findModuleChild(filter) {
     if (typeof filter !== "function") return undefined;
-    for (const mod of getModules()) {
-      try {
-        const found = filter(mod);
-        if (found) return found;
-      } catch {}
-    }
-    return undefined;
+    return withSilentApiProbe(() => {
+      for (const mod of getModules()) {
+        try {
+          const found = filter(mod);
+          if (found) return found;
+        } catch {}
+      }
+      return undefined;
+    });
   }
   return {findModule, findAllModules, findModuleByExport, findModuleExport, findModuleChild};
 }
