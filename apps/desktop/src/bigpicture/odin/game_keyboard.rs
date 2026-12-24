@@ -631,10 +631,12 @@ impl Editor {
         self.closed = true;
     }
 
-    pub(super) fn change(&mut self, status: Status) {
+    /// True when previously queued game-layer input must be retired too.
+    pub(super) fn change(&mut self, status: Status) -> bool {
         if self.status == status || self.closed && !self.submit {
-            return;
+            return false;
         }
+        let retire_input = self.osk.game_layer_back_cancels() && !self.is_steamworks_modal();
         // A prefilled draft is waiting for its first field. A protected/busy
         // field cannot inherit it even if no Active notification preceded it.
         if self.delivery_rejected && matches!(status, Status::Protected | Status::Busy) {
@@ -650,14 +652,14 @@ impl Editor {
             // redirect the draft to a replacement field or virtual keyboard.
             self.cancel();
             self.status = status;
-            return;
+            return true;
         }
         // Waiting can time out into fallback before the worker reports the
         // missing input-method global. Unsupported confirms that SAME route;
         // it is not a field change. Keep even a just-confirmed draft intact.
         if self.fallback && self.status == Status::Waiting && status == Status::Unsupported {
             self.status = status;
-            return;
+            return false;
         }
         self.wait_started = Instant::now();
         if !self.is_steamworks_modal() {
@@ -670,7 +672,14 @@ impl Editor {
             }
             self.closed |= status == Status::Lost;
         }
+        if retire_input {
+            // A Waiting/Busy/Protected frame may not have painted since the
+            // previous field. Fence even first activation, before queued raw
+            // pointer releases are presented to the new keyboard.
+            self.release_input();
+        }
         self.status = status;
+        retire_input
     }
 
     pub(super) fn label(&self) -> Option<&'static str> {
@@ -2606,12 +2615,12 @@ mod tests {
             assert!(e.draft.is_empty() && e.take_submission().is_none());
         }
         for already_submitted in [false, true] {
-            let mut e = Editor::new();
+            let mut e = Editor::for_game_layer();
             assert!(!e.try_enable_fallback(FALLBACK_WAIT_SECS, false));
             assert!(e.try_enable_fallback(FALLBACK_WAIT_SECS, true));
             assert!(e.apply_actions(&[Char('A'), Char('字')]));
             if already_submitted { assert!(e.apply_actions(&[Submit])); }
-            e.change(Status::Unsupported);
+            assert!(!e.change(Status::Unsupported)); // same fallback route, no queue retirement
             assert_eq!(e.draft, "A字");
             if !already_submitted { assert!(e.apply_actions(&[Submit])); }
             let s = e.take_submission().unwrap();

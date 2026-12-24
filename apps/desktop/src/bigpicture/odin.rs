@@ -616,6 +616,25 @@ impl Drawer {
         self.events.clear();
     }
 
+    fn change_text_status(&mut self, status: odin_layer::text::Status) {
+        if !self.editor.as_mut().is_some_and(|editor| editor.change(status)) {
+            return;
+        }
+        // receive() can observe a field transition before draw() drains a
+        // frame's queued controller/raw input. Those old confirmations and
+        // edits must not operate on the newly activated field.
+        let dismiss = |key: &Press| *key == Press::B || overlay_trigger(*key).is_some();
+        self.keys.retain(dismiss);
+        self.unbridged_presses.retain(dismiss);
+        if self.keys.is_empty() { self.pending_since = None; }
+        // The editor fenced its pointer state. Keep releases/motion so egui
+        // can retire an old hold, but not old presses, Enter or text.
+        self.events.retain(|event| super::osk::draft_escape_edge(event) || matches!(event,
+            egui::Event::PointerMoved(_) | egui::Event::PointerGone
+            | egui::Event::PointerButton { pressed: false, .. }
+            | egui::Event::Key { pressed: false, .. }));
+    }
+
     fn enqueue_press(&mut self, main: &Context, key: Press, osk_owner: impl FnOnce() -> Option<Owner>) {
         if self.closing || self.keys.len() > 16 {
             return;
@@ -997,8 +1016,8 @@ impl Drawer {
                 }
                 Ok(Message::Text(status)) => {
                     if status == odin_layer::text::Status::Protected { self.pending_commit_draft = None; }
+                    self.change_text_status(status);
                     if let Some(editor) = &mut self.editor {
-                        editor.change(status);
                         // A suspended output may never grant another frame to retire the keyboard.
                         if status == odin_layer::text::Status::Lost && editor.label().is_none() {
                             let sub = editor.take_submission();
@@ -3720,6 +3739,132 @@ mod tests {
                 assert_eq!(root.focus_arbitrator.routing_target(), InputRoutingTarget::RunningGame);
             }
         }
+    }
+
+    #[test]
+    fn g11_field_activation_does_not_replay_queued_input_from_old_field() {
+        use crate::odin_layer::text::Status;
+        use super::super::osk_prefs::{OskInputLanguage, OskPreferences, OskThemePreset};
+        use super::super::steam_skin_switch::ActiveSkin;
+
+        let enter = || egui::Event::Key {
+            key: egui::Key::Enter, physical_key: None, pressed: true,
+            repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: Pos2::new(600.0, 500.0), button: egui::PointerButton::Primary,
+            pressed, modifiers: egui::Modifiers::NONE,
+        };
+        for skin in ActiveSkin::ALL {
+            for floating in [false, true] {
+                for transient in [None, Some(Status::Waiting), Some(Status::Busy), Some(Status::Protected)] {
+                    let mut drawer = if floating {
+                        test_steamworks_drawer(SteamworksTextInputRequest {
+                            app_id: 77, token: "g11-queue-fixture".into(), pid: 67,
+                            request_id: 816, floating: true, password: false, multiline: false,
+                            description: String::new(), char_max: 32, existing_text: String::new(), rect: None,
+                        })
+                    } else {
+                        test_drawer(Some(game_keyboard::Editor::with_recovered_draft("Review me".into())))
+                    };
+                    drawer.mapped = true;
+                    if let Some(status) = transient {
+                        drawer.change_text_status(Status::Active);
+                        drawer.keys.extend([Press::A, Press::Rt]);
+                        drawer.events.push(enter());
+                        drawer.change_text_status(status);
+                        assert!(drawer.keys.is_empty() && drawer.events.is_empty());
+                    }
+                    // Queue arrives while not editable; no intermediate frame
+                    // is drawn before the worker announces the next activation.
+                    drawer.keys.extend([Press::A, Press::Rt]);
+                    drawer.unbridged_presses.push(Press::Rt);
+                    drawer.pending_since = Some(Instant::now());
+                    drawer.events.extend([enter(), egui::Event::Text("old".into()), pointer(true), pointer(false)]);
+                    drawer.change_text_status(Status::Active);
+                    assert!(drawer.keys.is_empty() && drawer.unbridged_presses.is_empty());
+                    assert!(drawer.pending_since.is_none());
+                    assert_eq!(drawer.events, vec![pointer(false)]);
+
+                    let ctx = Context::default();
+                    ctx.data_mut(|data| {
+                        data.insert_temp(egui::Id::unique("aurora_active_skin"), skin);
+                        data.insert_temp(egui::Id::unique("aurora_osk_prefs"), OskPreferences {
+                            enabled_languages: vec![OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin],
+                            theme: OskThemePreset::SteamDeckDefault, key_hover_haptics: false,
+                            ..Default::default()
+                        });
+                    });
+                    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(screen), time: Some(1.0), focused: true,
+                        events: std::mem::take(&mut drawer.events), ..Default::default()
+                    };
+                    raw.viewports.entry(ViewportId::ROOT).or_default().focused = Some(true);
+                    ctx.run_ui(raw, |ui| {
+                        drawer.editor.as_mut().unwrap().frame(
+                            ui, screen, 1.0, &ui::Theme::default(), 1.0, &mut drawer.keys,
+                        );
+                    }).textures_delta.clear();
+                    assert_eq!(drawer.editor.as_ref().unwrap().label(), Some("text-ready"));
+                    assert!(drawer.editor.as_mut().unwrap().take_submission().is_none());
+
+                    // Duplicate notifications are not a new field. Keep fresh
+                    // inputs and still let a real Back retire them without sending.
+                    drawer.keys.push(Press::Rt);
+                    drawer.events.push(enter());
+                    drawer.change_text_status(Status::Active);
+                    assert_eq!(drawer.keys, vec![Press::Rt]);
+                    assert_eq!(drawer.events, vec![enter()]);
+                    let DrawerEdge::Retired(reply) = drawer.route_edge(Press::B) else {
+                        panic!("Back did not retire the reactivated field");
+                    };
+                    assert_eq!(reply.is_some(), floating);
+                    if let Some(reply) = reply {
+                        assert_eq!(reply.key.request_id, 816);
+                        assert!(reply.floating && !reply.submitted && reply.text.is_empty());
+                    }
+                    assert!(drawer.keys.is_empty() && drawer.events.is_empty());
+                    assert!(!drawer.commit_waiting && drawer.pending_commit_draft.is_none());
+                }
+            }
+        }
+
+        // In case a dismissal was queued rather than routed synchronously,
+        // activation must not swallow it while discarding older edits.
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true,
+            repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        let mut waiting = test_drawer(Some(game_keyboard::Editor::for_game_layer()));
+        waiting.mapped = true;
+        waiting.keys.extend([Press::A, Press::B, Press::Rt]);
+        waiting.unbridged_presses.extend([Press::A, Press::B]);
+        waiting.events.extend([enter(), escape.clone()]);
+        waiting.change_text_status(Status::Active);
+        assert_eq!(waiting.keys, vec![Press::B]);
+        assert_eq!(waiting.unbridged_presses, vec![Press::B]);
+        assert_eq!(waiting.events, vec![escape]);
+        assert!(matches!(waiting.route_edge(Press::B), DrawerEdge::Retired(None)));
+
+        // Callback-only modal remains its own editable owner despite the
+        // underlying game's text-method negotiation.
+        let mut modal = test_steamworks_drawer(SteamworksTextInputRequest {
+            app_id: 77, token: "g11-queue-modal".into(), pid: 67, request_id: 817,
+            floating: false, password: false, multiline: false, description: String::new(),
+            char_max: 32, existing_text: String::new(), rect: None,
+        });
+        modal.mapped = true;
+        modal.keys.push(Press::Rt);
+        modal.events.push(enter());
+        modal.change_text_status(Status::Unsupported);
+        assert_eq!(modal.keys, vec![Press::Rt]);
+        assert_eq!(modal.events, vec![enter()]);
+        let DrawerEdge::Retired(Some(reply)) = modal.route_edge(Press::B) else {
+            panic!("modal Back was lost");
+        };
+        assert_eq!(reply.key.request_id, 817);
+        assert!(!reply.submitted && reply.text.is_empty());
     }
 
     #[test]
