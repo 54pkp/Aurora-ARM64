@@ -10,7 +10,7 @@
 
 面向 **AYN Odin 3 和 Armada Linux** 的独立游戏模式：登录、选游戏、启动、呼出游戏内菜单和休眠恢复。主界面使用 Rust 和 egui；游戏优先走原生 Wayland，按需使用 Xwayland、FEX、Wine 或 Proton。
 
-**开发预览 · 2026-12-24 10:24（北京时间）** · [最新进展](#最新进展) · [整体进度](#整体进度) · [1:1 验收](#steam-官方游戏模式-11-验收表) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
+**开发预览 · 2026-12-24 10:52（北京时间）** · [最新进展](#最新进展) · [整体进度](#整体进度) · [1:1 验收](#steam-官方游戏模式-11-验收表) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
 
 ## 最新进展
 
