@@ -446,10 +446,8 @@ fn draw_context_menu_modal(
     let flat_bounds = Rect::from_min_max(
         pos2(screen.left(), screen.top() + super::chrome::header_height(screen, page_scale)), screen.max,
     );
-    let flat = external_title.then(|| FlatContextList {
-        width: confirm_card_width(flat_bounds, s),
-        ..FlatContextList::new(flat_bounds, s)
-    });
+    // QA44 D01 uses the shared 280px launcher list, not the review card width.
+    let flat = external_title.then(|| FlatContextList::new(flat_bounds, s));
     let row_h = flat.map_or_else(|| modal_button_height(s), |list| list.row_h);
     let header_h = if external_title { 0.0 } else { 52.0 * s };
     let pad_y = if external_title { 0.0 } else { 8.0 * s };
@@ -1739,8 +1737,8 @@ mod tests {
         };
         let (old, old_row, idle, old_cancel) = draw(1.8, false);
         let (native, native_row, selected, native_cancel) = draw(1.9, true);
-        assert!((old.width() - CONFIRM_CARD_WIDTH * 1.8).abs() < 0.01);
-        assert!((native.width() - CONFIRM_CARD_WIDTH * 1.9).abs() < 0.01);
+        assert!((old.width() - 280.0 * 1.8).abs() < 0.01);
+        assert!((native.width() - 280.0 * 1.9).abs() < 0.01);
         assert!((old_row.height() - 86.4).abs() < 0.01);
         assert!((native_row.height() - 91.2).abs() < 0.01);
         assert!(old_cancel && native_cancel);
@@ -1849,7 +1847,7 @@ mod tests {
             assert_eq!(focus.current, Some(power_row_id(PowerAction::Sleep)));
             assert!(!focus.exists(menu_id("restart-steam")));
             let initial = ui.ctx().read_response(power_row_id(PowerAction::Sleep)).unwrap().rect;
-            assert!((initial.width() - CONFIRM_CARD_WIDTH * 1.9).abs() < 1e-3);
+            assert!((initial.width() - 280.0 * 1.9).abs() < 1e-3);
             assert!((initial.height() - 91.2).abs() < 1e-3);
             let restart = ui.ctx().read_response(power_row_id(PowerAction::Restart)).unwrap().rect;
             let change = ui.ctx().read_response(menu_id("signout")).unwrap().rect;
@@ -1857,7 +1855,7 @@ mod tests {
         });
         out.textures_delta.clear();
         assert_eq!(flat_shapes(&out).iter().filter(|shape| matches!(shape, egui::Shape::Rect(rect)
-            if rect.fill == Color32::BLACK && (rect.rect.width() - CONFIRM_CARD_WIDTH * 1.9).abs() < 1e-3
+            if rect.fill == Color32::BLACK && (rect.rect.width() - 280.0 * 1.9).abs() < 1e-3
                 && (rect.rect.height() - 3.8).abs() < 1e-3)).count(), 2);
     }
 
@@ -1881,7 +1879,8 @@ mod tests {
             assert!(!focus.exists(menu_id("exit-big-picture")));
             assert!(!focus.exists(menu_id("restart-steam")));
             let row = ui.ctx().read_response(power_row_id(PowerAction::Sleep)).unwrap().rect;
-            assert!((row.width() - CONFIRM_CARD_WIDTH * 1.8).abs() < 1e-3);
+            assert!((row.width() - 280.0 * 1.8).abs() < 1e-3);
+            assert!((row.center().x - viewport.center().x).abs() < 0.5);
             assert!((row.height() - 86.4).abs() < 1e-3);
         });
         out.textures_delta.clear();
@@ -1944,7 +1943,7 @@ mod tests {
             let list = FlatContextList::new(bounds, 1.9);
             let expected = list.centered(bounds, list.body_height(build_power_modal_rows(&model).len(), 2));
             assert!((first.top() - expected.top()).abs() < 0.5, "actual first row: {first:?}");
-            assert!((first.width() - CONFIRM_CARD_WIDTH * 1.9).abs() < 1e-3);
+            assert!((first.width() - 280.0 * 1.9).abs() < 1e-3);
         });
         out.textures_delta.clear();
         assert_finite(&flat_shapes(&out));
