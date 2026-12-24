@@ -415,9 +415,12 @@ struct ReviewedWrite {
 }
 
 impl ReviewedWrite {
+    fn matches_subject(&self, id: u64, identity: Option<&BackendIdentity>) -> bool {
+        self.handle_id == id && identity == Some(&self.identity) && Instant::now() < self.until
+    }
+
     fn matches(&self, id: u64, identity: Option<&BackendIdentity>, key: &(&'static str, Vec<Value>)) -> bool {
-        self.handle_id == id && identity == Some(&self.identity)
-            && Instant::now() < self.until && &self.key == key
+        self.matches_subject(id, identity) && &self.key == key
     }
 }
 
@@ -993,15 +996,45 @@ impl Manager {
             let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
             return;
         }
-        let Some(ctx) = reviewed.as_ref().map(|r| r.fresh.clone()).or_else(|| self.config.write_context.clone()) else {
+        // A page Task cannot use the host's planning snapshot as an oracle
+        // about other games, installed tools or local paths. First require a
+        // fresh native receipt and exact request-only arguments. Parsing does
+        // not validate the local target or authorize a mutation.
+        let Some(reviewed) = reviewed.filter(|r| r.matches_subject(id, self.last_identity.as_ref())) else {
             let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
             return;
         };
+        let BridgeMode::Declared(declaration) = self.config.mode else {
+            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+            return;
+        };
+        let Ok(action) = wine_cellar::parse_task(&data) else {
+            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+            return;
+        };
+        // This object supplies the request key only; never execute it. A
+        // spelling that would need host-dependent normalization is denied
+        // unless the exact request and validated plan both match the review.
+        let request_only = client::compat::CompatWritePlan {
+            action, confined_path: None, fallback_notice: None,
+        };
+        let raw_key = wine_cellar::grant_key(declaration, &request_only);
+        if !reviewed.matches(id, self.last_identity.as_ref(), &raw_key) {
+            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+            return;
+        }
+        let ctx = reviewed.fresh.clone();
         let planned = tokio::task::spawn_blocking(move || wine_cellar::validate_task(&ctx, &data))
             .await
             .unwrap_or(Err(TaskValidationError::Policy(
                 CompatWriteError::UnverifiedCompatRoot,
             )));
+        // Planning is blocking I/O; do not classify its result against an
+        // expired receipt or a closed view.
+        if !reviewed.matches(id, self.last_identity.as_ref(), &raw_key) || self.events.is_closed() {
+            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+            return;
+        }
         let plan = match planned {
             Ok(plan) => plan,
             Err(TaskValidationError::Parse(TaskParseError::Oversize)) => {
@@ -1009,7 +1042,6 @@ impl Manager {
                 return;
             }
             Err(TaskValidationError::Parse(_)) => {
-                self.send_page_notice(id, "Unsupported or invalid Wine Cellar write request.").await;
                 let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
                 return;
             }
@@ -1017,32 +1049,22 @@ impl Manager {
                 let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
                 return;
             }
-            Err(TaskValidationError::Policy(CompatWriteError::MissingTool(notice))) => {
-                self.send_page_notice(id, &notice.message).await;
+            Err(TaskValidationError::Policy(CompatWriteError::MissingTool(_))) => {
+                // Do not return fallback settings to a plugin from a failed plan.
                 let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
                 return;
             }
-            Err(TaskValidationError::Policy(err)) => {
-                self.send_page_notice(id, &err.to_string()).await;
+            Err(TaskValidationError::Policy(_)) => {
                 let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
                 return;
             }
         };
 
-        let BridgeMode::Declared(declaration) = self.config.mode else {
-            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
-            return;
-        };
         let key = wine_cellar::grant_key(declaration, &plan);
-        let Some(reviewed) = reviewed.filter(|r| r.matches(id, self.last_identity.as_ref(), &key)) else {
-            self.send_page_notice(
-                id,
-                &format!("Explicit per-operation permission required: {}", plan.disclosure()),
-            )
-            .await;
+        if !reviewed.matches(id, self.last_identity.as_ref(), &key) {
             let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
             return;
-        };
+        }
 
         // Re-verify backend identity before executing any approved mutation.
         match verify_backend(&self.config, Some(&reviewed.identity)).await {
@@ -2143,12 +2165,6 @@ mod tests {
 
             manager.command(super::BridgeCommand::Send { id: 1, data: request.clone() }).await;
 
-            if policy == WritePolicy::PermissionGated {
-                assert!(matches!(out.try_recv(), Ok(BridgeOutput::Page(notice))
-                    if notice["id"] == 1
-                        && notice["data"].as_str().is_some_and(|data|
-                            data.contains("Explicit per-operation permission required"))));
-            }
             assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))));
             assert!(matches!(out.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
             assert!(matches!(forwarded.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
@@ -2157,7 +2173,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn permission_gated_writes_reject_ungranted_active_missing_and_traversal_tasks() {
+    async fn mismatched_write_receipts_do_not_disclose_host_validation() {
+        let identity = super::BackendIdentity::fixture(2000, 4242);
+        let ctx = CompatWriteContext {
+            policy: WritePolicy::PermissionGated,
+            steam_root: None,
+            installed: vec![],
+            global_default: None,
+            per_app: BTreeMap::new(),
+            active: ActiveSession::idle(),
+        };
+        let request = json!({"type": "Task", "task": {
+            "type": "SelectAppCompatibilityTool", "appid": 42, "tool": "Missing-Tool",
+        }}).to_string();
+        // Missing tool would reveal host validation in the former handler.
+        // Every receipt is deliberately invalid; no peer or mutation is reached.
+        for (handle_id, peer_identity, until) in [
+            (2, identity.clone(), Instant::now() + super::REVIEW),
+            (1, super::BackendIdentity::fixture(2000, 4243), Instant::now() + super::REVIEW),
+            (1, identity.clone(), Instant::now()),
+            (1, identity.clone(), Instant::now() + super::REVIEW),
+        ] {
+            let (mut manager, mut out) =
+                test_manager(WritePolicy::PermissionGated, Some(ctx.clone()));
+            manager.last_identity = Some(identity.clone());
+            let (peer, mut forwarded) = mpsc::channel(1);
+            manager.senders.insert(1, peer);
+            let receipt = super::ReviewedWrite {
+                handle_id, identity: peer_identity, until,
+                key: ("unrelated", vec![]), fresh: ctx.clone(),
+            };
+            manager.handle_write_task(1, request.clone(), Some(receipt)).await;
+            assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))));
+            assert!(matches!(out.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+            assert!(matches!(forwarded.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_gated_without_receipt_does_not_disclose_host_validation() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("steam");
         let compat = root.join("compatibilitytools.d");
@@ -2183,7 +2237,7 @@ mod tests {
             },
         ];
 
-        // 1. Missing tool surfaces a clear fallback notification + ToolsUnavailable.
+        // 1. No native write receipt: even a missing-tool probe gets only denial.
         let idle_ctx = CompatWriteContext {
             policy: WritePolicy::PermissionGated,
             steam_root: Some(root.clone()),
@@ -2203,15 +2257,8 @@ mod tests {
                 .to_string(),
             )
             .await;
-        let Some(BridgeOutput::Page(notice)) = out.recv().await else {
-            panic!("expected fallback notice page frame");
-        };
-        let msg = notice["data"].as_str().unwrap();
-        assert!(msg.contains("Missing-Tool") && msg.contains("proton-experimental-arm64"), "{msg}");
-        assert!(matches!(
-            out.recv().await,
-            Some(BridgeOutput::Status(BridgeStatus::ToolsUnavailable))
-        ));
+        assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))));
+        assert!(matches!(out.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
 
         // 2. Valid operation without an explicit per-operation grant hits ReadOnlyRejected.
         manager
@@ -2227,17 +2274,11 @@ mod tests {
                 .to_string(),
             )
             .await;
-        let Some(BridgeOutput::Page(perm_notice)) = out.recv().await else {
-            panic!("expected permission-required notice");
-        };
-        assert!(perm_notice["data"].as_str().unwrap().contains("Explicit per-operation permission required"));
-        assert!(matches!(
-            out.recv().await,
-            Some(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))
-        ));
+        assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))));
+        assert!(matches!(out.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
         assert!(tool_dir.is_dir(), "ungranted remove must not delete tool");
 
-        // 3. Active tool cannot be removed even with write mode enabled.
+        // 3. Active-tool probes also get the same denial, no activity disclosure.
         let mut active = ActiveSession::idle();
         active.add_active_tool_name("GE-Proton10-34");
         let active_ctx = CompatWriteContext { active, ..idle_ctx };
@@ -2256,14 +2297,8 @@ mod tests {
                 .to_string(),
             )
             .await;
-        let Some(BridgeOutput::Page(active_notice)) = active_out.recv().await else {
-            panic!("expected active-tool notice");
-        };
-        assert!(active_notice["data"].as_str().unwrap().contains("currently in use"));
-        assert!(matches!(
-            active_out.recv().await,
-            Some(BridgeOutput::Status(BridgeStatus::MessageRejected))
-        ));
+        assert!(matches!(active_out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))));
+        assert!(matches!(active_out.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
         assert!(tool_dir.is_dir(), "active tool must remain intact");
     }
 
