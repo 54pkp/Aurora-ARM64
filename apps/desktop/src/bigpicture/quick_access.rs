@@ -403,6 +403,8 @@ struct PendingInput {
     dir: Option<Dir>,
     press: bool,
     block_activate: bool,
+    // Back retired the preset, but its input drain and paint still belong to it.
+    preset_back: bool,
     // Focus-only handoff after changing tabs; never carry the A press.
     enter_decky_body: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -858,6 +860,10 @@ impl QuickAccess {
         }
     }
 
+    fn preset_owns_input(&self) -> bool {
+        self.perf_profile.preset_preview.is_open() || self.pending.preset_back
+    }
+
     pub fn input(&mut self, presses: &[(Press, bool)], now: f64) {
         if self.closing.is_some() {
             return;
@@ -879,20 +885,23 @@ impl QuickAccess {
             // each edge separately; an A after B must not reach the shelf.
             return;
         }
-        // The centered preset preview owns its own input. A following B in
-        // the same drain must not close the QAM or activate its old focus item.
-        if self.perf_profile.preset_preview.is_open() {
-            self.pending = PendingInput::default();
+        // Odin delivers one edge per call before paint. Retain the preview's
+        // ownership after Back so an already buffered edge cannot reach QAM.
+        if self.preset_owns_input() {
+            if !self.pending.preset_back {
+                self.pending = PendingInput::default();
+            }
             for &(press, _) in presses {
                 match press {
                     Press::QuickAccess => {
                         self.close(now);
                         break;
                     }
+                    _ if self.pending.preset_back => {}
                     Press::B => {
                         self.perf_profile.preset_preview.dismiss();
                         self.block_navigation_activation();
-                        break;
+                        self.pending.preset_back = true;
                     }
                     press => self.perf_profile.preset_preview.input(press),
                 }
@@ -1193,22 +1202,52 @@ fn qam_close_settle_delay(retired_this_frame: bool, layer: bool) -> Option<Durat
 
 #[test]
 fn preset_preview_back_leaves_drawer_and_blocks_same_drain_confirm() {
-    let mut drawer = QuickAccess::new(1.0, Section::Performance);
-    drawer.steam_mode = true;
-    let row = qa_id("perf-armada-profile");
-    drawer.sections[Section::Performance.index()].focus.current = Some(row);
-    drawer.sections[Section::Performance.index()].scroll.pos = 116.0;
-    drawer.perf_profile.preset_preview.open(1);
-    drawer.input(&[(Press::Move(Dir::Down), false), (Press::A, false), (Press::Rb, false)], 2.0);
-    assert!(drawer.perf_profile.preset_preview.is_open());
-    assert_eq!(drawer.section, Section::Performance);
-    assert!(drawer.pending.dir.is_none() && !drawer.pending.press);
-    drawer.input(&[(Press::B, false)], 2.1);
-    drawer.input(&[(Press::A, false)], 2.1);
-    assert!(!drawer.perf_profile.preset_preview.is_open());
-    assert!(drawer.closing.is_none() && !drawer.pending.press);
-    assert_eq!(drawer.active_focus().current, Some(row));
-    assert_eq!(drawer.sections[Section::Performance.index()].scroll.pos, 116.0);
+    for split in [false, true] {
+        let mut drawer = QuickAccess::new(1.0, Section::Performance);
+        drawer.steam_mode = true;
+        let row = qa_id("perf-armada-profile");
+        drawer.sections[Section::Performance.index()].focus.current = Some(row);
+        drawer.sections[Section::Performance.index()].scroll.pos = 116.0;
+        drawer.perf_profile.preset_preview.open(1);
+        drawer.input(&[(Press::Move(Dir::Down), false), (Press::A, false), (Press::Rb, false)], 2.0);
+        assert!(drawer.perf_profile.preset_preview.is_open());
+        assert_eq!(drawer.section, Section::Performance);
+        assert!(drawer.pending.dir.is_none() && !drawer.pending.press);
+        let edges = [(Press::B, true), (Press::B, false), (Press::A, false),
+            (Press::Move(Dir::Right), false), (Press::Rb, false)];
+        if split {
+            for edge in edges { drawer.input(&[edge], 2.1); }
+        } else {
+            drawer.input(&edges, 2.1);
+        }
+        assert!(!drawer.perf_profile.preset_preview.is_open());
+        assert!(drawer.preset_owns_input(), "the dismissal paint must remain inert");
+        assert!(drawer.closing.is_none() && !drawer.pending.press && drawer.pending.dir.is_none());
+        assert_eq!(drawer.section, Section::Performance);
+        assert_eq!(drawer.active_focus().current, Some(row));
+        assert_eq!(drawer.sections[Section::Performance.index()].scroll.pos, 116.0);
+        assert!(std::mem::take(&mut drawer.pending).preset_back);
+        assert!(!drawer.preset_owns_input());
+        drawer.input(&[(Press::B, false)], 2.2);
+        assert!(drawer.closing.is_some(), "a fresh Back still closes QAM");
+    }
+}
+
+#[test]
+fn preset_preview_return_keeps_the_dedicated_quick_access_close() {
+    let edges = [(Press::B, false), (Press::QuickAccess, false)];
+    for split in [false, true] {
+        let mut drawer = QuickAccess::new(1.0, Section::Performance);
+        drawer.steam_mode = true;
+        drawer.perf_profile.preset_preview.open(1);
+        if split {
+            for edge in edges { drawer.input(&[edge], 2.1); }
+        } else {
+            drawer.input(&edges, 2.1);
+        }
+        assert!(drawer.closing.is_some());
+        assert!(!drawer.preset_owns_input());
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1326,15 +1365,15 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if !allow_preset_preview {
         drawer.perf_profile.preset_preview.dismiss();
     }
-    let preset_preview_open = drawer.perf_profile.preset_preview.is_open();
-    if outside && !preset_preview_open && drawer.dismiss_outside(now, focused, editing) {
+    let preset_owns_frame = drawer.preset_owns_input();
+    if outside && !preset_owns_frame && drawer.dismiss_outside(now, focused, editing) {
         if let Some(cue) = drawer.pending_sound.take() {
             play_sound(bp, f, cue);
         }
         ui.ctx().request_repaint();
     }
     let active = focused && !std::mem::take(&mut drawer.protect_decky) && !editing
-        && drawer.closing.is_none() && !preset_preview_open;
+        && drawer.closing.is_none() && !preset_owns_frame;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let active = if !drawer.help_active && drawer.section == Section::System {
         if !bp.in_game() { drawer.system_focus(focused); }
@@ -1362,6 +1401,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         &mut drawer.sections[active_section.index()]
     };
     let input = std::mem::take(&mut drawer.pending);
+    if input.preset_back {
+        ui.ctx().request_repaint();
+    }
     #[cfg(target_os = "linux")]
     let decky_subpage = !help_active && active_section == Section::Decky && drawer.decky.in_subpage();
     #[cfg(not(target_os = "linux"))]
