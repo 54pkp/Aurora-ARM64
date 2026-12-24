@@ -1,8 +1,7 @@
 //! Steam-compatible server browser Favorites & History persistence
 //! (`userdata/<account_id>/7/remote/serverbrowser_hist.vdf`).
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
@@ -71,10 +70,11 @@ fn parse_entry_list(obj: &vdf::Obj) -> Vec<SavedServer> {
 
 /// Parse a `serverbrowser_hist.vdf` text document.
 pub fn parse_vdf(text: &str) -> std::result::Result<ServerBrowserLists, vdf::Error> {
-    if text.trim().is_empty() {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if body.trim().is_empty() {
         return Ok(ServerBrowserLists::default());
     }
-    let root = vdf::parse(text)?;
+    let root = vdf::parse(body)?;
     let filters = root.obj("Filters").unwrap_or(&root);
     let favorites = filters.obj("Favorites").map(parse_entry_list).unwrap_or_default();
     let history = filters.obj("History").map(parse_entry_list).unwrap_or_default();
@@ -96,9 +96,17 @@ fn encode_entry_list(items: &[SavedServer]) -> vdf::Obj {
 }
 
 /// Serialize `lists` back into a `serverbrowser_hist.vdf` string, preserving any
-/// sibling keys inside `"Filters"` from `existing_text`.
+/// sibling keys inside `"Filters"` (and any top-level sibling sections or UTF-8 BOM)
+/// from `existing_text`.
 pub fn write_vdf(lists: &ServerBrowserLists, existing_text: Option<&str>) -> String {
-    let mut existing_root = existing_text
+    let (bom, existing_body) = match existing_text {
+        Some(t) => match t.strip_prefix('\u{feff}') {
+            Some(rest) => ("\u{feff}", Some(rest)),
+            None => ("", Some(t)),
+        },
+        None => ("", None),
+    };
+    let mut existing_root = existing_body
         .and_then(|t| vdf::parse(t).ok())
         .unwrap_or_default();
     let mut filters = existing_root.obj("Filters").cloned().unwrap_or_default();
@@ -113,7 +121,7 @@ pub fn write_vdf(lists: &ServerBrowserLists, existing_text: Option<&str>) -> Str
         .0
         .retain(|(k, _)| !k.eq_ignore_ascii_case("Filters"));
     let root = existing_root.with_obj("Filters", filters);
-    vdf::write(&root)
+    format!("{bom}{}", vdf::write(&root))
 }
 
 fn read_history(path: &Path) -> std::io::Result<Option<String>> {
@@ -122,7 +130,7 @@ fn read_history(path: &Path) -> std::io::Result<Option<String>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if crate::is_symlink_or_reparse(&meta) || !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "refusing non-regular or symlinked serverbrowser_hist.vdf",
@@ -145,6 +153,62 @@ pub fn load_lists(steam_root: &Path, account_id: u32) -> ServerBrowserLists {
     load_lists_strict(steam_root, account_id).unwrap_or_default()
 }
 
+fn verify_siblings_preserved(existing_text: Option<&str>, serialized: &str) -> std::io::Result<()> {
+    let Some(existing_raw) = existing_text else {
+        return Ok(());
+    };
+    let existing_body = existing_raw.strip_prefix('\u{feff}').unwrap_or(existing_raw);
+    if existing_body.trim().is_empty() {
+        return Ok(());
+    }
+    let before = vdf::parse(existing_body)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid existing serverbrowser_hist.vdf"))?;
+    let after = vdf::parse(serialized.strip_prefix('\u{feff}').unwrap_or(serialized))
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "generated invalid serverbrowser_hist.vdf"))?;
+
+    let before_top: Vec<_> = before
+        .0
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("Filters"))
+        .collect();
+    let after_top: Vec<_> = after
+        .0
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("Filters"))
+        .collect();
+    if before_top != after_top {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "serverbrowser_hist.vdf edit would drop top-level sibling sections",
+        ));
+    }
+    if let Some(before_filters) = before.obj("Filters") {
+        let Some(after_filters) = after.obj("Filters") else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "serverbrowser_hist.vdf missing Filters section",
+            ));
+        };
+        let before_sibs: Vec<_> = before_filters
+            .0
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("Favorites") && !k.eq_ignore_ascii_case("History"))
+            .collect();
+        let after_sibs: Vec<_> = after_filters
+            .0
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("Favorites") && !k.eq_ignore_ascii_case("History"))
+            .collect();
+        if before_sibs != after_sibs {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "serverbrowser_hist.vdf edit would alter sibling Filters keys",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Persist `serverbrowser_hist.vdf` atomically, refusing symlink targets.
 pub fn save_lists(steam_root: &Path, account_id: u32, lists: &ServerBrowserLists) -> std::io::Result<()> {
     let path = history_path(steam_root, account_id);
@@ -161,37 +225,8 @@ pub fn save_lists(steam_root: &Path, account_id: u32, lists: &ServerBrowserLists
     };
     fs::create_dir_all(dir)?;
     let content = write_vdf(lists, existing.as_deref());
-
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = dir.join(format!(
-        ".serverbrowser_hist-{}-{nanos}.tmp",
-        std::process::id()
-    ));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = opts.open(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    verify_siblings_preserved(existing.as_deref(), &content)?;
+    crate::steam_settings::write_text_vdf_atomic(&path, &content)
 }
 
 /// Insert or update a server in Favorites, avoiding duplicate addresses.
@@ -375,6 +410,54 @@ mod tests {
 
         let (ip, port) = parse_ipv4_port("192.0.2.15:27015").unwrap();
         assert_eq!(format_ipv4_port(ip, port), "192.0.2.15:27015");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_lists_preserves_utf8_bom_sibling_sections_and_leaves_zero_temp_files() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sir-servers-bom-{}-{stamp}", std::process::id()));
+        let path = history_path(&dir, 99);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        let initial = concat!(
+            "\u{feff}",
+            "\"UnrelatedRoot\"\n{\n\t\"KeepRootKey\"\t\t\"root-val\"\n}\n",
+            "\"Filters\"\n{\n\t\"CustomFilterKey\"\t\t\"keep-sibling\"\n\t\"Favorites\"\n\t{\n\t}\n}\n",
+        );
+        fs::write(&path, initial).unwrap();
+
+        add_favorite(
+            &dir,
+            99,
+            SavedServer {
+                addr: "198.51.100.77:27015".into(),
+                name: "Aurora Server \"Alpha\"".into(),
+                app_id: 730,
+                game_dir: "csgo".into(),
+                last_played: 12345,
+            },
+        )
+        .unwrap();
+
+        let persisted = fs::read_to_string(&path).unwrap();
+        assert!(persisted.starts_with('\u{feff}'), "UTF-8 BOM must be preserved");
+        assert!(persisted.contains("\"KeepRootKey\"\t\t\"root-val\""));
+        assert!(persisted.contains("\"CustomFilterKey\"\t\t\"keep-sibling\""));
+        let loaded = load_lists(&dir, 99);
+        assert_eq!(loaded.favorites.len(), 1);
+        assert_eq!(loaded.favorites[0].name, "Aurora Server \"Alpha\"");
+
+        // Zero temp files left behind in remote/ directory.
+        let names: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("serverbrowser_hist.vdf")]);
 
         let _ = fs::remove_dir_all(&dir);
     }

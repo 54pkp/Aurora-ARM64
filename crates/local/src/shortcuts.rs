@@ -19,7 +19,17 @@ fn read_shortcut_vdf(path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     let file = std::fs::File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() { return None; }
+    let file_meta = file.metadata().ok()?;
+    if !file_meta.is_file() || crate::is_symlink_or_reparse(&file_meta) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (file_meta.dev(), file_meta.ino()) != (meta.dev(), meta.ino()) {
+            return None;
+        }
+    }
     let mut bytes = Vec::new();
     file.take(MAX_SHORTCUT_VDF_BYTES + 1).read_to_end(&mut bytes).ok()?;
     ((bytes.len() as u64) <= MAX_SHORTCUT_VDF_BYTES).then_some(bytes)
@@ -814,13 +824,24 @@ fn parse_raw(data: &[u8]) -> Vec<Shortcut> {
             // The VDF reader already matches key names case-insensitively.
             let (exe, inline) = split_exe(o.str("Exe")?)?;
             // spawn_non_steam strips edge double quotes. Refuse an ambiguous
-            // filename rather than opening a different executable at launch.
-            if exe.starts_with('"') || exe.ends_with('"') {
+            // filename or control-corrupted payload rather than opening a different executable.
+            if exe.starts_with('"')
+                || exe.ends_with('"')
+                || exe.chars().any(char::is_control)
+                || inline.chars().any(|c| c.is_control() && c != '\t')
+            {
                 return None;
             }
             let options = o.str("LaunchOptions").unwrap_or_default().trim();
+            if options.chars().any(|c| c.is_control() && c != '\t') {
+                return None;
+            }
             let start_dir = unquote(o.str("StartDir").unwrap_or_default());
-            if start_dir.trim() != start_dir || start_dir.starts_with('"') || start_dir.ends_with('"') {
+            if start_dir.trim() != start_dir
+                || start_dir.starts_with('"')
+                || start_dir.ends_with('"')
+                || start_dir.chars().any(char::is_control)
+            {
                 return None;
             }
             Some(Shortcut {
@@ -1669,5 +1690,210 @@ mod tests {
         assert!(super::try_load_plugin_shortcuts_for_mode(&root, owner, Some(&root), true).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wine_cellar_emulation_store_command_shortcuts_roundtrip_losslessly_across_binary_vdf_and_plugin_validator() {
+        use sha2::{Digest, Sha256};
+        use super::plugin_fields::{validate_launch_options_for_mode, validate_launch_options_strict};
+
+        fn encode_binary_shortcuts(rows: &[(&str, &str, &str, &str, &str, i32, &[&str])]) -> Vec<u8> {
+            let mut v = Vec::new();
+            let obj = |v: &mut Vec<u8>, k: &str| {
+                v.push(0x00);
+                v.extend_from_slice(k.as_bytes());
+                v.push(0);
+            };
+            let s = |v: &mut Vec<u8>, k: &str, val: &str| {
+                v.push(0x01);
+                v.extend_from_slice(k.as_bytes());
+                v.push(0);
+                v.extend_from_slice(val.as_bytes());
+                v.push(0);
+            };
+            let i = |v: &mut Vec<u8>, k: &str, val: i32| {
+                v.push(0x02);
+                v.extend_from_slice(k.as_bytes());
+                v.push(0);
+                v.extend_from_slice(&val.to_le_bytes());
+            };
+            obj(&mut v, "shortcuts");
+            for (idx, &(name, exe, start_dir, opts, icon, app_id, tags)) in rows.iter().enumerate() {
+                obj(&mut v, &idx.to_string());
+                i(&mut v, "appid", app_id);
+                s(&mut v, "AppName", name);
+                s(&mut v, "Exe", exe);
+                s(&mut v, "StartDir", start_dir);
+                s(&mut v, "icon", icon);
+                s(&mut v, "ShortcutPath", "");
+                s(&mut v, "LaunchOptions", opts);
+                i(&mut v, "IsHidden", 0);
+                i(&mut v, "AllowDesktopConfig", 1);
+                i(&mut v, "AllowOverlay", 1);
+                i(&mut v, "OpenVR", 0);
+                i(&mut v, "LastPlayTime", 1_700_000_000);
+                obj(&mut v, "tags");
+                for (ti, tag) in tags.iter().enumerate() {
+                    s(&mut v, &ti.to_string(), tag);
+                }
+                v.push(0x08); // end tags
+                v.push(0x08); // end entry
+            }
+            v.push(0x08); // end shortcuts
+            v.push(0x08); // end root
+            v
+        }
+
+        let wine_opts = r#"WINEPREFIX="/home/armada/.local/share/wine-cellar/prefixes/Trails in the Sky (FC)" WINEDLLOVERRIDES="dinput8=n,b;dbghelp=n,b" DXVK_HUD=fps /usr/libexec/armada/armada-game-launch %command% --lang="zh-CN" --save '/home/armada/Saves/Slot 1 [Main].sav'"#;
+        let emu_inline = r#"run org.libretro.RetroArch -L "/home/armada/cores/bsnes_libretro.so" "/home/armada/Emulation/roms/snes/Super Mario World (USA) & Yoshi's Island [Rev 1].sfc""#;
+        let emu_opts = r#"ENABLE_GAMESCOPE_WSI=1 MANGOHUD=1 /usr/libexec/armada/armada-game-launch %command% --fullscreen"#;
+        let emu_expected = format!(
+            r#"ENABLE_GAMESCOPE_WSI=1 MANGOHUD=1 /usr/libexec/armada/armada-game-launch %command% {emu_inline} --fullscreen"#
+        );
+        let store_opts = r#"PROTON_LOG=1 SDL_GAMECONTROLLER_USE_BUTTON_LABELS=0 "/home/armada/My Wrappers/store-launch.sh" --store "GOG & Epic" %COMMAND% --profile '玩家 1 (手柄)' --game-dir "/home/armada/Games/Baldur's Gate 3""#;
+
+        let initial_rows = [
+            (
+                "Trails in the Sky (Wine Cellar)",
+                r#""/home/armada/Wine Cellar/Launcher (ARM64).sh""#,
+                r#""/home/armada/Wine Cellar/""#,
+                wine_opts,
+                r#""/home/armada/icons/trails.png""#,
+                -2_147_483_582i32, // 0x8000_0042
+                &["Wine Cellar", "JRPG"][..],
+            ),
+            (
+                "Super Mario World (SNES)",
+                &format!(r#""/usr/bin/flatpak" {emu_inline}"#),
+                r#""/home/armada/Emulation""#,
+                emu_opts,
+                r#""/home/armada/icons/smw.png""#,
+                -2_147_483_581i32, // 0x8000_0043
+                &["Armada Emulation", "SNES"][..],
+            ),
+            (
+                "Baldur's Gate 3 (Store)",
+                r#""/home/armada/Games/Baldur's Gate 3/start.sh""#,
+                r#""/home/armada/Games/Baldur's Gate 3""#,
+                store_opts,
+                r#""/home/armada/icons/bg3.webp""#,
+                -1_234_567_890i32, // 0xB669_FD2E
+                &["Armada Store", "GOG"][..],
+            ),
+        ];
+
+        let raw_bytes = encode_binary_shortcuts(&initial_rows);
+        let expected_sha = Sha256::digest(&raw_bytes).to_vec();
+
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aurora-shortcuts-w90-rt-{}-{nonce}", std::process::id()));
+        let vdf_path = root.join("userdata").join("42").join("config").join("shortcuts.vdf");
+        std::fs::create_dir_all(vdf_path.parent().unwrap()).unwrap();
+        std::fs::write(&vdf_path, &raw_bytes).unwrap();
+
+        let loaded = super::load(&root, Some(42));
+        assert_eq!(loaded.len(), 3);
+
+        assert_eq!(loaded[0].exe, "/home/armada/Wine Cellar/Launcher (ARM64).sh");
+        assert_eq!(loaded[0].start_dir, "/home/armada/Wine Cellar/");
+        assert_eq!(loaded[0].launch_options, wine_opts);
+        assert_eq!(loaded[0].app_id, 0x8000_0042);
+
+        assert_eq!(loaded[1].exe, "/usr/bin/flatpak");
+        assert_eq!(loaded[1].start_dir, "/home/armada/Emulation");
+        assert_eq!(loaded[1].launch_options, emu_expected);
+        assert_eq!(loaded[1].app_id, 0x8000_0043);
+
+        assert_eq!(loaded[2].exe, "/home/armada/Games/Baldur's Gate 3/start.sh");
+        assert_eq!(loaded[2].start_dir, "/home/armada/Games/Baldur's Gate 3");
+        assert_eq!(loaded[2].launch_options, store_opts);
+        assert_eq!(loaded[2].app_id, (-1_234_567_890i32) as u32);
+
+        // Lossless re-encode -> re-parse round-trip produces identical Shortcut records & dedup_keys.
+        let quoted_exes: Vec<String> = loaded.iter().map(|s| format!("\"{}\"", s.exe)).collect();
+        let quoted_dirs: Vec<String> = loaded.iter().map(|s| format!("\"{}\"", s.start_dir)).collect();
+        let quoted_icons: Vec<String> = loaded.iter().map(|s| format!("\"{}\"", s.icon)).collect();
+        let reencoded_rows: Vec<_> = loaded
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| {
+                (
+                    s.name.as_str(),
+                    quoted_exes[idx].as_str(),
+                    quoted_dirs[idx].as_str(),
+                    s.launch_options.as_str(),
+                    quoted_icons[idx].as_str(),
+                    s.app_id as i32,
+                    &[][..],
+                )
+            })
+            .collect();
+        let roundtripped = super::parse(&encode_binary_shortcuts(&reencoded_rows));
+        assert_eq!(roundtripped, loaded);
+        for (a, b) in loaded.iter().zip(roundtripped.iter()) {
+            assert_eq!(a.dedup_key(), b.dedup_key());
+            assert!(a.same_import(b));
+        }
+
+        // All three Wine Cellar / Emulation / Store %command% launch option forms pass
+        // default Steam-parity validation losslessly and stay blocked in strict-consent mode.
+        for opts in [wine_opts, emu_expected.as_str(), store_opts] {
+            assert_eq!(
+                validate_launch_options_for_mode(opts, false).as_deref(),
+                Some(opts),
+                "default Steam-parity mode must losslessly accept: {opts}"
+            );
+            assert!(
+                validate_launch_options_strict(opts).is_none(),
+                "strict-consent mode must reject %command%: {opts}"
+            );
+        }
+
+        // Steam's shortcuts.vdf on disk remains byte-for-byte & SHA-256 unchanged.
+        let disk_after = std::fs::read(&vdf_path).unwrap();
+        assert_eq!(disk_after, raw_bytes);
+        assert_eq!(Sha256::digest(&disk_after).as_slice(), expected_sha.as_slice());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn binary_shortcuts_malformed_truncated_and_control_corrupted_records_fail_resiliently() {
+        // Truncated/corrupt binary streams never panic and return empty.
+        for bad in [
+            b"\x00shortcuts\x00\x000\x00\x01Exe\x00/game\x00".as_slice(), // missing closing 0x08s
+            b"\x00shortcuts\x00\x000\x00\x02appid\x00\x01\x02",            // truncated int32
+            b"\x00shortcuts\x00\x7fbadtype\x00",                           // invalid KeyValues type byte
+            b"\x00other_root\x00\x08\x08",                                 // missing shortcuts root
+        ] {
+            assert!(super::parse(bad).is_empty(), "expected empty parse for malformed binary VDF");
+        }
+
+        // A single control-char corrupted record is skipped while valid sibling records survive.
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(b"\x00shortcuts\x00");
+        // Entry 0: corrupted LaunchOptions containing newline injection
+        mixed.extend_from_slice(b"\x000\x00");
+        mixed.extend_from_slice(b"\x01AppName\x00Bad\x00");
+        mixed.extend_from_slice(b"\x01Exe\x00\"/opt/bad.sh\"\x00");
+        mixed.extend_from_slice(b"\x01LaunchOptions\x00PROTON_LOG=1 %command%\nrm -rf /\x00");
+        mixed.push(0x08);
+        // Entry 1: corrupted Exe containing control byte
+        mixed.extend_from_slice(b"\x001\x00");
+        mixed.extend_from_slice(b"\x01AppName\x00BadExe\x00");
+        mixed.extend_from_slice(b"\x01Exe\x00\"/opt/bad\r.sh\"\x00");
+        mixed.push(0x08);
+        // Entry 2: valid Wine Cellar shortcut with tab separator in LaunchOptions
+        mixed.extend_from_slice(b"\x002\x00");
+        mixed.extend_from_slice(b"\x01AppName\x00Good Wine\x00");
+        mixed.extend_from_slice(b"\x01Exe\x00\"/opt/wine/run.sh\"\x00");
+        mixed.extend_from_slice(b"\x01StartDir\x00\"/opt/wine\"\x00");
+        mixed.extend_from_slice(b"\x01LaunchOptions\x00PROTON_LOG=1\t%command% --fullscreen\x00");
+        mixed.extend_from_slice(&[0x08, 0x08, 0x08]);
+
+        let parsed = super::parse(&mixed);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "Good Wine");
+        assert_eq!(parsed[0].launch_options, "PROTON_LOG=1\t%command% --fullscreen");
     }
 }

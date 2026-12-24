@@ -63,32 +63,10 @@ impl CompatTool {
     }
 }
 
-/// Decode VDF text read-only, tolerating UTF-8/UTF-16 BOMs and non-UTF-8 bytes
-/// in unrelated keys so Steam/Armada `config.vdf` mappings are never lost.
-fn decode_vdf_bytes(bytes: &[u8]) -> String {
-    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(rest).into_owned();
-    }
-    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&units);
-    }
-    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&units);
-    }
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
 fn read_vdf(path: &Path) -> Option<vdf::Obj> {
     let bytes = std::fs::read(path).ok()?;
-    vdf::parse(&decode_vdf_bytes(&bytes)).ok()
+    let text = crate::steam_settings::decode_vdf_lossy(&bytes)?;
+    vdf::parse(&text).ok()
 }
 
 fn runtime_of(dir: &Path) -> Option<AppId> {
@@ -726,6 +704,30 @@ mod tests {
         // Non-existent library root returns None.
         let missing = root.join("missing-lib").join("steamapps").join("common").join("TUNIC");
         assert_eq!(prefix_user_dir(&missing, 553420), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn malformed_truncated_and_nul_vdf_files_fail_resiliently_without_mutating() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aurora-compat-malformed-{}-{nonce}", std::process::id()));
+        let cfg_dir = root.join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.vdf");
+
+        for broken in [
+            b"".as_slice(),
+            &[0xFF, 0xFE],
+            &[0xFF, 0xFE, 0x22],
+            b"\"InstallConfigStore\" { \"Software\" { \"Valve\" {",
+            b"\"InstallConfigStore\" { \"k\" \"a\0b\" }",
+        ] {
+            std::fs::write(&cfg_path, broken).unwrap();
+            assert_eq!(mapped_tool(&root, 553420), None);
+            assert!(!forced_tool(&root, 553420));
+            assert_eq!(std::fs::read(&cfg_path).unwrap(), broken);
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

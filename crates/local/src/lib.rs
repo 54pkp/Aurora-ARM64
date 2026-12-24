@@ -190,7 +190,9 @@ fn windows_registry_path() -> Option<PathBuf> {
 }
 
 fn read_vdf(path: &Path) -> Result<vdf::Obj> {
-    let text = fs::read_to_string(path).map_err(|e| Error::Io(path.into(), e))?;
+    let bytes = fs::read(path).map_err(|e| Error::Io(path.into(), e))?;
+    let text = steam_settings::decode_vdf_lossy(&bytes)
+        .ok_or_else(|| Error::Parse(path.into(), vdf::Error::Eof))?;
     vdf::parse(&text).map_err(|e| Error::Parse(path.into(), e))
 }
 
@@ -618,6 +620,9 @@ mod isolated_library {
 
     fn replace_config(dir: &Directory, text: &[u8]) -> io::Result<()> {
         use std::sync::atomic::{AtomicU64, Ordering};
+        if text.is_empty() {
+            return Err(invalid("refusing to write empty libraries.txt"));
+        }
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -629,10 +634,27 @@ mod isolated_library {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 other => other?,
             };
-            let result = f.write_all(text).and_then(|()| f.sync_all());
+            let result = f.write_all(text)
+                .and_then(|()| f.flush())
+                .and_then(|()| f.sync_all())
+                .and_then(|()| {
+                    let len = f.metadata()?.len();
+                    if len != text.len() as u64 {
+                        Err(io::Error::new(io::ErrorKind::WriteZero, "staged libraries.txt size mismatch"))
+                    } else {
+                        Ok(())
+                    }
+                });
             drop(f);
             let result = result.and_then(|()| fs::rename(&tmp, dir.anchor.join("libraries.txt")));
-            if result.is_err() { let _ = fs::remove_file(tmp); }
+            if result.is_err() {
+                let _ = fs::remove_file(tmp);
+            } else {
+                #[cfg(unix)]
+                if let Ok(parent) = fs::File::open(&dir.anchor) {
+                    let _ = parent.sync_all();
+                }
+            }
             return result;
         }
         Err(io::Error::new(io::ErrorKind::AlreadyExists, "cannot reserve temporary libraries.txt"))
@@ -791,14 +813,19 @@ mod isolated_library {
 pub fn add_library(path: &Path) -> std::io::Result<()> {
     fs::create_dir_all(path.join("steamapps"))?;
     let file = libraries_file().ok_or_else(|| std::io::Error::other("no settings folder"))?;
-    let mut list: Vec<PathBuf> = fs::read_to_string(&file).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from).collect();
+    let existing = match fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut list: Vec<PathBuf> = existing.lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from).collect();
     if !list.iter().any(|l| same_path(l, path)) {
         list.push(path.to_path_buf());
         if let Some(dir) = file.parent() {
             fs::create_dir_all(dir)?;
         }
         let text: String = list.iter().map(|p| format!("{}\n", p.display())).collect();
-        fs::write(file, text)?;
+        steam_settings::write_vdf_atomic(&file, text.as_bytes())?;
     }
     if let Some(root) = find_steam_root() {
         if let Err(e) = sync_steam_library_folders(&root, std::slice::from_ref(&path.to_path_buf())) {
@@ -868,6 +895,105 @@ pub fn sync_steam_library_folders(steam_root: &Path, libraries: &[PathBuf]) -> s
     sync_nonprivate_steam_libraries(steam_root, libraries, &excluded)
 }
 
+fn read_existing_libraryfolders_vdf(path: &Path) -> std::io::Result<Option<(bool, vdf::Obj)>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if is_symlink_or_reparse(&meta) {
+        return Ok(None);
+    }
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing non-regular libraryfolders.vdf at {}", path.display()),
+        ));
+    }
+    let text = fs::read_to_string(path).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("refusing to overwrite unreadable {}: {e}", path.display()),
+        )
+    })?;
+    let (has_bom, body) = match text.strip_prefix('\u{feff}') {
+        Some(rest) => (true, rest),
+        None => (false, text.as_str()),
+    };
+    if body.trim().is_empty() || body.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("refusing to overwrite empty or NUL-corrupted {}", path.display()),
+        ));
+    }
+    let doc = vdf::parse(body).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("refusing to overwrite malformed {}: {e}", path.display()),
+        )
+    })?;
+    if doc.obj("libraryfolders").is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("refusing to overwrite {} without libraryfolders object", path.display()),
+        ));
+    }
+    Ok(Some((has_bom, doc)))
+}
+
+fn verify_libraryfolders_preserved(before: &vdf::Obj, after: &vdf::Obj) -> std::io::Result<()> {
+    let before_siblings: Vec<_> = before
+        .0
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("libraryfolders"))
+        .collect();
+    let after_siblings: Vec<_> = after
+        .0
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("libraryfolders"))
+        .collect();
+    if before_siblings != after_siblings {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "libraryfolders.vdf update would alter unrelated top-level sections",
+        ));
+    }
+    let (Some(before_lf), Some(after_lf)) = (before.obj("libraryfolders"), after.obj("libraryfolders")) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "generated libraryfolders.vdf missing libraryfolders object",
+        ));
+    };
+    for (key, before_val) in &before_lf.0 {
+        let Some(after_val) = after_lf.get(key) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("libraryfolders.vdf update would drop existing key {key:?}"),
+            ));
+        };
+        if let Some(before_entry) = before_val.as_obj() {
+            let Some(after_entry) = after_val.as_obj() else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("libraryfolders.vdf update would corrupt object entry {key:?}"),
+                ));
+            };
+            for (field_k, field_v) in &before_entry.0 {
+                if field_k.eq_ignore_ascii_case("path") {
+                    continue;
+                }
+                if after_entry.get(field_k) != Some(field_v) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("libraryfolders.vdf update would alter {key}/{field_k}"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn sync_nonprivate_steam_libraries(steam_root: &Path, libraries: &[PathBuf], excluded: &[PathBuf]) -> std::io::Result<bool> {
     let valid_libs: Vec<&Path> = libraries
         .iter()
@@ -882,9 +1008,13 @@ fn sync_nonprivate_steam_libraries(steam_root: &Path, libraries: &[PathBuf], exc
     let steamapps_vdf = steam_root.join("steamapps").join("libraryfolders.vdf");
     let config_vdf = steam_root.join("config").join("libraryfolders.vdf");
 
-    let mut doc = read_vdf(&steamapps_vdf)
-        .or_else(|_| read_vdf(&config_vdf))
-        .unwrap_or_else(|_| {
+    // Never overwrite a damaged/malformed existing libraryfolders.vdf with a fresh stub.
+    let steamapps_existing = read_existing_libraryfolders_vdf(&steamapps_vdf)?;
+    let config_existing = read_existing_libraryfolders_vdf(&config_vdf)?;
+
+    let (has_bom, mut doc) = match (steamapps_existing, config_existing) {
+        (Some(existing), _) | (None, Some(existing)) => existing,
+        (None, None) => {
             let root_entry = vdf::Obj::default()
                 .with("path", steam_root.to_string_lossy().into_owned())
                 .with("label", "")
@@ -892,16 +1022,16 @@ fn sync_nonprivate_steam_libraries(steam_root: &Path, libraries: &[PathBuf], exc
                 .with("totalsize", "0")
                 .with_obj("apps", vdf::Obj::default());
             let lf = vdf::Obj::default().with_obj("0", root_entry);
-            vdf::Obj::default().with_obj("libraryfolders", lf)
-        });
-
-    let lf_idx = match doc.0.iter().position(|(k, _)| k.eq_ignore_ascii_case("libraryfolders")) {
-        Some(i) => i,
-        None => {
-            doc.0.push(("libraryfolders".into(), vdf::Value::Obj(vdf::Obj::default())));
-            doc.0.len() - 1
+            (false, vdf::Obj::default().with_obj("libraryfolders", lf))
         }
     };
+    let before_doc = doc.clone();
+
+    let lf_idx = doc
+        .0
+        .iter()
+        .position(|(k, _)| k.eq_ignore_ascii_case("libraryfolders"))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "libraryfolders section missing"))?;
     let vdf::Value::Obj(ref mut lf) = doc.0[lf_idx].1 else {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "libraryfolders is not a VDF object"));
     };
@@ -972,8 +1102,16 @@ fn sync_nonprivate_steam_libraries(steam_root: &Path, libraries: &[PathBuf], exc
         return Ok(false);
     }
 
-    let serialized = vdf::write(&doc);
-    vdf::parse(&serialized).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("generated invalid libraryfolders.vdf: {e}")))?;
+    let body = vdf::write(&doc);
+    let reparsed = vdf::parse(&body).map_err(|e| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, format!("generated invalid libraryfolders.vdf: {e}"))
+    })?;
+    verify_libraryfolders_preserved(&before_doc, &reparsed)?;
+    let serialized = if has_bom {
+        format!("\u{feff}{body}")
+    } else {
+        body
+    };
 
     let mut targets = Vec::with_capacity(2);
     if steam_root.join("steamapps").is_dir() {
@@ -985,10 +1123,10 @@ fn sync_nonprivate_steam_libraries(steam_root: &Path, libraries: &[PathBuf], exc
 
     let mut wrote_any = false;
     for target in targets {
-        if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+        if fs::symlink_metadata(&target).is_ok_and(|m| is_symlink_or_reparse(&m)) {
             continue;
         }
-        steam_settings::write_vdf_atomic(&target, serialized.as_bytes())?;
+        steam_settings::write_text_vdf_atomic(&target, &serialized)?;
         wrote_any = true;
     }
     Ok(wrote_any)
@@ -1295,27 +1433,75 @@ pub struct Usage {
     pub launch_options: Option<String>,
 }
 
+const MAX_LOCALCONFIG_READ_BYTES: u64 = 32 * 1024 * 1024;
+
+fn read_localconfig_bytes(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    for dir in path.ancestors().skip(1).take(3) {
+        let meta = fs::symlink_metadata(dir).ok()?;
+        if !meta.is_dir() || is_symlink_or_reparse(&meta) {
+            return None;
+        }
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || is_symlink_or_reparse(&meta) || meta.len() > MAX_LOCALCONFIG_READ_BYTES {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let file_meta = file.metadata().ok()?;
+    if !file_meta.is_file() || is_symlink_or_reparse(&file_meta) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (file_meta.dev(), file_meta.ino()) != (meta.dev(), meta.ino()) {
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_LOCALCONFIG_READ_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    ((bytes.len() as u64) <= MAX_LOCALCONFIG_READ_BYTES).then_some(bytes)
+}
+
 /// Per-app playtime and launch options from `userdata/<account>/config/localconfig.vdf`.
+/// Read-only and resilient to BOMs or unrelated non-UTF-8 keys.
 pub fn playtime(root: &Path, account_id: u32) -> HashMap<AppId, Usage> {
+    if account_id == 0 {
+        return HashMap::new();
+    }
     let path = root
         .join("userdata")
         .join(account_id.to_string())
         .join("config")
         .join("localconfig.vdf");
-    let Ok(doc) = read_vdf(&path) else { return HashMap::new() };
+    let Some(bytes) = read_localconfig_bytes(&path) else { return HashMap::new() };
+    let Some((text, was_lossy)) = steam_settings::decode_vdf_lossy_checked(&bytes) else {
+        return HashMap::new();
+    };
+    let Ok(doc) = vdf::parse(&text) else { return HashMap::new() };
     let Some(apps) = doc.path(&["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"])
     else {
         return HashMap::new();
     };
     apps.iter()
         .filter_map(|(id, v)| {
+            let app_id: AppId = id.parse().ok()?;
+            if app_id == 0 || id != app_id.to_string().as_str() {
+                return None;
+            }
             let o = v.as_obj()?;
+            let launch_options = o
+                .str("LaunchOptions")
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('\0') && (!was_lossy || !s.contains('\u{FFFD}')))
+                .map(String::from);
             Some((
-                id.parse().ok()?,
+                app_id,
                 Usage {
                     playtime_minutes: o.u64("Playtime"),
                     last_played: o.u64("LastPlayed").filter(|&t| t > 0),
-                    launch_options: o.str("LaunchOptions").map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+                    launch_options,
                 },
             ))
         })
@@ -1331,14 +1517,22 @@ fn exact_app_launch_options(text: &str, app_id: AppId) -> Option<String> {
     }
 
     if app_id == 0 { return None; }
-    let doc = vdf::parse(text).ok()?;
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let doc = vdf::parse(body).ok()?;
     let apps = ["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"]
         .into_iter().try_fold(&doc, |obj, name| unique(obj, name)?.as_obj())?;
     let mut rows = apps.iter().filter(|(key, _)| key.parse::<AppId>() == Ok(app_id));
     let (key, row) = rows.next()?;
     if key != app_id.to_string().as_str() || rows.next().is_some() { return None; }
     let raw = unique(row.as_obj()?, "LaunchOptions")?.as_str()?;
-    (raw.len() <= 2048 && !raw.trim().is_empty()).then(|| raw.to_owned())
+    (raw.len() <= 2048 && !raw.trim().is_empty() && !raw.contains('\0')).then(|| raw.to_owned())
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn exact_app_launch_options_from_bytes(bytes: &[u8], app_id: AppId) -> Option<String> {
+    let (text, was_lossy) = steam_settings::decode_vdf_lossy_checked(bytes)?;
+    let raw = exact_app_launch_options(&text, app_id)?;
+    (!was_lossy || !raw.contains('\u{FFFD}')).then_some(raw)
 }
 
 /// Read only the exact account's AppID LaunchOptions at native spawn time.
@@ -1394,12 +1588,12 @@ pub fn read_steam_app_launch_options(root: &Path, account: u32, app_id: AppId) -
     );
     let file = fs::File::open(format!("/proc/self/fd/{}", entry.as_raw_fd())).ok()?;
     if stamp(&file.metadata().ok()?) != stamp(&meta) { return None; }
-    let mut text = String::new();
-    (&file).take(MAX_CONFIG_BYTES + 1).read_to_string(&mut text).ok()?;
-    if text.len() as u64 != meta.len() || stamp(&file.metadata().ok()?) != stamp(&meta) {
+    let mut bytes = Vec::new();
+    (&file).take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != meta.len() || stamp(&file.metadata().ok()?) != stamp(&meta) {
         return None;
     }
-    exact_app_launch_options(&text, app_id)
+    exact_app_launch_options_from_bytes(&bytes, app_id)
 }
 
 /// Open a folder in the system file browser.
@@ -1980,5 +2174,263 @@ mod tests {
         assert!(move_owners(&lib).is_err());
 
         let _ = fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn sync_libraryfolders_fails_closed_on_corrupt_or_truncated_existing_vdf_without_clobbering() {
+        let base = temp_path("sync-zero-destruction");
+        let root = base.join("Steam");
+        let extra = base.join("SDCard");
+        fs::create_dir_all(root.join("steamapps")).unwrap();
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::create_dir_all(extra.join("steamapps")).unwrap();
+
+        let steamapps_vdf = root.join("steamapps/libraryfolders.vdf");
+        let config_vdf = root.join("config/libraryfolders.vdf");
+        let valid_mirror = format!(
+            "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t\t\"contentid\"\t\t\"111\"\n\t}}\n}}\n",
+            root.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"")
+        );
+
+        for damaged in [
+            b"".as_slice(),
+            b"\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\"truncated",
+            b"\"WrongRoot\"\n{\n\t\"k\"\t\"v\"\n}\n",
+            &[0xFF, 0xFE, 0x00, 0x41],
+            b"\"libraryfolders\"\n{\n\t\"0\"\t\"bad\0nul\"\n}\n",
+        ] {
+            // Case 1: steamapps/libraryfolders.vdf is damaged while config/libraryfolders.vdf is valid.
+            fs::write(&steamapps_vdf, damaged).unwrap();
+            fs::write(&config_vdf, &valid_mirror).unwrap();
+            let err = sync_steam_library_folders(&root, std::slice::from_ref(&extra)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(fs::read(&steamapps_vdf).unwrap(), damaged, "damaged steamapps VDF was overwritten!");
+            assert_eq!(fs::read_to_string(&config_vdf).unwrap(), valid_mirror, "config mirror was altered!");
+
+            // Case 2: steamapps/libraryfolders.vdf is valid while config/libraryfolders.vdf is damaged.
+            fs::write(&steamapps_vdf, &valid_mirror).unwrap();
+            fs::write(&config_vdf, damaged).unwrap();
+            let err = sync_steam_library_folders(&root, std::slice::from_ref(&extra)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(fs::read_to_string(&steamapps_vdf).unwrap(), valid_mirror);
+            assert_eq!(fs::read(&config_vdf).unwrap(), damaged, "damaged config VDF was overwritten!");
+
+            // Zero temp files left behind in either directory.
+            assert_eq!(fs::read_dir(root.join("steamapps")).unwrap().count(), 1);
+            assert_eq!(fs::read_dir(root.join("config")).unwrap().count(), 1);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_libraryfolders_preserves_utf8_bom_sibling_sections_and_existing_apps() {
+        let base = temp_path("sync-bom-siblings");
+        let root = base.join("Steam");
+        let lib1 = base.join("Lib1");
+        let lib2 = base.join("Lib2");
+        fs::create_dir_all(root.join("steamapps")).unwrap();
+        fs::create_dir_all(lib1.join("steamapps")).unwrap();
+        fs::create_dir_all(lib2.join("steamapps")).unwrap();
+
+        let esc = |p: &Path| p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        let initial = format!(
+            "\u{feff}\"CustomMeta\"\n{{\n\t\"Marker\"\t\t\"keep-me\"\n}}\n\"libraryfolders\"\n{{\n\t\"TimeNextStatsReport\"\t\t\"1700000000\"\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t\t\"contentid\"\t\t\"100\"\n\t\t\"apps\"\n\t\t{{\n\t\t\t\"553420\"\t\t\"123456\"\n\t\t}}\n\t}}\n\t\"1\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t\t\"label\"\t\t\"MicroSD\"\n\t\t\"contentid\"\t\t\"200\"\n\t\t\"apps\"\n\t\t{{\n\t\t\t\"730\"\t\t\"999999\"\n\t\t}}\n\t}}\n}}\n",
+            esc(&root),
+            esc(&lib1),
+        );
+        let path = root.join("steamapps/libraryfolders.vdf");
+        fs::write(&path, &initial).unwrap();
+
+        assert!(sync_steam_library_folders(&root, std::slice::from_ref(&lib2)).unwrap());
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.starts_with('\u{feff}'), "UTF-8 BOM must be preserved");
+        let doc = read_vdf(&path).unwrap();
+        assert_eq!(doc.path(&["CustomMeta"]).and_then(|o| o.str("Marker")), Some("keep-me"));
+        let lf = doc.obj("libraryfolders").unwrap();
+        assert_eq!(lf.str("TimeNextStatsReport"), Some("1700000000"));
+        assert_eq!(lf.obj("0").and_then(|o| o.obj("apps")).and_then(|a| a.str("553420")), Some("123456"));
+        assert_eq!(lf.obj("1").and_then(|o| o.str("label")), Some("MicroSD"));
+        assert_eq!(lf.obj("1").and_then(|o| o.obj("apps")).and_then(|a| a.str("730")), Some("999999"));
+        assert_eq!(lf.obj("2").and_then(|o| o.str("path")), Some(lib2.to_string_lossy().as_ref()));
+        assert_eq!(fs::read_dir(root.join("steamapps")).unwrap().count(), 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn localconfig_lossless_roundtrip_for_wine_cellar_emulation_store_command_options() {
+        use sha2::{Digest, Sha256};
+
+        let cases: &[(AppId, &str)] = &[
+            // Wine Cellar: env vars with semicolons/equals, spaces, parens, wrapper, %command%, quoted args.
+            (
+                553420,
+                r#"WINEPREFIX="/home/armada/.local/share/wine-cellar/prefixes/Trails in the Sky (FC)" WINEDLLOVERRIDES="dinput8=n,b;dbghelp=n,b" DXVK_HUD=fps /usr/libexec/armada/armada-game-launch %command% --lang="zh-CN" --save '/home/armada/Saves/Slot 1 [Main].sav'"#,
+            ),
+            // Armada Emulation non-Steam high-bit shortcut AppID with spaces, ampersand, brackets, apostrophe.
+            (
+                0x8000_0042,
+                r#"ENABLE_GAMESCOPE_WSI=1 MANGOHUD=1 /usr/libexec/armada/armada-game-launch %command% -L "/home/armada/cores/bsnes_libretro.so" "/home/armada/Emulation/roms/snes/Super Mario World (USA) & Yoshi's Island [Rev 1].sfc""#,
+            ),
+            // Armada Store non-Steam high-bit shortcut AppID with wrapper containing spaces, uppercase %COMMAND%, CJK.
+            (
+                0xB669_FD2E,
+                r#"PROTON_LOG=1 SDL_GAMECONTROLLER_USE_BUTTON_LABELS=0 "/home/armada/My Wrappers/store-launch.sh" --store "GOG & Epic" %COMMAND% --profile '玩家 1 (手柄)' --game-dir "/home/armada/Games/空之轨迹 the 1st""#,
+            ),
+            // Quoted %command% plus backslash-containing Windows path inside Proton arg.
+            (
+                2552430,
+                r#"PROTON_LOG=1 "%command%" --config "C:\Games\My Game\config.ini""#,
+            ),
+        ];
+
+        let mut apps_obj = vdf::Obj::default();
+        for &(id, opts) in cases {
+            let entry = vdf::Obj::default()
+                .with("Playtime", "42")
+                .with("LastPlayed", "1700000100")
+                .with("LaunchOptions", opts);
+            apps_obj = apps_obj.with_obj(&id.to_string(), entry);
+        }
+        // Unrelated non-canonical duplicate key and appid 0 must not clobber valid rows.
+        apps_obj = apps_obj
+            .with_obj("0553420", vdf::Obj::default().with("LaunchOptions", "spoofed"))
+            .with_obj("0", vdf::Obj::default().with("LaunchOptions", "zero-id"));
+
+        let root_doc = vdf::Obj::default().with_obj(
+            "UserLocalConfigStore",
+            vdf::Obj::default()
+                .with_obj("friends", vdf::Obj::default().with("PersonaName", "Player One"))
+                .with_obj(
+                    "Software",
+                    vdf::Obj::default().with_obj(
+                        "Valve",
+                        vdf::Obj::default().with_obj("Steam", vdf::Obj::default().with_obj("apps", apps_obj)),
+                    ),
+                ),
+        );
+        let serialized = format!("\u{feff}{}", vdf::write(&root_doc));
+
+        let base = temp_path("localconfig-command-rt");
+        let cfg = base.join("userdata").join("77").join("config");
+        fs::create_dir_all(&cfg).unwrap();
+        let path = cfg.join("localconfig.vdf");
+        fs::write(&path, serialized.as_bytes()).unwrap();
+        let before_sha = Sha256::digest(fs::read(&path).unwrap()).to_vec();
+
+        // Account 0 returns empty and never falls back.
+        assert!(playtime(&base, 0).is_empty());
+
+        let loaded = playtime(&base, 77);
+        assert!(!loaded.contains_key(&0));
+        for &(id, expected) in cases {
+            assert_eq!(
+                loaded.get(&id).and_then(|u| u.launch_options.as_deref()),
+                Some(expected),
+                "playtime round-trip mismatch for app {id}"
+            );
+            assert_eq!(loaded.get(&id).and_then(|u| u.playtime_minutes), Some(42));
+        }
+
+        // Exact native spawn lookup handles UTF-8 BOM and rejects duplicate canonical/non-canonical app 553420.
+        for &(id, expected) in &cases[1..] {
+            assert_eq!(
+                exact_app_launch_options(&serialized, id).as_deref(),
+                Some(expected),
+                "exact_app_launch_options mismatch for app {id}"
+            );
+            assert_eq!(
+                exact_app_launch_options_from_bytes(serialized.as_bytes(), id).as_deref(),
+                Some(expected)
+            );
+        }
+        // Because "0553420" also parses to 553420, exact_app_launch_options rejects ambiguity fail-closed.
+        assert!(exact_app_launch_options(&serialized, 553420).is_none());
+
+        // Read-only guarantee: localconfig.vdf bytes and SHA-256 remain identical.
+        let after_bytes = fs::read(&path).unwrap();
+        assert_eq!(Sha256::digest(&after_bytes).as_slice(), before_sha.as_slice());
+
+        // Unrelated non-UTF-8 bytes in friends/PersonaName do not drop valid LaunchOptions,
+        // while invalid UTF-8 inside a target app's own LaunchOptions fails closed.
+        let mut mixed = vdf::write(&vdf::Obj::default().with_obj(
+            "UserLocalConfigStore",
+            vdf::Obj::default()
+                .with_obj("friends", vdf::Obj::default().with("PersonaName", "X"))
+                .with_obj(
+                    "Software",
+                    vdf::Obj::default().with_obj(
+                        "Valve",
+                        vdf::Obj::default().with_obj(
+                            "Steam",
+                            vdf::Obj::default().with_obj(
+                                "apps",
+                                vdf::Obj::default()
+                                    .with_obj(
+                                        "553420",
+                                        vdf::Obj::default().with("LaunchOptions", cases[0].1),
+                                    )
+                                    .with_obj(
+                                        "999",
+                                        vdf::Obj::default().with("LaunchOptions", "BAD_Y %command%"),
+                                    ),
+                            ),
+                        ),
+                    ),
+                ),
+        ))
+        .into_bytes();
+        let pos_x = mixed.iter().position(|&b| b == b'X').unwrap();
+        mixed.splice(pos_x..=pos_x, [0xB0, 0xA1]);
+        let pos_y = mixed.windows(5).position(|w| w == b"BAD_Y").unwrap() + 4;
+        mixed.splice(pos_y..=pos_y, [0xB0, 0xA1]);
+        fs::write(&path, &mixed).unwrap();
+
+        let mixed_map = playtime(&base, 77);
+        assert_eq!(mixed_map.get(&553420).and_then(|u| u.launch_options.as_deref()), Some(cases[0].1));
+        assert_eq!(mixed_map.get(&999).and_then(|u| u.launch_options.as_deref()), None);
+        assert_eq!(exact_app_launch_options_from_bytes(&mixed, 553420).as_deref(), Some(cases[0].1));
+        assert_eq!(exact_app_launch_options_from_bytes(&mixed, 999), None);
+
+        // UTF-16 LE BOM localconfig.vdf also reads LaunchOptions cleanly.
+        let plain_vdf = vdf::write(&vdf::Obj::default().with_obj(
+            "UserLocalConfigStore",
+            vdf::Obj::default().with_obj(
+                "Software",
+                vdf::Obj::default().with_obj(
+                    "Valve",
+                    vdf::Obj::default().with_obj(
+                        "Steam",
+                        vdf::Obj::default().with_obj(
+                            "apps",
+                            vdf::Obj::default().with_obj(
+                                "553420",
+                                vdf::Obj::default().with("LaunchOptions", cases[0].1),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ));
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for u in plain_vdf.encode_utf16() {
+            utf16_le.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(&path, &utf16_le).unwrap();
+        assert_eq!(
+            playtime(&base, 77).get(&553420).and_then(|u| u.launch_options.as_deref()),
+            Some(cases[0].1)
+        );
+        assert_eq!(exact_app_launch_options_from_bytes(&utf16_le, 553420).as_deref(), Some(cases[0].1));
+
+        // Truncated/corrupt localconfig.vdf fails resiliently without panicking or mutating.
+        let truncated = b"\"UserLocalConfigStore\" { \"Software\" { \"Valve\" { \"Steam\" { \"apps\" { \"553420\"";
+        fs::write(&path, truncated).unwrap();
+        assert!(playtime(&base, 77).is_empty());
+        assert_eq!(exact_app_launch_options_from_bytes(truncated, 553420), None);
+        assert_eq!(fs::read(&path).unwrap(), truncated);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

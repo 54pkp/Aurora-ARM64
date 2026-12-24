@@ -43,28 +43,56 @@ fn config(root: &Path) -> std::path::PathBuf {
     root.join("config").join("config.vdf")
 }
 
-fn decode_vdf_lossy(bytes: &[u8]) -> Option<String> {
+pub(crate) fn decode_vdf_lossy_checked(bytes: &[u8]) -> Option<(String, bool)> {
     if bytes.is_empty() {
         return None;
     }
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return Some(String::from_utf8_lossy(rest).into_owned());
+        if rest.is_empty() || rest.contains(&0) {
+            return None;
+        }
+        return match std::str::from_utf8(rest) {
+            Ok(s) => Some((s.to_owned(), false)),
+            Err(_) => Some((String::from_utf8_lossy(rest).into_owned(), true)),
+        };
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        if rest.len() % 2 != 0 {
+        if rest.is_empty() || rest.len() % 2 != 0 {
             return None;
         }
         let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        return Some(String::from_utf16_lossy(&units));
+        if units.contains(&0) {
+            return None;
+        }
+        return match String::from_utf16(&units) {
+            Ok(s) => Some((s, false)),
+            Err(_) => Some((String::from_utf16_lossy(&units), true)),
+        };
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        if rest.len() % 2 != 0 {
+        if rest.is_empty() || rest.len() % 2 != 0 {
             return None;
         }
         let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
-        return Some(String::from_utf16_lossy(&units));
+        if units.contains(&0) {
+            return None;
+        }
+        return match String::from_utf16(&units) {
+            Ok(s) => Some((s, false)),
+            Err(_) => Some((String::from_utf16_lossy(&units), true)),
+        };
     }
-    Some(String::from_utf8_lossy(bytes).into_owned())
+    if bytes.contains(&0) {
+        return None;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Some((s.to_owned(), false)),
+        Err(_) => Some((String::from_utf8_lossy(bytes).into_owned(), true)),
+    }
+}
+
+pub(crate) fn decode_vdf_lossy(bytes: &[u8]) -> Option<String> {
+    decode_vdf_lossy_checked(bytes).map(|(text, _)| text)
 }
 
 fn parse_bool(raw: &str) -> Option<bool> {
@@ -107,8 +135,8 @@ pub fn get(root: &Path, s: Setting) -> Option<bool> {
 pub fn set(root: &Path, s: Setting, on: bool) -> Result<bool, String> {
     let path = config(root);
     let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!("{}: refusing to overwrite symlink", path.display()));
+    if crate::is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err(format!("{}: refusing to overwrite symlink or non-regular file", path.display()));
     }
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let current = get_from_str(&text, s).ok_or_else(|| format!("{}: unreadable config.vdf", path.display()))?;
@@ -117,8 +145,68 @@ pub fn set(root: &Path, s: Setting, on: bool) -> Result<bool, String> {
     }
     let (section, key) = s.place();
     let new = with_value(&text, section, key, if on { "1" } else { "0" })?;
-    write_vdf_atomic(&path, new.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    write_text_vdf_atomic(&path, &new).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(true)
+}
+
+struct TempCleanup {
+    path: Option<std::path::PathBuf>,
+}
+
+impl Drop for TempCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn ensure_writable_regular_target(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if crate::is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to overwrite symlink or non-regular target",
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Atomically persist a non-empty, syntactically valid text VDF document.
+/// Rejects empty, NUL-containing, or truncated/unparseable payloads before
+/// touching the filesystem so an existing VDF file can never be truncated.
+pub(crate) fn write_text_vdf_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    if text.trim().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to write empty text VDF",
+        ));
+    }
+    if text.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "refusing to write text VDF containing NUL byte",
+        ));
+    }
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let parsed = vdf::parse(body).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("refusing to write invalid or truncated VDF: {e}"),
+        )
+    })?;
+    if parsed.0.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "refusing to write empty VDF root object",
+        ));
+    }
+    write_vdf_atomic(path, text.as_bytes())
 }
 
 pub(crate) fn write_vdf_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -126,11 +214,27 @@ pub(crate) fn write_vdf_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()>
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = path.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory"))?;
-    if std::fs::symlink_metadata(dir)?.file_type().is_symlink() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "parent directory is a symlink"));
+    if bytes.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to write empty VDF payload",
+        ));
     }
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory"))?;
+    let dir_meta = std::fs::symlink_metadata(dir)?;
+    if !dir_meta.is_dir() || crate::is_symlink_or_reparse(&dir_meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "parent directory is not a real directory",
+        ));
+    }
+    ensure_writable_regular_target(path)?;
+
     let base_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.vdf");
     let pid = std::process::id();
 
@@ -158,6 +262,7 @@ pub(crate) fn write_vdf_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()>
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not create unique temporary file"));
     };
 
+    let mut cleanup = TempCleanup { path: Some(tmp.clone()) };
     let write_res = (|| -> std::io::Result<()> {
         #[cfg(unix)]
         {
@@ -165,21 +270,31 @@ pub(crate) fn write_vdf_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()>
             f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
         f.write_all(bytes)?;
+        f.flush()?;
         f.sync_all()?;
+        let staged_len = f.metadata()?.len();
+        if staged_len != bytes.len() as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                format!("staged file size mismatch: expected {} bytes, got {staged_len}", bytes.len()),
+            ));
+        }
         Ok(())
     })();
     drop(f);
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    write_res?;
+
+    ensure_writable_regular_target(path)?;
+    std::fs::rename(&tmp, path)?;
+    cleanup.path = None;
+    #[cfg(unix)]
+    if let Ok(dir_file) = std::fs::File::open(dir) {
+        let _ = dir_file.sync_all();
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn value(text: &str, section: &[&str], key: &str) -> Option<String> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
     vdf::parse(body).ok()?.path(section)?.str(key).map(String::from)
@@ -219,9 +334,57 @@ fn find_section_span(lines: &[&str], section: &[&str]) -> Result<(usize, usize),
     found.ok_or_else(|| "config.vdf: unexpected layout".into())
 }
 
+fn vdf_preserved_except(before: &vdf::Obj, after: &vdf::Obj, section: &[&str], key: &str, expected_val: &str) -> bool {
+    let Some((&head, tail)) = section.split_first() else {
+        let before_other: Vec<_> = before
+            .0
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case(key))
+            .collect();
+        let after_other: Vec<_> = after
+            .0
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case(key))
+            .collect();
+        if before_other != after_other {
+            return false;
+        }
+        let mut target_vals = after
+            .0
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str());
+        return target_vals.next() == Some(Some(expected_val)) && target_vals.next().is_none();
+    };
+    if before.0.len() != after.0.len() {
+        return false;
+    }
+    let mut matched = 0usize;
+    for ((bk, bv), (ak, av)) in before.0.iter().zip(after.0.iter()) {
+        if bk != ak {
+            return false;
+        }
+        if bk.eq_ignore_ascii_case(head) {
+            matched += 1;
+            let (Some(bo), Some(ao)) = (bv.as_obj(), av.as_obj()) else {
+                return false;
+            };
+            if !vdf_preserved_except(bo, ao, tail, key, expected_val) {
+                return false;
+            }
+        } else if bv != av {
+            return false;
+        }
+    }
+    matched == 1
+}
+
 /// The file with `section/key` set to `val`, or an error if it doesn't have
 /// the shape we know how to edit safely.
 fn with_value(text: &str, section: &[&str], key: &str, val: &str) -> Result<String, String> {
+    if val.contains(['"', '\\', '\n', '\r', '\0']) {
+        return Err("config.vdf: invalid setting value".into());
+    }
     let (bom, body) = match text.strip_prefix('\u{feff}') {
         Some(rest) => ("\u{feff}", rest),
         None => ("", text),
@@ -242,6 +405,9 @@ fn with_value(text: &str, section: &[&str], key: &str, val: &str) -> Result<Stri
     if let Some(&i) = keyed.first() {
         // A single physical line can contain another key, including a game's
         // language or launch options. Only edit a standalone scalar line.
+        if !lines[i].is_char_boundary(quoted.len()) {
+            return Err("config.vdf: unexpected setting layout".into());
+        }
         let after_key = lines[i][quoted.len()..].trim();
         let scalar = after_key.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
         if scalar.is_none_or(|v| v.contains('"') || Some(v) != target.str(key)) {
@@ -252,9 +418,15 @@ fn with_value(text: &str, section: &[&str], key: &str, val: &str) -> Result<Stri
         out.insert(open + 2, line(eol(lines[open + 1])));
     }
     let new = format!("{bom}{}", out.concat());
-    // Never write something Steam would read differently from what we meant.
-    if value(&new, section, key).as_deref() != Some(val) {
+    let reparsed = vdf::parse(new.strip_prefix('\u{feff}').unwrap_or(&new))
+        .map_err(|e| format!("config.vdf: edit produced invalid VDF: {e}"))?;
+    // Never write something Steam would read differently from what we meant,
+    // and prove every unrelated section/key remained structurally identical.
+    if reparsed.path(section).and_then(|sec| sec.str(key)) != Some(val) {
         return Err("config.vdf: edit didn't take".into());
+    }
+    if !vdf_preserved_except(&parsed, &reparsed, section, key, val) {
+        return Err("config.vdf: edit would alter unrelated sections or keys".into());
     }
     Ok(new)
 }
@@ -415,5 +587,99 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me", "planted temp symlink was followed!");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_text_vdf_atomic_anti_truncation_guards_leave_original_intact_and_zero_temp_files() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("sir-vdf-atomic-{}-{nonce}", std::process::id()));
+        let cfg_dir = dir.join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let vdf_path = cfg_dir.join("config.vdf");
+        std::fs::write(&vdf_path, FILE).unwrap();
+
+        // Empty bytes, empty/whitespace text, NUL-corrupted text, truncated VDF,
+        // and empty root VDF must ALL fail before replacing or truncating config.vdf.
+        assert_eq!(write_vdf_atomic(&vdf_path, b"").unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(write_text_vdf_atomic(&vdf_path, "").unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(write_text_vdf_atomic(&vdf_path, "   \r\n\t ").unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            write_text_vdf_atomic(&vdf_path, "\"InstallConfigStore\"\n{\n\t\"k\"\t\"a\0b\"\n}\n").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            write_text_vdf_atomic(&vdf_path, "\"InstallConfigStore\"\n{\n\t\"Software\"\n\t{").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            write_text_vdf_atomic(&vdf_path, "// comment only\n").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        // Original VDF stays byte-for-byte untouched and no temp files remain.
+        assert_eq!(std::fs::read_to_string(&vdf_path).unwrap(), FILE);
+        let entries: Vec<_> = std::fs::read_dir(&cfg_dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("config.vdf")]);
+
+        // Directory target is rejected cleanly with zero leaked temp files.
+        let dir_target = cfg_dir.join("as-dir.vdf");
+        std::fs::create_dir(&dir_target).unwrap();
+        assert_eq!(
+            write_text_vdf_atomic(&dir_target, FILE).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(dir_target.is_dir());
+        std::fs::remove_dir(&dir_target).unwrap();
+
+        // Valid edit replaces atomically and leaves zero temp debris.
+        assert_eq!(set(&dir, Setting::DownloadsDuringGameplay, false), Ok(true));
+        assert_eq!(get(&dir, Setting::DownloadsDuringGameplay), Some(false));
+        let entries_after: Vec<_> = std::fs::read_dir(&cfg_dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries_after, vec![std::ffi::OsString::from("config.vdf")]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_vdf_lossy_rejects_empty_boms_and_nul_corruption() {
+        assert!(decode_vdf_lossy(b"").is_none());
+        assert!(decode_vdf_lossy(&[0xEF, 0xBB, 0xBF]).is_none());
+        assert!(decode_vdf_lossy(&[0xFF, 0xFE]).is_none());
+        assert!(decode_vdf_lossy(&[0xFE, 0xFF]).is_none());
+        assert!(decode_vdf_lossy(b"\"a\" { \"b\" \"c\0d\" }").is_none());
+        assert!(decode_vdf_lossy(&[0xFF, 0xFE, 0x22, 0x00, 0x00, 0x00]).is_none());
+        assert!(decode_vdf_lossy(&[0xFE, 0xFF, 0x00, 0x22, 0x00, 0x00]).is_none());
+    }
+
+    #[test]
+    fn config_vdf_edit_preserves_compat_tool_mapping_and_wine_emulation_store_command_options() {
+        let rich = concat!(
+            "\"InstallConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n",
+            "\t\t\t\t\"CompatToolMapping\"\n\t\t\t\t{\n",
+            "\t\t\t\t\t\"0\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"name\"\t\t\"proton_experimental_arm64\"\n\t\t\t\t\t\t\"priority\"\t\t\"75\"\n\t\t\t\t\t}\n",
+            "\t\t\t\t\t\"553420\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"name\"\t\t\"WC-Proton-9\"\n\t\t\t\t\t\t\"priority\"\t\t\"250\"\n\t\t\t\t\t}\n",
+            "\t\t\t\t}\n",
+            "\t\t\t\t\"apps\"\n\t\t\t\t{\n",
+            "\t\t\t\t\t\"553420\"\n\t\t\t\t\t{\n",
+            "\t\t\t\t\t\t\"LaunchOptions\"\t\t\"WINEPREFIX=\\\"/home/deck/Wine Cellar/TUNIC (2022)\\\" WINEDLLOVERRIDES=\\\"dinput8=n,b;dbghelp=n,b\\\" /usr/libexec/armada/armada-game-launch %command% --lang=\\\"zh-CN\\\"\"\n",
+            "\t\t\t\t\t}\n",
+            "\t\t\t\t}\n",
+            "\t\t\t\t\"ShaderCacheManager\"\n\t\t\t\t{\n\t\t\t\t\t\"EnableShaderManagement\"\t\t\"1\"\n\t\t\t\t}\n",
+            "\t\t\t\t\"AllowDownloadsDuringGameplay\"\t\t\"1\"\n",
+            "\t\t\t}\n\t\t}\n\t}\n}\n",
+        );
+        let edited = with_value(rich, STEAM, KEY, "0").unwrap();
+        assert_eq!(value(&edited, STEAM, KEY).as_deref(), Some("0"));
+        assert_eq!(
+            value(&edited, &["InstallConfigStore", "Software", "Valve", "Steam", "CompatToolMapping", "553420"], "name").as_deref(),
+            Some("WC-Proton-9")
+        );
+        assert_eq!(
+            value(&edited, &["InstallConfigStore", "Software", "Valve", "Steam", "apps", "553420"], "LaunchOptions").as_deref(),
+            Some(r#"WINEPREFIX="/home/deck/Wine Cellar/TUNIC (2022)" WINEDLLOVERRIDES="dinput8=n,b;dbghelp=n,b" /usr/libexec/armada/armada-game-launch %command% --lang="zh-CN""#)
+        );
+        // Invalid setting values attempting VDF syntax injection are rejected.
+        assert!(with_value(rich, STEAM, KEY, "0\" \"injected\" \"1").is_err());
+        assert!(with_value(rich, STEAM, KEY, "0\n").is_err());
     }
 }
