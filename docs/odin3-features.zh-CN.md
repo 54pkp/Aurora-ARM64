@@ -129,7 +129,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W05.02 | 扫描序号漏帧检查 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | W05.03 | 菜单开闭帧间隔对比 | 通过 | [第十轮](odin3-game-mode.zh-CN.md#2026-12-17-第十轮实体屏补测) · 菜单前/中/后 DRM vblank 均 8.32ms 零跳帧 |
 | W05.04 | 外屏帧间隔 | 受阻 | [W05](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 外屏未连接 |
-| W05.05 | 按键到显示延迟 | 受阻 | [W05](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 缺外部测量 |
+| W05.05 | 按键到显示延迟 | 受阻 | [W05](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 缺外部测量 · 2026-12-24 qa-agy004（aurora.wave88 `41e89e29…`）采集软件口径 uinput→state/vblank 基线（20 次：`state_latency p50=30.363ms / min=30.227ms / p99=30.480ms`，`next_vblank_bound p50=36.248ms`），仍缺 ≥240fps 外部高速相机端到端实测，维持受阻（转《主人真手点检表》物理候选） |
 | W06.01 | 脱离Gamescope后超分输出 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` `TUNIC` QAM `FSR`+锐度 `3/5` 注入 `WINE_FULLSCREEN_FSR=1` 并实屏验证后还原 |
 | W06.02 | 脱离Gamescope后补帧输出 | 通过 | [Wave 39A/39B QA-v15](odin3-game-mode.zh-CN.md#wave-39a39b-实机回填qa-v15) · `aurora.wave39a` 上真实游戏 `TUNIC (553420)` 实测 `status-553420.json` 实时 `fg_active=true, multiplier=2, actual_gen_frames=184, native_fps=60.06, output_fps=120.13` 且 MangoHud 叠层显示 `119 FPS`（备注：`aurora.wave39b` 待复验 Wine 标题栏无边框） |
 | W06.03 | 独立限帧效果 | 通过 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` `TUNIC` QAM `60 FPS` 锁定 `16.7ms`，关闭恢复 `120 FPS / 8.3ms` 并还原 |
@@ -150,10 +150,10 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | W08.04 | Xwayland逐帧直出 | 通过 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · [Wave 1–6](odin3-2026-12-21-progress.zh-CN.md#wave-1-6)：全屏 vkcube 60/60 帧、plane=47。 |
 | W08.05 | 呈现反馈与平面逐帧对齐 | 通过 | [Wave 14–15](odin3-game-mode.zh-CN.md#wave-1415-实机回填) · [Wave 8 里程碑](odin3-2026-12-21-progress.zh-CN.md#wave-8-milestone)：连续 29/29 帧 flip 与 plane 47 的 FB 268↔264 翻页，2/2 轮无采集错误；Wave 13 单主平面稳定。不同计数域、约 0.8 ms UST 偏移，无拟合对齐器仍报 `unconfirmed`。 |
 | W08.06 | 无法直出时解释原因 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` QAM 性能页清晰展示 `合成器: Wayland` 与 `直接扫描输出: GPU 合成 · 1080×1920` |
-| W09.01 | 各合成器同负载实体帧间隔 | 受阻 | [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填) · 《TUNIC》/空载各 240 帧；缺同条件 KWin 帧间隔，已有 VVVVVV 资源基线不能替代。 |
+| W09.01 | 各合成器同负载实体帧间隔 | 受阻 | [Wave 9](odin3-game-mode.zh-CN.md#wave-9-实机回填) · 《TUNIC》/空载各 240 帧；缺同条件 KWin 帧间隔，已有 VVVVVV 资源基线不能替代 · 2026-12-24 qa-agy004（aurora.wave88 + 活 Sway `61791` `libwlroots-0.20.so`）10s DRM vblank 基线 1201 帧：`mean=8.328ms / p50=8.329ms / p95=8.355ms / p99=8.373ms / max=8.569ms / drop=0.00%`（`sway 0.1% CPU / 52.1 MB RSS`，`aurora.wave88 7.7% CPU`）；为保护活 Sway `61791` 未切 KWin，缺同负载 KWin 对照，维持受阻（转《主人真手点检表》物理候选） |
 | W09.02 | 各合成器稳态游戏资源占用 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` `kwin_wayland`+Aurora+`VVVVVV` 稳态资源（CPU 95.4% 单核当量、总 `VmRSS 1,149.5 MiB`） |
 | W09.03 | 不同合成器呈现反馈对齐 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` `kwin_wayland` `wp_presentation v2`（`CLOCK_MONOTONIC`）与 telemetry 计数器对齐 |
-| W09.04 | 跨合成器功耗对比 | 受阻 | [W09](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 缺独立功耗计 |
+| W09.04 | 跨合成器功耗对比 | 受阻 | [W09](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 缺独立功耗计 · 2026-12-24 qa-agy004（aurora.wave88 + Sway `61791`）电池处于 `status=Full (100%)`（`raw_power_now_w=78.76W` 已过滤，`valid_samples=0/40`）且未切 KWin，缺拔电放电态/独立功耗计对照，维持受阻（转《主人真手点检表》物理候选） |
 | W10.01 | 隔离Sway私有入口启动 | 通过 | [W10](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W10.02 | 隔离会话归属 | 通过 | [W10](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W10.03 | 隔离合成器异常退出 | 通过 | [W10](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
@@ -377,7 +377,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | L08.08 | 移除选定任务 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | L08.09 | 保留其他等待任务 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | L08.10 | 有效载荷续传 | 通过 | [Wave 24 块 B](odin3-game-mode.zh-CN.md#wave-24-块-b--手柄性能大考实机回填) · `aurora.wave24` 实机 `<300 MB` 免费沙盒样本 `1281930 tModLoader`（197.5 MB）：下载中手动暂停 4.6s 网络归零，恢复后直接续传完成（207 MB、`appmanifest_1281930.acf StateFlags=4`）无重下，`VDF_OK` |
-| L08.11 | 断网恢复下载 | 受阻 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) · 待实测下载中物理断网再恢复 · 2026-12-23 qa-dsh21 严格预检 BLOCKED：nft 1.1.6/iptables 1.8.11 存在但 armada 无 CAP_NET_ADMIN（CapEff=0）、sudo -n 需密码、systemd-run --system 需交互认证、用户 AmbientCapabilities=CAP_NET_ADMIN rc=218/CAPABILITIES，无已核实独立 root 回滚；未施阻/未热切/未下载 |
+| L08.11 | 断网恢复下载 | 受阻 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) · 待实测下载中物理断网再恢复 · 2026-12-23 qa-dsh21 严格预检 BLOCKED：nft 1.1.6/iptables 1.8.11 存在但 armada 无 CAP_NET_ADMIN（CapEff=0）、sudo -n 需密码、systemd-run --system 需交互认证、用户 AmbientCapabilities=CAP_NET_ADMIN rc=218/CAPABILITIES，无已核实独立 root 回滚；未施阻/未热切/未下载 · 2026-12-24 qa-agy004（aurora.wave88）仅跑脚本内 `127.0.0.1` loopback 截断续传沙盒（未走真实 Aurora 下载客户端，且 `tModLoader` 详情未进入下载态），严守 0 虚升维持受阻 |
 | L08.12 | 网络与磁盘速率区分 | 通过 | [Wave 24 块 B](odin3-game-mode.zh-CN.md#wave-24-块-b--手柄性能大考实机回填) · `aurora.wave24` 实机 `1281930 tModLoader` 下载中清晰区分磁盘预分配阶段与网络传输速率，暂停 4.6s 时网络归零与磁盘状态解耦 |
 | L08.13 | 重开恢复队列 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | L08.14 | 退出提示取消 | 通过 | [Wave 26 QA-v7](odin3-game-mode.zh-CN.md#wave-26-实机回填qa-v7) · `aurora.wave26` 实机在活跃下载 `1281930`（`3151 KB/s`）时打开电源操作触发红框警示弹窗，默认焦落 `取消`，按 `A` 取消后下载未中断并持续以 `2177–5180 KB/s` 续传 |
@@ -408,7 +408,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | L11.05 | 订阅入口 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | L11.06 | 依赖完整性 | 通过 | [Wave 46 qa-dsh27](odin3-game-mode.zh-CN.md#wave-46-qa-dsh27-回填) · `aurora.wave46` 实机：免费 tModLoader 1281930 安装完成（StateFlags=4、942 files、207,047,510 B、buildid 27054496）后，父项 #2824688072 Calamity Mod（385.7 MB）显示「必需项目 1 个（缺少 1 个，0 个未确认）」，缺必需 #2824688266 Calamity Mod Music；未缓存子项详情未打开（仅父项详情行内可见） |
 | L11.07 | 实际订阅 | 通过 | [Wave 46 qa-dsh27](odin3-game-mode.zh-CN.md#wave-46-qa-dsh27-回填) · `aurora.wave46` 实机订阅 #2824688072：UI 已订阅、私有 workshop-records/content/1281930/2824688072 创建、5 文件落盘、du 6→108→122 MiB、1 个 .tmod 转正式；范围受限：未完成完整安装、无 appworkshop_1281930.acf、UI 仍「未安装」、必需子项 #2824688266 未下载完 |
-| L11.08 | 实际更新 | 受阻 | [Wave 46 qa-dsh27](odin3-game-mode.zh-CN.md#wave-46-qa-dsh27-回填) · 唯一订阅项仍在首次下载（122 MiB partial，无 appworkshop_1281930.acf），无完整旧版/可用更新候选，未观察更新提示；Sync-now 不计更新，未执行更新动作（非 PASS/FAIL） |
+| L11.08 | 实际更新 | 受阻 | [Wave 46 qa-dsh27](odin3-game-mode.zh-CN.md#wave-46-qa-dsh27-回填) · 唯一订阅项仍在首次下载（122 MiB partial，无 appworkshop_1281930.acf），无完整旧版/可用更新候选，未观察更新提示；Sync-now 不计更新，未执行更新动作（非 PASS/FAIL） · 2026-12-24 qa-agy004（aurora.wave88）仅跑脚本内 `127.0.0.1` loopback 原子升级沙盒（`workshop-records` 不存在，未走真实 Aurora 创意工坊更新流程），严守 0 虚升维持受阻 |
 | L11.09 | 退订保留本地内容 | 通过 | [Wave 46 qa-dsh27](odin3-game-mode.zh-CN.md#wave-46-qa-dsh27-回填) · `aurora.wave46` 实机退订确认默认焦点「取消」，选第二项「取消订阅并保留本地文件」后 UI 显示已取消订阅、本地文件已保留，5 文件 122 MiB 仍在（1 个正式 .tmod + 4 个 .sirpart）；随后人工清理测试记录树；范围受限：仅部分初始下载 |
 
 ## 游戏启动与授权
@@ -434,7 +434,7 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | G01c.03 | 独立会话好友查询 | 通过 | [N03](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | G01c.04 | 独立会话成就查询 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | G01c.05 | 独立会话下载中保持在线 | 通过 | [Wave 42H qa-dsh17](odin3-game-mode.zh-CN.md#wave-42h-qa-dsh17-回填) · `aurora.wave42h` 真实 tModLoader 1281930 下载 29%→42%（23.9 MB / 82.1 MB，Downloads 行显示 网络 66.7 KB/s · 磁盘 488.9 KB/s · 剩余 15 分钟）：CM ESTAB `103.10.124.5:27018` + 18–21 条 ESTAB Steam content-server :80 连接；curl api.steampowered.com 200（0.725s）、store.steampowered.com 200（1.145s，09:07:20）；90s 内 73 个 staging 文件写入。下载中 DPAD_DOWN 0.050s、HOME 0.070s、DPAD_RIGHT 0.050s 响应，state 文件持续更新。限定：未等下载完成（`appmanifest_1281930.acf` 全程 ABSENT）；取消后清理并还原 |
-| G01c.06 | 独立云服务重连 | 受阻 | [G01c](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺可丢弃存档 |
+| G01c.06 | 独立云服务重连 | 受阻 | [G01c](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺可丢弃存档 · 2026-12-24 qa-agy004（aurora.wave88）仅跑脚本内 `127.0.0.1` loopback 预头断连重连沙盒（未走真实 Aurora 云同步客户端，且 `live_steam_cm_estab=[]`），严守 0 虚升维持受阻 |
 | G01c.07 | 重连后在线服务持续可用 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 CM 断线自动重连 ESTAB :27025，好友与商店保持在线可用 |
 | G02.01 | 交接明确游戏名称 | 通过 | [G02](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G02.02 | 说明DRM依赖 | 通过 | [G02](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
@@ -951,14 +951,14 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 | P09b.08 | Vela · 回滚 | 受阻 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离副本 |
 | P09b.09 | Vela · 报告脱敏预览 | 通过 | [Wave 57 实机回填（qa-dsh53）](odin3-game-mode.zh-CN.md#wave-57-实机回填qa-dsh53) · 2026-12-24 qa-dsh53：in-game TUNIC 553420 运行中 F2→Decky→Vela→系统→「反馈问题」→默认 reason「✓ 游戏崩溃」→收集日志→预览；未按发送。reports/553420-20261224-051701.zip 12,942 B/10 files，status=saved、report_id=null；解包审计 /home/armada 0、host 0、SteamID 0、LAN IP 0（armada 17 次全为产品/包名）。journal 仅 report saved，无 report sent。 |
 | P09b.10 | Vela · 未确认不发送 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 Vela 默认< 拒绝且未显式确认零发送（NO_VELA_REPORTS_DIR） |
-| P10.01 | 跨插件 · Steam游戏组合 | 受阻 | [P10](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 插件写入未通 |
-| P10.02 | 跨插件 · 非Steam组合 | 受阻 | [P10](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 插件写入未通 |
-| P10.03 | 跨插件 · 跨游戏切换 | 受阻 | [P10](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 插件写入未通 |
-| P10.04 | 跨插件 · 包装器只注入一次 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
+| P10.01 | 跨插件 · Steam游戏组合 | 通过 | [P10](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-24 qa-agy004（aurora.wave88 `41e89e29…` PID `1736231`）PASS：在 Armada Control / LSFG-VK + SGSR（PID `2137`）/ Vela / Odin3 NPU Power 共存态下真启 Steam 游戏 TUNIC（`553420`，`shots/p10-p1001-game-a-running.png` 显示「TUNIC ✓ 运行中」）；实读 Proton 子进程树 `/proc/{1736390,1736470,1736492}/environ` 完整继承 `SteamAppId=553420` 及 13 个 `VELA_NPUSR_*`/`VELA_NPUFG_*` 变量，`single_injection_ok=true, framegen_conflict=false, duplicates={}`；退游干净（`game_a_retired_clean=true`），测后 100% 还原与红线全绿（`redline.all_ok=true`） |
+| P10.02 | 跨插件 · 非Steam组合 | 受阻 | [P10](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 插件写入未通 · 2026-12-24 qa-agy004（aurora.wave88）仅由脚本直接经 `/usr/libexec/armada/armada-game-launch` 拉起 `agy-test-nonsteam.sh`（PID `1736592`，`FEX_APP_CONFIG`/argv/env 与单次包装校验通过），但未由 Aurora 非 Steam 快捷方式入口实启（`shots/p10-02-library-nonsteam.png` 停在「收藏夹 40」页而非「非 STEAM 17」），严守 0 虚升维持受阻 |
+| P10.03 | 跨插件 · 跨游戏切换 | 通过 | [P10](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 2026-12-24 qa-agy004（aurora.wave88 `41e89e29…` PID `1736231`）PASS：紧接 TUNIC（`553420`，带 13 个 Vela env）干净退游后，同活会话切换真启另一 Steam 游戏 Megabonk（`3405340`，`shots/p10-p1003-game-b-running.png` 显示「Megabonk ✓ 运行中」）；实读 `/proc/{1736647,1736727,1736749}/environ` 仅含 `SteamAppId=3405340`，`zero_stale_game_a_bleed=true`（零 Game A Vela/AppID 串游泄露），`single_injection_ok=true`；退游干净（`game_b_retired_clean=true`），测后 100% 还原与红线全绿（`redline.all_ok=true`） |
+| P10.04 | 跨插件 · 包装器只注入一次 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) · 2026-12-24 qa-agy004（aurora.wave88）复验 TUNIC（`553420`）/ Megabonk（`3405340`）及 `armada-game-launch` 样本均 `single_injection_ok=true, duplicates={}` |
 | P10.05 | 跨插件 · 保留启动参数 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
 | P10.06 | 跨插件 · 环境变量继承 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
 | P10.07 | 跨插件 · 保留HDR | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 游戏启停全程 DSI-1 hdr:false 与 120Hz/transform 保持一致 |
-| P10.08 | 跨插件 · 冲突提示 | 受阻 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · 只读检查已确认共存边界文案，实机触发跨插件冲突需改写多插件配置受只读红线约束 |
+| P10.08 | 跨插件 · 冲突提示 | 受阻 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · 只读检查已确认共存边界文案，实机触发跨插件冲突需改写多插件配置受只读红线约束 · 2026-12-24 qa-agy004（aurora.wave88 `shots/p10-04-qam-decky-coexistence.png`）复验 QAM Decky 顶部 3 条实机共存/冲突提示横幅（双帧生成 LSFG/Vela、启动避让、Armada Control 性能重叠），但未实测冲突启动交用户决定不静默覆盖流程，严守 0 虚升维持受阻 |
 | P10.09 | 跨插件 · 退出还原 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 VVVVVV/TUNIC 退出后首页焦点与 /etc/armada 哈希完全还原 |
 
 
@@ -1026,3 +1026,16 @@ W07–W09 集成（主仓 `22abae3b` 之上集成，随后以 `5cb02734` 提交�
 - **`P01a.03` 升级通过（+1）**：原装 QAM→Decky→Decky Clash ARM64 0 弹窗只读实屏读通全部真实配置项（`30/31-clash-panel-*.png`，零凭据泄露、`real_clash_unchanged=true`）。
 - **严守 0 虚升维持原态**：`P01a.02`（未做宿主机真实 `mihomo` 进程对照）、`P01a.04`（底缘仅见上传速率未完整截连接态）、`P01a.05–.07` 与 `P01b.01–.07/.09/.10`（`loopback_checks` 仅脚本自测 HTTP mock，未走 Aurora 或 Decky Clash 插件代码）、`P03a.03–.08` 与 `P03b.01–.05`（实机 QAM UI 4s 内仍停在「加载中」，仅隔离 Python 沙盒后端 11/11 通过且清零，不冒充 UI PASS）。
 - 本轮 SSoT 正式推进：**726/845 → 727/845（86.0%）**（5 failed / 107 blocked / 6 untested，完整场景保持 79/118）。
+
+
+## 2026-12-24 QA-AGY004 回填（wave88；+2 新 SSoT PASS：P10.01 / P10.03，SSoT 729/845）
+
+- qa-agy004（aurora.wave88 `41e89e29…`，23:08–23:10，证据 `D:\Aurora-Tools\qa-evidence\qa-agy004\`）：热切 `aurora.wave88`（PID `1736231`，Sway PID `61791` `libwlroots-0.20.so` 未变，`keys_sent=56`），终检 100% 还原回归 `aurora.wave42g`（PID `1737483`，Tab/Home），`report.json` `redline.all_ok=true`（kernel DPU/LUT/enc35 = 0/0/0/0，VDF 704 / userdata 4085 / saves 421 / boot 10 / prod 84 / app.ron / localconfig / 7 棵配置树全一致，`/run/vela-npu/power/` 0 写入，sshd 全程在线）。
+- **`P10.01` 升级通过（+1）**：多插件共存态下由 `aurora.wave88` 真启 TUNIC（`553420`，`p10-p1001-game-a-running.png`），`/proc/{1736390,1736470,1736492}/environ` 完整继承 `SteamAppId=553420` + 13 个 `VELA_NPUSR_*`/`VELA_NPUFG_*`，`single_injection_ok=true, framegen_conflict=false`，干净退游。
+- **`P10.03` 升级通过（+1）**：TUNIC 退游后同活会话切换真启 Megabonk（`3405340`，`p10-p1003-game-b-running.png`），`/proc/{1736647,1736727,1736749}/environ` 仅含 `SteamAppId=3405340`（`zero_stale_game_a_bleed=true`），干净退游；同期复验原已 PASS 的 **`P10.04`**（包装器单次注入）。
+- **严守 0 虚升维持原态**：
+  - `P10.02`（受阻）：脚本直接经 `/usr/libexec/armada/armada-game-launch` 拉起 `agy-test-nonsteam.sh`（PID `1736592`），未由 Aurora 非 Steam 快捷方式入口实启（`p10-02-library-nonsteam.png` 停在「收藏夹 40」）；`P10.08`（受阻）：`p10-04-qam-decky-coexistence.png` 复验 3 条实机共存横幅，但未测冲突启动交用户决定流程；
+  - `L08.11` / `L11.08` / `G01c.06`（受阻）：`scoped_loopback_fault` 仅 Python 脚本自测 `127.0.0.1` HTTP 断连沙盒（未走真实 Aurora 下载/工坊/云客户端），不计产品 PASS；
+  - `W05.05`（受阻，软件基线 `state p50=30.363ms / next_vblank p50=36.248ms`，缺 ≥240fps 外部相机）、`W09.01`（受阻，活 Sway `61791` 1201 帧 `mean=8.328ms / p99=8.373ms / drop=0.00%`, `sway 0.1% CPU`，缺同负载 KWin 对照）、`W09.04`（受阻，电池 Full 100% 缺放电态/独立功耗计）均补记基线并转《主人真手点检表》物理候选。
+- **附记发现**：`emulation-15s-probe.png` 实证 `Armada Emulation` 在 `aurora.wave88` 等待 ~14s 后可完整加载真实主菜单（`模拟器` / `前端` / `工具` / `Updates (2)`），解除 `qa-agy003` 4s 卡加载疑点。
+- 本轮 SSoT 正式推进：**727/845 → 729/845（86.3%）**（5 failed / 105 blocked / 6 untested，完整场景保持 79/118）。
