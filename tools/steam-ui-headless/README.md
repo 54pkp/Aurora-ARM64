@@ -39,11 +39,15 @@ measurements, not absolute reference node positions. Only fields with the observ
 trailing peer-shape geometry get the name-hidden network label; generic button
 surfaces are not classified as networks. No indicator semantics are inferred.
 The switch status is labeled unverified: measured thumb position is not a
-radio-state observation. One matching sidecar hash has independently verified
-blue-switch/green-check ink from the recorded non-identifying control regions;
-the renderer uses canonical palette tokens only, never gold pixels. For that
-capture the peer slots show neutral lock and unknown-signal symbols, without
-inferring security, strength, or current connectivity. It ignores
+radio-state observation. With no separate state document, the switch/connection
+and peer states remain unknown (no directional thumb or inferred marker).
+The optional AURORA_HEADLESS_SETTINGS_STATE_FILE selects a strict anonymous
+observation document independently of the layout bytes. Scene, locale,
+viewport, endpoint geometry and anonymous group counts must agree; formatting
+or ordering of equivalent JSON does not change appearance. The supplied
+recorded observation contains only independently verified control ink and
+anonymous silhouette roles, never names, credentials, security/strength or
+live radio state. The renderer uses canonical palette tokens, not gold pixels. It ignores
 capture text and images, has no live network provider or input handler, and
 leaves SSIDs, signal/security and connection values unpainted.
 The measured Settings transparent header inherits the two full-height TC-3
@@ -78,6 +82,7 @@ From a configured MSVC shell with the approved shared target available:
 $env:CARGO_TARGET_DIR = 'D:\Aurora-ARM64\target\win-ui-harness'
 $env:AURORA_HEADLESS_RENDER_ONLY = '1'
 $env:AURORA_HEADLESS_CAPTURE_LAYOUT_DIR = 'D:\Aurora-Tools\steamos-golden-1080p'
+$env:AURORA_HEADLESS_SETTINGS_STATE_FILE = Join-Path (Get-Location) 'tools\steam-ui-headless\fixtures\settings.internet.recorded.settings-state.json'
 $manifest = 'tools/steam-ui-headless/Cargo.toml'
 cargo test --offline --locked --target x86_64-pc-windows-msvc --manifest-path $manifest
 cargo run --offline --locked --target x86_64-pc-windows-msvc --manifest-path $manifest -- --all "$env:CARGO_TARGET_DIR\qa-local-run-new" --fixture-dir 'D:\Aurora-Tools\win-ui-fixture'

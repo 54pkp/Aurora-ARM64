@@ -7,7 +7,6 @@ use crate::steam_skin::SpPalette;
 use egui::{Align2, Color32, CornerRadius, Painter, Rect, pos2, vec2};
 use i18n::{Lang, tr_for_language};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 #[allow(dead_code)]
 #[path = "../../../crates/ui/src/icons.rs"]
@@ -50,14 +49,92 @@ const SECTION_KEYS: [&str; 2] = [
 // the Internet tabpanel, two known section boundaries, and button-role rows.
 const FIELD_CLASS: &str = "eKmEXJCm_lgme24Fp_HWt";
 const TAB_LABEL_CLASS: &str = "_4niDTAfIpKQoRx-CR_3K";
-// Snapshot-specific *visual* observation, not radio/connection truth. The
-// independently checked gold PNG SHA256 c29df786445e… contains #1a9fff on
-// the switch and #59bf40 on the leading check. Bind these observations to the
-// exact matched sidecar. Other captures stay neutral, never infer values.
-const RECORDED_VISUAL_LAYOUT_SHA: [u8; 32] = [
-    0xb9, 0x0d, 0x06, 0x1a, 0x80, 0xea, 0x86, 0xbe, 0x25, 0x9f, 0xc1, 0x91, 0x7e, 0xc2, 0xd4, 0xd8,
-    0x88, 0x38, 0xe0, 0x01, 0x91, 0x6f, 0xaa, 0x2a, 0xe0, 0x1e, 0x3b, 0x69, 0xf7, 0xf4, 0x5f, 0xba,
-];
+// A state document is selected independently of reference bytes. Geometry
+// witnesses sizes/slots only; state is an explicit recorded appearance.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum WifiVisual {
+    On,
+    Off,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum AnonymousLabel {
+    #[default]
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ConnectionVisual {
+    Connected,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum SecurityVisual {
+    Neutral,
+    #[default]
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum SignalVisual {
+    Unknown,
+    #[default]
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct AnonymousRowVisual {
+    label: AnonymousLabel,
+    connection: ConnectionVisual,
+    security_glyph: SecurityVisual,
+    signal_glyph: SignalVisual,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SourceKind {
+    RecordedControlVisuals,
+    // Cannot be selected by the production binary.
+    #[cfg(test)]
+    SyntheticTest,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateViewport {
+    width: u32,
+    height: u32,
+    dpr: f32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateProvenance {
+    source_kind: SourceKind,
+    scene: String,
+    locale: String,
+    viewport: StateViewport,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnonymousSettingsDocument {
+    schema_version: u8,
+    provenance: StateProvenance,
+    wifi_appearance: WifiVisual,
+    connected_rows: Vec<AnonymousRowVisual>,
+    available_rows: Vec<AnonymousRowVisual>,
+}
 
 pub(crate) fn label_keys() -> impl Iterator<Item = &'static str> {
     CATEGORIES
@@ -77,7 +154,7 @@ pub(crate) struct SettingsCapture {
     wifi_switch: SwitchAppearance,
     sections: [Rect; 2],
     network_fields: Vec<AnonymousField>,
-    recorded_visuals: bool,
+    wifi_visual: WifiVisual,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -113,6 +190,7 @@ struct AnonymousField {
     label: Option<Rect>,
     leading_marker: Option<Rect>,
     trailing_markers: Option<[Rect; 2]>,
+    visual: Option<AnonymousRowVisual>,
 }
 
 impl AnonymousField {
@@ -158,6 +236,7 @@ impl AnonymousField {
             label,
             leading_marker,
             trailing_markers,
+            visual: label.map(|_| AnonymousRowVisual::default()),
         }
     }
 
@@ -191,6 +270,7 @@ impl AnonymousField {
             label,
             leading_marker: self.leading_marker.map(left_relative),
             trailing_markers: self.trailing_markers.map(|boxes| boxes.map(right_relative)),
+            visual: self.visual,
         }
     }
 }
@@ -237,22 +317,46 @@ impl SwitchAppearance {
         Self { track, thumb }
     }
 
-    fn paint(&self, p: &Painter, recorded_visuals: bool) {
+    // Observed endpoint geometry validates provenance; it is never itself
+    // the state selector. Unknown deliberately has no directional thumb.
+    fn agrees_with(&self, visual: WifiVisual) -> bool {
+        match visual {
+            WifiVisual::On => (self.thumb.right() - self.track.right()).abs() <= 0.1,
+            WifiVisual::Off => (self.thumb.left() - self.track.left()).abs() <= 0.1,
+            WifiVisual::Unknown => true,
+        }
+    }
+
+    fn rendered_thumb(&self, visual: WifiVisual) -> Option<Rect> {
+        let x = match visual {
+            WifiVisual::On => self.track.right() - self.thumb.width(),
+            WifiVisual::Off => self.track.left(),
+            WifiVisual::Unknown => return None,
+        };
+        Some(Rect::from_min_size(
+            pos2(x, self.track.center().y - self.thumb.height() * 0.5),
+            self.thumb.size(),
+        ))
+    }
+
+    fn paint(&self, p: &Painter, visual: WifiVisual) {
         let radius = (self.track.height() * 0.5).round().clamp(0.0, 255.0) as u8;
         p.rect_filled(
             self.track,
             CornerRadius::same(radius),
-            if recorded_visuals && (self.thumb.right() - self.track.right()).abs() <= 0.1 {
+            if visual == WifiVisual::On {
                 SpPalette::BLUE_8
             } else {
                 SpPalette::SURFACE_TRANSLUCENT_15
             },
         );
-        p.circle_filled(
-            self.thumb.center(),
-            self.thumb.width() * 0.5,
-            SpPalette::HIGH_EMPHASIS,
-        );
+        if let Some(thumb) = self.rendered_thumb(visual) {
+            p.circle_filled(
+                thumb.center(),
+                thumb.width() * 0.5,
+                SpPalette::HIGH_EMPHASIS,
+            );
+        }
     }
 }
 
@@ -387,9 +491,75 @@ impl SettingsCapture {
             wifi_switch,
             sections,
             network_fields,
-            recorded_visuals: Sha256::digest(bytes).as_slice()
-                == RECORDED_VISUAL_LAYOUT_SHA.as_slice(),
+            wifi_visual: WifiVisual::Unknown,
         })
+    }
+
+    /// Bind one explicitly selected state recording to the structural capture.
+    /// No raw reference digest, private value, on-click payload, or guessed
+    /// signal/security state can select visual ink. Equivalent JSON yields the
+    /// same result. A conflicting endpoint or row/viewport provenance fails closed.
+    pub(crate) fn bind_state(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        dpr: f32,
+    ) -> Result<(), &'static str> {
+        let doc: AnonymousSettingsDocument = serde_json::from_slice(bytes)
+            .map_err(|_| "invalid sanitized Settings state document")?;
+        let p = &doc.provenance;
+        match p.source_kind {
+            SourceKind::RecordedControlVisuals => {}
+            #[cfg(test)]
+            SourceKind::SyntheticTest => {}
+        }
+        if doc.schema_version != 1
+            || p.scene != "settings.internet.default"
+            || !p.locale.eq_ignore_ascii_case("zh-CN")
+            || p.viewport.width != width
+            || p.viewport.height != height
+            || !p.viewport.dpr.is_finite()
+            || (p.viewport.dpr - dpr).abs() > 0.0001
+            || !self.wifi_switch.agrees_with(doc.wifi_appearance)
+        {
+            return Err("sanitized Settings state disagrees with capture provenance");
+        }
+        let mut connected = doc.connected_rows.iter();
+        let mut available = doc.available_rows.iter();
+        let mut assignment = Vec::new();
+        for (index, field) in self.network_fields.iter().enumerate() {
+            if field.label.is_none() {
+                continue; // unclassified buttons are never promoted to networks
+            }
+            let first_group = field.row.bottom() <= self.sections[1].top();
+            let visual = if first_group {
+                connected.next()
+            } else {
+                available.next()
+            }
+            .ok_or("sanitized Settings row count disagrees with capture")?;
+            if visual.connection == ConnectionVisual::Connected
+                && (!first_group || field.leading_marker.is_none())
+            {
+                return Err("connected marker lacks recorded structural evidence");
+            }
+            if (visual.security_glyph == SecurityVisual::Neutral
+                || visual.signal_glyph == SignalVisual::Unknown)
+                && field.trailing_markers.is_none()
+            {
+                return Err("peer marker lacks recorded structural evidence");
+            }
+            assignment.push((index, *visual));
+        }
+        if connected.next().is_some() || available.next().is_some() {
+            return Err("sanitized Settings row count disagrees with capture");
+        }
+        for (index, visual) in assignment {
+            self.network_fields[index].visual = Some(visual);
+        }
+        self.wifi_visual = doc.wifi_appearance;
+        Ok(())
     }
 
     // Independent TC-3 row flow. The evidence parser establishes which
@@ -460,7 +630,7 @@ impl SettingsCapture {
             wifi_switch: self.wifi_switch.flow_at(self.wifi_field, wifi_field),
             sections: [first_section, second_section],
             network_fields,
-            recorded_visuals: self.recorded_visuals,
+            wifi_visual: self.wifi_visual,
         }
     }
 
@@ -603,8 +773,7 @@ impl SettingsCapture {
             SpPalette::GREYNEUTRAL_12,
         );
         if status_width >= state_galley.size().x {
-            self.wifi_switch
-                .paint(&panel_painter, self.recorded_visuals);
+            self.wifi_switch.paint(&panel_painter, self.wifi_visual);
             paint::line(
                 &panel_painter,
                 pos2(switch_left, self.wifi_field.center().y),
@@ -617,25 +786,30 @@ impl SettingsCapture {
         }
 
         for field in &self.network_fields {
-            if let Some(label) = field.label.filter(|label| label.intersects(body)) {
-                draw(label, ANONYMOUS_NETWORK_KEY, w::font(16.0), ink);
-                if self.recorded_visuals {
-                    if let Some(marker) = field
-                        .leading_marker
-                        .filter(|_| field.row.bottom() <= self.sections[1].top())
-                    {
-                        panel_painter.text(
-                            marker.center(),
-                            Align2::CENTER_CENTER,
-                            icons::CHECK,
-                            w::font(marker.height()),
-                            SpPalette::PLAY_GREEN,
-                        );
+            if let (Some(label), Some(visual)) = (
+                field.label.filter(|label| label.intersects(body)),
+                field.visual,
+            ) {
+                match visual.label {
+                    AnonymousLabel::Hidden => {
+                        draw(label, ANONYMOUS_NETWORK_KEY, w::font(16.0), ink)
                     }
-                    if let Some([security_mark, signal_mark]) = field.trailing_markers {
-                        // Recorded shape roles, not parsed security/strength
-                        // values. The lock is neutral; the shared painter gets
-                        // unknown signal, never a guessed bar count or slash.
+                }
+                if visual.connection == ConnectionVisual::Connected
+                    && let Some(marker) = field.leading_marker
+                {
+                    panel_painter.text(
+                        marker.center(),
+                        Align2::CENTER_CENTER,
+                        icons::CHECK,
+                        w::font(marker.height()),
+                        SpPalette::PLAY_GREEN,
+                    );
+                }
+                if let Some([security_mark, signal_mark]) = field.trailing_markers {
+                    // These are explicit silhouette roles, not security/strength
+                    // values. The native signal painter receives only unknown.
+                    if visual.security_glyph == SecurityVisual::Neutral {
                         panel_painter.text(
                             security_mark.center(),
                             Align2::CENTER_CENTER,
@@ -643,6 +817,8 @@ impl SettingsCapture {
                             w::font(security_mark.height()),
                             SpPalette::GREYNEUTRAL_10,
                         );
+                    }
+                    if visual.signal_glyph == SignalVisual::Unknown {
                         super::paint_odin_wifi_icon(&panel_painter, signal_mark, None, 1.0);
                     }
                 }
@@ -757,6 +933,11 @@ fn in_order(rects: &[Rect]) -> bool {
 #[cfg(test)]
 pub(crate) fn synthetic_nodes_for_tests() -> Vec<serde_json::Value> {
     tests::evidence()
+}
+
+#[cfg(test)]
+pub(crate) fn synthetic_state_for_tests() -> serde_json::Value {
+    tests::state_document("on", "connected")
 }
 
 #[cfg(test)]
@@ -968,7 +1149,7 @@ mod tests {
     #[test]
     fn independent_flow_changes_with_viewport_without_claiming_recorded_visuals() {
         let capture = project(evidence()).unwrap();
-        assert!(!capture.recorded_visuals);
+        assert_eq!(capture.wifi_visual, WifiVisual::Unknown);
         let first = capture.flow(Rect::from_min_size(pos2(0.0, 40.0), vec2(1353.5, 679.5)));
         let second = capture.flow(Rect::from_min_size(pos2(0.0, 40.0), vec2(1536.0, 782.5)));
         assert!((first.rail.width() - 270.7).abs() < 0.1);
@@ -977,7 +1158,193 @@ mod tests {
         assert_eq!(first.network_fields[0].row.top(), 208.0);
         assert_eq!(first.network_fields[1].row.top(), 314.5);
         assert!(first.network_fields[2].label.is_none());
-        assert!(!second.recorded_visuals);
+        assert_eq!(second.wifi_visual, WifiVisual::Unknown);
+    }
+
+    pub(super) fn state_document(wifi: &str, connection: &str) -> Value {
+        let row = |mark| {
+            json!({
+                "label": "hidden", "connection": mark,
+                "security_glyph": "neutral", "signal_glyph": "unknown",
+            })
+        };
+        json!({
+            "schema_version": 1,
+            "provenance": {
+                "source_kind": "synthetic_test", "scene":"settings.internet.default", "locale":"zh-CN",
+                "viewport":{"width":1536,"height":864,"dpr":1.25},
+            },
+            "wifi_appearance": wifi,
+            "connected_rows":[row(connection)],
+            "available_rows":[row("unknown")],
+        })
+    }
+
+    fn bind(capture: &mut SettingsCapture, doc: &Value) -> Result<(), &'static str> {
+        capture.bind_state(&serde_json::to_vec(doc).unwrap(), 1536, 864, 1.25)
+    }
+
+    #[test]
+    fn state_binding_is_independent_of_equivalent_layout_serialization() {
+        let doc = state_document("on", "connected");
+        let mut compact = project(evidence()).unwrap();
+        let different_serialization =
+            serde_json::to_vec_pretty(&json!({"nodes": evidence()})).unwrap();
+        let mut pretty = SettingsCapture::parse(&different_serialization, 1536.0, 864.0).unwrap();
+        bind(&mut compact, &doc).unwrap();
+        bind(&mut pretty, &doc).unwrap();
+        assert_eq!(compact, pretty);
+        assert_eq!(compact.wifi_visual, WifiVisual::On);
+        assert_eq!(
+            compact
+                .wifi_switch
+                .rendered_thumb(WifiVisual::On)
+                .unwrap()
+                .right(),
+            compact.wifi_switch.track.right()
+        );
+        assert_eq!(
+            compact.network_fields[0].visual.unwrap().connection,
+            ConnectionVisual::Connected
+        );
+        assert_eq!(
+            compact.network_fields[1].visual.unwrap().signal_glyph,
+            SignalVisual::Unknown
+        );
+        assert!(compact.network_fields[2].visual.is_none());
+    }
+
+    #[test]
+    fn off_and_unknown_do_not_infer_state_from_layout_thumb_or_peer_slots() {
+        let mut nodes = evidence();
+        let count = nodes.len();
+        nodes[count - 1]["rect"] = json!([1430.0, 114.0, 22.0, 22.0]);
+        let mut off = project(nodes).unwrap();
+        bind(&mut off, &state_document("off", "unknown")).unwrap();
+        assert_eq!(off.wifi_visual, WifiVisual::Off);
+        assert_eq!(
+            off.wifi_switch
+                .rendered_thumb(off.wifi_visual)
+                .unwrap()
+                .left(),
+            off.wifi_switch.track.left()
+        );
+        assert_eq!(
+            off.network_fields[0].visual.unwrap().connection,
+            ConnectionVisual::Unknown
+        );
+        assert!(
+            off.wifi_switch
+                .rendered_thumb(WifiVisual::Unknown)
+                .is_none()
+        );
+
+        let mut unknown = project(evidence()).unwrap();
+        assert_eq!(unknown.wifi_visual, WifiVisual::Unknown);
+        assert!(
+            unknown
+                .wifi_switch
+                .rendered_thumb(unknown.wifi_visual)
+                .is_none()
+        );
+        assert_eq!(
+            unknown.network_fields[0].visual.unwrap().security_glyph,
+            SecurityVisual::Hidden
+        );
+        bind(&mut unknown, &state_document("unknown", "unknown")).unwrap();
+        assert_eq!(
+            unknown.network_fields[0].visual.unwrap().connection,
+            ConnectionVisual::Unknown
+        );
+        assert!(
+            unknown
+                .wifi_switch
+                .rendered_thumb(unknown.wifi_visual)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn painter_uses_independent_on_off_connected_and_unknown_visuals() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1536.0, 864.0));
+        let mut on = project(evidence()).unwrap();
+        bind(&mut on, &state_document("on", "connected")).unwrap();
+        let mut left = evidence();
+        let count = left.len();
+        left[count - 1]["rect"] = json!([1430.0, 114.0, 22.0, 22.0]);
+        let mut off = project(left).unwrap();
+        bind(&mut off, &state_document("off", "unknown")).unwrap();
+        let unknown = project(evidence()).unwrap();
+        for (capture, expect_on, expect_check, expect_peer) in [
+            (on, true, true, true),
+            (off, false, false, true),
+            (unknown, false, false, false),
+        ] {
+            let track = capture.flow(screen).wifi_switch.track;
+            let ctx = egui::Context::default();
+            ctx.set_fonts(crate::scene::fixture_fonts(false, None));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                capture.paint(ui.painter(), screen, Lang::English)
+            });
+            out.textures_delta.clear();
+            let fill = out
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    egui::Shape::Rect(r) if r.rect == track => Some(r.fill),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                fill,
+                if expect_on {
+                    SpPalette::BLUE_8
+                } else {
+                    SpPalette::SURFACE_TRANSLUCENT_15
+                }
+            );
+            let labels: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|item| match &item.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(labels.contains(&icons::CHECK), expect_check);
+            assert_eq!(labels.contains(&icons::LOCK_SIMPLE), expect_peer);
+            assert_eq!(
+                labels
+                    .iter()
+                    .filter(|&&s| s == "Network (name hidden)")
+                    .count(),
+                2
+            );
+            assert!(labels.contains(&"State unverified"));
+        }
+    }
+
+    #[test]
+    fn sanitized_state_rejects_private_extra_fields_and_conflicting_provenance() {
+        let mut capture = project(evidence()).unwrap();
+        let mut doc = state_document("on", "connected");
+        doc["connected_rows"][0]["ssid"] = json!("never accepted");
+        assert!(bind(&mut capture, &doc).is_err());
+        let mut doc = state_document("on", "connected");
+        doc["provenance"]["viewport"]["dpr"] = json!(1.42);
+        assert!(bind(&mut capture, &doc).is_err());
+        let mut doc = state_document("on", "connected");
+        doc["available_rows"] = json!([]);
+        assert!(bind(&mut capture, &doc).is_err());
+        assert!(bind(&mut capture, &state_document("off", "unknown")).is_err());
+        let mut doc = state_document("on", "connected");
+        doc["available_rows"][0]["connection"] = json!("connected");
+        assert!(bind(&mut capture, &doc).is_err());
+        assert_eq!(capture.wifi_visual, WifiVisual::Unknown);
     }
 
     #[test]

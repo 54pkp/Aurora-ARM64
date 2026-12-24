@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "provenance": {
+    "source_kind": "recorded_control_visuals",
+    "scene": "settings.internet.default",
+    "locale": "zh-CN",
+    "viewport": {
+      "width": 1353,
+      "height": 761,
+      "dpr": 1.42
+    }
+  },
+  "wifi_appearance": "on",
+  "connected_rows": [
+    {
+      "label": "hidden",
+      "connection": "connected",
+      "security_glyph": "neutral",
+      "signal_glyph": "unknown"
+    }
+  ],
+  "available_rows": [
+    {
+      "label": "hidden",
+      "connection": "unknown",
+      "security_glyph": "neutral",
+      "signal_glyph": "unknown"
+    },
+    {
+      "label": "hidden",
+      "connection": "unknown",
+      "security_glyph": "neutral",
+      "signal_glyph": "unknown"
+    },
+    {
+      "label": "hidden",
+      "connection": "unknown",
+      "security_glyph": "neutral",
+      "signal_glyph": "unknown"
+    },
+    {
+      "label": "hidden",
+      "connection": "unknown",
+      "security_glyph": "neutral",
+      "signal_glyph": "unknown"
+    },
+    {
+      "label": "hidden",
+      "connection": "unknown",
+      "security_glyph": "neutral",
+      "signal_glyph": "unknown"
+    },
+    {
+      "label": "hidden",
+      "connection": "unknown",
+      "security_glyph": "neutral",
+      "signal_glyph": "unknown"
+    },
+    {
+      "label": "hidden",
+      "connection": "unknown",
+      "security_glyph": "neutral",
+      "signal_glyph": "unknown"
+    },
+    {
+      "label": "hidden",
+      "connection": "unknown",
+      "security_glyph": "neutral",
+      "signal_glyph": "unknown"
+    }
+  ]
+}

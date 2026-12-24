@@ -113,6 +113,34 @@ impl CaptureViewport {
         Ok(layout.viewport)
     }
 
+    /// Optional, explicitly selected anonymous observation document. The
+    /// state loader is independent of reference-layout byte serialization.
+    pub fn with_settings_state(mut self, path: &Path) -> Result<Self, Box<dyn Error>> {
+        const MAX_STATE: u64 = 16 * 1024;
+        if !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".settings-state.json"))
+        {
+            return Err("expected an explicit .settings-state.json observation file".into());
+        }
+        let file = File::open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > MAX_STATE {
+            return Err("expected a regular bounded Settings state document".into());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_STATE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_STATE {
+            return Err("Settings state document exceeds 16 KiB".into());
+        }
+        self.settings
+            .as_mut()
+            .ok_or("Settings state requires measured layout evidence")?
+            .bind_state(&bytes, self.width, self.height, self.dpr)?;
+        Ok(self)
+    }
+
     pub fn dpr(&self) -> f32 {
         self.dpr
     }
@@ -166,13 +194,44 @@ mod tests {
         }
     }
 
+    const TEST_STATE_FILE: &str = "synthetic.settings-state.json";
+
     impl Drop for SyntheticLayoutSet {
         fn drop(&mut self) {
             for name in LAYOUT_FILES {
                 let _ = fs::remove_file(self.0.join(name));
             }
+            let _ = fs::remove_file(self.0.join(TEST_STATE_FILE));
             let _ = fs::remove_dir(&self.0);
         }
+    }
+
+    #[test]
+    fn explicit_state_file_changes_visual_model_not_layout_serialization() {
+        let files = SyntheticLayoutSet::new();
+        let state_path = files.0.join(TEST_STATE_FILE);
+        let doc = crate::scene::settings_capture::synthetic_state_for_tests();
+        fs::write(&state_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        let plain = CaptureViewport::read_odin_layout_set(&files.0).unwrap();
+        let selected = plain.clone().with_settings_state(&state_path).unwrap();
+        assert_ne!(plain, selected);
+        let layout = fs::read(files.0.join(LAYOUT_FILES[3])).unwrap();
+        let equivalent = serde_json::from_slice::<serde_json::Value>(&layout).unwrap();
+        fs::write(
+            files.0.join(LAYOUT_FILES[3]),
+            serde_json::to_vec_pretty(&equivalent).unwrap(),
+        )
+        .unwrap();
+        let selected_equivalent = CaptureViewport::read_odin_layout_set(&files.0)
+            .unwrap()
+            .with_settings_state(&state_path)
+            .unwrap();
+        assert_eq!(selected, selected_equivalent);
+        assert!(
+            CaptureViewport::ODIN_1080P
+                .with_settings_state(&state_path)
+                .is_err()
+        );
     }
 
     #[test]

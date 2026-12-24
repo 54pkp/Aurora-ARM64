@@ -13,7 +13,8 @@ usage: aurora-steam-ui-headless OUTPUT.png
        aurora-steam-ui-headless --all NEW_DIRECTORY [--fixture-dir DIR | --texture PNG]
        aurora-steam-ui-headless --list-scenes
 All outputs must be fresh. --texture overrides only home-recents-textured.
-Fixture settings-chrome and --all require AURORA_HEADLESS_CAPTURE_LAYOUT_DIR.";
+Fixture settings-chrome and --all require AURORA_HEADLESS_CAPTURE_LAYOUT_DIR.
+Optional recorded state: AURORA_HEADLESS_SETTINGS_STATE_FILE (anonymous .settings-state.json).";
 
 enum Assets {
     Synthetic,
@@ -30,7 +31,9 @@ fn write_frame(
 ) -> Result<(), Box<dyn Error>> {
     let frame = match assets {
         Assets::Directory(fixtures) => match viewport {
-            Some(measured) => gate.capture_with_measured_fixture(scene, fixtures, measured.clone())?,
+            Some(measured) => {
+                gate.capture_with_measured_fixture(scene, fixtures, measured.clone())?
+            }
             None => gate.capture_with_fixture(scene, fixtures)?,
         },
         Assets::Texture(texture) if scene == Scene::HomeRecentsTextured => {
@@ -91,9 +94,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         _ => return Err(USAGE.into()),
     };
+    let settings_state = env::var_os("AURORA_HEADLESS_SETTINGS_STATE_FILE");
     let viewport = match env::var_os("AURORA_HEADLESS_CAPTURE_LAYOUT_DIR") {
         Some(dir) if matches!(&assets, Assets::Directory(_)) => {
-            let measured = CaptureViewport::read_odin_layout_set(Path::new(&dir))?;
+            let mut measured = CaptureViewport::read_odin_layout_set(Path::new(&dir))?;
+            if let Some(state) = &settings_state {
+                measured = measured.with_settings_state(Path::new(state))?;
+                println!("verified independent anonymous Settings observation document");
+            }
             println!(
                 "verified four zh-CN layout sidecars, DPR={}",
                 measured.dpr()
@@ -101,6 +109,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             Some(measured)
         }
         Some(_) => return Err("measured capture layout requires --fixture-dir".into()),
+        None if settings_state.is_some() => {
+            return Err("Settings state requires measured capture layout".into());
+        }
         None => None,
     };
     // Do not leave a partial --all output directory or misleading Settings
