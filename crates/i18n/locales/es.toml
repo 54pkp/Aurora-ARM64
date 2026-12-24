@@ -3262,6 +3262,8 @@
 "Could not read the recorded sample." = "No se pudo leer la muestra guardada."
 "HDR metadata property detected. HDR status unknown." = "Propiedad de metadatos HDR detectada. Estado HDR desconocido."
 "HDR metadata property unconfirmed. HDR status unknown." = "Propiedad de metadatos HDR sin confirmar. Estado HDR desconocido."
+"DSI-1 HDR experiment: 650 nits configured; panel brightness and scanout are not verified." = "Experimento HDR de DSI-1: se han configurado 650 nits; no se han verificado el brillo del panel ni la salida directa."
+"DSI-1 HDR experiment: output or plane support is unconfirmed; HDR application status could not be verified." = "Experimento HDR de DSI-1: no se ha confirmado la compatibilidad de la salida o del plano; no se ha podido verificar si se está aplicando HDR."
 "LUT-capable primary planes advertising 270° · AR24 × {argb} · XR24 × {xrgb}" = "Planos primarios con soporte LUT que anuncian giro de 270° · AR24 × {argb} · XR24 × {xrgb}"
 "Last check · Internal panel" = "Última comprobación · Pantalla interna"
 "Per-plane color query unavailable. LUT support unknown." = "No se puede consultar el color por plano. Se desconoce si admite LUT."

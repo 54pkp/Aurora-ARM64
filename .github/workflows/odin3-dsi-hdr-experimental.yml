@@ -1,0 +1,137 @@
+name: Odin DSI HDR experimental compile and reverse audit
+
+on:
+  push:
+    branches:
+      - exp/odin3-dsi-hdr-v6-w52az
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-hdr-compile:
+    # This is NOT a product, release or managed-device workflow.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/exp/odin3-dsi-hdr-v6-w52az'
+    runs-on: ubuntu-24.04-arm
+    container: registry.fedoraproject.org/fedora:44
+    timeout-minutes: 25
+    env:
+      SWAY_REV: 88869399f421d9180dd8b6ed0b5a1f4a3585d252
+      SWAY_SHA: ce99acaba09282e565313699636f767a62c4d6aa772c036b3dd26762be8e0676
+      WLR_SHA: 972c7ac44b17828f4702bfae7cd8347346a3fb5b2c1076cfa2c3fcedac5ec343
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Validate and compile a disposable private pair (no display or device)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/exp/odin3-dsi-hdr-v6-w52az
+          test "$(uname -m)" = aarch64
+          unset WLR_ODIN_DSI_HDR ARMADA_HDR_NITS WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK DISPLAY
+          dnf -y --setopt=install_weak_deps=False install \
+            gcc diffutils meson ninja-build pkgconf-pkg-config binutils tar gzip patch \
+            curl coreutils findutils grep python3 \
+            wayland-devel wayland-protocols-devel libxkbcommon-devel \
+            json-c-devel pcre2-devel cairo-devel pango-devel pixman-devel libevdev-devel \
+            libinput-devel libxcb-devel libdrm-devel systemd-devel xcb-util-wm-devel \
+            mesa-libgbm-devel libglvnd-devel glslang vulkan-loader-devel vulkan-headers \
+            'pkgconfig(libdisplay-info)' 'pkgconfig(libseat)' 'pkgconfig(hwdata)' \
+            'pkgconfig(libliftoff)' 'pkgconfig(lcms2)' 'pkgconfig(xwayland)' \
+            'pkgconfig(xcb-renderutil)'
+          repo="$GITHUB_WORKSPACE"
+          scratch="$(mktemp -d "$RUNNER_TEMP/odin-dsi-hdr.XXXXXX")"
+          prefix="$scratch/private"
+          cd "$scratch"
+          python3 -B "$repo/tools/test_odin3_dsi_hdr_ci.py"
+          python3 -B "$repo/tools/test_odin3_hdr_report.py"
+
+          # No fuzz or offset, no automatic reversal, and no silent skips.
+          strict_patch() {
+            local src="$1" delta="$2"; shift 2
+            patch --batch --fuzz=0 --no-backup-if-mismatch -p1 -d "$src" "$@" < "$delta" | tee patch.log
+            if grep -Eiq 'offset|fuzz|reversed|failed|skipping|saving rejects|previously applied' patch.log; then
+              echo 'Patch application is not exact; stop.'
+              return 1
+            fi
+          }
+
+          # File content + symlink destinations + directory inventory, sorted
+          # and relative to the fixed source tree (all output lives in scratch).
+          tree_manifest() (
+            cd "$1"
+            export LC_ALL=C
+            find . -type f -print0 | sort -z | xargs -0 -r sha256sum
+            find . -type l -printf 'L %p -> %l\n' | sort
+            find . -type d -printf 'D %p\n' | sort
+          )
+
+          curl -fsSL --retry 3 \
+            'https://gitlab.freedesktop.org/wlroots/wlroots/-/archive/0.20.2/wlroots-0.20.2.tar.gz' -o wlr.tar.gz
+          echo "$WLR_SHA  wlr.tar.gz" | sha256sum -c -
+          tar -xzf wlr.tar.gz
+          wlr="$scratch/wlroots-0.20.2"
+          patches="$repo/packaging/odin3/experiments"
+          rotation="$patches/wlroots-0.20.2-rotation.patch"
+          hdr="$patches/wlroots-0.20.2-dsi-hdr.patch"
+          strict_patch "$wlr" "$rotation" --forward --dry-run
+          strict_patch "$wlr" "$rotation" --forward
+          tree_manifest "$wlr" > rotation-only.manifest
+          strict_patch "$wlr" "$hdr" --forward --dry-run
+          strict_patch "$wlr" "$hdr" --forward
+          tree_manifest "$wlr" > candidate.manifest
+
+          # Pure policy binaries: no wlroots runtime, DRM FD, socket or LUT path.
+          cc -std=c11 -Wall -Wextra -Werror -UNDEBUG \
+            "$wlr/tests/odin-dsi-hdr-policy.c" -o hdr-policy-original
+          ./hdr-policy-original
+          cc -std=c11 -Wall -Wextra -Werror -UNDEBUG -I"$wlr/backend/drm" \
+            "$repo/tools/test-odin3-dsi-hdr-policy.c" -o hdr-policy-reverse
+          ./hdr-policy-reverse
+
+          meson setup wlr-build "$wlr" --buildtype=release --wrap-mode=nofallback \
+            --prefix="$prefix" --libdir=lib64 -Dexamples=false -Dxwayland=enabled \
+            -Drenderers=gles2,vulkan -Dbackends=drm,libinput,x11 -Dcolor-management=enabled
+          meson compile -C wlr-build
+          # Private prefix only; no service, system install or artifact upload.
+          meson install -C wlr-build --no-rebuild
+          export PKG_CONFIG_PATH="$prefix/lib64/pkgconfig"
+          export LD_LIBRARY_PATH="$prefix/lib64"
+          test "$(pkg-config --variable=prefix wlroots-0.20)" = "$prefix"
+          test "$(pkg-config --modversion wlroots-0.20)" = 0.20.2
+          curl -fsSL --retry 3 "https://codeload.github.com/swaywm/sway/tar.gz/$SWAY_REV" -o sway.tar.gz
+          echo "$SWAY_SHA  sway.tar.gz" | sha256sum -c -
+          tar -xzf sway.tar.gz
+          sway="$scratch/sway-$SWAY_REV"
+          strict_patch "$sway" "$patches/sway-1.12-text-input.patch" --forward --dry-run
+          strict_patch "$sway" "$patches/sway-1.12-text-input.patch" --forward
+          cp "$patches/odin-present.h" "$sway/include/sway/"
+          strict_patch "$sway" "$patches/sway-1.12-presentation.patch" --forward --dry-run
+          strict_patch "$sway" "$patches/sway-1.12-presentation.patch" --forward
+          cc -std=c11 -Wall -Wextra -Werror -I"$patches" \
+            "$repo/tools/test-odin3-present-history.c" -o presentation-history-test
+          ./presentation-history-test
+          meson setup sway-build "$sway" --buildtype=release --wrap-mode=nofallback \
+            --prefix="$prefix" --libdir=lib64 -Dman-pages=disabled -Ddefault-wallpaper=false
+          meson compile -C sway-build
+          readelf -h "$prefix/lib64/libwlroots-0.20.so" | grep -E 'Machine: +AArch64$'
+          readelf -h sway-build/sway/sway | grep -E 'Machine: +AArch64$'
+          ldd sway-build/sway/sway > dependencies
+          grep -F "libwlroots-0.20.so => $prefix/lib64/" dependencies
+          if grep 'not found' dependencies; then exit 1; fi
+          sha256sum "$prefix/lib64/libwlroots-0.20.so" sway-build/sway/sway "$rotation" "$hdr"
+
+          # Reverse only the experiment, not reset-v2/rotation. Full source
+          # manifest must match the original rotation-only tree byte-for-byte.
+          strict_patch "$wlr" "$hdr" --reverse --dry-run
+          strict_patch "$wlr" "$hdr" --reverse
+          tree_manifest "$wlr" > reversed.manifest
+          cmp rotation-only.manifest reversed.manifest
+          strict_patch "$wlr" "$hdr" --forward --dry-run
+          strict_patch "$wlr" "$hdr" --forward
+          tree_manifest "$wlr" > reapplied.manifest
+          cmp candidate.manifest reapplied.manifest
+          test -z "${WLR_ODIN_DSI_HDR+x}${ARMADA_HDR_NITS+x}"
+          echo 'Compile, policy and source reversal audit only; hardware, panel, real scanout and Lab are NOT_RUN.'

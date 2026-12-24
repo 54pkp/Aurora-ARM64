@@ -3242,6 +3242,8 @@
 "Could not read the recorded sample." = "无法读取录制样本。"
 "HDR metadata property detected. HDR status unknown." = "已检测到 HDR 元数据属性。HDR 状态未知。"
 "HDR metadata property unconfirmed. HDR status unknown." = "尚未确认 HDR 元数据属性。HDR 状态未知。"
+"DSI-1 HDR experiment: 650 nits configured; panel brightness and scanout are not verified." = "DSI-1 HDR 实验：已配置 650 尼特；面板亮度和直出尚未验证。"
+"DSI-1 HDR experiment: output or plane support is unconfirmed; HDR application status could not be verified." = "DSI-1 HDR 实验：尚未确认输出或平面的支持情况；未能验证 HDR 应用状态。"
 "LUT-capable primary planes advertising 270° · AR24 × {argb} · XR24 × {xrgb}" = "支持 LUT 且声明可旋转 270° 的主平面 · AR24 × {argb} · XR24 × {xrgb}"
 "Last check · Internal panel" = "上次检测 · 内屏"
 "Per-plane color query unavailable. LUT support unknown." = "无法查询逐平面色彩能力。LUT 支持情况未知。"

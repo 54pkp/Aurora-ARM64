@@ -1,6 +1,9 @@
 """Offline HDR and scanout evidence. No compositor, device or account needed."""
 
+import hashlib
 import io
+import struct
+import tempfile
 import json
 import runpy
 import subprocess
@@ -358,6 +361,128 @@ class MetadataBytes(unittest.TestCase):
             "unknown-format-or-modifier",
         ])
         self.assertNotIn("private", json.dumps(result))
+
+
+class Dsi650Pq(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Deliberately synthetic: shape is not product provenance.
+        words = struct.Struct("<4I")
+        shaper = [words.pack(v, v, v, 0) for v in
+                  [((i * 65535 + 128) // 256) * 65537 for i in range(257)]]
+        values = [(i * 46200 // 16) * 65537 for i in range(17)]
+        cube = [words.pack(r, g, b, 0) for b in values for g in values for r in values]
+        cls.raw = b"".join(shaper + cube)
+        cls.pin = hashlib.sha256(cls.raw).hexdigest()
+        cls.parts = REPORT["dsi650_reference"](cls.raw, cls.pin)
+
+    def record(self):
+        data = dict(observations(), schema=REPORT["DSI650_SCHEMA"], source="sdr-gamma22-bt709")
+        for frame in data["frames"]:
+            frame["color"] = {
+                "flip": frame["flip"][:], "t_ns": frame["planes"][0]["t_ns"], "pipeline": 71,
+                "signal": {"connector": 36, "crtc": 257, "colorspace": "BT2020_RGB",
+                           "source_explicit": True, "source_tf": 2, "source_primaries": 1,
+                           "output_tf": 11, "output_primaries": 6},
+                "metadata": {"blob_id": 19, "raw_hex": MetadataBytes.RAW.hex()},
+                "ops": [
+                    dict(id=71, type=1, size=257, next=72, interp=0, bypass=False,
+                         data_blob_id=21, data_bytes=4112, data_sha256=self.parts[0]),
+                    dict(id=72, type=4, size=17, next=0, interp=0, bypass=False,
+                         data_blob_id=22, data_bytes=78608, data_sha256=self.parts[1]),
+                ],
+            }
+        return data
+
+    def review(self, data):
+        return REPORT["dsi650_pq"](data, self.parts, self.pin)
+
+    def test_distinct_pq_path_and_legacy_native_gamma_unchanged(self):
+        out = self.review(self.record())
+        self.assertEqual(out["scope"], "fixture")
+        self.assertEqual(out["scanout"], "primary-aligned")
+        self.assertEqual(out["pq_binding"], "same-flip-indicators-aligned")
+        self.assertEqual(out["device_acceptance"], "not_verified")
+        self.assertNotIn("auto_hdr", out)
+        self.assertEqual(REPORT["observations"](observations())["auto_hdr"], "plane-lut-consistent")
+        with self.assertRaises(ValueError):
+            REPORT["observations"](self.record())
+
+    def test_ref_rejects_wrong_pin_truncation_and_native_white_scaling(self):
+        bad = bytearray(self.raw)
+        struct.pack_into("<4I", bad, len(bad) - 16, 0xffffffff, 0xffffffff, 0xffffffff, 0)
+        for raw, pin in ((self.raw, "0" * 64), (self.raw[:-1], self.pin),
+                         (bad, hashlib.sha256(bad).hexdigest())):
+            with self.assertRaises(ValueError):
+                REPORT["dsi650_reference"](raw, pin)
+
+    def test_scope_source_formats_and_direct_are_required(self):
+        for change in ({"path": "compositor"}, {"hz": 60}, {"source": "hdr10"},
+                       {"source": "sdr-gamma22-native"}):
+            self.assertEqual(self.review(dict(self.record(), **change))["pq_binding"], "unverified")
+        data = self.record()
+        data["frames"][1]["planes"][0]["fourcc"] = "XR30"
+        self.assertEqual(self.review(data)["pq_binding"], "unverified")
+        data = self.record()
+        data["frames"][0]["direct"] = False
+        self.assertEqual(self.review(data)["pq_binding"], "unverified")
+
+    def test_signal_needs_current_explicit_sdr_and_same_connector_state(self):
+        for changes in ({"colorspace": "Default"}, {"source_tf": 11}, {"source_primaries": 6},
+                        {"source_explicit": 1}, {"crtc": 258}, {"output_tf": 2},
+                        {"output_primaries": 1}, {"connector": 37}):
+            with self.subTest(changes=changes):
+                data = self.record()
+                data["frames"][1]["color"]["signal"].update(changes)
+                self.assertEqual(self.review(data)["pq_binding"], "unverified")
+
+    def test_missing_wrong_or_unbound_raw_metadata(self):
+        raw = bytearray(MetadataBytes.RAW)
+        raw[4] = 3
+        for blob in (None, PQ, {"blob_id": 0, "raw_hex": MetadataBytes.RAW.hex()},
+                     {"blob_id": 19, "raw_hex": raw.hex()},
+                     {"blob_id": 20, "raw_hex": MetadataBytes.RAW.hex()}):
+            data = self.record()
+            data["frames"][1]["color"]["metadata"] = blob
+            self.assertEqual(self.review(data)["pq_binding"], "unverified")
+
+    def test_exact_flip_and_shared_snapshot_required(self):
+        for position in range(6):
+            data = self.record()
+            data["frames"][1]["color"]["flip"][position] += (1000 if position == 1 else 1)
+            self.assertEqual(self.review(data)["pq_binding"], "unverified")
+        data = self.record()
+        data["frames"][0]["color"]["t_ns"] += 1000
+        self.assertEqual(self.review(data)["pq_binding"], "unverified")
+        data["frames"][0]["color"]["t_ns"] = data["frames"][1]["flip"][1]
+        self.assertEqual(self.review(data)["pq_binding"], "unverified")
+
+    def test_two_active_linked_reference_data_blobs_required(self):
+        for changed in ({"next": 71}, {"data_blob_id": 21}, {"data_bytes": 4112},
+                        {"data_sha256": self.parts[0]}, {"bypass": 0}, {"bypass": True},
+                        {"type": 1}, {"size": 257}, {"interp": 1}, {"id": 73}):
+            data = self.record()
+            data["frames"][1]["color"]["ops"][1].update(changed)
+            self.assertEqual(self.review(data)["pq_binding"], "unverified")
+        data = self.record()
+        data["frames"][1]["color"]["pipeline"] = 72
+        self.assertEqual(self.review(data)["pq_binding"], "unverified")
+
+    def test_cli_requires_independently_pinned_saved_artifact(self):
+        payload = json.dumps(self.record()).encode()
+        args = ["--dsi650-pq", "-"]
+        self.assertEqual(cli(payload, *args).returncode, 2)
+        with tempfile.TemporaryDirectory(dir=ROOT) as d:
+            path = Path(d) / "candidate.lut"
+            path.write_bytes(self.raw)
+            args += ["--candidate-lut", path, "--candidate-lut-sha256"]
+            run = cli(payload, *args, self.pin)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(json.loads(run.stdout)["dsi650_pq"]["scope"], "fixture")
+            self.assertNotIn("observations", json.loads(run.stdout))
+            bad = cli(payload, *args, "e" * 64)
+            self.assertEqual(bad.returncode, 2)
+            self.assertFalse(bad.stdout)
 
 
 class InputSafety(unittest.TestCase):

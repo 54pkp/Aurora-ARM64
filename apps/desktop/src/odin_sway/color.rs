@@ -36,6 +36,22 @@ pub(super) fn model() -> super::Result<()> {
 
 pub(super) fn stream(method: &std::ffi::OsStr) -> super::Result<()> {
     use std::io::{IsTerminal, Write};
+    // The existing uniform/neutral exports are native gamma-2.2, not PQ.
+    if method == std::ffi::OsStr::new("dsi650-pq") {
+        if !dsi_hdr_requested() {
+            return Err("DSI HDR experiment not selected".into());
+        }
+        let mut out = io::stdout().lock();
+        if out.is_terminal() {
+            return Err("binary tables require a file or pipe".into());
+        }
+        let tables = lut::Tables::build(100., 650., lut::Method::Uniform).ok_or("invalid DSI model")?;
+        let (shaper, cube) = tables.dsi650_pq_payloads().ok_or("invalid DSI LUT pair")?;
+        out.write_all(&shaper)?;
+        out.write_all(&cube)?;
+        out.flush()?;
+        return Ok(());
+    }
     let kind = match method.to_str() {
         Some("uniform") => lut::Method::Uniform,
         Some("neutral") => lut::Method::Neutral,
@@ -49,6 +65,15 @@ pub(super) fn stream(method: &std::ffi::OsStr) -> super::Result<()> {
     out.write_all(&table.bytes())?;
     out.flush()?;
     Ok(())
+}
+
+pub(crate) fn dsi_hdr_configured(gate: Option<&str>, peak: Option<&str>) -> bool {
+    gate == Some("1") && peak == Some("650")
+}
+
+pub(crate) fn dsi_hdr_requested() -> bool {
+    dsi_hdr_configured(std::env::var("WLR_ODIN_DSI_HDR").ok().as_deref(),
+        std::env::var("ARMADA_HDR_NITS").ok().as_deref())
 }
 
 const MAX_BYTES: usize = 256 * 1024;
@@ -156,6 +181,13 @@ pub(crate) struct Report {
     pub plane_color_api: bool,
     pub hdr_metadata_property: bool,
     pub crtc_lut: bool,
+}
+
+impl Report {
+    // Inventory is only a prerequisite, never an assertion of active PQ or calibrated luminance.
+    pub(crate) fn dsi_lut_candidate(&self) -> bool {
+        self.plane_color_api && self.primary > 0 && self.hdr_metadata_property
+    }
 }
 
 fn inspect(data: &[u8]) -> Option<Report> {

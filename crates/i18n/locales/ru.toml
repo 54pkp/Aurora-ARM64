@@ -3371,6 +3371,8 @@
 "Could not read the recorded sample." = "Не удалось прочитать записанный образец."
 "HDR metadata property detected. HDR status unknown." = "Свойство метаданных HDR обнаружено. Статус HDR неизвестен."
 "HDR metadata property unconfirmed. HDR status unknown." = "Свойство метаданных HDR не подтверждено. Статус HDR неизвестен."
+"DSI-1 HDR experiment: 650 nits configured; panel brightness and scanout are not verified." = "Эксперимент HDR DSI-1: задано 650 нит; яркость панели и прямой вывод не подтверждены."
+"DSI-1 HDR experiment: output or plane support is unconfirmed; HDR application status could not be verified." = "Эксперимент HDR на DSI-1: поддержка выхода или плоскости не подтверждена; не удалось проверить, применяется ли HDR."
 "LUT-capable primary planes advertising 270° · AR24 × {argb} · XR24 × {xrgb}" = "Основные плоскости с поддержкой LUT и заявленным поворотом на 270° · AR24 × {argb} · XR24 × {xrgb}"
 "Last check · Internal panel" = "Последняя проверка · Встроенный экран"
 "Per-plane color query unavailable. LUT support unknown." = "Запрос цвета по плоскостям недоступен. Поддержка LUT неизвестна."

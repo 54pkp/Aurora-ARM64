@@ -31,6 +31,17 @@ static LIVE_DIRECT_SCANOUT_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Process-wide compositor hardware-CTM capability override (e.g. Gamescope / tests).
 static LIVE_COMPOSITOR_SUPPORTS_CTM: AtomicBool = AtomicBool::new(false);
 
+/// This eligibility is deliberately narrower than raw monitor HDR support.
+/// Configuration is a requested target, not a measured panel peak.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn dsi_hdr_650_available(
+    configured: bool, connector: Option<&str>, internal_only: bool,
+    output_hdr: Option<bool>, matching_plane: bool,
+) -> bool {
+    configured && connector == Some("DSI-1") && internal_only
+        && output_hdr == Some(true) && matching_plane
+}
+
 /// Updates whether the active display output is currently scanning out HDR.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) fn set_live_output_hdr_active(active: bool) {
@@ -1026,6 +1037,19 @@ mod tests {
         assert_eq!(encode_drm_s31_32(f32::NAN), 0);
         assert_eq!(encode_drm_s31_32(f32::INFINITY), 0x7FFF_FFFF_FFFF_FFFF);
         assert_eq!(encode_drm_s31_32(f32::NEG_INFINITY), 0xFFFF_FFFF_FFFF_FFFF);
+    }
+
+    #[test]
+    fn dsi_experiment_requires_config_real_output_and_matching_luts() {
+        let eligible = |gate, output, cap| dsi_hdr_650_available(
+            gate, Some("DSI-1"), true, output, cap);
+        assert!(!eligible(false, Some(true), true));
+        assert!(!eligible(true, None, true));
+        assert!(!eligible(true, Some(false), true));
+        assert!(!eligible(true, Some(true), false));
+        assert!(eligible(true, Some(true), true));
+        assert!(!dsi_hdr_650_available(true, Some("DP-1"), true, Some(true), true));
+        assert!(!dsi_hdr_650_available(true, Some("DSI-1"), false, Some(true), true));
     }
 
     #[test]

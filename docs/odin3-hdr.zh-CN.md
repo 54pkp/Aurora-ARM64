@@ -107,3 +107,30 @@ swaymsg -s "$SWAYSOCK" -t get_outputs -r | python3 -B tools/odin3-hdr-report.py 
 | 协议缺失、分配或提交失败、菜单覆盖 | 保留可用的 SDR、原生 HDR 或已有自动 HDR 路径。优先保持呈现，允许合成并说明未直出。缺少可验证的替代变换时说明缺口，保留用户偏好，不写入关闭状态，不循环重试 |
 
 退出后分别复核亮度、刷新率、方向、色彩、手柄归属与原控制方式。截图和源缓冲往往早于扫描输出变换，画质验收还需面板侧观测。W06 的其他功能以及 W21 的实际补帧与功耗仍需独立记录。
+
+## DSI-1 实验 PQ：仅离线核对
+
+在候选实验分支上，可用以下入口检查同一次已保存的 120 Hz 直出序列。
+LUT 文件来自已独立核对的候选编译产物，SHA-256 来自独立审阅的构建清单；
+不要从观测 JSON 取参考哈希，也不要把 native-gamma 表或合成夹具当作候选。
+
+    python -B tools/odin3-hdr-report.py --dsi650-pq saved.json --candidate-lut candidate.lut --candidate-lut-sha256 REVIEWED_SHA256
+
+odin3-hdr-dsi650-pq-observations-v1 复用同 flip 的 feedback、flip、direct、planes；
+限定 source=sdr-gamma22-bt709、path=plane、DSI-1/120Hz，显式 Gamma 2.2/BT.709
+且 AR24/XR24 framebuffer。每帧 color 带同 flip、与主平面相同 t_ns、活动 pipeline，
+以及 signal（connector、crtc、source_explicit、source_tf=2、source_primaries=1、
+output_tf=11、output_primaries=6、colorspace=BT2020_RGB）。
+ops 按活动 1D→3D 链保存实际 id/type/size/next/interp/bypass、data_blob_id、data_bytes、
+data_sha256；SHA-256 分别直接取自各自已绑定的 kernel DATA blob，不是预备文件。
+同次 metadata 要有 connector 上实际非零 blob_id 和 raw_hex，不能借用另一次库存。
+scope=fixture 对应合成；缺失、错误或混源均不能写成实验通过。
+
+新 dsi650_pq.pq_binding 仅表示保存记录的指标一致，不鉴定采集来源、不证明亮度；
+与旧 plane-lut-consistent 不等价，不能填进旧 Lab 校验。还须单独审查真正的
+同 flip 采集器、候选编译产物和同一 compositor 下可逆的 baseline→trial→restored；
+禁止用重启或替换缓存 LUT 凑证。目前物理 Lab 仍 NO-GO，本命令不采集、不改显示。
+
+实验仅接受已生效的 DSI-1 1080×1920、120000 mHz；未知或其他刷新率均不启用。正在切换模式或输出描述的提交不能启用，检查本身也不切换模式。固定源构建、同次翻页取证及同一合成器进程的试验与还原未证实前，Lab 仍不放行。
+
+The W52-AZ isolated CI candidate runs its compile/reverse audit only on a push to `exp/odin3-dsi-hdr-v6-w52az`. The workflow does not start the compositor, publish an artifact, deploy, or authorize Lab. Source reversal in CI is not a same-process display rollback.
