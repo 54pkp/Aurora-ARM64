@@ -5,12 +5,13 @@
 //! viewport CSS ruler (`1353.5 × 761.5 CSS px → 1920 × 1080 px`). No input handling,
 //! device probing, or config writes live here.
 
+use egui::epaint::{Vertex, WHITE_UV};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2,
+    Align2, Color32, CornerRadius, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2,
 };
 
-use super::{SpPalette, glyphs, icons, paint, primitives, w};
+use super::{SpPalette, glyphs, paint, primitives, w};
 
 // ---------------------------------------------------------------------------
 // Canonical TB-1d-3 CSS Geometry & Palette Tokens (single truth @ 1.42× DPR)
@@ -104,6 +105,350 @@ pub(crate) const CONTROL_UNBOUND_BG: Color32 = Color32::from_rgba_unmultiplied_c
 pub(crate) const CONTROL_UNBOUND_INK: Color32 = Color32::from_rgba_unmultiplied_const(0xDC, 0xDE, 0xDF, 128); // #DCDEDF @ 0.50
 pub(crate) const CONTROL_DISABLED_BG: Color32 = Color32::from_rgba_unmultiplied_const(0x13, 0x14, 0x18, 102); // #131418 @ 0.40 -> #1D1F26
 pub(crate) const CONTROL_DISABLED_INK: Color32 = Color32::from_rgba_unmultiplied_const(0xFF, 0xFF, 0xFF, 102); // #FFFFFF @ 0.40
+
+// ---------------------------------------------------------------------------
+// Shared Vector Helpers (Header Gradient, Solid Gear/Help, Dynamic Footer, Glyphs)
+// ---------------------------------------------------------------------------
+
+fn paint_h_grad_rect(p: &Painter, rect: Rect, left_col: Color32, right_col: Color32) {
+    if !rect.is_positive() {
+        return;
+    }
+    let mut mesh = Mesh::default();
+    mesh.vertices = vec![
+        Vertex { pos: rect.left_top(), uv: WHITE_UV, color: left_col },
+        Vertex { pos: rect.right_top(), uv: WHITE_UV, color: right_col },
+        Vertex { pos: rect.right_bottom(), uv: WHITE_UV, color: right_col },
+        Vertex { pos: rect.left_bottom(), uv: WHITE_UV, color: left_col },
+    ];
+    mesh.indices = vec![0, 1, 2, 0, 2, 3];
+    p.add(Shape::mesh(mesh));
+}
+
+/// Paint the smooth `#151619 -> #0D0E10` translucent 40 CSS context header gradient
+/// across `x = 135..401 CSS` matching SteamOS `PagedSettingsDialog`.
+fn paint_editor_header_bar(p: &Painter, view: Rect, header: Rect, title: &str, s: f32) {
+    let left_col = Color32::from_rgb(0x15, 0x16, 0x19);
+    let right_col = Color32::from_rgb(0x0D, 0x0E, 0x10);
+    let x_a = (view.left() + 135.0 * s).clamp(header.left(), header.right());
+    let x_b = (view.left() + 401.0 * s).clamp(x_a, header.right());
+    p.rect_filled(Rect::from_min_max(header.min, pos2(x_a, header.bottom())), CornerRadius::ZERO, left_col);
+    paint_h_grad_rect(p, Rect::from_min_max(pos2(x_a, header.top()), pos2(x_b, header.bottom())), left_col, right_col);
+    p.rect_filled(Rect::from_min_max(pos2(x_b, header.top()), header.max), CornerRadius::ZERO, right_col);
+    paint::line(
+        p,
+        pos2(view.left() + HEADER_TITLE_X_CSS * s, header.center().y - 0.8 * s),
+        Align2::LEFT_CENTER,
+        title,
+        w::font_medium(16.0 * s),
+        SpPalette::FIELD_LABEL,
+        (view.width() - HEADER_TITLE_X_CSS * 2.0 * s).max(1.0),
+    );
+}
+
+/// Paint a crisp solid 8-tooth SteamOS gear vector (`21 × 21 CSS = 30 × 30 px`)
+/// with a centered hole cut out in `hole_bg`.
+fn paint_solid_gear_icon(p: &Painter, center: Pos2, side: f32, ink: Color32, hole_bg: Color32) {
+    let r_outer = side * 0.48;
+    let r_body = side * 0.36;
+    let r_hole = side * 0.16;
+    let tooth_half_angle = 0.19_f32;
+    for i in 0..8 {
+        let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+        let a0 = a - tooth_half_angle;
+        let a1 = a + tooth_half_angle;
+        let a0_out = a - tooth_half_angle * 0.72;
+        let a1_out = a + tooth_half_angle * 0.72;
+        let pts = vec![
+            center + vec2(a0.cos() * (r_body * 0.85), a0.sin() * (r_body * 0.85)),
+            center + vec2(a0_out.cos() * r_outer, a0_out.sin() * r_outer),
+            center + vec2(a1_out.cos() * r_outer, a1_out.sin() * r_outer),
+            center + vec2(a1.cos() * (r_body * 0.85), a1.sin() * (r_body * 0.85)),
+        ];
+        p.add(Shape::convex_polygon(pts, ink, Stroke::NONE));
+    }
+    p.circle_filled(center, r_body, ink);
+    p.circle_filled(center, r_hole, hole_bg);
+}
+
+/// Paint the solid circle `?` help icon used on ActionSets header (`20 CSS` circle).
+fn paint_help_question_icon(p: &Painter, rect: Rect, ink: Color32, bg: Color32, s: f32) {
+    let r = (10.0 * s).min(rect.height() * 0.36);
+    p.circle_filled(rect.center(), r, ink);
+    paint::line(
+        p,
+        rect.center() + vec2(0.0, 0.5 * s),
+        Align2::CENTER_CENTER,
+        "?",
+        w::font_bold((14.5 * s).min(r * 1.65)),
+        bg,
+        rect.width(),
+    );
+}
+
+/// Paint a crisp SteamOS controller glyph matching official Steam Deck / Xbox / PS /
+/// Nintendo / Keyboard families (circular face buttons, clean rectangular Deck bumpers,
+/// solid D-pad crosses, stick badges).
+fn paint_controller_glyph(
+    p: &Painter,
+    rect: Rect,
+    glyph: glyphs::SteamGlyph,
+    family: paint::GlyphFamily,
+    colored_xbox_face: bool,
+    s: f32,
+) {
+    if !primitives::rect_is_finite(rect) {
+        return;
+    }
+    let c = rect.center();
+    let w_px = rect.width();
+    let h_px = rect.height();
+    let side = w_px.min(h_px);
+    let fill = SpPalette::HIGH_EMPHASIS;
+    let ink = SpPalette::FOCUS_INK;
+
+    match glyph {
+        glyphs::SteamGlyph::FaceConfirm
+        | glyphs::SteamGlyph::FaceBack
+        | glyphs::SteamGlyph::FaceX
+        | glyphs::SteamGlyph::FaceY
+            if family != paint::GlyphFamily::Keyboard =>
+        {
+            let face_fill = if colored_xbox_face && family == paint::GlyphFamily::Xbox {
+                match glyph {
+                    glyphs::SteamGlyph::FaceConfirm => SpPalette::PLAY_GREEN,
+                    glyphs::SteamGlyph::FaceBack => SpPalette::DANGER,
+                    glyphs::SteamGlyph::FaceX => SpPalette::BLUE_9,
+                    glyphs::SteamGlyph::FaceY => SpPalette::AMBER,
+                    _ => fill,
+                }
+            } else {
+                fill
+            };
+            let r = side * 0.48;
+            p.circle_filled(c, r, face_fill);
+            if family == paint::GlyphFamily::PlayStation {
+                let sw = (r * 0.21).clamp(1.2, 3.0);
+                let stroke = Stroke::new(sw, ink);
+                match glyph {
+                    glyphs::SteamGlyph::FaceConfirm => {
+                        let arm = r * 0.42;
+                        p.line_segment([pos2(c.x - arm, c.y - arm), pos2(c.x + arm, c.y + arm)], stroke);
+                        p.line_segment([pos2(c.x + arm, c.y - arm), pos2(c.x - arm, c.y + arm)], stroke);
+                    }
+                    glyphs::SteamGlyph::FaceBack => {
+                        p.circle_stroke(c, r * 0.46, stroke);
+                    }
+                    glyphs::SteamGlyph::FaceX => {
+                        p.rect_stroke(Rect::from_center_size(c, vec2(r * 0.84, r * 0.84)), CornerRadius::ZERO, stroke, StrokeKind::Middle);
+                    }
+                    glyphs::SteamGlyph::FaceY => {
+                        p.add(Shape::closed_line(vec![
+                            pos2(c.x, c.y - r * 0.48),
+                            pos2(c.x + r * 0.48, c.y + r * 0.36),
+                            pos2(c.x - r * 0.48, c.y + r * 0.36),
+                        ], stroke));
+                    }
+                    _ => {}
+                }
+            } else {
+                let ch = match (family, glyph) {
+                    (paint::GlyphFamily::Nintendo, glyphs::SteamGlyph::FaceConfirm) => "B",
+                    (paint::GlyphFamily::Nintendo, glyphs::SteamGlyph::FaceBack) => "A",
+                    (paint::GlyphFamily::Nintendo, glyphs::SteamGlyph::FaceX) => "Y",
+                    (paint::GlyphFamily::Nintendo, glyphs::SteamGlyph::FaceY) => "X",
+                    (_, glyphs::SteamGlyph::FaceConfirm) => "A",
+                    (_, glyphs::SteamGlyph::FaceBack) => "B",
+                    (_, glyphs::SteamGlyph::FaceX) => "X",
+                    (_, glyphs::SteamGlyph::FaceY) => "Y",
+                    _ => "",
+                };
+                paint::line(p, c, Align2::CENTER_CENTER, ch, w::font_bold((side * 0.56).max(6.0)), ink, side);
+            }
+        }
+        glyphs::SteamGlyph::Lb | glyphs::SteamGlyph::Rb if family == paint::GlyphFamily::SteamDeck => {
+            let box_r = Rect::from_center_size(c, vec2(side * 0.96, side * 0.86));
+            p.rect_filled(box_r, primitives::corner_radius((2.0 * s).max(1.5)), fill);
+            let txt = if glyph == glyphs::SteamGlyph::Lb { "L1" } else { "R1" };
+            paint::line(p, c, Align2::CENTER_CENTER, txt, w::font_bold((side * 0.48).max(6.0)), ink, box_r.width());
+        }
+        glyphs::SteamGlyph::Lt | glyphs::SteamGlyph::Rt if family == paint::GlyphFamily::SteamDeck => {
+            let box_r = Rect::from_center_size(c, vec2(side * 0.92, side * 0.92));
+            p.rect_filled(box_r, primitives::corner_radius((2.5 * s).max(1.5)), fill);
+            let txt = if glyph == glyphs::SteamGlyph::Lt { "L2" } else { "R2" };
+            paint::line(p, c, Align2::CENTER_CENTER, txt, w::font_bold((side * 0.46).max(6.0)), ink, box_r.width());
+        }
+        glyphs::SteamGlyph::DpadHoriz | glyphs::SteamGlyph::DpadVert if family != paint::GlyphFamily::Keyboard => {
+            let arm_len = side * 0.88;
+            let arm_t = side * 0.32;
+            let cr = primitives::corner_radius((side * 0.08).max(1.0));
+            p.rect_filled(Rect::from_center_size(c, vec2(arm_len, arm_t)), cr, fill);
+            p.rect_filled(Rect::from_center_size(c, vec2(arm_t, arm_len)), cr, fill);
+            let dot = side * 0.09;
+            p.circle_filled(c, dot, ink.gamma_multiply(0.35));
+        }
+        glyphs::SteamGlyph::LStick | glyphs::SteamGlyph::RStick | glyphs::SteamGlyph::L3 | glyphs::SteamGlyph::R3
+            if family != paint::GlyphFamily::Keyboard =>
+        {
+            // SteamOS mushroom stick silhouette with L/R or L3/R3 label
+            let cap = Rect::from_center_size(pos2(c.x, c.y + side * 0.08), vec2(side * 0.86, side * 0.56));
+            p.rect_filled(cap, primitives::corner_radius(side * 0.14), fill);
+            let stem = Rect::from_center_size(pos2(c.x, c.y + side * 0.34), vec2(side * 0.44, side * 0.22));
+            p.rect_filled(stem, primitives::corner_radius(side * 0.06), fill);
+            if matches!(glyph, glyphs::SteamGlyph::L3 | glyphs::SteamGlyph::R3) {
+                // Small downward click triangle above stick cap
+                let ty = c.y - side * 0.28;
+                let tw = side * 0.22;
+                let th = side * 0.16;
+                p.add(Shape::convex_polygon(
+                    vec![pos2(c.x - tw, ty - th), pos2(c.x + tw, ty - th), pos2(c.x, ty + th * 0.5)],
+                    fill,
+                    Stroke::NONE,
+                ));
+            }
+            let lbl = match glyph {
+                glyphs::SteamGlyph::LStick => "L",
+                glyphs::SteamGlyph::RStick => "R",
+                glyphs::SteamGlyph::L3 => "L3",
+                glyphs::SteamGlyph::R3 => "R3",
+                _ => "",
+            };
+            paint::line(p, cap.center(), Align2::CENTER_CENTER, lbl, w::font_bold((side * 0.36).max(5.5)), ink, cap.width());
+        }
+        glyphs::SteamGlyph::View if family != paint::GlyphFamily::Keyboard => {
+            let pill = Rect::from_center_size(c, vec2(w_px.max(h_px * 1.15), h_px * 0.62));
+            p.rect_filled(pill, primitives::corner_radius(pill.height() * 0.5), fill);
+            let sw = (pill.height() * 0.11).clamp(1.0, 2.0);
+            let bw = pill.height() * 0.44;
+            let bh = pill.height() * 0.38;
+            let shift = pill.height() * 0.12;
+            p.rect_stroke(Rect::from_center_size(c - vec2(shift, shift), vec2(bw, bh)), CornerRadius::ZERO, Stroke::new(sw, ink), StrokeKind::Middle);
+            p.rect_filled(Rect::from_center_size(c + vec2(shift, shift), vec2(bw, bh)), CornerRadius::ZERO, fill);
+            p.rect_stroke(Rect::from_center_size(c + vec2(shift, shift), vec2(bw, bh)), CornerRadius::ZERO, Stroke::new(sw, ink), StrokeKind::Middle);
+        }
+        glyphs::SteamGlyph::Menu if family != paint::GlyphFamily::Keyboard => {
+            let pill = Rect::from_center_size(c, vec2(w_px.max(h_px * 1.15), h_px * 0.62));
+            p.rect_filled(pill, primitives::corner_radius(pill.height() * 0.5), fill);
+            let bar_w = pill.width() * 0.46;
+            let bar_h = (pill.height() * 0.11).max(1.2);
+            let dy = pill.height() * 0.22;
+            for off in [-dy, 0.0, dy] {
+                p.rect_filled(Rect::from_center_size(pos2(c.x, c.y + off), vec2(bar_w, bar_h)), primitives::corner_radius(bar_h * 0.5), ink);
+            }
+        }
+        glyphs::SteamGlyph::XboxGuide | glyphs::SteamGlyph::Steam if family == paint::GlyphFamily::SteamDeck => {
+            let _ = glyphs::paint_home_deck_badge(p, rect, glyphs::SteamGlyph::XboxGuide, s);
+        }
+        _ => {
+            let style = if colored_xbox_face && family == paint::GlyphFamily::Xbox {
+                glyphs::GlyphStyle::OdinFooterLight
+            } else {
+                glyphs::GlyphStyle::FooterLight
+            };
+            glyphs::paint_glyph(p, rect, glyph, family, style, s);
+        }
+    }
+}
+
+/// Paint the shared `41.5 CSS` translucent `rgba(0,0,0,0.5)` Controller Configurator footer bar
+/// with dynamic `GlyphFamily` prompts (`菜单` left, action prompts right). Never hardcodes a
+/// `STEAM` pill; switches cleanly between SteamDeck, Xbox, PlayStation, Nintendo, and Keyboard.
+pub(crate) fn paint_controller_footer_bar(
+    p: &Painter,
+    view: Rect,
+    scale: f32,
+    family: paint::GlyphFamily,
+    menu_label: &str,
+    right_prompts: &[(glyphs::SteamGlyph, &str)],
+) {
+    paint_controller_footer_bar_with_style(p, view, scale, false, family, menu_label, right_prompts);
+}
+
+/// Paint the shared `41.5 CSS` translucent footer bar for 2-column editor pages, preserving the
+/// smooth `#151619 -> #0D0E10` transition across `x = 135..401 CSS` and `rgba(0,0,0,0.5)` over
+/// scrolled right-pane cards.
+pub(crate) fn paint_editor_footer_bar(
+    p: &Painter,
+    view: Rect,
+    scale: f32,
+    family: paint::GlyphFamily,
+    menu_label: &str,
+    right_prompts: &[(glyphs::SteamGlyph, &str)],
+) {
+    paint_controller_footer_bar_with_style(p, view, scale, true, family, menu_label, right_prompts);
+}
+
+fn paint_controller_footer_bar_with_style(
+    p: &Painter,
+    view: Rect,
+    scale: f32,
+    two_column_blur: bool,
+    family: paint::GlyphFamily,
+    menu_label: &str,
+    right_prompts: &[(glyphs::SteamGlyph, &str)],
+) {
+    let s = primitives::sanitize_scale(scale);
+    let bar_h = FOOTER_HEIGHT_CSS * s;
+    let bar = Rect::from_min_max(pos2(view.left(), view.bottom() - bar_h), view.max);
+    if two_column_blur {
+        let left_col = Color32::from_rgb(0x15, 0x16, 0x19);
+        let right_col = Color32::from_rgb(0x0D, 0x0E, 0x10);
+        let x_a = (view.left() + 135.0 * s).clamp(bar.left(), bar.right());
+        let x_b = (view.left() + 401.0 * s).clamp(x_a, bar.right());
+        p.rect_filled(Rect::from_min_max(bar.min, pos2(x_a, bar.bottom())), CornerRadius::ZERO, left_col);
+        paint_h_grad_rect(p, Rect::from_min_max(pos2(x_a, bar.top()), pos2(x_b, bar.bottom())), left_col, right_col);
+        p.rect_filled(Rect::from_min_max(pos2(x_b, bar.top()), bar.max), CornerRadius::ZERO, SpPalette::BAR_TRANSLUCENT_BG);
+    } else {
+        p.rect_filled(bar, CornerRadius::ZERO, SpPalette::BAR_TRANSLUCENT_BG);
+    }
+
+    let g_size = 25.0 * s;
+    let cy = bar.top() + 21.0 * s;
+    let label_job = |text: &str| {
+        let mut job = LayoutJob::default();
+        job.append(
+            &text.to_uppercase(),
+            0.0,
+            TextFormat {
+                font_id: w::font_bold(12.0 * s),
+                extra_letter_spacing: 0.5 * s,
+                color: SpPalette::HIGH_EMPHASIS,
+                ..Default::default()
+            },
+        );
+        p.layout_job(job)
+    };
+
+    if !menu_label.is_empty() {
+        let guide = match family {
+            paint::GlyphFamily::Keyboard => glyphs::SteamGlyph::KeyCap("Tab"),
+            paint::GlyphFamily::PlayStation | paint::GlyphFamily::Nintendo => glyphs::SteamGlyph::Steam,
+            paint::GlyphFamily::SteamDeck | paint::GlyphFamily::Xbox => glyphs::SteamGlyph::XboxGuide,
+        };
+        let g_rect = Rect::from_center_size(pos2(view.left() + 31.0 * s + g_size * 0.5, cy), vec2(g_size, g_size));
+        paint_controller_glyph(p, g_rect, guide, family, true, s);
+        let gal = label_job(menu_label);
+        let pos = Align2::LEFT_CENTER.anchor_size(pos2(g_rect.right() + 8.0 * s, cy), gal.size()).min;
+        p.galley(pos, gal, SpPalette::HIGH_EMPHASIS);
+    }
+
+    let mut rx = view.right() - 31.0 * s;
+    for &(glyph, label) in right_prompts.iter().rev() {
+        if label.is_empty() {
+            continue;
+        }
+        let gal = label_job(label);
+        let tw = gal.size().x;
+        let pos = Align2::RIGHT_CENTER.anchor_size(pos2(rx, cy), gal.size()).min;
+        p.galley(pos, gal, SpPalette::HIGH_EMPHASIS);
+        let gw = if glyph == glyphs::SteamGlyph::View { 28.0 * s } else { g_size };
+        let gh = if glyph == glyphs::SteamGlyph::View { 18.0 * s } else { g_size };
+        rx -= tw + 8.0 * s + gw;
+        let g_rect = Rect::from_min_size(pos2(rx, cy - gh * 0.5), vec2(gw, gh));
+        paint_controller_glyph(p, g_rect, glyph, family, family == paint::GlyphFamily::Xbox, s);
+        rx -= 16.0 * s;
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 1. Summary & Preview Page (`summary` & `preview`)
@@ -215,10 +560,11 @@ pub(crate) fn paint_summary_callout_row(
     if row.focused {
         p.rect_filled(rect, cr, SUMMARY_FOCUS_BG);
     }
-    let pad = SUMMARY_ROW_PAD_CSS * stage_scale;
+    let inner_inset = 12.0 * stage_scale;
+    let outer_pad = SUMMARY_ROW_PAD_CSS * stage_scale;
     let glyph_w = SUMMARY_GLYPH_W_CSS * stage_scale;
     let glyph_h = SUMMARY_GLYPH_H_CSS * stage_scale;
-    let glyph_gap = 8.0 * stage_scale;
+    let glyph_gap = 8.5 * stage_scale;
     let ink = if row.focused {
         SpPalette::HIGH_EMPHASIS
     } else {
@@ -227,49 +573,43 @@ pub(crate) fn paint_summary_callout_row(
     let font = w::font(10.0 * stage_scale);
     let cy = rect.center().y;
 
-    let glyph_style = if family == paint::GlyphFamily::Xbox {
-        glyphs::GlyphStyle::OdinFooterLight
-    } else {
-        glyphs::GlyphStyle::FooterLight
-    };
-
     if is_left {
         let primary_rect = Rect::from_center_size(
-            pos2(rect.right() - pad - glyph_w * 0.5, cy),
+            pos2(rect.right() - inner_inset - glyph_w * 0.5, cy),
             vec2(glyph_w, glyph_h),
         );
-        glyphs::paint_glyph(p, primary_rect, row.glyph, family, glyph_style, stage_scale);
+        paint_controller_glyph(p, primary_rect, row.glyph, family, true, stage_scale * 0.65);
         let mut text_right = primary_rect.left() - glyph_gap;
         if let Some(sec) = row.secondary_glyph {
             let sec_rect = Rect::from_center_size(
-                pos2(text_right - glyph_w * 0.5, cy),
+                pos2(primary_rect.left() - 16.0 * stage_scale - glyph_w * 0.5, cy + 2.0 * stage_scale),
                 vec2(glyph_w, glyph_h),
             );
-            glyphs::paint_glyph(p, sec_rect, sec, family, glyph_style, stage_scale);
+            paint_controller_glyph(p, sec_rect, sec, family, true, stage_scale * 0.65);
             text_right = sec_rect.left() - glyph_gap;
         }
-        let max_w = (text_right - (rect.left() + pad)).max(1.0);
+        let max_w = (text_right - (rect.left() + outer_pad)).max(1.0);
         if !row.label.is_empty() {
-            paint::line(p, pos2(text_right, cy), Align2::RIGHT_CENTER, row.label, font, ink, max_w);
+            paint::line(p, pos2(text_right, cy - 0.8 * stage_scale), Align2::RIGHT_CENTER, row.label, font, ink, max_w);
         }
     } else {
         let primary_rect = Rect::from_center_size(
-            pos2(rect.left() + pad + glyph_w * 0.5, cy),
+            pos2(rect.left() + inner_inset + glyph_w * 0.5, cy),
             vec2(glyph_w, glyph_h),
         );
-        glyphs::paint_glyph(p, primary_rect, row.glyph, family, glyph_style, stage_scale);
+        paint_controller_glyph(p, primary_rect, row.glyph, family, true, stage_scale * 0.65);
         let mut text_left = primary_rect.right() + glyph_gap;
         if let Some(sec) = row.secondary_glyph {
             let sec_rect = Rect::from_center_size(
-                pos2(text_left + glyph_w * 0.5, cy),
+                pos2(primary_rect.right() + 16.0 * stage_scale + glyph_w * 0.5, cy + 2.0 * stage_scale),
                 vec2(glyph_w, glyph_h),
             );
-            glyphs::paint_glyph(p, sec_rect, sec, family, glyph_style, stage_scale);
+            paint_controller_glyph(p, sec_rect, sec, family, true, stage_scale * 0.65);
             text_left = sec_rect.right() + glyph_gap;
         }
-        let max_w = ((rect.right() - pad) - text_left).max(1.0);
+        let max_w = ((rect.right() - outer_pad) - text_left).max(1.0);
         if !row.label.is_empty() {
-            paint::line(p, pos2(text_left, cy), Align2::LEFT_CENTER, row.label, font, ink, max_w);
+            paint::line(p, pos2(text_left, cy - 0.8 * stage_scale), Align2::LEFT_CENTER, row.label, font, ink, max_w);
         }
     }
 }
@@ -287,8 +627,8 @@ pub(crate) fn paint_summary_side_group(
 ) -> Rect {
     let s = layout.stage_scale;
     let pad = SUMMARY_ROW_PAD_CSS * s;
-    let header_h = 20.0 * s;
-    let mode_h = if group.mode_label.is_some() { 16.0 * s } else { 0.0 };
+    let header_h = 20.5 * s;
+    let mode_h = if group.mode_label.is_some() { 16.5 * s } else { 0.0 };
     let row_step = 17.0 * s;
     let total_h = pad * 2.0 + header_h + mode_h + group.rows.len() as f32 * row_step;
     let x = if is_left { layout.left_col_x } else { layout.right_col_x };
@@ -299,7 +639,7 @@ pub(crate) fn paint_summary_side_group(
     if focused {
         p.rect_filled(rect, primitives::corner_radius(SUMMARY_ROW_RADIUS_CSS * s), SUMMARY_FOCUS_BG);
     }
-    let align_x = if is_left { rect.right() - pad } else { rect.left() + pad };
+    let align_x = if is_left { rect.right() - 35.5 * s } else { rect.left() + pad };
     let align = if is_left { Align2::RIGHT_TOP } else { Align2::LEFT_TOP };
     let max_w = (rect.width() - pad * 2.0).max(1.0);
     let mut y = rect.top() + pad;
@@ -328,114 +668,199 @@ pub(crate) fn paint_device_wireframe(
     if !primitives::rect_is_finite(rect) {
         return;
     }
-    let sw = (1.5 * (scale / 1.42).max(0.75)).clamp(1.0, 2.5);
+    let sw = (1.45 * (scale / 2.305).max(0.65)).clamp(1.0, 2.2);
     let stroke = Stroke::new(sw, WIREFRAME_STROKE_COLOR);
-    let subtle = Stroke::new((sw * 0.85).max(1.0), WIREFRAME_STROKE_COLOR.gamma_multiply(0.8));
+    let subtle = Stroke::new((sw * 0.85).max(1.0), WIREFRAME_STROKE_COLOR.gamma_multiply(0.85));
 
     match device {
         SummaryDeviceKind::SteamDeck => {
+            // Exact measured stage proportions inside 370.5 x 298.0 device_rect:
+            // Outer shell: w=369.6 (99.8%), h=144.5 (48.5%), y_center=+1.9 from rect center.
             let body = Rect::from_center_size(
-                rect.center(),
-                vec2(rect.width() * 0.98, rect.height() * 0.52),
+                pos2(rect.center().x, rect.center().y + rect.height() * (1.9 / 298.0)),
+                vec2(rect.width() * (369.6 / 370.5), rect.height() * (144.5 / 298.0)),
             );
-            let outer_r = primitives::corner_radius(body.height() * 0.24);
+            let bw = body.width();
+            let bh = body.height();
+            let outer_r = primitives::corner_radius(bh * 0.25);
             p.rect_stroke(body, outer_r, stroke, StrokeKind::Inside);
-            p.rect_stroke(
-                body.shrink(sw * 2.4),
-                primitives::corner_radius((body.height() * 0.20).max(2.0)),
-                subtle,
-                StrokeKind::Inside,
-            );
-            // Center 16:10 display bezel
+
+            // Top shoulder bumper / trigger lips (`L1/L2`, `R1/R2`)
+            for side in [-1.0_f32, 1.0] {
+                let x0 = body.center().x + side * bw * 0.37;
+                let x1 = body.center().x + side * bw * 0.455;
+                let y_top = body.top();
+                let bump = vec![
+                    pos2(x0, y_top),
+                    pos2(x0 + side * bw * 0.015, y_top - bh * 0.025),
+                    pos2(x1 - side * bw * 0.012, y_top - bh * 0.022),
+                    pos2(x1, y_top + bh * 0.02),
+                ];
+                p.add(Shape::line(bump, subtle));
+            }
+
+            // Center 16:10 display bezel (`w=197.5/369.6=0.534`, `h=123.3/144.5=0.853`)
             let screen = Rect::from_center_size(
-                pos2(body.center().x, body.center().y + body.height() * 0.02),
-                vec2(body.width() * 0.52, body.height() * 0.80),
+                pos2(body.center().x, body.center().y - bh * 0.004),
+                vec2(bw * 0.534, bh * 0.853),
             );
             p.rect_stroke(screen, CornerRadius::ZERO, stroke, StrokeKind::Inside);
-            // Left & right square trackpads
-            let pad_side = body.height() * 0.25;
+
+            // Left & right square trackpads (`w=39.9/369.6=0.108`, center `±0.353`)
+            let pad_side = bw * 0.108;
             for side in [-1.0_f32, 1.0] {
                 let pad_c = pos2(
-                    body.center().x + side * body.width() * 0.355,
-                    body.center().y + body.height() * 0.02,
+                    body.center().x + side * bw * 0.353,
+                    body.center().y + bh * 0.005,
                 );
                 let pad = Rect::from_center_size(pad_c, vec2(pad_side, pad_side));
                 p.rect_stroke(pad, primitives::corner_radius(pad_side * 0.16), stroke, StrokeKind::Inside);
-                // Analog sticks
+
+                // Analog sticks (`x = ±0.348`, `y = top + 0.22*bh`)
                 let stick_c = pos2(
-                    body.center().x + side * body.width() * 0.34,
-                    body.top() + body.height() * 0.24,
+                    body.center().x + side * bw * 0.348,
+                    body.top() + bh * 0.22,
                 );
-                p.circle_stroke(stick_c, body.height() * 0.085, stroke);
-                p.circle_stroke(stick_c, body.height() * 0.055, subtle);
-                // STEAM / QAM pill outlines
-                let pill_c = pos2(
-                    body.center().x + side * body.width() * 0.32,
-                    body.bottom() - body.height() * 0.28,
+                p.circle_stroke(stick_c, bh * 0.088, stroke);
+                p.circle_stroke(stick_c, bh * 0.058, subtle);
+
+                // Upper View / Menu tiny oval pills
+                let top_pill_c = pos2(
+                    body.center().x + side * bw * 0.388,
+                    body.top() + bh * 0.075,
                 );
-                let pill = Rect::from_center_size(pill_c, vec2(body.width() * 0.06, body.height() * 0.06));
-                p.rect_stroke(pill, primitives::corner_radius(pill.height() * 0.5), subtle, StrokeKind::Inside);
+                let top_pill = Rect::from_center_size(top_pill_c, vec2(bw * 0.032, bh * 0.042));
+                p.rect_stroke(top_pill, primitives::corner_radius(top_pill.height() * 0.5), subtle, StrokeKind::Inside);
+
+                // Lower STEAM / QAM pill outlines below trackpads
+                let bot_pill_c = pos2(
+                    body.center().x + side * bw * 0.326,
+                    body.bottom() - bh * 0.27,
+                );
+                let bot_pill = Rect::from_center_size(bot_pill_c, vec2(bw * 0.052, bh * 0.056));
+                p.rect_stroke(bot_pill, primitives::corner_radius(bot_pill.height() * 0.5), subtle, StrokeKind::Inside);
             }
-            // Left D-pad cross outline
-            let dp = pos2(body.left() + body.width() * 0.075, body.top() + body.height() * 0.22);
-            let arm = body.height() * 0.10;
-            let thick = arm * 0.42;
+
+            // Left D-pad cross outline (`x = left + 0.054*bw`, `y = top + 0.195*bh`)
+            let dp = pos2(body.left() + bw * 0.054, body.top() + bh * 0.195);
+            let arm = bh * 0.105;
+            let thick = arm * 0.40;
             p.rect_stroke(Rect::from_center_size(dp, vec2(arm * 1.9, thick)), CornerRadius::ZERO, subtle, StrokeKind::Inside);
             p.rect_stroke(Rect::from_center_size(dp, vec2(thick, arm * 1.9)), CornerRadius::ZERO, subtle, StrokeKind::Inside);
-            // Right ABXY cluster circles
-            let face_c = pos2(body.right() - body.width() * 0.075, body.top() + body.height() * 0.22);
-            let fr = body.height() * 0.032;
-            let fo = body.height() * 0.072;
-            for (dx, dy) in [(0.0, -fo), (fo, 0.0), (0.0, fo), (-fo, 0.0)] {
-                p.circle_stroke(face_c + vec2(dx, dy), fr, subtle);
+
+            // Right ABXY cluster circles WITH `Y/B/A/X` letters
+            let face_c = pos2(body.right() - bw * 0.056, body.top() + bh * 0.195);
+            let fr = bh * 0.036;
+            let fo = bh * 0.082;
+            let l_font = w::font((fr * 1.35).max(5.0));
+            for (dx, dy, ch) in [(0.0, -fo, "Y"), (fo, 0.0, "B"), (0.0, fo, "A"), (-fo, 0.0, "X")] {
+                let c = face_c + vec2(dx, dy);
+                p.circle_stroke(c, fr, subtle);
+                paint::line(p, c, Align2::CENTER_CENTER, ch, l_font.clone(), WIREFRAME_STROKE_COLOR, fr * 2.0);
             }
         }
         SummaryDeviceKind::Xbox => {
-            let cx = rect.center().x;
-            let cy = rect.center().y;
-            let w = rect.width() * 0.96;
-            let h = rect.height() * 0.92;
-            let xy = |nx: f32, ny: f32| pos2(cx + nx * w * 0.5, cy + ny * h * 0.5);
+            // Exact measured Xbox Series/One contour inside 370.5 x 298.0 device_rect
+            // (`x: 232.5..600.9`, `y: 47..304` in stage coordinates).
+            let sx = rect.width() / 370.5;
+            let sy = rect.height() / 298.0;
+            let sp = |stage_x: f32, stage_y: f32| {
+                pos2(rect.left() + (stage_x - 231.5) * sx, rect.top() + (stage_y - 25.5) * sy)
+            };
             let silhouette = vec![
-                xy(-0.38, -0.82),
-                xy(-0.18, -0.76),
-                xy(0.18, -0.76),
-                xy(0.38, -0.82),
-                xy(0.58, -0.68),
-                xy(0.76, -0.18),
-                xy(0.92, 0.42),
-                xy(0.88, 0.78),
-                xy(0.68, 0.92),
-                xy(0.46, 0.74),
-                xy(0.32, 0.36),
-                xy(-0.32, 0.36),
-                xy(-0.46, 0.74),
-                xy(-0.68, 0.92),
-                xy(-0.88, 0.78),
-                xy(-0.92, 0.42),
-                xy(-0.76, -0.18),
-                xy(-0.58, -0.68),
+                sp(330.0, 52.0),
+                sp(352.0, 55.0),
+                sp(382.0, 58.0),
+                sp(451.0, 58.0),
+                sp(481.0, 55.0),
+                sp(503.0, 52.0),
+                sp(528.0, 62.0),
+                sp(546.0, 76.0),
+                sp(559.0, 96.0),
+                sp(570.0, 124.0),
+                sp(580.0, 155.0),
+                sp(591.0, 189.0),
+                sp(598.0, 222.0),
+                sp(601.0, 250.0),
+                sp(599.0, 272.0),
+                sp(591.0, 290.0),
+                sp(577.0, 301.0),
+                sp(558.0, 304.0),
+                sp(542.0, 296.0),
+                sp(525.0, 274.0),
+                sp(507.0, 248.0),
+                sp(490.0, 232.0),
+                sp(343.0, 232.0),
+                sp(326.0, 248.0),
+                sp(308.0, 274.0),
+                sp(291.0, 296.0),
+                sp(275.0, 304.0),
+                sp(256.0, 301.0),
+                sp(242.0, 290.0),
+                sp(234.0, 272.0),
+                sp(232.0, 250.0),
+                sp(235.0, 222.0),
+                sp(242.0, 189.0),
+                sp(253.0, 155.0),
+                sp(263.0, 124.0),
+                sp(274.0, 96.0),
+                sp(287.0, 76.0),
+                sp(305.0, 62.0),
             ];
             p.add(Shape::closed_line(silhouette, stroke));
-            // Guide mark
-            p.circle_stroke(xy(0.0, -0.56), w * 0.055, stroke);
-            // Left upper stick & right lower stick
-            for center in [xy(-0.46, -0.34), xy(0.24, 0.04)] {
-                p.circle_stroke(center, w * 0.09, stroke);
-                p.circle_stroke(center, w * 0.06, subtle);
+
+            // Top shoulder bumper arcs (LB / RB)
+            p.add(Shape::line(vec![sp(287.0, 72.0), sp(302.0, 54.0), sp(332.0, 45.0), sp(360.0, 50.0)], subtle));
+            p.add(Shape::line(vec![sp(546.0, 72.0), sp(531.0, 54.0), sp(501.0, 45.0), sp(473.0, 50.0)], subtle));
+
+            // Center Xbox Guide solid circle (`cx=416.3, cy=77.2, r=16.5`) with curved dark X
+            let guide = sp(416.3, 77.2);
+            let gr = 16.5 * sx;
+            p.circle_filled(guide, gr, SpPalette::GREYNEUTRAL_10);
+            let x_sw = (gr * 0.22).clamp(1.5, 4.0);
+            let x_col = SpPalette::GREYNEUTRAL_2;
+            p.add(Shape::line(vec![
+                guide + vec2(-gr * 0.72, -gr * 0.56),
+                guide + vec2(-gr * 0.20, -gr * 0.14),
+                guide + vec2(gr * 0.24, gr * 0.32),
+                guide + vec2(gr * 0.48, gr * 0.78),
+            ], Stroke::new(x_sw, x_col)));
+            p.add(Shape::line(vec![
+                guide + vec2(gr * 0.72, -gr * 0.56),
+                guide + vec2(gr * 0.20, -gr * 0.14),
+                guide + vec2(-gr * 0.24, gr * 0.32),
+                guide + vec2(-gr * 0.48, gr * 0.78),
+            ], Stroke::new(x_sw, x_col)));
+
+            // Center View & Menu small circles (`(390.3, 116.1)` and `(443.8, 116.1)`)
+            p.circle_stroke(sp(390.3, 116.1), 8.0 * sx, subtle);
+            p.circle_stroke(sp(443.8, 116.1), 8.0 * sx, subtle);
+
+            // Left upper stick & right lower stick concentric rings
+            for c in [sp(322.4, 116.3), sp(466.2, 172.7)] {
+                p.circle_stroke(c, 26.8 * sx, subtle);
+                p.circle_stroke(c, 19.5 * sx, stroke);
+                p.circle_stroke(c, 14.5 * sx, subtle);
             }
-            // Left lower D-pad
-            let dp = xy(-0.24, 0.04);
-            let arm = w * 0.075;
-            p.circle_stroke(dp, arm * 1.15, subtle);
-            p.rect_stroke(Rect::from_center_size(dp, vec2(arm * 1.6, arm * 0.48)), CornerRadius::ZERO, subtle, StrokeKind::Inside);
-            p.rect_stroke(Rect::from_center_size(dp, vec2(arm * 0.48, arm * 1.6)), CornerRadius::ZERO, subtle, StrokeKind::Inside);
-            // Right ABXY diamond
-            let abxy = xy(0.48, -0.34);
-            let fo = w * 0.09;
-            let fr = w * 0.036;
-            for (dx, dy) in [(0.0, -fo), (fo, 0.0), (0.0, fo), (-fo, 0.0)] {
-                p.circle_stroke(abxy + vec2(dx, dy), fr, subtle);
+
+            // Left lower circular D-pad + crisp cross (`(367.3, 176.6)`)
+            let dp = sp(367.3, 176.6);
+            p.circle_stroke(dp, 30.8 * sx, subtle);
+            let arm = 23.5 * sx;
+            let thick = 11.2 * sx;
+            let cr = primitives::corner_radius(2.0 * sx);
+            p.rect_stroke(Rect::from_center_size(dp, vec2(arm * 2.0, thick * 1.4)), cr, subtle, StrokeKind::Inside);
+            p.rect_stroke(Rect::from_center_size(dp, vec2(thick * 1.4, arm * 2.0)), cr, subtle, StrokeKind::Inside);
+
+            // Right upper ABXY circles WITH `Y/B/A/X` letters (`(512.8, 119.1)`)
+            let abxy = sp(512.8, 119.1);
+            let fr = 13.5 * sx;
+            let fo = 27.5 * sx;
+            let l_font = w::font_semibold((fr * 1.35).max(6.0));
+            for (dx, dy, ch) in [(0.0, -fo, "Y"), (fo, 0.0, "B"), (0.0, fo, "A"), (-fo, 0.0, "X")] {
+                let c = abxy + vec2(dx, dy);
+                p.circle_stroke(c, fr, stroke);
+                paint::line(p, c, Align2::CENTER_CENTER, ch, l_font.clone(), WIREFRAME_STROKE_COLOR, fr * 2.0);
             }
         }
     }
@@ -462,8 +887,9 @@ pub(crate) fn paint_summary_page(
     let p = p.with_clip_rect(clip);
     p.rect_filled(view, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
 
+    // Always paint the 40 CSS translucent top bar (`rgba(0,0,0,0.5)` -> `#070A0D`)
+    p.rect_filled(layout.header, CornerRadius::ZERO, SpPalette::BAR_TRANSLUCENT_BG);
     if let Some(title) = header_title {
-        p.rect_filled(layout.header, CornerRadius::ZERO, SpPalette::BAR_TRANSLUCENT_BG);
         paint::line(
             &p,
             pos2(view.left() + HEADER_TITLE_X_CSS * s, layout.header.center().y),
@@ -495,54 +921,60 @@ pub(crate) fn paint_summary_page(
     }
 
     if !bottom_columns.is_empty() {
-        let count = bottom_columns.len() as f32;
-        let span = (SUMMARY_STAGE_W_CSS - 160.0) * layout.stage_scale;
-        let col_w = (span / count).max(1.0);
-        let start_x = layout.stage_origin.x + 80.0 * layout.stage_scale;
-        let glyph_w = SUMMARY_GLYPH_W_CSS * layout.stage_scale;
-        let glyph_h = SUMMARY_GLYPH_H_CSS * layout.stage_scale;
-        let step = SUMMARY_BOTTOM_ROW_STEP_CSS * layout.stage_scale;
+        let ss = layout.stage_scale;
+        let glyph_w = SUMMARY_GLYPH_W_CSS * ss;
+        let glyph_h = SUMMARY_GLYPH_H_CSS * ss;
+        let step = SUMMARY_BOTTOM_ROW_STEP_CSS * ss;
+        // Official SteamOS flex-space-around column anchors inside 833 CSS stage
+        const DECK_5_XS: [f32; 5] = [96.5, 248.0, 409.5, 533.0, 694.5];
+        const XBOX_4_XS: [f32; 4] = [121.0, 307.5, 483.5, 670.0];
+        let count = bottom_columns.len();
+        let fallback_span = (SUMMARY_STAGE_W_CSS - 160.0) / count as f32;
+
         for (idx, col) in bottom_columns.iter().enumerate() {
-            let x = start_x + idx as f32 * col_w;
+            let x_stage = match count {
+                5 => DECK_5_XS[idx],
+                4 => XBOX_4_XS[idx],
+                _ => 80.0 + idx as f32 * fallback_span,
+            };
+            let x = layout.stage_origin.x + x_stage * ss;
+            let col_w = 135.0 * ss;
             let mut y = layout.bottom_y;
             paint::line(
                 &p,
                 pos2(x, y),
                 Align2::LEFT_TOP,
                 col.heading,
-                w::font_bold(10.0 * layout.stage_scale),
+                w::font_bold(10.0 * ss),
                 SpPalette::GREYNEUTRAL_11,
                 col_w,
             );
-            y += 20.0 * layout.stage_scale;
+            y += 20.0 * ss;
             if let Some(mode) = col.mode_label {
                 paint::line(
                     &p,
                     pos2(x, y),
                     Align2::LEFT_TOP,
                     mode,
-                    w::font(10.0 * layout.stage_scale),
+                    w::font(10.0 * ss),
                     SpPalette::FIELD_LABEL,
                     col_w,
                 );
-                y += 18.0 * layout.stage_scale;
-            }
-            let glyph_style = if family == paint::GlyphFamily::Xbox {
-                glyphs::GlyphStyle::OdinFooterLight
+                y += 17.5 * ss;
             } else {
-                glyphs::GlyphStyle::FooterLight
-            };
+                y += 2.0 * ss;
+            }
             for row in col.rows {
                 let g_rect = Rect::from_min_size(pos2(x, y), vec2(glyph_w, glyph_h));
-                glyphs::paint_glyph(&p, g_rect, row.glyph, family, glyph_style, layout.stage_scale);
+                paint_controller_glyph(&p, g_rect, row.glyph, family, true, ss * 0.65);
                 paint::line(
                     &p,
-                    pos2(g_rect.right() + 5.0 * layout.stage_scale, g_rect.center().y),
+                    pos2(g_rect.right() + 5.0 * ss, g_rect.center().y),
                     Align2::LEFT_CENTER,
                     row.label,
-                    w::font(10.0 * layout.stage_scale),
+                    w::font(10.0 * ss),
                     SpPalette::FIELD_LABEL,
-                    (col_w - glyph_w - 8.0 * layout.stage_scale).max(1.0),
+                    (col_w - glyph_w - 5.0 * ss).max(1.0),
                 );
                 y += step;
             }
@@ -621,8 +1053,9 @@ impl EditorShellLayout {
         let rail = Rect::from_min_max(view.min, pos2(split_x, view.bottom()));
         let pane = Rect::from_min_max(pos2(split_x, view.top()), view.max);
         let pad_x = (EDITOR_PANE_PAD_X_CSS * s).min(pane.width() * 0.15);
-        let card_w = (pane.width() - 2.0 * pad_x).clamp(1.0, EDITOR_CARD_MAX_W_CSS * s);
-        let content_x = pane.center().x - card_w * 0.5;
+        let max_fit_w = (pane.width() - pad_x - (pad_x - 1.5 * s).max(0.0)).max(1.0);
+        let card_w = (EDITOR_CARD_MAX_W_CSS * s).min(max_fit_w);
+        let content_x = pane.left() + pad_x;
         let title_rect = Rect::from_min_size(
             pos2(content_x, view.top() + EDITOR_PANE_PAD_TOP_CSS * s),
             vec2(card_w, EDITOR_TITLE_H_CSS * s),
@@ -637,7 +1070,7 @@ impl EditorShellLayout {
         let pinned_top = (view.bottom()
             - FOOTER_HEIGHT_CSS * s
             - 2.0 * EDITOR_RAIL_ROW_H_CSS * s
-            - 16.5 * s)
+            - 15.5 * s)
             .max(view.top() + (HEADER_HEIGHT_CSS + 6.0 * EDITOR_RAIL_ROW_H_CSS + 16.0) * s);
         let rail_divider_y = pinned_top - EDITOR_RAIL_DIVIDER_GAP_CSS * s;
 
@@ -805,53 +1238,63 @@ pub(crate) fn paint_rail_tab_icon(
     scale: f32,
 ) {
     let s = primitives::sanitize_scale(scale);
+    let c = rect.center();
+    let side = rect.width().min(rect.height());
     match tab {
         ConfiguratorNavTab::Buttons => {
-            glyphs::paint_glyph(p, rect, glyphs::SteamGlyph::FaceConfirm, family, glyphs::GlyphStyle::FooterLight, s);
+            paint_controller_glyph(p, rect, glyphs::SteamGlyph::FaceConfirm, family, false, s);
         }
         ConfiguratorNavTab::Dpad => {
-            glyphs::paint_glyph(p, rect, glyphs::SteamGlyph::DpadHoriz, family, glyphs::GlyphStyle::FooterLight, s);
+            paint_controller_glyph(p, rect, glyphs::SteamGlyph::DpadHoriz, family, false, s);
         }
         ConfiguratorNavTab::Triggers => {
-            glyphs::paint_glyph(p, rect, glyphs::SteamGlyph::Lt, family, glyphs::GlyphStyle::FooterLight, s);
+            paint_controller_glyph(p, rect, glyphs::SteamGlyph::Lt, family, false, s);
         }
         ConfiguratorNavTab::Joysticks => {
-            glyphs::paint_glyph(p, rect, glyphs::SteamGlyph::LStick, family, glyphs::GlyphStyle::FooterLight, s);
+            paint_controller_glyph(p, rect, glyphs::SteamGlyph::LStick, family, false, s);
         }
         ConfiguratorNavTab::Trackpads => {
-            let side = rect.width().min(rect.height()) * 0.80;
-            let r = Rect::from_center_size(rect.center(), vec2(side, side));
-            p.rect_stroke(r, primitives::corner_radius(3.0 * s), Stroke::new((1.6 * s).max(1.0), ink), StrokeKind::Inside);
-            p.circle_filled(rect.center(), side * 0.16, ink);
+            let box_s = side * 0.62;
+            let r = Rect::from_center_size(c, vec2(box_s, box_s));
+            p.rect_filled(r, primitives::corner_radius(2.2 * s), SpPalette::HIGH_EMPHASIS);
+            paint::line(p, c, Align2::CENTER_CENTER, "L", w::font_bold((side * 0.42).max(6.0)), SpPalette::FOCUS_INK, box_s);
+            let chev_x = box_s * 0.5 + side * 0.14;
+            let ch = side * 0.18;
+            let cw = side * 0.11;
+            let sw = (1.3 * s).max(1.0);
+            p.add(Shape::line(vec![pos2(c.x - chev_x + cw, c.y - ch), pos2(c.x - chev_x, c.y), pos2(c.x - chev_x + cw, c.y + ch)], Stroke::new(sw, SpPalette::HIGH_EMPHASIS)));
+            p.add(Shape::line(vec![pos2(c.x + chev_x - cw, c.y - ch), pos2(c.x + chev_x, c.y), pos2(c.x + chev_x - cw, c.y + ch)], Stroke::new(sw, SpPalette::HIGH_EMPHASIS)));
         }
         ConfiguratorNavTab::Gyro => {
-            let r = rect.width().min(rect.height()) * 0.36;
-            let sw = (1.5 * s).max(1.0);
-            p.circle_stroke(rect.center(), r, Stroke::new(sw, ink));
-            p.line_segment(
-                [rect.center() - vec2(r * 1.35, 0.0), rect.center() + vec2(r * 1.35, 0.0)],
-                Stroke::new(sw, ink),
-            );
-            p.line_segment(
-                [rect.center() - vec2(0.0, r * 1.35), rect.center() + vec2(0.0, r * 1.35)],
-                Stroke::new(sw, ink),
-            );
+            let r = side * 0.34;
+            let sw = (1.25 * s).max(1.0);
+            p.circle_stroke(c, r, Stroke::new(sw, ink));
+            p.circle_filled(c, r * 0.22, ink);
+            for &(dx, dy) in &[(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                p.line_segment(
+                    [c + vec2(dx * r * 0.85, dy * r * 0.85), c + vec2(dx * r * 1.42, dy * r * 1.42)],
+                    Stroke::new(sw, ink),
+                );
+            }
         }
         ConfiguratorNavTab::VirtualMenus => {
-            let cell = rect.width().min(rect.height()) * 0.34;
-            let gap = rect.width().min(rect.height()) * 0.10;
+            let cell = side * 0.36;
+            let gap = side * 0.12;
             for (dx, dy) in [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)] {
-                let c = rect.center() + vec2(dx * (cell + gap), dy * (cell + gap));
-                p.rect_filled(Rect::from_center_size(c, vec2(cell, cell)), CornerRadius::ZERO, ink);
+                let pt = c + vec2(dx * (cell + gap), dy * (cell + gap));
+                p.rect_filled(Rect::from_center_size(pt, vec2(cell, cell)), primitives::corner_radius(1.0 * s), ink);
             }
         }
         ConfiguratorNavTab::ActionSets => {
-            let side = rect.width().min(rect.height()) * 0.72;
-            let r = Rect::from_center_size(rect.center(), vec2(side, side));
-            p.rect_stroke(r, primitives::corner_radius(2.0 * s), Stroke::new((1.5 * s).max(1.0), ink), StrokeKind::Inside);
-            let arm = side * 0.28;
-            p.line_segment([r.center() - vec2(arm, 0.0), r.center() + vec2(arm, 0.0)], Stroke::new((1.5 * s).max(1.0), ink));
-            p.line_segment([r.center() - vec2(0.0, arm), r.center() + vec2(0.0, arm)], Stroke::new((1.5 * s).max(1.0), ink));
+            let back = Rect::from_center_size(c + vec2(-side * 0.12, -side * 0.12), vec2(side * 0.54, side * 0.54));
+            let front = Rect::from_center_size(c + vec2(side * 0.10, side * 0.10), vec2(side * 0.58, side * 0.58));
+            let sw = (1.5 * s).max(1.0);
+            p.rect_stroke(back, primitives::corner_radius(1.5 * s), Stroke::new(sw, ink), StrokeKind::Inside);
+            p.rect_filled(front, primitives::corner_radius(1.5 * s), ink);
+            let arm = front.width() * 0.28;
+            let cut = Stroke::new((1.6 * s).max(1.2), SpPalette::PROPERTIES_NAV_BG);
+            p.line_segment([front.center() - vec2(arm, 0.0), front.center() + vec2(arm, 0.0)], cut);
+            p.line_segment([front.center() - vec2(0.0, arm), front.center() + vec2(0.0, arm)], cut);
         }
     }
 }
@@ -874,19 +1317,10 @@ pub(crate) fn paint_editor_shell(
     p.rect_filled(layout.rail, CornerRadius::ZERO, SpPalette::PROPERTIES_NAV_BG);
     p.rect_filled(layout.pane, CornerRadius::ZERO, SpPalette::PROPERTIES_CONTENT_BG);
 
-    // Translucent 40 CSS header overlay (composites #151619 left / #0D0E10 right)
-    p.rect_filled(layout.header, CornerRadius::ZERO, SpPalette::BAR_TRANSLUCENT_BG);
-    paint::line(
-        &p,
-        pos2(layout.view.left() + HEADER_TITLE_X_CSS * s, layout.header.center().y),
-        Align2::LEFT_CENTER,
-        header_title,
-        w::font_medium(16.0 * s),
-        SpPalette::FIELD_LABEL,
-        (layout.view.width() - HEADER_TITLE_X_CSS * 2.0 * s).max(1.0),
-    );
+    // Translucent 40 CSS header overlay with smooth `#151619 -> #0D0E10` horizontal transition
+    paint_editor_header_bar(&p, layout.view, layout.header, header_title, s);
 
-    // Bottom-pinned separator hairline (`x = 31..238.7 CSS`, `y = 610.6 CSS`)
+    // Bottom-pinned separator hairline (`x = 31..238.7 CSS`, `y = 610.6 CSS`, `#414248`)
     let div_inset = EDITOR_RAIL_PAD_X_CSS * s;
     let div_h = (1.0 * s).max(1.0);
     p.rect_filled(
@@ -895,7 +1329,7 @@ pub(crate) fn paint_editor_shell(
             pos2(layout.rail.right() - div_inset, layout.rail_divider_y + div_h * 0.5),
         ),
         CornerRadius::ZERO,
-        SpPalette::FIELD_SEPARATOR,
+        Color32::from_rgb(0x41, 0x42, 0x48),
     );
 
     let bar_w = (EDITOR_RAIL_ACTIVE_BAR_W_CSS * s).max(1.0);
@@ -938,7 +1372,7 @@ pub(crate) fn paint_editor_shell(
         let label_w = (row.right() - label_x - 12.0 * s).max(1.0);
         paint::line(
             &p,
-            pos2(label_x, row.center().y),
+            pos2(label_x, row.center().y - 1.4 * s),
             Align2::LEFT_CENTER,
             tab_labels[idx],
             w::font(16.0 * s),
@@ -963,7 +1397,7 @@ pub(crate) fn paint_editor_page_title(
     };
     paint::line(
         p,
-        layout.title_rect.left_center(),
+        layout.title_rect.left_center() - vec2(0.0, 2.0 * s),
         Align2::LEFT_CENTER,
         title,
         w::font_bold(22.0 * s),
@@ -977,15 +1411,12 @@ pub(crate) fn paint_editor_page_title(
             ControlVisualState::Normal
         };
         let ink = paint_control_plate(p, layout.help_btn_rect, state, s);
-        paint::line(
-            p,
-            layout.help_btn_rect.center(),
-            Align2::CENTER_CENTER,
-            icons::QUESTION,
-            w::font_bold(16.0 * s),
-            ink,
-            layout.help_btn_rect.width(),
-        );
+        let hole_bg = if help_focused {
+            CONTROL_FOCUSED_BG
+        } else {
+            Color32::from_rgb(0x3C, 0x3E, 0x42)
+        };
+        paint_help_question_icon(p, layout.help_btn_rect, ink, hole_bg, s);
     }
 }
 
@@ -1038,7 +1469,7 @@ pub(crate) fn paint_binding_row_card(
             pos2(left_x, card.center().y - g_side * 0.5),
             vec2(g_side, g_side),
         );
-        glyphs::paint_glyph(p, g_rect, g, family, glyphs::GlyphStyle::FooterLight, s);
+        paint_controller_glyph(p, g_rect, g, family, false, s);
         left_x = g_rect.right() + ROW_GLYPH_LABEL_GAP_CSS * s;
     }
     if !row_label.is_empty() {
@@ -1050,7 +1481,7 @@ pub(crate) fn paint_binding_row_card(
         };
         paint::line(
             p,
-            pos2(left_x, card.center().y),
+            pos2(left_x, card.center().y - 1.4 * s),
             Align2::LEFT_CENTER,
             row_label,
             w::font(16.0 * s),
@@ -1066,7 +1497,7 @@ pub(crate) fn paint_binding_row_card(
         let text_w = (controls.primary_btn.width() - text_pad - 36.0 * s).max(1.0);
         paint::line(
             p,
-            pos2(controls.primary_btn.left() + text_pad, controls.primary_btn.center().y),
+            pos2(controls.primary_btn.left() + text_pad, controls.primary_btn.center().y - 1.4 * s),
             Align2::LEFT_CENTER,
             primary_label,
             w::font(16.0 * s),
@@ -1078,7 +1509,7 @@ pub(crate) fn paint_binding_row_card(
         let text_w = (controls.primary_btn.width() - 24.0 * s).max(1.0);
         paint::line(
             p,
-            controls.primary_btn.center(),
+            controls.primary_btn.center() - vec2(0.0, 1.4 * s),
             Align2::CENTER_CENTER,
             primary_label,
             w::font(16.0 * s),
@@ -1087,17 +1518,15 @@ pub(crate) fn paint_binding_row_card(
         );
     }
 
-    // 40 × 40 CSS square gear button (10 CSS right of primary_btn)
+    // 40 × 40 CSS square gear button (10 CSS right of primary_btn) with solid 8-tooth cog
     let gear_ink = paint_control_plate(p, controls.gear_btn, gear_state, s);
-    paint::line(
-        p,
-        controls.gear_btn.center(),
-        Align2::CENTER_CENTER,
-        icons::GEAR,
-        w::font(18.0 * s),
-        gear_ink,
-        controls.gear_btn.width(),
-    );
+    let gear_hole_bg = match gear_state {
+        ControlVisualState::Focused => CONTROL_FOCUSED_BG,
+        ControlVisualState::Disabled => Color32::from_rgb(0x1D, 0x1F, 0x26),
+        ControlVisualState::Unbound => Color32::from_rgb(0x33, 0x36, 0x3E),
+        ControlVisualState::Normal => Color32::from_rgb(0x44, 0x46, 0x4D),
+    };
+    paint_solid_gear_icon(p, controls.gear_btn.center(), 21.0 * s, gear_ink, gear_hole_bg);
 
     controls
 }
@@ -1126,7 +1555,7 @@ pub(crate) fn paint_standalone_dropdown_row(
     };
     paint::line(
         p,
-        pos2(card.left() + pad, card.center().y),
+        pos2(card.left() + pad, card.center().y - 1.4 * s),
         Align2::LEFT_CENTER,
         row_label,
         w::font(16.0 * s),
@@ -1138,7 +1567,7 @@ pub(crate) fn paint_standalone_dropdown_row(
     let text_pad = 16.0 * s;
     paint::line(
         p,
-        pos2(controls.standalone_dropdown.left() + text_pad, controls.standalone_dropdown.center().y),
+        pos2(controls.standalone_dropdown.left() + text_pad, controls.standalone_dropdown.center().y - 1.4 * s),
         Align2::LEFT_CENTER,
         dropdown_label,
         w::font(16.0 * s),
@@ -1174,7 +1603,7 @@ pub(crate) fn paint_inline_action_row(
         };
         paint::line(
             p,
-            pos2(card.left() + pad, card.center().y),
+            pos2(card.left() + pad, card.center().y - 1.4 * s),
             Align2::LEFT_CENTER,
             row_label,
             w::font(16.0 * s),
@@ -1186,7 +1615,7 @@ pub(crate) fn paint_inline_action_row(
     let ink = paint_control_plate(p, controls.inline_action_btn, button_state, s);
     paint::line(
         p,
-        controls.inline_action_btn.center(),
+        controls.inline_action_btn.center() - vec2(0.0, 1.4 * s),
         Align2::CENTER_CENTER,
         button_label,
         w::font(16.0 * s),
@@ -1232,7 +1661,7 @@ pub(crate) fn paint_actionset_row_card(
     );
     paint::line(
         p,
-        pos2(icon_rect.right() + 10.0 * s, card.center().y),
+        pos2(icon_rect.right() + 10.0 * s, card.center().y - 1.4 * s),
         Align2::LEFT_CENTER,
         set_label,
         w::font(16.0 * s),
@@ -1240,15 +1669,13 @@ pub(crate) fn paint_actionset_row_card(
         (controls.gear_btn.left() - icon_rect.right() - 20.0 * s).max(1.0),
     );
     let gear_ink = paint_control_plate(p, controls.gear_btn, gear_state, s);
-    paint::line(
-        p,
-        controls.gear_btn.center(),
-        Align2::CENTER_CENTER,
-        icons::GEAR,
-        w::font(18.0 * s),
-        gear_ink,
-        controls.gear_btn.width(),
-    );
+    let gear_hole_bg = match gear_state {
+        ControlVisualState::Focused => CONTROL_FOCUSED_BG,
+        ControlVisualState::Disabled => Color32::from_rgb(0x1D, 0x1F, 0x26),
+        ControlVisualState::Unbound => Color32::from_rgb(0x33, 0x36, 0x3E),
+        ControlVisualState::Normal => Color32::from_rgb(0x44, 0x46, 0x4D),
+    };
+    paint_solid_gear_icon(p, controls.gear_btn.center(), 21.0 * s, gear_ink, gear_hole_bg);
     controls
 }
 
@@ -1268,7 +1695,7 @@ pub(crate) fn paint_actionset_dual_buttons(
         let ink = paint_control_plate(p, rect, state, s);
         paint::line(
             p,
-            rect.center(),
+            rect.center() - vec2(0.0, 1.4 * s),
             Align2::CENTER_CENTER,
             label,
             w::font(16.0 * s),
@@ -1348,6 +1775,83 @@ impl ChooseConfigLayout {
     }
 }
 
+/// Paint the smooth radial-diagonal `#060A0E -> #0E141B` dark gradient used on
+/// ChooseConfiguration (`tb1d3.controller.cfg.chooseconfiguration*.png`).
+fn paint_choose_config_backdrop(p: &Painter, view: Rect) {
+    let cols = [0.0_f32, 0.25, 0.5, 0.75, 1.0];
+    let rows = [0.0_f32, 0.25, 0.5, 0.75, 1.0];
+    // Sampled empirical RGB matrix matching SteamOS ChooseConfiguration dark gradient
+    let grid: [[(u8, u8, u8); 5]; 5] = [
+        [(6, 10, 14), (7, 11, 16), (8, 13, 18), (9, 14, 20), (11, 16, 22)],
+        [(8, 12, 17), (8, 13, 18), (9, 14, 19), (10, 15, 21), (11, 17, 23)],
+        [(10, 15, 20), (10, 15, 20), (10, 16, 21), (11, 17, 23), (12, 18, 24)],
+        [(12, 17, 23), (12, 17, 24), (12, 18, 24), (13, 19, 25), (14, 20, 27)],
+        [(14, 19, 26), (14, 20, 26), (14, 20, 27), (14, 20, 27), (14, 20, 27)],
+    ];
+    let mut mesh = Mesh::default();
+    for (r, &ry) in rows.iter().enumerate() {
+        let y = view.top() + view.height() * ry;
+        for (c, &cx) in cols.iter().enumerate() {
+            let x = view.left() + view.width() * cx;
+            let (cr, cg, cb) = grid[r][c];
+            mesh.vertices.push(Vertex {
+                pos: pos2(x, y),
+                uv: WHITE_UV,
+                color: Color32::from_rgb(cr, cg, cb),
+            });
+        }
+    }
+    let nc = cols.len() as u32;
+    for r in 0..(rows.len() - 1) as u32 {
+        for c in 0..(nc - 1) {
+            let i0 = r * nc + c;
+            let i1 = i0 + 1;
+            let i2 = i0 + nc;
+            let i3 = i2 + 1;
+            mesh.indices.extend_from_slice(&[i0, i1, i3, i0, i3, i2]);
+        }
+    }
+    p.add(Shape::mesh(mesh));
+}
+
+/// Paint small crisp vector tab icons inside ChooseConfiguration pills (Templates gamepad,
+/// Community globe/piston, Search magnifying glass).
+fn paint_choose_pill_icon(p: &Painter, center: Pos2, idx: usize, ink: Color32, bg: Color32, s: f32) {
+    let sw = (1.6 * s).max(1.2);
+    match idx {
+        0 => {
+            // Gamepad icon (Templates)
+            let body = Rect::from_center_size(center, vec2(20.0 * s, 12.5 * s));
+            p.rect_filled(body, primitives::corner_radius(5.0 * s), ink);
+            // Left D-pad cutout & right dots
+            let lx = center.x - 4.5 * s;
+            p.line_segment([pos2(lx - 2.2 * s, center.y), pos2(lx + 2.2 * s, center.y)], Stroke::new(1.5 * s, bg));
+            p.line_segment([pos2(lx, center.y - 2.2 * s), pos2(lx, center.y + 2.2 * s)], Stroke::new(1.5 * s, bg));
+            p.circle_filled(pos2(center.x + 3.8 * s, center.y - 1.5 * s), 1.3 * s, bg);
+            p.circle_filled(pos2(center.x + 6.2 * s, center.y + 1.0 * s), 1.3 * s, bg);
+        }
+        1 => {
+            // Community circular badge (Steam piston / community icon)
+            let r = 8.5 * s;
+            p.circle_filled(center, r, ink);
+            let joint = center + vec2(-r * 0.24, r * 0.25);
+            let wheel = center + vec2(r * 0.30, -r * 0.28);
+            p.line_segment([center + vec2(-r * 0.85, -r * 0.10), joint], Stroke::new(r * 0.22, bg));
+            p.line_segment([joint, wheel], Stroke::new(r * 0.24, bg));
+            p.circle_filled(joint, r * 0.20, bg);
+            p.circle_filled(wheel, r * 0.30, bg);
+            p.circle_filled(wheel, r * 0.16, ink);
+        }
+        _ => {
+            // Search magnifying glass
+            let c = center + vec2(-1.5 * s, -1.5 * s);
+            let r = 6.2 * s;
+            p.circle_stroke(c, r, Stroke::new(sw, ink));
+            p.line_segment([c + vec2(r * 0.72, r * 0.72), c + vec2(r * 1.45, r * 1.45)], Stroke::new(sw * 1.2, ink));
+        }
+    }
+}
+
 /// Measure and paint the official SteamOS `r = 64, h = 34 CSS` centered capsule tab strip
 /// flanked by dynamic `LB`/`RB` (`L1`/`R1` / `Q`/`E`) glyphs. Used on ChooseConfiguration
 /// and Action Set selectors (Overview).
@@ -1362,35 +1866,41 @@ pub(crate) fn paint_choose_config_pill_bar(
 ) -> ChooseConfigLayout {
     let s = primitives::sanitize_scale(scale);
     let pad_x = CHOOSE_PILL_PAD_X_CSS;
+    let icon_space = 32.0_f32; // 20 CSS icon + 12 CSS gap
     let font = w::font_bold(12.0 * s);
     let widths_css: Vec<f32> = tabs
         .iter()
         .map(|label| {
             let text_w = paint::text_width(p, &label.to_uppercase(), font.clone()) / s;
-            (text_w + 2.0 * pad_x + 24.0).max(89.0)
+            (pad_x + icon_space + text_w + pad_x).max(89.0)
         })
         .collect();
     let layout = ChooseConfigLayout::compute(view, s, &widths_css);
 
     // Dynamic shoulder glyphs (respects SteamDeck / Xbox / PlayStation / Nintendo / Keyboard)
-    glyphs::paint_glyph(p, layout.lb_rect, glyphs::SteamGlyph::Lb, family, glyphs::GlyphStyle::FooterLight, s);
-    glyphs::paint_glyph(p, layout.rb_rect, glyphs::SteamGlyph::Rb, family, glyphs::GlyphStyle::FooterLight, s);
+    let lb_box = Rect::from_center_size(layout.lb_rect.center(), vec2(32.0 * s, 26.0 * s));
+    let rb_box = Rect::from_center_size(layout.rb_rect.center(), vec2(32.0 * s, 26.0 * s));
+    paint_controller_glyph(p, lb_box, glyphs::SteamGlyph::Lb, family, false, s);
+    paint_controller_glyph(p, rb_box, glyphs::SteamGlyph::Rb, family, false, s);
 
     // Full-capsule radius `r = 64 CSS` (clamped by CornerRadius to full semicircular caps)
     let pill_cr = primitives::corner_radius(CHOOSE_PILL_RADIUS_CSS * s);
     for (idx, (&label, &rect)) in tabs.iter().zip(layout.pill_rects.iter()).enumerate() {
         let focused = focused_index == Some(idx);
         let active = idx == active_index;
-        let (fill, ink) = if focused {
-            (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
+        let (fill, ink, icon_cut_bg) = if focused {
+            (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK, SpPalette::FOCUS_BG)
         } else if active {
-            (CONTROL_IDLE_BG, SpPalette::HIGH_EMPHASIS)
+            (CONTROL_IDLE_BG, SpPalette::HIGH_EMPHASIS, Color32::from_rgb(0x2F, 0x33, 0x3A))
         } else {
-            (Color32::TRANSPARENT, SpPalette::FIELD_LABEL)
+            (Color32::TRANSPARENT, SpPalette::FIELD_LABEL, SpPalette::GREYNEUTRAL_2)
         };
         if fill.a() > 0 {
             p.rect_filled(rect, pill_cr, fill);
         }
+        let icon_center = pos2(rect.left() + (pad_x + 11.0) * s, rect.center().y);
+        paint_choose_pill_icon(p, icon_center, idx, ink, icon_cut_bg, s);
+
         let mut job = LayoutJob::default();
         job.append(
             &label.to_uppercase(),
@@ -1404,7 +1914,8 @@ pub(crate) fn paint_choose_config_pill_bar(
         );
         job.wrap.max_rows = 1;
         let galley = p.layout_job(job);
-        let pos = Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min;
+        let text_x = rect.left() + (pad_x + icon_space) * s;
+        let pos = Align2::LEFT_CENTER.anchor_size(pos2(text_x, rect.center().y), galley.size()).min;
         p.galley(pos, galley, ink);
     }
 
@@ -1428,7 +1939,7 @@ pub(crate) fn paint_choose_config_page(
     let s = primitives::sanitize_scale(scale);
     let clip = p.clip_rect().intersect(view);
     let p = p.with_clip_rect(clip);
-    p.rect_filled(view, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+    paint_choose_config_backdrop(&p, view);
 
     let header = Rect::from_min_size(view.min, vec2(view.width(), HEADER_HEIGHT_CSS * s));
     p.rect_filled(header, CornerRadius::ZERO, SpPalette::BAR_TRANSLUCENT_BG);
@@ -1830,6 +2341,569 @@ mod tests {
         );
         out.textures_delta.clear();
         // Xbox face confirm glyph renders with PLAY_GREEN in Preview mode (dynamic GlyphFamily)
-        assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, Shape::Rect(r) if r.fill == SpPalette::PLAY_GREEN)));
+        assert!(out.shapes.iter().any(|sh| match &sh.shape {
+            Shape::Circle(c) => c.fill == SpPalette::PLAY_GREEN,
+            Shape::Rect(r) => r.fill == SpPalette::PLAY_GREEN,
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn w91_b6_footer_preserves_dynamic_controller_glyph_families_and_exact_1430px_card_width() {
+        let screen = steamos_1080p_screen();
+        let s = super::super::STEAMOS_CONTROLLER_DPR;
+        let ed = EditorShellLayout::compute(screen, s);
+        // Exact 1080p @ 1.42x: rail = 384.0px, card = 438.0..1868.0 (1430.0px wide)
+        assert!((ed.content_x - (ed.rail.right() + 38.0 * s)).abs() < 0.1);
+        assert!((ed.card_w - 1007.0 * s).abs() < 0.2, "got {}", ed.card_w);
+
+        let prompts = [
+            (glyphs::SteamGlyph::FaceConfirm, "Select"),
+            (glyphs::SteamGlyph::FaceBack, "Back"),
+        ];
+        // Verify Xbox emits colored green/red face circles whereas Keyboard emits Tab/Enter/Esc keycaps (never STEAM pill)
+        for family in [paint::GlyphFamily::Xbox, paint::GlyphFamily::SteamDeck, paint::GlyphFamily::PlayStation, paint::GlyphFamily::Keyboard] {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_editor_footer_bar(ui.painter(), screen, s, family, "Menu", &prompts);
+            });
+            out.textures_delta.clear();
+            let texts: Vec<_> = out.shapes.iter().filter_map(|sh| match &sh.shape {
+                Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            }).collect();
+            assert!(!texts.iter().any(|t| t == "STEAM"), "footer must never hardcode STEAM pill for {family:?}");
+            if family == paint::GlyphFamily::Xbox {
+                assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, Shape::Circle(c) if c.fill == SpPalette::PLAY_GREEN)));
+                assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, Shape::Circle(c) if c.fill == SpPalette::DANGER)));
+            }
+            if family == paint::GlyphFamily::Keyboard {
+                assert!(texts.iter().any(|t| t == "Tab"), "keyboard footer must show Tab keycap");
+            }
+        }
+    }
+
+    #[test]
+    fn tb1d3_configurator_12page_lane_c_verify() {
+        use egui::epaint::{ClippedPrimitive, ImageData, Primitive, Vertex, WHITE_UV};
+        use egui::{FontData, FontDefinitions, FontFamily, TexturesDelta};
+
+        const W: usize = 1920;
+        const H: usize = 1080;
+        const DPR: f32 = super::super::STEAMOS_CONTROLLER_DPR;
+
+        struct Atlas {
+            w: usize,
+            h: usize,
+            rgba: Vec<u8>,
+        }
+        impl Atlas {
+            fn from_delta(delta: &mut TexturesDelta) -> Self {
+                let mut a = Self { w: 0, h: 0, rgba: Vec::new() };
+                for (id, imgs) in std::mem::take(&mut delta.set) {
+                    if id != egui::TextureId::Managed(0) {
+                        continue;
+                    }
+                    for img in imgs {
+                        let ImageData::Color(c) = img.image;
+                        let [iw, ih] = c.size;
+                        if let Some([ox, oy]) = img.pos {
+                            for y in 0..ih {
+                                for x in 0..iw {
+                                    let dst = ((oy + y) * a.w + (ox + x)) * 4;
+                                    a.rgba[dst..dst + 4].copy_from_slice(&c.pixels[y * iw + x].to_array());
+                                }
+                            }
+                        } else {
+                            a.w = iw;
+                            a.h = ih;
+                            a.rgba = c.pixels.iter().flat_map(|p| p.to_array()).collect();
+                        }
+                    }
+                }
+                a
+            }
+            fn sample(&self, uv: Pos2) -> [f64; 4] {
+                if self.w == 0 || self.h == 0 {
+                    return [255.0; 4];
+                }
+                let fx = (f64::from(uv.x) * self.w as f64 - 0.5).clamp(0.0, (self.w - 1) as f64);
+                let fy = (f64::from(uv.y) * self.h as f64 - 0.5).clamp(0.0, (self.h - 1) as f64);
+                let x0 = fx.floor() as usize;
+                let y0 = fy.floor() as usize;
+                let x1 = (x0 + 1).min(self.w - 1);
+                let y1 = (y0 + 1).min(self.h - 1);
+                let (tx, ty) = (fx - x0 as f64, fy - y0 as f64);
+                let px = |x, y| {
+                    let i = (y * self.w + x) * 4;
+                    [
+                        f64::from(self.rgba[i]),
+                        f64::from(self.rgba[i + 1]),
+                        f64::from(self.rgba[i + 2]),
+                        f64::from(self.rgba[i + 3]),
+                    ]
+                };
+                let (c00, c10, c01, c11) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
+                let mut out = [0.0; 4];
+                for ch in 0..4 {
+                    out[ch] = (c00[ch] * (1.0 - tx) + c10[ch] * tx) * (1.0 - ty)
+                        + (c01[ch] * (1.0 - tx) + c11[ch] * tx) * ty;
+                }
+                out
+            }
+        }
+        fn edge(a: Pos2, b: Pos2, x: f64, y: f64) -> f64 {
+            (f64::from(b.x) - f64::from(a.x)) * (y - f64::from(a.y))
+                - (f64::from(b.y) - f64::from(a.y)) * (x - f64::from(a.x))
+        }
+        fn inside(w: f64, a: Pos2, b: Pos2) -> bool {
+            w > 0.0 || (w == 0.0 && (b.y < a.y || (b.y == a.y && b.x > a.x)))
+        }
+        fn rasterize(rgba: &mut [u8], primitives: &[ClippedPrimitive], atlas: &Atlas, dpr: f32) {
+            let screen = Rect::from_min_max(Pos2::ZERO, pos2(W as f32, H as f32));
+            for ClippedPrimitive { clip_rect, primitive } in primitives {
+                let Primitive::Mesh(mesh) = primitive else { continue };
+                let to_px = |p: Pos2| pos2(p.x * dpr, p.y * dpr);
+                let clip = Rect::from_min_max(to_px(clip_rect.min), to_px(clip_rect.max)).intersect(screen);
+                if !clip.is_positive() {
+                    continue;
+                }
+                for tri in mesh.triangles() {
+                    let mut v: [Vertex; 3] = tri.map(|i| {
+                        let mut vx = mesh.vertices[i as usize];
+                        vx.pos = to_px(vx.pos);
+                        vx
+                    });
+                    let mut area = edge(v[0].pos, v[1].pos, f64::from(v[2].pos.x), f64::from(v[2].pos.y));
+                    if area == 0.0 {
+                        continue;
+                    }
+                    if area < 0.0 {
+                        v.swap(1, 2);
+                        area = -area;
+                    }
+                    let [a, b, c] = v.map(|vx| vx.pos);
+                    let min_x = clip.min.x.max(a.x.min(b.x).min(c.x));
+                    let max_x = clip.max.x.min(a.x.max(b.x).max(c.x));
+                    let min_y = clip.min.y.max(a.y.min(b.y).min(c.y));
+                    let max_y = clip.max.y.min(a.y.max(b.y).max(c.y));
+                    let lo = |coord: f32| ((f64::from(coord) - 0.5).ceil().max(0.0)) as usize;
+                    let colors = v.map(|vx| vx.color.to_array().map(f64::from));
+                    let uv = v.map(|vx| vx.uv);
+                    let untextured = uv.iter().all(|p| *p == WHITE_UV);
+                    for py in lo(min_y)..lo(max_y).min(H) {
+                        let y = py as f64 + 0.5;
+                        for px in lo(min_x)..lo(max_x).min(W) {
+                            let x = px as f64 + 0.5;
+                            let w = [edge(b, c, x, y), edge(c, a, x, y), edge(a, b, x, y)];
+                            if !inside(w[0], b, c) || !inside(w[1], c, a) || !inside(w[2], a, b) {
+                                continue;
+                            }
+                            let wts = w.map(|val| val / area);
+                            let tex = if untextured {
+                                [255.0; 4]
+                            } else {
+                                let ux = wts[0] * f64::from(uv[0].x) + wts[1] * f64::from(uv[1].x) + wts[2] * f64::from(uv[2].x);
+                                let uy = wts[0] * f64::from(uv[0].y) + wts[1] * f64::from(uv[1].y) + wts[2] * f64::from(uv[2].y);
+                                atlas.sample(pos2(ux as f32, uy as f32))
+                            };
+                            let src = |ch: usize| {
+                                (wts[0] * colors[0][ch] + wts[1] * colors[1][ch] + wts[2] * colors[2][ch])
+                                    * tex[ch]
+                                    / 255.0
+                            };
+                            let dst_w = 1.0 - src(3) / 255.0;
+                            let off = (py * W + px) * 4;
+                            for ch in 0..3 {
+                                rgba[off + ch] = (src(ch) + dst_w * f64::from(rgba[off + ch])).round().clamp(0.0, 255.0) as u8;
+                            }
+                            rgba[off + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+        fn write_ppm(path: &std::path::Path, rgba: &[u8]) {
+            use std::io::Write;
+            let mut f = std::fs::File::create(path).expect("create ppm");
+            write!(f, "P6\n{W} {H}\n255\n").expect("ppm header");
+            let mut rgb = Vec::with_capacity(W * H * 3);
+            for p in rgba.chunks_exact(4) {
+                rgb.extend_from_slice(&p[..3]);
+            }
+            f.write_all(&rgb).expect("ppm data");
+        }
+
+        // Fast CI-safe in-memory pixel verification of EditorShellLayout rail/pane boundary.
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(W as f32 / DPR, H as f32 / DPR));
+        let quick_ctx = egui::Context::default();
+        let mut inp = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        inp.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(DPR);
+        let mut q_out = quick_ctx.run_ui(inp.clone(), |ui| {
+            let ed = EditorShellLayout::compute(screen, 1.0);
+            paint_editor_shell(
+                ui.painter(),
+                &ed,
+                "Controller Settings",
+                ConfiguratorNavTab::Buttons,
+                true,
+                ["Buttons", "D-Pad", "Triggers", "Joysticks", "Trackpads", "Gyro", "Virtual Menus", "Action Sets"],
+                paint::GlyphFamily::SteamDeck,
+            );
+        });
+        let q_atlas = Atlas::from_delta(&mut q_out.textures_delta);
+        let q_prims = quick_ctx.tessellate(q_out.shapes, q_out.pixels_per_point);
+        let mut q_rgba = vec![14u8; W * H * 4];
+        for p in q_rgba.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        rasterize(&mut q_rgba, &q_prims, &q_atlas, DPR);
+        let qpx = |x: usize, y: usize| [q_rgba[(y * W + x) * 4], q_rgba[(y * W + x) * 4 + 1], q_rgba[(y * W + x) * 4 + 2]];
+        assert_eq!(qpx(200, 540), [43, 45, 51]);
+        assert_eq!(qpx(960, 540), [26, 28, 33]);
+
+        // Optional Lane C 12-page visual parity dump when AURORA_CONTROLLER_VERIFY_OUT_DIR is set.
+        let Ok(out_dir) = std::env::var("AURORA_CONTROLLER_VERIFY_OUT_DIR") else {
+            return;
+        };
+        let out_dir = std::path::PathBuf::from(out_dir);
+        std::fs::create_dir_all(&out_dir).expect("create controller verify dir");
+
+        let mut defs = FontDefinitions::default();
+        for (key, path, idx) in [
+            ("inter-reg", concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Regular.ttf"), 0u32),
+            ("inter-med", concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Medium.ttf"), 0u32),
+            ("inter-semi", concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-SemiBold.ttf"), 0u32),
+            ("inter-bold", concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Bold.ttf"), 0u32),
+            ("icons", concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/Phosphor.ttf"), 0u32),
+            ("cjk-reg", r"D:\Aurora-Tools\win-ui-fixture\fonts\NotoSansCJK-Regular.ttc", 2u32),
+            ("cjk-med", r"D:\Aurora-Tools\win-ui-fixture\fonts\NotoSansCJK-Medium.ttc", 2u32),
+            ("cjk-bold", r"D:\Aurora-Tools\win-ui-fixture\fonts\NotoSansCJK-Bold.ttc", 2u32),
+        ] {
+            if let Ok(bytes) = std::fs::read(path) {
+                let mut fd = FontData::from_owned(bytes);
+                fd.index = idx;
+                defs.font_data.insert(key.to_owned(), fd.into());
+            }
+        }
+        let has_cjk = defs.font_data.contains_key("cjk-reg");
+        let build_family = |latin: &str, cjk: &str| {
+            let mut v = Vec::new();
+            if defs.font_data.contains_key(latin) { v.push(latin.to_owned()); }
+            if defs.font_data.contains_key("icons") { v.push("icons".to_owned()); }
+            if has_cjk && defs.font_data.contains_key(cjk) { v.push(cjk.to_owned()); }
+            else if has_cjk { v.push("cjk-reg".to_owned()); }
+            v
+        };
+        defs.families.insert(FontFamily::Proportional, build_family("inter-reg", "cjk-reg"));
+        defs.families.insert(FontFamily::Name("medium".into()), build_family("inter-med", "cjk-med"));
+        defs.families.insert(FontFamily::Name("semibold".into()), build_family("inter-semi", "cjk-med"));
+        defs.families.insert(FontFamily::Name("bold".into()), build_family("inter-bold", "cjk-bold"));
+
+        let render_page = |name: &str, draw: &dyn Fn(&Painter, Rect)| {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(defs.clone());
+            let mut out = ctx.run_ui(inp.clone(), |ui| draw(ui.painter(), screen));
+            let atlas = Atlas::from_delta(&mut out.textures_delta);
+            let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let mut rgba = vec![14u8; W * H * 4];
+            for px in rgba.chunks_exact_mut(4) {
+                px[0] = 14;
+                px[1] = 20;
+                px[2] = 27;
+                px[3] = 255;
+            }
+            rasterize(&mut rgba, &prims, &atlas, DPR);
+            write_ppm(&out_dir.join(format!("{name}.ppm")), &rgba);
+        };
+
+        let tabs = ["按键", "十字键", "扳机键", "摇杆", "触控板", "陀螺仪", "虚拟菜单", "操作集"];
+        let header = "TUNIC 控制器设置";
+        let gap = EDITOR_CARD_GAP_CSS;
+        let editor_footer_prompts = [
+            (glyphs::SteamGlyph::View, "预览"),
+            (glyphs::SteamGlyph::FaceConfirm, "选择"),
+            (glyphs::SteamGlyph::FaceBack, "返回"),
+        ];
+        let summary_footer_prompts = [
+            (glyphs::SteamGlyph::FaceConfirm, "选择"),
+            (glyphs::SteamGlyph::FaceBack, "返回"),
+        ];
+        let choose_footer_prompts = [
+            (glyphs::SteamGlyph::FaceX, "显示所有布局"),
+            (glyphs::SteamGlyph::FaceConfirm, "选择"),
+            (glyphs::SteamGlyph::FaceBack, "返回"),
+        ];
+
+        // 1. Summary (Steam Deck)
+        render_page("tb1d3.controller.cfg.summary", &|p, sc| {
+            let left_rows = [
+                SummaryCalloutRow { label: "LB 键", glyph: glyphs::SteamGlyph::Lb, secondary_glyph: None, focused: true, tall: false },
+                SummaryCalloutRow { label: "", glyph: glyphs::SteamGlyph::Lt, secondary_glyph: None, focused: false, tall: true },
+                SummaryCalloutRow { label: "", glyph: glyphs::SteamGlyph::KeyCap("L4"), secondary_glyph: None, focused: false, tall: false },
+                SummaryCalloutRow { label: "", glyph: glyphs::SteamGlyph::KeyCap("L5"), secondary_glyph: None, focused: false, tall: false },
+                SummaryCalloutRow { label: "选择", glyph: glyphs::SteamGlyph::View, secondary_glyph: None, focused: false, tall: false },
+            ];
+            let right_rows = [
+                SummaryCalloutRow { label: "RB 键", glyph: glyphs::SteamGlyph::Rb, secondary_glyph: None, focused: false, tall: false },
+                SummaryCalloutRow { label: "", glyph: glyphs::SteamGlyph::Rt, secondary_glyph: None, focused: false, tall: true },
+                SummaryCalloutRow { label: "", glyph: glyphs::SteamGlyph::KeyCap("R4"), secondary_glyph: None, focused: false, tall: false },
+                SummaryCalloutRow { label: "", glyph: glyphs::SteamGlyph::KeyCap("R5"), secondary_glyph: None, focused: false, tall: false },
+                SummaryCalloutRow { label: "开始", glyph: glyphs::SteamGlyph::Menu, secondary_glyph: None, focused: false, tall: false },
+            ];
+            let dpad_rows = [
+                SummaryCalloutRow { label: "十字上键", glyph: glyphs::SteamGlyph::DpadVert, secondary_glyph: None, focused: false, tall: false },
+                SummaryCalloutRow { label: "十字下键", glyph: glyphs::SteamGlyph::DpadVert, secondary_glyph: None, focused: false, tall: false },
+                SummaryCalloutRow { label: "十字左键", glyph: glyphs::SteamGlyph::DpadHoriz, secondary_glyph: None, focused: false, tall: false },
+                SummaryCalloutRow { label: "十字右键", glyph: glyphs::SteamGlyph::DpadHoriz, secondary_glyph: None, focused: false, tall: false },
+            ];
+            let lstick_rows = [
+                SummaryCalloutRow { label: "左摇杆点击", glyph: glyphs::SteamGlyph::L3, secondary_glyph: None, focused: false, tall: false },
+            ];
+            let rstick_rows = [
+                SummaryCalloutRow { label: "右摇杆点击", glyph: glyphs::SteamGlyph::R3, secondary_glyph: None, focused: false, tall: false },
+            ];
+            let face_rows = [
+                SummaryCalloutRow { label: "A 键", glyph: glyphs::SteamGlyph::FaceConfirm, secondary_glyph: None, focused: false, tall: false },
+                SummaryCalloutRow { label: "B 键", glyph: glyphs::SteamGlyph::FaceBack, secondary_glyph: None, focused: false, tall: false },
+                SummaryCalloutRow { label: "X 键", glyph: glyphs::SteamGlyph::FaceX, secondary_glyph: None, focused: false, tall: false },
+                SummaryCalloutRow { label: "Y 键", glyph: glyphs::SteamGlyph::FaceY, secondary_glyph: None, focused: false, tall: false },
+            ];
+            let bottom = [
+                SummaryCalloutGroup { heading: "十字键", mode_label: None, rows: &dpad_rows },
+                SummaryCalloutGroup { heading: "左摇杆", mode_label: Some("摇杆"), rows: &lstick_rows },
+                SummaryCalloutGroup { heading: "陀螺仪", mode_label: None, rows: &[] },
+                SummaryCalloutGroup { heading: "右摇杆", mode_label: Some("摇杆"), rows: &rstick_rows },
+                SummaryCalloutGroup { heading: "正面按键", mode_label: None, rows: &face_rows },
+            ];
+            let layout = paint_summary_page(
+                p, sc, 1.0, SummaryDeviceKind::SteamDeck, None,
+                paint::GlyphFamily::SteamDeck, &left_rows, &right_rows, &bottom,
+            );
+            paint_summary_side_group(
+                p, &layout, true, 191.5,
+                SummaryCalloutGroup { heading: "左触控板", mode_label: None, rows: &dpad_rows },
+                false, paint::GlyphFamily::SteamDeck,
+            );
+            paint_summary_side_group(
+                p, &layout, false, 209.0,
+                SummaryCalloutGroup { heading: "右触控板", mode_label: Some("作摇杆用"), rows: &rstick_rows },
+                false, paint::GlyphFamily::SteamDeck,
+            );
+            paint_controller_footer_bar(p, sc, 1.0, paint::GlyphFamily::SteamDeck, "菜单", &summary_footer_prompts);
+        });
+
+        // 2. Preview (Xbox)
+        render_page("tb1d3.controller.cfg.preview", &|p, sc| {
+            let left_rows = [
+                SummaryCalloutRow { label: "LB 键", glyph: glyphs::SteamGlyph::Lb, secondary_glyph: None, focused: true, tall: false },
+                SummaryCalloutRow { label: "LT 键", glyph: glyphs::SteamGlyph::Lt, secondary_glyph: Some(glyphs::SteamGlyph::Lt), focused: false, tall: true },
+                SummaryCalloutRow { label: "选择", glyph: glyphs::SteamGlyph::View, secondary_glyph: None, focused: false, tall: false },
+            ];
+            let right_rows = [
+                SummaryCalloutRow { label: "RB 键", glyph: glyphs::SteamGlyph::Rb, secondary_glyph: None, focused: false, tall: false },
+                SummaryCalloutRow { label: "RT 键", glyph: glyphs::SteamGlyph::Rt, secondary_glyph: Some(glyphs::SteamGlyph::Rt), focused: false, tall: true },
+                SummaryCalloutRow { label: "开始", glyph: glyphs::SteamGlyph::Menu, secondary_glyph: None, focused: false, tall: false },
+            ];
+            let dpad_rows = [
+                SummaryCalloutRow { label: "十字上键", glyph: glyphs::SteamGlyph::DpadVert, secondary_glyph: None, focused: false, tall: false },
+                SummaryCalloutRow { label: "十字下键", glyph: glyphs::SteamGlyph::DpadVert, secondary_glyph: None, focused: false, tall: false },
+                SummaryCalloutRow { label: "十字左键", glyph: glyphs::SteamGlyph::DpadHoriz, secondary_glyph: None, focused: false, tall: false },
+                SummaryCalloutRow { label: "十字右键", glyph: glyphs::SteamGlyph::DpadHoriz, secondary_glyph: None, focused: false, tall: false },
+            ];
+            let lstick_rows = [
+                SummaryCalloutRow { label: "左摇杆点击", glyph: glyphs::SteamGlyph::L3, secondary_glyph: None, focused: false, tall: false },
+            ];
+            let rstick_rows = [
+                SummaryCalloutRow { label: "右摇杆点击", glyph: glyphs::SteamGlyph::R3, secondary_glyph: None, focused: false, tall: false },
+            ];
+            let face_rows = [
+                SummaryCalloutRow { label: "A 键", glyph: glyphs::SteamGlyph::FaceConfirm, secondary_glyph: None, focused: false, tall: false },
+                SummaryCalloutRow { label: "B 键", glyph: glyphs::SteamGlyph::FaceBack, secondary_glyph: None, focused: false, tall: false },
+                SummaryCalloutRow { label: "X 键", glyph: glyphs::SteamGlyph::FaceX, secondary_glyph: None, focused: false, tall: false },
+                SummaryCalloutRow { label: "Y 键", glyph: glyphs::SteamGlyph::FaceY, secondary_glyph: None, focused: false, tall: false },
+            ];
+            let bottom = [
+                SummaryCalloutGroup { heading: "左摇杆", mode_label: Some("摇杆"), rows: &lstick_rows },
+                SummaryCalloutGroup { heading: "十字键", mode_label: None, rows: &dpad_rows },
+                SummaryCalloutGroup { heading: "右摇杆", mode_label: Some("摇杆"), rows: &rstick_rows },
+                SummaryCalloutGroup { heading: "正面按键", mode_label: None, rows: &face_rows },
+            ];
+            paint_summary_page(
+                p, sc, 1.0, SummaryDeviceKind::Xbox, Some(header),
+                paint::GlyphFamily::Xbox, &left_rows, &right_rows, &bottom,
+            );
+            paint_controller_footer_bar(p, sc, 1.0, paint::GlyphFamily::SteamDeck, "菜单", &summary_footer_prompts);
+        });
+
+        // 3. Buttons
+        render_page("tb1d3.controller.cfg.buttons", &|p, sc| {
+            let ed = EditorShellLayout::compute(sc, 1.0);
+            paint_editor_shell(p, &ed, header, ConfiguratorNavTab::Buttons, true, tabs, paint::GlyphFamily::SteamDeck);
+            paint_editor_page_title(p, &ed, "按键", false, false);
+            let mut y = paint_editor_section_heading(p, &ed, ed.first_content_y(), "正面按键");
+            paint_binding_row_card(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, None, paint::GlyphFamily::SteamDeck, "行为", "按键板", true, ControlVisualState::Normal, ControlVisualState::Normal);
+            y += EDITOR_CARD_H_CSS + gap;
+            for (g, lbl) in [
+                (glyphs::SteamGlyph::FaceConfirm, "A 键"),
+                (glyphs::SteamGlyph::FaceBack, "B 键"),
+                (glyphs::SteamGlyph::FaceX, "X 键"),
+                (glyphs::SteamGlyph::FaceY, "Y 键"),
+            ] {
+                paint_binding_row_card(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, Some(g), paint::GlyphFamily::SteamDeck, "", lbl, false, ControlVisualState::Normal, ControlVisualState::Normal);
+                y += EDITOR_CARD_H_CSS + gap;
+            }
+            y += EDITOR_SECTION_TOP_GAP_CSS - gap;
+            y = paint_editor_section_heading(p, &ed, y, "缓冲键") + gap;
+            for (g, lbl) in [(glyphs::SteamGlyph::Lb, "LB 键"), (glyphs::SteamGlyph::Rb, "RB 键")] {
+                paint_binding_row_card(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, Some(g), paint::GlyphFamily::SteamDeck, "", lbl, false, ControlVisualState::Normal, ControlVisualState::Normal);
+                y += EDITOR_CARD_H_CSS + gap;
+            }
+            y += EDITOR_SECTION_TOP_GAP_CSS - gap;
+            let y_back = paint_editor_section_heading(p, &ed, y, "背部按键") + gap;
+            paint_binding_row_card(p, ed.card_rect(y_back, EDITOR_CARD_H_CSS), 1.0, false, None, paint::GlyphFamily::SteamDeck, "", "添加指令", false, ControlVisualState::Unbound, ControlVisualState::Disabled);
+            paint_editor_footer_bar(p, sc, 1.0, paint::GlyphFamily::SteamDeck, "菜单", &editor_footer_prompts);
+        });
+
+        // 4. Dpad
+        render_page("tb1d3.controller.cfg.dpad", &|p, sc| {
+            let ed = EditorShellLayout::compute(sc, 1.0);
+            paint_editor_shell(p, &ed, header, ConfiguratorNavTab::Dpad, true, tabs, paint::GlyphFamily::SteamDeck);
+            paint_editor_page_title(p, &ed, "十字键", false, false);
+            let mut y = paint_editor_section_heading(p, &ed, ed.first_content_y(), "十字键");
+            paint_binding_row_card(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, None, paint::GlyphFamily::SteamDeck, "行为", "十字键", true, ControlVisualState::Normal, ControlVisualState::Normal);
+            y += EDITOR_CARD_H_CSS + gap;
+            for (g, lbl) in [
+                (glyphs::SteamGlyph::DpadVert, "十字上键"),
+                (glyphs::SteamGlyph::DpadVert, "十字下键"),
+                (glyphs::SteamGlyph::DpadHoriz, "十字左键"),
+                (glyphs::SteamGlyph::DpadHoriz, "十字右键"),
+            ] {
+                paint_binding_row_card(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, Some(g), paint::GlyphFamily::SteamDeck, "", lbl, false, ControlVisualState::Normal, ControlVisualState::Normal);
+                y += EDITOR_CARD_H_CSS + gap;
+            }
+            paint_editor_footer_bar(p, sc, 1.0, paint::GlyphFamily::SteamDeck, "菜单", &editor_footer_prompts);
+        });
+
+        // 5. Triggers
+        render_page("tb1d3.controller.cfg.triggers", &|p, sc| {
+            let ed = EditorShellLayout::compute(sc, 1.0);
+            paint_editor_shell(p, &ed, header, ConfiguratorNavTab::Triggers, true, tabs, paint::GlyphFamily::SteamDeck);
+            paint_editor_page_title(p, &ed, "扳机键", false, false);
+            let mut y = ed.first_content_y();
+            for (sec, g, out_lbl) in [
+                ("RT 键", glyphs::SteamGlyph::Rt, "RT 键"),
+                ("LT 键", glyphs::SteamGlyph::Lt, "LT 键"),
+            ] {
+                y = paint_editor_section_heading(p, &ed, y, sec);
+                paint_binding_row_card(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, None, paint::GlyphFamily::SteamDeck, "行为", "扳机键", true, ControlVisualState::Normal, ControlVisualState::Normal);
+                y += EDITOR_CARD_H_CSS + gap;
+                paint_binding_row_card(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, Some(g), paint::GlyphFamily::SteamDeck, "全扣", "添加指令", false, ControlVisualState::Unbound, ControlVisualState::Disabled);
+                y += EDITOR_CARD_H_CSS + gap;
+                paint_binding_row_card(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, Some(g), paint::GlyphFamily::SteamDeck, "轻扣", "添加指令", false, ControlVisualState::Unbound, ControlVisualState::Disabled);
+                y += EDITOR_CARD_H_CSS + gap;
+                paint_standalone_dropdown_row(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, "模拟输出扳机键", out_lbl, ControlVisualState::Normal);
+                y += EDITOR_CARD_H_CSS + EDITOR_SECTION_TOP_GAP_CSS;
+            }
+            paint_editor_footer_bar(p, sc, 1.0, paint::GlyphFamily::SteamDeck, "菜单", &editor_footer_prompts);
+        });
+
+        // 6. Sticks
+        render_page("tb1d3.controller.cfg.sticks", &|p, sc| {
+            let ed = EditorShellLayout::compute(sc, 1.0);
+            paint_editor_shell(p, &ed, header, ConfiguratorNavTab::Joysticks, true, tabs, paint::GlyphFamily::SteamDeck);
+            paint_editor_page_title(p, &ed, "摇杆", false, false);
+            let mut y = ed.first_content_y();
+            for (sec, click_g, click_lbl, touch_g) in [
+                ("右摇杆", glyphs::SteamGlyph::R3, "右摇杆点击", glyphs::SteamGlyph::RStick),
+                ("左摇杆", glyphs::SteamGlyph::L3, "左摇杆点击", glyphs::SteamGlyph::LStick),
+            ] {
+                y = paint_editor_section_heading(p, &ed, y, sec);
+                paint_binding_row_card(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, None, paint::GlyphFamily::SteamDeck, "行为", "摇杆", true, ControlVisualState::Normal, ControlVisualState::Normal);
+                y += EDITOR_CARD_H_CSS + gap;
+                paint_binding_row_card(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, Some(click_g), paint::GlyphFamily::SteamDeck, "点击", click_lbl, false, ControlVisualState::Normal, ControlVisualState::Normal);
+                y += EDITOR_CARD_H_CSS + gap;
+                paint_binding_row_card(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, Some(touch_g), paint::GlyphFamily::SteamDeck, "触摸", "添加指令", false, ControlVisualState::Unbound, ControlVisualState::Disabled);
+                y += EDITOR_CARD_H_CSS + gap;
+                paint_binding_row_card(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, None, paint::GlyphFamily::SteamDeck, "外环指令", "添加指令", false, ControlVisualState::Unbound, ControlVisualState::Disabled);
+                y += EDITOR_CARD_H_CSS + EDITOR_SECTION_TOP_GAP_CSS;
+            }
+            paint_editor_footer_bar(p, sc, 1.0, paint::GlyphFamily::SteamDeck, "菜单", &editor_footer_prompts);
+        });
+
+        // 7. Touchpads
+        render_page("tb1d3.controller.cfg.touchpads", &|p, sc| {
+            let ed = EditorShellLayout::compute(sc, 1.0);
+            paint_editor_shell(p, &ed, header, ConfiguratorNavTab::Trackpads, true, tabs, paint::GlyphFamily::SteamDeck);
+            paint_editor_page_title(p, &ed, "触控板", false, false);
+            let mut y = paint_editor_section_heading(p, &ed, ed.first_content_y(), "右触控板");
+            paint_binding_row_card(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, None, paint::GlyphFamily::SteamDeck, "行为", "作摇杆用", true, ControlVisualState::Normal, ControlVisualState::Normal);
+            y += EDITOR_CARD_H_CSS + gap;
+            paint_binding_row_card(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, Some(glyphs::SteamGlyph::R3), paint::GlyphFamily::SteamDeck, "点击", "右摇杆点击", false, ControlVisualState::Normal, ControlVisualState::Normal);
+            y += EDITOR_CARD_H_CSS + gap;
+            paint_binding_row_card(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, Some(glyphs::SteamGlyph::RStick), paint::GlyphFamily::SteamDeck, "触摸", "添加指令", false, ControlVisualState::Unbound, ControlVisualState::Disabled);
+            y += EDITOR_CARD_H_CSS + EDITOR_SECTION_TOP_GAP_CSS;
+            y = paint_editor_section_heading(p, &ed, y, "左触控板");
+            paint_binding_row_card(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, None, paint::GlyphFamily::SteamDeck, "行为", "十字键", true, ControlVisualState::Normal, ControlVisualState::Normal);
+            y += EDITOR_CARD_H_CSS + gap;
+            for (g, lbl) in [
+                (glyphs::SteamGlyph::DpadVert, "十字上键"),
+                (glyphs::SteamGlyph::DpadVert, "十字下键"),
+                (glyphs::SteamGlyph::DpadHoriz, "十字左键"),
+                (glyphs::SteamGlyph::DpadHoriz, "十字右键"),
+            ] {
+                paint_binding_row_card(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, Some(g), paint::GlyphFamily::SteamDeck, "", lbl, false, ControlVisualState::Normal, ControlVisualState::Normal);
+                y += EDITOR_CARD_H_CSS + gap;
+            }
+            paint_editor_footer_bar(p, sc, 1.0, paint::GlyphFamily::SteamDeck, "菜单", &editor_footer_prompts);
+        });
+
+        // 8. Gyroscopes
+        render_page("tb1d3.controller.cfg.gyroscopes", &|p, sc| {
+            let ed = EditorShellLayout::compute(sc, 1.0);
+            paint_editor_shell(p, &ed, header, ConfiguratorNavTab::Gyro, true, tabs, paint::GlyphFamily::SteamDeck);
+            paint_editor_page_title(p, &ed, "陀螺仪", false, false);
+            let mut y = paint_editor_section_heading(p, &ed, ed.first_content_y(), "陀螺仪");
+            paint_standalone_dropdown_row(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, "行为", "无", ControlVisualState::Normal);
+            y += EDITOR_CARD_H_CSS + gap;
+            paint_inline_action_row(p, ed.card_rect(y, EDITOR_CARD_H_CSS), 1.0, false, "陀螺仪校准", "校准", ControlVisualState::Normal);
+            paint_editor_footer_bar(p, sc, 1.0, paint::GlyphFamily::SteamDeck, "菜单", &editor_footer_prompts);
+        });
+
+        // 9. VirtualMenus
+        render_page("tb1d3.controller.cfg.virtualmenus", &|p, sc| {
+            let ed = EditorShellLayout::compute(sc, 1.0);
+            paint_editor_shell(p, &ed, header, ConfiguratorNavTab::VirtualMenus, true, tabs, paint::GlyphFamily::SteamDeck);
+            paint_editor_page_title(p, &ed, "虚拟菜单", false, false);
+            paint_inline_action_row(p, ed.card_rect(ed.first_content_y(), EDITOR_CARD_H_CSS), 1.0, false, "", "添加虚拟菜单", ControlVisualState::Normal);
+            paint_editor_footer_bar(p, sc, 1.0, paint::GlyphFamily::SteamDeck, "菜单", &editor_footer_prompts);
+        });
+
+        // 10. ActionSets
+        render_page("tb1d3.controller.cfg.actionsets", &|p, sc| {
+            let ed = EditorShellLayout::compute(sc, 1.0);
+            paint_editor_shell(p, &ed, header, ConfiguratorNavTab::ActionSets, true, tabs, paint::GlyphFamily::SteamDeck);
+            paint_editor_page_title(p, &ed, "操作集", true, false);
+            let card_y = 104.0;
+            paint_actionset_row_card(p, ed.card_rect(card_y, EDITOR_CARD_H_CSS), 1.0, false, "默认", ControlVisualState::Normal);
+            paint_actionset_dual_buttons(p, &ed, 188.0, "添加操作集", ControlVisualState::Normal, "全局操作集选项", ControlVisualState::Normal);
+            paint_editor_footer_bar(p, sc, 1.0, paint::GlyphFamily::SteamDeck, "菜单", &editor_footer_prompts);
+        });
+
+        // 11 & 12. ChooseConfiguration & ChooseConfiguration-Community
+        for name in [
+            "tb1d3.controller.cfg.chooseconfiguration",
+            "tb1d3.controller.cfg.chooseconfiguration-community",
+        ] {
+            render_page(name, &|p, sc| {
+                paint_choose_config_page(
+                    p, sc, 1.0, "载入新布局",
+                    &["模板", "社区布局", "搜索"], 0, None,
+                    paint::GlyphFamily::SteamDeck,
+                    "模板", &[], "无法找到任何布局",
+                );
+                paint_controller_footer_bar(p, sc, 1.0, paint::GlyphFamily::SteamDeck, "菜单", &choose_footer_prompts);
+            });
+        }
     }
 }

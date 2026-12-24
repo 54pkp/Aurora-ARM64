@@ -1,8 +1,12 @@
 //! Calibration readback visuals. Neither the software rasterizer nor this
 //! painter owns a controller, a settings snapshot, focus, or write intents.
 
-use super::{SpPalette, paint, primitives, w};
-use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
+use super::{SpPalette, glyphs, paint, primitives, w};
+use egui::{
+    Align2, Color32, CornerRadius, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2,
+};
+use egui::epaint::{Vertex, WHITE_UV};
+use egui::text::{LayoutJob, TextFormat};
 
 // ---------------------------------------------------------------------------
 // Official SteamOS TB-1d-3 Calibration Concentric Deadzone & Slider Tokens
@@ -35,17 +39,23 @@ pub(crate) const CALIBRATION_DOT_HALO: Color32 = Color32::from_rgb(0xB6, 0xC4, 0
 #[allow(dead_code)]
 pub(crate) const CALIBRATION_STAGE_X_CSS: f32 = 360.5;
 #[allow(dead_code)]
+pub(crate) const CALIBRATION_LEFT_STAGE_X_CSS: f32 = 341.0;
+#[allow(dead_code)]
+pub(crate) const CALIBRATION_RIGHT_STAGE_X_CSS: f32 = 360.5;
+#[allow(dead_code)]
 pub(crate) const CALIBRATION_STAGE_Y_CSS: f32 = 71.0;
 #[allow(dead_code)]
 pub(crate) const CALIBRATION_STAGE_W_CSS: f32 = 428.0;
 #[allow(dead_code)]
 pub(crate) const CALIBRATION_STAGE_H_CSS: f32 = 309.0;
-/// Left stick center `(533.0, 182.7)` relative to stage `(360.5, 71.0)`.
+/// Left stick center `(533.0, 182.7)` relative to Left stage `(341.0, 71.0)`.
 #[allow(dead_code)]
-pub(crate) const CALIBRATION_LEFT_CENTER_OFFSET_CSS: (f32, f32) = (172.5, 111.7);
-/// Right stick center `(592.8, 182.7)` relative to stage `(360.5, 71.0)`.
+pub(crate) const CALIBRATION_LEFT_CENTER_OFFSET_CSS: (f32, f32) = (192.0, 111.7);
+/// Right stick center `(592.8, 182.7)` relative to Right stage `(360.5, 71.0)`.
 #[allow(dead_code)]
 pub(crate) const CALIBRATION_RIGHT_CENTER_OFFSET_CSS: (f32, f32) = (232.3, 111.7);
+#[allow(dead_code)]
+pub(crate) const CALIBRATION_FOOTER_H_CSS: f32 = 41.5;
 
 #[allow(dead_code)]
 pub(crate) const CALIBRATION_SLIDER_CARD_Y_CSS: f32 = 312.0;
@@ -142,9 +152,160 @@ impl StickDeadzoneGaugeLayout {
     }
 }
 
+/// Paint a horizontal gradient strip using a vertex-colored `egui::Mesh`.
+fn paint_h_grad_rect(p: &Painter, rect: Rect, left_col: Color32, right_col: Color32) {
+    if !rect.is_positive() {
+        return;
+    }
+    let mut mesh = Mesh::default();
+    mesh.vertices = vec![
+        Vertex { pos: rect.left_top(), uv: WHITE_UV, color: left_col },
+        Vertex { pos: rect.right_top(), uv: WHITE_UV, color: right_col },
+        Vertex { pos: rect.right_bottom(), uv: WHITE_UV, color: right_col },
+        Vertex { pos: rect.left_bottom(), uv: WHITE_UV, color: left_col },
+    ];
+    mesh.indices = vec![0, 1, 2, 0, 2, 3];
+    p.add(Shape::mesh(mesh));
+}
+
+/// Paint the translucent 40 CSS context header with the smooth `#151619 -> #0D0E10`
+/// transition across `x = 135..401 CSS` matching SteamOS `PagedSettingsDialog`.
+fn paint_calibration_header_bar(p: &Painter, view: Rect, header: Rect, title: &str, s: f32) {
+    let left_col = Color32::from_rgb(0x15, 0x16, 0x19);
+    let right_col = Color32::from_rgb(0x0D, 0x0E, 0x10);
+    let x_a = (view.left() + 135.0 * s).clamp(header.left(), header.right());
+    let x_b = (view.left() + 401.0 * s).clamp(x_a, header.right());
+    p.rect_filled(Rect::from_min_max(header.min, pos2(x_a, header.bottom())), CornerRadius::ZERO, left_col);
+    paint_h_grad_rect(p, Rect::from_min_max(pos2(x_a, header.top()), pos2(x_b, header.bottom())), left_col, right_col);
+    p.rect_filled(Rect::from_min_max(pos2(x_b, header.top()), header.max), CornerRadius::ZERO, right_col);
+    paint::line(
+        p,
+        pos2(view.left() + 38.0 * s, header.center().y - 0.8 * s),
+        Align2::LEFT_CENTER,
+        title,
+        w::font_medium(16.0 * s),
+        SpPalette::FIELD_LABEL,
+        (view.width() - 76.0 * s).max(1.0),
+    );
+}
+
+/// Paint the smooth `#151619 -> #0D0E10` translucent 41.5 CSS footer backdrop across
+/// `x = 135..401 CSS` matching SteamOS `PagedSettingsDialog` footer blur transition.
+fn paint_calibration_footer_backdrop(p: &Painter, view: Rect, s: f32) {
+    let ftr = Rect::from_min_max(pos2(view.left(), view.bottom() - CALIBRATION_FOOTER_H_CSS * s), view.max);
+    let left_col = Color32::from_rgb(0x15, 0x16, 0x19);
+    let right_col = Color32::from_rgb(0x0D, 0x0E, 0x10);
+    let x_a = (view.left() + 135.0 * s).clamp(ftr.left(), ftr.right());
+    let x_b = (view.left() + 401.0 * s).clamp(x_a, ftr.right());
+    p.rect_filled(Rect::from_min_max(ftr.min, pos2(x_a, ftr.bottom())), CornerRadius::ZERO, left_col);
+    paint_h_grad_rect(p, Rect::from_min_max(pos2(x_a, ftr.top()), pos2(x_b, ftr.bottom())), left_col, right_col);
+    p.rect_filled(Rect::from_min_max(pos2(x_b, ftr.top()), ftr.max), CornerRadius::ZERO, right_col);
+}
+
+/// Paint a crisp circular face/guide footer badge respecting dynamic `GlyphFamily`.
+fn paint_cal_footer_glyph(
+    p: &Painter,
+    rect: Rect,
+    glyph: glyphs::SteamGlyph,
+    family: paint::GlyphFamily,
+    s: f32,
+) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.48;
+    match (family, glyph) {
+        (paint::GlyphFamily::SteamDeck, glyphs::SteamGlyph::XboxGuide | glyphs::SteamGlyph::Steam) => {
+            let _ = glyphs::paint_home_deck_badge(p, rect, glyphs::SteamGlyph::XboxGuide, s);
+        }
+        (paint::GlyphFamily::SteamDeck, glyphs::SteamGlyph::FaceConfirm | glyphs::SteamGlyph::FaceBack) => {
+            let _ = glyphs::paint_home_deck_badge(p, rect, glyph, s);
+        }
+        (paint::GlyphFamily::Xbox, glyphs::SteamGlyph::FaceConfirm | glyphs::SteamGlyph::FaceBack) => {
+            let (fill, ch) = if glyph == glyphs::SteamGlyph::FaceConfirm {
+                (SpPalette::PLAY_GREEN, "A")
+            } else {
+                (SpPalette::DANGER, "B")
+            };
+            p.circle_filled(c, r, fill);
+            paint::line(p, c, Align2::CENTER_CENTER, ch, w::font_bold(13.0 * s), SpPalette::FOCUS_INK, rect.width());
+        }
+        _ => {
+            let style = if family == paint::GlyphFamily::Xbox {
+                glyphs::GlyphStyle::OdinFooterLight
+            } else {
+                glyphs::GlyphStyle::FooterLight
+            };
+            glyphs::paint_glyph(p, rect, glyph, family, style, s);
+        }
+    }
+}
+
+/// Paint the shared dynamic `GlyphFamily` prompts inside the `41.5 CSS` footer bar.
+#[allow(dead_code)]
+pub(crate) fn paint_calibration_footer_prompts(
+    p: &Painter,
+    view: Rect,
+    scale: f32,
+    family: paint::GlyphFamily,
+    menu_label: &str,
+    select_label: &str,
+    back_label: &str,
+) {
+    let s = primitives::sanitize_scale(scale);
+    let bar_h = CALIBRATION_FOOTER_H_CSS * s;
+    let bar = Rect::from_min_max(pos2(view.left(), view.bottom() - bar_h), view.max);
+
+    let g_size = 25.0 * s;
+    let cy = bar.top() + 21.0 * s;
+    let label_job = |text: &str| {
+        let mut job = LayoutJob::default();
+        job.append(
+            &text.to_uppercase(),
+            0.0,
+            TextFormat {
+                font_id: w::font_bold(12.0 * s),
+                extra_letter_spacing: 0.5 * s,
+                color: SpPalette::HIGH_EMPHASIS,
+                ..Default::default()
+            },
+        );
+        p.layout_job(job)
+    };
+
+    if !menu_label.is_empty() {
+        let guide = match family {
+            paint::GlyphFamily::Keyboard => glyphs::SteamGlyph::KeyCap("Tab"),
+            paint::GlyphFamily::PlayStation | paint::GlyphFamily::Nintendo => glyphs::SteamGlyph::Steam,
+            paint::GlyphFamily::SteamDeck | paint::GlyphFamily::Xbox => glyphs::SteamGlyph::XboxGuide,
+        };
+        let g_rect = Rect::from_center_size(pos2(view.left() + 31.0 * s + g_size * 0.5, cy), vec2(g_size, g_size));
+        paint_cal_footer_glyph(p, g_rect, guide, family, s);
+        let gal = label_job(menu_label);
+        let pos = Align2::LEFT_CENTER.anchor_size(pos2(g_rect.right() + 8.0 * s, cy), gal.size()).min;
+        p.galley(pos, gal, SpPalette::HIGH_EMPHASIS);
+    }
+
+    let mut rx = view.right() - 31.0 * s;
+    for (glyph, label) in [
+        (glyphs::SteamGlyph::FaceBack, back_label),
+        (glyphs::SteamGlyph::FaceConfirm, select_label),
+    ] {
+        if label.is_empty() {
+            continue;
+        }
+        let gal = label_job(label);
+        let tw = gal.size().x;
+        let pos = Align2::RIGHT_CENTER.anchor_size(pos2(rx, cy), gal.size()).min;
+        p.galley(pos, gal, SpPalette::HIGH_EMPHASIS);
+        rx -= tw + 8.0 * s + g_size;
+        let g_rect = Rect::from_min_size(pos2(rx, cy - g_size * 0.5), vec2(g_size, g_size));
+        paint_cal_footer_glyph(p, g_rect, glyph, family, s);
+        rx -= 16.0 * s;
+    }
+}
+
 /// Paint the official SteamOS Calibration concentric deadzone visualizer:
-/// partial controller wireframe backdrop + outer `R=91.5 CSS #3A404C` (`#5E6771` stroke)
-/// + inner `R=28.9 CSS #577889` (`#606E7A` stroke) + live `10 CSS #E0E6EA` center dot.
+/// partial controller dark-body silhouette + wireframe backdrop + outer `R=91.5 CSS #3A404C`
+/// (`#5E6771` stroke) + inner `R=28.9 CSS #577889` (`#606E7A` stroke) + live `10 CSS #E0E6EA` dot.
 #[allow(dead_code)]
 pub(crate) fn paint_stick_deadzone_gauge(
     p: &Painter,
@@ -159,33 +320,124 @@ pub(crate) fn paint_stick_deadzone_gauge(
     let s = gauge.scale;
     let p = p.with_clip_rect(p.clip_rect().intersect(gauge.stage));
 
-    // Translucent structural controller top-half silhouette aligned to the active stick
-    let wire_stroke = Stroke::new((1.5 * s).clamp(1.0, 2.5), Color32::from_rgba_unmultiplied(0x56, 0x5E, 0x68, 170));
-    let wire_subtle = Stroke::new((1.1 * s).clamp(1.0, 2.0), Color32::from_rgba_unmultiplied(0x56, 0x5E, 0x68, 110));
+    // Partial top-half controller silhouette with `#0E141B` dark interior smoothly fading into
+    // `#1A1C21` toward the bottom and inner edge (pure vector mesh, zero external textures).
     let cx = gauge.center.x;
     let cy = gauge.center.y;
     let sign = match side {
         StickCalibrationSide::Left => 1.0_f32,
         StickCalibrationSide::Right => -1.0_f32,
     };
-    let top_arc = vec![
-        pos2(cx - sign * 135.0 * s, cy + 72.0 * s),
-        pos2(cx - sign * 105.0 * s, cy - 68.0 * s),
-        pos2(cx - sign * 62.0 * s, cy - 102.0 * s),
-        pos2(cx + sign * 25.0 * s, cy - 104.0 * s),
-        pos2(cx + sign * 155.0 * s, cy - 104.0 * s),
+    let pt = |dx_css: f32, dy_css: f32| pos2(cx + sign * dx_css * s, cy + dy_css * s);
+
+    // Outer edge of the partial controller body (from bottom-outer grip up across shoulder & top)
+    let outer_edge: [(f32, f32); 9] = [
+        (-179.0, 82.0),
+        (-168.0, 32.0),
+        (-154.0, -24.0),
+        (-138.0, -72.0),
+        (-116.0, -97.0),
+        (-84.0, -107.0),
+        (-24.0, -109.0),
+        (95.0, -109.0),
+        (210.0, -107.0),
     ];
-    p.add(Shape::line(top_arc, wire_stroke));
-    // Secondary shoulder / opposite stick hint
-    p.circle_stroke(pos2(cx + sign * 112.0 * s, cy + 4.0 * s), 26.0 * s, wire_subtle);
-    p.circle_stroke(pos2(cx + sign * 112.0 * s, cy + 4.0 * s), 18.0 * s, wire_subtle);
+    let body_dark = SpPalette::GREYNEUTRAL_2; // #0E141B
+
+    // Build smooth vertically + horizontally fading dark controller body fill (7 horizontal bands).
+    let rows_y: [(f32, u8); 7] = [
+        (-107.0, 230),
+        (-78.0, 240),
+        (-28.0, 235),
+        (18.0, 200),
+        (48.0, 115),
+        (68.0, 35),
+        (84.0, 0),
+    ];
+    let left_x_at_y = |y: f32| -> f32 {
+        if y <= -97.0 { -116.0 + (-97.0 - y) * 3.2 }
+        else if y <= -72.0 { -138.0 + (-72.0 - y) * (22.0 / 25.0) }
+        else { -138.0 - (y + 72.0) * (41.0 / 154.0) }
+    };
+    let mut body_mesh = Mesh::default();
+    let cols_x: [(f32, f32); 5] = [(0.0, 1.0), (0.34, 1.0), (0.64, 0.88), (0.82, 0.40), (1.0, 0.0)];
+    let right_x_far = 205.0_f32;
+    for &(y_css, row_a) in &rows_y {
+        let lx = left_x_at_y(y_css);
+        for &(t, col_a) in &cols_x {
+            let x_css = lx + (right_x_far - lx) * t;
+            let a = (f32::from(row_a) * col_a).round().clamp(0.0, 255.0) as u8;
+            let col = Color32::from_rgba_unmultiplied(body_dark.r(), body_dark.g(), body_dark.b(), a);
+            body_mesh.vertices.push(Vertex { pos: pt(x_css, y_css), uv: WHITE_UV, color: col });
+        }
+    }
+    let nc = cols_x.len() as u32;
+    for r in 0..(rows_y.len() - 1) as u32 {
+        for c in 0..(nc - 1) {
+            let i0 = r * nc + c;
+            let i1 = i0 + 1;
+            let i2 = i0 + nc;
+            let i3 = i2 + 1;
+            body_mesh.indices.extend_from_slice(&[i0, i1, i3, i0, i3, i2]);
+        }
+    }
+    p.add(Shape::mesh(body_mesh));
+
+    // Crisp fading controller wireframe contours (`#565E68` outer, softer inside)
+    let wire_main = Stroke::new((1.5 * s).clamp(1.0, 2.4), Color32::from_rgba_unmultiplied(0x5E, 0x67, 0x71, 185));
+    let wire_mid = Stroke::new((1.2 * s).clamp(1.0, 2.0), Color32::from_rgba_unmultiplied(0x56, 0x5E, 0x68, 135));
+    let wire_soft = Stroke::new((1.1 * s).clamp(1.0, 1.8), Color32::from_rgba_unmultiplied(0x56, 0x5E, 0x68, 85));
+
+    // Top shoulder bumper & main outer curve
+    let contour_pts: Vec<Pos2> = outer_edge.iter().map(|&(dx, dy)| pt(dx, dy)).collect();
+    p.add(Shape::line(contour_pts, wire_main));
+    let bumper_pts = vec![
+        pt(-126.0, -84.0),
+        pt(-108.0, -104.0),
+        pt(-72.0, -112.0),
+        pt(-40.0, -110.0),
+    ];
+    p.add(Shape::line(bumper_pts, wire_mid));
+
+    // Exact measured hardware details (D-pad / ABXY, center Guide circle, LED, Menu/View pill,
+    // and opposite analog stick concentric rings).
+    match side {
+        StickCalibrationSide::Left => {
+            let dp = pt(-107.2, -42.2);
+            let arm = 34.0 * s;
+            let thick = 12.5 * s;
+            let r_c = primitives::corner_radius(3.0 * s);
+            p.rect_stroke(Rect::from_center_size(dp, vec2(arm * 2.0, thick * 2.0)), r_c, wire_mid, StrokeKind::Inside);
+            p.rect_stroke(Rect::from_center_size(dp, vec2(thick * 2.0, arm * 2.0)), r_c, wire_mid, StrokeKind::Inside);
+            p.circle_stroke(pt(79.8, -38.7), 21.5 * s, wire_mid);
+            p.circle_stroke(pt(81.5, -76.7), 3.2 * s, wire_mid);
+            let menu_pill = Rect::from_center_size(pt(181.2, -76.7), vec2(36.6 * s, 15.0 * s));
+            p.rect_stroke(menu_pill, primitives::corner_radius(7.5 * s), wire_mid, StrokeKind::Inside);
+            let opp = pt(154.1, 9.6);
+            p.circle_stroke(opp, 34.0 * s, wire_mid);
+            p.circle_stroke(opp, 24.0 * s, wire_soft);
+        }
+        StickCalibrationSide::Right => {
+            let fr = 16.5 * s;
+            for &(dx, dy) in &[(-98.0, -70.0), (-132.0, -38.0), (-98.0, -6.0), (-64.0, -38.0)] {
+                p.circle_stroke(pt(dx, dy), fr, wire_mid);
+            }
+            p.circle_stroke(pt(79.8, -38.7), 21.5 * s, wire_mid);
+            p.circle_stroke(pt(81.5, -76.7), 3.2 * s, wire_mid);
+            let view_pill = Rect::from_center_size(pt(181.2, -76.7), vec2(36.6 * s, 15.0 * s));
+            p.rect_stroke(view_pill, primitives::corner_radius(7.5 * s), wire_mid, StrokeKind::Inside);
+            let opp = pt(154.1, 9.6);
+            p.circle_stroke(opp, 34.0 * s, wire_mid);
+            p.circle_stroke(opp, 24.0 * s, wire_soft);
+        }
+    }
 
     // Outer full-range ring (`R = 91.5 CSS`, fill `#3A404C`, `2px #5E6771` border)
-    let outer_sw = (1.45 * s).clamp(1.5, 3.0);
+    let outer_sw = (1.6 * s).clamp(1.5, 2.8);
     p.circle_filled(gauge.center, gauge.outer_radius, CALIBRATION_OUTER_FILL);
     p.circle_stroke(
         gauge.center,
-        (gauge.outer_radius - outer_sw * 0.5).max(1.0),
+        (gauge.outer_radius - outer_sw * 0.65).max(1.0),
         Stroke::new(outer_sw, CALIBRATION_OUTER_STROKE),
     );
 
@@ -195,8 +447,8 @@ pub(crate) fn paint_stick_deadzone_gauge(
         p.circle_filled(gauge.center, inner_r, CALIBRATION_INNER_FILL);
         p.circle_stroke(
             gauge.center,
-            inner_r,
-            Stroke::new((1.0 * s).max(1.0), CALIBRATION_INNER_STROKE),
+            (inner_r - 1.0 * s).max(0.5),
+            Stroke::new((1.6 * s).clamp(1.2, 2.6), CALIBRATION_INNER_STROKE),
         );
     }
 
@@ -244,7 +496,7 @@ pub(crate) fn paint_calibration_slider_card(
     let readout = deadzone_raw.to_string();
     paint::line(
         p,
-        pos2(inner_left, card.top() + pad),
+        pos2(inner_left, card.top() + pad - 1.2 * s),
         Align2::LEFT_TOP,
         title,
         w::font(16.0 * s),
@@ -253,7 +505,7 @@ pub(crate) fn paint_calibration_slider_card(
     );
     paint::line(
         p,
-        pos2(inner_right, card.top() + pad),
+        pos2(inner_right, card.top() + pad - 1.2 * s),
         Align2::RIGHT_TOP,
         &readout,
         w::font(16.0 * s),
@@ -280,7 +532,7 @@ pub(crate) fn paint_calibration_slider_card(
     let tri_w = CALIBRATION_DEFAULT_TRIANGLE_W_CSS * s;
     let tri_h = CALIBRATION_DEFAULT_TRIANGLE_H_CSS * s;
     let def_x = track.left() + track.width() * default_frac;
-    let tri_tip_y = track.center().y - 12.0 * s;
+    let tri_tip_y = track.center().y - 13.5 * s;
     let triangle = vec![
         pos2(def_x - tri_w * 0.5, tri_tip_y - tri_h),
         pos2(def_x + tri_w * 0.5, tri_tip_y - tri_h),
@@ -291,7 +543,7 @@ pub(crate) fn paint_calibration_slider_card(
     // Circular handle (`24 × 24 CSS`, `#FFFFFF`, `0 0 5px rgba(0,0,0,0.35)` rim)
     let thumb_r = (CALIBRATION_SLIDER_THUMB_D_CSS * 0.5) * s;
     let thumb_center = pos2(track.left() + fill_w, track.center().y);
-    p.circle_filled(thumb_center, thumb_r + 1.0 * s, SpPalette::SHADOW_SUBTLE);
+    p.circle_filled(thumb_center, thumb_r + 0.6 * s, SpPalette::SHADOW_SUBTLE);
     p.circle_filled(thumb_center, thumb_r, SpPalette::FOCUS_BG);
 
     // Description text (`12/16 CSS #B8BCBF` at `y = card.top + 72 CSS`)
@@ -324,6 +576,10 @@ pub(crate) struct CalibrationPageLayout {
 #[allow(dead_code)]
 impl CalibrationPageLayout {
     pub(crate) fn compute(view: Rect, scale: f32) -> Self {
+        Self::compute_for_side(view, StickCalibrationSide::Right, scale)
+    }
+
+    pub(crate) fn compute_for_side(view: Rect, side: StickCalibrationSide, scale: f32) -> Self {
         let s = primitives::sanitize_scale(scale);
         let rail_w = (view.width() * 0.20)
             .max(240.0 * s)
@@ -333,11 +589,16 @@ impl CalibrationPageLayout {
         let rail = Rect::from_min_max(view.min, pos2(split_x, view.bottom()));
         let pane = Rect::from_min_max(pos2(split_x, view.top()), view.max);
         let pad_x = (38.0 * s).min(pane.width() * 0.15);
-        let card_w = (pane.width() - 2.0 * pad_x).clamp(1.0, CALIBRATION_SLIDER_CARD_W_CSS * s);
-        let content_x = pane.center().x - card_w * 0.5;
+        let max_fit_w = (pane.width() - pad_x - (pad_x - 1.5 * s).max(0.0)).max(1.0);
+        let card_w = (CALIBRATION_SLIDER_CARD_W_CSS * s).min(max_fit_w);
+        let content_x = pane.left() + pad_x;
+        let stage_x_css = match side {
+            StickCalibrationSide::Left => CALIBRATION_LEFT_STAGE_X_CSS,
+            StickCalibrationSide::Right => CALIBRATION_RIGHT_STAGE_X_CSS,
+        };
         let stage = Rect::from_min_size(
             pos2(
-                view.left() + CALIBRATION_STAGE_X_CSS * s,
+                view.left() + stage_x_css * s,
                 view.top() + CALIBRATION_STAGE_Y_CSS * s,
             ),
             vec2(
@@ -387,7 +648,7 @@ pub(crate) fn paint_calibration_page(
     slider_title: &str,
     slider_desc: &str,
 ) -> (CalibrationPageLayout, StickDeadzoneGaugeLayout) {
-    let layout = CalibrationPageLayout::compute(view, scale);
+    let layout = CalibrationPageLayout::compute_for_side(view, active_side, scale);
     let s = layout.scale;
     let gauge = StickDeadzoneGaugeLayout::compute(layout.stage, active_side, s);
     if !primitives::rect_is_finite(view) {
@@ -397,17 +658,8 @@ pub(crate) fn paint_calibration_page(
     p.rect_filled(layout.rail, CornerRadius::ZERO, SpPalette::PROPERTIES_NAV_BG);
     p.rect_filled(layout.pane, CornerRadius::ZERO, SpPalette::PROPERTIES_CONTENT_BG);
 
-    // 40 CSS translucent header overlay (`#151619` left / `#0D0E10` right)
-    p.rect_filled(layout.header, CornerRadius::ZERO, SpPalette::BAR_TRANSLUCENT_BG);
-    paint::line(
-        &p,
-        pos2(view.left() + 38.0 * s, layout.header.center().y),
-        Align2::LEFT_CENTER,
-        header_title,
-        w::font_medium(16.0 * s),
-        SpPalette::FIELD_LABEL,
-        (view.width() - 76.0 * s).max(1.0),
-    );
+    // 40 CSS translucent header overlay with smooth `#151619 -> #0D0E10` transition
+    paint_calibration_header_bar(&p, view, layout.header, header_title, s);
 
     let active_idx = match active_side {
         StickCalibrationSide::Left => 0,
@@ -437,7 +689,7 @@ pub(crate) fn paint_calibration_page(
         let label_x = row.left() + if active { 30.0 * s } else { 32.5 * s };
         paint::line(
             &p,
-            pos2(label_x, row.center().y),
+            pos2(label_x, row.center().y - 1.4 * s),
             Align2::LEFT_CENTER,
             label,
             w::font(16.0 * s),
@@ -458,6 +710,9 @@ pub(crate) fn paint_calibration_page(
         CALIBRATION_SLIDER_MAX_RAW,
         slider_focused,
     );
+
+    // 41.5 CSS translucent footer strip with smooth `#151619 -> #0D0E10` transition
+    paint_calibration_footer_backdrop(&p, view, s);
 
     (layout, gauge)
 }
@@ -931,6 +1186,277 @@ mod tests {
             let thumb = find_circle(SpPalette::FOCUS_BG).expect("slider thumb #FFFFFF");
             assert!((thumb.radius * 2.0 - 24.0 * s).abs() < 0.05);
             assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, Shape::Path(path) if path.fill == CALIBRATION_DEFAULT_TRIANGLE_COLOR)));
+        }
+
+        // Verify distinct LInputs (341 CSS) vs RInputs (360.5 CSS) stage horizontal anchors
+        let left_layout = CalibrationPageLayout::compute_for_side(screen, StickCalibrationSide::Left, s);
+        let right_layout = CalibrationPageLayout::compute_for_side(screen, StickCalibrationSide::Right, s);
+        assert!((left_layout.stage.left() - CALIBRATION_LEFT_STAGE_X_CSS * s).abs() < 0.1);
+        assert!((right_layout.stage.left() - CALIBRATION_RIGHT_STAGE_X_CSS * s).abs() < 0.1);
+        assert!((left_layout.slider_card.width() - 1007.0 * s).abs() < 0.2);
+    }
+
+    #[test]
+    fn tb1d3_calibration_2page_lane_c_verify() {
+        use egui::epaint::{ClippedPrimitive, ImageData, Primitive, Vertex, WHITE_UV};
+        use egui::{FontData, FontDefinitions, FontFamily, TexturesDelta};
+
+        const W: usize = 1920;
+        const H: usize = 1080;
+        const DPR: f32 = 1.42;
+
+        struct Atlas {
+            w: usize,
+            h: usize,
+            rgba: Vec<u8>,
+        }
+        impl Atlas {
+            fn from_delta(delta: &mut TexturesDelta) -> Self {
+                let mut a = Self { w: 0, h: 0, rgba: Vec::new() };
+                for (id, imgs) in std::mem::take(&mut delta.set) {
+                    if id != egui::TextureId::Managed(0) {
+                        continue;
+                    }
+                    for img in imgs {
+                        let ImageData::Color(c) = img.image;
+                        let [iw, ih] = c.size;
+                        if let Some([ox, oy]) = img.pos {
+                            for y in 0..ih {
+                                for x in 0..iw {
+                                    let dst = ((oy + y) * a.w + (ox + x)) * 4;
+                                    a.rgba[dst..dst + 4].copy_from_slice(&c.pixels[y * iw + x].to_array());
+                                }
+                            }
+                        } else {
+                            a.w = iw;
+                            a.h = ih;
+                            a.rgba = c.pixels.iter().flat_map(|p| p.to_array()).collect();
+                        }
+                    }
+                }
+                a
+            }
+            fn sample(&self, uv: Pos2) -> [f64; 4] {
+                if self.w == 0 || self.h == 0 {
+                    return [255.0; 4];
+                }
+                let fx = (f64::from(uv.x) * self.w as f64 - 0.5).clamp(0.0, (self.w - 1) as f64);
+                let fy = (f64::from(uv.y) * self.h as f64 - 0.5).clamp(0.0, (self.h - 1) as f64);
+                let x0 = fx.floor() as usize;
+                let y0 = fy.floor() as usize;
+                let x1 = (x0 + 1).min(self.w - 1);
+                let y1 = (y0 + 1).min(self.h - 1);
+                let (tx, ty) = (fx - x0 as f64, fy - y0 as f64);
+                let px = |x, y| {
+                    let i = (y * self.w + x) * 4;
+                    [
+                        f64::from(self.rgba[i]),
+                        f64::from(self.rgba[i + 1]),
+                        f64::from(self.rgba[i + 2]),
+                        f64::from(self.rgba[i + 3]),
+                    ]
+                };
+                let (c00, c10, c01, c11) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
+                let mut out = [0.0; 4];
+                for ch in 0..4 {
+                    out[ch] = (c00[ch] * (1.0 - tx) + c10[ch] * tx) * (1.0 - ty)
+                        + (c01[ch] * (1.0 - tx) + c11[ch] * tx) * ty;
+                }
+                out
+            }
+        }
+        fn edge(a: Pos2, b: Pos2, x: f64, y: f64) -> f64 {
+            (f64::from(b.x) - f64::from(a.x)) * (y - f64::from(a.y))
+                - (f64::from(b.y) - f64::from(a.y)) * (x - f64::from(a.x))
+        }
+        fn inside(w: f64, a: Pos2, b: Pos2) -> bool {
+            w > 0.0 || (w == 0.0 && (b.y < a.y || (b.y == a.y && b.x > a.x)))
+        }
+        fn rasterize(rgba: &mut [u8], primitives: &[ClippedPrimitive], atlas: &Atlas, dpr: f32) {
+            let screen = Rect::from_min_max(Pos2::ZERO, pos2(W as f32, H as f32));
+            for ClippedPrimitive { clip_rect, primitive } in primitives {
+                let Primitive::Mesh(mesh) = primitive else { continue };
+                let to_px = |p: Pos2| pos2(p.x * dpr, p.y * dpr);
+                let clip = Rect::from_min_max(to_px(clip_rect.min), to_px(clip_rect.max)).intersect(screen);
+                if !clip.is_positive() {
+                    continue;
+                }
+                for tri in mesh.triangles() {
+                    let mut v: [Vertex; 3] = tri.map(|i| {
+                        let mut vx = mesh.vertices[i as usize];
+                        vx.pos = to_px(vx.pos);
+                        vx
+                    });
+                    let mut area = edge(v[0].pos, v[1].pos, f64::from(v[2].pos.x), f64::from(v[2].pos.y));
+                    if area == 0.0 {
+                        continue;
+                    }
+                    if area < 0.0 {
+                        v.swap(1, 2);
+                        area = -area;
+                    }
+                    let [a, b, c] = v.map(|vx| vx.pos);
+                    let min_x = clip.min.x.max(a.x.min(b.x).min(c.x));
+                    let max_x = clip.max.x.min(a.x.max(b.x).max(c.x));
+                    let min_y = clip.min.y.max(a.y.min(b.y).min(c.y));
+                    let max_y = clip.max.y.min(a.y.max(b.y).max(c.y));
+                    let lo = |coord: f32| ((f64::from(coord) - 0.5).ceil().max(0.0)) as usize;
+                    let colors = v.map(|vx| vx.color.to_array().map(f64::from));
+                    let uv = v.map(|vx| vx.uv);
+                    let untextured = uv.iter().all(|p| *p == WHITE_UV);
+                    for py in lo(min_y)..lo(max_y).min(H) {
+                        let y = py as f64 + 0.5;
+                        for px in lo(min_x)..lo(max_x).min(W) {
+                            let x = px as f64 + 0.5;
+                            let w = [edge(b, c, x, y), edge(c, a, x, y), edge(a, b, x, y)];
+                            if !inside(w[0], b, c) || !inside(w[1], c, a) || !inside(w[2], a, b) {
+                                continue;
+                            }
+                            let wts = w.map(|val| val / area);
+                            let tex = if untextured {
+                                [255.0; 4]
+                            } else {
+                                let ux = wts[0] * f64::from(uv[0].x) + wts[1] * f64::from(uv[1].x) + wts[2] * f64::from(uv[2].x);
+                                let uy = wts[0] * f64::from(uv[0].y) + wts[1] * f64::from(uv[1].y) + wts[2] * f64::from(uv[2].y);
+                                atlas.sample(pos2(ux as f32, uy as f32))
+                            };
+                            let src = |ch: usize| {
+                                (wts[0] * colors[0][ch] + wts[1] * colors[1][ch] + wts[2] * colors[2][ch])
+                                    * tex[ch]
+                                    / 255.0
+                            };
+                            let dst_w = 1.0 - src(3) / 255.0;
+                            let off = (py * W + px) * 4;
+                            for ch in 0..3 {
+                                rgba[off + ch] = (src(ch) + dst_w * f64::from(rgba[off + ch])).round().clamp(0.0, 255.0) as u8;
+                            }
+                            rgba[off + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+        fn write_ppm(path: &std::path::Path, rgba: &[u8]) {
+            use std::io::Write;
+            let mut f = std::fs::File::create(path).expect("create ppm");
+            write!(f, "P6\n{W} {H}\n255\n").expect("ppm header");
+            let mut rgb = Vec::with_capacity(W * H * 3);
+            for p in rgba.chunks_exact(4) {
+                rgb.extend_from_slice(&p[..3]);
+            }
+            f.write_all(&rgb).expect("ppm data");
+        }
+
+        // Fast CI-safe in-memory pixel check for LInputs outer/inner/dot & rail/pane.
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(W as f32 / DPR, H as f32 / DPR));
+        let quick_ctx = egui::Context::default();
+        let mut inp = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        inp.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(DPR);
+        let mut q_out = quick_ctx.run_ui(inp.clone(), |ui| {
+            paint_calibration_page(
+                ui.painter(),
+                screen,
+                1.0,
+                "Calibration",
+                StickCalibrationSide::Left,
+                true,
+                false,
+                &["Left Stick", "Right Stick"],
+                CALIBRATION_DEFAULT_DEADZONE_RAW,
+                (0.0, 0.0),
+                "Left Stick Deadzone",
+                "",
+            );
+        });
+        let q_atlas = Atlas::from_delta(&mut q_out.textures_delta);
+        let q_prims = quick_ctx.tessellate(q_out.shapes, q_out.pixels_per_point);
+        let mut q_rgba = vec![14u8; W * H * 4];
+        for p in q_rgba.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        rasterize(&mut q_rgba, &q_prims, &q_atlas, DPR);
+        let qpx = |x: usize, y: usize| [q_rgba[(y * W + x) * 4], q_rgba[(y * W + x) * 4 + 1], q_rgba[(y * W + x) * 4 + 2]];
+        assert_eq!(qpx(200, 540), [43, 45, 51]);
+        assert_eq!(qpx(960, 700), [26, 28, 33]);
+
+        // Optional Lane C 2-page visual parity dump when AURORA_CONTROLLER_VERIFY_OUT_DIR is set.
+        let Ok(out_dir) = std::env::var("AURORA_CONTROLLER_VERIFY_OUT_DIR") else {
+            return;
+        };
+        let out_dir = std::path::PathBuf::from(out_dir);
+        std::fs::create_dir_all(&out_dir).expect("create calibration verify dir");
+
+        let mut defs = FontDefinitions::default();
+        for (key, path, idx) in [
+            ("inter-reg", concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Regular.ttf"), 0u32),
+            ("inter-med", concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Medium.ttf"), 0u32),
+            ("inter-bold", concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Bold.ttf"), 0u32),
+            ("cjk-reg", r"D:\Aurora-Tools\win-ui-fixture\fonts\NotoSansCJK-Regular.ttc", 2u32),
+            ("cjk-med", r"D:\Aurora-Tools\win-ui-fixture\fonts\NotoSansCJK-Medium.ttc", 2u32),
+            ("cjk-bold", r"D:\Aurora-Tools\win-ui-fixture\fonts\NotoSansCJK-Bold.ttc", 2u32),
+        ] {
+            if let Ok(bytes) = std::fs::read(path) {
+                let mut fd = FontData::from_owned(bytes);
+                fd.index = idx;
+                defs.font_data.insert(key.to_owned(), fd.into());
+            }
+        }
+        let has_cjk = defs.font_data.contains_key("cjk-reg");
+        let build_family = |latin: &str, cjk: &str| {
+            let mut v = Vec::new();
+            if defs.font_data.contains_key(latin) { v.push(latin.to_owned()); }
+            if has_cjk && defs.font_data.contains_key(cjk) { v.push(cjk.to_owned()); }
+            else if has_cjk { v.push("cjk-reg".to_owned()); }
+            v
+        };
+        defs.families.insert(FontFamily::Proportional, build_family("inter-reg", "cjk-reg"));
+        defs.families.insert(FontFamily::Name("medium".into()), build_family("inter-med", "cjk-med"));
+        defs.families.insert(FontFamily::Name("semibold".into()), build_family("inter-med", "cjk-med"));
+        defs.families.insert(FontFamily::Name("bold".into()), build_family("inter-bold", "cjk-bold"));
+
+        let desc = "调整摇杆死区以修复无法准确回中的摇杆的“漂移”问题。若想针对每款游戏单独覆盖此死区偏好设置，请在对应游戏的 Steam 输入配置摇杆设置中，更改“死区来源”下拉菜单中的设置。";
+        for (name, side, slider_title) in [
+            ("tb1d3.controller.cal.linputs", StickCalibrationSide::Left, "左摇杆死区"),
+            ("tb1d3.controller.cal.rinputs", StickCalibrationSide::Right, "右摇杆死区"),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(defs.clone());
+            let mut out = ctx.run_ui(inp.clone(), |ui| {
+                paint_calibration_page(
+                    ui.painter(),
+                    screen,
+                    1.0,
+                    "校准及高级设置",
+                    side,
+                    true,
+                    false,
+                    &["左摇杆", "右摇杆"],
+                    CALIBRATION_DEFAULT_DEADZONE_RAW,
+                    (0.0, 0.0),
+                    slider_title,
+                    desc,
+                );
+                paint_calibration_footer_prompts(
+                    ui.painter(),
+                    screen,
+                    1.0,
+                    paint::GlyphFamily::Xbox,
+                    "菜单",
+                    "选择",
+                    "返回",
+                );
+            });
+            let atlas = Atlas::from_delta(&mut out.textures_delta);
+            let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let mut rgba = vec![26u8; W * H * 4];
+            for px in rgba.chunks_exact_mut(4) {
+                px[0] = 26;
+                px[1] = 28;
+                px[2] = 33;
+                px[3] = 255;
+            }
+            rasterize(&mut rgba, &prims, &atlas, DPR);
+            write_ppm(&out_dir.join(format!("{name}.ppm")), &rgba);
         }
     }
 }
