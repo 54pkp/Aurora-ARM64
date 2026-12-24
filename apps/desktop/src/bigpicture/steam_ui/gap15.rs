@@ -413,24 +413,28 @@ fn cached_game_file_ordered(
     }
     let localized = !lang.is_empty() && lang.len() <= 32
         && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    let named = |language: &str, density: Option<bool>, baseline: Option<(u32, u32)>| {
-        named_cached_game_art(&cache, &dir, safe_dir, &hashes, app, kind, language, prefer_2x, density, baseline)
+    let named = |language: &str, density: Option<bool>, baseline: Option<(u32, u32)>, other_tier: &[String]| {
+        named_cached_game_art(
+            &cache, &dir, safe_dir, &hashes, app, kind, language, prefer_2x, density, baseline, other_tier,
+        )
     };
     let selected = match catalog {
         CachedCatalog::Ordered(groups) => {
             // Preserve the independent Hero/legacy resolver's previous order.
             if localized && !lang.eq_ignore_ascii_case("english") {
-                if let Some(value) = named(lang, None, None) { return Some(value); }
+                if let Some(value) = named(lang, None, None, &[]) { return Some(value); }
             }
             exact(&groups[1], None)
-                .or_else(|| named("english", None, None))
+                .or_else(|| named("english", None, None, &[]))
                 .or_else(|| exact(&groups[2], None))
-                .or_else(|| named("", None, None))
+                .or_else(|| named("", None, None, &[]))
         }
         CachedCatalog::Tiered(groups) => {
             let locale = |tiers: &[Vec<String>; 2], language: Option<&str>| {
                 let alternate = || {
-                    exact(&tiers[1], None).or_else(|| language.and_then(|name| named(name, Some(!prefer_2x), None)))
+                    exact(&tiers[1], None).or_else(|| {
+                        language.and_then(|name| named(name, Some(!prefer_2x), None, &tiers[0]))
+                    })
                 };
                 if prefer_2x {
                     // Check actual source dimensions for both declared PICS
@@ -439,11 +443,11 @@ fn cached_game_file_ordered(
                     let standard = alternate();
                     let baseline = standard.as_deref().and_then(local_art_dimensions);
                     exact(&tiers[0], baseline)
-                        .or_else(|| language.and_then(|name| named(name, Some(true), baseline)))
+                        .or_else(|| language.and_then(|name| named(name, Some(true), baseline, &tiers[1])))
                         .or(standard)
                 } else {
                     exact(&tiers[0], None)
-                        .or_else(|| language.and_then(|name| named(name, Some(false), None)))
+                        .or_else(|| language.and_then(|name| named(name, Some(false), None, &tiers[1])))
                         .or_else(alternate)
                 }
             };
@@ -469,11 +473,28 @@ fn cached_game_file_ordered(
         })
 }
 
+// PICS can identify an unsuffixed filename as image2x. Do not let the
+// name probe reclaim that same file as 1x (or compare it to itself).
+fn declared_in_other_density(relative: &Path, other_tier: &[String]) -> bool {
+    other_tier.iter().any(|declared| {
+        let mut actual = relative.components();
+        Path::new(declared).components().all(|part| {
+            actual.next().is_some_and(|candidate| {
+                if cfg!(windows) {
+                    part.as_os_str().eq_ignore_ascii_case(candidate.as_os_str())
+                } else {
+                    part == candidate
+                }
+            })
+        }) && actual.next().is_none()
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn named_cached_game_art(
     cache: &Path, dir: &Path, safe_dir: bool, hashes: &[std::path::PathBuf],
     app: model::AppId, kind: CachedArtwork, lang: &str, prefer_2x: bool, only_density: Option<bool>,
-    baseline: Option<(u32, u32)>,
+    baseline: Option<(u32, u32)>, other_tier: &[String],
 ) -> Option<String> {
     let suffix = if lang.is_empty() { String::new() } else { format!("_{lang}") };
     // Preserve the exact PICS candidates checked by the caller. For the
@@ -500,7 +521,13 @@ fn named_cached_game_art(
         if safe_dir {
             for name in &filenames {
                 for folder in std::iter::once(dir).chain(hashes.iter().map(|path| path.as_path())) {
-                    if let Some(value) = valid_game_art_with_pixel_gain(folder.join(name), kind, baseline) {
+                    let path = folder.join(name);
+                    if !other_tier.is_empty() && path.strip_prefix(dir)
+                        .is_ok_and(|relative| declared_in_other_density(relative, other_tier))
+                    {
+                        continue;
+                    }
+                    if let Some(value) = valid_game_art_with_pixel_gain(path, kind, baseline) {
                         return Some(value);
                     }
                 }
@@ -1098,6 +1125,38 @@ mod tests {
             assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &prefer_high, true),
                 file_url(modern.join(&high)));
         }
+    }
+
+    #[test]
+    fn named_portrait_does_not_reclassify_declared_image2x_as_standard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let app = 4_012_052_202;
+        let hash = "c".repeat(40);
+        let dir = root.join(format!("appcache/librarycache/{app}/{hash}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let declared = dir.join("library_600x900_schinese.png");
+        let standard = dir.join("library_capsule_schinese.png");
+        let dense_alternate = dir.join("library_capsule_schinese_2x.png");
+        for (path, (w, h)) in [(&declared, (42, 92)), (&standard, (21, 46)), (&dense_alternate, (63, 138))] {
+            image::RgbImage::new(w, h).save(path).unwrap();
+        }
+        let kind = CachedArtwork::Portrait;
+        let catalog = [model::art::CatalogPath {
+            path: format!("{hash}/library_600x900_schinese.png"),
+            language: "schinese".into(), double_density: true, store_asset_mtime: None,
+        }];
+        model::art::replace_catalog(std::iter::once((app, catalog.as_slice())), || "schinese");
+        let low = model::art::catalog_paths_by_locale_and_density(app, kind.slot(), "schinese", false);
+        let high = model::art::catalog_paths_by_locale_and_density(app, kind.slot(), "schinese", true);
+        model::art::replace_catalog(std::iter::once((app, &[][..])), || "schinese");
+
+        // The unsuffixed exact 2x must not outrank a named 1x in 1x mode,
+        // or reject itself as the 1x baseline when resolving 2x.
+        assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &low, false), file_url(standard.clone()));
+        assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &high, true), file_url(declared.clone()));
+        std::fs::remove_file(standard).unwrap();
+        assert_eq!(card_file_with_tiers(root, 0, app, kind, "schinese", &low, false), file_url(declared));
     }
 
     #[test]

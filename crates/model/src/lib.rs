@@ -3559,6 +3559,10 @@ pub mod art {
             // No declared override: modern capsule, classic capsule, then
             // the two pregenerated portrait variants.
             format!("{ASSETS}/{id}/{PORTRAIT}{ART_QUERY}default")
+        } else if id != 0 && locale.is_some() && selected.starts_with(ASSETS) && !selected.contains(ART_QUERY) {
+            // The explicit Steam renderer needs the shape-checked chain even
+            // for a remembered path; preserve the legacy capsule() URL API.
+            format!("{selected}{ART_QUERY}default")
         } else {
             selected
         }
@@ -3664,6 +3668,27 @@ pub mod art {
                          "hashed/library_capsule_schinese_2x.webp?x=1", "../library_600x900.jpg"] {
                 assert_eq!(catalog_slot(file), None, "{file}");
             }
+        }
+
+        #[test]
+        fn explicit_locale_portrait_keeps_fallbacks_for_a_remembered_path() {
+            let id = 4_012_052_203;
+            let path = "nested/library_capsule_schinese_2x.webp";
+            remember(id, path);
+            let exact = format!("{ASSETS}/{id}/{path}");
+            let legacy = capsule(id);
+            let explicit = capsule_for_locale(id, "schinese", true);
+            replace_catalog(std::iter::once((id, &[][..])), || "schinese");
+            assert_eq!(legacy, exact);
+            let (role, urls) = candidate_urls_with_slot(&explicit).unwrap();
+            assert_eq!(role, PORTRAIT);
+            assert_eq!(urls, [
+                exact,
+                format!("{ASSETS}/{id}/{PORTRAIT}"),
+                format!("{CDN}/{id}/{PORTRAIT}"),
+                portrait_fallback(id),
+                format!("{CDN}/{id}/{GENERATED_PORTRAIT}"),
+            ]);
         }
 
         #[test]
