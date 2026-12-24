@@ -2728,9 +2728,16 @@ impl BigPicture {
     pub(crate) fn tb0c_qam_gate_snapshot(&self, ctx: &egui::Context, interface_high_contrast: bool) -> (bool, bool) {
         let launcher_material = self.quick_access.is_some() && quick_access::is_steam_skin(ctx)
             && !self.in_game() && !interface_high_contrast;
+        // Keep the diagnostic route list in parity with chrome::PageChrome::route,
+        // including its restricted native Community/embedded surfaces.
+        let chrome_route = match self.page() {
+            Page::Tab(Tab::Home | Tab::Library) | Page::Game(_) | Page::Settings | Page::Market(_) => true,
+            Page::Embedded(name, _) => matches!(name.as_str(), "community" | "market" | "inventory"),
+            _ => false,
+        };
         let native_qam = self.is_steam_skin() && !self.in_game() && !interface_high_contrast
             && ctx.viewport_id() == egui::ViewportId::ROOT
-            && matches!(self.page(), Page::Tab(Tab::Home | Tab::Library) | Page::Game(_) | Page::Settings)
+            && chrome_route
             && self.quick_access.as_ref().is_some_and(quick_access::QuickAccess::ordinary_launcher_chrome)
             && self.menu.is_none() && self.library_filter_drawer.is_none() && self.game_gear_menu.is_none()
             && !self.cloud_conflict.is_open() && !self.activate_product.is_open()
@@ -3723,6 +3730,29 @@ impl BigPicture {
             pos2(screen.left(), clip_top),
             pos2(screen.right(), page_view.bottom()),
         ));
+        // Same-frame companion to the actual Settings renderer's rail trace.
+        // Its first 8 changed geometry samples may end before the slide settles.
+        // This log is explicitly transform-only; it never estimates a rail edge.
+        if steam_skin && !self.in_game() && self.page() == Page::Settings
+            && steam_ui::settings_paint::launcher_rail_trace_enabled()
+        {
+            use std::sync::atomic::AtomicU8;
+            static TRANSFORMS: AtomicU8 = AtomicU8::new(0);
+            let ppp = ctx.pixels_per_point();
+            let content_left = ctx.content_rect().left();
+            if ppp.is_finite() && ppp > 0.0 && dx.is_finite() && content_left.is_finite()
+                && page_view.is_finite()
+                && let Some(phase) = tb0c_settings_transform_phase(&TRANSFORMS, e)
+            {
+                tracing::info!(frame = ctx.cumulative_frame_nr(), scope = "settings_transform",
+                    phase, transition_started_at = self.page_since, transition_progress = e,
+                    pixels_per_point = ppp, page_slide_px = dx * ppp,
+                    base_view_left_px = (view.left() - content_left) * ppp,
+                    view_left_px = (page_view.left() - content_left) * ppp,
+                    user_scale = app.prefs.bigpicture_scale, frame_scale = s,
+                    transform_only = true, rail_measured = false, "tb0c_settings_frame_transform");
+            }
+        }
         let visible_h = page_view.height();
         let pad = side_pad(screen, s, self.deck_mode(), layout_zoom(ui.ctx()));
         let mut f = Frame { app, actions, t: t.clone(), s, view: page_view, pad, now, x, y, lt, rt, lb, rb, start, stick_scroll };
@@ -3858,12 +3888,14 @@ impl BigPicture {
                 let interface_hc = ctx.data(|d| d.get_temp::<bool>(
                     Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
                 let (native_qam, launcher_material) = self.tb0c_qam_gate_snapshot(&ctx, interface_hc);
+                let live_scale_pct = ctx.data(|d| d.get_temp::<u8>(Id::unique("aurora_decky_live_scale_pct")));
                 tracing::info!(frame = ctx.cumulative_frame_nr(), scope = "qam_gate",
                     standard = !high_contrast && ui_text_scale_pct == 100 && !interface_hc,
                     acc_high_contrast = high_contrast, ui_text_scale_pct,
                     fps_high_contrast = f.app.prefs.fps_high_contrast,
+                    user_scale = f.app.prefs.bigpicture_scale, live_scale_pct = ?live_scale_pct,
                     native_qam, launcher_material, rail_right_px = ?Option::<f32>::None,
-                    eligibility_only = true, "tb0c_launcher_gates");
+                    rail_source = "settings_renderer_only", eligibility_only = true, "tb0c_launcher_gates");
             }
             quick_access::show(self, ui, &mut f, drawer_screen);
         }
@@ -4750,6 +4782,82 @@ pub(crate) fn motion_since(ui: &Ui, start: f64, secs: f32, reduced_motion: bool)
         1.0
     } else {
         since(ui, start, duration)
+    }
+}
+
+// At most the first transitional and first settled transform per armed
+// process. Starting already settled consumes both slots (no later false pair).
+fn tb0c_settings_transform_phase(
+    claimed: &std::sync::atomic::AtomicU8, progress: f32,
+) -> Option<&'static str> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !progress.is_finite() || !(0.0..=1.0).contains(&progress) { return None; }
+    if progress == 1.0 {
+        (claimed.fetch_or(3, Relaxed) & 2 == 0).then_some("first_settled")
+    } else {
+        claimed.compare_exchange(0, 1, Relaxed, Relaxed).ok().map(|_| "first_transition")
+    }
+}
+
+#[cfg(test)]
+mod tb0c_gate_tests {
+    use super::*;
+
+    #[test]
+    fn tb0c_diagnostic_gate_covers_the_native_route_set_without_fps_contrast() {
+        let ctx = egui::Context::default();
+        let _restore = SteamSkinFrameGuard::enter(false);
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.sync_skin_with_ctx(&ctx);
+        bp.quick_access = Some(quick_access::QuickAccess::new(0.0, quick_access::Section::System));
+        let mut prefs = crate::app::Prefs::default();
+        prefs.fps_high_contrast = true;
+        prefs.bigpicture_scale = 1.3;
+        let mut cfg = system::accessibility::AccessibilityConfig::default();
+        cfg.ui_text_scale_pct = 100;
+        assert_eq!(publish_decky_live_accessibility_keys(&ctx, &prefs, &cfg).1, false);
+        assert_eq!(ctx.data(|d| d.get_temp::<u8>(Id::unique("aurora_decky_live_scale_pct"))), Some(130));
+        for page in [Page::Tab(Tab::Home), Page::Tab(Tab::Library), Page::Game(1), Page::Settings,
+            Page::Market(MarketTab::BuyOrders), Page::Embedded("community".into(), None),
+            Page::Embedded("market".into(), None), Page::Embedded("inventory".into(), None)] {
+            bp.stack = vec![page];
+            assert_eq!(bp.tb0c_qam_gate_snapshot(&ctx, false), (true, true), "{:?}", bp.page());
+            assert_eq!(bp.tb0c_qam_gate_snapshot(&ctx, true), (false, false));
+        }
+        for page in [Page::Tab(Tab::Store), Page::GameManage(1), Page::Search,
+            Page::Embedded("workshop".into(), None)] {
+            bp.stack = vec![page];
+            assert_eq!(bp.tb0c_qam_gate_snapshot(&ctx, false), (false, true), "{:?}", bp.page());
+        }
+        bp.stack = vec![Page::Settings];
+        bp.launch_dialog = true;
+        assert_eq!(bp.tb0c_qam_gate_snapshot(&ctx, false), (false, true));
+        bp.launch_dialog = false;
+        cfg.high_contrast = true;
+        let (_, interface_hc, _) = publish_decky_live_accessibility_keys(&ctx, &prefs, &cfg);
+        assert_eq!(bp.tb0c_qam_gate_snapshot(&ctx, interface_hc), (false, false));
+        bp.surface = PictureSurface::Pages;
+        assert_eq!(bp.tb0c_qam_gate_snapshot(&ctx, false), (false, false));
+        bp.surface = PictureSurface::Launcher;
+        bp.quick_access = None;
+        assert_eq!(bp.tb0c_qam_gate_snapshot(&ctx, false), (false, false));
+    }
+
+    #[test]
+    fn tb0c_settings_transform_budget_separates_motion_from_settled() {
+        use std::sync::atomic::AtomicU8;
+        let phases = AtomicU8::new(0);
+        assert_eq!(tb0c_settings_transform_phase(&phases, f32::NAN), None);
+        assert_eq!(tb0c_settings_transform_phase(&phases, -1.0), None);
+        assert_eq!(tb0c_settings_transform_phase(&phases, 0.028), Some("first_transition"));
+        assert_eq!(tb0c_settings_transform_phase(&phases, 0.995), None);
+        assert_eq!(tb0c_settings_transform_phase(&phases, 1.0), Some("first_settled"));
+        assert_eq!(tb0c_settings_transform_phase(&phases, 1.0), None);
+        assert_eq!(tb0c_settings_transform_phase(&phases, 0.2), None);
+        let already_settled = AtomicU8::new(0);
+        assert_eq!(tb0c_settings_transform_phase(&already_settled, 1.0), Some("first_settled"));
+        assert_eq!(tb0c_settings_transform_phase(&already_settled, 0.2), None);
     }
 }
 
