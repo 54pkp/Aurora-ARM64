@@ -73,12 +73,23 @@ pub enum Phase {
     Done,
 }
 
+fn sub_sat(counter: &AtomicU64, delta: u64) {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(delta);
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 impl Progress {
     // Staged bytes are already on disk. Neither throughput counter advances.
     fn credit_verified_stage(&self, bytes: u64, saved_wire: u64) {
         self.disk_done.fetch_add(bytes, Ordering::Relaxed);
         self.bytes_reused.fetch_add(bytes, Ordering::Relaxed);
-        self.download_total.fetch_sub(saved_wire, Ordering::Relaxed);
+        sub_sat(&self.download_total, saved_wire);
     }
 
     // A rejected response still used the network. Add its cost to the budget,
@@ -88,7 +99,7 @@ impl Progress {
         if bytes >= replaced {
             self.download_total.fetch_add(bytes - replaced, Ordering::Relaxed);
         } else {
-            self.download_total.fetch_sub(replaced - bytes, Ordering::Relaxed);
+            sub_sat(&self.download_total, replaced - bytes);
         }
         self.downloaded.fetch_add(bytes, Ordering::Relaxed);
     }
@@ -175,7 +186,11 @@ async fn wait_if_paused_async(progress: &Progress) -> Result<()> {
 
 fn verify_existing_part_chunks(file: &mut File, entry: &FileEntry, progress: &Progress) -> Result<Vec<bool>> {
     let mut verified = vec![false; entry.chunks.len()];
-    let physical_len = file.metadata()?.len().min(entry.size);
+    let file_len = file.metadata()?.len();
+    if file_len > entry.size {
+        return Ok(verified);
+    }
+    let physical_len = file_len;
     let mut buf = Vec::new();
     for (ci, c) in entry.chunks.iter().enumerate() {
         wait_if_paused_sync(progress)?;
@@ -479,7 +494,6 @@ async fn install_inner(
         // Reuse one 256 KiB buffer across all file checks instead of mmap/munmap per file.
         let mut hash_buf = vec![0u8; 256 * 1024];
         for (job_index, job) in jobs.iter().enumerate() {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let mut selected = std::collections::HashSet::new();
             let key = Arc::new(crypto::DepotKey::new(&job.key)?);
             let mut old_files: HashMap<String, &FileEntry> = HashMap::new();
@@ -516,11 +530,11 @@ async fn install_inner(
                 if f.link.is_some() || owner.get(&fkey) != Some(&job_index) {
                     continue;
                 }
+                if !selected.insert(fkey.clone()) {
+                    return Err(Error::Format("duplicate file in depot manifest".into()));
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if stage.is_some() {
-                    if !selected.insert(fkey.clone()) {
-                        return Err(Error::Format("duplicate file in depot manifest".into()));
-                    }
                     crate::manifest::audit::verify_layout(f)?;
                 }
                 progress_plan.disk_total.fetch_add(f.size, Ordering::Relaxed);
@@ -614,6 +628,7 @@ async fn install_inner(
                 verified_by_file.push(verified);
                 continue;
             }
+            crate::manifest::audit::verify_layout(f)?;
             let part = part_path(&checked);
             ensure_not_symlink(&part)?;
             let mut file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&part)?;
@@ -667,7 +682,7 @@ async fn install_inner(
                     continue;
                 }
                 resolve_inside(dir, rel)?;
-                finish_file(path)?;
+                verify_and_finish_part(path, f, &progress_plan)?;
                 progress_plan.files_done.fetch_add(1, Ordering::Relaxed);
             } else {
                 remaining_counts.push(unverified);
@@ -753,9 +768,8 @@ async fn install_inner(
                 }
                 None => download(&cdn, &w, &progress, &clock).await?,
             };
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if stage.is_some() && data.len() != w.chunk.size as usize {
-                return Err(Error::Format("chunk length differs from manifest".into()));
+            if data.len() != w.chunk.size as usize || !chunk::verify(&data, &w.chunk.sha) {
+                return Err(Error::Format("chunk length or digest differs from manifest".into()));
             }
             let data_len = data.len() as u64;
             let file_idx = w.file;
@@ -767,7 +781,7 @@ async fn install_inner(
                 if progress.cancel.load(Ordering::Relaxed) {
                     return Err(Error::Cancelled);
                 }
-                let (path, rel, _) = &files[file_idx];
+                let (path, rel, entry) = &files[file_idx];
                 let handle = {
                     let existing = open_handles.lock().unwrap_or_else(|e| e.into_inner()).get(&file_idx).cloned();
                     match existing {
@@ -806,7 +820,7 @@ async fn install_inner(
                         return Ok(());
                     }
                     resolve_inside(&dir_buf, rel)?;
-                    finish_file(path)?;
+                    verify_and_finish_part(path, entry, &progress)?;
                     progress.files_done.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok(())
@@ -897,6 +911,9 @@ fn obsolete_files(jobs: &[DepotJob]) -> impl Iterator<Item = &FileEntry> {
 }
 
 async fn download(cdn: &Cdn, w: &Work, progress: &Progress, clock: &Mutex<RateClock>) -> Result<Vec<u8>> {
+    if w.chunk.sha.len() != 20 || w.chunk.size == 0 || w.chunk.size as usize > chunk::MAX_CHUNK_SIZE {
+        return Err(Error::Format("invalid chunk metadata in manifest".into()));
+    }
     let mut last = None;
     let mut bad_origins = Vec::with_capacity(2);
     for attempt in 0..3 {
@@ -917,17 +934,10 @@ async fn download(cdn: &Cdn, w: &Work, progress: &Progress, clock: &Mutex<RateCl
         let len = raw.len() as u64;
         let key = w.key.clone();
         let sha = w.chunk.sha.clone();
-        let expected_size = w.chunk.size as usize;
+        let expected_size = w.chunk.size;
         let decoded = tokio::task::spawn_blocking(move || {
             let mut scratch = Vec::new();
-            let data = chunk::decode_with_key(&raw, &key, &mut scratch)?;
-            if data.len() != expected_size {
-                return Err(Error::Format("decoded chunk length differs from its manifest".into()));
-            }
-            if !chunk::verify(&data, &sha) {
-                return Err(Error::Format("chunk checksum does not match its manifest".into()));
-            }
-            Ok(data)
+            chunk::decode_verified_with_key(&raw, &key, expected_size, &sha, &mut scratch)
         })
         .await;
         progress.credit_response(len, u64::from(w.chunk.compressed), matches!(&decoded, Ok(Ok(_))));
@@ -1152,6 +1162,41 @@ fn make_executable(path: &Path) -> std::io::Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(want))?;
     }
     Ok(())
+}
+
+struct CancellableRead<'a>(&'a mut File, &'a Progress);
+
+impl Read for CancellableRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.1.cancel.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        self.0.read(buf)
+    }
+}
+
+/// Verify the staged `.sirpart` file on disk (layout, exact size, every chunk
+/// SHA-1, and whole-file SHA-1) and flush it to disk before atomically
+/// promoting it to `path`.
+fn verify_and_finish_part(path: &Path, entry: &FileEntry, progress: &Progress) -> Result<()> {
+    if progress.cancel.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    let part = part_path(path);
+    ensure_not_symlink(&part)?;
+    let mut file = OpenOptions::new().read(true).write(true).open(&part)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || is_symlink_or_reparse(&meta) {
+        return Err(Error::Format("not a regular partial download".into()));
+    }
+    let verified = crate::manifest::audit::verify_contents(entry, CancellableRead(&mut file, progress));
+    if progress.cancel.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    verified?;
+    file.sync_all()?;
+    drop(file);
+    finish_file(path)
 }
 
 /// Atomically promote `path.sirpart` to `path` within the same parent directory.
@@ -1686,6 +1731,306 @@ mod security_tests {
         let report = handle.await.unwrap().unwrap();
         assert_eq!(report.files, 1);
         assert!(dir.join("ok.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn encrypt_vzstd_chunk(payload: &[u8], key: &[u8; 32], iv: [u8; 16]) -> Vec<u8> {
+        let crc = chunk::crc32(payload);
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00];
+        let hdr = ((payload.len() as u32) << 3) | 1;
+        frame.extend_from_slice(&hdr.to_le_bytes()[..3]);
+        frame.extend_from_slice(payload);
+        let mut vz = Vec::new();
+        vz.extend_from_slice(b"VSZa");
+        vz.extend_from_slice(&crc.to_le_bytes());
+        vz.extend_from_slice(&frame);
+        vz.extend_from_slice(&crc.to_le_bytes());
+        vz.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        vz.extend_from_slice(&0u32.to_le_bytes());
+        vz.extend_from_slice(b"zsv");
+        crypto::symmetric_encrypt_for_tests(&vz, key, iv)
+    }
+
+    async fn spawn_chunk_server<F>(handler: F) -> String
+    where
+        F: Fn(String) -> Vec<u8> + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let raw = handler(target);
+                    let _ = sock.write_all(&raw).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        addr.to_string()
+    }
+
+    fn http_200(body: &[u8]) -> Vec<u8> {
+        let mut raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(body);
+        raw
+    }
+
+    #[tokio::test]
+    async fn l08_11_disconnect_mid_chunk_preserves_verified_chunk_and_resumes_cleanly() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("sir-l0811-resume-{}-{nonce}", std::process::id()));
+        let dir = root.join("game");
+        fs::create_dir_all(&dir).unwrap();
+
+        let key = [0x22u8; 32];
+        let c0 = b"chunk-0-verified-payload-alpha!!";
+        let c1 = b"chunk-1-resumed-payload-bravo!!!";
+        let mut full = Vec::new();
+        full.extend_from_slice(c0);
+        full.extend_from_slice(c1);
+
+        let sha0 = Sha1::digest(c0).to_vec();
+        let sha1 = Sha1::digest(c1).to_vec();
+        let hex0 = chunk::hex(&sha0);
+        let hex1 = chunk::hex(&sha1);
+        let enc0 = encrypt_vzstd_chunk(c0, &key, [1u8; 16]);
+        let enc1 = encrypt_vzstd_chunk(c1, &key, [2u8; 16]);
+
+        let make_job = || DepotJob {
+            depot: 10,
+            key: key.to_vec(),
+            old: None,
+            manifest: Manifest {
+                depot: 10,
+                gid: 100,
+                files: vec![FileEntry {
+                    name: "level.pak".into(),
+                    size: full.len() as u64,
+                    sha: Sha1::digest(&full).to_vec(),
+                    chunks: vec![
+                        Chunk { sha: sha0.clone(), offset: 0, size: c0.len() as u32, compressed: enc0.len() as u32 },
+                        Chunk { sha: sha1.clone(), offset: c0.len() as u64, size: c1.len() as u32, compressed: enc1.len() as u32 },
+                    ],
+                    directory: false,
+                    executable: false,
+                    link: None,
+                }],
+                ..Default::default()
+            },
+        };
+
+        // Attempt 1: chunk 0 completes, chunk 1 disconnects mid-body (truncated HTTP response).
+        let enc0_s = enc0.clone();
+        let enc1_s = enc1.clone();
+        let hex0_s = hex0.clone();
+        let hex1_s = hex1.clone();
+        let flaky = spawn_chunk_server(move |target| {
+            if target.ends_with(&hex0_s) {
+                http_200(&enc0_s)
+            } else if target.ends_with(&hex1_s) {
+                let mut truncated = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    enc1_s.len()
+                )
+                .into_bytes();
+                truncated.extend_from_slice(&enc1_s[..16]);
+                truncated
+            } else {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            }
+        })
+        .await;
+
+        let p1 = Arc::new(Progress::default());
+        p1.concurrency.store(1, Ordering::Relaxed);
+        let cdn1 = Arc::new(Cdn::new_http_for_test(vec![crate::cdn::Server::simple(flaky, true, 0.0)]));
+        assert!(install(cdn1, &dir, vec![make_job()], p1).await.is_err());
+        assert!(!dir.join("level.pak").exists(), "incomplete download must never publish target");
+        assert!(dir.join("level.pak.sirpart").exists(), "verified chunk 0 must remain staged");
+
+        // Attempt 2 (resume): server serves ONLY chunk 1 and counts any redundant chunk 0 request.
+        let c0_re_requests = Arc::new(AtomicUsize::new(0));
+        let c0_hits = c0_re_requests.clone();
+        let enc1_s2 = enc1.clone();
+        let hex0_s2 = hex0.clone();
+        let hex1_s2 = hex1.clone();
+        let healthy = spawn_chunk_server(move |target| {
+            if target.ends_with(&hex0_s2) {
+                c0_hits.fetch_add(1, Ordering::SeqCst);
+                b"HTTP/1.1 500 Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            } else if target.ends_with(&hex1_s2) {
+                http_200(&enc1_s2)
+            } else {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            }
+        })
+        .await;
+
+        let p2 = Arc::new(Progress::default());
+        p2.concurrency.store(1, Ordering::Relaxed);
+        let cdn2 = Arc::new(Cdn::new_http_for_test(vec![crate::cdn::Server::simple(healthy, true, 0.0)]));
+        let report = install(cdn2, &dir, vec![make_job()], p2.clone()).await.unwrap();
+        assert_eq!(c0_re_requests.load(Ordering::SeqCst), 0, "verified chunk 0 must be reused from .sirpart");
+        assert_eq!(report.reused_bytes, c0.len() as u64);
+        assert_eq!(report.downloaded_bytes, enc1.len() as u64);
+        assert_eq!(fs::read(dir.join("level.pak")).unwrap(), full);
+        assert!(!dir.join("level.pak.sirpart").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn corrupt_chunk_origin_fails_over_to_healthy_origin_and_publishes_verified_file() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("sir-corrupt-origin-{}-{nonce}", std::process::id()));
+        let dir = root.join("game");
+        fs::create_dir_all(&dir).unwrap();
+
+        let key = [0x77u8; 32];
+        let payload = b"integrity-checked-depot-payload!";
+        let sha = Sha1::digest(payload).to_vec();
+        let valid_enc = encrypt_vzstd_chunk(payload, &key, [5u8; 16]);
+
+        // Corrupt server returns an encrypted VZstd chunk with a flipped CRC byte.
+        let mut corrupt_plain = crypto::symmetric_decrypt(&valid_enc, &key).unwrap();
+        corrupt_plain[4] ^= 0x01; // flip VZstd header CRC
+        let corrupt_enc = crypto::symmetric_encrypt_for_tests(&corrupt_plain, &key, [6u8; 16]);
+
+        let bad_host = spawn_chunk_server(move |_| http_200(&corrupt_enc)).await;
+        let good_enc = valid_enc.clone();
+        let good_host = spawn_chunk_server(move |_| http_200(&good_enc)).await;
+
+        let job = DepotJob {
+            depot: 20,
+            key: key.to_vec(),
+            old: None,
+            manifest: Manifest {
+                depot: 20,
+                gid: 200,
+                files: vec![FileEntry {
+                    name: "verified.bin".into(),
+                    size: payload.len() as u64,
+                    sha: sha.clone(),
+                    chunks: vec![Chunk { sha, offset: 0, size: payload.len() as u32, compressed: valid_enc.len() as u32 }],
+                    directory: false,
+                    executable: false,
+                    link: None,
+                }],
+                ..Default::default()
+            },
+        };
+
+        let cdn = Arc::new(Cdn::new_http_for_test(vec![
+            crate::cdn::Server::simple(bad_host, true, 0.0),
+            crate::cdn::Server::simple(good_host, true, 10.0),
+        ]));
+        let report = install(cdn, &dir, vec![job], Arc::new(Progress::default())).await.unwrap();
+        assert_eq!(report.files, 1);
+        assert_eq!(fs::read(dir.join("verified.bin")).unwrap(), payload);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_layout_whole_file_sha_mismatch_duplicate_entry_and_oversized_stale_part() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("sir-layout-bounds-{}-{nonce}", std::process::id()));
+        let dir = root.join("game");
+        fs::create_dir_all(&dir).unwrap();
+        let cdn = Arc::new(Cdn::new(vec![]));
+
+        // 1. Non-empty file with zero chunks must never publish all-zero bytes.
+        let zero_chunks = FileEntry {
+            name: "missing_chunks.bin".into(),
+            size: 16,
+            sha: Sha1::digest([0u8; 16]).to_vec(),
+            chunks: vec![],
+            directory: false,
+            executable: false,
+            link: None,
+        };
+        let job = DepotJob { depot: 1, key: vec![0; 32], old: None, manifest: Manifest { depot: 1, gid: 1, files: vec![zero_chunks], ..Default::default() } };
+        assert!(matches!(install(cdn.clone(), &dir, vec![job], Arc::new(Progress::default())).await, Err(Error::Format(_))));
+        assert!(!dir.join("missing_chunks.bin").exists());
+
+        // 2. Valid chunk SHA-1s whose combined bytes fail whole-file SHA-1 must not publish.
+        let payload = b"AAAABBBB";
+        fs::write(dir.join("bad_whole.bin.sirpart"), payload).unwrap();
+        let mut wrong_whole = Sha1::digest(payload).to_vec();
+        wrong_whole[0] ^= 0xff;
+        let bad_whole_entry = FileEntry {
+            name: "bad_whole.bin".into(),
+            size: 8,
+            sha: wrong_whole,
+            chunks: payload.chunks(4).enumerate().map(|(i, b)| Chunk {
+                sha: Sha1::digest(b).to_vec(),
+                offset: (i * 4) as u64,
+                size: 4,
+                compressed: 4,
+            }).collect(),
+            directory: false,
+            executable: false,
+            link: None,
+        };
+        let job2 = DepotJob { depot: 1, key: vec![0; 32], old: None, manifest: Manifest { depot: 1, gid: 2, files: vec![bad_whole_entry], ..Default::default() } };
+        assert!(matches!(install(cdn.clone(), &dir, vec![job2], Arc::new(Progress::default())).await, Err(Error::Format(_))));
+        assert!(!dir.join("bad_whole.bin").exists());
+
+        // 3. Duplicate filename within the same depot manifest must be rejected.
+        let dup_job = DepotJob {
+            depot: 1,
+            key: vec![0; 32],
+            old: None,
+            manifest: Manifest { depot: 1, gid: 3, files: vec![empty_file("dup.bin"), empty_file("DUP.BIN")], ..Default::default() },
+        };
+        assert!(matches!(install(cdn.clone(), &dir, vec![dup_job], Arc::new(Progress::default())).await, Err(Error::Format(ref s)) if s.contains("duplicate")));
+
+        // 4. Oversized stale .sirpart must credit 0 chunks in verify_existing_part_chunks.
+        let part_path = dir.join("oversized.sirpart");
+        fs::write(&part_path, b"AAAABBBBEXTRA").unwrap();
+        let entry8 = FileEntry {
+            name: "oversized".into(),
+            size: 8,
+            sha: Sha1::digest(b"AAAABBBB").to_vec(),
+            chunks: [b"AAAA", b"BBBB"].iter().enumerate().map(|(i, b)| Chunk {
+                sha: Sha1::digest(&b[..]).to_vec(),
+                offset: (i * 4) as u64,
+                size: 4,
+                compressed: 4,
+            }).collect(),
+            directory: false,
+            executable: false,
+            link: None,
+        };
+        let mut f = OpenOptions::new().read(true).open(&part_path).unwrap();
+        assert_eq!(verify_existing_part_chunks(&mut f, &entry8, &Progress::default()).unwrap(), [false, false]);
+
+        // 5. Progress saturating subtraction never underflows download_total.
+        let p = Progress::default();
+        p.download_total.store(2, Ordering::Relaxed);
+        p.credit_verified_stage(4, 100);
+        assert_eq!(p.download_total.load(Ordering::Relaxed), 0);
+        p.credit_response(1, 50, true);
+        assert_eq!(p.download_total.load(Ordering::Relaxed), 0);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

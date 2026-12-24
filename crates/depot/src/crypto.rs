@@ -35,11 +35,19 @@ impl DepotKey {
         self.ecb.clone().decrypt_block_mut(&mut iv);
         out.clear();
         out.extend_from_slice(&data[16..]);
-        let plain_len = CbcDec::new_from_slices(&self.key, &iv)
-            .map_err(|e| Error::Crypto(e.to_string()))?
-            .decrypt_padded_mut::<Pkcs7>(out)
-            .map_err(|e| Error::Crypto(e.to_string()))?
-            .len();
+        let plain_len = match CbcDec::new_from_slices(&self.key, &iv)
+            .map_err(|e| Error::Crypto(e.to_string()))
+            .and_then(|dec| {
+                dec.decrypt_padded_mut::<Pkcs7>(out)
+                    .map(|plain| plain.len())
+                    .map_err(|e| Error::Crypto(e.to_string()))
+            }) {
+            Ok(len) => len,
+            Err(e) => {
+                out.clear();
+                return Err(e);
+            }
+        };
         out.truncate(plain_len);
         Ok(())
     }
@@ -64,24 +72,10 @@ impl DepotKey {
 }
 
 pub fn symmetric_decrypt(data: &[u8], key: &[u8]) -> Result<Vec<u8>> {
-    if key.len() != 32 {
-        return Err(Error::Crypto("depot key must be 32 bytes".into()));
-    }
-    if data.len() < 32 || data.len() % 16 != 0 {
-        return Err(Error::Crypto("ciphertext has a bad length".into()));
-    }
-    let mut iv = GenericArray::clone_from_slice(&data[..16]);
-    EcbDec::new_from_slice(key)
-        .map_err(|e| Error::Crypto(e.to_string()))?
-        .decrypt_block_mut(&mut iv);
-    let mut body = data[16..].to_vec();
-    let plain_len = CbcDec::new_from_slices(key, &iv)
-        .map_err(|e| Error::Crypto(e.to_string()))?
-        .decrypt_padded_mut::<Pkcs7>(&mut body)
-        .map_err(|e| Error::Crypto(e.to_string()))?
-        .len();
-    body.truncate(plain_len);
-    Ok(body)
+    let dk = DepotKey::new(key)?;
+    let mut out = Vec::with_capacity(data.len().saturating_sub(16));
+    dk.decrypt_into(data, &mut out)?;
+    Ok(out)
 }
 
 /// Filenames in CDN manifests are base64 of encrypted, NUL-terminated text.
@@ -115,5 +109,48 @@ mod tests {
         let key = [7u8; 32];
         let data = symmetric_encrypt_for_tests(b"hello depot", &key, [3u8; 16]);
         assert_eq!(symmetric_decrypt(&data, &key).unwrap(), b"hello depot");
+    }
+
+    #[test]
+    fn rejects_bad_keys_truncated_and_corrupt_ciphertext_clearing_scratch() {
+        let key = [7u8; 32];
+        for bad_len in [0usize, 16, 31, 33] {
+            let bad_key = vec![0u8; bad_len];
+            assert!(matches!(DepotKey::new(&bad_key), Err(Error::Crypto(_))));
+            assert!(matches!(symmetric_decrypt(&[0u8; 32], &bad_key), Err(Error::Crypto(_))));
+        }
+
+        let dk = DepotKey::new(&key).unwrap();
+        let valid = symmetric_encrypt_for_tests(b"chunk payload bytes", &key, [0x42u8; 16]);
+        let mut scratch = b"stale-buffer-content".to_vec();
+
+        // Truncated or non-block-aligned ciphertexts must fail with Error::Crypto.
+        for cut in [0usize, 1, 15, 16, 31, valid.len() - 1] {
+            assert!(matches!(dk.decrypt_into(&valid[..cut], &mut scratch), Err(Error::Crypto(_))));
+        }
+
+        // Flip a byte in the last block to trigger PKCS#7 unpad failure and ensure scratch is cleared.
+        let mut bad_pad = valid.clone();
+        *bad_pad.last_mut().unwrap() ^= 0xff;
+        assert!(matches!(dk.decrypt_into(&bad_pad, &mut scratch), Err(Error::Crypto(_))));
+        assert!(scratch.is_empty(), "failed decrypt_into must clear scratch buffer");
+
+        // Wrong key must also fail and clear scratch.
+        let wrong_dk = DepotKey::new(&[8u8; 32]).unwrap();
+        scratch.extend_from_slice(b"leftover");
+        assert!(matches!(wrong_dk.decrypt_into(&valid, &mut scratch), Err(Error::Crypto(_))));
+        assert!(scratch.is_empty());
+    }
+
+    #[test]
+    fn decrypt_filename_handles_nul_whitespace_and_rejects_bad_base64() {
+        let key = [5u8; 32];
+        let enc = symmetric_encrypt_for_tests(b"bin\\game.exe\0trailing", &key, [9u8; 16]);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&enc);
+        let wrapped = format!("  {}\r\n{}\n ", &b64[..12], &b64[12..]);
+        assert_eq!(decrypt_filename(&wrapped, &key).unwrap(), r"bin\game.exe");
+        assert!(matches!(decrypt_filename("!!!not-base64!!!", &key), Err(Error::Crypto(_))));
+        let short_b64 = base64::engine::general_purpose::STANDARD.encode(&enc[..24]);
+        assert!(matches!(decrypt_filename(&short_b64, &key), Err(Error::Crypto(_))));
     }
 }

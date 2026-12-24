@@ -165,13 +165,14 @@ fn format_depots_json(depots: &[(u32, u64)]) -> String {
 }
 
 fn journal_matches_meta(text: &str, meta: &ResumableMeta) -> bool {
-    let app_needle = format!("\"app_id\":{}", meta.app_id);
-    let hash_needle = format!("\"manifest_hash\":\"{}\"", json_escape(&meta.manifest_hash));
-    let depots_needle = format!("\"depots\":{}", format_depots_json(&meta.depots));
-    text.contains("\"version\":1")
-        && text.contains(&app_needle)
-        && text.contains(&hash_needle)
-        && text.contains(&depots_needle)
+    let prefix = format!(
+        "{{\"version\":1,\"app_id\":{},\"manifest_hash\":\"{}\",\"depots\":{},\"files\":[",
+        meta.app_id,
+        json_escape(&meta.manifest_hash),
+        format_depots_json(&meta.depots),
+    );
+    let trimmed = text.trim();
+    trimmed.starts_with(&prefix) && trimmed.ends_with("]}")
 }
 
 fn remove_stage_contents(dir: &Path) {
@@ -325,8 +326,17 @@ impl Parts {
             rustix::fs::flock(&private, rustix::fs::FlockOperation::NonBlockingLockExclusive)
                 .map_err(|e| Error::Io(io::Error::from(e)))?;
             let journal_path = fd(&private).join("stage.json");
-            if let Ok(text) = fs::read_to_string(&journal_path) {
-                if !journal_matches_meta(&text, meta) {
+            match fs::symlink_metadata(&journal_path) {
+                Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
+                    let ok = fs::read_to_string(&journal_path)
+                        .map(|text| journal_matches_meta(&text, meta))
+                        .unwrap_or(false);
+                    if !ok {
+                        remove_stage_contents(&fd(&private));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                _ => {
                     remove_stage_contents(&fd(&private));
                 }
             }
@@ -1061,5 +1071,22 @@ mod tests {
             new_stage.cleanup();
             fs::remove_file(dir.join("pak.bin")).unwrap();
         });
+    }
+
+    #[test]
+    fn journal_matches_meta_rejects_app_id_prefix_collision_and_truncation() {
+        let meta = ResumableMeta {
+            app_id: 77,
+            manifest_hash: "1111222233334444".into(),
+            depots: vec![(100, 1)],
+        };
+        let exact = "{\"version\":1,\"app_id\":77,\"manifest_hash\":\"1111222233334444\",\"depots\":[[100,1]],\"files\":[]}";
+        let prefix_collision = "{\"version\":1,\"app_id\":777,\"manifest_hash\":\"1111222233334444\",\"depots\":[[100,1]],\"files\":[]}";
+        let truncated = "{\"version\":1,\"app_id\":77,\"manifest_hash\":\"1111222233334444\",\"depots\":[[100,1]],\"files\":[{\"index\":0";
+        let wrong_gid = "{\"version\":1,\"app_id\":77,\"manifest_hash\":\"1111222233334444\",\"depots\":[[100,2]],\"files\":[]}";
+        assert!(journal_matches_meta(exact, &meta));
+        assert!(!journal_matches_meta(prefix_collision, &meta));
+        assert!(!journal_matches_meta(truncated, &meta));
+        assert!(!journal_matches_meta(wrong_gid, &meta));
     }
 }

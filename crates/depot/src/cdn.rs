@@ -508,7 +508,7 @@ impl Cdn {
     }
 
     #[cfg(test)]
-    fn new_http_for_test(servers: Vec<Server>) -> Self {
+    pub(crate) fn new_http_for_test(servers: Vec<Server>) -> Self {
         let http = build_http_client(&ProxyConfig::Direct);
         let mut s: Vec<(Server, f64)> = servers
             .into_iter()
@@ -996,6 +996,7 @@ impl Cdn {
 
     const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
     const MAX_CHUNK_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_RESPONSE_PREALLOC: usize = 1024 * 1024;
 
     async fn get_from(&self, depot: u32, path: &str, max_bytes: usize, avoid: &[String]) -> Result<(Vec<u8>, String)> {
         let mut last = None;
@@ -1070,10 +1071,17 @@ impl Cdn {
                 };
                 match resp_result {
                     Ok(mut r) => {
-                        if r.content_length().is_some_and(|n| n > max_bytes as u64) {
-                            return Err(Error::Format(format!("CDN response exceeds {} byte limit", max_bytes)));
+                        let expected_len = r.content_length();
+                        if expected_len.is_some_and(|n| n > max_bytes as u64) {
+                            break (
+                                Error::Format(format!("CDN response exceeds {} byte limit", max_bytes)),
+                                false,
+                                None,
+                            );
                         }
-                        let cap = r.content_length().map(|n| (n as usize).min(max_bytes)).unwrap_or(0);
+                        let cap = expected_len
+                            .map(|n| (n as usize).min(max_bytes).min(Self::MAX_RESPONSE_PREALLOC))
+                            .unwrap_or(0);
                         let mut buf = Vec::with_capacity(cap);
                         let mut stream_err = None;
                         let mut paused_mid_stream = false;
@@ -1081,7 +1089,11 @@ impl Cdn {
                             match self.run_controlled(r.chunk()).await {
                                 Ok(Ok(Some(chunk))) => {
                                     if buf.len().saturating_add(chunk.len()) > max_bytes {
-                                        return Err(Error::Format(format!("CDN response exceeds {} byte limit", max_bytes)));
+                                        stream_err = Some(Error::Format(format!(
+                                            "CDN response exceeds {} byte limit",
+                                            max_bytes
+                                        )));
+                                        break;
                                     }
                                     buf.extend_from_slice(&chunk);
                                 }
@@ -1103,6 +1115,24 @@ impl Cdn {
                         }
                         if let Some(e) = stream_err {
                             break (e, false, None);
+                        } else if expected_len.is_some_and(|n| buf.len() as u64 != n) {
+                            break (
+                                Error::Io(std::io::Error::new(
+                                    std::io::ErrorKind::ConnectionReset,
+                                    "truncated CDN response",
+                                )),
+                                false,
+                                None,
+                            );
+                        } else if buf.is_empty() {
+                            break (
+                                Error::Io(std::io::Error::new(
+                                    std::io::ErrorKind::ConnectionReset,
+                                    "empty CDN response",
+                                )),
+                                false,
+                                None,
+                            );
                         } else {
                             self.clear_auth_cooldown(depot, auth_host);
                             self.record(&s.host, buf.len(), start.elapsed());
@@ -1793,5 +1823,83 @@ mod tests {
         let data = cdn.chunk(33, &[0xde, 0xad]).await.unwrap();
         assert_eq!(data, b"from-refreshed-pool");
         assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+    }
+
+    async fn spawn_raw_cdn<F>(handler: F) -> String
+    where
+        F: Fn(String) -> Vec<u8> + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let raw = handler(target);
+                    let _ = sock.write_all(&raw).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        addr.to_string()
+    }
+
+    #[tokio::test]
+    async fn truncated_empty_and_oversized_responses_fail_over_and_never_return_partial_data() {
+        // Server 1 declares Content-Length: 4096 but disconnects after 64 bytes.
+        let trunc_host = spawn_raw_cdn(|_| {
+            let mut raw = b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n".to_vec();
+            raw.extend_from_slice(&[0x55u8; 64]);
+            raw
+        })
+        .await;
+        // Server 2 returns HTTP 200 with empty body.
+        let empty_host = spawn_mock_cdn(|_| (200, Vec::new())).await;
+        // Server 3 advertises Content-Length exceeding MAX_CHUNK_BYTES (32 MiB + 1).
+        let oversized_host = spawn_raw_cdn(|_| {
+            let over = (Cdn::MAX_CHUNK_BYTES as u64) + 1;
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {over}\r\nConnection: close\r\n\r\n").into_bytes()
+        })
+        .await;
+        let healthy_host = spawn_mock_cdn(|_| (200, b"complete-chunk-body".to_vec())).await;
+
+        // With only broken edges, CDN must reject rather than returning partial/empty data.
+        let only_trunc = Cdn::new_http_for_test(vec![Server::simple(trunc_host.clone(), true, 0.0)]);
+        assert!(only_trunc.chunk(1, &[0xaa]).await.is_err());
+
+        let only_empty = Cdn::new_http_for_test(vec![Server::simple(empty_host.clone(), true, 0.0)]);
+        assert!(matches!(
+            only_empty.chunk(1, &[0xbb]).await,
+            Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::ConnectionReset
+        ));
+
+        let only_over = Cdn::new_http_for_test(vec![Server::simple(oversized_host.clone(), true, 0.0)]);
+        assert!(matches!(only_over.chunk(1, &[0xcc]).await, Err(Error::Format(_))));
+
+        // With a healthy fallback edge, each bad edge is demoted and the chunk succeeds.
+        for bad in [trunc_host, empty_host, oversized_host] {
+            let cdn = Cdn::new_http_for_test(vec![
+                Server::simple(bad.clone(), true, 0.0),
+                Server::simple(healthy_host.clone(), true, 10.0),
+            ]);
+            let data = cdn.chunk(2, &[0xdd]).await.unwrap();
+            assert_eq!(data, b"complete-chunk-body");
+            assert_eq!(cdn.servers.lock().unwrap().last().unwrap().0.host, bad);
+        }
     }
 }
