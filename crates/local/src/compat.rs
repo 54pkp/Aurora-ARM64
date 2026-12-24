@@ -29,8 +29,36 @@ pub struct CompatTool {
 }
 
 impl CompatTool {
+    /// Resolve this tool's declared executable and template arguments from
+    /// `compatibilitytool.vdf`, `toolmanifest.vdf`, or the classic `proton`
+    /// script strictly within `self.dir`.
+    pub fn commandline(&self) -> Option<(PathBuf, Vec<String>)> {
+        if self.dir.as_os_str().is_empty() || !self.dir.is_dir() {
+            return None;
+        }
+        if let Some(entry) = self.compatibilitytool_entry() {
+            return resolve_tool_entry_commandline(&self.dir, &entry);
+        }
+        let manifest_path = self.dir.join("toolmanifest.vdf");
+        if std::fs::symlink_metadata(&manifest_path).is_ok() {
+            let manifest = read_vdf_checked(&manifest_path)?;
+            let body = manifest.obj("manifest")?;
+            if let Some(val) = body.get("commandline") {
+                return resolve_commandline(&self.dir, val.as_str()?);
+            }
+        }
+        let proton = resolve_tool_executable(&self.dir, "proton")?;
+        Some((proton, Vec::new()))
+    }
+
+    /// Executable script/binary path for launching this compatibility tool.
+    /// Resolves the validated `commandline` binary from `compatibilitytool.vdf`
+    /// or `toolmanifest.vdf` when present (e.g. `lepton_armada`, `luxtorpeda`),
+    /// falling back to `self.dir.join("proton")` for classic Proton tools.
     pub fn script(&self) -> PathBuf {
-        self.dir.join("proton")
+        self.commandline()
+            .map(|(exe, _)| exe)
+            .unwrap_or_else(|| self.dir.join("proton"))
     }
 
     pub fn is_arm64(&self) -> bool {
@@ -45,6 +73,34 @@ impl CompatTool {
                     s.eq_ignore_ascii_case("wine-cellar") || s.eq_ignore_ascii_case("winecellar")
                 })
             })
+    }
+
+    fn compatibilitytool_entry(&self) -> Option<vdf::Obj> {
+        let canon_self = std::fs::canonicalize(&self.dir).ok()?;
+        for candidate_folder in self.dir.ancestors().take(3) {
+            let vdf_path = candidate_folder.join("compatibilitytool.vdf");
+            let Some(doc) = read_vdf_checked(&vdf_path) else {
+                continue;
+            };
+            let Some(tools) = doc.obj("compatibilitytools").and_then(|c| c.obj("compat_tools")) else {
+                continue;
+            };
+            for (name, v) in tools.iter() {
+                if !name.eq_ignore_ascii_case(&self.name) {
+                    continue;
+                }
+                let entry = v.as_obj()?;
+                let raw_install = match entry.get("install_path") {
+                    None => None,
+                    Some(v) => Some(v.as_str()?),
+                };
+                let resolved = resolve_install_dir(candidate_folder, raw_install)?;
+                if std::fs::canonicalize(&resolved).ok().as_ref() == Some(&canon_self) {
+                    return Some(entry.clone());
+                }
+            }
+        }
+        None
     }
 
     fn arm64(&self) -> bool {
@@ -69,8 +125,155 @@ fn read_vdf(path: &Path) -> Option<vdf::Obj> {
     vdf::parse(&text).ok()
 }
 
+fn read_vdf_checked(path: &Path) -> Option<vdf::Obj> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || crate::is_symlink_or_reparse(&meta) {
+        return None;
+    }
+    read_vdf(path)
+}
+
+fn is_valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && !name.contains("..")
+        && !name.contains(['/', '\\', '\0'])
+        && !name.chars().any(char::is_control)
+}
+
+/// Resolve `install_path` from `compatibilitytool.vdf` strictly inside `folder`.
+/// Accepts absent, `"."`, `"./"`, or safe relative subpaths without `..`,
+/// drive prefixes, backslashes, or symlinks escaping `folder`.
+fn resolve_install_dir(folder: &Path, raw: Option<&str>) -> Option<PathBuf> {
+    let folder_meta = std::fs::symlink_metadata(folder).ok()?;
+    if !folder_meta.is_dir() || crate::is_symlink_or_reparse(&folder_meta) {
+        return None;
+    }
+    let dir = match raw {
+        None | Some(".") | Some("./") => folder.to_path_buf(),
+        Some(sub) => {
+            if sub.is_empty()
+                || sub.trim() != sub
+                || sub.starts_with('/')
+                || sub.contains(['\\', ':', '\0'])
+                || sub.chars().any(char::is_control)
+            {
+                return None;
+            }
+            let rel = sub.strip_prefix("./").unwrap_or(sub).trim_end_matches('/');
+            if rel.is_empty() {
+                return None;
+            }
+            let mut cur = folder.to_path_buf();
+            for seg in rel.split('/') {
+                if !crate::is_valid_folder_name(seg) {
+                    return None;
+                }
+                cur.push(seg);
+                let meta = std::fs::symlink_metadata(&cur).ok()?;
+                if !meta.is_dir() || crate::is_symlink_or_reparse(&meta) {
+                    return None;
+                }
+            }
+            cur
+        }
+    };
+    let canon_folder = std::fs::canonicalize(folder).ok()?;
+    let canon_dir = std::fs::canonicalize(&dir).ok()?;
+    if !canon_dir.starts_with(&canon_folder) || !canon_dir.is_dir() {
+        return None;
+    }
+    Some(dir)
+}
+
+/// Resolve a tool-relative executable path strictly inside `dir`.
+///
+/// Steam's `compatibilitytool.vdf` and `toolmanifest.vdf` `commandline` entries
+/// prefix tool-relative binaries with a single `/` (e.g. `"/proton %verb%"`,
+/// `"/lepton %verb%"`, `"/bin/lepton %verb%"`, `"/luxtorpeda %verb%"`) or omit
+/// the leading slash (`"lepton %verb%"`, `"./lepton %verb%"`). Any traversal
+/// (`..`), backslash, drive prefix, host-root escape, dangling/escaping symlink,
+/// or non-file target is strictly rejected.
+fn resolve_tool_executable(dir: &Path, raw_exe: &str) -> Option<PathBuf> {
+    if raw_exe.is_empty()
+        || raw_exe.starts_with("//")
+        || raw_exe.ends_with('/')
+        || raw_exe.contains(['\\', ':', '\0'])
+        || raw_exe.chars().any(char::is_control)
+    {
+        return None;
+    }
+    if raw_exe.len() >= 2 && raw_exe.starts_with('%') && raw_exe.ends_with('%') {
+        return None;
+    }
+    let rel = raw_exe
+        .strip_prefix('/')
+        .or_else(|| raw_exe.strip_prefix("./"))
+        .unwrap_or(raw_exe);
+    if rel.is_empty() || rel.starts_with('/') {
+        return None;
+    }
+    let segments: Vec<&str> = rel.split('/').collect();
+    if segments.is_empty() || segments.iter().any(|seg| !crate::is_valid_folder_name(seg)) {
+        return None;
+    }
+
+    let mut cur = dir.to_path_buf();
+    for &seg in &segments[..segments.len() - 1] {
+        cur.push(seg);
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        if !meta.is_dir() || crate::is_symlink_or_reparse(&meta) {
+            return None;
+        }
+    }
+    cur.push(segments[segments.len() - 1]);
+
+    // Ensure canonical resolution stays strictly inside `dir` and points to a
+    // regular file: internal relative symlinks within `dir` are allowed, while
+    // symlinks escaping `dir` or dangling symlinks are strictly rejected.
+    let canon_dir = std::fs::canonicalize(dir).ok()?;
+    let canon_exe = std::fs::canonicalize(&cur).ok()?;
+    if !canon_exe.starts_with(&canon_dir) || !canon_exe.is_file() {
+        return None;
+    }
+    Some(cur)
+}
+
+/// Parse and validate a `commandline` string from `compatibilitytool.vdf` or
+/// `toolmanifest.vdf`, returning `(executable_path, template_args)`.
+fn resolve_commandline(dir: &Path, raw: &str) -> Option<(PathBuf, Vec<String>)> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let tokens = tokenize_launch_options(raw).ok()?;
+    let (first, rest) = tokens.split_first()?;
+    let exe = resolve_tool_executable(dir, &first.value)?;
+    let args = rest.iter().map(|t| t.value.clone()).collect();
+    Some((exe, args))
+}
+
+fn resolve_tool_entry_commandline(dir: &Path, tool_obj: &vdf::Obj) -> Option<(PathBuf, Vec<String>)> {
+    // 1. Explicit `commandline` in `compatibilitytool.vdf` takes precedence;
+    //    if present it must parse and resolve cleanly (fail closed).
+    if let Some(val) = tool_obj.get("commandline") {
+        return resolve_commandline(dir, val.as_str()?);
+    }
+    // 2. Otherwise inspect `<dir>/toolmanifest.vdf` if present on disk.
+    let manifest_path = dir.join("toolmanifest.vdf");
+    if std::fs::symlink_metadata(&manifest_path).is_ok() {
+        let manifest = read_vdf_checked(&manifest_path)?;
+        let body = manifest.obj("manifest")?;
+        if let Some(val) = body.get("commandline") {
+            return resolve_commandline(dir, val.as_str()?);
+        }
+    }
+    // 3. Classic Proton / GE-Proton / Wine Cellar layout without explicit `commandline`.
+    let proton = resolve_tool_executable(dir, "proton")?;
+    Some((proton, Vec::new()))
+}
+
 fn runtime_of(dir: &Path) -> Option<AppId> {
-    let m = read_vdf(&dir.join("toolmanifest.vdf"))?;
+    let m = read_vdf_checked(&dir.join("toolmanifest.vdf"))?;
     m.obj("manifest")?.u64("require_tool_appid").map(|v| v as AppId)
 }
 
@@ -170,16 +373,24 @@ fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<
                 continue;
             };
             let vdf_path = folder.join("compatibilitytool.vdf");
-            if let Some(m) = read_vdf(&vdf_path) {
+            if let Some(m) = read_vdf_checked(&vdf_path) {
                 let Some(tools) = m.obj("compatibilitytools").and_then(|c| c.obj("compat_tools")) else { continue };
                 for (name, v) in tools.iter() {
+                    if !is_valid_tool_name(name) {
+                        continue;
+                    }
                     let Some(t) = v.as_obj() else { continue };
-                    let dir = match t.str("install_path") {
-                        None | Some(".") => folder.clone(),
-                        Some(sub) if crate::is_valid_folder_name(sub) => folder.join(sub),
-                        Some(_) => continue,
+                    let raw_install = match t.get("install_path") {
+                        None => None,
+                        Some(v) => match v.as_str() {
+                            Some(s) => Some(s),
+                            None => continue,
+                        },
                     };
-                    if !dir.join("proton").is_file() || out.iter().any(|x: &CompatTool| x.name.eq_ignore_ascii_case(name)) {
+                    let Some(dir) = resolve_install_dir(&folder, raw_install) else { continue };
+                    if resolve_tool_entry_commandline(&dir, t).is_none()
+                        || out.iter().any(|x: &CompatTool| x.name.eq_ignore_ascii_case(name))
+                    {
                         continue;
                     }
                     let mut tool = CompatTool {
@@ -190,12 +401,18 @@ fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<
                         dir,
                     };
                     let native_arm = tool.arm64();
-                    tool.display = display_label(t.str("display_name").unwrap_or_default(), name, native_arm);
+                    let raw_display = t
+                        .str("display_name")
+                        .filter(|s| !s.chars().any(char::is_control))
+                        .unwrap_or_default();
+                    tool.display = display_label(raw_display, name, native_arm);
                     out.push(tool);
                 }
             } else if std::fs::symlink_metadata(&vdf_path).is_err()
-                && folder.symlink_metadata().is_ok_and(|m| m.is_dir())
-                && folder.join("proton").is_file()
+                && folder
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_dir() && !crate::is_symlink_or_reparse(&m))
+                && resolve_tool_executable(&folder, "proton").is_some()
                 && !out.iter().any(|x: &CompatTool| x.name.eq_ignore_ascii_case(&folder_name))
             {
                 let mut tool = CompatTool {
@@ -297,12 +514,28 @@ fn find_tool<'a>(tools: &'a [CompatTool], name: &str) -> Option<&'a CompatTool> 
     })
 }
 
+fn is_auto_proton_candidate(tool: &CompatTool) -> bool {
+    if tool.app_id.is_some() || tool.dir.as_os_str().is_empty() || !tool.dir.is_dir() {
+        return true;
+    }
+    if let Some(entry) = tool.compatibilitytool_entry()
+        && let Some(from_os) = entry.str("from_oslist")
+        && !from_os
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .any(|os| os.eq_ignore_ascii_case("windows"))
+    {
+        return false;
+    }
+    resolve_tool_executable(&tool.dir, "proton").is_some()
+}
+
 fn select_tool(tools: Vec<CompatTool>, mapped: Option<&str>, arm64: bool) -> Option<CompatTool> {
     if let Some(t) = mapped.and_then(|name| find_tool(&tools, name)) {
         return Some(t.clone());
     }
-    // Only the automatic choice prefers the host architecture. Otherwise an
-    // x86 Experimental install could outrank even a native stable release.
+    // Only the automatic choice prefers the host architecture and limits itself
+    // to Proton-capable Windows tools so Android/native-engine tools (such as
+    // `lepton_armada` or `luxtorpeda`) never hijack default Windows launches.
     let rank = |t: &CompatTool| {
         let native = t.is_arm64() == arm64;
         if matches!(t.name.as_str(), "proton_experimental" | "proton-experimental-arm64") {
@@ -312,7 +545,10 @@ fn select_tool(tools: Vec<CompatTool>, mapped: Option<&str>, arm64: bool) -> Opt
         let n: u32 = name.strip_prefix("proton_").and_then(|v| v.parse().ok()).unwrap_or(0);
         (native, u8::from(n > 0), n)
     };
-    tools.into_iter().max_by_key(rank)
+    tools
+        .into_iter()
+        .filter(is_auto_proton_candidate)
+        .max_by_key(rank)
 }
 
 /// Install folder of any app (e.g. a Steam Linux Runtime), from its
@@ -1522,6 +1758,285 @@ mod tests {
             LaunchOptions::default().inject_wrapper_layer("gamemoderun --no-placeholder"),
             Err(LaunchOptionsError::MissingCommandPlaceholder)
         );
+    }
+
+    #[test]
+    fn p04b_discovers_lepton_armada_and_non_proton_commandline_tools_alongside_proton() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aurora-compat-lepton-{}-{nonce}", std::process::id()));
+        let compat_dir = root.join("compatibilitytools.d");
+
+        // 1. lepton_armada declaring `commandline` directly inside compatibilitytool.vdf (NO `proton` file).
+        let lepton_dir = compat_dir.join("lepton-armada");
+        std::fs::create_dir_all(lepton_dir.join("bin")).unwrap();
+        let lepton_bin = lepton_dir.join("bin").join("lepton-armada");
+        std::fs::write(&lepton_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            lepton_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools"
+{
+	"compat_tools"
+	{
+		"lepton_armada"
+		{
+			"install_path"	"."
+			"display_name"	"Lepton (Armada)"
+			"commandline"	"/bin/lepton-armada --android %verb%"
+			"from_oslist"	"android"
+			"to_oslist"	"linux"
+		}
+	}
+}
+"#,
+        )
+        .unwrap();
+
+        // 2. Luxtorpeda-style tool declaring `commandline` in toolmanifest.vdf (NO `proton` file).
+        let lux_dir = compat_dir.join("luxtorpeda");
+        std::fs::create_dir_all(&lux_dir).unwrap();
+        let lux_bin = lux_dir.join("luxtorpeda");
+        std::fs::write(&lux_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            lux_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "luxtorpeda" { "install_path" "." "display_name" "Luxtorpeda" "from_oslist" "windows" "to_oslist" "linux" } } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            lux_dir.join("toolmanifest.vdf"),
+            r#""manifest" { "version" "2" "commandline" "/luxtorpeda %verb%" }"#,
+        )
+        .unwrap();
+
+        // 3. Subdirectory `install_path` with quoted space-containing binary in `commandline`.
+        let sub_dir = compat_dir.join("custom-sub").join("runner");
+        std::fs::create_dir_all(sub_dir.join("my bin")).unwrap();
+        let sub_bin = sub_dir.join("my bin").join("run.sh");
+        std::fs::write(&sub_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            compat_dir.join("custom-sub").join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "custom_sub_tool" { "install_path" "runner" "display_name" "Custom Sub" "commandline" "\"/my bin/run.sh\" %verb%" } } }"#,
+        )
+        .unwrap();
+
+        // 4. Classic GE-Proton with `proton` file (no `commandline`).
+        let ge_dir = compat_dir.join("GE-Proton10-34");
+        std::fs::create_dir_all(&ge_dir).unwrap();
+        let ge_proton = ge_dir.join("proton");
+        std::fs::write(&ge_proton, b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            ge_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "GE-Proton10-34" { "install_path" "." "display_name" "GE-Proton 10-34" "from_oslist" "windows" "to_oslist" "linux" } } }"#,
+        )
+        .unwrap();
+
+        let tools = compat_tools_in(&root, [compat_dir]);
+        assert_eq!(tools.len(), 4, "discovered tools: {tools:?}");
+
+        let lepton = find_tool(&tools, "lepton_armada").expect("lepton_armada must be discovered");
+        assert_eq!(lepton.name, "lepton_armada");
+        assert_eq!(lepton.display, "Lepton (Armada)");
+        assert_eq!(lepton.dir, lepton_dir);
+        assert_eq!(lepton.script(), lepton_bin);
+        assert_eq!(
+            lepton.commandline(),
+            Some((lepton_bin.clone(), vec!["--android".into(), "%verb%".into()]))
+        );
+
+        let lux = find_tool(&tools, "luxtorpeda").expect("luxtorpeda must be discovered");
+        assert_eq!(lux.script(), lux_bin);
+        assert_eq!(lux.commandline(), Some((lux_bin.clone(), vec!["%verb%".into()])));
+
+        let custom_sub = find_tool(&tools, "custom_sub_tool").expect("subdir commandline tool must be discovered");
+        assert_eq!(custom_sub.dir, sub_dir);
+        assert_eq!(custom_sub.script(), sub_bin);
+        assert_eq!(custom_sub.commandline(), Some((sub_bin.clone(), vec!["%verb%".into()])));
+
+        let ge = find_tool(&tools, "GE-Proton10-34").expect("GE-Proton must still be discovered");
+        assert_eq!(ge.script(), ge_proton);
+        assert_eq!(ge.commandline(), Some((ge_proton.clone(), Vec::new())));
+
+        // Explicit mapping selects lepton_armada or luxtorpeda; automatic Windows fallback still picks Proton!
+        assert_eq!(select_tool(tools.clone(), Some("lepton_armada"), true).unwrap().name, "lepton_armada");
+        assert_eq!(select_tool(tools.clone(), Some("LEPTON_ARMADA"), false).unwrap().name, "lepton_armada");
+        assert_eq!(select_tool(tools.clone(), Some("luxtorpeda"), true).unwrap().name, "luxtorpeda");
+        assert_eq!(select_tool(tools, None, true).unwrap().name, "GE-Proton10-34");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p04b_rejects_malformed_missing_traversal_and_unsafe_commandline_or_install_path() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aurora-compat-unsafe-vdf-{}-{nonce}", std::process::id()));
+        let compat_dir = root.join("compatibilitytools.d");
+        std::fs::create_dir_all(&compat_dir).unwrap();
+
+        // Plant a real executable file OUTSIDE every tool folder to prove escapes cannot reach it.
+        let outside_bin = root.join("outside-escape.sh");
+        std::fs::write(&outside_bin, b"#!/bin/sh\n").unwrap();
+        let outside_compat_bin = compat_dir.join("sibling-escape.sh");
+        std::fs::write(&outside_compat_bin, b"#!/bin/sh\n").unwrap();
+
+        // 1. Malformed / truncated compatibilitytool.vdf (even if a `proton` binary sits beside it).
+        let bad_syntax = compat_dir.join("bad-syntax");
+        std::fs::create_dir_all(&bad_syntax).unwrap();
+        std::fs::write(bad_syntax.join("proton"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(bad_syntax.join("compatibilitytool.vdf"), b"\"compatibilitytools\" { \"compat_tools\" {").unwrap();
+
+        // 2. Empty commandline (must fail closed even when `proton` exists).
+        let empty_cmd = compat_dir.join("empty-cmd");
+        std::fs::create_dir_all(&empty_cmd).unwrap();
+        std::fs::write(empty_cmd.join("proton"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            empty_cmd.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "EmptyCmdTool" { "install_path" "." "commandline" "   " } } }"#,
+        )
+        .unwrap();
+
+        // 3. Missing target binary in commandline.
+        let missing_bin = compat_dir.join("missing-bin");
+        std::fs::create_dir_all(&missing_bin).unwrap();
+        std::fs::write(
+            missing_bin.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "MissingBinTool" { "install_path" "." "commandline" "/lepton %verb%" } } }"#,
+        )
+        .unwrap();
+
+        // 4. Placeholder-only commandline (`%verb%`) with no binary.
+        let verb_only = compat_dir.join("verb-only");
+        std::fs::create_dir_all(&verb_only).unwrap();
+        std::fs::write(
+            verb_only.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "VerbOnlyTool" { "install_path" "." "commandline" "%verb%" } } }"#,
+        )
+        .unwrap();
+
+        // 5. Path traversal in commandline (`../sibling-escape.sh` and `/../sibling-escape.sh`).
+        for (folder_name, tool_name, cmd) in [
+            ("trav-rel", "TravRelTool", "../sibling-escape.sh %verb%"),
+            ("trav-slash", "TravSlashTool", "/../sibling-escape.sh %verb%"),
+            ("trav-nested", "TravNestedTool", "sub/../../sibling-escape.sh %verb%"),
+            ("abs-etc", "AbsEtcTool", "/etc/passwd %verb%"),
+            ("unc-escape", "UncEscapeTool", "//server/share/evil.sh %verb%"),
+            ("win-drive", "WinDriveTool", "C:\\Windows\\System32\\cmd.exe %verb%"),
+            ("unclosed-q", "UnclosedQuoteTool", "\"/lepton %verb%"),
+        ] {
+            let d = compat_dir.join(folder_name);
+            std::fs::create_dir_all(d.join("sub")).unwrap();
+            std::fs::write(
+                d.join("compatibilitytool.vdf"),
+                format!(
+                    r#""compatibilitytools" {{ "compat_tools" {{ "{tool_name}" {{ "install_path" "." "commandline" "{}" }} }} }}"#,
+                    cmd.replace('\\', "\\\\").replace('"', "\\\"")
+                ),
+            )
+            .unwrap();
+        }
+
+        // 6. Absolute escape in commandline using an actual existing outside path.
+        let abs_real = compat_dir.join("abs-real");
+        std::fs::create_dir_all(&abs_real).unwrap();
+        let outside_str = outside_bin.to_string_lossy().replace('\\', "\\\\");
+        std::fs::write(
+            abs_real.join("compatibilitytool.vdf"),
+            format!(
+                r#""compatibilitytools" {{ "compat_tools" {{ "AbsRealTool" {{ "install_path" "." "commandline" "{outside_str} %verb%" }} }} }}"#
+            ),
+        )
+        .unwrap();
+
+        // 7. Absolute and traversal `install_path` escapes + NUL-corrupted compatibilitytool.vdf.
+        let abs_install = compat_dir.join("abs-install");
+        std::fs::create_dir_all(&abs_install).unwrap();
+        std::fs::write(
+            abs_install.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "AbsInstallTool" { "install_path" "/tmp" "commandline" "/sh %verb%" } } }"#,
+        )
+        .unwrap();
+
+        let nul_vdf = compat_dir.join("nul-vdf");
+        std::fs::create_dir_all(&nul_vdf).unwrap();
+        std::fs::write(nul_vdf.join("lepton"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            nul_vdf.join("compatibilitytool.vdf"),
+            b"\"compatibilitytools\" { \"compat_tools\" { \"NulTool\" { \"install_path\" \".\" \"commandline\" \"/lepton\0 %verb%\" } } }",
+        )
+        .unwrap();
+
+        // 8. Directory target in commandline (points to a dir, not a file).
+        let dir_target = compat_dir.join("dir-target");
+        std::fs::create_dir_all(dir_target.join("lepton")).unwrap();
+        std::fs::write(
+            dir_target.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "DirTargetTool" { "install_path" "." "commandline" "/lepton %verb%" } } }"#,
+        )
+        .unwrap();
+
+        // 9. Bad toolmanifest.vdf traversal commandline.
+        let bad_manifest = compat_dir.join("bad-manifest");
+        std::fs::create_dir_all(&bad_manifest).unwrap();
+        std::fs::write(bad_manifest.join("proton"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            bad_manifest.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "BadManifestTool" { "install_path" "." } } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            bad_manifest.join("toolmanifest.vdf"),
+            r#""manifest" { "version" "2" "commandline" "../sibling-escape.sh %verb%" }"#,
+        )
+        .unwrap();
+
+        // 10. Bare compatibilitytool.vdf with neither commandline nor proton.
+        let bare_vdf = compat_dir.join("bare-vdf");
+        std::fs::create_dir_all(&bare_vdf).unwrap();
+        std::fs::write(
+            bare_vdf.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "BareNoExeTool" { "install_path" "." } } }"#,
+        )
+        .unwrap();
+
+        // 11. Unix-only unsafe symlink escapes (escaping executable symlink + escaping VDF symlink).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_exe = compat_dir.join("sym-exe-escape");
+            std::fs::create_dir_all(&sym_exe).unwrap();
+            symlink(&outside_bin, sym_exe.join("lepton")).unwrap();
+            std::fs::write(
+                sym_exe.join("compatibilitytool.vdf"),
+                r#""compatibilitytools" { "compat_tools" { "SymExeEscape" { "install_path" "." "commandline" "/lepton %verb%" } } }"#,
+            )
+            .unwrap();
+
+            let sym_vdf = compat_dir.join("sym-vdf-escape");
+            std::fs::create_dir_all(&sym_vdf).unwrap();
+            std::fs::write(sym_vdf.join("lepton"), b"#!/bin/sh\n").unwrap();
+            let outside_vdf = root.join("outside.vdf");
+            std::fs::write(
+                &outside_vdf,
+                r#""compatibilitytools" { "compat_tools" { "SymVdfEscape" { "install_path" "." "commandline" "/lepton %verb%" } } }"#,
+            )
+            .unwrap();
+            symlink(&outside_vdf, sym_vdf.join("compatibilitytool.vdf")).unwrap();
+        }
+
+        // Control: one legitimate lepton_armada sibling must still be discovered cleanly.
+        let good = compat_dir.join("lepton-good");
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::write(good.join("lepton"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            good.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "lepton_armada" { "install_path" "." "display_name" "Lepton (Armada)" "commandline" "/lepton %verb%" } } }"#,
+        )
+        .unwrap();
+
+        let tools = compat_tools_in(&root, [compat_dir]);
+        assert_eq!(tools.len(), 1, "unsafe compat tools must all be rejected; got: {tools:?}");
+        assert_eq!(tools[0].name, "lepton_armada");
+        assert_eq!(tools[0].script(), good.join("lepton"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Reads this machine's Steam install when there is one (no assertions
