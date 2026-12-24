@@ -269,15 +269,20 @@ class Handler(BaseHTTPRequestHandler):
             port = self.server.server_address[1]
             target = urlsplit(self.path)
             allowed_host = {f"{HOST}:{port}", HOST} if port == 80 else {f"{HOST}:{port}"}
+            hosts = self.headers.get_all("Host", [])
             if (target.scheme or target.netloc or target.fragment or not target.path.startswith("/")
-                    or self.headers.get("Host") not in allowed_host):
+                    or len(hosts) != 1 or hosts[0] not in allowed_host):
                 raise Problem(400, "literal loopback origin required")
             path = unquote(target.path, errors="strict")
-            query = parse_qs(target.query, max_num_fields=16)
+            query = parse_qs(target.query, keep_blank_values=True, max_num_fields=16)
             upgrade = self.headers.get("Upgrade") is not None
-            bearer = self.headers.get("Authorization", "") == f"Bearer {FAKE_TOKEN}"
-            ws_token = (self.command == "GET" and path in STREAMS and upgrade
-                        and query.get("token") == [FAKE_TOKEN])
+            auth = self.headers.get_all("Authorization", [])
+            tokens = query.get("token", [])
+            ws_stream = self.command == "GET" and path in STREAMS and upgrade
+            if len(auth) > 1 or (ws_stream and tokens and (auth or len(tokens) != 1)):
+                raise Problem(400, "ambiguous fixture token")
+            bearer = auth == [f"Bearer {FAKE_TOKEN}"]
+            ws_token = ws_stream and not auth and tokens == [FAKE_TOKEN]
             if not bearer and not ws_token:
                 raise Problem(401, "fixture token required")
             fixture = self.server.fixture

@@ -46,6 +46,53 @@ class MockTest(unittest.TestCase):
         self.assertEqual(self.request("GET", "http://example.invalid/version")[0], 400)
         self.assertEqual(self.request("GET", "/version")[1]["version"], "v0.0.0-agy-mock")
 
+    def raw_request(self, method, path, headers, obj=None):
+        data = None if obj is None else json.dumps(obj).encode("ascii")
+        with contextlib.closing(http.client.HTTPConnection(HOST, self.port, timeout=3)) as client:
+            client.putrequest(method, path, skip_host=True)
+            for name, value in headers:
+                client.putheader(name, value)
+            if data is not None:
+                client.putheader("Content-Length", str(len(data)))
+            client.endheaders(data)
+            response = client.getresponse()
+            self.assertEqual(response.getheader("X-Agy-Fixture"), MARKER)
+            response.read()
+            return response.status
+
+    def test_ambiguous_headers_cannot_change_fixture_state(self):
+        host = ("Host", f"{HOST}:{self.port}")
+        auth = ("Authorization", f"Bearer {FAKE_TOKEN}")
+        baseline = [self.request("GET", p) for p in ("/__qa__/state", "/configs")]
+        for headers in (
+            [host, ("Host", "example.invalid"), auth],
+            [host, host, auth],
+            [host, auth, ("Authorization", "Bearer synthetic-wrong")],
+            [host, auth, auth],
+        ):
+            with self.subTest(headers=[name for name, _ in headers]):
+                self.assertEqual(self.raw_request("PATCH", "/__qa__/config", headers,
+                                                 {"status": False, "current": "beta"}), 400)
+                self.assertEqual([self.request("GET", p) for p in
+                                  ("/__qa__/state", "/configs")], baseline)
+
+    def test_ambiguous_websocket_token_is_refused(self):
+        headers = [
+            ("Host", f"{HOST}:{self.port}"),
+            ("Connection", "Upgrade"), ("Upgrade", "websocket"),
+            ("Sec-WebSocket-Version", "13"),
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ]
+        path = f"/traffic?token={FAKE_TOKEN}"
+        for ambiguous_path, extra in (
+            (path + "&token=", []),
+            (path + f"&token={FAKE_TOKEN}", []),
+            (path, [("Authorization", f"Bearer {FAKE_TOKEN}")]),
+            (path, [("Authorization", "Bearer synthetic-wrong")]),
+        ):
+            with self.subTest(extra=len(extra)):
+                self.assertEqual(self.raw_request("GET", ambiguous_path, headers + extra), 400)
+
     def test_controller_updates_and_refuses_reload_paths(self):
         self.assertEqual(self.request("PATCH", "/configs", {"mode": "global"})[0], 204)
         self.assertEqual(self.request("GET", "/configs")[1]["mode"], "global")

@@ -18,8 +18,9 @@ The foreground server prints a JSON manifest with the allocated loopback
 controller URL, temporary root, config file, baseline SHA-256 and unapplied
 XDG paths. Product status is NOT_TESTED. Use the public fake literal
 agy-clash-fixture-NOT-A-SECRET as the Authorization: Bearer value on HTTP;
-for a WebSocket GET only it can instead be the token query value. Use the
-printed literal loopback origin. Do not supply any real token. There is no
+for a WebSocket GET only it can instead be the token query value. Duplicate
+Host/Authorization headers and ambiguous WebSocket token sources are rejected.
+Use the printed literal loopback origin. Do not supply any real token. There is no
 LAN bind, remote forwarding, or CORS permission.
 
 config.example.json is a seed for this suite only; **do not pass it to
