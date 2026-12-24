@@ -3309,7 +3309,7 @@ pub mod art {
             ("library_hero", "library_hero.jpg"),
             ("library_logo", "logo.png"), ("logo", "logo.png"),
         ]).find_map(|(base, role)| {
-            let suffix = stem.strip_prefix(base)?;
+            let suffix = strip_prefix_ignore_ascii_case(stem, base)?;
             if suffix.is_empty() { return Some((role, false)); }
             let suffix = suffix.strip_prefix('_')?;
             if suffix.eq_ignore_ascii_case("2x") { return Some((role, true)); }
@@ -3397,7 +3397,7 @@ pub mod art {
             return None;
         }
         let mapped: Option<&'static str> = match lower.as_ref() {
-            "schinese" | "sc_schinese" | "sc-schinese" | "chs" => Some("schinese"),
+            "schinese" | "sc_schinese" | "sc-schinese" | "chs" | "chinese" => Some("schinese"),
             "tchinese" | "cht" => Some("tchinese"),
             "english" => Some("english"),
             "russian" => Some("russian"),
@@ -3640,12 +3640,12 @@ pub mod art {
         let query_lang = normalize_language(language).unwrap_or(Cow::Borrowed("default"));
         if !valid_language(&query_lang) { return None; }
         let candidates = preferred_paths(&query_lang, paths, prefer_2x);
-        // If the catalog contains only foreign card variants, do not
-        // request those or lose the known store-asset version on the modern
-        // default card. Keep the legacy fallback's own URL semantics.
+        // If the catalog contains only foreign variants, do not request those
+        // or lose the known store-asset version on the modern default slot.
+        // Keep the legacy fallback's own URL semantics.
         let (first, fallbacks) = match candidates.split_first() {
             Some((&first, fallbacks)) => (first, fallbacks),
-            None if matches!(file, PORTRAIT | "header.jpg") && store_asset_mtime.is_some() => (file, &[][..]),
+            None if SLOTS.contains(&file) && store_asset_mtime.is_some() => (file, &[][..]),
             None => return None,
         };
         let mut url = format!("{ASSETS}/{id}/{first}{ART_QUERY}{query_lang}");
@@ -3833,15 +3833,137 @@ pub mod art {
         push_unique(&mut urls, format!("{CDN}/{id}/{GENERATED_PORTRAIT}"));
         urls
     }
+    /// High bit set by Steam's `shortcuts.vdf` for non-Steam shortcut AppIDs.
+    pub const SHORTCUT_APP_ID_FLAG: AppId = 0x8000_0000;
+
+    /// Return `true` when `id` lies in Steam's bit-31 non-Steam shortcut AppID namespace.
+    pub const fn is_shortcut_app_id(id: AppId) -> bool {
+        (id & SHORTCUT_APP_ID_FLAG) != 0
+    }
+
     pub fn hero(id: AppId) -> String {
         url(id, "library_hero.jpg")
     }
 
     pub fn hero_for_locale(id: AppId, locale: &str) -> String {
-        url_with_locale(id, "library_hero.jpg", Some(locale), false)
+        let selected = url_with_locale(id, "library_hero.jpg", Some(locale), false);
+        if id != 0 && selected.starts_with(ASSETS) && !selected.contains(ART_QUERY) {
+            // Keep a default same-slot fallback if a remembered direct Hero path 404s.
+            format!("{selected}{ART_QUERY}default")
+        } else {
+            selected
+        }
     }
+
     pub fn logo(id: AppId) -> String {
         url(id, "logo.png")
+    }
+
+    pub fn logo_for_locale(id: AppId, locale: &str, prefer_2x: bool) -> String {
+        let selected = url_with_locale(id, "logo.png", Some(locale), prefer_2x);
+        if id != 0 && selected.starts_with(CDN) {
+            format!("{ASSETS}/{id}/logo.png{ART_QUERY}default")
+        } else if id != 0 && selected.starts_with(ASSETS) && !selected.contains(ART_QUERY) {
+            format!("{selected}{ART_QUERY}default")
+        } else {
+            selected
+        }
+    }
+
+    /// Deduplicated Hero URL fallback chain for an app (never includes `library_hero_blur`
+    /// or non-Hero slots; returns empty for `AppId(0)`).
+    pub fn hero_candidates(id: AppId, locale: &str) -> Vec<String> {
+        if id == 0 {
+            return Vec::new();
+        }
+        let push_unique = |out: &mut Vec<String>, candidate: String| {
+            if !out.contains(&candidate) {
+                out.push(candidate);
+            }
+        };
+        let has_catalog = PATHS.read().ok().is_some_and(|map| {
+            map.as_ref().is_some_and(|m| m.contains_key(&(id, "library_hero.jpg")))
+        });
+        if has_catalog {
+            let request = hero_for_locale(id, locale);
+            if let Some((_, raw_urls)) = candidate_urls_with_slot(&request) {
+                return raw_urls;
+            }
+        }
+        let mut urls = Vec::with_capacity(4);
+        if let Some(lang) = normalize_language(locale).as_deref()
+            && lang != "english"
+            && lang != "default"
+            && is_known_steam_language(lang)
+        {
+            push_unique(&mut urls, format!("{ASSETS}/{id}/library_hero_{lang}.jpg"));
+        }
+        push_unique(&mut urls, format!("{ASSETS}/{id}/library_hero.jpg"));
+        push_unique(&mut urls, format!("{CDN}/{id}/library_hero.jpg"));
+        urls
+    }
+
+    /// Deduplicated Logo URL fallback chain for an app (tries PICS localized/2x paths,
+    /// modern `logo.png` and `library_logo.png`, then legacy CDN `logo.png`;
+    /// returns empty for `AppId(0)`).
+    pub fn logo_candidates(id: AppId, locale: &str, prefer_2x: bool) -> Vec<String> {
+        if id == 0 {
+            return Vec::new();
+        }
+        let push_unique = |out: &mut Vec<String>, candidate: String| {
+            if !out.contains(&candidate) {
+                out.push(candidate);
+            }
+        };
+        let known_catalog = PATHS.read().ok().and_then(|map| {
+            let entry = map.as_ref()?.get(&(id, "logo.png"))?;
+            let mtime = match entry {
+                SlotPaths::Direct(_) => None,
+                SlotPaths::Localized { store_asset_mtime, .. } => *store_asset_mtime,
+            };
+            Some(mtime)
+        });
+        if let Some(mtime) = known_catalog {
+            let request = logo_for_locale(id, locale, prefer_2x);
+            if let Some((_, raw_urls)) = candidate_urls_with_slot(&request) {
+                let mut out = Vec::with_capacity(raw_urls.len() + 1);
+                let alt_logo = match mtime {
+                    Some(ts) => format!("{ASSETS}/{id}/library_logo.png?t={ts}"),
+                    None => format!("{ASSETS}/{id}/library_logo.png"),
+                };
+                let cdn_default = format!("{CDN}/{id}/logo.png");
+                let mut inserted_alt = false;
+                for url in raw_urls {
+                    if !inserted_alt && url == cdn_default {
+                        push_unique(&mut out, alt_logo.clone());
+                        inserted_alt = true;
+                    }
+                    push_unique(&mut out, url);
+                }
+                if !inserted_alt {
+                    push_unique(&mut out, alt_logo);
+                }
+                return out;
+            }
+        }
+        let mut urls = Vec::with_capacity(6);
+        if let Some(lang) = normalize_language(locale).as_deref()
+            && lang != "english"
+            && lang != "default"
+            && is_known_steam_language(lang)
+        {
+            if prefer_2x {
+                push_unique(&mut urls, format!("{ASSETS}/{id}/logo_{lang}_2x.png"));
+            }
+            push_unique(&mut urls, format!("{ASSETS}/{id}/logo_{lang}.png"));
+        }
+        if prefer_2x {
+            push_unique(&mut urls, format!("{ASSETS}/{id}/logo_2x.png"));
+        }
+        push_unique(&mut urls, format!("{ASSETS}/{id}/logo.png"));
+        push_unique(&mut urls, format!("{ASSETS}/{id}/library_logo.png"));
+        push_unique(&mut urls, format!("{CDN}/{id}/logo.png"));
+        urls
     }
     pub fn icon(id: AppId, hash: &str) -> String {
         format!("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/{id}/{hash}.jpg")
@@ -4373,6 +4495,122 @@ pub mod art {
                 format!("{CDN}/{id}/{PORTRAIT}"),
                 portrait_fallback(id),
                 format!("{CDN}/{id}/{GENERATED_PORTRAIT}"),
+            ]);
+        }
+
+        #[test]
+        fn w93_tb0_obscure_and_non_steam_cover_hero_logo_fallback_completeness() {
+            // 1. Non-Steam shortcut ID classification & AppId(0) zero-URL safety.
+            assert!(!is_shortcut_app_id(0));
+            assert!(!is_shortcut_app_id(553420));
+            assert!(!is_shortcut_app_id(0x7FFF_FFFF));
+            assert!(is_shortcut_app_id(0x8000_0000));
+            assert!(is_shortcut_app_id(0x8000_2101));
+            assert!(portrait_candidates(0, "zh-CN", true).is_empty());
+            assert!(hero_candidates(0, "zh-CN").is_empty());
+            assert!(logo_candidates(0, "zh-CN", true).is_empty());
+
+            // 2. Older/obscure Windows-authored capitalized stems resolve cleanly;
+            // capitalized blur variants remain strictly rejected.
+            assert_eq!(slot("Library_600x900_SChinese.JPG"), PORTRAIT);
+            assert_eq!(slot("Library_Capsule_2X_SChinese.WEBP"), PORTRAIT);
+            assert_eq!(slot("Library_Hero_SChinese.JPG"), "library_hero.jpg");
+            assert_eq!(slot("Library_Logo_SChinese_2X.PNG"), "logo.png");
+            assert_eq!(slot("Logo_English.PNG"), "logo.png");
+            assert_eq!(slot("Header_SChinese_2X.JPG"), "header.jpg");
+            assert_eq!(catalog_slot("hash/Library_Hero_Blur.JPG"), None);
+            assert_eq!(catalog_slot("hash/Library_Hero_SChinese_Blur.JPG"), None);
+            assert_eq!(normalize_locale("chinese").as_deref(), Some("schinese"));
+            assert_eq!(normalize_locale("Chinese").as_deref(), Some("schinese"));
+
+            // 3. Foreign-only PICS Hero & Logo with `store_asset_mtime` retain modern
+            // versioned `store_item_assets` fallback without leaking foreign art.
+            let id_foreign = 4_012_093_001;
+            let foreign_rows = [
+                CatalogPath {
+                    language: "japanese".into(),
+                    path: "jp/library_hero_japanese.jpg".into(),
+                    double_density: false,
+                    store_asset_mtime: Some(777),
+                },
+                CatalogPath {
+                    language: "french".into(),
+                    path: "fr/logo_french.png".into(),
+                    double_density: false,
+                    store_asset_mtime: Some(777),
+                },
+            ];
+            replace_catalog(std::iter::once((id_foreign, foreign_rows.as_slice())), || "schinese");
+            let hero_req = hero_for_locale(id_foreign, "zh-CN");
+            let logo_req = logo_for_locale(id_foreign, "zh-CN", true);
+            let hero_chain = hero_candidates(id_foreign, "zh-CN");
+            let logo_chain = logo_candidates(id_foreign, "zh-CN", true);
+            replace_catalog(std::iter::once((id_foreign, &[][..])), || "english");
+
+            assert!(hero_req.ends_with("?aurora_art=schinese&t=777"));
+            assert!(logo_req.ends_with("?aurora_art=schinese&t=777"));
+            assert!(hero_chain.iter().all(|u| !u.contains("japanese") && !u.contains("blur")));
+            assert_eq!(hero_chain, vec![
+                format!("{ASSETS}/{id_foreign}/library_hero.jpg?t=777"),
+                format!("{CDN}/{id_foreign}/library_hero.jpg"),
+            ]);
+            assert!(logo_chain.iter().all(|u| !u.contains("french")));
+            assert_eq!(logo_chain, vec![
+                format!("{ASSETS}/{id_foreign}/logo.png?t=777"),
+                format!("{ASSETS}/{id_foreign}/library_logo.png?t=777"),
+                format!("{CDN}/{id_foreign}/logo.png"),
+            ]);
+
+            // 4. Stale remembered direct Hero/Logo paths still fall back through
+            // `store_item_assets` default -> legacy CDN rather than going blank.
+            let id_direct = 4_012_093_002;
+            remember(id_direct, "oldhash/Library_Hero_SChinese.jpg");
+            remember(id_direct, "oldhash/Library_Logo_SChinese_2x.png");
+            let h_direct = hero_candidates(id_direct, "schinese");
+            let l_direct = logo_candidates(id_direct, "schinese", true);
+            replace_catalog(std::iter::once((id_direct, &[][..])), || "english");
+
+            assert_eq!(h_direct, vec![
+                format!("{ASSETS}/{id_direct}/oldhash/Library_Hero_SChinese.jpg"),
+                format!("{ASSETS}/{id_direct}/library_hero.jpg"),
+                format!("{CDN}/{id_direct}/library_hero.jpg"),
+            ]);
+            assert_eq!(l_direct, vec![
+                format!("{ASSETS}/{id_direct}/oldhash/Library_Logo_SChinese_2x.png"),
+                format!("{ASSETS}/{id_direct}/logo.png"),
+                format!("{ASSETS}/{id_direct}/library_logo.png"),
+                format!("{CDN}/{id_direct}/logo.png"),
+            ]);
+
+            // 5. Uncataloged obscure game: full deduplicated localized -> default -> CDN
+            // fallback chains for Hero and Logo (zero cross-slot or blur leakage).
+            let id_obscure = 4_012_093_003;
+            let h_obscure = hero_candidates(id_obscure, "zh-CN");
+            let l_obscure = logo_candidates(id_obscure, "zh-CN", true);
+            assert_eq!(h_obscure, vec![
+                format!("{ASSETS}/{id_obscure}/library_hero_schinese.jpg"),
+                format!("{ASSETS}/{id_obscure}/library_hero.jpg"),
+                format!("{CDN}/{id_obscure}/library_hero.jpg"),
+            ]);
+            assert_eq!(l_obscure, vec![
+                format!("{ASSETS}/{id_obscure}/logo_schinese_2x.png"),
+                format!("{ASSETS}/{id_obscure}/logo_schinese.png"),
+                format!("{ASSETS}/{id_obscure}/logo_2x.png"),
+                format!("{ASSETS}/{id_obscure}/logo.png"),
+                format!("{ASSETS}/{id_obscure}/library_logo.png"),
+                format!("{CDN}/{id_obscure}/logo.png"),
+            ]);
+            assert!(h_obscure.iter().all(|u| !u.contains("blur") && !u.contains("header") && !u.contains("portrait")));
+            assert!(l_obscure.iter().all(|u| !u.contains("hero") && !u.contains("header") && !u.contains("portrait")));
+            // Neutral/English locale never invents broken localized suffixes.
+            assert_eq!(hero_candidates(id_obscure, "en-US"), vec![
+                format!("{ASSETS}/{id_obscure}/library_hero.jpg"),
+                format!("{CDN}/{id_obscure}/library_hero.jpg"),
+            ]);
+            assert_eq!(logo_candidates(id_obscure, "en-US", false), vec![
+                format!("{ASSETS}/{id_obscure}/logo.png"),
+                format!("{ASSETS}/{id_obscure}/library_logo.png"),
+                format!("{CDN}/{id_obscure}/logo.png"),
             ]);
         }
     }

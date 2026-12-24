@@ -1631,7 +1631,7 @@ pub(crate) fn draw_pin_modal(
                 .enumerate()
             {
                 let rect = Rect::from_min_size(
-                    pos2(card.left() + pad + idx as f32 * (half_w + gap), y),
+                    pos2(key_x + idx as f32 * (half_w + gap), y),
                     vec2(half_w, cell_h),
                 );
                 let focused = spec.focused_cell == cell;
@@ -1826,7 +1826,10 @@ pub(crate) mod zoo {
             ZooFieldLayoutKind::Inline => {
                 let w = (BUTTON_MIN_WIDTH_CSS * s).min(inner.width());
                 let h = (BUTTON_HEIGHT_CSS * s).min(inner.height());
-                Rect::from_min_size(pos2(inner.right() - w, inner.center().y - h * 0.5), vec2(w, h))
+                // Official `/zoo/fieldlayouts` & `/zoo/toggles` top-align inline
+                // controls to `card.top + 12 CSS` (`inner.top()`), matching both
+                // 64px single-line cards and 80px wrapped-description cards.
+                Rect::from_min_size(pos2(inner.right() - w, inner.top()), vec2(w, h))
             }
             ZooFieldLayoutKind::Below => {
                 let y = inner.top() + (20.0 + FIELD_BELOW_CHILD_GAP_CSS) * s;
@@ -1944,8 +1947,9 @@ pub(crate) mod zoo {
     pub(crate) const BUTTON_FOCUSED_INK: Color32 = SpPalette::GREYNEUTRAL_6;
     /// Exact `/zoo/buttons` disabled button fill (`#131418 @ opacity 0.40` -> `#1d1f26` on `#23262e`).
     pub(crate) const BUTTON_DISABLED_BG: Color32 = Color32::from_rgba_unmultiplied_const(0x13, 0x14, 0x18, 102);
-    /// Exact `/zoo/buttons` disabled button ink (`#ffffff @ opacity 0.40` -> `#73757a` on `#1d1f26`).
-    pub(crate) const BUTTON_DISABLED_INK: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 102);
+    /// Exact `/zoo/buttons` & `/zoo/dropdowns` disabled button ink (`#7b7d82`,
+    /// measured `(123, 125, 130)` from CSS group `opacity: 0.40` of `#ffffff` over `#23262e`).
+    pub(crate) const BUTTON_DISABLED_INK: Color32 = Color32::from_rgb(0x7b, 0x7d, 0x82);
     /// Unbound muted secondary button fill (`rgba(255,255,255,0.15) @ 0.50` -> `#33363e` on `#23262e`).
     pub(crate) const BUTTON_MUTED_SECONDARY_BG: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 19);
     pub(crate) const BUTTON_MUTED_SECONDARY_INK: Color32 = Color32::from_rgba_unmultiplied_const(0xdc, 0xde, 0xdf, 128);
@@ -2032,14 +2036,31 @@ pub(crate) mod zoo {
             return;
         }
         let pad_x = (BUTTON_PAD_X_CSS * s).min(rect.width() * 0.25);
+        let pad_y = (BUTTON_PAD_Y_CSS * s).min(rect.height() * 0.25);
         let max_w = (rect.width() - pad_x * 2.0).max(1.0);
-        let mut job = LayoutJob::simple(label.to_owned(), w::font(16.0 * s), ink, max_w);
-        job.wrap.max_rows = 1;
+        let line_h = 20.0 * s;
+        let max_rows = if rect.height() >= 52.0 * s {
+            ((rect.height() - pad_y * 2.0) / line_h).floor().max(1.0) as usize
+        } else {
+            1
+        };
+        let mut job = LayoutJob::default();
+        job.halign = egui::Align::Center;
+        job.append(
+            label,
+            0.0,
+            TextFormat {
+                font_id: w::font(16.0 * s),
+                color: ink,
+                line_height: Some(line_h),
+                ..Default::default()
+            },
+        );
+        job.wrap.max_width = max_w;
+        job.wrap.max_rows = max_rows;
         job.wrap.overflow_character = Some('…');
         let galley = p.layout_job(job);
-        let pos = Align2::CENTER_CENTER
-            .anchor_size(rect.center(), galley.size())
-            .min;
+        let pos = pos2(rect.center().x, rect.center().y - galley.size().y * 0.5);
         p.with_clip_rect(rect.intersect(p.clip_rect()))
             .galley(pos, galley, ink);
     }
@@ -2133,6 +2154,9 @@ pub(crate) mod zoo {
         let center = pos2(track.left() + base_r + travel * t, track.center().y);
 
         if state.disabled {
+            // Verified in `tb1d3.zoo.toggles.png`: disabled thumb retains the
+            // same soft radial drop shadow `(35,38,46) -> (31,33,40)`.
+            paint_thumb_soft_shadow(p, center, base_r);
             p.circle_filled(center, base_r, TOGGLE_DISABLED_THUMB_BG);
         } else if state.focused {
             let rx = (TOGGLE_FOCUSED_THUMB_W_CSS * 0.5) * s;
@@ -2360,7 +2384,10 @@ pub(crate) mod zoo {
     pub(crate) const TEXT_INPUT_PAD_Y_CSS: f32 = 10.0;
     /// `rgba(255, 255, 255, 0.10)` -> composites to exact `#313338` over `#1a1c21`.
     pub(crate) const TEXT_INPUT_IDLE_BG: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 26);
-    pub(crate) const TEXT_INPUT_PLACEHOLDER_INK: Color32 = SpPalette::GREYNEUTRAL_11;
+    /// Exact `/zoo/misc` placeholder ink (`#67707b`, measured `(103, 112, 123)` in `tb1d3.zoo.misc.png`).
+    pub(crate) const TEXT_INPUT_PLACEHOLDER_INK: Color32 = SpPalette::GREYNEUTRAL_10;
+    /// Exact `/zoo/misc` caption ink below text input (`#acb2b8`, measured `(172, 178, 184)`).
+    pub(crate) const TEXT_INPUT_CAPTION_INK: Color32 = Color32::from_rgb(0xac, 0xb2, 0xb8);
     pub(crate) const TEXT_INPUT_FOCUSED_BG: Color32 = SpPalette::FOCUS_BG;
     pub(crate) const TEXT_INPUT_FOCUSED_INK: Color32 = SpPalette::FOCUS_INK;
 
@@ -2752,8 +2779,12 @@ pub(crate) mod zoo {
             return;
         }
         let s = primitives::sanitize_scale(scale);
-        let d = tier.size_css() * s;
-        let rect = Rect::from_center_size(center, vec2(d, d));
+        let h = tier.size_css() * s;
+        // Preserve official `/zoo/glyphs` `width: auto` aspect ratio so wide
+        // pills (`Steam`/`QuickAccess`/`Lb`/`Rb`/`Lt`/`Rt`/`Menu`/`View`/`KeyCap`)
+        // expand horizontally while square face glyphs stay 1:1.
+        let w = glyphs::measure_glyph(p, glyph, family, h, s).max(h);
+        let rect = Rect::from_center_size(center, vec2(w, h));
         glyphs::paint_glyph(p, rect, glyph, family, GlyphStyle::FooterLight, s);
     }
 
@@ -4385,7 +4416,7 @@ mod tests {
                 && e.stroke.color == zoo::TOGGLE_FOCUSED_THUMB_BORDER_COLOR
         )));
 
-        // Disabled OFF: `#67707b` track + `#8b929a` thumb + zero shadow circles.
+        // Disabled OFF: `#67707b` track + `#8b929a` thumb + soft shadow rings (verified in `tb1d3.zoo.toggles.png`).
         let mut out_dis = ctx.run_ui(
             egui::RawInput { screen_rect: Some(zoo_viewport()), ..Default::default() },
             |ui| {
@@ -4407,8 +4438,8 @@ mod tests {
             egui::Shape::Circle(c) => Some(*c),
             _ => None,
         }).collect();
-        assert_eq!(dis_circles.len(), 1, "disabled toggle paints zero drop-shadow rings");
-        assert_eq!(dis_circles[0].fill, zoo::TOGGLE_DISABLED_THUMB_BG);
+        assert_eq!(dis_circles.len(), 4, "disabled toggle paints 3 soft shadow rings + thumb");
+        assert_eq!(dis_circles.last().unwrap().fill, zoo::TOGGLE_DISABLED_THUMB_BG);
     }
 
     #[test]
@@ -4840,5 +4871,151 @@ mod tests {
         assert_eq!(px(80, 40), Color32::from_rgb(0x44, 0x46, 0x4d));
         assert_eq!(px(220, 40), Color32::from_rgb(0x1d, 0x1f, 0x26));
         assert_eq!(px(150, 130), Color32::from_rgb(0x31, 0x33, 0x38));
+    }
+
+    #[test]
+    fn w93_zoo_and_pin_modal_final_audit_regressions() {
+        // 1. Wrapped 80px inline field card (`tb1d3.zoo.fieldlayouts.png`) top-aligns
+        // its inline control to `card.top + 12 CSS` rather than drifting downward.
+        let wrapped_card = Rect::from_min_size(pos2(308.5, 268.0), vec2(zoo::CARD_WIDTH_CSS, zoo::CARD_H_WRAPPED_INLINE_CSS));
+        let inline_child = zoo::field_child_rect(wrapped_card, zoo::ZooFieldLayoutKind::Inline, 1.0);
+        assert!((inline_child.top() - 280.0).abs() < 1e-3, "expected y=280.0, got {}", inline_child.top());
+        assert!((inline_child.left() - 1143.5).abs() < 1e-3);
+
+        // 2. Exact pixel-measured inks for disabled buttons/dropdowns (`#7b7d82`)
+        // and text input placeholder (`#67707b`) + caption (`#acb2b8`).
+        assert_eq!(zoo::BUTTON_DISABLED_INK, Color32::from_rgb(0x7b, 0x7d, 0x82));
+        assert_eq!(zoo::TEXT_INPUT_PLACEHOLDER_INK, Color32::from_rgb(0x67, 0x70, 0x7b));
+        assert_eq!(zoo::TEXT_INPUT_CAPTION_INK, Color32::from_rgb(0xac, 0xb2, 0xb8));
+
+        // 3. Multiline 60px `/zoo/modals` button wraps to 2 centered lines without
+        // single-line truncation, while 40px buttons stay single-line.
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let multi_rect = Rect::from_min_size(pos2(1053.5, 150.0), vec2(210.0, zoo::BUTTON_MULTILINE_HEIGHT_CSS));
+        let single_rect = Rect::from_min_size(pos2(320.5, 150.0), vec2(160.0, zoo::BUTTON_HEIGHT_CSS));
+        let mut out_btn = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(zoo_viewport()), ..Default::default() },
+            |ui| {
+                zoo::paint_zoo_button(
+                    ui.painter(),
+                    multi_rect,
+                    "GenericConfirmDialog Dialog",
+                    zoo::ZooButtonState::Idle,
+                    1.0,
+                );
+                zoo::paint_zoo_button(
+                    ui.painter(),
+                    single_rect,
+                    "A very long single line button label that must ellipsize",
+                    zoo::ZooButtonState::Idle,
+                    1.0,
+                );
+            },
+        );
+        out_btn.textures_delta.clear();
+        let btn_shapes = flat_shapes(&out_btn);
+        assert_finite(&btn_shapes);
+        let multi_text = btn_shapes.iter().find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.job.text == "GenericConfirmDialog Dialog" => Some(t),
+            _ => None,
+        }).expect("multiline button text");
+        assert!(multi_text.galley.rows.len() >= 2, "60px button must wrap across 2 rows");
+        assert!(!multi_text.galley.elided, "60px button label must not ellipsize on line 1");
+        let single_text = btn_shapes.iter().find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.job.text.starts_with("A very long single") => Some(t),
+            _ => None,
+        }).expect("single-line button text");
+        assert_eq!(single_text.galley.rows.len(), 1, "40px button stays single-line");
+
+        // 4. Wide `/zoo/glyphs` pills preserve `width: auto` aspect ratio across all
+        // 4 controller families without hardcoding STEAM.
+        for family in [
+            GlyphFamily::SteamDeck,
+            GlyphFamily::Xbox,
+            GlyphFamily::PlayStation,
+            GlyphFamily::Keyboard,
+        ] {
+            let mut out_g = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(zoo_viewport()), ..Default::default() },
+                |ui| {
+                    zoo::paint_zoo_glyph_tier(
+                        ui.painter(),
+                        pos2(200.0, 200.0),
+                        SteamGlyph::Lb,
+                        family,
+                        zoo::ZooGlyphTier::Large,
+                        1.0,
+                    );
+                },
+            );
+            out_g.textures_delta.clear();
+            let g_shapes = flat_shapes(&out_g);
+            assert_finite(&g_shapes);
+            let wide_bg = g_shapes.iter().find_map(|s| match s {
+                egui::Shape::Rect(r) if r.rect.width() > r.rect.height() + 4.0 => Some(r.rect),
+                _ => None,
+            });
+            assert!(wide_bg.is_some(), "wide bumper glyph must keep width > height for {family:?}");
+        }
+
+        // 5. Quick-PIN Backspace/Cancel row aligns flush with Switch Mode, 2x4 grid,
+        // and Confirm CTA (fixes prior 100 CSS px leftward shift on 1280x800 / 1080p).
+        let pin_spec = PinModalViewSpec {
+            purpose: PinModalPurpose::Unlock,
+            confirm_second_stage: false,
+            input_mode: PinInputMode::QuickPin,
+            entered_len: 4,
+            focused_cell: KeypadCell::Cancel,
+            locked_out: false,
+            feedback: None,
+            error_shake_elapsed_secs: None,
+            family: GlyphFamily::Xbox,
+        };
+        for vp in [
+            Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0)),
+            Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0)),
+        ] {
+            let mut out_pin = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(vp), ..Default::default() },
+                |ui| {
+                    let _ = draw_pin_modal(ui, vp, 1.0, true, &pin_spec);
+                },
+            );
+            out_pin.textures_delta.clear();
+            let pin_shapes = flat_shapes(&out_pin);
+            assert_finite(&pin_shapes);
+            let expected_left = vp.center().x - 0.5 * 412.0;
+            let expected_right = vp.center().x + 0.5 * 412.0;
+            // Cancel is focused -> FOCUS_BG fill; its right edge must align flush with Confirm CTA.
+            let cancel_rect = pin_shapes.iter().find_map(|s| match s {
+                egui::Shape::Rect(r)
+                    if r.fill == SpPalette::FOCUS_BG
+                        && (r.rect.height() - 52.0).abs() < 0.5
+                        && (r.rect.width() - 202.0).abs() < 1.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            }).expect("focused Quick-PIN Cancel button");
+            let confirm_rect = pin_shapes.iter().find_map(|s| match s {
+                egui::Shape::Rect(r)
+                    if r.fill == zoo::BUTTON_IDLE_BG
+                        && (r.rect.height() - 52.0).abs() < 0.5
+                        && (r.rect.width() - 412.0).abs() < 1.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            }).expect("Quick-PIN Confirm button");
+            assert!((confirm_rect.left() - expected_left).abs() < 0.5);
+            assert!((confirm_rect.right() - expected_right).abs() < 0.5);
+            assert!(
+                (cancel_rect.right() - confirm_rect.right()).abs() < 0.5,
+                "Quick-PIN Cancel right {} must align with Confirm right {}",
+                cancel_rect.right(),
+                confirm_rect.right()
+            );
+        }
     }
 }
