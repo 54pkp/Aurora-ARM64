@@ -4541,7 +4541,7 @@ fn slim_rows_frame(
     let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 1024.0));
     let area = Rect::from_min_size(pos2(32.0, 24.0), vec2(width, 900.0));
     let raw = egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() };
-    let _ = ctx.run_ui(raw, |ui| {
+    let mut full = ctx.run_ui(raw, |ui| {
         let mut actions = Vec::new();
         let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
             view, pad: 24.0, now: 1.0, x: false, y: false, lt: false, rt: false,
@@ -4552,6 +4552,7 @@ fn slim_rows_frame(
         assert!(out.picked.is_none() && out.picked_step.is_none() && actions.is_empty());
         bp.focus.end(&[], nav_id(bp.settings.section));
     });
+    full.textures_delta.clear();
 }
 
 #[test]
@@ -4602,8 +4603,8 @@ fn settings_extracted_row_renderer_keeps_wrapped_info_and_toggle_bounds_identica
                         let ctrl = steam_settings_control_scale(1.0, true);
                         let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 44.0));
                         let room = steam_skin_settings::settings_toggle_geometry(bounds, ctrl, true).label.width().max(1.0);
-                        let toggle_h = steam_field_height(measure("Setting", w::font(16.0), room, 2),
-                            measure(NOTE, w::font(12.0), room, 3), true, 1.0);
+                        let toggle_h = steam_field_height(measure("Setting", w::font(16.0 * ctrl), room, 2),
+                            measure(NOTE, w::font(12.0 * ctrl), room, 3), true, 1.0);
                         (info_h, toggle_h, SettingsPageLayout::steam_settings_card_gap(1.0))
                     } else {
                         let left = measure("Details", w::font_semibold(21.0), (width * 0.54 - 24.0).max(60.0), 2);

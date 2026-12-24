@@ -3283,10 +3283,24 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         };
+        let enter_up = || Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
         let bs_down = || Event::Key {
             key: Key::Backspace,
             physical_key: None,
             pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let bs_up = || Event::Key {
+            key: Key::Backspace,
+            physical_key: None,
+            pressed: false,
             repeat: false,
             modifiers: Modifiers::NONE,
         };
@@ -3378,7 +3392,11 @@ mod tests {
                 screen,
                 3.0,
                 vec![Press::Rt],
-                vec![Event::Ime(ImeEvent::Preedit { text: "qa".into(), active_range_chars: None }), enter_down()],
+                vec![
+                    Event::Ime(ImeEvent::Preedit { text: "qa".into(), active_range_chars: None }),
+                    enter_down(),
+                    enter_up(),
+                ],
             );
             assert_eq!(ed.draft, "测试");
             assert!(!ed.closed);
@@ -3388,28 +3406,36 @@ mod tests {
                 screen,
                 3.2,
                 vec![Press::Rt],
-                vec![Event::Ime(ImeEvent::Commit("qax".into())), enter_down()],
+                vec![Event::Ime(ImeEvent::Commit("qax".into())), enter_down(), enter_up()],
             );
             assert_eq!(ed.draft, "测试qax");
             assert!(!ed.closed);
             // Physical Backspace fixes typo without submitting on same frame.
-            let _ = g11_frame_with_events(&ctx, &mut ed, screen, 3.4, vec![Press::Rt], vec![bs_down(), enter_down()]);
+            let _ = g11_frame_with_events(
+                &ctx,
+                &mut ed,
+                screen,
+                3.4,
+                vec![Press::Rt],
+                vec![bs_down(), bs_up(), enter_down(), enter_up()],
+            );
             assert_eq!(ed.draft, "测试qa");
             assert!(!ed.closed);
-            // Oversized commit leaves draft intact.
+            // Oversized commit leaves draft intact across both Steamworks char_max and manual MAX_CHARS.
+            let oversized = "x".repeat(ed.effective_max_chars() + 1);
             let _ = g11_frame_with_events(
                 &ctx,
                 &mut ed,
                 screen,
                 3.6,
                 vec![],
-                vec![Event::Ime(ImeEvent::Commit("12345678901234567890".into()))],
+                vec![Event::Ime(ImeEvent::Commit(oversized))],
             );
             assert!(ed.too_long && ed.draft == "测试qa");
             // Clear too_long via valid edit, then confirm cleanly on next frame.
             let _ = g11_frame_with_events(&ctx, &mut ed, screen, 3.8, vec![], vec![Event::Text("1".into())]);
             assert!(!ed.too_long && ed.draft == "测试qa1");
-            let _ = g11_frame_with_events(&ctx, &mut ed, screen, 4.0, vec![], vec![enter_down()]);
+            let _ = g11_frame_with_events(&ctx, &mut ed, screen, 4.0, vec![], vec![enter_down(), enter_up()]);
             assert!(ed.closed);
             let sub = ed.take_submission().expect("single terminal submission");
             match route {
@@ -3463,6 +3489,13 @@ mod tests {
             key: Key::Enter,
             physical_key: None,
             pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let enter_up = || Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: false,
             repeat: false,
             modifiers: Modifiers::NONE,
         };
@@ -3544,6 +3577,7 @@ mod tests {
                         vec![
                             Event::Ime(ImeEvent::Preedit { text: "z".into(), active_range_chars: None }),
                             enter_down(),
+                            enter_up(),
                         ],
                     );
                     assert!(ed.closed && ed.label().is_none() && ed.draft.is_empty() && !ed.osk.composing());
@@ -3577,7 +3611,14 @@ mod tests {
                         }
                     }
                     // No late replay after dismissal.
-                    let _ = g11_frame_with_events(&ctx, &mut ed, screen, 2.8, vec![Press::Rt, Press::B], vec![enter_down()]);
+                    let _ = g11_frame_with_events(
+                        &ctx,
+                        &mut ed,
+                        screen,
+                        2.8,
+                        vec![Press::Rt, Press::B],
+                        vec![enter_down(), enter_up()],
+                    );
                     assert!(ed.take_submission().is_none() && ed.cancel_steamworks_reply().is_none());
                 }
             }
