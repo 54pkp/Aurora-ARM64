@@ -68,9 +68,6 @@ fn paint_controller_layout_shell_diagnostic(p: &Painter, screen: Rect, scale: f3
         SpPalette::GREYNEUTRAL_11, SpPalette::GREYNEUTRAL_12,
     );
 }
-#[path = "../../../apps/desktop/src/bigpicture/steam_ui/osk_extra_paint.rs"]
-mod osk_extra_paint;
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scene {
     GameMenuRowDiagnostic,
