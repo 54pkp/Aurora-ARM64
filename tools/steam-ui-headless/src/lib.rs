@@ -143,6 +143,9 @@ impl RenderOnly {
         scene: Option<Scene>,
         viewport: Option<&CaptureViewport>,
     ) -> Result<(), &'static str> {
+        if scene == Some(Scene::GameMenuRowDiagnostic) {
+            return Err("Gear row diagnostic requires synthetic input; not a parity scene");
+        }
         if scene == Some(Scene::SettingsInternetPeer)
             && !viewport.is_some_and(|v| v.internet_peer.is_some())
         {

@@ -1,0 +1,100 @@
+//! The Gear command-list row surface shared by the live menu and render-only diagnostics.
+//! Focus registration, capability checks, translated labels and commands stay with the live host.
+
+use egui::{Color32, CornerRadius, Painter, Rect, Stroke, pos2, vec2};
+
+use super::SpPalette;
+
+#[derive(Clone, Copy)]
+pub(super) enum GearRowTone {
+    Normal,
+    ReadOnly,
+    Destructive,
+    Primary,
+}
+
+fn face_colors(tone: GearRowTone, focused: bool, glow: f32) -> (Color32, Color32) {
+    use GearRowTone::*;
+    let surface = match (tone, focused) {
+        (Primary, true) => Color32::from_rgb(89, 191, 64),
+        (Primary, false) => Color32::from_rgb(63, 140, 49),
+        (Destructive, true) => SpPalette::DESTRUCTIVE_RED,
+        (_, true) => SpPalette::FOCUS_BG,
+        (_, false) if glow > 0.01 => SpPalette::GREYNEUTRAL_7.gamma_multiply(glow.clamp(0.0, 1.0)),
+        _ => Color32::TRANSPARENT,
+    };
+    let ink = match (tone, focused) {
+        (Primary, _) => Color32::WHITE,
+        (Destructive, true) => SpPalette::HIGH_EMPHASIS,
+        (_, true) => SpPalette::FOCUS_INK,
+        (Destructive, false) => SpPalette::DESTRUCTIVE_RED,
+        (ReadOnly, false) => SpPalette::GREYNEUTRAL_11,
+        (Normal, false) => SpPalette::GREYNEUTRAL_12,
+    };
+    (surface, ink)
+}
+
+pub(super) fn paint_gear_row_face(
+    p: &Painter,
+    rect: Rect,
+    tone: GearRowTone,
+    focused: bool,
+    glow: f32,
+) -> Color32 {
+    let (surface, ink) = face_colors(tone, focused, glow);
+    if surface != Color32::TRANSPARENT {
+        p.rect_filled(rect, CornerRadius::ZERO, surface);
+    }
+    ink
+}
+
+pub(super) fn paint_gear_context_chevron(p: &Painter, cell: Rect, s: f32) {
+    let at = pos2(cell.right() - 13.0 * s, cell.center().y);
+    p.line(
+        vec![
+            at + vec2(-2.0 * s, -4.0 * s),
+            at + vec2(2.0 * s, 0.0),
+            at + vec2(-2.0 * s, 4.0 * s),
+        ],
+        Stroke::new((1.4 * s).max(1.0), SpPalette::GREYNEUTRAL_11),
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn gear_row_face_keeps_focus_hover_and_readonly_colors_distinct() {
+    use GearRowTone::*;
+    assert_eq!(
+        face_colors(Normal, true, 0.5),
+        (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
+    );
+    assert_eq!(
+        face_colors(ReadOnly, true, 0.0),
+        (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
+    );
+    assert_eq!(
+        face_colors(ReadOnly, false, 0.0),
+        (Color32::TRANSPARENT, SpPalette::GREYNEUTRAL_11)
+    );
+    assert_eq!(
+        face_colors(Destructive, true, 1.0),
+        (SpPalette::DESTRUCTIVE_RED, SpPalette::HIGH_EMPHASIS)
+    );
+    assert_eq!(
+        face_colors(Destructive, false, 0.0),
+        (Color32::TRANSPARENT, SpPalette::DESTRUCTIVE_RED)
+    );
+    assert_eq!(
+        face_colors(Primary, true, 0.0),
+        (Color32::from_rgb(89, 191, 64), Color32::WHITE)
+    );
+    assert_eq!(
+        face_colors(Primary, false, 1.0),
+        (Color32::from_rgb(63, 140, 49), Color32::WHITE)
+    );
+    assert_eq!(
+        face_colors(Normal, false, 0.5).0,
+        SpPalette::GREYNEUTRAL_7.gamma_multiply(0.5)
+    );
+    assert_eq!(face_colors(Normal, false, 2.0).0, SpPalette::GREYNEUTRAL_7);
+}

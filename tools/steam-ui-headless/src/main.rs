@@ -78,6 +78,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         args.pop();
     }
     if args.len() == 1 && args[0] == "--list-scenes" {
+        println!("{}", Scene::GameMenuRowDiagnostic.name());
         for scene in Scene::ALL {
             println!("{}", scene.name());
         }

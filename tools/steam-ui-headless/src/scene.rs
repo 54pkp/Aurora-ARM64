@@ -24,6 +24,8 @@ pub(crate) mod library_backplate_paint;
 mod library_material_paint;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/main_menu_row_paint.rs"]
 mod main_menu_row_paint;
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/game_menu_row_paint.rs"]
+mod game_menu_row_paint;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/gap5_geometry.rs"]
 mod gap5_geometry;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/gap15_rules.rs"]
@@ -43,6 +45,7 @@ mod osk_wash_paint;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scene {
+    GameMenuRowDiagnostic,
     HomeChrome,
     HomeHeader,
     HomeFooter,
@@ -99,11 +102,13 @@ impl Scene {
             Some(Self::SettingsDisplayColorEntry)
         } else {
             Self::ALL.into_iter().find(|scene| scene.name() == name)
+                .or_else(|| (name == Self::GameMenuRowDiagnostic.name()).then_some(Self::GameMenuRowDiagnostic))
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::GameMenuRowDiagnostic => "game-menu-row-diagnostic",
             Self::HomeChrome => "home-chrome",
             Self::HomeHeader => "home-header",
             Self::HomeFooter => "home-footer",
@@ -167,6 +172,10 @@ impl Scene {
                 entry.paint(p, screen, language);
             }
             return; // narrow ROI only, not complete Display or /colorsettings
+        }
+        if self == Self::GameMenuRowDiagnostic {
+            paint_game_menu_row_diagnostic(p, screen, canvas);
+            return;
         }
         let FixturePresentation {
             home_focus, home_captured_slots, home_news_banner, home_glow,
@@ -441,6 +450,44 @@ impl Scene {
             );
         }
     }
+}
+
+// Synthetic rectangles and states only, not a captured Gear route or parity scene.
+fn paint_game_menu_row_diagnostic(p: &Painter, screen: Rect, canvas: CaptureCanvas) {
+    use game_menu_row_paint::{GearRowTone, paint_gear_context_chevron, paint_gear_row_face};
+    let x = screen.center().x - canvas.logical(240.0);
+    let y = screen.top() + canvas.logical(300.0);
+    let row = |i: f32| {
+        Rect::from_min_size(
+            pos2(x, y + canvas.logical(96.0 * i)),
+            vec2(canvas.logical(480.0), canvas.logical(80.0)),
+        )
+    };
+    let clip = Rect::from_min_max(screen.min, pos2(x + canvas.logical(432.0), screen.bottom()));
+    paint_gear_row_face(&p.with_clip_rect(clip), row(0.0), GearRowTone::Normal, true, 0.0);
+    paint_gear_row_face(p, row(1.0), GearRowTone::Destructive, true, 0.0);
+    paint_gear_row_face(p, row(2.0), GearRowTone::Primary, false, 0.0);
+    paint_gear_row_face(p, row(3.0), GearRowTone::ReadOnly, false, 0.0);
+    paint_gear_context_chevron(p, row(3.0), canvas.logical(1.0));
+}
+
+#[cfg(test)]
+#[test]
+fn shared_gear_row_diagnostic_draws_states_and_respects_clip_without_entering_batch() {
+    let scene = Scene::GameMenuRowDiagnostic;
+    assert_eq!(Scene::from_name(scene.name()), Some(scene));
+    assert!(!Scene::ALL.contains(&scene));
+    let gate = crate::RenderOnly::from_flag(Some(std::ffi::OsStr::new("1"))).unwrap();
+    assert!(gate.validate_fixture_request(Some(scene), None).is_err());
+    let frame = gate.capture(scene).unwrap();
+    let pixel = |x: usize, y: usize| &frame.rgba[(y * 1920 + x) * 4..][..4];
+    let clear = [14, 20, 27, 255];
+    assert_eq!(pixel(730, 310), SpPalette::FOCUS_BG.to_array());
+    assert_eq!(pixel(1170, 310), clear);
+    assert_eq!(pixel(730, 405), SpPalette::DESTRUCTIVE_RED.to_array());
+    assert_eq!(pixel(730, 500), [63, 140, 49, 255]);
+    assert_eq!(pixel(730, 600), clear);
+    assert!((1181..1194).any(|x| (623..634).any(|y| pixel(x, y) != clear)));
 }
 
 /// Only measured Settings uses this redaction. The synthetic smoke and other

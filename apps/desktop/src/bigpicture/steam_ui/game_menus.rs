@@ -33,6 +33,10 @@ use properties_rail_profile::{RailProfile, WideBody};
 use super::chrome;
 use super::primitives::{self, SpButtonKind, SpDropdownOutcome};
 
+#[path = "game_menu_row_paint.rs"]
+mod game_menu_row_paint;
+use game_menu_row_paint::{GearRowTone, paint_gear_context_chevron, paint_gear_row_face};
+
 #[path = "general_fold.rs"]
 mod general_fold;
 
@@ -884,12 +888,6 @@ fn gear_manage_side_layout(
     Some((parent, Rect::from_min_size(pos2(parent.right(), child_top), vec2(list.width, child_h))))
 }
 
-fn paint_gear_context_chevron(p: &egui::Painter, cell: Rect, s: f32) {
-    let at = pos2(cell.right() - 13.0 * s, cell.center().y);
-    p.line(vec![at + vec2(-2.0 * s, -4.0 * s), at + vec2(2.0 * s, 0.0),
-        at + vec2(-2.0 * s, 4.0 * s)], Stroke::new((1.4 * s).max(1.0), SpPalette::GREYNEUTRAL_11));
-}
-
 fn paint_gear_manage_parent(
     ui: &Ui, bounds: Rect, rect: Rect, rows: &[GearMenuRowSpec], list: super::modals::FlatContextList, s: f32,
 ) {
@@ -1185,38 +1183,16 @@ pub(crate) fn draw_gear_menu(
         }
 
         let p = body_ui.painter();
-        let readonly_row = row.key == "steam_collection_readonly";
-        let primary = gap6_root && row.key == "play_ready";
-        let bg = if primary {
-            if hit.focused { Color32::from_rgb(89,191,64) } else { Color32::from_rgb(63,140,49) }
-        } else if hit.focused {
-            if row.danger && !flat {
-                SpPalette::DESTRUCTIVE_RED
-            } else {
-                SpPalette::FOCUS_BG
-            }
-        } else if hit.glow > 0.01 {
-            SpPalette::GREYNEUTRAL_7.gamma_multiply(hit.glow.clamp(0.0, 1.0))
-        } else {
-            Color32::TRANSPARENT
-        };
-        if bg != Color32::TRANSPARENT {
-            p.rect_filled(rect, CornerRadius::ZERO, bg);
-        }
-
-        let ink = if primary { Color32::WHITE } else if hit.focused {
-            if row.danger && !flat {
-                SpPalette::HIGH_EMPHASIS
-            } else {
-                SpPalette::FOCUS_INK
-            }
+        let tone = if gap6_root && row.key == "play_ready" {
+            GearRowTone::Primary
         } else if row.danger && !flat {
-            SpPalette::DESTRUCTIVE_RED
-        } else if readonly_row {
-            SpPalette::GREYNEUTRAL_11
+            GearRowTone::Destructive
+        } else if row.key == "steam_collection_readonly" {
+            GearRowTone::ReadOnly
         } else {
-            SpPalette::GREYNEUTRAL_12
+            GearRowTone::Normal
         };
+        let ink = paint_gear_row_face(p, rect, tone, hit.focused, hit.glow);
 
         let cy = rect.center().y;
         let mut text_x = rect.left() + pad_x;
