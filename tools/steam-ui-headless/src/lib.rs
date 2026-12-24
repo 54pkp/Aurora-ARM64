@@ -1243,6 +1243,28 @@ mod tests {
         );
     }
     #[test]
+    fn r54_home_bound_hero_uses_shared_full_stage_for_all_focus_indices() {
+        let gate = RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap();
+        for focused in 0..fixture::COVER_COUNT {
+            let hero_color = Color32::from_rgb(40 + focused as u8 * 20, 60, 200);
+            let textures: Vec<_> = (0..=fixture::HOME_FOCUS_HEADER_INDEX)
+                .map(|i| {
+                    let (size, color) = if i == fixture::HOME_HERO_INDEX {
+                        ([32, 10], hero_color)
+                    } else {
+                        ([2, 3], Color32::from_rgb(120, 80, 40))
+                    };
+                    FixtureTexture(TexturePixels { size, pixels: vec![color; size[0] * size[1]] })
+                }).collect();
+            let frame = gate.capture_inner(Scene::HomeRecentsTextured, None, &textures,
+                fixture::FixturePresentation { home_focus: Some(focused), ..Default::default() }).unwrap();
+            for x in [20, 960, 1899] {
+                assert_eq!(pixel(&frame.rgba, x, 400), hero_color.to_array(), "focus={focused}, x={x}");
+            }
+        }
+    }
+
+    #[test]
     fn shared_body_scenes_draw_real_texture_slots_and_menu_focus() {
         let gate = RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap();
         let art = (0..23)
@@ -1261,8 +1283,9 @@ mod tests {
 
         // The second bound Library row reaches the rasterizer (slot 10 + 6).
         assert_eq!(pixel(&library.rgba, 170, 780), [144, 70, 140, 255]);
-        // Hero is a real texture, not an untextured box or baked screenshot.
-        assert_ne!(pixel(&home.rgba, 1300, 170), CLEAR);
+        // An unbound mixed fixture must not show Detail art as Home wallpaper.
+        let plain = gate.capture_inner(Scene::HomeRecents, None, &[], Default::default()).unwrap();
+        assert_eq!(pixel(&home.rgba, 1300, 170), pixel(&plain.rgba, 1300, 170));
         assert_eq!(pixel(&detail.rgba, 1300, 170), [63, 70, 140, 255]);
         // The menu's production selected-row ink and body clip are drawn.
         assert_ne!(pixel(&menu.rgba, 65, 280), pixel(&home.rgba, 65, 280));

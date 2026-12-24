@@ -1,7 +1,7 @@
 //! Resolve only preloaded fixture textures; all reusable body visual rules come
 //! from the same production modules as Home, Library, Detail and Main Menu.
 use super::{
-    detail_body_paint, gap5_geometry, gap15_rules, glyphs::SteamGlyph, home_hero_paint, icons,
+    detail_body_paint, gap5_geometry, gap15_rules, glyphs::SteamGlyph, icons,
     image_cover, library_backplate_paint, main_menu_row_paint, paint, paint::GlyphFamily,
     primitives, tab_band_paint,
 };
@@ -16,49 +16,9 @@ use egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, load::SizedTexture, pos
 const BOUND_HOME_HERO: usize = fixture::LOGO_INDEX + 1;
 const BOUND_LIBRARY_START: usize = BOUND_HOME_HERO + 1;
 const BOUND_LIBRARY_COUNT: usize = 12;
-const BOUND_HOME_HEADER: usize = BOUND_LIBRARY_START + BOUND_LIBRARY_COUNT;
-
-pub(super) fn home_featured_index(textures: &[FixtureTexture]) -> usize {
-    if textures.get(BOUND_HOME_HEADER).is_some() {
-        BOUND_HOME_HEADER
-    } else {
-        home_hero_index(textures)
-    }
-}
-
-fn home_hero_index(textures: &[FixtureTexture]) -> usize {
-    if textures.get(BOUND_HOME_HERO).is_some() {
-        BOUND_HOME_HERO
-    } else {
-        fixture::HERO_INDEX
-    }
-}
-
 fn sized(index: usize, texture: &FixtureTexture) -> SizedTexture {
     let [w, h] = texture.size();
     SizedTexture::new(fixture::id(index), vec2(w as f32, h as f32))
-}
-
-pub(super) fn paint_home_backdrop(
-    p: &Painter,
-    screen: Rect,
-    body: Rect,
-    scale: f32,
-    textures: &[FixtureTexture],
-) {
-    let index = home_hero_index(textures);
-    let Some(texture) = textures.get(index) else {
-        return;
-    };
-    let hero = home_hero_paint::home_hero_bounds(body, screen.top(), scale);
-    let Some(unit) =
-        gap5_geometry::reference_unit(body.width(), body.height(), 1.0, scale, true, false)
-    else {
-        return;
-    };
-    if let Some(mesh) = home_hero_paint::gap5_hero_mesh(sized(index, texture), hero, screen, unit) {
-        p.add(mesh);
-    }
 }
 
 pub(super) fn paint_library(

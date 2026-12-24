@@ -10,6 +10,12 @@ pub(crate) fn big_art_stage_height(viewport_height: f32, css: f32) -> f32 {
     (viewport_height - 50.0 * css).max(0.0)
 }
 
+/// One full-width BigArt stage for both native and render-only Home.
+pub(crate) fn big_art_stage(view: Rect, full_top: f32, viewport_height: f32, css: f32) -> Rect {
+    Rect::from_min_size(pos2(view.left(), full_top),
+        vec2(view.width(), big_art_stage_height(viewport_height, css)))
+}
+
 // TC-5 M06 / TC-6 L02: two independently applied BigArt art opacity
 // ramps are anchored to the stage viewport, not the overscanned image.
 // These are artwork alpha stops, not masks used in the pixel comparison.

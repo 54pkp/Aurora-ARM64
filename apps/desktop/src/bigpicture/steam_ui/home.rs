@@ -600,9 +600,8 @@ fn draw_inner_with_art(
         hit.focused = focused;
     }
 
-    let hero = Rect::from_min_size(
-        pos2(view.left(), full_top),
-        vec2(view.width(), home_big_art_stage_height(ui.ctx().content_rect().height(), s)),
+    let hero = home_scene_paint::big_art_stage(
+        view, full_top, ui.ctx().content_rect().height(), super::chrome::home_css_unit(s),
     );
     // Reserve the layer now but bind the image after the lower Home regions
     // have registered pointer focus too. A tab hover must not paint a stale
@@ -1514,6 +1513,7 @@ fn draw_lower_tabs(
 
 // ---------- Internal Painting Helpers ----------
 
+#[cfg(test)]
 fn home_big_art_stage_height(viewport_height: f32, scale: f32) -> f32 {
     home_scene_paint::big_art_stage_height(
         viewport_height, super::chrome::home_css_unit(primitives::sanitize_scale(scale)))

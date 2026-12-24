@@ -324,7 +324,7 @@ impl Scene {
                 | Self::HomeRecentsTextured
                 | Self::HomeMainMenu
         ) {
-            if let (Self::HomeRecentsTextured, Some(focused)) = (self, home_focus) {
+            if let (Self::HomeRecentsTextured | Self::HomeMainMenu, Some(focused)) = (self, home_focus) {
                 paint_bound_home(p, screen, canvas, textures, focused,
                     home_captured_slots.as_ref(), home_glow);
                 if measured_home {
@@ -344,10 +344,8 @@ impl Scene {
                     }
                 }
             } else {
-                let textured = matches!(self, Self::HomeRecentsTextured | Self::HomeMainMenu);
-                if textured {
-                    real_body::paint_home_backdrop(p, screen, page_body, scale, textures);
-                }
+                // Unbound smoke scenes may show their diagnostic portraits,
+                // never a foreign Detail Hero or invented Home wallpaper.
                 paint_recents_fixture(p, page_body, scale, self, language, textures);
             }
         }
@@ -856,15 +854,20 @@ fn paint_recents_fixture(
             paint_capsule_resting_shadow(&p, shown, cr, s);
             paint_unloaded_capsule_background(&p, shown, cr);
             // Fixture paths drive User texture IDs, never the desktop's live URL loader.
-            if textured && !textures.is_empty() {
-                let index = if textures.len() == 1 {
-                    0
-                } else if card.is_featured_wide {
-                    real_body::home_featured_index(textures)
-                } else {
-                    card.index
-                };
-                image_cover(&p, shown, index, textures[index].size());
+            // One explicit synthetic texture is retained for the smoke test.
+            // Otherwise only same-slot portrait art is available; a wide card
+            // without a bound Header must not crop a Hero or a portrait.
+            let art = if textures.len() == 1 {
+                Some(0)
+            } else if card.is_featured_wide {
+                None
+            } else {
+                Some(card.index)
+            };
+            if let Some((index, texture)) = art.filter(|_| textured)
+                .and_then(|i| textures.get(i).map(|texture| (i, texture)))
+            {
+                image_cover(&p, shown, index, texture.size());
             } else {
                 paint_home_capsule_placeholder(&p, shown, titles[card.index], s);
             }
@@ -915,18 +918,25 @@ fn paint_bound_home(
 ) {
     use crate::fixture::{COVER_COUNT, HOME_FOCUS_HEADER_INDEX, HOME_HERO_INDEX};
 
-    let hero = snapshot_rect(screen, canvas, [-32.0, -32.0, 1446.5, 760.0]);
     let measured = captured_slots.is_some() && canvas.footer_css.is_some();
-    if measured {
-        let s = snapshot_scale(canvas);
-        let stage = Rect::from_min_max(screen.min, pos2(screen.right(),
-            screen.top() + crate::home_scene_paint::big_art_stage_height(screen.height(), s)));
-        let [w, h] = textures[HOME_HERO_INDEX].size();
-        if let Some(mesh) = crate::home_scene_paint::big_art_mesh(
-            crate::fixture::id(HOME_HERO_INDEX), vec2(w as f32, h as f32), hero, stage, screen,
-        ) {
+    let s = snapshot_scale(canvas);
+    let stage = home_hero_paint::home_hero_bounds(screen, s);
+    let hero = if measured {
+        snapshot_rect(screen, canvas, [-32.0, -32.0, 1446.5, 760.0])
+    } else {
+        stage
+    };
+    // All focus indices use the same verified Hero material. Only the exact
+    // measured capture has an independently observed overscan box.
+    if let Some(texture) = textures.get(HOME_HERO_INDEX) {
+        let [w, h] = texture.size();
+        let sized = egui::load::SizedTexture::new(
+            crate::fixture::id(HOME_HERO_INDEX), vec2(w as f32, h as f32));
+        if let Some(mesh) = home_hero_paint::focused_hero_mesh(sized, hero, stage, screen) {
             p.add(mesh);
         }
+    }
+    if measured {
         if let Some(index) = home_glow.filter(|&i| textures.get(i).is_some()) {
             // M03: derived from the standard Header through the 10×30
             // element and its saturate/brightness/blur CSS filter. The
@@ -937,12 +947,6 @@ fn paint_bound_home(
                 crate::home_scene_paint::header_glow_shape(crate::fixture::id(index), card.min, s),
             );
         }
-    } else {
-        image_cover(p, hero, HOME_HERO_INDEX, textures[HOME_HERO_INDEX].size());
-        let fade = snapshot_rect(screen, canvas, [0.0, 120.0, 1353.5, 610.0]);
-        w::gradient(
-            p, fade, Color32::TRANSPARENT, Color32::from_rgb(14, 20, 27), false,
-        );
     }
 
     // Captured positions are valid only for the matching AppID order and focus.
