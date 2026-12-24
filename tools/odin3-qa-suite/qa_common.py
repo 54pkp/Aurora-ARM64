@@ -111,6 +111,99 @@ def _state_bytes(path):
         return data
 
 
+DECKY_MANAGEMENT_ROUTES = (
+    "closed", "catalog_list", "plugin_detail", "zip_picker",
+    "stage_verifying", "stage_review", "stage_applying",
+    "action_review", "action_applying", "grants_list",
+    "grants_review", "store_browser",
+)
+DECKY_STAGE_OPERATIONS = ("install", "upgrade", "rollback", "uninstall")
+_SLUG_RE = re.compile(r"[a-z0-9_]{1,64}")
+
+
+def _nonneg_int(value):
+    return type(value) is int and 0 <= value < 2**31
+
+
+def _safe_loader_version(value):
+    if value is None:
+        return True
+    return (isinstance(value, str) and 0 < len(value) <= 64
+            and "/" not in value and "\\" not in value and ".." not in value
+            and not any(ord(c) < 0x20 or ord(c) == 0x7f for c in value))
+
+
+def parse_decky_management_telemetry(obj):
+    """Validate and project read-only Decky management & Loader health telemetry."""
+    if not isinstance(obj, dict):
+        return None
+    if type(obj.get("open")) is not bool:
+        return None
+    route = obj.get("route")
+    if not isinstance(route, str) or route not in DECKY_MANAGEMENT_ROUTES:
+        return None
+    notice = obj.get("notice")
+    if not isinstance(notice, str) or not _SLUG_RE.fullmatch(notice):
+        return None
+    stage_op = obj.get("stage_operation")
+    if stage_op is not None and (not isinstance(stage_op, str) or stage_op not in DECKY_STAGE_OPERATIONS):
+        return None
+    if (type(obj.get("stage_synced")) is not bool
+            or type(obj.get("pending_upgrade_reconcile")) is not bool):
+        return None
+    refresh_error = obj.get("refresh_error")
+    if refresh_error is not None and (not isinstance(refresh_error, str) or not _SLUG_RE.fullmatch(refresh_error)):
+        return None
+    health = obj.get("loader_health")
+    if not isinstance(health, dict):
+        return None
+    count_keys = (
+        "total_plugins", "enabled_plugins", "disabled_plugins",
+        "hidden_plugins", "inconsistent_count", "quarantined_count",
+    )
+    if (type(health.get("connected")) is not bool
+            or not _safe_loader_version(health.get("loader_version"))
+            or type(health.get("version_supported")) is not bool
+            or type(health.get("backend_health_verified")) is not bool
+            or any(not _nonneg_int(health.get(k)) for k in count_keys)):
+        return None
+    return {
+        "open": obj["open"],
+        "route": route,
+        "notice": notice,
+        "stage_operation": stage_op,
+        "stage_synced": obj["stage_synced"],
+        "pending_upgrade_reconcile": obj["pending_upgrade_reconcile"],
+        "refresh_error": refresh_error,
+        "loader_health": {
+            "connected": health["connected"],
+            "loader_version": health.get("loader_version"),
+            "version_supported": health["version_supported"],
+            "backend_health_verified": health["backend_health_verified"],
+            **{k: health[k] for k in count_keys},
+        },
+    }
+
+
+def read_decky_management_telemetry(path):
+    """Return validated read-only Decky management/Loader health telemetry, or None."""
+    try:
+        raw = _state_bytes(path)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError("linked or invalid QA state path") from exc
+        return None
+    if len(raw) > _STATE_LIMIT or len(raw.splitlines()) > 10:
+        return None
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    return parse_decky_management_telemetry(obj.get("decky_management"))
+
+
 def read_qa_state(path):
     """Return only public UI location fields, or None while the file is incomplete."""
     try:

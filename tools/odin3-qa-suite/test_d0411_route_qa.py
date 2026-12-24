@@ -166,6 +166,73 @@ class NativeEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reviewed candidate"):
             qa.verify(RUN, frames, evidence)
 
+    @staticmethod
+    def telemetry_fixture():
+        def entry(route, notice, *, op=None, connected=True, reconcile=False,
+                  inconsistent=0, quarantined=0, backend_verified=False, synced=False):
+            return {
+                "open": True, "route": route, "notice": notice,
+                "stage_operation": op, "stage_synced": synced,
+                "pending_upgrade_reconcile": reconcile, "refresh_error": None,
+                "loader_health": {
+                    "connected": connected,
+                    "loader_version": "v3.3.1" if connected else None,
+                    "version_supported": connected,
+                    "total_plugins": 2 if connected else 0,
+                    "enabled_plugins": 2 if connected else 0,
+                    "disabled_plugins": 0, "hidden_plugins": 0,
+                    "inconsistent_count": inconsistent,
+                    "quarantined_count": quarantined,
+                    "backend_health_verified": backend_verified,
+                },
+            }
+        return {
+            "baseline": entry("catalog_list", "ready"),
+            "review-cancel": entry("stage_review", "ready", op="upgrade"),
+            "cancelled": entry("plugin_detail", "ready"),
+            "review-confirm": entry("stage_review", "ready", op="upgrade"),
+            "outcome": entry("catalog_list", "disk_restored", connected=False, reconcile=True, quarantined=1),
+            "refreshed": entry("catalog_list", "disk_restored", connected=True, reconcile=True, quarantined=1),
+        }
+
+    def test_management_telemetry_valid_stays_review_ready_not_pass(self):
+        frames, evidence = fixture()
+        evidence["management_telemetry"] = self.telemetry_fixture()
+        result = qa.verify(RUN, frames, evidence)
+        self.assertEqual(result["verdict"], "REVIEW_READY")
+        self.assertFalse(result["pass"])
+
+    def test_management_telemetry_rejects_false_backend_health_and_inconsistency(self):
+        cases = (
+            ("refreshed", {"loader_health": {"backend_health_verified": True}}, "backend_health_verified"),
+            ("refreshed", {"loader_health": {"inconsistent_count": 1}}, "clean read-only Loader"),
+            ("baseline", {"route": "plugin_detail"}, "baseline management telemetry"),
+            ("review-cancel", {"stage_operation": "rollback"}, "review-cancel telemetry"),
+            ("cancelled", {"pending_upgrade_reconcile": True}, "cancelled management telemetry"),
+            ("outcome", {"notice": "backend_unknown"}, "outcome management telemetry"),
+        )
+        for phase, patch_dict, expected_text in cases:
+            with self.subTest(phase=phase, patch=patch_dict):
+                frames, evidence = fixture()
+                tel = self.telemetry_fixture()
+                for key, val in patch_dict.items():
+                    if key == "loader_health":
+                        tel[phase]["loader_health"].update(val)
+                    else:
+                        tel[phase][key] = val
+                evidence["management_telemetry"] = tel
+                result = qa.verify(RUN, frames, evidence)
+                self.assertEqual(result["verdict"], "NO_GO")
+                self.assertTrue(any(expected_text in p for p in result["problems"]), result["problems"])
+
+    def test_management_telemetry_malformed_is_unknown(self):
+        frames, evidence = fixture()
+        tel = self.telemetry_fixture()
+        del tel["refreshed"]
+        evidence["management_telemetry"] = tel
+        with self.assertRaisesRegex(ValueError, "management_telemetry"):
+            qa.verify(RUN, frames, evidence)
+
 
 if __name__ == "__main__":
     unittest.main()

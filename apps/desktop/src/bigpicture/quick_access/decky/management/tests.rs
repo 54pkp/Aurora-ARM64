@@ -832,6 +832,9 @@ fn d0411_draw_stage_route_for_owner(
                     let root = fs::canonicalize(fixture.home.path()).unwrap();
                     page.open_upgrade_picker(|mode| Some(ZipPicker::open_at(mode, root)))
                 }
+                Some(controls::Intent::Rollback) => {
+                    page.trigger_stage_rollback(&rt, ctx.clone(), backend.clone())
+                }
                 _ => None,
             }
         };
@@ -1749,4 +1752,350 @@ async fn d0411_isolated_stage_never_falls_back_when_configuration_is_missing() {
     assert!(page.stage_pending.is_none());
     assert_eq!(fixture.lifecycle().load_state().unwrap().plugins[&fixture.name].active, fixture.previous);
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn d0411_real_management_route_select_cancel_reselect_confirm_and_telemetry() {
+    let name = "D0411 Fixture Full Route Telemetry";
+    let fixture = D0411Fixture::new(name, D0411Reply::AckOnly);
+    let before = fixture.prewrite_evidence();
+    let ctx = d0411_ui_context();
+    let backend = StageBackend::Isolated(Some(fixture.clone()));
+    let mut page = Management::default();
+
+    let closed = page.qa_telemetry();
+    assert!(!closed.open && closed.route == ManagementRouteStage::Closed);
+    assert!(!closed.loader_health.connected && !closed.loader_health.backend_health_verified);
+
+    // 1. Open -> Select -> Update -> ZIP Picker -> StageVerifying -> StageReview.
+    d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
+    let rev_cancel = page.qa_telemetry();
+    assert!(rev_cancel.open);
+    assert_eq!(rev_cancel.route, ManagementRouteStage::StageReview);
+    assert_eq!(rev_cancel.stage_operation, Some("upgrade"));
+    assert!(rev_cancel.loader_health.connected && rev_cancel.loader_health.version_supported);
+    assert_eq!(rev_cancel.loader_health.inconsistent_count, 0);
+    assert!(!rev_cancel.loader_health.backend_health_verified);
+
+    // 2. Activate native Cancel on StageReview; return cleanly to PluginDetail with zero writes.
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    focus.current = Some(page.default_focus());
+    assert_eq!(focus.current, Some(qa_id(CANCEL)));
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, true, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    let cancelled = page.qa_telemetry();
+    assert_eq!(cancelled.route, ManagementRouteStage::PluginDetail);
+    assert_eq!(cancelled.stage_operation, None);
+    assert!(!cancelled.pending_upgrade_reconcile);
+    assert_eq!(fixture.prewrite_evidence(), before);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+
+    // 3. Re-select Update plugin -> ZIP Picker -> next.zip -> StageReview from the returned detail page.
+    let entry_id = controls::selected_id(
+        page.catalog.as_ref().unwrap().entries().iter().find(|e| e.name == name).unwrap(),
+    );
+    focus.current = Some(entry_id.with("update"));
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    let picker_tel = page.qa_telemetry();
+    assert_eq!(picker_tel.route, ManagementRouteStage::ZipPicker);
+    assert_eq!(picker_tel.stage_operation, Some("upgrade"));
+
+    let zip_idx = page.zip_picker.as_ref().unwrap().entries.iter().position(|i| i.name == "next.zip").unwrap();
+    focus.current = Some(qa_id("decky-zip-picker-entry").with(zip_idx));
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert_eq!(page.qa_telemetry().route, ManagementRouteStage::StageVerifying);
+    d0411_wait_preview_reply(&page).await;
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == CANCEL
+    ));
+    assert_eq!(page.qa_telemetry().route, ManagementRouteStage::StageReview);
+
+    // 4. Confirm upgrade once on a later active frame -> ACK-only timeout -> disk restored.
+    focus.current = Some(page.stage_review.as_ref().unwrap().confirm_id);
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert_eq!(page.qa_telemetry().route, ManagementRouteStage::StageApplying);
+    assert_eq!(d0411_collect(&mut page, ctx.cumulative_frame_nr()).await, BACK);
+    let outcome = page.qa_telemetry();
+    assert_eq!(outcome.route, ManagementRouteStage::CatalogList);
+    assert_eq!(outcome.notice, "disk_restored");
+    assert_eq!(outcome.refresh_error, Some("timeout"));
+    assert!(outcome.pending_upgrade_reconcile && !outcome.stage_synced);
+    assert!(!outcome.loader_health.connected && !outcome.loader_health.backend_health_verified);
+    assert!(outcome.loader_health.quarantined_count >= 1);
+
+    // 5. Manual Refresh reconciles disk + Loader without claiming backend readiness.
+    fixture.catalog_report_active.store(true, Ordering::Release);
+    d0411_refresh_from_list(&mut page, &ctx, &backend).await;
+    let refreshed = page.qa_telemetry();
+    assert_eq!(refreshed.notice, "disk_restored");
+    assert_eq!(refreshed.refresh_error, None);
+    assert!(refreshed.loader_health.connected && refreshed.loader_health.version_supported);
+    assert_eq!(refreshed.loader_health.inconsistent_count, 0);
+    assert!(!refreshed.loader_health.backend_health_verified && !refreshed.stage_synced);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.restores.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn d0411_precondition_reject_clears_reconcile_trap_for_manual_refresh() {
+    let name = "D0411 Fixture Precondition Refresh";
+    let fixture = D0411Fixture::new(name, D0411Reply::SourceSettingsDisabled);
+    let before = fixture.prewrite_evidence();
+    let ctx = d0411_ui_context();
+    let backend = StageBackend::Isolated(Some(fixture.clone()));
+    let mut page = Management::default();
+
+    d0411_prepare_upgrade(&mut page, &ctx, &fixture).await;
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    focus.current = Some(page.stage_review.as_ref().unwrap().confirm_id);
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert_eq!(d0411_collect(&mut page, ctx.cumulative_frame_nr()).await, BACK);
+    assert_eq!(page.notice, Notice::StageFailed(StageFailure::PreconditionChanged));
+    assert!(page.catalog.is_none());
+    assert!(page.upgrade_refresh_target.is_none(), "pre-commit reject must not arm post-write reconcile");
+    let after_reject = page.qa_telemetry();
+    assert_eq!(after_reject.notice, "precondition_changed");
+    assert!(!after_reject.pending_upgrade_reconcile);
+    assert_eq!(fixture.prewrite_evidence(), before);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
+
+    // Manual Refresh afterwards reads the fresh Loader catalog cleanly (even when
+    // Loader's live memory bit and saved disabled setting disagree) instead of
+    // getting trapped in Notice::Unknown.
+    fixture.catalog_report_active.store(true, Ordering::Release);
+    fixture.catalog_saved_disabled.store(true, Ordering::Release);
+    d0411_refresh_from_list(&mut page, &ctx, &backend).await;
+    assert_eq!(page.notice, Notice::Ready);
+    assert!(page.catalog.is_some());
+    assert_eq!(page.refresh_error, None);
+    let refreshed = page.qa_telemetry();
+    assert!(refreshed.loader_health.connected && refreshed.loader_health.version_supported);
+    assert_eq!(refreshed.loader_health.inconsistent_count, 1);
+    assert!(!refreshed.loader_health.backend_health_verified);
+    assert_eq!(
+        page.catalog.as_ref().unwrap().state.plugin_loader_state(name, Some("1.0.0")),
+        manage::PluginLoaderState::StateInconsistent {
+            memory_disabled: false,
+            saved_disabled: true,
+        }
+    );
+    assert_eq!(fixture.prewrite_evidence(), before);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.restores.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn d0411_real_detail_rollback_button_routes_cancel_then_confirm_with_telemetry() {
+    let name = "D0411 Fixture Real Detail Rollback";
+    let fixture = D0411Fixture::new(name, D0411Reply::RollbackImport);
+    let ctx = d0411_ui_context();
+    let backend = StageBackend::Isolated(Some(fixture.clone()));
+    let lifecycle = fixture.lifecycle();
+    // Seed a verified upgrade backup; all UI routing below goes through rendered rows.
+    lifecycle
+        .preview_upgrade_zip(&fixture.home.path().join("next.zip"), D0411_DIR)
+        .unwrap()
+        .commit_with_grants(Some(D0411_OWNER), &fixture.grants)
+        .unwrap();
+    let before_rollback = fixture.prewrite_evidence();
+    fixture.catalog_report_active.store(true, Ordering::Release);
+
+    let mut page = Management::default();
+    page.open(&mut SectionState::default());
+    page.grants.sync_owner(Some(D0411_OWNER));
+    page.catalog = Some(fixture.catalog(&[]).await.unwrap());
+    page.notice = Notice::Ready;
+
+    // 1. Select plugin from CatalogList -> PluginDetail.
+    let entry_id = controls::selected_id(
+        page.catalog.as_ref().unwrap().entries().iter().find(|e| e.name == name).unwrap(),
+    );
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    focus.current = Some(entry_id);
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert_eq!(page.qa_telemetry().route, ManagementRouteStage::PluginDetail);
+
+    // 2. Activate rendered Roll back plugin button -> StageVerifying -> StageReview -> Cancel.
+    focus.current = Some(entry_id.with("rollback"));
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert_eq!(page.qa_telemetry().route, ManagementRouteStage::StageVerifying);
+    d0411_wait_preview_reply(&page).await;
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == CANCEL
+    ));
+    let review_tel = page.qa_telemetry();
+    assert_eq!(review_tel.route, ManagementRouteStage::StageReview);
+    assert_eq!(review_tel.stage_operation, Some("rollback"));
+
+    focus.current = Some(page.default_focus());
+    assert_eq!(focus.current, Some(qa_id(CANCEL)));
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, true, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert_eq!(page.qa_telemetry().route, ManagementRouteStage::PluginDetail);
+    assert_eq!(fixture.prewrite_evidence(), before_rollback);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+
+    // 3. Re-activate Roll back plugin -> Confirm on later active frame -> ReloadWrittenHealthUnknown.
+    focus.current = Some(entry_id.with("rollback"));
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    d0411_wait_preview_reply(&page).await;
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == CANCEL
+    ));
+    focus.current = Some(page.stage_review.as_ref().unwrap().confirm_id);
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, true, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert_eq!(d0411_collect(&mut page, ctx.cumulative_frame_nr()).await, BACK);
+    let outcome = page.qa_telemetry();
+    assert_eq!(outcome.notice, "backend_unknown");
+    assert!(!outcome.stage_synced && !outcome.loader_health.backend_health_verified);
+    assert!(outcome.loader_health.connected && outcome.loader_health.version_supported);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.lifecycle().load_state().unwrap().plugins[name].active, fixture.previous);
+}
+
+#[tokio::test]
+async fn d0411_loader_health_telemetry_json_contract_tracks_inconsistency_and_close() {
+    let name = "D0411 Fixture Telemetry Json";
+    let fixture = D0411Fixture::new(name, D0411Reply::Import);
+    fixture.catalog_report_active.store(true, Ordering::Release);
+    fixture.catalog_saved_disabled.store(true, Ordering::Release);
+
+    let mut page = Management::default();
+    let mut section = SectionState::default();
+    page.open(&mut section);
+    page.catalog = Some(fixture.catalog(&[]).await.unwrap());
+    page.notice = Notice::Ready;
+
+    let serialized = serde_json::to_value(page.qa_telemetry()).unwrap();
+    assert_eq!(serialized["open"], json!(true));
+    assert_eq!(serialized["route"], json!("catalog_list"));
+    assert_eq!(serialized["notice"], json!("ready"));
+    assert_eq!(serialized["stage_operation"], Value::Null);
+    assert_eq!(serialized["stage_synced"], json!(false));
+    assert_eq!(serialized["pending_upgrade_reconcile"], json!(false));
+    assert_eq!(serialized["refresh_error"], Value::Null);
+    assert_eq!(serialized["loader_health"]["connected"], json!(true));
+    assert_eq!(serialized["loader_health"]["loader_version"], json!("v3.3.1"));
+    assert_eq!(serialized["loader_health"]["version_supported"], json!(true));
+    assert_eq!(serialized["loader_health"]["total_plugins"], json!(2));
+    assert_eq!(serialized["loader_health"]["enabled_plugins"], json!(1));
+    assert_eq!(serialized["loader_health"]["inconsistent_count"], json!(1));
+    assert_eq!(serialized["loader_health"]["backend_health_verified"], json!(false));
+    let rendered = serialized.to_string();
+    assert!(!rendered.contains(&fixture.home.path().to_string_lossy().to_string()));
+
+    page.close();
+    let closed = serde_json::to_value(page.qa_telemetry()).unwrap();
+    assert_eq!(closed["open"], json!(false));
+    assert_eq!(closed["route"], json!("closed"));
+    assert_eq!(closed["loader_health"]["connected"], json!(false));
+    assert_eq!(closed["loader_health"]["backend_health_verified"], json!(false));
+}
+
+#[tokio::test]
+async fn d0411_stage_review_transition_and_protected_frame_always_request_repaint() {
+    use crate::bigpicture::focus::Place;
+
+    let name = "D0411 Fixture Repaint No Stall";
+    let fixture = D0411Fixture::new(name, D0411Reply::Import);
+    let ctx = d0411_ui_context();
+    let backend = StageBackend::Isolated(Some(fixture.clone()));
+    let mut page = Management::default();
+
+    d0411_select_upgrade_zip(&mut page, &ctx, &fixture).await;
+    d0411_wait_preview_reply(&page).await;
+
+    let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(960.0, 920.0));
+    let theme = ui::Theme::default();
+    let mut focus = crate::bigpicture::focus::Focus::default();
+    focus.current = Some(qa_id("decky-manage-refresh"));
+
+    // 1. If the worker's completion wakeup lands on a protected frame, the
+    // verification screen must schedule an immediate follow-up repaint rather
+    // than stalling indefinitely before collecting StageReview.
+    let mut protected_nav = None;
+    let mut protected_out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+        focus.begin_drawer(ui, None, true, |_| false, true);
+        let mut rows = DrawerRows {
+            ui, theme: &theme, focus: &mut focus, clip: viewport, span: viewport.x_range(),
+            y: viewport.top() + 12.0, s: 1.0, active: false, place: Place::Page, open_style: true,
+        };
+        protected_nav = page.show_unconfirmed_stage(&mut rows, ui.ctx(), true);
+    });
+    protected_out.textures_delta.clear();
+    assert!(protected_nav.is_none());
+    assert!(page.stage_pending.is_some() && page.stage_review.is_none());
+    assert!(
+        protected_out.viewport_output.values().any(|v| v.repaint_delay.is_zero()),
+        "protected frame with pending stage must request an immediate repaint"
+    );
+
+    // 2. On the active frame that collects Prepared(Ok(plan)), show_unconfirmed_stage
+    // transitions into StageReview AND requests an immediate repaint so the
+    // confirm/cancel dialog paints on the very next frame without needing new input.
+    let mut collect_nav = None;
+    let mut collect_out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+        focus.begin_drawer(ui, None, true, |_| false, true);
+        let mut rows = DrawerRows {
+            ui, theme: &theme, focus: &mut focus, clip: viewport, span: viewport.x_range(),
+            y: viewport.top() + 12.0, s: 1.0, active: true, place: Place::Page, open_style: true,
+        };
+        collect_nav = page.show_unconfirmed_stage(&mut rows, ui.ctx(), false);
+    });
+    collect_out.textures_delta.clear();
+    assert!(matches!(collect_nav, Some(Navigation::Focus(target)) if target == CANCEL));
+    assert!(page.stage_review.is_some() && page.stage_pending.is_none());
+    assert!(
+        collect_out.viewport_output.values().any(|v| v.repaint_delay.is_zero()),
+        "StageReview transition must request an immediate repaint so the confirm/cancel modal surfaces"
+    );
+    // Clean up review via native Cancel without touching disk.
+    focus.current = Some(qa_id(CANCEL));
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
 }

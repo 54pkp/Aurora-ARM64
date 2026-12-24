@@ -333,6 +333,47 @@ class StateAndDelivery(unittest.TestCase):
             self.assertFalse(p.with_suffix(".jpg").exists())
             self.assertEqual(p.read_bytes(),raw)
 
+    def test_decky_management_telemetry_is_read_only_and_bounded(self):
+        valid = {
+            "open": True, "route": "stage_review", "notice": "ready",
+            "stage_operation": "upgrade", "stage_synced": False,
+            "pending_upgrade_reconcile": False, "refresh_error": None,
+            "loader_health": {
+                "connected": True, "loader_version": "v3.3.1", "version_supported": True,
+                "total_plugins": 8, "enabled_plugins": 7, "disabled_plugins": 1,
+                "hidden_plugins": 1, "inconsistent_count": 0, "quarantined_count": 0,
+                "backend_health_verified": False,
+            },
+            "unexpected_secret": "must_be_dropped",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "qa.json"
+            payload = {"screen": "InGameQam", "tab": "Decky", "focused_id": "0x1",
+                       "focused_label": "Cancel", "modal": "quick_access",
+                       "decky_management": valid}
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            # read_qa_state keeps its exact 5-key location contract.
+            loc = common.read_qa_state(p)
+            self.assertEqual(set(loc), {"screen", "tab", "focused_id", "focused_label", "modal"})
+            # Dedicated helper parses and strips unknown keys.
+            tel = common.read_decky_management_telemetry(p)
+            self.assertIsNotNone(tel)
+            self.assertNotIn("unexpected_secret", tel)
+            self.assertEqual(tel["route"], "stage_review")
+            self.assertFalse(tel["loader_health"]["backend_health_verified"])
+            # Reject invalid routes, paths in version, bool-as-int counts, or missing section.
+            for mutated in (
+                dict(valid, route="arbitrary"),
+                dict(valid, notice="BAD/PATH"),
+                dict(valid, stage_operation="shell"),
+                dict(valid, loader_health=dict(valid["loader_health"], loader_version="/etc/passwd")),
+                dict(valid, loader_health=dict(valid["loader_health"], inconsistent_count=True)),
+            ):
+                p.write_text(json.dumps(dict(payload, decky_management=mutated)), encoding="utf-8")
+                self.assertIsNone(common.read_decky_management_telemetry(p))
+            p.write_text(json.dumps({"screen": "Tab"}), encoding="utf-8")
+            self.assertIsNone(common.read_decky_management_telemetry(p))
+
 
 class GuardTests(unittest.TestCase):
     def test_both_independent_bounded_wrappers(self):

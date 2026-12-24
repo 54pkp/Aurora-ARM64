@@ -367,6 +367,10 @@ pub(super) fn list(
             return Some(Intent::Review(Choice::Sort(!state.alphabetical())));
         }
     }
+    let loader_health = state.loader_health();
+    if !loader_health.inconsistent_plugins.is_empty() {
+        rows.note(t!("The plugin or its settings could not be verified. Refresh the list."));
+    }
     if catalog.entries().is_empty() {
         rows.note(t!("Decky Loader lists no plugins."));
     }
@@ -901,6 +905,15 @@ impl Catalog {
         );
         rows.note(&t!("Decky status: {status}", status = status(entry)));
         rows.note(t!("Running state unknown."));
+        if let manage::PluginLoaderState::StateInconsistent {
+            memory_disabled,
+            saved_disabled,
+        } = self.state.plugin_loader_state(&entry.name, entry.version.as_deref())
+        {
+            let label = |disabled| if disabled { t!("Disabled") } else { t!("Enabled") };
+            rows.note(t!("The plugin or its settings could not be verified. Refresh the list."));
+            rows.note(&format!("{} ≠ {}: {}", label(saved_disabled), t!("Current"), label(memory_disabled)));
+        }
         let data = self.facts(entry);
         data.show(rows);
         if staging::is_npu_locked(&entry.name) {

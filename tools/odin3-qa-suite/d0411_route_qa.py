@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from qa_common import device_only, output_path
+from qa_common import device_only, output_path, parse_decky_management_telemetry
 
 STEPS = {
     "baseline": "Open QAM > Decky > Manage plugins. Show the isolated dummy at its old version.",
@@ -87,7 +87,8 @@ def template(run):
             "disk_restored_at_ns": None,
             "refreshed": dict.fromkeys(fields),
             "restored_backend": dict.fromkeys(("package_sha256", "process_identity_sha256",
-                                               "disk_transition", "started_ns", "heartbeat_samples_ns"))}
+                                               "disk_transition", "started_ns", "heartbeat_samples_ns")),
+            "management_telemetry": None}
 
 
 def capture(run, phase, delay, isolated_fixture):
@@ -149,6 +150,48 @@ def frame_chain(run, frames):
 def require_fields(observed, fields, test):
     if not isinstance(observed, dict) or any(not test(observed.get(k)) for k in fields):
         raise ValueError("missing evidence fields: " + ", ".join(fields))
+
+
+def verify_management_telemetry(telemetry, expected_native_result):
+    """Validate optional read-only Decky management & Loader health telemetry."""
+    if not isinstance(telemetry, dict):
+        raise ValueError("invalid management_telemetry container")
+    parsed = {}
+    for phase in STEPS:
+        item = parse_decky_management_telemetry(telemetry.get(phase))
+        if item is None:
+            raise ValueError(f"missing or invalid management_telemetry for phase: {phase}")
+        parsed[phase] = item
+    problems = []
+    for phase, item in parsed.items():
+        if not item["open"]:
+            problems.append(f"management telemetry not open during phase {phase}")
+        if item["loader_health"]["backend_health_verified"]:
+            problems.append(f"Loader metadata falsely claimed backend_health_verified in phase {phase}")
+    base = parsed["baseline"]
+    if (base["route"] != "catalog_list" or not base["loader_health"]["connected"]
+            or not base["loader_health"]["version_supported"]
+            or base["loader_health"]["inconsistent_count"] != 0):
+        problems.append("baseline management telemetry does not show a healthy connected catalog")
+    for review_phase in ("review-cancel", "review-confirm"):
+        rev = parsed[review_phase]
+        if rev["route"] != "stage_review" or rev["stage_operation"] != "upgrade":
+            problems.append(f"{review_phase} telemetry did not witness upgrade stage_review")
+    cancelled = parsed["cancelled"]
+    if (cancelled["route"] not in ("plugin_detail", "catalog_list")
+            or cancelled["stage_operation"] is not None
+            or cancelled["pending_upgrade_reconcile"]):
+        problems.append("cancelled management telemetry retained an active upgrade stage")
+    outcome = parsed["outcome"]
+    if outcome["notice"] != expected_native_result or outcome["stage_synced"]:
+        problems.append("outcome management telemetry disagrees with native_result or claimed sync")
+    refreshed = parsed["refreshed"]
+    if (not refreshed["loader_health"]["connected"]
+            or not refreshed["loader_health"]["version_supported"]
+            or refreshed["loader_health"]["inconsistent_count"] != 0
+            or refreshed["stage_synced"]):
+        problems.append("refreshed management telemetry does not show clean read-only Loader reconciliation")
+    return problems
 
 
 def verify(run, frames, evidence):
@@ -249,6 +292,8 @@ def verify(run, frames, evidence):
             or backend["disk_transition"] != final["transition"]
             or backend["package_sha256"] != before["package_sha256"]):
         failures.append("no fresh advancing heartbeat from a distinct restored instance in the recovered disk generation")
+    if evidence.get("management_telemetry") is not None:
+        failures.extend(verify_management_telemetry(evidence["management_telemetry"], failure))
     return {"verdict": "NO_GO" if failures else "REVIEW_READY", "pass": False,
             "problems": failures,
             "limit": "Verify redacted source traces and native frames independently; this checker never issues PASS."}

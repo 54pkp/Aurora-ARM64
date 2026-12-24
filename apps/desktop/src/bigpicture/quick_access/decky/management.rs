@@ -358,8 +358,130 @@ fn selected_plugin_name(catalog: &Catalog, selected: Selection) -> Option<String
     }
 }
 
+pub(in crate::bigpicture) const QA_DECKY_MANAGEMENT_TELEMETRY_CTX_KEY: &str =
+    "aurora_qa_decky_management_telemetry";
+
+/// Bounded, zero-PII route stage for read-only QA state inspection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::bigpicture) enum ManagementRouteStage {
+    Closed,
+    CatalogList,
+    PluginDetail,
+    ZipPicker,
+    StageVerifying,
+    StageReview,
+    StageApplying,
+    ActionReview,
+    ActionApplying,
+    GrantsList,
+    GrantsReview,
+    StoreBrowser,
+}
+
+/// Read-only Loader catalog health summary for QA telemetry.
+/// `backend_health_verified` is always `false` from Loader metadata alone.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(in crate::bigpicture) struct LoaderHealthSummary {
+    pub connected: bool,
+    pub loader_version: Option<String>,
+    pub version_supported: bool,
+    pub total_plugins: usize,
+    pub enabled_plugins: usize,
+    pub disabled_plugins: usize,
+    pub hidden_plugins: usize,
+    pub inconsistent_count: usize,
+    pub quarantined_count: usize,
+    pub backend_health_verified: bool,
+}
+
+/// Strictly read-only, zero-PII management page route and Loader health
+/// telemetry snapshot owned by `Management`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(in crate::bigpicture) struct ManagementTelemetry {
+    pub open: bool,
+    pub route: ManagementRouteStage,
+    pub notice: &'static str,
+    pub stage_operation: Option<&'static str>,
+    pub stage_synced: bool,
+    pub pending_upgrade_reconcile: bool,
+    pub refresh_error: Option<&'static str>,
+    pub loader_health: LoaderHealthSummary,
+}
+
+fn notice_slug(notice: Notice) -> &'static str {
+    match notice {
+        Notice::Start => "start",
+        Notice::Ready => "ready",
+        Notice::Expired => "expired",
+        Notice::Verified => "verified",
+        Notice::ReadbackMismatch => "readback_mismatch",
+        Notice::Queued => "queued",
+        Notice::Unknown => "unknown",
+        Notice::Failed(_) => "failed",
+        Notice::ReadOnlyLocked => "read_only_locked",
+        Notice::StageApplied { .. } => "stage_applied",
+        Notice::StageFailed(StageFailure::PreconditionChanged) => "precondition_changed",
+        Notice::StageFailed(_) => "stage_failed",
+        Notice::ReloadWrittenHealthUnknown => "backend_unknown",
+        Notice::RollbackDiskOnly { .. } => "rollback_disk_only",
+        Notice::UpgradeRecovery {
+            disk: staging::DiskRecovery::Restored,
+        } => "disk_restored",
+        Notice::UpgradeRecovery {
+            disk: staging::DiskRecovery::RestoredGrantsPending,
+        } => "restored_grants_pending",
+        Notice::UpgradeRecovery {
+            disk: staging::DiskRecovery::Unconfirmed,
+        } => "recovery_unconfirmed",
+        Notice::QuarantineCleared => "quarantine_cleared",
+        Notice::QuarantineReviewChanged => "quarantine_review_changed",
+    }
+}
+
+fn failure_slug(failure: Failure) -> &'static str {
+    match failure {
+        Failure::Session => "session",
+        Failure::Steam => "steam",
+        Failure::NoLoader => "no_loader",
+        Failure::Busy => "busy",
+        Failure::Unreachable => "unreachable",
+        Failure::Auth => "auth",
+        Failure::NotDeckyService => "not_decky_service",
+        Failure::Timeout => "timeout",
+        Failure::Invalid => "invalid",
+        Failure::Rejected => "rejected",
+        Failure::Interrupted => "interrupted",
+        Failure::Version => "version",
+        Failure::Unavailable => "unavailable",
+    }
+}
+
+fn stage_op_slug(op: staging::Operation) -> &'static str {
+    match op {
+        staging::Operation::Install => "install",
+        staging::Operation::Upgrade => "upgrade",
+        staging::Operation::Rollback => "rollback",
+        staging::Operation::Uninstall => "uninstall",
+    }
+}
+
+fn safe_loader_version(raw: &str) -> Option<String> {
+    if super::inventory::displayable(raw)
+        && raw.len() <= 64
+        && !raw.contains(['/', '\\'])
+        && !raw.contains("..")
+    {
+        Some(raw.to_owned())
+    } else {
+        None
+    }
+}
+
 enum StageReply {
     Prepared(Result<staging::StagedPlan, staging::StageError>),
+    /// Rejected before any disk write, grant revocation, or Loader call occurred.
+    PreconditionRejected,
     ReloadWritten {
         receipt: manage::ReloadWriteReceipt,
         catalog: Option<Catalog>,
@@ -783,6 +905,14 @@ impl StageBackend {
                 let fixture = fixture.as_ref()?;
                 fixture.accepts_zip(_zip).then(|| fixture.lifecycle())
             }
+        }
+    }
+
+    fn rollback_lifecycle(&self) -> Option<staging::PluginLifecycle> {
+        match self {
+            Self::Live => staging::PluginLifecycle::default_local(),
+            #[cfg(test)]
+            Self::Isolated(fixture) => fixture.as_ref().map(|fixture| fixture.lifecycle()),
         }
     }
 
@@ -1314,6 +1444,107 @@ impl Management {
         self.parent.is_some()
     }
 
+    /// Read-only, zero-PII route and Loader health telemetry for QA observation.
+    pub(in crate::bigpicture) fn qa_telemetry(&self) -> ManagementTelemetry {
+        let open = self.is_open();
+        let route = if !open {
+            ManagementRouteStage::Closed
+        } else if self.grants.open && self.grants.review.is_some() {
+            ManagementRouteStage::GrantsReview
+        } else if self.grants.open {
+            ManagementRouteStage::GrantsList
+        } else if self.stage_review.is_some() {
+            ManagementRouteStage::StageReview
+        } else if self.review.is_some() {
+            ManagementRouteStage::ActionReview
+        } else if self.stage_pending.as_ref().is_some_and(|job| job.writing) {
+            ManagementRouteStage::StageApplying
+        } else if self.stage_pending.is_some() {
+            ManagementRouteStage::StageVerifying
+        } else if self.pending.as_ref().is_some_and(|job| job.writing) {
+            ManagementRouteStage::ActionApplying
+        } else if self.zip_picker.is_some() {
+            ManagementRouteStage::ZipPicker
+        } else if self.store.open {
+            ManagementRouteStage::StoreBrowser
+        } else if self.selected.is_some() {
+            ManagementRouteStage::PluginDetail
+        } else {
+            ManagementRouteStage::CatalogList
+        };
+        let stage_operation = self
+            .stage_review
+            .as_ref()
+            .map(|r| stage_op_slug(r.plan.preview().operation))
+            .or_else(|| {
+                self.zip_picker.as_ref().map(|picker| match picker.mode {
+                    ZipPickerMode::Install => "install",
+                    ZipPickerMode::Upgrade { .. } => "upgrade",
+                })
+            });
+        let quarantined_count = {
+            let guard = lock_health_guard();
+            guard
+                .quarantined_plugins()
+                .into_iter()
+                .filter(|name| !is_npu_protected(name))
+                .count()
+        };
+        let loader_health = if open
+            && let Some(catalog) = &self.catalog
+        {
+            let h = catalog.state.loader_health();
+            LoaderHealthSummary {
+                connected: true,
+                loader_version: safe_loader_version(&h.loader_version),
+                version_supported: h.version_supported,
+                total_plugins: h.total_plugins,
+                enabled_plugins: h.enabled_plugins,
+                disabled_plugins: h.disabled_plugins,
+                hidden_plugins: h.hidden_plugins,
+                inconsistent_count: h.inconsistent_plugins.len(),
+                quarantined_count,
+                backend_health_verified: h.backend_health_verified,
+            }
+        } else {
+            LoaderHealthSummary {
+                connected: false,
+                loader_version: None,
+                version_supported: false,
+                total_plugins: 0,
+                enabled_plugins: 0,
+                disabled_plugins: 0,
+                hidden_plugins: 0,
+                inconsistent_count: 0,
+                quarantined_count,
+                backend_health_verified: false,
+            }
+        };
+        ManagementTelemetry {
+            open,
+            route,
+            notice: notice_slug(self.notice),
+            stage_operation,
+            stage_synced: self.stage_receipt.synced,
+            pending_upgrade_reconcile: self.upgrade_refresh_target.is_some(),
+            refresh_error: self.refresh_error.map(failure_slug),
+            loader_health,
+        }
+    }
+
+    fn publish_qa_telemetry(&self, ctx: &egui::Context) {
+        if crate::bigpicture::qa_state::qa_state_target().is_none() {
+            return;
+        }
+        let telemetry = self.qa_telemetry();
+        let key = Id::unique(QA_DECKY_MANAGEMENT_TELEMETRY_CTX_KEY);
+        ctx.data_mut(|d| {
+            if d.get_temp::<ManagementTelemetry>(key).as_ref() != Some(&telemetry) {
+                d.insert_temp(key, telemetry);
+            }
+        });
+    }
+
     pub(super) fn default_focus(&self) -> Id {
         if self.review.is_some()
             || self.stage_review.is_some()
@@ -1700,8 +1931,14 @@ impl Management {
         self.pending = Some(Pending { task, rx, writing: true });
     }
 
-    fn launch_stage_rollback(&mut self, f: &Frame<'_>, ctx: egui::Context, plugin_name: String) {
-        if self.has_in_flight() || !self.is_open() || !available() {
+    fn launch_stage_rollback_with_backend(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        ctx: egui::Context,
+        plugin_name: String,
+        backend: StageBackend,
+    ) {
+        if self.has_in_flight() || !self.is_open() || !backend.available() {
             return;
         }
         if is_npu_protected(&plugin_name) {
@@ -1713,12 +1950,13 @@ impl Management {
         self.refresh_error = None;
         self.suppress = true;
         let (tx, rx) = mpsc::channel();
-        let task = f.app._rt.spawn(async move {
-            let reply = if !available() {
+        let task = rt.spawn(async move {
+            let reply = if !backend.available() {
                 StageReply::Prepared(Err(staging::StageError::PreconditionChanged))
             } else {
                 let res = tokio::task::spawn_blocking(move || {
-                    let lifecycle = staging::PluginLifecycle::default_local()
+                    let lifecycle = backend
+                        .rollback_lifecycle()
                         .ok_or(staging::StageError::PreconditionChanged)?;
                     lifecycle.preview_rollback(&plugin_name)
                 });
@@ -1737,6 +1975,28 @@ impl Management {
             writing: false,
             downloading: false,
         });
+    }
+
+    fn trigger_stage_rollback(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        ctx: egui::Context,
+        backend: StageBackend,
+    ) -> Option<Navigation> {
+        let catalog = self.catalog.as_ref()?;
+        let runtime_index = self.selected.and_then(Selection::runtime);
+        match catalog.rollback_target(runtime_index) {
+            Ok(plugin_name) => {
+                self.launch_stage_rollback_with_backend(rt, ctx, plugin_name, backend);
+                Some(Navigation::Focus(BACK))
+            }
+            Err(err) => {
+                self.notice = notice_for_stage_error(&err);
+                self.selected = None;
+                self.list = None;
+                Some(Navigation::Focus(BACK))
+            }
+        }
     }
 
     fn launch_stage_zip(
@@ -1968,13 +2228,7 @@ impl Management {
                     false
                 };
             let reply = if !source_matches || !backend.available() || !stage_view.load(Ordering::Acquire) {
-                StageReply::Committed {
-                    operation,
-                    result: Err(staging::StageError::PreconditionChanged),
-                    sync_error: None,
-                    catalog: None,
-                    armada_tweaks_active: false,
-                }
+                StageReply::PreconditionRejected
             } else {
                 let lifecycle = plan.lifecycle();
                 // Never detach a blocking rename on timeout: retain its receipt so
@@ -2107,6 +2361,19 @@ impl Management {
         self.stage_pending = None;
         self.stage_view = None;
         match reply {
+            StageReply::PreconditionRejected => {
+                // Pre-commit rejection performed zero disk, grant, or Loader writes.
+                // Discard the stale catalog while allowing a clean manual Refresh.
+                self.catalog = None;
+                self.armada_tweaks_active = false;
+                self.selected = None;
+                self.list = None;
+                self.refresh_error = None;
+                self.stage_receipt = StageReceipt::default();
+                self.upgrade_refresh_target = None;
+                self.notice = Notice::StageFailed(StageFailure::PreconditionChanged);
+                Some(BACK)
+            }
             // A successful import/version readback can precede main.py exiting.
             // It is not a health proof, a reason to roll back a normal upgrade, or
             // a ticket to clear crash quarantine/backoff or issue a second write.
@@ -2352,9 +2619,18 @@ impl Management {
         }
         if first_active_pass && let Some(target) = self.collect_stage(ctx.cumulative_frame_nr()) {
             self.suppress = true;
+            // Always schedule the next frame so the newly populated confirmation
+            // review (or failure notice) paints immediately instead of stalling
+            // on the verification screen until the next user input event.
+            ctx.request_repaint();
             return Some(Navigation::Focus(target));
         }
         if let Some(job) = &self.stage_pending {
+            if !first_active_pass {
+                // If a worker completion wakeup arrived during a protected frame
+                // or secondary pass, schedule an immediate active follow-up frame.
+                ctx.request_repaint();
+            }
             rows.note(if job.downloading {
                 t!("Downloading and verifying plugin package…")
             } else {
@@ -2484,6 +2760,13 @@ impl Management {
             return None;
         }
         let ctx = rows.ui.ctx().clone();
+        let nav = self.show_inner(rows, f);
+        self.publish_qa_telemetry(&ctx);
+        nav
+    }
+
+    fn show_inner(&mut self, rows: &mut DrawerRows<'_>, f: &mut Frame<'_>) -> Option<Navigation> {
+        let ctx = rows.ui.ctx().clone();
         let owner = owner_for(f);
         let frame = self.prepare_frame(owner, window_focused(rows.ui), rows.active, owner.is_some() && available());
         // A protected frame follows an inner Back (Quick Access sets
@@ -2521,6 +2804,7 @@ impl Management {
             let store_done = self.store.collect();
             if let Some(target) = stage_focus {
                 self.suppress = true;
+                ctx.request_repaint();
                 return Some(Navigation::Focus(target));
             }
             if loader_done || grants_done || store_done {
@@ -2529,6 +2813,9 @@ impl Management {
                 rows.focus.by_pointer = false;
                 ctx.request_repaint();
             }
+        } else if self.has_in_flight() || self.grants.pending.is_some() || self.store.pending.is_some() {
+            // Preserve worker completion wakeups that arrive on a protected frame.
+            ctx.request_repaint();
         }
         if self.grants.open {
             if !protected
@@ -2984,20 +3271,7 @@ impl Management {
             }
             controls::Intent::Update => self.open_upgrade_picker(ZipPicker::open),
             controls::Intent::Rollback => {
-                let catalog = self.catalog.as_ref()?;
-                let runtime_index = self.selected.and_then(Selection::runtime);
-                match catalog.rollback_target(runtime_index) {
-                    Ok(plugin_name) => {
-                        self.launch_stage_rollback(f, ctx, plugin_name);
-                        Some(Navigation::Focus(BACK))
-                    }
-                    Err(err) => {
-                        self.notice = notice_for_stage_error(&err);
-                        self.selected = None;
-                        self.list = None;
-                        Some(Navigation::Focus(BACK))
-                    }
-                }
+                self.trigger_stage_rollback(f.app._rt.handle(), ctx, StageBackend::Live)
             }
             controls::Intent::Uninstall => {
                 let catalog = self.catalog.as_ref()?;

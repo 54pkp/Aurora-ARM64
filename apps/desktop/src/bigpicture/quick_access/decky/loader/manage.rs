@@ -134,6 +134,36 @@ pub(in super::super) fn is_supported_loader_version(raw: &str) -> bool {
     major == 3 && (minor > 3 || (minor == 3 && patch >= 1))
 }
 
+/// Read-only reconciliation status of a single plugin within a Loader
+/// [`Snapshot`]. Neither `EnabledConsistent` nor any other variant is proof
+/// of live backend process readiness or heartbeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in super::super) enum PluginLoaderState {
+    EnabledConsistent,
+    DisabledConsistent,
+    StateInconsistent {
+        memory_disabled: bool,
+        saved_disabled: bool,
+    },
+    VersionMismatch,
+    NotListed,
+}
+
+/// Read-only Loader catalog health summary derived strictly from
+/// [`Snapshot`]. `backend_health_verified` is always `false` because Loader
+/// metadata and import replies never prove plugin backend startup or heartbeat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in super::super) struct LoaderHealth {
+    pub loader_version: String,
+    pub version_supported: bool,
+    pub total_plugins: usize,
+    pub enabled_plugins: usize,
+    pub disabled_plugins: usize,
+    pub hidden_plugins: usize,
+    pub inconsistent_plugins: Vec<String>,
+    pub backend_health_verified: bool,
+}
+
 impl Snapshot {
     pub(in super::super) fn loader_version(&self) -> &str {
         &self.version
@@ -146,6 +176,72 @@ impl Snapshot {
     /// All Loader entries, including hidden and disabled ones.
     pub(in super::super) fn plugins(&self) -> &[Entry] {
         &self.plugins
+    }
+
+    /// Classify a plugin's read-only Loader state against its raw
+    /// `get_plugins` bit, persisted `disabled_plugins` list, and optional
+    /// expected local version. Never certifies backend process readiness.
+    pub(in super::super) fn plugin_loader_state(
+        &self,
+        name: &str,
+        expected_version: Option<&str>,
+    ) -> PluginLoaderState {
+        let Some(&memory_disabled) = self.memory_disabled.get(name) else {
+            return PluginLoaderState::NotListed;
+        };
+        let Some(entry) = self.plugins.iter().find(|p| p.name == name) else {
+            return PluginLoaderState::NotListed;
+        };
+        let saved_disabled = self.settings.disabled.iter().any(|saved| saved == name);
+        if memory_disabled != saved_disabled || entry.disabled != memory_disabled {
+            return PluginLoaderState::StateInconsistent {
+                memory_disabled,
+                saved_disabled,
+            };
+        }
+        if let Some(expected) = expected_version
+            && entry.version.as_deref() != Some(expected)
+        {
+            return PluginLoaderState::VersionMismatch;
+        }
+        if memory_disabled {
+            PluginLoaderState::DisabledConsistent
+        } else {
+            PluginLoaderState::EnabledConsistent
+        }
+    }
+
+    /// Compute a bounded read-only Loader health summary from this snapshot.
+    pub(in super::super) fn loader_health(&self) -> LoaderHealth {
+        let mut enabled_plugins = 0usize;
+        let mut disabled_plugins = 0usize;
+        let mut hidden_plugins = 0usize;
+        let mut inconsistent_plugins = Vec::new();
+        for entry in &self.plugins {
+            if entry.hidden {
+                hidden_plugins += 1;
+            }
+            match self.plugin_loader_state(&entry.name, None) {
+                PluginLoaderState::EnabledConsistent => enabled_plugins += 1,
+                PluginLoaderState::DisabledConsistent => disabled_plugins += 1,
+                PluginLoaderState::StateInconsistent { .. } => {
+                    inconsistent_plugins.push(entry.name.clone());
+                }
+                PluginLoaderState::VersionMismatch | PluginLoaderState::NotListed => {}
+            }
+        }
+        inconsistent_plugins.sort();
+        inconsistent_plugins.dedup();
+        LoaderHealth {
+            loader_version: self.version.clone(),
+            version_supported: is_supported_loader_version(&self.version),
+            total_plugins: self.plugins.len(),
+            enabled_plugins,
+            disabled_plugins,
+            hidden_plugins,
+            inconsistent_plugins,
+            backend_health_verified: false,
+        }
     }
 
     // A read-only catalog may report a disabled package, but its raw
@@ -1330,5 +1426,113 @@ mod version_compat_tests {
             validate_backend_call("loader/reload_plugin", &[json!("/run/vela-npu/power/mode")]),
             Err(Failure::Rejected)
         ));
+    }
+}
+
+#[cfg(test)]
+mod loader_health_tests {
+    use super::*;
+
+    fn snapshot_with_states(version: &str) -> Snapshot {
+        let mut memory_disabled = std::collections::BTreeMap::new();
+        memory_disabled.insert("EnabledPlugin".into(), false);
+        memory_disabled.insert("DisabledPlugin".into(), true);
+        memory_disabled.insert("SplitSavedDisabled".into(), false);
+        memory_disabled.insert("SplitMemoryDisabled".into(), true);
+        Snapshot {
+            version: version.into(),
+            plugins: vec![
+                Entry {
+                    name: "EnabledPlugin".into(),
+                    version: Some("1.0.0".into()),
+                    hidden: false,
+                    disabled: false,
+                },
+                Entry {
+                    name: "DisabledPlugin".into(),
+                    version: Some("1.0.0".into()),
+                    hidden: true,
+                    disabled: true,
+                },
+                Entry {
+                    name: "SplitSavedDisabled".into(),
+                    version: Some("2.0.0".into()),
+                    hidden: false,
+                    disabled: true,
+                },
+                Entry {
+                    name: "SplitMemoryDisabled".into(),
+                    version: Some("3.0.0".into()),
+                    hidden: false,
+                    disabled: true,
+                },
+            ],
+            memory_disabled,
+            settings: Settings {
+                order: vec![],
+                hidden: vec!["DisabledPlugin".into()],
+                disabled: vec!["DisabledPlugin".into(), "SplitSavedDisabled".into(), "UninstalledSaved".into()],
+                alphabetical: false,
+            },
+        }
+    }
+
+    #[test]
+    fn plugin_loader_state_distinguishes_consistent_split_mismatch_and_absent() {
+        let snap = snapshot_with_states("v3.3.1");
+        assert_eq!(
+            snap.plugin_loader_state("EnabledPlugin", Some("1.0.0")),
+            PluginLoaderState::EnabledConsistent
+        );
+        assert_eq!(
+            snap.plugin_loader_state("EnabledPlugin", Some("2.0.0")),
+            PluginLoaderState::VersionMismatch
+        );
+        assert_eq!(
+            snap.plugin_loader_state("DisabledPlugin", Some("1.0.0")),
+            PluginLoaderState::DisabledConsistent
+        );
+        assert_eq!(
+            snap.plugin_loader_state("SplitSavedDisabled", Some("2.0.0")),
+            PluginLoaderState::StateInconsistent {
+                memory_disabled: false,
+                saved_disabled: true,
+            }
+        );
+        assert_eq!(
+            snap.plugin_loader_state("SplitMemoryDisabled", Some("3.0.0")),
+            PluginLoaderState::StateInconsistent {
+                memory_disabled: true,
+                saved_disabled: false,
+            }
+        );
+        assert_eq!(
+            snap.plugin_loader_state("AbsentPlugin", Some("1.0.0")),
+            PluginLoaderState::NotListed
+        );
+    }
+
+    #[test]
+    fn loader_health_reports_counts_inconsistent_plugins_and_never_claims_backend_verified() {
+        let snap = snapshot_with_states("v3.3.1");
+        let health = snap.loader_health();
+        assert_eq!(health.loader_version, "v3.3.1");
+        assert!(health.version_supported);
+        assert_eq!(health.total_plugins, 4);
+        assert_eq!(health.enabled_plugins, 1);
+        assert_eq!(health.disabled_plugins, 1);
+        assert_eq!(health.hidden_plugins, 1);
+        assert_eq!(
+            health.inconsistent_plugins,
+            vec!["SplitMemoryDisabled".to_owned(), "SplitSavedDisabled".to_owned()]
+        );
+        assert!(
+            !health.backend_health_verified,
+            "Loader catalog metadata must never claim verified backend health"
+        );
+
+        let unsupported = snapshot_with_states("v3.3.0").loader_health();
+        assert!(!unsupported.version_supported);
+        assert!(!unsupported.backend_health_verified);
     }
 }

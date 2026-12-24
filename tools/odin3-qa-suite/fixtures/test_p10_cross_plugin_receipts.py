@@ -189,6 +189,58 @@ class P10Receipts(unittest.TestCase):
                 **m, "denied": (replace(m["denied"][0], restored_for=(1, "steam", "agy-test-a")),),
             })
 
+    def test_steam_parity_non_seven_word_wrappers_pass_default_and_strict_rejects(self):
+        vela_wrapper = "~/.local/share/vela/bin/vela-launch"
+        custom_b = replace(B, wrappers=("/usr/bin/armada-run", "/usr/bin/odin3-npu-run", vela_wrapper))
+        custom_trace = (
+            Witness(SOURCE, 1, "child", custom_b),
+            Witness(SOURCE, 2, "retired", custom_b),
+            Witness(SOURCE, 3, "restored", restored=(("DXVK_HDR", "0"), ("KEEP", "original")),
+                    restored_for=(2, "shortcut", "agy-test-b")),
+        )
+        # Default Steam-parity mode accepts arbitrary plugin wrapper paths.
+        self.assert_gate((custom_b,), custom_trace)
+        # Matrix also accepts Steam-parity Vela launcher path on shortcut profile.
+        def rewrap(seq):
+            return tuple(
+                replace(item, child=replace(item.child, wrappers=custom_b.wrappers))
+                if item.child is not None and item.child.route == "shortcut" else item
+                for item in seq
+            )
+        m = s26_observations()
+        self.assertEqual(verify_matrix(
+            (A, custom_b),
+            steam=m["steam"],
+            shortcut=rewrap(m["shortcut"]),
+            switch=rewrap(m["switch"]),
+            reapplied_steam=m["reapplied_steam"],
+            reapplied_shortcut=rewrap(m["reapplied_shortcut"]),
+            denied=m["denied"],
+        )["synthetic_gate"], "pass")
+        # Legacy strict mode (mirroring AURORA_DECKY_STRICT_CONSENT=1) still rejects non-allowlisted wrappers.
+        with self.assertRaisesRegex(ValueError, "unexpected wrapper"):
+            verify((custom_b,), custom_trace, strict_wrappers=True)
+
+    def test_steam_parity_still_enforces_control_steam_recursion_and_lsfg_vela_guards(self):
+        for bad_wrappers, msg in (
+            (("/usr/bin/armada-run", "bad\x00wrapper"), "invalid wrapper"),
+            (("/usr/bin/armada-run", "line\nbreak"), "invalid wrapper"),
+            (("/usr/bin/armada-run", "/usr/bin/steam.sh"), "steam wrapper recursion"),
+            (("/usr/bin/armada-run", "steam"), "steam wrapper recursion"),
+            (("/usr/bin/lsfg-vk", "~/.local/share/vela/bin/vela-launch"), "framegen conflict"),
+            (("lsfg", "/var/home/armada/.local/share/vela/bin/vela-launch"), "framegen conflict"),
+        ):
+            with self.subTest(wrappers=bad_wrappers):
+                bad_child = replace(A, wrappers=bad_wrappers)
+                bad_trace = (
+                    Witness(SOURCE, 1, "child", bad_child),
+                    Witness(SOURCE, 2, "retired", bad_child),
+                    Witness(SOURCE, 3, "restored", restored=(("DXVK_HDR", "0"), ("KEEP", "original")),
+                            restored_for=(1, "steam", "agy-test-a")),
+                )
+                with self.assertRaisesRegex(ValueError, msg):
+                    verify((bad_child,), bad_trace)
+
 
 if __name__ == "__main__":
     unittest.main()
