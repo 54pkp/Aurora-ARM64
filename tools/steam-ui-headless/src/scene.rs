@@ -58,6 +58,8 @@ pub enum Scene {
     SettingsDisplayColorEntry,
     SettingsInternetPeer,
     HomeMainMenu,
+    // Synthetic D01 material diagnostic; excluded from standard screenshot batches.
+    PowerBackdropDiagnostic,
 }
 
 impl Scene {
@@ -80,7 +82,9 @@ impl Scene {
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
-        if name == Self::SettingsInternetPeer.name() {
+        if name == Self::PowerBackdropDiagnostic.name() {
+            Some(Self::PowerBackdropDiagnostic)
+        } else if name == Self::SettingsInternetPeer.name() {
             Some(Self::SettingsInternetPeer)
         } else if name == Self::SettingsDisplayColorEntry.name() {
             Some(Self::SettingsDisplayColorEntry)
@@ -108,6 +112,7 @@ impl Scene {
             Self::SettingsDisplayColorEntry => "settings-display-color-entry",
             Self::SettingsInternetPeer => "settings-internet-peer",
             Self::HomeMainMenu => "home-main-menu",
+            Self::PowerBackdropDiagnostic => "power-backdrop-diagnostic",
         }
     }
 
@@ -121,6 +126,16 @@ impl Scene {
         presentation: FixturePresentation,
         settings: Option<&settings_capture::SettingsCapture>,
     ) {
+        if self == Self::PowerBackdropDiagnostic {
+            let rect = Rect::from_min_max(pos2(100.0, 100.0), pos2(300.0, 200.0));
+            p.rect_filled(rect, 0.0, Color32::BLACK);
+            p.rect_filled(Rect::from_min_max(pos2(200.0, 100.0), rect.max), 0.0, Color32::WHITE);
+            crate::modal_backdrop_paint::paint_power_backdrop(p, rect, 1.0, 1.0, |marker| {
+                Some(std::sync::Arc::new(marker))
+            });
+            p.rect_filled(Rect::from_min_max(pos2(200.0, 140.0), pos2(220.0, 160.0)), 0.0, Color32::MAGENTA);
+            return;
+        }
         if self == Self::SettingsInternetPeer {
             if let Some(peer) = canvas.internet_peer { peer.paint(p, screen, language); }
             return; // narrow scrolled rows and selected category only

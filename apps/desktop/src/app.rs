@@ -1273,6 +1273,7 @@ struct PendingThemeTexture {
 }
 
 pub struct SteamApp {
+    power_backdrop: crate::bigpicture::steam_ui::modal_backdrop_gl::PowerBackdrop,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     drm_root_quiet: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1720,6 +1721,10 @@ impl SteamApp {
         }
         let (local_tx, local_rx) = mpsc::channel();
         let mut app = Self {
+            power_backdrop: crate::bigpicture::steam_ui::modal_backdrop_gl::PowerBackdrop::new(
+                &cc.egui_ctx,
+                cc.gl.is_some(),
+            ),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             drm_root_quiet,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5477,7 +5482,8 @@ impl eframe::App for SteamApp {
     /// running game's wait, a verify, the headless Steam host. Closing then
     /// left an invisible process behind, and the next launch handed itself to
     /// that stuck copy. Give the tasks a moment and stop waiting for them.
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.power_backdrop.on_exit(gl);
         self.close_community_broadcast();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         drop(self.resume.take());
