@@ -151,6 +151,7 @@ pub struct LaunchEnvState {
     current: BTreeMap<String, String>,
     active_game: Option<String>,
     active_wrappers: Vec<String>,
+    dedicated_wayland: bool,
 }
 
 impl LaunchEnvState {
@@ -160,6 +161,7 @@ impl LaunchEnvState {
             baseline,
             active_game: None,
             active_wrappers: Vec::new(),
+            dedicated_wayland: false,
         }
     }
 
@@ -182,6 +184,7 @@ impl LaunchEnvState {
     /// Enter a game (restoring the clean baseline first if switching from another game).
     pub fn enter_game(&mut self, game_key: impl Into<String>, composed: &ComposedLaunch, dedicated_wayland: bool) {
         self.current = self.baseline.clone();
+        self.current.remove("AURORA_ODIN_SESSION");
         if dedicated_wayland
             && self
                 .current
@@ -198,6 +201,7 @@ impl LaunchEnvState {
         }
         self.active_game = Some(game_key.into());
         self.active_wrappers = composed.wrapper.clone();
+        self.dedicated_wayland = dedicated_wayland;
     }
 
     /// Apply a launch-scoped override (e.g. display routing) without mutating the baseline.
@@ -207,8 +211,22 @@ impl LaunchEnvState {
             return;
         }
         let key = key.into();
+        if !is_env_name(&key) {
+            return;
+        }
+        if key == "AURORA_ODIN_SESSION" {
+            self.current.remove(&key);
+            return;
+        }
         match value {
             Some(v) => {
+                if v.chars().any(|c| c.is_control() && c != '\t') {
+                    return;
+                }
+                if self.dedicated_wayland && key == GAMESCOPE_WSI && v == "1" {
+                    self.current.remove(&key);
+                    return;
+                }
                 self.current.insert(key, v);
             }
             None => {
@@ -222,6 +240,7 @@ impl LaunchEnvState {
         self.current = self.baseline.clone();
         self.active_game = None;
         self.active_wrappers.clear();
+        self.dedicated_wayland = false;
     }
 
     /// Apply the active game's environment delta relative to the baseline onto `cmd`.
@@ -406,6 +425,13 @@ fn signals_from_env<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> 
                     sig.vela_off = true;
                 }
             }
+            // Real Vela 0.25.1/0.32.1 NPU frame generation (`VELA_NPUFG=1`) conflicts
+            // with LSFG-VK frame generation; `VELA_NPUFG=0` leaves Vela SR unaffected.
+            "VELA_NPUFG" => {
+                if is_truthy(value) {
+                    sig.vela_on = true;
+                }
+            }
             "DISABLE_VELA" => {
                 if value == "0" {
                     sig.vela_on = true;
@@ -538,26 +564,78 @@ pub(super) fn detect_user_conflict(env: &[(String, String)], wrapper: &[String])
 
 /// Default-mode frame-generation signals. Unlike `user_prefix_signals` this
 /// also recognizes arbitrary plugin wrapper paths by their exact executable
-/// name (e.g. `~/.local/share/vela/bin/vela-launch`), while keeping the
-/// existing environment-flag semantics.
+/// name (e.g. `~/.local/share/vela/bin/vela-launch`), while properly tracking
+/// `env` unsets (`-u`/`--unset`/`-i`) and ignoring non-command tokens such as
+/// `KEY=VALUE` assignments or CLI flags (`--backup=/tmp/vela`).
 fn permissive_user_signals(env: &[(String, String)], wrapper: &[String]) -> FrameGenSignals {
-    let pairs = env
-        .iter()
-        .map(|(key, value)| (key.as_str(), value.as_str()))
-        .chain(
-            wrapper
-                .iter()
-                .filter_map(|word| word.split_once('='))
-                .filter(|(key, _)| is_env_name(key)),
-        );
-    let mut sig = signals_from_env(pairs);
-    for word in wrapper {
-        match wrapper_base_name(word).as_str() {
-            "lsfg-vk" | "lsfg" => sig.lsfg_on = true,
-            "vela" | "vela-run" | "vela-launch" => sig.vela_on = true,
-            _ => {}
-        }
+    let mut effective: BTreeMap<&str, &str> = BTreeMap::new();
+    for (key, value) in env {
+        effective.insert(key.as_str(), value.as_str());
     }
+    let mut lsfg_wrapper = false;
+    let mut vela_wrapper = false;
+    let mut i = 0;
+    while i < wrapper.len() {
+        let word = &wrapper[i];
+        if is_env_wrapper(word) {
+            i += 1;
+            while let Some(opt) = wrapper.get(i) {
+                match opt.as_str() {
+                    "--" => {
+                        i += 1;
+                        break;
+                    }
+                    "-" | "-i" | "--ignore-environment" => {
+                        effective.clear();
+                        i += 1;
+                    }
+                    "-u" | "--unset" => {
+                        if let Some(name) = wrapper.get(i + 1) {
+                            effective.remove(name.as_str());
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    "-C" | "--chdir" | "-S" | "--split-string" => {
+                        i += if wrapper.get(i + 1).is_some() { 2 } else { 1 };
+                    }
+                    raw if raw.starts_with("--unset=") => {
+                        effective.remove(&raw["--unset=".len()..]);
+                        i += 1;
+                    }
+                    raw if raw.starts_with("-u") && raw.len() > 2 => {
+                        effective.remove(&raw[2..]);
+                        i += 1;
+                    }
+                    raw if raw.starts_with('-') => {
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+            while let Some((key, value)) = wrapper
+                .get(i)
+                .and_then(|w| w.split_once('='))
+                .filter(|(k, _)| is_env_name(k))
+            {
+                effective.insert(key, value);
+                i += 1;
+            }
+            continue;
+        }
+        if super::runtime_config::is_wrapper_command_word(word) {
+            match wrapper_base_name(word).as_str() {
+                "lsfg-vk" | "lsfg" => lsfg_wrapper = true,
+                "vela" | "vela-run" | "vela-launch" => vela_wrapper = true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let mut sig = signals_from_env(effective);
+    sig.lsfg_on |= lsfg_wrapper;
+    sig.vela_on |= vela_wrapper;
     sig
 }
 
@@ -679,11 +757,12 @@ fn wrapper_base_name(word: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn is_steam_wrapper(word: &str) -> bool {
-    matches!(
-        wrapper_base_name(word).as_str(),
-        "steam" | "steam.exe" | "steam.sh" | "steamwebhelper" | "steamhost"
-    )
+fn scrub_session_env_in_options(options: &mut UserOptions, dedicated_wayland: bool) {
+    options.env.retain(|(key, value)| {
+        key != "AURORA_ODIN_SESSION"
+            && !(dedicated_wayland && key == GAMESCOPE_WSI && value == "1")
+    });
+    super::runtime_config::scrub_session_env_in_wrapper(&mut options.wrapper, dedicated_wayland);
 }
 
 fn compose_launch_inner(
@@ -696,6 +775,12 @@ fn compose_launch_inner(
     if plugins.env.iter().any(|(key, value)| key.contains('\0') || value.contains('\0'))
     {
         return Err(WrapperComposeError::Policy(INVALID_TEXT));
+    }
+    if plugins.env.iter().any(|(key, value)| {
+        key.chars().any(|c| c.is_control() && c != '\t')
+            || value.chars().any(|c| c.is_control() && c != '\t')
+    }) {
+        return Err(WrapperComposeError::Policy(BAD_EDIT));
     }
     for (key, value) in &plugins.env {
         if !is_env_name(key) {
@@ -726,6 +811,20 @@ fn compose_launch_inner(
     while i < parsed.wrapper.len() {
         let word = &parsed.wrapper[i];
         if is_env_wrapper(word) {
+            // In non-strict/shortcut composition, an `env` invocation carrying
+            // flags such as `-u`, `--unset=...`, `-i`, `-C`, or `-S` cannot be
+            // rewritten into a bare assignment segment without dropping `env`
+            // and stranding its flags as an executable name. Keep it intact in
+            // the custom tail instead.
+            if !strict_steam
+                && parsed
+                    .wrapper
+                    .get(i + 1)
+                    .is_some_and(|next| next.starts_with('-') && next != "--")
+            {
+                custom_tail.extend_from_slice(&parsed.wrapper[i..]);
+                break;
+            }
             i += 1;
             let mut seg = vec!["/usr/bin/env".to_string()];
             let has_dash = parsed.wrapper.get(i).is_some_and(|s| s == "--");
@@ -882,6 +981,9 @@ fn compose_launch_inner(
             wrapper.push("--dlsym".into());
         }
     }
+    if !custom_tail.is_empty() {
+        super::runtime_config::scrub_session_env_in_wrapper(&mut custom_tail, dedicated_wayland);
+    }
     wrapper.extend(custom_tail);
 
     Ok(ComposedLaunch {
@@ -1029,10 +1131,8 @@ fn permissive_prepare_with_home(
     home: Option<&str>,
 ) -> Result<UserOptions, String> {
     let mut parsed = permissive_options(user).map_err(String::from)?;
-    for word in &parsed.wrapper {
-        if is_steam_wrapper(word) {
-            return Err(STEAM.into());
-        }
+    if super::runtime_config::wrapper_invokes_steam(&parsed.wrapper) {
+        return Err(STEAM.into());
     }
     let user_sig = permissive_user_signals(&parsed.env, &parsed.wrapper);
     let explicit: BTreeSet<&str> = parsed.env.iter().map(|(key, _)| key.as_str())
@@ -1050,9 +1150,12 @@ fn permissive_prepare_with_home(
     // An existing engine wrapper (including a third-party vela-launch path)
     // satisfies the same typed request. An env setting alone, however, is not
     // a program: a typed selection must still add its requested wrapper.
-    // Keep the existing conservative basename observation for opaque tails.
+    // Check only command words (not KEY=VALUE or CLI flags).
     let mut effective_plugins = plugins.clone();
     let has_requested_wrapper = parsed.wrapper.iter().any(|word| {
+        if !super::runtime_config::is_wrapper_command_word(word) {
+            return false;
+        }
         let base = wrapper_base_name(word);
         match effective_plugins.framegen {
             FrameGenPlugin::Vela => matches!(base.as_str(), "vela" | "vela-run" | "vela-launch"),
@@ -1063,10 +1166,38 @@ fn permissive_prepare_with_home(
     if has_requested_wrapper {
         effective_plugins.framegen = FrameGenPlugin::None;
     }
+    // When a custom prefix (e.g. `~/.local/share/vela/bin/vela-launch`) precedes
+    // a known P10 wrapper (e.g. `/usr/libexec/armada/armada-game-launch`),
+    // `compose_launch_inner` preserves the tail verbatim; suppress already-present
+    // typed requests in that custom tail so wrappers are never injected twice.
+    let prefix_len = known_prefix(&parsed.wrapper);
+    if prefix_len < parsed.wrapper.len() {
+        let tail = &parsed.wrapper[prefix_len..];
+        for (idx, word) in tail.iter().enumerate() {
+            if !super::runtime_config::is_wrapper_command_word(word) {
+                continue;
+            }
+            match wrapper_base_name(word).as_str() {
+                "armada-run" | "armada-game-launch" => effective_plugins.armada_control = false,
+                "gamemoderun" => effective_plugins.gamemode = false,
+                "odin3-npu-run" | "npu-run" => effective_plugins.npu_wrapper = false,
+                "mangohud" => {
+                    if tail.get(idx + 1).is_some_and(|next| next == "--dlsym") {
+                        effective_plugins.mangohud = false;
+                        effective_plugins.mangohud_dlsym = false;
+                    } else if !effective_plugins.mangohud_dlsym {
+                        effective_plugins.mangohud = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     if effective_plugins == PluginLaunchSpec::default() {
         // Stored plugin Launch Options may already contain the complete chain.
         // A same-engine request is also satisfied above; neither case should
         // silently retain a second copy of an identical canonical P10 program.
+        scrub_session_env_in_options(&mut parsed, dedicated);
         dedup_plain_p10_wrappers(&mut parsed.wrapper);
         return Ok(parsed);
     }
@@ -2458,5 +2589,251 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn default_mode_allows_env_values_and_flags_ending_in_steam_or_vela_and_blocks_env_split_string_steam() {
+        let home = Some("/home/fixture");
+        let default = PluginLaunchSpec::default();
+
+        // KEY=VALUE assignments and CLI flags whose paths end in `/Steam` or `/vela`
+        // are not executable command words and must not trigger false recursion/conflicts.
+        let steam_env = permissive_prepare_with_home(
+            "env STEAM_DIR=/home/armada/.local/share/Steam ~/.local/share/vela/bin/vela-launch %command% -novid",
+            &default,
+            false,
+            home,
+        )
+        .unwrap();
+        assert_eq!(
+            steam_env.wrapper,
+            [
+                "env",
+                "STEAM_DIR=/home/armada/.local/share/Steam",
+                "/home/fixture/.local/share/vela/bin/vela-launch",
+            ]
+        );
+        assert!(permissive_prepare_with_home(
+            "gamescope --dir=/home/armada/.local/share/Steam -- %command%",
+            &default,
+            false,
+            home,
+        )
+        .is_ok());
+        assert!(permissive_prepare_with_home(
+            "env VELA_BACKUP=/tmp/vela lsfg-vk %command%",
+            &default,
+            false,
+            home,
+        )
+        .is_ok());
+        assert!(permissive_prepare_with_home(
+            "lsfg-vk --backup=/tmp/vela %command%",
+            &default,
+            false,
+            home,
+        )
+        .is_ok());
+
+        // An env assignment whose value ends in `/vela` must not satisfy a typed Vela request.
+        let vela = PluginLaunchSpec { framegen: FrameGenPlugin::Vela, ..Default::default() };
+        let with_backup = permissive_prepare_with_home(
+            "env VELA_BACKUP=/tmp/vela %command%",
+            &vela,
+            false,
+            home,
+        )
+        .unwrap();
+        assert!(with_backup.wrapper.iter().any(|w| w == "/usr/bin/vela"));
+
+        // `env -S` / `--split-string` cannot smuggle Steam recursion past the guard,
+        // while legitimate `env -S` plugin wrappers remain allowed.
+        for bad in [
+            r#"env -S "FOO=1 steam -silent" %command%"#,
+            "env --split-string=/usr/bin/steam %command%",
+            "env -Ssteam %command%",
+        ] {
+            assert_eq!(
+                permissive_prepare_with_home(bad, &default, false, home),
+                Err(STEAM.into()),
+                "{bad}"
+            );
+        }
+        assert!(permissive_prepare_with_home(
+            r#"env -S "FOO=1 /home/armada/.local/share/vela/bin/vela-launch" %command%"#,
+            &default,
+            false,
+            home,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn vela_npufg_conflicts_with_lsfg_while_vela_npusr_with_npufg_zero_coexists() {
+        let home = Some("/home/fixture");
+        let default = PluginLaunchSpec::default();
+        let lsfg = PluginLaunchSpec { framegen: FrameGenPlugin::LsfgVk, ..Default::default() };
+        let vela_armada = PluginLaunchSpec {
+            armada_control: true,
+            framegen: FrameGenPlugin::Vela,
+            ..Default::default()
+        };
+
+        // Live Vela NPU framegen (`VELA_NPUFG=1`) conflicts with LSFG-VK across env/wrappers.
+        for bad in [
+            "VELA_NPUFG=1 lsfg-vk %command%",
+            "VELA_NPUFG=1 ENABLE_LSFG_VK=1 %command%",
+            "env VELA_NPUFG=1 DISABLE_LSFG_SGSR=0 %command%",
+        ] {
+            assert_eq!(
+                permissive_prepare_with_home(bad, &default, false, home),
+                Err(CONFLICT.into()),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            permissive_prepare_with_home("VELA_NPUFG=1 %command%", &lsfg, false, home),
+            Err(CONFLICT.into())
+        );
+
+        // Vela NPU super-resolution with framegen explicitly off (`VELA_NPUFG=0`) coexists with LSFG,
+        // and does not contradict Vela wrapper launches.
+        assert!(permissive_prepare_with_home(
+            "VELA_NPUSR=1 VELA_NPUFG=0 lsfg-vk %command%",
+            &default,
+            false,
+            home,
+        )
+        .is_ok());
+        let sr_only = permissive_prepare_with_home(
+            "VELA_NPUSR=1 VELA_NPUFG=0 ~/.local/share/vela/bin/vela-launch %command%",
+            &vela_armada,
+            true,
+            home,
+        )
+        .unwrap();
+        assert_eq!(
+            sr_only.wrapper,
+            ["/usr/bin/armada-run", "/home/fixture/.local/share/vela/bin/vela-launch"]
+        );
+
+        // `env -u` / `--unset=` clears an earlier framegen flag so switching engines works cleanly.
+        for cleared in [
+            "ENABLE_VELA=1 env -u ENABLE_VELA lsfg-vk %command%",
+            "ENABLE_VELA=1 env --unset=ENABLE_VELA lsfg-vk %command%",
+            "VELA_NPUFG=1 env -i lsfg-vk %command%",
+        ] {
+            assert!(
+                permissive_prepare_with_home(cleared, &default, false, home).is_ok(),
+                "{cleared}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_mode_scrubs_session_marker_and_wsi_and_avoids_double_armada_after_vela() {
+        let home = Some("/home/fixture/");
+        let default = PluginLaunchSpec::default();
+
+        // Default mode scrubs AURORA_ODIN_SESSION and dedicated-Wayland ENABLE_GAMESCOPE_WSI=1
+        // from top-level env, leading `env`, and nested `env` inside custom tails.
+        let scrubbed = permissive_prepare_with_home(
+            "AURORA_ODIN_SESSION=1 ENABLE_GAMESCOPE_WSI=1 DXVK_HDR=1 env -- AURORA_ODIN_SESSION=1 ENABLE_GAMESCOPE_WSI=1 ~/.local/share/vela/bin/vela-launch env AURORA_ODIN_SESSION=1 FOO=2 %command% AURORA_ODIN_SESSION=1",
+            &default,
+            true,
+            home,
+        )
+        .unwrap();
+        assert_eq!(scrubbed.env, [("DXVK_HDR".into(), "1".into())]);
+        assert_eq!(
+            scrubbed.wrapper,
+            [
+                "/home/fixture/.local/share/vela/bin/vela-launch",
+                "env",
+                "FOO=2",
+            ]
+        );
+        assert_eq!(scrubbed.args, ["AURORA_ODIN_SESSION=1"]);
+
+        // Real Sora-style Vela + Armada libexec chain must never get a second Armada or Vela wrapper.
+        let spec = PluginLaunchSpec {
+            armada_control: true,
+            framegen: FrameGenPlugin::Vela,
+            ..Default::default()
+        };
+        let sora = permissive_prepare_with_home(
+            "~/.local/share/vela/bin/vela-launch /usr/libexec/armada/armada-game-launch %command% -novid",
+            &spec,
+            true,
+            home,
+        )
+        .unwrap();
+        assert_eq!(
+            sora.wrapper,
+            [
+                "/home/fixture/.local/share/vela/bin/vela-launch",
+                "/usr/libexec/armada/armada-game-launch",
+            ]
+        );
+        assert_eq!(sora.args, ["-novid"]);
+    }
+
+    #[test]
+    fn shortcut_and_default_composition_preserves_env_flags_and_blocks_control_or_session_overrides() {
+        // Non-strict/shortcut composition must NEVER delete `env` and strand `-u`/`--unset` as argv[0].
+        let armada = PluginLaunchSpec { armada_control: true, ..Default::default() };
+        let shortcut = compose_shortcut_launch(
+            r#"env -u SteamDeck "/mnt/SD Card/wrap.sh" %command% --keep"#,
+            &armada,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            shortcut.wrapper,
+            ["/usr/bin/armada-run", "env", "-u", "SteamDeck", "/mnt/SD Card/wrap.sh"]
+        );
+        assert_eq!(
+            compose_shortcut_launch(&shortcut.to_launch_options(), &armada, true).unwrap(),
+            shortcut
+        );
+
+        let unset_only = compose_shortcut_launch(
+            "env --unset=SteamOS AURORA_ODIN_SESSION=1 /my/wrap %command%",
+            &PluginLaunchSpec::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(unset_only.wrapper, ["env", "--unset=SteamOS", "/my/wrap"]);
+
+        // Plugin env with control characters is rejected so serialized options always round-trip.
+        let bad_plugin = PluginLaunchSpec {
+            env: vec![("DXVK_HUD".into(), "fps\ninjected".into())],
+            ..Default::default()
+        };
+        assert_eq!(
+            compose_shortcut_launch("%command%", &bad_plugin, true),
+            Err(WrapperComposeError::Policy(BAD_EDIT))
+        );
+
+        // LaunchEnvState blocks AURORA_ODIN_SESSION (even from baseline or apply_override),
+        // control chars, invalid keys, and dedicated-Wayland ENABLE_GAMESCOPE_WSI=1.
+        let baseline = BTreeMap::from([
+            ("AURORA_ODIN_SESSION".into(), "1".into()),
+            ("KEEP".into(), "ok".into()),
+        ]);
+        let mut state = LaunchEnvState::new(baseline.clone());
+        state.enter_game("steam:3447040", &ComposedLaunch::default(), true);
+        assert!(!state.current_env().contains_key("AURORA_ODIN_SESSION"));
+        state.apply_override("AURORA_ODIN_SESSION", Some("1".into()));
+        state.apply_override(GAMESCOPE_WSI, Some("1".into()));
+        state.apply_override("BAD-KEY", Some("1".into()));
+        state.apply_override("GOOD_KEY", Some("bad\nval".into()));
+        state.apply_override("GOOD_KEY", Some("safe".into()));
+        assert!(!state.current_env().contains_key("AURORA_ODIN_SESSION"));
+        assert!(!state.current_env().contains_key(GAMESCOPE_WSI));
+        assert!(!state.current_env().contains_key("BAD-KEY"));
+        assert_eq!(state.current_env().get("GOOD_KEY").map(String::as_str), Some("safe"));
+        state.exit_game();
+        assert_eq!(state.current_env(), &baseline);
     }
 }

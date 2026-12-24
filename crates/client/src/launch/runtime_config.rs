@@ -1154,6 +1154,424 @@ pub fn save_to(base_dir: &Path, app_id: AppId, cfg: &AppRuntimeConfig) -> std::i
     update_file(base_dir, app_id, |file| file.runtime = cfg.clone()).map(|_| ())
 }
 
+// ------------------------------------------------------------ P09b.06/.08 pre-update backup, migration & rollback
+
+/// Schema version for [`LaunchConfigBackup`] pre-update snapshot manifests.
+pub const BACKUP_SCHEMA_VERSION: u32 = 1;
+const MAX_BACKUP_APPS: usize = 512;
+const MAX_BACKUP_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_BACKUP_LABEL_CHARS: usize = 128;
+
+fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let pad_len = (64 - ((data.len() + 9) % 64)) % 64;
+    let mut msg = Vec::with_capacity(data.len() + 1 + pad_len + 8);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    msg.resize(msg.len() + pad_len, 0);
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.into_iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = sha256_digest(data);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn validate_backup_file_path(path: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let parent = path.parent().ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
+    for (entry, directory) in [(parent, true), (path, false)] {
+        match std::fs::symlink_metadata(entry) {
+            Ok(m) => {
+                if is_symlink_or_reparse(&m) || (if directory { !m.is_dir() } else { !m.is_file() }) {
+                    return Err(Error::new(ErrorKind::InvalidInput, "invalid backup file path"));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn valid_backup_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().count() <= MAX_BACKUP_LABEL_CHARS
+        && !label.chars().any(char::is_control)
+}
+
+fn read_raw_app_config_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::{Error, ErrorKind};
+    validate_app_config_path(path)?;
+    let file = match open_regular_readonly_nofollow(path) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Err(Error::new(ErrorKind::InvalidInput, "invalid per-app config path")),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(Error::new(ErrorKind::InvalidData, "per-app config exceeds size limit"));
+    }
+    Ok(Some(bytes))
+}
+
+/// Byte-exact pre-update snapshot entry for a single per-app launch config
+/// (`app-config/<app_id>.json`), capturing both presence and raw bytes so
+/// rollback can restore exact bytes or remove newly created files.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AppConfigBackupEntry {
+    pub app_id: AppId,
+    /// `Some(bytes)` when `app-config/<app_id>.json` existed before migration;
+    /// `None` when no file existed (default state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_bytes: Option<Vec<u8>>,
+    /// SHA-256 hex digest of `raw_bytes` when present, or empty string when absent.
+    pub sha256: String,
+}
+
+/// Verifiable, isolated pre-update backup and rollback bundle for Aurora's
+/// per-app launch configs (`app-config/<app_id>.json`), supporting safe plugin
+/// migration (`P09b.06`) and exact byte-for-byte rollback (`P09b.08`) without
+/// mutating neighbor apps or Steam VDF files.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LaunchConfigBackup {
+    pub schema: u32,
+    pub label: String,
+    pub entries: Vec<AppConfigBackupEntry>,
+    pub manifest_sha256: String,
+}
+
+impl LaunchConfigBackup {
+    fn compute_manifest_sha256(schema: u32, label: &str, entries: &[AppConfigBackupEntry]) -> String {
+        let mut buf = Vec::with_capacity(64 + label.len() + entries.len() * 80);
+        buf.extend_from_slice(b"aurora-launch-config-backup-v");
+        buf.extend_from_slice(&schema.to_le_bytes());
+        buf.push(0);
+        buf.extend_from_slice(label.as_bytes());
+        buf.push(0);
+        for entry in entries {
+            buf.extend_from_slice(&entry.app_id.to_le_bytes());
+            buf.push(u8::from(entry.raw_bytes.is_some()));
+            buf.extend_from_slice(entry.sha256.as_bytes());
+            buf.push(0);
+        }
+        sha256_hex(&buf)
+    }
+
+    /// Capture an isolated, byte-exact snapshot of the specified `app_ids`
+    /// under `base_dir/app-config/` without modifying any files.
+    pub fn capture_apps(
+        base_dir: &Path,
+        label: &str,
+        app_ids: &[AppId],
+    ) -> std::io::Result<Self> {
+        use std::io::{Error, ErrorKind};
+        if !valid_backup_label(label) {
+            return Err(Error::new(ErrorKind::InvalidInput, "invalid backup label"));
+        }
+        let mut unique_ids: Vec<AppId> = Vec::with_capacity(app_ids.len());
+        for &id in app_ids {
+            if id == 0 {
+                return Err(Error::new(ErrorKind::InvalidInput, "invalid per-app config id"));
+            }
+            unique_ids.push(id);
+        }
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+        if unique_ids.len() > MAX_BACKUP_APPS {
+            return Err(Error::new(ErrorKind::InvalidInput, "too many apps in launch config backup"));
+        }
+
+        let _guard = FILE_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = Vec::with_capacity(unique_ids.len());
+        for app_id in unique_ids {
+            let path = config_path_in(base_dir, app_id);
+            let raw_bytes = read_raw_app_config_bytes(&path)?;
+            let sha256 = raw_bytes
+                .as_deref()
+                .map(sha256_hex)
+                .unwrap_or_default();
+            entries.push(AppConfigBackupEntry {
+                app_id,
+                raw_bytes,
+                sha256,
+            });
+        }
+        let label = label.trim().to_owned();
+        let manifest_sha256 = Self::compute_manifest_sha256(BACKUP_SCHEMA_VERSION, &label, &entries);
+        Ok(Self {
+            schema: BACKUP_SCHEMA_VERSION,
+            label,
+            entries,
+            manifest_sha256,
+        })
+    }
+
+    /// Capture a bounded snapshot of all `<app_id>.json` configs currently
+    /// present under `base_dir/app-config/` (empty if the directory is absent).
+    pub fn capture_all(base_dir: &Path, label: &str) -> std::io::Result<Self> {
+        use std::io::{Error, ErrorKind};
+        if !valid_backup_label(label) {
+            return Err(Error::new(ErrorKind::InvalidInput, "invalid backup label"));
+        }
+        let dir = base_dir.join("app-config");
+        let ids = match std::fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(Error::new(ErrorKind::InvalidInput, "invalid app-config directory"));
+                }
+                let mut found = Vec::new();
+                for entry in std::fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".json")) else {
+                        continue;
+                    };
+                    let Ok(id) = stem.parse::<AppId>() else {
+                        continue;
+                    };
+                    if id != 0 {
+                        found.push(id);
+                        if found.len() > MAX_BACKUP_APPS {
+                            return Err(Error::new(
+                                ErrorKind::InvalidInput,
+                                "app-config directory exceeds backup cap",
+                            ));
+                        }
+                    }
+                }
+                found
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        Self::capture_apps(base_dir, label, &ids)
+    }
+
+    /// Verify schema, bounds, ordering, per-entry SHA-256, and overall manifest
+    /// SHA-256. Fails closed on any tampering, truncation, or corruption.
+    pub fn verify_integrity(&self) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        if self.schema != BACKUP_SCHEMA_VERSION || !valid_backup_label(&self.label) {
+            return Err(Error::new(ErrorKind::InvalidData, "invalid launch config backup header"));
+        }
+        if self.entries.len() > MAX_BACKUP_APPS {
+            return Err(Error::new(ErrorKind::InvalidData, "launch config backup exceeds entry cap"));
+        }
+        let mut prev_id = 0u32;
+        for entry in &self.entries {
+            if entry.app_id == 0 || entry.app_id <= prev_id {
+                return Err(Error::new(ErrorKind::InvalidData, "duplicate or unsorted backup app_id"));
+            }
+            prev_id = entry.app_id;
+            match entry.raw_bytes.as_deref() {
+                Some(bytes) => {
+                    if bytes.len() as u64 > MAX_CONFIG_BYTES || sha256_hex(bytes) != entry.sha256 {
+                        return Err(Error::new(ErrorKind::InvalidData, "corrupt launch config backup entry"));
+                    }
+                }
+                None => {
+                    if !entry.sha256.is_empty() {
+                        return Err(Error::new(ErrorKind::InvalidData, "corrupt absent backup entry"));
+                    }
+                }
+            }
+        }
+        let expected = Self::compute_manifest_sha256(self.schema, &self.label, &self.entries);
+        if self.manifest_sha256 != expected {
+            return Err(Error::new(ErrorKind::InvalidData, "launch config backup manifest mismatch"));
+        }
+        Ok(())
+    }
+
+    /// Atomically persist this verified backup manifest to `backup_path`
+    /// (private `0600` permissions on Unix, symlink-safe).
+    pub fn save_to_file(&self, backup_path: &Path) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        self.verify_integrity()?;
+        validate_backup_file_path(backup_path)?;
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        if bytes.len() as u64 > MAX_BACKUP_FILE_BYTES {
+            return Err(Error::new(ErrorKind::InvalidData, "backup manifest exceeds size limit"));
+        }
+        crate::store::write_private(backup_path, &bytes)
+    }
+
+    /// Load and cryptographically verify a backup manifest from `backup_path`
+    /// (rejects symlinks/reparse points, oversized files, and tampered manifests).
+    pub fn load_from_file(backup_path: &Path) -> std::io::Result<Self> {
+        use std::io::{Error, ErrorKind};
+        validate_backup_file_path(backup_path)?;
+        let file = open_regular_readonly_nofollow(backup_path)?
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid backup file path"))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_BACKUP_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_BACKUP_FILE_BYTES {
+            return Err(Error::new(ErrorKind::InvalidData, "backup manifest exceeds size limit"));
+        }
+        let payload = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        let backup: Self = serde_json::from_slice(payload)
+            .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        backup.verify_integrity()?;
+        Ok(backup)
+    }
+
+    /// Restore every captured AppID under `base_dir/app-config/` to its exact
+    /// pre-update bytes (or remove files that did not exist before the update),
+    /// leaving all unrelated neighbor AppIDs and Steam VDFs untouched.
+    pub fn rollback_to(&self, base_dir: &Path) -> std::io::Result<usize> {
+        use std::io::ErrorKind;
+        self.verify_integrity()?;
+        let _guard = FILE_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+        // Pre-validate every target path before mutating a single file.
+        for entry in &self.entries {
+            validate_app_config_path(&config_path_in(base_dir, entry.app_id))?;
+        }
+        for entry in &self.entries {
+            let path = config_path_in(base_dir, entry.app_id);
+            match entry.raw_bytes.as_deref() {
+                Some(bytes) => {
+                    crate::store::write_private(&path, bytes)?;
+                }
+                None => match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                },
+            }
+        }
+        Ok(self.entries.len())
+    }
+
+    /// Independently verify that every captured AppID under `base_dir/app-config/`
+    /// matches its exact backed-up presence and SHA-256 bytes.
+    pub fn verify_matches(&self, base_dir: &Path) -> std::io::Result<bool> {
+        self.verify_integrity()?;
+        let _guard = FILE_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in &self.entries {
+            let current = read_raw_app_config_bytes(&config_path_in(base_dir, entry.app_id))?;
+            if current.as_deref() != entry.raw_bytes.as_deref() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Run a fallible per-app launch config migration inside an isolated
+    /// backup/rollback fence (`P09b.06` / `P09b.08`). If `migrate` fails, every
+    /// captured AppID is automatically rolled back to its exact pre-update bytes.
+    pub fn migrate_with_rollback<T, E>(
+        base_dir: &Path,
+        label: &str,
+        app_ids: &[AppId],
+        migrate: impl FnOnce(&Path) -> Result<T, E>,
+    ) -> Result<(T, Self), LaunchConfigMigrationError<E>> {
+        let backup = Self::capture_apps(base_dir, label, app_ids)
+            .map_err(LaunchConfigMigrationError::Backup)?;
+        match migrate(base_dir) {
+            Ok(value) => Ok((value, backup)),
+            Err(migration_error) => {
+                let rollback_error = backup.rollback_to(base_dir).err();
+                Err(LaunchConfigMigrationError::MigrationFailed {
+                    error: migration_error,
+                    rollback_error,
+                })
+            }
+        }
+    }
+}
+
+/// Failure outcome from [`LaunchConfigBackup::migrate_with_rollback`],
+/// distinguishing pre-update backup refusal from a rolled-back migration error.
+#[derive(Debug)]
+pub enum LaunchConfigMigrationError<E> {
+    /// Capturing the pre-update backup failed before migration started.
+    Backup(std::io::Error),
+    /// Migration returned `Err(error)`; `rollback_error` is `None` when the
+    /// automatic byte-for-byte rollback succeeded.
+    MigrationFailed {
+        error: E,
+        rollback_error: Option<std::io::Error>,
+    },
+}
+
 pub fn display_preferences(app_id: AppId) -> PerGameDisplayPreferences {
     if app_id == 0 { return Default::default(); }
     let mut cache = DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2705,25 +3123,357 @@ fn strict_consent_from_setting(value: Option<&std::ffi::OsStr>) -> bool {
 
 /// Expand a leading `~/` in a wrapper command word for the default
 /// Steam-parity policy. The official launcher expands this form; the strict
-/// legacy allowlist never accepts it.
+/// legacy allowlist never accepts it. Rejects empty, relative, or
+/// control-character `HOME` values so `~/` can never collapse onto root `/`.
 pub(super) fn expand_default_wrapper_home(word: &str, home: Option<&str>) -> String {
-    let Some(home) = home else { return word.to_owned() };
+    let Some(home) = home.filter(|h| {
+        !h.is_empty() && h.starts_with('/') && !h.chars().any(char::is_control)
+    }) else {
+        return word.to_owned();
+    };
+    let trimmed = home.trim_end_matches('/');
     if word == "~" {
-        return home.to_owned();
+        return if trimmed.is_empty() { "/".to_owned() } else { trimmed.to_owned() };
     }
     match word.strip_prefix("~/") {
-        Some(rest) => format!("{home}/{rest}"),
+        Some(rest) if trimmed.is_empty() => format!("/{rest}"),
+        Some(rest) => format!("{trimmed}/{rest}"),
         None => word.to_owned(),
     }
 }
 
+fn has_unclosed_quote(raw: &str) -> bool {
+    let mut quote = None;
+    for ch in raw.chars() {
+        if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_none() && matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        }
+    }
+    quote.is_some()
+}
+
+fn is_env_wrapper_word(word: &str) -> bool {
+    matches!(word, "env" | "/usr/bin/env" | "/bin/env")
+}
+
+fn is_env_assignment_word(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(key, _)| super::is_env_name(key))
+}
+
+/// True only for wrapper tokens that represent an executable command path,
+/// excluding `KEY=VALUE` env assignments (e.g. `STEAM_DIR=/opt/Steam`,
+/// `VELA_BACKUP=/tmp/vela`) and CLI option flags (`--dir=/opt/Steam`).
+pub(super) fn is_wrapper_command_word(word: &str) -> bool {
+    !word.is_empty() && !word.starts_with('-') && !is_env_assignment_word(word)
+}
+
+fn wrapper_base_name_lower(word: &str) -> String {
+    word.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+fn is_steam_wrapper_word(word: &str) -> bool {
+    is_wrapper_command_word(word)
+        && matches!(
+            wrapper_base_name_lower(word).as_str(),
+            "steam" | "steam.exe" | "steam.sh" | "steamwebhelper" | "steamhost"
+        )
+}
+
+/// Detect Steam/steamwebhelper recursion across wrapper command words as well
+/// as `env -S` / `--split-string` payloads, without flagging `KEY=VALUE`
+/// assignments or CLI options whose values happen to end in `/steam`.
+pub(super) fn wrapper_invokes_steam(wrapper: &[String]) -> bool {
+    let mut i = 0;
+    while i < wrapper.len() {
+        let word = &wrapper[i];
+        if is_env_wrapper_word(word) {
+            i += 1;
+            while let Some(opt) = wrapper.get(i) {
+                match opt.as_str() {
+                    "--" => {
+                        i += 1;
+                        break;
+                    }
+                    "-S" | "--split-string" => {
+                        if let Some(payload) = wrapper.get(i + 1) {
+                            if super::shell_words(payload)
+                                .iter()
+                                .any(|w| is_steam_wrapper_word(w))
+                            {
+                                return true;
+                            }
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    "-u" | "--unset" | "-C" | "--chdir" => {
+                        i += if wrapper.get(i + 1).is_some() { 2 } else { 1 };
+                    }
+                    raw if raw.starts_with("--split-string=") => {
+                        let payload = &raw["--split-string=".len()..];
+                        if super::shell_words(payload)
+                            .iter()
+                            .any(|w| is_steam_wrapper_word(w))
+                        {
+                            return true;
+                        }
+                        i += 1;
+                    }
+                    raw if raw.starts_with("-S") && raw.len() > 2 => {
+                        let payload = &raw[2..];
+                        if super::shell_words(payload)
+                            .iter()
+                            .any(|w| is_steam_wrapper_word(w))
+                        {
+                            return true;
+                        }
+                        i += 1;
+                    }
+                    raw if raw.starts_with('-') => {
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+            while wrapper.get(i).is_some_and(|w| is_env_assignment_word(w)) {
+                i += 1;
+            }
+            continue;
+        }
+        if is_steam_wrapper_word(word) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Scrub `AURORA_ODIN_SESSION=...` and (on dedicated Wayland sessions)
+/// `ENABLE_GAMESCOPE_WSI=1` from `env` wrapper operand lists without modifying
+/// non-`env` wrapper arguments or game argv. Drops an `env [--]` prefix only
+/// when it had no other flags and all of its assignments were stripped.
+pub(super) fn scrub_session_env_in_wrapper(wrapper: &mut Vec<String>, dedicated_wayland: bool) {
+    let mut out = Vec::with_capacity(wrapper.len());
+    let mut i = 0;
+    while i < wrapper.len() {
+        if !is_env_wrapper_word(&wrapper[i]) {
+            out.push(wrapper[i].clone());
+            i += 1;
+            continue;
+        }
+        let mut seg = vec![wrapper[i].clone()];
+        i += 1;
+        let mut had_other_flags = false;
+        while let Some(opt) = wrapper.get(i) {
+            match opt.as_str() {
+                "--" => {
+                    seg.push(opt.clone());
+                    i += 1;
+                    break;
+                }
+                "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string" => {
+                    had_other_flags = true;
+                    seg.push(opt.clone());
+                    if let Some(arg) = wrapper.get(i + 1) {
+                        seg.push(arg.clone());
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                raw if raw.starts_with('-') => {
+                    had_other_flags = true;
+                    seg.push(opt.clone());
+                    i += 1;
+                }
+                _ => break,
+            }
+        }
+        let mut had_assignments = false;
+        let mut kept_assignments = 0usize;
+        while let Some((key, value)) = wrapper
+            .get(i)
+            .and_then(|w| w.split_once('='))
+            .filter(|(k, _)| super::is_env_name(k))
+        {
+            had_assignments = true;
+            let strip = key == "AURORA_ODIN_SESSION"
+                || (dedicated_wayland && key == "ENABLE_GAMESCOPE_WSI" && value == "1");
+            if !strip {
+                seg.push(wrapper[i].clone());
+                kept_assignments += 1;
+            }
+            i += 1;
+        }
+        if had_other_flags || !had_assignments || kept_assignments > 0 {
+            out.extend(seg);
+        }
+    }
+    *wrapper = out;
+}
+
+fn env_flag_truthy(value: &str) -> bool {
+    value == "1"
+        || value.eq_ignore_ascii_case("true")
+        || value.eq_ignore_ascii_case("on")
+        || value.eq_ignore_ascii_case("yes")
+}
+
+fn env_flag_falsy(value: &str) -> bool {
+    value == "0"
+        || value.eq_ignore_ascii_case("false")
+        || value.eq_ignore_ascii_case("off")
+        || value.eq_ignore_ascii_case("no")
+}
+
+fn evaluate_frame_generation_env(effective: &BTreeMap<&str, &str>) -> (bool, bool) {
+    let mut lsfg_on = false;
+    let mut vela_on = false;
+    for (&key, &value) in effective {
+        match key {
+            "DISABLE_LSFG_SGSR" | "DISABLE_LSFG_VK" => {
+                if value == "0" {
+                    lsfg_on = true;
+                }
+            }
+            "ENABLE_LSFG_VK" | "ENABLE_LSFG" => {
+                if env_flag_truthy(value) {
+                    lsfg_on = true;
+                }
+            }
+            "LSFG_PROCESS" => {
+                if !value.is_empty() {
+                    lsfg_on = true;
+                }
+            }
+            "LSFG_MULTIPLIER" => {
+                if !value.is_empty() && value != "0" && value != "1" {
+                    lsfg_on = true;
+                }
+            }
+            "ENABLE_VELA" | "VELA_ENABLED" | "VELA_FRAMEGEN" | "VELA_NPUFG" => {
+                if env_flag_truthy(value) {
+                    vela_on = true;
+                }
+            }
+            "DISABLE_VELA" => {
+                if value == "0" {
+                    vela_on = true;
+                }
+            }
+            "VELA_MODE" => {
+                if !value.is_empty()
+                    && !env_flag_falsy(value)
+                    && !value.eq_ignore_ascii_case("none")
+                    && !value.eq_ignore_ascii_case("disabled")
+                {
+                    vela_on = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    (lsfg_on, vela_on)
+}
+
+fn collect_effective_wrapper_env<'a>(
+    base: &mut BTreeMap<&'a str, &'a str>,
+    wrapper: &'a [String],
+) -> (bool, bool, bool) {
+    let mut lsfg_wrapper = false;
+    let mut vela_wrapper = false;
+    let mut wayland_reserved = false;
+    let mut i = 0;
+    while i < wrapper.len() {
+        let word = &wrapper[i];
+        if is_env_wrapper_word(word) {
+            i += 1;
+            while let Some(opt) = wrapper.get(i) {
+                match opt.as_str() {
+                    "--" => {
+                        i += 1;
+                        break;
+                    }
+                    "-" | "-i" | "--ignore-environment" => {
+                        base.clear();
+                        wayland_reserved = true;
+                        i += 1;
+                    }
+                    "-u" | "--unset" => {
+                        if let Some(name) = wrapper.get(i + 1) {
+                            base.remove(name.as_str());
+                            if WAYLAND_RESERVED_VARS.contains(&name.as_str()) {
+                                wayland_reserved = true;
+                            }
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    "-C" | "--chdir" | "-S" | "--split-string" => {
+                        i += if wrapper.get(i + 1).is_some() { 2 } else { 1 };
+                    }
+                    raw if raw.starts_with("--unset=") => {
+                        let name = &raw["--unset=".len()..];
+                        base.remove(name);
+                        if WAYLAND_RESERVED_VARS.contains(&name) {
+                            wayland_reserved = true;
+                        }
+                        i += 1;
+                    }
+                    raw if raw.starts_with("-u") && raw.len() > 2 => {
+                        let name = &raw[2..];
+                        base.remove(name);
+                        if WAYLAND_RESERVED_VARS.contains(&name) {
+                            wayland_reserved = true;
+                        }
+                        i += 1;
+                    }
+                    raw if raw.starts_with('-') => {
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+            while let Some((key, value)) = wrapper
+                .get(i)
+                .and_then(|w| w.split_once('='))
+                .filter(|(k, _)| super::is_env_name(k))
+            {
+                base.insert(key, value);
+                if WAYLAND_RESERVED_VARS.contains(&key) {
+                    wayland_reserved = true;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if is_wrapper_command_word(word) {
+            match wrapper_base_name_lower(word).as_str() {
+                "lsfg-vk" | "lsfg" => lsfg_wrapper = true,
+                "vela" | "vela-run" | "vela-launch" => vela_wrapper = true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    (lsfg_wrapper, vela_wrapper, wayland_reserved)
+}
+
 fn frame_generation_flags(key: &str, value: &str, lsfg_on: &mut bool, vela_on: &mut bool) {
     if (matches!(key, "DISABLE_LSFG_SGSR" | "DISABLE_LSFG_VK") && value == "0")
-        || (matches!(key, "ENABLE_LSFG_VK" | "ENABLE_LSFG") && value == "1")
+        || (matches!(key, "ENABLE_LSFG_VK" | "ENABLE_LSFG") && env_flag_truthy(value))
     {
         *lsfg_on = true;
     }
-    if (matches!(key, "ENABLE_VELA" | "VELA_ENABLED" | "VELA_FRAMEGEN") && value == "1")
+    if (matches!(key, "ENABLE_VELA" | "VELA_ENABLED" | "VELA_FRAMEGEN" | "VELA_NPUFG")
+        && env_flag_truthy(value))
         || (key == "DISABLE_VELA" && value == "0")
     {
         *vela_on = true;
@@ -2761,7 +3511,8 @@ pub fn validate_per_game_launch_options_with_strict(
 
 /// Product-default Steam-parity validation: accept any user or plugin wrapper
 /// command and its arguments. Keep only three hard guards: NUL/control
-/// characters, `steam`/`steamwebhelper` recursion, and the LSFG + Vela conflict.
+/// characters (plus unclosed quotes), `steam`/`steamwebhelper` recursion, and
+/// the LSFG + Vela conflict.
 fn validate_per_game_launch_options_default(
     raw_options: &str,
     home: Option<&str>,
@@ -2782,33 +3533,62 @@ fn validate_per_game_launch_options_default(
             "Launch Options contain control characters. Retype the options for this game and try again. Your settings were kept.",
         ));
     }
+    if has_unclosed_quote(raw_options) {
+        return Err(invalid(
+            "Invalid Launch Options. Close unmatched quotes before retrying. Your settings were kept.",
+        ));
+    }
     let parsed = super::UserOptions::parse(raw_options);
-    let mut lsfg_on = false;
-    let mut vela_on = false;
+    if wrapper_invokes_steam(&parsed.wrapper) {
+        return Err(invalid(
+            "Steam cannot run as a launch wrapper. Review Launch Options. Your settings were kept.",
+        ));
+    }
 
-    // Steam accepts ordinary environment assignments (including redirecting
-    // variables). In default mode only the frame-generation conflict flags
-    // are inspected here.
+    let mut effective_env: BTreeMap<&str, &str> = BTreeMap::new();
     for (key, value) in &parsed.env {
-        frame_generation_flags(key, value, &mut lsfg_on, &mut vela_on);
+        effective_env.insert(key.as_str(), value.as_str());
+    }
+    let (lsfg_wrapper, vela_wrapper, _) =
+        collect_effective_wrapper_env(&mut effective_env, &parsed.wrapper);
+    let (lsfg_env, vela_env) = evaluate_frame_generation_env(&effective_env);
+    if (lsfg_env || lsfg_wrapper) && (vela_env || vela_wrapper) {
+        return Err(invalid(
+            "Conflicting frame-generation or launch wrappers were requested. Review Launch Options and plugin settings. Your settings were kept.",
+        ));
     }
 
     let mut wrapper_out = Vec::with_capacity(parsed.wrapper.len());
     let mut i = 0;
     while i < parsed.wrapper.len() {
         let word = &parsed.wrapper[i];
-        if matches!(word.as_str(), "env" | "/usr/bin/env" | "/bin/env") {
+        if is_env_wrapper_word(word) {
             i += 1;
             wrapper_out.push("/usr/bin/env".to_owned());
-            if parsed.wrapper.get(i).is_some_and(|w| w == "--") {
-                wrapper_out.push("--".to_owned());
-                i += 1;
-            }
-            while let Some((key, value)) = parsed.wrapper.get(i).and_then(|w| w.split_once('=')) {
-                if !super::is_env_name(key) {
-                    break;
+            while let Some(opt) = parsed.wrapper.get(i) {
+                match opt.as_str() {
+                    "--" => {
+                        wrapper_out.push("--".to_owned());
+                        i += 1;
+                        break;
+                    }
+                    "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string" => {
+                        wrapper_out.push(opt.clone());
+                        if let Some(arg) = parsed.wrapper.get(i + 1) {
+                            wrapper_out.push(arg.clone());
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    raw if raw.starts_with('-') => {
+                        wrapper_out.push(opt.clone());
+                        i += 1;
+                    }
+                    _ => break,
                 }
-                frame_generation_flags(key, value, &mut lsfg_on, &mut vela_on);
+            }
+            while parsed.wrapper.get(i).is_some_and(|w| is_env_assignment_word(w)) {
                 wrapper_out.push(parsed.wrapper[i].clone());
                 i += 1;
             }
@@ -2816,11 +3596,6 @@ fn validate_per_game_launch_options_default(
         }
         if let Some((kind, canonical)) = canonical_safe_wrapper(word) {
             i += 1;
-            if kind == "lsfg" {
-                lsfg_on = true;
-            } else if kind == "vela" {
-                vela_on = true;
-            }
             wrapper_out.push(canonical.to_owned());
             if kind == "mangohud" && parsed.wrapper.get(i).is_some_and(|w| w == "--dlsym") {
                 wrapper_out.push("--dlsym".to_owned());
@@ -2828,38 +3603,8 @@ fn validate_per_game_launch_options_default(
             }
             continue;
         }
-        if let Some((key, value)) = word
-            .split_once('=')
-            .filter(|(key, _)| super::is_env_name(key))
-        {
-            frame_generation_flags(key, value, &mut lsfg_on, &mut vela_on);
-        }
-        let base = word
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if matches!(
-            base.as_str(),
-            "steam" | "steam.exe" | "steam.sh" | "steamwebhelper" | "steamhost"
-        ) {
-            return Err(invalid(
-                "Steam cannot run as a launch wrapper. Review Launch Options. Your settings were kept.",
-            ));
-        }
-        match base.as_str() {
-            "lsfg-vk" | "lsfg" => lsfg_on = true,
-            "vela" | "vela-run" | "vela-launch" => vela_on = true,
-            _ => {}
-        }
         wrapper_out.push(expand_default_wrapper_home(word, home));
         i += 1;
-    }
-
-    if lsfg_on && vela_on {
-        return Err(invalid(
-            "Conflicting frame-generation or launch wrappers were requested. Review Launch Options and plugin settings. Your settings were kept.",
-        ));
     }
 
     Ok(ParsedPerGameLaunchOptions {
@@ -2883,6 +3628,11 @@ fn validate_per_game_launch_options_strict(
     if raw_options.contains('\0') {
         return Err(invalid(
             "Launch Options contain a null character. Retype the options for this game and try again. Your settings were kept.",
+        ));
+    }
+    if has_unclosed_quote(raw_options) {
+        return Err(invalid(
+            "Invalid Launch Options. Close unmatched quotes before retrying. Your settings were kept.",
         ));
     }
     let parsed = super::UserOptions::parse(raw_options);
@@ -2998,7 +3748,7 @@ pub fn prepare_per_game_launch(
 ) -> Result<PerGameLaunchSpec, LaunchFailureDiagnostic> {
     check_library_path(req.app_id, req.install_dir, req.require_manifest)?;
 
-    let parsed = validate_per_game_launch_options(req.launch_options)?;
+    let mut parsed = validate_per_game_launch_options(req.launch_options)?;
     for (key, value) in req.extra_env {
         if !super::is_env_name(key)
             || key.chars().any(char::is_control)
@@ -3017,6 +3767,26 @@ pub fn prepare_per_game_launch(
         }
     }
 
+    // Enforce cross-boundary LSFG + Vela conflict detection across the merged
+    // `(extra_env, launch_options.env, launch_options.wrapper)` before runtime
+    // assembly so plugin/session env cannot silently collide with per-game wrappers.
+    let mut combined_fg_env: BTreeMap<&str, &str> = BTreeMap::new();
+    for (key, value) in req.extra_env {
+        combined_fg_env.insert(key.as_str(), value.as_str());
+    }
+    for (key, value) in &parsed.env {
+        combined_fg_env.insert(key.as_str(), value.as_str());
+    }
+    let (lsfg_wrapper, vela_wrapper, wrapper_reserves_wayland) =
+        collect_effective_wrapper_env(&mut combined_fg_env, &parsed.wrapper);
+    let (lsfg_env, vela_env) = evaluate_frame_generation_env(&combined_fg_env);
+    if (lsfg_env || lsfg_wrapper) && (vela_env || vela_wrapper) {
+        return Err(diagnose_ordinary_fault(
+            OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions,
+            Some("Conflicting frame-generation or launch wrappers were requested. Review Launch Options and plugin settings. Your settings were kept."),
+        ));
+    }
+
     let resolution = resolve_runtime(&req.resolve, req.prefer_arm64);
     if let Some(diag) = diagnose_runtime_resolution(&resolution, req.resolve.config) {
         return Err(diag);
@@ -3029,13 +3799,19 @@ pub fn prepare_per_game_launch(
     for (key, value) in &parsed.env {
         env.insert(key.clone(), value.clone());
     }
-    env = merge_proton_wayland_env_for_preference(
-        &env,
-        req.wayland_preference,
-        &resolution,
-        req.resolve.discovered_tools,
-        &req.wayland_ctx,
-    );
+    // Never leak Aurora's host session marker into a game child via extra_env
+    // or Launch Options (including nested `env` wrapper invocations).
+    env.remove("AURORA_ODIN_SESSION");
+    scrub_session_env_in_wrapper(&mut parsed.wrapper, false);
+    if !wrapper_reserves_wayland {
+        env = merge_proton_wayland_env_for_preference(
+            &env,
+            req.wayland_preference,
+            &resolution,
+            req.resolve.discovered_tools,
+            &req.wayland_ctx,
+        );
+    }
     let app_id_str = req.app_id.to_string();
     env.entry("SteamAppId".to_owned()).or_insert_with(|| app_id_str.clone());
     env.entry("SteamGameId".to_owned()).or_insert(app_id_str);
@@ -5432,5 +6208,246 @@ mod tests {
             std::os::unix::fs::symlink(&sym_sh, &link_sh).unwrap();
             assert_eq!(resolve_linux_binary_kind(&link_sh, &sym_dir), BinaryKind::LinuxScript);
         }
+    }
+
+    #[test]
+    fn p09b_06_08_launch_config_backup_migration_and_verified_rollback_preserves_neighbors_and_vdf() {
+        // FIPS 180-4 SHA-256 test vector.
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("aurora");
+        let steam_vdf = tmp.path().join("steam/config/config.vdf");
+        std::fs::create_dir_all(steam_vdf.parent().unwrap()).unwrap();
+        let vdf_bytes = b"\"InstallConfigStore\" { \"CompatToolMapping\" {} }\n";
+        std::fs::write(&steam_vdf, vdf_bytes).unwrap();
+
+        let sora_cfg = AppRuntimeConfig {
+            schema: SCHEMA_VERSION,
+            compat_tool: Some("proton_11-arm64".into()),
+            arm_guest_steamclient: false,
+            prefer_wayland_proton: true,
+            resolution_override: Some("1280x720".into()),
+            apply_resolution_to_internal: false,
+        };
+        let tunic_neighbor = AppRuntimeConfig {
+            schema: SCHEMA_VERSION,
+            compat_tool: Some("WC-Proton-GE-10".into()),
+            arm_guest_steamclient: true,
+            prefer_wayland_proton: false,
+            resolution_override: Some("Default".into()),
+            apply_resolution_to_internal: false,
+        };
+        save_to(&base, 3447040, &sora_cfg).unwrap();
+        save_to(&base, 553420, &tunic_neighbor).unwrap();
+        let sora_original_bytes = std::fs::read(config_path_in(&base, 3447040)).unwrap();
+        let tunic_original_bytes = std::fs::read(config_path_in(&base, 553420)).unwrap();
+        assert!(!config_path_in(&base, 210970).exists());
+
+        // Capture isolated pre-update backup for Sora (existing) + App 210970 (absent),
+        // persist to disk, reload, and verify cryptographic integrity.
+        let backup_file = tmp.path().join("backups/vela-pre-update.json");
+        let captured =
+            LaunchConfigBackup::capture_apps(&base, "vela-0.25.1-to-0.32.1", &[210970, 3447040, 3447040])
+                .unwrap();
+        assert_eq!(captured.entries.len(), 2);
+        captured.save_to_file(&backup_file).unwrap();
+        let reloaded = LaunchConfigBackup::load_from_file(&backup_file).unwrap();
+        assert_eq!(reloaded, captured);
+        assert!(reloaded.verify_matches(&base).unwrap());
+
+        // Simulate Vela migration mutating 3447040 and creating a new 210970 config.
+        let migrated_sora = AppRuntimeConfig {
+            resolution_override: Some("Default".into()),
+            ..sora_cfg.clone()
+        };
+        save_to(&base, 3447040, &migrated_sora).unwrap();
+        save_to(
+            &base,
+            210970,
+            &AppRuntimeConfig {
+                resolution_override: Some("Native".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!reloaded.verify_matches(&base).unwrap());
+        assert!(config_path_in(&base, 210970).is_file());
+
+        // P09b.08 rollback restores 3447040 byte-for-byte, removes newly created 210970,
+        // and leaves neighbor 553420 and Steam config.vdf completely untouched.
+        assert_eq!(reloaded.rollback_to(&base).unwrap(), 2);
+        assert!(reloaded.verify_matches(&base).unwrap());
+        assert_eq!(std::fs::read(config_path_in(&base, 3447040)).unwrap(), sora_original_bytes);
+        assert!(!config_path_in(&base, 210970).exists());
+        assert_eq!(std::fs::read(config_path_in(&base, 553420)).unwrap(), tunic_original_bytes);
+        assert_eq!(std::fs::read(&steam_vdf).unwrap(), vdf_bytes);
+
+        // Automatic rollback when a mid-migration step fails leaves zero residual mutations.
+        let err = LaunchConfigBackup::migrate_with_rollback(
+            &base,
+            "vela-failed-migration",
+            &[3447040, 210970],
+            |dir| -> Result<(), &'static str> {
+                save_to(dir, 3447040, &migrated_sora).unwrap();
+                save_to(dir, 210970, &migrated_sora).unwrap();
+                Err("checksum mismatch mid-migration")
+            },
+        )
+        .unwrap_err();
+        match err {
+            LaunchConfigMigrationError::MigrationFailed {
+                error,
+                rollback_error,
+            } => {
+                assert_eq!(error, "checksum mismatch mid-migration");
+                assert!(rollback_error.is_none());
+            }
+            LaunchConfigMigrationError::Backup(e) => panic!("unexpected backup error: {e}"),
+        }
+        assert_eq!(std::fs::read(config_path_in(&base, 3447040)).unwrap(), sora_original_bytes);
+        assert!(!config_path_in(&base, 210970).exists());
+        assert_eq!(std::fs::read(config_path_in(&base, 553420)).unwrap(), tunic_original_bytes);
+
+        // Tampered or truncated backup manifests fail closed without touching live configs.
+        let mut tampered = reloaded.clone();
+        tampered.entries[1].raw_bytes = Some(b"{\"tampered\":true}".to_vec());
+        assert!(tampered.verify_integrity().is_err());
+        assert!(tampered.rollback_to(&base).is_err());
+        let raw_backup = std::fs::read_to_string(&backup_file).unwrap();
+        let bad_backup_file = tmp.path().join("backups/tampered.json");
+        std::fs::write(&bad_backup_file, raw_backup.replace("vela-0.25.1-to-0.32.1", "vela-tampered"))
+            .unwrap();
+        assert!(LaunchConfigBackup::load_from_file(&bad_backup_file).is_err());
+        assert_eq!(std::fs::read(config_path_in(&base, 3447040)).unwrap(), sora_original_bytes);
+
+        // capture_all discovers all existing valid app configs cleanly.
+        let all = LaunchConfigBackup::capture_all(&base, "full-pre-update").unwrap();
+        assert_eq!(
+            all.entries.iter().map(|e| e.app_id).collect::<Vec<_>>(),
+            vec![553420, 3447040]
+        );
+        assert!(all.verify_matches(&base).unwrap());
+    }
+
+    #[test]
+    fn default_and_strict_launch_options_hardening_quotes_home_vela_npufg_and_cross_env_isolation() {
+        // 1. Safe HOME expansion rejects empty, relative, and control-char values.
+        assert_eq!(
+            expand_default_wrapper_home("~/.local/share/vela/bin/vela-launch", Some("")),
+            "~/.local/share/vela/bin/vela-launch"
+        );
+        assert_eq!(
+            expand_default_wrapper_home("~/.local/share/vela/bin/vela-launch", Some("relative/home")),
+            "~/.local/share/vela/bin/vela-launch"
+        );
+        assert_eq!(
+            expand_default_wrapper_home("~/.local/share/vela/bin/vela-launch", Some("/home/bad\nuser")),
+            "~/.local/share/vela/bin/vela-launch"
+        );
+        assert_eq!(
+            expand_default_wrapper_home("~/.local/share/vela/bin/vela-launch", Some("/home/fixture/")),
+            "/home/fixture/.local/share/vela/bin/vela-launch"
+        );
+
+        // 2. Unclosed quotes fail closed in BOTH default and strict modes.
+        for bad_quote in ["FOO='unclosed %command%", r#"~/.local/share/vela/bin/vela-launch "%command%"#] {
+            assert!(validate_per_game_launch_options_default(bad_quote, Some("/home/fixture")).is_err());
+            assert!(validate_per_game_launch_options_with_strict(bad_quote, true).is_err());
+        }
+
+        // 3. Default mode: last-assignment-wins, env -u, VELA_NPUFG conflict, and non-command paths.
+        assert!(validate_per_game_launch_options_default(
+            "ENABLE_VELA=1 ENABLE_VELA=0 lsfg-vk %command%",
+            Some("/home/fixture"),
+        )
+        .is_ok());
+        assert!(validate_per_game_launch_options_default(
+            "ENABLE_VELA=1 env -u ENABLE_VELA lsfg-vk %command%",
+            Some("/home/fixture"),
+        )
+        .is_ok());
+        assert!(validate_per_game_launch_options_default(
+            "VELA_NPUSR=1 VELA_NPUFG=0 lsfg-vk %command%",
+            Some("/home/fixture"),
+        )
+        .is_ok());
+        assert!(validate_per_game_launch_options_default(
+            "VELA_NPUFG=1 lsfg-vk %command%",
+            Some("/home/fixture"),
+        )
+        .is_err());
+        assert!(validate_per_game_launch_options_with_strict("VELA_NPUFG=1 lsfg-vk %command%", true).is_err());
+        assert!(validate_per_game_launch_options_default(
+            "env STEAM_DIR=/opt/Steam ~/.local/share/vela/bin/vela-launch %command%",
+            Some("/home/fixture"),
+        )
+        .is_ok());
+        assert!(validate_per_game_launch_options_default(
+            "gamescope --backup=/tmp/vela lsfg-vk %command%",
+            Some("/home/fixture"),
+        )
+        .is_ok());
+        assert!(validate_per_game_launch_options_default(
+            r#"env -S "steam -silent" %command%"#,
+            Some("/home/fixture"),
+        )
+        .is_err());
+
+        // 4. prepare_per_game_launch catches cross-boundary extra_env vs wrapper conflicts,
+        //    scrubs AURORA_ODIN_SESSION, and respects env wrapper Wayland overrides.
+        let tmp = tempfile::tempdir().unwrap();
+        let game_dir = tmp.path().join("steamapps/common/Sora");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        let tools = sample_tools();
+        let cfg = AppRuntimeConfig {
+            compat_tool: Some("proton_11-arm64".into()),
+            prefer_wayland_proton: true,
+            ..Default::default()
+        };
+        let wayland_ctx = ProtonWaylandContext {
+            wayland_display: Some("wayland-1"),
+            gamescope_active: false,
+            steam_input_active: false,
+        };
+
+        let conflict_extra = BTreeMap::from([("VELA_NPUFG".into(), "1".into())]);
+        let conflict_req = PerGameLaunchRequest {
+            app_id: 3447040,
+            install_dir: &game_dir,
+            require_manifest: false,
+            offline: true,
+            launch_options: "lsfg-vk %command%",
+            extra_env: &conflict_extra,
+            wayland_preference: ProtonWaylandPreference::PreferWayland,
+            wayland_ctx,
+            resolve: windows_input(BinaryKind::WindowsX64ViaProtonFex, &cfg, &tools),
+            prefer_arm64: true,
+        };
+        let diag = prepare_per_game_launch(&conflict_req).unwrap_err();
+        assert_eq!(diag.fault, OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions);
+        assert!(!diag.should_request_steam_handoff);
+
+        let clean_extra = BTreeMap::from([("AURORA_ODIN_SESSION".into(), "1".into())]);
+        let clean_req = PerGameLaunchRequest {
+            app_id: 3447040,
+            install_dir: &game_dir,
+            require_manifest: false,
+            offline: true,
+            launch_options: "env AURORA_ODIN_SESSION=1 PROTON_ENABLE_WAYLAND=0 %command% -novid",
+            extra_env: &clean_extra,
+            wayland_preference: ProtonWaylandPreference::PreferWayland,
+            wayland_ctx,
+            resolve: windows_input(BinaryKind::WindowsX64ViaProtonFex, &cfg, &tools),
+            prefer_arm64: true,
+        };
+        let spec = prepare_per_game_launch(&clean_req).unwrap();
+        assert!(!spec.env.contains_key("AURORA_ODIN_SESSION"));
+        assert!(!spec.wrapper.iter().any(|w| w.starts_with("AURORA_ODIN_SESSION=")));
+        assert!(!spec.env.contains_key(ENV_PROTON_ENABLE_WAYLAND));
+        assert!(!spec.env.contains_key(ENV_DISABLE_WINE_WAYLAND_OVERLAY));
     }
 }

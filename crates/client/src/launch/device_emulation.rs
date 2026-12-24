@@ -11,10 +11,10 @@
 use super::{UserOptions, is_env_name};
 use model::AppId;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const ENV_STEAM_DECK: &str = "SteamDeck";
 pub const ENV_STEAM_OS: &str = "SteamOS";
@@ -283,7 +283,12 @@ impl DeviceEmulationPolicy {
 }
 
 fn is_valid_emulation_entry(key: &str, value: &str) -> bool {
-    is_env_name(key) && !key.contains('\0') && !value.contains('\0') && !is_protected_env_var(key)
+    is_env_name(key)
+        && !key.chars().any(char::is_control)
+        && !value.chars().any(|c| c.is_control() && c != '\t')
+        && !matches!(key, "AURORA_ODIN_SESSION" | "AURORA_LAUNCH_REVISION")
+        && !key.starts_with("STEAM_COMPAT_")
+        && !is_protected_env_var(key)
 }
 
 /// Extract all environment variable keys explicitly controlled by a user's
@@ -524,58 +529,104 @@ impl PolicyStore {
 /// Stored strictly inside Aurora's own config directory (never Steam VDFs).
 pub const STORE_FILE_NAME: &str = "device-emulation.json";
 
+const MAX_POLICY_FILE_BYTES: u64 = 256 * 1024;
+static POLICY_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+fn is_policy_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn validate_policy_path(path: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let parent = path.parent().ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
+    for (entry, directory) in [(parent, true), (path, false)] {
+        match std::fs::symlink_metadata(entry) {
+            Ok(meta) => {
+                if is_policy_symlink_or_reparse(&meta)
+                    || (if directory { !meta.is_dir() } else { !meta.is_file() })
+                {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "invalid device-emulation policy path",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn read_policies_strict(path: &Path) -> std::io::Result<BTreeMap<AppId, DeviceEmulationPolicy>> {
+    use std::io::{Error, ErrorKind};
+    validate_policy_path(path)?;
+    #[cfg(unix)]
+    let open = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+    };
+    #[cfg(not(unix))]
+    let open = std::fs::File::open(path);
+    let file = match open {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "device-emulation path is not a file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_POLICY_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_POLICY_FILE_BYTES {
+        return Err(Error::new(ErrorKind::InvalidData, "device-emulation policy file too large"));
+    }
+    let payload = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let parsed: BTreeMap<AppId, DeviceEmulationPolicy> = serde_json::from_slice(payload)
+        .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+    Ok(parsed
+        .into_iter()
+        .filter(|(id, p)| *id != 0 && !p.is_default())
+        .collect())
+}
+
 /// Path to Aurora's per-game device emulation JSON store.
 pub fn store_path() -> PathBuf {
     crate::store::config_dir().join(STORE_FILE_NAME)
 }
 
 /// Read persisted per-game device emulation policies from an Aurora JSON file.
-/// Missing or unreadable files gracefully yield an empty map.
+/// Missing or unreadable files gracefully yield an empty map without mutating disk.
 pub fn load_policies_from_path(path: &Path) -> BTreeMap<AppId, DeviceEmulationPolicy> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return BTreeMap::new();
-    };
-    let Ok(parsed) = serde_json::from_slice::<BTreeMap<AppId, DeviceEmulationPolicy>>(&bytes) else {
-        return BTreeMap::new();
-    };
-    parsed
-        .into_iter()
-        .filter(|(id, p)| *id != 0 && !p.is_default())
-        .collect()
+    read_policies_strict(path).unwrap_or_default()
 }
 
-/// Atomically persist per-game device emulation policies to an Aurora JSON file.
-/// Never touches Steam VDF files.
+/// Atomically persist per-game device emulation policies to an Aurora JSON file
+/// (private permissions, symlink-safe). Never touches Steam VDF files.
 pub fn save_policies_to_path(
     path: &Path,
     policies: &BTreeMap<AppId, DeviceEmulationPolicy>,
 ) -> std::io::Result<()> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    validate_policy_path(path)?;
     let filtered: BTreeMap<AppId, &DeviceEmulationPolicy> = policies
         .iter()
         .filter(|(id, p)| **id != 0 && !p.is_default())
         .map(|(id, p)| (*id, p))
         .collect();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let payload = serde_json::to_vec_pretty(&filtered)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(
-        ".{STORE_FILE_NAME}.{}.{seq}.tmp",
-        std::process::id()
-    ));
-    let write_res = std::fs::write(&tmp, payload);
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    crate::store::write_private(path, &payload)
 }
 
 /// Read a single game's persisted policy from `path`, defaulting to `NativeOdin3`.
@@ -589,14 +640,16 @@ pub fn persisted_policy_at(path: &Path, app_id: AppId) -> DeviceEmulationPolicy 
 }
 
 /// Update and persist a single game's policy in `path`. Returns `Ok(true)` if
-/// the stored policy changed.
+/// the stored policy changed. Serializes read-modify-write transactions and
+/// fails closed on corrupt existing JSON rather than wiping neighbor entries.
 pub fn persist_policy_at(
     path: &Path,
     app_id: AppId,
     value: DeviceEmulationPolicy,
 ) -> std::io::Result<bool> {
+    let _lock = POLICY_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = PolicyStore::default();
-    store.load(load_policies_from_path(path));
+    store.load(read_policies_strict(path)?);
     let changed = store.set(app_id, value);
     if changed || !path.is_file() {
         save_policies_to_path(path, &store.save())?;
@@ -638,16 +691,22 @@ pub fn effective_policy(app_id: AppId) -> DeviceEmulationPolicy {
 }
 
 pub fn set_policy(app_id: AppId, value: DeviceEmulationPolicy) {
-    let (changed, snapshot) = {
-        let mut guard = POLICIES.lock().unwrap();
+    let (prev, snapshot) = {
+        let mut guard = POLICIES.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = guard.get(app_id);
         let changed = guard.set(app_id, value);
-        (changed, changed.then(|| guard.save()))
+        (prev, changed.then(|| guard.save()))
     };
     if let Some(snapshot) = snapshot {
-        let _ = save_policies_to_path(&store_path(), &snapshot);
-        crate::preferences_changed();
+        if save_policies_to_path(&store_path(), &snapshot).is_ok() {
+            crate::preferences_changed();
+        } else {
+            // Roll back in-memory state when durable persistence fails so
+            // launches never diverge silently from disk.
+            let mut guard = POLICIES.lock().unwrap_or_else(|e| e.into_inner());
+            guard.set(app_id, prev);
+        }
     }
-    let _ = changed;
 }
 
 pub fn set_preset(app_id: AppId, preset: DeviceEmulationPreset) {
@@ -1217,5 +1276,59 @@ mod tests {
         // Matching app exit clears active state cleanly.
         clear_after_exit(553420);
         assert!(!active_state_snapshot().is_active());
+    }
+
+    #[test]
+    fn custom_preset_blocks_session_markers_compat_vars_and_control_chars() {
+        let custom = DeviceEmulationPolicy::custom(BTreeMap::from([
+            ("AURORA_ODIN_SESSION".into(), "1".into()),
+            ("AURORA_LAUNCH_REVISION".into(), "99".into()),
+            ("STEAM_COMPAT_DATA_PATH".into(), "/tmp/hijack".into()),
+            ("BAD_CONTROL".into(), "line1\nline2".into()),
+            ("SAFE_CUSTOM".into(), "ok".into()),
+        ]));
+        let resolved = custom.resolve_env_for_launch_options("");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved.get("SAFE_CUSTOM").map(String::as_str), Some("ok"));
+    }
+
+    #[test]
+    fn corrupt_policy_file_fails_closed_on_persist_and_concurrent_updates_keep_all_apps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_file = tmp.path().join(STORE_FILE_NAME);
+        let corrupt = b"{truncated-json";
+        std::fs::write(&store_file, corrupt).unwrap();
+
+        // Read-only load degrades gracefully without touching the corrupt file.
+        assert!(load_policies_from_path(&store_file).is_empty());
+        assert_eq!(std::fs::read(&store_file).unwrap(), corrupt);
+
+        // Persisting into a corrupt file fails closed rather than wiping other apps' policies.
+        let oled = DeviceEmulationPolicy::from_preset(DeviceEmulationPreset::SteamDeckOled);
+        let err = persist_policy_at(&store_file, 553420, oled.clone()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&store_file).unwrap(), corrupt);
+
+        // Concurrent persists for distinct AppIDs never clobber each other.
+        let clean_file = tmp.path().join("concurrent.json");
+        let lcd = DeviceEmulationPolicy::from_preset(DeviceEmulationPreset::SteamDeckLcd);
+        std::thread::scope(|scope| {
+            let f1 = &clean_file;
+            let f2 = &clean_file;
+            let p1 = oled.clone();
+            let p2 = lcd.clone();
+            scope.spawn(move || {
+                for _ in 0..8 {
+                    persist_policy_at(f1, 553420, p1.clone()).unwrap();
+                }
+            });
+            scope.spawn(move || {
+                for _ in 0..8 {
+                    persist_policy_at(f2, 3447040, p2.clone()).unwrap();
+                }
+            });
+        });
+        assert_eq!(persisted_policy_at(&clean_file, 553420), oled);
+        assert_eq!(persisted_policy_at(&clean_file, 3447040), lcd);
     }
 }
