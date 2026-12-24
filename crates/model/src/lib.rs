@@ -3758,6 +3758,38 @@ pub mod art {
         }
 
         #[test]
+        fn public_locale_card_chain_without_catalog_keeps_generated_alias_portrait_only() {
+            let id = 4_012_052_206;
+            for (lang, dense) in [("schinese", true), ("english", false)] {
+                let request = capsule_for_locale(id, lang, dense);
+                let (role, urls) = candidate_urls_with_slot(&request).unwrap();
+                assert_eq!(role, PORTRAIT);
+                assert_eq!(urls, [
+                    format!("{ASSETS}/{id}/{PORTRAIT}"),
+                    format!("{CDN}/{id}/{PORTRAIT}"),
+                    portrait_fallback(id),
+                    format!("{CDN}/{id}/{GENERATED_PORTRAIT}"),
+                ]);
+                assert!(urls.iter().all(|url| slot(url.rsplit('/').next().unwrap()) == PORTRAIT));
+                let (header, headers) = candidate_urls_with_slot(&header_for_locale(id, lang, dense)).unwrap();
+                assert_eq!(header, "header.jpg");
+                assert!(headers.iter().all(|url| !url.contains("portrait.png")));
+            }
+            for path in ["library_capsule_2x_schinese.jpg", "library_capsule_schinese_2x.webp",
+                         "library_600x900_2x.jpg", "game_capsule_2x_pt-br.png"] {
+                assert_eq!(slot(path), PORTRAIT);
+                assert_eq!(catalog_slot(&format!("abcdef/{path}")), Some(PORTRAIT));
+            }
+            // Renderer alias only: never allow a query-bearing local path or
+            // a generated portrait in a catalogue-provided fallback chain.
+            assert_eq!(slot(GENERATED_PORTRAIT), PORTRAIT);
+            assert_eq!(catalog_slot(GENERATED_PORTRAIT), None);
+            assert!(candidate_urls_with_slot(&format!(
+                "{ASSETS}/{id}/{PORTRAIT}{ART_QUERY}schinese,{GENERATED_PORTRAIT}"
+            )).is_none());
+        }
+
+        #[test]
         fn generated_portrait_fallbacks_follow_modern_and_classic_capsules() {
             let request = format!("{ASSETS}/42/{PORTRAIT}{ART_QUERY}schinese");
             let (role, urls) = candidate_urls_with_slot(&request).unwrap();

@@ -666,10 +666,11 @@ fn card_art_urls(
         return vec![remote];
     };
     if !rect.intersect(ui.clip_rect()).is_positive() { return Vec::new(); }
-    let portraits = matches!(kind, CachedArtwork::Portrait).then(|| local_game_art_loader(ui));
-    // A header can disclose valid dimensions even when its payload is corrupt.
-    // Skip only failed URLs for this app/owner/locale, with a bounded retry.
-    const MAX_FAILED_PORTRAITS: usize = 4;
+    // The production context has no general file URL loader. Admit only
+    // same-app, same-slot bytes for both card shapes, not merely portraits.
+    // A valid dimension header can still hide a corrupt image payload.
+    let loader = local_game_art_loader(ui);
+    const MAX_FAILED_CARD_ART: usize = 4;
     #[derive(Clone)]
     enum Lookup { Pending, Checked(Option<String>, Vec<String>) }
     type Entry = (Instant, Lookup);
@@ -677,7 +678,6 @@ fn card_art_urls(
     let mut rejected = match ui.data(|d| d.get_temp::<Entry>(key)).filter(|(at, _)| at.elapsed() < Duration::from_secs(180)) {
         Some((_, Lookup::Pending)) => return Vec::new(),
         Some((_, Lookup::Checked(Some(local), mut rejected))) => {
-            let Some(loader) = portraits.as_ref() else { return vec![local, remote]; };
             match egui::Image::new(local.as_str()).load_for_size(ui.ctx(), rect.size()) {
                 // A resident or decoding texture does not need another source
                 // read just because the compressed-source LRU evicted it.
@@ -690,7 +690,7 @@ fn card_art_urls(
         Some((_, Lookup::Checked(None, _))) => return vec![remote],
         None => Vec::new(),
     };
-    if rejected.len() >= MAX_FAILED_PORTRAITS {
+    if rejected.len() >= MAX_FAILED_CARD_ART {
         ui.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Checked(None, rejected))));
         return vec![remote];
     }
@@ -706,18 +706,14 @@ fn card_art_urls(
     runtime.spawn_blocking(move || {
         let catalog = model::art::catalog_paths_by_locale_and_density(app, kind.slot(), lang, prefer_2x);
         let local = loop {
-            if rejected.len() >= MAX_FAILED_PORTRAITS { break None; }
+            if rejected.len() >= MAX_FAILED_CARD_ART { break None; }
             let Some(uri) = card_file_with_tiers(&root, account, app, kind, lang, &catalog, prefer_2x, &rejected)
                 else { break None; };
-            if let Some(loader) = portraits.as_ref() {
-                if let Some(bytes) = read_selected_game_art(&root, &uri, kind) {
-                    loader.insert(uri.clone(), bytes);
-                } else {
-                    rejected.push(uri);
-                    continue;
-                }
+            if let Some(bytes) = read_selected_game_art(&root, &uri, kind) {
+                loader.insert(uri.clone(), bytes);
+                break Some(uri);
             }
-            break Some(uri);
+            rejected.push(uri);
         };
         ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Checked(local, rejected))));
         drop(permit);
@@ -1114,6 +1110,76 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(saw_bad, "must exercise the selected candidate's actual decoder failure");
+    }
+
+    #[test]
+    fn shared_header_loader_uses_owner_then_localized_hash_without_general_file_access() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let app = 983_710;
+        let hash = root.join("appcache/librarycache").join(app.to_string()).join("a".repeat(40));
+        let owner = root.join("userdata/7/config/grid");
+        std::fs::create_dir_all(&hash).unwrap();
+        std::fs::create_dir_all(&owner).unwrap();
+        let lang = steam_artwork_language();
+        let suffix = if lang.is_empty() { String::new() } else { format!("_{lang}") };
+        let good = hash.join(format!("library_header{suffix}.png"));
+        let bad = hash.join(format!("header{suffix}.png"));
+        let custom = owner.join(format!("{app}.png"));
+        let unrelated = owner.join("983711.png");
+        for path in [&good, &custom, &unrelated] {
+            image::RgbImage::new(90, 60).save(path).unwrap();
+        }
+        // A header that passes dimension inspection but fails actual decode
+        // must not poison the valid same-locale versioned cache fallback.
+        let bytes = std::fs::read(&good).unwrap();
+        let truncated = (33..bytes.len()).find(|&n| {
+            static_art_dimensions(std::io::Cursor::new(&bytes[..n])) == Some((90, 60))
+                && image::load_from_memory(&bytes[..n]).is_err()
+        }).expect("fixture must pass the dimension probe but fail decoding");
+        std::fs::write(&bad, &bytes[..truncated]).unwrap();
+        let [good, bad, custom, unrelated] = [good, bad, custom, unrelated]
+            .map(|p| file_url(p).unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        assert!(ctx.try_load_bytes(&custom).is_err());
+        assert!(ctx.try_load_bytes(&unrelated).is_err());
+
+        let resolve = |account, expected: &String| {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut saw_bad = false;
+            loop {
+                let mut ready = false;
+                let mut frame = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    let rect = Rect::from_min_size(ui.clip_rect().min, egui::vec2(90.0, 60.0));
+                    let urls = header_urls(ui, Some((root, rt.handle(), account)), app, rect);
+                    if urls.first() == Some(&bad) { saw_bad = true; }
+                    if urls.first() == Some(expected) {
+                        assert_eq!(urls.len(), 2);
+                        assert!(matches!(ctx.try_load_bytes(expected), Ok(BytesPoll::Ready { .. })));
+                        ready = matches!(egui::Image::new(expected.as_str()).load_for_size(&ctx, rect.size()),
+                            Ok(egui::load::TexturePoll::Ready { ref texture }) if texture.size == egui::vec2(90.0, 60.0));
+                    } else {
+                        assert!(urls.is_empty() || urls.first() == Some(&bad),
+                            "do not fall to CDN ahead of same-slot local art");
+                    }
+                });
+                frame.textures_delta.clear();
+                if ready { break saw_bad; }
+                assert!(Instant::now() < deadline, "verified header did not reach the production decoder");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(!resolve(7, &custom), "current owner override takes priority");
+        assert!(ctx.try_load_bytes(&good).is_err());
+        assert!(resolve(8, &good), "exercise corrupt file then valid localized hash");
+        assert!(ctx.try_load_bytes(&unrelated).is_err(), "no general file access");
+        ctx.forget_all_images();
+        assert!(!resolve(7, &custom), "approved source reloads after texture reset");
     }
 
     #[test]
