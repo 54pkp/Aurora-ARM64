@@ -2,7 +2,7 @@
 //! peer silhouettes. Offscreen switch and row selection remain unknown.
 use super::{
     ANONYMOUS_NETWORK_KEY, AnonymousField, AnonymousRowVisual, CATEGORIES, ConnectionVisual,
-    Evidence, FIELD_CLASS, INTERNET_INDEX, RailTab, SecurityVisual, SignalVisual, icons, paint,
+    Evidence, FIELD_CLASS, INTERNET_INDEX, RailTab, SecurityVisual, SignalVisual, paint,
     rail_width_for, w, within_column,
 };
 use crate::steam_skin::SpPalette;
@@ -32,6 +32,7 @@ pub(crate) struct PeerCapture {
     gap: f32,
     category_baseline_css: f32,
     category_border_css: f32,
+    layout_width_ratio: f32,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -211,9 +212,12 @@ impl PeerCapture {
         if rows.len() != s.complete_peer_rows {
             return Err("complete anonymous peer row count mismatch");
         }
-        let row = rows[0];
+        let mut row = rows[0];
         let offset = row.row.top() - header;
-        let gap = rows[1].row.top() - row.row.bottom();
+        // The DOM exports half-point rectangles. Average pitch across the
+        // observed complete rows instead of accumulating first-gap rounding.
+        let pitch = (rows.last().unwrap().row.top() - row.row.top()) / (rows.len() - 1) as f32;
+        let gap = pitch - row.row.height();
         if !(0.0..=row.row.height() + 16.0).contains(&offset) || !(5.0..=7.0).contains(&gap) {
             return Err("invalid scrolled row flow");
         }
@@ -233,6 +237,22 @@ impl PeerCapture {
                 return Err("nonuniform peer row evidence");
             }
         }
+        let mut markers = row.trailing_markers.ok_or("missing peer glyph template")?;
+        for (i, marker) in markers.iter_mut().enumerate() {
+            let vertical = rows
+                .iter()
+                .map(|f| f.trailing_markers.unwrap()[i].top() - f.row.top())
+                .sum::<f32>()
+                / rows.len() as f32;
+            *marker = marker.translate(vec2(0.0, row.row.top() + vertical - marker.top()));
+        }
+        row.trailing_markers = Some(markers);
+        // Independently measured layout extent may differ from compositor
+        // frame/DPR by a fractional CSS point. Correct peer content only.
+        let layout_width_ratio = (panel.right() - rail.left()) / (crate::WIDTH as f32 / dpr);
+        if !(0.995..=1.005).contains(&layout_width_ratio) {
+            return Err("peer layout extent disagrees with captured viewport");
+        }
         Ok(Self {
             tab,
             header,
@@ -242,6 +262,7 @@ impl PeerCapture {
             gap,
             category_baseline_css: s.category_baseline_css,
             category_border_css: s.category_border_css,
+            layout_width_ratio,
         })
     }
     pub(crate) fn paint(self, p: &Painter, screen: Rect, lang: Lang) {
@@ -276,9 +297,12 @@ impl PeerCapture {
         let icon = Rect::from_center_size(pos2(icon_center, row.center().y), tab.icon.size());
         paint_category_wireless(&rp, icon);
         paint_category_caption(&rp, row, label_left, lang, self.category_baseline_css);
-        let pad = (screen.width() * 0.028).min(panel.width() * 0.20);
-        let content_w = (panel.width() - 2. * pad).clamp(1., 1100.);
-        let x = panel.center().x - content_w * 0.5;
+        let layout_width = screen.width() * self.layout_width_ratio;
+        let layout_rail = rail_width_for(layout_width);
+        let layout_panel_width = layout_width - layout_rail;
+        let pad = (layout_width * 0.028).min(layout_panel_width * 0.20);
+        let content_w = (layout_panel_width - 2. * pad).clamp(1., 1100.);
+        let x = screen.left() + layout_rail + (layout_panel_width - content_w) * 0.5;
         let body = Rect::from_min_max(
             pos2(panel.left(), panel.top() + self.header),
             pos2(panel.right(), panel.bottom() - 41.5),
@@ -306,14 +330,11 @@ impl PeerCapture {
                 SpPalette::FIELD_LABEL,
                 label.width(),
             );
-            pp.text(
-                security.center(),
-                Align2::CENTER_CENTER,
-                icons::LOCK_SIMPLE,
-                w::font(security.height()),
-                SpPalette::GREYNEUTRAL_10,
-            );
-            super::super::paint_odin_wifi_icon(&pp, signal, None, 1.);
+            paint_neutral_lock(&pp, security);
+            // Uniformly muted bands mean unknown, never inferred per-row
+            // strength or connection. Layout lacks band opacity observations.
+            let [r, g, b, _] = SpPalette::FIELD_LABEL.to_array();
+            paint_wireless_geometry(&pp, signal, Color32::from_rgba_unmultiplied(r, g, b, 64));
         }
     }
 }
@@ -335,13 +356,15 @@ fn category_positions(row: Rect, pad: f32, border: f32) -> (f32, f32) {
 // [18.46,22.46], [26,30]. This static *category* icon does not assert
 // radio state or strength for any anonymous peer row.
 fn paint_category_wireless(p: &Painter, rect: Rect) {
+    paint_wireless_geometry(p, rect, SpPalette::HIGH_EMPHASIS);
+}
+fn paint_wireless_geometry(p: &Painter, rect: Rect, ink: Color32) {
     let u = rect.width().min(rect.height()) / 36.0;
     let center = rect.min + vec2(3.0, 33.0) * u;
     let point = |r: f32, i: usize| {
         let a = std::f32::consts::FRAC_PI_2 * i as f32 / 24.0;
         center + vec2(a.sin(), -a.cos()) * r * u
     };
-    let ink = SpPalette::HIGH_EMPHASIS;
     let mut wedge = vec![center];
     wedge.extend((0..=24).map(|i| point(7.54, i)));
     p.add(egui::Shape::convex_polygon(wedge, ink, Stroke::NONE));
@@ -351,6 +374,33 @@ fn paint_category_wireless(p: &Painter, rect: Rect) {
             Stroke::new(4.0 * u, ink),
         ));
     }
+}
+
+// Observed Lock silhouette (static SteamUI sp.js @14472032/@7345154,
+// 36x36 viewBox). No real security bit or action is represented.
+fn paint_neutral_lock(p: &Painter, rect: Rect) {
+    let u = rect.width().min(rect.height()) / 36.0;
+    let xy = |x: f32, y: f32| rect.min + vec2(x, y) * u;
+    let ink = SpPalette::GREYNEUTRAL_10;
+    // Shackle outer radius 8, inner radius 4, vertical legs.
+    let mut shackle = vec![xy(12.0, 16.0)];
+    shackle.extend((0..=24).map(|i| {
+        let a = std::f32::consts::PI * (1.0 - i as f32 / 24.0);
+        xy(18.0 + 6.0 * a.cos(), 10.0 - 6.0 * a.sin())
+    }));
+    shackle.push(xy(24.0, 16.0));
+    p.add(egui::Shape::line(shackle, Stroke::new(4.0 * u, ink)));
+    let mut body = vec![xy(6.0, 16.0), xy(30.0, 16.0)];
+    body.extend((0..=32).map(|i| {
+        let a = std::f32::consts::PI * i as f32 / 32.0;
+        xy(18.0 + 12.0 * a.cos(), 22.0 + 12.0 * a.sin())
+    }));
+    p.add(egui::Shape::convex_polygon(body, ink, Stroke::NONE));
+    p.rect_filled(
+        Rect::from_min_max(xy(16.0, 21.0), xy(20.0, 27.0)),
+        CornerRadius::ZERO,
+        SpPalette::GREYNEUTRAL_6,
+    );
 }
 
 fn paint_category_caption(p: &Painter, row: Rect, left: f32, lang: Lang, baseline_css: f32) {
@@ -462,6 +512,17 @@ mod tests {
         .unwrap();
         assert_eq!(a, b);
         assert_eq!(a.count, 3);
+    }
+    #[test]
+    fn peer_flow_retains_relative_rounded_geometry_and_unknown_state() {
+        let cap = parse(&layout(), &state()).unwrap();
+        assert!((cap.row.row.height() + cap.gap - 52.5).abs() < 0.01);
+        assert!((cap.layout_width_ratio - 1353.0 / (1920.0 / 1.42)).abs() < 0.0001);
+        assert_eq!(
+            cap.row.visual.unwrap().connection,
+            ConnectionVisual::Unknown
+        );
+        assert_eq!(cap.row.visual.unwrap().signal_glyph, SignalVisual::Unknown);
     }
     #[test]
     fn fabricated_state_or_focus_fails_closed() {
