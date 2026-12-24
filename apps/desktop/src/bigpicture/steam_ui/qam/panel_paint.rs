@@ -458,31 +458,42 @@ pub fn paint_rail_icon(
     let at = |x: f32, y: f32| center + vec2(x, y) * u;
     match icon {
         QamTabIcon::Notifications => {
-            // Solid bell dome + flared skirt + rim + bottom clapper (matched to 1449..1474 x 253..282).
-            p.circle_filled(at(0.0, -8.8), 1.6 * u, ink);
-            p.circle_filled(at(0.0, -3.0), 5.8 * u, ink);
-            poly(p, vec![at(-5.8, -3.0), at(5.8, -3.0), at(7.8, 4.4), at(-7.8, 4.4)], ink);
-            p.rect_filled(Rect::from_min_max(at(-8.8, 4.0), at(8.8, 6.4)), corner_radius(1.1 * u), ink);
-            p.circle_filled(at(0.0, 8.6), 2.4 * u, ink);
+            // Solid bell dome + smooth flared skirt + rim + clean gap + semicircular clapper.
+            p.circle_filled(at(0.0, -9.0), 1.9 * u, ink);
+            p.circle_filled(at(0.0, -2.4), 7.1 * u, ink);
+            poly(p, vec![at(-7.1, -2.4), at(7.1, -2.4), at(8.2, 4.0), at(-8.2, 4.0)], ink);
+            p.rect_filled(Rect::from_min_max(at(-9.6, 3.0), at(9.6, 5.6)), corner_radius(1.2 * u), ink);
+            p.rect_filled(
+                Rect::from_min_max(at(-3.2, 7.0), at(3.2, 9.8)),
+                CornerRadius { nw: 0, ne: 0, sw: (3.2 * u).round() as u8, se: (3.2 * u).round() as u8 },
+                ink,
+            );
         }
         QamTabIcon::Friends => {
-            // Two silhouettes (SteamOS Friends pair, matched to 1447..1476 x 346..370).
-            p.circle_filled(at(-4.4, -4.6), 3.4 * u, ink);
-            p.circle_filled(at(5.0, -3.6), 2.9 * u, ink);
+            // Two silhouettes: right back silhouette sits higher, left front silhouette larger & rounded.
+            p.circle_filled(at(4.8, -5.8), 3.3 * u, ink);
             p.rect_filled(
-                Rect::from_min_max(at(-10.2, 0.8), at(1.4, 8.0)),
+                Rect::from_min_max(at(0.2, -1.0), at(10.6, 6.2)),
                 CornerRadius { nw: (4.8 * u).round() as u8, ne: (4.8 * u).round() as u8, sw: 1, se: 1 },
                 ink,
             );
+            p.circle_filled(at(-4.2, -4.6), 4.6 * u, cut);
             p.rect_filled(
-                Rect::from_min_max(at(1.8, 1.4), at(10.2, 7.6)),
-                CornerRadius { nw: (4.0 * u).round() as u8, ne: (4.0 * u).round() as u8, sw: 1, se: 1 },
+                Rect::from_min_max(at(-11.2, -0.4), at(2.6, 8.2)),
+                CornerRadius { nw: (6.0 * u).round() as u8, ne: (6.0 * u).round() as u8, sw: 1, se: 1 },
+                cut,
+            );
+            p.circle_filled(at(-4.2, -4.6), 3.6 * u, ink);
+            p.rect_filled(
+                Rect::from_min_max(at(-10.4, 0.4), at(1.8, 7.8)),
+                CornerRadius { nw: (5.6 * u).round() as u8, ne: (5.6 * u).round() as u8, sw: 1, se: 1 },
                 ink,
             );
         }
         QamTabIcon::QuickSettings => {
             // 8-tooth solid gear with circular center cutout.
-            p.circle_filled(center, 7.6 * u, ink);
+            let c = at(0.4, 0.2);
+            p.circle_filled(c, 7.7 * u, ink);
             for tooth in 0..8 {
                 let theta = tooth as f32 * std::f32::consts::FRAC_PI_4;
                 let (sin, cos) = theta.sin_cos();
@@ -491,64 +502,66 @@ pub fn paint_rail_icon(
                 poly(
                     p,
                     vec![
-                        center + n * 6.5 - t * 2.5,
-                        center + n * 10.2 - t * 1.7,
-                        center + n * 10.2 + t * 1.7,
-                        center + n * 6.5 + t * 2.5,
+                        c + n * 6.5 - t * 2.5,
+                        c + n * 10.2 - t * 1.7,
+                        c + n * 10.2 + t * 1.7,
+                        c + n * 6.5 + t * 2.5,
                     ],
                     ink,
                 );
             }
-            p.circle_filled(center, 3.3 * u, cut);
+            p.circle_filled(c, 3.0 * u, cut);
         }
         QamTabIcon::Performance => {
-            // Solid circle with high-contrast lightning bolt cutout (matched to 1448..1475 x 527..554).
-            p.circle_filled(center, 9.6 * u, ink);
-            poly(p, vec![at(2.4, -6.8), at(-4.2, 1.2), at(1.6, 1.2)], cut);
-            poly(p, vec![at(-2.2, 6.8), at(4.2, -1.2), at(-1.6, -1.2)], cut);
+            // Solid circle with crisp narrow lightning bolt cutout.
+            let c = at(0.3, 0.3);
+            let p_at = |x: f32, y: f32| c + vec2(x, y) * u;
+            p.circle_filled(c, 10.2 * u, ink);
+            poly(p, vec![p_at(1.4, -7.2), p_at(-4.4, 0.8), p_at(1.2, 0.8)], cut);
+            poly(p, vec![p_at(-1.4, 7.2), p_at(4.4, -0.8), p_at(-1.2, -0.8)], cut);
         }
         QamTabIcon::Soundtrack => {
-            // Solid circle with beamed double eighth-note cutout (matches qam.soundtrack.default.png).
-            p.circle_filled(center, 9.6 * u, ink);
+            // Solid circle with compact beamed double eighth-note cutout.
+            let c = at(0.3, 0.2);
+            let p_at = |x: f32, y: f32| c + vec2(x, y) * u;
+            p.circle_filled(c, 10.2 * u, ink);
             let stem = Stroke::new(1.7 * u, cut);
-            p.circle_filled(at(-3.8, 3.4), 2.2 * u, cut);
-            p.circle_filled(at(2.8, 2.0), 2.2 * u, cut);
-            p.line_segment([at(-1.9, 3.2), at(-1.9, -4.6)], stem);
-            p.line_segment([at(4.6, 1.8), at(4.6, -5.8)], stem);
-            poly(p, vec![at(-2.7, -5.0), at(5.4, -6.5), at(5.4, -4.3), at(-2.7, -2.8)], cut);
+            p.circle_filled(p_at(-3.2, 3.2), 2.0 * u, cut);
+            p.circle_filled(p_at(2.8, 2.0), 2.0 * u, cut);
+            p.line_segment([p_at(-1.5, 3.0), p_at(-1.5, -4.4)], stem);
+            p.line_segment([p_at(4.5, 1.8), p_at(4.5, -5.6)], stem);
+            poly(p, vec![p_at(-2.3, -4.8), p_at(5.3, -6.2), p_at(5.3, -4.0), p_at(-2.3, -2.6)], cut);
         }
         QamTabIcon::Help => {
-            // Solid speech bubble with question mark cutout (matched to 1450..1474 x 708..737).
-            p.circle_filled(at(0.0, -1.4), 8.4 * u, ink);
-            poly(p, vec![at(-2.8, 5.2), at(3.8, 5.2), at(-1.0, 10.2)], ink);
+            // Solid speech bubble with bold question mark cutout.
+            p.circle_filled(at(0.2, -1.2), 9.0 * u, ink);
+            poly(p, vec![at(-3.2, 5.4), at(4.2, 5.4), at(-1.6, 11.4)], ink);
             p.line(
                 vec![
-                    at(-2.2, -3.8),
-                    at(-1.4, -5.3),
-                    at(1.2, -5.5),
-                    at(2.6, -4.2),
-                    at(1.8, -2.5),
-                    at(0.0, -1.3),
-                    at(0.0, 0.4),
+                    at(-2.4, -3.8),
+                    at(-1.4, -5.6),
+                    at(1.5, -5.8),
+                    at(3.0, -4.3),
+                    at(2.0, -2.4),
+                    at(0.2, -1.1),
+                    at(0.2, 0.9),
                 ],
-                Stroke::new(1.7 * u, cut),
+                Stroke::new(2.2 * u, cut),
             );
-            p.circle_filled(at(0.0, 2.9), 1.1 * u, cut);
+            p.circle_filled(at(0.2, 3.5), 1.4 * u, cut);
         }
         QamTabIcon::Plugins => {
-            // Vertical 2-prong electric plug (matched to 1449..1474 x 797..830).
-            let prong = Stroke::new(2.2 * u, ink);
-            p.line_segment([at(-3.2, -10.8), at(-3.2, -4.4)], prong);
-            p.line_segment([at(3.2, -10.8), at(3.2, -4.4)], prong);
-            // Plug flange + body.
-            p.rect_filled(Rect::from_min_max(at(-7.6, -4.8), at(7.6, -1.6)), corner_radius(1.0 * u), ink);
+            // Vertical 2-prong electric plug shifted slightly lower to match golden slot center.
+            let prong = Stroke::new(2.4 * u, ink);
+            p.line_segment([at(-3.6, -9.8), at(-3.6, -3.2)], prong);
+            p.line_segment([at(3.6, -9.8), at(3.6, -3.2)], prong);
+            p.rect_filled(Rect::from_min_max(at(-8.2, -3.8), at(8.2, -0.4)), corner_radius(1.1 * u), ink);
             p.rect_filled(
-                Rect::from_min_max(at(-6.2, -2.0), at(6.2, 5.2)),
-                CornerRadius { nw: 0, ne: 0, sw: (5.0 * u).round() as u8, se: (5.0 * u).round() as u8 },
+                Rect::from_min_max(at(-6.8, -0.8), at(6.8, 7.0)),
+                CornerRadius { nw: 0, ne: 0, sw: (6.0 * u).round() as u8, se: (6.0 * u).round() as u8 },
                 ink,
             );
-            // Bottom cord stem.
-            p.rect_filled(Rect::from_min_max(at(-1.5, 4.8), at(1.5, 11.0)), corner_radius(0.7 * u), ink);
+            p.rect_filled(Rect::from_min_max(at(-1.7, 6.6), at(1.7, 12.6)), corner_radius(0.8 * u), ink);
         }
     }
 }
@@ -563,36 +576,36 @@ pub fn paint_row_icon(p: &Painter, center: Pos2, size: f32, icon: QamRowIcon, in
     match icon {
         QamRowIcon::None => {}
         QamRowIcon::BrightnessSun => {
-            p.circle_filled(center, 3.6 * u, ink);
-            let ray = Stroke::new(1.5 * u, ink);
+            let c = at(-0.4, -0.5);
+            p.circle_filled(c, 4.3 * u, ink);
+            let ray = Stroke::new(1.7 * u, ink);
             for i in 0..8 {
                 let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
                 let d = vec2(cos, sin) * u;
-                p.line_segment([center + d * 5.6, center + d * 8.2], ray);
+                p.line_segment([c + d * 6.3, c + d * 8.7], ray);
             }
         }
         QamRowIcon::VolumeSpeaker | QamRowIcon::VolumeMuted => {
-            // Speaker cone body.
-            p.rect_filled(Rect::from_min_max(at(-7.6, -2.8), at(-4.0, 2.8)), corner_radius(0.8 * u), ink);
-            poly(p, vec![at(-4.5, -2.8), at(0.4, -6.4), at(0.4, 6.4), at(-4.5, 2.8)], ink);
+            // Larger speaker cone positioned flush-left in 20x20 box (1519..1545 x 352..370).
+            p.rect_filled(Rect::from_min_max(at(-9.2, -3.1), at(-4.8, 3.1)), corner_radius(0.6 * u), ink);
+            poly(p, vec![at(-5.2, -3.1), at(0.2, -7.2), at(0.2, 7.2), at(-5.2, 3.1)], ink);
             if icon == QamRowIcon::VolumeMuted {
-                let s = Stroke::new(1.5 * u, ink);
-                p.line_segment([at(2.8, -2.8), at(7.6, 2.8)], s);
-                p.line_segment([at(7.6, -2.8), at(2.8, 2.8)], s);
+                let s = Stroke::new(1.6 * u, ink);
+                p.line_segment([at(2.8, -2.8), at(7.8, 2.8)], s);
+                p.line_segment([at(7.8, -2.8), at(2.8, 2.8)], s);
             } else {
-                // Inner wave crisp, outer wave subtly muted (matches SteamOS low-to-mid speaker glyph).
                 let outer_ink = Color32::from_rgba_unmultiplied(
                     ink.r(),
                     ink.g(),
                     ink.b(),
-                    (f32::from(ink.a()) * 0.45).round() as u8,
+                    (f32::from(ink.a()) * 0.42).round() as u8,
                 );
-                for (idx, r) in [3.2_f32, 6.0].into_iter().enumerate() {
-                    let wave = Stroke::new(1.3 * u, if idx == 0 { ink } else { outer_ink });
+                for (idx, r) in [3.6_f32, 6.8].into_iter().enumerate() {
+                    let wave = Stroke::new(1.5 * u, if idx == 0 { ink } else { outer_ink });
                     let pts: Vec<Pos2> = (-3..=3)
                         .map(|k| {
-                            let a = k as f32 * 0.22;
-                            at(1.2 + r * a.cos(), r * a.sin())
+                            let a = k as f32 * 0.24;
+                            at(0.6 + r * a.cos(), r * a.sin())
                         })
                         .collect();
                     p.line(pts, wave);
@@ -600,42 +613,41 @@ pub fn paint_row_icon(p: &Painter, center: Pos2, size: f32, icon: QamRowIcon, in
             }
         }
         QamRowIcon::Microphone => {
-            // Capsule head + U cradle + stem + foot.
+            // Fuller capsule head + wider U cradle + crisp stem & foot (1523..1542 x 410..435).
             p.rect_filled(
-                Rect::from_min_max(at(-2.8, -8.2), at(2.8, 0.8)),
-                corner_radius(2.8 * u),
+                Rect::from_min_max(at(-3.3, -8.8), at(3.3, 1.4)),
+                corner_radius(3.3 * u),
                 ink,
             );
-            let cradle = Stroke::new(1.5 * u, ink);
-            let arc: Vec<Pos2> = (0..=8)
+            let cradle = Stroke::new(1.7 * u, ink);
+            let arc: Vec<Pos2> = (0..=10)
                 .map(|i| {
-                    let a = std::f32::consts::PI * (i as f32 / 8.0);
-                    at(-5.2 * a.cos(), -1.0 + 5.2 * a.sin())
+                    let a = std::f32::consts::PI * (i as f32 / 10.0);
+                    at(-5.8 * a.cos(), -0.6 + 5.8 * a.sin())
                 })
                 .collect();
             p.line(arc, cradle);
-            p.line_segment([at(0.0, 4.2), at(0.0, 7.6)], cradle);
-            p.line_segment([at(-3.2, 7.6), at(3.2, 7.6)], cradle);
+            p.line_segment([at(0.0, 5.2), at(0.0, 8.4)], cradle);
+            p.line_segment([at(-3.6, 8.4), at(3.6, 8.4)], cradle);
         }
         QamRowIcon::Airplane => {
-            // Horizontal right-pointing airplane silhouette matching golden.
-            poly(p, vec![at(-7.6, -1.2), at(7.8, -1.0), at(9.2, 0.0), at(7.8, 1.0), at(-7.6, 1.2)], ink);
-            // Swept wings.
-            poly(p, vec![at(-1.8, -1.0), at(1.2, -1.0), at(-2.4, -7.8), at(-4.2, -7.8)], ink);
-            poly(p, vec![at(-1.8, 1.0), at(1.2, 1.0), at(-2.4, 7.8), at(-4.2, 7.8)], ink);
-            // Tail fin.
-            poly(p, vec![at(-6.8, -1.0), at(-5.0, -1.0), at(-7.4, -4.6), at(-8.6, -4.6)], ink);
-            poly(p, vec![at(-6.8, 1.0), at(-5.0, 1.0), at(-7.4, 4.6), at(-8.6, 4.6)], ink);
+            // Sleek horizontal jet pointing right with swept-back main wings & upper tail fin.
+            poly(p, vec![at(-9.2, -1.5), at(7.4, -1.5), at(9.8, 0.2), at(7.4, 1.6), at(-9.2, 1.6)], ink);
+            // Swept-back main wings (angled toward rear like SteamOS glyph).
+            poly(p, vec![at(-1.2, -1.2), at(2.8, -1.2), at(-1.6, -7.2), at(-4.0, -7.2)], ink);
+            poly(p, vec![at(-1.2, 1.3), at(2.8, 1.3), at(-1.6, 7.2), at(-4.0, 7.2)], ink);
+            // Upper swept tail fin only (no lower ventral fin).
+            poly(p, vec![at(-8.4, -1.2), at(-5.6, -1.2), at(-8.0, -5.0), at(-9.6, -5.0)], ink);
         }
         QamRowIcon::Wifi => {
-            // Bottom-left broadcast Wi-Fi symbol (matches golden Wi-Fi icon).
-            let origin = at(-6.6, 6.4);
-            p.circle_filled(origin + vec2(1.4 * u, -1.4 * u), 1.7 * u, ink);
-            let stroke = Stroke::new(1.8 * u, ink);
-            for r in [5.5_f32, 9.2, 12.8] {
-                let pts: Vec<Pos2> = (0..=8)
+            // Bottom-left broadcast Wi-Fi symbol filling 20x20 box (1522..1544 x 609..631).
+            let origin = at(-7.4, 7.2);
+            p.circle_filled(origin + vec2(1.8 * u, -1.8 * u), 2.1 * u, ink);
+            let stroke = Stroke::new(2.0 * u, ink);
+            for r in [6.4_f32, 10.6, 14.6] {
+                let pts: Vec<Pos2> = (0..=12)
                     .map(|i| {
-                        let a = -std::f32::consts::FRAC_PI_2 * (i as f32 / 8.0);
+                        let a = -std::f32::consts::FRAC_PI_2 * (i as f32 / 12.0);
                         origin + vec2(r * a.cos(), r * a.sin()) * u
                     })
                     .collect();
@@ -643,72 +655,109 @@ pub fn paint_row_icon(p: &Painter, center: Pos2, size: f32, icon: QamRowIcon, in
             }
         }
         QamRowIcon::Bluetooth => {
-            let s = Stroke::new(1.6 * u, ink);
+            let s = Stroke::new(2.3 * u, ink);
             p.line(
                 vec![
-                    at(-3.8, -3.8),
-                    at(4.2, 3.6),
-                    at(0.0, 7.6),
-                    at(0.0, -7.6),
-                    at(4.2, -3.6),
-                    at(-3.8, 3.8),
+                    at(-5.2, -4.4),
+                    at(4.6, 3.8),
+                    at(-0.6, 8.2),
+                    at(-0.6, -8.2),
+                    at(4.6, -3.8),
+                    at(-5.2, 4.4),
                 ],
                 s,
             );
         }
         QamRowIcon::NightMode => {
-            // Half-filled sun circle with 8 short rays (matches golden Night Mode icon).
-            p.circle_stroke(center, 4.4 * u, Stroke::new(1.4 * u, ink));
-            // Fill right half of the sun disc.
-            let right_half: Vec<Pos2> = (0..=8)
-                .map(|i| {
-                    let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / 8.0);
-                    center + vec2(4.2 * a.cos(), 4.2 * a.sin()) * u
-                })
-                .collect();
-            poly(p, right_half, ink);
-            let ray = Stroke::new(1.4 * u, ink);
+            // Hollow-left / solid-right contrast sun ring + 8 crisp radial dots (1519..1544 x 728..753).
+            let c = at(-0.8, -0.7);
+            p.circle_stroke(c, 4.2 * u, Stroke::new(1.5 * u, ink));
+            p.with_clip_rect(
+                Rect::from_min_max(c + vec2(-0.2, -5.5) * u, c + vec2(5.5, 5.5) * u)
+                    .intersect(p.clip_rect()),
+            )
+            .circle_filled(c, 4.4 * u, ink);
+            let ray = Stroke::new(1.7 * u, ink);
             for i in 0..8 {
                 let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
                 let d = vec2(cos, sin) * u;
-                p.line_segment([center + d * 6.4, center + d * 8.4], ray);
+                p.line_segment([c + d * 6.9, c + d * 8.7], ray);
             }
         }
         QamRowIcon::DisableFrameLimit => {
-            // 3 crisp vertical frame-pacing bars (matched to qam.performance.default.png).
-            for x in [-6.2_f32, -1.6, 3.0] {
-                p.rect_filled(Rect::from_min_max(at(x, -6.0), at(x + 3.2, 6.0)), corner_radius(0.4 * u), ink);
+            // 4 vertical frame-pacing bars with decreasing width & fade (1533..1556 x 825..843).
+            let bars: [(f32, f32, f32); 4] = [
+                (-8.0, 5.6, 1.00),
+                (-0.4, 3.0, 0.92),
+                (4.2, 1.8, 0.72),
+                (7.2, 1.0, 0.45),
+            ];
+            for (x0, w, alpha) in bars {
+                let col = Color32::from_rgba_unmultiplied(
+                    ink.r(),
+                    ink.g(),
+                    ink.b(),
+                    (f32::from(ink.a()) * alpha).round() as u8,
+                );
+                p.rect_filled(Rect::from_min_max(at(x0, -6.2), at(x0 + w, 6.2)), 0.0, col);
             }
         }
         QamRowIcon::AllowTearing => {
+            // Horizontally sheared/torn heart outline (screen tearing motif, 1532..1556 x 886..904).
             let s = Stroke::new(1.5 * u, ink);
+            // Top intact lobes (y = -5.4 .. -0.2).
             p.line(
-                vec![at(-6.8, -2.0), at(-3.5, -5.6), at(0.0, -2.4), at(3.5, -5.6), at(6.8, -2.0), at(0.0, 6.0), at(-6.8, -2.0)],
+                vec![
+                    at(-7.0, -0.2),
+                    at(-7.0, -2.6),
+                    at(-4.8, -5.0),
+                    at(-2.0, -4.6),
+                    at(0.2, -2.6),
+                    at(2.4, -4.6),
+                    at(5.2, -5.0),
+                    at(7.4, -2.6),
+                    at(7.4, -0.2),
+                ],
                 s,
             );
+            // Middle band sheared left by -1.4u (y = +0.2 .. +3.6).
+            p.line_segment([at(-8.0, 0.4), at(-4.0, 3.8)], s);
+            p.line_segment([at(6.2, 0.4), at(2.2, 3.8)], s);
+            // Bottom V-tip sheared left by -2.4u (y = +4.0 .. +6.8).
+            p.line(vec![at(-5.2, 4.0), at(-2.4, 6.8), at(0.4, 4.0)], s);
         }
         QamRowIcon::HalfRateShading => {
-            // 3x3 checkerboard squares (matched to qam.performance.default.png).
-            for r in 0..3 {
+            // 3x4 coarse left checkerboard (3.7u) + 3x8 fine right checkerboard (1.85u, inverted phase).
+            for r in 0..4 {
                 for c in 0..3 {
                     if (r + c) % 2 == 0 {
-                        let x0 = -6.8 + c as f32 * 4.6;
-                        let y0 = -6.8 + r as f32 * 4.6;
-                        p.rect_filled(Rect::from_min_max(at(x0, y0), at(x0 + 4.4, y0 + 4.4)), 0.0, ink);
+                        let x0 = -8.4 + c as f32 * 3.7;
+                        let y0 = -7.3 + r as f32 * 3.7;
+                        p.rect_filled(Rect::from_min_max(at(x0, y0), at(x0 + 3.7, y0 + 3.7)), 0.0, ink);
+                    }
+                }
+            }
+            for r in 0..8 {
+                for c in 0..3 {
+                    if (r + c) % 2 == 1 {
+                        let x0 = 2.7 + c as f32 * 1.85;
+                        let y0 = -7.3 + r as f32 * 1.85;
+                        p.rect_filled(Rect::from_min_max(at(x0, y0), at(x0 + 1.85, y0 + 1.85)), 0.0, ink);
                     }
                 }
             }
         }
         QamRowIcon::ManualGpuClock => {
-            let arc: Vec<Pos2> = (0..=10)
-                .map(|i| {
-                    let a = std::f32::consts::PI * (1.0 + i as f32 / 10.0);
-                    at(7.0 * a.cos(), 2.5 + 7.0 * a.sin())
-                })
-                .collect();
-            p.line(arc, Stroke::new(1.5 * u, ink));
-            p.line_segment([at(0.0, 3.0), at(3.6, -2.4)], Stroke::new(1.6 * u, ink));
-            p.circle_filled(at(0.0, 3.0), 1.4 * u, ink);
+            // Large dashed upper semicircle speedometer arch + compact needle (1532..1556 x 1004..1021).
+            let pivot = at(0.0, 5.4);
+            let tick_stroke = Stroke::new(1.1 * u, ink);
+            for i in 0..=12 {
+                let a = std::f32::consts::PI * (0.94 + 1.12 * (i as f32 / 12.0));
+                let dir = vec2(a.cos(), a.sin());
+                p.line_segment([pivot + dir * (7.6 * u), pivot + dir * (9.2 * u)], tick_stroke);
+            }
+            p.line_segment([pivot, pivot + vec2(3.6, -4.6) * u], Stroke::new(1.5 * u, ink));
+            p.circle_filled(pivot, 1.4 * u, ink);
         }
         QamRowIcon::Gear => {
             paint_rail_icon(p, center, size * 0.9, QamTabIcon::QuickSettings, ink, bg);
@@ -794,8 +843,8 @@ pub fn paint_qam_rail_tab(
     paint_rail_icon(&sp, slot.center(), icon_size, icon, ink, cut);
 
     if orange_dot {
-        let dot_r = 4.95 * s;
-        let dot_c = pos2(slot.left() + 34.86 * s, slot.top() + 12.7 * s);
+        let dot_r = 5.0 * s;
+        let dot_c = pos2(slot.left() + 35.8 * s, slot.top() + 13.0 * s);
         sp.circle_filled(dot_c, dot_r, QamPalette::PLUGIN_DOT_ORANGE);
     }
     if unread_count > 0 {
@@ -841,7 +890,9 @@ pub fn paint_qam_header(p: &Painter, geom: &QamShellGeometry, title: &str, scale
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('\u{2026}');
     let galley = sp.layout_job(job);
-    sp.galley(pos2(left, geom.header_rect.top() + HEADER_PAD_TOP_CSS * s), galley, QamPalette::WHITE);
+    // Official DOM node 20: header line-box aligns glyph top at y=89px (`top + 18.1 CSS` center, +0.6 CSS X).
+    let cy = geom.header_rect.top() + 18.1 * s;
+    sp.galley(pos2(left + 0.6 * s, cy - galley.size().y * 0.5), galley, QamPalette::WHITE);
 }
 
 /// Paint a QAM section heading (`16 CSS px` SemiBold `rgba(255,255,255,0.70)`, NO underline).
@@ -856,32 +907,38 @@ fn paint_qam_section_header_tinted(p: &Painter, rect: Rect, title: &str, color: 
     }
     let s = sanitize_scale(scale);
     let sp = p.with_clip_rect(clip);
-    let mut job = egui::text::LayoutJob::simple(
-        title.to_owned(),
-        font_semibold(16.0 * s),
-        color,
-        rect.width().max(1.0),
-    );
+    // Official SteamOS QAM DOM: `fontSize: 16px`, `fontWeight: 600`, `letterSpacing: 0.5px`.
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = rect.width().max(1.0);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('\u{2026}');
+    job.append(
+        title,
+        0.0,
+        egui::text::TextFormat {
+            font_id: font_semibold(16.0 * s),
+            color,
+            extra_letter_spacing: 0.5 * s,
+            ..Default::default()
+        },
+    );
     let galley = sp.layout_job(job);
-    let y = rect.center().y - galley.size().y * 0.5 - 1.0 * s;
-    sp.galley(pos2(rect.left(), y), galley, color);
+    let y = rect.center().y - galley.size().y * 0.5 - 1.2 * s;
+    sp.galley(pos2(rect.left() + 0.6 * s, y), galley, color);
 }
 
 fn paint_row_separator(p: &Painter, content_span_x: Rangef, y: f32, scale: f32) {
-    let _ = scale;
     let ppp = p.ctx().pixels_per_point().max(1.0);
-    // Place the 1-physical-pixel hairline strictly inside `row_rect.bottom()` so
-    // per-row clip rects never slice or drop the separator.
-    let py = (y * ppp - 0.55).floor();
-    let snapped_y = (py + 0.5) / ppp;
-    let thickness = 1.0 / ppp;
-    p.line_segment(
-        [pos2(content_span_x.min, snapped_y), pos2(content_span_x.max, snapped_y)],
-        Stroke::new(thickness, QamPalette::HAIRLINE),
+    // SteamOS CSS `border-bottom: 1px solid rgba(255,255,255,0.10)` snaps to integer
+    // physical pixel rows (1 or 2 crisp physical px at DPR 1.42, zero half-alpha AA fringes).
+    let top_px = ((y - 0.4 * scale) * ppp).round();
+    let bot_px = ((y + 0.52 * scale) * ppp).round().max(top_px + 1.0);
+    let sep = Rect::from_min_max(
+        pos2(content_span_x.min, top_px / ppp),
+        pos2(content_span_x.max, bot_px / ppp),
     );
+    p.rect_filled(sep, 0.0, QamPalette::HAIRLINE);
 }
 
 /// Paint a Quick Settings compact icon + slider row (`44 CSS px` tall, matching `亮度` / `音频` rows).
@@ -920,7 +977,7 @@ pub fn paint_qam_slider_row(
     };
     // Golden DOM: slider track ends 1.8 CSS px beyond nominal 267.5 span (`94 + 240 = 334` -> `1901px`).
     let track_right = (content_span_x.max + 1.8 * s).min(row_rect.right() - 12.0 * s).max(track_left + 1.0);
-    let track_h = SLIDER_TRACK_HEIGHT_CSS * s;
+    let track_h = (SLIDER_TRACK_HEIGHT_CSS + 0.3) * s;
     let track = Rect::from_min_max(
         pos2(track_left, cy - track_h * 0.5),
         pos2(track_right, cy + track_h * 0.5),
@@ -974,7 +1031,9 @@ pub fn paint_qam_labeled_slider_row(
         sp.rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
     }
     let ink = if focused { QamPalette::WHITE } else { QamPalette::FIELD_LABEL_INK };
-    let label_y = row_rect.top() + 8.0 * s;
+    // Official SteamOS DOM: label & value sit in a `20 CSS px` line-height box starting `10 CSS px`
+    // below `row_rect.top()` -> CJK center at `top + 19.0 CSS`, Latin cap center at `top + 20.6 CSS`.
+    let label_cy = row_rect.top() + 19.0 * s;
     let value_w = if value_text.is_empty() {
         0.0
     } else {
@@ -989,11 +1048,11 @@ pub fn paint_qam_labeled_slider_row(
     job.wrap.max_rows = 1;
     job.wrap.overflow_character = Some('\u{2026}');
     let label_g = sp.layout_job(job);
-    sp.galley(pos2(content_span_x.min, label_y), label_g, ink);
+    sp.galley(pos2(content_span_x.min, label_cy - label_g.size().y * 0.5 - 0.6 * s), label_g, ink);
     if !value_text.is_empty() {
         sp.text(
-            pos2(content_span_x.max, label_y),
-            Align2::RIGHT_TOP,
+            pos2(content_span_x.max + 0.6 * s, label_cy + 1.7 * s),
+            Align2::RIGHT_CENTER,
             value_text,
             font_regular(16.0 * s),
             ink,
@@ -1001,7 +1060,7 @@ pub fn paint_qam_labeled_slider_row(
     }
 
     let track_h = SLIDER_TRACK_HEIGHT_CSS * s;
-    let track_cy = row_rect.top() + 48.0 * s;
+    let track_cy = row_rect.top() + 48.3 * s;
     let track_right = (content_span_x.max + 1.8 * s).min(row_rect.right() - 12.0 * s);
     let track = Rect::from_min_max(
         pos2(content_span_x.min, track_cy - track_h * 0.5),
@@ -1023,26 +1082,39 @@ pub fn paint_qam_labeled_slider_row(
 
     if tick_labels.len() >= 2 {
         let n = tick_labels.len();
-        let tick_y = track_cy + thumb_r + 5.0 * s;
-        // Official SteamOS DOM: 2-endpoint range sliders (`24`/`120`) flush left/right
-        // to the track edges; 3+ discrete notched sliders (`关闭 1 2 3 4`, `自动 整数 ...`)
-        // center every label directly beneath its corresponding handle detent (`travel_min..travel_max`).
-        let endpoint_flush = n == 2;
+        // DOM JSON: notch text (`fs=10px, fw=700, ls=0.5px`) sits `8.8 CSS` below thumb bottom.
+        let tick_cy = track_cy + thumb_r + 8.8 * s;
+        // Official SteamOS DOM: 2-endpoint (`24`/`120`) and 3-notch (`线性`/`像素`/`锐化`)
+        // sliders flush outer labels to track edges; 4+ notched sliders (`关闭 1 2 3 4`,
+        // `自动 整数 适应 拉伸 填充`) center every label beneath its handle detent.
+        let endpoint_flush = n == 2 || n == 3;
         for (i, &text) in tick_labels.iter().enumerate() {
             let t = i as f32 / (n - 1) as f32;
             let x = travel_min + t * (travel_max - travel_min);
-            let (anchor_x, align) = if endpoint_flush && i == 0 {
-                (track.left(), Align2::LEFT_TOP)
+            let mut tjob = egui::text::LayoutJob::default();
+            tjob.append(
+                text,
+                0.0,
+                egui::text::TextFormat {
+                    font_id: font_bold(10.0 * s),
+                    color: QamPalette::SLIDER_ICON_INK,
+                    extra_letter_spacing: 0.5 * s,
+                    ..Default::default()
+                },
+            );
+            let tg = sp.layout_job(tjob);
+            let tx = if endpoint_flush && i == 0 {
+                track.left()
             } else if endpoint_flush && i + 1 == n {
-                (track.right(), Align2::RIGHT_TOP)
+                track.right() - tg.size().x
             } else {
-                (x, Align2::CENTER_TOP)
+                x - tg.size().x * 0.5
             };
-            sp.text(pos2(anchor_x, tick_y), align, text, font_bold(10.0 * s), QamPalette::SLIDER_ICON_INK);
+            sp.galley(pos2(tx, tick_cy - tg.size().y * 0.5), tg, QamPalette::SLIDER_ICON_INK);
         }
     }
     if show_separator {
-        paint_row_separator(&sp, content_span_x, row_rect.bottom(), s);
+        paint_row_separator(p, content_span_x, row_rect.bottom(), s);
     }
     track
 }
@@ -1107,9 +1179,9 @@ fn paint_qam_toggle_row_with_icon_slot(
     let cy = if multiline_row {
         // Multi-line QAM toggles (`在 Steam 内显示性能叠加界面`) top-align the toggle pill
         // with the first label line (`qam.performance.scrolled-bottom.layout.json`: y=548.5).
-        row_rect.top() + 21.0 * s
+        row_rect.top() + 21.3 * s
     } else {
-        row_rect.center().y
+        row_rect.center().y - 0.3 * s
     };
     let toggle_rect = Rect::from_min_max(
         pos2(toggle_right - toggle_w, cy - toggle_h * 0.5),
@@ -1124,15 +1196,28 @@ fn paint_qam_toggle_row_with_icon_slot(
         paint_row_icon(&sp, pos2(icon_cx, cy), 20.0 * s, icon, ink, icon_bg);
         text_x += text_offset_css * s;
     }
-    let max_label_w = (toggle_rect.left() - 12.0 * s - text_x).max(1.0);
-    let mut job = egui::text::LayoutJob::simple(label.to_owned(), font_regular(16.0 * s), ink, max_label_w);
+    // DOM JSON (`qam.performance.scrolled-bottom.layout.json` node 75): label column max width is
+    // `214 CSS px` (`290 - 64 - 12`), ensuring `在 Steam 内显示性能叠加界面` wraps cleanly before the pill.
+    let max_label_w = (toggle_rect.left() - 12.0 * s - text_x).min(214.0 * s).max(1.0);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = max_label_w;
     job.wrap.max_rows = 2;
     job.wrap.overflow_character = Some('\u{2026}');
+    job.append(
+        label,
+        0.0,
+        egui::text::TextFormat {
+            font_id: font_regular(16.0 * s),
+            color: ink,
+            line_height: if multiline_row { Some(21.4 * s) } else { None },
+            ..Default::default()
+        },
+    );
     let galley = sp.layout_job(job);
     let text_y = if multiline_row {
-        row_rect.top() + 10.0 * s
+        row_rect.top() + 7.9 * s
     } else {
-        cy - galley.size().y * 0.5 - 1.0 * s
+        cy - galley.size().y * 0.5 - 1.1 * s
     };
     sp.galley(pos2(text_x, text_y), galley, ink);
 
@@ -1171,17 +1256,17 @@ fn paint_qam_toggle_row_with_icon_slot(
         );
     } else {
         // Subtle inner drop shadow clipped inside track (zero outer halo or heavy band).
-        let shadow_dx = if on { -0.5 * s } else { 0.5 * s };
+        let shadow_dx = if on { -0.4 * s } else { 0.3 * s };
         sp.with_clip_rect(toggle_rect.intersect(clip)).circle_filled(
             pos2(thumb_x + shadow_dx, cy),
             thumb_r,
-            Color32::from_rgba_unmultiplied(0, 0, 0, 42),
+            Color32::from_rgba_unmultiplied(0, 0, 0, 28),
         );
         sp.circle_filled(pos2(thumb_x, cy), thumb_r, QamPalette::WHITE);
     }
 
     if show_separator && !focused {
-        paint_row_separator(&sp, content_span_x, row_rect.bottom(), s);
+        paint_row_separator(p, content_span_x, row_rect.bottom(), s);
     }
 }
 
@@ -1222,16 +1307,29 @@ fn paint_qam_action_button_sep(
         pos2(content_span_x.max, row_rect.center().y + btn_h * 0.5),
     );
     let (bg, fg) = if focused {
-        // Official `/zoo/buttons` focused shadow `0 4px 4px rgba(0,0,0,0.25)`.
-        sp.rect_filled(btn.translate(vec2(0.0, 2.5 * s)), corner_radius(2.0 * s), QamPalette::BUTTON_SHADOW);
+        // Official `/zoo/buttons` focused shadow `0 4px 4px rgba(0,0,0,0.25)` (non-overlapping smooth fade).
+        let strips: [(f32, f32, u8); 5] = [
+            (0.0, 2.2, 54),
+            (2.2, 3.6, 46),
+            (3.6, 4.9, 32),
+            (4.9, 6.2, 18),
+            (6.2, 7.4, 8),
+        ];
+        for (y0, y1, alpha) in strips {
+            let sr = Rect::from_min_max(
+                pos2(btn.left(), btn.bottom() + y0 * s),
+                pos2(btn.right(), btn.bottom() + y1 * s),
+            );
+            sp.rect_filled(sr, CornerRadius::ZERO, Color32::from_black_alpha(alpha));
+        }
         (QamPalette::WHITE, QamPalette::BUTTON_FOCUSED_INK)
     } else {
         (QamPalette::SURFACE_15, QamPalette::FIELD_LABEL_INK)
     };
     sp.rect_filled(btn, corner_radius(2.0 * s), bg);
-    sp.text(btn.center(), Align2::CENTER_CENTER, label, font_regular(16.0 * s), fg);
+    sp.text(btn.center() + vec2(0.5 * s, -1.4 * s), Align2::CENTER_CENTER, label, font_regular(16.0 * s), fg);
     if show_separator && !focused {
-        paint_row_separator(&sp, content_span_x, row_rect.bottom(), s);
+        paint_row_separator(p, content_span_x, row_rect.bottom(), s);
     }
 }
 
@@ -1269,34 +1367,41 @@ fn paint_qam_dropdown_row_sep(
         sp.rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
     }
     let ink = if focused { QamPalette::WHITE } else { QamPalette::FIELD_LABEL_INK };
+    // Official DOM node 36: `rect=[64, 219, 268, 20]` -> vertical center at `row_rect.top() + 18.8 CSS`.
     sp.text(
-        pos2(content_span_x.min, row_rect.top() + 10.0 * s),
-        Align2::LEFT_TOP,
+        pos2(content_span_x.min, row_rect.top() + 18.8 * s),
+        Align2::LEFT_CENTER,
         label,
         font_regular(16.0 * s),
         ink,
     );
     let box_rect = Rect::from_min_size(
         pos2(content_span_x.min, row_rect.top() + 36.0 * s),
-        vec2((content_span_x.span() + 1.8 * s).min(row_rect.width() - 28.0 * s), 40.0 * s),
+        vec2((content_span_x.span() + 2.2 * s).min(row_rect.width() - 27.0 * s), 40.0 * s),
     );
     let (box_bg, box_fg) = if focused {
-        sp.rect_filled(box_rect.translate(vec2(0.0, 2.5 * s)), corner_radius(2.0 * s), QamPalette::BUTTON_SHADOW);
+        for (dy, alpha) in [(1.5_f32, 34u8), (3.5, 22u8), (5.5, 10u8)] {
+            sp.rect_filled(
+                box_rect.translate(vec2(0.0, dy * s)),
+                corner_radius(2.0 * s),
+                Color32::from_black_alpha(alpha),
+            );
+        }
         (QamPalette::WHITE, QamPalette::BUTTON_FOCUSED_INK)
     } else {
         (QamPalette::SURFACE_15, QamPalette::FIELD_LABEL_INK)
     };
     sp.rect_filled(box_rect, corner_radius(2.0 * s), box_bg);
     sp.text(
-        pos2(box_rect.left() + 16.0 * s, box_rect.center().y),
+        pos2(box_rect.left() + 15.5 * s, box_rect.center().y - 1.0 * s),
         Align2::LEFT_CENTER,
         selected_value,
         font_regular(16.0 * s),
         box_fg,
     );
-    // Downward chevron triangle on right (`svg [302, 257, 16, 16]` -> `cx = box.right - 22 CSS`).
-    let cx = box_rect.right() - 22.0 * s;
-    let cy = box_rect.center().y;
+    // Downward chevron triangle on right (`svg [302, 257, 16, 16]` -> `cx = box.right - 23 CSS`).
+    let cx = box_rect.right() - 23.0 * s;
+    let cy = box_rect.center().y + 0.4 * s;
     poly(
         &sp,
         vec![
@@ -1307,7 +1412,7 @@ fn paint_qam_dropdown_row_sep(
         box_fg,
     );
     if show_separator && !focused {
-        paint_row_separator(&sp, content_span_x, row_rect.bottom(), s);
+        paint_row_separator(p, content_span_x, row_rect.bottom(), s);
     }
 }
 
@@ -1396,20 +1501,20 @@ pub fn paint_qam_battery_hero(
         sp.rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
     }
 
-    // Battery outline calibrated to qam.performance.default.png (`white_shell 1520..1551 x 162..218`,
-    // `green 1525..1546 x 171..212` -> `21.5×36.5 CSS` body at `span.min + 1.0, top + 13.5`, tip above).
-    let bat_w = 21.5 * s;
-    let bat_h = 36.5 * s;
-    let bat_x = content_span_x.min + 1.0 * s;
-    let bat_y = row_rect.top() + 13.5 * s;
+    // Battery outline calibrated to qam.performance.default.png (`white_shell 1519..1552 x 162..218`,
+    // `green 1525..1546 x 171..213`, tip `0.36 * bat_w`, rim `1.8 CSS`, `1.9 CSS` inner dark gap).
+    let bat_w = 23.8 * s;
+    let bat_h = 37.0 * s;
+    let bat_x = content_span_x.min;
+    let bat_y = row_rect.top() + 13.0 * s;
     let tip = Rect::from_min_size(
-        pos2(bat_x + bat_w * 0.28, bat_y - 3.5 * s),
-        vec2(bat_w * 0.44, 3.5 * s),
+        pos2(bat_x + bat_w * 0.32, bat_y - 3.0 * s),
+        vec2(bat_w * 0.36, 3.0 * s),
     );
     sp.rect_filled(tip, 0.0, QamPalette::WHITE);
     let body = Rect::from_min_size(pos2(bat_x, bat_y), vec2(bat_w, bat_h));
-    let rim = (1.7 * s).max(1.0);
-    sp.rect_stroke(body, corner_radius(1.5 * s), Stroke::new(rim, QamPalette::WHITE), StrokeKind::Inside);
+    let rim = (1.8 * s).max(1.0);
+    sp.rect_stroke(body, CornerRadius::same(1), Stroke::new(rim, QamPalette::WHITE), StrokeKind::Inside);
 
     let level = if full {
         1.0
@@ -1423,18 +1528,19 @@ pub fn paint_qam_battery_hero(
     } else {
         QamPalette::WHITE
     };
-    let well = body.shrink(rim + 1.6 * s);
+    let well = body.shrink(rim + 1.9 * s);
     if level > 0.0 && well.is_positive() {
         let fill_top = well.bottom() - level * well.height();
         sp.rect_filled(Rect::from_min_max(pos2(well.left(), fill_top), well.max), 0.0, fill_color);
     }
     if full || charging {
-        let c = well.center();
-        poly(&sp, vec![c + vec2(2.0, -7.8) * s, c + vec2(-4.0, 1.0) * s, c + vec2(1.2, 1.0) * s], QamPalette::WHITE);
-        poly(&sp, vec![c + vec2(-2.0, 7.8) * s, c + vec2(4.0, -1.0) * s, c + vec2(-1.2, -1.0) * s], QamPalette::WHITE);
+        // Sharp lightning bolt positioned at golden y=179..199 inside the green battery well.
+        let c = well.center() + vec2(0.0, -1.8 * s);
+        poly(&sp, vec![c + vec2(0.4, -7.0) * s, c + vec2(-5.2, 0.2) * s, c + vec2(1.0, 0.2) * s], QamPalette::WHITE);
+        poly(&sp, vec![c + vec2(-0.4, 7.0) * s, c + vec2(5.2, -0.2) * s, c + vec2(-1.0, -0.2) * s], QamPalette::WHITE);
     }
 
-    // DOM JSON: `div [94, 84, 144, 30]` -> `94 - 64 = 30.0 CSS` (`x=1568px` @ 1.42x).
+    // DOM JSON: `div [94, 84, 144, 30]` -> `94 - 64 = 30.0 CSS` (`x=1568px`, `y=172..220` @ 1.42x).
     let text_x = content_span_x.min + 30.3 * s;
     sp.text(
         pos2(text_x, body.center().y + 1.0 * s - if wattage_detail.is_some() { 6.0 * s } else { 0.0 }),
@@ -1452,7 +1558,7 @@ pub fn paint_qam_battery_hero(
             QamPalette::FIELD_SUBTEXT_INK,
         );
     }
-    paint_row_separator(&sp, content_span_x, row_rect.bottom(), s);
+    paint_row_separator(p, content_span_x, row_rect.bottom(), s);
 }
 
 /// Paint an extra key/value or button row in the scrollable Odin 3 hardware section.
@@ -1473,7 +1579,7 @@ fn paint_qam_extra_row(
     if row.focused {
         sp.rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
     }
-    let cy = row_rect.center().y;
+    let cy = row_rect.center().y + 0.25 * s;
     let ink = if row.focused { QamPalette::WHITE } else { QamPalette::FIELD_LABEL_INK };
     let val_ink = if row.focused { QamPalette::WHITE } else { QamPalette::RAIL_ICON_IDLE };
     let mut left = content_span_x.min;
@@ -1890,6 +1996,40 @@ pub fn paint_qam_overlay(
         geom.viewport.top()
     };
 
+    // Official SteamOS DOM node 20: sticky QAM header casts `box-shadow: rgb(14,20,27) 0px 0px 7px 12px`
+    // downward over scrolled body rows (`qam.performance.scrolled-bottom.png`).
+    if scroll_px > 0.5 && body_clip.is_positive() {
+        let sp = p.with_clip_rect(body_clip);
+        let stops: [(f32, u8); 6] = [
+            (0.0, 255),
+            (6.5, 240),
+            (10.0, 180),
+            (13.0, 100),
+            (16.5, 26),
+            (20.5, 0),
+        ];
+        let base_y = geom.header_rect.bottom();
+        let bg = QamPalette::PANEL_BG;
+        for w in stops.windows(2) {
+            let (y0, a0) = w[0];
+            let (y1, a1) = w[1];
+            let r = Rect::from_min_max(
+                pos2(geom.content_pane.left(), base_y + y0 * s),
+                pos2(geom.content_pane.right(), base_y + y1 * s),
+            );
+            let top_c = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), a0);
+            let bot_c = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), a1);
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(r.left_top(), top_c);
+            mesh.colored_vertex(r.right_top(), top_c);
+            mesh.colored_vertex(r.right_bottom(), bot_c);
+            mesh.colored_vertex(r.left_bottom(), bot_c);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            sp.add(mesh);
+        }
+    }
+
     let content_height = (content_bottom - geom.viewport.top()).max(0.0) + BOTTOM_SAFE_PAD_CSS * s;
     QamPaintResult {
         geometry: geom,
@@ -1914,6 +2054,8 @@ fn paint_quick_settings_body(
     let span = geom.content_span_x;
     let pane_l = geom.content_pane.left();
     let pane_r = geom.content_pane.right();
+    // Allow 1 CSS px bottom border to snap cleanly onto row_rect.bottom() without exceeding viewport.
+    let row_clip = |c: Rect| Rect::from_min_max(c.min, pos2(c.max.x, (c.max.y + 1.0 * s).min(geom.viewport.bottom())));
 
     let section = |y: &mut f32, heading: &str| {
         let r = Rect::from_min_max(pos2(span.min, *y), pos2(span.max, *y + SECTION_HEADER_HEIGHT_CSS * s));
@@ -1930,7 +2072,7 @@ fn paint_quick_settings_body(
         match row_clip_decision(row, geom.viewport, allow_partial) {
             RowVisibility::Paint(c) => {
                 paint_qam_slider_row(
-                    &p.with_clip_rect(c),
+                    &p.with_clip_rect(row_clip(c)),
                     row,
                     span,
                     QamRowIcon::BrightnessSun,
@@ -1958,7 +2100,7 @@ fn paint_quick_settings_body(
         };
         match row_clip_decision(row, geom.viewport, allow_partial) {
             RowVisibility::Paint(c) => {
-                paint_qam_slider_row(&p.with_clip_rect(c), row, span, vol_icon, v.volume, v.volume_focused, true, s);
+                paint_qam_slider_row(&p.with_clip_rect(row_clip(c)), row, span, vol_icon, v.volume, v.volume_focused, true, s);
                 *visible_rows += 1;
             }
             RowVisibility::WithheldBottomClip => *withheld += 1,
@@ -1971,7 +2113,7 @@ fn paint_quick_settings_body(
             match row_clip_decision(mic_row, geom.viewport, allow_partial) {
                 RowVisibility::Paint(c) => {
                     paint_qam_slider_row(
-                        &p.with_clip_rect(c),
+                        &p.with_clip_rect(row_clip(c)),
                         mic_row,
                         span,
                         QamRowIcon::Microphone,
@@ -2001,7 +2143,7 @@ fn paint_quick_settings_body(
         let row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + TOGGLE_ROW_HEIGHT_CSS * s));
         match row_clip_decision(row, geom.viewport, allow_partial) {
             RowVisibility::Paint(c) => {
-                paint_qam_toggle_row(&p.with_clip_rect(c), row, span, icon, label, on, focused, true, s);
+                paint_qam_toggle_row(&p.with_clip_rect(row_clip(c)), row, span, icon, label, on, focused, true, s);
                 *visible_rows += 1;
             }
             RowVisibility::WithheldBottomClip => *withheld += 1,
@@ -2018,7 +2160,7 @@ fn paint_quick_settings_body(
         match row_clip_decision(row, geom.viewport, allow_partial) {
             RowVisibility::Paint(c) => {
                 paint_qam_toggle_row(
-                    &p.with_clip_rect(c),
+                    &p.with_clip_rect(row_clip(c)),
                     row,
                     span,
                     QamRowIcon::None,
@@ -2375,15 +2517,17 @@ fn paint_performance_body(
     let span = geom.content_span_x;
     let pane_l = geom.content_pane.left();
     let pane_r = geom.content_pane.right();
+    // Allow 1 CSS px bottom border to snap cleanly onto row_rect.bottom() without exceeding viewport.
+    let row_clip = |c: Rect| Rect::from_min_max(c.min, pos2(c.max.x, (c.max.y + 1.0 * s).min(viewport.bottom())));
 
-    // 1. Battery summary hero (`y=64..123.5 CSS`, separator at `123.5 CSS` -> `232px`,
+    // 1. Battery summary hero (`y=64..124 CSS`, separator at `124 CSS` -> `232..233px`,
     //    with optional wattage/thermal readout — ONLY in Performance tab).
-    let bat_h = if v.wattage_detail.is_some() { 68.0 } else { 59.5 } * s;
+    let bat_h = if v.wattage_detail.is_some() { 68.0 } else { 60.0 } * s;
     let bat_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + bat_h));
     match row_clip_decision(bat_row, viewport, allow_partial) {
         RowVisibility::Paint(c) => {
             paint_qam_battery_hero(
-                &p.with_clip_rect(c),
+                &p.with_clip_rect(row_clip(c)),
                 bat_row,
                 span,
                 v.battery_percent,
@@ -2399,16 +2543,16 @@ fn paint_performance_body(
         RowVisibility::WithheldBottomClip => *withheld += 1,
         RowVisibility::Outside => {}
     }
-    y = bat_row.bottom() + 0.5 * s;
+    y = bat_row.bottom();
 
-    // 2. Performance overlay level (`y=124..208.5 CSS`, label `134`, track `cy=172`,
-    //    5 centered notch ticks `关闭 1 2 3 4`, separator at `208.5 CSS` -> `353px`).
-    let ov_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + 84.5 * s));
+    // 2. Performance overlay level (`y=124..209 CSS`, label `134`, track `cy=172`,
+    //    5 centered notch ticks `关闭 1 2 3 4`, separator at `209 CSS` -> `353px`).
+    let ov_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + 85.0 * s));
     match row_clip_decision(ov_row, viewport, allow_partial) {
         RowVisibility::Paint(c) => {
             let frac = (v.overlay_level.min(4)) as f32 / 4.0;
             paint_qam_labeled_slider_row(
-                &p.with_clip_rect(c),
+                &p.with_clip_rect(row_clip(c)),
                 ov_row,
                 span,
                 v.overlay_label,
@@ -2424,7 +2568,7 @@ fn paint_performance_body(
         RowVisibility::WithheldBottomClip => *withheld += 1,
         RowVisibility::Outside => {}
     }
-    y = ov_row.bottom() + 0.5 * s;
+    y = ov_row.bottom();
 
     // 3. Performance profile dropdown (`y=209..295 CSS`, label `219`, box `245..285`,
     //    separator at `295 CSS` -> `476px`).
@@ -2432,7 +2576,7 @@ fn paint_performance_body(
     match row_clip_decision(dd_row, viewport, allow_partial) {
         RowVisibility::Paint(c) => {
             paint_qam_dropdown_row_sep(
-                &p.with_clip_rect(c),
+                &p.with_clip_rect(row_clip(c)),
                 dd_row,
                 span,
                 v.profile_label,
@@ -2454,7 +2598,7 @@ fn paint_performance_body(
     match row_clip_decision(btn_row, viewport, allow_partial) {
         RowVisibility::Paint(c) => {
             paint_qam_action_button_sep(
-                &p.with_clip_rect(c),
+                &p.with_clip_rect(row_clip(c)),
                 btn_row,
                 span,
                 v.view_toggle_label,
@@ -2470,20 +2614,23 @@ fn paint_performance_body(
     y = btn_row.bottom();
 
     if v.advanced_view {
-        // 5. `性能设置` heading (`y=379..401 CSS`, color `#8b929a`) + `(i)` glyph (`cx=span.max-10.5, cy=393.5`).
+        // 5. `性能设置` heading (`y=379..401 CSS`, color `#8b929a`) + `(i)` glyph (`cx=span.max-10.2, cy=394`).
         y += 24.0 * s;
         let hdr = Rect::from_min_max(pos2(span.min, y), pos2(span.max, y + SECTION_HEADER_HEIGHT_CSS * s));
         if let RowVisibility::Paint(c) = row_clip_decision(hdr, viewport, allow_partial) {
-            let hp = p.with_clip_rect(c);
-            paint_qam_section_header_tinted(&hp, hdr, v.settings_heading, QamPalette::RAIL_ICON_IDLE, s);
-            let ic = pos2(span.max - 10.5 * s, hdr.top() + 14.5 * s);
-            hp.circle_filled(ic, 8.45 * s, QamPalette::FIELD_LABEL_INK);
-            hp.circle_filled(ic + vec2(0.0, -3.2 * s), 1.3 * s, QamPalette::PANEL_BG);
-            hp.rect_filled(
-                Rect::from_center_size(ic + vec2(0.0, 2.0 * s), vec2(2.2 * s, 6.2 * s)),
-                0.0,
-                QamPalette::PANEL_BG,
-            );
+            paint_qam_section_header_tinted(&p.with_clip_rect(c), hdr, v.settings_heading, QamPalette::RAIL_ICON_IDLE, s);
+            let ic = pos2(span.max - 10.2 * s, hdr.top() + 14.8 * s);
+            let icon_clip = Rect::from_center_size(ic, vec2(20.0 * s, 20.0 * s)).intersect(viewport);
+            if icon_clip.is_positive() {
+                let ip = p.with_clip_rect(icon_clip);
+                ip.circle_filled(ic, 8.8 * s, QamPalette::FIELD_LABEL_INK);
+                ip.circle_filled(ic + vec2(0.0, -3.5 * s), 1.35 * s, QamPalette::PANEL_BG);
+                ip.rect_filled(
+                    Rect::from_center_size(ic + vec2(0.0, 1.9 * s), vec2(2.3 * s, 6.4 * s)),
+                    0.0,
+                    QamPalette::PANEL_BG,
+                );
+            }
         }
         y = hdr.bottom() + 22.0 * s;
 
@@ -2491,7 +2638,7 @@ fn paint_performance_body(
         let sub = Rect::from_min_max(pos2(span.min, y), pos2(span.max, y + 16.0 * s));
         if let RowVisibility::Paint(c) = row_clip_decision(sub, viewport, allow_partial) {
             p.with_clip_rect(c).text(
-                sub.left_center(),
+                sub.left_center() - vec2(0.0, 1.4 * s),
                 Align2::LEFT_CENTER,
                 v.settings_subtitle,
                 font_regular(12.0 * s),
@@ -2500,13 +2647,13 @@ fn paint_performance_body(
         }
         y = sub.bottom() + 3.0 * s;
 
-        // 7. Frame limit slider (`y=442..526.8 CSS`, label/value `452`, track `cy=490`,
-        //    endpoint ticks `24`/`120`, separator at `526.8 CSS` -> `805px`).
-        let fps_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + 84.8 * s));
+        // 7. Frame limit slider (`y=442..527 CSS`, label/value `452`, track `cy=490.3`,
+        //    endpoint ticks `24`/`120`, separator at `527 CSS` -> `805px`).
+        let fps_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + 85.0 * s));
         match row_clip_decision(fps_row, viewport, allow_partial) {
             RowVisibility::Paint(c) => {
                 paint_qam_labeled_slider_row(
-                    &p.with_clip_rect(c),
+                    &p.with_clip_rect(row_clip(c)),
                     fps_row,
                     span,
                     v.frame_limit_label,
@@ -2525,7 +2672,7 @@ fn paint_performance_body(
         y = fps_row.bottom();
 
         // 8. 4 Performance toggles (`y=527, 569, 611, 653`, exact `42.0 CSS` pitch,
-        //    `36 CSS` SVG icon slot matching DOM `[64, y, 36, 20]` -> `text_x = span.min + 46.5`).
+        //    `36 CSS` SVG icon slot matching DOM `[64, y, 36, 20]` -> `text_x = span.min + 45.6`).
         for (icon, label, on) in [
             (QamRowIcon::DisableFrameLimit, v.disable_frame_limit_label, v.disable_frame_limit),
             (QamRowIcon::AllowTearing, v.allow_tearing_label, v.allow_tearing),
@@ -2536,12 +2683,12 @@ fn paint_performance_body(
             match row_clip_decision(row, viewport, allow_partial) {
                 RowVisibility::Paint(c) => {
                     paint_qam_toggle_row_with_icon_slot(
-                        &p.with_clip_rect(c),
+                        &p.with_clip_rect(row_clip(c)),
                         row,
                         span,
                         icon,
                         36.0,
-                        46.5,
+                        45.6,
                         label,
                         on,
                         false,
@@ -2565,7 +2712,7 @@ fn paint_performance_body(
                     let denom = v.scaling_mode_ticks.len().saturating_sub(1).max(1);
                     let frac = v.scaling_mode_index.min(denom) as f32 / denom as f32;
                     paint_qam_labeled_slider_row(
-                        &p.with_clip_rect(c),
+                        &p.with_clip_rect(row_clip(c)),
                         row,
                         span,
                         scale_label,
@@ -2585,13 +2732,13 @@ fn paint_performance_body(
         }
 
         if let Some(filter_label) = v.scaling_filter_label {
-            let row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + 85.0 * s));
+            let row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + 84.5 * s));
             match row_clip_decision(row, viewport, allow_partial) {
                 RowVisibility::Paint(c) => {
                     let denom = v.scaling_filter_ticks.len().saturating_sub(1).max(1);
                     let frac = v.scaling_filter_index.min(denom) as f32 / denom as f32;
                     paint_qam_labeled_slider_row(
-                        &p.with_clip_rect(c),
+                        &p.with_clip_rect(row_clip(c)),
                         row,
                         span,
                         filter_label,
@@ -2615,7 +2762,7 @@ fn paint_performance_body(
             match row_clip_decision(row, viewport, allow_partial) {
                 RowVisibility::Paint(c) => {
                     paint_qam_toggle_row(
-                        &p.with_clip_rect(c),
+                        &p.with_clip_rect(row_clip(c)),
                         row,
                         span,
                         QamRowIcon::None,

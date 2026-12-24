@@ -59,10 +59,11 @@ pub(crate) fn draw(ui: &Ui, rect: Rect, clip: Rect, scale: f32, model: &Performa
     }
 
     let ppp = ui.ctx().pixels_per_point().max(1.0);
-    let sep_y = ((rect.bottom() * ppp - 0.55).floor() + 0.5) / ppp;
-    p.line_segment(
-        [pos2(rect.left(), sep_y), pos2(rect.right(), sep_y)],
-        Stroke::new(1.0 / ppp, SpPalette::FIELD_SEPARATOR),
+    let sep_h = (1.0 * s).max(1.0 / ppp);
+    p.rect_filled(
+        Rect::from_min_max(pos2(rect.left(), rect.bottom() - sep_h), rect.max),
+        0.0,
+        SpPalette::FIELD_SEPARATOR,
     );
 }
 

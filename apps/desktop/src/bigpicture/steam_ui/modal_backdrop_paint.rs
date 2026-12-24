@@ -557,6 +557,235 @@ fn qam_backdrop_helper_preserves_qa113_sigma_and_emits_blur_before_dim_veil() {
 mod qam_panel_paint;
 
 #[cfg(test)]
+#[allow(dead_code, unused_imports, reason = "shared production Chrome painter verified without raw chrome RGB splicing")]
+mod shared_chrome {
+    use egui::{
+        Align2, Color32, CornerRadius, FontFamily, FontId, Mesh, Painter, Pos2, Rect, Stroke,
+        StrokeKind, pos2, vec2,
+    };
+
+    #[path = "../../steam_skin.rs"]
+    mod steam_skin;
+    use steam_skin::{SpMetrics, SpPalette, SpTypography};
+
+    #[path = "../footer_wash.rs"]
+    mod footer_wash;
+    use footer_wash::paint_home_footer_wash;
+
+    #[path = "../home_scene_paint.rs"]
+    mod home_scene_paint;
+    use home_scene_paint::enqueue_software_footer as paint_home_footer_backdrop;
+
+    #[path = "../detail_body_paint.rs"]
+    mod detail_body_paint;
+
+    pub(super) mod primitives {
+        use egui::{Color32, CornerRadius, Painter, Rect, pos2};
+        include!("chrome_geometry.rs");
+    }
+
+    pub(super) mod paint {
+        use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, text::LayoutJob};
+
+        pub const MIN_HIT_TARGET_PX: f32 = 44.0;
+
+        pub fn text_width(p: &Painter, text: &str, font: FontId) -> f32 {
+            if text.is_empty() {
+                return 0.0;
+            }
+            p.layout_no_wrap(text.to_owned(), font, Color32::WHITE).size().x
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum GlyphFamily {
+            Xbox,
+            Nintendo,
+            PlayStation,
+            SteamDeck,
+            Keyboard,
+        }
+
+        pub fn line(
+            p: &Painter,
+            pos: Pos2,
+            align: Align2,
+            text: &str,
+            font: FontId,
+            color: Color32,
+            max_width: f32,
+        ) -> Rect {
+            let mut job = LayoutJob::simple(text.to_owned(), font, color, max_width.max(1.0));
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            job.wrap.overflow_character = Some('\u{2026}');
+            let galley = p.layout_job(job);
+            let rect = align.anchor_size(pos, galley.size());
+            p.galley(rect.min, galley, color);
+            rect
+        }
+
+        pub fn line_galley(
+            p: &Painter,
+            pos: Pos2,
+            align: Align2,
+            _text: &str,
+            galley: std::sync::Arc<egui::Galley>,
+            color: Color32,
+        ) -> Rect {
+            let rect = align.anchor_size(pos, galley.size());
+            p.galley(rect.min, galley, color);
+            rect
+        }
+    }
+
+    pub(super) mod w {
+        use egui::{Color32, FontFamily, FontId, Mesh, Painter, Rect};
+
+        pub fn font(size: f32) -> FontId {
+            FontId::proportional(size)
+        }
+        pub fn font_medium(size: f32) -> FontId {
+            FontId::new(size, FontFamily::Name("medium".into()))
+        }
+        pub fn font_semibold(size: f32) -> FontId {
+            FontId::new(size, FontFamily::Name("semibold".into()))
+        }
+        pub fn font_bold(size: f32) -> FontId {
+            FontId::new(size, FontFamily::Name("bold".into()))
+        }
+        pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+            let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+            let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+            Color32::from_rgba_premultiplied(
+                l(a.r(), b.r()),
+                l(a.g(), b.g()),
+                l(a.b(), b.b()),
+                l(a.a(), b.a()),
+            )
+        }
+        pub fn gradient(p: &Painter, rect: Rect, a: Color32, b: Color32, horizontal: bool) {
+            let mut mesh = Mesh::default();
+            let (c0, c1, c2, c3) = if horizontal { (a, b, b, a) } else { (a, a, b, b) };
+            mesh.colored_vertex(rect.left_top(), c0);
+            mesh.colored_vertex(rect.right_top(), c1);
+            mesh.colored_vertex(rect.right_bottom(), c2);
+            mesh.colored_vertex(rect.left_bottom(), c3);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            p.add(mesh);
+        }
+    }
+
+    pub(super) mod icons {
+        pub const QUESTION: &str = "\u{E3E8}";
+        pub const CHECK: &str = "\u{E182}";
+        pub const SEARCH: &str = "\u{E30C}";
+        pub const DOWNLOAD: &str = "\u{E20C}";
+        pub const BELL: &str = "\u{E0CE}";
+        pub const USER: &str = "\u{E4C2}";
+        pub const CONTROLLER: &str = "\u{E26E}";
+        pub const GEAR: &str = "\u{E270}";
+    }
+
+    pub(super) mod glyphs {
+        use super::{
+            paint::GlyphFamily,
+            primitives::{corner_radius, rect_is_finite, sanitize_scale},
+            steam_skin::{SpMetrics, SpPalette, SpTypography},
+            w,
+        };
+        use egui::text::{LayoutJob, TextFormat};
+        use egui::{
+            Align2, Color32, CornerRadius, FontId, Galley, Painter, Pos2, Rect, Shape, Stroke,
+            StrokeKind, pos2, vec2,
+        };
+        use std::sync::Arc;
+        include!("glyph_paint.rs");
+    }
+
+    use glyphs::{GlyphStyle, SteamGlyph};
+    use paint::GlyphFamily;
+
+    include!("chrome_paint.rs");
+
+    /// Paint the real shared production QAM top bar & dynamic bottom footer chrome
+    /// (zero external raw RGB splicing, zero wattage on top bar).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_qam_shared_chrome(
+        p: &Painter,
+        screen: Rect,
+        header_h: f32,
+        footer_h: f32,
+        scale: f32,
+        clock_text: &str,
+        opaque_bars: bool,
+        family: GlyphFamily,
+        prompts: &[FooterPrompt<'_>],
+    ) {
+        let top_appearance = if opaque_bars {
+            ChromeAppearance::ordinary_launcher_qam()
+        } else {
+            ChromeAppearance::ordinary_launcher_main_menu()
+        };
+        let footer_appearance = ChromeAppearance::ordinary_launcher_qam();
+        let top_state = TopBarState {
+            bg_opacity: 1.0,
+            opaque: opaque_bars,
+            page_title: None,
+            search_focused: false,
+            home_edge_search: false,
+            search_placeholder: "",
+            download_summary: None,
+            download_focused: false,
+            unread_notifications: 0,
+            bell_focused: false,
+            is_recording: false,
+            bluetooth_active: false,
+            wifi_strength: Some(4),
+            battery_percent: Some(100),
+            battery_charging: true,
+            clock_text,
+            avatar_initials: "A",
+            presence: UserPresence::Online,
+            avatar_focused: false,
+            skip_avatar_fill: false,
+        };
+        let mut layout = compute_top_bar_layout(
+            screen,
+            scale,
+            false,
+            false,
+            false,
+            true,
+            top_appearance,
+        );
+        layout.bar_rect = Rect::from_min_max(screen.min, pos2(screen.right(), screen.top() + header_h));
+        paint_top_bar_with_home_marks(
+            &p.with_clip_rect(layout.bar_rect),
+            &layout,
+            &top_state,
+            top_appearance,
+            None,
+        );
+        let footer = Rect::from_min_max(
+            pos2(screen.left(), screen.bottom() - footer_h),
+            screen.max,
+        );
+        let _ = paint_footer_chrome_with_material(
+            &p.with_clip_rect(footer),
+            footer,
+            prompts,
+            family,
+            scale,
+            true,
+            false,
+            footer_appearance,
+            None,
+        );
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn qam_shared_painter_lane_c_verify_and_parity() {
     use egui::{
@@ -769,52 +998,247 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
         }),
     };
 
-    // Always-on fast in-memory pixel check for separators, panel bg, and blur+dim ordering.
+    // 1. Always-on fast in-memory shared Chrome + QA113 blur + QAM overlay verification
+    //    (zero external raw RGB splicing; directly exercises production `chrome_paint.rs`).
+    let make_default_fonts = || {
+        let mut fonts = FontDefinitions::default();
+        let fallback = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name("medium".into()), fallback.clone());
+        fonts.families.insert(FontFamily::Name("semibold".into()), fallback.clone());
+        fonts.families.insert(FontFamily::Name("bold".into()), fallback);
+        fonts
+    };
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(W as f32 / DPR, H as f32 / DPR));
     let ctx = egui::Context::default();
+    ctx.set_fonts(make_default_fonts());
     let mut inp = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
     inp.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(DPR);
     let st = make_qs(true, false);
-    let mut out = ctx.run_ui(inp, |ui| {
+    let controller_prompts = [
+        shared_chrome::FooterPrompt {
+            glyph: shared_chrome::glyphs::SteamGlyph::Steam,
+            label: "Menu",
+            align_left: true,
+            flashed: false,
+            hint_index: 0,
+        },
+        shared_chrome::FooterPrompt {
+            glyph: shared_chrome::glyphs::SteamGlyph::FaceConfirm,
+            label: "Select",
+            align_left: false,
+            flashed: false,
+            hint_index: 1,
+        },
+        shared_chrome::FooterPrompt {
+            glyph: shared_chrome::glyphs::SteamGlyph::FaceBack,
+            label: "Back",
+            align_left: false,
+            flashed: false,
+            hint_index: 2,
+        },
+    ];
+    let mut out = ctx.run_ui(inp.clone(), |ui| {
         let geom = qam_panel_paint::compute_steam_qam_layout(screen, st.header_h, st.footer_h, 1.0, st.extent, st.is_ingame);
         paint_launcher_qam_backdrop(ui.painter(), geom.bounds, geom.panel_rect.left(), 1.0, st.extent, |b| Some(Arc::new(b)));
         let res = qam_panel_paint::paint_qam_overlay(ui.painter(), screen, 1.0, &st);
+        shared_chrome::paint_qam_shared_chrome(
+            ui.painter(),
+            screen,
+            st.header_h,
+            st.footer_h,
+            1.0,
+            "2:50 AM",
+            true,
+            shared_chrome::paint::GlyphFamily::Xbox,
+            &controller_prompts,
+        );
         assert_eq!(res.visible_rows, 8);
         assert_eq!(res.withheld_clipped_rows, 0);
     });
+    // Verify top bar has zero wattage strings and dynamic controller footer never hardcodes STEAM pill for Xbox.
+    for entry in &out.shapes {
+        if let egui::Shape::Text(t) = &entry.shape {
+            let txt = t.galley.text();
+            if t.pos.y < st.header_h {
+                assert!(!txt.contains('W') && !txt.contains("°C"), "top bar leaked wattage: {txt:?}");
+            }
+            if t.pos.y > screen.bottom() - st.footer_h {
+                assert_ne!(txt, "STEAM", "Xbox footer must not hardcode STEAM pill");
+            }
+        }
+    }
+    // Tessellate & rasterize frame 1 BEFORE testing additional controller families on fresh contexts.
     let atlas = Atlas::from_delta(&mut out.textures_delta);
     let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
     let mut rgba = vec![14u8; W * H * 4];
     for p in rgba.chunks_exact_mut(4) { p[3] = 255; }
     rasterize(&mut rgba, &prims, &atlas, DPR);
     let px = |x: usize, y: usize| [rgba[(y * W + x) * 4], rgba[(y * W + x) * 4 + 1], rgba[(y * W + x) * 4 + 2]];
+    // Shared top bar & bottom bar must paint opaque #000000 QAM chrome (zero external RGB splice).
+    assert_eq!(px(100, 20), [0, 0, 0]);
+    assert_eq!(px(960, 1055), [0, 0, 0]);
     assert_eq!(px(1700, 980), [14, 20, 27]);
-    // Crisp 1px separator at y=590 (below 飞行模式) must be visibly painted (~[39,44,50]), never clipped off.
-    let sep = px(1700, 590);
-    assert!(sep[0] >= 35 && sep[0] <= 44, "unclipped separator expected at y=590, got {sep:?}");
+    // Crisp 1 CSS px separator below 飞行模式 (y=590..=591) must be visibly painted (~[39,44,50]), never clipped off.
+    let sep = (590..=591).map(|y| px(1700, y)).max_by_key(|c| c[0]).unwrap();
+    assert!(sep[0] >= 35 && sep[0] <= 44, "unclipped separator expected at y=590..=591, got {sep:?}");
 
-    // Optional Lane C 1920x1080 raw PPM dump when AURORA_QAM_VERIFY_OUT_DIR is set (zero extra crates).
+    // Verify dynamic controller glyph switching across SteamDeck / Xbox / PlayStation / Keyboard.
+    let kb_test_prompts = [
+        shared_chrome::FooterPrompt {
+            glyph: shared_chrome::glyphs::SteamGlyph::KeyCap("Shift+Tab"),
+            label: "Menu",
+            align_left: true,
+            flashed: false,
+            hint_index: 0,
+        },
+        shared_chrome::FooterPrompt {
+            glyph: shared_chrome::glyphs::SteamGlyph::KeyCap("Enter"),
+            label: "Select",
+            align_left: false,
+            flashed: false,
+            hint_index: 1,
+        },
+        shared_chrome::FooterPrompt {
+            glyph: shared_chrome::glyphs::SteamGlyph::KeyCap("Esc"),
+            label: "Back",
+            align_left: false,
+            flashed: false,
+            hint_index: 2,
+        },
+    ];
+    let mut footer_signatures = Vec::new();
+    for family in [
+        shared_chrome::paint::GlyphFamily::SteamDeck,
+        shared_chrome::paint::GlyphFamily::Xbox,
+        shared_chrome::paint::GlyphFamily::PlayStation,
+        shared_chrome::paint::GlyphFamily::Keyboard,
+    ] {
+        let fam_ctx = egui::Context::default();
+        fam_ctx.set_fonts(make_default_fonts());
+        let prompts_for_family = if family == shared_chrome::paint::GlyphFamily::Keyboard {
+            &kb_test_prompts[..]
+        } else {
+            &controller_prompts[..]
+        };
+        let mut f_out = fam_ctx.run_ui(inp.clone(), |ui| {
+            shared_chrome::paint_qam_shared_chrome(
+                ui.painter(),
+                screen,
+                st.header_h,
+                st.footer_h,
+                1.0,
+                "2:50 AM",
+                true,
+                family,
+                prompts_for_family,
+            );
+        });
+        f_out.textures_delta.clear();
+        assert!(f_out.shapes.len() > 10, "empty shared chrome for {family:?}");
+        let texts: Vec<String> = f_out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.pos.y > screen.bottom() - st.footer_h => {
+                    Some(t.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .collect();
+        if family == shared_chrome::paint::GlyphFamily::Xbox {
+            assert!(!texts.iter().any(|t| t == "STEAM"), "Xbox must not hardcode STEAM pill: {texts:?}");
+        }
+        footer_signatures.push((family, texts));
+    }
+    // SteamDeck, Xbox, PlayStation, and Keyboard must all remain dynamically distinct.
+    assert_ne!(footer_signatures[0].1, footer_signatures[1].1, "SteamDeck vs Xbox footer texts must differ");
+    assert_ne!(footer_signatures[1].1, footer_signatures[2].1, "Xbox vs PlayStation footer texts must differ");
+    assert_ne!(footer_signatures[0].1, footer_signatures[3].1, "SteamDeck vs Keyboard footer texts must differ");
+
+    // 2. Optional Lane C 1920x1080 raw PPM dump when AURORA_QAM_VERIFY_OUT_DIR is set.
+    //    Uses 100% real shared production painters (`chrome_paint.rs`, `modal_backdrop_paint.rs`, `panel_paint.rs`)
+    //    with zero external raw RGB or golden PNG splicing.
     if let Ok(out_dir) = std::env::var("AURORA_QAM_VERIFY_OUT_DIR") {
         let out_dir = std::path::PathBuf::from(out_dir);
         std::fs::create_dir_all(&out_dir).expect("create QAM verify out dir");
+
+        const INTER_REG: &[u8] = include_bytes!("../../../../../crates/ui/assets/fonts/Inter-Regular.ttf");
+        const INTER_MED: &[u8] = include_bytes!("../../../../../crates/ui/assets/fonts/Inter-Medium.ttf");
+        const INTER_SEMI: &[u8] = include_bytes!("../../../../../crates/ui/assets/fonts/Inter-SemiBold.ttf");
+        const INTER_BOLD: &[u8] = include_bytes!("../../../../../crates/ui/assets/fonts/Inter-Bold.ttf");
+        const PHOSPHOR: &[u8] = include_bytes!("../../../../../crates/ui/assets/Phosphor.ttf");
+
+        // Match production Linux Odin 3 SmoothHinting (`crates/ui/src/theme.rs:548-552`).
+        let text_tweak = egui::epaint::text::FontTweak {
+            hinting: Some(true),
+            hinting_target: egui::epaint::text::HintingTarget::Smooth(
+                egui::epaint::text::SmoothHinting {
+                    light: true,
+                    symmetric_rendering: true,
+                    preserve_linear_metrics: true,
+                },
+            ),
+            ..Default::default()
+        };
         let mut defs = FontDefinitions::default();
+        for (name, bytes) in [
+            ("inter-reg", INTER_REG),
+            ("inter-med", INTER_MED),
+            ("inter-semi", INTER_SEMI),
+            ("inter-bold", INTER_BOLD),
+        ] {
+            defs.font_data.insert(
+                name.to_owned(),
+                FontData::from_static(bytes).tweak(text_tweak.clone()).into(),
+            );
+        }
+        defs.font_data.insert(
+            "phosphor".to_owned(),
+            FontData::from_static(PHOSPHOR)
+                .tweak(egui::epaint::text::FontTweak {
+                    hinting: Some(false),
+                    ..Default::default()
+                })
+                .into(),
+        );
         for (key, path) in [
             ("cjk-reg", r"D:\Aurora-Tools\win-ui-fixture\fonts\NotoSansCJK-Regular.ttc"),
             ("cjk-med", r"D:\Aurora-Tools\win-ui-fixture\fonts\NotoSansCJK-Medium.ttc"),
             ("cjk-bold", r"D:\Aurora-Tools\win-ui-fixture\fonts\NotoSansCJK-Bold.ttc"),
         ] {
             if let Ok(bytes) = std::fs::read(path) {
-                let mut fd = FontData::from_owned(bytes);
-                fd.index = 2; // Simplified Chinese face
+                let mut fd = FontData::from_owned(bytes).tweak(text_tweak.clone());
+                fd.index = 2; // Simplified Chinese face (matching fixture.rs)
                 defs.font_data.insert(key.to_owned(), fd.into());
             }
         }
-        if defs.font_data.contains_key("cjk-reg") {
-            defs.families.insert(FontFamily::Proportional, vec!["cjk-reg".into()]);
-            defs.families.insert(FontFamily::Name("medium".into()), vec!["cjk-med".into(), "cjk-reg".into()]);
-            defs.families.insert(FontFamily::Name("semibold".into()), vec!["cjk-med".into(), "cjk-bold".into(), "cjk-reg".into()]);
-            defs.families.insert(FontFamily::Name("bold".into()), vec!["cjk-bold".into(), "cjk-reg".into()]);
+        let has_cjk = defs.font_data.contains_key("cjk-reg");
+        let has_cjk_bold = defs.font_data.contains_key("cjk-bold");
+        let mut reg_fam = vec!["inter-reg".to_owned(), "phosphor".to_owned()];
+        if has_cjk {
+            reg_fam.push("cjk-reg".to_owned());
         }
+        defs.families.insert(FontFamily::Proportional, reg_fam.clone());
+        defs.families.insert(FontFamily::Monospace, vec!["inter-reg".to_owned()]);
+        let mut med_fam = vec!["inter-med".to_owned(), "phosphor".to_owned()];
+        if defs.font_data.contains_key("cjk-med") {
+            med_fam.push("cjk-med".to_owned());
+        }
+        med_fam.extend(reg_fam.iter().cloned());
+        defs.families.insert(FontFamily::Name("medium".into()), med_fam);
+        // Linux fontconfig maps CSS `fontWeight: 600` (SemiBold) on NotoSansCJK to Bold.
+        let mut semi_fam = vec!["inter-semi".to_owned(), "phosphor".to_owned()];
+        if has_cjk_bold {
+            semi_fam.push("cjk-bold".to_owned());
+        }
+        semi_fam.extend(reg_fam.iter().cloned());
+        defs.families.insert(FontFamily::Name("semibold".into()), semi_fam);
+        let mut bold_fam = vec!["inter-bold".to_owned(), "phosphor".to_owned()];
+        if has_cjk_bold {
+            bold_fam.push("cjk-bold".to_owned());
+        }
+        bold_fam.extend(reg_fam);
+        defs.families.insert(FontFamily::Name("bold".into()), bold_fam);
 
         let load_raw_rgb = |path: &std::path::Path| -> Option<Vec<u8>> {
             let bytes = std::fs::read(path).ok()?;
@@ -957,6 +1381,37 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
             ..perf_default
         };
 
+        let kb_prompts = [
+            shared_chrome::FooterPrompt {
+                glyph: shared_chrome::glyphs::SteamGlyph::KeyCap("Shift"),
+                label: "+",
+                align_left: true,
+                flashed: false,
+                hint_index: 0,
+            },
+            shared_chrome::FooterPrompt {
+                glyph: shared_chrome::glyphs::SteamGlyph::KeyCap("Tab"),
+                label: "菜单",
+                align_left: true,
+                flashed: false,
+                hint_index: 1,
+            },
+            shared_chrome::FooterPrompt {
+                glyph: shared_chrome::glyphs::SteamGlyph::KeyCap("Enter"),
+                label: "选择",
+                align_left: false,
+                flashed: false,
+                hint_index: 2,
+            },
+            shared_chrome::FooterPrompt {
+                glyph: shared_chrome::glyphs::SteamGlyph::KeyCap("Esc"),
+                label: "返回",
+                align_left: false,
+                flashed: false,
+                hint_index: 3,
+            },
+        ];
+
         let write_ppm = |path: &std::path::Path, rgba: &[u8]| {
             let mut buf = Vec::with_capacity(20 + W * H * 3);
             buf.extend_from_slice(format!("P6\n{W} {H}\n255\n").as_bytes());
@@ -966,23 +1421,24 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
             std::fs::write(path, buf).expect("write verify PPM");
         };
 
-        for (name, chrome_key, st) in [
-            ("qam-quick-settings-default", "qs-default", make_qs(true, false)),
-            ("qam-quick-settings-top", "qs-top", make_qs(false, true)),
-            ("qam-performance-default", "perf-default", perf_default),
-            ("qam-performance-basic-view", "perf-basic", perf_basic),
-            ("qam-performance-scrolled-bottom", "perf-scrolled", perf_scrolled),
-            ("qam-soundtrack-default", "soundtrack", soundtrack),
-            ("qam-help-default", "help", help),
-            ("qam-notifications-preview", "qs-default", notifications),
-            ("qam-plugins-preview", "qs-default", plugins),
+        for (name, clock_text, st) in [
+            ("qam-quick-settings-default", "2:50 AM", make_qs(true, false)),
+            ("qam-quick-settings-top", "12:25 PM", make_qs(false, true)),
+            ("qam-performance-default", "2:51 AM", perf_default),
+            ("qam-performance-basic-view", "2:51 AM", perf_basic),
+            ("qam-performance-scrolled-bottom", "2:51 AM", perf_scrolled),
+            ("qam-soundtrack-default", "2:51 AM", soundtrack),
+            ("qam-help-default", "2:51 AM", help),
+            ("qam-notifications-preview", "2:50 AM", notifications),
+            ("qam-plugins-preview", "2:50 AM", plugins),
         ] {
             let mut frame = home_rgba.clone();
-            if let Some(chrome) = load_raw_rgb(&out_dir.join(format!("_chrome_{chrome_key}.rgb"))) {
-                frame[..57 * W * 4].copy_from_slice(&chrome[..57 * W * 4]);
-                frame[1025 * W * 4..].copy_from_slice(&chrome[1025 * W * 4..]);
-            }
             let verify_ctx = egui::Context::default();
+            // Match production Linux Odin 3 text transfer (`crates/ui/src/theme.rs`).
+            verify_ctx.global_style_mut(|style| {
+                style.visuals.text_options.color_transfer_function =
+                    egui::epaint::FontColorTransferFunction::Gamma(0.75);
+            });
             verify_ctx.set_fonts(defs.clone());
             let mut v_inp = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
             v_inp.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(DPR);
@@ -990,6 +1446,17 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
                 let geom = qam_panel_paint::compute_steam_qam_layout(screen, st.header_h, st.footer_h, 1.0, st.extent, st.is_ingame);
                 paint_launcher_qam_backdrop(ui.painter(), geom.bounds, geom.panel_rect.left(), 1.0, st.extent, |b| Some(Arc::new(b)));
                 let _ = qam_panel_paint::paint_qam_overlay(ui.painter(), screen, 1.0, &st);
+                shared_chrome::paint_qam_shared_chrome(
+                    ui.painter(),
+                    screen,
+                    st.header_h,
+                    st.footer_h,
+                    1.0,
+                    clock_text,
+                    false,
+                    shared_chrome::paint::GlyphFamily::Keyboard,
+                    &kb_prompts,
+                );
             });
             let atl = Atlas::from_delta(&mut v_out.textures_delta);
             let pr = verify_ctx.tessellate(v_out.shapes, v_out.pixels_per_point);
@@ -999,12 +1466,12 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
 
         // Also render centered performance-profile-dropdown overlay matching qam.performance-profile-dropdown.default.png.
         {
-            let mut frame = home_rgba.clone();
-            if let Some(chrome) = load_raw_rgb(&out_dir.join("_chrome_perf-dropdown.rgb")) {
-                frame[..57 * W * 4].copy_from_slice(&chrome[..57 * W * 4]);
-                frame[1025 * W * 4..].copy_from_slice(&chrome[1025 * W * 4..]);
-            }
+            let mut frame = home_rgba;
             let verify_ctx = egui::Context::default();
+            verify_ctx.global_style_mut(|style| {
+                style.visuals.text_options.color_transfer_function =
+                    egui::epaint::FontColorTransferFunction::Gamma(0.75);
+            });
             verify_ctx.set_fonts(defs);
             let mut v_inp = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
             v_inp.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(DPR);
@@ -1018,6 +1485,17 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
                     1,
                     false,
                     1.0,
+                );
+                shared_chrome::paint_qam_shared_chrome(
+                    ui.painter(),
+                    screen,
+                    40.0,
+                    39.0,
+                    1.0,
+                    "2:51 AM",
+                    false,
+                    shared_chrome::paint::GlyphFamily::Keyboard,
+                    &kb_prompts,
                 );
             });
             let atl = Atlas::from_delta(&mut v_out.textures_delta);
