@@ -141,6 +141,9 @@ pub(super) fn may_project(
 
 /// SDL replaces earlier records for the same GUID. Leave inherited records
 /// intact and append only other detected devices to this child environment.
+/// Enforces a fail-closed guard on every candidate line after repair: any line
+/// still lacking all four stick axes or containing out-of-range/conflicting
+/// indices is logged at `WARN` and dropped.
 pub(super) fn merge(inherited: &std::ffi::OsStr, mappings: &[String]) -> Option<String> {
     let existing = inherited.to_str()?;
     let mut protected = inherited_guids(existing)?;
@@ -163,10 +166,22 @@ pub(super) fn merge(inherited: &std::ffi::OsStr, mappings: &[String]) -> Option<
     let mut added = BTreeSet::new();
     for line in &repaired {
         let line = line.as_ref();
-        if line.chars().any(char::is_control)
-            || guid(line).is_none_or(|id| protected.contains(&id))
-            || !added.insert(line)
-        {
+        if line.chars().any(char::is_control) {
+            tracing::warn!("dropping SDL_GAMECONTROLLERCONFIG candidate line with control characters");
+            continue;
+        }
+        let Some(id) = guid(line) else {
+            tracing::warn!("dropping SDL_GAMECONTROLLERCONFIG candidate line with invalid GUID");
+            continue;
+        };
+        if protected.contains(&id) {
+            continue;
+        }
+        if let Err(reason) = super::validate_candidate_sdl_mapping(line) {
+            tracing::warn!(guid = %id, reason, "dropping malformed SDL_GAMECONTROLLERCONFIG candidate line (fail-closed)");
+            continue;
+        }
+        if !added.insert(line) {
             continue;
         }
         if !value.is_empty() && !value.ends_with('\n') {
@@ -220,18 +235,32 @@ fn remap(line: &str, map: &Permutation) -> Option<String> {
 }
 
 /// Apply only to enabled families in this launch-local snapshot.
+#[cfg(test)]
 pub(super) fn apply(
     summary: &mut crate::pads::ConnectedPadSummary,
     mode: u8,
     families: &crate::pads::FamilyToggles,
     selected: impl FnOnce() -> Option<LayoutDocument>,
 ) {
+    let _ = apply_tracking(summary, mode, families, selected);
+}
+
+/// Apply non-identity per-game digital swaps to enabled families in this
+/// launch-local snapshot, returning a parallel flag vector indicating which
+/// entries were actually remapped (non-identity).
+pub(super) fn apply_tracking(
+    summary: &mut crate::pads::ConnectedPadSummary,
+    mode: u8,
+    families: &crate::pads::FamilyToggles,
+    selected: impl FnOnce() -> Option<LayoutDocument>,
+) -> Vec<bool> {
+    let none = vec![false; summary.sdl_mappings.len()];
     // Older snapshots may only contain family counts. Use their conservative
     // rule when the mapping-to-family association cannot be established.
     if !crate::pads::resolve_steam_input(mode, families).enabled
         || !summary.sdl_active || summary.sdl_mappings.is_empty() || summary.total == 0
     {
-        return;
+        return none;
     }
     let typed = &summary.sdl_mapping_families;
     if typed.is_empty() {
@@ -239,31 +268,104 @@ pub(super) fn apply(
             || (summary.xbox_enabled != 0 && !families.xbox)
             || (summary.non_xbox_enabled != 0 && !(families.playstation && families.switch_pro && families.generic))
         {
-            return;
+            return none;
         }
     } else if typed.len() != summary.sdl_mappings.len() || !typed.iter().any(|f| f.is_some_and(|family| families.is_enabled(family))) {
-        return;
+        return none;
     }
 
-    let Some(map) = selected().as_ref().and_then(permutation) else { return };
+    let Some(map) = selected().as_ref().and_then(permutation) else { return none };
     let mut guids = BTreeSet::new();
-    let mut mapped = Vec::new();
+    let mut mapped = Vec::with_capacity(summary.sdl_mappings.len());
+    let mut remapped = Vec::with_capacity(summary.sdl_mappings.len());
     for (i, line) in summary.sdl_mappings.iter().enumerate() {
-        let Some(key) = guid(line) else { return };
+        let Some(key) = guid(line) else { return none };
         if !guids.insert(key) {
-            return;
+            return none;
         }
         if let Some(family) = typed.get(i)
             && !family.is_some_and(|f| families.is_enabled(f))
         {
             mapped.push(line.clone());
+            remapped.push(false);
             continue;
         }
         let sanitized = crate::pads::repair_sdl_mapping_line(line);
-        let Some(next) = remap(&sanitized, &map) else { return };
+        let Some(next) = remap(&sanitized, &map) else { return none };
+        let changed = next != sanitized.as_ref();
         mapped.push(next);
+        remapped.push(changed);
     }
     summary.sdl_mappings = mapped;
+    remapped
+}
+
+/// On-demand `SDL_GAMECONTROLLERCONFIG` emission policy (`RE-4 §4.1`):
+/// emit a detected controller's mapping ONLY when:
+/// - `odin_binding::apply_tracking` produced an actual non-identity key remap, OR
+/// - the device is a non-standard generic gamepad (NOT standard first-party
+///   `045e:*` / `054c:*` / `057e:*` / `28de:*`).
+///
+/// Un-remapped standard Xbox 360 / Xbox Series / DualSense / Switch Pro /
+/// Steam Deck gamepads are omitted so in-game SDL2/SDL3 and Proton `winebus.sys`
+/// read native kernel `evdev`/HIDAPI directly.
+pub(super) fn select_on_demand_mappings(mappings: &[String], remapped: &[bool]) -> Vec<String> {
+    mappings
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let is_remapped = remapped.get(i).copied().unwrap_or(false);
+            if is_remapped || !super::is_standard_sdl_gamepad_line(line) {
+                Some(line.clone())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Unified ARM64 launch-time `SDL_GAMECONTROLLERCONFIG` pipeline shared by both
+/// `spawn()` and `spawn_with_steamclient()`.
+///
+/// Enforces:
+/// 1. Explicit user launch options / wrapper / inherited `SDL_GAMECONTROLLERCONFIG*`
+///    always win (never clobbered).
+/// 2. `may_project` + `apply_tracking` run on the caller's private snapshot.
+/// 3. On-demand filtering drops un-remapped standard `045e:*` / `054c:*` /
+///    `057e:*` / `28de:*` gamepads while keeping remapped devices and
+///    non-standard generic gamepads.
+/// 4. `apply_guest_mapping_env` (`merge`) repairs and runs the fail-closed
+///    validator, logging `WARN` and dropping any malformed candidate line.
+pub(super) fn apply_launch_mapping_env(
+    cmd: &mut std::process::Command,
+    opts: &super::UserOptions,
+    mut summary: crate::pads::ConnectedPadSummary,
+    mode: u8,
+    families: &crate::pads::FamilyToggles,
+    selected: impl FnOnce() -> Option<LayoutDocument>,
+    inherited: impl Fn(&str) -> Option<std::ffi::OsString>,
+) {
+    if summary.sdl_mappings.is_empty()
+        || cmd.get_envs().any(|(key, _)| key == SDL_MAPPING || key == SDL_MAPPING_FILE)
+        || opts.env.iter().any(|(name, _)| name == SDL_MAPPING || name == SDL_MAPPING_FILE)
+        || super::odin_wrapper::wrapper_declares_env(&opts.wrapper, &[SDL_MAPPING, SDL_MAPPING_FILE])
+        || wrapper_sets(&opts.wrapper, SDL_MAPPING)
+        || wrapper_sets(&opts.wrapper, SDL_MAPPING_FILE)
+        || inherited(SDL_MAPPING_FILE).is_some()
+    {
+        return;
+    }
+    let existing = inherited(SDL_MAPPING);
+    if existing.as_ref().is_some_and(|value| value.is_empty()) {
+        return;
+    }
+    let remapped = if may_project(existing.as_deref(), &mut summary) {
+        apply_tracking(&mut summary, mode, families, selected)
+    } else {
+        vec![false; summary.sdl_mappings.len()]
+    };
+    let on_demand = select_on_demand_mappings(&summary.sdl_mappings, &remapped);
+    apply_guest_mapping_env(cmd, &opts.wrapper, &on_demand, inherited);
 }
 
 #[cfg(test)]
@@ -777,5 +879,186 @@ mod tests {
         assert!(legacy_val.contains("leftx:a0") && legacy_val.contains("righttrigger:a5"), "{legacy_val}");
         assert!(legacy_val.contains("dpup:h0.1") && legacy_val.contains("dpright:h0.2"), "{legacy_val}");
         assert!(!legacy_val.contains("dpup:b9") && !legacy_val.contains("dpright:b12"), "{legacy_val}");
+    }
+
+    #[test]
+    fn re4_on_demand_omits_unremapped_standard_gamepads_and_emits_remapped_or_generic() {
+        use super::super::UserOptions;
+        use crate::pads::{ConnectedPadSummary, ControllerFamily, FamilyToggles};
+        use std::{ffi::OsString, process::Command};
+
+        let xb360 = "030093c45e0400008e02000001000000,Microsoft X-Box 360 pad,a:b0,b:b1,x:b2,y:b3,back:b6,guide:b8,start:b7,leftstick:b9,rightstick:b10,leftshoulder:b4,rightshoulder:b5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5,platform:Linux,";
+        let ds5 = "030000004c050000e60c000011810000,DualSense,a:b0,b:b1,x:b3,y:b2,back:b8,start:b9,guide:b10,leftstick:b11,rightstick:b12,leftshoulder:b4,rightshoulder:b5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5,platform:Linux,";
+        let switch_pro = "030000007e0500000920000011810000,Switch Pro,a:b0,b:b1,x:b2,y:b3,back:b8,start:b9,guide:b10,leftstick:b11,rightstick:b12,leftshoulder:b4,rightshoulder:b5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5,platform:Linux,";
+        let deck = "03000000de280000f012000011010000,Steam Deck,a:b0,b:b1,x:b2,y:b3,back:b6,start:b7,guide:b8,leftstick:b9,rightstick:b10,leftshoulder:b4,rightshoulder:b5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5,platform:Linux,";
+        let generic = "03000000790000000600000010010000,Generic USB Pad,a:b0,b:b1,x:b2,y:b3,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,";
+
+        // 1. Un-remapped standard pads (Xbox 360, DualSense, Switch Pro, Steam Deck) -> NEVER injected!
+        let standard_only = ConnectedPadSummary {
+            total: 4,
+            sdl_active: true,
+            xbox_enabled: 2,
+            non_xbox_enabled: 2,
+            sdl_mappings: vec![xb360.into(), ds5.into(), switch_pro.into(), deck.into()],
+            sdl_mapping_families: vec![
+                Some(ControllerFamily::Xbox),
+                Some(ControllerFamily::PlayStation),
+                Some(ControllerFamily::SwitchPro),
+                Some(ControllerFamily::Xbox),
+            ],
+            ..Default::default()
+        };
+        let mut cmd = Command::new("/inert/game");
+        apply_launch_mapping_env(
+            &mut cmd,
+            &UserOptions::default(),
+            standard_only.clone(),
+            1,
+            &FamilyToggles::default(),
+            || None,
+            |_| None,
+        );
+        assert_eq!(command_value(&cmd, SDL_MAPPING), None);
+
+        // 2. Mixed inventory (un-remapped standard Xbox 360 + non-standard generic):
+        //    ONLY the generic pad is emitted!
+        let mixed = ConnectedPadSummary {
+            total: 2,
+            sdl_active: true,
+            xbox_enabled: 1,
+            non_xbox_enabled: 1,
+            sdl_mappings: vec![xb360.into(), generic.into()],
+            sdl_mapping_families: vec![Some(ControllerFamily::Xbox), Some(ControllerFamily::Generic)],
+            ..Default::default()
+        };
+        let mut cmd = Command::new("/inert/game");
+        apply_launch_mapping_env(
+            &mut cmd,
+            &UserOptions::default(),
+            mixed,
+            1,
+            &FamilyToggles::default(),
+            || None,
+            |_| None,
+        );
+        let injected = command_value(&cmd, SDL_MAPPING)
+            .flatten()
+            .and_then(|v| v.to_str())
+            .expect("generic pad emitted");
+        assert_eq!(injected, generic);
+
+        // 3. Broken 045e:028e WITH an active non-identity remap (A<->B):
+        //    repaired via EvdevGamepadLayout FIRST, remapped, and emitted!
+        let broken_xb360 = "030093c45e0400008e02000001000000,Microsoft X-Box 360 pad,a:b0,b:b1,back:b6,dpdown:b10,dpleft:b11,dpright:b12,dpup:b9,guide:b8,leftshoulder:b4,rightshoulder:b5,start:b7,x:b2,y:b3,platform:Linux,";
+        let broken_summary = ConnectedPadSummary {
+            total: 1,
+            sdl_active: true,
+            xbox_enabled: 1,
+            sdl_mappings: vec![broken_xb360.into()],
+            sdl_mapping_families: vec![Some(ControllerFamily::Xbox)],
+            ..Default::default()
+        };
+        let mut doc = LayoutDocument::automatic();
+        doc.set_binding(A, &Output::Pad(B));
+        doc.set_binding(B, &Output::Pad(A));
+        let mut cmd = Command::new("/inert/game");
+        apply_launch_mapping_env(
+            &mut cmd,
+            &UserOptions::default(),
+            broken_summary,
+            1,
+            &FamilyToggles::default(),
+            || Some(doc),
+            |_| None,
+        );
+        let remapped_val = command_value(&cmd, SDL_MAPPING)
+            .flatten()
+            .and_then(|v| v.to_str())
+            .expect("remapped xb360 emitted");
+        assert!(remapped_val.contains("b:b0") && remapped_val.contains("a:b1"), "{remapped_val}");
+        assert!(remapped_val.contains("leftx:a0") && remapped_val.contains("righty:a4"), "{remapped_val}");
+        assert!(remapped_val.contains("dpup:h0.1") && !remapped_val.contains("dpup:b9"), "{remapped_val}");
+
+        // 4. User explicit Launch Options / inherited env is NEVER clobbered.
+        let explicit_opts = UserOptions::parse(&format!("{SDL_MAPPING}='{generic}' %command%"));
+        let mut cmd = explicit_opts.wrap(Command::new("/inert/game"));
+        apply_launch_mapping_env(
+            &mut cmd,
+            &explicit_opts,
+            standard_only,
+            1,
+            &FamilyToggles::default(),
+            || panic!("explicit user SDL_GAMECONTROLLERCONFIG must short-circuit"),
+            |_| panic!("explicit user SDL_GAMECONTROLLERCONFIG must not inspect inherited env"),
+        );
+        assert_eq!(
+            command_value(&cmd, SDL_MAPPING).flatten().and_then(|v| v.to_str()),
+            Some(generic)
+        );
+
+        // Inherited user config is preserved untouched when only un-remapped standard pad is present.
+        let mut cmd = Command::new("/inert/game");
+        let inherited_custom = "03000000112200003344000001000000,User Pad,a:b0,leftx:a0,platform:Linux,";
+        let std_one = ConnectedPadSummary {
+            total: 1,
+            sdl_active: true,
+            xbox_enabled: 1,
+            sdl_mappings: vec![xb360.into()],
+            sdl_mapping_families: vec![Some(ControllerFamily::Xbox)],
+            ..Default::default()
+        };
+        apply_launch_mapping_env(
+            &mut cmd,
+            &UserOptions::default(),
+            std_one,
+            1,
+            &FamilyToggles::default(),
+            || None,
+            |key| (key == SDL_MAPPING).then(|| OsString::from(inherited_custom)),
+        );
+        // No override written to Command, so child cleanly inherits parent's SDL_GAMECONTROLLERCONFIG.
+        assert_eq!(command_value(&cmd, SDL_MAPPING), None);
+    }
+
+    #[test]
+    fn re4_fail_closed_drops_malformed_candidates_lacking_axes_or_with_conflicts() {
+        use std::process::Command;
+
+        let missing_all_sticks = "03000000dead0000beef000001000000,Broken Generic,a:b0,b:b1,x:b2,y:b3,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,platform:Linux,";
+        let conflicting_btn = "03000000dead0000beef000002000000,Conflict Pad,a:b0,b:b1,dpup:b9,leftstick:b9,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,";
+        let out_of_range_axis = "03000000dead0000beef000003000000,OOB Pad,a:b0,b:b1,leftx:a99,lefty:a1,rightx:a3,righty:a4,platform:Linux,";
+        let healthy_generic = "03000000790000000600000010010000,Healthy Generic,a:b0,b:b1,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,";
+
+        // 1. All malformed candidates -> dropped fail-closed, SDL_GAMECONTROLLERCONFIG stays unset.
+        let all_bad = vec![
+            missing_all_sticks.to_owned(),
+            conflicting_btn.to_owned(),
+            out_of_range_axis.to_owned(),
+        ];
+        assert_eq!(merge("".as_ref(), &all_bad), None);
+
+        let mut guest_cmd = Command::new("/inert/game");
+        apply_guest_mapping_env(&mut guest_cmd, &[], &all_bad, |_| None);
+        assert_eq!(command_value(&guest_cmd, SDL_MAPPING), None);
+
+        let filtered_bad = super::super::filter_and_validate_on_demand_mappings(&all_bad);
+        assert!(filtered_bad.is_empty());
+
+        // 2. Mixed bad + healthy candidates -> only healthy candidate survives!
+        let mut mixed = all_bad;
+        mixed.push(healthy_generic.to_owned());
+        assert_eq!(merge("".as_ref(), &mixed).as_deref(), Some(healthy_generic));
+
+        let filtered_mixed = super::super::filter_and_validate_on_demand_mappings(&mixed);
+        assert_eq!(filtered_mixed, vec![healthy_generic.to_owned()]);
+
+        // Standard un-remapped Xbox 360 is also filtered out by on-demand guard.
+        let std_xb360 = "030093c45e0400008e02000001000000,Microsoft X-Box 360 pad,a:b0,b:b1,x:b2,y:b3,back:b6,guide:b8,start:b7,leftstick:b9,rightstick:b10,leftshoulder:b4,rightshoulder:b5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5,platform:Linux,";
+        let mut mixed_with_std = mixed;
+        mixed_with_std.push(std_xb360.to_owned());
+        assert_eq!(
+            super::super::filter_and_validate_on_demand_mappings(&mixed_with_std),
+            vec![healthy_generic.to_owned()]
+        );
     }
 }

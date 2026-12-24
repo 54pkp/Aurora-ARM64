@@ -318,6 +318,225 @@ fn is_linux_usb_xbox360_guid(guid: &str) -> bool {
         && &guid[28..32] == "0000"
 }
 
+/// Extract the little-endian 16-bit USB/BT vendor ID from a 32-hex-char SDL
+/// joystick GUID (bytes 4..6 LE with bytes 6..8 == `0000`).
+#[allow(dead_code)]
+pub(crate) fn sdl_guid_vendor_id(guid: &str) -> Option<u16> {
+    if guid.len() != 32 || !guid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if &guid[12..16] != "0000" {
+        return None;
+    }
+    let lo = u8::from_str_radix(&guid[8..10], 16).ok()?;
+    let hi = u8::from_str_radix(&guid[10..12], 16).ok()?;
+    Some(u16::from_le_bytes([lo, hi]))
+}
+
+/// True for standard first-party gamepad vendors that SDL2/SDL3 and Proton
+/// `winebus.sys` handle natively via evdev/HIDAPI (`045e:*` Microsoft/Xbox,
+/// `054c:*` Sony/DualShock/DualSense, `057e:*` Nintendo/Switch Pro,
+/// `28de:*` Valve/Steam Deck/Steam Controller).
+#[allow(dead_code)]
+pub(crate) fn is_standard_sdl_gamepad_guid(guid: &str) -> bool {
+    matches!(
+        sdl_guid_vendor_id(guid),
+        Some(0x045e | 0x054c | 0x057e | 0x28de)
+    )
+}
+
+fn is_metadata_field(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "platform" | "crc" | "hint" | "sdk" | "type" | "face"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AxisHalf {
+    Full,
+    Positive,
+    Negative,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PhysicalToken {
+    Button(u16),
+    Hat(u16, u8),
+    Axis(u16, AxisHalf),
+}
+
+fn parse_physical_token(raw: &str) -> Option<PhysicalToken> {
+    if let Some(b) = parse_btn(raw) {
+        return Some(PhysicalToken::Button(b));
+    }
+    if let Some((h, mask)) = parse_hat(raw) {
+        return Some(PhysicalToken::Hat(h, mask));
+    }
+    let (half, rest) = if let Some(r) = raw.strip_prefix('+') {
+        (AxisHalf::Positive, r)
+    } else if let Some(r) = raw.strip_prefix('-') {
+        (AxisHalf::Negative, r)
+    } else {
+        (AxisHalf::Full, raw)
+    };
+    let rest = rest.strip_suffix('~').unwrap_or(rest);
+    let digits = rest.strip_prefix('a')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let axis = digits.parse().ok()?;
+    Some(PhysicalToken::Axis(axis, half))
+}
+
+fn canonical_stick_axis(key: &str) -> Option<&'static str> {
+    let lower = key.to_ascii_lowercase();
+    let stripped = lower
+        .strip_prefix('+')
+        .or_else(|| lower.strip_prefix('-'))
+        .unwrap_or(&lower);
+    match stripped {
+        "leftx" => Some("leftx"),
+        "lefty" => Some("lefty"),
+        "rightx" => Some("rightx"),
+        "righty" => Some("righty"),
+        _ => None,
+    }
+}
+
+fn validate_fields_common(
+    guid: &str,
+    fields: &[(String, String)],
+    layout: Option<&EvdevGamepadLayout>,
+) -> Result<(), &'static str> {
+    const MAX_GENERIC_BUTTONS: u16 = 128;
+    const MAX_GENERIC_AXES: u16 = 64;
+    const MAX_GENERIC_HATS: u16 = 16;
+
+    let is_linux_xpad360 = is_linux_usb_xbox360_guid(guid) && !has_non_linux_platform(fields);
+    let has_xpad_dpad_buttons = is_linux_xpad360
+        && ["dpup", "dpdown", "dpleft", "dpright"].into_iter().all(|k| {
+            find_field(fields, k)
+                .and_then(parse_btn)
+                .is_some_and(|b| (11..=14).contains(&b))
+        });
+
+    let (max_buttons, max_axes, max_hats) = if let Some(l) = layout {
+        (l.nbuttons, l.naxes, l.nhats)
+    } else if is_linux_xpad360 {
+        (if has_xpad_dpad_buttons { 15 } else { 11 }, 6, 1)
+    } else {
+        (MAX_GENERIC_BUTTONS, MAX_GENERIC_AXES, MAX_GENERIC_HATS)
+    };
+
+    let mut seen_logical: BTreeSet<String> = BTreeSet::new();
+    let mut seen_buttons: BTreeSet<u16> = BTreeSet::new();
+    let mut seen_hats: BTreeSet<(u16, u8)> = BTreeSet::new();
+    let mut seen_axes: BTreeMap<u16, Vec<AxisHalf>> = BTreeMap::new();
+    let mut stick_axes: BTreeSet<&'static str> = BTreeSet::new();
+
+    for (key, val) in fields {
+        if is_metadata_field(key) {
+            continue;
+        }
+        let logical = key.to_ascii_lowercase();
+        if !seen_logical.insert(logical) {
+            return Err("duplicate logical control key");
+        }
+        let Some(token) = parse_physical_token(val) else {
+            return Err("malformed physical binding token");
+        };
+        match token {
+            PhysicalToken::Button(b) => {
+                if b >= max_buttons {
+                    return Err("button index out of range");
+                }
+                if !seen_buttons.insert(b) {
+                    return Err("conflicting physical button index");
+                }
+            }
+            PhysicalToken::Hat(h, mask) => {
+                if h >= max_hats {
+                    return Err("hat index out of range");
+                }
+                if !seen_hats.insert((h, mask)) {
+                    return Err("conflicting physical hat binding");
+                }
+            }
+            PhysicalToken::Axis(a, half) => {
+                if a >= max_axes {
+                    return Err("axis index out of range");
+                }
+                let entry = seen_axes.entry(a).or_default();
+                let conflicts = entry.iter().any(|&existing| {
+                    existing == AxisHalf::Full || half == AxisHalf::Full || existing == half
+                });
+                if conflicts {
+                    return Err("conflicting physical axis index");
+                }
+                entry.push(half);
+            }
+        }
+        if let Some(stick) = canonical_stick_axis(key) {
+            stick_axes.insert(stick);
+        }
+    }
+
+    if stick_axes.is_empty() {
+        return Err("missing all four stick axes (leftx/lefty/rightx/righty)");
+    }
+
+    if is_linux_xpad360 {
+        for required in ["leftx", "lefty", "rightx", "righty"] {
+            if !stick_axes.contains(required) {
+                return Err("incomplete stick axes on Linux USB Xbox 360 mapping");
+            }
+        }
+    }
+
+    if let Some(l) = layout {
+        for (name, present) in [
+            ("leftx", l.leftx.is_some()),
+            ("lefty", l.lefty.is_some()),
+            ("rightx", l.rightx.is_some()),
+            ("righty", l.righty.is_some()),
+        ] {
+            if present && !stick_axes.contains(name) {
+                return Err("mapping missing stick axis advertised by evdev layout");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Fail-closed validation for any candidate `SDL_GAMECONTROLLERCONFIG` mapping
+/// line after repair. Returns `Err(reason)` if the line is malformed, lacks all
+/// 4 stick axes (`leftx`/`lefty`/`rightx`/`righty`), has out-of-range indices,
+/// or binds conflicting indices.
+#[allow(dead_code)]
+pub(crate) fn validate_sdl_mapping_line(raw: &str) -> Result<(), &'static str> {
+    let Some((guid, _, fields)) = parse_mapping_line(raw) else {
+        return Err("malformed SDL mapping syntax");
+    };
+    validate_fields_common(guid, &fields, None)
+}
+
+/// Fail-closed validation against a concrete Linux `evdev` capability layout.
+#[allow(dead_code)]
+pub(crate) fn validate_sdl_mapping_for_layout(
+    raw: &str,
+    layout: &EvdevGamepadLayout,
+) -> Result<(), &'static str> {
+    let Some((guid, _, fields)) = parse_mapping_line(raw) else {
+        return Err("malformed SDL mapping syntax");
+    };
+    if has_non_linux_platform(&fields) {
+        return Ok(());
+    }
+    validate_fields_common(guid, &fields, Some(layout))
+}
+
 fn parse_mapping_line(raw: &str) -> Option<(&str, &str, Vec<(String, String)>)> {
     if raw.chars().any(char::is_control) {
         return None;
@@ -837,5 +1056,58 @@ mod tests {
         assert_eq!(legacy4.righty, None);
         assert_eq!(legacy4.lefttrigger, None);
         assert_eq!(legacy4.righttrigger, None);
+    }
+
+    #[test]
+    fn standard_sdl_gamepad_guid_classifies_first_party_vs_generic() {
+        // Standard first-party vendors (045e, 054c, 057e, 28de)
+        assert!(is_standard_sdl_gamepad_guid("030093c45e0400008e02000001000000")); // Microsoft Xbox 360
+        assert!(is_standard_sdl_gamepad_guid("050000005e040000130b000009050000")); // Microsoft Xbox Series BLE
+        assert!(is_standard_sdl_gamepad_guid("030000004c050000e60c000011810000")); // Sony DualSense
+        assert!(is_standard_sdl_gamepad_guid("030000007e0500000920000011810000")); // Nintendo Switch Pro
+        assert!(is_standard_sdl_gamepad_guid("03000000de2800000512000011010000")); // Valve Steam Deck
+        assert!(is_standard_sdl_gamepad_guid("03000000de280000f012000011010000")); // Valve Steam Virtual / Deck UHID
+
+        // Non-standard generic gamepads
+        assert!(!is_standard_sdl_gamepad_guid("03000000790000000600000010010000")); // 0079:0006 Generic USB
+        assert!(!is_standard_sdl_gamepad_guid("03000000202000000130000001000000")); // 2020:3001 AYN Odin3 raw
+        assert!(!is_standard_sdl_gamepad_guid("03000000000000000000000000000000")); // 0000:0000 synthetic
+        assert!(!is_standard_sdl_gamepad_guid("not-a-guid"));
+    }
+
+    #[test]
+    fn fail_closed_validation_rejects_missing_axes_conflicts_and_out_of_range() {
+        // Missing all 4 stick axes -> rejected fail-closed.
+        let no_sticks = "03000000dead0000beef000001000000,Broken Generic,a:b0,b:b1,x:b2,y:b3,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,platform:Linux,";
+        assert!(validate_sdl_mapping_line(no_sticks).is_err());
+
+        // Conflicting physical button index (dpup:b9 and leftstick:b9) -> rejected.
+        let btn_conflict = "03000000dead0000beef000001000000,Conflicting Pad,a:b0,b:b1,leftstick:b9,dpup:b9,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,";
+        assert!(validate_sdl_mapping_line(btn_conflict).is_err());
+
+        // Conflicting physical axis index (leftx:a0 and rightx:a0) -> rejected.
+        let axis_conflict = "03000000dead0000beef000001000000,Conflicting Axis,a:b0,b:b1,leftx:a0,lefty:a1,rightx:a0,righty:a4,platform:Linux,";
+        assert!(validate_sdl_mapping_line(axis_conflict).is_err());
+
+        // Duplicate logical control key -> rejected.
+        let dup_key = "03000000dead0000beef000001000000,Dup Key,a:b0,A:b1,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,";
+        assert!(validate_sdl_mapping_line(dup_key).is_err());
+
+        // Out-of-range button/axis/hat indices -> rejected.
+        let oob_axis = "03000000dead0000beef000001000000,OOB Axis,a:b0,leftx:a99,lefty:a1,rightx:a3,righty:a4,platform:Linux,";
+        assert!(validate_sdl_mapping_line(oob_axis).is_err());
+        let oob_xpad_btn = "030093c45e0400008e02000001000000,Microsoft X-Box 360 pad,a:b0,b:b1,dpup:b9,dpdown:b10,dpleft:b11,dpright:b12,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,";
+        assert!(validate_sdl_mapping_line(oob_xpad_btn).is_err());
+
+        // Healthy repaired Xbox 360 mapping passes both generic and layout checks.
+        let broken_xb360 = "030093c45e0400008e02000001000000,Microsoft X-Box 360 pad,a:b0,b:b1,back:b6,dpdown:b10,dpleft:b11,dpright:b12,dpup:b9,guide:b8,leftshoulder:b4,rightshoulder:b5,start:b7,x:b2,y:b3,platform:Linux,";
+        let repaired = repair_sdl_mapping_line(broken_xb360);
+        assert!(validate_sdl_mapping_line(&repaired).is_ok());
+        assert!(validate_sdl_mapping_for_layout(&repaired, &EvdevGamepadLayout::linux_xpad_360()).is_ok());
+
+        // Layout-grounded validation rejects missing right stick on a 6-axis device.
+        let half_axes = "03000000dead0000beef000001000000,Half Pad,a:b0,b:b1,leftx:a0,lefty:a1,platform:Linux,";
+        assert!(validate_sdl_mapping_line(half_axes).is_ok());
+        assert!(validate_sdl_mapping_for_layout(half_axes, &EvdevGamepadLayout::linux_xpad_360()).is_err());
     }
 }

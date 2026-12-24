@@ -1285,31 +1285,10 @@ pub fn spawn(
     let opts = args.prepared_options()?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     args.check_selected_copy(app.app_id, install_dir)?;
+    #[allow(unused_mut)]
     let mut cmd = command(app, install_dir, &opts, &connect, args.controller, &args.user)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        let config = "SDL_GAMECONTROLLERCONFIG";
-        let file = "SDL_GAMECONTROLLERCONFIG_FILE";
-        let explicit = [config, file].iter().any(|&key| {
-            opts.env.iter().any(|(name, _)| name == key)
-                || odin_binding::wrapper_sets(&opts.wrapper, key)
-                || cmd.get_envs().any(|(name, _)| name == key)
-        });
-        if !explicit && std::env::var_os(file).is_none() {
-            let inherited = std::env::var_os(config);
-            let mut summary = crate::pads::connected_summary();
-            if odin_binding::may_project(inherited.as_deref(), &mut summary) {
-                let mode = crate::pads::effective_controller_override(app.app_id, args.controller);
-                odin_binding::apply(&mut summary, mode, &crate::pads::settings().families, || {
-                    let choice = crate::input_config::app_binding(app.app_id);
-                    let root = _steam_root.unwrap_or_else(|| Path::new(""));
-                    crate::input_config::binding_document(&choice, root, _account_id, app.app_id)
-                });
-            }
-            if let Some(value) = odin_binding::merge(&inherited.unwrap_or_default(), &summary.sdl_mappings) {
-                cmd.env(config, value);
-            }
-        }
         cmd.env_remove("AURORA_ODIN_SESSION");
         cmd.env_remove(runtime_config::ENV_ARM_GUEST_STEAMCLIENT);
     }
@@ -1318,6 +1297,16 @@ pub fn spawn(
     let mut cmd = finish(app, install_dir, &opts, &args.user, cmd);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     crate::odin_uri::attach(app.app_id, &mut cmd, &opts.wrapper)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    apply_odin_launch_sdl_controller_env(
+        &mut cmd,
+        &opts,
+        app.app_id,
+        args.controller,
+        _account_id,
+        _steam_root,
+        false,
+    );
     #[cfg(target_os = "linux")]
     apply_vk_overlay_env(&mut cmd, overlay, app_overlay_enabled(app.app_id));
     #[cfg(not(target_os = "linux"))]
@@ -1406,10 +1395,230 @@ fn apply_device_emulation_and_face_layout(
     device_emulation::apply_for_launch(app_id, &policy, user_launch_options, cmd);
 }
 
-/// Other launch routes keep the original SDL defaults and filtering.
+/// Extract the little-endian 16-bit vendor ID from a 32-hex-char SDL GUID.
+pub(self) fn sdl_guid_vendor_id(guid: &str) -> Option<u16> {
+    if guid.len() != 32 || !guid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if &guid[12..16] != "0000" {
+        return None;
+    }
+    let lo = u8::from_str_radix(&guid[8..10], 16).ok()?;
+    let hi = u8::from_str_radix(&guid[10..12], 16).ok()?;
+    Some(u16::from_le_bytes([lo, hi]))
+}
+
+/// True when `line`'s SDL GUID belongs to a standard first-party gamepad vendor
+/// (`045e:*` Microsoft/Xbox, `054c:*` Sony, `057e:*` Nintendo, `28de:*` Valve)
+/// that SDL2/SDL3 and Proton `winebus.sys` handle natively without host overrides.
+pub(self) fn is_standard_sdl_gamepad_line(line: &str) -> bool {
+    let Some(guid) = line.split(',').next() else {
+        return false;
+    };
+    matches!(
+        sdl_guid_vendor_id(guid),
+        Some(0x045e | 0x054c | 0x057e | 0x28de)
+    )
+}
+
+/// Fail-closed validation for a candidate `SDL_GAMECONTROLLERCONFIG` line after
+/// repair (`RE-4 §4.1`). Rejects lines with control characters, invalid GUID,
+/// missing all four stick axes (`leftx`/`lefty`/`rightx`/`righty`), out-of-range
+/// indices, duplicate logical control keys, or conflicting physical inputs.
+pub(self) fn validate_candidate_sdl_mapping(raw: &str) -> Result<(), &'static str> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    if raw.chars().any(char::is_control) {
+        return Err("control character in SDL mapping");
+    }
+    let mut parts = raw.split(',');
+    let Some(guid) = parts.next() else {
+        return Err("missing SDL GUID");
+    };
+    if guid.len() != 32 || !guid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid 32-hex SDL GUID");
+    }
+    if parts.next().is_none() {
+        return Err("missing SDL device name");
+    }
+
+    let mut fields: Vec<(&str, &str)> = Vec::new();
+    for field in parts {
+        if field.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = field.split_once(':') else {
+            return Err("malformed key:value token");
+        };
+        if k.is_empty() || v.is_empty() {
+            return Err("empty key or value token");
+        }
+        fields.push((k, v));
+    }
+
+    let non_linux = fields
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("platform") && !v.eq_ignore_ascii_case("Linux"));
+    let is_linux_xpad360 = !non_linux
+        && guid[0..4].eq_ignore_ascii_case("0300")
+        && guid[8..16].eq_ignore_ascii_case("5e040000")
+        && guid[16..24].eq_ignore_ascii_case("8e020000")
+        && &guid[28..32] == "0000";
+
+    let parse_btn = |s: &str| -> Option<u16> {
+        let d = s.strip_prefix('b')?;
+        if d.is_empty() || !d.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        d.parse().ok()
+    };
+    let parse_hat = |s: &str| -> Option<(u16, u8)> {
+        let (h, m) = s.strip_prefix('h')?.split_once('.')?;
+        if h.is_empty() || !h.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mask = match m {
+            "1" => 1,
+            "2" => 2,
+            "4" => 4,
+            "8" => 8,
+            _ => return None,
+        };
+        Some((h.parse().ok()?, mask))
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AxisHalf {
+        Full,
+        Pos,
+        Neg,
+    }
+    let parse_axis = |s: &str| -> Option<(u16, AxisHalf)> {
+        let (half, rest) = if let Some(r) = s.strip_prefix('+') {
+            (AxisHalf::Pos, r)
+        } else if let Some(r) = s.strip_prefix('-') {
+            (AxisHalf::Neg, r)
+        } else {
+            (AxisHalf::Full, s)
+        };
+        let rest = rest.strip_suffix('~').unwrap_or(rest);
+        let d = rest.strip_prefix('a')?;
+        if d.is_empty() || !d.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some((d.parse().ok()?, half))
+    };
+
+    let has_xpad_dpad_buttons = is_linux_xpad360
+        && ["dpup", "dpdown", "dpleft", "dpright"].into_iter().all(|key| {
+            fields
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .and_then(|(_, v)| parse_btn(v))
+                .is_some_and(|b| (11..=14).contains(&b))
+        });
+
+    let (max_buttons, max_axes, max_hats) = if is_linux_xpad360 {
+        (if has_xpad_dpad_buttons { 15u16 } else { 11u16 }, 6u16, 1u16)
+    } else {
+        (128u16, 64u16, 16u16)
+    };
+
+    let mut seen_logical: BTreeSet<String> = BTreeSet::new();
+    let mut seen_buttons: BTreeSet<u16> = BTreeSet::new();
+    let mut seen_hats: BTreeSet<(u16, u8)> = BTreeSet::new();
+    let mut seen_axes: BTreeMap<u16, Vec<AxisHalf>> = BTreeMap::new();
+    let mut stick_axes: BTreeSet<&'static str> = BTreeSet::new();
+
+    for &(key, val) in &fields {
+        let lower = key.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "platform" | "crc" | "hint" | "sdk" | "type" | "face"
+        ) {
+            continue;
+        }
+        if !seen_logical.insert(lower.clone()) {
+            return Err("duplicate logical control key");
+        }
+        if let Some(b) = parse_btn(val) {
+            if b >= max_buttons {
+                return Err("button index out of range");
+            }
+            if !seen_buttons.insert(b) {
+                return Err("conflicting physical button index");
+            }
+        } else if let Some((h, mask)) = parse_hat(val) {
+            if h >= max_hats {
+                return Err("hat index out of range");
+            }
+            if !seen_hats.insert((h, mask)) {
+                return Err("conflicting physical hat binding");
+            }
+        } else if let Some((a, half)) = parse_axis(val) {
+            if a >= max_axes {
+                return Err("axis index out of range");
+            }
+            let entry = seen_axes.entry(a).or_default();
+            if entry.iter().any(|&e| e == AxisHalf::Full || half == AxisHalf::Full || e == half) {
+                return Err("conflicting physical axis index");
+            }
+            entry.push(half);
+        } else {
+            return Err("malformed physical binding token");
+        }
+
+        let stripped = lower
+            .strip_prefix('+')
+            .or_else(|| lower.strip_prefix('-'))
+            .unwrap_or(&lower);
+        match stripped {
+            "leftx" => { stick_axes.insert("leftx"); }
+            "lefty" => { stick_axes.insert("lefty"); }
+            "rightx" => { stick_axes.insert("rightx"); }
+            "righty" => { stick_axes.insert("righty"); }
+            _ => {}
+        }
+    }
+
+    if stick_axes.is_empty() {
+        return Err("missing all four stick axes (leftx/lefty/rightx/righty)");
+    }
+    if is_linux_xpad360 {
+        for required in ["leftx", "lefty", "rightx", "righty"] {
+            if !stick_axes.contains(required) {
+                return Err("incomplete stick axes on Linux USB Xbox 360 mapping");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Filter un-remapped SDL mappings to on-demand non-standard generic gamepads
+/// and apply repair + fail-closed validation (`RE-4 §4.1`).
+pub(self) fn filter_and_validate_on_demand_mappings(mappings: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in mappings {
+        if is_standard_sdl_gamepad_line(line) {
+            continue;
+        }
+        let repaired = crate::pads::repair_sdl_mapping_line(line);
+        if let Err(reason) = validate_candidate_sdl_mapping(&repaired) {
+            tracing::warn!(reason, "dropping malformed SDL_GAMECONTROLLERCONFIG candidate line (fail-closed)");
+            continue;
+        }
+        out.push(repaired.into_owned());
+    }
+    out
+}
+
+/// Other launch routes keep on-demand filtering (non-standard generic gamepads
+/// only when un-remapped) and fail-closed validation.
 fn apply_sdl_controller_env(cmd: &mut Command, ignore_translated_physical: bool) {
     let summary = crate::pads::connected_summary();
-    apply_legacy_sdl_mapping_env(cmd, &summary.sdl_mappings, || std::env::var("SDL_GAMECONTROLLERCONFIG").ok());
+    let on_demand = filter_and_validate_on_demand_mappings(&summary.sdl_mappings);
+    apply_legacy_sdl_mapping_env(cmd, &on_demand, || std::env::var("SDL_GAMECONTROLLERCONFIG").ok());
     apply_sdl_ignore_translated_devices(cmd, ignore_translated_physical, &summary.non_xbox_vid_pids);
 }
 
@@ -1430,13 +1639,36 @@ fn apply_legacy_sdl_mapping_env(
     }
 }
 
+/// Unified ARM64 launch-time `SDL_GAMECONTROLLERCONFIG` + ignore-list helper
+/// shared by both `spawn()` and `spawn_with_steamclient()`.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn apply_odin_guest_sdl_controller_env(
-    cmd: &mut Command, opts: &UserOptions, ignore_translated_physical: bool,
+fn apply_odin_launch_sdl_controller_env(
+    cmd: &mut Command,
+    opts: &UserOptions,
+    app_id: AppId,
+    controller_override: u8,
+    account_id: u32,
+    steam_root: Option<&Path>,
+    ignore_translated_physical: bool,
 ) {
     let summary = crate::pads::connected_summary();
-    odin_binding::apply_guest_mapping_env(cmd, &opts.wrapper, &summary.sdl_mappings, |key| std::env::var_os(key));
-    apply_sdl_ignore_translated_devices(cmd, ignore_translated_physical, &summary.non_xbox_vid_pids);
+    let non_xbox_vid_pids = summary.non_xbox_vid_pids.clone();
+    let mode = crate::pads::effective_controller_override(app_id, controller_override);
+    let families = crate::pads::settings().families;
+    odin_binding::apply_launch_mapping_env(
+        cmd,
+        opts,
+        summary,
+        mode,
+        &families,
+        || {
+            let choice = crate::input_config::app_binding(app_id);
+            let root = steam_root.unwrap_or_else(|| Path::new(""));
+            crate::input_config::binding_document(&choice, root, account_id, app_id)
+        },
+        |key| std::env::var_os(key),
+    );
+    apply_sdl_ignore_translated_devices(cmd, ignore_translated_physical, &non_xbox_vid_pids);
 }
 
 /// Suppress raw physical non-Xbox VID:PIDs only when the existing launch
@@ -1473,6 +1705,7 @@ pub fn spawn_with_steamclient(
     let opts = args.prepared_options()?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     args.check_selected_copy(app.app_id, install_dir)?;
+    #[allow(unused_mut)]
     let mut cmd = command(app, install_dir, &opts, &connect, args.controller, &args.user)?;
     let id = app.app_id.to_string();
     let overlay_on = app_overlay_enabled(app.app_id);
@@ -1557,7 +1790,21 @@ pub fn spawn_with_steamclient(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     crate::odin_uri::attach(app.app_id, &mut cmd, &opts.wrapper)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    apply_odin_guest_sdl_controller_env(&mut cmd, &opts, ignore_physical_pads);
+    {
+        let account_id = crate::store::find(account)
+            .map(|saved| model::account_id(saved.steam_id))
+            .unwrap_or(0);
+        let steam_root = local::find_steam_root();
+        apply_odin_launch_sdl_controller_env(
+            &mut cmd,
+            &opts,
+            app.app_id,
+            args.controller,
+            account_id,
+            steam_root.as_deref(),
+            ignore_physical_pads,
+        );
+    }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     apply_sdl_controller_env(&mut cmd, ignore_physical_pads);
     #[cfg(target_os = "linux")]
@@ -1631,6 +1878,77 @@ fn windows_shortcut_tool_pin(raw: Option<&str>) -> Result<Option<&str>, &'static
     }
 }
 
+/// Resolve whether a non-Steam shortcut should launch through a compatibility
+/// tool (`Ok(Some(pinned))`) or directly as a native executable (`Ok(None)`).
+///
+/// - Windows executables always use a compatibility tool (and reject `@native`).
+/// - Non-Windows entries (such as `.apk` / Android packages pinned to
+///   `lepton_armada`) also use compatibility-tool wrapping whenever an explicit
+///   `app_proton(id)` tool other than `@native` is configured.
+#[cfg(any(not(windows), test))]
+fn non_steam_shortcut_compat_pin(
+    is_windows: bool,
+    saved: Option<&str>,
+) -> Result<Option<Option<&str>>, &'static str> {
+    if is_windows {
+        return windows_shortcut_tool_pin(saved).map(Some);
+    }
+    let Some(raw) = saved else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(NATIVE) {
+        return Ok(None);
+    }
+    if trimmed.eq_ignore_ascii_case(DEFAULT_PROTON) {
+        return Ok(Some(None));
+    }
+    Ok(Some(Some(raw)))
+}
+
+/// Expand `CompatTool::commandline()` template arguments by substituting
+/// `%verb%` with `verb` (e.g. `"waitforexitandrun"`). Classic Proton tools
+/// with no declared template arguments fall back to `[verb]`.
+#[cfg(any(not(windows), test))]
+fn expand_compat_tool_template_args(template_args: &[String], verb: &str) -> Vec<String> {
+    if template_args.is_empty() {
+        vec![verb.to_owned()]
+    } else {
+        template_args
+            .iter()
+            .map(|arg| arg.replace("%verb%", verb))
+            .collect()
+    }
+}
+
+/// Build a compatibility-tool command respecting `CompatTool::commandline()`
+/// (including custom `compatibilitytool.vdf` / `toolmanifest.vdf` templates
+/// such as `lepton_armada`'s `"/lepton --android %verb%"`).
+#[cfg(any(not(windows), test))]
+fn build_compat_tool_command(
+    tool: &local::compat::CompatTool,
+    runtime: Option<&Path>,
+    verb: &str,
+    target: impl AsRef<std::ffi::OsStr>,
+    args: &[String],
+) -> Command {
+    let (script, template_args) = tool
+        .commandline()
+        .unwrap_or_else(|| (tool.script(), Vec::new()));
+    let mut cmd = match runtime {
+        Some(entry) => {
+            let mut c = Command::new(entry);
+            c.arg(format!("--verb={verb}")).arg("--").arg(&script);
+            c
+        }
+        None => Command::new(&script),
+    };
+    cmd.args(expand_compat_tool_template_args(&template_args, verb))
+        .arg(target)
+        .args(args);
+    cmd
+}
+
 fn validate_shortcut_args(raw: &str) -> Result<(), String> {
     if raw.contains('\0') || shell_words_with_quote(raw).1.is_some() {
         return Err("非 Steam 启动参数包含空字符或引号未闭合。请用成对引号括住含空格的参数；中文无需转义（launch options）。".into());
@@ -1673,7 +1991,6 @@ fn spawn_non_steam_inner(
     {
         let mut cmd = linux::non_steam(&exe, &opts.args, args, steam_app_id)?;
         if STANDALONE_ARM {
-            apply_sdl_controller_env(&mut cmd, false);
             cmd.env_remove("AURORA_ODIN_SESSION");
         }
         cmd.current_dir(cwd);
@@ -1697,6 +2014,17 @@ fn spawn_non_steam_inner(
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let cmd = odin_scope(cmd, steam_app_id);
         let mut cmd = cmd;
+        apply_default_sdl_focus_loss_env(&mut cmd, &opts, |key| std::env::var_os(key));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let summary = crate::pads::connected_summary();
+            let on_demand = odin_binding::select_on_demand_mappings(&summary.sdl_mappings, &[]);
+            odin_binding::apply_guest_mapping_env(&mut cmd, &opts.wrapper, &on_demand, |key| std::env::var_os(key));
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        if STANDALONE_ARM {
+            apply_sdl_controller_env(&mut cmd, false);
+        }
         crate::perf_profile::apply_to_command(&mut cmd, steam_app_id);
         if let Some(id) = steam_app_id.filter(|&id| id != 0) {
             apply_device_emulation_and_face_layout(id, args, &mut cmd);
@@ -1719,6 +2047,7 @@ fn spawn_non_steam_inner(
             let mut cmd = Command::new(&exe);
             cmd.args(&opts.args).current_dir(&cwd);
             let mut cmd = opts.wrap(cmd);
+            apply_default_sdl_focus_loss_env(&mut cmd, &opts, |key| std::env::var_os(key));
             crate::perf_profile::apply_to_command(&mut cmd, steam_app_id);
             if let Some(id) = steam_app_id.filter(|&id| id != 0) {
                 apply_device_emulation_and_face_layout(id, args, &mut cmd);
@@ -2038,6 +2367,39 @@ mod game_resolution {
     }
 }
 
+const ENV_SDL_MINIMIZE_ON_FOCUS_LOSS: &str = "SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS";
+
+fn wrapper_touches_env_key(wrapper: &[String], key: &str) -> bool {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    if odin_wrapper::wrapper_declares_env(wrapper, &[key]) {
+        return true;
+    }
+    wrapper.iter().any(|arg| {
+        arg.split_once('=').is_some_and(|(name, _)| name == key)
+            || arg.strip_prefix("--unset=").or_else(|| arg.strip_prefix("-u")) == Some(key)
+    }) || wrapper
+        .windows(2)
+        .any(|pair| matches!(pair[0].as_str(), "-u" | "--unset") && pair[1] == key)
+}
+
+/// Default-inject `SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=0` (matching official
+/// `gamescope-session-plus:49`) unless explicitly configured or unset by the
+/// user via launch options, command env, wrapper argv, or inherited env.
+fn apply_default_sdl_focus_loss_env(
+    cmd: &mut Command,
+    opts: &UserOptions,
+    inherited: impl FnOnce(&str) -> Option<std::ffi::OsString>,
+) {
+    if cmd.get_envs().any(|(name, _)| name == ENV_SDL_MINIMIZE_ON_FOCUS_LOSS)
+        || opts.env.iter().any(|(name, _)| name == ENV_SDL_MINIMIZE_ON_FOCUS_LOSS)
+        || wrapper_touches_env_key(&opts.wrapper, ENV_SDL_MINIMIZE_ON_FOCUS_LOSS)
+        || inherited(ENV_SDL_MINIMIZE_ON_FOCUS_LOSS).is_some()
+    {
+        return;
+    }
+    cmd.env(ENV_SDL_MINIMIZE_ON_FOCUS_LOSS, "0");
+}
+
 /// The finished game command: the player's variables and wrapper
 /// (`UserOptions::wrap`), then, for a native game under a path with a colon,
 /// the private mount that lets it start (see `colon`), which must come last:
@@ -2065,6 +2427,7 @@ fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, user_launch_op
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let cmd = opts.wrap(cmd);
     let mut cmd = cmd;
+    apply_default_sdl_focus_loss_env(&mut cmd, opts, |key| std::env::var_os(key));
     crate::perf_profile::apply_to_command(&mut cmd, Some(app.app_id));
     apply_device_emulation_and_face_layout(app.app_id, user_launch_options, &mut cmd);
     #[cfg(target_os = "linux")]
@@ -2116,22 +2479,88 @@ fn odin_scope_apply_env(
     odin_session == Some(std::ffi::OsStr::new("1")) && wayland.is_some_and(|s| !s.is_empty())
 }
 
-/// Restore the exact pre-session implicit-layer override for games only.
-/// Game arguments are already applied at this point. Even an empty explicit
-/// override, or an explicit removal, takes precedence over the login value.
-#[cfg(all(target_os = "linux", any(test, target_arch = "aarch64")))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn is_truthy_env_flag(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// True when the command explicitly opts into LSFG-VK / SGSR frame generation
+/// (via `lsfg-vk` wrapper or explicit LSFG/SGSR enable environment variables).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn command_enables_lsfg_sgsr(cmd: &Command) -> bool {
+    let is_lsfg_bin = |s: &std::ffi::OsStr| {
+        matches!(s.to_str(), Some("lsfg-vk" | "/usr/bin/lsfg-vk" | "/bin/lsfg-vk"))
+    };
+    if is_lsfg_bin(cmd.get_program()) || cmd.get_args().any(is_lsfg_bin) {
+        return true;
+    }
+    cmd.get_envs().any(|(name, val)| {
+        let Some(k) = name.to_str() else { return false };
+        let Some(v) = val.and_then(|v| v.to_str()) else { return false };
+        match k {
+            "ENABLE_LSFG_VK" | "ENABLE_LSFG" | "ENABLE_SGSR" | "ENABLE_LSFG_SGSR" => {
+                is_truthy_env_flag(v)
+            }
+            "DISABLE_LSFG_VK" => v.trim() == "0",
+            "LSFG_PROCESS" => !v.trim().is_empty(),
+            "LSFG_MULTIPLIER" => {
+                let t = v.trim();
+                !t.is_empty() && t != "0" && t != "1"
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Keep `DISABLE_LSFG_SGSR=1` by default for games (`RE-1 §4.1` Layer C) so
+/// the implicit Vulkan layer `VkLayer_LSFG_SGSR.json` (`enable_environment: null`)
+/// never silently leaks into games that did not request frame-gen/SGSR.
+///
+/// Precedence:
+/// 1. Explicit per-game `DISABLE_LSFG_SGSR` set/unset on `cmd` always wins.
+/// 2. Explicit per-game frame-gen/SGSR opt-in (`lsfg-vk` wrapper, `ENABLE_LSFG_VK=1`,
+///    `ENABLE_SGSR=1`, `LSFG_PROCESS`, `LSFG_MULTIPLIER>1`, `DISABLE_LSFG_VK=0`)
+///    removes `DISABLE_LSFG_SGSR` so the layer can load for that game.
+/// 3. Explicit pre-session login policy `AURORA_ODIN_GAME_LSFG=set:<val>` is
+///    restored verbatim.
+/// 4. Otherwise (`unset` or absent), keep `DISABLE_LSFG_SGSR=1`.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn odin_scope_graphics(cmd: &mut Command, inherited: Option<&std::ffi::OsStr>) {
     use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
     let key = OsStr::new("DISABLE_LSFG_SGSR");
     cmd.env_remove("AURORA_ODIN_GAME_LSFG");
     if cmd.get_envs().any(|(name, _)| name == key) {
         return;
     }
-    match inherited.map(OsStr::as_bytes) {
-        Some(b"unset") => { cmd.env_remove(key); }
-        Some([b's', b'e', b't', b':', value @ ..]) => { cmd.env(key, OsStr::from_bytes(value)); }
-        _ => {}
+    if command_enables_lsfg_sgsr(cmd) {
+        cmd.env_remove(key);
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        match inherited.map(OsStr::as_bytes) {
+            Some([b's', b'e', b't', b':', value @ ..]) => {
+                cmd.env(key, OsStr::from_bytes(value));
+            }
+            _ => {
+                cmd.env(key, "1");
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match inherited.and_then(OsStr::to_str).and_then(|s| s.strip_prefix("set:")) {
+            Some(value) => {
+                cmd.env(key, value);
+            }
+            None => {
+                cmd.env(key, "1");
+            }
+        }
     }
 }
 
@@ -5328,7 +5757,12 @@ mod linux {
     /// The command for a non-Steam game (see `super::spawn_non_steam`).
     pub fn non_steam(exe: &Path, args: &[String], raw_args: &str, steam_app_id: Option<u32>) -> Result<Command, String> {
         use std::os::unix::process::CommandExt;
-        let mut cmd = if is_windows_program(exe) {
+        let is_windows = is_windows_program(exe);
+        // Use a shortcut's saved pin only when the caller supplied that
+        // shortcut's id, never one guessed from an executable or a path hash.
+        let saved = steam_app_id.filter(|id| *id != 0).and_then(super::app_proton);
+        let compat_pin = super::non_steam_shortcut_compat_pin(is_windows, saved.as_deref())?;
+        let mut cmd = if let Some(pinned) = compat_pin {
             let root = local::find_steam_root().ok_or(if super::STANDALONE_ARM {
                 odin_launch::ROOT
             } else {
@@ -5342,30 +5776,38 @@ mod linux {
             });
             let (id, data) = resolve_non_steam_compat(exe, &root, &aurora_data, resolved_id);
             let global = super::proton_override();
-            // Use a shortcut's saved pin only when the caller supplied that
-            // shortcut's id, never one guessed from an executable or a path hash.
-            let saved = steam_app_id.filter(|id| *id != 0).and_then(super::app_proton);
-            let pinned = super::windows_shortcut_tool_pin(saved.as_deref())?;
             let tool = odin_launch::tool(pinned, global.as_deref(), |name| compat::named_tool(&root, name), || compat::tool_for(&root, id))?;
             let runtime = runtime_for(&tool, &root)?;
-            super::preflight_proton_tool_with_probe(
-                &tool.name,
-                &tool.display,
-                &tool.dir,
-                &tool.script(),
-                runtime.as_deref(),
-                exe,
-                raw_args,
-                super::proton_preflight::HostTranslationProbe::system(),
-            )
-            .map_err(|err| {
-                tracing::warn!(code = err.code(), tool = %tool.name, "non-steam proton preflight failed");
-                err.ui_message()
-            })?;
+            if is_windows {
+                super::preflight_proton_tool_with_probe(
+                    &tool.name,
+                    &tool.display,
+                    &tool.dir,
+                    &tool.script(),
+                    runtime.as_deref(),
+                    exe,
+                    raw_args,
+                    super::proton_preflight::HostTranslationProbe::system(),
+                )
+                .map_err(|err| {
+                    tracing::warn!(code = err.code(), tool = %tool.name, "non-steam proton preflight failed");
+                    err.ui_message()
+                })?;
+            } else {
+                let (script, _) = tool
+                    .commandline()
+                    .ok_or_else(|| super::proton_preflight::format_missing_compat_tool(&tool.name))?;
+                odin_launch::check_tool_script(&script, runtime.is_none())?;
+            }
             std::fs::create_dir_all(&data).map_err(|e| format!("couldn't create the Proton prefix: {e}"))?;
             tracing::info!("launching non-Steam game {} with {}", exe.display(), tool.display);
-            let mut c = proton_base(&tool, runtime.as_deref());
-            c.arg("waitforexitandrun").arg(exe).args(args);
+            let mut c = super::build_compat_tool_command(
+                &tool,
+                runtime.as_deref(),
+                "waitforexitandrun",
+                exe,
+                args,
+            );
             odin_launch::configure_proton_env(
                 &mut c,
                 &tool,
@@ -5433,6 +5875,7 @@ mod linux {
 
     /// A tool with no runtime declaration runs directly. Keep the runtime
     /// chosen by the plan even when the library detaches before spawn.
+    #[cfg(test)]
     fn proton_base(tool: &CompatTool, runtime: Option<&Path>) -> Command {
         match runtime {
             Some(entry) => {
@@ -5966,8 +6409,13 @@ mod linux {
             let tool = self.tool.as_ref()?;
             let root = self.steam_root.clone().unwrap_or_default();
             let data = self.prepare_prefix(tool, app, install_dir).ok()?;
-            let mut cmd = proton_base(tool, self.runtime.as_deref());
-            cmd.arg("waitforexitandrun").arg(program).args(args);
+            let mut cmd = super::build_compat_tool_command(
+                tool,
+                self.runtime.as_deref(),
+                "waitforexitandrun",
+                program,
+                args,
+            );
             let library = install_dir.parent().and_then(Path::parent);
             odin_launch::configure_proton_env(
                 &mut cmd,
@@ -6033,8 +6481,14 @@ mod linux {
         fn proton(&self, tool: &CompatTool, app: &OwnedApp, install_dir: &Path, exe: &Path) -> Result<Command, String> {
             let root = self.steam_root.clone().unwrap_or_default();
             let data = self.prepare_prefix(tool, app, install_dir)?;
-            let mut cmd = proton_base(tool, self.runtime.as_deref());
-            cmd.arg("waitforexitandrun").arg(exe).args(split_args(&self.option.arguments));
+            let launch_args = split_args(&self.option.arguments);
+            let mut cmd = super::build_compat_tool_command(
+                tool,
+                self.runtime.as_deref(),
+                "waitforexitandrun",
+                exe,
+                &launch_args,
+            );
             let library = install_dir.parent().and_then(Path::parent);
             odin_launch::configure_proton_env(
                 &mut cmd,
@@ -6570,7 +7024,7 @@ mod tests {
         use std::ffi::OsStr;
         for session in [None, Some(OsStr::new("0"))] {
             for (saved, disabled) in [
-                ("unset", None),
+                ("unset", Some("1")),
                 ("set:0", Some("0")),
                 ("set:1", Some("1")),
                 ("set:", Some("")),
@@ -6607,7 +7061,7 @@ mod tests {
             let mut game = Command::new("game");
             assert_eq!(odin_scope_apply_env(&mut game, Some(OsStr::new("1")),
                 display.map(OsStr::new), None, None, None), active);
-            assert!(!game.get_envs().any(|(key, _)| key == "DISABLE_LSFG_SGSR"));
+            assert!(game.get_envs().any(|(key, val)| key == "DISABLE_LSFG_SGSR" && val == Some(OsStr::new("1"))));
         }
     }
 
@@ -6617,7 +7071,7 @@ mod tests {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
         for (inherited, explicit, expected) in [
-            ("unset", None, None),
+            ("unset", None, Some("1")),
             ("set:1", None, Some("1")),
             ("set:", None, Some("")),
             ("unset", Some("1"), Some("1")),
@@ -6635,7 +7089,8 @@ mod tests {
         }
         let mut game = Command::new("/bin/true");
         odin_scope_graphics(&mut game, None);
-        assert!(!game.get_envs().any(|(k, _)| k == "DISABLE_LSFG_SGSR"));
+        assert!(game.get_envs().any(|(k, v)| k == "DISABLE_LSFG_SGSR" && v == Some(OsStr::new("1"))));
+        let mut game = Command::new("/bin/true");
         odin_scope_graphics(&mut game, Some(OsStr::from_bytes(b"set:\xff")));
         assert!(game.get_envs().any(|(k, v)| k == "DISABLE_LSFG_SGSR" && v == Some(OsStr::from_bytes(b"\xff"))));
         let mut game = Command::new("/bin/true");
@@ -8979,6 +9434,249 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
         assert!(checked_composition(original, &spec, false, false, |_| true, || false).is_err());
         let disabled = "MANGOHUD=0 mangohud %command%";
         assert!(checked_composition(disabled, &spec, true, false, |_| true, || false).unwrap_err().contains("MANGOHUD"));
+    }
+
+    #[test]
+    fn re1_odin_scope_graphics_keeps_disable_lsfg_sgsr_unless_explicitly_enabled() {
+        use std::ffi::OsStr;
+
+        // Default launch without frame-gen/SGSR MUST keep DISABLE_LSFG_SGSR=1
+        // even when AURORA_ODIN_GAME_LSFG=unset or absent (blocking enable_environment:null leak).
+        for inherited in [None, Some(OsStr::new("unset")), Some(OsStr::new("set:1"))] {
+            let mut cmd = Command::new("/inert/game");
+            odin_scope_graphics(&mut cmd, inherited);
+            let env: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+            assert_eq!(env.get(OsStr::new("DISABLE_LSFG_SGSR")), Some(&Some(OsStr::new("1"))));
+            assert_eq!(env.get(OsStr::new("AURORA_ODIN_GAME_LSFG")), Some(&None));
+        }
+
+        // Explicit pre-session login override (set:0 / set:custom) is respected.
+        let mut cmd = Command::new("/inert/game");
+        odin_scope_graphics(&mut cmd, Some(OsStr::new("set:0")));
+        assert!(cmd.get_envs().any(|(k, v)| k == "DISABLE_LSFG_SGSR" && v == Some(OsStr::new("0"))));
+
+        // Explicit per-game frame-gen/SGSR opt-in removes DISABLE_LSFG_SGSR.
+        let mut via_wrapper = Command::new("/usr/bin/lsfg-vk");
+        via_wrapper.arg("/inert/game");
+        odin_scope_graphics(&mut via_wrapper, Some(OsStr::new("unset")));
+        assert!(via_wrapper.get_envs().any(|(k, v)| k == "DISABLE_LSFG_SGSR" && v.is_none()));
+
+        let mut via_nested_wrapper = Command::new("/usr/bin/armada-run");
+        via_nested_wrapper.args(["/usr/bin/lsfg-vk", "/inert/game"]);
+        odin_scope_graphics(&mut via_nested_wrapper, Some(OsStr::new("unset")));
+        assert!(via_nested_wrapper.get_envs().any(|(k, v)| k == "DISABLE_LSFG_SGSR" && v.is_none()));
+
+        for (key, val) in [
+            ("ENABLE_LSFG_VK", "1"),
+            ("ENABLE_LSFG", "true"),
+            ("ENABLE_SGSR", "1"),
+            ("LSFG_PROCESS", "mygame"),
+            ("LSFG_MULTIPLIER", "2"),
+            ("DISABLE_LSFG_VK", "0"),
+        ] {
+            let mut cmd = Command::new("/inert/game");
+            cmd.env(key, val);
+            odin_scope_graphics(&mut cmd, Some(OsStr::new("unset")));
+            assert!(
+                cmd.get_envs().any(|(k, v)| k == "DISABLE_LSFG_SGSR" && v.is_none()),
+                "{key}={val} should unblock DISABLE_LSFG_SGSR"
+            );
+        }
+
+        // Explicit per-game DISABLE_LSFG_SGSR=0 or DISABLE_LSFG_SGSR=1 always wins.
+        for explicit in ["0", "1", ""] {
+            let mut cmd = Command::new("/inert/game");
+            cmd.env("DISABLE_LSFG_SGSR", explicit);
+            odin_scope_graphics(&mut cmd, Some(OsStr::new("unset")));
+            assert!(cmd.get_envs().any(|(k, v)| k == "DISABLE_LSFG_SGSR" && v == Some(OsStr::new(explicit))));
+        }
+    }
+
+    #[test]
+    fn re1_default_sdl_minimize_on_focus_loss_zero_respects_user_overrides() {
+        use std::ffi::{OsStr, OsString};
+
+        // Default launch injects SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=0.
+        let opts = UserOptions::default();
+        let mut cmd = Command::new("/inert/game");
+        apply_default_sdl_focus_loss_env(&mut cmd, &opts, |_| None);
+        assert!(
+            cmd.get_envs().any(|(k, v)| k == ENV_SDL_MINIMIZE_ON_FOCUS_LOSS && v == Some(OsStr::new("0")))
+        );
+
+        // User explicit Launch Options value is preserved.
+        let opts = UserOptions::parse("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=1 %command%");
+        let mut cmd = opts.wrap(Command::new("/inert/game"));
+        apply_default_sdl_focus_loss_env(&mut cmd, &opts, |_| None);
+        assert!(
+            cmd.get_envs().any(|(k, v)| k == ENV_SDL_MINIMIZE_ON_FOCUS_LOSS && v == Some(OsStr::new("1")))
+        );
+
+        // User explicit wrapper assignment or unset is preserved.
+        for raw in [
+            "/usr/bin/env -- SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=1 %command%",
+            "/usr/bin/env -u SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS %command%",
+        ] {
+            let opts = UserOptions::parse(raw);
+            let mut cmd = opts.wrap(Command::new("/inert/game"));
+            apply_default_sdl_focus_loss_env(&mut cmd, &opts, |_| None);
+            assert!(
+                !cmd.get_envs().any(|(k, _)| k == ENV_SDL_MINIMIZE_ON_FOCUS_LOSS),
+                "{raw} should not be overwritten"
+            );
+        }
+
+        // Inherited user env is preserved untouched.
+        let mut cmd = Command::new("/inert/game");
+        apply_default_sdl_focus_loss_env(&mut cmd, &UserOptions::default(), |k| {
+            (k == ENV_SDL_MINIMIZE_ON_FOCUS_LOSS).then(|| OsString::from("1"))
+        });
+        assert!(!cmd.get_envs().any(|(k, _)| k == ENV_SDL_MINIMIZE_ON_FOCUS_LOSS));
+    }
+
+    #[test]
+    fn p04b_lepton_armada_commandline_and_non_windows_compat_pin() {
+        use std::ffi::OsStr;
+
+        // 1. Non-Windows shortcut (e.g. .apk) with explicit compat tool does NOT skip wrapping.
+        assert_eq!(non_steam_shortcut_compat_pin(false, Some("lepton_armada")), Ok(Some(Some("lepton_armada"))));
+        assert_eq!(non_steam_shortcut_compat_pin(false, Some(DEFAULT_PROTON)), Ok(Some(None)));
+        assert_eq!(non_steam_shortcut_compat_pin(false, Some(NATIVE)), Ok(None));
+        assert_eq!(non_steam_shortcut_compat_pin(false, None), Ok(None));
+        assert_eq!(non_steam_shortcut_compat_pin(false, Some("   ")), Ok(None));
+
+        // Windows shortcut behavior stays unchanged.
+        assert_eq!(non_steam_shortcut_compat_pin(true, None), Ok(Some(None)));
+        assert_eq!(non_steam_shortcut_compat_pin(true, Some(DEFAULT_PROTON)), Ok(Some(None)));
+        assert_eq!(non_steam_shortcut_compat_pin(true, Some("GE-Proton11")), Ok(Some(Some("GE-Proton11"))));
+        assert!(non_steam_shortcut_compat_pin(true, Some(NATIVE)).is_err());
+
+        // 2. Real CompatTool with `compatibilitytool.vdf` `"commandline" "/lepton --android %verb%"`
+        //    expands `%verb%` -> `waitforexitandrun` in exact template position.
+        let dir = tempfile::tempdir().unwrap();
+        let lepton_dir = dir.path().join("lepton_armada");
+        std::fs::create_dir_all(&lepton_dir).unwrap();
+        let lepton_bin = lepton_dir.join("lepton");
+        std::fs::write(&lepton_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            lepton_dir.join("compatibilitytool.vdf"),
+            r#""compatibilitytools"
+{
+  "compat_tools"
+  {
+    "lepton_armada"
+    {
+      "install_path" "."
+      "display_name" "Lepton (Armada)"
+      "from_oslist" "android"
+      "to_oslist" "linux"
+      "commandline" "/lepton --android %verb%"
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let lepton = local::compat::CompatTool {
+            app_id: None,
+            name: "lepton_armada".into(),
+            display: "Lepton (Armada)".into(),
+            dir: lepton_dir.clone(),
+            runtime_app: None,
+        };
+        let apk = dir.path().join("game.apk");
+        let cmd = build_compat_tool_command(
+            &lepton,
+            None,
+            "waitforexitandrun",
+            &apk,
+            &["--fullscreen".into()],
+        );
+        assert_eq!(cmd.get_program(), lepton_bin.as_os_str());
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            vec![
+                OsStr::new("--android"),
+                OsStr::new("waitforexitandrun"),
+                apk.as_os_str(),
+                OsStr::new("--fullscreen"),
+            ]
+        );
+
+        // 3. `toolmanifest.vdf` template with runtime entry point wraps cleanly too.
+        let manifest_dir = dir.path().join("custom_manifest_tool");
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        let runner = manifest_dir.join("runner");
+        std::fs::write(&runner, b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            manifest_dir.join("toolmanifest.vdf"),
+            r#""manifest"
+{
+  "version" "2"
+  "commandline" "/runner --mode=android %verb% --after"
+}
+"#,
+        )
+        .unwrap();
+        let manifest_tool = local::compat::CompatTool {
+            app_id: None,
+            name: "custom_manifest_tool".into(),
+            display: "Custom Manifest Tool".into(),
+            dir: manifest_dir,
+            runtime_app: Some(4_185_400),
+        };
+        let runtime_entry = dir.path().join("_v2-entry-point");
+        let wrapped = build_compat_tool_command(
+            &manifest_tool,
+            Some(&runtime_entry),
+            "waitforexitandrun",
+            &apk,
+            &[],
+        );
+        assert_eq!(wrapped.get_program(), runtime_entry.as_os_str());
+        assert_eq!(
+            wrapped.get_args().collect::<Vec<_>>(),
+            vec![
+                OsStr::new("--verb=waitforexitandrun"),
+                OsStr::new("--"),
+                runner.as_os_str(),
+                OsStr::new("--mode=android"),
+                OsStr::new("waitforexitandrun"),
+                OsStr::new("--after"),
+                apk.as_os_str(),
+            ]
+        );
+
+        // 4. Classic Proton without explicit `commandline` still falls back to `["waitforexitandrun", exe, ...]`.
+        let proton_dir = dir.path().join("classic_proton");
+        std::fs::create_dir_all(&proton_dir).unwrap();
+        let proton_bin = proton_dir.join("proton");
+        std::fs::write(&proton_bin, b"#!/usr/bin/env python3\n").unwrap();
+        let proton = local::compat::CompatTool {
+            app_id: None,
+            name: "classic_proton".into(),
+            display: "Classic Proton".into(),
+            dir: proton_dir,
+            runtime_app: None,
+        };
+        let exe = dir.path().join("game.exe");
+        let pcmd = build_compat_tool_command(
+            &proton,
+            None,
+            "waitforexitandrun",
+            &exe,
+            &["-novid".into()],
+        );
+        assert_eq!(pcmd.get_program(), proton_bin.as_os_str());
+        assert_eq!(
+            pcmd.get_args().collect::<Vec<_>>(),
+            vec![
+                OsStr::new("waitforexitandrun"),
+                exe.as_os_str(),
+                OsStr::new("-novid"),
+            ]
+        );
     }
 }
 
