@@ -189,7 +189,7 @@ mod tests {
     #[test]
     fn real_extra_keys_select_visible_ink_and_same_scalar_name() {
         let ctx = text_only();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let p = ui.painter();
             let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(64.0, 44.0));
             let choose = |glyph, fallback, family| {
@@ -243,6 +243,8 @@ mod tests {
                 .is_none()
             );
         });
+        // The test creates a text galley but never uploads its atlas delta.
+        out.textures_delta.clear();
     }
 
     #[test]
@@ -250,7 +252,7 @@ mod tests {
         let ctx = text_only();
         let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(64.0, 44.0));
         let clip = Rect::from_min_max(pos2(40.0, 0.0), pos2(100.0, 100.0));
-        let frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
             paint_label(
                 &ui.painter().with_clip_rect(clip),
                 rect,
@@ -261,6 +263,9 @@ mod tests {
                 FontFamily::Name("not-installed".into()),
             );
         });
+        // The test only inspects the clipped text shapes; drop atlas uploads
+        // deliberately instead of tripping epaint's unapplied-delta guard.
+        frame.textures_delta.clear();
         let text_shapes: Vec<_> = frame
             .shapes
             .iter()
