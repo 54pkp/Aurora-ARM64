@@ -767,7 +767,18 @@ impl<S: CommandSocket> Events<S> {
             };
             if kind != WINDOW {
                 if kind == WORKSPACE && event["change"] == "focus" {
-                    watchdog.begin_workspace_return(started.elapsed().as_millis() as u64);
+                    let now_ms = started.elapsed().as_millis() as u64;
+                    watchdog.begin_workspace_return(now_ms);
+                    // Sway's workspace::focus carries the focused workspace subtree.
+                    // When an owned foreground surface is already visible and focused
+                    // there (e.g. after layer-shell QAM close without a duplicate
+                    // window::focus event), settle the transition immediately so no
+                    // spurious blank-frame deadline trips.
+                    if restore.is_none()
+                        && workspace_event_foreground(&event["current"], pid, watch, parked.as_ref())
+                    {
+                        watchdog.record_present(PresentOutcome::OkForeground, now_ms);
+                    }
                 }
                 if kind == OUTPUT {
                     watchdog.begin_display_transition(started.elapsed().as_millis() as u64);
@@ -867,9 +878,9 @@ impl<S: CommandSocket> Events<S> {
             if restore.is_none() && foreground_event && foreground_node(node) {
                 let home = launcher_foreground(node, pid, watch.launcher_app_id())
                     && parked.as_ref().is_none_or(|l| Some(l.pair.launcher()) == view);
-                let game = parked.as_ref().is_some_and(|l| Some(l.pair.game()) == view
-                    && matches!(node["shell"].as_str(), Some("xdg_shell" | "xwayland"))
-                    && watch.parked_game_is_live(l));
+                let game = parked.as_ref().is_some_and(|l| {
+                    parked_game_foreground(node, l.pair.game()) && watch.parked_game_is_live(l)
+                });
                 if home || game { watchdog.record_present(PresentOutcome::OkForeground, started.elapsed().as_millis() as u64); }
             }
             if let Some(lease) = parked.as_ref() {
@@ -1096,6 +1107,46 @@ fn tree_launcher_foreground(tree: &Value, pid: u32, launcher: &str, exact: Optio
     ["nodes", "floating_nodes"].into_iter().any(|key|
         tree[key].as_array().into_iter().flatten()
             .any(|n| tree_launcher_foreground(n, pid, launcher, exact)))
+}
+
+fn parked_game_foreground(node: &Value, target: View) -> bool {
+    foreground_node(node)
+        && View::from(node) == Some(target)
+        && matches!(node["shell"].as_str(), Some("xdg_shell" | "xwayland"))
+}
+
+fn tree_parked_game_foreground(tree: &Value, target: View) -> bool {
+    if parked_game_foreground(tree, target) {
+        return true;
+    }
+    ["nodes", "floating_nodes"].into_iter().any(|key| {
+        tree[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|n| tree_parked_game_foreground(n, target))
+    })
+}
+
+fn workspace_event_foreground<F: Fn(u32) -> Option<Process>>(
+    current: &Value,
+    pid: u32,
+    watch: &Watch<F>,
+    parked: Option<&Lease>,
+) -> bool {
+    if current["type"] != "workspace" {
+        return false;
+    }
+    let home = tree_launcher_foreground(
+        current,
+        pid,
+        watch.launcher_app_id(),
+        parked.map(|l| l.pair.launcher()),
+    );
+    let game = parked.is_some_and(|l| {
+        watch.parked_game_is_live(l) && tree_parked_game_foreground(current, l.pair.game())
+    });
+    home || game
 }
 
 // An urgency hint only wakes a pending post-close review. It never authorizes
@@ -3139,5 +3190,66 @@ mod tests {
         assert!(!should_cancel_pending_on_new_or_close(Some(&main), false, Some(transient)));
         assert!(!should_cancel_pending_on_new_or_close(Some(&main), true, Some(transient)));
         assert!(should_cancel_pending_on_new_or_close(Some(&main), true, Some(game)));
+    }
+
+    #[test]
+    fn workspace_focus_foreground_helper_requires_verified_workspace_owner() {
+        const APP: u32 = 57;
+        let watch = Watch::new(APP, |_| None);
+        let launcher_node = json!({
+            "type": "con", "id": 7, "pid": APP, "shell": "xdg_shell",
+            "app_id": "SteamInRust", "visible": true, "focused": true,
+            "nodes": [], "floating_nodes": []
+        });
+        let ws = |nodes: Vec<Value>| json!({
+            "type": "workspace", "name": "1", "nodes": nodes, "floating_nodes": []
+        });
+
+        assert!(workspace_event_foreground(&ws(vec![launcher_node.clone()]), APP, &watch, None));
+        assert!(!workspace_event_foreground(&Value::Null, APP, &watch, None));
+        assert!(!workspace_event_foreground(&ws(vec![]), APP, &watch, None));
+        // Non-workspace wrapper or invisible/unfocused launcher must not quiet the watchdog.
+        assert!(!workspace_event_foreground(&launcher_node, APP, &watch, None));
+        for (k, v) in [("visible", json!(false)), ("focused", json!(false)), ("pid", json!(99)), ("app_id", json!("Other"))] {
+            let mut bad = launcher_node.clone();
+            bad[k] = v;
+            assert!(!workspace_event_foreground(&ws(vec![bad]), APP, &watch, None));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn workspace_focus_with_verified_launcher_does_not_trip_blank_frame_deadline() {
+        const APP: u32 = 57;
+        let (mut compositor, stream) = tokio::io::duplex(4096);
+        let (mut control, commands) = tokio::io::duplex(4096);
+        let mut connection = Events::mock_connection(stream, commands);
+        let mut watch = Watch::new(APP, |_| None);
+        let mut budget = super::super::RepaintTickBudget::default();
+        let peer = async {
+            let ws_focus = json!({
+                "change": "focus",
+                "current": {
+                    "type": "workspace",
+                    "name": "1",
+                    "nodes": [{
+                        "type": "con", "id": 7, "pid": APP, "shell": "xdg_shell",
+                        "app_id": "SteamInRust", "visible": true, "focused": true,
+                        "nodes": [], "floating_nodes": []
+                    }],
+                    "floating_nodes": []
+                }
+            });
+            compositor.write_all(&ipc_packet(WORKSPACE, &ws_focus)).await.unwrap();
+            // Wait strictly past the 1500 ms blank-frame deadline: zero SEND_TICK
+            // bytes may be written when workspace::focus already confirms launcher foreground.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1800), control.read_u8()).await.is_err(),
+                "verified foreground workspace::focus must not trip blank-frame deadline"
+            );
+            drop(compositor);
+        };
+        let (result, ()) = tokio::join!(connection.observe(APP, &mut watch, false, &mut budget), peer);
+        assert!(result.is_err());
+        assert_eq!(budget.attempts, 0);
     }
 }

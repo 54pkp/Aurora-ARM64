@@ -1239,6 +1239,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let active = true;
         let send = |e: PadEvent| {
+            let is_press = matches!(e, PadEvent::Press(_));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if !matches!(e, PadEvent::Connected(_)) && focus.stamp() != seen_focus {
                 return true;
@@ -1262,6 +1263,9 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let ok = tx.send(e).is_ok();
             if ok {
+                if active && is_press {
+                    crate::perf_trace::mark_input();
+                }
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
             ok

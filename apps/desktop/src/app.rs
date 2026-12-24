@@ -125,7 +125,8 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
             Event::Personas(_) | Event::Friends(_) | Event::AppNames(_)
             | Event::AchievementProgress(_) | Event::Achievements { .. } | Event::AchievementUnlocks { .. }
             | Event::FamilyRunningApps { .. } | Event::Notifications(_) | Event::CloudPending(_)
-            | Event::CloudPendingOwned { .. } | Event::Wallet { .. } | Event::Wishlist(_) | Event::Cart(_)
+            | Event::CloudPendingOwned { .. } | Event::Wallet { .. } | Event::AccountInfo { .. }
+            | Event::Licenses { .. } | Event::Wishlist(_) | Event::Cart(_)
             | Event::FollowedApps(_) | Event::StoreRecommendations(_) | Event::Apps(_) => return Deferred,
             _ => {}
         }
@@ -140,7 +141,7 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
         | Event::GroupMessageDeleted { .. } | Event::GroupMessageReaction { .. }
         | Event::GroupJoined(_) | Event::GroupHistory { .. } => C::Group,
         Event::Friends(_) | Event::Personas(_) | Event::FamilyRunningApps { .. } => C::Presence,
-        Event::Apps(_) | Event::AppNames(_) | Event::Achievements { .. } | Event::AchievementProgress(_)
+        Event::Apps(_) | Event::Licenses { .. } | Event::AppNames(_) | Event::Achievements { .. } | Event::AchievementProgress(_)
         | Event::AchievementUnlocks { .. } | Event::Wishlist(_) | Event::Cart(_) | Event::FollowedApps(_)
         | Event::StoreRecommendations(_) => C::Catalog,
         Event::Wallet { .. } | Event::AccountInfo { .. } | Event::FeeRules(_) | Event::Regions(_)
@@ -239,6 +240,16 @@ mod w38a_client_wake_tests {
         assert_eq!(client_wake_tier(&Event::ChatGroups(vec![]), true), Silent);
         assert_eq!(client_wake_tier(&Event::ChatGroups(vec![]), false), Immediate(C::Group));
         assert_eq!(client_wake_tier(&Event::Apps(vec![]), true), Deferred);
+        assert_eq!(client_wake_tier(&Event::Licenses { count: 133 }, true), Deferred);
+        assert_eq!(client_wake_tier(&Event::Licenses { count: 133 }, false), Immediate(C::Catalog));
+        assert_eq!(
+            client_wake_tier(&Event::AccountInfo { persona_name: String::new(), country: String::new() }, true),
+            Deferred
+        );
+        assert_eq!(
+            client_wake_tier(&Event::AccountInfo { persona_name: String::new(), country: String::new() }, false),
+            Immediate(C::Account)
+        );
         assert_eq!(client_wake_tier(&Event::Personas(vec![]), true), Deferred);
         assert_eq!(client_wake_tier(&Event::Personas(vec![]), false), Immediate(C::Presence));
     }
@@ -4877,6 +4888,7 @@ impl eframe::App for SteamApp {
     }
 
     fn post_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        crate::perf_trace::end_swap();
         // Includes viewport close, shell/tray toggles, navigation and early UI returns.
         self.sync_client_wake_routes();
         let now_ms = self.startup_boot.elapsed().as_millis() as u64;
@@ -4923,16 +4935,22 @@ impl eframe::App for SteamApp {
             }
         }
         self.bigpicture.feed_input(raw_input);
-        let saw_user_activity = raw_input.events.iter().any(|e| {
+        let saw_action_input = raw_input.events.iter().any(|e| {
             matches!(
                 e,
                 egui::Event::Key { pressed: true, .. }
                     | egui::Event::PointerButton { pressed: true, .. }
-                    | egui::Event::PointerMoved(_)
-                    | egui::Event::Touch { .. }
+                    | egui::Event::Touch { phase: egui::TouchPhase::Start, .. }
                     | egui::Event::MouseWheel { .. }
             )
         });
+        if saw_action_input {
+            crate::perf_trace::mark_input();
+        }
+        let saw_user_activity = saw_action_input
+            || raw_input.events.iter().any(|e| {
+                matches!(e, egui::Event::PointerMoved(_) | egui::Event::Touch { .. })
+            });
         if saw_user_activity {
             self.on_user_input_activity();
         }
@@ -4982,18 +5000,17 @@ impl eframe::App for SteamApp {
             return;
         }
         // "Limit to 60 fps" (Settings > Accessibility): never sleep on the GUI
-        // thread (which stalls Wayland/input dispatch); pace redraws via egui's
-        // repaint scheduler instead.
-        if self.prefs.cap_fps {
-            const MIN_FRAME: std::time::Duration = std::time::Duration::from_micros(16_667);
-            if let Some(last) = self.last_frame {
-                let elapsed = last.elapsed();
-                if elapsed < MIN_FRAME {
-                    ctx.request_repaint_after(MIN_FRAME.saturating_sub(elapsed));
-                }
-            }
-        }
-        self.last_frame = Some(std::time::Instant::now());
+        // thread (which stalls Wayland/input dispatch), and never wake an idle
+        // frame by calling request_repaint_after unconditionally. Scope the
+        // budget so FramePacerState only delays ImmediateNextFrame repaints.
+        let now = std::time::Instant::now();
+        let _frame_cap = crate::bigpicture::frame_pacer::enter_frame_cap_wait(
+            crate::bigpicture::frame_pacer::cap_fps_wait(
+                self.prefs.cap_fps,
+                self.last_frame.map(|last| now.saturating_duration_since(last)),
+            ),
+        );
+        self.last_frame = Some(now);
         self.sync_theme_state(&ctx);
         self.autoscroll.paint(&ctx, self.prefs.theme.accent);
         if self.applied_zoom != self.prefs.zoom {

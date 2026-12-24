@@ -115,15 +115,53 @@ pub enum RepaintPlan {
     WaitForEvent,
 }
 
+std::thread_local! {
+    static FRAME_CAP_WAIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Restores any enclosing frame-cap budget on drop (including early returns).
+pub(crate) struct FrameCapGuard(Option<Duration>);
+
+impl Drop for FrameCapGuard {
+    fn drop(&mut self) {
+        FRAME_CAP_WAIT.set(self.0);
+    }
+}
+
+/// Compute remaining wait for the optional 60 fps cap (`Settings > Accessibility`).
+/// Returns `None` when disabled or when >= 16.667 ms have already elapsed.
+pub(crate) fn cap_fps_wait(cap_fps: bool, elapsed: Option<Duration>) -> Option<Duration> {
+    const MIN_FRAME: Duration = Duration::from_micros(16_667);
+    if !cap_fps {
+        return None;
+    }
+    elapsed
+        .and_then(|e| MIN_FRAME.checked_sub(e))
+        .filter(|d| !d.is_zero())
+}
+
+/// Scope a non-blocking minimum-frame-interval budget for `RepaintPlan::apply`.
+/// Only paces `ImmediateNextFrame`; never shortens `AfterDurationMs` or wakes
+/// an idle `WaitForEvent` frame.
+pub(crate) fn enter_frame_cap_wait(wait: Option<Duration>) -> FrameCapGuard {
+    FrameCapGuard(FRAME_CAP_WAIT.replace(wait.filter(|d| !d.is_zero())))
+}
+
 impl RepaintPlan {
+    fn effective_delay(self, cap_wait: Option<Duration>) -> Option<Duration> {
+        match self {
+            Self::ImmediateNextFrame => Some(cap_wait.filter(|d| !d.is_zero()).unwrap_or(Duration::ZERO)),
+            Self::AfterDurationMs(ms) => Some(Duration::from_millis(ms.max(1))),
+            Self::WaitForEvent => None,
+        }
+    }
+
     /// Apply this repaint plan to an `egui::Context`.
     pub fn apply(self, ctx: &egui::Context) {
-        match self {
-            Self::ImmediateNextFrame => ctx.request_repaint(),
-            Self::AfterDurationMs(ms) => {
-                ctx.request_repaint_after(Duration::from_millis(ms.max(1)));
-            }
-            Self::WaitForEvent => {}
+        match self.effective_delay(FRAME_CAP_WAIT.get()) {
+            Some(d) if d.is_zero() => ctx.request_repaint(),
+            Some(d) => ctx.request_repaint_after(d),
+            None => {}
         }
     }
 
@@ -604,6 +642,44 @@ mod tests {
         pacer.clear_pending_telemetry();
         pacer.begin_frame();
         assert_eq!(pacer.plan_repaint(5_270), RepaintPlan::WaitForEvent);
+    }
+
+    #[test]
+    fn cap_fps_paces_active_frames_without_waking_idle_or_shortening_timers() {
+        assert_eq!(cap_fps_wait(false, Some(Duration::from_millis(4))), None);
+        assert_eq!(cap_fps_wait(true, None), None);
+        assert_eq!(cap_fps_wait(true, Some(Duration::from_millis(17))), None);
+        assert_eq!(
+            cap_fps_wait(true, Some(Duration::from_micros(6_667))),
+            Some(Duration::from_millis(10))
+        );
+
+        let cap = Some(Duration::from_millis(10));
+        assert_eq!(RepaintPlan::ImmediateNextFrame.effective_delay(None), Some(Duration::ZERO));
+        assert_eq!(RepaintPlan::ImmediateNextFrame.effective_delay(cap), cap);
+        assert_eq!(
+            RepaintPlan::AfterDurationMs(45_000).effective_delay(cap),
+            Some(Duration::from_millis(45_000)),
+            "60 fps cap must never shorten slower idle timers"
+        );
+        assert_eq!(
+            RepaintPlan::WaitForEvent.effective_delay(cap),
+            None,
+            "60 fps cap must never wake an idle WaitForEvent frame"
+        );
+
+        // Guard restores previous thread-local budget on nested scopes and drop.
+        assert_eq!(FRAME_CAP_WAIT.get(), None);
+        {
+            let _outer = enter_frame_cap_wait(cap);
+            assert_eq!(FRAME_CAP_WAIT.get(), cap);
+            {
+                let _inner = enter_frame_cap_wait(Some(Duration::ZERO));
+                assert_eq!(FRAME_CAP_WAIT.get(), None);
+            }
+            assert_eq!(FRAME_CAP_WAIT.get(), cap);
+        }
+        assert_eq!(FRAME_CAP_WAIT.get(), None);
     }
 }
 

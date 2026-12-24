@@ -1,15 +1,25 @@
-//! Opt-in timing of App::ui (wall time on the UI thread, not GPU/present time).
+//! Opt-in timing of App::ui (UI-thread wall time) plus software inter-frame
+//! swap intervals and input-to-swap completion telemetry (`AURORA_PERF_TRACE=1`).
+//!
+//! Input-to-swap timestamps measure internal software pipeline latency (from
+//! input arrival to `gl_surface.swap_buffers()` return in `App::post_frame`).
+//! They are never physical switch-contact-to-panel-light `W05.05` acceptance.
 use std::{
     cell::RefCell,
     fmt,
-    sync::{OnceLock, atomic::{AtomicU32, Ordering}},
+    sync::{OnceLock, atomic::{AtomicU32, AtomicU64, Ordering}},
     time::{Duration, Instant},
 };
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
+static ORIGIN: OnceLock<Instant> = OnceLock::new();
+/// Earliest unserved user input timestamp in monotonic microseconds since
+/// `ORIGIN` (+ 1, so `0` is the empty sentinel). Lock-free across input and UI
+/// threads; untouched when `AURORA_PERF_TRACE != 1`.
+static PENDING_INPUT_US: AtomicU64 = AtomicU64::new(0);
 const CAP: usize = 1024;
 const WINDOW: Duration = Duration::from_secs(2);
-thread_local! { static WINDOW_STATE: RefCell<Option<Samples>> = const { RefCell::new(None) }; }
+thread_local! { static WINDOW_STATE: RefCell<Option<Box<Samples>>> = const { RefCell::new(None) }; }
 
 // A fixed counter bank shared by producer threads; never store payloads/IDs.
 #[derive(Clone, Copy)]
@@ -113,14 +123,69 @@ pub(crate) struct Frame {
 }
 
 #[inline]
+fn elapsed_us(origin: Instant, now: Instant) -> u64 {
+    let us = u64::try_from(now.saturating_duration_since(origin).as_micros()).unwrap_or(u64::MAX - 1);
+    us.saturating_add(1)
+}
+
+#[inline]
+fn now_us() -> u64 {
+    let origin = *ORIGIN.get_or_init(Instant::now);
+    elapsed_us(origin, Instant::now())
+}
+
+#[inline]
+fn stamp_earliest(slot: &AtomicU64, ts_us: u64) {
+    if ts_us == 0 {
+        return;
+    }
+    let _ = slot.compare_exchange(0, ts_us, Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// Record the earliest unserved foreground user input timestamp for opt-in
+/// software input-to-swap telemetry (`AURORA_PERF_TRACE=1`).
+/// Zero cost when disabled; never a physical `W05.05` switch-to-light claim.
+#[inline]
+pub(crate) fn mark_input() {
+    if enabled() {
+        stamp_earliest(&PENDING_INPUT_US, now_us());
+    }
+}
+
+/// Record swap completion in `App::post_frame` right after
+/// `gl_surface.swap_buffers()` returns (`AURORA_PERF_TRACE=1`).
+#[inline]
+pub(crate) fn end_swap() {
+    if !enabled() {
+        return;
+    }
+    let now = now_us();
+    WINDOW_STATE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(w) = slot.as_deref_mut() {
+            w.record_swap(now);
+        }
+    });
+}
+
+#[inline]
 pub(crate) fn begin_frame(
     ctx: &egui::Context,
     label: impl FnOnce() -> &'static str,
 ) -> Option<Frame> {
-    when_enabled(enabled(), || Frame {
-        start: Instant::now(),
-        ctx: ctx.clone(),
-        screen: label(),
+    when_enabled(enabled(), || {
+        let start = Instant::now();
+        let pending_input = PENDING_INPUT_US.swap(0, Ordering::AcqRel);
+        WINDOW_STATE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let w = slot.get_or_insert_with(|| Box::new(Samples::new(start)));
+            w.on_frame_begin(start, pending_input);
+        });
+        Frame {
+            start,
+            ctx: ctx.clone(),
+            screen: label(),
+        }
     })
 }
 #[inline]
@@ -189,6 +254,12 @@ struct Samples {
     frames: u64,
     sum: f64,
     ring: [f64; CAP],
+    in_flight_input_us: u64,
+    last_swap_us: Option<u64>,
+    swap_intervals_count: u64,
+    swap_intervals: [f64; CAP],
+    input_swaps_count: u64,
+    input_swaps: [f64; CAP],
 }
 impl Samples {
     fn new(since: Instant) -> Self {
@@ -197,21 +268,148 @@ impl Samples {
             frames: 0,
             sum: 0.0,
             ring: [0.0; CAP],
+            in_flight_input_us: 0,
+            last_swap_us: None,
+            swap_intervals_count: 0,
+            swap_intervals: [0.0; CAP],
+            input_swaps_count: 0,
+            input_swaps: [0.0; CAP],
         }
     }
+
+    fn on_frame_begin(&mut self, start: Instant, pending_input_us: u64) {
+        // Re-anchor an empty window to the first frame's start so a long idle
+        // gap before scrolling never emits a spurious 1-frame <1 FPS window.
+        if self.frames == 0 {
+            if start.saturating_duration_since(self.since) >= WINDOW {
+                self.last_swap_us = None;
+                self.in_flight_input_us = 0;
+                self.swap_intervals_count = 0;
+                self.input_swaps_count = 0;
+            }
+            self.since = start;
+        }
+        // Preserve the earliest unswapped input timestamp across multi-pass UI.
+        if self.in_flight_input_us == 0 && pending_input_us != 0 {
+            self.in_flight_input_us = pending_input_us;
+        }
+    }
+
     fn push(&mut self, ms: f64) {
+        if !ms.is_finite() || ms < 0.0 {
+            return;
+        }
         self.ring[(self.frames % CAP as u64) as usize] = ms;
         self.frames += 1;
         self.sum += ms;
     }
+
+    fn record_swap(&mut self, now_us: u64) {
+        if now_us == 0 {
+            return;
+        }
+        if let Some(prev) = self.last_swap_us
+            && now_us > prev
+        {
+            let dt_ms = (now_us - prev) as f64 / 1000.0;
+            if dt_ms.is_finite() {
+                self.swap_intervals[(self.swap_intervals_count % CAP as u64) as usize] = dt_ms;
+                self.swap_intervals_count += 1;
+            }
+        }
+        self.last_swap_us = Some(now_us);
+        if self.in_flight_input_us != 0 {
+            let start = self.in_flight_input_us;
+            self.in_flight_input_us = 0;
+            if now_us >= start {
+                let latency_ms = (now_us - start) as f64 / 1000.0;
+                if latency_ms.is_finite() {
+                    self.input_swaps[(self.input_swaps_count % CAP as u64) as usize] = latency_ms;
+                    self.input_swaps_count += 1;
+                }
+            }
+        }
+    }
+
+    fn take_frame_intervals(&mut self) -> FrameIntervals {
+        let total = self.swap_intervals_count;
+        self.swap_intervals_count = 0;
+        let n = total.min(CAP as u64) as usize;
+        let (p50, p95_val, max) = summarize(&mut self.swap_intervals[..n]);
+        FrameIntervals { count: total, p50, p95: p95_val, max }
+    }
+
+    fn take_input_swaps(&mut self) -> InputSwaps {
+        let total = self.input_swaps_count;
+        self.input_swaps_count = 0;
+        let n = total.min(CAP as u64) as usize;
+        let (p50, p95_val, max) = summarize(&mut self.input_swaps[..n]);
+        InputSwaps { count: total, p50, p95: p95_val, max }
+    }
 }
-fn p95(slice: &mut [f64]) -> f64 {
+
+fn percentile(slice: &mut [f64], pct: usize) -> f64 {
     if slice.is_empty() {
         return 0.0;
     }
-    let ix = (slice.len() * 95).div_ceil(100) - 1;
+    let ix = (slice.len() * pct).div_ceil(100).saturating_sub(1);
     *slice.select_nth_unstable_by(ix, f64::total_cmp).1
 }
+
+fn p95(slice: &mut [f64]) -> f64 {
+    percentile(slice, 95)
+}
+
+fn summarize(slice: &mut [f64]) -> (f64, f64, f64) {
+    if slice.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let max = slice.iter().copied().fold(0.0_f64, f64::max);
+    let p95_val = percentile(slice, 95);
+    let p50_val = percentile(slice, 50);
+    (p50_val, p95_val, max)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FrameIntervals {
+    count: u64,
+    p50: f64,
+    p95: f64,
+    max: f64,
+}
+impl fmt::Display for FrameIntervals {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.count == 0 {
+            return Ok(());
+        }
+        write!(
+            f,
+            " frame_ms=p50:{:.3},p95:{:.3},max:{:.3}",
+            self.p50, self.p95, self.max
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InputSwaps {
+    count: u64,
+    p50: f64,
+    p95: f64,
+    max: f64,
+}
+impl fmt::Display for InputSwaps {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.count == 0 {
+            return Ok(());
+        }
+        write!(
+            f,
+            " input_swap_ms=p50:{:.3},p95:{:.3},max:{:.3},n:{}",
+            self.p50, self.p95, self.max, self.count
+        )
+    }
+}
+
 struct Metrics<'a>(f64, f64, f64, usize, usize, &'a str);
 impl fmt::Display for Metrics<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -226,10 +424,10 @@ fn end_frame(frame: &Frame) {
     let now = Instant::now();
     WINDOW_STATE.with(|slot| {
         let mut slot = slot.borrow_mut();
-        let w = slot.get_or_insert_with(|| Samples::new(frame.start));
+        let w = slot.get_or_insert_with(|| Box::new(Samples::new(frame.start)));
         w.push(now.duration_since(frame.start).as_secs_f64() * 1000.);
         let span = now.duration_since(w.since);
-        if span < WINDOW {
+        if span < WINDOW || w.frames == 0 {
             return;
         }
         let n = w.frames.min(CAP as u64) as usize;
@@ -239,8 +437,10 @@ fn end_frame(frame: &Frame) {
         let client = ClientTop(std::array::from_fn(|i| CLIENT_COUNTS[i].swap(0, Ordering::Relaxed)));
         let mut wakes = WakeCauses(std::array::from_fn(|i| WAKE_COUNTS[i].swap(0, Ordering::Relaxed)));
         wakes.0[Wake::ClientNow as usize] = client.total();
+        let frame_intervals = w.take_frame_intervals();
+        let input_swaps = w.take_input_swaps();
         eprintln!(
-            "{} wake_causes={}{}",
+            "{} wake_causes={}{}{}{}",
             Metrics(
                 w.frames as f64 / span.as_secs_f64(),
                 w.sum / w.frames as f64,
@@ -249,7 +449,7 @@ fn end_frame(frame: &Frame) {
                 vertices,
                 frame.screen
             ),
-            wakes, client
+            wakes, client, frame_intervals, input_swaps
         );
         w.since = now;
         w.frames = 0;
@@ -303,5 +503,91 @@ mod tests {
             Metrics(60., 2., 3., 1, 4, "bigpicture").to_string(),
             "aurora-perf: fps=60.000 avg_cpu_ms=2.000 p95_cpu_ms=3.000 shapes=1 vertices=4 screen=bigpicture"
         );
+    }
+
+    #[test]
+    fn idle_gap_reanchors_empty_window_and_clears_stale_swap_baseline() {
+        let t0 = Instant::now();
+        let mut s = Samples::new(t0);
+        // Simulate a flushed window followed by a 10s idle pause before active scrolling.
+        s.record_swap(1_000_000);
+        s.record_swap(1_008_333);
+        assert_eq!(s.swap_intervals_count, 1);
+
+        let resume = t0 + Duration::from_secs(10);
+        s.on_frame_begin(resume, 11_000_000);
+        assert_eq!(s.since, resume, "empty window must re-anchor to first active frame");
+        assert_eq!(s.last_swap_us, None, "idle sleep must not become a 10s frame interval");
+        assert_eq!(s.swap_intervals_count, 0);
+
+        s.push(2.0);
+        assert!((resume + Duration::from_millis(2)).duration_since(s.since) < WINDOW);
+
+        // First swap after idle establishes baseline and pairs latched input latency.
+        s.record_swap(11_004_500);
+        assert_eq!(s.swap_intervals_count, 0);
+        let swaps = s.take_input_swaps();
+        assert_eq!(swaps.count, 1);
+        assert!((swaps.p50 - 4.5).abs() < 1e-6);
+
+        // Mid-window stall when frames > 0 is preserved honestly (not re-anchored).
+        s.record_swap(13_504_500);
+        let intervals = s.take_frame_intervals();
+        assert_eq!(intervals.count, 1);
+        assert!((intervals.max - 2500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn input_to_swap_keeps_earliest_pending_and_defers_mid_render_input_to_next_swap() {
+        let pending = AtomicU64::new(0);
+        stamp_earliest(&pending, 0);
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+        stamp_earliest(&pending, 10_000);
+        stamp_earliest(&pending, 12_000); // newer input must not mask earlier queueing delay
+        assert_eq!(pending.load(Ordering::Acquire), 10_000);
+
+        let t0 = Instant::now();
+        let mut s = Samples::new(t0);
+        let latched = pending.swap(0, Ordering::AcqRel);
+        s.on_frame_begin(t0, latched);
+
+        // Input arriving mid-render stays in `pending` for the NEXT frame.
+        stamp_earliest(&pending, 14_000);
+        s.record_swap(15_500); // completes frame 1 -> 5.5 ms latency for input at 10_000
+        assert_eq!(pending.load(Ordering::Acquire), 14_000);
+
+        let latched2 = pending.swap(0, Ordering::AcqRel);
+        s.on_frame_begin(t0 + Duration::from_millis(8), latched2);
+        s.record_swap(23_500); // completes frame 2 -> 9.5 ms latency for input at 14_000, 8.0 ms frame interval
+
+        let swaps = s.take_input_swaps();
+        assert_eq!(swaps.count, 2);
+        assert!((swaps.p50 - 5.5).abs() < 1e-6);
+        assert!((swaps.p95 - 9.5).abs() < 1e-6);
+        assert!((swaps.max - 9.5).abs() < 1e-6);
+
+        let intervals = s.take_frame_intervals();
+        assert_eq!(intervals.count, 1);
+        assert!((intervals.p50 - 8.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn frame_and_input_swap_suffixes_are_optional_bounded_and_keep_perf_bench_prefix() {
+        let empty_f = FrameIntervals { count: 0, p50: 0.0, p95: 0.0, max: 0.0 };
+        let empty_i = InputSwaps { count: 0, p50: 0.0, p95: 0.0, max: 0.0 };
+        assert_eq!(empty_f.to_string(), "");
+        assert_eq!(empty_i.to_string(), "");
+
+        let f = FrameIntervals { count: 240, p50: 8.333, p95: 8.400, max: 9.125 };
+        let i = InputSwaps { count: 12, p50: 6.250, p95: 11.500, max: 12.100 };
+        let metrics = Metrics(120., 2.1, 3.4, 42, 300, "bigpicture");
+        let wakes = WakeCauses([0; WAKE_KEYS.len()]);
+        let line = format!("{metrics} wake_causes={wakes}{f}{i}");
+        assert!(line.starts_with(
+            "aurora-perf: fps=120.000 avg_cpu_ms=2.100 p95_cpu_ms=3.400 shapes=42 vertices=300 screen=bigpicture wake_causes="
+        ));
+        assert!(line.contains(" frame_ms=p50:8.333,p95:8.400,max:9.125"));
+        assert!(line.ends_with(" input_swap_ms=p50:6.250,p95:11.500,max:12.100,n:12"));
+        assert!(line.len() < 320);
     }
 }
