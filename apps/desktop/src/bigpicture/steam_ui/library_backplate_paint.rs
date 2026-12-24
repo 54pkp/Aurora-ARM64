@@ -9,6 +9,7 @@ use glyphs::{GlyphStyle, SteamGlyph};
 use egui::{
     Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Mesh, Painter,
     Pos2, Rect, Stroke, StrokeKind, TextureId, Vec2, pos2, vec2,
+    epaint::Shadow,
     text::{LayoutJob, TextFormat},
 };
 
@@ -119,22 +120,11 @@ pub(crate) const COUNT_RECT: [[f32; 4]; 7] = [
 pub(crate) const RECENT_REFERENCE_WIDTH: f32 = 1353.5;
 const COLUMNS: [f32; 6] = [46.0, 264.0, 482.0, 699.5, 917.5, 1135.5];
 
-/// R48's SteamOS-compatible rail uses the observed half-CSS-pixel
-/// positions for the first six pills and labels (QA84 #09-14).
-/// Preserve the prior GreatOnDeck measurement and the source's final
-/// soundtrack slot rather than shifting the entire rail or its hit order.
-fn rail_css_rects(lead: RecentRailCategory, index: usize) -> [[f32; 4]; 3] {
-    let mut pill = TAB_RECT[index];
-    let mut label = LABEL_RECT[index];
-    let mut count = COUNT_RECT[index];
-    if lead == RecentRailCategory::SteamOsCompatible {
-        if index < 6 {
-            pill[0] -= 0.5;
-            label[0] -= 0.5;
-        }
-        if index > 0 { count[0] -= 0.5; }
-    }
-    [pill, label, count]
+/// Measured canonical DOM pill, label, and count boxes (`library.grid.default.layout.json`).
+/// Both `GreatOnDeck` and `SteamOsCompatible` share the exact measured CSS coordinates
+/// without introducing a half-pixel left offset.
+fn rail_css_rects(_lead: RecentRailCategory, index: usize) -> [[f32; 4]; 3] {
+    [TAB_RECT[index], LABEL_RECT[index], COUNT_RECT[index]]
 }
 
 /// Official tab counts are ungrouped decimals, regardless of the label locale.
@@ -219,10 +209,22 @@ pub(crate) fn paint_recent_rail(
         let ink = if focused { SpPalette::FOCUS_INK } else if i == active { Color32::WHITE }
             else { Color32::from_rgb(220, 222, 223) };
         let p = p.with_clip_rect(pill.intersect(p.clip_rect()));
-        paint_tracked_text(&p, css_rect(origin, s, label_css), &tab.label.to_uppercase(),
+        let label_rect = css_rect(origin, s, label_css);
+        let count_rect = css_rect(origin, s, count_css);
+        // Reserve space before the count column so wider Latin/CJK fallback
+        // fonts tighten tracking cleanly rather than clipping the final glyph.
+        let label_clip = Rect::from_min_max(
+            pos2(label_rect.left(), pill.top()),
+            pos2((count_rect.left() - 2.0 * s).max(label_rect.right()), pill.bottom()),
+        );
+        paint_tracked_text(&p, label_rect, label_clip, &tab.label.to_uppercase(),
             bold.clone(), 0.5 * s, ink);
         if let Some(count) = tab.count {
-            paint_tracked_text(&p, css_rect(origin, s, count_css), &count_label(count),
+            let count_clip = Rect::from_min_max(
+                pos2(count_rect.left(), pill.top()),
+                pos2(pill.right(), pill.bottom()),
+            );
+            paint_tracked_text(&p, count_rect, count_clip, &count_label(count),
                 bold.clone(), 0.5 * s, if focused { ink } else { Color32::from_rgb(139, 146, 154) });
         }
     }
@@ -230,7 +232,11 @@ pub(crate) fn paint_recent_rail(
 
 pub(crate) fn paint_recent_heading(p: &Painter, origin: Pos2, s: f32, label: &str) {
     let recent = css_rect(origin, s, [38.0, 112.0, 28.0, 18.5]);
-    paint_tracked_text(p, recent, &label.to_uppercase(),
+    let heading_clip = Rect::from_min_max(
+        pos2(recent.left(), recent.top() - 4.0 * s),
+        pos2(recent_rule_rect(origin, s).left() - 2.0 * s, recent.bottom() + 4.0 * s),
+    );
+    paint_tracked_text(p, recent, heading_clip, &label.to_uppercase(),
         FontId::proportional(12.0 * s), 2.0 * s, Color32::from_white_alpha(153));
     p.add(recent_rule_mesh(recent_rule_rect(origin, s)));
 }
@@ -260,7 +266,7 @@ pub(crate) fn paint_recent_backplate(p: &Painter, screen: Rect, unit: f32, tab_w
         // fades below y=98 instead of darkening the full scrolling body.
         let cover = Rect::from_min_size(screen.min, vec2(screen.width(), 98.0 * unit));
         p.rect_filled(cover, 0, Color32::from_black_alpha(128));
-        let fade = Rect::from_min_size(cover.left_bottom(), vec2(screen.width(), 12.0 * unit));
+        let fade = Rect::from_min_size(cover.left_bottom(), vec2(screen.width(), 9.0 * unit));
         w::gradient(p, fade, Color32::from_black_alpha(128), Color32::TRANSPARENT, false);
     }
 }
@@ -268,6 +274,18 @@ pub(crate) fn paint_recent_backplate(p: &Painter, screen: Rect, unit: f32, tab_w
 pub(crate) fn paint_recent_card_art(
     p: &Painter, shown: Rect, texture: TextureId, [w, h]: [usize; 2], focused: bool,
 ) {
+    if focused && shown.is_finite() && shown.is_positive() {
+        // BasicUI `.Focusable:focus` elevation: `box-shadow: 0 16px 24px 0 rgba(0,0,0,.5)`
+        // painted beneath the focused portrait and above its ambient glow.
+        let unit = (shown.width() / 181.0).clamp(0.25, 4.0);
+        let drop = Shadow {
+            offset: [0, (16.0 * unit).round().clamp(-127.0, 127.0) as i8],
+            blur: (28.0 * unit).round().clamp(1.0, 255.0) as u8,
+            spread: 0,
+            color: Color32::from_black_alpha(124),
+        };
+        p.add(drop.as_shape(shown, CornerRadius::ZERO));
+    }
     let sized = egui::load::SizedTexture::new(texture, vec2(w as f32, h as f32));
     super::library_material_paint::paint_portrait(p, shown, sized, p.pixels_per_point(), focused);
 }
@@ -280,8 +298,20 @@ pub(crate) fn paint_focus_glow(
 }
 
 fn paint_recent_focus_rim(p: &Painter, shown: Rect, unit: f32, ring: SteamFocusRingSample) {
-    p.rect_stroke(shown.expand(2.0 * unit), 0,
-        Stroke::new(ring.outline_width_px * unit,
+    // Match Chromium's integer device-pixel outline snapping (`floor(css * dpr) / dpr`)
+    // for `outline: 2px solid; outline-offset: 2px;`. At `dpr = 1.0`, this equals `2.0 * unit`.
+    let dpr = p.pixels_per_point();
+    let snap_outline = |logical: f32| {
+        if dpr.is_finite() && dpr > 0.0 {
+            (logical * dpr).floor().max(1.0) / dpr
+        } else {
+            logical
+        }
+    };
+    let offset = snap_outline(2.0 * unit);
+    let width = snap_outline(ring.outline_width_px * unit);
+    p.rect_stroke(shown.expand(offset), 0,
+        Stroke::new(width,
             Color32::from_white_alpha((ring.outline_alpha * 255.0).round() as u8)), StrokeKind::Outside);
 }
 
@@ -289,7 +319,7 @@ pub(crate) fn paint_recent_date_strip(
     p: &Painter, card: Rect, focused: bool, unit: f32, date: Option<&str>,
 ) {
     let rect = bound_library_date_rect(card, focused, unit);
-    super::library_material_paint::paint_recent_date_face(p, rect, unit, date);
+    super::library_material_paint::paint_recent_date_face(p, rect, unit, focused, date);
 }
 fn tracked_layout(p: &Painter, label: &str, font: FontId, tracking: f32, ink: Color32) -> std::sync::Arc<egui::Galley> {
     let mut job = LayoutJob::default();
@@ -298,7 +328,6 @@ fn tracked_layout(p: &Painter, label: &str, font: FontId, tracking: f32, ink: Co
     p.layout_job(job)
 }
 
-#[allow(dead_code)] // Native semantic labels/counts may be wider than the measured capture.
 pub(crate) fn recent_rail_fits(p: &Painter, unit: f32, tabs: &[RailTab<'_>; 7]) -> bool {
     if !recent_rail_has_canonical_slots(tabs) { return false; }
     let font = FontId::new(12.0 * unit, FontFamily::Name("bold".into()));
@@ -311,16 +340,33 @@ pub(crate) fn recent_rail_fits(p: &Painter, unit: f32, tabs: &[RailTab<'_>; 7]) 
     })
 }
 
-#[allow(dead_code)] // Native translations can require the elastic production heading.
 pub(crate) fn recent_heading_fits(p: &Painter, unit: f32, label: &str) -> bool {
     tracked_layout(p, &label.to_uppercase(), FontId::proportional(12.0 * unit),
         2.0 * unit, Color32::WHITE).size().x <= 28.0 * unit + 0.5
 }
 
-fn paint_tracked_text(p: &Painter, bounds: Rect, label: &str, font: FontId, tracking: f32, ink: Color32) {
-    let galley = tracked_layout(p, label, font, tracking, ink);
-    let origin = Align2::LEFT_CENTER.anchor_size(bounds.left_center(), galley.size()).min;
-    p.with_clip_rect(bounds.intersect(p.clip_rect())).galley(origin, galley, ink);
+fn paint_tracked_text(
+    p: &Painter, bounds: Rect, clip_bounds: Rect, label: &str, font: FontId, tracking: f32, ink: Color32,
+) {
+    let mut galley = tracked_layout(p, label, font.clone(), tracking, ink);
+    // If a fallback face (e.g. Inter-Bold vs Motiva Sans) exceeds the measured
+    // label box with extra tracking, ease tracking down toward 0 before clipping.
+    let chars = label.chars().count();
+    if galley.size().x > bounds.width() && tracking > 0.0 && chars > 1 {
+        let reduced = (tracking - (galley.size().x - bounds.width()) / (chars - 1) as f32).max(0.0);
+        galley = tracked_layout(p, label, font.clone(), reduced, ink);
+    }
+    // Center on the uniform font line height, then compensate only for fallback
+    // CJK script ink that sits noticeably below the Latin optical midline
+    // (clamped to <= 0.85 CSS px so per-glyph bounds never jitter adjacent tabs).
+    let s = (font.size / 12.0).max(0.5);
+    let optical_lift = if galley.mesh_bounds.is_positive() {
+        (galley.mesh_bounds.center().y - galley.size().y * 0.5 - 0.5 * s).clamp(0.0, 0.85 * s)
+    } else {
+        0.0
+    };
+    let origin = pos2(bounds.left(), bounds.center().y - galley.size().y * 0.5 - optical_lift);
+    p.with_clip_rect(clip_bounds.intersect(p.clip_rect())).galley(origin, galley, ink);
 }
 
 pub(crate) fn recent_rule_rect(origin: Pos2, s: f32) -> Rect {
@@ -354,7 +400,6 @@ pub(crate) fn bound_library_date_rect(card: Rect, focused: bool, unit: f32) -> R
 
 /// Current live egui pass provides no prior-layer framebuffer view. Share the
 /// translucent base/edge without falsely substituting a picture or a GPU readback.
-#[allow(dead_code)] // live adapter
 pub(crate) fn paint_live_library_footer_glass(p: &Painter, bar: Rect) {
     paint_library_footer_glass(&p.with_clip_rect(bar.intersect(p.clip_rect())), bar, false);
 }
@@ -397,18 +442,27 @@ pub(crate) fn paint_library_footer_glass(p: &Painter, bar: Rect, sample_backdrop
     p.add(edge);
 }
 
-// The stock Library focus sheen settles on the white 20% stop at opacity .8.
-// Overlay with white is min(2C, 1), not a flat tint or extra artwork.
-fn settled_sheen(p: Color32) -> Color32 {
+// BasicUI focus sheen (`WYgDg9NyCcMIVuMyZ_NBC::after`) settles at
+// `background-size: 300% 100%; background-position: -180% 0%; opacity: .8;`
+// with a `-45deg` white overlay band: the top-left corner sits on the 30%->36%
+// shoulder (`0.3 * 0.8 = 0.24`), fading smoothly into the `0.2 * 0.8 = 0.16`
+// tail across the rest of the capsule. Pure analytical overlay, zero fake art.
+fn settled_sheen_at(p: Color32, u: f64, v: f64) -> Color32 {
+    let diag = (1.0 - (u + v) / 0.55).clamp(0.0, 1.0);
+    let weight = 0.16 + 0.08 * diag;
     let alpha = f64::from(p.a());
-    let lift = |v: u8| {
-        let v = f64::from(v);
-        (0.84 * v + 0.16 * (v * 2.0).min(alpha)).round() as u8
+    let lift = |val: u8| {
+        let val = f64::from(val);
+        ((1.0 - weight) * val + weight * (val * 2.0).min(alpha)).round() as u8
     };
     Color32::from_rgba_premultiplied(lift(p.r()), lift(p.g()), lift(p.b()), p.a())
 }
 
+// `filter: blur(50px)` executes in local element coordinates before
+// `transform: translateY(20%) scale(0.8)`, yielding a 40 CSS px screen-space
+// Gaussian sigma while keeping the expanded padding envelope unchanged.
 const GLOW_BLUR_CSS: f32 = 50.0;
+const GLOW_SCALED_SIGMA_CSS: f32 = GLOW_BLUR_CSS * 0.8;
 const GLOW_SAMPLE_CSS: f32 = 4.0;
 const GLOW_PADDING_CSS: f32 = 3.0 * GLOW_BLUR_CSS;
 
@@ -445,7 +499,7 @@ fn separable_glow(sample: impl Fn(Pos2) -> [f64; 4]) -> ColorImage {
             ];
         }
     }
-    let sigma = f64::from(GLOW_BLUR_CSS / GLOW_SAMPLE_CSS);
+    let sigma = f64::from(GLOW_SCALED_SIGMA_CSS / GLOW_SAMPLE_CSS);
     let radius = (3.0 * sigma).ceil() as isize;
     let mut weights: Vec<_> = (-radius..=radius)
         .map(|i| (-0.5 * (i as f64 / sigma).powi(2)).exp()).collect();
@@ -501,7 +555,15 @@ pub(crate) fn focus_surfaces(size: [usize; 2], pixels: &[Color32]) -> Option<(Co
                 + (c[i] * (1.0 - dx) + d[i] * dx) * dy
         })
     };
-    let capsule = ColorImage::new(size, pixels.iter().copied().map(settled_sheen).collect());
+    let mut sheened = Vec::with_capacity(pixels.len());
+    for y in 0..h {
+        let v = (y as f64 + 0.5) / h as f64;
+        for x in 0..w {
+            let u = (x as f64 + 0.5) / w as f64;
+            sheened.push(settled_sheen_at(pixels[y * w + x], u, v));
+        }
+    }
+    let capsule = ColorImage::new(size, sheened);
     Some((capsule, separable_glow(sample)))
 }
 // Owns no code pointer, data source, or I/O, just a sealed layer marker.
@@ -548,16 +610,27 @@ pub(crate) fn blur_footer_band(frame: &mut [u8], [width, height]: [usize; 2], cl
         let mut output = vec![[0.0; 3]; dw * dh];
         for y in 0..dh {
             for x in 0..dw {
-                for (k, w) in weights.iter().enumerate() {
+                // Normalize over in-bounds viewport blocks rather than repeating
+                // the bottom border strip past the viewport edge.
+                let mut wsum = 0.0_f32;
+                let mut acc = [0.0_f32; 3];
+                for (k, &w) in weights.iter().enumerate() {
                     let off = k as isize - radius;
                     let (sx, sy) = if horizontal {
-                        ((x as isize + off).clamp(0, dw as isize - 1) as usize, y)
+                        (x as isize + off, y as isize)
                     } else {
-                        (x, (y as isize + off).clamp(0, dh as isize - 1) as usize)
+                        (x as isize, y as isize + off)
                     };
-                    for (out, sample) in output[y * dw + x].iter_mut().zip(input[sy * dw + sx]) {
+                    if sx < 0 || sy < 0 || sx >= dw as isize || sy >= dh as isize {
+                        continue;
+                    }
+                    wsum += w;
+                    for (out, sample) in acc.iter_mut().zip(input[sy as usize * dw + sx as usize]) {
                         *out += sample * w;
                     }
+                }
+                if wsum > 0.0 {
+                    output[y * dw + x] = acc.map(|v| v / wsum);
                 }
             }
         }
@@ -747,12 +820,9 @@ mod tests {
     #[test]
     fn w54_r48_rail_tracks_observed_tab_and_count_positions_without_changing_order() {
         use RecentRailCategory::*;
-        let observed = [274.5, 440.0, 572.0, 674.5, 765.0, 848.5, 965.5];
-        let labels = [290.5, 456.0, 588.0, 690.5, 781.0, 864.5, 981.5];
-        let counts = [388.5, 514.0, 633.5, 723.5, 814.0, 932.5, 1039.0];
         for index in 0..7 {
             let [pill, label, count] = rail_css_rects(SteamOsCompatible, index);
-            assert_eq!([pill[0], label[0], count[0]], [observed[index], labels[index], counts[index]]);
+            assert_eq!([pill, label, count], [TAB_RECT[index], LABEL_RECT[index], COUNT_RECT[index]]);
             assert!(label[0] >= pill[0] && count[0] + count[2] <= pill[0] + pill[2]);
             assert_eq!(rail_css_rects(GreatOnDeck, index), [TAB_RECT[index], LABEL_RECT[index], COUNT_RECT[index]]);
         }
@@ -934,12 +1004,18 @@ mod tests {
         let trough = SteamFocusRingAnim::at_elapsed(1.0, false);
         let accessible = SteamFocusRingAnim::at_elapsed(1.0, true);
         let idle = SteamFocusRingAnim::at_elapsed(3.0, false);
-        for unit in [1.0, 1.42] {
+        for (unit, dpr, expected_offset, expected_width) in [
+            (1.0, 1.0, 2.0, 2.0),
+            (1.0, 1.42, 2.0 / 1.42, 2.0 / 1.42),
+            (1.42, 1.0, 2.0, 2.0),
+        ] {
             for (focused, rim, alpha) in [
                 (true, Some(trough), Some(61)), (true, Some(accessible), Some(153)),
                 (true, Some(idle), Some(153)), (false, Some(trough), None), (true, None, None),
             ] {
-                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                let mut out = ctx.run_ui(input, |ui| {
                     paint_recent_card_decorations(ui.painter(), card, unit, RecentCardDecor {
                         focused, rim, badges: RecentBadgeState::default(), date: None, reserve_date_strip: false,
                     });
@@ -952,9 +1028,10 @@ mod tests {
                 assert_eq!(strokes.len(), usize::from(alpha.is_some()), "missing art or unfocused cards must not get an extra rim");
                 if let Some(alpha) = alpha {
                     let ring = strokes[0];
-                    assert_eq!(ring.rect, card.expand(2.0 * unit));
+                    assert!((ring.rect.left() - (card.left() - expected_offset)).abs() < 0.001);
+                    assert!((ring.rect.right() - (card.right() + expected_offset)).abs() < 0.001);
                     assert_eq!(ring.stroke_kind, StrokeKind::Outside);
-                    assert!((ring.stroke.width - 2.0 * unit).abs() < 0.001);
+                    assert!((ring.stroke.width - expected_width).abs() < 0.001);
                     assert_eq!(ring.stroke.color.a(), alpha);
                 }
             }
@@ -991,5 +1068,42 @@ mod tests {
         for size in [[0, 1], [1, 0], [4, 4], [usize::MAX, usize::MAX]] {
             assert!(focus_surfaces(size, &[Color32::WHITE]).is_none());
         }
+    }
+
+    #[test]
+    fn focus_sheen_and_scaled_glow_preserve_premultiplied_invariants() {
+        let pixels = vec![Color32::from_rgb(100, 120, 140); 20 * 30];
+        let (capsule, glow) = focus_surfaces([20, 30], &pixels).unwrap();
+        assert_eq!(capsule.size, [20, 30]);
+        // Top-left corner carries the settled -45deg 0.24 shoulder while the
+        // bottom-right settles on the 0.16 overlay stop.
+        assert!(capsule.pixels[0].r() > capsule.pixels[29 * 20 + 19].r());
+        assert!(capsule.pixels.iter().all(|px| px.r() >= 100 && px.a() == 255));
+        // Glow stays premultiplied, peaks in the center, and fades cleanly to 0 at edges.
+        let [gw, gh] = glow.size;
+        assert!(glow.pixels[(gh / 2) * gw + gw / 2].a() > 210);
+        assert_eq!(glow.pixels[0], Color32::TRANSPARENT);
+        assert!(glow.pixels.iter().all(|px| px.r() <= px.a() && px.g() <= px.a() && px.b() <= px.a()));
+    }
+
+    #[test]
+    fn footer_blur_normalizes_in_bounds_without_dark_bottom_clamping() {
+        let (w, h) = (64, 64);
+        let mut frame = vec![0_u8; w * h * 4];
+        // Bright upper body, thin 8px dark strip at bottom edge.
+        for y in 0..h {
+            let v = if y < h - 8 { 200_u8 } else { 20_u8 };
+            for x in 0..w {
+                let at = (y * w + x) * 4;
+                frame[at..at + 3].fill(v);
+                frame[at + 3] = 255;
+            }
+        }
+        let footer = Rect::from_min_max(pos2(0.0, (h - 8) as f32), pos2(w as f32, h as f32));
+        blur_footer_band(&mut frame, [w, h], footer, 1.0);
+        // Normalized in-bounds Gaussian reflects the bright viewport rather
+        // than repeating the 8px dark bottom border 300px past the screen.
+        let bottom_px = frame[((h - 1) * w + w / 2) * 4];
+        assert!(bottom_px > 140, "expected normalized in-bounds blur > 140, got {bottom_px}");
     }
 }

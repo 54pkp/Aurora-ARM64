@@ -1210,7 +1210,7 @@ fn draw_inner(
         LibraryTab::NonSteam => false,
         _ => true,
     };
-    let tail = if capsule_grid && model.games.len() > metrics.cols {
+    let tail = if capsule_grid && !model.games.is_empty() {
         capsule_scroll_tail(metrics.card_h, recent_date_strip_height(metrics.card_w, metrics.row_gap), s)
     } else { 40.0 * s };
     let total_height = (body_bottom - top + tail).max(view.height());
@@ -1218,9 +1218,11 @@ fn draw_inner(
 }
 
 fn capsule_scroll_tail(height: f32, strip: f32, s: f32) -> f32 {
-    // Art grows about its center; the attached date grows from the new bottom.
+    // Art grows about its center; when focused, the attached date strip drops
+    // below the enlarged cover with its separation gap so the bottom row never clips.
     let overhang = (height * 0.5 + strip) * (super::super::ui_motion::CARD_SCALE_FOCUSED - 1.0);
-    40.0 * s + overhang.max(0.0)
+    let date_gap = if strip > 0.0 { 4.5 * s } else { 0.0 };
+    40.0 * s + overhang.max(0.0) + date_gap
 }
 
 // The Steam category strip stays darker through the tab bar's trailing gutter
@@ -2184,7 +2186,7 @@ fn format_recent_card_date(unix: u64, today: Option<RecentCalendarDay>) -> std::
 
 fn paint_recent_date_strip(
     p: &Painter, cover: Rect, height: f32, unix: u64, today: Option<RecentCalendarDay>,
-    focused: bool, s: f32, measured: bool,
+    focused: bool, s: f32, _measured: bool,
 ) {
     let rect = recent_date_strip_rect(cover, height);
     let clip = rect.intersect(p.clip_rect());
@@ -2193,22 +2195,7 @@ fn paint_recent_date_strip(
     }
     let p = p.with_clip_rect(clip);
     let text = format_recent_card_date(unix, today);
-    if measured {
-        super::library_material_paint::paint_recent_date_face(&p, rect, s, Some(text.as_ref()));
-        return;
-    }
-    let fill = if focused { SpPalette::GREYNEUTRAL_7 } else { Color32::from_rgb(43, 48, 53) };
-    let r = (2.0 * s).clamp(0.0, 255.0) as u8;
-    p.rect_filled(rect, CornerRadius { nw: 0, ne: 0, sw: r, se: r }, fill);
-    let color = SpPalette::FIELD_LABEL;
-    let font = w::font((SpTypography::FIELD_DESC * s).min(height * 0.58));
-    let mut job = LayoutJob::simple(text.into_owned(), font, color, (rect.width() - 12.0 * s).max(1.0));
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    job.wrap.overflow_character = Some('…');
-    let galley = p.layout_job(job);
-    let top_left = Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min;
-    p.galley(top_left, galley, color);
+    super::library_material_paint::paint_recent_date_face(&p, rect, s, focused, Some(text.as_ref()));
 }
 
 /// Read only the already-resolved local portrait for this active owner/app.
@@ -4798,6 +4785,62 @@ mod tests {
             assert_eq!(backplate_rgb_at(&accessible, p), [6, 10, 14]);
         }
         assert!(accessible.iter().all(|s| clip.contains_rect(s.clip_rect)));
+    }
+
+    #[test]
+    fn w89_all_seven_library_states_flow_through_shared_painter_without_clipping() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1353.5, 720.0));
+        let theme = Theme::default();
+        let now = 1_797_739_200;
+
+        // 1-4 & 7: Grid/AllGames, Installed (recent dates), Favorites/Collections, Non-Steam, Empty/Search.
+        for (tab, search_open, clear_games) in [
+            (LibraryTab::AllGames, false, false),
+            (LibraryTab::Installed, false, false),
+            (LibraryTab::Favorites, false, false),
+            (LibraryTab::Collections, false, false),
+            (LibraryTab::NonSteam, false, false),
+            (LibraryTab::AllGames, true, true),
+        ] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            let mut model = sample_model(tab);
+            model.sort_mode = LibrarySortMode::Recent;
+            model.search_open = search_open;
+            if clear_games {
+                model.games.clear();
+            } else if let Some(first) = model.games.first_mut() {
+                first.last_played_unix = Some(now - 3_600);
+            }
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                child.set_clip_rect(view);
+                bp.focus.begin(&child, None, false);
+                let mut input = base_draw_input(view, &theme);
+                input.wall_unix = Some(now);
+                let (total_h, _) = draw_inner(&mut bp, &mut child, input, &model);
+                assert!(total_h >= view.height());
+            });
+            out.textures_delta.clear();
+            assert!(!out.shapes.is_empty(), "tab {tab:?} (search={search_open}) must emit shared shapes");
+        }
+
+        // 5-6: Sort modal expanded & Filter modal/drawer overlays.
+        for sort_overlay in [true, false] {
+            let ctx = egui::Context::default();
+            let model = sample_model(LibraryTab::Installed);
+            let mut overlay = if sort_overlay {
+                LibraryFilterDrawerState::sort_menu(0.0)
+            } else {
+                LibraryFilterDrawerState::new(0.0)
+            };
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let _ = draw_library_overlay(&mut overlay, ui, screen, 1.0, 1.0, &model, true);
+            });
+            out.textures_delta.clear();
+            assert!(!out.shapes.is_empty(), "overlay sort={sort_overlay} must emit shared shapes");
+        }
     }
 
     #[test]

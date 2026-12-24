@@ -144,4 +144,64 @@ mod tests {
             assert_eq!(mesh.is_some(), admitted);
         }
     }
+
+    #[test]
+    fn passive_projection_delegates_portrait_raster_and_rail_to_shared_library_painter() {
+        use gallery::RecentRailCategory as C;
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let cats = [
+            C::SteamOsCompatible, C::AllGames, C::Installed, C::Favorites,
+            C::Collections, C::NonSteam, C::Soundtracks,
+        ];
+        let tabs = std::array::from_fn(|i| gallery::RailTab {
+            category: cats[i], label: "Tab", count: Some(i),
+        });
+        let id = TextureId::User(88);
+        let mut cards = [None; 12];
+        cards[0] = Some(SizedTexture::new(id, vec2(300.0, 450.0)));
+        let ctx = egui::Context::default();
+        let mut out_proj = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(view), ..Default::default() },
+            |ui| {
+                paint_passive_library_projection(
+                    ui.painter(),
+                    view,
+                    1.0,
+                    1.42,
+                    PassiveLibraryProjection {
+                        tabs,
+                        active: 2,
+                        family: GlyphFamily::SteamDeck,
+                        flanks: [SteamGlyph::Lb, SteamGlyph::Rb],
+                        heading: "Recent",
+                        cards,
+                    },
+                );
+            },
+        );
+        out_proj.textures_delta.clear();
+        let proj_mesh = out_proj.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Mesh(m) if m.texture_id == id => Some(m.clone()),
+            _ => None,
+        }).expect("projected portrait mesh");
+
+        let rect = gallery::captured_card_rect(view.min, 1.0, 0, false);
+        let mut out_direct = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(view), ..Default::default() },
+            |ui| {
+                assert!(paint_measured_resting_art(
+                    ui.painter(),
+                    rect,
+                    SizedTexture::new(id, vec2(300.0, 450.0)),
+                    1.42,
+                ));
+            },
+        );
+        out_direct.textures_delta.clear();
+        let direct_mesh = out_direct.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Mesh(m) if m.texture_id == id => Some(m.clone()),
+            _ => None,
+        }).expect("direct measured portrait mesh");
+        assert_eq!(proj_mesh.vertices, direct_mesh.vertices);
+    }
 }

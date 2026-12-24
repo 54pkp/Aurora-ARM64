@@ -2,7 +2,7 @@
 //! Inputs are the actual decoded portrait and caller-supplied truthful date.
 //! Pixel projection does not change logical hit, scroll, or layout geometry.
 use super::{SpPalette, primitives};
-use egui::{Align2, Color32, CornerRadius, FontId, Painter, Rect, pos2, vec2,
+use egui::{Color32, CornerRadius, FontId, Painter, Pos2, Rect, pos2, vec2,
     text::{LayoutJob, TextFormat}};
 
 /// The dsh44 and R48 ordinary Recent captures record a 1353.5-point CSS box, not the cropped
@@ -71,24 +71,73 @@ pub(super) fn paint_portrait(
     true
 }
 
+/// Outer soft drop shadow (`box-shadow: 0 0 5px 0 rgba(0,0,0,0.6)`) painted
+/// strictly outside `rect` so translucent date surfaces keep their true tint.
+fn paint_date_outer_shadow(p: &Painter, rect: Rect, s: f32) {
+    let spread = (3.5 * s).max(1.0);
+    let edge = Color32::from_black_alpha(72);
+    let strip = |a: Pos2, b: Pos2, c: Pos2, d: Pos2| {
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(a, edge);
+        mesh.colored_vertex(b, edge);
+        mesh.colored_vertex(c, Color32::TRANSPARENT);
+        mesh.colored_vertex(d, Color32::TRANSPARENT);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        p.add(mesh);
+    };
+    let lb = rect.left_bottom();
+    let rb = rect.right_bottom();
+    let lt = rect.left_top();
+    let rt = rect.right_top();
+    // Bottom, left, and right outer shadow fades (top abuts the capsule art).
+    strip(lb, rb, pos2(rb.x, rb.y + spread), pos2(lb.x, lb.y + spread));
+    strip(lt, lb, pos2(lb.x - spread, lb.y), pos2(lt.x - spread, lt.y));
+    strip(rt, rb, pos2(rb.x + spread, rb.y), pos2(rt.x + spread, rt.y));
+}
+
 /// The caller supplies actual date semantics. Missing data stays empty.
-pub(super) fn paint_recent_date_face(p: &Painter, rect: Rect, s: f32, label: Option<&str>) {
+/// Resting Library items carry BasicUI `filter: brightness(0.9)` across both
+/// cover artwork and date strip; focused items render at full brightness.
+pub(super) fn paint_recent_date_face(
+    p: &Painter, rect: Rect, s: f32, focused: bool, label: Option<&str>,
+) {
     if !rect.is_finite() || !rect.is_positive() || !s.is_finite() || s <= 0.0 { return; }
     let r = primitives::corner_radius(2.0 * s).sw;
-    p.rect_filled(rect, CornerRadius { nw: 0, ne: 0, sw: r, se: r },
-        SpPalette::SURFACE_TRANSLUCENT_15);
+    let rounding = CornerRadius { nw: 0, ne: 0, sw: r, se: r };
+    paint_date_outer_shadow(p, rect, s);
+    p.rect_filled(rect, rounding, SpPalette::SURFACE_TRANSLUCENT_15);
+    if !focused {
+        // BasicUI resting `filter: brightness(0.9)` attenuates the date strip
+        // surface to match resting portrait luminance without altering the
+        // underlying `SURFACE_TRANSLUCENT_15` fill contract.
+        p.rect_filled(rect, rounding, Color32::from_black_alpha(20));
+    }
     if let Some(label) = label {
         let clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
+        let ink = if focused { Color32::WHITE } else { Color32::from_gray(230) };
+        let font = FontId::proportional((12.0 * s).min(rect.height() * 0.62));
         let mut job = LayoutJob::default();
+        job.wrap.max_width = (rect.width() - 8.0 * s).max(1.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('\u{2026}');
         job.append(label, 0.0, TextFormat {
-            font_id: FontId::proportional(12.0 * s),
-            line_height: Some(16.0 * s),
-            color: Color32::WHITE,
+            font_id: font.clone(),
+            line_height: Some((16.0 * s).min(rect.height())),
+            color: ink,
             ..Default::default()
         });
         let galley = clipped.layout_job(job);
-        let pos = Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min;
-        clipped.galley(pos, galley, Color32::WHITE);
+        let line_h = clipped.fonts_mut(|f| f.row_height(&font));
+        let align_h = if line_h.is_finite() && line_h > 0.0 {
+            line_h.max(galley.size().y)
+        } else {
+            galley.size().y
+        };
+        let x = rect.center().x - galley.size().x * 0.5;
+        let y = rect.center().y - align_h * 0.5;
+        clipped.galley(pos2(x, y), galley, ink);
     }
 }
 #[cfg(test)]
@@ -123,5 +172,26 @@ mod tests {
         assert!((larger.width - g.width * 2.0).abs() < 0.001);
         assert!((larger.row_gap - g.row_gap * 2.0).abs() < 0.001);
         assert!(installed_recent_metrics(0.0).is_none());
+    }
+
+    #[test]
+    fn recent_date_face_distinguishes_resting_and_focused_brightness_and_emits_outer_shadow() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0));
+        let strip = Rect::from_min_size(pos2(40.0, 80.0), vec2(172.0, 24.0));
+        for focused in [false, true] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_recent_date_face(ui.painter(), strip, 1.0, focused, Some("Today"));
+            });
+            out.textures_delta.clear();
+            let fills: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect == strip => Some(r.fill),
+                _ => None,
+            }).collect();
+            assert!(fills.contains(&SpPalette::SURFACE_TRANSLUCENT_15));
+            assert_eq!(fills.contains(&Color32::from_black_alpha(20)), !focused);
+            let shadow_meshes = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Mesh(_))).count();
+            assert_eq!(shadow_meshes, 3, "outer shadow must paint 3 disjoint exterior strips");
+        }
     }
 }
