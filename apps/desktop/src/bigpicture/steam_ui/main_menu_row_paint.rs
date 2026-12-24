@@ -1,4 +1,20 @@
-//! Production main-menu row pixels, without focus registration or action dispatch.
+//! Production main-menu row and backdrop pixels, without input registration.
+use egui::Color32;
+
+/// Tint-only fallback for the launcher's darkblur appearance. Neither the
+/// regular Painter nor a separate game surface exposes a composited backdrop.
+/// Keep this explicitly a tint; it does not implement the 8 CSS px filter.
+pub(super) fn paint_launcher_dark_tint(p: &Painter, bounds: Rect, extent: f32) {
+    if !bounds.is_finite() || !bounds.is_positive() || !extent.is_finite() {
+        return;
+    }
+    let clip = p.clip_rect().intersect(bounds);
+    let alpha = (255.0 * 0.70 * extent.clamp(0.0, 1.0)).round() as u8;
+    if alpha > 0 && clip.is_positive() {
+        p.with_clip_rect(clip)
+            .rect_filled(bounds, 0, Color32::from_black_alpha(alpha));
+    }
+}
 use super::{SpMetrics, SpPalette, SpTypography, paint, primitives, w};
 use egui::{Align2, Painter, Rect, Vec2, pos2, vec2};
 
@@ -198,5 +214,35 @@ pub(super) fn paint_main_menu_row_face(
             badge_fg,
             badge_w,
         );
+    }
+}
+
+#[cfg(test)]
+mod dark_tint_tests {
+    use super::*;
+
+    #[test]
+    fn launcher_dark_tint_is_clipped_and_has_no_hidden_veil() {
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0));
+        let body = Rect::from_min_max(pos2(0.0, 40.0), pos2(800.0, 560.0));
+        let ancestor = Rect::from_min_max(pos2(10.0, 30.0), pos2(790.0, 570.0));
+        for (extent, alpha) in [(1.0, 179), (0.5, 89), (2.0, 179), (0.0, 0), (-1.0, 0), (f32::NAN, 0)] {
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(ancestor);
+                paint_launcher_dark_tint(&p, body, extent);
+                paint_launcher_dark_tint(&p, Rect::NOTHING, extent);
+            });
+            output.textures_delta.clear();
+            let fills: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect == body => Some((r.fill, s.clip_rect)),
+                _ => None,
+            }).collect();
+            if alpha == 0 {
+                assert!(fills.is_empty());
+            } else {
+                assert_eq!(fills, vec![(Color32::from_black_alpha(alpha), body.intersect(ancestor))]);
+            }
+        }
     }
 }

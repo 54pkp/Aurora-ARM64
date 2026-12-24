@@ -226,7 +226,7 @@ pub(super) fn paint_main_menu(p: &Painter, body: Rect, scale: f32, zh: bool) {
         vec2(compute_main_menu_width(body, s), body.height()),
     );
     let p = p.with_clip_rect(body);
-    p.rect_filled(body, 0, SpPalette::BAR_TRANSLUCENT_BG);
+    main_menu_row_paint::paint_launcher_dark_tint(&p, body, 1.0);
     p.rect_filled(panel, 0, SpPalette::GREYNEUTRAL_2);
     let drawer = p.with_clip_rect(panel);
     drawer.vline(

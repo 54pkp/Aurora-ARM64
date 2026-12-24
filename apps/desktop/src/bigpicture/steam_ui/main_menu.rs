@@ -3,7 +3,7 @@
 //! Empirical Odin 3 SteamUI specifications:
 //! - Strictly `240px` logical width (`SpMetrics::MAIN_MENU_WIDTH`, clamped to `92%` on narrow viewports),
 //!   `#0e141b` (`SpPalette::GREYNEUTRAL_2`) drawer sitting strictly between the `40px` Top Bar and
-//!   `40px` Bottom Action Bar (`300ms` slide-in with `rgba(0,0,0,0.50)` dimmed scrim).
+//!   `40px` Bottom Action Bar (`300ms` slide-in with a black `.70` launcher tint fallback).
 //! - **ZERO top user-profile header** and **ZERO bottom "Exit Big Picture" bar** in `View::Main`.
 //! - Strictly **8 permanent idle focusable rows** in exact official order:
 //!   `Home`, `Library`, `Store`, `Friends & Chat`, `Media` (NEVER `Screenshots`),
@@ -24,7 +24,7 @@ use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette};
 use super::super::{Tab, menu, paint, ui_motion};
 use super::{chrome, primitives};
 pub(crate) use super::main_menu_row_paint::compute_main_menu_width;
-use super::main_menu_row_paint::{MenuPane, paint_main_menu_row_face};
+use super::main_menu_row_paint::{MenuPane, paint_launcher_dark_tint, paint_main_menu_row_face};
 #[cfg(test)]
 use super::main_menu_row_paint::{menu_label_top, menu_trailing_inset};
 
@@ -426,9 +426,14 @@ pub(crate) fn draw(
         0.0
     };
     let left_width = layout.width.min(layout.bounds.width() - right_width);
-    let (panel, dismissed_outside) = primitives::sp_slide_drawer(
+    let paint_scrim = if is_ingame_drawer {
+        primitives::paint_standard_drawer_scrim
+    } else {
+        paint_launcher_dark_tint
+    };
+    let (panel, dismissed_outside) = primitives::sp_slide_drawer_with_scrim(
         ui, layout.bounds, false, left_width + right_width, extent,
-        SpPalette::GREYNEUTRAL_2, "bp-menu", s,
+        SpPalette::GREYNEUTRAL_2, "bp-menu", s, paint_scrim,
     );
     let viewport = Rect::from_min_size(panel.min, vec2(left_width, panel.height()));
     let body_clip = viewport.intersect(layout.bounds);
@@ -613,6 +618,40 @@ mod tests {
         assert!((r.height() - 91.2).abs() < 0.1);
         assert!(collect_shapes(&output.shapes).iter().any(|shape|
             matches!(shape, egui::Shape::Rect(bg) if bg.rect == r)));
+    }
+
+
+    #[test]
+    fn launcher_drawer_uses_scoped_dark_tint_without_changing_the_game_drawer() {
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let launcher = Rect::from_min_max(full.min, pos2(1280.0, 680.0));
+        let model = sample_idle_model(MainMenuRoute::Home);
+        for (screen, in_game, extent, alpha) in [
+            (launcher, false, 1.0, 179),
+            (launcher, false, 0.5, 89),
+            (launcher, false, 0.0, 0),
+            (full, true, 1.0, 128),
+        ] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let body = compute_main_menu_bounds(screen, 1.0, in_game);
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                focus.begin_drawer(ui, None, false, |_| false, true);
+                assert!(!draw(&mut focus, &mut scroll, ui, screen, 1.0, extent, 0.0,
+                    true, in_game, false, &model, None).1);
+            });
+            output.textures_delta.clear();
+            let veils: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect == body => Some((r.fill, s.clip_rect)),
+                _ => None,
+            }).collect();
+            if alpha == 0 {
+                assert!(veils.is_empty());
+            } else {
+                assert_eq!(veils, vec![(egui::Color32::from_black_alpha(alpha), body)]);
+            }
+        }
     }
 
     fn sample_idle_model(active_route: MainMenuRoute) -> MainMenuModel {

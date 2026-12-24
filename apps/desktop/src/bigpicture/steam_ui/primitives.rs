@@ -818,6 +818,22 @@ pub(crate) fn sp_slide_drawer(
     key: &str,
     scale: f32,
 ) -> (Rect, bool) {
+    sp_slide_drawer_with_scrim(ui, bounds, from_right, width, extent, bg, key, scale,
+        paint_standard_drawer_scrim)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sp_slide_drawer_with_scrim(
+    ui: &Ui,
+    bounds: Rect,
+    from_right: bool,
+    width: f32,
+    extent: f32,
+    bg: Color32,
+    key: &str,
+    scale: f32,
+    paint_scrim: fn(&Painter, Rect, f32),
+) -> (Rect, bool) {
     if !rect_is_finite(bounds) || !width.is_finite() || width <= 0.0 || !extent.is_finite() {
         return (Rect::from_min_size(sanitize_rect(bounds).min, Vec2::ZERO), false);
     }
@@ -848,23 +864,7 @@ pub(crate) fn sp_slide_drawer(
     };
 
     let p = ui.painter().with_clip_rect(bounds);
-    if e > 0.001 {
-        let scrim_a = (f32::from(SpPalette::BAR_TRANSLUCENT_BG.a()) * e)
-            .round()
-            .clamp(0.0, 255.0) as u8;
-        if scrim_a > 0 {
-            p.rect_filled(
-                bounds,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(
-                    SpPalette::BAR_TRANSLUCENT_BG.r(),
-                    SpPalette::BAR_TRANSLUCENT_BG.g(),
-                    SpPalette::BAR_TRANSLUCENT_BG.b(),
-                    scrim_a,
-                ),
-            );
-        }
-    }
+    paint_scrim(&p, bounds, e);
 
     let visible = panel.intersect(bounds);
     if rect_is_finite(panel) && visible.is_positive() {
@@ -884,6 +884,18 @@ pub(crate) fn sp_slide_drawer(
             .clicked();
 
     (panel, dismissed_outside)
+}
+
+pub(super) fn paint_standard_drawer_scrim(p: &Painter, bounds: Rect, extent: f32) {
+    let fill = SpPalette::BAR_TRANSLUCENT_BG;
+    let alpha = (f32::from(fill.a()) * extent).round() as u8;
+    if alpha > 0 {
+        p.rect_filled(
+            bounds,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), alpha),
+        );
+    }
 }
 
 /// Paint smooth top/bottom vertical scroll fades inside `viewport` when `content_h > viewport.height()`.
