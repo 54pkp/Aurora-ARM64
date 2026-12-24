@@ -1,5 +1,7 @@
 //! Paint-only Settings geometry and controls shared by the Steam shell and
 //! the fixture rasterizer. Evidence, live values, text and input stay with callers.
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::{SpPalette, w};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, pos2,
@@ -101,9 +103,13 @@ pub(crate) struct LauncherRailTrace {
     pub(crate) row_height: f32,
 }
 
+fn launcher_rail_view_settled(screen: Rect, view: Rect, ppp: f32) -> bool {
+    ppp.is_finite() && ppp > 0.0 && (view.center().x - screen.center().x).abs() * ppp <= 1.0
+}
+
 impl LauncherRailTrace {
     pub(crate) fn view_settled(self) -> bool {
-        (self.view.center().x - self.screen.center().x).abs() * self.ppp <= 1.0
+        launcher_rail_view_settled(self.screen, self.view, self.ppp)
     }
 
     // A geometry sample is eligible for correlation with a separate live
@@ -145,11 +151,15 @@ pub(crate) fn launcher_rail_trace_enabled() -> bool {
         == Some(std::ffi::OsStr::new("1")))
 }
 
-/// One first Settings frame is always recorded; changed samples after that
-/// still require the explicit, bounded diagnostic opt-in.
-pub(crate) fn claim_first_launcher_rail_trace() -> bool {
-    static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed)
+fn claim_settled_launcher_rail_trace(first: &AtomicBool, screen: Rect, view: Rect, ppp: f32) -> bool {
+    launcher_rail_view_settled(screen, view, ppp) && !first.swap(true, Ordering::Relaxed)
+}
+
+/// Emit the ordinary one-shot INFO only once the actual launcher view settles.
+/// A transient frame is available only through the bounded diagnostic trace.
+pub(crate) fn claim_first_launcher_rail_trace(screen: Rect, view: Rect, ppp: f32) -> bool {
+    static FIRST: AtomicBool = AtomicBool::new(false);
+    claim_settled_launcher_rail_trace(&FIRST, screen, view, ppp)
 }
 
 pub(crate) fn claim_launcher_rail_trace(sample: LauncherRailTrace) -> bool {
@@ -796,6 +806,28 @@ fn launcher_body_keeps_user_zoom_and_compact_pane_budget() {
     let offscreen = compact.translate(vec2(2500.0, 0.0));
     assert!(launcher_shell_metrics(wide, offscreen, 1.0, 1.0, 1.0, 1.06).is_none());
     assert!(launcher_shell_metrics(wide, wide, 1.0, f32::NAN, 1.0, 1.06).is_none());
+}
+
+#[test]
+fn launcher_first_rail_trace_waits_for_actual_qa113_settled_geometry() {
+    for ppp in [1.0, 1.42, 2.0] {
+        let first = AtomicBool::new(false);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0) / ppp);
+        let view = Rect::from_min_max(pos2(0.0, 70.7 / ppp), pos2(1920.0, 1009.3) / ppp);
+        for dx in [137.3338, 100.3424, 21.6553, 1.01, 2.0] {
+            let moved = view.translate(vec2(dx / ppp, 0.0));
+            let rail = columns(moved, 384.0 / ppp).0;
+            assert!((rail.right() * ppp - (384.0 + dx)).abs() < 0.01);
+            assert!(!claim_settled_launcher_rail_trace(&first, screen, moved, ppp));
+        }
+        assert!(!claim_settled_launcher_rail_trace(&first, screen, view, 0.0));
+        assert!(!claim_settled_launcher_rail_trace(&first, screen, view, f32::NAN));
+        assert!(!first.load(Ordering::Relaxed), "motion must not spend the one-shot INFO");
+        let settled = view.translate(vec2(0.8385 / ppp, 0.0));
+        assert!((columns(settled, 384.0 / ppp).0.right() * ppp - 384.8385).abs() < 0.01);
+        assert!(claim_settled_launcher_rail_trace(&first, screen, settled, ppp));
+        assert!(!claim_settled_launcher_rail_trace(&first, screen, view, ppp));
+    }
 }
 
 #[test]

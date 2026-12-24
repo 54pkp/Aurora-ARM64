@@ -2003,7 +2003,7 @@ mod columns {
             let steam_layout = steam_skin.then(|| steam_settings_paint_layout(
                 f.view, s, steam_launcher, shell.map(|m| m.rail_scale)));
             let first_rail_trace = steam_launcher && steam_layout.is_some()
-                && super::settings_paint::claim_first_launcher_rail_trace();
+                && super::settings_paint::claim_first_launcher_rail_trace(screen, f.view, ppp);
             if steam_launcher && let Some(layout) = steam_layout
                 && (first_rail_trace || super::settings_paint::launcher_rail_trace_enabled())
             {
@@ -2034,6 +2034,12 @@ mod columns {
                         qam_eligibility_only = true, "tb0c_launcher_gates");
                 }
                 if super::settings_paint::claim_launcher_rail_trace(sample) {
+                    // Keep motion evidence without labeling it as settled geometry.
+                    let event = if sample.view_settled() {
+                        "settings_launcher_rail_geometry"
+                    } else {
+                        "settings_launcher_rail_motion"
+                    };
                     tracing::info!(
                         frame = ui.ctx().cumulative_frame_nr(),
                         screen = ?sample.screen, view = ?sample.view, ppp = sample.ppp,
@@ -2050,7 +2056,7 @@ mod columns {
                         view_settled = sample.view_settled(),
                         reference_frame_candidate = sample.reference_frame_candidate(),
                         row_height_px = sample.row_height * sample.ppp,
-                        "settings_launcher_rail_geometry"
+                        "{event}"
                     );
                 }
             }
