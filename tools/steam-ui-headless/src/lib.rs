@@ -3,7 +3,6 @@
 mod atlas;
 mod capture_footer;
 mod capture_viewport;
-mod controller_full;
 mod fixture;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/home_scene_paint.rs"]
 mod home_scene_paint;

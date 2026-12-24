@@ -5,9 +5,6 @@ mod app;
 mod perf_trace;
 mod autoscroll;
 mod bigpicture;
-// SteamUI full-controller glyph contours, shared with the headless shell.
-#[path = "../../../tools/steam-ui-headless/src/controller_full.rs"]
-mod controller_full;
 mod builtin;
 mod chrome;
 mod demo;

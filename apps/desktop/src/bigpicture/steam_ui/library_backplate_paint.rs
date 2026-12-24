@@ -1,4 +1,8 @@
 //! Shared Steam Library gallery material, rail, portrait and footer painting.
+
+#[path = "library_controller_glyph_paint.rs"]
+mod library_controller_glyph_paint;
+
 use super::{SpPalette, glyphs, paint::GlyphFamily, primitives, w};
 use glyphs::{GlyphStyle, SteamGlyph};
 use egui::{
@@ -603,7 +607,7 @@ pub(crate) fn controller_mesh(rect: Rect) -> Mesh {
     // Default SVG preserveAspectRatio xMidYMid meet keeps the source ratio.
     let side = rect.width().min(rect.height());
     let square = Rect::from_center_size(rect.center(), vec2(side, side));
-    even_odd_mesh(square, 36., crate::controller_full::CONTOURS, CONTROLLER_FULL_COLOR)
+    even_odd_mesh(square, 36., library_controller_glyph_paint::CONTOURS, CONTROLLER_FULL_COLOR)
 }
 
 fn even_odd_mesh(rect: Rect, viewbox: f32, contours: &[&[[f32; 2]]], color: Color32) -> Mesh {
