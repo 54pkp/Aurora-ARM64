@@ -579,6 +579,9 @@ mod shared_chrome {
     #[path = "../detail_body_paint.rs"]
     mod detail_body_paint;
 
+    #[path = "../settings_paint.rs"]
+    mod settings_paint;
+
     pub(super) mod primitives {
         use egui::{Color32, CornerRadius, Painter, Rect, pos2};
         include!("chrome_geometry.rs");
