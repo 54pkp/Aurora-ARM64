@@ -80,3 +80,12 @@ python3 -B redline_audit.py check --baseline session01/baseline.json --end sessi
 `check`：JSON 在 stdout、中文表在 stderr；退出 0=全部 PASS、1=有 FAIL、2=证据不足/条件不满足。更换启动、观察窗口或 VDF 范围，应重新做完整一对采样；不可把以前的结果记为本次放行。
 
 **证据上限**：这里的控制输入是 InputPlumber `SendButtonChord` 合成手柄事件，不走物理 Source → Profile 全链路；不是物理按键、真实面板观感、SteamOS 对照像素或真实挂起/唤醒闸门。本交付未连接、扫描或操作任何真机。
+
+## S0-QA 常青外壳与离线沙盒 APK 构造器
+
+- `qa_run_wrapper.py`（纯 stdlib，单测 `test_qa_run_wrapper.py`）：提供 ECMA-48 ANSI 转义剥离（`strip_ansi` / `strip-ansi`）、动态 SHA-256 测量（`check-helper` 默认不钉死历史 SHA，仅在显式传 `--expected-sha256` 时校验）、5 项红线清单与内核自动核对（704 VDF / 4085 userdata / 421 saves / 动态 Sway 连续性 / DPU·LUT·enc35 零增量，`audit-redlines` 输出 ≤15 行摘要），以及拒绝 `/tmp` 等易失目录的不可变 `O_CREAT|O_EXCL` 原始字节备份门禁。
+- `sandbox_apk_builder.py`（纯 stdlib 零外网，单测 `test_sandbox_apk_builder.py`）：生成确定性、结构合法的最小离线测试 `.apk`（合法 ZIP、二进制 AXML `AndroidManifest.xml` 声明 `package="dev.agy.test.sandbox"`、Dalvik DEX 035 `classes.dex` 及 `META-INF/MANIFEST.MF` SHA-256 摘要），限定 `dev.agy.test.*` / `invalid.agytest.*` 包名与 `agy-test-*.apk` 排他创建，并配套 `SandboxApkContext` 保证 100% 清理（仅用于无签名离线/沙盒 `P04a.03` / `P04b` 验证）。
+
+```sh
+python -B -m unittest discover -s tools/odin3-qa-suite -p "test_*.py"
+```

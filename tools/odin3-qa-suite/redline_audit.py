@@ -26,21 +26,35 @@ VERIFIED_NPU = {
 CFG_MAGIC = 0x4F4E5055
 ROUNDTRIP_SCHEMA = "verified-endpoint-bytes-v1"
 ODIN3_VDF_COUNT = 289
+ODIN3_FULL_VDF_COUNT = 704
+ANSI_ESCAPE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b[PX^_][^\x1b]*\x1b\\"
+    r"|\x1b[ -/]+[0-~]"
+    r"|\x1b[0-~]"
+)
 DPU = re.compile(r"\b(?:dpu[\w-]*|msm[_-]dpu[\w-]*|drm[\w-]*|dsi[\w-]*|panel[\w-]*)\b", re.I)
 BAD = re.compile(r"\berrors?\b|\bfail(?:ed|ure)?\b|\b(?:under|over)run\b|tim(?:e[d -]?out|eout)|\bfault\b", re.I)
 # Match complete driver signatures, including bare messages without a drm prefix.
 HOT_SWITCH = re.compile(
-    r"\b(?:lut load skipped|pipe lut load timed out|wait for commit done returned -110)\b"
+    r"\b(?:lut load skipped|pipe lut load timed out|lut_skip|lut_timeout|wait for commit done returned -110)\b"
     r"|\benc35\b(?=.*\b(?:errors?|fault|failed|timeout|timed out|underrun)\b)"
     r"|(?:\b(?:errors?|fault|failed|timeout|timed out|underrun)\b).*\benc35\b", re.I)
 BENIGN = re.compile(r"\b(?:0|no|zero)\s+(?:errors?|faults?|failures?|timeouts?)\b|\b(?:errors?|faults?|failures?|timeouts?)\s*[:=]\s*0\b", re.I)
 
 
+def strip_ansi(text):
+    return ANSI_ESCAPE.sub("", text)
+
+
 def display_error(msg, priority):
+    # Strip terminal ANSI escape codes first so colored logs cannot evade matching.
+    plain = strip_ansi(msg)
     # Remove a benign counter, not the entire line: a real second clause still counts.
-    clean = BENIGN.sub("", msg)
+    clean = BENIGN.sub("", plain)
     return bool(HOT_SWITCH.search(clean) or
-                (DPU.search(clean) and (BAD.search(clean) or (priority <= 3 and clean == msg))))
+                (DPU.search(clean) and (BAD.search(clean) or (priority <= 3 and clean == plain))))
 
 
 def read_kernel(prefix_len=0):
@@ -256,15 +270,19 @@ def roundtrip_snapshot():
                 "hashes": {key: _read_endpoint_digest(key) for key in VERIFIED_NPU}}
 
 
-def snapshot(roots, prior=None, strict_npu_readonly=False, allow_verified_npu_roundtrip=False):
+def snapshot(roots, prior=None, strict_npu_readonly=False, allow_verified_npu_roundtrip=False,
+             expected_vdf_count=None):
     pref = (prior or {}).get("kernel", {}).get("data", {}).get("n", 0)
     begin = time.monotonic()
     if strict_npu_readonly and allow_verified_npu_roundtrip:
         raise ValueError("incompatible NPU capture modes")
+    vdf_target = ODIN3_VDF_COUNT if expected_vdf_count is None else expected_vdf_count
+    if type(vdf_target) is not int or vdf_target <= 0:
+        raise ValueError("expected_vdf_count must be a positive integer")
     return {"version": 2, "boot": inhibit_guard.boot(), "begin": begin,
             "npu_snapshot": None if strict_npu_readonly or allow_verified_npu_roundtrip else attempt(npu_snapshot),
             "roundtrip": attempt(roundtrip_snapshot) if allow_verified_npu_roundtrip else None,
-            "kernel": attempt(read_kernel, pref), "vdf": attempt(vdfs, roots, ODIN3_VDF_COUNT),
+            "kernel": attempt(read_kernel, pref), "vdf": attempt(vdfs, roots, vdf_target),
             "guards": attempt(inhibit_guard.status), "end": time.monotonic()}
 
 
@@ -447,10 +465,14 @@ def roundtrip_verdict(a, b, watch, same):
             "Not proof of intermediate operations or user authorization.")
 
 
-def compare(a, b, watch=None, strict_npu_readonly=False, allow_verified_npu_roundtrip=False, require_full_vdf=False):
+def compare(a, b, watch=None, strict_npu_readonly=False, allow_verified_npu_roundtrip=False,
+            require_full_vdf=False, expected_vdf_count=None):
     rows = {}
     def add(name, status, detail):
         rows[name] = {"status": status, "detail": detail}
+    vdf_target = ODIN3_VDF_COUNT if expected_vdf_count is None else expected_vdf_count
+    if type(vdf_target) is not int or vdf_target <= 0:
+        raise ValueError("expected_vdf_count must be a positive integer")
     times = (a.get("begin"), a.get("end"), b.get("begin"), b.get("end"))
     same = bool(a.get("boot") and a["boot"] == b.get("boot")
                 and all(type(v) in (int, float) and math.isfinite(v) for v in times)
@@ -469,7 +491,7 @@ def compare(a, b, watch=None, strict_npu_readonly=False, allow_verified_npu_roun
         left, right = v1["hashes"], v2["hashes"]
         changed = sum(left.get(k) != right.get(k) for k in left.keys() | right.keys())
         expected = require_full_vdf or (a.get("version"), b.get("version")) == (2, 2)
-        coverage = (not expected or (len(left) == ODIN3_VDF_COUNT and len(right) == ODIN3_VDF_COUNT
+        coverage = (not expected or (len(left) == vdf_target and len(right) == vdf_target
                     and all(isinstance(d, str) and re.fullmatch(r"[0-9a-f]{64}", d)
                             for hashes in (left, right) for d in hashes.values())))
         add("vdf", "FAIL" if changed else "PASS" if coverage else "UNKNOWN", f"SHA-256 起止比对：{len(left)} → {len(right)} 个文件，增删改 {changed}")
@@ -503,6 +525,7 @@ def main():
         sp = sub.add_parser(name)
         sp.add_argument("--vdf-root", action="append", required=True)
         sp.add_argument("--out", required=True)
+        sp.add_argument("--expected-vdf-count", type=int, default=None)
         mode = sp.add_mutually_exclusive_group()
         mode.add_argument("--allow-verified-npu-roundtrip", action="store_true",
                           help="read only the two fixed verified endpoints and later require exact byte restoration")
@@ -518,6 +541,7 @@ def main():
     sp.add_argument("--baseline", required=True)
     sp.add_argument("--end", required=True)
     sp.add_argument("--npu-report")
+    sp.add_argument("--expected-vdf-count", type=int, default=None)
     mode = sp.add_mutually_exclusive_group()
     mode.add_argument("--allow-verified-npu-roundtrip", action="store_true",
                       help="check exact endpoint restoration and a separate full-window zero-event forbidden watch")
@@ -530,7 +554,8 @@ def main():
     if a.action == "check":
         w = read_json(output_path(a.npu_report)).get("data") if a.npu_report else None
         report = compare(read_json(output_path(a.baseline)), read_json(output_path(a.end)), w,
-                         a.strict_npu_readonly, a.allow_verified_npu_roundtrip, require_full_vdf=True)
+                         a.strict_npu_readonly, a.allow_verified_npu_roundtrip, require_full_vdf=True,
+                         expected_vdf_count=a.expected_vdf_count)
         print_report(report)
         if a.out:
             save_json(a.out, report)
@@ -547,7 +572,8 @@ def main():
     prior = read_json(output_path(a.baseline)) if a.action == "end" else None
     if prior is not None and (prior.get("roundtrip") is not None) != a.allow_verified_npu_roundtrip:
         p.error("end capture mode must match the baseline")
-    snap = snapshot(a.vdf_root, prior, a.strict_npu_readonly, a.allow_verified_npu_roundtrip)
+    snap = snapshot(a.vdf_root, prior, a.strict_npu_readonly, a.allow_verified_npu_roundtrip,
+                    expected_vdf_count=a.expected_vdf_count)
     save_json(a.out, snap)
     required = ("kernel", "vdf", "guards")
     if a.allow_verified_npu_roundtrip:
