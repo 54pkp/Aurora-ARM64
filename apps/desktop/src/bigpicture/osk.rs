@@ -1986,17 +1986,59 @@ fn wrap_focus_target(caps: &[(Id, Rect)], current: Option<Id>, dir: Dir) -> Opti
     target.filter(|&id| id != cur_id)
 }
 
+fn active_osk_scale_pct(ctx: &egui::Context, state: &OskState) -> u8 {
+    ctx.data(|d| {
+        d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))
+            .map(|prefs| prefs.scale_pct)
+    })
+    .unwrap_or(state.prefs.scale_pct)
+}
+
+fn effective_steam_osk_scale(
+    ctx: &egui::Context,
+    screen: Rect,
+    s: f32,
+    state: &OskState,
+) -> f32 {
+    let preset = active_osk_theme(ctx, state);
+    let live_high_contrast = ctx.data(|d| {
+        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+    });
+    if preset == OskThemePreset::SteamDeckDefault
+        && !live_high_contrast
+        && active_osk_scale_pct(ctx, state) == 100
+    {
+        steam_osk_single_css_scale(screen, s, ctx.pixels_per_point())
+    } else {
+        s
+    }
+}
+
 /// Explicit first-frame measurement for hosts (e.g. standalone game OSK)
 /// outside the Big Picture frame guard, including before any OSK has painted.
 pub(super) fn overlay_height_for_ctx(ctx: &egui::Context, screen: Rect, s: f32, state: &OskState) -> f32 {
-    if is_steam_skin(ctx) { SteamOskGeometry::measure(s, state).total }
-    else { overlay_metrics(screen, s, state).0 }
+    if is_steam_skin(ctx) {
+        let effective_s = effective_steam_osk_scale(ctx, screen, s, state);
+        SteamOskGeometry::measure(effective_s, state).total
+    } else {
+        overlay_metrics(screen, s, state).0
+    }
 }
 
 /// Compatibility entry point for existing Big Picture frame callers.
 pub fn overlay_height(screen: Rect, s: f32, state: &OskState) -> f32 {
-    if super::FRAME_STEAM_SKIN.with(std::cell::Cell::get) { SteamOskGeometry::measure(s, state).total }
-    else { overlay_metrics(screen, s, state).0 }
+    if super::FRAME_STEAM_SKIN.with(std::cell::Cell::get) {
+        let effective_s = if state.theme_preset == OskThemePreset::SteamDeckDefault
+            && state.prefs.scale_pct == 100
+        {
+            steam_osk_single_css_scale(screen, s, 1.0)
+        } else {
+            s
+        };
+        SteamOskGeometry::measure(effective_s, state).total
+    } else {
+        overlay_metrics(screen, s, state).0
+    }
 }
 
 fn first_char(s: &str) -> char {
@@ -2170,16 +2212,8 @@ pub fn draw_overlay(
         return Vec::new();
     }
     let steam_progress = steam_skin.then(|| overlay_slide_progress(state, ui.ctx(), now));
-    let preset = active_osk_theme(ui.ctx(), state);
-    let live_high_contrast = ui.ctx().data(|d| {
-        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
-    });
-    let effective_s = if steam_skin
-        && preset == OskThemePreset::SteamDeckDefault
-        && !live_high_contrast
-        && state.prefs.scale_pct == 100
-    {
-        steam_osk_single_css_scale(screen, s, ui.ctx().pixels_per_point())
+    let effective_s = if steam_skin {
+        effective_steam_osk_scale(ui.ctx(), screen, s, state)
     } else {
         s
     };
@@ -7562,5 +7596,96 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(actions, vec![OverlayAction::Hide]);
         assert!(state.extended_popup().is_none());
+    }
+
+    #[test]
+    fn w93_steam_osk_painted_panel_matches_reported_inset_at_720p_and_1080p() {
+        let colors = OskSkinColors::for_preset(OskThemePreset::SteamDeckDefault);
+        let run_settled = |ctx: &egui::Context, state: &mut OskState, screen: Rect, ppp: f32, s: f32| {
+            let mut out = egui::FullOutput::default();
+            for step in 0..2 {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1.0 + 0.2 * step as f64),
+                    focused: true,
+                    ..Default::default()
+                };
+                let vp = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+                vp.native_pixels_per_point = Some(ppp);
+                vp.focused = Some(true);
+                out = ctx.run_ui(raw, |ui| {
+                    let _ = draw_overlay(state, ui, &Theme::default(), s, screen, 1.0 + 0.2 * step as f64, "Insert text", OskInput::default());
+                });
+                out.textures_delta.clear();
+            }
+            out
+        };
+
+        // 1280x720 @ 1.5x DPR (w07_g11 exact geometry): both docks, with and without preedit.
+        let screen_720 = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        for dock_top in [false, true] {
+            for with_preedit in [false, true] {
+                let ctx = m5_steam_context();
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        Id::unique(OSK_PREFS_CTX_KEY),
+                        OskPreferences {
+                            position: if dock_top { OskPositionMode::DockTop } else { OskPositionMode::DockBottom },
+                            scale_pct: 100,
+                            opacity_pct: 100,
+                            key_hover_haptics: false,
+                            ..Default::default()
+                        },
+                    );
+                });
+                let mut state = OskState::owned_game_layer_draft();
+                state.instant_menus = true;
+                state.nav_sounds = false;
+                state.allow_pinyin(true);
+                if with_preedit {
+                    preedit(&mut state, "n");
+                }
+                let out = run_settled(&ctx, &mut state, screen_720, 1.5, 1.0);
+                let expected_h = if with_preedit { 267.0 } else { 239.0 };
+                let reported_h = overlay_height_for_ctx(&ctx, screen_720, 1.0, &state);
+                assert!((reported_h - expected_h).abs() < 0.01, "reported={reported_h} expected={expected_h}");
+                let panel_y = if dock_top { 0.0 } else { 720.0 - expected_h };
+                let expected_panel = Rect::from_min_size(pos2(0.0, panel_y), vec2(1280.0, expected_h));
+                assert!(
+                    out.shapes.iter().any(|shape| {
+                        let egui::Shape::Rect(r) = &shape.shape else { return false };
+                        r.fill == colors.shell_bg
+                            && r.rect.min.distance(expected_panel.min) < 0.01
+                            && r.rect.max.distance(expected_panel.max) < 0.01
+                    }),
+                    "painted 720p panel did not match reported inset {expected_panel:?}"
+                );
+            }
+        }
+
+        // 1920x1080 @ 1.0x DPR with 1.3x user scale (s=1.7665): single 1.42x CSS scale parity.
+        let screen_1080 = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let ctx = m5_steam_context();
+        let mut state = OskState::default();
+        state.instant_menus = true;
+        state.nav_sounds = false;
+        let out = run_settled(&ctx, &mut state, screen_1080, 1.0, 1.7665);
+        let expected_h = 239.0 * 1.42;
+        let expected_w = 1284.0 * 1.42;
+        let reported_h = overlay_height_for_ctx(&ctx, screen_1080, 1.7665, &state);
+        assert!((reported_h - expected_h).abs() < 0.01, "1080p reported={reported_h} expected={expected_h}");
+        let expected_panel = Rect::from_min_size(
+            pos2((1920.0 - expected_w) * 0.5, 1080.0 - expected_h),
+            vec2(expected_w, expected_h),
+        );
+        assert!(
+            out.shapes.iter().any(|shape| {
+                let egui::Shape::Rect(r) = &shape.shape else { return false };
+                r.fill == colors.shell_bg
+                    && r.rect.min.distance(expected_panel.min) < 0.05
+                    && r.rect.max.distance(expected_panel.max) < 0.05
+            }),
+            "painted 1080p panel did not match reported inset {expected_panel:?}"
+        );
     }
 }

@@ -72,6 +72,8 @@ pub(crate) struct SteamOskPanelLayout {
 
 /// Lock standard Steam Game Mode OSK sizing to a single `1.42×` CSS scale on
 /// 1080p so `user_scale = 1.3` never double-inflates the keyboard shell.
+/// Never shrinks a 1.0× logical viewport (e.g. `1280×720` @ `1.5×` DPR) below
+/// `1.0` CSS scale where key hit targets are already clamped to `44 pt`.
 pub(crate) fn steam_osk_single_css_scale(
     screen: Rect,
     scale: f32,
@@ -90,7 +92,7 @@ pub(crate) fn steam_osk_single_css_scale(
         return s;
     }
     let unit = (screen.width() / 1920.0).min(screen.height() / 1080.0);
-    let reference_css = (unit * OSK_REFERENCE_DPR).max(pixels_per_point.recip());
+    let reference_css = (unit * OSK_REFERENCE_DPR).max(1.0).max(pixels_per_point.recip());
     s.min(reference_css)
 }
 
@@ -346,6 +348,11 @@ mod tests {
         assert!((px_lay.shell_rect.width() - 1284.0 * 1.42).abs() < 0.1);
         assert!((px_lay.key_height - 44.0 * 1.42).abs() < 0.1);
         assert!((px_lay.key_gap - 3.0 * 1.42).abs() < 0.1);
+
+        // Logical 1280x720 @ 1.5x DPR keeps 1.0x CSS scale without shrinking below 1.0
+        let deck_720 = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        assert!((steam_osk_single_css_scale(deck_720, 1.0, 1.5) - 1.0).abs() < 1e-4);
+        assert!((steam_osk_single_css_scale(deck_720, 0.85, 1.0) - 0.85).abs() < 1e-4);
 
         // Paint shell verifies #23262E r=0 backing and flanking gutters
         let ctx = Context::default();
