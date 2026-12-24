@@ -28,6 +28,8 @@ mod library_material_paint;
 mod main_menu_row_paint;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/game_menu_row_paint.rs"]
 mod game_menu_row_paint;
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/osk_extra_paint.rs"]
+mod osk_extra_paint;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/gap5_geometry.rs"]
 mod gap5_geometry;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/gap15_rules.rs"]
@@ -94,6 +96,7 @@ pub enum Scene {
     OskWashDiagnosticBottom,
     QamVeilDiagnostic,
     ControllerLayoutShellDiagnostic,
+    OskExtraLabelsDiagnostic,
 }
 
 impl Scene {
@@ -132,6 +135,8 @@ impl Scene {
             Some(Self::SettingsInternetPeer)
         } else if name == Self::SettingsDisplayColorEntry.name() {
             Some(Self::SettingsDisplayColorEntry)
+        } else if name == Self::OskExtraLabelsDiagnostic.name() {
+            Some(Self::OskExtraLabelsDiagnostic)
         } else {
             Self::ALL.into_iter().find(|scene| scene.name() == name)
                 .or_else(|| (name == Self::GameMenuRowDiagnostic.name()).then_some(Self::GameMenuRowDiagnostic))
@@ -164,6 +169,7 @@ impl Scene {
             Self::OskWashDiagnosticBottom => "osk-wash-diagnostic-bottom",
             Self::QamVeilDiagnostic => "qam-veil-diagnostic",
             Self::ControllerLayoutShellDiagnostic => "controller-layout-shell-diagnostic",
+            Self::OskExtraLabelsDiagnostic => "osk-extra-labels-diagnostic",
         }
     }
 
@@ -224,6 +230,29 @@ impl Scene {
             // Only a synthetic probe, never a measured product capture.
             if canvas.footer_css.is_none() {
                 paint_controller_layout_shell_diagnostic(p, screen, canvas.chrome_scale, language);
+            }
+            return;
+        }
+        if self == Self::OskExtraLabelsDiagnostic {
+            // Label-ink probe only, not a product page, input fixture or MAE scene.
+            for i in 0..48 {
+                let (emoji, r) = (i >= 24, (i % 24) / 8);
+                let c = i % 8;
+                let (ch, fallback) = if emoji {
+                    let (ch, name) = osk_extra_paint::STEAM_EMOJI_KEYS[r][c];
+                    (ch, Some(name))
+                } else {
+                    (osk_extra_paint::STEAM_SYMBOL_KEYS[r][c], None)
+                };
+                let cell = Rect::from_min_size(
+                    screen.min + vec2(16.0 + c as f32 * 48.0, 16.0 + (i / 8) as f32 * 44.0),
+                    vec2(44.0, 40.0),
+                );
+                let mut buf = [0; 4];
+                osk_extra_paint::paint_label(
+                    p, cell, ch.encode_utf8(&mut buf), fallback, 1.0, Color32::WHITE,
+                    FontFamily::Proportional,
+                );
             }
             return;
         }

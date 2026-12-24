@@ -13,10 +13,14 @@ use super::primitives::{rect_is_finite, sanitize_scale};
 
 #[path = "osk_wash_paint.rs"]
 pub(crate) mod wash;
+#[path = "osk_extra_paint.rs"]
+mod extra_paint;
+pub(crate) use extra_paint::{STEAM_EMOJI_KEYS, STEAM_SYMBOL_KEYS};
 
 #[derive(Clone, Copy)]
 pub(crate) enum SteamOskKeyKind {
     Character,
+    ExtraCharacter(Option<&'static str>),
     Modifier,
     OneShotShift,
     ToggleOn,
@@ -65,7 +69,9 @@ fn cap_colors(
         return (fill, ink, ink, GlyphStyle::TabFlank);
     }
     let (fill, ink, secondary) = match kind {
-        SteamOskKeyKind::Character => (colors.key_idle, colors.key_text, colors.key_secondary_text),
+        SteamOskKeyKind::Character | SteamOskKeyKind::ExtraCharacter(_) => {
+            (colors.key_idle, colors.key_text, colors.key_secondary_text)
+        },
         SteamOskKeyKind::Modifier => (colors.key_modifier, colors.key_text, colors.key_secondary_text),
         SteamOskKeyKind::OneShotShift => (
             colors.key_oneshot_shift,
@@ -159,6 +165,10 @@ pub(crate) fn paint_host_cap(
     p.rect_filled(rect, radius, fill);
     if focused {
         p.rect_stroke(rect, radius, Stroke::new((2.0 * s).max(1.5), colors.key_accent), StrokeKind::Inside);
+    }
+    if let SteamOskKeyKind::ExtraCharacter(fallback) = cap.kind {
+        extra_paint::paint_label(&p, rect, cap.label, fallback, s, ink, w::font_semibold(14.0).family);
+        return;
     }
     let single = cap.label.chars().count() == 1;
     let legend = inline_legend_gutter(rect.width(), rect.height(), s, cap.secondary_label.is_some());

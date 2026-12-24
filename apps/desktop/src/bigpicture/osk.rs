@@ -11,6 +11,7 @@ use super::paint;
 use super::steam_skin::SpOskPalette;
 use super::steam_skin_osk::{self, OskSkinColors};
 use super::steam_ui::{glyphs::SteamGlyph, osk as steam_osk};
+use steam_osk::{STEAM_EMOJI_KEYS, STEAM_SYMBOL_KEYS};
 use egui::{Align2, Color32, FontId, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 
 const OSK_PREFS_CTX_KEY: &str = "aurora_osk_prefs";
@@ -78,23 +79,6 @@ const EMOJI_GRID: [[&str; 8]; 4] = [
     ["^_^", ">_<", "T_T", "-_-", "o_O", "GG", "GL", "WP"],
     ["★", "☆", "♥", "♦", "♣", "♠", "♪", "♫"],
     ["✓", "✗", "→", "←", "↑", "↓", "•", "…"],
-];
-
-// Local, account-free subset for the Steam default overlay. Text fallback
-// names describe the same scalar; they are never sent to the field.
-const STEAM_EMOJI_KEYS: [[(char, &str); 8]; 3] = [
-    [('😀', "Grin"), ('🙂', "Smile"), ('😂', "Laugh"), ('😉', "Wink"),
-     ('😎', "Cool"), ('🤔', "Think"), ('🙁', "Sad"), ('😢', "Tear")],
-    [('👍', "Like"), ('👎', "Dislike"), ('👏', "Clap"), ('👋', "Wave"),
-     ('🎉', "Party"), ('🔥', "Fire"), ('⭐', "Star"), ('💡', "Idea")],
-    [('🐱', "Cat"), ('🐶', "Dog"), ('🍎', "Apple"), ('🍕', "Pizza"),
-     ('⚽', "Ball"), ('🎮', "Game"), ('🚀', "Rocket"), ('🌈', "Rainbow")],
-];
-
-const STEAM_SYMBOL_KEYS: [[char; 8]; 3] = [
-    ['7', '8', '9', '0', '.', '+', '-', '='],
-    ['4', '5', '6', '*', '/', '(', ')', '@'],
-    ['1', '2', '3', '#', '$', '%', '&', '?'],
 ];
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -1646,6 +1630,7 @@ impl KeyOp {
 #[derive(Clone, Copy)]
 enum CapStyle {
     Char,
+    ExtraCharacter(Option<&'static str>),
     Modifier,
     OneShotShift,
     ActiveModifier,
@@ -2627,12 +2612,8 @@ fn draw_panel(
                 };
                 let mut utf8 = [0; 4];
                 let glyph: &str = ch.encode_utf8(&mut utf8);
-                let label = match fallback {
-                    Some(label) if !panel_ui.painter().fonts_mut(|fonts| fonts.has_glyphs(&w::font(16.0 * s), glyph)) => label,
-                    _ => glyph,
-                };
                 push_cap(
-                    extra_page.key_id(ri, ci), rect, label, None, None, CapStyle::Char,
+                    extra_page.key_id(ri, ci), rect, glyph, None, None, CapStyle::ExtraCharacter(fallback),
                     KeyOp::Action(OverlayAction::Char(ch)), None, None,
                 );
             }
@@ -3543,6 +3524,7 @@ fn steam_osk_key_kind(style: CapStyle) -> steam_osk::SteamOskKeyKind {
     use steam_osk::SteamOskKeyKind as Kind;
     match style {
         CapStyle::Char => Kind::Character,
+        CapStyle::ExtraCharacter(fallback) => Kind::ExtraCharacter(fallback),
         CapStyle::Modifier | CapStyle::Utility => Kind::Modifier,
         CapStyle::OneShotShift => Kind::OneShotShift,
         CapStyle::ActiveModifier | CapStyle::Accent => Kind::ToggleOn,
@@ -3665,7 +3647,7 @@ fn paint_key_cap_with_face(
             osk_colors.key_focused
         } else {
             match style {
-                CapStyle::Char => osk_colors.key_idle,
+                CapStyle::Char | CapStyle::ExtraCharacter(_) => osk_colors.key_idle,
                 CapStyle::Modifier | CapStyle::Utility => osk_colors.key_modifier,
                 CapStyle::OneShotShift => osk_colors.key_oneshot_shift,
                 CapStyle::ActiveModifier | CapStyle::Accent => osk_colors.key_accent,
@@ -3681,7 +3663,7 @@ fn paint_key_cap_with_face(
         )
     } else {
         let base = match style {
-            CapStyle::Char => w::mix(t.raised, Color32::from_rgb(36, 44, 58), 0.55),
+            CapStyle::Char | CapStyle::ExtraCharacter(_) => w::mix(t.raised, Color32::from_rgb(36, 44, 58), 0.55),
             CapStyle::Modifier => w::mix(t.surface, Color32::from_rgb(24, 30, 42), 0.65),
             CapStyle::Utility => w::mix(t.surface, Color32::from_rgb(20, 26, 36), 0.72),
             CapStyle::OneShotShift | CapStyle::ActiveModifier => w::mix(t.raised, t.accent, 0.36),
