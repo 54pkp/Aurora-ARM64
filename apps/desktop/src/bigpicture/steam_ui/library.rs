@@ -4865,8 +4865,7 @@ mod tests {
     enum FixtureArt { Ready, Missing, PendingThenReady }
 
     struct LibraryFixtureCovers {
-        textures: std::collections::HashMap<String, FixtureArt>,
-        texture: egui::load::SizedTexture,
+        textures: std::collections::HashMap<String, (FixtureArt, egui::load::SizedTexture)>,
         waiting_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -4879,14 +4878,14 @@ mod tests {
             use egui::load::{LoadError, TexturePoll};
             use std::sync::atomic::Ordering;
             let url = w::parse_sized(uri).map_or(uri, |(url, ..)| url);
-            match self.textures.get(url).copied() {
-                Some(FixtureArt::PendingThenReady) if !self.waiting_ready.load(Ordering::Relaxed) => {
+            match self.textures.get(url) {
+                Some((FixtureArt::PendingThenReady, _)) if !self.waiting_ready.load(Ordering::Relaxed) => {
                     Ok(TexturePoll::Pending { size: None })
                 }
-                Some(FixtureArt::Ready | FixtureArt::PendingThenReady) => {
-                    Ok(TexturePoll::Ready { texture: self.texture.clone() })
+                Some((FixtureArt::Ready | FixtureArt::PendingThenReady, texture)) => {
+                    Ok(TexturePoll::Ready { texture: texture.clone() })
                 }
-                Some(FixtureArt::Missing) => Err(LoadError::Loading("HTTP 404 fixture".into())),
+                Some((FixtureArt::Missing, _)) => Err(LoadError::Loading("HTTP 404 fixture".into())),
                 None => Err(LoadError::NotSupported),
             }
         }
@@ -4905,11 +4904,13 @@ mod tests {
             egui::TextureOptions::LINEAR,
         );
         let waiting_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sized = egui::load::SizedTexture::from_handle(&texture);
         let textures = cards.iter().flat_map(|&(app, cover, alternate)| [
-            (art::capsule(app), cover), (art::header(app), alternate),
+            (art::capsule(app), (cover, sized.clone())),
+            (art::header(app), (alternate, sized.clone())),
         ]).collect();
         ctx.add_texture_loader(std::sync::Arc::new(LibraryFixtureCovers {
-            textures, texture: egui::load::SizedTexture::from_handle(&texture), waiting_ready: waiting_ready.clone(),
+            textures, waiting_ready: waiting_ready.clone(),
         }));
         (texture, waiting_ready)
     }
@@ -5129,9 +5130,24 @@ mod tests {
         for (jump, target) in [(false, 1), (true, 2)] {
             let ctx = egui::Context::default();
             paint::set_reduced_motion_ctx(&ctx, true);
-            let covers: Vec<_> = model.games.iter()
-                .map(|g| (g.app_id, FixtureArt::Ready, FixtureArt::Missing)).collect();
-            let (texture, _) = install_fixture_covers(&ctx, &covers);
+            // A single shared fixture texture cannot catch an AppId-to-card swap.
+            let covers: Vec<_> = model.games.iter().enumerate().map(|(i, game)| {
+                ctx.load_texture(
+                    format!("Library anonymous portrait {}", game.app_id),
+                    egui::ColorImage::filled([2, 3], Color32::from_rgb(115 + i as u8, 82, 42)),
+                    egui::TextureOptions::LINEAR,
+                )
+            }).collect();
+            let textures = model.games.iter().zip(&covers).flat_map(|(game, cover)| {
+                let texture = egui::load::SizedTexture::from_handle(cover);
+                [
+                    (art::capsule(game.app_id), (FixtureArt::Ready, texture.clone())),
+                    (art::header(game.app_id), (FixtureArt::Missing, texture)),
+                ]
+            }).collect();
+            ctx.add_texture_loader(std::sync::Arc::new(LibraryFixtureCovers {
+                textures, waiting_ready: Default::default(),
+            }));
             let mut bp = BigPicture::default();
             bp.focus.current = Some(model.games[0].focus_id);
             let frame = |bp: &mut BigPicture, time, pointer, rt, press| {
@@ -5158,9 +5174,14 @@ mod tests {
             assert!(action.is_none(), "focus motion must not open the old or new card");
             assert_eq!(bp.focus.current, Some(model.games[target].focus_id));
             for i in [0, target] {
-                assert!(shapes.iter().any(|s| s.texture_id() == texture.id()
-                    && s.visual_bounding_rect().contains(card(i).center())),
-                    "both the old and final owner's portrait must be present");
+                let at_center = shapes.iter()
+                    .filter(|shape| shape.visual_bounding_rect().contains(card(i).center()))
+                    .map(Shape::texture_id);
+                let mut owners = at_center.filter(|id| covers.iter().any(|t| t.id() == *id));
+                let expected = covers[i].id();
+                assert_eq!(owners.next(), Some(expected),
+                    "the old and final focus cards must retain their own AppId portrait");
+                assert!(owners.all(|id| id == expected), "another AppId's portrait covers this card");
             }
             let rims: Vec<_> = shapes.iter().filter_map(|s| match s {
                 Shape::Rect(r) if r.stroke.color == SpPalette::FOCUS_BG
