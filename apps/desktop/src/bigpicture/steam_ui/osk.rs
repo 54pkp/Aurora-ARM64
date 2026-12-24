@@ -61,6 +61,20 @@ fn inline_legend_gutter(width: f32, height: f32, scale: f32, has_legend: bool) -
 fn cap_colors(
     kind: SteamOskKeyKind, focused: bool, touched: bool, colors: &OskSkinColors,
 ) -> (Color32, Color32, Color32, GlyphStyle) {
+    // The host supplies Some(name) only for the Emoji grid, not the
+    // Symbols grid. virtualkeyboard.css gives KeyboardEmojiKey its own
+    // transparent idle surface, gray focus, and later touched override.
+    // Keep other presets, caps and the shared glyph/fallback path intact.
+    if colors.reference_action_label && matches!(kind, SteamOskKeyKind::ExtraCharacter(Some(_))) {
+        let (fill, ink) = if touched {
+            colors.touched_cap()
+        } else if focused {
+            (Color32::from_rgb(0x8b, 0x92, 0x9a), colors.key_focus_text)
+        } else {
+            (Color32::TRANSPARENT, colors.key_text)
+        };
+        return (fill, ink, ink, GlyphStyle::TabFlank);
+    }
     if focused {
         return (colors.key_focused, colors.key_focus_text, colors.key_focus_text, GlyphStyle::TabFlank);
     }
@@ -399,6 +413,51 @@ mod tests {
                 palette(SteamOskKeyKind::Character, false, true, &colors),
                 (colors.key_accent, SpOskPalette::DARK_TEXT, SpOskPalette::DARK_TEXT),
             );
+        }
+    }
+
+    #[test]
+    fn default_emoji_cell_uses_its_own_palette_without_recoloring_symbols_or_shift() {
+        use super::super::super::osk_prefs::OskThemePreset;
+
+        let emoji = SteamOskKeyKind::ExtraCharacter(Some(STEAM_EMOJI_KEYS[0][0].1));
+        let symbol = SteamOskKeyKind::ExtraCharacter(None);
+        let triple = |kind, focused, touched, colors: &OskSkinColors| {
+            let (fill, ink, secondary, _) = cap_colors(kind, focused, touched, colors);
+            (fill, ink, secondary)
+        };
+        let colors = OskSkinColors::default();
+        assert_eq!(
+            triple(emoji, false, false, &colors),
+            (Color32::TRANSPARENT, Color32::WHITE, Color32::WHITE),
+        );
+        assert_eq!(
+            triple(emoji, true, false, &colors),
+            (Color32::from_rgb(0x8b, 0x92, 0x9a), SpOskPalette::DARK_TEXT, SpOskPalette::DARK_TEXT),
+        );
+        for focused in [false, true] {
+            assert_eq!(
+                triple(emoji, focused, true, &colors),
+                (Color32::WHITE, Color32::BLACK, Color32::BLACK),
+            );
+            for touched in [false, true] {
+                assert_eq!(
+                    triple(symbol, focused, touched, &colors),
+                    triple(SteamOskKeyKind::Character, focused, touched, &colors),
+                );
+            }
+        }
+        assert_eq!(
+            triple(SteamOskKeyKind::OneShotShift, false, false, &colors).0,
+            colors.key_oneshot_shift,
+        );
+        for preset in [OskThemePreset::NightShift, OskThemePreset::HighContrast, OskThemePreset::OdinDark] {
+            let colors = OskSkinColors::for_preset(preset);
+            for focused in [false, true] {
+                for touched in [false, true] {
+                    assert_eq!(triple(emoji, focused, touched, &colors), triple(symbol, focused, touched, &colors));
+                }
+            }
         }
     }
 
