@@ -220,6 +220,16 @@ pub(super) fn detail_hero_edge_shade(hero: Rect, native_edge: bool) -> (Rect, Co
     )
 }
 
+// Independent publisher blur uses a small landscape raster. Keep fixture
+// admission under the same limits as the live Steam librarycache path.
+pub(crate) const DETAIL_BLUR_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const DETAIL_BLUR_MAX_WIDTH: u32 = 1024;
+pub(crate) const DETAIL_BLUR_MAX_HEIGHT: u32 = 512;
+
+pub(crate) fn detail_blur_dimensions_allowed(w: u32, h: u32) -> bool {
+    w > h && h > 0 && w <= DETAIL_BLUR_MAX_WIDTH && h <= DETAIL_BLUR_MAX_HEIGHT
+}
+
 /// TC-6 C02: an independent 200% background centered on the sharp Hero's
 /// lower seam. Its position follows the scrolling Hero, not the sticky tabs.
 pub(super) fn detail_blur_reflection_rect(hero: Rect) -> Option<Rect> {

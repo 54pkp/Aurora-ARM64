@@ -1,6 +1,7 @@
 //! Explicit local fixture artwork. No URLs, live asset cache or application loader.
 
 use crate::atlas::TexturePixels;
+use crate::scene::detail_body_paint::{DETAIL_BLUR_MAX_BYTES, detail_blur_dimensions_allowed};
 use egui::{Color32, FontData, TextureId};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -421,6 +422,30 @@ fn detail_blur_path(game: &Game) -> Result<Option<&str>, Box<dyn Error>> {
     Ok(Some(path))
 }
 
+fn verified_detail_blur(
+    game: &Game,
+    entries: &BTreeMap<&str, &Entry>,
+    get: impl FnOnce(&str, usize) -> Result<Vec<u8>, Box<dyn Error>>,
+) -> Result<Option<FixtureTexture>, Box<dyn Error>> {
+    let Some(path) = detail_blur_path(game)? else {
+        return Ok(None);
+    };
+    let sharp = entries.get(game_art_path(game, "hero")?)
+        .filter(|e| e.kind == "game_art").ok_or("Detail Hero is not manifested")?;
+    let blur = entries.get(path)
+        .filter(|e| e.kind == "game_art").ok_or("Detail blur is not manifested")?;
+    // Different names / texture handles do not prove different content.
+    if blur.sha256 == sharp.sha256 {
+        return Err("Detail blur duplicates the sharp Hero bytes".into());
+    }
+    let art = FixtureTexture::from_art(&get(path, DETAIL_BLUR_MAX_BYTES)?, path)?;
+    let [w, h] = art.size();
+    if !detail_blur_dimensions_allowed(w as u32, h as u32) {
+        return Err("Detail blur exceeds live landscape dimensions".into());
+    }
+    Ok(Some(art))
+}
+
 #[derive(Deserialize)]
 struct Entry {
     path: String,
@@ -585,9 +610,10 @@ impl FixtureSet {
                     focused_game.appid
                 ));
             }
-            if let Some(path) = detail_blur_path(detail)? {
-                let bytes = get(path, "game_art", MAX_FILE)?;
-                art.push(FixtureTexture::from_art(&bytes, path)?);
+            if let Some(blur) = verified_detail_blur(detail, &entries, |path, max| {
+                get(path, "game_art", max)
+            })? {
+                art.push(blur);
                 presentation.detail_has_blur = true;
             } else if presentation.detail == Some(BoundDetail::InstalledActivity) {
                 missing_sources.push(format!(
@@ -975,6 +1001,37 @@ mod tests {
             game.assets.insert("hero_blur".into(), other.into());
             assert!(detail_blur_path(&game).is_err(), "{other}");
         }
+    }
+
+    #[test]
+    fn detail_blur_rejects_renamed_sharp_bytes_and_large_or_portrait_rasters() {
+        let hero = "assets/librarycache/553420/hero.jpg";
+        let blur = "assets/librarycache/553420/hero_blur.jpg";
+        let game = Game {
+            appid: 553420,
+            assets: BTreeMap::from([("hero".into(), hero.into()), ("hero_blur".into(), blur.into())]),
+        };
+        let entry = |path: &str, bytes: &[u8]| Entry {
+            path: path.into(),
+            bytes: bytes.len(),
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+            kind: "game_art".into(),
+        };
+        let image = |w, h, color| make_png(w, h, png::ColorType::Rgb, &vec![color; (w * h * 3) as usize]);
+        let sharp_bytes = image(192, 62, 17);
+        let sharp = entry(hero, &sharp_bytes);
+        let check = |bytes: &[u8]| {
+            let manifest = entry(blur, bytes);
+            verified_detail_blur(&game, &BTreeMap::from([(hero, &sharp), (blur, &manifest)]), |path, max| {
+                assert_eq!((path, max), (blur, DETAIL_BLUR_MAX_BYTES));
+                assert_ne!(bytes, sharp_bytes.as_slice(), "alias must not reach decode");
+                Ok(bytes.to_vec())
+            })
+        };
+        assert!(check(&sharp_bytes).is_err());
+        assert!(check(&image(1920, 620, 18)).is_err());
+        assert!(check(&image(62, 192, 18)).is_err());
+        assert_eq!(check(&image(192, 62, 18)).unwrap().unwrap().size(), [192, 62]);
     }
 
     #[test]

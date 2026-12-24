@@ -43,6 +43,8 @@ use super::detail_body_paint::{
     detail_blur_reflection_rect, paint_detail_reflected_body, detail_activity_body_area,
     paint_detail_activity_friends, paint_detail_stock_friends_heading, DetailFriendCard,
     DetailFriendSectionText, STATS_GAP_PX, DETAIL_BODY_WASH_COLUMNS,
+    DETAIL_BLUR_MAX_BYTES, DETAIL_BLUR_MAX_HEIGHT, DETAIL_BLUR_MAX_WIDTH,
+    detail_blur_dimensions_allowed,
 };
 #[cfg(test)]
 use super::detail_body_paint::{DETAIL_PLAY_IDLE_FACE, detail_friend_card_rects, paint_detail_blur_reflection};
@@ -1298,14 +1300,6 @@ fn detail_is_default_hero(app: AppId, uri: &str) -> bool {
     app != 0 && uri.strip_prefix("https://cdn.akamai.steamstatic.com/steam/apps/")
         .or_else(|| uri.strip_prefix("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/"))
         .is_some_and(|path| path == format!("{app}/library_hero.jpg"))
-}
-
-const DETAIL_BLUR_MAX_BYTES: usize = 2 * 1024 * 1024;
-const DETAIL_BLUR_MAX_WIDTH: u32 = 1024;
-const DETAIL_BLUR_MAX_HEIGHT: u32 = 512;
-
-fn detail_blur_dimensions_allowed(w: u32, h: u32) -> bool {
-    w > h && h > 0 && w <= DETAIL_BLUR_MAX_WIDTH && h <= DETAIL_BLUR_MAX_HEIGHT
 }
 
 /// Check the bounded PNG chunk framing before handing bytes to the decoder.
