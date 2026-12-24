@@ -10,8 +10,10 @@ const observers = new Set();
 const previous = new Map();
 class Observer {
   records = [];
+  registrations = new Map();
   constructor(callback) { this.callback = callback; }
-  observe() { observers.add(this); }
+  observe(root, options) { this.registrations.set(root, options); observers.add(this); }
+  deliver() { this.callback(this.takeRecords()); }
   takeRecords() { return this.records.splice(0); }
   disconnect() { observers.delete(this); }
 }
@@ -19,13 +21,35 @@ class Field extends EventTarget {
   ownerDocument = document;
   isConnected = true;
   attrs = new Map([["data-decky-focus", ""]]);
-  type = "text";
   value = "A😀中";
   selectionStart = 1;
   selectionEnd = 3;
   maxLength = -1;
+  get type() { return this.getAttribute("type") ?? "text"; }
+  set type(value) { this.setAttribute("type", value); }
+  get name() { return this.getAttribute("name") ?? ""; }
+  set name(value) { this.setAttribute("name", value); }
   getAttribute(key) { return this.attrs.get(key) ?? null; }
   hasAttribute(key) { return this.attrs.has(key); }
+  recordAttribute(key) {
+    for (const observer of observers) {
+      const registrations = [...observer.registrations].filter(([root, options]) =>
+        (root === this || (root === document.body && options.subtree)) && options.attributeFilter.includes(key));
+      if (!registrations.length) continue;
+      // Overlapping observed targets still generate one record per observer.
+      observer.records.push({type: "attributes", target: this, attributeName: key,
+        oldValue: registrations.some(([, options]) => options.attributeOldValue) ? this.getAttribute(key) : null});
+    }
+  }
+  setAttribute(key, value) {
+    this.recordAttribute(key); // Setting the same value still queues a MutationRecord.
+    this.attrs.set(key, String(value));
+  }
+  removeAttribute(key) {
+    if (!this.hasAttribute(key)) return;
+    this.recordAttribute(key);
+    this.attrs.delete(key);
+  }
   closest(selector) {
     if (this.disabled && selector.includes(":disabled")) return this;
     return [...this.attrs.keys()].some(key => selector.includes("[" + key + "]")) ? this : null;
@@ -176,6 +200,106 @@ test("an outstanding reply cannot edit a hidden, changed or repurposed node", ()
     const results = [];
     finishWebKeyboard({id, value: "new", caret: 3}, value => results.push(value));
     assert.deepEqual(results, [null]);
+  }
+});
+
+// React DOM 19 controlled-input updates temporarily clear name even when
+// both type and value are unchanged and there is no name prop.
+function rewriteControlledInput(field, type) {
+  field.name = "";
+  if (type == null) field.removeAttribute("type");
+  else field.type = type;
+  field.removeAttribute("name");
+}
+
+test("unchanged Store-style renders leave the same OSK request open", () => {
+  for (const type of ["search", "text", undefined]) {
+    const field = new Field();
+    if (type) field.type = type;
+    const id = open(field);
+    const [observer] = observers;
+    for (let tick = 0; tick < 3; tick++) {
+      rewriteControlledInput(field, type);
+      observer.deliver();
+      assert.deepEqual(packets.at(-1), {
+        type: "keyboard", id, value: field.value, secret: false,
+        selectionStart: 1, selectionEnd: 3, maxLength: -1, inputType: type === "search" ? "search" : "text",
+      });
+    }
+    finishWebKeyboard({id, value: "result", caret: 6}, text => { field.value = text; });
+    assert.equal(field.value, "result");
+    assert.equal(field.selectionStart, 6);
+  }
+  assert.equal(packets.filter(packet => packet.cancel).length, 0);
+});
+
+test("a synchronous Done reply accepts the complete no-op batch before observer delivery", () => {
+  const field = Object.assign(new Field(), {type: "search"});
+  const id = open(field);
+  rewriteControlledInput(field, "search");
+  const results = [];
+  finishWebKeyboard({id, value: "query", caret: 5}, text => results.push(text));
+  assert.deepEqual(results, ["query"]);
+  assert.equal(packets.length, 1);
+});
+
+for (const delivery of ["observer", "reply"]) {
+  test(`${delivery}: real state changes still revoke even with controlled-input rewrites`, () => {
+    for (const [label, modify] of [
+      ["changed type", field => { field.type = "text"; }],
+      ["password transit", field => { field.type = "password"; field.type = "search"; }],
+      ["actual name", field => { field.name = "query"; }],
+      ["transient nonempty name", field => { field.name = "account"; field.removeAttribute("name"); }],
+      ["incomplete name pair", field => { field.name = ""; }],
+      ["extra name writes", field => { rewriteControlledInput(field, "search"); }],
+      ["read-only transit", field => { field.setAttribute("readonly", ""); field.removeAttribute("readonly"); }],
+      ["disabled transit", field => { field.setAttribute("disabled", ""); field.removeAttribute("disabled"); }],
+      ["hidden", field => { field.setAttribute("hidden", ""); }],
+      ["changed value", field => { field.value = "external"; }],
+      ["replacement", field => { field.isConnected = false; }],
+      ["same node detached and reinserted", (field, observer) => {
+        observer.records.push({type: "childList", removedNodes: [{contains: node => node === field}]});
+      }],
+    ]) {
+      const field = Object.assign(new Field(), {type: "search"});
+      const id = open(field);
+      const [observer] = observers;
+      rewriteControlledInput(field, "search");
+      modify(field, observer);
+      if (delivery === "observer") {
+        observer.deliver();
+        assert.deepEqual(packets.at(-1), {type: "keyboard", id, cancel: true}, label);
+        finishWebKeyboard({id, value: "late", caret: 4}, () => assert.fail(label));
+      } else {
+        const results = [];
+        finishWebKeyboard({id, value: "late", caret: 4}, value => results.push(value));
+        assert.deepEqual(results, [null], label);
+      }
+    }
+  });
+}
+
+test("old values are recorded only for the eligible editor's type and name", () => {
+  const field = Object.assign(new Field(), {type: "search"});
+  const unrelated = Object.assign(new Field(), {type: "text"});
+  field.setAttribute("value", "previous default");
+  open(field);
+  const [observer] = observers;
+  field.setAttribute("value", "next default");
+  unrelated.type = "password";
+  field.type = "search";
+  assert.deepEqual(observer.takeRecords().map(({attributeName, oldValue}) => [attributeName, oldValue]),
+    [["value", null], ["type", null], ["type", "search"]]);
+});
+
+test("the exemption never applies to an already named or protected input", () => {
+  for (const props of [{name: "query"}, {placeholder: "Access token"}, {type: "url"}]) {
+    const field = Object.assign(new Field(), props);
+    const id = open(field);
+    const [observer] = observers;
+    field.type = field.type;
+    observer.deliver();
+    assert.deepEqual(packets.at(-1), {type: "keyboard", id, cancel: true});
   }
 });
 

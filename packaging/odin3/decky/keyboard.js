@@ -34,14 +34,26 @@ function eligible(node) {
 
 // React can detach and reinsert the same node, or retarget it, before
 // MutationObserver runs. A synchronous reply must also see these changes.
-function invalidated(records, node) {
+function invalidated(records, {node, stableType}) {
+  // React can rewrite the same type and clear/remove an already absent name.
+  // Only a complete empty-name pair is harmless; old values expose retargeting.
+  const stable = stableType !== undefined && node.getAttribute("type") === stableType &&
+    node.getAttribute("name") === null;
+  let nameWrites = 0;
   return records.some(record => {
     if (record.type === "childList") {
       return [...record.removedNodes].some(removed => removed.contains(node));
     }
-    return record.target === node && ["type", "data-decky-focus", "data-decky-secret", "autocomplete",
-      "disabled", "readonly", "name", "id", "maxlength"].includes(record.attributeName);
-  });
+    if (record.target !== node) return false;
+    const {attributeName, oldValue} = record;
+    if (stable && attributeName === "type" && oldValue === stableType) return false;
+    if (stable && attributeName === "name") {
+      nameWrites++;
+      return nameWrites > 2 || oldValue !== (nameWrites === 1 ? null : "");
+    }
+    return ["type", "data-decky-focus", "data-decky-secret", "autocomplete",
+      "disabled", "readonly", "name", "id", "maxlength"].includes(attributeName);
+  }) || nameWrites === 1;
 }
 
 function detach() {
@@ -77,14 +89,18 @@ export function requestWebKeyboard(node) {
   }
 
   const id = ++serial;
+  const typeAttribute = node.getAttribute("type");
+  const stableType = !secret && node instanceof HTMLInputElement && ["text", "search"].includes(node.type) &&
+    (typeAttribute === null || typeAttribute === node.type) && node.getAttribute("name") === null
+    ? typeAttribute : undefined;
   const events = new AbortController();
   const revoke = () => { if (pending?.id === id) cancelWebKeyboard(); };
   const observer = new MutationObserver(records => {
     if (pending?.id !== id) return;
-    if (invalidated(records, node) || !eligible(node) || isSecret(node) !== secret ||
+    if (invalidated(records, pending) || !eligible(node) || isSecret(node) !== secret ||
         (!secret && node.value !== value)) revoke();
   });
-  pending = {id, node, secret, value: secret ? null : value, events, observer};
+  pending = {id, node, secret, stableType, value: secret ? null : value, events, observer};
   try {
     for (const name of ["blur", "aurora-blur", "input", "change"]) {
       node.addEventListener(name, revoke, {signal: events.signal});
@@ -94,6 +110,10 @@ export function requestWebKeyboard(node) {
       attributeFilter: ["type", "disabled", "readonly", "autocomplete", "data-decky-secret", "data-decky-focus",
         "inert", "hidden", "aria-hidden", "aria-disabled", "aria-readonly", "value", "name", "id", "maxlength",
         "aria-label", "placeholder"]});
+    if (stableType !== undefined) {
+      // Old values are needed only for this input's type/name, not other fields or text.
+      observer.observe(node, {attributeOldValue: true, attributeFilter: ["type", "name"]});
+    }
     send({type: "keyboard", id, secret, value, selectionStart, selectionEnd, maxLength,
       inputType: secret ? "password" : node.type === "search" ? "search" : "text"});
     return true;
@@ -106,7 +126,7 @@ export function requestWebKeyboard(node) {
 export function finishWebKeyboard(reply, change) {
   if (!pending || reply?.id !== pending.id) return;
   // Consume before firing any event. A React callback can open a new editor.
-  const stale = invalidated(pending.observer.takeRecords(), pending.node);
+  const stale = invalidated(pending.observer.takeRecords(), pending);
   const {node, secret, value: original} = detach();
   const {value, caret} = reply;
   if ("cancel" in reply || stale || !eligible(node) || isSecret(node) !== secret ||
