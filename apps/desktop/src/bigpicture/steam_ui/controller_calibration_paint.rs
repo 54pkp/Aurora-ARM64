@@ -55,7 +55,7 @@ pub(crate) const CALIBRATION_LEFT_CENTER_OFFSET_CSS: (f32, f32) = (192.0, 111.7)
 #[allow(dead_code)]
 pub(crate) const CALIBRATION_RIGHT_CENTER_OFFSET_CSS: (f32, f32) = (232.3, 111.7);
 #[allow(dead_code)]
-pub(crate) const CALIBRATION_FOOTER_H_CSS: f32 = 41.5;
+pub(crate) const CALIBRATION_FOOTER_H_CSS: f32 = 40.5;
 
 #[allow(dead_code)]
 pub(crate) const CALIBRATION_SLIDER_CARD_Y_CSS: f32 = 312.0;
@@ -189,8 +189,9 @@ fn paint_calibration_header_bar(p: &Painter, view: Rect, header: Rect, title: &s
     );
 }
 
-/// Paint the smooth `#151619 -> #0D0E10` translucent 41.5 CSS footer backdrop across
-/// `x = 135..401 CSS` matching SteamOS `PagedSettingsDialog` footer blur transition.
+/// Paint the smooth `#151619 -> #0D0E10` translucent 40.5 CSS footer backdrop across
+/// `x = 135..401 CSS` with its 1px `rgba(255,255,255,0.05)` top separator hairline,
+/// matching SteamOS `PagedSettingsDialog` footer blur transition.
 fn paint_calibration_footer_backdrop(p: &Painter, view: Rect, s: f32) {
     let ftr = Rect::from_min_max(pos2(view.left(), view.bottom() - CALIBRATION_FOOTER_H_CSS * s), view.max);
     let left_col = Color32::from_rgb(0x15, 0x16, 0x19);
@@ -200,6 +201,8 @@ fn paint_calibration_footer_backdrop(p: &Painter, view: Rect, s: f32) {
     p.rect_filled(Rect::from_min_max(ftr.min, pos2(x_a, ftr.bottom())), CornerRadius::ZERO, left_col);
     paint_h_grad_rect(p, Rect::from_min_max(pos2(x_a, ftr.top()), pos2(x_b, ftr.bottom())), left_col, right_col);
     p.rect_filled(Rect::from_min_max(pos2(x_b, ftr.top()), ftr.max), CornerRadius::ZERO, right_col);
+    let top_line = Rect::from_min_size(ftr.min, vec2(ftr.width(), (0.71 * s).max(0.7)));
+    p.rect_filled(top_line, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(255, 255, 255, 13));
 }
 
 /// Paint a crisp circular face/guide footer badge respecting dynamic `GlyphFamily`.
@@ -211,7 +214,7 @@ fn paint_cal_footer_glyph(
     s: f32,
 ) {
     let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.48;
+    let r = rect.width().min(rect.height()) * 0.435;
     match (family, glyph) {
         (paint::GlyphFamily::SteamDeck, glyphs::SteamGlyph::XboxGuide | glyphs::SteamGlyph::Steam) => {
             let _ = glyphs::paint_home_deck_badge(p, rect, glyphs::SteamGlyph::XboxGuide, s);
@@ -226,7 +229,7 @@ fn paint_cal_footer_glyph(
                 (SpPalette::DANGER, "B")
             };
             p.circle_filled(c, r, fill);
-            paint::line(p, c, Align2::CENTER_CENTER, ch, w::font_bold(13.0 * s), SpPalette::FOCUS_INK, rect.width());
+            paint::line(p, c, Align2::CENTER_CENTER, ch, w::font_bold(12.5 * s), SpPalette::FOCUS_INK, rect.width());
         }
         _ => {
             let style = if family == paint::GlyphFamily::Xbox {
@@ -239,7 +242,7 @@ fn paint_cal_footer_glyph(
     }
 }
 
-/// Paint the shared dynamic `GlyphFamily` prompts inside the `41.5 CSS` footer bar.
+/// Paint the shared dynamic `GlyphFamily` prompts inside the `40.5 CSS` footer bar.
 #[allow(dead_code)]
 pub(crate) fn paint_calibration_footer_prompts(
     p: &Painter,
@@ -255,7 +258,7 @@ pub(crate) fn paint_calibration_footer_prompts(
     let bar = Rect::from_min_max(pos2(view.left(), view.bottom() - bar_h), view.max);
 
     let g_size = 25.0 * s;
-    let cy = bar.top() + 21.0 * s;
+    let cy = bar.top() + 20.5 * s;
     let label_job = |text: &str| {
         let mut job = LayoutJob::default();
         job.append(
@@ -330,38 +333,61 @@ pub(crate) fn paint_stick_deadzone_gauge(
     };
     let pt = |dx_css: f32, dy_css: f32| pos2(cx + sign * dx_css * s, cy + dy_css * s);
 
-    // Outer edge of the partial controller body (from bottom-outer grip up across shoulder & top)
-    let outer_edge: [(f32, f32); 9] = [
-        (-179.0, 82.0),
-        (-168.0, 32.0),
-        (-154.0, -24.0),
-        (-138.0, -72.0),
-        (-116.0, -97.0),
-        (-84.0, -107.0),
-        (-24.0, -109.0),
-        (95.0, -109.0),
-        (210.0, -107.0),
+    // Outer edge of the partial controller body (measured from SteamOS LInputs/RInputs)
+    let outer_edge: [(f32, f32); 13] = [
+        (-183.5, 84.0),
+        (-181.0, 70.0),
+        (-175.3, 45.0),
+        (-167.2, 15.0),
+        (-158.5, -15.0),
+        (-148.5, -45.0),
+        (-138.0, -70.0),
+        (-122.5, -88.0),
+        (-114.0, -100.0),
+        (-97.5, -108.0),
+        (-70.0, -110.2),
+        (95.0, -110.2),
+        (215.0, -110.2),
     ];
-    let body_dark = SpPalette::GREYNEUTRAL_2; // #0E141B
+    let body_dark = Color32::from_rgb(0x0D, 0x13, 0x1B); // exact measured #0D131B interior
 
-    // Build smooth vertically + horizontally fading dark controller body fill (7 horizontal bands).
-    let rows_y: [(f32, u8); 7] = [
-        (-107.0, 230),
-        (-78.0, 240),
-        (-28.0, 235),
-        (18.0, 200),
-        (48.0, 115),
-        (68.0, 35),
-        (84.0, 0),
+    // Smooth vertically + horizontally fading dark controller body fill (matches full dark
+    // interior down to dy=+45, smooth vertical fade dy=+45..+94, and horizontal fade dx=+100..+232).
+    let rows_y: [(f32, u8); 9] = [
+        (-110.0, 255),
+        (-96.0, 255),
+        (-70.0, 255),
+        (-15.0, 255),
+        (45.0, 245),
+        (60.0, 185),
+        (72.0, 115),
+        (84.0, 38),
+        (94.0, 0),
     ];
     let left_x_at_y = |y: f32| -> f32 {
-        if y <= -97.0 { -116.0 + (-97.0 - y) * 3.2 }
-        else if y <= -72.0 { -138.0 + (-72.0 - y) * (22.0 / 25.0) }
-        else { -138.0 - (y + 72.0) * (41.0 / 154.0) }
+        if y <= -100.0 {
+            -97.5 + (y + 108.0) * (-16.5 / 8.0)
+        } else if y <= -88.0 {
+            -114.0 + (y + 100.0) * (-8.5 / 12.0)
+        } else if y <= -70.0 {
+            -122.5 + (y + 88.0) * (-15.5 / 18.0)
+        } else if y <= 15.0 {
+            -138.0 + (y + 70.0) * (-29.2 / 85.0)
+        } else {
+            -167.2 + (y - 15.0) * (-18.8 / 79.0)
+        }
     };
     let mut body_mesh = Mesh::default();
-    let cols_x: [(f32, f32); 5] = [(0.0, 1.0), (0.34, 1.0), (0.64, 0.88), (0.82, 0.40), (1.0, 0.0)];
-    let right_x_far = 205.0_f32;
+    let cols_x: [(f32, f32); 7] = [
+        (0.0, 1.0),
+        (0.36, 1.0),
+        (0.62, 0.96),
+        (0.74, 0.72),
+        (0.84, 0.36),
+        (0.93, 0.08),
+        (1.0, 0.0),
+    ];
+    let right_x_far = 232.0_f32;
     for &(y_css, row_a) in &rows_y {
         let lx = left_x_at_y(y_css);
         for &(t, col_a) in &cols_x {
@@ -383,19 +409,20 @@ pub(crate) fn paint_stick_deadzone_gauge(
     }
     p.add(Shape::mesh(body_mesh));
 
-    // Crisp fading controller wireframe contours (`#565E68` outer, softer inside)
-    let wire_main = Stroke::new((1.5 * s).clamp(1.0, 2.4), Color32::from_rgba_unmultiplied(0x5E, 0x67, 0x71, 185));
-    let wire_mid = Stroke::new((1.2 * s).clamp(1.0, 2.0), Color32::from_rgba_unmultiplied(0x56, 0x5E, 0x68, 135));
-    let wire_soft = Stroke::new((1.1 * s).clamp(1.0, 1.8), Color32::from_rgba_unmultiplied(0x56, 0x5E, 0x68, 85));
+    // Crisp fading controller wireframe contours (`#5E6771` outer, softer inside)
+    let wire_main = Stroke::new((1.6 * s).clamp(1.0, 2.5), Color32::from_rgba_unmultiplied(0x6B, 0x74, 0x7E, 210));
+    let wire_mid = Stroke::new((1.3 * s).clamp(1.0, 2.1), Color32::from_rgba_unmultiplied(0x5E, 0x67, 0x71, 155));
+    let wire_soft = Stroke::new((1.15 * s).clamp(1.0, 1.9), Color32::from_rgba_unmultiplied(0x56, 0x5E, 0x68, 95));
 
     // Top shoulder bumper & main outer curve
     let contour_pts: Vec<Pos2> = outer_edge.iter().map(|&(dx, dy)| pt(dx, dy)).collect();
     p.add(Shape::line(contour_pts, wire_main));
     let bumper_pts = vec![
         pt(-126.0, -84.0),
-        pt(-108.0, -104.0),
-        pt(-72.0, -112.0),
-        pt(-40.0, -110.0),
+        pt(-108.0, -104.5),
+        pt(-80.0, -111.6),
+        pt(-60.0, -111.6),
+        pt(-40.0, -110.2),
     ];
     p.add(Shape::line(bumper_pts, wire_mid));
 
@@ -403,52 +430,55 @@ pub(crate) fn paint_stick_deadzone_gauge(
     // and opposite analog stick concentric rings).
     match side {
         StickCalibrationSide::Left => {
-            let dp = pt(-107.2, -42.2);
-            let arm = 34.0 * s;
-            let thick = 12.5 * s;
+            let dp = pt(-109.7, -37.0);
+            let arm = 32.4 * s;
+            let thick = 11.5 * s;
             let r_c = primitives::corner_radius(3.0 * s);
             p.rect_stroke(Rect::from_center_size(dp, vec2(arm * 2.0, thick * 2.0)), r_c, wire_mid, StrokeKind::Inside);
             p.rect_stroke(Rect::from_center_size(dp, vec2(thick * 2.0, arm * 2.0)), r_c, wire_mid, StrokeKind::Inside);
-            p.circle_stroke(pt(79.8, -38.7), 21.5 * s, wire_mid);
-            p.circle_stroke(pt(81.5, -76.7), 3.2 * s, wire_mid);
-            let menu_pill = Rect::from_center_size(pt(181.2, -76.7), vec2(36.6 * s, 15.0 * s));
-            p.rect_stroke(menu_pill, primitives::corner_radius(7.5 * s), wire_mid, StrokeKind::Inside);
-            let opp = pt(154.1, 9.6);
-            p.circle_stroke(opp, 34.0 * s, wire_mid);
+            p.circle_stroke(pt(88.9, -40.9), 21.0 * s, wire_mid);
+            p.circle_stroke(pt(81.5, -76.8), 3.1 * s, wire_mid);
+            let menu_pill = Rect::from_center_size(pt(181.1, -76.8), vec2(38.0 * s, 14.8 * s));
+            p.rect_stroke(menu_pill, primitives::corner_radius(7.4 * s), wire_mid, StrokeKind::Inside);
+            let opp = pt(156.8, 10.6);
+            p.circle_stroke(opp, 45.4 * s, wire_soft);
+            p.circle_stroke(opp, 33.5 * s, wire_mid);
             p.circle_stroke(opp, 24.0 * s, wire_soft);
         }
         StickCalibrationSide::Right => {
-            let fr = 16.5 * s;
-            for &(dx, dy) in &[(-98.0, -70.0), (-132.0, -38.0), (-98.0, -6.0), (-64.0, -38.0)] {
+            let fr = 16.0 * s;
+            for &(dx, dy) in &[(-99.1, -65.7), (-129.6, -35.2), (-99.1, -4.7), (-68.6, -35.2)] {
                 p.circle_stroke(pt(dx, dy), fr, wire_mid);
             }
-            p.circle_stroke(pt(79.8, -38.7), 21.5 * s, wire_mid);
-            p.circle_stroke(pt(81.5, -76.7), 3.2 * s, wire_mid);
-            let view_pill = Rect::from_center_size(pt(181.2, -76.7), vec2(36.6 * s, 15.0 * s));
-            p.rect_stroke(view_pill, primitives::corner_radius(7.5 * s), wire_mid, StrokeKind::Inside);
-            let opp = pt(154.1, 9.6);
-            p.circle_stroke(opp, 34.0 * s, wire_mid);
+            p.circle_stroke(pt(89.0, -40.9), 21.0 * s, wire_mid);
+            p.circle_stroke(pt(81.9, -76.8), 3.1 * s, wire_mid);
+            let view_pill = Rect::from_center_size(pt(181.2, -76.4), vec2(37.3 * s, 15.5 * s));
+            p.rect_stroke(view_pill, primitives::corner_radius(7.7 * s), wire_mid, StrokeKind::Inside);
+            let opp = pt(155.2, 10.6);
+            p.circle_stroke(opp, 45.4 * s, wire_soft);
+            p.circle_stroke(opp, 33.5 * s, wire_mid);
             p.circle_stroke(opp, 24.0 * s, wire_soft);
         }
     }
 
-    // Outer full-range ring (`R = 91.5 CSS`, fill `#3A404C`, `2px #5E6771` border)
-    let outer_sw = (1.6 * s).clamp(1.5, 2.8);
+    // Outer full-range ring (`R = 91.5 CSS`, fill `#3A404C`, `2.55 CSS / 3.6px #5E6771` border at r=126..129px)
+    let outer_sw = (2.55 * s).clamp(1.8, 3.8);
     p.circle_filled(gauge.center, gauge.outer_radius, CALIBRATION_OUTER_FILL);
     p.circle_stroke(
         gauge.center,
-        (gauge.outer_radius - outer_sw * 0.65).max(1.0),
+        (gauge.outer_radius - 1.7 * s).max(1.0),
         Stroke::new(outer_sw, CALIBRATION_OUTER_STROKE),
     );
 
-    // Inner deadzone ring (`R = 28.9 CSS` at `10000`, fill `#577889`, `#606E7A` edge)
+    // Inner deadzone ring (`R = 28.9 CSS` at `10000`, fill `#577889`, `2.0 CSS #626B76` edge at r=38..40px)
     let inner_r = gauge.inner_radius(deadzone_raw);
     if inner_r > 0.5 {
+        let inner_sw = (2.0 * s).clamp(1.5, 3.0);
         p.circle_filled(gauge.center, inner_r, CALIBRATION_INNER_FILL);
         p.circle_stroke(
             gauge.center,
-            (inner_r - 1.0 * s).max(0.5),
-            Stroke::new((1.6 * s).clamp(1.2, 2.6), CALIBRATION_INNER_STROKE),
+            (inner_r - 1.5 * s).max(0.5),
+            Stroke::new(inner_sw, Color32::from_rgb(0x62, 0x6B, 0x76)),
         );
     }
 
@@ -505,7 +535,7 @@ pub(crate) fn paint_calibration_slider_card(
     );
     paint::line(
         p,
-        pos2(inner_right, card.top() + pad - 1.2 * s),
+        pos2(inner_right, card.top() + pad + 0.5 * s),
         Align2::RIGHT_TOP,
         &readout,
         w::font(16.0 * s),
@@ -546,11 +576,11 @@ pub(crate) fn paint_calibration_slider_card(
     p.circle_filled(thumb_center, thumb_r + 0.6 * s, SpPalette::SHADOW_SUBTLE);
     p.circle_filled(thumb_center, thumb_r, SpPalette::FOCUS_BG);
 
-    // Description text (`12/16 CSS #B8BCBF` at `y = card.top + 72 CSS`)
+    // Description text (`12/16 CSS #B8BCBF` at `y = card.top + 71.25 CSS`, lands on exact golden y=547..563px)
     if !description.is_empty() {
         paint::line(
             p,
-            pos2(inner_left, card.top() + 72.0 * s),
+            pos2(inner_left, card.top() + 71.25 * s),
             Align2::LEFT_TOP,
             description,
             w::font(12.0 * s),
@@ -687,12 +717,13 @@ pub(crate) fn paint_calibration_page(
         }
         let ink = if active { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_12 };
         let label_x = row.left() + if active { 30.0 * s } else { 32.5 * s };
+        let tab_font = if active { w::font(17.4 * s) } else { w::font(16.0 * s) };
         paint::line(
             &p,
             pos2(label_x, row.center().y - 1.4 * s),
             Align2::LEFT_CENTER,
             label,
-            w::font(16.0 * s),
+            tab_font,
             ink,
             (row.right() - label_x - 16.0 * s).max(1.0),
         );
@@ -1414,7 +1445,7 @@ mod tests {
         defs.families.insert(FontFamily::Name("semibold".into()), build_family("inter-med", "cjk-med"));
         defs.families.insert(FontFamily::Name("bold".into()), build_family("inter-bold", "cjk-bold"));
 
-        let desc = "调整摇杆死区以修复无法准确回中的摇杆的“漂移”问题。若想针对每款游戏单独覆盖此死区偏好设置，请在对应游戏的 Steam 输入配置摇杆设置中，更改“死区来源”下拉菜单中的设置。";
+        let desc = "调整摇杆死区以修复无法准确回中的摇杆的“漂移”问题。 若想针对每款游戏单独覆盖此死区偏好设置，请在对应游戏的 Steam 输入配置摇杆设置中，更改“死区来源”下拉菜单中的设置。";
         for (name, side, slider_title) in [
             ("tb1d3.controller.cal.linputs", StickCalibrationSide::Left, "左摇杆死区"),
             ("tb1d3.controller.cal.rinputs", StickCalibrationSide::Right, "右摇杆死区"),
