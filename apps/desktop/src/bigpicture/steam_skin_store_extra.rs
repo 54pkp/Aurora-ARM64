@@ -658,7 +658,7 @@ impl MarketFeeGate {
         if Self::for_quote(restricted, allowed, in_flight, state.market_fee_rules(app, name), item_fee)
             != (Self::Missing { retry: true }) { return None; }
         Some(client::Command::MarketPrice { app_id: app, hash_name: name.to_owned(), currency,
-            country: state.country.clone(), full: true })
+            country: state.country.clone(), full: true, retry_web: true })
     }
 }
 
@@ -1440,7 +1440,7 @@ mod tests {
         state.country = "CN".to_owned();
         let retry = |owner, restricted, flight| MarketFeeGate::retry_quote(&state, owner, 7, "fixture", None, restricted, flight);
         assert!(matches!(retry(19, false, false), Some(client::Command::MarketPrice {
-            app_id: 7, hash_name, currency: 23, country, full: true
+            app_id: 7, hash_name, currency: 23, country, full: true, retry_web: true
         }) if hash_name == "fixture" && country == "CN"));
         for (owner, restricted, flight) in [(20,false,false),(19,true,false),(19,false,true)] {
             assert!(retry(owner, restricted, flight).is_none());

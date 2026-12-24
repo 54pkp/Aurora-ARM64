@@ -4489,7 +4489,7 @@ async fn online(
                 }
                 Some(Command::LoadInventory { steam_id, app_id, context_id, language }) => st.load_inventory(steam_id, app_id, context_id, language, sink),
                 Some(Command::LoadInventoryApps { steam_id }) => st.load_inventory_apps(steam_id, sink),
-                Some(Command::MarketPrice { app_id, hash_name, currency, country, full }) => st.market_price(app_id, hash_name, currency, country, full),
+                Some(Command::MarketPrice { app_id, hash_name, currency, country, full, retry_web }) => st.market_price(app_id, hash_name, currency, country, full, retry_web),
                 Some(Command::SellItem { ticket: _, currency: _, app_id, context_id, asset_id, amount, receive }) => st.sell_item(app_id, context_id, asset_id, amount, receive, sink),
                 Some(Command::LoadMyListings) => st.my_listings(sink),
                 Some(Command::LoadMarketHistory) => st.market_history(sink),
@@ -7047,7 +7047,7 @@ impl Online {
         });
     }
 
-    fn market_price(&mut self, app_id: AppId, hash_name: String, currency: i32, country: String, full: bool) {
+    fn market_price(&mut self, app_id: AppId, hash_name: String, currency: i32, country: String, full: bool, retry_web: bool) {
         let Some(scope) = &self.quote_events else { return };
         if self.link != Link::Online || self.wallet_currency != Some(currency) {
             return;
@@ -7062,7 +7062,7 @@ impl Online {
             let hash = &hash_name;
             let country_code = &country;
             let result = crate::market::one_market_price_attempt(
-                &cache, web, full,
+                &cache, web, full, retry_web,
                 || async { crate::market::web(&conn, me, &refresh, &cache).await },
                 |web| async move {
                     crate::market::price(web.as_deref(), app_id, hash, currency, country_code, full).await

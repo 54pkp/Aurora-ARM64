@@ -743,7 +743,7 @@ impl Inventory {
                 self.should_fetch_full_price(&key, view)
             };
             if fetch {
-                ctx.send(Command::MarketPrice { app_id: app, hash_name: item.market_hash_name.clone(), currency, country: ctx.state.country.clone(), full: true });
+                ctx.send(Command::MarketPrice { app_id: app, hash_name: item.market_hash_name.clone(), currency, country: ctx.state.country.clone(), full: true, retry_web: requested });
             }
         }
         let gate = sale_fee_gate(ctx.state, ctx.state.steam_id, &key, item.market_fee, self.full_in_flight.contains(&key), None);
@@ -1705,7 +1705,7 @@ mod write_tests {
         let retry = inv.strip_sale(&state, 7).unwrap();
         assert_eq!(retry.kind, StripSaleKind::Retry);
         assert!(matches!(inv.activate_strip_sale(&state, retry), Some(Command::MarketPrice {
-            app_id: 440, currency: 23, full: true, country, hash_name }) if country == "JP" && hash_name == key.1));
+            app_id: 440, currency: 23, full: true, retry_web: true, country, hash_name }) if country == "JP" && hash_name == key.1));
         assert!(inv.activate_strip_sale(&state, retry).is_none());
         assert!(inv.sell.is_none() && inv.pending_sell.is_none());
         inv.full_in_flight.remove(&key); // simulate the full price receipt
@@ -1736,20 +1736,20 @@ mod write_tests {
         assert!(take_fee_retry(false, &state, 7, &key, None, None, &mut pending).is_none());
         assert!(take_fee_retry(true, &state, 8, &key, None, None, &mut pending).is_none());
         assert!(matches!(take_fee_retry(true, &state, 7, &key, None, None, &mut pending),
-            Some(Command::MarketPrice { app_id: 12, hash_name, currency: 23, country, full: true })
+            Some(Command::MarketPrice { app_id: 12, hash_name, currency: 23, country, full: true, retry_web: true })
                 if hash_name == key.1 && country == "JP"));
         assert!(take_fee_retry(true, &state, 7, &key, None, None, &mut pending).is_none());
         assert_eq!(sale_fee_gate(&state, 7, &key, None, true, None), MarketFeeGate::Missing { retry: false });
         pending.remove(&key); // the host's matching full MarketPrice receipt
         state.market_prices.insert(key.clone(), Err("synthetic transient read error".into()));
         assert!(matches!(take_fee_retry(true, &state, 7, &key, None, None, &mut pending),
-            Some(Command::MarketPrice { full: true, .. })));
+            Some(Command::MarketPrice { full: true, retry_web: true, .. })));
         pending.remove(&key);
         // A good item override cannot conceal a corrupted base-currency quote.
         let broken = fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default: f64::NAN };
         state.market_prices.insert(key.clone(), Ok(MarketPrice { currency: 23, fee_rules: Some(broken), ..Default::default() }));
         assert_eq!(sale_fee_gate(&state, 7, &key, Some(0.1), false, None), MarketFeeGate::Missing { retry: true });
-        assert!(matches!(take_fee_retry(true, &state, 7, &key, Some(0.1), None, &mut pending), Some(Command::MarketPrice { full: true, .. })));
+        assert!(matches!(take_fee_retry(true, &state, 7, &key, Some(0.1), None, &mut pending), Some(Command::MarketPrice { full: true, retry_web: true, .. })));
         pending.remove(&key);
         state.market_prices.insert(key.clone(), Err("Community Market is not available in your region".into()));
         assert_eq!(sale_fee_gate(&state, 7, &key, None, false, None), MarketFeeGate::Restricted);

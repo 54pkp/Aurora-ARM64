@@ -619,7 +619,7 @@ impl Extension for Inventory {
                 let now = ui.input(|i| i.time);
                 if now >= self.next_price_at {
                     if let Some((a, h)) = self.price_queue.pop_front() {
-                        ctx.send(Command::MarketPrice { app_id: a, hash_name: h, currency, country: ctx.state.country.clone(), full: false });
+                        ctx.send(Command::MarketPrice { app_id: a, hash_name: h, currency, country: ctx.state.country.clone(), full: false, retry_web: false });
                         self.next_price_at = now + 3.2;
                     }
                 }

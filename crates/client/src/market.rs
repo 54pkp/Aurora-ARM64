@@ -33,7 +33,13 @@ pub struct WebCacheInner {
     state: std::sync::Mutex<WebCacheState>,
 }
 #[derive(Default)]
-struct WebCacheState { retired: bool, cached: Option<(Arc<Web>, Instant)> }
+struct WebCacheState {
+    retired: bool,
+    cached: Option<(Arc<Web>, Instant)>,
+    // A rejected full quote marks the exact cached generation; a Weak does
+    // not keep credentials alive if another request renews or ends the session.
+    retry_after_quote: Option<std::sync::Weak<Web>>,
+}
 pub type WebCache = Arc<WebCacheInner>;
 
 /// A login/connection owns the cache. Detached workers receive only its revocable handle.
@@ -48,6 +54,7 @@ impl Drop for OwnedWebCache {
         let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         s.retired = true;
         s.cached = None;
+        s.retry_after_quote = None;
     }
 }
 
@@ -60,15 +67,31 @@ fn cached_web_valid(w: &Web, me: SteamId, elapsed: Duration) -> bool {
 
 /// Drop the cached web session so the next call generates a fresh access token.
 pub async fn invalidate_web(cache: &WebCache) {
-    cache.state.lock().unwrap_or_else(|e| e.into_inner()).cached = None;
+    let mut slot = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+    slot.cached = None;
+    slot.retry_after_quote = None;
 }
 
-// A rejected quote may retire only the session it actually used. Another
-// request may already have acquired a newer Web while this one was in flight.
-fn invalidate_quoted_web(cache: &WebCache, used: &Arc<Web>) {
+// Failed quote observation is not permission to retire a shared Web cache.
+// A later explicit native Retry can consume the marker only while it matches
+// the exact active generation. Never retain the cookie jar via the marker.
+fn mark_web_for_quote_retry(cache: &WebCache, used: &Arc<Web>) {
     let mut slot = cache.state.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.cached.as_ref().is_some_and(|(current, _)| Arc::ptr_eq(current, used)) {
+    if !slot.retired && slot.cached.as_ref().is_some_and(|(current, _)| Arc::ptr_eq(current, used)) {
+        slot.retry_after_quote = Some(Arc::downgrade(used));
+    }
+}
+
+fn retire_web_for_quote_retry(cache: &WebCache, used: &Arc<Web>) -> bool {
+    let mut slot = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+    if !slot.retired && slot.cached.as_ref().is_some_and(|(current, _)| Arc::ptr_eq(current, used))
+        && slot.retry_after_quote.as_ref().is_some_and(|marked| marked.ptr_eq(&Arc::downgrade(used)))
+    {
         slot.cached = None;
+        slot.retry_after_quote = None;
+        true
+    } else {
+        false
     }
 }
 
@@ -78,7 +101,7 @@ fn invalidate_quoted_web(cache: &WebCache, used: &Arc<Web>) {
 // from a second Web session while retaining the first one's buyer prices.
 pub(crate) async fn one_market_price_attempt<R, RFut, Q, QFut>(
     cache: &WebCache, initial: Result<Arc<Web>, String>, full: bool,
-    retry_web: R, fetch_quote: Q,
+    explicit_retry: bool, retry_web: R, fetch_quote: Q,
 ) -> Result<model::MarketPrice, String>
 where
     R: FnOnce() -> RFut,
@@ -86,22 +109,21 @@ where
     Q: FnOnce(Option<Arc<Web>>) -> QFut,
     QFut: std::future::Future<Output = Result<model::MarketPrice, String>>,
 {
-    let web = if full && initial.is_err() {
-        retry_web().await.ok()
-    } else {
-        initial.ok()
-    };
+    // An automatic full read never consumes the failure marker. When the
+    // Web has already been renewed, the marker cannot retire its replacement.
+    let renew = full && (initial.is_err() || (explicit_retry
+        && initial.as_ref().is_ok_and(|used| retire_web_for_quote_retry(cache, used))));
+    let web = if renew { retry_web().await.ok() } else { initial.ok() };
     let result = fetch_quote(web.clone()).await;
-    // Let the next deliberately requested full preview obtain a fresh Web if
-    // this attempt could not establish fees. Preserve price/rate-limit results
-    // intact, and never disturb a newer or retired cache generation.
+    // Mark a failed current generation for an explicit Retry, but do not
+    // invalidate the cache during this quote or an automatic read.
     let refresh_next = full && match &result {
         Ok(q) => q.fee_rules.is_none(),
         Err(e) => !e.contains("Steam is limiting price requests")
             && !e.contains("Nobody is selling"),
     };
     if refresh_next && let Some(used) = &web {
-        invalidate_quoted_web(cache, used);
+        mark_web_for_quote_retry(cache, used);
     }
     result
 }
@@ -113,12 +135,14 @@ pub async fn web(conn: &Connection, me: SteamId, refresh: &str, cache: &WebCache
         let mut slot = cache.state.lock().unwrap_or_else(|e| e.into_inner());
         if slot.retired || me == 0 || refresh.is_empty() {
             slot.cached = None;
+            slot.retry_after_quote = None;
             return Err("Steam web session unavailable".into());
         }
         if let Some((w, at)) = &slot.cached {
             if cached_web_valid(w, me, at.elapsed()) { return Ok(w.clone()); }
         }
         slot.cached = None;
+        slot.retry_after_quote = None;
     }
     let req = CAuthenticationAccessTokenGenerateForAppRequest { refresh_token: Some(refresh.to_string()), steamid: Some(me), ..Default::default() };
     let r: CAuthenticationAccessTokenGenerateForAppResponse =
@@ -143,6 +167,7 @@ pub async fn web(conn: &Connection, me: SteamId, refresh: &str, cache: &WebCache
     let mut slot = cache.state.lock().unwrap_or_else(|e| e.into_inner());
     if slot.retired { return Err("Steam web session changed".into()); }
     slot.cached = Some((w.clone(), Instant::now()));
+    slot.retry_after_quote = None;
     Ok(w)
 }
 
@@ -2689,7 +2714,7 @@ mod tests {
         let quote_count = &quotes;
         let old_ref = &old;
         let result = super::one_market_price_attempt(
-            &cache, Ok(old.clone()), true,
+            &cache, Ok(old.clone()), true, false,
             || async {
                 acquisitions.set(acquisitions.get() + 1);
                 Ok(n0708_fixture_web())
@@ -2704,19 +2729,43 @@ mod tests {
         assert_eq!(quotes.get(), 1);
         assert_eq!(result.lowest_sell, Some(101));
         assert!(result.fee_rules.is_none());
-        assert!(cache.state.lock().unwrap().cached.is_none());
+        {
+            let slot = cache.state.lock().unwrap();
+            assert!(std::sync::Arc::ptr_eq(&slot.cached.as_ref().unwrap().0, &old));
+            assert!(slot.retry_after_quote.as_ref().unwrap().ptr_eq(&std::sync::Arc::downgrade(&old)));
+        }
 
-        // Only an independent next UI Retry is allowed to obtain a fresh
-        // context and quote. Never paste new fees into the old buyer prices.
+        // Painting/selecting another item and doing its automatic full
+        // read does not retire the marked Web or retry the previous quote.
+        let automatic = super::one_market_price_attempt(
+            &cache, Ok(old.clone()), true, false,
+            || async {
+                acquisitions.set(acquisitions.get() + 1);
+                Err("automatic read must not renew".into())
+            },
+            |seen| async move {
+                quote_count.set(quote_count.get() + 1);
+                assert!(std::sync::Arc::ptr_eq(seen.as_ref().unwrap(), old_ref));
+                Ok(model::MarketPrice { currency: 23, lowest_sell: Some(150), ..Default::default() })
+            },
+        ).await.unwrap();
+        assert_eq!((acquisitions.get(), quotes.get()), (0, 2));
+        assert!(automatic.fee_rules.is_none());
+        assert!(std::sync::Arc::ptr_eq(&cache.state.lock().unwrap().cached.as_ref().unwrap().0, &old));
+
+        // Only an independent explicit UI Retry may consume the marker before
+        // one quote. No part of the old buyer price survives in the new result.
         let fresh = n0708_fixture_web();
-        cache.state.lock().unwrap().cached = Some((fresh.clone(), std::time::Instant::now()));
         let rules = model::fees::Rules::default();
         let fresh_ref = &fresh;
         let next = super::one_market_price_attempt(
-            &cache, Ok(fresh.clone()), true,
+            &cache, Ok(old.clone()), true, true,
             || async {
                 acquisitions.set(acquisitions.get() + 1);
-                Err("unexpected acquisition".into())
+                let mut slot = cache.state.lock().unwrap();
+                assert!(slot.cached.is_none() && slot.retry_after_quote.is_none());
+                slot.cached = Some((fresh.clone(), std::time::Instant::now()));
+                Ok(fresh.clone())
             },
             |seen| async move {
                 quote_count.set(quote_count.get() + 1);
@@ -2724,7 +2773,7 @@ mod tests {
                 Ok(model::MarketPrice { currency: 23, lowest_sell: Some(205), fee_rules: Some(rules), ..Default::default() })
             },
         ).await.unwrap();
-        assert_eq!((acquisitions.get(), quotes.get()), (0, 2));
+        assert_eq!((acquisitions.get(), quotes.get()), (1, 3));
         assert_eq!(next.lowest_sell, Some(205));
         assert_eq!(next.fee_rules, Some(rules));
         assert!(result.fee_rules.is_none());
@@ -2744,7 +2793,7 @@ mod tests {
         let newer_ref = &newer;
         let cache_ref = &cache;
         let result = super::one_market_price_attempt(
-            &cache, Err("synthetic acquisition failed".into()), true,
+            &cache, Err("synthetic acquisition failed".into()), true, false,
             || async {
                 acquisitions.set(acquisitions.get() + 1);
                 cache.state.lock().unwrap().cached = Some((acquired.clone(), std::time::Instant::now()));
@@ -2760,11 +2809,16 @@ mod tests {
         ).await.unwrap();
         assert!(result.fee_rules.is_none());
         assert_eq!((acquisitions.get(), quotes.get()), (1, 1));
-        assert!(std::sync::Arc::ptr_eq(&cache.state.lock().unwrap().cached.as_ref().unwrap().0, &newer));
-
-        // Rate limiting is not a request to refresh or replay the quote.
+        {
+            let slot = cache.state.lock().unwrap();
+            assert!(std::sync::Arc::ptr_eq(&slot.cached.as_ref().unwrap().0, &newer));
+            assert!(slot.retry_after_quote.is_none());
+        }
+        // Defense in depth: even a stale old marker cannot retire a newer
+        // generation when a user clicks Retry. Rate limiting creates no marker.
+        cache.state.lock().unwrap().retry_after_quote = Some(std::sync::Arc::downgrade(&acquired));
         let limited = super::one_market_price_attempt(
-            &cache, Ok(newer.clone()), true,
+            &cache, Ok(newer.clone()), true, true,
             || async {
                 acquisitions.set(acquisitions.get() + 1);
                 Err("unexpected acquisition".into())
@@ -2779,21 +2833,26 @@ mod tests {
         assert_eq!((acquisitions.get(), quotes.get()), (1, 2));
         assert!(std::sync::Arc::ptr_eq(&cache.state.lock().unwrap().cached.as_ref().unwrap().0, &newer));
 
+        // An accidental Retry bit on a non-full public read cannot consume
+        // even a current mark.
+        super::mark_web_for_quote_retry(&cache, &newer);
         let public = super::one_market_price_attempt(
-            &cache, Err("synthetic signed-out request".into()), false,
+            &cache, Ok(newer.clone()), false, true,
             || async {
                 acquisitions.set(acquisitions.get() + 1);
                 Err("unexpected acquisition".into())
             },
             |seen| async move {
                 quote_count.set(quote_count.get() + 1);
-                assert!(seen.is_none());
+                assert!(std::sync::Arc::ptr_eq(seen.as_ref().unwrap(), newer_ref));
                 Ok(model::MarketPrice { currency: 23, ..Default::default() })
             },
         ).await.unwrap();
         assert!(public.fee_rules.is_none());
         assert_eq!((acquisitions.get(), quotes.get()), (1, 3));
-        assert!(std::sync::Arc::ptr_eq(&cache.state.lock().unwrap().cached.as_ref().unwrap().0, &newer));
+        let slot = cache.state.lock().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&slot.cached.as_ref().unwrap().0, &newer));
+        assert!(slot.retry_after_quote.as_ref().unwrap().ptr_eq(&std::sync::Arc::downgrade(&newer)));
     }
 
     #[test]
@@ -3551,9 +3610,14 @@ var g_strInventoryLoadURL = "x";</script>"#;
         assert_eq!(quote(115, Some(1), None, Some(&r)).unwrap().total_fee, 15);
         let cache = super::OwnedWebCache::default();
         let worker = cache.0.clone();
+        let quote_web = n0708_fixture_web();
+        worker.state.lock().unwrap().cached = Some((quote_web.clone(), std::time::Instant::now()));
+        super::mark_web_for_quote_retry(&worker, &quote_web);
         drop(cache);
+        assert!(!super::retire_web_for_quote_retry(&worker, &quote_web));
+        super::mark_web_for_quote_retry(&worker, &quote_web);
         let state = worker.state.lock().unwrap();
-        assert!(state.retired && state.cached.is_none());
+        assert!(state.retired && state.cached.is_none() && state.retry_after_quote.is_none());
     }
 
     #[test]

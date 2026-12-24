@@ -59,7 +59,7 @@ fn main() {
                 }
                 // Read-only market checks: one price, your listings.
                 if let Some(i) = inv.items.iter().filter(|i| i.marketable).nth(3) {
-                    c.send(Command::MarketPrice { app_id: inv.app_id, hash_name: i.market_hash_name.clone(), currency: 37, country: "KZ".into(), full: true });
+                    c.send(Command::MarketPrice { app_id: inv.app_id, hash_name: i.market_hash_name.clone(), currency: 37, country: "KZ".into(), full: true, retry_web: false });
                 }
                 c.send(Command::LoadMyListings);
             }

@@ -272,7 +272,8 @@ pub enum Command {
     LoadInventoryApps { steam_id: SteamId },
     /// Community Market price of an item in your wallet currency. `full` also
     /// reads the order book (highest buy order, cheapest listing in cents).
-    MarketPrice { app_id: AppId, hash_name: String, currency: i32, country: String, full: bool },
+    /// retry_web is only set by an explicit native Retry activation.
+    MarketPrice { app_id: AppId, hash_name: String, currency: i32, country: String, full: bool, retry_web: bool },
     /// List an item on the Community Market. `receive` is what you get, in cents.
     /// The request may take effect without a further confirmation prompt.
     SellItem { ticket: Arc<()>, currency: i32, app_id: AppId, context_id: u64, asset_id: u64, amount: u64, receive: u64 },
@@ -597,7 +598,7 @@ impl std::fmt::Debug for Command {
             Command::LoadInventory { steam_id, app_id, context_id, language } => f.debug_struct("LoadInventory").field("steam_id", steam_id).field("app_id", app_id).field("context_id", context_id).field("language", language).finish(),
             Command::SendTradeOffer { .. } => f.write_str("SendTradeOffer([REDACTED])"),
             Command::LoadInventoryApps { steam_id } => f.debug_struct("LoadInventoryApps").field("steam_id", steam_id).finish(),
-            Command::MarketPrice { app_id, hash_name, currency, country, full } => f.debug_struct("MarketPrice").field("app_id", app_id).field("hash_name", hash_name).field("currency", currency).field("country", country).field("full", full).finish(),
+            Command::MarketPrice { app_id, hash_name, currency, country, full, retry_web } => f.debug_struct("MarketPrice").field("app_id", app_id).field("hash_name", hash_name).field("currency", currency).field("country", country).field("full", full).field("retry_web", retry_web).finish(),
             Command::SellItem { .. } => f.write_str("SellItem([REDACTED])"),
             Command::LoadMyListings => f.write_str("LoadMyListings"),
             Command::LoadMarketHistory => f.write_str("LoadMarketHistory"),
