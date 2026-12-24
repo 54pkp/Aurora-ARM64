@@ -106,7 +106,7 @@ pub struct SystemStatus {
     pub secs_until_next_minute: u64,
     /// Battery charge 0..=100 if a battery supply is present.
     pub battery_percent: Option<u8>,
-    /// True only for an explicit Charging state.
+    /// True when plugged in and actively charging or at full charge (`Full`).
     pub battery_charging: bool,
     /// Master output volume 0..=100 if readable.
     pub volume_percent: Option<u8>,
@@ -888,7 +888,9 @@ fn linux_read_battery() -> Option<(u8, bool)> {
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_battery_reading(capacity: &str, status: &str) -> Option<(u8, bool)> {
     let pct = capacity.trim().parse::<u8>().ok().filter(|p| *p <= 100)?;
-    Some((pct, status.trim().eq_ignore_ascii_case("charging")))
+    let trimmed = status.trim();
+    let charging = trimmed.eq_ignore_ascii_case("charging") || trimmed.eq_ignore_ascii_case("full");
+    Some((pct, charging))
 }
 
 #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
@@ -1266,7 +1268,7 @@ mod tests {
     #[test]
     fn parses_battery_and_scales_brightness() {
         assert_eq!(parse_battery_reading("84\n", "Discharging\n"), Some((84, false)));
-        assert_eq!(parse_battery_reading("100", "Full"), Some((100, false)));
+        assert_eq!(parse_battery_reading("100", "Full"), Some((100, true)));
         assert_eq!(parse_battery_reading("9", "Not charging"), Some((9, false)));
         assert_eq!(parse_battery_reading("255", "Charging"), None);
         assert_eq!(parse_battery_reading("42", "Charging"), Some((42, true)));
@@ -1276,6 +1278,44 @@ mod tests {
         assert_eq!(scale_brightness_percent(0, 1000), 0);
         assert_eq!(scale_brightness_percent(1200, 1000), 100);
         assert_eq!(scale_brightness_percent(10, 0), 100);
+    }
+
+    #[test]
+    fn parse_battery_reading_handles_full_charging_discharging_and_sysfs_whitespace() {
+        // Plugged-in Full (any case / sysfs trailing newline or whitespace) maps to green charging state.
+        assert_eq!(parse_battery_reading("100\n", "Full\n"), Some((100, true)));
+        assert_eq!(parse_battery_reading(" 100 \r\n", "  full \r\n"), Some((100, true)));
+        assert_eq!(parse_battery_reading("99", "\tFULL\n"), Some((99, true)));
+
+        // Actively Charging maps to green charging state across case/whitespace variants.
+        assert_eq!(parse_battery_reading("0\n", "Charging\n"), Some((0, true)));
+        assert_eq!(parse_battery_reading(" 58 ", "  cHaRgInG\r\n"), Some((58, true)));
+
+        // Discharging, Not charging, Unknown, empty, and unrecognized strings stay non-charging.
+        for status in [
+            "Discharging",
+            "discharging\n",
+            "  DISCHARGING \r\n",
+            "Not charging",
+            "Not charging\n",
+            "Stopped",
+            "Unknown\n",
+            "",
+            "   \n",
+            "Fully charged",
+        ] {
+            assert_eq!(
+                parse_battery_reading("100\n", status),
+                Some((100, false)),
+                "unexpected charging flag for status {status:?}"
+            );
+        }
+
+        // Invalid or out-of-range capacities return None regardless of status.
+        for bad_cap in ["101", "255", "-1", "", "  \n", "nan"] {
+            assert_eq!(parse_battery_reading(bad_cap, "Full\n"), None);
+            assert_eq!(parse_battery_reading(bad_cap, "Charging\n"), None);
+        }
     }
 
     #[test]

@@ -1278,13 +1278,13 @@ fn telemetry_polling_handles_wifi_rfkill_bluetooth_qcom_and_reconnect_safely() {
     let mut worker = script.host();
     let mut state = State::default();
 
-    // Verify Poll 1
+    // Verify Poll 1: Full battery reports plugged green charging state while rejecting bogus wrapped POWER_NOW.
     state.queued.read_sysfs = true;
     state.next();
     state.complete(Report { health: worker.telemetry(), ..Default::default() });
     let s1 = state.cached();
     assert_eq!(s1.battery_percent, Some(100));
-    assert!(!s1.battery_charging);
+    assert!(s1.battery_charging);
     assert!(!s1.battery_detail().contains(" W"));
     assert_eq!(s1.health.wifi, Wifi::Connected);
     assert_eq!(s1.health.wifi_details.ssid.as_deref(), Some("Lab:5G"));

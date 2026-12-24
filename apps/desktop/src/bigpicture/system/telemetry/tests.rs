@@ -43,7 +43,7 @@ fn flash_is_reserved_for_charging_including_low_percent() {
     for (text, expected, bolt) in [
         ("Not charging", Charge::Stopped, false),
         ("Charging", Charge::Charging, true),
-        ("Full", Charge::Full, false),
+        ("Full", Charge::Full, true),
         ("Unknown", Charge::Unknown, false),
         ("Discharging", Charge::Discharging, false),
         ("", Charge::Unknown, false),
@@ -495,13 +495,13 @@ fn qcom_battmgr_power_wrap_guard_and_ac_only_battery_handling() {
         }
     }
 
-    // Full battery suppresses both bogus wrapped power and time estimates.
+    // Full battery sets plugged green charging flag while suppressing bogus wrapped power and ETA.
     let full = sample_status(
         "POWER_SUPPLY_STATUS=Full\nPOWER_SUPPLY_CAPACITY=100\nPOWER_SUPPLY_POWER_NOW=4294967295\n\
          POWER_SUPPLY_TIME_TO_FULL_NOW=120\nPOWER_SUPPLY_TIME_TO_EMPTY_AVG=120",
     );
     assert_eq!(full.battery_percent, Some(100));
-    assert!(!full.battery_charging);
+    assert!(full.battery_charging);
     assert!(full.battery_detail().contains(t!("Fully charged")));
     assert!(!full.battery_detail().contains(" W"));
     assert!(!full.battery_detail().contains(&t!("{n} min", n = 2)));
@@ -669,4 +669,50 @@ fn busy_wifi_operation_retires_old_name_and_strength_until_settled() {
     assert!(!sys.wifi_detail().contains("72%"));
     sys.controls.wifi_busy = false;
     assert!(sys.wifi_detail().contains("previous-association"));
+}
+
+#[test]
+fn full_charge_sets_green_charging_state_unless_vpower_ac_is_offline() {
+    // Sysfs Full (including whitespace/mixed-case) reports plugged-in green charging state.
+    for raw_status in ["Full", "  full \r", "FULL"] {
+        let sys = sample_status(&format!(
+            "POWER_SUPPLY_STATUS={raw_status}\nPOWER_SUPPLY_CAPACITY=100"
+        ));
+        assert_eq!(sys.battery_percent, Some(100));
+        assert!(sys.battery_charging, "status {raw_status:?} must be green/charging");
+        assert_eq!(sys.battery_badge("!").as_deref(), Some("! 100%"));
+        assert!(sys.battery_detail().contains(t!("Fully charged")));
+    }
+
+    // /run/vpower Full with AC online -> green charging state.
+    let vpower_full_ac = vpower_sample(
+        |key| match key {
+            "ac_status" => Some("online\n".into()),
+            "battery_percent" => Some("100%\n".into()),
+            "battery_status" => Some("Full\n".into()),
+            _ => None,
+        },
+        Battery::Unknown,
+    )
+    .expect("valid vpower full on AC");
+    let mut on_ac = SystemStatus::default();
+    Health { battery: vpower_full_ac, ..Default::default() }.apply(&mut on_ac);
+    assert!(on_ac.battery_charging);
+    assert_eq!(on_ac.battery_badge("!").as_deref(), Some("! 100%"));
+
+    // /run/vpower Full with AC explicitly offline -> NOT green/charging.
+    let vpower_full_unplugged = vpower_sample(
+        |key| match key {
+            "ac_status" => Some("offline\n".into()),
+            "battery_percent" => Some("100\n".into()),
+            "battery_status" => Some("Full\n".into()),
+            _ => None,
+        },
+        Battery::Unknown,
+    )
+    .expect("valid vpower full unplugged");
+    let mut off_ac = SystemStatus::default();
+    Health { battery: vpower_full_unplugged, ..Default::default() }.apply(&mut off_ac);
+    assert!(!off_ac.battery_charging);
+    assert_eq!(off_ac.battery_badge("!").as_deref(), Some("100%"));
 }

@@ -194,7 +194,7 @@ impl Health {
             Battery::Present { percent, .. } => percent,
             _ => None,
         };
-        status.battery_charging = matches!(self.battery, Battery::Present { charge: Charge::Charging, .. });
+        status.battery_charging = self.battery.is_plugged_charging();
     }
     pub fn incomplete(&self) -> bool {
         matches!(
@@ -248,13 +248,14 @@ impl SystemStatus {
             Battery::Present { percent, charge, .. } => (percent, charge),
         };
         let level = pct.map_or_else(|| "—%".into(), |v| format!("{v}%"));
+        let plugged_charging = self.health.battery.is_plugged_charging();
         if let Battery::Present { details, .. } = self.health.battery
-            && (details.fault || (details.low && charge != Charge::Charging))
+            && (details.fault || (details.low && !plugged_charging))
         {
             return Some(format!("! {level}"));
         }
         Some(match charge {
-            Charge::Charging => format!("{bolt} {level}"),
+            _ if plugged_charging => format!("{bolt} {level}"),
             Charge::Unknown if pct.is_some() => format!("{level} ?"),
             _ => level,
         })
@@ -736,6 +737,21 @@ fn percent<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> Option<u8> {
 }
 
 impl Battery {
+    /// Plugged-in active charge or full-charge state used for the green `#59BF40`
+    /// battery indicator (matching SteamOS). Excludes `Charge::Full` if `/run/vpower`
+    /// explicitly reports AC offline (`vpower_ac == Some(false)`).
+    pub(crate) fn is_plugged_charging(self) -> bool {
+        matches!(
+            self,
+            Self::Present { charge: Charge::Charging, .. }
+                | Self::Present {
+                    charge: Charge::Full,
+                    details: Details { vpower_ac: None | Some(true), .. },
+                    ..
+                }
+        )
+    }
+
     fn pack_readout(self) -> PackReadout {
         let Self::Present { charge, details, .. } = self else { return PackReadout::default(); };
         let charging = match charge {
