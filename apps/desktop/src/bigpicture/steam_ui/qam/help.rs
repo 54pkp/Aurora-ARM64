@@ -246,7 +246,9 @@ pub(crate) fn draw_help(
             place,
         );
         y = rect.bottom();
-        let visible = rect.intersect(clip);
+        let whole_fits = rect.height() > clip.height() + 0.5
+            || (rect.top() >= clip.top() - 1.0 && rect.bottom() <= clip.bottom() + 1.0);
+        let visible = if whole_fits { rect.intersect(clip) } else { Rect::NOTHING };
         if !visible.is_positive() {
             continue;
         }
@@ -331,7 +333,7 @@ mod tests {
     fn wave25_help_bilingual_labels_wrap_entire_text_at_narrow_and_wide_widths() {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
-        let _out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             for s in [1.0, 1.25, 1.5] {
                 for width in [86.0, 132.5, 165.0, 340.0] {
                     for text in ["Open the in-game menu using the controller shortcut",
@@ -345,6 +347,7 @@ mod tests {
                 }
             }
         });
+        out.textures_delta.clear();
     }
 
     #[test]

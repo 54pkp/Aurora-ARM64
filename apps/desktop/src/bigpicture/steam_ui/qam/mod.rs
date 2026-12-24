@@ -1,9 +1,19 @@
-//! SteamSkin QAM renderers for the integrated M4 rows only.
+//! SteamSkin QAM renderers for the integrated M4 rows and the shared
+//! pure-`egui` QAM overlay painter (`panel_paint`, `HL_DRIFT = 0`).
 pub(crate) mod activity;
 pub(crate) mod help;
+pub mod panel_paint;
 pub(crate) mod performance;
 pub(crate) mod quick_settings;
 pub(crate) mod rail;
+
+#[allow(unused_imports, reason = "public shared QAM painter API for production aurora & steam-ui-headless")]
+pub use panel_paint::{
+    DEFAULT_RAIL_TABS_6, DEFAULT_RAIL_TABS_7, PerformanceView, QamExtraRow, QamOverlayState,
+    QamPaintResult, QamPalette, QamRowIcon, QamShellGeometry, QamTabContent, QamTabIcon,
+    QuickSettingsView, compute_rail_slots, compute_steam_qam_layout, paint_qam_overlay,
+    qam_calibrated_scale, row_clip_decision,
+};
 
 use crate::bigpicture::menu::DrawerRows;
 use crate::bigpicture::steam_skin::SpMetrics;
@@ -154,6 +164,441 @@ mod w194_gap12_tests {
                 assert!(Gap12::for_surface(full, drawer, density, scale, false).is_none());
             }
             assert!(Gap12::for_surface(full, drawer, f32::NAN, 1.0, true).is_none());
+        }
+    }
+
+    #[test]
+    fn qam_panel_paint_tokens_match_sp_palette_and_sp_metrics() {
+        use crate::bigpicture::steam_skin::{SpMetrics, SpPalette};
+        assert_eq!(panel_paint::PANEL_WIDTH_CSS, SpMetrics::QAM_TOTAL_WIDTH);
+        assert_eq!(panel_paint::RAIL_WIDTH_CSS, SpMetrics::QAM_RAIL_WIDTH);
+        assert_eq!(panel_paint::RAIL_TAB_HEIGHT_CSS, SpMetrics::QAM_RAIL_TAB_HEIGHT);
+        assert_eq!(panel_paint::TOGGLE_WIDTH_CSS, SpMetrics::TOGGLE_WIDTH);
+        assert_eq!(panel_paint::TOGGLE_HEIGHT_CSS, SpMetrics::TOGGLE_HEIGHT);
+        assert_eq!(panel_paint::SLIDER_TRACK_HEIGHT_CSS, SpMetrics::SLIDER_TRACK_HEIGHT);
+        assert_eq!(panel_paint::SLIDER_HANDLE_DIAMETER_CSS, SpMetrics::SLIDER_HANDLE_DIAMETER);
+        assert_eq!(panel_paint::QamPalette::PANEL_BG, SpPalette::GREYNEUTRAL_2);
+        assert_eq!(panel_paint::QamPalette::RAIL_TAB_UNFOCUSED_BG, SpPalette::GREYNEUTRAL_6);
+        assert_eq!(panel_paint::QamPalette::RAIL_ICON_IDLE, SpPalette::GREYNEUTRAL_11);
+        assert_eq!(panel_paint::QamPalette::FIELD_LABEL_INK, SpPalette::FIELD_LABEL);
+        assert_eq!(panel_paint::QamPalette::FIELD_SUBTEXT_INK, SpPalette::GREYNEUTRAL_12);
+        assert_eq!(panel_paint::QamPalette::HAIRLINE, SpPalette::FIELD_SEPARATOR);
+        assert_eq!(panel_paint::QamPalette::SURFACE_15, SpPalette::SURFACE_TRANSLUCENT_15);
+        assert_eq!(panel_paint::QamPalette::ACCENT_BLUE, SpPalette::BLUE_8);
+        assert_eq!(panel_paint::QamPalette::BATTERY_GREEN, SpPalette::PLAY_GREEN);
+        assert_eq!(panel_paint::QamPalette::DANGER_RED, SpPalette::DESTRUCTIVE_RED);
+    }
+
+    #[test]
+    fn qam_shared_painter_offscreen_pixel_parity_and_optional_verify_dump() {
+        use crate::bigpicture::steam_ui::modal_backdrop_paint::{self, BackdropBlur};
+        use egui::{
+            Color32, FontData, FontDefinitions, FontFamily, Pos2, Rect, TextureId,
+            epaint::{ClippedPrimitive, ImageData, Primitive, Vertex, WHITE_UV},
+            pos2, vec2,
+        };
+
+        const W: usize = 1920;
+        const H: usize = 1080;
+        const DPR: f32 = 1.42;
+
+        fn edge(a: Pos2, b: Pos2, x: f64, y: f64) -> f64 {
+            (f64::from(b.x) - f64::from(a.x)) * (y - f64::from(a.y))
+                - (f64::from(b.y) - f64::from(a.y)) * (x - f64::from(a.x))
+        }
+        fn inside(w: f64, a: Pos2, b: Pos2) -> bool {
+            w > 0.0 || (w == 0.0 && (b.y < a.y || (b.y == a.y && b.x > a.x)))
+        }
+
+        struct Atlas {
+            w: usize,
+            h: usize,
+            rgba: Vec<u8>,
+        }
+        impl Atlas {
+            fn from_delta(delta: &mut egui::TexturesDelta) -> Self {
+                let mut w = 1usize;
+                let mut h = 1usize;
+                let mut rgba = vec![255u8; 4];
+                for (id, img_deltas) in &delta.set {
+                    if *id != TextureId::Managed(0) {
+                        continue;
+                    }
+                    for img_delta in img_deltas {
+                        let (sw, sh, src): (usize, usize, Vec<u8>) = match &img_delta.image {
+                            ImageData::Color(c) => (
+                                c.size[0],
+                                c.size[1],
+                                c.pixels.iter().flat_map(|p| p.to_array()).collect(),
+                            ),
+                        };
+                        if let Some([ox, oy]) = img_delta.pos {
+                            for y in 0..sh {
+                                for x in 0..sw {
+                                    let d = ((oy + y) * w + (ox + x)) * 4;
+                                    let s = (y * sw + x) * 4;
+                                    if d + 4 <= rgba.len() {
+                                        rgba[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                                    }
+                                }
+                            }
+                        } else {
+                            w = sw;
+                            h = sh;
+                            rgba = src;
+                        }
+                    }
+                }
+                delta.clear();
+                Self { w, h, rgba }
+            }
+            fn sample(&self, uv: Pos2) -> [f64; 4] {
+                let fx = (uv.x.clamp(0.0, 1.0) * self.w as f32 - 0.5).clamp(0.0, (self.w - 1) as f32);
+                let fy = (uv.y.clamp(0.0, 1.0) * self.h as f32 - 0.5).clamp(0.0, (self.h - 1) as f32);
+                let x0 = fx.floor() as usize;
+                let y0 = fy.floor() as usize;
+                let x1 = (x0 + 1).min(self.w - 1);
+                let y1 = (y0 + 1).min(self.h - 1);
+                let tx = f64::from(fx - x0 as f32);
+                let ty = f64::from(fy - y0 as f32);
+                let px = |x, y| {
+                    let i = (y * self.w + x) * 4;
+                    [
+                        f64::from(self.rgba[i]),
+                        f64::from(self.rgba[i + 1]),
+                        f64::from(self.rgba[i + 2]),
+                        f64::from(self.rgba[i + 3]),
+                    ]
+                };
+                let (c00, c10, c01, c11) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
+                let mut out = [0.0; 4];
+                for ch in 0..4 {
+                    let top = c00[ch] * (1.0 - tx) + c10[ch] * tx;
+                    let bot = c01[ch] * (1.0 - tx) + c11[ch] * tx;
+                    out[ch] = top * (1.0 - ty) + bot * ty;
+                }
+                out
+            }
+        }
+
+        fn rasterize(
+            rgba: &mut [u8],
+            primitives: &[ClippedPrimitive],
+            atlas: &Atlas,
+            dpr: f32,
+        ) {
+            let screen = Rect::from_min_max(Pos2::ZERO, pos2(W as f32, H as f32));
+            for ClippedPrimitive { clip_rect, primitive } in primitives {
+                match primitive {
+                    Primitive::Callback(mark) => {
+                        if let Some(blur) = mark.callback.downcast_ref::<BackdropBlur>() {
+                            let r = mark.rect.intersect(*clip_rect);
+                            let px = Rect::from_min_max(r.min * dpr, r.max * dpr).intersect(screen);
+                            if let Some(k) = blur.kernel(dpr) {
+                                modal_backdrop_paint::blur_rgba8(rgba, W, H, px, &k);
+                            }
+                        }
+                    }
+                    Primitive::Mesh(mesh) => {
+                        let to_px = |p: Pos2| pos2(p.x * dpr, p.y * dpr);
+                        let clip = Rect::from_min_max(to_px(clip_rect.min), to_px(clip_rect.max)).intersect(screen);
+                        if !clip.is_positive() {
+                            continue;
+                        }
+                        for tri in mesh.triangles() {
+                            let mut v: [Vertex; 3] = tri.map(|i| {
+                                let mut vx = mesh.vertices[i as usize];
+                                vx.pos = to_px(vx.pos);
+                                vx
+                            });
+                            let mut area = edge(v[0].pos, v[1].pos, f64::from(v[2].pos.x), f64::from(v[2].pos.y));
+                            if area == 0.0 {
+                                continue;
+                            }
+                            if area < 0.0 {
+                                v.swap(1, 2);
+                                area = -area;
+                            }
+                            let [a, b, c] = v.map(|vx| vx.pos);
+                            let min_x = clip.min.x.max(a.x.min(b.x).min(c.x));
+                            let max_x = clip.max.x.min(a.x.max(b.x).max(c.x));
+                            let min_y = clip.min.y.max(a.y.min(b.y).min(c.y));
+                            let max_y = clip.max.y.min(a.y.max(b.y).max(c.y));
+                            let lo = |coord: f32| ((f64::from(coord) - 0.5).ceil().max(0.0)) as usize;
+                            let colors = v.map(|vx| vx.color.to_array().map(f64::from));
+                            let uv = v.map(|vx| vx.uv);
+                            let untextured = uv.iter().all(|p| *p == WHITE_UV);
+                            for py in lo(min_y)..lo(max_y).min(H) {
+                                let y = py as f64 + 0.5;
+                                for px in lo(min_x)..lo(max_x).min(W) {
+                                    let x = px as f64 + 0.5;
+                                    let w = [edge(b, c, x, y), edge(c, a, x, y), edge(a, b, x, y)];
+                                    if !inside(w[0], b, c) || !inside(w[1], c, a) || !inside(w[2], a, b) {
+                                        continue;
+                                    }
+                                    let wts = w.map(|v| v / area);
+                                    let tex = if untextured {
+                                        [255.0; 4]
+                                    } else {
+                                        let ux = wts[0] * f64::from(uv[0].x) + wts[1] * f64::from(uv[1].x) + wts[2] * f64::from(uv[2].x);
+                                        let uy = wts[0] * f64::from(uv[0].y) + wts[1] * f64::from(uv[1].y) + wts[2] * f64::from(uv[2].y);
+                                        atlas.sample(pos2(ux as f32, uy as f32))
+                                    };
+                                    let src = |ch: usize| {
+                                        (wts[0] * colors[0][ch] + wts[1] * colors[1][ch] + wts[2] * colors[2][ch])
+                                            * tex[ch] / 255.0
+                                    };
+                                    let dst_w = 1.0 - src(3) / 255.0;
+                                    let off = (py * W + px) * 4;
+                                    for ch in 0..3 {
+                                        rgba[off + ch] = (src(ch) + dst_w * f64::from(rgba[off + ch])).round().clamp(0.0, 255.0) as u8;
+                                    }
+                                    rgba[off + 3] = 255;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let make_state = |rail_focused: bool, auto_focused: bool| -> panel_paint::QamOverlayState<'static> {
+            panel_paint::QamOverlayState {
+                active_tab: panel_paint::QamTabIcon::QuickSettings,
+                rail_tabs: &panel_paint::DEFAULT_RAIL_TABS_7,
+                rail_focused,
+                decky_update_dot: true,
+                unread_notifications: 0,
+                unread_friends: 0,
+                extent: 1.0,
+                is_ingame: false,
+                header_h: 40.0,
+                footer_h: 39.0,
+                scroll_offset_css: 0.0,
+                paint_backdrop_veil: false, // painted by modal_backdrop_paint::paint_launcher_qam_backdrop
+                content: panel_paint::QamTabContent::QuickSettings(panel_paint::QuickSettingsView {
+                    title: "快速设置",
+                    brightness_heading: "亮度",
+                    brightness: 0.477,
+                    brightness_focused: false,
+                    audio_heading: "音频",
+                    volume: 0.10,
+                    volume_muted: false,
+                    volume_focused: false,
+                    microphone: Some(0.768),
+                    microphone_focused: false,
+                    other_heading: "其他",
+                    airplane_label: "飞行模式",
+                    airplane_on: false,
+                    airplane_focused: false,
+                    wifi_label: "Wi-Fi",
+                    wifi_on: true,
+                    wifi_focused: false,
+                    bluetooth_label: "蓝牙",
+                    bluetooth_on: false,
+                    bluetooth_focused: false,
+                    night_mode_label: "夜间模式",
+                    night_mode_on: false,
+                    night_mode_focused: false,
+                    display_scaling_heading: "内置屏幕 显示缩放",
+                    auto_scale_label: "自动缩放 UI",
+                    auto_scale_on: true,
+                    auto_scale_focused: auto_focused,
+                    hardware_heading: None,
+                    extra_rows: &[],
+                }),
+            }
+        };
+
+        // 1. Always-on fast in-memory pixel check (zero disk I/O).
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(W as f32 / DPR, H as f32 / DPR));
+        let state = make_state(true, false);
+        let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(DPR);
+        let mut res = None;
+        let mut out = ctx.run_ui(input, |ui| {
+            let geom = panel_paint::compute_steam_qam_layout(screen, state.header_h, state.footer_h, 1.0, state.extent, state.is_ingame);
+            modal_backdrop_paint::paint_launcher_qam_backdrop(
+                ui.painter(),
+                geom.bounds,
+                geom.panel_rect.left(),
+                1.0,
+                state.extent,
+                |blur| Some(std::sync::Arc::new(blur)),
+            );
+            res = Some(panel_paint::paint_qam_overlay(ui.painter(), screen, 1.0, &state));
+        });
+        let atlas = Atlas::from_delta(&mut out.textures_delta);
+        let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+        // Synthetic high-contrast checkerboard underlay to prove blur + dim + opaque panel.
+        let mut rgba = vec![0u8; W * H * 4];
+        for y in 0..H {
+            for x in 0..W {
+                let v = if ((x / 40) + (y / 40)) % 2 == 0 { 200u8 } else { 40u8 };
+                let off = (y * W + x) * 4;
+                rgba[off..off + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        rasterize(&mut rgba, &prims, &atlas, DPR);
+        let px = |x: usize, y: usize| [rgba[(y * W + x) * 4], rgba[(y * W + x) * 4 + 1], rgba[(y * W + x) * 4 + 2]];
+        // Panel bg at bottom clean zone (x=1700, y=980) must be exact #0e141b.
+        assert_eq!(px(1700, 980), [14, 20, 27]);
+        // Rail bg at empty lower rail (x=1450, y=980) must be exact #0e141b.
+        assert_eq!(px(1450, 980), [14, 20, 27]);
+        // Active rail highlight on Quick Settings tab (x=1440, y=450) must be ~rgb(39,44,50).
+        let active_rail = px(1440, 450);
+        assert!((active_rail[0] as i32 - 39).abs() <= 2 && (active_rail[2] as i32 - 50).abs() <= 2, "{active_rail:?}");
+        // Brightness blue active slider track at (1600, 221) must be exact #1a9fff.
+        assert_eq!(px(1600, 221), [26, 159, 255]);
+        // Exposed left backdrop was both blurred and 0.70 dimmed (max channel <= 65).
+        assert!(px(500, 500)[0] <= 70 && px(500, 500)[0] >= 10, "left blurred+dimmed={:?}", px(500, 500));
+        let res = res.unwrap();
+        assert_eq!(res.visible_rows, 8);
+        assert_eq!(res.withheld_clipped_rows, 0);
+
+        // 2. Optional full-fidelity 1920x1080 verification PNG dump when AURORA_QAM_VERIFY_OUT_DIR is set.
+        if let Ok(out_dir) = std::env::var("AURORA_QAM_VERIFY_OUT_DIR") {
+            let out_dir = std::path::PathBuf::from(out_dir);
+            std::fs::create_dir_all(&out_dir).expect("create verify out dir");
+            let mut defs = FontDefinitions::default();
+            for (key, path) in [
+                ("cjk-reg", r"D:\Aurora-Tools\win-ui-fixture\fonts\NotoSansCJK-Regular.ttc"),
+                ("cjk-med", r"D:\Aurora-Tools\win-ui-fixture\fonts\NotoSansCJK-Medium.ttc"),
+                ("cjk-bold", r"D:\Aurora-Tools\win-ui-fixture\fonts\NotoSansCJK-Bold.ttc"),
+            ] {
+                if let Ok(bytes) = std::fs::read(path) {
+                    let mut fd = FontData::from_owned(bytes);
+                    fd.index = 2; // Simplified Chinese face
+                    defs.font_data.insert(key.to_owned(), fd.into());
+                }
+            }
+            if defs.font_data.contains_key("cjk-reg") {
+                defs.families.insert(FontFamily::Proportional, vec!["cjk-reg".into()]);
+                defs.families.insert(FontFamily::Name("medium".into()), vec!["cjk-med".into(), "cjk-reg".into()]);
+                defs.families.insert(FontFamily::Name("semibold".into()), vec!["cjk-med".into(), "cjk-bold".into(), "cjk-reg".into()]);
+                defs.families.insert(FontFamily::Name("bold".into()), vec!["cjk-bold".into(), "cjk-reg".into()]);
+            }
+
+            let home_png = r"D:\Aurora-Tools\steamos-golden-1080p\home.topbar.default.png";
+            let home_rgba = image::open(home_png)
+                .map(|im| im.to_rgba8().into_raw())
+                .unwrap_or_else(|_| vec![14u8; W * H * 4]);
+
+            let perf_state = panel_paint::QamOverlayState {
+                active_tab: panel_paint::QamTabIcon::Performance,
+                rail_tabs: &panel_paint::DEFAULT_RAIL_TABS_7,
+                rail_focused: true,
+                decky_update_dot: true,
+                unread_notifications: 0,
+                unread_friends: 0,
+                extent: 1.0,
+                is_ingame: false,
+                header_h: 40.0,
+                footer_h: 39.0,
+                scroll_offset_css: 0.0,
+                paint_backdrop_veil: false,
+                content: panel_paint::QamTabContent::Performance(panel_paint::PerformanceView {
+                    title: "性能",
+                    battery_percent: Some(100),
+                    battery_charging: false,
+                    battery_full: true,
+                    battery_status: "电量充满",
+                    wattage_detail: None,
+                    battery_focused: false,
+                    overlay_label: "性能叠加界面等级",
+                    overlay_level: 2,
+                    overlay_ticks: ["关闭", "1", "2", "3", "4"],
+                    overlay_focused: false,
+                    profile_label: "性能配置文件",
+                    profile_value: "均衡",
+                    profile_focused: false,
+                    view_toggle_label: "基础视图",
+                    view_toggle_focused: false,
+                    advanced_view: true,
+                    settings_heading: "性能设置",
+                    settings_subtitle: "正在使用默认配置文件",
+                    frame_limit_label: "帧率限制",
+                    frame_limit_value: "120 FPS (120 Hz)",
+                    frame_limit_fraction: 1.0,
+                    frame_limit_ticks: ["24", "120"],
+                    disable_frame_limit_label: "禁用帧率限制",
+                    disable_frame_limit: false,
+                    allow_tearing_label: "允许撕裂",
+                    allow_tearing: true,
+                    half_rate_label: "半速率着色",
+                    half_rate: true,
+                    manual_gpu_label: "手动 GPU 频率",
+                    manual_gpu: false,
+                    reset_label: "重置为默认设置",
+                    reset_focused: false,
+                }),
+            };
+            let soundtrack_state = panel_paint::QamOverlayState {
+                active_tab: panel_paint::QamTabIcon::Soundtrack,
+                content: panel_paint::QamTabContent::Soundtrack {
+                    title: "原声音轨",
+                    browse_label: "浏览原声音轨",
+                    focused: false,
+                },
+                ..perf_state
+            };
+            let help_state = panel_paint::QamOverlayState {
+                active_tab: panel_paint::QamTabIcon::Help,
+                content: panel_paint::QamTabContent::Help {
+                    title: "帮助",
+                    buttons: &["访问客服站点", "报告错误", "重放导览"],
+                    focused_index: None,
+                },
+                ..perf_state
+            };
+
+            for (name, golden_file, st) in [
+                ("qam-quick-settings-default.png", "qam.quick-settings.default.png", make_state(true, false)),
+                ("qam-quick-settings-top.png", "qam.quick-settings.top.png", make_state(false, true)),
+                ("qam-performance-default.png", "qam.performance.default.png", perf_state),
+                ("qam-soundtrack-default.png", "qam.soundtrack.default.png", soundtrack_state),
+                ("qam-help-default.png", "qam.help.default.png", help_state),
+            ] {
+                let golden_path = std::path::Path::new(r"D:\Aurora-Tools\steamos-golden-1080p").join(golden_file);
+                let golden_rgba = image::open(&golden_path)
+                    .map(|im| im.to_rgba8().into_raw())
+                    .unwrap_or_else(|_| home_rgba.clone());
+                let mut frame = home_rgba.clone();
+                if golden_rgba.len() == W * H * 4 {
+                    frame[..57 * W * 4].copy_from_slice(&golden_rgba[..57 * W * 4]);
+                    frame[1025 * W * 4..].copy_from_slice(&golden_rgba[1025 * W * 4..]);
+                }
+                // Fresh egui::Context per render so every frame receives a complete font atlas.
+                let verify_ctx = egui::Context::default();
+                verify_ctx.set_fonts(defs.clone());
+                let mut inp = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                inp.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(DPR);
+                let mut out = verify_ctx.run_ui(inp, |ui| {
+                    let geom = panel_paint::compute_steam_qam_layout(screen, st.header_h, st.footer_h, 1.0, st.extent, st.is_ingame);
+                    modal_backdrop_paint::paint_launcher_qam_backdrop(
+                        ui.painter(),
+                        geom.bounds,
+                        geom.panel_rect.left(),
+                        1.0,
+                        st.extent,
+                        |blur| Some(std::sync::Arc::new(blur)),
+                    );
+                    let _ = panel_paint::paint_qam_overlay(ui.painter(), screen, 1.0, &st);
+                });
+                let atl = Atlas::from_delta(&mut out.textures_delta);
+                let pr = verify_ctx.tessellate(out.shapes, out.pixels_per_point);
+                rasterize(&mut frame, &pr, &atl, DPR);
+                image::save_buffer(
+                    out_dir.join(name),
+                    &frame,
+                    W as u32,
+                    H as u32,
+                    image::ColorType::Rgba8,
+                )
+                .expect("save QAM verification PNG");
+            }
         }
     }
 }

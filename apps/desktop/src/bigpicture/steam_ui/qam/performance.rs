@@ -431,9 +431,10 @@ mod tests {
                 menu.input(input);
             }
             let mut closed = false;
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 closed = menu.draw(ui, screen, 1.0, ["Eco", "Balanced", "Performance"]);
             });
+            out.textures_delta.clear();
             closed
         };
         assert!(!frame(&mut menu, None));
@@ -458,9 +459,10 @@ mod tests {
                 menu.input(input);
             }
             let mut closed = false;
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 closed = menu.draw(ui, screen, 3.0, ["Eco", "Balanced", "Performance"]);
             });
+            out.textures_delta.clear();
             closed
         };
         assert!(!frame(&mut menu, screen, None));
@@ -503,11 +505,12 @@ mod tests {
             let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
             fonts.families.insert(w::font_medium(14.).family, fallback);
             ctx.set_fonts(fonts);
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 draw_battery_hero(ui, rect, rect, s, focused, &BatteryHero {
                     percent: Some(75), full: false, charging: false, fault: false, detail: "75%", compact_detail: None,
                 });
             });
+            out.textures_delta.clear();
             let mut fills = 0;
             let mut edges = 0;
             for entry in &out.shapes {

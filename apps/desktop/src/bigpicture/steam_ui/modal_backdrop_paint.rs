@@ -100,6 +100,10 @@ fn paint_dimmed_backdrop(
     );
 }
 
+/// Verified SteamOS launcher QAM dim factor (`rgba(0,0,0,0.70)`, `BackgroundGlass .darkblur`).
+#[allow(dead_code, reason = "shared by QAM overlay painter and headless verification")]
+pub(crate) const QAM_BACKDROP_DIM: f32 = D02_DIM;
+
 /// A04 samples only the exposed launcher to the left of the drawer. The
 /// caller paints its ordinary veil next; no second tint is emitted here.
 #[allow(dead_code, reason = "production Glow and shared render regression")]
@@ -124,6 +128,40 @@ pub(crate) fn paint_launcher_qam_underlay(
         if let Some(callback) = callback(BackdropBlur { sigma_points, launcher_qam: true }) {
             painter.with_clip_rect(rect).add(egui::PaintCallback { rect, callback });
         }
+    }
+}
+
+/// Shared launcher QAM left-backdrop helper combining the QA113-verified
+/// `QAM_BLUR_SIGMA_CSS_PX` (`6.0 CSS px`) Gaussian underlay callback with the
+/// exact `0.70` dark veil in strict paint order (`blur -> veil`).
+#[allow(dead_code, reason = "shared by production QAM overlay and headless capture")]
+pub(crate) fn paint_launcher_qam_backdrop(
+    painter: &Painter,
+    bounds: Rect,
+    panel_left: f32,
+    scale: f32,
+    extent: f32,
+    callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
+) {
+    if !bounds.is_finite() || !panel_left.is_finite() || !extent.is_finite() {
+        return;
+    }
+    let e = extent.clamp(0.0, 1.0);
+    if e <= 0.0 {
+        return;
+    }
+    paint_launcher_qam_underlay(painter, bounds, panel_left, scale, e, callback);
+    let exposed = Rect::from_min_max(
+        bounds.min,
+        egui::pos2(panel_left.min(bounds.right()), bounds.bottom()),
+    )
+    .intersect(painter.clip_rect());
+    if exposed.is_positive() {
+        painter.with_clip_rect(exposed).rect_filled(
+            exposed,
+            0.0,
+            Color32::from_black_alpha((255.0 * QAM_BACKDROP_DIM * e).round() as u8),
+        );
     }
 }
 
@@ -490,4 +528,24 @@ fn qam_qa109_scale_reduces_softening_without_reverting_to_sharp() {
         let sharp = gradient(&source, step);
         assert!(0 < old && old < tuned && tuned < sharp, "{old} < {tuned} < {sharp}");
     }
+}
+
+#[test]
+fn qam_backdrop_helper_preserves_qa113_sigma_and_emits_blur_before_dim_veil() {
+    let ctx = egui::Context::default();
+    let bounds = Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(1352.0, 720.0));
+    let panel_left = 1004.0;
+    let exposed = Rect::from_min_max(bounds.min, egui::pos2(panel_left, bounds.bottom()));
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let p = ui.painter().with_clip_rect(bounds);
+        paint_launcher_qam_backdrop(&p, bounds, panel_left, 1.0, 1.0, |blur| {
+            assert_eq!(blur.sigma_points(), QAM_BLUR_SIGMA_CSS_PX);
+            assert!(blur.launcher_qam);
+            Some(Arc::new(blur))
+        });
+    });
+    out.textures_delta.clear();
+    let cb_idx = out.shapes.iter().position(|s| matches!(&s.shape, egui::Shape::Callback(c) if c.rect == exposed)).unwrap();
+    let dim_idx = out.shapes.iter().position(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == exposed && r.fill == Color32::from_black_alpha(179))).unwrap();
+    assert!(cb_idx < dim_idx, "Gaussian blur must precede 0.70 dim veil");
 }

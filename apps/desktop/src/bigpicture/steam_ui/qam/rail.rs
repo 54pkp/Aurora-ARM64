@@ -20,6 +20,102 @@ pub(super) fn visible_row(row: Rect, viewport: Rect, ui_clip: Rect) -> Option<Re
     clip.is_positive().then_some(clip)
 }
 
+/// Whole-row bottom-clipping guard shared across QAM panes: prevents half-line
+/// text slices (e.g., `刷新设备` cut across the bottom edge above the footer bar).
+pub(crate) fn visible_whole_row(
+    row: Rect,
+    viewport: Rect,
+    ui_clip: Rect,
+    allow_partial_bottom: bool,
+) -> Option<Rect> {
+    let effective = viewport.intersect(ui_clip);
+    match super::panel_paint::row_clip_decision(row, effective, allow_partial_bottom) {
+        super::panel_paint::RowVisibility::Paint(clip) => Some(clip),
+        _ => None,
+    }
+}
+
+/// Compute the 1:1 SteamOS `1.42×`-calibrated QAM layout (`348 CSS px = 48 rail + 300 content`,
+/// `64 CSS px` rail slots, `16 CSS px` bottom safe padding above the footer bar).
+///
+/// Eliminates the `1.34×` double inflation (`user_scale = 1.3` × `1.42` and the legacy
+/// `660/1920` horizontal floor) when `ui_text_scale_pct == 100` and `!high_contrast`,
+/// while delegating all geometry to the single shared [`super::panel_paint`] module
+/// (`HL_DRIFT = 0`).
+#[allow(dead_code, reason = "calibrated 1.42x production entrypoint ready for quick_access.rs hookup")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_calibrated_qam_layout(
+    screen: Rect,
+    raw_scale: f32,
+    pixels_per_point: f32,
+    ui_text_scale_pct: u8,
+    high_contrast: bool,
+    extent: f32,
+    is_ingame_drawer: bool,
+) -> (QamLayout, f32) {
+    // Launcher callers pass `drawer_screen` which already excludes the global
+    // footer bar (~40 CSS px). Reconstruct the full-viewport height when
+    // deriving the `1.42×` reference unit so launcher and in-game share one scale.
+    let full_for_scale = if is_ingame_drawer || !primitives::rect_is_finite(screen) {
+        screen
+    } else {
+        let full_h = screen.height() * (760.56 / 720.56);
+        Rect::from_min_size(screen.min, egui::vec2(screen.width(), full_h))
+    };
+    let cal_scale = super::panel_paint::qam_calibrated_scale(
+        full_for_scale,
+        raw_scale,
+        pixels_per_point,
+        ui_text_scale_pct,
+        high_contrast,
+    );
+    let header_h = if is_ingame_drawer {
+        0.0
+    } else {
+        chrome::header_height(screen, cal_scale)
+    };
+    let footer_h = if is_ingame_drawer {
+        chrome::footer_height(screen, cal_scale)
+    } else {
+        0.0
+    };
+    let g = super::panel_paint::compute_steam_qam_layout(
+        screen,
+        header_h,
+        footer_h,
+        cal_scale,
+        extent,
+        is_ingame_drawer,
+    );
+    (
+        QamLayout {
+            bounds: g.bounds,
+            panel_rect: g.panel_rect,
+            rail_rect: g.rail_rect,
+            divider_x: g.divider_x,
+            content_pane: g.content_pane,
+            header_rect: g.header_rect,
+            viewport: g.viewport,
+        },
+        cal_scale,
+    )
+}
+
+/// Compute vertically centered `64 CSS px` (`91px` @ 1.42×) rail slots using the shared
+/// [`super::panel_paint::compute_rail_slots`] geometry (works for both 6 stock and 7 tabs).
+#[allow(dead_code, reason = "calibrated 1.42x rail slot helper ready for quick_access.rs hookup")]
+pub(crate) fn compute_calibrated_rail_slots<T: Copy>(
+    rail_rect: Rect,
+    tabs: &[T],
+    calibrated_scale: f32,
+) -> Vec<QamRailSlot<T>> {
+    super::panel_paint::compute_rail_slots(rail_rect, tabs.len(), calibrated_scale)
+        .into_iter()
+        .zip(tabs.iter().copied())
+        .map(|(rect, tab)| QamRailSlot { tab, rect })
+        .collect()
+}
+
 /// The right-hand QAM drawer and its inner-left rail.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct QamLayout {
@@ -507,7 +603,7 @@ mod tests {
         let game = Id::unique(("bp-qa", "perf-profile-per-game"));
         for paused in [false, true] {
             let mut focus = Focus::default();
-            let _ = ctx.run_ui(Default::default(), |ui| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 let rect = ui.max_rect();
                 focus.begin(ui, None, false);
                 for (id, place) in [(tab, Place::Bar), (view, Place::Bar), (battery, Place::Page), (game, Place::Page)] {
@@ -523,7 +619,31 @@ mod tests {
                 assert_eq!(focus.current, Some(game));
                 assert!(focus.moved);
             });
+            out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn calibrated_1_42_qam_layout_converges_660_to_494_and_91_rail_slots_without_bottom_clip() {
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let launcher = Rect::from_min_max(full.min, pos2(full.right(), 1080.0 - 40.0 * 1.42));
+        let (layout, s) = compute_calibrated_qam_layout(launcher, 1.495, 1.0, 100, false, 1.0, false);
+        assert!((s - 1.42).abs() < 0.001, "expected s=1.42, got {s}");
+        assert!((layout.panel_rect.width() - 492.03).abs() < 0.5);
+        assert!((layout.rail_rect.width() - 67.45).abs() < 0.8);
+        assert!((layout.content_pane.width() - 424.58).abs() < 0.8);
+        assert!(layout.viewport.bottom() < layout.panel_rect.bottom());
+        let slots = compute_calibrated_rail_slots(layout.rail_rect, &[0, 1, 2, 3, 4, 5, 6], s);
+        assert_eq!(slots.len(), 7);
+        assert!((slots[0].rect.height() - 90.88).abs() < 0.5);
+        assert!(slots.windows(2).all(|w| (w[0].rect.bottom() - w[1].rect.top()).abs() < 0.01));
+        // Whole-row clip guard blocks a half-sliced bottom row cleanly.
+        let half_cut = Rect::from_min_size(
+            pos2(layout.viewport.left(), layout.viewport.bottom() - 12.0),
+            vec2(layout.viewport.width(), 60.0),
+        );
+        assert_eq!(visible_whole_row(half_cut, layout.viewport, full, false), None);
+        assert!(visible_whole_row(half_cut, layout.viewport, full, true).is_some());
     }
 
     #[test]

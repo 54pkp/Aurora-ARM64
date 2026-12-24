@@ -1028,7 +1028,7 @@ mod tests {
                 let mut avatars = Vec::new();
                 let mut action = None;
                 let mut focus = Focus::default();
-                let _out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     avatars.clear();
                     focus.current = Some(Id::unique(("bp-qa-friend", id)));
                     focus.begin(ui, None, true);
@@ -1036,6 +1036,7 @@ mod tests {
                         &model, None, |_, id, _| avatars.push(id));
                     assert!(focus.exists(Id::unique(("bp-qa-friend", id))));
                 });
+                out.textures_delta.clear();
                 assert_eq!(avatars, vec![MOCK_FRIEND + 1]);
                 assert_eq!(action, (n == 1).then_some(ActivityAction::OpenChat(id)));
             }

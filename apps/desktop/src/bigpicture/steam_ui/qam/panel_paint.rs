@@ -1,0 +1,2196 @@
+//! Self-contained, pure-`egui` SteamOS Game Mode Quick Access Menu (QAM) painter.
+//!
+//! Single production source of truth shared by BOTH `apps/desktop` (`aurora`) and
+//! `tools/steam-ui-headless` (`#[path = ".../qam/panel_paint.rs"]`, `HL_DRIFT = 0`).
+//!
+//! Geometry, typography, spacing, and palette tokens follow `sp.css` and the
+//! official 1080p SteamOS QAM captures (`348 CSS px = 48 rail + 300 content`,
+//! `64 CSS px` rail tabs, `16 CSS px` content padding, whole-row bottom-clip
+//! protection above the global footer bar).
+//!
+//! Zero platform/OS/network/input side effects live here; callers retain all
+//! live state, focus arbitration, controller glyphs, and hardware controls.
+
+use egui::{
+    Align2, Color32, CornerRadius, FontFamily, FontId, Painter, Pos2, Rangef, Rect, Shape, Stroke,
+    StrokeKind, Vec2, pos2, vec2,
+};
+
+// ---------------------------------------------------------------------------
+// Canonical SteamOS QAM CSS-px metrics (`sp.css` / 1080p DPR 1.42 baseline)
+// ---------------------------------------------------------------------------
+
+/// Official SteamOS 1080p logical DPR (`1353×761` CSS viewport inside `1920×1080`).
+pub const REFERENCE_DPR: f32 = 1.42;
+/// Total QAM right drawer CSS width token (`48` rail + `300` content = `348 CSS px`, `SpMetrics::QAM_TOTAL_WIDTH`).
+pub const PANEL_WIDTH_CSS: f32 = 348.0;
+/// Empirical visible right-docked drawer width at 1080p DPR `1.42` (`492px = 346.5 × 1.42`,
+/// placing panel left at `x = 1428` and the 1px rail divider at `x = 1495`).
+pub const PANEL_DRAWER_WIDTH_CSS: f32 = 346.5;
+/// Inner-left vertical icon rail width token (`48 CSS px`, `SpMetrics::QAM_RAIL_WIDTH`).
+pub const RAIL_WIDTH_CSS: f32 = 48.0;
+/// Empirical rail width at 1080p DPR `1.42` (`67.5px` + 1px divider = `68px` at `x = 1495`).
+pub const RAIL_DRAWER_WIDTH_CSS: f32 = 47.5;
+/// Right content pane width (`300 CSS px`).
+pub const CONTENT_WIDTH_CSS: f32 = 300.0;
+/// Horizontal inner gutter inside the content pane (`16 CSS px` -> `268 CSS px` inner span).
+pub const CONTENT_PAD_X_CSS: f32 = 16.0;
+/// Vertical pitch of each rail tab (`64 CSS px`).
+pub const RAIL_TAB_HEIGHT_CSS: f32 = 64.0;
+/// Top offset of the QAM page heading inside the panel (`14 CSS px` + `2.5 CSS px` optical pad -> `y=89..119` @ 1080p).
+pub const HEADER_TOP_CSS: f32 = 14.0;
+pub const HEADER_PAD_TOP_CSS: f32 = 2.5;
+pub const HEADER_HEIGHT_CSS: f32 = 34.0;
+/// Top of the first section inside the content pane (`64 CSS px` below panel top).
+pub const BODY_TOP_CSS: f32 = 64.0;
+/// Bottom breathing clearance above the global footer so the last visible row
+/// never touches or half-line clips at the footer boundary.
+pub const BOTTOM_SAFE_PAD_CSS: f32 = 16.0;
+/// Section header height (`22 CSS px` line height, `8 CSS px` gap to first row).
+pub const SECTION_HEADER_HEIGHT_CSS: f32 = 22.0;
+pub const SECTION_HEADER_GAP_CSS: f32 = 8.0;
+/// Vertical gap between sections (`24 CSS px`, `sp.css:258:1471`).
+pub const SECTION_GAP_CSS: f32 = 24.0;
+/// Quick Settings slider row height (`44 CSS px`).
+pub const SLIDER_ROW_HEIGHT_CSS: f32 = 44.0;
+/// Standard toggle row height (`42.5 CSS px`).
+pub const TOGGLE_ROW_HEIGHT_CSS: f32 = 42.5;
+/// Full-width action button height (`40 CSS px`, `20 CSS px` gap -> `60 CSS px` pitch).
+pub const ACTION_BUTTON_HEIGHT_CSS: f32 = 40.0;
+pub const ACTION_BUTTON_GAP_CSS: f32 = 20.0;
+/// SteamOS compact toggle pill dimensions (`38 x 22 CSS px`, `16 CSS px` travel).
+pub const TOGGLE_WIDTH_CSS: f32 = 38.0;
+pub const TOGGLE_HEIGHT_CSS: f32 = 22.0;
+/// SteamOS slim slider track height (`6 CSS px`) and circular handle diameter (`24 CSS px`).
+pub const SLIDER_TRACK_HEIGHT_CSS: f32 = 6.0;
+pub const SLIDER_HANDLE_DIAMETER_CSS: f32 = 24.0;
+/// Left backdrop dim alpha (`rgba(0, 0, 0, 0.70)`, SteamOS `BackgroundGlass` `.darkblur`).
+pub const BACKDROP_DIM_ALPHA: u8 = 179;
+
+// ---------------------------------------------------------------------------
+// Exact SteamOS QAM Palette (`sp.css` cool-neutral ramp)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QamPalette;
+
+impl QamPalette {
+    /// `#0e141b` — continuous rail & content pane surface.
+    pub const PANEL_BG: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+    pub const RAIL_BG: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+    /// `rgba(255, 255, 255, 0.10)` — 1px vertical rail divider & horizontal row hairlines.
+    pub const HAIRLINE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 26);
+    /// `rgba(255, 255, 255, 0.10)` — active rail tab background when rail owns focus (`rgb(39,44,50)` on `#0e141b`).
+    pub const RAIL_TAB_FOCUSED_BG: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 26);
+    /// `#23262e` (`rgb(35, 38, 46)`) — active rail tab background when body owns focus.
+    pub const RAIL_TAB_UNFOCUSED_BG: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
+    /// `#8b929a` — idle rail tab icon & secondary muted ink.
+    pub const RAIL_ICON_IDLE: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
+    /// `#ffffff` — active rail icon, heading, focused label, thumbs.
+    pub const WHITE: Color32 = Color32::WHITE;
+    /// `rgba(255, 255, 255, 0.70)` — QAM section headers (`亮度`, `音频`, `其他`, `内置屏幕 显示缩放`).
+    pub const SECTION_HEADER_INK: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 179);
+    /// `#dcdedf` — field row labels & toggle icons.
+    pub const FIELD_LABEL_INK: Color32 = Color32::from_rgb(0xdc, 0xde, 0xdf);
+    /// `rgb(150, 150, 150)` — slider leading icons & notch labels.
+    pub const SLIDER_ICON_INK: Color32 = Color32::from_rgb(150, 150, 150);
+    /// `#b8bcbf` — subtle secondary description (`正在使用默认配置文件`).
+    pub const FIELD_SUBTEXT_INK: Color32 = Color32::from_rgb(0xb8, 0xbc, 0xbf);
+    /// `rgba(255, 255, 255, 0.15)` — focused row fill, idle buttons, slider/toggle OFF tracks (`rgb(50,55,61)`).
+    pub const SURFACE_15: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 38);
+    /// `#23262e` — dark ink on white focused action button & focused OFF toggle track.
+    pub const BUTTON_FOCUSED_INK: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
+    /// `#1a9fff` — Steam accent blue for active slider fill & ON toggle track.
+    pub const ACCENT_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
+    /// `#59bf40` — battery fill green in Performance tab.
+    pub const BATTERY_GREEN: Color32 = Color32::from_rgb(0x59, 0xbf, 0x40);
+    /// `#de3618` — critical battery / warning red.
+    pub const DANGER_RED: Color32 = Color32::from_rgb(0xde, 0x36, 0x18);
+    /// `rgb(255, 165, 0)` — Decky / plugin tab status dot.
+    pub const PLUGIN_DOT_ORANGE: Color32 = Color32::from_rgb(255, 165, 0);
+    /// Soft drop shadow under slider/toggle circular handle (`rgba(0,0,0,0.35)`).
+    pub const HANDLE_SHADOW: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 90);
+}
+
+// ---------------------------------------------------------------------------
+// Shared Pure Geometry & Bottom-Clipping Protection
+// ---------------------------------------------------------------------------
+
+/// Computed geometry for the SteamOS QAM overlay shell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QamShellGeometry {
+    /// Area between top bar and footer bar (`bounds`).
+    pub bounds: Rect,
+    /// Exposed area to the left of the sliding QAM panel (`bounds.min .. panel_rect.left()`).
+    pub exposed_backdrop: Rect,
+    /// Full QAM right drawer (`rail_rect` + `content_pane`).
+    pub panel_rect: Rect,
+    /// Inner-left vertical icon rail (`48 CSS px`).
+    pub rail_rect: Rect,
+    /// X coordinate of the 1px vertical rail/content divider.
+    pub divider_x: f32,
+    /// Right content pane (`300 CSS px`).
+    pub content_pane: Rect,
+    /// Non-scrolling title bar at top of `content_pane`.
+    pub header_rect: Rect,
+    /// Scrollable content viewport with bottom safe clearance above the footer.
+    pub viewport: Rect,
+    /// Horizontal span (`x = content_pane.left() + 16*s .. content_pane.right() - 16*s`).
+    pub content_span_x: Rangef,
+}
+
+/// Outcome of a full QAM paint pass for caller scroll/focus/layout verification.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QamPaintResult {
+    pub geometry: QamShellGeometry,
+    /// Total logical height of the rendered content (including bottom safe padding).
+    pub content_height: f32,
+    /// Number of body rows actually painted cleanly inside `viewport`.
+    pub visible_rows: usize,
+    /// Number of body rows withheld because they would clip mid-line past `viewport.bottom()`.
+    pub withheld_clipped_rows: usize,
+}
+
+/// Visibility decision for a body row inside a scroll viewport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RowVisibility {
+    /// Row is fully inside `viewport` (or explicitly allowed partial edge while scrolling).
+    Paint(Rect),
+    /// Row crosses the bottom boundary and would slice text mid-line — withhold paint.
+    WithheldBottomClip,
+    /// Row is completely outside `viewport`.
+    Outside,
+}
+
+#[inline]
+pub fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.25, 4.0)
+    } else {
+        1.0
+    }
+}
+
+/// Calibrate the SteamOS QAM layout scale to a single `1.42×` reference DPR
+/// when `ui_text_scale_pct == 100` and `!high_contrast`.
+///
+/// Eliminates the `user_scale = 1.3` double inflation (`1.34×`) observed on
+/// Odin 3 1080p (`660 -> 492px` panel, `91 -> 68px` rail, `120 -> 91px` slot,
+/// `71 -> 61px` row pitch, `44 -> 34px` knob, `71×42 -> 54×31px` toggle) while
+/// producing identical physical pixels in headless CSS-point viewports (`dpr = 1.42`,
+/// `scale = 1.0`) and preserving accessibility text scaling when `ui_text_scale_pct != 100`.
+pub fn qam_calibrated_scale(
+    screen: Rect,
+    raw_scale: f32,
+    pixels_per_point: f32,
+    ui_text_scale_pct: u8,
+    high_contrast: bool,
+) -> f32 {
+    let raw = sanitize_scale(raw_scale);
+    let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    if high_contrast || !rect_is_finite(screen) || !screen.is_positive() {
+        return raw;
+    }
+    let unit = (screen.width() / 1920.0).min(screen.height() / 1080.0);
+    let ref_scale = (unit * REFERENCE_DPR).max(ppp.recip());
+    if ui_text_scale_pct == 100 {
+        raw.min(ref_scale)
+    } else {
+        let zoom = (f32::from(ui_text_scale_pct.clamp(75, 200)) / 100.0).max(0.75);
+        sanitize_scale(ref_scale * zoom)
+    }
+}
+
+#[inline]
+fn rect_is_finite(r: Rect) -> bool {
+    r.min.x.is_finite() && r.min.y.is_finite() && r.max.x.is_finite() && r.max.y.is_finite()
+}
+
+#[inline]
+fn corner_radius(r: f32) -> CornerRadius {
+    CornerRadius::same(r.round().clamp(0.0, 255.0) as u8)
+}
+
+#[inline]
+fn font_regular(size: f32) -> FontId {
+    FontId::new(size.max(1.0), FontFamily::Proportional)
+}
+
+#[inline]
+fn font_semibold(size: f32) -> FontId {
+    FontId::new(size.max(1.0), FontFamily::Name("semibold".into()))
+}
+
+#[inline]
+fn font_bold(size: f32) -> FontId {
+    FontId::new(size.max(1.0), FontFamily::Name("bold".into()))
+}
+
+/// Compute exact 1:1 SteamOS QAM layout geometry anchored to the right edge of `screen`.
+///
+/// - Launcher (`is_ingame == false`): `bounds` spans `screen.top() + header_h .. screen.bottom() - footer_h`.
+/// - In-game (`is_ingame == true`): `bounds` spans `screen.top() .. screen.bottom() - footer_h`.
+/// - `viewport` always reserves `BOTTOM_SAFE_PAD_CSS * s` above `panel_rect.bottom()` so the
+///   last visible row never collides with or clips against the global footer bar.
+pub fn compute_steam_qam_layout(
+    screen: Rect,
+    header_h: f32,
+    footer_h: f32,
+    scale: f32,
+    extent: f32,
+    is_ingame: bool,
+) -> QamShellGeometry {
+    let s = sanitize_scale(scale);
+    let e = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 0.0 };
+    let hh = if header_h.is_finite() && header_h >= 0.0 { header_h } else { 0.0 };
+    let fh = if footer_h.is_finite() && footer_h >= 0.0 { footer_h } else { 0.0 };
+    let screen = if rect_is_finite(screen) {
+        screen
+    } else {
+        Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))
+    };
+    let screen_bottom = screen.bottom().max(screen.top());
+    let top = if is_ingame { screen.top() } else { (screen.top() + hh).clamp(screen.top(), screen_bottom) };
+    let bottom = (screen_bottom - fh).clamp(top, screen_bottom);
+    let bounds = Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), bottom));
+
+    let screen_w = screen.width().max(0.0);
+    let desired_w = PANEL_DRAWER_WIDTH_CSS * s;
+    let width = desired_w.min(screen_w * 0.90);
+    let shrink = if desired_w > 0.0 { width / desired_w } else { 0.0 };
+    let rail_w = RAIL_DRAWER_WIDTH_CSS * s * shrink;
+
+    let panel_rect = Rect::from_min_max(
+        pos2(screen.right() - width * e, top),
+        pos2(screen.right() + width * (1.0 - e), bottom),
+    );
+    let exposed_backdrop = Rect::from_min_max(
+        bounds.min,
+        pos2(panel_rect.left().clamp(bounds.left(), bounds.right()), bounds.bottom()),
+    );
+    let rail_rect = Rect::from_min_max(
+        panel_rect.min,
+        pos2(panel_rect.left() + rail_w, panel_rect.bottom()),
+    );
+    let content_pane = Rect::from_min_max(pos2(rail_rect.right(), panel_rect.top()), panel_rect.max);
+
+    let header_top = (content_pane.top() + HEADER_TOP_CSS * s).min(content_pane.bottom());
+    let header_bottom = (header_top + HEADER_HEIGHT_CSS * s).min(content_pane.bottom());
+    let header_rect = Rect::from_min_max(
+        pos2(content_pane.left(), header_top),
+        pos2(content_pane.right(), header_bottom),
+    );
+
+    let safe_bottom = (content_pane.bottom() - BOTTOM_SAFE_PAD_CSS * s).max(header_rect.bottom());
+    let viewport = Rect::from_min_max(
+        pos2(content_pane.left(), header_rect.bottom()),
+        pos2(content_pane.right(), safe_bottom),
+    );
+    let pad_l = (CONTENT_PAD_X_CSS * s).min(content_pane.width() * 0.12);
+    let pad_r = ((CONTENT_PAD_X_CSS - 1.5) * s).min(content_pane.width() * 0.12);
+    let content_span_x = Rangef::new(
+        content_pane.left() + pad_l,
+        (content_pane.right() - pad_r).max(content_pane.left() + pad_l),
+    );
+
+    QamShellGeometry {
+        bounds,
+        exposed_backdrop,
+        panel_rect,
+        rail_rect,
+        divider_x: rail_rect.right(),
+        content_pane,
+        header_rect,
+        viewport,
+        content_span_x,
+    }
+}
+
+/// Compute vertically centered, non-overlapping `64 CSS px` rail tab slots inside `rail_rect`.
+///
+/// Works identically for 6 stock tabs or 7 tabs (with Plugins/Decky as the 7th slot),
+/// matching `qam.quick-settings.default.layout.json` (`[0, 117, 48, 448]` for 7 tabs).
+/// On compact viewports the slot height shrinks continuously so slots never overlap or clip.
+pub fn compute_rail_slots(rail_rect: Rect, tab_count: usize, scale: f32) -> Vec<Rect> {
+    if tab_count == 0 || !rect_is_finite(rail_rect) || !rail_rect.is_positive() {
+        return Vec::new();
+    }
+    let s = sanitize_scale(scale);
+    let usable_h = rail_rect.height().max(0.0);
+    let slot_h = (RAIL_TAB_HEIGHT_CSS * s).min(usable_h / tab_count as f32);
+    let total_h = slot_h * tab_count as f32;
+    let start_y = (rail_rect.center().y - total_h * 0.5).max(rail_rect.top());
+    (0..tab_count)
+        .map(|i| {
+            let y0 = start_y + i as f32 * slot_h;
+            let y1 = (y0 + slot_h).min(rail_rect.bottom());
+            Rect::from_min_max(pos2(rail_rect.left(), y0), pos2(rail_rect.right(), y1))
+        })
+        .collect()
+}
+
+/// Decide whether a row should be painted inside `viewport`, preventing half-line
+/// bottom-row clipping (e.g., `刷新设备` sliced across the bottom edge above the footer).
+///
+/// - When `allow_partial_bottom` is `false` (default resting state), any row whose
+///   bottom extends more than `1.0 px` past `viewport.bottom()` is withheld cleanly
+///   (never sliced mid-text) unless it is taller than the entire viewport.
+/// - When `allow_partial_bottom` is `true` (active mid-scroll), rows clip smoothly
+///   at `viewport` bounds.
+pub fn row_clip_decision(row: Rect, viewport: Rect, allow_partial_bottom: bool) -> RowVisibility {
+    if !rect_is_finite(row) || !rect_is_finite(viewport) || !row.is_positive() || !viewport.is_positive() {
+        return RowVisibility::Outside;
+    }
+    let clipped = row.intersect(viewport);
+    if !clipped.is_positive() {
+        return RowVisibility::Outside;
+    }
+    if !allow_partial_bottom
+        && row.height() <= viewport.height() + 0.5
+        && (row.bottom() > viewport.bottom() + 1.0 || row.top() < viewport.top() - 1.0)
+    {
+        return RowVisibility::WithheldBottomClip;
+    }
+    RowVisibility::Paint(clipped)
+}
+
+/// Clamp `scroll_offset` cleanly to `[0, max_scroll]` with bottom safe clearance so
+/// scrolling to the bottom always reveals the last row completely above the footer.
+pub fn clamp_scroll_offset(content_height: f32, viewport_height: f32, scroll_offset: f32) -> f32 {
+    if !content_height.is_finite() || !viewport_height.is_finite() || !scroll_offset.is_finite() {
+        return 0.0;
+    }
+    let max_scroll = (content_height - viewport_height).max(0.0);
+    scroll_offset.clamp(0.0, max_scroll)
+}
+
+// ---------------------------------------------------------------------------
+// Tab & Row Icon Definitions + Vector Painters
+// ---------------------------------------------------------------------------
+
+/// Official SteamOS QAM vertical rail icon tabs (7-tab order matching `qam.*.png`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QamTabIcon {
+    Notifications,
+    Friends,
+    QuickSettings,
+    Performance,
+    Soundtrack,
+    Help,
+    Plugins,
+}
+
+/// Canonical 7-tab rail order matching `steamos-golden-1080p/qam.*.png`.
+pub const DEFAULT_RAIL_TABS_7: [QamTabIcon; 7] = [
+    QamTabIcon::Notifications,
+    QamTabIcon::Friends,
+    QamTabIcon::QuickSettings,
+    QamTabIcon::Performance,
+    QamTabIcon::Soundtrack,
+    QamTabIcon::Help,
+    QamTabIcon::Plugins,
+];
+
+/// Canonical 6-tab stock rail order (when Plugins/Decky is absent).
+pub const DEFAULT_RAIL_TABS_6: [QamTabIcon; 6] = [
+    QamTabIcon::Notifications,
+    QamTabIcon::Friends,
+    QamTabIcon::QuickSettings,
+    QamTabIcon::Performance,
+    QamTabIcon::Soundtrack,
+    QamTabIcon::Help,
+];
+
+/// Vector row icons for Quick Settings and Performance controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QamRowIcon {
+    None,
+    BrightnessSun,
+    VolumeSpeaker,
+    VolumeMuted,
+    Microphone,
+    Airplane,
+    Wifi,
+    Bluetooth,
+    NightMode,
+    DisableFrameLimit,
+    AllowTearing,
+    HalfRateShading,
+    ManualGpuClock,
+    Gear,
+}
+
+fn poly(p: &Painter, pts: Vec<Pos2>, fill: Color32) {
+    p.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
+}
+
+/// Paint a crisp, resolution-independent SteamOS rail icon centered at `center`.
+pub fn paint_rail_icon(
+    p: &Painter,
+    center: Pos2,
+    size: f32,
+    icon: QamTabIcon,
+    ink: Color32,
+    cut: Color32,
+) {
+    if !size.is_finite() || size <= 0.5 {
+        return;
+    }
+    let u = size / 24.0;
+    let at = |x: f32, y: f32| center + vec2(x, y) * u;
+    match icon {
+        QamTabIcon::Notifications => {
+            // Solid bell dome + flared skirt + rim + bottom clapper.
+            p.circle_filled(at(0.0, -7.8), 1.6 * u, ink);
+            p.circle_filled(at(0.0, -2.5), 5.6 * u, ink);
+            poly(p, vec![at(-5.6, -2.5), at(5.6, -2.5), at(7.4, 4.4), at(-7.4, 4.4)], ink);
+            p.rect_filled(Rect::from_min_max(at(-8.4, 4.0), at(8.4, 6.2)), corner_radius(1.0 * u), ink);
+            p.circle_filled(at(0.0, 8.2), 2.3 * u, ink);
+        }
+        QamTabIcon::Friends => {
+            // Two silhouettes (SteamOS Friends pair).
+            p.circle_filled(at(-4.2, -4.4), 3.3 * u, ink);
+            p.circle_filled(at(4.8, -3.6), 2.8 * u, ink);
+            // Left person shoulders (rounded arch).
+            p.rect_filled(
+                Rect::from_min_max(at(-9.6, 0.8), at(1.2, 7.6)),
+                CornerRadius { nw: (4.5 * u).round() as u8, ne: (4.5 * u).round() as u8, sw: 1, se: 1 },
+                ink,
+            );
+            // Right person shoulders.
+            p.rect_filled(
+                Rect::from_min_max(at(1.8, 1.2), at(9.6, 7.2)),
+                CornerRadius { nw: (3.8 * u).round() as u8, ne: (3.8 * u).round() as u8, sw: 1, se: 1 },
+                ink,
+            );
+        }
+        QamTabIcon::QuickSettings => {
+            // 8-tooth solid gear with circular center cutout.
+            p.circle_filled(center, 7.6 * u, ink);
+            for tooth in 0..8 {
+                let theta = tooth as f32 * std::f32::consts::FRAC_PI_4;
+                let (sin, cos) = theta.sin_cos();
+                let n = vec2(cos, sin) * u;
+                let t = vec2(-sin, cos) * u;
+                poly(
+                    p,
+                    vec![
+                        center + n * 6.5 - t * 2.5,
+                        center + n * 10.2 - t * 1.7,
+                        center + n * 10.2 + t * 1.7,
+                        center + n * 6.5 + t * 2.5,
+                    ],
+                    ink,
+                );
+            }
+            p.circle_filled(center, 3.3 * u, cut);
+        }
+        QamTabIcon::Performance => {
+            // Solid circle with high-contrast lightning bolt cutout.
+            p.circle_filled(center, 9.5 * u, ink);
+            poly(p, vec![at(2.0, -6.8), at(-3.8, 1.2), at(1.4, 1.2)], cut);
+            poly(p, vec![at(-1.8, 6.8), at(3.8, -1.2), at(-1.4, -1.2)], cut);
+        }
+        QamTabIcon::Soundtrack => {
+            // Solid circle with beamed double eighth-note cutout (matches qam.soundtrack.default.png).
+            p.circle_filled(center, 9.5 * u, ink);
+            let stem = Stroke::new(1.7 * u, cut);
+            p.circle_filled(at(-3.8, 3.6), 2.1 * u, cut);
+            p.circle_filled(at(2.6, 2.2), 2.1 * u, cut);
+            p.line_segment([at(-2.0, 3.4), at(-2.0, -4.6)], stem);
+            p.line_segment([at(4.4, 2.0), at(4.4, -5.8)], stem);
+            poly(p, vec![at(-2.8, -5.0), at(5.2, -6.5), at(5.2, -4.4), at(-2.8, -2.9)], cut);
+        }
+        QamTabIcon::Help => {
+            // Solid speech bubble with question mark cutout.
+            p.circle_filled(at(0.0, -1.2), 8.2 * u, ink);
+            poly(p, vec![at(-2.6, 5.2), at(3.8, 5.2), at(-1.0, 9.6)], ink);
+            p.line(
+                vec![
+                    at(-2.1, -3.7),
+                    at(-1.4, -5.1),
+                    at(1.2, -5.3),
+                    at(2.5, -4.1),
+                    at(1.8, -2.5),
+                    at(0.0, -1.3),
+                    at(0.0, 0.3),
+                ],
+                Stroke::new(1.6 * u, cut),
+            );
+            p.circle_filled(at(0.0, 2.7), 1.05 * u, cut);
+        }
+        QamTabIcon::Plugins => {
+            // Vertical 2-prong electric plug (matches Decky icon in qam.quick-settings.default.png).
+            let prong = Stroke::new(2.0 * u, ink);
+            p.line_segment([at(-3.2, -9.2), at(-3.2, -4.0)], prong);
+            p.line_segment([at(3.2, -9.2), at(3.2, -4.0)], prong);
+            // Plug flange + body.
+            p.rect_filled(Rect::from_min_max(at(-7.2, -4.4), at(7.2, -1.6)), corner_radius(1.0 * u), ink);
+            p.rect_filled(
+                Rect::from_min_max(at(-5.8, -2.0), at(5.8, 4.4)),
+                CornerRadius { nw: 0, ne: 0, sw: (4.5 * u).round() as u8, se: (4.5 * u).round() as u8 },
+                ink,
+            );
+            // Bottom cord stem.
+            p.rect_filled(Rect::from_min_max(at(-1.3, 4.0), at(1.3, 9.4)), corner_radius(0.6 * u), ink);
+        }
+    }
+}
+
+/// Paint a crisp `20x20 CSS px` Quick Settings / Performance row icon centered at `center`.
+pub fn paint_row_icon(p: &Painter, center: Pos2, size: f32, icon: QamRowIcon, ink: Color32, bg: Color32) {
+    if icon == QamRowIcon::None || !size.is_finite() || size <= 0.5 {
+        return;
+    }
+    let u = size / 20.0;
+    let at = |x: f32, y: f32| center + vec2(x, y) * u;
+    match icon {
+        QamRowIcon::None => {}
+        QamRowIcon::BrightnessSun => {
+            p.circle_filled(center, 3.6 * u, ink);
+            let ray = Stroke::new(1.5 * u, ink);
+            for i in 0..8 {
+                let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                let d = vec2(cos, sin) * u;
+                p.line_segment([center + d * 5.6, center + d * 8.2], ray);
+            }
+        }
+        QamRowIcon::VolumeSpeaker | QamRowIcon::VolumeMuted => {
+            // Speaker cone body.
+            p.rect_filled(Rect::from_min_max(at(-7.6, -2.8), at(-4.0, 2.8)), corner_radius(0.8 * u), ink);
+            poly(p, vec![at(-4.5, -2.8), at(0.4, -6.4), at(0.4, 6.4), at(-4.5, 2.8)], ink);
+            if icon == QamRowIcon::VolumeMuted {
+                let s = Stroke::new(1.5 * u, ink);
+                p.line_segment([at(2.8, -2.8), at(7.6, 2.8)], s);
+                p.line_segment([at(7.6, -2.8), at(2.8, 2.8)], s);
+            } else {
+                let wave = Stroke::new(1.4 * u, ink);
+                for r in [3.2_f32, 6.0] {
+                    let pts: Vec<Pos2> = (-3..=3)
+                        .map(|k| {
+                            let a = k as f32 * 0.22;
+                            at(1.2 + r * a.cos(), r * a.sin())
+                        })
+                        .collect();
+                    p.line(pts, wave);
+                }
+            }
+        }
+        QamRowIcon::Microphone => {
+            // Capsule head + U cradle + stem + foot.
+            p.rect_filled(
+                Rect::from_min_max(at(-2.8, -8.2), at(2.8, 0.8)),
+                corner_radius(2.8 * u),
+                ink,
+            );
+            let cradle = Stroke::new(1.5 * u, ink);
+            let arc: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let a = std::f32::consts::PI * (i as f32 / 8.0);
+                    at(-5.2 * a.cos(), -1.0 + 5.2 * a.sin())
+                })
+                .collect();
+            p.line(arc, cradle);
+            p.line_segment([at(0.0, 4.2), at(0.0, 7.6)], cradle);
+            p.line_segment([at(-3.2, 7.6), at(3.2, 7.6)], cradle);
+        }
+        QamRowIcon::Airplane => {
+            // Horizontal right-pointing airplane silhouette matching golden.
+            poly(p, vec![at(-7.6, -1.2), at(7.8, -1.0), at(9.2, 0.0), at(7.8, 1.0), at(-7.6, 1.2)], ink);
+            // Swept wings.
+            poly(p, vec![at(-1.8, -1.0), at(1.2, -1.0), at(-2.4, -7.8), at(-4.2, -7.8)], ink);
+            poly(p, vec![at(-1.8, 1.0), at(1.2, 1.0), at(-2.4, 7.8), at(-4.2, 7.8)], ink);
+            // Tail fin.
+            poly(p, vec![at(-6.8, -1.0), at(-5.0, -1.0), at(-7.4, -4.6), at(-8.6, -4.6)], ink);
+            poly(p, vec![at(-6.8, 1.0), at(-5.0, 1.0), at(-7.4, 4.6), at(-8.6, 4.6)], ink);
+        }
+        QamRowIcon::Wifi => {
+            // Bottom-left broadcast Wi-Fi symbol (matches golden Wi-Fi icon).
+            let origin = at(-6.6, 6.4);
+            p.circle_filled(origin + vec2(1.4 * u, -1.4 * u), 1.7 * u, ink);
+            let stroke = Stroke::new(1.8 * u, ink);
+            for r in [5.5_f32, 9.2, 12.8] {
+                let pts: Vec<Pos2> = (0..=8)
+                    .map(|i| {
+                        let a = -std::f32::consts::FRAC_PI_2 * (i as f32 / 8.0);
+                        origin + vec2(r * a.cos(), r * a.sin()) * u
+                    })
+                    .collect();
+                p.line(pts, stroke);
+            }
+        }
+        QamRowIcon::Bluetooth => {
+            let s = Stroke::new(1.6 * u, ink);
+            p.line(
+                vec![
+                    at(-3.8, -3.8),
+                    at(4.2, 3.6),
+                    at(0.0, 7.6),
+                    at(0.0, -7.6),
+                    at(4.2, -3.6),
+                    at(-3.8, 3.8),
+                ],
+                s,
+            );
+        }
+        QamRowIcon::NightMode => {
+            // Half-filled sun circle with 8 short rays (matches golden Night Mode icon).
+            p.circle_stroke(center, 4.4 * u, Stroke::new(1.4 * u, ink));
+            // Fill right half of the sun disc.
+            let right_half: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / 8.0);
+                    center + vec2(4.2 * a.cos(), 4.2 * a.sin()) * u
+                })
+                .collect();
+            poly(p, right_half, ink);
+            let ray = Stroke::new(1.4 * u, ink);
+            for i in 0..8 {
+                let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                let d = vec2(cos, sin) * u;
+                p.line_segment([center + d * 6.4, center + d * 8.4], ray);
+            }
+        }
+        QamRowIcon::DisableFrameLimit => {
+            // 3 vertical frame-pacing bars.
+            for x in [-5.4_f32, -1.2, 3.0] {
+                p.rect_filled(Rect::from_min_max(at(x, -5.6), at(x + 2.4, 5.6)), corner_radius(0.5 * u), ink);
+            }
+        }
+        QamRowIcon::AllowTearing => {
+            let s = Stroke::new(1.5 * u, ink);
+            p.line(
+                vec![at(-6.8, -2.0), at(-3.5, -5.6), at(0.0, -2.4), at(3.5, -5.6), at(6.8, -2.0), at(0.0, 6.0), at(-6.8, -2.0)],
+                s,
+            );
+        }
+        QamRowIcon::HalfRateShading => {
+            // 3x3 checkerboard squares.
+            for r in 0..3 {
+                for c in 0..3 {
+                    if (r + c) % 2 == 0 {
+                        let x0 = -6.0 + c as f32 * 4.2;
+                        let y0 = -6.0 + r as f32 * 4.2;
+                        p.rect_filled(Rect::from_min_max(at(x0, y0), at(x0 + 3.8, y0 + 3.8)), 0.0, ink);
+                    }
+                }
+            }
+        }
+        QamRowIcon::ManualGpuClock => {
+            let arc: Vec<Pos2> = (0..=10)
+                .map(|i| {
+                    let a = std::f32::consts::PI * (1.0 + i as f32 / 10.0);
+                    at(7.0 * a.cos(), 2.5 + 7.0 * a.sin())
+                })
+                .collect();
+            p.line(arc, Stroke::new(1.5 * u, ink));
+            p.line_segment([at(0.0, 3.0), at(3.6, -2.4)], Stroke::new(1.6 * u, ink));
+            p.circle_filled(at(0.0, 3.0), 1.4 * u, ink);
+        }
+        QamRowIcon::Gear => {
+            paint_rail_icon(p, center, size * 0.9, QamTabIcon::QuickSettings, ink, bg);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Primitives (Shell, Rail, Header, Sections, Sliders, Toggles, Buttons)
+// ---------------------------------------------------------------------------
+
+/// Paint the left exposed dim veil (`rgba(0,0,0,0.70 * extent)`).
+/// Callers invoking `modal_backdrop_paint::paint_launcher_qam_underlay` MUST call
+/// that BEFORE this function so the same-frame Gaussian blur runs beneath the dim.
+pub fn paint_qam_backdrop_veil(p: &Painter, exposed: Rect, extent: f32) {
+    if !rect_is_finite(exposed) || !exposed.is_positive() || !extent.is_finite() {
+        return;
+    }
+    let e = extent.clamp(0.0, 1.0);
+    if e <= 0.0 {
+        return;
+    }
+    let alpha = (f32::from(BACKDROP_DIM_ALPHA) * e).round().clamp(0.0, 255.0) as u8;
+    if alpha > 0 {
+        p.with_clip_rect(exposed.intersect(p.clip_rect()))
+            .rect_filled(exposed, 0.0, Color32::from_black_alpha(alpha));
+    }
+}
+
+/// Paint the continuous dark QAM panel (`#0e141b`) and crisp 1px vertical rail divider.
+pub fn paint_qam_shell(p: &Painter, geom: &QamShellGeometry, scale: f32) {
+    let clip = geom.bounds.intersect(p.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let sp = p.with_clip_rect(clip);
+    sp.rect_filled(geom.panel_rect, 0.0, QamPalette::PANEL_BG);
+    let _ = scale;
+    let ppp = p.ctx().pixels_per_point().max(1.0);
+    let div_x = ((geom.divider_x * ppp).floor() + 0.5) / ppp;
+    sp.line_segment(
+        [pos2(div_x, geom.panel_rect.top()), pos2(div_x, geom.panel_rect.bottom())],
+        Stroke::new(1.0 / ppp, QamPalette::HAIRLINE),
+    );
+}
+
+/// Paint a single icon rail slot (`48 x 64 CSS px`).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_qam_rail_tab(
+    p: &Painter,
+    slot: Rect,
+    icon: QamTabIcon,
+    selected: bool,
+    rail_focused: bool,
+    orange_dot: bool,
+    unread_count: usize,
+    scale: f32,
+) {
+    let visible = slot.intersect(p.clip_rect());
+    if !visible.is_positive() {
+        return;
+    }
+    let s = sanitize_scale(scale);
+    let sp = p.with_clip_rect(visible);
+    let (bg, ink, icon_scale) = if selected && rail_focused {
+        (Some(QamPalette::RAIL_TAB_FOCUSED_BG), QamPalette::WHITE, 26.5 / 24.0)
+    } else if selected {
+        (Some(QamPalette::RAIL_TAB_UNFOCUSED_BG), QamPalette::RAIL_ICON_IDLE, 1.0)
+    } else {
+        (None, QamPalette::RAIL_ICON_IDLE, 1.0)
+    };
+    if let Some(fill) = bg {
+        sp.rect_filled(slot, 0.0, fill);
+    }
+    let cut = match (selected, rail_focused) {
+        (true, true) => Color32::from_rgb(38, 43, 50),
+        (true, false) => QamPalette::RAIL_TAB_UNFOCUSED_BG,
+        (false, _) => QamPalette::RAIL_BG,
+    };
+    let icon_size = (24.0 * s * icon_scale)
+        .min(slot.width() * 0.78)
+        .min(slot.height() * 0.78);
+    paint_rail_icon(&sp, slot.center(), icon_size, icon, ink, cut);
+
+    if orange_dot {
+        let dot_r = 5.0 * s;
+        let dot_c = pos2(slot.left() + 35.0 * s, slot.top() + 13.0 * s);
+        sp.circle_filled(dot_c, dot_r, QamPalette::PLUGIN_DOT_ORANGE);
+    }
+    if unread_count > 0 {
+        let badge_text = if unread_count > 99 {
+            "99+".to_owned()
+        } else {
+            unread_count.to_string()
+        };
+        let badge_h = 16.0 * s;
+        let badge_w = (badge_text.len() as f32 * 7.5 * s + 8.0 * s).max(badge_h);
+        let badge = Rect::from_min_size(
+            pos2(slot.right() - badge_w - 4.0 * s, slot.top() + 5.0 * s),
+            vec2(badge_w, badge_h),
+        );
+        sp.rect_filled(badge, corner_radius(3.0 * s), QamPalette::ACCENT_BLUE);
+        sp.text(
+            badge.center(),
+            Align2::CENTER_CENTER,
+            badge_text,
+            font_bold(10.0 * s),
+            QamPalette::WHITE,
+        );
+    }
+}
+
+/// Paint the non-scrolling QAM heading (`22 CSS px` Bold `#ffffff`, no divider hairline).
+pub fn paint_qam_header(p: &Painter, geom: &QamShellGeometry, title: &str, scale: f32) {
+    let clip = geom.header_rect.intersect(p.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let s = sanitize_scale(scale);
+    let sp = p.with_clip_rect(clip);
+    let left = geom.content_span_x.min;
+    let max_w = geom.content_span_x.span().max(1.0);
+    let mut job = egui::text::LayoutJob::simple(
+        title.to_owned(),
+        font_bold(22.0 * s),
+        QamPalette::WHITE,
+        max_w,
+    );
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('\u{2026}');
+    let galley = sp.layout_job(job);
+    sp.galley(pos2(left, geom.header_rect.top() + HEADER_PAD_TOP_CSS * s), galley, QamPalette::WHITE);
+}
+
+/// Paint a QAM section heading (`16 CSS px` SemiBold `rgba(255,255,255,0.70)`, NO underline).
+pub fn paint_qam_section_header(p: &Painter, rect: Rect, title: &str, scale: f32) {
+    let clip = rect.intersect(p.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let s = sanitize_scale(scale);
+    let sp = p.with_clip_rect(clip);
+    let mut job = egui::text::LayoutJob::simple(
+        title.to_owned(),
+        font_semibold(16.0 * s),
+        QamPalette::SECTION_HEADER_INK,
+        rect.width().max(1.0),
+    );
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('\u{2026}');
+    let galley = sp.layout_job(job);
+    let y = rect.center().y - galley.size().y * 0.5 - 1.0 * s;
+    sp.galley(pos2(rect.left(), y), galley, QamPalette::SECTION_HEADER_INK);
+}
+
+fn paint_row_separator(p: &Painter, content_span_x: Rangef, y: f32, scale: f32) {
+    let ppp = p.ctx().pixels_per_point().max(1.0);
+    let snapped_y = ((y * ppp).floor() + 0.5) / ppp;
+    let thickness = (1.0 * scale).max(1.0 / ppp);
+    p.line_segment(
+        [pos2(content_span_x.min, snapped_y), pos2(content_span_x.max, snapped_y)],
+        Stroke::new(thickness, QamPalette::HAIRLINE),
+    );
+}
+
+/// Paint a Quick Settings compact icon + slider row (`44 CSS px` tall, matching `亮度` / `音频` rows).
+///
+/// Layout matches `qam.quick-settings.default.layout.json`:
+/// - Leading icon `20x20 CSS px` at `x = content_span_x.min`.
+/// - Slider track `240 CSS px` wide (`6 CSS px` tall, `r=3`) starting `30 CSS px` right of `content_span_x.min`.
+/// - Circular white thumb `24 CSS px` diameter centered along track travel `[left+12 .. right-12]`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_qam_slider_row(
+    p: &Painter,
+    row_rect: Rect,
+    content_span_x: Rangef,
+    icon: QamRowIcon,
+    fraction: f32,
+    focused: bool,
+    show_separator: bool,
+    scale: f32,
+) -> Rect {
+    let s = sanitize_scale(scale);
+    let frac = if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { 0.0 };
+    let clip = row_rect.intersect(p.clip_rect());
+    if focused && clip.is_positive() {
+        p.with_clip_rect(clip).rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
+    }
+    let cy = row_rect.center().y;
+    let icon_color = if focused { QamPalette::WHITE } else { QamPalette::SLIDER_ICON_INK };
+    let icon_bg = if focused { Color32::from_rgb(50, 55, 61) } else { QamPalette::PANEL_BG };
+    if icon != QamRowIcon::None {
+        paint_row_icon(p, pos2(content_span_x.min + 10.0 * s, cy), 20.0 * s, icon, icon_color, icon_bg);
+    }
+    let track_left = if icon != QamRowIcon::None {
+        content_span_x.min + 30.0 * s
+    } else {
+        content_span_x.min
+    };
+    // Golden DOM: slider track ends 2px beyond nominal 268 span (`94 + 240 = 334`).
+    let track_right = (content_span_x.max + 2.0 * s).min(row_rect.right() - 12.0 * s).max(track_left + 1.0);
+    let track_h = SLIDER_TRACK_HEIGHT_CSS * s;
+    let track = Rect::from_min_max(
+        pos2(track_left, cy - track_h * 0.5),
+        pos2(track_right, cy + track_h * 0.5),
+    );
+    let r = corner_radius(track_h * 0.5);
+    p.rect_filled(track, r, QamPalette::SURFACE_15);
+
+    let thumb_r = (SLIDER_HANDLE_DIAMETER_CSS * 0.5) * s;
+    let travel_min = (track.left() + thumb_r).min(track.center().x);
+    let travel_max = (track.right() - thumb_r).max(travel_min);
+    let thumb_x = travel_min + frac * (travel_max - travel_min);
+    if frac > 0.001 {
+        let active_right = if frac >= 0.999 { track.right() } else { thumb_x };
+        let active = Rect::from_min_max(track.min, pos2(active_right.max(track.left()), track.bottom()));
+        p.rect_filled(active, r, QamPalette::ACCENT_BLUE);
+    }
+    if focused {
+        p.circle_stroke(pos2(thumb_x, cy), thumb_r + 2.0 * s, Stroke::new(3.0 * s, QamPalette::SURFACE_15));
+    }
+    p.circle_filled(pos2(thumb_x, cy), thumb_r + 1.0 * s, QamPalette::HANDLE_SHADOW);
+    p.circle_filled(pos2(thumb_x, cy), thumb_r, QamPalette::WHITE);
+
+    if show_separator {
+        paint_row_separator(p, content_span_x, row_rect.bottom(), s);
+    }
+    track
+}
+
+/// Paint a labeled + optionally notched Performance slider row (e.g., `性能叠加界面等级`, `帧率限制`, `缩放模式`).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_qam_labeled_slider_row(
+    p: &Painter,
+    row_rect: Rect,
+    content_span_x: Rangef,
+    label: &str,
+    value_text: &str,
+    fraction: f32,
+    tick_labels: &[&str],
+    focused: bool,
+    show_separator: bool,
+    scale: f32,
+) -> Rect {
+    let s = sanitize_scale(scale);
+    let frac = if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { 0.0 };
+    let clip = row_rect.intersect(p.clip_rect());
+    if !clip.is_positive() {
+        return Rect::NOTHING;
+    }
+    let sp = p.with_clip_rect(clip);
+    if focused {
+        sp.rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
+    }
+    let ink = if focused { QamPalette::WHITE } else { QamPalette::FIELD_LABEL_INK };
+    let label_y = row_rect.top() + 8.0 * s;
+    let value_w = if value_text.is_empty() {
+        0.0
+    } else {
+        sp.layout_no_wrap(value_text.to_owned(), font_regular(16.0 * s), ink).size().x + 8.0 * s
+    };
+    let mut job = egui::text::LayoutJob::simple(
+        label.to_owned(),
+        font_regular(16.0 * s),
+        ink,
+        (content_span_x.span() - value_w).max(1.0),
+    );
+    job.wrap.max_rows = 1;
+    job.wrap.overflow_character = Some('\u{2026}');
+    let label_g = sp.layout_job(job);
+    sp.galley(pos2(content_span_x.min, label_y), label_g, ink);
+    if !value_text.is_empty() {
+        sp.text(
+            pos2(content_span_x.max, label_y),
+            Align2::RIGHT_TOP,
+            value_text,
+            font_regular(16.0 * s),
+            ink,
+        );
+    }
+
+    let track_h = SLIDER_TRACK_HEIGHT_CSS * s;
+    let track_cy = row_rect.top() + 46.0 * s;
+    let track_right = (content_span_x.max + 2.0 * s).min(row_rect.right() - 12.0 * s);
+    let track = Rect::from_min_max(
+        pos2(content_span_x.min, track_cy - track_h * 0.5),
+        pos2(track_right.max(content_span_x.min + 1.0), track_cy + track_h * 0.5),
+    );
+    let r = corner_radius(track_h * 0.5);
+    sp.rect_filled(track, r, QamPalette::SURFACE_15);
+
+    let thumb_r = (SLIDER_HANDLE_DIAMETER_CSS * 0.5) * s;
+    let travel_min = (track.left() + thumb_r).min(track.center().x);
+    let travel_max = (track.right() - thumb_r).max(travel_min);
+    let thumb_x = travel_min + frac * (travel_max - travel_min);
+    if frac > 0.001 {
+        let active_right = if frac >= 0.999 { track.right() } else { thumb_x };
+        sp.rect_filled(Rect::from_min_max(track.min, pos2(active_right, track.bottom())), r, QamPalette::ACCENT_BLUE);
+    }
+    sp.circle_filled(pos2(thumb_x, track_cy), thumb_r + 1.0 * s, QamPalette::HANDLE_SHADOW);
+    sp.circle_filled(pos2(thumb_x, track_cy), thumb_r, QamPalette::WHITE);
+
+    if tick_labels.len() >= 2 {
+        let n = tick_labels.len();
+        let tick_y = track_cy + thumb_r + 5.0 * s;
+        for (i, &text) in tick_labels.iter().enumerate() {
+            let t = i as f32 / (n - 1) as f32;
+            let x = travel_min + t * (travel_max - travel_min);
+            let align = if i == 0 {
+                Align2::LEFT_TOP
+            } else if i + 1 == n {
+                Align2::RIGHT_TOP
+            } else {
+                Align2::CENTER_TOP
+            };
+            let anchor_x = if i == 0 {
+                track.left()
+            } else if i + 1 == n {
+                track.right()
+            } else {
+                x
+            };
+            sp.text(pos2(anchor_x, tick_y), align, text, font_bold(10.0 * s), QamPalette::SLIDER_ICON_INK);
+        }
+    }
+    if show_separator {
+        paint_row_separator(&sp, content_span_x, row_rect.bottom(), s);
+    }
+    track
+}
+
+/// Paint a SteamOS QAM toggle row (`42.5 CSS px`, matching `飞行模式` / `Wi-Fi` / `蓝牙` / `夜间模式` / `自动缩放 UI`).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_qam_toggle_row(
+    p: &Painter,
+    row_rect: Rect,
+    content_span_x: Rangef,
+    icon: QamRowIcon,
+    label: &str,
+    on: bool,
+    focused: bool,
+    show_separator: bool,
+    scale: f32,
+) {
+    let s = sanitize_scale(scale);
+    let clip = row_rect.intersect(p.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let sp = p.with_clip_rect(clip);
+    if focused {
+        sp.rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
+    }
+
+    let cy = row_rect.center().y;
+    let toggle_w = TOGGLE_WIDTH_CSS * s;
+    let toggle_h = TOGGLE_HEIGHT_CSS * s;
+    // DOM JSON: toggle is at x=290..328 (`4 CSS px` right margin inside `x_pad + 268 = 332`).
+    let toggle_right = (content_span_x.max - 4.0 * s).max(content_span_x.min + toggle_w);
+    let toggle_rect = Rect::from_min_max(
+        pos2(toggle_right - toggle_w, cy - toggle_h * 0.5),
+        pos2(toggle_right, cy + toggle_h * 0.5),
+    );
+
+    let ink = if focused { QamPalette::WHITE } else { QamPalette::FIELD_LABEL_INK };
+    let icon_bg = if focused { Color32::from_rgb(50, 55, 61) } else { QamPalette::PANEL_BG };
+    let mut text_x = content_span_x.min;
+    if icon != QamRowIcon::None {
+        paint_row_icon(&sp, pos2(content_span_x.min + 10.0 * s, cy), 20.0 * s, icon, ink, icon_bg);
+        text_x += 30.5 * s;
+    }
+    let max_label_w = (toggle_rect.left() - 10.0 * s - text_x).max(1.0);
+    let mut job = egui::text::LayoutJob::simple(label.to_owned(), font_regular(16.0 * s), ink, max_label_w);
+    job.wrap.max_rows = 2;
+    job.wrap.overflow_character = Some('\u{2026}');
+    let galley = sp.layout_job(job);
+    sp.galley(pos2(text_x, cy - galley.size().y * 0.5 - 1.0 * s), galley, ink);
+
+    // Focused toggle outer halo (`sp.css:19:27655`: 132% height, 120% width).
+    if focused {
+        let halo_w = toggle_w * 1.20;
+        let halo_h = toggle_h * 1.32;
+        let halo = Rect::from_center_size(toggle_rect.center(), vec2(halo_w, halo_h));
+        sp.rect_filled(halo, corner_radius(halo_h * 0.5), QamPalette::RAIL_ICON_IDLE);
+    }
+
+    let track_fill = if on {
+        QamPalette::ACCENT_BLUE
+    } else if focused {
+        QamPalette::BUTTON_FOCUSED_INK
+    } else {
+        QamPalette::SURFACE_15
+    };
+    sp.rect_filled(toggle_rect, corner_radius(toggle_h * 0.5), track_fill);
+    let thumb_r = toggle_h * 0.5;
+    let thumb_x = if on {
+        toggle_rect.right() - thumb_r
+    } else {
+        toggle_rect.left() + thumb_r
+    };
+    sp.circle_filled(pos2(thumb_x, cy), thumb_r + 0.5 * s, QamPalette::HANDLE_SHADOW);
+    sp.circle_filled(pos2(thumb_x, cy), thumb_r, QamPalette::WHITE);
+
+    if show_separator && !focused {
+        paint_row_separator(&sp, content_span_x, row_rect.bottom(), s);
+    }
+}
+
+/// Paint a full-width QAM action button (`268 x 40 CSS px`, `r=2px`).
+pub fn paint_qam_action_button(
+    p: &Painter,
+    row_rect: Rect,
+    content_span_x: Rangef,
+    label: &str,
+    focused: bool,
+    scale: f32,
+) {
+    let s = sanitize_scale(scale);
+    let clip = row_rect.intersect(p.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let sp = p.with_clip_rect(clip);
+    if focused {
+        // Outer full-pane subtle wrapper highlight matching qam.performance.basic-view.png.
+        sp.rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
+    }
+    let btn_h = (ACTION_BUTTON_HEIGHT_CSS * s).min(row_rect.height());
+    let btn = Rect::from_min_max(
+        pos2(content_span_x.min, row_rect.center().y - btn_h * 0.5),
+        pos2(content_span_x.max, row_rect.center().y + btn_h * 0.5),
+    );
+    let (bg, fg) = if focused {
+        (QamPalette::WHITE, QamPalette::BUTTON_FOCUSED_INK)
+    } else {
+        (QamPalette::SURFACE_15, QamPalette::FIELD_LABEL_INK)
+    };
+    sp.rect_filled(btn, corner_radius(2.0 * s), bg);
+    sp.text(btn.center(), Align2::CENTER_CENTER, label, font_regular(16.0 * s), fg);
+}
+
+/// Paint a QAM dropdown/combobox row (`性能配置文件` -> `均衡 ▾`).
+pub fn paint_qam_dropdown_row(
+    p: &Painter,
+    row_rect: Rect,
+    content_span_x: Rangef,
+    label: &str,
+    selected_value: &str,
+    focused: bool,
+    scale: f32,
+) {
+    let s = sanitize_scale(scale);
+    let clip = row_rect.intersect(p.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let sp = p.with_clip_rect(clip);
+    if focused {
+        sp.rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
+    }
+    let ink = if focused { QamPalette::WHITE } else { QamPalette::FIELD_LABEL_INK };
+    sp.text(
+        pos2(content_span_x.min, row_rect.top() + 4.0 * s),
+        Align2::LEFT_TOP,
+        label,
+        font_regular(16.0 * s),
+        ink,
+    );
+    let box_rect = Rect::from_min_size(
+        pos2(content_span_x.min, row_rect.top() + 30.0 * s),
+        vec2((content_span_x.span() + 2.0 * s).min(row_rect.width() - 28.0 * s), 40.0 * s),
+    );
+    sp.rect_filled(box_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
+    sp.text(
+        pos2(box_rect.left() + 16.0 * s, box_rect.center().y),
+        Align2::LEFT_CENTER,
+        selected_value,
+        font_regular(16.0 * s),
+        QamPalette::FIELD_LABEL_INK,
+    );
+    // Downward chevron triangle on right.
+    let cx = box_rect.right() - 20.0 * s;
+    let cy = box_rect.center().y;
+    poly(
+        &sp,
+        vec![
+            pos2(cx - 5.0 * s, cy - 2.5 * s),
+            pos2(cx + 5.0 * s, cy - 2.5 * s),
+            pos2(cx, cy + 3.5 * s),
+        ],
+        QamPalette::FIELD_LABEL_INK,
+    );
+}
+
+/// Paint the Performance tab battery hero (`电量充满` / `%` + optional wattage readout).
+///
+/// Wattage belongs ONLY inside the QAM Performance tab — never on the default top bar
+/// or Quick Settings main controls.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_qam_battery_hero(
+    p: &Painter,
+    row_rect: Rect,
+    content_span_x: Rangef,
+    percent: Option<u8>,
+    charging: bool,
+    full: bool,
+    status_text: &str,
+    wattage_detail: Option<&str>,
+    focused: bool,
+    scale: f32,
+) {
+    let s = sanitize_scale(scale);
+    let clip = row_rect.intersect(p.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let sp = p.with_clip_rect(clip);
+    if focused {
+        sp.rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
+    }
+
+    // Battery outline matching qam.performance.default.layout.json (`24x40` container, `16x30.5` body).
+    let bat_w = 20.0 * s;
+    let bat_h = 33.0 * s;
+    let bat_x = content_span_x.min + 2.0 * s;
+    let bat_y = row_rect.top() + 12.0 * s;
+    let tip = Rect::from_center_size(pos2(bat_x + bat_w * 0.5, bat_y - 1.8 * s), vec2(bat_w * 0.44, 3.0 * s));
+    sp.rect_filled(tip, 0.0, QamPalette::WHITE);
+    let body = Rect::from_min_size(pos2(bat_x, bat_y), vec2(bat_w, bat_h));
+    let rim = (1.6 * s).max(1.0);
+    sp.rect_stroke(body, corner_radius(1.5 * s), Stroke::new(rim, QamPalette::WHITE), StrokeKind::Inside);
+
+    let level = if full {
+        1.0
+    } else {
+        percent.map_or(0.0, |v| f32::from(v.min(100)) / 100.0)
+    };
+    let fill_color = if percent.is_some_and(|v| v <= 15) && !charging && !full {
+        QamPalette::DANGER_RED
+    } else if full || charging {
+        QamPalette::BATTERY_GREEN
+    } else {
+        QamPalette::WHITE
+    };
+    let well = body.shrink(rim + 1.2 * s);
+    if level > 0.0 && well.is_positive() {
+        let fill_top = well.bottom() - level * well.height();
+        sp.rect_filled(Rect::from_min_max(pos2(well.left(), fill_top), well.max), 0.0, fill_color);
+    }
+    if full || charging {
+        let c = well.center();
+        poly(&sp, vec![c + vec2(1.5, -5.5) * s, c + vec2(-3.2, 0.8) * s, c + vec2(1.0, 0.8) * s], QamPalette::WHITE);
+        poly(&sp, vec![c + vec2(-1.5, 5.5) * s, c + vec2(3.2, -0.8) * s, c + vec2(-1.0, -0.8) * s], QamPalette::WHITE);
+    }
+
+    let text_x = content_span_x.min + 30.0 * s;
+    sp.text(
+        pos2(text_x, body.center().y - if wattage_detail.is_some() { 6.0 * s } else { 0.0 }),
+        Align2::LEFT_CENTER,
+        status_text,
+        font_regular(36.0 * s),
+        QamPalette::WHITE,
+    );
+    if let Some(detail) = wattage_detail.filter(|d| !d.is_empty()) {
+        sp.text(
+            pos2(text_x, body.bottom() + 2.0 * s),
+            Align2::LEFT_TOP,
+            detail,
+            font_regular(12.0 * s),
+            QamPalette::FIELD_SUBTEXT_INK,
+        );
+    }
+    paint_row_separator(&sp, content_span_x, row_rect.bottom(), s);
+}
+
+/// Paint an extra key/value or button row in the scrollable Odin 3 hardware section.
+#[allow(clippy::too_many_arguments)]
+fn paint_qam_extra_row(
+    p: &Painter,
+    row_rect: Rect,
+    content_span_x: Rangef,
+    row: &QamExtraRow<'_>,
+    scale: f32,
+) {
+    let s = sanitize_scale(scale);
+    let clip = row_rect.intersect(p.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let sp = p.with_clip_rect(clip);
+    if row.focused {
+        sp.rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
+    }
+    let cy = row_rect.center().y;
+    let ink = if row.focused { QamPalette::WHITE } else { QamPalette::FIELD_LABEL_INK };
+    let val_ink = if row.focused { QamPalette::WHITE } else { QamPalette::RAIL_ICON_IDLE };
+    let mut left = content_span_x.min;
+    if row.icon != QamRowIcon::None {
+        paint_row_icon(&sp, pos2(left + 10.0 * s, cy), 20.0 * s, row.icon, ink, QamPalette::PANEL_BG);
+        left += 34.0 * s;
+    }
+    let val_w = if row.value.is_empty() {
+        0.0
+    } else {
+        sp.layout_no_wrap(row.value.to_owned(), font_regular(14.0 * s), val_ink).size().x + 10.0 * s
+    };
+    let mut job = egui::text::LayoutJob::simple(
+        row.label.to_owned(),
+        font_regular(16.0 * s),
+        ink,
+        (content_span_x.max - left - val_w).max(1.0),
+    );
+    job.wrap.max_rows = 1;
+    job.wrap.overflow_character = Some('\u{2026}');
+    let g = sp.layout_job(job);
+    sp.galley(pos2(left, cy - g.size().y * 0.5), g, ink);
+    if !row.value.is_empty() {
+        sp.text(pos2(content_span_x.max, cy), Align2::RIGHT_CENTER, row.value, font_regular(14.0 * s), val_ink);
+    }
+    paint_row_separator(&sp, content_span_x, row_rect.bottom(), s);
+}
+
+// ---------------------------------------------------------------------------
+// Public High-Level Shared QAM Overlay Entrypoint (`HL_DRIFT = 0`)
+// ---------------------------------------------------------------------------
+
+/// Optional Odin 3 hardware row cleanly placed below core Quick Settings sections.
+#[derive(Clone, Copy, Debug)]
+pub struct QamExtraRow<'a> {
+    pub icon: QamRowIcon,
+    pub label: &'a str,
+    pub value: &'a str,
+    pub focused: bool,
+}
+
+/// Complete Quick Settings tab model matching `qam.quick-settings.{default,top,bottom-focus}.png`.
+#[derive(Clone, Copy, Debug)]
+pub struct QuickSettingsView<'a> {
+    pub title: &'a str,
+    pub brightness_heading: &'a str,
+    pub brightness: f32,
+    pub brightness_focused: bool,
+    pub audio_heading: &'a str,
+    pub volume: f32,
+    pub volume_muted: bool,
+    pub volume_focused: bool,
+    pub microphone: Option<f32>,
+    pub microphone_focused: bool,
+    pub other_heading: &'a str,
+    pub airplane_label: &'a str,
+    pub airplane_on: bool,
+    pub airplane_focused: bool,
+    pub wifi_label: &'a str,
+    pub wifi_on: bool,
+    pub wifi_focused: bool,
+    pub bluetooth_label: &'a str,
+    pub bluetooth_on: bool,
+    pub bluetooth_focused: bool,
+    pub night_mode_label: &'a str,
+    pub night_mode_on: bool,
+    pub night_mode_focused: bool,
+    pub display_scaling_heading: &'a str,
+    pub auto_scale_label: &'a str,
+    pub auto_scale_on: bool,
+    pub auto_scale_focused: bool,
+    /// Optional Odin 3 hardware controls section placed cleanly below `内置屏幕 显示缩放`.
+    pub hardware_heading: Option<&'a str>,
+    pub extra_rows: &'a [QamExtraRow<'a>],
+}
+
+/// Performance tab model matching `qam.performance.{default,basic-view,scrolled-bottom}.png`.
+#[derive(Clone, Copy, Debug)]
+pub struct PerformanceView<'a> {
+    pub title: &'a str,
+    pub battery_percent: Option<u8>,
+    pub battery_charging: bool,
+    pub battery_full: bool,
+    pub battery_status: &'a str,
+    /// Wattage/thermal detail (ONLY displayed inside QAM Performance tab).
+    pub wattage_detail: Option<&'a str>,
+    pub battery_focused: bool,
+    pub overlay_label: &'a str,
+    pub overlay_level: usize,
+    pub overlay_ticks: [&'a str; 5],
+    pub overlay_focused: bool,
+    pub profile_label: &'a str,
+    pub profile_value: &'a str,
+    pub profile_focused: bool,
+    pub view_toggle_label: &'a str,
+    pub view_toggle_focused: bool,
+    pub advanced_view: bool,
+    pub settings_heading: &'a str,
+    pub settings_subtitle: &'a str,
+    pub frame_limit_label: &'a str,
+    pub frame_limit_value: &'a str,
+    pub frame_limit_fraction: f32,
+    pub frame_limit_ticks: [&'a str; 2],
+    pub disable_frame_limit_label: &'a str,
+    pub disable_frame_limit: bool,
+    pub allow_tearing_label: &'a str,
+    pub allow_tearing: bool,
+    pub half_rate_label: &'a str,
+    pub half_rate: bool,
+    pub manual_gpu_label: &'a str,
+    pub manual_gpu: bool,
+    pub reset_label: &'a str,
+    pub reset_focused: bool,
+}
+
+/// Active tab content payload for [`paint_qam_overlay`].
+#[derive(Clone, Copy, Debug)]
+pub enum QamTabContent<'a> {
+    QuickSettings(QuickSettingsView<'a>),
+    Performance(PerformanceView<'a>),
+    Soundtrack {
+        title: &'a str,
+        browse_label: &'a str,
+        focused: bool,
+    },
+    Help {
+        title: &'a str,
+        buttons: &'a [&'a str],
+        focused_index: Option<usize>,
+    },
+    CustomHeaderOnly {
+        title: &'a str,
+    },
+}
+
+/// Complete state passed to the single shared QAM overlay painter [`paint_qam_overlay`].
+#[derive(Clone, Copy, Debug)]
+pub struct QamOverlayState<'a> {
+    pub active_tab: QamTabIcon,
+    pub rail_tabs: &'a [QamTabIcon],
+    pub rail_focused: bool,
+    pub decky_update_dot: bool,
+    pub unread_notifications: usize,
+    pub unread_friends: usize,
+    pub extent: f32,
+    pub is_ingame: bool,
+    pub header_h: f32,
+    pub footer_h: f32,
+    pub scroll_offset_css: f32,
+    /// When `false`, the caller already painted the left backdrop dim veil (e.g., via
+    /// `modal_backdrop_paint::paint_launcher_qam_backdrop`). When `true`, `paint_qam_overlay`
+    /// paints the exact `0.70` dim veil over `exposed_backdrop`.
+    pub paint_backdrop_veil: bool,
+    pub content: QamTabContent<'a>,
+}
+
+/// Single shared production QAM overlay painter (`HL_DRIFT = 0`).
+///
+/// Used by BOTH production `aurora` and `tools/steam-ui-headless` (`scene.rs`).
+/// Paints:
+/// 1. Optional left exposed `rgba(0,0,0,0.70)` dim veil (after caller's same-frame blur),
+/// 2. Right-hand `348 CSS px` `#0e141b` QAM drawer + 1px rail divider,
+/// 3. Centered 6/7-icon vertical `48 CSS px` rail with active/focused states,
+/// 4. Non-scrolling `22 CSS px` Bold page heading,
+/// 5. Bottom-clipping-safe tab content inside `viewport` (never half-line slicing rows above footer).
+pub fn paint_qam_overlay(
+    p: &Painter,
+    screen: Rect,
+    scale: f32,
+    state: &QamOverlayState<'_>,
+) -> QamPaintResult {
+    let s = sanitize_scale(scale);
+    let geom = compute_steam_qam_layout(
+        screen,
+        state.header_h,
+        state.footer_h,
+        s,
+        state.extent,
+        state.is_ingame,
+    );
+
+    if state.paint_backdrop_veil {
+        paint_qam_backdrop_veil(p, geom.exposed_backdrop, state.extent);
+    }
+    paint_qam_shell(p, &geom, s);
+
+    // Rail tabs
+    let slots = compute_rail_slots(geom.rail_rect, state.rail_tabs.len(), s);
+    let rail_clip = geom.rail_rect.intersect(geom.bounds).intersect(p.clip_rect());
+    if rail_clip.is_positive() {
+        let rp = p.with_clip_rect(rail_clip);
+        for (&tab, slot) in state.rail_tabs.iter().zip(slots) {
+            let unread = match tab {
+                QamTabIcon::Notifications => state.unread_notifications,
+                QamTabIcon::Friends => state.unread_friends,
+                _ => 0,
+            };
+            paint_qam_rail_tab(
+                &rp,
+                slot,
+                tab,
+                tab == state.active_tab,
+                state.rail_focused,
+                tab == QamTabIcon::Plugins && state.decky_update_dot,
+                unread,
+                s,
+            );
+        }
+    }
+
+    // Header
+    let title = match &state.content {
+        QamTabContent::QuickSettings(v) => v.title,
+        QamTabContent::Performance(v) => v.title,
+        QamTabContent::Soundtrack { title, .. } => title,
+        QamTabContent::Help { title, .. } => title,
+        QamTabContent::CustomHeaderOnly { title } => title,
+    };
+    paint_qam_header(p, &geom, title, s);
+
+    // Body content clipped strictly inside `geom.viewport` (with bottom safe pad above footer).
+    let body_clip = geom.viewport.intersect(geom.bounds).intersect(p.clip_rect());
+    let scroll_px = if state.scroll_offset_css.is_finite() {
+        state.scroll_offset_css.max(0.0) * s
+    } else {
+        0.0
+    };
+    let allow_partial = scroll_px > 0.5;
+    let mut visible_rows = 0usize;
+    let mut withheld_clipped_rows = 0usize;
+
+    let content_bottom = if body_clip.is_positive() {
+        let bp = p.with_clip_rect(body_clip);
+        match &state.content {
+            QamTabContent::QuickSettings(v) => paint_quick_settings_body(
+                &bp,
+                &geom,
+                scroll_px,
+                allow_partial,
+                s,
+                v,
+                &mut visible_rows,
+                &mut withheld_clipped_rows,
+            ),
+            QamTabContent::Performance(v) => paint_performance_body(
+                &bp,
+                &geom,
+                scroll_px,
+                allow_partial,
+                s,
+                v,
+                &mut visible_rows,
+                &mut withheld_clipped_rows,
+            ),
+            QamTabContent::Soundtrack { browse_label, focused, .. } => {
+                // DOM JSON: button at [64, 72, 268, 40] -> 24 CSS px below header bottom (48).
+                let top = geom.panel_rect.top() + 62.0 * s - scroll_px;
+                let row = Rect::from_min_max(
+                    pos2(geom.content_pane.left(), top),
+                    pos2(geom.content_pane.right(), top + 60.0 * s),
+                );
+                match row_clip_decision(row, geom.viewport, allow_partial) {
+                    RowVisibility::Paint(c) => {
+                        paint_qam_action_button(&bp.with_clip_rect(c), row, geom.content_span_x, browse_label, *focused, s);
+                        visible_rows += 1;
+                    }
+                    RowVisibility::WithheldBottomClip => withheld_clipped_rows += 1,
+                    RowVisibility::Outside => {}
+                }
+                row.bottom() + scroll_px
+            }
+            QamTabContent::Help { buttons, focused_index, .. } => {
+                // DOM JSON: buttons at y=74, 134, 194 (`[64, y, 268, 40]`, pitch 60 CSS px).
+                let mut y = geom.panel_rect.top() + 64.0 * s - scroll_px;
+                for (idx, &label) in buttons.iter().enumerate() {
+                    let row = Rect::from_min_max(
+                        pos2(geom.content_pane.left(), y),
+                        pos2(geom.content_pane.right(), y + 60.0 * s),
+                    );
+                    match row_clip_decision(row, geom.viewport, allow_partial) {
+                        RowVisibility::Paint(c) => {
+                            paint_qam_action_button(
+                                &bp.with_clip_rect(c),
+                                row,
+                                geom.content_span_x,
+                                label,
+                                *focused_index == Some(idx),
+                                s,
+                            );
+                            visible_rows += 1;
+                        }
+                        RowVisibility::WithheldBottomClip => withheld_clipped_rows += 1,
+                        RowVisibility::Outside => {}
+                    }
+                    y = row.bottom();
+                }
+                y + scroll_px
+            }
+            QamTabContent::CustomHeaderOnly { .. } => geom.viewport.top(),
+        }
+    } else {
+        geom.viewport.top()
+    };
+
+    let content_height = (content_bottom - geom.viewport.top()).max(0.0) + BOTTOM_SAFE_PAD_CSS * s;
+    QamPaintResult {
+        geometry: geom,
+        content_height,
+        visible_rows,
+        withheld_clipped_rows,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_quick_settings_body(
+    p: &Painter,
+    geom: &QamShellGeometry,
+    scroll_px: f32,
+    allow_partial: bool,
+    s: f32,
+    v: &QuickSettingsView<'_>,
+    visible_rows: &mut usize,
+    withheld: &mut usize,
+) -> f32 {
+    let mut y = geom.panel_rect.top() + BODY_TOP_CSS * s - scroll_px;
+    let span = geom.content_span_x;
+    let pane_l = geom.content_pane.left();
+    let pane_r = geom.content_pane.right();
+
+    let section = |y: &mut f32, heading: &str| {
+        let r = Rect::from_min_max(pos2(span.min, *y), pos2(span.max, *y + SECTION_HEADER_HEIGHT_CSS * s));
+        if let RowVisibility::Paint(c) = row_clip_decision(r, geom.viewport, allow_partial) {
+            paint_qam_section_header(&p.with_clip_rect(c), r, heading, s);
+        }
+        *y = r.bottom() + SECTION_HEADER_GAP_CSS * s;
+    };
+
+    // 1. 亮度
+    section(&mut y, v.brightness_heading);
+    {
+        let row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + SLIDER_ROW_HEIGHT_CSS * s));
+        match row_clip_decision(row, geom.viewport, allow_partial) {
+            RowVisibility::Paint(c) => {
+                paint_qam_slider_row(
+                    &p.with_clip_rect(c),
+                    row,
+                    span,
+                    QamRowIcon::BrightnessSun,
+                    v.brightness,
+                    v.brightness_focused,
+                    true,
+                    s,
+                );
+                *visible_rows += 1;
+            }
+            RowVisibility::WithheldBottomClip => *withheld += 1,
+            RowVisibility::Outside => {}
+        }
+        y = row.bottom() + SECTION_GAP_CSS * s;
+    }
+
+    // 2. 音频 (音量 + 麦克风)
+    section(&mut y, v.audio_heading);
+    {
+        let row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + SLIDER_ROW_HEIGHT_CSS * s));
+        let vol_icon = if v.volume_muted {
+            QamRowIcon::VolumeMuted
+        } else {
+            QamRowIcon::VolumeSpeaker
+        };
+        match row_clip_decision(row, geom.viewport, allow_partial) {
+            RowVisibility::Paint(c) => {
+                paint_qam_slider_row(&p.with_clip_rect(c), row, span, vol_icon, v.volume, v.volume_focused, true, s);
+                *visible_rows += 1;
+            }
+            RowVisibility::WithheldBottomClip => *withheld += 1,
+            RowVisibility::Outside => {}
+        }
+        y = row.bottom();
+
+        if let Some(mic) = v.microphone {
+            let mic_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + SLIDER_ROW_HEIGHT_CSS * s));
+            match row_clip_decision(mic_row, geom.viewport, allow_partial) {
+                RowVisibility::Paint(c) => {
+                    paint_qam_slider_row(
+                        &p.with_clip_rect(c),
+                        mic_row,
+                        span,
+                        QamRowIcon::Microphone,
+                        mic,
+                        v.microphone_focused,
+                        true,
+                        s,
+                    );
+                    *visible_rows += 1;
+                }
+                RowVisibility::WithheldBottomClip => *withheld += 1,
+                RowVisibility::Outside => {}
+            }
+            y = mic_row.bottom();
+        }
+        y += SECTION_GAP_CSS * s;
+    }
+
+    // 3. 其他 (飞行模式 / Wi-Fi / 蓝牙 / 夜间模式)
+    section(&mut y, v.other_heading);
+    for (icon, label, on, focused) in [
+        (QamRowIcon::Airplane, v.airplane_label, v.airplane_on, v.airplane_focused),
+        (QamRowIcon::Wifi, v.wifi_label, v.wifi_on, v.wifi_focused),
+        (QamRowIcon::Bluetooth, v.bluetooth_label, v.bluetooth_on, v.bluetooth_focused),
+        (QamRowIcon::NightMode, v.night_mode_label, v.night_mode_on, v.night_mode_focused),
+    ] {
+        let row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + TOGGLE_ROW_HEIGHT_CSS * s));
+        match row_clip_decision(row, geom.viewport, allow_partial) {
+            RowVisibility::Paint(c) => {
+                paint_qam_toggle_row(&p.with_clip_rect(c), row, span, icon, label, on, focused, true, s);
+                *visible_rows += 1;
+            }
+            RowVisibility::WithheldBottomClip => *withheld += 1,
+            RowVisibility::Outside => {}
+        }
+        y = row.bottom();
+    }
+    y += SECTION_GAP_CSS * s;
+
+    // 4. 内置屏幕 显示缩放 (自动缩放 UI)
+    section(&mut y, v.display_scaling_heading);
+    {
+        let row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + TOGGLE_ROW_HEIGHT_CSS * s));
+        match row_clip_decision(row, geom.viewport, allow_partial) {
+            RowVisibility::Paint(c) => {
+                paint_qam_toggle_row(
+                    &p.with_clip_rect(c),
+                    row,
+                    span,
+                    QamRowIcon::None,
+                    v.auto_scale_label,
+                    v.auto_scale_on,
+                    v.auto_scale_focused,
+                    true,
+                    s,
+                );
+                *visible_rows += 1;
+            }
+            RowVisibility::WithheldBottomClip => *withheld += 1,
+            RowVisibility::Outside => {}
+        }
+        y = row.bottom();
+    }
+
+    // 5. Optional Odin 3 hardware controls cleanly below core Quick Settings (never half-clipped).
+    if !v.extra_rows.is_empty() {
+        y += SECTION_GAP_CSS * s;
+        if let Some(hw_heading) = v.hardware_heading {
+            let hdr = Rect::from_min_max(pos2(span.min, y), pos2(span.max, y + SECTION_HEADER_HEIGHT_CSS * s));
+            // Withhold trailing section heading too if its first row cannot fit cleanly.
+            let first_row_bottom = hdr.bottom() + SECTION_HEADER_GAP_CSS * s + TOGGLE_ROW_HEIGHT_CSS * s;
+            let first_fits = allow_partial || first_row_bottom <= geom.viewport.bottom() + 1.0;
+            if first_fits {
+                if let RowVisibility::Paint(c) = row_clip_decision(hdr, geom.viewport, allow_partial) {
+                    paint_qam_section_header(&p.with_clip_rect(c), hdr, hw_heading, s);
+                }
+            }
+            y = hdr.bottom() + SECTION_HEADER_GAP_CSS * s;
+        }
+        for extra in v.extra_rows {
+            let row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + TOGGLE_ROW_HEIGHT_CSS * s));
+            match row_clip_decision(row, geom.viewport, allow_partial) {
+                RowVisibility::Paint(c) => {
+                    paint_qam_extra_row(&p.with_clip_rect(c), row, span, extra, s);
+                    *visible_rows += 1;
+                }
+                RowVisibility::WithheldBottomClip => *withheld += 1,
+                RowVisibility::Outside => {}
+            }
+            y = row.bottom();
+        }
+    }
+
+    y + scroll_px
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_performance_body(
+    p: &Painter,
+    geom: &QamShellGeometry,
+    scroll_px: f32,
+    allow_partial: bool,
+    s: f32,
+    v: &PerformanceView<'_>,
+    visible_rows: &mut usize,
+    withheld: &mut usize,
+) -> f32 {
+    let mut y = geom.panel_rect.top() + BODY_TOP_CSS * s - scroll_px;
+    let span = geom.content_span_x;
+    let pane_l = geom.content_pane.left();
+    let pane_r = geom.content_pane.right();
+
+    // Battery summary hero (with optional wattage — ONLY in Performance tab).
+    let bat_h = if v.wattage_detail.is_some() { 68.0 } else { 60.0 } * s;
+    let bat_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + bat_h));
+    match row_clip_decision(bat_row, geom.viewport, allow_partial) {
+        RowVisibility::Paint(c) => {
+            paint_qam_battery_hero(
+                &p.with_clip_rect(c),
+                bat_row,
+                span,
+                v.battery_percent,
+                v.battery_charging,
+                v.battery_full,
+                v.battery_status,
+                v.wattage_detail,
+                v.battery_focused,
+                s,
+            );
+            *visible_rows += 1;
+        }
+        RowVisibility::WithheldBottomClip => *withheld += 1,
+        RowVisibility::Outside => {}
+    }
+    y = bat_row.bottom() + 2.0 * s;
+
+    // Performance overlay level (0..4 notched slider).
+    let ov_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + 76.0 * s));
+    match row_clip_decision(ov_row, geom.viewport, allow_partial) {
+        RowVisibility::Paint(c) => {
+            let frac = (v.overlay_level.min(4)) as f32 / 4.0;
+            paint_qam_labeled_slider_row(
+                &p.with_clip_rect(c),
+                ov_row,
+                span,
+                v.overlay_label,
+                "",
+                frac,
+                &v.overlay_ticks,
+                v.overlay_focused,
+                false,
+                s,
+            );
+            *visible_rows += 1;
+        }
+        RowVisibility::WithheldBottomClip => *withheld += 1,
+        RowVisibility::Outside => {}
+    }
+    y = ov_row.bottom() + 5.0 * s;
+
+    // Performance profile dropdown (`性能配置文件` -> `均衡`).
+    let dd_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + 74.0 * s));
+    match row_clip_decision(dd_row, geom.viewport, allow_partial) {
+        RowVisibility::Paint(c) => {
+            paint_qam_dropdown_row(
+                &p.with_clip_rect(c),
+                dd_row,
+                span,
+                v.profile_label,
+                v.profile_value,
+                v.profile_focused,
+                s,
+            );
+            *visible_rows += 1;
+        }
+        RowVisibility::WithheldBottomClip => *withheld += 1,
+        RowVisibility::Outside => {}
+    }
+    y = dd_row.bottom() + 6.0 * s;
+
+    // Basic / Advanced view toggle button.
+    let btn_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + 58.0 * s));
+    match row_clip_decision(btn_row, geom.viewport, allow_partial) {
+        RowVisibility::Paint(c) => {
+            paint_qam_action_button(&p.with_clip_rect(c), btn_row, span, v.view_toggle_label, v.view_toggle_focused, s);
+            *visible_rows += 1;
+        }
+        RowVisibility::WithheldBottomClip => *withheld += 1,
+        RowVisibility::Outside => {}
+    }
+    y = btn_row.bottom();
+
+    if v.advanced_view {
+        y += 22.0 * s;
+        let hdr = Rect::from_min_max(pos2(span.min, y), pos2(span.max, y + SECTION_HEADER_HEIGHT_CSS * s));
+        if let RowVisibility::Paint(c) = row_clip_decision(hdr, geom.viewport, allow_partial) {
+            let hp = p.with_clip_rect(c);
+            paint_qam_section_header(&hp, hdr, v.settings_heading, s);
+            // Info `(i)` glyph right-aligned on Performance Settings heading.
+            let ic = pos2(span.max - 10.0 * s, hdr.center().y);
+            hp.circle_filled(ic, 8.5 * s, QamPalette::FIELD_LABEL_INK);
+            hp.circle_filled(ic + vec2(0.0, -3.2 * s), 1.3 * s, QamPalette::PANEL_BG);
+            hp.rect_filled(
+                Rect::from_center_size(ic + vec2(0.0, 2.0 * s), vec2(2.2 * s, 6.2 * s)),
+                0.0,
+                QamPalette::PANEL_BG,
+            );
+        }
+        y = hdr.bottom() + 10.0 * s;
+
+        let sub = Rect::from_min_max(pos2(span.min, y), pos2(span.max, y + 16.0 * s));
+        if let RowVisibility::Paint(c) = row_clip_decision(sub, geom.viewport, allow_partial) {
+            p.with_clip_rect(c).text(
+                sub.left_center(),
+                Align2::LEFT_CENTER,
+                v.settings_subtitle,
+                font_regular(12.0 * s),
+                QamPalette::FIELD_SUBTEXT_INK,
+            );
+        }
+        y = sub.bottom() + 6.0 * s;
+
+        let fps_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + 76.0 * s));
+        match row_clip_decision(fps_row, geom.viewport, allow_partial) {
+            RowVisibility::Paint(c) => {
+                paint_qam_labeled_slider_row(
+                    &p.with_clip_rect(c),
+                    fps_row,
+                    span,
+                    v.frame_limit_label,
+                    v.frame_limit_value,
+                    v.frame_limit_fraction,
+                    &v.frame_limit_ticks,
+                    false,
+                    true,
+                    s,
+                );
+                *visible_rows += 1;
+            }
+            RowVisibility::WithheldBottomClip => *withheld += 1,
+            RowVisibility::Outside => {}
+        }
+        y = fps_row.bottom();
+
+        for (icon, label, on) in [
+            (QamRowIcon::DisableFrameLimit, v.disable_frame_limit_label, v.disable_frame_limit),
+            (QamRowIcon::AllowTearing, v.allow_tearing_label, v.allow_tearing),
+            (QamRowIcon::HalfRateShading, v.half_rate_label, v.half_rate),
+            (QamRowIcon::ManualGpuClock, v.manual_gpu_label, v.manual_gpu),
+        ] {
+            let row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + TOGGLE_ROW_HEIGHT_CSS * s));
+            match row_clip_decision(row, geom.viewport, allow_partial) {
+                RowVisibility::Paint(c) => {
+                    paint_qam_toggle_row(&p.with_clip_rect(c), row, span, icon, label, on, false, true, s);
+                    *visible_rows += 1;
+                }
+                RowVisibility::WithheldBottomClip => *withheld += 1,
+                RowVisibility::Outside => {}
+            }
+            y = row.bottom();
+        }
+
+        y += 12.0 * s;
+        let reset_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + 60.0 * s));
+        match row_clip_decision(reset_row, geom.viewport, allow_partial) {
+            RowVisibility::Paint(c) => {
+                paint_qam_action_button(&p.with_clip_rect(c), reset_row, span, v.reset_label, v.reset_focused, s);
+                *visible_rows += 1;
+            }
+            RowVisibility::WithheldBottomClip => *withheld += 1,
+            RowVisibility::Outside => {}
+        }
+        y = reset_row.bottom();
+    }
+
+    y + scroll_px
+}
+
+// ---------------------------------------------------------------------------
+// Comprehensive Unit + Software-Raster Verification Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn golden_quick_settings<'a>(extra: &'a [QamExtraRow<'a>]) -> QamOverlayState<'a> {
+        QamOverlayState {
+            active_tab: QamTabIcon::QuickSettings,
+            rail_tabs: &DEFAULT_RAIL_TABS_7,
+            rail_focused: true,
+            decky_update_dot: true,
+            unread_notifications: 0,
+            unread_friends: 0,
+            extent: 1.0,
+            is_ingame: false,
+            header_h: 40.0,
+            footer_h: 39.0,
+            scroll_offset_css: 0.0,
+            paint_backdrop_veil: true,
+            content: QamTabContent::QuickSettings(QuickSettingsView {
+                title: "快速设置",
+                brightness_heading: "亮度",
+                brightness: 0.477,
+                brightness_focused: false,
+                audio_heading: "音频",
+                volume: 0.10,
+                volume_muted: false,
+                volume_focused: false,
+                microphone: Some(0.768),
+                microphone_focused: false,
+                other_heading: "其他",
+                airplane_label: "飞行模式",
+                airplane_on: false,
+                airplane_focused: false,
+                wifi_label: "Wi-Fi",
+                wifi_on: true,
+                wifi_focused: false,
+                bluetooth_label: "蓝牙",
+                bluetooth_on: false,
+                bluetooth_focused: false,
+                night_mode_label: "夜间模式",
+                night_mode_on: false,
+                night_mode_focused: false,
+                display_scaling_heading: "内置屏幕 显示缩放",
+                auto_scale_label: "自动缩放 UI",
+                auto_scale_on: true,
+                auto_scale_focused: false,
+                hardware_heading: (!extra.is_empty()).then_some("设备"),
+                extra_rows: extra,
+            }),
+        }
+    }
+
+    #[test]
+    fn calibrated_1_42_scale_eliminates_1_34x_double_inflation_at_1080p_and_headless() {
+        // Odin 3 runtime: 1920x1080 logical points (ppp=1.0) with user_scale=1.3 inflated raw_scale (1.495 / 1.74 / 1.90).
+        let odin_screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        for raw in [1.495_f32, 1.7407, 1.90] {
+            let s = qam_calibrated_scale(odin_screen, raw, 1.0, 100, false);
+            assert!((s - 1.42).abs() < 0.001, "raw={raw} -> s={s}");
+            let g = compute_steam_qam_layout(odin_screen, 40.0 * s, 40.0 * s, s, 1.0, false);
+            assert!((g.panel_rect.width() - 492.03).abs() < 0.5);
+            assert!((g.rail_rect.width() - 67.45).abs() < 0.8);
+            assert!((g.content_pane.width() - 424.58).abs() < 0.8);
+            let slots = compute_rail_slots(g.rail_rect, 7, s);
+            assert!((slots[0].height() - 90.88).abs() < 0.5);
+            assert!((TOGGLE_ROW_HEIGHT_CSS * s - 60.35).abs() < 0.8);
+            assert!((SLIDER_HANDLE_DIAMETER_CSS * s - 34.08).abs() < 0.5);
+            assert!((TOGGLE_WIDTH_CSS * s - 53.96).abs() < 0.5);
+            assert!((TOGGLE_HEIGHT_CSS * s - 31.24).abs() < 0.5);
+        }
+        // Headless CSS-point viewport (1352.11 x 760.56 @ ppp=1.42) yields 1.0 logical -> exact same physical pixels!
+        let css_screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0 / 1.42, 1080.0 / 1.42));
+        let hs = qam_calibrated_scale(css_screen, 1.0, 1.42, 100, false);
+        assert!((hs - 1.0).abs() < 0.001, "headless s={hs}");
+        // Accessibility large-text and high-contrast modes are never clamped down.
+        assert!(qam_calibrated_scale(odin_screen, 1.90, 1.0, 125, false) > 1.70);
+        assert_eq!(qam_calibrated_scale(odin_screen, 1.90, 1.0, 100, true), 1.90);
+    }
+
+    #[test]
+    fn steam_qam_1080p_golden_geometry_matches_348_48_300_css_spec() {
+        let dpr = 1.42_f32;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0 / dpr, 1080.0 / dpr));
+        let g = compute_steam_qam_layout(screen, 40.0, 39.0, 1.0, 1.0, false);
+        assert!((g.panel_rect.width() - PANEL_DRAWER_WIDTH_CSS).abs() < 0.01);
+        assert!((g.rail_rect.width() - RAIL_DRAWER_WIDTH_CSS).abs() < 0.01);
+        assert!((g.content_pane.width() - (PANEL_DRAWER_WIDTH_CSS - RAIL_DRAWER_WIDTH_CSS)).abs() < 0.01);
+        assert!((g.content_span_x.span() - 268.5).abs() < 0.5);
+        // Physical x in 1920px: exact 1428 panel left (`492px` drawer), 1495 divider.
+        let panel_left_px = g.panel_rect.left() * dpr;
+        let divider_px = g.divider_x * dpr;
+        assert!((panel_left_px - 1428.0).abs() < 0.5, "panel_left_px={panel_left_px}");
+        assert!((divider_px - 1495.4).abs() < 0.6, "divider_px={divider_px}");
+        // 7 centered 64px rail slots: top ~117 CSS px relative to rail top.
+        let slots = compute_rail_slots(g.rail_rect, 7, 1.0);
+        assert_eq!(slots.len(), 7);
+        assert!(((slots[0].top() - g.rail_rect.top()) - 116.78).abs() < 1.5);
+        assert!((slots[0].height() - 64.0).abs() < 0.01);
+        assert!(slots.windows(2).all(|w| (w[0].bottom() - w[1].top()).abs() < 0.01));
+        assert!(slots.iter().all(|r| g.rail_rect.expand(0.01).contains_rect(*r)));
+        // Safe bottom clearance above footer bar.
+        assert!((g.panel_rect.bottom() - g.viewport.bottom() - BOTTOM_SAFE_PAD_CSS).abs() < 0.01);
+    }
+
+    #[test]
+    fn bottom_row_never_half_clips_with_odin_extra_rows() {
+        let extra = [
+            QamExtraRow { icon: QamRowIcon::Bluetooth, label: "蓝牙快速连接", value: "hci0", focused: false },
+            QamExtraRow { icon: QamRowIcon::Gear, label: "刷新设备", value: "", focused: false },
+        ];
+        let dpr = 1.42_f32;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0 / dpr, 1080.0 / dpr));
+        let ctx = egui::Context::default();
+        let mut res = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            res = Some(paint_qam_overlay(ui.painter(), screen, 1.0, &golden_quick_settings(&extra)));
+        });
+        out.textures_delta.clear();
+        let res = res.unwrap();
+        // Core 8 rows (brightness, volume, mic, 4 toggles, auto-scale) fit completely cleanly.
+        assert_eq!(res.visible_rows, 8);
+        // The extra row crossing the viewport bottom is withheld (never half-sliced); rows completely past bottom are Outside.
+        assert_eq!(res.withheld_clipped_rows, 1);
+        // Zero text shapes leak past viewport bottom or get half-sliced across viewport.bottom().
+        for entry in &out.shapes {
+            if let Shape::Text(t) = &entry.shape {
+                let bounds = Rect::from_min_size(t.pos, t.galley.size());
+                if bounds.left() >= res.geometry.content_pane.left() && bounds.top() >= res.geometry.viewport.top() {
+                    assert!(
+                        bounds.bottom() <= res.geometry.viewport.bottom() + 1.0,
+                        "text {:?} clipped bottom: {:?} vs {:?}",
+                        t.galley.text(),
+                        bounds,
+                        res.geometry.viewport
+                    );
+                }
+            }
+        }
+        // Scrolling down cleanly reveals `刷新设备` completely above the footer!
+        let max_scroll = clamp_scroll_offset(res.content_height, res.geometry.viewport.height(), 9999.0);
+        assert!(max_scroll > 0.0);
+        let mut scrolled_state = golden_quick_settings(&extra);
+        scrolled_state.scroll_offset_css = max_scroll;
+        let mut scrolled_res = None;
+        let mut out2 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            scrolled_res = Some(paint_qam_overlay(ui.painter(), screen, 1.0, &scrolled_state));
+        });
+        out2.textures_delta.clear();
+        let refresh = out2.shapes.iter().find_map(|e| match &e.shape {
+            Shape::Text(t) if t.galley.text() == "刷新设备" => Some(Rect::from_min_size(t.pos, t.galley.size())),
+            _ => None,
+        }).expect("scrolled bottom reveals 刷新设备");
+        let vp = scrolled_res.unwrap().geometry.viewport;
+        assert!(refresh.top() >= vp.top() && refresh.bottom() <= vp.bottom() + 1.0);
+    }
+
+    #[test]
+    fn quick_settings_performance_soundtrack_help_render_cleanly_at_all_scales() {
+        let ctx = egui::Context::default();
+        for (w, h, s) in [(1280.0, 720.0, 1.0), (1352.11, 760.56, 1.0), (1920.0, 1080.0, 1.5), (640.0, 480.0, 0.85)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+            let perf = QamOverlayState {
+                active_tab: QamTabIcon::Performance,
+                rail_tabs: &DEFAULT_RAIL_TABS_7,
+                rail_focused: true,
+                decky_update_dot: true,
+                unread_notifications: 0,
+                unread_friends: 0,
+                extent: 1.0,
+                is_ingame: false,
+                header_h: 40.0 * s,
+                footer_h: 40.0 * s,
+                scroll_offset_css: 0.0,
+                paint_backdrop_veil: true,
+                content: QamTabContent::Performance(PerformanceView {
+                    title: "性能",
+                    battery_percent: Some(100),
+                    battery_charging: false,
+                    battery_full: true,
+                    battery_status: "电量充满",
+                    wattage_detail: Some("100% · 4.2 W · 31.0 °C"),
+                    battery_focused: false,
+                    overlay_label: "性能叠加界面等级",
+                    overlay_level: 2,
+                    overlay_ticks: ["关闭", "1", "2", "3", "4"],
+                    overlay_focused: false,
+                    profile_label: "性能配置文件",
+                    profile_value: "均衡",
+                    profile_focused: false,
+                    view_toggle_label: "基础视图",
+                    view_toggle_focused: false,
+                    advanced_view: true,
+                    settings_heading: "性能设置",
+                    settings_subtitle: "正在使用默认配置文件",
+                    frame_limit_label: "帧率限制",
+                    frame_limit_value: "120 FPS (120 Hz)",
+                    frame_limit_fraction: 1.0,
+                    frame_limit_ticks: ["24", "120"],
+                    disable_frame_limit_label: "禁用帧率限制",
+                    disable_frame_limit: false,
+                    allow_tearing_label: "允许撕裂",
+                    allow_tearing: true,
+                    half_rate_label: "半速率着色",
+                    half_rate: true,
+                    manual_gpu_label: "手动 GPU 频率",
+                    manual_gpu: false,
+                    reset_label: "重置为默认设置",
+                    reset_focused: false,
+                }),
+            };
+            let soundtrack = QamOverlayState {
+                active_tab: QamTabIcon::Soundtrack,
+                content: QamTabContent::Soundtrack {
+                    title: "原声音轨",
+                    browse_label: "浏览原声音轨",
+                    focused: false,
+                },
+                ..perf
+            };
+            let help = QamOverlayState {
+                active_tab: QamTabIcon::Help,
+                content: QamTabContent::Help {
+                    title: "帮助",
+                    buttons: &["访问客服站点", "报告错误", "重放导览"],
+                    focused_index: None,
+                },
+                ..perf
+            };
+            for state in [golden_quick_settings(&[]), perf, soundtrack, help] {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let res = paint_qam_overlay(ui.painter(), screen, s, &state);
+                    assert!(res.geometry.panel_rect.width() <= screen.width() * 0.90 + 0.01);
+                    assert!(res.visible_rows >= 1);
+                });
+                out.textures_delta.clear();
+                assert!(!out.shapes.is_empty());
+            }
+        }
+    }
+}
