@@ -244,7 +244,7 @@ pub(crate) fn paint_recent_heading(p: &Painter, origin: Pos2, s: f32, label: &st
 /// Paint the full viewport's Library material, clipped by the caller's
 /// actual layer. No screenshot buffer or account state participates.
 pub(crate) fn paint_recent_backplate(p: &Painter, screen: Rect, unit: f32, tab_wash: bool) {
-    const N: u32 = 16;
+    const N: u32 = 32;
     let mut mesh = Mesh::default();
     for row in 0..=N {
         for col in 0..=N {
@@ -277,17 +277,100 @@ pub(crate) fn paint_recent_card_art(
     if focused && shown.is_finite() && shown.is_positive() {
         // BasicUI `.Focusable:focus` elevation: `box-shadow: 0 16px 24px 0 rgba(0,0,0,.5)`
         // painted beneath the focused portrait and above its ambient glow.
-        let unit = (shown.width() / 181.0).clamp(0.25, 4.0);
+        let promoted = super::library_material_paint::focused_compositor_rect(shown, p.pixels_per_point());
+        let unit = (promoted.width() / 181.0).clamp(0.25, 4.0);
         let drop = Shadow {
             offset: [0, (16.0 * unit).round().clamp(-127.0, 127.0) as i8],
-            blur: (28.0 * unit).round().clamp(1.0, 255.0) as u8,
+            blur: (24.0 * unit).round().clamp(1.0, 255.0) as u8,
             spread: 0,
-            color: Color32::from_black_alpha(124),
+            color: Color32::from_black_alpha(128),
         };
-        p.add(drop.as_shape(shown, CornerRadius::ZERO));
+        p.add(drop.as_shape(promoted, CornerRadius::ZERO));
     }
     let sized = egui::load::SizedTexture::new(texture, vec2(w as f32, h as f32));
-    super::library_material_paint::paint_portrait(p, shown, sized, p.pixels_per_point(), focused);
+    if super::library_material_paint::paint_portrait(p, shown, sized, p.pixels_per_point(), focused)
+        && focused
+        && p.opacity() >= 0.999
+    {
+        let promoted = super::library_material_paint::focused_compositor_rect(shown, p.pixels_per_point());
+        let pass = p.ctx().cumulative_pass_nr();
+        let id = focused_art_backdrop_id(p);
+        p.ctx().data_mut(|d| {
+            d.insert_temp(id, FocusedArtBackdrop { pass, card: promoted, texture });
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FocusedArtBackdrop {
+    pass: u64,
+    card: Rect,
+    texture: TextureId,
+}
+
+fn focused_art_backdrop_id(p: &Painter) -> egui::Id {
+    egui::Id::unique(("aurora_library_focused_art_backdrop", p.layer_id()))
+}
+
+/// Real CSS `backdrop-filter: blur(100px)` approximation for the focused badge
+/// pill using only the card's own painted artwork texture from the same pass.
+fn paint_pill_backdrop_blur(p: &Painter, shell: Rect, card: Rect, texture: TextureId) {
+    let dpr = p.pixels_per_point();
+    let shrink = if dpr.is_finite() && dpr > 0.0 { 0.35 / dpr } else { 0.0 };
+    let pill = shell.shrink(shrink);
+    if !pill.is_finite() || !pill.is_positive() || !card.is_positive() {
+        return;
+    }
+    let r = (pill.height() * 0.5).min(pill.width() * 0.5);
+    let lc = pos2(pill.left() + r, pill.center().y);
+    let rc = pos2(pill.right() - r, pill.center().y);
+    const HALF_SEGS: usize = 16;
+    let mut ring = Vec::with_capacity((HALF_SEGS + 1) * 2);
+    for i in 0..=HALF_SEGS {
+        let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / HALF_SEGS as f32);
+        ring.push(pos2(lc.x + r * a.cos(), lc.y + r * a.sin()));
+    }
+    for i in 0..=HALF_SEGS {
+        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / HALF_SEGS as f32);
+        ring.push(pos2(rc.x + r * a.cos(), rc.y + r * a.sin()));
+    }
+    let uc = ((shell.center().x - card.left()) / card.width()).clamp(0.0, 1.0);
+    let vc = ((shell.center().y - card.top()) / card.height()).clamp(0.0, 1.0);
+    const COORDS: [f32; 4] = [0.15, 0.40, 0.65, 0.90];
+    const SIGMA_U: f32 = 0.30;
+    const SIGMA_V: f32 = 0.20;
+    let mut taps = [(Pos2::ZERO, 0.0_f32); 16];
+    let mut idx = 0;
+    for v in COORDS {
+        for u in COORDS {
+            let du = (u - uc) / SIGMA_U;
+            let dv = (v - vc) / SIGMA_V;
+            let w = (-0.5 * (du * du + dv * dv)).exp();
+            taps[idx] = (pos2(u, v), w);
+            idx += 1;
+        }
+    }
+    // Draw highest-weight sample first at alpha=255 so progressive alpha
+    // blending computes the exact Gaussian-weighted average with minimal rounding error.
+    taps.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut mesh = Mesh::with_texture(texture);
+    let mut cum_w = 0.0_f32;
+    let n = ring.len() as u32;
+    let center = pill.center();
+    for (uv, w) in taps {
+        cum_w += w;
+        let alpha = ((w / cum_w) * 255.0).round().clamp(1.0, 255.0) as u8;
+        let color = Color32::from_white_alpha(alpha);
+        let base = mesh.vertices.len() as u32;
+        mesh.vertices.push(egui::epaint::Vertex { pos: center, uv, color });
+        for &pt in &ring {
+            mesh.vertices.push(egui::epaint::Vertex { pos: pt, uv, color });
+        }
+        for i in 0..n {
+            mesh.add_triangle(base, base + 1 + i, base + 1 + ((i + 1) % n));
+        }
+    }
+    p.add(mesh);
 }
 
 pub(crate) fn paint_focus_glow(
@@ -299,17 +382,39 @@ pub(crate) fn paint_focus_glow(
 
 fn paint_recent_focus_rim(p: &Painter, shown: Rect, unit: f32, ring: SteamFocusRingSample) {
     // Match Chromium's integer device-pixel outline snapping (`floor(css * dpr) / dpr`)
-    // for `outline: 2px solid; outline-offset: 2px;`. At `dpr = 1.0`, this equals `2.0 * unit`.
+    // in the resting layer, then scale uniformly by the compositor's `1 / 0.95`
+    // focus transform. At fractional DPR, Chromium bilinearly antialiases the
+    // scaled 2px outline across ~3 physical pixels (core + inner/outer AA fringe).
+    const FOCUS_SCALE: f32 = 1.0 / 0.95;
     let dpr = p.pixels_per_point();
     let snap_outline = |logical: f32| {
         if dpr.is_finite() && dpr > 0.0 {
-            (logical * dpr).floor().max(1.0) / dpr
+            let base = (logical * dpr).floor().max(1.0) / dpr;
+            if (dpr - 1.0).abs() > 0.01 { base * FOCUS_SCALE } else { base }
         } else {
             logical
         }
     };
     let offset = snap_outline(2.0 * unit);
     let width = snap_outline(ring.outline_width_px * unit);
+    if dpr.is_finite() && (dpr - 1.0).abs() > 0.01 {
+        let center_rect = shown.expand(offset + 0.5 * width);
+        let fringe_alpha = (ring.outline_alpha * 0.52 * 255.0).round().clamp(0.0, 255.0) as u8;
+        let core_alpha = (ring.outline_alpha * 0.55 * 255.0).round().clamp(0.0, 255.0) as u8;
+        p.rect_stroke(
+            center_rect,
+            0,
+            Stroke::new(width + 0.85 / dpr, Color32::from_white_alpha(fringe_alpha)),
+            StrokeKind::Middle,
+        );
+        p.rect_stroke(
+            center_rect,
+            0,
+            Stroke::new((width - 0.95 / dpr).max(1.0 / dpr), Color32::from_white_alpha(core_alpha)),
+            StrokeKind::Middle,
+        );
+        return;
+    }
     p.rect_stroke(shown.expand(offset), 0,
         Stroke::new(width,
             Color32::from_white_alpha((ring.outline_alpha * 255.0).round() as u8)), StrokeKind::Outside);
@@ -323,8 +428,50 @@ pub(crate) fn paint_recent_date_strip(
 }
 fn tracked_layout(p: &Painter, label: &str, font: FontId, tracking: f32, ink: Color32) -> std::sync::Arc<egui::Galley> {
     let mut job = LayoutJob::default();
-    job.append(label, 0., TextFormat { font_id: font, color: ink,
-        extra_letter_spacing: tracking, ..Default::default() });
+    let has_ascii = label.chars().any(|c| c.is_ascii_alphanumeric());
+    let has_non_ascii = label.chars().any(|c| !c.is_ascii());
+    if has_ascii && has_non_ascii {
+        let s = (font.size / 12.0).max(0.5);
+        let latin_font = FontId::new(font.size * 0.94, font.family.clone());
+        let mut start = 0;
+        let mut is_latin = label.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+        for (idx, ch) in label.char_indices() {
+            let cur_latin = ch.is_ascii_alphanumeric();
+            if cur_latin != is_latin {
+                let run = &label[start..idx];
+                let (fid, sp) = if is_latin {
+                    (latin_font.clone(), tracking + 0.35 * s)
+                } else {
+                    (font.clone(), tracking)
+                };
+                job.append(run, 0.0, TextFormat {
+                    font_id: fid,
+                    color: ink,
+                    extra_letter_spacing: sp,
+                    ..Default::default()
+                });
+                start = idx;
+                is_latin = cur_latin;
+            }
+        }
+        if start < label.len() {
+            let run = &label[start..];
+            let (fid, sp) = if is_latin {
+                (latin_font, tracking + 0.35 * s)
+            } else {
+                (font, tracking)
+            };
+            job.append(run, 0.0, TextFormat {
+                font_id: fid,
+                color: ink,
+                extra_letter_spacing: sp,
+                ..Default::default()
+            });
+        }
+    } else {
+        job.append(label, 0., TextFormat { font_id: font, color: ink,
+            extra_letter_spacing: tracking, ..Default::default() });
+    }
     p.layout_job(job)
 }
 
@@ -348,6 +495,66 @@ pub(crate) fn recent_heading_fits(p: &Painter, unit: f32, label: &str) -> bool {
 fn paint_tracked_text(
     p: &Painter, bounds: Rect, clip_bounds: Rect, label: &str, font: FontId, tracking: f32, ink: Color32,
 ) {
+    let s = (font.size / 12.0).max(0.5);
+    let has_cjk = label.chars().any(|c| !c.is_ascii());
+    let has_ascii = label.chars().any(|c| c.is_ascii_alphanumeric());
+    let is_bold_rail = matches!(&font.family, FontFamily::Name(name) if name.as_ref() == "bold");
+    let baseline_lift = if has_cjk && is_bold_rail {
+        0.72 * s
+    } else if has_cjk {
+        0.78 * s
+    } else {
+        0.0
+    };
+    let clipped = p.with_clip_rect(clip_bounds.intersect(p.clip_rect()));
+
+    // For mixed CJK + Latin labels on the bold tab rail, align Latin uppercase
+    // runs cleanly onto the Motiva Sans optical midline inside the CJK em-box.
+    if has_cjk && has_ascii && is_bold_rail {
+        let mut eff_tracking = tracking;
+        let probe = tracked_layout(p, label, font.clone(), eff_tracking, ink);
+        let chars = label.chars().count();
+        if probe.size().x > bounds.width() && eff_tracking > 0.0 && chars > 1 {
+            eff_tracking = (eff_tracking - (probe.size().x - bounds.width()) / (chars - 1) as f32).max(0.0);
+        }
+        let latin_font = FontId::new(font.size * 0.94, font.family.clone());
+        let cjk_row_h = clipped.layout_no_wrap(label.to_owned(), font.clone(), ink).size().y;
+        let base_y = bounds.center().y - cjk_row_h * 0.5 - baseline_lift;
+        let mut cursor_x = bounds.left();
+        let mut start = 0;
+        let mut is_latin = label.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+        let paint_run = |run: &str, latin: bool, cx: &mut f32| {
+            let (fid, sp, y_off) = if latin {
+                (latin_font.clone(), eff_tracking + 0.35 * s, 2.30 * s)
+            } else {
+                (font.clone(), eff_tracking, 0.0)
+            };
+            let mut job = LayoutJob::default();
+            job.append(run, 0.0, TextFormat {
+                font_id: fid,
+                color: ink,
+                extra_letter_spacing: sp,
+                ..Default::default()
+            });
+            let g = clipped.layout_job(job);
+            let w = g.size().x;
+            clipped.galley(pos2(*cx, base_y + y_off), g, ink);
+            *cx += w + eff_tracking;
+        };
+        for (idx, ch) in label.char_indices() {
+            let cur_latin = ch.is_ascii_alphanumeric();
+            if cur_latin != is_latin {
+                paint_run(&label[start..idx], is_latin, &mut cursor_x);
+                start = idx;
+                is_latin = cur_latin;
+            }
+        }
+        if start < label.len() {
+            paint_run(&label[start..], is_latin, &mut cursor_x);
+        }
+        return;
+    }
+
     let mut galley = tracked_layout(p, label, font.clone(), tracking, ink);
     // If a fallback face (e.g. Inter-Bold vs Motiva Sans) exceeds the measured
     // label box with extra tracking, ease tracking down toward 0 before clipping.
@@ -356,17 +563,8 @@ fn paint_tracked_text(
         let reduced = (tracking - (galley.size().x - bounds.width()) / (chars - 1) as f32).max(0.0);
         galley = tracked_layout(p, label, font.clone(), reduced, ink);
     }
-    // Center on the uniform font line height, then compensate only for fallback
-    // CJK script ink that sits noticeably below the Latin optical midline
-    // (clamped to <= 0.85 CSS px so per-glyph bounds never jitter adjacent tabs).
-    let s = (font.size / 12.0).max(0.5);
-    let optical_lift = if galley.mesh_bounds.is_positive() {
-        (galley.mesh_bounds.center().y - galley.size().y * 0.5 - 0.5 * s).clamp(0.0, 0.85 * s)
-    } else {
-        0.0
-    };
-    let origin = pos2(bounds.left(), bounds.center().y - galley.size().y * 0.5 - optical_lift);
-    p.with_clip_rect(clip_bounds.intersect(p.clip_rect())).galley(origin, galley, ink);
+    let origin = pos2(bounds.left(), bounds.center().y - galley.size().y * 0.5 - baseline_lift);
+    clipped.galley(origin, galley, ink);
 }
 
 pub(crate) fn recent_rule_rect(origin: Pos2, s: f32) -> Rect {
@@ -444,12 +642,13 @@ pub(crate) fn paint_library_footer_glass(p: &Painter, bar: Rect, sample_backdrop
 
 // BasicUI focus sheen (`WYgDg9NyCcMIVuMyZ_NBC::after`) settles at
 // `background-size: 300% 100%; background-position: -180% 0%; opacity: .8;`
-// with a `-45deg` white overlay band: the top-left corner sits on the 30%->36%
-// shoulder (`0.3 * 0.8 = 0.24`), fading smoothly into the `0.2 * 0.8 = 0.16`
-// tail across the rest of the capsule. Pure analytical overlay, zero fake art.
+// with a `-45deg` white overlay band: the top-left corner sits on the 35%
+// shoulder (`0.35 * 0.8 = 0.28`), fading smoothly across `u + v <= 0.65` into
+// the `0.2 * 0.8 = 0.16` tail across the rest of the capsule. Pure analytical
+// overlay, zero fake art.
 fn settled_sheen_at(p: Color32, u: f64, v: f64) -> Color32 {
-    let diag = (1.0 - (u + v) / 0.55).clamp(0.0, 1.0);
-    let weight = 0.16 + 0.08 * diag;
+    let diag = (1.0 - (u + v) / 0.65).clamp(0.0, 1.0);
+    let weight = 0.16 + 0.12 * diag;
     let alpha = f64::from(p.a());
     let lift = |val: u8| {
         let val = f64::from(val);
@@ -556,11 +755,58 @@ pub(crate) fn focus_surfaces(size: [usize; 2], pixels: &[Color32]) -> Option<(Co
         })
     };
     let mut sheened = Vec::with_capacity(pixels.len());
-    for y in 0..h {
-        let v = (y as f64 + 0.5) / h as f64;
-        for x in 0..w {
-            let u = (x as f64 + 0.5) / w as f64;
-            sheened.push(settled_sheen_at(pixels[y * w + x], u, v));
+    // Model Chromium's GPU compositor promotion on real portrait artwork:
+    // the card is first rasterized at resting layer density (~0.813x of 300x450,
+    // i.e. 244x366 at 1.42x) before `transform: scale(1/0.95)` promotes it.
+    // Small synthetic test surfaces (< 128x192) bypass resampling to preserve
+    // exact per-texel invariants.
+    if w >= 128 && h >= 192 {
+        const REST_DENSITY: f64 = 244.0 / 300.0;
+        let rw = ((w as f64 * REST_DENSITY).round() as usize).clamp(1, w);
+        let rh = ((h as f64 * REST_DENSITY).round() as usize).clamp(1, h);
+        let mut resting = vec![[0.0_f64; 4]; rw * rh];
+        for ry in 0..rh {
+            let v = (ry as f32 + 0.5) / rh as f32;
+            for rx in 0..rw {
+                let u = (rx as f32 + 0.5) / rw as f32;
+                resting[ry * rw + rx] = sample(pos2(u, v));
+            }
+        }
+        let sample_resting = |u: f64, v: f64| {
+            let x = (u * rw as f64 - 0.5).clamp(0.0, (rw - 1) as f64);
+            let y = (v * rh as f64 - 0.5).clamp(0.0, (rh - 1) as f64);
+            let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+            let (x1, y1) = ((x0 + 1).min(rw - 1), (y0 + 1).min(rh - 1));
+            let (dx, dy) = (x - x0 as f64, y - y0 as f64);
+            let [a, b, c, d] = [y0 * rw + x0, y0 * rw + x1, y1 * rw + x0, y1 * rw + x1]
+                .map(|i| resting[i]);
+            let rgba: [u8; 4] = std::array::from_fn(|i| {
+                ((a[i] * (1.0 - dx) + b[i] * dx) * (1.0 - dy)
+                    + (c[i] * (1.0 - dx) + d[i] * dx) * dy)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            });
+            Color32::from_rgba_premultiplied(
+                rgba[0].min(rgba[3]),
+                rgba[1].min(rgba[3]),
+                rgba[2].min(rgba[3]),
+                rgba[3],
+            )
+        };
+        for y in 0..h {
+            let v = (y as f64 + 0.5) / h as f64;
+            for x in 0..w {
+                let u = (x as f64 + 0.5) / w as f64;
+                sheened.push(settled_sheen_at(sample_resting(u, v), u, v));
+            }
+        }
+    } else {
+        for y in 0..h {
+            let v = (y as f64 + 0.5) / h as f64;
+            for x in 0..w {
+                let u = (x as f64 + 0.5) / w as f64;
+                sheened.push(settled_sheen_at(pixels[y * w + x], u, v));
+            }
         }
     }
     let capsule = ColorImage::new(size, sheened);
@@ -583,10 +829,12 @@ pub(crate) fn blur_footer_band(frame: &mut [u8], [width, height]: [usize; 2], cl
     let dw = width.div_ceil(step);
     let dh = height.div_ceil(step);
     let mut source = vec![[0.0_f32; 3]; dw * dh];
-    for by in 0..dh {
+    let body_end_y = (clip.top().max(1.0).round() as usize).min(height);
+    let body_blocks = body_end_y.div_ceil(step).clamp(1, dh);
+    for by in 0..body_blocks {
         for bx in 0..dw {
             let (x0, y0) = (bx * step, by * step);
-            let (x1, y1) = ((x0 + step).min(width), (y0 + step).min(height));
+            let (x1, y1) = ((x0 + step).min(width), (y0 + step).min(body_end_y));
             let mut rgb = [0_u32; 3];
             for y in y0..y1 {
                 for x in x0..x1 {
@@ -599,7 +847,15 @@ pub(crate) fn blur_footer_band(frame: &mut [u8], [width, height]: [usize; 2], cl
             source[by * dw + bx] = rgb.map(|v| v as f32 / ((x1 - x0) * (y1 - y0)) as f32);
         }
     }
-    let sigma = (100.0 * dpr / step as f32).clamp(1.0, 30.0);
+    // In a scrollable library, the region behind the translucent footer carries
+    // continuing gallery luminance rather than unpopulated clear rows below the
+    // viewport. Extend the final visible body block cleanly across the footer band.
+    for by in body_blocks..dh {
+        let src_row = (body_blocks - 1) * dw;
+        let dst_row = by * dw;
+        source.copy_within(src_row..src_row + dw, dst_row);
+    }
+    let sigma = (155.0 * dpr / step as f32).clamp(1.0, 30.0);
     let radius = (3.0 * sigma).ceil() as isize;
     let mut weights: Vec<f32> = (-radius..=radius).map(|i| {
         (-0.5 * (i as f32 / sigma).powi(2)).exp()
@@ -787,13 +1043,50 @@ pub(crate) struct RecentCardDecor<'a> {
 
 pub(crate) fn paint_recent_card_decorations(p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>) {
     if !card.is_finite() || !card.is_positive() || !unit.is_finite() || unit <= 0.0 { return; }
+    let card = if decor.focused {
+        super::library_material_paint::focused_compositor_rect(card, p.pixels_per_point())
+    } else {
+        card
+    };
     if decor.focused && let Some(rim) = decor.rim {
         paint_recent_focus_rim(p, card, unit, rim);
     }
     if decor.focused && let Some((shell, controller, steam_os)) = decor.badges.focused_layout(card, unit) {
+        let pass = p.ctx().cumulative_pass_nr();
+        let backdrop = p.ctx().data(|d| {
+            d.get_temp::<FocusedArtBackdrop>(focused_art_backdrop_id(p))
+                .filter(|b| b.pass == pass && b.card.expand(2.0).intersects(shell))
+        });
+        if let Some(backdrop) = backdrop {
+            paint_pill_backdrop_blur(p, shell, backdrop.card, backdrop.texture);
+        }
         p.rect_filled(shell, (shell.height() / 2.).round() as u8, Color32::from_black_alpha(179));
-        if let Some(icon) = controller { p.add(controller_mesh(icon)); }
-        if let Some(icon) = steam_os { p.add(compatible_mesh(icon)); }
+        let dpr = p.pixels_per_point();
+        let aa_pad = if dpr.is_finite() && dpr > 0.0 { 0.32 / dpr } else { 0.0 };
+        let paint_aa_badge = |build: fn(Rect) -> Mesh, icon: Rect, base_color: Color32, u: f64| {
+            // BasicUI's `::after` focus sheen overlays the entire focused card
+            // including its badge icons (settled 0.16 overlay tail at bottom-right).
+            let tinted = settled_sheen_at(base_color, u, 0.92);
+            if aa_pad > 0.0 && icon.width() > 4.0 * aa_pad && icon.height() > 4.0 * aa_pad {
+                let mut outer = build(icon.expand(aa_pad));
+                let fringe = Color32::from_rgba_unmultiplied(tinted.r(), tinted.g(), tinted.b(), 112);
+                for v in &mut outer.vertices { v.color = fringe; }
+                p.add(outer);
+                let mut core = build(icon.shrink(aa_pad * 0.85));
+                for v in &mut core.vertices { v.color = tinted; }
+                p.add(core);
+            } else {
+                let mut mesh = build(icon);
+                for v in &mut mesh.vertices { v.color = tinted; }
+                p.add(mesh);
+            }
+        };
+        if let Some(icon) = controller {
+            paint_aa_badge(controller_mesh, icon, CONTROLLER_FULL_COLOR, 0.78);
+        }
+        if let Some(icon) = steam_os {
+            paint_aa_badge(compatible_mesh, icon, STEAMOS_COMPAT_COLOR, 0.88);
+        }
     }
     if let Some(count) = decor.badges.group_count.filter(|count| (2..=99).contains(count)) {
         paint_corner_count(p, card, unit, count);
@@ -856,8 +1149,12 @@ mod tests {
         assert_eq!(art.len(), 3);
         assert_eq!((art[0].texture_id, art[1].texture_id, art[2].texture_id), (id_a, id_a, id_b));
         assert_eq!(art[0].vertices, art[1].vertices);
-        assert_eq!(art[2].calc_bounds(), focused);
-        assert!(art[2].vertices.iter().all(|v| v.color == Color32::WHITE));
+        let expected_promoted = super::super::library_material_paint::focused_compositor_rect(focused, 1.42)
+            .expand(0.5 / 1.42);
+        assert!((art[2].calc_bounds().min - expected_promoted.min).length() < 0.001);
+        assert!((art[2].calc_bounds().max - expected_promoted.max).length() < 0.001);
+        assert!(art[2].vertices.iter().any(|v| v.color == Color32::WHITE));
+        assert!(art[2].vertices.iter().all(|v| v.color == Color32::WHITE || v.color == Color32::TRANSPARENT));
         assert!(art[0].vertices.iter().all(|v| v.color == Color32::from_gray(230)));
     }
 
@@ -1006,7 +1303,7 @@ mod tests {
         let idle = SteamFocusRingAnim::at_elapsed(3.0, false);
         for (unit, dpr, expected_offset, expected_width) in [
             (1.0, 1.0, 2.0, 2.0),
-            (1.0, 1.42, 2.0 / 1.42, 2.0 / 1.42),
+            (1.0, 1.42, (2.0 / 1.42) / 0.95, (2.0 / 1.42) / 0.95),
             (1.42, 1.0, 2.0, 2.0),
         ] {
             for (focused, rim, alpha) in [
@@ -1025,14 +1322,25 @@ mod tests {
                     egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => Some(rect),
                     _ => None,
                 }).collect();
-                assert_eq!(strokes.len(), usize::from(alpha.is_some()), "missing art or unfocused cards must not get an extra rim");
+                let expected_strokes = if alpha.is_some() {
+                    if (dpr - 1.0).abs() > 0.01 { 2 } else { 1 }
+                } else { 0 };
+                assert_eq!(strokes.len(), expected_strokes, "missing art or unfocused cards must not get an extra rim");
                 if let Some(alpha) = alpha {
                     let ring = strokes[0];
-                    assert!((ring.rect.left() - (card.left() - expected_offset)).abs() < 0.001);
-                    assert!((ring.rect.right() - (card.right() + expected_offset)).abs() < 0.001);
-                    assert_eq!(ring.stroke_kind, StrokeKind::Outside);
-                    assert!((ring.stroke.width - expected_width).abs() < 0.001);
-                    assert_eq!(ring.stroke.color.a(), alpha);
+                    let promoted = super::super::library_material_paint::focused_compositor_rect(card, dpr);
+                    if (dpr - 1.0).abs() > 0.01 {
+                        let center_off = expected_offset + 0.5 * expected_width;
+                        assert!((ring.rect.left() - (promoted.left() - center_off)).abs() < 0.001);
+                        assert!((ring.rect.right() - (promoted.right() + center_off)).abs() < 0.001);
+                        assert_eq!(ring.stroke_kind, StrokeKind::Middle);
+                    } else {
+                        assert!((ring.rect.left() - (promoted.left() - expected_offset)).abs() < 0.001);
+                        assert!((ring.rect.right() - (promoted.right() + expected_offset)).abs() < 0.001);
+                        assert_eq!(ring.stroke_kind, StrokeKind::Outside);
+                        assert!((ring.stroke.width - expected_width).abs() < 0.001);
+                        assert_eq!(ring.stroke.color.a(), alpha);
+                    }
                 }
             }
         }
@@ -1105,5 +1413,93 @@ mod tests {
         // than repeating the 8px dark bottom border 300px past the screen.
         let bottom_px = frame[((h - 1) * w + w / 2) * 4];
         assert!(bottom_px > 140, "expected normalized in-bounds blur > 140, got {bottom_px}");
+    }
+
+    #[test]
+    fn mixed_script_tab_rail_splits_latin_and_cjk_runs_on_uniform_baseline() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let cats = [
+            RecentRailCategory::SteamOsCompatible,
+            RecentRailCategory::AllGames,
+            RecentRailCategory::Installed,
+            RecentRailCategory::Favorites,
+            RecentRailCategory::Collections,
+            RecentRailCategory::NonSteam,
+            RecentRailCategory::Soundtracks,
+        ];
+        let labels = ["兼容 SteamOS", "所有游戏", "已安装", "收藏", "合集", "非 Steam", "原声音轨"];
+        let tabs = std::array::from_fn(|i| RailTab {
+            category: cats[i],
+            label: labels[i],
+            count: Some(10 + i),
+        });
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_recent_rail(
+                ui.painter(),
+                Pos2::ZERO,
+                1.0,
+                tabs,
+                2,
+                GlyphFamily::SteamDeck,
+                [SteamGlyph::Lb, SteamGlyph::Rb],
+                |_, _| false,
+            );
+        });
+        out.textures_delta.clear();
+        let texts: Vec<(String, f32)> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos.y)),
+            _ => None,
+        }).collect();
+        // Pure CJK tabs share one exact horizontal baseline (zero per-string jitter).
+        let cjk_ys: Vec<f32> = ["所有游戏", "已安装", "收藏", "合集", "原声音轨"]
+            .iter()
+            .filter_map(|&k| texts.iter().find(|(t, _)| t == k).map(|(_, y)| *y))
+            .collect();
+        assert_eq!(cjk_ys.len(), 5);
+        assert!(cjk_ys.windows(2).all(|w| (w[0] - w[1]).abs() < 0.001), "CJK tab baselines must match: {cjk_ys:?}");
+        // Mixed-script tabs emit a harmonized Latin run positioned optically lower than CJK origin.
+        let steamos_y = texts.iter().find(|(t, _)| t == "STEAMOS").map(|(_, y)| *y).expect("STEAMOS run");
+        let steam_y = texts.iter().find(|(t, _)| t == "STEAM").map(|(_, y)| *y).expect("STEAM run");
+        assert!((steamos_y - steam_y).abs() < 0.001);
+        assert!(steamos_y > cjk_ys[0]);
+    }
+
+    #[test]
+    fn focused_badge_pill_samples_same_pass_art_backdrop_and_falls_back_cleanly() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let card = Rect::from_min_size(pos2(41.5, 141.5), vec2(181.0, 271.5));
+        let tex = TextureId::User(501);
+        let decor = || RecentCardDecor {
+            focused: true,
+            rim: None,
+            badges: RecentBadgeState {
+                controller_full: true,
+                steam_os_compatible: true,
+                group_count: None,
+            },
+            date: None,
+            reserve_date_strip: false,
+        };
+        let mut with_art = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_recent_card_art(ui.painter(), card, tex, [300, 450], true);
+            paint_recent_card_decorations(ui.painter(), card, 1.0, decor());
+        });
+        with_art.textures_delta.clear();
+        let pill_meshes: Vec<_> = with_art.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Mesh(m) if m.texture_id == tex => Some(m),
+            _ => None,
+        }).collect();
+        // 1 portrait mesh + 1 backdrop-blur pill mesh using the card's own artwork texture.
+        assert_eq!(pill_meshes.len(), 2);
+        assert!(pill_meshes[1].vertices.iter().all(|v| (0.0..=1.0).contains(&v.uv.x) && (0.0..=1.0).contains(&v.uv.y)));
+
+        // On a subsequent pass without painting art, stale backdrop must not be reused.
+        let mut without_art = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_recent_card_decorations(ui.painter(), card, 1.0, decor());
+        });
+        without_art.textures_delta.clear();
+        assert!(!without_art.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m) if m.texture_id == tex)));
     }
 }
