@@ -3,6 +3,9 @@ use egui::{Align2, Color32, ColorImage, CornerRadius, FontId, Mesh, Painter, Pos
 
 const STEAMOS_COMPAT_BLUE: Color32 = Color32::from_rgb(25, 159, 255);
 const BADGE_LIGHT_INK: Color32 = Color32::from_rgb(220, 222, 223);
+/// Unfocused SteamOS BasicUI portrait cards apply `filter: brightness(0.9)` to
+/// the entire capsule, dimming `#DCDEDF` corner count badge ink to `#C6C8C9`.
+const BADGE_RESTING_INK: Color32 = Color32::from_rgb(198, 200, 201);
 const HOME_BACKPLATE_ORIGIN: Color32 = Color32::from_rgb(6, 10, 14);
 const HOME_BACKPLATE_EDGE: Color32 = Color32::from_rgb(14, 20, 27);
 
@@ -37,29 +40,36 @@ pub(crate) fn paint_home_radial_backplate(p: &Painter, bounds: Rect) {
     p.add(mesh);
 }
 
-/// Focused Home featured capsule drop shadow (`home.topbar.default.layout.json` node 16:
-/// `box-shadow: 0px 12px 10px 0px rgba(0, 0, 0, 0.5)`).
+/// Focused Home capsule drop shadow (`home.topbar.default.layout.json` node 16:
+/// `box-shadow: 0px 12px 10px 0px rgba(0, 0, 0, 0.5)` inside `.BigArtMode`
+/// `transform: scale(0.85)` → effective `offset_y = 10.2 CSS`, `blur = 8.5 CSS`,
+/// horizontal spread `<= 4.0 CSS` so it never bleeds across the `4.5 CSS` gap
+/// onto the neighboring portrait card).
 #[allow(dead_code)]
 pub(crate) fn paint_featured_card_shadow(p: &Painter, rect: Rect, css: f32) {
     if !rect.is_finite() || !rect.is_positive() || !css.is_finite() || css <= 0.0 {
         return;
     }
-    for (expand_css, offset_y_css, alpha) in [
-        (10.0, 12.0, 22_u8),
-        (6.5, 11.5, 36_u8),
-        (3.5, 10.5, 50_u8),
-        (1.0, 9.0, 62_u8),
+    for (expand_x_css, expand_y_css, offset_y_css, alpha) in [
+        (4.0, 9.5, 10.2, 10_u8),
+        (3.2, 6.8, 10.2, 12_u8),
+        (2.5, 4.2, 10.0, 18_u8),
+        (1.8, 2.0, 9.5, 26_u8),
+        (1.0, 0.4, 8.4, 38_u8),
+        (0.4, 0.0, 6.2, 34_u8),
+        (0.0, 0.0, 3.8, 28_u8),
     ] {
         let shadow = rect
             .translate(vec2(0.0, offset_y_css * css))
-            .expand(expand_css * css);
+            .expand2(vec2(expand_x_css * css, expand_y_css * css));
         p.rect_filled(shadow, CornerRadius::ZERO, Color32::from_black_alpha(alpha));
     }
 }
 
-/// Official SteamOS focused card specular lift matching `sp.css`
-/// `filter: brightness(1.1) contrast(0.95) saturate(1)` (`+6.4..+9` neutral lift).
-/// Pure CSS white translucent gradient, never tinted to any game-specific color.
+/// Official SteamOS focused featured card optical lift matching `sp.css`
+/// `._3VOR2AeYATx3qSE0I-Pm-5 img { filter: brightness(1.1) contrast(0.95) saturate(1) }`
+/// (`1.045 * c + 6.375`). Uses premultiplied additive `alpha = 0` so darks lift
+/// smoothly without attenuating bright highlights; never tinted per game.
 #[allow(dead_code)]
 pub(crate) fn paint_featured_card_shine(p: &Painter, rect: Rect) {
     if !rect.is_finite() || !rect.is_positive() {
@@ -69,16 +79,34 @@ pub(crate) fn paint_featured_card_shine(p: &Painter, rect: Rect) {
     if !clip.is_positive() {
         return;
     }
-    let top = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
-    let bottom = Color32::from_rgba_unmultiplied(255, 255, 255, 7);
+    let lift = Color32::from_rgba_premultiplied(7, 7, 7, 0);
     let mut mesh = Mesh::default();
-    mesh.colored_vertex(rect.left_top(), top);
-    mesh.colored_vertex(rect.right_top(), top);
-    mesh.colored_vertex(rect.right_bottom(), bottom);
-    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.colored_vertex(rect.left_top(), lift);
+    mesh.colored_vertex(rect.right_top(), lift);
+    mesh.colored_vertex(rect.right_bottom(), lift);
+    mesh.colored_vertex(rect.left_bottom(), lift);
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
     p.with_clip_rect(clip).add(mesh);
+}
+
+/// Official SteamOS focused non-featured portrait card optical filter matching
+/// `sp.css` `.BasicUI ... ._2YsY_x7hLyKlUqjX9bhn0R:not(._3VOR2AeYATx3qSE0I-Pm-5)`
+/// `filter: brightness(1) contrast(0.95) saturate(1)` (`0.95 * c + 6.375`).
+#[allow(dead_code)]
+pub(crate) fn paint_focused_portrait_contrast_lift(p: &Painter, rect: Rect) {
+    if !rect.is_finite() || !rect.is_positive() {
+        return;
+    }
+    let clip = rect.intersect(p.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    p.with_clip_rect(clip).rect_filled(
+        rect,
+        CornerRadius::ZERO,
+        Color32::from_rgba_unmultiplied(128, 128, 128, 13),
+    );
 }
 
 /// Focused Home lower-tab pill drop shadow (`home.tab.*.default.layout.json`
@@ -291,8 +319,15 @@ pub(crate) fn paint_home_compat_badge(
 /// Official bottom-left circular count badge on Home carousel portrait cards
 /// (`home.topbar.default.layout.json` nodes 48 & 55: `20×20` CSS, 50% radius,
 /// `rgba(0,0,0,0.3)`, `0.704225px solid rgb(220,222,223)`, `14px/400` count).
+/// When `focused == false`, applies BasicUI's `brightness(0.9)` rest dimming.
 #[allow(dead_code)]
-pub(crate) fn paint_home_card_count_badge(p: &Painter, card: Rect, css: f32, count: usize) -> Option<Rect> {
+pub(crate) fn paint_home_card_count_badge_styled(
+    p: &Painter,
+    card: Rect,
+    css: f32,
+    count: usize,
+    focused: bool,
+) -> Option<Rect> {
     if count == 0 || !card.is_finite() || !card.is_positive() || !css.is_finite() || css <= 0.0 {
         return None;
     }
@@ -306,12 +341,13 @@ pub(crate) fn paint_home_card_count_badge(p: &Painter, card: Rect, css: f32, cou
         return None;
     }
     let p = p.with_clip_rect(clip);
+    let ink = if focused { BADGE_LIGHT_INK } else { BADGE_RESTING_INK };
     let stroke_w = (0.704225 * css).max(0.75);
     p.circle(
         rect.center(),
         (diam * 0.5 - stroke_w * 0.5).max(1.0),
         Color32::from_black_alpha(77),
-        Stroke::new(stroke_w, BADGE_LIGHT_INK),
+        Stroke::new(stroke_w, ink),
     );
     let label = if count > 99 { "99".to_owned() } else { count.to_string() };
     p.text(
@@ -319,9 +355,16 @@ pub(crate) fn paint_home_card_count_badge(p: &Painter, card: Rect, css: f32, cou
         Align2::CENTER_CENTER,
         label,
         FontId::proportional(14.0 * css),
-        BADGE_LIGHT_INK,
+        ink,
     );
     Some(rect)
+}
+
+/// Official bottom-left circular count badge on Home carousel portrait cards
+/// (focused full-brightness wrapper around [`paint_home_card_count_badge_styled`]).
+#[allow(dead_code)]
+pub(crate) fn paint_home_card_count_badge(p: &Painter, card: Rect, css: f32, count: usize) -> Option<Rect> {
+    paint_home_card_count_badge_styled(p, card, css, count, true)
 }
 
 /// Official SteamOS Home green play triangle on the focused playtime subtitle
@@ -1024,6 +1067,9 @@ mod tests {
             assert!((count.top() - 604.5).abs() < 0.01);
             assert!((count.width() - 20.0).abs() < 0.01);
             assert!((count.height() - 20.0).abs() < 0.01);
+            let dimmed = paint_home_card_count_badge_styled(&p, portrait, 1.0, 2, false).unwrap();
+            assert_eq!(dimmed, count);
+            paint_focused_portrait_contrast_lift(&p, portrait);
             let pill = Rect::from_min_size(pos2(644.5, 52.0), vec2(103.0, 34.0));
             paint_home_tab_pill_shadow(&p, pill, 1.0);
             let sticky_strip = Rect::from_min_size(pos2(0.0, 40.0), vec2(1353.5, 58.0));
@@ -1042,6 +1088,27 @@ mod tests {
             if r.fill == Color32::from_black_alpha(128) && (r.rect.height() - 58.0).abs() < 0.01)));
         assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
             if (m.calc_bounds().top() - 98.0).abs() < 0.01 && (m.calc_bounds().height() - 8.0).abs() < 0.01)));
+        // Premultiplied additive lift (7, 7, 7, 0) for featured card and neutral contrast(0.95) for portraits.
+        assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
+            if m.vertices.iter().all(|v| v.color == Color32::from_rgba_premultiplied(7, 7, 7, 0)))));
+        assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
+            if r.fill == Color32::from_rgba_unmultiplied(128, 128, 128, 13) && r.rect == portrait)));
+        // Shadow horizontal spread stays <= 4.0 CSS so it never bleeds over neighboring card 1 (4.5 CSS gap).
+        assert!(frame.shapes.iter().all(|s| match &s.shape {
+            Shape::Rect(r)
+                if r.fill.r() == 0
+                    && r.fill.g() == 0
+                    && r.fill.b() == 0
+                    && r.rect.top() >= featured.top() - 20.0
+                    && r.rect.left() < featured.left() =>
+            {
+                (featured.left() - r.rect.left()) <= 4.01 && (r.rect.right() - featured.right()) <= 4.01
+            }
+            _ => true,
+        }));
+        // Dimmed unfocused count badge uses brightness(0.9) ink (#C6C8C9).
+        assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c)
+            if c.stroke.color == BADGE_RESTING_INK)));
     }
 
     #[test]

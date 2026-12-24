@@ -777,11 +777,12 @@ fn draw_inner_calibrated(
                 portrait_art,
             );
             if odin_resting && !card_layout.is_featured_wide && card.friends_playing > 0 {
-                home_scene_paint::paint_home_card_count_badge(
+                home_scene_paint::paint_home_card_count_badge_styled(
                     ui.painter(),
                     shown,
                     layout_css,
                     card.friends_playing,
+                    false,
                 );
             }
         }
@@ -836,8 +837,10 @@ fn draw_inner_calibrated(
                 s,
                 portrait_art,
             );
-            if odin_resting && (card_layout.is_featured_wide || calibrated_resting) {
+            if odin_resting && card_layout.is_featured_wide {
                 home_scene_paint::paint_featured_card_shine(ui.painter(), shown);
+            } else if odin_resting && calibrated_resting {
+                home_scene_paint::paint_focused_portrait_contrast_lift(ui.painter(), shown);
             }
             if let Some(&(controller_full, deck_verified)) = card_compat.get(card_layout.index)
                 && (controller_full || deck_verified)
@@ -851,11 +854,12 @@ fn draw_inner_calibrated(
                 );
             }
             if odin_resting && !card_layout.is_featured_wide && card.friends_playing > 0 {
-                home_scene_paint::paint_home_card_count_badge(
+                home_scene_paint::paint_home_card_count_badge_styled(
                     ui.painter(),
                     shown,
                     layout_css,
                     card.friends_playing,
+                    true,
                 );
             }
             if (card_layout.is_featured_wide && (news_heading.is_some() || calibrated_resting))
@@ -1586,13 +1590,24 @@ fn draw_lower_tabs(
         let pane_pad = cal_css.map(|css| 10.0 * css).or_else(|| bands.map(|(u, _)| 10.0 * u)).unwrap_or(0.0);
         let pane_top = (tab_bar_top - pane_pad).max(view.top());
         let pane = Rect::from_min_max(pos2(view.left(), pane_top), view.max);
-        if pane.is_positive() {
-            let pane_bg = if cal_css.is_some() {
-                Color32::from_rgb(9, 13, 19)
+        let pane_clip = clip.intersect(view).intersect(pane);
+        if pane_clip.is_positive() {
+            if cal_css.is_some() {
+                // Official SteamOS lower tabs (`home.tab.{newsinfo,friends,recommended}.default.png`)
+                // retain BasicHome's full-screen radial canvas `#060A0E -> #0E141B` instead of
+                // flattening to a solid color.
+                let full_screen = ui.ctx().content_rect();
+                let canvas = if primitives::rect_is_finite(full_screen) && full_screen.is_positive() {
+                    full_screen
+                } else {
+                    view
+                };
+                home_scene_paint::paint_home_radial_backplate(&ui.painter().with_clip_rect(pane_clip), canvas);
             } else {
-                Color32::from_rgb(12, 16, 20)
-            };
-            ui.painter().with_clip_rect(clip.intersect(view)).rect_filled(pane, CornerRadius::ZERO, pane_bg);
+                ui.painter()
+                    .with_clip_rect(clip.intersect(view))
+                    .rect_filled(pane, CornerRadius::ZERO, Color32::from_rgb(12, 16, 20));
+            }
         }
     }
     let row_style = if news_focus {
@@ -2593,8 +2608,23 @@ fn news_continuation(
             paint::line(&p, pos2(title_x, icon_rect.center().y), Align2::LEFT_CENTER,
                 &card.title, w::font(16.0 * s), Color32::WHITE, (rect.right() - title_x - inset).max(1.0));
             if !card.subtitle.is_empty() {
-                paint::line(&p, pos2(rect.left() + inset, rect.bottom() - 24.0 * s), Align2::LEFT_CENTER,
-                    &card.subtitle, w::font(14.0 * s), SpPalette::GREYNEUTRAL_11, (cw - 2.0 * inset).max(1.0));
+                // Official `home.newsinfo.scrolled.layout.json` nodes 163-164:
+                // `12px/400` at `card.top() + 68.0 CSS`, `#DCDEDF` size + `#8B929A` date.
+                let sub_pos = pos2(rect.left() + inset, rect.top() + 68.0 * s);
+                let sub_w = (cw - 2.0 * inset).max(1.0);
+                if let Some((size_part, date_part)) = card.subtitle.split_once(" · ") {
+                    let size_w = paint::text_width(&p, size_part, w::font(12.0 * s));
+                    paint::line(&p, sub_pos, Align2::LEFT_TOP, size_part,
+                        w::font(12.0 * s), SpPalette::FIELD_LABEL, sub_w);
+                    let date_x = sub_pos.x + size_w + 5.0 * s;
+                    if date_x < rect.right() - inset {
+                        paint::line(&p, pos2(date_x, sub_pos.y), Align2::LEFT_TOP, date_part,
+                            w::font(12.0 * s), Color32::from_rgb(139, 146, 154), (rect.right() - date_x - inset).max(1.0));
+                    }
+                } else {
+                    paint::line(&p, sub_pos, Align2::LEFT_TOP, &card.subtitle,
+                        w::font(12.0 * s), Color32::from_rgb(139, 146, 154), sub_w);
+                }
             }
         } else if wide_art {
             p.rect_filled(rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
@@ -7712,6 +7742,23 @@ mod tests {
                 if t.galley.job.text == "Installed"
                     && (t.galley.job.sections[0].format.extra_letter_spacing - 0.5 * css).abs() < 0.05)),
             "calibrated status_label subtitle must apply 0.5 CSS tracking"
+        );
+        // 3. Focused calibrated portrait applies CSS contrast(0.95) neutral overlay (not featured additive lift),
+        //    while calibrated lower-tab panes keep BasicHome's radial backplate mesh rather than flat #090D13.
+        assert!(
+            shapes2.iter().any(|s| matches!(s, Shape::Rect(r)
+                if r.fill == Color32::from_rgba_unmultiplied(128, 128, 128, 13))),
+            "calibrated focused portrait card must apply CSS brightness(1) contrast(0.95) lift"
+        );
+        assert!(
+            !shapes.iter().any(|s| matches!(s, Shape::Rect(r) if r.fill == Color32::from_rgb(9, 13, 19))),
+            "calibrated lower-tab pane must paint BasicHome radial gradient instead of flat #090D13"
+        );
+        assert!(
+            shapes.iter().any(|s| matches!(s, Shape::Text(t)
+                if t.galley.job.text == "103.6 MB"
+                    && (t.galley.job.sections[0].format.font_id.size - 12.0 * css).abs() < 0.2)),
+            "calibrated Recently updated subtitle must use 12 CSS px typography"
         );
     }
 }

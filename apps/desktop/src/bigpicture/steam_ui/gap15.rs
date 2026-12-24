@@ -682,9 +682,21 @@ fn card_art_urls(
 ) -> Vec<String> {
     if app == 0 { return Vec::new(); }
     let lang = steam_artwork_language();
-    // Choose the closer of the available 1× and 2× density tiers. The
-    // sized loader still sizes the texture to the actual drawn pixel bounds.
-    let prefer_2x = ui.pixels_per_point() >= 1.5;
+    // Choose the closer of the available 1× and 2× density tiers. In addition
+    // to DPR >= 1.5, select the 2× tier whenever the card's drawn pixel width
+    // exceeds the 1× natural width (460 px for Header, e.g. Odin 3 Home card 0
+    // at 682×319 px @ 1.42×; 300 px for Portrait) so live cards never upscale 1×
+    // art when a verified 2× asset is available.
+    let drawn_w_px = if rect.is_finite() && rect.is_positive() {
+        rect.width() * ui.pixels_per_point()
+    } else {
+        0.0
+    };
+    let prefer_2x = ui.pixels_per_point() >= 1.5 || match kind {
+        CachedArtwork::Header => drawn_w_px > 460.0,
+        CachedArtwork::Portrait => drawn_w_px > 300.0,
+        CachedArtwork::Hero => false,
+    };
     let remote = match kind {
         CachedArtwork::Header => model::art::header_for_locale(app, lang, prefer_2x),
         CachedArtwork::Portrait => model::art::capsule_for_locale(app, lang, prefer_2x),
@@ -1828,5 +1840,53 @@ mod tests {
         let remote_header = model::art::header_for_locale(app, "schinese", true);
         let header_chain = model::art::candidate_urls(&remote_header).unwrap();
         assert!(header_chain.iter().all(|u| !u.contains("portrait.png")));
+    }
+
+    #[test]
+    fn w92_header_urls_prefer_2x_when_drawn_pixel_width_exceeds_460px_at_odin_1080p() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let mut featured_urls = Vec::new();
+        let mut small_header_urls = Vec::new();
+        let mut portrait_207_urls = Vec::new();
+        let mut portrait_360_urls = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                // Odin 3 1080p featured Home card 0 (`682×319 px` @ 1.0 ppp) exceeds 460px 1× header.
+                featured_urls = header_urls(ui, None, 70300, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(682.0, 319.0)));
+                // Small header (`300×140 px`) stays on 1× tier.
+                small_header_urls = header_urls(ui, None, 70300, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 140.0)));
+                // Odin 3 1080p Home portrait card (`207×312 px`) fits within 300px 1× portrait.
+                portrait_207_urls = portrait_urls(ui, None, 553420, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(207.0, 312.0)));
+                // Large portrait (`360×540 px`) upgrades to 2× portrait.
+                portrait_360_urls = portrait_urls(ui, None, 553420, Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 540.0)));
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(featured_urls.len(), 1);
+        assert_eq!(small_header_urls.len(), 1);
+        assert_eq!(portrait_207_urls.len(), 1);
+        assert_eq!(portrait_360_urls.len(), 1);
+        let featured_chain = model::art::candidate_urls(&featured_urls[0]).unwrap();
+        let small_chain = model::art::candidate_urls(&small_header_urls[0]).unwrap();
+        assert!(
+            featured_chain.iter().any(|u| u.contains("_2x")),
+            "682px wide featured Home card must include 2x header candidates: {featured_chain:?}"
+        );
+        assert!(
+            small_chain.iter().all(|u| !u.contains("_2x")),
+            "300px wide header at 1x ppp should stay on 1x tier: {small_chain:?}"
+        );
+        let p207_chain = model::art::candidate_urls(&portrait_207_urls[0]).unwrap();
+        let p360_chain = model::art::candidate_urls(&portrait_360_urls[0]).unwrap();
+        assert!(
+            p207_chain.iter().all(|u| !u.contains("_2x")),
+            "207px portrait at 1x ppp stays on 1x tier: {p207_chain:?}"
+        );
+        assert!(
+            p360_chain.iter().any(|u| u.contains("_2x")),
+            "360px portrait exceeds 300px 1x natural width and upgrades to 2x: {p360_chain:?}"
+        );
     }
 }
