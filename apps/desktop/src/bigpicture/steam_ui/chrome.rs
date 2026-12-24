@@ -4,9 +4,9 @@
 //! `mod 11555`, `mod 35552`) measurements:
 //! - Strictly `40px` logical top bar with ZERO Aurora navigation tabs — left
 //!   flex-grow Search / Title container + right status cluster strictly L→R:
-//!   `[Download*] [Bell] [Recording*] [BT*] [Wi-Fi] [Battery % + 22px Icon*] [Clock] [32×32 Square Avatar]`.
+//!   `[Download*] [Bell] [Recording*] [BT*] [Wi-Fi] [Battery Icon*] [Clock] [32×32 Square Avatar]`.
 //! - Hero-page transparent-to-scrolled backdrop fade (`0.0 -> rgba(0,0,0,0.5)`),
-//!   opaque `#000000` on Settings / QAM / Main Menu / Modals / High-Contrast,
+//!   opaque `#000000` on QAM / Main Menu / Modals / High-Contrast,
 //!   and forced visible backdrop when focus enters the top bar.
 //! - Strictly `40px` logical bottom action bar with `1px` center-peaked gradient
 //!   top hairline and crisp `25px` vector gamepad glyphs (zero leaked keyboard
@@ -199,7 +199,7 @@ fn paint_detail_blur(ui: &Ui, bar: Rect, app_id: model::AppId, opacity: f32) {
 }
 
 /// Determine whether SteamOS global chrome bars (`40px` top & bottom) must paint
-/// solid `#000000` opaque backdrops (`Settings`, `GameManage` Properties modal, drawers,
+/// solid `#000000` opaque backdrops (`GameManage` Properties modal, drawers,
 /// modals, Gear menu, Library Filter drawer, or high-contrast mode).
 pub(crate) fn is_chrome_opaque(
     page: &Page,
@@ -207,7 +207,7 @@ pub(crate) fn is_chrome_opaque(
     modal_open: bool,
     high_contrast: bool,
 ) -> bool {
-    matches!(page, Page::Settings | Page::GameManage(_)) || drawer_open || modal_open || high_contrast
+    matches!(page, Page::GameManage(_)) || drawer_open || modal_open || high_contrast
 }
 
 fn properties_header_owns_fill(
@@ -254,7 +254,7 @@ fn steam_page_footer_prompts(
     let mut hints: Vec<(Press, String)> = Vec::with_capacity(7);
     let is_properties = matches!(page, Page::GameManage(_));
     let show_system_left =
-        !drawer_open && !modal_open && !matches!(page, Page::Settings) && !is_properties;
+        !drawer_open && !modal_open && !is_properties;
     if show_system_left {
         hints.push((Press::Guide, t!("Menu").into()));
     }
@@ -397,11 +397,18 @@ fn chrome_high_contrast(bp: &mut BigPicture, ui: &Ui, steam_skin: bool) -> bool 
     let inherited = ui.ctx().data(|d| {
         d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
     });
-    // The Decky key also combines the separate FPS-counter green-ink switch.
-    // Only the real UI accessibility choice should mask the uncovered Steam
-    // Home chrome. Keep the existing fallback for other surfaces.
-    let steam_home = steam_skin && use_home_chrome(bp, false);
-    home_chrome_high_contrast(steam_home, inherited, || {
+    // The inherited Decky key also combines the FPS ink switch. An ordinary
+    // launcher page should use actual interface contrast, not that signal.
+    let page = bp.page();
+    let launcher_chrome = steam_skin && !bp.in_game()
+        && (use_home_chrome(bp, false)
+            || (matches!(page, Page::Tab(Tab::Library) | Page::Settings)
+                && bp.menu.is_none() && bp.quick_access.is_none()
+                && bp.library_filter_drawer.is_none() && bp.game_gear_menu.is_none()
+                && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+                && !bp.pin_modal_open() && !bp.osk_open()
+                && bp.shortcut_picker.is_none()));
+    home_chrome_high_contrast(launcher_chrome, inherited, || {
         bp.settings.ensure_accessibility_loaded().high_contrast
     })
 }
@@ -424,7 +431,12 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         .try_lock()
         .ok()
         .is_some_and(|m| m.is_recording());
-    let bt_active = bp.sys_status.bluetooth_active();
+    // Do not advertise a powered but idle radio as a connected peripheral.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let bt_active = bp.sys_status.bluetooth_active()
+        && !bp.sys_status.health.bluetooth.connected_devices.is_empty();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let bt_active = false;
     let battery_percent = bp.sys_status.battery_percent;
     let steam_skin = bp.is_steam_skin();
     let high_contrast = chrome_high_contrast(bp, ui, steam_skin);
@@ -458,22 +470,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     );
 
     layout.search_rect = home_search_area(layout.bar_rect, layout.search_rect, home_edge_search);
-    // Use only the fresh background sample. Never poll hardware or label charger
-    // input as system draw. Unknown readings cost no space on either skin.
-    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
-    let watts = odin.is_some().then(super::super::system::SystemStatus::latest_pack_readout)
-        .flatten().and_then(|sample| sample.system_power_watts);
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
-    let watts: Option<f32> = None;
-    let watt_cell = watts.filter(|w| w.is_finite() && *w >= 0.0 && *w <= 250.0)
-        .and_then(|w| {
-            let label = format!("{w:.1} W");
-            let u = layout.status_unit;
-            let width = paint::text_width(ui.painter(), &label, tabular_status_font(u));
-            let (search, cell) = split_status_readout(layout.search_rect, width, u)?;
-            layout.search_rect = search;
-            Some((cell, label))
-        });
+    // Watts remain available in QAM Performance, not global Chrome.
 
     // Use the real Settings route (including its family gate), never register
     // a decorative icon as a dead target or overlap a live status control.
@@ -549,10 +546,12 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     if search_hit.focused && expand_t < 0.999 {
         let min_w = (36.0 * s).min(layout.search_rect.width());
         let cur_w = min_w + (layout.search_rect.width() - min_w) * expand_t;
-        paint_layout.search_rect = Rect::from_min_max(
-            pos2(layout.search_rect.right() - cur_w, layout.search_rect.top()),
-            layout.search_rect.max,
-        );
+        let rect = layout.search_rect;
+        paint_layout.search_rect = if odin == Some(PageChrome::Library) {
+            rect.with_max_x(rect.left() + cur_w)
+        } else {
+            rect.with_min_x(rect.right() - cur_w)
+        };
     }
 
     // Focus activation can open the notification drawer or navigate in this
@@ -573,9 +572,10 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
 
     let page = bp.page();
     let high_contrast = chrome_high_contrast(bp, ui, steam_skin);
-    let opaque = is_chrome_opaque(&page, drawer_open, modal_open, high_contrast)
+    let opaque = (is_chrome_opaque(&page, drawer_open, modal_open, high_contrast)
+        || (matches!(page, Page::Settings) && odin != Some(PageChrome::Settings)))
         && !properties_header_owns_fill(&page, drawer_open, modal_open, high_contrast, focus_in_bar, bg_opacity);
-    let odin = odin.filter(|o| *o != PageChrome::Home
+    let odin = odin.filter(|o| !matches!(o, PageChrome::Home | PageChrome::Settings)
         || (page == route_page && !opaque && !bp.osk_open()));
 
     let unread = f.app.state.notification_badge();
@@ -622,7 +622,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let state = TopBarState {
         bg_opacity,
         opaque,
-        page_title: matches!(route_page, Page::Settings).then(|| t!("Settings")),
+        page_title: (matches!(route_page, Page::Settings) && opaque).then(|| t!("Settings")),
         search_focused: search_hit.focused,
         home_edge_search,
         search_placeholder: t!("Search games"),
@@ -658,25 +658,20 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let p = ui.painter().clone();
     paint_top_bar_with_home_marks(&p, &paint_layout, &state, odin,
         home_marks.map(|marks| (marks, gear_focused)));
-    if let Some((cell, label)) = watt_cell {
-        let p = p.with_clip_rect(p.clip_rect().intersect(cell));
-        paint::line(&p, cell.center(), Align2::CENTER_CENTER, &label,
-            tabular_status_font(paint_layout.status_unit), SpPalette::HIGH_EMPHASIS, cell.width());
-    }
 
     // Paint real square 32×32px avatar texture (fallback to `#2d323d` square + initials when unloaded).
     let avatar_url = me.and_then(|m| m.avatar_hash.as_deref())
         .filter(|hash| !hash.is_empty() && !hash.bytes().all(|byte| byte == b'0'))
         .map(|hash| model::art::avatar_full(Some(hash)));
-    let measured_home = odin == Some(PageChrome::Home) && !state.opaque;
-    let av_rect = top_avatar_ink_rect(layout.avatar_rect, paint_layout.status_unit, measured_home);
+    let measured_status = odin.is_some() && !state.opaque;
+    let av_rect = top_avatar_ink_rect(layout.avatar_rect, paint_layout.status_unit, measured_status);
     if av_rect.is_positive() {
         let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
         if !avatar_url.as_deref().is_some_and(|url| w::paint_cover(ui, av_rect, url, cr)) {
             paint_avatar_fallback(&p, av_rect, &initials, s);
         }
         paint_top_avatar_presence(
-            &p, av_rect, paint_layout.bar_rect, presence, s, odin.is_some(), measured_home,
+            &p, av_rect, paint_layout.bar_rect, presence, paint_layout.status_unit, odin.is_some(), measured_status,
         );
     }
 }
@@ -887,6 +882,9 @@ pub(crate) fn draw_footer_items(
     let bar_h = footer_height(screen, s);
     let bar_rect = Rect::from_min_max(pos2(screen.left(), screen.bottom() - bar_h), screen.max);
     let family = bp.active_glyph_family(pad_mode);
+    // Preserve physical A/B labels under the existing input preference.
+    let swap_face_ink = pad_mode && super::super::input::active_pad_glyph_family().is_some()
+        && super::super::input::swapped_ab();
     let page = bp.page();
     let keyboard_delete = matches!(page, Page::Search | Page::Chat(_))
         || (page.library_field() && bp.library_search_open)
@@ -904,7 +902,12 @@ pub(crate) fn draw_footer_items(
             let glyph = if !pad_mode && *press == Press::X && keyboard_delete {
                 SteamGlyph::KeyCap("Backspace")
             } else {
-                SteamGlyph::from_press(*press, family)
+                let display = match (*press, swap_face_ink) {
+                    (Press::A, true) => Press::B,
+                    (Press::B, true) => Press::A,
+                    _ => *press,
+                };
+                SteamGlyph::from_press(display, family)
             };
             let align_left =
                 matches!(press, Press::Guide) || (*press == Press::Start && !has_guide);
@@ -927,14 +930,14 @@ pub(crate) fn draw_footer_items(
         || bp.activate_product.is_open()
         || bp.pin_modal_open()
         || bp.game_gear_menu.is_some();
-    let opaque = is_chrome_opaque(&bp.page(), drawer_open, modal_open, high_contrast);
-
     let odin = PageChrome::for_page(
         &page, steam_skin,
         drawer_open || modal_open || bp.osk_open() || high_contrast || bp.in_game()
             || bp.shortcut_picker.is_some() || super::super::settings::settings_dropdown_visible(bp),
         screen, ui.ctx().pixels_per_point(),
     );
+    let opaque = is_chrome_opaque(&page, drawer_open, modal_open, high_contrast)
+        || (matches!(page, Page::Settings) && odin != Some(PageChrome::Settings));
     let p = ui.painter().with_clip_rect(screen);
     let home = use_home_chrome(bp, high_contrast);
     let library_material = (odin == Some(PageChrome::Library) && !opaque
@@ -1046,35 +1049,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn measured_power_leaves_search_and_other_status_cells_intact() {
-        use crate::bigpicture::steam_skin_switch::ActiveSkin;
-        for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
-            for (width, density) in [(1280.0, 1.0), (1920.0, 1.5), (960.0, 1.5)] {
-                let screen = Rect::from_min_size(Pos2::ZERO, vec2(width / density, 720.0));
-                let native = matches!(skin, ActiveSkin::SteamGameMode);
-                let route = PageChrome::for_page(&Page::Tab(Tab::Home), native, false, screen, density);
-                let bar = compute_top_bar_layout(screen, 1.0, true, true, true, true, route);
-                let extra = route.and_then(|_| split_status_readout(bar.search_rect, 46.0, bar.status_unit));
-                assert_eq!(extra.is_some(), native);
-                if let Some((search, watts)) = extra {
-                    assert!(search.right() < watts.left());
-                    assert!(watts.right() < bar.download_rect.unwrap().left());
-                }
-            }
-        }
-        for scale in [0.75, 1.0, 1.5, 2.0] {
-            for w in [40.0, 180.0, 360.0, 1280.0] {
-                let r = Rect::from_min_size(pos2(9.0, 6.0), vec2(w, 32.0 * scale));
-                let split = split_status_readout(r, 60.0 * scale, scale);
-                if let Some((search, watts)) = split {
-                    assert!(r.contains_rect(search) && r.contains_rect(watts));
-                    assert!(search.width() >= 44.0 * scale && search.right() < watts.left());
-                } else { assert!(w < 113.0 * scale); }
-            }
-        }
-    }
-
     fn sample_top_state() -> TopBarState<'static> {
         TopBarState {
             bg_opacity: 1.0,
@@ -1126,7 +1100,7 @@ mod tests {
         assert!(solid_native_status_bell(Some(PageChrome::Detail), false));
         assert!(solid_native_status_bell(Some(PageChrome::Home), false));
         assert!(!solid_native_status_bell(Some(PageChrome::Detail), true));
-        assert!(!solid_native_status_bell(Some(PageChrome::Library), false));
+        assert!(solid_native_status_bell(Some(PageChrome::Library), false));
 
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
@@ -1464,7 +1438,7 @@ mod tests {
         );
         out.textures_delta.clear();
         let shapes = collect_shapes(&out.shapes);
-        for expected in ["Search games", "07:58", "100%"] {
+        for expected in ["Search games", "07:58"] {
             assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(t)
                 if t.galley.job.text == expected && !t.galley.elided)), "lost {expected}");
         }

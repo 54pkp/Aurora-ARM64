@@ -1119,6 +1119,58 @@ fn next_repeat(held: &HashMap<u32, HeldDirections>, now: Instant) -> Option<Dura
     held.values().filter_map(HeldDirections::next_deadline).min().map(|at| at.saturating_duration_since(now))
 }
 
+// This cache is cosmetic: the existing stamped focus/input queue remains
+// the only delivery path for actions, holds and chords.
+static ACTIVE_PAD_GLYPH: AtomicU8 = AtomicU8::new(0);
+
+fn active_glyph_code(hint: Option<client::pads::LauncherGlyphFamily>) -> u8 {
+    use client::pads::LauncherGlyphFamily::*;
+    match hint {
+        Some(Xbox) => 1,
+        Some(PlayStation) => 2,
+        Some(Nintendo) => 3,
+        Some(SteamDeck) => 4,
+        None => 0,
+    }
+}
+
+pub(super) fn active_pad_glyph_family() -> Option<super::paint::GlyphFamily> {
+    use super::paint::GlyphFamily::*;
+    match ACTIVE_PAD_GLYPH.load(Ordering::Relaxed) {
+        1 => Some(Xbox),
+        2 => Some(PlayStation),
+        3 => Some(Nintendo),
+        4 => Some(SteamDeck),
+        _ => None,
+    }
+}
+
+fn observed_glyph(
+    owner: &mut Option<u32>, source: Option<u32>, pads: &[client::LauncherPadSample],
+) -> Option<client::pads::LauncherGlyphFamily> {
+    if let Some(id) = source { *owner = Some(id); }
+    let live = pads.iter().find(|pad| Some(pad.id) == *owner);
+    if live.is_none() { *owner = None; }
+    live.and_then(|pad| pad.glyph_family)
+}
+
+#[cfg(test)]
+#[test]
+fn launcher_chrome_glyph_is_bound_to_the_acting_connected_pad() {
+    use client::pads::LauncherGlyphFamily::*;
+    let pads = [Xbox, PlayStation, SteamDeck, Nintendo].into_iter().enumerate().map(|(i, family)|
+        client::LauncherPadSample { id: i as u32 + 1, glyph_family: Some(family), ..Default::default() }
+    ).collect::<Vec<_>>();
+    let mut owner = None;
+    assert_eq!(observed_glyph(&mut owner, None, &pads), None);
+    for pad in &pads {
+        assert_eq!(observed_glyph(&mut owner, Some(pad.id), &pads), pad.glyph_family);
+        assert_eq!(observed_glyph(&mut owner, None, &pads), pad.glyph_family);
+    }
+    assert_eq!(observed_glyph(&mut owner, None, &pads[..3]), None);
+    assert_eq!(owner, None);
+}
+
 fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ctx: egui::Context) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let route = ctx.data(|d| d.get_temp::<SharedRoute>(egui::Id::NULL));
@@ -1132,6 +1184,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
     let mut seen_focus = 0;
     let mut held = HashMap::<u32, HeldDirections>::new();
     let mut connected: Option<usize> = None;
+    let mut glyph_owner = None;
     let mut touches = PadTouches::default();
     let mut confirm = ConfirmHold::default();
     let mut sheet_sent = false;
@@ -1242,7 +1295,10 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     presses.clear();
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     let mut navigation = Navigation::default();
+                    let mut glyph_source = None;
+                    let mut multiple_glyph_sources = false;
                     for sample in &mut frame.pads {
+                        let before = presses.len();
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         let state = held.entry(sample.id).or_default();
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1262,6 +1318,9 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         navigation.update(state, sample, &mut presses);
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         state.update_sample(sample, &mut presses);
+                        if active && presses.len() != before {
+                            multiple_glyph_sources |= glyph_source.replace(sample.id).is_some();
+                        }
                         if !active {
                             // Keep Guide edges/chords for background wake, but
                             // never arm a direction or chord timer in a hidden window.
@@ -1278,6 +1337,12 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                             state.guide_sheet_deadline = None;
                             state.guide_sheet_shown = false;
                         }
+                    }
+                    let observed = observed_glyph(&mut glyph_owner,
+                        glyph_source.filter(|_| !multiple_glyph_sources), &frame.pads);
+                    let glyph = active_glyph_code(observed);
+                    if !cfg!(test) && ACTIVE_PAD_GLYPH.swap(glyph, Ordering::Relaxed) != glyph && active {
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
                     }
                     if !active {
                         for p in presses.drain(..).filter(|p| is_background_hotkey(*p)) {
@@ -1336,6 +1401,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 // End of the producer is a cancellation, never a release.
+                if !cfg!(test) { ACTIVE_PAD_GLYPH.store(0, Ordering::Relaxed); }
                 if sheet_sent {
                     send(PadEvent::GuideChordSheet(false));
                 }

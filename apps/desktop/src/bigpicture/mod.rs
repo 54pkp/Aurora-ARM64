@@ -4569,7 +4569,11 @@ impl BigPicture {
 
     /// Resolve the active controller / keyboard [`paint::GlyphFamily`] for prompts and chord sheets.
     pub(crate) fn active_glyph_family(&self, pad_mode: bool) -> paint::GlyphFamily {
-        paint::GlyphFamily::from_controller_hint(pad_mode, input::swapped_ab(), None)
+        if !pad_mode { return paint::GlyphFamily::Keyboard; }
+        if self.is_steam_skin() && let Some(family) = input::active_pad_glyph_family() {
+            return family;
+        }
+        paint::GlyphFamily::from_pad_mode(true, input::swapped_ab())
     }
 
     #[allow(clippy::too_many_arguments)]

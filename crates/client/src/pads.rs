@@ -495,10 +495,36 @@ pub struct TouchpadFinger {
     pub y: f32,
 }
 
+/// Device glyph provenance for launcher display only, not a layout mapper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherGlyphFamily {
+    Xbox,
+    PlayStation,
+    Nintendo,
+    SteamDeck,
+}
+
+impl LauncherGlyphFamily {
+    fn from_device(family: ControllerFamily, vendor: u16, name: &str) -> Option<Self> {
+        match family {
+            ControllerFamily::Xbox => Some(Self::Xbox),
+            ControllerFamily::PlayStation => Some(Self::PlayStation),
+            ControllerFamily::SwitchPro => Some(Self::Nintendo),
+            ControllerFamily::Generic if vendor == 0x28de && {
+                let n = name.to_ascii_lowercase();
+                n.contains("steam deck") || n.contains("neptune")
+            } => Some(Self::SteamDeck),
+            ControllerFamily::Generic => None,
+        }
+    }
+}
+
 /// Normalized gamepad snapshot streamed to Aurora's launcher / Big Picture UI.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct LauncherPadSample {
     pub id: u32,
+    /// A live device classification for hints; absent on synthetic release samples.
+    pub glyph_family: Option<LauncherGlyphFamily>,
     /// XInput button bitmask (plus `0x0400` for Guide).
     pub buttons: u16,
     /// Dedicated misc / Share / Steam Deck Quick Access (`⋯`) button.
@@ -514,6 +540,13 @@ pub struct LauncherPadSample {
     pub rt: f32,
     /// Up to 2 trackpad contacts (`[left, right]` on dual-pad controllers like Steam Deck; `[0]` on DualSense).
     pub touchpads: [TouchpadFinger; 2],
+}
+
+impl LauncherPadSample {
+    fn with_glyph_family(mut self, family: Option<LauncherGlyphFamily>) -> Self {
+        self.glyph_family = family;
+        self
+    }
 }
 
 /// One controller state frame emitted by Aurora's unified SDL3 host reader.
@@ -592,6 +625,7 @@ fn build_launcher_sample(
     let rt = shm::apply_trigger_f32(raw_rt, c.trigger_threshold);
     LauncherPadSample {
         id,
+        glyph_family: None,
         buttons,
         misc,
         lx,
@@ -2517,7 +2551,7 @@ mod platform {
                     rt_f,
                     touchpads,
                     &pad_cal,
-                ));
+                ).with_glyph_family(super::LauncherGlyphFamily::from_device(o.family, o.vendor, &o.name)));
 
                 let mut vstate = build_virtual_pad_state(
                     buttons,
@@ -2807,7 +2841,7 @@ mod platform {
                             rt_f,
                             Default::default(),
                             &pad_cal,
-                        ));
+                        ).with_glyph_family(Some(super::LauncherGlyphFamily::Xbox)));
                         if rumble_target.as_deref() == Some(XINPUT_IDS[i])
                             && let Some(set_fn) = set
                         {
@@ -3840,7 +3874,7 @@ mod platform {
                     rt_f,
                     touchpads,
                     &pad_cal,
-                ));
+                ).with_glyph_family(super::LauncherGlyphFamily::from_device(o.family, o.vendor, &o.name)));
 
                 // Drive /dev/uinput virtual Xbox 360 gamepad when active for a game launch.
                 let want_vpad = virtual_on
@@ -4802,7 +4836,7 @@ mod platform {
                         raw.rt,
                         raw.touchpads,
                         &pad_cal,
-                    ));
+                    ).with_glyph_family(super::LauncherGlyphFamily::from_device(pad.family, pad.vendor_id, &pad.name)));
                 }
                 if ui_on {
                     let motion = imu_frame.filter(|_| pair.bound_primary(pad.kernel_path.as_deref()));

@@ -75,7 +75,7 @@ pub(crate) struct TopBarLayout {
 pub(crate) struct TopBarState<'a> {
     /// Normalized backdrop opacity `0.0..=1.0` (`0.0` transparent at Hero top; `1.0` = `rgba(0,0,0,0.5)`).
     pub bg_opacity: f32,
-    /// When `true` (Settings / QAM / Menu / Modal / High-Contrast), paints solid `#000000`.
+    /// When `true` (covered / high-contrast), paints solid `#000000`.
     pub opaque: bool,
     /// Optional subpage title displayed on the left when search is not focused (e.g. `None` on Home/Library/Detail).
     pub page_title: Option<&'a str>,
@@ -128,7 +128,7 @@ mod status_flow {
             (download, 72.0),
             (recording, 22.0),
             (bluetooth, 18.0),
-            (battery, if native { 62.0 } else { 82.0 }),
+            (battery, 48.0),
         ] {
             if present {
                 budget += points + gap;
@@ -201,18 +201,17 @@ fn compute_top_bar_layout(
     );
     let s = status_flow::unit(s,bar_rect.width(),bar_h,has_download,is_recording,has_bluetooth,has_battery,odin.is_some());
     let cy = bar_rect.center().y;
-    let pad_right = if odin == Some(PageChrome::Home) {
-        // Home capture: 20 CSS px after the live account chip; its actual
-        // glyph and the optional cells still use the normal layout budget.
+    let pad_right = if odin.is_some() {
+        // The measured native routes share a 20 CSS px trailing inset.
         20.0 * home_css_unit(s)
-    } else if odin.is_some() {
-        (bar_rect.width() * 0.018).clamp(12.0 * s, 24.0 * s)
     } else {
         (10.0 * s).min(bar_rect.width() * 0.04)
     };
-    let left_ratio = if odin == Some(PageChrome::Library) { 0.013 } else { SpMetrics::PAGE_GUTTER_VW };
-    let pad_left = (bar_rect.width() * left_ratio)
-        .clamp(8.0 * s, (bar_rect.width() * 0.08).max(8.0 * s));
+    let inline_library = odin == Some(PageChrome::Library);
+    let pad_left = if inline_library { 0.0 } else {
+        (bar_rect.width() * SpMetrics::PAGE_GUTTER_VW)
+            .clamp(8.0 * s, (bar_rect.width() * 0.08).max(8.0 * s))
+    };
     let gap = if odin.is_some() { 14.0 * s } else { 10.0 * s }
         .min(bar_rect.width() * 0.015);
 
@@ -233,10 +232,9 @@ fn compute_top_bar_layout(
     let clock_rect = slot(rx, clock_w, 24.0 * s);
     rx = clock_rect.left() - gap;
 
-    // 6. Optional Host Battery (% + 22px Icon).
+    // 6. Battery icon in its own 48 CSS px cell; no percentage text.
     let battery_rect = if has_battery {
-        let max_battery_w = if odin.is_some() { 62.0 } else { 82.0 };
-        let bat_w = (max_battery_w * s).min((bar_rect.width() * 0.14).max(40.0 * s));
+        let bat_w = 48.0 * home_css_unit(s);
         let r = slot(rx, bat_w, SpMetrics::HEADER_BATTERY_HEIGHT * s);
         rx = r.left() - if odin.is_some() { 5.0 * s } else { gap };
         Some(r)
@@ -272,7 +270,7 @@ fn compute_top_bar_layout(
 
     // 2. Notification Bell (.NotificationsIcon).
     let bell_side = (SpMetrics::AVATAR_SIZE * s).min(bar_h).max(1.0);
-    let bell_h = if odin == Some(PageChrome::Home) {
+    let bell_h = if odin.is_some() {
         // Keep the wide focus cell, but leave vertical room for the
         // measured lower baseline instead of clamping it back to the center.
         bell_side.min(bar_h * 0.74)
@@ -292,7 +290,9 @@ fn compute_top_bar_layout(
     };
 
     // Left flex-grow Search / Title Container (.SearchAndTitleContainer).
-    let search_h = (SpMetrics::AVATAR_SIZE * s).min(bar_h).max(1.0);
+    let search_h = if inline_library { bar_h } else {
+        (SpMetrics::AVATAR_SIZE * s).min(bar_h).max(1.0)
+    };
     let search_right = (rx - 4.0 * s).max(bar_rect.left() + 1.0);
     let search_left = (bar_rect.left() + pad_left).min((search_right - 1.0).max(bar_rect.left()));
     let search_rect = slot(
@@ -314,18 +314,6 @@ fn compute_top_bar_layout(
         clock_rect,
         avatar_rect,
     }
-}
-
-// Reserve measured ink only when the search control remains usable.
-fn split_status_readout(search: Rect, label_w: f32, unit: f32) -> Option<(Rect, Rect)> {
-    if !search.is_positive() || !label_w.is_finite() || label_w <= 0.0 || !unit.is_finite() || unit <= 0.0 {
-        return None;
-    }
-    let gap = 8.0 * unit;
-    let edge = search.right() - label_w - unit;
-    if edge - gap - search.left() < 44.0 * unit { return None; }
-    Some((Rect::from_min_max(search.min, pos2(edge - gap, search.bottom())),
-          Rect::from_min_max(pos2(edge, search.top()), search.max)))
 }
 
 #[inline]
@@ -373,7 +361,7 @@ fn paint_top_avatar_presence(
 }
 
 fn solid_native_status_bell(odin: Option<PageChrome>, opaque: bool) -> bool {
-    !opaque && matches!(odin, Some(PageChrome::Home | PageChrome::Detail))
+    !opaque && odin.is_some()
 }
 
 fn paint_translucent_top_band(p: &Painter, bar: Rect, opacity: f32) {
@@ -485,18 +473,16 @@ fn paint_top_bar_with_home_marks(
         return;
     }
     let s = layout.status_unit;
-    let odin_home = odin == Some(PageChrome::Home) && !state.opaque;
+    // This route is encoded only for uncovered Settings. Older snapshot
+    // callers supplied a generic opaque flag before native chrome unified.
+    let opaque = state.opaque && odin != Some(PageChrome::Settings);
+    let title = if odin == Some(PageChrome::Settings) { None } else { state.page_title };
+    let native_status = odin.is_some() && !opaque;
+    let odin_home = odin == Some(PageChrome::Home) && native_status;
 
     // 1. Dynamic backdrop: solid `#000000` when opaque, else scroll-faded `rgba(0,0,0,0.5)`.
-    if state.opaque {
-        let fill = if odin == Some(PageChrome::Settings) {
-            // Settings has a dark slate header even when its content panes
-            // are individually opaque. Modal / QAM / high-contrast stay black.
-            Color32::from_rgb(33, 35, 41)
-        } else {
-            SpPalette::FOOTER_QAM_BG
-        };
-        p.rect_filled(layout.bar_rect, CornerRadius::ZERO, fill);
+    if opaque {
+        p.rect_filled(layout.bar_rect, CornerRadius::ZERO, SpPalette::FOOTER_QAM_BG);
     } else {
         paint_translucent_top_band(p, layout.bar_rect, state.bg_opacity);
     }
@@ -519,7 +505,7 @@ fn paint_top_bar_with_home_marks(
             layout.search_rect,
             state.search_focused,
             state.search_placeholder,
-            state.page_title,
+            title,
             s,
             state.home_edge_search,
             odin == Some(PageChrome::Library),
@@ -541,7 +527,7 @@ fn paint_top_bar_with_home_marks(
     if layout.bell_rect.is_positive() {
         paint_bell_cell(
             p, layout.bell_rect, state.unread_notifications, state.bell_focused, s,
-            solid_native_status_bell(odin, state.opaque),
+            solid_native_status_bell(odin, opaque),
         );
     }
 
@@ -570,15 +556,14 @@ fn paint_top_bar_with_home_marks(
     if let (Some(bat_rect), Some(pct)) = (layout.battery_rect, state.battery_percent)
         && bat_rect.is_positive()
     {
-        paint_battery_indicator(p, bat_rect, pct, state.battery_charging, s, odin.is_some());
+        paint_battery_indicator(p, bat_rect, pct, state.battery_charging, s);
     }
 
     // 9. Tabular-nums clock.
     if layout.clock_rect.is_positive() && !state.clock_text.is_empty() {
         let cell = layout.clock_rect;
-        let mut font = if odin_home {
-            // Computed Home style: 16 CSS px, weight 500 rather than
-            // bold. Use the built-in medium face and retain the fit guard.
+        let mut font = if native_status {
+            // The recorded four headers use the same 16 CSS px medium clock.
             w::font_medium(16.0 * home_css_unit(s))
         } else {
             tabular_status_font(s)
@@ -605,10 +590,10 @@ fn paint_top_bar_with_home_marks(
             p.rect_filled(focus_cell, r_sm, SpPalette::FOCUS_BG);
         }
         if !state.skip_avatar_fill {
-            let ink_rect = top_avatar_ink_rect(layout.avatar_rect, s, odin_home);
+            let ink_rect = top_avatar_ink_rect(layout.avatar_rect, s, native_status);
             paint_avatar_fallback(p, ink_rect, state.avatar_initials, s);
             paint_top_avatar_presence(
-                p, ink_rect, layout.bar_rect, state.presence, s, odin.is_some(), odin_home,
+                p, ink_rect, layout.bar_rect, state.presence, s, odin.is_some(), native_status,
             );
         }
     }
@@ -641,18 +626,22 @@ fn paint_search_bar(
 
     if focused {
         let clipped;
-        let (p, radius, icon_inset, text_inset) = if home_edge {
+        let (p, radius, icon_inset, text_inset, u) = if inline_library {
+            // The universal search field starts at the viewport edge on Library.
+            clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
+            (&clipped, CornerRadius::ZERO, 15.0, 40.0, home_css_unit(s))
+        } else if home_edge {
             // An expanding strip may briefly be narrower than its content.
             // Clip the magnifier and placeholder to the actual white field.
             clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
-            (&clipped, CornerRadius::ZERO, 20.0, 54.0)
+            (&clipped, CornerRadius::ZERO, 20.0, 54.0, s)
         } else {
-            (p, r_sm, 10.0, 34.0)
+            (p, r_sm, 10.0, 34.0, s)
         };
         p.rect_filled(rect, radius, SpPalette::FOCUS_BG);
-        let icon_pos = pos2(rect.left() + icon_inset * s, cy);
+        let icon_pos = pos2(rect.left() + icon_inset * u, cy);
         p.text(icon_pos, Align2::LEFT_CENTER, icons::SEARCH, icon_font, SpPalette::FOCUS_INK);
-        let text_x = rect.left() + text_inset * s;
+        let text_x = rect.left() + text_inset * u;
         let max_w = (rect.right() - text_x - 10.0 * s).max(1.0);
         paint::line(
             p,
@@ -668,11 +657,10 @@ fn paint_search_bar(
         // when focus remains on the game grid; it still opens Aurora's real
         // Search page and advertises only the query it supports.
         let clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
-        clipped.text(
-            pos2(rect.left() + 3.0 * s, cy), Align2::LEFT_CENTER,
-            icons::SEARCH, icon_font, SpPalette::HIGH_EMPHASIS,
-        );
-        let x = rect.left() + 36.0 * s;
+        let u = home_css_unit(s);
+        paint_home_search_mark(&clipped, pos2(rect.left() + 22.0 * u, cy - u),
+            5.4 * u, 2.3 * u, 4.0 * u, 7.2 * u);
+        let x = rect.left() + 40.0 * u;
         if rect.right() > x + 1.0 {
             paint::line(
                 &clipped, pos2(x, cy), Align2::LEFT_CENTER, placeholder,
@@ -896,81 +884,44 @@ fn paint_odin_wifi_icon(p: &Painter, rect: Rect, strength: Option<u8>, s: f32) {
     }
 }
 
-fn paint_battery_indicator(
-    p: &Painter, rect: Rect, percent: u8, charging: bool, s: f32, odin: bool,
-) {
+fn paint_battery_indicator(p: &Painter, rect: Rect, percent: u8, charging: bool, s: f32) {
     let pct = percent.min(100);
-    let (fill_color, text_color) = if charging {
-        (SpPalette::PLAY_GREEN, SpPalette::HIGH_EMPHASIS)
+    let fill_color = if charging {
+        SpPalette::PLAY_GREEN
     } else if pct <= 10 {
-        (SpPalette::DESTRUCTIVE_RED, SpPalette::DESTRUCTIVE_RED)
+        SpPalette::DESTRUCTIVE_RED
     } else if pct <= 20 {
-        (SpPalette::BATTERY_LOW_YELLOW, SpPalette::BATTERY_LOW_YELLOW)
+        SpPalette::BATTERY_LOW_YELLOW
     } else {
-        (SpPalette::HIGH_EMPHASIS, SpPalette::HIGH_EMPHASIS)
+        SpPalette::HIGH_EMPHASIS
     };
-
-    let cy = rect.center().y;
-    let icon_h = (SpMetrics::HEADER_BATTERY_HEIGHT * s).min(rect.height());
-    let body_h = (icon_h * 0.62).clamp(8.0 * s, icon_h);
-    let body_w = (body_h * 1.75).min(rect.width() * if odin { 0.37 } else { 0.42 });
-    let cap_w = (2.5 * s).max(1.5);
-    let cap_h = (body_h * 0.44).max(3.0 * s);
-
-    let cap_right = rect.right() - 2.0 * s;
-    let cap = Rect::from_min_size(pos2(cap_right - cap_w, cy - cap_h * 0.5), vec2(cap_w, cap_h));
-    let body = Rect::from_min_size(
-        pos2(cap.left() - 1.0 * s - body_w, cy - body_h * 0.5),
-        vec2(body_w, body_h),
-    );
-
-    // Tabular-nums percentage to the left of the battery icon.
-    let pct_right = body.left() - 5.0 * s;
-    let max_label_w = (pct_right - rect.left()).max(1.0);
-    let label = format!("{pct}%");
-    paint::line(
-        p,
-        pos2(pct_right, cy),
-        Align2::RIGHT_CENTER,
-        &label,
-        tabular_status_font(if odin { s * 0.70 } else { s }),
-        text_color,
-        max_label_w,
-    );
-
-    // Battery outline + terminal cap + charge level fill.
-    let r_body = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
-    p.rect_stroke(
-        body,
-        r_body,
-        Stroke::new((1.4 * s).clamp(1.0, 2.5), SpPalette::FIELD_LABEL),
-        StrokeKind::Inside,
-    );
-    p.rect_filled(cap, primitives::corner_radius(1.0 * s), SpPalette::FIELD_LABEL);
-
-    let inner = body.shrink(2.2 * s);
-    if inner.is_positive() && pct > 0 {
-        let level_w = (inner.width() * (f32::from(pct) / 100.0)).max(1.5 * s);
-        let level = Rect::from_min_size(inner.min, vec2(level_w, inner.height()));
-        p.rect_filled(level, primitives::corner_radius(1.0 * s), fill_color);
+    // Reference SVG: 25.5 by 22 CSS px. The horizontal mark is centered
+    // in its cell and retains the measured fill; no numeric text is emitted.
+    let u = home_css_unit(s).min(rect.width() / 28.0).min(rect.height() / 16.0);
+    if u <= 0.0 { return; }
+    let center = rect.center();
+    let body = Rect::from_center_size(center - vec2(1.7 * u, 0.0), vec2(22.0, 13.5) * u);
+    let outline = if charging { fill_color } else { SpPalette::FIELD_LABEL };
+    p.rect_stroke(body, primitives::corner_radius(2.0 * u),
+        Stroke::new(1.5 * u, outline), StrokeKind::Inside);
+    let cap = Rect::from_center_size(pos2(body.right() + 1.5 * u, center.y), vec2(2.5, 5.0) * u);
+    p.rect_filled(cap, primitives::corner_radius(u), outline);
+    let inner = body.shrink(2.4 * u);
+    if pct > 0 {
+        p.rect_filled(inner.with_max_x(inner.left() + inner.width() * f32::from(pct) / 100.0),
+            primitives::corner_radius(u), fill_color);
     }
-
-    // Crisp vector charging bolt overlaid inside the battery body (zero font/emoji dependency).
     if charging {
-        let bx = body.center().x;
-        let by = body.center().y;
-        let bw = body.width() * 0.16;
-        let bh = body.height() * 0.34;
-        let bolt = [
-            pos2(bx + bw * 0.45, by - bh),
-            pos2(bx - bw, by + bh * 0.12),
-            pos2(bx + bw * 0.15, by + bh * 0.12),
-            pos2(bx - bw * 0.45, by + bh),
-        ];
-        let bolt_stroke = Stroke::new((1.6 * s).clamp(1.0, 2.5), SpPalette::FOCUS_INK);
-        for pair in bolt.windows(2) {
-            p.line_segment([pair[0], pair[1]], bolt_stroke);
+        let q = |x, y| body.center() + vec2(x, y) * u;
+        let ink = if pct >= 65 { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
+        let mut bolt = egui::Mesh::default();
+        for xy in [(1.6, -5.0), (-3.2, 0.7), (-0.5, 0.7), (-1.4, 5.0), (3.4, -0.8), (0.7, -0.8)] {
+            bolt.colored_vertex(q(xy.0, xy.1), ink);
         }
+        for (a, b, c) in [(0, 1, 2), (0, 2, 5), (2, 3, 4), (2, 4, 5)] {
+            bolt.add_triangle(a, b, c);
+        }
+        p.add(bolt);
     }
 }
 
@@ -1017,6 +968,58 @@ pub(crate) struct FooterPrompt<'a> {
     pub align_left: bool,
     pub flashed: bool,
     pub hint_index: usize,
+}
+
+fn footer_glyph(glyph: SteamGlyph, family: GlyphFamily, page: Option<PageChrome>, home: bool) -> SteamGlyph {
+    match (page, family, glyph) {
+        (Some(_), GlyphFamily::Xbox, SteamGlyph::Steam) => SteamGlyph::XboxGuide,
+        (Some(PageChrome::Home), GlyphFamily::Xbox, SteamGlyph::Menu) if home => SteamGlyph::XboxStart,
+        _ => glyph,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_menu_glyph_uses_actual_family_on_each_route() {
+    for page in [PageChrome::Home, PageChrome::Library, PageChrome::Detail, PageChrome::Settings] {
+        let route = Some(page);
+        let home = page == PageChrome::Home;
+        assert_eq!(footer_glyph(SteamGlyph::Steam, GlyphFamily::SteamDeck, route, home), SteamGlyph::Steam);
+        assert_eq!(footer_glyph(SteamGlyph::Steam, GlyphFamily::Xbox, route, home), SteamGlyph::XboxGuide);
+        assert_eq!(footer_glyph(SteamGlyph::Steam, GlyphFamily::PlayStation, route, home), SteamGlyph::Steam);
+        assert_eq!(footer_glyph(SteamGlyph::KeyCap("Home"), GlyphFamily::Keyboard, route, home), SteamGlyph::KeyCap("Home"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_chrome_shares_status_geometry_and_paints_no_battery_text() {
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+    let routed = [PageChrome::Home, PageChrome::Library, PageChrome::Detail, PageChrome::Settings];
+    let [home, library, detail, settings] = routed.map(|page|
+        compute_top_bar_layout(screen, 1.5, false, false, false, true, Some(page)));
+    for other in [library, detail, settings] {
+        assert_eq!(home.wifi_rect, other.wifi_rect);
+        assert_eq!(home.battery_rect, other.battery_rect);
+        assert_eq!(home.clock_rect, other.clock_rect);
+        assert_eq!(home.bell_rect, other.bell_rect);
+        assert_eq!(home.avatar_rect, other.avatar_rect);
+        assert!(other.bt_rect.is_none());
+    }
+    assert_eq!(library.search_rect.left_top(), screen.left_top());
+    assert!(library.search_rect.right() < library.bell_rect.left());
+
+    let ctx = egui::Context::default();
+    let cell = library.battery_rect.unwrap();
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        paint_battery_indicator(ui.painter(), cell, 100, true, 1.5);
+    });
+    out.textures_delta.clear();
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Rect(r) if r.fill == SpPalette::PLAY_GREEN && cell.contains_rect(r.rect))));
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Mesh(m) if m.vertices.len() == 6 && m.vertices.iter().all(|v| cell.contains(v.pos)))));
+    assert!(!out.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Text(_))));
 }
 
 fn footer_safe_inset(width: f32, s: f32, home: bool) -> f32 {
@@ -1090,6 +1093,7 @@ fn paint_footer_chrome_with_material(
         return Vec::new();
     }
     let s = primitives::sanitize_scale(scale);
+    let opaque = opaque && odin != Some(PageChrome::Settings);
 
     // 1. Backdrop (`#000000` when opaque, `rgba(0,0,0,0.5)` translucent otherwise).
     let fill = if opaque {
@@ -1115,23 +1119,8 @@ fn paint_footer_chrome_with_material(
     } else {
         p.rect_filled(bar_rect, CornerRadius::ZERO, fill);
     }
-    if material.is_some() || shared_detail {
-        // The shared material owns both the glass and its edge.
-    } else if home && !opaque {
-        if !odin_home {
-            paint_home_footer_wash(p, bar_rect);
-        }
-    } else if odin.is_some() && !shared_detail {
-        // The recorded uncovered Library and Settings bars are charcoal,
-        // not the flat black used by a modal. Keep the scene's own frame
-        // below; Home is already composited above.
-        let (top, bottom) = if odin == Some(PageChrome::Settings) {
-            (Color32::from_rgb(25, 27, 31), Color32::from_rgb(20, 22, 25))
-        } else {
-            (Color32::from_rgba_unmultiplied(37, 40, 42, 192),
-             Color32::from_rgba_unmultiplied(31, 34, 36, 192))
-        };
-        w::gradient(p, bar_rect, top, bottom, false);
+    if material.is_none() && !shared_detail && home && !opaque && !odin_home {
+        paint_home_footer_wash(p, bar_rect);
     }
 
     // 2. Top 1px center-peaked gradient hairline (`rgba(255,255,255,0.05)` peak).
@@ -1152,7 +1141,7 @@ fn paint_footer_chrome_with_material(
     // the uncovered native Home controller legend has matching goldens.
     let item_inset = if odin.is_some() { 1.35 } else { 8.0 };
     let glyph_scale = odin.map_or(s, |_| s.min(bar_rect.height()/30.0));
-    let measured_controller = odin_home && family != GlyphFamily::Keyboard;
+    let measured_controller = odin.is_some() && !opaque && family != GlyphFamily::Keyboard;
     let (s, pad_x, item_gap) = if measured_controller {
         home_controller_footer_geometry(bar_rect.width(), glyph_scale, item_inset)
     } else {
@@ -1179,7 +1168,7 @@ fn paint_footer_chrome_with_material(
     let style_for = |item: &FooterPrompt<'_>| {
         if item.flashed {
             GlyphStyle::PressedFlash
-        } else if odin_home && family == GlyphFamily::SteamDeck {
+        } else if odin.is_some() && family == GlyphFamily::SteamDeck {
             GlyphStyle::OdinHomeDeckLight
         } else if odin.is_some() {
             GlyphStyle::OdinFooterLight
@@ -1187,18 +1176,7 @@ fn paint_footer_chrome_with_material(
             GlyphStyle::FooterLight
         }
     };
-    let glyph_for = |item: &FooterPrompt<'_>| {
-        match (odin, family, item.glyph) {
-            (Some(_), GlyphFamily::Xbox, SteamGlyph::Steam) => SteamGlyph::XboxGuide,
-            (Some(PageChrome::Home), GlyphFamily::Xbox, SteamGlyph::Menu) if odin_home =>
-                SteamGlyph::XboxStart,
-            (Some(PageChrome::Home), GlyphFamily::SteamDeck, SteamGlyph::Steam) if odin_home =>
-                SteamGlyph::XboxGuide,
-            (Some(PageChrome::Home), GlyphFamily::SteamDeck, SteamGlyph::Menu) if odin_home =>
-                SteamGlyph::XboxStart,
-            _ => item.glyph,
-        }
-    };
+    let glyph_for = |item: &FooterPrompt<'_>| footer_glyph(item.glyph, family, odin, odin_home);
 
     let ordered: Vec<_> = prompts.iter().filter(|i| i.align_left)
         .chain(prompts.iter().filter(|i| !i.align_left)).collect();

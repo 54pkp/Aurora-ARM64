@@ -35,8 +35,14 @@ pub(crate) fn big_art_mesh(
         let point = origin + t * extent;
         pos2(point.x.clamp(0.0, 1.0), point.y.clamp(0.0, 1.0))
     };
+    // Both clients paint this exact Hero mesh. Place the gentle 75 CSS px
+    // top attenuation in the decoded art instead of a screen-wide black strip.
+    let top_gradient_h = (stage.width() * (75.0 / 1353.5)).min(stage.height() * 0.25);
+    let top_t = top_gradient_h / stage.height();
+    let top_alpha = STOPS[0].1 + (STOPS[1].1 - STOPS[0].1) * (top_t / STOPS[1].0);
+    let stops = [STOPS[0], (top_t, top_alpha), STOPS[1], STOPS[2], STOPS[3]];
     let mut mesh = Mesh::with_texture(id);
-    for pair in STOPS.windows(2) {
+    for pair in stops.windows(2) {
         let [(a, av), (b, bv)] = [pair[0], pair[1]];
         let steps = if av == bv { 1 } else { 16 };
         for step in 0..steps {
@@ -51,11 +57,28 @@ pub(crate) fn big_art_mesh(
             for vertex in &mut mesh.vertices[start..] {
                 let f = ((vertex.pos.y - stage.top()) / stage.height() - a) / (b - a);
                 let alpha = av + (bv - av) * f.clamp(0.0, 1.0);
-                vertex.color = Color32::from_white_alpha((alpha * alpha * 255.0).round() as u8);
+                let coverage = alpha * alpha * 255.0;
+                let y = vertex.pos.y - stage.top();
+                let lit = 0.5 + 0.5 * (y / top_gradient_h.max(f32::EPSILON)).clamp(0.0, 1.0);
+                let ink = (coverage * lit).round() as u8;
+                vertex.color = Color32::from_rgba_premultiplied(ink, ink, ink, coverage.round() as u8);
             }
         }
     }
     (!mesh.vertices.is_empty()).then_some(mesh)
+}
+
+#[cfg(test)]
+#[test]
+fn home_top_gradient_does_not_restart_at_the_clip() {
+    let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 720.0));
+    let clip = viewport.with_min_y(40.0);
+    let mesh = big_art_mesh(TextureId::User(87), vec2(1920.0, 650.0), viewport, viewport, clip).unwrap();
+    let start = mesh.vertices.iter().find(|v| v.pos.y == 40.0).unwrap();
+    let end = mesh.vertices.iter().find(|v| (v.pos.y - 75.0).abs() < 0.01).unwrap();
+    assert!((f32::from(start.color.r()) / f32::from(start.color.a()) - (0.5 + 0.5 * 40.0 / 75.0)).abs() < 0.01);
+    assert_eq!(end.color.r(), end.color.a());
+    assert!(mesh.vertices.iter().all(|v| clip.contains(v.pos)));
 }
 
 // The measured settled Home carousel's compositor starts one
