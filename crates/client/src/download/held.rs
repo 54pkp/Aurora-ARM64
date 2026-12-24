@@ -381,6 +381,7 @@ impl Queue {
         row.step = Step::Idle;
         row.ticket = ticket();
         row.commit_failed = false;
+        self.prune_reconnect();
         false
     }
 
@@ -400,6 +401,7 @@ impl Queue {
             row.network_ticket = None;
             row.ticket = ticket();
         }
+        self.prune_reconnect();
         if let Some(mark) = self.dismissed.get_mut(&req.app_id) {
             mark.prompt = None;
             mark.ticket = ticket(); // Keep row_id: it identifies the manual retry receipt.
@@ -709,6 +711,7 @@ impl Queue {
             row.network_ticket = None;
             row.ticket = ticket();
             row.commit_failed = true;
+            self.prune_reconnect();
         }
     }
 
@@ -751,11 +754,13 @@ impl Queue {
                 queue.push_back(self.rows.remove(i).request);
                 self.refresh_queue_revision();
             }
+            self.prune_reconnect();
             return true;
         }
         let Some(index) = self.rows.iter().position(|r| r.ticket == key) else { return false };
         // Human action supersedes any pending automatic reconnection.
         self.rows[index].network_ticket = None;
+        self.prune_reconnect();
         if matches!(action, Action::Review | Action::Confirm)
             && self.worker.as_ref().is_some_and(|w| w.app_id == self.rows[index].request.app_id)
         { return false; }
@@ -1688,5 +1693,69 @@ mod tests {
         assert_eq!(restored.rows.len(), 1);
         assert!(matches!(restored.rows[0].reason, Reason::Paused));
         assert!(restored.rows[0].reconnect_ticket().is_none());
+    }
+
+    #[test]
+    fn s4_3_l08_11_disconnect_reconnect_ticket_prunes_after_consume_and_preserves_sibling_rows() {
+        let mut q = live();
+        let net = super::super::Failure::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+
+        let mut req_a = request("public");
+        let app_a = app("public", 101);
+        q.pin(&mut req_a, Some(&app_a));
+        assert!(q.dispatch(&mut req_a, &app_a));
+        q.complete(17, Some(&req_a), Err(&net));
+
+        let mut req_b = request("public");
+        req_b.app_id = 42;
+        let mut app_b = app("public", 202);
+        app_b.app_id = 42;
+        q.pin(&mut req_b, Some(&app_b));
+        assert!(q.dispatch(&mut req_b, &app_b));
+        q.complete(42, Some(&req_b), Err(&net));
+
+        q.disconnected(true);
+        q.recovered();
+        let generation = q.reconnect_generation().unwrap();
+        let key_a = q.rows[0].reconnect_ticket().unwrap();
+        let key_b = q.rows[1].reconnect_ticket().unwrap();
+        assert!(q.has_reconnect_wake());
+        assert!(q.admits_reconnect(generation, key_a) && q.admits_reconnect(generation, key_b));
+
+        // Reviewing/changing release on row A prunes ONLY key A immediately while preserving row B.
+        let newer_a = std::collections::HashMap::from([(17, app("public", 102))]);
+        assert!(!q.review_current(key_a, &newer_a));
+        assert!(!q.admits_reconnect(generation, key_a));
+        assert!(q.admits_reconnect(generation, key_b));
+        assert!(q.has_reconnect_wake());
+
+        // Rejecting commit on row B immediately clears the final wake key.
+        q.reject_commit(key_b);
+        assert!(!q.admits_reconnect(generation, key_b));
+        assert!(!q.has_reconnect_wake());
+    }
+
+    #[test]
+    fn s4_3_l11_08_update_queue_detects_newer_build_after_dismiss_and_revalidates_before_dispatch() {
+        let mut q = live();
+        let old = app("public", 100);
+        let newer = app("public", 101);
+        let mut req = request("public");
+        q.pin(&mut req, Some(&old));
+        q.dismiss(&req);
+
+        // Same build stays suppressed, while a verified newer build is eligible to queue.
+        let old_rel = Release::lookup("public", &old.branches);
+        let new_rel = Release::lookup("public", &newer.branches);
+        assert!(q.skip_auto(17, old_rel.as_ref()));
+        assert!(!q.skip_auto(17, new_rel.as_ref()));
+
+        // Pinning the newer update build dispatches cleanly when catalog still matches,
+        // and rejects dispatch if the catalog moved again while queued.
+        q.pin(&mut req, Some(&newer));
+        assert!(!q.dispatch(&mut req, &app("public", 102)));
+        assert!(q.dispatch(&mut req, &newer));
+        q.complete(17, Some(&req), Ok(()));
+        assert!(q.worker().is_none());
     }
 }

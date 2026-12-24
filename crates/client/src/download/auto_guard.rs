@@ -88,4 +88,28 @@ mod tests {
         assert!(Release::lookup("", &[branch("", 8)]).is_none());
         assert!(Release::lookup("beta ", &[branch("beta ", 8)]).is_none());
     }
+
+    #[test]
+    fn s4_3_l11_08_update_release_transition_unblocks_only_verified_newer_build_and_tracks_lease() {
+        let old = Release::lookup("public", &[branch("public", 27_054_496)]).unwrap();
+        let next = Release::lookup("public", &[branch("public", 27_054_497)]).unwrap();
+        assert!(blocked(Some(&old), Some(&old)));
+        assert!(!blocked(Some(&old), Some(&next)));
+        // Damaged or missing PICS metadata never fabricates an update candidate.
+        assert!(Release::lookup("public", &[branch("public", 0)]).is_none());
+        assert!(blocked(Some(&old), None));
+
+        // Lease stays active only while actively transferring an unpaused, unheld update.
+        let mut status = model::DownloadStatus {
+            phase: model::DownloadPhase::Downloading,
+            ..Default::default()
+        };
+        assert!(active_for_download_mode(&status, false));
+        status.paused = true;
+        assert!(!active_for_download_mode(&status, false));
+        status.paused = false;
+        assert!(!active_for_download_mode(&status, true));
+        status.phase = model::DownloadPhase::Done;
+        assert!(!active_for_download_mode(&status, false));
+    }
 }

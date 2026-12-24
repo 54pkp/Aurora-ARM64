@@ -882,7 +882,7 @@ pub(crate) async fn content_servers_for_apps(
                 },
             )
             .await
-            .map_err(|e| depot::Error::Format(e.to_string()))?;
+            .map_err(|e| cm_transport_error(&e).unwrap_or_else(|| depot::Error::Format(e.to_string())))?;
         let total = r.servers.len();
         let filtered = filter_content_servers(r.servers, app_ids);
         Ok::<(Vec<depot::Server>, usize), depot::Error>((filtered, total))
@@ -1009,9 +1009,19 @@ impl depot::cdn::ServerPoolRefresher for SteamServerRefresher {
             let conn = SteamCdnAuth::live_connection(&mut conn_rx)
                 .await
                 .ok_or_else(|| "CM connection unavailable for server pool refresh".to_string())?;
-            content_servers_for_apps(&conn, cell_id, &app_ids)
-                .await
-                .map_err(|e| e.to_string())
+            match content_servers_for_apps(&conn, cell_id, &app_ids).await {
+                Ok(servers) => Ok(servers),
+                Err(err) if conn.is_closed() => {
+                    if let Some(fresh) = SteamCdnAuth::live_connection(&mut conn_rx).await {
+                        content_servers_for_apps(&fresh, cell_id, &app_ids)
+                            .await
+                            .map_err(|e| e.to_string())
+                    } else {
+                        Err(err.to_string())
+                    }
+                }
+                Err(err) => Err(err.to_string()),
+            }
         })
     }
 }
@@ -1081,12 +1091,46 @@ where
     }
 }
 
+fn cm_transport_error(error: &net::Error) -> Option<depot::Error> {
+    use std::io::ErrorKind::*;
+    match error {
+        net::Error::Disconnected | net::Error::Timeout => {
+            Some(depot::Error::Io(NotConnected.into()))
+        }
+        net::Error::NoServers => Some(depot::Error::NoServers),
+        net::Error::WebSocket(_) => Some(depot::Error::Io(ConnectionReset.into())),
+        net::Error::Http(err) if failure::is_http_transport(err) => {
+            Some(depot::Error::Io(ConnectionReset.into()))
+        }
+        net::Error::Io(io_err) => {
+            let kind = io_err.kind();
+            if matches!(
+                kind,
+                ConnectionAborted
+                    | ConnectionRefused
+                    | ConnectionReset
+                    | NotConnected
+                    | NetworkUnreachable
+                    | HostUnreachable
+                    | TimedOut
+                    | Interrupted
+            ) {
+                Some(depot::Error::Io(kind.into()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn pause_interrupted_read(err: &depot::Error) -> bool {
     use std::io::ErrorKind::*;
     match err {
         depot::Error::Io(e) => matches!(e.kind(), Interrupted | TimedOut | ConnectionReset |
             ConnectionAborted | NotConnected | NetworkUnreachable | HostUnreachable),
-        depot::Error::Http(e) => e.is_timeout() || e.is_connect(),
+        depot::Error::Http(e) => failure::is_http_transport(e),
+        depot::Error::NoServers => true,
         _ => false,
     }
 }
@@ -1096,6 +1140,8 @@ pub(crate) enum DepotKeyError {
     #[error("your license doesn't include depot {0}")]
     Excluded(u32),
     #[error("{0}")]
+    Transport(#[from] depot::Error),
+    #[error("{0}")]
     Failed(String),
 }
 
@@ -1103,7 +1149,10 @@ pub(crate) async fn depot_key(conn: &Connection, app: AppId, depot: u32) -> Resu
     let reply = conn
         .request(emsg::CLIENT_GET_DEPOT_DECRYPTION_KEY, &CMsgClientGetDepotDecryptionKey { depot_id: Some(depot), app_id: Some(app) })
         .await
-        .map_err(|e| DepotKeyError::Failed(e.to_string()))?;
+        .map_err(|e| match cm_transport_error(&e) {
+            Some(transport) => DepotKeyError::Transport(transport),
+            None => DepotKeyError::Failed(e.to_string()),
+        })?;
     let r: CMsgClientGetDepotDecryptionKeyResponse = reply.body().map_err(|e| DepotKeyError::Failed(e.to_string()))?;
     classify_depot_key(r, depot)
 }
@@ -1152,6 +1201,42 @@ fn manifest_code(
             Err(depot::Error::ManifestRequestCodeDenied { depot, gid, eresult })
         }
     }
+}
+
+fn manifest_code_for_download(
+    reply: net::Result<CContentServerDirectoryGetManifestRequestCodeResponse>,
+    depot: u32,
+    gid: u64,
+) -> Result<u64, depot::Error> {
+    if let Err(ref err) = reply
+        && let Some(transport) = cm_transport_error(err)
+    {
+        tracing::warn!(depot, gid, "GetManifestRequestCode interrupted by CM transport error");
+        return Err(transport);
+    }
+    manifest_code(reply, depot, gid)
+}
+
+async fn request_code_tracked(
+    conn: &Connection,
+    app: AppId,
+    depot: u32,
+    gid: u64,
+    branch: &str,
+) -> Result<u64, depot::Error> {
+    let reply = conn
+        .call(
+            "ContentServerDirectory.GetManifestRequestCode#1",
+            &CContentServerDirectoryGetManifestRequestCodeRequest {
+                app_id: Some(app),
+                depot_id: Some(depot),
+                manifest_id: Some(gid),
+                app_branch: Some(branch.to_string()),
+                branch_password_hash: None,
+            },
+        )
+        .await;
+    manifest_code_for_download(reply, depot, gid)
 }
 
 pub(crate) async fn request_code(
@@ -1449,12 +1534,16 @@ pub(crate) async fn run_tracked(
                 let Some(live_conn) = SteamCdnAuth::live_connection(&mut rx).await else {
                     return Err(depot::Error::Io(std::io::ErrorKind::NotConnected.into()));
                 };
-                Ok(depot_key(&live_conn, app_id, depot_id).await)
+                match depot_key(&live_conn, app_id, depot_id).await {
+                    Err(DepotKeyError::Transport(err)) => Err(err),
+                    other => Ok(other),
+                }
             }
         })
         .await;
         let key = match key_res? {
             Ok(k) => k,
+            Err(DepotKeyError::Transport(err)) => return Err(err.into()),
             Err(DepotKeyError::Failed(e)) => return Err(e.into()),
             Err(e @ DepotKeyError::Excluded(_)) => {
                 // Usually a depot this account doesn't own (optional content);
@@ -1479,7 +1568,7 @@ pub(crate) async fn run_tracked(
                 let live_conn = SteamCdnAuth::live_connection(&mut rx)
                     .await
                     .ok_or_else(|| depot::Error::Io(std::io::ErrorKind::NotConnected.into()))?;
-                request_code(&live_conn, app_id, depot_id, gid, &branch).await
+                request_code_tracked(&live_conn, app_id, depot_id, gid, &branch).await
             }
         })
         .await?;
@@ -1500,13 +1589,20 @@ pub(crate) async fn run_tracked(
                             .ok_or_else(|| {
                                 depot::Error::Io(std::io::ErrorKind::NotConnected.into())
                             })?;
-                        request_code(&fresh_conn, app_id, depot_id, gid, &branch).await
+                        request_code_tracked(&fresh_conn, app_id, depot_id, gid, &branch).await
                     }
                 })
                 .await;
                 match fresh_code {
                     Ok(fresh_code) if fresh_code != code => run_pausable(&progress, || cdn.manifest(d.id, gid, fresh_code)).await?,
                     Err(depot::Error::Cancelled) => return Err(depot::Error::Cancelled.into()),
+                    Err(refresh_err) => {
+                        let refresh_failure = Failure::from(refresh_err);
+                        if refresh_failure.is_transient_network() {
+                            return Err(refresh_failure);
+                        }
+                        return Err(err.into());
+                    }
                     _ => return Err(err.into()),
                 }
             }
@@ -1903,6 +1999,151 @@ mod tests {
             ));
             let text = format!("{err} | {err:?}");
             assert!(!text.contains("private server detail"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_code_s4_3_l08_11_cm_transport_errors_stay_transient_and_pausable() {
+        for err in [
+            net::Error::Disconnected,
+            net::Error::Timeout,
+            net::Error::NoServers,
+            net::Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "private-cm-ip")),
+        ] {
+            let depot_err = manifest_code_for_download(Err(err), 7, 88).unwrap_err();
+            assert!(pause_interrupted_read(&depot_err));
+            let failure = Failure::from(depot_err);
+            assert!(failure.is_transient_network());
+            assert!(!failure.message.contains("private-cm-ip"));
+        }
+
+        // Server EResult denials and protocol truncation remain non-transport denials.
+        for (err, expected_eresult) in [
+            (net::Error::EResult(15, "secret server detail".into()), 15),
+            (net::Error::Truncated, 0),
+        ] {
+            let depot_err = manifest_code_for_download(Err(err), 7, 88).unwrap_err();
+            assert!(matches!(
+                depot_err,
+                depot::Error::ManifestRequestCodeDenied { depot: 7, gid: 88, eresult }
+                    if eresult == expected_eresult
+            ));
+            let failure = Failure::from(depot_err);
+            assert!(!failure.is_transient_network());
+            assert!(!failure.message.contains("secret server detail"));
+        }
+
+        // Live closed CM connection maps content_servers_for_apps, depot_key, and request_code_tracked
+        // to transient network failures rather than unrecoverable Format/Other errors.
+        let closed = Connection::closed();
+        let cs_err = content_servers_for_apps(&closed, 47, &[1281930]).await.unwrap_err();
+        assert!(pause_interrupted_read(&cs_err));
+        assert!(Failure::from(cs_err).is_transient_network());
+
+        let dk_err = depot_key(&closed, 1281930, 1281931).await.unwrap_err();
+        let DepotKeyError::Transport(dk_depot) = dk_err else {
+            panic!("expected DepotKeyError::Transport on closed CM, got {dk_err:?}");
+        };
+        assert!(pause_interrupted_read(&dk_depot));
+        assert!(Failure::from(dk_depot).is_transient_network());
+
+        let rc_err = request_code_tracked(&closed, 1281930, 1281931, 999, "public").await.unwrap_err();
+        assert!(pause_interrupted_read(&rc_err));
+        assert!(Failure::from(rc_err).is_transient_network());
+
+        // When pause races a CM disconnect during depot_key/request_code inside run_pausable,
+        // the step suspends cleanly instead of failing, and succeeds once unpaused.
+        let progress = depot::Progress::default();
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let fut = run_pausable(&progress, || async {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                progress.paused.store(true, Ordering::Release);
+                match depot_key(&Connection::closed(), 1281930, 1281931).await {
+                    Err(DepotKeyError::Transport(e)) => Err(e),
+                    other => Ok(other),
+                }
+            } else {
+                Ok(Ok(vec![0xAB; 32]))
+            }
+        });
+        tokio::pin!(fut);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(75), &mut fut).await.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        progress.paused.store(false, Ordering::Release);
+        assert_eq!(fut.await.unwrap().unwrap(), vec![0xAB; 32]);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn selection_uses_available_branch_s4_3_l11_08_update_publishes_new_build_and_depots() {
+        let root = tempfile::tempdir().unwrap();
+        let apps = root.path().join("steamapps");
+        std::fs::create_dir_all(&apps).unwrap();
+
+        let mk_depot = |id, gid: u64, size: u64, dlc: Option<u32>| model::DepotInfo {
+            id,
+            os: "linux".into(),
+            arch: "64".into(),
+            dlc_app: dlc,
+            manifests: vec![("public".into(), gid, size)],
+            ..Default::default()
+        };
+        let app_v1 = OwnedApp {
+            app_id: 1281930,
+            name: "tModLoader".into(),
+            install_dir: "tModLoader".into(),
+            branches: vec![model::Branch { name: "public".into(), build_id: 27_054_496, ..Default::default() }],
+            depots: vec![mk_depot(1281931, 1001, 4096, None)],
+            ..Default::default()
+        };
+        let req = InstallRequest {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            target: None,
+            app_id: 1281930,
+            library: root.path().to_path_buf(),
+            steam_root: root.path().to_path_buf(),
+            branch: "public".into(),
+            language: "english".into(),
+            skip_dlc: vec![],
+            add_dlc: vec![],
+            platform: String::new(),
+        };
+
+        // Initial install writes appmanifest with v1 buildid and depot manifest 1001.
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        write_app_manifest(&req, &app_v1, "tModLoader", &[(1281931, 1001, 4096, None)], 4096, 76561197960265729).unwrap();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        std::fs::write(
+            apps.join("appmanifest_1281930.acf"),
+            "\"AppState\" { \"appid\" \"1281930\" \"buildid\" \"27054496\" \"InstalledDepots\" { \"1281931\" { \"manifest\" \"1001\" \"size\" \"4096\" } } }",
+        ).unwrap();
+
+        let on_disk_v1 = installed_manifests(&apps, 1281930);
+        assert_eq!(on_disk_v1, vec![(1281931, 1001)]);
+        let installed_ids: HashSet<u32> = on_disk_v1.iter().map(|(d, _)| *d).collect();
+
+        // Update candidate v2 advances build_id and manifest gid; owned-but-uninstalled DLC is not forced in.
+        let app_v2 = OwnedApp {
+            branches: vec![model::Branch { name: "public".into(), build_id: 27_054_497, ..Default::default() }],
+            depots: vec![mk_depot(1281931, 1002, 8192, None), mk_depot(1281932, 2001, 1024, Some(9999))],
+            ..app_v1
+        };
+        let owned = HashSet::from([1281930, 9999]);
+        let picked = pick_depots(&app_v2, &owned, &req, &installed_ids);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].id, 1281931);
+        assert_eq!(picked[0].manifest("public"), Some((1002, 8192)));
+        assert_eq!(platform_for(&app_v2, &req, &installed_ids), "linux");
+
+        // After update publishes v2 manifest, installed_manifests reflects the updated gid.
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            write_app_manifest(&req, &app_v2, "tModLoader", &[(1281931, 1002, 8192, None)], 8192, 76561197960265729).unwrap();
+            assert_eq!(installed_manifests(&apps, 1281930), vec![(1281931, 1002)]);
+            let acf = std::fs::read_to_string(apps.join("appmanifest_1281930.acf")).unwrap();
+            let doc = vdf::parse(&acf).unwrap();
+            assert_eq!(doc.path(&["AppState"]).and_then(|s| s.u64("buildid")), Some(27_054_497));
+            assert_eq!(doc.path(&["AppState"]).and_then(|s| s.u64("StateFlags")), Some(4));
         }
     }
 

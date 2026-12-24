@@ -2072,10 +2072,6 @@ async fn sync_reviewed_inner(
                 }
             }
         }
-        if let Err(e) = journal.save(&journal_path) {
-            report.errors.push((String::new(), e));
-            return report;
-        }
         let backup = journal.backup_receipt().cloned().map(std::sync::Arc::new);
         // Complete every network fetch before making the first save visible. A
         // timeout on a later companion drops all private staging files; it never
@@ -2103,6 +2099,13 @@ async fn sync_reviewed_inner(
                 report.errors.push(((*name).clone(), e));
                 return report;
             }
+        }
+        // Persist the download retry journal only right before the first live save
+        // overwrite begins: a network drop during staging never leaves an uncommitted
+        // journal behind to block post-reconnect downloads of newer saves.
+        if let Err(e) = journal.save(&journal_path) {
+            report.errors.push((String::new(), e));
+            return report;
         }
         for (name, path, remote, original, tmp) in staged {
             if let Err(e) = install_download(t, path, remote, original.as_deref(), backup.as_ref(), tmp, valid, mount).await {
@@ -3005,6 +3008,197 @@ mod cloud_policy {
         ).await;
         assert!(!allowed.errors.is_empty());
         assert_eq!(guard.current_owner(440), None);
+    }
+
+    #[tokio::test]
+    async fn s4_3_g01c_06_failed_staging_after_disconnect_does_not_wedge_post_reconnect_cloud_download() {
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("game");
+        let steam = root.path().join("steam");
+        let mock_root = root.path().join("mock-cloud");
+        std::fs::create_dir_all(game.join("saves")).unwrap();
+        std::fs::create_dir_all(&steam).unwrap();
+        std::fs::create_dir_all(&mock_root).unwrap();
+
+        let app_id: AppId = 990_143;
+        let steam_id = 76561197960265729;
+        let slot_path = game.join("saves/slot.sav");
+        let local_v1 = b"local-save-v1";
+        let cloud_v1 = b"cloud-save-v1";
+        let local_v2 = b"local-save-v2-after-offline-play";
+        let cloud_v2 = b"cloud-save-v2-from-other-device";
+        std::fs::write(&slot_path, local_v1).unwrap();
+
+        let raw_name = "%GameInstall%saves/slot.sav".to_string();
+        let cloud_v1_sha = hex(&sha1(cloud_v1));
+        let cloud_v2_sha = hex(&sha1(cloud_v2));
+
+        // Seed remote index with cloud_v1 WITHOUT writing its blob so staging fails (simulating
+        // a network drop after pre-overwrite backup creation, before any save is overwritten).
+        mock_save_remote(
+            &mock_root,
+            app_id,
+            &[MockRemoteEntry {
+                raw: raw_name.clone(),
+                sha: cloud_v1_sha,
+                time: 1_767_225_600,
+                size: cloud_v1.len() as u64,
+            }],
+        )
+        .unwrap();
+
+        let t = Target {
+            app_id,
+            steam_id,
+            install_dir: game,
+            steam_root: Some(steam),
+            config: Some(CloudConfig {
+                quota: 1024 * 1024,
+                max_files: 16,
+                save_files: vec![model::SaveRule {
+                    root: "GameInstall".into(),
+                    path: "saves".into(),
+                    pattern: "*.sav".into(),
+                    recursive: false,
+                    platforms: vec![],
+                }],
+                root_overrides: vec![],
+            }),
+            cell_id: 0,
+            prefix_user: None,
+        };
+
+        let _ = std::fs::remove_file(snapshot_path(&t));
+        let backup_base = backups_dir(app_id);
+        let _ = std::fs::remove_dir_all(&backup_base);
+        let journal_path = backup_base.join(format!("retry-download-{steam_id}.json"));
+
+        // 1) Initial Check sees conflict, publishes review receipt.
+        let claim = Ok(crate::offline::Claim::Absent);
+        let mut check1_review = Review::new(&t, None, None);
+        let mut check1 = sync_reviewed_inner(
+            CloudTransport::MockLocal(&mock_root),
+            &t, Mode::Check, &[], &[], &|| true, &mut check1_review, &claim, false,
+        ).await;
+        let pub1 = check1_review.publish(&mut check1).expect("conflict check should publish");
+        assert_eq!(check1.conflicts.len(), 1);
+
+        // 2) KeepCloud fails during remote fetch (missing blob = simulated network drop).
+        //    Local save stays untouched and no uncommitted retry journal wedges future reconnects.
+        let mut sync1_review = Review::new(&t, Some(pub1), check1.review.as_ref());
+        let sync1 = sync_reviewed_inner(
+            CloudTransport::MockLocal(&mock_root),
+            &t, Mode::Sync, &[], std::slice::from_ref(&raw_name), &|| true,
+            &mut sync1_review, &claim, false,
+        ).await;
+        assert!(!sync1.errors.is_empty());
+        assert_eq!(sync1.downloaded, 0);
+        assert_eq!(std::fs::read(&slot_path).unwrap(), local_v1);
+        assert!(!journal_path.exists(), "failed staging must not persist an uncommitted retry journal");
+
+        // 3) Before reconnect, both local save and cloud save advance to v2.
+        std::fs::write(&slot_path, local_v2).unwrap();
+        let blobs_dir = mock_app_dir(&mock_root, app_id).join("blobs");
+        std::fs::create_dir_all(&blobs_dir).unwrap();
+        std::fs::write(blobs_dir.join(&cloud_v2_sha), cloud_v2).unwrap();
+        mock_save_remote(
+            &mock_root,
+            app_id,
+            &[MockRemoteEntry {
+                raw: raw_name.clone(),
+                sha: cloud_v2_sha,
+                time: 1_767_225_900,
+                size: cloud_v2.len() as u64,
+            }],
+        )
+        .unwrap();
+
+        // 4) After reconnect: fresh Check fetches updated changelist and detects v2 conflict.
+        let mut check2_review = Review::new(&t, None, None);
+        let mut check2 = sync_reviewed_inner(
+            CloudTransport::MockLocal(&mock_root),
+            &t, Mode::Check, &[], &[], &|| true, &mut check2_review, &claim, false,
+        ).await;
+        let pub2 = check2_review.publish(&mut check2).expect("post-reconnect check should publish");
+        assert!(check2.errors.is_empty());
+        assert_eq!(check2.conflicts.len(), 1);
+        assert_eq!(check2.conflicts[0].local_size, local_v2.len() as u64);
+        assert_eq!(check2.conflicts[0].cloud_size, cloud_v2.len() as u64);
+
+        // 5) Confirming KeepCloud after reconnect succeeds cleanly with atomic backup of local_v2.
+        let mut sync2_review = Review::new(&t, Some(pub2), check2.review.as_ref());
+        let sync2 = sync_reviewed_inner(
+            CloudTransport::MockLocal(&mock_root),
+            &t, Mode::Sync, &[], std::slice::from_ref(&raw_name), &|| true,
+            &mut sync2_review, &claim, false,
+        ).await;
+        assert!(sync2.errors.is_empty(), "post-reconnect sync wedged: {:?}", sync2.errors);
+        assert!(!sync2.review_changed);
+        assert_eq!(sync2.downloaded, 1);
+        assert_eq!(std::fs::read(&slot_path).unwrap(), cloud_v2);
+        assert!(!journal_path.exists());
+
+        // Latest rollback backup restores local_v2 cleanly.
+        let latest = latest_backup(app_id, steam_id).expect("latest pre-overwrite backup");
+        assert_eq!(restore_from_backup(&latest).unwrap().restored_files, 1);
+        assert_eq!(std::fs::read(&slot_path).unwrap(), local_v2);
+
+        let _ = std::fs::remove_file(snapshot_path(&t));
+        let _ = std::fs::remove_dir_all(&backup_base);
+    }
+
+    #[test]
+    fn s4_3_g01c_06_runtime_view_disconnect_and_reconnect_refresh_online_and_pending_queue() {
+        use crate::{Event, Link, State};
+        use std::sync::{Arc, Mutex};
+
+        let cell = Arc::new(Mutex::new(CloudRuntimeSummary { owner: 77, ..Default::default() }));
+        let view = CloudRuntimeView(Arc::downgrade(&cell));
+        let mut st = State::default();
+
+        let mut emit = |ev: Event| {
+            view.observe(&st, &ev);
+            st.apply(&ev);
+        };
+
+        emit(Event::LoggedIn { steam_id: 77, account: "standalone".into() });
+        emit(Event::Link(Link::Online));
+        emit(Event::CloudSyncing { app_id: 440 });
+        assert!(view.snapshot().unwrap().active.contains(&440));
+
+        // Disconnect clears active syncs and marks runtime offline.
+        emit(Event::CloudReport {
+            report: CloudReport {
+                app_id: 440,
+                finished: 100,
+                errors: vec![(String::new(), "Steam Cloud sync was interrupted.".into())],
+                ..Default::default()
+            },
+            held_launch: None,
+        });
+        emit(Event::Link(Link::Reconnecting { attempt: 1, retry_in: 2 }));
+        let down = view.snapshot().unwrap();
+        assert!(!down.online && down.active.is_empty() && down.conflicts.is_empty());
+
+        // Reconnect emits Link::Online -> LoggedIn -> CloudPending + CloudPendingOwned.
+        emit(Event::Link(Link::Online));
+        emit(Event::LoggedIn { steam_id: 77, account: "standalone".into() });
+        emit(Event::CloudPending(vec![440]));
+        emit(Event::CloudPendingOwned { owner: 77, apps: vec![440] });
+        let back = view.snapshot().unwrap();
+        assert!(back.online);
+        assert_eq!(back.pending.unwrap(), [440].into_iter().collect());
+
+        // Subsequent sync after reconnect completes and updates last_transfer cleanly.
+        emit(Event::CloudSyncing { app_id: 440 });
+        emit(Event::CloudReport {
+            report: CloudReport { app_id: 440, finished: 200, uploaded: 1, ..Default::default() },
+            held_launch: None,
+        });
+        let done = view.snapshot().unwrap();
+        assert!(done.online && done.active.is_empty());
+        assert_eq!(done.last_transfer, Some((440, 200)));
+        assert_eq!(done.last, Some((440, 200, CloudRunResult::Transferred)));
     }
 }
 

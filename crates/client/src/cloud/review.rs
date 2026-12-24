@@ -1046,13 +1046,49 @@ impl RetryJournal {
         if existing.resumes(&fresh, converged) { return Ok(existing); }
         // A disappeared companion is not proof that the interrupted batch
         // converged. Never replace its journal with a new rollback point for
-        // overlapping targets. A genuinely disjoint job keeps the old backup
-        // intact in its immutable rollback directory.
-        if existing.backup.is_some() && fresh.planned.iter().any(|next| existing.planned.iter()
-            .any(|old| old.local_path == next.local_path || old.cloud_name == next.cloud_name)) {
+        // overlapping targets unless we can prove zero files from the interrupted
+        // batch were ever written on disk (e.g. crash before the first persist).
+        if existing.backup.is_some()
+            && !existing.all_originals_untouched()
+            && fresh.planned.iter().any(|next| {
+                existing.planned.iter().any(|old| {
+                    old.local_path == next.local_path || old.cloud_name == next.cloud_name
+                })
+            })
+        {
             return Err(CHANGED.into());
         }
         Ok(fresh)
+    }
+
+    /// True only when `committed` is empty AND every backed-up original file on disk
+    /// still matches its pre-overwrite digest while every non-overwrite target stays
+    /// absent — proving the interrupted batch never mutated any local save.
+    fn all_originals_untouched(&self) -> bool {
+        if !self.committed.is_empty() {
+            return false;
+        }
+        let Some(receipt) = &self.backup else {
+            return false;
+        };
+        let backed_up: BTreeSet<&Path> =
+            receipt.entries.iter().map(|e| e.original_path.as_path()).collect();
+        let originals_intact = receipt.entries.iter().all(|entry| {
+            std::fs::symlink_metadata(&entry.original_path)
+                .is_ok_and(|m| !super::is_symlink_or_reparse(&m) && m.is_file())
+                && super::hash_local(&entry.original_path)
+                    .is_ok_and(|(sha, size)| sha == entry.sha1 && size == entry.size_bytes)
+        });
+        if !originals_intact {
+            return false;
+        }
+        self.planned.iter().all(|item| {
+            backed_up.contains(item.local_path.as_path())
+                || matches!(
+                    std::fs::symlink_metadata(&item.local_path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                )
+        })
     }
 
     pub(crate) fn backup_receipt(&self) -> Option<&BackupReceipt> {
@@ -2341,5 +2377,60 @@ mod cloud_policy {
         assert_eq!(restored.restored_files, 2);
         assert_eq!(std::fs::read(&slot1).unwrap(), local1);
         assert_eq!(std::fs::read(&slot2).unwrap(), local2);
+    }
+
+    #[test]
+    fn s4_3_g01c_06_uncommitted_download_journal_with_untouched_originals_recovers_while_partial_overwrite_stays_protected() {
+        let root = tempfile::tempdir().unwrap();
+        let saves = root.path().join("saves");
+        let base = root.path().join("backups");
+        std::fs::create_dir(&saves).unwrap();
+        let a = saves.join("a.sav");
+        let b = saves.join("b.sav");
+        let new_slot = saves.join("new.sav");
+        std::fs::write(&a, b"local-a-orig").unwrap();
+        std::fs::write(&b, b"local-b-orig").unwrap();
+
+        let cloud_v1 = super::super::hex(&super::super::sha1(b"cloud-v1"));
+        let cloud_v2 = super::super::hex(&super::super::sha1(b"cloud-v2"));
+        let old_plan = vec![
+            PlannedTransfer { cloud_name: "a.sav".into(), local_path: a.clone(), target_sha: cloud_v1.clone() },
+            PlannedTransfer { cloud_name: "b.sav".into(), local_path: b.clone(), target_sha: cloud_v1.clone() },
+            PlannedTransfer { cloud_name: "new.sav".into(), local_path: new_slot.clone(), target_sha: cloud_v1 },
+        ];
+        let journal_path = base.join("retry-download-7.json");
+        let mut uncommitted = RetryJournal::new(7, 19, RetryDirection::CloudWins, &old_plan).unwrap();
+        let receipt = create_atomic_backup(&base, 7, 19, 1_700_000_100, [("a.sav", a.as_path()), ("b.sav", b.as_path())])
+            .unwrap()
+            .unwrap();
+        uncommitted.attach_backup(receipt).unwrap();
+        uncommitted.save(&journal_path).unwrap();
+
+        // Cloud moved to v2 while disconnected, and zero files from the old batch were written:
+        // load_or_new safely adopts the fresh v2 plan instead of permanently wedging with CHANGED.
+        let new_plan = vec![
+            PlannedTransfer { cloud_name: "a.sav".into(), local_path: a.clone(), target_sha: cloud_v2.clone() },
+            PlannedTransfer { cloud_name: "b.sav".into(), local_path: b.clone(), target_sha: cloud_v2 },
+        ];
+        let recovered = RetryJournal::load_or_new(
+            &journal_path, 7, 19, RetryDirection::CloudWins, &new_plan, &[],
+        )
+        .expect("uncommitted journal with untouched originals must not wedge recovery");
+        assert!(recovered.backup_receipt().is_none());
+
+        // If a non-overwrite target was already materialized on disk before crash, fail closed!
+        std::fs::write(&new_slot, b"cloud-v1").unwrap();
+        assert_eq!(
+            RetryJournal::load_or_new(&journal_path, 7, 19, RetryDirection::CloudWins, &new_plan, &[]).unwrap_err(),
+            CHANGED
+        );
+        std::fs::remove_file(&new_slot).unwrap();
+
+        // If an original file WAS already overwritten on disk before journal.save, fail closed!
+        std::fs::write(&a, b"cloud-v1").unwrap();
+        assert_eq!(
+            RetryJournal::load_or_new(&journal_path, 7, 19, RetryDirection::CloudWins, &new_plan, &[]).unwrap_err(),
+            CHANGED
+        );
     }
 }

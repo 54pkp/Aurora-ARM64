@@ -52,7 +52,6 @@ impl Failure {
 
     /// Only a transport failure can use a verified reconnection. An empty pool
     /// can require a different region/proxy, and auth denials need user attention.
-    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(crate) fn is_transient_network(&self) -> bool {
         self.kind == FailureKind::Network
     }
@@ -197,6 +196,38 @@ impl From<io::Error> for Failure {
     }
 }
 
+/// True when `reqwest` failed on the network/transport layer without an HTTP status
+/// (connect, DNS, TLS, keep-alive reset/incomplete response, streamed body drop, or timeout).
+/// `reqwest::Response::chunk()`/`bytes()` wrap mid-stream body drops (e.g. `hyper`
+/// `IncompleteMessage` or socket resets) in `Kind::Decode`; exclude `serde_json::Error`,
+/// builder, redirect, upgrade, and HTTP status errors.
+pub(crate) fn is_http_transport(error: &reqwest::Error) -> bool {
+    if error.status().is_some() {
+        return false;
+    }
+    if error.is_timeout()
+        || error.is_connect()
+        || error.is_dns()
+        || error.is_body()
+        || error.is_request()
+    {
+        return true;
+    }
+    if error.is_decode() {
+        let mut source = std::error::Error::source(error);
+        let mut saw_source = false;
+        while let Some(err) = source {
+            saw_source = true;
+            if err.is::<serde_json::Error>() {
+                return false;
+            }
+            source = err.source();
+        }
+        return saw_source;
+    }
+    false
+}
+
 // A transport failure is not the same as a successfully delivered permanent HTTP rejection.
 fn http_failure_kind(status: Option<u16>, transport: bool) -> FailureKind {
     match status {
@@ -247,7 +278,7 @@ impl From<depot::Error> for Failure {
             depot::Error::Cancelled => (FailureKind::Cancelled, None),
             depot::Error::NoEligibleServers { .. } => (FailureKind::NoEligibleServers, None),
             depot::Error::ManifestRequestCodeDenied { .. } => (FailureKind::ManifestRequestCodeDenied, None),
-            depot::Error::Http(e) => (http_failure_kind(e.status().map(|s| s.as_u16()), e.is_timeout() || e.is_connect() || e.is_body()), None),
+            depot::Error::Http(e) => (http_failure_kind(e.status().map(|s| s.as_u16()), is_http_transport(e)), None),
             depot::Error::NoServers => (FailureKind::Network, None),
             depot::Error::Io(io_err) => {
                 let reason = storage_reason(io_err);
@@ -265,7 +296,7 @@ impl From<depot::Error> for Failure {
             depot::Error::Cancelled => FailureKind::Cancelled,
             depot::Error::NoEligibleServers { .. } => FailureKind::NoEligibleServers,
             depot::Error::ManifestRequestCodeDenied { .. } => FailureKind::ManifestRequestCodeDenied,
-            depot::Error::Http(e) => http_failure_kind(e.status().map(|s| s.as_u16()), e.is_timeout() || e.is_connect() || e.is_body()),
+            depot::Error::Http(e) => http_failure_kind(e.status().map(|s| s.as_u16()), is_http_transport(e)),
             depot::Error::NoServers => FailureKind::Network,
             depot::Error::Io(io_err) => {
                 io_failure_kind(is_storage_io_error(io_err), io_err.kind())
@@ -454,5 +485,113 @@ mod classification_tests {
         assert!(mrc_denied.message.contains("EResult 15"));
         assert!(!mrc_denied.message.contains("Retrying on another server"));
 
+    }
+
+    #[tokio::test]
+    async fn s4_3_l08_11_keepalive_http_reset_and_body_drop_classify_as_transient_network() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1) TCP server accepts connection, reads request, and drops socket before headers
+        //    (simulates physical Wi-Fi drop / RST on an already-connected keep-alive CDN socket).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            drop(sock);
+        });
+        let err = client
+            .get(format!("http://{addr}/depot/5/chunk/abc?secret=token123"))
+            .send()
+            .await
+            .unwrap_err()
+            .without_url();
+        srv.await.unwrap();
+        assert!(err.status().is_none() && err.is_request());
+        assert!(is_http_transport(&err));
+        let failure = Failure::from(depot::Error::Http(err));
+        assert_eq!(failure.kind, FailureKind::Network);
+        assert!(failure.is_transient_network());
+        assert!(failure.is_resumable_hold());
+        assert!(failure.preserves_verified_files());
+        assert!(!failure.message.contains("token123"));
+        assert!(!failure.message.contains(&addr.to_string()));
+
+        // 2) Server sends HTTP 200 with Content-Length: 64 then drops mid-body while
+        //    streaming via `chunk()` (the exact path `depot::Cdn` uses) or `bytes()`.
+        for use_chunk in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\npartial")
+                    .await;
+                drop(sock);
+            });
+            let mut resp = client.get(format!("http://{addr}/chunk")).send().await.unwrap();
+            let body_err = if use_chunk {
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(_)) => continue,
+                        Ok(None) => panic!("expected truncated chunk error"),
+                        Err(e) => break e.without_url(),
+                    }
+                }
+            } else {
+                resp.bytes().await.unwrap_err().without_url()
+            };
+            srv.await.unwrap();
+            assert!(is_http_transport(&body_err), "use_chunk={use_chunk}: {body_err:?}");
+            let body_failure = Failure::from(depot::Error::Http(body_err));
+            assert_eq!(body_failure.kind, FailureKind::Network);
+            assert!(body_failure.is_transient_network());
+            assert!(body_failure.is_resumable_hold());
+        }
+
+        // 3) Server answers permanent HTTP 403 / 404: never classified as transient network.
+        for (status_line, expected_kind, resumable) in [
+            ("403 Forbidden", FailureKind::CdnAuth, true),
+            ("404 Not Found", FailureKind::Other, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let line = status_line.to_string();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(format!("HTTP/1.1 {line}\r\nContent-Length: 0\r\n\r\n").as_bytes())
+                    .await;
+            });
+            let status_err = client
+                .get(format!("http://{addr}/chunk"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap_err()
+                .without_url();
+            srv.await.unwrap();
+            assert!(!is_http_transport(&status_err));
+            let f = Failure::from(depot::Error::Http(status_err));
+            assert_eq!(f.kind, expected_kind);
+            assert!(!f.is_transient_network());
+            assert_eq!(f.is_resumable_hold(), resumable);
+        }
+
+        // 4) Builder error (invalid URL) is never a transient network failure.
+        let builder_err = client.get("http://[::1").send().await.unwrap_err().without_url();
+        assert!(builder_err.is_builder() && !is_http_transport(&builder_err));
+        let builder_failure = Failure::from(depot::Error::Http(builder_err));
+        assert_eq!(builder_failure.kind, FailureKind::Other);
+        assert!(!builder_failure.is_transient_network());
+        assert!(!builder_failure.is_resumable_hold());
     }
 }
