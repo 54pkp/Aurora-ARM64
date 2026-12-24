@@ -1368,3 +1368,104 @@ test("QA-AGY012 P04b.01-.04 Armada Store agy-test-store-app.sh AddShortcut and S
   assert.ok(failing.notices.some(n => n.title === "Steam 界面操作未完成"));
   failing.services.dispose();
 });
+
+// W94-A4 (P02b.05 & P06b.05/.06): SystemDisplayManagerStore capability reporting,
+// Odin 3 Sway 60000/120000 mHz mode sanitization, zero-fake-hardware non-Odin guard,
+// and pre-hydration Armada Control settingsStore zero-false-warning behavior.
+test("P02b.05 SystemDisplayManagerStore reports real Odin 3 panelCalibrationSupported cleanly without faking non-Odin hosts", async t => {
+  const {services, SystemDisplayManagerStore, settingsStore, downloadsStore, SystemPowerStore, notices, calls} = setup(
+    t,
+    {accountScope: "odin-scope", strictConsent: false},
+    (method, args) => {
+      if (method === "set_setting") return true;
+      throw Error("Unexpected method: " + method);
+    },
+  );
+
+  // Polling known low-power download keys before settings snapshot hydration must NOT
+  // latch a permanent "Some plugin features are unavailable." warning banner.
+  assert.equal(settingsStore.GetClientSetting("system_enable_low_power_downloads"), undefined);
+  assert.equal(settingsStore.GetClientSetting("system_allow_battery_low_power_downloads"), undefined);
+  assert.deepEqual(settingsStore.m_ClientSettings, {});
+  assert.deepEqual(downloadsStore.m_DownloadItems, []);
+  assert.equal(downloadsStore.m_bDownloadsPaused, false);
+  assert.equal(SystemPowerStore.m_BatteryState, undefined);
+  assert.equal(SystemDisplayManagerStore.panelCalibrationSupported, false);
+  assert.deepEqual(SystemDisplayManagerStore.supportedRefreshRates, []);
+  assert.equal(SystemDisplayManagerStore.panelCalibration, null);
+  assert.deepEqual(notices, []);
+
+  // Generic non-Odin 60/120Hz display WITHOUT panelCalibration MUST stay panelCalibrationSupported === false.
+  services.update({
+    displayState: {width: 1920, height: 1080, supportedRefreshRates: [60, 120], nRefreshRateHz: 120},
+  });
+  assert.deepEqual(SystemDisplayManagerStore.supportedRefreshRates, [60, 120]);
+  assert.equal(SystemDisplayManagerStore.currentRefreshRateHz, 120);
+  assert.equal(SystemDisplayManagerStore.panelCalibrationSupported, false);
+  assert.equal(SystemDisplayManagerStore.GetPanelCalibrationCapability().source, "unavailable");
+
+  // Malformed truthy string panelCalibrationSupported="false" is stripped and stays false.
+  services.update({
+    displayState: {width: 1920, height: 1080, panelCalibrationSupported: "false"},
+  });
+  assert.equal(SystemDisplayManagerStore.panelCalibrationSupported, false);
+
+  // Real Odin 3 Sway DSI-1 60000/120000 mHz modes + panel-calibration status JSON.
+  const events = [];
+  const sub = SystemDisplayManagerStore.RegisterForStateChanges(state => events.push(state));
+  services.update({
+    displayState: {
+      width: 1080,
+      height: 1920,
+      modes: [
+        {width: 1080, height: 1920, refresh: 120000},
+        {width: 1080, height: 1920, refresh: 60000},
+      ],
+      currentMode: {width: 1080, height: 1920, refresh: 120000},
+      panelCalibration: {
+        supported: true,
+        saved: {frame_len_120: null, frame_len_60: null},
+        live: {frame_len_120: 56, frame_len_60: 2006},
+        defaults: {frame_len_120: 56, frame_len_60: 2006},
+      },
+    },
+    settings: {
+      gamescope_game_resolution_global: "Default",
+      system_enable_low_power_downloads: false,
+      system_allow_battery_low_power_downloads: false,
+    },
+  });
+  await flush();
+  assert.equal(SystemDisplayManagerStore.panelCalibrationSupported, true);
+  assert.deepEqual(SystemDisplayManagerStore.supportedRefreshRates, [60, 120]);
+  assert.equal(SystemDisplayManagerStore.currentRefreshRateHz, 120);
+  assert.deepEqual(SystemDisplayManagerStore.panelCalibration.live, {frame_len_60: 2006, frame_len_120: 56});
+  assert.deepEqual(SystemDisplayManagerStore.panelCalibration.defaults, {frame_len_60: 2006, frame_len_120: 56});
+  assert.equal(events.at(-1).panelCalibrationSupported, true);
+  assert.equal((await SystemDisplayManagerStore.GetDisplayState()).nRefreshRateHz, 120);
+  assert.equal(SystemDisplayManagerStore.CalibrateRefreshRate(59.94).rate, 60);
+
+  // LSFG refresh linkage consumes real SystemDisplayManagerStore capabilities cleanly (P06b.05/.06).
+  const linkage = services.lsfgTweaks.getRefreshLinkage({baseFps: 60, multiplier: 2});
+  assert.equal(linkage.supported, true);
+  assert.equal(linkage.targetHz, 120);
+  assert.equal(linkage.activeAttr, "frame_len_120");
+  assert.equal(linkage.canRestoreCalibration, true);
+
+  // Hydrated settingsStore supports SetClientSetting and m_ClientSettings with zero warnings.
+  assert.equal(settingsStore.m_ClientSettings.system_enable_low_power_downloads, false);
+  assert.equal(await settingsStore.SetClientSetting("system_enable_low_power_downloads", true), true);
+  assert.deepEqual(calls, [["set_setting", {key: "system_enable_low_power_downloads", value: true}]]);
+  assert.deepEqual(notices, []);
+
+  // Genuinely unsupported settings keys STILL warn fail-closed.
+  assert.equal(settingsStore.GetClientSetting("unknown_client_setting"), undefined);
+  assert.ok(notices.some(n => n.type === "warning" && n.message === "SteamUI unavailable: settingsStore.GetClientSetting"));
+
+  // Account switch revokes SystemDisplayManagerStore state cleanly.
+  sub.unregister();
+  services.update({accountScope: "other-scope"});
+  assert.equal(SystemDisplayManagerStore.panelCalibrationSupported, false);
+  assert.equal(SystemDisplayManagerStore.displayState, undefined);
+  assert.equal(SystemDisplayManagerStore.panelCalibration, null);
+});

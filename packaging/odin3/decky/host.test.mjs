@@ -53,6 +53,9 @@ class FakeElement {
     this.children.splice(this.children.indexOf(child), 1);
     child.parentNode = null;
   }
+  remove() {
+    this.parentNode?.removeChild(this);
+  }
   get id() { return this.getAttribute("id") ?? ""; }
   set id(v) { this.setAttribute("id", v); }
   get className() { return this.getAttribute("class") ?? ""; }
@@ -934,4 +937,162 @@ test("Steam-parity cross-plugin connect routes LSFG patch_tweaks while strict mo
     assert.throws(() => strictLoader.connect(version, target), {message: "Decky module identity mismatch"});
   }
   assert.deepEqual(strict.sent("service"), []);
+});
+
+// W94-A4 (P02b.05): Armada Control Settings receives verified Odin 3
+// panelCalibrationSupported via SystemDisplayManagerStore / get_device_config,
+// emits zero false "Some plugin features are unavailable." warnings, renders
+// the "刷新率 · 校准控制器" row, opens PanelCalibrationModal, reads
+// get_panel_calibration + get_panel_rate, and cancels cleanly with 0 set_panel writes.
+test("Armada Control Settings exposes Odin 3 panelCalibrationSupported, zero false warnings, and routes PanelCalibrationModal", async t => {
+  const odinCalibration = {
+    supported: true,
+    saved: {frame_len_120: null, frame_len_60: null},
+    live: {frame_len_120: 56, frame_len_60: 2006},
+    defaults: {frame_len_120: 56, frame_len_60: 2006},
+  };
+  const odinRate = {hz: 120.08, attr: "frame_len_120"};
+
+  const odin = await bootHost(t, {
+    hostToken: "odin-panel-token",
+    bootExtra: {
+      name: "Armada Control",
+      language: "schinese",
+      strictConsent: false,
+      armadaPanelSupportGuard: true,
+      plugins: [{name: "Armada Control"}],
+      displayState: {
+        width: 1080,
+        height: 1920,
+        modes: [
+          {width: 1080, height: 1920, refresh: 120000},
+          {width: 1080, height: 1920, refresh: 60000},
+        ],
+        currentMode: {width: 1080, height: 1920, refresh: 120000},
+        panelCalibration: odinCalibration,
+      },
+    },
+    pluginFactory: env => () => {
+      const api = env.__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit.connect(2, "Armada Control");
+      // Poll Armada Settings stores before settings snapshot arrives (must emit 0 warnings).
+      env.settingsStore.GetClientSetting("system_enable_low_power_downloads");
+      env.settingsStore.GetClientSetting("system_allow_battery_low_power_downloads");
+      void env.downloadsStore.m_DownloadItems;
+      void env.SystemPowerStore.m_BatteryState;
+
+      function PanelCalibrationModal({closeModal}) {
+        const [rateText, setRateText] = env.SP_REACT.useState("测量中...");
+        const openedWith = env.SP_REACT.useRef(null);
+        env.SP_REACT.useEffect(() => {
+          Promise.all([api.call("get_panel_calibration"), api.call("get_panel_rate")]).then(([cal, rate]) => {
+            openedWith.current = cal?.live ?? null;
+            if (typeof rate?.hz === "number") setRateText(`${rate.hz.toFixed(2)} Hz`);
+          });
+        }, []);
+        const cancel = async () => {
+          const current = (await api.call("get_panel_calibration"))?.live;
+          for (const [attr, value] of Object.entries(openedWith.current ?? {})) {
+            if (value != null && current?.[attr] !== value) {
+              await api.call("set_panel", attr, value);
+            }
+          }
+          closeModal?.();
+        };
+        return env.SP_REACT.createElement(
+          env.DFL.ModalRoot,
+          {onCancel: () => { void cancel(); }},
+          env.SP_REACT.createElement(env.DFL.DialogHeader, null, "刷新率"),
+          env.SP_REACT.createElement(env.DFL.DialogBody, null, env.SP_REACT.createElement("span", {className: "armada-measured-rate"}, rateText)),
+          env.SP_REACT.createElement(
+            env.DFL.DialogFooter,
+            null,
+            env.SP_REACT.createElement(env.DFL.DialogButton, {onClick: () => { void cancel(); }}, "取消"),
+          ),
+        );
+      }
+
+      const supported = env.SystemDisplayManagerStore.panelCalibrationSupported === true;
+      return {
+        content: env.SP_REACT.createElement(
+          env.DFL.PanelSection,
+          {title: "显示"},
+          supported
+            ? env.SP_REACT.createElement(
+              env.DFL.ButtonItem,
+              {
+                label: "刷新率",
+                layout: "below",
+                bottomSeparator: "none",
+                onClick: () => env.DFL.showModal(env.SP_REACT.createElement(PanelCalibrationModal, {})),
+              },
+              "校准控制器",
+            )
+            : null,
+        ),
+      };
+    },
+  });
+
+  // Zero false "Some plugin features are unavailable." warnings emitted!
+  assert.deepEqual(odin.sent("warning"), []);
+  assert.equal(odin.env.SystemDisplayManagerStore.panelCalibrationSupported, true);
+  assert.deepEqual([...odin.env.SystemDisplayManagerStore.supportedRefreshRates], [60, 120]);
+  assert.equal(odin.env.SystemDisplayManagerStore.currentRefreshRateHz, 120);
+
+  // Refresh row is rendered with combined accessible label and opens PanelCalibrationModal.
+  const refreshBtn = odin.document.querySelectorAll("button.dfl-button")
+    .find(btn => btn.getAttribute("aria-label") === "刷新率 · 校准控制器");
+  assert.ok(refreshBtn, "Armada Control refresh-rate row must render on Odin 3");
+  refreshBtn.click();
+  await settle();
+
+  const callsAfterOpen = odin.sent("call");
+  const calReq = callsAfterOpen.find(c => c.method === "get_panel_calibration");
+  const rateReq = callsAfterOpen.find(c => c.method === "get_panel_rate");
+  assert.ok(calReq, "PanelCalibrationModal must request get_panel_calibration");
+  assert.ok(rateReq, "PanelCalibrationModal must request get_panel_rate");
+  odin.bridge.reply({id: calReq.id, result: odinCalibration});
+  odin.bridge.reply({id: rateReq.id, result: odinRate});
+  await settle();
+
+  const rateNode = odin.document.querySelector(".armada-measured-rate");
+  assert.equal(rateNode?.textContent, "120.08 Hz");
+
+  // Cancel re-reads get_panel_calibration and performs ZERO set_panel writes when unchanged.
+  const cancelBtn = odin.document.querySelectorAll("button.dfl-button").find(btn => btn.textContent === "取消");
+  assert.ok(cancelBtn, "Cancel button must be present in PanelCalibrationModal");
+  cancelBtn.click();
+  await settle();
+  const recheckReq = odin.sent("call").at(-1);
+  assert.equal(recheckReq.method, "get_panel_calibration");
+  odin.bridge.reply({id: recheckReq.id, result: odinCalibration});
+  await settle();
+  assert.equal(odin.sent("call").filter(c => c.method === "set_panel").length, 0);
+  assert.deepEqual(odin.sent("warning"), []);
+
+  // Non-Odin host (generic 60/120Hz display, NO panelCalibration) MUST NOT render refresh row or fake support.
+  const nonOdin = await bootHost(t, {
+    hostToken: "non-odin-token",
+    bootExtra: {
+      name: "Armada Control",
+      language: "schinese",
+      strictConsent: false,
+      displayState: {width: 1920, height: 1080, supportedRefreshRates: [60, 120], nRefreshRateHz: 120},
+    },
+    pluginFactory: env => () => ({
+      content: env.SP_REACT.createElement(
+        env.DFL.PanelSection,
+        {title: "显示"},
+        env.SystemDisplayManagerStore.panelCalibrationSupported === true
+          ? env.SP_REACT.createElement(env.DFL.ButtonItem, {label: "刷新率", layout: "below", onClick: () => {}}, "校准控制器")
+          : null,
+      ),
+    }),
+  });
+  assert.equal(nonOdin.env.SystemDisplayManagerStore.panelCalibrationSupported, false);
+  assert.equal(
+    nonOdin.document.querySelectorAll("button.dfl-button").find(btn => btn.getAttribute("aria-label") === "刷新率 · 校准控制器"),
+    undefined,
+  );
+  assert.deepEqual(nonOdin.sent("warning"), []);
 });

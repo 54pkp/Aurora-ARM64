@@ -4,6 +4,7 @@
 // frozen structured result/error object with a safe fallback tweaks tree.
 
 import {appId} from "./bridge.js";
+import {createPanelCalibrationBridge} from "./panel_calibration.js";
 
 export const DEFAULT_LSFG_TARGET_PLUGIN = "Armada Control";
 
@@ -640,6 +641,24 @@ export function createLsfgTweaksService(bridge, options = {}) {
     });
   }
 
+  const panel = createPanelCalibrationBridge(bridge, {
+    crossPlugin: true,
+    targetPlugin,
+    visible: opts.visible !== false,
+    getDisplayState: typeof opts.getDisplayState === "function"
+      ? opts.getDisplayState
+      : () => {
+        try { return globalThis.window?.SystemDisplayManagerStore?.displayState; }
+        catch { return undefined; }
+      },
+    getPanelCalibrationSnapshot: typeof opts.getPanelCalibrationSnapshot === "function"
+      ? opts.getPanelCalibrationSnapshot
+      : () => {
+        try { return globalThis.window?.SystemDisplayManagerStore?.panelCalibration ?? undefined; }
+        catch { return undefined; }
+      },
+  });
+
   return Object.freeze({
     read: () => dispatch([]),
     patch: ops => dispatch(ops),
@@ -657,5 +676,11 @@ export function createLsfgTweaksService(bridge, options = {}) {
       const mode = extractGameTurnipMode(res, targetAppId);
       return Object.freeze({ok: mode.valid, ...mode, error: null});
     },
+    panel,
+    getPanelCapability: () => panel.getDeviceConfig(),
+    openPanelCalibrationSession: () => panel.openModalSession(),
+    restorePanelCalibration: () => panel.cancelAndRestore(),
+    getRefreshLinkage: params => panel.getRefreshLinkage(params),
+    setPanelVisible: visible => panel.setVisible(visible),
   });
 }

@@ -227,3 +227,83 @@ test("P06b createLsfgTweaksService respects Steam-parity default, strict mode, r
   assert.equal(conflict.mode, "unknown");
   assert.equal(conflict.valid, false);
 });
+
+test("P06b.05/.06 createLsfgTweaksService routes panel capability, 60/120Hz linkage, and safe calibration restore", async () => {
+  const calls = [];
+  const live = {frame_len_120: 56, frame_len_60: 2006};
+  const defaults = {frame_len_120: 56, frame_len_60: 2006};
+  const bridge = createBridge({
+    context: {language: "schinese", strictConsent: false},
+    request(method, args) {
+      calls.push([method, args]);
+      if (method === "call_plugin_method" && args.plugin === DEFAULT_LSFG_TARGET_PLUGIN) {
+        if (args.method === "get_device_config") return {panelCalibrationSupported: true};
+        if (args.method === "get_panel_calibration") {
+          return {supported: true, saved: {frame_len_120: null, frame_len_60: null}, live: {...live}, defaults: {...defaults}};
+        }
+        if (args.method === "get_panel_rate") return {hz: 120.08, attr: "frame_len_120"};
+        if (args.method === "step_panel") {
+          live[args.args[0]] += args.args[1] === "faster" ? -1 : 1;
+          return {value: live[args.args[0]]};
+        }
+        if (args.method === "set_panel") {
+          live[args.args[0]] = args.args[1];
+          return true;
+        }
+      }
+      throw new Error("unexpected call: " + method);
+    },
+  });
+
+  const svc = createLsfgTweaksService(bridge, {
+    getDisplayState: () => ({supportedRefreshRates: [60, 120], nRefreshRateHz: 120}),
+    getPanelCalibrationSnapshot: () => ({
+      supported: true,
+      saved: {frame_len_120: null, frame_len_60: null},
+      live: {...live},
+      defaults: {...defaults},
+    }),
+  });
+
+  const cap = await svc.getPanelCapability();
+  assert.equal(cap.ok, true);
+  assert.equal(cap.panelCalibrationSupported, true);
+
+  const link120 = svc.getRefreshLinkage({baseFps: 60, multiplier: 2});
+  assert.equal(link120.supported, true);
+  assert.equal(link120.targetHz, 120);
+  assert.equal(link120.activeAttr, "frame_len_120");
+  assert.equal(link120.divisorPacingValid, true);
+  assert.equal(link120.canRestoreCalibration, true);
+
+  // Open session, mutate 120Hz timing, and restore ONLY frame_len_120 back to 56.
+  const session = await svc.openPanelCalibrationSession();
+  assert.equal(session.ok, true);
+  await svc.panel.stepPanel("frame_len_120", "faster");
+  assert.equal(live.frame_len_120, 55);
+  const restored = await svc.restorePanelCalibration();
+  assert.equal(restored.ok, true);
+  assert.equal(restored.restored, true);
+  assert.deepEqual(restored.writes, [{attr: "frame_len_120", value: 56}]);
+  assert.equal(live.frame_len_120, 56);
+  assert.equal(live.frame_len_60, 2006);
+
+  // Hiding retires session baseline safely.
+  await svc.openPanelCalibrationSession();
+  svc.setPanelVisible(false);
+  const hiddenRestore = await svc.restorePanelCalibration();
+  assert.equal(hiddenRestore.ok, false);
+  assert.equal(hiddenRestore.error.code, "PANEL_HIDDEN");
+
+  // Strict mode denies cross-plugin panel capability and restore without dispatching RPC.
+  const strictCalls = [];
+  const strictBridge = createBridge({
+    context: {language: "en", strictConsent: true},
+    request(...a) { strictCalls.push(a); return {}; },
+  });
+  const strictSvc = createLsfgTweaksService(strictBridge);
+  const strictCap = await strictSvc.getPanelCapability();
+  assert.equal(strictCap.ok, false);
+  assert.equal(strictCap.error.code, "STRICT_CONSENT_DENIED");
+  assert.equal(strictCalls.length, 0);
+});
