@@ -42,6 +42,48 @@ pub(super) fn is_steam_skin(ctx: &egui::Context) -> bool {
     })
 }
 
+/// Single-1.42x SteamOS launcher overlay geometry shared by the Left Main Menu
+/// and Power/Confirmation modal overlays (`ui_text_scale_pct == 100`, non-high-contrast).
+/// Returns `(overlay_screen, page_scale, picture_scale)`:
+/// - Standard launcher at 1920x1080 (`ppp=1.0`): locks both `page_scale` and
+///   `picture_scale` to `1.42x` (eliminating `1.77x`/`1.90x` double-inflation so
+///   Power modal width is `280 * 1.42 = 397.6px`, row height `48 * 1.42 = 68.16px`,
+///   padding `14 * 1.42 = 19.88px`, font `16 * 1.42 = 22.72px`, caption `18 * 1.42 = 25.56px`,
+///   separator `2 * 1.42 = 2.84px`, corner radius `0px`) and aligns the bottom edge
+///   above the unified `41.5 * 1.42 ≈ 59px` launcher footer (`y = 1021px`).
+/// - In-game drawer, high-contrast, or custom accessibility text scale: preserves
+///   caller `(screen, s, picture_scale)` unchanged.
+fn steam_launcher_overlay_layout(
+    full_screen: Rect,
+    screen: Rect,
+    s: f32,
+    picture_scale: f32,
+    pixels_per_point: f32,
+    standard_launcher: bool,
+) -> (Rect, f32, f32) {
+    if !standard_launcher {
+        return (screen, s, picture_scale);
+    }
+    let overlay_scale = steam_ui::main_menu::launcher_reference_scale(
+        full_screen,
+        picture_scale,
+        pixels_per_point,
+    );
+    let overlay_screen = if full_screen.is_positive()
+        && screen.min == full_screen.min
+        && (screen.width() - full_screen.width()).abs() < 1.0
+        && full_screen.bottom() > screen.bottom()
+    {
+        let footer_h =
+            steam_ui::chrome::standard_launcher_footer_height(full_screen, overlay_scale);
+        let desired_bottom = (full_screen.bottom() - footer_h).max(screen.top());
+        Rect::from_min_max(screen.min, pos2(screen.right(), desired_bottom))
+    } else {
+        screen
+    };
+    (overlay_screen, overlay_scale, overlay_scale)
+}
+
 #[cfg(test)]
 fn steam_modal_button_height(s: f32) -> f32 {
     paint::row_height(46.0, s)
@@ -901,50 +943,62 @@ pub(super) fn show_with_picture_scale(
     let active = active && !switched_window && menu.game_windows.switching.is_none();
 
     let action = if steam_skin {
+        let is_ingame_drawer = bp.surface == super::PictureSurface::Drawer;
+        let standard_launcher = bp.surface == super::PictureSurface::Launcher && {
+            let acc = bp.settings.ensure_accessibility_loaded();
+            !acc.high_contrast && acc.ui_text_scale_pct == 100
+        };
+        let full_screen = ui.max_rect();
+        let (overlay_screen, overlay_scale, overlay_picture_scale) = steam_launcher_overlay_layout(
+            full_screen,
+            screen,
+            s,
+            picture_scale,
+            ui.ctx().pixels_per_point(),
+            standard_launcher,
+        );
         if matches!(menu.view, View::Main | View::RunningGame(_)) {
             let model = build_main_menu_model(bp, f.app, can_switch_windows);
-            let is_ingame_drawer = bp.surface == super::PictureSurface::Drawer;
-            let standard_launcher = !is_ingame_drawer && {
-                let acc = bp.settings.ensure_accessibility_loaded();
-                !acc.high_contrast && acc.ui_text_scale_pct == 100
-            };
-            let full_screen = ui.max_rect();
-            let menu_scale = if standard_launcher {
-                steam_ui::main_menu::launcher_reference_scale(
-                    full_screen,
-                    picture_scale,
-                    ui.ctx().pixels_per_point(),
-                )
-            } else {
-                s
-            };
-            // Match the unified 59px launcher footer top edge on full-screen launcher frames
-            // even when `mod.rs` reserves an inflated legacy `hint_h` before single-1.42x glue.
-            let menu_screen = if standard_launcher
-                && full_screen.is_positive()
-                && screen.min == full_screen.min
-                && (screen.width() - full_screen.width()).abs() < 1.0
-                && full_screen.bottom() > screen.bottom()
-            {
-                let footer_h =
-                    steam_ui::chrome::standard_launcher_footer_height(full_screen, menu_scale);
-                let desired_bottom = (full_screen.bottom() - footer_h).max(screen.top());
-                Rect::from_min_max(screen.min, pos2(screen.right(), desired_bottom))
-            } else {
-                screen
-            };
             let idle_grid = if menu.view == View::Main && bp.surface == super::PictureSurface::Launcher
                 && model.running_game.is_none()
             {
-                let grid_scale = if standard_launcher { menu_scale } else { picture_scale };
-                steam_ui::main_menu::IdleLauncherGrid::responsive(full_screen, menu_screen, grid_scale)
+                steam_ui::main_menu::IdleLauncherGrid::responsive(
+                    full_screen,
+                    overlay_screen,
+                    overlay_picture_scale,
+                )
             } else {
                 None
             };
-            menu.draw_steam_main(ui, menu_screen, menu_scale, e, now, active, is_ingame_drawer, &model, idle_grid)
+            menu.draw_steam_main(
+                ui,
+                overlay_screen,
+                overlay_scale,
+                e,
+                now,
+                active,
+                is_ingame_drawer,
+                &model,
+                idle_grid,
+            )
                 .map(|target| map_main_menu_target(target, &f.app.state))
         } else {
-            show_steam_modal(bp, &mut menu, ui, f, screen, picture_scale, e, focused, active, download, ready, &power, desktop_target.is_some())
+            show_steam_modal(
+                bp,
+                &mut menu,
+                ui,
+                f,
+                overlay_screen,
+                overlay_scale,
+                overlay_picture_scale,
+                e,
+                focused,
+                active,
+                download,
+                ready,
+                &power,
+                desktop_target.is_some(),
+            )
         }
     } else {
         let (panel, outside) = drawer_panel_on_edge(ui, &t, screen, width, s, e, "bp-menu", DrawerEdge::Left);
@@ -1982,6 +2036,7 @@ fn show_steam_modal(
     ui: &mut Ui,
     f: &Frame<'_>,
     screen: Rect,
+    page_scale: f32,
     picture_scale: f32,
     e: f32,
     focused: bool,
@@ -1995,7 +2050,7 @@ fn show_steam_modal(
         PowerModalItemAction, SpConfirmModalSpec, SystemPowerModalModel,
     };
 
-    let (s, now) = (f.s, f.now);
+    let (s, now) = (page_scale, f.now);
     ui.input(|i| menu.keyboard(now, &i.raw.events));
     let (dir, press) = menu.take_navigation(active);
     let previous = menu.focus.current;
@@ -4050,5 +4105,65 @@ mod power_tests {
         assert!(menu.ordinary_launcher_chrome());
         menu.closing = Some(1.0);
         assert!(!menu.ordinary_launcher_chrome(), "closing menu must drop drawer chrome");
+    }
+
+    #[test]
+    fn w91_b8_power_overlay_uses_142x_launcher_metrics_and_preserves_accessibility_fallbacks() {
+        let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let legacy_drawer = Rect::from_min_max(full.min, pos2(1920.0, 1003.0));
+        // Standard launcher at 1920x1080 locks both page_scale and picture_scale to 1.42x
+        // and snaps the bottom edge above the unified 59px footer.
+        let (overlay_screen, overlay_scale, overlay_pic) = steam_launcher_overlay_layout(
+            full, legacy_drawer, 1.7665, 1.90, 1.0, true,
+        );
+        assert!((overlay_scale - 1.42).abs() < 1e-4);
+        assert!((overlay_pic - 1.42).abs() < 1e-4);
+        assert!((overlay_screen.bottom() - (1080.0 - 41.5 * 1.42)).abs() < 0.2);
+
+        // Rendering the SteamOS Power modal at calibrated 1.42x produces exact SteamOS
+        // geometry (397.6px list width, 68.16px row height, 2.84px group gap, 0px radius)
+        // with zero power dispatch on idle frame.
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let model = steam_ui::modals::PowerModalModel {
+            in_game: false,
+            power_supported: true,
+            sleep_available: true,
+            shutdown_available: true,
+            restart_available: true,
+            show_exit_big_picture: false,
+            status_notes: Vec::new(),
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(full), ..Default::default() },
+            |ui| {
+                focus.begin_drawer(ui, None, false, |_| false, false);
+                let (intent, dismissed) = steam_ui::modals::draw_power_modal(
+                    ui, &mut focus, &mut scroll, overlay_screen, overlay_scale, overlay_pic,
+                    1.0, 0.0, true, &model,
+                );
+                assert_eq!(intent, None);
+                assert!(!dismissed);
+                let sleep_rect = ui.ctx().read_response(power_row_id(PowerAction::Sleep)).unwrap().rect;
+                let restart_rect = ui.ctx().read_response(power_row_id(PowerAction::Restart)).unwrap().rect;
+                let signout_rect = ui.ctx().read_response(menu_id("signout")).unwrap().rect;
+                assert!((sleep_rect.width() - 280.0 * 1.42).abs() < 0.1);
+                assert!((sleep_rect.height() - 48.0 * 1.42).abs() < 0.1);
+                assert!((signout_rect.top() - restart_rect.bottom() - 2.0 * 1.42).abs() < 0.1);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Rect(r) if r.corner_radius == egui::CornerRadius::ZERO
+                && (r.rect.width() - 280.0 * 1.42).abs() < 0.1)));
+
+        // Non-standard (in-game / high-contrast / custom text scale) preserves caller inputs unchanged.
+        let (fallback_screen, fallback_s, fallback_pic) = steam_launcher_overlay_layout(
+            full, legacy_drawer, 1.7665, 1.90, 1.0, false,
+        );
+        assert_eq!(fallback_screen, legacy_drawer);
+        assert!((fallback_s - 1.7665).abs() < 1e-4);
+        assert!((fallback_pic - 1.90).abs() < 1e-4);
     }
 }

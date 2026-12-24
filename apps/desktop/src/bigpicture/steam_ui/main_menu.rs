@@ -158,10 +158,11 @@ pub(crate) fn compute_main_menu_layout(
     }
 }
 
-/// Single-1.42x SteamOS CSS scale for standard launcher Left Menu
-/// (`ui_text_scale_pct == 100`, non-high-contrast). Eliminates `user_scale=1.3`
-/// double-inflation (`423 -> 341px` drawer width, `84.7 -> 68.2px` row pitch)
-/// without shrinking smaller desktop scales or compact viewports.
+/// Single-1.42x SteamOS CSS scale for standard launcher Left Menu and Power/Menu
+/// overlays (`ui_text_scale_pct == 100`, non-high-contrast). Eliminates `user_scale=1.3`
+/// double-inflation (`423 -> 341px` drawer width, `84.7 -> 68.2px` row pitch,
+/// `532 -> 398px` Power modal list width) without shrinking smaller desktop scales
+/// or compact viewports.
 pub(crate) fn launcher_reference_scale(
     screen: Rect,
     scale: f32,
@@ -507,7 +508,7 @@ pub(crate) fn draw(
         + divider_h
         + if model.running_game.is_some() { row_h + divider_h } else { 0.0 };
     let center_h = idle_grid.map_or(viewport.height(), |g| g.center_height);
-    let top_offset = ((center_h - content_h) * 0.5 + idle_grid.map_or(0.0, |g| 2.0 * g.unit)).max(0.0);
+    let top_offset = ((center_h - content_h) * 0.5 + idle_grid.map_or(0.0, |g| 2.2 * g.unit)).max(0.0);
     // Clamp before painting as well as after input. On a pane/scale change,
     // the previous extent can otherwise paint an empty last row for one frame.
     let controls = model.running_game.as_ref().filter(|_| running_panel).map(|running| {
