@@ -22,27 +22,37 @@ pub(crate) fn overview_layout(view: Rect, top: f32, s: f32) -> OverviewLayout {
         .min((view.width() - 32.0 * s).max(1.0));
     let left = view.center().x - width * 0.5;
     let current = Rect::from_min_size(pos2(left, top + 72.0 * s), vec2(width, 58.0 * s));
-    let toolbar_top = current.bottom() + 12.0 * s;
-    let (edit, inspect, settings, top_h) = if width >= 280.0 * s {
-        let w = (width - 60.0 * s) / 2.0;
-        let row = |x: f32, w: f32| Rect::from_min_size(pos2(x, toolbar_top), vec2(w, 40.0 * s));
-        (
-            row(left, w),
-            row(left + w + 10.0 * s, w),
-            row(left + width - 40.0 * s, 40.0 * s),
-            198.0 * s,
-        )
-    } else {
-        let row = |offset: f32, w: f32| {
-            Rect::from_min_size(pos2(left, toolbar_top + offset * s), vec2(w, 40.0 * s))
+    // sp_button expands the painted rectangle to the input floor on both axes.
+    // Leave one point between hits if that expansion is larger than the normal gap.
+    let hit_growth = |length: f32| (paint::MIN_HIT_TARGET_PX - length).max(0.0) * 0.5;
+    let button_h = 40.0 * s;
+    let gear_w = 40.0 * s;
+    let toolbar_top = current.bottom()
+        + (12.0 * s).max(hit_growth(current.height()) + hit_growth(button_h) + 1.0);
+    let gap = 10.0 * s;
+    let gear_gap = gap.max(hit_growth(gear_w) + 1.0);
+    let inline_w = (width - gear_w - gap - gear_gap) * 0.5;
+    let (edit, inspect, settings, last_toolbar_top) =
+        if width >= 280.0 * s && inline_w >= paint::MIN_HIT_TARGET_PX {
+            let row = |x: f32, w: f32| Rect::from_min_size(pos2(x, toolbar_top), vec2(w, button_h));
+            (
+                row(left, inline_w),
+                row(left + inline_w + gap, inline_w),
+                row(left + width - gear_w, gear_w),
+                toolbar_top,
+            )
+        } else {
+            let pitch = (48.0 * s).max(button_h.max(paint::MIN_HIT_TARGET_PX) + 1.0);
+            let row = |y: f32, w: f32| Rect::from_min_size(pos2(left, y), vec2(w, button_h));
+            let tail = toolbar_top + 2.0 * pitch;
+            (
+                row(toolbar_top, width),
+                row(toolbar_top + pitch, width),
+                row(tail, width.min(gear_w)),
+                tail,
+            )
         };
-        (
-            row(0.0, width),
-            row(48.0, width),
-            row(96.0, width.min(40.0 * s)),
-            294.0 * s,
-        )
-    };
+    let top_h = last_toolbar_top - top + button_h + 16.0 * s;
     OverviewLayout {
         left,
         width,
@@ -170,4 +180,31 @@ pub(crate) fn paint_current_layout_labels(
         primary,
         width,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controller_toolbar_hit_targets_do_not_overlap_at_reduced_scale() {
+        let min = paint::MIN_HIT_TARGET_PX;
+        // These are the actual focus/tap extents used by sp_button.
+        let hit = |rect: Rect| Rect::from_center_size(
+            rect.center(),
+            vec2(rect.width().max(min), rect.height().max(min)),
+        );
+        for (width, s) in [(800.0, 0.55), (150.0, 0.55), (240.0, 1.0), (1280.0, 1.0)] {
+            let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 520.0));
+            let layout = overview_layout(view, -34.0, s);
+            let buttons = [layout.current, layout.edit, layout.inspect, layout.settings];
+            for (i, a) in buttons.iter().enumerate() {
+                for (j, b) in buttons.iter().enumerate().skip(i + 1) {
+                    let overlap = hit(*a).intersect(hit(*b));
+                    assert!(!overlap.is_positive(),
+                        "viewport {width}, scale {s}, target {i} overlaps {j}: {overlap:?}");
+                }
+            }
+        }
+    }
 }

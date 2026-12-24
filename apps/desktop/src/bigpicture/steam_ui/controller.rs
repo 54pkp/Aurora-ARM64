@@ -541,6 +541,45 @@ mod tests {
     }
 
     #[test]
+    fn reduced_scale_overview_pointer_and_direction_reach_distinct_controls() {
+        use crate::bigpicture::focus::Dir;
+        use ControllerOverviewAction as Action;
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 520.0));
+        let s = 0.55;
+        let layout = overview_layout(view, 0.0, s);
+        let point = pos2(layout.inspect.right() - 1.0, layout.inspect.center().y);
+        let fixture = ControllerOverviewModel {
+            app_id: 42, game_title: "Game", steam_input_preference: ControllerInputPreference::Unknown,
+            virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None,
+            device_preset_label: None, observed: None, layout_name: "Fixture layout",
+            can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false,
+            rumble_enabled: false, quick: None,
+        };
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: point, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let mut focus = Focus::default();
+        for (time, events, direction, press, expected) in [
+            (1.0, vec![], None, false, None),
+            (1.04, vec![egui::Event::PointerMoved(point), pointer(true)], None, false, None),
+            (1.09, vec![pointer(false)], None, false, Some(Action::ViewLayout)),
+            (1.14, vec![], Some(Dir::Right), false, None),
+            (1.19, vec![], None, true, Some(Action::OpenControllerSettings)),
+        ] {
+            let _ = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), time: Some(time), events, ..Default::default()
+            }, |ui| {
+                focus.begin(ui, direction, press);
+                assert_eq!(draw_controller_overview(ui, &mut focus, view, 0.0, s, &fixture).1, expected);
+                if direction.is_some() {
+                    assert_eq!(focus.current, Some(settings_id(fixture.app_id)));
+                }
+            });
+        }
+    }
+
+    #[test]
     fn calibration_readback_keeps_distinct_global_axes_and_refuses_invalid_values() {
         let mut values = client::PadCalibration::default();
         values.left_deadzone = 0.125;
