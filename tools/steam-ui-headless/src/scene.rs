@@ -38,6 +38,8 @@ mod settings_paint;
 pub(crate) mod settings_capture;
 #[path = "display_color_capture.rs"]
 pub(crate) mod display_color_capture;
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/osk_wash_paint.rs"]
+mod osk_wash_paint;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scene {
@@ -60,6 +62,9 @@ pub enum Scene {
     HomeMainMenu,
     // Synthetic D01 material diagnostic; excluded from standard screenshot batches.
     PowerBackdropDiagnostic,
+    /// Material-only synthetic probes. Never in the golden comparison batch.
+    OskWashDiagnosticTop,
+    OskWashDiagnosticBottom,
 }
 
 impl Scene {
@@ -84,6 +89,10 @@ impl Scene {
     pub fn from_name(name: &str) -> Option<Self> {
         if name == Self::PowerBackdropDiagnostic.name() {
             Some(Self::PowerBackdropDiagnostic)
+        } else if name == Self::OskWashDiagnosticTop.name() {
+            Some(Self::OskWashDiagnosticTop)
+        } else if name == Self::OskWashDiagnosticBottom.name() {
+            Some(Self::OskWashDiagnosticBottom)
         } else if name == Self::SettingsInternetPeer.name() {
             Some(Self::SettingsInternetPeer)
         } else if name == Self::SettingsDisplayColorEntry.name() {
@@ -113,6 +122,8 @@ impl Scene {
             Self::SettingsInternetPeer => "settings-internet-peer",
             Self::HomeMainMenu => "home-main-menu",
             Self::PowerBackdropDiagnostic => "power-backdrop-diagnostic",
+            Self::OskWashDiagnosticTop => "osk-wash-diagnostic-top",
+            Self::OskWashDiagnosticBottom => "osk-wash-diagnostic-bottom",
         }
     }
 
@@ -134,6 +145,17 @@ impl Scene {
                 Some(std::sync::Arc::new(marker))
             });
             p.rect_filled(Rect::from_min_max(pos2(200.0, 140.0), pos2(220.0, 160.0)), 0.0, Color32::MAGENTA);
+            return;
+        }
+        if matches!(self, Self::OskWashDiagnosticTop | Self::OskWashDiagnosticBottom) {
+            // Synthetic panel placement input for the material regression,
+            // not the production keyboard layout or a SteamOS parity page.
+            let h = screen.height() * 0.25;
+            let y = if self == Self::OskWashDiagnosticTop { screen.top() } else { screen.bottom() - h };
+            let panel = Rect::from_center_size(
+                pos2(screen.center().x, y + h / 2.0), vec2(screen.width() * 0.8, h),
+            );
+            osk_wash_paint::paint_osk_wash(p, screen, panel, canvas.chrome_scale, false, |_, _, _, _| {});
             return;
         }
         if self == Self::SettingsInternetPeer {

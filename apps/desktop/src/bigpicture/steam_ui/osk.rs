@@ -11,6 +11,9 @@ use super::super::steam_skin_osk::OskSkinColors;
 use super::glyphs::{GlyphStyle, SteamGlyph, paint_glyph};
 use super::primitives::{rect_is_finite, sanitize_scale};
 
+#[path = "osk_wash_paint.rs"]
+pub(crate) mod wash;
+
 #[derive(Clone, Copy)]
 pub(crate) enum SteamOskKeyKind {
     Character,

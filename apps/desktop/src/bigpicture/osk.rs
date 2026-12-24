@@ -2318,28 +2318,10 @@ fn aurora_default_pinyin_hint(local_draft: bool, go_label: &str, swap_ab: bool) 
     }
 }
 
-// QA46 D03: the louvers beside the centered keyboard are a separate black
-// 70% dock band. Paint only the exposed sides in the no-blur fallback so a
-// user's shell-opacity setting is not darkened twice. The edge wash and hit
-// region are unchanged. This is alpha blending, not a backdrop blur.
+// Keep the existing host regressions against the now-shared fallback.
+#[cfg(test)]
 fn paint_steam_launcher_osk_gutters(p: &Painter, screen: Rect, panel: Rect) {
-    if !screen.is_finite() || !panel.is_finite() {
-        return;
-    }
-    let panel = panel.intersect(screen);
-    if !panel.is_positive() {
-        return;
-    }
-    let clip = p.clip_rect().intersect(screen);
-    if !clip.is_positive() {
-        return;
-    }
-    for (left, right) in [(screen.left(), panel.left()), (panel.right(), screen.right())] {
-        let gutter = Rect::from_min_max(pos2(left, panel.top()), pos2(right, panel.bottom()));
-        if gutter.intersect(clip).is_positive() {
-            p.with_clip_rect(clip).rect_filled(gutter, 0.0, Color32::from_black_alpha(179));
-        }
-    }
+    steam_osk::wash::paint_osk_wash(p, screen, panel, 1.0, false, |_, _, _, _| {});
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2387,7 +2369,7 @@ fn draw_panel(
         if !custom_palette && !state.cancel_owner && !high_contrast
             && ui.ctx().viewport_id() == egui::ViewportId::ROOT
         {
-            paint_steam_launcher_osk_gutters(&p, screen, panel);
+            steam_osk::wash::paint_osk_wash(&p, screen, panel, s, false, |_, _, _, _| {});
         }
         let mut backdrop_colors = osk_colors;
         backdrop_colors.shell_bg = apply_panel_opacity(osk_colors.shell_bg, state);
@@ -6907,12 +6889,13 @@ mod tests {
             let left = Rect::from_min_max(pos2(screen.left(), visible.top()), pos2(visible.left(), visible.bottom()));
             let right = Rect::from_min_max(pos2(visible.right(), visible.top()), pos2(screen.right(), visible.bottom()));
             let clip = Rect::from_min_max(screen.min, pos2(screen.right() - 8.0, screen.bottom()));
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let p = ui.painter().with_clip_rect(clip);
                 paint_steam_launcher_osk_gutters(&p, screen, panel);
                 // At a width with no exposed sides, there is nothing to tint.
                 paint_steam_launcher_osk_gutters(&p, screen, screen);
             });
+            out.textures_delta.clear();
             let gutters: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                 egui::Shape::Rect(r) if r.fill == Color32::from_black_alpha(179) => {
                     Some((r.rect, s.clip_rect))
