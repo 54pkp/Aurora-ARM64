@@ -285,7 +285,7 @@ impl Scene {
         }
         let FixturePresentation {
             home_focus, home_captured_slots, home_news_banner, home_glow,
-            library_capture, library_focus_art, detail, detail_has_blur,
+            library_capture, library_focus_art, detail, detail_has_blur, detail_activity,
         } = presentation;
         let scale = canvas.chrome_scale;
         let bottom_height = canvas
@@ -360,7 +360,7 @@ impl Scene {
             }
             Self::DetailChrome => match detail {
                 Some(state) => paint_bound_detail(
-                    p, screen, canvas, scale, language, textures, state, detail_has_blur,
+                    p, screen, canvas, scale, language, textures, state, detail_has_blur, detail_activity,
                 ),
                 None => real_body::paint_detail(p, page_body, top, scale, textures),
             },
@@ -1212,6 +1212,7 @@ fn paint_bound_detail(
     textures: &[crate::FixtureTexture],
     state: BoundDetail,
     detail_has_blur: bool,
+    detail_activity: Option<crate::fixture::DetailActivityCapture>,
 ) {
     use crate::fixture::{DETAIL_HERO_BLUR_INDEX, HERO_INDEX, LOGO_INDEX};
     let hero = snapshot_rect(screen, canvas, [0.0, 0.0, 1353.5, 350.5]);
@@ -1247,7 +1248,7 @@ fn paint_bound_detail(
     );
 
     if state == BoundDetail::InstalledActivity {
-        paint_bound_installed_activity(p, screen, canvas, scale, language);
+        paint_bound_installed_activity(p, screen, canvas, scale, language, textures, detail_activity.as_ref());
     }
 }
 
@@ -1257,6 +1258,8 @@ fn paint_bound_installed_activity(
     canvas: CaptureCanvas,
     scale: f32,
     language: Lang,
+    textures: &[crate::FixtureTexture],
+    capture: Option<&crate::fixture::DetailActivityCapture>,
 ) {
     // dsh44 Detail CSS bounds. The staged data does not verify account
     // metadata, posts, avatars or the compatibility badge.
@@ -1294,17 +1297,23 @@ fn paint_bound_installed_activity(
         tab_band_paint::DetailTabStyle { scale, high_contrast: false, native_rail: true },
         None, |_, _, _| Default::default(),
     );
-    // This installed projection has no independently bound, same-state social
-    // records. Call the stock production body painter with that absence: no
-    // names, generic avatar, status, panel or space are synthesized.
-    detail_body_paint::paint_detail_activity_friends::<()>(
-        p, detail_body_paint::detail_activity_body_area(strip, scale), screen, &[],
+    // Thin data adapter only: absent independently approved source remains
+    // absent. Do not infer rows, name/status, generic avatar or panel from art.
+    let friends: Vec<_> = capture.into_iter().flat_map(|c| c.friends.iter().flatten())
+        .map(|row| detail_body_paint::DetailFriendCard {
+            name: row.name(), in_game_now: row.in_game_now, avatar: row.avatar_index,
+        }).collect();
+    detail_body_paint::paint_detail_activity_friends(
+        p, detail_body_paint::detail_activity_body_area(strip, scale), screen, &friends,
         detail_body_paint::DetailFriendSectionText {
             friends: tr_for_language(language, "Friends"),
             playing_now: tr_for_language(language, "Playing now"),
             in_game: tr_for_language(language, "In-Game"),
         },
-        scale, |_, _| None,
+        scale, |index, _| {
+            let [w, h] = textures.get(*index)?.size();
+            Some(egui::load::SizedTexture { id: crate::fixture::id(*index), size: vec2(w as f32, h as f32) })
+        },
     );
 }
 

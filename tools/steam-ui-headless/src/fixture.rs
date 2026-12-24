@@ -203,6 +203,8 @@ struct Manifest {
     golden_scene_bindings: Option<String>,
     #[serde(default)]
     library_grid_state: Option<String>,
+    #[serde(default)]
+    detail_activity_state: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -248,6 +250,9 @@ struct GridBinding {
 struct DetailBinding {
     locale: String,
     appid: u32,
+    // Optional independent, approved same-view Activity capture identity.
+    #[serde(default)]
+    activity_capture_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,6 +273,92 @@ impl DetailBinding {
     }
 }
 
+// These records are fixture data, never an inferred count or screenshot crop.
+// Existing real UI and this offline adapter use the same Activity painter.
+const DETAIL_FRIEND_LIMIT: usize = 12;
+const DETAIL_FRIEND_NAME_BYTES: usize = 128;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DetailActivitySource {
+    schema_version: u32,
+    source: String,
+    credentials_included: bool,
+    approved_projection: bool,
+    capture_id: String,
+    scene: String,
+    locale: String,
+    appid: u32,
+    tab: String,
+    focus: String,
+    viewport: [u32; 2],
+    friends: Vec<DetailFriendSource>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DetailFriendSource {
+    name: String,
+    in_game_now: bool,
+    avatar: Option<String>,
+}
+
+fn activity_capture_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        && id.bytes().any(|c| c != b'0')
+}
+
+impl DetailActivitySource {
+    fn read(bytes: &[u8], binding: &DetailBinding) -> Result<Self, Box<dyn Error>> {
+        let state: Self = serde_json::from_slice(bytes)?;
+        if binding.presentation() != BoundDetail::InstalledActivity
+            || binding.activity_capture_id.as_deref() != Some(state.capture_id.as_str())
+            || !activity_capture_id(&state.capture_id)
+            || state.schema_version != 1 || state.credentials_included || !state.approved_projection
+            || state.source != "independent_same_view_activity"
+            || state.scene != "library.detail.default" || state.locale != binding.locale
+            || state.appid != binding.appid || state.tab != "activity" || state.focus != "play"
+            || state.viewport != [1920, 1080] || state.friends.len() > DETAIL_FRIEND_LIMIT
+        {
+            return Err("Detail Activity source does not match the approved captured view".into());
+        }
+        for (index, friend) in state.friends.iter().enumerate() {
+            if friend.name.trim().is_empty() || friend.name.len() > DETAIL_FRIEND_NAME_BYTES
+                || friend.name.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+            {
+                return Err("invalid Detail Activity display label".into());
+            }
+            if let Some(path) = &friend.avatar {
+                let stem = format!("assets/detail-activity/{}/avatar-{index}", state.capture_id);
+                if path != &format!("{stem}.png") && path != &format!("{stem}.jpg") {
+                    return Err("Detail Activity avatar is not bound to the same captured row".into());
+                }
+            }
+        }
+        Ok(state)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DetailFriendCapture {
+    name: [u8; DETAIL_FRIEND_NAME_BYTES],
+    name_len: usize,
+    pub(crate) in_game_now: bool,
+    pub(crate) avatar_index: Option<usize>,
+}
+
+impl DetailFriendCapture {
+    pub(crate) fn name(&self) -> &str {
+        // Only a validated UTF-8 source fills this bounded buffer.
+        std::str::from_utf8(&self.name[..self.name_len]).expect("verified Activity display label")
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DetailActivityCapture {
+    pub(crate) friends: [Option<DetailFriendCapture>; DETAIL_FRIEND_LIMIT],
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FixturePresentation {
     pub(crate) home_focus: Option<usize>,
@@ -278,6 +369,7 @@ pub(crate) struct FixturePresentation {
     pub(crate) library_focus_art: Option<crate::library_capture::FocusArt>,
     pub(crate) detail: Option<BoundDetail>,
     pub(crate) detail_has_blur: bool,
+    pub(crate) detail_activity: Option<DetailActivityCapture>,
 }
 
 impl BindingFile {
@@ -589,11 +681,31 @@ impl FixtureSet {
         }
         let mut presentation = FixturePresentation::default();
         let mut missing_sources = Vec::new();
+        let mut detail_activity_source = None;
+        if bindings.is_none() && manifest.detail_activity_state.is_some() {
+            return Err("Detail Activity source requires a captured scene binding".into());
+        }
         if let Some((scenes, focused)) = &bindings {
             presentation.home_focus = Some(*focused);
             presentation.detail = Some(scenes.detail.presentation());
-            if presentation.detail == Some(BoundDetail::InstalledActivity) {
-                missing_sources.push("library.detail.default: independent same-view Activity/friends, playtime, family-library and compatibility state not staged; lower content and true footer composition unverified".into());
+            match (&manifest.detail_activity_state, &scenes.detail.activity_capture_id) {
+                (Some(path), Some(capture_id)) => {
+                    if !activity_capture_id(capture_id)
+                        || path != &format!("assets/detail-activity/{capture_id}/state.json")
+                    {
+                        return Err("Detail Activity source path is not bound to the capture identity".into());
+                    }
+                    detail_activity_source = Some(DetailActivitySource::read(
+                        &get(path, "detail_activity_state", 16 * 1024)?, &scenes.detail,
+                    )?);
+                    missing_sources.push("library.detail.default: independent same-view Activity friends staged; other activity, playtime, family-library and compatibility state not staged; true footer composition unverified".into());
+                }
+                (None, None) => {
+                    if presentation.detail == Some(BoundDetail::InstalledActivity) {
+                        missing_sources.push("library.detail.default: independent same-view Activity/friends, playtime, family-library and compatibility state not staged; lower content and true footer composition unverified".into());
+                    }
+                }
+                _ => return Err("Detail Activity requires both independent capture identity and manifested data".into()),
             }
             if crate::library_capture::matches_grid(&scenes.grid.locale, &scenes.grid.grid_appids) {
                 let state = match manifest.library_grid_state.as_deref() {
@@ -689,6 +801,31 @@ impl FixtureSet {
                     capsule: capsule_index, glow: capsule_index + 1,
                 });
             }
+        }
+
+        // After the fixed art slots (including optional blur/library/Home
+        // artwork), append only the explicitly supplied, digest-checked avatars.
+        if let Some(source) = detail_activity_source {
+            let mut friends = [None; DETAIL_FRIEND_LIMIT];
+            for (index, row) in source.friends.into_iter().enumerate() {
+                let avatar_index = if let Some(path) = row.avatar {
+                    let avatar = FixtureTexture::from_art(
+                        &get(&path, "detail_activity_avatar", 2 * 1024 * 1024)?, &path,
+                    )?;
+                    let [w, h] = avatar.size();
+                    if w == 0 || h == 0 || w > 512 || h > 512 {
+                        return Err("Detail Activity avatar exceeds captured row art bounds".into());
+                    }
+                    let index = art.len();
+                    art.push(avatar);
+                    Some(index)
+                } else { None };
+                let mut name = [0; DETAIL_FRIEND_NAME_BYTES];
+                let name_len = row.name.len();
+                name[..name_len].copy_from_slice(row.name.as_bytes());
+                friends[index] = Some(DetailFriendCapture { name, name_len, in_game_now: row.in_game_now, avatar_index });
+            }
+            presentation.detail_activity = Some(DetailActivityCapture { friends });
         }
 
         let (font_path, index) = if entries.contains_key("fonts/NotoSansCJK-Regular.ttc") {
@@ -994,11 +1131,61 @@ mod tests {
 
     #[test]
     fn bound_detail_keeps_unknown_game_in_artwork_only_mode() {
-        let detail = |appid| DetailBinding { locale: "zh-CN".into(), appid };
+        let detail = |appid| DetailBinding { locale: "zh-CN".into(), appid, activity_capture_id: None };
         assert_eq!(detail(553420).presentation(), BoundDetail::InstalledActivity);
         assert_eq!(detail(33).presentation(), BoundDetail::ArtworkOnly);
-        let other_locale = DetailBinding { locale: "en-US".into(), appid: 553420 };
+        let other_locale = DetailBinding { locale: "en-US".into(), appid: 553420, activity_capture_id: None };
         assert_eq!(other_locale.presentation(), BoundDetail::ArtworkOnly);
+    }
+
+    #[test]
+    fn detail_activity_admits_only_independent_exact_view_and_explicit_rows() {
+        let capture = "a".repeat(64);
+        let binding = DetailBinding { locale: "zh-CN".into(), appid: 553420,
+            activity_capture_id: Some(capture.clone()) };
+        let sample = serde_json::json!({
+            "schema_version": 1, "source": "independent_same_view_activity",
+            "credentials_included": false, "approved_projection": true,
+            "capture_id": capture, "scene": "library.detail.default",
+            "locale": "zh-CN", "appid": 553420, "tab": "activity", "focus": "play",
+            "viewport": [1920,1080], "friends": []
+        });
+        let read = |state: &serde_json::Value| DetailActivitySource::read(
+            &serde_json::to_vec(state).unwrap(), &binding);
+        assert!(read(&sample).unwrap().friends.is_empty(), "verified empty never invents rows");
+        // Unit marker only, never exported to a visual comparison fixture.
+        let mut supplied = sample.clone();
+        supplied["friends"] = serde_json::json!([{"name":"unit_marker","in_game_now":true,
+            "avatar":format!("assets/detail-activity/{}/avatar-0.png", capture)}]);
+        assert_eq!(read(&supplied).unwrap().friends.len(), 1);
+        for (field, bad) in [
+            ("appid", serde_json::json!(33)),
+            ("locale", serde_json::json!("en-US")),
+            ("tab", serde_json::json!("community")),
+            ("focus", serde_json::json!("gear")),
+            ("capture_id", serde_json::json!("b".repeat(64))),
+            ("source", serde_json::json!("golden_ocr")),
+            ("approved_projection", serde_json::json!(false)),
+            ("credentials_included", serde_json::json!(true)),
+            ("viewport", serde_json::json!([1280,720])),
+        ] {
+            let mut changed = sample.clone();
+            changed[field] = bad;
+            assert!(read(&changed).is_err(), "reject mismatching {field}");
+        }
+        let mut changed = supplied.clone();
+        changed["friends"][0]["avatar"] = serde_json::json!("assets/avatars/generic.png");
+        assert!(read(&changed).is_err());
+        let mut changed = supplied.clone();
+        changed["friends"][0]["name"] = serde_json::json!(" ");
+        assert!(read(&changed).is_err());
+        let mut changed = supplied.clone();
+        changed["friends"][0]["account_id"] = serde_json::json!("forbidden");
+        assert!(read(&changed).is_err());
+        let mut changed = supplied;
+        let rows = vec![changed["friends"][0].clone(); DETAIL_FRIEND_LIMIT+1];
+        changed["friends"] = serde_json::json!(rows);
+        assert!(read(&changed).is_err());
     }
 
     #[test]
