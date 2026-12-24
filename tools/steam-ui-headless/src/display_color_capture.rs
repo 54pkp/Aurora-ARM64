@@ -3,8 +3,12 @@
 //! interaction is represented. Only intrinsic structural geometry is read.
 
 use super::{paint, w};
-use crate::steam_skin::SpPalette;
-use egui::{Align2, CornerRadius, Painter, Rect, pos2, vec2};
+use crate::steam_skin::{SpPalette, SpTypography};
+use egui::{
+    Align2, CornerRadius, FontFamily, FontId, Painter, Rect, pos2,
+    text::{LayoutJob, TextFormat},
+    vec2,
+};
 use i18n::{Lang, tr_for_language};
 use serde::Deserialize;
 use std::{fs::File, io::Read, path::Path};
@@ -15,6 +19,7 @@ const ENTRY_KEY: &str = "Adjust Display Colors";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DisplayColorCapture {
+    viewport_extent: f32,
     title_height: f32,
     before_heights: [f32; 2],
     card_height: f32,
@@ -270,6 +275,7 @@ impl DisplayColorCapture {
         // Only intrinsic sizes survive; absolute measured x/y and all text
         // fields are discarded. TC-3 flow lays out the narrow ROI anew.
         Ok(Self {
+            viewport_extent: panel.right(),
             title_height: title.height(),
             before_heights: [before[0].height(), before[1].height()],
             card_height: card.height(),
@@ -319,7 +325,12 @@ impl DisplayColorCapture {
     }
 
     pub(crate) fn paint(self, p: &Painter, screen: Rect, lang: Lang) {
-        let f = self.flow(screen);
+        // The measured CSS viewport can extend fractionally past the logical
+        // raster bounds (rounded sidecar dimensions / physical DPR). CSS flow
+        // uses the captured full-pane extent; rasterization clips once.
+        let layout_screen =
+            Rect::from_min_size(screen.min, vec2(self.viewport_extent, screen.height()));
+        let f = self.flow(layout_screen);
         let p = p.with_clip_rect(screen);
         p.rect_filled(f.rail, CornerRadius::ZERO, SpPalette::PROPERTIES_NAV_BG);
         p.rect_filled(f.pane, CornerRadius::ZERO, SpPalette::PROPERTIES_CONTENT_BG);
@@ -340,16 +351,49 @@ impl DisplayColorCapture {
             CornerRadius::same(2),
             SpPalette::SURFACE_TRANSLUCENT_15,
         );
-        paint::line(
-            &p,
-            f.button.center(),
-            Align2::CENTER_CENTER,
-            tr_for_language(lang, ENTRY_KEY),
-            w::font(16.0),
-            SpPalette::HIGH_EMPHASIS,
-            (f.button.width() - 20.0).max(1.0),
-        );
+        paint_button_caption(&p, f.button, lang);
     }
+}
+
+/// Browser's measured grayscale coverage, not egui's default dark-theme
+/// 2c-c^2 contrast transfer. Restricted to this isolated parent-entry scene;
+/// all existing frozen scenes retain their previous atlas policy.
+pub(crate) fn configure_caption_context(ctx: &egui::Context) {
+    ctx.global_style_mut(|style| {
+        style.visuals.text_options.color_transfer_function =
+            egui::epaint::FontColorTransferFunction::Off;
+    });
+}
+
+fn paint_button_caption(p: &Painter, button: Rect, lang: Lang) {
+    // DialogButton Secondary CSS: 16px regular, line-height 20px,
+    // padding 10px 24px, center, #dcdedf. Use the actual CJK face metrics
+    // for Han, not the proportional family's Latin primary baseline.
+    let font = if lang == Lang::SimplifiedChinese {
+        FontId::new(
+            SpTypography::FIELD_LABEL,
+            FontFamily::Name("fixture-cjk".into()),
+        )
+    } else {
+        w::font(SpTypography::FIELD_LABEL)
+    };
+    let ink = SpPalette::FIELD_LABEL;
+    let content = Rect::from_min_max(button.min + vec2(24.0, 10.0), button.max - vec2(24.0, 10.0));
+    let mut job = LayoutJob::default();
+    job.append(
+        tr_for_language(lang, ENTRY_KEY),
+        0.0,
+        TextFormat {
+            font_id: font,
+            color: ink,
+            line_height: Some(20.0),
+            ..Default::default()
+        },
+    );
+    job.wrap.max_rows = 1;
+    let galley = p.layout_job(job);
+    let text = Align2::CENTER_CENTER.anchor_size(content.center(), galley.size());
+    p.with_clip_rect(button).galley(text.min, galley, ink);
 }
 
 #[cfg(test)]
@@ -455,6 +499,7 @@ mod tests {
         let cap = parse(layout(), state()).unwrap();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.5, 761.5));
         let ctx = egui::Context::default();
+        configure_caption_context(&ctx);
         ctx.set_fonts(crate::scene::fixture_fonts(false, None));
         let mut out = ctx.run_ui(
             egui::RawInput {
@@ -473,6 +518,33 @@ mod tests {
             })
             .collect();
         assert_eq!(labels, ["Display", "Adjust Display Colors"]);
+        let button = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Adjust Display Colors" => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        let fmt = &button.galley.job.sections[0].format;
+        assert_eq!(fmt.color, SpPalette::FIELD_LABEL);
+        assert_eq!(fmt.font_id.size, 16.0);
+        assert_eq!(fmt.line_height, Some(20.0));
+        assert_eq!(
+            ctx.global_style()
+                .visuals
+                .text_options
+                .color_transfer_function,
+            egui::epaint::FontColorTransferFunction::Off
+        );
+        assert_ne!(
+            egui::Context::default()
+                .global_style()
+                .visuals
+                .text_options
+                .color_transfer_function,
+            egui::epaint::FontColorTransferFunction::Off
+        );
         assert_eq!(
             tr_for_language(Lang::SimplifiedChinese, ENTRY_KEY),
             "\u{8c03}\u{6574}\u{663e}\u{793a}\u{5668}\u{989c}\u{8272}"
