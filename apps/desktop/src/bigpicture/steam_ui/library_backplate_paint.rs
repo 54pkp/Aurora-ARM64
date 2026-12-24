@@ -9,7 +9,6 @@ use glyphs::{GlyphStyle, SteamGlyph};
 use egui::{
     Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Mesh, Painter,
     Pos2, Rect, Stroke, StrokeKind, TextureId, Vec2, pos2, vec2,
-    epaint::Shadow,
     text::{LayoutJob, TextFormat},
 };
 
@@ -246,12 +245,17 @@ pub(crate) fn paint_recent_heading(p: &Painter, origin: Pos2, s: f32, label: &st
 pub(crate) fn paint_recent_backplate(p: &Painter, screen: Rect, unit: f32, tab_wash: bool) {
     const N: u32 = 32;
     let mut mesh = Mesh::default();
+    // SteamUI's Library backdrop container carries `padding-top: 40px`
+    // (`height = viewport + 40 CSS`, i.e. 801.5 CSS on 1080p@1.42x), anchoring
+    // the 100% radial stop 40 CSS px below the viewport bottom.
+    let grad_h = (screen.height() + 40.0 * unit).max(1.0);
     for row in 0..=N {
         for col in 0..=N {
             let u = col as f32 / N as f32;
-            let v = row as f32 / N as f32;
+            let v_screen = row as f32 / N as f32;
+            let v = (screen.height() * v_screen) / grad_h;
             let t = (u / 1.5542).hypot(v).min(1.0);
-            mesh.colored_vertex(screen.min + vec2(screen.width() * u, screen.height() * v),
+            mesh.colored_vertex(screen.min + vec2(screen.width() * u, screen.height() * v_screen),
                 w::mix(SpPalette::GREYNEUTRAL_1, SpPalette::GREYNEUTRAL_2, t));
             if row < N && col < N {
                 let a = row * (N + 1) + col;
@@ -262,13 +266,97 @@ pub(crate) fn paint_recent_backplate(p: &Painter, screen: Rect, unit: f32, tab_w
     }
     p.add(mesh);
     if tab_wash {
-        // Header and tab washes abut at y=40; the 4/8 CSS shadow
-        // fades below y=98 instead of darkening the full scrolling body.
+        // Header and tab washes abut at y=40; below y=98 BasicUI paints only
+        // the Gaussian `box-shadow: 0px 4px 8px rgba(0,0,0,.5)` tail rather
+        // than a linear 50% ramp.
         let cover = Rect::from_min_size(screen.min, vec2(screen.width(), 98.0 * unit));
         p.rect_filled(cover, 0, Color32::from_black_alpha(128));
-        let fade = Rect::from_min_size(cover.left_bottom(), vec2(screen.width(), 9.0 * unit));
-        w::gradient(p, fade, Color32::from_black_alpha(128), Color32::TRANSPARENT, false);
+        let mid_h = 5.5 * unit;
+        let tail_h = 7.5 * unit;
+        let band1 = Rect::from_min_size(cover.left_bottom(), vec2(screen.width(), mid_h));
+        let band2 = Rect::from_min_size(band1.left_bottom(), vec2(screen.width(), tail_h));
+        w::gradient(p, band1, Color32::from_black_alpha(96), Color32::from_black_alpha(34), false);
+        w::gradient(p, band2, Color32::from_black_alpha(34), Color32::TRANSPARENT, false);
     }
+}
+
+/// Rational approximation to `erfc(x)` (Abramowitz & Stegun 7.1.26, max err < 1.5e-7).
+fn erfc_approx(x: f32) -> f32 {
+    let z = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * z);
+    let poly = t
+        * (0.254829592
+            + t * (-0.284496736
+                + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    let r = poly * (-z * z).exp();
+    if x >= 0.0 { r } else { 2.0 - r }
+}
+
+/// Analytical 2D separable Gaussian `box-shadow: 0px 16px 24px 0px rgba(0,0,0,.5)`
+/// scaled by the focused compositor `1 / 0.95` transform.
+fn paint_focused_card_shadow(p: &Painter, card: Rect, unit: f32) {
+    const FOCUS_SCALE: f32 = 1.0 / 0.95;
+    let offset_y = 16.0 * FOCUS_SCALE * unit;
+    let sigma = (11.5 * FOCUS_SCALE * unit).max(1.0);
+    let inv_s_sqrt2 = 1.0 / (sigma * std::f32::consts::SQRT_2);
+    let shifted = card.translate(vec2(0.0, offset_y));
+    let spread = 2.6 * sigma;
+    let xs = [
+        shifted.left() - spread,
+        shifted.left() - 1.6 * sigma,
+        shifted.left() - 0.8 * sigma,
+        shifted.left(),
+        shifted.left() + 0.8 * sigma,
+        shifted.left() + 1.8 * sigma,
+        shifted.right() - 1.8 * sigma,
+        shifted.right() - 0.8 * sigma,
+        shifted.right(),
+        shifted.right() + 0.8 * sigma,
+        shifted.right() + 1.6 * sigma,
+        shifted.right() + spread,
+    ];
+    let ys = [
+        shifted.top() - spread,
+        shifted.top() - 1.2 * sigma,
+        shifted.top(),
+        shifted.top() + 1.8 * sigma,
+        shifted.bottom() - 2.2 * sigma,
+        shifted.bottom() - 1.2 * sigma,
+        shifted.bottom() - 0.5 * sigma,
+        shifted.bottom(),
+        shifted.bottom() + 0.5 * sigma,
+        shifted.bottom() + 1.0 * sigma,
+        shifted.bottom() + 1.7 * sigma,
+        shifted.bottom() + spread,
+    ];
+    let box_cdf = |pos: f32, lo: f32, hi: f32| -> f32 {
+        (0.5 * erfc_approx((lo - pos) * inv_s_sqrt2)
+            - 0.5 * erfc_approx((hi - pos) * inv_s_sqrt2))
+            .clamp(0.0, 1.0)
+    };
+    let mut mesh = Mesh::default();
+    let nx = xs.len() as u32;
+    for (row, &y) in ys.iter().enumerate() {
+        let fy = box_cdf(y, shifted.top(), shifted.bottom());
+        for (col, &x) in xs.iter().enumerate() {
+            let fx = box_cdf(x, shifted.left(), shifted.right());
+            let edge_zero = row == 0 || row + 1 == ys.len() || col == 0 || col + 1 == xs.len();
+            let alpha = if edge_zero {
+                0
+            } else {
+                (0.50 * fx * fy * 255.0).round().clamp(0.0, 255.0) as u8
+            };
+            mesh.colored_vertex(pos2(x, y), Color32::from_black_alpha(alpha));
+        }
+    }
+    for row in 0..(ys.len() as u32 - 1) {
+        for col in 0..(nx - 1) {
+            let a = row * nx + col;
+            mesh.add_triangle(a, a + 1, a + nx + 1);
+            mesh.add_triangle(a, a + nx + 1, a + nx);
+        }
+    }
+    p.add(mesh);
 }
 
 pub(crate) fn paint_recent_card_art(
@@ -279,13 +367,7 @@ pub(crate) fn paint_recent_card_art(
         // painted beneath the focused portrait and above its ambient glow.
         let promoted = super::library_material_paint::focused_compositor_rect(shown, p.pixels_per_point());
         let unit = (promoted.width() / 181.0).clamp(0.25, 4.0);
-        let drop = Shadow {
-            offset: [0, (16.0 * unit).round().clamp(-127.0, 127.0) as i8],
-            blur: (24.0 * unit).round().clamp(1.0, 255.0) as u8,
-            spread: 0,
-            color: Color32::from_black_alpha(128),
-        };
-        p.add(drop.as_shape(promoted, CornerRadius::ZERO));
+        paint_focused_card_shadow(p, promoted, unit);
     }
     let sized = egui::load::SizedTexture::new(texture, vec2(w as f32, h as f32));
     if super::library_material_paint::paint_portrait(p, shown, sized, p.pixels_per_point(), focused)
@@ -336,9 +418,13 @@ fn paint_pill_backdrop_blur(p: &Painter, shell: Rect, card: Rect, texture: Textu
     }
     let uc = ((shell.center().x - card.left()) / card.width()).clamp(0.0, 1.0);
     let vc = ((shell.center().y - card.top()) / card.height()).clamp(0.0, 1.0);
-    const COORDS: [f32; 4] = [0.15, 0.40, 0.65, 0.90];
-    const SIGMA_U: f32 = 0.30;
-    const SIGMA_V: f32 = 0.20;
+    // True CSS `backdrop-filter: blur(100px)` kernel across a 181x271.5 CSS
+    // capsule (`sigma_u = 100/181`, `sigma_v = 100/271.5`). De-tint by `214/255`
+    // because `backdrop.texture` already carries the settled `::after` sheen
+    // while Chromium blurs the raw artwork beneath `::after`.
+    const COORDS: [f32; 4] = [0.08, 0.36, 0.64, 0.92];
+    const SIGMA_U: f32 = 100.0 / 181.0;
+    const SIGMA_V: f32 = 100.0 / 271.5;
     let mut taps = [(Pos2::ZERO, 0.0_f32); 16];
     let mut idx = 0;
     for v in COORDS {
@@ -360,7 +446,8 @@ fn paint_pill_backdrop_blur(p: &Painter, shell: Rect, card: Rect, texture: Textu
     for (uv, w) in taps {
         cum_w += w;
         let alpha = ((w / cum_w) * 255.0).round().clamp(1.0, 255.0) as u8;
-        let color = Color32::from_white_alpha(alpha);
+        let pre = (236.0 * f32::from(alpha) / 255.0).round().clamp(0.0, f32::from(alpha)) as u8;
+        let color = Color32::from_rgba_premultiplied(pre, pre, pre, alpha);
         let base = mesh.vertices.len() as u32;
         mesh.vertices.push(egui::epaint::Vertex { pos: center, uv, color });
         for &pt in &ring {
@@ -399,8 +486,8 @@ fn paint_recent_focus_rim(p: &Painter, shown: Rect, unit: f32, ring: SteamFocusR
     let width = snap_outline(ring.outline_width_px * unit);
     if dpr.is_finite() && (dpr - 1.0).abs() > 0.01 {
         let center_rect = shown.expand(offset + 0.5 * width);
-        let fringe_alpha = (ring.outline_alpha * 0.52 * 255.0).round().clamp(0.0, 255.0) as u8;
-        let core_alpha = (ring.outline_alpha * 0.55 * 255.0).round().clamp(0.0, 255.0) as u8;
+        let fringe_alpha = (ring.outline_alpha * 0.48 * 255.0).round().clamp(0.0, 255.0) as u8;
+        let core_alpha = (ring.outline_alpha * 0.52 * 255.0).round().clamp(0.0, 255.0) as u8;
         p.rect_stroke(
             center_rect,
             0,
@@ -432,7 +519,12 @@ fn tracked_layout(p: &Painter, label: &str, font: FontId, tracking: f32, ink: Co
     let has_non_ascii = label.chars().any(|c| !c.is_ascii());
     if has_ascii && has_non_ascii {
         let s = (font.size / 12.0).max(0.5);
-        let latin_font = FontId::new(font.size * 0.94, font.family.clone());
+        let latin_family = if matches!(&font.family, FontFamily::Name(n) if n.as_ref() == "bold") {
+            FontFamily::Name("semibold".into())
+        } else {
+            font.family.clone()
+        };
+        let latin_font = FontId::new(font.size * 0.94, latin_family);
         let mut start = 0;
         let mut is_latin = label.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
         for (idx, ch) in label.char_indices() {
@@ -517,7 +609,7 @@ fn paint_tracked_text(
         if probe.size().x > bounds.width() && eff_tracking > 0.0 && chars > 1 {
             eff_tracking = (eff_tracking - (probe.size().x - bounds.width()) / (chars - 1) as f32).max(0.0);
         }
-        let latin_font = FontId::new(font.size * 0.94, font.family.clone());
+        let latin_font = FontId::new(font.size * 0.94, FontFamily::Name("semibold".into()));
         let cjk_row_h = clipped.layout_no_wrap(label.to_owned(), font.clone(), ink).size().y;
         let base_y = bounds.center().y - cjk_row_h * 0.5 - baseline_lift;
         let mut cursor_x = bounds.left();
@@ -640,21 +732,57 @@ pub(crate) fn paint_library_footer_glass(p: &Painter, bar: Rect, sample_backdrop
     p.add(edge);
 }
 
-// BasicUI focus sheen (`WYgDg9NyCcMIVuMyZ_NBC::after`) settles at
-// `background-size: 300% 100%; background-position: -180% 0%; opacity: .8;`
-// with a `-45deg` white overlay band: the top-left corner sits on the 35%
-// shoulder (`0.35 * 0.8 = 0.28`), fading smoothly across `u + v <= 0.65` into
-// the `0.2 * 0.8 = 0.16` tail across the rest of the capsule. Pure analytical
-// overlay, zero fake art.
+// Exact BasicUI focus sheen (`sp.css` `.BasicUI .WYgDg9NyCcMIVuMyZ_NBC::after`):
+// `background: linear-gradient(-45deg, rgba(255,255,255,.2) 30%, rgba(255,255,255,.3) 36%,
+//  #aaa 49%, #ccc 51%, rgba(255,255,255,.3) 64%, rgba(255,255,255,.2) 70%);`
+// `background-size: 300% 100%; background-position: -180% 0%; opacity: .8; mix-blend-mode: overlay;`
+// Pure W3C analytical overlay on 2:3 portrait box, zero fake art.
 fn settled_sheen_at(p: Color32, u: f64, v: f64) -> Color32 {
-    let diag = (1.0 - (u + v) / 0.65).clamp(0.0, 1.0);
-    let weight = 0.16 + 0.12 * diag;
+    const W_IMG: f64 = 3.0;
+    const H_IMG: f64 = 1.5;
+    // CSS background-position: -180% 0% => img_left = (1 - 3) * (-1.8) = +3.6 => ix = (u - 3.6) mod 3 = (u + 2.4) mod 3
+    let ix = (u + 2.4).rem_euclid(W_IMG);
+    let iy = v * H_IMG;
+    let t = ((W_IMG - ix + H_IMG - iy) / (W_IMG + H_IMG)).clamp(0.0, 1.0);
+    // CSS premultiplied sRGB stop interpolation: (t, premul_rgb_norm, alpha)
+    const STOPS: [(f64, f64, f64); 8] = [
+        (0.00, 51.0 / 255.0, 0.2),
+        (0.30, 51.0 / 255.0, 0.2),
+        (0.36, 76.5 / 255.0, 0.3),
+        (0.49, 170.0 / 255.0, 1.0),
+        (0.51, 204.0 / 255.0, 1.0),
+        (0.64, 76.5 / 255.0, 0.3),
+        (0.70, 51.0 / 255.0, 0.2),
+        (1.00, 51.0 / 255.0, 0.2),
+    ];
+    let (mut p_s, mut a_s) = (STOPS[0].1, STOPS[0].2);
+    for pair in STOPS.windows(2) {
+        let (t0, p0, a0) = pair[0];
+        let (t1, p1, a1) = pair[1];
+        if t >= t0 && t <= t1 {
+            let f = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
+            p_s = p0 + (p1 - p0) * f;
+            a_s = a0 + (a1 - a0) * f;
+            break;
+        }
+    }
+    let c_s = if a_s > 1e-6 { (p_s / a_s).clamp(0.0, 1.0) } else { 0.0 };
+    let a_eff = a_s * 0.8;
     let alpha = f64::from(p.a());
-    let lift = |val: u8| {
-        let val = f64::from(val);
-        ((1.0 - weight) * val + weight * (val * 2.0).min(alpha)).round() as u8
+    if alpha <= 0.0 {
+        return p;
+    }
+    let blend = |val: u8| {
+        let cb = (f64::from(val) / alpha).clamp(0.0, 1.0);
+        let ov = if cb <= 0.5 {
+            2.0 * cb * c_s
+        } else {
+            1.0 - 2.0 * (1.0 - cb) * (1.0 - c_s)
+        };
+        let out = (1.0 - a_eff) * cb + a_eff * ov;
+        (out * alpha).round().clamp(0.0, alpha) as u8
     };
-    Color32::from_rgba_premultiplied(lift(p.r()), lift(p.g()), lift(p.b()), p.a())
+    Color32::from_rgba_premultiplied(blend(p.r()), blend(p.g()), blend(p.b()), p.a())
 }
 
 // `filter: blur(50px)` executes in local element coordinates before
@@ -1060,16 +1188,23 @@ pub(crate) fn paint_recent_card_decorations(p: &Painter, card: Rect, unit: f32, 
         if let Some(backdrop) = backdrop {
             paint_pill_backdrop_blur(p, shell, backdrop.card, backdrop.texture);
         }
-        p.rect_filled(shell, (shell.height() / 2.).round() as u8, Color32::from_black_alpha(179));
         let dpr = p.pixels_per_point();
-        let aa_pad = if dpr.is_finite() && dpr > 0.0 { 0.32 / dpr } else { 0.0 };
+        let radius = (shell.height() / 2.).round() as u8;
+        if dpr.is_finite() && (dpr - 1.0).abs() > 0.01 && shell.height() > 4.0 / dpr {
+            // Compositor-scaled pill edge feather: combined interior alpha matches `rgba(0,0,0,0.7)` (179/255).
+            p.rect_filled(shell.expand(0.55 / dpr), radius, Color32::from_black_alpha(78));
+            p.rect_filled(shell.shrink(0.45 / dpr), radius, Color32::from_black_alpha(145));
+        } else {
+            p.rect_filled(shell, radius, Color32::from_black_alpha(179));
+        }
+        let aa_pad = if dpr.is_finite() && dpr > 0.0 { 0.55 / dpr } else { 0.0 };
         let paint_aa_badge = |build: fn(Rect) -> Mesh, icon: Rect, base_color: Color32, u: f64| {
             // BasicUI's `::after` focus sheen overlays the entire focused card
-            // including its badge icons (settled 0.16 overlay tail at bottom-right).
+            // including its badge icons.
             let tinted = settled_sheen_at(base_color, u, 0.92);
             if aa_pad > 0.0 && icon.width() > 4.0 * aa_pad && icon.height() > 4.0 * aa_pad {
                 let mut outer = build(icon.expand(aa_pad));
-                let fringe = Color32::from_rgba_unmultiplied(tinted.r(), tinted.g(), tinted.b(), 112);
+                let fringe = Color32::from_rgba_unmultiplied(tinted.r(), tinted.g(), tinted.b(), 96);
                 for v in &mut outer.vertices { v.color = fringe; }
                 p.add(outer);
                 let mut core = build(icon.shrink(aa_pad * 0.85));
@@ -1155,7 +1290,8 @@ mod tests {
         assert!((art[2].calc_bounds().max - expected_promoted.max).length() < 0.001);
         assert!(art[2].vertices.iter().any(|v| v.color == Color32::WHITE));
         assert!(art[2].vertices.iter().all(|v| v.color == Color32::WHITE || v.color == Color32::TRANSPARENT));
-        assert!(art[0].vertices.iter().all(|v| v.color == Color32::from_gray(230)));
+        assert!(art[0].vertices.iter().any(|v| v.color == Color32::from_gray(230)));
+        assert!(art[0].vertices.iter().all(|v| v.color.r() == v.color.g() && v.color.g() == v.color.b() && v.color.r() <= v.color.a()));
     }
 
     #[test]
@@ -1383,9 +1519,14 @@ mod tests {
         let pixels = vec![Color32::from_rgb(100, 120, 140); 20 * 30];
         let (capsule, glow) = focus_surfaces([20, 30], &pixels).unwrap();
         assert_eq!(capsule.size, [20, 30]);
-        // Top-left corner carries the settled -45deg 0.24 shoulder while the
-        // bottom-right settles on the 0.16 overlay stop.
-        assert!(capsule.pixels[0].r() > capsule.pixels[29 * 20 + 19].r());
+        // Exact `sp.css` `-45deg` `300% 100%` `-180% 0%` sheen elevates both
+        // diagonal shoulders (top-left & bottom-right) above the 0.16 tail at
+        // top-right and bottom-left while strictly brightening every pixel.
+        let tl = capsule.pixels[0].r();
+        let tr = capsule.pixels[19].r();
+        let bl = capsule.pixels[29 * 20].r();
+        let br = capsule.pixels[29 * 20 + 19].r();
+        assert!(tl > tr && tl > bl && br > tr && br > bl, "tl={tl} tr={tr} bl={bl} br={br}");
         assert!(capsule.pixels.iter().all(|px| px.r() >= 100 && px.a() == 255));
         // Glow stays premultiplied, peaks in the center, and fades cleanly to 0 at edges.
         let [gw, gh] = glow.size;

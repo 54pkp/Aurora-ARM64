@@ -125,19 +125,63 @@ pub(super) fn paint_portrait(
     }
     let raster = if focused { focused_compositor_rect(card, dpr) } else { snap_resting_raster(card, dpr) };
     let tint = if focused { Color32::WHITE } else { Color32::from_gray(230) };
+    // Standard mip-1 box-filtered minification when downscaling >= 2:1 (e.g.
+    // 600x900 `capsule_2x` into a 244x366 physical cell): 3x3 multi-tap mesh
+    // eliminates >2x Nyquist aliasing identically in live GPU and CPU renders.
+    if !focused && dpr.is_finite() && dpr > 0.0 {
+        let src_w = size.x * uv.width();
+        let src_h = size.y * uv.height();
+        let dst_w = raster.width() * dpr;
+        let dst_h = raster.height() * dpr;
+        if (src_w >= 2.0 * dst_w || src_h >= 2.0 * dst_h) && dst_w >= 8.0 && dst_h >= 8.0 {
+            // Translate quad geometry by sub-pixel offsets inside a clip to
+            // `raster` while keeping every vertex UV strictly inside `uv`
+            // (`[0, 1]`). Binomial 3x3 mip-1 kernel (`[1,2,1; 2,4,2; 1,2,1]/16`)
+            // ordered largest-weight first paints the unshifted `(0, 0)` center
+            // tap at full opacity so the 1px perimeter keeps complete coverage.
+            let step_x = 1.25 * raster.width() / src_w;
+            let step_y = 1.25 * raster.height() / src_h;
+            const TAPS: [(f32, f32, f32); 9] = [
+                (0.0, 0.0, 4.0),
+                (-1.0, 0.0, 2.0), (1.0, 0.0, 2.0), (0.0, -1.0, 2.0), (0.0, 1.0, 2.0),
+                (-1.0, -1.0, 1.0), (1.0, -1.0, 1.0), (-1.0, 1.0, 1.0), (1.0, 1.0, 1.0),
+            ];
+            let mut mesh = egui::Mesh::with_texture(texture.id);
+            let mut cum_w = 0.0_f32;
+            for (ox, oy, w) in TAPS {
+                cum_w += w;
+                let a_u8 = (255.0 * w / cum_w).round().clamp(1.0, 255.0) as u8;
+                let rgb = (230.0 * f32::from(a_u8) / 255.0).round().clamp(0.0, f32::from(a_u8)) as u8;
+                let color = Color32::from_rgba_premultiplied(rgb, rgb, rgb, a_u8);
+                let shifted = raster.translate(vec2(-ox * step_x, -oy * step_y));
+                let base = mesh.vertices.len() as u32;
+                mesh.vertices.push(egui::epaint::Vertex { pos: shifted.left_top(), uv: uv.left_top(), color });
+                mesh.vertices.push(egui::epaint::Vertex { pos: shifted.right_top(), uv: uv.right_top(), color });
+                mesh.vertices.push(egui::epaint::Vertex { pos: shifted.right_bottom(), uv: uv.right_bottom(), color });
+                mesh.vertices.push(egui::epaint::Vertex { pos: shifted.left_bottom(), uv: uv.left_bottom(), color });
+                mesh.add_triangle(base, base + 1, base + 2);
+                mesh.add_triangle(base, base + 2, base + 3);
+            }
+            let clipped = p.with_clip_rect(raster.intersect(p.clip_rect()));
+            clipped.add(mesh);
+            return true;
+        }
+    }
     p.image(texture.id, raster, uv, tint);
     true
 }
 
 /// Outer soft drop shadow (`box-shadow: 0 0 5px 0 rgba(0,0,0,0.6)`) painted
 /// strictly outside `rect` on all four sides (including upward over the bottom
-/// edge of the capsule art) with a two-band Gaussian-matched falloff.
+/// edge of the capsule art) with a three-band Gaussian-matched falloff
+/// (`0.30 * erfc(d / (2.5 * sqrt(2)))`).
 fn paint_date_outer_shadow(p: &Painter, rect: Rect, s: f32, focused: bool) {
-    let mid_spread = (2.1 * s).max(1.0);
-    let outer_spread = (5.2 * s).max(2.0);
-    // Resting cards carry CSS `filter: brightness(0.9)` over the composited tile.
-    let inner = Color32::from_black_alpha(if focused { 76 } else { 72 });
-    let mid = Color32::from_black_alpha(if focused { 28 } else { 26 });
+    let s1 = (1.7 * s).max(1.0);
+    let s2 = (3.5 * s).max(2.0);
+    let s3 = (5.6 * s).max(3.0);
+    let a0 = Color32::from_black_alpha(80);
+    let a1 = Color32::from_black_alpha(40);
+    let a2 = Color32::from_black_alpha(13);
     let band = |a: Pos2, b: Pos2, c: Pos2, d: Pos2, col0: Color32, col1: Color32| {
         let mut mesh = egui::Mesh::default();
         mesh.colored_vertex(a, col0);
@@ -152,37 +196,53 @@ fn paint_date_outer_shadow(p: &Painter, rect: Rect, s: f32, focused: bool) {
     let rb = rect.right_bottom();
     let lt = rect.left_top();
     let rt = rect.right_top();
-    // Top outer shadow (casts upward across the bottom 5 CSS px of resting
-    // capsules; focused date strips sit detached below the enlarged card).
-    if !focused {
-        let t1l = pos2(lt.x, lt.y - mid_spread);
-        let t1r = pos2(rt.x, rt.y - mid_spread);
-        let t2l = pos2(lt.x, lt.y - outer_spread);
-        let t2r = pos2(rt.x, rt.y - outer_spread);
-        band(lt, rt, t1r, t1l, inner, mid);
-        band(t1l, t1r, t2r, t2l, mid, Color32::TRANSPARENT);
-    }
+    // Top outer shadow (`box-shadow: 0 0 5px 0 rgba(0,0,0,0.6)` casts upward on
+    // flush resting capsules at full strength and softly behind detached
+    // focused strips underneath the card's `z-index: 12` stacking context).
+    let (ta0, ta1, ta2) = if focused {
+        (Color32::from_black_alpha(36), Color32::from_black_alpha(18), Color32::from_black_alpha(6))
+    } else {
+        (a0, a1, a2)
+    };
+    let t1l = pos2(lt.x, lt.y - s1);
+    let t1r = pos2(rt.x, rt.y - s1);
+    let t2l = pos2(lt.x, lt.y - s2);
+    let t2r = pos2(rt.x, rt.y - s2);
+    let t3l = pos2(lt.x, lt.y - s3);
+    let t3r = pos2(rt.x, rt.y - s3);
+    band(lt, rt, t1r, t1l, ta0, ta1);
+    band(t1l, t1r, t2r, t2l, ta1, ta2);
+    band(t2l, t2r, t3r, t3l, ta2, Color32::TRANSPARENT);
     // Bottom outer shadow.
-    let b1l = pos2(lb.x, lb.y + mid_spread);
-    let b1r = pos2(rb.x, rb.y + mid_spread);
-    let b2l = pos2(lb.x, lb.y + outer_spread);
-    let b2r = pos2(rb.x, rb.y + outer_spread);
-    band(lb, rb, b1r, b1l, inner, mid);
-    band(b1l, b1r, b2r, b2l, mid, Color32::TRANSPARENT);
+    let b1l = pos2(lb.x, lb.y + s1);
+    let b1r = pos2(rb.x, rb.y + s1);
+    let b2l = pos2(lb.x, lb.y + s2);
+    let b2r = pos2(rb.x, rb.y + s2);
+    let b3l = pos2(lb.x, lb.y + s3);
+    let b3r = pos2(rb.x, rb.y + s3);
+    band(lb, rb, b1r, b1l, a0, a1);
+    band(b1l, b1r, b2r, b2l, a1, a2);
+    band(b2l, b2r, b3r, b3l, a2, Color32::TRANSPARENT);
     // Left outer shadow.
-    let l1t = pos2(lt.x - mid_spread, lt.y);
-    let l1b = pos2(lb.x - mid_spread, lb.y);
-    let l2t = pos2(lt.x - outer_spread, lt.y);
-    let l2b = pos2(lb.x - outer_spread, lb.y);
-    band(lt, lb, l1b, l1t, inner, mid);
-    band(l1t, l1b, l2b, l2t, mid, Color32::TRANSPARENT);
+    let l1t = pos2(lt.x - s1, lt.y);
+    let l1b = pos2(lb.x - s1, lb.y);
+    let l2t = pos2(lt.x - s2, lt.y);
+    let l2b = pos2(lb.x - s2, lb.y);
+    let l3t = pos2(lt.x - s3, lt.y);
+    let l3b = pos2(lb.x - s3, lb.y);
+    band(lt, lb, l1b, l1t, a0, a1);
+    band(l1t, l1b, l2b, l2t, a1, a2);
+    band(l2t, l2b, l3b, l3t, a2, Color32::TRANSPARENT);
     // Right outer shadow.
-    let r1t = pos2(rt.x + mid_spread, rt.y);
-    let r1b = pos2(rb.x + mid_spread, rb.y);
-    let r2t = pos2(rt.x + outer_spread, rt.y);
-    let r2b = pos2(rb.x + outer_spread, rb.y);
-    band(rt, rb, r1b, r1t, inner, mid);
-    band(r1t, r1b, r2b, r2t, mid, Color32::TRANSPARENT);
+    let r1t = pos2(rt.x + s1, rt.y);
+    let r1b = pos2(rb.x + s1, rb.y);
+    let r2t = pos2(rt.x + s2, rt.y);
+    let r2b = pos2(rb.x + s2, rb.y);
+    let r3t = pos2(rt.x + s3, rt.y);
+    let r3b = pos2(rb.x + s3, rb.y);
+    band(rt, rb, r1b, r1t, a0, a1);
+    band(r1t, r1b, r2b, r2t, a1, a2);
+    band(r2t, r2b, r3b, r3t, a2, Color32::TRANSPARENT);
 }
 
 /// The caller supplies actual date semantics. Missing data stays empty.
@@ -194,8 +254,20 @@ pub(super) fn paint_recent_date_face(
     if !rect.is_finite() || !rect.is_positive() || !s.is_finite() || s <= 0.0 { return; }
     let r = primitives::corner_radius(2.0 * s).sw;
     let rounding = CornerRadius { nw: 0, ne: 0, sw: r, se: r };
-    paint_date_outer_shadow(p, rect, s, focused);
-    p.rect_filled(rect, rounding, SpPalette::SURFACE_TRANSLUCENT_15);
+    let dpr = p.pixels_per_point();
+    // Focused date strips scale from a 24.0 CSS resting layer by `1 / 0.95`
+    // (`25.26 CSS` vs the 0.5-rounded `25.5 CSS` DOM box); trim the 0.24 CSS
+    // bottom rounding overhang at fractional DPR while keeping the top edge anchored.
+    let face_rect = if focused && dpr.is_finite() && (dpr - 1.0).abs() > 0.01 && rect.height() > 4.0 / dpr {
+        Rect::from_min_max(
+            rect.min,
+            pos2(rect.right(), rect.bottom() - (0.24 * s).max(0.75 / dpr)),
+        )
+    } else {
+        rect
+    };
+    paint_date_outer_shadow(p, face_rect, s, focused);
+    p.rect_filled(face_rect, rounding, SpPalette::SURFACE_TRANSLUCENT_15);
     if !focused {
         // BasicUI resting `filter: brightness(0.9)` attenuates the date strip
         // surface to match resting portrait luminance without altering the
@@ -280,8 +352,26 @@ mod tests {
             assert!(fills.contains(&SpPalette::SURFACE_TRANSLUCENT_15));
             assert_eq!(fills.contains(&Color32::from_black_alpha(20)), !focused);
             let shadow_meshes = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Mesh(_))).count();
-            let expected = if focused { 6 } else { 8 };
-            assert_eq!(shadow_meshes, expected, "outer shadow must paint 2-band exterior fades");
+            assert_eq!(shadow_meshes, 12, "outer shadow must paint 4-sided 3-band exterior fades");
+        }
+    }
+
+    #[test]
+    fn resting_portrait_uses_mip1_supersampling_only_at_2x_minification() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0));
+        let card = Rect::from_min_size(pos2(20.0, 20.0), vec2(172.0, 258.0));
+        let id = egui::TextureId::User(11);
+        for (src, expected_verts) in [(vec2(300.0, 450.0), 4), (vec2(600.0, 900.0), 36)] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                assert!(paint_resting_portrait(ui.painter(), card, egui::load::SizedTexture::new(id, src), 1.42));
+            });
+            out.textures_delta.clear();
+            let mesh = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Mesh(m) if m.texture_id == id => Some(m),
+                _ => None,
+            }).expect("portrait mesh");
+            assert_eq!(mesh.vertices.len(), expected_verts);
         }
     }
 }

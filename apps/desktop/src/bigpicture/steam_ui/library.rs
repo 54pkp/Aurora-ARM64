@@ -1311,15 +1311,15 @@ fn paint_library_section_header(p: &Painter, rect: Rect, label: &str, high_contr
     // mid-glyph; the divider starts after the shaped (possibly elided) text.
     let text = paint::line(&p, rect.left_center(), Align2::LEFT_CENTER, label,
         w::font(SpTypography::FIELD_LABEL * s), color, rect.width());
-    let start = text.right() + 12.0 * s;
+    let start = text.right() + 10.0 * s;
     if start < rect.right() {
         let thickness = entry.map_or(s.max(1.0), |u| 2.0*u);
         if high_contrast {
             p.line_segment([pos2(start, cy), pos2(rect.right(), cy)],
                 Stroke::new(thickness, SpPalette::FILTER_LINE));
         } else {
-            // The Recent group rule fades into the open gallery, unlike a
-            // hard divider across the row. Keep the label and its spacing.
+            // Match SteamOS `.AppGridSectionHeader` hairline rule (`recent_rule_mesh`)
+            // across all 7 Library tabs for seamless visual consistency.
             let rule = Rect::from_min_max(
                 pos2(start, cy - 0.5 * thickness),
                 pos2(rect.right(), cy + 0.5 * thickness),
@@ -1327,7 +1327,7 @@ fn paint_library_section_header(p: &Painter, rect: Rect, label: &str, high_contr
             primitives::sp_horizontal_gradient(
                 &p, rule, CornerRadius::ZERO,
                 if entry.is_some() { Color32::from_white_alpha(19) }
-                else { Color32::from_rgba_unmultiplied(187, 159, 165, 32) }, Color32::TRANSPARENT,
+                else { Color32::from_rgba_unmultiplied(126, 102, 102, 51) }, Color32::TRANSPARENT,
             );
         }
     }
