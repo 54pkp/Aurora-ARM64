@@ -9,7 +9,7 @@ use eframe::{
 use egui::{Context, Id, PaintCallbackInfo, Painter, Rect, ViewportId};
 use std::sync::{
     Arc, Mutex, OnceLock,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -33,22 +33,84 @@ enum Pass {
     Blitted,
 }
 
-fn qam_trace(pass: Pass, info: Option<([u32; 2], f32)>) {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TraceMode {
+    Off,
+    Branch,
+    SampleOnce,
+}
+
+fn trace_mode(value: Option<&std::ffi::OsStr>) -> TraceMode {
+    match value.and_then(std::ffi::OsStr::to_str) {
+        Some("1") => TraceMode::Branch,
+        Some("sample-once") => TraceMode::SampleOnce,
+        _ => TraceMode::Off,
+    }
+}
+
+fn qam_trace_mode() -> TraceMode {
+    static MODE: OnceLock<TraceMode> = OnceLock::new();
+    *MODE.get_or_init(|| trace_mode(std::env::var_os("AURORA_QAM_BACKDROP_TRACE").as_deref()))
+}
+
+fn qam_trace(pass: Pass, frame: u64, info: Option<([u32; 2], f32)>) {
     static SEEN: AtomicU32 = AtomicU32::new(0);
-    if !*ENABLED.get_or_init(|| {
-        std::env::var_os("AURORA_QAM_BACKDROP_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
-    }) {
+    if qam_trace_mode() == TraceMode::Off {
         return;
     }
     let bit = 1 << pass as u8;
     if SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
         if let Some((size, ppp)) = info {
-            eprintln!("aurora-qam-backdrop {pass:?} surface={size:?} ppp={ppp}");
+            eprintln!("aurora-qam-backdrop {pass:?} frame={frame} surface={size:?} ppp={ppp}");
         } else {
-            eprintln!("aurora-qam-backdrop {pass:?}");
+            eprintln!("aurora-qam-backdrop {pass:?} frame={frame}");
         }
     }
+}
+
+// Opt-in, once per process, on the *executed* settled launcher callback.
+// No screenshot is retained. The small, interior tile is a local diagnostic
+// witness, not the historical pixel-diff ROI or the final veiled frame.
+const PROBE_SIDE: i32 = 16;
+const PROBE_BYTES: usize = (PROBE_SIDE * PROBE_SIDE * 4) as usize;
+
+#[derive(Default)]
+struct FrameProbe {
+    tile: Option<[i32; 4]>,
+    before: Option<PixelProbe>,
+    after: Option<PixelProbe>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PixelProbe {
+    horizontal_rgb_delta: u32,
+    vertical_rgb_delta: u32,
+}
+
+fn claim_probe(mode: TraceMode, steady: bool, claimed: &AtomicBool) -> bool {
+    mode == TraceMode::SampleOnce && steady && !claimed.swap(true, Ordering::Relaxed)
+}
+
+fn probe_tile([x, y, w, h]: [i32; 4]) -> Option<[i32; 4]> {
+    (w >= PROBE_SIDE && h >= PROBE_SIDE).then(|| {
+        [x + (w - PROBE_SIDE) / 2, y + (h - PROBE_SIDE) / 2, PROBE_SIDE, PROBE_SIDE]
+    })
+}
+
+fn summarize_probe(rgba: &[u8; PROBE_BYTES]) -> PixelProbe {
+    let mut horizontal = 0;
+    let mut vertical = 0;
+    for (i, px) in rgba.chunks_exact(4).enumerate() {
+        let delta = |j| px[..3].iter().zip(&rgba[j..j + 3])
+            .map(|(&a, &b)| u32::from(a.abs_diff(b))).sum::<u32>();
+        if i % PROBE_SIDE as usize != 0 {
+            horizontal += delta((i - 1) * 4);
+        }
+        if i >= PROBE_SIDE as usize {
+            vertical += delta((i - PROBE_SIDE as usize) * 4);
+        }
+    }
+    PixelProbe { horizontal_rgb_delta: horizontal, vertical_rgb_delta: vertical }
 }
 
 #[derive(Clone, Copy)]
@@ -162,7 +224,7 @@ pub(crate) fn paint_power_backdrop(
 ) {
     shared::paint_power_backdrop(p, rect, picture_scale, extent, |blur| {
         active
-            .then(|| same_frame_callback(p, Surface::Power, blur))
+            .then(|| same_frame_callback(p, Surface::Power, blur, false))
             .flatten()
     });
 }
@@ -175,7 +237,7 @@ pub(crate) fn paint_notification_backdrop(
     extent: f32,
 ) {
     shared::paint_notification_backdrop(p, bounds, panel_left, scale, extent, |blur| {
-        same_frame_callback(p, Surface::Notification, blur)
+        same_frame_callback(p, Surface::Notification, blur, false)
     });
 }
 
@@ -187,7 +249,7 @@ pub(crate) fn paint_launcher_qam_underlay(
     extent: f32,
 ) {
     shared::paint_launcher_qam_underlay(p, bounds, panel_left, scale, extent, |blur| {
-        same_frame_callback(p, Surface::LauncherQam, blur)
+        same_frame_callback(p, Surface::LauncherQam, blur, extent >= 0.999)
     });
 }
 
@@ -195,11 +257,13 @@ fn same_frame_callback(
     p: &Painter,
     surface: Surface,
     blur: BackdropBlur,
+    settled: bool,
 ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
     let qam = surface.qam();
+    let frame = qam.then(|| p.ctx().cumulative_frame_nr());
     if p.ctx().viewport_id() != ViewportId::ROOT {
-        if qam {
-            qam_trace(Pass::NoRoot, None);
+        if let Some(frame) = frame {
+            qam_trace(Pass::NoRoot, frame, None);
         }
         return None;
     }
@@ -207,24 +271,36 @@ fn same_frame_callback(
         .ctx()
         .data(|d| d.get_temp::<State>(key(matches!(surface, Surface::Power))))
     else {
-        if qam {
-            qam_trace(Pass::NoGlow, None);
+        if let Some(frame) = frame {
+            qam_trace(Pass::NoGlow, frame, None);
         }
         return None;
     };
     Some(Arc::new(CallbackFn::new(move |info, painter| {
         let kernel = blur.kernel(info.pixels_per_point);
         let metrics = (info.screen_size_px, info.pixels_per_point);
+        static CLAIMED: AtomicBool = AtomicBool::new(false);
+        let mut probe = (qam && claim_probe(qam_trace_mode(), settled, &CLAIMED))
+            .then(FrameProbe::default);
+        let radius = kernel.as_ref().map(|kernel| kernel.radius);
         let pass = match (kernel, state.lock()) {
             (Some(kernel), Ok(mut state)) => {
                 // Glow is drawing this window right now, before the veil/panel.
-                unsafe { state.paint(painter.gl(), info, &kernel, qam) }
+                unsafe { state.paint(painter.gl(), info, &kernel, qam, probe.as_mut()) }
             }
             (None, _) => Pass::Kernel,
             (_, Err(_)) => Pass::Context,
         };
-        if qam {
-            qam_trace(pass, Some(metrics));
+        if let Some(frame) = frame {
+            qam_trace(pass, frame, Some(metrics));
+            if let Some(FrameProbe { tile, before, after }) = probe {
+                eprintln!(
+                    "aurora-qam-backdrop-evidence pid={} frame={frame} pass={pass:?} \
+                     surface={:?} ppp={} radius={radius:?} tile_gl={tile:?} \
+                     copied_underlay={before:?} blurred_pre_veil={after:?}",
+                    std::process::id(), metrics.0, metrics.1,
+                );
+            }
         }
     })))
 }
@@ -421,12 +497,77 @@ impl Resources {
         }
     }
 
+    unsafe fn read_probe(gl: &glow::Context, [x, y, w, h]: [i32; 4]) -> Option<PixelProbe> {
+        unsafe {
+            // Avoid nondefault pack state (a PBO, row strides or skip offsets)
+            // entirely. The RGBA tile's 64-byte rows fit every legal alignment.
+            if [glow::PIXEL_PACK_BUFFER_BINDING, glow::PACK_ROW_LENGTH,
+                glow::PACK_SKIP_PIXELS, glow::PACK_SKIP_ROWS].into_iter()
+                .any(|key| gl.get_parameter_i32(key) != 0)
+            {
+                return None;
+            }
+            let mut rgba = [0; PROBE_BYTES];
+            gl.read_pixels(x, y, w, h, glow::RGBA, glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut rgba)));
+            (gl.get_error() == glow::NO_ERROR).then(|| summarize_probe(&rgba))
+        }
+    }
+
+    unsafe fn probe_underlay(
+        gl: &glow::Context, fbo: glow::Framebuffer, source: glow::Texture, tile: [i32; 4],
+    ) -> Option<PixelProbe> {
+        unsafe {
+            // Read the fresh, single-sample texture used by the horizontal
+            // pass, not another read buffer, and never a previous frame.
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D, Some(source), 0);
+            gl.read_buffer(glow::COLOR_ATTACHMENT0);
+            let probe = if gl.get_error() == glow::NO_ERROR
+                && gl.check_framebuffer_status(glow::READ_FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE
+            {
+                Self::read_probe(gl, tile)
+            } else {
+                None
+            };
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            probe
+        }
+    }
+
+    unsafe fn probe_blurred(gl: &glow::Context, tile: [i32; 4]) -> Option<PixelProbe> {
+        unsafe {
+            // The vertical pass just drew into the root draw buffer. Reject
+            // unsupported selectors instead of sampling the previous front.
+            let previous = gl.get_parameter_i32(glow::READ_BUFFER) as u32;
+            let draw = gl.get_parameter_i32(glow::DRAW_BUFFER0) as u32;
+            let wanted = same_draw_read_buffer(draw, previous, true, gl.version().is_embedded)?;
+            if wanted != previous {
+                gl.read_buffer(wanted);
+            }
+            let probe = if gl.get_error() == glow::NO_ERROR {
+                Self::read_probe(gl, tile)
+            } else {
+                None
+            };
+            if wanted != previous {
+                gl.read_buffer(previous);
+                if gl.get_error() != glow::NO_ERROR {
+                    return None;
+                }
+            }
+            probe
+        }
+    }
+
     unsafe fn draw(
         &mut self,
         gl: &glow::Context,
         info: PaintCallbackInfo,
         kernel: &BlurKernel,
         qam: bool,
+        mut probe: Option<&mut FrameProbe>,
     ) -> Pass {
         unsafe {
             let [Ok(w), Ok(h)] = info.screen_size_px.map(i32::try_from) else {
@@ -499,6 +640,10 @@ impl Resources {
                 Ok(blitted) => blitted,
                 Err(pass) => return pass,
             };
+            if let Some(probe) = probe.as_deref_mut() {
+                probe.tile = probe_tile(write);
+                probe.before = probe.tile.and_then(|tile| Self::probe_underlay(gl, fbo, source, tile));
+            }
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(fbo));
             gl.framebuffer_texture_2d(
                 glow::DRAW_FRAMEBUFFER,
@@ -551,12 +696,12 @@ impl Resources {
             gl.uniform_2_f32(step.as_ref(), 0.0, 1.0 / h as f32);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             if gl.get_error() != glow::NO_ERROR {
-                Pass::Vertical
-            } else if blitted {
-                Pass::Blitted
-            } else {
-                Pass::Copied
+                return Pass::Vertical;
             }
+            if let Some(probe) = probe {
+                probe.after = probe.tile.and_then(|tile| Self::probe_blurred(gl, tile));
+            }
+            if blitted { Pass::Blitted } else { Pass::Copied }
         }
     }
 }
@@ -567,6 +712,7 @@ impl Cache {
         info: PaintCallbackInfo,
         kernel: &BlurKernel,
         qam: bool,
+        probe: Option<&mut FrameProbe>,
     ) -> Pass {
         unsafe {
             let owner = gl as *const _ as usize;
@@ -594,7 +740,7 @@ impl Cache {
             let unit = gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
             gl.active_texture(glow::TEXTURE0);
             let bound_texture = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
-            let pass = r.draw(gl, info, kernel, qam);
+            let pass = r.draw(gl, info, kernel, qam, probe);
             // Restore framebuffer and texture state on early failures as well.
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, draw);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, read);
@@ -608,6 +754,37 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pixel_probe_is_explicit_once_and_not_spent_by_animation_or_legacy_trace() {
+        use std::ffi::OsStr;
+        let fresh = AtomicBool::new(false);
+        assert_eq!(trace_mode(None), TraceMode::Off);
+        assert_eq!(trace_mode(Some(OsStr::new("true"))), TraceMode::Off);
+        assert_eq!(trace_mode(Some(OsStr::new("1"))), TraceMode::Branch);
+        let mode = trace_mode(Some(OsStr::new("sample-once")));
+        assert!(!claim_probe(mode, false, &fresh));
+        assert!(!claim_probe(TraceMode::Branch, true, &fresh));
+        assert!(claim_probe(mode, true, &fresh));
+        assert!(!claim_probe(mode, true, &fresh));
+    }
+
+    #[test]
+    fn pixel_probe_stays_inside_clip_and_reports_rgb_deltas_not_alpha() {
+        assert_eq!(probe_tile([2, 3, 15, 32]), None);
+        assert_eq!(probe_tile([2, 3, 16, 16]), Some([2, 3, 16, 16]));
+        assert_eq!(probe_tile([2, 3, 32, 48]), Some([10, 19, 16, 16]));
+        let mut rgba = [0u8; PROBE_BYTES];
+        for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+            px[0] = (i % 16) as u8;
+            px[1] = (i / 16) as u8 * 2;
+            px[3] = i as u8;
+        }
+        assert_eq!(summarize_probe(&rgba), PixelProbe {
+            horizontal_rgb_delta: 240,
+            vertical_rgb_delta: 480,
+        });
+    }
 
     #[test]
     fn real_root_glow_adapter_submits_current_frame_callback_before_ink() {
