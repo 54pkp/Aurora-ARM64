@@ -150,7 +150,17 @@ fn library_cache(root: &Path) -> Option<std::path::PathBuf> {
 fn dimensions(path: &Path) -> Option<(u32, u32)> {
     let m = path.symlink_metadata().ok()?;
     if !m.is_file() || local::is_symlink_or_reparse(&m) || m.len() > 8 * 1024 * 1024 { return None; }
-    image::image_dimensions(path).ok()
+    // Steam cache filenames can keep a JPEG suffix around PNG content.
+    // Match the sized-image decoder's byte sniffing, without accepting
+    // formats outside the existing static artwork set.
+    let file = std::fs::File::open(path).ok()?;
+    let reader = image::ImageReader::new(std::io::BufReader::new(file))
+        .with_guessed_format().ok()?;
+    match reader.format()? {
+        image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::WebP =>
+            reader.into_dimensions().ok(),
+        _ => None,
+    }
 }
 
 const ART_EXTS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
@@ -736,6 +746,31 @@ mod tests {
         assert!(game_cache_file(temp.path(), 42, true, "english").unwrap().ends_with("/42/library_600x900.png"));
         assert!(game_cache_file(temp.path(), 43, true, "english").unwrap().ends_with("/43_library_600x900.png"));
         assert!(game_cache_file(temp.path(), 44, true, "english").is_none());
+    }
+
+    #[test]
+    fn portrait_probe_uses_image_bytes_in_hash_cache_and_owner_grid() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let hash = root.join("appcache/librarycache/42").join("a".repeat(40));
+        let grid = root.join("userdata/7/config/grid");
+        std::fs::create_dir_all(&hash).unwrap();
+        std::fs::create_dir_all(&grid).unwrap();
+        let shared = hash.join("library_capsule_schinese.jpg");
+        let custom = grid.join("42p.jpg");
+        let png = image::ImageFormat::Png;
+        let portrait = image::RgbImage::new(60, 90);
+        portrait.save_with_format(&shared, png).unwrap();
+        portrait.save_with_format(&custom, png).unwrap();
+        let catalog = [Vec::new(), Vec::new(), Vec::new()];
+        let find = |owner| portrait_file(root, owner, 42, "schinese", &catalog, false);
+
+        assert_eq!(find(7), file_url(custom.clone()));
+        assert_eq!(find(8), file_url(shared.clone()));
+        image::RgbImage::new(90, 60).save_with_format(&custom, png).unwrap();
+        assert_eq!(find(7), file_url(shared.clone()));
+        std::fs::write(shared, b"not an image").unwrap();
+        assert!(find(7).is_none());
     }
 
     #[test]
