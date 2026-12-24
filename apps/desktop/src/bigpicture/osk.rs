@@ -527,6 +527,19 @@ impl OskState {
     /// trackpad sensitivity, hover haptics, and enabled language rotation).
     pub fn apply_preferences(&mut self, prefs: OskPreferences) {
         let prefs = prefs.sanitized();
+        // Layout/trackpad remapping invalidates a held key and its old hit map.
+        // Cosmetic changes (opacity/haptics) do not interrupt normal holds.
+        if self.prefs_initialized
+            && (self.prefs.position != prefs.position
+                || self.prefs.scale_pct != prefs.scale_pct
+                || self.theme_preset != prefs.theme
+                || self.prefs.trackpad_sensitivity_pct != prefs.trackpad_sensitivity_pct
+                || self.prefs.enabled_languages != prefs.enabled_languages)
+        {
+            self.discard_presses();
+            self.cancel_confirm();
+            self.last_caps.clear();
+        }
         self.theme_preset = prefs.theme;
         self.hover_haptics = prefs.key_hover_haptics;
         self.prefs = prefs;
@@ -6367,6 +6380,58 @@ mod tests {
         }).textures_delta.clear();
         assert!(back_actions.is_empty());
         assert!(!state.emoji_mode);
+    }
+
+    #[test]
+    fn tc7_live_osk_dock_change_retires_old_release_but_opacity_does_not() {
+        let key = Id::unique(("bp-osk-k", 0usize, 0usize));
+        let owner = Id::unique("tc7-live-osk-prefs-owner");
+        for move_dock in [false, true] {
+            let ctx = m5_steam_context();
+            let mut state = OskState { instant_menus: true, ..OskState::local_draft() };
+            state.sync_target(owner, "draft");
+            let mut prefs = OskPreferences {
+                position: OskPositionMode::DockBottom,
+                enabled_languages: vec![OskInputLanguage::EnUsQwerty],
+                ..Default::default()
+            };
+            ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs.clone()));
+            let draw = |state: &mut OskState, time, input| {
+                m5_run_real_overlay(&ctx, state, time, input, true)
+            };
+
+            assert!(draw(&mut state, 1.0, OskInput::default()).is_empty());
+            let old_top = state.last_caps.iter().find(|(id, _)| *id == key).unwrap().1.top();
+            state.focus.current = Some(key);
+            state.set_confirm_down(true);
+            assert!(draw(&mut state, 1.1, OskInput { confirm: true, ..Default::default() }).is_empty());
+            assert!(state.confirm_hold.is_some());
+
+            if move_dock {
+                prefs.position = OskPositionMode::DockTop;
+            } else {
+                prefs.opacity_pct = 70;
+            }
+            ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs));
+            state.set_confirm_down(false);
+            let actions = draw(&mut state, 1.2, OskInput::default());
+            let new_top = state.last_caps.iter().find(|(id, _)| *id == key).unwrap().1.top();
+            assert_eq!((state.active_target, state.caret), (Some(owner), 5));
+            assert!(state.confirm_hold.is_none());
+
+            if move_dock {
+                assert!(new_top < old_top);
+                assert!(actions.is_empty(), "a held key cannot type after its dock moves");
+                state.focus.current = Some(key);
+                assert_eq!(draw(&mut state, 1.3, OskInput { confirm: true, ..Default::default() }),
+                    [OverlayAction::Char('1')]);
+                assert_eq!(draw(&mut state, 1.4, OskInput { back: true, ..Default::default() }),
+                    [OverlayAction::Hide]);
+            } else {
+                assert_eq!(new_top, old_top);
+                assert_eq!(actions, [OverlayAction::Char('1')]);
+            }
+        }
     }
 
     #[test]
