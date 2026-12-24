@@ -65,6 +65,19 @@ pub(super) struct Catalog {
     pub(super) withdrawn: HashSet<AppId>,
 }
 
+#[cfg(test)]
+impl Catalog {
+    pub(super) fn fixture(expected: &[AppId], resolved: &[AppId], withdrawn: &[AppId]) -> Self {
+        let cache = Cache {
+            packages: BTreeMap::from([(1, expected.to_vec())]),
+            apps: resolved.iter().map(|&app_id| OwnedApp { app_id, ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        let gaps = Gaps::from_cache(&cache, &[(1, 0)]);
+        Self { apps: cache.apps.clone(), gaps, checkpoint: Some(Checkpoint(cache)), withdrawn: withdrawn.iter().copied().collect() }
+    }
+}
+
 pub(super) struct Checkpoint(Cache);
 
 impl Checkpoint {
@@ -173,6 +186,7 @@ pub(super) fn artwork_language() -> &'static str {
 pub(super) async fn resolve(
     conn: &Connection, licenses: &[(u32, u64)], created: &[(u32, u32)],
     steam_id: model::SteamId, mut previous: HashSet<AppId>,
+    before_retry: impl FnOnce(HashSet<AppId>),
 ) -> Result<Catalog> {
     let started = std::time::Instant::now();
     let language = artwork_language();
@@ -204,7 +218,24 @@ pub(super) async fn resolve(
     cache.parse_version = PARSE_VERSION;
     cache.language = language.into();
     cache.app_version = env!("CARGO_PKG_VERSION").to_string();
-    let gaps = Gaps::from_cache(&cache, licenses);
+    let mut gaps = Gaps::from_cache(&cache, licenses);
+    if !gaps.is_empty() {
+        // Do not defer an already proven withdrawal while the retry is on
+        // the wire. This update carries no new apps or checkpoint.
+        before_retry(withdrawn_apps(&previous_packages, &cache.packages, licenses));
+        tracing::info!(missing_packages = gaps.packages, missing_apps = gaps.apps.len(), "PICS catalog has gaps; retrying unresolved rows once");
+        let retry = retry_catalog_gaps(
+            &mut cache, licenses, &previous,
+            async |missing| package_apps(conn, missing).await,
+            async |missing| catalog_app_info(conn, missing, language).await,
+        );
+        match tokio::time::timeout(Duration::from_secs(30), retry).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => tracing::warn!("PICS gap retry failed"),
+            Err(_) => tracing::warn!("PICS gap retry deadline elapsed"),
+        }
+        gaps = Gaps::from_cache(&cache, licenses);
+    }
     let mut apps = cache.apps.clone();
     let added = first_acquisition(&cache.packages, created);
     for app in &mut apps {
@@ -309,9 +340,33 @@ fn record_catalog_apps(
     record_apps(cache, apps, unknown);
 }
 
+// The cache is still private to this refresh. Only unresolved memberships
+// and metadata are requested; no preview record supplies a missing answer.
+async fn retry_catalog_gaps(
+    cache: &mut Cache, licenses: &[(u32, u64)], previous: &HashSet<AppId>,
+    packages: impl AsyncFnOnce(&[(u32, u64)]) -> Result<BTreeMap<u32, Vec<AppId>>>,
+    apps: impl AsyncFnOnce(&[AppId]) -> Result<(Vec<OwnedApp>, BTreeSet<AppId>)>,
+) -> Result<()> {
+    let missing: Vec<_> = licenses.iter().copied().filter(|(id, _)| !cache.packages.contains_key(id)).collect();
+    if !missing.is_empty() {
+        let fresh = packages(&missing).await?;
+        record_packages(cache, &missing, fresh);
+    }
+    let missing = apps_to_fetch(cache, &HashSet::new());
+    if !missing.is_empty() {
+        let (apps, unknown) = apps(&missing).await?;
+        record_catalog_apps(cache, apps, unknown, previous);
+    }
+    Ok(())
+}
+
+async fn catalog_app_info(conn: &Connection, ids: &[AppId], language: &str) -> Result<(Vec<OwnedApp>, BTreeSet<AppId>)> {
+    let tokens = app_tokens(conn, ids).await?;
+    app_info_status(conn, ids, &tokens, language, true).await
+}
+
 async fn fetch_apps(conn: &Connection, cache: &mut Cache, ids: Vec<AppId>, language: &str, previous: &HashSet<AppId>) -> Result<()> {
-    let tokens = app_tokens(conn, &ids).await?;
-    let (apps, unknown) = app_info_status(conn, &ids, &tokens, language, true).await?;
+    let (apps, unknown) = catalog_app_info(conn, &ids, language).await?;
     record_catalog_apps(cache, apps, unknown, previous);
     Ok(())
 }
@@ -1605,6 +1660,40 @@ mod cache_tests {
         assert!(recovered.is_empty());
         assert!(recovered.preserves(&[app(10), app(11)], &cache.apps));
         assert!(apps_to_fetch(&mut cache, &HashSet::new()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn catalog_retry_uses_only_actual_gaps_and_never_fills_from_preview() {
+        let mut cache = Cache {
+            packages: BTreeMap::from([(1, vec![10, 11]), (2, vec![])]),
+            apps: vec![app(10)],
+            ..Default::default()
+        };
+        let licenses = [(1, 0), (2, 0), (3, 42)];
+        let previous = HashSet::from([10, 11, 12]);
+        assert!(!Gaps::from_cache(&cache, &licenses).is_empty());
+        retry_catalog_gaps(&mut cache, &licenses, &previous,
+            async |missing| {
+                assert_eq!(missing, &[(3, 42)]);
+                Ok(BTreeMap::from([(3, vec![12])]))
+            },
+            async |missing| {
+                assert_eq!(missing, &[11, 12]);
+                Ok((vec![app(11)], BTreeSet::from([12])))
+            },
+        ).await.unwrap();
+        assert!(!Gaps::from_cache(&cache, &licenses).is_empty());
+        assert_eq!(cache.apps.iter().map(|app| app.app_id).collect::<Vec<_>>(), [10, 11]);
+        // An explicit unknown app-info response did not turn a formerly
+        // visible licensed app into a revocation. Only its ID is retried.
+        retry_catalog_gaps(&mut cache, &licenses, &previous,
+            async |_| panic!("already verified packages, including the empty one"),
+            async |missing| {
+                assert_eq!(missing, &[12]);
+                Ok((vec![app(12)], BTreeSet::new()))
+            },
+        ).await.unwrap();
+        assert!(Gaps::from_cache(&cache, &licenses).is_empty());
     }
 
     #[test]

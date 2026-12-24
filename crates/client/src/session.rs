@@ -2935,6 +2935,7 @@ struct Online {
     /// The offline cache needs writing; when it was last written.
     cache_dirty: bool,
     cache_refresh: offline::CacheRefresh,
+    catalog_worker: CatalogWorker,
     cache_gaps: std::sync::Arc<pics::Gaps>,
     cache_saved: std::time::Instant,
     active_groups: crate::chat_groups::ActiveGroups,
@@ -2942,6 +2943,145 @@ struct Online {
     shader_jobs: HashMap<AppId, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// A pending first-run setup owns the launch until the worker returns.
     prefix_setups: launch::odin_helper::PrefixSetups,
+}
+
+type CatalogKey = Vec<(u32, u64, u32)>; // package, token, acquisition time
+
+#[derive(Default)]
+struct CatalogWorker {
+    serial: std::sync::Arc<tokio::sync::Mutex<()>>,
+    current: Option<(CatalogKey, tokio::task::JoinHandle<()>)>,
+}
+
+impl CatalogWorker {
+    fn is_running(&self, key: &CatalogKey) -> bool {
+        self.current.as_ref().is_some_and(|(prior, task)| prior == key && !task.is_finished())
+    }
+
+    fn start(&mut self, key: CatalogKey, work: impl Future<Output = ()> + Send + 'static) {
+        self.cancel();
+        let serial = self.serial.clone();
+        self.current = Some((key, tokio::spawn(async move {
+            // Even if abort races with an old poll, its successor cannot
+            // issue requests until the former resolver releases this guard.
+            let _one = serial.lock().await;
+            work.await;
+        })));
+    }
+
+    fn cancel(&mut self) {
+        if let Some((_, task)) = self.current.take() { task.abort(); }
+    }
+}
+
+impl Drop for CatalogWorker {
+    fn drop(&mut self) { self.cancel(); }
+}
+
+enum CatalogUpdate {
+    RetryWithdrawn(HashSet<AppId>),
+    Resolved(Result<pics::Catalog, Error>),
+}
+
+struct CatalogReceipt {
+    owner: SteamId,
+    turn: u64,
+    update: CatalogUpdate,
+}
+
+impl CatalogReceipt {
+    fn accept(
+        self, owner: SteamId, online: bool, refresh: &mut offline::CacheRefresh,
+        apps: &mut HashMap<AppId, OwnedApp>,
+    ) -> Option<Result<pics::Catalog, Error>> {
+        if owner == 0 || self.owner != owner || !online || !refresh.accepts(self.turn) {
+            return None;
+        }
+        match self.update {
+            CatalogUpdate::RetryWithdrawn(withdrawn) => {
+                apps.retain(|id, _| !withdrawn.contains(id));
+                None
+            }
+            CatalogUpdate::Resolved(Ok(catalog)) if !catalog.gaps.is_empty() => {
+                // Keep the same-owner preview, except for proven withdrawals.
+                apps.retain(|id, _| !catalog.withdrawn.contains(id));
+                tracing::warn!("PICS catalog incomplete; keeping previous library and checkpoint");
+                None
+            }
+            CatalogUpdate::Resolved(Ok(catalog)) => refresh.received(self.turn).then_some(Ok(catalog)),
+            CatalogUpdate::Resolved(Err(error)) => Some(Err(error)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod pics_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_receipts_fence_owner_and_turn_before_revocation_or_publication() {
+        let owner = 17;
+        let mut refresh = offline::CacheRefresh::default();
+        let prior = refresh.begin(true);
+        let turn = refresh.begin(true);
+        let mut apps = [10, 11, 20, 30].into_iter().map(|app_id| (app_id, OwnedApp { app_id, ..Default::default() })).collect();
+        let withdrawal = |owner, turn, app| CatalogReceipt {
+            owner, turn, update: CatalogUpdate::RetryWithdrawn(HashSet::from([app])),
+        };
+        let resolved = |owner, turn, catalog| CatalogReceipt { owner, turn, update: CatalogUpdate::Resolved(catalog) };
+        assert!(withdrawal((1 << 32) | owner, turn, 10).accept(owner, true, &mut refresh, &mut apps).is_none());
+        assert!(withdrawal(owner, prior, 10).accept(owner, true, &mut refresh, &mut apps).is_none());
+        assert!(withdrawal(owner, turn, 10).accept(owner, false, &mut refresh, &mut apps).is_none());
+        assert!(resolved(owner, prior, Err(Error::Other("stale".into()))).accept(owner, true, &mut refresh, &mut apps).is_none());
+        assert_eq!(apps.len(), 4);
+        assert!(withdrawal(owner, turn, 20).accept(owner, true, &mut refresh, &mut apps).is_none());
+        assert!(!apps.contains_key(&20));
+        let sparse = pics::Catalog::fixture(&[10, 11, 99], &[10, 99], &[30]);
+        assert!(resolved(owner, turn, Ok(sparse)).accept(owner, true, &mut refresh, &mut apps).is_none());
+        assert!(!refresh.can_publish(true));
+        assert_eq!(apps.keys().copied().collect::<HashSet<_>>(), HashSet::from([10, 11]));
+        let complete = pics::Catalog::fixture(&[10], &[10], &[11]);
+        let complete = resolved(owner, turn, Ok(complete)).accept(owner, true, &mut refresh, &mut apps).unwrap().unwrap();
+        assert_eq!(complete.apps.iter().map(|app| app.app_id).collect::<Vec<_>>(), [10]);
+        assert!(complete.checkpoint.is_some() && refresh.can_publish(true));
+        assert!(withdrawal(owner, turn, 10).accept(owner, true, &mut refresh, &mut apps).is_none());
+        let next = refresh.begin(true);
+        let empty = pics::Catalog::fixture(&[], &[], &[10]);
+        let empty = resolved(owner, next, Ok(empty)).accept(owner, true, &mut refresh, &mut apps).unwrap().unwrap();
+        assert!(empty.apps.is_empty() && empty.gaps.certified_empty() && refresh.can_publish(true));
+        refresh.disconnected();
+        assert!(!refresh.can_publish(true));
+    }
+
+    #[tokio::test]
+    async fn catalog_worker_coalesces_identical_input_and_retires_replaced_work() {
+        use tokio::sync::oneshot;
+        let mut worker = CatalogWorker::default();
+        let key = vec![(1, 2, 3)];
+        let (started, running) = oneshot::channel();
+        let (old_live, mut old) = oneshot::channel::<()>();
+        worker.start(key.clone(), async move {
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+            drop(old_live);
+        });
+        running.await.unwrap();
+        assert!(worker.is_running(&key));
+        let next = vec![(1, 17, 3)];
+        assert!(!worker.is_running(&next));
+        let (started, running) = oneshot::channel();
+        let (new_live, new) = oneshot::channel::<()>();
+        worker.start(next.clone(), async move {
+            assert!(matches!(old.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+            drop(new_live);
+        });
+        running.await.unwrap();
+        assert!(!worker.is_running(&key) && worker.is_running(&next));
+        drop(worker);
+        assert!(new.await.is_err());
+    }
 }
 
 const RECONNECT_BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -3495,6 +3635,7 @@ async fn online(
         auto_downloads: !cfg!(all(target_os = "linux", target_arch = "aarch64")) || cmds.auto_downloads,
         cache_dirty: false,
         cache_refresh: offline::CacheRefresh::default(),
+        catalog_worker: CatalogWorker::default(),
         cache_gaps: Default::default(),
         cache_saved: std::time::Instant::now(),
         active_groups: Default::default(),
@@ -3503,7 +3644,7 @@ async fn online(
         from_offline: false,
     };
     let (dl_tx, mut dl_rx) = mpsc::unbounded_channel::<(AppId, Result<String, crate::download::Failure>)>();
-    let (apps_tx, mut apps_rx) = mpsc::unbounded_channel::<(u64, pics::Catalog)>();
+    let (apps_tx, mut apps_rx) = mpsc::unbounded_channel::<CatalogReceipt>();
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel::<(AppId, LaunchUpdate)>();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut preparations = odin_stop::Preparations::default();
@@ -5225,20 +5366,16 @@ async fn online(
                     }
                 }
             },
-            Some((catalog_generation, pics::Catalog { apps, gaps, checkpoint, withdrawn })) = apps_rx.recv() => {
-                if st.link != Link::Online || !st.cache_refresh.accepts(catalog_generation) {
-                    continue;
-                }
-                if !gaps.is_empty() {
-                    // Keep the same-account preview rather than replacing it with
-                    // sparse data. A proven withdrawal still cannot launch.
-                    st.apps.retain(|id, _| !withdrawn.contains(id));
-                    tracing::warn!("PICS catalog incomplete; keeping previous library and checkpoint");
-                    continue;
-                }
-                if !st.cache_refresh.received(catalog_generation) {
-                    continue;
-                }
+            Some(receipt) = apps_rx.recv() => {
+                let Some(result) = receipt.accept(st.me, st.link == Link::Online, &mut st.cache_refresh, &mut st.apps)
+                    else { continue };
+                let pics::Catalog { apps, gaps, checkpoint, .. } = match result {
+                    Ok(catalog) => catalog,
+                    Err(e) => {
+                        sink(Event::Error(format!("Could not load library: {e}")));
+                        continue;
+                    }
+                };
                 if let Some(checkpoint) = checkpoint {
                     checkpoint.publish();
                 }
@@ -5786,7 +5923,7 @@ impl Online {
         &mut self,
         p: Packet,
         sink: &Sink,
-        apps_tx: &mpsc::UnboundedSender<(u64, pics::Catalog)>,
+        apps_tx: &mpsc::UnboundedSender<CatalogReceipt>,
     ) -> Result<Option<Ended>, Error> {
         match p.emsg {
             emsg::CLIENT_LICENSE_LIST => {
@@ -5794,7 +5931,12 @@ impl Online {
                 // A malformed successful list cannot certify missing licenses.
                 let accepted = list.eresult() == eresult::OK
                     && list.licenses.iter().all(|license| license.package_id.is_some());
-                let catalog_generation = self.cache_refresh.begin(accepted);
+                let mut key: CatalogKey = list.licenses.iter()
+                    .map(|l| (l.package_id(), l.access_token(), l.time_created())).collect();
+                key.sort_unstable();
+                if accepted && self.catalog_worker.is_running(&key) { return Ok(None); }
+                self.catalog_worker.cancel();
+                let turn = self.cache_refresh.begin(accepted);
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 { self.apps_fresh = false; }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5815,14 +5957,12 @@ impl Online {
                     .collect();
                 sink(Event::Licenses { count: licenses.len() });
                 let previous = self.apps.keys().copied().collect();
-                let (conn, tx, sink, me) = (self.conn.clone(), apps_tx.clone(), sink.clone(), self.me);
-                tokio::spawn(async move {
-                    match pics::resolve(&conn, &licenses, &created, me, previous).await {
-                        Ok(catalog) => {
-                            let _ = tx.send((catalog_generation, catalog));
-                        }
-                        Err(e) => sink(Event::Error(format!("Could not load library: {e}"))),
-                    }
+                let (conn, tx, owner) = (self.conn.clone(), apps_tx.clone(), self.me);
+                self.catalog_worker.start(key, async move {
+                    let result = pics::resolve(&conn, &licenses, &created, owner, previous, |withdrawn| {
+                        let _ = tx.send(CatalogReceipt { owner, turn, update: CatalogUpdate::RetryWithdrawn(withdrawn) });
+                    }).await;
+                    let _ = tx.send(CatalogReceipt { owner, turn, update: CatalogUpdate::Resolved(result) });
                 });
             }
             emsg::CLIENT_FRIENDS_LIST => {
@@ -8520,6 +8660,7 @@ impl Online {
         if self.cache_dirty {
             self.save_cache();
         }
+        self.catalog_worker.cancel();
         self.cache_refresh.disconnected();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
