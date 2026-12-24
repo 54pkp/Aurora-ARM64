@@ -1755,8 +1755,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         drawer.stop.0 = None;
     }
 
+    let hide_outer_header = steam_skin && steam_tab_hides_outer_header(active_steam_tab);
     let pane_bottom = steam_layout.map_or(content_pane.bottom(), |layout| layout.viewport.bottom());
-    let viewport_top = steam_layout.map_or(tabs.bottom(), |layout| layout.viewport.top());
+    let viewport_top = steam_layout.map_or(tabs.bottom(), |layout| {
+        steam_calibrated_viewport_top(layout, active_steam_tab)
+    });
     let banner_top = if steam_layout.is_some() {
         viewport_top
     } else {
@@ -1801,7 +1804,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         close |= live_banner(&mut rows, bp, f, &mut drawer.stop, playing, download.as_ref());
     }
     let top = viewport.top() - section.scroll.pos;
-    let body_start_y = if steam_skin && !help_active && active_section == Section::System {
+    let body_start_y = if hide_outer_header {
+        top
+    } else if steam_skin && !help_active && active_section == Section::System {
         if pinned {
             top + 12.0 * s
         } else {
@@ -2278,6 +2283,29 @@ fn steam_rail_badges(state: &client::State) -> (usize, usize) {
     (notifications, friend_messages)
 }
 
+/// Decky renders its own compact 48px root/subpage header (`Decky` or `< Plugin`),
+/// so the outer QAM shell suppresses its duplicate bold tab title and reclaims
+/// the header band top space when `SteamRailTab::Decky` is active.
+fn steam_tab_hides_outer_header(tab: SteamRailTab) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        tab == SteamRailTab::Decky
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = tab;
+        false
+    }
+}
+
+fn steam_calibrated_viewport_top(layout: rail::QamLayout, active_tab: SteamRailTab) -> f32 {
+    if steam_tab_hides_outer_header(active_tab) {
+        layout.content_pane.top()
+    } else {
+        layout.viewport.top()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_steam_header_and_rail_calibrated(
     rail_tabs: &[SteamRailTab],
@@ -2296,35 +2324,37 @@ fn draw_steam_header_and_rail_calibrated(
         .with_clip_rect(layout.content_pane.union(layout.rail_rect).intersect(ui.clip_rect()));
     let clip = if active { ui.clip_rect() } else { Rect::NOTHING };
     let content_span_x = steam_qam_calibrated_span(layout.content_pane, s);
-    let shell_geom = qam::panel_paint::QamShellGeometry {
-        bounds: layout.bounds,
-        exposed_backdrop: Rect::from_min_max(
-            layout.bounds.min,
-            pos2(
-                layout.panel_rect.left().clamp(layout.bounds.left(), layout.bounds.right()),
-                layout.bounds.bottom(),
+    if !steam_tab_hides_outer_header(active_tab) {
+        let shell_geom = qam::panel_paint::QamShellGeometry {
+            bounds: layout.bounds,
+            exposed_backdrop: Rect::from_min_max(
+                layout.bounds.min,
+                pos2(
+                    layout.panel_rect.left().clamp(layout.bounds.left(), layout.bounds.right()),
+                    layout.bounds.bottom(),
+                ),
             ),
-        ),
-        panel_rect: layout.panel_rect,
-        rail_rect: layout.rail_rect,
-        divider_x: layout.divider_x,
-        content_pane: layout.content_pane,
-        header_rect: layout.header_rect,
-        viewport: layout.viewport,
-        content_span_x,
-    };
-    qam::panel_paint::paint_qam_header(&p, &shell_geom, active_tab.title(), s);
-    let high_contrast = ui.ctx().data(|d| {
-        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
-    });
-    if high_contrast {
-        p.line_segment(
-            [
-                pos2(content_span_x.min, layout.header_rect.bottom()),
-                pos2(content_span_x.max, layout.header_rect.bottom()),
-            ],
-            Stroke::new(s, palette.divider_hairline),
-        );
+            panel_rect: layout.panel_rect,
+            rail_rect: layout.rail_rect,
+            divider_x: layout.divider_x,
+            content_pane: layout.content_pane,
+            header_rect: layout.header_rect,
+            viewport: layout.viewport,
+            content_span_x,
+        };
+        qam::panel_paint::paint_qam_header(&p, &shell_geom, active_tab.title(), s);
+        let high_contrast = ui.ctx().data(|d| {
+            d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+        });
+        if high_contrast {
+            p.line_segment(
+                [
+                    pos2(content_span_x.min, layout.header_rect.bottom()),
+                    pos2(content_span_x.max, layout.header_rect.bottom()),
+                ],
+                Stroke::new(s, palette.divider_hairline),
+            );
+        }
     }
 
     let (notifications, friend_messages) = badges;
@@ -6405,7 +6435,7 @@ fn w41a_performance_right_on_empty_prior_frame_uses_new_page_registration() {
     let toggle = qa_id("perf-profile-per-game");
     for got_rows in [false, true] {
         let mut focus = Focus::default();
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             let r = ui.max_rect();
             focus.begin(ui, None, false);
             focus.item(ui, tab, r, r, Place::Bar);
@@ -6425,6 +6455,7 @@ fn w41a_performance_right_on_empty_prior_frame_uses_new_page_registration() {
             assert_eq!(focus.current, Some(if got_rows { toggle } else { tab }));
             assert_eq!(focus.moved, got_rows);
         });
+        out.textures_delta.clear();
     }
 }
 
@@ -7136,7 +7167,7 @@ fn decky_review_and_eight_row_preview_show_trailing_notes_at_1080p_150_percent()
         let anchor = qa_id("footer-test").with(count - 1);
         let mut section = SectionState::default();
         for frame in 0..3 {
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let body = clipped_child(ui, view, view);
                 section.focus.begin(&body, None, false);
                 section.focus.current = Some(anchor);
@@ -7166,6 +7197,7 @@ fn decky_review_and_eight_row_preview_show_trailing_notes_at_1080p_150_percent()
                     assert!(section.focus.focused().unwrap().0.top() >= view.top());
                 }
             });
+            out.textures_delta.clear();
         }
     }
 }
@@ -7187,7 +7219,7 @@ fn last_output_and_scheduler_controls_clear_the_steam_drawer_fade() {
             let id = qa_id(key);
             let mut section = SectionState::default();
             for frame in 0..3 {
-                let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     let body = clipped_child(ui, view, view);
                     section.focus.begin(&body, None, false);
                     section.focus.current = Some(id);
@@ -7217,6 +7249,7 @@ fn last_output_and_scheduler_controls_clear_the_steam_drawer_fade() {
                     section.reveal_steam_row(view, height, s, false, None);
                     scroll_body(&body, &section.focus, &mut section.scroll, view, height, 0.0, true);
                 });
+                out.textures_delta.clear();
             }
             assert!((view.bottom() - (pane_bottom - 12.0 * s)).abs() < 0.001);
             assert_eq!(qam_viewport_bottom(false, pane_bottom, view.top(), view.top(), s),
@@ -7253,7 +7286,7 @@ fn plan_a_pinned_qam_fades_keep_focused_edge_rows_readable() {
             let mut height = 0.0;
             let mut last_end = 0.0;
             let mut pos = 0.0;
-            let out = ctx.run_ui(
+            let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| {
                     let body = clipped_child(ui, view, clip);
@@ -7295,6 +7328,7 @@ fn plan_a_pinned_qam_fades_keep_focused_edge_rows_readable() {
                     scroll_body(&body, &state.focus, &mut state.scroll, view, height, 0.0, true);
                 },
             );
+            out.textures_delta.clear();
             let fades: Vec<_> = out.shapes.iter().filter_map(|shape| {
                 if !matches!(&shape.shape, egui::Shape::Mesh(_)) {
                     return None;
@@ -7638,16 +7672,12 @@ fn w92_steam_quick_settings_matches_official_4_sections_without_unofficial_clutt
     for key in ["brightness", "volume", "microphone", "system-airplane", "system-wifi", "system-bluetooth", "night-mode", "auto-scale-ui"] {
         assert!(focus.exists(qa_id(key)), "control `{key}` must be focusable");
     }
-    let mut out_step_check = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
-        focus.begin(ui, None, false);
-        for key in ["brightness", "volume", "microphone"] {
-            assert!(focus.was_steppable(qa_id(key)), "slider `{key}` must be steppable");
-        }
-        for key in ["system-airplane", "system-wifi", "system-bluetooth", "night-mode", "auto-scale-ui"] {
-            assert!(!focus.was_steppable(qa_id(key)), "toggle `{key}` must not trap Left navigation");
-        }
-    });
-    out_step_check.textures_delta.clear();
+    for key in ["brightness", "volume", "microphone"] {
+        assert!(focus.was_steppable(qa_id(key)), "slider `{key}` must be steppable");
+    }
+    for key in ["system-airplane", "system-wifi", "system-bluetooth", "night-mode", "auto-scale-ui"] {
+        assert!(!focus.was_steppable(qa_id(key)), "toggle `{key}` must not trap Left navigation");
+    }
 
     // Verify slider stepping and toggle intents on the exact 8 official controls.
     for (focused_key, step, press, expected) in [
@@ -7699,4 +7729,64 @@ fn w92_steam_airplane_and_wifi_ssh_guard_protects_radios_silently() {
     assert!(steam_radio_toggle_allowed(false, true), "restoring/enabling Wi-Fi while SSH active is allowed");
     assert!(steam_radio_toggle_allowed(true, false), "disabling Wi-Fi without SSH is allowed");
     assert!(steam_radio_toggle_allowed(false, false));
+}
+
+#[cfg(test)]
+#[test]
+fn w92_steam_decky_tab_hides_duplicate_outer_header_and_reclaims_top_space() {
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let launcher = Rect::from_min_max(full.min, pos2(full.right(), 1080.0 - 41.5 * 1.42));
+    let (layout, cal_s) = rail::compute_calibrated_qam_layout(launcher, 1.495, 1.0, 100, false, 1.0, false);
+
+    for stock_tab in [
+        SteamRailTab::Notifications,
+        SteamRailTab::Friends,
+        SteamRailTab::Settings,
+        SteamRailTab::Performance,
+        SteamRailTab::Media,
+        SteamRailTab::Help,
+    ] {
+        assert!(!steam_tab_hides_outer_header(stock_tab));
+        assert_eq!(steam_calibrated_viewport_top(layout, stock_tab), layout.viewport.top());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        assert!(steam_tab_hides_outer_header(SteamRailTab::Decky));
+        assert_eq!(
+            steam_calibrated_viewport_top(layout, SteamRailTab::Decky),
+            layout.content_pane.top(),
+            "Decky tab must reclaim outer header band for its own compact 48px bar"
+        );
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut focus = Focus::default();
+        focus.current = Some(SteamRailTab::Decky.tab_id());
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+            let mut clip = clipped_child(ui, layout.panel_rect, layout.panel_rect.intersect(layout.bounds));
+            focus.begin(&clip, None, false);
+            assert!(draw_steam_header_and_rail_calibrated(
+                STEAM_RAIL_TABS,
+                SteamRailTab::Decky,
+                &mut focus,
+                &mut clip,
+                cal_s,
+                layout,
+                true,
+                &SteamSkinPalette::steam_deck_dark(),
+                (0, 0),
+                None,
+            )
+            .is_none());
+        });
+        out.textures_delta.clear();
+        let has_outer_decky_title = out.shapes.iter().any(|sh| {
+            matches!(&sh.shape, egui::Shape::Text(t) if t.galley.text().eq_ignore_ascii_case("decky"))
+        });
+        assert!(
+            !has_outer_decky_title,
+            "calibrated QAM shell must not paint a duplicate outer DECKY title above Decky's 48px bar"
+        );
+    }
+    let _ = cal_s;
 }
