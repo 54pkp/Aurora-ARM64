@@ -3130,6 +3130,146 @@ mod pics_refresh_tests {
         assert!(refresh.can_publish(true));
     }
 
+    #[test]
+    fn s0_pics_full_cold_restart_session_receipt_preserves_persisted_catalog_without_wipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let pics_path = dir.path().join("pics.json");
+        let account_path = dir.path().join("account.json");
+        let owner = (1u64 << 32) | 9203;
+        let licenses = [(10, 1), (20, 2)];
+        let language = "schinese";
+        let full_at = unix_now().max(1_700_000_000);
+        let change_number = 42_640_200;
+
+        let previous: Vec<AppId> = (1..=200).collect();
+        let packages = std::collections::BTreeMap::from([
+            (10, (1..=100).collect::<Vec<_>>()),
+            (20, (101..=203).collect::<Vec<_>>()),
+        ]);
+        let valid_apps: Vec<OwnedApp> = (1..=198)
+            .map(|app_id| OwnedApp {
+                app_id,
+                name: format!("持久化游戏 {app_id}"),
+                kind: "game".into(),
+                install_dir: format!("Dir_{app_id}"),
+                ..Default::default()
+            })
+            .collect();
+
+        // Phase 1: Full PICS refresh completes with denied_missing_token=2 & inline_rejected=3,
+        // is accepted by CatalogReceipt, and persists pics.json + account.json to disk.
+        let persisted_pics_bytes = {
+            let mut refresh = offline::CacheRefresh::default();
+            let turn = refresh.begin(true);
+            let mut apps: HashMap<AppId, OwnedApp> = previous
+                .iter()
+                .map(|&app_id| (app_id, OwnedApp { app_id, name: format!("Prior {app_id}"), kind: "game".into(), ..Default::default() }))
+                .collect();
+
+            let full_catalog = pics::Catalog::fixture_full_persistable(
+                owner,
+                language,
+                full_at,
+                change_number,
+                &licenses,
+                packages,
+                valid_apps.clone(),
+                &[199, 200],
+                &[201, 202, 203],
+                &previous,
+            );
+            assert!(full_catalog.gaps.is_empty());
+            assert_eq!(full_catalog.gaps.terminal_rejections().denied_missing_token, 2);
+            assert_eq!(full_catalog.gaps.terminal_rejections().inline_rejected, 3);
+
+            let accepted = CatalogReceipt {
+                owner,
+                turn,
+                update: CatalogUpdate::Resolved(Ok(full_catalog)),
+            }
+            .accept(owner, true, &mut refresh, &mut apps)
+            .expect("receipt accepted")
+            .expect("catalog ok");
+            assert!(refresh.can_publish(true));
+            assert_eq!(accepted.apps.len(), 198);
+
+            let checkpoint = accepted.checkpoint.expect("completed catalog must emit checkpoint");
+            assert!(checkpoint.persist_to(&pics_path).unwrap());
+
+            let account_cache = offline::AccountCache {
+                steam_id: owner,
+                account: "session_cold_restart".into(),
+                apps: accepted.apps,
+                saved: full_at,
+                ..Default::default()
+            };
+            crate::store::write_private(&account_path, &serde_json::to_vec(&account_cache).unwrap()).unwrap();
+            std::fs::read(&pics_path).unwrap()
+        };
+        // All Phase 1 in-memory session state (`refresh`, `apps`, `checkpoint`) is now dropped.
+
+        // Phase 2: Cold restart strictly from disk into a fresh session state.
+        let reloaded_account: offline::AccountCache = offline::read(&account_path)
+            .expect("account.json must reload on cold restart");
+        assert_eq!(reloaded_account.apps.len(), 198);
+        let mut cold_apps: HashMap<AppId, OwnedApp> = reloaded_account
+            .apps
+            .into_iter()
+            .map(|a| (a.app_id, a))
+            .collect();
+        let cold_previous: HashSet<AppId> = cold_apps.keys().copied().collect();
+
+        let (reloaded_catalog, refetch_count) = pics::Catalog::reload_cold_restart_from_disk(
+            &pics_path,
+            owner,
+            language,
+            full_at + 60,
+            &licenses,
+            cold_previous,
+        )
+        .expect("pics.json must reload cleanly without triggering full destructive reset");
+        assert_eq!(refetch_count, 0, "cold restart with unchanged catalog must not trigger refetch/reset");
+        assert!(reloaded_catalog.gaps.is_empty(), "reloaded session catalog must report complete == true");
+        assert_eq!(reloaded_catalog.gaps.transient_missing_apps(), 0);
+        assert_eq!(reloaded_catalog.gaps.terminal_rejections().denied_missing_token, 2);
+        assert_eq!(reloaded_catalog.gaps.terminal_rejections().inline_rejected, 3);
+        assert_eq!(reloaded_catalog.apps.len(), 198);
+        assert!(reloaded_catalog.checkpoint.is_some());
+
+        // Accept reloaded catalog in a fresh session turn; all 198 apps and metadata stay intact.
+        let mut cold_refresh = offline::CacheRefresh::default();
+        let cold_turn = cold_refresh.begin(true);
+        let cold_accepted = CatalogReceipt {
+            owner,
+            turn: cold_turn,
+            update: CatalogUpdate::Resolved(Ok(reloaded_catalog)),
+        }
+        .accept(owner, true, &mut cold_refresh, &mut cold_apps)
+        .expect("cold restart receipt must be accepted")
+        .expect("cold restart catalog ok");
+        assert!(cold_refresh.can_publish(true));
+        cold_apps = cold_accepted.apps.into_iter().map(|a| (a.app_id, a)).collect();
+        assert_eq!(cold_apps.len(), 198);
+        for id in 1..=198 {
+            assert_eq!(cold_apps[&id].name, format!("持久化游戏 {id}"));
+            assert_eq!(cold_apps[&id].install_dir, format!("Dir_{id}"));
+        }
+
+        // Phase 3: A later incomplete receipt after restart MUST be rejected with ZERO library wipe.
+        let broken_turn = cold_refresh.begin(true);
+        let sparse = pics::Catalog::fixture_with_previous(&(1..=198).collect::<Vec<_>>(), None, &[1, 2, 3]);
+        assert!(CatalogReceipt {
+            owner,
+            turn: broken_turn,
+            update: CatalogUpdate::Resolved(Ok(sparse)),
+        }
+        .accept(owner, true, &mut cold_refresh, &mut cold_apps)
+        .is_none());
+        assert!(!cold_refresh.can_publish(true));
+        assert_eq!(cold_apps.len(), 198, "incomplete post-restart receipt must NEVER wipe loaded library");
+        assert_eq!(std::fs::read(&pics_path).unwrap(), persisted_pics_bytes);
+    }
+
     // Deliberately wall-clock based: verifies a stalled worker cannot make a
     // retained account library disappear at the actual 60-second boundary.
     #[tokio::test]
@@ -3593,6 +3733,160 @@ mod reconnect_backoff_tests {
             assert_eq!(attempts, 2);
             assert!(next.is_none());
         });
+    }
+}
+
+#[cfg(test)]
+mod s4_3_proxy_reconnect_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn s4_3_g01c_06_session_disconnect_and_reconnect_preserve_steaminrust_proxy_and_evict_stale_state() {
+        use net::connection::ProxyResolution;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Local loopback HTTP proxy listener (no live internet).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy_url = format!("http://{proxy_addr}");
+        let seen_get = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let seen_srv = seen_get.clone();
+        let shutdown_srv = shutdown.clone();
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                if shutdown_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(Ok((mut stream, _))) = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    listener.accept(),
+                ).await else {
+                    continue;
+                };
+                let mut buf = [0u8; 2048];
+                let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET ") {
+                    seen_srv.store(true, Ordering::SeqCst);
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .await;
+                    let _ = stream.shutdown().await;
+                } else {
+                    drop(stream);
+                }
+            }
+        });
+
+        let target_host = "steamcloud-usw2.storage.googleapis.com";
+        let env_guard = crate::cloud::ProxyEnvGuard::lock_and_set(&[
+            ("STEAMINRUST_PROXY", Some(&proxy_url)),
+            ("HTTP_PROXY", Some("http://127.0.0.1:1")),
+            ("NO_PROXY", Some("*")),
+        ])
+        .await;
+
+        let owner: SteamId = (1u64 << 32) | 4306;
+        let inbox = CloudInbox::default();
+        let mut policy = inbox.login(owner);
+        let rev1 = inbox.issue(Some(owner), true, &[]);
+        assert!(policy.apply(rev1, true, vec![]));
+
+        let pre_permit = policy.permit(440).expect("online session should issue cloud permit");
+        assert!(pre_permit.valid());
+
+        // Populate CloudHttpCache and a pending Cloud review before disconnect.
+        assert!(crate::cloud::http_for_host(target_host).is_ok());
+        assert_eq!(
+            crate::cloud::cached_http_proxy(),
+            Some(ProxyResolution::Url(proxy_url.clone()))
+        );
+        let dummy_target = crate::cloud::Target {
+            app_id: 440,
+            steam_id: owner,
+            install_dir: std::path::PathBuf::new(),
+            steam_root: None,
+            config: None,
+            cell_id: 0,
+            prefix_user: None,
+        };
+        let mut cloud_reviews = HashMap::from([(440u32, crate::cloud::Review::new(&dummy_target, None, None))]);
+
+        // 1) Session disconnect transition (exact helper invoked by Online::disconnected):
+        //    must revoke active permits, clear stale reviews, and evict stale HTTP proxy pool
+        //    while preserving STEAMINRUST_PROXY.
+        let mut backoff_state = ReconnectBackoff::new(4306);
+        let t0 = tokio::time::Instant::now();
+        backoff_state.on_connected(t0);
+        let (attempt, wait) = backoff_state.on_disconnect(t0 + Duration::from_secs(5));
+        assert_eq!(attempt, 1);
+        assert!(wait >= RECONNECT_BACKOFF_MIN);
+
+        reset_cloud_transport_on_link_transition(&mut policy, &mut cloud_reviews, false);
+        assert!(!pre_permit.valid(), "disconnect must invalidate pre-disconnect cloud permit");
+        assert!(cloud_reviews.is_empty(), "disconnect must clear stale cloud reviews");
+        assert!(
+            crate::cloud::cached_http_proxy().is_none(),
+            "disconnect must evict stale pooled Cloud HTTP client"
+        );
+        assert!(policy.permit(440).is_none(), "disconnected session must not issue cloud permits");
+        assert_eq!(
+            net::connection::resolve_proxy_for_host(target_host),
+            ProxyResolution::Url(proxy_url.clone()),
+            "STEAMINRUST_PROXY must stay intact while reconnecting"
+        );
+
+        // 2) Session reconnect transition (exact helper invoked by Online::reconnected):
+        //    re-arms policy on a new generation, keeps HTTP cache clean until fresh rebuild,
+        //    and allows post-reconnect cloud/session requests through the preserved proxy.
+        reset_cloud_transport_on_link_transition(&mut policy, &mut cloud_reviews, true);
+        backoff_state.on_connected(t0 + Duration::from_secs(10));
+        assert!(crate::cloud::cached_http_proxy().is_none());
+        assert!(!policy.apply(rev1, true, vec![]), "stale pre-disconnect preference revision must be rejected");
+        let rev2 = inbox.issue(Some(owner), true, &[]);
+        assert!(policy.apply(rev2, true, vec![]));
+        let post_permit = policy.manual_at(rev2).expect("reconnected session must issue fresh permit");
+        assert!(post_permit.valid());
+
+        // Rebuild Cloud HTTP client post-reconnect and confirm STEAMINRUST_PROXY is preserved & functional.
+        assert!(crate::cloud::http_for_host(target_host).is_ok());
+        assert_eq!(
+            crate::cloud::cached_http_proxy(),
+            Some(ProxyResolution::Url(proxy_url.clone()))
+        );
+        let ProxyResolution::Url(resolved_post) = net::connection::resolve_proxy_for_host(target_host) else {
+            panic!("STEAMINRUST_PROXY must remain resolved post-reconnect");
+        };
+        assert_eq!(resolved_post, proxy_url);
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(reqwest::Proxy::all(&resolved_post).unwrap())
+            .build()
+            .unwrap();
+        let resp = client
+            .get(format!("http://{target_host}/session/post-reconnect"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        assert!(seen_get.load(Ordering::SeqCst));
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = proxy_task.await;
+        let expected_prev = env_guard.saved_proxy().map(std::ffi::OsStr::to_os_string);
+        let (restored_proxy, cached_after) = env_guard.restore_locked();
+        assert_eq!(restored_proxy, expected_prev);
+        assert!(cached_after.is_none());
     }
 }
 
@@ -8745,6 +9039,23 @@ impl Online {
     }
 }
 
+/// Reset per-connection Cloud policy, pending reviews, and pooled HTTPS proxy
+/// connections at a link disconnect or reconnect boundary so stale proxy tunnels
+/// never survive across a session reconnect while `STEAMINRUST_PROXY` stays intact.
+fn reset_cloud_transport_on_link_transition(
+    auto_cloud: &mut cloud_policy::Policy,
+    cloud_reviews: &mut HashMap<AppId, crate::cloud::Review>,
+    reconnecting_online: bool,
+) {
+    if reconnecting_online {
+        auto_cloud.reconnect();
+    } else {
+        auto_cloud.disconnect();
+    }
+    cloud_reviews.clear();
+    crate::cloud::evict_http_client();
+}
+
 /// Connection changes and the offline cache.
 impl Online {
     fn set_link(&mut self, link: Link, sink: &Sink) {
@@ -8777,8 +9088,7 @@ impl Online {
         self.inventory_writes = Default::default();
         self.review_scope = Default::default();
         self.wishlist = Default::default();
-        self.auto_cloud.disconnect();
-        self.cloud_reviews.clear();
+        reset_cloud_transport_on_link_transition(&mut self.auto_cloud, &mut self.cloud_reviews, false);
         for (app_id, turn) in std::mem::take(&mut self.cloud_active) {
             self.cancel_cloud(app_id, turn, sink);
         }
@@ -8840,8 +9150,7 @@ impl Online {
         self.auth = crate::ipc::Auth::new(info.public_ip);
         self.web = Default::default();
         self.record_active_unconnected_play();
-        self.auto_cloud.reconnect();
-        self.cloud_reviews.clear();
+        reset_cloud_transport_on_link_transition(&mut self.auto_cloud, &mut self.cloud_reviews, true);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             self.family_since = crate::download::held::ticket();

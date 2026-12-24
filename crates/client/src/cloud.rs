@@ -3111,9 +3111,26 @@ impl CloudHttpCache {
         Ok(client)
     }
 
+    fn get_or_build_for_host(
+        &self,
+        host: &str,
+    ) -> Result<reqwest::Client, CloudTransferError> {
+        let proxy = net::connection::resolve_proxy_for_host(host);
+        self.get_or_build(proxy)
+    }
+
     fn evict(&self) {
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
+    }
+
+    #[cfg(test)]
+    fn cached_proxy(&self) -> Option<net::connection::ProxyResolution> {
+        self.slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(proxy, _)| proxy.clone())
     }
 }
 
@@ -3122,13 +3139,102 @@ fn cloud_http_cache() -> &'static CloudHttpCache {
     CACHE.get_or_init(CloudHttpCache::new)
 }
 
-fn http_for_host(host: &str) -> Result<reqwest::Client, CloudTransferError> {
-    let proxy = net::connection::resolve_proxy_for_host(host);
-    cloud_http_cache().get_or_build(proxy)
+pub(crate) fn http_for_host(host: &str) -> Result<reqwest::Client, CloudTransferError> {
+    cloud_http_cache().get_or_build_for_host(host)
 }
 
-fn evict_http_client() {
+pub(crate) fn evict_http_client() {
     cloud_http_cache().evict();
+}
+
+#[cfg(test)]
+pub(crate) fn cached_http_proxy() -> Option<net::connection::ProxyResolution> {
+    cloud_http_cache().cached_proxy()
+}
+
+#[cfg(test)]
+pub(crate) struct ProxyEnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    // Keep the async mutex guard last so Drop restores env + evicts cache while locked.
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+}
+
+#[cfg(test)]
+impl ProxyEnvGuard {
+    const KEYS: &[&'static str] = &[
+        "STEAMINRUST_PROXY",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ];
+
+    pub(crate) async fn lock_and_set(overrides: &[(&'static str, Option<&str>)]) -> Self {
+        static LOCK: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
+            std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
+        let lock = LOCK.clone().lock_owned().await;
+        let saved: Vec<_> = Self::KEYS.iter().map(|&k| (k, std::env::var_os(k))).collect();
+        // SAFETY: serialized across all `client` tests via `LOCK` and restored on `Drop`.
+        unsafe {
+            for &k in Self::KEYS {
+                std::env::remove_var(k);
+            }
+            for &(k, v) in overrides {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        evict_http_client();
+        Self { saved, _lock: lock }
+    }
+
+    pub(crate) fn saved_proxy(&self) -> Option<&std::ffi::OsStr> {
+        self.saved
+            .iter()
+            .find(|(k, _)| *k == "STEAMINRUST_PROXY")
+            .and_then(|(_, v)| v.as_deref())
+    }
+
+    /// Restore all saved proxy env vars and evict the cached HTTP client while
+    /// still holding `_lock`, returning the restored `STEAMINRUST_PROXY` value
+    /// and post-eviction cache state for race-free assertions.
+    pub(crate) fn restore_locked(
+        self,
+    ) -> (Option<std::ffi::OsString>, Option<net::connection::ProxyResolution>) {
+        // SAFETY: `_lock` remains held until `self` drops at function exit.
+        unsafe {
+            for (k, prev) in &self.saved {
+                match prev {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        evict_http_client();
+        (std::env::var_os("STEAMINRUST_PROXY"), cached_http_proxy())
+    }
+}
+
+#[cfg(test)]
+impl Drop for ProxyEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: `_lock` remains held for the duration of `drop(&mut self)`.
+        unsafe {
+            for (k, prev) in &self.saved {
+                match prev {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        evict_http_client();
+    }
 }
 
 /// Upload the file body to wherever Steam said, block by block.
@@ -3993,6 +4099,291 @@ mod cloud_policy {
 
         let _ = std::fs::remove_file(snapshot_path(&t));
         let _ = std::fs::remove_dir_all(&backup_base);
+    }
+
+    #[tokio::test]
+    async fn s4_3_g01c_06_steaminrust_proxy_disconnect_evicts_stale_client_and_reconnect_recovers_cleanly() {
+        use net::connection::ProxyResolution;
+        use std::sync::{Arc, Mutex};
+        use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_http_head(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+            let mut buf = Vec::with_capacity(512);
+            let mut chunk = [0u8; 512];
+            while buf.len() < 16_384 {
+                match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk)).await {
+                    Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+                    Ok(Ok(n)) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            buf
+        }
+
+        // Bind a local loopback HTTP proxy listener (ZERO live internet dependency).
+        // Mode: 0 = abrupt EOF on CONNECT, 1 = 502 Bad Gateway on CONNECT, 2 = healthy reconnect.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy_url = format!("http://{proxy_addr}");
+        let mode = Arc::new(AtomicU8::new(0));
+        let seen_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let tls_hello_after_reconnect = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let mode_srv = mode.clone();
+        let seen_srv = seen_requests.clone();
+        let tls_srv = tls_hello_after_reconnect.clone();
+        let shutdown_srv = shutdown.clone();
+        let proxy_server = tokio::spawn(async move {
+            loop {
+                if shutdown_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(Ok((mut stream, _))) = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    listener.accept(),
+                ).await else {
+                    continue;
+                };
+                let head = read_http_head(&mut stream).await;
+                let head_str = String::from_utf8_lossy(&head);
+                let first_line = head_str.lines().next().unwrap_or_default().to_owned();
+                seen_srv.lock().unwrap().push(first_line.clone());
+
+                match mode_srv.load(Ordering::SeqCst) {
+                    0 => {
+                        // Simulate abrupt mid-tunnel proxy drop / EOF.
+                        mode_srv.store(1, Ordering::SeqCst);
+                        drop(stream);
+                    }
+                    1 => {
+                        // Simulate upstream proxy outage (502 Bad Gateway on CONNECT).
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let _ = stream.shutdown().await;
+                    }
+                    _ => {
+                        if first_line.starts_with("CONNECT ") {
+                            let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
+                            let _ = stream.flush().await;
+                            let mut probe = [0u8; 64];
+                            if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut probe)).await {
+                                // TLS record layer handshake (0x16) + TLS 1.x version major byte (0x03).
+                                if n >= 2 && probe[0] == 0x16 && probe[1] == 0x03 {
+                                    tls_srv.store(true, Ordering::SeqCst);
+                                }
+                            }
+                            drop(stream);
+                        } else {
+                            let body = b"cloud-save-post-reconnect";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.write_all(body).await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let target_host = "steamcloud-usw2.storage.googleapis.com";
+        let target_https_url = format!("https://{target_host}/cloud/slot.sav");
+        let target_http_url = format!("http://{target_host}/cloud/slot.sav");
+
+        // Guard STEAMINRUST_PROXY & ambient proxy env vars under a static mutex + RAII restore guard.
+        // Deliberately set conflicting ambient HTTPS_PROXY + NO_PROXY=* to verify STEAMINRUST_PROXY wins.
+        let env_guard = ProxyEnvGuard::lock_and_set(&[
+            ("STEAMINRUST_PROXY", Some(&proxy_url)),
+            ("HTTPS_PROXY", Some("http://127.0.0.1:1")),
+            ("NO_PROXY", Some("*")),
+        ])
+        .await;
+
+        // 1) Pre-disconnect: http_for_host resolves & caches STEAMINRUST_PROXY.
+        assert_eq!(
+            net::connection::resolve_proxy_for_host(target_host),
+            ProxyResolution::Url(proxy_url.clone())
+        );
+        assert!(http_for_host(target_host).is_ok());
+        assert_eq!(cached_http_proxy(), Some(ProxyResolution::Url(proxy_url.clone())));
+
+        // 2) Disconnect phase: proxy drops CONNECT with EOF (attempt 1), then returns 502 (attempt 2).
+        //    Both must classify as Transient, invoke on_transient eviction, and stop at max_attempts.
+        let attempts = AtomicU32::new(0);
+        let evictions = AtomicU32::new(0);
+        let fast_policy = CloudRetryPolicy {
+            max_attempts: 2,
+            base_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(20),
+        };
+        let disconnect_err = retry_cloud_op(
+            fast_policy,
+            &|| true,
+            || {
+                evictions.fetch_add(1, Ordering::SeqCst);
+                evict_http_client();
+                assert!(cached_http_proxy().is_none(), "transient eviction must drop stale pooled client");
+            },
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                let url = target_https_url.clone();
+                async move {
+                    let client = http_for_host(target_host)?;
+                    let resp = client.get(url).send().await.map_err(|e| classify_reqwest_error(&e))?;
+                    if !resp.status().is_success() {
+                        return Err(classify_http_status(resp.status(), None, "Steam Cloud answered"));
+                    }
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(disconnect_err.kind, CloudErrorKind::Transient, "proxy EOF/502 must be transient: {disconnect_err:?}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(evictions.load(Ordering::SeqCst), 1);
+
+        // Also verify connection-refused against a dead proxy port classifies as Transient.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let dead_client = build_cloud_http_client(&ProxyResolution::Url(format!("http://{dead_addr}"))).unwrap();
+        let dead_err = dead_client
+            .get(&target_https_url)
+            .send()
+            .await
+            .map_err(|e| classify_reqwest_error(&e))
+            .unwrap_err();
+        assert_eq!(dead_err.kind, CloudErrorKind::Transient, "refused proxy dial must be transient: {dead_err:?}");
+
+        // Session disconnect evicts cached HTTP client pool while preserving STEAMINRUST_PROXY.
+        evict_http_client();
+        assert!(cached_http_proxy().is_none(), "disconnect must clear stale CloudHttpCache");
+        assert_eq!(
+            net::connection::resolve_proxy_for_host(target_host),
+            ProxyResolution::Url(proxy_url.clone()),
+            "STEAMINRUST_PROXY must remain preserved across disconnect"
+        );
+
+        // 3) Reconnect phase: proxy recovers on the same STEAMINRUST_PROXY address.
+        mode.store(2, Ordering::SeqCst);
+        let post_client = http_for_host(target_host).unwrap();
+        assert_eq!(cached_http_proxy(), Some(ProxyResolution::Url(proxy_url.clone())));
+        // Production https_only client establishes a fresh CONNECT tunnel and sends TLS ClientHello.
+        let _ = post_client.get(&target_https_url).send().await;
+        assert!(
+            tls_hello_after_reconnect.load(Ordering::SeqCst),
+            "post-reconnect Cloud HTTPS client must establish CONNECT tunnel through preserved STEAMINRUST_PROXY"
+        );
+
+        // Verify a full end-to-end HTTP payload transfer succeeds through the exact resolved STEAMINRUST_PROXY URL.
+        let resolved_after = net::connection::resolve_proxy_for_host(target_host);
+        let ProxyResolution::Url(resolved_url) = resolved_after else {
+            panic!("expected preserved STEAMINRUST_PROXY URL after reconnect, got {resolved_after:?}");
+        };
+        assert_eq!(resolved_url, proxy_url);
+        let forward_client = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(reqwest::Proxy::all(&resolved_url).unwrap())
+            .build()
+            .unwrap();
+        let ok_resp = forward_client.get(&target_http_url).send().await.unwrap();
+        assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+        let body = bounded_body_checked(ok_resp, 1024).await.unwrap();
+        assert_eq!(body, b"cloud-save-post-reconnect");
+
+        // Verify the proxy listener saw all expected CONNECT + post-reconnect requests in order.
+        let recorded = seen_requests.lock().unwrap().clone();
+        assert!(
+            recorded.iter().filter(|l| l.starts_with(&format!("CONNECT {target_host}:443"))).count() >= 3,
+            "expected pre-reconnect EOF, 502, and post-reconnect CONNECT requests via proxy: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|l| l.starts_with(&format!("GET {target_http_url}"))),
+            "expected post-reconnect GET through preserved STEAMINRUST_PROXY: {recorded:?}"
+        );
+
+        // 4) Cloud sync recovery under STEAMINRUST_PROXY: live closed-CM failure leaves no stale journal,
+        //    and post-reconnect Check + KeepLocal Sync succeeds cleanly.
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("game");
+        let steam = root.path().join("steam");
+        let mock_root = root.path().join("mock-cloud");
+        std::fs::create_dir_all(game.join("saves")).unwrap();
+        std::fs::create_dir_all(&steam).unwrap();
+        std::fs::create_dir_all(&mock_root).unwrap();
+
+        let app_id: AppId = 990_145;
+        let steam_id = 76561197960265729;
+        let slot_path = game.join("saves/slot.sav");
+        std::fs::write(&slot_path, b"proxy-reconnect-save-v1").unwrap();
+        let raw_name = "%GameInstall%saves/slot.sav".to_string();
+        let t = Target {
+            app_id,
+            steam_id,
+            install_dir: game,
+            steam_root: Some(steam),
+            config: Some(CloudConfig {
+                quota: 1024 * 1024,
+                max_files: 16,
+                save_files: vec![model::SaveRule {
+                    root: "GameInstall".into(),
+                    path: "saves".into(),
+                    pattern: "*.sav".into(),
+                    recursive: false,
+                    platforms: vec![],
+                }],
+                root_overrides: vec![],
+            }),
+            cell_id: 0,
+            prefix_user: None,
+        };
+        let _ = std::fs::remove_file(snapshot_path(&t));
+        let backup_base = backups_dir(app_id);
+        let _ = std::fs::remove_dir_all(&backup_base);
+        let claim = Ok(crate::offline::Claim::Absent);
+
+        let closed = Connection::closed();
+        let mut disc_rev = Review::new(&t, None, None);
+        let disc_report = sync_reviewed_inner(
+            CloudTransport::Live(&closed),
+            &t, Mode::Upload, &[], &[], &|| true, &mut disc_rev, &claim, false,
+        ).await;
+        assert!(!disc_report.errors.is_empty());
+        assert_eq!(disc_report.uploaded, 0);
+
+        let mut chk_rev = Review::new(&t, None, None);
+        let mut chk = sync_reviewed_inner(
+            CloudTransport::MockLocal(&mock_root),
+            &t, Mode::Check, &[], &[], &|| true, &mut chk_rev, &claim, false,
+        ).await;
+        let pub_rev = chk_rev.publish(&mut chk).expect("post-reconnect check should publish review");
+        let mut up_rev = Review::new(&t, Some(pub_rev), chk.review.as_ref());
+        let up = sync_reviewed_inner(
+            CloudTransport::MockLocal(&mock_root),
+            &t, Mode::Sync, std::slice::from_ref(&raw_name), &[], &|| true, &mut up_rev, &claim, false,
+        ).await;
+        assert!(up.errors.is_empty(), "post-reconnect cloud sync failed: {:?}", up.errors);
+        assert_eq!(up.uploaded, 1);
+        assert!(!backup_base.join(format!("retry-upload-{steam_id}.json")).exists());
+
+        let _ = std::fs::remove_file(snapshot_path(&t));
+        let _ = std::fs::remove_dir_all(&backup_base);
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = proxy_server.await;
+        let expected_prev_proxy = env_guard.saved_proxy().map(std::ffi::OsStr::to_os_string);
+        let (restored_proxy, cached_after) = env_guard.restore_locked();
+        assert_eq!(restored_proxy, expected_prev_proxy, "RAII guard must restore STEAMINRUST_PROXY");
+        assert!(cached_after.is_none(), "RAII guard drop must evict test proxy client");
     }
 }
 

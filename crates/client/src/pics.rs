@@ -203,11 +203,78 @@ impl Catalog {
         let apps = resolved.iter().map(|&app_id| OwnedApp { app_id, kind: "game".into(), ..Default::default() }).collect();
         Self { apps, gaps, checkpoint, withdrawn: HashSet::new() }
     }
+
+    pub(super) fn fixture_full_persistable(
+        owner: model::SteamId,
+        language: &str,
+        full_at: u64,
+        change_number: u32,
+        licenses: &[(u32, u64)],
+        packages: BTreeMap<u32, Vec<AppId>>,
+        resolved_apps: Vec<OwnedApp>,
+        denied_missing_token: &[AppId],
+        inline_rejected: &[AppId],
+        previous: &[AppId],
+    ) -> Self {
+        let mut terminal_rejections = TerminalRejections::default();
+        for &id in denied_missing_token {
+            terminal_rejections.insert_denied_missing_token(id);
+        }
+        for &id in inline_rejected {
+            terminal_rejections.insert_inline_rejected(id);
+        }
+        let cache = Cache {
+            owner,
+            parse_version: PARSE_VERSION,
+            language: language.into(),
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            full_at,
+            change_number,
+            packages,
+            apps: resolved_apps.clone(),
+            others: BTreeSet::new(),
+            terminal_rejections,
+        };
+        let gaps = Gaps::for_refresh(&cache, licenses, &previous.iter().copied().collect(), &HashSet::new());
+        let checkpoint = (change_number != 0 && gaps.is_empty()).then_some(Checkpoint(cache));
+        Self { apps: resolved_apps, gaps, checkpoint, withdrawn: HashSet::new() }
+    }
+
+    pub(super) fn reload_cold_restart_from_disk(
+        path: &std::path::Path,
+        owner: model::SteamId,
+        language: &str,
+        now: u64,
+        licenses: &[(u32, u64)],
+        mut previous: HashSet<AppId>,
+    ) -> Option<(Self, usize)> {
+        let prior = load_prior_cache(path, owner)?;
+        let previous_packages = prior.packages.clone();
+        previous.extend(prior.apps.iter().map(|app| app.app_id));
+        let mut cache = reusable_cache(Some(prior), language, now)?;
+        let stale = stale_packages(&mut cache, licenses, &HashSet::new());
+        if !stale.is_empty() {
+            return None;
+        }
+        let refetch = prepare_incremental_app_fetch(&mut cache, &HashSet::new(), &previous);
+        let withdrawn = withdrawn_apps(&previous_packages, &cache.packages, licenses);
+        let gaps = Gaps::for_refresh(&cache, licenses, &previous, &withdrawn);
+        let apps = cache.apps.clone();
+        let checkpoint = (cache.change_number != 0 && gaps.is_empty()).then_some(Checkpoint(cache));
+        Some((Self { apps, gaps, checkpoint, withdrawn }, refetch.len()))
+    }
 }
 
 pub(super) struct Checkpoint(Cache);
 
 impl Checkpoint {
+    #[cfg(test)]
+    pub(super) fn persist_to(&self, path: &std::path::Path) -> std::io::Result<bool> {
+        let bytes = serde_json::to_vec(&self.0).expect("serialize pics checkpoint");
+        let owner = self.0.owner;
+        write_checkpoint(path, &self.0, &bytes, || Some(owner))
+    }
+
     pub(super) fn publish(self) {
         static WRITES: std::sync::Mutex<BTreeMap<model::SteamId, u64>> =
             std::sync::Mutex::new(BTreeMap::new());
@@ -437,6 +504,24 @@ pub(super) fn artwork_language() -> &'static str {
     crate::ipc::preferred_steam_ui_language().unwrap_or_else(|| i18n::language().steam_name())
 }
 
+fn load_prior_cache(path: &std::path::Path, steam_id: model::SteamId) -> Option<Cache> {
+    if crate::offline::is_ephemeral(steam_id) {
+        return None;
+    }
+    crate::offline::read(path).and_then(|c| cache_for_owner(steam_id, c))
+}
+
+fn reusable_cache(prior: Option<Cache>, language: &str, now: u64) -> Option<Cache> {
+    prior
+        .filter(|c: &Cache| {
+            c.app_version == env!("CARGO_PKG_VERSION")
+                && c.change_number != 0
+                && c.matches_language(language)
+        })
+        .filter(|c| now.saturating_sub(c.full_at) < FULL_EVERY)
+        .and_then(compatible_cache)
+}
+
 /// The library for these licenses. With a saved library, only the packages
 /// and apps that changed since are fetched (falls back to everything).
 pub(super) async fn resolve(
@@ -446,19 +531,12 @@ pub(super) async fn resolve(
 ) -> Result<Catalog> {
     let started = std::time::Instant::now();
     let language = artwork_language();
-    let prior: Option<Cache> = if crate::offline::is_ephemeral(steam_id) {
-        None
-    } else {
-        crate::offline::read(&cache_path(steam_id)).and_then(|c| cache_for_owner(steam_id, c))
-    };
+    let prior = load_prior_cache(&cache_path(steam_id), steam_id);
     let previous_packages = prior.as_ref().map(|c| c.packages.clone()).unwrap_or_default();
     if let Some(c) = &prior {
         previous.extend(c.apps.iter().map(|app| app.app_id));
     }
-    let saved = prior
-        .filter(|c: &Cache| c.app_version == env!("CARGO_PKG_VERSION") && c.change_number != 0 && c.matches_language(language))
-        .filter(|c| unix_now().saturating_sub(c.full_at) < FULL_EVERY)
-        .and_then(compatible_cache);
+    let saved = reusable_cache(prior, language, unix_now());
     let changes = changes_since(conn, saved.as_ref().map_or(0, |c| c.change_number)).await;
     let mut current = changes.as_ref().map(|c| c.current_change_number()).unwrap_or(0);
     let (cache, how) = match (saved, changes) {
@@ -575,6 +653,17 @@ async fn full(conn: &Connection, licenses: &[(u32, u64)], language: &str, previo
     Ok(cache)
 }
 
+fn prepare_incremental_app_fetch(
+    cache: &mut Cache,
+    changed_apps: &HashSet<AppId>,
+    previous: &HashSet<AppId>,
+) -> Vec<AppId> {
+    // Never treat a cached negative as conclusive for a previously visible app.
+    cache.others.retain(|id| !previous.contains(id));
+    cache.terminal_rejections.retain(|id| !previous.contains(id));
+    apps_to_fetch(cache, changed_apps)
+}
+
 /// Only what changed: new or changed packages, then new or changed apps.
 async fn update(conn: &Connection, licenses: &[(u32, u64)], mut cache: Cache, ch: &CMsgClientPicsChangesSinceResponse, language: &str, previous: &HashSet<AppId>) -> Result<(Cache, usize)> {
     let changed_packages: HashSet<u32> = ch.package_changes.iter().map(|p| p.packageid()).collect();
@@ -584,10 +673,7 @@ async fn update(conn: &Connection, licenses: &[(u32, u64)], mut cache: Cache, ch
         record_packages(&mut cache, &stale, fresh);
     }
     let changed_apps: HashSet<AppId> = ch.app_changes.iter().map(|a| a.appid()).collect();
-    // Never treat a cached negative as conclusive for a previously visible app.
-    cache.others.retain(|id| !previous.contains(id));
-    cache.terminal_rejections.retain(|id| !previous.contains(id));
-    let fetch = apps_to_fetch(&mut cache, &changed_apps);
+    let fetch = prepare_incremental_app_fetch(&mut cache, &changed_apps, previous);
     let n = fetch.len();
     if n > 0 {
         fetch_apps(conn, &mut cache, fetch, language, previous).await?;
@@ -3926,6 +4012,354 @@ mod cache_tests {
         assert!(!empty_gaps.is_empty());
         assert!(!empty_gaps.certified_empty());
         assert!(!Gaps::from_cache(&empty_cache, &licenses).certified_empty());
+    }
+
+    #[tokio::test]
+    async fn s0_pics_full_cold_restart_readback_preserves_metadata_accounting_and_zero_wipe() {
+        use c_msg_client_pics_product_info_response::AppInfo;
+        let dir = tempfile::tempdir().unwrap();
+        let pics_path = dir.path().join("pics.json");
+        let account_path = dir.path().join("account.json");
+        let owner: model::SteamId = (1u64 << 32) | 9201;
+        let licenses = [(10, 1), (20, 2)];
+        let language = "schinese";
+        let full_at = unix_now().max(1_700_000_000);
+        let change_number = 42_640_000;
+
+        // 205 total licensed AppIDs:
+        //   - 1..=198: valid library games with rich metadata (localized names, artwork, launch, cloud, depots, sort)
+        //   - 199..=200: 2 denied_missing_token (previously visible in prior library, within NO-WIPE bound: 2/200 = 1% <= 5%)
+        //   - 201..=203: 3 inline_rejected (typeless, nameless game, bare stub)
+        //   - 204..=205: 2 non-library stubs (`public_only` -> `others`)
+        let denied_ids = [199, 200];
+        let inline_rejected_ids = [201, 202, 203];
+        let stub_ids = [204, 205];
+        let all_ids: Vec<AppId> = (1..=205).collect();
+        let initial_previous: HashSet<AppId> = (1..=200).collect();
+
+        // Phase 1: Run a full PICS refresh through the real row classifier, persist pics.json & account.json,
+        // capture expected metadata, and drop ALL in-memory PICS/cache state at scope exit.
+        let (expected_by_id, persisted_pics_bytes, persisted_account_bytes) = {
+            let mut rows_proto = Vec::with_capacity(all_ids.len());
+            for &id in &all_ids {
+                if denied_ids.contains(&id) {
+                    rows_proto.push(AppInfo {
+                        appid: Some(id),
+                        missing_token: Some(true),
+                        ..Default::default()
+                    });
+                } else if id == 201 {
+                    let vdf = r#""appinfo" { "appid" "201" "common" { "name" "Typeless App" } }"#;
+                    rows_proto.push(AppInfo { appid: Some(id), buffer: Some(vdf.as_bytes().to_vec()), ..Default::default() });
+                } else if id == 202 {
+                    let vdf = r#""appinfo" { "appid" "202" "common" { "type" "Game" } }"#;
+                    rows_proto.push(AppInfo { appid: Some(id), buffer: Some(vdf.as_bytes().to_vec()), ..Default::default() });
+                } else if id == 203 {
+                    let vdf = r#""appinfo" { "appid" "203" }"#;
+                    rows_proto.push(AppInfo { appid: Some(id), buffer: Some(vdf.as_bytes().to_vec()), ..Default::default() });
+                } else if stub_ids.contains(&id) {
+                    let vdf = format!(r#""appinfo" {{ "appid" "{id}" "public_only" "1" }}"#);
+                    rows_proto.push(AppInfo { appid: Some(id), buffer: Some(vdf.into_bytes()), ..Default::default() });
+                } else {
+                    let vdf = format!(
+                        r#""appinfo" {{
+                            "appid" "{id}"
+                            "common" {{
+                                "name" "English Game {id}"
+                                "type" "Game"
+                                "name_localized" {{ "schinese" "中文游戏 {id}" "english" "English Game {id}" }}
+                                "header_image" {{ "english" "en/{id}/header.jpg" "schinese" "zh/{id}/header.jpg" }}
+                                "steam_release_date" "{}"
+                                "review_percentage" "91"
+                                "metacritic_score" "84"
+                                "steam_deck_compatibility" {{ "category" "3" }}
+                                "category" {{ "category_2" "1" "category_28" "1" }}
+                                "genres" {{ "1" "1" "2" "25" }}
+                            }}
+                            "config" {{
+                                "installdir" "GameDir_{id}"
+                                "launch" {{
+                                    "0" {{ "executable" "game_{id}.exe" "arguments" "--fast" "config" {{ "oslist" "windows" }} }}
+                                }}
+                            }}
+                            "depots" {{
+                                "{}" {{ "config" {{ "oslist" "windows" }} "manifests" {{ "public" {{ "gid" "{}" "size" "4096" }} }} }}
+                            }}
+                            "ufs" {{
+                                "quota" "1048576"
+                                "maxnumfiles" "16"
+                                "savefiles" {{
+                                    "0" {{ "root" "GameInstall" "path" "saves" "pattern" "*.sav" }}
+                                }}
+                            }}
+                        }}"#,
+                        1_600_000_000u64 + u64::from(id),
+                        10_000 + id,
+                        900_000u64 + u64::from(id),
+                    );
+                    rows_proto.push(AppInfo { appid: Some(id), buffer: Some(vdf.into_bytes()), ..Default::default() });
+                }
+            }
+
+            let expected_set: HashSet<AppId> = all_ids.iter().copied().collect();
+            let denied_tokens: HashSet<AppId> = denied_ids.iter().copied().collect();
+            let reply = CMsgClientPicsProductInfoResponse { apps: rows_proto, ..Default::default() };
+            let (classified_apps, classified_unknown, classified_terminal, counts) =
+                resolve_app_info_rows_classified(
+                    vec![(expected_set, vec![reply])],
+                    language,
+                    true,
+                    &denied_tokens,
+                    |_, _, _| async { FetchHttpResult::TransportErr },
+                )
+                .await;
+
+            assert_eq!(classified_apps.len(), 198);
+            assert_eq!(classified_unknown, BTreeSet::from(stub_ids));
+            assert_eq!(counts.denied_missing_token, 2);
+            assert_eq!(counts.inline_rejected, 3);
+            assert_eq!(classified_terminal.denied_missing_token, BTreeSet::from(denied_ids));
+            assert_eq!(classified_terminal.inline_rejected, BTreeSet::from(inline_rejected_ids));
+
+            let mut cache = Cache {
+                owner,
+                parse_version: PARSE_VERSION,
+                language: language.into(),
+                app_version: env!("CARGO_PKG_VERSION").into(),
+                full_at,
+                change_number,
+                packages: BTreeMap::from([
+                    (10, (1..=100).collect()),
+                    (20, (101..=205).collect()),
+                ]),
+                ..Default::default()
+            };
+
+            let apps_arc = std::sync::Arc::new(classified_apps);
+            let unknown_arc = std::sync::Arc::new(classified_unknown);
+            let terminal_arc = std::sync::Arc::new(classified_terminal);
+            fetch_catalog_batches_counted(
+                &mut cache,
+                &all_ids,
+                &initial_previous,
+                CATALOG_BATCH,
+                CATALOG_PARALLEL,
+                |chunk| {
+                    let apps_arc = apps_arc.clone();
+                    let unknown_arc = unknown_arc.clone();
+                    let terminal_arc = terminal_arc.clone();
+                    async move {
+                        let set: HashSet<AppId> = chunk.iter().copied().collect();
+                        let rows = apps_arc.iter().filter(|a| set.contains(&a.app_id)).cloned().collect();
+                        let unknown = unknown_arc.iter().copied().filter(|id| set.contains(id)).collect();
+                        let mut terminal = TerminalRejections::default();
+                        for &id in &terminal_arc.denied_missing_token {
+                            if set.contains(&id) { terminal.insert_denied_missing_token(id); }
+                        }
+                        for &id in &terminal_arc.inline_rejected {
+                            if set.contains(&id) { terminal.insert_inline_rejected(id); }
+                        }
+                        Ok(CatalogBatchReply { apps: rows, unknown, terminal, ..Default::default() })
+                    }
+                },
+            )
+            .await;
+
+            let gaps = Gaps::for_refresh(&cache, &licenses, &initial_previous, &HashSet::new());
+            assert!(gaps.is_empty(), "S0-PICS-FULL must complete with denied_missing_token=2 & inline_rejected=3");
+            assert_eq!(gaps.transient_missing_apps(), 0);
+            assert!(gaps.unexplained_previous.is_empty());
+            assert!(!gaps.certified_empty());
+            assert_eq!(gaps.terminal_rejections(), TerminalRejectionCounts {
+                denied_missing_token: 2,
+                inline_rejected: 3,
+            });
+
+            let expected_by_id: BTreeMap<AppId, OwnedApp> = cache
+                .apps
+                .iter()
+                .map(|a| (a.app_id, a.clone()))
+                .collect();
+            let account_snapshot = crate::offline::AccountCache {
+                steam_id: owner,
+                account: "cold_restart_tester".into(),
+                apps: cache.apps.clone(),
+                saved: full_at,
+                ..Default::default()
+            };
+            let account_bytes = serde_json::to_vec(&account_snapshot).unwrap();
+            crate::store::write_private(&account_path, &account_bytes).unwrap();
+
+            let checkpoint = (cache.change_number != 0 && gaps.is_empty()).then_some(Checkpoint(cache));
+            let checkpoint = checkpoint.expect("completed full refresh must emit checkpoint");
+            assert!(checkpoint.persist_to(&pics_path).unwrap());
+
+            let pics_bytes = std::fs::read(&pics_path).unwrap();
+            (expected_by_id, pics_bytes, account_bytes)
+        };
+        // All Phase 1 in-memory Cache / Gaps / Checkpoint values are now dropped.
+
+        // Phase 2: Simulate cold restart strictly from disk.
+        let reloaded_account: crate::offline::AccountCache = crate::offline::read(&account_path)
+            .expect("account.json must reload cleanly after cold restart");
+        assert_eq!(reloaded_account.steam_id, owner);
+        assert_eq!(reloaded_account.apps.len(), 198, "cold restart must preserve all 198 apps with ZERO wipe");
+        let cold_previous: HashSet<AppId> = reloaded_account.apps.iter().map(|a| a.app_id).collect();
+
+        let prior = load_prior_cache(&pics_path, owner)
+            .expect("pics.json must reload for verified 64-bit owner");
+        let previous_packages = prior.packages.clone();
+        let mut reloaded = reusable_cache(Some(prior), language, full_at + 120)
+            .expect("cold restart must reuse current-version pics.json without destructive reset");
+
+        // Verify metadata, accounting, and complete==true strictly from disk state.
+        assert_eq!(reloaded.owner, owner);
+        assert_eq!(reloaded.parse_version, PARSE_VERSION);
+        assert_eq!(reloaded.change_number, change_number);
+        assert_eq!(reloaded.full_at, full_at);
+        assert!(reloaded.matches_language(language));
+        assert_eq!(reloaded.apps.len(), 198, "ZERO database wipe on cold restart");
+        assert_eq!(reloaded.others, BTreeSet::from(stub_ids));
+        assert_eq!(reloaded.terminal_rejections.denied_missing_token, BTreeSet::from(denied_ids));
+        assert_eq!(reloaded.terminal_rejections.inline_rejected, BTreeSet::from(inline_rejected_ids));
+        assert_eq!(reloaded.terminal_rejections.counts(), TerminalRejectionCounts {
+            denied_missing_token: 2,
+            inline_rejected: 3,
+        });
+
+        // Field-by-field metadata preservation check across every persisted valid app.
+        let reloaded_by_id: BTreeMap<AppId, OwnedApp> = reloaded
+            .apps
+            .iter()
+            .map(|a| (a.app_id, a.clone()))
+            .collect();
+        assert_eq!(reloaded_by_id.len(), expected_by_id.len());
+        for (&id, expected) in &expected_by_id {
+            let actual = reloaded_by_id.get(&id).expect("missing persisted app after cold restart");
+            assert_eq!(actual.name, format!("中文游戏 {id}"));
+            assert_eq!(actual.name, expected.name);
+            assert_eq!(actual.kind, expected.kind);
+            assert_eq!(actual.install_dir, expected.install_dir);
+            assert_eq!(actual.launch.len(), expected.launch.len());
+            assert_eq!(actual.launch[0].executable, expected.launch[0].executable);
+            assert_eq!(actual.launch[0].arguments, expected.launch[0].arguments);
+            assert_eq!(actual.art, expected.art);
+            assert_eq!(actual.artwork.len(), expected.artwork.len());
+            assert_eq!(actual.depots.len(), expected.depots.len());
+            assert_eq!(actual.depots[0].id, expected.depots[0].id);
+            assert_eq!(actual.cloud.as_ref().map(|c| c.quota), Some(1_048_576));
+            assert_eq!(actual.library_sort.release, expected.library_sort.release);
+            assert_eq!(actual.library_sort.review_percent, Some(91));
+            assert_eq!(actual.library_sort.metacritic, Some(84));
+            assert_eq!(actual.categories, expected.categories);
+            assert_eq!(actual.genres, expected.genres);
+            assert_eq!(actual.deck, 3);
+        }
+
+        let cold_gaps_cache = Gaps::from_cache(&reloaded, &licenses);
+        assert!(cold_gaps_cache.is_empty(), "reloaded cache must report complete == true");
+        assert_eq!(cold_gaps_cache.transient_missing_apps(), 0);
+        assert!(!cold_gaps_cache.certified_empty());
+        assert_eq!(cold_gaps_cache.terminal_rejections(), TerminalRejectionCounts {
+            denied_missing_token: 2,
+            inline_rejected: 3,
+        });
+
+        let withdrawn = withdrawn_apps(&previous_packages, &reloaded.packages, &licenses);
+        assert!(withdrawn.is_empty());
+        let cold_gaps_refresh = Gaps::for_refresh(&reloaded, &licenses, &cold_previous, &withdrawn);
+        assert!(cold_gaps_refresh.is_empty(), "cold-restart refresh gate must report complete == true");
+        assert_eq!(cold_gaps_refresh.transient_missing_apps(), 0);
+        assert!(cold_gaps_refresh.unexplained_previous.is_empty());
+        assert_eq!(cold_gaps_refresh.terminal_rejections(), TerminalRejectionCounts {
+            denied_missing_token: 2,
+            inline_rejected: 3,
+        });
+
+        // Phase 3: Zero-change incremental check after cold restart triggers ZERO re-fetch & ZERO cache reset.
+        let no_change_reply = CMsgClientPicsChangesSinceResponse {
+            since_change_number: Some(change_number),
+            current_change_number: Some(change_number),
+            ..Default::default()
+        };
+        assert!(incremental_from(&no_change_reply, reloaded.change_number));
+        assert!(stale_packages(&mut reloaded, &licenses, &HashSet::new()).is_empty());
+        let to_fetch = prepare_incremental_app_fetch(&mut reloaded, &HashSet::new(), &cold_previous);
+        assert!(to_fetch.is_empty(), "cold-restart incremental with 0 changes must not re-fetch or wipe");
+        assert_eq!(reloaded.apps.len(), 198);
+        assert_eq!(reloaded.terminal_rejections.counts(), TerminalRejectionCounts {
+            denied_missing_token: 2,
+            inline_rejected: 3,
+        });
+        assert!(Checkpoint(reloaded).persist_to(&pics_path).unwrap());
+
+        // Phase 4: A post-restart interrupted incremental update (app 42 changed, fetch fails transiently)
+        // must NOT publish a checkpoint or wipe persisted pics.json / account.json on disk.
+        let mut interrupted = reusable_cache(load_prior_cache(&pics_path, owner), language, full_at + 240).unwrap();
+        let refetch_one = prepare_incremental_app_fetch(&mut interrupted, &HashSet::from([42]), &cold_previous);
+        assert_eq!(refetch_one, vec![42]);
+        assert_eq!(interrupted.apps.len(), 197);
+        let interrupted_gaps = Gaps::for_refresh(&interrupted, &licenses, &cold_previous, &HashSet::new());
+        assert!(!interrupted_gaps.is_empty());
+        assert_eq!(interrupted_gaps.apps, HashSet::from([42]));
+        assert_eq!(interrupted_gaps.unexplained_previous, HashSet::from([42]));
+        let blocked_checkpoint = (interrupted.change_number != 0 && interrupted_gaps.is_empty())
+            .then_some(Checkpoint(interrupted));
+        assert!(blocked_checkpoint.is_none());
+        assert_eq!(std::fs::read(&pics_path).unwrap(), persisted_pics_bytes);
+        assert_eq!(std::fs::read(&account_path).unwrap(), persisted_account_bytes);
+    }
+
+    #[test]
+    fn s0_pics_full_cold_restart_with_stale_account_refetches_only_previous_denied_without_wipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let pics_path = dir.path().join("pics.json");
+        let owner: model::SteamId = (1u64 << 32) | 9202;
+        let licenses = [(10, 1)];
+        let full_at = unix_now().max(1_700_000_000);
+        let change_number = 42_640_100;
+
+        // Persist a completed PICS checkpoint (1..=198 valid, 199..=200 denied_missing_token,
+        // 201..=203 inline_rejected).
+        let catalog = Catalog::fixture_full_persistable(
+            owner,
+            "schinese",
+            full_at,
+            change_number,
+            &licenses,
+            BTreeMap::from([(10, (1..=203).collect())]),
+            (1..=198).map(app).collect(),
+            &[199, 200],
+            &[201, 202, 203],
+            &(1..=200).collect::<Vec<_>>(),
+        );
+        assert!(catalog.gaps.is_empty());
+        assert!(catalog.checkpoint.as_ref().unwrap().persist_to(&pics_path).unwrap());
+        drop(catalog);
+
+        // Simulate crash where pics.json flushed, but stale account.json still contained 199..=200.
+        let stale_previous: HashSet<AppId> = (1..=200).collect();
+        let mut reloaded = reusable_cache(load_prior_cache(&pics_path, owner), "schinese", full_at + 30)
+            .expect("cold restart must still reuse pics.json");
+        let refetch = prepare_incremental_app_fetch(&mut reloaded, &HashSet::new(), &stale_previous);
+        // Only the 2 previously-visible denied apps are re-verified; all 198 valid apps and
+        // 3 non-previous inline_rejected apps stay intact without triggering a full reset.
+        assert_eq!(refetch, vec![199, 200]);
+        assert_eq!(reloaded.apps.len(), 198);
+        assert_eq!(reloaded.terminal_rejections.inline_rejected, BTreeSet::from([201, 202, 203]));
+
+        // When Steam re-confirms denied_missing_token for 199..=200, completion & accounting hold.
+        let mut confirmed = TerminalRejections::default();
+        confirmed.insert_denied_missing_token(199);
+        confirmed.insert_denied_missing_token(200);
+        record_catalog_apps_with_terminal(&mut reloaded, Vec::new(), BTreeSet::new(), confirmed, &stale_previous);
+        let gaps = Gaps::for_refresh(&reloaded, &licenses, &stale_previous, &HashSet::new());
+        assert!(gaps.is_empty());
+        assert_eq!(gaps.terminal_rejections(), TerminalRejectionCounts {
+            denied_missing_token: 2,
+            inline_rejected: 3,
+        });
+        assert_eq!(reloaded.apps.len(), 198);
     }
 }
 
