@@ -581,6 +581,19 @@ fn retirement_error(detail:&str)->String{
         _=>t!("Some library files could not be read. Check the drive and rescan.").into(),
     }
 }
+// The inline confirmation shares the parent page Focus. Pause clears stale
+// input/rows, but must be resumed before drawing the fresh rows: otherwise the
+// next begin() drops them. Pausing after drawing would also clear the items
+// needed by the parent's same-frame end()/paint_ring().
+fn begin_fresh_confirm_focus(focus:&mut Focus,ui:&Ui,cancel:Id,preferred:&mut Option<Id>){
+    focus.take_press();
+    focus.current=Some(cancel);
+    *preferred=Some(cancel);
+    focus.pause_frame();
+    focus.begin(ui,None,false);
+    ui.ctx().request_repaint();
+}
+
 pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:AppId)->f32 {
     use std::sync::mpsc::TryRecvError;
     let (width,mut y)=(f.view.width()-f.pad*2.0,f.view.top()+f.pad);
@@ -645,7 +658,7 @@ pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:A
     if let Some(next)=next{panel.state=next;panel.fresh=true;}
     let fresh=std::mem::take(&mut panel.fresh);
     let cancel=Id::unique(("bp-manage-uninst-cancel",id));
-    if fresh{bp.focus.take_press();bp.focus.current=Some(cancel);bp.preferred=Some(cancel);bp.focus.pause_frame();ui.ctx().request_repaint();}
+    if fresh{begin_fresh_confirm_focus(&mut bp.focus,ui,cancel,&mut bp.preferred);}
     repair_text(ui,f,&mut y,width,&format!("{}: {}",t!("Uninstall"),panel.game.install_dir.display()));
     repair_text(ui,f,&mut y,width,&format!("{}/steamapps/appmanifest_{id}.acf",panel.game.library.display()));
     repair_text(ui,f,&mut y,width,t!("Only this copy is unregistered. Its files, saves and manifest are retained on this drive; no space is freed."));
@@ -752,7 +765,7 @@ pub(super) fn repair_review(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,id:AppId,
     let mut panel=bp.manage.repair.take().unwrap();
     panel.poll();let fresh=std::mem::take(&mut panel.fresh);
     let cancel=Id::unique(("bp-repair-cancel",id));
-    if fresh {bp.focus.take_press();bp.focus.current=Some(cancel);bp.preferred=Some(cancel);bp.focus.pause_frame();ui.ctx().request_repaint();}
+    if fresh {begin_fresh_confirm_focus(&mut bp.focus,ui,cancel,&mut bp.preferred);}
     repair_text(ui,f,y,width,&format!("{} · {}",panel.game.library.display(),panel.game.install_dir.display()));
     if repair_row(bp,ui,f,y,width,cancel,if panel.approved{t!("Done")}else{t!("Cancel")},!fresh){
         bp.focus.current=Some(open);bp.focus.pause_frame();return true;
@@ -781,6 +794,74 @@ pub(super) fn repair_review(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,id:AppId,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_confirm_fresh_rows_survive_shared_page_end_and_next_direction() {
+        use super::super::super::focus::Dir;
+        for (cancel, confirm) in [
+            (Id::unique(("bp-manage-uninst-cancel", 553420u32)), Id::unique(("bp-manage-uninst-cancel", 553420u32)).with("retain")),
+            (Id::unique(("bp-repair-cancel", 553420u32)), Id::unique(("bp-repair-audit", 553420u32)).with("confirm")),
+        ] {
+            for height in [44.0, 54.0] {
+                let ctx=egui::Context::default();
+                let screen=Rect::from_min_size(pos2(0.,0.),vec2(480.,300.));
+                let old=Id::unique("old-management-row");
+                let old_right=Id::unique("old-management-right");
+                let bar=Id::unique("top-bar");
+                let cancel_rect=Rect::from_min_size(pos2(24.,90.),vec2(432.,height));
+                let confirm_rect=cancel_rect.translate(vec2(0.,height+6.));
+                let bar_rect=Rect::from_min_size(pos2(200.,10.),vec2(80.,40.));
+                let mut focus=Focus::default();
+                focus.current=Some(old);
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(1.),..Default::default()},|ui|{
+                    focus.begin(ui,None,false);
+                    focus.item(ui,old,Rect::from_min_size(pos2(24.,90.),vec2(90.,height)),screen,Place::Page);
+                    focus.item(ui,old_right,Rect::from_min_size(pos2(140.,90.),vec2(90.,height)),screen,Place::Page);
+                    focus.item(ui,bar,bar_rect,screen,Place::Bar);
+                    focus.end(&[old],bar);
+                });
+                out.textures_delta.clear();
+                let mut preferred=None;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(2.),..Default::default()},|ui|{
+                    // An input on the opening frame must not become an activation.
+                    focus.begin(ui,Some(Dir::Right),true);
+                    begin_fresh_confirm_focus(&mut focus,ui,cancel,&mut preferred);
+                    let hit=focus.item(ui,cancel,cancel_rect,screen,Place::Page);
+                    assert!(hit.focused);
+                    assert!(!hit.activated);
+                    assert!(!focus.item(ui,confirm,confirm_rect,screen,Place::Page).activated);
+                    focus.item(ui,bar,bar_rect,screen,Place::Bar);
+                    assert_eq!(preferred,Some(cancel));
+                    focus.end(&[preferred.unwrap()],bar);
+                    assert_eq!(focus.focused(),Some((cancel_rect,Place::Page)));
+                });
+                out.textures_delta.clear();
+                // Compact rows wrap Right/Left; full-height rows stay on the
+                // same column and move Down/Up. Neither may see retired IDs.
+                let sequence=if height<=52.0 {
+                    [(Dir::Right,confirm),(Dir::Left,cancel),(Dir::Down,confirm),(Dir::Up,cancel)]
+                } else {
+                    [(Dir::Right,cancel),(Dir::Left,cancel),(Dir::Down,confirm),(Dir::Up,cancel)]
+                };
+                for (i,(dir,expected)) in sequence.into_iter().enumerate() {
+                    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(3.+i as f64),..Default::default()},|ui|{
+                        focus.begin(ui,Some(dir),false);
+                        assert_eq!(focus.current,Some(expected),"first direction must use the confirm rows, not retired page geometry");
+                        let cancel_hit=focus.item(ui,cancel,cancel_rect,screen,Place::Page);
+                        let confirm_hit=focus.item(ui,confirm,confirm_rect,screen,Place::Page);
+                        assert_eq!(cancel_hit.focused,expected==cancel);
+                        assert_eq!(confirm_hit.focused,expected==confirm);
+                        assert!(!cancel_hit.activated&&!confirm_hit.activated);
+                        focus.item(ui,bar,bar_rect,screen,Place::Bar);
+                        focus.end(&[cancel],bar);
+                        assert_eq!(focus.current,Some(expected));
+                        assert!(focus.focused().is_some());
+                    });
+                    out.textures_delta.clear();
+                }
+            }
+        }
+    }
 
     #[test]
     fn g02a_05_missing_removable_drive_never_falls_back_to_internal_and_recovers_after_remount() {
