@@ -189,5 +189,140 @@ class HdrLabTests(unittest.TestCase):
             resolver.assert_not_called()
 
 
+def stage3_report(*, switched_sway=False, aborted=False, trial_refresh_mhz=120000, dual_iface_ok=True):
+    wlr_stock = "1" * 64
+    wlr_lab = "2" * 64
+    core_base = {"dpu_plane_atomic_update": 15, "lut_skip": 1, "lut_timeout": 0, "enc35": 0}
+    core_delta = {
+        "dpu_plane_atomic_update": 0,
+        "lut_skip": 0,
+        "lut_timeout": 1 if aborted else 0,
+        "enc35": 1 if aborted else 0,
+    }
+    ext_delta = {k: 0 for k in hdr_lab.STAGE3_EXTENDED_ERROR_KEYS}
+    latest_core = {k: core_base[k] + core_delta[k] for k in core_base}
+    dsi_base = {"name": "DSI-1", "active": True, "power": True, "width": 1080, "height": 1920, "refresh_mhz": 120000, "hdr": False}
+    dsi_trial = dict(dsi_base, refresh_mhz=trial_refresh_mhz, hdr=True)
+    return {
+        "schema": hdr_lab.STAGE3_SCHEMA,
+        "s0_baseline": {
+            "boot_id": "synthetic-boot-id-0001",
+            "sway": {"wlroots_sha256": wlr_stock},
+            "kernel_counts": {"core": dict(core_base), "extended": dict(ext_delta)},
+        },
+        "step1_static_and_120hz_baseline": {
+            "color_caps": {"panel_crtc": 257, "connector": 36, "dsi_lut_candidate": True},
+            "panel_modes": {"active": {"width": 1080, "height": 1920, "refresh_mhz": 120000}, "exact_1080x1920_120hz": True},
+            "sway_outputs_baseline": {"dsi1": dsi_base, "other_active_outputs": [], "internal_only": True},
+            "home_planes": {"primary_planes": [47], "direct_scanout_ok": True},
+            "baseline_game_planes": {"primary_planes": [47], "direct_scanout_ok": True},
+        },
+        "step2_optin_650nit_stress": {
+            "lab_sway": (
+                {"switched": True, "status": {"wlroots_sha256": wlr_lab}}
+                if switched_sway else {"switched": False, "reason": "stock_sway_kept"}
+            ),
+            "sway_outputs_optin": {"dsi1": dsi_trial, "other_active_outputs": [], "internal_only": True},
+            "dsi_hdr_active": True,
+            "etc_pq_lut": {"valid": True},
+            "game_stress": {
+                "dual_iface_ok": dual_iface_ok,
+                "resumed_planes": {"primary_planes": [47], "direct_scanout_ok": dual_iface_ok},
+            },
+        },
+        "step3_rollback_and_redlines": {
+            "restored_wave42g": True,
+            "tab_home_ok": True,
+            "runner_restored_exact": True,
+            "step3_120hz_direct_scanout_ok": True,
+            "sway_final": {
+                "wlroots_sha256": wlr_stock,
+                "outputs": {"dsi1": dsi_base, "other_active_outputs": [], "internal_only": True},
+            },
+            "post_panel_modes": {"active": {"width": 1080, "height": 1920, "refresh_mhz": 120000}, "exact_1080x1920_120hz": True},
+            "post_home_planes": {"primary_planes": [47], "direct_scanout_ok": True},
+            "redlines": {
+                "boot_same": True,
+                "sway_wlroots_restored_exact": True,
+                "kernel_core_delta": core_delta,
+                "kernel_extended_delta": ext_delta,
+                "zero_panel_dpu_errors": not aborted,
+                "all_ok": not aborted,
+            },
+        },
+        "watchdog": {
+            "aborted": aborted,
+            "latest": {"core": latest_core, "extended": dict(ext_delta)},
+        },
+    }
+
+
+class Stage3ContractTests(unittest.TestCase):
+    def test_stage3_constants_match_hdr_lab_contract(self):
+        plan = hdr_lab.plan()
+        self.assertEqual(plan["connector"], "DSI-1")
+        self.assertEqual(plan["mode_hz"], 120)
+        self.assertEqual(plan["target_nits"], 650)
+        self.assertEqual(hdr_lab.PHASES, ("baseline", "trial", "restored"))
+        self.assertEqual(tuple(hdr_lab.STAGE3_CORE_ERROR_MAP), hdr_lab.ERRORS)
+        self.assertEqual(hdr_lab.STAGE3_CORE_ERROR_MAP["lut"], ("lut_skip", "lut_timeout"))
+
+    def test_map_stage3_core_counts_aggregates_lut_and_rejects_invalid(self):
+        counts = hdr_lab.map_stage3_core_counts({
+            "dpu_plane_atomic_update": 15,
+            "lut_skip": 2,
+            "lut_timeout": 3,
+            "enc35": 1,
+        })
+        self.assertEqual(counts, {"dpu": 15, "lut": 5, "enc35": 1})
+        for bad in (
+            None,
+            {"dpu_plane_atomic_update": 0, "lut_skip": 0, "enc35": 0},
+            {"dpu_plane_atomic_update": True, "lut_skip": 0, "lut_timeout": 0, "enc35": 0},
+            {"dpu_plane_atomic_update": -1, "lut_skip": 0, "lut_timeout": 0, "enc35": 0},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(hdr_lab.EvidenceError):
+                hdr_lab.map_stage3_core_counts(bad)
+
+    def test_clean_stage3_report_maps_honestly_to_blocked_never_pass(self):
+        ev = hdr_lab.from_stage3_report(stage3_report(), scope="panel")
+        self.assertEqual(ev["baseline"]["journal"]["counts"], {"dpu": 15, "lut": 1, "enc35": 0})
+        self.assertEqual(ev["restored"]["journal"]["counts"], {"dpu": 15, "lut": 1, "enc35": 0})
+        self.assertEqual(ev["trial"]["hdr"]["target_nits"], 650)
+        self.assertEqual(ev["trial"]["hdr"]["path_result"], "unverified")
+        self.assertIsNone(ev["trial"]["hdr"]["peak_cd_m2"])
+        self.assertIsNone(ev["baseline"]["backlight"]["actual"])
+        self.assertIsNone(ev["trial"]["journal"]["verified_prefix_sha256"])
+
+        report, code = hdr_lab.review(ev)
+        self.assertEqual((report["status"], code), ("BLOCKED", 2))
+        self.assertEqual(report["stop_reasons"], [])
+        self.assertEqual(report["device_acceptance"], "not_verified")
+        self.assertFalse(report["device_actions_performed"])
+        self.assertIn("trial.hdr.peak_cd_m2", report["unverified_fields"])
+        self.assertIn("trial.no_same_window_plane_lut_evidence", report["evidence_gaps"])
+        self.assertIn("baseline_to_trial.journal_continuity_unproven", report["evidence_gaps"])
+
+    def test_stage3_hard_failures_map_to_stop(self):
+        cases = (
+            ("watchdog_kernel_abort", {"aborted": True}, "controlled_trial.rollback_confirmed"),
+            ("mode_drop_60hz", {"trial_refresh_mhz": 60000}, "trial.mode_not_120hz"),
+            ("lost_direct_scanout", {"dual_iface_ok": False}, "trial.direct_scanout_lost"),
+            ("compositor_swapped", {"switched_sway": True}, "baseline_to_trial.compositor_sha256_changed"),
+        )
+        for name, kwargs, expected_stop in cases:
+            with self.subTest(case=name):
+                ev = hdr_lab.from_stage3_report(stage3_report(**kwargs), scope="panel")
+                report, code = hdr_lab.review(ev)
+                self.assertEqual((report["status"], code), ("STOP", 1))
+                self.assertIn(expected_stop, report["stop_reasons"])
+
+    def test_from_stage3_report_rejects_wrong_schema_or_scope(self):
+        with self.assertRaises(hdr_lab.EvidenceError):
+            hdr_lab.from_stage3_report({"schema": "other"})
+        with self.assertRaises(hdr_lab.EvidenceError):
+            hdr_lab.from_stage3_report(stage3_report(), scope="live")
+
+
 if __name__ == "__main__":
     unittest.main()

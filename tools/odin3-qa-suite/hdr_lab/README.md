@@ -86,3 +86,23 @@ means STOP (reported hard-gate violation). Exit 2 means BLOCKED, FIXTURE_ONLY,
 or INVALID. Deltas are null when their evidence continuity is not established.
 The helper validates declared relationships; it cannot attest provenance,
 sample completeness, calibration, or actual hardware effects.
+
+## Stage 3 runner contract alignment (`stage3-hdr-lab-v1`)
+
+`hdr_lab.py` provides pure offline helpers (`map_stage3_core_counts` and
+`from_stage3_report`) to map an already-saved Stage 3 Lab runner report
+(`stage3-hdr-lab-v1`) into a draft `odin3-hdr-lab-evidence-v1` record without
+executing device commands or fabricating missing hardware/optical evidence:
+
+- **Aligned hard gates**: `DSI-1`, nominal `120 Hz` (`120000 mHz`), target
+  `650 nits`, three phases (`baseline` / `trial` / `restored`), same-boot check,
+  single primary-plane direct scanout, and core kernel error buckets
+  (`dpu <- dpu_plane_atomic_update`, `lut <- lut_skip + lut_timeout`,
+  `enc35 <- enc35`) with fail-closed rollback.
+- **Preserved strict boundaries**: a clean software/DRM Stage 3 report maps to
+  `BLOCKED` (exit 2) until independent raw backlight readings, cryptographic
+  journal prefix digests, same-window plane-LUT commit binding, and calibrated
+  photometer measurements (`peak - uncertainty >= 650 cd/m²`) are supplied. Any
+  kernel/watchdog abort, 60 Hz drop, lost direct scanout, or compositor swap
+  (`--sway-lab-dir` changing `libwlroots-0.20.so` SHA-256) maps directly to
+  `STOP` (exit 1).

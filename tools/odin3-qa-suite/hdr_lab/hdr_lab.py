@@ -2,6 +2,7 @@
 """Offline-only evidence review for Odin 3 DSI-1 HDR experiments."""
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -9,8 +10,20 @@ import re
 import sys
 
 SCHEMA = "odin3-hdr-lab-evidence-v1"
+STAGE3_SCHEMA = "stage3-hdr-lab-v1"
 MAX_BYTES = 128 * 1024
 ERRORS = ("dpu", "lut", "enc35")
+STAGE3_CORE_ERROR_MAP = {
+    "dpu": ("dpu_plane_atomic_update",),
+    "lut": ("lut_skip", "lut_timeout"),
+    "enc35": ("enc35",),
+}
+STAGE3_EXTENDED_ERROR_KEYS = (
+    "flip_done_timeout",
+    "dpu_underrun",
+    "dsi_error",
+    "dpu_colorop_or_crtc_err",
+)
 PHASES = ("baseline", "trial", "restored")
 TARGET_NITS = 650
 TARGET_MODE_HZ = 120
@@ -182,6 +195,224 @@ def read_fields(value, fields, path, missing):
 
 class EvidenceError(ValueError):
     """Input is not valid saved evidence."""
+
+
+def map_stage3_core_counts(core_counts):
+    """Aggregate qa_stage3_hdr_lab.py 4-key core counts into hdr_lab's 3 error buckets."""
+    if not isinstance(core_counts, dict):
+        raise EvidenceError("stage3 core counts must be an object")
+    mapped = {}
+    for target, sources in STAGE3_CORE_ERROR_MAP.items():
+        total = 0
+        for key in sources:
+            val = core_counts.get(key)
+            if not UINT(val):
+                raise EvidenceError("invalid stage3 core error count: " + key)
+            total += val
+        if not UINT(total):
+            raise EvidenceError("stage3 core error total out of range: " + target)
+        mapped[target] = total
+    return mapped
+
+
+def _stage3_output(outputs, panel_modes=None):
+    out = {"connector": None, "active": None, "mode_hz": None}
+    dsi1 = outputs.get("dsi1") if isinstance(outputs, dict) else None
+    if isinstance(dsi1, dict):
+        out["connector"] = dsi1.get("name") if dsi1.get("name") == "DSI-1" else "other"
+        if BOOL(dsi1.get("active")):
+            out["active"] = dsi1["active"]
+        mhz = dsi1.get("refresh_mhz")
+        if type(mhz) is int and mhz >= 1000:
+            hz = int(round(mhz / 1000.0))
+            if bounded_int(1, 1000)(hz):
+                out["mode_hz"] = hz
+    elif isinstance(outputs, dict) and outputs.get("other_active_outputs"):
+        out["connector"] = "other"
+    if out["mode_hz"] is None and isinstance(panel_modes, dict):
+        active = panel_modes.get("active")
+        if isinstance(active, dict):
+            mhz = active.get("refresh_mhz")
+            if type(mhz) is int and mhz >= 1000:
+                hz = int(round(mhz / 1000.0))
+                if bounded_int(1, 1000)(hz):
+                    out["mode_hz"] = hz
+    return out
+
+
+def _single_positive_plane(planes_summary):
+    if not isinstance(planes_summary, dict):
+        return None
+    planes = planes_summary.get("primary_planes")
+    if isinstance(planes, list) and len(planes) == 1 and POS(planes[0]):
+        return planes[0]
+    return None
+
+
+def from_stage3_report(report, *, scope="fixture"):
+    """Translate an already-saved stage3-hdr-lab-v1 report into a draft evidence record.
+
+    Offline-only: populates only fields observed by qa_stage3_hdr_lab.py and leaves
+    unobserved fields (photometer, backlight, journal prefix chain, same-flip plane-LUT
+    binding, offline commit approvals) as None so review() never fabricates acceptance.
+    """
+    if not isinstance(report, dict) or report.get("schema") != STAGE3_SCHEMA:
+        raise EvidenceError("unsupported stage3 report schema")
+    if scope not in ("fixture", "panel"):
+        raise EvidenceError("invalid evidence scope")
+
+    data = template()
+    data["scope"] = scope
+
+    s0 = report.get("s0_baseline") if isinstance(report.get("s0_baseline"), dict) else {}
+    s1 = report.get("step1_static_and_120hz_baseline") if isinstance(report.get("step1_static_and_120hz_baseline"), dict) else {}
+    s2 = report.get("step2_optin_650nit_stress") if isinstance(report.get("step2_optin_650nit_stress"), dict) else {}
+    s3 = report.get("step3_rollback_and_redlines") if isinstance(report.get("step3_rollback_and_redlines"), dict) else {}
+    wd = report.get("watchdog") if isinstance(report.get("watchdog"), dict) else {}
+    red = s3.get("redlines") if isinstance(s3.get("redlines"), dict) else {}
+
+    boot_id = s0.get("boot_id")
+    if isinstance(boot_id, str) and boot_id:
+        boot_sha = hashlib.sha256(boot_id.encode("utf-8")).hexdigest()
+        data["baseline"]["boot_sha256"] = boot_sha
+        if red.get("boot_same") is True:
+            data["trial"]["boot_sha256"] = boot_sha
+            data["restored"]["boot_sha256"] = boot_sha
+
+    s0_sway = s0.get("sway") if isinstance(s0.get("sway"), dict) else {}
+    base_wlr = s0_sway.get("wlroots_sha256")
+    if SHA(base_wlr):
+        data["baseline"]["compositor_sha256"] = base_wlr
+    lab_sway = s2.get("lab_sway") if isinstance(s2.get("lab_sway"), dict) else {}
+    if lab_sway.get("switched") is True:
+        lab_status = lab_sway.get("status") if isinstance(lab_sway.get("status"), dict) else {}
+        trial_wlr = lab_status.get("wlroots_sha256")
+        if SHA(trial_wlr):
+            data["trial"]["compositor_sha256"] = trial_wlr
+    elif lab_sway.get("switched") is False and SHA(base_wlr):
+        data["trial"]["compositor_sha256"] = base_wlr
+    s3_sway = s3.get("sway_final") if isinstance(s3.get("sway_final"), dict) else {}
+    restored_wlr = s3_sway.get("wlroots_sha256")
+    if SHA(restored_wlr):
+        data["restored"]["compositor_sha256"] = restored_wlr
+
+    data["baseline"]["output"].update(
+        _stage3_output(s1.get("sway_outputs_baseline"), s1.get("panel_modes"))
+    )
+    data["trial"]["output"].update(_stage3_output(s2.get("sway_outputs_optin")))
+    data["restored"]["output"].update(
+        _stage3_output(s3_sway.get("outputs"), s3.get("post_panel_modes"))
+    )
+
+    color_caps = s1.get("color_caps") if isinstance(s1.get("color_caps"), dict) else {}
+    crtc_id = color_caps.get("panel_crtc") if POS(color_caps.get("panel_crtc")) else None
+    for phase in PHASES:
+        if crtc_id is not None:
+            data[phase]["dri"]["crtc_id"] = crtc_id
+        data[phase]["scanout"]["source_scope"] = scope
+
+    s1_home = s1.get("home_planes") if isinstance(s1.get("home_planes"), dict) else {}
+    s1_game = s1.get("baseline_game_planes") if isinstance(s1.get("baseline_game_planes"), dict) else None
+    plane_b = _single_positive_plane(s1_game or s1_home)
+    if plane_b is not None:
+        data["baseline"]["dri"]["primary_plane_id"] = plane_b
+    if s1_home:
+        home_ok = s1_home.get("direct_scanout_ok")
+        game_ok = s1_game.get("direct_scanout_ok") if s1_game is not None else True
+        if home_ok is True and game_ok is True:
+            data["baseline"]["scanout"]["result"] = "primary-aligned"
+        elif home_ok is False or game_ok is False:
+            data["baseline"]["scanout"]["result"] = "composited"
+        else:
+            data["baseline"]["scanout"]["result"] = "unverified"
+
+    game_stress = s2.get("game_stress") if isinstance(s2.get("game_stress"), dict) else {}
+    plane_t = _single_positive_plane(game_stress.get("resumed_planes"))
+    if plane_t is not None:
+        data["trial"]["dri"]["primary_plane_id"] = plane_t
+    if game_stress:
+        dual_ok = game_stress.get("dual_iface_ok")
+        if dual_ok is True:
+            data["trial"]["scanout"]["result"] = "primary-aligned"
+        elif dual_ok is False:
+            data["trial"]["scanout"]["result"] = "composited"
+        else:
+            data["trial"]["scanout"]["result"] = "unverified"
+
+    s3_planes = s3.get("post_home_planes") if isinstance(s3.get("post_home_planes"), dict) else {}
+    plane_r = _single_positive_plane(s3_planes)
+    if plane_r is not None:
+        data["restored"]["dri"]["primary_plane_id"] = plane_r
+    if s3_planes:
+        post_ok = s3_planes.get("direct_scanout_ok")
+        if post_ok is True:
+            data["restored"]["scanout"]["result"] = "primary-aligned"
+        elif post_ok is False:
+            data["restored"]["scanout"]["result"] = "composited"
+        else:
+            data["restored"]["scanout"]["result"] = "unverified"
+
+    base_core = (s0.get("kernel_counts") or {}).get("core") if isinstance(s0.get("kernel_counts"), dict) else None
+    if isinstance(base_core, dict):
+        data["baseline"]["journal"]["counts"] = map_stage3_core_counts(base_core)
+
+    wd_latest_core = (wd.get("latest") or {}).get("core") if isinstance(wd.get("latest"), dict) else None
+    if isinstance(wd_latest_core, dict):
+        data["trial"]["journal"]["counts"] = map_stage3_core_counts(wd_latest_core)
+
+    core_delta = red.get("kernel_core_delta")
+    ext_delta = red.get("kernel_extended_delta")
+    deltas_clean = True
+    if isinstance(base_core, dict) and isinstance(core_delta, dict):
+        final_core = {}
+        valid_final = True
+        for sources in STAGE3_CORE_ERROR_MAP.values():
+            for key in sources:
+                bval = base_core.get(key)
+                dval = core_delta.get(key)
+                if not UINT(bval) or type(dval) is not int:
+                    valid_final = False
+                    deltas_clean = False
+                    break
+                if dval != 0:
+                    deltas_clean = False
+                if bval + dval < 0:
+                    valid_final = False
+                    break
+                final_core[key] = bval + dval
+            if not valid_final:
+                break
+        if valid_final:
+            data["restored"]["journal"]["counts"] = map_stage3_core_counts(final_core)
+    elif core_delta is not None:
+        deltas_clean = False
+
+    if isinstance(ext_delta, dict):
+        for key in STAGE3_EXTENDED_ERROR_KEYS:
+            val = ext_delta.get(key)
+            if type(val) is not int or val != 0:
+                deltas_clean = False
+    elif ext_delta is not None:
+        deltas_clean = False
+
+    if s2:
+        data["trial"]["hdr"]["target_nits"] = TARGET_NITS
+        data["trial"]["hdr"]["path_result"] = "unverified"
+
+    if s3:
+        rollback_ok = (
+            s3.get("restored_wave42g") is True
+            and s3.get("tab_home_ok") is True
+            and s3.get("runner_restored_exact") is True
+            and s3.get("step3_120hz_direct_scanout_ok") is True
+            and red.get("all_ok") is True
+            and red.get("zero_panel_dpu_errors") is True
+            and wd.get("aborted") is not True
+            and deltas_clean
+        )
+        data["controlled_trial"]["rollback_confirmed"] = bool(rollback_ok)
+
+    return data
 
 
 def parse(raw):
