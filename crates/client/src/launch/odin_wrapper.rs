@@ -972,6 +972,27 @@ pub(super) fn checked_composition(
     check_for_session(composed.into(), trusted, gamemode_delegates, dedicated).map_err(String::from)
 }
 
+/// Only collapse repeated, identical canonical P10 launch programs when the
+/// entire chain is understood. Preserve ordering and spelling, and leave mixed
+/// implementations, aliases, nested env, flags and opaque user wrappers alone:
+/// their execution semantics cannot be inferred from a flat argument vector.
+fn dedup_plain_p10_wrappers(words: &mut Vec<String>) {
+    let mut implementations = Vec::new();
+    for word in words.iter() {
+        let Some((kind, path)) = known_wrapper(word) else { return };
+        if word != path || !matches!(kind, WrapperKind::Armada | WrapperKind::Npu
+            | WrapperKind::LsfgVk | WrapperKind::Vela) {
+            return;
+        }
+        if implementations.iter().any(|&(k, p)| k == kind && p != path) {
+            return;
+        }
+        implementations.push((kind, path));
+    }
+    let mut kept = BTreeSet::new();
+    words.retain(|word| kept.insert(known_wrapper(word).expect("validated canonical chain").1));
+}
+
 /// Product-default (`AURORA_DECKY_STRICT_CONSENT` unset/`0`/`false`) launch
 /// wrapper policy, matching official Steam: accept arbitrary user and plugin
 /// `%command%` wrappers and arguments. Keep only three hard guards: NUL/control
@@ -1010,6 +1031,10 @@ fn permissive_prepare_with_home(
         effective_plugins.framegen = FrameGenPlugin::None;
     }
     if effective_plugins == PluginLaunchSpec::default() {
+        // Stored plugin Launch Options may already contain the complete chain.
+        // A same-engine request is also satisfied above; neither case should
+        // silently retain a second copy of an identical canonical P10 program.
+        dedup_plain_p10_wrappers(&mut parsed.wrapper);
         return Ok(parsed);
     }
 
@@ -2206,6 +2231,68 @@ mod tests {
         assert!(
             permissive_prepare_with_home("lsfg-vk %command%", &PluginLaunchSpec::default(), false, home).is_ok()
         );
+    }
+
+    // F3/P10 command projection only: no wrapper, game, or plugin executes.
+    #[test]
+    fn p10_default_saved_profiles_reapply_and_switch_a_b_a_without_duplicate_programs() {
+        let a = r#"DXVK_HDR=1 KEEP=original LSFG_MULTIPLIER=2 /usr/bin/armada-run /usr/bin/armada-run /usr/bin/odin3-npu-run /usr/bin/odin3-npu-run /usr/bin/lsfg-vk /usr/bin/lsfg-vk %command% --save "slot one" "" 'tag "A"'"#;
+        let b = r#"DXVK_HDR=0 KEEP=original ENABLE_VELA=1 /usr/bin/armada-run /usr/bin/odin3-npu-run /usr/bin/vela /usr/bin/vela %command% --profile "/fixture/My Game" """#;
+        let framegen = PluginLaunchSpec { framegen: FrameGenPlugin::Vela, ..Default::default() };
+        let default = PluginLaunchSpec::default();
+        let build = |raw: &str, spec: &PluginLaunchSpec, game: &str, exe: &str| {
+            let plan = ComposedLaunch::from(permissive_prepare_with_home(raw, spec, true, None).unwrap());
+            let repeated = ComposedLaunch::from(permissive_prepare_with_home(
+                &plan.to_launch_options(), spec, true, None,
+            ).unwrap());
+            assert_eq!(repeated, plan);
+            let mut cmd = Command::new(exe);
+            cmd.args(&plan.args).env("KEEP", "original").env("DXVK_HDR", "0");
+            plan.wrap_child(cmd, game, true)
+        };
+        // Distinct Commands; inspecting the earlier child after preparing both
+        // later children checks isolation, not a live retire/restore receipt.
+        let first = build(a, &default, "steam:A", "/fixture/Steam Game/run");
+        let middle = build(b, &framegen, "shortcut:B", "/fixture/My Game/run");
+        let last = build(a, &default, "steam:A", "/fixture/Steam Game/run");
+        for cmd in [&first, &last] {
+            assert_eq!(cmd.get_program(), "/usr/bin/armada-run");
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(),
+                ["/usr/bin/odin3-npu-run", "/usr/bin/lsfg-vk", "/fixture/Steam Game/run",
+                 "--save", "slot one", "", r#"tag "A""#]);
+            assert!(cmd.get_envs().any(|(k, v)| k == "LSFG_MULTIPLIER" && v == Some("2".as_ref())));
+            assert!(cmd.get_envs().any(|(k, v)| k == "DXVK_HDR" && v == Some("1".as_ref())));
+            assert!(!cmd.get_envs().any(|(k, _)| k == "ENABLE_VELA"));
+        }
+        assert_eq!(middle.get_program(), "/usr/bin/armada-run");
+        assert_eq!(middle.get_args().collect::<Vec<_>>(),
+            ["/usr/bin/odin3-npu-run", "/usr/bin/vela", "/fixture/My Game/run",
+             "--profile", "/fixture/My Game", ""]);
+        assert!(middle.get_envs().any(|(k, v)| k == "ENABLE_VELA" && v == Some("1".as_ref())));
+        assert!(middle.get_envs().any(|(k, v)| k == "DXVK_HDR" && v == Some("0".as_ref())));
+        assert!(!middle.get_envs().any(|(k, _)| k == "LSFG_MULTIPLIER"));
+        for cmd in [&first, &middle, &last] {
+            assert!(cmd.get_envs().any(|(k, v)| k == "KEEP" && v == Some("original".as_ref())));
+        }
+        assert!(permissive_prepare_with_home(
+            "/usr/bin/armada-run /usr/bin/lsfg-vk /usr/bin/vela %command%", &default, true, None,
+        ).is_err());
+    }
+
+    #[test]
+    fn p10_default_does_not_infer_semantics_for_opaque_or_mixed_implementations() {
+        let default = PluginLaunchSpec::default();
+        for raw in [
+            "/usr/bin/armada-run /usr/bin/armada-run /fixture/custom --flag %command%",
+            "/usr/bin/armada-run env FLAG=1 /usr/bin/armada-run %command%",
+            "/usr/bin/armada-run /bin/armada-run %command%",
+            "/usr/bin/armada-run /usr/libexec/armada/armada-game-launch /usr/bin/armada-run %command%",
+            "/usr/bin/vela /usr/bin/vela-run /usr/bin/vela %command%",
+            "armada-run armada-run %command%",
+        ] {
+            let opts = permissive_prepare_with_home(raw, &default, true, None).unwrap();
+            assert_eq!(opts, UserOptions::parse(raw), "{raw}");
+        }
     }
 
     #[test]
