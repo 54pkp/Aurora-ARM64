@@ -3799,7 +3799,7 @@ mod tests {
             if mode == 1 { bp.open_menu(2.0); }
             if mode == 2 { bp.open_quick_access(&ctx, super::super::super::quick_access::Section::System, 3.0); }
             assert!(!home_covered(&bp));
-            let out = ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(1.0 + mode as f64), ..Default::default()
             }, |ui| {
                 ui.set_clip_rect(screen);
@@ -3817,6 +3817,7 @@ mod tests {
                 assert_eq!(action, None);
                 assert_eq!(bp.focus.current, Some(card.focus_id));
             });
+            out.textures_delta.clear();
             assert_eq!(bp.home_backdrop.as_deref(), Some(uri.as_str()));
             assert!(flatten_clipped_shapes(&out.shapes).iter().any(|shape| matches!(shape,
                 Shape::Mesh(m) if m.texture_id == egui::TextureId::Managed(811))));
