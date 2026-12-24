@@ -550,6 +550,9 @@ impl FixtureSet {
         if let Some((scenes, focused)) = &bindings {
             presentation.home_focus = Some(*focused);
             presentation.detail = Some(scenes.detail.presentation());
+            if presentation.detail == Some(BoundDetail::InstalledActivity) {
+                missing_sources.push("library.detail.default: independent same-view Activity/friends, playtime, family-library and compatibility state not staged; lower content and true footer composition unverified".into());
+            }
             if crate::library_capture::matches_grid(&scenes.grid.locale, &scenes.grid.grid_appids) {
                 let state = match manifest.library_grid_state.as_deref() {
                     Some(path) => crate::library_capture::LibraryCapture::read(

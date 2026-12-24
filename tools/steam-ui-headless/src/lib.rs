@@ -39,6 +39,7 @@ pub(crate) struct CaptureCanvas {
     pub(crate) dpr: f32,
     pub(crate) chrome_scale: f32,
     pub(crate) footer_css: Option<f32>,
+    pub(crate) separate_detail_footer: bool,
     pub(crate) display_color_entry: Option<scene::display_color_capture::DisplayColorCapture>,
     pub(crate) internet_peer: Option<scene::settings_capture::peer::PeerCapture>,
 }
@@ -57,6 +58,7 @@ impl CaptureCanvas {
                 dpr: viewport.dpr(),
                 chrome_scale: 1.0,
                 footer_css: Some(41.5),
+                separate_detail_footer: false,
                 display_color_entry: viewport.display_color_entry,
                 internet_peer: viewport.internet_peer,
             }
@@ -66,6 +68,7 @@ impl CaptureCanvas {
                 dpr: 1.0,
                 chrome_scale: HEIGHT as f32 / 720.0,
                 footer_css: None,
+                separate_detail_footer: false,
                 display_color_entry: None,
                 internet_peer: None,
             }
@@ -87,7 +90,9 @@ impl CaptureCanvas {
 const CLEAR: [u8; 4] = [14, 20, 27, 255];
 
 /// No application, OS, input, or power backend exists in this executable.
-pub struct RenderOnly(());
+pub struct RenderOnly {
+    detail_footer_probe: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostAction {
@@ -104,10 +109,17 @@ pub enum Effect {
 impl RenderOnly {
     pub fn from_flag(flag: Option<&OsStr>) -> Result<Self, &'static str> {
         if flag == Some(OsStr::new("1")) {
-            Ok(Self(()))
+            Ok(Self { detail_footer_probe: false })
         } else {
             Err("set AURORA_HEADLESS_RENDER_ONLY=1 to render")
         }
+    }
+
+    /// Explicit render-only A/B diagnostic; never the default or a visual
+    /// parity claim. Requires a measured TUNIC Activity binding and true blur.
+    pub fn with_detail_footer_probe(mut self) -> Self {
+        self.detail_footer_probe = true;
+        self
     }
 
     /// The adapter for future scenes that expose a host-action callback.
@@ -233,7 +245,15 @@ impl RenderOnly {
         } else {
             i18n::Lang::English
         };
-        let canvas = CaptureCanvas::with_viewport(reference, &viewport);
+        let mut canvas = CaptureCanvas::with_viewport(reference, &viewport);
+        if self.detail_footer_probe &&
+            (!reference || scene != Scene::DetailChrome || viewport.settings.is_none()
+                || presentation.detail != Some(fixture::BoundDetail::InstalledActivity)
+                || !presentation.detail_has_blur)
+        {
+            return Err("Detail footer probe requires four measured layouts, bound TUNIC Activity, and same-game blur");
+        }
+        canvas.separate_detail_footer = self.detail_footer_probe;
         let ctx = egui::Context::default();
         if matches!(scene, Scene::SettingsDisplayColorEntry | Scene::SettingsInternetPeer) {
             scene::display_color_capture::configure_caption_context(&ctx);
@@ -252,6 +272,7 @@ impl RenderOnly {
             .entry(egui::ViewportId::ROOT)
             .or_default()
             .native_pixels_per_point = Some(canvas.dpr);
+        let footer_input = canvas.separate_detail_footer.then(|| input.clone());
         let mut out = ctx.run_ui(input, |ui| {
             let settings = if reference { viewport.settings.as_ref() } else { None };
             scene.paint(ui.painter(), screen, canvas, language, textures, presentation, settings);
@@ -264,7 +285,35 @@ impl RenderOnly {
         if primitives.is_empty() {
             return Err("production painter emitted no primitives");
         }
-        Frame::from_primitives(&primitives, &atlas, textures, out.pixels_per_point)
+        let mut frame = Frame::from_primitives(&primitives, &atlas, textures, out.pixels_per_point)?;
+        if let Some(input) = footer_input {
+            let bottom = canvas.footer_css.expect("measured footer");
+            let bar = Rect::from_min_max(egui::pos2(screen.left(), screen.bottom() - bottom), screen.max);
+            // Blur only the already-composited scene, before any footer ink.
+            if !scene::detail_body_paint::compose_detail_footer_rgba(&mut frame.rgba, WIDTH, HEIGHT, bar, canvas.dpr) {
+                return Err("invalid Detail footer backdrop bounds");
+            }
+
+            let footer_ctx = egui::Context::default();
+            footer_ctx.set_fonts(scene::fixture_fonts(false, fonts));
+            let mut out = footer_ctx.run_ui(input, |ui| {
+                let painter = ui.painter().with_clip_rect(bar);
+                scene::detail_body_paint::paint_detail_footer_material(
+                    &painter, bar, scene::detail_body_paint::DetailFooterMaterial::BlurredFrame,
+                );
+                capture_footer::paint(
+                    &painter, bar,
+                    capture_footer::Legend::KeyboardNavigation, language, canvas.dpr,
+                );
+            });
+            if out.pixels_per_point != canvas.dpr {
+                return Err("Detail footer did not apply the capture DPR");
+            }
+            let atlas = TexturePixels::from_delta(&mut out.textures_delta)?;
+            let ink = footer_ctx.tessellate(out.shapes, out.pixels_per_point);
+            frame.paint_primitives(&ink, &atlas, &[], canvas.dpr)?;
+        }
+        Ok(frame)
     }
 }
 
@@ -281,10 +330,21 @@ impl Frame {
         fixtures: &[FixtureTexture],
         dpr: f32,
     ) -> Result<Self, &'static str> {
+        let mut frame = Self { rgba: CLEAR.repeat(WIDTH * HEIGHT) };
+        frame.paint_primitives(primitives, atlas, fixtures, dpr)?;
+        Ok(frame)
+    }
+
+    fn paint_primitives(
+        &mut self,
+        primitives: &[ClippedPrimitive],
+        atlas: &TexturePixels,
+        fixtures: &[FixtureTexture],
+        dpr: f32,
+    ) -> Result<(), &'static str> {
         if !dpr.is_finite() || dpr <= 0.0 {
             return Err("invalid pixel ratio");
         }
-        let mut rgba = CLEAR.repeat(WIDTH * HEIGHT);
         let screen = Rect::from_min_max(Pos2::ZERO, egui::pos2(WIDTH as f32, HEIGHT as f32));
         for ClippedPrimitive {
             clip_rect,
@@ -342,7 +402,7 @@ impl Frame {
             }
             for tri in mesh.triangles() {
                 raster_triangle(
-                    &mut rgba,
+                    &mut self.rgba,
                     tri.map(|i| {
                         let mut v = mesh.vertices[i as usize];
                         v.pos = to_px(v.pos);
@@ -354,7 +414,7 @@ impl Frame {
                 )?;
             }
         }
-        Ok(Self { rgba })
+        Ok(())
     }
 
     pub fn write_png(&self, target: impl Write) -> Result<(), Box<dyn Error>> {
@@ -1122,4 +1182,15 @@ mod tests {
         assert_eq!(pixel(&menu.rgba, 65, 1060), pixel(&home.rgba, 65, 1060));
     }
 
+}
+
+#[cfg(test)]
+mod detail_footer_probe_tests {
+    #[test]
+    fn probe_is_explicit_and_refuses_synthetic_or_other_scene() {
+        use crate::{RenderOnly, Scene};
+        let gate = RenderOnly::from_flag(Some(std::ffi::OsStr::new("1"))).unwrap().with_detail_footer_probe();
+        assert!(gate.capture(Scene::DetailChrome).is_err());
+        assert!(gate.capture(Scene::HomeFooterWash).is_err());
+    }
 }

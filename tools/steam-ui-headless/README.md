@@ -221,3 +221,31 @@ python -B 'D:\Aurora-Tools\odin3-ui-shell-diff.py' --ref "$golden\home.topbar.de
 Repeat for the matched Library and Detail references if evaluating those
 smoke states. Scores diagnose differences; they do not establish device
 rendering fidelity or completion of unsupported scenes.
+
+### Detail footer A/B probe
+
+The hero veil, same-game reflection/body tint, and retained Detail footer
+material use production-owned code also used by the live Steam skin. The
+frame-backed diagnostic uses the shared footer painter's alternate material;
+live Glow currently has no verified pre-footer frame adapter, so desktop
+retains its normal material rather than substituting a screenshot or hero
+texture for the composited lower scene.
+
+The retained measured TUNIC Detail default still uses the best candidate and
+reports missing independent Activity state. To evaluate actual scene readback
+without replacing that default, append `--detail-footer-probe` as the **last**
+argument of the measured `detail-chrome OUTPUT.png --fixture-dir DIR` invocation
+above, using a fresh output file and the same fixture/layout digests. All four
+measured layout sidecars, the bound installed TUNIC Activity, and its separate
+same-game blur are required. The probe is not admitted to `--all`, other scenes
+or synthetic smoke. No environment setting changes the default.
+
+The opt-in uses the actual composed pre-footer candidate (not gold pixels and
+not a sampled/fitted color): three separable box passes per axis approximate
+CSS `blur(100px)` at the measured DPR, a black .50 overlay, an independent 1 CSS
+pixel 0/.05/.05/0 border, then the undimmed localized legend. Its missing
+lower Activity data makes the result diagnostic only, not compositor parity.
+Omit the switch for immediate rollback. Keep the before/after raw frames
+and zero-mask metrics; do not promote this probe on threshold alone. This
+path cannot attest to native scroll, owner routing, Gear/QAM/menu/OSK/modal
+stacking or device acceptance.

@@ -15,7 +15,7 @@ use i18n::{Lang, tr_for_language};
 pub(crate) use paint::GlyphFamily;
 
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/detail_body_paint.rs"]
-mod detail_body_paint;
+pub(crate) mod detail_body_paint;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/home_hero_paint.rs"]
 mod home_hero_paint;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/library_backplate_paint.rs"]
@@ -303,7 +303,7 @@ impl Scene {
                 }
             }
         }
-        if self != Self::HomeHeader {
+        if self != Self::HomeHeader && !canvas.separate_detail_footer {
             let bar = Rect::from_min_max(
                 pos2(screen.left(), screen.bottom() - bottom_height),
                 screen.max,
@@ -1053,25 +1053,18 @@ fn paint_bound_detail(
         SpPalette::GLASS_RADIAL_CENTER,
         SpPalette::GLASS_RADIAL_EDGE,
     );
-    let body = Rect::from_min_max(pos2(screen.left(), hero.bottom()), screen.max);
-    if body.is_positive() {
-        p.rect_filled(body, 0, Color32::from_rgba_unmultiplied(14, 20, 27, 64));
+    let blur = (detail_has_blur && textures.get(DETAIL_HERO_BLUR_INDEX).is_some())
+        .then(|| crate::fixture::id(DETAIL_HERO_BLUR_INDEX));
+    if let Some(texture) = blur {
+        detail_body_paint::paint_detail_hero_blur_base(p, hero, screen, texture);
     }
-    if detail_has_blur && textures.get(DETAIL_HERO_BLUR_INDEX).is_some() {
-        // Same source beneath the sharp Hero and on the double-size lower
-        // layer centered on the seam, at the captured dsh44 CSS opacity.
-        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-        let id = crate::fixture::id(DETAIL_HERO_BLUR_INDEX);
-        p.with_clip_rect(hero.intersect(screen)).image(id, hero, uv, Color32::WHITE);
-        let lower = Rect::from_min_size(
-            pos2(hero.center().x - hero.width(), hero.bottom()),
-            hero.size() * 2.0,
-        );
-        if body.is_positive() {
-            p.with_clip_rect(body).image(id, lower, uv, Color32::WHITE.gamma_multiply(0.20));
-        }
-    }
+    detail_body_paint::paint_detail_reflected_body(p, hero, screen, blur);
     image_cover(p, hero, HERO_INDEX, textures[HERO_INDEX].size());
+    if canvas.footer_css.is_some() {
+        let fade = snapshot_rect(screen, canvas, [0.0, 0.0, 1353.5, SpMetrics::DETAIL_TOP_GRADIENT_HEIGHT])
+            .intersect(hero);
+        detail_body_paint::paint_detail_hero_veil(&p.with_clip_rect(hero.intersect(screen)), hero, fade, false);
+    }
     let logo = snapshot_rect(screen, canvas, [26.0, 89.5, 436.0, 245.5]);
     let [w, h] = textures[LOGO_INDEX].size();
     let logo_scale = (logo.width() / w as f32).min(logo.height() / h as f32);

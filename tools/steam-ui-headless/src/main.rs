@@ -12,7 +12,7 @@ usage: aurora-steam-ui-headless OUTPUT.png
        aurora-steam-ui-headless SCENE OUTPUT.png [--fixture-dir DIR | --texture PNG]
        aurora-steam-ui-headless --all NEW_DIRECTORY [--fixture-dir DIR | --texture PNG]
        aurora-steam-ui-headless --list-scenes
-All outputs must be fresh. --texture overrides only home-recents-textured.
+All outputs must be fresh. --texture overrides only home-recents-textured.\nOptional --detail-footer-probe (last argument): measured TUNIC detail-chrome with --fixture-dir only; diagnostic, not parity.
 Fixture settings-chrome and --all require AURORA_HEADLESS_CAPTURE_LAYOUT_DIR.
 Optional recorded state: AURORA_HEADLESS_SETTINGS_STATE_FILE (anonymous .settings-state.json).
 Opt-in settings-display-color-entry (narrow parent ROI, not --all): AURORA_HEADLESS_DISPLAY_COLOR_STATE_FILE.\nOpt-in settings-internet-peer (anonymous scrolled rows, not --all): AURORA_HEADLESS_INTERNET_PEER_STATE_FILE.";
@@ -71,8 +71,12 @@ fn parse_assets(args: &[OsString], scene: Option<Scene>) -> Result<Assets, Box<d
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let gate = RenderOnly::from_flag(env::var_os("AURORA_HEADLESS_RENDER_ONLY").as_deref())?;
-    let args: Vec<_> = env::args_os().skip(1).collect();
+    let mut gate = RenderOnly::from_flag(env::var_os("AURORA_HEADLESS_RENDER_ONLY").as_deref())?;
+    let mut args: Vec<_> = env::args_os().skip(1).collect();
+    let detail_probe = args.last().is_some_and(|a| a == "--detail-footer-probe");
+    if detail_probe {
+        args.pop();
+    }
     if args.len() == 1 && args[0] == "--list-scenes" {
         for scene in Scene::ALL {
             println!("{}", scene.name());
@@ -141,6 +145,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             None => None,
         }
     };
+    if detail_probe {
+        if scene != Some(Scene::DetailChrome)
+            || !matches!(&assets, Assets::Directory(_)) || viewport.is_none()
+        {
+            return Err("Detail footer probe requires detail-chrome --fixture-dir and measured layout directory".into());
+        }
+        gate = gate.with_detail_footer_probe();
+        eprintln!("DIAGNOSTIC ONLY: same-frame Detail footer readback; Activity underlay state incomplete, not a parity pass. Omit --detail-footer-probe for retained result.");
+    }
     // Do not leave a partial --all output directory or misleading Settings
     // PNG if the manifest fixture is missing the measured Internet body.
     if matches!(&assets, Assets::Directory(_)) {

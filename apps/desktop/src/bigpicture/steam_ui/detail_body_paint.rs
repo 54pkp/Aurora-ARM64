@@ -295,18 +295,42 @@ pub(super) fn detail_cover_uv(image: egui::Vec2, rect: Rect) -> Option<Rect> {
 
 pub(super) fn paint_detail_hero_veil(
     p: &Painter,
-    layout: &GameDetailHeroLayout,
+    hero: Rect,
+    mut rect: Rect,
     native_sharp: bool,
 ) {
-    let mut rect = layout.top_gradient_rect;
-    if native_sharp
-        && primitives::rect_is_finite(rect)
-        && primitives::rect_is_finite(layout.hero_rect)
-    {
-        // Existing production reference calibration, with the artwork seam fixed.
-        rect.max.y = (rect.top() + rect.height() * (19.0 / 18.0)).min(layout.hero_rect.bottom());
+    if native_sharp && primitives::rect_is_finite(rect) && primitives::rect_is_finite(hero) {
+        // Retain the native sharp-Hero extension; explicit measured geometry is already final.
+        rect.max.y = (rect.top() + rect.height() * (19.0 / 18.0)).min(hero.bottom());
     }
     primitives::sp_vertical_gradient(p, rect, SpPalette::BAR_TRANSLUCENT_BG, Color32::TRANSPARENT);
+}
+
+/// Paint beneath the caller's sharp Hero without substituting a sharp image
+/// or screenshot for the optional separate, same-game blur asset.
+#[allow(dead_code)] // Used only when the caller resolves a separate base layer.
+pub(super) fn paint_detail_hero_blur_base(
+    p: &Painter, hero: Rect, clip: Rect, texture: egui::TextureId,
+) {
+    let clip = hero.intersect(clip).intersect(p.clip_rect());
+    if clip.is_positive() {
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        p.with_clip_rect(clip).image(texture, hero, uv, Color32::WHITE);
+    }
+}
+
+/// TC-6 C02: composite the actual same-game reflection before the .25 body tint.
+/// Missing blur is a valid measured state, never an invitation to guess a texture.
+pub(super) fn paint_detail_reflected_body(
+    p: &Painter, hero: Rect, viewport: Rect, texture: Option<egui::TextureId>,
+) {
+    if !primitives::rect_is_finite(hero) || !primitives::rect_is_finite(viewport) { return; }
+    let body = Rect::from_min_max(pos2(viewport.left(), hero.bottom().max(viewport.top())), viewport.max);
+    if !body.is_positive() { return; }
+    if let Some(texture) = texture {
+        paint_detail_blur_reflection(p, hero, body, texture);
+    }
+    p.rect_filled(body, 0, Color32::from_rgba_unmultiplied(14, 20, 27, 64));
 }
 
 pub(super) const DETAIL_PLAY_IDLE_FACE: Color32 =
@@ -599,4 +623,209 @@ pub(super) fn paint_detail_sampled_wash(
         }
     }
     p.with_clip_rect(clip).add(egui::Shape::mesh(mesh));
+}
+
+/// BlurredFrame means the caller has already composited this frame's
+/// background into the footer region. Raw hero art is not that background.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DetailFooterMaterial {
+    Retained,
+    #[allow(dead_code)] // Live Glow does not yet provide a pre-footer frame.
+    BlurredFrame,
+}
+
+/// One Detail footer painter shared by desktop and headless; input prompts
+/// are drawn after the material and never sampled into it.
+pub(crate) fn paint_detail_footer_material(
+    p: &Painter, bar: Rect, material: DetailFooterMaterial,
+) {
+    if !primitives::rect_is_finite(bar) { return; }
+    let hairline = Rect::from_min_max(bar.min, pos2(bar.right(), (bar.top() + 1.0).min(bar.bottom())));
+    if material == DetailFooterMaterial::Retained {
+        p.rect_filled(bar, 0, SpPalette::BAR_TRANSLUCENT_BG);
+        w::gradient(p, bar, Color32::from_rgba_unmultiplied(37, 40, 42, 192),
+            Color32::from_rgba_unmultiplied(31, 34, 36, 192), false);
+        primitives::sp_gradient_divider(p, hairline, SpPalette::FOOTER_TOP_HAIRLINE);
+        return;
+    }
+
+    // D03: independent 1pt border, with .05 white from 25% through 75%.
+    let peak = SpPalette::FOOTER_TOP_HAIRLINE;
+    let edge = Color32::TRANSPARENT;
+    let mut mesh = egui::Mesh::default();
+    for (x, color) in [(0.0, edge), (0.25, peak), (0.75, peak), (1.0, edge)] {
+        let left = hairline.left() + x * hairline.width();
+        mesh.colored_vertex(pos2(left, hairline.top()), color);
+        mesh.colored_vertex(pos2(left, hairline.bottom()), color);
+    }
+    for i in [0, 2, 4] {
+        mesh.add_triangle(i, i + 2, i + 3);
+        mesh.add_triangle(i, i + 3, i + 1);
+    }
+    p.add(mesh);
+}
+
+/// CPU adapter for an already-composed, opaque frame. The desktop renderer
+/// cannot furnish one today; do not substitute a stale screenshot, upper
+/// Hero texture, or full-window readback from within production draw().
+#[allow(dead_code)] // Used by the render-only harness, not the live egui backend.
+pub(crate) fn compose_detail_footer_rgba(
+    rgba: &mut [u8], w: usize, h: usize, bar: Rect, pixels_per_point: f32,
+) -> bool {
+    if !primitives::rect_is_finite(bar) || !pixels_per_point.is_finite() || pixels_per_point <= 0.0
+        || w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(rgba.len())
+        || (bar.left() * pixels_per_point).abs() > 0.5
+        || (bar.right() * pixels_per_point - w as f32).abs() > 0.5
+        || (bar.bottom() * pixels_per_point - h as f32).abs() > 0.5
+        || bar.top() < 0.0
+    {
+        return false;
+    }
+    let first_row = (bar.top() * pixels_per_point - 0.5).ceil() as usize;
+    if first_row >= h { return false; }
+    // Three separable box passes approximate the measured CSS blur(100px).
+    let radius = (100.0 * pixels_per_point).round() as usize;
+    soften_detail_footer_rgba(rgba, w, h, first_row, radius);
+    true
+}
+
+fn soften_detail_footer_rgba(rgba: &mut [u8], w: usize, h: usize, first_row: usize, radius: usize) {
+    if w == 0 || h == 0 || first_row >= h
+        || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(rgba.len())
+    {
+        return;
+    }
+    let mut a: Vec<[u8; 3]> = rgba.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect();
+    let mut b = vec![[0; 3]; a.len()];
+    let radius = radius.min(256);
+    for _ in 0..3 {
+        box_pass(&a, &mut b, w, h, radius, false);
+        box_pass(&b, &mut a, w, h, radius, true);
+    }
+    for (dest, src) in rgba[first_row * w * 4..].chunks_exact_mut(4).zip(&a[first_row * w..]) {
+        for c in 0..3 {
+            dest[c] = src[c] / 2;
+        }
+    }
+}
+
+fn box_pass(src: &[[u8; 3]], dst: &mut [[u8; 3]], w: usize, h: usize, r: usize, vertical: bool) {
+    let (lines, len, line_stride, step) = if vertical { (w, h, 1, w) } else { (h, w, w, 1) };
+    let divisor = (2 * r + 1) as i32;
+    for line in 0..lines {
+        let base = line * line_stride;
+        let at = |position: usize| src[base + position.min(len - 1) * step];
+        let mut sum = at(0).map(|c| c as i32 * (r + 1) as i32);
+        for k in 1..=r {
+            let p = at(k);
+            for c in 0..3 {
+                sum[c] += p[c] as i32;
+            }
+        }
+        for k in 0..len {
+            dst[base + k * step] = sum.map(|c| ((c + divisor / 2) / divisor) as u8);
+            let add = at(k + r + 1);
+            let remove = at(k.saturating_sub(r));
+            for c in 0..3 {
+                sum[c] += add[c] as i32 - remove[c] as i32;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod detail_material_tests {
+    use super::*;
+
+    #[test]
+    fn shared_body_material_uses_reflection_then_body_tint() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_max(Pos2::ZERO, pos2(192.0, 108.0));
+        let hero = Rect::from_min_max(Pos2::ZERO, pos2(192.0, 51.0));
+        let owner = Rect::from_min_max(pos2(8.0, 62.0), pos2(184.0, 92.0));
+        let art = egui::TextureId::User(7);
+        let tint = Color32::from_rgba_unmultiplied(14, 20, 27, 64);
+        for blur in [None, Some(art)] {
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(owner);
+                paint_detail_reflected_body(&p, hero, viewport, blur);
+            });
+            frame.textures_delta.clear();
+            let underlay = frame.shapes.iter().position(|shape| {
+                matches!(&shape.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == art)
+            });
+            let wash = frame.shapes.iter().position(|shape| {
+                matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == tint)
+            }).expect("valid body always paints its foreground tint");
+            assert_eq!(frame.shapes[wash].clip_rect, owner);
+            if blur.is_some() {
+                let underlay = underlay.expect("real reflection contributes a mesh");
+                assert!(underlay < wash);
+                assert_eq!(frame.shapes[underlay].clip_rect, owner);
+            } else {
+                assert!(underlay.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn shared_footer_modes_never_dim_the_composed_backdrop_twice() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_max(Pos2::ZERO, pos2(192.0, 108.0));
+        let bar = Rect::from_min_max(pos2(0.0, 80.0), screen.max);
+        for (material, expected_vertices) in [
+            (DetailFooterMaterial::Retained, 6),
+            (DetailFooterMaterial::BlurredFrame, 8),
+        ] {
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_detail_footer_material(&ui.painter().with_clip_rect(bar), bar, material);
+            });
+            frame.textures_delta.clear();
+            assert_eq!(frame.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == SpPalette::BAR_TRANSLUCENT_BG)
+            }), material == DetailFooterMaterial::Retained);
+            let border = frame.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) if mesh.vertices.len() == expected_vertices => {
+                    assert_eq!(shape.clip_rect, bar);
+                    Some(mesh)
+                }
+                _ => None,
+            }).expect("the selected material draws its independent hairline");
+            assert!(border.vertices.iter().all(|v| (bar.top()..=bar.top()+1.0).contains(&v.pos.y)));
+        }
+    }
+
+    #[test]
+    fn footer_composition_rejects_nonmatching_frame_geometry_without_mutation() {
+        let size = [15, 15];
+        let mut frame = [100, 120, 140, 255].repeat(size[0] * size[1]);
+        let original = frame.clone();
+        let bar = Rect::from_min_max(pos2(0.0, 10.0), pos2(15.0, 15.0));
+        for (bounds, dpr) in [(bar.translate(vec2(1.0, 0.0)), 1.0), (bar, 2.0), (bar, f32::NAN)] {
+            assert!(!compose_detail_footer_rgba(&mut frame, size[0], size[1], bounds, dpr));
+            assert_eq!(frame, original);
+        }
+        assert!(compose_detail_footer_rgba(&mut frame, size[0], size[1], bar, 1.0));
+        assert_eq!(&frame[..600], &original[..600]);
+        assert_eq!(&frame[600..604], &[50, 60, 70, 255]);
+    }
+
+    #[test]
+    fn footer_reads_the_preceding_frame_and_only_changes_the_reserved_rows() {
+        let (w, h, y) = (15, 15, 10);
+        let mut baseline = vec![100, 120, 140, 255].repeat(w * h);
+        let original = baseline.clone();
+        soften_detail_footer_rgba(&mut baseline, w, h, y, 3);
+        assert_eq!(&baseline[..y * w * 4], &original[..y * w * 4]);
+        assert_eq!(&baseline[y * w * 4..][..4], &[50, 60, 70, 255]);
+        let mut changed = original;
+        for row in 6..y {
+            for col in 4..=10 {
+                changed[(row * w + col) * 4] = 255;
+            }
+        }
+        soften_detail_footer_rgba(&mut changed, w, h, y, 3);
+        assert!(changed[(y * w + 7) * 4] > baseline[(y * w + 7) * 4]);
+        assert_eq!(changed[(y * w + 7) * 4 + 3], 255);
+    }
 }

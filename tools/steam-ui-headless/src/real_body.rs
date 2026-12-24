@@ -154,7 +154,7 @@ pub(super) fn paint_detail(
     let texture = sized(fixture::HERO_INDEX, hero);
     if let Some(uv) = detail_body_paint::detail_cover_uv(texture.size, layout.hero_rect) {
         p.image(texture.id, layout.hero_rect, uv, Color32::WHITE);
-        detail_body_paint::paint_detail_hero_veil(p, &layout, true);
+        detail_body_paint::paint_detail_hero_veil(p, layout.hero_rect, layout.top_gradient_rect, true);
         let (edge, shade) = detail_body_paint::detail_hero_edge_shade(layout.hero_rect, true);
         primitives::sp_vertical_gradient(p, edge, Color32::TRANSPARENT, shade);
         let art = egui::ColorImage::new(hero.size(), hero.0.pixels.clone());

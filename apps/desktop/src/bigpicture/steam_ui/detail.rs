@@ -39,11 +39,11 @@ pub(crate) use super::detail_body_paint::GameDetailHeroLayout;
 use super::detail_body_paint::{
     detail_cover_uv, detail_hero_edge_shade, detail_hero_layout_scoped, paint_detail_hero_veil,
     paint_detail_icon_face, paint_detail_installed_play_face, detail_sample_wash, paint_detail_sampled_wash, DetailWash,
-    detail_blur_reflection_rect, paint_detail_blur_reflection, detail_friend_card_rects,
+    detail_blur_reflection_rect, paint_detail_reflected_body, detail_friend_card_rects,
     STATS_GAP_PX, DETAIL_BODY_WASH_COLUMNS,
 };
 #[cfg(test)]
-use super::detail_body_paint::DETAIL_PLAY_IDLE_FACE;
+use super::detail_body_paint::{DETAIL_PLAY_IDLE_FACE, paint_detail_blur_reflection};
 use super::primitives::{self, SpButtonKind, SpTabAddon, SpTabItem};
 
 const HEADER_FADE_SCROLL_PX: f32 = 140.0;
@@ -1176,7 +1176,7 @@ fn paint_detail_top_veil(
 ) {
     let native_sharp = style.native_ambient && !style.high_contrast && hero_ready && !behind_gear
         && !hero_url.starts_with("file://");
-    paint_detail_hero_veil(p, layout, native_sharp);
+    paint_detail_hero_veil(p, layout.hero_rect, layout.top_gradient_rect, native_sharp);
 }
 
 fn detail_hero_cover_uv(art: egui::load::SizedTexture, rect: Rect) -> Option<Rect> {
@@ -1239,7 +1239,7 @@ fn paint_detail_body_material(
     p: &Painter, hero: Rect, page_clip: Rect, body: DetailBodyMaterial, style: DetailPaintStyle,
 ) {
     if style.native_ambient && !style.high_contrast && let Some(blur) = body.reflection {
-        paint_detail_blur_reflection(p, hero, page_clip, blur.id);
+        paint_detail_reflected_body(p, hero, page_clip, Some(blur.id));
         return;
     }
     if let Some(art) = body.texture {

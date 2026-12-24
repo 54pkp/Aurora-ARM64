@@ -1010,13 +1010,20 @@ fn paint_footer_chrome_for_home(
     // BasicFooter in the Home sample has a black 50% fill over the live
     // scene. Do not bake the colour of the previous reference or bleed
     // above the reserved bar into the last row of content.
-    p.rect_filled(bar_rect, CornerRadius::ZERO, fill);
+    let shared_detail = !opaque && odin == Some(PageChrome::Detail);
+    if shared_detail {
+        detail_body_paint::paint_detail_footer_material(
+            p, bar_rect, detail_body_paint::DetailFooterMaterial::Retained,
+        );
+    } else {
+        p.rect_filled(bar_rect, CornerRadius::ZERO, fill);
+    }
     if home && !opaque {
         if !odin_home {
             paint_home_footer_wash(p, bar_rect);
         }
-    } else if odin.is_some() {
-        // The recorded uncovered Library/Detail/Settings bars are charcoal,
+    } else if odin.is_some() && !shared_detail {
+        // The recorded uncovered Library and Settings bars are charcoal,
         // not the flat black used by a modal. Keep the scene's own frame
         // below; Home is already composited above.
         let (top, bottom) = if odin == Some(PageChrome::Settings) {
@@ -1038,7 +1045,9 @@ fn paint_footer_chrome_for_home(
         bar_rect.min,
         pos2(bar_rect.right(), (bar_rect.top() + hairline_h).min(bar_rect.bottom())),
     );
-    primitives::sp_gradient_divider(p, hairline_rect, SpPalette::FOOTER_TOP_HAIRLINE);
+    if !shared_detail {
+        primitives::sp_gradient_divider(p, hairline_rect, SpPalette::FOOTER_TOP_HAIRLINE);
+    }
 
     // 3. Preserve the old keyboard, covered, and non-Home routes. Only
     // the uncovered native Home controller legend has matching goldens.

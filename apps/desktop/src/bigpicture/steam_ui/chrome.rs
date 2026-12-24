@@ -24,6 +24,7 @@ use super::super::input::Press;
 use super::super::paint::{self, GlyphFamily};
 use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
 use super::super::{BigPicture, Frame, Page, Tab, nav_sound, quick_access, screens};
+use super::detail_body_paint;
 use super::footer_wash::paint_home_footer_wash;
 use super::glyphs::{self, GlyphStyle, SteamGlyph};
 use super::home::HomeFooter;
