@@ -956,15 +956,18 @@ impl depot::cdn::AuthTokenProvider for SteamCdnAuth {
                 .await
             {
                 Ok(r) => r,
-                Err(net::Error::Disconnected) => {
-                    // Retry once if the session reconnected while this request was in flight.
+                Err(e) if e.is_retryable() || conn.is_closed() => {
+                    // Retry once if the session reconnected or hit a transient CM hiccup while in flight.
+                    if !conn.is_closed() {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
                     if let Some(fresh) = Self::live_connection(&mut conn_rx).await {
                         conn = fresh;
                         conn.call("ContentServerDirectory.GetCDNAuthToken#1", &req)
                             .await
                             .map_err(|e| e.to_string())?
                     } else {
-                        return Err("disconnected from Steam".to_string());
+                        return Err(e.to_string());
                     }
                 }
                 Err(e) => return Err(e.to_string()),
@@ -1011,7 +1014,10 @@ impl depot::cdn::ServerPoolRefresher for SteamServerRefresher {
                 .ok_or_else(|| "CM connection unavailable for server pool refresh".to_string())?;
             match content_servers_for_apps(&conn, cell_id, &app_ids).await {
                 Ok(servers) => Ok(servers),
-                Err(err) if conn.is_closed() => {
+                Err(err) if err.is_retryable() || conn.is_closed() => {
+                    if !conn.is_closed() {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
                     if let Some(fresh) = SteamCdnAuth::live_connection(&mut conn_rx).await {
                         content_servers_for_apps(&fresh, cell_id, &app_ids)
                             .await
@@ -1091,6 +1097,32 @@ where
     }
 }
 
+async fn call_cm_with_reconnect<T, F, Fut>(
+    conn_rx: &mut tokio::sync::watch::Receiver<Connection>,
+    mut op: F,
+) -> Result<T, depot::Error>
+where
+    F: FnMut(Connection) -> Fut,
+    Fut: std::future::Future<Output = Result<T, depot::Error>>,
+{
+    let conn = SteamCdnAuth::live_connection(conn_rx)
+        .await
+        .ok_or_else(|| depot::Error::Io(std::io::ErrorKind::NotConnected.into()))?;
+    match op(conn.clone()).await {
+        Ok(val) => Ok(val),
+        Err(err) if err.is_retryable() || conn.is_closed() => {
+            if !conn.is_closed() {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            let Some(fresh) = SteamCdnAuth::live_connection(conn_rx).await else {
+                return Err(err);
+            };
+            op(fresh).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn cm_transport_error(error: &net::Error) -> Option<depot::Error> {
     use std::io::ErrorKind::*;
     match error {
@@ -1098,17 +1130,32 @@ fn cm_transport_error(error: &net::Error) -> Option<depot::Error> {
             Some(depot::Error::Io(NotConnected.into()))
         }
         net::Error::NoServers => Some(depot::Error::NoServers),
-        net::Error::WebSocket(_) => Some(depot::Error::Io(ConnectionReset.into())),
-        net::Error::Http(err) if failure::is_http_transport(err) => {
-            Some(depot::Error::Io(ConnectionReset.into()))
-        }
+        net::Error::WebSocket(_) => error
+            .classify()
+            .is_retryable()
+            .then(|| depot::Error::Io(ConnectionReset.into())),
+        net::Error::Http(err) => (failure::is_http_transport(err) || error.classify().is_retryable())
+            .then(|| depot::Error::Io(ConnectionReset.into())),
+        net::Error::EResult(_, _) => (error.classify() == net::ErrorClass::ServiceTransient)
+            .then(|| depot::Error::Io(ConnectionReset.into())),
         net::Error::Io(io_err) => {
+            if io_err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<net::ProxyTunnelError>())
+                .is_some()
+            {
+                return error
+                    .classify()
+                    .is_retryable()
+                    .then(|| depot::Error::Io(ConnectionReset.into()));
+            }
             let kind = io_err.kind();
             if matches!(
                 kind,
                 ConnectionAborted
                     | ConnectionRefused
                     | ConnectionReset
+                    | BrokenPipe
                     | NotConnected
                     | NetworkUnreachable
                     | HostUnreachable
@@ -1127,9 +1174,25 @@ fn cm_transport_error(error: &net::Error) -> Option<depot::Error> {
 fn pause_interrupted_read(err: &depot::Error) -> bool {
     use std::io::ErrorKind::*;
     match err {
-        depot::Error::Io(e) => matches!(e.kind(), Interrupted | TimedOut | ConnectionReset |
-            ConnectionAborted | NotConnected | NetworkUnreachable | HostUnreachable),
-        depot::Error::Http(e) => failure::is_http_transport(e),
+        depot::Error::Io(e) => matches!(
+            e.kind(),
+            Interrupted
+                | TimedOut
+                | ConnectionReset
+                | ConnectionAborted
+                | ConnectionRefused
+                | BrokenPipe
+                | NotConnected
+                | NetworkUnreachable
+                | HostUnreachable
+        ),
+        depot::Error::Http(e) => {
+            failure::is_http_transport(e)
+                || matches!(
+                    err.classify(),
+                    depot::ErrorClass::ProxyOrGateway | depot::ErrorClass::RateLimited
+                )
+        }
         depot::Error::NoServers => true,
         _ => false,
     }
@@ -1476,10 +1539,11 @@ pub(crate) async fn run_tracked(
         let mut rx = conn_rx.clone();
         let ids = filter_app_ids.clone();
         async move {
-            let conn = SteamCdnAuth::live_connection(&mut rx)
-                .await
-                .ok_or_else(|| depot::Error::Io(std::io::ErrorKind::NotConnected.into()))?;
-            content_servers_for_apps(&conn, cell_id, &ids).await
+            call_cm_with_reconnect(&mut rx, |conn| {
+                let ids = ids.clone();
+                async move { content_servers_for_apps(&conn, cell_id, &ids).await }
+            })
+            .await
         }
     })
     .await?;
@@ -1531,13 +1595,13 @@ pub(crate) async fn run_tracked(
             let app_id = app.app_id;
             let depot_id = d.id;
             async move {
-                let Some(live_conn) = SteamCdnAuth::live_connection(&mut rx).await else {
-                    return Err(depot::Error::Io(std::io::ErrorKind::NotConnected.into()));
-                };
-                match depot_key(&live_conn, app_id, depot_id).await {
-                    Err(DepotKeyError::Transport(err)) => Err(err),
-                    other => Ok(other),
-                }
+                call_cm_with_reconnect(&mut rx, |live_conn| async move {
+                    match depot_key(&live_conn, app_id, depot_id).await {
+                        Err(DepotKeyError::Transport(err)) => Err(err),
+                        other => Ok(other),
+                    }
+                })
+                .await
             }
         })
         .await;
@@ -1565,15 +1629,24 @@ pub(crate) async fn run_tracked(
             let depot_id = d.id;
             let branch = req.branch.clone();
             async move {
-                let live_conn = SteamCdnAuth::live_connection(&mut rx)
-                    .await
-                    .ok_or_else(|| depot::Error::Io(std::io::ErrorKind::NotConnected.into()))?;
-                request_code_tracked(&live_conn, app_id, depot_id, gid, &branch).await
+                call_cm_with_reconnect(&mut rx, |live_conn| {
+                    let branch = branch.clone();
+                    async move { request_code_tracked(&live_conn, app_id, depot_id, gid, &branch).await }
+                })
+                .await
             }
         })
         .await?;
         wait_if_paused(&progress).await?;
-        let raw = match run_pausable(&progress, || cdn.manifest(d.id, gid, code)).await {
+        let manifest_attempt = std::sync::atomic::AtomicU32::new(0);
+        let raw = match run_pausable(&progress, || {
+            if manifest_attempt.fetch_add(1, Ordering::Relaxed) > 0 {
+                cdn.reset_http_pool();
+            }
+            cdn.manifest(d.id, gid, code)
+        })
+        .await
+        {
             Ok(raw) => raw,
             Err(err) if err.is_auth_forbidden() => {
                 // MRCs rotate on 5-minute buckets; refresh MRC once on 401/403 before failing.
@@ -1584,17 +1657,27 @@ pub(crate) async fn run_tracked(
                     let depot_id = d.id;
                     let branch = req.branch.clone();
                     async move {
-                        let fresh_conn = SteamCdnAuth::live_connection(&mut rx)
-                            .await
-                            .ok_or_else(|| {
-                                depot::Error::Io(std::io::ErrorKind::NotConnected.into())
-                            })?;
-                        request_code_tracked(&fresh_conn, app_id, depot_id, gid, &branch).await
+                        call_cm_with_reconnect(&mut rx, |fresh_conn| {
+                            let branch = branch.clone();
+                            async move {
+                                request_code_tracked(&fresh_conn, app_id, depot_id, gid, &branch).await
+                            }
+                        })
+                        .await
                     }
                 })
                 .await;
                 match fresh_code {
-                    Ok(fresh_code) if fresh_code != code => run_pausable(&progress, || cdn.manifest(d.id, gid, fresh_code)).await?,
+                    Ok(fresh_code) if fresh_code != code => {
+                        let retry_attempt = std::sync::atomic::AtomicU32::new(0);
+                        run_pausable(&progress, || {
+                            if retry_attempt.fetch_add(1, Ordering::Relaxed) > 0 {
+                                cdn.reset_http_pool();
+                            }
+                            cdn.manifest(d.id, gid, fresh_code)
+                        })
+                        .await?
+                    }
                     Err(depot::Error::Cancelled) => return Err(depot::Error::Cancelled.into()),
                     Err(refresh_err) => {
                         let refresh_failure = Failure::from(refresh_err);
@@ -1951,7 +2034,20 @@ fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, d
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     return odin::publish(req, &vdf::write(&doc));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    std::fs::write(req.library.join("steamapps").join(format!("appmanifest_{}.acf", app.app_id)), vdf::write(&doc))
+    {
+        use std::io::Write;
+        let steamapps = req.library.join("steamapps");
+        std::fs::create_dir_all(&steamapps)?;
+        let acf = steamapps.join(format!("appmanifest_{}.acf", app.app_id));
+        let mut tmp = tempfile::Builder::new()
+            .prefix(&format!(".appmanifest_{}.", app.app_id))
+            .suffix(".tmp")
+            .tempfile_in(&steamapps)?;
+        tmp.write_all(vdf::write(&doc).as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&acf).map_err(|e| e.error)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3352,5 +3448,702 @@ mod throttle_tests {
         prog2.cancel.store(true, Ordering::Release);
         let cancelled = cancel_handle.await.unwrap().unwrap_err();
         assert!(matches!(cancelled, depot::Error::Cancelled));
+    }
+}
+
+#[cfg(test)]
+mod loopback_resilience_tests {
+    use super::*;
+    use sha1::{Digest, Sha1};
+    use std::collections::HashMap;
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::Mutex;
+
+    #[rustfmt::skip]
+    const AES_SBOX: [u8; 256] = [
+        0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+        0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+        0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+        0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+        0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+        0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+        0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+        0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+        0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+        0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+        0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+        0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+        0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+        0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+        0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+        0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+    ];
+
+    fn aes256_expand_key(key: &[u8; 32]) -> [[u8; 16]; 15] {
+        const RCON: [u8; 7] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40];
+        let mut w = [[0u8; 4]; 60];
+        for i in 0..8 {
+            w[i].copy_from_slice(&key[i * 4..i * 4 + 4]);
+        }
+        for i in 8..60 {
+            let mut t = w[i - 1];
+            if i % 8 == 0 {
+                t = [
+                    AES_SBOX[t[1] as usize] ^ RCON[i / 8 - 1],
+                    AES_SBOX[t[2] as usize],
+                    AES_SBOX[t[3] as usize],
+                    AES_SBOX[t[0] as usize],
+                ];
+            } else if i % 8 == 4 {
+                t = [
+                    AES_SBOX[t[0] as usize],
+                    AES_SBOX[t[1] as usize],
+                    AES_SBOX[t[2] as usize],
+                    AES_SBOX[t[3] as usize],
+                ];
+            }
+            for b in 0..4 {
+                w[i][b] = w[i - 8][b] ^ t[b];
+            }
+        }
+        let mut rk = [[0u8; 16]; 15];
+        for r in 0..15 {
+            for c in 0..4 {
+                rk[r][c * 4..c * 4 + 4].copy_from_slice(&w[r * 4 + c]);
+            }
+        }
+        rk
+    }
+
+    fn aes256_encrypt_block(rk: &[[u8; 16]; 15], input: [u8; 16]) -> [u8; 16] {
+        let xtime = |x: u8| (x << 1) ^ if x & 0x80 != 0 { 0x1b } else { 0 };
+        let mut s = input;
+        for i in 0..16 {
+            s[i] ^= rk[0][i];
+        }
+        for round in 1..=14 {
+            for b in &mut s {
+                *b = AES_SBOX[*b as usize];
+            }
+            let (s1, s5, s9, s13) = (s[1], s[5], s[9], s[13]);
+            s[1] = s5; s[5] = s9; s[9] = s13; s[13] = s1;
+            let (s2, s6, s10, s14) = (s[2], s[6], s[10], s[14]);
+            s[2] = s10; s[6] = s14; s[10] = s2; s[14] = s6;
+            let (s3, s7, s11, s15) = (s[3], s[7], s[11], s[15]);
+            s[3] = s15; s[7] = s3; s[11] = s7; s[15] = s11;
+            if round < 14 {
+                for col in 0..4 {
+                    let i = col * 4;
+                    let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                    let t = a0 ^ a1 ^ a2 ^ a3;
+                    s[i] ^= t ^ xtime(a0 ^ a1);
+                    s[i + 1] ^= t ^ xtime(a1 ^ a2);
+                    s[i + 2] ^= t ^ xtime(a2 ^ a3);
+                    s[i + 3] ^= t ^ xtime(a3 ^ a0);
+                }
+            }
+            for i in 0..16 {
+                s[i] ^= rk[round][i];
+            }
+        }
+        s
+    }
+
+    fn encrypt_depot_chunk(raw: &[u8], key: &[u8; 32], iv: [u8; 16]) -> (Vec<u8>, Vec<u8>) {
+        let sha = Sha1::digest(raw).to_vec();
+        let mut zip_buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("chunk", opts).unwrap();
+            zw.write_all(raw).unwrap();
+            zw.finish().unwrap();
+        }
+        let rk = aes256_expand_key(key);
+        let pad_len = 16 - (zip_buf.len() % 16);
+        zip_buf.extend(std::iter::repeat_n(pad_len as u8, pad_len));
+        let mut out = Vec::with_capacity(16 + zip_buf.len());
+        out.extend_from_slice(&aes256_encrypt_block(&rk, iv));
+        let mut prev = iv;
+        for blk in zip_buf.chunks_exact(16) {
+            let mut xored = [0u8; 16];
+            for i in 0..16 {
+                xored[i] = blk[i] ^ prev[i];
+            }
+            let ct = aes256_encrypt_block(&rk, xored);
+            out.extend_from_slice(&ct);
+            prev = ct;
+        }
+        assert_eq!(
+            depot::chunk::decode_verified(&out, key, raw.len() as u32, &sha).unwrap(),
+            raw
+        );
+        (sha, out)
+    }
+
+    fn hex_sha(sha: &[u8]) -> String {
+        sha.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[tokio::test]
+    async fn w94_l08_11_cm_error_classification_and_pause_interrupted_align_with_net_and_depot() {
+        use net::ProxyTunnelError;
+        use std::io;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. ProxyTunnelError & ServiceTransient EResult alignment from f342d672.
+        for transient_tunnel in [
+            ProxyTunnelError::TruncatedResponse,
+            ProxyTunnelError::TimedOut,
+            ProxyTunnelError::GatewayStatus(502),
+            ProxyTunnelError::GatewayStatus(503),
+            ProxyTunnelError::GatewayStatus(504),
+        ] {
+            let err = cm_transport_error(&net::Error::Io(transient_tunnel.into_io_error()))
+                .expect("transient proxy tunnel fault must map to depot transport error");
+            assert!(pause_interrupted_read(&err));
+            assert!(Failure::from(err).is_transient_network());
+        }
+        for fatal_tunnel in [
+            ProxyTunnelError::AuthRequired,
+            ProxyTunnelError::RefusedStatus(403),
+            ProxyTunnelError::MalformedStatusLine,
+        ] {
+            assert!(
+                cm_transport_error(&net::Error::Io(fatal_tunnel.into_io_error())).is_none(),
+                "{fatal_tunnel:?} must not auto-retry as transient transport"
+            );
+        }
+
+        for transient_er in [
+            10,
+            16,
+            eresult::SERVICE_UNAVAILABLE,
+            eresult::TRY_ANOTHER_CM,
+            eresult::RATE_LIMIT_EXCEEDED,
+            eresult::LOGIN_THROTTLED,
+        ] {
+            let err = cm_transport_error(&net::Error::EResult(transient_er, "busy".into()))
+                .expect("ServiceTransient EResult must map to transient transport");
+            assert!(Failure::from(err).is_transient_network());
+        }
+        assert!(cm_transport_error(&net::Error::EResult(eresult::ACCESS_DENIED, "denied".into())).is_none());
+
+        let bp = cm_transport_error(&net::Error::Io(io::Error::from(io::ErrorKind::BrokenPipe)))
+            .expect("BrokenPipe must map to transient transport");
+        assert!(pause_interrupted_read(&bp));
+        assert!(Failure::from(bp).is_transient_network());
+
+        // 2. pause_interrupted_read accepts proxy/gateway 502/503/429 while rejecting 403/407/404.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (status_line, expected_pausable) in [
+            ("502 Bad Gateway", true),
+            ("503 Service Unavailable", true),
+            ("429 Too Many Requests", true),
+            ("407 Proxy Authentication Required", false),
+            ("403 Forbidden", false),
+            ("404 Not Found", false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let line = status_line.to_string();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(format!("HTTP/1.1 {line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())
+                    .await;
+            });
+            let err = client
+                .get(format!("http://{addr}/manifest"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap_err()
+                .without_url();
+            srv.await.unwrap();
+            assert_eq!(
+                pause_interrupted_read(&depot::Error::Http(err)),
+                expected_pausable,
+                "status_line={status_line}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn w94_l08_11_loopback_proxy_drop_resumes_with_sha1_chunk_verification_without_restarting_from_zero() {
+        use depot::manifest::{Chunk, FileEntry};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let key = [0x42u8; 32];
+        let c0 = vec![0xA1u8; 4096];
+        let c1 = vec![0xB2u8; 4096];
+        let mut full = Vec::with_capacity(8192);
+        full.extend_from_slice(&c0);
+        full.extend_from_slice(&c1);
+        let (sha0, enc0) = encrypt_depot_chunk(&c0, &key, [0x10; 16]);
+        let (sha1, enc1) = encrypt_depot_chunk(&c1, &key, [0x20; 16]);
+        let hex0 = hex_sha(&sha0);
+        let hex1 = hex_sha(&sha1);
+
+        let chunks_map = Arc::new(HashMap::from([
+            (hex0.clone(), enc0.clone()),
+            (hex1.clone(), enc1.clone()),
+        ]));
+        let hit_counts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let proxy_healthy = Arc::new(AtomicBool::new(false));
+        let truncated_once = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        // Loopback forward proxy: chunk 0 always succeeds; chunk 1 drops mid-body once then
+        // returns 502 Bad Gateway (Retry-After: 0) while `proxy_healthy == false`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let chunks_srv = chunks_map.clone();
+        let hits_srv = hit_counts.clone();
+        let healthy_srv = proxy_healthy.clone();
+        let trunc_srv = truncated_once.clone();
+        let stop_srv = shutdown.clone();
+        let hex1_srv = hex1.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                if stop_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(Ok((mut sock, _))) = tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    listener.accept(),
+                )
+                .await
+                else {
+                    continue;
+                };
+                let mut buf = [0u8; 2048];
+                let Ok(Ok(n)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    sock.read(&mut buf),
+                )
+                .await
+                else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first = head.lines().next().unwrap_or_default();
+                let target = first.split_whitespace().nth(1).unwrap_or_default();
+                let chunk_id = target.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+                *hits_srv.lock().unwrap().entry(chunk_id.clone()).or_insert(0) += 1;
+
+                if chunk_id == hex1_srv && !healthy_srv.load(Ordering::SeqCst) {
+                    if !trunc_srv.swap(true, Ordering::SeqCst) {
+                        let body = chunks_srv.get(&chunk_id).unwrap();
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&body[..8]).await;
+                        drop(sock);
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let _ = sock.shutdown().await;
+                    }
+                    continue;
+                }
+
+                if let Some(body) = chunks_srv.get(&chunk_id) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                    let _ = sock.shutdown().await;
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("steamapps").join("common").join("ResumeGame");
+        std::fs::create_dir_all(&game).unwrap();
+
+        let make_job = || depot::DepotJob {
+            depot: 5,
+            key: key.to_vec(),
+            old: None,
+            manifest: depot::Manifest {
+                depot: 5,
+                gid: 901,
+                original_size: full.len() as u64,
+                files: vec![FileEntry {
+                    name: "data.bin".into(),
+                    size: full.len() as u64,
+                    sha: Sha1::digest(&full).to_vec(),
+                    chunks: vec![
+                        Chunk { sha: sha0.clone(), offset: 0, size: c0.len() as u32, compressed: enc0.len() as u32 },
+                        Chunk { sha: sha1.clone(), offset: c0.len() as u64, size: c1.len() as u32, compressed: enc1.len() as u32 },
+                    ],
+                    directory: false,
+                    executable: false,
+                    link: None,
+                }],
+                ..Default::default()
+            },
+        };
+
+        let cdn = Arc::new(
+            depot::Cdn::new(vec![depot::Server::simple("cdn.loopback.test", false, 0.0)])
+                .with_proxy(depot::ProxyConfig::Url(format!("http://{proxy_addr}"))),
+        );
+
+        // Phase 1: Chunk 0 downloads & writes to .sirpart; chunk 1 hits proxy drop + 502 outage.
+        let p1 = Arc::new(depot::Progress::default());
+        p1.concurrency.store(1, Ordering::Relaxed);
+        let err = depot::install(cdn.clone(), &game, vec![make_job()], p1.clone())
+            .await
+            .unwrap_err();
+        assert!(err.is_retryable(), "proxy outage must be retryable: {err:?}");
+        assert!(matches!(
+            err.classify(),
+            depot::ErrorClass::ProxyOrGateway | depot::ErrorClass::TransportDrop
+        ));
+        let failure = Failure::from(err);
+        assert!(failure.is_transient_network());
+        assert!(failure.is_resumable_hold());
+        assert!(failure.preserves_verified_files());
+        assert!(!game.join("data.bin").exists(), "incomplete file must not publish early");
+
+        let sirpart = game.join("data.bin.sirpart");
+        assert!(sirpart.exists(), "verified partial .sirpart must be preserved on network drop");
+        assert_eq!(&std::fs::read(&sirpart).unwrap()[..4096], c0.as_slice());
+
+        // Inject torn/corrupt bytes into chunk 1's range to prove SHA-1 rejects damaged partial chunks.
+        {
+            use std::io::Seek;
+            let mut f = std::fs::OpenOptions::new().write(true).open(&sirpart).unwrap();
+            f.seek(std::io::SeekFrom::Start(4096)).unwrap();
+            f.write_all(b"TORN").unwrap();
+        }
+        assert_eq!(hit_counts.lock().unwrap().get(&hex0).copied().unwrap_or(0), 1);
+
+        // Phase 2: Upstream proxy comes back online -> reset pool -> resume without restarting from 0%.
+        proxy_healthy.store(true, Ordering::SeqCst);
+        cdn.reset_http_pool();
+        let p2 = Arc::new(depot::Progress::default());
+        p2.concurrency.store(1, Ordering::Relaxed);
+        let report = depot::install(cdn.clone(), &game, vec![make_job()], p2.clone())
+            .await
+            .expect("resumed download must complete cleanly after proxy recovery");
+
+        // Chunk 0 MUST NOT be re-downloaded (hit count stays 1); only torn chunk 1 fetched.
+        assert_eq!(
+            hit_counts.lock().unwrap().get(&hex0).copied().unwrap_or(0),
+            1,
+            "SHA-1 verified chunk 0 must be reused from .sirpart without re-downloading"
+        );
+        assert_eq!(p2.bytes_reused.load(Ordering::Relaxed), c0.len() as u64);
+        assert_eq!(report.reused_bytes, c0.len() as u64);
+        assert!(report.downloaded_bytes > 0);
+        assert_eq!(std::fs::read(game.join("data.bin")).unwrap(), full);
+        assert!(!sirpart.exists(), ".sirpart must be promoted/cleaned on completion");
+
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            let app = OwnedApp {
+                app_id: 1281930,
+                name: "ResumeGame".into(),
+                install_dir: "ResumeGame".into(),
+                branches: vec![model::Branch { name: "public".into(), build_id: 27_054_496, ..Default::default() }],
+                ..Default::default()
+            };
+            let req = InstallRequest {
+                app_id: 1281930,
+                library: root.path().to_path_buf(),
+                steam_root: root.path().to_path_buf(),
+                branch: "public".into(),
+                language: "english".into(),
+                skip_dlc: vec![],
+                add_dlc: vec![],
+                platform: String::new(),
+            };
+            write_app_manifest(&req, &app, "ResumeGame", &[(5, 901, full.len() as u64, None)], full.len() as u64, 76561197960265729).unwrap();
+            let apps = root.path().join("steamapps");
+            assert_eq!(installed_manifests(&apps, 1281930), vec![(5, 901)]);
+            let leftover_tmps = std::fs::read_dir(&apps)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .count();
+            assert_eq!(leftover_tmps, 0, "atomic manifest publish must leave zero .tmp files");
+        }
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn w94_l11_08_loopback_incremental_update_survives_proxy_drop_and_publishes_atomically() {
+        use depot::manifest::{Chunk, FileEntry};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let key = [0x77u8; 32];
+        let unchanged = vec![0x11u8; 4096];
+        let shared = vec![0x22u8; 4096];
+        let v1_tail = vec![0x33u8; 4096];
+        let v2_tail = vec![0x44u8; 4096];
+
+        let mut patched_v1 = Vec::with_capacity(8192);
+        patched_v1.extend_from_slice(&shared);
+        patched_v1.extend_from_slice(&v1_tail);
+
+        let mut patched_v2 = Vec::with_capacity(8192);
+        patched_v2.extend_from_slice(&shared);
+        patched_v2.extend_from_slice(&v2_tail);
+
+        let (sha_unch, enc_unch) = encrypt_depot_chunk(&unchanged, &key, [0x01; 16]);
+        let (sha_shared, enc_shared) = encrypt_depot_chunk(&shared, &key, [0x02; 16]);
+        let (sha_v1_tail, enc_v1_tail) = encrypt_depot_chunk(&v1_tail, &key, [0x03; 16]);
+        let (sha_v2_tail, enc_v2_tail) = encrypt_depot_chunk(&v2_tail, &key, [0x04; 16]);
+        let hex_unch = hex_sha(&sha_unch);
+        let hex_shared = hex_sha(&sha_shared);
+        let hex_v2_tail = hex_sha(&sha_v2_tail);
+
+        let proxy_healthy = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let unch_hits = Arc::new(AtomicUsize::new(0));
+        let shared_hits = Arc::new(AtomicUsize::new(0));
+        let v2_hits = Arc::new(AtomicUsize::new(0));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let healthy_srv = proxy_healthy.clone();
+        let stop_srv = shutdown.clone();
+        let unch_hits_srv = unch_hits.clone();
+        let shared_hits_srv = shared_hits.clone();
+        let v2_hits_srv = v2_hits.clone();
+        let hex_unch_srv = hex_unch.clone();
+        let hex_shared_srv = hex_shared.clone();
+        let hex_v2_srv = hex_v2_tail.clone();
+        let enc_v2_srv = enc_v2_tail.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                if stop_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(Ok((mut sock, _))) = tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    listener.accept(),
+                )
+                .await
+                else {
+                    continue;
+                };
+                let mut buf = [0u8; 2048];
+                let Ok(Ok(n)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    sock.read(&mut buf),
+                )
+                .await
+                else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let target = head.lines().next().unwrap_or_default().split_whitespace().nth(1).unwrap_or_default();
+                let chunk_id = target.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+                if chunk_id == hex_unch_srv {
+                    unch_hits_srv.fetch_add(1, Ordering::SeqCst);
+                } else if chunk_id == hex_shared_srv {
+                    shared_hits_srv.fetch_add(1, Ordering::SeqCst);
+                } else if chunk_id == hex_v2_srv {
+                    v2_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    if !healthy_srv.load(Ordering::SeqCst) {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let _ = sock.shutdown().await;
+                        continue;
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        enc_v2_srv.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&enc_v2_srv).await;
+                    let _ = sock.shutdown().await;
+                    continue;
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let apps = root.path().join("steamapps");
+        let game = apps.join("common").join("PatchGame");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("unchanged.bin"), &unchanged).unwrap();
+        std::fs::write(game.join("patched.bin"), &patched_v1).unwrap();
+
+        let v1_manifest = depot::Manifest {
+            depot: 5,
+            gid: 1001,
+            original_size: (unchanged.len() + patched_v1.len()) as u64,
+            files: vec![
+                FileEntry {
+                    name: "unchanged.bin".into(),
+                    size: unchanged.len() as u64,
+                    sha: Sha1::digest(&unchanged).to_vec(),
+                    chunks: vec![Chunk { sha: sha_unch.clone(), offset: 0, size: unchanged.len() as u32, compressed: enc_unch.len() as u32 }],
+                    directory: false,
+                    executable: false,
+                    link: None,
+                },
+                FileEntry {
+                    name: "patched.bin".into(),
+                    size: patched_v1.len() as u64,
+                    sha: Sha1::digest(&patched_v1).to_vec(),
+                    chunks: vec![
+                        Chunk { sha: sha_shared.clone(), offset: 0, size: shared.len() as u32, compressed: enc_shared.len() as u32 },
+                        Chunk { sha: sha_v1_tail, offset: shared.len() as u64, size: v1_tail.len() as u32, compressed: enc_v1_tail.len() as u32 },
+                    ],
+                    directory: false,
+                    executable: false,
+                    link: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let v2_manifest = depot::Manifest {
+            depot: 5,
+            gid: 1002,
+            original_size: (unchanged.len() + patched_v2.len()) as u64,
+            files: vec![
+                FileEntry {
+                    name: "unchanged.bin".into(),
+                    size: unchanged.len() as u64,
+                    sha: Sha1::digest(&unchanged).to_vec(),
+                    chunks: vec![Chunk { sha: sha_unch, offset: 0, size: unchanged.len() as u32, compressed: enc_unch.len() as u32 }],
+                    directory: false,
+                    executable: false,
+                    link: None,
+                },
+                FileEntry {
+                    name: "patched.bin".into(),
+                    size: patched_v2.len() as u64,
+                    sha: Sha1::digest(&patched_v2).to_vec(),
+                    chunks: vec![
+                        Chunk { sha: sha_shared, offset: 0, size: shared.len() as u32, compressed: enc_shared.len() as u32 },
+                        Chunk { sha: sha_v2_tail, offset: shared.len() as u64, size: v2_tail.len() as u32, compressed: enc_v2_tail.len() as u32 },
+                    ],
+                    directory: false,
+                    executable: false,
+                    link: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let cdn = Arc::new(
+            depot::Cdn::new(vec![depot::Server::simple("cdn.loopback.test", false, 0.0)])
+                .with_proxy(depot::ProxyConfig::Url(format!("http://{proxy_addr}"))),
+        );
+
+        let make_update_job = || depot::DepotJob {
+            depot: 5,
+            key: key.to_vec(),
+            old: Some(v1_manifest.clone()),
+            manifest: v2_manifest.clone(),
+        };
+
+        // Phase 1: Incremental update drops mid-transfer on the new delta chunk.
+        let p1 = Arc::new(depot::Progress::default());
+        p1.concurrency.store(1, Ordering::Relaxed);
+        let err = depot::install(cdn.clone(), &game, vec![make_update_job()], p1.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.classify(), depot::ErrorClass::ProxyOrGateway);
+        let failure = Failure::from(err);
+        assert!(failure.is_transient_network());
+        assert!(failure.is_resumable_hold());
+
+        // Existing v1 install remains completely intact & playable while update is held.
+        assert_eq!(std::fs::read(game.join("unchanged.bin")).unwrap(), unchanged);
+        assert_eq!(std::fs::read(game.join("patched.bin")).unwrap(), patched_v1);
+        assert!(game.join("patched.bin.sirpart").exists());
+
+        // Phase 2: Proxy recovers -> resume incremental update -> only new delta chunk fetched.
+        proxy_healthy.store(true, Ordering::SeqCst);
+        cdn.reset_http_pool();
+        let p2 = Arc::new(depot::Progress::default());
+        p2.concurrency.store(1, Ordering::Relaxed);
+        let report = depot::install(cdn.clone(), &game, vec![make_update_job()], p2.clone())
+            .await
+            .expect("incremental update must resume and complete cleanly");
+
+        assert_eq!(unch_hits.load(Ordering::SeqCst), 0, "unchanged file must never be fetched over network");
+        assert_eq!(shared_hits.load(Ordering::SeqCst), 0, "shared v1 chunk must be reused locally without network fetch");
+        assert!(v2_hits.load(Ordering::SeqCst) >= 2);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.reused_bytes, shared.len() as u64);
+        assert_eq!(std::fs::read(game.join("unchanged.bin")).unwrap(), unchanged);
+        assert_eq!(std::fs::read(game.join("patched.bin")).unwrap(), patched_v2);
+        assert!(!game.join("patched.bin.sirpart").exists());
+
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            let app_v2 = OwnedApp {
+                app_id: 1281930,
+                name: "PatchGame".into(),
+                install_dir: "PatchGame".into(),
+                branches: vec![model::Branch { name: "public".into(), build_id: 27_054_497, ..Default::default() }],
+                ..Default::default()
+            };
+            let req = InstallRequest {
+                app_id: 1281930,
+                library: root.path().to_path_buf(),
+                steam_root: root.path().to_path_buf(),
+                branch: "public".into(),
+                language: "english".into(),
+                skip_dlc: vec![],
+                add_dlc: vec![],
+                platform: String::new(),
+            };
+            write_app_manifest(
+                &req,
+                &app_v2,
+                "PatchGame",
+                &[(5, 1002, v2_manifest.original_size, None)],
+                v2_manifest.original_size,
+                76561197960265729,
+            )
+            .unwrap();
+            assert_eq!(installed_manifests(&apps, 1281930), vec![(5, 1002)]);
+            let acf = std::fs::read_to_string(apps.join("appmanifest_1281930.acf")).unwrap();
+            let doc = vdf::parse(&acf).unwrap();
+            assert_eq!(doc.path(&["AppState"]).and_then(|s| s.u64("buildid")), Some(27_054_497));
+            assert_eq!(doc.path(&["AppState"]).and_then(|s| s.u64("StateFlags")), Some(4));
+        }
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = srv.await;
     }
 }

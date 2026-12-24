@@ -2303,7 +2303,11 @@ async fn upload_mock_local(
     Ok(done)
 }
 
-async fn bounded_body_checked(mut response: reqwest::Response, limit: u64) -> Result<Vec<u8>, CloudTransferError> {
+async fn bounded_body_with_expected(
+    mut response: reqwest::Response,
+    limit: u64,
+    min_wire_len: Option<u64>,
+) -> Result<Vec<u8>, CloudTransferError> {
     let expected_len = response.content_length();
     if expected_len.is_some_and(|length| length > limit) {
         return Err(CloudTransferError::fatal("Steam Cloud download exceeds size limit"));
@@ -2321,7 +2325,22 @@ async fn bounded_body_checked(mut response: reqwest::Response, limit: u64) -> Re
             None,
         ));
     }
+    // Even if an upstream proxy strips Content-Length and drops the connection
+    // mid-body, Steam's ClientFileDownload metadata tells us the exact wire size.
+    if expected_len.is_none()
+        && min_wire_len.is_some_and(|wire| wire > 0 && (bytes.len() as u64) < wire)
+    {
+        return Err(CloudTransferError::transient(
+            "Steam Cloud download was truncated before completion",
+            None,
+        ));
+    }
     Ok(bytes)
+}
+
+#[cfg(test)]
+async fn bounded_body_checked(response: reqwest::Response, limit: u64) -> Result<Vec<u8>, CloudTransferError> {
+    bounded_body_with_expected(response, limit, None).await
 }
 
 #[cfg(test)]
@@ -2442,6 +2461,7 @@ async fn stage_remote_download(
         .iter()
         .map(|h| (h.name().to_owned(), h.value().to_owned()))
         .collect();
+    let expected_wire = (r.file_size() > 0).then_some(r.file_size() as u64);
     let raw = retry_cloud_op(CloudRetryPolicy::default(), valid, evict_http_client, || {
         let url = url.clone();
         let host = host.clone();
@@ -2460,7 +2480,7 @@ async fn stage_remote_download(
                 let retry_after = parse_retry_after(resp.headers());
                 return Err(classify_http_status(resp.status(), retry_after, "Steam Cloud answered"));
             }
-            bounded_body_checked(resp, MAX_CLOUD_UNCOMPRESSED_BYTES).await
+            bounded_body_with_expected(resp, MAX_CLOUD_UNCOMPRESSED_BYTES, expected_wire).await
         }
     })
     .await
@@ -2885,19 +2905,10 @@ fn is_transient_io_kind(kind: std::io::ErrorKind) -> bool {
             | std::io::ErrorKind::TimedOut
             | std::io::ErrorKind::ConnectionRefused
             | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::HostUnreachable
             | std::io::ErrorKind::Interrupted
             | std::io::ErrorKind::WouldBlock
-    )
-}
-
-fn is_transient_eresult(code: i32) -> bool {
-    matches!(
-        code,
-        10 // Busy
-            | 16 // Timeout
-            | net::eresult::SERVICE_UNAVAILABLE
-            | net::eresult::TRY_ANOTHER_CM
-            | net::eresult::RATE_LIMIT_EXCEEDED
     )
 }
 
@@ -2906,12 +2917,30 @@ fn is_transient_eresult(code: i32) -> bool {
 pub fn classify_net_error(err: &net::Error) -> CloudTransferError {
     match err {
         net::Error::Timeout => CloudTransferError::transient(err.to_string(), None),
-        net::Error::Io(io) if is_transient_io_kind(io.kind()) => {
-            CloudTransferError::transient(err.to_string(), None)
+        net::Error::Io(io) => {
+            if io
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<net::ProxyTunnelError>())
+                .is_some()
+            {
+                if err.is_retryable() {
+                    CloudTransferError::transient(err.to_string(), None)
+                } else {
+                    CloudTransferError::fatal(err.to_string())
+                }
+            } else if is_transient_io_kind(io.kind()) {
+                CloudTransferError::transient(err.to_string(), None)
+            } else {
+                CloudTransferError::fatal(err.to_string())
+            }
         }
         net::Error::Http(req) => classify_reqwest_error(req),
-        net::Error::EResult(code, _) if is_transient_eresult(*code) => {
-            CloudTransferError::transient(err.to_string(), None)
+        net::Error::EResult(_, _) => {
+            if err.classify() == net::ErrorClass::ServiceTransient {
+                CloudTransferError::transient(err.to_string(), None)
+            } else {
+                CloudTransferError::fatal(err.to_string())
+            }
         }
         // Disconnected/WebSocket mean this Connection instance is dead; the outer
         // session reconnect loop establishes a new CM socket, so fail fast here.
@@ -2919,9 +2948,7 @@ pub fn classify_net_error(err: &net::Error) -> CloudTransferError {
         | net::Error::WebSocket(_)
         | net::Error::Decode(_)
         | net::Error::Truncated
-        | net::Error::NoServers
-        | net::Error::Io(_)
-        | net::Error::EResult(_, _) => CloudTransferError::fatal(err.to_string()),
+        | net::Error::NoServers => CloudTransferError::fatal(err.to_string()),
     }
 }
 
@@ -2932,21 +2959,70 @@ pub fn classify_http_status(
     prefix: &str,
 ) -> CloudTransferError {
     let msg = format!("{prefix} {status}");
-    if matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504) {
+    let code = status.as_u16();
+    if matches!(code, 408 | 425 | 429) || (matches!(code, 500..=599) && !matches!(code, 501 | 505)) {
         CloudTransferError::transient(msg, retry_after)
     } else {
         CloudTransferError::fatal(msg)
     }
 }
 
+/// Strip ` for url (...)` (including signed cloud query parameters or credentials)
+/// from reqwest error messages before storing in user-facing reports or logs.
+fn sanitize_reqwest_message(err: &reqwest::Error) -> String {
+    let raw = err.to_string();
+    if let Some(idx) = raw.find(" for url (") {
+        let before = &raw[..idx];
+        let rest = &raw[idx + " for url (".len()..];
+        if let Some(end) = rest.find(')') {
+            return format!("{before}{}", &rest[end + 1..]);
+        }
+        return before.to_owned();
+    }
+    raw
+}
+
+fn is_terminal_proxy_or_tls_cause(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause = Some(err);
+    while let Some(src) = cause {
+        let lower = src.to_string().to_ascii_lowercase();
+        if [
+            "proxy authentication required",
+            "407 proxy",
+            "status 407",
+            "invalid peer certificate",
+            "unknown issuer",
+            "certificate verify failed",
+            "self signed certificate",
+            "certificate has expired",
+            "hostname mismatch",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        {
+            return true;
+        }
+        cause = src.source();
+    }
+    false
+}
+
 /// Classify a `reqwest::Error` from Steam Cloud HTTPS storage / `STEAMINRUST_PROXY`.
 pub fn classify_reqwest_error(err: &reqwest::Error) -> CloudTransferError {
     use std::error::Error as _;
-    let msg = err.to_string();
+    if let Some(status) = err.status() {
+        return classify_http_status(status, None, "Steam Cloud answered");
+    }
+    let msg = sanitize_reqwest_message(err);
     if err.is_redirect() || err.is_builder() {
         return CloudTransferError::fatal(msg);
     }
-    if err.is_timeout() || err.is_connect() || err.is_body() {
+    if let Some(src) = err.source()
+        && is_terminal_proxy_or_tls_cause(src)
+    {
+        return CloudTransferError::fatal(msg);
+    }
+    if err.is_timeout() || err.is_connect() || err.is_body() || err.is_request() {
         return CloudTransferError::transient(msg, None);
     }
     // Inspect the underlying cause chain before classifying `is_decode()` as fatal:
@@ -2954,6 +3030,9 @@ pub fn classify_reqwest_error(err: &reqwest::Error) -> CloudTransferError {
     // in `Kind::Decode` ("error decoding response body") with a transient I/O cause.
     let mut cause = err.source();
     while let Some(src) = cause {
+        if src.is::<serde_json::Error>() {
+            return CloudTransferError::fatal(msg);
+        }
         if let Some(io) = src.downcast_ref::<std::io::Error>() {
             if is_transient_io_kind(io.kind()) {
                 return CloudTransferError::transient(msg, None);
@@ -3062,6 +3141,7 @@ fn build_cloud_http_client(
 ) -> Result<reqwest::Client, CloudTransferError> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(120))
         .https_only(true)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -4384,6 +4464,315 @@ mod cloud_policy {
         let (restored_proxy, cached_after) = env_guard.restore_locked();
         assert_eq!(restored_proxy, expected_prev_proxy, "RAII guard must restore STEAMINRUST_PROXY");
         assert!(cached_after.is_none(), "RAII guard drop must evict test proxy client");
+    }
+
+    #[tokio::test]
+    async fn w94_g01c_06_net_proxy_and_reqwest_classification_redacts_urls_and_handles_tunnel_faults() {
+        use net::ProxyTunnelError;
+        use reqwest::StatusCode;
+        use std::io;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. ProxyTunnelError & net::ErrorClass alignment from f342d672.
+        for transient_tunnel in [
+            ProxyTunnelError::TruncatedResponse,
+            ProxyTunnelError::TimedOut,
+            ProxyTunnelError::GatewayStatus(502),
+            ProxyTunnelError::GatewayStatus(503),
+            ProxyTunnelError::GatewayStatus(504),
+        ] {
+            let err = classify_net_error(&net::Error::Io(transient_tunnel.into_io_error()));
+            assert_eq!(err.kind, CloudErrorKind::Transient, "{transient_tunnel:?} must be transient");
+        }
+        for fatal_tunnel in [
+            ProxyTunnelError::AuthRequired,
+            ProxyTunnelError::RefusedStatus(403),
+            ProxyTunnelError::MalformedStatusLine,
+            ProxyTunnelError::OversizedHeader,
+        ] {
+            let err = classify_net_error(&net::Error::Io(fatal_tunnel.into_io_error()));
+            assert_eq!(err.kind, CloudErrorKind::Fatal, "{fatal_tunnel:?} must fail fast");
+        }
+        assert_eq!(
+            classify_net_error(&net::Error::EResult(net::eresult::LOGIN_THROTTLED, String::new())).kind,
+            CloudErrorKind::Transient
+        );
+        for kind in [io::ErrorKind::NetworkUnreachable, io::ErrorKind::HostUnreachable] {
+            assert_eq!(
+                classify_net_error(&net::Error::Io(io::Error::from(kind))).kind,
+                CloudErrorKind::Transient
+            );
+        }
+
+        // 2. HTTP status alignment (425/522 transient; 407/501/505 fatal).
+        for code in [
+            StatusCode::TOO_EARLY,
+            StatusCode::from_u16(522).unwrap(),
+            StatusCode::from_u16(524).unwrap(),
+        ] {
+            assert_eq!(
+                classify_http_status(code, None, "Steam Cloud answered").kind,
+                CloudErrorKind::Transient
+            );
+        }
+        for code in [
+            StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+        ] {
+            assert_eq!(
+                classify_http_status(code, None, "Steam Cloud answered").kind,
+                CloudErrorKind::Fatal
+            );
+        }
+
+        // 3. reqwest::Error status + keep-alive pre-header drop + signed URL query redaction.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for response in [
+                None, // abrupt socket drop before response headers
+                Some("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                Some("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            ] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                if let Some(raw) = response {
+                    let _ = sock.write_all(raw.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+                drop(sock);
+            }
+        });
+
+        let secret_url = format!("http://{addr}/slot.sav?GoogleAccessId=svc&Signature=TOPSECRET_SIG_99");
+        let drop_err = client.get(&secret_url).send().await.unwrap_err();
+        let classified_drop = classify_reqwest_error(&drop_err);
+        assert_eq!(classified_drop.kind, CloudErrorKind::Transient);
+        assert!(!classified_drop.message.contains("TOPSECRET_SIG_99"), "leaked signed query: {}", classified_drop.message);
+
+        let err_503 = client.get(&secret_url).send().await.unwrap().error_for_status().unwrap_err();
+        let classified_503 = classify_net_error(&net::Error::Http(err_503));
+        assert_eq!(classified_503.kind, CloudErrorKind::Transient);
+        assert!(!classified_503.message.contains("TOPSECRET_SIG_99"));
+
+        let err_407 = client.get(&secret_url).send().await.unwrap().error_for_status().unwrap_err();
+        let classified_407 = classify_net_error(&net::Error::Http(err_407));
+        assert_eq!(classified_407.kind, CloudErrorKind::Fatal);
+        assert!(!classified_407.message.contains("TOPSECRET_SIG_99"));
+
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn w94_g01c_06_loopback_mid_transfer_drop_retries_with_eviction_and_preserves_dirty_saves_until_reconnect() {
+        use crate::{Event, Link, State};
+        use std::sync::{Arc, Mutex};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Loopback fault-injection server:
+        //    Attempt 1: abrupt pre-header TCP drop (keep-alive reset)
+        //    Attempt 2: HTTP 503 Service Unavailable + Retry-After: 0
+        //    Attempt 3: HTTP 200 OK with NO Content-Length header, truncated mid-body
+        //    Attempt 4: HTTP 200 OK with complete SHA-1 verifiable cloud save payload
+        let full_payload = b"aurora-cloud-save-v2-verified!".to_vec();
+        let full_sha = sha1(&full_payload);
+        let full_len = full_payload.len() as u64;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_hits = Arc::new(AtomicU32::new(0));
+        let hits_srv = server_hits.clone();
+        let payload_srv = full_payload.clone();
+        let srv = tokio::spawn(async move {
+            for step in 1u32..=4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                match step {
+                    1 => {
+                        // Mid-transfer socket reset before headers.
+                        drop(sock);
+                    }
+                    2 => {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let _ = sock.shutdown().await;
+                    }
+                    3 => {
+                        // Proxy strips Content-Length and drops connection after 7 bytes.
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let _ = sock.write_all(&payload_srv[..7]).await;
+                        let _ = sock.shutdown().await;
+                    }
+                    _ => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&payload_srv).await;
+                        let _ = sock.shutdown().await;
+                    }
+                }
+            }
+        });
+
+        let evictions = AtomicU32::new(0);
+        let policy = CloudRetryPolicy {
+            max_attempts: 4,
+            base_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(20),
+        };
+        let url = format!("http://{addr}/cloud/save.dat?sig=secret");
+        let downloaded = retry_cloud_op(
+            policy,
+            &|| true,
+            || {
+                evictions.fetch_add(1, Ordering::SeqCst);
+            },
+            || {
+                let url = url.clone();
+                async move {
+                    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+                    let resp = client.get(url).send().await.map_err(|e| classify_reqwest_error(&e))?;
+                    if !resp.status().is_success() {
+                        let ra = parse_retry_after(resp.headers());
+                        return Err(classify_http_status(resp.status(), ra, "Steam Cloud answered"));
+                    }
+                    bounded_body_with_expected(resp, MAX_CLOUD_UNCOMPRESSED_BYTES, Some(full_len)).await
+                }
+            },
+        )
+        .await
+        .expect("transient drops and Content-Length-stripped truncation must recover cleanly");
+        srv.await.unwrap();
+
+        assert_eq!(server_hits.load(Ordering::SeqCst), 4);
+        assert_eq!(evictions.load(Ordering::SeqCst), 3);
+        let dl_meta = CCloudClientFileDownloadResponse {
+            file_size: Some(full_len as u32),
+            raw_file_size: Some(full_len as u32),
+            sha_file: Some(full_sha.clone()),
+            use_https: Some(true),
+            ..Default::default()
+        };
+        let (verified_bytes, verified_sha) = verify_cloud_download_bytes(&dl_meta, downloaded).unwrap();
+        assert_eq!(verified_bytes, full_payload);
+        assert_eq!(verified_sha, full_sha);
+
+        // 2. End-to-end dirty local save preservation across disconnect + clean recovery state emission.
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("game");
+        let steam = root.path().join("steam");
+        let mock_root = root.path().join("mock-cloud");
+        std::fs::create_dir_all(game.join("saves")).unwrap();
+        std::fs::create_dir_all(&steam).unwrap();
+        std::fs::create_dir_all(&mock_root).unwrap();
+
+        let app_id: AppId = 990_148;
+        let steam_id = 76561197960265729;
+        let dirty_bytes = b"unsynced-dirty-user-progress-v9";
+        let slot_path = game.join("saves/slot.sav");
+        std::fs::write(&slot_path, dirty_bytes).unwrap();
+        let raw_name = "%GameInstall%saves/slot.sav".to_string();
+        let t = Target {
+            app_id,
+            steam_id,
+            install_dir: game,
+            steam_root: Some(steam),
+            config: Some(CloudConfig {
+                quota: 1024 * 1024,
+                max_files: 16,
+                save_files: vec![model::SaveRule {
+                    root: "GameInstall".into(),
+                    path: "saves".into(),
+                    pattern: "*.sav".into(),
+                    recursive: false,
+                    platforms: vec![],
+                }],
+                root_overrides: vec![],
+            }),
+            cell_id: 0,
+            prefix_user: None,
+        };
+        let _ = std::fs::remove_file(snapshot_path(&t));
+        let backup_base = backups_dir(app_id);
+        let _ = std::fs::remove_dir_all(&backup_base);
+        let claim = Ok(crate::offline::Claim::Absent);
+
+        // Runtime view tracks unsynced pending dirty state across disconnect -> reconnect -> recovery.
+        let cell = Arc::new(Mutex::new(CloudRuntimeSummary { owner: steam_id, ..Default::default() }));
+        let view = CloudRuntimeView(Arc::downgrade(&cell));
+        let mut st = State::default();
+        let mut emit = |ev: Event| {
+            view.observe(&st, &ev);
+            st.apply(&ev);
+        };
+        emit(Event::LoggedIn { steam_id, account: "standalone".into() });
+        emit(Event::Link(Link::Online));
+        emit(Event::CloudPending(vec![app_id]));
+        emit(Event::CloudPendingOwned { owner: steam_id, apps: vec![app_id] });
+        emit(Event::CloudSyncing { app_id });
+
+        // Disconnect hits during conflict check / sync: local dirty save must stay intact on disk,
+        // no snapshot written, and pending dirty state preserved across Link::Reconnecting.
+        let closed = Connection::closed();
+        let mut check_fail_rev = Review::new(&t, None, None);
+        let check_fail = sync_reviewed_inner(
+            CloudTransport::Live(&closed),
+            &t, Mode::Check, &[], &[], &|| true, &mut check_fail_rev, &claim, false,
+        ).await;
+        assert!(!check_fail.errors.is_empty());
+        assert_eq!(std::fs::read(&slot_path).unwrap(), dirty_bytes);
+        assert!(!snapshot_path(&t).exists());
+
+        emit(Event::CloudReport { report: check_fail, held_launch: None });
+        emit(Event::Link(Link::Reconnecting { attempt: 1, retry_in: 1 }));
+        let while_down = view.snapshot().unwrap();
+        assert!(!while_down.online);
+        assert!(while_down.active.is_empty());
+        assert_eq!(while_down.pending.unwrap(), [app_id].into_iter().collect());
+
+        // Connectivity returns: fresh check + KeepLocal sync uploads dirty save and emits clean recovery.
+        emit(Event::Link(Link::Online));
+        emit(Event::CloudSyncing { app_id });
+        let mut chk_rev = Review::new(&t, None, None);
+        let mut chk = sync_reviewed_inner(
+            CloudTransport::MockLocal(&mock_root),
+            &t, Mode::Check, &[], &[], &|| true, &mut chk_rev, &claim, false,
+        ).await;
+        let pub_rev = chk_rev.publish(&mut chk).expect("post-reconnect check publishes review");
+        let mut up_rev = Review::new(&t, Some(pub_rev), chk.review.as_ref());
+        let recovered = sync_reviewed_inner(
+            CloudTransport::MockLocal(&mock_root),
+            &t, Mode::Sync, std::slice::from_ref(&raw_name), &[], &|| true, &mut up_rev, &claim, false,
+        ).await;
+        assert!(recovered.errors.is_empty(), "post-reconnect recovery failed: {:?}", recovered.errors);
+        assert_eq!(recovered.uploaded, 1);
+        assert_eq!(std::fs::read(&slot_path).unwrap(), dirty_bytes);
+        assert!(snapshot_path(&t).exists());
+
+        let finished_ts = recovered.finished;
+        emit(Event::CloudReport { report: recovered, held_launch: None });
+        emit(Event::CloudPending(vec![]));
+        emit(Event::CloudPendingOwned { owner: steam_id, apps: vec![] });
+        let final_snap = view.snapshot().unwrap();
+        assert!(final_snap.online);
+        assert!(final_snap.active.is_empty());
+        assert!(final_snap.conflicts.is_empty());
+        assert!(final_snap.pending.unwrap().is_empty());
+        assert_eq!(final_snap.last, Some((app_id, finished_ts, CloudRunResult::Transferred)));
+        assert_eq!(final_snap.last_transfer, Some((app_id, finished_ts)));
+
+        let _ = std::fs::remove_file(snapshot_path(&t));
+        let _ = std::fs::remove_dir_all(&backup_base);
     }
 }
 

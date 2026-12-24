@@ -5,6 +5,10 @@
 use local::odin_storage::StorageError;
 use std::io;
 
+/// User-facing notice when the configured HTTP proxy rejects credentials (HTTP 407).
+pub(crate) const PROXY_AUTH_NOTICE: &str =
+    "Proxy authentication required (HTTP 407). Check your proxy settings and retry.";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FailureKind {
     /// Local storage / filesystem error (full, read-only, unmounted, changed, permission denied).
@@ -13,6 +17,8 @@ pub(crate) enum FailureKind {
     NoEligibleServers,
     /// Steam denied a manifest request code (MRC == 0 or EResult error).
     ManifestRequestCodeDenied,
+    /// Proxy rejected credentials (HTTP 407); preserve verified staging without auto-reconnecting.
+    ProxyAuth,
     /// Terminal CDN HTTP 401/403 authorization rejection across all tried servers.
     CdnAuth,
     /// Transient network / CDN server error (retryable without discarding verified files on disk).
@@ -64,6 +70,7 @@ impl Failure {
         matches!(
             self.kind,
             FailureKind::InterruptedTransfer
+                | FailureKind::ProxyAuth
                 | FailureKind::CdnAuth
                 | FailureKind::Network
                 | FailureKind::NoEligibleServers
@@ -157,9 +164,16 @@ fn is_storage_io_error(error: &io::Error) -> bool {
 fn io_failure_kind(storage: bool, kind: io::ErrorKind) -> FailureKind {
     if storage {
         FailureKind::Storage
-    } else if matches!(kind, io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionRefused
-        | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected
-        | io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable) {
+    } else if matches!(
+        kind,
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+    ) {
         FailureKind::Network
     } else if matches!(kind, io::ErrorKind::Interrupted | io::ErrorKind::TimedOut) {
         // EINTR/timeouts around suspend are resumable, but can also originate
@@ -231,8 +245,10 @@ pub(crate) fn is_http_transport(error: &reqwest::Error) -> bool {
 // A transport failure is not the same as a successfully delivered permanent HTTP rejection.
 fn http_failure_kind(status: Option<u16>, transport: bool) -> FailureKind {
     match status {
+        Some(407) => FailureKind::ProxyAuth,
         Some(401 | 403) => FailureKind::CdnAuth,
-        Some(408 | 425 | 429 | 500 | 502 | 503 | 504) => FailureKind::Network,
+        Some(408 | 425 | 429) => FailureKind::Network,
+        Some(code @ 500..=599) if !matches!(code, 501 | 505) => FailureKind::Network,
         None if transport => FailureKind::Network,
         _ => FailureKind::Other,
     }
@@ -240,7 +256,16 @@ fn http_failure_kind(status: Option<u16>, transport: bool) -> FailureKind {
 
 impl From<depot::Error> for Failure {
     fn from(error: depot::Error) -> Self {
-        if error.is_auth_forbidden() {
+        let class = error.classify();
+        if class == depot::ErrorClass::ProxyAuthRequired {
+            return Self {
+                message: PROXY_AUTH_NOTICE.to_owned(),
+                kind: FailureKind::ProxyAuth,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                storage: None,
+            };
+        }
+        if class == depot::ErrorClass::AuthForbidden {
             return Self {
                 message: depot::cdn::CDN_AUTH_TERMINAL_NOTICE.to_owned(),
                 kind: FailureKind::CdnAuth,
@@ -274,34 +299,44 @@ impl From<depot::Error> for Failure {
             _ => None,
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let (kind, storage_opt) = match &error {
-            depot::Error::Cancelled => (FailureKind::Cancelled, None),
-            depot::Error::NoEligibleServers { .. } => (FailureKind::NoEligibleServers, None),
-            depot::Error::ManifestRequestCodeDenied { .. } => (FailureKind::ManifestRequestCodeDenied, None),
-            depot::Error::Http(e) => (http_failure_kind(e.status().map(|s| s.as_u16()), is_http_transport(e)), None),
-            depot::Error::NoServers => (FailureKind::Network, None),
-            depot::Error::Io(io_err) => {
+        let (kind, storage_opt) = match (&error, class) {
+            (depot::Error::Cancelled, _) => (FailureKind::Cancelled, None),
+            (depot::Error::NoEligibleServers { .. }, _) => (FailureKind::NoEligibleServers, None),
+            (depot::Error::ManifestRequestCodeDenied { .. }, _) => (FailureKind::ManifestRequestCodeDenied, None),
+            (depot::Error::Http(_), depot::ErrorClass::ProxyOrGateway | depot::ErrorClass::RateLimited) => {
+                (FailureKind::Network, None)
+            }
+            (depot::Error::Http(e), _) => {
+                (http_failure_kind(e.status().map(|s| s.as_u16()), is_http_transport(e)), None)
+            }
+            (depot::Error::NoServers, _) => (FailureKind::Network, None),
+            (depot::Error::Io(io_err), _) => {
                 let reason = storage_reason(io_err);
                 (
                     io_failure_kind(reason.is_some(), io_err.kind()),
                     reason,
                 )
             }
-            depot::Error::Format(_) | depot::Error::Decode(_) | depot::Error::Crypto(_) => {
+            (depot::Error::Format(_) | depot::Error::Decode(_) | depot::Error::Crypto(_), _) => {
                 (FailureKind::Other, None)
             }
         };
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let kind = match &error {
-            depot::Error::Cancelled => FailureKind::Cancelled,
-            depot::Error::NoEligibleServers { .. } => FailureKind::NoEligibleServers,
-            depot::Error::ManifestRequestCodeDenied { .. } => FailureKind::ManifestRequestCodeDenied,
-            depot::Error::Http(e) => http_failure_kind(e.status().map(|s| s.as_u16()), is_http_transport(e)),
-            depot::Error::NoServers => FailureKind::Network,
-            depot::Error::Io(io_err) => {
+        let kind = match (&error, class) {
+            (depot::Error::Cancelled, _) => FailureKind::Cancelled,
+            (depot::Error::NoEligibleServers { .. }, _) => FailureKind::NoEligibleServers,
+            (depot::Error::ManifestRequestCodeDenied { .. }, _) => FailureKind::ManifestRequestCodeDenied,
+            (depot::Error::Http(_), depot::ErrorClass::ProxyOrGateway | depot::ErrorClass::RateLimited) => {
+                FailureKind::Network
+            }
+            (depot::Error::Http(e), _) => {
+                http_failure_kind(e.status().map(|s| s.as_u16()), is_http_transport(e))
+            }
+            (depot::Error::NoServers, _) => FailureKind::Network,
+            (depot::Error::Io(io_err), _) => {
                 io_failure_kind(is_storage_io_error(io_err), io_err.kind())
             }
-            depot::Error::Format(_) | depot::Error::Decode(_) | depot::Error::Crypto(_) => {
+            (depot::Error::Format(_) | depot::Error::Decode(_) | depot::Error::Crypto(_), _) => {
                 FailureKind::Other
             }
         };
@@ -593,5 +628,65 @@ mod classification_tests {
         assert_eq!(builder_failure.kind, FailureKind::Other);
         assert!(!builder_failure.is_transient_network());
         assert!(!builder_failure.is_resumable_hold());
+    }
+
+    #[tokio::test]
+    async fn w94_l08_11_proxy_auth_gateway_and_broken_pipe_align_with_depot_error_class() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. BrokenPipe socket drop classifies as transient resumable network and strips endpoints.
+        let bp = Failure::from(depot::Error::Io(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "secret-proxy-host:7890",
+        )));
+        assert_eq!(bp.kind, FailureKind::Network);
+        assert!(bp.is_transient_network());
+        assert!(bp.is_resumable_hold());
+        assert!(bp.preserves_verified_files());
+        assert!(!bp.message.contains("secret-proxy-host"));
+
+        // 2. HTTP 407 Proxy Authentication Required -> ProxyAuth (resumable hold, NEVER auto-reconnect),
+        //    HTTP 502 / 522 / 425 -> Network (transient auto-reconnect), HTTP 501 / 505 -> Other.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cases = [
+            ("407 Proxy Authentication Required", depot::ErrorClass::ProxyAuthRequired, FailureKind::ProxyAuth, false, true),
+            ("425 Too Early", depot::ErrorClass::RateLimited, FailureKind::Network, true, true),
+            ("502 Bad Gateway", depot::ErrorClass::ProxyOrGateway, FailureKind::Network, true, true),
+            ("522 Connection Timed Out", depot::ErrorClass::ProxyOrGateway, FailureKind::Network, true, true),
+            ("501 Not Implemented", depot::ErrorClass::ClientHttp, FailureKind::Other, false, false),
+            ("505 HTTP Version Not Supported", depot::ErrorClass::ClientHttp, FailureKind::Other, false, false),
+        ];
+        for (status_line, expected_class, expected_kind, transient, resumable) in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let line = status_line.to_string();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(format!("HTTP/1.1 {line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())
+                    .await;
+            });
+            let err = client
+                .get(format!("http://{addr}/depot/5/chunk/abc?auth=secret_cred"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap_err()
+                .without_url();
+            srv.await.unwrap();
+
+            let depot_err = depot::Error::Http(err);
+            assert_eq!(depot_err.classify(), expected_class, "status_line={status_line}");
+            let failure = Failure::from(depot_err);
+            assert_eq!(failure.kind, expected_kind, "status_line={status_line}");
+            assert_eq!(failure.is_transient_network(), transient, "status_line={status_line}");
+            assert_eq!(failure.is_resumable_hold(), resumable, "status_line={status_line}");
+            assert!(failure.preserves_verified_files());
+            assert!(!failure.message.contains("secret_cred"));
+            assert!(!failure.message.contains(&addr.to_string()));
+        }
     }
 }

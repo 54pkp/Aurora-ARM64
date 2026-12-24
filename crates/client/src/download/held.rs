@@ -1758,4 +1758,49 @@ mod tests {
         q.complete(17, Some(&req), Ok(()));
         assert!(q.worker().is_none());
     }
+
+    #[tokio::test]
+    async fn w94_l08_11_proxy_auth_407_holds_resumable_transfer_without_auto_reconnect_ticket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        });
+        let http_err = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}/chunk"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap_err()
+            .without_url();
+        srv.await.unwrap();
+
+        let failure = super::super::Failure::from(depot::Error::Http(http_err));
+        assert!(failure.is_resumable_hold());
+        assert!(!failure.is_transient_network());
+
+        let mut q = live();
+        let game = app("public", 105);
+        let mut req = request("public");
+        q.pin(&mut req, Some(&game));
+        assert!(q.dispatch(&mut req, &game));
+        q.complete(17, Some(&req), Err(&failure));
+        assert_eq!(q.rows.len(), 1);
+        assert!(matches!(&q.rows[0].reason, Reason::Transfer(msg) if msg.contains("407")));
+        assert!(
+            q.rows[0].reconnect_ticket().is_none(),
+            "HTTP 407 proxy auth failure must never mint an automatic reconnect ticket"
+        );
+    }
 }
