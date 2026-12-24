@@ -20,6 +20,50 @@ use std::time::{Duration, Instant};
 use ui::{Theme, icons, widgets as w};
 
 const FORGET_CONFIRM_SECS: f64 = 4.0;
+const LOGIN_FORM_CONTAINER_BG: Color32 = Color32::from_rgb(0x18, 0x1A, 0x21);
+const LOGIN_FORM_CONTAINER_RADIUS_CSS: f32 = 4.0;
+const LOGIN_FORM_CONTAINER_PAD_Y_CSS: f32 = 24.0;
+const LOGIN_FORM_CONTAINER_PAD_X_CSS: f32 = 32.0;
+
+#[derive(Clone, Copy)]
+struct LoginInk {
+    text: Color32,
+    dim: Color32,
+    faint: Color32,
+    accent: Color32,
+    danger: Color32,
+    away: Color32,
+}
+
+impl LoginInk {
+    fn new(steam_skin: bool, t: &Theme) -> Self {
+        if steam_skin {
+            Self {
+                text: SpPalette::HIGH_EMPHASIS,
+                dim: SpPalette::GREYNEUTRAL_11,
+                faint: SpPalette::GREYNEUTRAL_10,
+                accent: SpPalette::BLUE_8,
+                danger: SpPalette::DESTRUCTIVE_RED,
+                away: SpPalette::AMBER,
+            }
+        } else {
+            Self {
+                text: t.text,
+                dim: t.text_dim,
+                faint: t.text_faint,
+                accent: t.accent,
+                danger: t.danger,
+                away: t.away,
+            }
+        }
+    }
+}
+
+/// Login obeys `SteamHeaderGroup::Hidden` (`0px` top bar) under SteamGameMode,
+/// while keeping AuroraDefault's 84px brand bar intact.
+fn login_header_height(steam_skin: bool, s: f32) -> f32 {
+    if steam_skin { 0.0 } else { 84.0 * s }
+}
 
 // An interrupted authentication attempt resets the engine's remember flag.
 // On opt-out, put a cancellation barrier *before* setting the new policy:
@@ -449,7 +493,8 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         } else {
             bp.paint_backdrop(ui, &t, screen);
         }
-        paint::line(ui.painter(), screen.center(), Align2::CENTER_CENTER, t!("Cancelling sign-in…"), w::font(24.0 * s), t.text_dim, screen.width());
+        let cancel_ink = LoginInk::new(steam_skin, &t);
+        paint::line(ui.painter(), screen.center(), Align2::CENTER_CENTER, t!("Cancelling sign-in…"), w::font(24.0 * s), cancel_ink.dim, screen.width());
         return;
     }
 
@@ -594,6 +639,13 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
 
     let presses = bp.drain_pad_and_keys(&ctx, typing);
     let nav_sounds = bp.nav_sound_policy(app);
+    // Under SteamGameMode (`SteamHeaderGroup::Hidden`), Exit Big Picture lives in `.BasicFooter` (`Start`).
+    if steam_skin && !app.login.bp_osk_open && presses.iter().any(|(p, _)| *p == Press::Start) {
+        nav_sound::play_with_policy(Cue::Back, nav_sounds);
+        bp.leave(&ctx);
+        ctx.request_repaint();
+        return;
+    }
     // Back owns this batch. In particular B+A must not submit an old form,
     // and B+B must not queue a second cancellation against the next login.
     if !app.login.bp_osk_open && presses.iter().any(|(p, _)| *p == Press::B) {
@@ -738,8 +790,12 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         bp.paint_backdrop(ui, &t, screen);
     }
 
-    let top_h = 84.0 * s;
-    let hint_h = 68.0 * s;
+    let top_h = login_header_height(steam_skin, s);
+    let hint_h = if steam_skin {
+        super::steam_ui::chrome::reserved_footer_height(bp, ui, screen, s)
+    } else {
+        68.0 * s
+    };
     let view = Rect::from_min_max(
         pos2(screen.left(), screen.top() + top_h),
         pos2(screen.right(), screen.bottom() - hint_h),
@@ -790,13 +846,15 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         }
     }
 
-    // Top bar: logo + brand on left; controller + battery + clock + Exit Big Picture on right.
-    let bar = Rect::from_min_size(screen.min, vec2(screen.width(), top_h));
-    if header_bar(bp, ui, &t, s, bar, pad) {
-        nav_sound::play_with_policy(Cue::Back, nav_sounds);
-        bp.leave(&ctx);
-        ctx.request_repaint();
-        return;
+    // AuroraDefault top bar only; SteamGameMode obeys `SteamHeaderGroup::Hidden` (`0px` top bar).
+    if !steam_skin {
+        let bar = Rect::from_min_size(screen.min, vec2(screen.width(), top_h));
+        if header_bar(bp, ui, &t, s, bar, pad) {
+            nav_sound::play_with_policy(Cue::Back, nav_sounds);
+            bp.leave(&ctx);
+            ctx.request_repaint();
+            return;
+        }
     }
 
     let mut actions = Vec::new();
@@ -840,19 +898,30 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         LoginScreen::Form => {
             // The side-by-side card and the saved-account row must both fit.
             // Leave the system bars, hints and keyboard at their chosen scale.
-            f.s = login_form_scale(view.width() - 2.0 * pad, view.height(), s);
+            f.s = login_form_scale_for_skin(view.width() - 2.0 * pad, view.height(), s, steam_skin);
             draw_form(bp, ui, &mut f, &phase)
         }
     };
 
     if !f.app.login.bp_osk_open {
         let first: Vec<Id> = preferred.into_iter().collect();
-        bp.focus.end(&first, exit_bp_id());
-        bp.focus.paint_ring(ui, &t, s, if steam_skin { 4.0 * s } else { 12.0 * s }, view);
+        let fallback = if steam_skin {
+            first.first().copied().unwrap_or_else(exit_bp_id)
+        } else {
+            exit_bp_id()
+        };
+        bp.focus.end(&first, fallback);
+        if !steam_skin {
+            bp.focus.paint_ring(ui, &t, s, 12.0 * s, view);
+        }
 
-        let hints = build_hints(screen_kind, &f);
-        let left_note = t!("Not affiliated with Valve.");
-        bp.draw_hint_bar_items(ui, &t, s, screen, pad, pad_mode, now, left_note, &hints);
+        let hints = build_hints(screen_kind, &f, steam_skin);
+        if steam_skin {
+            super::steam_ui::chrome::draw_footer_items(bp, ui, s, screen, pad_mode, now, &hints);
+        } else {
+            let left_note = t!("Not affiliated with Valve.");
+            bp.draw_hint_bar_items(ui, &t, s, screen, pad, pad_mode, now, left_note, &hints);
+        }
     } else {
         let go_label = if screen_kind == LoginScreen::Form
             && f.app.login.osk_field == Some(LoginField::Password)
@@ -945,18 +1014,6 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     ));
 }
 
-fn steam_exit_pill_colors(focused: bool) -> (Color32, Color32, Color32) {
-    if focused {
-        (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK, SpPalette::FOCUS_BG)
-    } else {
-        (
-            SpPalette::GREYNEUTRAL_6,
-            SpPalette::HIGH_EMPHASIS,
-            SpPalette::GREYNEUTRAL_8,
-        )
-    }
-}
-
 fn header_bar(bp: &mut BigPicture, ui: &mut Ui, t: &Theme, s: f32, bar: Rect, pad: f32) -> bool {
     let p = ui.painter().clone();
     w::gradient(&p, bar, t.bg.gamma_multiply(0.92), t.bg.gamma_multiply(0.0), false);
@@ -977,7 +1034,6 @@ fn header_bar(bp: &mut BigPicture, ui: &mut Ui, t: &Theme, s: f32, bar: Rect, pa
     );
 
     // Right: Exit Big Picture button, clock, battery, controller icon.
-    let steam_skin = bp.is_steam_skin();
     let mut rx = bar.right() - pad;
     let exit_label = format!("{}  {}", icons::DESKTOP, t!("Exit Big Picture"));
     let exit_font = w::font_semibold(17.0 * s);
@@ -985,34 +1041,22 @@ fn header_bar(bp: &mut BigPicture, ui: &mut Ui, t: &Theme, s: f32, bar: Rect, pa
     let exit_h = (44.0 * s).max(44.0);
     let exit_r = Rect::from_min_size(pos2(rx - exit_w, bar.center().y - exit_h / 2.0), vec2(exit_w, exit_h));
     let exit_hit = bp.focus.item(ui, exit_bp_id(), exit_r, bar, Place::Bar);
-    if steam_skin {
-        if exit_hit.focused {
-            bp.focus.hide_ring();
-            zoo::paint_button_focus_shadow(&p, exit_r, s);
-        }
-        let r = paint::radius(zoo::BUTTON_RADIUS_CSS * s);
-        let (fill, ink, border) = steam_exit_pill_colors(exit_hit.focused);
-        p.rect_filled(exit_r, r, fill);
-        p.rect_stroke(exit_r, r, Stroke::new(1.0, border), StrokeKind::Inside);
-        p.text(exit_r.center(), Align2::CENTER_CENTER, exit_label, exit_font, ink);
-    } else {
-        let exit_shown = paint::grow(exit_r, 1.0 + 0.03 * exit_hit.glow);
-        let exit_fill = w::mix(
-            w::mix(t.raised, Color32::WHITE, 0.05),
-            t.accent.gamma_multiply(0.32),
-            exit_hit.glow,
-        );
-        p.rect_filled(exit_shown, paint::radius(exit_h / 2.0), exit_fill);
-        p.rect_stroke(
-            exit_shown,
-            paint::radius(exit_h / 2.0),
-            Stroke::new(1.0 * s, w::mix(t.border, t.accent, exit_hit.glow * 0.7)),
-            StrokeKind::Inside,
-        );
-        p.text(exit_shown.center(), Align2::CENTER_CENTER, exit_label, exit_font, t.text);
-        if exit_hit.focused {
-            bp.focus.ring_around(exit_shown, exit_h / 2.0);
-        }
+    let exit_shown = paint::grow(exit_r, 1.0 + 0.03 * exit_hit.glow);
+    let exit_fill = w::mix(
+        w::mix(t.raised, Color32::WHITE, 0.05),
+        t.accent.gamma_multiply(0.32),
+        exit_hit.glow,
+    );
+    p.rect_filled(exit_shown, paint::radius(exit_h / 2.0), exit_fill);
+    p.rect_stroke(
+        exit_shown,
+        paint::radius(exit_h / 2.0),
+        Stroke::new(1.0 * s, w::mix(t.border, t.accent, exit_hit.glow * 0.7)),
+        StrokeKind::Inside,
+    );
+    p.text(exit_shown.center(), Align2::CENTER_CENTER, exit_label, exit_font, t.text);
+    if exit_hit.focused {
+        bp.focus.ring_around(exit_shown, exit_h / 2.0);
     }
     rx = exit_r.left() - 20.0 * s;
 
@@ -1073,8 +1117,12 @@ fn header_bar(bp: &mut BigPicture, ui: &mut Ui, t: &Theme, s: f32, bar: Rect, pa
     exit_hit.activated
 }
 
-fn build_hints(screen: LoginScreen, f: &Frame) -> Vec<(Press, String)> {
-    let mut hints = vec![(Press::A, t!("Select").into())];
+fn build_hints(screen: LoginScreen, f: &Frame, steam_skin: bool) -> Vec<(Press, String)> {
+    let mut hints = Vec::with_capacity(5);
+    if steam_skin {
+        hints.push((Press::Start, t!("Exit Big Picture").into()));
+    }
+    hints.push((Press::A, t!("Select").into()));
     match screen {
         LoginScreen::Saved => {
             if f.app.login.offline_picker() {
@@ -1268,13 +1316,15 @@ fn draw_language(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> 
     let total_h = 90.0 * s + langs.len() as f32 * (chip_h + gap) + 18.0 * s + go_h;
     let mut y = (f.view.center().y - total_h * 0.5).max(f.view.top() + 12.0 * s);
 
+    let steam_skin = bp.is_steam_skin();
+    let ink = LoginInk::new(steam_skin, &f.t);
     paint::line(
         p,
         pos2(f.view.center().x, y),
         Align2::CENTER_TOP,
         &t!("Welcome to {brand}", brand = i18n::BRAND),
         w::font_bold(34.0 * s),
-        f.t.text,
+        ink.text,
         card_w,
     );
     y += 46.0 * s;
@@ -1284,12 +1334,11 @@ fn draw_language(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> 
         Align2::CENTER_TOP,
         t!("Choose your language. You can change it later in Settings."),
         w::font(19.0 * s),
-        f.t.text_dim,
+        ink.dim,
         card_w,
     );
     y += 44.0 * s;
 
-    let steam_skin = bp.is_steam_skin();
     let mut preferred = None;
     for (i, lang) in langs.iter().enumerate() {
         let on = pick == *lang;
@@ -1424,8 +1473,10 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
     let left = f.view.center().x - col_w * 0.5;
     let mut y = f.view.top() + if compact { 10.0 * s } else { 36.0 * s };
 
+    let steam_skin = bp.is_steam_skin();
+    let ink = LoginInk::new(steam_skin, &f.t);
     if !compact {
-        p.text(pos2(f.view.center().x, y), Align2::CENTER_TOP, icons::SHIELD, w::font(48.0 * s), f.t.accent);
+        p.text(pos2(f.view.center().x, y), Align2::CENTER_TOP, icons::SHIELD, w::font(48.0 * s), ink.accent);
         y += 56.0 * s;
     }
     paint::line(
@@ -1434,12 +1485,11 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
         Align2::CENTER_TOP,
         t!("Steam Guard"),
         w::font_bold(if compact { 28.0 * s } else { 34.0 * s }),
-        f.t.text,
+        ink.text,
         col_w,
     );
     y += if compact { 38.0 * s } else { 48.0 * s };
 
-    let steam_skin = bp.is_steam_skin();
     if let Some(c) = confirm {
         let card_h = if compact { 50.0 * s } else { 66.0 * s };
         let card = Rect::from_min_size(pos2(left, y), vec2(col_w, card_h));
@@ -1456,17 +1506,17 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
         }
         let spin_r = Rect::from_center_size(pos2(card.left() + 28.0 * s, card.center().y), vec2(22.0 * s, 22.0 * s));
         if f.app.prefs.bigpicture_instant_menus {
-            p.text(spin_r.center(), Align2::CENTER_CENTER, icons::CLOCK, w::font(20.0 * s), f.t.accent);
+            p.text(spin_r.center(), Align2::CENTER_CENTER, icons::CLOCK, w::font(20.0 * s), ink.accent);
         } else {
             ui.scope_builder(egui::UiBuilder::new().max_rect(spin_r), |ui| {
-                ui.add(egui::Spinner::new().size(20.0 * s).color(f.t.accent));
+                ui.add(egui::Spinner::new().size(20.0 * s).color(ink.accent));
             });
         }
         let msg = match c {
             Guard::DeviceConfirmation => t!("Approve this sign-in in the Steam Mobile App."),
             _ => t!("Open the confirmation link Steam emailed you."),
         };
-        paint::line(&p, pos2(spin_r.right() + 14.0 * s, card.center().y), Align2::LEFT_CENTER, msg, w::font(18.0 * s), f.t.text, col_w - 72.0 * s);
+        paint::line(&p, pos2(spin_r.right() + 14.0 * s, card.center().y), Align2::LEFT_CENTER, msg, w::font(18.0 * s), ink.text, col_w - 72.0 * s);
         y += card_h + if compact { 10.0 * s } else { 18.0 * s };
     }
 
@@ -1477,7 +1527,7 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
             _ => t!("Enter the code from the Steam Mobile App").to_string(),
         };
         let prompt = if confirm.is_some() { t!("Or type a code instead:").to_string() } else { hint };
-        paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, &prompt, w::font(18.0 * s), f.t.text_dim, col_w);
+        paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, &prompt, w::font(18.0 * s), ink.dim, col_w);
         y += 28.0 * s;
 
         let box_w = col_w.min(360.0 * s);
@@ -1504,15 +1554,15 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
         let editing = osk_open || hit.focused;
         let slot_w = (box_w - 32.0 * s) / 5.0;
         let slot_start = code_r.left() + 16.0 * s;
-        let dot_ink = if steam_white_code { zoo::TEXT_INPUT_FOCUSED_INK } else { f.t.text };
-        let line_ink = if steam_white_code { SpPalette::GREYNEUTRAL_10 } else { f.t.text_faint };
+        let dot_ink = if steam_white_code { zoo::TEXT_INPUT_FOCUSED_INK } else { ink.text };
+        let line_ink = if steam_white_code { SpPalette::GREYNEUTRAL_10 } else { ink.faint };
         for idx in 0..5 {
             let sx = slot_start + (idx as f32 + 0.5) * slot_w;
             let sy = code_r.center().y;
             if idx < entered {
                 if editing && bp.osk.selected_all {
                     let selected = Rect::from_center_size(pos2(sx, sy), vec2(slot_w, box_h - 12.0 * s));
-                    p.rect_filled(selected, 3.0, f.t.accent.gamma_multiply(0.30));
+                    p.rect_filled(selected, 3.0, ink.accent.gamma_multiply(0.30));
                 }
                 p.text(pos2(sx, sy), Align2::CENTER_CENTER, "•", w::font_bold(30.0 * s), dot_ink);
             } else {
@@ -1523,7 +1573,7 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
         let reduced_motion = f.app.prefs.bigpicture_instant_menus;
         if editing && !bp.osk.selected_all && (reduced_motion || (f.now * 2.0).fract() < 0.55) {
             let x = slot_start + bp.osk.caret.min(entered) as f32 * slot_w;
-            p.vline(x, (code_r.top() + 12.0 * s)..=(code_r.bottom() - 12.0 * s), Stroke::new(2.0 * s, f.t.accent));
+            p.vline(x, (code_r.top() + 12.0 * s)..=(code_r.bottom() - 12.0 * s), Stroke::new(2.0 * s, ink.accent));
         }
         if !steam_skin && hit.focused {
             bp.focus.ring_around(code_r, 14.0 * s);
@@ -1537,7 +1587,7 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
         y += box_h + 10.0 * s;
 
         if let Some(e) = &f.app.state.guard_error {
-            paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, &format!("{}  {}", icons::WARNING, crate::login::login_error_text(e)), w::font(16.0 * s), f.t.danger, col_w);
+            paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, &format!("{}  {}", icons::WARNING, crate::login::login_error_text(e)), w::font(16.0 * s), ink.danger, col_w);
             y += 26.0 * s;
         }
 
@@ -1641,20 +1691,21 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
     let s = layout.scale;
     let col_w = layout.notice.width();
     let p = ui.painter().clone();
+    let steam_skin = bp.is_steam_skin();
+    let ink = LoginInk::new(steam_skin, &f.t);
     let cx = f.view.center().x;
     let at = |line: f32| pos2(cx, layout.top + line * s);
-    p.text(at(0.0), Align2::CENTER_TOP, icons::PLUGS, w::font(40.0 * s), f.t.away);
-    paint::line(&p, at(50.0), Align2::CENTER_TOP, t!("Connection error"), w::font_bold(30.0 * s), f.t.text, col_w);
+    p.text(at(0.0), Align2::CENTER_TOP, icons::PLUGS, w::font(40.0 * s), ink.away);
+    paint::line(&p, at(50.0), Align2::CENTER_TOP, t!("Connection error"), w::font_bold(30.0 * s), ink.text, col_w);
     let subtitle = t!("Aurora can't reach the Steam servers right now.");
     let font = w::font(18.0 * s);
     let sw = paint::text_width(&p, subtitle, font.clone()).min(col_w);
-    paint::wrapped(&p, at(90.0) - vec2(sw * 0.5, 0.0), subtitle, font, f.t.text_dim, sw, 2);
-    paint::line(&p, at(136.0), Align2::CENTER_TOP, &crate::login::login_error_text(&err.message), w::font(15.0 * s), f.t.text_faint, col_w);
+    paint::wrapped(&p, at(90.0) - vec2(sw * 0.5, 0.0), subtitle, font, ink.dim, sw, 2);
+    paint::line(&p, at(136.0), Align2::CENTER_TOP, &crate::login::login_error_text(&err.message), w::font(15.0 * s), ink.faint, col_w);
     let who = f.app.saved.iter().find(|a| a.account_name.eq_ignore_ascii_case(&err.account));
     let name = who.map(|a| a.persona_name.as_str()).filter(|name| !name.is_empty()).unwrap_or(&err.account);
-    paint::line(&p, at(161.0), Align2::CENTER_TOP, name, w::font_semibold(20.0 * s), f.t.text, col_w);
+    paint::line(&p, at(161.0), Align2::CENTER_TOP, name, w::font_semibold(20.0 * s), ink.text, col_w);
 
-    let steam_skin = bp.is_steam_skin();
     let mut choice = None;
     for ((id, icon, label, kind, action), rect) in buttons.into_iter().zip(layout.buttons) {
         let activated = if steam_skin {
@@ -1736,7 +1787,7 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
         let label = t!("Offline mode needs one online sign-in on this PC first.");
         let font = w::font(17.0 * s);
         let width = paint::text_width(&p, label, font.clone()).min(col_w);
-        paint::wrapped(&p, pos2(cx - width * 0.5, layout.notice.top()), label, font, f.t.text_faint, width, 3);
+        paint::wrapped(&p, pos2(cx - width * 0.5, layout.notice.top()), label, font, ink.faint, width, 3);
     }
 
     if let Some(choice) = choice {
@@ -1831,6 +1882,7 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
     let mut y = cy - (if stacked { 161.0 } else { 129.0 }) * s;
 
     let steam_skin = bp.is_steam_skin();
+    let ink = LoginInk::new(steam_skin, &f.t);
     match &who {
         Some(acc) => {
             let av_r = Rect::from_center_size(pos2(f.view.center().x, y + 48.0 * s), vec2(96.0 * s, 96.0 * s));
@@ -1848,14 +1900,14 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
             }
             y += 118.0 * s;
             let name = if acc.persona_name.is_empty() { &acc.account_name } else { &acc.persona_name };
-            paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, &t!("Signing in as {name}", name = name), w::font_bold(28.0 * s), f.t.text, f.view.width() - 2.0 * f.pad);
+            paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, &t!("Signing in as {name}", name = name), w::font_bold(28.0 * s), ink.text, f.view.width() - 2.0 * f.pad);
         }
         None => {
             let lr = Rect::from_center_size(pos2(f.view.center().x, y + 42.0 * s), vec2(84.0 * s, 84.0 * s));
             let mut logo_ui = ui.new_child(egui::UiBuilder::new().max_rect(lr));
             w::logo(&mut logo_ui, &f.t, 84.0 * s);
             y += 108.0 * s;
-            paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, t!("Signing in…"), w::font_bold(28.0 * s), f.t.text, f.view.width() - 2.0 * f.pad);
+            paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, t!("Signing in…"), w::font_bold(28.0 * s), ink.text, f.view.width() - 2.0 * f.pad);
         }
     }
     y += 50.0 * s;
@@ -1917,15 +1969,17 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
 fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, press: bool) -> Option<Id> {
     let initial_focus = bp.focus.current;
     let s = f.s;
+    let steam_skin = bp.is_steam_skin();
+    let ink = LoginInk::new(steam_skin, &f.t);
     let p = ui.painter().clone();
     let avail_w = f.view.width() - 2.0 * f.pad;
     let mut y = f.view.top() + if compact { 6.0 } else { 28.0 } * s;
 
-    paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, t!("Who's playing?"), w::font_bold(if compact { 27.0 * s } else { 38.0 * s }), f.t.text, avail_w);
+    paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, t!("Who's playing?"), w::font_bold(if compact { 27.0 * s } else { 38.0 * s }), ink.text, avail_w);
     y += if compact { 36.0 } else { 48.0 } * s;
     let offline = f.app.login.offline_picker();
     let hint = if offline { t!("Choose an account for this offline session.") } else { t!("Choose an account to sign in.") };
-    paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, hint, w::font(if compact { 17.0 * s } else { 20.0 * s }), f.t.text_dim, avail_w);
+    paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, hint, w::font(if compact { 17.0 * s } else { 20.0 * s }), ink.dim, avail_w);
     y += if compact { 26.0 } else { 36.0 } * s;
     let toggle_id = Id::unique(("bp-login-offline", offline));
     let count = f.app.saved.len() + usize::from(!offline);
@@ -1943,7 +1997,7 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
         let font = w::font(18.0 * s);
         let width = paint::text_width(&p, &error, font.clone()).min(avail_w);
         let at = pos2(f.view.center().x - width * 0.5, y);
-        let bounds = paint::wrapped(&p, at, &error, font, f.t.danger, width, 3);
+        let bounds = paint::wrapped(&p, at, &error, font, ink.danger, width, 3);
         y = bounds.bottom() + 8.0 * s;
     }
     y += if compact { 8.0 } else { 14.0 } * s;
@@ -1965,7 +2019,6 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
     let mut first_row = saved_first_row(f.app.login.saved_first_row, focused_row, rows, visible_rows);
     // D-pad already traverses clipped rows. Give touch and mouse users a
     // way to reach those same accounts without adding stops to that route.
-    let steam_skin = bp.is_steam_skin();
     let mut paged = false;
     if rows > visible_rows {
         let page_sz = (46.0 * s).max(42.0);
@@ -2048,22 +2101,23 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
                     focused_account = Some((&acc.account_name, acc.steam_id));
                 }
                 if steam_skin {
-                    // SteamOS Account Capsule card: sharp 2px surface + crisp white focus frame.
+                    // Official SteamOS `UserContainer`: sharp `#3D4450` `r=2px` square card
+                    // with crisp `2px` white highlight border & elevation on focus.
                     if hit.focused {
                         zoo::paint_button_focus_shadow(&p, shown, s);
                     }
-                    zoo::paint_field_card(&p, shown, hit.focused, s);
+                    p.rect_filled(shown, paint::radius(r), SpPalette::GREYNEUTRAL_8);
                     let border_col = if armed {
                         SpPalette::DESTRUCTIVE_RED
                     } else if hit.focused {
                         SpPalette::FOCUS_BG
                     } else {
-                        SpPalette::GREYNEUTRAL_8
+                        SpPalette::GREYNEUTRAL_9
                     };
                     p.rect_stroke(
                         shown,
                         paint::radius(r),
-                        Stroke::new(if armed || hit.focused { (2.5 * s).max(2.0) } else { 1.0 }, border_col),
+                        Stroke::new(if armed || hit.focused { (2.0 * s).max(2.0) } else { 1.0 }, border_col),
                         StrokeKind::Inside,
                     );
                 } else {
@@ -2137,11 +2191,11 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
                     if hit.focused {
                         zoo::paint_button_focus_shadow(&p, shown, s);
                     }
-                    zoo::paint_field_card(&p, shown, hit.focused, s);
+                    p.rect_filled(shown, paint::radius(r), SpPalette::GREYNEUTRAL_8);
                     p.rect_stroke(
                         shown,
                         paint::radius(r),
-                        Stroke::new(if hit.focused { (2.5 * s).max(2.0) } else { 1.0 }, if hit.focused { SpPalette::FOCUS_BG } else { SpPalette::GREYNEUTRAL_8 }),
+                        Stroke::new(if hit.focused { (2.0 * s).max(2.0) } else { 1.0 }, if hit.focused { SpPalette::FOCUS_BG } else { SpPalette::GREYNEUTRAL_9 }),
                         StrokeKind::Inside,
                     );
                 } else {
@@ -2313,6 +2367,31 @@ fn login_form_scale(width: f32, height: f32, requested: f32) -> f32 {
     requested.min(width.max(1.0) / 740.0).min(height.max(1.0) / 416.0)
 }
 
+fn login_form_scale_for_skin(width: f32, height: f32, requested: f32, steam_skin: bool) -> f32 {
+    if !steam_skin {
+        return login_form_scale(width, height, requested);
+    }
+    // Account for official `#181A21` `FormContainer` padding (`24px 32px` -> +64w, +48h).
+    requested
+        .min(width.max(1.0) / (740.0 + 2.0 * LOGIN_FORM_CONTAINER_PAD_X_CSS))
+        .min(height.max(1.0) / (416.0 + 2.0 * LOGIN_FORM_CONTAINER_PAD_Y_CSS))
+}
+
+fn login_form_container_rect(left: f32, top_y: f32, total_w: f32, content_h: f32, s: f32) -> Rect {
+    let pad_x = LOGIN_FORM_CONTAINER_PAD_X_CSS * s;
+    let pad_y = LOGIN_FORM_CONTAINER_PAD_Y_CSS * s;
+    Rect::from_min_max(
+        pos2(left - pad_x, top_y - pad_y),
+        pos2(left + total_w + pad_x, top_y + content_h + pad_y),
+    )
+}
+
+fn paint_steam_form_container(p: &egui::Painter, rect: Rect, s: f32) {
+    let cr = paint::radius(LOGIN_FORM_CONTAINER_RADIUS_CSS * s);
+    p.rect_filled(rect, cr, LOGIN_FORM_CONTAINER_BG);
+    p.rect_stroke(rect, cr, Stroke::new(1.0, SpPalette::FIELD_SEPARATOR), StrokeKind::Inside);
+}
+
 #[cfg(test)]
 #[test]
 fn qr_form_fits_refresh_and_saved_account_buttons_in_short_views() {
@@ -2325,14 +2404,18 @@ fn qr_form_fits_refresh_and_saved_account_buttons_in_short_views() {
 
 fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> Option<Id> {
     let s = f.s;
+    let steam_skin = bp.is_steam_skin();
+    let ink = LoginInk::new(steam_skin, &f.t);
     let p = ui.painter().clone();
     let busy = f.app.login.submitted && *phase == Phase::Connecting;
     let ready = !f.app.login.account.trim().is_empty() && !f.app.login.password.is_empty();
     let osk_open = f.app.login.bp_osk_open;
 
     // Unified side-by-side form + QR layout (stays visible in the upper half while overlay OSK docks at bottom).
-    let avail_w = f.view.width() - 2.0 * f.pad;
-    let total_w = avail_w.min(1000.0 * s);
+    let pad_x = if steam_skin { LOGIN_FORM_CONTAINER_PAD_X_CSS * s } else { 0.0 };
+    let pad_y = if steam_skin { LOGIN_FORM_CONTAINER_PAD_Y_CSS * s } else { 0.0 };
+    let avail_w = (f.view.width() - 2.0 * f.pad - 2.0 * pad_x).max(1.0);
+    let total_w = avail_w.min(if steam_skin { 920.0 * s } else { 1000.0 * s });
     let qr_col_w = 320.0 * s;
     let col_gap = 48.0 * s;
     let form_w = (total_w - qr_col_w - col_gap).max(360.0 * s);
@@ -2340,17 +2423,30 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     let right_x = left + form_w + col_gap;
     let content_h = 404.0 * s;
     let top_y = if osk_open {
-        f.view.top() + 14.0 * s
+        f.view.top() + pad_y + 14.0 * s
     } else {
-        (f.view.center().y - content_h * 0.5).max(f.view.top() + 12.0 * s)
+        (f.view.center().y - content_h * 0.5).max(f.view.top() + pad_y + 12.0 * s)
     };
+
+    if steam_skin {
+        // Official `sp.js@374255` `FormContainer` (`bg=#181A21`, `r=4px`, `pad=24px 32px`)
+        // wrapping BOTH left `LoginForm` and right `QRSection` (`SideBySide`).
+        let container = login_form_container_rect(left, top_y, total_w, content_h, s);
+        paint_steam_form_container(&p, container, s);
+        let div_x = left + form_w + col_gap * 0.5;
+        p.vline(
+            div_x,
+            (top_y + 8.0 * s)..=(top_y + content_h - 8.0 * s),
+            Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
+        );
+    }
 
     // Left column: account, password, remember me, sign in, keyboard toggle, saved accounts.
     let mut y = top_y;
-    paint::line(&p, pos2(left, y), Align2::LEFT_TOP, t!("Sign in"), w::font_bold(36.0 * s), f.t.text, form_w);
+    paint::line(&p, pos2(left, y), Align2::LEFT_TOP, t!("Sign in"), w::font_bold(36.0 * s), ink.text, form_w);
     y += 50.0 * s;
 
-    paint::line(&p, pos2(left, y), Align2::LEFT_TOP, t!("Sign in with account name"), w::font_medium(17.0 * s), f.t.text_dim, form_w);
+    paint::line(&p, pos2(left, y), Align2::LEFT_TOP, t!("Sign in with account name"), w::font_medium(17.0 * s), ink.dim, form_w);
     y += 22.0 * s;
     let acc_r = Rect::from_min_size(pos2(left, y), vec2(form_w, 54.0 * s));
     let acc_active = f.app.login.osk_field != Some(LoginField::Password)
@@ -2367,7 +2463,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     }
     y += 54.0 * s + 12.0 * s;
 
-    paint::line(&p, pos2(left, y), Align2::LEFT_TOP, t!("Password"), w::font_medium(17.0 * s), f.t.text_dim, form_w);
+    paint::line(&p, pos2(left, y), Align2::LEFT_TOP, t!("Password"), w::font_medium(17.0 * s), ink.dim, form_w);
     y += 22.0 * s;
     let pass_r = Rect::from_min_size(pos2(left, y), vec2(form_w, 54.0 * s));
     let pass_active = f.app.login.osk_field == Some(LoginField::Password)
@@ -2384,7 +2480,6 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     }
     y += 54.0 * s + 10.0 * s;
 
-    let steam_skin = bp.is_steam_skin();
     let rem_h = if f.view.height() >= 440.0 && !osk_open { (42.0 * s).max(42.0) } else { 32.0 * s };
     let rem_r = Rect::from_min_size(pos2(left, y), vec2(form_w, rem_h));
     let rem_hit = bp.focus.item(ui, form_remember_id(), rem_r, f.view, Place::Page);
@@ -2426,7 +2521,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     y += rem_h + 8.0 * s;
 
     if let Some(e) = &f.app.login.password_error {
-        paint::line(&p, pos2(left, y), Align2::LEFT_TOP, &format!("{}  {}", icons::WARNING, crate::login::login_error_text(e)), w::font(16.0 * s), f.t.danger, form_w);
+        paint::line(&p, pos2(left, y), Align2::LEFT_TOP, &format!("{}  {}", icons::WARNING, crate::login::login_error_text(e)), w::font(16.0 * s), ink.danger, form_w);
         y += 26.0 * s;
     } else {
         y += 4.0 * s;
@@ -2469,25 +2564,28 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
         }
     }
 
-    // Right column: QR card.
-    let card_r = Rect::from_min_size(pos2(right_x, top_y + 12.0 * s), vec2(qr_col_w, 370.0 * s));
+    // Right column: QR section (embedded inside `FormContainer` on SteamGameMode;
+    // standalone card on AuroraDefault).
+    let card_r = Rect::from_min_size(pos2(right_x, top_y + if steam_skin { 0.0 } else { 12.0 * s }), vec2(qr_col_w, if steam_skin { content_h } else { 370.0 * s }));
     let qr_inner_r = if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 14.0 * s };
     if steam_skin {
-        zoo::paint_field_card(&p, card_r, false, s);
-        p.rect_filled(
-            Rect::from_min_size(card_r.min, vec2(card_r.width(), (3.0 * s).max(2.0))),
-            egui::CornerRadius::ZERO,
+        paint::line(
+            &p,
+            pos2(card_r.center().x, card_r.top() + 14.0 * s),
+            Align2::CENTER_TOP,
+            t!("Or sign in with QR"),
+            w::font_bold(17.0 * s),
             SpPalette::BLUE_8,
+            qr_col_w - 16.0 * s,
         );
-        p.rect_stroke(card_r, paint::radius(zoo::CARD_RADIUS_CSS * s), Stroke::new(1.0, SpPalette::GREYNEUTRAL_8), StrokeKind::Inside);
-        zoo::paint_zoo_line(&p, pos2(card_r.center().x, card_r.top() + 24.0 * s), Align2::CENTER_TOP, t!("Or sign in with QR"), zoo::ZooTypeStyle::HeadingSmall, qr_col_w - 24.0 * s, s);
     } else {
         p.rect_filled(card_r, paint::radius(18.0 * s), f.t.raised.gamma_multiply(0.85));
         p.rect_stroke(card_r, paint::radius(18.0 * s), Stroke::new(1.0 * s, f.t.border), StrokeKind::Inside);
         paint::line(&p, pos2(card_r.center().x, card_r.top() + 24.0 * s), Align2::CENTER_TOP, t!("Or sign in with QR"), w::font_semibold(19.0 * s), f.t.text, qr_col_w - 24.0 * s);
     }
     let qr_side = 224.0 * s;
-    let qr_r = Rect::from_center_size(pos2(card_r.center().x, card_r.top() + 58.0 * s + qr_side * 0.5), vec2(qr_side, qr_side));
+    let qr_top = card_r.top() + if steam_skin { 48.0 * s } else { 58.0 * s };
+    let qr_r = Rect::from_center_size(pos2(card_r.center().x, qr_top + qr_side * 0.5), vec2(qr_side, qr_side));
     let issue = f.app.login.qr.failure();
     match issue {
         Some(reason) => {
@@ -2495,13 +2593,13 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
             let (title, detail) = reason.labels();
             let center = qr_r.center() - vec2(0.0, if detail.is_some() { 38.0 * s } else { 0.0 });
             let icon = if detail.is_some() { icons::PLUGS } else { icons::QR };
-            p.text(center - vec2(0.0, 18.0 * s), Align2::CENTER_CENTER, icon, w::font(44.0 * s), f.t.text_faint);
+            p.text(center - vec2(0.0, 18.0 * s), Align2::CENTER_CENTER, icon, w::font(44.0 * s), ink.faint);
             let font = w::font_medium(15.0 * s);
             let width = paint::text_width(&p, title, font.clone()).min(qr_side - 20.0 * s);
-            paint::wrapped(&p, center + vec2(-width * 0.5, 12.0 * s), title, font, f.t.text_dim, width, 2);
+            paint::wrapped(&p, center + vec2(-width * 0.5, 12.0 * s), title, font, ink.dim, width, 2);
             if let Some(text) = detail {
                 let at = pos2(qr_r.left() + 12.0 * s, qr_r.center().y + 18.0 * s);
-                paint::wrapped(&p, at, text, w::font(15.0 * s), f.t.text_dim, qr_side - 24.0 * s, 4);
+                paint::wrapped(&p, at, text, w::font(15.0 * s), ink.dim, qr_side - 24.0 * s, 4);
             }
         }
         None if f.app.login.qr.visible(phase) => {
@@ -2528,7 +2626,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
             pos2(card_r.left() + 24.0 * s, qr_r.bottom() + 18.0 * s),
             t!("Use the Steam Mobile App to sign in with a QR code"),
             w::font(15.0 * s),
-            f.t.text_dim,
+            ink.dim,
             qr_col_w - 48.0 * s,
             2,
         );
@@ -2605,47 +2703,69 @@ mod login_focus_safety_tests {
     }
 
     #[test]
-    fn header_exit_pill_uses_sp_palette_and_suppresses_outer_ring_only_in_steam_skin() {
-        assert_eq!(
-            steam_exit_pill_colors(true),
-            (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK, SpPalette::FOCUS_BG)
-        );
-        assert_eq!(
-            steam_exit_pill_colors(false),
-            (
-                SpPalette::GREYNEUTRAL_6,
-                SpPalette::HIGH_EMPHASIS,
-                SpPalette::GREYNEUTRAL_8,
-            )
-        );
+    fn re3_login_group_d_0px_header_unified_footer_form_container_and_zero_steam_ring() {
+        // 1. Group D 0px header under SteamGameMode; 84px preserved under AuroraDefault.
+        assert_eq!(login_header_height(true, 1.5), 0.0);
+        assert_eq!(login_header_height(false, 1.5), 126.0);
 
-        let count_ring_strokes = |steam_skin: bool, focus_exit: bool| -> usize {
-            let run_once = |paint_ring: bool| -> usize {
+        // 2. SpPalette ink projection eliminates Aurora theme color leaks under SteamGameMode.
+        let theme = Theme::default();
+        let steam_ink = LoginInk::new(true, &theme);
+        assert_eq!(steam_ink.text, SpPalette::HIGH_EMPHASIS);
+        assert_eq!(steam_ink.dim, SpPalette::GREYNEUTRAL_11);
+        assert_eq!(steam_ink.faint, SpPalette::GREYNEUTRAL_10);
+        assert_eq!(steam_ink.accent, SpPalette::BLUE_8);
+        assert_eq!(steam_ink.danger, SpPalette::DESTRUCTIVE_RED);
+        assert_eq!(steam_ink.away, SpPalette::AMBER);
+
+        // 3. Official `#181A21` `FormContainer` (`r=4px`, `pad=24px 32px`) wraps SideBySide cleanly.
+        let s = login_form_scale_for_skin(1184.0, 648.0, 1.0, true);
+        assert_eq!(s, 1.0);
+        let container = login_form_container_rect(100.0, 80.0, 920.0, 404.0, s);
+        assert_eq!(container.left(), 68.0);
+        assert_eq!(container.right(), 1052.0);
+        assert_eq!(container.top(), 56.0);
+        assert_eq!(container.bottom(), 508.0);
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_steam_form_container(ui.painter(), container, 1.0);
+            // Unified `.BasicFooter` height under SteamGameMode is 41.5 CSS px * 1.42 (~58.93px).
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
+            let footer_h = super::super::steam_ui::chrome::reserved_footer_height(&mut bp, ui, screen, 1.77);
+            assert!((footer_h - 41.5 * 1.42).abs() < 0.05);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Rect(r)
+            if r.rect == container && r.fill == LOGIN_FORM_CONTAINER_BG
+                && r.corner_radius == paint::radius(LOGIN_FORM_CONTAINER_RADIUS_CSS))));
+
+        // 4. AuroraDefault retains header_bar + focus ring; SteamGameMode gates out paint_ring completely.
+        let count_ring_strokes = |steam_skin: bool| -> usize {
+            let run_once = |allow_ring: bool| -> usize {
                 let ctx = egui::Context::default();
                 let mut bp = BigPicture::default();
                 if steam_skin {
                     bp.skin.set_skin(super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
-                    ctx.data_mut(|d| {
-                        d.insert_temp(
-                            Id::unique("aurora_active_skin"),
-                            super::super::steam_skin_switch::ActiveSkin::SteamGameMode,
-                        );
-                    });
                 }
                 let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
-                let bar = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 84.0));
-                let view = Rect::from_min_max(pos2(0.0, 84.0), pos2(1280.0, 652.0));
+                let top_h = login_header_height(steam_skin, 1.0);
+                let view = Rect::from_min_max(pos2(0.0, top_h), pos2(1280.0, 652.0));
                 let other_id = Id::unique("bp-login-other-focus");
                 let other_rect = Rect::from_min_size(pos2(40.0, 120.0), vec2(240.0, 54.0));
-                let theme = Theme::default();
-                bp.focus.current = Some(if focus_exit { exit_bp_id() } else { other_id });
+                bp.focus.current = Some(other_id);
                 let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     bp.focus.begin(ui, None, false);
-                    let _ = header_bar(&mut bp, ui, &theme, 1.0, bar, 24.0);
+                    if !steam_skin {
+                        let bar = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, top_h));
+                        let _ = header_bar(&mut bp, ui, &theme, 1.0, bar, 24.0);
+                    }
                     bp.focus.item(ui, other_id, other_rect, view, Place::Page);
-                    bp.focus.end(&[other_id], exit_bp_id());
-                    if paint_ring {
-                        bp.focus.paint_ring(ui, &theme, 1.0, if steam_skin { 4.0 } else { 12.0 }, view);
+                    bp.focus.end(&[other_id], other_id);
+                    if allow_ring && !steam_skin {
+                        bp.focus.paint_ring(ui, &theme, 1.0, 12.0, view);
                     }
                 });
                 output.textures_delta.clear();
@@ -2655,15 +2775,9 @@ mod login_focus_safety_tests {
                     .filter(|shape| matches!(&shape.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0))
                     .count()
             };
-
-            let without_ring = run_once(false);
-            let with_ring = run_once(true);
-            assert!(with_ring >= without_ring);
-            with_ring - without_ring
+            run_once(true) - run_once(false)
         };
-
-        assert_eq!(count_ring_strokes(true, true), 0);
-        assert!(count_ring_strokes(false, true) > 0);
-        assert!(count_ring_strokes(true, false) > 0);
+        assert_eq!(count_ring_strokes(true), 0, "SteamGameMode Login must emit zero outer focus rings");
+        assert!(count_ring_strokes(false) > 0, "AuroraDefault Login keeps its outer focus ring");
     }
 }

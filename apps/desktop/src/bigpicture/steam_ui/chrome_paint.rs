@@ -161,6 +161,11 @@ struct ChromeAppearance {
     two_column_rail: bool,
     overlay_suppressed: bool,
     unified_footer: bool,
+    search_page_input: bool,
+    search_has_query: bool,
+    search_caret: usize,
+    search_selected_all: bool,
+    search_show_caret: bool,
 }
 
 impl From<Option<PageChrome>> for ChromeAppearance {
@@ -173,6 +178,11 @@ impl From<Option<PageChrome>> for ChromeAppearance {
             two_column_rail: page == Some(PageChrome::Settings),
             overlay_suppressed: false,
             unified_footer: page.is_some(),
+            search_page_input: false,
+            search_has_query: false,
+            search_caret: 0,
+            search_selected_all: false,
+            search_show_caret: false,
         }
     }
 }
@@ -187,6 +197,11 @@ impl ChromeAppearance {
             two_column_rail: false,
             overlay_suppressed: true,
             unified_footer: true,
+            search_page_input: false,
+            search_has_query: false,
+            search_caret: 0,
+            search_selected_all: false,
+            search_show_caret: false,
         }
     }
 
@@ -200,6 +215,11 @@ impl ChromeAppearance {
             two_column_rail: false,
             overlay_suppressed: true,
             unified_footer: true,
+            search_page_input: false,
+            search_has_query: false,
+            search_caret: 0,
+            search_selected_all: false,
+            search_show_caret: false,
         }
     }
 
@@ -639,7 +659,7 @@ fn paint_top_bar_with_home_marks(
             title,
             s,
             state.home_edge_search,
-            appearance.expanded_search,
+            appearance,
         );
     }
 
@@ -744,8 +764,9 @@ fn paint_search_bar(
     page_title: Option<&str>,
     s: f32,
     home_edge: bool,
-    inline_library: bool,
+    appearance: ChromeAppearance,
 ) {
+    let inline_library = appearance.expanded_search;
     let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
     let cy = rect.center().y;
     let icon_font = w::font(SpMetrics::HEADER_ICON_SIZE * s);
@@ -753,7 +774,7 @@ fn paint_search_bar(
     if focused {
         let clipped;
         let (p, radius, icon_inset, text_inset, u) = if inline_library {
-            // The universal search field starts at the viewport edge on Library.
+            // The universal search field starts at the viewport edge on Library/Search.
             clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
             (&clipped, CornerRadius::ZERO, 15.0, 40.0, home_css_unit(s))
         } else if home_edge {
@@ -764,20 +785,84 @@ fn paint_search_bar(
         } else {
             (p, r_sm, 10.0, 34.0, s)
         };
-        p.rect_filled(rect, radius, SpPalette::FOCUS_BG);
+        // Official `tb1d1.search.all` (`sp.js@595168`): Page::Search focused ExpandedSearch
+        // uses `#B8BCBF` (`GREYNEUTRAL_12`) light gray fill + `#0E141B` (`FOCUS_INK`) query & caret.
+        let fill = if appearance.search_page_input {
+            SpPalette::GREYNEUTRAL_12
+        } else {
+            SpPalette::FOCUS_BG
+        };
+        p.rect_filled(rect, radius, fill);
         let icon_pos = pos2(rect.left() + icon_inset * u, cy);
         p.text(icon_pos, Align2::LEFT_CENTER, icons::SEARCH, icon_font, SpPalette::FOCUS_INK);
         let text_x = rect.left() + text_inset * u;
         let max_w = (rect.right() - text_x - 10.0 * s).max(1.0);
-        paint::line(
-            p,
-            pos2(text_x, cy),
-            Align2::LEFT_CENTER,
-            placeholder,
-            w::font_medium(SpTypography::HEADER_SEARCH * s),
-            SpPalette::GREYNEUTRAL_11,
-            max_w,
-        );
+        let font_size = SpTypography::HEADER_SEARCH * s;
+        let font = w::font_medium(font_size);
+        if appearance.search_page_input {
+            let text_clip = Rect::from_min_max(
+                pos2(text_x, rect.top()),
+                pos2((rect.right() - 8.0 * s).max(text_x + 1.0), rect.bottom()),
+            )
+            .intersect(p.clip_rect());
+            let tp = p.with_clip_rect(text_clip);
+            if appearance.search_has_query {
+                let byte_idx = placeholder
+                    .char_indices()
+                    .nth(appearance.search_caret)
+                    .map_or(placeholder.len(), |(idx, _)| idx);
+                let prefix_w = tp
+                    .layout_no_wrap(placeholder[..byte_idx].to_owned(), font.clone(), SpPalette::FOCUS_INK)
+                    .size()
+                    .x;
+                let scroll_x = (prefix_w - max_w + 4.0 * s).max(0.0);
+                let galley = tp.layout_no_wrap(placeholder.to_owned(), font, SpPalette::FOCUS_INK);
+                let text_pos = pos2(text_x - scroll_x, cy - galley.size().y * 0.5);
+                if appearance.search_selected_all && galley.size().x > 0.0 {
+                    let sel = Rect::from_min_size(
+                        pos2(text_pos.x, cy - font_size * 0.68),
+                        vec2(galley.size().x, font_size * 1.36),
+                    );
+                    tp.rect_filled(sel, primitives::corner_radius(2.0 * s), SpPalette::BLUE_8.gamma_multiply(0.30));
+                }
+                tp.galley(text_pos, galley, SpPalette::FOCUS_INK);
+                if appearance.search_show_caret && !appearance.search_selected_all {
+                    let cx = (text_x + prefix_w - scroll_x).clamp(text_x, text_clip.right() - 1.0);
+                    tp.vline(
+                        cx,
+                        (cy - font_size * 0.65)..=(cy + font_size * 0.65),
+                        Stroke::new((2.0 * s).clamp(1.0, 3.0), SpPalette::FOCUS_INK),
+                    );
+                }
+            } else {
+                paint::line(
+                    &tp,
+                    pos2(text_x, cy),
+                    Align2::LEFT_CENTER,
+                    placeholder,
+                    font,
+                    SpPalette::GREYNEUTRAL_10,
+                    max_w,
+                );
+                if appearance.search_show_caret {
+                    tp.vline(
+                        text_x,
+                        (cy - font_size * 0.65)..=(cy + font_size * 0.65),
+                        Stroke::new((2.0 * s).clamp(1.0, 3.0), SpPalette::FOCUS_INK),
+                    );
+                }
+            }
+        } else {
+            paint::line(
+                p,
+                pos2(text_x, cy),
+                Align2::LEFT_CENTER,
+                placeholder,
+                font,
+                SpPalette::GREYNEUTRAL_11,
+                max_w,
+            );
+        }
     } else if inline_library && page_title.is_none() {
         // Leave the Library's search affordance visible at the leading edge
         // when focus remains on the game grid; it still opens Aurora's real
@@ -793,9 +878,14 @@ fn paint_search_bar(
         );
         let x = rect.left() + 40.0 * s;
         if rect.right() > x + 1.0 {
+            let ink = if appearance.search_page_input && appearance.search_has_query {
+                SpPalette::HIGH_EMPHASIS
+            } else {
+                SpPalette::GREYNEUTRAL_11
+            };
             paint::line(
                 &clipped, pos2(x, cy), Align2::LEFT_CENTER, placeholder,
-                w::font_medium(SpTypography::HEADER_SEARCH * s), SpPalette::GREYNEUTRAL_11,
+                w::font_medium(SpTypography::HEADER_SEARCH * s), ink,
                 rect.right() - x,
             );
         }
@@ -1354,11 +1444,10 @@ fn paint_footer_chrome_with_material(
         bar_rect
     };
     let odin_home = home && !opaque && odin == Some(PageChrome::Home);
-    // BasicFooter in the Home sample has a black 50% fill over the live
-    // scene. Do not bake the colour of the previous reference or bleed
-    // above the reserved bar into the last row of content. A live Home news
-    // texture must actually overlap this reservation in this same paint pass.
-    if eligible_footer_backdrop(odin_home, p, snapped_bar) {
+    // BasicFooter on Home composites rgba(0,0,0,0.5) over live news art when present,
+    // or the SteamOS translucent footer reflection wash when no news art overlaps the footer.
+    let has_footer_underlay = eligible_footer_backdrop(odin_home, p, snapped_bar);
+    if has_footer_underlay {
         paint_home_footer_backdrop(p, snapped_bar);
     }
     let shared_detail = !opaque && odin == Some(PageChrome::Detail);
@@ -1382,8 +1471,8 @@ fn paint_footer_chrome_with_material(
         }
         p.rect_filled(snapped_bar, CornerRadius::ZERO, fill);
     }
-    if material.is_none() && !shared_detail && home && !opaque && !odin_home {
-        paint_home_footer_wash(p, bar_rect);
+    if material.is_none() && !shared_detail && home && !opaque && !has_footer_underlay {
+        paint_home_footer_wash(p, snapped_bar);
     }
 
     // 2. Top 1px gradient hairline (`rgba(255,255,255,0.05)` peak across 25%..75%

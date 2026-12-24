@@ -655,6 +655,361 @@ fn paint_move_save_protection(ui: &Ui, left: f32, y: f32, width: f32, scale: f32
         w::font(18.0 * scale), color, width, usize::MAX).bottom() + 10.0 * scale
 }
 
+fn move_confirm_modal_layout(view: Rect, s: f32, wanted: [f32; 2], text_h: f32) -> (Rect, Rect, [Rect; 2]) {
+    use super::super::steam_ui::modals::{confirm_card_width, zoo};
+
+    let inset = (18.0 * s).min(view.width().min(view.height()) * 0.04);
+    let room = view.shrink(inset);
+    let w = confirm_card_width(room, s).max(320.0 * s).min(room.width().max(1.0));
+    let pad = (24.0 * s).min(w * 0.08).min(room.height() * 0.08);
+    let inner_w = (w - 2.0 * pad).max(1.0);
+    let gap = (12.0 * s).min(inner_w * 0.08).min(room.height() * 0.05);
+    let stack = wanted[0] + gap + wanted[1] > inner_w;
+    let btn_h = (zoo::BUTTON_HEIGHT_CSS * s)
+        .max(paint::MIN_HIT_TARGET_PX)
+        .min((room.height() * 0.24).max(paint::MIN_HIT_TARGET_PX.min(room.height().max(1.0))));
+    let actions_h = if stack { 2.0 * btn_h + gap } else { btn_h };
+    let card_h = (2.0 * pad + text_h + gap + actions_h).min(room.height().max(1.0));
+    let card = Rect::from_center_size(room.center(), vec2(w, card_h));
+    let content = card.shrink(pad);
+    let y = content.bottom() - actions_h;
+    let (cancel, confirm) = if stack {
+        let c = Rect::from_min_size(pos2(content.left(), y), vec2(inner_w, btn_h));
+        let ok = Rect::from_min_size(pos2(content.left(), c.bottom() + gap), vec2(inner_w, btn_h));
+        (c, ok)
+    } else {
+        let half_w = ((inner_w - gap) * 0.5).max(1.0);
+        let c = Rect::from_min_size(pos2(content.left(), y), vec2(half_w, btn_h));
+        let ok = Rect::from_min_size(pos2(c.right() + gap, y), vec2(half_w, btn_h));
+        (c, ok)
+    };
+    let body = Rect::from_min_max(content.min, pos2(content.right(), (y - gap).max(content.top())));
+    (card, body, [cancel, confirm])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_d01_move_modal(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    f: &mut Frame,
+    g: &model::InstalledGame,
+    mut r: Review,
+    next: Option<Id>,
+    visit: Visit,
+    input: Option<Input>,
+) {
+    use super::super::steam_skin::SpPalette;
+    use super::super::steam_ui::modals::zoo;
+
+    let id = g.app_id;
+    let s = f.s;
+    let view = f.view.intersect(ui.clip_rect());
+    if !view.is_positive() {
+        bp.manage.review = Some(r);
+        return;
+    }
+    let Some(folder) = g.install_dir.file_name() else {
+        return;
+    };
+    let target = r.destination.join("steamapps/common").join(folder);
+    let cancel_id = Id::unique(("move-cancel", id));
+    let confirm_id = Id::unique(("move-confirm", id, &r.destination));
+    let fresh = next == Some(cancel_id);
+    let escaped = !matches!(bp.focus.current, Some(row) if row == cancel_id || row == confirm_id);
+    if fresh || escaped {
+        super::enter_move_cancel(bp, cancel_id);
+    }
+    bp.preferred = Some(cancel_id);
+
+    let probe = r.space.observe(std::time::Instant::now(), |delay| {
+        ui.ctx().request_repaint_after(delay);
+    });
+    let probe = probe.as_ref();
+    let status = match probe {
+        None => t!("Checking storage…").to_string(),
+        Some(Err(e)) => preflight_error_label(*e),
+        Some(Ok(bytes)) => t!("{free} free", free = ui::bytes(*bytes)),
+    };
+    let confirm_label = if matches!(probe, Some(Err(_))) {
+        t!("Recheck storage")
+    } else {
+        t!("Confirm move")
+    };
+    let wanted = [
+        paint::pill_width(ui, true, t!("Cancel"), s),
+        paint::pill_width(ui, true, confirm_label, s),
+    ];
+    let (_, measure, _) = move_confirm_modal_layout(view, s, wanted, view.height());
+
+    let status_ink = match probe {
+        None => SpPalette::GREYNEUTRAL_11,
+        Some(Ok(_)) => SpPalette::BLUE_8,
+        Some(Err(_)) => SpPalette::AMBER,
+    };
+    let mut lines: Vec<(String, egui::FontId, egui::Color32)> = vec![
+        (t!("Review move").to_owned(), w::font_bold(24.0 * s), SpPalette::HIGH_EMPHASIS),
+        (t!("Move from {path}", path = g.install_dir.display()), w::font(17.5 * s), SpPalette::FIELD_LABEL),
+        (t!("Move to {path}", path = target.display()), w::font(17.5 * s), SpPalette::HIGH_EMPHASIS),
+        (move_save_protection_note().to_owned(), w::font(16.5 * s), SpPalette::GREYNEUTRAL_12),
+    ];
+    if let Some(req) = format_preflight_space_line(g.size_on_disk, r.same_mount) {
+        lines.push((req, w::font(17.0 * s), SpPalette::GREYNEUTRAL_12));
+    }
+    if let Some(shader_bytes) = r.shader_cache.get().copied()
+        && let Some(shader_line) = format_shader_cache_line(shader_bytes)
+    {
+        lines.push((shader_line, w::font(16.5 * s), SpPalette::GREYNEUTRAL_12));
+    }
+    lines.push((status, w::font_semibold(17.5 * s), status_ink));
+
+    let rows: Vec<_> = lines
+        .into_iter()
+        .map(|(text, font, ink)| {
+            let mut job = egui::text::LayoutJob::simple(text, font, ink, measure.width().max(1.0));
+            job.wrap.break_anywhere = true;
+            (ui.painter().layout_job(job), ink)
+        })
+        .collect();
+    let gap = 8.0 * s;
+    let total_h = rows.iter().map(|(galley, _)| galley.size().y).sum::<f32>()
+        + gap * rows.len().saturating_sub(1) as f32;
+    let (card, body, [cancel_rect, confirm_rect]) =
+        move_confirm_modal_layout(view, s, wanted, total_h);
+
+    let chrome = zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, !fresh);
+    let wheel = if ui.rect_contains_pointer(body) {
+        ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y))
+    } else {
+        0.0
+    };
+    let limit = (total_h - body.height()).max(0.0);
+    let offset = &mut bp.manage.review_text_offset;
+    let previous = if fresh { 0.0 } else { *offset };
+    *offset = (previous + f.stick_scroll - wheel).clamp(0.0, limit);
+    let p = ui.painter().with_clip_rect(body);
+    let mut by = body.top() - *offset;
+    for (galley, ink) in rows {
+        let h = galley.size().y;
+        p.galley(pos2(body.left(), by), galley, ink);
+        by += h + gap;
+    }
+
+    let mut buttons_ui = ui.new_child(egui::UiBuilder::new().max_rect(view));
+    if fresh {
+        buttons_ui.disable();
+    }
+    let cancel_hit = zoo::zoo_focus_button(
+        &buttons_ui,
+        &mut bp.focus,
+        cancel_id,
+        cancel_rect,
+        view,
+        Some(icons::X),
+        t!("Cancel"),
+        zoo::ZooButtonState::Idle,
+        false,
+        true,
+        s,
+    );
+    let confirm_enabled = probe.is_some();
+    let confirm_idle = if matches!(probe, Some(Ok(_))) {
+        zoo::ZooButtonState::PrimaryBlue
+    } else {
+        zoo::ZooButtonState::Idle
+    };
+    let confirm_hit = zoo::zoo_focus_button(
+        &buttons_ui,
+        &mut bp.focus,
+        confirm_id,
+        confirm_rect,
+        view,
+        Some(icons::DRIVES),
+        confirm_label,
+        confirm_idle,
+        false,
+        confirm_enabled,
+        s,
+    );
+    if !confirm_hit.focused || confirm_hit.response.is_none() {
+        r.confirming = None;
+    }
+    let cancel = (!fresh && chrome.dismissed_outside) || (!fresh && !escaped && cancel_hit.activated);
+    let step = review_step(cancel, r.confirming, probe);
+    let rejected = match step {
+        ReviewStep::Refuse(error) => Some(preflight_error_label(error)),
+        ReviewStep::CapacityChanged => {
+            Some(t!("Storage or session changed. Review the move again.").to_string())
+        }
+        _ => None,
+    };
+    if step == ReviewStep::Cancel {
+        bp.manage.review = Some(r);
+        bp.cancel_move_review();
+        ui.ctx().request_repaint();
+    } else if let Some(message) = rejected {
+        f.actions.push(extensions::Action::Toast(message));
+        bp.manage.next_focus = Some(Id::unique(("bp-manage-move", id, &r.destination)));
+        ui.ctx().request_repaint();
+    } else if step == ReviewStep::Dispatch {
+        let back = Id::unique(("bp-manage-move", id, &r.destination));
+        let running_apps: Vec<AppId> = f
+            .app
+            .state
+            .playing
+            .into_iter()
+            .chain(f.app.state.launching)
+            .collect();
+        if let Err(preflight_msg) = run_move_preflight(g, &r.destination, &running_apps, r.same_mount) {
+            bp.manage.next_focus = Some(back);
+            f.actions.push(extensions::Action::Toast(preflight_msg));
+            ui.ctx().request_repaint();
+        } else {
+            let send = || {
+                f.app.client.send(Command::MoveGame {
+                    game: g.clone(),
+                    dest_library: r.destination,
+                    selection: Ok(r.selection),
+                })
+            };
+            let sent = match (input, visit.wake) {
+                (Some(input), Some(stamp)) => input.if_current(stamp, send).is_some(),
+                (None, None) => {
+                    send();
+                    true
+                }
+                _ => false,
+            };
+            if sent {
+                bp.focus.current = Some(Id::unique(("bp-manage-fav", id)));
+            } else {
+                bp.manage.next_focus = Some(back);
+                f.actions.push(extensions::Action::Toast(
+                    t!("Storage or session changed. Review the move again.").into(),
+                ));
+                ui.ctx().request_repaint();
+            }
+        }
+    } else {
+        if matches!(probe, Some(Err(_))) {
+            r.confirming = None;
+        }
+        if !fresh
+            && !escaped
+            && fresh_confirmation(confirm_hit.activated, bp.focus.moved, visit.frame, r.visit.frame)
+            && let Some(result) = probe
+        {
+            r.confirming = result.as_ref().ok().copied();
+            r.space = probe_space(
+                &r.selection,
+                &r.destination,
+                g,
+                r.same_mount,
+                Some(r.shader_cache.clone()),
+                ui.ctx(),
+            );
+            ui.ctx().request_repaint();
+        }
+        r.visit = visit;
+        bp.manage.review = Some(r);
+    }
+}
+
+/// Top-level centered `D01` Move Folder confirmation modal for SteamGameMode.
+/// Returns `Some(height)` when the modal is active and painted; returns `None`
+/// if the review expired or was invalidated so `manage::page` returns to Properties.
+pub(super) fn show_modal(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    f: &mut Frame,
+    id: AppId,
+) -> Option<f32> {
+    let Some(g) = bp.installation(f.app, id).cloned() else {
+        bp.manage.review = None;
+        return None;
+    };
+    let title_active = is_title_active(&f.app.state, id);
+    let soundtrack = is_soundtrack_target(&f.app.state, &f.app.local, &g);
+    if soundtrack {
+        bp.manage.review = None;
+        return None;
+    }
+    let (op_busy, launch_pending) = with_library(f.app, f.actions, |lib, cx| {
+        (lib.is_app_busy(cx, id), lib.launch_dialog_pending())
+    })
+    .unwrap_or_default();
+    let busy = op_busy
+        || launch_pending
+        || f.app.state.download_held(id)
+        || f.app.state.restoring.as_ref().is_some_and(|job| job.app_id == id)
+        || title_active
+        || f.app.exiting
+        || f.app.demo
+        || super::progress::worker_active(&f.app.state, id);
+    let interactable = ui.is_enabled()
+        && !bp.manage.confirm_uninstall
+        && bp.menu.is_none()
+        && bp.quick_access.is_none()
+        && !bp.launch_dialog
+        && super::super::handoff::focused(ui.ctx());
+    let enabled = !busy && interactable;
+    if !source_available(&f.app.local.libraries, &g.library) {
+        bp.manage.review = None;
+        return None;
+    }
+    let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
+    let visit = Visit {
+        account: f.app.state.steam_id,
+        page: bp.page_since,
+        frame: ui.ctx().cumulative_frame_nr(),
+        wake: input.as_ref().map(Input::stamp),
+    };
+    let complete = |dest: &Path, root: &Path| {
+        let incomplete = &f.app.local.incomplete_scans;
+        complete_pair(incomplete, &g.library, dest) && complete_pair(incomplete, &g.library, root)
+    };
+    let source_lib = local::odin_storage::scanned_library(&g.library).ok();
+    let scan_failed = bp
+        .manage
+        .review
+        .as_ref()
+        .is_some_and(|r| !complete(&r.destination, r.selection.destination()));
+    let next = bp.manage.next_focus.take();
+    let review = bp.manage.review.take().filter(|r| {
+        enabled
+            && !scan_failed
+            && !same_drive(
+                &g.library,
+                &r.destination,
+                source_lib.as_ref().map(LibraryId::canonical_root),
+                Some(r.selection.destination()),
+            )
+            && visit.follows(r.visit)
+            && r.game == g.install_dir
+            && r.updated == g.last_updated
+            && r.size == g.size_on_disk
+            && r.state == g.state
+            && f.app.local.libraries.contains(&r.destination)
+            && !contains_copy(&f.app.local.installations, id, &r.destination, r.selection.destination())
+            && !folder_claimed(&f.app.local.installations, &g, &r.destination, r.selection.destination())
+            && Selection::capture(&g.library, &r.destination).as_ref() == Ok(&r.selection)
+    });
+    if let Some(r) = review {
+        render_d01_move_modal(bp, ui, f, &g, r, next, visit, input);
+        return Some(f.view.height());
+    }
+    if title_active {
+        f.actions.push(extensions::Action::Toast(t!("Close the game first.").into()));
+    } else if enabled {
+        let message = if scan_failed {
+            t!("Some library files could not be read. Check the drive and rescan.")
+        } else {
+            t!("Storage or session changed. Review the move again.")
+        };
+        f.actions.push(extensions::Action::Toast(message.into()));
+    }
+    None
+}
+
 pub(super) fn show(
     bp: &mut BigPicture,
     ui: &mut Ui,
@@ -733,14 +1088,11 @@ pub(super) fn show(
             && Selection::capture(&g.library, &r.destination).as_ref() == Ok(&r.selection)
     });
     if let Some(mut r) = review.take() {
-        let (c_text, c_dim) = if f.is_steam_skin() {
-            (
-                crate::bigpicture::steam_skin::SpPalette::HIGH_EMPHASIS,
-                crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_12,
-            )
-        } else {
-            (f.t.text, f.t.text_dim)
-        };
+        if f.is_steam_skin() {
+            render_d01_move_modal(bp, ui, f, g, r, next, visit, input);
+            return;
+        }
+        let (c_text, c_dim) = (f.t.text, f.t.text_dim);
         let Some(folder) = g.install_dir.file_name() else {
             return;
         };
@@ -1617,4 +1969,23 @@ fn preflight_space_and_shader_cache_display_formatting() {
     assert_eq!(format_shader_cache_line(0), None);
     let shader = format_shader_cache_line(384 * 1024 * 1024).expect("shader cache line");
     assert!(shader.contains(t!("Shader cache")));
+}
+
+#[cfg(test)]
+#[test]
+fn re3_move_confirm_d01_modal_layout_centers_card_and_places_side_by_side_buttons() {
+    for (w, h) in [(1280.0, 720.0), (1920.0, 1080.0), (420.0, 600.0)] {
+        let view = Rect::from_min_size(pos2(0.0, 40.0), vec2(w, h - 80.0));
+        let (card, body, [cancel, confirm]) =
+            move_confirm_modal_layout(view, 1.0, [140.0, 190.0], 260.0);
+        assert!(view.contains_rect(card), "card must fit in {view:?}: {card:?}");
+        assert!(card.contains_rect(body));
+        assert!(card.contains_rect(cancel) && card.contains_rect(confirm));
+        assert!(!cancel.intersects(confirm));
+        assert!(body.bottom() < cancel.top());
+        if w >= 1280.0 {
+            assert!((cancel.top() - confirm.top()).abs() < 0.01, "wide viewport uses side-by-side buttons");
+            assert!(cancel.right() < confirm.left());
+        }
+    }
 }

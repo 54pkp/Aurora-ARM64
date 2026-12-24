@@ -422,6 +422,11 @@ pub struct ManageState {
 }
 
 impl ManageState {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn move_review_open(&self) -> bool {
+        self.review.is_some()
+    }
+
     fn cancel_to(&mut self, row: Id) {
         self.review_return = self.review_origin.take().filter(|(_, _, target, _)| *target == row);
     }
@@ -693,6 +698,18 @@ pub(crate) fn progress_show(
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn secondary_copy_selected(bp: &BigPicture, f: &Frame, id: AppId) -> bool {
+    bp.slot.active(id)
+        && bp.installation(f.app, id).is_some_and(|g| {
+            !f.app
+                .local
+                .games
+                .iter()
+                .any(|p| p.app_id == id && p.library == g.library && p.install_dir == g.install_dir)
+        })
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn retry_show(
     bp: &mut BigPicture,
     ui: &mut Ui,
@@ -714,7 +731,15 @@ pub(crate) fn retry_show(
     }
     // An ordinary failed transfer can still use Retry. A verify report never
     // flows into its whole-game Update action.
-    retry::show(bp, ui, f, id, false, busy, y, width)
+    if retry::show(bp, ui, f, id, false, busy, y, width) {
+        return true;
+    }
+    // Render secondary-copy retirement inside the `Installed Files` panel rather than
+    // shifting `draw_properties` downward and breaking the flush `y=0` `#2B2D33` left rail.
+    if bp.is_steam_skin() && secondary_copy_selected(bp, f, id) {
+        return install::secondary_retirement_row(bp, ui, f, id, y, width);
+    }
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -864,22 +889,15 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         return install::retirement(bp,ui,f,top,id);
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if bp.is_steam_skin() && bp.manage.review.is_some()
+        && let Some(h) = move_ui::show_modal(bp, ui, f, id)
+    {
+        return h;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let opened_copy = bp.installation(f.app,id).cloned().map(|g|{
         let volume=local::odin_storage::scanned_library(&g.library).ok(); (g,volume)
     });
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let (top,extra_height)=if bp.slot.active(id) && opened_copy.as_ref().is_some_and(|(g,_)|
-        !f.app.local.games.iter().any(|p|p.app_id==id && p.library==g.library && p.install_dir==g.install_dir)) {
-        let shifted=install::secondary_retirement_row(bp,ui,f,id,top);
-        if bp.manage.confirm_uninstall {
-            bp.manage.retire=install::RetirePanel::open(bp,f,id,opened_copy,ui.ctx());
-            if bp.manage.retire.is_none(){bp.manage.cancel_inline_confirm(&mut bp.focus);}
-            return f.view.height();
-        }
-        (shifted,shifted-top)
-    }else{(top,0.0)};
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let extra_height=0.0;
     let height = if bp.is_steam_skin() {
         super::steam_ui::game_menus::draw_properties(bp, ui, f, top, id)
     } else {
@@ -901,7 +919,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         bp.preferred = Some(row);
         bp.focus.moved = false; // Host reveal must not scroll an already restored opener.
     }
-    height + extra_height
+    height
 }
 
 /// Native review uses the normal warning and pills; only its disclosure scrolls.
@@ -2290,7 +2308,12 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         y += row_step;
 
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if secondary { return y - top + 32.0 * s; }
+        if secondary {
+            if secondary_copy_selected(bp, f, id) {
+                install::secondary_retirement_row(bp, ui, f, id, &mut y, width);
+            }
+            return y - top + 32.0 * s;
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         move_ui::show(bp, ui, f, &g, op_busy, &mut y, left, width);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]

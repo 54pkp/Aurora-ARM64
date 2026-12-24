@@ -164,17 +164,22 @@ impl SteamHeaderGroup {
         match page {
             // Group A (`Ai` @ `sp.js:11106560`): Transparent / scroll-faded shell routes.
             Page::Tab(Tab::Home) => Self::ScrollFade { left: SearchIconWithGear },
-            Page::Tab(Tab::Library) | Page::Search => Self::ScrollFade { left: ExpandedSearch },
+            Page::Tab(Tab::Library) | Page::Search | Page::HiddenGames(_) => {
+                Self::ScrollFade { left: ExpandedSearch }
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            Page::LocalCollections(..) => Self::ScrollFade { left: ExpandedSearch },
-            Page::Settings | Page::GameManage(_) => {
+            Page::LocalCollections(..) | Page::DeviceCollections(..) => {
+                Self::ScrollFade { left: ExpandedSearch }
+            }
+            Page::Settings | Page::GameManage(_) | Page::GameLanguage(_) => {
                 Self::ScrollFade { left: HiddenOverTwoColumnRail }
             }
+            #[cfg(target_os = "linux")]
+            Page::Compatibility(_) => Self::ScrollFade { left: HiddenOverTwoColumnRail },
             Page::Tab(Tab::Downloads | Tab::Friends)
             | Page::Game(_)
-            | Page::GameLanguage(_)
-            | Page::HiddenGames(_)
             | Page::LanguageUpdate(_)
+            | Page::Controller(_)
             | Page::ControllerCalibration(..)
             | Page::Notifications
             | Page::Friend(_)
@@ -182,11 +187,9 @@ impl SteamHeaderGroup {
             | Page::Chat(_)
             | Page::Install(_) => Self::ScrollFade { left: Title },
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            Page::DeviceCollections(..) | Page::CancelDownload(..) => {
-                Self::ScrollFade { left: Title }
-            }
+            Page::CancelDownload(..) => Self::ScrollFade { left: Title },
             #[cfg(target_os = "linux")]
-            Page::Compatibility(_) | Page::Media(_) => Self::ScrollFade { left: Title },
+            Page::Media(_) => Self::ScrollFade { left: Title },
 
             // Group B (`rn` @ `sp.js:11106810`): Opaque `#000000` SteamWeb / Store / Community / Profile routes.
             Page::Tab(Tab::Store) => Self::OpaqueBlack { left: ExpandedSearch },
@@ -212,7 +215,7 @@ impl SteamHeaderGroup {
             }
 
             // Group D (`BShowHeader() == false`): Fullscreen headerless surfaces (`0px`).
-            Page::Controller(_) | Page::Shots(..) | Page::Video(..) => Self::Hidden,
+            Page::Shots(..) | Page::Video(..) => Self::Hidden,
         }
     }
 
@@ -257,7 +260,12 @@ fn properties_subsheet_open(bp: &BigPicture, ui: &Ui, page: &Page) -> bool {
         let tool_sheet = bp.manage.gap5_tools.is_some();
         #[cfg(not(target_os = "linux"))]
         let tool_sheet = false;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let move_modal = bp.manage.move_review_open();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let move_modal = false;
         tool_sheet
+            || move_modal
             || bp.manage.confirm_uninstall
             || bp.manage.cleanup_plan.is_some()
             || bp.manage.beta_preview.is_some()
@@ -270,13 +278,16 @@ fn properties_subsheet_open(bp: &BigPicture, ui: &Ui, page: &Page) -> bool {
 }
 
 fn active_overlay_kind(bp: &BigPicture, ui: &Ui, page: &Page) -> SteamOverlayKind {
+    // On Page::Search with OSK open, the `<Header>` ExpandedSearch input is the live
+    // typing target rather than an obscured surface behind a modal overlay.
+    let search_bar_osk = *page == Page::Search && bp.search_osk_open;
     let blocking_modal = bp.cloud_conflict.is_open()
         || bp.activate_product.is_open()
         || bp.pin_modal_open()
         || bp.is_lock_screen_active()
         || bp.game_gear_menu.is_some()
         || bp.library_filter_drawer.is_some()
-        || bp.osk_open()
+        || (bp.osk_open() && !search_bar_osk)
         || bp.launch_dialog
         || bp.guide_chord_sheet
         || super::super::settings::settings_dropdown_visible(bp)
@@ -338,6 +349,11 @@ fn appearance_for_header_group(
                     && left == SteamHeaderLeftSlot::HiddenOverTwoColumnRail,
                 overlay_suppressed: false,
                 unified_footer: true,
+                search_page_input: *page == Page::Search,
+                search_has_query: false,
+                search_caret: 0,
+                search_selected_all: false,
+                search_show_caret: false,
             }
         }
         SteamHeaderGroup::OpaqueBlack { left } => ChromeAppearance {
@@ -348,6 +364,11 @@ fn appearance_for_header_group(
             two_column_rail: false,
             overlay_suppressed: false,
             unified_footer: true,
+            search_page_input: false,
+            search_has_query: false,
+            search_caret: 0,
+            search_selected_all: false,
+            search_show_caret: false,
         },
         SteamHeaderGroup::OverlaySuppressed { backdrop } => ChromeAppearance {
             page: None,
@@ -357,6 +378,11 @@ fn appearance_for_header_group(
             two_column_rail: false,
             overlay_suppressed: true,
             unified_footer: true,
+            search_page_input: false,
+            search_has_query: false,
+            search_caret: 0,
+            search_selected_all: false,
+            search_show_caret: false,
         },
         SteamHeaderGroup::Hidden => ChromeAppearance {
             page: None,
@@ -366,6 +392,11 @@ fn appearance_for_header_group(
             two_column_rail: false,
             overlay_suppressed: false,
             unified_footer: true,
+            search_page_input: false,
+            search_has_query: false,
+            search_caret: 0,
+            search_selected_all: false,
+            search_show_caret: false,
         },
     }
 }
@@ -780,7 +811,12 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             bp.focus.hide_ring();
         }
         if search_hit.activated {
-            bp.open(Page::Search, f.now);
+            if route_page == Page::Search {
+                bp.search_osk_open = true;
+                bp.osk.reset_focus();
+            } else {
+                bp.open(Page::Search, f.now);
+            }
         }
 
         if let Some(marks) = home_marks {
@@ -842,10 +878,27 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         return;
     }
     let suppressed = matches!(group, SteamHeaderGroup::OverlaySuppressed { .. });
-    let appearance = appearance_for_header_group(group, &page, high_contrast);
+    let mut appearance = appearance_for_header_group(group, &page, high_contrast);
+    let search_active =
+        (search_focused || (page == Page::Search && bp.search_osk_open)) && !suppressed;
+    let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
+    if page == Page::Search && !suppressed {
+        appearance.search_page_input = true;
+        appearance.search_has_query = !bp.query.is_empty();
+        appearance.search_caret = bp.osk.caret;
+        appearance.search_selected_all = bp.osk.selected_all;
+        appearance.search_show_caret =
+            search_active && (reduced_motion || (f.now * 2.0).fract() < 0.55);
+        if search_active && !reduced_motion {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        if bp.search_osk_open {
+            restore_covered_status_ink(ui);
+        }
+    }
 
     // Animate right-to-left white search expansion over `SpMotion::SEARCH_EXPAND_SECS` (`160ms`).
-    let expand_secs = if paint::is_reduced_motion_ctx(ui.ctx()) {
+    let expand_secs = if reduced_motion {
         0.0
     } else {
         SpMotion::SEARCH_EXPAND_SECS
@@ -854,12 +907,12 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         .ctx()
         .animate_bool_with_time(
             top_search_id().with("expand"),
-            search_focused && !suppressed,
+            search_active,
             expand_secs,
         )
         .clamp(0.0, 1.0);
     let mut paint_layout = layout;
-    if search_focused && !suppressed && expand_t < 0.999 {
+    if search_active && page != Page::Search && expand_t < 0.999 {
         let min_w = (36.0 * chrome_s).min(layout.search_rect.width());
         let cur_w = min_w + (layout.search_rect.width() - min_w) * expand_t;
         let rect = layout.search_rect;
@@ -871,7 +924,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     }
 
     let focus_in_bar =
-        !suppressed && (search_focused || gear_focused || dl_focused || bell_focused || avatar_focused);
+        !suppressed && (search_active || gear_focused || dl_focused || bell_focused || avatar_focused);
     let raw_bg_opacity = if focus_in_bar {
         1.0
     } else {
@@ -931,14 +984,19 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     };
 
     let download_summary = dl_summary.as_ref().map(|(frac, label)| (*frac, label.as_str()));
+    let search_text = if page == Page::Search && !bp.query.is_empty() {
+        bp.query.as_str()
+    } else {
+        t!("Search games")
+    };
     let state = TopBarState {
         bg_opacity,
         opaque,
         page_title: (matches!(page, Page::Settings) && high_contrast && !suppressed)
             .then(|| t!("Settings")),
-        search_focused: search_focused && !suppressed,
+        search_focused: search_active,
         home_edge_search: home_edge_search && !suppressed,
-        search_placeholder: t!("Search games"),
+        search_placeholder: search_text,
         download_summary,
         download_focused: dl_focused && !suppressed,
         unread_notifications: unread,
@@ -1833,7 +1891,20 @@ mod tests {
             SteamHeaderGroup::for_route(&Page::GameManage(1)),
             SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::HiddenOverTwoColumnRail }
         );
-        assert_eq!(SteamHeaderGroup::for_route(&Page::Controller(1)), SteamHeaderGroup::Hidden);
+        assert_eq!(
+            SteamHeaderGroup::for_route(&Page::Controller(1)),
+            SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::Title }
+        );
+        assert_eq!(
+            SteamHeaderGroup::resolve(SteamHeaderContext {
+                page: &Page::Controller(1),
+                is_login: false,
+                in_game_normal_play: false,
+                controller_view_fullscreen: true,
+                overlay: SteamOverlayKind::None,
+            }),
+            SteamHeaderGroup::Hidden
+        );
     }
 
     #[test]
@@ -2221,7 +2292,7 @@ mod tests {
                 for (target, flush) in [(area, true), (base.search_rect, false)] {
                     let mut out = ctx.run_ui(
                         egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-                        |ui| paint_search_bar(ui.painter(), target, true, "Search games", None, scale, flush, false),
+                        |ui| paint_search_bar(ui.painter(), target, true, "Search games", None, scale, flush, ChromeAppearance::from(None)),
                     );
                     out.textures_delta.clear();
                     let shadow = out.shapes.iter().find_map(|s| match &s.shape {
@@ -2928,13 +2999,14 @@ mod tests {
             (Page::Tab(Tab::Home), ScrollFade { left: SearchIconWithGear }),
             (Page::Tab(Tab::Library), ScrollFade { left: ExpandedSearch }),
             (Page::Search, ScrollFade { left: ExpandedSearch }),
+            (Page::HiddenGames(1), ScrollFade { left: ExpandedSearch }),
             (Page::Settings, ScrollFade { left: HiddenOverTwoColumnRail }),
             (Page::GameManage(570), ScrollFade { left: HiddenOverTwoColumnRail }),
+            (Page::GameLanguage(570), ScrollFade { left: HiddenOverTwoColumnRail }),
             (Page::Tab(Tab::Downloads), ScrollFade { left: Title }),
             (Page::Tab(Tab::Friends), ScrollFade { left: Title }),
             (Page::Game(570), ScrollFade { left: Title }),
-            (Page::GameLanguage(570), ScrollFade { left: Title }),
-            (Page::HiddenGames(1), ScrollFade { left: Title }),
+            (Page::Controller(570), ScrollFade { left: Title }),
             (Page::ControllerCalibration(1, 570), ScrollFade { left: Title }),
             (Page::Notifications, ScrollFade { left: Title }),
             (Page::Friend(2), ScrollFade { left: Title }),
@@ -2961,19 +3033,18 @@ mod tests {
             (Page::Embedded("community".into(), None), OpaqueBlack { left: Title }),
             (Page::Embedded("bp-family-management".into(), None), OpaqueBlack { left: Title }),
             // Group D: Hidden (`0px`)
-            (Page::Controller(570), Hidden),
             (Page::Shots(570, 0), Hidden),
             (Page::Video(570, 0), Hidden),
         ];
         #[cfg(target_os = "linux")]
         cases.extend([
-            (Page::Compatibility(570), ScrollFade { left: Title }),
+            (Page::Compatibility(570), ScrollFade { left: HiddenOverTwoColumnRail }),
             (Page::Media(570), ScrollFade { left: Title }),
         ]);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         cases.extend([
             (Page::LocalCollections(1, 570), ScrollFade { left: ExpandedSearch }),
-            (Page::DeviceCollections(1, None), ScrollFade { left: Title }),
+            (Page::DeviceCollections(1, None), ScrollFade { left: ExpandedSearch }),
             (Page::Workshop(1, 570, None), OpaqueBlack { left: Title }),
             (Page::Broadcasts(1, None), OpaqueBlack { left: Title }),
             (
@@ -3072,6 +3143,9 @@ mod tests {
                 Page::Tab(Tab::Friends),
                 Page::Settings,
                 Page::GameManage(570),
+                Page::GameLanguage(570),
+                Page::HiddenGames(1),
+                Page::Controller(570),
                 Page::Search,
                 Page::Profile(1),
             ] {
@@ -3096,12 +3170,12 @@ mod tests {
                 assert!((top_h - layout.bar_rect.height()).abs() < 1e-4, "zero seam between mod.rs and chrome.rs");
             }
             // Group D (`Hidden`) reserves exactly 0px top bar height.
-            for hidden_page in [Page::Controller(570), Page::Shots(570, 0), Page::Video(570, 0)] {
+            for hidden_page in [Page::Shots(570, 0), Page::Video(570, 0)] {
                 bp.stack = vec![hidden_page.clone()];
                 assert_eq!(reserved_header_height(&mut bp, ui, screen, 1.85, false), 0.0, "{hidden_page:?}");
             }
             // Controller fullscreen preview also reserves 0px.
-            bp.stack = vec![Page::Tab(Tab::Home)];
+            bp.stack = vec![Page::Controller(570)];
             assert_eq!(reserved_header_height(&mut bp, ui, screen, 1.85, true), 0.0);
 
             // Real accessibility.high_contrast == true disables 1.42x lock cleanly.
@@ -3209,6 +3283,79 @@ mod tests {
             assert!(!shapes.iter().any(|s| matches!(s, egui::Shape::Text(t)
                 if t.galley.job.text.contains('W') || t.galley.job.text.contains('%'))));
         }
+    }
+
+    #[test]
+    fn re3_search_expanded_input_paints_b8bcbf_fill_and_0e141b_live_query_with_caret() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let scale = steam_launcher_css_scale(screen, 1.85, 1.0);
+        let mut appearance = appearance_for_header_group(
+            SteamHeaderGroup::for_route(&Page::Search),
+            &Page::Search,
+            false,
+        );
+        assert!(appearance.expanded_search && appearance.search_page_input);
+        appearance.search_has_query = true;
+        appearance.search_caret = 5;
+        appearance.search_show_caret = true;
+        let layout = compute_top_bar_layout(screen, scale, false, false, false, true, appearance);
+        let mut state = sample_top_state();
+        state.search_focused = true;
+        state.search_placeholder = "TUNIC";
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_top_bar_with_home_marks(ui.painter(), &layout, &state, appearance, None);
+        });
+        out.textures_delta.clear();
+        let shapes = collect_shapes(&out.shapes);
+        assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r)
+            if r.rect == layout.search_rect && r.fill == SpPalette::GREYNEUTRAL_12
+                && r.corner_radius == CornerRadius::ZERO)),
+            "Page::Search focused ExpandedSearch must paint #B8BCBF fill"
+        );
+        assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Text(t)
+            if t.galley.job.text == "TUNIC" && t.override_text_color == Some(SpPalette::FOCUS_INK)
+                || (t.galley.job.text == "TUNIC" && t.galley.job.sections.iter().all(|sec| sec.format.color == SpPalette::FOCUS_INK)))),
+            "Page::Search focused ExpandedSearch must paint #0E141B live query"
+        );
+        assert!(shapes.iter().any(|s| matches!(s, egui::Shape::LineSegment { points, stroke }
+            if layout.search_rect.contains(points[0]) && layout.search_rect.contains(points[1])
+                && (points[0].x - points[1].x).abs() < 0.01
+                && stroke.color == SpPalette::FOCUS_INK)),
+            "Page::Search focused ExpandedSearch must paint #0E141B vertical caret"
+        );
+    }
+
+    #[test]
+    fn re3_search_osk_does_not_suppress_header_expanded_search_input() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.stack = vec![Page::Search];
+        bp.search_osk_open = true;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let group = resolve_header_group(&bp, ui, &Page::Search, false);
+            assert_eq!(group, SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::ExpandedSearch });
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w94_home_footer_paints_translucent_wash_without_live_news_underlay() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let bar = Rect::from_min_max(pos2(0.0, 1020.0), screen.max);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let _ = paint_footer_chrome_for_home(
+                ui.painter(), bar, &[], GlyphFamily::SteamDeck, 1.5, false, true, Some(PageChrome::Home),
+            );
+        });
+        out.textures_delta.clear();
+        let has_wash = collect_shapes(&out.shapes).iter().any(|s| matches!(s,
+            egui::Shape::Mesh(m) if m.vertices.len() == 6
+                && m.vertices[1].color.a() == 136 && m.vertices[4].color.a() == 162
+        ));
+        assert!(has_wash, "Home footer without news underlay must paint SteamOS translucent wash instead of flat #070A0D");
     }
 
 }

@@ -349,12 +349,23 @@ fn withdraw_missing_approval(picker: &mut Picker, choice: &mut PathBuf, probe: O
     }
 }
 
+fn steam_install_modal_metrics(view_height: f32, s: f32) -> (f32, f32, f32, f32) {
+    let ms = s.min((view_height.max(1.0) / 560.0).max(0.75)).max(0.75);
+    let row_h = (46.0 * ms).max(paint::MIN_HIT_TARGET_PX);
+    let row_gap = (6.0 * ms).max(4.0);
+    let summary_h = (52.0 * ms).max(paint::MIN_HIT_TARGET_PX);
+    (ms, row_h, row_gap, summary_h)
+}
+
 pub(crate) fn locations(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId,
     y: &mut f32, picker: &mut Picker, chosen: &Path,
 ) -> Location {
+    let steam_skin = f.is_steam_skin();
     let s = f.s;
-    let (c_dim, c_away) = if f.is_steam_skin() {
+    let (ms, steam_row_h, steam_row_gap, steam_summary_h) =
+        steam_install_modal_metrics(f.view.height(), s);
+    let (c_dim, c_away) = if steam_skin {
         (
             crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_12,
             crate::bigpicture::steam_skin::SpPalette::AMBER,
@@ -424,6 +435,7 @@ pub(crate) fn locations(
     let mut targets = Targets::default();
     let mut changed = false;
     let mut details = Details::default();
+    let mut steam_detail = None;
     if let Some(entries) = ready {
         // Keep the path as the user's intent, never the pre-unplug approval.
         // Even the same card returning at the same path must be picked again.
@@ -448,9 +460,26 @@ pub(crate) fn locations(
             let title = format!("{} · {folder}", index + 1);
             let canonical = probe.as_ref().ok().map(|(lib_id, _)| lib_id.canonical_root());
             let media = library_storage_breakdown(&f.app.state, &f.app.local.installations, path, canonical);
-            let row_h = (62.0 * s).max(44.0);
-            let hit = super::steam_or_aurora_row(bp, ui, f, key, Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
-                if selected { icons::CHECK } else { icons::DRIVES }, &title, &status, selected, false);
+            let row_h = if steam_skin { steam_row_h } else { (62.0 * s).max(44.0) };
+            let row_gap = if steam_skin { steam_row_gap } else { (14.0 * s).max(8.0) };
+            let hit = if steam_skin {
+                super::super::steam_ui::modals::zoo::zoo_action_row(
+                    ui,
+                    &mut bp.focus,
+                    key,
+                    Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
+                    ui.clip_rect().intersect(f.view),
+                    Some(if selected { icons::CHECK } else { icons::DRIVES }),
+                    &title,
+                    &status,
+                    selected,
+                    false,
+                    ms,
+                )
+            } else {
+                super::steam_or_aurora_row(bp, ui, f, key, Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
+                    if selected { icons::CHECK } else { icons::DRIVES }, &title, &status, selected, false)
+            };
             details.observe(&title, &status, media, usable, is_chosen, hit.focused);
             if shown && !changed && !bp.focus.moved && hit.activated && let Some(choice) = bp.install.as_mut() {
                 // Retain the user's destination even on a refused pick, but
@@ -465,12 +494,12 @@ pub(crate) fn locations(
                 }
                 changed = true;
             }
-            *y += row_h + (14.0 * s).max(8.0);
+            *y += row_h + row_gap;
         }
         if entries.is_empty() {
-            if f.is_steam_skin() {
+            if steam_skin {
                 super::super::steam_ui::modals::zoo::paint_zoo_section_heading(
-                    ui.painter(), left, y, width, t!("No library folders found"), false, s,
+                    ui.painter(), left, y, width, t!("No library folders found"), false, ms,
                 );
             } else {
                 heading(ui, f, y, t!("No library folders found"));
@@ -479,15 +508,19 @@ pub(crate) fn locations(
         if had_choice && listed.is_none() {
             // Keep an identifiable, non-dispatching row even when discovery
             // no longer returns this mount. Recheck stays the focus fallback.
-            let height = (62.0 * s).max(44.0);
+            let height = if steam_skin { steam_row_h } else { (62.0 * s).max(44.0) };
+            let row_gap = if steam_skin { steam_row_gap } else { (14.0 * s).max(8.0) };
             let _ = super::steam_or_aurora_row(bp, ui, f, refresh.with(("missing", chosen)),
                 Rect::from_min_size(pos2(left, *y), vec2(width, height)), icons::DRIVES,
                 &chosen.display().to_string(),
                 t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage."),
                 false, false);
-            *y += height + (14.0 * s).max(8.0);
+            *y += height + row_gap;
         }
-        if let Some(detail) = details.resolve(had_choice) {
+        let resolved_detail = details.resolve(had_choice);
+        if steam_skin {
+            steam_detail = resolved_detail;
+        } else if let Some(detail) = resolved_detail {
             *y = paint::wrapped(ui.painter(), pos2(left, *y), &detail.title, w::font(18.0 * s),
                 c_dim, width, usize::MAX).bottom() + 4.0 * s;
             if let Some(note) = status_detail(detail.usable, &detail.status) {
@@ -507,28 +540,87 @@ pub(crate) fn locations(
             bp.install_plan_cache = None;
             return Location::Settings;
         }
-    } else {
+    } else if !steam_skin {
         *y = paint::wrapped(ui.painter(), pos2(left, *y), t!("Checking storage…"), w::font(18.0 * s),
             c_dim, width, usize::MAX).bottom() + 14.0 * s;
     }
-    let recheck = if f.is_steam_skin() {
-        let btn_w = paint::pill_width(ui, true, t!("Recheck storage"), s).max(200.0 * s).min(width);
-        let btn_h = (super::super::steam_ui::modals::zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
-        let rect = Rect::from_min_size(pos2(left, *y), vec2(btn_w, btn_h));
-        super::super::steam_ui::modals::zoo::zoo_focus_button(
-            ui, &mut bp.focus, refresh, rect, ui.clip_rect().intersect(f.view),
+    let recheck = if steam_skin {
+        // Compact centered `D01` space summary bar with inline right-aligned Recheck action
+        // (avoids pushing `Desktop shortcut` + `Install`/`Cancel` out of the 560 CSS px modal).
+        use super::super::steam_skin::SpPalette;
+        use super::super::steam_ui::modals::zoo;
+
+        let clip = ui.clip_rect().intersect(f.view);
+        let summary_rect = Rect::from_min_size(pos2(left, *y), vec2(width, steam_summary_h));
+        let p = ui.painter().with_clip_rect(clip);
+        zoo::paint_field_card(&p, summary_rect, false, ms);
+
+        let pad_x = (12.0 * ms).min(width * 0.04);
+        let btn_h = (36.0 * ms).max(paint::MIN_HIT_TARGET_PX.min(steam_summary_h));
+        let btn_w = (paint::text_width(&p, t!("Recheck storage"), w::font_semibold(13.5 * ms)) + 34.0 * ms)
+            .clamp(128.0 * ms, (width * 0.42).max(128.0 * ms));
+        let btn_rect = Rect::from_min_size(
+            pos2(summary_rect.right() - pad_x - btn_w, summary_rect.center().y - btn_h * 0.5),
+            vec2(btn_w, btn_h),
+        );
+        let text_w = (btn_rect.left() - summary_rect.left() - pad_x * 2.0).max(1.0);
+        if let Some(detail) = steam_detail {
+            let top_line = detail.title;
+            let bottom_line = match (status_detail(detail.usable, &detail.status), detail.media) {
+                (Some(st), Some(media)) => format!("{st} · {media}"),
+                (Some(st), None) => st,
+                (None, Some(media)) => media,
+                (None, None) => String::new(),
+            };
+            let status_ink = if detail.usable { SpPalette::BLUE_8 } else { SpPalette::AMBER };
+            paint::line(
+                &p,
+                pos2(summary_rect.left() + pad_x, summary_rect.top() + steam_summary_h * 0.30),
+                Align2::LEFT_CENTER,
+                &top_line,
+                w::font_semibold(14.0 * ms),
+                SpPalette::HIGH_EMPHASIS,
+                text_w,
+            );
+            if !bottom_line.is_empty() {
+                paint::line(
+                    &p,
+                    pos2(summary_rect.left() + pad_x, summary_rect.top() + steam_summary_h * 0.72),
+                    Align2::LEFT_CENTER,
+                    &bottom_line,
+                    w::font(13.0 * ms),
+                    status_ink,
+                    text_w,
+                );
+            }
+        } else {
+            paint::line(
+                &p,
+                pos2(summary_rect.left() + pad_x, summary_rect.center().y),
+                Align2::LEFT_CENTER,
+                t!("Checking storage…"),
+                w::font(14.0 * ms),
+                SpPalette::GREYNEUTRAL_11,
+                text_w,
+            );
+        }
+        let hit = zoo::zoo_focus_button(
+            ui, &mut bp.focus, refresh, btn_rect, clip,
             Some(icons::DRIVES), t!("Recheck storage"),
-            super::super::steam_ui::modals::zoo::ZooButtonState::Idle, false, true, s,
-        )
+            zoo::ZooButtonState::Idle, false, true, ms,
+        );
+        *y = summary_rect.bottom() + steam_row_gap;
+        hit
     } else {
-        button(bp, ui, f, refresh, pos2(left, *y), 0.0, Some(icons::DRIVES),
-            t!("Recheck storage"), Kind::Secondary, None).1
+        let hit = button(bp, ui, f, refresh, pos2(left, *y), 0.0, Some(icons::DRIVES),
+            t!("Recheck storage"), Kind::Secondary, None).1;
+        *y += 84.0 * s;
+        hit
     };
     if shown && !changed && !bp.focus.moved && recheck.activated && let Some(choice) = bp.install.as_mut() {
         picker.refresh(ui, owner, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, true);
         changed = true;
     }
-    *y += 84.0 * s;
     bp.preferred = Some(targets.preferred(had_choice, refresh));
     if active && !shown && !bp.focus.moved && !bp.focus.by_pointer
         && bp.focus.current == Some(refresh)
@@ -578,16 +670,17 @@ impl RetirePanel {
         Some(Self{owner:f.app.state.steam_id,game,volume,before,before_volumes,state:Retirement::Loading(rx),fresh:true})
     }
 }
-// Legacy properties hides Uninstall for a non-primary copy. Only expose this
-// scoped review when the user has explicitly selected that copy in the picker.
-pub(super) fn secondary_retirement_row(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,id:AppId,top:f32)->f32{
-    let mut y=top+f.pad;let row=Id::unique(("bp-manage-uninst",id));
-    if repair_row(bp,ui,f,&mut y,f.view.width()-2.0*f.pad,row,t!("Unregister this copy and retain files"),
+// Legacy properties hides Uninstall for a non-primary copy. Render this scoped
+// review inside the `Installed Files` panel (never shifting `draw_properties` top).
+pub(super) fn secondary_retirement_row(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,id:AppId,y:&mut f32,width:f32)->bool{
+    let row=Id::unique(("bp-manage-uninst",id));
+    if repair_row(bp,ui,f,y,width,row,t!("Unregister this copy and retain files"),
         !f.app.demo && !f.app.exiting && !f.app.state.download_held(id)){
         super::remember_review_row(bp,f.app.state.steam_id,id,row);
         bp.manage.confirm_uninstall=true;ui.ctx().request_repaint();
+        return true;
     }
-    y
+    false
 }
 fn retirement_error(detail:&str)->String{
     if let Some((_,retained))=detail.split_once(" Recovery: "){
@@ -617,19 +710,19 @@ pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:A
     use super::super::steam_ui::modals::{confirm_card_width, zoo};
     let steam_skin = f.is_steam_skin();
     let view = f.view.intersect(ui.clip_rect());
-    let (mut left, mut width, mut y) = if steam_skin {
+    let (mut left, mut width, mut y, dismissed_outside) = if steam_skin {
         let s = f.s;
         let card_w = confirm_card_width(f.view, s);
         let pad = (24.0 * s).min(card_w * 0.08);
         let card_h = (f.view.height() - 48.0 * s).clamp(240.0 * s, 520.0 * s);
         let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
-        let _ = zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, ui.is_enabled());
+        let chrome = zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, ui.is_enabled());
         let mut cy = card.top() + pad;
         let inner_w = (card.width() - 2.0 * pad).max(1.0);
         zoo::paint_zoo_section_heading(ui.painter(), card.left() + pad, &mut cy, inner_w, t!("Uninstall"), true, s);
-        (card.left() + pad, inner_w, cy)
+        (card.left() + pad, inner_w, cy, chrome.dismissed_outside)
     } else {
-        (f.view.left() + f.pad, f.view.width() - f.pad * 2.0, f.view.top() + f.pad)
+        (f.view.left() + f.pad, f.view.width() - f.pad * 2.0, f.view.top() + f.pad, false)
     };
     let _ = (&mut left, &mut width);
     let Some(mut panel)=bp.manage.retire.take() else{
@@ -698,7 +791,8 @@ pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:A
     repair_text_at(ui,f,left,&mut y,width,&format!("{}/steamapps/appmanifest_{id}.acf",panel.game.library.display()));
     repair_text_at(ui,f,left,&mut y,width,t!("Only this copy is unregistered. Its files, saves and manifest are retained on this drive; no space is freed."));
     let running=panel.committed();
-    if repair_row_at(bp,ui,f,left,&mut y,width,cancel,if matches!(panel.state,Retirement::Failed(_)|Retirement::Complete(_)){t!("Done")}else{t!("Cancel")},!fresh&&!running,false){
+    if (!fresh && !running && dismissed_outside)
+        || repair_row_at(bp,ui,f,left,&mut y,width,cancel,if matches!(panel.state,Retirement::Failed(_)|Retirement::Complete(_)){t!("Done")}else{t!("Cancel")},!fresh&&!running,false){
         bp.manage.cancel_inline_confirm(&mut bp.focus);ui.ctx().request_repaint();return f.view.height();
     }
     match &panel.state {
@@ -1140,5 +1234,17 @@ mod tests {
         assert!(both.contains("1"));
         let only_ost = library_storage_breakdown(&state, &[ost], Path::new("/card"), Some(sd)).expect("canonical match");
         assert!(only_ost.contains("1"));
+    }
+
+    #[test]
+    fn re3_steam_d01_install_modal_locations_fit_inside_560px_card() {
+        for (card_h, raw_s) in [(560.0 * 1.42, 1.77), (560.0, 1.0), (480.0, 1.0)] {
+            let (ms, row_h, row_gap, summary_h) = steam_install_modal_metrics(card_h, raw_s);
+            assert!(row_h >= paint::MIN_HIT_TARGET_PX);
+            assert!(summary_h >= paint::MIN_HIT_TARGET_PX);
+            // 2 drive rows + compact summary strip leave room for modal header, shortcut toggle, and Install/Cancel.
+            let used = 2.0 * (row_h + row_gap) + summary_h + row_gap;
+            assert!(used <= card_h * 0.42 + 4.0 * ms, "locations section {used} too tall for D01 card {card_h}");
+        }
     }
 }
