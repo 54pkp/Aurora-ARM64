@@ -128,6 +128,7 @@ impl SteamRailTab {
         }
     }
 
+    #[cfg(test)]
     fn glyph(self) -> steam_skin_panels::QamRailGlyph {
         use steam_skin_panels::QamRailGlyph as Glyph;
         match self {
@@ -139,6 +140,20 @@ impl SteamRailTab {
             Self::Help => Glyph::Help,
             #[cfg(target_os = "linux")]
             Self::Decky => Glyph::Decky,
+        }
+    }
+
+    fn panel_icon(self) -> qam::panel_paint::QamTabIcon {
+        use qam::panel_paint::QamTabIcon as Icon;
+        match self {
+            Self::Notifications => Icon::Notifications,
+            Self::Friends => Icon::Friends,
+            Self::Settings => Icon::QuickSettings,
+            Self::Performance => Icon::Performance,
+            Self::Media => Icon::Soundtrack,
+            Self::Help => Icon::Help,
+            #[cfg(target_os = "linux")]
+            Self::Decky => Icon::Plugins,
         }
     }
 
@@ -484,6 +499,8 @@ pub struct QuickAccess {
     perf_profile: perf_profile::Panel,
     perf_status: perf_status::Panel,
     recording_notice: Option<String>,
+    mic_level_pct: u8,
+    auto_scale_ui: bool,
     opened: f64,
     closing: Option<f64>,
     pending: PendingInput,
@@ -570,6 +587,8 @@ impl QuickAccess {
             perf_profile: perf_profile::Panel::default(),
             perf_status: perf_status::Panel::default(),
             recording_notice: None,
+            mic_level_pct: 77,
+            auto_scale_ui: true,
             opened: now,
             closing: None,
             pending: PendingInput::default(),
@@ -1209,9 +1228,14 @@ fn initial_focus_candidates(section: Section, help_active: bool, playing: Option
     }
     match section {
         Section::System => {
-            ids.push(qa_id("volume"));
             ids.push(qa_id("brightness"));
+            ids.push(qa_id("volume"));
+            ids.push(qa_id("microphone"));
+            ids.push(qa_id("system-airplane"));
+            ids.push(qa_id("system-wifi"));
+            ids.push(qa_id("system-bluetooth"));
             ids.push(qa_id("night-mode"));
+            ids.push(qa_id("auto-scale-ui"));
             ids.push(qa_id("system-battery"));
             ids.push(qa_id("fullscreen"));
             ids.push(qa_id("leave"));
@@ -1239,10 +1263,58 @@ fn initial_focus_candidates(section: Section, help_active: bool, playing: Option
 
 /// Refit the shared title/rows inset to the local horizontal geometry. Keep
 /// the same short-pane cap (and normal UI scale) when the rail is compressed.
+#[cfg(test)]
 fn steam_qam_content_pad(content_width: f32, ui_scale: f32) -> f32 {
     let nominal_body = SpMetrics::QAM_TOTAL_WIDTH - SpMetrics::QAM_RAIL_WIDTH;
     let horizontal_scale = (content_width / nominal_body).max(ui_scale);
     (steam_skin_panels::QAM_CONTENT_PAD_X * horizontal_scale).min(content_width * 0.12)
+}
+
+/// Align launcher `drawer_screen` bottom edge flush onto the unified SteamOS `41.5 CSS px`
+/// (~59px @ 1.42x) global footer when standard `1.42x` calibration applies (`ui_text_scale_pct == 100`
+/// and `!high_contrast`), matching `menu.rs::steam_launcher_overlay_layout`.
+fn calibrated_launcher_qam_screen(
+    full_screen: Rect,
+    screen: Rect,
+    raw_scale: f32,
+    pixels_per_point: f32,
+    ui_text_scale_pct: u8,
+    high_contrast: bool,
+    drawer_surface: bool,
+) -> Rect {
+    if drawer_surface || high_contrast || ui_text_scale_pct != 100 {
+        return screen;
+    }
+    if full_screen.is_positive()
+        && screen.min == full_screen.min
+        && (screen.width() - full_screen.width()).abs() < 1.0
+        && full_screen.bottom() > screen.bottom()
+    {
+        let ref_s = qam::panel_paint::qam_calibrated_scale(
+            full_screen,
+            raw_scale,
+            pixels_per_point,
+            ui_text_scale_pct,
+            high_contrast,
+        );
+        let footer_h = super::steam_ui::chrome::standard_launcher_footer_height(full_screen, ref_s);
+        let desired_bottom = (full_screen.bottom() - footer_h).max(screen.top());
+        Rect::from_min_max(screen.min, pos2(screen.right(), desired_bottom))
+    } else {
+        screen
+    }
+}
+
+/// Canonical SteamOS QAM horizontal inner content span (`16.5 CSS` left / `15.0 CSS` right),
+/// matching `panel_paint::compute_steam_qam_layout`.
+fn steam_qam_calibrated_span(content_pane: Rect, s: f32) -> Rangef {
+    let s = qam::panel_paint::sanitize_scale(s);
+    let pad_l = ((qam::panel_paint::CONTENT_PAD_X_CSS + 0.5) * s).min(content_pane.width() * 0.12);
+    let pad_r = ((qam::panel_paint::CONTENT_PAD_X_CSS - 1.0) * s).min(content_pane.width() * 0.12);
+    Rangef::new(
+        content_pane.left() + pad_l,
+        (content_pane.right() - pad_r).max(content_pane.left() + pad_l),
+    )
 }
 
 /// Paint the Steam QAM scrim/panel and report only clicks outside the panel.
@@ -1426,7 +1498,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let Some(mut drawer) = bp.quick_access.take() else {
         return;
     };
-    let (s, now) = (f.s, f.now);
+    let now = f.now;
     let steam_skin = is_steam_skin(ui.ctx());
     drawer.steam_mode = steam_skin;
     if !steam_skin && drawer.section == Section::Media { drawer.select(Section::System); }
@@ -1451,13 +1523,46 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         return;
     };
     let drawer_surface = bp.surface == super::PictureSurface::Drawer;
+    let (acc_high_contrast, ui_text_scale_pct) = {
+        let acc = bp.settings.ensure_accessibility_loaded();
+        (acc.high_contrast, acc.ui_text_scale_pct)
+    };
+    let interface_hc = acc_high_contrast
+        || ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
+    let ppp = ui.ctx().pixels_per_point();
+    let qam_screen = if steam_skin {
+        calibrated_launcher_qam_screen(
+            ui.max_rect(),
+            screen,
+            f.s,
+            ppp,
+            ui_text_scale_pct,
+            interface_hc,
+            drawer_surface,
+        )
+    } else {
+        screen
+    };
+    let (steam_layout, s) = if steam_skin {
+        let (layout, cal_s) = rail::compute_calibrated_qam_layout(
+            qam_screen,
+            f.s,
+            ppp,
+            ui_text_scale_pct,
+            interface_hc,
+            e,
+            drawer_surface,
+        );
+        (Some(layout), cal_s)
+    } else {
+        (None, f.s)
+    };
     let stock = matches!(drawer.active_steam_tab(), SteamRailTab::Notifications | SteamRailTab::Friends
         | SteamRailTab::Settings | SteamRailTab::Performance | SteamRailTab::Media | SteamRailTab::Help);
-    let gap12 = Gap12::for_surface(ui.ctx().content_rect(), screen, ui.ctx().pixels_per_point(), s, steam_skin && stock);
+    let gap12 = Gap12::for_surface(ui.ctx().content_rect(), qam_screen, ppp, s, steam_skin && stock);
     let mut palette = SteamSkinPalette::steam_deck_dark();
     if gap12.is_some() { palette.active_rail_bg = Color32::from_rgb(39, 44, 50); }
     let theme = if steam_skin { steam_drawer_theme(&f.t, &palette) } else { f.t.clone() };
-    let steam_layout = steam_skin.then(|| rail::compute_qam_layout(screen, s, e, drawer_surface));
     let width = steam_layout.map_or_else(|| (660.0 * s).min(screen.width() * 0.90), |l| l.panel_rect.width());
     if drawer_surface
         && super::menu::retracted(drawer.closing.is_some(), e, width, ui.ctx().pixels_per_point())
@@ -1524,13 +1629,12 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         if !bp.in_game() { drawer.system_focus(focused); }
         active && !drawer.pending.cancelled_output && drawer.controls.ready(ui.ctx())
     } else { active };
-    let pad = if steam_skin {
-        steam_qam_content_pad(content_pane.width(), s)
+    let span = if steam_skin {
+        steam_qam_calibrated_span(content_pane, s)
     } else {
-        (32.0 * s).min(width * 0.1)
+        let pad = (32.0 * s).min(width * 0.1);
+        Rangef::new(content_pane.left() + pad, content_pane.right() - pad)
     };
-    let span = gap12.map_or_else(|| Rangef::new(content_pane.left() + pad, content_pane.right() - pad),
-        |style| style.span(content_pane));
     let tabs = steam_layout.map_or_else(
         || Rect::from_min_size(pos2(span.min, panel.top() + 68.0 * s), vec2(span.span(), 66.0 * s)),
         |layout| layout.header_rect,
@@ -1593,19 +1697,16 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let mut header_ui = clipped_child(ui, panel, panel.intersect(outer_clip));
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
     let (header_close, tab_clicked, steam_rail_activation) = if let Some(layout) = steam_layout {
-        let rail_click = draw_steam_header_and_rail_profile(
+        let rail_click = draw_steam_header_and_rail_calibrated(
             active_rail_tabs,
             active_steam_tab,
             &mut section.focus,
             &mut header_ui,
             s,
-            content_pane,
-            tabs,
-            layout.rail_rect,
+            layout,
             active,
             &palette,
             steam_rail_badges(&f.app.state),
-            gap12,
             decky_rail_focus,
         );
         (false, None, rail_click)
@@ -1656,14 +1757,27 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
 
     let pane_bottom = steam_layout.map_or(content_pane.bottom(), |layout| layout.viewport.bottom());
     let viewport_top = steam_layout.map_or(tabs.bottom(), |layout| layout.viewport.top());
-    let banner_top = if gap12.is_some() { viewport_top } else { qam_banner_top(viewport_top, pane_bottom, s, steam_skin) };
+    let banner_top = if steam_layout.is_some() {
+        viewport_top
+    } else {
+        qam_banner_top(viewport_top, pane_bottom, s, steam_skin)
+    };
     let banner_height = if playing.is_some() {
         208.0 * s
     } else {
         download.as_ref().map_or(0.0, |d| if d.verifying() { 82.0 * s } else { 146.0 * s })
     };
-    let (viewport, pinned) =
-        qam_body_viewport(content_pane, pane_bottom, banner_top, banner_height, s, steam_skin);
+    let (mut viewport, pinned) = qam_body_viewport(
+        content_pane,
+        if steam_layout.is_some() { content_pane.bottom() } else { pane_bottom },
+        banner_top,
+        banner_height,
+        s,
+        steam_skin,
+    );
+    if let Some(layout) = steam_layout {
+        viewport.max.y = viewport.max.y.min(layout.viewport.bottom()).max(viewport.top());
+    }
     let body_top = viewport.top();
     let body_clip = viewport.intersect(outer_clip);
     let body_ui = clipped_child(ui, viewport, body_clip);
@@ -1687,6 +1801,25 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         close |= live_banner(&mut rows, bp, f, &mut drawer.stop, playing, download.as_ref());
     }
     let top = viewport.top() - section.scroll.pos;
+    let body_start_y = if steam_skin && !help_active && active_section == Section::System {
+        if pinned {
+            top + 12.0 * s
+        } else {
+            top + (qam::panel_paint::BODY_TOP_CSS
+                - qam::panel_paint::HEADER_TOP_CSS
+                - qam::panel_paint::HEADER_HEIGHT_CSS)
+                * s
+        }
+    } else if let Some(style) = gap12 {
+        let inset = match active_steam_tab {
+            SteamRailTab::Media => 15.0, SteamRailTab::Help => 19.0,
+            SteamRailTab::Friends => 22.0, SteamRailTab::Notifications => 20.0,
+            _ => 16.0,
+        };
+        top + style.px(inset)
+    } else {
+        top + 6.0 * s
+    };
     let mut rows = DrawerRows {
         ui: &body_ui,
         theme: &theme,
@@ -1695,14 +1828,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         span,
         // First row derives from the header boundary, not absolute screen y.
         // Keep the host's scroll origin and all banner/fallback hit rectangles.
-        y: if let Some(style) = gap12 {
-            let inset = match active_steam_tab {
-                SteamRailTab::Media => 15.0, SteamRailTab::Help => 19.0,
-                SteamRailTab::Friends => 22.0, SteamRailTab::Notifications => 20.0,
-                _ => 16.0,
-            };
-            top + style.px(inset)
-        } else { top + 6.0 * s },
+        y: body_start_y,
         s,
         active: active && !close,
         place: Place::Page,
@@ -1741,18 +1867,34 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     } else {
         match active_section {
             Section::System => {
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                drawer.controls.show(&mut rows, bp, f, step);
-                system_rows(
-                    &mut rows,
-                    bp,
-                    f,
-                    step,
-                    steam_skin,
-                    &palette,
-                    &mut drawer.night_mode,
-                    &mut drawer.recording_notice,
-                )
+                if steam_skin {
+                    steam_quick_settings_rows(
+                        &mut rows,
+                        bp,
+                        f,
+                        step,
+                        content_pane,
+                        viewport,
+                        section.scroll.pos > 0.5,
+                        ui_text_scale_pct == 100,
+                        &mut drawer.night_mode,
+                        &mut drawer.mic_level_pct,
+                        &mut drawer.auto_scale_ui,
+                    )
+                } else {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    drawer.controls.show(&mut rows, bp, f, step);
+                    system_rows(
+                        &mut rows,
+                        bp,
+                        f,
+                        step,
+                        false,
+                        &palette,
+                        &mut drawer.night_mode,
+                        &mut drawer.recording_notice,
+                    )
+                }
             }
             Section::Performance => {
                 let perf_app = perf_profile_app(playing, &bp.page());
@@ -2136,6 +2278,95 @@ fn steam_rail_badges(state: &client::State) -> (usize, usize) {
     (notifications, friend_messages)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_steam_header_and_rail_calibrated(
+    rail_tabs: &[SteamRailTab],
+    active_tab: SteamRailTab,
+    focus: &mut Focus,
+    ui: &mut Ui,
+    s: f32,
+    layout: rail::QamLayout,
+    active: bool,
+    palette: &SteamSkinPalette,
+    badges: (usize, usize),
+    decky_rail_focus: Option<Id>,
+) -> Option<SteamRailActivation> {
+    let p = ui
+        .painter()
+        .with_clip_rect(layout.content_pane.union(layout.rail_rect).intersect(ui.clip_rect()));
+    let clip = if active { ui.clip_rect() } else { Rect::NOTHING };
+    let content_span_x = steam_qam_calibrated_span(layout.content_pane, s);
+    let shell_geom = qam::panel_paint::QamShellGeometry {
+        bounds: layout.bounds,
+        exposed_backdrop: Rect::from_min_max(
+            layout.bounds.min,
+            pos2(
+                layout.panel_rect.left().clamp(layout.bounds.left(), layout.bounds.right()),
+                layout.bounds.bottom(),
+            ),
+        ),
+        panel_rect: layout.panel_rect,
+        rail_rect: layout.rail_rect,
+        divider_x: layout.divider_x,
+        content_pane: layout.content_pane,
+        header_rect: layout.header_rect,
+        viewport: layout.viewport,
+        content_span_x,
+    };
+    qam::panel_paint::paint_qam_header(&p, &shell_geom, active_tab.title(), s);
+    let high_contrast = ui.ctx().data(|d| {
+        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+    });
+    if high_contrast {
+        p.line_segment(
+            [
+                pos2(content_span_x.min, layout.header_rect.bottom()),
+                pos2(content_span_x.max, layout.header_rect.bottom()),
+            ],
+            Stroke::new(s, palette.divider_hairline),
+        );
+    }
+
+    let (notifications, friend_messages) = badges;
+    let slots = rail::compute_calibrated_rail_slots(layout.rail_rect, rail_tabs, s);
+    let mut clicked = None;
+    for rail::QamRailSlot { tab, rect } in slots {
+        let id = tab.tab_id();
+        let enter_decky_body = decky_rail_focus == Some(id)
+            && rect.intersect(clip).is_positive()
+            && focus.controller_press_on(id);
+        let hit = focus.item(ui, id, rect, clip, Place::Bar);
+        if let Some(response) = hit.response {
+            response.on_hover_text(tab.title());
+        }
+        if hit.activated && (tab != active_tab || enter_decky_body) {
+            clicked = Some(SteamRailActivation { tab, enter_decky_body });
+        }
+        let selected = tab == active_tab;
+        if !selected && hit.focused {
+            p.with_clip_rect(rect.intersect(p.clip_rect()))
+                .rect_filled(rect, 0.0, qam::panel_paint::QamPalette::SURFACE_15);
+        }
+        let unread = match tab {
+            SteamRailTab::Notifications => notifications,
+            SteamRailTab::Friends => friend_messages,
+            _ => 0,
+        };
+        qam::panel_paint::paint_qam_rail_tab(
+            &p,
+            rect,
+            tab.panel_icon(),
+            selected,
+            hit.focused,
+            false,
+            unread,
+            s,
+        );
+    }
+    clicked
+}
+
+#[cfg(test)]
 fn draw_steam_qam_title(
     p: &egui::Painter,
     header: Rect,
@@ -2161,6 +2392,7 @@ fn draw_steam_qam_title(
     title.galley(pos2(header.left() + pad_x, top), galley, palette.text_primary);
 }
 
+#[cfg(test)]
 fn steam_rail_docks_last(rail_tabs: &[SteamRailTab]) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -2173,6 +2405,7 @@ fn steam_rail_docks_last(rail_tabs: &[SteamRailTab]) -> bool {
     }
 }
 
+#[cfg(test)]
 fn steam_qam_rail_slots(
     rail_rect: Rect,
     tabs: &[SteamRailTab],
@@ -2207,6 +2440,7 @@ fn draw_steam_header_and_rail(
         header_rect, rail_rect, active, palette, badges, None, None).map(|action| action.tab)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn draw_steam_header_and_rail_profile(
     rail_tabs: &[SteamRailTab],
@@ -2308,6 +2542,7 @@ fn draw_steam_header_and_rail_profile(
 /// On the native launcher rail the current tab keeps a charcoal selection
 /// with a white glyph even while it owns keyboard/controller focus. A focused
 /// *other* tab, e.g. during pointer navigation, keeps its distinct focus ink.
+#[cfg(test)]
 fn qam_selected_rail_palette(
     mut palette: SteamSkinPalette, native_focus: bool, selected: bool, focused: bool,
 ) -> SteamSkinPalette {
@@ -3781,6 +4016,471 @@ fn render_do_not_disturb(
     ) {
         shared.lock().unwrap_or_else(|e| e.into_inner()).do_not_disturb = !flags.do_not_disturb;
         return true;
+    }
+    false
+}
+
+fn steam_display_scaling_heading_for(lang: i18n::Lang) -> &'static str {
+    match lang {
+        i18n::Lang::SimplifiedChinese => "内置屏幕 显示缩放",
+        _ => "Built-in Display Scaling",
+    }
+}
+
+fn steam_display_scaling_heading() -> &'static str {
+    steam_display_scaling_heading_for(i18n::language())
+}
+
+/// Strict SSH-safety gate for Steam Quick Settings radio switches:
+/// never disables Wi-Fi (via Airplane mode ON or Wi-Fi OFF) while SSH is active.
+fn steam_radio_toggle_allowed(disables_wifi: bool, ssh_active: bool) -> bool {
+    !(disables_wifi && ssh_active)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SteamQuickSettingsModel {
+    brightness_pct: u8,
+    can_set_brightness: bool,
+    volume_pct: u8,
+    volume_muted: bool,
+    can_set_volume: bool,
+    microphone_pct: u8,
+    microphone_muted: bool,
+    airplane_mode: bool,
+    wifi_enabled: bool,
+    bluetooth_enabled: bool,
+    night_mode: bool,
+    auto_scale_ui: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SteamQuickSettingsAction {
+    SetBrightness(u8),
+    SetVolume(u8),
+    SetMicrophone(u8),
+    ToggleAirplaneMode(bool),
+    ToggleWifi(bool),
+    ToggleBluetooth(bool),
+    ToggleNightMode,
+    ToggleAutoScaleUi,
+}
+
+/// Pure, 1:1 SteamOS Quick Settings 4-section renderer (`亮度` / `音频` / `其他` /
+/// `内置屏幕 显示缩放`) backed by the shared [`qam::panel_paint`] engine (`HL_DRIFT = 0`)
+/// and whole-row bottom-clipping protection (`rail::visible_whole_row`).
+fn draw_steam_quick_settings_body(
+    rows: &mut DrawerRows<'_>,
+    step: Step,
+    content_pane: Rect,
+    viewport: Rect,
+    allow_partial_bottom: bool,
+    model: &SteamQuickSettingsModel,
+) -> Option<SteamQuickSettingsAction> {
+    use SteamQuickSettingsAction as Action;
+    use qam::panel_paint::{
+        self, QamRowIcon, SECTION_GAP_CSS, SECTION_HEADER_GAP_CSS, SECTION_HEADER_HEIGHT_CSS,
+        SLIDER_HANDLE_DIAMETER_CSS, SLIDER_ROW_HEIGHT_CSS, TOGGLE_ROW_HEIGHT_CSS,
+    };
+
+    let s = panel_paint::sanitize_scale(rows.s);
+    let span = steam_qam_calibrated_span(content_pane, s);
+    let ui_clip = rows.ui.clip_rect();
+    let mut intent = None;
+
+    let draw_section = |rows: &mut DrawerRows<'_>, title: &str| {
+        let r = Rect::from_min_max(
+            pos2(span.min, rows.y),
+            pos2(span.max, rows.y + SECTION_HEADER_HEIGHT_CSS * s),
+        );
+        if let Some(vis) = rail::visible_whole_row(r, viewport, ui_clip, allow_partial_bottom) {
+            panel_paint::paint_qam_section_header(&rows.ui.painter().with_clip_rect(vis), r, title, s);
+        }
+        rows.y = r.bottom() + SECTION_HEADER_GAP_CSS * s;
+    };
+
+    let draw_slider = |rows: &mut DrawerRows<'_>,
+                       key: &str,
+                       icon: QamRowIcon,
+                       pct: u8,
+                       min_pct: u8,
+                       writable: bool|
+     -> Option<u8> {
+        let rect = Rect::from_min_max(
+            pos2(content_pane.left(), rows.y),
+            pos2(content_pane.right(), rows.y + SLIDER_ROW_HEIGHT_CSS * s),
+        );
+        rows.y = rect.bottom();
+        let id = qa_id(key);
+        rows.focus.mark_steppable(id);
+        let clip = if rows.active { rows.clip } else { Rect::NOTHING };
+        let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
+        if hit.focused {
+            rows.focus.hide_ring();
+        }
+        let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
+        let pct = pct.min(100);
+        let frac = f32::from(pct) / 100.0;
+        let track = panel_paint::paint_qam_slider_row(
+            &rows.ui.painter().with_clip_rect(visible),
+            rect,
+            span,
+            icon,
+            frac,
+            hit.focused,
+            true,
+            s,
+        );
+        if !(rows.active && writable) {
+            return None;
+        }
+        let pointer_dragging = rows.ui.rect_contains_pointer(visible)
+            && rows.ui.input(|i| i.pointer.primary_down());
+        let pointer = hit
+            .response
+            .as_ref()
+            .filter(|r| r.clicked() || pointer_dragging)
+            .and_then(|r| r.interact_pointer_pos())
+            .or_else(|| pointer_dragging.then(|| rows.ui.input(|i| i.pointer.interact_pos())).flatten());
+        if let Some(pos) = pointer
+            && rect.contains(pos)
+        {
+            let thumb_r = (SLIDER_HANDLE_DIAMETER_CSS * 0.5) * s;
+            let travel_min = (track.left() + thumb_r).min(track.center().x);
+            let travel_max = (track.right() - thumb_r).max(travel_min);
+            let f = ((pos.x - travel_min) / (travel_max - travel_min).max(1.0)).clamp(0.0, 1.0);
+            let next = (f * 100.0).round() as u8;
+            rows.focus.current = Some(id);
+            rows.focus.by_pointer = true;
+            return Some(next.clamp(min_pct, 100)).filter(|&v| v != pct);
+        }
+        let delta = if step.item == Some(id) { step.delta } else { 0 };
+        if delta == 0 {
+            return None;
+        }
+        let next = (i32::from(pct) + 5 * delta.signum()).clamp(i32::from(min_pct), 100) as u8;
+        (next != pct).then_some(next)
+    };
+
+    let draw_toggle = |rows: &mut DrawerRows<'_>,
+                       key: &str,
+                       icon: QamRowIcon,
+                       label: &str,
+                       on: bool|
+     -> Option<bool> {
+        let rect = Rect::from_min_max(
+            pos2(content_pane.left(), rows.y),
+            pos2(content_pane.right(), rows.y + TOGGLE_ROW_HEIGHT_CSS * s),
+        );
+        rows.y = rect.bottom();
+        let id = qa_id(key);
+        let clip = if rows.active { rows.clip } else { Rect::NOTHING };
+        let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
+        if hit.focused {
+            rows.focus.hide_ring();
+        }
+        let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
+        panel_paint::paint_qam_toggle_row(
+            &rows.ui.painter().with_clip_rect(visible),
+            rect,
+            span,
+            icon,
+            label,
+            on,
+            hit.focused,
+            true,
+            s,
+        );
+        (rows.active && hit.activated).then_some(!on)
+    };
+
+    // 1. 亮度
+    draw_section(rows, t!("Brightness"));
+    if let Some(next) = draw_slider(
+        rows,
+        "brightness",
+        QamRowIcon::BrightnessSun,
+        model.brightness_pct,
+        5,
+        model.can_set_brightness,
+    ) {
+        intent = Some(Action::SetBrightness(next));
+    }
+    rows.y += SECTION_GAP_CSS * s;
+
+    // 2. 音频 (音量 + 麦克风)
+    draw_section(rows, t!("Audio"));
+    let vol_icon = if model.volume_muted {
+        QamRowIcon::VolumeMuted
+    } else {
+        QamRowIcon::VolumeSpeaker
+    };
+    if let Some(next) = draw_slider(
+        rows,
+        "volume",
+        vol_icon,
+        model.volume_pct,
+        0,
+        model.can_set_volume,
+    ) && intent.is_none()
+    {
+        intent = Some(Action::SetVolume(next));
+    }
+    let mic_pct = if model.microphone_muted { 0 } else { model.microphone_pct };
+    if let Some(next) = draw_slider(
+        rows,
+        "microphone",
+        QamRowIcon::Microphone,
+        mic_pct,
+        0,
+        true,
+    ) && intent.is_none()
+    {
+        intent = Some(Action::SetMicrophone(next));
+    }
+    rows.y += SECTION_GAP_CSS * s;
+
+    // 3. 其他 (飞行模式 / Wi-Fi / 蓝牙 / 夜间模式)
+    draw_section(rows, t!("Other"));
+    if let Some(next) = draw_toggle(rows, "system-airplane", QamRowIcon::Airplane, t!("Airplane mode"), model.airplane_mode)
+        && intent.is_none()
+    {
+        intent = Some(Action::ToggleAirplaneMode(next));
+    }
+    if let Some(next) = draw_toggle(rows, "system-wifi", QamRowIcon::Wifi, t!("Wi-Fi"), model.wifi_enabled)
+        && intent.is_none()
+    {
+        intent = Some(Action::ToggleWifi(next));
+    }
+    if let Some(next) = draw_toggle(rows, "system-bluetooth", QamRowIcon::Bluetooth, t!("Bluetooth"), model.bluetooth_enabled)
+        && intent.is_none()
+    {
+        intent = Some(Action::ToggleBluetooth(next));
+    }
+    if draw_toggle(rows, "night-mode", QamRowIcon::NightMode, t!("Night mode"), model.night_mode).is_some()
+        && intent.is_none()
+    {
+        intent = Some(Action::ToggleNightMode);
+    }
+    rows.y += SECTION_GAP_CSS * s;
+
+    // 4. 内置屏幕 显示缩放 (自动缩放 UI)
+    draw_section(rows, steam_display_scaling_heading());
+    if draw_toggle(rows, "auto-scale-ui", QamRowIcon::None, t!("Automatically scale UI"), model.auto_scale_ui).is_some()
+        && intent.is_none()
+    {
+        intent = Some(Action::ToggleAutoScaleUi);
+    }
+
+    intent
+}
+
+#[allow(clippy::too_many_arguments)]
+fn steam_quick_settings_rows(
+    rows: &mut DrawerRows<'_>,
+    bp: &mut BigPicture,
+    f: &mut Frame<'_>,
+    step: Step,
+    content_pane: Rect,
+    viewport: Rect,
+    allow_partial_bottom: bool,
+    standard_ui_scale: bool,
+    night_mode: &mut NightModeConfig,
+    mic_level_pct: &mut u8,
+    auto_scale_ui: &mut bool,
+) -> bool {
+    let ctx = rows.ui.ctx().clone();
+    let sys = &bp.sys_status;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (airplane_mode, wifi_enabled, mic_muted, can_set_brightness, can_set_volume) = (
+        sys.airplane_mode_is_on().unwrap_or(false),
+        !sys.wifi_known_disconnected(),
+        sys.controls.mic_muted.unwrap_or(false),
+        !f.app.demo && !sys.controls.unavailable && sys.can_set_brightness && sys.controls.light.is_some(),
+        !f.app.demo && !sys.controls.unavailable && sys.can_set_volume && sys.controls.current.is_some(),
+    );
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (airplane_mode, wifi_enabled, mic_muted, can_set_brightness, can_set_volume) = (
+        false,
+        f.app.state.online(),
+        false,
+        sys.can_set_brightness && sys.brightness_percent.is_some(),
+        sys.can_set_volume && sys.volume_percent.is_some(),
+    );
+    let model = SteamQuickSettingsModel {
+        brightness_pct: sys.brightness_percent.unwrap_or(50).min(100),
+        can_set_brightness,
+        volume_pct: sys.volume_percent.unwrap_or(0).min(100),
+        volume_muted: sys.volume_muted,
+        can_set_volume,
+        microphone_pct: (*mic_level_pct).min(100),
+        microphone_muted: mic_muted,
+        airplane_mode,
+        wifi_enabled,
+        bluetooth_enabled: sys.bluetooth_active(),
+        night_mode: night_mode.enabled,
+        auto_scale_ui: *auto_scale_ui && standard_ui_scale,
+    };
+    let Some(action) = draw_steam_quick_settings_body(
+        rows,
+        step,
+        content_pane,
+        viewport,
+        allow_partial_bottom,
+        &model,
+    ) else {
+        return false;
+    };
+    match action {
+        SteamQuickSettingsAction::SetBrightness(pct) => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some(key) = bp.sys_status.controls.light.clone() {
+                let current = bp.sys_status.brightness_percent.map(|v| v.min(100));
+                let pointer_active = ctx.input(|i| i.pointer.primary_clicked() || i.pointer.primary_down());
+                if let Some(target) = key.level_target(current, pct, pointer_active) {
+                    play_sound(bp, f, Cue::FocusMove);
+                    bp.system.set_light(&key, target.clamp(5, 100), &ctx);
+                    ctx.request_repaint();
+                }
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            {
+                play_sound(bp, f, Cue::FocusMove);
+                bp.system.set_brightness(pct.clamp(5, 100), Some(ctx.clone()));
+                ctx.request_repaint();
+            }
+        }
+        SteamQuickSettingsAction::SetVolume(pct) => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some(output) = bp.sys_status.controls.current.clone() {
+                play_sound(bp, f, Cue::FocusMove);
+                bp.system.set_levels(&output, Some(pct.min(100)), false, &ctx);
+                ctx.request_repaint();
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            {
+                play_sound(bp, f, Cue::FocusMove);
+                bp.system.set_volume(pct.min(100), Some(ctx.clone()));
+                ctx.request_repaint();
+            }
+        }
+        SteamQuickSettingsAction::SetMicrophone(pct) => {
+            *mic_level_pct = pct.min(100);
+            play_sound(bp, f, Cue::FocusMove);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !f.app.demo
+                && !bp.sys_status.controls.unavailable
+                && !bp.sys_status.controls.pending_mixer
+                && let Some(source_id) = bp.sys_status.controls.mic_source_id.clone()
+            {
+                if pct == 0 {
+                    bp.system.set_mic_mute(&source_id, true, &ctx);
+                } else {
+                    if bp.sys_status.controls.mic_muted == Some(true) {
+                        bp.system.set_mic_mute(&source_id, false, &ctx);
+                    }
+                    if let Ok(cmd) =
+                        super::system::audio_mixer::set_source_gain_clamped(&source_id, u16::from(pct))
+                    {
+                        let wake = ctx.clone();
+                        let _ = f.app._rt.spawn_blocking(move || {
+                            let _ = std::process::Command::new(&cmd.program).args(&cmd.args).status();
+                            wake.request_repaint();
+                        });
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+        SteamQuickSettingsAction::ToggleAirplaneMode(desired) => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                let controls = &bp.sys_status.controls;
+                if !steam_radio_toggle_allowed(desired, controls.radios.ssh_active) {
+                    // Preserve strict SSH radio safety silently without cluttering the Steam QAM body.
+                    play_sound(bp, f, Cue::Back);
+                    ctx.request_repaint();
+                } else if !f.app.demo
+                    && !controls.unavailable
+                    && !controls.pending_radio
+                    && bp.sys_status.airplane_mode_is_on().is_some()
+                {
+                    play_sound(bp, f, Cue::Confirm);
+                    bp.system.set_airplane_mode(desired, &ctx);
+                    ctx.request_repaint();
+                }
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            {
+                let _ = desired;
+            }
+        }
+        SteamQuickSettingsAction::ToggleWifi(desired) => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                let controls = &bp.sys_status.controls;
+                if !steam_radio_toggle_allowed(!desired, controls.radios.ssh_active) {
+                    play_sound(bp, f, Cue::Back);
+                    ctx.request_repaint();
+                } else if !f.app.demo && !controls.unavailable && !controls.wifi_busy {
+                    if !desired {
+                        play_sound(bp, f, Cue::Confirm);
+                        bp.system.disconnect_wifi(&ctx);
+                        ctx.request_repaint();
+                    } else if let Some(saved) = controls.saved_wifi.first().cloned() {
+                        play_sound(bp, f, Cue::Confirm);
+                        bp.system.reconnect_saved_wifi(saved.uuid, &ctx);
+                        ctx.request_repaint();
+                    } else {
+                        play_sound(bp, f, Cue::Confirm);
+                        bp.open_settings_from_qam(settings::INTERNET, Section::System, f.now);
+                        return true;
+                    }
+                }
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            {
+                let _ = desired;
+            }
+        }
+        SteamQuickSettingsAction::ToggleBluetooth(desired) => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                let _ = desired;
+                if !f.app.demo
+                    && !bp.sys_status.controls.unavailable
+                    && !bp.sys_status.controls.pending_radio
+                    && let Some(enable) = bp.sys_status.bluetooth_toggle_target()
+                {
+                    play_sound(bp, f, Cue::Confirm);
+                    bp.system.set_bluetooth(enable, &ctx);
+                    ctx.request_repaint();
+                }
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            {
+                let _ = desired;
+            }
+        }
+        SteamQuickSettingsAction::ToggleNightMode => {
+            toggle_night_mode(night_mode);
+            let cfg = *night_mode;
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
+            let color_settings = ctx
+                .data(|d| d.get_temp::<DisplayColorEngine>(Id::unique("aurora_display_color_engine")))
+                .map(|e| e.settings)
+                .unwrap_or_else(|| bp.settings.color_settings());
+            settings::report_display_color_save(settings::persist_display_color_parts(color_settings, cfg), f.actions);
+            play_sound(bp, f, Cue::Confirm);
+            ctx.request_repaint();
+        }
+        SteamQuickSettingsAction::ToggleAutoScaleUi => {
+            *auto_scale_ui = !model.auto_scale_ui;
+            if *auto_scale_ui {
+                f.app.prefs.bigpicture_scale = 1.0;
+            }
+            play_sound(bp, f, Cue::Confirm);
+            ctx.request_repaint();
+        }
     }
     false
 }
@@ -6719,4 +7419,284 @@ fn steam_drawer_theme_overrides_light_theme_tokens_without_mutating_base() {
     assert_eq!(themed.text, palette.text_primary);
     assert_eq!(themed.text_dim, palette.text_secondary);
     assert_eq!(themed.text_faint, palette.text_section);
+}
+
+#[cfg(test)]
+#[test]
+fn w92_calibrated_steam_qam_layout_is_492px_wide_with_calibrated_rail_slots_and_header() {
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let inflated_drawer_screen = Rect::from_min_max(full.min, pos2(1920.0, 1004.0));
+    let aligned_launcher = calibrated_launcher_qam_screen(full, inflated_drawer_screen, 1.90, 1.0, 100, false, false);
+    assert!(
+        (aligned_launcher.bottom() - (1080.0 - 41.5 * 1.42)).abs() < 0.2,
+        "launcher drawer bottom should sit flush on unified 59px footer, got {}",
+        aligned_launcher.bottom()
+    );
+
+    for (screen, ingame) in [(aligned_launcher, false), (full, true)] {
+        for raw_scale in [1.495_f32, 1.7665, 1.90] {
+            let (layout, cal_s) =
+                rail::compute_calibrated_qam_layout(screen, raw_scale, 1.0, 100, false, 1.0, ingame);
+            assert!((cal_s - 1.42).abs() < 0.001, "expected 1.42x, got {cal_s}");
+            assert!(
+                (layout.panel_rect.width() - 492.03).abs() < 0.6,
+                "panel must be 492px (not 566..660px inflated), got {}",
+                layout.panel_rect.width()
+            );
+            assert!(
+                (layout.rail_rect.width() - 67.45).abs() < 0.8,
+                "rail must be ~67.5px, got {}",
+                layout.rail_rect.width()
+            );
+            assert!(
+                (layout.content_pane.width() - 424.58).abs() < 0.8,
+                "content pane must be ~424.5px, got {}",
+                layout.content_pane.width()
+            );
+            assert!(layout.viewport.bottom() < layout.panel_rect.bottom());
+
+            let slots = rail::compute_calibrated_rail_slots(layout.rail_rect, STEAM_RAIL_TABS, cal_s);
+            assert_eq!(slots.len(), STEAM_RAIL_TABS.len());
+            assert!((slots[0].rect.height() - 64.0 * 1.42).abs() < 0.5);
+            assert!(slots.windows(2).all(|w| (w[0].rect.bottom() - w[1].rect.top()).abs() < 0.01));
+            assert!(slots.iter().all(|slot| layout.rail_rect.expand(0.01).contains_rect(slot.rect)));
+
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut focus = Focus::default();
+            focus.current = Some(SteamRailTab::Settings.tab_id());
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                let mut clip = clipped_child(ui, layout.panel_rect, layout.panel_rect.intersect(layout.bounds));
+                focus.begin(&clip, None, false);
+                assert!(draw_steam_header_and_rail_calibrated(
+                    STEAM_RAIL_TABS,
+                    SteamRailTab::Settings,
+                    &mut focus,
+                    &mut clip,
+                    cal_s,
+                    layout,
+                    true,
+                    &SteamSkinPalette::steam_deck_dark(),
+                    (0, 0),
+                    None,
+                )
+                .is_none());
+            });
+            out.textures_delta.clear();
+            let title = SteamRailTab::Settings.title();
+            let title_shape = out
+                .shapes
+                .iter()
+                .find_map(|sh| match &sh.shape {
+                    egui::Shape::Text(text) if text.galley.text() == title => Some(text),
+                    _ => None,
+                })
+                .expect("calibrated QAM title must render");
+            assert!(
+                (title_shape.galley.job.sections[0].format.font_id.size - 22.0 * 1.42).abs() < 0.1,
+                "expected 22 CSS px (~31.24px) title, got {}",
+                title_shape.galley.job.sections[0].format.font_id.size
+            );
+            assert!(
+                !out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Text(t) if t.galley.text() == icons::X)),
+                "calibrated Steam QAM must never paint a legacy Close X icon"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w92_steam_quick_settings_matches_official_4_sections_without_unofficial_clutter_or_plug_icon() {
+    use super::steam_skin_switch::ActiveSkin;
+
+    assert_eq!(steam_display_scaling_heading_for(i18n::Lang::SimplifiedChinese), "内置屏幕 显示缩放");
+    assert_eq!(steam_display_scaling_heading_for(i18n::Lang::English), "Built-in Display Scaling");
+
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let launcher = Rect::from_min_max(full.min, pos2(full.right(), 1080.0 - 41.5 * 1.42));
+    let (layout, s) = rail::compute_calibrated_qam_layout(launcher, 1.495, 1.0, 100, false, 1.0, false);
+    let model = SteamQuickSettingsModel {
+        brightness_pct: 47,
+        can_set_brightness: true,
+        volume_pct: 10,
+        volume_muted: false,
+        can_set_volume: true,
+        microphone_pct: 77,
+        microphone_muted: false,
+        airplane_mode: false,
+        wifi_enabled: true,
+        bluetooth_enabled: true,
+        night_mode: false,
+        auto_scale_ui: true,
+    };
+
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+    let theme = Theme::daylight();
+    let mut focus = Focus::default();
+    let mut end_y = 0.0;
+    let start_y = layout.panel_rect.top() + qam::panel_paint::BODY_TOP_CSS * s;
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+        let body = clipped_child(ui, layout.viewport, layout.viewport);
+        focus.begin(&body, None, false);
+        let mut rows = DrawerRows {
+            ui: &body,
+            theme: &theme,
+            focus: &mut focus,
+            clip: layout.viewport,
+            span: steam_qam_calibrated_span(layout.content_pane, s),
+            y: start_y,
+            s,
+            active: true,
+            place: Place::Page,
+            open_style: true,
+        };
+        assert_eq!(
+            draw_steam_quick_settings_body(
+                &mut rows,
+                Step { item: None, delta: 0 },
+                layout.content_pane,
+                layout.viewport,
+                false,
+                &model,
+            ),
+            None
+        );
+        end_y = rows.y;
+    });
+    out.textures_delta.clear();
+
+    assert!(end_y <= layout.viewport.bottom(), "end_y={end_y} exceeded viewport bottom {}", layout.viewport.bottom());
+    assert!(layout.panel_rect.bottom() - end_y >= 80.0, "expected ample clearance above footer");
+
+    // Collect every painted text string with its top Y coordinate.
+    let mut texts: Vec<(f32, String)> = out
+        .shapes
+        .iter()
+        .filter_map(|sh| match &sh.shape {
+            egui::Shape::Text(t) => Some((t.pos.y, t.galley.text().to_owned())),
+            _ => None,
+        })
+        .collect();
+    texts.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let expected_order = [
+        t!("Brightness"),
+        t!("Audio"),
+        t!("Other"),
+        t!("Airplane mode"),
+        t!("Wi-Fi"),
+        t!("Bluetooth"),
+        t!("Night mode"),
+        steam_display_scaling_heading(),
+        t!("Automatically scale UI"),
+    ];
+    let rendered_labels: Vec<&str> = texts.iter().map(|(_, s)| s.as_str()).collect();
+    assert_eq!(
+        rendered_labels,
+        expected_order,
+        "Steam Quick Settings must strictly match official 4-section labels in exact order"
+    );
+
+    // Strictly forbid unofficial clutter, wattage/thermal leaks, hci0, SSH prose, and plug icon!
+    for (_, text) in &texts {
+        for forbidden in [
+            "hci0",
+            "3.1 W",
+            "°C",
+            "SSH",
+            "DD426",
+            "刷新设备",
+            "Refresh devices",
+            "蓝牙快速连接",
+            "Bluetooth quick connect",
+            "电池",
+            "Battery",
+            "系统",
+            "System",
+            "47%",
+            "10%",
+            icons::PLUGS,
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "forbidden unofficial text/icon `{forbidden}` leaked into Steam Quick Settings: `{text}`"
+            );
+        }
+    }
+
+    // Verify Bluetooth vector rune polyline (6 points from `panel_paint::paint_row_icon`) is painted.
+    let bt_rune_painted = out.shapes.iter().any(|sh| match &sh.shape {
+        egui::Shape::Path(path) => path.points.len() == 6 && !path.closed,
+        _ => false,
+    });
+    assert!(bt_rune_painted, "Bluetooth row must paint standard 6-point vector Bluetooth rune");
+
+    // All 8 controls are registered; only the 3 sliders are steppable (so Left on toggles returns to rail).
+    for key in ["brightness", "volume", "microphone", "system-airplane", "system-wifi", "system-bluetooth", "night-mode", "auto-scale-ui"] {
+        assert!(focus.exists(qa_id(key)), "control `{key}` must be focusable");
+    }
+    let mut out_step_check = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+        focus.begin(ui, None, false);
+        for key in ["brightness", "volume", "microphone"] {
+            assert!(focus.was_steppable(qa_id(key)), "slider `{key}` must be steppable");
+        }
+        for key in ["system-airplane", "system-wifi", "system-bluetooth", "night-mode", "auto-scale-ui"] {
+            assert!(!focus.was_steppable(qa_id(key)), "toggle `{key}` must not trap Left navigation");
+        }
+    });
+    out_step_check.textures_delta.clear();
+
+    // Verify slider stepping and toggle intents on the exact 8 official controls.
+    for (focused_key, step, press, expected) in [
+        ("brightness", Step { item: Some(qa_id("brightness")), delta: 1 }, false, Some(SteamQuickSettingsAction::SetBrightness(52))),
+        ("volume", Step { item: Some(qa_id("volume")), delta: -1 }, false, Some(SteamQuickSettingsAction::SetVolume(5))),
+        ("microphone", Step { item: Some(qa_id("microphone")), delta: 1 }, false, Some(SteamQuickSettingsAction::SetMicrophone(82))),
+        ("system-airplane", Step { item: None, delta: 0 }, true, Some(SteamQuickSettingsAction::ToggleAirplaneMode(true))),
+        ("system-wifi", Step { item: None, delta: 0 }, true, Some(SteamQuickSettingsAction::ToggleWifi(false))),
+        ("system-bluetooth", Step { item: None, delta: 0 }, true, Some(SteamQuickSettingsAction::ToggleBluetooth(false))),
+        ("night-mode", Step { item: None, delta: 0 }, true, Some(SteamQuickSettingsAction::ToggleNightMode)),
+        ("auto-scale-ui", Step { item: None, delta: 0 }, true, Some(SteamQuickSettingsAction::ToggleAutoScaleUi)),
+    ] {
+        let mut f_state = Focus::default();
+        let mut got = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+            let body = clipped_child(ui, layout.viewport, layout.viewport);
+            f_state.current = Some(qa_id(focused_key));
+            f_state.begin(&body, None, press);
+            let mut rows = DrawerRows {
+                ui: &body,
+                theme: &theme,
+                focus: &mut f_state,
+                clip: layout.viewport,
+                span: steam_qam_calibrated_span(layout.content_pane, s),
+                y: start_y,
+                s,
+                active: true,
+                place: Place::Page,
+                open_style: true,
+            };
+            got = draw_steam_quick_settings_body(
+                &mut rows,
+                step,
+                layout.content_pane,
+                layout.viewport,
+                false,
+                &model,
+            );
+        });
+        out.textures_delta.clear();
+        assert_eq!(got, expected, "unexpected action for `{focused_key}`");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w92_steam_airplane_and_wifi_ssh_guard_protects_radios_silently() {
+    assert!(!steam_radio_toggle_allowed(true, true), "disabling Wi-Fi while SSH active must be blocked");
+    assert!(steam_radio_toggle_allowed(false, true), "restoring/enabling Wi-Fi while SSH active is allowed");
+    assert!(steam_radio_toggle_allowed(true, false), "disabling Wi-Fi without SSH is allowed");
+    assert!(steam_radio_toggle_allowed(false, false));
 }

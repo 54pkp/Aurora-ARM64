@@ -2,16 +2,21 @@
 //! The host retains the tab enum, visible/Decky selection, per-tab focus
 //! storage, banner/layout painting, and page/action dispatch.
 
-use egui::{Id, Rect, Ui, pos2};
+use egui::{Id, Rect, Ui};
+#[cfg(test)]
+use egui::pos2;
 
 use super::super::super::focus::{Dir, Focus, Place};
+#[cfg(test)]
 use super::super::super::steam_skin::SpMetrics;
 use super::super::{chrome, primitives};
 
 // Same-device native Steam o-67..o-72: 660px total and 90px inner rail
-// in a 1920px viewport. These are horizontal QAM-only floor ratios, not
-// global UI scales. Logical tokens still govern above the floor.
+// in a 1920px viewport. Retained under `#[cfg(test)]` for legacy regression tests;
+// live production Steam QAM uses `compute_calibrated_qam_layout` (492px @ 1.42x).
+#[cfg(test)]
 const NATIVE_QAM_WIDTH_RATIO: f32 = 660.0 / 1920.0;
+#[cfg(test)]
 const NATIVE_QAM_RAIL_RATIO: f32 = 90.0 / 1920.0;
 
 /// Compute the actual paintable part of a row without disturbing its navigation slot.
@@ -42,7 +47,6 @@ pub(crate) fn visible_whole_row(
 /// `660/1920` horizontal floor) when `ui_text_scale_pct == 100` and `!high_contrast`,
 /// while delegating all geometry to the single shared [`super::panel_paint`] module
 /// (`HL_DRIFT = 0`).
-#[allow(dead_code, reason = "calibrated 1.42x production entrypoint ready for quick_access.rs hookup")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_calibrated_qam_layout(
     screen: Rect,
@@ -54,12 +58,13 @@ pub(crate) fn compute_calibrated_qam_layout(
     is_ingame_drawer: bool,
 ) -> (QamLayout, f32) {
     // Launcher callers pass `drawer_screen` which already excludes the global
-    // footer bar (~40 CSS px). Reconstruct the full-viewport height when
-    // deriving the `1.42×` reference unit so launcher and in-game share one scale.
+    // footer bar (40..41.5 CSS px). Reconstruct the full-viewport height when
+    // deriving the `1.42×` reference unit so launcher and in-game share one scale
+    // (`760.56 - 41.5 = 719.06` yields exact `1.42x` for both 40 and 41.5 CSS footers).
     let full_for_scale = if is_ingame_drawer || !primitives::rect_is_finite(screen) {
         screen
     } else {
-        let full_h = screen.height() * (760.56 / 720.56);
+        let full_h = screen.height() * (760.56 / 719.06);
         Rect::from_min_size(screen.min, egui::vec2(screen.width(), full_h))
     };
     let cal_scale = super::panel_paint::qam_calibrated_scale(
@@ -103,7 +108,6 @@ pub(crate) fn compute_calibrated_qam_layout(
 
 /// Compute vertically centered `64 CSS px` (`91px` @ 1.42×) rail slots using the shared
 /// [`super::panel_paint::compute_rail_slots`] geometry (works for both 6 stock and 7 tabs).
-#[allow(dead_code, reason = "calibrated 1.42x rail slot helper ready for quick_access.rs hookup")]
 pub(crate) fn compute_calibrated_rail_slots<T: Copy>(
     rail_rect: Rect,
     tabs: &[T],
@@ -155,6 +159,7 @@ pub(crate) struct QamRailSlot<T> {
 /// `1` = flush). At every extent the drawer keeps the larger of its
 /// scale-aware logical width and the native horizontal floor. A narrow
 /// viewport caps the drawer at 90%, shrinking both panes proportionally.
+#[cfg(test)]
 pub(crate) fn compute_qam_layout(
     screen: Rect,
     scale: f32,
@@ -240,6 +245,7 @@ pub(crate) fn compute_qam_layout(
 /// `64px * scale` tall each, vertically centered with an optional bottom dock.
 /// Short viewports shrink the slots together so that they never overlap or
 /// escape the rail.
+#[cfg(test)]
 pub(crate) fn compute_qam_rail_slots<T: Copy>(
     rail_rect: Rect,
     tabs: &[T],
@@ -282,6 +288,7 @@ pub(crate) fn compute_qam_rail_slots<T: Copy>(
 
 /// Use the six measured Odin bands. A five-entry legacy slice reserves the
 /// Media band; the full route fills it without moving Help or the Decky dock.
+#[cfg(test)]
 pub(crate) fn compute_native_qam_stock_slots<T: Copy>(
     rail_rect: Rect,
     tabs: &[T],
@@ -331,6 +338,7 @@ pub(crate) fn compute_native_qam_stock_slots<T: Copy>(
     slots
 }
 
+#[cfg(test)]
 fn six_band_stack(start: f32, end: f32, center: f32, preferred: f32) -> (f32, f32) {
     let h = preferred.min((end - start).max(0.0) / 6.0);
     let top = (center - 3.0*h).clamp(start, (end - 6.0*h).max(start));
