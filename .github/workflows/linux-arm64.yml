@@ -633,7 +633,8 @@ jobs:
             n0708_one_preview_keeps_first_rejection_and_next_explicit_quote_is_fresh \
             n0708_session_is_retried_before_quote_and_stale_result_cannot_clear_newer_web \
             n0708_listing_fallback_requires_complete_benign_absence \
-            pics::tests::artwork_language_changes pics::tests::artwork_image2x_stays pics::tests::artwork_raster_variants pics::tests::legacy_art_without_language)
+            pics::tests::artwork_language_changes pics::tests::artwork_image2x_stays pics::tests::artwork_raster_variants pics::tests::legacy_art_without_language \
+            pics::cache_tests:: session::pics_refresh_tests::)
           checked net -p net --lib -- connection::tests::cm_stages_
           for pkg in local client depot; do
             checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"
