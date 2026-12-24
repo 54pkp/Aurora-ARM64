@@ -640,12 +640,13 @@ impl FixtureSet {
             // The exact capture grid pins TUNIC as its focus. Derive the
             // material from that same verified capsule, after fixed slots,
             // never from a screenshot, another title, or runtime state.
-            let (capsule, glow) = crate::library_capture::focus_surfaces(&art[LIBRARY_FIRST_INDEX]);
-            let capsule_index = art.len();
-            art.extend([capsule, glow]);
-            presentation.library_focus_art = Some(crate::library_capture::FocusArt {
-                capsule: capsule_index, glow: capsule_index + 1,
-            });
+            if let Some((capsule, glow)) = crate::library_capture::focus_surfaces(&art[LIBRARY_FIRST_INDEX]) {
+                let capsule_index = art.len();
+                art.extend([capsule, glow]);
+                presentation.library_focus_art = Some(crate::library_capture::FocusArt {
+                    capsule: capsule_index, glow: capsule_index + 1,
+                });
+            }
         }
 
         let (font_path, index) = if entries.contains_key("fonts/NotoSansCJK-Regular.ttc") {

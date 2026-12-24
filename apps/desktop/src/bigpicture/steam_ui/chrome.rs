@@ -890,8 +890,11 @@ pub(crate) fn draw_footer_items(
     );
     let p = ui.painter().with_clip_rect(screen);
     let home = use_home_chrome(bp, high_contrast);
+    let library_material = (odin == Some(PageChrome::Library) && !opaque
+        && bp.steam_library_tab == super::library::LibraryTab::Installed && !bp.library_search_open)
+        .then_some(super::library_backplate_paint::paint_live_library_footer_glass as fn(&Painter, Rect));
     let hit_rects = if home || odin.is_some() {
-        paint_footer_chrome_for_home(&p, bar_rect, &prompts, family, s, opaque, home, odin)
+        paint_footer_chrome_with_material(&p, bar_rect, &prompts, family, s, opaque, home, odin, library_material)
     } else {
         paint_footer_chrome(&p, bar_rect, &prompts, family, s, opaque)
     };

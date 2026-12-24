@@ -47,6 +47,8 @@ use super::super::screens::library_search::LibrarySortMode;
 use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
 use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
 use super::chrome;
+use super::glyphs::SteamGlyph;
+use super::library_backplate_paint as gallery_paint;
 use super::primitives::{self, SpButtonKind, SpCapsuleStyle, SpTabItem};
 
 // Reference: the 1280x800 Valve software-library (EN/ZH) and verified-library images.
@@ -520,7 +522,7 @@ fn dsh44_installed_recent_css(view: Rect, cols: usize, model: &LibraryModel) -> 
     (cols == 6 && model.active_tab == LibraryTab::Installed
         && show_recent_gallery(model) && gap15::candidate(model)
         && primitives::rect_is_finite(view) && view.width() > 0.0)
-        .then(|| view.width() / 1353.5)
+        .then(|| view.width() / gallery_paint::RECENT_REFERENCE_WIDTH)
 }
 
 fn shelf_metrics_for_model(view: Rect, scale: f32, model: &LibraryModel) -> LibraryGridMetrics {
@@ -531,11 +533,8 @@ fn shelf_metrics_for_model(view: Rect, scale: f32, model: &LibraryModel) -> Libr
     // 1353.5-wide content; x=46..1135.5, 172x258 cards, 300px row pitch.
     // Use the fractions in native logical points, not the PNG's DPR or the
     // focused card's transformed size. Preserve real reflow at other zooms.
-    m.gutter = 46.0 * css;
-    m.gap = 45.9 * css;
-    m.card_w = (view.width() - 2.0 * m.gutter - 5.0 * m.gap) / 6.0;
-    m.card_h = m.card_w / SpMetrics::CAPSULE_PORTRAIT_ASPECT;
-    m.row_gap = 42.0 * css;
+    let (gutter, gap, card, row_gap) = gallery_paint::recent_grid_metrics(css);
+    (m.gutter, m.gap, m.card_w, m.card_h, m.row_gap) = (gutter, gap, card.x, card.y, row_gap);
     m
 }
 
@@ -918,6 +917,8 @@ fn draw_inner(
     }
 
     let shelf = input.layout_shelf(model).map(|scene| scene.grid);
+    let measured = shelf.and_then(|g| g.installed_recent_css)
+        .filter(|_| input.gallery_contrast == Some(false) && !high_contrast);
     let pinned_unit = input.strip_unit.or(shelf.map(|g| g.u));
     let metrics = if let Some(g) = shelf {
         LibraryGridMetrics { gutter: g.edge, cols: compute_library_grid_metrics(view,s).cols, gap: g.gap, row_gap: g.row_gap,
@@ -941,7 +942,12 @@ fn draw_inner(
     let tab_top = top;
     let tab_bar_full = Rect::from_min_size(pos2(view.left(), tab_top), vec2(view.width(), tab_bar_h));
     let (shown_tabs, body_clip) = super::gap14::strip(tab_bar_full, view, clip, pinned_unit);
-    paint_library_backplate(ui.painter(), view, shown_tabs, high_contrast, s);
+    if let Some(unit) = measured {
+        let full = ui.ctx().content_rect();
+        gallery_paint::paint_recent_backplate(ui.painter(), full, unit, true);
+    } else {
+        paint_library_backplate(ui.painter(), view, shown_tabs, high_contrast, s);
+    }
     if high_contrast && scroll_y > 4.0 * s {
         let p = ui.painter();
         let drop = Shadow {
@@ -964,16 +970,45 @@ fn draw_inner(
             unread_dot: false,
         })
         .collect();
-    if let Some(clicked_idx) = primitives::sp_library_tab_bar(
-        ui,
-        &mut bp.focus,
-        tab_bar_inner,
-        clip,
-        &tab_items,
-        active_tab_idx,
-        input.glyph_family,
-        s,
-    ) && let Some(&chosen) = visible_tabs.get(clicked_idx)
+    // The measured rail needs the actual seven slots in source order.
+    // Missing/extra live categories reflow through the ordinary painter.
+    // Great On Deck retains the real model's label/count; it is not SteamOS compatibility.
+    let measured_rail = measured.filter(|_| visible_tabs.as_slice() == [
+        LibraryTab::GreatOnDeck, LibraryTab::AllGames, LibraryTab::Installed,
+        LibraryTab::Favorites, LibraryTab::Collections, LibraryTab::NonSteam, LibraryTab::Soundtracks,
+    ]).and_then(|unit| {
+        let tabs = std::array::from_fn(|i| gallery_paint::RailTab {
+            label: tab_items[i].label, count: tab_items[i].count,
+        });
+        // Keep dynamic translations and large counts legible. Do not hide
+        // a category or truncate its account-derived count to fit the sample.
+        gallery_paint::recent_rail_fits(ui.painter(), unit, &tabs).then_some((unit, tabs))
+    });
+    let clicked = if let Some((unit, tabs)) = measured_rail {
+        let mut activated = None;
+        let family = input.glyph_family;
+        let origin = pos2(view.left(), shown_tabs.top() - 40.0 * unit);
+        gallery_paint::paint_recent_rail(
+            ui.painter(), origin, unit, tabs, active_tab_idx, family,
+            [SteamGlyph::from_press(Press::Lb, family), SteamGlyph::from_press(Press::Rb, family)],
+            |idx, rect| {
+                let hit = bp.focus.item(ui, tab_items[idx].id, rect, clip, Place::Page);
+                if hit.activated { activated = Some(idx); }
+                if let Some(resp) = hit.response {
+                    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
+                if hit.focused { bp.focus.hide_ring(); }
+                hit.focused
+            },
+        );
+        activated
+    } else {
+        primitives::sp_library_tab_bar(
+            ui, &mut bp.focus, tab_bar_inner, clip, &tab_items,
+            active_tab_idx, input.glyph_family, s,
+        )
+    };
+    if let Some(clicked_idx) = clicked && let Some(&chosen) = visible_tabs.get(clicked_idx)
         && chosen != model.active_tab
         && action.is_none()
     {
@@ -1652,6 +1687,8 @@ fn draw_capsule_grid(
     let row_h = card_size.y + metrics.row_gap;
     let reference = input.layout_shelf(model);
     let shelf_recent = reference.is_some() && effective_sort(model.sort_mode) == LibrarySortMode::Recent;
+    let measured = reference.and_then(|scene| scene.grid.installed_recent_css)
+        .filter(|_| input.gallery_contrast == Some(false));
     let recent_now = input.wall_unix.filter(|_| show_recent_gallery(model) || shelf_recent);
     let today = recent_now.and_then(local_recent_day);
     let date_h = recent_date_strip_height(metrics.card_w, metrics.row_gap);
@@ -1689,7 +1726,15 @@ fn draw_capsule_grid(
                 if scene.grid.album && i == 0 {
                     paint_soundtrack_heading(ui.painter(), band, Some(&label), contrast, s);
                 } else {
-                    paint_library_section_header(ui.painter(), band, &label, contrast, s, None);
+                    if let Some(unit) = measured.filter(|&unit| key == gap15::Section::Recent && !contrast
+                        && gallery_paint::recent_heading_fits(ui.painter(), unit, &label))
+                    {
+                        // Keep this real shelf heading's y anchor when scrolling.
+                        gallery_paint::paint_recent_heading(ui.painter(),
+                            pos2(input.view.left(), cy - (112.0 + 9.25) * unit), unit, &label);
+                    } else {
+                        paint_library_section_header(ui.painter(), band, &label, contrast, s, None);
+                    }
                 }
             }
         }
@@ -1724,7 +1769,9 @@ fn draw_capsule_grid(
     let card = |index: usize| {
         let (col, y) = shelves.as_ref().map_or((index % cols, (index / cols) as f32 * row_h),
             |p| (p.cells()[index].col, p.cells()[index].y));
-        Rect::from_min_size(pos2(left + col as f32 * (card_size.x + gap), top + y), card_size)
+        let x = measured.map_or(col as f32 * (card_size.x + gap),
+            |unit| gallery_paint::recent_column_offset(col, unit));
+        Rect::from_min_size(pos2(left + x, top + y), card_size)
     };
     let tile = |index: usize| recent_tile_target(card(index), date_h, timestamp(index).is_some());
     // Exactly the inputs the host will consume after painting: never replace
@@ -1817,6 +1864,18 @@ fn draw_capsule_grid(
     let gap5_idle = quiet_portrait_edge && ui.is_enabled() && (reference.is_some()
         || (model.active_tab == LibraryTab::AllGames && cols == 6
             && super::gap5_picker::unit(bp,ui,ui.ctx().content_rect(),s).is_some()));
+    // Draw the focused portrait's material behind all cards. At most one
+    // private cache job is outstanding; missing/unsafe assets keep old paint.
+    let material = measured.zip(focused).and_then(|(unit, (_, index))| {
+        let entry = visible_cells.iter().find(|(i, _, hit)| *i == index && hit.focused)?;
+        let resting = entry.1;
+        let settled = input.reduced_motion || input.now - bp.focus.changed_at >= 0.55;
+        if !settled || !resting.intersects(clip) { return None; }
+        let game = &model.games[index];
+        let (capsule, glow) = recent_focus_textures(ui, input.game_art?, game.app_id, resting)?;
+        gallery_paint::paint_focus_glow(ui.painter(), resting, unit, glow.id());
+        Some((index, unit, capsule))
+    });
     // Pass 1: Paint ALL unfocused `2:3` capsules first.
     let mut focused_entry: Option<usize> = None;
     for (entry_idx, &(item_idx, rect, ref hit)) in visible_cells.iter().enumerate() {
@@ -1843,8 +1902,13 @@ fn draw_capsule_grid(
         if spread == 0.0 {
             paint_capsule_vector_badges(ui.painter(), shown, item, s);
             if let Some(unix) = timestamp(item_idx) {
-                paint_recent_date_strip(ui.painter(), shown, date_h, unix, today, false, s,
-                    reference.is_some() && quiet_portrait_edge && ui.is_enabled());
+                if let Some(unit) = measured {
+                    let date = format_recent_card_date(unix, today);
+                    gallery_paint::paint_recent_date_strip(ui.painter(), shown, false, unit, Some(&date));
+                } else {
+                    paint_recent_date_strip(ui.painter(), shown, date_h, unix, today, false, s,
+                        reference.is_some() && quiet_portrait_edge && ui.is_enabled());
+                }
             }
         }
     }
@@ -1863,31 +1927,48 @@ fn draw_capsule_grid(
             inside_pixel_cover_input(rect, clip, hit.glow,
                 paint::is_reduced_motion_ctx(ui.ctx()), ui.pixels_per_point())
         } else { rect };
-        let shown = paint_shelf_or_capsule(
-            input.shelf, input.game_art, ui, rect, item, hit,
-            LibraryPosterPaint {
-                spread, quiet_portrait_edge: quiet_portrait_edge && !item.soundtrack, dimmed_sort_backdrop,
-            },
-            SpCapsuleStyle {
-                glow_alpha: if spread > 0.0 { 0.0 } else { 0.35 },
-                sheen_e: if spread > 0.0 { 1.0 } else { sheen_e },
-                ring_sample: None,
-            },
-            s, false,
-        );
+        let ready_material = material.as_ref().filter(|(i, _, _)| *i == item_idx && spread == 0.0);
+        let shown = if let Some((_, _, capsule)) = ready_material {
+            let shown = primitives::sp_capsule_card_rect(rect, hit.glow, paint::is_reduced_motion_ctx(ui.ctx()));
+            let shown = egui::emath::GuiRounding::round_to_pixels(shown, ui.pixels_per_point());
+            gallery_paint::paint_recent_card_art(ui.painter(), shown, capsule.id(), capsule.size(), true);
+            shown
+        } else {
+            paint_shelf_or_capsule(
+                input.shelf, input.game_art, ui, rect, item, hit,
+                LibraryPosterPaint {
+                    spread, quiet_portrait_edge: quiet_portrait_edge && !item.soundtrack, dimmed_sort_backdrop,
+                },
+                SpCapsuleStyle {
+                    glow_alpha: if spread > 0.0 { 0.0 } else { 0.35 },
+                    sheen_e: if spread > 0.0 { 1.0 } else { sheen_e },
+                    ring_sample: None,
+                },
+                s, false,
+            )
+        };
         if spread == 0.0 {
             paint_capsule_vector_badges(ui.painter(), shown, item, s);
             if let Some(unix) = timestamp(item_idx) {
                 let focus_date_h = date_h * (shown.width() / card_size.x);
-                paint_recent_date_strip(ui.painter(), shown, focus_date_h, unix, today, true, s,
-                    reference.is_some() && quiet_portrait_edge && ui.is_enabled());
+                if let Some(unit) = measured {
+                    let date = format_recent_card_date(unix, today);
+                    gallery_paint::paint_recent_date_strip(ui.painter(), shown, true, unit, Some(&date));
+                } else {
+                    paint_recent_date_strip(ui.painter(), shown, focus_date_h, unix, today, true, s,
+                        reference.is_some() && quiet_portrait_edge && ui.is_enabled());
+                }
             }
             // Registration includes the clickable caption. Decoration is strictly inside
             // the *painted* cover for every column, even when a newly focused card zooms.
             // Match `egui::Image::paint_at`'s pixel rounding so the rim sits on all four art edges.
             let painted = egui::emath::GuiRounding::round_to_pixels(shown, ui.pixels_per_point());
-            paint_cover_focus(ui.painter(), painted, clip, s,
-                input.gallery_contrast.unwrap_or_else(|| is_high_contrast_ctx(ui.ctx())));
+            if let Some((_, unit, _)) = ready_material {
+                gallery_paint::paint_recent_focus_rim(ui.painter(), painted, *unit);
+            } else {
+                paint_cover_focus(ui.painter(), painted, clip, s,
+                    input.gallery_contrast.unwrap_or_else(|| is_high_contrast_ctx(ui.ctx())));
+            }
             bp.focus.hide_ring();
         } else {
             // The still-focused grid item is obscured, not reassigned.
@@ -2069,6 +2150,64 @@ fn paint_recent_date_strip(
     let galley = p.layout_job(job);
     let top_left = Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min;
     p.galley(top_left, galley, color);
+}
+
+/// Read only the already-resolved local portrait for this active owner/app.
+/// No independent remote probing, placeholder coloring or cross-account cache.
+fn recent_focus_textures(
+    ui: &Ui,
+    art: gap15::PortraitArt<'_>,
+    app: AppId,
+    rect: Rect,
+) -> Option<(egui::TextureHandle, egui::TextureHandle)> {
+    use std::sync::Arc;
+    let (root, runtime, owner) = art;
+    if owner == 0 || app == 0 || !root.is_absolute() { return None; }
+    let urls = gap15::portrait_urls(ui, Some(art), app, rect);
+    let uri = urls.first()?.as_str();
+    // Only the earlier account-scoped resolver's validated file may supply
+    // the material. The ordinary CDN fallback retains its existing path.
+    if !uri.starts_with("file://") { return None; }
+    let ctx = ui.ctx();
+    let egui::load::ImagePoll::Ready { image } = ctx.try_load_image(uri, Default::default()).ok()?
+        else { return None; };
+    if image.size[0] >= image.size[1] || image.pixels.len() > 4_000_000 { return None; }
+
+    type Handles = (egui::TextureHandle, egui::TextureHandle);
+    type Cached = (Id, Arc<egui::ColorImage>, Option<Handles>);
+    let slot = Id::new("steam-library-recent-focus-portrait");
+    let key = Id::new((root, owner, app, uri));
+    if let Some((_, _, handles)) = ctx.data(|d| d.get_temp::<Cached>(slot))
+        .filter(|(saved, source, _)| *saved == key && Arc::ptr_eq(source, &image))
+    {
+        return handles;
+    }
+
+    let worker = ctx.data_mut(|d| {
+        d.get_temp_mut_or_insert_with(Id::new("steam-library-recent-focus-worker"), || {
+            Arc::new(tokio::sync::Semaphore::new(1))
+        }).clone()
+    });
+    let permit = worker.try_acquire_owned().ok()?;
+    ctx.data_mut(|d| d.insert_temp::<Cached>(slot, (key, image.clone(), None)));
+    let ctx = ctx.clone();
+    runtime.spawn_blocking(move || {
+        let painted = gallery_paint::focus_surfaces(image.size, &image.pixels)
+            .map(|(capsule, glow)| (
+                ctx.load_texture("library-focus-capsule", capsule, egui::TextureOptions::LINEAR),
+                ctx.load_texture("library-focus-glow", glow, egui::TextureOptions::LINEAR),
+            ));
+        ctx.data_mut(|d| {
+            if d.get_temp::<Cached>(slot).is_some_and(|(saved, source, _)| {
+                saved == key && Arc::ptr_eq(&source, &image)
+            }) {
+                d.insert_temp::<Cached>(slot, (key, image, painted));
+            }
+        });
+        drop(permit);
+        ctx.request_repaint();
+    });
+    None
 }
 
 struct LibraryPosterPaint {

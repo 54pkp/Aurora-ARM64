@@ -1,12 +1,11 @@
 //! Offline Installed/Recent capture state. No live account or clock access.
 use crate::{
     CaptureCanvas, FixtureTexture, atlas::TexturePixels,
-    scene::{GlyphFamily, GlyphStyle, SteamGlyph, paint_glyph, snapshot_scale},
-    steam_skin::SpPalette,
+    scene::{GlyphFamily, SteamGlyph, library_backplate_paint as gallery, snapshot_scale},
 };
-use egui::{Align2, Color32, FontFamily, FontId, Mesh, Painter, Rect, text::{LayoutJob, TextFormat}, vec2};
+use egui::{Painter, Rect};
 #[cfg(test)]
-use egui::pos2;
+use egui::{Color32, pos2, vec2};
 use i18n::{Lang, tr_for_language};
 use serde::Deserialize;
 use std::error::Error;
@@ -57,24 +56,6 @@ impl Category {
         }).into()
     }
 }
-// Capture DOM geometry, not measured from image-diff fitting. Count slots stay
-// reserved even when their values were not staged.
-const TAB_RECT: [[f32; 4]; 7] = [
-    [275.,52.,163.5,34.], [440.5,52.,130.,34.], [572.5,52.,100.5,34.],
-    [675.,52.,88.5,34.], [765.5,52.,81.5,34.], [849.,52.,114.5,34.],
-    [965.5,52.,113.5,34.],
-];
-const LABEL_RECT: [[f32; 4]; 7] = [
-    [291.,60.,90.,18.5], [456.5,60.,50.,18.5], [588.5,60.,37.5,18.5],
-    [691.,60.,25.,18.5], [781.5,60.,25.,18.5], [865.,60.,59.5,18.5],
-    [981.5,60.,50.,18.5],
-];
-const COUNT_RECT: [[f32; 4]; 7] = [
-    [388.5,60.5,33.5,17.], [514.5,60.5,40.,17.], [634.,60.5,23.,17.],
-    [724.,60.5,23.5,17.], [814.5,60.5,16.5,17.], [933.,60.5,15.,17.],
-    [1039.5,60.5,24.,17.],
-];
-
 pub(crate) fn matches_grid(locale: &str, appids: &[u32; 12]) -> bool {
     locale == "zh-CN" && *appids == GRID
 }
@@ -151,10 +132,8 @@ enum Badge {
 // The left white SVG matches public generic FullController, not a controller
 // model or live input state; static candidates and the isolated captured glyph
 // were compared at the same DPR/coverage (full .8225, next best .6223).
-const STEAMOS_COMPAT_COLOR: Color32 = Color32::from_rgb(25, 159, 255);
 const CAPTURED_RIGHT_BADGE: Badge = Badge::SteamOsCompatible;
 const CAPTURED_LEFT_BADGE: Badge = Badge::ControllerFull;
-const CONTROLLER_FULL_COLOR: Color32 = Color32::from_rgb(220, 222, 223);
 const CAPTURED_BADGES: [Option<Badge>; 2] = [Some(CAPTURED_LEFT_BADGE), Some(CAPTURED_RIGHT_BADGE)];
 
 #[derive(Deserialize)]
@@ -223,87 +202,33 @@ impl LibraryCapture {
     }
 }
 
-fn rect(screen: Rect, s: f32, [x,y,w,h]: [f32;4]) -> Rect {
-    Rect::from_min_size(screen.min + vec2(x*s,y*s),vec2(w*s,h*s))
-}
-
-fn capture_count(count: u32) -> String {
-    // The seven observed SteamUI cells use ungrouped decimal, not a
-    // hard-coded library inventory or formatting borrowed from another page.
-    count.to_string()
-}
-
-fn paint_tracked_text(p: &Painter, bounds: Rect, label: &str, font: FontId, tracking: f32, ink: Color32) {
-    let mut job = LayoutJob::default();
-    job.append(label, 0., TextFormat { font_id: font, color: ink,
-        extra_letter_spacing: tracking, ..Default::default() });
-    let galley = p.layout_job(job);
-    let origin = Align2::LEFT_CENTER.anchor_size(bounds.left_center(), galley.size()).min;
-    p.with_clip_rect(bounds.intersect(p.clip_rect())).galley(origin, galley, ink);
-}
-
-fn recent_rule_rect(screen: Rect, s: f32) -> Rect {
-    // AppGridSectionHeader is [12,102,1329.5,38.5], label [38,112,28,18.5].
-    // Public CSS Rule: margin-inline-start 10px, flex-grow 1, height 1px,
-    // align-self center. Captured rule is visible at physical rows 171-172.
-    rect(screen, s, [76., 120.75, 1265.5, 1.])
-}
-
-fn recent_rule_mesh(bounds: Rect) -> Mesh {
-    let mut mesh = Mesh::default();
-    let start = Color32::from_rgba_unmultiplied(126, 102, 102, 51);
-    mesh.colored_vertex(bounds.left_top(), start);
-    mesh.colored_vertex(bounds.right_top(), Color32::TRANSPARENT);
-    mesh.colored_vertex(bounds.right_bottom(), Color32::TRANSPARENT);
-    mesh.colored_vertex(bounds.left_bottom(), start);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    mesh
-}
 
 pub(crate) fn paint_rail(p: &Painter, screen: Rect, canvas: CaptureCanvas, lang: Lang, state: LibraryCapture) {
     let s = snapshot_scale(canvas);
-    let bold = FontId::new(12. * s, FontFamily::Name("bold".into()));
-    // F6/F7 and absolute flanks are observed in this capture, not Q/E.
-    for (bounds,key) in [([38.,58.5,27.,20.5],"F6"),([1289.5,58.5,26.,20.5],"F7")] {
-        paint_glyph(p,rect(screen,s,bounds),SteamGlyph::KeyCap(key),GlyphFamily::Keyboard,GlyphStyle::FooterLight,s);
-    }
-    for (i,category) in TABS.into_iter().enumerate() {
-        let pill = rect(screen,s,TAB_RECT[i]);
-        if i == 2 {
-            p.rect_filled(pill, (pill.height()/2.).round() as u8, SpPalette::SURFACE_TRANSLUCENT_15);
-        }
-        let label = rect(screen,s,LABEL_RECT[i]);
-        let ink = if i == 2 { Color32::WHITE } else { Color32::from_rgb(220,222,223) };
-        // The source applies uppercase and .5 CSS px tracking to tab text.
-        // Semantic labels above are preserved before CSS casing is applied.
-        paint_tracked_text(&p.with_clip_rect(pill.intersect(p.clip_rect())), label,
-            &category.label(lang).to_uppercase(), bold.clone(), 0.5 * s, ink);
-        if let Some(count) = state.counts[i] {
-            let slot = rect(screen,s,COUNT_RECT[i]);
-            paint_tracked_text(&p.with_clip_rect(pill.intersect(p.clip_rect())), slot,
-                &capture_count(count), bold.clone(), 0.5 * s, Color32::from_rgb(139,146,154));
-        }
-    }
-    let recent = rect(screen,s,[38.,112.,28.,18.5]);
-    paint_tracked_text(p, recent, &tr_for_language(lang, "Recent").to_uppercase(),
-        FontId::proportional(12. * s), 2. * s, Color32::from_white_alpha(153));
-    p.add(recent_rule_mesh(recent_rule_rect(screen, s)));
+    let labels = TABS.map(|category| category.label(lang));
+    let tabs = std::array::from_fn(|i| gallery::RailTab {
+        label: &labels[i], count: state.counts[i].map(|count| count as usize),
+    });
+    gallery::paint_recent_rail(
+        p, screen.min, s, tabs, 2, GlyphFamily::Keyboard,
+        [SteamGlyph::KeyCap("F6"), SteamGlyph::KeyCap("F7")], |_, _| false,
+    );
+    gallery::paint_recent_heading(p, screen.min, s, tr_for_language(lang, "Recent"));
 }
 
-pub(crate) fn date_label(index: usize, lang: Lang, state: LibraryCapture) -> Option<String> {
-    state.recent_dates.get(index).copied().flatten().map(|date| date.label(lang))
-}
+impl LibraryCapture {
+    pub(crate) fn date_label(self, index: usize, lang: Lang) -> Option<String> {
+        self.recent_dates.get(index).copied().flatten().map(|date| date.label(lang))
+    }
 
-pub(crate) fn paint_corner_count(
-    p: &Painter, card: Rect, index: usize, s: f32, state: LibraryCapture,
-) {
-    let Some(count) = state.corner_badge_counts.get(index).copied().flatten() else { return };
-    let center = card.left_bottom() + vec2((4.0 + 11.75) * s, -(4.0 + 11.75) * s);
-    let ink = Color32::from_rgb(220, 222, 223);
-    let p = p.with_clip_rect(card.intersect(p.clip_rect()));
-    p.circle(center, 11.75 * s, Color32::from_black_alpha(77), egui::Stroke::new(0.704225 * s, ink));
-    p.text(center, Align2::CENTER_CENTER, count.to_string(), FontId::proportional(14.0 * s), ink);
+    pub(crate) fn corner_count(self, index: usize) -> Option<u8> {
+        self.corner_badge_counts.get(index).copied().flatten()
+    }
+
+    pub(crate) fn badges(self) -> (bool, bool) {
+        (self.focused_badges[0] == Some(CAPTURED_LEFT_BADGE),
+         self.focused_badges[1] == Some(CAPTURED_RIGHT_BADGE))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -312,270 +237,24 @@ pub(crate) struct FocusArt {
     pub(crate) glow: usize,
 }
 
-// The stock Library focus sheen settles on the white 20% stop at opacity .8.
-// Overlay with white is min(2C, 1), not a flat tint or extra artwork.
-fn settled_sheen(p: Color32) -> Color32 {
-    let alpha = f64::from(p.a());
-    let lift = |v: u8| {
-        let v = f64::from(v);
-        (0.84 * v + 0.16 * (v * 2.0).min(alpha)).round() as u8
-    };
-    Color32::from_rgba_premultiplied(lift(p.r()), lift(p.g()), lift(p.b()), p.a())
-}
 
-const GLOW_BLUR_CSS: f32 = 50.0;
-const GLOW_SAMPLE_CSS: f32 = 4.0;
-const GLOW_PADDING_CSS: f32 = 3.0 * GLOW_BLUR_CSS;
-
-pub(crate) fn focus_glow_rect(resting_card: Rect, s: f32) -> Rect {
-    // CSS translateY(20%) scale(.8) transforms the resting portrait as a unit.
-    Rect::from_center_size(
-        resting_card.center() + vec2(0.0, 0.2 * resting_card.height()),
-        resting_card.size() * 0.8,
-    ).expand(GLOW_PADDING_CSS * s)
-}
-
-fn separable_glow(source: &TexturePixels) -> TexturePixels {
-    // One low-frequency premultiplied material sample per 4 CSS px.
-    // The input's 2:3 aspect is retained; no reference or output frame pixels.
-    const ART_W: usize = 34;
-    const ART_H: usize = 52;
-    const PAD: usize = 38;
-    const W: usize = ART_W + 2 * PAD;
-    const H: usize = ART_H + 2 * PAD;
-    let mut src = vec![[0.0; 4]; W * H];
-    for y in 0..ART_H {
-        for x in 0..ART_W {
-            let u = (x as f32 + 0.5) / ART_W as f32;
-            let v = (y as f32 + 0.5) / ART_H as f32;
-            let c = source.sample(egui::pos2(u, v));
-            // CSS saturate(3) then brightness(2). Premultiplied channels keep
-            // the color kernel and coverage consistent at the image boundary.
-            let luma = 0.213 * c[0] + 0.715 * c[1] + 0.072 * c[2];
-            src[(y + PAD) * W + x + PAD] = [
-                (2.0 * (luma + 3.0 * (c[0] - luma))).clamp(0.0, c[3]),
-                (2.0 * (luma + 3.0 * (c[1] - luma))).clamp(0.0, c[3]),
-                (2.0 * (luma + 3.0 * (c[2] - luma))).clamp(0.0, c[3]),
-                c[3],
-            ];
-        }
-    }
-    let sigma = f64::from(GLOW_BLUR_CSS / GLOW_SAMPLE_CSS);
-    let radius = (3.0 * sigma).ceil() as isize;
-    let mut weights: Vec<_> = (-radius..=radius)
-        .map(|i| (-0.5 * (i as f64 / sigma).powi(2)).exp()).collect();
-    let total: f64 = weights.iter().sum();
-    weights.iter_mut().for_each(|n| *n /= total);
-    let pass = |input: &[[f64; 4]], x_axis| {
-        let mut output = vec![[0.0; 4]; W * H];
-        for y in 0..H {
-            for x in 0..W {
-                for (k, weight) in weights.iter().enumerate() {
-                    let offset = k as isize - radius;
-                    let (sx, sy) = if x_axis {
-                        (x as isize + offset, y as isize)
-                    } else {
-                        (x as isize, y as isize + offset)
-                    };
-                    if sx >= 0 && sy >= 0 && sx < W as isize && sy < H as isize {
-                        let pixel = input[sy as usize * W + sx as usize];
-                        for (out, value) in output[y * W + x].iter_mut().zip(pixel) {
-                            *out += value * weight;
-                        }
-                    }
-                }
-            }
-        }
-        output
-    };
-    let pixels = pass(&pass(&src, true), false).into_iter().map(|px| {
-        let [r, g, b, a] = px.map(|v| v.round().clamp(0.0, 255.0) as u8);
-        Color32::from_rgba_premultiplied(r.min(a), g.min(a), b.min(a), a)
-    }).collect();
-    TexturePixels { size: [W, H], pixels }
-}
-
-pub(crate) fn focus_surfaces(original: &FixtureTexture) -> (FixtureTexture, FixtureTexture) {
+pub(crate) fn focus_surfaces(original: &FixtureTexture) -> Option<(FixtureTexture, FixtureTexture)> {
     let source = &original.0;
-    let capsule = FixtureTexture(TexturePixels {
-        size: source.size,
-        pixels: source.pixels.iter().copied().map(settled_sheen).collect(),
+    let (capsule, glow) = gallery::focus_surfaces(source.size, &source.pixels)?;
+    let texture = |image: egui::ColorImage| FixtureTexture(TexturePixels {
+        size: image.size, pixels: image.pixels,
     });
-    (capsule, FixtureTexture(separable_glow(source)))
-}
-
-// Owns no code pointer, data source, or I/O, just a sealed layer marker.
-pub(crate) struct FooterBackdrop;
-
-pub(crate) fn blur_footer_band(frame: &mut [u8], clip: Rect, dpr: f32) {
-    use crate::{HEIGHT, WIDTH};
-    // CSS backdrop-filter: blur(100px) in the same physical viewport.
-    // The effect is low-pass only, so box-sample the already-painted scene
-    // at 8 CSS px, convolve with a normalized separable Gaussian, and
-    // interpolate only pixels owned by the footer. Content/glyphs after
-    // this marker are composited normally, never fed back into the blur.
-    let step = (8.0 * dpr).round().max(1.0) as usize;
-    let dw = WIDTH.div_ceil(step);
-    let dh = HEIGHT.div_ceil(step);
-    let mut source = vec![[0.0_f32; 3]; dw * dh];
-    for by in 0..dh {
-        for bx in 0..dw {
-            let (x0, y0) = (bx * step, by * step);
-            let (x1, y1) = ((x0 + step).min(WIDTH), (y0 + step).min(HEIGHT));
-            let mut rgb = [0_u32; 3];
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let at = (y * WIDTH + x) * 4;
-                    for (sum, value) in rgb.iter_mut().zip(&frame[at..at + 3]) {
-                        *sum += u32::from(*value);
-                    }
-                }
-            }
-            source[by * dw + bx] = rgb.map(|v| v as f32 / ((x1 - x0) * (y1 - y0)) as f32);
-        }
-    }
-    let sigma = (100.0 * dpr / step as f32).clamp(1.0, 30.0);
-    let radius = (3.0 * sigma).ceil() as isize;
-    let mut weights: Vec<f32> = (-radius..=radius).map(|i| {
-        (-0.5 * (i as f32 / sigma).powi(2)).exp()
-    }).collect();
-    let sum: f32 = weights.iter().sum();
-    weights.iter_mut().for_each(|w| *w /= sum);
-    let pass = |input: &[[f32; 3]], horizontal: bool| {
-        let mut output = vec![[0.0; 3]; dw * dh];
-        for y in 0..dh {
-            for x in 0..dw {
-                for (k, w) in weights.iter().enumerate() {
-                    let off = k as isize - radius;
-                    let (sx, sy) = if horizontal {
-                        ((x as isize + off).clamp(0, dw as isize - 1) as usize, y)
-                    } else {
-                        (x, (y as isize + off).clamp(0, dh as isize - 1) as usize)
-                    };
-                    for (out, sample) in output[y * dw + x].iter_mut().zip(input[sy * dw + sx]) {
-                        *out += sample * w;
-                    }
-                }
-            }
-        }
-        output
-    };
-    let smooth = pass(&pass(&source, true), false);
-    let lo = |v: f32| (v - 0.5).ceil().max(0.0) as usize;
-    for y in lo(clip.top())..lo(clip.bottom()).min(HEIGHT) {
-        let v = ((y as f32 + 0.5) / step as f32 - 0.5).clamp(0.0, (dh - 1) as f32);
-        let (y0, y1) = (v.floor() as usize, (v.floor() as usize + 1).min(dh - 1));
-        let fy = v.fract();
-        for x in lo(clip.left())..lo(clip.right()).min(WIDTH) {
-            let u = ((x as f32 + 0.5) / step as f32 - 0.5).clamp(0.0, (dw - 1) as f32);
-            let (x0, x1) = (u.floor() as usize, (u.floor() as usize + 1).min(dw - 1));
-            let fx = u.fract();
-            let a = smooth[y0 * dw + x0];
-            let b = smooth[y0 * dw + x1];
-            let c = smooth[y1 * dw + x0];
-            let d = smooth[y1 * dw + x1];
-            let at = (y * WIDTH + x) * 4;
-            for chan in 0..3 {
-                let top = a[chan] * (1.0 - fx) + b[chan] * fx;
-                let bottom = c[chan] * (1.0 - fx) + d[chan] * fx;
-                frame[at + chan] = (top * (1.0 - fy) + bottom * fy).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-}
-
-fn focused_badge_shell(card: Rect, s: f32) -> Rect {
-    Rect::from_min_size(card.right_bottom() - vec2(58. * s, 30.5 * s), vec2(53.5 * s, 26.5 * s))
-}
-
-fn left_badge_rect(shell: Rect, s: f32) -> Rect {
-    Rect::from_min_size(shell.min + vec2(4.5 * s, 2. * s), vec2(24. * s, 22. * s))
-}
-
-fn right_badge_rect(shell: Rect, s: f32) -> Rect {
-    Rect::from_min_size(shell.min + vec2(30.5 * s, 2.5 * s), vec2(21. * s, 21. * s))
-}
-
-// SteamUI's compatible icon is a radius-9 circle with a transparent check
-// cutout in a 20x20 viewBox. Even-odd strips preserve that actual cutout over
-// the translucent badge shell instead of painting opaque check pixels.
-fn compatible_mesh(rect: Rect) -> Mesh {
-    const CHECK: [[f32; 2]; 6] = [
-        [8.33342, 11.9222], [14.4945, 5.76667], [16.4556, 7.72779],
-        [8.33342, 15.8556], [3.26675, 10.7833], [5.22786, 8.82223],
-    ];
-    let circle: Vec<[f32; 2]> = (0..64).map(|i| {
-        let a = i as f32 * std::f32::consts::TAU / 64.;
-        [10. + 9. * a.cos(), 10. + 9. * a.sin()]
-    }).collect();
-    let contours: [&[[f32; 2]]; 2] = [&circle, &CHECK];
-    even_odd_mesh(rect, 20., &contours, STEAMOS_COMPAT_COLOR)
-}
-
-fn controller_mesh(rect: Rect) -> Mesh {
-    // The captured SVG is 24x22 CSS and the real viewBox is square.
-    // Default SVG preserveAspectRatio xMidYMid meet keeps the source ratio.
-    let side = rect.width().min(rect.height());
-    let square = Rect::from_center_size(rect.center(), vec2(side, side));
-    even_odd_mesh(square, 36., crate::controller_full::CONTOURS, CONTROLLER_FULL_COLOR)
-}
-
-fn even_odd_mesh(rect: Rect, viewbox: f32, contours: &[&[[f32; 2]]], color: Color32) -> Mesh {
-    let mut levels: Vec<f32> = contours.iter().flat_map(|p| p.iter().map(|v| v[1])).collect();
-    levels.sort_by(f32::total_cmp);
-    levels.dedup_by(|a, b| (*a - *b).abs() < 0.0001);
-    let x_at = |edge: ([f32; 2], [f32; 2]), y: f32| {
-        let (a, b) = edge;
-        a[0] + (b[0] - a[0]) * ((y - a[1]) / (b[1] - a[1]))
-    };
-    let mut mesh = Mesh::default();
-    for interval in levels.windows(2) {
-        let (lo, hi) = (interval[0], interval[1]);
-        let mid = (lo + hi) * 0.5;
-        let mut crossing = Vec::new();
-        for contour in contours {
-            for i in 0..contour.len() {
-                let (a, b) = (contour[i], contour[(i + 1) % contour.len()]);
-                if mid > a[1].min(b[1]) && mid < a[1].max(b[1]) {
-                    crossing.push((a, b));
-                }
-            }
-        }
-        crossing.sort_by(|a, b| x_at(*a, mid).total_cmp(&x_at(*b, mid)));
-        for pair in crossing.chunks_exact(2) {
-            let base = mesh.vertices.len() as u32;
-            for (x, y) in [(x_at(pair[0], lo), lo), (x_at(pair[1], lo), lo),
-                (x_at(pair[1], hi), hi), (x_at(pair[0], hi), hi)] {
-                // SVG clips to its viewport. The captured controller contour
-                // overshoots the 36px viewBox (one flattened point is at
-                // x=36.2), so clamp after scanline evaluation rather than
-                // letting the mesh paint outside the scaled viewport.
-                let x = x.clamp(0., viewbox);
-                let y = y.clamp(0., viewbox);
-                mesh.colored_vertex(rect.min + vec2(x * rect.width() / viewbox, y * rect.height() / viewbox),
-                    color);
-            }
-            mesh.add_triangle(base, base + 1, base + 2);
-            mesh.add_triangle(base, base + 2, base + 3);
-        }
-    }
-    mesh
-}
-
-pub(crate) fn paint_focused_badges(p: &Painter, card: Rect, s: f32, state: LibraryCapture) {
-    let shell = focused_badge_shell(card, s);
-    p.rect_filled(shell, (shell.height() / 2.).round() as u8, Color32::from_black_alpha(179));
-    if state.focused_badges[0] == Some(CAPTURED_LEFT_BADGE) {
-        p.add(controller_mesh(left_badge_rect(shell, s)));
-    }
-    if state.focused_badges[1] == Some(CAPTURED_RIGHT_BADGE) {
-        p.add(compatible_mesh(right_badge_rect(shell, s)));
-    }
+    Some((texture(capsule), texture(glow)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gallery::{
+        COUNT_RECT, TAB_RECT, LABEL_RECT, compatible_mesh, controller_mesh, recent_rule_mesh,
+        recent_rule_rect, focused_badge_shell, left_badge_rect, right_badge_rect,
+        STEAMOS_COMPAT_COLOR, CONTROLLER_FULL_COLOR,
+    };
     fn sample() -> serde_json::Value {
         serde_json::json!({"schema_version":1, "sanitized":true, "locale":"zh-CN",
             "tab":"installed","sort":"recent","focused_appid":GRID[0],"grid_appids":GRID})
@@ -585,9 +264,9 @@ mod tests {
     }
     #[test]
     fn counts_are_ungrouped_and_corner_badges_require_sanitized_values() {
-        assert_eq!(capture_count(0), "0");
-        assert_eq!(capture_count(1050), "1050");
-        assert_eq!(capture_count(1_000_000), "1000000");
+        assert_eq!(gallery::count_label(0), "0");
+        assert_eq!(gallery::count_label(1050), "1050");
+        assert_eq!(gallery::count_label(1_000_000), "1000000");
         let mut v = sample();
         let absent = read(&v).unwrap();
         assert!(absent.counts.iter().all(Option::is_none));
@@ -605,7 +284,7 @@ mod tests {
     #[test]
     fn same_capsule_focus_material_preserves_premultiplied_coverage() {
         let art = FixtureTexture::synthetic();
-        let (focus, glow) = focus_surfaces(&art);
+        let (focus, glow) = focus_surfaces(&art).unwrap();
         assert_eq!(focus.0.size, art.0.size);
         for (focused, original) in focus.0.pixels.iter().zip(&art.0.pixels) {
             assert_eq!(focused.a(), original.a());
@@ -627,7 +306,7 @@ mod tests {
         }
         let footer = Rect::from_min_max(pos2(0.0, (HEIGHT - 60) as f32), pos2(WIDTH as f32, HEIGHT as f32));
         let before = frame[..(HEIGHT - 60) * WIDTH * 4].to_vec();
-        blur_footer_band(&mut frame, footer, 1.42);
+        gallery::blur_footer_band(&mut frame, [WIDTH, HEIGHT], footer, 1.42);
         assert_eq!(&frame[..before.len()], &before);
         let at = ((HEIGHT - 1) * WIDTH + midpoint) * 4;
         assert!((64..=192).contains(&frame[at]));
@@ -685,7 +364,7 @@ mod tests {
             "\u{6536}\u{85cf}", "\u{5408}\u{96c6}", "\u{975e} Steam", "\u{539f}\u{58f0}\u{97f3}\u{8f68}",
         ].map(str::to_owned));
         let screen = Rect::from_min_size(pos2(0.,0.), vec2(1353.5,761.5));
-        let rule = recent_rule_rect(screen, 1.);
+        let rule = recent_rule_rect(screen.min, 1.);
         assert_eq!(rule, Rect::from_min_size(pos2(76.,120.75),vec2(1265.5,1.)));
         let mesh = recent_rule_mesh(rule);
         assert!(mesh.is_valid());

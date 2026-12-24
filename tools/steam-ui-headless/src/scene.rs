@@ -19,7 +19,7 @@ pub(crate) mod detail_body_paint;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/home_hero_paint.rs"]
 mod home_hero_paint;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/library_backplate_paint.rs"]
-mod library_backplate_paint;
+pub(crate) mod library_backplate_paint;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/library_material_paint.rs"]
 mod library_material_paint;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/main_menu_row_paint.rs"]
@@ -328,7 +328,7 @@ impl Scene {
             // Home was controller-driven. Do not infer the input from output pixels.
             if let Some(legend) = legend.filter(|_| reference) {
                 if self == Self::LibraryChrome && library_capture.is_some() {
-                    paint_library_footer_glass(&p, bar);
+                    library_backplate_paint::paint_library_footer_glass(&p, bar, true);
                 } else {
                     if measured_home {
                         // Take the already-composited body only. Then apply the
@@ -869,42 +869,6 @@ const BOUND_LIBRARY_TABS: [&str; 7] = [
     "Soundtracks",
 ];
 
-fn bound_library_date_rect(card: Rect, focused: bool, unit: f32) -> Rect {
-    // Installed/Recent DOM: the resting face is flush with the cover;
-    // the focused face starts 4.5 CSS px below the enlarged cover.
-    let (gap, height) = if focused { (4.5, 25.5) } else { (0.0, 24.0) };
-    Rect::from_min_size(
-        card.left_bottom() + vec2(0.0, gap * unit),
-        vec2(card.width(), height * unit),
-    )
-}
-
-fn paint_library_footer_glass(p: &Painter, bar: Rect) {
-    // BasicFooter: .5 black over the already-painted grid. Do not layer
-    // the generic charcoal wash on top. The typed marker tells the
-    // render-only CPU rasterizer to sample only the already-painted
-    // Library backdrop. It never invokes an arbitrary renderer callback.
-    p.add(egui::PaintCallback {
-        rect: bar,
-        callback: std::sync::Arc::new(crate::library_capture::FooterBackdrop),
-    });
-    p.rect_filled(bar, 0, Color32::from_black_alpha(128));
-    let mut edge = Mesh::default();
-    let h = bar.height().min(1.0);
-    for (i, u) in [0.0, 0.25, 0.75, 1.0].into_iter().enumerate() {
-        let x = bar.left() + bar.width() * u;
-        let color = Color32::from_white_alpha(if i == 0 || i == 3 { 0 } else { 13 });
-        edge.colored_vertex(pos2(x, bar.top()), color);
-        edge.colored_vertex(pos2(x, bar.top() + h), color);
-        if i != 0 {
-            let n = (2 * i) as u32;
-            edge.add_triangle(n - 2, n, n + 1);
-            edge.add_triangle(n - 2, n + 1, n - 1);
-        }
-    }
-    p.add(edge);
-}
-
 fn paint_bound_library(
     p: &Painter,
     screen: Rect,
@@ -915,34 +879,13 @@ fn paint_bound_library(
     focus_art: Option<crate::library_capture::FocusArt>,
 ) {
     use crate::fixture::{LIBRARY_COUNT, LIBRARY_FIRST_INDEX};
-    const COLUMNS: [f32; 6] = [46.0, 264.0, 482.0, 699.5, 917.5, 1135.5];
-    // BasicUI's captured 155.42% × 100% top-left radial material.
-    paint_snapshot_radial(
-        p,
-        screen,
-        [0.0, 0.0],
-        [1.5542, 1.0],
-        SpPalette::GREYNEUTRAL_1,
-        SpPalette::GREYNEUTRAL_2,
-    );
+    use library_backplate_paint as gallery;
     let unit = snapshot_scale(canvas);
+    gallery::paint_recent_backplate(p, screen, unit, captured.is_some() && canvas.footer_css.is_some());
     if let Some(state) = captured {
-        if canvas.footer_css.is_some() {
-            // BasicUI header/tab pseudolayers both use .5 black. They
-            // abut at y=40; the tab region's 4/8 CSS shadow fades below
-            // y=98 instead of filling the Library body.
-            let cover = Rect::from_min_size(screen.min, vec2(screen.width(), 98.0 * unit));
-            p.rect_filled(cover, 0, Color32::from_black_alpha(128));
-            let fade = Rect::from_min_size(cover.left_bottom(), vec2(screen.width(), 12.0 * unit));
-            w::gradient(p, fade, Color32::from_black_alpha(128), Color32::TRANSPARENT, false);
-        }
         if let Some(art) = focus_art {
-            let resting = snapshot_rect(screen, canvas, [46.0, 148.5, 172.0, 258.0]);
-            let glow = crate::library_capture::focus_glow_rect(resting, unit);
-            p.image(
-                crate::fixture::id(art.glow), glow,
-                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE,
-            );
+            let resting = gallery::captured_card_rect(screen.min, unit, 0, false);
+            gallery::paint_focus_glow(p, resting, unit, crate::fixture::id(art.glow));
         }
         crate::library_capture::paint_rail(p, screen, canvas, language, state);
     } else {
@@ -974,61 +917,35 @@ fn paint_bound_library(
         } else {
             LIBRARY_FIRST_INDEX + index
         };
-        let rect = if index == 0 {
-            snapshot_rect(screen, canvas, [41.5, 141.5, 181.0, 271.5])
-        } else {
-            snapshot_rect(
-                screen,
-                canvas,
-                [
-                    COLUMNS[index % 6],
-                    148.5 + 300.0 * (index / 6) as f32,
-                    172.0,
-                    258.0,
-                ],
-            )
-        };
+        let rect = gallery::captured_card_rect(screen.min, unit, index, index == 0);
         if index != 0 {
             // Reuse live resting-capsule elevation rather than fitting a
             // new per-image shadow or color to the reference.
             paint_capsule_resting_shadow(p, rect, CornerRadius::ZERO, unit);
         }
-        if index != 0 && captured.is_some() && canvas.footer_css.is_some() {
-            let [w, h] = textures[slot].size();
-            library_material_paint::paint_resting_portrait(p, rect,
-                egui::load::SizedTexture { id: crate::fixture::id(slot), size: vec2(w as f32, h as f32) },
-                canvas.dpr);
-        } else {
-            image_cover_tinted(p, rect, slot, textures[slot].size(), bound_capsule_tint(index == 0));
-        }
-        if index == 0 {
-            let (focused, ink, width) = if captured.is_some() {
-                // Settled BasicUI focus outline; do not claim animation.
-                (rect.expand(2.0 * unit), Color32::from_white_alpha(153), 2.0 * unit)
-            } else {
-                (rect, Color32::WHITE, 2.0)
-            };
-            p.rect_stroke(focused, 0, Stroke::new(width, ink), StrokeKind::Outside);
-        }
+        gallery::paint_recent_card_art(p, rect, crate::fixture::id(slot), textures[slot].size(), index == 0);
         if index == 0 {
             if let Some(state) = captured {
-                crate::library_capture::paint_focused_badges(p, rect, unit, state);
+                gallery::paint_recent_focus_rim(p, rect, unit);
+                let (controller, compatible) = state.badges();
+                gallery::paint_focused_badges(p, rect, unit, controller, compatible);
+            } else {
+                p.rect_stroke(rect, 0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Outside);
             }
         }
-        if let Some(state) = captured {
-            crate::library_capture::paint_corner_count(p, rect, index, unit, state);
+        if let Some(count) = captured.and_then(|state| state.corner_count(index)) {
+            gallery::paint_corner_count(p, rect, unit, count);
         }
-        // The strips are present in the matched DOM. Paint their neutral
-        // surface without inventing any account history.
-        let date_rect = bound_library_date_rect(rect, index == 0, unit);
-        let label = captured.and_then(|state| crate::library_capture::date_label(index, language, state));
-        library_material_paint::paint_recent_date_face(p, date_rect, unit, label.as_deref());
+        // Neutral strip geometry is visible even when no verified date is staged.
+        let date = captured.and_then(|state| state.date_label(index, language));
+        gallery::paint_recent_date_strip(p, rect, index == 0, unit, date.as_deref());
     }
 }
 
 #[cfg(test)]
 mod bound_library_strip_tests {
     use super::*;
+    use library_backplate_paint::bound_library_date_rect;
 
     #[test]
     fn installed_recent_strip_geometry_matches_focus_and_dpr() {

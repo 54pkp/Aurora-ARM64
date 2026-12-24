@@ -2607,6 +2607,9 @@ mod tests {
     use super::*;
     use egui::Shape;
 
+    // home_scene_paint::big_art_mesh uses the same 16 linear ramp segments.
+    const HOME_HERO_RAMP_SEGMENTS: usize = 16;
+
     #[test]
     fn home_backdrop_lru_hits_promote_and_seventh_evicts_only_lru() {
         let mut lru = HomeBackdropLru::default();

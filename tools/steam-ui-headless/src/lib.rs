@@ -345,7 +345,7 @@ impl Frame {
         atlas: &TexturePixels,
         fixtures: &[FixtureTexture],
         dpr: f32,
-        mut allow_library_footer: bool,
+        allow_library_footer: bool,
     ) -> Result<Self, &'static str> {
         let mut frame = Self { rgba: CLEAR.repeat(WIDTH * HEIGHT) };
         frame.paint_primitives(primitives, atlas, fixtures, dpr, allow_library_footer)?;
@@ -383,7 +383,7 @@ impl Frame {
                     continue;
                 }
                 if allow_library_footer
-                    && mark.callback.is::<library_capture::FooterBackdrop>()
+                    && mark.callback.is::<scene::library_backplate_paint::FooterBackdrop>()
                 {
                     // Only this typed, sealed marker is accepted, once, on
                     // the measured Library capture, in the footer band.
@@ -403,7 +403,7 @@ impl Frame {
                     if !clipped.is_positive() {
                         return Err("empty captured Library footer bounds");
                     }
-                    library_capture::blur_footer_band(&mut self.rgba, clipped, dpr);
+                    scene::library_backplate_paint::blur_footer_band(&mut self.rgba, [WIDTH, HEIGHT], clipped, dpr);
                     allow_library_footer = false;
                     continue;
                 }

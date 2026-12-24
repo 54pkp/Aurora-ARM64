@@ -995,6 +995,21 @@ fn paint_footer_chrome_for_home(
     home: bool,
     odin: Option<PageChrome>,
 ) -> Vec<(usize, Rect)> {
+    paint_footer_chrome_with_material(p, bar_rect, prompts, family, scale, opaque, home, odin, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_footer_chrome_with_material(
+    p: &Painter,
+    bar_rect: Rect,
+    prompts: &[FooterPrompt<'_>],
+    family: GlyphFamily,
+    scale: f32,
+    opaque: bool,
+    home: bool,
+    odin: Option<PageChrome>,
+    material: Option<fn(&Painter, Rect)>,
+) -> Vec<(usize, Rect)> {
     if !primitives::rect_is_finite(bar_rect) {
         return Vec::new();
     }
@@ -1011,14 +1026,18 @@ fn paint_footer_chrome_for_home(
     // scene. Do not bake the colour of the previous reference or bleed
     // above the reserved bar into the last row of content.
     let shared_detail = !opaque && odin == Some(PageChrome::Detail);
-    if shared_detail {
+    if let Some(paint_material) = material {
+        paint_material(p, bar_rect);
+    } else if shared_detail {
         detail_body_paint::paint_detail_footer_material(
             p, bar_rect, detail_body_paint::DetailFooterMaterial::Retained,
         );
     } else {
         p.rect_filled(bar_rect, CornerRadius::ZERO, fill);
     }
-    if home && !opaque {
+    if material.is_some() || shared_detail {
+        // The shared material owns both the glass and its edge.
+    } else if home && !opaque {
         if !odin_home {
             paint_home_footer_wash(p, bar_rect);
         }
@@ -1045,7 +1064,7 @@ fn paint_footer_chrome_for_home(
         bar_rect.min,
         pos2(bar_rect.right(), (bar_rect.top() + hairline_h).min(bar_rect.bottom())),
     );
-    if !shared_detail {
+    if material.is_none() && !shared_detail {
         primitives::sp_gradient_divider(p, hairline_rect, SpPalette::FOOTER_TOP_HAIRLINE);
     }
 
