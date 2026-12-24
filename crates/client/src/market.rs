@@ -654,7 +654,19 @@ pub fn parse_app_contexts(body: &str) -> Result<Vec<model::InventoryApp>, String
 }
 
 fn num(v: &Value) -> Option<u64> {
-    v.as_u64().or_else(|| v.as_str()?.replace(',', "").trim().parse().ok())
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    let s = v.as_str()?.trim();
+    if s.is_empty()
+        || s.starts_with(',')
+        || s.ends_with(',')
+        || s.contains(",,")
+        || !s.bytes().all(|b| b.is_ascii_digit() || b == b',')
+    {
+        return None;
+    }
+    s.replace(',', "").parse().ok()
 }
 
 fn str_of(v: &Value, key: &str) -> String {
@@ -1388,27 +1400,48 @@ fn optional_histogram<T, E>(quote: &model::MarketPrice, result: Result<T, E>) ->
 }
 
 fn apply_price_overview(out: &mut model::MarketPrice, v: &Value, currency: i32) {
-    if matches_request(v, currency) && is_json_success(v.get("success")) {
-        out.lowest = v
-            .get("lowest_price")
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(String::from);
-        out.median = v
-            .get("median_price")
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(String::from);
-        out.volume = v.get("volume").and_then(num);
+    if !is_json_success(v.get("success")) {
+        return;
     }
+    if !matches_request(v, currency) {
+        tracing::warn!(
+            expected_currency = currency,
+            reason = "overview_currency_mismatch",
+            "market price overview ignored"
+        );
+        return;
+    }
+    out.lowest = v
+        .get("lowest_price")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from);
+    out.median = v
+        .get("median_price")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from);
+    out.volume = v.get("volume").and_then(num);
 }
 
 fn quote_country(country: &str, currency: i32) -> String {
     let trimmed = country.trim();
-    if !trimmed.is_empty() {
-        trimmed.to_uppercase()
+    if trimmed.len() == 2 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+        trimmed.to_ascii_uppercase()
     } else {
-        model::currency_country(currency).unwrap_or("US").to_uppercase()
+        let fallback = normalized_market_currency(currency)
+            .and_then(model::currency_country)
+            .unwrap_or("US")
+            .to_ascii_uppercase();
+        if !trimmed.is_empty() {
+            tracing::debug!(
+                currency,
+                fallback = %fallback,
+                reason = "invalid_country_code",
+                "market quote country fell back to wallet currency region"
+            );
+        }
+        fallback
     }
 }
 
@@ -1421,6 +1454,7 @@ fn has_market_activity(out: &model::MarketPrice) -> bool {
 
 pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32, country: &str, full: bool) -> Result<model::MarketPrice, String> {
     if !known_currency(currency) {
+        tracing::warn!(currency, full, reason = "unknown_currency", "market price request rejected");
         return Err("Wallet currency unavailable.".into());
     }
     let fallback = crate::http();
@@ -1433,6 +1467,7 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
         .await
         .map_err(|e| e.to_string())?;
     if r.status().as_u16() == 429 {
+        tracing::warn!(app_id = app, currency, status = 429, "market price overview rate limited");
         return Err("Steam is limiting price requests. Try again in a minute.".into());
     }
     let v: Value = r.json().await.unwrap_or(Value::Null);
@@ -1454,6 +1489,13 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
             out.sell_count = book.get("cSellOrders").and_then(num);
             out.buy_ladder = ladder(book.get("rgCompactBuyOrders")).into_iter().take(8).collect();
             out.sell_ladder = ladder(book.get("rgCompactSellOrders")).into_iter().take(8).collect();
+        } else {
+            tracing::debug!(
+                expected_currency = currency,
+                source = "embedded_book",
+                reason = "currency_mismatch",
+                "market embedded order book skipped"
+            );
         }
     }
     if let Some(h) = &page.history {
@@ -1472,6 +1514,13 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
                         .collect()
                 })
                 .unwrap_or_default();
+        } else {
+            tracing::debug!(
+                expected_currency = currency,
+                source = "embedded_history",
+                reason = "currency_mismatch",
+                "market embedded price history skipped"
+            );
         }
     }
     if out.lowest_sell.is_none() {
@@ -1499,10 +1548,23 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
                 out.lowest_sell = h.get("lowest_sell_order").and_then(num).filter(|&v| v > 0);
                 out.buy_count = h.get("buy_order_count").and_then(num);
                 out.sell_count = h.get("sell_order_count").and_then(num);
+            } else if !h.is_null() {
+                tracing::debug!(
+                    expected_currency = currency,
+                    source = "histogram",
+                    reason = "currency_mismatch",
+                    "market histogram ignored"
+                );
             }
         }
     }
     if !has_market_activity(&out) {
+        tracing::debug!(
+            app_id = app,
+            currency,
+            has_fee_rules = out.fee_rules.is_some(),
+            "market quote has no active listings or buy orders"
+        );
         return Err("Nobody is selling this item right now".into());
     }
     Ok(out)
@@ -1565,12 +1627,19 @@ fn trade_result(v: &Value) -> Result<model::TradeOfferSent, String> {
 
 pub async fn sell(web: &Web, app: AppId, context: u64, asset: u64, amount: u64, receive: u64) -> Result<bool, String> {
     if web.me == 0 || web.session_id.is_empty() {
+        tracing::warn!(app_id = app, reason = "unauthenticated", "market sell rejected");
         return Err("Steam web sign-in required".into());
     }
+    if app == 0 || context == 0 || asset == 0 {
+        tracing::warn!(app_id = app, reason = "invalid_item_id", "market sell rejected");
+        return Err("Invalid listing item".into());
+    }
     if amount == 0 {
+        tracing::warn!(app_id = app, reason = "invalid_amount", "market sell rejected");
         return Err("Invalid listing amount".into());
     }
     if receive == 0 || receive > i32::MAX as u64 {
+        tracing::warn!(app_id = app, reason = "invalid_price", "market sell rejected");
         return Err("Invalid listing price".into());
     }
     let v: Value = web
@@ -1923,14 +1992,16 @@ fn mul_rate_floor_exact(amount: u64, rate: f64) -> u64 {
     let Ok(sig) = sig_str.parse::<u128>() else {
         return ((amount as f64) * rate).floor().clamp(0.0, amount as f64) as u64;
     };
-    let mut val = (amount as u128).saturating_mul(sig);
+    let Some(mut val) = (amount as u128).checked_mul(sig) else {
+        return ((amount as f64) * rate).floor().clamp(0.0, amount as f64) as u64;
+    };
     let mut remaining_scale = leading_zeros + sig_str.len();
     while remaining_scale > 0 && val > 0 {
         let step = remaining_scale.min(18) as u32;
         val /= 10_u128.pow(step);
         remaining_scale -= step as usize;
     }
-    u64::try_from(val).unwrap_or(amount)
+    u64::try_from(val).unwrap_or(amount).min(amount)
 }
 
 /// Exact, overflow-checked `(steam_fee, game_fee)` in minor units when the seller
@@ -2011,20 +2082,20 @@ fn you_receive_exact(
 /// Returns `None` for unknown or invalid currency codes instead of silently
 /// falling back to USD.
 pub fn format_market_money(minor_units: i64, currency: i32) -> Option<String> {
-    let code = normalized_market_currency(currency)?;
-    if !known_currency(code) {
+    let Some(code) = normalized_market_currency(currency).filter(|&c| known_currency(c)) else {
+        tracing::debug!(raw_currency = currency, reason = "unknown_or_invalid_currency", "market money formatting rejected");
         return None;
-    }
+    };
     Some(model::format_money(minor_units, code))
 }
 
 /// Format an unsigned minor-unit market amount without lossy `i64` clamping.
 /// Accepts known Steam wallet or market currency codes (`1`/`2001`, `23`/`2023`, ...).
 pub fn format_market_amount(minor_units: u64, currency: i32) -> Option<String> {
-    let code = normalized_market_currency(currency)?;
-    if !known_currency(code) {
+    let Some(code) = normalized_market_currency(currency).filter(|&c| known_currency(c)) else {
+        tracing::debug!(raw_currency = currency, reason = "unknown_or_invalid_currency", "market amount formatting rejected");
         return None;
-    }
+    };
     if let Ok(signed) = i64::try_from(minor_units) {
         return Some(model::format_money(signed, code));
     }
@@ -2064,16 +2135,224 @@ pub fn format_market_amount(minor_units: u64, currency: i32) -> Option<String> {
     Some(format!("{pre}{grouped}{frac}{post}"))
 }
 
+fn strip_market_currency_marker<'a>(s: &'a str, iso: &str) -> Result<&'a str, &'static str> {
+    const MARKERS: &[(&str, &[&str])] = &[
+        ("CDN$", &["CAD"]),
+        ("A$", &["AUD"]),
+        ("R$", &["BRL"]),
+        ("CHF", &["CHF"]),
+        ("USD", &["USD"]),
+        ("EUR", &["EUR"]),
+        ("GBP", &["GBP"]),
+        ("RUB", &["RUB"]),
+        ("PLN", &["PLN"]),
+        ("BRL", &["BRL"]),
+        ("TRY", &["TRY"]),
+        ("UAH", &["UAH"]),
+        ("JPY", &["JPY"]),
+        ("CNY", &["CNY"]),
+        ("INR", &["INR"]),
+        ("CAD", &["CAD"]),
+        ("AUD", &["AUD"]),
+        ("KZT", &["KZT"]),
+        ("руб.", &["RUB"]),
+        ("pуб.", &["RUB"]),
+        ("zł", &["PLN"]),
+        ("$", &["USD"]),
+        ("€", &["EUR"]),
+        ("£", &["GBP"]),
+        ("₽", &["RUB"]),
+        ("₺", &["TRY"]),
+        ("₴", &["UAH"]),
+        ("¥", &["JPY", "CNY"]),
+        ("￥", &["JPY", "CNY"]),
+        ("₹", &["INR"]),
+        ("₸", &["KZT"]),
+    ];
+
+    for &(marker, allowed) in MARKERS {
+        let matched = if marker.is_ascii() {
+            if s.len() >= marker.len()
+                && s.is_char_boundary(marker.len())
+                && s[..marker.len()].eq_ignore_ascii_case(marker)
+            {
+                Some(s[marker.len()..].trim())
+            } else if s.len() >= marker.len()
+                && s.is_char_boundary(s.len() - marker.len())
+                && s[s.len() - marker.len()..].eq_ignore_ascii_case(marker)
+            {
+                Some(s[..s.len() - marker.len()].trim())
+            } else {
+                None
+            }
+        } else if let Some(rest) = s.strip_prefix(marker) {
+            Some(rest.trim())
+        } else {
+            s.strip_suffix(marker).map(str::trim)
+        };
+        if let Some(rest) = matched {
+            if !allowed.contains(&iso) {
+                return Err("currency_symbol_mismatch");
+            }
+            return Ok(rest);
+        }
+    }
+    Ok(s)
+}
+
+fn parse_grouped_whole_digits(whole_str: &str, comma_decimal: bool, allow_indian_grouping: bool) -> Result<u64, &'static str> {
+    if whole_str.is_empty() {
+        return Err("missing_whole_part");
+    }
+    let is_thousands = |c: char| {
+        if comma_decimal {
+            matches!(c, '.' | ' ' | '\u{00a0}')
+        } else {
+            matches!(c, ',' | '\'' | ' ' | '\u{00a0}')
+        }
+    };
+    let mut sep_used: Option<char> = None;
+    let mut groups: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in whole_str.char_indices() {
+        if ch.is_ascii_digit() {
+            continue;
+        }
+        if is_thousands(ch) {
+            if let Some(prev) = sep_used
+                && prev != ch
+            {
+                return Err("mixed_thousands_separators");
+            }
+            sep_used = Some(ch);
+            let group = &whole_str[start..idx];
+            if group.is_empty() {
+                return Err("empty_digit_group");
+            }
+            groups.push(group);
+            start = idx + ch.len_utf8();
+        } else {
+            return Err("invalid_character");
+        }
+    }
+    let tail = &whole_str[start..];
+    if tail.is_empty() {
+        return Err("trailing_separator");
+    }
+    groups.push(tail);
+
+    if groups.len() > 1 {
+        if !(1..=3).contains(&groups[0].len()) || groups.last().unwrap().len() != 3 {
+            return Err("invalid_thousands_grouping");
+        }
+        for mid in &groups[1..groups.len() - 1] {
+            let ok = mid.len() == 3 || (allow_indian_grouping && mid.len() == 2);
+            if !ok {
+                return Err("invalid_thousands_grouping");
+            }
+        }
+    }
+    let mut value = 0_u64;
+    for group in groups {
+        for b in group.bytes() {
+            value = value
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(u64::from(b - b'0')))
+                .ok_or("amount_overflow")?;
+        }
+    }
+    Ok(value)
+}
+
+/// Currency-aware, overflow-checked parser for formatted Steam Community Market
+/// price strings (e.g. `"$1,234.56"`, `"¥ 1.15"`, `"1 234,56€"`, `"12,--€"`,
+/// `"CHF 1'234.56"`, `"4 480₸"`).
+///
+/// Rejects unknown/invalid currency codes, mismatched currency symbols, negative
+/// values, sub-minor precision (`$1.234`), malformed grouping, and `u64` overflow.
+/// Never logs raw input text.
+pub fn parse_market_money(raw: &str, currency: i32) -> Option<u64> {
+    let Some(code) = normalized_market_currency(currency).filter(|&c| known_currency(c)) else {
+        tracing::debug!(raw_currency = currency, reason = "unknown_or_invalid_currency", "market price parse rejected");
+        return None;
+    };
+    let (iso, _, _) = model::currency(code);
+    let reject = |reason: &'static str| -> Option<u64> {
+        tracing::debug!(currency = code, reason, "market price parse rejected");
+        None
+    };
+    if raw.chars().any(char::is_control) {
+        return reject("control_character");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return reject("empty_price");
+    }
+    if trimmed.starts_with('-') || trimmed.starts_with('\u{2212}') || trimmed.contains('\u{2212}') {
+        return reject("negative_amount");
+    }
+    let num_part = match strip_market_currency_marker(trimmed, iso) {
+        Ok(rest) => rest,
+        Err(reason) => return reject(reason),
+    };
+    if num_part.is_empty() {
+        return reject("missing_digits");
+    }
+    if num_part.starts_with('-') || num_part.starts_with('+') {
+        return reject("signed_amount");
+    }
+
+    let comma_decimal = matches!(iso, "EUR" | "RUB" | "KZT" | "UAH" | "PLN" | "BRL" | "TRY");
+    let dec_char = if comma_decimal { ',' } else { '.' };
+
+    let (whole_str, minor) = if comma_decimal && let Some(whole) = num_part.strip_suffix(",--") {
+        (whole, 0_u64)
+    } else {
+        let dec_count = num_part.chars().filter(|&c| c == dec_char).count();
+        if dec_count > 1 {
+            return reject("multiple_decimal_marks");
+        }
+        if dec_count == 1 {
+            let (whole, frac) = num_part.split_once(dec_char)?;
+            if !(1..=2).contains(&frac.len()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return reject("invalid_fractional_digits");
+            }
+            let parsed_frac = frac.parse::<u64>().ok()?;
+            let minor = if frac.len() == 1 { parsed_frac * 10 } else { parsed_frac };
+            (whole, minor)
+        } else {
+            (num_part, 0_u64)
+        }
+    };
+
+    let whole = match parse_grouped_whole_digits(whole_str, comma_decimal, iso == "INR") {
+        Ok(v) => v,
+        Err(reason) => return reject(reason),
+    };
+    match whole.checked_mul(100).and_then(|v| v.checked_add(minor)) {
+        Some(total) => Some(total),
+        None => reject("amount_overflow"),
+    }
+}
+
 pub(crate) fn wallet_fee_rate(currency: Option<i32>, rules: Option<&model::fees::Rules>,
     item_rate: Option<f64>) -> Result<f64, FeeUnavailable> {
-    if !currency.is_some_and(known_currency) { return Err(FeeUnavailable::UnknownCurrency); }
-    let rules = rules.ok_or(FeeUnavailable::MissingRules)?;
+    if !currency.is_some_and(known_currency) {
+        tracing::debug!(currency, reason = "unknown_currency", "market fee rate unavailable");
+        return Err(FeeUnavailable::UnknownCurrency);
+    }
+    let Some(rules) = rules else {
+        tracing::debug!(currency, reason = "missing_rules", "market fee rate unavailable");
+        return Err(FeeUnavailable::MissingRules);
+    };
     let game = item_rate.unwrap_or(rules.game_default);
     if [rules.percent, rules.game_default, game].iter().any(|r| !is_valid_fee_rate(*r)) {
+        tracing::debug!(currency, reason = "invalid_rate", "market fee rate unavailable");
         return Err(FeeUnavailable::InvalidRate);
     }
     // Rates come from a Steam page with signed 32-bit minor-unit fields.
     if rules.minimum > i32::MAX as u64 || rules.base > i32::MAX as u64 {
+        tracing::debug!(currency, reason = "invalid_rule_amount", "market fee rate unavailable");
         return Err(FeeUnavailable::InvalidAmount);
     }
     Ok(game)
@@ -2083,15 +2362,22 @@ pub fn checked_seller_fee_preview(buyer_pays: u64, currency: Option<i32>,
     item_rate: Option<f64>, rules: Option<&model::fees::Rules>) -> Result<SellerFeePreview, FeeUnavailable> {
     let game = wallet_fee_rate(currency, rules, item_rate)?;
     let rules = rules.ok_or(FeeUnavailable::MissingRules)?;
-    if buyer_pays == 0 || buyer_pays > i32::MAX as u64 { return Err(FeeUnavailable::InvalidAmount); }
+    if buyer_pays == 0 || buyer_pays > i32::MAX as u64 {
+        tracing::debug!(currency, reason = "buyer_amount_out_of_range", "market seller fee preview unavailable");
+        return Err(FeeUnavailable::InvalidAmount);
+    }
     let you_receive = you_receive_exact(buyer_pays, game, rules)
         .ok_or(FeeUnavailable::InvalidRate)?;
-    if you_receive == 0 { return Err(FeeUnavailable::InvalidAmount); }
+    if you_receive == 0 {
+        tracing::debug!(currency, reason = "below_minimum_fee", "market seller fee preview unavailable");
+        return Err(FeeUnavailable::InvalidAmount);
+    }
     let (steam_fee, game_fee) = split_fees_exact(you_receive, game, rules)
         .ok_or(FeeUnavailable::InvalidAmount)?;
     let total_fee = steam_fee.checked_add(game_fee).ok_or(FeeUnavailable::InvalidAmount)?;
     let actual_buyer_pays = you_receive.checked_add(total_fee).ok_or(FeeUnavailable::InvalidAmount)?;
     if actual_buyer_pays > buyer_pays || actual_buyer_pays > i32::MAX as u64 {
+        tracing::debug!(currency, reason = "buyer_total_overflow", "market seller fee preview unavailable");
         return Err(FeeUnavailable::InvalidAmount);
     }
     Ok(SellerFeePreview {
@@ -2114,6 +2400,7 @@ pub fn checked_buyer_fee_preview(
     let game = wallet_fee_rate(currency, rules, item_rate)?;
     let rules = rules.ok_or(FeeUnavailable::MissingRules)?;
     if you_receive == 0 || you_receive > i32::MAX as u64 {
+        tracing::debug!(currency, reason = "receive_amount_out_of_range", "market buyer fee preview unavailable");
         return Err(FeeUnavailable::InvalidAmount);
     }
     let (steam_fee, game_fee) = split_fees_exact(you_receive, game, rules)
@@ -2121,6 +2408,7 @@ pub fn checked_buyer_fee_preview(
     let total_fee = steam_fee.checked_add(game_fee).ok_or(FeeUnavailable::InvalidAmount)?;
     let buyer_pays = you_receive.checked_add(total_fee).ok_or(FeeUnavailable::InvalidAmount)?;
     if buyer_pays > i32::MAX as u64 {
+        tracing::debug!(currency, reason = "buyer_total_exceeds_wire_max", "market buyer fee preview unavailable");
         return Err(FeeUnavailable::InvalidAmount);
     }
     Ok(SellerFeePreview {
@@ -2405,7 +2693,14 @@ fn normalized_market_currency(raw: i32) -> Option<i32> {
 }
 
 fn record_market_currency(v: &Value) -> Option<i32> {
-    checked_record_market_currency(v).ok()
+    match checked_record_market_currency(v) {
+        Ok(code) => Some(code),
+        Err(WalletFeeReject::MissingCurrency) => None,
+        Err(reject) => {
+            tracing::debug!(reason = reject.code(), "market record currency invalid or conflicting; falling back to 0");
+            None
+        }
+    }
 }
 
 fn checked_record_market_currency(v: &Value) -> Result<i32, WalletFeeReject> {
@@ -2419,7 +2714,17 @@ fn checked_record_market_currency(v: &Value) -> Result<i32, WalletFeeReject> {
 }
 
 fn decode_market_currency(v: Option<&Value>) -> i32 {
-    v.and_then(market_currency_tag).unwrap_or(0)
+    let Some(raw) = v else { return 0 };
+    if raw.is_null() {
+        return 0;
+    }
+    match market_currency_tag(raw) {
+        Some(code) => code,
+        None => {
+            tracing::debug!(reason = "invalid_currency_tag", "market history currency tag rejected; defaulting to 0");
+            0
+        }
+    }
 }
 
 fn lookup_history_asset<'a>(assets: Option<&'a Value>, app_id: AppId, context_id: &str, asset_id: &str) -> Option<&'a Value> {
@@ -4761,6 +5066,192 @@ var g_strInventoryLoadURL = "x";</script>"#;
         assert_eq!(hist.entries.len(), 1);
         assert_eq!(hist.entries[0].price, 1150);
         assert_eq!(hist.entries[0].currency, 23);
+
+        // Zero app / context / asset identifiers fail closed before HTTP.
+        assert!(super::sell(&web, 0, 2, 1, 1, 100).await.is_err());
+        assert!(super::sell(&web, 440, 0, 1, 1, 100).await.is_err());
+        assert!(super::sell(&web, 440, 2, 0, 1, 100).await.is_err());
+    }
+
+    #[test]
+    fn n07_08_parse_market_money_round_trips_all_currencies_and_rejects_anomalies() {
+        let known_codes = [1, 2, 3, 4, 5, 6, 7, 8, 17, 18, 20, 21, 23, 24, 37];
+        let samples = [0_u64, 1, 3, 10, 99, 100, 115, 1_000, 123_456, 100_000_000, u64::MAX];
+
+        // 1. Exact round-trip across all 15 known Steam currencies (both wallet and 2000+ market codes) up to u64::MAX.
+        for code in known_codes {
+            for &amount in &samples {
+                let formatted = super::format_market_amount(amount, code).unwrap();
+                assert_eq!(
+                    super::parse_market_money(&formatted, code),
+                    Some(amount),
+                    "round-trip failed for currency={code} amount={amount} formatted={formatted:?}"
+                );
+                assert_eq!(
+                    super::parse_market_money(&formatted, code + 2000),
+                    Some(amount),
+                    "market-code round-trip failed for currency={} formatted={formatted:?}",
+                    code + 2000
+                );
+            }
+        }
+
+        // 2. Real-world Steam formatting variants (1-digit fraction, whole-unit `--`, Indian grouping, bare numeric).
+        assert_eq!(super::parse_market_money("$1.5", 1), Some(150));
+        assert_eq!(super::parse_market_money("¥ 0.5", 23), Some(50));
+        assert_eq!(super::parse_market_money("12,--€", 3), Some(1200));
+        assert_eq!(super::parse_market_money("1 234,--€", 3), Some(123_400));
+        assert_eq!(super::parse_market_money("1.234€", 3), Some(123_400)); // dot is thousands mark in EUR
+        assert_eq!(super::parse_market_money("₹ 1,23,456.50", 24), Some(12_345_650)); // Indian grouping
+        assert_eq!(super::parse_market_money("CHF 1'234.56", 4), Some(123_456));
+        assert_eq!(super::parse_market_money("R$ 1.234,56", 7), Some(123_456));
+        assert_eq!(super::parse_market_money("12.50 руб.", 5), None); // RUB uses comma decimal
+        assert_eq!(super::parse_market_money("12,50 руб.", 5), Some(1250));
+        assert_eq!(super::parse_market_money("12.34", 1), Some(1234));
+        assert_eq!(super::parse_market_money("12,34", 3), Some(1234));
+
+        // 3. Mismatched currency symbols, unknown currency codes, and malformed anomalies fail closed.
+        assert_eq!(super::parse_market_money("$1.15", 23), None); // USD symbol under CNY
+        assert_eq!(super::parse_market_money("1,15€", 1), None); // EUR symbol under USD
+        assert_eq!(super::parse_market_money("CDN$ 1.00", 1), None); // CAD symbol under USD
+        assert_eq!(super::parse_market_money("R$ 1,00", 1), None); // BRL symbol under USD
+        assert_eq!(super::parse_market_money("£1.00", 3), None); // GBP symbol under EUR
+        for bad_cur in [0, -1, 9, 16, 999, 2000, 4001, 4023, i32::MAX] {
+            assert_eq!(super::parse_market_money("$1.00", bad_cur), None);
+        }
+        for anomaly in [
+            "",
+            "   ",
+            "N/A",
+            "-$1.00",
+            "$-1.00",
+            "+$1.00",
+            "$.50",
+            "$1.",
+            "$1.234",
+            "$1,23",
+            "$1,,000.00",
+            "$1.2.3",
+            "$1.00 $2.00",
+            "$1,234 567.00",
+            "$1.00\n",
+            "$184,467,440,737,095,516.16", // u64::MAX + 1 minor unit overflow
+            "$999,999,999,999,999,999,999.99",
+        ] {
+            assert_eq!(super::parse_market_money(anomaly, 1), None, "must reject USD anomaly {anomaly:?}");
+        }
+        for eur_anomaly in [",50€", "1,€", "1,234€", "1.23€", "-1,00€", "1,--$", "1,2,3€"] {
+            assert_eq!(super::parse_market_money(eur_anomaly, 3), None, "must reject EUR anomaly {eur_anomaly:?}");
+        }
+    }
+
+    #[test]
+    fn n07_08_fee_rate_clamping_extremes_num_and_country_diagnostics() {
+        use std::sync::{Arc, Mutex};
+        use tracing::{
+            Event, Metadata, Subscriber,
+            field::{Field, Visit},
+            span::{Attributes, Id, Record},
+        };
+        use super::{
+            checked_buyer_fee_preview, checked_seller_fee_preview, preview_seller_fees,
+            split_fees_exact, FeeUnavailable::*, SellerFeePreview,
+        };
+
+        // 1. Flat base fee only (0% Steam + 0% game + min 0 + base 5).
+        let flat_base = model::fees::Rules { minimum: 0, percent: 0.0, base: 5, game_default: 0.0 };
+        assert_eq!(split_fees_exact(1, 0.0, &flat_base), Some((5, 0)));
+        assert_eq!(checked_seller_fee_preview(5, Some(1), Some(0.0), Some(&flat_base)), Err(InvalidAmount));
+        assert_eq!(
+            checked_seller_fee_preview(6, Some(1), Some(0.0), Some(&flat_base)).unwrap(),
+            SellerFeePreview { buyer_pays: 6, you_receive: 1, steam_fee: 5, game_fee: 0, total_fee: 5 }
+        );
+
+        // 2. Minimum fee without percentage (0% Steam + 0% game + min 10 + base 0).
+        let min_only = model::fees::Rules { minimum: 10, percent: 0.0, base: 0, game_default: 0.0 };
+        assert_eq!(split_fees_exact(1, 0.0, &min_only), Some((10, 0)));
+        assert_eq!(checked_seller_fee_preview(10, Some(23), Some(0.0), Some(&min_only)), Err(InvalidAmount));
+        assert_eq!(
+            checked_seller_fee_preview(11, Some(23), Some(0.0), Some(&min_only)).unwrap(),
+            SellerFeePreview { buyer_pays: 11, you_receive: 1, steam_fee: 10, game_fee: 0, total_fee: 10 }
+        );
+
+        // 3. Tiny positive percentage with minimum == 0 clamps to 1 minor unit floor; large amount scales accurately.
+        let tiny_pct = model::fees::Rules { minimum: 0, percent: 1e-9, base: 0, game_default: 0.0 };
+        assert_eq!(split_fees_exact(1, 0.0, &tiny_pct), Some((1, 0)));
+        assert_eq!(split_fees_exact(2_000_000_000, 0.0, &tiny_pct), Some((2, 0)));
+
+        // 4. Maximum valid rates (100% + 100%) obey exact checked arithmetic without overflow up to u64::MAX / 3.
+        let max_rates = model::fees::Rules { minimum: 0, percent: 1.0, base: 0, game_default: 1.0 };
+        assert_eq!(
+            checked_buyer_fee_preview(100, Some(1), Some(1.0), Some(&max_rates)).unwrap(),
+            SellerFeePreview { buyer_pays: 300, you_receive: 100, steam_fee: 100, game_fee: 100, total_fee: 200 }
+        );
+        let max_unchecked = preview_seller_fees(u64::MAX, 1.0, &max_rates);
+        assert_eq!(max_unchecked.you_receive, u64::MAX / 3);
+        assert_eq!(max_unchecked.buyer_pays, max_unchecked.you_receive + max_unchecked.total_fee);
+
+        // 5. Rule minimum/base exceeding i32::MAX or raw market code (2023) fails closed with classified errors.
+        let std_rules = model::fees::Rules::default();
+        assert_eq!(checked_seller_fee_preview(115, Some(2023), None, Some(&std_rules)), Err(UnknownCurrency));
+        assert_eq!(checked_seller_fee_preview(115, Some(9), None, Some(&std_rules)), Err(UnknownCurrency));
+        let bad_min = model::fees::Rules { minimum: i32::MAX as u64 + 1, ..std_rules };
+        let bad_base = model::fees::Rules { base: i32::MAX as u64 + 1, ..std_rules };
+        assert_eq!(checked_seller_fee_preview(115, Some(1), None, Some(&bad_min)), Err(InvalidAmount));
+        assert_eq!(checked_buyer_fee_preview(100, Some(1), None, Some(&bad_base)), Err(InvalidAmount));
+        let max_sum = model::fees::Rules { minimum: i32::MAX as u64, base: i32::MAX as u64, ..std_rules };
+        assert_eq!(checked_buyer_fee_preview(1, Some(1), None, Some(&max_sum)), Err(InvalidAmount));
+
+        // 6. Malformed country codes fall back to normalized currency region; num() rejects malformed comma/sign strings.
+        assert_eq!(super::quote_country("USA", 23), "CN");
+        assert_eq!(super::quote_country("??", 2023), "CN");
+        assert_eq!(super::quote_country("c1", 37), "KZ");
+        assert_eq!(super::quote_country("us\n", 1), "US");
+        assert_eq!(super::num(&serde_json::json!("1,234")), Some(1234));
+        for bad_num in ["", "+100", "-5", "1,,2", ",100", "100,", "10.5"] {
+            assert_eq!(super::num(&serde_json::json!(bad_num)), None, "must reject {bad_num:?}");
+        }
+
+        // 7. Diagnostic events for currency/fee/parse rejections emit fixed reason codes and never leak raw text.
+        struct Sink(Arc<Mutex<Vec<String>>>);
+        struct Fields(String);
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write;
+                let _ = write!(self.0, "{}={value:?};", field.name());
+            }
+        }
+        impl Subscriber for Sink {
+            fn enabled(&self, _: &Metadata<'_>) -> bool { true }
+            fn new_span(&self, _: &Attributes<'_>) -> Id { Id::from_u64(1) }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut f = Fields(String::new());
+                event.record(&mut f);
+                self.0.lock().unwrap().push(f.0);
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Sink(captured.clone()), || {
+            assert!(super::parse_market_money("$1.00-SECRET-TEXT", 23).is_none());
+            assert!(super::format_market_money(100, 999).is_none());
+            assert_eq!(checked_seller_fee_preview(115, Some(999), None, Some(&std_rules)), Err(UnknownCurrency));
+            let mut out = model::MarketPrice { currency: 23, ..Default::default() };
+            super::apply_price_overview(
+                &mut out,
+                &serde_json::json!({"success": true, "currency": 1, "lowest_price": "$9.99-SECRET"}),
+                23,
+            );
+        });
+        let logs = captured.lock().unwrap().join("\n");
+        assert!(logs.contains("currency_symbol_mismatch"), "missing symbol mismatch diagnostic: {logs}");
+        assert!(logs.contains("unknown_or_invalid_currency"), "missing format currency diagnostic: {logs}");
+        assert!(logs.contains("unknown_currency"), "missing fee preview currency diagnostic: {logs}");
+        assert!(logs.contains("overview_currency_mismatch"), "missing overview mismatch diagnostic: {logs}");
+        assert!(!logs.contains("SECRET"), "raw input leaked into market diagnostics: {logs}");
     }
 }
 

@@ -67,7 +67,10 @@ pub fn merge(base: &Collections, local: &Collections, remote: &Collections) -> C
             (None, Some(x), None) | (None, None, Some(x)) => Some(x.clone()),
             // Deleted on one side: gone, unless the other side changed it.
             (Some(b), Some(x), None) | (Some(b), None, Some(x)) => (x != b).then(|| x.clone()),
-            (None, Some(l), Some(r)) => Some(Entry { name: if l.name.is_empty() { r.name.clone() } else { l.name.clone() }, games: l.games.union(&r.games).copied().collect() }),
+            (None, Some(l), Some(r)) => Some(Entry {
+                name: if l.name.trim().is_empty() { r.name.clone() } else { l.name.clone() },
+                games: l.games.union(&r.games).copied().collect(),
+            }),
             (Some(b), Some(l), Some(r)) => {
                 let mut games: BTreeSet<AppId> = b.games.clone();
                 for side in [l, r] {
@@ -86,6 +89,13 @@ pub fn merge(base: &Collections, local: &Collections, remote: &Collections) -> C
             out.insert(id.clone(), m);
         }
     }
+    tracing::debug!(
+        base_groups = base.len(),
+        local_groups = local.len(),
+        remote_groups = remote.len(),
+        merged_groups = out.len(),
+        "collections: completed 3-way merge"
+    );
     out
 }
 
@@ -107,8 +117,20 @@ fn writable_system_key(id: &str) -> bool { matches!(id, "favorite" | "hidden") }
 /// for held keys, and do not let one held collection block an unrelated favorite.
 pub fn safe_cloud_diff(base: &Collections, local: &Collections) -> (Vec<(String, Entry)>, Vec<String>, bool) {
     let (mut save, delete) = diff(base, local);
-    let held = !delete.is_empty() || save.iter().any(|(id, _)| !writable_system_key(id));
+    let total_save = save.len();
+    let held_saves = save.iter().filter(|(id, _)| !writable_system_key(id)).count();
+    let held_deletes = delete.len();
+    let held = held_deletes > 0 || held_saves > 0;
     save.retain(|(id, _)| writable_system_key(id));
+    if held {
+        tracing::debug!(
+            writable_saves = save.len(),
+            total_save,
+            held_saves,
+            held_deletes,
+            "collections: held non-system Steam collection mutations"
+        );
+    }
     // The two writable system rows can be updated, but never deleted.
     (save, Vec::new(), held)
 }
@@ -116,7 +138,14 @@ pub fn safe_cloud_diff(base: &Collections, local: &Collections) -> (Vec<(String,
 /// Authoritative transport boundary, including stale or directly queued commands.
 /// Reject a mixed unsafe command atomically; the normal planner splits it first.
 fn guard_cloud_upload(save: &[(String, Entry)], delete: &[String]) -> Result<(), String> {
-    if !delete.is_empty() || save.iter().any(|(id, _)| !writable_system_key(id)) {
+    let blocked_saves = save.iter().filter(|(id, _)| !writable_system_key(id)).count();
+    if !delete.is_empty() || blocked_saves > 0 {
+        tracing::warn!(
+            save_count = save.len(),
+            blocked_saves,
+            delete_count = delete.len(),
+            "collections: rejected non-system Steam cloud collection write"
+        );
         Err("Steam user collections are read-only to protect changes made on other devices.".into())
     } else {
         Ok(())
@@ -159,6 +188,7 @@ pub async fn save(conn: &Connection, save: &[(String, Entry)], delete: &[String]
         let key = format!("user-collections.{id}");
         let old = known.get(key.as_str());
         if old.is_some_and(|row| !row.is_deleted() && dynamic_value(row.value())) {
+            tracing::warn!(collection_id = %id, "collections: refusing to overwrite dynamic Steam collection");
             return Err("Steam collection became dynamic; refusing to replace its filter.".to_owned());
         }
         entries.push(CCloudConfigStoreEntry {
@@ -169,9 +199,614 @@ pub async fn save(conn: &Connection, save: &[(String, Entry)], delete: &[String]
             version: old.and_then(|o| o.version),
         });
     }
+    let uploaded = entries.len();
     let req = CCloudConfigStoreUploadRequest { data: vec![CCloudConfigStoreNamespaceData { enamespace: Some(NAMESPACE), version: data.and_then(|d| d.version), entries, horizon: None }] };
     conn.call::<_, CCloudConfigStoreUploadResponse>("CloudConfigStore.Upload#1", &req).await.map_err(|e| e.to_string())?;
+    tracing::debug!(uploaded, "collections: uploaded Steam system collections");
     Ok(())
+}
+
+/// Invisible BiDi / zero-width / BOM format characters that must never forge
+/// distinct category names or mask an empty category label.
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+    )
+}
+
+/// Canonical, case-folded, whitespace-collapsed category identity that strips
+/// invisible format characters and treats control characters as separators.
+/// Empty, whitespace-only, and invisible-only labels normalize to `""`.
+pub fn canonical_category_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|&c| !is_invisible_format_char(c))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Kind of a heterogeneous library category / collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum CategoryKind {
+    Favorites,
+    Hidden,
+    StaticSteam,
+    DynamicSteam,
+    LocalShelf,
+    Platform,
+    Tag,
+}
+
+impl CategoryKind {
+    pub const fn is_hidden(self) -> bool {
+        matches!(self, Self::Hidden)
+    }
+
+    pub const fn is_dynamic(self) -> bool {
+        matches!(self, Self::DynamicSteam)
+    }
+
+    pub const fn is_static(self) -> bool {
+        matches!(self, Self::Favorites | Self::StaticSteam | Self::LocalShelf)
+    }
+
+    pub const fn is_system(self) -> bool {
+        matches!(self, Self::Favorites | Self::Hidden)
+    }
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Favorites => "favorites",
+            Self::Hidden => "hidden",
+            Self::StaticSteam => "static_steam",
+            Self::DynamicSteam => "dynamic_steam",
+            Self::LocalShelf => "local_shelf",
+            Self::Platform => "platform",
+            Self::Tag => "tag",
+        }
+    }
+}
+
+/// One normalized category/collection membership group for heterogeneous
+/// P08.02 filtering and duplicate/hidden counting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategoryGroup {
+    pub id: String,
+    pub name: String,
+    pub kind: CategoryKind,
+    pub games: BTreeSet<AppId>,
+}
+
+impl CategoryGroup {
+    /// Construct a deduplicated category group, discarding invalid `0` AppIds.
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        kind: CategoryKind,
+        games: impl IntoIterator<Item = AppId>,
+    ) -> Self {
+        let id = id.into();
+        let name = name.into();
+        let mut set = BTreeSet::new();
+        let mut invalid_zero = 0usize;
+        let mut duplicates = 0usize;
+        for app in games {
+            if app == 0 {
+                invalid_zero += 1;
+            } else if !set.insert(app) {
+                duplicates += 1;
+            }
+        }
+        if invalid_zero > 0 || duplicates > 0 {
+            tracing::debug!(
+                group_id = %id,
+                kind = kind.code(),
+                unique_games = set.len(),
+                duplicates_dropped = duplicates,
+                invalid_zero_dropped = invalid_zero,
+                "collections: normalized category group membership"
+            );
+        }
+        Self { id, name, kind, games: set }
+    }
+
+    /// Wrap a Steam cloud `Entry`, classifying system/static/dynamic kind.
+    pub fn from_steam(id: &str, entry: &Entry, dynamic: bool) -> Self {
+        let kind = match id {
+            "favorite" => CategoryKind::Favorites,
+            "hidden" => CategoryKind::Hidden,
+            _ if dynamic => CategoryKind::DynamicSteam,
+            _ => CategoryKind::StaticSteam,
+        };
+        Self::new(id, entry.name.clone(), kind, entry.games.iter().copied())
+    }
+
+    /// Wrap a parsed `model::SteamCollection`.
+    pub fn from_steam_collection(col: &model::SteamCollection) -> Self {
+        let kind = match col.id.as_str() {
+            "favorite" => CategoryKind::Favorites,
+            "hidden" => CategoryKind::Hidden,
+            _ if col.dynamic => CategoryKind::DynamicSteam,
+            _ => CategoryKind::StaticSteam,
+        };
+        Self::new(col.id.clone(), col.name.clone(), kind, col.games.iter().copied())
+    }
+
+    /// Wrap an Aurora local shelf group.
+    pub fn from_local_shelf(shelf_id: u64, entry: &Entry) -> Self {
+        Self::new(
+            format!("local:{shelf_id}"),
+            entry.name.clone(),
+            CategoryKind::LocalShelf,
+            entry.games.iter().copied(),
+        )
+    }
+
+    pub fn canonical_name(&self) -> String {
+        canonical_category_name(&self.name)
+    }
+
+    fn effective_hidden(&self) -> bool {
+        self.kind.is_hidden() || self.id == "hidden"
+    }
+
+    fn effective_favorites(&self) -> bool {
+        matches!(self.kind, CategoryKind::Favorites) || self.id == "favorite"
+    }
+}
+
+/// How hidden apps participate in heterogeneous category filtering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HiddenPolicy {
+    /// Default library view: hidden apps are excluded even if they also belong
+    /// to favorites, custom, dynamic, local, platform, or tag categories.
+    #[default]
+    ExcludeHidden,
+    /// Allow hidden apps to match alongside visible apps.
+    IncludeHidden,
+    /// Restrict results strictly to hidden apps.
+    OnlyHidden,
+}
+
+/// Composable heterogeneous filter predicate over `CategoryGroup`s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CategoryPredicate {
+    Kind(CategoryKind),
+    GroupId(String),
+    GroupName(String),
+    Platform(String),
+    Tag(String),
+    StaticOnly,
+    DynamicOnly,
+    AnyOf(Vec<CategoryPredicate>),
+    AllOf(Vec<CategoryPredicate>),
+    Not(Box<CategoryPredicate>),
+}
+
+/// Heterogeneous library filter combining hidden-app visibility policy with
+/// zero or more AND-ed category predicates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CategoryFilter {
+    pub hidden: HiddenPolicy,
+    pub predicates: Vec<CategoryPredicate>,
+}
+
+const MAX_FILTER_DEPTH: usize = 16;
+
+fn normalized_universe(catalog: Option<&[AppId]>, groups: &[CategoryGroup]) -> (BTreeSet<AppId>, usize, BTreeSet<AppId>) {
+    let mut dropped = 0usize;
+    let mut out_of_catalog = BTreeSet::new();
+    let universe = match catalog {
+        Some(items) => {
+            let mut set = BTreeSet::new();
+            for &id in items {
+                if id == 0 || !set.insert(id) {
+                    dropped += 1;
+                }
+            }
+            for g in groups {
+                for &id in &g.games {
+                    if id != 0 && !set.contains(&id) {
+                        out_of_catalog.insert(id);
+                    }
+                }
+            }
+            set
+        }
+        None => {
+            let mut set = BTreeSet::new();
+            for g in groups {
+                for &id in &g.games {
+                    if id != 0 {
+                        set.insert(id);
+                    }
+                }
+            }
+            set
+        }
+    };
+    (universe, dropped, out_of_catalog)
+}
+
+fn collect_hidden_apps(universe: &BTreeSet<AppId>, groups: &[CategoryGroup]) -> BTreeSet<AppId> {
+    let mut hidden = BTreeSet::new();
+    for g in groups {
+        if g.effective_hidden() {
+            for &id in &g.games {
+                if universe.contains(&id) {
+                    hidden.insert(id);
+                }
+            }
+        }
+    }
+    hidden
+}
+
+fn eval_predicate(
+    pred: &CategoryPredicate,
+    candidates: &BTreeSet<AppId>,
+    groups: &[CategoryGroup],
+    depth: usize,
+) -> BTreeSet<AppId> {
+    if depth >= MAX_FILTER_DEPTH {
+        tracing::warn!(
+            max_depth = MAX_FILTER_DEPTH,
+            "collections: category filter nesting depth exceeded; failing closed"
+        );
+        return BTreeSet::new();
+    }
+    match pred {
+        CategoryPredicate::Kind(kind) => groups
+            .iter()
+            .filter(|g| g.kind == *kind || (*kind == CategoryKind::Hidden && g.effective_hidden()) || (*kind == CategoryKind::Favorites && g.effective_favorites()))
+            .flat_map(|g| g.games.iter().copied())
+            .filter(|id| candidates.contains(id))
+            .collect(),
+        CategoryPredicate::GroupId(target_id) => {
+            if target_id.is_empty() {
+                tracing::debug!(reason = "empty_group_id", "collections: empty GroupId predicate matched nothing");
+                return BTreeSet::new();
+            }
+            groups
+                .iter()
+                .filter(|g| g.id == *target_id)
+                .flat_map(|g| g.games.iter().copied())
+                .filter(|id| candidates.contains(id))
+                .collect()
+        }
+        CategoryPredicate::GroupName(raw) => {
+            let wanted = canonical_category_name(raw);
+            if wanted.is_empty() {
+                tracing::debug!(reason = "empty_group_name", "collections: empty GroupName predicate matched nothing");
+                return BTreeSet::new();
+            }
+            groups
+                .iter()
+                .filter(|g| g.canonical_name() == wanted)
+                .flat_map(|g| g.games.iter().copied())
+                .filter(|id| candidates.contains(id))
+                .collect()
+        }
+        CategoryPredicate::Platform(raw) => {
+            let wanted = canonical_category_name(raw);
+            if wanted.is_empty() {
+                tracing::debug!(reason = "empty_platform_name", "collections: empty Platform predicate matched nothing");
+                return BTreeSet::new();
+            }
+            groups
+                .iter()
+                .filter(|g| g.kind == CategoryKind::Platform && g.canonical_name() == wanted)
+                .flat_map(|g| g.games.iter().copied())
+                .filter(|id| candidates.contains(id))
+                .collect()
+        }
+        CategoryPredicate::Tag(raw) => {
+            let wanted = canonical_category_name(raw);
+            if wanted.is_empty() {
+                tracing::debug!(reason = "empty_tag_name", "collections: empty Tag predicate matched nothing");
+                return BTreeSet::new();
+            }
+            groups
+                .iter()
+                .filter(|g| g.kind == CategoryKind::Tag && g.canonical_name() == wanted)
+                .flat_map(|g| g.games.iter().copied())
+                .filter(|id| candidates.contains(id))
+                .collect()
+        }
+        CategoryPredicate::StaticOnly => groups
+            .iter()
+            .filter(|g| g.kind.is_static() && !g.effective_hidden())
+            .flat_map(|g| g.games.iter().copied())
+            .filter(|id| candidates.contains(id))
+            .collect(),
+        CategoryPredicate::DynamicOnly => groups
+            .iter()
+            .filter(|g| g.kind.is_dynamic() && !g.effective_hidden())
+            .flat_map(|g| g.games.iter().copied())
+            .filter(|id| candidates.contains(id))
+            .collect(),
+        CategoryPredicate::AnyOf(parts) => {
+            let mut acc = BTreeSet::new();
+            for part in parts {
+                acc.extend(eval_predicate(part, candidates, groups, depth + 1));
+            }
+            acc
+        }
+        CategoryPredicate::AllOf(parts) => {
+            let mut acc = candidates.clone();
+            for part in parts {
+                acc = eval_predicate(part, &acc, groups, depth + 1);
+                if acc.is_empty() {
+                    break;
+                }
+            }
+            acc
+        }
+        CategoryPredicate::Not(inner) => {
+            let excluded = eval_predicate(inner, candidates, groups, depth + 1);
+            candidates.difference(&excluded).copied().collect()
+        }
+    }
+}
+
+/// Filter library apps across heterogeneous categories (`Favorites`, `Hidden`,
+/// `StaticSteam`, `DynamicSteam`, `LocalShelf`, `Platform`, `Tag`).
+///
+/// `HiddenPolicy` is applied before predicate evaluation so hidden apps never
+/// leak through `ExcludeHidden` (including under `Not(...)` predicates).
+pub fn filter_category_apps(
+    catalog: Option<&[AppId]>,
+    groups: &[CategoryGroup],
+    filter: &CategoryFilter,
+) -> BTreeSet<AppId> {
+    let (universe, dropped_catalog, out_of_catalog) = normalized_universe(catalog, groups);
+    let hidden = collect_hidden_apps(&universe, groups);
+    let mut current: BTreeSet<AppId> = match filter.hidden {
+        HiddenPolicy::ExcludeHidden => universe.difference(&hidden).copied().collect(),
+        HiddenPolicy::IncludeHidden => universe.clone(),
+        HiddenPolicy::OnlyHidden => hidden.clone(),
+    };
+    for pred in &filter.predicates {
+        current = eval_predicate(pred, &current, groups, 0);
+        if current.is_empty() {
+            break;
+        }
+    }
+    tracing::debug!(
+        universe = universe.len(),
+        hidden = hidden.len(),
+        matched = current.len(),
+        predicate_count = filter.predicates.len(),
+        catalog_dropped = dropped_catalog,
+        out_of_catalog = out_of_catalog.len(),
+        hidden_policy = ?filter.hidden,
+        "collections: evaluated heterogeneous category filter"
+    );
+    current
+}
+
+/// Per-group membership counts with exact visible/hidden split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupCount {
+    pub id: String,
+    pub name: String,
+    pub canonical_name: String,
+    pub kind: CategoryKind,
+    pub is_empty_name: bool,
+    pub total_count: usize,
+    pub visible_count: usize,
+    pub hidden_count: usize,
+    pub out_of_catalog_count: usize,
+}
+
+/// Deduplicated counts for overlapping / case-variant category names sharing
+/// the same non-empty `canonical_category_name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedCategoryCount {
+    pub canonical_name: String,
+    pub display_name: String,
+    pub source_group_ids: Vec<String>,
+    pub kinds: BTreeSet<CategoryKind>,
+    pub total_count: usize,
+    pub visible_count: usize,
+    pub hidden_count: usize,
+    pub duplicate_overlap_count: usize,
+}
+
+/// Aggregate duplicate-free and hidden-aware counts across all heterogeneous
+/// categories.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CategorySummary {
+    pub unique_total: usize,
+    pub unique_visible: usize,
+    pub unique_hidden: usize,
+    pub unique_favorites: usize,
+    pub visible_favorites: usize,
+    pub unique_categorized_visible: usize,
+    pub unique_uncategorized_visible: usize,
+    pub hidden_also_in_other_groups: usize,
+    pub out_of_catalog_apps: usize,
+    pub catalog_duplicates_dropped: usize,
+    pub per_group: Vec<GroupCount>,
+    pub by_canonical_name: BTreeMap<String, MergedCategoryCount>,
+    pub unnamed_group_ids: Vec<String>,
+}
+
+/// Compute exact duplicate-free and hidden-aware counts across heterogeneous
+/// categories, isolating empty-named categories and deduplicating overlapping
+/// or case-variant category names without double-counting or under-counting.
+pub fn summarize_categories(catalog: Option<&[AppId]>, groups: &[CategoryGroup]) -> CategorySummary {
+    let (universe, catalog_duplicates_dropped, out_of_catalog) = normalized_universe(catalog, groups);
+    let hidden = collect_hidden_apps(&universe, groups);
+    let mut favorites = BTreeSet::new();
+    let mut categorized_visible = BTreeSet::new();
+    let mut hidden_in_other = BTreeSet::new();
+    let mut per_group = Vec::with_capacity(groups.len());
+    let mut unnamed_group_ids = Vec::new();
+
+    struct MergeAcc {
+        display_name: String,
+        source_group_ids: Vec<String>,
+        kinds: BTreeSet<CategoryKind>,
+        games: BTreeSet<AppId>,
+        raw_member_sum: usize,
+    }
+    let mut merged: BTreeMap<String, MergeAcc> = BTreeMap::new();
+
+    for g in groups {
+        let canonical = g.canonical_name();
+        let is_empty_name = canonical.is_empty();
+        let is_hidden_group = g.effective_hidden();
+        let is_fav_group = g.effective_favorites();
+
+        let mut in_universe = BTreeSet::new();
+        let mut group_out_of_catalog = 0usize;
+        for &id in &g.games {
+            if id == 0 {
+                continue;
+            }
+            if universe.contains(&id) {
+                in_universe.insert(id);
+            } else {
+                group_out_of_catalog += 1;
+            }
+        }
+
+        let total_count = in_universe.len();
+        let hidden_count = if is_hidden_group {
+            total_count
+        } else {
+            in_universe.iter().filter(|id| hidden.contains(*id)).count()
+        };
+        let visible_count = total_count.saturating_sub(hidden_count);
+
+        if is_fav_group {
+            favorites.extend(in_universe.iter().copied());
+        }
+        if !is_hidden_group {
+            for &id in &in_universe {
+                if hidden.contains(&id) {
+                    hidden_in_other.insert(id);
+                } else {
+                    categorized_visible.insert(id);
+                }
+            }
+        }
+
+        if !g.kind.is_system() && !is_hidden_group && !is_fav_group {
+            if is_empty_name {
+                unnamed_group_ids.push(g.id.clone());
+            } else {
+                let acc = merged.entry(canonical.clone()).or_insert_with(|| MergeAcc {
+                    display_name: g.name.trim().to_owned(),
+                    source_group_ids: Vec::new(),
+                    kinds: BTreeSet::new(),
+                    games: BTreeSet::new(),
+                    raw_member_sum: 0,
+                });
+                acc.source_group_ids.push(g.id.clone());
+                acc.kinds.insert(g.kind);
+                acc.raw_member_sum = acc.raw_member_sum.saturating_add(total_count);
+                acc.games.extend(in_universe.iter().copied());
+            }
+        }
+
+        per_group.push(GroupCount {
+            id: g.id.clone(),
+            name: g.name.clone(),
+            canonical_name: canonical,
+            kind: g.kind,
+            is_empty_name,
+            total_count,
+            visible_count,
+            hidden_count,
+            out_of_catalog_count: group_out_of_catalog,
+        });
+    }
+
+    let mut canonical_collisions = 0usize;
+    let by_canonical_name: BTreeMap<String, MergedCategoryCount> = merged
+        .into_iter()
+        .map(|(key, acc)| {
+            if acc.source_group_ids.len() > 1 {
+                canonical_collisions += 1;
+            }
+            let total_count = acc.games.len();
+            let hidden_count = acc.games.iter().filter(|id| hidden.contains(*id)).count();
+            let visible_count = total_count.saturating_sub(hidden_count);
+            let duplicate_overlap_count = acc.raw_member_sum.saturating_sub(total_count);
+            (
+                key.clone(),
+                MergedCategoryCount {
+                    canonical_name: key,
+                    display_name: acc.display_name,
+                    source_group_ids: acc.source_group_ids,
+                    kinds: acc.kinds,
+                    total_count,
+                    visible_count,
+                    hidden_count,
+                    duplicate_overlap_count,
+                },
+            )
+        })
+        .collect();
+
+    let unique_total = universe.len();
+    let unique_hidden = hidden.len();
+    let unique_visible = unique_total.saturating_sub(unique_hidden);
+    let unique_favorites = favorites.len();
+    let visible_favorites = favorites.difference(&hidden).count();
+    let unique_categorized_visible = categorized_visible.len();
+    let unique_uncategorized_visible = unique_visible.saturating_sub(unique_categorized_visible);
+    let hidden_also_in_other_groups = hidden_in_other.len();
+    let out_of_catalog_apps = out_of_catalog.len();
+
+    if !unnamed_group_ids.is_empty() || canonical_collisions > 0 || out_of_catalog_apps > 0 {
+        tracing::warn!(
+            unnamed_groups = unnamed_group_ids.len(),
+            canonical_collisions,
+            out_of_catalog_apps,
+            hidden_also_in_other_groups,
+            "collections: category summary resolved anomalies without double-counting"
+        );
+    } else {
+        tracing::debug!(
+            unique_total,
+            unique_visible,
+            unique_hidden,
+            unique_favorites,
+            visible_favorites,
+            hidden_also_in_other_groups,
+            groups = per_group.len(),
+            "collections: computed category summary"
+        );
+    }
+
+    CategorySummary {
+        unique_total,
+        unique_visible,
+        unique_hidden,
+        unique_favorites,
+        visible_favorites,
+        unique_categorized_visible,
+        unique_uncategorized_visible,
+        hidden_also_in_other_groups,
+        out_of_catalog_apps,
+        catalog_duplicates_dropped,
+        per_group,
+        by_canonical_name,
+        unnamed_group_ids,
+    }
 }
 
 #[cfg(test)]
@@ -296,6 +931,244 @@ mod tests {
         assert!(a.starts_with("uc-") && a.len() == 15);
         assert_ne!(a, b);
     }
+
+    #[test]
+    fn p08_02_heterogeneous_category_filtering_mixed_predicates_and_hidden_policy() {
+        let catalog = [10, 20, 30, 40, 50, 60, 70, 80, 10, 0];
+        let groups = vec![
+            CategoryGroup::from_steam("favorite", &e("Favorites", &[10, 20, 50]), false),
+            CategoryGroup::from_steam("hidden", &e("Hidden", &[20, 60]), false),
+            CategoryGroup::from_steam("uc-static", &e("Co-op Nights", &[10, 30, 60]), false),
+            CategoryGroup::from_steam("uc-dyn", &e("Installed RPGs", &[10, 20, 40]), true),
+            CategoryGroup::from_local_shelf(64, &e("Upscaling · DLSS SR", &[10, 40, 50]), ),
+            CategoryGroup::new("plat:deck", "Steam Deck Verified", CategoryKind::Platform, [10, 20, 30, 70]),
+            CategoryGroup::new("plat:native", "Linux Native", CategoryKind::Platform, [40, 70]),
+            CategoryGroup::new("tag:dlss", "DLSS SR", CategoryKind::Tag, [10, 40, 60]),
+            CategoryGroup::new("tag:hdr", "HDR", CategoryKind::Tag, [30, 50]),
+        ];
+
+        // 1. Default ExcludeHidden excludes hidden apps (20, 60) even when present in Favorites/Dynamic/Tag.
+        let fav_visible = filter_category_apps(
+            Some(&catalog),
+            &groups,
+            &CategoryFilter {
+                hidden: HiddenPolicy::ExcludeHidden,
+                predicates: vec![CategoryPredicate::Kind(CategoryKind::Favorites)],
+            },
+        );
+        assert_eq!(fav_visible, BTreeSet::from([10, 50]));
+
+        // 2. IncludeHidden surfaces hidden favorites too.
+        let fav_all = filter_category_apps(
+            Some(&catalog),
+            &groups,
+            &CategoryFilter {
+                hidden: HiddenPolicy::IncludeHidden,
+                predicates: vec![CategoryPredicate::Kind(CategoryKind::Favorites)],
+            },
+        );
+        assert_eq!(fav_all, BTreeSet::from([10, 20, 50]));
+
+        // 3. OnlyHidden intersects hidden apps with mixed heterogeneous predicates (hidden AND tag:dlss -> 60).
+        let hidden_dlss = filter_category_apps(
+            Some(&catalog),
+            &groups,
+            &CategoryFilter {
+                hidden: HiddenPolicy::OnlyHidden,
+                predicates: vec![CategoryPredicate::Tag("  dlss\u{3000}sr ".into())],
+            },
+        );
+        assert_eq!(hidden_dlss, BTreeSet::from([60]));
+
+        // 4. Mixed predicate: (Platform("Steam Deck Verified") OR Platform("Linux Native")) AND DynamicOnly AND Not(Tag("HDR")).
+        // Deck|Native visible = {10, 30, 40, 70}; DynamicOnly visible = {10, 40}; Not(HDR) keeps {10, 40}.
+        let mixed = filter_category_apps(
+            Some(&catalog),
+            &groups,
+            &CategoryFilter {
+                hidden: HiddenPolicy::ExcludeHidden,
+                predicates: vec![
+                    CategoryPredicate::AnyOf(vec![
+                        CategoryPredicate::Platform("steam   deck verified".into()),
+                        CategoryPredicate::Platform("LINUX NATIVE".into()),
+                    ]),
+                    CategoryPredicate::DynamicOnly,
+                    CategoryPredicate::Not(Box::new(CategoryPredicate::Tag("hdr".into()))),
+                ],
+            },
+        );
+        assert_eq!(mixed, BTreeSet::from([10, 40]));
+
+        // 5. StaticOnly vs DynamicOnly separation (app 40 is in LocalShelf + Dynamic, app 30 is StaticSteam only).
+        let static_not_dynamic = filter_category_apps(
+            Some(&catalog),
+            &groups,
+            &CategoryFilter {
+                hidden: HiddenPolicy::ExcludeHidden,
+                predicates: vec![
+                    CategoryPredicate::StaticOnly,
+                    CategoryPredicate::Not(Box::new(CategoryPredicate::DynamicOnly)),
+                ],
+            },
+        );
+        // Visible static = {10, 30, 40, 50}; visible dynamic = {10, 40} -> difference = {30, 50}.
+        assert_eq!(static_not_dynamic, BTreeSet::from([30, 50]));
+
+        // 6. Not(...) under ExcludeHidden must NEVER leak hidden apps (20, 60).
+        let visible_not_fav = filter_category_apps(
+            Some(&catalog),
+            &groups,
+            &CategoryFilter {
+                hidden: HiddenPolicy::ExcludeHidden,
+                predicates: vec![CategoryPredicate::Not(Box::new(CategoryPredicate::Kind(
+                    CategoryKind::Favorites,
+                )))],
+            },
+        );
+        assert_eq!(visible_not_fav, BTreeSet::from([30, 40, 70, 80]));
+
+        // 7. Empty combinators & empty/invisible query names fail safely without matching unnamed groups.
+        let mut with_unnamed = groups.clone();
+        with_unnamed.push(CategoryGroup::new("uc-unnamed", "   \u{200b}  ", CategoryKind::StaticSteam, [80]));
+        for empty_pred in [
+            CategoryPredicate::AnyOf(vec![]),
+            CategoryPredicate::GroupId(String::new()),
+            CategoryPredicate::GroupName("   \u{200b}\u{feff} ".into()),
+            CategoryPredicate::Platform(String::new()),
+            CategoryPredicate::Tag("\t\n".into()),
+        ] {
+            let res = filter_category_apps(
+                Some(&catalog),
+                &with_unnamed,
+                &CategoryFilter { hidden: HiddenPolicy::IncludeHidden, predicates: vec![empty_pred] },
+            );
+            assert!(res.is_empty());
+        }
+        // Empty AllOf([]) is vacuously true over the hidden-policy candidate set.
+        let all_visible = filter_category_apps(
+            Some(&catalog),
+            &with_unnamed,
+            &CategoryFilter {
+                hidden: HiddenPolicy::ExcludeHidden,
+                predicates: vec![CategoryPredicate::AllOf(vec![])],
+            },
+        );
+        assert_eq!(all_visible, BTreeSet::from([10, 30, 40, 50, 70, 80]));
+
+        // 8. Excessively nested predicates fail closed cleanly without stack overflow.
+        let mut deep = CategoryPredicate::Kind(CategoryKind::Favorites);
+        for _ in 0..=MAX_FILTER_DEPTH {
+            deep = CategoryPredicate::AllOf(vec![deep]);
+        }
+        let deep_res = filter_category_apps(
+            Some(&catalog),
+            &groups,
+            &CategoryFilter { hidden: HiddenPolicy::IncludeHidden, predicates: vec![deep] },
+        );
+        assert!(deep_res.is_empty());
+    }
+
+    #[test]
+    fn p08_02_duplicate_hidden_overlapping_and_empty_category_counting_invariants() {
+        // Catalog contains duplicates (10 twice, 20 twice) and invalid AppId 0, plus uncategorized 80.
+        let catalog = [10, 10, 20, 20, 30, 40, 50, 80, 0];
+        let groups = vec![
+            // App 20 is in BOTH Hidden (twice across two hidden sources) AND Favorites AND overlapping RPG categories.
+            CategoryGroup::from_steam("favorite", &e("Favorites", &[10, 20]), false),
+            CategoryGroup::from_steam("hidden", &e("", &[20, 50, 999]), false),
+            CategoryGroup::new("hidden-extra", "Hidden", CategoryKind::Hidden, [20, 0]),
+            // Case-variant, whitespace-variant, and invisible-char overlapping custom/local/tag groups sharing 10 and 20!
+            CategoryGroup::new("uc-rpg-1", "  RPG  Classics ", CategoryKind::StaticSteam, [10, 20, 30, 10, 999]),
+            CategoryGroup::new("local:64", "rpg\u{3000}classics", CategoryKind::LocalShelf, [20, 30, 40]),
+            CategoryGroup::new("tag:rpg", "RPG\u{200b} Classics", CategoryKind::Tag, [10, 40]),
+            // Empty / whitespace-only / invisible-only category names must stay isolated, never merged together.
+            CategoryGroup::new("uc-blank-1", "", CategoryKind::StaticSteam, [30]),
+            CategoryGroup::new("uc-blank-2", " \u{200b}\u{feff}\t ", CategoryKind::LocalShelf, [40]),
+            // Empty group with zero members.
+            CategoryGroup::new("uc-empty", "Empty Shelf", CategoryKind::LocalShelf, []),
+        ];
+
+        let summary = summarize_categories(Some(&catalog), &groups);
+        // Universe = {10, 20, 30, 40, 50, 80} -> 6 unique valid apps.
+        assert_eq!(summary.unique_total, 6);
+        assert_eq!(summary.catalog_duplicates_dropped, 3); // duplicate 10, duplicate 20, invalid 0
+        assert_eq!(summary.unique_hidden, 2); // {20, 50}
+        assert_eq!(summary.unique_visible, 4); // {10, 30, 40, 80}
+        assert_eq!(summary.unique_visible + summary.unique_hidden, summary.unique_total);
+        assert_eq!(summary.unique_favorites, 2); // {10, 20}
+        assert_eq!(summary.visible_favorites, 1); // {10}
+        assert_eq!(summary.unique_categorized_visible, 3); // {10, 30, 40}
+        assert_eq!(summary.unique_uncategorized_visible, 1); // {80}
+        assert_eq!(
+            summary.unique_categorized_visible + summary.unique_uncategorized_visible,
+            summary.unique_visible
+        );
+        // Hidden app 20 is in Favorite + RPG groups; hidden app 50 is ONLY in Hidden.
+        assert_eq!(summary.hidden_also_in_other_groups, 1);
+        // App 999 is referenced by groups but absent from catalog (counted once, never inflating unique_total).
+        assert_eq!(summary.out_of_catalog_apps, 1);
+
+        // Every per-group row obeys visible + hidden == total.
+        for g in &summary.per_group {
+            assert_eq!(g.visible_count + g.hidden_count, g.total_count, "group {}", g.id);
+        }
+        let rpg_steam = summary.per_group.iter().find(|g| g.id == "uc-rpg-1").unwrap();
+        assert_eq!((rpg_steam.total_count, rpg_steam.visible_count, rpg_steam.hidden_count, rpg_steam.out_of_catalog_count), (3, 2, 1, 1));
+
+        // Canonical merge consolidates all 3 "rpg classics" variants without double-counting shared apps!
+        // Raw member counts: uc-rpg-1 ({10,20,30}=3) + local:64 ({20,30,40}=3) + tag:rpg ({10,40}=2) = 8 raw -> 4 unique ({10,20,30,40}), overlap=4.
+        let merged_rpg = &summary.by_canonical_name["rpg classics"];
+        assert_eq!(merged_rpg.source_group_ids, vec!["uc-rpg-1", "local:64", "tag:rpg"]);
+        assert_eq!(
+            merged_rpg.kinds,
+            BTreeSet::from([CategoryKind::StaticSteam, CategoryKind::LocalShelf, CategoryKind::Tag])
+        );
+        assert_eq!((merged_rpg.total_count, merged_rpg.visible_count, merged_rpg.hidden_count), (4, 3, 1));
+        assert_eq!(merged_rpg.duplicate_overlap_count, 4);
+
+        // Empty-named groups are isolated in unnamed_group_ids and NEVER inserted under key "".
+        assert!(!summary.by_canonical_name.contains_key(""));
+        assert_eq!(summary.unnamed_group_ids, vec!["uc-blank-1", "uc-blank-2"]);
+
+        // Empty Shelf still appears cleanly with 0 counts.
+        let empty_shelf = &summary.by_canonical_name["empty shelf"];
+        assert_eq!((empty_shelf.total_count, empty_shelf.visible_count, empty_shelf.hidden_count), (0, 0, 0));
+
+        // Open-universe mode (catalog = None) includes 999 as hidden + in uc-rpg-1 without double-counting.
+        let open = summarize_categories(None, &groups);
+        assert_eq!(open.out_of_catalog_apps, 0);
+        assert_eq!(open.unique_total, 6); // {10, 20, 30, 40, 50, 999} (no uncategorized 80)
+        assert_eq!(open.unique_hidden, 3); // {20, 50, 999}
+        assert_eq!(open.unique_visible, 3); // {10, 30, 40}
+        assert_eq!(open.hidden_also_in_other_groups, 2); // {20, 999}
+    }
+
+    #[test]
+    fn p08_02_steam_collection_bridge_and_whitespace_merge_fallback() {
+        let dyn_col = model::SteamCollection {
+            id: "uc-dyn-1".into(),
+            name: "Deck Verified".into(),
+            games: vec![10, 10, 0, 20],
+            dynamic: true,
+        };
+        let fav_col = model::SteamCollection {
+            id: "favorite".into(),
+            name: String::new(),
+            games: vec![20, 30],
+            dynamic: false,
+        };
+        let g_dyn = CategoryGroup::from_steam_collection(&dyn_col);
+        let g_fav = CategoryGroup::from_steam_collection(&fav_col);
+        assert_eq!(g_dyn.kind, CategoryKind::DynamicSteam);
+        assert_eq!(g_dyn.games, BTreeSet::from([10, 20]));
+        assert_eq!(g_fav.kind, CategoryKind::Favorites);
+        assert_eq!(g_fav.games, BTreeSet::from([20, 30]));
+
+        // Whitespace-only local name on first sync falls back to remote name.
+        let local = map(&[("uc-1", e("   ", &[1]))]);
+        let remote = map(&[("uc-1", e("Remote Name", &[2]))]);
+        assert_eq!(merge(&Collections::new(), &local, &remote)["uc-1"], e("Remote Name", &[1, 2]));
+    }
 }
 
 
@@ -348,16 +1221,7 @@ pub mod local {
     }
 
     fn has_invisible_format_char(name: &str) -> bool {
-        name.chars().any(|c| {
-            matches!(
-                c,
-                '\u{061c}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}'
-                    | '\u{feff}'
-            )
-        })
+        name.chars().any(super::is_invisible_format_char)
     }
 
     fn valid(name: &str) -> bool {
@@ -365,6 +1229,7 @@ pub mod local {
             && name.trim() == name
             && name.chars().count() <= MAX_NAME_CHARS
             && !name.chars().any(char::is_control)
+            && !super::canonical_category_name(name).is_empty()
     }
 
     fn valid_edit_name(name: &str) -> bool {
@@ -374,21 +1239,62 @@ pub mod local {
     impl Shelf {
         pub fn groups(&self) -> &[Entry] { &self.groups }
 
+        /// Count distinct non-zero apps across all local shelves, split into
+        /// `(unique_visible, unique_hidden_overlap)` so apps shared by multiple
+        /// shelves or marked hidden are never double-counted or under-counted.
+        pub fn count_visible_members(&self, hidden: &std::collections::BTreeSet<AppId>) -> (usize, usize) {
+            let mut visible = std::collections::BTreeSet::new();
+            let mut hidden_overlap = std::collections::BTreeSet::new();
+            for group in &self.groups {
+                for &id in &group.games {
+                    if id == 0 {
+                        continue;
+                    }
+                    if hidden.contains(&id) {
+                        hidden_overlap.insert(id);
+                    } else {
+                        visible.insert(id);
+                    }
+                }
+            }
+            (visible.len(), hidden_overlap.len())
+        }
+
         fn path(owner: u64) -> std::path::PathBuf {
             crate::store::config_dir().join(format!("local-collections-{owner}.json"))
         }
 
         fn decode(owner: u64, input: io::Result<Vec<u8>>) -> Result<Self, Error> {
-            if owner == 0 { return Err(Error::Account); }
+            if owner == 0 {
+                tracing::warn!(reason = "zero_owner", "collections::local: decode rejected");
+                return Err(Error::Account);
+            }
             let mut data: Shelf = match input {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Shelf { owner, groups: vec![], ids: vec![], generation: 0 },
-                Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| Error::Storage)?,
-                Err(_) => return Err(Error::Storage),
+                Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
+                    tracing::warn!(reason = "invalid_json", "collections::local: snapshot decode failed");
+                    Error::Storage
+                })?,
+                Err(e) => {
+                    tracing::warn!(reason = "io_read_failed", kind = ?e.kind(), "collections::local: snapshot read failed");
+                    return Err(Error::Storage);
+                }
             };
-            if data.owner != owner { return Err(Error::Account); }
+            if data.owner != owner {
+                tracing::warn!(reason = "owner_mismatch", "collections::local: snapshot owner mismatch");
+                return Err(Error::Account);
+            }
             let mut names = std::collections::BTreeSet::new();
-            if data.groups.len() > MAX_SHELVES || data.groups.iter().any(|g|
-                !valid(&g.name) || !names.insert(g.name.to_lowercase()) || g.games.contains(&0)) {
+            if data.groups.len() > MAX_SHELVES
+                || data.groups.iter().any(|g| {
+                    !valid(&g.name) || !names.insert(canonical_name(&g.name)) || g.games.contains(&0)
+                })
+            {
+                tracing::warn!(
+                    group_count = data.groups.len(),
+                    reason = "invalid_or_duplicate_group",
+                    "collections::local: snapshot validation failed"
+                );
                 return Err(Error::Storage);
             }
             if data.generation == 0 && data.ids.is_empty() {
@@ -397,6 +1303,13 @@ pub mod local {
             let mut seen = std::collections::BTreeSet::new();
             if data.ids.len() != data.groups.len() || data.ids.iter().any(|&id|
                 !seen.insert(id) || id >= LEGACY_ID_BASE && id - LEGACY_ID_BASE >= data.generation) {
+                tracing::warn!(
+                    group_count = data.groups.len(),
+                    id_count = data.ids.len(),
+                    generation = data.generation,
+                    reason = "invalid_shelf_ids",
+                    "collections::local: snapshot id table invalid"
+                );
                 return Err(Error::Storage);
             }
             Ok(data)
@@ -520,14 +1433,32 @@ pub mod local {
             &mut self, owner: u64, edit: Edit<'_>, path: &std::path::Path,
             write: impl FnOnce(&std::path::Path, &[u8]) -> io::Result<()>,
         ) -> Result<(), Error> {
-            let next = self.edited(owner, edit)?;
-            let _lock = Self::lock(path)?;
-            if Self::decode(owner, std::fs::read(path))? != *self { return Err(Error::Stale); }
+            let next = self.edited(owner, edit).inspect_err(|err| {
+                tracing::debug!(error = ?err, generation = self.generation, "collections::local: edit rejected");
+            })?;
+            let _lock = Self::lock(path).inspect_err(|err| {
+                tracing::warn!(error = ?err, "collections::local: failed to acquire shelf lock");
+            })?;
+            if Self::decode(owner, std::fs::read(path))? != *self {
+                tracing::warn!(
+                    expected_generation = self.generation,
+                    "collections::local: disk snapshot diverged; refusing stale write"
+                );
+                return Err(Error::Stale);
+            }
             if next == *self { return Ok(()); }
             let bytes = serde_json::to_vec(&next).map_err(|_| Error::Storage)?;
-            write(path, &bytes).map_err(|_| Error::Storage)?;
+            write(path, &bytes).map_err(|e| {
+                tracing::warn!(kind = ?e.kind(), "collections::local: atomic snapshot write failed");
+                Error::Storage
+            })?;
             *self = next;
             REVISION.fetch_add(1, Ordering::Release);
+            tracing::debug!(
+                groups = self.groups.len(),
+                generation = self.generation,
+                "collections::local: committed shelf snapshot"
+            );
             Ok(())
         }
     }
@@ -752,6 +1683,25 @@ pub mod local {
                 &[("uc-tech-dlss".into(), Entry { name: "Upscaling · DLSS SR".into(), games: [30, 50].into() })],
                 &[]
             ).is_err());
+        }
+
+        #[test]
+        fn p08_02_local_shelf_decode_rejects_whitespace_duplicates_and_invisible_names_and_counts_hidden_cleanly() {
+            // Disk snapshot with whitespace-variant duplicate shelf names must fail closed.
+            let dup_ws = br#"{"owner":41,"groups":[{"name":"Steam  Deck","games":[10]},{"name":"steam deck","games":[20]}]}"#;
+            assert_eq!(Shelf::decode(41, Ok(dup_ws.to_vec())), Err(Error::Storage));
+
+            // Disk snapshot with invisible-only shelf name must fail closed.
+            let invisible_only = "{\"owner\":41,\"groups\":[{\"name\":\"\u{200b}\u{feff}\",\"games\":[10]}]}";
+            assert_eq!(Shelf::decode(41, Ok(invisible_only.as_bytes().to_vec())), Err(Error::Storage));
+
+            // Overlapping shelves + hidden members count accurately without double-counting.
+            let mut shelf = empty(41);
+            shelf = shelf.edited(41, Edit::CreateMany("Deck Verified", vec![10, 20, 30])).unwrap();
+            shelf = shelf.edited(41, Edit::CreateMany("DLSS SR", vec![20, 30, 40])).unwrap();
+            let hidden = [20, 99].into_iter().collect();
+            // Unique shelf apps = {10, 20, 30, 40}; hidden overlap = {20} (1); visible = {10, 30, 40} (3).
+            assert_eq!(shelf.count_visible_members(&hidden), (3, 1));
         }
     }
 }

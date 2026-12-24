@@ -229,9 +229,27 @@ enum UpdateReason {
     NotInstalled,
     ManifestChanged,
     TimestampNewer,
+    TimestampDrift,
     LegacySizeChanged,
     IncompleteLocalStage,
     MissingOrEmptyLocalDir,
+    CorruptLocalPath,
+}
+
+impl UpdateReason {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::UpToDate => "up_to_date",
+            Self::NotInstalled => "not_installed",
+            Self::ManifestChanged => "manifest_changed",
+            Self::TimestampNewer => "timestamp_newer",
+            Self::TimestampDrift => "timestamp_drift",
+            Self::LegacySizeChanged => "legacy_size_changed",
+            Self::IncompleteLocalStage => "incomplete_local_stage",
+            Self::MissingOrEmptyLocalDir => "missing_or_empty_local_dir",
+            Self::CorruptLocalPath => "corrupt_local_path",
+        }
+    }
 }
 
 const MAX_LOCAL_SCAN_DEPTH: usize = 16;
@@ -264,6 +282,11 @@ fn has_incomplete_sirpart(dir: &Path) -> bool {
         for entry in entries {
             seen += 1;
             if seen > MAX_LOCAL_SCAN_ENTRIES {
+                tracing::warn!(
+                    entries_scanned = seen,
+                    max_entries = MAX_LOCAL_SCAN_ENTRIES,
+                    "workshop: .sirpart scan reached entry limit"
+                );
                 return false;
             }
             let Ok(entry) = entry else { return true };
@@ -286,9 +309,12 @@ fn has_incomplete_sirpart(dir: &Path) -> bool {
 /// Remove leftover `.sirpart` files inside a private Workshop item directory
 /// ONLY after a full `depot::install` has committed every manifest file.
 /// Never follows symlinks and never touches non-`.sirpart` mod files.
-fn cleanup_orphan_sirparts(dir: &Path) {
+/// Returns `(removed_count, failed_count, scan_truncated)`.
+fn cleanup_orphan_sirparts(dir: &Path) -> (usize, usize, bool) {
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
     let mut seen = 0usize;
+    let mut removed = 0usize;
+    let mut failed = 0usize;
     while let Some((cur, depth)) = stack.pop() {
         let Ok(meta) = std::fs::symlink_metadata(&cur) else { continue };
         if !meta.is_dir() || !plain_record_part(&meta) {
@@ -298,7 +324,7 @@ fn cleanup_orphan_sirparts(dir: &Path) {
         for entry in entries.flatten() {
             seen += 1;
             if seen > MAX_LOCAL_SCAN_ENTRIES {
-                return;
+                return (removed, failed, true);
             }
             let path = entry.path();
             let Ok(em) = std::fs::symlink_metadata(&path) else { continue };
@@ -306,17 +332,22 @@ fn cleanup_orphan_sirparts(dir: &Path) {
                 continue;
             }
             if em.is_file() && is_sirpart_name(&entry.file_name()) {
-                let _ = std::fs::remove_file(&path);
+                match std::fs::remove_file(&path) {
+                    Ok(()) => removed += 1,
+                    Err(_) => failed += 1,
+                }
             } else if em.is_dir() && depth < MAX_LOCAL_SCAN_DEPTH {
                 stack.push((path, depth + 1));
             }
         }
     }
+    (removed, failed, false)
 }
 
 /// Decide whether one Workshop item is genuinely up-to-date or requires an
 /// install/update/resume pass. Recognizes pre-isolation Aurora records in
-/// `external_dir` without trusting a Steam copy whose own ACF is stale.
+/// `external_dir` without trusting a Steam copy whose own ACF is stale or
+/// masking a corrupt/symlinked private path.
 #[allow(clippy::too_many_arguments)]
 fn classify_item_update(
     installed: Option<&Installed>,
@@ -327,7 +358,13 @@ fn classify_item_update(
     remote_updated: u32,
     remote_file_size: u64,
 ) -> UpdateReason {
-    let private_dir_exists = is_plain_dir(private_dir);
+    let private_meta = std::fs::symlink_metadata(private_dir).ok();
+    let private_dir_present = private_meta.is_some();
+    let private_dir_exists = private_meta.as_ref().is_some_and(|m| m.is_dir() && plain_record_part(m));
+    if private_dir_present && !private_dir_exists {
+        return UpdateReason::CorruptLocalPath;
+    }
+
     let steam_current = external_dir_exists
         && external_record.is_some_and(|(m, t)| {
             m == Some(remote_manifest) && t.is_some_and(|n| n >= u64::from(remote_updated))
@@ -335,18 +372,21 @@ fn classify_item_update(
 
     if let Some(i) = installed {
         if i.manifest != remote_manifest {
-            return if !private_dir_exists && steam_current {
+            return if !private_dir_present && steam_current {
                 UpdateReason::UpToDate
             } else {
                 UpdateReason::ManifestChanged
             };
         }
         if i.updated < remote_updated {
-            return if !private_dir_exists && steam_current {
+            return if !private_dir_present && steam_current {
                 UpdateReason::UpToDate
             } else {
                 UpdateReason::TimestampNewer
             };
+        }
+        if remote_manifest == 0 && remote_updated > 0 && i.updated > remote_updated {
+            return UpdateReason::TimestampDrift;
         }
         if remote_manifest == 0 && remote_file_size > 0 && i.size != remote_file_size {
             return UpdateReason::LegacySizeChanged;
@@ -371,7 +411,7 @@ fn classify_item_update(
         return UpdateReason::MissingOrEmptyLocalDir;
     }
 
-    if !private_dir_exists && steam_current {
+    if !private_dir_present && steam_current {
         return UpdateReason::UpToDate;
     }
     UpdateReason::NotInstalled
@@ -437,6 +477,12 @@ where
                                     let c = Arc::new(builder);
                                     if c.server_count() == 0 {
                                         let msg = "Steam returned no eligible content servers".to_string();
+                                        tracing::warn!(
+                                            app_id = app,
+                                            publishedfileid = d.publishedfileid(),
+                                            cell_id,
+                                            "workshop: no eligible CDN servers returned"
+                                        );
                                         *guard = CdnState::Failed(msg.clone());
                                         Err(msg)
                                     } else {
@@ -446,6 +492,13 @@ where
                                     }
                                 }
                                 Err(err) => {
+                                    tracing::warn!(
+                                        app_id = app,
+                                        publishedfileid = d.publishedfileid(),
+                                        cell_id,
+                                        error = %err,
+                                        "workshop: CDN server discovery failed"
+                                    );
                                     *guard = CdnState::Failed(err.clone());
                                     Err(err)
                                 }
@@ -453,15 +506,28 @@ where
                         }
                     }
                 }?;
-                depot_item(&conn, cdn, app, manifest, &dir, options.concurrency, options.limit_kbps).await
+                depot_item_with_id(&conn, cdn, app, d.publishedfileid(), manifest, &dir, options.concurrency, options.limit_kbps).await
             } else if !d.file_url().is_empty() {
                 if d.file_size() > MAX_LEGACY_ITEM_BYTES as u64 {
+                    tracing::warn!(
+                        app_id = app,
+                        publishedfileid = d.publishedfileid(),
+                        file_size = d.file_size(),
+                        max_bytes = MAX_LEGACY_ITEM_BYTES,
+                        "workshop: legacy item exceeds size cap"
+                    );
                     Err("Workshop item exceeds 512 MiB limit".into())
                 } else {
                     let expected_size = (d.file_size() > 0).then_some(d.file_size());
-                    legacy_item_with_size(d.file_url(), d.filename(), &[], expected_size, &dir).await
+                    let ctx = LegacyDiagContext { app_id: app, publishedfileid: d.publishedfileid() };
+                    legacy_item_with_context(ctx, d.file_url(), d.filename(), &[], expected_size, &dir).await
                 }
             } else {
+                tracing::warn!(
+                    app_id = app,
+                    publishedfileid = d.publishedfileid(),
+                    "workshop: item details contain neither manifest nor legacy file_url"
+                );
                 Err("Steam has no files for this item".into())
             }
         }
@@ -485,19 +551,38 @@ where
     I: FnMut(PublishedFileDetails, PathBuf) -> IFut,
     IFut: std::future::Future<Output = Result<u64, String>>,
 {
-    let ids = if items.is_empty() { subscriptions.await? } else { items };
+    let explicit_items = !items.is_empty();
+    let ids = if explicit_items { items } else { subscriptions.await? };
     let mut report = Report::default();
     let seed_ids: Vec<u64> = ids.into_iter().filter(|&id| id != 0).collect();
     if seed_ids.is_empty() {
+        tracing::debug!(app_id = app, explicit_items, "workshop sync skipped: no seed items");
         return Ok(report);
     }
+    tracing::debug!(app_id = app, seed_count = seed_ids.len(), explicit_items, "workshop sync starting");
 
     let owned = workshop_record_path(library, app).ok_or("Aurora Workshop record directory unavailable")?;
     let private = owned.parent().ok_or("invalid Aurora Workshop record")?;
     let ws = private.join("workshop");
-    let record = Record::read(&owned, app).map_err(|e| e.to_string())?;
+    let record = Record::read(&owned, app).map_err(|e| {
+        tracing::warn!(app_id = app, error = %e, "workshop: private Aurora record unreadable; aborting sync");
+        e.to_string()
+    })?;
     let external = depot::install::resolve_inside(library, "steamapps/workshop").ok();
-    let external_items = external.as_deref().and_then(|p| steam_records(p, app).ok()).unwrap_or_default();
+    let external_items = match external.as_deref() {
+        Some(p) => match steam_records(p, app) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(
+                    app_id = app,
+                    error = %e,
+                    "workshop: external Steam ACF unreadable; continuing with private record only"
+                );
+                BTreeMap::new()
+            }
+        },
+        None => BTreeMap::new(),
+    };
     let (resolved, _, gaps) = resolve_dependencies_bfs(
         seed_ids,
         MAX_DEPENDENCY_DEPTH,
@@ -530,12 +615,21 @@ where
     )
     .await?;
 
+    let mut up_to_date_count = 0usize;
     let mut pending: std::collections::BTreeSet<u64> = resolved.iter().map(|(id, _)| *id).collect();
     for (_, d) in &resolved {
         let id = d.publishedfileid();
         match take_detail(&mut pending, app, id, d.consumer_appid(), d.banned(), d.result() == 1) {
             None => continue,
             Some(false) => {
+                tracing::warn!(
+                    app_id = app,
+                    publishedfileid = id,
+                    consumer_appid = d.consumer_appid(),
+                    banned = d.banned(),
+                    result = d.result(),
+                    "workshop item unavailable for app"
+                );
                 report.failed.push((id, id.to_string(), "Workshop item unavailable for this game".into()));
                 continue;
             }
@@ -546,6 +640,7 @@ where
         let dir = match depot::install::resolve_inside(&ws, &format!("content/{app}/{id}")) {
             Ok(p) => p,
             Err(e) => {
+                tracing::warn!(app_id = app, publishedfileid = id, error = %e, "workshop item path rejected");
                 report.failed.push((id, title, e.to_string()));
                 continue;
             }
@@ -554,22 +649,65 @@ where
             .as_deref()
             .and_then(|ws| depot::install::resolve_inside(ws, &format!("content/{app}/{id}")).ok())
             .is_some_and(|p| is_plain_dir(&p));
-        if classify_item_update(
-            record.installed.get(&id),
+        let local_rec = record.installed.get(&id);
+        let reason = classify_item_update(
+            local_rec,
             external_items.get(&id).copied(),
             &dir,
             external_dir,
             manifest,
             d.time_updated(),
             d.file_size(),
-        ) == UpdateReason::UpToDate
-        {
+        );
+        if reason == UpdateReason::UpToDate {
+            up_to_date_count += 1;
+            if let Some(local) = local_rec
+                && local.updated > d.time_updated()
+            {
+                tracing::debug!(
+                    app_id = app,
+                    publishedfileid = id,
+                    manifest,
+                    local_updated = local.updated,
+                    remote_updated = d.time_updated(),
+                    reason = reason.code(),
+                    "workshop item up-to-date despite local timestamp ahead of remote"
+                );
+            } else {
+                tracing::debug!(
+                    app_id = app,
+                    publishedfileid = id,
+                    manifest,
+                    remote_updated = d.time_updated(),
+                    reason = reason.code(),
+                    "workshop item already up-to-date"
+                );
+            }
             continue;
         }
+        tracing::info!(
+            app_id = app,
+            publishedfileid = id,
+            reason = reason.code(),
+            local_manifest = local_rec.map(|i| i.manifest),
+            remote_manifest = manifest,
+            local_updated = local_rec.map(|i| i.updated),
+            remote_updated = d.time_updated(),
+            local_size = local_rec.map(|i| i.size),
+            remote_size = d.file_size(),
+            "workshop item requires update or install"
+        );
         let result = install_item(d.clone(), dir).await;
         match result {
             Ok(size) => {
-                tracing::info!("workshop {app}/{id} ({title}): {size} bytes");
+                tracing::info!(
+                    app_id = app,
+                    publishedfileid = id,
+                    manifest,
+                    size,
+                    reason = reason.code(),
+                    "workshop {app}/{id} ({title}): {size} bytes"
+                );
                 // Merge only the completed item against the latest private
                 // record; a simultaneous sync must not revert a sibling item.
                 match record_completed_item(
@@ -580,19 +718,44 @@ where
                 ) {
                     Ok(()) => report.downloaded.push((id, title)),
                     Err(e) => {
-                        tracing::warn!("workshop {app}/{id} record commit: {e}");
+                        tracing::warn!(
+                            app_id = app,
+                            publishedfileid = id,
+                            error = %e,
+                            "workshop {app}/{id} record commit: {e}"
+                        );
                         report.failed.push((id, title, e));
                     }
                 }
             }
             Err(e) => {
-                tracing::warn!("workshop {app}/{id}: {e}");
+                tracing::warn!(
+                    app_id = app,
+                    publishedfileid = id,
+                    manifest,
+                    reason = reason.code(),
+                    error = %e,
+                    "workshop {app}/{id}: {e}"
+                );
                 report.failed.push((id, title, e));
             }
         }
     }
     // Not returned is different from not queried. Never declare bounded,
     // unvisited children installed, absent, or successfully synchronized.
+    let deferred_count = gaps.deferred.len();
+    let ambiguous_count = gaps.ambiguous.len();
+    let missing_count = gaps.missing.len() + pending.len();
+    if deferred_count > 0 || ambiguous_count > 0 || missing_count > 0 {
+        tracing::warn!(
+            app_id = app,
+            deferred = deferred_count,
+            more_deferred = gaps.more_deferred,
+            ambiguous = ambiguous_count,
+            missing = missing_count,
+            "workshop sync encountered dependency resolution gaps"
+        );
+    }
     for (index, id) in gaps.deferred.into_iter().enumerate() {
         let why = if index == 0 && gaps.more_deferred {
             "Dependency not checked: traversal limit reached; additional items were not checked"
@@ -605,6 +768,13 @@ where
     for id in gaps.missing.into_iter().chain(pending) {
         report.failed.push((id, id.to_string(), "Steam returned no details for Workshop item".into()));
     }
+    tracing::info!(
+        app_id = app,
+        downloaded = report.downloaded.len(),
+        up_to_date = up_to_date_count,
+        failed = report.failed.len(),
+        "workshop sync finished"
+    );
     Ok(report)
 }
 
@@ -630,9 +800,10 @@ fn matches_workshop_manifest(manifest: &depot::Manifest, app: AppId, gid: u64) -
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn install_depot_manifest(
+async fn install_depot_manifest_ctx(
     cdn: Arc<depot::Cdn>,
     app: AppId,
+    publishedfileid: u64,
     gid: u64,
     mut manifest: depot::Manifest,
     key: Vec<u8>,
@@ -641,25 +812,80 @@ async fn install_depot_manifest(
     limit_kbps: u64,
 ) -> Result<u64, String> {
     if !matches_workshop_manifest(&manifest, app, gid) {
+        tracing::warn!(
+            app_id = app,
+            publishedfileid,
+            expected_gid = gid,
+            actual_depot = manifest.depot,
+            actual_gid = manifest.gid,
+            "workshop: depot manifest identity mismatch"
+        );
         return Err("Workshop depot manifest identity mismatch".into());
     }
     manifest.decrypt_names(&key).map_err(|e| e.to_string())?;
     let size = manifest.original_size;
+    let resuming = is_plain_dir(dir) && has_incomplete_sirpart(dir);
+    tracing::debug!(
+        app_id = app,
+        publishedfileid,
+        manifest_gid = gid,
+        original_size = size,
+        resuming,
+        "workshop: starting depot manifest install"
+    );
     depot::install::ensure_real_dir(dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let job = depot::DepotJob { depot: app, manifest, key, old: None };
     depot::install(cdn, dir, vec![job], workshop_progress(concurrency, limit_kbps))
         .await
-        .map_err(|e| e.to_string())?;
-    cleanup_orphan_sirparts(dir);
+        .map_err(|e| {
+            tracing::warn!(
+                app_id = app,
+                publishedfileid,
+                manifest_gid = gid,
+                resuming,
+                error = %e,
+                "workshop: depot manifest install failed; preserving staged files for resume"
+            );
+            e.to_string()
+        })?;
+    let (removed, failed, truncated) = cleanup_orphan_sirparts(dir);
+    if removed > 0 || failed > 0 || truncated {
+        tracing::debug!(
+            app_id = app,
+            publishedfileid,
+            manifest_gid = gid,
+            orphan_sirparts_removed = removed,
+            orphan_sirparts_failed = failed,
+            scan_truncated = truncated,
+            "workshop: cleaned up post-commit staging files"
+        );
+    }
     Ok(size)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+async fn install_depot_manifest(
+    cdn: Arc<depot::Cdn>,
+    app: AppId,
+    gid: u64,
+    manifest: depot::Manifest,
+    key: Vec<u8>,
+    dir: &Path,
+    concurrency: u32,
+    limit_kbps: u64,
+) -> Result<u64, String> {
+    install_depot_manifest_ctx(cdn, app, 0, gid, manifest, key, dir, concurrency, limit_kbps).await
+}
+
 /// An item stored as a manifest in the game's depot (depot id = app id).
-async fn depot_item(
+#[allow(clippy::too_many_arguments)]
+async fn depot_item_with_id(
     conn: &Connection,
     cdn: Arc<depot::Cdn>,
     app: AppId,
+    publishedfileid: u64,
     gid: u64,
     dir: &Path,
     concurrency: u32,
@@ -669,7 +895,7 @@ async fn depot_item(
     let code = crate::download::request_code(conn, app, app, gid, "public").await.map_err(|e| e.to_string())?;
     let raw = cdn.manifest(app, gid, code).await.map_err(|e| e.to_string())?;
     let manifest = depot::Manifest::from_cdn(&raw).map_err(|e| e.to_string())?;
-    install_depot_manifest(cdn, app, gid, manifest, key, dir, concurrency, limit_kbps).await
+    install_depot_manifest_ctx(cdn, app, publishedfileid, gid, manifest, key, dir, concurrency, limit_kbps).await
 }
 
 fn legacy_http() -> &'static reqwest::Client {
@@ -865,12 +1091,21 @@ struct LegacyResponse {
     body: LegacyBody,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct LegacyDiagContext {
+    app_id: AppId,
+    publishedfileid: u64,
+}
+
 fn strong_etag(raw: Option<&str>) -> Option<String> {
     let tag = raw?.trim();
-    if tag.is_empty()
+    if tag.len() < 2
         || tag.len() > 256
         || tag.starts_with("W/")
         || tag.starts_with("w/")
+        || !tag.starts_with('"')
+        || !tag.ends_with('"')
+        || tag[1..tag.len() - 1].contains('"')
         || tag.chars().any(char::is_control)
     {
         return None;
@@ -886,7 +1121,15 @@ fn parse_decimal_u64(s: &str) -> Option<u64> {
 }
 
 fn parse_content_range(header: &str) -> Option<(u64, u64, u64)> {
-    let rest = header.trim().strip_prefix("bytes ")?;
+    let trimmed = header.trim();
+    if trimmed.len() < 6 || !trimmed[..5].eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let after_unit = &trimmed[5..];
+    if !after_unit.starts_with([' ', '\t']) {
+        return None;
+    }
+    let rest = after_unit.trim_start_matches([' ', '\t']);
     let (range, total) = rest.split_once('/')?;
     let (start, end) = range.split_once('-')?;
     let start = parse_decimal_u64(start)?;
@@ -898,7 +1141,21 @@ fn parse_content_range(header: &str) -> Option<(u64, u64, u64)> {
     Some((start, end, total))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn fetch_legacy_with_resume<F, Fut>(
+    expected_size: Option<u64>,
+    has_sha: bool,
+    fetch: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(LegacyRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<LegacyResponse, LegacyFetchError>>,
+{
+    fetch_legacy_with_resume_ctx(LegacyDiagContext::default(), expected_size, has_sha, fetch).await
+}
+
+async fn fetch_legacy_with_resume_ctx<F, Fut>(
+    ctx: LegacyDiagContext,
     expected_size: Option<u64>,
     has_sha: bool,
     mut fetch: F,
@@ -908,20 +1165,29 @@ where
     Fut: std::future::Future<Output = Result<LegacyResponse, LegacyFetchError>>,
 {
     if expected_size.is_some_and(|len| len > MAX_LEGACY_ITEM_BYTES as u64) {
+        tracing::warn!(
+            app_id = ctx.app_id,
+            publishedfileid = ctx.publishedfileid,
+            expected_size,
+            "workshop: legacy expected_size exceeds 512 MiB cap"
+        );
         return Err("Workshop item exceeds 512 MiB limit".into());
     }
     let mut bytes = Vec::new();
     let mut known_total = expected_size;
     let mut validator_etag: Option<String> = None;
     let mut allow_range = true;
+    let mut resumed_any = false;
     let mut last_err = String::from("Workshop item download failed");
 
-    for _attempt in 0..MAX_LEGACY_ATTEMPTS {
+    for attempt in 0..MAX_LEGACY_ATTEMPTS {
+        let attempt_num = attempt + 1;
         let can_resume = allow_range
             && !bytes.is_empty()
             && (validator_etag.is_some() || has_sha)
             && known_total.is_none_or(|total| (bytes.len() as u64) < total);
         let req = if can_resume {
+            resumed_any = true;
             LegacyRequest {
                 range_start: Some(bytes.len() as u64),
                 if_range: validator_etag.clone(),
@@ -932,10 +1198,42 @@ where
         };
         allow_range = true;
 
+        if req.range_start.is_some() {
+            tracing::debug!(
+                app_id = ctx.app_id,
+                publishedfileid = ctx.publishedfileid,
+                attempt = attempt_num,
+                max_attempts = MAX_LEGACY_ATTEMPTS,
+                range_start = req.range_start,
+                has_if_range = req.if_range.is_some(),
+                known_total,
+                "workshop: resuming legacy download"
+            );
+        }
+
         let mut resp = match fetch(req.clone()).await {
             Ok(resp) => resp,
-            Err(LegacyFetchError::Fatal(err)) => return Err(err),
+            Err(LegacyFetchError::Fatal(err)) => {
+                tracing::warn!(
+                    app_id = ctx.app_id,
+                    publishedfileid = ctx.publishedfileid,
+                    attempt = attempt_num,
+                    error = %err,
+                    "workshop: fatal legacy fetch error; aborting retries"
+                );
+                return Err(err);
+            }
             Err(LegacyFetchError::Retryable(err)) => {
+                tracing::warn!(
+                    app_id = ctx.app_id,
+                    publishedfileid = ctx.publishedfileid,
+                    attempt = attempt_num,
+                    max_attempts = MAX_LEGACY_ATTEMPTS,
+                    bytes_received = bytes.len(),
+                    known_total,
+                    error = %err,
+                    "workshop: retryable legacy fetch error"
+                );
                 last_err = err;
                 continue;
             }
@@ -949,7 +1247,24 @@ where
                 if let (Some(cl), Some(exp)) = (resp.content_length, expected_size)
                     && cl != exp
                 {
+                    tracing::warn!(
+                        app_id = ctx.app_id,
+                        publishedfileid = ctx.publishedfileid,
+                        attempt = attempt_num,
+                        content_length = cl,
+                        expected_size = exp,
+                        "workshop: legacy Content-Length disagrees with declared file_size"
+                    );
                     return Err("Workshop item size mismatch".into());
+                }
+                if req.range_start.is_some() {
+                    tracing::info!(
+                        app_id = ctx.app_id,
+                        publishedfileid = ctx.publishedfileid,
+                        attempt = attempt_num,
+                        previous_bytes = bytes.len(),
+                        "workshop: server answered 200 to Range request; restarting full download"
+                    );
                 }
                 bytes.clear();
                 let init_cap = resp.content_length.unwrap_or(0).min(1024 * 1024) as usize;
@@ -965,6 +1280,13 @@ where
                         Ok(Some(chunk)) => {
                             append_capped(&mut bytes, &chunk, MAX_LEGACY_ITEM_BYTES)?;
                             if known_total.is_some_and(|total| bytes.len() as u64 > total) {
+                                tracing::warn!(
+                                    app_id = ctx.app_id,
+                                    publishedfileid = ctx.publishedfileid,
+                                    bytes_received = bytes.len(),
+                                    known_total,
+                                    "workshop: legacy download exceeded declared length"
+                                );
                                 return Err("Workshop item exceeded declared length".into());
                             }
                         }
@@ -976,25 +1298,66 @@ where
                     }
                 }
                 if let Some(e) = stream_err {
+                    tracing::warn!(
+                        app_id = ctx.app_id,
+                        publishedfileid = ctx.publishedfileid,
+                        attempt = attempt_num,
+                        max_attempts = MAX_LEGACY_ATTEMPTS,
+                        bytes_received = bytes.len(),
+                        known_total,
+                        can_resume_next = !bytes.is_empty() && (validator_etag.is_some() || has_sha),
+                        error = %e,
+                        "workshop: legacy 200 stream interrupted"
+                    );
                     last_err = e;
                     continue;
                 }
                 if let Some(cl) = resp.content_length
                     && bytes.len() as u64 != cl
                 {
+                    tracing::warn!(
+                        app_id = ctx.app_id,
+                        publishedfileid = ctx.publishedfileid,
+                        attempt = attempt_num,
+                        bytes_received = bytes.len(),
+                        content_length = cl,
+                        "workshop: legacy 200 download truncated before Content-Length"
+                    );
                     last_err = "truncated Workshop item download".into();
                     continue;
                 }
                 if let Some(exp) = expected_size
                     && bytes.len() as u64 != exp
                 {
+                    tracing::warn!(
+                        app_id = ctx.app_id,
+                        publishedfileid = ctx.publishedfileid,
+                        attempt = attempt_num,
+                        bytes_received = bytes.len(),
+                        expected_size = exp,
+                        "workshop: legacy 200 download length disagrees with expected_size"
+                    );
                     last_err = "Workshop item size mismatch".into();
                     continue;
                 }
+                tracing::debug!(
+                    app_id = ctx.app_id,
+                    publishedfileid = ctx.publishedfileid,
+                    attempt = attempt_num,
+                    bytes_received = bytes.len(),
+                    resumed = resumed_any,
+                    "workshop: legacy download completed via 200"
+                );
                 return Ok(bytes);
             }
             206 => {
                 let Some(offset) = req.range_start else {
+                    tracing::warn!(
+                        app_id = ctx.app_id,
+                        publishedfileid = ctx.publishedfileid,
+                        attempt = attempt_num,
+                        "workshop: unexpected 206 Partial Content without Range request; resetting"
+                    );
                     bytes.clear();
                     validator_etag = None;
                     known_total = expected_size;
@@ -1014,6 +1377,15 @@ where
                         && resp.content_length.is_none_or(|cl| cl == end - start + 1)
                         && etag_ok
                 }) else {
+                    tracing::warn!(
+                        app_id = ctx.app_id,
+                        publishedfileid = ctx.publishedfileid,
+                        attempt = attempt_num,
+                        requested_offset = offset,
+                        etag_ok,
+                        known_total,
+                        "workshop: 206 partial response mismatch; falling back to fresh full download"
+                    );
                     bytes.clear();
                     validator_etag = None;
                     known_total = expected_size;
@@ -1042,6 +1414,14 @@ where
                     }
                 }
                 if overflowed {
+                    tracing::warn!(
+                        app_id = ctx.app_id,
+                        publishedfileid = ctx.publishedfileid,
+                        attempt = attempt_num,
+                        bytes_received = bytes.len(),
+                        range_end = end,
+                        "workshop: 206 response overflowed Content-Range; falling back to fresh download"
+                    );
                     bytes.clear();
                     validator_etag = None;
                     known_total = expected_size;
@@ -1050,15 +1430,63 @@ where
                     continue;
                 }
                 if let Some(e) = stream_err {
+                    tracing::warn!(
+                        app_id = ctx.app_id,
+                        publishedfileid = ctx.publishedfileid,
+                        attempt = attempt_num,
+                        bytes_received = bytes.len(),
+                        known_total,
+                        error = %e,
+                        "workshop: legacy 206 resume stream interrupted"
+                    );
                     last_err = e;
                     continue;
                 }
                 if bytes.len() as u64 == total {
+                    tracing::debug!(
+                        app_id = ctx.app_id,
+                        publishedfileid = ctx.publishedfileid,
+                        attempt = attempt_num,
+                        bytes_received = bytes.len(),
+                        resumed = true,
+                        "workshop: legacy download completed via 206 resume"
+                    );
                     return Ok(bytes);
+                }
+                if bytes.len() as u64 == offset {
+                    tracing::warn!(
+                        app_id = ctx.app_id,
+                        publishedfileid = ctx.publishedfileid,
+                        attempt = attempt_num,
+                        offset,
+                        total,
+                        "workshop: 206 resume made zero progress; falling back to fresh download"
+                    );
+                    bytes.clear();
+                    validator_etag = None;
+                    known_total = expected_size;
+                    allow_range = false;
+                } else {
+                    tracing::debug!(
+                        app_id = ctx.app_id,
+                        publishedfileid = ctx.publishedfileid,
+                        attempt = attempt_num,
+                        bytes_received = bytes.len(),
+                        range_end = end,
+                        total,
+                        "workshop: partial 206 chunk advanced resume cursor"
+                    );
                 }
                 last_err = "truncated Workshop item download".into();
             }
             416 if req.range_start.is_some() => {
+                tracing::warn!(
+                    app_id = ctx.app_id,
+                    publishedfileid = ctx.publishedfileid,
+                    attempt = attempt_num,
+                    range_start = req.range_start,
+                    "workshop: HTTP 416 Range Not Satisfiable; resetting to full download"
+                );
                 bytes.clear();
                 validator_etag = None;
                 known_total = expected_size;
@@ -1066,13 +1494,38 @@ where
                 last_err = "Workshop HTTP status 416".into();
             }
             408 | 429 | 500..=599 => {
+                tracing::warn!(
+                    app_id = ctx.app_id,
+                    publishedfileid = ctx.publishedfileid,
+                    attempt = attempt_num,
+                    max_attempts = MAX_LEGACY_ATTEMPTS,
+                    status = resp.status,
+                    bytes_received = bytes.len(),
+                    "workshop: transient legacy HTTP status; retaining partial progress for retry"
+                );
                 last_err = format!("Workshop HTTP status {}", resp.status);
             }
             other => {
+                tracing::warn!(
+                    app_id = ctx.app_id,
+                    publishedfileid = ctx.publishedfileid,
+                    attempt = attempt_num,
+                    status = other,
+                    "workshop: permanent legacy HTTP error; aborting retries"
+                );
                 return Err(format!("Workshop HTTP status {other}"));
             }
         }
     }
+    tracing::warn!(
+        app_id = ctx.app_id,
+        publishedfileid = ctx.publishedfileid,
+        max_attempts = MAX_LEGACY_ATTEMPTS,
+        bytes_received = bytes.len(),
+        known_total,
+        error = %last_err,
+        "workshop: legacy download exhausted retry budget"
+    );
     Err(last_err)
 }
 
@@ -1082,7 +1535,19 @@ async fn legacy_item(url: &str, filename: &str, file_sha: &[u8], dir: &Path) -> 
     legacy_item_with_size(url, filename, file_sha, None, dir).await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn legacy_item_with_size(
+    url: &str,
+    filename: &str,
+    file_sha: &[u8],
+    expected_size: Option<u64>,
+    dir: &Path,
+) -> Result<u64, String> {
+    legacy_item_with_context(LegacyDiagContext::default(), url, filename, file_sha, expected_size, dir).await
+}
+
+async fn legacy_item_with_context(
+    ctx: LegacyDiagContext,
     url: &str,
     filename: &str,
     file_sha: &[u8],
@@ -1093,7 +1558,7 @@ async fn legacy_item_with_size(
     let has_sha = parse_expected_sha1(file_sha)?.is_some();
     let name = safe_legacy_filename(filename);
 
-    let bytes = fetch_legacy_with_resume(expected_size, has_sha, |req| {
+    let bytes = fetch_legacy_with_resume_ctx(ctx, expected_size, has_sha, |req| {
         let url = parsed_url.clone();
         async move {
             let mut builder = legacy_http().get(url);
@@ -1720,12 +2185,13 @@ fn workshop_item_handle(ws: &Path, app: AppId, file_id: u64, size: u64, updated:
 /// entry strictly via `local::manage::delete_workshop_files` (symlink/escape-checked).
 pub fn prune_unsubscribed_item(library: &Path, app: AppId, file_id: u64) -> Result<bool, String> {
     if app == 0 || file_id == 0 {
+        tracing::warn!(app_id = app, publishedfileid = file_id, "workshop prune rejected: invalid identifier");
         return Err("invalid Workshop item identifier".into());
     }
     let owned = workshop_record_path(library, app).ok_or("Aurora Workshop record unavailable")?;
     let ws = owned.parent().ok_or("invalid Aurora Workshop record")?.join("workshop");
     let item = workshop_item_handle(&ws, app, file_id, 0, 0);
-    Record::update(&owned, app, |record| {
+    let result = Record::update(&owned, app, |record| {
         if !record.installed.contains_key(&file_id) {
             return Err(std::io::Error::other("No Aurora-owned record for the selected Workshop item"));
         }
@@ -1739,7 +2205,12 @@ pub fn prune_unsubscribed_item(library: &Path, app: AppId, file_id: u64) -> Resu
         local::manage::delete_workshop_files(&item).map_err(std::io::Error::other)?;
         record.installed.remove(&file_id);
         Ok(true)
-    }).map_err(|e| e.to_string())
+    }).map_err(|e| e.to_string());
+    match &result {
+        Ok(pruned) => tracing::info!(app_id = app, publishedfileid = file_id, pruned, "workshop: pruned unsubscribed item"),
+        Err(err) => tracing::warn!(app_id = app, publishedfileid = file_id, error = %err, "workshop: prune refused"),
+    }
+    result
 }
 
 /// Policy for local files when unsubscribing from a Workshop item.
@@ -1794,10 +2265,16 @@ pub fn read_workshop_inventory(library: &Path, app: AppId, private_record: Optio
     if let Some(file) = private_record {
         match Record::read(file, app) {
             Ok(record) => private_rows.extend(record.installed.into_keys()),
-            Err(_) => view.incomplete = true,
+            Err(e) => {
+                tracing::warn!(app_id = app, source = "private_record", error = %e, "workshop inventory incomplete");
+                view.incomplete = true;
+            }
         }
         let ws = file.parent()?.join("workshop");
-        if inspect_content(&ws, app, &private_rows, &mut view).is_none() { view.incomplete = true; }
+        if inspect_content(&ws, app, &private_rows, &mut view).is_none() {
+            tracing::warn!(app_id = app, source = "private_content", "workshop inventory content scan incomplete");
+            view.incomplete = true;
+        }
     } else {
         view.incomplete = true;
     }
@@ -1808,9 +2285,15 @@ pub fn read_workshop_inventory(library: &Path, app: AppId, private_record: Optio
             let mut external_rows = private_rows;
             match steam_records(&ws, app) {
                 Ok(items) => external_rows.extend(items.into_keys()),
-                Err(_) => view.incomplete = true,
+                Err(e) => {
+                    tracing::warn!(app_id = app, source = "steam_acf", error = %e, "workshop external inventory incomplete");
+                    view.incomplete = true;
+                }
             }
-            if inspect_content(&ws, app, &external_rows, &mut view).is_none() { view.incomplete = true; }
+            if inspect_content(&ws, app, &external_rows, &mut view).is_none() {
+                tracing::warn!(app_id = app, source = "steam_content", "workshop external content scan incomplete");
+                view.incomplete = true;
+            }
         }
         Err(_) => view.incomplete = true,
     }
@@ -2937,5 +3420,356 @@ mod tests {
         )
         .unwrap();
         assert!(Record::read(&bad_acf, 5100).is_err());
+    }
+
+    #[test]
+    fn l11_08_deep_boundaries_corrupt_path_timestamp_drift_etag_and_range_headers() {
+        // 1. Corrupt local path (regular file where private_dir should be) is NEVER masked by steam_current.
+        let temp = tempfile::tempdir().unwrap();
+        let file_not_dir = temp.path().join("not_a_dir");
+        std::fs::write(&file_not_dir, b"bogus").unwrap();
+        let populated = temp.path().join("ok_dir");
+        std::fs::create_dir_all(&populated).unwrap();
+        std::fs::write(populated.join("mod.bin"), b"ok").unwrap();
+
+        let rec_depot = Installed { size: 64, updated: 2000, manifest: 501, subscribed_by: 77 };
+        let rec_legacy = Installed { size: 64, updated: 2000, manifest: 0, subscribed_by: 77 };
+
+        assert_eq!(
+            classify_item_update(
+                Some(&rec_depot),
+                Some((Some(501), Some(2000))),
+                &file_not_dir,
+                true,
+                501,
+                2000,
+                0,
+            ),
+            UpdateReason::CorruptLocalPath
+        );
+        assert_eq!(
+            classify_item_update(
+                None,
+                Some((Some(501), Some(2000))),
+                &file_not_dir,
+                true,
+                501,
+                2000,
+                0,
+            ),
+            UpdateReason::CorruptLocalPath
+        );
+
+        // 2. Legacy item timestamp rollback/drift (i.updated > remote_updated > 0) triggers TimestampDrift.
+        assert_eq!(
+            classify_item_update(Some(&rec_legacy), None, &populated, false, 0, 1500, 64),
+            UpdateReason::TimestampDrift
+        );
+        // Remote timestamp == 0 does not spuriously flag drift when size matches.
+        assert_eq!(
+            classify_item_update(Some(&rec_legacy), None, &populated, false, 0, 0, 64),
+            UpdateReason::UpToDate
+        );
+        // Depot item with identical manifest GID stays UpToDate even if local timestamp is ahead.
+        assert_eq!(
+            classify_item_update(Some(&rec_depot), None, &populated, false, 501, 1500, 0),
+            UpdateReason::UpToDate
+        );
+
+        // 3. RFC 9110 strong_etag and case-insensitive Content-Range boundaries.
+        assert_eq!(strong_etag(Some("\"abc-123\"")), Some("\"abc-123\"".into()));
+        assert_eq!(strong_etag(Some("  \"rev\"  ")), Some("\"rev\"".into()));
+        for bad_etag in ["*", "unquoted", "\"bad\"quote\"", "W/\"weak\"", "w/\"weak\"", "\"\"", "\"a\nb\""] {
+            if bad_etag == "\"\"" {
+                // Empty opaque-tag `""` is syntactically quoted strong ETag.
+                assert_eq!(strong_etag(Some(bad_etag)), Some("\"\"".into()));
+            } else {
+                assert_eq!(strong_etag(Some(bad_etag)), None, "must reject {bad_etag:?}");
+            }
+        }
+        assert_eq!(parse_content_range("Bytes 10-19/32"), Some((10, 19, 32)));
+        assert_eq!(parse_content_range("BYTES  0-0/1"), Some((0, 0, 1)));
+        assert_eq!(parse_content_range("bytes10-19/32"), None);
+        assert_eq!(parse_content_range("items 10-19/32"), None);
+    }
+
+    #[tokio::test]
+    async fn l11_08_legacy_resume_multihop_transient_503_if_range_200_and_zero_progress_guard() {
+        let full = b"0123456789abcdef0123456789abcdef";
+        let ctx = LegacyDiagContext { app_id: 730, publishedfileid: 888_001 };
+
+        // 1. Multi-hop 206 resume (0..10 -> 10..19 -> 20..31) completes cleanly in 3 attempts.
+        let mut hop = 0usize;
+        let got = fetch_legacy_with_resume_ctx(ctx, Some(full.len() as u64), true, |req| {
+            hop += 1;
+            let resp = match hop {
+                1 => {
+                    assert_eq!(req.range_start, None);
+                    LegacyResponse {
+                        status: 200,
+                        content_length: Some(full.len() as u64),
+                        content_range: None,
+                        etag: Some("\"hop-v1\"".into()),
+                        body: LegacyBody::Chunks([Ok(full[..10].to_vec()), Err("cut 1".into())].into()),
+                    }
+                }
+                2 => {
+                    assert_eq!(req.range_start, Some(10));
+                    assert_eq!(req.if_range.as_deref(), Some("\"hop-v1\""));
+                    LegacyResponse {
+                        status: 206,
+                        content_length: Some(10),
+                        content_range: Some(format!("Bytes 10-19/{}", full.len())),
+                        etag: Some("\"hop-v1\"".into()),
+                        body: LegacyBody::Chunks([Ok(full[10..20].to_vec())].into()),
+                    }
+                }
+                _ => {
+                    assert_eq!(req.range_start, Some(20));
+                    assert_eq!(req.if_range.as_deref(), Some("\"hop-v1\""));
+                    LegacyResponse {
+                        status: 206,
+                        content_length: Some(12),
+                        content_range: Some(format!("bytes 20-31/{}", full.len())),
+                        etag: Some("\"hop-v1\"".into()),
+                        body: LegacyBody::Chunks([Ok(full[20..].to_vec())].into()),
+                    }
+                }
+            };
+            std::future::ready(Ok(resp))
+        })
+        .await
+        .unwrap();
+        assert_eq!(hop, 3);
+        assert_eq!(got, full);
+
+        // 2. Transient HTTP 503 during resume preserves partial buffer and resumes at exact offset on attempt 3.
+        let mut step = 0usize;
+        let got_503 = fetch_legacy_with_resume_ctx(ctx, Some(full.len() as u64), false, |req| {
+            step += 1;
+            let resp = match step {
+                1 => LegacyResponse {
+                    status: 200,
+                    content_length: Some(full.len() as u64),
+                    content_range: None,
+                    etag: Some("\"s503\"".into()),
+                    body: LegacyBody::Chunks([Ok(full[..14].to_vec()), Err("rst".into())].into()),
+                },
+                2 => {
+                    assert_eq!(req.range_start, Some(14));
+                    LegacyResponse {
+                        status: 503,
+                        content_length: None,
+                        content_range: None,
+                        etag: None,
+                        body: LegacyBody::Chunks([].into()),
+                    }
+                }
+                _ => {
+                    assert_eq!(req.range_start, Some(14));
+                    assert_eq!(req.if_range.as_deref(), Some("\"s503\""));
+                    LegacyResponse {
+                        status: 206,
+                        content_length: Some(18),
+                        content_range: Some(format!("bytes 14-31/{}", full.len())),
+                        etag: Some("\"s503\"".into()),
+                        body: LegacyBody::Chunks([Ok(full[14..].to_vec())].into()),
+                    }
+                }
+            };
+            std::future::ready(Ok(resp))
+        })
+        .await
+        .unwrap();
+        assert_eq!(step, 3);
+        assert_eq!(got_503, full);
+
+        // 3. RFC 9110 If-Range fallback: server responds 200 OK with updated full representation.
+        let v2 = b"UPDATED_FULL_REPRESENTATION_DATA";
+        let mut if_step = 0usize;
+        let got_v2 = fetch_legacy_with_resume_ctx(ctx, None, false, |req| {
+            if_step += 1;
+            let resp = match if_step {
+                1 => LegacyResponse {
+                    status: 200,
+                    content_length: Some(full.len() as u64),
+                    content_range: None,
+                    etag: Some("\"rev-1\"".into()),
+                    body: LegacyBody::Chunks([Ok(full[..12].to_vec()), Err("cut".into())].into()),
+                },
+                _ => {
+                    assert_eq!(req.range_start, Some(12));
+                    assert_eq!(req.if_range.as_deref(), Some("\"rev-1\""));
+                    LegacyResponse {
+                        status: 200,
+                        content_length: Some(v2.len() as u64),
+                        content_range: None,
+                        etag: Some("\"rev-2\"".into()),
+                        body: LegacyBody::Chunks([Ok(v2.to_vec())].into()),
+                    }
+                }
+            };
+            std::future::ready(Ok(resp))
+        })
+        .await
+        .unwrap();
+        assert_eq!(if_step, 2);
+        assert_eq!(got_v2, v2);
+
+        // 4. Zero-progress 206 response resets allow_range and recovers via fresh 200 on attempt 3.
+        let mut zp_step = 0usize;
+        let got_zp = fetch_legacy_with_resume_ctx(ctx, Some(full.len() as u64), false, |req| {
+            zp_step += 1;
+            let resp = match zp_step {
+                1 => LegacyResponse {
+                    status: 200,
+                    content_length: Some(full.len() as u64),
+                    content_range: None,
+                    etag: Some("\"zp\"".into()),
+                    body: LegacyBody::Chunks([Ok(full[..10].to_vec()), Err("cut".into())].into()),
+                },
+                2 => {
+                    assert_eq!(req.range_start, Some(10));
+                    LegacyResponse {
+                        status: 206,
+                        content_length: Some(22),
+                        content_range: Some(format!("bytes 10-31/{}", full.len())),
+                        etag: Some("\"zp\"".into()),
+                        body: LegacyBody::Chunks([].into()),
+                    }
+                }
+                _ => {
+                    assert_eq!(req.range_start, None);
+                    LegacyResponse {
+                        status: 200,
+                        content_length: Some(full.len() as u64),
+                        content_range: None,
+                        etag: Some("\"zp\"".into()),
+                        body: LegacyBody::Chunks([Ok(full.to_vec())].into()),
+                    }
+                }
+            };
+            std::future::ready(Ok(resp))
+        })
+        .await
+        .unwrap();
+        assert_eq!(zp_step, 3);
+        assert_eq!(got_zp, full);
+    }
+
+    #[tokio::test]
+    async fn l11_08_corrupt_local_state_and_structured_sync_diagnostics_carry_app_and_file_context() {
+        use std::sync::Mutex;
+        use tracing::{
+            Event, Metadata, Subscriber,
+            field::{Field, Visit},
+            span::{Attributes, Id, Record as SpanRecord},
+        };
+
+        struct Capture(Arc<Mutex<Vec<String>>>);
+        struct Line(String);
+        impl Visit for Line {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write;
+                let _ = write!(self.0, "{}={value:?};", field.name());
+            }
+        }
+        impl Subscriber for Capture {
+            fn enabled(&self, _: &Metadata<'_>) -> bool { true }
+            fn new_span(&self, _: &Attributes<'_>) -> Id { Id::from_u64(1) }
+            fn record(&self, _: &Id, _: &SpanRecord<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut line = Line(String::new());
+                event.record(&mut line);
+                self.0.lock().unwrap().push(line.0);
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let library = temp.path().canonicalize().unwrap();
+        let app: AppId = 6200;
+        let owner: SteamId = 77;
+        let owned = workshop_record_path(&library, app).unwrap();
+        let steam_ws = library.join("steamapps/workshop");
+        std::fs::create_dir_all(&steam_ws).unwrap();
+
+        // 1. Corrupt external Steam ACF must NOT abort sync; it logs a warning and proceeds via private record.
+        std::fs::write(steam_ws.join(format!("appworkshop_{app}.acf")), b"corrupt steam acf").unwrap();
+        let ws = owned.parent().unwrap().join("workshop/content").join(app.to_string());
+        std::fs::create_dir_all(ws.join("100")).unwrap();
+        std::fs::write(ws.join("100/mod.pak"), b"current").unwrap();
+        record_completed_item(&owned, app, 100, Installed { size: 7, updated: 500, manifest: 9001, subscribed_by: owner }).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(Capture(events.clone()));
+        let report = sync_with_ops(
+            owner,
+            app,
+            &library,
+            vec![100, 200],
+            std::future::ready(Ok(vec![])),
+            |_| {
+                std::future::ready(Ok(CPublishedFileGetDetailsResponse {
+                    publishedfiledetails: vec![
+                        // 100: same manifest, local timestamp ahead of remote -> UpToDate + drift diagnostic
+                        PublishedFileDetails {
+                            publishedfileid: Some(100),
+                            result: Some(1),
+                            consumer_appid: Some(app),
+                            title: Some("Current Mod".into()),
+                            hcontent_file: Some(9001),
+                            time_updated: Some(400),
+                            ..Default::default()
+                        },
+                        // 200: not installed -> install fails with simulated error
+                        PublishedFileDetails {
+                            publishedfileid: Some(200),
+                            result: Some(1),
+                            consumer_appid: Some(app),
+                            title: Some("Failing Mod".into()),
+                            hcontent_file: Some(9002),
+                            time_updated: Some(600),
+                            ..Default::default()
+                        },
+                    ],
+                }))
+            },
+            |d, _| async move {
+                assert_eq!(d.publishedfileid(), 200);
+                Err("simulated CDN timeout".into())
+            },
+        )
+        .await
+        .unwrap();
+        drop(guard);
+
+        assert!(report.downloaded.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, 200);
+
+        let logs = events.lock().unwrap().join("\n");
+        assert!(logs.contains("app_id=6200;"), "missing app_id context: {logs}");
+        assert!(logs.contains("publishedfileid=100;"), "missing up-to-date publishedfileid: {logs}");
+        assert!(logs.contains("publishedfileid=200;"), "missing failed publishedfileid: {logs}");
+        assert!(logs.contains("reason=\"up_to_date\""), "missing up_to_date reason: {logs}");
+        assert!(logs.contains("reason=\"not_installed\""), "missing not_installed reason: {logs}");
+        assert!(logs.contains("external Steam ACF unreadable"), "missing corrupt external ACF warning: {logs}");
+
+        // 2. Corrupt private Aurora record fails closed before any install attempt.
+        std::fs::write(&owned, b"corrupt private record").unwrap();
+        let err = sync_with_ops(
+            owner,
+            app,
+            &library,
+            vec![200],
+            std::future::ready(Ok(vec![])),
+            |_| std::future::ready(Err("must not query details when private record is corrupt".into())),
+            |_, _| async { panic!("must not install when private record is corrupt") },
+        )
+        .await;
+        assert!(err.is_err());
     }
 }
