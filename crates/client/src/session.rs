@@ -3053,6 +3053,54 @@ mod pics_refresh_tests {
         assert!(!refresh.can_publish(true));
     }
 
+    // Deliberately wall-clock based: verifies a stalled worker cannot make a
+    // retained account library disappear at the actual 60-second boundary.
+    #[tokio::test]
+    #[ignore = "60-second offline catalog soak; run explicitly"]
+    async fn large_preview_survives_sixty_seconds_without_a_catalog_receipt() {
+        let owner = (1u64 << 32) | 17;
+        let ids: Vec<AppId> = (1..=21_073).collect();
+        let mut apps: HashMap<_, _> = ids.iter().map(|&app_id| {
+            (app_id, OwnedApp { app_id, kind: "game".into(), ..Default::default() })
+        }).collect();
+        let mut refresh = offline::CacheRefresh::default();
+        let turn = refresh.begin(true);
+        let mut worker = CatalogWorker::default();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (receipts_tx, mut receipts_rx) = mpsc::unbounded_channel();
+        let expected = ids.clone();
+        let key = vec![(1, 2, 3)];
+        worker.start(key.clone(), async move {
+            started_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            let sparse = pics::Catalog::fixture(&expected, &expected[..27], &[]);
+            assert!(receipts_tx.send(CatalogReceipt {
+                owner, turn, update: CatalogUpdate::Resolved(Ok(sparse)),
+            }).is_ok());
+        });
+        started_rx.await.unwrap();
+        assert!(worker.is_running(&key));
+        assert_eq!(apps.len(), 21_073);
+        let start = std::time::Instant::now();
+        assert!(tokio::time::timeout(Duration::from_secs(60), receipts_rx.recv()).await.is_err());
+        assert!(start.elapsed() >= Duration::from_secs(60));
+        assert!(worker.is_running(&key) && !refresh.can_publish(true));
+        assert_eq!(apps.len(), 21_073);
+        assert!(apps.contains_key(&21_073));
+        release_tx.send(()).unwrap();
+        let sparse = receipts_rx.recv().await.unwrap();
+        assert!(sparse.accept(owner, true, &mut refresh, &mut apps).is_none());
+        assert!(!refresh.can_publish(true));
+        assert_eq!(apps.len(), 21_073);
+        assert!(apps.contains_key(&21_073));
+        let full = CatalogReceipt { owner, turn,
+            update: CatalogUpdate::Resolved(Ok(pics::Catalog::fixture(&ids, &ids, &[]))),
+        }.accept(owner, true, &mut refresh, &mut apps).unwrap().unwrap();
+        assert_eq!(full.apps.len(), 21_073);
+        assert!(full.checkpoint.is_some() && refresh.can_publish(true));
+    }
+
     #[tokio::test]
     async fn catalog_worker_coalesces_identical_input_and_retires_replaced_work() {
         use tokio::sync::oneshot;

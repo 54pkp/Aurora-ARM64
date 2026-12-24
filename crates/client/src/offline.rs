@@ -450,6 +450,29 @@ mod account_cache_tests {
     }
 
     #[test]
+    fn large_verified_snapshot_loads_without_waiting_for_online_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("account.json");
+        let expected: Vec<model::OwnedApp> = (1..=21_073).map(|app_id| model::OwnedApp {
+            app_id, name: format!("Synthetic title {app_id}"), kind: "game".into(),
+            ..Default::default()
+        }).collect();
+        let rows = super::AccountCache { steam_id: OWNER, account: "Sample".into(), apps: expected, saved: 1,
+            ..Default::default() };
+        std::fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+        let start = std::time::Instant::now();
+        let saved = super::inspect_account_at(&path, OWNER, "Sample").unwrap();
+        eprintln!("21,073-title verified local preview loaded in {:?} (no CM)", start.elapsed());
+        assert_eq!(saved.apps.len(), 21_073);
+        assert_eq!(saved.apps.last().unwrap().app_id, 21_073);
+        assert!(super::inspect_account_at(&path, OWNER + (1 << 32), "Sample").is_err());
+        assert!(super::inspect_account_at(&path, OWNER, "different").is_err());
+        let mut gate = CacheRefresh::default();
+        gate.begin(true);
+        assert!(!gate.can_publish(true));
+    }
+
+    #[test]
     fn only_the_current_confirmed_library_can_refresh_an_offline_snapshot() {
         let mut gate = CacheRefresh::default();
         assert!(!gate.can_publish(true));

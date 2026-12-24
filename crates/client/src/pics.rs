@@ -91,14 +91,56 @@ impl Checkpoint {
             let Ok(mut writes) = WRITES.lock() else { return };
             crate::offline::publish_in_order(&mut writes, owner, order, || {
                 if crate::offline::is_ephemeral(owner) { return false; }
-                if let Err(e) = crate::store::write_private(&cache_path(owner), &bytes) {
-                    tracing::warn!("PICS checkpoint could not be saved ({:?})", e.kind());
-                    return false;
+                match write_checkpoint(&cache_path(owner), &self.0, &bytes, || {
+                    crate::offline::load_account(owner).map(|account| account.steam_id)
+                }) {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        tracing::warn!("PICS checkpoint kept: owner or persisted watermark not verified");
+                        false
+                    }
+                    Err(e) => {
+                        tracing::warn!("PICS checkpoint could not be saved ({:?})", e.kind());
+                        false
+                    }
                 }
-                true
             });
         });
     }
+}
+
+#[derive(Deserialize)]
+struct CheckpointWatermark {
+    #[serde(default)]
+    owner: model::SteamId,
+    change_number: u32,
+    full_at: u64,
+}
+
+// Recheck on disk under the publication lock, rather than trusting the
+// snapshot read before a slow refresh. A legacy file without an owner is
+// replaceable only with a verified account snapshot for this directory.
+fn write_checkpoint(
+    path: &std::path::Path, next: &Cache, bytes: &[u8],
+    legacy_owner: impl FnOnce() -> Option<model::SteamId>,
+) -> std::io::Result<bool> {
+    if next.owner == 0 || next.change_number == 0 || next.full_at == 0 { return Ok(false); }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let text = std::fs::read_to_string(path)?;
+            if !text.trim_start().starts_with('{') { return Ok(false); }
+            let Ok(old) = serde_json::from_str::<CheckpointWatermark>(&text) else { return Ok(false); };
+            let owner = if old.owner == 0 { legacy_owner() } else { Some(old.owner) };
+            if owner != Some(next.owner) || old.change_number > next.change_number || old.full_at > next.full_at {
+                return Ok(false);
+            }
+        }
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    crate::store::write_private(path, bytes)?;
+    Ok(true)
 }
 
 fn cache_for_owner(owner: model::SteamId, cache: Cache) -> Option<Cache> {
@@ -206,7 +248,7 @@ pub(super) async fn resolve(
     let changes = changes_since(conn, saved.as_ref().map_or(0, |c| c.change_number)).await;
     let current = changes.as_ref().map(|c| c.current_change_number()).unwrap_or(0);
     let (cache, how) = match (saved, changes) {
-        (Some(c), Ok(ch)) if !(ch.force_full_update() || ch.force_full_app_update() || ch.force_full_package_update()) => {
+        (Some(c), Ok(ch)) if incremental_from(&ch, c.change_number) => {
             let (c, fetched) = update(conn, licenses, c, &ch, language, &previous).await?;
             (c, format!("{fetched} changed (change {})", ch.current_change_number()))
         }
@@ -251,6 +293,12 @@ pub(super) async fn resolve(
         apps.len(), started.elapsed().as_secs_f32(), gaps.is_empty()
     );
     Ok(Catalog { apps, gaps, checkpoint, withdrawn })
+}
+
+// Only an incremental for this exact nonzero base may reuse cached rows.
+fn incremental_from(reply: &CMsgClientPicsChangesSinceResponse, since: u32) -> bool {
+    since != 0 && reply.since_change_number == Some(since) && reply.current_change_number() >= since
+        && !(reply.force_full_update() || reply.force_full_app_update() || reply.force_full_package_update())
 }
 
 async fn changes_since(conn: &Connection, since: u32) -> Result<CMsgClientPicsChangesSinceResponse> {
@@ -1598,6 +1646,53 @@ mod cache_tests {
 
     fn app(id: AppId) -> OwnedApp {
         OwnedApp { app_id: id, kind: "game".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn incremental_requires_the_expected_generation_and_forward_watermark() {
+        let mut reply = CMsgClientPicsChangesSinceResponse {
+            since_change_number: Some(100), current_change_number: Some(100), ..Default::default()
+        };
+        assert!(incremental_from(&reply, 100));
+        assert!(!incremental_from(&reply, 0));
+        assert!(!incremental_from(&reply, 99));
+        reply.current_change_number = Some(99);
+        assert!(!incremental_from(&reply, 100));
+        reply.current_change_number = None;
+        assert!(!incremental_from(&reply, 100));
+        reply.current_change_number = Some(101);
+        assert!(incremental_from(&reply, 100));
+        reply.force_full_package_update = Some(true);
+        assert!(!incremental_from(&reply, 100));
+        reply.force_full_package_update = None;
+        reply.since_change_number = None;
+        assert!(!incremental_from(&reply, 100));
+    }
+
+    #[test]
+    fn checkpoint_preserves_other_owners_and_newer_disk_watermarks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pics.json");
+        let next = Cache { owner: (1 << 32) | 17, change_number: 101, full_at: 50, ..Default::default() };
+        let bytes = serde_json::to_vec(&next).unwrap();
+        for (owner, change_number, full_at) in [(17, 100, 49), (next.owner, 102, 49), (next.owner, 100, 51)] {
+            let prior = serde_json::to_vec(&Cache { owner, change_number, full_at, ..Default::default() }).unwrap();
+            std::fs::write(&path, &prior).unwrap();
+            assert!(!write_checkpoint(&path, &next, &bytes, || panic!("owner already present")).unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), prior);
+        }
+        std::fs::write(&path, b"damaged").unwrap();
+        assert!(!write_checkpoint(&path, &next, &bytes, || None).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"damaged");
+        let old = b"{\"change_number\":100,\"full_at\":49}";
+        std::fs::write(&path, old).unwrap();
+        for owner in [None, Some(17)] {
+            assert!(!write_checkpoint(&path, &next, &bytes, || owner).unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), old);
+        }
+        assert!(write_checkpoint(&path, &next, &bytes, || Some(next.owner)).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(write_checkpoint(&path, &next, &bytes, || panic!("owner already present")).unwrap());
     }
 
     #[test]
