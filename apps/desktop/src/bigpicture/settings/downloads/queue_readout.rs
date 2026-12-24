@@ -358,7 +358,7 @@ fn project_with_mode(
     state: &client::State, held: &BTreeMap<AppId, HoldTag>, worker: Option<WorkerView>,
     mode: SnapshotMode, rate: impl Fn(u64) -> String,
 ) -> Vec<Row> {
-    let mut worker_conflict = worker.is_some_and(|worker| worker.id == 0);
+    let mut snapshot_conflict = worker.is_some_and(|worker| worker.id == 0);
     let worker = worker.filter(|worker| worker.id != 0);
     let mut visible = BTreeSet::from([0]);
     let mut out = summary(t!("Read-only"));
@@ -374,7 +374,7 @@ fn project_with_mode(
         let conflict = held.contains_key(&id) || state.download_queue.contains(&id)
             || status.is_some_and(|d| d.app_id != id || d.error.is_some()
                 || matches!(d.phase, Phase::Queued | Phase::Done | Phase::Failed | Phase::Verifying));
-        worker_conflict |= conflict;
+        snapshot_conflict |= conflict;
         // A transient queue/held/worker disagreement cannot prove which
         // operation owns these counters. Do not guess, and emit one row.
         let value = if conflict {
@@ -392,8 +392,26 @@ fn project_with_mode(
     // Reserve every id before truncating the display, so a ninth verifying
     // item cannot reappear as a lower-priority queued/held/history item.
     let verified: Vec<_> = verifying.into_iter().filter(|d| visible.insert(d.app_id)).collect();
-    for d in verified.into_iter().take(LIMIT) {
-        out.push(info(title(state, d.app_id), active_observation(d, state.online(), PauseHint::None, mode, &rate)));
+    for (index, d) in verified.into_iter().enumerate() {
+        // The client can accept an install while verification is in flight.
+        // The pump defers that AppID, so retain both observations in one row.
+        let queued = state.download_queue.contains(&d.app_id);
+        let hold = held.get(&d.app_id);
+        snapshot_conflict |= queued && hold.is_some();
+        if index >= LIMIT { continue; }
+        let mut value = active_observation(d, state.online(), PauseHint::None, mode, &rate);
+        let transfer = match (queued, hold) {
+            (false, None) => None,
+            (true, None) => Some(t!("Queued").to_owned()),
+            (false, Some(tag)) => Some(tag.label()),
+            // Two transfer markers cannot prove which transfer state owns
+            // the request; the independent local verification is still valid.
+            (true, Some(_)) => Some(t!("Unknown").to_owned()),
+        };
+        if let Some(transfer) = transfer {
+            value.push_str(&format!("\n{} · {transfer}", t!("Downloads")));
+        }
+        out.push(info(title(state, d.app_id), value));
     }
     let queued: Vec<_> = state.download_queue.iter().copied().filter(|id| !held.contains_key(id))
         .filter(|&id| visible.insert(id)).collect();
@@ -418,7 +436,7 @@ fn project_with_mode(
             out.push(info(title(state, d.app_id), terminal_label(d)));
         }
     }
-    let unresolved = worker_conflict || state.downloads.iter().any(|(&id, d)| {
+    let unresolved = snapshot_conflict || state.downloads.iter().any(|(&id, d)| {
         id == 0 || id != d.app_id || !visible.contains(&id)
             || (d.error.is_some() && d.phase != Phase::Failed)
     }) || state.download_queue.contains(&0) || held.contains_key(&0);
@@ -581,7 +599,7 @@ mod tests {
                 app_id: id, phase: Phase::Verifying, ..Default::default()
             });
         }
-        state.download_queue = vec![9, 10, 11, 12, 11];
+        state.download_queue = vec![9, 11, 12, 11];
         let rows = project(&state, &BTreeSet::from([10, 13]), None, |_| unreachable!());
         let rows = read(&rows);
         assert_eq!(rows[0].1, format!("{} · 11/13", t!("Read-only")));
@@ -980,6 +998,51 @@ mod tests {
         assert_eq!(rows[3], ("#1", t!("Unknown")));
         assert!(rows.iter().all(|(_, value)| !value.contains("private/conflicting")
             && !value.contains("100%") && *value != t!("Completed")));
+    }
+
+    #[test]
+    fn verifying_and_queued_remain_visible_under_one_title_until_verification_finishes() {
+        let mut state = session();
+        state.apply(&client::Event::Download(DownloadStatus {
+            app_id: 7, phase: Phase::Verifying, disk_done: 30, disk_total: 100, ..Default::default()
+        }));
+        state.apply(&client::Event::DownloadQueue(vec![7]));
+        for mode in [SnapshotMode::Ready, SnapshotMode::CatalogPending] {
+            let rows = project_with_mode(&state, &BTreeMap::new(), None, mode, |_| unreachable!());
+            let rows = read(&rows);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].0, "#7");
+            assert!(rows[1].1.contains(t!("Verifying files…")) && rows[1].1.contains("30%"));
+            assert!(rows[1].1.ends_with(&format!("{} · {}", t!("Downloads"), t!("Queued"))));
+        }
+        assert_eq!(state.download_queue, vec![7]); // the readout did not consume the request
+        state.apply(&client::Event::VerifyFinished { app_id: 7, result: Err("fixture".into()) });
+        let rows = project(&state, &BTreeSet::new(), None, |_| unreachable!());
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Read-only")), ("#7", t!("Queued"))]);
+    }
+
+    #[test]
+    fn verifying_keeps_held_reason_but_ambiguous_transfer_is_unknown_even_beyond_preview() {
+        let mut state = session();
+        for app_id in 1..=9 {
+            state.apply(&client::Event::Download(DownloadStatus {
+                app_id, phase: Phase::Verifying, disk_done: 30, disk_total: 100, ..Default::default()
+            }));
+        }
+        let held = fold_holds([(1, HoldTag::Paused), (9, HoldTag::Waiting)]);
+        let rows = project_with_mode(&state, &held, None, SnapshotMode::Ready, |_| unreachable!());
+        assert_eq!(read(&rows)[0].1, format!("{} · 8/9", t!("Read-only")));
+        assert!(read(&rows)[1].1.ends_with(&HoldTag::Paused.label()));
+        state.apply(&client::Event::DownloadQueue(vec![9]));
+        let rows = project_with_mode(&state, &held, None, SnapshotMode::Ready, |_| unreachable!());
+        assert_eq!(read(&rows)[0].1, t!("Unknown")); // even when the conflicting title is ninth
+        state.apply(&client::Event::DownloadQueue(vec![1, 9]));
+        let rows = project_with_mode(&state, &held, None, SnapshotMode::Ready, |_| unreachable!());
+        let rows = read(&rows);
+        assert_eq!(rows.len(), 9);
+        assert!(rows[1].1.contains(t!("Verifying files…")));
+        assert!(rows[1].1.ends_with(&format!("{} · {}", t!("Downloads"), t!("Unknown"))));
+        assert!(!rows[1].1.contains(t!("On hold")) && !rows[1].1.contains(t!("Queued")));
     }
 
     #[test]
