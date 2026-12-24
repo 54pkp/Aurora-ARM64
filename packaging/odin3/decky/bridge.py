@@ -7,8 +7,10 @@ import base64
 import json
 import os
 import secrets
+import struct
 import sys
 import time
+import zlib
 from pathlib import Path
 
 # Keep subprocess noise out of the framed output. Only this process holds
@@ -18,6 +20,8 @@ os.dup2(2, 1)
 MAX_COMMAND = 8 * 1024 * 1024
 MAX_POST = 192 * 1024
 MAX_PNG = 6 * 1024 * 1024
+_IEND = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
+_PNG_BUF = [0, 0, bytearray()]
 
 
 def send(meta, payload=b""):
@@ -42,7 +46,8 @@ def _raw_frame(texture, gdk, width, height):
         downloader = gdk.TextureDownloader.new(texture)
         downloader.set_format(gdk.MemoryFormat.R8G8B8A8)
         block, stride = downloader.download_bytes()
-        data = bytes(block.get_data())
+        raw = block.get_data()
+        data = raw if isinstance(raw, bytes) else bytes(raw)
         if stride >= width * 4 and len(data) == stride * height:
             return "rgba", stride, data
     except (AttributeError, TypeError, ValueError, NotImplementedError):
@@ -65,19 +70,31 @@ def _raw_frame(texture, gdk, width, height):
 
 
 def _png_rgba(frame, width, height):
-    import struct
-    import zlib
-
     fmt, stride, data = frame
+
     def chunk(tag, payload):
         return (struct.pack(">I", len(payload)) + tag + payload
-                + struct.pack(">I", zlib.crc32(tag + payload) & 0xffffffff))
+                + struct.pack(">I", zlib.crc32(payload, zlib.crc32(tag)) & 0xffffffff))
 
     size = width * 4
-    stream = bytearray((size + 1) * height)
-    for y in range(height):
-        row = data[y * stride:y * stride + size]
-        if fmt != "rgba":
+    row_len = size + 1
+    if _PNG_BUF[0] != width or _PNG_BUF[1] != height:
+        _PNG_BUF[0] = width
+        _PNG_BUF[1] = height
+        _PNG_BUF[2] = bytearray(row_len * height)
+    stream = _PNG_BUF[2]
+    if fmt == "rgba":
+        with memoryview(data) as mv, memoryview(stream) as smv:
+            src = 0
+            dst = 1
+            for _ in range(height):
+                smv[dst:dst + size] = mv[src:src + size]
+                src += stride
+                dst += row_len
+            idat = zlib.compress(smv, 1)
+    else:
+        for y in range(height):
+            row = data[y * stride:y * stride + size]
             if sys.byteorder == "little":
                 b, g, r, a = row[0::4], row[1::4], row[2::4], row[3::4]
             else:
@@ -90,11 +107,13 @@ def _png_rgba(frame, width, height):
                     rgba[c::4] = bytes(min(255, (v * 255 + alpha // 2) // alpha)
                                        if alpha else 0 for v, alpha in zip(plane, a))
             rgba[3::4] = a
-            row = rgba
-        offset = y * (size + 1) + 1  # PNG row filter 0.
-        stream[offset:offset + size] = row
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(stream, 1)) + chunk(b"IEND", b""))
+            offset = y * row_len + 1  # PNG row filter 0.
+            stream[offset:offset + size] = rgba
+        with memoryview(stream) as smv:
+            idat = zlib.compress(smv, 1)
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", idat) + _IEND)
 
 
 def main():
@@ -180,7 +199,7 @@ def main():
     scheduled = False
     prev_frame = None
     draw_start = 0.0
-    interval_ms = 33
+    interval_ms = 16
 
     def snapshot_done(view, result):
         nonlocal changed, drawing, prev_frame, interval_ms
@@ -226,7 +245,7 @@ def main():
             return
         finally:
             drawing = False
-            interval_ms = max(33, int((time.monotonic() - draw_start) * 1000))
+            interval_ms = max(2, 16 - int((time.monotonic() - draw_start) * 1000))
         if changed and visible:
             schedule()
 
@@ -247,12 +266,14 @@ def main():
         return False
 
     def schedule():
-        nonlocal changed, scheduled
+        nonlocal changed, scheduled, interval_ms
         changed = True
         if visible and not scheduled and not drawing and not stopping and terminal is None:
             scheduled = True
             # Coalesce only dirty pages. No periodic screenshot or JS timer.
-            GLib.timeout_add(interval_ms, capture)
+            delay = 16 if draw_start <= 0.0 else max(2, 16 - int((time.monotonic() - draw_start) * 1000))
+            interval_ms = delay
+            GLib.timeout_add(delay, capture)
 
     allowed = {
         "reply",

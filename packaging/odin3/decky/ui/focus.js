@@ -237,8 +237,8 @@ export function focus(node) {
   if (marked !== previous && marked !== node) return false;
   if (!usable(node) || scope() !== root) return false;
   const {nativeFocused, nativeBlurred} = attempt;
-  if (!nativeFocused && flushSync(() => mark(node, true, !nativeBlurred))) dirty();
   node.scrollIntoView({behavior: "instant", block: "nearest", inline: "nearest"});
+  if (!nativeFocused && flushSync(() => mark(node, true, !nativeBlurred))) dirty();
   return true;
 }
 export function takeFocus(root) {
@@ -261,8 +261,8 @@ export function focusFirst() {
       const child = candidates(active)[0];
       if (child) return takeFocus(active);
     }
-    if (active !== marked && flushSync(() => mark(active, true))) dirty();
     active.scrollIntoView({block: "nearest", inline: "nearest"});
+    if (active !== marked && flushSync(() => mark(active, true))) dirty();
     return true;
   }
   if (!root.hasAttribute("tabindex")) root.tabIndex = -1;
@@ -470,25 +470,41 @@ function horizontalFlow(from) {
 
 // Scope two-dimensional navigation to the nearest declared/CSS grid. A
 // slightly enlarged focused card can overlap its neighbor's facing edge.
-function gridOf(node, root) {
+function gridOf(node, root, cache) {
   if (node.matches("[role=tab]")) return; // a tablist inside a grid still owns its horizontal sequence
+  const trail = cache ? [] : null;
+  let result;
   for (let el = node.parentElement; el && root?.contains(el); el = el.parentElement) {
-    if (el.matches("[role=tablist]")) return;
+    if (cache?.has(el)) {
+      result = cache.get(el);
+      break;
+    }
+    trail?.push(el);
+    if (el.matches("[role=tablist]")) break;
+    if (el.matches("[role=grid],[data-decky-flow=grid]")) {
+      result = el;
+      break;
+    }
     const {display, flexWrap, flexDirection} = getComputedStyle(el);
-    if (el.matches("[role=grid],[data-decky-flow=grid]") || ["grid", "inline-grid"].includes(display) ||
+    if (["grid", "inline-grid"].includes(display) ||
         (["flex", "inline-flex"].includes(display) && ["wrap", "wrap-reverse"].includes(flexWrap) &&
-         !flexDirection?.startsWith("column"))) return el;
+         !flexDirection?.startsWith("column"))) {
+      result = el;
+      break;
+    }
     if (el === root) break;
   }
+  if (trail) for (const el of trail) cache.set(el, result);
+  return result;
 }
 
-function gridPeer(items, root, grid, from, axis, positive) {
-  const [start, end, low, high] = axis, a = from.getBoundingClientRect();
+function gridPeer(items, root, grid, from, axis, positive, gridCache, rectOf) {
+  const [start, end, low, high] = axis, a = rectOf(from);
   const vertical = start === "top";
   let best, bestGap = Infinity, bestCross = Infinity, bestCenter = Infinity;
   for (const node of items) {
-    if (node === from || node.contains(from) || from.contains(node) || gridOf(node, root) !== grid) continue;
-    const b = node.getBoundingClientRect();
+    if (node === from || node.contains(from) || from.contains(node) || !grid.contains(node) || gridOf(node, root, gridCache) !== grid) continue;
+    const b = rectOf(node);
     const advance = (b[start] + b[end] - a[start] - a[end]) * (positive ? 0.5 : -0.5);
     const overlap = Math.min(a[high], b[high]) - Math.max(a[low], b[low]);
     if (advance <= 1 || (!vertical && overlap <= 0)) continue;
@@ -511,10 +527,17 @@ function neighbor(root, from, key) {
   const positive = key === "right" || key === "down";
   const axis = horizontal ? ["left", "right", "top", "bottom"] : ["top", "bottom", "left", "right"];
   const [start, end, low, high] = axis;
-  const a = from.getBoundingClientRect();
-  const items = candidates(root), grid = gridOf(from, root);
+  const gridCache = new Map();
+  const rectCache = new Map();
+  const rectOf = node => {
+    let rect = rectCache.get(node);
+    if (!rect) rectCache.set(node, rect = node.getBoundingClientRect());
+    return rect;
+  };
+  const a = rectOf(from);
+  const items = candidates(root), grid = gridOf(from, root, gridCache);
   if (grid) {
-    const peer = gridPeer(items, root, grid, from, axis, positive);
+    const peer = gridPeer(items, root, grid, from, axis, positive, gridCache, rectOf);
     if (peer || horizontal) return peer;
     // Only leave the grid when there is no further visible row.
   }
@@ -525,7 +548,7 @@ function neighbor(root, from, key) {
   for (const node of items) {
     if (grid && grid.contains(node)) continue;
     if (node === from || node.contains(from) || from.contains(node)) continue;
-    const b = node.getBoundingClientRect();
+    const b = rectOf(node);
     const gap = positive ? b[start] - a[end] : a[start] - b[end];
     const cross = Math.max(a[low] - b[high], b[low] - a[high], 0);
     const center = Math.abs(a[low] + a[high] - b[low] - b[high]) / 2;
@@ -557,12 +580,22 @@ function scroll(node, delta, horizontal = false) {
   if (node === root) node = root.querySelector(".dfl-card") ?? root;
   for (let parent = node; parent && root?.contains(parent); parent = parent.parentElement) {
     const extent = horizontal ? parent.scrollWidth - parent.clientWidth : parent.scrollHeight - parent.clientHeight;
-    const pos = horizontal ? "scrollLeft" : "scrollTop";
+    if (!(extent > 0)) continue;
     const style = getComputedStyle(parent);
-    if (!(extent > 0) || !/auto|scroll/.test(horizontal ? style.overflowX : style.overflowY)) continue;
-    const before = parent[pos];
-    parent[pos] += delta; // browser clamps, including RTL scrollLeft
-    if (parent[pos] !== before) {
+    if (!/auto|scroll/.test(horizontal ? style.overflowX : style.overflowY)) continue;
+    if (!horizontal) {
+      const before = parent.scrollTop;
+      const target = Math.max(0, Math.min(extent, before + delta));
+      if (target !== before) {
+        parent.scrollTop = target;
+        dirty();
+        return;
+      }
+      continue;
+    }
+    const before = parent.scrollLeft;
+    parent.scrollLeft += delta; // browser clamps, including RTL scrollLeft
+    if (parent.scrollLeft !== before) {
       dirty();
       return;
     }
@@ -593,8 +626,11 @@ export function move(key) {
   if (!Object.hasOwn(buttonNames, key) || !beginPadInput()) return;
   const root = scope();
   if (!root) return;
-  let current = currentFocus();
-  if (!root.contains(current) || !usable(current)) return focusFirst();
+  let current = marked && root.contains(marked) && usable(marked) ? marked : null;
+  if (!current) {
+    current = document.activeElement;
+    if (current === marked || !root.contains(current) || !usable(current)) return focusFirst();
+  }
   const adjusting = (key === "left" || key === "right") && current.matches("input[type=range]");
   if (key === "accept" && current !== root) {
     if (current.matches(".dfl-field")) {
