@@ -123,6 +123,91 @@ export function requestWebKeyboard(node) {
   }
 }
 
+function enterEvent(type, charCode = 0) {
+  const init = {
+    key: "Enter",
+    code: "Enter",
+    keyCode: 13,
+    which: 13,
+    charCode,
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+  };
+  const Ctor = typeof KeyboardEvent === "function" ? KeyboardEvent : Event;
+  const event = new Ctor(type, init);
+  for (const [prop, val] of [
+    ["key", "Enter"],
+    ["code", "Enter"],
+    ["keyCode", 13],
+    ["which", 13],
+    ["charCode", charCode],
+  ]) {
+    if (event[prop] !== val) {
+      try { Object.defineProperty(event, prop, {value: val, configurable: true}); } catch {}
+    }
+  }
+  return event;
+}
+
+function formFor(node) {
+  if (!(node instanceof HTMLInputElement) || node instanceof HTMLTextAreaElement || node.type === "textarea") {
+    return null;
+  }
+  if (node.form && node.form.isConnected !== false) return node.form;
+  if (typeof node.closest !== "function") return null;
+  const form = node.closest("form");
+  return form && form !== node ? form : null;
+}
+
+function canImplicitSubmit(node, form) {
+  if (!form || !(node instanceof HTMLInputElement) || node instanceof HTMLTextAreaElement || node.type === "textarea") {
+    return false;
+  }
+  if (node.type === "search") return true;
+  if (typeof form.querySelector !== "function") return true;
+  if (form.querySelector(
+    'button:not([type]):not(:disabled),button[type="submit"]:not(:disabled),input[type="submit"]:not(:disabled),input[type="image"]:not(:disabled)'
+  )) return true;
+  const fields = form.querySelectorAll?.(
+    'input:not([type]),input[type="text"],input[type="search"],input[type="url"],input[type="tel"],input[type="email"],input[type="password"],input[type="number"]'
+  );
+  return !fields || fields.length <= 1;
+}
+
+function submitForm(form) {
+  if (typeof form.requestSubmit === "function") {
+    try {
+      form.requestSubmit();
+      return;
+    } catch {}
+  }
+  if (typeof form.dispatchEvent === "function") {
+    form.dispatchEvent(new Event("submit", {bubbles: true, cancelable: true}));
+  }
+}
+
+function dispatchEnterSubmit(node) {
+  if (pending || !eligible(node)) return;
+  const downOk = node.dispatchEvent(enterEvent("keydown", 0));
+  let pressOk = false;
+  if (downOk && !pending && eligible(node)) {
+    pressOk = node.dispatchEvent(enterEvent("keypress", 13));
+  }
+  if (downOk && pressOk && !pending && eligible(node)) {
+    if (node instanceof HTMLInputElement && !(node instanceof HTMLTextAreaElement) && node.type === "search") {
+      try { node.dispatchEvent(new Event("search", {bubbles: false, cancelable: false})); } catch {}
+    }
+    if (!pending && eligible(node)) {
+      const form = formFor(node);
+      if (canImplicitSubmit(node, form)) submitForm(form);
+    }
+  }
+  if (!pending && node.isConnected && visible && !readOnly) {
+    node.dispatchEvent(enterEvent("keyup", 0));
+  }
+}
+
 export function finishWebKeyboard(reply, change) {
   if (!pending || reply?.id !== pending.id) return;
   // Consume before firing any event. A React callback can open a new editor.
@@ -138,5 +223,8 @@ export function finishWebKeyboard(reply, change) {
   change(value);
   if (!secret && !pending && eligible(node) && node.value === value) {
     try { node.setSelectionRange(caret, caret); } catch {}
+  }
+  if (reply.submit !== false) {
+    dispatchEnterSubmit(node);
   }
 }

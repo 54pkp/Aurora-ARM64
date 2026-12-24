@@ -379,3 +379,180 @@ test("HTML5 url, email, number and tel inputs are admitted with null-selection a
   cancelWebKeyboard();
   assert.ok(sid > 0);
 });
+
+test("Enter/Done dispatches keydown/keypress/keyup with key/code/keyCode/which and triggers search form requestSubmit", () => {
+  const events = [];
+  const form = new EventTarget();
+  form.isConnected = true;
+  let requested = 0;
+  form.requestSubmit = () => {
+    requested++;
+    events.push({type: "requestSubmit", value: field.value});
+    form.dispatchEvent(new Event("submit", {bubbles: true, cancelable: true}));
+  };
+  form.addEventListener("submit", e => {
+    e.preventDefault();
+    events.push({type: "submit", cancelable: e.cancelable, bubbles: e.bubbles, value: field.value});
+  });
+
+  const field = Object.assign(new Field(), {type: "search", value: "", selectionStart: 0, selectionEnd: 0, form});
+  for (const name of ["keydown", "keypress", "search", "keyup"]) {
+    field.addEventListener(name, e => {
+      events.push({
+        type: e.type,
+        key: e.key,
+        code: e.code,
+        keyCode: e.keyCode,
+        which: e.which,
+        charCode: e.charCode,
+        bubbles: e.bubbles,
+        cancelable: e.cancelable,
+        value: field.value,
+      });
+    });
+  }
+
+  // Simulate WebKit KeyboardEvent whose constructor drops legacy numeric keyCode/which.
+  const prevKb = Object.getOwnPropertyDescriptor(globalThis, "KeyboardEvent");
+  class WebKitLikeKeyboardEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.key = init.key ?? "";
+      this.code = init.code ?? "";
+      this.keyCode = 0;
+      this.which = 0;
+      this.charCode = 0;
+    }
+  }
+  Object.defineProperty(globalThis, "KeyboardEvent", {configurable: true, value: WebKitLikeKeyboardEvent});
+  try {
+    const id = open(field);
+    finishWebKeyboard({id, value: "firefox", caret: 7}, value => {
+      events.push({type: "change", value});
+      field.value = value;
+      field.dispatchEvent(new Event("input", {bubbles: true}));
+    });
+  } finally {
+    if (prevKb) Object.defineProperty(globalThis, "KeyboardEvent", prevKb);
+    else delete globalThis.KeyboardEvent;
+  }
+
+  assert.equal(requested, 1);
+  assert.deepEqual([field.selectionStart, field.selectionEnd], [7, 7]);
+  assert.deepEqual(events.map(e => e.type), ["change", "keydown", "keypress", "search", "requestSubmit", "submit", "keyup"]);
+  const [down, press, , , , up] = events.slice(1);
+  assert.deepEqual(
+    {key: down.key, code: down.code, keyCode: down.keyCode, which: down.which, charCode: down.charCode, bubbles: down.bubbles, cancelable: down.cancelable, value: down.value},
+    {key: "Enter", code: "Enter", keyCode: 13, which: 13, charCode: 0, bubbles: true, cancelable: true, value: "firefox"},
+  );
+  assert.deepEqual(
+    {key: press.key, code: press.code, keyCode: press.keyCode, which: press.which, charCode: press.charCode, value: press.value},
+    {key: "Enter", code: "Enter", keyCode: 13, which: 13, charCode: 13, value: "firefox"},
+  );
+  assert.deepEqual(
+    {key: up.key, code: up.code, keyCode: up.keyCode, which: up.which, charCode: up.charCode, value: up.value},
+    {key: "Enter", code: "Enter", keyCode: 13, which: 13, charCode: 0, value: "firefox"},
+  );
+});
+
+test("preventDefault on keydown or keypress suppresses duplicate form submit while preserving keyup", () => {
+  for (const cancelOn of ["keydown", "keypress"]) {
+    const log = [];
+    const form = new EventTarget();
+    form.isConnected = true;
+    form.requestSubmit = () => log.push("requestSubmit");
+    const field = Object.assign(new Field(), {type: "search", value: "", selectionStart: 0, selectionEnd: 0, form});
+    for (const type of ["keydown", "keypress", "search", "keyup"]) {
+      field.addEventListener(type, e => {
+        log.push(type);
+        if (type === cancelOn) e.preventDefault();
+      });
+    }
+    const id = open(field);
+    finishWebKeyboard({id, value: "retro", caret: 5}, value => { field.value = value; });
+    assert.deepEqual(
+      log,
+      cancelOn === "keydown" ? ["keydown", "keyup"] : ["keydown", "keypress", "keyup"],
+      cancelOn,
+    );
+  }
+});
+
+test("cancel, explicit submit=false, textarea, and multi-field forms without submit button avoid unintended form submit", () => {
+  // 1. Cancel emits zero key/submit events.
+  {
+    const log = [];
+    const form = new EventTarget();
+    form.requestSubmit = () => log.push("requestSubmit");
+    const field = Object.assign(new Field(), {type: "search", value: "", selectionStart: 0, selectionEnd: 0, form});
+    for (const type of ["keydown", "keypress", "search", "keyup"]) field.addEventListener(type, () => log.push(type));
+    const id = open(field);
+    finishWebKeyboard({id, cancel: true}, () => {});
+    assert.deepEqual(log, []);
+  }
+
+  // 2. Explicit submit: false updates text/caret without Enter or form submit.
+  {
+    const log = [];
+    const form = new EventTarget();
+    form.requestSubmit = () => log.push("requestSubmit");
+    const field = Object.assign(new Field(), {type: "search", value: "", selectionStart: 0, selectionEnd: 0, form});
+    for (const type of ["keydown", "keypress", "search", "keyup"]) field.addEventListener(type, () => log.push(type));
+    const id = open(field);
+    finishWebKeyboard({id, value: "draft", caret: 5, submit: false}, value => { field.value = value; });
+    assert.equal(field.value, "draft");
+    assert.deepEqual([field.selectionStart, field.selectionEnd], [5, 5]);
+    assert.deepEqual(log, []);
+  }
+
+  // 3. Textarea inside a form never triggers form submit.
+  {
+    const log = [];
+    const form = new EventTarget();
+    form.requestSubmit = () => log.push("requestSubmit");
+    const area = Object.assign(new HTMLTextAreaElement(), {type: "textarea", value: "", selectionStart: 0, selectionEnd: 0, form});
+    for (const type of ["keydown", "keypress", "keyup"]) area.addEventListener(type, () => log.push(type));
+    const id = open(area);
+    finishWebKeyboard({id, value: "note", caret: 4}, value => { area.value = value; });
+    assert.deepEqual(log, ["keydown", "keypress", "keyup"]);
+  }
+
+  // 4. Multi-field form without a submit button does not implicitly submit a normal text input,
+  //    while a form with a submit button (or single text input) does.
+  for (const [hasSubmitter, fieldCount, expectSubmit] of [
+    [false, 2, false],
+    [true, 2, true],
+    [false, 1, true],
+  ]) {
+    let submitted = 0;
+    const form = new EventTarget();
+    form.isConnected = true;
+    form.querySelector = () => (hasSubmitter ? {} : null);
+    form.querySelectorAll = () => Array.from({length: fieldCount}, () => ({}));
+    form.addEventListener("submit", () => submitted++);
+    const field = Object.assign(new Field(), {type: "text", value: "", selectionStart: 0, selectionEnd: 0, form});
+    const id = open(field);
+    finishWebKeyboard({id, value: "hello", caret: 5}, value => { field.value = value; });
+    assert.equal(submitted, expectSubmit ? 1 : 0, `submitter=${hasSubmitter},fields=${fieldCount}`);
+  }
+});
+
+test("reopening the keyboard or detaching the input during keydown aborts follow-up keypress/submit/keyup", () => {
+  for (const action of ["reopen", "detach"]) {
+    const log = [];
+    const form = new EventTarget();
+    form.requestSubmit = () => log.push("requestSubmit");
+    const field = Object.assign(new Field(), {type: "search", value: "", selectionStart: 0, selectionEnd: 0, form});
+    const next = Object.assign(new Field(), {type: "text", value: "", selectionStart: 0, selectionEnd: 0});
+    field.addEventListener("keydown", () => {
+      log.push("keydown");
+      if (action === "reopen") open(next);
+      else field.isConnected = false;
+    });
+    for (const type of ["keypress", "search", "keyup"]) field.addEventListener(type, () => log.push(type));
+    const id = open(field);
+    finishWebKeyboard({id, value: "go", caret: 2}, value => { field.value = value; });
+    assert.deepEqual(log, ["keydown"], action);
+    cancelWebKeyboard();
+  }
+});

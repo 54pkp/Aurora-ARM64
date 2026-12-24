@@ -9,18 +9,24 @@
 //! rejected under lock.
 
 use super::super::context::title;
-use super::super::grants::is_npu_plugin;
+use super::super::grants::{ConsentMode, is_npu_plugin};
 use super::super::inventory::{Plugin, Status, displayable};
 use local::shortcuts::{
     ShortcutOrigin, plugin_shortcut_owner_tag as owner_hash, refresh_plugin_metadata,
-    retain_after_plugin_removal, try_load_plugin_shortcuts, validate_user_desktop_entry,
+    retain_after_plugin_removal, try_load_plugin_shortcuts_for_mode, validate_user_desktop_entry,
     MAX_PLUGIN_FILE_BYTES as MAX_FILE_BYTES,
 };
 use local::shortcuts::plugin_fields::{
-    desktop_profile_key, has_invisible, validate_desktop_entry, validate_exe, validate_icon, validate_launch_options, validate_start_dir,
+    desktop_profile_key, has_invisible, validate_desktop_entry, validate_exe, validate_icon,
+    validate_launch_options_for_mode, validate_start_dir,
 };
 #[cfg(test)]
-use local::shortcuts::plugin_fields::{MAX_PATH_BYTES, MAX_ARGS_BYTES, MAX_ARGS_TOKENS};
+use local::shortcuts::try_load_plugin_shortcuts;
+#[cfg(test)]
+use local::shortcuts::plugin_fields::{
+    MAX_ARGS_BYTES, MAX_ARGS_TOKENS, MAX_PATH_BYTES, validate_launch_options,
+    validate_launch_options_strict,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -278,6 +284,7 @@ pub(super) struct Context {
     config_root: PathBuf,
     user_home: Option<PathBuf>,
     check_preview: bool,
+    strict_consent: bool,
     owner: u64,
     plugin_name: String,
 }
@@ -310,6 +317,7 @@ impl Context {
             config_root: client::store::config_dir(),
             user_home: directories::BaseDirs::new().map(|d| d.home_dir().to_owned()),
             check_preview: true,
+            strict_consent: ConsentMode::native().strict_consent(),
             owner,
             plugin_name: plugin.name.clone(),
         })
@@ -325,7 +333,7 @@ impl Context {
         }
         // Defense in depth: callers are expected to pass operations through
         // parse_request, but direct construction must never bypass validation.
-        if !operation_is_valid(&op) {
+        if !operation_is_valid_for_mode(&op, self.strict_consent) {
             return Err(Error::Invalid);
         }
         // Resolve metadata references at execution time, after any approval delay.
@@ -365,7 +373,7 @@ impl Context {
                 let locked = open_locked_dir(&self.config_root, true, true)
                     .map_err(|_| Error::Storage)?
                     .ok_or(Error::Storage)?;
-                let mut file = match load_at(&locked.dir, self.owner).map_err(|_| Error::Storage)? {
+                let mut file = match load_at_for_mode(&locked.dir, self.owner, self.strict_consent).map_err(|_| Error::Storage)? {
                     Some(file) => file,
                     None => StoredFile {
                         format: FORMAT_VERSION,
@@ -397,7 +405,7 @@ impl Context {
                         existing.icon = icon;
                         existing.desktop_entry = desktop_entry;
                         existing.source_plugin = self.plugin_name.clone();
-                        save_at(&locked.dir, self.owner, &file).map_err(|_| Error::Storage)?;
+                        save_at_for_mode(&locked.dir, self.owner, &file, self.strict_consent).map_err(|_| Error::Storage)?;
                     }
                     return Ok(json!(appid));
                 }
@@ -422,7 +430,7 @@ impl Context {
                     icon,
                     desktop_entry,
                 });
-                save_at(&locked.dir, self.owner, &file).map_err(|_| Error::Storage)?;
+                save_at_for_mode(&locked.dir, self.owner, &file, self.strict_consent).map_err(|_| Error::Storage)?;
                 Ok(json!(appid))
             }
             Operation::Update {
@@ -469,7 +477,7 @@ impl Context {
                 else {
                     return Err(Error::NotOwned);
                 };
-                let Some(mut file) = load_at(&locked.dir, self.owner).map_err(|_| Error::Storage)? else {
+                let Some(mut file) = load_at_for_mode(&locked.dir, self.owner, self.strict_consent).map_err(|_| Error::Storage)? else {
                     return Err(Error::NotOwned);
                 };
                 let removed = retain_after_plugin_removal(&mut file.records, &self.plugin_name, |record| {
@@ -478,7 +486,7 @@ impl Context {
                 if removed == 0 {
                     return Err(Error::NotOwned);
                 }
-                save_at(&locked.dir, self.owner, &file).map_err(|_| Error::Storage)?;
+                save_at_for_mode(&locked.dir, self.owner, &file, self.strict_consent).map_err(|_| Error::Storage)?;
                 Ok(Value::Bool(true))
             }
         }
@@ -490,8 +498,13 @@ impl Context {
         if !matches!(self.plugin_name.as_str(), "Armada Emulation" | "Armada Store") {
             return Err(Error::Unavailable);
         }
-        let snapshot = try_load_plugin_shortcuts(&self.config_root, self.owner, self.user_home.as_deref())
-            .map_err(|_| Error::Storage)?;
+        let snapshot = try_load_plugin_shortcuts_for_mode(
+            &self.config_root,
+            self.owner,
+            self.user_home.as_deref(),
+            self.strict_consent,
+        )
+        .map_err(|_| Error::Storage)?;
         let mut owned = Vec::new();
         refresh_plugin_metadata(&mut owned, &self.plugin_name, snapshot);
         if owned.iter().any(|(row, _)| validate_name(&row.name).as_deref() != Some(row.name.as_str())) {
@@ -519,7 +532,7 @@ impl Context {
         let Some(locked) = open_locked_dir(&self.config_root, false, false).map_err(|_| Error::Storage)? else {
             return Ok(Vec::new());
         };
-        let Some(file) = load_at(&locked.dir, self.owner).map_err(|_| Error::Storage)? else {
+        let Some(file) = load_at_for_mode(&locked.dir, self.owner, self.strict_consent).map_err(|_| Error::Storage)? else {
             return Ok(Vec::new());
         };
         let mut view = Vec::new();
@@ -550,12 +563,12 @@ impl Context {
         let Some(locked) = open_locked_dir(&self.config_root, false, true).map_err(|_| Error::Storage)? else {
             return Ok(0);
         };
-        let Some(mut file) = load_at(&locked.dir, self.owner).map_err(|_| Error::Storage)? else {
+        let Some(mut file) = load_at_for_mode(&locked.dir, self.owner, self.strict_consent).map_err(|_| Error::Storage)? else {
             return Ok(0);
         };
         let removed = retain_after_plugin_removal(&mut file.records, &self.plugin_name, PluginShortcut::origin);
         if removed > 0 {
-            save_at(&locked.dir, self.owner, &file).map_err(|_| Error::Storage)?;
+            save_at_for_mode(&locked.dir, self.owner, &file, self.strict_consent).map_err(|_| Error::Storage)?;
         }
         Ok(removed)
     }
@@ -564,7 +577,7 @@ impl Context {
         let Some(locked) = open_locked_dir(&self.config_root, false, true).map_err(|_| Error::Storage)? else {
             return Err(Error::NotOwned);
         };
-        let Some(mut file) = load_at(&locked.dir, self.owner).map_err(|_| Error::Storage)? else {
+        let Some(mut file) = load_at_for_mode(&locked.dir, self.owner, self.strict_consent).map_err(|_| Error::Storage)? else {
             return Err(Error::NotOwned);
         };
         let Some(idx) = file.records.iter().position(|r| r.appid == appid && r.is_owned_by(&self.plugin_name))
@@ -587,7 +600,7 @@ impl Context {
             return Err(Error::Invalid);
         }
         file.records[idx] = next;
-        save_at(&locked.dir, self.owner, &file).map_err(|_| Error::Storage)?;
+        save_at_for_mode(&locked.dir, self.owner, &file, self.strict_consent).map_err(|_| Error::Storage)?;
         Ok(Value::Bool(true))
     }
 }
@@ -635,6 +648,10 @@ pub(super) fn is_shortcut_method(method: &str, args: &Value) -> bool {
 }
 
 pub(super) fn parse_request(method: &str, args: &Value) -> Result<Operation, Error> {
+    parse_request_for_mode(method, args, ConsentMode::native().strict_consent())
+}
+
+fn parse_request_for_mode(method: &str, args: &Value, strict_consent: bool) -> Result<Operation, Error> {
     let obj = args.as_object().ok_or(Error::Invalid)?;
     match method {
         "reload_plugin_shortcuts" if obj.is_empty() => Ok(Operation::Reload),
@@ -661,7 +678,11 @@ pub(super) fn parse_request(method: &str, args: &Value) -> Result<Operation, Err
             };
             let launch_options = match obj.get("launch_options") {
                 None => String::new(),
-                Some(v) => validate_launch_options(v.as_str().ok_or(Error::Invalid)?).ok_or(Error::Invalid)?,
+                Some(v) => validate_launch_options_for_mode(
+                    v.as_str().ok_or(Error::Invalid)?,
+                    strict_consent,
+                )
+                .ok_or(Error::Invalid)?,
             };
             let icon = match obj.get("icon") {
                 None => String::new(),
@@ -710,7 +731,13 @@ pub(super) fn parse_request(method: &str, args: &Value) -> Result<Operation, Err
             };
             let launch_options = match obj.get("launch_options") {
                 None => None,
-                Some(v) => Some(validate_launch_options(v.as_str().ok_or(Error::Invalid)?).ok_or(Error::Invalid)?),
+                Some(v) => Some(
+                    validate_launch_options_for_mode(
+                        v.as_str().ok_or(Error::Invalid)?,
+                        strict_consent,
+                    )
+                    .ok_or(Error::Invalid)?,
+                ),
             };
             let icon = match obj.get("icon") {
                 None => None,
@@ -783,8 +810,9 @@ pub(super) fn parse_request(method: &str, args: &Value) -> Result<Operation, Err
                 return Err(Error::Invalid);
             }
             let appid = parse_shortcut_appid(obj.get("appid").ok_or(Error::Invalid)?).ok_or(Error::Invalid)?;
-            let launch_options = validate_launch_options(
+            let launch_options = validate_launch_options_for_mode(
                 obj.get("launch_options").and_then(Value::as_str).ok_or(Error::Invalid)?,
+                strict_consent,
             )
             .ok_or(Error::Invalid)?;
             Ok(Operation::SetLaunchOptions { appid, launch_options })
@@ -824,7 +852,18 @@ fn optional_canonical(value: &Option<String>, validate: fn(&str) -> Option<Strin
     }
 }
 
-fn operation_is_valid(op: &Operation) -> bool {
+fn canonical_launch_options(value: &str, strict_consent: bool) -> bool {
+    validate_launch_options_for_mode(value, strict_consent).as_deref() == Some(value)
+}
+
+fn optional_canonical_launch_options(value: &Option<String>, strict_consent: bool) -> bool {
+    match value {
+        None => true,
+        Some(value) => canonical_launch_options(value, strict_consent),
+    }
+}
+
+fn operation_is_valid_for_mode(op: &Operation, strict_consent: bool) -> bool {
     match op {
         Operation::List | Operation::Reload => true,
         Operation::Add {
@@ -838,7 +877,7 @@ fn operation_is_valid(op: &Operation) -> bool {
             canonical_matches(name, validate_name)
                 && canonical_matches(exe, validate_exe)
                 && canonical_matches(start_dir, validate_start_dir)
-                && canonical_matches(launch_options, validate_launch_options)
+                && canonical_launch_options(launch_options, strict_consent)
                 && canonical_matches(icon, validate_icon)
                 && canonical_matches(desktop_entry, validate_desktop_entry)
         }
@@ -861,7 +900,7 @@ fn operation_is_valid(op: &Operation) -> bool {
                 && optional_canonical(name, validate_name)
                 && optional_canonical(exe, validate_exe)
                 && optional_canonical(start_dir, validate_start_dir)
-                && optional_canonical(launch_options, validate_launch_options)
+                && optional_canonical_launch_options(launch_options, strict_consent)
                 && optional_canonical(icon, validate_icon)
                 && optional_canonical(desktop_entry, validate_desktop_entry)
         }
@@ -878,7 +917,7 @@ fn operation_is_valid(op: &Operation) -> bool {
             valid_shortcut_id(*appid) && canonical_matches(icon, validate_icon)
         }
         Operation::SetLaunchOptions { appid, launch_options } => {
-            valid_shortcut_id(*appid) && canonical_matches(launch_options, validate_launch_options)
+            valid_shortcut_id(*appid) && canonical_launch_options(launch_options, strict_consent)
         }
         Operation::Remove { appid } => valid_shortcut_id(*appid),
     }
@@ -927,7 +966,12 @@ fn allocate_appid(owner: u64, plugin: &str, name: &str, exe: &str, existing: &[P
     None
 }
 
+#[cfg(test)]
 fn validate_file(file: &StoredFile, owner: u64) -> Result<(), ()> {
+    validate_file_for_mode(file, owner, ConsentMode::native().strict_consent())
+}
+
+fn validate_file_for_mode(file: &StoredFile, owner: u64, strict_consent: bool) -> Result<(), ()> {
     if owner == 0 || file.format != FORMAT_VERSION
         || file.owner_tag != owner_hash(owner)
         || file.records.len() > MAX_SHORTCUTS_TOTAL
@@ -949,7 +993,8 @@ fn validate_file(file: &StoredFile, owner: u64) -> Result<(), ()> {
             || validate_name(&r.name).as_deref() != Some(r.name.as_str())
             || validate_exe(&r.exe).as_deref() != Some(r.exe.as_str())
             || validate_start_dir(&r.start_dir).as_deref() != Some(r.start_dir.as_str())
-            || validate_launch_options(&r.launch_options).as_deref() != Some(r.launch_options.as_str())
+            || validate_launch_options_for_mode(&r.launch_options, strict_consent).as_deref()
+                != Some(r.launch_options.as_str())
             || validate_icon(&r.icon).as_deref() != Some(r.icon.as_str())
             || validate_desktop_entry(&r.desktop_entry).as_deref() != Some(r.desktop_entry.as_str())
         {
@@ -1141,7 +1186,7 @@ fn open_locked_dir(config_root: &Path, create: bool, exclusive: bool) -> Result<
     Ok(Some(locked))
 }
 
-fn load_at(dir: &OwnedFd, owner: u64) -> Result<Option<StoredFile>, ()> {
+fn load_at_for_mode(dir: &OwnedFd, owner: u64, strict_consent: bool) -> Result<Option<StoredFile>, ()> {
     let name = owner_file_cstr(owner)?;
     let raw = unsafe {
         libc::openat(
@@ -1169,7 +1214,7 @@ fn load_at(dir: &OwnedFd, owner: u64) -> Result<Option<StoredFile>, ()> {
         return Err(());
     }
     let parsed: StoredFile = serde_json::from_slice(&data).map_err(|_| ())?;
-    validate_file(&parsed, owner)?;
+    validate_file_for_mode(&parsed, owner, strict_consent)?;
     Ok(Some(parsed))
 }
 
@@ -1179,8 +1224,8 @@ fn unlink_at(dir: &OwnedFd, name: &CStr) {
     }
 }
 
-fn save_at(dir: &OwnedFd, owner: u64, file: &StoredFile) -> Result<(), ()> {
-    validate_file(file, owner)?;
+fn save_at_for_mode(dir: &OwnedFd, owner: u64, file: &StoredFile, strict_consent: bool) -> Result<(), ()> {
+    validate_file_for_mode(file, owner, strict_consent)?;
     let bytes = serde_json::to_vec(file).map_err(|_| ())?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(());
@@ -1229,8 +1274,16 @@ mod tests {
             config_root: root.to_path_buf(),
             user_home: Some(root.to_path_buf()),
             check_preview: false,
+            strict_consent: false,
             owner,
             plugin_name: plugin.to_owned(),
+        }
+    }
+
+    fn test_ctx_strict(root: &Path, owner: u64, plugin: &str) -> Context {
+        Context {
+            strict_consent: true,
+            ..test_ctx(root, owner, plugin)
         }
     }
 
@@ -1429,10 +1482,24 @@ mod tests {
             .as_deref(),
             Some(r#"run org.libretro.RetroArch -L /home/deck/cores/snes.so "/home/deck/roms/Sonic & Knuckles.md""#)
         );
-        for bad_args in [
+        // Standalone Steam %command% tokens remain rejected in strict-consent mode
+        // and accepted in default Steam-parity mode.
+        for strict_only_command_args in [
             "PROTON_LOG=1 %command%",
             "%COMMAND%",
             "\"%command%\"",
+        ] {
+            assert!(
+                validate_launch_options_strict(strict_only_command_args).is_none(),
+                "expected strict mode to reject args: {strict_only_command_args:?}"
+            );
+            assert_eq!(
+                validate_launch_options_for_mode(strict_only_command_args, false).as_deref(),
+                Some(strict_only_command_args),
+                "expected default Steam-parity mode to accept args: {strict_only_command_args:?}"
+            );
+        }
+        for bad_args in [
             "--rom ../../etc/passwd",
             "--rom=../../../secret",
             "/home/deck/roms/../evil.sfc",
@@ -1446,6 +1513,9 @@ mod tests {
             "\"unterminated",
             "--flag\n--next",
             "--flag\u{202e}evil",
+            "steam %command%",
+            "/usr/bin/steamwebhelper %command%",
+            "%command% %command%",
         ] {
             assert!(
                 validate_launch_options(bad_args).is_none(),
@@ -1895,9 +1965,24 @@ mod tests {
             Err(Error::Invalid)
         );
         assert_eq!(
+            parse_request_for_mode(
+                "add_shortcut",
+                &json!({"name": "Game", "exe": "/usr/bin/flatpak", "launch_options": "%command%"}),
+                true
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
             parse_request(
                 "add_shortcut",
-                &json!({"name": "Game", "exe": "/usr/bin/flatpak", "launch_options": "%command%"})
+                &json!({"name": "Game", "exe": "/usr/bin/flatpak", "launch_options": "--opt=%command%"})
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            parse_request(
+                "add_shortcut",
+                &json!({"name": "Game", "exe": "/usr/bin/flatpak", "launch_options": "steam %command%"})
             ),
             Err(Error::Invalid)
         );
@@ -1956,10 +2041,25 @@ mod tests {
             ctx.execute(Operation::SetName { appid: 1, name: "X".into() }),
             Err(Error::Invalid)
         );
+        let strict_ctx = test_ctx_strict(tmp.path(), 42, "Armada Emulation");
+        assert_eq!(
+            strict_ctx.execute(Operation::SetLaunchOptions {
+                appid: 0x8000_0001,
+                launch_options: "%command%".into(),
+            }),
+            Err(Error::Invalid)
+        );
         assert_eq!(
             ctx.execute(Operation::SetLaunchOptions {
                 appid: 0x8000_0001,
-                launch_options: "%command%".into(),
+                launch_options: "--opt=%command%".into(),
+            }),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            ctx.execute(Operation::SetLaunchOptions {
+                appid: 0x8000_0001,
+                launch_options: "steam %command%".into(),
             }),
             Err(Error::Invalid)
         );
@@ -2046,7 +2146,19 @@ mod tests {
             .join(format!("{}.json", owner_hash(99)));
         let mut value: Value = serde_json::from_slice(&fs::read(&store_file).unwrap()).unwrap();
 
+        let strict_ctx = test_ctx_strict(tmp.path(), 99, "Armada Emulation");
         value["records"][0]["launch_options"] = json!("%command%");
+        fs::write(&store_file, serde_json::to_vec(&value).unwrap()).unwrap();
+        fs::set_permissions(&store_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(strict_ctx.execute(Operation::List), Err(Error::Storage));
+        assert_eq!(ctx.execute(Operation::List).unwrap()[0]["launch_options"], json!("%command%"));
+
+        value["records"][0]["launch_options"] = json!("--opt=%command%");
+        fs::write(&store_file, serde_json::to_vec(&value).unwrap()).unwrap();
+        fs::set_permissions(&store_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(ctx.execute(Operation::List), Err(Error::Storage));
+
+        value["records"][0]["launch_options"] = json!("steam %command%");
         fs::write(&store_file, serde_json::to_vec(&value).unwrap()).unwrap();
         fs::set_permissions(&store_file, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(ctx.execute(Operation::List), Err(Error::Storage));
@@ -2584,5 +2696,130 @@ mod tests {
         symlink(&source, &mistaken).unwrap();
         assert!(try_load_plugin_shortcuts(home, 8, Some(home)).is_err());
         assert!(try_load_plugin_shortcuts(&dir_alias, 7, Some(home)).is_err());
+    }
+
+    #[test]
+    fn steam_parity_default_mode_accepts_command_launch_options_across_write_and_reload() {
+        let tmp = private_root();
+        let ctx = test_ctx(tmp.path(), 42, "Armada Emulation");
+        let strict_ctx = test_ctx_strict(tmp.path(), 42, "Armada Emulation");
+
+        let cases = [
+            ("Proton Log Game", "PROTON_LOG=1 %command%"),
+            ("Fullscreen Game", "%command% --fullscreen"),
+            ("Wrapped ROM", r#"wrapper %command% "/path/to/rom""#),
+            ("Quoted Placeholder", "\"%command%\""),
+            (
+                "Armada Wrapper ROM",
+                r#"/usr/libexec/armada/armada-game-launch %command% -L /home/deck/cores/snes.so "/home/deck/roms/Sonic & Knuckles.md""#,
+            ),
+        ];
+
+        let mut ids = Vec::new();
+        for (name, opts) in cases {
+            let op = parse_request_for_mode(
+                "add_shortcut",
+                &json!({
+                    "name": name,
+                    "exe": "/usr/bin/flatpak",
+                    "launch_options": opts
+                }),
+                false,
+            )
+            .unwrap();
+            let appid = ctx.execute(op).unwrap().as_u64().unwrap() as u32;
+            assert!(appid > SHORTCUT_ID_BIT);
+            ids.push((appid, opts));
+
+            // Strict mode continues to reject standalone %command% on parse.
+            assert_eq!(
+                parse_request_for_mode(
+                    "add_shortcut",
+                    &json!({
+                        "name": name,
+                        "exe": "/usr/bin/flatpak",
+                        "launch_options": opts
+                    }),
+                    true,
+                ),
+                Err(Error::Invalid)
+            );
+        }
+
+        // update_shortcut and set_launch_options also accept standalone %command% in default mode.
+        let updated_opts = r#"MANGOHUD=1 wrapper %command% "/path/to/updated rom.sfc""#;
+        let update = parse_request_for_mode(
+            "update_shortcut",
+            &json!({"appid": ids[0].0, "launch_options": updated_opts}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.execute(update), Ok(Value::Bool(true)));
+        ids[0].1 = updated_opts;
+
+        let set_opts = "PROTON_LOG=1 %COMMAND% --windowed";
+        let set_op = parse_request_for_mode(
+            "set_launch_options",
+            &json!({"appid": ids[1].0, "launch_options": set_opts, "shortcut": true}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.execute(set_op), Ok(Value::Bool(true)));
+        ids[1].1 = set_opts;
+
+        // Reload via both Context::execute(Operation::Reload) and local::shortcuts::try_load_plugin_shortcuts_for_mode
+        // preserves every %command% shortcut verbatim in default Steam-parity mode.
+        let listed = ctx.execute(Operation::Reload).unwrap();
+        let rows = listed.as_array().unwrap();
+        assert_eq!(rows.len(), ids.len());
+        for (appid, expected_opts) in &ids {
+            let row = rows.iter().find(|r| r["appid"] == json!(appid)).unwrap();
+            assert_eq!(row["launch_options"], json!(expected_opts));
+            assert_eq!(row["source_plugin"], json!("Armada Emulation"));
+        }
+
+        let snapshot = try_load_plugin_shortcuts_for_mode(tmp.path(), 42, Some(tmp.path()), false).unwrap();
+        assert_eq!(snapshot.len(), ids.len());
+        for (appid, expected_opts) in &ids {
+            let (shortcut, origin) = snapshot.iter().find(|(s, _)| s.app_id == *appid).unwrap();
+            assert_eq!(shortcut.launch_options, *expected_opts);
+            assert!(origin.owned_by("Armada Emulation"));
+        }
+
+        // Strict-consent reload and list still fail closed on %command% records.
+        assert_eq!(strict_ctx.execute(Operation::List), Err(Error::Storage));
+        assert_eq!(strict_ctx.execute(Operation::Reload), Err(Error::Storage));
+        assert!(try_load_plugin_shortcuts_for_mode(tmp.path(), 42, Some(tmp.path()), true).is_err());
+
+        // Real safety guards remain rejected in default mode.
+        for bad in [
+            "--opt=%command%",
+            "foo%COMMAND%bar",
+            "\"pre%command%post\"",
+            "steam %command%",
+            "/usr/bin/steamwebhelper %command%",
+            "%command% %command%",
+            "PROTON_LOG=1 %command%; id",
+            "wrapper %command% ../secret",
+            "wrapper %command% \"unclosed",
+        ] {
+            assert_eq!(
+                parse_request_for_mode(
+                    "add_shortcut",
+                    &json!({"name": "Bad", "exe": "/usr/bin/flatpak", "launch_options": bad}),
+                    false,
+                ),
+                Err(Error::Invalid),
+                "expected default mode to reject unsafe launch options: {bad:?}"
+            );
+            assert_eq!(
+                ctx.execute(Operation::SetLaunchOptions {
+                    appid: ids[0].0,
+                    launch_options: bad.into(),
+                }),
+                Err(Error::Invalid),
+                "expected default mode execute to reject unsafe launch options: {bad:?}"
+            );
+        }
     }
 }

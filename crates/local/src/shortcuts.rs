@@ -223,12 +223,47 @@ pub mod plugin_fields {
         (!name.is_empty()).then_some((plugin, name, args))
     }
 
+    pub fn strict_consent_from_setting(value: Option<&std::ffi::OsStr>) -> bool {
+        value.is_some_and(|v| v != std::ffi::OsStr::new("0") && v != std::ffi::OsStr::new("false"))
+    }
+
+    pub fn strict_consent_enabled() -> bool {
+        strict_consent_from_setting(std::env::var_os("AURORA_DECKY_STRICT_CONSENT").as_deref())
+    }
+
     fn has_traversal_segment(s: &str) -> bool {
         s.split(['/', '\\']).any(|seg| seg == "..")
     }
 
-    fn valid_launch_token(token: &str) -> bool {
-        if token.to_ascii_lowercase().contains("%command%") || has_traversal_segment(token) {
+    fn is_env_name(name: &str) -> bool {
+        let mut bytes = name.bytes();
+        let Some(first) = bytes.next() else { return false };
+        (first.is_ascii_alphabetic() || first == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }
+
+    fn is_steam_wrapper_token(token: &str) -> bool {
+        if token.split_once('=').is_some_and(|(key, _)| is_env_name(key)) {
+            return false;
+        }
+        let base = token
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        matches!(
+            base.as_str(),
+            "steam" | "steam.exe" | "steam.sh" | "steamwebhelper" | "steamhost" | "steam-jupiter"
+        )
+    }
+
+    fn valid_launch_token(token: &str, strict_consent: bool) -> bool {
+        if has_traversal_segment(token) {
+            return false;
+        }
+        if token.to_ascii_lowercase().contains("%command%")
+            && (strict_consent || !token.eq_ignore_ascii_case("%command%"))
+        {
             return false;
         }
         if let Some((key, val)) = token.split_once('=')
@@ -239,24 +274,24 @@ pub mod plugin_fields {
         true
     }
 
-    pub fn validate_launch_options(raw: &str) -> Option<String> {
+    pub fn validate_launch_options_for_mode(raw: &str, strict_consent: bool) -> Option<String> {
         if raw.len() > MAX_ARGS_BYTES || raw.contains('\0') || has_invisible(raw) {
             return None;
         }
         if raw.is_empty() {
             return Some(String::new());
         }
-        if raw.contains('`')
-            || raw.contains('$')
-            || raw.contains('\\')
-            || raw.to_ascii_lowercase().contains("%command%")
-        {
+        if raw.contains('`') || raw.contains('$') || raw.contains('\\') {
+            return None;
+        }
+        if strict_consent && raw.to_ascii_lowercase().contains("%command%") {
             return None;
         }
         let mut quote: Option<char> = None;
         let mut token = String::new();
         let mut has_token = false;
-        let mut tokens = 0usize;
+        let mut tokens: Vec<String> = Vec::new();
+        let mut command_index: Option<usize> = None;
         for c in raw.chars().chain(std::iter::once(' ')) {
             match quote {
                 Some(q) if c == q => {
@@ -281,11 +316,18 @@ pub mod plugin_fields {
                 }
                 None if c.is_whitespace() => {
                     if has_token {
-                        tokens += 1;
-                        if tokens > MAX_ARGS_TOKENS || !valid_launch_token(&token) {
+                        if tokens.len() >= MAX_ARGS_TOKENS
+                            || !valid_launch_token(&token, strict_consent)
+                        {
                             return None;
                         }
-                        token.clear();
+                        if token.eq_ignore_ascii_case("%command%") {
+                            if command_index.is_some() {
+                                return None;
+                            }
+                            command_index = Some(tokens.len());
+                        }
+                        tokens.push(std::mem::take(&mut token));
                         has_token = false;
                     }
                 }
@@ -298,7 +340,20 @@ pub mod plugin_fields {
         if quote.is_some() {
             return None;
         }
+        if let Some(cmd_idx) = command_index
+            && tokens[..cmd_idx].iter().any(|tok| is_steam_wrapper_token(tok))
+        {
+            return None;
+        }
         Some(raw.trim().to_owned())
+    }
+
+    pub fn validate_launch_options_strict(raw: &str) -> Option<String> {
+        validate_launch_options_for_mode(raw, true)
+    }
+
+    pub fn validate_launch_options(raw: &str) -> Option<String> {
+        validate_launch_options_for_mode(raw, strict_consent_enabled())
     }
 }
 
@@ -335,10 +390,24 @@ pub fn load_plugin_shortcuts(config_root: &Path, owner_steam_id: u64) -> Vec<(Sh
 pub fn try_load_plugin_shortcuts(
     config_root: &Path, owner_steam_id: u64, home: Option<&Path>,
 ) -> std::io::Result<Vec<(Shortcut, ShortcutOrigin)>> {
+    try_load_plugin_shortcuts_for_mode(
+        config_root,
+        owner_steam_id,
+        home,
+        plugin_fields::strict_consent_enabled(),
+    )
+}
+
+/// Fallible plugin-shortcut loader with an explicit consent mode so callers
+/// and tests can exercise both default Steam-parity and strict-consent paths
+/// deterministically without mutating process environment variables.
+pub fn try_load_plugin_shortcuts_for_mode(
+    config_root: &Path, owner_steam_id: u64, home: Option<&Path>, strict_consent: bool,
+) -> std::io::Result<Vec<(Shortcut, ShortcutOrigin)>> {
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
-    { private_plugin_store::load(config_root, owner_steam_id, home) }
+    { private_plugin_store::load(config_root, owner_steam_id, home, strict_consent) }
     #[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
-    { let _ = (config_root, owner_steam_id, home); Err(std::io::ErrorKind::Unsupported.into()) }
+    { let _ = (config_root, owner_steam_id, home, strict_consent); Err(std::io::ErrorKind::Unsupported.into()) }
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -470,7 +539,9 @@ mod private_plugin_store {
         Ok(bytes)
     }
 
-    pub(super) fn load(root: &Path, owner: u64, home: Option<&Path>) -> io::Result<Vec<(Shortcut, ShortcutOrigin)>> {
+    pub(super) fn load(
+        root: &Path, owner: u64, home: Option<&Path>, strict_consent: bool,
+    ) -> io::Result<Vec<(Shortcut, ShortcutOrigin)>> {
         if owner == 0 { return Err(bad()); }
         let tag = plugin_shortcut_owner_tag(owner);
         let bytes = match data(root, &tag) {
@@ -498,7 +569,8 @@ mod private_plugin_store {
                 || plugin_fields::validate_exe(&r.exe).as_deref() != Some(r.exe.as_str())
                 || plugin_fields::validate_start_dir(&r.start_dir).as_deref() != Some(r.start_dir.as_str())
                 || plugin_fields::validate_icon(&r.icon).as_deref() != Some(r.icon.as_str())
-                || plugin_fields::validate_launch_options(&r.launch_options).as_deref() != Some(r.launch_options.as_str())
+                || plugin_fields::validate_launch_options_for_mode(&r.launch_options, strict_consent).as_deref()
+                    != Some(r.launch_options.as_str())
             { return Err(bad()); }
             let desktop_entry = if r.desktop_entry.is_empty() { String::new() } else {
                 // A stale/uninstalled desktop file is not currently projectable.
@@ -1457,5 +1529,145 @@ mod tests {
         assert_eq!(super::resolve_cover_url(Some(&cover.to_string_lossy())), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_launch_options_accept_steam_command_in_default_mode_and_preserve_strict_and_safety_guards() {
+        use super::plugin_fields::{
+            strict_consent_enabled, strict_consent_from_setting, validate_launch_options,
+            validate_launch_options_for_mode, validate_launch_options_strict,
+        };
+        use std::ffi::OsStr;
+
+        // Consent mode parsing matches AURORA_DECKY_STRICT_CONSENT contract.
+        assert!(!strict_consent_from_setting(None));
+        assert!(!strict_consent_from_setting(Some(OsStr::new("0"))));
+        assert!(!strict_consent_from_setting(Some(OsStr::new("false"))));
+        assert!(strict_consent_from_setting(Some(OsStr::new("1"))));
+        assert!(strict_consent_from_setting(Some(OsStr::new("true"))));
+
+        // Valid Steam-standard %command% forms are accepted in default Steam-parity mode
+        // and rejected in strict-consent mode.
+        for valid_steam in [
+            "PROTON_LOG=1 %command%",
+            "%command% --fullscreen",
+            r#"wrapper %command% "/path/to/rom""#,
+            r#"/usr/libexec/armada/armada-game-launch %command% -L /home/deck/cores/snes.so "/home/deck/roms/Sonic & Knuckles.md""#,
+            "%COMMAND%",
+            "\"%command%\"",
+            "'%Command%'",
+            "STEAM_DIR=/home/deck/.local/share/Steam %command% --store steam",
+        ] {
+            assert_eq!(
+                validate_launch_options_for_mode(valid_steam, false).as_deref(),
+                Some(valid_steam),
+                "expected default mode to accept: {valid_steam:?}"
+            );
+            assert!(
+                validate_launch_options_strict(valid_steam).is_none(),
+                "expected strict mode to reject: {valid_steam:?}"
+            );
+            let env_result = validate_launch_options(valid_steam);
+            if strict_consent_enabled() {
+                assert!(env_result.is_none(), "expected env-strict reject: {valid_steam:?}");
+            } else {
+                assert_eq!(env_result.as_deref(), Some(valid_steam));
+            }
+        }
+
+        // Real safety guards stay active in BOTH default and strict modes.
+        for unsafe_opts in [
+            // Embedded non-token %command% tricks
+            "--opt=%command%",
+            "foo%COMMAND%bar",
+            "\"pre%command%post\"",
+            "/home/deck/%command%",
+            "/home/deck/%command%.png",
+            "\"a %command% b\"",
+            "%%command%%",
+            "%command%2",
+            // Duplicate standalone %command%
+            "%command% %command%",
+            "PROTON_LOG=1 %command% --arg %COMMAND%",
+            // Steam wrapper recursion
+            "steam %command%",
+            "/usr/bin/steam %command%",
+            "FOO=1 steam.sh %command%",
+            "mangohud /usr/bin/steamwebhelper %command%",
+            "/usr/bin/steamhost %command%",
+            "env STEAM_COMPAT=1 steam-jupiter %command%",
+            "steam.exe %command%",
+            "\"steam\" %command%",
+            // Shell injection, controls, NUL, traversal, unclosed quotes
+            "PROTON_LOG=1 %command%; id",
+            "PROTON_LOG=1 %command% | cat",
+            "$(id) %command%",
+            "`id` %command%",
+            "FOO=1\\n %command%",
+            "FOO=1\0%command%",
+            "FOO=1\n%command%",
+            "FOO=1\u{202e}%command%",
+            "../wrapper %command%",
+            "wrapper %command% --rom ../../etc/passwd",
+            "wrapper %command% \"unclosed",
+        ] {
+            assert!(
+                validate_launch_options_for_mode(unsafe_opts, false).is_none(),
+                "expected default mode to reject unsafe launch options: {unsafe_opts:?}"
+            );
+            assert!(
+                validate_launch_options_strict(unsafe_opts).is_none(),
+                "expected strict mode to reject unsafe launch options: {unsafe_opts:?}"
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[test]
+    fn plugin_shortcut_store_reloads_steam_command_in_default_mode_and_rejects_in_strict_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "aurora-plugin-shortcuts-cmd-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("decky-shortcuts");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let owner = 42u64;
+        let tag = super::plugin_shortcut_owner_tag(owner);
+        let launch_options = r#"wrapper %command% "/home/deck/roms/Super Mario.sfc""#;
+        let payload = serde_json::json!({
+            "format": 1,
+            "owner_tag": tag,
+            "records": [{
+                "appid": 0x8000_0042u32,
+                "plugin": "Armada Emulation",
+                "source_plugin": "Armada Emulation",
+                "name": "Super Mario World",
+                "exe": "/usr/bin/flatpak",
+                "start_dir": "/home/deck/Emulation",
+                "launch_options": launch_options,
+                "icon": "",
+                "desktop_entry": ""
+            }]
+        });
+        let file = dir.join(format!("{tag}.json"));
+        std::fs::write(&file, serde_json::to_vec(&payload).unwrap()).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let loaded = super::try_load_plugin_shortcuts_for_mode(&root, owner, Some(&root), false).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].0.launch_options, launch_options);
+        assert_eq!(loaded[0].0.app_id, 0x8000_0042u32);
+        assert!(loaded[0].1.owned_by("Armada Emulation"));
+
+        // Strict-consent mode continues to fail closed on %command%.
+        assert!(super::try_load_plugin_shortcuts_for_mode(&root, owner, Some(&root), true).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

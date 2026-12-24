@@ -588,6 +588,7 @@ impl OskState {
             OskInputLanguage::ZhCnPinyin if self.chinese_layout => {
                 self.pinyin_enabled = true;
                 self.cyrillic = false;
+                self.caps = false;
             }
             OskInputLanguage::RuRu => {
                 self.pinyin_enabled = false;
@@ -657,7 +658,9 @@ impl OskState {
         if self.composing() {
             self.cancel_preedit();
         } else {
-            self.discard_presses();
+            // Clear transient Shift/Ctrl/Alt when changing layouts so switching
+            // from EN to Pinyin does not uppercase the first Pinyin key.
+            self.reset_preedit_keys();
         }
         let cycle = self.allowed_layout_cycle();
         let current = self.current_language();
@@ -4476,9 +4479,10 @@ mod tests {
         preedit(&mut state, "shi");
         assert!(state.pinyin.next_page());
         held_keys(&mut state);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
             edit_physical_segment(&mut state, &mut text, ui.ctx(), false, false, false, false);
         });
+        frame.textures_delta.clear();
         assert_eq!(text, "mask");
         assert!(!state.pinyin_enabled && !state.chinese_layout);
         assert_no_pending_input(&state);
@@ -7184,5 +7188,79 @@ mod tests {
                 "s={s} master_bar={master_bar}: total_h={total_h:.2} exceeded 55% screen height"
             );
         }
+    }
+
+    #[test]
+    fn switch_layout_into_pinyin_clears_modifiers_and_composes_ceshi() {
+        let mut state = OskState::owned_game_layer_draft();
+        state.apply_preferences(OskPreferences {
+            enabled_languages: vec![OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin],
+            ..Default::default()
+        });
+        state.allow_pinyin(true);
+        // Switch to English, arm Shift + Caps + Ctrl + Alt, then switch back to Pinyin.
+        state.switch_layout();
+        assert!(!state.pinyin_enabled);
+        state.shift = true;
+        state.caps = true;
+        state.ctrl = true;
+        state.alt = true;
+
+        state.switch_layout();
+        assert!(state.pinyin_enabled);
+        assert!(!state.shift && !state.caps && !state.ctrl && !state.alt);
+
+        let mut out = Vec::new();
+        for ch in "ceshi".chars() {
+            compose(&mut state, OverlayAction::Char(ch), &mut out);
+        }
+        assert!(out.is_empty());
+        assert_eq!(state.pinyin.preedit(), "ceshi");
+        assert_eq!(state.pinyin.candidates().first().copied(), Some("测试"));
+
+        compose(&mut state, OverlayAction::Submit, &mut out);
+        let committed: String = out
+            .into_iter()
+            .filter_map(|a| match a {
+                OverlayAction::Char(ch) => Some(ch),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(committed, "测试");
+        assert!(!state.composing());
+    }
+
+    #[test]
+    fn owned_game_layer_b_cancels_during_pinyin_preedit_and_extended_popup() {
+        let ctx = m5_steam_context();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let mut state = OskState::owned_game_layer_draft();
+        state.instant_menus = true;
+        state.nav_sounds = false;
+        state.allow_pinyin(true);
+        m5_run_real_overlay(&ctx, &mut state, 1.0, OskInput::default(), true);
+        preedit(&mut state, "ceshi");
+        assert!(state.composing());
+        let actions = m5_run_real_overlay(&ctx, &mut state, 1.1, OskInput { back: true, rt: true, ..Default::default() }, true);
+        assert_eq!(actions, vec![OverlayAction::Hide]);
+        assert!(!state.composing());
+        assert!(state.focus.current.is_none());
+
+        // B also closes immediately while an extended accented-character popup is open.
+        let mut state = OskState::owned_game_layer_draft();
+        state.instant_menus = true;
+        state.nav_sounds = false;
+        state.allow_pinyin(false);
+        m5_run_real_overlay(&ctx, &mut state, 1.0, OskInput::default(), true);
+        let anchor = Id::unique(("bp-osk-k", 2usize, 1usize));
+        assert!(state.open_extended_popup(anchor, Rect::from_min_size(pos2(100.0, 520.0), vec2(60.0, 44.0)), 'a'));
+        assert!(state.extended_popup().is_some());
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.2), focused: true, ..Default::default() }, |ui| {
+            actions = draw_overlay(&mut state, ui, &Theme::default(), 1.0, screen, 1.2, "Insert text", OskInput { back: true, ..Default::default() });
+        });
+        out.textures_delta.clear();
+        assert_eq!(actions, vec![OverlayAction::Hide]);
+        assert!(state.extended_popup().is_none());
     }
 }

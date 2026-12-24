@@ -233,7 +233,7 @@ impl Draft {
     }
 
     fn draw(&mut self, ui: &Ui, screen: Rect, s: f32, t: &Theme, now: f64, input: OskInput) -> Vec<OverlayAction> {
-        let top = screen.bottom() - osk::overlay_height(screen, s, &self.osk);
+        let top = screen.bottom() - osk::overlay_height_for_ctx(ui.ctx(), screen, s, &self.osk);
         let bar =
             Rect::from_min_max(pos2(screen.left(), (top - 92.0 * s).max(screen.top())), pos2(screen.right(), top));
         // A Decky panel can be a clipped child of a much wider viewport.
@@ -485,20 +485,30 @@ impl WebInput {
                 egui::Event::Key { key: egui::Key::Enter, .. })));
         }
         let escape = ui.input(|i| i.events.iter().any(osk::draft_escape_edge));
-        let (text, typing) = draft.physical.take_frame(
-            ui.ctx(), physical && !fresh && !draft.secret && !escape && ui.is_enabled(),
-        );
+        let accept_physical = physical && !fresh && !draft.secret && !input.back && !escape && ui.is_enabled();
+        let (text, mut typing) = draft.physical.take_frame(ui.ctx(), accept_physical);
         let physical_changed = !text.is_empty();
         if physical_changed {
             draft.osk.retire_for_physical_text();
             draft.replace(&text);
+        }
+        let physical_backspace = accept_physical && ui.ctx().input_mut(|i| {
+            let hit = i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace);
+            if hit {
+                i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter, .. }));
+            }
+            hit
+        });
+        if physical_backspace {
+            input.x = true;
+            typing = true;
         }
         // A physical edit or a platform IME preedit may race Enter, a
         // trigger, or a touch on Done. Only a later confirmation submits.
         if typing {
             input.rt = false;
         }
-        active |= physical_changed;
+        active |= physical_changed || physical_backspace;
         let spelling = draft.osk.draft_spelling();
         let input = web_shortcuts(input, draft.osk.composing());
         let navigating = input.dir.is_some() || input.lt || input.l3;
@@ -1092,5 +1102,93 @@ mod tests {
         let mut secret = String::from("top-secret-token");
         wipe_string(&mut secret);
         assert!(secret.is_empty());
+    }
+
+    #[test]
+    fn s23_store_search_osk_enter_done_chinese_english_backspace_and_b_cancel() {
+        let ctx = egui::Context::default();
+        let mut editor = WebInput::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let mut now = 1.0_f64;
+        let mut run = |editor: &mut WebInput, pressed: &[Press], events: Vec<egui::Event>| {
+            now += 0.25;
+            let mut reply = None;
+            let mut keys = Some(pressed.to_vec());
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(now),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if let Some(mut keys) = keys.take() {
+                        reply = editor.web_frame(ui, screen, 0.72, &Theme::default(), now, &mut keys, true);
+                    }
+                },
+            )
+            .textures_delta
+            .clear();
+            reply
+        };
+        let bs = || egui::Event::Key {
+            key: egui::Key::Backspace,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // 1. Armada Store search input: physical typing + physical Backspace correction + Enter submit.
+        let search = json!({"type":"keyboard","id":41,"secret":false,"inputType":"search","value":"","selectionStart":0,"selectionEnd":0});
+        assert!(editor.message(&search).is_none() && editor.is_open());
+        assert_eq!(run(&mut editor, &[], vec![enter_edge(), enter_up()]), None); // opening frame ignores Enter
+        assert_eq!(run(&mut editor, &[], vec![egui::Event::Text("firefoxx".into()), enter_edge(), enter_up()]), None);
+        assert_eq!(editor.draft.as_ref().unwrap().value, "firefoxx");
+        // Physical Backspace fixes typo and blocks same-frame Enter submit.
+        assert_eq!(run(&mut editor, &[], vec![bs(), enter_edge(), enter_up()]), None);
+        assert_eq!(editor.draft.as_ref().unwrap().value, "firefox");
+        assert_eq!(
+            run(&mut editor, &[], vec![enter_edge(), enter_up()]),
+            Some(json!({"id": 41, "value": "firefox", "caret": 7}))
+        );
+        assert!(!editor.is_open());
+
+        // 2. Chinese Pinyin (`ceshi` -> 测试) + Done/RT submit without premature submission.
+        let zh_search = json!({"type":"keyboard","id":42,"secret":false,"inputType":"search","value":"","selectionStart":0,"selectionEnd":0});
+        assert!(editor.message(&zh_search).is_none() && editor.is_open());
+        editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        assert_eq!(run(&mut editor, &[], vec![]), None);
+        for (row, col) in [(3usize, 3usize), (1, 3), (2, 2), (2, 6), (1, 8)] {
+            editor.draft.as_mut().unwrap().osk.focus.current = Some(Id::unique(("bp-osk-k", row, col)));
+            assert_eq!(run(&mut editor, &[Press::A], vec![]), None);
+        }
+        assert_eq!(editor.draft.as_ref().unwrap().osk.demo_composition(), Some(("ceshi", 1)));
+        // First Enter picks candidate #1 ("测试") and stays open.
+        assert_eq!(run(&mut editor, &[], vec![enter_edge(), enter_up()]), None);
+        assert!(editor.is_open());
+        assert_eq!(editor.draft.as_ref().unwrap().value, "测试");
+        assert!(!editor.draft.as_ref().unwrap().osk.composing());
+        // Next Enter/Done commits "测试" cleanly.
+        assert_eq!(
+            run(&mut editor, &[], vec![enter_edge(), enter_up()]),
+            Some(json!({"id": 42, "value": "测试", "caret": 2}))
+        );
+        assert!(!editor.is_open());
+
+        // 3. B cancels immediately even during uncommitted Pinyin preedit.
+        let cancel_search = json!({"type":"keyboard","id":43,"secret":false,"inputType":"search","value":"firefox","selectionStart":7,"selectionEnd":7});
+        assert!(editor.message(&cancel_search).is_none() && editor.is_open());
+        editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        assert_eq!(run(&mut editor, &[], vec![]), None);
+        editor.draft.as_mut().unwrap().osk.focus.current = Some(Id::unique(("bp-osk-k", 3usize, 3usize)));
+        assert_eq!(run(&mut editor, &[Press::A], vec![]), None);
+        assert!(editor.draft.as_ref().unwrap().osk.composing());
+        assert_eq!(
+            run(&mut editor, &[Press::Rt, Press::B], vec![]),
+            Some(json!({"id": 43, "cancel": true}))
+        );
+        assert!(!editor.is_open());
     }
 }

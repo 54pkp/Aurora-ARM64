@@ -282,18 +282,42 @@ mod tests {
         let ctx = egui::Context::default();
         let mut defs = FontDefinitions::default();
         let alternate = FontFamily::Name("fixture-emoji".into());
-        let emoji_faces = defs.families[&FontFamily::Proportional].clone();
-        defs.families.insert(alternate.clone(), emoji_faces);
-        defs.font_data.insert(
-            "text-only".into(),
-            Arc::new(FontData::from_static(include_bytes!(
-                "../../../../../crates/ui/assets/fonts/Inter-Regular.ttf"
-            ))),
-        );
-        defs.families
-            .insert(FontFamily::Proportional, vec!["text-only".into()]);
+        let (glyph, fallback) = if defs.font_data.contains_key("NotoEmoji-Regular") {
+            let emoji_faces = defs.families[&FontFamily::Proportional].clone();
+            defs.families.insert(alternate.clone(), emoji_faces);
+            defs.font_data.insert(
+                "text-only".into(),
+                Arc::new(FontData::from_static(include_bytes!(
+                    "../../../../../crates/ui/assets/fonts/Inter-Regular.ttf"
+                ))),
+            );
+            defs.families
+                .insert(FontFamily::Proportional, vec!["text-only".into()]);
+            ("\u{1f308}", "Rainbow")
+        } else {
+            // `tools/steam-ui-headless` builds egui without `default_fonts` or
+            // `monochrome_emoji_fonts`, so `FontDefinitions::default()` is empty.
+            // Pair two repo-bundled faces where primary covers ASCII fallback
+            // text but lacks `\u{2295}`, while the registered alternate covers it.
+            defs.font_data.insert(
+                "text-only".into(),
+                Arc::new(FontData::from_static(include_bytes!(
+                    "../../../../../crates/ui/assets/fonts/Geist-Bold.ttf"
+                ))),
+            );
+            defs.font_data.insert(
+                "alternate-symbols".into(),
+                Arc::new(FontData::from_static(include_bytes!(
+                    "../../../../../crates/ui/assets/fonts/Inter-Regular.ttf"
+                ))),
+            );
+            defs.families
+                .insert(FontFamily::Proportional, vec!["text-only".into()]);
+            defs.families
+                .insert(alternate.clone(), vec!["alternate-symbols".into()]);
+            ("\u{2295}", "Plus")
+        };
         ctx.set_fonts(defs);
-        let glyph = "\u{1f308}";
         let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(64.0, 44.0));
         let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
             let p = ui.painter();
@@ -308,7 +332,7 @@ mod tests {
                 p,
                 rect,
                 glyph,
-                Some("Rainbow"),
+                Some(fallback),
                 1.0,
                 Color32::WHITE,
                 alternate.clone(),

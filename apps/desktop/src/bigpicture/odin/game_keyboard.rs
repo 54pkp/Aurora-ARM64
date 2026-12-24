@@ -8,6 +8,7 @@
 use super::super::{
     Press, is_steam_skin_ctx,
     osk::{self, OskInput, OskState},
+    osk_draft_text::DraftTextInput,
     osk_prefs::{OskInputLanguage, OskPreferences, OskThemePreset},
     paint,
     steam_skin_osk::OskSkinColors,
@@ -358,6 +359,7 @@ fn paint_multiline_field(
 pub(super) struct Editor {
     osk: OskState,
     prefs_cache: OskPrefsCache,
+    physical: DraftTextInput,
     draft: String,
     status: Status,
     fallback: bool,
@@ -391,6 +393,7 @@ impl Editor {
         Self {
             osk: OskState::game_draft(),
             prefs_cache: OskPrefsCache::new(),
+            physical: DraftTextInput::default(),
             draft: String::new(),
             status: Status::Waiting,
             fallback: false,
@@ -446,6 +449,7 @@ impl Editor {
         Self {
             osk,
             prefs_cache: OskPrefsCache::new(),
+            physical: DraftTextInput::default(),
             draft,
             status: Status::Waiting,
             fallback: false,
@@ -609,6 +613,7 @@ impl Editor {
             OskState::game_draft()
         };
         self.osk.discard_presses();
+        self.physical = DraftTextInput::default();
         self.prefs_cache.last_applied = None;
         self.fallback = false;
         self.fallback_opened_at = None;
@@ -963,11 +968,13 @@ impl Editor {
             && (keys.iter().any(|key| matches!(key, Press::B | Press::Guide | Press::QuickAccess | Press::ToggleOsk))
                 || ui.input(|i| i.events.iter().any(osk::draft_escape_edge)))
         {
+            self.physical.take_frame(ui.ctx(), false);
             keys.clear();
             self.cancel();
             return;
         }
         if !screen.is_finite() || !screen.is_positive() || !s.is_finite() || s <= 0.0 {
+            self.physical.take_frame(ui.ctx(), false);
             self.osk.avoid_rect = None;
             // A transient empty layer configure must not replay a held action.
             keys.clear();
@@ -980,6 +987,7 @@ impl Editor {
         let p = ui.painter();
         let same_fallback_frame = self.fallback_opened_at == Some(now);
         if !self.can_edit() || same_fallback_frame {
+            self.physical.take_frame(ui.ctx(), false);
             // Measure from opening/status transition, not the first painted
             // frame: a delayed layer configure must not add a second 180 ms.
             let (elapsed, fallback_allowed) = wait(self.wait_started);
@@ -1047,10 +1055,40 @@ impl Editor {
         let mut input = OskInput::default();
         for press in keys.drain(..) {
             if matches!(press, Press::Guide | Press::QuickAccess | Press::ToggleOsk) {
+                self.physical.take_frame(ui.ctx(), false);
                 self.cancel();
                 return;
             }
             input.handle_press(press, false);
+        }
+        let escape = ui.input(|i| i.events.iter().any(osk::draft_escape_edge));
+        let accept_physical = !self.is_password() && !input.back && !escape && ui.is_enabled();
+        let (physical_text, mut physical_typing) = self.physical.take_frame(ui.ctx(), accept_physical);
+        if !physical_text.is_empty() {
+            self.osk.retire_for_physical_text();
+            let max_chars = self.effective_max_chars();
+            let used = if self.osk.selected_all { 0 } else { self.draft.chars().count() };
+            if used + physical_text.chars().count() > max_chars {
+                self.too_long = true;
+            } else if osk::insert_text_at_caret(&mut self.osk, &mut self.draft, &physical_text, Some(max_chars), false) {
+                self.delivery_rejected = false;
+                self.too_long = false;
+            }
+            ui.ctx().request_repaint();
+        }
+        let physical_backspace = accept_physical && ui.ctx().input_mut(|i| {
+            let hit = i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace);
+            if hit {
+                i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter, .. }));
+            }
+            hit
+        });
+        if physical_backspace {
+            input.x = true;
+            physical_typing = true;
+        }
+        if physical_typing {
+            input.rt = false;
         }
         // This editor can paint in a standalone layer-shell context, outside the
         // Big Picture frame guard. Use the same live skin as draw_overlay.
@@ -1166,7 +1204,10 @@ impl Editor {
             }
         }
         let spelling = self.osk.draft_spelling();
-        let actions = osk::draw_overlay(&mut self.osk, ui, t, s, screen, now, t!("Insert text"), input);
+        let mut actions = osk::draw_overlay(&mut self.osk, ui, t, s, screen, now, t!("Insert text"), input);
+        if physical_typing {
+            actions.retain(|action| *action != osk::OverlayAction::Submit);
+        }
         if self.finish_frame(spelling, &actions) {
             ui.ctx().request_repaint();
         }
@@ -3227,5 +3268,319 @@ mod tests {
 
         assert!(!e.closed);
         assert_eq!(e.osk.theme_preset, OskThemePreset::HighContrast);
+    }
+
+    #[test]
+    fn g11_01_ceshi_pinyin_english_switch_and_physical_ime_across_all_routes() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use egui::{Event, ImeEvent, Key, Modifiers};
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let enter_down = || Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let bs_down = || Event::Key {
+            key: Key::Backspace,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+
+        // 1. All three routes: Modal, Floating, and Manual Guide+X (fallback).
+        for route in [0u8, 1, 2] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| {
+                d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+                d.insert_temp(
+                    Id::unique(OSK_PREFS_CTX_KEY),
+                    OskPreferences {
+                        enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],
+                        theme: OskThemePreset::SteamDeckDefault,
+                        key_hover_haptics: false,
+                        ..Default::default()
+                    },
+                );
+            });
+            let mut ed = match route {
+                0 => Editor::for_steamworks(SteamworksTextInputRequest {
+                    app_id: 553420,
+                    token: "g11-modal".into(),
+                    pid: 42,
+                    request_id: 701,
+                    floating: false,
+                    password: false,
+                    multiline: false,
+                    description: "Name".into(),
+                    char_max: 16,
+                    existing_text: String::new(),
+                    rect: None,
+                }),
+                1 => {
+                    let mut e = Editor::for_steamworks(SteamworksTextInputRequest {
+                        app_id: 553420,
+                        token: "g11-float".into(),
+                        pid: 42,
+                        request_id: 702,
+                        floating: true,
+                        password: false,
+                        multiline: false,
+                        description: String::new(),
+                        char_max: 16,
+                        existing_text: String::new(),
+                        rect: None,
+                    });
+                    e.change(Status::Active);
+                    e
+                }
+                _ => {
+                    let mut e = Editor::for_game_layer();
+                    assert!(e.try_enable_fallback(FALLBACK_WAIT_SECS, true));
+                    e
+                }
+            };
+            ed.osk.instant_menus = true;
+            ed.osk.nav_sounds = false;
+
+            let _ = w07_g11_draw(&ctx, &mut ed, screen, 1.0, vec![]);
+            // Compose "ceshi" -> "测试" via OSK keys.
+            for (i, &(row, col)) in [(3usize, 3usize), (1, 3), (2, 2), (2, 6), (1, 8)].iter().enumerate() {
+                ed.osk.focus.current = Some(Id::unique(("bp-osk-k", row, col)));
+                let _ = w07_g11_draw(&ctx, &mut ed, screen, 1.2 + i as f64 * 0.2, vec![Press::A]);
+            }
+            assert_eq!(ed.osk.demo_composition(), Some(("ceshi", 1)));
+            assert!(ed.draft.is_empty());
+            // Candidate pick commits "测试", clears preedit, and does NOT submit.
+            let _ = w07_g11_draw(&ctx, &mut ed, screen, 2.4, vec![Press::Rt]);
+            assert_eq!(ed.draft, "测试");
+            assert!(!ed.osk.composing() && !ed.closed && ed.take_submission().is_none());
+
+            // Switch ZH -> EN, latch Shift + Caps, type "Q", switch back EN -> ZH, verify Pinyin works immediately.
+            ed.osk.focus.current = Some(Id::unique(("bp-osk-k", 4usize, 1usize)));
+            let _ = w07_g11_draw(&ctx, &mut ed, screen, 2.6, vec![Press::A]);
+            assert!(ed.osk.demo_composition().is_none());
+            ed.osk.shift = true;
+            ed.osk.caps = true;
+            ed.osk.focus.current = Some(Id::unique(("bp-osk-k", 4usize, 1usize)));
+            let _ = w07_g11_draw(&ctx, &mut ed, screen, 2.8, vec![Press::A]);
+            assert!(ed.osk.demo_composition().is_some());
+            assert!(!ed.osk.shift && !ed.osk.caps);
+
+            // Platform IME preedit blocks Enter; atomic commit appends "qa" and blocks same-frame Enter;
+            // oversized IME commit sets too_long atomically without mutating draft.
+            let _ = g11_frame_with_events(
+                &ctx,
+                &mut ed,
+                screen,
+                3.0,
+                vec![Press::Rt],
+                vec![Event::Ime(ImeEvent::Preedit { text: "qa".into(), active_range_chars: None }), enter_down()],
+            );
+            assert_eq!(ed.draft, "测试");
+            assert!(!ed.closed);
+            let _ = g11_frame_with_events(
+                &ctx,
+                &mut ed,
+                screen,
+                3.2,
+                vec![Press::Rt],
+                vec![Event::Ime(ImeEvent::Commit("qax".into())), enter_down()],
+            );
+            assert_eq!(ed.draft, "测试qax");
+            assert!(!ed.closed);
+            // Physical Backspace fixes typo without submitting on same frame.
+            let _ = g11_frame_with_events(&ctx, &mut ed, screen, 3.4, vec![Press::Rt], vec![bs_down(), enter_down()]);
+            assert_eq!(ed.draft, "测试qa");
+            assert!(!ed.closed);
+            // Oversized commit leaves draft intact.
+            let _ = g11_frame_with_events(
+                &ctx,
+                &mut ed,
+                screen,
+                3.6,
+                vec![],
+                vec![Event::Ime(ImeEvent::Commit("12345678901234567890".into()))],
+            );
+            assert!(ed.too_long && ed.draft == "测试qa");
+            // Clear too_long via valid edit, then confirm cleanly on next frame.
+            let _ = g11_frame_with_events(&ctx, &mut ed, screen, 3.8, vec![], vec![Event::Text("1".into())]);
+            assert!(!ed.too_long && ed.draft == "测试qa1");
+            let _ = g11_frame_with_events(&ctx, &mut ed, screen, 4.0, vec![], vec![enter_down()]);
+            assert!(ed.closed);
+            let sub = ed.take_submission().expect("single terminal submission");
+            match route {
+                0 => {
+                    let reply = sub.steamworks_reply.unwrap();
+                    assert!(!reply.floating && reply.submitted && reply.text == "测试qa1");
+                    assert!(sub.wayland_commit.is_none() && sub.virtual_keyboard_commit.is_none());
+                }
+                1 => {
+                    assert_eq!(sub.wayland_commit.as_deref(), Some("测试qa1"));
+                    let reply = sub.steamworks_reply.unwrap();
+                    assert!(reply.floating && !reply.submitted && reply.text.is_empty());
+                }
+                _ => {
+                    assert_eq!(sub.virtual_keyboard_commit.as_deref(), Some("测试qa1"));
+                    assert!(sub.wayland_commit.is_none() && sub.steamworks_reply.is_none());
+                }
+            }
+            assert!(ed.take_submission().is_none());
+        }
+
+        // 2. Password fields strictly discard physical text/IME.
+        let ctx = egui::Context::default();
+        let mut pwd = Editor::for_steamworks(SteamworksTextInputRequest {
+            app_id: 553420,
+            token: "g11-pwd".into(),
+            pid: 42,
+            request_id: 703,
+            floating: false,
+            password: true,
+            multiline: false,
+            description: "PIN".into(),
+            char_max: 8,
+            existing_text: String::new(),
+            rect: None,
+        });
+        pwd.osk.instant_menus = true;
+        pwd.osk.nav_sounds = false;
+        let _ = g11_frame_with_events(&ctx, &mut pwd, screen, 1.0, vec![], vec![Event::Text("secret".into())]);
+        assert!(pwd.draft.is_empty() && !pwd.closed);
+    }
+
+    #[test]
+    fn g11_02_chat_b_cancel_during_preedit_and_post_candidate_zero_injection() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use client::ipc::protocol::GameEvent;
+        use egui::{Event, ImeEvent, Key, Modifiers};
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let enter_down = || Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for skin in ActiveSkin::ALL {
+            for route in [0u8, 1, 2] {
+                for mid_preedit in [true, false] {
+                    let ctx = egui::Context::default();
+                    ctx.data_mut(|d| {
+                        d.insert_temp(Id::unique("aurora_active_skin"), skin);
+                        d.insert_temp(
+                            Id::unique(OSK_PREFS_CTX_KEY),
+                            OskPreferences {
+                                enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],
+                                theme: OskThemePreset::SteamDeckDefault,
+                                key_hover_haptics: false,
+                                ..Default::default()
+                            },
+                        );
+                    });
+                    let original = "qa_chat_orig";
+                    let mut ed = match route {
+                        0 => Editor::for_steamworks(SteamworksTextInputRequest {
+                            app_id: 553420,
+                            token: "g11-chat-modal".into(),
+                            pid: 88,
+                            request_id: 801,
+                            floating: false,
+                            password: false,
+                            multiline: false,
+                            description: "Chat".into(),
+                            char_max: 64,
+                            existing_text: original.into(),
+                            rect: None,
+                        }),
+                        1 => {
+                            let mut e = Editor::for_steamworks(SteamworksTextInputRequest {
+                                app_id: 553420,
+                                token: "g11-chat-float".into(),
+                                pid: 88,
+                                request_id: 802,
+                                floating: true,
+                                password: false,
+                                multiline: false,
+                                description: String::new(),
+                                char_max: 64,
+                                existing_text: String::new(),
+                                rect: None,
+                            });
+                            e.change(Status::Active);
+                            e
+                        }
+                        _ => {
+                            let mut e = Editor::for_game_layer();
+                            e.change(Status::Active);
+                            e
+                        }
+                    };
+                    ed.osk.instant_menus = true;
+                    ed.osk.nav_sounds = false;
+
+                    let _ = w07_g11_draw(&ctx, &mut ed, screen, 1.0, vec![]);
+                    for (i, &(row, col)) in [(3usize, 3usize), (1, 3), (2, 2), (2, 6), (1, 8)].iter().enumerate() {
+                        ed.osk.focus.current = Some(Id::unique(("bp-osk-k", row, col)));
+                        let _ = w07_g11_draw(&ctx, &mut ed, screen, 1.2 + i as f64 * 0.2, vec![Press::A]);
+                    }
+                    assert_eq!(ed.osk.demo_composition(), Some(("ceshi", 1)));
+                    if !mid_preedit {
+                        let _ = w07_g11_draw(&ctx, &mut ed, screen, 2.4, vec![Press::Rt]);
+                        assert!(ed.draft.ends_with("测试") && !ed.osk.composing());
+                    }
+
+                    // Single B cancels the entire keyboard immediately even when racing RT, Enter, and IME preedit.
+                    let _ = g11_frame_with_events(
+                        &ctx,
+                        &mut ed,
+                        screen,
+                        2.6,
+                        vec![Press::Rt, Press::B],
+                        vec![
+                            Event::Ime(ImeEvent::Preedit { text: "z".into(), active_range_chars: None }),
+                            enter_down(),
+                        ],
+                    );
+                    assert!(ed.closed && ed.label().is_none() && ed.draft.is_empty() && !ed.osk.composing());
+                    let sub = ed.take_submission();
+                    match route {
+                        0 => {
+                            let sub = sub.expect("modal cancel reply");
+                            assert!(sub.wayland_commit.is_none() && sub.virtual_keyboard_commit.is_none());
+                            let reply = sub.steamworks_reply.unwrap();
+                            assert!(!reply.floating && !reply.submitted && reply.text == original);
+                            let ipc = client::ingame::TextInputResult {
+                                app_id: reply.key.app_id,
+                                floating: false,
+                                submitted: reply.submitted,
+                                text: reply.text,
+                            }
+                            .into_ipc_event(reply.key.request_id);
+                            assert!(matches!(
+                                ipc,
+                                GameEvent::GamepadTextInputDismissed { request_id: 801, submitted: false, ref text, .. } if text.is_empty()
+                            ));
+                        }
+                        1 => {
+                            let sub = sub.expect("floating dismiss reply");
+                            assert!(sub.wayland_commit.is_none() && sub.virtual_keyboard_commit.is_none());
+                            let reply = sub.steamworks_reply.unwrap();
+                            assert!(reply.floating && !reply.submitted && reply.text.is_empty());
+                        }
+                        _ => {
+                            assert!(sub.is_none(), "manual B cancel must emit zero injection and zero callback");
+                        }
+                    }
+                    // No late replay after dismissal.
+                    let _ = g11_frame_with_events(&ctx, &mut ed, screen, 2.8, vec![Press::Rt, Press::B], vec![enter_down()]);
+                    assert!(ed.take_submission().is_none() && ed.cancel_steamworks_reply().is_none());
+                }
+            }
+        }
     }
 }
