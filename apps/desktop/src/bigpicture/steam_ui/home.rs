@@ -538,6 +538,8 @@ fn draw_inner_with_art(
             bp.preferred = Some(focus_id);
         }
         let hit = bp.focus.item(ui, focus_id, card_layout.rect, clip, Place::Page);
+        #[cfg(test)]
+        tests::capture_long_recents_hit(ui, input.now, focus_id, &hit);
         if !card_layout.is_go_to_library && let Some(response)=hit.response.as_ref() {
             let title=model.carousel[card_layout.index].title.trim();
             if !title.is_empty() { response.clone().on_hover_text(title); }
@@ -3080,11 +3082,28 @@ mod tests {
         }
     }
 
+    // A Response returned by Focus::item is this pass's actual ui.interact
+    // result. Keep the probe private to the regression's own egui context;
+    // Context::read_response can consult widget caches and is not that Hit.
+    type LongRecentsHitProbe = (f64, Id, Option<(Rect, Rect)>);
+
+    pub(super) fn capture_long_recents_hit(ui: &Ui, now: f64, focus: Id, hit: &Hit) {
+        if !hit.focused || !ui.ctx().data(|d|
+            d.get_temp::<bool>(Id::unique("home-long-recents-hit-probe")).unwrap_or(false)) {
+            return;
+        }
+        let observed = hit.response.as_ref().map(|r| (r.rect, r.interact_rect));
+        ui.ctx().data_mut(|d| d.insert_temp(
+            Id::unique("home-long-recents-hit-result"), (now, focus, observed),
+        ));
+    }
+
     #[test]
     fn home_long_recents_hero_follows_every_index_before_and_after_reveal() {
         const COUNT: usize = 12;
         const TEXTURE_BASE: u64 = 9_000;
         let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("home-long-recents-hit-probe"), true));
         paint::set_reduced_motion_ctx(&ctx, true);
         let mut bp = BigPicture::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -3136,6 +3155,7 @@ mod tests {
                     loader.assets.lock().unwrap()[index].1 = state;
                 }
                 loader.calls.lock().unwrap().clear();
+                let mut frame_geometry = None;
                 let mut out = ctx.run_ui(
                     egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() },
                     |ui| {
@@ -3143,11 +3163,21 @@ mod tests {
                         bp.focus.current = Some(focus);
                         bp.focus.begin(ui, None, false);
                         bp.focus.moved = !settled;
+                        // Home computes its strip layout before Scroll::step.
+                        let entry_pos = bp.scroller("steam-home-carousel").pos;
+                        let clip = ui.clip_rect();
+                        let cached_before = ui.ctx().read_response(focus).map(|r| r.rect);
                         let (_, action) = draw_inner_with_art(&mut bp, ui, HomeDrawInput {
                             view, top: view.top(), scale: 1.5, now, lb: false, rb: false, start: false,
                             glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
                         }, &model, HomeBackdropStyle::Live, None, None);
                         assert_eq!(action, None);
+                        let exit_pos = bp.scroller("steam-home-carousel").pos;
+                        let hit = ui.ctx().data(|d| d.get_temp::<LongRecentsHitProbe>(
+                            Id::unique("home-long-recents-hit-result")));
+                        let cached_inside = ui.ctx().read_response(focus).map(|r| r.rect);
+                        frame_geometry = Some((entry_pos, exit_pos, clip, ui.ctx().pixels_per_point(),
+                            bp.focus.focused(), hit, cached_before, cached_inside));
                     },
                 );
                 out.textures_delta.clear();
@@ -3181,17 +3211,46 @@ mod tests {
                 };
                 assert_eq!(painted, expected_texture, "no stale visible Hero at index {index}");
                 if settled {
-                    let pos = bp.scroller("steam-home-carousel").pos;
-                    let actual = compute_home_carousel_layout(view, view.top(), COUNT, pos, 1.5)
+                    let (entry_pos, exit_pos, clip, ppp, registered, hit, cached_before, cached_inside) =
+                        frame_geometry.expect("geometry from the settled draw pass");
+                    let actual = compute_home_carousel_layout(view, view.top(), COUNT, entry_pos, 1.5)
                         .cards[index].rect;
-                    assert!(view.contains_rect(actual), "focused card was not revealed: {index}");
-                    let response = ctx.read_response(focus).expect("revealed focused card");
-                    assert!((response.rect.left() - actual.left()).abs() < 0.02);
-                    assert!((response.rect.right() - actual.right()).abs() < 0.02);
-                    if index == COUNT {
-                        assert!((pos - max_scroll).abs() < 0.02);
+                    let expected_hit = actual.intersect(clip);
+                    let cached_after = ctx.read_response(focus).map(|r| r.rect);
+                    let diagnostic = || format!(
+                        "index={index} frame={now} ppp={ppp} entry_scroll={entry_pos} exit_scroll={exit_pos} \
+                         clip={clip:?} layout={actual:?} registered={registered:?} hit={hit:?} \
+                         cache_before={cached_before:?} cache_inside={cached_inside:?} cache_after={cached_after:?}"
+                    );
+                    // Reduced motion should already have snapped in frame one.
+                    // Do not silently compare different scroll positions.
+                    assert_eq!(entry_pos, exit_pos, "not settled: {}", diagnostic());
+                    assert!(view.contains_rect(actual), "focused card was not revealed: {}", diagnostic());
+                    assert_eq!(registered, Some((actual, Place::Page)),
+                        "actual focus registration disagrees with layout: {}", diagnostic());
+                    let (hit_time, hit_id, rects) = hit.unwrap_or_else(||
+                        panic!("missing current-pass hit probe: {}", diagnostic()));
+                    assert_eq!((hit_time, hit_id), (now, focus), "stale hit probe: {}", diagnostic());
+                    let (response_rect, interact_rect) = rects.unwrap_or_else(||
+                        panic!("focused game has no visible response: {}", diagnostic()));
+                    // Compare the actual returned Hit response with the exact
+                    // visible input to ui.interact, not a cached response.
+                    for (label, rect) in [("rect", response_rect), ("interact_rect", interact_rect)] {
+                        let delta = [rect.left() - expected_hit.left(), rect.right() - expected_hit.right(),
+                            rect.top() - expected_hit.top(), rect.bottom() - expected_hit.bottom()];
+                        assert!(delta.iter().all(|d| d.abs() < 0.02),
+                            "{label} delta={delta:?}: {}", diagnostic());
                     }
-                    if index == 0 { assert!(pos.abs() < 0.02); }
+                    // With --nocapture the rerun also reports the original
+                    // assertion's divergence even when the real Hit is correct.
+                    if !cached_after.is_some_and(|r| (r.left() - expected_hit.left()).abs() < 0.02
+                        && (r.right() - expected_hit.right()).abs() < 0.02) {
+                        eprintln!("legacy cached rectangle mismatch: {}", diagnostic());
+                    }
+                    if index == COUNT {
+                        assert!((exit_pos - max_scroll).abs() < 0.02);
+                    }
+                    if index == 0 { assert!(exit_pos.abs() < 0.02); }
                 }
             }
         }
