@@ -103,6 +103,8 @@ fn entry(rgb: Rgb) -> Entry {
 }
 
 pub(super) struct Tables {
+    // Bind export eligibility to the exact inputs, not to a second powf evaluation.
+    dsi650_uniform: bool,
     curve: Curve,
     shaper: Vec<Entry>,
     cube: Vec<Entry>,
@@ -137,15 +139,17 @@ impl Tables {
                 }
             }
         }
-        Some(Self { curve, shaper, cube })
+        Some(Self {
+            dsi650_uniform: white == 100. && peak == 650. && matches!(method, Method::Uniform),
+            curve, shaper, cube,
+        })
     }
 
     /// Export only gamma-2.2/sRGB source -> PQ/BT.2020, 100-nit reference and
     /// 650-nit target. Never pass the legacy native-gamma LUT off as a PQ LUT.
     /// Caller constructs the uniform model: the shaper must be the identity.
     pub(super) fn dsi650_pq_payloads(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        let reference = Curve::new(100., 650.)?;
-        if self.curve.sdr_range != reference.sdr_range || self.curve.hdr_range != reference.hdr_range
+        if !self.dsi650_uniform
             || self.shaper.len() != IGC || self.cube.len() != EDGE.pow(3)
             || !self.shaper.iter().enumerate().all(|(i, v)| *v == entry([i as f64 / (IGC - 1) as f64; 3]))
             || self.cube.iter().any(|v| v[3] != 0) {
@@ -335,6 +339,21 @@ mod tests {
         assert!(t.dsi650_pq_payloads().is_none());
         assert!(Tables::build(100., 650., Method::Neutral).unwrap().dsi650_pq_payloads().is_none());
         assert!(Tables::build(100., 1000., Method::Uniform).unwrap().dsi650_pq_payloads().is_none());
+    }
+
+    #[test]
+    fn pq_export_binds_exact_input_profile_even_at_adjacent_floats() {
+        let white = std::hint::black_box(100.0_f64);
+        let peak = std::hint::black_box(650.0_f64);
+        assert!(Tables::build(white, peak, Method::Uniform).unwrap().dsi650_pq_payloads().is_some());
+        for (w, p) in [
+            (f64::from_bits(white.to_bits() - 1), peak),
+            (f64::from_bits(white.to_bits() + 1), peak),
+            (white, f64::from_bits(peak.to_bits() - 1)),
+            (white, f64::from_bits(peak.to_bits() + 1)),
+        ] {
+            assert!(Tables::build(w, p, Method::Uniform).unwrap().dsi650_pq_payloads().is_none());
+        }
     }
 
     #[test]
