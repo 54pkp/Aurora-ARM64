@@ -26,20 +26,26 @@ impl RailProfile {
 
     /// A fixed pitch keeps the same row under the same label even when the
     /// game exposes DLC/Workshop. Overflow is handled by the real rail scroller.
+    /// `OdinWide` uses the exact 42 CSS px pitch (`59.64 px` at 1.42× single scale)
+    /// without inflating fractional/HiDPI `s <= 1.0` scales to 48 pt.
     pub(crate) fn row_height(self, available: f32, count: usize, s: f32, floor: f32) -> f32 {
-        let preferred = (42.0 * s).max((48.0 * s).min(48.0)).max(floor);
         match self {
-            Self::OdinWide => preferred,
-            Self::Existing => (available / count.max(1) as f32).clamp(floor, preferred),
+            Self::OdinWide => (42.0 * s).max(floor),
+            Self::Existing => {
+                let preferred = (42.0 * s).max((48.0 * s).min(48.0)).max(floor);
+                (available / count.max(1) as f32).clamp(floor, preferred)
+            }
         }
     }
 
     /// Logical leading inset and em scale; selected type grows from its own
     /// leading edge, not about the center of the hit target.
+    /// Aligned to `tb1d2.properties.*` (1353×761 @ 1.42 DPR): selected x=30.0 CSS px
+    /// at 1.10× (`CATEGORY_SCALE`), unselected x=32.5 CSS px at 1.0×.
     pub(crate) fn label(self, selected: bool, s: f32, existing_inset: f32) -> (f32, f32) {
         match (self, selected) {
-            (Self::OdinWide, true) => (26.0 * s, 1.08),
-            (Self::OdinWide, false) => (28.0 * s, 1.0),
+            (Self::OdinWide, true) => (30.0 * s, 1.10),
+            (Self::OdinWide, false) => (32.5 * s, 1.0),
             (Self::Existing, _) => (existing_inset, 1.0),
         }
     }
@@ -54,20 +60,25 @@ pub(crate) struct WideBody {
 }
 
 impl WideBody {
-    pub fn title(self) -> f32 { self.top + 32.0 * self.unit }
-    pub fn first(self) -> f32 { self.top + 84.0 * self.unit }
+    /// Page heading top (`74.0 CSS px` in `tb1d2.properties.*`, `+34.0` below 40px top bar).
+    pub fn title(self) -> f32 { self.top + 34.0 * self.unit }
+    /// First content card/block top (`122.0 CSS px`, `+82.0` below 40px top bar).
+    pub fn first(self) -> f32 { self.top + 82.0 * self.unit }
+    /// Betas table header `(y, height)` (`182.0 CSS px`, `h=45.0 CSS px`).
     pub fn version_header(self) -> (f32, f32) {
-        (self.first() + 60.0 * self.unit, 46.0 * self.unit)
+        (self.first() + 60.0 * self.unit, 45.0 * self.unit)
     }
+    /// First beta version row top (`231.5 CSS px`, `+4.5` below table header).
     pub fn versions_start(self) -> f32 {
         let (y, h) = self.version_header();
         y + h + 4.5 * self.unit
     }
-    pub fn version_height(self, index: usize, floor: f32) -> f32 {
-        let lines = if index == 0 { 56.0 } else { 53.0 };
-        (lines * self.unit).max(floor)
+    /// Uniform beta version row height (`54.0 CSS px`, floored by interactive hit target).
+    pub fn version_height(self, _index: usize, floor: f32) -> f32 {
+        (54.0 * self.unit).max(floor)
     }
     /// Field caption, optional explanation, inset selector and bottom padding.
+    /// Matches `tb1d2.properties.updates`: well at `+38/+66`, height `56`, bottom `+12` CSS px.
     pub fn selector(self, y: f32, help: bool) -> (f32, f32, f32) {
         let well_y = y + (if help { 66.0 } else { 38.0 }) * self.unit;
         let well_h = (56.0 * self.unit).max(44.0);
@@ -79,24 +90,33 @@ impl WideBody {
 mod tests {
     use super::RailProfile::{self, Existing, OdinWide};
 
-    // Bands measured on the unmodified W10 reference; do not use the reference as a texture.
+    // Bands verified against official 1080p goldens (`tb1d2.properties.{betas,updates}`:
+    // 1353×761 @ 1.42 DPR, 40 CSS px top bar = 56.8 px).
     #[test]
     fn w200_scaled_bands_match_reference_and_move_with_scroll() {
-        let a = super::WideBody { top: 72.4, unit: 1.9 };
+        let a = super::WideBody { top: 40.0 * 1.42, unit: 1.42 };
         let (y, h) = a.version_header();
         let first = a.versions_start();
-        for (actual, expected) in [(a.first(), 232.0), (y, 346.0), (y + h, 433.0),
-            (first, 442.0), (first + a.version_height(0, 44.0), 548.0),
-            (first + a.version_height(0, 44.0) + a.version_height(1, 44.0), 648.0)] {
-            assert!((actual - expected).abs() < 1.5);
+        for (actual, expected) in [
+            (a.title(), 105.1),
+            (a.first(), 173.2),
+            (y, 258.4),
+            (h, 63.9),
+            (first, 328.7),
+            (first + a.version_height(0, 44.0), 405.4),
+            (first + a.version_height(0, 44.0) + a.version_height(1, 44.0), 482.1),
+        ] {
+            assert!((actual - expected).abs() < 0.2, "actual={actual} expected={expected}");
         }
-        let (well, height, _) = a.selector(a.first(), false);
-        assert!((well - 304.0).abs() < 1.0 && (well + height - 410.0).abs() < 1.0);
+        let (well0, height0, bottom0) = a.selector(a.first(), false);
+        assert!((well0 - 227.2).abs() < 0.2 && (height0 - 79.5).abs() < 0.2 && (bottom0 - 323.8).abs() < 0.2);
+        let (well1, height1, bottom1) = a.selector(bottom0 + 28.0 * 1.42, true);
+        assert!((well1 - 457.2).abs() < 0.2 && (height1 - 79.5).abs() < 0.2 && (bottom1 - 553.8).abs() < 0.2);
     }
 
     #[test]
     fn w200_version_table_follows_scroll_unit_and_minimum_target() {
-        for u in [1.0, 1.5, 1.9] {
+        for u in [1.0, 1.42, 1.5, 1.9] {
             let a = super::WideBody { top: 76.0, unit: u };
             let b = super::WideBody { top: -124.0, unit: u };
             let (y, h) = a.version_header();
@@ -111,7 +131,7 @@ mod tests {
 
     #[test]
     fn w200_update_cards_reserve_help_and_full_hit_height_without_overlap() {
-        for u in [0.75, 1.0, 1.9] {
+        for u in [0.75, 1.0, 1.42, 1.9] {
             let a = super::WideBody { top: 0.0, unit: u };
             let (y0, h0, bottom0) = a.selector(a.first(), false);
             let next = bottom0 + 28.0 * u;
@@ -126,7 +146,10 @@ mod tests {
         let detect = |screen, body, s, ppp, interface| RailProfile::for_view(screen, body, s, ppp, interface);
         let screen = [1920.0, 1080.0];
         let body = [1920.0, 930.0];
+        assert_eq!(detect(screen, body, 1.42, 1.0, Some(false)), OdinWide);
         assert_eq!(detect(screen, body, 1.8, 1.0, Some(false)), OdinWide);
+        assert_eq!(detect([1353.0, 761.0], [1353.0, 680.0], 1.0, 1.42, Some(false)), OdinWide);
+        assert_eq!(detect([960.0, 540.0], [960.0, 465.0], 0.71, 2.0, Some(false)), OdinWide);
         assert_eq!(detect([960.0, 540.0], [960.0, 465.0], 1.0, 2.0, Some(false)), OdinWide);
         assert_eq!(detect([2560.0,1080.0],body,1.8,1.0,Some(false)), OdinWide);
         assert_eq!(detect(screen,[900.0,450.0],1.0,1.0,Some(false)), OdinWide);
@@ -144,13 +167,17 @@ mod tests {
 
     #[test]
     fn w194_gap13_selection_scales_only_the_label_and_retains_existing_text_layout() {
-        for s in [1.0, 1.5, 1.9] {
+        for s in [1.0, 1.42, 1.5, 1.9] {
             let (base_inset, normal) = OdinWide.label(false, s, 20.0);
             let (inset, selected) = OdinWide.label(true, s, 20.0);
             assert!(inset < base_inset && selected > normal && selected < 1.15);
             assert_eq!(Existing.label(false, s, 20.0), Existing.label(true, s, 20.0));
             assert_eq!(Existing.label(true, s, 20.0), (20.0, 1.0));
         }
+        let (sel_x, sel_em) = OdinWide.label(true, 1.42, 20.0);
+        let (idle_x, idle_em) = OdinWide.label(false, 1.42, 20.0);
+        assert!((sel_x - 42.6).abs() < 0.05 && (sel_em - 1.10).abs() < 0.001);
+        assert!((idle_x - 46.15).abs() < 0.05 && (idle_em - 1.0).abs() < 0.001);
     }
 
     #[test]
@@ -162,5 +189,18 @@ mod tests {
         assert!(Existing.row_height(812.0, 11, 1.9, 44.0) < pitch);
         assert_eq!(Existing.row_height(125.0, 11, 1.9, 44.0), 44.0);
         assert_eq!(OdinWide.row_height(125.0, 11, 0.8, 44.0), 44.0);
+    }
+
+    #[test]
+    fn single_142_scale_rail_pitch_holds_across_fractional_and_hidpi_densities() {
+        for ppp in [1.0_f32, 1.25, 1.42, 2.0] {
+            let s = 1.42 / ppp;
+            let floor = 44.0 / ppp;
+            let pitch = OdinWide.row_height(913.8 / ppp, 9, s, floor);
+            assert!((pitch * ppp - 59.64).abs() < 0.02, "ppp={ppp} pitch_px={}", pitch * ppp);
+            assert!(pitch * ppp >= 44.0);
+        }
+        // Existing profile retains legacy 48pt preferred target for AuroraDefault / compact callers.
+        assert_eq!(Existing.row_height(900.0, 9, 1.0, 44.0), 48.0);
     }
 }
