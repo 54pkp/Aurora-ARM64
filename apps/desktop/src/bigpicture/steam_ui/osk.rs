@@ -17,6 +17,10 @@ pub(crate) mod wash;
 mod extra_paint;
 pub(crate) use extra_paint::{STEAM_EMOJI_KEYS, STEAM_SYMBOL_KEYS};
 
+#[path = "osk_extra_paint.rs"]
+mod extra_paint;
+pub(crate) use extra_paint::{STEAM_EMOJI_KEYS, STEAM_SYMBOL_KEYS};
+
 #[derive(Clone, Copy)]
 pub(crate) enum SteamOskKeyKind {
     Character,
@@ -69,9 +73,7 @@ fn cap_colors(
         return (fill, ink, ink, GlyphStyle::TabFlank);
     }
     let (fill, ink, secondary) = match kind {
-        SteamOskKeyKind::Character | SteamOskKeyKind::ExtraCharacter(_) => {
-            (colors.key_idle, colors.key_text, colors.key_secondary_text)
-        },
+        SteamOskKeyKind::Character | SteamOskKeyKind::ExtraCharacter(_) => (colors.key_idle, colors.key_text, colors.key_secondary_text),
         SteamOskKeyKind::Modifier => (colors.key_modifier, colors.key_text, colors.key_secondary_text),
         SteamOskKeyKind::OneShotShift => (
             colors.key_oneshot_shift,

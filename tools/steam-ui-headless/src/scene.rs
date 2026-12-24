@@ -68,6 +68,8 @@ fn paint_controller_layout_shell_diagnostic(p: &Painter, screen: Rect, scale: f3
         SpPalette::GREYNEUTRAL_11, SpPalette::GREYNEUTRAL_12,
     );
 }
+#[path = "../../../apps/desktop/src/bigpicture/steam_ui/osk_extra_paint.rs"]
+mod osk_extra_paint;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scene {
@@ -212,6 +214,29 @@ impl Scene {
             layout.paint_rows(p, &rows);
             return;
         }
+        if self == Self::OskExtraLabelsDiagnostic {
+            // Label-ink probe only, not a product page, input fixture or MAE scene.
+            for i in 0..48 {
+                let (emoji, r) = (i >= 24, (i % 24) / 8);
+                let c = i % 8;
+                let (ch, fallback) = if emoji {
+                    let (ch, name) = osk_extra_paint::STEAM_EMOJI_KEYS[r][c];
+                    (ch, Some(name))
+                } else {
+                    (osk_extra_paint::STEAM_SYMBOL_KEYS[r][c], None)
+                };
+                let cell = Rect::from_min_size(
+                    screen.min + vec2(16.0 + c as f32 * 72.0, 16.0 + (i / 8) as f32 * 48.0),
+                    vec2(64.0, 44.0),
+                );
+                let mut buf = [0; 4];
+                osk_extra_paint::paint_label(
+                    p, cell, ch.encode_utf8(&mut buf), fallback, 1.0, Color32::WHITE,
+                    FontFamily::Proportional,
+                );
+            }
+            return;
+        }
         if self == Self::PowerBackdropDiagnostic {
             let rect = Rect::from_min_max(pos2(100.0, 100.0), pos2(300.0, 200.0));
             p.rect_filled(rect, 0.0, Color32::BLACK);
@@ -237,29 +262,6 @@ impl Scene {
             // Only a synthetic probe, never a measured product capture.
             if canvas.footer_css.is_none() {
                 paint_controller_layout_shell_diagnostic(p, screen, canvas.chrome_scale, language);
-            }
-            return;
-        }
-        if self == Self::OskExtraLabelsDiagnostic {
-            // Label-ink probe only, not a product page, input fixture or MAE scene.
-            for i in 0..48 {
-                let (emoji, r) = (i >= 24, (i % 24) / 8);
-                let c = i % 8;
-                let (ch, fallback) = if emoji {
-                    let (ch, name) = osk_extra_paint::STEAM_EMOJI_KEYS[r][c];
-                    (ch, Some(name))
-                } else {
-                    (osk_extra_paint::STEAM_SYMBOL_KEYS[r][c], None)
-                };
-                let cell = Rect::from_min_size(
-                    screen.min + vec2(16.0 + c as f32 * 48.0, 16.0 + (i / 8) as f32 * 44.0),
-                    vec2(44.0, 40.0),
-                );
-                let mut buf = [0; 4];
-                osk_extra_paint::paint_label(
-                    p, cell, ch.encode_utf8(&mut buf), fallback, 1.0, Color32::WHITE,
-                    FontFamily::Proportional,
-                );
             }
             return;
         }

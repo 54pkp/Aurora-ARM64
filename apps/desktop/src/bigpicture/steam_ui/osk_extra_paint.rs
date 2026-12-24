@@ -50,7 +50,48 @@ fn centered_ink(rect: Rect, galley: Arc<Galley>) -> Option<(Pos2, Arc<Galley>)> 
         .anchor_size(rect.center(), galley.size())
         .min;
     let ink = galley.mesh_bounds.translate(pos.to_vec2());
-    (ink.is_positive() && rect.contains_rect(ink)).then_some((pos, galley))
+    (ink.is_finite() && ink.is_positive() && rect.contains_rect(ink)).then_some((pos, galley))
+}
+
+// A missing named family can panic on a font lookup. Review the real family
+// registry and the whole string before any layout, including display fallback.
+fn has_complete_glyphs(p: &Painter, family: &FontFamily, size: f32, text: &str) -> bool {
+    !text.is_empty()
+        && p.fonts_mut(|fonts| {
+            fonts.families().contains(family)
+                && fonts.has_glyphs(&FontId::new(size, family.clone()), text)
+        })
+}
+
+fn fit_fallback(
+    p: &Painter,
+    rect: Rect,
+    name: &str,
+    scale: f32,
+    ink: Color32,
+    family: &FontFamily,
+) -> Option<(Pos2, Arc<Galley>)> {
+    // Do not turn arbitrary controls/whitespace into a fallback cap.
+    if name.trim().is_empty() || name.chars().any(char::is_control) {
+        return None;
+    }
+    let size = (14.0 * scale).clamp(10.0, 18.0);
+    if !has_complete_glyphs(p, family, size, name) {
+        return None;
+    }
+    let target = (rect.width() - 8.0 * scale).max(1.0);
+    let initial = p.layout_no_wrap(name.to_owned(), FontId::new(size, family.clone()), ink);
+    if initial.size().x > target {
+        let smaller = (size * target / initial.size().x).clamp(9.0, size);
+        // Re-probe the actual fitted face; a size-dependent strike may differ.
+        if !has_complete_glyphs(p, family, smaller, name) {
+            return None;
+        }
+        let fitted = p.layout_no_wrap(name.to_owned(), FontId::new(smaller, family.clone()), ink);
+        centered_ink(rect, fitted)
+    } else {
+        centered_ink(rect, initial)
+    }
 }
 
 fn label_layout(
@@ -62,30 +103,42 @@ fn label_layout(
     ink: Color32,
     fallback_family: FontFamily,
 ) -> Option<(Pos2, Arc<Galley>)> {
-    let font = FontId::proportional((16.0 * scale).clamp(12.0, 24.0));
-    // Font cmap support alone is not visible ink: color/bitmap strikes can
-    // be absent or clipped at the actual face size. Do not select tofu.
-    if p.fonts_mut(|fonts| fonts.has_glyphs(&font, glyph)) {
-        let galley = p.layout_no_wrap(glyph.to_owned(), font, ink);
+    if !rect.is_finite() || !rect.is_positive() {
+        return None;
+    }
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let size = (16.0 * scale).clamp(12.0, 24.0);
+    let primary = FontFamily::Proportional;
+    // Font cmap support alone does not guarantee visible ink: color/bitmap
+    // strikes can be absent or clipped. Never paint a replacement-glyph box.
+    if has_complete_glyphs(p, &primary, size, glyph) {
+        let galley = p.layout_no_wrap(glyph.to_owned(), FontId::new(size, primary.clone()), ink);
         if let Some(placed) = centered_ink(rect, galley) {
             return Some(placed);
         }
     }
-    let name = fallback?;
-    let size = (14.0 * scale).clamp(10.0, 18.0);
-    let target = (rect.width() - 8.0 * scale).max(1.0);
-    let initial = p.layout_no_wrap(
-        name.to_owned(),
-        FontId::new(size, fallback_family.clone()),
-        ink,
-    );
-    if initial.size().x > target {
-        let smaller = (size * target / initial.size().x).clamp(9.0, size);
-        let fit = p.layout_no_wrap(name.to_owned(), FontId::new(smaller, fallback_family), ink);
-        centered_ink(rect, fit)
-    } else {
-        centered_ink(rect, initial)
+    let try_name = |name: &str| {
+        fit_fallback(p, rect, name, scale, ink, &fallback_family).or_else(|| {
+            (fallback_family != primary)
+                .then(|| fit_fallback(p, rect, name, scale, ink, &primary))
+                .flatten()
+        })
+    };
+    if let Some(placed) = fallback.and_then(|name| try_name(name)) {
+        return Some(placed);
     }
+    // A single printable scalar without a usable name can still identify
+    // itself without inventing glyph art. This label is paint-only.
+    let mut chars = glyph.chars();
+    let ch = chars.next()?;
+    if chars.next().is_none() && !ch.is_control() && !ch.is_whitespace() {
+        return try_name(&format!("U+{:04X}", ch as u32));
+    }
+    None
 }
 
 pub(crate) fn paint_label(
@@ -97,6 +150,9 @@ pub(crate) fn paint_label(
     ink: Color32,
     fallback_family: FontFamily,
 ) {
+    if !rect.is_finite() {
+        return;
+    }
     let clip = rect.intersect(p.clip_rect());
     if !clip.is_positive() {
         return;
@@ -112,11 +168,9 @@ mod tests {
     use super::*;
     use egui::{FontData, FontDefinitions, pos2, vec2};
 
-    #[test]
-    fn full_font_coverage_is_not_required_to_label_real_extra_keys() {
+    fn text_only() -> egui::Context {
         let ctx = egui::Context::default();
-        // Restrict this fixture to the repo's ordinary text font. Device
-        // emoji fonts, font bridges and color faces are not assumed.
+        // Do not assume device emoji/color fonts; use the repo ordinary face.
         let mut defs = FontDefinitions::empty();
         defs.font_data.insert(
             "text".into(),
@@ -129,35 +183,59 @@ mod tests {
             .or_default()
             .push("text".into());
         ctx.set_fonts(defs);
-        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx
+    }
+
+    #[test]
+    fn real_extra_keys_select_visible_ink_and_same_scalar_name() {
+        let ctx = text_only();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
             let p = ui.painter();
-            let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(44.0, 44.0));
-            let choose = |glyph, fallback| {
-                label_layout(
-                    p,
-                    rect,
-                    glyph,
-                    fallback,
-                    1.0,
-                    Color32::WHITE,
-                    FontFamily::Proportional,
-                )
-                .map(|(_, g)| g.job.text.clone())
+            let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(64.0, 44.0));
+            let choose = |glyph, fallback, family| {
+                label_layout(p, rect, glyph, fallback, 1.0, Color32::WHITE, family)
+                    .map(|(_, g)| g.job.text.clone())
             };
-            assert_eq!(choose("7", None).as_deref(), Some("7"));
-            assert_eq!(choose("🌈", Some("Rainbow")).as_deref(), Some("Rainbow"));
-            // Space has a cmap entry but no visible ink. Exercise the same
-            // decision point rather than fabricating device Emoji evidence.
+            assert_eq!(
+                choose("7", None, FontFamily::Proportional).as_deref(),
+                Some("7")
+            );
+            assert_eq!(
+                choose("🌈", Some("Rainbow"), FontFamily::Proportional).as_deref(),
+                Some("Rainbow")
+            );
+            assert_eq!(
+                choose(
+                    "🌈",
+                    Some("Rainbow"),
+                    FontFamily::Name("not-installed".into())
+                )
+                .as_deref(),
+                Some("Rainbow")
+            );
+            // A fallback string itself lacking complete glyphs is not valid
+            // display ink, even if the layout returns a positive tofu mesh.
+            assert_eq!(
+                choose("🌈", Some("🌈"), FontFamily::Proportional).as_deref(),
+                Some("U+1F308")
+            );
+            assert_eq!(
+                choose("🌈", None, FontFamily::Proportional).as_deref(),
+                Some("U+1F308")
+            );
             assert!(p.fonts_mut(|f| f.has_glyph(&FontId::proportional(16.0), ' ')));
-            assert!(choose(" ", None).is_none());
-            assert_eq!(choose(" ", Some("Space")).as_deref(), Some("Space"));
+            assert!(choose(" ", None, FontFamily::Proportional).is_none());
+            assert_eq!(
+                choose(" ", Some("Space"), FontFamily::Proportional).as_deref(),
+                Some("Space")
+            );
             let tiny = Rect::from_min_size(rect.min, vec2(1.0, 1.0));
             assert!(
                 label_layout(
                     p,
                     tiny,
-                    "7",
-                    None,
+                    "🌈",
+                    Some("Rainbow"),
                     1.0,
                     Color32::WHITE,
                     FontFamily::Proportional
@@ -165,6 +243,32 @@ mod tests {
                 .is_none()
             );
         });
-        frame.textures_delta.clear();
+    }
+
+    #[test]
+    fn clipped_cap_paints_only_inside_existing_painter_clip() {
+        let ctx = text_only();
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(64.0, 44.0));
+        let clip = Rect::from_min_max(pos2(40.0, 0.0), pos2(100.0, 100.0));
+        let frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_label(
+                &ui.painter().with_clip_rect(clip),
+                rect,
+                "🌈",
+                Some("Rainbow"),
+                f32::NAN,
+                Color32::WHITE,
+                FontFamily::Name("not-installed".into()),
+            );
+        });
+        let text_shapes: Vec<_> = frame
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Rainbow" => Some(shape.clip_rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text_shapes, vec![rect.intersect(clip)]);
     }
 }
