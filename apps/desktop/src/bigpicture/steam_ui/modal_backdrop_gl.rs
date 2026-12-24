@@ -98,6 +98,7 @@ struct RoiEvidence {
     rect: Option<[i32;4]>,
     root: Option<RoiProbe>,
     copied: Option<RoiProbe>,
+    root_copy_rgb_mismatches: Option<usize>,
     horizontal: Option<RoiProbe>,
     blurred: Option<RoiProbe>,
 }
@@ -108,6 +109,25 @@ struct RoiProbe {
     rgb_sum: u64,
     horizontal_rgb_delta: u64,
     vertical_rgb_delta: u64,
+}
+
+struct RoiReadback {
+    summary: RoiProbe,
+    rgba: Vec<u8>,
+}
+
+// Aggregate sums and gradient magnitudes can agree for different images.
+// Compare the same coordinates exactly, but exclude native window alpha.
+fn rgb_mismatched_pixels(root: &[u8], copied: &[u8]) -> Option<usize> {
+    if root.is_empty() || root.len() != copied.len() || root.len() % 4 != 0 {
+        return None;
+    }
+    Some(
+        root.chunks_exact(4)
+            .zip(copied.chunks_exact(4))
+            .filter(|(root, copied)| root[..3] != copied[..3])
+            .count(),
+    )
 }
 
 fn qa_roi_gl(surface: [i32;2], write: [i32;4], [l,t,r,b]: [i32;4]) -> Option<[i32;4]> {
@@ -371,6 +391,12 @@ fn same_frame_callback(
                             std::process::id(), metrics.0, metrics.1, sigma_points*metrics.1,
                             roi.rect, roi.copied, roi.horizontal, roi.blurred,
                         );
+                        // The separate report keeps the earlier line format stable
+                        // and never confuses sample absence with exact equality.
+                        eprintln!(
+                            "aurora-qam-backdrop-copy-evidence pid={} frame={frame} pass={pass:?} roi_top={roi_top:?} roi_gl={:?} root_copy_rgb_mismatches={:?}",
+                            std::process::id(), roi.rect, roi.root_copy_rgb_mismatches,
+                        );
                     }
                 }
             }
@@ -587,10 +613,14 @@ impl Resources {
         }
     }
 
-    unsafe fn read_roi(gl: &glow::Context, [x,y,w,h]: [i32;4]) -> Option<RoiProbe> {
+    unsafe fn read_roi(gl: &glow::Context, rect: [i32; 4]) -> Option<RoiProbe> {
+        unsafe { Self::read_roi_pixels(gl, rect).map(|pixels| pixels.summary) }
+    }
+
+    unsafe fn read_roi_pixels(gl: &glow::Context, [x,y,w,h]: [i32;4]) -> Option<RoiReadback> {
         unsafe {
-            // At most 372000 bytes per read, 6 reads once per process.
-            // Raw pixels are discarded; only the aggregate can escape.
+            // At most 372000 bytes per read, up to eight ROI reads once per
+            // process. Pixels stay within this render callback, never on disk.
             if w != 310 || h != 300 || [glow::PIXEL_PACK_BUFFER_BINDING,
                 glow::PACK_ROW_LENGTH, glow::PACK_SKIP_PIXELS, glow::PACK_SKIP_ROWS]
                 .into_iter().any(|key| gl.get_parameter_i32(key) != 0)
@@ -599,7 +629,8 @@ impl Resources {
             gl.read_pixels(x,y,w,h,glow::RGBA,glow::UNSIGNED_BYTE,
                 glow::PixelPackData::Slice(Some(&mut rgba)));
             if gl.get_error() != glow::NO_ERROR { return None; }
-            summarize_roi(&rgba,w as usize,h as usize)
+            let summary = summarize_roi(&rgba, w as usize, h as usize)?;
+            Some(RoiReadback { summary, rgba })
         }
     }
 
@@ -744,17 +775,31 @@ impl Resources {
                 probe.tile = probe_tile(write);
                 probe.before = probe.tile.and_then(|tile| Self::probe_underlay(gl,fbo,source,
                     |gl| Self::read_probe(gl,tile)));
-                for roi in &mut probe.rois {
-                    roi.copied = roi.rect.and_then(|rect| Self::probe_underlay(gl,fbo,source,
-                        |gl| Self::read_roi(gl,rect)));
+                let compare_exact = probe.stages_enabled && samples == 0;
+                let mut copied_pixels = [None, None];
+                for (roi, copied) in probe.rois.iter_mut().zip(&mut copied_pixels) {
+                    roi.copied = roi.rect.and_then(|rect| {
+                        Self::probe_underlay(gl, fbo, source, |gl| Self::read_roi_pixels(gl, rect))
+                            .map(|pixels| {
+                                if compare_exact {
+                                    *copied = Some(pixels.rgba);
+                                }
+                                pixels.summary
+                            })
+                    });
                 }
                 // After successful copy/resolve and before blur, root is still
                 // unchanged. Never read it directly on multisample surfaces.
                 if samples == 0 && probe.rois.iter().any(|r| r.rect.is_some()) {
-                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER,None);
-                    for roi in &mut probe.rois {
-                        roi.root = roi.rect.and_then(|rect| Self::probe_root(gl,
-                            |gl| Self::read_roi(gl,rect)));
+                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+                    for (roi, copied) in probe.rois.iter_mut().zip(copied_pixels) {
+                        let Some(rect) = roi.rect else { continue; };
+                        let root = Self::probe_root(gl, |gl| Self::read_roi_pixels(gl, rect));
+                        roi.root = root.map(|root| {
+                            roi.root_copy_rgb_mismatches = copied.as_deref()
+                                .and_then(|copied| rgb_mismatched_pixels(&root.rgba, copied));
+                            root.summary
+                        });
                     }
                 }
             }
@@ -946,6 +991,22 @@ mod tests {
             horizontal_rgb_delta:2,vertical_rgb_delta:4 }));
         assert_eq!(summarize_roi(&pixels,2,3),None);
         assert_eq!(summarize_roi(&pixels,0,0),None);
+    }
+
+    #[test]
+    fn qam_copy_evidence_distinguishes_equal_aggregates_from_exact_rgb() {
+        let root = [0,0,0,255, 1,0,0,0, 0,2,0,99, 1,2,0,3];
+        let swapped = [1,2,0,255, 0,2,0,0, 1,0,0,99, 0,0,0,3];
+        assert_eq!(summarize_roi(&root, 2, 2), summarize_roi(&swapped, 2, 2));
+        assert_eq!(rgb_mismatched_pixels(&root, &swapped), Some(4));
+        let mut only_alpha = root;
+        for px in only_alpha.chunks_exact_mut(4) {
+            px[3] = 255 - px[3];
+        }
+        assert_eq!(rgb_mismatched_pixels(&root, &only_alpha), Some(0));
+        assert_eq!(rgb_mismatched_pixels(&root, &only_alpha[..12]), None);
+        assert_eq!(rgb_mismatched_pixels(&root[..15], &only_alpha[..15]), None);
+        assert_eq!(rgb_mismatched_pixels(&[], &[]), None);
     }
 
     #[test]
