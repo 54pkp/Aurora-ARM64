@@ -894,6 +894,27 @@ fn parse_library_logo_anchor(common: &vdf::Obj) -> Option<model::LibraryLogoAnch
     })
 }
 
+// Scalar artwork has no locale key. A recognized filename suffix carries its
+// locale; an unknown suffix must never be mistaken for language-neutral art.
+fn scalar_art_locale(path: &str, file: &str) -> Option<String> {
+    let stem = path.rsplit('/').next()?.rsplit_once('.')?.0;
+    let names: &[&str] = match file {
+        "library_600x900.jpg" => model::art::PORTRAIT_STEMS,
+        "header.jpg" => &["library_header", "header"],
+        "library_hero.jpg" => &["library_hero"],
+        "logo.png" => &["library_logo", "logo"],
+        _ => return None,
+    };
+    let suffix = names.iter().copied().find_map(|name| {
+        let rest = stem.strip_prefix(name)?;
+        if rest.is_empty() { Some("") } else { rest.strip_prefix('_') }
+    })?;
+    if suffix.is_empty() || suffix == "2x" { return Some(String::new()); }
+    let locale = suffix.strip_prefix("2x_").or_else(|| suffix.strip_suffix("_2x")).unwrap_or(suffix);
+    let token = crate::game_language::canonical_token(locale)?;
+    crate::game_language::platform_key(&token).then_some(token)
+}
+
 /// Keep the declared paths per slot and locale. Do not infer a default from
 /// whichever translation happened to appear first in PICS.
 fn art_paths(common: &vdf::Obj) -> Vec<model::art::CatalogPath> {
@@ -908,7 +929,7 @@ fn art_paths(common: &vdf::Obj) -> Vec<model::art::CatalogPath> {
             }
         };
         if let Some(path) = image.as_str() {
-            add("", path);
+            if let Some(locale) = scalar_art_locale(path, file) { add(&locale, path); }
         } else if let Some(locales) = image.as_obj() {
             // Prefer a platform key over an alternate spelling in the same source.
             let mut aliases = Vec::new();
@@ -1275,6 +1296,38 @@ mod tests {
             "library_capsule" { "image" { "english" "aa/library_600x900.jpg" "schinese" "bb/library_capsule_schinese.jpg" } }
         }
     } }"#;
+
+    #[test]
+    fn scalar_artwork_filename_preserves_locale_and_density() {
+        let id = 4_001_770_010;
+        let body = r#""appinfo" { "common" {
+            "name" "Synthetic artwork" "type" "Game" "store_asset_mtime" "42"
+            "header_image" "h/header_schinese.jpg"
+            "library_assets_full" {
+                "library_capsule" { "image" "zh/library_capsule_schinese.jpg"
+                    "image2x" "dense/library_capsule_2x_schinese.webp"
+                    "image_2x" { "schinese" "ignored/library_capsule_schinese_2x.jpg"
+                        "english" "en/library_capsule_2x.jpg" } }
+                "library_hero" { "image" "h/library_hero_zh-cn.jpg" }
+                "library_logo" { "image" "unknown/logo_notareallanguage.png" }
+            }
+            "library_assets" { "game_capsule" { "image" "default/game_capsule.jpg" } }
+        } }"#;
+        let app = super::parse_localized_app(id, body, "schinese").unwrap();
+        assert!(app.artwork.iter().any(|p| p.path == "h/header_schinese.jpg" && p.language == "schinese"));
+        assert!(app.artwork.iter().any(|p| p.path == "h/library_hero_zh-cn.jpg" && p.language == "schinese"));
+        assert!(!app.artwork.iter().any(|p| p.path.starts_with("unknown/") || p.path.starts_with("ignored/")));
+        model::art::replace_catalog(std::iter::once((id, app.artwork.as_slice())), || "schinese");
+        let paths = model::art::catalog_paths_by_locale_and_density(id, "library_600x900.jpg", "schinese", true);
+        assert_eq!(paths[0][0], ["dense/library_capsule_2x_schinese.webp"]);
+        assert_eq!(paths[0][1], ["zh/library_capsule_schinese.jpg"]);
+        assert_eq!(paths[1][0], ["en/library_capsule_2x.jpg"]);
+        assert_eq!(paths[2][1], ["default/game_capsule.jpg"]);
+        let foreign = model::art::catalog_paths_by_locale(id, "library_600x900.jpg", "japanese");
+        assert!(foreign[0].is_empty() && foreign[1] == ["en/library_capsule_2x.jpg"]
+            && foreign[2] == ["default/game_capsule.jpg"]);
+        assert!(model::art::catalog_paths_by_locale(id, "header.jpg", "japanese").iter().all(Vec::is_empty));
+    }
 
     #[test]
     fn w177_localized_catalog_reaches_renderer_art_urls() {

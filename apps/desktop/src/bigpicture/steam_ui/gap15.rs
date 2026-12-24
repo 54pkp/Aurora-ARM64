@@ -412,7 +412,6 @@ fn cached_game_file_ordered(
             // The outer 128-entry guard already bounds this scan. Discarding
             // every hash at 17 also lost valid covers among old asset versions.
             hashes.sort_unstable();
-            if matches!(kind, CachedArtwork::Header) && hashes.len() > 16 { hashes.clear(); }
         }
     }
     let localized = !lang.is_empty() && lang.len() <= 32
@@ -867,6 +866,23 @@ mod tests {
         assert!(game_cache_file(temp.path(), 43, false, "english").unwrap().ends_with("/43_header.png"));
         assert!(game_cache_file(temp.path(), 0, false, "english").is_none());
     }
+    #[test]
+    fn localized_header_remains_discoverable_among_old_hash_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let app = 4_292_396;
+        let dir = root.join("appcache/librarycache").join(app.to_string());
+        for i in 0..17 { std::fs::create_dir_all(dir.join(format!("{i:040x}"))).unwrap(); }
+        let selected = dir.join(format!("{:040x}", 16)).join("library_header_schinese.png");
+        let header = image::RgbImage::new(460, 215);
+        header.save(&selected).unwrap();
+        header.save(dir.join("header_english.png")).unwrap();
+        let catalog = Default::default();
+        assert_eq!(header_file(root, 0, app, "schinese", &catalog, false), file_url(selected));
+        assert_eq!(header_file(root, 0, app, "french", &catalog, false), file_url(dir.join("header_english.png")));
+        assert!(header_file(root, 0, app + 1, "schinese", &catalog, false).is_none());
+    }
+
     #[test]
     fn local_hero_is_app_and_slot_scoped_with_locale_and_flat_fallback() {
         let temp = tempfile::tempdir().unwrap();
