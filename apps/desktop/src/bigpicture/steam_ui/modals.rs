@@ -1147,14 +1147,9 @@ fn draw_confirm_modal_with_style(
         }
     }
     let buttons = Rect::from_min_size(pos2(card.left() + pad_x, button_y), vec2(inner_w, visible_button_h));
-    // Retain Cancel's visual state on the disabled child without registering
-    // hidden button targets in the live modal's focus graph.
-    let mut paint_only_focus = Focus::default();
-    paint_only_focus.current = Some(spec.cancel_id);
-    let paint_focus = if active { focus } else { &mut paint_only_focus };
     let outcome = paint_cancel_confirm_pair(
         ui,
-        paint_focus,
+        focus,
         clip,
         buttons,
         spec.cancel_id,
@@ -1167,6 +1162,12 @@ fn draw_confirm_modal_with_style(
         s,
         presentation,
     );
+    if !active {
+        // Keep this frame's button geometry for next-frame directional
+        // navigation, but remove it from the live focus graph and pause so
+        // the next begin() does not discard the remembered rows.
+        focus.pause_frame();
+    }
     if active && chrome.dismissed_outside {
         // Dismissal is not an approval, even if the controller activated
         // a focused confirm button in the same frame.
