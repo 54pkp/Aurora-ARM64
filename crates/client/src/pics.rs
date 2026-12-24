@@ -269,9 +269,10 @@ pub(super) async fn resolve(
         let retry = retry_catalog_gaps(
             &mut cache, licenses, &previous,
             async |missing| package_apps(conn, missing).await,
-            async |missing| catalog_app_info(conn, missing, language).await,
+            |missing| async move { catalog_app_info(conn, &missing, language).await },
         );
-        match tokio::time::timeout(Duration::from_secs(30), retry).await {
+        let retry_budget = catalog_budget(gaps.apps.len(), 30, 240);
+        match tokio::time::timeout(retry_budget, retry).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => tracing::warn!("PICS gap retry failed"),
             Err(_) => tracing::warn!("PICS gap retry deadline elapsed"),
@@ -390,22 +391,73 @@ fn record_catalog_apps(
 
 // The cache is still private to this refresh. Only unresolved memberships
 // and metadata are requested; no preview record supplies a missing answer.
-async fn retry_catalog_gaps(
+async fn retry_catalog_gaps<F, Fut>(
     cache: &mut Cache, licenses: &[(u32, u64)], previous: &HashSet<AppId>,
     packages: impl AsyncFnOnce(&[(u32, u64)]) -> Result<BTreeMap<u32, Vec<AppId>>>,
-    apps: impl AsyncFnOnce(&[AppId]) -> Result<(Vec<OwnedApp>, BTreeSet<AppId>)>,
-) -> Result<()> {
+    apps: F,
+) -> Result<()>
+where
+    F: Fn(Vec<AppId>) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<(Vec<OwnedApp>, BTreeSet<AppId>)>> + Send,
+{
     let missing: Vec<_> = licenses.iter().copied().filter(|(id, _)| !cache.packages.contains_key(id)).collect();
     if !missing.is_empty() {
         let fresh = packages(&missing).await?;
         record_packages(cache, &missing, fresh);
     }
     let missing = apps_to_fetch(cache, &HashSet::new());
-    if !missing.is_empty() {
-        let (apps, unknown) = apps(&missing).await?;
-        record_catalog_apps(cache, apps, unknown, previous);
-    }
+    fetch_catalog_batches(cache, &missing, previous, apps).await;
     Ok(())
+}
+
+const CATALOG_BATCH: usize = 200;
+const CATALOG_PARALLEL: usize = 4;
+
+// Small retries retain the old 30s budget. Large catalogs need a finite
+// number of concurrent waves, not a single deadline for 100+ CM jobs.
+fn catalog_budget(ids: usize, base: u64, cap: u64) -> Duration {
+    let waves = ids.div_ceil(CATALOG_BATCH * CATALOG_PARALLEL) as u64;
+    Duration::from_secs(base.saturating_add(waves.saturating_sub(1).saturating_mul(10)).min(cap))
+}
+
+// Each completed request writes only into this refresh's private cache.
+// Cancellation or an individual failure must not discard other completed
+// batches. Gaps::from_cache still decides coverage for the exact licenses.
+async fn fetch_catalog_batches<F, Fut>(
+    cache: &mut Cache, ids: &[AppId], previous: &HashSet<AppId>, apps: F,
+)
+where
+    F: Fn(Vec<AppId>) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<(Vec<OwnedApp>, BTreeSet<AppId>)>> + Send,
+{
+    use futures_util::stream::{self, StreamExt};
+    let chunks: Vec<_> = ids.chunks(CATALOG_BATCH).map(|chunk| chunk.to_vec()).collect();
+    let batches = stream::iter(chunks.into_iter().map(move |chunk| {
+        let request = apps(chunk.clone());
+        async move {
+            let result = tokio::time::timeout(Duration::from_secs(75), request).await;
+            (chunk, result)
+        }
+    })).buffer_unordered(CATALOG_PARALLEL);
+    futures_util::pin_mut!(batches);
+    let mut failures = 0usize;
+    let mut response_rows = 0usize;
+    while let Some((chunk, result)) = batches.next().await {
+        match result {
+            Ok(Ok((mut rows, mut unknown))) => {
+                // A response for a different batch cannot satisfy this one.
+                let expected: HashSet<_> = chunk.iter().copied().collect();
+                let mut seen = HashSet::new();
+                rows.retain(|app| expected.contains(&app.app_id) && seen.insert(app.app_id));
+                unknown.retain(|id| expected.contains(id) && !seen.contains(id));
+                response_rows += rows.len() + unknown.len();
+                record_catalog_apps(cache, rows, unknown, previous);
+            }
+            _ => failures += 1,
+        }
+    }
+    tracing::info!(requested = ids.len(), response_rows, failed_batches = failures,
+        "PICS catalog batch pass ended (coverage verified separately)");
 }
 
 async fn catalog_app_info(conn: &Connection, ids: &[AppId], language: &str) -> Result<(Vec<OwnedApp>, BTreeSet<AppId>)> {
@@ -414,8 +466,12 @@ async fn catalog_app_info(conn: &Connection, ids: &[AppId], language: &str) -> R
 }
 
 async fn fetch_apps(conn: &Connection, cache: &mut Cache, ids: Vec<AppId>, language: &str, previous: &HashSet<AppId>) -> Result<()> {
-    let (apps, unknown) = catalog_app_info(conn, &ids, language).await?;
-    record_catalog_apps(cache, apps, unknown, previous);
+    let budget = catalog_budget(ids.len(), 60, 300);
+    if tokio::time::timeout(budget, fetch_catalog_batches(cache, &ids, previous,
+        |chunk| async move { catalog_app_info(conn, &chunk, language).await })).await.is_err()
+    {
+        tracing::warn!("PICS catalog request deadline elapsed; retaining completed private batches");
+    }
     Ok(())
 }
 
@@ -537,48 +593,68 @@ async fn app_info_status(
     .buffer_unordered(4)
     .try_collect()
     .await?;
+    let (mut out, remote, unknown) = app_info_rows(replies, language, for_catalog);
+    let (inline, locators) = (out.len(), remote.len());
+    // Four catalog batches are already concurrent; cap their combined HTTP
+    // fanout at the previous 16. Non-catalog callers keep their old limit.
+    let fetched: Vec<Option<OwnedApp>> = stream::iter(remote.into_iter().map(|(id, h, sha)| {
+        let http = http.clone();
+        async move { fetch_http(&http, &h, id, &sha).await.and_then(|t| parse_localized_app(id, t.trim_end_matches('\0'), language)) }
+    }))
+    .buffer_unordered(if for_catalog { 16 / CATALOG_PARALLEL } else { 16 })
+    .collect()
+    .await;
+    out.extend(fetched.into_iter().flatten());
+    if for_catalog {
+        tracing::debug!(requested = ids.len(), inline, locators, verified_http = out.len() - inline,
+            unknown = unknown.len(), "PICS catalog batch response classification");
+    }
+    Ok((out, unknown))
+}
+
+type AppInfoLocator = (AppId, String, Vec<u8>);
+
+// Metadata-only responses confer no classification, but an authenticated
+// same-request host+SHA locator can be fetched and verified like any other
+// large PICS body. Never accept a metadata-only unknown marker as coverage.
+fn app_info_rows(
+    replies: Vec<(HashSet<AppId>, Vec<CMsgClientPicsProductInfoResponse>)>,
+    language: &str, for_catalog: bool,
+) -> (Vec<OwnedApp>, Vec<AppInfoLocator>, BTreeSet<AppId>) {
     let mut out = Vec::new();
     let mut remote = Vec::new();
     let mut unknown = BTreeSet::new();
     let mut has_record = HashSet::new();
     for (expected, replies) in replies {
         for resp in replies {
-            if for_catalog && resp.meta_data_only() { continue; }
-            unknown.extend(resp.unknown_appids.into_iter().filter(|id| expected.contains(id)));
-            let host = resp.http_host.filter(|h| !h.is_empty());
+            let metadata = for_catalog && resp.meta_data_only();
+            if !metadata {
+                unknown.extend(resp.unknown_appids.into_iter().filter(|id| expected.contains(id)));
+            }
+            let host = resp.http_host.filter(|h| is_valid_http_host(h));
             for app in resp.apps {
                 let id = app.appid();
                 if !expected.contains(&id) { continue; }
                 has_record.insert(id);
                 if for_catalog && app.missing_token() { continue; }
-                match app.buffer.as_deref().filter(|b| !b.is_empty()) {
-                    Some(buf) => {
-                        if let Some(a) = parse_localized_app(id, String::from_utf8_lossy(buf).trim_end_matches('\0'), language) {
-                            out.push(a);
-                        }
+                let body = (!metadata).then_some(app.buffer.as_deref()).flatten().filter(|b| !b.is_empty());
+                if let Some(buf) = body {
+                    if let Some(a) = parse_localized_app(id, String::from_utf8_lossy(buf).trim_end_matches('\0'), language) {
+                        out.push(a);
                     }
-                    // Large entries are served over HTTP instead of inline.
-                    None => {
-                        if let (Some(h), Some(sha)) = (host.clone(), app.sha.clone()) {
-                            remote.push((id, h, sha));
-                        }
-                    }
+                } else if let (Some(h), Some(sha)) = (host.clone(), app.sha.filter(|sha| sha.len() == 20)) {
+                    remote.push((id, h, sha));
                 }
             }
         }
     }
-    // Those downloads run 16 at a time instead of one by one.
-    let fetched: Vec<Option<OwnedApp>> = stream::iter(remote.into_iter().map(|(id, h, sha)| {
-        let http = http.clone();
-        async move { fetch_http(&http, &h, id, &sha).await.and_then(|t| parse_localized_app(id, t.trim_end_matches('\0'), language)) }
-    }))
-    .buffer_unordered(16)
-    .collect()
-    .await;
-    out.extend(fetched.into_iter().flatten());
-    // Contradictory unknown markers cannot mask a failed inline or HTTP row.
+    // Do not waste HTTP slots on an already decoded inline record or an
+    // identical locator repeated in multiple packets.
+    let inline: HashSet<_> = out.iter().map(|app| app.app_id).collect();
+    let mut seen = HashSet::new();
+    remote.retain(|locator| !inline.contains(&locator.0) && seen.insert(locator.clone()));
     unknown.retain(|id| !has_record.contains(id));
-    Ok((out, unknown))
+    (out, remote, unknown)
 }
 
 /// One app's whole PICS app info (the `appinfo` object), with its access token.
@@ -725,6 +801,8 @@ fn parse_app(id: AppId, text: &str) -> Option<OwnedApp> {
 fn parse_localized_app(id: AppId, text: &str, language: &str) -> Option<OwnedApp> {
     let kv = vdf::parse(text).ok()?;
     let info = kv.obj("appinfo")?;
+    // Never relabel a verified body for a different app as the requested ID.
+    if info.str("appid").is_some_and(|raw| raw.parse::<AppId>().ok() != Some(id)) { return None; }
     let common = info.obj("common")?;
     let launch = info
         .path(&["config", "launch"])
@@ -1772,8 +1850,8 @@ mod cache_tests {
                 assert_eq!(missing, &[(3, 42)]);
                 Ok(BTreeMap::from([(3, vec![12])]))
             },
-            async |missing| {
-                assert_eq!(missing, &[11, 12]);
+            |missing: Vec<AppId>| async move {
+                assert_eq!(missing, [11, 12]);
                 Ok((vec![app(11)], BTreeSet::from([12])))
             },
         ).await.unwrap();
@@ -1783,12 +1861,105 @@ mod cache_tests {
         // visible licensed app into a revocation. Only its ID is retried.
         retry_catalog_gaps(&mut cache, &licenses, &previous,
             async |_| panic!("already verified packages, including the empty one"),
-            async |missing| {
-                assert_eq!(missing, &[12]);
+            |missing: Vec<AppId>| async move {
+                assert_eq!(missing, [12]);
                 Ok((vec![app(12)], BTreeSet::new()))
             },
         ).await.unwrap();
         assert!(Gaps::from_cache(&cache, &licenses).is_empty());
+    }
+
+    #[tokio::test]
+    async fn catalog_private_batches_survive_timeout_and_retry_only_remaining_coverage() {
+        let ids: Vec<AppId> = (1..=600).collect();
+        let licenses = [(1, 0)];
+        let previous: HashSet<_> = ids.iter().copied().collect();
+        let mut cache = Cache { packages: BTreeMap::from([(1, ids.clone())]), ..Default::default() };
+        let timed = tokio::time::timeout(Duration::from_millis(50), fetch_catalog_batches(
+            &mut cache, &ids, &previous, |chunk: Vec<AppId>| async move {
+                if chunk[0] == 201 { std::future::pending::<()>().await; }
+                Ok((chunk.iter().copied().map(app).collect(), BTreeSet::new()))
+            },
+        )).await;
+        assert!(timed.is_err());
+        let gaps = Gaps::from_cache(&cache, &licenses);
+        assert!(!gaps.is_empty());
+        assert_eq!(cache.apps.len(), 400);
+        assert_eq!(gaps.apps, (201..=400).collect());
+        retry_catalog_gaps(&mut cache, &licenses, &previous,
+            async |_| panic!("known packages must not be refetched"),
+            |chunk: Vec<AppId>| async move {
+                assert_eq!(chunk, (201..=400).collect::<Vec<_>>());
+                Ok((chunk.iter().copied().map(app).collect(), BTreeSet::new()))
+            },
+        ).await.unwrap();
+        assert!(Gaps::from_cache(&cache, &licenses).is_empty());
+        assert_eq!(cache.apps.len(), 600);
+        assert_eq!(catalog_budget(200, 30, 240), Duration::from_secs(30));
+        assert_eq!(catalog_budget(21_427, 30, 240), Duration::from_secs(240));
+    }
+
+    #[tokio::test]
+    async fn qa101_sized_catalog_completes_after_one_failed_batch_is_retried() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let ids: Vec<AppId> = (1..=21_467).collect();
+        let previous: HashSet<_> = (1..=21_073).collect();
+        let licenses = [(1, 0)];
+        let mut cache = Cache { packages: BTreeMap::from([(1, ids.clone())]), ..Default::default() };
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let (active_ref, peak_ref) = (&active, &peak);
+        fetch_catalog_batches(&mut cache, &ids, &previous, move |chunk: Vec<AppId>| async move {
+            peak_ref.fetch_max(active_ref.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            active_ref.fetch_sub(1, Ordering::SeqCst);
+            if chunk[0] == 401 { return Err(Error::Other("synthetic CM failure".into())); }
+            let mut rows: Vec<_> = chunk.iter().copied().map(app).collect();
+            rows.push(app(30_000)); // unrequested response cannot satisfy any gap
+            Ok((rows, BTreeSet::new()))
+        }).await;
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!((2..=CATALOG_PARALLEL).contains(&peak.load(Ordering::SeqCst)));
+        let gaps = Gaps::from_cache(&cache, &licenses);
+        assert!(!gaps.is_empty());
+        assert_eq!(gaps.apps, (401..=600).collect());
+        assert_eq!(cache.apps.len(), 21_267);
+        retry_catalog_gaps(&mut cache, &licenses, &previous,
+            async |_| panic!("already covered packages"),
+            |chunk: Vec<AppId>| async move {
+                assert_eq!(chunk, (401..=600).collect::<Vec<_>>());
+                Ok((chunk.iter().copied().map(app).collect(), BTreeSet::new()))
+            },
+        ).await.unwrap();
+        assert!(Gaps::from_cache(&cache, &licenses).is_empty());
+        assert_eq!(cache.apps.len(), 21_467);
+    }
+
+    #[test]
+    fn metadata_only_locators_are_not_coverage_and_need_verified_same_app_body() {
+        use c_msg_client_pics_product_info_response::AppInfo;
+        let payload = b"\"appinfo\" { \"appid\" \"1\" \"common\" { \"name\" \"one\" \"type\" \"Game\" } }";
+        let sha = Sha1::digest(payload).to_vec();
+        let host = "clientconfig.akamai.steamstatic.com".to_owned();
+        let meta = CMsgClientPicsProductInfoResponse {
+            meta_data_only: Some(true), http_host: Some(host.clone()), unknown_appids: vec![2],
+            apps: vec![
+                AppInfo { appid: Some(1), sha: Some(sha.clone()), ..Default::default() },
+                AppInfo { appid: Some(3), sha: Some(sha.clone()), missing_token: Some(true), ..Default::default() },
+                AppInfo { appid: Some(4), sha: Some(vec![1]), ..Default::default() },
+                AppInfo { appid: Some(5), buffer: Some(payload.to_vec()), ..Default::default() },
+                AppInfo { appid: Some(99), sha: Some(sha.clone()), ..Default::default() },
+            ], ..Default::default()
+        };
+        let terminal = CMsgClientPicsProductInfoResponse { unknown_appids: vec![1, 6], ..Default::default() };
+        let (rows, remote, unknown) = app_info_rows(vec![(HashSet::from([1, 2, 3, 4, 5, 6]), vec![meta.clone(), meta, terminal])], "english", true);
+        assert!(rows.is_empty());
+        assert_eq!(remote, vec![(1, host, sha.clone())]);
+        assert_eq!(unknown, BTreeSet::from([6]));
+        let text = decode_and_verify_pics(payload, &sha).unwrap();
+        assert_eq!(parse_localized_app(1, &text, "english").unwrap().app_id, 1);
+        assert!(parse_localized_app(2, &text, "english").is_none());
+        assert!(decode_and_verify_pics(b"wrong body", &sha).is_none());
     }
 
     #[test]
