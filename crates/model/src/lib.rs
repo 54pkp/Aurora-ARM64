@@ -3460,12 +3460,12 @@ pub mod art {
     ) -> Option<String> {
         if id == 0 || !valid_language(language) { return None; }
         let candidates = preferred_paths(language, paths, prefer_2x);
-        // If the catalog contains only foreign portrait variants, do not
+        // If the catalog contains only foreign card variants, do not
         // request those or lose the known store-asset version on the modern
-        // default portrait. Keep the legacy fallback's own URL semantics.
+        // default card. Keep the legacy fallback's own URL semantics.
         let (first, fallbacks) = match candidates.split_first() {
             Some((&first, fallbacks)) => (first, fallbacks),
-            None if file == PORTRAIT && store_asset_mtime.is_some() => (file, &[][..]),
+            None if matches!(file, PORTRAIT | "header.jpg") && store_asset_mtime.is_some() => (file, &[][..]),
             None => return None,
         };
         let mut url = format!("{ASSETS}/{id}/{first}{ART_QUERY}{language}");
@@ -3787,6 +3787,38 @@ pub mod art {
             assert!(candidate_urls_with_slot(&format!(
                 "{ASSETS}/{id}/{PORTRAIT}{ART_QUERY}schinese,{GENERATED_PORTRAIT}"
             )).is_none());
+        }
+
+        #[test]
+        fn foreign_only_header_keeps_versioned_default_card_and_slot() {
+            let id = 4_012_052_901;
+            let mut row = CatalogPath { language: "tchinese".into(),
+                path: "tw/header_tchinese.png".into(), double_density: false,
+                store_asset_mtime: Some(99) };
+            replace_catalog(std::iter::once((id, std::slice::from_ref(&row))), || "schinese");
+            let first = header_for_locale(id, "schinese", true);
+            row.store_asset_mtime = Some(100);
+            replace_catalog(std::iter::once((id, std::slice::from_ref(&row))), || "schinese");
+            let second = header_for_locale(id, "schinese", true);
+            row.store_asset_mtime = None;
+            replace_catalog(std::iter::once((id, std::slice::from_ref(&row))), || "schinese");
+            let unversioned = header_for_locale(id, "schinese", true);
+            replace_catalog(std::iter::once((id, &[][..])), || "english");
+
+            for (request, version) in [(first, 99), (second, 100)] {
+                assert_eq!(request,
+                    format!("{ASSETS}/{id}/header.jpg{ART_QUERY}schinese&t={version}"));
+                let (role, urls) = candidate_urls_with_slot(&request).unwrap();
+                assert_eq!(role, "header.jpg");
+                assert_eq!(urls, [
+                    format!("{ASSETS}/{id}/header.jpg?t={version}"),
+                    format!("{CDN}/{id}/header.jpg"),
+                ]);
+            }
+            assert_eq!(candidate_urls(&unversioned).unwrap(), [
+                format!("{ASSETS}/{id}/header.jpg"),
+                format!("{CDN}/{id}/header.jpg"),
+            ]);
         }
 
         #[test]

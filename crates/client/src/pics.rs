@@ -1549,6 +1549,31 @@ mod tests {
     }
 
     #[test]
+    fn artwork_foreign_only_header_preserves_pics_version_for_schinese() {
+        let id = 4_001_770_201;
+        let text = r#""appinfo" { "common" { "name" "Synthetic header" "type" "Game"
+            "store_asset_mtime" "42"
+            "header_image" { "tchinese" "tw/header_tchinese.png" "french" "fr/header_french.jpg" }
+        } }"#;
+        let app = super::parse_localized_app(id, text, "schinese").unwrap();
+        assert_eq!(app.artwork.len(), 2);
+        assert!(app.artwork.iter().all(|p| p.store_asset_mtime == Some(42)
+            && p.language != "schinese" && p.language != "english"));
+        model::art::replace_catalog(std::iter::once((id, app.artwork.as_slice())), || "schinese");
+        let chains = model::art::catalog_paths_by_locale_and_density(id, "header.jpg", "schinese", true);
+        let request = model::art::header_for_locale(id, "schinese", true);
+        model::art::replace_catalog(std::iter::once((id, &[][..])), || "english");
+        assert!(chains.iter().flatten().all(Vec::is_empty));
+        let (slot, urls) = model::art::candidate_urls_with_slot(&request).unwrap();
+        assert_eq!(slot, "header.jpg");
+        assert!(request.ends_with("?aurora_art=schinese&t=42"));
+        assert_eq!(urls, [
+            format!("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{id}/header.jpg?t=42"),
+            format!("https://cdn.akamai.steamstatic.com/steam/apps/{id}/header.jpg"),
+        ]);
+    }
+
+    #[test]
     fn artwork_dense_alias_fills_only_missing_valid_locales() {
         let text = r#""appinfo" { "common" { "name" "Mixed density tables" "type" "Game"
             "library_assets_full" { "library_header" {
