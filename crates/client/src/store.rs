@@ -252,22 +252,38 @@ pub fn load() -> Vec<SavedAccount> {
 }
 
 fn load_with(dir: &Path, backend: &impl SecretBackend) -> Vec<SavedAccount> {
-    let mut list: Vec<SavedAccount> = std::fs::read_to_string(accounts_path(dir))
+    let p = accounts_path(dir);
+    match std::fs::symlink_metadata(&p) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            tracing::warn!("refusing to read symlinked accounts file {}", p.display());
+            return Vec::new();
+        }
+        Ok(_) => {}
+        Err(_) => return Vec::new(),
+    }
+    let mut list: Vec<SavedAccount> = std::fs::read_to_string(&p)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
     // Files from before the credential store held the tokens in plain text:
     // move them out into the OS keyring (or 0600 fallback file if unavailable),
-    // then rewrite accounts.json without them.
+    // then rewrite accounts.json without them only once every secret persisted.
     if list.iter().any(|a| !a.refresh_token.is_empty() || a.guard_data.is_some()) {
+        let mut all_saved = true;
         for a in &mut list {
             if !a.refresh_token.is_empty() || a.guard_data.is_some() {
-                save_secret_with(dir, backend, &a.account_name, &a.refresh_token, a.guard_data.as_deref());
+                if !save_secret_with(dir, backend, &a.account_name, &a.refresh_token, a.guard_data.as_deref()) {
+                    all_saved = false;
+                }
                 a.refresh_token.clear();
                 a.guard_data = None;
             }
         }
-        write_at(dir, &list);
+        if all_saved {
+            write_at(dir, &list);
+        } else {
+            tracing::warn!("deferring accounts.json rewrite because legacy credentials could not be migrated");
+        }
     }
     list
 }
@@ -318,23 +334,31 @@ fn write_at(dir: &Path, list: &[SavedAccount]) {
     }
 }
 
-fn save_secret_with(dir: &Path, backend: &impl SecretBackend, account: &str, refresh_token: &str, guard_data: Option<&str>) {
+fn save_secret_with(dir: &Path, backend: &impl SecretBackend, account: &str, refresh_token: &str, guard_data: Option<&str>) -> bool {
     match backend.save(account, refresh_token, guard_data) {
         Ok(()) => {
             let _ = fallback_store::remove(dir, account);
+            true
         }
-        Err(_) => {
-            if let Err(fe) = fallback_store::set(dir, account, refresh_token, guard_data) {
+        Err(_) => match fallback_store::set(dir, account, refresh_token, guard_data) {
+            Ok(()) => true,
+            Err(fe) => {
                 tracing::error!("could not save fallback credentials for {account}: {fe}");
+                false
             }
-        }
+        },
     }
 }
 
 fn migrate_fallback_with(dir: &Path, backend: &impl SecretBackend) {
     let creds_file = credentials_path(dir);
-    if !creds_file.exists() {
-        return;
+    match std::fs::symlink_metadata(&creds_file) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            tracing::warn!("refusing to migrate symlinked fallback credentials file {}", creds_file.display());
+            return;
+        }
+        Ok(_) => {}
+        Err(_) => return,
     }
     let mut map = fallback_store::load_all(dir);
     if map.is_empty() {
@@ -471,16 +495,26 @@ pub fn upsert(acc: SavedAccount) {
 }
 
 fn upsert_with(dir: &Path, backend: &impl SecretBackend, mut acc: SavedAccount) {
-    if !acc.refresh_token.is_empty() {
-        if acc.guard_data.is_none() {
+    let has_token = !acc.refresh_token.is_empty();
+    let has_guard = acc.guard_data.as_deref().is_some_and(|g| !g.is_empty());
+    if has_token {
+        if !has_guard {
             acc.guard_data = match fallback_store::get(dir, &acc.account_name) {
-                Some(fb) => fb.guard_data,
-                None if backend.available() => backend.load(&acc.account_name).ok().and_then(|(_, guard)| guard),
+                Some(fb) => fb.guard_data.filter(|g| !g.is_empty()),
+                None if backend.available() => backend.load(&acc.account_name).ok().and_then(|(_, guard)| guard).filter(|g| !g.is_empty()),
                 None => None,
             };
         }
         save_secret_with(dir, backend, &acc.account_name, &acc.refresh_token, acc.guard_data.as_deref());
         acc.refresh_token.clear();
+        acc.guard_data = None;
+    } else if has_guard {
+        let existing_token = match fallback_store::get(dir, &acc.account_name) {
+            Some(fb) => fb.refresh_token,
+            None if backend.available() => backend.load(&acc.account_name).ok().and_then(|(tok, _)| tok).unwrap_or_default(),
+            None => String::new(),
+        };
+        save_secret_with(dir, backend, &acc.account_name, &existing_token, acc.guard_data.as_deref());
         acc.guard_data = None;
     }
     let mut list = load_with(dir, backend);
@@ -488,9 +522,11 @@ fn upsert_with(dir: &Path, backend: &impl SecretBackend, mut acc: SavedAccount) 
         if acc.persona_name.is_empty() {
             acc.persona_name = old.persona_name.clone();
         }
-        if acc.avatar_hash.is_none() {
+        if acc.avatar_hash.as_deref().is_none_or(str::is_empty) {
             acc.avatar_hash = old.avatar_hash.clone();
         }
+    } else if acc.avatar_hash.as_deref().is_some_and(str::is_empty) {
+        acc.avatar_hash = None;
     }
     list.retain(|a| !a.account_name.eq_ignore_ascii_case(&acc.account_name));
     list.insert(0, acc);
@@ -671,12 +707,18 @@ mod fallback_store {
     }
 
     pub fn get(dir: &Path, account: &str) -> Option<StoredSecret> {
-        load_all(dir).remove(&account.to_lowercase())
+        let mut map = load_all(dir);
+        let key = account.to_lowercase();
+        map.remove(&key).or_else(|| {
+            let legacy = map.keys().find(|k| k.eq_ignore_ascii_case(account)).cloned()?;
+            map.remove(&legacy)
+        })
     }
 
     pub fn set(dir: &Path, account: &str, refresh_token: &str, guard_data: Option<&str>) -> std::io::Result<()> {
         let mut map = load_all(dir);
         let key = account.to_lowercase();
+        map.retain(|k, _| !k.eq_ignore_ascii_case(account));
         let guard = guard_data.filter(|g| !g.is_empty()).map(str::to_string);
         if refresh_token.is_empty() && guard.is_none() {
             map.remove(&key);
@@ -688,11 +730,18 @@ mod fallback_store {
 
     pub fn remove(dir: &Path, account: &str) -> std::io::Result<()> {
         let p = credentials_path(dir);
-        if !p.exists() {
-            return Ok(());
+        match std::fs::symlink_metadata(&p) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                tracing::warn!("refusing to modify symlinked fallback credentials file {}", p.display());
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(_) => return Ok(()),
         }
         let mut map = load_all(dir);
-        if map.remove(&account.to_lowercase()).is_some() {
+        let before = map.len();
+        map.retain(|k, _| !k.eq_ignore_ascii_case(account));
+        if map.len() != before {
             save_all(dir, &map)?;
         }
         Ok(())
@@ -1030,15 +1079,147 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].account_name, "Bob");
         assert!(credentials_with(&dir, &keyring, "alice").is_none());
-
-        let bob_creds = credentials_with(&dir, &keyring, "bob").unwrap();
-        assert_eq!(bob_creds.refresh_token, "bob-secret-token");
-        assert_eq!(bob_creds.guard_data.as_deref(), Some("bob-guard"));
+        assert_eq!(keyring.load("alice").unwrap(), (None, None));
         assert!(fallback_store::get(&dir, "alice").is_none());
+
+        // Fallback entry takes precedence while present, and Bob's keyring entry stays untouched too.
+        let bob_fb_creds = credentials_with(&dir, &keyring, "bob").unwrap();
+        assert_eq!(bob_fb_creds.refresh_token, "bob-fallback");
+        assert_eq!(bob_fb_creds.guard_data.as_deref(), Some("bob-fb-guard"));
         assert_eq!(
-            fallback_store::get(&dir, "bob").map(|s| s.refresh_token),
-            Some("bob-fallback".into())
+            fallback_store::get(&dir, "bob").map(|s| (s.refresh_token, s.guard_data)),
+            Some(("bob-fallback".into(), Some("bob-fb-guard".into())))
         );
+        assert_eq!(
+            keyring.load("bob").unwrap(),
+            (Some("bob-secret-token".into()), Some("bob-guard".into()))
+        );
+
+        // Removing Bob's fallback file reveals Bob's intact keyring credentials via credentials_with.
+        fallback_store::remove(&dir, "bob").unwrap();
+        let bob_kr_creds = credentials_with(&dir, &keyring, "bob").unwrap();
+        assert_eq!(bob_kr_creds.refresh_token, "bob-secret-token");
+        assert_eq!(bob_kr_creds.guard_data.as_deref(), Some("bob-guard"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_preserves_existing_guard_avatar_and_token_on_empty_or_guard_only_updates() {
+        let dir = temp_store_dir("upsert-preserve");
+        let keyring = MockKeyring::available();
+
+        upsert_with(&dir, &keyring, sample_account("Alice", "tok-1", Some("guard-1")));
+
+        // Empty-string guard_data and avatar_hash must not wipe previously saved values.
+        let mut empty_updates = sample_account("Alice", "tok-2", Some(""));
+        empty_updates.avatar_hash = Some(String::new());
+        empty_updates.persona_name.clear();
+        upsert_with(&dir, &keyring, empty_updates);
+
+        let after_empty = credentials_with(&dir, &keyring, "alice").unwrap();
+        assert_eq!(after_empty.refresh_token, "tok-2");
+        assert_eq!(after_empty.guard_data.as_deref(), Some("guard-1"));
+        assert_eq!(after_empty.avatar_hash.as_deref(), Some("deadbeef"));
+        assert_eq!(after_empty.persona_name, "Alice");
+
+        // Guard-only upsert (empty refresh_token, non-empty guard_data) updates guard without losing token.
+        let guard_only = sample_account("Alice", "", Some("guard-2"));
+        upsert_with(&dir, &keyring, guard_only);
+        let after_guard = credentials_with(&dir, &keyring, "alice").unwrap();
+        assert_eq!(after_guard.refresh_token, "tok-2");
+        assert_eq!(after_guard.guard_data.as_deref(), Some("guard-2"));
+
+        // New account with empty avatar_hash normalizes to None instead of Some("").
+        let mut bob = sample_account("Bob", "bob-tok", None);
+        bob.avatar_hash = Some(String::new());
+        upsert_with(&dir, &keyring, bob);
+        assert_eq!(find_with(&dir, &keyring, "bob").unwrap().avatar_hash, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_migration_does_not_discard_accounts_tokens_when_both_stores_fail() {
+        let dir = temp_store_dir("legacy-migration-safe");
+        let legacy_json = r#"[{
+            "account_name": "SafeUser",
+            "steam_id": 76561198000000099,
+            "persona_name": "Safe",
+            "avatar_hash": null,
+            "refresh_token": "legacy-must-survive",
+            "guard_data": "legacy-guard-survive"
+        }]"#;
+        write_private(&accounts_path(&dir), legacy_json.as_bytes()).unwrap();
+        // Occupy credentials.json with a directory so fallback_store::set cannot rename over it.
+        std::fs::create_dir(credentials_path(&dir)).unwrap();
+        let no_keyring = MockKeyring::unavailable();
+
+        let in_mem = load_with(&dir, &no_keyring);
+        assert_eq!(in_mem.len(), 1);
+        // Returned in-memory list still omits secrets.
+        assert!(in_mem[0].refresh_token.is_empty());
+        assert!(in_mem[0].guard_data.is_none());
+        // Disk accounts.json was NOT stripped while both stores failed!
+        let still_on_disk = std::fs::read_to_string(accounts_path(&dir)).unwrap();
+        assert!(still_on_disk.contains("legacy-must-survive"));
+
+        // Once the obstacle clears, migration succeeds and strips accounts.json cleanly.
+        std::fs::remove_dir(credentials_path(&dir)).unwrap();
+        let migrated = load_with(&dir, &no_keyring);
+        assert_eq!(migrated.len(), 1);
+        assert!(!std::fs::read_to_string(accounts_path(&dir)).unwrap().contains("legacy-must-survive"));
+        let creds = credentials_with(&dir, &no_keyring, "safeuser").unwrap();
+        assert_eq!(creds.refresh_token, "legacy-must-survive");
+        assert_eq!(creds.guard_data.as_deref(), Some("legacy-guard-survive"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_store_handles_mixed_case_legacy_keys_and_canonicalizes_updates() {
+        let dir = temp_store_dir("fallback-mixed-case");
+        let mixed = r#"{"Alice":{"refresh_token":"old-tok","guard_data":"old-guard"},"Bob":{"refresh_token":"bob-tok"}}"#;
+        write_private(&credentials_path(&dir), mixed.as_bytes()).unwrap();
+
+        let loaded = fallback_store::get(&dir, "alice").unwrap();
+        assert_eq!(loaded.refresh_token, "old-tok");
+        assert_eq!(loaded.guard_data.as_deref(), Some("old-guard"));
+
+        // Updating under any casing replaces the legacy mixed-case key with canonical lowercase.
+        fallback_store::set(&dir, "ALICE", "new-tok", Some("new-guard")).unwrap();
+        let map = fallback_store::load_all(&dir);
+        assert!(!map.contains_key("Alice"));
+        assert_eq!(map.get("alice").unwrap().refresh_token, "new-tok");
+        assert_eq!(map.get("Bob").unwrap().refresh_token, "bob-tok");
+
+        // Removing Bob under lowercase removes the legacy mixed-case "Bob" key too.
+        fallback_store::remove(&dir, "bob").unwrap();
+        let map2 = fallback_store::load_all(&dir);
+        assert_eq!(map2.len(), 1);
+        assert!(map2.contains_key("alice"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_and_fallback_migration_refuse_symlinked_files() {
+        let dir = temp_store_dir("symlink-guard");
+        let outside = dir.join("outside.json");
+        std::fs::write(&outside, r#"[{"account_name":"Evil","steam_id":1}]"#).unwrap();
+        std::os::unix::fs::symlink(&outside, accounts_path(&dir)).unwrap();
+        let keyring = MockKeyring::available();
+
+        assert!(load_with(&dir, &keyring).is_empty());
+
+        let outside_creds = dir.join("outside-creds.json");
+        std::fs::write(&outside_creds, r#"{"alice":{"refresh_token":"leak"}}"#).unwrap();
+        std::os::unix::fs::symlink(&outside_creds, credentials_path(&dir)).unwrap();
+        migrate_fallback_with(&dir, &keyring);
+        fallback_store::remove(&dir, "alice").unwrap();
+        assert!(credentials_path(&dir).symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(keyring.entries.lock().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

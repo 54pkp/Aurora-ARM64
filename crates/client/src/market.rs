@@ -292,7 +292,7 @@ pub async fn inventory_apps(web: Option<&Web>, steam_id: SteamId) -> (Result<Vec
 }
 
 pub(crate) async fn inventory_apps_with_wallet(web: Option<&Web>, steam_id: SteamId) -> (Result<Vec<model::InventoryApp>, String>, Option<(i32, model::fees::Rules)>) {
-    let url = format!("{COMMUNITY}/profiles/{steam_id}/inventory/");
+    let url = profile_inventory_url(steam_id);
     let client = web.map(|w| w.http.clone()).unwrap_or_else(crate::http);
     let body = community_page(&client, &url, true, None).await;
     match body {
@@ -313,7 +313,7 @@ async fn community_page(
         }
         let attempt = match http.get(url).send().await {
             Ok(r) => {
-                let login_redirect = r.url().path().split('/').any(|part| part == "login");
+                let login_redirect = r.url().path().split('/').any(|part| part.eq_ignore_ascii_case("login"));
                 if let Some(page) = quote.as_deref_mut() {
                     page.evidence.http[request_slot] = Some(WalletHttpEvidence::Response {
                         http_status: r.status().as_u16(),
@@ -382,6 +382,7 @@ type WalletRates = Result<(i32, model::fees::Rules), WalletFeeReject>;
 enum WalletFeeReject {
     ListingPageUnavailable,
     MarketHomeUnavailable,
+    InventoryUnavailable,
     WalletAssignmentUnavailable,
     FeesDisabled,
     InvalidFeeFlag,
@@ -406,6 +407,7 @@ impl WalletFeeReject {
         match self {
             Self::ListingPageUnavailable => "listing.page_unavailable",
             Self::MarketHomeUnavailable => "market_home.page_unavailable",
+            Self::InventoryUnavailable => "inventory.page_unavailable",
             Self::WalletAssignmentUnavailable => "wallet.assignment_unavailable",
             Self::FeesDisabled => "wallet.fees_disabled",
             Self::InvalidFeeFlag => "wallet.fee_flag_invalid",
@@ -433,13 +435,20 @@ fn wallet_rates(body: &str) -> Option<(i32, model::fees::Rules)> {
 
 fn checked_wallet_rates(body: &str) -> WalletRates {
     let v = wallet_assignment(body).map_err(|_| WalletFeeReject::WalletAssignmentUnavailable)?;
+    let rates = validate_wallet_rates(&v);
     // Non-quote callers retain their independent shape event. Quote shape is
     // recorded only in the scoped aggregate, never attributed to inventory.
-    tracing::debug!(currency_type = wallet_field_type(v.get("wallet_currency")),
+    tracing::debug!(
+        fee_type = wallet_field_type(v.get("wallet_fee")),
+        currency_type = wallet_field_type(v.get("wallet_currency")),
         minimum_type = wallet_field_type(v.get("wallet_fee_minimum")),
         base_type = wallet_field_type(v.get("wallet_fee_base")),
-        percent_type = wallet_field_type(v.get("wallet_fee_percent")), "market wallet evidence shape");
-    validate_wallet_rates(&v)
+        percent_type = wallet_field_type(v.get("wallet_fee_percent")),
+        publisher_default_type = wallet_field_type(v.get("wallet_publisher_fee_percent_default")),
+        validation_code = rates.as_ref().map_or_else(|reject| reject.code(), |_| "wallet.validated"),
+        "market wallet evidence shape"
+    );
+    rates
 }
 
 // Diagnostic only: the deepest failed check on a scanned candidate, unless
@@ -542,7 +551,7 @@ fn script_wallet_assignment(body: &str) -> Result<Value, WalletExtractStage> {
         let mut stream = serde_json::Deserializer::from_str(rhs).into_iter::<Value>();
         let value = stream.next().and_then(Result::ok).ok_or(InvalidJson)?;
         let tail = rhs[stream.byte_offset()..].trim_start();
-        if !(tail.is_empty() || tail.starts_with(';')) { return Err(TailBoundary); }
+        if !(tail.is_empty() || tail.starts_with([';', '}'])) { return Err(TailBoundary); }
         return Ok(value);
     }
     Err(stage)
@@ -661,10 +670,15 @@ pub fn listing_url(app: AppId, hash_name: &str) -> String {
     format!("{COMMUNITY}/market/listings/{app}/{}", encode(hash_name))
 }
 
-#[derive(Clone, Copy)]
+fn profile_inventory_url(steam_id: SteamId) -> String {
+    format!("{COMMUNITY}/profiles/{steam_id}/inventory/")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WalletQuoteSource {
     Listing,
     MarketHome,
+    Inventory,
 }
 
 impl WalletQuoteSource {
@@ -672,6 +686,7 @@ impl WalletQuoteSource {
         match self {
             Self::Listing => "listing",
             Self::MarketHome => "market_home",
+            Self::Inventory => "inventory",
         }
     }
 }
@@ -1083,17 +1098,38 @@ struct WalletQuotePage {
     evidence: WalletPageEvidence,
 }
 
+fn is_profile_inventory_path(path: &str) -> bool {
+    path.strip_prefix("/profiles/")
+        .and_then(|rest| rest.strip_suffix("/inventory/"))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_vanity_inventory_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/id/") else { return false };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let Some(vanity) = rest.strip_suffix("/inventory") else { return false };
+    !vanity.is_empty()
+        && !vanity.contains('/')
+        && !vanity.eq_ignore_ascii_case("login")
+        && check_segment(vanity).is_ok()
+}
+
 impl WalletQuotePage {
     fn new(attempt: u64) -> Self {
         Self { attempt, evidence: WalletPageEvidence::default() }
     }
 
     // A successful Community response alone does not prove it came from the
-    // requested listing or home page. Keep this check quote-local, before
-    // either wallet or listing-book extraction from the response body.
+    // requested listing, home, or authenticated inventory page. Keep this check
+    // quote-local, before either wallet or listing-book extraction from the body.
     fn require_expected_endpoint(&mut self, requested: &str, received: &reqwest::Url) -> Result<(), String> {
-        let path_matches = requested.strip_prefix(COMMUNITY).is_some_and(|path|
-            received.path() == path || (path == "/market/" && received.path() == "/market"));
+        let path_matches = requested.strip_prefix(COMMUNITY).is_some_and(|path| {
+            received.path() == path
+                || (path == "/market/" && received.path() == "/market")
+                || (is_profile_inventory_path(path)
+                    && (received.path() == path.trim_end_matches('/')
+                        || is_vanity_inventory_path(received.path())))
+        });
         if received.scheme() == "https" && received.host_str() == Some("steamcommunity.com")
             && received.port().is_none() && received.username().is_empty() && received.password().is_none()
             && received.query().is_none() && received.fragment().is_none() && path_matches
@@ -1124,6 +1160,16 @@ impl WalletQuotePage {
         Some(rates)
     }
 
+    fn verified_absence(&self) -> bool {
+        self.evidence.extraction == Some(WalletExtractStage::NoCandidate)
+            && self.evidence.html_structure.as_ref().is_some_and(|scan| {
+                scan.scan_complete
+                    && !scan.limit_reached
+                    && scan.legacy_candidates == 0
+                    && matches!(scan.shape, WalletProbeShape::NoKnownObject | WalletProbeShape::OnlyReferenceOrInert)
+            })
+    }
+
     fn observed_for(&self, attempt: u64) -> Option<&WalletPageEvidence> {
         (self.attempt == attempt && self.evidence.http[0].is_some()).then_some(&self.evidence)
     }
@@ -1134,6 +1180,7 @@ struct WalletQuoteTrace {
     authenticated: bool,
     listing: WalletQuotePage,
     market_home: WalletQuotePage,
+    inventory: WalletQuotePage,
 }
 
 impl WalletQuoteTrace {
@@ -1145,6 +1192,7 @@ impl WalletQuoteTrace {
             attempt, authenticated,
             listing: WalletQuotePage::new(attempt),
             market_home: WalletQuotePage::new(attempt),
+            inventory: WalletQuotePage::new(attempt),
         }
     }
 
@@ -1156,11 +1204,20 @@ impl WalletQuoteTrace {
             return Some(Err(WalletFeeReject::Unauthenticated));
         }
         self.listing.read_rates(body).or_else(|| {
-            let scanned_absence = self.listing.evidence.html_structure.as_ref().is_some_and(|scan| {
-                scan.scan_complete && !scan.limit_reached && scan.legacy_candidates == 0
-                    && matches!(scan.shape, WalletProbeShape::NoKnownObject | WalletProbeShape::OnlyReferenceOrInert)
-            });
-            (!scanned_absence).then_some(Err(WalletFeeReject::WalletAssignmentUnavailable))
+            (!self.listing.verified_absence()).then_some(Err(WalletFeeReject::WalletAssignmentUnavailable))
+        })
+    }
+
+    // Called only after a successful, endpoint-checked Market Home response.
+    // None permits the same authenticated user's own Community inventory page;
+    // an extracted wallet (valid or rejected) or incomplete/ambiguous scan is
+    // authoritative and must not be replaced by another page's wallet.
+    fn market_home_rates(&mut self, body: &str) -> Option<WalletRates> {
+        if !self.authenticated {
+            return Some(Err(WalletFeeReject::Unauthenticated));
+        }
+        self.market_home.read_rates(body).or_else(|| {
+            (!self.market_home.verified_absence()).then_some(Err(WalletFeeReject::WalletAssignmentUnavailable))
         })
     }
 
@@ -1176,6 +1233,7 @@ impl WalletQuoteTrace {
         tracing::debug!(authenticated = self.authenticated, source = source.code(),
             listing = ?self.listing.observed_for(self.attempt),
             market_home = ?self.market_home.observed_for(self.attempt),
+            inventory = ?self.inventory.observed_for(self.attempt),
             currency_match, reason_code, "{message}");
         rules.ok()
     }
@@ -1190,22 +1248,76 @@ struct Page {
     history: Option<Value>,
 }
 
-async fn listing_page(http: &reqwest::Client, app: AppId, hash_name: &str, quote: &mut WalletQuoteTrace) -> Page {
+trait QuotePageFetcher {
+    async fn fetch(&mut self, source: WalletQuoteSource, page: &mut WalletQuotePage) -> Result<String, String>;
+}
+
+struct CommunityQuoteFetcher<'a> {
+    http: &'a reqwest::Client,
+    me: SteamId,
+}
+
+impl QuotePageFetcher for CommunityQuoteFetcher<'_> {
+    async fn fetch(&mut self, source: WalletQuoteSource, page: &mut WalletQuotePage) -> Result<String, String> {
+        let url = match source {
+            WalletQuoteSource::MarketHome => format!("{COMMUNITY}/market/"),
+            WalletQuoteSource::Inventory => profile_inventory_url(self.me),
+            WalletQuoteSource::Listing => unreachable!("listing page already fetched"),
+        };
+        community_page(self.http, &url, false, Some(page)).await
+    }
+}
+
+async fn resolve_quote_wallet<F: QuotePageFetcher>(
+    quote: &mut WalletQuoteTrace,
+    listing_body: &str,
+    me: Option<SteamId>,
+    fetcher: &mut F,
+) -> (WalletQuoteSource, WalletRates) {
+    use WalletQuoteSource::*;
+    if let Some(rates) = quote.listing_rates(listing_body) {
+        // A wallet or ambiguous listing is authoritative even on rejection.
+        return (Listing, rates);
+    }
+    // Only the authenticated wallet can supply fee rules; never synthesize them.
+    match fetcher.fetch(MarketHome, &mut quote.market_home).await {
+        Ok(home_body) => {
+            if let Some(rates) = quote.market_home_rates(&home_body) {
+                (MarketHome, rates)
+            } else if me.is_some_and(|id| id != 0) {
+                // Steam's React SSR market pages (/market/listings/* and /market/) omit
+                // g_rgWalletInfo completely. Only after BOTH pages prove verified benign
+                // absence, read the same authenticated user's own Community inventory
+                // page with the exact same Web session.
+                let rates = match fetcher.fetch(Inventory, &mut quote.inventory).await {
+                    Ok(inv_body) => quote
+                        .inventory
+                        .read_rates(&inv_body)
+                        .unwrap_or(Err(WalletFeeReject::WalletAssignmentUnavailable)),
+                    Err(_) => Err(WalletFeeReject::InventoryUnavailable),
+                };
+                (Inventory, rates)
+            } else {
+                (MarketHome, Err(WalletFeeReject::Unauthenticated))
+            }
+        }
+        Err(_) => (MarketHome, Err(WalletFeeReject::MarketHomeUnavailable)),
+    }
+}
+
+async fn listing_page(
+    http: &reqwest::Client,
+    app: AppId,
+    hash_name: &str,
+    me: Option<SteamId>,
+    quote: &mut WalletQuoteTrace,
+) -> Page {
     use WalletQuoteSource::*;
     let Ok(body) = community_page(http, &listing_url(app, hash_name), true, Some(&mut quote.listing)).await else {
         return Page { name_id: None, rules: Err(WalletFeeReject::ListingPageUnavailable), rules_from: Listing, book: None, history: None };
     };
-    let (rules_from, rules) = if let Some(rates) = quote.listing_rates(&body) {
-        // A wallet or ambiguous listing is authoritative even on rejection.
-        (Listing, rates)
-    } else {
-        // Only the authenticated wallet can supply fee rules; never synthesize them.
-        let rates = match community_page(http, &format!("{COMMUNITY}/market/"), false, Some(&mut quote.market_home)).await {
-            Ok(body) => quote.market_home.read_rates(&body).unwrap_or(Err(WalletFeeReject::WalletAssignmentUnavailable)),
-            Err(_) => Err(WalletFeeReject::MarketHomeUnavailable),
-        };
-        (MarketHome, rates)
-    };
+    let mut fetcher = CommunityQuoteFetcher { http, me: me.unwrap_or(0) };
+    let (rules_from, rules) = resolve_quote_wallet(quote, &body, me, &mut fetcher).await;
     Page {
         // Older market pages load the order book with a separate request.
         name_id: body.find("Market_LoadOrderSpread(").and_then(|at| {
@@ -1237,9 +1349,13 @@ fn embedded(body: &str, marker: &str) -> Option<Value> {
         if c == '\\' {
             match chars.next()? {
                 'n' => text.push('\n'),
+                'r' => text.push('\r'),
                 't' => text.push('\t'),
                 'u' => {
                     let hex: String = chars.by_ref().take(4).collect();
+                    if hex.len() != 4 {
+                        return None;
+                    }
                     text.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?).unwrap_or('?'));
                 }
                 other => text.push(other),
@@ -1259,9 +1375,9 @@ fn ladder(v: Option<&Value>) -> Vec<(u64, u64)> {
     nums.chunks(2).filter(|c| c.len() == 2).map(|c| (c[0], c[1])).collect()
 }
 
-// The ordered listing/home lookup already validated fees against this quote's
-// currency. Failure to load the optional order book must not discard a real
-// price overview and those fees (nor invent an order-book price).
+// The ordered listing/home/inventory lookup already validated fees against this
+// quote's currency. Failure to load the optional order book must not discard a
+// real price overview and those fees (nor invent an order-book price).
 fn optional_histogram<T, E>(quote: &model::MarketPrice, result: Result<T, E>) -> Result<Option<T>, E> {
     match result {
         Ok(response) => Ok(Some(response)),
@@ -1269,6 +1385,38 @@ fn optional_histogram<T, E>(quote: &model::MarketPrice, result: Result<T, E>) ->
             && quote.lowest.as_deref().is_some_and(|price| !price.trim().is_empty()) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn apply_price_overview(out: &mut model::MarketPrice, v: &Value, currency: i32) {
+    if matches_request(v, currency) && is_json_success(v.get("success")) {
+        out.lowest = v
+            .get("lowest_price")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from);
+        out.median = v
+            .get("median_price")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from);
+        out.volume = v.get("volume").and_then(num);
+    }
+}
+
+fn quote_country(country: &str, currency: i32) -> String {
+    let trimmed = country.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_uppercase()
+    } else {
+        model::currency_country(currency).unwrap_or("US").to_uppercase()
+    }
+}
+
+fn has_market_activity(out: &model::MarketPrice) -> bool {
+    out.lowest.is_some()
+        || out.lowest_sell.is_some()
+        || out.highest_buy.is_some()
+        || out.volume.is_some()
 }
 
 pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32, country: &str, full: bool) -> Result<model::MarketPrice, String> {
@@ -1288,23 +1436,20 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
         return Err("Steam is limiting price requests. Try again in a minute.".into());
     }
     let v: Value = r.json().await.unwrap_or(Value::Null);
-    if matches_request(&v, currency) && v.get("success").and_then(|s| s.as_bool()) == Some(true) {
-        out.lowest = v.get("lowest_price").and_then(|s| s.as_str()).map(String::from);
-        out.median = v.get("median_price").and_then(|s| s.as_str()).map(String::from);
-        out.volume = v.get("volume").and_then(num);
-    }
+    apply_price_overview(&mut out, &v, currency);
     if !full {
         return Ok(out);
     }
-    let authenticated = web.is_some_and(|w| w.me != 0);
+    let me = web.map(|w| w.me).filter(|&id| id != 0);
+    let authenticated = me.is_some();
     let mut quote = WalletQuoteTrace::new(authenticated);
-    let page = listing_page(http, app, hash_name, &mut quote).await;
+    let page = listing_page(http, app, hash_name, me, &mut quote).await;
     out.fee_rules = quote.finish(page.rules_from, page.rules, currency);
     if let Some(book) = &page.book {
         // The embedded page was fetched without a currency parameter.
         if book.get("eCurrency").and_then(market_currency_tag) == Some(currency) && matches_request(book, currency) {
-            out.highest_buy = book.get("amtMaxBuyOrder").and_then(num);
-            out.lowest_sell = book.get("amtMinSellOrder").and_then(num);
+            out.highest_buy = book.get("amtMaxBuyOrder").and_then(num).filter(|&v| v > 0);
+            out.lowest_sell = book.get("amtMinSellOrder").and_then(num).filter(|&v| v > 0);
             out.buy_count = book.get("cBuyOrders").and_then(num);
             out.sell_count = book.get("cSellOrders").and_then(num);
             out.buy_ladder = ladder(book.get("rgCompactBuyOrders")).into_iter().take(8).collect();
@@ -1329,7 +1474,7 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
             let response = http
                 .get(format!("{COMMUNITY}/market/itemordershistogram"))
                 .query(&[
-                    ("country", country.to_uppercase()),
+                    ("country", quote_country(country, currency)),
                     ("language", "english".into()),
                     ("currency", currency.to_string()),
                     ("item_nameid", id.to_string()),
@@ -1345,14 +1490,14 @@ pub async fn price(web: Option<&Web>, app: AppId, hash_name: &str, currency: i32
                 }
             };
             if matches_request(&h, currency) {
-                out.highest_buy = h.get("highest_buy_order").and_then(num);
-                out.lowest_sell = h.get("lowest_sell_order").and_then(num);
+                out.highest_buy = h.get("highest_buy_order").and_then(num).filter(|&v| v > 0);
+                out.lowest_sell = h.get("lowest_sell_order").and_then(num).filter(|&v| v > 0);
                 out.buy_count = h.get("buy_order_count").and_then(num);
                 out.sell_count = h.get("sell_order_count").and_then(num);
             }
         }
     }
-    if out.lowest.is_none() && out.lowest_sell.is_none() && out.volume.is_none() {
+    if !has_market_activity(&out) {
         return Err("Nobody is selling this item right now".into());
     }
     Ok(out)
@@ -3734,6 +3879,387 @@ var g_strInventoryLoadURL = "x";</script>"#;
         let below_min = super::preview_seller_fees(2, model::fees::DEFAULT_GAME, &rules);
         assert_eq!(below_min.you_receive, 0);
         assert_eq!(below_min.total_fee, 0);
+    }
+
+    #[tokio::test]
+    async fn n0708_ssr_no_known_object_recovers_authenticated_inventory_wallet_with_redacted_trace() {
+        use std::{fmt, sync::{Arc, Mutex}};
+        use tracing::{Event, Metadata, Subscriber, field::{Field, Visit}, span::{Attributes, Id, Record}};
+        use super::{WalletHttpEvidence::Response, WalletQuoteSource::*, WalletQuoteTrace};
+
+        struct TraceSink(Arc<Mutex<Vec<String>>>);
+        struct Line(String);
+        impl Visit for Line {
+            fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+                use fmt::Write;
+                write!(self.0, "{}={value:?};", field.name()).unwrap();
+            }
+        }
+        impl Subscriber for TraceSink {
+            fn enabled(&self, _: &Metadata<'_>) -> bool { true }
+            fn new_span(&self, _: &Attributes<'_>) -> Id { Id::from_u64(1) }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut line = Line(String::new());
+                event.record(&mut line);
+                self.0.lock().unwrap().push(line.0);
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        // Exact QA-AGY002 / QA-DSH104 live Steam React SSR signature:
+        // listing (10 scripts) and market_home (9 scripts) both omit g_rgWalletInfo completely.
+        let ssr_listing = format!(
+            "<!DOCTYPE html><html><head>{}</head><body><div id=\"root\"></div></body></html>",
+            "<script>window.__ssr_chunk = 1;</script>".repeat(10)
+        );
+        let ssr_home = format!(
+            "<!DOCTYPE html><html><head>{}</head><body><div id=\"root\"></div></body></html>",
+            "<script>window.__market_ssr = 1;</script>".repeat(9)
+        );
+        // Live /profiles/{me}/inventory/ shape observed in QA-AGY002 & QA-DSH104:
+        // currency=number(23), minimum/base/percent/publisher_default=string.
+        let inventory_html = concat!(
+            "<!DOCTYPE html><html><body><script>",
+            "var g_rgWalletInfo = {",
+            "\"wallet_currency\":23,",
+            "\"wallet_fee\":\"1\",",
+            "\"wallet_fee_minimum\":\"1\",",
+            "\"wallet_fee_base\":\"0\",",
+            "\"wallet_fee_percent\":\"0.05\",",
+            "\"wallet_publisher_fee_percent_default\":\"0.10\",",
+            "\"wallet_balance\":\"999999-PRIVATE-BAL\",",
+            "\"private_cookie\":\"COOKIE-SECRET-TOKEN\"",
+            "};",
+            "</script></body></html>"
+        );
+
+        struct MockFetcher<F>(F);
+        impl<F> super::QuotePageFetcher for MockFetcher<F>
+        where
+            F: FnMut(super::WalletQuoteSource, &mut super::WalletQuotePage) -> Result<String, String>,
+        {
+            async fn fetch(&mut self, source: super::WalletQuoteSource, page: &mut super::WalletQuotePage) -> Result<String, String> {
+                (self.0)(source, page)
+            }
+        }
+
+        let http_ok = Some(Response { http_status: 200, login_redirect: false });
+        let mut quote = WalletQuoteTrace::new(true);
+        quote.listing.evidence.http[0] = http_ok;
+        let mut visited = Vec::new();
+        let mut fetcher = MockFetcher(|src, page: &mut super::WalletQuotePage| {
+            visited.push(src);
+            page.evidence.http[0] = http_ok;
+            Ok(match src {
+                MarketHome => ssr_home.clone(),
+                Inventory => inventory_html.to_string(),
+                Listing => unreachable!(),
+            })
+        });
+        let (source, rates) = super::resolve_quote_wallet(
+            &mut quote,
+            &ssr_listing,
+            Some(76561198000000042),
+            &mut fetcher,
+        )
+        .await;
+
+        assert_eq!(visited, vec![MarketHome, Inventory]);
+        assert_eq!(source, Inventory);
+        assert_eq!(quote.listing.evidence.html_structure.as_ref().map(|s| s.script_tags), Some(10));
+        assert_eq!(quote.market_home.evidence.html_structure.as_ref().map(|s| s.script_tags), Some(9));
+        assert_eq!(quote.inventory.evidence.validation_code, Some("wallet.validated"));
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let rules = tracing::subscriber::with_default(TraceSink(events.clone()), || {
+            quote.finish(source, rates, 23)
+        })
+        .expect("verified inventory wallet must supply CNY fee rules");
+        assert_eq!(rules, model::fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default: 0.10 });
+
+        // Read-only seller fee confirmation preview matches Steam CNY breakdown with zero writes.
+        let preview = super::checked_seller_fee_preview(115, Some(23), None, Some(&rules)).unwrap();
+        assert_eq!(
+            preview,
+            super::SellerFeePreview {
+                buyer_pays: 115,
+                you_receive: 100,
+                steam_fee: 5,
+                game_fee: 10,
+                total_fee: 15,
+            }
+        );
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let log = &events[0];
+        assert!(log.contains("source=\"inventory\""));
+        assert!(log.contains("currency_match=Some(true)") || log.contains("currency_match=true"));
+        assert!(log.contains("reason_code=\"quote.accepted\""));
+        assert!(log.contains("inventory=Some(page"));
+        assert!(log.contains("validation_code: \"wallet.validated\""));
+        for secret in [
+            "76561198000000042",
+            "999999-PRIVATE-BAL",
+            "COOKIE-SECRET-TOKEN",
+            "g_rgWalletInfo",
+            "__ssr_chunk",
+        ] {
+            assert!(!log.contains(secret), "redaction violated for {secret}: {log}");
+        }
+    }
+
+    #[tokio::test]
+    async fn n0708_inventory_fallback_is_strictly_gated_and_fails_closed() {
+        use super::{WalletFeeReject::*, WalletQuotePage, WalletQuoteSource, WalletQuoteSource::*, WalletQuoteTrace};
+        struct MockFetcher<F>(F);
+        impl<F> super::QuotePageFetcher for MockFetcher<F>
+        where
+            F: FnMut(WalletQuoteSource, &mut WalletQuotePage) -> Result<String, String>,
+        {
+            async fn fetch(&mut self, source: WalletQuoteSource, page: &mut WalletQuotePage) -> Result<String, String> {
+                (self.0)(source, page)
+            }
+        }
+        fn mock_fetcher<F: FnMut(WalletQuoteSource, &mut WalletQuotePage) -> Result<String, String>>(f: F) -> MockFetcher<F> {
+            MockFetcher(f)
+        }
+        let benign = "<p>ordinary react ssr page</p><script>const x = 1;</script>";
+        let valid_cny = format!("<script>var g_rgWalletInfo = {};</script>", w42d_wallet_fixture());
+
+        // 1. Authoritative listing wallet rejection or ambiguity must NOT touch market_home or inventory.
+        let mut disabled_wallet = w42d_wallet_fixture();
+        disabled_wallet["wallet_fee"] = serde_json::json!(false);
+        let disabled_html = format!("<script>var g_rgWalletInfo = {disabled_wallet};</script>");
+        for (listing_body, expected_err) in [
+            (disabled_html.as_str(), FeesDisabled),
+            ("<script>var g_rgWalletInfo = {bad};</script>", WalletAssignmentUnavailable),
+            ("<SCRIPT>const truncated = 1;", WalletAssignmentUnavailable),
+        ] {
+            let mut quote = WalletQuoteTrace::new(true);
+            let mut called = 0usize;
+            let mut fetcher = mock_fetcher(|_, _| {
+                called += 1;
+                Ok(valid_cny.clone())
+            });
+            let (src, res) = super::resolve_quote_wallet(&mut quote, listing_body, Some(42), &mut fetcher).await;
+            assert_eq!((src, res.err(), called), (Listing, Some(expected_err), 0));
+        }
+
+        // 2. Authoritative or ambiguous Market Home must NOT fall back to inventory.
+        let unrecognized_home = format!(
+            r#"<script type="application/json">{{"nested":{}}}</script>"#,
+            w42d_wallet_fixture()
+        );
+        let oversized_home = format!("<p>{}</p>", "x".repeat(super::WALLET_PROBE_BODY_LIMIT));
+        for (home_body, expected_err) in [
+            (disabled_html.as_str(), FeesDisabled),
+            ("<script>var g_rgWalletInfo = {bad};</script>", WalletAssignmentUnavailable),
+            ("<SCRIPT>const incomplete = true;", WalletAssignmentUnavailable),
+            (unrecognized_home.as_str(), WalletAssignmentUnavailable),
+            (oversized_home.as_str(), WalletAssignmentUnavailable),
+        ] {
+            let mut quote = WalletQuoteTrace::new(true);
+            let mut visited = Vec::new();
+            let mut fetcher = mock_fetcher(|s, _| {
+                visited.push(s);
+                Ok(home_body.to_string())
+            });
+            let (src, res) = super::resolve_quote_wallet(&mut quote, benign, Some(42), &mut fetcher).await;
+            assert_eq!(visited, vec![MarketHome]);
+            assert_eq!((src, res.err()), (MarketHome, Some(expected_err)));
+        }
+
+        // 3. Market Home transport/HTTP failure must NOT fall back to inventory.
+        {
+            let mut quote = WalletQuoteTrace::new(true);
+            let mut visited = Vec::new();
+            let mut fetcher = mock_fetcher(|s, _| {
+                visited.push(s);
+                Err("Steam answered 503".into())
+            });
+            let (src, res) = super::resolve_quote_wallet(&mut quote, benign, Some(42), &mut fetcher).await;
+            assert_eq!(visited, vec![MarketHome]);
+            assert_eq!((src, res.err()), (MarketHome, Some(MarketHomeUnavailable)));
+        }
+
+        // 4. Unauthenticated session or missing SteamID must NEVER touch inventory.
+        {
+            let mut quote = WalletQuoteTrace::new(false);
+            let mut visited = Vec::new();
+            let mut fetcher = mock_fetcher(|s, _| {
+                visited.push(s);
+                Ok(valid_cny.clone())
+            });
+            let (src, res) = super::resolve_quote_wallet(&mut quote, benign, None, &mut fetcher).await;
+            assert!(visited.is_empty());
+            assert_eq!((src, res.err()), (Listing, Some(Unauthenticated)));
+        }
+        {
+            let mut quote = WalletQuoteTrace::new(true);
+            let mut visited = Vec::new();
+            let mut fetcher = mock_fetcher(|s, _| {
+                visited.push(s);
+                Ok(benign.to_string())
+            });
+            let (src, res) = super::resolve_quote_wallet(&mut quote, benign, None, &mut fetcher).await;
+            assert_eq!(visited, vec![MarketHome]);
+            assert_eq!((src, res.err()), (MarketHome, Some(Unauthenticated)));
+        }
+
+        // 5. Inventory HTTP error, absence, or currency mismatch all fail closed.
+        {
+            let mut quote = WalletQuoteTrace::new(true);
+            let mut fetcher = mock_fetcher(|s, _| match s {
+                MarketHome => Ok(benign.to_string()),
+                Inventory => Err("Steam answered 429".into()),
+                Listing => unreachable!(),
+            });
+            let (src, res) = super::resolve_quote_wallet(&mut quote, benign, Some(42), &mut fetcher).await;
+            assert_eq!((src, res.err()), (Inventory, Some(InventoryUnavailable)));
+            assert!(quote.finish(src, res, 23).is_none());
+        }
+        {
+            let mut quote = WalletQuoteTrace::new(true);
+            let mut fetcher = mock_fetcher(|_, _| Ok(benign.to_string()));
+            let (src, res) = super::resolve_quote_wallet(&mut quote, benign, Some(42), &mut fetcher).await;
+            assert_eq!((src, res.err()), (Inventory, Some(WalletAssignmentUnavailable)));
+            assert!(quote.finish(src, res, 23).is_none());
+        }
+        {
+            let mut quote = WalletQuoteTrace::new(true);
+            let mut fetcher = mock_fetcher(|s, _| match s {
+                MarketHome => Ok(benign.to_string()),
+                Inventory => Ok(valid_cny.clone()),
+                Listing => unreachable!(),
+            });
+            let (src, res) = super::resolve_quote_wallet(&mut quote, benign, Some(42), &mut fetcher).await;
+            assert_eq!(src, Inventory);
+            // CNY wallet from inventory must NEVER authorize a USD (1) quote.
+            assert_eq!(super::quote_wallet_rules(res, 1, true).err(), Some(QuoteCurrencyMismatch));
+            assert!(quote.finish(src, res, 1).is_none());
+        }
+    }
+
+    #[test]
+    fn n0708_inventory_endpoint_binding_allows_canonical_and_vanity_and_rejects_mismatches() {
+        let inv = super::profile_inventory_url(76561198000000042);
+        let mut page = super::WalletQuotePage::new(9);
+
+        for accepted in [
+            inv.clone(),
+            format!("{}/profiles/76561198000000042/inventory", super::COMMUNITY),
+            format!("{}/id/alice_test-01/inventory/", super::COMMUNITY),
+            format!("{}/id/alice_test-01/inventory", super::COMMUNITY),
+        ] {
+            let url = reqwest::Url::parse(&accepted).unwrap();
+            assert!(page.require_expected_endpoint(&inv, &url).is_ok(), "must accept {accepted}");
+        }
+
+        for rejected in [
+            format!("{}/profiles/76561198000000099/inventory/", super::COMMUNITY),
+            format!("{}/market/", super::COMMUNITY),
+            format!("{}/id/alice_test-01/", super::COMMUNITY),
+            format!("{}/id//inventory/", super::COMMUNITY),
+            format!("{}/id/a/b/inventory/", super::COMMUNITY),
+            format!("{}/id/alice_test-01/inventory//", super::COMMUNITY),
+            format!("{}/id/login/inventory/", super::COMMUNITY),
+            format!("{}/id/Login/inventory/", super::COMMUNITY),
+            format!("{}/id/%2e%2e/inventory/", super::COMMUNITY),
+            format!("{}/id/alice_test-01/inventory/?tab=730", super::COMMUNITY),
+            format!("{}/id/alice_test-01/inventory/#753", super::COMMUNITY),
+            format!("{inv}?l=schinese"),
+            inv.replace("https:", "http:"),
+            inv.replace("steamcommunity.com", "store.steampowered.com"),
+        ] {
+            let url = reqwest::Url::parse(&rejected).unwrap();
+            assert!(page.require_expected_endpoint(&inv, &url).is_err(), "must reject {rejected}");
+            assert_eq!(page.evidence.validation_code, Some("quote.page_endpoint_mismatch"));
+        }
+
+        // Listing and Market Home requests must still reject inventory vanity paths.
+        let listing = super::listing_url(753, "424840-Little Nightmares Booster Pack");
+        let home = format!("{}/market/", super::COMMUNITY);
+        let vanity_inv = reqwest::Url::parse(&format!("{}/id/alice/inventory/", super::COMMUNITY)).unwrap();
+        assert!(page.require_expected_endpoint(&listing, &vanity_inv).is_err());
+        assert!(page.require_expected_endpoint(&home, &vanity_inv).is_err());
+    }
+
+    #[test]
+    fn n0708_quote_hardening_covers_block_assignment_overview_bid_only_country_and_multi_currency_fees() {
+        use serde_json::json;
+
+        // 1. Block-terminated assignment `{ var g_rgWalletInfo = {...} }` is accepted, while expressions fail.
+        let obj = w42d_wallet_fixture();
+        let in_block = format!("<script>if (true) {{ var g_rgWalletInfo = {obj} }}</script>");
+        assert_eq!(super::wallet_rates(&in_block).unwrap().0, 23);
+        assert_eq!(
+            super::wallet_assignment("var g_rgWalletInfo = {} + 1;").err(),
+            Some(super::WalletExtractStage::TailBoundary)
+        );
+
+        // 2. priceoverview accepts numeric success=1 as well as bool success=true and ignores blank strings.
+        let mut out = model::MarketPrice { currency: 23, ..Default::default() };
+        super::apply_price_overview(
+            &mut out,
+            &json!({"success": 1, "lowest_price": "¥ 1.15", "median_price": "   ", "volume": "1,234"}),
+            23,
+        );
+        assert_eq!(out.lowest.as_deref(), Some("¥ 1.15"));
+        assert_eq!(out.median, None);
+        assert_eq!(out.volume, Some(1234));
+
+        // Contradictory currency in priceoverview is ignored.
+        let mut mismatch = model::MarketPrice { currency: 23, ..Default::default() };
+        super::apply_price_overview(
+            &mut mismatch,
+            &json!({"success": true, "currency": 1, "lowest_price": "$1.00", "volume": "5"}),
+            23,
+        );
+        assert!(mismatch.lowest.is_none() && mismatch.volume.is_none());
+
+        // 3. Bid-only verified items count as active market quotes, while empty/fee-only quotes do not.
+        let rules = model::fees::Rules::default();
+        let fee_only = model::MarketPrice { currency: 23, fee_rules: Some(rules), ..Default::default() };
+        assert!(!super::has_market_activity(&fee_only));
+        let bid_only = model::MarketPrice {
+            currency: 23,
+            highest_buy: Some(120),
+            fee_rules: Some(rules),
+            ..Default::default()
+        };
+        assert!(super::has_market_activity(&bid_only));
+
+        // 4. Blank country falls back to currency country rather than sending empty query value.
+        assert_eq!(super::quote_country("cn", 23), "CN");
+        assert_eq!(super::quote_country("  ", 23), "CN");
+        assert_eq!(super::quote_country("", 37), "KZ");
+        assert_eq!(super::quote_country("", 999), "US");
+
+        // 5. embedded() handles \r whitespace, \\r inside JSON strings, and rejects truncated \u escape.
+        let with_cr = r#"<script>x = JSON.parse("{\"amtMaxBuyOrder\":100,\r\n\"note\":\"a\\rb\"}");</script>"#;
+        let parsed = super::embedded(with_cr, r#"{\"amtMaxBuyOrder\""#).unwrap();
+        assert_eq!(parsed["amtMaxBuyOrder"], 100);
+        assert_eq!(parsed["note"], "a\rb");
+        let bad_u = r#"<script>x = JSON.parse("{\"amtMaxBuyOrder\":1,\"bad\":\"\u12");</script>"#;
+        assert!(super::embedded(bad_u, r#"{\"amtMaxBuyOrder\""#).is_none());
+
+        // 6. Multi-currency fee confirmation preview (USD, CNY, INR, KZT min=400, 0% game fee, gap cent).
+        let kzt = model::fees::Rules { minimum: 400, percent: 0.05, base: 0, game_default: 0.10 };
+        let kzt_q = super::checked_seller_fee_preview(2900, Some(37), None, Some(&kzt)).unwrap();
+        assert_eq!((kzt_q.buyer_pays, kzt_q.you_receive, kzt_q.steam_fee, kzt_q.game_fee), (2900, 2100, 400, 400));
+
+        let zero_game = super::checked_seller_fee_preview(105, Some(24), Some(0.0), Some(&rules)).unwrap();
+        assert_eq!((zero_game.buyer_pays, zero_game.you_receive, zero_game.steam_fee, zero_game.game_fee), (105, 100, 5, 0));
+
+        // Gap cent (buyer_pays=22 -> max receive=19 with buyer_pays=21, steam=1, game=1).
+        let gap = super::checked_seller_fee_preview(22, Some(1), None, Some(&rules)).unwrap();
+        assert_eq!((gap.buyer_pays, gap.you_receive, gap.steam_fee, gap.game_fee), (21, 19, 1, 1));
+        assert_eq!(super::checked_seller_fee_preview(0, Some(23), None, Some(&rules)), Err(super::FeeUnavailable::InvalidAmount));
+        assert_eq!(super::checked_seller_fee_preview(i32::MAX as u64 + 1, Some(23), None, Some(&rules)), Err(super::FeeUnavailable::InvalidAmount));
     }
 }
 
