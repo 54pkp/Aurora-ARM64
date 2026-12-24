@@ -2936,6 +2936,7 @@ struct Online {
     cache_dirty: bool,
     cache_refresh: offline::CacheRefresh,
     catalog_worker: CatalogWorker,
+    catalog_retry: CatalogRetryState,
     cache_gaps: std::sync::Arc<pics::Gaps>,
     cache_saved: std::time::Instant,
     active_groups: crate::chat_groups::ActiveGroups,
@@ -2978,8 +2979,74 @@ impl Drop for CatalogWorker {
     fn drop(&mut self) { self.cancel(); }
 }
 
+const CATALOG_RETRY_BACKOFFS: &[Duration] = &[
+    Duration::from_secs(15),
+    Duration::from_secs(45),
+    Duration::from_secs(120),
+];
+const MAX_CATALOG_RETRY_ATTEMPTS: usize = 3;
+
+#[derive(Default)]
+struct CatalogRetryState {
+    last_key: Option<CatalogKey>,
+    attempts: usize,
+    pending_timer: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl CatalogRetryState {
+    fn reset_for_licenses(&mut self, key: Option<CatalogKey>) {
+        self.cancel_timer();
+        self.last_key = key;
+        self.attempts = 0;
+    }
+
+    fn cancel_timer(&mut self) {
+        if let Some(handle) = self.pending_timer.take() {
+            handle.abort();
+        }
+    }
+
+    fn clear_on_complete(&mut self) {
+        self.cancel_timer();
+        self.attempts = 0;
+    }
+
+    fn clear_on_disconnect(&mut self) {
+        self.cancel_timer();
+        self.last_key = None;
+        self.attempts = 0;
+    }
+
+    /// Compute the next bounded exponential backoff retry (`15s / 45s / 120s`, max 3 attempts)
+    /// mirroring official `UpdatesJob: apps still needs updates, run again`.
+    fn next_retry(&mut self) -> Option<(usize, Duration, CatalogKey)> {
+        if self.attempts >= MAX_CATALOG_RETRY_ATTEMPTS {
+            return None;
+        }
+        let key = self.last_key.clone()?;
+        let delay = CATALOG_RETRY_BACKOFFS
+            .get(self.attempts)
+            .or_else(|| CATALOG_RETRY_BACKOFFS.last())
+            .copied()?;
+        self.attempts += 1;
+        Some((self.attempts, delay, key))
+    }
+}
+
+impl Drop for CatalogRetryState {
+    fn drop(&mut self) {
+        self.cancel_timer();
+    }
+}
+
 enum CatalogUpdate {
     RetryWithdrawn(HashSet<AppId>),
+    Resolved(Result<pics::Catalog, Error>),
+}
+
+enum CatalogAcceptOutcome {
+    Ignored,
+    IncompleteNeedsRetry,
     Resolved(Result<pics::Catalog, Error>),
 }
 
@@ -2990,32 +3057,49 @@ struct CatalogReceipt {
 }
 
 impl CatalogReceipt {
+    #[cfg(test)]
     fn accept(
         self, owner: SteamId, online: bool, refresh: &mut offline::CacheRefresh,
         apps: &mut HashMap<AppId, OwnedApp>,
     ) -> Option<Result<pics::Catalog, Error>> {
+        match self.accept_detailed(owner, online, refresh, apps) {
+            CatalogAcceptOutcome::Resolved(res) => Some(res),
+            CatalogAcceptOutcome::Ignored | CatalogAcceptOutcome::IncompleteNeedsRetry => None,
+        }
+    }
+
+    fn accept_detailed(
+        self, owner: SteamId, online: bool, refresh: &mut offline::CacheRefresh,
+        apps: &mut HashMap<AppId, OwnedApp>,
+    ) -> CatalogAcceptOutcome {
         if owner == 0 || self.owner != owner || !online || !refresh.accepts(self.turn) {
-            return None;
+            return CatalogAcceptOutcome::Ignored;
         }
         match self.update {
             CatalogUpdate::RetryWithdrawn(withdrawn) => {
                 apps.retain(|id, _| !withdrawn.contains(id));
-                None
+                CatalogAcceptOutcome::Ignored
             }
             CatalogUpdate::Resolved(Ok(catalog)) if !catalog.gaps.is_empty() => {
-                // Keep the same-owner preview, except for proven withdrawals.
+                // NO-WIPE: keep the same-owner preview and persisted checkpoint untouched,
+                // except for proven withdrawals.
                 apps.retain(|id, _| !catalog.withdrawn.contains(id));
                 let terminal = catalog.gaps.terminal_rejections();
                 tracing::warn!(
                     transient_missing_apps = catalog.gaps.transient_missing_apps(),
+                    missing_packages = catalog.gaps.has_package_gaps(),
                     terminal_denied_missing_token = terminal.denied_missing_token,
                     terminal_inline_rejected = terminal.inline_rejected,
-                    "PICS catalog incomplete; keeping previous library and checkpoint"
+                    terminal_denied_or_unknown_packages = catalog.gaps.terminal_rejected_packages(),
+                    "PICS catalog incomplete; keeping previous library and checkpoint (UpdatesJob: apps still needs updates, run again)"
                 );
-                None
+                CatalogAcceptOutcome::IncompleteNeedsRetry
             }
-            CatalogUpdate::Resolved(Ok(catalog)) => refresh.received(self.turn).then_some(Ok(catalog)),
-            CatalogUpdate::Resolved(Err(error)) => Some(Err(error)),
+            CatalogUpdate::Resolved(Ok(catalog)) => match refresh.received(self.turn) {
+                true => CatalogAcceptOutcome::Resolved(Ok(catalog)),
+                false => CatalogAcceptOutcome::Ignored,
+            },
+            CatalogUpdate::Resolved(Err(error)) => CatalogAcceptOutcome::Resolved(Err(error)),
         }
     }
 }
@@ -3346,6 +3430,61 @@ mod pics_refresh_tests {
         assert!(!worker.is_running(&key) && worker.is_running(&next));
         drop(worker);
         assert!(new.await.is_err());
+    }
+
+    #[test]
+    fn re4_p5_incomplete_receipt_keeps_no_wipe_and_schedules_bounded_backoff_retries() {
+        let owner = (1u64 << 32) | 9405;
+        let mut refresh = offline::CacheRefresh::default();
+        let turn = refresh.begin(true);
+        let ids: Vec<AppId> = (1..=500).collect();
+        let mut apps: HashMap<AppId, OwnedApp> = ids
+            .iter()
+            .map(|&app_id| (app_id, OwnedApp { app_id, name: format!("Saved {app_id}"), kind: "game".into(), ..Default::default() }))
+            .collect();
+
+        // Incomplete refresh (missing apps 401..=500):
+        // 1) Returns IncompleteNeedsRetry so the session schedules a bounded retry.
+        // 2) Keeps ALL 500 saved apps untouched (NO-WIPE) and does NOT mark refresh publishable.
+        let incomplete = pics::Catalog::fixture(&ids, &ids[..400], &[]);
+        let outcome = CatalogReceipt {
+            owner,
+            turn,
+            update: CatalogUpdate::Resolved(Ok(incomplete)),
+        }
+        .accept_detailed(owner, true, &mut refresh, &mut apps);
+        assert!(matches!(outcome, CatalogAcceptOutcome::IncompleteNeedsRetry));
+        assert!(!refresh.can_publish(true));
+        assert_eq!(apps.len(), 500);
+
+        // Stale turn / offline / wrong owner must be Ignored (never trigger spurious retries).
+        let stale_outcome = CatalogReceipt {
+            owner,
+            turn: turn.wrapping_sub(1),
+            update: CatalogUpdate::Resolved(Ok(pics::Catalog::fixture(&ids, &ids[..10], &[]))),
+        }
+        .accept_detailed(owner, true, &mut refresh, &mut apps);
+        assert!(matches!(stale_outcome, CatalogAcceptOutcome::Ignored));
+
+        // Bounded exponential backoff retry schedule: 15s / 45s / 120s, max 3 attempts.
+        let key: CatalogKey = vec![(10, 111, 1_700_000_000)];
+        let mut retry = CatalogRetryState::default();
+        retry.reset_for_licenses(Some(key.clone()));
+
+        let (a1, d1, k1) = retry.next_retry().expect("attempt 1 scheduled");
+        assert_eq!((a1, d1, k1), (1, Duration::from_secs(15), key.clone()));
+        let (a2, d2, k2) = retry.next_retry().expect("attempt 2 scheduled");
+        assert_eq!((a2, d2, k2), (2, Duration::from_secs(45), key.clone()));
+        let (a3, d3, k3) = retry.next_retry().expect("attempt 3 scheduled");
+        assert_eq!((a3, d3, k3), (3, Duration::from_secs(120), key.clone()));
+        assert!(retry.next_retry().is_none(), "must stop after max 3 attempts");
+
+        // Complete refresh resets retry attempts; disconnect clears key and attempts.
+        retry.clear_on_complete();
+        assert_eq!(retry.attempts, 0);
+        assert!(retry.next_retry().is_some());
+        retry.clear_on_disconnect();
+        assert!(retry.next_retry().is_none());
     }
 }
 
@@ -4055,6 +4194,7 @@ async fn online(
         cache_dirty: false,
         cache_refresh: offline::CacheRefresh::default(),
         catalog_worker: CatalogWorker::default(),
+        catalog_retry: CatalogRetryState::default(),
         cache_gaps: Default::default(),
         cache_saved: std::time::Instant::now(),
         active_groups: Default::default(),
@@ -4064,6 +4204,7 @@ async fn online(
     };
     let (dl_tx, mut dl_rx) = mpsc::unbounded_channel::<(AppId, Result<String, crate::download::Failure>)>();
     let (apps_tx, mut apps_rx) = mpsc::unbounded_channel::<CatalogReceipt>();
+    let (catalog_retry_tx, mut catalog_retry_rx) = mpsc::unbounded_channel::<(SteamId, u64, CatalogKey)>();
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel::<(AppId, LaunchUpdate)>();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut preparations = odin_stop::Preparations::default();
@@ -5786,8 +5927,19 @@ async fn online(
                 }
             },
             Some(receipt) = apps_rx.recv() => {
-                let Some(result) = receipt.accept(st.me, st.link == Link::Online, &mut st.cache_refresh, &mut st.apps)
-                    else { continue };
+                let result = match receipt.accept_detailed(
+                    st.me,
+                    st.link == Link::Online,
+                    &mut st.cache_refresh,
+                    &mut st.apps,
+                ) {
+                    CatalogAcceptOutcome::Ignored => continue,
+                    CatalogAcceptOutcome::IncompleteNeedsRetry => {
+                        st.schedule_catalog_retry(&catalog_retry_tx);
+                        continue;
+                    }
+                    CatalogAcceptOutcome::Resolved(result) => result,
+                };
                 let pics::Catalog { apps, gaps, checkpoint, .. } = match result {
                     Ok(catalog) => catalog,
                     Err(e) => {
@@ -5795,6 +5947,7 @@ async fn online(
                         continue;
                     }
                 };
+                st.catalog_retry.clear_on_complete();
                 if let Some(checkpoint) = checkpoint {
                     checkpoint.publish();
                 }
@@ -5825,6 +5978,32 @@ async fn online(
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     let _ = tx.send(());
+                });
+            }
+            Some((owner, generation, key)) = catalog_retry_rx.recv() => {
+                if owner != st.me || generation != st.generation || st.link != Link::Online {
+                    continue;
+                }
+                if st.catalog_retry.last_key.as_ref() != Some(&key) || st.catalog_worker.is_running(&key) {
+                    continue;
+                }
+                st.catalog_retry.pending_timer = None;
+                let turn = st.cache_refresh.begin(true);
+                let created: Vec<(u32, u32)> = key.iter().map(|&(pkg, _, ts)| (pkg, ts)).collect();
+                let licenses: Vec<(u32, u64)> = key.iter().map(|&(pkg, tok, _)| (pkg, tok)).collect();
+                let previous = st.apps.keys().copied().collect();
+                let (conn, tx) = (st.conn.clone(), apps_tx.clone());
+                tracing::info!(
+                    attempt = st.catalog_retry.attempts,
+                    max_attempts = MAX_CATALOG_RETRY_ATTEMPTS,
+                    licenses = licenses.len(),
+                    "UpdatesJob: running scheduled PICS retry"
+                );
+                st.catalog_worker.start(key, async move {
+                    let result = pics::resolve(&conn, &licenses, &created, owner, previous, |withdrawn| {
+                        let _ = tx.send(CatalogReceipt { owner, turn, update: CatalogUpdate::RetryWithdrawn(withdrawn) });
+                    }).await;
+                    let _ = tx.send(CatalogReceipt { owner, turn, update: CatalogUpdate::Resolved(result) });
                 });
             }
             _ = reconnect_tick.tick(), if st.reconnect_wake_enabled() => {
@@ -6355,6 +6534,7 @@ impl Online {
                 key.sort_unstable();
                 if accepted && self.catalog_worker.is_running(&key) { return Ok(None); }
                 self.catalog_worker.cancel();
+                self.catalog_retry.reset_for_licenses(accepted.then(|| key.clone()));
                 let turn = self.cache_refresh.begin(accepted);
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 { self.apps_fresh = false; }
@@ -9058,6 +9238,31 @@ fn reset_cloud_transport_on_link_transition(
 
 /// Connection changes and the offline cache.
 impl Online {
+    fn schedule_catalog_retry(&mut self, retry_tx: &mpsc::UnboundedSender<(SteamId, u64, CatalogKey)>) {
+        if self.link != Link::Online || self.me == 0 {
+            return;
+        }
+        self.catalog_retry.cancel_timer();
+        let Some((attempt, delay, key)) = self.catalog_retry.next_retry() else {
+            tracing::warn!(
+                max_attempts = MAX_CATALOG_RETRY_ATTEMPTS,
+                "PICS catalog incomplete after max retries; keeping previous library and checkpoint untouched"
+            );
+            return;
+        };
+        tracing::info!(
+            attempt,
+            max_attempts = MAX_CATALOG_RETRY_ATTEMPTS,
+            delay_secs = delay.as_secs(),
+            "UpdatesJob: apps still needs updates, scheduling bounded PICS retry"
+        );
+        let (tx, owner, generation) = (retry_tx.clone(), self.me, self.generation);
+        self.catalog_retry.pending_timer = Some(tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = tx.send((owner, generation, key));
+        }));
+    }
+
     fn set_link(&mut self, link: Link, sink: &Sink) {
         if self.link != link {
             // GoOffline while a reconnect is pending does not call drop_connection.
@@ -9096,6 +9301,7 @@ impl Online {
             self.save_cache();
         }
         self.catalog_worker.cancel();
+        self.catalog_retry.clear_on_disconnect();
         self.cache_refresh.disconnected();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
