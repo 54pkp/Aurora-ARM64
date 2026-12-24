@@ -8,8 +8,10 @@ const D01_DIM: f32 = 0.85;
 const D01_BLUR_CSS_PX: f32 = 3.0;
 const D02_DIM: f32 = 0.70;
 const D02_BLUR_CSS_PX: f32 = 8.0;
-// Power/D02 retain their original budget; launcher QAM supports real high-DPI
-// surfaces without silently dropping a well-formed 8-CSS-pixel request.
+// QA109's settled launcher QAM was softer than the reference. Tune just A04's
+// Gaussian, not the veil or the distinct Power and notification materials.
+const QAM_BLUR_SIGMA_CSS_PX: f32 = 6.0;
+// Keep the larger halo budget for launcher QAM on high-DPI surfaces.
 const BASE_RADIUS: usize = 48;
 const MAX_RADIUS: usize = 96;
 #[allow(dead_code, reason = "GPU transport uses the paired taps; CPU raster uses full taps")]
@@ -117,7 +119,7 @@ pub(crate) fn paint_launcher_qam_underlay(
     let rect = Rect::from_min_max(
         bounds.min, egui::pos2(panel_left.min(bounds.right()), bounds.bottom()),
     ).intersect(painter.clip_rect());
-    let sigma_points = 8.0 * scale * extent.clamp(0.0, 1.0);
+    let sigma_points = QAM_BLUR_SIGMA_CSS_PX * scale * extent.clamp(0.0, 1.0);
     if rect.is_positive() && sigma_points > 0.0 && sigma_points.is_finite() {
         if let Some(callback) = callback(BackdropBlur { sigma_points, launcher_qam: true }) {
             painter.with_clip_rect(rect).add(egui::PaintCallback { rect, callback });
@@ -351,8 +353,8 @@ mod tests {
         let clip = bounds.shrink(2.0);
         let control = Rect::from_min_size(egui::pos2(60.0, 20.0), egui::vec2(9.0, 9.0));
         for (left, extent, supported, expected) in [
-            (55.0, 1.0, true, Some(8.0)),
-            (62.0, 0.5, true, Some(4.0)),
+            (55.0, 1.0, true, Some(6.0)),
+            (62.0, 0.5, true, Some(3.0)),
             (55.0, 1.0, false, None),
             (55.0, 0.0, true, None),
             (55.0, f32::NAN, true, None),
@@ -441,15 +443,51 @@ mod tests {
 
 #[test]
 fn qam_high_dpi_retains_exact_sigma_within_bounded_halo() {
-    let marker = BackdropBlur { sigma_points: 8.0, launcher_qam: true };
-    for ppp in [2.0, 2.5, 3.0, 4.0] {
+    let marker = BackdropBlur { sigma_points: QAM_BLUR_SIGMA_CSS_PX, launcher_qam: true };
+    for ppp in [2.0, 2.5, 3.0, 4.0, 5.0] {
         let k = marker.kernel(ppp).unwrap();
-        assert_eq!(k.radius, (24.0 * ppp).ceil() as usize);
+        assert_eq!(k.radius, (3.0 * QAM_BLUR_SIGMA_CSS_PX * ppp).ceil() as usize);
         let sum = k.weights[0] + 2.0 * k.weights[1..=k.radius].iter().sum::<f32>();
         assert!((sum - 1.0).abs() < 2e-6);
-        assert!((k.weights[1] / k.weights[0] - (-0.5 / (8.0 * ppp).powi(2)).exp()).abs() < 2e-6);
+        assert!((k.weights[1] / k.weights[0] - (-0.5 / (QAM_BLUR_SIGMA_CSS_PX * ppp).powi(2)).exp()).abs() < 2e-6);
     }
     assert!(BlurKernel::new(8.0, 2.5).is_none());
-    assert!(BlurKernel::launcher_qam(8.0, 4.01).is_none());
-    assert!(BlurKernel::launcher_qam(8.0, f32::NAN).is_none());
+    assert!(marker.kernel(5.34).is_none());
+    assert!(marker.kernel(f32::NAN).is_none());
+}
+
+#[test]
+fn qam_qa109_scale_reduces_softening_without_reverting_to_sharp() {
+    // The settled QA109 callback logged sigma=11.775922 at ppp=1 for 8 CSS px.
+    let scale = 11.775922 / 8.0;
+    let old = BlurKernel::launcher_qam(8.0 * scale, 1.0).unwrap();
+    let tuned = BlurKernel::launcher_qam(QAM_BLUR_SIGMA_CSS_PX * scale, 1.0).unwrap();
+    assert_eq!((old.radius, tuned.radius), (36, 27));
+
+    // This exercises the actual CPU painter kernel on the same input for both
+    // radii. Production Glow uses the same taps; no sharp layer is reblended.
+    const SIDE: usize = 96;
+    let source: Vec<u8> = (0..SIDE * SIDE)
+        .flat_map(|i| {
+            let v = if (i % SIDE / 24 + i / SIDE / 24) % 2 == 0 { 32 } else { 224 };
+            [v, v, v, 255]
+        })
+        .collect();
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(SIDE as f32));
+    let gradient = |rgba: &[u8], step: usize| -> usize {
+        (8..SIDE - 8)
+            .flat_map(|y| (8..SIDE - 8).map(move |x| (y * SIDE + x) * 4))
+            .map(|i| usize::from(rgba[i].abs_diff(rgba[i + step])))
+            .sum()
+    };
+    let mut old_frame = source.clone();
+    let mut tuned_frame = source.clone();
+    assert!(blur_rgba8(&mut old_frame, SIDE, SIDE, rect, &old));
+    assert!(blur_rgba8(&mut tuned_frame, SIDE, SIDE, rect, &tuned));
+    for step in [4, SIDE * 4] {
+        let old = gradient(&old_frame, step);
+        let tuned = gradient(&tuned_frame, step);
+        let sharp = gradient(&source, step);
+        assert!(0 < old && old < tuned && tuned < sharp, "{old} < {tuned} < {sharp}");
+    }
 }
