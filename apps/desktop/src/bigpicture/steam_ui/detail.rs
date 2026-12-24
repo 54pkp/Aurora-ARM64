@@ -1688,7 +1688,7 @@ fn paint_detail_facts(p: &Painter, stats_rect: Rect, entries: &[FactPaint], styl
     };
     let col_gap = STATS_GAP_PX * s;
     let label_y = stats_rect.center().y - (if native_rail { 12.0 } else { 9.0 }) * s;
-    let value_y = stats_rect.center().y + (if native_rail { 9.5 } else { 10.0 }) * s;
+    let value_y = stats_rect.center().y + (if native_rail { 9.0 } else { 10.0 }) * s;
     let clipped = p.with_clip_rect(stats_rect.intersect(p.clip_rect()));
     let cloud_header = t!("Steam Cloud").to_uppercase();
 
@@ -1744,7 +1744,7 @@ fn paint_detail_facts(p: &Painter, stats_rect: Rect, entries: &[FactPaint], styl
             meter.map_or(col_w, |(_, value_w, _)| value_w),
         );
         if let Some((frac, _, track_w)) = meter {
-            let h = (4.0 * s).min(stats_rect.height() * 0.25);
+            let h = (4.5 * s).min(stats_rect.height() * 0.25);
             let track = Rect::from_min_size(pos2(x + col_w - track_w, value_y - h * 0.5), vec2(track_w, h));
             let round = primitives::corner_radius(h * 0.5);
             clipped.rect_filled(track, round, SpPalette::GREYNEUTRAL_8);
@@ -2238,46 +2238,47 @@ fn draw_your_stuff_tab(
     y += header_h + 4.0 * s;
 
     if model.achievements_total > 0 {
+        // Official tb1d1.detail.achievements.layout.json Nodes 17-20:
+        // 70 CSS px translucent rgba(103,112,123,0.20) card, 12px bold #dcdedf summary,
+        // and 8px pill track in rgb(61,68,80) (#3d4450) with #1a9fff / #59bf40 fill.
         let unlocked = model.achievements_unlocked.min(model.achievements_total);
         let frac = (unlocked as f32 / model.achievements_total as f32).clamp(0.0, 1.0);
         let pct = (frac * 100.0).round() as u32;
-        let card_h = 68.0 * s;
+        let card_h = 70.0 * s;
         let card = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
-        let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
-        let p = ui.painter();
-        p.rect_filled(card, cr, SpPalette::GREYNEUTRAL_6);
-        p.rect_stroke(card, cr, Stroke::new(1.0, SpPalette::GREYNEUTRAL_8), StrokeKind::Inside);
+        let p = ui.painter().with_clip_rect(clip.intersect(card));
+        p.rect_filled(card, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_10.gamma_multiply(0.20));
 
         let pad_x = 14.0 * s;
-        let top_y = card.top() + 18.0 * s;
+        let top_y = card.top() + 21.0 * s;
         let title_txt = format!("{}  {}", icons::TROPHY, t!("Achievements"));
         let summary_txt = format!("{unlocked} / {} ({pct}%)", model.achievements_total);
         let _ = paint::line(
-            p,
+            &p,
             pos2(card.left() + pad_x, top_y),
             Align2::LEFT_CENTER,
             &title_txt,
-            w::font_semibold(SpTypography::FIELD_LABEL * s),
-            SpPalette::HIGH_EMPHASIS,
+            w::font_bold(SpTypography::FIELD_DESC * s),
+            SpPalette::FIELD_LABEL,
             (width * 0.58).max(40.0 * s),
         );
         let _ = paint::line(
-            p,
+            &p,
             pos2(card.right() - pad_x, top_y),
             Align2::RIGHT_CENTER,
             &summary_txt,
-            w::font_semibold(SpTypography::ACTIVITY_META * s),
-            SpPalette::GREYNEUTRAL_11,
+            w::font_bold(SpTypography::FIELD_DESC * s),
+            SpPalette::FIELD_LABEL,
             (width * 0.36).max(40.0 * s),
         );
 
         let bar_h = 8.0 * s;
         let bar_rect = Rect::from_min_size(
-            pos2(card.left() + pad_x, card.bottom() - 18.0 * s - bar_h * 0.5),
+            pos2(card.left() + pad_x, card.top() + 39.0 * s),
             vec2((width - pad_x * 2.0).max(1.0), bar_h),
         );
         let bar_cr = primitives::corner_radius(bar_h * 0.5);
-        p.rect_filled(bar_rect, bar_cr, SpPalette::GREYNEUTRAL_3);
+        p.rect_filled(bar_rect, bar_cr, SpPalette::GREYNEUTRAL_8);
         if frac > 0.0 {
             let fill_w = (bar_rect.width() * frac).max(bar_h.min(bar_rect.width()));
             let fill_col = if frac >= 1.0 {
@@ -2522,22 +2523,79 @@ fn draw_game_info_tab(
         );
         y += header_h + 4.0 * s;
 
-        let (badge_icon, badge_label, _) = model.compat_badge.meta();
-        let compat_title = format!("{badge_icon}  {badge_label}");
+        let (badge_icon, badge_label, badge_color) = model.compat_badge.meta();
         let compat_sub = (!model.compat_summary.is_empty()).then_some(model.compat_summary.as_str());
         let h = if compat_sub.is_some() { sub_row_h } else { row_h };
-        let hit = primitives::sp_row_action(
+        let compat_rect = Rect::from_min_size(pos2(left, y), vec2(width, h));
+        let hit = bp.focus.item(
             ui,
-            &mut bp.focus,
             Id::unique(("bp-steam-detail-info-compat", model.app_id)),
-            Rect::from_min_size(pos2(left, y), vec2(width, h)),
+            compat_rect,
             clip,
-            &compat_title,
-            compat_sub,
-            Some(t!("Details")),
-            false,
-            s,
+            super::super::focus::Place::Page,
         );
+        if hit.focused {
+            bp.focus.hide_ring();
+        }
+        if let Some(resp) = hit.response {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        if compat_rect.intersects(clip) {
+            let p = ui.painter().with_clip_rect(clip.intersect(compat_rect));
+            let card_cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+            let fill = if hit.focused {
+                SpPalette::FOCUS_BG
+            } else {
+                SpPalette::GREYNEUTRAL_6
+            };
+            p.rect_filled(compat_rect, card_cr, fill);
+            let title_ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
+            let sub_ink = if hit.focused { SpPalette::GREYNEUTRAL_6 } else { SpPalette::GREYNEUTRAL_11 };
+            let pad_x = 14.0 * s;
+            let seal_r = 10.0 * s;
+            let seal_center = pos2(compat_rect.left() + pad_x + seal_r, compat_rect.center().y);
+            p.circle_filled(seal_center, seal_r, badge_color);
+            let glyph_ink = if badge_color == SpPalette::AMBER {
+                SpPalette::FOCUS_INK
+            } else {
+                SpPalette::HIGH_EMPHASIS
+            };
+            p.text(seal_center, Align2::CENTER_CENTER, badge_icon, w::font_bold(11.5 * s), glyph_ink);
+            let details_txt = t!("Details");
+            let details_w = paint::text_width(&p, details_txt, w::font(SpTypography::ACTIVITY_META * s)) + 16.0 * s;
+            let text_x = seal_center.x + seal_r + 12.0 * s;
+            let text_w = (compat_rect.right() - pad_x - details_w - text_x).max(1.0);
+            let cy = compat_rect.center().y;
+            let _ = paint::line(
+                &p,
+                pos2(text_x, if compat_sub.is_some() { cy - 9.0 * s } else { cy }),
+                Align2::LEFT_CENTER,
+                badge_label,
+                w::font_medium(SpTypography::FIELD_LABEL * s),
+                title_ink,
+                text_w,
+            );
+            if let Some(sub) = compat_sub {
+                let _ = paint::line(
+                    &p,
+                    pos2(text_x, cy + 10.0 * s),
+                    Align2::LEFT_CENTER,
+                    sub,
+                    w::font(SpTypography::FIELD_DESC * s),
+                    sub_ink,
+                    text_w,
+                );
+            }
+            let _ = paint::line(
+                &p,
+                pos2(compat_rect.right() - pad_x, cy),
+                Align2::RIGHT_CENTER,
+                details_txt,
+                w::font(SpTypography::ACTIVITY_META * s),
+                if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::GREYNEUTRAL_11 },
+                details_w,
+            );
+        }
         if hit.activated && action.is_none() {
             action = Some(GameDetailAction::OpenCompatibilityDetails);
         }
@@ -2586,29 +2644,59 @@ fn draw_game_info_tab(
     }
 
     if !model.is_soundtrack && !model.category_badges.is_empty() {
-        let right = area.right() - 14.0 * s;
-        let start_x = left + 14.0 * s;
+        // Official tb1d1.detail.tabs.gameinfo.layout.json Nodes 54-66:
+        // clean 24 CSS px muted icon + 13px #919191 feature rows (controller support,
+        // achievements, Steam Cloud, single/multi-player), avoiding heavy pill boxes.
+        y += 6.0 * s;
         let p = ui.painter().with_clip_rect(clip);
-        let mut x = start_x;
-        let mut painted = false;
-        for label in &model.category_badges {
-            let ink = SpPalette::HIGH_EMPHASIS;
-            let badge_w = (paint::text_width(&p, label, w::font_bold(15.0 * s)) + 18.0 * s).max(28.0 * s);
-            if badge_w > right - start_x {
-                continue;
-            }
-            if x + badge_w > right {
-                y += 34.0 * s;
-                x = start_x;
-            }
-            let r = paint::badge(&p, pos2(x, y + 3.0 * s), Align2::LEFT_TOP, label, s,
-                SpPalette::GREYNEUTRAL_6, ink);
-            x = r.right() + 6.0 * s;
-            painted = true;
+        let cols = if width >= 480.0 * s { 2usize } else { 1usize };
+        let col_gap = 16.0 * s;
+        let col_w = ((width - col_gap * (cols - 1) as f32) / cols as f32).max(1.0);
+        let item_h = 26.0 * s;
+        let icon_col = SpPalette::GREYNEUTRAL_11;
+        let pad_x = 12.0 * s;
+        for (idx, &label) in model.category_badges.iter().enumerate() {
+            let col = idx % cols;
+            let row = idx / cols;
+            let cell = Rect::from_min_size(
+                pos2(left + col as f32 * (col_w + col_gap), y + row as f32 * item_h),
+                vec2(col_w, item_h),
+            );
+            let icon = if label == t!("Full controller support") || label == t!("Partial controller support") {
+                icons::CONTROLLER
+            } else if label == t!("Achievements") {
+                icons::TROPHY
+            } else if label == t!("Steam Cloud") {
+                icons::CLOUD_CHECK
+            } else if label == t!("Single-player") {
+                icons::USER
+            } else if label == t!("Workshop") {
+                icons::PUZZLE
+            } else if label == t!("Steam Trading Cards") {
+                icons::TAG
+            } else {
+                icons::USERS
+            };
+            let cy = cell.center().y;
+            p.text(
+                pos2(cell.left() + pad_x + 8.0 * s, cy),
+                Align2::CENTER_CENTER,
+                icon,
+                w::font(14.0 * s),
+                icon_col,
+            );
+            let _ = paint::line(
+                &p,
+                pos2(cell.left() + pad_x + 24.0 * s, cy),
+                Align2::LEFT_CENTER,
+                label,
+                w::font(13.0 * s),
+                icon_col,
+                (cell.width() - pad_x - 28.0 * s).max(1.0),
+            );
         }
-        if painted {
-            y += 34.0 * s;
-        }
+        let rows_count = model.category_badges.len().div_ceil(cols);
+        y += rows_count as f32 * item_h + 6.0 * s;
     }
 
     // Quick links (`Store Page`, `Support`, and `Properties` for non-soundtracks only).

@@ -84,6 +84,14 @@ impl WideBody {
         let well_h = (56.0 * self.unit).max(44.0);
         (well_y, well_h, well_y + well_h + 12.0 * self.unit)
     }
+    /// Standard inter-card gap across `tb1d2.properties.*` (`6.0 CSS px`).
+    pub fn card_gap(self) -> f32 { 6.0 * self.unit }
+    /// Single-line toggle card height (`46.0 CSS px` in `tb1d2.properties.{general,compatibility}`).
+    pub fn single_card_height(self, floor: f32) -> f32 { (46.0 * self.unit).max(floor) }
+    /// Two-line / dropdown / action-button card height (`64.0 CSS px` across `tb1d2.properties.*`).
+    pub fn detail_card_height(self, floor: f32) -> f32 { (64.0 * self.unit).max(floor) }
+    /// Sub-section heading height (`36.0 CSS px` in `tb1d2.properties.{compatibility,customization,general}`).
+    pub fn subheading_height(self) -> f32 { 36.0 * self.unit }
 }
 
 #[cfg(test)]
@@ -202,5 +210,18 @@ mod tests {
         }
         // Existing profile retains legacy 48pt preferred target for AuroraDefault / compact callers.
         assert_eq!(Existing.row_height(900.0, 9, 1.0, 44.0), 48.0);
+    }
+
+    #[test]
+    fn w91_wide_body_card_metrics_match_tb1d2_goldens_at_142_scale() {
+        let body = super::WideBody { top: 40.0 * 1.42, unit: 1.42 };
+        assert!((body.card_gap() - 8.52).abs() < 0.02);
+        assert!((body.single_card_height(44.0) - 65.32).abs() < 0.02);
+        assert!((body.detail_card_height(44.0) - 90.88).abs() < 0.02);
+        assert!((body.subheading_height() - 51.12).abs() < 0.02);
+        // Hit-target floor still wins at compact scales.
+        let compact = super::WideBody { top: 0.0, unit: 0.5 };
+        assert_eq!(compact.single_card_height(44.0), 44.0);
+        assert_eq!(compact.detail_card_height(44.0), 44.0);
     }
 }

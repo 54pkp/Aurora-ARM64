@@ -821,6 +821,34 @@ pub(super) fn paint_detail_reflected_body(
 pub(super) const DETAIL_PLAY_IDLE_FACE: Color32 =
     Color32::from_rgba_unmultiplied_const(255, 255, 255, 34);
 
+/// Quantize origin and size to whole device pixels on fractional HiDPI
+/// viewports (such as SteamOS 1080p @ 1.42× DPR) so fixed CSS action faces
+/// do not inflate by 1 physical pixel across opposite fractional edges.
+/// Preserves exact logical coordinates at 1.0× DPR.
+fn snap_fractional_dpr_rect(rect: Rect, dpr: f32) -> Rect {
+    if !primitives::rect_is_finite(rect)
+        || !rect.is_positive()
+        || !dpr.is_finite()
+        || dpr <= 0.0
+        || (dpr - 1.0).abs() <= 1e-3
+    {
+        return rect;
+    }
+    let snapped_size = vec2((rect.width() * dpr).round(), (rect.height() * dpr).round());
+    if snapped_size.x <= 0.0 || snapped_size.y <= 0.0 {
+        return rect;
+    }
+    let center_px = rect.center().to_vec2() * dpr;
+    let origin_px = vec2(
+        (center_px.x - snapped_size.x * 0.5).round(),
+        (center_px.y - snapped_size.y * 0.5).round(),
+    );
+    Rect::from_min_size(
+        pos2(origin_px.x / dpr, origin_px.y / dpr),
+        snapped_size / dpr,
+    )
+}
+
 pub(super) fn paint_detail_installed_play_face(
     p: &Painter,
     rect: Rect,
@@ -829,6 +857,8 @@ pub(super) fn paint_detail_installed_play_face(
     focused: bool,
     high_contrast: bool,
 ) {
+    let raw_left = rect.left();
+    let rect = snap_fractional_dpr_rect(rect, p.ctx().pixels_per_point());
     let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
     if focused && high_contrast {
         let drop = egui::epaint::Shadow {
@@ -861,11 +891,11 @@ pub(super) fn paint_detail_installed_play_face(
     let w = rect.width();
     let pad = (19.7 * s).min(w * 0.14);
     let icon_w = (17.7 * s).min(w * 0.19);
-    let icon_h = (20.0 * s).min(rect.height() * 0.46);
+    let icon_h = (20.4 * s).min(rect.height() * 0.46);
     let gap = (18.6 * s).min(w * 0.12);
     let x = rect.left() + pad;
     let y = rect.center().y;
-    let label_x = x + icon_w + gap;
+    let label_x = raw_left + pad + icon_w + gap;
     let size = SpTypography::FIELD_LABEL * s;
     let mut job = egui::text::LayoutJob::default();
     job.append(
@@ -894,7 +924,7 @@ pub(super) fn paint_detail_installed_play_face(
         Stroke::NONE,
     ));
     let title_pos = Align2::LEFT_CENTER
-        .anchor_size(pos2(label_x, y - 1.0 * s), title.size())
+        .anchor_size(pos2(label_x, y - 1.35 * s), title.size())
         .min;
     clipped.galley(title_pos, title, ink);
 }
@@ -912,6 +942,7 @@ pub(super) fn paint_detail_icon_face(
     high_contrast: bool,
     native_rail: bool,
 ) {
+    let rect = snap_fractional_dpr_rect(rect, p.ctx().pixels_per_point());
     let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
     if focused {
         let shade = egui::epaint::Shadow {
@@ -947,7 +978,7 @@ fn detail_solid_icon(icon: &str, rect: Rect, s: f32, ink: Color32) -> Option<egu
     static GEAR: OnceLock<egui::Mesh> = OnceLock::new();
     let (template, diameter) = match icon {
         icons::CONTROLLER => (PAD.get_or_init(detail_pad_mesh), 21.2),
-        icons::GEAR => (GEAR.get_or_init(detail_gear_mesh), 20.4),
+        icons::GEAR => (GEAR.get_or_init(detail_gear_mesh), 20.0),
         _ => return None,
     };
     let radius = 0.5 * (diameter * s).min(0.62 * rect.width().min(rect.height()));
@@ -967,15 +998,15 @@ fn detail_pad_mesh() -> egui::Mesh {
     // symmetric circular trackpad/stick cutouts and soft tapered lower grips,
     // aligned to the 48×48 CSS px action square center.
     let shell = [
-        [-0.58, -0.57], [0.58, -0.57], [0.73, -0.50], [0.81, -0.38],
-        [0.88, -0.18], [0.95, 0.06], [1.00, 0.28], [0.97, 0.48],
-        [0.89, 0.64], [0.76, 0.75], [0.62, 0.76], [0.50, 0.62],
-        [0.41, 0.38], [-0.41, 0.38], [-0.50, 0.62], [-0.62, 0.76],
-        [-0.76, 0.75], [-0.89, 0.64], [-0.97, 0.48], [-1.00, 0.28],
-        [-0.95, 0.06], [-0.88, -0.18], [-0.81, -0.38], [-0.73, -0.50],
+        [-0.58, -0.60], [0.58, -0.60], [0.74, -0.54], [0.83, -0.40],
+        [0.90, -0.18], [0.96, 0.06], [1.00, 0.28], [0.99, 0.50],
+        [0.92, 0.67], [0.80, 0.76], [0.65, 0.75], [0.53, 0.60],
+        [0.45, 0.36], [-0.45, 0.36], [-0.53, 0.60], [-0.65, 0.75],
+        [-0.80, 0.76], [-0.92, 0.67], [-0.99, 0.50], [-1.00, 0.28],
+        [-0.96, 0.06], [-0.90, -0.18], [-0.83, -0.40], [-0.74, -0.54],
     ];
-    let left_pad = detail_icon_circle::<16>(-0.50, -0.23, 0.235);
-    let right_pad = detail_icon_circle::<16>(0.50, -0.23, 0.235);
+    let left_pad = detail_icon_circle::<16>(-0.53, -0.24, 0.24);
+    let right_pad = detail_icon_circle::<16>(0.53, -0.24, 0.24);
     detail_fill_contours(&[&shell, &left_pad, &right_pad])
 }
 
@@ -989,12 +1020,12 @@ fn detail_icon_circle<const N: usize>(x: f32, y: f32, radius: f32) -> [[f32; 2];
 
 fn detail_gear_mesh() -> egui::Mesh {
     let shell: [[f32; 2]; 32] = std::array::from_fn(|i| {
-        let (offset, radius) = [(-15.5, 0.74), (-10.0, 1.0), (10.0, 1.0), (15.5, 0.74)][i % 4];
+        let (offset, radius) = [(-16.0, 0.75), (-9.5, 1.0), (9.5, 1.0), (16.0, 0.75)][i % 4];
         let a = (i / 4) as f32 * std::f32::consts::FRAC_PI_4 + offset * std::f32::consts::PI / 180.0;
         let (sin, cos) = a.sin_cos();
         [radius * cos, radius * sin]
     });
-    let hub = detail_icon_circle::<16>(0.0, 0.0, 0.29);
+    let hub = detail_icon_circle::<16>(0.0, 0.0, 0.33);
     detail_fill_contours(&[&shell, &hub])
 }
 
@@ -1383,6 +1414,38 @@ mod detail_material_tests {
         assert!((gear.width() - 68.16).abs() < 0.5 && (gear.height() - 68.16).abs() < 0.5);
         assert!((ctrl.center().y - layout.play_btn_rect.center().y).abs() < 0.1);
         assert!((gear.left() - ctrl.right() - 14.2).abs() < 0.5);
+    }
+
+    #[test]
+    fn w91_snap_fractional_dpr_rect_quantizes_142_action_faces_without_changing_1x() {
+        let play = Rect::from_min_size(pos2(38.0, 366.5), vec2(210.0, 48.0));
+        let ctrl = Rect::from_min_size(pos2(1209.5, 366.5), vec2(48.0, 48.0));
+        let gear = Rect::from_min_size(pos2(1267.5, 366.5), vec2(48.0, 48.0));
+
+        // At 1.0x DPR, exact logical geometry is preserved unchanged.
+        let frac_1x = Rect::from_min_size(pos2(54.0, 566.6), vec2(399.6, 90.9));
+        assert_eq!(snap_fractional_dpr_rect(frac_1x, 1.0), frac_1x);
+        assert_eq!(snap_fractional_dpr_rect(play, 1.0), play);
+
+        // At SteamOS 1080p DPR=1.42, Play/Ctrl/Gear quantize cleanly to 298x68 and 68x68 px.
+        let dpr = 1.42;
+        for (src, exp_min, exp_size) in [
+            (play, (54.0, 521.0), (298.0, 68.0)),
+            (ctrl, (1718.0, 521.0), (68.0, 68.0)),
+            (gear, (1800.0, 521.0), (68.0, 68.0)),
+        ] {
+            let snapped = snap_fractional_dpr_rect(src, dpr);
+            assert!((snapped.left() * dpr - exp_min.0).abs() < 1e-3);
+            assert!((snapped.top() * dpr - exp_min.1).abs() < 1e-3);
+            assert!((snapped.width() * dpr - exp_size.0).abs() < 1e-3);
+            assert!((snapped.height() * dpr - exp_size.1).abs() < 1e-3);
+        }
+
+        // Refined Controller & Gear silhouettes remain valid, bounded meshes.
+        let pad = detail_pad_mesh();
+        let cog = detail_gear_mesh();
+        assert!(pad.is_valid() && !pad.vertices.is_empty() && pad.indices.len() < 1200);
+        assert!(cog.is_valid() && !cog.vertices.is_empty() && cog.indices.len() < 1200);
     }
 
     #[test]
