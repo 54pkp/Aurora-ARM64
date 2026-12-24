@@ -372,6 +372,26 @@ fn show_recents_heading(odin_recents: bool, ready: bool, scroll: f32) -> bool {
     !odin_recents || !ready || !scroll.is_finite() || scroll > 1.0
 }
 
+// Ordinary side drawers pause page input, but do not replace its visual scene.
+fn home_covered(bp: &BigPicture) -> bool {
+    bp.in_game() || bp.osk_open() || bp.library_filter_drawer.is_some()
+        || bp.cloud_conflict.is_open() || bp.activate_product.is_open() || bp.pin_modal_open()
+        || bp.game_gear_menu.is_some()
+}
+
+fn home_under_drawer(bp: &BigPicture) -> bool {
+    !home_covered(bp) && !bp.launch_dialog && bp.shortcut_picker.is_none()
+        && (bp.menu.is_some() || bp.quick_access.is_some())
+}
+
+fn home_visuals_enabled(bp: &BigPicture, ui: &Ui) -> bool {
+    ui.is_enabled() || home_under_drawer(bp)
+}
+
+fn home_news_visuals_enabled(bp: &BigPicture, ui: &Ui) -> bool {
+    home_visuals_enabled(bp, ui) && (ui.opacity() >= 0.99 || home_under_drawer(bp))
+}
+
 /// Authoritative SteamOS Game Mode Home Screen renderer invoked from `screens::home()`
 /// when `bp.is_steam_skin()`. Returns `(total_content_height, Option<HomeAction>)`.
 pub(crate) fn draw(
@@ -385,10 +405,7 @@ pub(crate) fn draw(
     let glyph_family = bp.active_glyph_family(pad_mode);
     let reduced_motion =
         f.app.prefs.bigpicture_instant_menus || paint::is_reduced_motion_ctx(ui.ctx());
-    let covered = bp.in_game() || bp.osk_open() || bp.menu.is_some()
-        || bp.quick_access.is_some() || bp.library_filter_drawer.is_some()
-        || bp.cloud_conflict.is_open() || bp.activate_product.is_open() || bp.pin_modal_open()
-        || bp.game_gear_menu.is_some();
+    let covered = home_covered(bp);
     let odin_recents = gamepad_recents_enabled(
         f.view,
         ui.ctx().pixels_per_point(),
@@ -401,15 +418,16 @@ pub(crate) fn draw(
     );
     // The active feed owns its bands, not the index of the focused game.
     let news_unit = if !covered && !bp.launch_dialog && bp.shortcut_picker.is_none()
-        && ui.is_enabled() && ui.opacity() >= 0.99 && !f.app.demo && model.installed_ready
+        && home_news_visuals_enabled(bp, ui) && !f.app.demo && model.installed_ready
         && model.active_tab == HomeTab::WhatsNew && model.show_whats_new && !model.carousel.is_empty() {
         gap16::NewsBands::picture_unit(f.view.width(), f.view.height(), f.s).filter(|&u|
             bp.is_steam_skin() && primitives::rect_is_finite(f.view)
                 && !bp.settings.ensure_accessibility_loaded().high_contrast
                 && 75.0 * u >= paint::MIN_HIT_TARGET_PX)
     } else { None };
-    let (mut lb, mut rb) = (f.lb, f.rb);
-    if news_unit.is_some() && !model.news.is_empty() && super::super::handoff::focused(ui.ctx()) {
+    let (mut lb, mut rb) = (ui.is_enabled() && f.lb, ui.is_enabled() && f.rb);
+    if ui.is_enabled() && news_unit.is_some() && !model.news.is_empty()
+        && super::super::handoff::focused(ui.ctx()) {
         let left = super::super::input::take_footer_key(ui.ctx(), egui::Key::F6);
         let right = super::super::input::take_footer_key(ui.ctx(), egui::Key::F7);
         if left || right { bp.gap6_keyboard_edge(); }
@@ -424,6 +442,7 @@ pub(crate) fn draw(
     } else {
         HomeBackdropStyle::Live
     };
+    let start = ui.is_enabled() && f.start;
     draw_inner_with_art(
         bp,
         ui,
@@ -434,7 +453,7 @@ pub(crate) fn draw(
             now: f.now,
             lb,
             rb,
-            start: f.start,
+            start,
             glyph_family: if news_unit.is_some() && bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints) {
                 GlyphFamily::Keyboard
             } else { glyph_family },
@@ -477,9 +496,9 @@ fn draw_inner_with_art(
     bp.set_header_bg_opacity(home_header_bg_opacity(view.top() - top, s));
 
     // Native `LB` / `RB` lower-tab switching.
-    let mut action = if input.lb && !input.rb {
+    let mut action = if ui.is_enabled() && input.lb && !input.rb {
         Some(HomeAction::SelectTab(model.active_tab.step(-1)))
-    } else if input.rb && !input.lb {
+    } else if ui.is_enabled() && input.rb && !input.lb {
         Some(HomeAction::SelectTab(model.active_tab.step(1)))
     } else {
         None
@@ -522,7 +541,7 @@ fn draw_inner_with_art(
         data.insert_temp(key, extent);
         before.is_some_and(|before| before != extent)
     });
-    let wheel_x = if ui.rect_contains_pointer(layout.strip_rect) {
+    let wheel_x = if ui.is_enabled() && ui.rect_contains_pointer(layout.strip_rect) {
         ui.input(|i| i.smooth_scroll_delta.x)
     } else {
         0.0
@@ -588,7 +607,7 @@ fn draw_inner_with_art(
     // Reserve the layer now but bind the image after the lower Home regions
     // have registered pointer focus too. A tab hover must not paint a stale
     // game Hero for one frame, nor replace it with the first card's art.
-    let hero_slot = (backdrop == HomeBackdropStyle::Live && ui.is_enabled()
+    let hero_slot = (backdrop == HomeBackdropStyle::Live && home_visuals_enabled(bp, ui)
         && primitives::rect_is_finite(hero.intersect(clip))).then(|| {
         let painter = ui.painter().with_clip_rect(hero);
         let slot = painter.add(egui::Shape::Noop);
@@ -596,7 +615,7 @@ fn draw_inner_with_art(
     });
 
     let show_heading = show_recents_heading(input.odin_recents, model.installed_ready, view.top() - top);
-    let odin_resting = ui.is_enabled() && !show_heading;
+    let odin_resting = home_visuals_enabled(bp, ui) && !show_heading;
     let news_heading = news_unit.filter(|_| view.top() - top <= 1.0);
     let density = ui.ctx().pixels_per_point();
     let measured_card_rect = |rect| if news_heading.is_some() {
@@ -1013,7 +1032,7 @@ fn overflow_home_tabs(
         .unwrap_or((0., usize::MAX, 0.));
     let visible = row.intersect(clip).intersect(ui.clip_rect());
     let wheel = ui.input(|i| {
-        if i.pointer.hover_pos().is_some_and(|p| visible.contains(p)) {
+        if ui.is_enabled() && i.pointer.hover_pos().is_some_and(|p| visible.contains(p)) {
             i.smooth_scroll_delta.x
         } else {
             0.
@@ -1353,10 +1372,9 @@ fn draw_lower_tabs(
     });
 
     let odin_tabs = input.odin_recents && model.installed_ready && !model.carousel.is_empty();
-    // Same first-screen, enabled state as the Odin resting carousel. Keep
-    // the old legend art on scroll, UI coverage and non-reference states.
+    // Retain the underlying first-screen legend while a side drawer owns input.
     let resting_badge =
-        ui.is_enabled() && !show_recents_heading(odin_tabs, model.installed_ready, view.top() - top);
+        home_visuals_enabled(bp, ui) && !show_recents_heading(odin_tabs, model.installed_ready, view.top() - top);
     let news_focus = bands.is_some() && bp.focus.current.is_some_and(|id| model.news_feed_focus(id));
     if news_focus && let Some((u,_)) = bands {
         let top = (tab_bar_top-10.0*u).max(view.top());
@@ -1371,7 +1389,7 @@ fn draw_lower_tabs(
     ) };
     // The in-flow tab rectangle remains the layout/anchor reference. Only its
     // visual and hit rectangle sticks; the store banner and stories still scroll.
-    let odin_news = odin_tabs && ui.is_enabled() && model.active_tab == HomeTab::WhatsNew
+    let odin_news = odin_tabs && home_visuals_enabled(bp, ui) && model.active_tab == HomeTab::WhatsNew
         && model.show_whats_new && !model.news.is_empty();
     let rail = NewsRail::layout(content_left, content_w, s, odin_news.then_some(view),
         bands.map(|(_, g)| g));
@@ -1491,7 +1509,7 @@ fn draw_lower_tabs(
 
     let mut total_height = (panel_top + panel_h - top + 36.0 * s).max(view.height());
     if let Some(a) = bp.steam_home_navigation.news_anchor { total_height = total_height.max(a + view.height()); }
-    (total_height, action)
+    (total_height, action.filter(|_| ui.is_enabled()))
 }
 
 // ---------- Internal Painting Helpers ----------
@@ -2606,7 +2624,7 @@ fn advance_horizontal_scroller(
     content_w: f32,
     view_w: f32,
 ) {
-    if ui.rect_contains_pointer(row_rect) {
+    if ui.is_enabled() && ui.rect_contains_pointer(row_rect) {
         let dx = ui.input(|i| i.smooth_scroll_delta.x);
         if dx != 0.0 {
             sc.target -= dx;
@@ -3758,6 +3776,56 @@ mod tests {
         assert!(bp.home_backdrop.is_none() && loader.calls.lock().unwrap().is_empty());
         assert!(!second.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
             if m.texture_id == egui::TextureId::Managed(810))));
+    }
+
+    #[test]
+    fn w52_home_side_drawers_keep_hero_news_and_recents_without_background_actions() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        let model = sample_home_model(HomeTab::WhatsNew);
+        let card = &model.carousel[0];
+        let uri = home_draw_fixture_hero_uri(&art::hero(card.app_id), view, screen);
+        ctx.add_texture_loader(std::sync::Arc::new(HeroTestLoader {
+            assets: std::sync::Mutex::new(vec![(uri.clone(), HeroTestState::Ready(811))]),
+            calls: Default::default(),
+        }));
+        bp.focus.current = Some(card.focus_id);
+        let mut baseline = None;
+        for mode in 0..3 {
+            bp.menu = None;
+            bp.quick_access = None;
+            if mode == 1 { bp.open_menu(2.0); }
+            if mode == 2 { bp.open_quick_access(&ctx, super::super::super::quick_access::Section::System, 3.0); }
+            assert!(!home_covered(&bp));
+            let out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(1.0 + mode as f64), ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(screen);
+                if mode == 0 { bp.focus.begin(ui, None, false); }
+                else { bp.focus.pause_frame(); ui.disable(); }
+                assert_eq!(home_under_drawer(&bp), mode != 0);
+                assert!(home_visuals_enabled(&bp, ui));
+                assert!(home_news_visuals_enabled(&bp, ui));
+                let recents = gamepad_recents_enabled(view, 1.0, true, true, home_covered(&bp), || false);
+                let (_, action) = draw_inner_with_art(&mut bp, ui, HomeDrawInput {
+                    view, top: view.top(), scale: 1.5, now: 1.0 + mode as f64,
+                    lb: mode != 0, rb: false, start: mode != 0,
+                    glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: recents,
+                }, &model, HomeBackdropStyle::Live, Some(1.0), None);
+                assert_eq!(action, None);
+                assert_eq!(bp.focus.current, Some(card.focus_id));
+            });
+            assert_eq!(bp.home_backdrop.as_deref(), Some(uri.as_str()));
+            assert!(flatten_clipped_shapes(&out.shapes).iter().any(|shape| matches!(shape,
+                Shape::Mesh(m) if m.texture_id == egui::TextureId::Managed(811))));
+            let hit = ctx.read_response(HomeTab::WhatsNew.id()).expect("News tab").rect;
+            if let Some(expected) = baseline { assert_eq!(hit, expected); }
+            baseline = Some(hit);
+        }
+        bp.launch_dialog = true;
+        assert!(!home_under_drawer(&bp));
     }
 
     #[test]
