@@ -47,7 +47,7 @@ pub(crate) const CALIBRATION_SLIDER_TRACK_H_CSS: f32 = 6.0;
 pub(crate) const CALIBRATION_SLIDER_TRACK_R_CSS: f32 = 3.0;
 pub(crate) const CALIBRATION_SLIDER_THUMB_D_CSS: f32 = 24.0;
 pub(crate) const CALIBRATION_DEFAULT_TRIANGLE_W_CSS: f32 = 13.4;
-pub(crate) const CALIBRATION_DEFAULT_TRIANGLE_H_CSS: f32 = 7.7;
+pub(crate) const CALIBRATION_DEFAULT_TRIANGLE_H_CSS: f32 = 5.0;
 pub(crate) const CALIBRATION_DEFAULT_TRIANGLE_COLOR: Color32 = Color32::from_rgb(0x8B, 0x92, 0x9A);
 pub(crate) const CALIBRATION_DEFAULT_DEADZONE_RAW: u16 = 10_000;
 pub(crate) const CALIBRATION_SLIDER_MAX_RAW: u16 = 20_000;
@@ -296,30 +296,35 @@ pub(crate) fn paint_stick_deadzone_gauge(
     let pt = |dx_css: f32, dy_css: f32| pos2(cx + sign * dx_css * s, cy + dy_css * s);
 
     // Outer edge of the partial controller body (measured from SteamOS LInputs/RInputs)
-    let outer_edge: [(f32, f32); 13] = [
-        (-183.5, 84.0),
-        (-181.0, 70.0),
-        (-175.3, 45.0),
-        (-167.2, 15.0),
-        (-158.5, -15.0),
-        (-148.5, -45.0),
-        (-138.0, -70.0),
-        (-122.5, -88.0),
-        (-114.0, -100.0),
-        (-97.5, -108.0),
-        (-70.0, -110.2),
-        (95.0, -110.2),
-        (215.0, -110.2),
+    let outer_edge: [(f32, f32); 18] = [
+        (-183.0, 82.1),
+        (-180.2, 65.2),
+        (-176.0, 48.3),
+        (-171.7, 31.4),
+        (-166.8, 14.5),
+        (-161.9, -2.4),
+        (-156.9, -19.3),
+        (-151.3, -36.2),
+        (-145.7, -53.1),
+        (-137.9, -70.0),
+        (-132.3, -78.5),
+        (-123.1, -86.9),
+        (-118.2, -95.4),
+        (-102.0, -104.9),
+        (-85.1, -110.2),
+        (-68.2, -111.2),
+        (-34.4, -109.1),
+        (215.0, -109.1),
     ];
     let body_dark = Color32::from_rgb(0x0D, 0x13, 0x1B); // exact measured #0D131B interior
 
     // Smooth vertically + horizontally fading dark controller body fill (matches full dark
     // interior down to dy=+45, smooth vertical fade dy=+45..+94, and horizontal fade dx=+100..+232).
     let rows_y: [(f32, u8); 9] = [
-        (-110.0, 255),
-        (-96.0, 255),
+        (-109.1, 255),
+        (-95.4, 255),
         (-70.0, 255),
-        (-15.0, 255),
+        (-19.3, 255),
         (45.0, 245),
         (60.0, 185),
         (72.0, 115),
@@ -327,16 +332,16 @@ pub(crate) fn paint_stick_deadzone_gauge(
         (94.0, 0),
     ];
     let left_x_at_y = |y: f32| -> f32 {
-        if y <= -100.0 {
-            -97.5 + (y + 108.0) * (-16.5 / 8.0)
-        } else if y <= -88.0 {
-            -114.0 + (y + 100.0) * (-8.5 / 12.0)
+        if y <= -95.4 {
+            -90.0 + (y + 109.1) * (-28.2 / 13.7)
+        } else if y <= -86.9 {
+            -118.2 + (y + 95.4) * (-4.9 / 8.5)
         } else if y <= -70.0 {
-            -122.5 + (y + 88.0) * (-15.5 / 18.0)
-        } else if y <= 15.0 {
-            -138.0 + (y + 70.0) * (-29.2 / 85.0)
+            -123.1 + (y + 86.9) * (-14.8 / 16.9)
+        } else if y <= 14.5 {
+            -137.9 + (y + 70.0) * (-28.9 / 84.5)
         } else {
-            -167.2 + (y - 15.0) * (-18.8 / 79.0)
+            -166.8 + (y - 14.5) * (-19.0 / 79.5)
         }
     };
     let mut body_mesh = Mesh::default();
@@ -380,46 +385,51 @@ pub(crate) fn paint_stick_deadzone_gauge(
     let contour_pts: Vec<Pos2> = outer_edge.iter().map(|&(dx, dy)| pt(dx, dy)).collect();
     p.add(Shape::line(contour_pts, wire_main));
     let bumper_pts = vec![
-        pt(-126.0, -84.0),
-        pt(-108.0, -104.5),
-        pt(-80.0, -111.6),
-        pt(-60.0, -111.6),
-        pt(-40.0, -110.2),
+        pt(-118.9, -91.6),
+        pt(-102.0, -96.4),
+        pt(-85.1, -101.4),
+        pt(-68.2, -104.2),
+        pt(-51.3, -107.7),
     ];
     p.add(Shape::line(bumper_pts, wire_mid));
 
-    // Exact measured hardware details (D-pad / ABXY, center Guide circle, LED, Menu/View pill,
-    // and opposite analog stick concentric rings).
+    // Exact measured hardware details (12-vertex D-pad cross / ABXY, center Guide circle, LED,
+    // Menu/View pill, and opposite analog stick concentric rings).
     match side {
         StickCalibrationSide::Left => {
-            let dp = pt(-109.7, -37.0);
-            let arm = 32.4 * s;
-            let thick = 11.5 * s;
-            let r_c = primitives::corner_radius(3.0 * s);
-            p.rect_stroke(Rect::from_center_size(dp, vec2(arm * 2.0, thick * 2.0)), r_c, wire_mid, StrokeKind::Inside);
-            p.rect_stroke(Rect::from_center_size(dp, vec2(thick * 2.0, arm * 2.0)), r_c, wire_mid, StrokeKind::Inside);
-            p.circle_stroke(pt(88.9, -40.9), 21.0 * s, wire_mid);
-            p.circle_stroke(pt(81.5, -76.8), 3.1 * s, wire_mid);
-            let menu_pill = Rect::from_center_size(pt(181.1, -76.8), vec2(38.0 * s, 14.8 * s));
+            let (dx, dy) = (-113.5_f32, -39.0_f32);
+            let ax = 34.5_f32;
+            let ay = 40.5_f32;
+            let t = 14.2_f32;
+            let cross = vec![
+                pt(dx - t, dy - ay), pt(dx + t, dy - ay),
+                pt(dx + t, dy - t), pt(dx + ax, dy - t),
+                pt(dx + ax, dy + t), pt(dx + t, dy + t),
+                pt(dx + t, dy + ay), pt(dx - t, dy + ay),
+                pt(dx - t, dy + t), pt(dx - ax, dy + t),
+                pt(dx - ax, dy - t), pt(dx - t, dy - t),
+            ];
+            p.add(Shape::closed_line(cross, wire_mid));
+            p.circle_stroke(pt(81.4, -38.7), 21.0 * s, wire_mid);
+            p.circle_stroke(pt(81.4, -76.7), 3.1 * s, wire_mid);
+            let menu_pill = Rect::from_center_size(pt(181.1, -76.7), vec2(38.0 * s, 14.8 * s));
             p.rect_stroke(menu_pill, primitives::corner_radius(7.4 * s), wire_mid, StrokeKind::Inside);
-            let opp = pt(156.8, 10.6);
-            p.circle_stroke(opp, 45.4 * s, wire_soft);
-            p.circle_stroke(opp, 33.5 * s, wire_mid);
-            p.circle_stroke(opp, 24.0 * s, wire_soft);
+            let opp = pt(158.5, 0.4);
+            p.circle_stroke(opp, 33.8 * s, wire_soft);
+            p.circle_stroke(opp, 25.7 * s, wire_mid);
         }
         StickCalibrationSide::Right => {
             let fr = 16.0 * s;
-            for &(dx, dy) in &[(-99.1, -65.7), (-129.6, -35.2), (-99.1, -4.7), (-68.6, -35.2)] {
+            for &(dx, dy) in &[(-97.0, -61.2), (-129.7, -35.9), (-94.2, -1.7), (-71.6, -31.6)] {
                 p.circle_stroke(pt(dx, dy), fr, wire_mid);
             }
-            p.circle_stroke(pt(89.0, -40.9), 21.0 * s, wire_mid);
-            p.circle_stroke(pt(81.9, -76.8), 3.1 * s, wire_mid);
-            let view_pill = Rect::from_center_size(pt(181.2, -76.4), vec2(37.3 * s, 15.5 * s));
+            p.circle_stroke(pt(81.2, -38.7), 21.0 * s, wire_mid);
+            p.circle_stroke(pt(81.9, -76.7), 3.1 * s, wire_mid);
+            let view_pill = Rect::from_center_size(pt(180.5, -76.4), vec2(36.0 * s, 15.5 * s));
             p.rect_stroke(view_pill, primitives::corner_radius(7.7 * s), wire_mid, StrokeKind::Inside);
-            let opp = pt(155.2, 10.6);
-            p.circle_stroke(opp, 45.4 * s, wire_soft);
-            p.circle_stroke(opp, 33.5 * s, wire_mid);
-            p.circle_stroke(opp, 24.0 * s, wire_soft);
+            let opp = pt(156.5, 0.4);
+            p.circle_stroke(opp, 33.8 * s, wire_soft);
+            p.circle_stroke(opp, 25.7 * s, wire_mid);
         }
     }
 
@@ -444,7 +454,7 @@ pub(crate) fn paint_stick_deadzone_gauge(
         );
     }
 
-    // Live stick dot (`10 CSS` diameter = `5.0 CSS` radius, `#E0E6EA` + `#B6C4CC` halo)
+    // Live stick bull's-eye dot (`10 CSS` diameter = `5.0 CSS` radius, `#E0E6EA` outer/core + `#B6C4CC` mid ring)
     let (mut sx, mut sy) = stick_xy;
     if !sx.is_finite() { sx = 0.0; }
     if !sy.is_finite() { sy = 0.0; }
@@ -455,8 +465,9 @@ pub(crate) fn paint_stick_deadzone_gauge(
     }
     let travel = (gauge.outer_radius - gauge.dot_radius).max(0.0);
     let dot_pos = gauge.center + vec2(sx * travel, sy * travel);
-    p.circle_filled(dot_pos, gauge.dot_radius + 1.0 * s, CALIBRATION_DOT_HALO);
     p.circle_filled(dot_pos, gauge.dot_radius, CALIBRATION_DOT_FILL);
+    p.circle_filled(dot_pos, gauge.dot_radius * 0.70, CALIBRATION_DOT_HALO);
+    p.circle_filled(dot_pos, gauge.dot_radius * 0.42, CALIBRATION_DOT_FILL);
 }
 
 /// Paint the official `1007 × 100 CSS` Calibration deadzone slider card
@@ -521,11 +532,11 @@ pub(crate) fn paint_calibration_slider_card(
         p.rect_filled(Rect::from_min_size(track.min, vec2(fill_w, track_h)), track_cr, SpPalette::BLUE_8);
     }
 
-    // Default-value inverted triangle (`13.4 × 7.7 CSS #8B929A`) directly above default tick
+    // Default-value inverted triangle (`13.4 × 5.0 CSS #8B929A`) directly above default tick
     let tri_w = CALIBRATION_DEFAULT_TRIANGLE_W_CSS * s;
     let tri_h = CALIBRATION_DEFAULT_TRIANGLE_H_CSS * s;
     let def_x = track.left() + track.width() * default_frac;
-    let tri_tip_y = track.center().y - 13.5 * s;
+    let tri_tip_y = track.center().y - 13.2 * s;
     let triangle = vec![
         pos2(def_x - tri_w * 0.5, tri_tip_y - tri_h),
         pos2(def_x + tri_w * 0.5, tri_tip_y - tri_h),
@@ -1410,7 +1421,7 @@ mod tests {
         defs.families.insert(FontFamily::Name("semibold".into()), build_family("inter-med", "cjk-med"));
         defs.families.insert(FontFamily::Name("bold".into()), build_family("inter-bold", "cjk-bold"));
 
-        let desc = "调整摇杆死区以修复无法准确回中的摇杆的“漂移”问题。 若想针对每款游戏单独覆盖此死区偏好设置，请在对应游戏的 Steam 输入配置摇杆设置中，更改“死区来源”下拉菜单中的设置。";
+        let desc = "调整摇杆死区以修复无法准确回中的摇杆的“漂移”问题。若想针对每款游戏单独覆盖此死区偏好设置，请在对应游戏的 Steam 输入配置摇杆设置中，更改“死区来源”下拉菜单中的设置。";
         for (name, side, slider_title) in [
             ("tb1d3.controller.cal.linputs", StickCalibrationSide::Left, "左摇杆死区"),
             ("tb1d3.controller.cal.rinputs", StickCalibrationSide::Right, "右摇杆死区"),

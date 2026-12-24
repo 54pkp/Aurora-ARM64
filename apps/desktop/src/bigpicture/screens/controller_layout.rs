@@ -1861,7 +1861,7 @@ fn layout_action_row(
             value_w.max(1.0),
         );
     }
-    if hit.focused {
+    if hit.focused && !steam_skin {
         bp.focus.ring_around(rect, 6.0 * s);
     }
     hit
@@ -2148,7 +2148,13 @@ fn draw_steam_configurator_editor(
         } else {
             State::Normal
         };
-        let g_state = if g_hit.focused { State::Focused } else { State::Normal };
+        let g_state = if g_hit.focused {
+            State::Focused
+        } else if val == "Unbound" || val.is_empty() {
+            State::Disabled
+        } else {
+            State::Normal
+        };
         cfg_paint::paint_binding_row_card(
             ui.painter(), card, cs, row_focused, glyph, family, label, val, is_dropdown, p_state, g_state,
         );
@@ -2181,7 +2187,7 @@ fn draw_steam_configurator_editor(
         };
         let g_state = if g_hit.focused {
             State::Focused
-        } else if val == "Unbound" {
+        } else if val == "Unbound" || val.is_empty() {
             State::Disabled
         } else {
             State::Normal
@@ -2857,7 +2863,17 @@ fn show_document(
         );
         let hit = bp.focus.item(ui, key(index + 2), row, ui.clip_rect(), Place::Page);
         if hit.focused {
-            bp.focus.ring_around(row, 6.0 * f.s);
+            if f.is_steam_skin() {
+                bp.focus.hide_ring();
+                ui.painter().rect_stroke(
+                    row,
+                    paint::radius(cfg_paint::EDITOR_CARD_RADIUS_CSS * f.s),
+                    egui::Stroke::new((2.0 * f.s).max(1.5), egui::Color32::WHITE),
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                bp.focus.ring_around(row, 6.0 * f.s);
+            }
         }
         *y = row.bottom() + gap;
     }
@@ -3927,7 +3943,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             }
                         }
                         if preview_hit.focused {
-                            bp.focus.ring_around(prev_rect, 8.0 * s);
+                            bp.focus.hide_ring();
+                            ui.painter().rect_stroke(
+                                prev_rect,
+                                paint::radius(cfg_paint::EDITOR_CARD_RADIUS_CSS * s),
+                                egui::Stroke::new((2.0 * s).max(1.5), egui::Color32::WHITE),
+                                egui::StrokeKind::Inside,
+                            );
                         }
                     }
 

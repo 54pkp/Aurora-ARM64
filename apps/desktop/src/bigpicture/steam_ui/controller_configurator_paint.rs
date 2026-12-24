@@ -234,13 +234,13 @@ impl From<glyphs::SteamGlyph> for ConfiguratorIcon {
 fn paint_dpad_cross_with_dir(p: &Painter, rect: Rect, dir: Option<(f32, f32)>, fill: Color32, ink: Color32) {
     let c = rect.center();
     let side = rect.width().min(rect.height());
-    let arm_len = side * 0.88;
-    let arm_t = side * 0.30;
+    let arm_len = side * 0.94;
+    let arm_t = side * 0.34;
     let cr = primitives::corner_radius((side * 0.06).max(1.0));
     p.rect_filled(Rect::from_center_size(c, vec2(arm_len, arm_t)), cr, fill);
     p.rect_filled(Rect::from_center_size(c, vec2(arm_t, arm_len)), cr, fill);
     if let Some((dx, dy)) = dir {
-        // Dark directional chevron/dot on the active arm matching SteamOS directional D-pad glyphs
+        // Dark directional chevron on the active arm matching SteamOS directional D-pad glyphs
         let tip = c + vec2(dx * side * 0.31, dy * side * 0.31);
         let aw = side * 0.095;
         let ah = side * 0.075;
@@ -254,8 +254,6 @@ fn paint_dpad_cross_with_dir(p: &Painter, rect: Rect, dir: Option<(f32, f32)>, f
             vec![pos2(tip.x - ah, tip.y - aw), pos2(tip.x + ah, tip.y), pos2(tip.x - ah, tip.y + aw)]
         };
         p.add(Shape::convex_polygon(pts, ink, Stroke::NONE));
-    } else {
-        p.circle_filled(c, side * 0.085, ink.gamma_multiply(0.35));
     }
 }
 
@@ -273,25 +271,25 @@ fn paint_trackpad_glyph(
     let lbl = if is_left { "L" } else { "R" };
     match mode {
         0 => {
-            // Trackpad click: square white L/R pad + small downward click triangle on top
-            let box_s = side * 0.68;
-            let box_r = Rect::from_center_size(pos2(c.x, c.y + side * 0.10), vec2(box_s, box_s));
+            // Trackpad click: crisp square white L/R pad + downward click triangle on top
+            let box_s = side * 0.80;
+            let box_r = Rect::from_center_size(pos2(c.x, c.y + side * 0.11), vec2(box_s, box_s * 0.90));
             p.rect_filled(box_r, primitives::corner_radius((2.0 * s).max(1.2)), fill);
-            paint::line(p, box_r.center(), Align2::CENTER_CENTER, lbl, w::font_bold((box_s * 0.62).max(5.5)), ink, box_s);
-            let ty = box_r.top() - side * 0.10;
-            let tw = side * 0.16;
+            paint::line(p, box_r.center(), Align2::CENTER_CENTER, lbl, w::font_bold((box_s * 0.56).max(5.5)), ink, box_s);
+            let ty = box_r.top() - side * 0.09;
+            let tw = side * 0.17;
             let th = side * 0.11;
             p.add(Shape::convex_polygon(
-                vec![pos2(c.x - tw, ty - th), pos2(c.x + tw, ty - th), pos2(c.x, ty + th * 0.4)],
+                vec![pos2(c.x - tw, ty - th), pos2(c.x + tw, ty - th), pos2(c.x, ty + th * 0.5)],
                 fill,
                 Stroke::NONE,
             ));
         }
         1 => {
             // Trackpad touch: outer rounded outline frame + inner white L/R square
-            let outer = Rect::from_center_size(c, vec2(side * 0.86, side * 0.86));
+            let outer = Rect::from_center_size(c, vec2(side * 0.88, side * 0.88));
             p.rect_stroke(outer, primitives::corner_radius((2.5 * s).max(1.5)), Stroke::new((1.4 * s).max(1.0), fill), StrokeKind::Inside);
-            let inner = Rect::from_center_size(c, vec2(side * 0.62, side * 0.62));
+            let inner = Rect::from_center_size(c, vec2(side * 0.64, side * 0.64));
             p.rect_filled(inner, primitives::corner_radius((1.5 * s).max(1.0)), fill);
             paint::line(p, inner.center(), Align2::CENTER_CENTER, lbl, w::font_bold((inner.width() * 0.64).max(5.5)), ink, inner.width());
         }
@@ -443,7 +441,7 @@ fn paint_controller_glyph(
                 match glyph {
                     glyphs::SteamGlyph::FaceConfirm => SpPalette::PLAY_GREEN,
                     glyphs::SteamGlyph::FaceBack => SpPalette::DANGER,
-                    glyphs::SteamGlyph::FaceX => SpPalette::BLUE_9,
+                    glyphs::SteamGlyph::FaceX => SpPalette::BLUE_8,
                     glyphs::SteamGlyph::FaceY => SpPalette::AMBER,
                     _ => fill,
                 }
@@ -492,8 +490,15 @@ fn paint_controller_glyph(
             }
         }
         glyphs::SteamGlyph::Lb | glyphs::SteamGlyph::Rb if family == paint::GlyphFamily::SteamDeck => {
-            let box_r = Rect::from_center_size(c, vec2(side * 0.96, side * 0.88));
-            p.rect_filled(box_r, primitives::corner_radius((2.2 * s).max(1.5)), fill);
+            let box_r = Rect::from_center_size(c, vec2(side * 0.99, side * 0.92));
+            let r_sm = (2.0 * s).max(1.5).round() as u8;
+            let r_lg = (4.5 * s).max(3.0).round() as u8;
+            let cr = if glyph == glyphs::SteamGlyph::Lb {
+                CornerRadius { nw: r_lg, ne: r_sm, sw: r_sm, se: r_sm }
+            } else {
+                CornerRadius { nw: r_sm, ne: r_lg, sw: r_sm, se: r_sm }
+            };
+            p.rect_filled(box_r, cr, fill);
             let txt = if glyph == glyphs::SteamGlyph::Lb { "L1" } else { "R1" };
             paint::line(p, c, Align2::CENTER_CENTER, txt, w::font_bold((side * 0.48).max(6.0)), ink, box_r.width());
         }
@@ -505,8 +510,15 @@ fn paint_controller_glyph(
             paint::line(p, c, Align2::CENTER_CENTER, txt, w::font_bold((side * 0.40).max(5.5)), ink, box_r.width());
         }
         glyphs::SteamGlyph::Lt | glyphs::SteamGlyph::Rt if family == paint::GlyphFamily::SteamDeck => {
-            let box_r = Rect::from_center_size(c, vec2(side * 0.92, side * 0.88));
-            p.rect_filled(box_r, primitives::corner_radius((2.2 * s).max(1.5)), fill);
+            let box_r = Rect::from_center_size(c, vec2(side * 0.98, side * 0.92));
+            let r_sm = (2.0 * s).max(1.5).round() as u8;
+            let r_lg = (5.0 * s).max(3.2).round() as u8;
+            let cr = if glyph == glyphs::SteamGlyph::Lt {
+                CornerRadius { nw: r_sm, ne: r_sm, sw: r_lg, se: r_sm }
+            } else {
+                CornerRadius { nw: r_sm, ne: r_sm, sw: r_sm, se: r_lg }
+            };
+            p.rect_filled(box_r, cr, fill);
             let txt = if glyph == glyphs::SteamGlyph::Lt { "L2" } else { "R2" };
             paint::line(p, c, Align2::CENTER_CENTER, txt, w::font_bold((side * 0.46).max(6.0)), ink, box_r.width());
         }
@@ -530,7 +542,7 @@ fn paint_controller_glyph(
         glyphs::SteamGlyph::LStick | glyphs::SteamGlyph::RStick | glyphs::SteamGlyph::L3 | glyphs::SteamGlyph::R3
             if family != paint::GlyphFamily::Keyboard =>
         {
-            // SteamOS mushroom stick silhouette with L/R or L3/R3 label
+            // SteamOS mushroom stick silhouette with L/R on Xbox and L3/R3 on Steam Deck clicks
             let cap = Rect::from_center_size(pos2(c.x, c.y + side * 0.08), vec2(side * 0.84, side * 0.50));
             p.rect_filled(cap, primitives::corner_radius(side * 0.14), fill);
             let stem = Rect::from_center_size(pos2(c.x, c.y + side * 0.32), vec2(side * 0.42, side * 0.22));
@@ -545,17 +557,18 @@ fn paint_controller_glyph(
                     Stroke::NONE,
                 ));
             }
-            let lbl = match glyph {
-                glyphs::SteamGlyph::LStick => "L",
-                glyphs::SteamGlyph::RStick => "R",
-                glyphs::SteamGlyph::L3 => "L3",
-                glyphs::SteamGlyph::R3 => "R3",
+            let lbl = match (family, glyph) {
+                (paint::GlyphFamily::Xbox, glyphs::SteamGlyph::L3) | (_, glyphs::SteamGlyph::LStick) => "L",
+                (paint::GlyphFamily::Xbox, glyphs::SteamGlyph::R3) | (_, glyphs::SteamGlyph::RStick) => "R",
+                (_, glyphs::SteamGlyph::L3) => "L3",
+                (_, glyphs::SteamGlyph::R3) => "R3",
                 _ => "",
             };
             paint::line(p, cap.center(), Align2::CENTER_CENTER, lbl, w::font_bold((side * 0.34).max(5.5)), ink, cap.width());
         }
         glyphs::SteamGlyph::View if family != paint::GlyphFamily::Keyboard => {
-            let pill = Rect::from_center_size(c, vec2(w_px.max(side * 1.02), (side * 0.56).min(h_px)));
+            let pill_h = if w_px > h_px * 1.25 { (h_px * 0.72).max(side * 0.56) } else { (side * 0.56).min(h_px) };
+            let pill = Rect::from_center_size(c, vec2(w_px.max(side * 1.04), pill_h));
             p.rect_filled(pill, primitives::corner_radius(pill.height() * 0.5), fill);
             if family == paint::GlyphFamily::Xbox {
                 // Xbox Back/View pill with left-pointing arrow matching SteamOS preview golden
@@ -567,13 +580,16 @@ fn paint_controller_glyph(
                     Stroke::NONE,
                 ));
             } else {
-                let sw = (pill.height() * 0.11).clamp(1.0, 2.0);
-                let bw = pill.height() * 0.42;
-                let bh = pill.height() * 0.36;
-                let shift = pill.height() * 0.12;
-                p.rect_stroke(Rect::from_center_size(c - vec2(shift, shift), vec2(bw, bh)), CornerRadius::ZERO, Stroke::new(sw, ink), StrokeKind::Middle);
-                p.rect_filled(Rect::from_center_size(c + vec2(shift, shift), vec2(bw, bh)), CornerRadius::ZERO, fill);
-                p.rect_stroke(Rect::from_center_size(c + vec2(shift, shift), vec2(bw, bh)), CornerRadius::ZERO, Stroke::new(sw, ink), StrokeKind::Middle);
+                // Steam Deck View glyph: open back-left L-bracket + solid dark front-right rectangle
+                let sw = (pill.height() * 0.14).clamp(1.2, 2.4);
+                let bw = pill.height() * 0.48;
+                let bh = pill.height() * 0.42;
+                let shift_x = pill.height() * 0.16;
+                let shift_y = pill.height() * 0.12;
+                let back = Rect::from_center_size(c - vec2(shift_x, shift_y), vec2(bw, bh));
+                let front = Rect::from_center_size(c + vec2(shift_x, shift_y), vec2(bw, bh));
+                p.add(Shape::line(vec![back.left_bottom(), back.left_top(), back.right_top()], Stroke::new(sw, ink)));
+                p.rect_filled(front, CornerRadius::ZERO, ink);
             }
         }
         glyphs::SteamGlyph::Menu if family != paint::GlyphFamily::Keyboard => {
@@ -940,7 +956,7 @@ pub(crate) fn paint_summary_side_group(
     y += header_h;
     if let Some(mode) = group.mode_label {
         paint::line(p, pos2(heading_x, y + 7.75 * s), Align2::LEFT_CENTER, mode, w::font(10.0 * s), SpPalette::FIELD_LABEL, max_w);
-        y += mode_h + 1.5 * s;
+        y += mode_h;
     }
     for &row in group.rows {
         let row_rect = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), row_step));
@@ -975,11 +991,18 @@ pub(crate) fn paint_device_wireframe(
     match device {
         SummaryDeviceKind::SteamDeck => {
             // Exact measured stage coordinates inside 833 x 468.5 stage:
-            // Outer shell: x=231.7..601.3 (w=369.6), y=104.1..249.1 -> top y=240px, bot y=573px
+            // Outer shell: x=231.7..601.3, y=104.1..249.1 with exact top (30.5) vs bottom (37.0) radii
             let body = Rect::from_min_max(sp(231.7, 104.1), sp(601.3, 249.1));
-            p.rect_stroke(body, primitives::corner_radius(30.5 * sx), deck_outer_stroke, StrokeKind::Inside);
+            let r_top = (30.5 * sx).round().clamp(1.0, 255.0) as u8;
+            let r_bot = (37.0 * sx).round().clamp(1.0, 255.0) as u8;
+            p.rect_stroke(
+                body,
+                CornerRadius { nw: r_top, ne: r_top, sw: r_bot, se: r_bot },
+                deck_outer_stroke,
+                StrokeKind::Inside,
+            );
 
-            // Top shoulder bumper / trigger lips (`L1/L2`, `R1/R2`, y=100.2..104.1)
+            // Top shoulder bumpers (`L1/R1`) + Volume (`-`/`+`) + Power button pips above y=104.1
             for (x_out, x_mid, x_in) in [(245.5, 252.0, 288.0), (587.5, 581.0, 545.0)] {
                 let bump = vec![
                     sp(x_out, 105.5),
@@ -989,45 +1012,62 @@ pub(crate) fn paint_device_wireframe(
                 ];
                 p.add(Shape::line(bump, subtle));
             }
+            for (bx0, bx1) in [(321.1_f32, 328.9), (334.5, 342.3), (502.4, 509.8)] {
+                let pip = Rect::from_min_max(sp(bx0, 101.6), sp(bx1, 104.1));
+                p.rect_stroke(pip, CornerRadius::ZERO, subtle, StrokeKind::Inside);
+            }
 
             // Center 16:10 display bezel (`x=317.15..514.55`, `y=114.97..238.20`, lands on exact y=265..548px)
             let screen = Rect::from_min_max(sp(317.15, 114.97), sp(514.55, 238.20));
             p.rect_stroke(screen, CornerRadius::ZERO, deck_outer_stroke, StrokeKind::Inside);
 
-            // Left & right square trackpads (`centers (285.5, 174.6)` & `(547.1, 174.6)`, `39.9 x 39.5`)
+            // Left & right square trackpads (`centers (285.48, 174.63)` & `(547.09, 174.63)`, `39.9 x 39.5`)
             for pad_cx in [285.48_f32, 547.09] {
                 let pad = Rect::from_center_size(sp(pad_cx, 174.63), vec2(39.91 * sx, 39.48 * sy));
                 p.rect_stroke(pad, primitives::corner_radius(5.0 * sx), subtle, StrokeKind::Inside);
             }
 
-            // Left & right analog sticks (`centers (288.7, 133.4)` & `(543.4, 133.4)`, `r=10.2` outer)
+            // Left & right analog sticks (`centers (288.73, 133.41)` & `(543.40, 133.41)`, `r=10.2` outer)
             for stick_cx in [288.73_f32, 543.40] {
                 let stick_c = sp(stick_cx, 133.41);
                 p.circle_stroke(stick_c, 10.2 * sx, subtle);
                 p.circle_stroke(stick_c, 6.8 * sx, subtle);
             }
 
-            // Upper View / Menu tiny oval pills (`(275.1, 113.7)` & `(557.9, 113.7)`, `13.0 x 6.1`)
+            // Upper View / Menu tiny oval pills (`(275.06, 113.67)` & `(557.94, 113.67)`, `13.0 x 6.1`)
             for pill_cx in [275.06_f32, 557.94] {
                 let top_pill = Rect::from_center_size(sp(pill_cx, 113.67), vec2(13.02 * sx, 6.07 * sy));
                 p.rect_stroke(top_pill, primitives::corner_radius(top_pill.height() * 0.5), subtle, StrokeKind::Inside);
             }
 
-            // Lower STEAM / QAM pill outlines (`(295.5, 205.9)` & `(537.1, 205.9)`, `20.0 x 8.2`)
-            for pill_cx in [295.45_f32, 537.11] {
+            // Lower Steam/Guide & QAM pill outlines (`(295.45, 205.86)` & `(537.11, 205.86)`, `20.0 x 8.2`)
+            for (idx, pill_cx) in [295.45_f32, 537.11].into_iter().enumerate() {
                 let bot_pill = Rect::from_center_size(sp(pill_cx, 205.86), vec2(19.96 * sx, 8.24 * sy));
                 p.rect_stroke(bot_pill, primitives::corner_radius(bot_pill.height() * 0.5), subtle, StrokeKind::Inside);
+                if idx == 1 {
+                    let pc = bot_pill.center();
+                    for off in [-3.4_f32, 0.0, 3.4] {
+                        p.circle_filled(pc + vec2(off * sx, 0.0), (1.0 * sx).max(1.2), WIREFRAME_STROKE_COLOR);
+                    }
+                }
             }
 
-            // Left D-pad cross outline (`center (255.8, 126.5)`, `29.9 x 27.3`)
-            let dp = sp(255.76, 126.47);
-            let h_arm = 29.94 * sx;
-            let v_arm = 27.33 * sy;
-            let thick = 9.0 * sx;
-            p.rect_stroke(Rect::from_center_size(dp, vec2(h_arm, thick)), CornerRadius::ZERO, subtle, StrokeKind::Inside);
-            p.rect_stroke(Rect::from_center_size(dp, vec2(thick, v_arm)), CornerRadius::ZERO, subtle, StrokeKind::Inside);
+            // Left D-pad clean 12-vertex cross outline (`center (255.76, 126.47)`, zero internal seams)
+            let (dx, dy) = (255.76_f32, 126.47_f32);
+            let ax = 14.97_f32;
+            let ay = 13.66_f32;
+            let t = 4.5_f32;
+            let dpad_cross = vec![
+                sp(dx - t, dy - ay), sp(dx + t, dy - ay),
+                sp(dx + t, dy - t), sp(dx + ax, dy - t),
+                sp(dx + ax, dy + t), sp(dx + t, dy + t),
+                sp(dx + t, dy + ay), sp(dx - t, dy + ay),
+                sp(dx - t, dy + t), sp(dx - ax, dy + t),
+                sp(dx - ax, dy - t), sp(dx - t, dy - t),
+            ];
+            p.add(Shape::closed_line(dpad_cross, subtle));
 
-            // Right ABXY cluster circles WITH `Y/B/A/X` letters (`center (578.3, 125.0)`)
+            // Right ABXY cluster circles WITH `Y/B/A/X` letters (`center (578.33, 124.95)`)
             let face_c = sp(578.33, 124.95);
             let fr = 5.4 * sx;
             let fo = 10.8 * sx;
@@ -1040,112 +1080,141 @@ pub(crate) fn paint_device_wireframe(
         }
         SummaryDeviceKind::Xbox => {
             // Exact measured symmetric Xbox stroke centerline inside 833 x 468.5 stage
-            // (mirror axis x=416.5, top crest 46.4, center top 53.8, bottom arch 230.6, 3.2px #67707B).
-            const HALF_LEFT: [(f32, f32); 27] = [
-                (416.5, 53.8),
-                (366.6, 53.8),
-                (355.8, 49.2),
-                (344.9, 46.4),
-                (331.9, 47.9),
-                (316.7, 52.5),
-                (301.5, 60.3),
-                (288.7, 75.9),
-                (278.3, 86.8),
-                (270.9, 102.0),
-                (264.4, 119.3),
-                (257.5, 138.8),
-                (250.6, 160.5),
-                (244.3, 182.2),
-                (239.1, 203.9),
-                (235.4, 225.6),
-                (233.6, 245.1),
-                (234.1, 262.5),
-                (237.1, 277.7),
-                (243.8, 290.7),
-                (254.7, 299.4),
-                (271.2, 303.0),
-                (282.0, 301.1),
-                (295.0, 285.9),
-                (308.0, 266.2),
-                (321.1, 248.2),
-                (336.2, 235.1),
+            // (mirror axis x=417.0, top crest 46.6, center top 53.8, bottom arch 230.6, 3.2px #67707B).
+            const HALF_LEFT: [(f32, f32); 29] = [
+                (417.0, 53.8),
+                (368.0, 53.8),
+                (358.0, 51.4),
+                (348.0, 47.0),
+                (340.0, 46.6),
+                (330.0, 48.2),
+                (318.0, 52.2),
+                (304.0, 59.4),
+                (290.0, 73.5),
+                (280.5, 84.5),
+                (271.5, 101.0),
+                (265.2, 118.0),
+                (258.5, 137.0),
+                (251.2, 159.0),
+                (244.8, 181.0),
+                (239.4, 203.0),
+                (235.6, 224.5),
+                (233.8, 245.5),
+                (234.2, 261.5),
+                (236.6, 276.0),
+                (242.8, 289.2),
+                (250.5, 297.2),
+                (263.5, 302.6),
+                (279.5, 301.8),
+                (288.5, 294.8),
+                (297.8, 281.2),
+                (307.2, 267.2),
+                (317.8, 252.8),
+                (334.5, 236.2),
             ];
-            let mut silhouette: Vec<Pos2> = Vec::with_capacity(56);
-            // Right half (mirrored around exact Xbox SVG axis x=417.0 -> 834.0 - lx)
+            let mut silhouette: Vec<Pos2> = Vec::with_capacity(64);
             for &(lx, y) in &HALF_LEFT {
                 silhouette.push(sp(834.0 - lx, y));
             }
-            silhouette.push(sp(834.0 - 351.4, 231.0));
+            silhouette.push(sp(834.0 - 352.0, 231.0));
             silhouette.push(sp(834.0 - 373.1, 230.6));
-            // Left arch -> left handle -> left shoulder -> top center
             silhouette.push(sp(373.1, 230.6));
-            silhouette.push(sp(351.4, 231.0));
+            silhouette.push(sp(352.0, 231.0));
             for &(lx, y) in HALF_LEFT.iter().rev() {
                 silhouette.push(sp(lx, y));
             }
             p.add(Shape::closed_line(silhouette, xbox_outer_stroke));
 
-            // Inner shoulder bumper seam curves (LB / RB, exact measured 2.4px #67707B arcs)
-            let bumper_stroke = Stroke::new((2.4 * (scale / 2.305)).clamp(1.2, 3.0), Color32::from_rgb(0x67, 0x70, 0x7B));
-            const BUMPER_LEFT: [(f32, f32); 7] = [
-                (290.7, 75.5),
-                (303.7, 68.5),
-                (316.7, 63.3),
-                (329.7, 59.7),
-                (342.7, 57.9),
-                (355.8, 59.7),
-                (366.6, 61.4),
+            // Inner shoulder bumper seam + top-center ridge + curved yoke wrapping under Xbox Guide
+            let bumper_stroke = Stroke::new((2.2 * (scale / 2.305)).clamp(1.2, 2.8), Color32::from_rgb(0x67, 0x70, 0x7B));
+            const BUMPER_LEFT: [(f32, f32); 9] = [
+                (290.5, 73.8),
+                (300.5, 70.2),
+                (310.5, 65.5),
+                (320.5, 61.9),
+                (330.5, 59.6),
+                (340.5, 58.6),
+                (350.5, 58.6),
+                (362.0, 60.9),
+                (368.0, 61.4),
             ];
-            p.add(Shape::line(BUMPER_LEFT.iter().map(|&(x, y)| sp(x, y)).collect(), bumper_stroke));
-            p.add(Shape::line(BUMPER_LEFT.iter().map(|&(x, y)| sp(834.0 - x, y)).collect(), bumper_stroke));
+            let mut top_seam: Vec<Pos2> = BUMPER_LEFT.iter().map(|&(x, y)| sp(x, y)).collect();
+            for &(x, y) in BUMPER_LEFT.iter().rev() {
+                top_seam.push(sp(834.0 - x, y));
+            }
+            p.add(Shape::line(top_seam, bumper_stroke));
 
-            // Center Xbox Guide solid circle (`cx=416.3, cy=77.2, r=16.5`) with curved dark X
-            let guide = sp(416.3, 77.2);
-            let gr = 16.5 * sx;
+            // Curved Guide yoke dipping beneath the Xbox sphere (`y=58.6 -> 98.9`)
+            const YOKE_LEFT: [(f32, f32); 9] = [
+                (346.5, 59.2),
+                (350.5, 65.3),
+                (356.5, 72.6),
+                (362.5, 79.8),
+                (368.5, 86.7),
+                (374.5, 91.9),
+                (380.5, 95.4),
+                (386.5, 97.4),
+                (398.5, 98.9),
+            ];
+            let mut yoke: Vec<Pos2> = YOKE_LEFT.iter().map(|&(x, y)| sp(x, y)).collect();
+            for &(x, y) in YOKE_LEFT.iter().rev() {
+                yoke.push(sp(834.0 - x, y));
+            }
+            p.add(Shape::line(yoke, subtle));
+
+            // Center Xbox Guide sphere (`cx=416.28, cy=77.19, r=16.0`) with authentic curved X cutouts
+            let guide = sp(416.28, 77.19);
+            let gr = 16.0 * sx;
             p.circle_filled(guide, gr, SpPalette::GREYNEUTRAL_10);
-            let x_sw = (gr * 0.22).clamp(1.5, 4.0);
+            let x_sw = (gr * 0.24).clamp(1.8, 4.6);
             let x_col = SpPalette::GREYNEUTRAL_2;
             p.add(Shape::line(vec![
-                guide + vec2(-gr * 0.72, -gr * 0.56),
-                guide + vec2(-gr * 0.20, -gr * 0.14),
-                guide + vec2(gr * 0.24, gr * 0.32),
-                guide + vec2(gr * 0.48, gr * 0.78),
+                guide + vec2(-gr * 0.64, -gr * 0.68),
+                guide + vec2(-gr * 0.16, -gr * 0.28),
+                guide + vec2(gr * 0.28, gr * 0.14),
+                guide + vec2(gr * 0.68, gr * 0.66),
             ], Stroke::new(x_sw, x_col)));
             p.add(Shape::line(vec![
-                guide + vec2(gr * 0.72, -gr * 0.56),
-                guide + vec2(gr * 0.20, -gr * 0.14),
-                guide + vec2(-gr * 0.24, gr * 0.32),
-                guide + vec2(-gr * 0.48, gr * 0.78),
+                guide + vec2(gr * 0.64, -gr * 0.68),
+                guide + vec2(gr * 0.16, -gr * 0.28),
+                guide + vec2(-gr * 0.28, gr * 0.14),
+                guide + vec2(-gr * 0.68, gr * 0.66),
             ], Stroke::new(x_sw, x_col)));
 
-            // Center View & Menu small circles (`(390.25, 116.06)` and `(443.83, 116.06)`)
-            p.circle_stroke(sp(390.25, 116.06), 8.2 * sx, subtle);
-            p.circle_stroke(sp(443.83, 116.06), 8.2 * sx, subtle);
+            // Center View & Menu small circles (`(390.25, 116.02)` and `(443.62, 116.02)`, `r=8.0`)
+            p.circle_stroke(sp(390.25, 116.02), 8.0 * sx, subtle);
+            p.circle_stroke(sp(443.62, 116.02), 8.0 * sx, subtle);
 
-            // Left upper stick (`322.14, 116.27`) & right lower stick (`466.18, 172.67`) concentric rings
-            for c in [sp(322.14, 116.27), sp(466.18, 172.67)] {
-                p.circle_stroke(c, 27.0 * sx, subtle);
-                p.circle_stroke(c, 19.8 * sx, stroke);
-                p.circle_stroke(c, 14.5 * sx, subtle);
+            // Left upper stick (`322.35, 116.24`) & right lower stick (`466.18, 172.64`) concentric rings
+            for c in [sp(322.35, 116.24), sp(466.18, 172.64)] {
+                p.circle_stroke(c, 26.5 * sx, subtle);
+                p.circle_stroke(c, 21.3 * sx, stroke);
+                p.circle_stroke(c, 13.9 * sx, subtle);
             }
 
-            // Left lower circular D-pad + crisp cross (`(367.26, 176.80)`, `r=31.0`)
-            let dp = sp(367.26, 176.80);
-            p.circle_stroke(dp, 31.0 * sx, subtle);
-            let arm = 23.5 * sx;
-            let thick = 10.6 * sx;
-            let cr = primitives::corner_radius(2.0 * sx);
-            p.rect_stroke(Rect::from_center_size(dp, vec2(arm * 2.0, thick * 1.4)), cr, subtle, StrokeKind::Inside);
-            p.rect_stroke(Rect::from_center_size(dp, vec2(thick * 1.4, arm * 2.0)), cr, subtle, StrokeKind::Inside);
+            // Left lower circular D-pad + clean 12-vertex cross (`(367.26, 176.55)`, `r=31.0`, zero inner seams)
+            let (dx, dy) = (367.26_f32, 176.55_f32);
+            p.circle_stroke(sp(dx, dy), 31.0 * sx, subtle);
+            let a = 26.5_f32;
+            let t = 7.4_f32;
+            let x_cross = vec![
+                sp(dx - t, dy - a), sp(dx + t, dy - a),
+                sp(dx + t, dy - t), sp(dx + a, dy - t),
+                sp(dx + a, dy + t), sp(dx + t, dy + t),
+                sp(dx + t, dy + a), sp(dx - t, dy + a),
+                sp(dx - t, dy + t), sp(dx - a, dy + t),
+                sp(dx - a, dy - t), sp(dx - t, dy - t),
+            ];
+            p.add(Shape::closed_line(x_cross, subtle));
 
             // Right upper ABXY circles WITH `Y/B/A/X` letters (exact measured centers)
             let fr = 13.0 * sx;
             let l_font = w::font_semibold((fr * 1.35).max(6.0));
             for (cx_s, cy_s, ch) in [
-                (513.25, 91.98, "Y"),
-                (538.63, 116.92, "B"),
-                (513.25, 141.65, "A"),
-                (487.22, 116.92, "X"),
+                (513.25, 91.95, "Y"),
+                (538.41, 117.11, "B"),
+                (513.25, 141.84, "A"),
+                (487.22, 117.11, "X"),
             ] {
                 let c = sp(cx_s, cy_s);
                 p.circle_stroke(c, fr, stroke);
@@ -1574,19 +1643,20 @@ pub(crate) fn paint_rail_tab_icon(
             }
         }
         ConfiguratorNavTab::VirtualMenus => {
-            let cell = side * 0.36;
+            let cell = side * 0.40;
             let gap = side * 0.12;
-            for (dx, dy) in [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)] {
+            for (idx, (dx, dy)) in [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)].into_iter().enumerate() {
                 let pt = c + vec2(dx * (cell + gap), dy * (cell + gap));
-                p.rect_filled(Rect::from_center_size(pt, vec2(cell, cell)), primitives::corner_radius(1.0 * s), ink);
+                let fill = if idx == 0 { SpPalette::HIGH_EMPHASIS } else { ink };
+                p.rect_filled(Rect::from_center_size(pt, vec2(cell, cell)), CornerRadius::ZERO, fill);
             }
         }
         ConfiguratorNavTab::ActionSets => {
-            let back = Rect::from_center_size(c + vec2(-side * 0.12, -side * 0.12), vec2(side * 0.54, side * 0.54));
+            let back = Rect::from_center_size(c + vec2(-side * 0.14, -side * 0.14), vec2(side * 0.56, side * 0.56));
             let front = Rect::from_center_size(c + vec2(side * 0.10, side * 0.10), vec2(side * 0.58, side * 0.58));
-            let sw = (1.5 * s).max(1.0);
-            p.rect_stroke(back, primitives::corner_radius(1.5 * s), Stroke::new(sw, ink), StrokeKind::Inside);
-            p.rect_filled(front, primitives::corner_radius(1.5 * s), ink);
+            let sw = (1.6 * s).max(1.2);
+            p.add(Shape::line(vec![back.left_bottom(), back.left_top(), back.right_top()], Stroke::new(sw, ink)));
+            p.rect_filled(front, CornerRadius::ZERO, ink);
             let arm = front.width() * 0.28;
             let cut = Stroke::new((1.6 * s).max(1.2), SpPalette::PROPERTIES_NAV_BG);
             p.line_segment([front.center() - vec2(arm, 0.0), front.center() + vec2(arm, 0.0)], cut);
