@@ -461,16 +461,26 @@ mod tests {
         assert!(attempt(parts(), Arc::new(depot::Progress::default())).await.is_err());
         assert!(stage.is_dir() && !game.join("data.bin").exists());
         let part = stage.join("0");
-        fs::OpenOptions::new().write(true).open(&part).unwrap().write_all_at(b"abcdBAD!", 0).unwrap();
-        // Reopen while still offline a second time: no growth from a prior
-        // session, no synthetic wire bytes, no publication of the bad prefix.
+        // Crash/tear fixture: retain only one complete physical chunk and
+        // one byte of the next. The actual client entry point must credit
+        // that first chunk before extending the owned part to the manifest.
+        let torn = fs::OpenOptions::new().write(true).open(&part).unwrap();
+        torn.set_len(5).unwrap();
+        torn.write_all_at(b"abcdB", 0).unwrap();
+        drop(torn);
+        assert_eq!(fs::metadata(&part).unwrap().len(), 5);
+        // Test both the short-stage retry and the now full-length stage on
+        // the next retry. No synthetic network bytes or premature publication.
         for _ in 0..2 {
             let partial = Arc::new(depot::Progress::default());
-            assert!(attempt(parts(), partial.clone()).await.is_err());
+            assert!(matches!(attempt(parts(), partial.clone()).await, Err(depot::Error::NoServers)));
             assert_eq!(partial.bytes_reused.load(Ordering::Relaxed), 4);
             assert_eq!(partial.disk_done.load(Ordering::Relaxed), 4);
+            assert_eq!(partial.download_total.load(Ordering::Relaxed), 4);
             assert_eq!(partial.downloaded.load(Ordering::Relaxed), 0);
-            assert!(part.is_file() && !game.join("data.bin").exists());
+            assert_eq!(partial.written.load(Ordering::Relaxed), 0);
+            assert_eq!(fs::read(&part).unwrap(), b"abcdB\0\0\0");
+            assert!(!game.join("data.bin").exists());
         }
         fs::OpenOptions::new().write(true).open(&part).unwrap().write_all_at(b"wxyz", 4).unwrap();
         let resumed = Arc::new(depot::Progress::default());
@@ -478,7 +488,10 @@ mod tests {
         assert_eq!((report.reused_bytes, report.downloaded_bytes), (8, 0));
         assert_eq!(resumed.disk_done.load(Ordering::Relaxed), 8);
         assert_eq!(resumed.downloaded.load(Ordering::Relaxed), 0);
+        assert_eq!(resumed.download_total.load(Ordering::Relaxed), 0);
+        assert_eq!(resumed.written.load(Ordering::Relaxed), 0);
         assert_eq!(fs::read(game.join("data.bin")).unwrap(), payload);
+        assert!(!stage.exists());
     }
 
     #[test]
