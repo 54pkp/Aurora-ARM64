@@ -3890,8 +3890,9 @@ mod tests {
                 if path.closed && path.fill == SpPalette::HIGH_EMPHASIS && path.points.len() == 3
                     && (path.points[0].x - px).abs() < 0.001
                     && (path.points[1].y - rect.center().y).abs() < 0.001)));
-            assert!(shapes.iter().any(|s| matches!(s, Shape::Text(text)
-                if text.galley.text() == label && (text.pos.x - label_x).abs() < 0.001)));
+            assert!(shapes.iter().any(|shape| matches!(shape, Shape::Text(text)
+                if text.galley.text() == label && (text.pos.x - label_x).abs() < 0.001
+                    && text.galley.job.sections[0].format.font_id == w::font_medium(16.0 * s))));
             assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
                 if r.rect == rect && r.fill == SpPalette::PLAY_GREEN)));
             assert_eq!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
