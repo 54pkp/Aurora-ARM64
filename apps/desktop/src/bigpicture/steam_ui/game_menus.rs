@@ -811,12 +811,32 @@ fn local_collection_row(key: &'static str, col: &GearLocalCollectionRow, member:
 fn gear_row_id(app_id: AppId, view: GearMenuView, key: &'static str, ordinal: usize) -> Id {
     // Capability-gated rows may appear or disappear before a submenu closes.
     // The surviving singleton's focus ID must not change with its old ordinal.
-    let ordinal = if matches!(key, "local_collection" | "remove_local_collection" | "steam_collection_readonly") {
-        ordinal
-    } else {
-        0
-    };
+    let ordinal = if key == "steam_collection_readonly" { ordinal } else { 0 };
     Id::unique(("sp-gear-row", app_id, view as u8, key, ordinal))
+}
+
+fn gear_rendered_row_id(
+    model: &GameGearMenuModel, view: GearMenuView, row: &GearMenuRowSpec, ordinal: usize,
+) -> Id {
+    if let Some((group_key, _)) = row.local_collection_intent {
+        // A refresh may reorder or remove shelves between the last paint and A.
+        // The prior row must never become a different writable shelf.
+        Id::unique(("sp-gear-local", model.steam_account, model.app_id, view as u8, group_key))
+    } else if let Some(key) = &row.steam_key {
+        Id::unique(("sp-gear-static", model.steam_account, model.app_id, view as u8, key))
+    } else {
+        gear_row_id(model.app_id, view, row.key, ordinal)
+    }
+}
+
+fn gear_collection_selection_retired(
+    model: &GameGearMenuModel, view: GearMenuView, current: Option<Id>, rows: &[GearMenuRowSpec],
+) -> bool {
+    // The outer menu owns no cached authority to redirect an A after retirement.
+    matches!(view, GearMenuView::AddToCollection | GearMenuView::RemoveFromCollection)
+        && current.is_some_and(|id| !rows.iter().enumerate().any(|(i, row)| {
+            gear_rendered_row_id(model, view, row, i) == id
+        }))
 }
 
 fn gear_row_icon(key: &'static str, checked: Option<bool>) -> Option<&'static str> {
@@ -1172,13 +1192,13 @@ pub(crate) fn draw_gear_menu(
     }
 
     let exact_core_aperture = side.is_some();
-    let dir = state.pending_dir.take();
-    let press = std::mem::take(&mut state.pending_press);
+    let row_id = |row: &GearMenuRowSpec, idx| gear_rendered_row_id(model, view, row, idx);
+    // Discard this frame's pad edge if the displayed selection has gone away,
+    // before begin_drawer can step from its old geometry to another live row.
+    let collection_selection_retired = gear_collection_selection_retired(model, view, state.focus.current, rows);
+    let dir = state.pending_dir.take().filter(|_| !collection_selection_retired);
+    let press = std::mem::take(&mut state.pending_press) && !collection_selection_retired;
     state.focus.begin_drawer(ui, dir, press, |_| false, true);
-
-    let row_id = |row: &GearMenuRowSpec, idx| if let Some(key) = &row.steam_key {
-        Id::unique(("sp-gear-static", model.steam_account, model.app_id, view as u8, key))
-    } else { gear_row_id(model.app_id, view, row.key, idx) };
     if !rows.iter().enumerate().any(|(i, row)| Some(row_id(row, i)) == state.focus.current) {
         state.focus.take_press();
         state.focus.current = rows.first().map(|row| row_id(row, 0));
@@ -7429,8 +7449,10 @@ mod tests {
         assert!(!removal.iter().any(|r| r.label.contains("Valve Classics")));
         assert!(!keys(&model, GearMenuView::Manage).contains(&"developer"));
         assert_eq!(gear_row_id(440, GearMenuView::Root, "manage", 3), gear_row_id(440, GearMenuView::Root, "manage", 2));
-        assert_ne!(gear_row_id(440, GearMenuView::AddToCollection, "local_collection", 1),
-            gear_row_id(440, GearMenuView::AddToCollection, "local_collection", 2));
+        let add = GearMenuView::AddToCollection;
+        let local = build_gear_menu_rows(&model, add);
+        assert_ne!(gear_rendered_row_id(&model, add, &local[1], 1),
+            gear_rendered_row_id(&model, add, &local[2], 2));
 
         model.local_collections[0].is_member = false;
         model.can_manage_controller_defaults = false;
@@ -7498,7 +7520,9 @@ mod tests {
         assert_eq!(state.focus.current, Some(return_id));
         assert!(!state.handle_press(Press::A, 2.0));
         assert_eq!(frame(&mut state), (None, false));
-        state.focus.current = Some(gear_row_id(440, GearMenuView::RemoveFromCollection, "remove_local_collection", 0));
+        let view = GearMenuView::RemoveFromCollection;
+        let removal = build_gear_menu_rows(&model, view);
+        state.focus.current = Some(gear_rendered_row_id(&model, view, &removal[0], 0));
         assert!(!state.handle_press(Press::A, 2.0));
         assert_eq!(frame(&mut state), (Some(GameGearAction::ToggleLocalCollection {
             app_id: 440, group_key: 7, member: false,
@@ -7514,6 +7538,79 @@ mod tests {
         state.focus.current = Some(gear_row_id(440, GearMenuView::Root, "cancel", 6));
         assert!(!state.handle_press(Press::A, 2.0));
         assert_eq!(frame(&mut state), (None, true));
+    }
+
+    fn draw_collection_gear_test_frame(
+        ctx: &egui::Context, state: &mut GameGearMenuState, model: &GameGearMenuModel, now: f64,
+    ) -> (Option<GameGearAction>, bool) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 680.0));
+        let mut actual = (None, false);
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+            actual = draw_gear_menu(state, ui, screen, 1.0, now, 0.0, model);
+        }).textures_delta.clear();
+        actual
+    }
+
+    #[test]
+    fn tc7_gear_collection_focus_keeps_the_same_group_across_reorder() {
+        for view in [GearMenuView::AddToCollection, GearMenuView::RemoveFromCollection] {
+            let ctx = egui::Context::default();
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut model = sample_game_gear_model(false, true);
+            let mut other = model.local_collections[0].clone();
+            other.group_key = 8;
+            model.local_collections.push(other);
+            let rows = build_gear_menu_rows(&model, view);
+            let (idx, row) = rows.iter().enumerate().find(|(_, row)| row.local_collection_intent == Some((7, false))).unwrap();
+            let focused = gear_rendered_row_id(&model, view, row, idx);
+            let mut state = GameGearMenuState::new(model.app_id, 1.0);
+            state.view = view;
+            state.focus.current = Some(focused);
+            assert_eq!(draw_collection_gear_test_frame(&ctx, &mut state, &model, 2.0), (None, false));
+
+            // Equal labels and counts are not identities; only the group key is.
+            model.local_collections.swap(0, 1);
+            assert!(!state.handle_press(Press::A, 2.1));
+            assert_eq!(draw_collection_gear_test_frame(&ctx, &mut state, &model, 2.1), (
+                Some(GameGearAction::ToggleLocalCollection { app_id: model.app_id, group_key: 7, member: false }),
+                view == GearMenuView::RemoveFromCollection,
+            ));
+            assert_eq!(state.focus.current, Some(focused));
+        }
+    }
+
+    #[test]
+    fn tc7_gear_collection_retirement_drops_pending_direction_and_activation() {
+        for dir in [None, Some(Dir::Down)] {
+            let ctx = egui::Context::default();
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut model = sample_game_gear_model(false, true);
+            let mut other = model.local_collections[0].clone();
+            other.group_key = 8;
+            model.local_collections.push(other);
+            let view = GearMenuView::RemoveFromCollection;
+            let rows = build_gear_menu_rows(&model, view);
+            let mut state = GameGearMenuState::new(model.app_id, 1.0);
+            state.view = view;
+            state.focus.current = Some(gear_rendered_row_id(&model, view, &rows[0], 0));
+            assert_eq!(draw_collection_gear_test_frame(&ctx, &mut state, &model, 2.0), (None, false));
+
+            model.local_collections.remove(0);
+            if let Some(dir) = dir { assert!(!state.handle_press(Press::Move(dir), 2.1)); }
+            assert!(!state.handle_press(Press::A, 2.1));
+            assert_eq!(draw_collection_gear_test_frame(&ctx, &mut state, &model, 2.1), (None, false));
+            assert_eq!(state.view, view);
+            assert!(!state.focus.take_press());
+            let survivor = build_gear_menu_rows(&model, view);
+            assert_eq!(state.focus.current, Some(gear_rendered_row_id(&model, view, &survivor[0], 0)));
+
+            // Only a new edge after the replacement has been painted may act.
+            assert!(!state.handle_press(Press::A, 2.2));
+            assert_eq!(draw_collection_gear_test_frame(&ctx, &mut state, &model, 2.2), (
+                Some(GameGearAction::ToggleLocalCollection { app_id: model.app_id, group_key: 8, member: false }),
+                true,
+            ));
+        }
     }
 
     #[test]
