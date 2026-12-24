@@ -37,6 +37,16 @@ impl Scope {
         matches!((self, source),
             (Self::All, _) | (Self::Library, Source::Library) | (Self::Store, Source::Store))
     }
+
+    pub(super) fn shoulder(self, lb: bool, rb: bool) -> Option<Self> {
+        let delta = match (lb, rb) {
+            (true, false) => Self::ALL.len() - 1,
+            (false, true) => 1,
+            _ => return None,
+        };
+        let at = Self::ALL.iter().position(|s| *s == self)?;
+        Some(Self::ALL[(at + delta) % Self::ALL.len()])
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -95,6 +105,8 @@ pub(super) struct Visit {
     store_failed: bool,
     store_attempt: u64,
     focus_anchor: Option<FocusAnchor>,
+    library_count: Option<usize>,
+    store_count: Option<usize>,
     pub(super) scope: Scope,
 }
 
@@ -119,6 +131,8 @@ impl Visit {
             self.store_failed = false;
             self.store_attempt = 0;
             self.focus_anchor = None;
+            self.library_count = None;
+            self.store_count = None;
             self.query.clear();
             self.query.push_str(query);
             self.edit_epoch = edit_epoch;
@@ -154,7 +168,38 @@ impl Visit {
     fn retire_store_slot(&mut self) {
         self.store_issued = false;
         self.store_failed = false;
+        self.store_count = None;
         self.store_attempt = self.store_attempt.wrapping_add(1);
+    }
+
+    pub(super) fn set_source_count(&mut self, source: Source, count: Option<usize>) -> bool {
+        let slot = match source {
+            Source::Library => &mut self.library_count,
+            Source::Store => &mut self.store_count,
+        };
+        if *slot != count {
+            *slot = count;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn pill_count(&self, scope: Scope) -> Option<usize> {
+        if self.query.is_empty() {
+            return None;
+        }
+        match scope {
+            Scope::Library => self.library_count,
+            Scope::Store => self.store_count,
+            Scope::All => match (self.library_count, self.store_count) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            },
+            Scope::Friends => None,
+        }
     }
 
     /// One explicit retry of the exact submitted query on a live, eligible
@@ -682,5 +727,31 @@ mod tests {
         }
         assert_eq!(library_projection(true, true, true, || Some(Vec::<u32>::new()),
             |rows| rows.is_empty()), Projection::Empty);
+    }
+
+    #[test]
+    fn verified_result_counts_clear_on_query_or_owner_change_and_never_fabricate() {
+        let who = owner(7, "english");
+        let mut view = Visit::default();
+        view.sync(who.clone(), "", 0, 1, false);
+        assert_eq!(view.pill_count(Scope::All), None);
+        assert_eq!(view.pill_count(Scope::Library), None);
+
+        view.sync(who.clone(), "Portal", 1, 1, false);
+        assert_eq!(view.pill_count(Scope::All), None);
+        assert!(view.set_source_count(Source::Library, Some(2)));
+        assert_eq!(view.pill_count(Scope::Library), Some(2));
+        assert_eq!(view.pill_count(Scope::All), Some(2));
+        assert!(view.set_source_count(Source::Store, Some(23)));
+        assert_eq!(view.pill_count(Scope::Store), Some(23));
+        assert_eq!(view.pill_count(Scope::All), Some(25));
+        assert_eq!(view.pill_count(Scope::Friends), None);
+
+        view.sync(who, "Hades", 2, 1, false);
+        assert_eq!(view.pill_count(Scope::All), None);
+        assert_eq!(view.pill_count(Scope::Library), None);
+        assert_eq!(view.pill_count(Scope::Store), None);
+        assert_eq!(Scope::All.shoulder(false, true), Some(Scope::Library));
+        assert_eq!(Scope::All.shoulder(true, false), Some(Scope::Friends));
     }
 }

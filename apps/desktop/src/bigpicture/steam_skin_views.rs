@@ -1,8 +1,9 @@
 //! Stage-3 SteamOS / Steam Deck Game Mode skin view layout calculators and
 //! `egui` painting helpers for:
-//! - Downloads Page (dual-series throughput graph, active hero row, queue sections)
+//! - Downloads Page (manage-downloads pill, dual-series throughput graph, active hero row, `136×63.5` compact queue sections)
 //! - Friends & Chat Page (collapsible status sections, Steam chat bubbles, privacy redaction)
-//! - Media / Screenshots Gallery (filterable game dropdown pill, 3-col 16:9 grid, focus glow, local-only badge)
+//! - Media / Screenshots Gallery (filterable game dropdown pill, 4-col `316.5×176` grid + dual-card list view, focus glow, local-only badge)
+//! - Global Search (top-bar white search box, centered result-count pills, 7-col `172×80.5` landscape grid)
 
 use egui::{
     Align2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2,
@@ -40,11 +41,81 @@ pub(crate) const STEAM_FRIEND_OFFLINE: Color32 = SpPalette::FRIEND_OFFLINE;
 pub(crate) const STEAM_BUBBLE_INCOMING: Color32 = SpPalette::GREYNEUTRAL_7;
 pub(crate) const STEAM_BUBBLE_OUTGOING: Color32 = Color32::from_rgb(0x1a, 0x4b, 0x73);
 
-/// Media gallery constants.
-pub(crate) const MEDIA_GRID_COLUMNS: usize = 3;
-pub(crate) const MEDIA_TILE_ASPECT: f32 = 16.0 / 9.0;
+/// Official SteamOS 1080p reference DPR (`1353.5 × 761.5 CSS → 1920 × 1080 px`).
+pub(crate) const STEAMOS_VIEWS_DPR: f32 = 1.42;
+
+/// Downloads 1:1 SteamOS CSS metrics (`tb1d1.library.downloads.layout.json`).
+pub(crate) const DOWNLOADS_BANNER_HEIGHT_CSS: f32 = 200.0;
+pub(crate) const DOWNLOADS_MANAGE_PILL_H_CSS: f32 = 30.5;
+pub(crate) const DOWNLOADS_MANAGE_PILL_RADIUS_CSS: f32 = 5.0;
+pub(crate) const DOWNLOADS_ROW_HEIGHT_CSS: f32 = 83.0;
+pub(crate) const DOWNLOADS_ART_WIDTH_CSS: f32 = 136.0;
+pub(crate) const DOWNLOADS_ART_HEIGHT_CSS: f32 = 63.5;
+pub(crate) const DOWNLOADS_ACTION_BTN_CSS: f32 = 36.0;
+pub(crate) const DOWNLOADS_SECTION_RULE_COLOR: Color32 =
+    Color32::from_rgba_unmultiplied_const(103, 112, 123, 77);
+
+/// Media gallery constants (`tb1d1.media.grid` & `tb1d1.media.list` @ `1.42×`).
+pub(crate) const MEDIA_GRID_COLUMNS: usize = 4;
+pub(crate) const MEDIA_TILE_REF_W_CSS: f32 = 316.5;
+pub(crate) const MEDIA_TILE_REF_H_CSS: f32 = 176.0;
+pub(crate) const MEDIA_TILE_ASPECT: f32 = MEDIA_TILE_REF_W_CSS / MEDIA_TILE_REF_H_CSS;
+pub(crate) const MEDIA_GRID_PAD_X_CSS: f32 = 25.5;
+pub(crate) const MEDIA_GRID_GAP_CSS: f32 = 12.0;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const MEDIA_LIST_ROW_HEIGHT_CSS: f32 = 123.0;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const MEDIA_LIST_CARD_GAP_CSS: f32 = 4.0;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const MEDIA_LIST_THUMB_W_CSS: f32 = 144.0;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const MEDIA_LIST_THUMB_H_CSS: f32 = 80.0;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const MEDIA_LIST_CARD_BG: Color32 =
+    Color32::from_rgba_unmultiplied_const(61, 68, 80, 85);
+
+/// Global Search constants (`tb1d1.search.all` & `tb1d3.osk.*` @ `1.42×`).
+pub(crate) const SEARCH_BAR_HEIGHT_CSS: f32 = 40.0;
+pub(crate) const SEARCH_BAR_UNFOCUSED_BG: Color32 = SpPalette::GREYNEUTRAL_12;
+pub(crate) const SEARCH_BAR_FOCUSED_BG: Color32 = Color32::WHITE;
+pub(crate) const SEARCH_PILL_HEIGHT_CSS: f32 = 34.0;
+pub(crate) const SEARCH_PILL_RADIUS_CSS: f32 = 64.0;
+pub(crate) const SEARCH_GRID_COLUMNS: usize = 7;
+pub(crate) const SEARCH_GRID_PAD_X_CSS: f32 = 38.0;
+pub(crate) const SEARCH_CARD_GAP_X_CSS: f32 = 12.25;
+pub(crate) const SEARCH_CARD_REF_W_CSS: f32 = 172.0;
+pub(crate) const SEARCH_CARD_REF_H_CSS: f32 = 80.5;
+pub(crate) const SEARCH_CARD_ROW_PITCH_CSS: f32 = 140.0;
+pub(crate) const SEARCH_CARD_ASPECT: f32 = SEARCH_CARD_REF_W_CSS / SEARCH_CARD_REF_H_CSS;
+
 /// Minimum interactive touch/controller target height floor in logical px.
 pub(crate) const MIN_INTERACTIVE_HEIGHT: f32 = 44.0;
+
+/// Single-`1.42×` SteamOS CSS scale for Downloads / Media / Search views.
+/// Eliminates `user_scale = 1.3` double-inflation on 1080p handhelds while
+/// preserving explicit >100% accessibility scaling, high-contrast mode, and
+/// smaller desktop scales.
+pub(crate) fn steam_views_css_scale(
+    screen: Rect,
+    scale: f32,
+    pixels_per_point: f32,
+    standard_text_scale: bool,
+    high_contrast: bool,
+) -> f32 {
+    let s = clamp_scale(scale);
+    if !standard_text_scale
+        || high_contrast
+        || !rect_is_finite(screen)
+        || !screen.is_positive()
+        || !pixels_per_point.is_finite()
+        || pixels_per_point <= 0.0
+    {
+        return s;
+    }
+    let unit = (screen.width() / 1920.0).min(screen.height() / 1080.0);
+    let reference_css = (unit * STEAMOS_VIEWS_DPR).max(pixels_per_point.recip());
+    s.min(reference_css)
+}
 /// Old media views still import this fixed Chinese label as a const `&str`.
 /// Keep that interface intact until those views can call the runtime accessor.
 pub(crate) const LOCAL_ONLY_BADGE_TEXT: &str = super::system::accessibility::fixed_label(
@@ -365,11 +436,65 @@ pub(crate) struct DownloadsPageLayout {
     #[cfg(test)]
     pub bounds: Rect,
     pub graph: GraphLayout,
+    pub manage_pill: Rect,
     pub hero: Option<ActiveDownloadHeroLayout>,
     #[cfg(test)]
     pub sections: Vec<QueueSectionLayout>,
     #[cfg(test)]
     pub content_height: f32,
+}
+
+/// Compute a single compact SteamOS download queue row (`h = 83 CSS`,
+/// sharp `136×63.5 CSS` header cover, right square `36×36 CSS` action target
+/// floored at `MIN_INTERACTIVE_HEIGHT`).
+pub(crate) fn layout_download_queue_row(container: Rect, scale: f32) -> QueueRowLayout {
+    let s = clamp_scale(scale);
+    let container = safe_rect(container.min, container.size());
+    let pad_x = (12.0 * s).min(container.width() * 0.15);
+    let pad_y = (9.5 * s).min(container.height() * 0.25);
+    let inner = safe_rect(
+        container.min + vec2(pad_x, pad_y),
+        vec2(container.width() - 2.0 * pad_x, container.height() - 2.0 * pad_y),
+    );
+    let target_art_h = (DOWNLOADS_ART_HEIGHT_CSS * s).min(inner.height());
+    let target_art_w = (DOWNLOADS_ART_WIDTH_CSS * s).min(inner.width() * 0.30);
+    let art_aspect = DOWNLOADS_ART_WIDTH_CSS / DOWNLOADS_ART_HEIGHT_CSS;
+    let (art_w, art_h) = if target_art_h * art_aspect <= target_art_w {
+        (target_art_h * art_aspect, target_art_h)
+    } else {
+        (target_art_w, (target_art_w / art_aspect).min(inner.height()))
+    };
+    let art_rect = safe_rect(
+        pos2(inner.left(), inner.center().y - art_h * 0.5),
+        vec2(art_w, art_h),
+    );
+
+    let act_h = (DOWNLOADS_ACTION_BTN_CSS * s)
+        .max(MIN_INTERACTIVE_HEIGHT)
+        .min(inner.height());
+    let act_w = act_h.min((inner.width() * 0.25).max(0.0));
+    let action_rect = safe_rect(
+        pos2(
+            (inner.right() - act_w).max(art_rect.right()),
+            inner.center().y - act_h * 0.5,
+        ),
+        vec2(act_w.min((inner.right() - art_rect.right()).max(0.0)), act_h),
+    );
+
+    let text_gap = (24.0 * s).min((action_rect.left() - art_rect.right()).max(0.0) * 0.35);
+    let text_left = (art_rect.right() + text_gap).min(action_rect.left());
+    let text_right = (action_rect.left() - pad_x).max(text_left);
+    let text_rect = safe_rect(
+        pos2(text_left, inner.top()),
+        vec2((text_right - text_left).max(0.0), inner.height()),
+    );
+
+    QueueRowLayout {
+        container,
+        art_rect,
+        text_rect,
+        action_rect,
+    }
 }
 
 /// Compute layout geometry for the top dual-series throughput graph.
@@ -439,7 +564,8 @@ pub(crate) fn layout_throughput_graph(
     }
 }
 
-/// Compute layout geometry for the full SteamOS Downloads page.
+/// Compute layout geometry for the full SteamOS Downloads page (`1.42×` parity:
+/// top throughput banner + Manage Downloads pill + active hero + `136×63.5` compact rows).
 pub(crate) fn layout_downloads_page(
     bounds: Rect,
     net_bps: &[f64],
@@ -450,34 +576,45 @@ pub(crate) fn layout_downloads_page(
 ) -> DownloadsPageLayout {
     let s = clamp_scale(scale);
     let bounds = safe_rect(bounds.min, bounds.size());
-    let pad_x = (28.0 * s).min(bounds.width() * 0.15);
-    let pad_y = (18.0 * s).min(bounds.height() * 0.10);
+    let pad_x = (24.0 * s).min(bounds.width() * 0.15);
+    let pad_y = (12.0 * s).min(bounds.height() * 0.10);
     let content_w = (bounds.width() - 2.0 * pad_x).max(0.0);
     let left = bounds.left() + pad_x;
     let mut y = bounds.top() + pad_y;
 
-    // 1. Top throughput graph
-    let graph_h = (172.0 * s).min((bounds.height() * 0.34).max(84.0 * s).min(bounds.height()));
+    // 1. Top throughput graph inside the 200 CSS banner budget.
+    let pill_h = (DOWNLOADS_MANAGE_PILL_H_CSS * s)
+        .max(MIN_INTERACTIVE_HEIGHT)
+        .min((bounds.height() * 0.18).max(0.0));
+    let pill_gap = (8.0 * s).min(bounds.height() * 0.04);
+    let banner_budget = (DOWNLOADS_BANNER_HEIGHT_CSS * s).min(bounds.height() * 0.42);
+    let graph_h = (banner_budget - pill_h - pill_gap).max((72.0 * s).min(bounds.height() * 0.30)).max(0.0);
     let graph_outer = safe_rect(pos2(left, y), vec2(content_w, graph_h));
     let graph = layout_throughput_graph(graph_outer, net_bps, disk_bps, s);
-    y = graph.outer.bottom() + 18.0 * s;
+    y = graph.outer.bottom() + pill_gap;
 
-    // 2. Active download hero row
+    // 2. Top-banner Manage Downloads capsule (`rgba(0,0,0,0.667)`, `r=5 CSS`).
+    let pill_w = (220.0 * s).min(content_w);
+    let manage_pill = safe_rect(pos2(left, y), vec2(pill_w, pill_h));
+    y = manage_pill.bottom() + 16.0 * s;
+
+    // 3. Active download hero row (`136×63.5` 460:215 art aspect, compact controls).
     let hero = if has_active {
-        let hero_h = (112.0 * s).max(MIN_INTERACTIVE_HEIGHT + 28.0 * s);
+        let hero_h = (104.0 * s).max(MIN_INTERACTIVE_HEIGHT + 24.0 * s);
         let container = safe_rect(pos2(left, y), vec2(content_w, hero_h));
-        let pad = (14.0 * s).min(container.width() * 0.15).min(container.height() * 0.25);
+        let pad = (12.0 * s).min(container.width() * 0.15).min(container.height() * 0.25);
         let inner = safe_rect(
             container.min + vec2(pad, pad),
             vec2(container.width() - 2.0 * pad, container.height() - 2.0 * pad),
         );
 
+        let art_aspect = DOWNLOADS_ART_WIDTH_CSS / DOWNLOADS_ART_HEIGHT_CSS;
         let art_h = inner.height();
-        let art_w = (art_h * (16.0 / 9.0)).min(inner.width() * 0.28);
+        let art_w = (art_h * art_aspect).min(inner.width() * 0.28);
         let art_rect = safe_rect(inner.min, vec2(art_w, art_h));
 
         let btn_gap = (10.0 * s).min(inner.width() * 0.05);
-        let btn_h = (MIN_INTERACTIVE_HEIGHT * s)
+        let btn_h = (DOWNLOADS_ACTION_BTN_CSS * s)
             .max(MIN_INTERACTIVE_HEIGHT)
             .min(inner.height());
         let btn_w = (96.0 * s).min((inner.width() * 0.22).max(0.0));
@@ -495,10 +632,10 @@ pub(crate) fn layout_downloads_page(
             vec2(pause_w, btn_h),
         );
 
-        let mid_left = (art_rect.right() + pad).min(pause_resume_btn.left());
+        let mid_left = (art_rect.right() + pad * 1.5).min(pause_resume_btn.left());
         let mid_right = (pause_resume_btn.left() - pad).max(mid_left);
         let mid_w = (mid_right - mid_left).max(0.0);
-        let bar_h = (10.0 * s).min(inner.height() * 0.25);
+        let bar_h = (8.0 * s).min(inner.height() * 0.25);
         let progress_bar = safe_rect(
             pos2(mid_left, (inner.bottom() - bar_h).max(inner.top())),
             vec2(mid_w, bar_h),
@@ -506,7 +643,7 @@ pub(crate) fn layout_downloads_page(
         let title_h = (progress_bar.top() - inner.top() - 6.0 * s).max(0.0);
         let title_rect = safe_rect(pos2(mid_left, inner.top()), vec2(mid_w, title_h));
 
-        y = container.bottom() + 20.0 * s;
+        y = container.bottom() + 18.0 * s;
         Some(ActiveDownloadHeroLayout {
             container,
             art_rect,
@@ -519,7 +656,7 @@ pub(crate) fn layout_downloads_page(
         None
     };
 
-    // 3. Queue sections: 接下来 / 计划中 / 已完成 (layout geometry used by tests)
+    // 4. Queue sections: Up next / Scheduled / Completed (`83 CSS` rows, `136×63.5` art).
     #[cfg(not(test))]
     let _ = (section_counts, y);
     #[cfg(test)]
@@ -531,44 +668,15 @@ pub(crate) fn layout_downloads_page(
             y = header_rect.bottom() + 8.0 * s;
 
             let mut rows = Vec::with_capacity(count);
-            let row_h = (68.0 * s).max(MIN_INTERACTIVE_HEIGHT + 20.0 * s);
-            let row_gap = 8.0 * s;
+            let row_h = (DOWNLOADS_ROW_HEIGHT_CSS * s).max(MIN_INTERACTIVE_HEIGHT + 20.0 * s);
+            let row_gap = 6.0 * s;
             for _ in 0..count {
                 let container = safe_rect(pos2(left, y), vec2(content_w, row_h));
-                let rpad = (10.0 * s).min(container.width() * 0.15).min(container.height() * 0.25);
-                let rinner = safe_rect(
-                    container.min + vec2(rpad, rpad),
-                    vec2(container.width() - 2.0 * rpad, container.height() - 2.0 * rpad),
-                );
-                let art_h = rinner.height();
-                let art_w = (art_h * (16.0 / 9.0)).min(rinner.width() * 0.25);
-                let art_rect = safe_rect(rinner.min, vec2(art_w, art_h));
-
-                let act_w = (88.0 * s).min((rinner.width() * 0.25).max(0.0));
-                let act_h = (MIN_INTERACTIVE_HEIGHT * s)
-                    .max(MIN_INTERACTIVE_HEIGHT)
-                    .min(rinner.height());
-                let action_rect = safe_rect(
-                    pos2(
-                        (rinner.right() - act_w).max(art_rect.right()),
-                        rinner.center().y - act_h * 0.5,
-                    ),
-                    vec2(act_w.min((rinner.right() - art_rect.right()).max(0.0)), act_h),
-                );
-
-                let text_left = (art_rect.right() + rpad).min(action_rect.left());
-                let text_w = (action_rect.left() - rpad - text_left).max(0.0);
-                let text_rect = safe_rect(pos2(text_left, rinner.top()), vec2(text_w, rinner.height()));
-
-                rows.push(QueueRowLayout {
-                    container,
-                    art_rect,
-                    text_rect,
-                    action_rect,
-                });
+                let row_layout = layout_download_queue_row(container, s);
+                rows.push(row_layout);
                 y = container.bottom() + row_gap;
             }
-            y += 10.0 * s;
+            y += 12.0 * s;
             sections.push(QueueSectionLayout {
                 bucket,
                 header_rect,
@@ -583,11 +691,161 @@ pub(crate) fn layout_downloads_page(
         #[cfg(test)]
         bounds,
         graph,
+        manage_pill,
         hero,
         #[cfg(test)]
         sections,
         #[cfg(test)]
         content_height,
+    }
+}
+
+/// Paint the SteamOS top-banner Manage Downloads capsule (`rgba(0,0,0,0.667)`,
+/// `r = 5 CSS`, white `"Manage Downloads"` + `#1A9FFF` device/local tag).
+pub(crate) fn paint_manage_downloads_pill(
+    p: &Painter,
+    rect: Rect,
+    device_label: &str,
+    focused: bool,
+    scale: f32,
+) {
+    if !rect_is_finite(rect) || !rect.is_positive() {
+        return;
+    }
+    let s = clamp_scale(scale);
+    let rounding = DOWNLOADS_MANAGE_PILL_RADIUS_CSS * s;
+    let r = paint::radius(rounding);
+    let bg = if focused {
+        STEAM_FOCUS_RING
+    } else {
+        Color32::from_black_alpha(170)
+    };
+    p.rect_filled(rect, r, bg);
+    if focused {
+        paint_focus_glow_ring(p, rect, rounding, s);
+    }
+
+    let primary_ink = if focused {
+        STEAM_TEXT_ON_FOCUS
+    } else {
+        STEAM_TEXT_PRIMARY
+    };
+    let accent_ink = if focused {
+        STEAM_TEXT_ON_FOCUS
+    } else {
+        STEAM_DOWNLOAD_NET_BLUE
+    };
+    let font = w::font_bold(12.5 * s);
+    let pad_x = 12.0 * s;
+    let primary = i18n::t!("Manage Downloads");
+    let primary_w = paint::text_width(p, primary, font.clone());
+    let inner_w = (rect.width() - 2.0 * pad_x).max(1.0);
+
+    if device_label.is_empty() || primary_w + 14.0 * s >= inner_w {
+        paint::line(
+            p,
+            pos2(rect.left() + pad_x, rect.center().y),
+            Align2::LEFT_CENTER,
+            primary,
+            font,
+            primary_ink,
+            inner_w,
+        );
+        return;
+    }
+
+    let left_x = rect.left() + pad_x;
+    paint::line(
+        p,
+        pos2(left_x, rect.center().y),
+        Align2::LEFT_CENTER,
+        primary,
+        font.clone(),
+        primary_ink,
+        primary_w + 2.0,
+    );
+    let dev_x = left_x + primary_w + 10.0 * s;
+    let dev_w = (rect.right() - pad_x - dev_x).max(1.0);
+    paint::line(
+        p,
+        pos2(dev_x, rect.center().y),
+        Align2::LEFT_CENTER,
+        device_label,
+        font,
+        accent_ink,
+        dev_w,
+    );
+}
+
+/// Paint a SteamOS Downloads section header:
+/// `20 CSS` regular white title + `16 CSS` `#8B929A` count + `2 CSS` hairline rule
+/// (`rgba(103,112,123,0.30)`) + optional right-aligned `12 CSS` bold status tag.
+pub(crate) fn paint_download_section_header(
+    p: &Painter,
+    rect: Rect,
+    title: &str,
+    count: Option<usize>,
+    right_status: Option<&str>,
+    scale: f32,
+) {
+    if !rect_is_finite(rect) || !rect.is_positive() {
+        return;
+    }
+    let s = clamp_scale(scale);
+    let title_font = w::font(20.0 * s);
+    let title_w = paint::text_width(p, title, title_font.clone()).min(rect.width() * 0.68);
+    paint::line(
+        p,
+        rect.left_center(),
+        Align2::LEFT_CENTER,
+        title,
+        title_font,
+        STEAM_TEXT_PRIMARY,
+        title_w + 2.0,
+    );
+
+    let mut rule_left = rect.left() + title_w + 10.0 * s;
+    if let Some(n) = count {
+        let count_str = format!("({n})");
+        let count_font = w::font_medium(16.0 * s);
+        let count_w = paint::text_width(p, &count_str, count_font.clone());
+        if rule_left + count_w < rect.right() {
+            paint::line(
+                p,
+                pos2(rule_left, rect.center().y),
+                Align2::LEFT_CENTER,
+                &count_str,
+                count_font,
+                STEAM_TEXT_MUTED,
+                count_w + 2.0,
+            );
+            rule_left += count_w + 12.0 * s;
+        }
+    }
+
+    let mut rule_right = rect.right();
+    if let Some(status) = right_status.filter(|s| !s.is_empty()) {
+        let status_font = w::font_bold(12.0 * s);
+        let status_w = paint::text_width(p, status, status_font.clone()).min(rect.width() * 0.32);
+        paint::line(
+            p,
+            rect.right_center(),
+            Align2::RIGHT_CENTER,
+            status,
+            status_font,
+            STEAM_TEXT_MUTED,
+            status_w + 2.0,
+        );
+        rule_right = (rect.right() - status_w - 12.0 * s).max(rule_left);
+    }
+
+    if rule_right > rule_left + 8.0 * s {
+        let rule_h = (2.0 * s).max(1.0);
+        let rule_rect = Rect::from_min_size(
+            pos2(rule_left, rect.center().y - rule_h * 0.5),
+            vec2(rule_right - rule_left, rule_h),
+        );
+        p.rect_filled(rule_rect, CornerRadius::ZERO, DOWNLOADS_SECTION_RULE_COLOR);
     }
 }
 
@@ -602,11 +860,11 @@ pub(crate) fn paint_throughput_graph(
         return;
     }
     let s = clamp_scale(scale);
-    let r = paint::radius(10.0 * s);
-    p.rect_filled(layout.outer, r, STEAM_SURFACE_ELEVATED);
-    p.rect_stroke(layout.outer, r, Stroke::new(1.0, STEAM_BORDER_SUBTLE), StrokeKind::Inside);
+    let r = CornerRadius::ZERO;
+    p.rect_filled(layout.outer, r, STEAM_BG_DEEP);
+    p.rect_stroke(layout.outer, r, Stroke::new(1.0, DOWNLOADS_SECTION_RULE_COLOR), StrokeKind::Inside);
 
-    // Header stats: 当前 / 峰值 / 总计 / 磁盘
+    // Header stats: Current / Peak / TOTAL / Disk
     let entries = [
         (i18n::t!("Current"), format_throughput_bps(stats.current_net_bps), STEAM_DOWNLOAD_NET_BLUE),
         (i18n::t!("Peak"), format_throughput_bps(stats.peak_net_bps), STEAM_TEXT_PRIMARY),
@@ -622,24 +880,23 @@ pub(crate) fn paint_throughput_graph(
             pos2(cell.left(), cell.top()),
             Align2::LEFT_TOP,
             label,
-            w::font(13.0 * s),
+            w::font_bold(11.5 * s),
             STEAM_TEXT_MUTED,
             cell.width(),
         );
         paint::line(
             p,
-            pos2(cell.left(), cell.top() + 18.0 * s),
+            pos2(cell.left(), cell.top() + 16.0 * s),
             Align2::LEFT_TOP,
             value,
-            w::font_bold(18.0 * s),
+            w::font_bold(17.0 * s),
             *color,
             cell.width(),
         );
     }
 
     // Plot area background + subtle horizontal guide lines.
-    let plot_r = paint::radius(6.0 * s);
-    p.rect_filled(layout.plot_rect, plot_r, STEAM_BG_DEEP);
+    p.rect_filled(layout.plot_rect, CornerRadius::ZERO, Color32::from_rgb(0x0b, 0x10, 0x16));
     for frac in [0.25f32, 0.5, 0.75] {
         let gy = layout.plot_rect.top() + layout.plot_rect.height() * frac;
         p.line_segment(
@@ -649,7 +906,7 @@ pub(crate) fn paint_throughput_graph(
     }
 
     // Blue #1a9fff network bars.
-    let bar_r = paint::radius(2.0 * s);
+    let bar_r = paint::radius(1.0 * s);
     for bar in &layout.net_bars {
         if bar.width() > 0.2 && bar.height() > 0.2 {
             p.rect_filled(*bar, bar_r, STEAM_DOWNLOAD_NET_BLUE);
@@ -679,12 +936,11 @@ pub(crate) fn paint_active_download_hero(
         return;
     }
     let s = clamp_scale(scale);
-    let r = paint::radius(10.0 * s);
-    p.rect_filled(layout.container, r, STEAM_SURFACE);
-    p.rect_stroke(layout.container, r, Stroke::new(1.0, STEAM_BORDER_SUBTLE), StrokeKind::Inside);
+    p.rect_filled(layout.container, CornerRadius::ZERO, STEAM_SURFACE_ELEVATED);
+    p.rect_stroke(layout.container, CornerRadius::ZERO, Stroke::new(1.0, DOWNLOADS_SECTION_RULE_COLOR), StrokeKind::Inside);
 
-    // Artwork placeholder card.
-    p.rect_filled(layout.art_rect, paint::radius(6.0 * s), STEAM_SURFACE_HOVER);
+    // Sharp `r=0` 460:215 artwork matte.
+    p.rect_filled(layout.art_rect, CornerRadius::ZERO, STEAM_BG_DEEP);
 
     // Title & status metadata.
     if layout.title_rect.width() > 4.0 {
@@ -693,18 +949,18 @@ pub(crate) fn paint_active_download_hero(
             layout.title_rect.left_top(),
             Align2::LEFT_TOP,
             &active.title,
-            w::font_bold(20.0 * s),
+            w::font(18.0 * s),
             STEAM_TEXT_PRIMARY,
             layout.title_rect.width(),
         );
         let meta = format_download_meta(&[&active.subtitle, &active.size_text, &active.eta_text]);
         paint::line(
             p,
-            pos2(layout.title_rect.left(), layout.title_rect.top() + 28.0 * s),
+            pos2(layout.title_rect.left(), layout.title_rect.top() + 24.0 * s),
             Align2::LEFT_TOP,
             &meta,
-            w::font(14.0 * s),
-            STEAM_TEXT_SECONDARY,
+            w::font_bold(11.5 * s),
+            STEAM_TEXT_MUTED,
             layout.title_rect.width(),
         );
     }
@@ -730,34 +986,41 @@ pub(crate) fn paint_active_download_hero(
         p.rect_filled(fill_rect, bar_r, bar_color);
     }
 
-    // Pause / Resume & Cancel pill buttons.
+    // Pause / Resume & Cancel buttons (`r=2 CSS`, `#3D4450` / `#1A9FFF`, white fill on focus).
     let pause_label = if active.paused { i18n::t!("Resume") } else { i18n::t!("Pause") };
     let btns = [
         (0usize, layout.pause_resume_btn, pause_label, STEAM_DOWNLOAD_NET_BLUE),
-        (1usize, layout.cancel_btn, i18n::t!("Cancel"), STEAM_SURFACE_HOVER),
+        (1usize, layout.cancel_btn, i18n::t!("Cancel"), STEAM_BORDER_SUBTLE),
     ];
     for (idx, rect, label, bg) in btns {
         if rect.width() <= 2.0 || rect.height() <= 2.0 {
             continue;
         }
-        let br = paint::radius(rect.height() * 0.5);
-        p.rect_filled(rect, br, bg);
-        if focused_btn == Some(idx) {
-            paint_focus_glow_ring(p, rect, rect.height() * 0.5, s);
+        let focused = focused_btn == Some(idx);
+        let br = paint::radius(2.0 * s);
+        let (fill, ink) = if focused {
+            (STEAM_FOCUS_RING, STEAM_TEXT_ON_FOCUS)
+        } else {
+            (bg, STEAM_TEXT_PRIMARY)
+        };
+        p.rect_filled(rect, br, fill);
+        if focused {
+            paint_focus_glow_ring(p, rect, 2.0 * s, s);
         }
         paint::line(
             p,
             rect.center(),
             Align2::CENTER_CENTER,
             label,
-            w::font_semibold(15.0 * s),
-            STEAM_TEXT_PRIMARY,
-            (rect.width() - 12.0 * s).max(1.0),
+            w::font_semibold(13.0 * s),
+            ink,
+            (rect.width() - 10.0 * s).max(1.0),
         );
     }
 }
 
-/// Paint one queue section (`接下来` / `计划中` / `已完成`) and its rows.
+/// Paint one compact SteamOS queue section (`Up next` / `Scheduled` / `Completed`)
+/// with `2 CSS` hairline header rule and `136×63.5` sharp-art rows.
 pub(crate) fn paint_queue_section(
     p: &Painter,
     layout: &QueueSectionLayout,
@@ -765,47 +1028,57 @@ pub(crate) fn paint_queue_section(
     scale: f32,
 ) {
     let s = clamp_scale(scale);
-    let header_text = format!("{} ({})", layout.bucket.label(), items.len());
-    paint::line(
+    let right_status = (layout.bucket == DownloadQueueBucket::Scheduled)
+        .then(|| i18n::t!("Automatic updates"));
+    paint_download_section_header(
         p,
-        layout.header_rect.left_center(),
-        Align2::LEFT_CENTER,
-        &header_text,
-        w::font_bold(16.0 * s),
-        STEAM_TEXT_SECONDARY,
-        layout.header_rect.width(),
+        layout.header_rect,
+        layout.bucket.label(),
+        Some(items.len()),
+        right_status,
+        s,
     );
 
     for (row_layout, item) in layout.rows.iter().zip(items.iter()) {
-        let rr = paint::radius(8.0 * s);
-        p.rect_filled(row_layout.container, rr, STEAM_SURFACE_ELEVATED);
-        p.rect_filled(row_layout.art_rect, paint::radius(5.0 * s), STEAM_SURFACE_HOVER);
+        p.rect_filled(row_layout.container, CornerRadius::ZERO, STEAM_SURFACE_ELEVATED);
+        p.rect_filled(row_layout.art_rect, CornerRadius::ZERO, STEAM_BG_DEEP);
 
         if row_layout.text_rect.width() > 4.0 {
+            let title_y = row_layout.text_rect.center().y - 14.0 * s;
             paint::line(
                 p,
-                row_layout.text_rect.left_top(),
-                Align2::LEFT_TOP,
+                pos2(row_layout.text_rect.left(), title_y),
+                Align2::LEFT_CENTER,
                 &item.title,
-                w::font_semibold(16.0 * s),
+                w::font(18.0 * s),
                 STEAM_TEXT_PRIMARY,
                 row_layout.text_rect.width(),
             );
             let sub = format_download_meta(&[&item.status_text, &item.size_text]);
             paint::line(
                 p,
-                pos2(row_layout.text_rect.left(), row_layout.text_rect.top() + 24.0 * s),
-                Align2::LEFT_TOP,
+                pos2(row_layout.text_rect.left(), title_y + 22.0 * s),
+                Align2::LEFT_CENTER,
                 &sub,
-                w::font(13.0 * s),
+                w::font_bold(11.5 * s),
                 STEAM_TEXT_MUTED,
                 row_layout.text_rect.width(),
             );
+            if let Some(frac) = item.progress.filter(|v| v.is_finite() && *v > 0.0) {
+                let bar_y = (row_layout.text_rect.bottom() - 4.0 * s).max(title_y + 32.0 * s);
+                let bar = safe_rect(
+                    pos2(row_layout.text_rect.left(), bar_y),
+                    vec2(row_layout.text_rect.width().min(220.0 * s), 4.0 * s),
+                );
+                p.rect_filled(bar, CornerRadius::ZERO, Color32::from_white_alpha(28));
+                let fill = safe_rect(bar.min, vec2(bar.width() * frac.clamp(0.0, 1.0), bar.height()));
+                p.rect_filled(fill, CornerRadius::ZERO, STEAM_DOWNLOAD_NET_BLUE);
+            }
         }
 
         if row_layout.action_rect.width() > 4.0 {
-            let ar = paint::radius(row_layout.action_rect.height() * 0.5);
-            p.rect_filled(row_layout.action_rect, ar, STEAM_SURFACE_HOVER);
+            let ar = paint::radius(2.0 * s);
+            p.rect_filled(row_layout.action_rect, ar, STEAM_BORDER_SUBTLE);
             let action_label = match layout.bucket {
                 DownloadQueueBucket::UpNext => i18n::t!("Move to top"),
                 DownloadQueueBucket::Scheduled => i18n::t!("Download now"),
@@ -816,9 +1089,9 @@ pub(crate) fn paint_queue_section(
                 row_layout.action_rect.center(),
                 Align2::CENTER_CENTER,
                 action_label,
-                w::font_semibold(13.0 * s),
+                w::font_semibold(12.0 * s),
                 STEAM_TEXT_PRIMARY,
-                (row_layout.action_rect.width() - 8.0 * s).max(1.0),
+                (row_layout.action_rect.width() - 6.0 * s).max(1.0),
             );
         }
     }
@@ -1343,9 +1616,39 @@ pub(crate) struct MediaGalleryLayout {
     pub content_height: f32,
 }
 
-/// Compute layout for the SteamOS Media / Screenshots Gallery:
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MediaViewMode {
+    #[default]
+    Grid,
+    List,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MediaListRowLayout {
+    #[cfg(test)]
+    pub index: usize,
+    pub container: Rect,
+    pub left_card: Rect,
+    pub right_card: Rect,
+    pub thumb_rect: Rect,
+    pub local_badge_rect: Rect,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MediaListLayout {
+    #[cfg(test)]
+    pub bounds: Rect,
+    pub rows: Vec<MediaListRowLayout>,
+    #[cfg(test)]
+    pub content_height: f32,
+}
+
+/// Compute layout for the SteamOS Media / Screenshots Gallery (`tb1d1.media.grid` @ `1.42×`):
 /// - Filterable game dropdown pill in the top header bar
-/// - Exact 3-column `16:9` thumbnail grid with local-only badge rects strictly inside each tile
+/// - Exact 4-column `316.5×176` (`~16:9`) sharp thumbnail grid with local-only badge rects strictly inside each tile
 pub(crate) fn layout_media_gallery(
     bounds: Rect,
     item_count: usize,
@@ -1353,8 +1656,8 @@ pub(crate) fn layout_media_gallery(
 ) -> MediaGalleryLayout {
     let s = clamp_scale(scale);
     let bounds = safe_rect(bounds.min, bounds.size());
-    let pad_x = (28.0 * s).min(bounds.width() * 0.12);
-    let pad_y = (18.0 * s).min(bounds.height() * 0.10);
+    let pad_x = (MEDIA_GRID_PAD_X_CSS * s).min(bounds.width() * 0.12);
+    let pad_y = (14.0 * s).min(bounds.height() * 0.10);
     let content_w = (bounds.width() - 2.0 * pad_x).max(0.0);
     let left = bounds.left() + pad_x;
     let top = bounds.top() + pad_y;
@@ -1373,9 +1676,9 @@ pub(crate) fn layout_media_gallery(
         vec2(pill_w, pill_h),
     );
 
-    let grid_top = header_rect.bottom() + 18.0 * s;
-    let col_gap = (16.0 * s).min(content_w * 0.08);
-    let row_gap = 16.0 * s;
+    let grid_top = header_rect.bottom() + 14.0 * s;
+    let col_gap = (MEDIA_GRID_GAP_CSS * s).min(content_w * 0.06);
+    let row_gap = MEDIA_GRID_GAP_CSS * s;
     let cols = MEDIA_GRID_COLUMNS;
     let tile_w = ((content_w - (cols - 1) as f32 * col_gap) / cols as f32).max(0.0);
     let tile_h = (tile_w / MEDIA_TILE_ASPECT).max(0.0);
@@ -1431,7 +1734,228 @@ pub(crate) fn layout_media_gallery(
     }
 }
 
-// W41/o77 reference metrics at a 1920 px content width. Unlike actual media
+/// Compute layout for the SteamOS Dual-Card Media List view (`tb1d1.media.list` @ `1.42×`):
+/// `h = 123 CSS` rows split `2:1` (`875.5 + 4 + 438 CSS`) with `144×80 CSS` thumbnail on the right card.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn layout_media_list(
+    viewport: Rect,
+    item_count: usize,
+    scale: f32,
+) -> MediaListLayout {
+    let s = clamp_scale(scale);
+    let bounds = safe_rect(viewport.min, viewport.size());
+    let content_w = bounds.width().max(0.0);
+    let left = bounds.left();
+    let row_h = (MEDIA_LIST_ROW_HEIGHT_CSS * s).max(MIN_INTERACTIVE_HEIGHT);
+    let row_gap = 8.0 * s;
+    let card_gap = (MEDIA_LIST_CARD_GAP_CSS * s).min(content_w * 0.10);
+    let usable_w = (content_w - card_gap).max(0.0);
+    let left_w = usable_w * (2.0 / 3.0);
+    let right_w = (usable_w - left_w).max(0.0);
+
+    let mut rows = Vec::with_capacity(item_count);
+    let mut y = bounds.top();
+    #[cfg(test)]
+    let mut max_bottom = y;
+
+    for _index in 0..item_count {
+        let container = safe_rect(pos2(left, y), vec2(content_w, row_h));
+        let left_card = safe_rect(pos2(left, y), vec2(left_w, row_h));
+        let right_card = safe_rect(pos2(left_card.right() + card_gap, y), vec2(right_w, row_h));
+
+        let tpad_x = (14.0 * s).min(right_card.width() * 0.15);
+        let tpad_y = (10.0 * s).min(right_card.height() * 0.15);
+        let max_tw = (right_card.width() - 2.0 * tpad_x).max(0.0);
+        let max_th = (right_card.height() - 2.0 * tpad_y).max(0.0);
+        let thumb_aspect = MEDIA_LIST_THUMB_W_CSS / MEDIA_LIST_THUMB_H_CSS;
+        let mut thumb_w = (MEDIA_LIST_THUMB_W_CSS * s).min(max_tw * 0.55);
+        let mut thumb_h = (MEDIA_LIST_THUMB_H_CSS * s).min(max_th);
+        if thumb_h * thumb_aspect < thumb_w {
+            thumb_w = thumb_h * thumb_aspect;
+        } else {
+            thumb_h = (thumb_w / thumb_aspect).min(max_th);
+        }
+        let thumb_rect = safe_rect(
+            pos2(right_card.left() + tpad_x, right_card.center().y - thumb_h * 0.5),
+            vec2(thumb_w, thumb_h),
+        );
+
+        let bpad = (10.0 * s).min(left_card.width() * 0.15).min(left_card.height() * 0.15);
+        let badge_w = (62.0 * s).min((left_card.width() - 2.0 * bpad).max(0.0));
+        let badge_h = (22.0 * s).min((left_card.height() - 2.0 * bpad).max(0.0));
+        let local_badge_rect = safe_rect(
+            pos2(
+                (left_card.right() - bpad - badge_w).max(left_card.left()),
+                (left_card.top() + bpad).min(left_card.bottom()),
+            ),
+            vec2(badge_w, badge_h),
+        );
+
+        #[cfg(test)]
+        {
+            max_bottom = max_bottom.max(container.bottom());
+        }
+        rows.push(MediaListRowLayout {
+            #[cfg(test)]
+            index: _index,
+            container,
+            left_card,
+            right_card,
+            thumb_rect,
+            local_badge_rect,
+        });
+        y = container.bottom() + row_gap;
+    }
+
+    MediaListLayout {
+        #[cfg(test)]
+        bounds,
+        rows,
+        #[cfg(test)]
+        content_height: (max_bottom - bounds.top()).max(0.0),
+    }
+}
+
+/// Paint one SteamOS Dual-Card Media List row (`rgba(61,68,80,0.333)` split `2:1`,
+/// `144×80 CSS` preview thumb with `#1A9FFF` bottom accent bar + local-only badge).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn paint_media_list_row(
+    p: &Painter,
+    row: &MediaListRowLayout,
+    item: &MediaItemView,
+    texture: Option<(egui::TextureId, [usize; 2])>,
+    selected: bool,
+    focused: bool,
+    scale: f32,
+) {
+    if !rect_is_finite(row.container) || !row.container.is_positive() {
+        return;
+    }
+    let s = clamp_scale(scale);
+    let card_bg = if selected && !focused {
+        STEAM_SURFACE_HOVER
+    } else {
+        MEDIA_LIST_CARD_BG
+    };
+    p.rect_filled(row.left_card, CornerRadius::ZERO, card_bg);
+    p.rect_filled(row.right_card, CornerRadius::ZERO, card_bg);
+
+    // Left card: title, game name / timestamp metadata, and mandatory local-only badge.
+    let lpad = 16.0 * s;
+    let text_right = if item.local_only && row.local_badge_rect.width() > 4.0 {
+        (row.local_badge_rect.left() - 10.0 * s).max(row.left_card.left() + lpad)
+    } else {
+        (row.left_card.right() - lpad).max(row.left_card.left() + lpad)
+    };
+    let text_w = (text_right - (row.left_card.left() + lpad)).max(0.0);
+    if text_w > 8.0 {
+        let title = if !item.title.is_empty() {
+            item.title.as_str()
+        } else {
+            item.game_name.as_str()
+        };
+        let title_band = safe_rect(
+            pos2(row.left_card.left() + lpad, row.left_card.top() + 14.0 * s),
+            vec2(text_w, (row.left_card.height() * 0.45).max(20.0 * s)),
+        );
+        fit_label(
+            p,
+            title_band,
+            Align2::LEFT_TOP,
+            title,
+            w::font_bold(15.5 * s),
+            STEAM_TEXT_PRIMARY,
+        );
+        let meta = format_download_meta(&[&item.game_name, &item.timestamp]);
+        if !meta.is_empty() {
+            paint::line(
+                p,
+                pos2(row.left_card.left() + lpad, (row.left_card.bottom() - 24.0 * s).max(title_band.bottom())),
+                Align2::LEFT_CENTER,
+                &meta,
+                w::font_medium(13.0 * s),
+                STEAM_TEXT_MUTED,
+                (row.left_card.width() - 2.0 * lpad).max(1.0),
+            );
+        }
+    }
+
+    if item.local_only && row.local_badge_rect.width() > 4.0 && row.local_badge_rect.height() > 4.0 {
+        let br = paint::radius(row.local_badge_rect.height() * 0.5);
+        p.rect_filled(row.local_badge_rect, br, Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 220));
+        p.rect_stroke(
+            row.local_badge_rect,
+            br,
+            Stroke::new(1.0, STEAM_BORDER_SUBTLE),
+            StrokeKind::Inside,
+        );
+        paint::line(
+            p,
+            row.local_badge_rect.center(),
+            Align2::CENTER_CENTER,
+            local_only_badge(),
+            w::font_bold(11.0 * s),
+            STEAM_TEXT_PRIMARY,
+            (row.local_badge_rect.width() - 6.0 * s).max(1.0),
+        );
+    }
+
+    // Right card: 144×80 preview thumbnail + #1A9FFF bottom accent bar + duration/type label.
+    if row.thumb_rect.width() > 2.0 && row.thumb_rect.height() > 2.0 {
+        let tex = texture.filter(|(_, size)| media_texture_is_drawable(row.thumb_rect, *size));
+        p.rect_filled(row.thumb_rect, CornerRadius::ZERO, STEAM_BG_DEEP);
+        if let Some((tex_id, [w, h])) = tex {
+            let k = (row.thumb_rect.width() / w as f32).min(row.thumb_rect.height() / h as f32);
+            let dst = Rect::from_center_size(row.thumb_rect.center(), vec2(w as f32 * k, h as f32 * k));
+            let clipped = p.with_clip_rect(row.thumb_rect.intersect(p.clip_rect()));
+            clipped.image(
+                tex_id,
+                dst,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        let bar_h = (3.0 * s).max(2.0).min(row.thumb_rect.height());
+        let accent_bar = safe_rect(
+            pos2(row.thumb_rect.left(), row.thumb_rect.bottom() - bar_h),
+            vec2(row.thumb_rect.width(), bar_h),
+        );
+        p.rect_filled(accent_bar, CornerRadius::ZERO, STEAM_DOWNLOAD_NET_BLUE);
+    }
+
+    let info_left = row.thumb_rect.right() + 14.0 * s;
+    let info_w = (row.right_card.right() - 12.0 * s - info_left).max(0.0);
+    if info_w > 8.0 {
+        let (label, ink) = if !item.timestamp.is_empty() {
+            (item.timestamp.as_str(), STEAM_DOWNLOAD_NET_BLUE)
+        } else {
+            (i18n::t!("Screenshots"), STEAM_TEXT_MUTED)
+        };
+        paint::line(
+            p,
+            pos2(info_left, row.right_card.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            w::font_bold(13.5 * s),
+            ink,
+            info_w,
+        );
+    }
+
+    if focused {
+        paint_focus_glow_ring(p, row.container, 0.0, s);
+    } else if selected {
+        p.rect_stroke(
+            row.container,
+            CornerRadius::ZERO,
+            Stroke::new((2.0 * s).max(1.5), STEAM_DOWNLOAD_NET_BLUE),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+// Reference metrics at a 1920 px content width (`tb1d1.media.grid` 4-col @ 1.42×:
+// `316.5×176 CSS = 449×250 px`, gap `12 CSS = 17 px`). Unlike actual media
 // rows, these bays indicate an in-progress read, not available items.
 const MEDIA_LOADING_ROWS: usize = 3;
 const MEDIA_LOADING_ALPHA: u8 = 68;
@@ -1450,9 +1974,9 @@ fn layout_media_loading_grid(bounds: Rect) -> MediaLoadingGrid {
     let tiles = std::array::from_fn(|index| {
         let col = index % MEDIA_GRID_COLUMNS;
         let row = index / MEDIA_GRID_COLUMNS;
-        let x = clip.left() + (49.0 + 615.0 * col as f32) * unit;
-        let y = clip.top() + 353.0 * row as f32 * unit;
-        safe_rect(pos2(x, y), vec2(592.0 * unit, 330.0 * unit))
+        let x = clip.left() + (36.5 + 466.0 * col as f32) * unit;
+        let y = clip.top() + 267.0 * row as f32 * unit;
+        safe_rect(pos2(x, y), vec2(449.0 * unit, 250.0 * unit))
     });
     let first = tiles[0];
     // Relative to the first bay; the page still owns the sole loading-region
@@ -1580,12 +2104,13 @@ pub(crate) fn paint_media_tile_with_texture(
     }
     let s = clamp_scale(scale);
     let texture = texture.filter(|(_, size)| media_texture_is_drawable(tile.rect, *size));
-    let (rounding, fill) = if texture.is_some() {
-        (4.0 * s, STEAM_SURFACE)
+    let rounding = 0.0;
+    let fill = if texture.is_some() {
+        STEAM_SURFACE
     } else {
-        (0.0, Color32::BLACK)
+        Color32::BLACK
     };
-    let r = paint::radius(rounding);
+    let r = CornerRadius::ZERO;
     p.rect_filled(tile.rect, r, fill);
 
     if let Some((tex_id, [w, h])) = texture {
@@ -1661,6 +2186,340 @@ pub(crate) fn paint_media_tile_with_texture(
     // Crisp #ffffff focus ring when focused.
     if focused {
         paint_focus_glow_ring(p, tile.rect, rounding, s);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Global Search (`tb1d1.search.all` @ `1.42×`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SearchPillsLayout {
+    pub lb_rect: Option<Rect>,
+    pub rb_rect: Option<Rect>,
+    pub pills: Vec<Rect>,
+    pub bottom: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SearchCardLayout {
+    pub container: Rect,
+    pub art_rect: Rect,
+    pub caption_rect: Rect,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SearchGridLayout {
+    #[cfg(test)]
+    pub columns: usize,
+    pub cards: Vec<SearchCardLayout>,
+    pub bottom: f32,
+}
+
+/// Paint the SteamOS top-bar white/light-grey search input (`h = 40 CSS`, `r = 0`,
+/// `#FFFFFF` focused / `#B8BCBF` idle, dark `#0E141B` leading search icon) and
+/// return the inner rect for the single-line text editor.
+pub(crate) fn paint_search_top_bar_box(
+    p: &Painter,
+    field: Rect,
+    search_icon: &str,
+    active_or_focused: bool,
+    scale: f32,
+) -> Rect {
+    let s = clamp_scale(scale);
+    if !rect_is_finite(field) || !field.is_positive() {
+        return Rect::NOTHING;
+    }
+    let bg = if active_or_focused {
+        SEARCH_BAR_FOCUSED_BG
+    } else {
+        SEARCH_BAR_UNFOCUSED_BG
+    };
+    p.rect_filled(field, CornerRadius::ZERO, bg);
+    if active_or_focused {
+        let accent_h = (2.0 * s).max(1.5).min(field.height());
+        let bar = safe_rect(
+            pos2(field.left(), field.bottom() - accent_h),
+            vec2(field.width(), accent_h),
+        );
+        p.rect_filled(bar, CornerRadius::ZERO, STEAM_DOWNLOAD_NET_BLUE);
+    }
+    p.text(
+        pos2(field.left() + 16.0 * s, field.center().y),
+        Align2::LEFT_CENTER,
+        search_icon,
+        w::font(18.0 * s),
+        STEAM_TEXT_ON_FOCUS,
+    );
+    let inner_left = (field.left() + 44.0 * s).min(field.right());
+    let inner_right = (field.right() - 16.0 * s).max(inner_left);
+    let pad_y = (6.0 * s).min(field.height() * 0.25);
+    safe_rect(
+        pos2(inner_left, field.top() + pad_y),
+        vec2((inner_right - inner_left).max(0.0), (field.height() - 2.0 * pad_y).max(0.0)),
+    )
+}
+
+/// Compute centered SteamOS Search category/result-count pills (`h = 34 CSS`, `r = 64 CSS`,
+/// floored at `MIN_INTERACTIVE_HEIGHT`), flanked by `32×32 CSS` shoulder glyph slots.
+pub(crate) fn layout_centered_search_pills(
+    bounds: Rect,
+    pill_widths: &[f32],
+    scale: f32,
+) -> SearchPillsLayout {
+    let s = clamp_scale(scale);
+    let bounds = safe_rect(bounds.min, bounds.size());
+    let pill_h = (SEARCH_PILL_HEIGHT_CSS * s).max(MIN_INTERACTIVE_HEIGHT);
+    let gap = 8.0 * s;
+    let flank = 32.0 * s;
+    let flank_gap = 12.0 * s;
+
+    if pill_widths.is_empty() {
+        return SearchPillsLayout {
+            lb_rect: None,
+            rb_rect: None,
+            pills: Vec::new(),
+            bottom: bounds.top(),
+        };
+    }
+
+    let pills_total: f32 = pill_widths.iter().copied().map(|w| w.max(0.0)).sum::<f32>()
+        + gap * pill_widths.len().saturating_sub(1) as f32;
+    let with_flanks = pills_total + 2.0 * (flank + flank_gap);
+
+    if with_flanks <= bounds.width() {
+        let start_x = bounds.center().x - with_flanks * 0.5;
+        let y = bounds.top();
+        let lb_rect = safe_rect(
+            pos2(start_x, y + (pill_h - flank) * 0.5),
+            vec2(flank, flank),
+        );
+        let mut x = lb_rect.right() + flank_gap;
+        let mut pills = Vec::with_capacity(pill_widths.len());
+        for &w in pill_widths {
+            let r = safe_rect(pos2(x, y), vec2(w.max(0.0), pill_h));
+            x = r.right() + gap;
+            pills.push(r);
+        }
+        let rb_x = pills.last().map_or(lb_rect.right(), |r| r.right()) + flank_gap;
+        let rb_rect = safe_rect(pos2(rb_x, y + (pill_h - flank) * 0.5), vec2(flank, flank));
+        return SearchPillsLayout {
+            lb_rect: Some(lb_rect),
+            rb_rect: Some(rb_rect),
+            pills,
+            bottom: y + pill_h,
+        };
+    }
+
+    // Fallback wrap on compact viewports: keep centered rows with no negative or overlapping rects.
+    let cols = if pill_widths.len() >= 2 && bounds.width() >= 220.0 * s { 2 } else { 1 };
+    let cell_w = ((bounds.width() - gap * (cols - 1) as f32) / cols as f32).max(0.0);
+    let mut pills = Vec::with_capacity(pill_widths.len());
+    let mut max_bottom = bounds.top();
+    for (idx, _) in pill_widths.iter().enumerate() {
+        let row = idx / cols;
+        let col = idx % cols;
+        let x = bounds.left() + col as f32 * (cell_w + gap);
+        let y = bounds.top() + row as f32 * (pill_h + gap);
+        let r = safe_rect(pos2(x, y), vec2(cell_w, pill_h));
+        max_bottom = max_bottom.max(r.bottom());
+        pills.push(r);
+    }
+    SearchPillsLayout {
+        lb_rect: None,
+        rb_rect: None,
+        pills,
+        bottom: max_bottom,
+    }
+}
+
+/// Paint one centered SteamOS Search category + optional count pill (`r = 64 CSS`).
+pub(crate) fn paint_search_category_pill(
+    p: &Painter,
+    rect: Rect,
+    label: &str,
+    count: Option<usize>,
+    active: bool,
+    focused: bool,
+    scale: f32,
+) {
+    if !rect_is_finite(rect) || !rect.is_positive() {
+        return;
+    }
+    let s = clamp_scale(scale);
+    let rounding = (SEARCH_PILL_RADIUS_CSS * s).min(rect.height() * 0.5);
+    let r = paint::radius(rounding);
+    let (bg, label_ink, count_ink) = if focused {
+        (STEAM_FOCUS_RING, STEAM_TEXT_ON_FOCUS, STEAM_TEXT_ON_FOCUS)
+    } else if active {
+        (Color32::from_white_alpha(38), STEAM_TEXT_PRIMARY, STEAM_TEXT_MUTED)
+    } else {
+        (Color32::TRANSPARENT, STEAM_TEXT_MUTED, STEAM_TEXT_MUTED)
+    };
+    if bg != Color32::TRANSPARENT {
+        p.rect_filled(rect, r, bg);
+    }
+    if focused {
+        paint_focus_glow_ring(p, rect, rounding, s);
+    }
+
+    let font = w::font_bold(12.5 * s);
+    let pad_x = 12.0 * s;
+    let avail = (rect.width() - 2.0 * pad_x).max(1.0);
+    if let Some(n) = count {
+        let count_txt = n.to_string();
+        let lw = paint::text_width(p, label, font.clone());
+        let cw = paint::text_width(p, &count_txt, font.clone());
+        let gap = 6.0 * s;
+        if lw + gap + cw <= avail {
+            let start = rect.center().x - (lw + gap + cw) * 0.5;
+            paint::line(
+                p,
+                pos2(start, rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                font.clone(),
+                label_ink,
+                lw + 2.0,
+            );
+            paint::line(
+                p,
+                pos2(start + lw + gap, rect.center().y),
+                Align2::LEFT_CENTER,
+                &count_txt,
+                font,
+                count_ink,
+                cw + 2.0,
+            );
+            return;
+        }
+    }
+    paint::line(
+        p,
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        font,
+        label_ink,
+        avail,
+    );
+}
+
+/// Compute layout for the SteamOS 7-column landscape Search results grid
+/// (`tb1d1.search.all` @ `1.42×`: `172×80.5 CSS` `460:215` sharp cards, `gap_x = 12.25 CSS`, `row_pitch = 140 CSS`).
+pub(crate) fn layout_search_results_grid(
+    left: f32,
+    top: f32,
+    content_width: f32,
+    item_count: usize,
+    scale: f32,
+) -> SearchGridLayout {
+    let s = clamp_scale(scale);
+    let content_w = if content_width.is_finite() { content_width.max(0.0) } else { 0.0 };
+    let left = if left.is_finite() { left } else { 0.0 };
+    let top = if top.is_finite() { top } else { 0.0 };
+
+    let cols = ((content_w / (140.0 * s)).floor() as usize).clamp(1, SEARCH_GRID_COLUMNS);
+    let gap_x = (SEARCH_CARD_GAP_X_CSS * s).min(content_w * 0.05);
+    let card_w = ((content_w - (cols - 1) as f32 * gap_x) / cols as f32).max(0.0);
+    let art_h = (card_w / SEARCH_CARD_ASPECT).max(0.0);
+    let caption_h = 38.0 * s;
+    let card_h = art_h + caption_h;
+    let row_pitch = (SEARCH_CARD_ROW_PITCH_CSS * s).max(card_h + 12.0 * s);
+
+    let mut cards = Vec::with_capacity(item_count);
+    let mut bottom = top;
+    for idx in 0..item_count {
+        let row = idx / cols;
+        let col = idx % cols;
+        let x = left + col as f32 * (card_w + gap_x);
+        let y = top + row as f32 * row_pitch;
+        let art_rect = safe_rect(pos2(x, y), vec2(card_w, art_h));
+        let caption_rect = safe_rect(pos2(x, art_rect.bottom() + 4.0 * s), vec2(card_w, caption_h));
+        let container = safe_rect(pos2(x, y), vec2(card_w, art_h + 4.0 * s + caption_h));
+        bottom = bottom.max(container.bottom());
+        cards.push(SearchCardLayout {
+            container,
+            art_rect,
+            caption_rect,
+        });
+    }
+
+    SearchGridLayout {
+        #[cfg(test)]
+        columns: cols,
+        cards,
+        bottom,
+    }
+}
+
+/// Paint one SteamOS 7-column landscape Search result card's matte, caption, and focus frame
+/// (caller paints real cover texture into `card.art_rect` with `CornerRadius::ZERO`).
+pub(crate) fn paint_search_landscape_card(
+    p: &Painter,
+    card: &SearchCardLayout,
+    title: &str,
+    badge_icon: Option<&str>,
+    subtitle: &str,
+    focused: bool,
+    scale: f32,
+) {
+    if !rect_is_finite(card.container) || !card.container.is_positive() {
+        return;
+    }
+    let s = clamp_scale(scale);
+    let title_ink = if focused {
+        STEAM_TEXT_PRIMARY
+    } else {
+        SpPalette::GREYNEUTRAL_13
+    };
+    let sub_ink = if focused {
+        STEAM_TEXT_PRIMARY
+    } else {
+        STEAM_TEXT_MUTED
+    };
+
+    if card.caption_rect.width() > 4.0 && card.caption_rect.height() > 4.0 {
+        let title_h = (18.0 * s).min(card.caption_rect.height());
+        paint::line(
+            p,
+            card.caption_rect.left_top(),
+            Align2::LEFT_TOP,
+            title,
+            w::font_semibold(12.5 * s),
+            title_ink,
+            card.caption_rect.width(),
+        );
+        let sub_y = card.caption_rect.top() + title_h + 2.0 * s;
+        if sub_y < card.caption_rect.bottom() && (!subtitle.is_empty() || badge_icon.is_some()) {
+            let mut sx = card.caption_rect.left();
+            if let Some(icon) = badge_icon {
+                p.text(
+                    pos2(sx, sub_y),
+                    Align2::LEFT_TOP,
+                    icon,
+                    w::font(12.0 * s),
+                    sub_ink,
+                );
+                sx += 16.0 * s;
+            }
+            let sub_w = (card.caption_rect.right() - sx).max(1.0);
+            if !subtitle.is_empty() {
+                paint::line(
+                    p,
+                    pos2(sx, sub_y),
+                    Align2::LEFT_TOP,
+                    subtitle,
+                    w::font_bold(11.5 * s),
+                    sub_ink,
+                    sub_w,
+                );
+            }
+        }
+    }
+
+    if focused {
+        paint_focus_glow_ring(p, card.art_rect, 0.0, s);
     }
 }
 
@@ -1834,7 +2693,11 @@ mod tests {
             ("hero.cancel", hero.cancel_btn),
         ]);
 
-        let mut top_level = vec![("graph", layout.graph.outer), ("hero", hero.container)];
+        let mut top_level = vec![
+            ("graph", layout.graph.outer),
+            ("manage_pill", layout.manage_pill),
+            ("hero", hero.container),
+        ];
         for sec in &layout.sections {
             top_level.push(("sec.header", sec.header_rect));
             for row in &sec.rows {
@@ -1982,31 +2845,31 @@ mod tests {
 
     #[test]
     fn w43_media_loading_grid_reference_geometry_and_clip() {
-        let bounds = Rect::from_min_max(pos2(0.0, 109.0), pos2(1920.0, 1003.0));
+        let bounds = Rect::from_min_max(pos2(0.0, 109.0), pos2(1920.0, 820.0));
         let loading = layout_media_loading_grid(bounds);
         assert_eq!(loading.clip, bounds);
-        assert_eq!(loading.tiles.len(), 9);
-        assert_eq!(MEDIA_GRID_COLUMNS, 3);
+        assert_eq!(loading.tiles.len(), 12);
+        assert_eq!(MEDIA_GRID_COLUMNS, 4);
         for (idx, tile) in loading.tiles.iter().enumerate() {
-            assert_eq!(tile.left(), [49.0, 664.0, 1279.0][idx % 3]);
-            assert_eq!(tile.top(), [109.0, 462.0, 815.0][idx / 3]);
-            assert_eq!(tile.width(), 592.0);
-            assert_eq!(tile.height(), 330.0);
+            assert_eq!(tile.left(), [36.5, 502.5, 968.5, 1434.5][idx % 4]);
+            assert_eq!(tile.top(), [109.0, 376.0, 643.0][idx / 4]);
+            assert_eq!(tile.width(), 449.0);
+            assert_eq!(tile.height(), 250.0);
         }
-        assert_eq!(loading.tiles[8].intersect(bounds).bottom(), 1003.0);
-        assert_eq!(loading.first_focus, Rect::from_min_max(pos2(40.0, 116.0), pos2(646.0, 463.0)));
+        assert_eq!(loading.tiles[11].intersect(bounds).bottom(), 820.0);
+        assert_eq!(loading.first_focus, Rect::from_min_max(pos2(27.5, 116.0), pos2(490.5, 383.0)));
         assert_eq!(loading.focus_width, 3.0);
         assert_eq!(MEDIA_LOADING_ALPHA, 68);
     }
 
     #[test]
     fn w43_media_loading_grid_scales_but_is_clipped_to_its_stage() {
-        let bounds = Rect::from_min_size(pos2(25.0, 90.0), vec2(960.0, 420.0));
+        let bounds = Rect::from_min_size(pos2(25.0, 90.0), vec2(960.0, 340.0));
         let loading = layout_media_loading_grid(bounds);
-        assert_eq!(loading.tiles[0], Rect::from_min_size(pos2(49.5, 90.0), vec2(296.0, 165.0)));
-        assert_eq!(loading.tiles[1].left() - loading.tiles[0].right(), 11.5);
-        assert_eq!(loading.tiles[3].top() - loading.tiles[0].bottom(), 11.5);
-        assert_eq!(loading.tiles[8].intersect(loading.clip).bottom(), 510.0);
+        assert_eq!(loading.tiles[0], Rect::from_min_size(pos2(43.25, 90.0), vec2(224.5, 125.0)));
+        assert_eq!(loading.tiles[1].left() - loading.tiles[0].right(), 8.5);
+        assert_eq!(loading.tiles[4].top() - loading.tiles[0].bottom(), 8.5);
+        assert_eq!(loading.tiles[11].intersect(loading.clip).bottom(), 430.0);
         assert_eq!(loading.focus_width, 1.5);
 
         let empty = layout_media_loading_grid(safe_rect(pos2(f32::NAN, 0.0), vec2(0.0, f32::NAN)));
@@ -2017,49 +2880,56 @@ mod tests {
 
     #[test]
     fn w43_media_decoded_texture_overrides_placeholder() {
-        let tile = Rect::from_min_size(Pos2::ZERO, vec2(592.0, 330.0));
+        let tile = Rect::from_min_size(Pos2::ZERO, vec2(449.0, 250.0));
         assert!(media_texture_is_drawable(tile, [1920, 1080]));
         assert!(media_texture_is_drawable(tile, [100, 250]));
         assert!(!media_texture_is_drawable(tile, [0, 1080]));
         assert!(!media_texture_is_drawable(tile, [1920, 0]));
-        assert!(!media_texture_is_drawable(safe_rect(Pos2::ZERO, vec2(1.0, 330.0)), [1920, 1080]));
+        assert!(!media_texture_is_drawable(safe_rect(Pos2::ZERO, vec2(1.0, 250.0)), [1920, 1080]));
     }
 
     #[test]
-    fn media_gallery_1080p_150_percent_and_800p_100_percent_3col_16_9_grid() {
-        // Case A: 1080p @ 150% DPI scaling -> 1280x720 logical points
+    fn media_gallery_1080p_142_and_800p_100_percent_4col_316_5x176_grid() {
+        // Case A: 1080p @ 1.42× SteamOS reference (1920×1080)
+        let vp_1080p = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        // Case B: 1080p @ 150% DPI scaling -> 1280x720 logical points
         let vp_1080p_150 = logical_viewport(1920.0, 1080.0, 1.5);
         assert!((vp_1080p_150.width() - 1280.0).abs() < 1e-3);
         assert!((vp_1080p_150.height() - 720.0).abs() < 1e-3);
 
-        // Case B: 800p @ 100% DPI scaling (Steam Deck native) -> 1280x800 logical points
+        // Case C: 800p @ 100% DPI scaling (Steam Deck native) -> 1280x800 logical points
         let vp_800p_100 = logical_viewport(1280.0, 800.0, 1.0);
         assert!((vp_800p_100.width() - 1280.0).abs() < 1e-3);
         assert!((vp_800p_100.height() - 800.0).abs() < 1e-3);
 
+        let ref_gallery = layout_media_gallery(vp_1080p, 8, STEAMOS_VIEWS_DPR);
+        assert!((ref_gallery.tiles[0].rect.width() / STEAMOS_VIEWS_DPR - MEDIA_TILE_REF_W_CSS).abs() < 0.5);
+        assert!((ref_gallery.tiles[0].rect.height() / STEAMOS_VIEWS_DPR - MEDIA_TILE_REF_H_CSS).abs() < 0.5);
+
         for (label, vp, scale) in [
+            ("1080p@1.42", vp_1080p, STEAMOS_VIEWS_DPR),
             ("1080p@150%", vp_1080p_150, 1.0),
             ("800p@100%", vp_800p_100, 1.0),
         ] {
-            let gallery = layout_media_gallery(vp, 7, scale);
-            assert_eq!(gallery.tiles.len(), 7, "{label}");
+            let gallery = layout_media_gallery(vp, 9, scale);
+            assert_eq!(gallery.tiles.len(), 9, "{label}");
             assert!(!rects_overlap(gallery.header_rect, gallery.grid_rect), "{label}");
             assert_contains_rect(gallery.header_rect, gallery.filter_pill_rect, label);
 
-            // Verify 3-column indexing and strict 16:9 aspect ratio on every tile.
+            // Verify 4-column indexing and strict 316.5:176 aspect ratio on every tile.
             let mut rects = vec![("filter_pill", gallery.filter_pill_rect)];
             for (idx, tile) in gallery.tiles.iter().enumerate() {
                 assert_eq!(tile.index, idx);
-                assert_eq!(tile.row, idx / 3);
-                assert_eq!(tile.col, idx % 3);
+                assert_eq!(tile.row, idx / 4);
+                assert_eq!(tile.col, idx % 4);
                 assert_non_negative(tile.rect, label);
                 assert_non_negative(tile.local_badge_rect, label);
                 assert_contains_rect(tile.rect, tile.local_badge_rect, label);
 
                 let aspect = tile.rect.width() / tile.rect.height();
                 assert!(
-                    (aspect - (16.0 / 9.0)).abs() < 1e-3,
-                    "{label}: expected 16:9 aspect, got {aspect} for {:?}",
+                    (aspect - MEDIA_TILE_ASPECT).abs() < 1e-3,
+                    "{label}: expected 316.5:176 aspect, got {aspect} for {:?}",
                     tile.rect
                 );
                 rects.push(("tile", tile.rect));
@@ -2362,5 +3232,94 @@ mod tests {
         assert_eq!(joined, "Verifying  ·  2 min left");
         assert!(!joined.ends_with("  ·  "));
         assert!(!joined.starts_with("  ·  "));
+    }
+
+    #[test]
+    fn b8_steam_views_css_scale_eliminates_130_percent_double_inflation() {
+        let screen_1080p = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        // Double-inflated handheld scale (1.5 * 1.3 = 1.95) clamps to single 1.42x at 100% text.
+        let standard = steam_views_css_scale(screen_1080p, 1.95, 1.0, true, false);
+        assert!((standard - STEAMOS_VIEWS_DPR).abs() < 1e-3);
+        // Smaller desktop scale (1.0) is never artificially enlarged.
+        assert!((steam_views_css_scale(screen_1080p, 1.0, 1.0, true, false) - 1.0).abs() < 1e-3);
+        // Accessibility text zoom or high-contrast preserves explicit scale.
+        assert!((steam_views_css_scale(screen_1080p, 1.95, 1.0, false, false) - 1.95).abs() < 1e-3);
+        assert!((steam_views_css_scale(screen_1080p, 1.95, 1.0, true, true) - 1.95).abs() < 1e-3);
+    }
+
+    #[test]
+    fn b8_downloads_manage_pill_and_136x63_5_compact_rows_match_142_golden() {
+        let vp = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let s = STEAMOS_VIEWS_DPR;
+        let dl = layout_downloads_page(
+            vp,
+            &[12_000_000.0, 48_000_000.0],
+            &[8_000_000.0, 32_000_000.0],
+            false,
+            [
+                (DownloadQueueBucket::UpNext, 1),
+                (DownloadQueueBucket::Scheduled, 2),
+                (DownloadQueueBucket::Completed, 1),
+            ],
+            s,
+        );
+        assert!(dl.manage_pill.height() >= MIN_INTERACTIVE_HEIGHT - 1e-3);
+        assert!(!rects_overlap(dl.graph.outer, dl.manage_pill));
+        let row = &dl.sections[0].rows[0];
+        assert!((row.container.height() / s - DOWNLOADS_ROW_HEIGHT_CSS).abs() < 1e-2);
+        assert!((row.art_rect.width() / s - DOWNLOADS_ART_WIDTH_CSS).abs() < 0.5);
+        assert!((row.art_rect.height() / s - DOWNLOADS_ART_HEIGHT_CSS).abs() < 0.5);
+        assert!(row.action_rect.height() >= MIN_INTERACTIVE_HEIGHT - 1e-3);
+    }
+
+    #[test]
+    fn b8_media_dual_card_list_2_to_1_split_and_local_only_badge() {
+        let vp = Rect::from_min_size(pos2(39.76, 120.0), vec2(1840.48, 860.0));
+        let s = STEAMOS_VIEWS_DPR;
+        let list = layout_media_list(vp, 3, s);
+        assert_eq!(list.rows.len(), 3);
+        let row = &list.rows[0];
+        assert!((row.container.height() / s - MEDIA_LIST_ROW_HEIGHT_CSS).abs() < 1e-2);
+        let ratio = row.left_card.width() / row.right_card.width();
+        assert!((ratio - 2.0).abs() < 0.02, "expected 2:1 dual-card split, got {ratio}");
+        assert!((row.right_card.left() - row.left_card.right() - MEDIA_LIST_CARD_GAP_CSS * s).abs() < 0.1);
+        assert_contains_rect(row.right_card, row.thumb_rect, "list thumb in right card");
+        assert_contains_rect(row.left_card, row.local_badge_rect, "list badge in left card");
+        assert!((row.thumb_rect.width() / s - MEDIA_LIST_THUMB_W_CSS).abs() < 0.5);
+        assert!((row.thumb_rect.height() / s - MEDIA_LIST_THUMB_H_CSS).abs() < 0.5);
+        assert_pairwise_non_overlapping(&[
+            ("row0", list.rows[0].container),
+            ("row1", list.rows[1].container),
+            ("row2", list.rows[2].container),
+        ]);
+    }
+
+    #[test]
+    fn b8_search_centered_pills_and_7col_172x80_5_landscape_grid() {
+        let s = STEAMOS_VIEWS_DPR;
+        let bounds = Rect::from_min_size(pos2(54.0, 80.0), vec2(1812.0, 48.0));
+        let widths = [96.0 * s, 112.0 * s, 108.0 * s, 100.0 * s];
+        let pills = layout_centered_search_pills(bounds, &widths, s);
+        assert_eq!(pills.pills.len(), 4);
+        let lb = pills.lb_rect.expect("LB flank");
+        let rb = pills.rb_rect.expect("RB flank");
+        let group_center = (lb.left() + rb.right()) * 0.5;
+        assert!((group_center - bounds.center().x).abs() < 1e-2, "pills must be horizontally centered");
+        let mut pill_pairs: Vec<(&str, Rect)> = vec![("lb", lb), ("rb", rb)];
+        for r in &pills.pills {
+            assert!(r.height() >= MIN_INTERACTIVE_HEIGHT - 1e-3);
+            pill_pairs.push(("pill", *r));
+        }
+        assert_pairwise_non_overlapping(&pill_pairs);
+
+        let grid = layout_search_results_grid(54.0, 148.0, 1812.0, 10, s);
+        assert_eq!(grid.columns, SEARCH_GRID_COLUMNS);
+        assert_eq!(grid.cards.len(), 10);
+        let c0 = &grid.cards[0];
+        assert!((c0.art_rect.width() / s - SEARCH_CARD_REF_W_CSS).abs() < 0.5);
+        assert!((c0.art_rect.height() / s - SEARCH_CARD_REF_H_CSS).abs() < 0.5);
+        assert!((grid.cards[7].art_rect.top() - grid.cards[0].art_rect.top() - SEARCH_CARD_ROW_PITCH_CSS * s).abs() < 0.5);
+        let card_pairs: Vec<(&str, Rect)> = grid.cards.iter().map(|c| ("card", c.container)).collect();
+        assert_pairwise_non_overlapping(&card_pairs);
     }
 }

@@ -8,17 +8,21 @@ use projection::{AppId, FocusAnchor, Owner, PartialStatus, Projection, Scope, So
     library_projection, store_projection, store_source};
 
 use super::{
-    BigPicture, Frame, Page, capsule, global_library_hits_verified,
-    search_input_id, shelf_hit, shelf_with_input, store_tile, with_library, with_store,
+    BigPicture, Frame, Page, global_library_hits_verified, search_input_id, shelf_hit,
+    steam_views_scale, store_tile_discount, store_tile_price, with_library, with_store,
 };
 use crate::bigpicture::focus::Place;
+use crate::bigpicture::input::Press;
 use crate::bigpicture::paint::{self, Kind};
+use crate::bigpicture::steam_skin_store_extra;
+use crate::bigpicture::steam_skin_views as ssv;
+use crate::bigpicture::steam_ui::glyphs::{self, GlyphStyle, SteamGlyph};
 use crate::bigpicture::steam_ui::primitives::sp_section_header;
 use crate::bigpicture::system::family_pin::RestrictedSurface;
 use crate::builtin::store::Store;
-use egui::{Align2, Id, Rect, Ui, pos2, vec2};
+use egui::{Align2, CornerRadius, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
-use ui::widgets as w;
+use ui::{icons, widgets as w};
 
 type LibraryHits = std::sync::Arc<Vec<(AppId, String, bool)>>;
 
@@ -90,46 +94,74 @@ impl Entry {
         search_store: impl FnOnce(&mut Store, &extensions::Ctx, &str, bool)
             -> Option<Result<Vec<store::Item>, String>>,
     ) -> f32 {
-        let s = f.s;
-        let left = f.view.left() + f.pad;
+        let s = steam_views_scale(bp, ui, f);
+        let pad = (ssv::SEARCH_GRID_PAD_X_CSS * s).min(f.view.width() * 0.12);
+        let left = f.view.left() + pad;
+        let content = (f.view.width() - 2.0 * pad).max(1.0);
         let query = bp.query.trim().to_owned();
         let epoch = bp.query_changed.to_bits();
         let labels = [t!("All"), t!("Library"), t!("Store"), t!("Friends")];
-        let content = (f.view.width() - 2.0 * f.pad).max(1.0);
-        let gap = 12.0 * s;
-        let widths = labels.map(|l| paint::pill_width(ui, false, l, s));
-        let widest = widths.iter().copied().fold(0.0_f32, f32::max);
-        let columns: usize = if widths.iter().sum::<f32>() + 3.0 * gap <= content {
-            4
-        } else if 2.0 * widest + gap <= content {
-            2
+        let pill_font = w::font_bold(12.5 * s);
+        let p = ui.painter().clone();
+        let pill_widths: [f32; 4] = std::array::from_fn(|i| {
+            let label_w = paint::text_width(&p, labels[i], pill_font.clone());
+            let count_w = self.visit.pill_count(Scope::ALL[i]).map_or(0.0, |n| {
+                6.0 * s + paint::text_width(&p, &n.to_string(), pill_font.clone())
+            });
+            (label_w + count_w + 28.0 * s).max(64.0 * s)
+        });
+        let pill_bounds = Rect::from_min_size(pos2(left, y), vec2(content, ssv::SEARCH_PILL_HEIGHT_CSS * s));
+        let pills_layout = ssv::layout_centered_search_pills(pill_bounds, &pill_widths, s);
+
+        let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
+        let family = bp.active_glyph_family(pad_mode);
+        if let Some(lb_rect) = pills_layout.lb_rect {
+            glyphs::paint_glyph(
+                &p,
+                lb_rect,
+                SteamGlyph::from_press(Press::Lb, family),
+                family,
+                GlyphStyle::TabFlank,
+                s,
+            );
+        }
+        if let Some(rb_rect) = pills_layout.rb_rect {
+            glyphs::paint_glyph(
+                &p,
+                rb_rect,
+                SteamGlyph::from_press(Press::Rb, family),
+                family,
+                GlyphStyle::TabFlank,
+                s,
+            );
+        }
+
+        let mut next_scope = if browse && self.accepts_inputs() {
+            self.visit.scope.shoulder(f.lb, f.rb).unwrap_or(self.visit.scope)
         } else {
-            1
+            self.visit.scope
         };
-        let width = ((content - (columns - 1) as f32 * gap) / columns as f32).max(1.0);
-        let tab_height = 72.0 * s;
-        let tab_end = y + (labels.len() / columns) as f32 * (tab_height + gap);
-        let mut x = left;
-        let mut row_y = y;
-        let mut next_scope = self.visit.scope;
         // Paint-only under the OSK. Do not register a background focus item
         // (even a disabled egui widget still reaches Focus::item).
         for (i, (scope, label)) in Scope::ALL.into_iter().zip(labels).enumerate() {
-            if i > 0 && i % columns == 0 {
-                x = left;
-                row_y += tab_height + gap;
-            }
-            let tab = Rect::from_min_size(pos2(x, row_y),
-                vec2(if columns == 4 { widths[i] } else { width }, tab_height));
+            let tab = pills_layout.pills[i];
             let hit = shelf_hit(browse, || bp.focus.item(ui, Id::unique(("bp-search-source", scope)),
                 tab, ui.clip_rect(), Place::Page));
-            paint::pill(ui, &f.t, tab, None, label,
-                if scope == self.visit.scope { Kind::Primary } else { Kind::Secondary },
-                &hit, s, None);
+            if hit.focused {
+                bp.focus.hide_ring();
+            }
+            ssv::paint_search_category_pill(
+                &p,
+                tab,
+                label,
+                self.visit.pill_count(scope),
+                scope == self.visit.scope,
+                hit.focused,
+                s,
+            );
             if browse && self.accepts_inputs() && hit.activated {
                 next_scope = scope;
             }
-            x = tab.right() + gap;
         }
         let switched = next_scope != self.visit.scope;
         if switched {
@@ -143,16 +175,17 @@ impl Entry {
         let previous_anchor = self.visit.focus_anchor();
         // Only up to one current candidate per source, never a copied catalog.
         let mut focus_candidates: [Option<FocusAnchor>; 2] = [None, None];
-        y = tab_end;
+        let mut counts_changed = false;
+        y = pills_layout.bottom + 18.0 * s;
         if self.visit.scope == Scope::Friends {
-            section_heading(ui, f, &mut y, t!("Friends"));
-            notice(ui, f, &mut y, t!("Unavailable"), false);
+            section_heading(ui, left, content, s, &mut y, t!("Friends"));
+            notice(ui, f, left, s, &mut y, t!("Unavailable"), false);
         } else if query.is_empty() {
             // An idle query has no provider result, not an empty result set.
-            notice(ui, f, &mut y, t!("Type a game's name"), false);
+            notice(ui, f, left, s, &mut y, t!("Type a game's name"), false);
         } else {
             if self.visit.scope.shows(Source::Library) {
-                section_heading(ui, f, &mut y, t!("Library"));
+                section_heading(ui, left, content, s, &mut y, t!("Library"));
                 // Read owner, revision and exact hidden set together. Do
                 // not authorize against one provider image then consult a
                 // different cached/borrowed image during result matching.
@@ -176,40 +209,62 @@ impl Entry {
                 let partial = rows.partial_status();
                 match rows {
                     Projection::Ready(local) | Projection::Partial(local, _) => {
-                        let tiles = shelf_with_input(bp, ui, f, &mut y, "global-library-hits", local.len(),
-                            vec2(140.0 * s, 210.0 * s), browse,
-                            |i| focus_id(FocusAnchor::Row(self.visit.key(Source::Library, local[i].0))));
-                        if browse {
-                            // shelf_with_input registers all rows, even those
-                            // outside its paint subset; do not mistake clipping
-                            // for disappearance from the provider.
-                            focus_candidates[0] = local.iter().find_map(|(id, _, _)| {
-                                let anchor = FocusAnchor::Row(self.visit.key(Source::Library, *id));
-                                (bp.focus.current == Some(focus_id(anchor))).then_some(anchor)
-                            });
-                        }
-                        for (i, r, hit) in tiles {
-                            let (id, title, _) = &local[i];
+                        counts_changed |= self.visit.set_source_count(Source::Library, Some(local.len()));
+                        let grid = ssv::layout_search_results_grid(left, y, content, local.len(), s);
+                        let clip = ui.clip_rect();
+                        for ((id, title, _), card) in local.iter().zip(grid.cards.iter()) {
                             let identity = self.visit.key(Source::Library, *id);
-                            capsule(bp, ui, f, r, &hit, i.min(10), *id, title, "", false);
+                            let anchor = FocusAnchor::Row(identity);
+                            let hit = shelf_hit(browse, || {
+                                bp.focus.item(ui, focus_id(anchor), card.container, clip, Place::Page)
+                            });
+                            if browse && bp.focus.current == Some(focus_id(anchor)) {
+                                focus_candidates[0] = Some(anchor);
+                            }
+                            if hit.focused {
+                                bp.focus.hide_ring();
+                                bp.bg_want = Some(*id);
+                            }
+                            if card.container.intersects(clip) {
+                                p.rect_filled(card.art_rect, CornerRadius::ZERO, ssv::STEAM_BG_DEEP);
+                                if !w::paint_cover(ui, card.art_rect, &model::art::header(*id), CornerRadius::ZERO) {
+                                    paint::skeleton(ui, &f.t, card.art_rect, CornerRadius::ZERO);
+                                }
+                                ssv::paint_search_landscape_card(
+                                    &p,
+                                    card,
+                                    title,
+                                    Some(icons::BOOKS),
+                                    t!("In library"),
+                                    hit.focused,
+                                    s,
+                                );
+                            }
                             if activate && hit.activated && self.allowed(bp, f, identity, epoch) {
-                                self.visit.remember_focus(FocusAnchor::Row(identity));
+                                self.visit.remember_focus(anchor);
                                 bp.open(Page::Game(*id), f.now);
                                 // Do not poll Store or route a second result after navigation.
                                 ui.ctx().data_mut(|d| d.insert_temp(key(), self.visit));
-                                return y - top + 64.0 * s;
+                                return grid.bottom - top + 24.0 * s;
                             }
                         }
-                        y += 64.0 * s;
+                        y = grid.bottom + 24.0 * s;
                         if let Some(status) = partial {
-                            partial_notice(ui, f, &mut y, status, false);
+                            partial_notice(ui, f, left, s, &mut y, status, false);
                         }
                     }
-                    status => status_notice(ui, f, &mut y, status, false),
+                    Projection::Empty => {
+                        counts_changed |= self.visit.set_source_count(Source::Library, Some(0));
+                        status_notice(ui, f, left, s, &mut y, Projection::<LibraryHits>::Empty, false);
+                    }
+                    status => {
+                        counts_changed |= self.visit.set_source_count(Source::Library, None);
+                        status_notice(ui, f, left, s, &mut y, status, false);
+                    }
                 }
             }
             if self.visit.scope.shows(Source::Store) {
-                section_heading(ui, f, &mut y, t!("Store"));
+                section_heading(ui, left, content, s, &mut y, t!("Store"));
                 let fresh = self.visit.fresh_store_slot();
                 let submitted = bp.submitted == query;
                 let (polled, rows) = store_source(self.owner.can_read_store(), || {
@@ -227,39 +282,69 @@ impl Entry {
                 let partial = rows.partial_status();
                 match rows {
                     Projection::Ready(items) | Projection::Partial(items, _) => {
-                        let tiles = shelf_with_input(bp, ui, f, &mut y, "global-store-hits", items.len(),
-                            vec2(420.0 * s, 196.0 * s), browse,
-                            |i| focus_id(FocusAnchor::Row(self.visit.key(Source::Store, items[i].app_id))));
-                        if browse {
-                            focus_candidates[1] = items.iter().find_map(|item| {
-                                let anchor = FocusAnchor::Row(self.visit.key(Source::Store, item.app_id));
-                                (bp.focus.current == Some(focus_id(anchor))).then_some(anchor)
-                            });
-                        }
-                        for (i, r, mut hit) in tiles {
-                            let item = &items[i];
+                        counts_changed |= self.visit.set_source_count(Source::Store, Some(items.len()));
+                        let grid = ssv::layout_search_results_grid(left, y, content, items.len(), s);
+                        let clip = ui.clip_rect();
+                        for (item, card) in items.iter().zip(grid.cards.iter()) {
                             let identity = self.visit.key(Source::Store, item.app_id);
-                            hit.activated &= activate && self.allowed(bp, f, identity, epoch);
-                            let open = hit.activated;
-                            if open {
-                                self.visit.remember_focus(FocusAnchor::Row(identity));
+                            let anchor = FocusAnchor::Row(identity);
+                            let mut hit = shelf_hit(browse, || {
+                                bp.focus.item(ui, focus_id(anchor), card.container, clip, Place::Page)
+                            });
+                            if browse && bp.focus.current == Some(focus_id(anchor)) {
+                                focus_candidates[1] = Some(anchor);
                             }
-                            store_tile(bp, ui, f, r, &hit, i, item, Some(true), false);
-                            if open { break; }
+                            if hit.focused {
+                                bp.focus.hide_ring();
+                                bp.bg_want = Some(item.app_id);
+                            }
+                            if card.container.intersects(clip) {
+                                let owned = f.app.state.apps.as_ref().is_some_and(|a| a.contains_key(&item.app_id));
+                                let price = store_tile_price(owned, &item.price);
+                                p.rect_filled(card.art_rect, CornerRadius::ZERO, ssv::STEAM_BG_DEEP);
+                                if !w::paint_cover(ui, card.art_rect, item.header.as_str(), CornerRadius::ZERO) {
+                                    paint::skeleton(ui, &f.t, card.art_rect, CornerRadius::ZERO);
+                                }
+                                if let Some(discount) = store_tile_discount(owned, &item.price) {
+                                    let badge = Rect::from_min_size(
+                                        card.art_rect.right_bottom() - vec2(52.0 * s, 22.0 * s),
+                                        vec2(48.0 * s, 18.0 * s),
+                                    );
+                                    p.rect_filled(badge, paint::radius(2.0 * s), steam_skin_store_extra::STEAM_STORE_PALETTE.discount_bg);
+                                    p.text(badge.center(), Align2::CENTER_CENTER, discount, w::font_bold(11.0 * s), steam_skin_store_extra::DISCOUNT_BADGE_TEXT);
+                                }
+                                ssv::paint_search_landscape_card(
+                                    &p,
+                                    card,
+                                    &item.name,
+                                    owned.then_some(icons::BOOKS).or(Some(icons::STORE)),
+                                    if owned { t!("In library") } else { price.as_str() },
+                                    hit.focused,
+                                    s,
+                                );
+                            }
+                            hit.activated &= activate && self.allowed(bp, f, identity, epoch);
+                            if hit.activated {
+                                self.visit.remember_focus(anchor);
+                                bp.open(Page::StoreApp(item.app_id), f.now);
+                                break;
+                            }
                         }
-                        y += 90.0 * s;
+                        y = grid.bottom + 24.0 * s;
                         if let Some(status) = partial {
-                            partial_notice(ui, f, &mut y, status, true);
+                            partial_notice(ui, f, left, s, &mut y, status, true);
                         }
                     }
                     Projection::Error(_) => {
-                        notice(ui, f, &mut y, t!("The store didn't load"), true);
+                        counts_changed |= self.visit.set_source_count(Source::Store, None);
+                        notice(ui, f, left, s, &mut y, t!("The store didn't load"), true);
                         // Retry is an explicit native action on the current
                         // response slot, never an automatic request loop.
                         if let Some(retry_key) = self.visit.store_retry_key() {
                             let label = t!("Try again");
+                            let retry_h = (44.0 * s).max(ssv::MIN_INTERACTIVE_HEIGHT);
                             let rect = Rect::from_min_size(pos2(left, y),
-                                vec2(paint::pill_width(ui, false, label, s).min(content), 72.0 * s));
+                                vec2(paint::pill_width(ui, false, label, s).min(content), retry_h));
                             let anchor = FocusAnchor::Retry(retry_key);
                             let hit = shelf_hit(browse, || bp.focus.item(ui,
                                 focus_id(anchor), rect, ui.clip_rect(), Place::Page));
@@ -280,12 +365,22 @@ impl Entry {
                                 bp.focus.moved = true;
                                 ui.ctx().request_repaint();
                             }
-                            y += 84.0 * s;
+                            y = rect.bottom() + 14.0 * s;
                         }
                     }
-                    status => status_notice(ui, f, &mut y, status, true),
+                    Projection::Empty => {
+                        counts_changed |= self.visit.set_source_count(Source::Store, Some(0));
+                        status_notice(ui, f, left, s, &mut y, Projection::<Vec<store::Item>>::Empty, true);
+                    }
+                    status => {
+                        counts_changed |= self.visit.set_source_count(Source::Store, None);
+                        status_notice(ui, f, left, s, &mut y, status, true);
+                    }
                 }
             }
+        }
+        if counts_changed {
+            ui.ctx().request_repaint();
         }
         if browse && bp.page() == Page::Search {
             let focused = bp.focus.current;
@@ -314,40 +409,39 @@ impl Entry {
     }
 }
 
-fn section_heading(ui: &Ui, f: &Frame, y: &mut f32, title: &str) {
-    let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, *y + 4.0 * f.s),
-        vec2((f.view.width() - 2.0 * f.pad).max(1.0), 34.0 * f.s));
-    sp_section_header(ui.painter(), rect, title, f.s);
-    *y += 58.0 * f.s;
+fn section_heading(ui: &Ui, left: f32, content: f32, s: f32, y: &mut f32, title: &str) {
+    let rect = Rect::from_min_size(pos2(left, *y + 2.0 * s), vec2(content.max(1.0), 26.0 * s));
+    sp_section_header(ui.painter(), rect, title, s);
+    *y += 38.0 * s;
 }
 
-fn notice(ui: &Ui, f: &Frame, y: &mut f32, text: &str, error: bool) {
+fn notice(ui: &Ui, f: &Frame, left: f32, s: f32, y: &mut f32, text: &str, error: bool) {
     ui.painter().text(
-        pos2(f.view.left() + f.pad, *y), Align2::LEFT_TOP, text, w::font(22.0 * f.s),
+        pos2(left, *y), Align2::LEFT_TOP, text, w::font(16.0 * s),
         if error { f.t.danger } else { f.t.text_dim },
     );
-    *y += 50.0 * f.s;
+    *y += 34.0 * s;
 }
 
-fn partial_notice(ui: &Ui, f: &Frame, y: &mut f32, status: PartialStatus, store: bool) {
+fn partial_notice(ui: &Ui, f: &Frame, left: f32, s: f32, y: &mut f32, status: PartialStatus, store: bool) {
     let label = match status {
         PartialStatus::Loading if !store => t!("Loading your library…"),
         PartialStatus::Loading => t!("Loading…"),
         PartialStatus::Offline => t!("Offline"),
     };
-    notice(ui, f, y, label, false);
+    notice(ui, f, left, s, y, label, false);
 }
 
-fn status_notice<T>(ui: &Ui, f: &Frame, y: &mut f32, status: Projection<T>, store: bool) {
+fn status_notice<T>(ui: &Ui, f: &Frame, left: f32, s: f32, y: &mut f32, status: Projection<T>, store: bool) {
     match status {
-        Projection::Unavailable => notice(ui, f, y,
+        Projection::Unavailable => notice(ui, f, left, s, y,
             if store { t!("Store unavailable") } else { t!("Unavailable") }, false),
-        Projection::Loading => notice(ui, f, y, t!("Loading…"), false),
+        Projection::Loading => notice(ui, f, left, s, y, t!("Loading…"), false),
         // The real Err selects the error state; avoid echoing raw network
         // diagnostics, which may contain query/URL details, into the UI.
-        Projection::Error(_) => notice(ui, f, y,
+        Projection::Error(_) => notice(ui, f, left, s, y,
             if store { t!("The store didn't load") } else { t!("Could not load library") }, true),
-        Projection::Empty => notice(ui, f, y,
+        Projection::Empty => notice(ui, f, left, s, y,
             if store { t!("No games found") } else { t!("No matching games") }, false),
         Projection::Ready(_) | Projection::Partial(_, _) => {}
     }

@@ -388,9 +388,11 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
         ui.ctx().request_repaint();
         return 0.0;
     }
-    let s = f.s;
-    let left = f.view.left() + f.pad;
-    let width = f.view.width() - 2.0 * f.pad;
+    let steam_skin = super::is_steam_skin(ui.ctx());
+    let s = if steam_skin { super::steam_views_scale(bp, ui, f) } else { f.s };
+    let pad = if steam_skin { (24.0 * s).min(f.view.width() * 0.12) } else { f.pad };
+    let left = f.view.left() + pad;
+    let width = (f.view.width() - 2.0 * pad).max(1.0);
     let mut y = top + 28.0 * s;
     let (label, warning) = match review.target {
         Target::Queued { .. } => (t!("Remove from queue"), t!("Removing this task may stop automatic updates for this version.")),
@@ -400,7 +402,6 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
 
     let status = f.app.state.downloads.get(&review.id);
     let state = transfer_state_for_app(&f.app.state, review.id, review.target, status);
-    let steam_skin = super::is_steam_skin(ui.ctx());
     let layout = confirm_layout(left, y, width, s, state, steam_skin);
     let p = ui.painter();
     if steam_skin {
@@ -617,13 +618,69 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
         Outcome::Failed if manage => (icons::WARNING, t!("Manage")),
         Outcome::Failed => (icons::WARNING, t!("Failed")),
     };
-    let left = f.view.left() + f.pad;
-    let width = f.view.width() - 2.0 * f.pad;
     let steam_skin = super::is_steam_skin(ui.ctx());
-    let row_h = min_row_height(f.s);
-    let rect = egui::Rect::from_min_size(pos2(left, *y), egui::vec2(width, row_h));
+    let vs = if steam_skin { super::steam_views_scale(bp, ui, f) } else { f.s };
+    let pad = if steam_skin { (24.0 * vs).min(f.view.width() * 0.12) } else { f.pad };
+    let left = f.view.left() + pad;
+    let width = (f.view.width() - 2.0 * pad).max(1.0);
     let key = Id::unique(("bp-dl-done", state.steam_id, id, manage));
-    if super::compact_row(bp, ui, f, key, rect, icon, &name, label).activated {
+    let activated = if steam_skin {
+        use super::super::steam_skin_views as ssv;
+        let row_h = (ssv::DOWNLOADS_ROW_HEIGHT_CSS * vs).max(min_row_height(vs));
+        let rect = egui::Rect::from_min_size(pos2(left, *y), egui::vec2(width, row_h));
+        let rl = ssv::layout_download_queue_row(rect, vs);
+        let hit = bp.focus.item(ui, key, rect, ui.clip_rect(), super::Place::Page);
+        let p = ui.painter().clone();
+        let row_bg = if hit.focused { ssv::STEAM_SURFACE_HOVER } else { ssv::STEAM_SURFACE_ELEVATED };
+        p.rect_filled(rect, egui::CornerRadius::ZERO, row_bg);
+        p.rect_filled(rl.art_rect, egui::CornerRadius::ZERO, ssv::STEAM_BG_DEEP);
+        if !w::paint_cover(ui, rl.art_rect, &model::art::header(id), egui::CornerRadius::ZERO) {
+            paint::skeleton(ui, &f.t, rl.art_rect, egui::CornerRadius::ZERO);
+        }
+        let title_y = rect.center().y - 12.0 * vs;
+        paint::line(
+            &p,
+            pos2(rl.text_rect.left(), title_y),
+            egui::Align2::LEFT_CENTER,
+            &name,
+            w::font(18.0 * vs),
+            ssv::STEAM_TEXT_PRIMARY,
+            rl.text_rect.width(),
+        );
+        let size_str = if d.downloaded > 0 { ui::bytes(d.downloaded) } else { String::new() };
+        let meta = ssv::format_download_meta(&[label, &size_str]);
+        let meta_ink = if result == Outcome::Failed { SpPalette::AMBER } else { ssv::STEAM_TEXT_MUTED };
+        paint::line(
+            &p,
+            pos2(rl.text_rect.left(), title_y + 22.0 * vs),
+            egui::Align2::LEFT_CENTER,
+            &meta,
+            w::font_bold(11.5 * vs),
+            meta_ink,
+            rl.text_rect.width(),
+        );
+        let act_r = paint::radius(2.0 * vs);
+        let (abg, aink) = if hit.focused {
+            (ssv::STEAM_FOCUS_RING, ssv::STEAM_TEXT_ON_FOCUS)
+        } else {
+            (ssv::STEAM_BORDER_SUBTLE, ssv::STEAM_TEXT_PRIMARY)
+        };
+        p.rect_filled(rl.action_rect, act_r, abg);
+        p.text(rl.action_rect.center(), egui::Align2::CENTER_CENTER, icon, w::font(16.0 * vs), aink);
+        if hit.focused {
+            bp.focus.hide_ring();
+            ssv::paint_focus_glow_ring(&p, rect, 0.0, vs);
+        }
+        *y = rect.bottom() + 6.0 * vs;
+        hit.activated
+    } else {
+        let row_h = min_row_height(f.s);
+        let rect = egui::Rect::from_min_size(pos2(left, *y), egui::vec2(width, row_h));
+        let activated = super::compact_row(bp, ui, f, key, rect, icon, &name, label).activated;
+        *y = rect.bottom() + 10.0 * f.s;
+        activated
+    };
+    if activated {
         // Management already checks ownership, installed copy, connectivity
         // and cooldown. Opening the result never sends an install command.
         if manage {
@@ -632,37 +689,36 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
             super::open_game(bp, f, id);
         }
     }
-    *y = rect.bottom() + 10.0 * f.s;
     if result == Outcome::Failed {
         let reason = failed_detail(d);
         let warn_col = if steam_skin { SpPalette::AMBER } else { f.t.away };
         let text_rect = paint::wrapped(
             ui.painter(),
-            pos2(left + 20.0 * f.s, *y),
+            pos2(left + 20.0 * vs, *y),
             &reason,
-            w::font(20.0 * f.s),
+            w::font(if steam_skin { 14.0 * vs } else { 20.0 * vs }),
             warn_col,
-            (width - 36.0 * f.s).max(1.0),
+            (width - 36.0 * vs).max(1.0),
             4,
         );
         if steam_skin {
             let panel = egui::Rect::from_min_max(
-                pos2(left, text_rect.top() - 4.0 * f.s),
-                pos2(left + width, text_rect.bottom() + 4.0 * f.s),
+                pos2(left, text_rect.top() - 4.0 * vs),
+                pos2(left + width, text_rect.bottom() + 4.0 * vs),
             );
             ui.painter().rect_stroke(
                 panel,
-                paint::radius(4.0 * f.s),
+                paint::radius(4.0 * vs),
                 egui::Stroke::new(1.0, super::super::steam_skin_views::STEAM_BORDER_SUBTLE),
                 egui::StrokeKind::Inside,
             );
         }
         let accent = egui::Rect::from_min_max(
-            pos2(left + 8.0 * f.s, text_rect.top() + 2.0 * f.s),
-            pos2(left + 11.0 * f.s, text_rect.bottom() - 2.0 * f.s),
+            pos2(left + 8.0 * vs, text_rect.top() + 2.0 * vs),
+            pos2(left + 11.0 * vs, text_rect.bottom() - 2.0 * vs),
         );
-        ui.painter().rect_filled(accent, paint::radius(1.5 * f.s), warn_col);
-        *y = text_rect.bottom() + 18.0 * f.s;
+        ui.painter().rect_filled(accent, paint::radius(1.5 * vs), warn_col);
+        *y = text_rect.bottom() + 18.0 * vs;
     }
 }
 

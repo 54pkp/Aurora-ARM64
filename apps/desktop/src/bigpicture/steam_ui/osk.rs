@@ -15,7 +15,23 @@ use super::primitives::{rect_is_finite, sanitize_scale};
 pub(crate) mod wash;
 #[path = "osk_extra_paint.rs"]
 mod extra_paint;
-pub(crate) use extra_paint::{STEAM_EMOJI_KEYS, STEAM_SYMBOL_KEYS};
+#[allow(unused_imports)]
+pub(crate) use extra_paint::{
+    CANDIDATE_BANNER_YELLOW, CANDIDATE_BAR_HEIGHT_CSS, CandidateBarLayout,
+    EMOJI_CATEGORY_BAR_HEIGHT_CSS, EMOJI_CATEGORY_COUNT, EMOJI_PANEL_HEIGHT_CSS,
+    EMOJI_TAB_ACTIVE_BG, EMOJI_TAB_IDLE_BG, EMOJI_TAB_SEPARATOR_BG, EmojiPanelLayout,
+    STEAM_EMOJI_CATEGORIES, STEAM_EMOJI_KEYS, STEAM_OSK_SHIFT_LABEL_ALPHA, STEAM_SYMBOL_KEYS,
+    SteamOskCapStyle, SteamOskShiftVisual, layout_candidate_bar, layout_emoji_panel,
+    paint_candidate_bar, paint_emoji_panel_chrome, steam_osk_shift_style,
+};
+#[allow(unused_imports)]
+pub(crate) use wash::{
+    OSK_CANDIDATE_BAR_HEIGHT_CSS, OSK_EMOJI_PANEL_HEIGHT_CSS, OSK_INNER_ROW_WIDTH_CSS,
+    OSK_KEY_GAP_CSS, OSK_KEY_HEIGHT_CSS, OSK_KEY_RADIUS_CSS, OSK_PANEL_WIDTH_CSS,
+    OSK_REFERENCE_DPR, OSK_ROW_PITCH_CSS, OSK_SHELL_BG, OSK_STANDARD_HEIGHT_CSS,
+    OSK_WITH_CANDIDATE_HEIGHT_CSS, SteamOskPanelLayout, SteamOskPanelMode,
+    layout_steam_osk_panel, paint_steam_osk_shell, steam_osk_single_css_scale,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) enum SteamOskKeyKind {
@@ -86,7 +102,11 @@ fn cap_colors(
         SteamOskKeyKind::Character | SteamOskKeyKind::ExtraCharacter(_) => (colors.key_idle, colors.key_text, colors.key_secondary_text),
         SteamOskKeyKind::Modifier => (colors.key_modifier, colors.key_text, colors.key_secondary_text),
         SteamOskKeyKind::OneShotShift => (
-            colors.key_oneshot_shift,
+            if colors.reference_action_label {
+                SpOskPalette::SHELL
+            } else {
+                colors.key_oneshot_shift
+            },
             colors.oneshot_shift_ink.unwrap_or(colors.key_text),
             colors.key_secondary_text,
         ),
@@ -101,7 +121,18 @@ fn cap_legend_ink(
 ) -> Color32 {
     match colors.shift_label_ink {
         Some((_, focused_ink)) if shifted_symbol && focused => focused_ink,
-        Some((idle_ink, _)) if shifted_symbol && !touched => idle_ink,
+        Some((idle_ink, _)) if shifted_symbol && !touched => {
+            if colors.reference_action_label {
+                Color32::from_rgba_unmultiplied(
+                    idle_ink.r(),
+                    idle_ink.g(),
+                    idle_ink.b(),
+                    STEAM_OSK_SHIFT_LABEL_ALPHA,
+                )
+            } else {
+                idle_ink
+            }
+        }
         _ => fallback,
     }
 }
@@ -168,14 +199,25 @@ pub(crate) fn paint_host_cap(
     }
     let p = p.with_clip_rect(clip);
     let s = sanitize_scale(scale);
-    let (fill, ink, secondary_ink, glyph_style) = cap_colors(cap.kind, focused, touched, colors);
-    // The ordinary Steam Default cap is square in both dsh46 captures.
-    // Compact IME candidate faces and other keyboard presets retain their shape.
+    let (fill, mut ink, secondary_ink, glyph_style) = cap_colors(cap.kind, focused, touched, colors);
+    // Both standard Steam Default caps and the 24 CSS IME candidate strip are
+    // square (`r = 0`) across all TB-1d-3 captures. Non-default presets retain rounding.
     let ordinary_reference = colors.reference_action_label && !cap.compact_ime_face;
-    let radius = if ordinary_reference { egui::CornerRadius::ZERO }
+    let shift_or_caps_lock = ordinary_reference
+        && !focused
+        && !touched
+        && matches!(cap.kind, SteamOskKeyKind::ToggleOn)
+        && matches!(cap.badge, Some(SteamGlyph::Lt | SteamGlyph::L3));
+    if shift_or_caps_lock {
+        // tb1d3.osk.symbols: Shift/Caps lock renders crisp bold #FFFFFF on solid #1A9FFF.
+        ink = Color32::WHITE;
+    }
+    let radius = if colors.reference_action_label { egui::CornerRadius::ZERO }
         else { paint::radius((6.0 * s).min(rect.height().min(rect.width()) * 0.22)) };
     p.rect_filled(rect, radius, fill);
-    if focused {
+    // Standard SteamOS focused caps use solid #FFFFFF inversion without a blue stroke
+    // (0 blue border pixels across all 6 golden captures). Non-default presets & IME keep stroke.
+    if focused && !ordinary_reference {
         p.rect_stroke(rect, radius, Stroke::new((2.0 * s).max(1.5), colors.key_accent), StrokeKind::Inside);
     }
     if let SteamOskKeyKind::ExtraCharacter(fallback) = cap.kind {
@@ -219,18 +261,27 @@ pub(crate) fn paint_host_cap(
     if let Some((glyph, family)) = cap.badge.zip(family)
         && rect.width() >= 34.0 * s
     {
-        badge_w = 22.0 * s;
+        let badge_dim = if ordinary_reference { 20.0 * s } else { 18.0 * s };
+        badge_w = badge_dim + 4.0 * s;
         let box_rect = Rect::from_center_size(
-            pos2(rect.left() + badge_w * 0.5 + 4.0 * s, rect.center().y), vec2(18.0 * s, 18.0 * s),
+            pos2(rect.left() + badge_w * 0.5 + 4.0 * s, rect.center().y), vec2(badge_dim, badge_dim),
         );
         paint_glyph(&p, box_rect, remap_face(glyph, family, swapped_ab), family, glyph_style, s);
     }
     let ordinary_character = ordinary_reference && single && matches!(cap.kind, SteamOskKeyKind::Character);
-    // The 28px compact IME strip is not evidence for the ordinary cap's font.
+    // The 24–28px compact IME strip is not evidence for the ordinary cap's font.
     let reference_font = colors.reference_action_label && (!single
         || !matches!(cap.kind, SteamOskKeyKind::Character) || ordinary_character);
     let (mut size, medium) = cap_primary_style(cap.kind, single, reference_font, s);
+    let shift_bold = ordinary_reference
+        && !single
+        && (matches!(cap.kind, SteamOskKeyKind::OneShotShift) || shift_or_caps_lock);
+    if shift_bold {
+        // tb1d3.osk.{shift,symbols}: 12/16 CSS w700 bold on active Shift/Caps caps.
+        size = (12.0 * s).clamp(10.0, 18.0);
+    }
     let font = |size| if ordinary_character { w::font(size) }
+        else if shift_bold { w::font_bold(size) }
         else if medium { w::font_medium(size) } else { w::font_semibold(size) };
     if !single || legend > 0.0 {
         let width = p.layout_no_wrap(cap.label.to_owned(), font(size), ink).size().x;
@@ -315,9 +366,13 @@ pub(crate) fn paint_extended_row(
         } else {
             (colors.key_idle, colors.key_text)
         };
-        let radius = paint::radius((6.0 * s).min(rect.height().min(rect.width()) * 0.22));
+        let radius = if colors.reference_action_label {
+            egui::CornerRadius::ZERO
+        } else {
+            paint::radius((6.0 * s).min(rect.height().min(rect.width()) * 0.22))
+        };
         p.rect_filled(rect, radius, fill);
-        if focused {
+        if focused && !colors.reference_action_label {
             p.rect_stroke(rect, radius, Stroke::new((2.0 * s).max(1.5), colors.key_accent), StrokeKind::Inside);
         }
         let mut label = [0; 4];
@@ -449,7 +504,7 @@ mod tests {
         }
         assert_eq!(
             triple(SteamOskKeyKind::OneShotShift, false, false, &colors).0,
-            colors.key_oneshot_shift,
+            SpOskPalette::SHELL,
         );
         for preset in [OskThemePreset::NightShift, OskThemePreset::HighContrast, OskThemePreset::OdinDark] {
             let colors = OskSkinColors::for_preset(preset);
@@ -467,7 +522,7 @@ mod tests {
 
         let colors = OskSkinColors::default();
         let (fill, ink, _, _) = cap_colors(SteamOskKeyKind::OneShotShift, false, false, &colors);
-        assert_eq!(fill, colors.key_oneshot_shift);
+        assert_eq!(fill, SpOskPalette::SHELL);
         assert_eq!(ink, Color32::from_rgb(0x1a, 0x9f, 0xff));
         assert_eq!(cap_colors(SteamOskKeyKind::OneShotShift, false, true, &colors).1, Color32::BLACK);
         assert_eq!(cap_colors(SteamOskKeyKind::OneShotShift, true, false, &colors).1, colors.key_focus_text);
@@ -476,7 +531,7 @@ mod tests {
             let fallback = cap_colors(SteamOskKeyKind::Character, focused, touched, colors).2;
             cap_legend_ink(shifted, focused, touched, colors, fallback)
         };
-        assert_eq!(legend(true, false, false, &colors), Color32::WHITE);
+        assert_eq!(legend(true, false, false, &colors), Color32::from_rgba_unmultiplied(255, 255, 255, STEAM_OSK_SHIFT_LABEL_ALPHA));
         assert_eq!(legend(true, true, false, &colors), Color32::BLACK);
         assert_eq!(legend(true, false, true, &colors), Color32::BLACK);
         assert_eq!(legend(false, false, false, &colors), colors.key_secondary_text);
@@ -484,6 +539,7 @@ mod tests {
 
         for preset in [OskThemePreset::NightShift, OskThemePreset::HighContrast, OskThemePreset::OdinDark] {
             let colors = OskSkinColors::for_preset(preset);
+            assert_eq!(cap_colors(SteamOskKeyKind::OneShotShift, false, false, &colors).0, colors.key_oneshot_shift);
             assert_eq!(cap_colors(SteamOskKeyKind::OneShotShift, false, false, &colors).1, colors.key_text);
             assert_eq!(legend(true, false, false, &colors), colors.key_secondary_text);
             assert_eq!(legend(true, true, false, &colors), colors.key_focus_text);
@@ -678,7 +734,7 @@ mod tests {
         let colors = OskSkinColors::default();
         assert_eq!(cap_colors(SteamOskKeyKind::Modifier, false, false, &colors).0, Color32::BLACK);
         assert_eq!(cap_colors(SteamOskKeyKind::Character, false, false, &colors).0, colors.key_idle);
-        assert_eq!(cap_colors(SteamOskKeyKind::OneShotShift, false, false, &colors).0, colors.key_oneshot_shift);
+        assert_eq!(cap_colors(SteamOskKeyKind::OneShotShift, false, false, &colors).0, SpOskPalette::SHELL);
         assert_eq!(cap_colors(SteamOskKeyKind::ToggleOn, false, false, &colors).0, colors.key_accent);
         for swapped in [false, true] {
             for hints in [false, true] {
@@ -710,5 +766,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tb1d3_host_cap_shift_lock_oneshot_and_borderless_white_focus() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
+        for family in [w::font_bold(12.0).family, w::font_medium(12.0).family, w::font_semibold(14.0).family] {
+            fonts.families.insert(family, proportional.clone());
+        }
+        ctx.set_fonts(fonts);
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.5, 761.5));
+        let colors = OskSkinColors::default();
+        let r_oneshot = Rect::from_min_size(pos2(38.0, 667.5), vec2(179.0, 44.0));
+        let r_lock = Rect::from_min_size(pos2(240.0, 667.5), vec2(179.0, 44.0));
+        let r_focus = Rect::from_min_size(pos2(526.0, 620.5), vec2(88.5, 44.0));
+        let r_pick = Rect::from_min_size(pos2(1165.0, 620.5), vec2(150.0, 44.0));
+
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            paint_host_cap(p, r_oneshot, SteamOskHostKey {
+                label: "Shift", secondary_label: None, badge: Some(SteamGlyph::Lt),
+                kind: SteamOskKeyKind::OneShotShift, compact_ime_face: false,
+            }, &colors, false, false, Some(GlyphFamily::Xbox), false, 1.0);
+            paint_host_cap(p, r_lock, SteamOskHostKey {
+                label: "ShiftLock", secondary_label: None, badge: Some(SteamGlyph::Lt),
+                kind: SteamOskKeyKind::ToggleOn, compact_ime_face: false,
+            }, &colors, false, false, Some(GlyphFamily::Xbox), false, 1.0);
+            paint_host_cap(p, r_focus, SteamOskHostKey {
+                label: "G", secondary_label: None, badge: None,
+                kind: SteamOskKeyKind::Character, compact_ime_face: false,
+            }, &colors, true, false, Some(GlyphFamily::Xbox), false, 1.0);
+            paint_host_cap(p, r_pick, SteamOskHostKey {
+                label: "Pick 1st", secondary_label: None, badge: Some(SteamGlyph::Rt),
+                kind: SteamOskKeyKind::ToggleOn, compact_ime_face: false,
+            }, &colors, false, false, Some(GlyphFamily::Xbox), false, 1.0);
+        });
+        out.textures_delta.clear();
+
+        // One-shot Shift: #23262E fill, r=0
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape, egui::Shape::Rect(r) if r.rect == r_oneshot && r.fill == SpOskPalette::SHELL && r.corner_radius == egui::CornerRadius::ZERO
+        )));
+        // Shift Lock: #1A9FFF fill + #FFFFFF text
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape, egui::Shape::Rect(r) if r.rect == r_lock && r.fill == colors.key_accent && r.corner_radius == egui::CornerRadius::ZERO
+        )));
+        let text_color = |target: &str| {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == target => Some(
+                    t.override_text_color.unwrap_or_else(|| {
+                        let c = t.galley.job.sections[0].format.color;
+                        if c == Color32::PLACEHOLDER { t.fallback_color } else { c }
+                    }),
+                ),
+                _ => None,
+            })
+        };
+        assert_eq!(text_color("Shift"), Some(Color32::from_rgb(0x1a, 0x9f, 0xff)));
+        assert_eq!(text_color("ShiftLock"), Some(Color32::WHITE));
+        // Focused G: #FFFFFF fill, r=0, zero blue border stroke
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape, egui::Shape::Rect(r) if r.rect == r_focus && r.fill == Color32::WHITE && r.corner_radius == egui::CornerRadius::ZERO
+        )));
+        assert!(!out.shapes.iter().any(|s| matches!(
+            &s.shape, egui::Shape::Rect(r) if r.rect == r_focus && r.stroke.width > 0.0
+        )));
+        // Pick 1st retains DARK_TEXT for WCAG parity
+        assert_eq!(text_color("Pick 1st"), Some(SpOskPalette::DARK_TEXT));
     }
 }
