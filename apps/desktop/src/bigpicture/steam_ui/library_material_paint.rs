@@ -36,7 +36,7 @@ fn snap_resting_raster(rect: Rect, dpr: f32) -> Rect {
     // equal-width column must not alternate between unequal raster widths.
     let raster = Rect::from_min_size(pos2(snap(rect.left()), snap(rect.top())),
                                     vec2(snap(rect.width()), snap(rect.height())));
-    if raster.is_positive() { raster } else { rect }
+    if raster.is_finite() && raster.is_positive() { raster } else { rect }
 }
 
 /// Stable measured portraits use BasicUI brightness(.9), not a veil.
@@ -45,22 +45,35 @@ fn snap_resting_raster(rect: Rect, dpr: f32) -> Rect {
 pub(super) fn paint_resting_portrait(
     p: &Painter, card: Rect, texture: egui::load::SizedTexture, dpr: f32,
 ) -> bool {
+    paint_portrait(p, card, texture, dpr, false)
+}
+
+/// Keep live and passive projection on one actual texture/UV/raster path.
+/// Focus transforms are already owned by the caller; never rerasterize a
+/// focused rect with resting-size snapping or infer art from its slot.
+pub(super) fn paint_portrait(
+    p: &Painter, card: Rect, texture: egui::load::SizedTexture, dpr: f32, focused: bool,
+) -> bool {
     let size = texture.size;
-    if !card.is_positive() || !card.width().is_finite() || !card.height().is_finite()
-        || !size.x.is_finite() || !size.y.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+    if !card.is_finite() || !card.is_positive() || !size.x.is_finite()
+        || !size.y.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
         return false;
     }
     let source = size.x / size.y;
     let dest = card.width() / card.height();
+    if !source.is_finite() || !dest.is_finite() || source <= 0.0 || dest <= 0.0 { return false; }
     let extent = vec2((dest / source).min(1.0), (source / dest).min(1.0));
+    if extent.x <= 0.0 || extent.y <= 0.0 { return false; }
     let uv = Rect::from_center_size(pos2(0.5, 0.5), extent);
-    let raster = snap_resting_raster(card, dpr);
-    p.image(texture.id, raster, uv, Color32::from_gray(230));
+    let raster = if focused { card } else { snap_resting_raster(card, dpr) };
+    let tint = if focused { Color32::WHITE } else { Color32::from_gray(230) };
+    p.image(texture.id, raster, uv, tint);
     true
 }
 
 /// The caller supplies actual date semantics. Missing data stays empty.
 pub(super) fn paint_recent_date_face(p: &Painter, rect: Rect, s: f32, label: Option<&str>) {
+    if !rect.is_finite() || !rect.is_positive() || !s.is_finite() || s <= 0.0 { return; }
     let r = primitives::corner_radius(2.0 * s).sw;
     p.rect_filled(rect, CornerRadius { nw: 0, ne: 0, sw: r, se: r },
         SpPalette::SURFACE_TRANSLUCENT_15);

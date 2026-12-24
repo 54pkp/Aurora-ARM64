@@ -119,6 +119,24 @@ pub(crate) const COUNT_RECT: [[f32; 4]; 7] = [
 pub(crate) const RECENT_REFERENCE_WIDTH: f32 = 1353.5;
 const COLUMNS: [f32; 6] = [46.0, 264.0, 482.0, 699.5, 917.5, 1135.5];
 
+/// R48's SteamOS-compatible rail uses the observed half-CSS-pixel
+/// positions for the first six pills and labels (QA84 #09-14).
+/// Preserve the prior GreatOnDeck measurement and the source's final
+/// soundtrack slot rather than shifting the entire rail or its hit order.
+fn rail_css_rects(lead: RecentRailCategory, index: usize) -> [[f32; 4]; 3] {
+    let mut pill = TAB_RECT[index];
+    let mut label = LABEL_RECT[index];
+    let mut count = COUNT_RECT[index];
+    if lead == RecentRailCategory::SteamOsCompatible {
+        if index < 6 {
+            pill[0] -= 0.5;
+            label[0] -= 0.5;
+        }
+        if index > 0 { count[0] -= 0.5; }
+    }
+    [pill, label, count]
+}
+
 /// Official tab counts are ungrouped decimals, regardless of the label locale.
 pub(crate) fn count_label(count: usize) -> String {
     count.to_string()
@@ -179,7 +197,9 @@ pub(crate) fn paint_recent_rail(
     family: GlyphFamily, flanks: [SteamGlyph; 2],
     mut register_focus: impl FnMut(usize, Rect) -> bool,
 ) {
-    if !recent_rail_has_canonical_slots(&tabs) { return; }
+    if !recent_rail_has_canonical_slots(&tabs) || active >= tabs.len()
+        || !origin.x.is_finite() || !origin.y.is_finite() || !s.is_finite() || s <= 0.0 { return; }
+    let lead = tabs[0].category;
     let bold = FontId::new(12.0 * s, FontFamily::Name("bold".into()));
     for (bounds, glyph) in [[38.0, 58.5, 27.0, 20.5], [1289.5, 58.5, 26.0, 20.5]]
         .into_iter().zip(flanks)
@@ -187,8 +207,9 @@ pub(crate) fn paint_recent_rail(
         glyphs::paint_glyph(p, css_rect(origin, s, bounds), glyph, family, GlyphStyle::FooterLight, s);
     }
     for (i, tab) in tabs.into_iter().enumerate() {
-        let pill = css_rect(origin, s, TAB_RECT[i]);
-        let focused = register_focus(i, Rect::from_center_size(pill.center(), pill.size().max(vec2(0.0, 44.0))));
+        let [pill_css, label_css, count_css] = rail_css_rects(lead, i);
+        let pill = css_rect(origin, s, pill_css);
+        let focused = register_focus(i, Rect::from_center_size(pill.center(), pill.size().max(vec2(0.0, 44.0 * s))));
         let radius = (pill.height() / 2.0).round() as u8;
         if focused {
             p.rect_filled(pill, radius, SpPalette::FOCUS_BG);
@@ -198,10 +219,10 @@ pub(crate) fn paint_recent_rail(
         let ink = if focused { SpPalette::FOCUS_INK } else if i == active { Color32::WHITE }
             else { Color32::from_rgb(220, 222, 223) };
         let p = p.with_clip_rect(pill.intersect(p.clip_rect()));
-        paint_tracked_text(&p, css_rect(origin, s, LABEL_RECT[i]), &tab.label.to_uppercase(),
+        paint_tracked_text(&p, css_rect(origin, s, label_css), &tab.label.to_uppercase(),
             bold.clone(), 0.5 * s, ink);
         if let Some(count) = tab.count {
-            paint_tracked_text(&p, css_rect(origin, s, COUNT_RECT[i]), &count_label(count),
+            paint_tracked_text(&p, css_rect(origin, s, count_css), &count_label(count),
                 bold.clone(), 0.5 * s, if focused { ink } else { Color32::from_rgb(139, 146, 154) });
         }
     }
@@ -247,13 +268,8 @@ pub(crate) fn paint_recent_backplate(p: &Painter, screen: Rect, unit: f32, tab_w
 pub(crate) fn paint_recent_card_art(
     p: &Painter, shown: Rect, texture: TextureId, [w, h]: [usize; 2], focused: bool,
 ) {
-    if !shown.is_positive() || w == 0 || h == 0 { return; }
-    let source = w as f32 / h as f32;
-    let dest = shown.width() / shown.height();
-    let extent = vec2((dest / source).min(1.0), (source / dest).min(1.0));
-    let uv = Rect::from_center_size(pos2(0.5, 0.5), extent);
-    let tint = if focused { Color32::WHITE } else { Color32::from_gray((0.9_f32 * 255.0).round() as u8) };
-    p.image(texture, shown, uv, tint);
+    let sized = egui::load::SizedTexture::new(texture, vec2(w as f32, h as f32));
+    super::library_material_paint::paint_portrait(p, shown, sized, p.pixels_per_point(), focused);
 }
 
 pub(crate) fn paint_focus_glow(
@@ -273,22 +289,7 @@ pub(crate) fn paint_recent_date_strip(
     p: &Painter, card: Rect, focused: bool, unit: f32, date: Option<&str>,
 ) {
     let rect = bound_library_date_rect(card, focused, unit);
-    let radius = primitives::corner_radius(2.0 * unit).sw;
-    p.rect_filled(rect, CornerRadius { nw: 0, ne: 0, sw: radius, se: radius },
-        SpPalette::SURFACE_TRANSLUCENT_15);
-    if let Some(date) = date {
-        let clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
-        let mut job = LayoutJob::default();
-        job.append(date, 0.0, TextFormat {
-            font_id: FontId::proportional(12.0 * unit),
-            line_height: Some(16.0 * unit),
-            color: Color32::WHITE,
-            ..Default::default()
-        });
-        let galley = clipped.layout_job(job);
-        let pos = Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min;
-        clipped.galley(pos, galley, Color32::WHITE);
-    }
+    super::library_material_paint::paint_recent_date_face(p, rect, unit, date);
 }
 fn tracked_layout(p: &Painter, label: &str, font: FontId, tracking: f32, ink: Color32) -> std::sync::Arc<egui::Galley> {
     let mut job = LayoutJob::default();
@@ -742,6 +743,53 @@ fn paint_corner_count(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w54_r48_rail_tracks_observed_tab_and_count_positions_without_changing_order() {
+        use RecentRailCategory::*;
+        let observed = [274.5, 440.0, 572.0, 674.5, 765.0, 848.5, 965.5];
+        let labels = [290.5, 456.0, 588.0, 690.5, 781.0, 864.5, 981.5];
+        let counts = [388.5, 514.0, 633.5, 723.5, 814.0, 932.5, 1039.0];
+        for index in 0..7 {
+            let [pill, label, count] = rail_css_rects(SteamOsCompatible, index);
+            assert_eq!([pill[0], label[0], count[0]], [observed[index], labels[index], counts[index]]);
+            assert!(label[0] >= pill[0] && count[0] + count[2] <= pill[0] + pill[2]);
+            assert_eq!(rail_css_rects(GreatOnDeck, index), [TAB_RECT[index], LABEL_RECT[index], COUNT_RECT[index]]);
+        }
+    }
+
+    #[test]
+    fn w54_r48_projection_and_live_share_raster_uv_and_keep_later_focus_texture() {
+        use egui::{Shape, load::SizedTexture};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.42);
+        let first = captured_card_rect(Pos2::ZERO, 1.0, 0, false);
+        let later = captured_card_rect(Pos2::ZERO, 1.0, 7, false);
+        let focused = settled_recent_focus_rect(later, 1.0, false);
+        let id_a = TextureId::User(401);
+        let id_b = TextureId::User(407);
+        let mut out = ctx.run_ui(input, |ui| {
+            let p = ui.painter();
+            let tex = SizedTexture::new(id_a, vec2(600.0, 800.0));
+            assert!(super::super::library_material_paint::paint_resting_portrait(p, first, tex, p.pixels_per_point()));
+            paint_recent_card_art(p, first, id_a, [600, 800], false);
+            paint_recent_card_art(p, focused, id_b, [600, 800], true);
+            paint_recent_card_art(p, later, TextureId::User(999), [0, 800], false);
+        });
+        out.textures_delta.clear();
+        let art: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+            Shape::Mesh(mesh) if matches!(mesh.texture_id, TextureId::User(_)) => Some(mesh),
+            _ => None,
+        }).collect();
+        assert_eq!(art.len(), 3);
+        assert_eq!((art[0].texture_id, art[1].texture_id, art[2].texture_id), (id_a, id_a, id_b));
+        assert_eq!(art[0].vertices, art[1].vertices);
+        assert_eq!(art[2].calc_bounds(), focused);
+        assert!(art[2].vertices.iter().all(|v| v.color == Color32::WHITE));
+        assert!(art[0].vertices.iter().all(|v| v.color == Color32::from_gray(230)));
+    }
 
     #[test]
     fn six_live_columns_and_capture_share_the_measured_offsets_and_pitch() {
