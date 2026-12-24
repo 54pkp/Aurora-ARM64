@@ -127,6 +127,30 @@ fn label_layout(
             }
         }
     }
+    // egui's has_glyphs consults font cmaps, explicitly not GlyphRasterizers.
+    // Aurora registers color-only emoji faces as rasterizers. For an exact
+    // curated scalar/name pair only, inspect the actual color glyph allocation
+    // before dropping to its name. Ordinary missing-glyph boxes are not color
+    // glyphs; do not relax the cmap requirement for symbols or fallback text.
+    let mut scalars = glyph.chars();
+    if let Some(ch) = scalars.next()
+        && scalars.next().is_none()
+        && STEAM_EMOJI_KEYS.iter().flatten().any(|&(key, name)| key == ch && fallback == Some(name))
+    {
+        for family in std::iter::once(&primary).chain((fallback_family != primary).then_some(&fallback_family)) {
+            if !p.fonts_mut(|fonts| fonts.families().contains(family)) {
+                continue;
+            }
+            let galley = p.layout_no_wrap(glyph.to_owned(), FontId::new(size, family.clone()), ink);
+            let mut glyphs = galley.rows.iter().flat_map(|row| row.row.glyphs.iter());
+            let color_ink = !galley.elided && glyphs.next().is_some_and(|g| {
+                g.chr == ch && g.is_color && !g.uv_rect.is_nothing()
+            }) && glyphs.next().is_none();
+            if color_ink && let Some(placed) = centered_ink(rect, galley) {
+                return Some(placed);
+            }
+        }
+    }
     let try_name = |name: &str| {
         fit_fallback(p, rect, name, scale, ink, &fallback_family).or_else(|| {
             (fallback_family != primary)
@@ -300,6 +324,56 @@ mod tests {
             })
             .collect();
         assert_eq!(labels, vec![glyph]);
+    }
+
+    #[test]
+    fn curated_color_rasterizer_only_glyph_is_admitted_without_tofu() {
+        let ctx = text_only();
+        // Real egui color fallback API, but no device font or downloaded art.
+        // The bitmap is deliberately synthetic; the scalar is the real cap.
+        ctx.add_glyph_rasterizer(egui::GlyphRasterizer::new("osk-fixture-color-only", |req| {
+            let (size, is_color) = match req.cluster {
+                "\u{1f642}" => (12, true),   // Smile, color-only
+                "\u{1f914}" => (12, false),  // Think, not verified color ink
+                "\u{1f602}" => (120, true),  // Laugh, outside cap
+                "\u{1f4a9}" => (12, true),   // Not in the curated panel
+                _ => return None,
+            };
+            Some(egui::RasterizedGlyph {
+                bitmap: egui::GlyphBitmap {
+                    image: egui::ColorImage::filled([size, size], Color32::RED),
+                    offset_px: vec2(0.0, -(size as f32 * 0.85)),
+                    is_color,
+                },
+                advance_px: req.font_size_px,
+            })
+        }));
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(64.0, 44.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.painter();
+            let family = FontFamily::Proportional;
+            let smile = "\u{1f642}";
+            assert!(!has_complete_glyphs(p, &family, 16.0, smile));
+            let probe = p.layout_no_wrap(smile.to_owned(), FontId::proportional(16.0), Color32::WHITE);
+            let glyph = &probe.rows[0].row.glyphs[0];
+            assert_eq!(glyph.chr, '\u{1f642}');
+            assert!(glyph.is_color && !glyph.uv_rect.is_nothing());
+            let (at, chosen) = label_layout(p, rect, smile, Some("Smile"), 1.0, Color32::WHITE, family.clone()).unwrap();
+            assert_eq!(chosen.job.text, smile);
+            assert!(rect.contains_rect(chosen.mesh_bounds.translate(at.to_vec2())));
+            for (glyph, fallback) in [
+                ("\u{1f914}", "Think"), ("\u{1f641}", "Sad"),
+                ("\u{1f602}", "Laugh"), ("\u{1f4a9}", "Unlisted"),
+            ] {
+                assert!(!has_complete_glyphs(p, &family, 16.0, glyph));
+                let (_, chosen) = label_layout(p, rect, glyph, Some(fallback), 1.0, Color32::WHITE, family.clone()).unwrap();
+                assert_eq!(chosen.job.text, fallback);
+            }
+            paint_label(p, rect, smile, Some("Smile"), 1.0, Color32::WHITE, family);
+        });
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.job.text == "\u{1f642}" && t.galley.rows[0].row.glyphs[0].is_color)));
+        out.textures_delta.clear();
     }
 
     #[test]

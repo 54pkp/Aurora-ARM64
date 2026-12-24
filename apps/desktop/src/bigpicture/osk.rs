@@ -6127,6 +6127,56 @@ mod tests {
     }
 
     #[test]
+    fn tc7_all_steam_extra_caps_emit_original_scalars_into_same_owner() {
+        use SteamExtraPage::{Emoji, Keyboard, Symbols};
+        let ctx = m5_steam_context();
+        let mut state = OskState { instant_menus: true, ..OskState::local_draft() };
+        let owner = Id::unique("tc7-synthetic-draft");
+        let mut text = "start".to_owned();
+        let mut expected = text.clone();
+        state.sync_target(owner, &text);
+        let confirm = || OskInput { confirm: true, ..Default::default() };
+        let render = |state: &mut OskState, now, input| m5_run_real_overlay(&ctx, state, now, input, true);
+        let mut now = 1.0;
+        assert!(render(&mut state, now, OskInput::default()).is_empty());
+        state.focus.current = Some(Emoji.entry_id());
+        now += 0.1;
+        assert!(render(&mut state, now, confirm()).is_empty());
+        assert_eq!(state.steam_extra_page, Emoji);
+        for page in [Emoji, Symbols] {
+            if page == Symbols {
+                state.focus.current = Some(Symbols.tab_id());
+                now += 0.1;
+                assert!(render(&mut state, now, confirm()).is_empty());
+                assert_eq!(state.steam_extra_page, Symbols);
+            }
+            now += 0.1;
+            assert!(render(&mut state, now, OskInput::default()).is_empty());
+            for row in 0..3 {
+                for col in 0..8 {
+                    let id = page.key_id(row, col);
+                    let ch = if page == Emoji { STEAM_EMOJI_KEYS[row][col].0 } else { STEAM_SYMBOL_KEYS[row][col] };
+                    assert!(state.focus.exists(id));
+                    state.focus.current = Some(id);
+                    now += 0.1;
+                    let actions = render(&mut state, now, confirm());
+                    assert_eq!(actions, [OverlayAction::Char(ch)], "{page:?} {row}:{col}");
+                    assert!(apply_overlay_action(&mut state, &mut text, actions[0], None, false).changed);
+                    expected.push(ch);
+                    assert_eq!(state.active_target, Some(owner));
+                }
+            }
+        }
+        assert_eq!(text, expected);
+        assert_eq!(state.caret, 5 + 48);
+        now += 0.1;
+        assert!(render(&mut state, now, OskInput { back: true, ..Default::default() }).is_empty());
+        assert_eq!(state.steam_extra_page, Keyboard);
+        assert_eq!(state.active_target, Some(owner));
+        assert_eq!(text, expected);
+    }
+
+    #[test]
     fn w52ac_steam_extra_pages_return_to_the_entry_not_to_done() {
         use SteamExtraPage::{Emoji, Keyboard, Symbols};
 
