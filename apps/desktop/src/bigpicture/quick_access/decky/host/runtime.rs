@@ -977,6 +977,26 @@ fn filter_lsfg_report(name: &str, args: &mut Vec<Value>, game: Option<u32>, sinc
     true
 }
 
+// Reject a visibly changing input rather than returning a partial observation.
+// This is not provenance of either Armada incarnation or the combined revision.
+fn same_armada_selector_file(expected: &std::fs::Metadata, seen: &std::fs::Metadata) -> bool {
+    if !seen.is_file() || expected.len() != seen.len() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (expected.dev(), expected.ino(), expected.mtime(), expected.mtime_nsec(),
+            expected.ctime(), expected.ctime_nsec())
+            == (seen.dev(), seen.ino(), seen.mtime(), seen.mtime_nsec(),
+                seen.ctime(), seen.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((expected.modified(), seen.modified()), (Ok(a), Ok(b)) if a == b)
+    }
+}
+
 /// Read only known regular local Armada files. Preserve the overlay semantics:
 /// global.env is replaced if present and a later games object replaces the map.
 /// The JS side gets a *single selector*, never the complete Armada settings.
@@ -999,16 +1019,17 @@ fn read_armada_selector(appid: u32) -> Option<Value> {
             _ => return None,
         };
         let f = std::fs::File::open(path).ok()?;
-        let after = f.metadata().ok()?;
-        if !after.is_file() || meta.len() != after.len() { return None; }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.dev() != after.dev() || meta.ino() != after.ino() { return None; }
+        if !same_armada_selector_file(&meta, &f.metadata().ok()?) {
+            return None;
         }
         let mut buf = Vec::new();
-        f.take(LIMIT + 1).read_to_end(&mut buf).ok()?;
-        if buf.len() as u64 > LIMIT { return None; }
+        (&f).take(LIMIT + 1).read_to_end(&mut buf).ok()?;
+        if buf.len() as u64 != meta.len()
+            || !same_armada_selector_file(&meta, &f.metadata().ok()?)
+            || !same_armada_selector_file(&meta, &path.symlink_metadata().ok()?)
+        {
+            return None;
+        }
         let json: Value = serde_json::from_slice(&buf).ok()?;
         let map = json.as_object()?;
         found = true;
@@ -7459,6 +7480,34 @@ mod tests {
             r.target = t;
             assert!(!explicit_power_decision(&native, &r, true, || panic!("not an own Loader call")));
         }
+    }
+
+    #[test]
+    fn turnip_selector_snapshot_rejects_truncated_or_changed_fixture() {
+        use std::{fs::File, io::Write, time::UNIX_EPOCH};
+
+        let temp = tempfile::tempdir().expect("selector fixture");
+        let path = temp.path().join("selector.json");
+        let mut f = File::create(&path).expect("create fixture");
+        f.write_all(b"{}").expect("fill fixture");
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_001))
+            .expect("set initial fixture time");
+        let initial = f.metadata().expect("initial fixture metadata");
+        assert!(same_armada_selector_file(
+            &initial,
+            &path.symlink_metadata().expect("unchanged fixture"),
+        ));
+
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_010))
+            .expect("change same-length fixture metadata");
+        let changed = f.metadata().expect("changed fixture metadata");
+        assert_eq!(initial.len(), changed.len());
+        assert!(!same_armada_selector_file(&initial, &changed));
+        f.set_len(1).expect("truncate fixture");
+        assert!(!same_armada_selector_file(
+            &changed,
+            &f.metadata().expect("truncated fixture metadata"),
+        ));
     }
 
     #[test]

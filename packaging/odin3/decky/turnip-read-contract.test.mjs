@@ -421,3 +421,22 @@ test("fixture ingress reuses host classification and fence without linking the b
   assert.match(broker, /ingress_for_review_fixture\(allow_all, source, envelope, fence\)[\s\S]+?broker\.open_native_review\(key, &observe_fixture_fence\(fence, proof\)/);
   assert.match(broker, /fence\.apply_page_transition\([\s\S]+?assert_ne!\(current\.context_gen, initial\.context_gen\)/);
 });
+
+test("the existing reviewed selector rejects incomplete or changed inputs before projecting", () => {
+  const base = "../../../apps/desktop/src/bigpicture/quick_access/decky/host/";
+  const runtime = readFileSync(new URL(base + "runtime.rs", import.meta.url), "utf8");
+  const start = runtime.indexOf("fn read_armada_selector(appid:");
+  const end = runtime.indexOf("fn armada_selector(appid:", start);
+  assert.ok(start >= 0 && end > start);
+  const reader = runtime.slice(start, end);
+  const opened = reader.indexOf("same_armada_selector_file(&meta, &f.metadata().ok()?)");
+  const read = reader.indexOf("take(LIMIT + 1).read_to_end(&mut buf)");
+  const length = reader.indexOf("buf.len() as u64 != meta.len()", read);
+  const descriptor = reader.indexOf("same_armada_selector_file(&meta, &f.metadata().ok()?)", read);
+  const pathname = reader.indexOf("same_armada_selector_file(&meta, &path.symlink_metadata().ok()?)", read);
+  const parse = reader.indexOf("serde_json::from_slice(&buf)");
+  assert.ok(opened >= 0 && opened < read && read < length && length < descriptor
+    && descriptor < pathname && pathname < parse);
+  assert.match(reader.slice(length, parse), /return None;/);
+  assert.doesNotMatch(reader, /call_plugin|create\(|write_all|set_len|set_modified/);
+});
