@@ -1195,6 +1195,19 @@ fn account_create_preview(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, owner
     f.view.height()
 }
 
+// A recovery paint disables all input, but the exact available opener must
+// still exist in Focus::end's item buffer. Ordinary overlay-disabled rows
+// stay paint-only; unavailable rows never acquire a focus target.
+fn paint_passive_manager_preview_row(ui: &Ui, focus: &mut super::focus::Focus, id: Id, rect: Rect,
+    label: &str, available: bool, recovering: bool, s: f32) {
+    if recovering && available {
+        // No pointer response and no action consumer in this registration.
+        let _ = focus.item(ui, id, rect, Rect::NOTHING, super::focus::Place::Page);
+    }
+    super::steam_ui::primitives::sp_row_info(ui.painter(), rect, label,
+        if available { t!("Read only") } else { t!("Unavailable") }, s);
+}
+
 /// Historical device collections have no edit, upload or game launch actions.
 pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, group: Option<usize>) -> f32 {
     if f.app.demo || super::identity::viewer(&f.app.state) != Some(owner) {
@@ -1223,6 +1236,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     let back = Id::unique(("device-back", owner, group));
     let hidden_entry = account_hidden_entry(owner);
     let create_entry = account_create_entry(owner);
+    let mut recovering = false;
     if let Some(index) = group {
         let Some(((groups, _), _)) = archive.as_ref() else { return 0.0 };
         let expected = bp.memory.get(&parent).copied();
@@ -1245,6 +1259,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         let target = if (id == hidden_entry && !hidden_available)
             || (id == create_entry && !create_available) { back } else { id };
         restore_preview_focus(bp, target);
+        recovering = true;
         // The retiring child's pointer release/A must not activate a parent
         // row (including reopening this preview) during the recovery paint.
         ui.disable();
@@ -1285,31 +1300,25 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             return y - top + row_step;
         }
         y += row_step;
-        if hidden_available {
-            if preview_ui_active(ui) {
-                if collection_row(bp, ui, f, hidden_entry, rect(y), icons::EYE, t!("Hidden Games"), t!("Read only")).activated {
-                    open_device_group(bp, owner, ACCOUNT_HIDDEN_DETAIL, hidden_entry, f.now);
-                    return y - top + row_step;
-                }
-            } else {
-                super::steam_ui::primitives::sp_row_info(ui.painter(), rect(y), t!("Hidden Games"), t!("Read only"), s);
+        if hidden_available && preview_ui_active(ui) {
+            if collection_row(bp, ui, f, hidden_entry, rect(y), icons::EYE, t!("Hidden Games"), t!("Read only")).activated {
+                open_device_group(bp, owner, ACCOUNT_HIDDEN_DETAIL, hidden_entry, f.now);
+                return y - top + row_step;
             }
         } else {
-            super::steam_ui::primitives::sp_row_info(ui.painter(), rect(y), t!("Hidden Games"), t!("Unavailable"), s);
+            paint_passive_manager_preview_row(ui, &mut bp.focus, hidden_entry, rect(y),
+                t!("Hidden Games"), hidden_available, recovering, s);
         }
         y += row_step;
-        if create_available {
-            if preview_ui_active(ui) {
-                if collection_row(bp, ui, f, create_entry, rect(y), icons::TAG, t!("New collection"), t!("Read only")).activated {
-                    open_device_group(bp, owner, ACCOUNT_CREATE_PREVIEW, create_entry, f.now);
-                    bp.focus.pause_frame();
-                    return y - top + row_step;
-                }
-            } else {
-                super::steam_ui::primitives::sp_row_info(ui.painter(), rect(y), t!("New collection"), t!("Read only"), s);
+        if create_available && preview_ui_active(ui) {
+            if collection_row(bp, ui, f, create_entry, rect(y), icons::TAG, t!("New collection"), t!("Read only")).activated {
+                open_device_group(bp, owner, ACCOUNT_CREATE_PREVIEW, create_entry, f.now);
+                bp.focus.pause_frame();
+                return y - top + row_step;
             }
         } else {
-            super::steam_ui::primitives::sp_row_info(ui.painter(), rect(y), t!("New collection"), t!("Unavailable"), s);
+            paint_passive_manager_preview_row(ui, &mut bp.focus, create_entry, rect(y),
+                t!("New collection"), create_available, recovering, s);
         }
         y += row_step;
         heading(ui, f, &mut y, t!("Collections on this device"));
@@ -1905,8 +1914,13 @@ mod tests {
                 .expect("one-shot marker survives retired paint"));
             assert_eq!(target, visit.opener());
             restore_preview_focus(&mut bp, target);
-            let hit = bp.focus.item(ui, target, rect, screen, super::super::focus::Place::Page);
-            assert!(!hit.activated, "stale A must not reopen preview");
+            // Use the same disabled recovery row painter as device_page;
+            // manually registering the opener would hide a missing item.
+            ui.disable();
+            paint_passive_manager_preview_row(ui, &mut bp.focus, target, rect, "New collection", true, true, 1.0);
+            assert!(bp.focus.exists(target), "the available opener must survive the disabled recovery paint");
+            assert!(!bp.focus.take_press(), "stale A must not reopen preview");
+            assert_eq!(bp.page(), visit.parent_page());
             bp.focus.item(ui, unrelated, rect.translate(vec2(0.0, 68.0)), screen,
                 super::super::focus::Place::Page);
             bp.focus.end(&[unrelated], unrelated);
@@ -1917,6 +1931,33 @@ mod tests {
         assert_eq!(restored, Some(visit.opener()));
         assert_eq!(take_preview_return(&mut bp, 41, PreviewParent::Manager), None);
         assert_eq!(serde_json::to_string(&bp.local_groups.shelf).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn manager_passive_preview_rows_register_only_available_recovery_controls() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 480.0));
+        let rect = Rect::from_min_size(pos2(30.0, 30.0), vec2(250.0, 58.0));
+        let mut focus = super::super::focus::Focus::default();
+        for (n, (available, recovering)) in [(false, false), (true, false), (false, true), (true, true)]
+            .into_iter().enumerate()
+        {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(n as f64 + 1.0), ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, true);
+                if recovering { focus.pause_frame(); }
+                ui.disable();
+                for (i, (id, label)) in [(account_hidden_entry(41), "Hidden Games"),
+                    (account_create_entry(41), "New collection")].into_iter().enumerate()
+                {
+                    paint_passive_manager_preview_row(ui, &mut focus, id, rect.translate(vec2(0.0, i as f32 * 68.0)),
+                        label, available, recovering, 1.0);
+                    assert_eq!(focus.exists(id), available && recovering);
+                }
+            });
+            out.textures_delta.clear();
+        }
     }
 
     #[test]
