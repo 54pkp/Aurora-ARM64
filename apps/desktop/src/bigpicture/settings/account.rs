@@ -387,6 +387,27 @@ fn project_store_rows(descriptors: Option<Vec<Row>>, home_readout: Option<bool>)
     rows
 }
 
+fn account_profile_row(
+    proposed_name: String,
+    owner: Option<model::SteamId>,
+    login_name: &str,
+    steam_launcher: bool,
+) -> Row {
+    let name = proposed_name.trim();
+    let value = if !steam_launcher {
+        proposed_name
+    } else if owner.is_none() {
+        t!("Unavailable").into()
+    } else if name.is_empty() || name.eq_ignore_ascii_case(login_name.trim()) {
+        // The legacy fallback and offline Persona may both contain a sign-in
+        // account name. Neither is evidence of a distinct profile name.
+        t!("Unknown").into()
+    } else {
+        proposed_name
+    };
+    Row::Info { label: t!("Profile name").into(), value }
+}
+
 fn account_persona(state: &client::State, owner: Option<model::SteamId>) -> Option<&model::Persona> {
     if !crate::offline_ui::matches_session(state, owner) { return None; }
     state.me().filter(|m| Some(m.steam_id) == owner)
@@ -491,7 +512,7 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
         .unwrap_or_else(|| "—".into());
     let friend_code = owner.map(|id| (id & 0xFFFF_FFFF).to_string()).unwrap_or_else(|| "—".into());
     let mut out = vec![
-        Row::Info { label: t!("Profile name").to_string(), value: name },
+        account_profile_row(name, owner, &f.app.state.account, steam_launcher),
         Row::Info { label: t!("Wallet balance").to_string(), value: balance },
         Row::Info { label: t!("Your friend code").to_string(), value: friend_code },
         account_status_row(steam_launcher, owner, link, persona.map(|m| m.state)),
@@ -603,6 +624,35 @@ fn account_connection_row(owner: Option<model::SteamId>, link: client::Link) -> 
             (None, _) => t!("Unavailable"),
         }.into(),
     }
+}
+
+#[cfg(test)]
+fn test_account_profile(owner: Option<model::SteamId>, proposed: &str, steam_launcher: bool) -> String {
+    let row = account_profile_row(proposed.into(), owner, "login-fixture", steam_launcher);
+    let Row::Info { label, value } = row else { panic!("profile projection gained an action") };
+    assert_eq!(label, t!("Profile name"));
+    value
+}
+
+#[cfg(test)]
+#[test]
+fn launcher_profile_waits_for_a_distinct_owner_profile() {
+    assert_eq!(test_account_profile(Some(7), "login-fixture", true), t!("Unknown"));
+    assert_eq!(test_account_profile(Some(7), "", true), t!("Unknown"));
+    assert_eq!(test_account_profile(Some(7), "Deck pilot", true), "Deck pilot");
+    assert_eq!(test_account_profile(None, "Stale profile", true), t!("Unavailable"));
+}
+
+#[cfg(test)]
+#[test]
+fn launcher_profile_ignores_offline_sign_in_alias_without_changing_legacy() {
+    for alias in [" LoGiN-fixture ", "   "] {
+        assert_eq!(test_account_profile(Some(7), alias, true), t!("Unknown"));
+        assert_eq!(test_account_profile(Some(7), alias, false), alias);
+    }
+    assert_eq!(test_account_profile(Some(7), "Offline pilot", true), "Offline pilot");
+    assert_eq!(test_account_profile(Some(7), "login-fixture", false), "login-fixture");
+    assert_eq!(test_account_profile(None, "", false), "");
 }
 
 #[cfg(test)]
