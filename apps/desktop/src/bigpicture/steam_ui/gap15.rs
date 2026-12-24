@@ -272,17 +272,18 @@ fn valid_game_art_with_pixel_gain(
     if baseline.is_some_and(|(bw, bh)| w <= bw || h <= bh) {
         return None;
     }
-    if w == 0 || h == 0 || w > 8192 || h > 8192 {
-        return None;
-    }
-    let valid = match kind {
+    valid_game_art_size(kind, w, h).then(|| file_url(path)).flatten()
+        .filter(|uri| !rejected.contains(uri))
+}
+
+fn valid_game_art_size(kind: CachedArtwork, w: u32, h: u32) -> bool {
+    if w == 0 || h == 0 || w > 8192 || h > 8192 { return false; }
+    match kind {
         CachedArtwork::Portrait => w < h,
         CachedArtwork::Header => w > h && h <= 4096,
         // Local file URLs are decoded at their original dimensions.
         CachedArtwork::Hero => w > h && w <= 4096 && h <= 2160,
-    };
-    if !valid { return None; }
-    file_url(path).filter(|uri| !rejected.contains(uri))
+    }
 }
 
 fn local_art_dimensions(uri: &str) -> Option<(u32, u32)> {
@@ -411,7 +412,7 @@ fn cached_game_file_ordered(
             // The outer 128-entry guard already bounds this scan. Discarding
             // every hash at 17 also lost valid covers among old asset versions.
             hashes.sort_unstable();
-            if !matches!(kind, CachedArtwork::Portrait) && hashes.len() > 16 { hashes.clear(); }
+            if matches!(kind, CachedArtwork::Header) && hashes.len() > 16 { hashes.clear(); }
         }
     }
     let localized = !lang.is_empty() && lang.len() <= 32
@@ -553,12 +554,12 @@ fn named_cached_game_art(
     })
 }
 
-/// Bytes supplied only by the same-app portrait resolver, not a general file loader.
+/// Bytes supplied only by same-app artwork resolvers, not a general file loader.
 /// Keep a small compressed LRU so a texture can reload after a GPU eviction.
 #[derive(Default)]
-struct LocalPortraitBytes(egui::mutex::Mutex<std::collections::VecDeque<(String, Bytes)>>);
+struct LocalGameArtBytes(egui::mutex::Mutex<std::collections::VecDeque<(String, Bytes)>>);
 
-impl LocalPortraitBytes {
+impl LocalGameArtBytes {
     fn contains(&self, uri: &str) -> bool {
         self.0.lock().iter().any(|(key, _)| key == uri)
     }
@@ -576,13 +577,13 @@ impl LocalPortraitBytes {
     }
 }
 
-impl BytesLoader for LocalPortraitBytes {
-    fn id(&self) -> &str { egui::generate_loader_id!(LocalPortraitBytes) }
+impl BytesLoader for LocalGameArtBytes {
+    fn id(&self) -> &str { egui::generate_loader_id!(LocalGameArtBytes) }
 
     fn load(&self, _: &egui::Context, uri: &str) -> BytesLoadResult {
         let mut entries = self.0.lock();
         let index = entries.iter().position(|(key, _)| key == uri).ok_or(LoadError::NotSupported)?;
-        let entry = entries.remove(index).expect("the portrait LRU is locked");
+        let entry = entries.remove(index).expect("the artwork LRU is locked");
         let bytes = entry.1.clone();
         entries.push_back(entry);
         Ok(BytesPoll::Ready { size: None, bytes, mime: None })
@@ -595,7 +596,17 @@ impl BytesLoader for LocalPortraitBytes {
     fn byte_size(&self) -> usize { self.0.lock().iter().map(|(_, data)| data.len()).sum() }
 }
 
-fn read_selected_portrait(root: &Path, uri: &str) -> Option<Bytes> {
+fn local_game_art_loader(ui: &Ui) -> Arc<LocalGameArtBytes> {
+    let loader = ui.data_mut(|d| d.get_temp_mut_or_default::<Arc<LocalGameArtBytes>>(
+        Id::new("steam-local-game-art-loader"),
+    ).clone());
+    if !ui.ctx().is_loader_installed(loader.id()) {
+        ui.ctx().add_bytes_loader(loader.clone());
+    }
+    loader
+}
+
+fn read_selected_game_art(root: &Path, uri: &str, kind: CachedArtwork) -> Option<Bytes> {
     use std::io::Read as _;
     let path = reqwest::Url::parse(uri).ok()?.to_file_path().ok()?;
     let relative = path.strip_prefix(root).ok()?;
@@ -619,7 +630,7 @@ fn read_selected_portrait(root: &Path, uri: &str) -> Option<Bytes> {
     file.take(LOCAL_ART_MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > LOCAL_ART_MAX_BYTES { return None; }
     let (w, h) = static_art_dimensions(std::io::Cursor::new(&bytes))?;
-    (w > 0 && w < h && h <= 8192).then(|| Bytes::from(bytes))
+    valid_game_art_size(kind, w, h).then(|| Bytes::from(bytes))
 }
 
 /// Shared portrait-only order for Steam Home and Library: a verified local
@@ -656,15 +667,7 @@ fn card_art_urls(
         return vec![remote];
     };
     if !rect.intersect(ui.clip_rect()).is_positive() { return Vec::new(); }
-    let portraits = matches!(kind, CachedArtwork::Portrait).then(|| {
-        let loader = ui.data_mut(|d| d.get_temp_mut_or_default::<Arc<LocalPortraitBytes>>(
-            Id::new("steam-local-portrait-loader"),
-        ).clone());
-        if !ui.ctx().is_loader_installed(loader.id()) {
-            ui.ctx().add_bytes_loader(loader.clone());
-        }
-        loader
-    });
+    let portraits = matches!(kind, CachedArtwork::Portrait).then(|| local_game_art_loader(ui));
     // A header can disclose valid dimensions even when its payload is corrupt.
     // Skip only failed URLs for this app/owner/locale, with a bounded retry.
     const MAX_FAILED_PORTRAITS: usize = 4;
@@ -708,7 +711,7 @@ fn card_art_urls(
             let Some(uri) = card_file_with_tiers(&root, account, app, kind, lang, &catalog, prefer_2x, &rejected)
                 else { break None; };
             if let Some(loader) = portraits.as_ref() {
-                if let Some(bytes) = read_selected_portrait(&root, &uri) {
+                if let Some(bytes) = read_selected_game_art(&root, &uri, kind) {
                     loader.insert(uri.clone(), bytes);
                 } else {
                     rejected.push(uri);
@@ -745,10 +748,19 @@ pub(in super::super) fn hero_urls(
     #[derive(Clone)]
     enum Lookup { Pending, Checked(Option<String>) }
     type Entry = (Instant, Lookup);
+    let loader = local_game_art_loader(ui);
     let key = Id::new(("steam-home-hero-art", root, app, lang, &remote));
     match ui.data(|d| d.get_temp::<Entry>(key)).filter(|(at, _)| at.elapsed() < Duration::from_secs(180)) {
         Some((_, Lookup::Pending)) => return Vec::new(),
-        Some((_, Lookup::Checked(Some(local)))) => return vec![local, remote],
+        Some((_, Lookup::Checked(Some(local)))) => {
+            // A Hero texture can outlive its compressed LRU entry. Otherwise
+            // re-admit the verified source instead of dropping to the CDN.
+            if loader.contains(&local) || matches!(ui.ctx().try_load_texture(
+                &local, egui::TextureOptions::LINEAR, egui::load::SizeHint::default(),
+            ), Ok(egui::load::TexturePoll::Ready { .. })) {
+                return vec![local, remote];
+            }
+        }
         Some((_, Lookup::Checked(None))) => return vec![remote],
         None => {}
     }
@@ -762,7 +774,11 @@ pub(in super::super) fn hero_urls(
     let root = root.to_owned();
     let ctx = ui.ctx().clone();
     runtime.spawn_blocking(move || {
-        let local = hero_file(&root, app, lang);
+        let local = hero_file(&root, app, lang).and_then(|uri| {
+            let bytes = read_selected_game_art(&root, &uri, CachedArtwork::Hero)?;
+            loader.insert(uri.clone(), bytes);
+            Some(uri)
+        });
         ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Checked(local))));
         drop(permit);
         ctx.request_repaint();
@@ -873,6 +889,83 @@ mod tests {
     }
 
     #[test]
+    fn localized_hero_remains_discoverable_among_old_hash_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let app = 4_292_395;
+        let dir = root.join("appcache/librarycache").join(app.to_string());
+        for i in 0..17 { std::fs::create_dir_all(dir.join(format!("{i:040x}"))).unwrap(); }
+        let selected = dir.join(format!("{:040x}", 16)).join("library_hero_schinese.png");
+        let hero = image::RgbImage::new(192, 62);
+        hero.save(&selected).unwrap();
+        hero.save(dir.join("library_hero_english.png")).unwrap();
+        hero.save(dir.join("library_hero_blur_schinese.png")).unwrap();
+        assert_eq!(hero_file(root, app, "schinese"), file_url(selected));
+        assert_eq!(hero_file(root, app, "french"), file_url(dir.join("library_hero_english.png")));
+    }
+
+    #[test]
+    fn home_hero_loads_only_selected_local_art_and_recovers_after_reset() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let app = 4_292_393;
+        let cache = root.join("appcache/librarycache");
+        let dir = cache.join(app.to_string()).join("b".repeat(40));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hero = dir.join("library_hero.png");
+        let unrelated = cache.join("4292394_library_hero.png");
+        for path in [&hero, &unrelated] {
+            image::RgbImage::new(192, 62).save(path).unwrap();
+        }
+        let uri = file_url(hero).unwrap();
+        let other = file_url(unrelated).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let frame_urls = || {
+            let mut urls = Vec::new();
+            let mut frame = ctx.run_ui(Default::default(), |ui| {
+                urls = hero_urls(ui, Some((root, rt.handle())), app);
+            });
+            frame.textures_delta.clear();
+            urls
+        };
+        let resolve = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let urls = frame_urls();
+                if !urls.is_empty() { break urls; }
+                assert!(Instant::now() < deadline, "Hero source lookup timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(ctx.try_load_bytes(&uri).is_err());
+        let first = resolve();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0], uri);
+        assert!(matches!(ctx.try_load_bytes(&uri), Ok(BytesPoll::Ready { .. })));
+        assert!(ctx.try_load_bytes(&other).is_err());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match ctx.try_load_texture(&uri, egui::TextureOptions::LINEAR, egui::load::SizeHint::default()).unwrap() {
+                egui::load::TexturePoll::Ready { texture } => {
+                    assert_eq!(texture.size, egui::vec2(192.0, 62.0));
+                    break;
+                }
+                egui::load::TexturePoll::Pending { .. } => {
+                    assert!(Instant::now() < deadline, "local Hero did not decode");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        ctx.forget_all_images();
+        assert!(ctx.try_load_bytes(&uri).is_err());
+        assert_eq!(resolve(), first);
+        assert!(matches!(ctx.try_load_bytes(&uri), Ok(BytesPoll::Ready { .. })));
+        assert!(ctx.try_load_bytes(&other).is_err());
+    }
+
+    #[test]
     fn local_portrait_requires_portrait_art_for_the_same_app() {
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path().join("appcache/librarycache");
@@ -946,7 +1039,7 @@ mod tests {
                 }
             }
         }
-        let loader = ctx.data(|d| d.get_temp::<Arc<LocalPortraitBytes>>(Id::new("steam-local-portrait-loader"))).unwrap();
+        let loader = ctx.data(|d| d.get_temp::<Arc<LocalGameArtBytes>>(Id::new("steam-local-game-art-loader"))).unwrap();
         loader.0.lock().clear(); // Source evicted, but the renderer still owns the uploaded texture.
         assert!(ctx.try_load_bytes(&local_uri).is_err());
         assert_eq!(frame_urls(7), owned, "a resident same-owner texture must not flash blank");

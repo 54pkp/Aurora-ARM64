@@ -3456,11 +3456,18 @@ pub mod art {
     }
 
     fn localized_request(
-        id: AppId, language: &str, paths: &[CatalogPath], store_asset_mtime: Option<u64>, prefer_2x: bool,
+        id: AppId, file: &'static str, language: &str, paths: &[CatalogPath], store_asset_mtime: Option<u64>, prefer_2x: bool,
     ) -> Option<String> {
         if id == 0 || !valid_language(language) { return None; }
         let candidates = preferred_paths(language, paths, prefer_2x);
-        let (first, fallbacks) = candidates.split_first()?;
+        // If the catalog contains only foreign portrait variants, do not
+        // request those or lose the known store-asset version on the modern
+        // default portrait. Keep the legacy fallback's own URL semantics.
+        let (first, fallbacks) = match candidates.split_first() {
+            Some((&first, fallbacks)) => (first, fallbacks),
+            None if file == PORTRAIT && store_asset_mtime.is_some() => (file, &[][..]),
+            None => return None,
+        };
         let mut url = format!("{ASSETS}/{id}/{first}{ART_QUERY}{language}");
         for path in fallbacks {
             url.push(',');
@@ -3529,7 +3536,7 @@ pub mod art {
         let known = PATHS.read().ok().and_then(|map| match map.as_ref()?.get(&(id, file))? {
             SlotPaths::Direct(path) => Some(format!("{ASSETS}/{id}/{path}")),
             SlotPaths::Localized { language, paths, store_asset_mtime } => {
-                localized_request(id, locale.unwrap_or_else(|| language()), paths, *store_asset_mtime, prefer_2x)
+                localized_request(id, file, locale.unwrap_or_else(|| language()), paths, *store_asset_mtime, prefer_2x)
             },
         });
         known.unwrap_or_else(|| format!("{CDN}/{id}/{file}"))
@@ -3685,6 +3692,65 @@ pub mod art {
             assert_eq!(urls, [
                 exact,
                 format!("{ASSETS}/{id}/{PORTRAIT}"),
+                format!("{CDN}/{id}/{PORTRAIT}"),
+                portrait_fallback(id),
+                format!("{CDN}/{id}/{GENERATED_PORTRAIT}"),
+            ]);
+        }
+
+        #[test]
+        fn locale_density_and_hero_chains_remain_slot_scoped() {
+            let id = 4_012_052_204;
+            let rows = [
+                ("schinese", "zh/game_capsule_schinese.png"),
+                ("schinese", "dense/game_capsule_2x_schinese.webp"),
+                ("english", "en/library_capsule_2x.jpg"),
+                ("schinese", "zh/library_hero_schinese.jpg"),
+                ("english", "en/library_hero.jpg"),
+                ("schinese", "zh/library_hero_blur.jpg"),
+                ("schinese", "zh/header.jpg"),
+            ].map(|(language, path)| CatalogPath {
+                language: language.into(), path: path.into(), double_density: false,
+                store_asset_mtime: Some(42),
+            });
+            replace_catalog(std::iter::once((id, rows.as_slice())), || "schinese");
+            let card = capsule_for_locale(id, "schinese", true);
+            let hero = hero_for_locale(id, "schinese");
+            let tiers = catalog_paths_by_locale_and_density(id, PORTRAIT, "schinese", true);
+            let (card_role, cards) = candidate_urls_with_slot(&card).unwrap();
+            let (hero_role, heroes) = candidate_urls_with_slot(&hero).unwrap();
+            replace_catalog(std::iter::once((id, &[][..])), || "english");
+            assert_eq!(card_role, PORTRAIT);
+            assert_eq!(tiers[0][0], ["dense/game_capsule_2x_schinese.webp"]);
+            assert_eq!(tiers[0][1], ["zh/game_capsule_schinese.png"]);
+            assert!(cards[0].ends_with("/dense/game_capsule_2x_schinese.webp?t=42"));
+            assert!(cards[1].ends_with("/zh/game_capsule_schinese.png?t=42"));
+            assert!(cards[2].ends_with("/en/library_capsule_2x.jpg?t=42"));
+            assert_eq!(cards.last().unwrap(), &format!("{CDN}/{id}/{GENERATED_PORTRAIT}"));
+            assert_eq!(hero_role, "library_hero.jpg");
+            assert_eq!(heroes, [
+                format!("{ASSETS}/{id}/zh/library_hero_schinese.jpg?t=42"),
+                format!("{ASSETS}/{id}/en/library_hero.jpg?t=42"),
+                format!("{ASSETS}/{id}/library_hero.jpg?t=42"),
+                format!("{CDN}/{id}/library_hero.jpg"),
+            ]);
+            for bad in ["zh/library_hero_blur.jpg", "zh/game_capsule.png", "../library_hero.jpg"] {
+                let (base, version) = hero.split_once("&t=").unwrap();
+                assert!(candidate_urls_with_slot(&format!("{base},{bad}&t={version}")).is_none());
+            }
+        }
+
+        #[test]
+        fn foreign_only_catalog_keeps_version_on_default_portrait_without_leaking_locale() {
+            let id = 4_012_052_205;
+            let row = CatalogPath { language: "french".into(), path: "fr/game_capsule.png".into(),
+                double_density: false, store_asset_mtime: Some(99) };
+            replace_catalog(std::iter::once((id, std::slice::from_ref(&row))), || "schinese");
+            let first = capsule_for_locale(id, "schinese", false);
+            replace_catalog(std::iter::once((id, &[][..])), || "english");
+            assert_eq!(first, format!("{ASSETS}/{id}/{PORTRAIT}{ART_QUERY}schinese&t=99"));
+            assert_eq!(candidate_urls(&first).unwrap(), [
+                format!("{ASSETS}/{id}/{PORTRAIT}?t=99"),
                 format!("{CDN}/{id}/{PORTRAIT}"),
                 portrait_fallback(id),
                 format!("{CDN}/{id}/{GENERATED_PORTRAIT}"),

@@ -3034,6 +3034,71 @@ mod tests {
     }
 
     #[test]
+    fn tb0_home_live_hero_paints_selected_real_local_texture_across_focus_changes() {
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let mut uris = Vec::new();
+        for (i, app, color) in [(0, 4_292_396, [190, 20, 40]), (1, 4_292_397, [25, 170, 50])] {
+            model.carousel[i].app_id = app;
+            let dir = root.join("appcache/librarycache").join(app.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("library_hero.png");
+            image::RgbImage::from_pixel(192 + i as u32, 62, image::Rgb(color)).save(&path).unwrap();
+            // A wide Header is not an alternate Hero.
+            image::RgbImage::new(200, 100).save(dir.join("header.png")).unwrap();
+            uris.push(reqwest::Url::from_file_path(path).unwrap().to_string());
+        }
+
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx); // no HTTP/file loader
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        let mut bp = BigPicture::default();
+        let mut now = 0.0;
+        let mut texture_ids = Vec::new();
+        for i in [0usize, 1, 0] {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                now += 1.0 / 60.0;
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() },
+                    |ui| {
+                        ui.set_clip_rect(screen);
+                        bp.focus.current = Some(model.carousel[i].focus_id);
+                        bp.focus.begin(ui, None, false);
+                        draw_inner_with_art(&mut bp, ui, HomeDrawInput {
+                            view, top: view.top(), scale: 1.5, now, lb: false, rb: false, start: false,
+                            glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
+                        }, &model, HomeBackdropStyle::Live, None, Some((root, rt.handle(), 7)));
+                    },
+                );
+                out.textures_delta.clear();
+                let picked = bp.home_backdrop.as_deref();
+                assert!(picked.is_none() || picked == Some(uris[i].as_str()),
+                    "focus must not reuse another app's Hero or jump to a remote request: {picked:?}");
+                if picked.is_some() && let Ok(egui::load::TexturePoll::Ready { texture }) =
+                    ctx.try_load_texture(&uris[i], egui::TextureOptions::LINEAR, egui::load::SizeHint::default())
+                {
+                    assert_eq!(texture.size, vec2(192.0 + i as f32, 62.0));
+                    let painted = out.shapes.iter().any(|shape| matches!(&shape.shape,
+                        Shape::Mesh(mesh) if mesh.texture_id == texture.id));
+                    if painted {
+                        texture_ids.push(texture.id);
+                        break;
+                    }
+                }
+                assert!(Instant::now() < deadline, "local Hero did not reach the real Home mesh");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_ne!(texture_ids[0], texture_ids[1]);
+    }
+
+    #[test]
     fn home_real_hero_tracks_every_focused_app_without_reusing_stale_art() {
         let ctx = egui::Context::default();
         let mut bp = BigPicture::default();

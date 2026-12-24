@@ -4622,6 +4622,74 @@ mod tests {
     }
 
     #[test]
+    fn tb0_library_paints_real_owner_and_localized_dense_portrait_textures() {
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let app = 4_292_398;
+        let grid = root.join("userdata/7/config/grid");
+        let dir = root.join("appcache/librarycache").join(app.to_string()).join("7".repeat(40));
+        std::fs::create_dir_all(&grid).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let owner = grid.join(format!("{app}p.png"));
+        let lang = client::ipc::preferred_steam_ui_language().unwrap_or_else(|| i18n::language().steam_name());
+        let standard = dir.join(format!("game_capsule_{lang}.png"));
+        let dense = dir.join(format!("game_capsule_{lang}_2x.png"));
+        for (path, w, h) in [(&owner, 60, 90), (&standard, 61, 91), (&dense, 120, 180)] {
+            image::RgbImage::new(w, h).save(path).unwrap();
+        }
+        image::RgbImage::new(200, 100).save(dir.join("header.png")).unwrap();
+        let uri = |path: &std::path::Path| reqwest::Url::from_file_path(path).unwrap().to_string();
+        let sources = [(7, uri(&owner), vec2(60.0, 90.0)), (8, uri(&dense), vec2(120.0, 180.0))];
+        let mut item = sample_model(LibraryTab::AllGames).games.remove(0);
+        item.app_id = app;
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(2.0);
+        egui_extras::install_image_loaders(&ctx); // production decoder, with no network loader
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let card = Rect::from_min_size(pos2(70.0, 120.0), vec2(120.0, 180.0));
+        let hit = Hit { focused: false, glow: 0.0, activated: false, response: None };
+        let mut painted_ids = Vec::new();
+        for (account, local, expected_size) in &sources {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    ui.set_clip_rect(screen);
+                    let shown = paint_game_capsule_scoped(ui, card, &item, &hit,
+                        LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: false, dimmed_sort_backdrop: false },
+                        SpCapsuleStyle::default(), 1.0, false, Some((root, rt.handle(), *account)));
+                    assert_eq!(shown, card);
+                });
+                out.textures_delta.clear();
+                let shapes = flatten_clipped_shapes(&out.shapes);
+                let texture_painted = |id| shapes.iter().any(|shape| match shape {
+                    Shape::Mesh(mesh) => mesh.texture_id == id,
+                    Shape::Rect(rect) => rect.brush.as_ref().is_some_and(|brush| brush.fill_texture_id == id),
+                    _ => false,
+                });
+                if let Some(id) = painted_ids.first() {
+                    assert!(!texture_painted(*id), "old account's portrait must not be painted");
+                }
+                if let Ok(egui::load::TexturePoll::Ready { texture }) =
+                    ctx.try_load_texture(local, egui::TextureOptions::LINEAR, egui::load::SizeHint::default())
+                {
+                    assert_eq!(texture.size, *expected_size);
+                    if texture_painted(texture.id) {
+                        painted_ids.push(texture.id);
+                        break;
+                    }
+                }
+                assert!(Instant::now() < deadline, "selected portrait did not reach the Library painter");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_ne!(painted_ids[0], painted_ids[1]);
+        assert!(ctx.try_load_bytes(&uri(&dir.join("header.png"))).is_err());
+    }
+
+    #[test]
     fn w28_library_appearance_does_not_move_recent_tiles_or_change_launch_target() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
