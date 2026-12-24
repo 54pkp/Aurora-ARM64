@@ -11,9 +11,10 @@ export function withSilentApiProbe(fn) {
 
 // Only service methods chosen here and by the adapters reach the host.
 // Authorization, ownership and user confirmation belong in the native handler.
-export function createBridge({request, send, toasts, context}) {
-  let live = true, epoch = 0, readOnly = context.readOnly === true;
-  let language = interfaceLanguage(context.language), messages = context.messages;
+export function createBridge({request, send, toasts, context} = {}) {
+  const ctx = context && typeof context === "object" ? context : {};
+  let live = true, epoch = 0, readOnly = ctx.readOnly === true;
+  let language = interfaceLanguage(ctx.language), messages = ctx.messages;
   const reported = new Set();
   const writes = new Map();
   function warn(message) {
@@ -35,23 +36,39 @@ export function createBridge({request, send, toasts, context}) {
     });
   }
 
-  function failure(method) {
+  function failure(method, reason = "unavailable") {
     // Raw host errors and URLs may contain private values.
     const key = readOnly ? "This plugin is read-only" : "Steam UI operation failed";
     const title = translator(language, messages)(key);
     warn("SteamUI unavailable: " + method);
     if (live) toasts?.({title});
-    return new Error(title);
+    const err = new Error(title);
+    err.method = method;
+    err.reason = readOnly ? "read_only" : reason;
+    return err;
   }
 
   function run(method, args, write, check) {
-    if (write && (!live || readOnly || typeof request !== "function")) throw failure(method);
+    if (write && (!live || readOnly || typeof request !== "function")) {
+      throw failure(method, !live ? "disposed" : readOnly ? "read_only" : "unavailable");
+    }
     const start = epoch;
     const key = args.appid ?? method;
+    let failReason = "host_rejected";
     const invoke = async () => {
-      if (!live || start !== epoch || (write && readOnly)) throw new Error("SteamUI unavailable");
+      if (!live || start !== epoch || (write && readOnly)) {
+        failReason = !live || start !== epoch ? "expired" : "read_only";
+        throw new Error("SteamUI unavailable");
+      }
       const result = await request(method, args);
-      if (!live || start !== epoch || !check(result)) throw new Error("SteamUI invalid reply");
+      if (!live || start !== epoch) {
+        failReason = "expired";
+        throw new Error("SteamUI invalid reply");
+      }
+      if (!check(result)) {
+        failReason = "invalid_reply";
+        throw new Error("SteamUI invalid reply");
+      }
       return result;
     };
     // Several SteamUI setters are invoked without await. Preserve order per
@@ -59,10 +76,13 @@ export function createBridge({request, send, toasts, context}) {
     const previous = writes.get(key);
     const task = (previous ? previous.then(invoke) : invoke()).catch(() => {
       if (live && start === epoch) {
-        if (write) throw failure(method);
+        if (write) throw failure(method, failReason);
         warn("SteamUI unavailable: " + method);
       }
-      throw new Error("SteamUI unavailable: " + method);
+      const err = new Error("SteamUI unavailable: " + method);
+      err.method = method;
+      err.reason = failReason;
+      throw err;
     });
     const done = task.then(cleanup, cleanup);
     function cleanup() {
@@ -72,11 +92,37 @@ export function createBridge({request, send, toasts, context}) {
     return task;
   }
 
+  async function callRaw(method, args, {write = false} = {}) {
+    if (!live) {
+      const err = new Error("Bridge session disposed");
+      err.code = "BRIDGE_DISPOSED";
+      throw err;
+    }
+    if (write && readOnly) {
+      const err = new Error("Plugin is read-only");
+      err.code = "BRIDGE_READ_ONLY";
+      throw err;
+    }
+    if (typeof request !== "function") {
+      const err = new Error("Host request handler unavailable");
+      err.code = "BRIDGE_UNAVAILABLE";
+      throw err;
+    }
+    const start = epoch;
+    const result = await request(method, args);
+    if (!live || start !== epoch) {
+      const err = new Error("Bridge session invalidated during request");
+      err.code = "BRIDGE_EXPIRED";
+      throw err;
+    }
+    return result;
+  }
+
   return {
-    warn, api, failure,
+    warn, api, failure, callRaw,
     get live() { return live; },
     get readOnly() { return readOnly; },
-    get strictConsent() { return context.strictConsent !== false; },
+    get strictConsent() { return ctx.strictConsent !== false; },
     restrict() { readOnly = true; },
     localize(data) {
       if ("language" in data && language !== interfaceLanguage(data.language)) {
@@ -143,7 +189,8 @@ export function string(value, allowEmpty = false) {
 
 const INVISIBLE = /[\x00-\x1f\x7f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/;
 const FORBIDDEN_PATH_CHARS = /[\\"'`;|&$<>*?]/;
-const FORBIDDEN_ROOTS = ["/proc", "/sys", "/dev", "/etc", "/boot", "/root"];
+const ENCODED_TRAVERSAL = /(?:^|\/)(?:%2e\.|\.%2e|%2e%2e)(?:\/|$)|%2f|%5c|%00/i;
+const FORBIDDEN_ROOTS = ["/proc", "/sys", "/dev", "/etc", "/boot", "/root", "/run/vela-npu/power"];
 const FORBIDDEN_BINARIES = new Set(["/bin/su", "/usr/bin/su", "/usr/bin/sudo", "/usr/bin/pkexec", "/usr/bin/doas"]);
 const ICON_EXT = /\.(png|jpe?g|webp|ico)$/i;
 const FORBIDDEN_TITLE_PATTERNS = [
@@ -173,7 +220,7 @@ export function shortcutPath(value, {allowEmpty = false, allowTrailingSlash = fa
     throw new TypeError("Invalid shortcut path");
   }
   if (value.length > 1024 || value.trim() !== value || INVISIBLE.test(value) ||
-      FORBIDDEN_PATH_CHARS.test(value) || !value.startsWith("/")) {
+      FORBIDDEN_PATH_CHARS.test(value) || ENCODED_TRAVERSAL.test(value) || !value.startsWith("/")) {
     throw new TypeError("Invalid shortcut path");
   }
   const path = allowTrailingSlash && value.length > 1 && value.endsWith("/") ? value.slice(0, -1) : value;
@@ -204,7 +251,7 @@ export function shortcutIcon(value) {
 }
 
 function hasTraversalSegment(value) {
-  return value.split(/[\/\\]/).some(seg => seg === "..");
+  return ENCODED_TRAVERSAL.test(value) || value.split(/[\/\\]/).some(seg => seg === "..");
 }
 
 function isSteamRecursionWrapper(token) {

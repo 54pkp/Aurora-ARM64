@@ -1,9 +1,89 @@
 // Installed once per Decky WebView, before loading the unmodified module.
 // Host snapshots arrive only through update(), never through plugin events.
-import {appId, channel, requireId, createBridge} from "./services/bridge.js";
+import {appId, channel, requireId, createBridge, shortcutPath} from "./services/bridge.js";
 import {createApps} from "./services/apps.js";
 import {createCollections} from "./services/collections.js";
 import {createSettings} from "./services/settings.js";
+import {
+  calibrateRefreshRate,
+  normalizeSupportedRates,
+  normalizePanelCalibration,
+  parseRefreshRate,
+  sanitizeDisplayState,
+  sanitizePerfState,
+} from "./services/panel_calibration.js";
+import {
+  createLsfgTweaksService,
+  normalizeTweaksPayload,
+  validatePatchTweaksOps,
+  patchTweaks,
+  extractGameTurnipMode,
+} from "./services/lsfg_tweaks.js";
+import {
+  createClashWebDavService,
+  classifyWebDavError,
+  passthroughWebDavResult,
+  redactWebDavSecrets,
+  validateWebDavUrl,
+  WebDavBridgeError,
+} from "./services/clash_webdav.js";
+import {
+  createEmulationStateFence,
+  validateEmulatorPath,
+  validateRomPath,
+  validateDirectoryBoundary,
+  validateEmulationLaunchSpec,
+  EmulationFenceError,
+  FENCE_STATES,
+} from "./services/emulation_fence.js";
+
+export {
+  calibrateRefreshRate,
+  normalizeSupportedRates,
+  normalizePanelCalibration,
+  parseRefreshRate,
+  sanitizeDisplayState,
+  sanitizePerfState,
+  createLsfgTweaksService,
+  normalizeTweaksPayload,
+  validatePatchTweaksOps,
+  patchTweaks,
+  extractGameTurnipMode,
+  createClashWebDavService,
+  classifyWebDavError,
+  passthroughWebDavResult,
+  redactWebDavSecrets,
+  validateWebDavUrl,
+  WebDavBridgeError,
+  createEmulationStateFence,
+  validateEmulatorPath,
+  validateRomPath,
+  validateDirectoryBoundary,
+  validateEmulationLaunchSpec,
+  EmulationFenceError,
+  FENCE_STATES,
+};
+
+const DIALOG_INVISIBLE = /[\x00-\x1f\x7f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/;
+
+function sameSnapshot(a, b) {
+  if (Object.is(a, b)) return true;
+  if (a == null || b == null || typeof a !== "object" || typeof b !== "object") return false;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
+
+function validateDialogStartPath(raw) {
+  if (raw === undefined || raw === null || raw === "") return "";
+  if (typeof raw !== "string" || DIALOG_INVISIBLE.test(raw)) {
+    throw new TypeError("Invalid file dialog path");
+  }
+  if (!raw.trim()) return "";
+  return shortcutPath(raw, {allowEmpty: true, allowTrailingSlash: true});
+}
 
 function parseAccount(raw) {
   if (!raw || typeof raw !== "object") return undefined;
@@ -20,6 +100,8 @@ function parseAccount(raw) {
 export function installServices({context, router, send, on, off, toasts, changed, request, emuShortcuts}) {
   const bridge = createBridge({context, send, toasts, request});
   const apps = createApps(bridge, emuShortcuts), settings = createSettings(bridge, apps);
+  const lsfgTweaks = createLsfgTweaksService(bridge);
+  const clashWebDav = createClashWebDavService(bridge);
   const scope = Object.hasOwn(context, "accountScope") ? context.accountScope : undefined;
   const initialAccount = Object.hasOwn(context, "account") ? parseAccount(context.account) : undefined;
   let login = initialAccount;
@@ -179,6 +261,9 @@ export function installServices({context, router, send, on, off, toasts, changed
     System: bridge.api("SteamClient.System", {
       Display: bridge.api("SteamClient.System.Display", {
         RegisterForStateChanges: cb => displayEvents.subscribe(cb, () => displayState && [displayState]),
+        GetDisplayState: async () => displayState ? Object.freeze({...displayState}) : undefined,
+        CalibrateRefreshRate: (requested, supportedRates, options) =>
+          calibrateRefreshRate(requested, supportedRates ?? displayState?.supportedRefreshRates, options),
       }),
       Perf: bridge.api("SteamClient.System.Perf", {
         RegisterForStateChanges: cb => perfEvents.subscribe(cb, () => perfState && [perfState]),
@@ -196,13 +281,14 @@ export function installServices({context, router, send, on, off, toasts, changed
       OpenFileDialog(opts = {}) {
         const options = opts && typeof opts === "object" ? opts : {};
         const selectFolder = Boolean(options.bSelectFolder ?? options.selectFolder ?? options.selectionType === 1);
-        const startPath = typeof (options.strInitialFile ?? options.startPath) === "string"
-          ? (options.strInitialFile ?? options.startPath)
-          : "";
-        const validFileExtensions = Array.isArray(options.rgFilters)
+        const startPath = validateDialogStartPath(options.strInitialFile ?? options.startPath);
+        const rawExts = Array.isArray(options.rgFilters)
           ? options.rgFilters.flatMap(f => Array.isArray(f?.rgExtensions) ? f.rgExtensions : [])
-              .filter(ext => typeof ext === "string" && ext.trim())
           : (Array.isArray(options.validFileExtensions) ? options.validFileExtensions : []);
+        const validFileExtensions = rawExts
+          .filter(ext => typeof ext === "string" && ext.trim())
+          .map(ext => ext.trim())
+          .filter(ext => ext.length <= 32 && !DIALOG_INVISIBLE.test(ext) && !/[\/\\]/.test(ext) && !ext.includes(".."));
         return bridge.write("open_file_picker", {
           selectionType: selectFolder ? 1 : 0,
           startPath,
@@ -325,7 +411,7 @@ export function installServices({context, router, send, on, off, toasts, changed
     bridge.localize(data);
     if (data.readOnly === true) {
       bridge.restrict();
-      emuShortcuts?.dispose();
+      if (typeof emuShortcuts?.dispose === "function") emuShortcuts.dispose();
     }
     if ("lockScreenActive" in data) lockScreenActive = Boolean(data.lockScreenActive);
     if ("viewedAppId" in data) viewed = appId(data.viewedAppId);
@@ -333,19 +419,25 @@ export function installServices({context, router, send, on, off, toasts, changed
     apps.update(data);
     settings.update(data);
     if (data.appLifetime && typeof data.appLifetime === "object") appLifetime.emit(data.appLifetime);
-    if ("displayState" in data && JSON.stringify(displayState) !== JSON.stringify(data.displayState)) {
-      displayState = data.displayState;
-      if (displayState) displayEvents.emit(displayState);
+    if ("displayState" in data) {
+      const nextDisplay = sanitizeDisplayState(data.displayState);
+      if (!sameSnapshot(displayState, nextDisplay)) {
+        displayState = nextDisplay;
+        if (displayState) displayEvents.emit(displayState);
+      }
     }
-    if ("perfState" in data && JSON.stringify(perfState) !== JSON.stringify(data.perfState)) {
-      perfState = data.perfState;
-      if (perfState) perfEvents.emit(perfState);
+    if ("perfState" in data) {
+      const nextPerf = sanitizePerfState(data.perfState);
+      if (!sameSnapshot(perfState, nextPerf)) {
+        perfState = nextPerf;
+        if (perfState) perfEvents.emit(perfState);
+      }
     }
-    if ("audioState" in data && JSON.stringify(audioState) !== JSON.stringify(data.audioState)) {
+    if ("audioState" in data && !sameSnapshot(audioState, data.audioState)) {
       audioState = data.audioState;
       if (audioState) audioEvents.emit(audioState);
     }
-    if ("networkState" in data && JSON.stringify(networkState) !== JSON.stringify(data.networkState)) {
+    if ("networkState" in data && !sameSnapshot(networkState, data.networkState)) {
       networkState = data.networkState;
       if (networkState) networkEvents.emit(networkState);
     }
@@ -359,6 +451,8 @@ export function installServices({context, router, send, on, off, toasts, changed
   return {
     update,
     cancelPendingClose() { closePending = false; },
+    lsfgTweaks,
+    clashWebDav,
     dispose() {
       if (disposed) return;
       disposed = true;

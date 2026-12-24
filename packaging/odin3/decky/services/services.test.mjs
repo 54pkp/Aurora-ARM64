@@ -2,7 +2,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {setImmediate as flush} from "node:timers/promises";
-import {installServices} from "../services.js";
+import {installServices, createEmulationStateFence, WebDavBridgeError} from "../services.js";
 import {emulationShortcutFence} from "../emulation-shortcut-fence.js";
 
 const game = {appid: 11, display_name: "A", app_type: 1, installed: true};
@@ -1091,4 +1091,280 @@ test("installServices wires optional emuShortcuts RemoveShortcut fence and dispo
     await assert.rejects(v.clear());
     v.services.dispose();
   }
+});
+
+test("P02b.05 Display/Perf state snapshots sanitize malformed refresh rates and calibrate discrete modes", async t => {
+  const {services, SteamClient} = setup(t);
+  const displayEvents = [], perfEvents = [];
+  const subDisplay = SteamClient.System.Display.RegisterForStateChanges(s => displayEvents.push(s));
+  const subPerf = SteamClient.System.Perf.RegisterForStateChanges(s => perfEvents.push(s));
+
+  services.update({
+    displayState: {
+      uiScale: 1.0,
+      width: 1920,
+      height: 1080,
+      nRefreshRateHz: 59.94,
+      supportedRefreshRates: [120, 60, NaN, -1, 999],
+    },
+    perfState: {bFpsLimitEnabled: false, nRefreshRateHz: NaN},
+  });
+  await flush();
+  assert.deepEqual(displayEvents.at(-1), {
+    uiScale: 1.0,
+    width: 1920,
+    height: 1080,
+    supportedRefreshRates: [60, 120],
+    nRefreshRateHz: 60,
+  });
+  assert.deepEqual(perfEvents.at(-1), {bFpsLimitEnabled: false});
+  assert.equal(Object.hasOwn(perfEvents.at(-1), "nRefreshRateHz"), false);
+
+  // CalibrateRefreshRate uses active displayState supportedRefreshRates and deterministic fallback.
+  const snapped = SteamClient.System.Display.CalibrateRefreshRate(100);
+  assert.equal(snapped.rate, 120);
+  const fallback = SteamClient.System.Display.CalibrateRefreshRate(NaN);
+  assert.equal(fallback.rate, 60);
+  assert.equal(fallback.fallback, true);
+  assert.deepEqual(await SteamClient.System.Display.GetDisplayState(), displayEvents.at(-1));
+
+  // Circular / non-object snapshots never crash services.update().
+  const cyclic = {width: 1920};
+  cyclic.self = cyclic;
+  services.update({displayState: cyclic});
+  services.update({displayState: null, perfState: "corrupt"});
+  assert.equal(await SteamClient.System.Display.GetDisplayState(), undefined);
+
+  subDisplay.unregister();
+  subPerf.unregister();
+});
+
+test("P06b and P05b installServices exposes resilient lsfgTweaks and clashWebDav bridges", async t => {
+  let lsfgReply = {tweaks: {global: {env: {}}, games: {"553420": {enabled: true, env: {TU_DEBUG: "sysmem"}}}}};
+  let davReply = {status: 401, statusText: "Unauthorized", error: "Auth failed for https://u:pass123@dav.test/clash"};
+  const {services} = setup(t, {strictConsent: false}, (method, args) => {
+    if (method === "call_plugin_method" && args.method === "patch_tweaks") {
+      return typeof lsfgReply === "function" ? lsfgReply(args) : lsfgReply;
+    }
+    if (method === "test_webdav" || method === "backup_to_webdav") {
+      return typeof davReply === "function" ? davReply(args) : davReply;
+    }
+    return true;
+  });
+
+  // LSFG patch_tweaks success, null fallback, and RPC error resilience (never throws).
+  const okRead = await services.lsfgTweaks.read();
+  assert.equal(okRead.ok, true);
+  assert.equal(okRead.tweaks.games["553420"].env.TU_DEBUG, "sysmem");
+
+  lsfgReply = () => Promise.reject(new Error("Armada Control offline"));
+  const failed = await services.lsfgTweaks.patch([{path: ["games", "553420", "env", "TU_DEBUG"], value: "gmem"}]);
+  assert.equal(failed.ok, false);
+  assert.equal(failed.error.code, "RPC_ERROR");
+  assert.deepEqual(failed.tweaks, {global: {env: {}}, games: {}});
+
+  // Clash WebDAV error passthrough preserves HTTP status, category, cause, and scrubs secrets.
+  const davAuth = await services.clashWebDav.testConnection({url: "https://dav.test/clash"});
+  assert.equal(davAuth.ok, false);
+  assert.equal(davAuth.status, 401);
+  assert.equal(davAuth.error.code, "WEBDAV_AUTH_FAILED");
+  assert.equal(davAuth.error.category, "auth");
+  assert.equal(davAuth.error.cause, "invalid_credentials");
+  assert.doesNotMatch(davAuth.error.message, /pass123/);
+
+  await assert.rejects(
+    services.clashWebDav.testConnection({url: "https://dav.test/clash"}, {throwOnError: true}),
+    err => err instanceof WebDavBridgeError && err.status === 401 && err.code === "WEBDAV_AUTH_FAILED",
+  );
+
+  // Read-only mode blocks writes on both bridges cleanly.
+  services.update({readOnly: true});
+  const roPatch = await services.lsfgTweaks.patch([{path: ["games", "553420", "env", "TU_DEBUG"], value: "sysmem"}]);
+  assert.equal(roPatch.ok, false);
+  assert.equal(roPatch.error.code, "READ_ONLY");
+  const roBackup = await services.clashWebDav.backup({file: "a.zip"});
+  assert.equal(roBackup.ok, false);
+  assert.equal(roBackup.error.code, "WEBDAV_READ_ONLY");
+});
+
+test("P01b OpenFileDialog and shortcut paths enforce traversal, encoded-traversal, and vela-npu boundaries", async t => {
+  const fence = createEmulationStateFence();
+  const {SteamClient, Apps, calls} = setup(t, {strictConsent: false}, method => {
+    if (method === "open_file_picker") return {path: "/var/home/armada/roms/game.nds"};
+    if (method === "add_shortcut") return 0xf0012350;
+    return true;
+  }, {emuShortcuts: fence});
+
+  for (const badPath of [
+    "/var/home/armada/../etc/passwd",
+    "/var/home/armada/%2e%2e/etc/passwd",
+    "/etc/shadow",
+    "/run/vela-npu/power",
+    "/run/vela-npu/power/mode",
+    "relative/path",
+    "/var/home/armada/\0bad",
+    12345,
+  ]) {
+    assert.throws(() => SteamClient.System.OpenFileDialog({strInitialFile: badPath}), {name: "TypeError"});
+  }
+  for (const badExe of ["/run/vela-npu/power/mode", "/var/home/armada/%2e%2e/bin/sh"]) {
+    assert.throws(() => Apps.AddShortcut("Bad", badExe, "/var/home/armada", ""), {name: "TypeError"});
+  }
+  assert.equal(calls.length, 0);
+
+  // Valid OpenFileDialog strips bad extensions and succeeds.
+  const picked = await SteamClient.System.OpenFileDialog({
+    strInitialFile: "/var/home/armada/roms/",
+    validFileExtensions: [".nds", "../bad", "a/b", ".iso"],
+  });
+  assert.equal(picked.path, "/var/home/armada/roms/game.nds");
+  assert.deepEqual(calls.at(-1)[1].startPath, "/var/home/armada/roms");
+  assert.deepEqual(calls.at(-1)[1].validFileExtensions, [".nds", ".iso"]);
+});
+
+// QA-AGY012 regression 1 (P03b.01-.03): Armada Emulation melonDS shortcut flow.
+// Verifies strict rejection of null/0/boolean add_shortcut responses, valid u32
+// and {ok:true, appid} receipt unwrapping, falsy lookup hygiene (null/0/undefined),
+// post-AddShortcut snapshot race resilience on fire-and-forget setters, and
+// verified RemoveShortcut -> clear_shortcut fencing.
+test("QA-AGY012 P03b.01-.03 melonDS Emulation AddShortcut, lookup hygiene, and fenced RemoveShortcut", async t => {
+  const melondsId = 0x80004321;
+  const melondsExe = "/var/home/armada/Applications/melonDS.AppImage";
+  const melondsDir = "/var/home/armada/Applications";
+  const melondsOpts = "/usr/libexec/armada/armada-game-launch %command%";
+
+  // 1. Host returning null, 0, undefined, false, true, or {ok:false} MUST reject AddShortcut
+  // so Emulation never records a phantom shortcut or flips menu to "从 Steam 移除".
+  for (const badAdd of [null, undefined, 0, false, true, "80004321", {ok: false, appid: melondsId}, {ok: true, appid: 0}, {ok: true, appid: null}]) {
+    const view = setup(t, {strictConsent: false}, () => badAdd);
+    await assert.rejects(
+      view.Apps.AddShortcut("melonDS", melondsExe, melondsDir, melondsOpts),
+      err => err.method === "add_shortcut" && err.reason === "invalid_reply",
+    );
+    assert.equal(view.appStore.GetAppOverviewByAppID(null), undefined);
+    assert.equal(view.appStore.GetAppOverviewByAppID(0), undefined);
+    assert.equal(view.appStore.GetAppOverviewByAppID(undefined), undefined);
+    assert.equal(view.appStore.GetAppOverviewByGameID(null), undefined);
+    assert.equal(view.appStore.GetAppOverviewByGameID(0), undefined);
+    view.services.dispose();
+  }
+
+  // 2. Successful melonDS addToSteam flow (including {ok:true, appid} receipt + post-AddShortcut
+  // apps snapshot refresh while fire-and-forget SetShortcutName/SetShortcutLaunchOptions settle).
+  let settleRemove;
+  const fence = createEmulationStateFence();
+  const clears = [];
+  const {services, Apps, appStore, calls, notices} = setup(t, {strictConsent: false}, (method, args) => {
+    if (method === "add_shortcut") return {ok: true, appid: melondsId};
+    if (method === "set_shortcut_name") return {ok: true, appid: args.appid};
+    if (method === "set_launch_options") return true;
+    if (method === "remove_shortcut") return new Promise(resolve => { settleRemove = resolve; });
+    return true;
+  }, {emuShortcuts: fence});
+
+  const created = await Apps.AddShortcut("melonDS", melondsExe, melondsDir, melondsOpts);
+  assert.equal(created, melondsId);
+  assert.equal(typeof created, "number");
+
+  // Mirror stock Armada Emulation addToSteam: immediately call SetShortcutName and
+  // SetShortcutLaunchOptions while host pushes updated apps snapshot (displayRevision++).
+  const pName = Apps.SetShortcutName(created, "melonDS");
+  const pOpts = Apps.SetShortcutLaunchOptions(created, melondsOpts);
+  services.update({
+    apps: [
+      game,
+      {appid: melondsId, display_name: "melonDS", app_type: 0x40000000, launch_options: melondsOpts},
+    ],
+  });
+  assert.equal(await pName, true);
+  assert.equal(await pOpts, true);
+  assert.deepEqual(notices, []);
+  assert.equal(appStore.GetAppOverviewByAppID(melondsId)?.display_name, "melonDS");
+  assert.equal(appStore.GetAppOverviewByAppID(null), undefined);
+
+  // Observe recorded shortcut and verify RemoveShortcut -> clear_shortcut fence settles cleanly
+  // even when native remove_shortcut returns {ok: true}.
+  await fence.call("get_status", [], () => Promise.resolve({shortcuts: {melonds: melondsId}}));
+  const removal = Apps.RemoveShortcut(melondsId);
+  const clearing = fence.call("clear_shortcut", ["melonds", false, null], () => { clears.push("melonds"); return true; });
+  assert.equal(clears.length, 0);
+  settleRemove({ok: true, appid: melondsId});
+  assert.equal(await removal, true);
+  assert.equal(await clearing, true);
+  assert.deepEqual(clears, ["melonds"]);
+  assert.equal(calls.filter(([m]) => m === "add_shortcut").length, 1);
+  assert.deepEqual(notices, []);
+});
+
+// QA-AGY012 regression 2 (P04b.01-.04): Armada Store agy-test-store-app.sh non-Steam shortcut chain.
+// Verifies full AddShortcut -> SetShortcutName -> SetShortcutLaunchOptions flow with
+// Steam-parity %command%, null optional arguments, {ok:true} host receipts, zero spurious
+// "Steam 界面操作未完成" toasts or warnings, and clean diagnostic metadata on host failure.
+test("QA-AGY012 P04b.01-.04 Armada Store agy-test-store-app.sh AddShortcut and SetShortcut* bridge chain", async t => {
+  const storeAppId = 0x80005678;
+  const spec = {
+    name: "agy test store app",
+    exe: "/var/home/armada/agy-test-store-app.sh",
+    startDir: "/var/home/armada",
+    launchOptions: "/usr/libexec/armada/armada-game-launch %command%",
+  };
+
+  const {services, Apps, calls, notices} = setup(t, {strictConsent: false, language: "schinese"}, (method, args) => {
+    if (method === "add_shortcut") return storeAppId;
+    if (method === "set_shortcut_name") return {ok: true, appid: args.appid};
+    if (method === "set_launch_options") return true;
+    if (method === "set_shortcut_start_dir") return {ok: true};
+    if (method === "set_shortcut_icon") return {ok: true};
+    if (method === "remove_shortcut") return {ok: true, appid: args.appid};
+    return true;
+  });
+
+  // Exact Armada Store prepare_shortcut -> addToSteam sequence.
+  const appid = Number(await Apps.AddShortcut(spec.name, spec.exe, spec.startDir, spec.launchOptions));
+  assert.equal(appid, storeAppId);
+  const setName = Apps.SetShortcutName(appid, spec.name);
+  const setOpts = Apps.SetShortcutLaunchOptions(appid, spec.launchOptions);
+  // Snapshot arriving while fire-and-forget setters are in flight must not emit failure warnings.
+  services.update({
+    apps: [
+      game,
+      {appid: storeAppId, display_name: spec.name, app_type: 0x40000000, launch_options: spec.launchOptions},
+    ],
+  });
+  assert.equal(await setName, true);
+  assert.equal(await setOpts, true);
+  assert.deepEqual(notices, []);
+
+  // Optional null args on AddShortcut / SetShortcutStartDir / SetShortcutIcon normalize safely.
+  const nullOptId = await Apps.AddShortcut(spec.name, spec.exe, null, null, null);
+  assert.equal(nullOptId, storeAppId);
+  assert.deepEqual(calls.at(-1), ["add_shortcut", {
+    name: spec.name,
+    exe: spec.exe,
+    start_dir: "",
+    launch_options: "",
+  }]);
+  assert.equal(await Apps.SetShortcutStartDir(appid, null), true);
+  assert.equal(await Apps.SetShortcutIcon(appid, null), true);
+  assert.equal(await Apps.RemoveShortcut(appid), true);
+  assert.deepEqual(notices, []);
+
+  // When host rejects add_shortcut, error carries safe method/reason metadata while keeping
+  // localized Chinese toast and redacting raw host error text.
+  const failing = setup(t, {strictConsent: false, language: "schinese"}, () => {
+    throw new Error("private host storage detail");
+  });
+  await assert.rejects(
+    failing.Apps.AddShortcut(spec.name, spec.exe, spec.startDir, spec.launchOptions),
+    err => {
+      assert.equal(err.message, "Steam 界面操作未完成");
+      assert.equal(err.method, "add_shortcut");
+      assert.equal(err.reason, "host_rejected");
+      assert.ok(!err.message.includes("private"));
+      return true;
+    },
+  );
+  assert.ok(failing.notices.some(n => n.type === "warning" && n.message === "SteamUI unavailable: add_shortcut"));
+  assert.ok(failing.notices.some(n => n.title === "Steam 界面操作未完成"));
+  failing.services.dispose();
 });

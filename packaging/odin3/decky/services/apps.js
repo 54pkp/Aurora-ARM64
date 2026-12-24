@@ -185,6 +185,22 @@ export function createApps(bridge, emuShortcuts) {
   const writeOk = result =>
     result === true || (!!result && typeof result === "object" && result.ok === true);
 
+  function parseAddedShortcutId(result) {
+    if (Number.isInteger(result) && appId(result)) return result;
+    if (result && typeof result === "object" && result.ok === true
+        && Number.isInteger(result.appid) && appId(result.appid)) {
+      return result.appid;
+    }
+    return undefined;
+  }
+
+  function shortcutWriteOk(appid) {
+    return result => result === true || (
+      !!result && typeof result === "object" && result.ok === true
+      && (result.appid === undefined || appId(result.appid) === appid)
+    );
+  }
+
   function fieldRead(id, key, method, validate) {
     const appid = requireId(id), revision = displayRevision, epochKey = appid + ":" + key;
     const epoch = fieldEpochs.get(epochKey);
@@ -250,7 +266,15 @@ export function createApps(bridge, emuShortcuts) {
         ? shortcutArgs(options, {allowCommand: !bridge.strictConsent})
         : string(options, true),
       shortcut: isShortcut,
-    }, writeOk).then(res => acknowledged(appid, revision, "launch_options", res, validOptions));
+    }, writeOk).then(res => {
+      // Bare boolean ack from a post-AddShortcut SetShortcutLaunchOptions carries
+      // no stale field value to seed; avoid unhandled readback-expired warnings
+      // when a library snapshot arrives while fire-and-forget setters are queued.
+      if (shortcut && res === true && bridge.live && revision !== displayRevision) {
+        return true;
+      }
+      return acknowledged(appid, revision, "launch_options", res, validOptions);
+    });
   }
 
   function runGame(gameid, args = "", client = -1, flags = 100) {
@@ -283,12 +307,16 @@ export function createApps(bridge, emuShortcuts) {
       const args = {
         name: shortcutName(name),
         exe: shortcutExe(exe),
-        start_dir: shortcutPath(startDir, {allowEmpty: true, allowTrailingSlash: true}),
-        launch_options: shortcutArgs(options, {allowCommand: !bridge.strictConsent}),
+        start_dir: shortcutPath(startDir ?? "", {allowEmpty: true, allowTrailingSlash: true}),
+        launch_options: shortcutArgs(options ?? "", {allowCommand: !bridge.strictConsent}),
       };
-      if (icon !== undefined) args.icon = shortcutIcon(icon);
-      const add = () => bridge.write("add_shortcut", args, result => Number.isInteger(result) && !!appId(result));
-      return emuShortcuts ? emuShortcuts.add(add) : add();
+      if (icon !== undefined && icon !== null) args.icon = shortcutIcon(icon);
+      const add = () => bridge.write(
+        "add_shortcut",
+        args,
+        result => parseAddedShortcutId(result) !== undefined,
+      ).then(parseAddedShortcutId);
+      return typeof emuShortcuts?.add === "function" ? emuShortcuts.add(add) : add();
     },
     UpdateShortcut(id, fields) {
       if (!fields || typeof fields !== "object" || Array.isArray(fields)) {
@@ -299,34 +327,47 @@ export function createApps(bridge, emuShortcuts) {
       if (!keys.length || keys.some(key => !allowed.has(key))) {
         throw new TypeError("Invalid shortcut update");
       }
-      const args = {appid: shortcutId(id)};
+      const appid = shortcutId(id);
+      const args = {appid};
       if (Object.hasOwn(fields, "name")) args.name = shortcutName(fields.name);
       if (Object.hasOwn(fields, "exe")) args.exe = shortcutExe(fields.exe);
       if (Object.hasOwn(fields, "start_dir")) {
-        args.start_dir = shortcutPath(fields.start_dir, {allowEmpty: true, allowTrailingSlash: true});
+        args.start_dir = shortcutPath(fields.start_dir ?? "", {allowEmpty: true, allowTrailingSlash: true});
       }
       if (Object.hasOwn(fields, "launch_options")) {
-        args.launch_options = shortcutArgs(fields.launch_options, {allowCommand: !bridge.strictConsent});
+        args.launch_options = shortcutArgs(fields.launch_options ?? "", {allowCommand: !bridge.strictConsent});
       }
-      if (Object.hasOwn(fields, "icon")) args.icon = shortcutIcon(fields.icon);
-      return bridge.write("update_shortcut", args);
+      if (Object.hasOwn(fields, "icon")) args.icon = shortcutIcon(fields.icon ?? "");
+      return bridge.write("update_shortcut", args, shortcutWriteOk(appid)).then(() => true);
     },
-    SetShortcutName: (id, name) => bridge.write("set_shortcut_name", {
-      appid: shortcutId(id), name: shortcutName(name),
-    }),
-    SetShortcutExe: (id, exe) => bridge.write("set_shortcut_exe", {
-      appid: shortcutId(id), exe: shortcutExe(exe),
-    }),
-    SetShortcutStartDir: (id, startDir) => bridge.write("set_shortcut_start_dir", {
-      appid: shortcutId(id), start_dir: shortcutPath(startDir, {allowEmpty: true, allowTrailingSlash: true}),
-    }),
-    SetShortcutIcon: (id, icon) => bridge.write("set_shortcut_icon", {
-      appid: shortcutId(id), icon: shortcutIcon(icon),
-    }),
+    SetShortcutName(id, name) {
+      const appid = shortcutId(id);
+      return bridge.write("set_shortcut_name", {
+        appid, name: shortcutName(name),
+      }, shortcutWriteOk(appid)).then(() => true);
+    },
+    SetShortcutExe(id, exe) {
+      const appid = shortcutId(id);
+      return bridge.write("set_shortcut_exe", {
+        appid, exe: shortcutExe(exe),
+      }, shortcutWriteOk(appid)).then(() => true);
+    },
+    SetShortcutStartDir(id, startDir) {
+      const appid = shortcutId(id);
+      return bridge.write("set_shortcut_start_dir", {
+        appid, start_dir: shortcutPath(startDir ?? "", {allowEmpty: true, allowTrailingSlash: true}),
+      }, shortcutWriteOk(appid)).then(() => true);
+    },
+    SetShortcutIcon(id, icon) {
+      const appid = shortcutId(id);
+      return bridge.write("set_shortcut_icon", {
+        appid, icon: shortcutIcon(icon ?? ""),
+      }, shortcutWriteOk(appid)).then(() => true);
+    },
     RemoveShortcut(id) {
       const appid = shortcutId(id);
-      const remove = () => bridge.write("remove_shortcut", {appid});
-      return emuShortcuts ? emuShortcuts.remove(appid, remove) : remove();
+      const remove = () => bridge.write("remove_shortcut", {appid}, shortcutWriteOk(appid)).then(() => true);
+      return typeof emuShortcuts?.remove === "function" ? emuShortcuts.remove(appid, remove) : remove();
     },
     ListPluginShortcuts: () => readShortcuts("list_plugin_shortcuts"),
     ReloadPluginShortcuts() {
@@ -443,7 +484,7 @@ export function createApps(bridge, emuShortcuts) {
       }
     },
     reset() {
-      emuShortcuts?.dispose();
+      if (typeof emuShortcuts?.dispose === "function") emuShortcuts.dispose();
       for (const group of listeners.values()) group.clear();
       listeners.clear();
       gameActionStart.clear();
