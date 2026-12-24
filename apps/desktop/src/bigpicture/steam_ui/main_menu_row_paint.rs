@@ -104,26 +104,26 @@ fn paint_steam_main_menu_icon(
                 m.colored_vertex(pt(x, y), fg);
                 idx
             };
-            // Roof triangle: apex (10.0, 1.9), eaves (2.2, 8.6) & (17.8, 8.6)
-            let apex = v(&mut mesh, 10.0, 1.9);
-            let eave_l = v(&mut mesh, 2.2, 8.6);
-            let eave_r = v(&mut mesh, 17.8, 8.6);
+            // Roof triangle: apex (10.0, 1.72), eaves (2.10, 8.55) & (17.90, 8.55)
+            let apex = v(&mut mesh, 10.0, 1.72);
+            let eave_l = v(&mut mesh, 2.10, 8.55);
+            let eave_r = v(&mut mesh, 17.90, 8.55);
             mesh.add_triangle(apex, eave_r, eave_l);
-            // Upper fascia above doorway: y = 8.6..12.25
-            let mid_l = v(&mut mesh, 2.2, 12.25);
-            let door_tl = v(&mut mesh, 7.75, 12.25);
-            let door_tr = v(&mut mesh, 12.25, 12.25);
-            let mid_r = v(&mut mesh, 17.8, 12.25);
+            // Upper fascia above doorway: y = 8.55..12.20
+            let mid_l = v(&mut mesh, 2.10, 12.20);
+            let door_tl = v(&mut mesh, 7.65, 12.20);
+            let door_tr = v(&mut mesh, 12.35, 12.20);
+            let mid_r = v(&mut mesh, 17.90, 12.20);
             mesh.add_triangle(eave_l, eave_r, mid_r);
             mesh.add_triangle(eave_l, mid_r, mid_l);
-            // Left leg: x = 2.2..7.75, y = 12.25..17.75
-            let bot_l = v(&mut mesh, 2.2, 17.75);
-            let door_bl = v(&mut mesh, 7.75, 17.75);
+            // Left leg: x = 2.10..7.65, y = 12.20..17.95
+            let bot_l = v(&mut mesh, 2.10, 17.95);
+            let door_bl = v(&mut mesh, 7.65, 17.95);
             mesh.add_triangle(mid_l, door_tl, door_bl);
             mesh.add_triangle(mid_l, door_bl, bot_l);
-            // Right leg: x = 12.25..17.8, y = 12.25..17.75
-            let door_br = v(&mut mesh, 12.25, 17.75);
-            let bot_r = v(&mut mesh, 17.8, 17.75);
+            // Right leg: x = 12.35..17.90, y = 12.20..17.95
+            let door_br = v(&mut mesh, 12.35, 17.95);
+            let bot_r = v(&mut mesh, 17.90, 17.95);
             mesh.add_triangle(door_tr, mid_r, bot_r);
             mesh.add_triangle(door_tr, bot_r, door_br);
             p.add(Shape::mesh(mesh));
@@ -143,9 +143,9 @@ fn paint_steam_main_menu_icon(
             p.add(Shape::convex_polygon(
                 vec![
                     pt(2.15, 2.15),
-                    pt(10.30, 2.15),
-                    pt(18.15, 10.00),
-                    pt(10.15, 18.00),
+                    pt(10.35, 2.15),
+                    pt(18.35, 10.15),
+                    pt(10.25, 18.25),
                     pt(2.15, 10.15),
                 ],
                 fg,
@@ -181,32 +181,33 @@ fn paint_steam_main_menu_icon(
             true
         }
         icons::IMAGE => {
-            // Solid full-width 4:3 landscape frame (y=3.20..17.95u) with mountain & sun cutouts.
-            p.rect_filled(r(0.15, 3.20, 19.85, 17.95), CornerRadius::ZERO, fg);
+            // Solid full-width 4:3 landscape frame centered vertically (y=2.75..17.65u)
+            // with mountain & sun cutouts calibrated to SteamOS Media glyph.
+            p.rect_filled(r(0.15, 2.75, 19.85, 17.65), CornerRadius::ZERO, fg);
             p.add(Shape::convex_polygon(
-                vec![pt(2.60, 15.30), pt(7.65, 9.35), pt(12.60, 15.30)],
+                vec![pt(2.55, 15.30), pt(7.65, 9.25), pt(12.65, 15.30)],
                 cutout_bg,
                 Stroke::NONE,
             ));
             p.add(Shape::convex_polygon(
-                vec![pt(10.00, 15.30), pt(13.35, 11.50), pt(16.70, 15.30)],
+                vec![pt(9.95, 15.30), pt(13.35, 11.45), pt(16.75, 15.30)],
                 cutout_bg,
                 Stroke::NONE,
             ));
-            p.circle_filled(pt(14.30, 7.40), 1.55 * u, cutout_bg);
+            p.circle_filled(pt(14.35, 7.15), 1.55 * u, cutout_bg);
             true
         }
         icons::DOWNLOAD => {
             // Crisp downward arrow (2.1u stem + 45-degree V chevron) above U-shaped tray.
-            p.rect_filled(r(8.95, 1.35, 11.05, 10.60), CornerRadius::ZERO, fg);
+            p.rect_filled(r(8.95, 1.15, 11.05, 10.45), CornerRadius::ZERO, fg);
             let sw = (2.00 * u).max(1.4);
             p.add(Shape::line(
-                vec![pt(6.00, 6.20), pt(10.00, 10.40), pt(14.00, 6.20)],
+                vec![pt(6.00, 6.10), pt(10.00, 10.30), pt(14.00, 6.10)],
                 Stroke::new(sw, fg),
             ));
-            p.rect_filled(r(1.15, 15.30, 18.85, 17.75), CornerRadius::ZERO, fg);
-            p.rect_filled(r(1.15, 13.05, 3.75, 15.30), CornerRadius::ZERO, fg);
-            p.rect_filled(r(16.25, 13.05, 18.85, 15.30), CornerRadius::ZERO, fg);
+            p.rect_filled(r(1.15, 15.20, 18.85, 17.70), CornerRadius::ZERO, fg);
+            p.rect_filled(r(1.15, 12.90, 3.75, 15.20), CornerRadius::ZERO, fg);
+            p.rect_filled(r(16.25, 12.90, 18.85, 15.20), CornerRadius::ZERO, fg);
             true
         }
         icons::GEAR => {
@@ -252,9 +253,9 @@ fn paint_steam_main_menu_icon(
             true
         }
         icons::POWER => {
-            // Crisp open circular arc (2.15u stroke, 7.15u radius) + top vertical stem.
-            let c = pt(10.0, 10.35);
-            let rad = 7.15 * u;
+            // Crisp open circular arc (2.15u stroke, 7.25u radius) + top vertical stem.
+            let c = pt(10.0, 10.05);
+            let rad = 7.25 * u;
             let sw = (2.15 * u).max(1.4);
             let start = -59.0_f32.to_radians();
             let end = 239.0_f32.to_radians();
@@ -266,7 +267,7 @@ fn paint_steam_main_menu_icon(
                 })
                 .collect();
             p.add(Shape::line(arc, Stroke::new(sw, fg)));
-            p.rect_filled(r(8.90, 0.65, 11.10, 8.20), CornerRadius::ZERO, fg);
+            p.rect_filled(r(8.90, 0.45, 11.10, 8.05), CornerRadius::ZERO, fg);
             true
         }
         _ => false,
@@ -349,11 +350,7 @@ pub(super) fn paint_main_menu_row_face(
         p.rect_filled(rect, focus_radius, bg);
     }
 
-    let optical_cy = if matches!(pane, MenuPane::Root) {
-        rect.center().y + 0.65 * s
-    } else {
-        rect.center().y
-    };
+    let optical_cy = rect.center().y;
 
     // Active top-level route indicator (`.ActiveDot`: [-6, 200, 11, 26.5] with
     // `border-radius: 6px`, clipped at `x >= rect.left()` -> full semicircular right cap
@@ -453,7 +450,7 @@ pub(super) fn paint_main_menu_row_face(
     let label_cy = if matches!(pane, MenuPane::Root) {
         // Compensate for egui's font line-box descent bias at 1.0x vs 1.1x scale so
         // both idle and focused CJK/Latin visual ink centers sit on the exact row axis.
-        cy - (1.0 - 0.50 * focus_t) * s
+        cy - (1.65 - 1.15 * focus_t) * s
     } else {
         cy
     };
@@ -569,6 +566,7 @@ mod dark_tint_tests {
                 && (r.rect.width() - 11.0).abs() < 0.01
                 && (r.rect.right() - (row.left() + 5.0)).abs() < 0.01
                 && (r.rect.height() - 26.5).abs() < 0.01
+                && (r.rect.center().y - row.center().y).abs() < 0.01
                 && r.corner_radius == CornerRadius::same(6)
                 && (s.clip_rect.left() - row.left()).abs() < 0.01)));
         assert!(active_out.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(_))));

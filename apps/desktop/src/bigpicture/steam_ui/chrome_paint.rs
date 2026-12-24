@@ -549,8 +549,14 @@ fn home_top_marks(bar: Rect, css: f32, available_right: f32) -> Option<HomeTopMa
 
 fn paint_home_top_search(p: &Painter, marks: HomeTopMarks) {
     let s = marks.css;
-    paint_home_search_mark(p, marks.search.center() - vec2(s, s),
-        5.4 * s, 2.3 * s, 4.0 * s, 7.2 * s);
+    paint_home_search_mark(
+        p,
+        marks.search.center() - vec2(0.8 * s, 0.45 * s),
+        4.75 * s,
+        2.45 * s,
+        3.55 * s,
+        6.95 * s,
+    );
 }
 
 fn paint_solid_top_gear(p: &Painter, center: Pos2, css: f32, ink: Color32) {
@@ -647,11 +653,11 @@ fn paint_top_bar_with_home_marks(
     let native_status = appearance.native_ink(opaque);
     let odin_home = odin == Some(PageChrome::Home) && native_status;
 
-    // 1. Dynamic backdrop: SteamOS Left Menu dark scrim `rgba(0,0,0,0.88)` (matching
+    // 1. Dynamic backdrop: SteamOS Left Menu dark scrim `rgba(0,0,0,0.886)` (matching
     //    `home.steam-menu.home.png` composite of blurred 0.70 dim + 0.50 header),
     //    solid `#000000` when opaque (QAM / modal / HC), else scroll-faded `rgba(0,0,0,0.5)`.
     if appearance.launcher_main_menu {
-        p.rect_filled(layout.bar_rect, CornerRadius::ZERO, Color32::from_black_alpha(224));
+        p.rect_filled(layout.bar_rect, CornerRadius::ZERO, Color32::from_black_alpha(226));
     } else if opaque {
         p.rect_filled(layout.bar_rect, CornerRadius::ZERO, SpPalette::FOOTER_QAM_BG);
     } else {
@@ -838,8 +844,14 @@ fn paint_search_bar(
         // when focus remains on the game grid; it still opens Aurora's real
         // Search page and advertises only the query it supports.
         let clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
-        paint_home_search_mark(&clipped, pos2(rect.left() + 23.0 * s, cy - 0.8 * s),
-            5.2 * s, 2.2 * s, 3.8 * s, 7.0 * s);
+        paint_home_search_mark(
+            &clipped,
+            pos2(rect.left() + 22.8 * s, cy - 0.55 * s),
+            4.75 * s,
+            2.45 * s,
+            3.55 * s,
+            7.05 * s,
+        );
         let x = rect.left() + 40.0 * s;
         if rect.right() > x + 1.0 {
             paint::line(
@@ -953,21 +965,21 @@ fn paint_bell_cell(
             vec![
                 pt(-0.66, 0.12),
                 pt(0.66, 0.12),
-                pt(0.84, 0.36),
-                pt(0.99, 0.56),
-                pt(-0.99, 0.56),
-                pt(-0.84, 0.36),
+                pt(0.82, 0.36),
+                pt(0.95, 0.56),
+                pt(-0.95, 0.56),
+                pt(-0.82, 0.36),
             ],
             fg,
             Stroke::NONE,
         ));
         p.add(egui::Shape::convex_polygon(
             vec![
-                pt(-0.35, 0.80),
-                pt(0.35, 0.80),
-                pt(0.24, 0.99),
-                pt(0.0, 1.08),
-                pt(-0.24, 0.99),
+                pt(-0.35, 0.84),
+                pt(0.35, 0.84),
+                pt(0.24, 1.02),
+                pt(0.0, 1.11),
+                pt(-0.24, 1.02),
             ],
             fg,
             Stroke::NONE,
@@ -1065,16 +1077,16 @@ fn paint_odin_wifi_icon(p: &Painter, rect: Rect, strength: Option<u8>, s: f32) {
     // flush bottom-left quarter-circle wedge + 3 concentric 90° arcs. Keep the
     // disconnect slash on Some(0) and never infer connectivity from the skin.
     let span = (15.0 * s).min(rect.width().min(rect.height()) * 0.84);
-    let corner = rect.center() + vec2(-span * 0.48, span * 0.48);
+    let corner = rect.center() + vec2(-span * 0.49, span * 0.53);
     let known_strength = strength.map_or(0, |level| level.min(4));
     let ink = |level| if level <= known_strength {
         SpPalette::HIGH_EMPHASIS
     } else {
         SpPalette::GREYNEUTRAL_11.gamma_multiply(0.35)
     };
-    let sw = (2.05 * s).clamp(1.2, 3.3);
+    let sw = (2.10 * s).clamp(1.2, 3.3);
     // Level 1: solid 90° quarter-circle wedge flush with the bottom-left corner.
-    let wedge_r = (span * 0.24).max(1.5);
+    let wedge_r = (span * 0.255).max(1.5);
     let mut wedge = egui::Mesh::default();
     let wedge_color = ink(1);
     wedge.colored_vertex(corner, wedge_color);
@@ -1088,7 +1100,7 @@ fn paint_odin_wifi_icon(p: &Painter, rect: Rect, strength: Option<u8>, s: f32) {
         wedge.add_triangle(0, i + 1, i + 2);
     }
     p.add(egui::Shape::mesh(wedge));
-    for (level, frac) in [(2_u8, 0.44_f32), (3_u8, 0.67_f32), (4_u8, 0.90_f32)] {
+    for (level, frac) in [(2_u8, 0.435_f32), (3_u8, 0.695_f32), (4_u8, 0.955_f32)] {
         let radius = span * frac;
         let points = (0..=8).map(|i| {
             let angle = -std::f32::consts::FRAC_PI_2
@@ -1123,7 +1135,7 @@ fn paint_battery_indicator(p: &Painter, rect: Rect, percent: u8, charging: bool,
     let u = s.min(rect.width() / 28.0).min(rect.height() / 16.5);
     if u <= 0.0 { return; }
     let center = rect.center();
-    let body = Rect::from_center_size(center - vec2(1.25 * u, 0.0), vec2(24.0, 14.8) * u);
+    let body = Rect::from_center_size(center - vec2(1.40 * u, 0.0), vec2(23.7, 14.8) * u);
     let outline = if charging || pct > 20 {
         SpPalette::HIGH_EMPHASIS
     } else {
@@ -1309,10 +1321,10 @@ fn launcher_main_menu_uses_modern_status_cluster_zero_wattage_and_dynamic_glyphs
         paint_top_bar_with_home_marks(ui.painter(), &layout, &state, mode, None);
     });
     out.textures_delta.clear();
-    // SteamOS Left Menu dark translucent top scrim (rgba(0,0,0,0.88), matching golden)
+    // SteamOS Left Menu dark translucent top scrim (rgba(0,0,0,0.886), matching golden)
     // and unified ~59px launcher footer height.
     assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
-        if r.rect == layout.bar_rect && r.fill == Color32::from_black_alpha(224))));
+        if r.rect == layout.bar_rect && r.fill == Color32::from_black_alpha(226))));
     assert!((standard_launcher_footer_height(screen, scale) - 58.93).abs() < 0.05);
     // Fan Wi-Fi (3 nested 9-point sector arcs), NOT legacy 4 vertical bars.
     assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
@@ -1953,5 +1965,93 @@ mod chrome_footer_material_tests {
             egui::Shape::Path(path) if !path.closed && path.points.len() == 9
                 && path.points.iter().all(|pt| layout.wifi_rect.contains(*pt))
         )).count(), 3);
+    }
+
+    #[test]
+    fn w92_b5_decky_subpage_and_file_picker_appearance_keeps_modern_chrome_no_wattage() {
+        // Shared painter contract for QAM Decky plugin subpages & native file pickers:
+        // ChromeAppearance::ordinary_launcher_qam() must emit fan Wi-Fi, solid bell,
+        // bright white clock, green charging lightning battery (ZERO wattage), and
+        // dynamic bottom-left Menu prompt switching across controller families.
+        let mode = ChromeAppearance::ordinary_launcher_qam();
+        assert!(mode.native() && mode.native_ink(true) && mode.native_ink(false));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let scale = steam_launcher_css_scale(screen, 1.7665, 1.0);
+        let layout = compute_top_bar_layout(screen, scale, false, false, false, true, mode);
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        for family in [w::font_medium(16.0).family, w::font_bold(12.0).family] {
+            fonts.families.entry(family).or_insert_with(|| fallback.clone());
+        }
+        ctx.set_fonts(fonts);
+
+        let state = TopBarState {
+            bg_opacity: 1.0,
+            opaque: true,
+            page_title: None,
+            search_focused: false,
+            home_edge_search: false,
+            search_placeholder: "",
+            download_summary: None,
+            download_focused: false,
+            unread_notifications: 1,
+            bell_focused: false,
+            is_recording: false,
+            bluetooth_active: false,
+            wifi_strength: Some(4),
+            battery_percent: Some(88),
+            battery_charging: true,
+            clock_text: "02:35",
+            avatar_initials: "A",
+            presence: UserPresence::Online,
+            avatar_focused: false,
+            skip_avatar_fill: false,
+        };
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_top_bar_with_home_marks(ui.painter(), &layout, &state, mode, None);
+        });
+        out.textures_delta.clear();
+
+        // Fan Wi-Fi (10-vertex wedge mesh + 3 concentric 9-point arcs), NOT legacy 4 bars.
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m)
+            if m.vertices.len() == 10 && m.vertices.iter().all(|v| layout.wifi_rect.contains(v.pos)))));
+        assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Path(path)
+            if !path.closed && path.points.len() == 9
+                && path.points.iter().all(|pt| layout.wifi_rect.contains(*pt)))).count(), 3);
+        // Solid SteamOS bell (no hollow Phosphor BELL glyph fallback).
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(path)
+            if path.closed && path.fill == SpPalette::HIGH_EMPHASIS
+                && path.points.iter().all(|pt| layout.bell_rect.contains(*pt)))));
+        assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.job.text == icons::BELL)));
+        // Green charging battery + white lightning bolt, ZERO wattage or % text.
+        let bat = layout.battery_rect.unwrap();
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.fill == SpPalette::PLAY_GREEN && bat.contains_rect(r.rect))));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m)
+            if m.vertices.len() == 6 && m.vertices.iter().all(|v| bat.contains(v.pos)))));
+        assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.job.text.contains('W') || t.galley.job.text.contains('%'))));
+        // Bright white un-elided clock.
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.job.text == "02:35" && !t.galley.elided)));
+
+        // Dynamic bottom-left Menu glyph switching (NEVER hardcode STEAM pill).
+        for (family, expected) in [
+            (GlyphFamily::SteamDeck, SteamGlyph::Steam),
+            (GlyphFamily::Xbox, SteamGlyph::XboxGuide),
+            (GlyphFamily::PlayStation, SteamGlyph::Steam),
+            (GlyphFamily::Nintendo, SteamGlyph::Steam),
+            (GlyphFamily::Keyboard, SteamGlyph::KeyCap("Home")),
+        ] {
+            let menu = if family == GlyphFamily::Keyboard {
+                SteamGlyph::KeyCap("Home")
+            } else {
+                SteamGlyph::Steam
+            };
+            assert_eq!(footer_glyph(menu, family, mode, false), expected);
+        }
     }
 }

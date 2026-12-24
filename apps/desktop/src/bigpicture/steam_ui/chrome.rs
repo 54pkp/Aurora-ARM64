@@ -410,6 +410,7 @@ fn chrome_high_contrast(bp: &mut BigPicture, ui: &Ui, steam_skin: bool) -> bool 
     let launcher_chrome = steam_skin && !bp.in_game()
         && (use_home_chrome(bp, false)
             || launcher_qam_chrome(bp, ui, steam_skin, false)
+            || launcher_file_picker_chrome(bp, ui, steam_skin, false)
             || launcher_main_menu_chrome(bp, ui, steam_skin, false)
             || (matches!(PageChrome::route(&page), Some(PageChrome::Library | PageChrome::Settings | PageChrome::Community))
                 && bp.menu.is_none() && bp.quick_access.is_none()
@@ -422,18 +423,60 @@ fn chrome_high_contrast(bp: &mut BigPicture, ui: &Ui, steam_skin: bool) -> bool 
     })
 }
 
-// Only the ordinary launcher QAM has the application's covered top bar
-// beneath the drawer. Protected/modal/game-layer surfaces keep the old policy.
+/// Visual-only SteamOS unified chrome gate for the launcher Quick Access Menu
+/// (including Decky plugin subpages, Decky native file/folder pickers, return
+/// protection frames, preset previews, and slide-out transitions) so the top
+/// and bottom bars never degrade to legacy 4-bar grey Wi-Fi / hollow outline
+/// bell or drop the bottom-left dynamic controller Menu prompt.
+/// Protected lock/PIN/OSK/in-game/high-contrast/AuroraDefault routes stay unchanged.
 fn launcher_qam_chrome(bp: &BigPicture, ui: &Ui, steam_skin: bool, high_contrast: bool) -> bool {
     steam_skin && !high_contrast && !bp.in_game()
         && ui.ctx().viewport_id() == egui::ViewportId::ROOT
-        && PageChrome::route(&bp.page()).is_some()
-        && bp.quick_access.as_ref().is_some_and(quick_access::QuickAccess::ordinary_launcher_chrome)
+        && bp.quick_access.is_some()
         && bp.menu.is_none() && bp.library_filter_drawer.is_none() && bp.game_gear_menu.is_none()
         && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
         && !bp.pin_modal_open() && !bp.is_lock_screen_active()
         && !bp.osk_open() && !bp.launch_dialog && !bp.guide_chord_sheet
-        && bp.shortcut_picker.is_none() && !super::super::settings::settings_dropdown_visible(bp)
+        && !super::super::settings::settings_dropdown_visible(bp)
+}
+
+#[inline]
+fn launcher_file_picker_chrome_eligible(
+    steam_skin: bool,
+    high_contrast: bool,
+    in_game: bool,
+    root_viewport: bool,
+    picker_open: bool,
+    other_overlay_or_modal: bool,
+) -> bool {
+    steam_skin && !high_contrast && !in_game && root_viewport && picker_open && !other_overlay_or_modal
+}
+
+/// Visual-only SteamOS unified chrome gate for the launcher shortcut / cover /
+/// create-program file picker (`bp.shortcut_picker.is_some()`), keeping modern
+/// fan Wi-Fi, solid bell, bright white clock, green charging lightning battery
+/// (zero wattage), and dynamic bottom-left controller Menu prompt.
+fn launcher_file_picker_chrome(bp: &BigPicture, ui: &Ui, steam_skin: bool, high_contrast: bool) -> bool {
+    let blocked = bp.quick_access.is_some()
+        || bp.menu.is_some()
+        || bp.library_filter_drawer.is_some()
+        || bp.game_gear_menu.is_some()
+        || bp.cloud_conflict.is_open()
+        || bp.activate_product.is_open()
+        || bp.pin_modal_open()
+        || bp.is_lock_screen_active()
+        || bp.osk_open()
+        || bp.launch_dialog
+        || bp.guide_chord_sheet
+        || super::super::settings::settings_dropdown_visible(bp);
+    launcher_file_picker_chrome_eligible(
+        steam_skin,
+        high_contrast,
+        bp.in_game(),
+        ui.ctx().viewport_id() == egui::ViewportId::ROOT,
+        bp.shortcut_picker.is_some(),
+        blocked,
+    )
 }
 
 /// Ordinary launcher Left Steam Main Menu shares the modern SteamOS top/bottom
@@ -547,6 +590,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         || bp.game_gear_menu.is_some();
     let route_page = bp.page();
     let native_qam = launcher_qam_chrome(bp, ui, steam_skin, high_contrast);
+    let native_picker = launcher_file_picker_chrome(bp, ui, steam_skin, high_contrast);
     let native_main_menu = launcher_main_menu_chrome(bp, ui, steam_skin, high_contrast);
     let native_drawer = native_qam || native_main_menu;
     let sort_chrome = matches!(route_page, Page::Tab(Tab::Library))
@@ -566,7 +610,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         is_recording,
         bt_active,
         battery_percent.is_some(),
-        drawer_chrome_appearance(native_qam, native_main_menu, odin),
+        drawer_chrome_appearance(native_qam || native_picker, native_main_menu, odin),
     );
 
     layout.search_rect = home_search_area(layout.bar_rect, layout.search_rect, home_edge_search);
@@ -667,6 +711,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let page = bp.page();
     let high_contrast = chrome_high_contrast(bp, ui, steam_skin);
     let native_qam = native_qam && launcher_qam_chrome(bp, ui, steam_skin, high_contrast);
+    let native_picker = native_picker && launcher_file_picker_chrome(bp, ui, steam_skin, high_contrast);
     let native_main_menu = native_main_menu && launcher_main_menu_chrome(bp, ui, steam_skin, high_contrast);
     let native_drawer = native_qam || native_main_menu;
     let raw_bg_opacity = if focus_in_bar {
@@ -684,7 +729,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let uncovered_settings = odin == Some(PageChrome::Settings) && !opaque && !focus_in_bar;
     let bg_opacity = if uncovered_settings { 0.0 } else { raw_bg_opacity };
 
-    let appearance = drawer_chrome_appearance(native_qam, native_main_menu, odin);
+    let appearance = drawer_chrome_appearance(native_qam || native_picker, native_main_menu, odin);
     let unread = f.app.state.notification_badge();
 
     // A Steam login (including Ethernet) tells us nothing about the radio.
@@ -758,9 +803,10 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         // input or transition opacity; timings/identity/radio data stay live.
         paint_layout.search_rect = Rect::NOTHING;
         restore_covered_status_ink(ui);
-    } else if native_drawer {
-        // Left Menu & QAM top-bar icons paint above the dim/blur overlay at full
-        // brightness (luma=255), undoing only bar_ui's disabled alpha factor.
+    } else if native_drawer || native_picker {
+        // Left Menu, QAM (including Decky subpages & file pickers), and launcher
+        // file-picker top-bar icons paint at full brightness (luma=255), undoing
+        // only bar_ui's disabled alpha factor without altering input gating.
         restore_covered_status_ink(ui);
     }
     let p = ui.painter().clone();
@@ -974,11 +1020,13 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
     let steam_skin = bp.is_steam_skin();
     let high_contrast = chrome_high_contrast(bp, ui, steam_skin);
     if (launcher_qam_chrome(bp, ui, steam_skin, high_contrast)
+        || launcher_file_picker_chrome(bp, ui, steam_skin, high_contrast)
         || launcher_main_menu_chrome(bp, ui, steam_skin, high_contrast))
         && !hints.iter().any(|(p, _)| *p == Press::Guide)
     {
-        // Both QAM and Left Menu input hosts route Guide (toggle/close menu).
-        // Expose the dynamic controller Menu prompt without hardcoding a STEAM pill.
+        // QAM (including Decky plugin subpages & file pickers), file pickers,
+        // and Left Menu expose the dynamic bottom-left controller Menu prompt
+        // without ever hardcoding a STEAM pill.
         hints.insert(0, (Press::Guide, t!("Menu").into()));
     }
 
@@ -1102,6 +1150,7 @@ pub(crate) fn draw_footer_items(
         || (matches!(page, Page::Settings) && odin != Some(PageChrome::Settings));
     let p = ui.painter().with_clip_rect(screen);
     let native_qam = launcher_qam_chrome(bp, ui, steam_skin, high_contrast);
+    let native_picker = launcher_file_picker_chrome(bp, ui, steam_skin, high_contrast);
     let native_main_menu = launcher_main_menu_chrome(bp, ui, steam_skin, high_contrast);
     let home = use_home_chrome(bp, high_contrast);
     if odin == Some(PageChrome::Settings) && !opaque {
@@ -1125,7 +1174,7 @@ pub(crate) fn draw_footer_items(
     let library_material = (odin == Some(PageChrome::Library) && !opaque
         && bp.steam_library_tab == super::library::LibraryTab::Installed && !bp.library_search_open)
         .then_some(super::library_backplate_paint::paint_live_library_footer_glass as fn(&Painter, Rect));
-    let hit_rects = if native_qam || native_main_menu {
+    let hit_rects = if native_qam || native_picker || native_main_menu {
         // Translucent rgba(0,0,0,0.50) footer composite over the live drawer/backdrop
         // (solid #000000 only in high-contrast), preserving dynamic controller glyphs.
         paint_footer_chrome_with_material(
@@ -1136,7 +1185,7 @@ pub(crate) fn draw_footer_items(
             footer_s,
             high_contrast,
             false,
-            drawer_chrome_appearance(native_qam, native_main_menu, odin),
+            drawer_chrome_appearance(native_qam || native_picker, native_main_menu, odin),
             None,
         )
     } else if home || odin.is_some() {
@@ -2449,11 +2498,207 @@ mod tests {
         }
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             assert!(!launcher_qam_chrome(&bp, ui, false, false));
+            assert!(!launcher_file_picker_chrome(&bp, ui, false, false));
             assert!(!launcher_main_menu_chrome(&bp, ui, false, false));
             assert!(standard_launcher_chrome_scale(&mut bp, ui, screen, 1.5, false, false).is_none());
             assert!(home_footer_art_band(&mut bp, ui, 1.5).is_none());
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w92_b5_decky_subpage_and_file_picker_keep_modern_steamos_chrome_no_wattage() {
+        use crate::bigpicture::{
+            quick_access::{QuickAccess, Section},
+            steam_skin_switch::ActiveSkin,
+        };
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+
+        // Simulate QAM states where `QuickAccess::ordinary_launcher_chrome()` returns false
+        // (Decky plugin subpages, Decky native file picker, return-frame protection, closing).
+        let mut qa = QuickAccess::new(1.0, Section::System);
+        #[cfg(target_os = "linux")]
+        {
+            qa.section = Section::Decky;
+        }
+        qa.close(2.0);
+        assert!(
+            !qa.ordinary_launcher_chrome(),
+            "test fixture must exercise the ordinary_launcher_chrome() == false regression path"
+        );
+        bp.quick_access = Some(qa);
+
+        let scale = steam_launcher_css_scale(screen, 1.7665, 1.0);
+        let mut restored_opacity = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert!(
+                launcher_qam_chrome(&bp, ui, true, false),
+                "QAM Decky subpage / native file picker must retain modern SteamOS chrome"
+            );
+            assert!(
+                !launcher_qam_chrome(&bp, ui, false, false),
+                "AuroraDefault must never claim SteamOS QAM chrome"
+            );
+            assert!(
+                !launcher_qam_chrome(&bp, ui, true, true),
+                "high-contrast must stay on the protected chrome path"
+            );
+
+            // Simulate `bar_ui.disable()` from `mod.rs::frame` when overlay covers background.
+            let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
+            bar_ui.disable();
+            restore_covered_status_ink(&mut bar_ui);
+            restored_opacity = bar_ui.opacity();
+            assert!(!bar_ui.is_enabled(), "restoring ink must not re-enable covered input");
+
+            let appearance = drawer_chrome_appearance(true, false, None);
+            let layout = compute_top_bar_layout(screen, scale, false, false, false, true, appearance);
+            let state = TopBarState {
+                bg_opacity: 1.0,
+                opaque: true,
+                page_title: None,
+                search_focused: false,
+                home_edge_search: false,
+                search_placeholder: "",
+                download_summary: None,
+                download_focused: false,
+                unread_notifications: 1,
+                bell_focused: false,
+                is_recording: false,
+                bluetooth_active: false,
+                wifi_strength: Some(4),
+                battery_percent: Some(92),
+                battery_charging: true,
+                clock_text: "2:35 AM",
+                avatar_initials: "A",
+                presence: UserPresence::Online,
+                avatar_focused: false,
+                skip_avatar_fill: false,
+            };
+            paint_top_bar_with_home_marks(bar_ui.painter(), &layout, &state, appearance, None);
+        });
+        out.textures_delta.clear();
+        assert!((restored_opacity - 1.0).abs() < 0.001, "covered status ink must restore to full brightness");
+
+        let shapes = collect_shapes(&out.shapes);
+        let appearance = drawer_chrome_appearance(true, false, None);
+        let layout = compute_top_bar_layout(screen, scale, false, false, false, true, appearance);
+        // 1. Quarter-circle fan Wi-Fi (10-vertex wedge mesh + 3 concentric 9-point arcs), NOT 4 vertical bars.
+        assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Mesh(m)
+            if m.vertices.len() == 10 && m.vertices.iter().all(|v| layout.wifi_rect.contains(v.pos)))));
+        assert_eq!(shapes.iter().filter(|s| matches!(s, egui::Shape::Path(path)
+            if !path.closed && path.points.len() == 9
+                && path.points.iter().all(|pt| layout.wifi_rect.contains(*pt)))).count(), 3);
+        // 2. Solid SteamOS bell silhouette (zero hollow Phosphor BELL text fallback).
+        assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Path(path)
+            if path.closed && path.fill == SpPalette::HIGH_EMPHASIS
+                && path.points.iter().all(|pt| layout.bell_rect.contains(*pt)))));
+        assert!(!shapes.iter().any(|s| matches!(s, egui::Shape::Text(t)
+            if t.galley.job.text == icons::BELL)));
+        // 3. Green charging battery fill + 6-vertex white lightning bolt, ZERO wattage or % text.
+        let bat = layout.battery_rect.unwrap();
+        assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r)
+            if r.fill == SpPalette::PLAY_GREEN && bat.contains_rect(r.rect))));
+        assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Mesh(m)
+            if m.vertices.len() == 6 && m.vertices.iter().all(|v| bat.contains(v.pos)))));
+        assert!(!shapes.iter().any(|s| matches!(s, egui::Shape::Text(t)
+            if t.galley.job.text.contains('W') || t.galley.job.text.contains('%'))));
+        // 4. Full-brightness white clock un-elided.
+        assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Text(t)
+            if t.galley.job.text == "2:35 AM" && !t.galley.elided)));
+    }
+
+    #[test]
+    fn w92_b5_shortcut_file_picker_chrome_preserves_dynamic_controller_menu_prompt() {
+        // Pure file-picker eligibility gate: active on SteamGameMode root launcher,
+        // rejected on AuroraDefault, high-contrast, in-game, non-root, or modal conflict.
+        assert!(launcher_file_picker_chrome_eligible(true, false, false, true, true, false));
+        assert!(!launcher_file_picker_chrome_eligible(false, false, false, true, true, false));
+        assert!(!launcher_file_picker_chrome_eligible(true, true, false, true, true, false));
+        assert!(!launcher_file_picker_chrome_eligible(true, false, true, true, true, false));
+        assert!(!launcher_file_picker_chrome_eligible(true, false, false, false, true, false));
+        assert!(!launcher_file_picker_chrome_eligible(true, false, false, true, false, false));
+        assert!(!launcher_file_picker_chrome_eligible(true, false, false, true, true, true));
+
+        // Verify unified footer renders dynamic bottom-left Menu prompt across all controller
+        // families (NEVER hardcoding a STEAM pill on Xbox / PlayStation / Nintendo / Keyboard).
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let scale = steam_launcher_css_scale(screen, 1.7665, 1.0);
+        let bar_h = standard_launcher_footer_height(screen, scale);
+        let bar = Rect::from_min_max(pos2(0.0, screen.bottom() - bar_h), screen.max);
+        let appearance = drawer_chrome_appearance(true, false, None);
+
+        for (family, expected_menu_text) in [
+            (GlyphFamily::SteamDeck, Some("STEAM")),
+            (GlyphFamily::Xbox, None),
+            (GlyphFamily::PlayStation, Some("PS")),
+            (GlyphFamily::Nintendo, Some("HOME")),
+            (GlyphFamily::Keyboard, Some("Home")),
+        ] {
+            let menu_glyph = SteamGlyph::from_press(Press::Guide, family);
+            let prompts = [
+                FooterPrompt {
+                    glyph: menu_glyph,
+                    label: "Menu",
+                    align_left: true,
+                    flashed: false,
+                    hint_index: 0,
+                },
+                FooterPrompt {
+                    glyph: SteamGlyph::from_press(Press::A, family),
+                    label: "Select",
+                    align_left: false,
+                    flashed: false,
+                    hint_index: 1,
+                },
+                FooterPrompt {
+                    glyph: SteamGlyph::from_press(Press::B, family),
+                    label: "Close",
+                    align_left: false,
+                    flashed: false,
+                    hint_index: 2,
+                },
+            ];
+            let mut hits = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                hits = paint_footer_chrome_with_material(
+                    ui.painter(), bar, &prompts, family, scale, false, false, appearance, None,
+                );
+            });
+            out.textures_delta.clear();
+            let shapes = collect_shapes(&out.shapes);
+            assert_eq!(hits.len(), 3);
+            let left_slot = hits[0].1;
+            assert!(left_slot.center().x < bar.center().x, "Menu prompt must align bottom-left");
+            let has_steam = shapes.iter().any(|s| matches!(s, egui::Shape::Text(t)
+                if left_slot.contains(t.visual_bounding_rect().center()) && t.galley.job.text == "STEAM"));
+            assert_eq!(
+                has_steam,
+                expected_menu_text == Some("STEAM"),
+                "STEAM pill must never be hardcoded for {family:?}"
+            );
+            if let Some(expected) = expected_menu_text {
+                assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Text(t)
+                    if left_slot.contains(t.visual_bounding_rect().center()) && t.galley.job.text == expected)),
+                    "expected `{expected}` menu glyph for {family:?}"
+                );
+            }
+            if family == GlyphFamily::Xbox {
+                assert_eq!(
+                    shapes.iter().filter(|s| matches!(s, egui::Shape::Path(path)
+                        if !path.closed && path.points.len() == 5
+                            && path.points.iter().all(|pt| left_slot.contains(*pt)))).count(),
+                    2,
+                    "Xbox must paint XboxGuide X arcs instead of STEAM pill"
+                );
+            }
+        }
     }
 
 }
