@@ -272,12 +272,9 @@ impl PeerCapture {
             true,
         );
         let pad = (12. + 0.014 * screen.width()).min(rail.width() * 0.22);
-        let icon = Rect::from_center_size(
-            pos2(rail.left() + pad + 11., row.center().y),
-            tab.icon.size(),
-        );
+        let (icon_center, label_left) = category_positions(row, pad, self.category_border_css);
+        let icon = Rect::from_center_size(pos2(icon_center, row.center().y), tab.icon.size());
         paint_category_wireless(&rp, icon);
-        let label_left = rail.left() + pad + 39.;
         paint_category_caption(&rp, row, label_left, lang, self.category_baseline_css);
         let pad = (screen.width() * 0.028).min(panel.width() * 0.20);
         let content_w = (panel.width() - 2. * pad).clamp(1., 1100.);
@@ -320,6 +317,18 @@ impl PeerCapture {
         }
     }
 }
+// Public sp.css @99187–100507: the 20px icon and 16px following
+// margin are inside the flex content box scaled around 12% 50%.
+// The transparent left border still consumes layout space.
+fn category_positions(row: Rect, pad: f32, border: f32) -> (f32, f32) {
+    let child_width = (row.width() - border - 2.0 * pad).max(0.0);
+    let child_left = row.left() + border + pad - child_width * 0.12 * (CATEGORY_SCALE - 1.0);
+    (
+        child_left + 20.0 * CATEGORY_SCALE * 0.5,
+        child_left + (20.0 + 16.0) * CATEGORY_SCALE,
+    )
+}
+
 // SteamUI sp.js @14650502 selects WirelessNetwork with no strength argument
 // for this public category. Definition @7334533, viewBox 0 0 36 36:
 // quarter-disc radius 7.54, and three 4px bands [10.92,14.92],
@@ -426,6 +435,18 @@ mod tests {
             761,
             1.42,
         )
+    }
+    #[test]
+    fn selected_category_scales_around_flex_origin() {
+        let a = Rect::from_min_size(pos2(0.0, 0.0), vec2(270.5, 42.0));
+        let b = Rect::from_min_size(pos2(10.0, 20.0), vec2(350.0, 42.0));
+        let (icon_a, label_a) = category_positions(a, 30.9493, 1.40845);
+        let (icon_b, label_b) = category_positions(b, 30.9493, 1.40845);
+        assert!((icon_a - 40.871).abs() < 0.02);
+        assert!((label_a - 69.471).abs() < 0.02);
+        assert!((label_a - icon_a - 28.6).abs() < 0.001);
+        assert!((label_b - icon_b - 28.6).abs() < 0.001);
+        assert!(icon_b - 10.0 < icon_a); // origin tracks responsive content width
     }
     #[test]
     fn equivalent_json_binds_same_anonymous_peer() {
