@@ -346,6 +346,12 @@ fn even_odd_mesh(rect: Rect, viewbox: f32, contours: &[&[[f32; 2]]], color: Colo
             let base = mesh.vertices.len() as u32;
             for (x, y) in [(x_at(pair[0], lo), lo), (x_at(pair[1], lo), lo),
                 (x_at(pair[1], hi), hi), (x_at(pair[0], hi), hi)] {
+                // SVG clips to its viewport. The captured controller contour
+                // overshoots the 36px viewBox (one flattened point is at
+                // x=36.2), so clamp after scanline evaluation rather than
+                // letting the mesh paint outside the scaled viewport.
+                let x = x.clamp(0., viewbox);
+                let y = y.clamp(0., viewbox);
                 mesh.colored_vertex(rect.min + vec2(x * rect.width() / viewbox, y * rect.height() / viewbox),
                     color);
             }

@@ -370,7 +370,7 @@ pub struct FixtureSet {
     pub(crate) art: Vec<FixtureTexture>,
     pub(crate) fonts: FixtureFonts,
     pub(crate) presentation: FixturePresentation,
-    missing_sources: Vec<String>,
+    pub(crate) missing_sources: Vec<String>,
 }
 
 impl FixtureSet {

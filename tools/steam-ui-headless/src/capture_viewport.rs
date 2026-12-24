@@ -302,6 +302,7 @@ mod tests {
                 bold: None,
             },
             presentation: Default::default(),
+            missing_sources: Vec::new(),
         };
         let gate = crate::RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap();
         let error = gate
