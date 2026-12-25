@@ -24,9 +24,13 @@ mod qa_transfers;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 static QA_TRANSFERS: std::sync::OnceLock<qa_transfers::Scope> = std::sync::OnceLock::new();
 
-/// Called only for an explicit transfer directory, before opening a client.
+/// Called only for explicit queue isolation, before opening a client.
 /// The GUI passes its validated, still-open Odin QA persistence file.
-pub fn begin_qa_transfers(seed: Option<&std::fs::File>, dir: &std::ffi::OsStr) -> std::io::Result<()> {
+pub fn begin_qa_transfers(
+    seed: Option<&std::fs::File>,
+    transfers: Option<&std::ffi::OsStr>,
+    cloud: Option<&std::ffi::OsStr>,
+) -> std::io::Result<()> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let invalid = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
@@ -37,17 +41,18 @@ pub fn begin_qa_transfers(seed: Option<&std::fs::File>, dir: &std::ffi::OsStr) -
             return Err(invalid());
         }
         let path = std::env::var_os("AURORA_PERSISTENCE_PATH").ok_or_else(invalid)?;
-        let steam = std::env::var_os("STEAM_ROOT").ok_or_else(invalid)?;
-        let scope = qa_transfers::Scope::open(seed.ok_or_else(invalid)?, &path, dir, &steam)?;
+        let steam = std::env::var_os("STEAM_ROOT");
+        let scope = qa_transfers::Scope::select(seed.ok_or_else(invalid)?, &path, transfers, cloud, steam.as_deref())?;
         QA_TRANSFERS.set(scope).map_err(|_| invalid())
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     {
-        let _ = (seed, dir);
+        let _ = (seed, transfers, cloud);
         Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 
+/// Both modes suppress cloud requests and protect account removal.
 pub fn qa_transfers_active() -> bool {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     { QA_TRANSFERS.get().is_some() }
@@ -57,12 +62,36 @@ pub fn qa_transfers_active() -> bool {
 
 pub(crate) fn qa_transfer_dir() -> Option<PathBuf> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { QA_TRANSFERS.get().and_then(qa_transfers::Scope::downloads) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { None }
+}
+
+pub(crate) fn qa_cloud_dir() -> Option<PathBuf> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     { QA_TRANSFERS.get().map(qa_transfers::Scope::root) }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     { None }
 }
 
+// Session download queue only. Cloud-only QA keeps the normal Saved queue.
 pub(crate) fn read_transfer(path: PathBuf) -> std::io::Result<Vec<u8>> {
+    if qa_transfer_dir().is_some() {
+        return read_scoped(path);
+    }
+    std::fs::read(path)
+}
+
+pub(crate) fn write_transfer(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if qa_transfer_dir().is_some() {
+        return write_scoped(path, bytes);
+    }
+    write_private(path, bytes)
+}
+
+// Always constrain pending saves and hold markers to the pinned directory
+// whenever either isolation mode was requested. Never retry outside it.
+pub(crate) fn read_scoped(path: PathBuf) -> std::io::Result<Vec<u8>> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(scope) = QA_TRANSFERS.get() {
         return scope.read(&path);
@@ -70,7 +99,7 @@ pub(crate) fn read_transfer(path: PathBuf) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
-pub(crate) fn write_transfer(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_scoped(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(scope) = QA_TRANSFERS.get() {
         scope.check_write(path)?;
