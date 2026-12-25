@@ -301,15 +301,13 @@ fn steam_pill_button(
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(btn_w, btn_h), sense);
     let p = ui.painter();
-    let radius = CornerRadius::same(6);
-    let (fill, text_col, stroke_col) = if !enabled {
-        (pal.disabled_fill, pal.disabled_text, pal.card_border)
+    // SteamOS RE-3/SH-5 focus grammar: sharp 2px corners, pure #FFFFFF fill + #0E141B dark ink
+    // on focused buttons with zero accent-blue outer/inner ring.
+    let radius = CornerRadius::same(2);
+    let (fill, text_col, border_col) = if !enabled {
+        (pal.disabled_fill, pal.disabled_text, Some(pal.card_border))
     } else if focused {
-        (
-            pal.button_focused_fill,
-            pal.button_focused_text,
-            if danger { pal.destructive_accent } else { pal.accent_blue },
-        )
+        (Color32::WHITE, Color32::from_rgb(0x0e, 0x14, 0x1b), None)
     } else if danger {
         let base = pal.destructive_accent.gamma_multiply(0.88);
         let f = if resp.hovered() {
@@ -317,30 +315,22 @@ fn steam_pill_button(
         } else {
             base
         };
-        (f, pal.button_text, pal.destructive_accent)
+        (f, pal.button_text, Some(pal.destructive_accent))
     } else {
         let f = if resp.hovered() {
             w::mix(pal.button_fill, pal.accent_blue, 0.16)
         } else {
             pal.button_fill
         };
-        (f, pal.button_text, pal.card_border)
+        (f, pal.button_text, Some(pal.card_border))
     };
     p.rect_filled(rect, radius, fill);
-    p.rect_stroke(
-        rect,
-        radius,
-        Stroke::new(if focused { 2.0 * s } else { 1.0 * s }, stroke_col),
-        StrokeKind::Inside,
-    );
-    if focused {
-        let outer = rect.expand(3.0 * s);
-        let outer_r = CornerRadius::same(9);
+    if let Some(stroke_col) = border_col {
         p.rect_stroke(
-            outer,
-            outer_r,
-            Stroke::new(2.5 * s, if danger { pal.destructive_accent } else { pal.accent_blue }),
-            StrokeKind::Outside,
+            rect,
+            radius,
+            Stroke::new(1.0 * s, stroke_col),
+            StrokeKind::Inside,
         );
     }
     p.text(rect.center(), Align2::CENTER_CENTER, label, font, text_col);
@@ -1419,6 +1409,43 @@ mod tests {
         for zh_cn in [true, false] {
             let (_, guidance) = format_launch_failure_for_stage(raw_proton, false, zh_cn);
             assert!(guidance.is_some(), "expected raw error guidance when preformatted=false");
+        }
+    }
+
+    #[test]
+    fn w106_steam_pill_button_focused_uses_2px_white_fill_and_zero_blue_ring() {
+        let ctx = egui::Context::default();
+        let pal = SteamModalPalette::steam_deck();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 120.0));
+        for danger in [false, true] {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    let _ = steam_pill_button(ui, &pal, "Close", danger, true, true, 1.0);
+                },
+            );
+            out.textures_delta.clear();
+            let mut rects = Vec::new();
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                match &clipped.shape {
+                    egui::Shape::Rect(r) => rects.push(*r),
+                    egui::Shape::Text(t) => texts.push(t.override_text_color),
+                    _ => {}
+                }
+            }
+            assert!(
+                rects.iter().any(|r| r.fill == Color32::WHITE && r.corner_radius == CornerRadius::same(2)),
+                "focused SteamGameMode button must paint CornerRadius::same(2) + Color32::WHITE fill (danger={danger})"
+            );
+            assert!(
+                rects.iter().all(|r| r.stroke.color != pal.accent_blue && r.stroke.width == 0.0),
+                "focused SteamGameMode button must emit zero blue/outer focus ring strokes (danger={danger}): {rects:?}"
+            );
+            assert!(
+                texts.iter().any(|c| *c == Some(Color32::from_rgb(0x0e, 0x14, 0x1b))),
+                "focused SteamGameMode button text must use #0E141B dark ink (danger={danger})"
+            );
         }
     }
 }
