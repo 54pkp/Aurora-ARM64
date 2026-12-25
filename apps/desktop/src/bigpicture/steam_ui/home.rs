@@ -491,6 +491,15 @@ fn home_news_visuals_enabled(bp: &BigPicture, ui: &Ui) -> bool {
     home_visuals_enabled(bp, ui) && (ui.opacity() >= 0.99 || home_under_drawer(bp))
 }
 
+/// Card-focus-owned updates are distinct from passive background painting.
+/// A covering drawer or lost native focus may preserve already-loaded art,
+/// but must not retarget the Hero or speculatively fetch adjacent capsules.
+fn home_art_interaction_allowed(bp: &BigPicture, ui: &Ui) -> bool {
+    ui.is_enabled() && ui.opacity() >= 0.99
+        && !home_covered(bp) && !home_under_drawer(bp) && !bp.launch_dialog
+        && bp.shortcut_picker.is_none() && super::super::handoff::focused(ui.ctx())
+}
+
 /// Authoritative SteamOS Game Mode Home Screen renderer invoked from `screens::home()`
 /// when `bp.is_steam_skin()`. Returns `(total_content_height, Option<HomeAction>)`.
 pub(crate) fn draw(
@@ -1018,24 +1027,20 @@ fn draw_inner_calibrated(
         }
     }
 
-    let focused_carousel_idx = focused_entry.and_then(|entry_idx| {
-        let card_layout = registered[entry_idx].0;
-        (!card_layout.is_go_to_library).then_some(card_layout.index)
-    });
-    prefetch_home_carousel_dual_aspect(
-        ui,
-        &layout,
-        &model.carousel,
-        focused_carousel_idx,
-        portrait_art,
-    );
-
     let tab_top = if let Some(css) = calibrated_css.filter(|_| input.odin_recents) {
         layout.label_band_rect.bottom() + 0.0 * css
     } else {
         layout.label_band_rect.bottom() + LOWER_TABS_GAP * s
     };
     let result = draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, news_unit, calibrated_css, portrait_art);
+    // The lower strip may steal focus in this very pass. Both the neighbor
+    // prefetch and Hero must use the final card focus (not registration order).
+    let focused_index = bp.focus.current.and_then(|focus|
+        model.carousel.iter().position(|card| card.focus_id == focus && card.app_id != 0));
+    let art_interactive = home_art_interaction_allowed(bp, ui);
+    if art_interactive && primitives::rect_is_finite(layout.strip_rect.intersect(clip)) {
+        prefetch_home_carousel_dual_aspect(ui, &layout, &model.carousel, focused_index, portrait_art);
+    }
     // The lower strip may steal focus in this very pass. Never animate or
     // draw a stale carousel label as a result of registration order.
     let caption_target = caption_target.filter(|(id, ..)| bp.focus.current == Some(*id));
@@ -1043,10 +1048,7 @@ fn draw_inner_calibrated(
     let label_visible = caption_target.is_some_and(|(_, _, card_rect, _)| {
         card_rect.intersect(clip).is_positive() && layout.label_band_rect.intersect(clip).is_positive()
     });
-    let moving = label_visible && !input.reduced_motion
-        && ui.is_enabled() && ui.opacity() >= 0.99
-        && !home_covered(bp) && !home_under_drawer(bp) && !bp.launch_dialog
-        && bp.shortcut_picker.is_none() && super::super::handoff::focused(ui.ctx())
+    let moving = label_visible && art_interactive && !input.reduced_motion
         && !hero_motion::power_saver();
     let page_epoch = bp.page_since.to_bits();
     let (label_t, repaint) = ui.ctx().data_mut(|data| {
@@ -1073,17 +1075,13 @@ fn draw_inner_calibrated(
         hero_motion::clear(ui.ctx());
         None
     } else {
-        let focused_index = bp.focus.current.and_then(|focus|
-            model.carousel.iter().position(|card| card.focus_id == focus && card.app_id != 0));
         let visible = hero_slot.is_some();
-        let moving = visible && focused_index.is_some() && !input.reduced_motion
-            && ui.is_enabled() && ui.opacity() >= 0.99
-            && !home_covered(bp) && !home_under_drawer(bp) && !bp.launch_dialog
-            && bp.shortcut_picker.is_none() && super::super::handoff::focused(ui.ctx())
+        // Keep the previous selection/clock whenever Home can't own focus.
+        // Reduced motion still permits a legitimate, immediate card change.
+        let selected_focus = focused_index.filter(|_| art_interactive && visible);
+        let moving = selected_focus.is_some() && !input.reduced_motion
             && !hero_motion::power_saver();
         let mut shapes = Vec::with_capacity(3);
-        // A covered page cannot retarget the background to some drawer focus.
-        let selected_focus = focused_index.filter(|_| ui.is_enabled() && backdrop == HomeBackdropStyle::Live);
         let uri = hero_motion::paint(ui, hero, &model.carousel, selected_focus, portrait_art,
             input.now, layout_css, visible, moving, bp.page_since.to_bits(), &mut shapes);
         if let Some((painter, slot)) = hero_slot {
@@ -2013,6 +2011,31 @@ fn clear_home_header_glow(ctx: &egui::Context) {
     ctx.data_mut(|d| { d.remove::<HomeHeaderGlow>(home_header_glow_cache_id()); });
 }
 
+/// Unlike an iterator's find_map, a pending higher tier stops the lookup:
+/// a lower-tier image may already be in cache, but is not the selected art.
+fn first_ready_glow_image(
+    urls: &[String],
+    featured: bool,
+    mut poll: impl FnMut(&str) -> Option<egui::load::ImagePoll>,
+) -> Option<std::sync::Arc<egui::ColorImage>> {
+    for uri in urls {
+        match poll(uri) {
+            Some(egui::load::ImagePoll::Pending { .. }) => return None,
+            Some(egui::load::ImagePoll::Ready { image }) => {
+                let [width, height] = image.size;
+                let valid = if featured {
+                    matches!(image.size, [460, 215] | [920, 430])
+                } else {
+                    width > 0 && width < height
+                };
+                if valid { return Some(image); }
+            }
+            None => {}
+        }
+    }
+    None
+}
+
 fn live_capsule_glow(
     ui: &Ui,
     app: AppId,
@@ -2026,21 +2049,19 @@ fn live_capsule_glow(
         return None;
     }
     let ctx = ui.ctx();
-    let mut candidates = if featured {
-        gap15::header_urls(ui, portrait_art, app, card_rect)
+    let lookup = if featured {
+        gap15::header_art(ui, portrait_art, app, card_rect)
     } else {
-        gap15::portrait_urls(ui, portrait_art, app, card_rect)
+        gap15::portrait_art(ui, portrait_art, app, card_rect)
     };
-    let fallback = if featured { art::header(app) } else { art::capsule(app) };
-    if !candidates.contains(&fallback) {
-        candidates.push(fallback);
+    // Respect the same localized/custom/portrait-only order as its card.
+    // A not-yet-resolved owner/local probe isn't permission to query an
+    // unsized generic remote capsule for a different ambient field.
+    if lookup.pending.is_pending() {
+        return None;
     }
-    let image = candidates.iter().find_map(|uri| {
-        match ctx.try_load_image(uri, egui::load::SizeHint::default()).ok()? {
-            egui::load::ImagePoll::Ready { image } => Some(image),
-            egui::load::ImagePoll::Pending { .. } => None,
-        }
-    })?;
+    let image = first_ready_glow_image(&lookup.urls, featured, |uri|
+        ctx.try_load_image(uri, egui::load::SizeHint::default()).ok())?;
     let id = home_header_glow_cache_id();
     let source = std::sync::Arc::downgrade(&image);
     let cached = ctx.data(|d| d.get_temp::<HomeHeaderGlow>(id));
@@ -4239,6 +4260,166 @@ mod tests {
         fn byte_size(&self) -> usize { 0 }
     }
 
+
+    #[test]
+    fn w115_home_glow_waits_for_authoritative_art_and_rejects_wrong_aspect() {
+        use egui::load::ImagePoll;
+        let urls = ["custom", "localized", "pregenerated"].map(str::to_owned);
+        let poster = Arc::new(egui::ColorImage::filled([20, 30], Color32::WHITE));
+        let wide = Arc::new(egui::ColorImage::filled([460, 215], Color32::WHITE));
+        let mut calls = Vec::new();
+        let pending = first_ready_glow_image(&urls, false, |uri| {
+            calls.push(uri.to_owned());
+            Some(if uri == "custom" {
+                ImagePoll::Pending { size: None }
+            } else {
+                ImagePoll::Ready { image: poster.clone() }
+            })
+        });
+        assert!(pending.is_none());
+        assert_eq!(calls, ["custom"]);
+        calls.clear();
+        let chosen = first_ready_glow_image(&urls, false, |uri| {
+            calls.push(uri.to_owned());
+            match uri {
+                "custom" => Some(ImagePoll::Ready { image: wide.clone() }),
+                "localized" => None,
+                _ => Some(ImagePoll::Ready { image: poster.clone() }),
+            }
+        }).unwrap();
+        assert!(Arc::ptr_eq(&chosen, &poster));
+        assert_eq!(calls, urls);
+        assert!(first_ready_glow_image(&urls[..1], true, |_| Some(
+            ImagePoll::Ready { image: poster.clone() })).is_none());
+    }
+
+    #[test]
+    fn w115_home_window_blur_holds_live_hero_without_retarget_or_neighbor_prefetch() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        let model = sample_home_model(HomeTab::WhatsNew);
+        let urls: Vec<_> = model.carousel.iter()
+            .map(|game| home_draw_fixture_hero_uri(&art::hero(game.app_id), view, screen))
+            .collect();
+        let loader = Arc::new(HeroTestLoader {
+            assets: std::sync::Mutex::new(urls.iter().enumerate().map(|(i, url)|
+                (url.clone(), HeroTestState::Ready(1150 + i as u64))).collect()),
+            calls: Default::default(),
+        });
+        ctx.add_texture_loader(loader.clone());
+        let mut render = |index: usize, now: f64, focused: bool| {
+            loader.calls.lock().unwrap().clear();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), focused, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(screen);
+                bp.focus.current = Some(model.carousel[index].focus_id);
+                bp.focus.begin(ui, None, false);
+                draw_inner_with_art(&mut bp, ui, HomeDrawInput {
+                    view, top: view.top(), scale: 1.5, now, lb: false, rb: false, start: false,
+                    glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
+                }, &model, HomeBackdropStyle::Live, None, None);
+            });
+            out.textures_delta.clear();
+            let meshes: Vec<_> = flatten_clipped_shapes(&out.shapes).into_iter().filter_map(|s| {
+                match s {
+                    Shape::Mesh(m) if matches!(m.texture_id, egui::TextureId::Managed(1150..=1152)) => Some(m),
+                    _ => None,
+                }
+            }).collect();
+            (meshes, loader.calls.lock().unwrap().clone())
+        };
+        let (first, _) = render(0, 0.0, true);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].texture_id, egui::TextureId::Managed(1150));
+        let (held, requests) = render(1, 8.0, false);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].texture_id, first[0].texture_id);
+        assert_eq!(held[0].vertices, first[0].vertices);
+        assert!(requests.is_empty(), "blurred Home must not resolve another Hero");
+        let (resumed, requests) = render(1, 12.0, true);
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].texture_id, egui::TextureId::Managed(1151));
+        assert!(requests.contains(&urls[1]));
+    }
+
+    #[test]
+    fn w115_home_live_hero_motion_reaches_production_painter_and_settles() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        let model = sample_home_model(HomeTab::WhatsNew);
+        let urls: Vec<_> = model.carousel.iter()
+            .map(|game| home_draw_fixture_hero_uri(&art::hero(game.app_id), view, screen)).collect();
+        let loader = Arc::new(HeroTestLoader {
+            assets: std::sync::Mutex::new(urls.iter().enumerate().map(|(i, url)|
+                (url.clone(), HeroTestState::Ready(1160 + i as u64))).collect()),
+            calls: Default::default(),
+        });
+        ctx.add_texture_loader(loader.clone());
+        let mut render = |index: usize, now: f64, reduced_motion: bool| {
+            loader.calls.lock().unwrap().clear();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(screen);
+                bp.focus.current = Some(model.carousel[index].focus_id);
+                bp.focus.begin(ui, None, false);
+                draw_inner_with_art(&mut bp, ui, HomeDrawInput {
+                    view, top: view.top(), scale: 1.5, now, lb: false, rb: false, start: false,
+                    glyph_family: GlyphFamily::Xbox, reduced_motion, odin_recents: true,
+                }, &model, HomeBackdropStyle::Live, None, None);
+            });
+            out.textures_delta.clear();
+            let meshes: Vec<_> = flatten_clipped_shapes(&out.shapes).into_iter().filter_map(|s| {
+                match s {
+                    Shape::Mesh(m) if matches!(m.texture_id, egui::TextureId::Managed(1160..=1162)) => Some(m),
+                    _ => None,
+                }
+            }).collect();
+            (meshes, loader.calls.lock().unwrap().clone())
+        };
+        let (initial, warm) = render(0, 0.0, false);
+        let (drift, _) = render(0, 8.0, false);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(drift.len(), 1);
+        if hero_motion::power_saver() {
+            // This still tests the production power gate on software GL/Eco.
+            assert_eq!(initial[0].vertices, drift[0].vertices);
+            assert!(!warm.contains(&urls[1]));
+        } else {
+            assert!(warm.contains(&urls[1]), "hidden next Hero preload");
+            assert!(initial[0].vertices.iter().zip(&drift[0].vertices)
+                .any(|(a, b)| (a.uv - b.uv).length() > 0.01), "actual Hero mesh drifts by t=8s");
+            let (start, _) = render(1, 8.1, false);
+            assert_eq!(start.len(), 1);
+            assert_eq!(start[0].texture_id, egui::TextureId::Managed(1160));
+            let (mid, _) = render(1, 8.25, false);
+            assert_eq!(mid.iter().map(|m| m.texture_id).collect::<Vec<_>>(),
+                [egui::TextureId::Managed(1160), egui::TextureId::Managed(1161)]);
+            assert!(mid.iter().all(|m| m.vertices.iter().map(|v| v.color.a()).max()
+                .is_some_and(|a| a > 0 && a < 255)));
+            let (end, _) = render(1, 8.6, false);
+            assert_eq!(end.len(), 1);
+            assert_eq!(end[0].texture_id, egui::TextureId::Managed(1161));
+            let (back, _) = render(0, 8.7, false);
+            assert_eq!(back.len(), 1);
+            assert_eq!(back[0].texture_id, egui::TextureId::Managed(1161));
+            let (returned, _) = render(0, 59.0, false);
+            let (settled, _) = render(0, 69.0, false);
+            assert_eq!(returned.len(), 1);
+            assert_eq!(returned[0].texture_id, egui::TextureId::Managed(1160));
+            assert_eq!(returned[0].vertices, settled[0].vertices, "no infinite drift");
+        }
+        let (reduced, _) = render(2, 70.0, true);
+        assert_eq!(reduced.len(), 1);
+        assert_eq!(reduced[0].texture_id, egui::TextureId::Managed(1162));
+        let (reduced_after, _) = render(2, 78.0, true);
+        assert_eq!(reduced[0].vertices, reduced_after[0].vertices);
+    }
 
     #[test]
     fn w112_hero_three_nodes_waits_then_crossfades_and_suppresses_hidden_preload(){
