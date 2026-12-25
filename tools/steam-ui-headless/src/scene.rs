@@ -823,7 +823,9 @@ pub(crate) fn fixture_fonts(cjk: bool, external: Option<&FixtureFonts>) -> FontD
     }
     for name in ["medium", "semibold", "bold"] {
         let mut family = vec![name.to_owned()];
-        if name == "bold" && has_cjk_bold {
+        // Noto CJK has no 600 face in this fixture. Like native Linux,
+        // use its real 700 face for both requested emphasis weights.
+        if matches!(name, "semibold" | "bold") && has_cjk_bold {
             family.push("fixture-cjk-bold".into());
         }
         family.extend(fallback.iter().cloned());

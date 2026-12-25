@@ -526,6 +526,94 @@ fn discover_odin_home_zh_label(lcd: bool) -> Option<egui::FontData> {
 }
 
 
+#[cfg(any(target_os = "linux", test))]
+fn noto_cjk_family(face: &skrifa::FontRef<'_>) -> Option<String> {
+    use skrifa::{MetadataProvider as _, string::StringId};
+    if face.outline_glyphs().format().is_none() || face.charmap().map('\u{4e2d}').is_none() {
+        return None;
+    }
+    [StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::FAMILY_NAME]
+        .into_iter()
+        .filter_map(|id| face.localized_strings(id).english_or_first())
+        .map(|name| name.to_string())
+        .find(|family| {
+            let locale = family.strip_prefix("Noto Sans CJK ").or_else(|| family.strip_prefix("Noto Sans "));
+            matches!(locale, Some("SC" | "TC" | "JP" | "KR" | "HK"))
+        })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn noto_cjk_bold_data(
+    bytes: &'static [u8],
+    index: u32,
+    family: &str,
+    lcd: bool,
+) -> Option<egui::FontData> {
+    use skrifa::{MetadataProvider as _, Tag};
+    let face = skrifa::FontRef::from_index(bytes, index).ok()?;
+    if noto_cjk_family(&face).as_deref() != Some(family) {
+        return None;
+    }
+    let mut tweak = egui::epaint::text::FontTweak::default();
+    if let Some(axis) = face.axes().get_by_tag(Tag::new(b"wght")) {
+        if !(axis.min_value()..=axis.max_value()).contains(&700.0) {
+            return None;
+        }
+        tweak.coords.push(b"wght", 700.0);
+    } else if !(700.0..=750.0).contains(&face.attributes().weight.value()) {
+        return None;
+    }
+    let mut data = egui::FontData::from_static(bytes).tweak(tweak).lcd(lcd);
+    data.index = index;
+    Some(data)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn discover_noto_cjk_bold(
+    path: &std::path::Path,
+    bytes: &'static [u8],
+    index: u32,
+    lcd: bool,
+) -> Option<egui::FontData> {
+    let family = noto_cjk_family(&skrifa::FontRef::from_index(bytes, index).ok()?)?;
+    let sibling = path.file_stem().and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.strip_suffix("-Regular"))
+        .zip(path.extension().and_then(|ext| ext.to_str()))
+        .and_then(|(stem, ext)| map_font(&path.with_file_name(format!("{stem}-Bold.{ext}"))));
+    if let Some(bold_bytes) = sibling {
+        // The regular and bold TTC usually share an index, but preserve the
+        // locale by checking face metadata even if a collection is reordered.
+        if let Some(data) = noto_cjk_bold_data(bold_bytes, index, &family, lcd).or_else(|| {
+            (0..16).filter(|i| *i != index)
+                .find_map(|i| noto_cjk_bold_data(bold_bytes, i, &family, lcd))
+        }) {
+            return Some(data);
+        }
+    }
+    // A variable family can supply its own 700 instance. A static Regular
+    // with no Bold partner is not a Bold face and keeps the old fallback.
+    noto_cjk_bold_data(bytes, index, &family, lcd)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn register_noto_cjk_bold(
+    fonts: &mut egui::FontDefinitions,
+    regular: &str,
+    data: egui::FontData,
+) {
+    let bold_key = format!("{regular}-cjk-bold");
+    fonts.font_data.insert(bold_key.clone(), std::sync::Arc::new(data));
+    // Insert next to the matching CJK family; leave the theme's custom,
+    // Latin, icon and unrelated script fallbacks in their original order.
+    for family in [semibold(), bold()] {
+        if let Some(stack) = fonts.families.get_mut(&family)
+            && let Some(at) = stack.iter().position(|name| name == regular)
+        {
+            stack.insert(at, bold_key.clone());
+        }
+    }
+}
+
 // Heavy weight preset: body and medium text in Geist Bold, semibold and bold
 // in Geist ExtraBold. Balanced weight preset: Inter Regular/Medium/SemiBold/Bold.
 const GEIST_BOLD: &[u8] = include_bytes!("../assets/fonts/Geist-Bold.ttf");
@@ -2091,6 +2179,8 @@ pub fn install_fonts_for_theme(
     #[cfg(target_os = "linux")]
     let mut bitmap_emoji_faces: Vec<(&'static [u8], u32)> = Vec::new();
     #[cfg(target_os = "linux")]
+    let mut system_cjk_bold = Vec::new();
+    #[cfg(target_os = "linux")]
     for (i, f) in linux_fonts::discover().iter().enumerate() {
         if let Some(bytes) = map_font(&f.path) {
             if !valid_font_header(bytes, f.index) {
@@ -2115,6 +2205,11 @@ pub fn install_fonts_for_theme(
             if f.is_emoji {
                 system_emoji.push(name);
             } else {
+                if file_name.starts_with("NotoSans")
+                    && let Some(face) = discover_noto_cjk_bold(&f.path, bytes, f.index, lcd)
+                {
+                    system_cjk_bold.push((name.clone(), face));
+                }
                 system.push(name);
             }
         }
@@ -2159,6 +2254,10 @@ pub fn install_fonts_for_theme(
     }
     mono.push("phosphor".into());
     mono.extend(fallbacks);
+    #[cfg(target_os = "linux")]
+    for (regular, bold_face) in system_cjk_bold {
+        register_noto_cjk_bold(&mut fonts, &regular, bold_face);
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if custom_regular.is_none() && custom_bold.is_none()
         && let Some(data) = discover_odin_home_zh_label(lcd)
@@ -2187,6 +2286,75 @@ mod tests {
         metro.dark = false;
         assert_eq!(metro.link_color(), metro.accent_text());
         assert_ne!(metro.link_color(), Color32::WHITE);
+    }
+
+    #[test]
+    fn w99_cjk_bold_registration_preserves_unweighted_and_primary_families() {
+        let mut fonts = egui::FontDefinitions::default();
+        let original = ["latin", "icons", "other-script", "cjk-regular", "rare"];
+        let regular_stack: Vec<_> = original.iter().map(|name| (*name).to_owned()).collect();
+        for family in [FontFamily::Proportional, FontFamily::Monospace, medium(), semibold(), bold()] {
+            fonts.families.insert(family, regular_stack.clone());
+        }
+        register_noto_cjk_bold(&mut fonts, "cjk-regular", egui::FontData::from_static(INTER_BOLD));
+        for family in [FontFamily::Proportional, FontFamily::Monospace, medium()] {
+            assert_eq!(fonts.families[&family], original);
+        }
+        for family in [semibold(), bold()] {
+            assert_eq!(fonts.families[&family], [
+                "latin", "icons", "other-script", "cjk-regular-cjk-bold", "cjk-regular", "rare",
+            ]);
+        }
+    }
+
+    #[test]
+    fn w99_cjk_bold_fixture_resolves_real_egui_weighted_glyphs() {
+        use skrifa::MetadataProvider as _;
+        // The large machine-staged TTCs are optional in CI. Local Windows
+        // Lane D explicitly supplies their directory for the real-glyph check.
+        let Some(dir) = std::env::var_os("AURORA_W99_CJK_FIXTURE_FONTS") else {
+            assert!(noto_cjk_bold_data(INTER_BOLD, 0, "Noto Sans CJK SC", false).is_none());
+            return;
+        };
+        let path = std::path::PathBuf::from(dir).join("NotoSansCJK-Regular.ttc");
+        let regular_bytes = map_font(&path).expect("staged regular TTC");
+        let face = discover_noto_cjk_bold(&path, regular_bytes, 2, false).expect("authentic SC Bold");
+        let parsed = skrifa::FontRef::from_index(face.font.as_ref().as_ref(), face.index).unwrap();
+        assert_eq!(noto_cjk_family(&parsed).as_deref(), Some("Noto Sans CJK SC"));
+        assert_eq!(parsed.attributes().weight.value(), 700.0);
+        assert!(noto_cjk_bold_data(regular_bytes, 2, "Noto Sans CJK SC", false).is_none());
+        assert!(noto_cjk_bold_data(&[], 2, "Noto Sans CJK SC", false).is_none());
+        for ch in "\u{5feb}\u{901f}\u{8bbe}\u{7f6e}\u{4eae}\u{5ea6}\u{7cfb}\u{7edf}\u{65b0}\u{60c5}\u{62a5}\u{9012}".chars() {
+            assert!(parsed.charmap().map(ch).is_some(), "missing {ch}");
+        }
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let mut regular = egui::FontData::from_static(regular_bytes);
+        regular.index = 2;
+        fonts.font_data.insert("cjk-regular".into(), regular.into());
+        for family in [FontFamily::Proportional, semibold(), bold()] {
+            fonts.families.insert(family, vec!["cjk-regular".into()]);
+        }
+        register_noto_cjk_bold(&mut fonts, "cjk-regular", face);
+        let reference = FontFamily::Name("cjk-direct-bold".into());
+        fonts.families.insert(reference.clone(), vec!["cjk-regular-cjk-bold".into()]);
+        ctx.set_fonts(fonts);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.fonts_mut(|f| {
+                let mut glyph_uv = |family| {
+                    let galley = f.layout_no_wrap("\u{4e2d}".into(), FontId::new(24.0, family), Color32::WHITE);
+                    let uv = galley.rows[0].glyphs[0].uv_rect;
+                    assert!(!uv.is_nothing());
+                    uv
+                };
+                let expected = glyph_uv(reference.clone());
+                assert_eq!(glyph_uv(semibold()), expected);
+                assert_eq!(glyph_uv(bold()), expected);
+                assert_ne!(glyph_uv(FontFamily::Proportional), expected);
+            });
+        });
+        output.textures_delta.clear();
     }
 
     #[test]
