@@ -2993,8 +2993,9 @@ struct Online {
     active: Option<(AppId, std::sync::Arc<depot::Progress>)>,
     throttle: crate::download::WorkerThrottle,
     download_games: HashSet<AppId>,
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     manual_requests: HashSet<AppId>,
+    manual_catalog: ManualDownloadCatalog,
+    manual_app_tx: mpsc::UnboundedSender<ManualAppReceipt>,
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     restored_paused: HashSet<AppId>,
     /// The running download's request, kept so it can be saved and resumed.
@@ -3093,6 +3094,292 @@ struct Online {
     prefix_setups: launch::odin_helper::PrefixSetups,
 }
 
+// Manual installs need independent, current-generation positive evidence.
+// A saved preview is not permission to dispatch while the catalog is sparse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ManualCatalogScope {
+    owner: SteamId,
+    generation: u64,
+    turn: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ManualAppTicket {
+    scope: ManualCatalogScope,
+    app_id: AppId,
+    serial: u64,
+}
+
+struct ManualAppReceipt {
+    ticket: ManualAppTicket,
+    app: Option<OwnedApp>,
+}
+
+struct ManualMembership {
+    owned: HashSet<AppId>,
+    // True only for authoritative current memberships, not merely a terminal
+    // response or a catalog with a missing/denied package.
+    complete: bool,
+}
+
+#[derive(Default)]
+struct ManualDownloadCatalog {
+    scope: Option<ManualCatalogScope>,
+    membership: Option<ManualMembership>,
+    metadata: HashMap<AppId, OwnedApp>,
+    attempted: HashSet<AppId>,
+    pending: Option<ManualAppTicket>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+    serial: u64,
+}
+
+impl ManualDownloadCatalog {
+    fn retire(&mut self) {
+        if let Some(worker)=self.worker.take(){worker.abort();}
+        self.scope=None;
+        self.membership=None;
+        self.metadata.clear();
+        self.attempted.clear();
+        self.pending=None;
+    }
+
+    fn begin(&mut self,scope:ManualCatalogScope) {
+        self.retire();
+        if scope.owner!=0 {self.scope=Some(scope);}
+    }
+
+    fn current(&self,owner:SteamId,generation:u64,link:Link)->bool {
+        link==Link::Online && owner!=0
+            && self.scope.is_some_and(|s|s.owner==owner && s.generation==generation)
+    }
+
+    fn membership(&mut self,scope:ManualCatalogScope,owned:HashSet<AppId>,complete:bool)->bool {
+        if self.scope!=Some(scope){return false;}
+        self.membership=Some(ManualMembership{owned,complete});
+        true
+    }
+
+    fn request(&mut self,app_id:AppId)->Option<ManualAppTicket> {
+        let scope=self.scope?;
+        if app_id==0 || self.pending.is_some() || self.metadata.contains_key(&app_id)
+            || self.attempted.contains(&app_id) {return None;}
+        // A complete current membership without this app must not trigger
+        // public appinfo fetches as a substitute for license ownership.
+        if self.membership.as_ref().is_some_and(|p|p.complete && !p.owned.contains(&app_id)){return None;}
+        self.attempted.insert(app_id);
+        self.serial=self.serial.wrapping_add(1);
+        let ticket=ManualAppTicket{scope,app_id,serial:self.serial};
+        self.pending=Some(ticket);
+        Some(ticket)
+    }
+
+    fn finish(&mut self,ticket:ManualAppTicket,app:Option<OwnedApp>)->bool {
+        if self.scope!=Some(ticket.scope) || self.pending!=Some(ticket){return false;}
+        self.pending=None;
+        let _=self.worker.take();
+        if let Some(app)=app.filter(|a|a.app_id==ticket.app_id) {
+            self.metadata.insert(ticket.app_id,app);
+        }
+        true
+    }
+
+    fn withdraw(&mut self,ids:&HashSet<AppId>){
+        if let Some(membership)=self.membership.as_mut() {
+            membership.owned.retain(|id|!ids.contains(id));
+        }
+        for &id in ids {self.cancel(id);}
+    }
+
+    fn cancel(&mut self,app_id:AppId) {
+        if self.pending.is_some_and(|t|t.app_id==app_id) {
+            if let Some(worker)=self.worker.take(){worker.abort();}
+            self.pending=None;
+        }
+        self.attempted.remove(&app_id);
+        self.metadata.remove(&app_id);
+    }
+
+    // Contains the full current target metadata *and* entitlement proof.
+    // Never pass an incomplete negative DLC membership to dropped_depots:
+    // it would treat unknown installed DLC as no longer owned and remove it.
+    fn ready(&self,req:&crate::download::InstallRequest)->Option<(&OwnedApp,&HashSet<AppId>)> {
+        let membership=self.membership.as_ref()?;
+        if !membership.owned.contains(&req.app_id){return None;}
+        let app=self.metadata.get(&req.app_id)?;
+        let mut branches=app.branches.iter().filter(|b|b.name==req.branch);
+        let exact_branch=branches.next().filter(|b|b.build_id!=0 && !b.password
+            && !req.branch.is_empty() && req.branch.trim()==req.branch).is_some() && branches.next().is_none();
+        if app.app_id!=req.app_id || app.name.trim().is_empty()
+            || crate::download::install_folder_name(app).is_err() || !exact_branch
+            || !app.depots.iter().any(|d|d.id!=0 && d.dlc_app.is_none() && !d.shared_install
+                && !d.low_violence && d.is_global_realm()
+                && d.manifest(&req.branch).is_some_and(|(gid,_)|gid!=0))
+            || (!membership.complete && app.depots.iter().filter_map(|d|d.dlc_app)
+                .any(|id|!membership.owned.contains(&id)))
+        {return None;}
+        Some((app,&membership.owned))
+    }
+}
+
+impl Drop for ManualDownloadCatalog {
+    fn drop(&mut self){self.retire();}
+}
+
+// Outside Odin ARM64 the legacy GUI sends *both* user and automatic
+// installs as Command::Install. It cannot safely attest a manual origin.
+// Odin's existing distinct AutoInstall command provides that discriminator.
+fn install_command_has_manual_origin()->bool {
+    cfg!(all(target_os="linux",target_arch="aarch64"))
+}
+
+fn download_candidate_ready(active:bool,link:Link,apps_fresh:bool,manual:bool,manual_proof:bool,verifying:bool)->bool {
+    !active && link==Link::Online && !verifying && (apps_fresh || (manual && manual_proof))
+}
+
+#[cfg(test)]
+mod w106_manual_download_catalog_tests {
+    use super::*;
+    use crate::download::InstallRequest;
+
+    fn request(app_id:AppId) -> InstallRequest {
+        InstallRequest { app_id, library:"fixture-library".into(), steam_root:"fixture-steam".into(),
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            target:None,
+            branch:"public".into(), language:"english".into(), skip_dlc:vec![],add_dlc:vec![],platform:String::new() }
+    }
+
+    fn app(app_id:AppId)->OwnedApp {
+        OwnedApp { app_id, name:"Fixture".into(), install_dir:"Fixture".into(), kind:"game".into(),
+            branches:vec![model::Branch{name:"public".into(),build_id:7,..Default::default()}],
+            depots:vec![model::DepotInfo{id:app_id+1,manifests:vec![("public".into(),17,4096)],..Default::default()}],
+            ..Default::default() }
+    }
+
+    fn scope()->ManualCatalogScope { ManualCatalogScope{owner:(1u64<<32)|17,generation:4,turn:11} }
+
+    fn proven() -> ManualDownloadCatalog {
+        let mut catalog=ManualDownloadCatalog::default();
+        catalog.begin(scope());
+        assert!(catalog.membership(scope(),HashSet::from([212680]),false));
+        let ticket=catalog.request(212680).unwrap();
+        assert!(catalog.finish(ticket,Some(app(212680))));
+        catalog
+    }
+
+    #[test]
+    fn w106_manual_download_pump_starts_exact_current_metadata_without_global_freshness() {
+        let catalog=proven();
+        let proof=catalog.ready(&request(212680));
+        assert_eq!(proof.map(|(a,_)|a.app_id),Some(212680));
+        // An earlier automatic entry must not strand an eligible manual one.
+        let queue=[request(44),request(212680),request(99)];
+        let manual=HashSet::from([212680]);
+        let index=queue.iter().position(|req|download_candidate_ready(false,Link::Online,false,
+            manual.contains(&req.app_id),catalog.ready(req).is_some(),false));
+        assert_eq!(index,Some(1));
+        assert!(!download_candidate_ready(false,Link::Online,false,true,false,false));
+        assert!(!download_candidate_ready(false,Link::Online,false,true,true,true));
+        assert!(!download_candidate_ready(true,Link::Online,false,true,true,false));
+    }
+
+    #[test]
+    fn w106_manual_download_legacy_install_origin_is_not_a_windows_auto_bypass() {
+        assert_eq!(install_command_has_manual_origin(),cfg!(all(target_os="linux",target_arch="aarch64")));
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        assert!(!download_candidate_ready(false,Link::Online,false,install_command_has_manual_origin(),true,false));
+    }
+
+    #[test]
+    fn w106_manual_download_automatic_and_offline_wait() {
+        for link in [Link::Offline,Link::Reconnecting{attempt:1,retry_in:0}] {
+            for fresh in [false,true] {
+                for manual in [false,true] {
+                    assert!(!download_candidate_ready(false,link,fresh,manual,true,false));
+                }
+            }
+        }
+        assert!(!download_candidate_ready(false,Link::Online,false,false,true,false));
+        assert!(download_candidate_ready(false,Link::Online,true,false,false,false));
+    }
+
+    #[test]
+    fn w106_manual_download_rejects_stale_owner_generation_turn_and_requeued_receipts() {
+        let mut catalog=ManualDownloadCatalog::default();
+        let s=scope();
+        catalog.begin(s);
+        let a=catalog.request(212680).unwrap();
+        assert!(catalog.request(212680).is_none());
+        assert!(catalog.request(3029110).is_none()); // bounded single target request
+        catalog.cancel(212680);
+        let b=catalog.request(212680).unwrap();
+        assert_ne!(a,b);
+        assert!(!catalog.finish(a,Some(app(212680))));
+        assert!(catalog.finish(b,Some(app(3029110)))); // wrong ID not retained
+        assert!(catalog.ready(&request(212680)).is_none());
+        assert!(!catalog.membership(ManualCatalogScope{owner:17,..s},HashSet::from([212680]),true));
+        assert!(!catalog.membership(ManualCatalogScope{generation:5,..s},HashSet::from([212680]),true));
+        assert!(!catalog.membership(ManualCatalogScope{turn:12,..s},HashSet::from([212680]),true));
+        assert!(!catalog.current(s.owner,5,Link::Online));
+        assert!(!catalog.current(s.owner,s.generation,Link::Offline));
+        catalog.retire();
+        assert!(!catalog.finish(b,Some(app(212680))));
+        assert!(catalog.request(212680).is_none());
+    }
+
+    #[test]
+    fn w106_manual_download_partial_entitlement_cannot_remove_unknown_dlc_or_guess_release() {
+        let mut catalog=proven();
+        let req=request(212680);
+        let mut row=app(req.app_id);
+        row.depots.push(model::DepotInfo{id:9,dlc_app:Some(777),manifests:vec![("public".into(),42,12)],..Default::default()});
+        catalog.metadata.insert(req.app_id,row.clone());
+        assert!(catalog.ready(&req).is_none()); // otherwise dropped_depots would remove unknown DLC
+        assert!(catalog.membership(scope(),HashSet::from([212680,777]),false));
+        assert!(catalog.ready(&req).is_some());
+        assert!(catalog.membership(scope(),HashSet::from([212680]),true));
+        assert!(catalog.ready(&req).is_some()); // authoritative absence, same normal update policy
+        row.branches.push(row.branches[0].clone());
+        catalog.metadata.insert(req.app_id,row.clone());
+        assert!(catalog.ready(&req).is_none()); // ambiguous release
+        row.branches.pop();
+        row.depots[0].manifests.clear();
+        catalog.metadata.insert(req.app_id,row);
+        assert!(catalog.ready(&req).is_none()); // DLC alone is not a base manifest
+    }
+
+    #[test]
+    fn w106_manual_download_membership_receipt_is_not_global_catalog_publication() {
+        let owner=scope().owner;
+        let mut refresh=offline::CacheRefresh::default();
+        let previous=refresh.begin(true);
+        let turn=refresh.begin(true);
+        let mut apps=HashMap::from([(17,app(17))]);
+        let receipt=|owner,turn|CatalogReceipt{owner,turn,update:CatalogUpdate::ManualMembership{
+            owned:HashSet::from([212680]),complete:true}};
+        assert!(matches!(receipt(17,turn).accept_detailed(owner,true,&mut refresh,&mut apps),CatalogAcceptOutcome::Ignored));
+        assert!(matches!(receipt(owner,previous).accept_detailed(owner,true,&mut refresh,&mut apps),CatalogAcceptOutcome::Ignored));
+        assert!(matches!(receipt(owner,turn).accept_detailed(owner,false,&mut refresh,&mut apps),CatalogAcceptOutcome::Ignored));
+        assert!(matches!(receipt(owner,turn).accept_detailed(owner,true,&mut refresh,&mut apps),
+            CatalogAcceptOutcome::ManualMembership{owner:o,turn:t,owned,complete:true} if o==owner && t==turn && owned.contains(&212680)));
+        assert!(!refresh.can_publish(true));
+        assert_eq!(apps.keys().copied().collect::<HashSet<_>>(),HashSet::from([17]));
+    }
+
+    #[test]
+    fn w106_manual_download_missing_app_requests_once_requires_membership_and_exact_metadata() {
+        let mut catalog=ManualDownloadCatalog::default();
+        catalog.begin(scope());
+        let ticket=catalog.request(3029110).unwrap();
+        assert!(catalog.finish(ticket,Some(app(3029110))));
+        assert!(catalog.ready(&request(3029110)).is_none()); // public metadata not ownership
+        assert!(catalog.membership(scope(),HashSet::from([3029110]),false));
+        assert!(catalog.ready(&request(3029110)).is_some());
+        assert!(catalog.membership(scope(),HashSet::from([212680]),true));
+        assert!(catalog.ready(&request(3029110)).is_none()); // withdrawn
+        assert!(catalog.request(9999).is_none()); // authoritative absence
+    }
+}
+
 type CatalogKey = Vec<(u32, u64, u32)>; // package, token, acquisition time
 
 #[derive(Default)]
@@ -3187,12 +3474,14 @@ impl Drop for CatalogRetryState {
 }
 
 enum CatalogUpdate {
+    ManualMembership { owned:HashSet<AppId>, complete:bool },
     RetryWithdrawn(HashSet<AppId>),
     Resolved(Result<pics::Catalog, Error>),
 }
 
 enum CatalogAcceptOutcome {
     Ignored,
+    ManualMembership { owner:SteamId, turn:u64, owned:HashSet<AppId>, complete:bool },
     IncompleteNeedsRetry,
     Resolved(Result<pics::Catalog, Error>),
 }
@@ -3211,7 +3500,8 @@ impl CatalogReceipt {
     ) -> Option<Result<pics::Catalog, Error>> {
         match self.accept_detailed(owner, online, refresh, apps) {
             CatalogAcceptOutcome::Resolved(res) => Some(res),
-            CatalogAcceptOutcome::Ignored | CatalogAcceptOutcome::IncompleteNeedsRetry => None,
+            CatalogAcceptOutcome::Ignored | CatalogAcceptOutcome::ManualMembership{..}
+                | CatalogAcceptOutcome::IncompleteNeedsRetry => None,
         }
     }
 
@@ -3223,6 +3513,8 @@ impl CatalogReceipt {
             return CatalogAcceptOutcome::Ignored;
         }
         match self.update {
+            CatalogUpdate::ManualMembership{owned,complete} =>
+                CatalogAcceptOutcome::ManualMembership{owner:self.owner,turn:self.turn,owned,complete},
             CatalogUpdate::RetryWithdrawn(withdrawn) => {
                 apps.retain(|id, _| !withdrawn.contains(id));
                 CatalogAcceptOutcome::Ignored
@@ -4243,6 +4535,7 @@ async fn online(
     let family_gate = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     let me = info.steam_id;
     let (cloud_tx, mut cloud_rx) = mpsc::unbounded_channel();
+    let (manual_app_tx,mut manual_app_rx)=mpsc::unbounded_channel::<ManualAppReceipt>();
     let mut achievement_reads = achievement_reads::Reads::default();
     let (conn_tx, _) = tokio::sync::watch::channel(conn.clone());
     let mut st = Online {
@@ -4278,8 +4571,9 @@ async fn online(
         active_req: None,
         throttle: Default::default(),
         download_games: Default::default(),
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         manual_requests: Default::default(),
+        manual_catalog: Default::default(),
+        manual_app_tx,
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         restored_paused: Default::default(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5879,8 +6173,9 @@ async fn online(
                                 }
                                 req
                             };
-                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                            st.manual_requests.insert(req.app_id);
+                            if install_command_has_manual_origin() {
+                                st.manual_requests.insert(req.app_id);
+                            }
                             st.queue.push_back(req);
                         }
                         st.pump(sink, &dl_tx);
@@ -5936,9 +6231,13 @@ async fn online(
                     if st.held.matches_cancel(app_id, expected, active, st.active_req.as_ref().map(|r| r.app_id), &st.queue) {
                         // No await between checking the snapshot and cancel_transfer's phase lock.
                         st.cancel_download(app_id, sink);
+                        st.pump(sink,&dl_tx);
                     }
                 }
-                Some(Command::CancelDownload { app_id }) => st.cancel_download(app_id, sink),
+                Some(Command::CancelDownload { app_id }) => {
+                    st.cancel_download(app_id,sink);
+                    st.pump(sink,&dl_tx);
+                }
                 Some(Command::ReorderDownloads(order)) => {
                     st.queue = reorder(std::mem::take(&mut st.queue), &order);
                     st.save_downloads(sink);
@@ -6103,7 +6402,28 @@ async fn online(
                     }
                 }
             },
+            Some(receipt)=manual_app_rx.recv() => {
+                let ticket=receipt.ticket;
+                if !st.manual_catalog.current(st.me,st.generation,st.link)
+                    || st.apps_fresh || !st.manual_requests.contains(&ticket.app_id)
+                    || !st.queue.iter().any(|r|r.app_id==ticket.app_id) {
+                    continue;
+                }
+                if st.manual_catalog.finish(ticket,receipt.app) {
+                    st.pump(sink,&dl_tx);
+                }
+            }
             Some(receipt) = apps_rx.recv() => {
+                // The normal catalog receipt still owns the withdrawal
+                // authority; retire any matching temporary install proof
+                // before a withdrawn app could start on its preview.
+                if receipt.owner==st.me && st.link==Link::Online && st.cache_refresh.accepts(receipt.turn) {
+                    match &receipt.update{
+                        CatalogUpdate::RetryWithdrawn(ids)=>st.manual_catalog.withdraw(ids),
+                        CatalogUpdate::Resolved(Ok(catalog))=>st.manual_catalog.withdraw(&catalog.withdrawn),
+                        _=>{},
+                    }
+                }
                 let result = match receipt.accept_detailed(
                     st.me,
                     st.link == Link::Online,
@@ -6111,6 +6431,13 @@ async fn online(
                     &mut st.apps,
                 ) {
                     CatalogAcceptOutcome::Ignored => continue,
+                    CatalogAcceptOutcome::ManualMembership{owner,turn,owned,complete} => {
+                        let scope=ManualCatalogScope{owner,generation:st.generation,turn};
+                        if st.manual_catalog.membership(scope,owned,complete) {
+                            st.pump(sink,&dl_tx);
+                        }
+                        continue;
+                    }
                     CatalogAcceptOutcome::IncompleteNeedsRetry => {
                         st.schedule_catalog_retry(&catalog_retry_tx);
                         continue;
@@ -6125,6 +6452,7 @@ async fn online(
                     }
                 };
                 st.catalog_retry.clear_on_complete();
+                st.manual_catalog.retire();
                 if let Some(checkpoint) = checkpoint {
                     checkpoint.publish();
                 }
@@ -6166,6 +6494,8 @@ async fn online(
                 }
                 st.catalog_retry.pending_timer = None;
                 let turn = st.cache_refresh.begin(true);
+                st.manual_catalog.begin(ManualCatalogScope{owner,generation,turn});
+                st.pump(sink,&dl_tx);
                 let created: Vec<(u32, u32)> = key.iter().map(|&(pkg, _, ts)| (pkg, ts)).collect();
                 let licenses: Vec<(u32, u64)> = key.iter().map(|&(pkg, tok, _)| (pkg, tok)).collect();
                 let previous = st.apps.keys().copied().collect();
@@ -6179,6 +6509,8 @@ async fn online(
                 st.catalog_worker.start(key, async move {
                     let result = pics::resolve(&conn, &licenses, &created, owner, previous, |withdrawn| {
                         let _ = tx.send(CatalogReceipt { owner, turn, update: CatalogUpdate::RetryWithdrawn(withdrawn) });
+                    }, |owned,complete| {
+                        let _=tx.send(CatalogReceipt{owner,turn,update:CatalogUpdate::ManualMembership{owned,complete}});
                     }).await;
                     let _ = tx.send(CatalogReceipt { owner, turn, update: CatalogUpdate::Resolved(result) });
                 });
@@ -6713,6 +7045,10 @@ impl Online {
                 self.catalog_worker.cancel();
                 self.catalog_retry.reset_for_licenses(accepted.then(|| key.clone()));
                 let turn = self.cache_refresh.begin(accepted);
+                self.manual_catalog.retire();
+                if accepted {
+                    self.manual_catalog.begin(ManualCatalogScope{owner:self.me,generation:self.generation,turn});
+                }
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 { self.apps_fresh = false; }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6737,6 +7073,8 @@ impl Online {
                 self.catalog_worker.start(key, async move {
                     let result = pics::resolve(&conn, &licenses, &created, owner, previous, |withdrawn| {
                         let _ = tx.send(CatalogReceipt { owner, turn, update: CatalogUpdate::RetryWithdrawn(withdrawn) });
+                    }, |owned,complete| {
+                        let _=tx.send(CatalogReceipt{owner,turn,update:CatalogUpdate::ManualMembership{owned,complete}});
                     }).await;
                     let _ = tx.send(CatalogReceipt { owner, turn, update: CatalogUpdate::Resolved(result) });
                 });
@@ -7285,8 +7623,8 @@ impl Online {
             if self.held.paused.is_some_and(|(id, _)| id == app_id) { self.held.paused = None; }
         }
         self.queue.retain(|q| q.app_id != app_id);
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.manual_requests.remove(&app_id);
+        self.manual_catalog.cancel(app_id);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         self.restored_paused.remove(&app_id);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -7340,47 +7678,132 @@ impl Online {
         }
     }
 
+    // One targeted full-app request at a time, only for a currently queued
+    // explicit manual install, never for a restored/background request.
+    // The normal PICS resolver can continue its independent catalog work.
+    fn request_manual_appinfo(&mut self) {
+        if self.apps_fresh || !self.manual_catalog.current(self.me,self.generation,self.link)
+            || self.conn.steam_id()!=self.me || !self.conn.is_logged_on() || self.conn.is_closed() {
+            return;
+        }
+        let manual=&self.manual_requests;
+        let verifying=&self.verifying;
+        let catalog=&mut self.manual_catalog;
+        let Some(ticket)=self.queue.iter()
+            .filter(|req|manual.contains(&req.app_id) && !verifying.contains_key(&req.app_id))
+            .find_map(|req|catalog.request(req.app_id)) else{return;};
+        let (conn,tx)=(self.conn.clone(),self.manual_app_tx.clone());
+        catalog.worker=Some(tokio::spawn(async move {
+            // Bounded per-queue-request, no persistent polling or public-info
+            // fallback. Future catalog turns can admit a new attempt.
+            let mut app=None;
+            for attempt in 0..2 {
+                if conn.is_closed() || !conn.is_logged_on() || conn.steam_id()!=ticket.scope.owner {break;}
+                if attempt!=0 {tokio::time::sleep(Duration::from_secs(1)).await;}
+                app=tokio::time::timeout(Duration::from_secs(30),
+                    pics::targeted_download_app(&conn,ticket.scope.owner,ticket.app_id)).await.ok().flatten();
+                if app.is_some(){break;}
+            }
+            let _=tx.send(ManualAppReceipt{ticket,app});
+        }));
+    }
+
+    // A complete, current license membership can settle a missing manual app
+    // even when unrelated app metadata is still sparse. Do not strand it in
+    // Queued or pretend public info bestowed ownership.
+    fn retire_unowned_manual_requests(&mut self,sink:&Sink) {
+        let Some(membership)=self.manual_catalog.membership.as_ref().filter(|p|p.complete) else{return;};
+        let denied:HashSet<_>=self.queue.iter().filter(|r|self.manual_requests.contains(&r.app_id)
+            && !membership.owned.contains(&r.app_id)).map(|r|r.app_id).collect();
+        if denied.is_empty(){return;}
+        let mut old=std::mem::take(&mut self.queue);
+        while let Some(req)=old.pop_front(){
+            if !denied.contains(&req.app_id){self.queue.push_back(req);continue;}
+            self.manual_requests.remove(&req.app_id);
+            self.manual_catalog.cancel(req.app_id);
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            self.held.hold(req,crate::download::held::Reason::NotReady);
+            #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+            sink(Event::DownloadFinished{app_id:req.app_id,result:Err("This game is not in the current owned license inventory.".into())});
+        }
+        self.save_downloads(sink);
+    }
+
     /// Start the next queued download if nothing is running.
     fn pump(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, crate::download::Failure>)>) {
         // The queue is reported after the next game leaves it, so the one
         // that's downloading isn't also listed as "queued".
-        if self.active.is_some() || self.link != Link::Online || !self.apps_fresh {
+        if self.active.is_some() || self.link != Link::Online {
             sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
             return;
         }
+        let fresh=self.apps_fresh;
+        let current=self.manual_catalog.current(self.me,self.generation,self.link)
+            && self.conn.steam_id()==self.me && self.conn.is_logged_on() && !self.conn.is_closed();
+        if !fresh && current {
+            self.retire_unowned_manual_requests(sink);
+            self.request_manual_appinfo();
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let (req, app) = loop {
-            let checks = &self.verifying;
-            let Some(mut req) = odin_verify::next_ready(&mut self.queue, |req| checks.contains_key(&req.app_id)) else {
-                sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
+        let (req,app,owned)=loop {
+            let checks=&self.verifying;
+            let manual=&self.manual_requests;
+            let catalog=&self.manual_catalog;
+            let Some(mut req)=odin_verify::next_ready(&mut self.queue,|req|
+                !download_candidate_ready(false,Link::Online,fresh,manual.contains(&req.app_id),
+                    current && catalog.ready(req).is_some(),checks.contains_key(&req.app_id))) else {
+                sink(Event::DownloadQueue(self.queue.iter().map(|q|q.app_id).collect()));
                 return;
             };
-            let reason = if let Some(app) = self.apps.get(&req.app_id) {
-                if self.held.dispatch(&mut req, app) {
-                    break (req, app.clone());
-                }
-                crate::download::held::Reason::ReleaseChanged
-            } else {
-                crate::download::held::Reason::NotReady
-            };
+            let reason=if fresh {
+                if let Some(app)=self.apps.get(&req.app_id) {
+                    if self.held.dispatch(&mut req,app) {
+                        break (req,app.clone(),self.apps.keys().copied().collect::<HashSet<_>>());
+                    }
+                    crate::download::held::Reason::ReleaseChanged
+                }else{crate::download::held::Reason::NotReady}
+            }else if current && self.manual_requests.contains(&req.app_id) {
+                if let Some((app,owned))=self.manual_catalog.ready(&req) {
+                    // No global readiness override, no storage review or
+                    // dismissed-release retry minted from a metadata reply.
+                    if self.held.dispatch_manual_current(&mut req,app) {
+                        break (req,app.clone(),owned.clone());
+                    }
+                    crate::download::held::Reason::ReleaseChanged
+                }else{crate::download::held::Reason::NotReady}
+            }else{crate::download::held::Reason::NotReady};
             self.manual_requests.remove(&req.app_id);
-            self.held.hold(req, reason);
+            self.manual_catalog.cancel(req.app_id);
+            self.held.hold(req,reason);
             self.save_downloads(sink);
         };
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let (req, app) = {
-            let next = self.queue.pop_front();
-            sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
-            let Some(req) = next else { return };
-            let Some(app) = self.apps.get(&req.app_id).cloned() else {
-                let _ = done.send((req.app_id, Err("Your library is still loading. Try again in a moment.".into())));
+        let (req,app,owned)={
+            let next=self.queue.iter().position(|req|
+                download_candidate_ready(false,Link::Online,fresh,self.manual_requests.contains(&req.app_id),
+                    current && self.manual_catalog.ready(req).is_some(),self.verifying.contains_key(&req.app_id)))
+                .and_then(|index|self.queue.remove(index));
+            sink(Event::DownloadQueue(self.queue.iter().map(|q|q.app_id).collect()));
+            let Some(req)=next else{return;};
+            let snapshot=if fresh {
+                self.apps.get(&req.app_id).cloned().map(|app|(app,self.apps.keys().copied().collect::<HashSet<_>>()))
+            }else if current && self.manual_requests.contains(&req.app_id) {
+                self.manual_catalog.ready(&req).map(|(app,owned)|(app.clone(),owned.clone()))
+            }else{None};
+            let Some((app,owned))=snapshot else{
+                self.manual_requests.remove(&req.app_id);
+                self.manual_catalog.cancel(req.app_id);
+                let _=done.send((req.app_id,Err("Your library is still loading. Try again in a moment.".into())));
                 return;
             };
-            (req, app)
+            (req,app,owned)
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
         let app_id = req.app_id;
+        // A consumed manual receipt is tied to this one queued request.
+        let _manual=self.manual_requests.remove(&app_id);
+        self.manual_catalog.cancel(app_id);
         self.active_req = Some(req.clone());
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.save_downloads(sink);
@@ -7393,7 +7816,7 @@ impl Online {
         progress.concurrency.store(self.concurrency, std::sync::atomic::Ordering::Relaxed);
         self.throttle = Default::default();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { self.throttle.priority = self.manual_requests.remove(&app_id); }
+        { self.throttle.priority = _manual; }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         if self.restored_paused.remove(&app_id) {
             // Persisted pauses require explicit user recovery. A connectivity
@@ -7403,7 +7826,6 @@ impl Online {
         }
         self.active = Some((app_id, progress.clone()));
         self.refresh_active_throttle(sink);
-        let owned: std::collections::HashSet<AppId> = self.apps.keys().copied().collect();
         let (conn_rx, cell, me, done, sink2) = (self.conn_tx.subscribe(), self.download_cell.unwrap_or(self.cell_id), self.me, done.clone(), sink.clone());
         let host = self.download_host.clone();
 
@@ -9473,6 +9895,10 @@ impl Online {
 
     fn set_link(&mut self, link: Link, sink: &Sink) {
         if self.link != link {
+            if link!=Link::Online {
+                self.manual_catalog.retire();
+                self.apps_fresh=false;
+            }
             // GoOffline while a reconnect is pending does not call drop_connection.
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if link == Link::Offline { self.held.disconnected(false); }
@@ -9509,6 +9935,8 @@ impl Online {
             self.save_cache();
         }
         self.catalog_worker.cancel();
+        self.manual_catalog.retire();
+        self.apps_fresh=false;
         self.catalog_retry.clear_on_disconnect();
         self.cache_refresh.disconnected();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

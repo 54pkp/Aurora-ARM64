@@ -590,6 +590,22 @@ fn reusable_cache(prior: Option<Cache>, language: &str, now: u64) -> Option<Cach
     sweepable_cache(prior, language).filter(|c| is_incremental_window(c, now))
 }
 
+// Only positively resolved memberships of packages in this exact accepted
+// license list. An unknown/denied/missing package is *not* negative evidence
+// for any app or DLC, even when a catalog gap classifier treats it terminal.
+fn manual_membership(cache:&Cache,licenses:&[(u32,u64)]) -> (HashSet<AppId>,bool) {
+    let owned=licenses.iter().filter(|(id,_)|*id!=0)
+        .filter_map(|(id,_)|cache.packages.get(id)).flatten().copied()
+        .filter(|id|*id!=0).collect();
+    let complete=licenses.iter().all(|(id,_)|*id!=0 && cache.packages.contains_key(id));
+    (owned,complete)
+}
+
+fn deliver_manual_membership(cache:&Cache,licenses:&[(u32,u64)],callback:&(impl Fn(HashSet<AppId>,bool)+Sync)) {
+    let (owned,complete)=manual_membership(cache,licenses);
+    callback(owned,complete);
+}
+
 /// The library for these licenses. With a saved library, only the packages
 /// and apps that changed since are fetched (falling back to a 2-phase
 /// `meta_data_only=true` sweep when a valid local cache exists, or a full
@@ -598,6 +614,7 @@ pub(super) async fn resolve(
     conn: &Connection, licenses: &[(u32, u64)], created: &[(u32, u32)],
     steam_id: model::SteamId, mut previous: HashSet<AppId>,
     before_retry: impl FnOnce(HashSet<AppId>),
+    manual_membership_ready: impl Fn(HashSet<AppId>,bool)+Send+Sync,
 ) -> Result<Catalog> {
     let started = std::time::Instant::now();
     let language = artwork_language();
@@ -614,14 +631,14 @@ pub(super) async fn resolve(
     let mut current = changes.as_ref().map(|c| c.current_change_number()).unwrap_or(0);
     let (cache, how) = match (base_cache, changes) {
         (Some(c), Ok(ch)) if can_incremental && incremental_from(&ch, c.change_number) => {
-            let (c, fetched) = update(conn, licenses, c, &ch, language, &previous).await?;
+            let (c, fetched) = update(conn, licenses, c, &ch, language, &previous, &manual_membership_ready).await?;
             (c, format!("{fetched} changed (change {})", ch.current_change_number()))
         }
         (Some(c), _) if !c.apps.is_empty() && !c.app_meta.is_empty() => {
-            let (c, dirty_apps, kept_apps) = full_with_metadata_sweep(conn, licenses, c, language, &previous).await?;
+            let (c, dirty_apps, kept_apps) = full_with_metadata_sweep(conn, licenses, c, language, &previous, &manual_membership_ready).await?;
             (c, format!("meta_data_only sweep ({dirty_apps} dirty, {kept_apps} unchanged)"))
         }
-        _ => (full(conn, licenses, language, &previous).await?, "full refresh".to_string()),
+        _ => (full(conn, licenses, language, &previous, &manual_membership_ready).await?, "full refresh".to_string()),
     };
     let mut cache = cache;
     let withdrawn_before_retry = withdrawn_apps(&previous_packages, &cache.packages, licenses);
@@ -656,6 +673,9 @@ pub(super) async fn resolve(
             Err(_) => tracing::warn!("PICS gap retry deadline elapsed"),
         }
     }
+    // Retry can resolve previously missing package memberships. This separate
+    // receipt never certifies the overall catalog or a cache checkpoint.
+    deliver_manual_membership(&cache,licenses,&manual_membership_ready);
     // If the initial changes_since probe failed transiently, query once more
     // so a completed full refresh can still persist a valid watermark.
     if current == 0 && !conn.is_closed() {
@@ -725,7 +745,8 @@ async fn changes_since(conn: &Connection, since: u32) -> Result<CMsgClientPicsCh
 }
 
 /// Everything, from scratch.
-async fn full(conn: &Connection, licenses: &[(u32, u64)], language: &str, previous: &HashSet<AppId>) -> Result<Cache> {
+async fn full(conn: &Connection, licenses: &[(u32, u64)], language: &str, previous: &HashSet<AppId>,
+    membership:&(impl Fn(HashSet<AppId>,bool)+Sync)) -> Result<Cache> {
     let pkg_reply = package_apps_detailed(conn, licenses).await?;
     let ids: BTreeSet<AppId> = pkg_reply.packages.values().flatten().copied().collect();
     tracing::info!(
@@ -736,6 +757,7 @@ async fn full(conn: &Connection, licenses: &[(u32, u64)], language: &str, previo
     );
     let mut cache = Cache { full_at: unix_now(), ..Default::default() };
     record_packages_detailed(&mut cache, licenses, pkg_reply);
+    deliver_manual_membership(&cache,licenses,membership);
     fetch_apps(conn, &mut cache, ids.into_iter().collect(), language, previous).await?;
     Ok(cache)
 }
@@ -959,6 +981,7 @@ async fn full_with_metadata_sweep(
     mut cache: Cache,
     language: &str,
     previous: &HashSet<AppId>,
+    membership:&(impl Fn(HashSet<AppId>,bool)+Sync),
 ) -> Result<(Cache, usize, usize)> {
     let sweep_started = std::time::Instant::now();
     // Phase A1: sweep owned packages that have cached change_numbers.
@@ -974,6 +997,7 @@ async fn full_with_metadata_sweep(
         record_packages_detailed(&mut cache, &dirty_packages, fresh);
     }
 
+    deliver_manual_membership(&cache,licenses,membership);
     // Phase A2: sweep all owned apps with `meta_data_only=true` without wiping `cache.apps`.
     let all_ids: Vec<AppId> = cache.packages.values().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect();
     let app_sweep_replies = sweep_apps_metadata(conn, &all_ids).await;
@@ -1011,13 +1035,15 @@ fn prepare_incremental_app_fetch(
 }
 
 /// Only what changed: new or changed packages, then new or changed apps.
-async fn update(conn: &Connection, licenses: &[(u32, u64)], mut cache: Cache, ch: &CMsgClientPicsChangesSinceResponse, language: &str, previous: &HashSet<AppId>) -> Result<(Cache, usize)> {
+async fn update(conn: &Connection, licenses: &[(u32, u64)], mut cache: Cache, ch: &CMsgClientPicsChangesSinceResponse, language: &str, previous: &HashSet<AppId>,
+    membership:&(impl Fn(HashSet<AppId>,bool)+Sync)) -> Result<(Cache, usize)> {
     let changed_packages: HashSet<u32> = ch.package_changes.iter().map(|p| p.packageid()).collect();
     let stale = stale_packages(&mut cache, licenses, &changed_packages);
     if !stale.is_empty() {
         let fresh = package_apps_detailed(conn, &stale).await?;
         record_packages_detailed(&mut cache, &stale, fresh);
     }
+    deliver_manual_membership(&cache,licenses,membership);
     let changed_apps: HashSet<AppId> = ch.app_changes.iter().map(|a| a.appid()).collect();
     let fetch = prepare_incremental_app_fetch(&mut cache, &changed_apps, previous);
     let n = fetch.len();
@@ -1439,6 +1465,23 @@ async fn catalog_app_info_counted(conn: &Connection, ids: &[AppId], language: &s
     .await;
     token_counts.merge(&retry_tokens);
     Ok(CatalogBatchReply { apps, unknown, terminal, meta, tokens: token_counts, counts })
+}
+
+// The targeted result is read from the same strict CM/HTTP PICS path as
+// the catalog but has no cache/publication authority. Entitlement is checked
+// independently using the current accepted package-membership receipt.
+fn exact_manual_metadata(mut batch:CatalogBatchReply,id:AppId)->Option<OwnedApp> {
+    if id==0 || batch.apps.len()!=1 || batch.unknown.contains(&id) || batch.terminal.contains(&id)
+        || batch.counts.appid_mismatch!=0 || batch.counts.foreign_rows!=0 {return None;}
+    batch.apps.pop().filter(|a|a.app_id==id && LIBRARY_TYPES.contains(&a.kind.as_str()))
+}
+
+pub(super) async fn targeted_download_app(conn:&Connection,owner:model::SteamId,id:AppId)->Option<OwnedApp> {
+    let current=||owner!=0 && conn.steam_id()==owner && conn.is_logged_on() && !conn.is_closed();
+    if id==0 || !current(){return None;}
+    let batch=catalog_app_info_counted(conn,&[id],artwork_language()).await.ok()?;
+    if !current(){return None;}
+    exact_manual_metadata(batch,id)
 }
 
 async fn fetch_apps(conn: &Connection, cache: &mut Cache, ids: Vec<AppId>, language: &str, previous: &HashSet<AppId>) -> Result<()> {
@@ -5583,5 +5626,40 @@ mod w177_library_tests {
         assert_eq!((app.library_sort.release, app.library_sort.review_percent, app.library_sort.metacritic), (Some(123), Some(87), Some(79)));
         let packages = BTreeMap::from([(1, vec![11,12]), (2, vec![11]), (3, vec![13])]);
         assert_eq!(first_acquisition(&packages, &[(1, 120),(2, 100),(3, 0),(4,90)]), HashMap::from([(11,100),(12,120)]));
+    }
+}
+
+
+#[cfg(test)]
+mod w106_manual_download_pics_tests {
+    use super::*;
+
+    #[test]
+    fn w106_manual_download_memberships_do_not_use_stale_or_denied_packages_as_absence() {
+        let mut cache=Cache::default();
+        cache.packages.insert(1,vec![212680,3029110]);
+        cache.packages.insert(9,vec![9999]); // no longer in current licenses
+        cache.terminal_rejections.insert_denied_or_unknown_package(2);
+        let (owned,complete)=manual_membership(&cache,&[(1,0),(2,0)]);
+        assert_eq!(owned,HashSet::from([212680,3029110]));
+        assert!(!complete);
+        cache.packages.insert(2,vec![]); // explicit valid empty membership
+        let (_,complete)=manual_membership(&cache,&[(1,0),(2,0)]);
+        assert!(complete);
+    }
+
+    #[test]
+    fn w106_manual_download_targeted_pics_requires_one_exact_library_row() {
+        let app=|id|OwnedApp{app_id:id,kind:"game".into(),..Default::default()};
+        let row=|apps|CatalogBatchReply{apps,..Default::default()};
+        assert_eq!(exact_manual_metadata(row(vec![app(212680)]),212680).unwrap().app_id,212680);
+        assert!(exact_manual_metadata(row(vec![app(3029110)]),212680).is_none());
+        assert!(exact_manual_metadata(row(vec![app(212680),app(212680)]),212680).is_none());
+        let mut bad=row(vec![app(212680)]);
+        bad.counts.appid_mismatch=1;
+        assert!(exact_manual_metadata(bad,212680).is_none());
+        let mut bad=row(vec![app(212680)]);
+        bad.unknown.insert(212680);
+        assert!(exact_manual_metadata(bad,212680).is_none());
     }
 }

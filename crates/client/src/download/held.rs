@@ -307,9 +307,15 @@ impl Queue {
 
     pub(crate) fn admit_manual(&self, req: &mut InstallRequest, app: Option<&model::OwnedApp>) -> bool {
         if self.has(req.app_id) { return false; }
-        self.pin(req, app);
+        if self.catalog_ready {
+            self.pin(req, app);
+        } else if let Some(target)=req.target.as_mut() {
+            // No catalog-wide release proof yet. Keep a previously pinned
+            // release, but do not mint or carry a dismissed-release retry.
+            target.retry=None;
+        }
         if let Some(mark) = self.dismissed.get(&req.app_id) {
-            if frozen(req).is_some() {
+            if self.catalog_ready && frozen(req).is_some() {
                 if let Some(target) = req.target.as_mut() { target.retry = Some(mark.row_id); }
             }
         }
@@ -359,11 +365,11 @@ impl Queue {
         }
     }
 
-    fn allowed(&self, req: &InstallRequest, now: Option<&Release>, manual: bool) -> bool {
+    fn allowed(&self, req: &InstallRequest, now: Option<&Release>, manual: bool, ready: bool) -> bool {
         let pinned = frozen(req);
         if pinned.is_some() && pinned != now { return false; }
         let Some(mark) = self.dismissed.get(&req.app_id) else { return true };
-        if !self.catalog_ready || pinned.is_none() { return false; }
+        if !ready || pinned.is_none() { return false; }
         let retry = req.target.as_ref().and_then(|t| t.retry);
         !mark.blocks(now) || (manual && retry == Some(mark.row_id))
     }
@@ -374,7 +380,7 @@ impl Queue {
         let Some(index) = self.rows.iter().position(|row| row.ticket == key || row.reconnect_ticket() == Some(key)) else { return false };
         let req = &self.rows[index].request;
         let now = self.release(req, apps.get(&req.app_id));
-        if self.allowed(req, now.as_ref(), false) { return true; }
+        if self.allowed(req, now.as_ref(), false, self.catalog_ready) { return true; }
         let row = &mut self.rows[index];
         row.reason = Reason::ReleaseChanged;
         row.network_ticket = None;
@@ -387,10 +393,25 @@ impl Queue {
 
     pub(crate) fn dispatch(&mut self, req: &mut InstallRequest, app: &model::OwnedApp) -> bool {
         let now = self.release(req, Some(app));
+        self.dispatch_release(req, app, now, self.catalog_ready)
+    }
+
+    /// Only the session's explicit manual path may call this, after accepting
+    /// complete per-app metadata and current owned package membership for the
+    /// same owner/connection/queue request. It never grants global readiness,
+    /// revives a held request, or synthesizes a skipped-release retry ticket.
+    pub(crate) fn dispatch_manual_current(&mut self, req: &mut InstallRequest, app: &model::OwnedApp) -> bool {
+        if self.has(req.app_id) {return false;}
+        let now=Release::lookup(&req.branch,&app.branches);
+        if now.is_none() {return false;}
+        self.dispatch_release(req,app,now,true)
+    }
+
+    fn dispatch_release(&mut self, req:&mut InstallRequest, app:&model::OwnedApp, now:Option<Release>, ready:bool)->bool {
         // A depot may reuse public files on a known beta, but a missing
         // or locked beta must not install public files under that beta name.
         if req.branch != "public" && now.is_none() { return false; }
-        if !self.catalog_ready || req.app_id != app.app_id || !self.allowed(req, now.as_ref(), true) {
+        if !ready || req.app_id != app.app_id || !self.allowed(req, now.as_ref(), true, ready) {
             return false;
         }
         if let Some(target) = &mut req.target { target.release = now; }
@@ -462,7 +483,7 @@ impl Queue {
                 self.hold(req.clone(), Reason::Transfer(failure.message.clone()));
                 // A manual cancel may beat the terminal network report. Its
                 // existing frozen-release hold must not mint a new capability.
-                if failure.is_transient_network() && self.allowed(req, frozen(req), false) {
+                if failure.is_transient_network() && self.allowed(req, frozen(req), false, self.catalog_ready) {
                     if let Some(row) = self.rows.last_mut() {
                         row.network_ticket = Some(NetworkTicket { key: ticket(), source_job: Some(source_job) });
                     }
@@ -742,7 +763,7 @@ impl Queue {
             let id = req.app_id;
             if !ready || !self.catalog_ready || !super::odin::allows_network_recovery() || self.unreadable || self.damaged || self.unsaved
                 || self.rows.iter().filter(|r| r.request.app_id == id).count() != 1
-                || self.worker.is_some() || !queue.is_empty() || !self.allowed(req, frozen(req), false) {
+                || self.worker.is_some() || !queue.is_empty() || !self.allowed(req, frozen(req), false, self.catalog_ready) {
                 return false;
             }
             if let Err(reason) = Target::check_reconnect(req) {
@@ -835,6 +856,41 @@ mod tests {
 
     fn live() -> Queue {
         Queue { catalog_ready: true, ..Queue::default() }
+    }
+
+    #[test]
+    fn w106_manual_current_dispatch_does_not_grant_catalog_or_background_readiness() {
+        let mut q=Queue::default();
+        let successful=app("public",7);
+        let mut req=request("public");
+        assert!(q.admit_manual(&mut req,None));
+        assert!(!q.dispatch(&mut req,&successful));
+        assert!(q.dispatch_manual_current(&mut req,&successful));
+        assert!(!q.catalog_ready);
+        assert_eq!(frozen(&req),Some(&Release{branch:"public".into(),build_id:7}));
+        q.complete(17,Some(&req),Ok(()));
+        assert!(!q.dispatch(&mut request("public"),&successful)); // auto/restore remains gated
+    }
+
+    #[test]
+    fn w106_manual_current_dispatch_preserves_frozen_release_and_dismissed_hold() {
+        let old=app("public",7);
+        let current=app("public",8);
+        let mut q=live();
+        let mut req=request("public");
+        q.pin(&mut req,Some(&old));
+        q.catalog_ready=false;
+        assert!(q.admit_manual(&mut req,None));
+        assert!(!q.dispatch_manual_current(&mut req,&current)); // pinned selection changed
+        assert!(!q.dispatch_manual_current(&mut request("public"),&app("public",0)));
+        q.dismiss(&req);
+        let mut fresh_request=request("public");
+        assert!(q.admit_manual(&mut fresh_request,None));
+        assert!(!q.dispatch_manual_current(&mut fresh_request,&old)); // no retry ticket minted from stale request
+        q.hold(req,Reason::Saved);
+        assert!(!q.dispatch_manual_current(&mut request("public"),&current)); // held review is still required
+        assert!(!q.catalog_ready);
+        assert!(q.worker().is_none());
     }
 
     #[test]
