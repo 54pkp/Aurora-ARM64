@@ -28,16 +28,21 @@ pub(super) enum Scope {
     Library,
     Store,
     Friends,
+    Hidden,
 }
 
 impl Scope {
+    #[cfg(test)]
     pub(super) const ALL: [Self; 4] = [Self::All, Self::Library, Self::Store, Self::Friends];
 
     pub(super) fn shows(self, source: Source) -> bool {
         matches!((self, source),
-            (Self::All, _) | (Self::Library, Source::Library) | (Self::Store, Source::Store))
+            (Self::All, Source::Library | Source::Store)
+            | (Self::Library, Source::Library) | (Self::Store, Source::Store)
+            | (Self::Hidden, Source::Hidden))
     }
 
+    #[cfg(test)]
     pub(super) fn shoulder(self, lb: bool, rb: bool) -> Option<Self> {
         let delta = match (lb, rb) {
             (true, false) => Self::ALL.len() - 1,
@@ -53,6 +58,7 @@ impl Scope {
 pub(super) enum Source {
     Library,
     Store,
+    Hidden,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -107,6 +113,7 @@ pub(super) struct Visit {
     focus_anchor: Option<FocusAnchor>,
     library_count: Option<usize>,
     store_count: Option<usize>,
+    hidden_matches: std::collections::BTreeSet<AppId>,
     pub(super) scope: Scope,
 }
 
@@ -133,6 +140,7 @@ impl Visit {
             self.focus_anchor = None;
             self.library_count = None;
             self.store_count = None;
+            self.hidden_matches.clear();
             self.query.clear();
             self.query.push_str(query);
             self.edit_epoch = edit_epoch;
@@ -176,6 +184,8 @@ impl Visit {
         let slot = match source {
             Source::Library => &mut self.library_count,
             Source::Store => &mut self.store_count,
+            // Hidden identity/count is supplied atomically by its current row set.
+            Source::Hidden => return false,
         };
         if *slot != count {
             *slot = count;
@@ -183,6 +193,16 @@ impl Visit {
         } else {
             false
         }
+    }
+
+    /// Only exact current-query hidden IDs may be actionable. Removing a
+    /// hidden match invalidates that row before a new frame's input is handled.
+    pub(super) fn set_hidden_matches(&mut self, ids: impl IntoIterator<Item = AppId>) {
+        self.hidden_matches = if self.query.trim().is_empty() {
+            Default::default()
+        } else {
+            ids.into_iter().filter(|id| *id != 0).collect()
+        };
     }
 
     pub(super) fn pill_count(&self, scope: Scope) -> Option<usize> {
@@ -199,6 +219,7 @@ impl Visit {
                 (None, None) => None,
             },
             Scope::Friends => None,
+            Scope::Hidden => Some(self.hidden_matches.len()),
         }
     }
 
@@ -264,6 +285,8 @@ impl Visit {
         let eligible = match key.source {
             Source::Library => owner.account != 0 || owner.demo,
             Source::Store => owner.can_read_store(),
+            Source::Hidden => owner.account != 0 && !owner.demo
+                && !query.trim().is_empty() && self.hidden_matches.contains(&key.app),
         };
         let query_eligible = !query.is_empty()
             || (key.source == Source::Library && owner.account != 0 && !owner.demo
@@ -540,6 +563,32 @@ mod tests {
         view.sync(other.clone(), "", 1, 1, false);
         assert!(!view.current(lib, &other, "", 1));
         assert_eq!(view.focus_anchor(), None);
+    }
+
+    #[test]
+    fn library_search_hidden_identity_retires_on_membership_query_owner_or_scope() {
+        let who = owner(7, "english");
+        let mut view = Visit::default();
+        view.sync(who.clone(), "Portal", 1, 1, false);
+        let hidden = view.key(Source::Hidden, 42);
+        view.set_hidden_matches([42, 42, 0, 43]);
+        assert_eq!(view.pill_count(Scope::Hidden), Some(2));
+        assert!(!view.current(hidden, &who, "Portal", 1));
+        view.scope = Scope::Hidden;
+        assert!(view.current(hidden, &who, "Portal", 1));
+        assert!(!view.current(view.key(Source::Library, 42), &who, "Portal", 1));
+        assert!(!view.current(view.key(Source::Hidden, 99), &who, "Portal", 1));
+        view.remember_focus(FocusAnchor::Row(hidden));
+        view.set_hidden_matches([43]);
+        assert!(!view.current(hidden, &who, "Portal", 1));
+        assert_eq!(view.reconcile_focus(None, true), Some(Scope::Hidden));
+        view.sync(who.clone(), "", 2, 1, false);
+        view.set_hidden_matches([42]);
+        assert!(!view.current(view.key(Source::Hidden, 42), &who, "", 2));
+        let other = owner(8, "english");
+        view.sync(other.clone(), "Portal", 3, 1, false);
+        view.scope = Scope::Hidden;
+        assert!(!view.current(view.key(Source::Hidden, 42), &other, "Portal", 3));
     }
 
     #[test]

@@ -29,8 +29,7 @@ use ui::{icons, widgets as w};
 
 type LibraryHits = std::sync::Arc<Vec<(AppId, String, bool)>>;
 
-/// Official SteamOS `tb1d1.search.all` 5-tab category strip in exact order:
-/// `All | Library | Friends | Store | Tools`.
+/// Official SteamOS Search: 5 tabs plus Hidden only for current nonblank matches.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 enum SearchTab {
     #[default]
@@ -39,6 +38,7 @@ enum SearchTab {
     Friends,
     Store,
     Tools,
+    Hidden,
 }
 
 impl SearchTab {
@@ -50,14 +50,50 @@ impl SearchTab {
         Self::Tools,
     ];
 
-    fn label(self) -> String {
-        match self {
-            Self::All => i18n::steam_loc_or("#AppHub_Nav_All", t!("All")),
-            Self::Library => i18n::steam_loc_or("#EventCalendar_GameSource_library", t!("Library")),
-            Self::Friends => i18n::steam_loc_or("#ServerBrowser_Friends", t!("Friends")),
-            Self::Store => i18n::steam_loc_or("#StoreLink_Label", t!("Store")),
-            Self::Tools => i18n::steam_loc_or("#AppType_4", t!("Tools")),
+    const WITH_HIDDEN: [Self; 6] = [
+        Self::All, Self::Library, Self::Friends, Self::Store, Self::Tools, Self::Hidden,
+    ];
+
+    fn visible(query: &str, hidden_hits: usize) -> &'static [Self] {
+        if !query.trim().is_empty() && hidden_hits > 0 {
+            &Self::WITH_HIDDEN
+        } else {
+            &Self::ALL
         }
+    }
+
+    fn token(self) -> &'static str {
+        match self {
+            Self::All => "#SearchTab_All",
+            Self::Library => "#SearchTab_Library",
+            Self::Friends => "#SearchTab_Friends",
+            Self::Store => "#SearchTab_Store",
+            Self::Tools => "#SearchTab_Tools",
+            Self::Hidden => "#SearchTab_Hidden",
+        }
+    }
+
+    // The shared offline catalog predates these seven official keys.
+    // Use the observed Valve locale value only if the native resolver has no
+    // installed-bundle entry; never fall back to a different domain's label.
+    fn official_fallback(self, lang: i18n::Lang) -> &'static str {
+        let labels = match self {
+            Self::All => ["All", "\u{5168}\u{90e8}", "\u{412}\u{441}\u{451}", "Tout", "Todos"],
+            Self::Library => ["Library", "\u{5e93}", "\u{411}\u{438}\u{431}\u{43b}\u{438}\u{43e}\u{442}\u{435}\u{43a}\u{430}", "Biblioth\u{e8}que", "Biblioteca"],
+            Self::Friends => ["Friends", "\u{597d}\u{53cb}", "\u{414}\u{440}\u{443}\u{437}\u{44c}\u{44f}", "Contacts", "Amigos"],
+            Self::Store => ["Store", "\u{5546}\u{5e97}", "\u{41c}\u{430}\u{433}\u{430}\u{437}\u{438}\u{43d}", "Magasin", "Tienda"],
+            Self::Tools => ["Tools", "\u{5de5}\u{5177}", "\u{418}\u{43d}\u{441}\u{442}\u{440}\u{443}\u{43c}\u{435}\u{43d}\u{442}\u{44b}", "Outils", "Herramientas"],
+            Self::Hidden => ["Hidden", "\u{5df2}\u{9690}\u{85cf}", "\u{421}\u{43a}\u{440}\u{44b}\u{442}\u{43e}\u{435}", "Masqu\u{e9}s", "Ocultos"],
+        };
+        labels[search_locale_index(lang)]
+    }
+
+    fn label(self) -> String {
+        self.label_for_lang(i18n::language())
+    }
+
+    fn label_for_lang(self, lang: i18n::Lang) -> String {
+        i18n::steam_loc_for_lang(lang, self.token(), self.official_fallback(lang))
     }
 
     fn projection_scope(self) -> Scope {
@@ -66,15 +102,41 @@ impl SearchTab {
             Self::Library | Self::Tools => Scope::Library,
             Self::Friends => Scope::Friends,
             Self::Store => Scope::Store,
+            Self::Hidden => Scope::Hidden,
         }
     }
 
-    fn shoulder(self, lb: bool, rb: bool) -> Option<Self> {
-        let _ = self.projection_scope().shoulder(lb, rb)?;
-        let delta = if lb { Self::ALL.len() - 1 } else { 1 };
-        let at = Self::ALL.iter().position(|t| *t == self)?;
-        Some(Self::ALL[(at + delta) % Self::ALL.len()])
+    fn shoulder(self, lb: bool, rb: bool, tabs: &[Self]) -> Option<Self> {
+        let delta = match (lb, rb) {
+            (true, false) => tabs.len().checked_sub(1)?,
+            (false, true) => 1,
+            _ => return None,
+        };
+        let at = tabs.iter().position(|t| *t == self)?;
+        Some(tabs[(at + delta) % tabs.len()])
     }
+}
+
+fn search_locale_index(lang: i18n::Lang) -> usize {
+    match lang {
+        i18n::Lang::English => 0,
+        i18n::Lang::SimplifiedChinese => 1,
+        i18n::Lang::Russian => 2,
+        i18n::Lang::French => 3,
+        i18n::Lang::Spanish => 4,
+    }
+}
+
+const IN_LIBRARY_TOKEN: &str = "#GameCapsule_InLibrary";
+
+fn in_library_fallback(lang: i18n::Lang) -> &'static str {
+    ["In library", "\u{5728}\u{5e93}\u{4e2d}",
+        "\u{412} \u{431}\u{438}\u{431}\u{43b}\u{438}\u{43e}\u{442}\u{435}\u{43a}\u{435}",
+        "Dans votre biblioth\u{e8}que", "En la biblioteca"][search_locale_index(lang)]
+}
+
+fn in_library_badge(lang: i18n::Lang) -> String {
+    i18n::steam_loc_for_lang(lang, IN_LIBRARY_TOKEN, in_library_fallback(lang))
 }
 
 #[derive(Clone, Default)]
@@ -117,6 +179,8 @@ impl SearchCounts {
             SearchTab::Friends => self.friends,
             SearchTab::Store => self.store,
             SearchTab::Tools => self.tools,
+            // Hidden belongs to the independent current-query projection.
+            SearchTab::Hidden => None,
             // Sum only known source counts, as for a typed query.
             SearchTab::All => [self.library, self.friends, self.store, self.tools]
                 .into_iter()
@@ -148,6 +212,7 @@ enum UnifiedCard<'a> {
     Library {
         id: AppId,
         title: &'a str,
+        source: Source,
     },
     Friend(&'a FriendSearchHit),
     Store(&'a store::Item),
@@ -237,6 +302,81 @@ fn library_visibility(owner: &Owner, f: &mut Frame) -> Option<LibraryVisibility>
         Some(LibraryVisibility::new(cx.state.steam_id, lib.collections_rev(), hidden))
     })
     .flatten()
+}
+
+// The ordinary global_library_hits helper deliberately withholds hidden
+// games. Keep that cache unchanged; this separately keyed projection uses the
+// exact same owner/hidden snapshot, title matching and ranking.
+#[derive(Clone)]
+struct CachedHiddenRows {
+    query: String,
+    visibility: LibraryVisibility,
+    revisions: (u64, u64, u64),
+    prefer_han: bool,
+    rows: LibraryHits,
+}
+
+fn hidden_library_rows(
+    state: &client::State,
+    local: &local::LocalState,
+    proof: &LibraryVisibility,
+    raw: &str,
+    prefer_han: bool,
+) -> Option<LibraryHits> {
+    if state.steam_id == 0 || state.steam_id != proof.owner {
+        return None;
+    }
+    let query = library_search::Query::new(raw);
+    if query.is_empty() || proof.hidden.is_empty() {
+        return Some(Default::default());
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let aliases = library_search::copy_titles(
+        local.installations.iter().map(|g| (g.app_id, g.name.as_str())),
+    );
+    let history: std::collections::HashMap<_, _> = state.player_games
+        .get(&state.steam_id).and_then(|r| r.as_ref().ok()).into_iter().flatten()
+        .map(|g| (g.app_id, g.name.as_str())).collect();
+    let mut rows: Vec<_> = crate::builtin::entries(state, local).iter()
+        .filter(|e| e.app_id != 0 && proof.hidden.contains(&e.app_id))
+        .filter_map(|e| {
+            let names = [e.name, e.installed.map_or("", |g| g.name.as_str()),
+                history.get(&e.app_id).copied().unwrap_or("")];
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let names = library_search::expand_titles(&names,
+                aliases.get(&e.app_id).map(Vec::as_slice));
+            let title = super::global_search_title(&query, &names, false, prefer_han)?;
+            Some((e.app_id, title.to_owned(), e.installed.is_some()))
+        }).collect();
+    library_search::rank_filtered_entries(raw, &mut rows,
+        |(id, title, installed)| (*id, title.as_str(), *installed, 0));
+    // Same AppID must not produce more than one live hidden card/count.
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|(id, _, _)| seen.insert(*id));
+    Some(std::sync::Arc::new(rows))
+}
+
+fn cached_hidden_rows(owner: &Owner, ui: &Ui, f: &Frame, proof: &LibraryVisibility, raw: &str) -> Option<LibraryHits> {
+    if owner.demo || owner.account == 0 || owner.account != f.app.state.steam_id
+        || owner.account != proof.owner
+    {
+        return None;
+    }
+    if raw.trim().is_empty() { return Some(Default::default()); }
+    let revisions = (f.app.apps_rev, f.app.local_rev, f.app.player_games_rev);
+    let prefer_han = i18n::language() == i18n::Lang::SimplifiedChinese;
+    let id = Id::unique("bp-native-search-hidden");
+    if let Some(cached) = ui.ctx().data(|d| d.get_temp::<CachedHiddenRows>(id))
+        && cached.query == raw && cached.visibility == *proof
+        && cached.revisions == revisions && cached.prefer_han == prefer_han
+    {
+        return Some(cached.rows);
+    }
+    let rows = hidden_library_rows(&f.app.state, &f.app.local, proof, raw, prefer_han)?;
+    ui.ctx().data_mut(|d| d.insert_temp(id, CachedHiddenRows {
+        query: raw.to_owned(), visibility: proof.clone(), revisions, prefer_han, rows: rows.clone(),
+    }));
+    Some(rows)
 }
 
 fn count_idle_library(
@@ -492,6 +632,26 @@ impl Entry {
         let content = (viewport.width() - 76.0 * s).max(1.0);
         let query = bp.query.trim().to_owned();
         let query_empty = query.is_empty();
+        // Recompute visibility before painting tabs, not from a previous frame's
+        // counts. A replaced provider can repeat a revision; the full proof
+        // and query/owner are part of the hidden cache key.
+        let visibility = library_visibility(&self.owner, f);
+        let hidden_hits = visibility.as_ref()
+            .and_then(|proof| cached_hidden_rows(&self.owner, ui, f, proof, &query))
+            .unwrap_or_default();
+        self.visit.set_hidden_matches(hidden_hits.iter().map(|(id, _, _)| *id));
+        let tabs = SearchTab::visible(&query, hidden_hits.len());
+        let forced_switch = !tabs.contains(&self.ext.tab);
+        if forced_switch {
+            self.ext.tab = SearchTab::All;
+            self.visit.scope = Scope::All;
+            self.transitioned = true;
+            let _ = bp.focus.take_press();
+            bp.focus.current = Some(if bp.search_osk_open { top_search_id() } else { tab_focus_id(SearchTab::All) });
+            bp.focus.moved = true;
+            ui.ctx().request_repaint();
+        }
+        let browse = browse && !forced_switch;
         let pill_counts = search_pill_counts(
             query_empty,
             || read_idle_counts(&self.owner, ui, f),
@@ -500,12 +660,15 @@ impl Entry {
         let epoch = bp.query_changed.to_bits();
         let pill_font = w::font_bold(12.0 * s);
         let p = ui.painter().clone();
-        let labels = SearchTab::ALL.map(SearchTab::label);
-        let count_text = re5_count_text(pill_counts);
-        let pill_widths: [f32; 5] = std::array::from_fn(|i| {
+        let labels: Vec<_> = tabs.iter().copied().map(SearchTab::label).collect();
+        let mut count_text = re5_count_text(pill_counts).to_vec();
+        if tabs.contains(&SearchTab::Hidden) {
+            count_text.push(hidden_hits.len().to_string());
+        }
+        let pill_widths: Vec<_> = (0..tabs.len()).map(|i| {
             paint::text_width(&p, &labels[i], pill_font.clone()) +
                 paint::text_width(&p, &count_text[i], pill_font.clone()) + 30.0 * s
-        });
+        }).collect();
         let pill_bounds = Rect::from_min_size(
             pos2(left, origin_y + 52.0 * s), vec2(content, 34.0 * s),
         );
@@ -515,13 +678,13 @@ impl Entry {
         }
 
         let mut next_tab = if browse && self.accepts_inputs() {
-            self.ext.tab.shoulder(f.lb, f.rb).unwrap_or(self.ext.tab)
+            self.ext.tab.shoulder(f.lb, f.rb, tabs).unwrap_or(self.ext.tab)
         } else {
             self.ext.tab
         };
         // Paint-only under the OSK. Do not register a background focus item
         // (even a disabled egui widget still reaches Focus::item).
-        for (i, tab) in SearchTab::ALL.into_iter().enumerate() {
+        for (i, tab) in tabs.iter().copied().enumerate() {
             let pill_rect = pill_rects[i];
             let hit = shelf_hit(browse, || {
                 bp.focus.item(ui, tab_focus_id(tab), pill_rect, ui.clip_rect(), Place::Page)
@@ -558,7 +721,6 @@ impl Entry {
 
         {
             // 1. Evaluate verified Library & Tools partition (in-memory, fast).
-            let visibility = library_visibility(&self.owner, f);
             let visibility_ready = visibility.is_some();
             let catalog_complete = f.app.state.apps.is_some();
             let lib_rows: Projection<LibraryHits> = library_projection(
@@ -672,7 +834,7 @@ impl Entry {
                     let mut seen_apps = std::collections::HashSet::with_capacity(lib_games.len() + lib_tools.len());
                     for (id, title) in &lib_games {
                         seen_apps.insert(*id);
-                        cards.push(UnifiedCard::Library { id: *id, title });
+                        cards.push(UnifiedCard::Library { id: *id, title, source: Source::Library });
                     }
                     for fr in &friend_hits {
                         cards.push(UnifiedCard::Friend(fr));
@@ -684,13 +846,13 @@ impl Entry {
                     }
                     for (id, title) in &lib_tools {
                         if seen_apps.insert(*id) {
-                            cards.push(UnifiedCard::Library { id: *id, title });
+                            cards.push(UnifiedCard::Library { id: *id, title, source: Source::Library });
                         }
                     }
                 }
                 SearchTab::Library => {
                     for (id, title) in &lib_games {
-                        cards.push(UnifiedCard::Library { id: *id, title });
+                        cards.push(UnifiedCard::Library { id: *id, title, source: Source::Library });
                     }
                 }
                 SearchTab::Friends => {
@@ -705,7 +867,12 @@ impl Entry {
                 }
                 SearchTab::Tools => {
                     for (id, title) in &lib_tools {
-                        cards.push(UnifiedCard::Library { id: *id, title });
+                        cards.push(UnifiedCard::Library { id: *id, title, source: Source::Library });
+                    }
+                }
+                SearchTab::Hidden => {
+                    for (id, title, _) in hidden_hits.iter() {
+                        cards.push(UnifiedCard::Library { id: *id, title, source: Source::Hidden });
                     }
                 }
             }
@@ -716,8 +883,8 @@ impl Entry {
                 let clip = ui.clip_rect();
                 for (item, card) in cards.iter().zip(grid.cards.iter()) {
                     match *item {
-                        UnifiedCard::Library { id, title } => {
-                            let identity = self.visit.key(Source::Library, id);
+                        UnifiedCard::Library { id, title, source } => {
+                            let identity = self.visit.key(source, id);
                             let anchor = FocusAnchor::Row(identity);
                             let hit = shelf_hit(browse, || {
                                 bp.focus.item(ui, focus_id(anchor), card.container, clip, Place::Page)
@@ -737,7 +904,7 @@ impl Entry {
                                     &p,
                                     card,
                                     Some(SearchStatusIcon::Library),
-                                    &i18n::steam_loc_or("#EventCalendar_GameSource_inLibrary", t!("In library")),
+                                    &in_library_badge(i18n::language()),
                                     hit.focused,
                                     s,
                                 );
@@ -853,7 +1020,7 @@ impl Entry {
                                         steam_skin_store_extra::DISCOUNT_BADGE_TEXT,
                                     );
                                 }
-                                let owned_label = i18n::steam_loc_or("#EventCalendar_GameSource_inLibrary", t!("In library"));
+                                let owned_label = in_library_badge(i18n::language());
                                 re5_paint_status(
                                     &p,
                                     card,
@@ -904,6 +1071,11 @@ impl Entry {
                                 other => status_notice_ref(ui, left, s, &mut y, other, true),
                             }
                         }
+                    }
+                    SearchTab::Hidden => {
+                        // Normally unreachable: an empty current projection
+                        // removes this tab before painting or accepting input.
+                        notice(ui, left, s, &mut y, t!("No results"), false);
                     }
                     SearchTab::All => {
                         if matches!(store_rows.as_ref(), Some(Projection::Loading))
@@ -1043,16 +1215,18 @@ fn re5_count_text(counts: [Option<usize>; 5]) -> [String; 5] {
     })
 }
 
-fn re5_pill_layout(bounds: Rect, widths: [f32; 5], s: f32) -> [Rect; 5] {
+fn re5_pill_layout(bounds: Rect, widths: impl AsRef<[f32]>, s: f32) -> Vec<Rect> {
+    let widths = widths.as_ref();
     let gap = 8.0 * s;
+    let gap_total = widths.len().saturating_sub(1) as f32 * gap;
     let sum: f32 = widths.iter().sum();
-    let fit = ((bounds.width() - 4.0 * gap) / sum.max(1.0)).clamp(0.0, 1.0);
-    let mut x = bounds.center().x - (sum * fit + 4.0 * gap) * 0.5;
-    widths.map(|w| {
-        let rect = Rect::from_min_size(pos2(x, bounds.top()), vec2(w * fit, 34.0 * s));
+    let fit = ((bounds.width() - gap_total) / sum.max(1.0)).clamp(0.0, 1.0);
+    let mut x = bounds.center().x - (sum * fit + gap_total) * 0.5;
+    widths.iter().map(|w| {
+        let rect = Rect::from_min_size(pos2(x, bounds.top()), vec2(*w * fit, 34.0 * s));
         x = rect.right() + gap;
         rect
-    })
+    }).collect()
 }
 
 fn re5_paint_pill(p: &egui::Painter, rect: Rect, label: &str, count: &str, active: bool, focused: bool, s: f32) {
@@ -1226,12 +1400,12 @@ mod tests {
                 SearchTab::Tools,
             ]
         );
-        assert_eq!(SearchTab::All.shoulder(false, true), Some(SearchTab::Library));
-        assert_eq!(SearchTab::Library.shoulder(false, true), Some(SearchTab::Friends));
-        assert_eq!(SearchTab::Friends.shoulder(false, true), Some(SearchTab::Store));
-        assert_eq!(SearchTab::Store.shoulder(false, true), Some(SearchTab::Tools));
-        assert_eq!(SearchTab::Tools.shoulder(false, true), Some(SearchTab::All));
-        assert_eq!(SearchTab::All.shoulder(true, false), Some(SearchTab::Tools));
+        assert_eq!(SearchTab::All.shoulder(false, true, &SearchTab::ALL), Some(SearchTab::Library));
+        assert_eq!(SearchTab::Library.shoulder(false, true, &SearchTab::ALL), Some(SearchTab::Friends));
+        assert_eq!(SearchTab::Friends.shoulder(false, true, &SearchTab::ALL), Some(SearchTab::Store));
+        assert_eq!(SearchTab::Store.shoulder(false, true, &SearchTab::ALL), Some(SearchTab::Tools));
+        assert_eq!(SearchTab::Tools.shoulder(false, true, &SearchTab::ALL), Some(SearchTab::All));
+        assert_eq!(SearchTab::All.shoulder(true, false, &SearchTab::ALL), Some(SearchTab::Tools));
     }
 
     #[test]
@@ -1453,5 +1627,77 @@ mod re5_search_geometry_tests {
         assert_eq!(txt, ["8+","5","2","\u{2014}","1"]);
         let txt=re5_count_text([Some(0),Some(0),Some(0),Some(0),Some(0)]);
         assert_eq!(txt, ["0","0","0","0","0"]);
+    }
+}
+
+#[cfg(test)]
+mod re6_search_hidden_tests {
+    use super::*;
+
+    #[test]
+    fn library_search_official_tokens_all_five_locales() {
+        use i18n::Lang;
+        let specs = [
+            (SearchTab::All, "#SearchTab_All", ["All", "\u{5168}\u{90e8}", "\u{412}\u{441}\u{451}", "Tout", "Todos"]),
+            (SearchTab::Library, "#SearchTab_Library", ["Library", "\u{5e93}", "\u{411}\u{438}\u{431}\u{43b}\u{438}\u{43e}\u{442}\u{435}\u{43a}\u{430}", "Biblioth\u{e8}que", "Biblioteca"]),
+            (SearchTab::Friends, "#SearchTab_Friends", ["Friends", "\u{597d}\u{53cb}", "\u{414}\u{440}\u{443}\u{437}\u{44c}\u{44f}", "Contacts", "Amigos"]),
+            (SearchTab::Store, "#SearchTab_Store", ["Store", "\u{5546}\u{5e97}", "\u{41c}\u{430}\u{433}\u{430}\u{437}\u{438}\u{43d}", "Magasin", "Tienda"]),
+            (SearchTab::Tools, "#SearchTab_Tools", ["Tools", "\u{5de5}\u{5177}", "\u{418}\u{43d}\u{441}\u{442}\u{440}\u{443}\u{43c}\u{435}\u{43d}\u{442}\u{44b}", "Outils", "Herramientas"]),
+            (SearchTab::Hidden, "#SearchTab_Hidden", ["Hidden", "\u{5df2}\u{9690}\u{85cf}", "\u{421}\u{43a}\u{440}\u{44b}\u{442}\u{43e}\u{435}", "Masqu\u{e9}s", "Ocultos"]),
+        ];
+        let langs = [Lang::English, Lang::SimplifiedChinese, Lang::Russian, Lang::French, Lang::Spanish];
+        for (tab, token, expected) in specs {
+            assert_eq!(tab.token(), token);
+            for (lang, label) in langs.into_iter().zip(expected) {
+                assert_eq!(tab.official_fallback(lang), label);
+                assert_eq!(tab.label_for_lang(lang), label);
+            }
+        }
+        let expected = ["In library", "\u{5728}\u{5e93}\u{4e2d}", "\u{412} \u{431}\u{438}\u{431}\u{43b}\u{438}\u{43e}\u{442}\u{435}\u{43a}\u{435}", "Dans votre biblioth\u{e8}que", "En la biblioteca"];
+        for (lang, label) in langs.into_iter().zip(expected) {
+            assert_eq!(IN_LIBRARY_TOKEN, "#GameCapsule_InLibrary");
+            assert_eq!(in_library_fallback(lang), label);
+            assert_eq!(in_library_badge(lang), label);
+        }
+    }
+
+    #[test]
+    fn library_search_hidden_only_nonblank_and_positive_current_hits() {
+        assert_eq!(SearchTab::visible("", 0), &SearchTab::ALL);
+        assert_eq!(SearchTab::visible("   ", 3), &SearchTab::ALL);
+        assert_eq!(SearchTab::visible("Portal", 0), &SearchTab::ALL);
+        let tabs = SearchTab::visible("Portal", 2);
+        assert_eq!(tabs, &SearchTab::WITH_HIDDEN);
+        assert_eq!(SearchTab::Tools.shoulder(false, true, tabs), Some(SearchTab::Hidden));
+        assert_eq!(SearchTab::All.shoulder(true, false, tabs), Some(SearchTab::Hidden));
+        assert_eq!(SearchTab::Hidden.shoulder(false, true, tabs), Some(SearchTab::All));
+        assert_eq!(SearchTab::Hidden.shoulder(false, true, &SearchTab::ALL), None);
+        assert_eq!(SearchTab::Hidden.shoulder(true, true, tabs), None);
+        let bounds = Rect::from_min_size(pos2(38.0, 52.0), vec2(1277.5, 34.0));
+        let six = re5_pill_layout(bounds, [90.0; 6], 1.0);
+        assert_eq!(six.len(), 6);
+        assert!(((six[0].left()+six[5].right())/2.0-bounds.center().x).abs()<0.001);
+        assert_eq!(six[5].height(), 34.0);
+    }
+
+    #[test]
+    fn library_search_hidden_matches_require_owner_and_current_membership() {
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.apps = Some([(11, "Portal"), (22, "Portal 2"), (33, "Other"),
+                           (44, "Portal soundtrack")].into_iter().map(|(app_id, name)| {
+            let mut app = model::OwnedApp::default();
+            app.app_id = app_id;
+            app.name = name.to_owned();
+            app.kind = if app_id == 44 {"dlc"} else {"game"}.to_owned();
+            (app_id, app)
+        }).collect());
+        let local = local::LocalState::default();
+        let proof = LibraryVisibility::new(7, 1, [22,33,44].into_iter().collect());
+        let rows = hidden_library_rows(&state, &local, &proof, "portal", false).unwrap();
+        assert_eq!(rows.iter().map(|(id,_,_)| *id).collect::<Vec<_>>(), [22]);
+        assert!(hidden_library_rows(&state, &local, &proof, "", false).unwrap().is_empty());
+        assert!(hidden_library_rows(&state, &local, &LibraryVisibility::new(7,1,Default::default()), "portal", false).unwrap().is_empty());
+        assert!(hidden_library_rows(&state, &local, &LibraryVisibility::new(8,1,[22].into_iter().collect()), "portal", false).is_none());
     }
 }
