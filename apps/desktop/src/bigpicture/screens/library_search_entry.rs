@@ -94,29 +94,47 @@ impl SearchTabExt {
         self.tools_count = None;
     }
 
-    fn pill_count(&self, tab: SearchTab, visit: &Visit, query_empty: bool) -> Option<usize> {
-        if query_empty {
-            return None;
-        }
-        let store = visit.pill_count(Scope::Store);
-        match tab {
-            SearchTab::Library => self.library_games_count,
-            SearchTab::Friends => self.friends_count,
-            SearchTab::Store => store,
-            SearchTab::Tools => self.tools_count,
-            SearchTab::All => {
-                let mut any = false;
-                let mut total = 0usize;
-                for c in [self.library_games_count, self.friends_count, store, self.tools_count] {
-                    if let Some(n) = c {
-                        any = true;
-                        total = total.saturating_add(n);
-                    }
-                }
-                any.then_some(total)
-            }
+    fn filtered_counts(&self, visit: &Visit) -> SearchCounts {
+        SearchCounts {
+            library: self.library_games_count,
+            friends: self.friends_count,
+            store: visit.pill_count(Scope::Store),
+            tools: self.tools_count,
         }
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SearchCounts {
+    library: Option<usize>,
+    friends: Option<usize>,
+    store: Option<usize>,
+    tools: Option<usize>,
+}
+
+impl SearchCounts {
+    fn pill_count(self, tab: SearchTab) -> Option<usize> {
+        match tab {
+            SearchTab::Library => self.library,
+            SearchTab::Friends => self.friends,
+            SearchTab::Store => self.store,
+            SearchTab::Tools => self.tools,
+            // Sum only known source counts, as for a typed query.
+            SearchTab::All => [self.library, self.friends, self.store, self.tools]
+                .into_iter()
+                .flatten()
+                .reduce(usize::saturating_add),
+        }
+    }
+}
+
+fn search_pill_counts(
+    query_empty: bool,
+    idle: impl FnOnce() -> SearchCounts,
+    filtered: impl FnOnce() -> SearchCounts,
+) -> [Option<usize>; 5] {
+    let counts = if query_empty { idle() } else { filtered() };
+    SearchTab::ALL.map(|tab| counts.pill_count(tab))
 }
 
 #[derive(Clone, Debug)]
@@ -193,6 +211,101 @@ fn is_tool_app(state: &client::State, app_id: AppId, title: &str) -> bool {
         .and_then(|apps| apps.get(&app_id))
         .map(|app| app.kind.as_str());
     is_tool_app_parts(kind, title)
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct IdleLibraryCounts {
+    games: usize,
+    tools: usize,
+}
+
+#[derive(Clone)]
+struct CachedIdleLibraryCounts {
+    apps_revision: u64,
+    local_revision: u64,
+    visibility: LibraryVisibility,
+    counts: IdleLibraryCounts,
+}
+
+fn library_visibility(owner: &Owner, f: &mut Frame) -> Option<LibraryVisibility> {
+    with_library(f.app, f.actions, |lib, cx| {
+        if owner.account != cx.state.steam_id {
+            return None;
+        }
+        let hidden = if owner.demo {
+            lib.hidden_set()
+        } else {
+            lib.managed_hidden(owner.account, cx.state.steam_id)?.clone()
+        };
+        Some(LibraryVisibility::new(cx.state.steam_id, lib.collections_rev(), hidden))
+    })
+    .flatten()
+}
+
+fn count_idle_library(
+    state: &client::State,
+    local: &local::LocalState,
+    visibility: &LibraryVisibility,
+) -> Option<IdleLibraryCounts> {
+    if state.steam_id == 0 || state.steam_id != visibility.owner || state.apps.is_none() {
+        return None;
+    }
+    let mut counts = IdleLibraryCounts::default();
+    for row in crate::builtin::entries(state, local) {
+        if row.app_id == 0 || visibility.hidden.contains(&row.app_id) {
+            continue;
+        }
+        if is_tool_app(state, row.app_id, row.name) {
+            counts.tools += 1;
+        } else {
+            counts.games += 1;
+        }
+    }
+    Some(counts)
+}
+
+fn count_idle_friends(state: &client::State) -> Option<usize> {
+    // The default empty map is indistinguishable from a not-yet-loaded list.
+    (state.steam_id != 0
+        && state.phase == client::state::Phase::LoggedIn
+        && state.online()
+        && !state.friends.is_empty())
+        .then(|| state.friend_count())
+}
+
+fn idle_library_counts(owner: &Owner, ui: &Ui, f: &mut Frame) -> Option<IdleLibraryCounts> {
+    f.app.state.apps.as_ref()?;
+    let visibility = library_visibility(owner, f)?;
+    let apps_revision = f.app.apps_rev;
+    let local_revision = f.app.local_rev;
+    let id = Id::unique("bp-native-search-idle-library-counts");
+    if let Some(cached) = ui.ctx().data(|d| d.get_temp::<CachedIdleLibraryCounts>(id))
+        && cached.apps_revision == apps_revision
+        && cached.local_revision == local_revision
+        && cached.visibility == visibility
+    {
+        return Some(cached.counts);
+    }
+    let counts = count_idle_library(&f.app.state, &f.app.local, &visibility)?;
+    ui.ctx().data_mut(|d| d.insert_temp(id, CachedIdleLibraryCounts {
+        apps_revision, local_revision, visibility, counts,
+    }));
+    Some(counts)
+}
+
+fn read_idle_counts(owner: &Owner, ui: &Ui, f: &mut Frame) -> SearchCounts {
+    if owner.demo || owner.account == 0 || owner.account != f.app.state.steam_id {
+        return SearchCounts::default();
+    }
+    let library = idle_library_counts(owner, ui, f);
+    SearchCounts {
+        library: library.map(|counts| counts.games),
+        friends: count_idle_friends(&f.app.state),
+        // There is no loaded idle Search Store projection. Never request
+        // a blank query or reuse matches/recommendations from another view.
+        store: None,
+        tools: library.map(|counts| counts.tools),
+    }
 }
 
 fn search_friends(state: &client::State, raw_query: &str) -> Vec<FriendSearchHit> {
@@ -323,6 +436,11 @@ impl Entry {
         let content = (f.view.width() - 2.0 * pad).max(1.0);
         let query = bp.query.trim().to_owned();
         let query_empty = query.is_empty();
+        let pill_counts = search_pill_counts(
+            query_empty,
+            || read_idle_counts(&self.owner, ui, f),
+            || self.ext.filtered_counts(&self.visit),
+        );
         let epoch = bp.query_changed.to_bits();
         let pill_font = w::font_bold(12.5 * s);
         let p = ui.painter().clone();
@@ -330,7 +448,7 @@ impl Entry {
             let tab = SearchTab::ALL[i];
             let label = tab.label();
             let label_w = paint::text_width(&p, label, pill_font.clone());
-            let count_w = self.ext.pill_count(tab, &self.visit, query_empty).map_or(0.0, |n| {
+            let count_w = pill_counts[i].map_or(0.0, |n| {
                 6.0 * s + paint::text_width(&p, &n.to_string(), pill_font.clone())
             });
             (label_w + count_w + 28.0 * s).max(60.0 * s)
@@ -386,7 +504,7 @@ impl Entry {
                 &p,
                 pill_rect,
                 tab.label(),
-                self.ext.pill_count(tab, &self.visit, query_empty),
+                pill_counts[i],
                 tab == self.ext.tab,
                 hit.focused,
                 s,
@@ -413,18 +531,7 @@ impl Entry {
             notice(ui, left, s, &mut y, t!("Type a game's name"), false);
         } else {
             // 1. Evaluate verified Library & Tools partition (in-memory, fast).
-            let visibility = with_library(f.app, f.actions, |lib, cx| {
-                if self.owner.account != cx.state.steam_id {
-                    return None;
-                }
-                let hidden = if self.owner.demo {
-                    lib.hidden_set()
-                } else {
-                    lib.managed_hidden(self.owner.account, cx.state.steam_id)?.clone()
-                };
-                Some(LibraryVisibility::new(cx.state.steam_id, lib.collections_rev(), hidden))
-            })
-            .flatten();
+            let visibility = library_visibility(&self.owner, f);
             let visibility_ready = visibility.is_some();
             let catalog_complete = f.app.state.apps.is_some();
             let lib_rows: Projection<LibraryHits> = library_projection(
@@ -1026,5 +1133,68 @@ mod tests {
         assert_eq!(by_game[0].steam_id, 101);
 
         assert!(search_friends(&state, "   ").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod search_idle_count_tests {
+    use super::*;
+
+    #[test]
+    fn idle_library_and_tools_use_owned_visible_loaded_rows() {
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        let local = local::LocalState::default();
+        let proof = LibraryVisibility::new(7, 1, [22].into_iter().collect());
+        assert_eq!(count_idle_library(&state, &local, &proof), None);
+
+        state.apps = Some(
+            [(11, "game"), (22, "tool"), (33, "dlc"), (44, "tool")]
+                .into_iter()
+                .map(|(app_id, kind)| {
+                    let mut app = model::OwnedApp::default();
+                    app.app_id = app_id;
+                    app.kind = kind.into();
+                    (app_id, app)
+                })
+                .collect(),
+        );
+        assert_eq!(
+            count_idle_library(&state, &local, &proof),
+            Some(IdleLibraryCounts { games: 1, tools: 1 }),
+        );
+        state.steam_id = 8;
+        assert_eq!(count_idle_library(&state, &local, &proof), None);
+        state.apps = Some(Default::default());
+        assert_eq!(
+            count_idle_library(&state, &local, &LibraryVisibility::new(8, 2, Default::default())),
+            Some(IdleLibraryCounts::default()),
+        );
+    }
+
+    #[test]
+    fn idle_friends_count_only_loaded_accepted_current_account_relationships() {
+        let mut state = client::State::default();
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        assert_eq!(count_idle_friends(&state), None);
+        state.apply(&client::Event::Friends(vec![
+            (11, model::Relationship::Friend),
+            (22, model::Relationship::Blocked),
+        ]));
+        assert_eq!(count_idle_friends(&state), Some(1));
+        state.apply(&client::Event::LoggedIn { steam_id: 8, account: "fixture2".into() });
+        assert_eq!(count_idle_friends(&state), None);
+    }
+
+    #[test]
+    fn idle_search_pills_do_not_reuse_filtered_counts_or_invent_store_counts() {
+        let idle = || SearchCounts { library: Some(5), friends: Some(2), store: None, tools: Some(1) };
+        let filtered = || SearchCounts { library: Some(1), friends: None, store: Some(2), tools: Some(0) };
+        assert_eq!(search_pill_counts(true, idle, || panic!("stale filtered results")),
+            [Some(8), Some(5), Some(2), None, Some(1)]);
+        assert_eq!(search_pill_counts(false, || panic!("idle scan during typing"), filtered),
+            [Some(3), Some(1), None, Some(2), Some(0)]);
+        assert_eq!(search_pill_counts(true, SearchCounts::default, filtered), [None; 5]);
     }
 }
