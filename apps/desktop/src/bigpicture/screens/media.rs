@@ -3693,7 +3693,7 @@ struct MediaD01Row {
     action: MediaD01Action,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum MediaD01Action {
     PickGame(AppId),
     ToggleShared(bool),
@@ -4764,7 +4764,7 @@ mod tests {
     #[test]
     fn w112_media_d01_identity_and_keyboard_hold_never_carry_approval() {
         let card = Rect::from_min_size(pos2(100.0, 100.0), vec2(300.0, 300.0));
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
         let content = Id::new("synthetic-media-target");
         let a = media_d01_identity(next_media_d01_instance(), content, card, screen);
         let b = media_d01_identity(next_media_d01_instance(), content, card, screen);
@@ -4795,7 +4795,7 @@ mod tests {
         button_path: bool, press: bool, cancel: bool, events: Vec<egui::Event>,
     ) -> (bool, bool, Rect) {
         use crate::bigpicture::steam_ui::primitives::{sp_button, SpButtonKind};
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
         let card = Rect::from_center_size(screen.center(), vec2(420.0, 280.0));
         let cancel_id = Id::new(("media-fixture-cancel", button_path));
         let ok_id = Id::new(("media-fixture-positive", button_path));

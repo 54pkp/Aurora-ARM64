@@ -1971,30 +1971,37 @@ mod tests {
         let _backdrop = modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
         let pal = SteamModalPalette::steam_deck();
+        let card = egui::Rect::from_center_size(screen.center(), vec2(528.0, 200.0));
         let mut last_out = None;
-        for _ in 0..2 {
+        let mut reviewed = false;
+        // Include the sizing and entrance passes, then inspect the stable
+        // presentation after the 500ms animation and its review barrier.
+        for now in [1.0, 1.1, 1.35, 1.7, 1.8, 1.9] {
             let mut out = ctx.run_ui(
-                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() },
                 |_| {
-                    let _ = show_steam_d01_failure_modal(
+                    let (_, _, ready) = show_steam_d01_failure_modal(
                         &ctx,
                         egui::Id::unique("re8-test-failure"),
                         egui::Id::new("re8-test-failure-content"),
                         screen,
-                        egui::Rect::from_center_size(screen.center(), vec2(528.0, 200.0)),
+                        card,
                         1.0,
                         true,
-                        false,
+                        true,
                         |ui, shown, _| {
                             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(shown.shrink(24.0)));
                             let _ = steam_pill_button(&mut child, &pal, t!("Close"), false, true, true, 1.0);
                         },
                     );
+                    if now == 1.0 { assert!(!ready, "sizing pass cannot authorize input"); }
+                    reviewed = ready;
                 },
             );
             out.textures_delta.clear();
             last_out = Some(out);
         }
+        assert!(reviewed, "the visible launch failure card must eventually accept fresh input");
         let out = last_out.unwrap();
         assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
             egui::Shape::Callback(cb) if cb.rect == screen
@@ -2006,11 +2013,19 @@ mod tests {
                 && (r.rect.width() - screen.width()).abs() < 1.0),
             "expected D01 rgba(0,0,0,0.85) backdrop"
         );
-        // Crisp #23262E card with 2px corners.
+        // GamepadDialogContent (sp.css:19,114,376,533) uses #23262E on
+        // the 2px border and #0E141B for the interior of the same card.
         assert!(
-            rects.iter().any(|r| r.fill == Color32::from_rgb(0x23, 0x26, 0x2e)
+            rects.iter().any(|r| r.rect == card && r.fill == Color32::from_rgb(0x0e, 0x14, 0x1b)
                 && r.corner_radius == CornerRadius::same(2)),
-            "expected crisp #23262E D01 card with 2px corners"
+            "expected #0E141B D01 surface on the measured card"
+        );
+        assert!(
+            rects.iter().any(|r| r.rect == card
+                && r.stroke == Stroke::new(2.0, Color32::from_rgb(0x23, 0x26, 0x2e))
+                && r.stroke_kind == egui::StrokeKind::Inside
+                && r.corner_radius == CornerRadius::same(2)),
+            "expected crisp #23262E D01 border with 2px corners"
         );
         // Focused button uses pure #FFFFFF fill and zero Aurora cyan ring.
         assert!(
