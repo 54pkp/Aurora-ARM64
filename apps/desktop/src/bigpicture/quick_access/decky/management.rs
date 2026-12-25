@@ -353,8 +353,10 @@ enum Notice {
         grants: staging::GrantInvalidation,
     },
     StageFailed(StageFailure),
+    #[cfg_attr(not(test), allow(dead_code))]
     ReloadWrittenHealthUnknown,
     RollbackDiskOnly { grants: staging::GrantInvalidation },
+    #[cfg_attr(not(test), allow(dead_code))]
     UpgradeRecovery { disk: staging::DiskRecovery },
     QuarantineCleared,
     QuarantineReviewChanged,
@@ -701,15 +703,31 @@ fn safe_loader_version(raw: &str) -> Option<String> {
     }
 }
 
+static STAGE_OP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 enum StageReply {
     Prepared(Result<staging::StagedPlan, staging::StageError>),
     /// Rejected before any disk write, grant revocation, or Loader call occurred.
     PreconditionRejected,
+    /// Official `PluginLoader v3.3.1` lifecycle RPC failed before dispatch
+    /// (zero live mutation occurred on Loader or disk).
+    LoaderPreDispatchFailed(Failure),
+    /// Official `PluginLoader v3.3.1` lifecycle RPC completed AND was
+    /// corroborated by independent Loader snapshot + on-disk tree readback.
+    LoaderLifecycleApplied {
+        operation: staging::Operation,
+        plugin_name: String,
+        grants: staging::GrantInvalidation,
+        catalog: Option<Catalog>,
+        armada_tweaks_active: bool,
+    },
+    #[cfg(test)]
     ReloadWritten {
         receipt: manage::ReloadWriteReceipt,
         catalog: Option<Catalog>,
         armada_tweaks_active: bool,
     },
+    #[cfg(test)]
     UpgradeRecovery {
         disk: staging::DiskRecovery,
         failure: Failure,
@@ -1127,21 +1145,35 @@ fn active_app_for(f: &mut Frame<'_>, ctx: &egui::Context) -> Option<model::AppId
     }
 }
 
-// Production callers can only construct Live; the isolated source cannot
+// Production callers can only construct Live; the isolated sources cannot
 // reach a real Home, owner grant store, or Loader socket (even if misconfigured).
 #[derive(Clone)]
 enum StageBackend {
     Live,
     #[cfg(test)]
     Isolated(Option<Arc<tests::D0411Fixture>>),
+    #[cfg(test)]
+    LoaderLoopback(Arc<tests::LiveLoaderFixture>),
 }
 
 impl StageBackend {
+    fn uses_loader_lifecycle(&self) -> bool {
+        match self {
+            Self::Live => true,
+            #[cfg(test)]
+            Self::Isolated(_) => false,
+            #[cfg(test)]
+            Self::LoaderLoopback(_) => true,
+        }
+    }
+
     fn available(&self) -> bool {
         match self {
             Self::Live => available(),
             #[cfg(test)]
             Self::Isolated(fixture) => fixture.is_some(),
+            #[cfg(test)]
+            Self::LoaderLoopback(_) => true,
         }
     }
 
@@ -1153,6 +1185,8 @@ impl StageBackend {
                 let fixture = fixture.as_ref()?;
                 fixture.accepts_zip(_zip).then(|| fixture.lifecycle())
             }
+            #[cfg(test)]
+            Self::LoaderLoopback(fixture) => fixture.accepts_zip(_zip).then(|| fixture.lifecycle()),
         }
     }
 
@@ -1161,20 +1195,111 @@ impl StageBackend {
             Self::Live => staging::PluginLifecycle::default_local(),
             #[cfg(test)]
             Self::Isolated(fixture) => fixture.as_ref().map(|fixture| fixture.lifecycle()),
+            #[cfg(test)]
+            Self::LoaderLoopback(fixture) => Some(fixture.lifecycle()),
         }
     }
 
+    fn uninstall_lifecycle(&self) -> Option<staging::PluginLifecycle> {
+        self.rollback_lifecycle()
+    }
+
+    async fn loader_install(
+        &self,
+        op_id: u64,
+        artifact: &manage::VerifiedStageArtifact,
+        view_active: impl Fn() -> bool,
+    ) -> Result<manage::LoaderLifecycleReceipt, manage::LoaderDispatchError> {
+        match self {
+            Self::Live => manage::staged_loader_install(op_id, artifact, view_active).await,
+            #[cfg(test)]
+            Self::LoaderLoopback(fixture) => fixture.loader_install(artifact, view_active).await,
+            #[cfg(test)]
+            Self::Isolated(_) => Err(manage::LoaderDispatchError {
+                failure: Failure::Session,
+                dispatched: false,
+                loader_error_name: None,
+            }),
+        }
+    }
+
+    async fn loader_uninstall(
+        &self,
+        op_id: u64,
+        plugin_name: &str,
+        dir_name: &str,
+        view_active: impl Fn() -> bool,
+    ) -> Result<manage::LoaderLifecycleReceipt, manage::LoaderDispatchError> {
+        match self {
+            Self::Live => {
+                manage::staged_loader_uninstall(op_id, plugin_name, dir_name, view_active).await
+            }
+            #[cfg(test)]
+            Self::LoaderLoopback(fixture) => {
+                fixture
+                    .loader_uninstall(plugin_name, dir_name, view_active)
+                    .await
+            }
+            #[cfg(test)]
+            Self::Isolated(_) => Err(manage::LoaderDispatchError {
+                failure: Failure::Session,
+                dispatched: false,
+                loader_error_name: None,
+            }),
+        }
+    }
+
+    fn finalize_loader_tx(
+        &self,
+        prepared: staging::PreparedLoaderTx,
+        owner: Option<u64>,
+    ) -> Result<(staging::CommitOutcome, staging::DiskGeneration), staging::StageError> {
+        match self {
+            Self::Live => prepared.finalize_after_loader(owner, &staging::LiveGrantStore),
+            #[cfg(test)]
+            Self::LoaderLoopback(fixture) => fixture.finalize_loader_tx(prepared, owner),
+            #[cfg(test)]
+            Self::Isolated(_) => Err(staging::StageError::PreconditionChanged),
+        }
+    }
+
+    async fn catalog_from_loader_snapshot(
+        &self,
+        state: manage::Snapshot,
+        active_app: Option<model::AppId>,
+        saved_order: &[String],
+    ) -> Result<(Catalog, bool), Failure> {
+        if !self.available() {
+            return Err(Failure::Session);
+        }
+        match self {
+            Self::Live => {
+                let local = scan_local().await?;
+                let staging = scan_staging().await;
+                Ok((
+                    Catalog::new(local, state, staging, saved_order),
+                    scan_armada_tweaks_active(active_app).await,
+                ))
+            }
+            #[cfg(test)]
+            Self::LoaderLoopback(fixture) => Ok((fixture.catalog_with_snapshot(state, saved_order), false)),
+            #[cfg(test)]
+            Self::Isolated(_) => Err(Failure::Session),
+        }
+    }
+
+    #[cfg(test)]
     fn commit(
         &self, plan: staging::StagedPlan, owner: Option<u64>,
     ) -> Result<(staging::CommitOutcome, staging::DiskGeneration), staging::StageError> {
         match self {
-            Self::Live => plan.commit_witnessed(owner),
-            #[cfg(test)]
             Self::Isolated(fixture) => fixture.as_ref()
                 .ok_or(staging::StageError::PreconditionChanged)?.commit(plan, owner),
+            Self::Live | Self::LoaderLoopback(_) => Err(staging::StageError::PreconditionChanged),
         }
     }
 
+    #[cfg(test)]
     async fn reload(
         &self, lifecycle: &staging::PluginLifecycle, receipt: &staging::CommitOutcome,
         generation: Option<staging::DiskGeneration>, view_active: impl FnOnce() -> bool,
@@ -1206,45 +1331,37 @@ impl StageBackend {
                 .map_err(|_| Failure::Unavailable)
         };
         match self {
-            Self::Live => manage::staged_reload_write(
-                &receipt.plugin_name, &receipt.dir_name, &receipt.active.version, source,
-                verify_published, view_active,
-            ).await,
-            #[cfg(test)]
             Self::Isolated(fixture) => fixture.as_ref().ok_or(Failure::Session)?
                 .reload(receipt, witness, source, verify_published, view_active).await,
+            Self::Live | Self::LoaderLoopback(_) => Err(Failure::Session),
         }
     }
 
+    #[cfg(test)]
     async fn sync_membership(
-        &self, op: manage::PostCommitSync, receipt: &staging::CommitOutcome,
+        &self, _op: manage::PostCommitSync, _receipt: &staging::CommitOutcome,
     ) -> Result<(), Failure> {
-        match self {
-            Self::Live => manage::sync_after_stage_commit(op, &receipt.plugin_name, &receipt.dir_name).await,
-            // The test seeds its initial package in the same fixture before exercising Upgrade.
-            #[cfg(test)]
-            Self::Isolated(_) => Err(Failure::Session),
-        }
+        Err(Failure::Session)
     }
 
+    #[cfg(test)]
     fn restore(
         &self, lifecycle: &staging::PluginLifecycle, receipt: &staging::CommitOutcome,
         witness: staging::DiskGeneration, owner: Option<u64>,
     ) -> Result<staging::DiskRecovery, staging::StageError> {
         match self {
-            Self::Live => lifecycle.restore_failed_disk(receipt, witness, owner),
-            #[cfg(test)]
             Self::Isolated(fixture) => fixture.as_ref()
                 .ok_or(staging::StageError::PreconditionChanged)?
                 .restore(lifecycle, receipt, witness, owner),
+            Self::Live | Self::LoaderLoopback(_) => Err(staging::StageError::PreconditionChanged),
         }
     }
 
+    #[cfg(test)]
     async fn inspect_upgrade_source(&self) -> Result<manage::Snapshot, Failure> {
         match self {
-            Self::Live => manage::inspect().await,
-            #[cfg(test)]
             Self::Isolated(fixture) => fixture.as_ref().ok_or(Failure::Session)?.upgrade_source().await,
+            Self::Live | Self::LoaderLoopback(_) => Err(Failure::Session),
         }
     }
 
@@ -1258,6 +1375,8 @@ impl StageBackend {
                 Self::Live => staging::PluginLifecycle::default_local(),
                 #[cfg(test)]
                 Self::Isolated(fixture) => fixture.as_ref().map(|fixture| fixture.lifecycle()),
+                #[cfg(test)]
+                Self::LoaderLoopback(fixture) => Some(fixture.lifecycle()),
             }.ok_or(Failure::Unavailable)?;
             let record = record.clone();
             let check = tokio::task::spawn_blocking(move || lifecycle.verify_active_record(&record));
@@ -1285,14 +1404,291 @@ impl StageBackend {
             #[cfg(test)]
             Self::Isolated(fixture) => fixture.as_ref().ok_or(Failure::Session)?
                 .catalog(saved_order).await.map(|catalog| (catalog, false)).ok_or(Failure::Unavailable),
+            #[cfg(test)]
+            Self::LoaderLoopback(fixture) => fixture
+                .catalog(saved_order)
+                .await
+                .map(|catalog| (catalog, false))
+                .ok_or(Failure::Unavailable),
         }
+    }
+}
+
+async fn run_loader_backed_stage_commit(
+    backend: StageBackend,
+    plan: staging::StagedPlan,
+    owner: Option<u64>,
+    active_app: Option<model::AppId>,
+    saved_order: Vec<String>,
+    stage_view: Arc<AtomicBool>,
+) -> StageReply {
+    let op_id = STAGE_OP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let preview = plan.preview().clone();
+    let operation = preview.operation;
+    let plugin_name = preview.plugin_name.clone();
+    let dir_name = preview.dir_name.clone();
+    let from_version = preview.current.as_ref().map(|p| p.version.clone());
+    let to_version = preview.target.version.clone();
+
+    tracing::info!(
+        target: "aurora::decky::management",
+        op_id,
+        operation = stage_op_slug(operation),
+        plugin = %plugin_name,
+        dir = %dir_name,
+        from_version = ?from_version,
+        to_version = %to_version,
+        "decky stage commit starting via official loader lifecycle"
+    );
+
+    if !backend.available() || !stage_view.load(Ordering::Acquire) {
+        return StageReply::PreconditionRejected;
+    }
+    if preview.touches_protected_package() {
+        return StageReply::Committed {
+            operation,
+            result: Err(staging::StageError::ReadOnlyLocked),
+            sync_error: None,
+            catalog: None,
+            armada_tweaks_active: false,
+        };
+    }
+    if operation != staging::Operation::Uninstall
+        && (preview.target.root || plugin_is_quarantined(&plugin_name))
+    {
+        tracing::warn!(
+            target: "aurora::decky::management",
+            op_id,
+            operation = stage_op_slug(operation),
+            plugin = %plugin_name,
+            root_requested = preview.target.root,
+            quarantined = plugin_is_quarantined(&plugin_name),
+            "decky loader lifecycle blocked before dispatch by root or quarantine policy"
+        );
+        return StageReply::PreconditionRejected;
+    }
+
+    let mut prepared = match tokio::task::spawn_blocking(move || plan.prepare_loader_transaction()).await {
+        Ok(Ok(tx)) => tx,
+        Ok(Err(err)) => {
+            tracing::warn!(
+                target: "aurora::decky::management",
+                op_id,
+                operation = stage_op_slug(operation),
+                plugin = %plugin_name,
+                dir = %dir_name,
+                error_kind = err.diagnostic_kind(),
+                reason = err.safe_reason(),
+                "decky stage preflight/packaging failed before loader rpc"
+            );
+            return StageReply::Committed {
+                operation,
+                result: Err(err),
+                sync_error: None,
+                catalog: None,
+                armada_tweaks_active: false,
+            };
+        }
+        Err(_) => return StageReply::PreconditionRejected,
+    };
+
+    if !backend.available() || !stage_view.load(Ordering::Acquire) {
+        return StageReply::PreconditionRejected;
+    }
+
+    let loader_result = match prepared.operation() {
+        staging::Operation::Install
+        | staging::Operation::Upgrade
+        | staging::Operation::Rollback => {
+            let artifact = match prepared.to_verified_loader_artifact() {
+                Ok(a) => a,
+                Err(err) => {
+                    tracing::warn!(
+                        target: "aurora::decky::management",
+                        op_id,
+                        operation = stage_op_slug(operation),
+                        plugin = %plugin_name,
+                        error_kind = err.diagnostic_kind(),
+                        reason = err.safe_reason(),
+                        "decky verified artifact build failed before loader rpc"
+                    );
+                    return StageReply::Committed {
+                        operation,
+                        result: Err(err),
+                        sync_error: None,
+                        catalog: None,
+                        armada_tweaks_active: false,
+                    };
+                }
+            };
+            backend
+                .loader_install(op_id, &artifact, || {
+                    backend.available() && stage_view.load(Ordering::Acquire)
+                })
+                .await
+        }
+        staging::Operation::Uninstall => {
+            backend
+                .loader_uninstall(op_id, prepared.plugin_name(), prepared.dir_name(), || {
+                    backend.available() && stage_view.load(Ordering::Acquire)
+                })
+                .await
+        }
+    };
+
+    let receipt = match loader_result {
+        Ok(receipt) => {
+            prepared.mark_loader_dispatched();
+            receipt
+        }
+        Err(err) => {
+            if err.dispatched {
+                prepared.mark_loader_dispatched();
+                tracing::warn!(
+                    target: "aurora::decky::management",
+                    op_id,
+                    operation = stage_op_slug(operation),
+                    plugin = %plugin_name,
+                    dir = %dir_name,
+                    failure = failure_slug(err.failure),
+                    loader_error = ?err.loader_error_name,
+                    "decky loader lifecycle uncertain after dispatch; refresh required"
+                );
+                return StageReply::Unknown;
+            }
+            tracing::warn!(
+                target: "aurora::decky::management",
+                op_id,
+                operation = stage_op_slug(operation),
+                plugin = %plugin_name,
+                dir = %dir_name,
+                failure = failure_slug(err.failure),
+                loader_error = ?err.loader_error_name,
+                "decky loader lifecycle rejected before dispatch"
+            );
+            return match err.failure {
+                Failure::Unavailable | Failure::Session | Failure::Rejected => {
+                    StageReply::PreconditionRejected
+                }
+                other => StageReply::LoaderPreDispatchFailed(other),
+            };
+        }
+    };
+
+    let expected_version = prepared.target().version.clone();
+    let finalize_backend = backend.clone();
+    let finalized = tokio::task::spawn_blocking(move || {
+        finalize_backend.finalize_loader_tx(prepared, owner)
+    })
+    .await;
+    let outcome = match finalized {
+        Ok(Ok((outcome, _witness))) => outcome,
+        Ok(Err(err)) => {
+            tracing::warn!(
+                target: "aurora::decky::management",
+                op_id,
+                operation = stage_op_slug(operation),
+                plugin = %plugin_name,
+                dir = %dir_name,
+                error_kind = err.diagnostic_kind(),
+                reason = err.safe_reason(),
+                "decky post-loader disk readback or ledger commit failed"
+            );
+            return StageReply::Unknown;
+        }
+        Err(_) => return StageReply::Unknown,
+    };
+
+    let (catalog, armada_tweaks_active) =
+        if stage_view.load(Ordering::Acquire) && backend.available() {
+            backend
+                .catalog_from_loader_snapshot(receipt.after, active_app, &saved_order)
+                .await
+                .map(|(catalog, tweaks)| (Some(catalog), tweaks))
+                .unwrap_or((None, false))
+        } else {
+            (None, false)
+        };
+
+    let corroborated = catalog.as_ref().is_some_and(|current| match operation {
+        staging::Operation::Uninstall => {
+            !current.local.unavailable
+                && !current.local.plugins.iter().any(|p| p.name == plugin_name)
+                && !current.entries().iter().any(|e| e.name == plugin_name)
+                && current
+                    .staging
+                    .as_ref()
+                    .is_none_or(|s| !s.plugins.contains_key(&plugin_name))
+        }
+        staging::Operation::Install => {
+            let mut local_matches = current.local.plugins.iter().filter(|p| p.name == plugin_name);
+            let local_ok = !current.local.unavailable
+                && local_matches
+                    .next()
+                    .is_some_and(|p| p.version.as_deref() == Some(expected_version.as_str()))
+                && local_matches.next().is_none();
+            let stage_ok = current
+                .staging
+                .as_ref()
+                .and_then(|s| s.plugins.get(&plugin_name))
+                .is_some_and(|r| r.active == outcome.active && r.dir_name == outcome.dir_name);
+            local_ok
+                && stage_ok
+                && current
+                    .state
+                    .lists_enabled_version(&plugin_name, &expected_version)
+        }
+        staging::Operation::Upgrade | staging::Operation::Rollback => {
+            current.confirms_upgrade_catalog(&plugin_name, true)
+                && current
+                    .state
+                    .lists_enabled_version(&plugin_name, &expected_version)
+        }
+    });
+
+    if !corroborated || !stage_view.load(Ordering::Acquire) {
+        tracing::warn!(
+            target: "aurora::decky::management",
+            op_id,
+            operation = stage_op_slug(operation),
+            plugin = %plugin_name,
+            dir = %dir_name,
+            corroborated,
+            "decky post-loader catalog corroboration failed; keeping state unknown"
+        );
+        return StageReply::Unknown;
+    }
+
+    tracing::info!(
+        target: "aurora::decky::management",
+        op_id,
+        operation = stage_op_slug(operation),
+        plugin = %plugin_name,
+        dir = %dir_name,
+        version = %outcome.active.version,
+        grants = ?outcome.grants,
+        backend_health_verified = receipt.backend_health_verified,
+        "decky loader lifecycle applied and independently verified"
+    );
+
+    StageReply::LoaderLifecycleApplied {
+        operation,
+        plugin_name,
+        grants: outcome.grants,
+        catalog,
+        armada_tweaks_active,
     }
 }
 
 fn notice_for_stage_error(err: &staging::StageError) -> Notice {
     // OS errors may include paths or proxy configuration. The UI and logs
     // need the error category, never a raw package URL or an OS error string.
-    tracing::debug!(kind = ?std::mem::discriminant(err), "decky staged package operation failed");
+    tracing::warn!(
+        target: "aurora::decky::management",
+        error_kind = err.diagnostic_kind(),
+        reason = err.safe_reason(),
+        "decky staged package operation failed"
+    );
     match err {
         staging::StageError::ReadOnlyLocked => Notice::ReadOnlyLocked,
         staging::StageError::NoRollbackBackup => Notice::StageFailed(StageFailure::NoRollbackBackup),
@@ -2400,8 +2796,14 @@ impl Management {
         });
     }
 
-    fn launch_stage_uninstall(&mut self, f: &Frame<'_>, ctx: egui::Context, plugin_name: String) {
-        if self.has_in_flight() || !self.is_open() || !available() {
+    fn launch_stage_uninstall_with_backend(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        ctx: egui::Context,
+        plugin_name: String,
+        backend: StageBackend,
+    ) {
+        if self.has_in_flight() || !self.is_open() || !backend.available() {
             return;
         }
         if is_npu_protected(&plugin_name) {
@@ -2416,13 +2818,14 @@ impl Management {
         self.refresh_error = None;
         self.suppress = true;
         let (tx, rx) = mpsc::channel();
-        let task = f.app._rt.spawn(async move {
+        let task = rt.spawn(async move {
             let _repaint = RepaintOnDrop(ctx.clone());
-            let reply = if !available() {
+            let reply = if !backend.available() {
                 StageReply::Prepared(Err(staging::StageError::PreconditionChanged))
             } else {
                 let res = tokio::task::spawn_blocking(move || {
-                    let lifecycle = staging::PluginLifecycle::default_local()
+                    let lifecycle = backend
+                        .uninstall_lifecycle()
                         .ok_or(staging::StageError::PreconditionChanged)?;
                     lifecycle.preview_uninstall(&plugin_name)
                 });
@@ -2442,6 +2845,10 @@ impl Management {
         });
     }
 
+    fn launch_stage_uninstall(&mut self, f: &Frame<'_>, ctx: egui::Context, plugin_name: String) {
+        self.launch_stage_uninstall_with_backend(f.app._rt.handle(), ctx, plugin_name, StageBackend::Live);
+    }
+
     fn launch_stage_commit(
         &mut self,
         ctx: egui::Context,
@@ -2453,12 +2860,10 @@ impl Management {
         if self.has_in_flight() || !self.is_open() || !backend.available() {
             return;
         }
-        let (locked, operation, upgrade_source, refresh_target) = {
+        let (locked, refresh_target) = {
             let preview = plan.preview();
             (
                 preview.touches_protected_package(),
-                preview.operation,
-                preview.current.as_ref().map(|p| (p.name.clone(), p.version.clone())),
                 matches!(preview.operation, staging::Operation::Upgrade | staging::Operation::Rollback)
                     .then(|| preview.plugin_name.clone()),
             )
@@ -2475,9 +2880,8 @@ impl Management {
         self.readback_mismatch = None;
         self.verified_entry = None;
         self.stage_receipt = StageReceipt::default();
-        // Manual rollback starts a new disk/reload transaction too. Bind
-        // subsequent read-only reconciliation to its own name, not an earlier
-        // upgrade (possibly of another plugin).
+        // Manual rollback starts a new transaction too. Bind subsequent
+        // read-only reconciliation to its own name, not an earlier upgrade.
         self.upgrade_refresh_target = refresh_target;
         self.suppress = true;
         self.catalog = None;
@@ -2487,124 +2891,150 @@ impl Management {
         let stage_view = Arc::new(AtomicBool::new(true));
         self.stage_view = Some(stage_view.clone());
         let task = rt.spawn(async move {
-            // Recheck the reviewed source independently of disk before publishing
-            // an upgrade. The reviewed action reloads code, so a newly disabled
-            // source cannot authorize it. A catalog is not backend health.
-            let source_matches = operation != staging::Operation::Upgrade
-                || if backend.available() && stage_view.load(Ordering::Acquire) {
-                    if let Some((name, version)) = upgrade_source {
-                        backend.inspect_upgrade_source().await.is_ok_and(|state| {
-                            state.lists_enabled_version(&name, &version)
-                        })
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-            let reply = if !source_matches || !backend.available() || !stage_view.load(Ordering::Acquire) {
-                StageReply::PreconditionRejected
+            let reply = if backend.uses_loader_lifecycle() {
+                run_loader_backed_stage_commit(
+                    backend,
+                    plan,
+                    owner,
+                    active_app,
+                    saved_order,
+                    stage_view,
+                )
+                .await
             } else {
-                let lifecycle = plan.lifecycle();
-                // Never detach a blocking rename on timeout: retain its receipt so
-                // failed activation can be compensated without replaying any RPC.
-                let commit_backend = backend.clone();
-                let commit = tokio::task::spawn_blocking(move || commit_backend.commit(plan, owner));
-                match commit.await {
-                    Ok(committed) => {
-                        let (result, generation) = match committed {
-                            Ok((outcome, witness)) => (Ok(outcome), Some(witness)),
-                            Err(err) => (Err(err), None),
-                        };
-                        let mut reload_receipt = None;
-                        let sync_error = if let Ok(outcome) = &result {
-                            if !backend.available() || !stage_view.load(Ordering::Acquire) {
-                                Some(Failure::Session)
-                            } else if operation != staging::Operation::Uninstall
-                                && (outcome.active.root || plugin_is_quarantined(&outcome.plugin_name))
-                            {
-                                Some(Failure::Rejected)
-                            } else if matches!(outcome.grants, staging::GrantInvalidation::Incomplete { .. }
-                                | staging::GrantInvalidation::DeferredNoOwner) {
-                                // Never start replacement code with unresolved old grants.
-                                Some(Failure::Rejected)
+                #[cfg(test)]
+                {
+                    let (operation, upgrade_source) = {
+                        let preview = plan.preview();
+                        (
+                            preview.operation,
+                            preview.current.as_ref().map(|p| (p.name.clone(), p.version.clone())),
+                        )
+                    };
+                    // Recheck the reviewed source independently of disk before publishing
+                    // an upgrade. The reviewed action reloads code, so a newly disabled
+                    // source cannot authorize it. A catalog is not backend health.
+                    let source_matches = operation != staging::Operation::Upgrade
+                        || if backend.available() && stage_view.load(Ordering::Acquire) {
+                            if let Some((name, version)) = upgrade_source {
+                                backend.inspect_upgrade_source().await.is_ok_and(|state| {
+                                    state.lists_enabled_version(&name, &version)
+                                })
                             } else {
-                                let sync = match operation {
-                                    staging::Operation::Upgrade | staging::Operation::Rollback =>
-                                        backend.reload(&lifecycle, outcome, generation, ||
-                                            backend.available() && stage_view.load(Ordering::Acquire),
-                                        ).await.map(|receipt| reload_receipt = Some(receipt)),
-                                    staging::Operation::Install | staging::Operation::Uninstall => {
-                                        let op = if operation == staging::Operation::Install {
-                                            manage::PostCommitSync::Import
-                                        } else {
-                                            manage::PostCommitSync::Uninstall
-                                        };
-                                        backend.sync_membership(op, outcome).await
-                                    }
-                                };
-                                sync.err()
+                                false
                             }
-                        } else { None };
-                        if let (staging::Operation::Upgrade, Ok(outcome), Some(witness), Some(failure)) =
-                            (operation, &result, generation, sync_error)
-                        {
-                            let receipt = outcome.clone();
-                            // Preserve disk-only compensation on errors. A timeout or an
-                            // ambiguous readback is not evidence of a dead backend.
-                            let restore_backend = backend.clone();
-                            let disk = tokio::task::spawn_blocking(move ||
-                                restore_backend.restore(&lifecycle, &receipt, witness, owner)
-                            ).await.ok().and_then(Result::ok).unwrap_or(staging::DiskRecovery::Unconfirmed);
-                            // Do not feed a failed candidate's Loader entry back into
-                            // the management page or picker. Refresh is an explicit new read.
-                            StageReply::UpgradeRecovery { disk, failure }
                         } else {
-                            let (catalog, armada_tweaks_active) = if stage_view.load(Ordering::Acquire)
-                                && backend.available()
-                                && !(operation == staging::Operation::Upgrade && result.is_err())
-                                && !(operation == staging::Operation::Rollback && sync_error.is_some())
-                            {
-                                backend.catalog(active_app, &saved_order).await
-                                    .map(|(catalog, tweaks)| (Some(catalog), tweaks))
-                                    .unwrap_or((None, false))
-                            } else {
-                                (None, false)
-                            };
-                            if let (Some(receipt), Ok(outcome), Some(witness)) =
-                                (reload_receipt, &result, generation)
-                            {
-                                // The list is an independent read after the accepted write.
-                                // Publish no catalog if versions or on-disk code/generation
-                                // disagree. Even agreement is not backend readiness.
-                                let matches = catalog.as_ref().is_some_and(|current| {
-                                    current.confirms_upgrade_catalog(&outcome.plugin_name, true)
-                                        && current.state.lists_enabled_version(&outcome.plugin_name, &outcome.active.version)
-                                        && current.staging.as_ref()
-                                            .is_some_and(|state| witness.matches_published(state, outcome))
-                                });
-                                let verified = if matches && stage_view.load(Ordering::Acquire) {
-                                    let expected = (*outcome).clone();
-                                    tokio::task::spawn_blocking(move ||
-                                        lifecycle.verify_published_reload(&expected, witness)
-                                    ).await.is_ok_and(|result| result.is_ok())
-                                } else {
-                                    false
+                            false
+                        };
+                    if !source_matches || !backend.available() || !stage_view.load(Ordering::Acquire) {
+                        StageReply::PreconditionRejected
+                    } else {
+                        let lifecycle = plan.lifecycle();
+                        // Never detach a blocking rename on timeout: retain its receipt so
+                        // failed activation can be compensated without replaying any RPC.
+                        let commit_backend = backend.clone();
+                        let commit = tokio::task::spawn_blocking(move || commit_backend.commit(plan, owner));
+                        match commit.await {
+                            Ok(committed) => {
+                                let (result, generation) = match committed {
+                                    Ok((outcome, witness)) => (Ok(outcome), Some(witness)),
+                                    Err(err) => (Err(err), None),
                                 };
-                                if verified && stage_view.load(Ordering::Acquire) {
-                                    StageReply::ReloadWritten { receipt, catalog, armada_tweaks_active }
+                                let mut reload_receipt = None;
+                                let sync_error = if let Ok(outcome) = &result {
+                                    if !backend.available() || !stage_view.load(Ordering::Acquire) {
+                                        Some(Failure::Session)
+                                    } else if operation != staging::Operation::Uninstall
+                                        && (outcome.active.root || plugin_is_quarantined(&outcome.plugin_name))
+                                    {
+                                        Some(Failure::Rejected)
+                                    } else if matches!(outcome.grants, staging::GrantInvalidation::Incomplete { .. }
+                                        | staging::GrantInvalidation::DeferredNoOwner) {
+                                        // Never start replacement code with unresolved old grants.
+                                        Some(Failure::Rejected)
+                                    } else {
+                                        let sync = match operation {
+                                            staging::Operation::Upgrade | staging::Operation::Rollback =>
+                                                backend.reload(&lifecycle, outcome, generation, ||
+                                                    backend.available() && stage_view.load(Ordering::Acquire),
+                                                ).await.map(|receipt| reload_receipt = Some(receipt)),
+                                            staging::Operation::Install | staging::Operation::Uninstall => {
+                                                let op = if operation == staging::Operation::Install {
+                                                    manage::PostCommitSync::Import
+                                                } else {
+                                                    manage::PostCommitSync::Uninstall
+                                                };
+                                                backend.sync_membership(op, outcome).await
+                                            }
+                                        };
+                                        sync.err()
+                                    }
+                                } else { None };
+                                if let (staging::Operation::Upgrade, Ok(outcome), Some(witness), Some(failure)) =
+                                    (operation, &result, generation, sync_error)
+                                {
+                                    let receipt = outcome.clone();
+                                    // Preserve disk-only compensation on errors. A timeout or an
+                                    // ambiguous readback is not evidence of a dead backend.
+                                    let restore_backend = backend.clone();
+                                    let disk = tokio::task::spawn_blocking(move ||
+                                        restore_backend.restore(&lifecycle, &receipt, witness, owner)
+                                    ).await.ok().and_then(Result::ok).unwrap_or(staging::DiskRecovery::Unconfirmed);
+                                    // Do not feed a failed candidate's Loader entry back into
+                                    // the management page or picker. Refresh is an explicit new read.
+                                    StageReply::UpgradeRecovery { disk, failure }
                                 } else {
-                                    // No extra Loader call or rollback on ambiguous readback.
-                                    StageReply::Unknown
+                                    let (catalog, armada_tweaks_active) = if stage_view.load(Ordering::Acquire)
+                                        && backend.available()
+                                        && !(operation == staging::Operation::Upgrade && result.is_err())
+                                        && !(operation == staging::Operation::Rollback && sync_error.is_some())
+                                    {
+                                        backend.catalog(active_app, &saved_order).await
+                                            .map(|(catalog, tweaks)| (Some(catalog), tweaks))
+                                            .unwrap_or((None, false))
+                                    } else {
+                                        (None, false)
+                                    };
+                                    if let (Some(receipt), Ok(outcome), Some(witness)) =
+                                        (reload_receipt, &result, generation)
+                                    {
+                                        // The list is an independent read after the accepted write.
+                                        // Publish no catalog if versions or on-disk code/generation
+                                        // disagree. Even agreement is not backend readiness.
+                                        let matches = catalog.as_ref().is_some_and(|current| {
+                                            current.confirms_upgrade_catalog(&outcome.plugin_name, true)
+                                                && current.state.lists_enabled_version(&outcome.plugin_name, &outcome.active.version)
+                                                && current.staging.as_ref()
+                                                    .is_some_and(|state| witness.matches_published(state, outcome))
+                                        });
+                                        let verified = if matches && stage_view.load(Ordering::Acquire) {
+                                            let expected = (*outcome).clone();
+                                            tokio::task::spawn_blocking(move ||
+                                                lifecycle.verify_published_reload(&expected, witness)
+                                            ).await.is_ok_and(|result| result.is_ok())
+                                        } else {
+                                            false
+                                        };
+                                        if verified && stage_view.load(Ordering::Acquire) {
+                                            StageReply::ReloadWritten { receipt, catalog, armada_tweaks_active }
+                                        } else {
+                                            // No extra Loader call or rollback on ambiguous readback.
+                                            StageReply::Unknown
+                                        }
+                                    } else if reload_receipt.is_some() {
+                                        StageReply::Unknown
+                                    } else {
+                                        StageReply::Committed { operation, result, sync_error, catalog, armada_tweaks_active }
+                                    }
                                 }
-                            } else if reload_receipt.is_some() {
-                                StageReply::Unknown
-                            } else {
-                                StageReply::Committed { operation, result, sync_error, catalog, armada_tweaks_active }
                             }
+                            _ => StageReply::Unknown,
                         }
                     }
-                    _ => StageReply::Unknown,
+                }
+                #[cfg(not(test))]
+                {
+                    StageReply::PreconditionRejected
                 }
             };
             if tx.send(reply).is_ok() {
@@ -2649,9 +3079,41 @@ impl Management {
                 self.notice = Notice::StageFailed(StageFailure::PreconditionChanged);
                 Some(BACK)
             }
+            StageReply::LoaderPreDispatchFailed(failure) => {
+                self.catalog = None;
+                self.armada_tweaks_active = false;
+                self.selected = None;
+                self.list = None;
+                self.refresh_error = None;
+                self.stage_receipt = StageReceipt::default();
+                self.upgrade_refresh_target = None;
+                self.notice = Notice::Failed(failure);
+                Some(BACK)
+            }
+            StageReply::LoaderLifecycleApplied {
+                operation,
+                plugin_name,
+                grants,
+                catalog,
+                armada_tweaks_active,
+            } => {
+                self.catalog = catalog;
+                self.armada_tweaks_active = armada_tweaks_active;
+                self.selected = None;
+                self.list = None;
+                self.refresh_error = None;
+                self.upgrade_refresh_target = None;
+                self.stage_receipt = StageReceipt { synced: true };
+                if self.stage_receipt.clears_isolation(operation, &plugin_name) {
+                    lock_health_guard().on_plugin_reload(&plugin_name);
+                }
+                self.notice = Notice::StageApplied { operation, grants };
+                Some(BACK)
+            }
             // A successful import/version readback can precede main.py exiting.
             // It is not a health proof, a reason to roll back a normal upgrade, or
             // a ticket to clear crash quarantine/backoff or issue a second write.
+            #[cfg(test)]
             StageReply::ReloadWritten {
                 receipt: manage::ReloadWriteReceipt::ConfirmedBackendUnknown, catalog, armada_tweaks_active,
             } => {
@@ -2664,6 +3126,7 @@ impl Management {
                 self.notice = Notice::ReloadWrittenHealthUnknown;
                 Some(BACK)
             }
+            #[cfg(test)]
             StageReply::UpgradeRecovery { disk, failure } => {
                 self.catalog = None;
                 self.armada_tweaks_active = false;

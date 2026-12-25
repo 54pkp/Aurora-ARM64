@@ -827,13 +827,39 @@ fn d0411_draw_stage_route_for_owner(
                 Some(controls::Intent::Select(selected)) => Some(page.select_management_item(selected)),
                 Some(controls::Intent::Refresh) => page.launch_catalog_refresh(ctx.clone(), backend.clone(),
                     move |_| (rt, None, Vec::new())),
+                Some(controls::Intent::InstallLocalZip) => {
+                    let root = match &backend {
+                        StageBackend::LoaderLoopback(fixture) => fs::canonicalize(fixture.home.path()).unwrap(),
+                        StageBackend::Isolated(Some(fixture)) => fs::canonicalize(fixture.home.path()).unwrap(),
+                        _ => unreachable!(),
+                    };
+                    page.zip_picker = Some(ZipPicker::open_at(ZipPickerMode::Install, root));
+                    page.suppress = true;
+                    Some(Navigation::Focus(BACK))
+                }
                 Some(controls::Intent::Update) => {
-                    let StageBackend::Isolated(Some(fixture)) = &backend else { unreachable!() };
-                    let root = fs::canonicalize(fixture.home.path()).unwrap();
+                    let root = match &backend {
+                        StageBackend::Isolated(Some(fixture)) => fs::canonicalize(fixture.home.path()).unwrap(),
+                        StageBackend::LoaderLoopback(fixture) => fs::canonicalize(fixture.home.path()).unwrap(),
+                        _ => unreachable!(),
+                    };
                     page.open_upgrade_picker(|mode| Some(ZipPicker::open_at(mode, root)))
                 }
                 Some(controls::Intent::Rollback) => {
                     page.trigger_stage_rollback(&rt, ctx.clone(), backend.clone())
+                }
+                Some(controls::Intent::Uninstall) => {
+                    let target = page
+                        .catalog
+                        .as_ref()
+                        .zip(page.selected)
+                        .and_then(|(c, s)| c.uninstall_target(s).ok());
+                    if let Some(plugin_name) = target {
+                        page.launch_stage_uninstall_with_backend(&rt, ctx.clone(), plugin_name, backend.clone());
+                        Some(Navigation::Focus(BACK))
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             }
@@ -2160,4 +2186,761 @@ async fn stage_verifying_polls_boundedly_and_surfaces_timeout_without_stalling()
     assert!(page.stage_pending.is_none());
     assert_eq!(page.notice, Notice::StageFailed(StageFailure::Other));
     assert_ne!(page.qa_telemetry().route, ManagementRouteStage::StageVerifying);
+}
+
+// ============================================================================
+// P09b.06 / P09b.08: Live Loader-backed lifecycle tests on non-writable (0555)
+// `plugins/` root simulating Odin 3 `root:root 0755` vs UID 1000 Aurora.
+// ============================================================================
+
+struct MockLoaderPlugin {
+    name: String,
+    version: String,
+    dir_name: String,
+}
+
+struct MockLoaderState {
+    plugins: Vec<MockLoaderPlugin>,
+    plugin_order: Vec<String>,
+    install_calls: usize,
+    confirm_calls: usize,
+    cancel_calls: usize,
+    uninstall_calls: usize,
+}
+
+pub(super) struct LiveLoaderFixture {
+    home: tempfile::TempDir,
+    grants: D0411Grants,
+    state: Mutex<MockLoaderState>,
+}
+
+impl Drop for LiveLoaderFixture {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let plugins_root = self.homebrew().join("plugins");
+        let _ = fs::set_permissions(&plugins_root, fs::Permissions::from_mode(0o755));
+        let _ = lock_health_guard().on_user_retry("AGY Vela Iso");
+        quarantine_tokens().remove("AGY Vela Iso");
+    }
+}
+
+fn p09b_fixture_zip(path: &Path, dir: &str, name: &str, version: &str, marker: &str) {
+    let status = std::process::Command::new("python3")
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            r#"
+import json, sys, zipfile
+dest, directory, name, version, marker = sys.argv[1:]
+with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as archive:
+    archive.writestr(f"{directory}/plugin.json", json.dumps({"name": name, "api_version": 1, "flags": [], "author": "Aurora QA"}))
+    archive.writestr(f"{directory}/package.json", json.dumps({"name": directory, "version": version, "marker": marker}))
+    archive.writestr(f"{directory}/dist/index.js", f"export default {json.dumps(version + ':' + marker)};\n")
+    archive.writestr(f"{directory}/main.py", "class Plugin:\n    async def _main(self):\n        return None\n")
+"#,
+        ])
+        .arg(path)
+        .args([dir, name, version, marker])
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not create p09b fixture ZIP");
+}
+
+fn mock_loader_extract_zip(zip_path: &Path, plugins_root: &Path, expected_sha256: &str) {
+    use sha2::{Digest, Sha256};
+    let bytes = fs::read(zip_path).expect("mock root loader must read verified stage ZIP");
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let actual = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    assert_eq!(actual, expected_sha256, "mock root loader sha256 check failed");
+    let status = std::process::Command::new("python3")
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'r') as zf:\n    zf.extractall(sys.argv[2])\n",
+        ])
+        .arg(zip_path)
+        .arg(plugins_root)
+        .status()
+        .unwrap();
+    assert!(status.success(), "mock root loader failed to extract verified ZIP");
+}
+
+impl LiveLoaderFixture {
+    fn new() -> Arc<Self> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let homebrew = root.join("homebrew");
+        let plugins_root = homebrew.join("plugins");
+        fs::create_dir_all(&plugins_root).unwrap();
+        fs::create_dir_all(homebrew.join("services")).unwrap();
+        fs::write(homebrew.join("services/.loader.version"), "v3.3.1").unwrap();
+
+        // Seed sibling plugin and read-only Odin3 NPU Power before locking `plugins/` to 0555.
+        let sibling_dir = plugins_root.join("sibling-stable");
+        fs::create_dir_all(sibling_dir.join("dist")).unwrap();
+        fs::write(
+            sibling_dir.join("plugin.json"),
+            r#"{"name":"Sibling Stable","api_version":1,"flags":[],"author":"Aurora QA"}"#,
+        )
+        .unwrap();
+        fs::write(sibling_dir.join("package.json"), r#"{"version":"9.0.0"}"#).unwrap();
+        fs::write(sibling_dir.join("dist/index.js"), "export default 'sibling';").unwrap();
+
+        let npu_dir = plugins_root.join("odin3-npu-power");
+        fs::create_dir_all(npu_dir.join("dist")).unwrap();
+        fs::write(
+            npu_dir.join("plugin.json"),
+            r#"{"name":"Odin3 NPU Power","api_version":1,"flags":[],"author":"Aurora QA"}"#,
+        )
+        .unwrap();
+        fs::write(npu_dir.join("package.json"), r#"{"version":"0.1.1"}"#).unwrap();
+        fs::write(npu_dir.join("dist/index.js"), "export default 'npu';").unwrap();
+
+        // Create test ZIPs in scoped home root: v1, v2, and corrupt.
+        p09b_fixture_zip(&root.join("agy-test-vela-iso-v1.zip"), "agy-test-vela-iso", "AGY Vela Iso", "0.25.1-iso", "v1");
+        p09b_fixture_zip(&root.join("agy-test-vela-iso-v2.zip"), "agy-test-vela-iso", "AGY Vela Iso", "0.32.1-iso", "v2");
+        fs::write(root.join("agy-test-vela-iso-corrupt.zip"), b"NOT-A-VALID-ZIP-CORRUPT-ARCHIVE-PAYLOAD").unwrap();
+
+        // Simulate Odin 3 `root:root 0755` non-writable plugins root for UID 1000 Aurora!
+        fs::set_permissions(&plugins_root, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let grants = D0411Grants::default();
+        grants.0.lock().unwrap().push(grants::Entry {
+            name: "Sibling Stable".into(),
+            version: "9.0.0".into(),
+            method: "fixture".into(),
+            root: false,
+            id: "22".repeat(32),
+        });
+
+        Arc::new(Self {
+            home,
+            grants,
+            state: Mutex::new(MockLoaderState {
+                plugins: vec![
+                    MockLoaderPlugin {
+                        name: "Sibling Stable".into(),
+                        version: "9.0.0".into(),
+                        dir_name: "sibling-stable".into(),
+                    },
+                    MockLoaderPlugin {
+                        name: "Odin3 NPU Power".into(),
+                        version: "0.1.1".into(),
+                        dir_name: "odin3-npu-power".into(),
+                    },
+                ],
+                plugin_order: vec!["Sibling Stable".into(), "Odin3 NPU Power".into()],
+                install_calls: 0,
+                confirm_calls: 0,
+                cancel_calls: 0,
+                uninstall_calls: 0,
+            }),
+        })
+    }
+
+    fn homebrew(&self) -> PathBuf {
+        self.home.path().join("homebrew")
+    }
+
+    pub(super) fn lifecycle(&self) -> staging::PluginLifecycle {
+        staging::PluginLifecycle::for_homebrew(&self.homebrew())
+    }
+
+    pub(super) fn accepts_zip(&self, zip: &Path) -> bool {
+        let root = fs::canonicalize(self.home.path()).unwrap();
+        validate_scoped_path(&root, zip).as_deref() == Some(zip)
+    }
+
+    fn snapshot_json(&self) -> Value {
+        let st = self.state.lock().unwrap();
+        let plugins: Vec<Value> = st
+            .plugins
+            .iter()
+            .map(|p| json!({"name": p.name, "version": p.version, "load_type": 0, "disabled": false}))
+            .collect();
+        json!({
+            "version": {"current": "v3.3.1"},
+            "plugins": plugins,
+            "pluginOrder": st.plugin_order,
+            "hiddenPlugins": [],
+            "disabled_plugins": [],
+            "sortPlugins": false
+        })
+    }
+
+    async fn serve_snapshot(
+        peer: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        snap: &Value,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        for (route, args, result) in [
+            ("updater/get_version_info", json!([]), &snap["version"]),
+            ("loader/get_plugins", json!([]), &snap["plugins"]),
+            ("utilities/settings/get", json!(["pluginOrder", []]), &snap["pluginOrder"]),
+            ("utilities/settings/get", json!(["hiddenPlugins", []]), &snap["hiddenPlugins"]),
+            ("utilities/settings/get", json!(["disabled_plugins", []]), &snap["disabled_plugins"]),
+            ("utilities/settings/get", json!(["sortPlugins", false]), &snap["sortPlugins"]),
+        ] {
+            let raw = peer.next().await.unwrap().unwrap();
+            let req: Value = serde_json::from_str(raw.to_text().unwrap()).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            assert_eq!(req, json!({"type": 0, "id": id, "route": route, "args": args}));
+            peer.send(Message::Text(json!({"type": 1, "id": id, "result": result}).to_string().into()))
+                .await
+                .unwrap();
+            let ack = peer.next().await.unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(ack.to_text().unwrap()).unwrap(), json!({"type": 3, "id": id}));
+        }
+    }
+
+    pub(super) async fn loader_install(
+        &self,
+        artifact: &manage::VerifiedStageArtifact,
+        view_active: impl Fn() -> bool,
+    ) -> Result<manage::LoaderLifecycleReceipt, manage::LoaderDispatchError> {
+        use futures_util::{SinkExt, StreamExt};
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::{WebSocketStream, tungstenite::{Message, protocol::Role}};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (c, s) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+        let mut client = WebSocketStream::from_raw_socket(c.unwrap(), Role::Client, None).await;
+        let mut peer = WebSocketStream::from_raw_socket(s.unwrap().0, Role::Server, None).await;
+
+        let before = self.snapshot_json();
+        let plugins_root = self.homebrew().join("plugins");
+        let dir_name = artifact.dir_name.clone();
+
+        let server = async {
+            Self::serve_snapshot(&mut peer, &before).await;
+            let raw = peer.next().await.unwrap().unwrap();
+            let req: Value = serde_json::from_str(raw.to_text().unwrap()).unwrap();
+            let begin_id = req["id"].as_u64().unwrap();
+            assert_eq!(req["route"], "utilities/install_plugin");
+            let args = req["args"].as_array().unwrap();
+            let uri = args[0].as_str().unwrap().to_owned();
+            let name = args[1].as_str().unwrap().to_owned();
+            let version = args[2].as_str().unwrap().to_owned();
+            let hash = args[3].as_str().unwrap().to_owned();
+            let install_type = args[4].as_i64().unwrap();
+            assert!(uri.starts_with("file:///"));
+            let req_id = format!("mock-req-{}", begin_id);
+            {
+                self.state.lock().unwrap().install_calls += 1;
+            }
+            peer.send(Message::Text(
+                json!({
+                    "type": 5,
+                    "event": "loader/add_plugin_install_prompt",
+                    "args": [name, version, req_id, hash, install_type]
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            peer.send(Message::Text(json!({"type": 1, "id": begin_id, "result": Value::Null}).to_string().into()))
+                .await
+                .unwrap();
+            let ack = peer.next().await.unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(ack.to_text().unwrap()).unwrap(), json!({"type": 3, "id": begin_id}));
+
+            let raw2 = peer.next().await.unwrap().unwrap();
+            let req2: Value = serde_json::from_str(raw2.to_text().unwrap()).unwrap();
+            let dec_id = req2["id"].as_u64().unwrap();
+            let route2 = req2["route"].as_str().unwrap();
+            assert_eq!(req2["args"], json!([req_id]));
+            if route2 == "utilities/cancel_plugin_install" {
+                self.state.lock().unwrap().cancel_calls += 1;
+                peer.send(Message::Text(json!({"type": 1, "id": dec_id, "result": Value::Null}).to_string().into()))
+                    .await
+                    .unwrap();
+                let ack2 = peer.next().await.unwrap().unwrap();
+                assert_eq!(serde_json::from_str::<Value>(ack2.to_text().unwrap()).unwrap(), json!({"type": 3, "id": dec_id}));
+                return;
+            }
+            assert_eq!(route2, "utilities/confirm_plugin_install");
+            let was_installed = {
+                let mut st = self.state.lock().unwrap();
+                st.confirm_calls += 1;
+                st.plugins.iter().any(|p| p.name == name)
+            };
+            if was_installed {
+                peer.send(Message::Text(
+                    json!({"type": 5, "event": "loader/unload_plugin", "args": [name]})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            }
+            // Simulate root PluginLoader unpacking the verified ZIP into `plugins_root`
+            // and keeping `plugins_root` non-writable (0555) to UID 1000 Aurora afterwards.
+            fs::set_permissions(&plugins_root, fs::Permissions::from_mode(0o755)).unwrap();
+            let target_dir = plugins_root.join(&dir_name);
+            if target_dir.exists() {
+                fs::remove_dir_all(&target_dir).unwrap();
+            }
+            let zip_path = PathBuf::from(uri.strip_prefix("file://").unwrap());
+            mock_loader_extract_zip(&zip_path, &plugins_root, &hash);
+            fs::set_permissions(&plugins_root, fs::Permissions::from_mode(0o555)).unwrap();
+
+            {
+                let mut st = self.state.lock().unwrap();
+                st.plugins.retain(|p| p.name != name);
+                st.plugins.push(MockLoaderPlugin {
+                    name: name.clone(),
+                    version: version.clone(),
+                    dir_name: dir_name.clone(),
+                });
+                if was_installed {
+                    st.plugin_order.retain(|n| n != &name);
+                } else {
+                    st.plugin_order.push(name.clone());
+                }
+            }
+            peer.send(Message::Text(
+                json!({"type": 5, "event": "loader/import_plugin", "args": [name, version, 0, true, 15000]})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            peer.send(Message::Text(
+                json!({"type": 5, "event": "loader/plugin_download_finish", "args": [name]})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            peer.send(Message::Text(json!({"type": 1, "id": dec_id, "result": Value::Null}).to_string().into()))
+                .await
+                .unwrap();
+            let ack2 = peer.next().await.unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(ack2.to_text().unwrap()).unwrap(), json!({"type": 3, "id": dec_id}));
+
+            let after = self.snapshot_json();
+            Self::serve_snapshot(&mut peer, &after).await;
+        };
+
+        let run = manage::staged_loader_install_on(
+            &mut client,
+            artifact,
+            super::super::loader::standard::InstallDecision::Confirm,
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+            view_active,
+        );
+        let (res, ()) = tokio::time::timeout(Duration::from_secs(12), async { tokio::join!(run, server) })
+            .await
+            .expect("mock loader install stalled");
+        res
+    }
+
+    pub(super) async fn loader_uninstall(
+        &self,
+        plugin_name: &str,
+        dir_name: &str,
+        view_active: impl Fn() -> bool,
+    ) -> Result<manage::LoaderLifecycleReceipt, manage::LoaderDispatchError> {
+        use futures_util::{SinkExt, StreamExt};
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::{WebSocketStream, tungstenite::{Message, protocol::Role}};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (c, s) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+        let mut client = WebSocketStream::from_raw_socket(c.unwrap(), Role::Client, None).await;
+        let mut peer = WebSocketStream::from_raw_socket(s.unwrap().0, Role::Server, None).await;
+
+        let before = self.snapshot_json();
+        let plugins_root = self.homebrew().join("plugins");
+
+        let server = async {
+            Self::serve_snapshot(&mut peer, &before).await;
+            let raw = peer.next().await.unwrap().unwrap();
+            let req: Value = serde_json::from_str(raw.to_text().unwrap()).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            assert_eq!(req, json!({"type": 0, "id": id, "route": "utilities/uninstall_plugin", "args": [plugin_name]}));
+            peer.send(Message::Text(
+                json!({"type": 5, "event": "loader/unload_plugin", "args": [plugin_name]})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            fs::set_permissions(&plugins_root, fs::Permissions::from_mode(0o755)).unwrap();
+            let target_dir = plugins_root.join(dir_name);
+            if target_dir.exists() {
+                fs::remove_dir_all(&target_dir).unwrap();
+            }
+            fs::set_permissions(&plugins_root, fs::Permissions::from_mode(0o555)).unwrap();
+            {
+                let mut st = self.state.lock().unwrap();
+                st.uninstall_calls += 1;
+                if let Some(existing) = st.plugins.iter().find(|p| p.name == plugin_name) {
+                    assert_eq!(existing.dir_name, dir_name);
+                }
+                st.plugins.retain(|p| p.name != plugin_name);
+                st.plugin_order.retain(|n| n != plugin_name);
+            }
+            peer.send(Message::Text(json!({"type": 1, "id": id, "result": Value::Null}).to_string().into()))
+                .await
+                .unwrap();
+            let ack = peer.next().await.unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(ack.to_text().unwrap()).unwrap(), json!({"type": 3, "id": id}));
+
+            let after = self.snapshot_json();
+            Self::serve_snapshot(&mut peer, &after).await;
+        };
+
+        let run = manage::staged_loader_uninstall_on(
+            &mut client,
+            plugin_name,
+            dir_name,
+            Duration::from_secs(10),
+            view_active,
+        );
+        let (res, ()) = tokio::time::timeout(Duration::from_secs(12), async { tokio::join!(run, server) })
+            .await
+            .expect("mock loader uninstall stalled");
+        res
+    }
+
+    pub(super) fn finalize_loader_tx(
+        &self,
+        prepared: staging::PreparedLoaderTx,
+        owner: Option<u64>,
+    ) -> Result<(staging::CommitOutcome, staging::DiskGeneration), staging::StageError> {
+        prepared.finalize_after_loader(owner, &self.grants)
+    }
+
+    pub(super) fn catalog_with_snapshot(&self, state: manage::Snapshot, saved_order: &[String]) -> Catalog {
+        let local = Inventory::scan_at(self.home.path());
+        let staging = self.lifecycle().load_state().ok();
+        Catalog::new(local, state, staging, saved_order)
+    }
+
+    pub(super) async fn catalog(&self, saved_order: &[String]) -> Option<Catalog> {
+        let peer = manage::tests::d0411_inspect_on_loopback(&self.snapshot_json())
+            .await
+            .ok()?;
+        Some(self.catalog_with_snapshot(peer, saved_order))
+    }
+}
+
+#[tokio::test]
+async fn p09b_live_loader_full_lifecycle_on_readonly_plugins_root() {
+    let fixture = LiveLoaderFixture::new();
+    let ctx = d0411_ui_context();
+    let backend = StageBackend::LoaderLoopback(fixture.clone());
+    let plugins_root = fixture.homebrew().join("plugins");
+    let iso_dir = plugins_root.join("agy-test-vela-iso");
+    let sibling_dir = plugins_root.join("sibling-stable");
+    let npu_dir = plugins_root.join("odin3-npu-power");
+
+    let sibling_digest_before = staging::compute_package_digest(&sibling_dir).unwrap();
+    let npu_before = (
+        fs::read(npu_dir.join("plugin.json")).unwrap(),
+        fs::read(npu_dir.join("package.json")).unwrap(),
+        fs::read(npu_dir.join("dist/index.js")).unwrap(),
+    );
+
+    // Sanity proof: UID 1000 Aurora CANNOT write directly into the 0555 plugins root!
+    assert!(
+        fs::create_dir(plugins_root.join("direct-write-must-fail")).is_err(),
+        "test fixture must keep plugins/ non-writable to UID 1000"
+    );
+
+    let mut page = Management::default();
+    let mut section = SectionState::default();
+    page.open(&mut section);
+    page.grants.sync_owner(Some(D0411_OWNER));
+    page.catalog = Some(fixture.catalog(&[]).await.unwrap());
+    page.notice = Notice::Ready;
+
+    let mut focus = crate::bigpicture::focus::Focus::default();
+
+    // ---- Step 1: Install v1 (`0.25.1-iso`) via Local ZIP -> StageReview (default Cancel!) -> Confirm ----
+    focus.current = Some(qa_id("decky-manage-install-zip"));
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert_eq!(page.qa_telemetry().route, ManagementRouteStage::ZipPicker);
+    let v1_idx = page
+        .zip_picker
+        .as_ref()
+        .unwrap()
+        .entries
+        .iter()
+        .position(|e| e.name == "agy-test-vela-iso-v1.zip")
+        .unwrap();
+    focus.current = Some(qa_id("decky-zip-picker-entry").with(v1_idx));
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    d0411_wait_preview_reply(&page).await;
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == CANCEL
+    ));
+    assert_eq!(page.default_focus(), qa_id(CANCEL));
+    assert_eq!(page.qa_telemetry().route, ManagementRouteStage::StageReview);
+    assert_eq!(page.qa_telemetry().stage_operation, Some("install"));
+
+    // Confirm on a subsequent active frame.
+    focus.current = Some(page.stage_review.as_ref().unwrap().confirm_id);
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert_eq!(d0411_collect(&mut page, ctx.cumulative_frame_nr()).await, BACK);
+    let tel1 = page.qa_telemetry();
+    assert_eq!(tel1.route, ManagementRouteStage::CatalogList);
+    assert_eq!(tel1.notice, "stage_applied");
+    assert!(tel1.stage_synced);
+    assert!(!tel1.loader_health.backend_health_verified);
+    assert!(iso_dir.is_dir());
+    let v1_tree_digest = staging::compute_package_digest(&iso_dir).unwrap();
+    assert!(fs::read_to_string(iso_dir.join("package.json")).unwrap().contains("0.25.1-iso"));
+    assert_eq!(fixture.state.lock().unwrap().confirm_calls, 1);
+
+    // Seed an Always-Allow grant for AGY Vela Iso to prove upgrade revokes ONLY target grants.
+    fixture.grants.0.lock().unwrap().push(grants::Entry {
+        name: "AGY Vela Iso".into(),
+        version: "0.25.1-iso".into(),
+        method: "fixture".into(),
+        root: false,
+        id: "11".repeat(32),
+    });
+
+    // ---- Step 2: Upgrade v1 -> v2 (`0.32.1-iso`) -> verified v1 backup saved + v2 installed ----
+    let iso_entry_id = controls::selected_id(
+        page.catalog
+            .as_ref()
+            .unwrap()
+            .entries()
+            .iter()
+            .find(|e| e.name == "AGY Vela Iso")
+            .unwrap(),
+    );
+    focus.current = Some(iso_entry_id);
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    focus.current = Some(iso_entry_id.with("update"));
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    let v2_idx = page
+        .zip_picker
+        .as_ref()
+        .unwrap()
+        .entries
+        .iter()
+        .position(|e| e.name == "agy-test-vela-iso-v2.zip")
+        .unwrap();
+    focus.current = Some(qa_id("decky-zip-picker-entry").with(v2_idx));
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    d0411_wait_preview_reply(&page).await;
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == CANCEL
+    ));
+    assert_eq!(page.qa_telemetry().stage_operation, Some("upgrade"));
+    focus.current = Some(page.stage_review.as_ref().unwrap().confirm_id);
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert_eq!(d0411_collect(&mut page, ctx.cumulative_frame_nr()).await, BACK);
+    let tel2 = page.qa_telemetry();
+    assert_eq!(tel2.notice, "stage_applied");
+    assert!(tel2.stage_synced);
+    assert!(!tel2.loader_health.backend_health_verified);
+    let v2_tree_digest = staging::compute_package_digest(&iso_dir).unwrap();
+    assert_ne!(v2_tree_digest, v1_tree_digest);
+    assert!(fs::read_to_string(iso_dir.join("package.json")).unwrap().contains("0.32.1-iso"));
+    assert_eq!(fixture.state.lock().unwrap().confirm_calls, 2);
+    // Target grant was revoked; sibling grant survived untouched.
+    {
+        let grants = fixture.grants.0.lock().unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].name, "Sibling Stable");
+    }
+
+    // ---- Step 3: Corrupt ZIP preflight rejection — v2 untouched & ZERO Loader calls! ----
+    let iso_v2_entry_id = controls::selected_id(
+        page.catalog
+            .as_ref()
+            .unwrap()
+            .entries()
+            .iter()
+            .find(|e| e.name == "AGY Vela Iso")
+            .unwrap(),
+    );
+    focus.current = Some(iso_v2_entry_id);
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    focus.current = Some(iso_v2_entry_id.with("update"));
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    let bad_idx = page
+        .zip_picker
+        .as_ref()
+        .unwrap()
+        .entries
+        .iter()
+        .position(|e| e.name == "agy-test-vela-iso-corrupt.zip")
+        .unwrap();
+    focus.current = Some(qa_id("decky-zip-picker-entry").with(bad_idx));
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    d0411_wait_preview_reply(&page).await;
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert_eq!(page.notice, Notice::StageFailed(StageFailure::CorruptPackage));
+    assert_eq!(page.qa_telemetry().notice, "stage_failed");
+    assert!(page.stage_review.is_none());
+    // Zero additional Loader calls and v2 files untouched!
+    assert_eq!(fixture.state.lock().unwrap().install_calls, 2);
+    assert_eq!(fixture.state.lock().unwrap().confirm_calls, 2);
+    assert_eq!(staging::compute_package_digest(&iso_dir).unwrap(), v2_tree_digest);
+
+    // ---- Step 4: Rollback v2 -> v1 using verified `.aurora-stage/backups/` via Loader RPC ----
+    focus.current = Some(iso_v2_entry_id.with("rollback"));
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    d0411_wait_preview_reply(&page).await;
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == CANCEL
+    ));
+    assert_eq!(page.default_focus(), qa_id(CANCEL));
+    assert_eq!(page.qa_telemetry().stage_operation, Some("rollback"));
+    focus.current = Some(page.stage_review.as_ref().unwrap().confirm_id);
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert_eq!(d0411_collect(&mut page, ctx.cumulative_frame_nr()).await, BACK);
+    let tel4 = page.qa_telemetry();
+    assert_eq!(tel4.notice, "stage_applied");
+    assert!(tel4.stage_synced);
+    assert!(!tel4.loader_health.backend_health_verified);
+    assert_eq!(staging::compute_package_digest(&iso_dir).unwrap(), v1_tree_digest);
+    assert!(fs::read_to_string(iso_dir.join("package.json")).unwrap().contains("0.25.1-iso"));
+    assert_eq!(fixture.state.lock().unwrap().confirm_calls, 3);
+
+    // ---- Step 5: Uninstall AGY Vela Iso via Loader RPC -> absent on disk & Loader ----
+    let iso_v1_again_id = controls::selected_id(
+        page.catalog
+            .as_ref()
+            .unwrap()
+            .entries()
+            .iter()
+            .find(|e| e.name == "AGY Vela Iso")
+            .unwrap(),
+    );
+    focus.current = Some(iso_v1_again_id);
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    focus.current = Some(iso_v1_again_id.with("uninstall"));
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    d0411_wait_preview_reply(&page).await;
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == CANCEL
+    ));
+    assert_eq!(page.default_focus(), qa_id(CANCEL));
+    assert_eq!(page.qa_telemetry().stage_operation, Some("uninstall"));
+    focus.current = Some(page.stage_review.as_ref().unwrap().confirm_id);
+    assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()).is_none());
+    assert!(matches!(
+        d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+        Some(Navigation::Focus(target)) if target == BACK
+    ));
+    assert_eq!(d0411_collect(&mut page, ctx.cumulative_frame_nr()).await, BACK);
+    let tel5 = page.qa_telemetry();
+    assert_eq!(tel5.notice, "stage_applied");
+    assert!(tel5.stage_synced);
+    assert!(!iso_dir.exists());
+    assert!(
+        !page
+            .catalog
+            .as_ref()
+            .unwrap()
+            .entries()
+            .iter()
+            .any(|e| e.name == "AGY Vela Iso")
+    );
+    assert!(
+        !fixture
+            .lifecycle()
+            .load_state()
+            .unwrap()
+            .plugins
+            .contains_key("AGY Vela Iso")
+    );
+    assert_eq!(fixture.state.lock().unwrap().uninstall_calls, 1);
+
+    // Sibling plugin, sibling grant, and read-only Odin3 NPU Power were NEVER modified!
+    assert_eq!(staging::compute_package_digest(&sibling_dir).unwrap(), sibling_digest_before);
+    assert_eq!(
+        (
+            fs::read(npu_dir.join("plugin.json")).unwrap(),
+            fs::read(npu_dir.join("package.json")).unwrap(),
+            fs::read(npu_dir.join("dist/index.js")).unwrap(),
+        ),
+        npu_before
+    );
+    assert_eq!(fixture.grants.0.lock().unwrap().len(), 1);
+    assert_eq!(fixture.grants.0.lock().unwrap()[0].name, "Sibling Stable");
 }

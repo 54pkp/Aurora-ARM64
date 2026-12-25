@@ -55,6 +55,7 @@ const MAX_FLAGS: usize = 32;
 const MAX_CLEARED_OWNERS: usize = 64;
 const TREE_DIGEST_DOMAIN: &[u8] = b"aurora.decky.stage.tree.v1\0";
 const OWNER_TAG_DOMAIN: &[u8] = b"aurora.decky.stage.owner.v1\0";
+#[cfg(test)]
 const RENAME_EXCHANGE: libc::c_uint = 2;
 
 static STAGE_LOCK: Mutex<()> = Mutex::new(());
@@ -130,6 +131,68 @@ pub(super) enum StageError {
     StateCorrupt,
     PreconditionChanged,
     Io(String),
+}
+
+impl StageError {
+    pub(super) fn diagnostic_kind(&self) -> &'static str {
+        match self {
+            Self::ReadOnlyLocked => "read_only_locked",
+            Self::InvalidDirName => "invalid_dir_name",
+            Self::CorruptManifest(_) => "corrupt_manifest",
+            Self::UnsafeFileType(_) => "unsafe_file_type",
+            Self::LimitExceeded(_) => "limit_exceeded",
+            Self::DigestMismatch => "digest_mismatch",
+            Self::AlreadyInstalled => "already_installed",
+            Self::NotInstalled => "not_installed",
+            Self::PluginIdentityMismatch => "plugin_identity_mismatch",
+            Self::DuplicatePluginName => "duplicate_plugin_name",
+            Self::NoChange => "no_change",
+            Self::NoRollbackBackup => "no_rollback_backup",
+            Self::BackupMissing => "backup_missing",
+            Self::StateCorrupt => "state_corrupt",
+            Self::PreconditionChanged => "precondition_changed",
+            Self::Io(_) => "io_error",
+        }
+    }
+
+    pub(super) fn safe_reason(&self) -> &'static str {
+        match self {
+            Self::CorruptManifest(reason)
+            | Self::UnsafeFileType(reason)
+            | Self::LimitExceeded(reason) => reason,
+            Self::Io(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("permission denied")
+                    || lower.contains("eacces")
+                    || lower.contains("os error 13")
+                {
+                    "permission_denied"
+                } else if lower.contains("read-only file system")
+                    || lower.contains("erofs")
+                    || lower.contains("os error 30")
+                {
+                    "read_only_fs"
+                } else if lower.contains("cross-device")
+                    || lower.contains("exdev")
+                    || lower.contains("os error 18")
+                {
+                    "cross_device_link"
+                } else if lower.contains("timed out") || lower.contains("timeout") {
+                    "timed_out"
+                } else if lower.contains("no such file")
+                    || lower.contains("not found")
+                    || lower.contains("os error 2")
+                {
+                    "not_found"
+                } else if lower.contains("already exists") || lower.contains("os error 17") {
+                    "already_exists"
+                } else {
+                    "io_other"
+                }
+            }
+            _ => self.diagnostic_kind(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,10 +301,12 @@ pub(super) struct CommitOutcome {
 pub(super) struct DiskGeneration { transition: u64, grant_epoch: u64 }
 
 impl DiskGeneration {
+    #[cfg(test)]
     fn matches(self, current: Option<&PluginRecord>) -> bool {
         current.is_some_and(|r| r.transition_count == self.transition && r.grant_epoch == self.grant_epoch)
     }
 
+    #[cfg(test)]
     pub(super) fn matches_published(self, state: &StagingState, expected: &CommitOutcome) -> bool {
         let current = state.plugins.get(&expected.plugin_name);
         self.matches(current) && current.is_some_and(|r| {
@@ -266,9 +331,11 @@ impl DiskGeneration {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DiskRecovery { Unconfirmed, Restored, RestoredGrantsPending }
 
+#[cfg(test)]
 impl CommitOutcome {
     fn restores_exact_files(&self, failed: &Self) -> bool {
         failed.operation == Operation::Upgrade && self.operation == Operation::Rollback
@@ -337,6 +404,7 @@ fn dir_id(path: &Path) -> Result<(u64, u64), StageError> {
 }
 
 // The inode identifies the displaced directory, not its current contents.
+#[cfg(test)]
 fn check_restore_receipt(
     actual_id: (u64, u64), expected_id: Option<(u64, u64)>,
     actual: &PackageIdentity, expected: Option<&PackageIdentity>,
@@ -355,6 +423,7 @@ fn check_upgrade_write_mode(mode: u32) -> Result<(), StageError> {
     Ok(())
 }
 
+#[cfg(test)]
 fn verify_displaced(path: &Path, id: Option<(u64, u64)>, identity: Option<&PackageIdentity>) -> Result<(), StageError> {
     let before = dir_id(path)?;
     let actual = inspect_package_dir(path)?;
@@ -371,7 +440,244 @@ impl Drop for StagedPlan {
     }
 }
 
+/// Non-cloneable transaction state prepared for official `PluginLoader v3.3.1`
+/// WebSocket lifecycle execution. Owns temporary verified canonical ZIP bytes
+/// in `.aurora-stage/work/` and any pre-created rollback backup in
+/// `.aurora-stage/backups/` so failures/drops clean up safely without losing
+/// backups after a live Loader write has been dispatched.
+pub(super) struct PreparedLoaderTx {
+    operation: Operation,
+    plugin_name: String,
+    dir_name: String,
+    plugins_root: PathBuf,
+    staging_root: PathBuf,
+    current: Option<PackageIdentity>,
+    target: PackageIdentity,
+    will_invalidate_grants: bool,
+    generation: Option<u64>,
+    staged_dir: Option<PathBuf>,
+    artifact_zip: Option<PathBuf>,
+    artifact_uri: Option<String>,
+    zip_sha256: Option<String>,
+    staged_backup: Option<(BackupRecord, PathBuf)>,
+    existing_backup_id: Option<String>,
+    preserve_backup_on_drop: bool,
+    committed: bool,
+}
+
+impl Drop for PreparedLoaderTx {
+    fn drop(&mut self) {
+        if let Some(zip_path) = self.artifact_zip.take() {
+            let _ = fs::remove_file(zip_path);
+        }
+        if let Some(dir) = self.staged_dir.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+        if !self.committed
+            && !self.preserve_backup_on_drop
+            && let Some((_, backup_dir)) = self.staged_backup.take()
+        {
+            let _ = fs::remove_dir_all(backup_dir);
+        }
+    }
+}
+
+impl PreparedLoaderTx {
+    pub(super) fn operation(&self) -> Operation {
+        self.operation
+    }
+
+    pub(super) fn plugin_name(&self) -> &str {
+        &self.plugin_name
+    }
+
+    pub(super) fn dir_name(&self) -> &str {
+        &self.dir_name
+    }
+
+    pub(super) fn target(&self) -> &PackageIdentity {
+        &self.target
+    }
+
+    pub(super) fn mark_loader_dispatched(&mut self) {
+        self.preserve_backup_on_drop = true;
+    }
+
+    pub(super) fn to_verified_loader_artifact(
+        &self,
+    ) -> Result<super::super::loader::manage::VerifiedStageArtifact, StageError> {
+        use super::super::loader::{manage::StageLoaderOp, standard::InstallType};
+        let (operation, install_type) = match self.operation {
+            Operation::Install => (StageLoaderOp::Install, InstallType::Install),
+            Operation::Upgrade => (StageLoaderOp::Upgrade, InstallType::Update),
+            Operation::Rollback => (StageLoaderOp::Rollback, InstallType::Reinstall),
+            Operation::Uninstall => return Err(StageError::PreconditionChanged),
+        };
+        let artifact_uri = self
+            .artifact_uri
+            .clone()
+            .ok_or(StageError::PreconditionChanged)?;
+        let zip_sha256 = self
+            .zip_sha256
+            .clone()
+            .ok_or(StageError::PreconditionChanged)?;
+        Ok(super::super::loader::manage::VerifiedStageArtifact {
+            operation,
+            plugin_name: self.plugin_name.clone(),
+            dir_name: self.dir_name.clone(),
+            version: self.target.version.clone(),
+            source_version: self.current.as_ref().map(|c| c.version.clone()),
+            artifact_uri,
+            zip_sha256,
+            tree_sha256: self.target.sha256.clone(),
+            install_type,
+        })
+    }
+
+    /// Independent post-Loader readback against the live `plugins/` tree on disk.
+    pub(super) fn verify_live_disk_post_loader(&self) -> Result<(), StageError> {
+        verify_plugins_root(&self.plugins_root)?;
+        let live_dir = self.plugins_root.join(&self.dir_name);
+        if self.operation == Operation::Uninstall {
+            match fs::symlink_metadata(&live_dir) {
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Ok(_) => return Err(StageError::PreconditionChanged),
+                Err(err) => return Err(io_err(err)),
+            }
+            match find_live_plugin_dir(&self.plugins_root, &self.plugin_name) {
+                Err(StageError::NotInstalled) => return Ok(()),
+                Ok(_) => return Err(StageError::PreconditionChanged),
+                Err(err) => return Err(err),
+            }
+        }
+        match fs::symlink_metadata(&live_dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(StageError::UnsafeFileType("live plugin directory"));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Err(StageError::NotInstalled),
+            Err(err) => return Err(io_err(err)),
+        }
+        check_live_not_npu_locked(&live_dir)?;
+        let live_identity = inspect_package_dir(&live_dir)?;
+        if live_identity != self.target {
+            return Err(StageError::DigestMismatch);
+        }
+        if let Some((backup, backup_dir)) = &self.staged_backup {
+            let backup_identity = inspect_package_dir(backup_dir)?;
+            if backup_identity != backup.identity {
+                return Err(StageError::DigestMismatch);
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify live disk bytes match the confirmed target (or absence on Uninstall),
+    /// revoke prior Always-Allow grants with readback, and atomically persist the
+    /// `.aurora-stage/state.json` ledger + rollback backup metadata.
+    pub(super) fn finalize_after_loader(
+        mut self,
+        owner: Option<u64>,
+        grant_store: &impl GrantStore,
+    ) -> Result<(CommitOutcome, DiskGeneration), StageError> {
+        self.preserve_backup_on_drop = true;
+        if is_npu_locked(&self.plugin_name)
+            || is_npu_locked(&self.dir_name)
+            || is_npu_locked(&self.target.name)
+        {
+            return Err(StageError::ReadOnlyLocked);
+        }
+        self.verify_live_disk_post_loader()?;
+
+        let _guard = STAGE_LOCK.lock().map_err(|_| StageError::PreconditionChanged)?;
+        let locked = open_locked_staging_dir(&self.staging_root, true, true)?
+            .ok_or(StageError::PreconditionChanged)?;
+        ensure_private_subdir(&self.staging_root, WORK_DIR)?;
+        ensure_private_subdir(&self.staging_root, BACKUPS_DIR)?;
+
+        let mut state = load_state_locked(&locked.dir)?;
+        let current = state.plugins.get(&self.plugin_name);
+        let (transition_count, grant_epoch) = next_review_generations(current, self.generation)?;
+        let mut cleared_owner_epochs = current
+            .map(|r| r.cleared_owner_epochs.clone())
+            .unwrap_or_default();
+
+        let (grants_report, pending_grant_invalidation) = if self.will_invalidate_grants {
+            match owner.filter(|&id| id != 0) {
+                Some(owner_id) => {
+                    let report = invalidate_plugin_grants(owner_id, &self.plugin_name, grant_store);
+                    match report {
+                        GrantInvalidation::Cleared { .. } | GrantInvalidation::NotRequired => {
+                            record_owner_epoch(&mut cleared_owner_epochs, owner_id, grant_epoch);
+                            (report, false)
+                        }
+                        GrantInvalidation::Incomplete { .. } | GrantInvalidation::DeferredNoOwner => {
+                            (report, true)
+                        }
+                    }
+                }
+                None => (GrantInvalidation::DeferredNoOwner, true),
+            }
+        } else {
+            (GrantInvalidation::NotRequired, false)
+        };
+
+        let created_backup = self.staged_backup.as_ref().map(|(rec, _)| rec.clone());
+        if self.operation == Operation::Uninstall {
+            state.plugins.remove(&self.plugin_name);
+        } else {
+            let updated_record = PluginRecord {
+                plugin_name: self.plugin_name.clone(),
+                dir_name: self.dir_name.clone(),
+                active: self.target.clone(),
+                backup: created_backup.clone(),
+                transition_count,
+                grant_epoch,
+                pending_grant_invalidation,
+                cleared_owner_epochs,
+                updated_unix_secs: now_unix_secs(),
+            };
+            state.plugins.insert(self.plugin_name.clone(), updated_record);
+        }
+
+        save_state_locked(&locked.dir, &state)?;
+        self.committed = true;
+
+        if let Some(old_id) = self.existing_backup_id.take() {
+            let keep_new = created_backup
+                .as_ref()
+                .is_some_and(|backup| backup.backup_id == old_id);
+            if !keep_new {
+                let old_backup = self.staging_root.join(BACKUPS_DIR).join(old_id);
+                let _ = fs::remove_dir_all(old_backup);
+            }
+        }
+        if let Some(zip_path) = self.artifact_zip.take() {
+            let _ = fs::remove_file(zip_path);
+        }
+        if let Some(dir) = self.staged_dir.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        Ok((
+            CommitOutcome {
+                operation: self.operation,
+                plugin_name: self.plugin_name.clone(),
+                dir_name: self.dir_name.clone(),
+                active: self.target.clone(),
+                backup: created_backup,
+                grants: grants_report,
+            },
+            DiskGeneration {
+                transition: transition_count,
+                grant_epoch,
+            },
+        ))
+    }
+}
+
 impl StagedPlan {
+    #[cfg(test)]
     pub(super) fn lifecycle(&self) -> PluginLifecycle {
         PluginLifecycle {
             plugins_root: self.plugins_root.clone(),
@@ -383,13 +689,236 @@ impl StagedPlan {
         &self.preview
     }
 
+    /// Prepare an immutable, cryptographically verified canonical ZIP artifact
+    /// (and verified rollback backup on Upgrade) strictly inside user-owned
+    /// `0700` `.aurora-stage/` for execution by root `PluginLoader v3.3.1`.
+    /// Never writes into `plugins_root` directly from UID 1000.
+    pub(super) fn prepare_loader_transaction(mut self) -> Result<PreparedLoaderTx, StageError> {
+        if self.preview.touches_protected_package() {
+            return Err(StageError::ReadOnlyLocked);
+        }
+        if !valid_dir_name(&self.preview.dir_name) {
+            return Err(StageError::InvalidDirName);
+        }
+
+        let _guard = STAGE_LOCK.lock().map_err(|_| StageError::PreconditionChanged)?;
+        let locked = open_locked_staging_dir(&self.staging_root, true, true)?
+            .ok_or(StageError::PreconditionChanged)?;
+        ensure_private_subdir(&self.staging_root, WORK_DIR)?;
+        ensure_private_subdir(&self.staging_root, BACKUPS_DIR)?;
+        verify_plugins_root(&self.plugins_root)?;
+
+        let state = load_state_locked(&locked.dir)?;
+        let current = state.plugins.get(&self.preview.plugin_name);
+        let _ = next_review_generations(current, self.generation)?;
+        let existing_backup_id = current
+            .and_then(|record| record.backup.as_ref())
+            .map(|backup| backup.backup_id.clone());
+
+        let live_dir = self.plugins_root.join(&self.preview.dir_name);
+        let previous_id = if self.preview.operation == Operation::Install {
+            None
+        } else {
+            Some(dir_id(&live_dir)?)
+        };
+        if previous_id != self.live_id {
+            return Err(StageError::PreconditionChanged);
+        }
+
+        let mut staged_backup: Option<(BackupRecord, PathBuf)> = None;
+        let (artifact_zip, artifact_uri, zip_sha256) = match self.preview.operation {
+            Operation::Install => {
+                match fs::symlink_metadata(&live_dir) {
+                    Ok(_) => return Err(StageError::AlreadyInstalled),
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(io_err(err)),
+                }
+                ensure_no_duplicate_name(&self.plugins_root, &self.preview.target.name, None)?;
+                let staged_dir = self
+                    .staged_dir
+                    .as_ref()
+                    .ok_or(StageError::PreconditionChanged)?;
+                if inspect_package_dir(staged_dir)? != self.preview.target {
+                    return Err(StageError::DigestMismatch);
+                }
+                let zip_path = self
+                    .staging_root
+                    .join(WORK_DIR)
+                    .join(format!("{}.zip", unique_token("tx")));
+                let sha = build_canonical_verified_zip(
+                    staged_dir,
+                    &self.preview.dir_name,
+                    &self.preview.target,
+                    &zip_path,
+                )?;
+                let uri = canonical_stage_zip_uri(&zip_path)?;
+                (Some(zip_path), Some(uri), Some(sha))
+            }
+            Operation::Upgrade => {
+                let expected_current = self
+                    .preview
+                    .current
+                    .as_ref()
+                    .ok_or(StageError::PreconditionChanged)?;
+                check_live_not_npu_locked(&live_dir)?;
+                let live_identity = inspect_package_dir(&live_dir)?;
+                if &live_identity != expected_current {
+                    return Err(StageError::PreconditionChanged);
+                }
+                if live_identity.name != self.preview.target.name {
+                    return Err(StageError::PluginIdentityMismatch);
+                }
+                ensure_no_duplicate_name(
+                    &self.plugins_root,
+                    &self.preview.target.name,
+                    Some(&self.preview.dir_name),
+                )?;
+                for dir in [&live_dir, &self.staging_root.join(BACKUPS_DIR)] {
+                    check_upgrade_write_mode(fs::symlink_metadata(dir).map_err(io_err)?.mode())?;
+                }
+                let staged_dir = self
+                    .staged_dir
+                    .as_ref()
+                    .ok_or(StageError::PreconditionChanged)?;
+                if inspect_package_dir(staged_dir)? != self.preview.target {
+                    return Err(StageError::DigestMismatch);
+                }
+
+                // Preserve an immutable verified backup of the current live
+                // version strictly inside user-owned `.aurora-stage/backups/`
+                // BEFORE any Loader RPC is dispatched.
+                let new_backup_id = unique_token("bak");
+                let backup_dir = self.staging_root.join(BACKUPS_DIR).join(&new_backup_id);
+                let verified_backup = stage_verified_tree(&live_dir, &backup_dir, expected_current)?;
+                sync_dir_best_effort(&self.staging_root.join(BACKUPS_DIR));
+                let mut backup_guard = WorkDirGuard(Some(backup_dir.clone()));
+
+                let zip_path = self
+                    .staging_root
+                    .join(WORK_DIR)
+                    .join(format!("{}.zip", unique_token("tx")));
+                let sha = build_canonical_verified_zip(
+                    staged_dir,
+                    &self.preview.dir_name,
+                    &self.preview.target,
+                    &zip_path,
+                )?;
+                let uri = canonical_stage_zip_uri(&zip_path).inspect_err(|_| {
+                    let _ = fs::remove_file(&zip_path);
+                })?;
+
+                backup_guard.0.take();
+                let record = BackupRecord {
+                    backup_id: new_backup_id,
+                    dir_name: self.preview.dir_name.clone(),
+                    identity: verified_backup,
+                    created_unix_secs: now_unix_secs(),
+                };
+                staged_backup = Some((record, backup_dir));
+                (Some(zip_path), Some(uri), Some(sha))
+            }
+            Operation::Rollback => {
+                let expected_current = self
+                    .preview
+                    .current
+                    .as_ref()
+                    .ok_or(StageError::PreconditionChanged)?;
+                let expected_backup_id = self
+                    .backup_id
+                    .as_deref()
+                    .ok_or(StageError::NoRollbackBackup)?;
+                let existing = current
+                    .and_then(|record| record.backup.as_ref())
+                    .ok_or(StageError::NoRollbackBackup)?;
+                if existing.backup_id != expected_backup_id
+                    || existing.identity != self.preview.target
+                {
+                    return Err(StageError::PreconditionChanged);
+                }
+                let backup_path = self.staging_root.join(BACKUPS_DIR).join(expected_backup_id);
+                if inspect_package_dir(&backup_path)? != existing.identity {
+                    return Err(StageError::DigestMismatch);
+                }
+                check_live_not_npu_locked(&live_dir)?;
+                let live_identity = inspect_package_dir(&live_dir)?;
+                if &live_identity != expected_current {
+                    return Err(StageError::PreconditionChanged);
+                }
+                if live_identity.name != self.preview.target.name {
+                    return Err(StageError::PluginIdentityMismatch);
+                }
+                let staged_dir = self
+                    .staged_dir
+                    .as_ref()
+                    .ok_or(StageError::PreconditionChanged)?;
+                if inspect_package_dir(staged_dir)? != self.preview.target {
+                    return Err(StageError::DigestMismatch);
+                }
+                let zip_path = self
+                    .staging_root
+                    .join(WORK_DIR)
+                    .join(format!("{}.zip", unique_token("tx")));
+                let sha = build_canonical_verified_zip(
+                    staged_dir,
+                    &self.preview.dir_name,
+                    &self.preview.target,
+                    &zip_path,
+                )?;
+                let uri = canonical_stage_zip_uri(&zip_path).inspect_err(|_| {
+                    let _ = fs::remove_file(&zip_path);
+                })?;
+                (Some(zip_path), Some(uri), Some(sha))
+            }
+            Operation::Uninstall => {
+                let expected_current = self
+                    .preview
+                    .current
+                    .as_ref()
+                    .ok_or(StageError::PreconditionChanged)?;
+                match fs::symlink_metadata(&live_dir) {
+                    Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                        return Err(StageError::UnsafeFileType("live plugin directory"));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => return Err(StageError::NotInstalled),
+                    Err(err) => return Err(io_err(err)),
+                }
+                check_live_not_npu_locked(&live_dir)?;
+                let live_identity = inspect_package_dir(&live_dir)?;
+                if &live_identity != expected_current {
+                    return Err(StageError::PreconditionChanged);
+                }
+                if is_npu_locked(&live_identity.name) {
+                    return Err(StageError::ReadOnlyLocked);
+                }
+                (None, None, None)
+            }
+        };
+
+        Ok(PreparedLoaderTx {
+            operation: self.preview.operation,
+            plugin_name: self.preview.plugin_name.clone(),
+            dir_name: self.preview.dir_name.clone(),
+            plugins_root: self.plugins_root.clone(),
+            staging_root: self.staging_root.clone(),
+            current: self.preview.current.clone(),
+            target: self.preview.target.clone(),
+            will_invalidate_grants: self.preview.will_invalidate_grants,
+            generation: self.generation,
+            staged_dir: self.staged_dir.take(),
+            artifact_zip,
+            artifact_uri,
+            zip_sha256,
+            staged_backup,
+            existing_backup_id,
+            preserve_backup_on_drop: false,
+            committed: false,
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn commit_with_grants(self, owner: Option<u64>, grant_store: &impl GrantStore) -> Result<CommitOutcome, StageError> {
         self.commit_bound(owner, grant_store, None).map(|(outcome, _)| outcome)
-    }
-
-    pub(super) fn commit_witnessed(self, owner: Option<u64>) -> Result<(CommitOutcome, DiskGeneration), StageError> {
-        self.commit_bound(owner, &LiveGrantStore, None)
     }
 
     #[cfg(test)]
@@ -399,6 +928,7 @@ impl StagedPlan {
         self.commit_bound(owner, grant_store, None)
     }
 
+    #[cfg(test)]
     fn commit_bound(
         mut self, owner: Option<u64>, grant_store: &impl GrantStore, expected: Option<DiskGeneration>,
     ) -> Result<(CommitOutcome, DiskGeneration), StageError> {
@@ -975,6 +1505,7 @@ impl PluginLifecycle {
     }
 
     /// Read back the same transaction's code and generation; no writes or Loader calls.
+    #[cfg(test)]
     pub(super) fn verify_published_reload(
         &self, expected: &CommitOutcome, generation: DiskGeneration,
     ) -> Result<(), StageError> {
@@ -1004,12 +1535,6 @@ impl PluginLifecycle {
 
     /// Disk-only rollback. Check the original backup and repeat both generation
     /// checks under the same lock as the actual restore. Not a Loader write permit.
-    pub(super) fn restore_failed_disk(
-        &self, failed: &CommitOutcome, generation: DiskGeneration, owner: Option<u64>,
-    ) -> Result<DiskRecovery, StageError> {
-        self.restore_failed_disk_with_store(failed, generation, owner, &LiveGrantStore)
-    }
-
     #[cfg(test)]
     pub(super) fn restore_failed_disk_for_test(
         &self, failed: &CommitOutcome, generation: DiskGeneration, owner: Option<u64>,
@@ -1018,6 +1543,7 @@ impl PluginLifecycle {
         self.restore_failed_disk_with_store(failed, generation, owner, grant_store)
     }
 
+    #[cfg(test)]
     fn restore_failed_disk_with_store(
         &self, failed: &CommitOutcome, generation: DiskGeneration, owner: Option<u64>,
         grant_store: &impl GrantStore,
@@ -1029,6 +1555,7 @@ impl PluginLifecycle {
 
     /// Compensation is authorized by the original upgrade, never by a plugin name
     /// alone. A concurrent upgrade (even to identical bytes) has a new backup ID.
+    #[cfg(test)]
     pub(super) fn preview_failed_upgrade(&self, failed: &CommitOutcome) -> Result<StagedPlan, StageError> {
         if failed.operation != Operation::Upgrade {
             return Err(StageError::PreconditionChanged);
@@ -2533,14 +3060,326 @@ fn io_err(err: io::Error) -> StageError {
     StageError::Io(err.to_string())
 }
 
+struct FileRemoveGuard(Option<PathBuf>);
+
+impl Drop for FileRemoveGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+struct ZipHashWriter<'a> {
+    file: &'a mut File,
+    hasher: Sha256,
+    written: u64,
+}
+
+impl ZipHashWriter<'_> {
+    fn write_bytes(&mut self, data: &[u8]) -> Result<(), StageError> {
+        self.file.write_all(data).map_err(io_err)?;
+        self.hasher.update(data);
+        self.written = self
+            .written
+            .checked_add(data.len() as u64)
+            .ok_or(StageError::LimitExceeded("canonical zip size"))?;
+        Ok(())
+    }
+}
+
+struct PackedZipEntry {
+    archive_name: Vec<u8>,
+    crc32: u32,
+    size: u32,
+    local_offset: u32,
+    mode: u32,
+}
+
+struct ZipPacker {
+    dir_prefix: String,
+    dir_count: usize,
+    file_count: usize,
+    total_bytes: u64,
+    tree_files: Vec<(Vec<u8>, u64, [u8; 32])>,
+    cd_entries: Vec<PackedZipEntry>,
+}
+
+impl ZipPacker {
+    fn walk_and_write(
+        &mut self,
+        dir: &Path,
+        prefix: &mut Vec<OsString>,
+        depth: usize,
+        out: &mut ZipHashWriter<'_>,
+    ) -> Result<(), StageError> {
+        if depth > MAX_STAGE_DEPTH {
+            return Err(StageError::LimitExceeded("directory depth"));
+        }
+        let mut entries = Vec::new();
+        for item in fs::read_dir(dir).map_err(io_err)? {
+            let item = item.map_err(io_err)?;
+            let ft = item.file_type().map_err(io_err)?;
+            entries.push((item.file_name(), ft));
+        }
+        entries.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+
+        for (name, ft) in entries {
+            if ft.is_symlink() {
+                return Err(StageError::UnsafeFileType("symlink in package"));
+            }
+            let child_path = dir.join(&name);
+            if ft.is_dir() {
+                self.dir_count += 1;
+                if self.dir_count > MAX_STAGE_DIRS {
+                    return Err(StageError::LimitExceeded("directory count"));
+                }
+                let meta = fs::symlink_metadata(&child_path).map_err(io_err)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(StageError::UnsafeFileType("directory"));
+                }
+                prefix.push(name);
+                self.walk_and_write(&child_path, prefix, depth + 1, out)?;
+                prefix.pop();
+            } else if ft.is_file() {
+                self.file_count += 1;
+                if self.file_count > MAX_STAGE_FILES {
+                    return Err(StageError::LimitExceeded("file count"));
+                }
+                let remaining = MAX_STAGE_TOTAL_BYTES.saturating_sub(self.total_bytes);
+                let file_limit = MAX_STAGE_FILE_BYTES.min(remaining);
+                let file = open_regular_readonly(&child_path, file_limit)?;
+                let mode = (file.metadata().map_err(io_err)?.mode() & 0o755) | 0o600;
+                let mut data = Vec::new();
+                file.take(file_limit + 1)
+                    .read_to_end(&mut data)
+                    .map_err(io_err)?;
+                if data.len() as u64 > file_limit {
+                    return Err(StageError::LimitExceeded("file size"));
+                }
+                self.total_bytes = self.total_bytes.saturating_add(data.len() as u64);
+
+                prefix.push(name);
+                let rel_bytes = join_rel_bytes(prefix);
+                prefix.pop();
+
+                let rel_str = std::str::from_utf8(&rel_bytes)
+                    .map_err(|_| StageError::UnsafeFileType("non-utf8 path in package"))?;
+                if rel_str.is_empty()
+                    || rel_str.starts_with('/')
+                    || rel_str.contains('\\')
+                    || rel_str.contains('\0')
+                    || rel_str.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+                {
+                    return Err(StageError::UnsafeFileType("invalid archive path"));
+                }
+                let archive_name = format!("{}/{rel_str}", self.dir_prefix).into_bytes();
+                let name_len = u16::try_from(archive_name.len())
+                    .map_err(|_| StageError::LimitExceeded("archive filename length"))?;
+                let size32 = u32::try_from(data.len())
+                    .map_err(|_| StageError::LimitExceeded("archive file size"))?;
+                let local_offset = u32::try_from(out.written)
+                    .map_err(|_| StageError::LimitExceeded("archive offset"))?;
+                let crc = crc32_ieee(&data);
+                let file_digest = <[u8; 32]>::from(Sha256::digest(&data));
+
+                let mut lfh = [0u8; 30];
+                lfh[0..4].copy_from_slice(&0x0403_4b50u32.to_le_bytes());
+                lfh[4..6].copy_from_slice(&20u16.to_le_bytes());
+                lfh[6..8].copy_from_slice(&0x0800u16.to_le_bytes());
+                lfh[8..10].copy_from_slice(&0u16.to_le_bytes());
+                lfh[10..12].copy_from_slice(&0u16.to_le_bytes());
+                lfh[12..14].copy_from_slice(&0x0021u16.to_le_bytes());
+                lfh[14..18].copy_from_slice(&crc.to_le_bytes());
+                lfh[18..22].copy_from_slice(&size32.to_le_bytes());
+                lfh[22..26].copy_from_slice(&size32.to_le_bytes());
+                lfh[26..28].copy_from_slice(&name_len.to_le_bytes());
+                lfh[28..30].copy_from_slice(&0u16.to_le_bytes());
+
+                out.write_bytes(&lfh)?;
+                out.write_bytes(&archive_name)?;
+                out.write_bytes(&data)?;
+
+                self.tree_files
+                    .push((rel_bytes, data.len() as u64, file_digest));
+                self.cd_entries.push(PackedZipEntry {
+                    archive_name,
+                    crc32: crc,
+                    size: size32,
+                    local_offset,
+                    mode,
+                });
+            } else {
+                return Err(StageError::UnsafeFileType("special file in package"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Build an immutable, deterministic, zero-TOCTOU PKZIP (STORE) archive at
+/// `dest_zip` directly from the verified `src_dir` tree under top-level folder
+/// `<dir_name>/`, verifying the exact canonical tree SHA-256 while packing and
+/// returning the 64-char lowercase SHA-256 hex digest of the written ZIP bytes.
+fn build_canonical_verified_zip(
+    src_dir: &Path,
+    dir_name: &str,
+    expected: &PackageIdentity,
+    dest_zip: &Path,
+) -> Result<String, StageError> {
+    validate_target_dir_name(dir_name)?;
+    if is_npu_locked(&expected.name) {
+        return Err(StageError::ReadOnlyLocked);
+    }
+    let mut guard = FileRemoveGuard(Some(dest_zip.to_path_buf()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o600)
+        .open(dest_zip)
+        .map_err(io_err)?;
+
+    let mut out = ZipHashWriter {
+        file: &mut file,
+        hasher: Sha256::new(),
+        written: 0,
+    };
+    let mut packer = ZipPacker {
+        dir_prefix: dir_name.to_owned(),
+        dir_count: 0,
+        file_count: 0,
+        total_bytes: 0,
+        tree_files: Vec::new(),
+        cd_entries: Vec::new(),
+    };
+    let mut prefix = Vec::new();
+    packer.walk_and_write(src_dir, &mut prefix, 0, &mut out)?;
+
+    // Independently recompute canonical tree digest from the EXACT bytes packed.
+    packer.tree_files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut tree_hasher = Sha256::new();
+    tree_hasher.update(TREE_DIGEST_DOMAIN);
+    for (rel_bytes, len, digest) in &packer.tree_files {
+        tree_hasher.update((rel_bytes.len() as u64).to_le_bytes());
+        tree_hasher.update(rel_bytes);
+        tree_hasher.update(b"\0");
+        tree_hasher.update(len.to_le_bytes());
+        tree_hasher.update(digest);
+    }
+    let packed_tree_sha = hex_lower(&tree_hasher.finalize());
+    if packed_tree_sha != expected.sha256
+        || packer.tree_files.len() != expected.file_count
+        || packer.total_bytes != expected.total_bytes
+    {
+        return Err(StageError::DigestMismatch);
+    }
+
+    let cd_offset = u32::try_from(out.written)
+        .map_err(|_| StageError::LimitExceeded("central directory offset"))?;
+    let entry_count = u16::try_from(packer.cd_entries.len())
+        .map_err(|_| StageError::LimitExceeded("archive entry count"))?;
+
+    for entry in &packer.cd_entries {
+        let name_len = u16::try_from(entry.archive_name.len())
+            .map_err(|_| StageError::LimitExceeded("archive filename length"))?;
+        let ext_attr = (0o100_000u32 | (entry.mode & 0o755)) << 16;
+        let mut cdh = [0u8; 46];
+        cdh[0..4].copy_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cdh[4..6].copy_from_slice(&((3u16 << 8) | 20u16).to_le_bytes());
+        cdh[6..8].copy_from_slice(&20u16.to_le_bytes());
+        cdh[8..10].copy_from_slice(&0x0800u16.to_le_bytes());
+        cdh[10..12].copy_from_slice(&0u16.to_le_bytes());
+        cdh[12..14].copy_from_slice(&0u16.to_le_bytes());
+        cdh[14..16].copy_from_slice(&0x0021u16.to_le_bytes());
+        cdh[16..20].copy_from_slice(&entry.crc32.to_le_bytes());
+        cdh[20..24].copy_from_slice(&entry.size.to_le_bytes());
+        cdh[24..28].copy_from_slice(&entry.size.to_le_bytes());
+        cdh[28..30].copy_from_slice(&name_len.to_le_bytes());
+        cdh[30..32].copy_from_slice(&0u16.to_le_bytes());
+        cdh[32..34].copy_from_slice(&0u16.to_le_bytes());
+        cdh[34..36].copy_from_slice(&0u16.to_le_bytes());
+        cdh[36..38].copy_from_slice(&0u16.to_le_bytes());
+        cdh[38..42].copy_from_slice(&ext_attr.to_le_bytes());
+        cdh[42..46].copy_from_slice(&entry.local_offset.to_le_bytes());
+        out.write_bytes(&cdh)?;
+        out.write_bytes(&entry.archive_name)?;
+    }
+
+    let cd_size = u32::try_from(out.written.saturating_sub(u64::from(cd_offset)))
+        .map_err(|_| StageError::LimitExceeded("central directory size"))?;
+    let mut eocd = [0u8; 22];
+    eocd[0..4].copy_from_slice(&0x0605_4b50u32.to_le_bytes());
+    eocd[4..6].copy_from_slice(&0u16.to_le_bytes());
+    eocd[6..8].copy_from_slice(&0u16.to_le_bytes());
+    eocd[8..10].copy_from_slice(&entry_count.to_le_bytes());
+    eocd[10..12].copy_from_slice(&entry_count.to_le_bytes());
+    eocd[12..16].copy_from_slice(&cd_size.to_le_bytes());
+    eocd[16..20].copy_from_slice(&cd_offset.to_le_bytes());
+    eocd[20..22].copy_from_slice(&0u16.to_le_bytes());
+    out.write_bytes(&eocd)?;
+
+    let ZipHashWriter { hasher, .. } = out;
+    let zip_sha256 = hex_lower(&hasher.finalize());
+    file.sync_all().map_err(io_err)?;
+    file.set_permissions(fs::Permissions::from_mode(0o400))
+        .map_err(io_err)?;
+    let meta = file.metadata().map_err(io_err)?;
+    if !meta.is_file()
+        || meta.uid() != current_uid()
+        || meta.nlink() != 1
+        || (meta.mode() & 0o077) != 0
+    {
+        return Err(StageError::UnsafeFileType("canonical stage zip permissions"));
+    }
+    drop(file);
+    if let Some(parent) = dest_zip.parent() {
+        sync_dir_best_effort(parent);
+    }
+    guard.0.take();
+    Ok(zip_sha256)
+}
+
+fn canonical_stage_zip_uri(zip_path: &Path) -> Result<String, StageError> {
+    let canonical = fs::canonicalize(zip_path).map_err(io_err)?;
+    let text = canonical
+        .to_str()
+        .ok_or(StageError::UnsafeFileType("non-utf8 stage zip path"))?;
+    if !text.starts_with('/')
+        || text.contains("..")
+        || text.contains('\\')
+        || text.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !text.contains("/.aurora-stage/work/")
+        || !text.ends_with(".zip")
+    {
+        return Err(StageError::UnsafeFileType("invalid stage zip uri"));
+    }
+    Ok(format!("file://{text}"))
+}
+
+#[cfg(test)]
 fn rename_noreplace(a: &Path, b: &Path) -> io::Result<()> {
     rename_dirs(a, b, libc::RENAME_NOREPLACE)
 }
 
+#[cfg(test)]
 fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
     rename_dirs(a, b, RENAME_EXCHANGE)
 }
 
+#[cfg(test)]
 fn rename_dirs(a: &Path, b: &Path, flags: libc::c_uint) -> io::Result<()> {
     let ca = CString::new(a.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "nul in path"))?;
@@ -2564,6 +3403,7 @@ fn rename_dirs(a: &Path, b: &Path, flags: libc::c_uint) -> io::Result<()> {
     }
 }
 
+#[cfg(test)]
 fn atomic_swap_dirs(staged_dir: &Path, live_dir: &Path) -> Result<(), StageError> {
     // Never move live out of the way as a fallback. Readers must see the old
     // or the new verified directory, even on interruption. Unsupported filesystems
@@ -4650,5 +5490,83 @@ with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as zf:
 
         let all_public = vec![public_v4, public_v4_github, public_v6];
         assert_eq!(validate_resolved_addrs(&all_public), Ok(all_public));
+    }
+
+    #[test]
+    fn canonical_verified_zip_roundtrips_with_python_and_exact_sha256() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+
+        let (tmp, lifecycle) = setup_homebrew();
+        let src = tmp.path().join("src-iso-v1");
+        write_plugin_fixture(&src, "AGY Vela Iso", "0.25.1-iso", false, "export default 'v1';");
+        fs::write(src.join("main.py"), "class Plugin:\n    async def _main(self):\n        return None\n").unwrap();
+        let expected = inspect_package_dir(&src).unwrap();
+
+        let plan = lifecycle
+            .preview_install(&src, "agy-test-vela-iso", &expected.sha256)
+            .unwrap();
+        let prepared = plan.prepare_loader_transaction().unwrap();
+        let artifact = prepared.to_verified_loader_artifact().unwrap();
+        assert!(artifact.artifact_uri.starts_with("file:///"));
+        assert!(artifact.artifact_uri.contains("/.aurora-stage/work/"));
+        assert!(artifact.artifact_uri.ends_with(".zip"));
+        assert_eq!(artifact.tree_sha256, expected.sha256);
+
+        let zip_path = PathBuf::from(artifact.artifact_uri.strip_prefix("file://").unwrap());
+        let raw_bytes = fs::read(&zip_path).unwrap();
+        assert_eq!(hex_lower(&Sha256::digest(&raw_bytes)), artifact.zip_sha256);
+        assert_eq!(fs::symlink_metadata(&zip_path).unwrap().mode() & 0o777, 0o400);
+
+        // Independently extract via Python zipfile (same engine as PluginLoader v3.3.1).
+        let out_dir = tmp.path().join("extracted-check");
+        fs::create_dir_all(&out_dir).unwrap();
+        extract_zip_with_python(&zip_path, &out_dir).unwrap();
+        let extracted_plugin = out_dir.join("agy-test-vela-iso");
+        assert_eq!(inspect_package_dir(&extracted_plugin).unwrap(), expected);
+
+        // Dropping an uncommitted PreparedLoaderTx removes its temporary ZIP.
+        drop(prepared);
+        assert!(!zip_path.exists());
+    }
+
+    #[test]
+    fn prepared_loader_upgrade_preserves_backup_after_dispatch_and_cleans_on_pre_dispatch_drop() {
+        let (tmp, lifecycle) = setup_homebrew();
+        let store = MockGrantStore::new();
+        let src_v1 = tmp.path().join("src-v1");
+        write_plugin_fixture(&src_v1, "AGY Vela Iso", "0.25.1-iso", false, "export default 'v1';");
+        let digest_v1 = compute_package_digest(&src_v1).unwrap();
+        lifecycle
+            .preview_install(&src_v1, "agy-test-vela-iso", &digest_v1)
+            .unwrap()
+            .commit_with_grants(Some(7), &store)
+            .unwrap();
+
+        let src_v2 = tmp.path().join("src-v2");
+        write_plugin_fixture(&src_v2, "AGY Vela Iso", "0.32.1-iso", false, "export default 'v2';");
+        let digest_v2 = compute_package_digest(&src_v2).unwrap();
+
+        // 1. Pre-dispatch drop removes temporary backup dir cleanly.
+        let prep1 = lifecycle
+            .preview_upgrade(&src_v2, "agy-test-vela-iso", &digest_v2)
+            .unwrap()
+            .prepare_loader_transaction()
+            .unwrap();
+        let backup1 = prep1.staged_backup.as_ref().unwrap().1.clone();
+        assert!(backup1.exists());
+        drop(prep1);
+        assert!(!backup1.exists());
+
+        // 2. Post-dispatch drop preserves verified v1 backup for recovery.
+        let mut prep2 = lifecycle
+            .preview_upgrade(&src_v2, "agy-test-vela-iso", &digest_v2)
+            .unwrap()
+            .prepare_loader_transaction()
+            .unwrap();
+        let backup2 = prep2.staged_backup.as_ref().unwrap().1.clone();
+        prep2.mark_loader_dispatched();
+        drop(prep2);
+        assert!(backup2.exists());
+        assert_eq!(compute_package_digest(&backup2).unwrap(), digest_v1);
     }
 }

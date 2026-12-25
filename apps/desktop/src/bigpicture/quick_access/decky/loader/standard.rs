@@ -309,13 +309,13 @@ impl Drop for InstallOriginGuard {
     }
 }
 
-fn valid_install_request_id(id: &str) -> bool {
+pub(super) fn valid_install_request_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id.bytes().all(|b| b.is_ascii_graphic())
 }
 
-fn parse_install_prompt_fields(
+pub(super) fn parse_install_prompt_fields(
     args: Option<&Value>,
 ) -> Option<(String, String, String, String, InstallType)> {
     let items = args?.as_array()?;
