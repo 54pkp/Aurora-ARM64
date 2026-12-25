@@ -5330,7 +5330,7 @@ mod tests {
                 paint::set_reduced_motion_ctx(&ctx, reduced);
                 for glow in [0.0, 0.25, 0.75, 1.0] {
                     let hit = Hit { focused: glow > 0.0, activated: false, glow, response: None };
-                    let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                         ui.set_clip_rect(view);
                         let shown = paint_carousel_game_capsule_with_art(
                             ui, rect, &card, home_capsule_art(true, true, true), &hit,
@@ -5341,7 +5341,7 @@ mod tests {
                             "CSS={rect:?}, painted={shown:?}, glow={glow}, reduced={reduced}");
                         assert!(shown.right() < layout.cards[1].rect.left(), "neighbor gap must survive focus animation");
                     });
-                    drop(out);
+                    out.textures_delta.clear();
                 }
             }
         }
