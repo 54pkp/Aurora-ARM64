@@ -542,6 +542,112 @@ mod parked_ipc {
         }
     }
 
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w104_compact_owned_native_and_proton_float_promotes_behind_home_and_restores() {
+        use super::super::{Reason, SurfaceRole, surface_role};
+
+        // QA058-shaped tree; generic IDs and multiple native client sizes.
+        // Test both actual XDG proton tag and XWayland type/class.
+        for (shell, (w, h), tagged) in [
+            ("xdg_shell", (648, 514), true),
+            ("xdg_shell", (640, 480), false),
+            ("xwayland", (800, 600), true),
+        ] {
+            let identify = |pid| (pid == GAME.pid).then(|| Process::test_game(
+                &format!("app.slice/app-aurora-game999999-{LAUNCHER}.scope"), 44));
+            let home = view(7, LAUNCHER, "SteamInRust", true, true, 0, 1);
+            let mut game = view(GAME.id, GAME.pid, "steam_app_999999", false, false, 0, 0);
+            game["type"] = json!("floating_con");
+            game["shell"] = json!(shell);
+            game["floating"] = json!("user_on");
+            game["rect"] = json!({"x":420,"y":220,"width":w,"height":h});
+            game["geometry"] = json!({"x":0,"y":0,"width":w,"height":h});
+            if tagged { game["tag"] = json!("proton-game"); }
+            if shell == "xwayland" {
+                game["window"] = json!(12);
+                game["app_id"] = Value::Null;
+                game["window_properties"] = json!({"class":"steam_app_999999","window_type":"normal","transient_for":null});
+            }
+            assert_eq!(surface_role(&game), Some(SurfaceRole::Main));
+            let mapped = json!({"change":"new","container":game});
+            let why = Reason::PromoteGameFullscreen { game: GAME };
+            let mut watch = Watch::new(LAUNCHER, identify);
+            assert_eq!(watch.event(&mapped, std::time::Instant::now()), Some(why));
+            let scene = |home: &Value| root("DSI-1", "1", vec![
+                workspace(3, "1", "DSI-1", false, vec![home.clone()], vec![game.clone()])
+            ]);
+            let plan = watch.presentation(&scene(&home), why).unwrap();
+            assert!(plan.lower_home);
+            assert_eq!(plan.target, GAME);
+            // Identity/mismatch/foreground checks are not relaxed.
+            let mut foreign = Watch::new(LAUNCHER, |pid| (pid == GAME.pid).then(||
+                Process::test_game("app.slice/app-aurora-game999998-99.scope", 44)));
+            assert_eq!(foreign.event(&mapped, std::time::Instant::now()), None);
+            assert!(foreign.presentation(&scene(&home), why).is_none());
+
+            let mut lowered = home.clone();
+            lowered["fullscreen_mode"] = json!(0);
+            let (mut compositor, stream) = duplex(64 * 1024);
+            let (mut control, commands) = duplex(64 * 1024);
+            let mut events = Events::mock_connection(stream, commands);
+            let scenario = async {
+                send(&mut compositor, WINDOW, &mapped).await;
+                tree(&mut control, &scene(&home)).await;
+                tree(&mut control, &scene(&home)).await;
+                command(&mut control, "[con_id=7 pid=99] fullscreen disable").await;
+                tree(&mut control, &scene(&lowered)).await;
+                command(&mut control, "[con_id=8 pid=313] border none, focus, fullscreen enable").await;
+                // After last real game closes native Home regains fullscreen.
+                send(&mut compositor, WINDOW, &event("close", GAME, 0)).await;
+                let sole = workspace(3, "1", "DSI-1", false, vec![lowered], vec![]);
+                tree(&mut control, &sole).await;
+                command(&mut control, FULL_CMD).await;
+            };
+            tokio::select! {
+                state = events.run_with(LAUNCHER, Watch::new(LAUNCHER, identify), false) =>
+                    panic!("observer ended early: {state:?}"),
+                done = timeout(Duration::from_secs(4), scenario) => done.expect("compact map/close IPC timed out"),
+            }
+        }
+    }
+
+    #[test]
+    fn w104_compact_splash_or_secondary_never_lowers_fullscreen_sibling() {
+        use super::super::{Reason, SurfaceRole, surface_role};
+        let identify = |pid| matches!(pid, 313 | 314).then(|| Process::test_game(
+            "app.slice/app-aurora-game999999-99.scope", u64::from(pid)));
+        let home = view(7, LAUNCHER, "SteamInRust", false, false, 0, 0);
+        let parent = view(8, 313, "steam_app_999999", true, true, 0, 1);
+        let mut child = view(12, 314, "steam_app_999999", false, false, 0, 0);
+        child["type"] = json!("floating_con");
+        child["floating"] = json!("user_on");
+        child["tag"] = json!("proton-game");
+        child["rect"] = json!({"width":640,"height":480});
+        child["geometry"] = child["rect"].clone();
+        let child_view = View::from(&child).unwrap();
+        for role in ["dialog", "splash", "popup"] {
+            let mut transient = child.clone();
+            transient["window_role"] = json!(role);
+            assert_eq!(surface_role(&transient), None);
+        }
+        let mut tiny = child.clone();
+        tiny["rect"] = json!({"width":1,"height":1});
+        assert_eq!(surface_role(&tiny), None);
+        let mut watch = Watch::new(LAUNCHER, identify);
+        let now = std::time::Instant::now();
+        watch.event(&json!({"change":"new","container":parent}), now);
+        let reason = watch.event(&json!({"change":"new","container":child}), now).unwrap();
+        assert_eq!(reason, Reason::PromoteGameFullscreen { game: child_view });
+        let scene = workspace(3, "1", "DSI-1", false, vec![home.clone(), parent], vec![child.clone()]);
+        assert!(watch.presentation(&scene, reason).is_none(), "must not displace fullscreen parent");
+        // Once the sibling exits, the still-owned compact game can be shown.
+        let closed = watch.event(&event("close", GAME, 1), now).unwrap();
+        assert_eq!(closed, reason);
+        let scene = workspace(3, "1", "DSI-1", true, vec![home], vec![child]);
+        assert!(watch.presentation(&scene, reason).is_some());
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn late_native_self_unset_repromotes_twice_then_parks_and_restores_home() {
         use std::time::Instant;

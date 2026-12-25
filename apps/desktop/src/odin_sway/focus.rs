@@ -981,6 +981,8 @@ fn eligible_known_launcher(v: &Value) -> bool {
 /// Proton set `_NET_WM_STATE_DEMANDS_ATTENTION` (`urgent=true`) while backgrounded.
 fn eligible_known_game(v: &Value) -> bool {
     eligible_inner(v, true)
+        || (v["shell"] == "xdg_shell"
+            && surface_role(v) == Some(SurfaceRole::Main))
 }
 
 /// Geometry or labels alone never identify a game. Once ownership is checked,
@@ -999,15 +1001,7 @@ fn refocus_surface_is_real(v: &Value) -> bool {
     if w < 44 || h < 44 {
         return false;
     }
-    let floating = v["type"] == "floating_con"
-        || matches!(v["floating"].as_str(), Some("user_on" | "auto_on"));
-    if floating {
-        let large = |sw, sh| sw >= 960 && sh >= 540 && sw >= sh;
-        rect.is_some_and(|(rw, rh)| large(rw, rh))
-            || geom.is_some_and(|(gw, gh)| large(gw, gh))
-    } else {
-        true
-    }
+    !floating_surface(v) || floating_main_geometry(v)
 }
 
 pub(super) fn is_transient_or_placeholder_focus(v: &Value) -> bool {
@@ -1015,9 +1009,16 @@ pub(super) fn is_transient_or_placeholder_focus(v: &Value) -> bool {
         return true;
     }
     let p = &v["window_properties"];
-    p.is_object()
-        && (p["transient_for"].as_u64().is_some_and(|id| id != 0)
-            || matches!(p["window_type"].as_str(), Some("dialog" | "splash" | "utility" | "notification")))
+    let secondary = |value: &Value| value.as_str().is_some_and(|s| matches!(
+        s.to_ascii_lowercase().as_str(),
+        "dialog" | "splash" | "utility" | "notification" | "popup" | "pop-up" | "popup_menu" | "tooltip" | "menu" | "xdg_popup"
+    ));
+    v["dialog"] == true || v["popup"] == true
+        || [v, p].into_iter().any(|props| {
+            props.get("transient_for").is_some_and(|id| !id.is_null() && id.as_u64() != Some(0))
+                || ["window_role", "window_type", "shell_role", "xdg_role"]
+                    .into_iter().any(|field| secondary(&props[field]))
+        })
 }
 
 fn is_harmless_refocus_companion<F: Fn(u32) -> Option<Process>>(
@@ -1100,6 +1101,38 @@ pub(super) fn steam_app_id(node: &Value) -> Option<u32> {
     (id != 0 && id.to_string() == digits).then_some(id)
 }
 
+fn floating_surface(node: &Value) -> bool {
+    node["type"] == "floating_con" || matches!(node["floating"].as_str(), Some("user_on" | "auto_on"))
+}
+
+/// Large windows retain the established sizing heuristic. A compact,
+/// landscape game surface is also Main when the native Steam AppID is
+/// explicit (or XWayland advertises the same ID and compositor game tag).
+/// This is a classification only: every target is subsequently checked
+/// against its canonical live Aurora scope and process generation.
+fn floating_main_geometry(node: &Value) -> bool {
+    let sizes = [size(&node["rect"]), size(&node["geometry"])];
+    if sizes.into_iter().flatten().any(|(w, h)| w >= 960 && h >= 540 && w >= h) {
+        return true;
+    }
+    let tagged_game = node["tag"] == "proton-game"
+        || node["marks"].as_array().is_some_and(|marks| marks.iter().any(|m| m == "proton-game"));
+    // Match the observer's minimum game-client geometry, not any particular
+    // game's resolution. Portrait/setup and explicitly transient windows
+    // continue through the existing reveal-only policy.
+    steam_app_id(node).is_some()
+        && (node["shell"] == "xdg_shell" || tagged_game)
+        && sizes.into_iter().flatten().any(|(w, h)| w >= 320 && h >= 200 && w > h)
+}
+
+/// Compact Main and reveal-only panels must never displace a *different*
+/// already fullscreen window. A large explicitly classified child may.
+fn preserves_fullscreen_sibling(node: &Value) -> bool {
+    floating_surface(node)
+        && ![size(&node["rect"]), size(&node["geometry"])]
+            .into_iter().flatten().any(|(w, h)| w >= 960 && h >= 540 && w >= h)
+}
+
 pub(super) fn surface_role(node: &Value) -> Option<SurfaceRole> {
     if !matches!(node["type"].as_str(), Some("con" | "floating_con"))
         || !matches!(node["shell"].as_str(), Some("xwayland" | "xdg_shell"))
@@ -1120,12 +1153,10 @@ pub(super) fn surface_role(node: &Value) -> Option<SurfaceRole> {
     let (rw, rh) = size(&node["rect"])?;
     let (w, h) = size(&node["geometry"]).unwrap_or((rw, rh));
     if w.min(rw) < 44 || h.min(rh) < 44 { return None; }
-    let floating = node["type"] == "floating_con" || matches!(node["floating"].as_str(), Some("user_on" | "auto_on"));
     // A tiled rect reflects Sway's layout, not whether the game is a launcher.
-    if !floating { return Some(SurfaceRole::Main); }
+    if !floating_surface(node) { return Some(SurfaceRole::Main); }
     // A floating client may grow its live rect before Sway updates geometry.
-    let large = |w, h| w >= 960 && h >= 540 && w >= h;
-    if large(w, h) || large(rw, rh) {
+    if floating_main_geometry(node) {
         Some(SurfaceRole::Main)
     } else {
         Some(SurfaceRole::Launcher)
@@ -1366,13 +1397,8 @@ fn find_game_focus_view(
                 (0, 0)
             }
         };
-        if floating {
-            let large = |sw, sh| sw >= 960 && sh >= 540 && sw >= sh;
-            if !(measured_rect.is_some_and(|(rw, rh)| large(rw, rh))
-                || measured_geom.is_some_and(|(gw, gh)| large(gw, gh)))
-            {
-                continue;
-            }
+        if floating && !floating_main_geometry(node) {
+            continue;
         }
         let Some(view) = View::from(node).filter(|view| view.pid != launcher_pid) else {
             continue;
