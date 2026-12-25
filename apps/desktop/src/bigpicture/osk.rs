@@ -4302,6 +4302,33 @@ mod tests {
         ctx
     }
 
+    fn w112_aurora_default_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        super::super::steam_skin_switch::publish_active_skin(
+            &ctx, super::super::steam_skin_switch::ActiveSkin::AuroraDefault,
+        );
+        ctx
+    }
+
+    // Editing assertions below are about a visible keyboard, not an opening
+    // animation. Drive two real production frames before injecting input; do
+    // not set instant_menus, opened_at, or bypass the visible input guard.
+    fn w112_settle_overlay(
+        ctx: &egui::Context, state: &mut OskState, theme: &Theme,
+        screen: Rect, scale: f32, start: f64, go_label: &str,
+    ) {
+        for now in [start, start + 0.20] {
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), ..Default::default()
+            }, |ui| {
+                assert!(draw_overlay(state, ui, theme, scale, screen, now, go_label,
+                    OskInput::default()).is_empty());
+            });
+            output.textures_delta.clear();
+        }
+        assert!(!state.last_caps.is_empty(), "settled keyboard must register real visible caps");
+    }
+
     #[test]
     fn m5_osk_real_opening_and_disabled_frames_are_inert_then_edit_only_memory() {
         let ctx = m5_steam_context();
@@ -4713,10 +4740,11 @@ mod tests {
     #[test]
     fn paired_releases_preserve_letters_but_do_not_send_a_pick() {
         use OverlayAction::*;
-        let ctx = egui::Context::default();
+        let ctx = m5_steam_context();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let mut state = OskState::default();
         preedit(&mut state, "nih");
+        w112_settle_overlay(&ctx, &mut state, &Theme::default(), screen, 0.72, 0.7, "Send");
         let release = |state: &mut OskState, keys: [KeyOp; 2], now| {
             state.pad_holds = keys.map(|primary| Some(HoldState {
                 id: Id::unique("released"), primary, secondary: primary, started_at: now, long_fired: false, extended_base: None,
@@ -4737,11 +4765,12 @@ mod tests {
 
     #[test]
     fn cancel_then_release_cannot_reopen_the_composition() {
-        let ctx = egui::Context::default();
+        let ctx = m5_steam_context();
         let theme = Theme::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let mut state = OskState::default();
         preedit(&mut state, "nihao");
+        w112_settle_overlay(&ctx, &mut state, &theme, screen, 0.72, 0.8, "Search");
         held_keys(&mut state);
         let draw = |state: &mut OskState, input, now| {
             let mut output = Vec::new();
@@ -4767,10 +4796,11 @@ mod tests {
         assert_no_pending_input(&state);
         assert_eq!(draw(&mut state, back, 1.3), [OverlayAction::Hide]);
         preedit(&mut state, "youxi");
+        w112_settle_overlay(&ctx, &mut state, &theme, screen, 0.72, 1.4, "Search");
         held_keys(&mut state);
         let mut toggle = OskInput::default();
         toggle.handle_press(super::super::input::Press::ToggleOsk, false);
-        assert_eq!(draw(&mut state, toggle, 1.4), [OverlayAction::Hide]);
+        assert_eq!(draw(&mut state, toggle, 1.7), [OverlayAction::Hide]);
         assert_no_pending_input(&state);
     }
 
@@ -5537,11 +5567,12 @@ mod tests {
 
     #[test]
     fn draw_overlay_preserves_trackpad_clicks_between_frames() {
-        let ctx = egui::Context::default();
+        let ctx = m5_steam_context();
         let theme = Theme::default();
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 800.0));
         let mut state = OskState::default();
         state.nav_sounds = false;
+        w112_settle_overlay(&ctx, &mut state, &theme, screen, 0.72, 0.7, "Search");
         ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let actions = draw_overlay(
                 &mut state, ui, &theme, 0.72, screen, 1.0, "Search",
@@ -5642,7 +5673,7 @@ mod tests {
     #[test]
     fn shoulder_paging_never_moves_caret_while_candidates_open_or_just_cleared() {
         use egui::{Event, Key, Modifiers};
-        let ctx = egui::Context::default();
+        let ctx = m5_steam_context();
         let theme = Theme::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let mut state = OskState::default();
@@ -5650,6 +5681,7 @@ mod tests {
         state.sync_target(Id::unique("shoulder-field"), &text);
         state.caret = 3;
         preedit(&mut state, "shi");
+        w112_settle_overlay(&ctx, &mut state, &theme, screen, 0.72, 0.7, "Send");
 
         let step = |state: &mut OskState, text: &mut String, events, input, now| {
             let mut actions = Vec::new();
@@ -5701,7 +5733,7 @@ mod tests {
 
     #[test]
     fn cancelling_unfinished_pinyin_preserves_committed_text_and_punctuation() {
-        let ctx = egui::Context::default();
+        let ctx = m5_steam_context();
         let theme = Theme::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let mut state = OskState::default();
@@ -5719,6 +5751,7 @@ mod tests {
         assert_eq!(state.caret, 4);
 
         preedit(&mut state, "shij");
+        w112_settle_overlay(&ctx, &mut state, &theme, screen, 0.72, 0.7, "Send");
         let draw = |state: &mut OskState, input, now| {
             let mut out = Vec::new();
             let mut pending = Some(input);
@@ -5842,7 +5875,7 @@ mod tests {
 
     #[test]
     fn gamepad_x_trims_composition_before_field_text_and_b_cancels_cleanly() {
-        let ctx = egui::Context::default();
+        let ctx = m5_steam_context();
         let theme = Theme::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let mut state = OskState::default();
@@ -5850,6 +5883,7 @@ mod tests {
         state.sync_target(Id::unique("x-b-field"), &text);
         state.caret = 3; // immediately after "你好，"
         preedit(&mut state, "lv");
+        w112_settle_overlay(&ctx, &mut state, &theme, screen, 0.72, 0.7, "Send");
 
         let step = |state: &mut OskState, text: &mut String, input, now| {
             let mut out = Vec::new();
@@ -6070,7 +6104,7 @@ mod tests {
 
         // 3. draw_overlay consumes lingering physical arrow keys, navigates OSK focus,
         //    keeps Pinyin composition active, and never emits Hide/Escape.
-        let ctx = egui::Context::default();
+        let ctx = m5_steam_context();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let mut state = OskState::default();
         preedit(&mut state, "shi");
@@ -6089,6 +6123,7 @@ mod tests {
             .clear();
             out
         };
+        w112_settle_overlay(&ctx, &mut state, &Theme::default(), screen, 0.72, 0.7, "Search");
         assert!(run(&mut state, Vec::new(), 1.0).is_empty());
         let before = state.focus.current;
         let actions = run(&mut state, vec![key_event(Key::ArrowRight, Modifiers::NONE)], 1.1);
@@ -6196,7 +6231,7 @@ mod tests {
 
     #[test]
     fn target_switch_and_osk_close_unconditionally_clear_pinyin_page_and_prevent_leak() {
-        let ctx = egui::Context::default();
+        let ctx = m5_steam_context();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let mut state = OskState::default();
         let field_a = String::from("栏一");
@@ -6228,6 +6263,7 @@ mod tests {
         preedit(&mut state, "shi");
         assert!(state.pinyin.next_page());
         assert_eq!(state.pinyin.page(), 2);
+        w112_settle_overlay(&ctx, &mut state, &Theme::default(), screen, 0.72, 0.7, "Search");
         let mut out = Vec::new();
         let mut pending = Some(OskInput { toggle: true, ..Default::default() });
         ctx.run_ui(
@@ -6259,7 +6295,7 @@ mod tests {
 
     #[test]
     fn dpad_wraps_smoothly_across_rows_and_candidate_bar_at_odin3_1080p_150() {
-        let ctx = egui::Context::default();
+        let ctx = w112_aurora_default_context();
         let theme = Theme::default();
         // Odin 3 1080p@150% logical viewport is 1280x720.
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
@@ -6288,7 +6324,8 @@ mod tests {
             .clear();
         };
 
-        // Prime layout geometry.
+        // Prime the explicit legacy-layout geometry after the real slide.
+        w112_settle_overlay(&ctx, &mut state, &theme, screen, s, 0.7, "Search");
         step(&mut state, None, 1.0);
         assert!(!state.last_caps.is_empty());
 
@@ -6321,7 +6358,7 @@ mod tests {
 
     #[test]
     fn close_reopen_clears_preedit_and_sensitive_fields_stay_pinyin_locked() {
-        let ctx = egui::Context::default();
+        let ctx = m5_steam_context();
         let theme = Theme::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let mut state = OskState::default();
@@ -6331,7 +6368,8 @@ mod tests {
         assert!(state.pinyin.next_page());
         assert_eq!(state.pinyin.page(), 2);
 
-        // C08.11: Closing OSK via ToggleOsk and reopening must start with zero preedit or page state.
+        // C08.11: Closing a visible OSK via ToggleOsk and reopening must start with zero preedit or page state.
+        w112_settle_overlay(&ctx, &mut state, &theme, screen, 0.72, 0.7, "Search");
         let mut actions = Vec::new();
         let mut pending = Some(OskInput { toggle: true, ..Default::default() });
         ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -6820,12 +6858,101 @@ mod tests {
     }
 
     #[test]
+    fn w112_steam_osk_default_motion_quarantines_opening_arrows_then_wraps_live_rows() {
+        let ctx = m5_steam_context();
+        let mut state = OskState::default();
+        state.nav_sounds = false;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let theme = Theme::default();
+        preedit(&mut state, "he");
+        let step = |state: &mut OskState, now, input| {
+            let mut pending = Some(input);
+            let mut actions = Vec::new();
+            let mut frame = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), ..Default::default()
+            }, |ui| {
+                if let Some(input) = pending.take() {
+                    actions = draw_overlay(state, ui, &theme, 0.72, screen, now, "Search", input);
+                }
+            });
+            frame.textures_delta.clear();
+            actions
+        };
+        // The first frame and in-flight frame must not accept navigation,
+        // editing or submit. No synthetic geometry or instant-menu bypass.
+        for now in [1.0, 1.08] {
+            assert!(step(&mut state, now, OskInput {
+                dir: Some(Dir::Right), x: true, rt: true, ..Default::default()
+            }).is_empty());
+            assert_eq!(state.pinyin.preedit(), "he");
+            assert!(state.last_caps.is_empty());
+        }
+        assert!(step(&mut state, 1.24, OskInput::default()).is_empty());
+        let row0_left = Id::unique(("bp-osk-k", 0usize, 0usize));
+        let row0_right = Id::unique(("bp-osk-k", 0usize, 13usize));
+        let first_word = Id::unique(("bp-osk-pinyin", 2usize));
+        let next_page = Id::unique(("bp-osk-pinyin", 7usize));
+        for id in [row0_left, row0_right, first_word, next_page] {
+            assert!(state.focus.exists(id), "settled real Steam cap must be focusable: {id:?}");
+            assert!(state.last_caps.iter().any(|(cap, rect)| *cap == id && rect.intersect(screen).is_positive()));
+        }
+        state.focus.current = Some(row0_right);
+        assert!(step(&mut state, 1.34, OskInput { dir: Some(Dir::Right), ..Default::default() }).is_empty());
+        assert_eq!(state.focus.current, Some(row0_left));
+        state.focus.current = Some(first_word);
+        assert!(step(&mut state, 1.44, OskInput { dir: Some(Dir::Left), ..Default::default() }).is_empty());
+        assert_eq!(state.focus.current, Some(next_page));
+        assert_eq!(state.pinyin.preedit(), "he");
+        assert_eq!(state.pinyin.page(), 1);
+    }
+
+    #[test]
+    fn w112_steam_default_motion_emoji_entry_emits_real_scalar_and_back_preserves_owner() {
+        use SteamExtraPage::{Emoji, Keyboard};
+        let ctx = m5_steam_context();
+        let mut state = OskState::default();
+        let owner = Id::unique("w112-steam-emoji-owner");
+        let mut text = String::from("甲乙");
+        state.sync_target(owner, &text);
+        state.caret = 1;
+        let confirm = OskInput { confirm: true, ..Default::default() };
+        let back = OskInput { back: true, ..Default::default() };
+
+        // Real animated default, not reduced motion. Opening A/RT cannot act
+        // on the hidden keyboard or its stale focus.
+        state.focus.current = Some(Emoji.entry_id());
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.0, OskInput {
+            confirm: true, rt: true, ..Default::default()
+        }, true).is_empty());
+        assert_eq!(state.steam_extra_page, Keyboard);
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.24, OskInput::default(), true).is_empty());
+        assert!(state.focus.exists(Emoji.entry_id()));
+        state.focus.current = Some(Emoji.entry_id());
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.34, confirm, true).is_empty());
+        assert_eq!(state.steam_extra_page, Emoji);
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.44, OskInput::default(), true).is_empty());
+        let key = Emoji.key_id(0, 0);
+        let rect = state.last_caps.iter().find(|(id, _)| *id == key).expect("real Steam emoji hit target").1;
+        assert!(rect.height() >= paint::MIN_HIT_TARGET_PX && rect.width() >= paint::MIN_HIT_TARGET_PX);
+        state.focus.current = Some(key);
+        let actions = m5_run_real_overlay(&ctx, &mut state, 1.54, confirm, true);
+        assert_eq!(actions, [OverlayAction::Char('😀')]);
+        assert!(apply_overlay_action(&mut state, &mut text, actions[0], None, false).changed);
+        assert_eq!((text.as_str(), state.caret), ("甲😀乙", 2));
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.64, back, true).is_empty());
+        assert_eq!(state.steam_extra_page, Keyboard);
+        assert_eq!(state.active_target, Some(owner));
+        assert_eq!((text.as_str(), state.caret), ("甲😀乙", 2));
+        assert_eq!(m5_run_real_overlay(&ctx, &mut state, 1.74, back, true), [OverlayAction::Hide]);
+    }
+
+    #[test]
     fn steam_extra_pages_do_not_replace_aurora_or_pinyin_and_retire_on_new_owner() {
         use SteamExtraPage::{Emoji, Keyboard};
         let ctx = m5_steam_context();
         let mut state = OskState { instant_menus: true, ..Default::default() };
         assert!(state.steam_extra_pages(&ctx));
-        assert!(!state.steam_extra_pages(&egui::Context::default()));
+        assert!(!state.steam_extra_pages(&w112_aurora_default_context()));
 
         state.set_steam_extra_page(Emoji);
         state.sync_target(Id::unique("new-owner"), "");
@@ -6846,13 +6973,14 @@ mod tests {
 
     #[test]
     fn emoji_tab_toggle_inserts_emoticon_and_exits_cleanly_on_back() {
-        let ctx = egui::Context::default();
+        let ctx = w112_aurora_default_context();
         let theme = Theme::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let mut state = OskState::default();
         state.theme_preset = OskThemePreset::OdinDark;
 
-        // Prime layout, focus Emoji tab button, press A to enter Emoji mode.
+        // Prime the explicit legacy Emoji layout, then focus its text-label tab.
+        w112_settle_overlay(&ctx, &mut state, &theme, screen, 0.85, 0.7, "Search");
         ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let _ = draw_overlay(&mut state, ui, &theme, 0.85, screen, 1.0, "Search", OskInput::default());
         }).textures_delta.clear();
@@ -7000,8 +7128,9 @@ mod tests {
         assert_eq!(state.theme_preset, OskThemePreset::HighContrast);
         assert!(dock_at_top(&state, screen));
 
-        let ctx = egui::Context::default();
+        let ctx = m5_steam_context();
         let theme = Theme::default();
+        w112_settle_overlay(&ctx, &mut state, &theme, screen, 0.85, 0.7, "Search");
         ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let _ = draw_overlay(&mut state, ui, &theme, 0.85, screen, 1.0, "Search", OskInput::default());
         }).textures_delta.clear();
@@ -7103,7 +7232,7 @@ mod tests {
             let ctx = if steam {
                 m5_steam_context()
             } else {
-                egui::Context::default()
+                w112_aurora_default_context()
             };
             // Named production font families, using bundled egui fonts only;
             // this test concerns the actual painter colors, not font metrics.
