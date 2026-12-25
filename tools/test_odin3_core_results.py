@@ -156,6 +156,20 @@ class Results(unittest.TestCase):
                 "w114_qa_parent_wire_blocks_requests_and_all_stream_receipts_without_disabling_overlay",
                 "w114_qa_parent_screenshot_permission_rejects_before_any_destination_or_writer",
             ),
+            ("aurora", "bigpicture::qa_state::w114_downloads_observation_tests"): (
+                "w114_downloads_draw_pass_requires_the_original_retained_root",
+                "w114_downloads_absence_is_not_empty_and_eight_fields_are_exact",
+                "w114_downloads_retires_hidden_duplicate_transition_and_private_receipts",
+                "w114_downloads_async_and_layer_cannot_republish_retired_report",
+            ),
+            ("aurora", "bigpicture::screens::re5_download_tests"): (
+                "w114_downloads_observation_refuses_options_and_action_transition_frames",
+                "w114_downloads_observation_distinguishes_empty_active_and_paused_hero",
+                "w114_downloads_observation_keeps_warning_policy_and_nonvisible_rows_independent",
+            ),
+            ("aurora", "bigpicture::screens::media::tests"): (
+                "w114_steam_album_navigates_all_rows_and_bounds_work_to_the_viewport",
+            ),
             ("aurora", "overlay"): (
                 "w114_qa_sway_capture_flags_and_renderer_f12_mapping_are_blocked",
             ),

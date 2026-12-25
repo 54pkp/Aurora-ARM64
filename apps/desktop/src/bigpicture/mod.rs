@@ -3908,6 +3908,8 @@ impl BigPicture {
             qa_state::begin_downloads_draw(self, steam_skin && !overlay_blocks_bg && !top_block_body
                 && content.is_enabled() && content.is_visible() && content.is_rect_visible(page_view)
                 && content.opacity() >= 0.99 && handoff::focused(&ctx));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            qa_state::mark_downloads_pass(&ctx);
         }
         let height = screens::draw(self, &mut content, &mut f, pos);
         let general_margin = steam_ui::game_menus::general_reveal_margin(&ctx, &self.page());
@@ -8036,12 +8038,16 @@ mod qa_state {
 
     thread_local! {
         static DOWNLOADS_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        static DOWNLOADS_PASS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
         static DOWNLOADS_DRAW: std::cell::Cell<Option<DownloadsStamp>> = const { std::cell::Cell::new(None) };
         static DOWNLOADS_FRAME: std::cell::Cell<Option<(DownloadsStamp, DownloadsReport)>> = const { std::cell::Cell::new(None) };
     }
 
     pub(super) fn begin_downloads_frame(enabled: bool) {
         DOWNLOADS_ENABLED.set(enabled);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        DOWNLOADS_PASS.set(None);
         DOWNLOADS_DRAW.set(None);
         DOWNLOADS_FRAME.set(None);
     }
@@ -8059,6 +8065,35 @@ mod qa_state {
         *page == Page::Tab(Tab::Downloads) && bp.active && !bp.in_game()
             && modal.is_none() && !bp.is_lock_screen_active()
             && !bp.chat_input_blocked && !bp.guide_chord_sheet && !bp.osk_open()
+    }
+
+    // Keep this opt-in paint receipt separate from the eight-field QA snapshot.
+    // It does not assert that the swap succeeded or the compositor displayed it.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn mark_downloads_pass(ctx: &egui::Context) {
+        let admitted = DOWNLOADS_DRAW.get().is_some() && ctx.viewport_id() == egui::ViewportId::ROOT
+            && client::store::qa_transfers_active()
+            && std::env::var_os("AURORA_QA_PRESENT").as_deref() == Some(std::ffi::OsStr::new("1"));
+        DOWNLOADS_PASS.set(admitted.then(|| ctx.cumulative_pass_nr()));
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn matching_downloads_pass(mark: Option<u64>, current: u64, root: bool, discard: bool) -> bool {
+        root && !discard && mark == Some(current)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn trace_downloads_draw(ctx: &egui::Context, observed: Option<DownloadsReport>) {
+        let (Some(mark), Some(row)) = (DOWNLOADS_PASS.take(), observed) else { return };
+        if matching_downloads_pass(Some(mark), ctx.cumulative_pass_nr(),
+            ctx.viewport_id() == egui::ViewportId::ROOT, ctx.will_discard())
+        {
+            tracing::info!(target: "aurora::qa_present", egui_pass = mark,
+                active = row.active, upcoming = row.upcoming, scheduled = row.scheduled,
+                unscheduled = row.unscheduled, completed = row.completed,
+                skip_policies = row.skip_policies, has_warning = row.has_warning,
+                paused = row.paused, "qa_downloads_draw_pass");
+        }
     }
 
     pub(super) fn begin_downloads_draw(bp: &BigPicture, visible_body: bool) {
@@ -8091,6 +8126,15 @@ mod qa_state {
 
     #[cfg(test)]
     mod w114_downloads_observation_tests {
+        #[test]
+        fn w114_downloads_draw_pass_requires_the_original_retained_root() {
+            assert!(super::matching_downloads_pass(Some(0), 0, true, false));
+            assert!(!super::matching_downloads_pass(None, 0, true, false));
+            assert!(!super::matching_downloads_pass(Some(3), 4, true, false));
+            assert!(!super::matching_downloads_pass(Some(3), 3, false, false));
+            assert!(!super::matching_downloads_pass(Some(3), 3, true, true));
+        }
+
         use super::*;
 
         const PAGE: Page = Page::Tab(Tab::Downloads);
@@ -8725,6 +8769,8 @@ mod qa_state {
         let capture = may_capture(bp);
         let mut snapshot = snapshot_for_page(bp, &app.state, ctx, page, modal, capture);
         snapshot.downloads_state = downloads_report(bp, page, modal, capture);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        trace_downloads_draw(ctx, snapshot.downloads_state);
         if capture && modal.is_none() && let Page::Tab(tab) = page {
             snapshot.cover_paint = super::qa_cover::finish(*tab);
         }
