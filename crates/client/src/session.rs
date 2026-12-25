@@ -1572,6 +1572,7 @@ fn handle_storage_command(
 }
 
 fn forget_account_storage(account: &str) {
+    if store::qa_transfers_active() { return; }
     let owner = store::find(account).map(|a| a.steam_id).unwrap_or(0);
     store::remove(account);
     if owner != 0 {
@@ -5010,7 +5011,7 @@ async fn online(
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        st.held = crate::download::held::Queue::load(std::fs::read(st.downloads_path()));
+        st.held = crate::download::held::Queue::load(store::read_transfer(st.downloads_path()));
         if !offline_start { st.publish_held(sink); }
     }
     if offline_start {
@@ -5479,6 +5480,9 @@ async fn online(
                 Some(Command::CloudSync { .. } | Command::CloudDelete { .. }
                     | Command::Launch { .. } | Command::LaunchWithoutCloud { .. })
                     if !st.auto_cloud.belongs(cloud_revision) => continue,
+                Some(Command::CloudSync { app_id, .. } | Command::CloudDelete { app_id, .. }) if store::qa_transfers_active() => {
+                    st.cancel_cloud(app_id, None, sink);
+                }
                 Some(Command::CloudSync { .. } | Command::CloudDelete { .. }) if st.link != Link::Online => {
                     sink(Event::StoreError("Steam is offline".into()));
                 }
@@ -5747,7 +5751,7 @@ async fn online(
                     st.download_host = host;
                 }
                 Some(Command::CloudSettings { steam_root, disabled }) => {
-                    if st.auto_cloud.apply(cloud_revision, true, disabled) {
+                    if st.auto_cloud.apply(cloud_revision, !store::qa_transfers_active(), disabled) {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         { st.steam_root_owner = None; }
                         st.steam_root = steam_root;
@@ -5755,7 +5759,7 @@ async fn online(
                     }
                 }
                 Some(Command::CloudPreferences { account, steam_root, enabled, disabled }) => {
-                    if account == st.me && st.auto_cloud.apply(cloud_revision, enabled, disabled) {
+                    if account == st.me && st.auto_cloud.apply(cloud_revision, enabled && !store::qa_transfers_active(), disabled) {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         { st.steam_root_owner = (account != 0 && steam_root.is_some()).then_some(account); }
                         st.steam_root = steam_root;
@@ -6479,7 +6483,7 @@ async fn online(
                         &mut st.manual_requests, live_owner,
                         |id| storage_busy(storage, id) || st.running.contains_key(&id) || st.verifying.contains_key(&id)
                             || st.active.as_ref().is_some_and(|a| a.0 == id),
-                        |held, queue| store::write_private(&path, &held.encode(active_req, paused, queue)?));
+                        |held, queue| store::write_transfer(&path, &held.encode(active_req, paused, queue)?));
                     if pump && live_owner && was_confirm
                         && let Some(id) = st.queue.back().map(|r| r.app_id).filter(|id| st.manual_requests.contains(id))
                     {
@@ -8353,7 +8357,7 @@ impl Online {
 
     /// Unfinished downloads (running first, then the queue), per account.
     fn downloads_path(&self) -> std::path::PathBuf {
-        store::config_dir().join(format!("downloads-{}.json", self.me))
+        store::qa_transfer_dir().unwrap_or_else(store::config_dir).join(format!("downloads-{}.json", self.me))
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -8371,7 +8375,7 @@ impl Online {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn persist_held(&self) -> std::io::Result<()> {
         let bytes = self.held.encode(self.active_req.as_ref(), self.held_persisted_pause(), &self.queue)?;
-        store::write_private(&self.downloads_path(), &bytes)
+        store::write_transfer(&self.downloads_path(), &bytes)
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -9200,6 +9204,8 @@ impl Online {
     }
 
     fn cloud_target_any(&self, app_id: AppId, install_dir: &std::path::Path) -> Option<crate::cloud::Target> {
+        // Manual sync and deletion can bypass the automatic preference.
+        if store::qa_transfers_active() { return None; }
         let config = self.apps.get(&app_id)?.cloud.clone()?;
         let prefix_user = launch::proton_user_dir(self.apps.get(&app_id)?, install_dir);
         Some(crate::cloud::Target { app_id, steam_id: self.me, install_dir: install_dir.to_path_buf(), steam_root: self.steam_root.clone(), config: Some(config), cell_id: self.cell_id, prefix_user })
@@ -10730,6 +10736,7 @@ impl Online {
 
     /// Upload the saves of games played while offline.
     fn flush_cloud(&mut self, sink: &Sink) {
+        if store::qa_transfers_active() { return; }
         // The cached library may predate new platform rules. Preferences alone
         // do not authorize replay until this connection resolved its own catalog.
         if !self.cache_refresh.can_publish(self.link == Link::Online) || self.apps.is_empty() || self.steam_root.is_none() {

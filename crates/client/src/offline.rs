@@ -195,6 +195,7 @@ pub(super) fn load_account_for(steam_id: SteamId, account: &str) -> Option<Accou
 /// or refusing "Remember me"). Refuses to remove a directory owned by a different
 /// 64-bit SteamID sharing the same low 32-bit account id.
 pub fn purge_account(steam_id: SteamId) -> std::io::Result<()> {
+    if crate::store::qa_transfers_active() { return Err(std::io::ErrorKind::PermissionDenied.into()); }
     if steam_id == 0 {
         return Ok(());
     }
@@ -846,6 +847,9 @@ pub fn reconnect_playtime_minutes(
 
 /// Games whose saves changed while offline: (app, install folder).
 fn cloud_path(steam_id: SteamId) -> PathBuf {
+    if let Some(root) = crate::store::qa_transfer_dir() {
+        return root.join(format!("cloud-pending-{steam_id}.json"));
+    }
     dir(steam_id).join("cloud-pending.json")
 }
 
@@ -938,7 +942,7 @@ static CLOUD_QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn pending_checked(steam_id: SteamId) -> std::io::Result<Vec<PendingSave>> {
     if steam_id == 0 { return Err(std::io::ErrorKind::InvalidInput.into()); }
-    match std::fs::read(cloud_path(steam_id)) {
+    match crate::store::read_transfer(cloud_path(steam_id)) {
         Ok(data) => decode_pending(steam_id, &data),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
@@ -960,10 +964,13 @@ fn decode_pending(owner: SteamId, data: &[u8]) -> std::io::Result<Vec<PendingSav
 
 fn pending_write(steam_id: SteamId, list: &[PendingSave]) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(list).map_err(std::io::Error::other)?;
-    crate::store::write_private(&cloud_path(steam_id), &bytes)
+    crate::store::write_transfer(&cloud_path(steam_id), &bytes)
 }
 
 fn hold_path(steam_id: SteamId, app_id: AppId) -> PathBuf {
+    if let Some(root) = crate::store::qa_transfer_dir() {
+        return root.join(format!("cloud-pending-{steam_id}-{app_id}.hold"));
+    }
     dir(steam_id).join(format!("cloud-pending-{app_id}.hold"))
 }
 
@@ -975,13 +982,13 @@ fn retry_allowed(marker: std::io::Result<Vec<u8>>) -> bool {
 }
 
 pub(crate) fn retry_cloud_pending(steam_id: SteamId, app_id: AppId) -> bool {
-    retry_allowed(std::fs::read(hold_path(steam_id, app_id)))
+    retry_allowed(crate::store::read_transfer(hold_path(steam_id, app_id)))
 }
 
 pub(crate) fn hold_cloud_pending(steam_id: SteamId, app_id: AppId) -> std::io::Result<()> {
     let _guard = CLOUD_QUEUE.lock().unwrap_or_else(|p| p.into_inner());
     if pending_checked(steam_id)?.iter().any(|p| p.0 == app_id && p.2.as_ref().is_none_or(|v| v.belongs(steam_id, app_id))) {
-        crate::store::write_private(&hold_path(steam_id, app_id), b"held")?;
+        crate::store::write_transfer(&hold_path(steam_id, app_id), b"held")?;
     }
     Ok(())
 }
@@ -999,7 +1006,7 @@ pub(crate) fn remember_unconfirmed(steam_id: SteamId, app_id: AppId, install_dir
         list.push(PendingSave(app_id, install_dir.to_path_buf(), None));
         pending_write(steam_id, &list).map_err(|_| QUEUE_ERROR)?;
     }
-    crate::store::write_private(&hold_path(steam_id, app_id), b"held").map_err(|_| QUEUE_ERROR)
+    crate::store::write_transfer(&hold_path(steam_id, app_id), b"held").map_err(|_| QUEUE_ERROR)
 }
 
 pub fn remove_cloud_pending(steam_id: SteamId, app_id: AppId) {
@@ -1037,7 +1044,7 @@ fn finish_pending(steam_id: SteamId, app_id: AppId, expected: Option<(&Path, &Cl
         pending_write(steam_id, &list).map_err(|_| QUEUE_ERROR)?;
     }
     if !retry_cloud_pending(steam_id, app_id) {
-        if let Err(e) = crate::store::write_private(&hold_path(steam_id, app_id), b"clear") {
+        if let Err(e) = crate::store::write_transfer(&hold_path(steam_id, app_id), b"clear") {
             tracing::warn!("Cloud retry remains paused: {e}");
             return Err(QUEUE_ERROR);
         }

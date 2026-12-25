@@ -121,6 +121,15 @@ fn main() -> eframe::Result {
             && std::env::var_os("AURORA_ODIN_SESSION").as_deref() == Some(std::ffi::OsStr::new("1"))
             && std::env::var_os("AURORA_QA_STATE_FILE").is_some_and(|p| !p.is_empty()),
     ).map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
+    if let Some(dir) = std::env::var_os("AURORA_QA_TRANSFER_DIR") {
+        let seed = match &persistence {
+            #[cfg(target_os = "linux")]
+            NativePersistence::OdinQa(file) => Some(file),
+            _ => None,
+        };
+        client::store::begin_qa_transfers(seed, &dir)
+            .map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
+    }
     // `--separate` runs a second copy (for previews and testing).
     let separate = preview.is_some() || flags.separate;
     if !separate {
