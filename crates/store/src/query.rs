@@ -3,7 +3,7 @@
 
 use crate::{Price, Result, StoreClient};
 use model::AppId;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const ASSETS: &str = "https://shared.akamai.steamstatic.com/store_item_assets/";
 
@@ -194,8 +194,79 @@ fn build_query_input(f: &Filters, start: u32, count: u32, language: &str, countr
     })
 }
 
+/// A server total is not the number of rows in a truncated page. Tags never
+/// become launchable application IDs even when their numeric IDs collide.
+#[derive(Debug, Clone, Default)]
+pub struct SearchPage {
+    pub items: Vec<crate::Item>,
+    pub store_total: Option<u64>,
+    pub tag_ids: Vec<u32>,
+    pub spellcheck_suggestions: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct SuggestionsContext<'a> { language: &'a str, country_code: String }
+#[derive(Serialize)]
+struct SuggestionsTypes { include_apps: bool, include_software: bool }
+#[derive(Serialize)]
+struct SuggestionsFilters<'a> { type_filters: SuggestionsTypes, content_descriptors_excluded: &'a [u32] }
+#[derive(Serialize)]
+struct SuggestionsData { include_basic_info: bool, include_assets: bool, include_platforms: bool }
+#[derive(Serialize)]
+struct SuggestionsRequest<'a> {
+    query_name: &'static str,
+    context: SuggestionsContext<'a>,
+    search_term: &'a str,
+    max_results: u32,
+    filters: SuggestionsFilters<'a>,
+    data_request: SuggestionsData,
+    use_spellcheck: bool,
+    search_tags: bool,
+    search_creators: bool,
+}
+
+impl StoreClient {
+    // StoreQuery.SearchSuggestions#1's WebAPI projection; no CM session is owned by this crate.
+    fn suggestions_request(&self, term: &str, limit: u32, excluded: &[u32]) -> Result<reqwest::RequestBuilder> {
+        let input = SuggestionsRequest {
+            query_name: "SearchStore.FetchSearchSuggestions",
+            context: SuggestionsContext { language: &self.language, country_code: self.country.to_ascii_uppercase() },
+            search_term: term, max_results: clamp_limit(limit),
+            filters: SuggestionsFilters { type_filters: SuggestionsTypes { include_apps: true, include_software: true }, content_descriptors_excluded: excluded },
+            data_request: SuggestionsData { include_basic_info: true, include_assets: true, include_platforms: true },
+            use_spellcheck: true, search_tags: true, search_creators: false,
+        };
+        Ok(self.http()?.get("https://api.steampowered.com/IStoreQueryService/SearchSuggestions/v1/")
+            .query(&[("input_json", serde_json::to_string(&input)?)]))
+    }
+
+    /// Never downgrade a descriptor-filtered lookup to an unfiltered endpoint.
+    pub async fn search_suggestions(&self, term: &str, limit: u32, excluded: &[u32]) -> Result<SearchPage> {
+        let Some(term) = crate::sanitize_search_term(term).filter(|_| limit > 0) else { return Ok(SearchPage::default()) };
+        let envelope: Envelope = self.suggestions_request(term, limit, excluded)?
+            .send().await?.error_for_status()?.json().await?;
+        Ok(decode_suggestions(envelope.response))
+    }
+}
+
+fn decode_suggestions(mut r: RawResponse) -> SearchPage {
+    let (store_total, spellcheck_suggestions) = r.metadata
+        .map(|m| (m.total_matching_records, m.spellcheck_suggestions)).unwrap_or_default();
+    let mut tag_ids: Vec<u32> = r.ids.into_iter().filter_map(|id| id.tagid).filter(|id| *id != 0).collect();
+    for row in &r.store_items {
+        if row.item_type == 4 && row.id != 0 { tag_ids.push(row.id); }
+    }
+    let mut tags_seen = std::collections::HashSet::new();
+    tag_ids.retain(|id| tags_seen.insert(*id));
+    r.store_items.retain(|row| row.item_type == 0);
+    let mut seen = std::collections::HashSet::new();
+    let items = decode_store_items(r.store_items).into_iter().filter(|i| seen.insert(i.app_id))
+        .map(|i| crate::Item { app_id: i.app_id, name: i.name, header: i.header, large: i.capsule, price: i.price, windows: i.platforms.0 }).collect();
+    SearchPage { items, store_total, tag_ids, spellcheck_suggestions }
+}
+
 fn decode_query_response(resp: Envelope) -> (Vec<QueryItem>, u64) {
-    let total = resp.response.metadata.map(|m| m.total_matching_records).unwrap_or(0);
+    let total = resp.response.metadata.and_then(|m| m.total_matching_records).unwrap_or(0);
     let mut items = decode_store_items(resp.response.store_items);
     let mut seen = std::collections::HashSet::with_capacity(items.len());
     items.retain(|i| seen.insert(i.app_id));
@@ -651,7 +722,15 @@ struct Envelope {
 }
 
 #[derive(Deserialize)]
+struct SuggestionId {
+    #[serde(default, deserialize_with = "opt_u32_string_or_num")]
+    tagid: Option<u32>,
+}
+
+#[derive(Deserialize)]
 struct RawResponse {
+    #[serde(default, deserialize_with = "null_default")]
+    ids: Vec<SuggestionId>,
     metadata: Option<RawMeta>,
     #[serde(default, deserialize_with = "null_default")]
     store_items: Vec<RawItem>,
@@ -659,12 +738,22 @@ struct RawResponse {
 
 #[derive(Deserialize)]
 struct RawMeta {
-    #[serde(default, deserialize_with = "u64_string_or_num")]
-    total_matching_records: u64,
+    #[serde(default, deserialize_with = "opt_u64_string_or_num")]
+    total_matching_records: Option<u64>,
+    #[serde(default, deserialize_with = "null_default")]
+    spellcheck_suggestions: Vec<String>,
+}
+
+fn store_item_type<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<i32, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_i64().and_then(|n| n.try_into().ok()).or_else(|| v.as_str()?.parse().ok()).unwrap_or(-1))
 }
 
 #[derive(Deserialize)]
 struct RawItem {
+    // Missing enum defaults to App (0) in the protocol; malformed/explicit null is not an app.
+    #[serde(default, deserialize_with = "store_item_type")]
+    item_type: i32,
     #[serde(default, deserialize_with = "u32_string_or_num")]
     id: AppId,
     #[serde(default, deserialize_with = "u32_string_or_num")]
@@ -817,6 +906,32 @@ struct RawPlatforms {
 #[cfg(test)]
 mod package_tests {
     use super::*;
+
+    #[test]
+    fn suggestions_use_store_locale_filter_and_server_total_not_page_size() {
+        for lang in crate::TEST_STEAM_LANGUAGES {
+            let api = crate::test_locale_client(lang);
+            let req = api.suggestions_request("portal", 7, &[3, 4]).unwrap().build().unwrap();
+            assert_eq!(req.url().path(), "/IStoreQueryService/SearchSuggestions/v1/");
+            let q: serde_json::Value = serde_json::from_str(&crate::test_request_query(&req)["input_json"]).unwrap();
+            assert_eq!(q["context"], serde_json::json!({"language":lang,"country_code":"CN"}));
+            assert_eq!(q["filters"]["content_descriptors_excluded"], serde_json::json!([3,4]));
+            assert_eq!(q["max_results"], 7);
+            assert_eq!(q["use_spellcheck"], true);
+            assert_eq!(q["search_tags"], true);
+            assert_eq!(q["search_creators"], false);
+        }
+        let response = serde_json::json!({"metadata":{"total_matching_records":"81","spellcheck_suggestions":["portal"]},
+            "ids":[{"tagid":5}], "store_items":[{"item_type":0,"id":5,"name":"Game"},{"item_type":"4","id":5,"name":"Tag"},{"item_type":1,"id":6,"name":"Package"},{"item_type":null,"id":9,"name":"Unknown"}]});
+        let page = super::decode_suggestions(serde_json::from_value(response).unwrap());
+        assert_eq!(page.store_total, Some(81));
+        assert_eq!(page.items.iter().map(|i| i.app_id).collect::<Vec<_>>(), [5]);
+        assert_eq!(page.tag_ids, [5]);
+        assert_eq!(page.spellcheck_suggestions, ["portal"]);
+        for (raw, expected) in [(serde_json::json!({"metadata":{}}), None), (serde_json::json!({"metadata":{"total_matching_records":0}}), Some(0))] {
+            assert_eq!(super::decode_suggestions(serde_json::from_value(raw).unwrap()).store_total, expected);
+        }
+    }
 
     #[test]
     fn reads_package_ids_from_id() {

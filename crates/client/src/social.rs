@@ -7,6 +7,29 @@ use serde_json::Value;
 const COMMUNITY: &str = "https://steamcommunity.com";
 const BASE_ID: u64 = 76561197960265728;
 
+/// Localizable, read-only profile routes. Session cookies and action forms are unchanged.
+#[derive(Clone, Copy)]
+pub(crate) enum CommunityRead { Comments, CoPlay, Badges, Cards(model::AppId), Recommended, Groups, GroupsCommon }
+
+impl CommunityRead {
+    pub(crate) fn request(self, http: &reqwest::Client, owner: SteamId, language: &str) -> reqwest::RequestBuilder {
+        let path = match self {
+            Self::Comments => format!("/comment/Profile/render/{owner}/-1/"),
+            Self::CoPlay => format!("/profiles/{owner}/friends/coplay"),
+            Self::Badges => format!("/profiles/{owner}/badges/"),
+            Self::Cards(app) => format!("/profiles/{owner}/gamecards/{app}/"),
+            Self::Recommended => format!("/profiles/{owner}/recommended/"),
+            Self::Groups => format!("/profiles/{owner}/groups/"),
+            Self::GroupsCommon => format!("/profiles/{owner}/groupscommon/"),
+        };
+        http.get(format!("{COMMUNITY}{path}")).query(&[("l", language)])
+    }
+
+    fn active(self, web: Option<&Web>, owner: SteamId) -> reqwest::RequestBuilder {
+        self.request(&http(web), owner, i18n::language().steam_name())
+    }
+}
+
 // Public reads may be anonymous, but a missing subject is never a profile.
 fn target(id: SteamId) -> Result<(), String> {
     if id == 0 { Err("No Steam profile selected".into()) } else { Ok(()) }
@@ -31,8 +54,7 @@ const COMMENTS_PER_PAGE_STR: &str = "6";
 
 pub async fn comments(web: Option<&Web>, steam_id: SteamId, start: u32) -> Result<model::Comments, String> {
     target(steam_id)?;
-    let v: Value = http(web)
-        .get(format!("{COMMUNITY}/comment/Profile/render/{steam_id}/-1/"))
+    let v: Value = CommunityRead::Comments.active(web, steam_id)
         .query(&[("start", start.to_string()), ("count", model::COMMENTS_PER_PAGE.to_string())])
         .send()
         .await
@@ -209,8 +231,7 @@ pub async fn block_user(web: &Web, steam_id: SteamId, block: bool) -> Result<boo
 /// Recent co-play players from Steam Community (`/profiles/{id}/friends/coplay`).
 pub async fn recent_players(web: Option<&Web>, steam_id: SteamId) -> Result<Vec<model::RecentPlayer>, String> {
     target(steam_id)?;
-    let resp = http(web)
-        .get(format!("{COMMUNITY}/profiles/{steam_id}/friends/coplay"))
+    let resp = CommunityRead::CoPlay.active(web, steam_id)
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -244,7 +265,7 @@ pub fn parse_recent_players(html: &str) -> Vec<model::RecentPlayer> {
         if !seen.insert(steam_id) {
             continue;
         }
-        let end = block.find("class=\"friend_block_v2").unwrap_or(block.len().min(2048));
+        let end = block.find("class=\"friend_block_v2").unwrap_or_else(|| block.floor_char_boundary(block.len().min(2048)));
         let chunk = &block[..end];
         let avatar = between(chunk, "class=\"playerAvatar", ">")
             .and_then(|_| between(chunk, "<img", ">"))
@@ -345,7 +366,7 @@ pub async fn delete_comment(web: &Web, steam_id: SteamId, comment_id: u64) -> Re
 /// Level, XP and badges from the profile's badges page.
 pub async fn badges(web: Option<&Web>, steam_id: SteamId) -> Result<model::Badges, String> {
     target(steam_id)?;
-    let body = http(web).get(format!("{COMMUNITY}/profiles/{steam_id}/badges/")).send().await.map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
+    let body = CommunityRead::Badges.active(web, steam_id).send().await.map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
     if !body.contains("badge_row") && body.contains("profile_private_info") {
         return Err("private".into());
     }
@@ -392,7 +413,7 @@ pub fn parse_badges(body: &str) -> model::Badges {
 /// The game's card collection behind a badge (`foil`: the foil set).
 pub async fn card_set(web: Option<&Web>, steam_id: SteamId, app: model::AppId, foil: bool) -> Result<model::CardSet, String> {
     target(steam_id)?;
-    let mut req = http(web).get(format!("{COMMUNITY}/profiles/{steam_id}/gamecards/{app}/"));
+    let mut req = CommunityRead::Cards(app).active(web, steam_id);
     if foil {
         req = req.query(&[("border", "1")]);
     }
@@ -441,8 +462,7 @@ pub fn parse_card_set(body: &str) -> model::CardSet {
 /// One page (1-based, 10 a page) of a profile's reviews.
 pub async fn reviews(web: Option<&Web>, steam_id: SteamId, page: u32) -> Result<model::UserReviews, String> {
     target(steam_id)?;
-    let response = http(web)
-        .get(format!("{COMMUNITY}/profiles/{steam_id}/recommended/"))
+    let response = CommunityRead::Recommended.active(web, steam_id)
         .query(&[("p", page.max(1).to_string())])
         .send()
         .await
@@ -497,7 +517,7 @@ pub fn parse_reviews(body: &str) -> model::UserReviews {
 /// The groups a profile belongs to.
 pub async fn groups(web: Option<&Web>, steam_id: SteamId) -> Result<Vec<model::UserGroup>, String> {
     target(steam_id)?;
-    let body = http(web).get(format!("{COMMUNITY}/profiles/{steam_id}/groups/")).send().await.map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
+    let body = CommunityRead::Groups.active(web, steam_id).send().await.map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
     if !body.contains("group_block") && body.contains("profile_private_info") {
         return Err("private".into());
     }
@@ -603,6 +623,24 @@ pub fn collections<'a>(entries: impl Iterator<Item = (&'a str, bool, &'a str)>) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn community_reads_propagate_ui_language_on_every_route() {
+        use super::CommunityRead::*;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        for l in ["schinese", "english", "russian", "french", "spanish"] {
+            for (page, path) in [
+                (Comments, "/comment/Profile/render/42/-1/"), (CoPlay, "/profiles/42/friends/coplay"),
+                (Badges, "/profiles/42/badges/"), (Cards(7), "/profiles/42/gamecards/7/"),
+                (Recommended, "/profiles/42/recommended/"), (Groups, "/profiles/42/groups/"),
+                (GroupsCommon, "/profiles/42/groupscommon/"),
+            ] {
+                let req = page.request(&http, 42, l).build().unwrap();
+                assert_eq!(req.url().path(), path);
+                assert_eq!(req.url().query_pairs().collect::<Vec<_>>(), vec![("l".into(), l.into())]);
+            }
+        }
+    }
+
 
     #[test]
     fn community_profile_queries_and_writes_reject_missing_identity_before_io() {
@@ -736,5 +774,8 @@ mod tests {
         assert_eq!(list[0].name, "SquadMate");
         assert_eq!(list[0].avatar, "https://avatars.example/p1.jpg");
         assert_eq!(list[0].played_at, "Team Fortress 2 - Yesterday");
+        // The last localized block has no next marker; 2048 may split a CJK character.
+        let localized = format!("data-steamid=\"10\"{}", "\u{754c}".repeat(700));
+        assert_eq!(super::parse_recent_players(&localized)[0].steam_id, 10);
     }
 }

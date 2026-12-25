@@ -13,6 +13,21 @@ pub type EventsSlot = Arc<Mutex<Option<Arc<Vec<GameEvent>>>>>;
 /// People playing a game right now, once Steam has answered.
 pub type PlayersSlot = Arc<Mutex<Option<u32>>>;
 
+// Widgets request rows before the library's end-of-frame hook receives its Ctx.
+// Batch those reads for that hook, rather than using a previous account's region.
+#[derive(Clone, Default)]
+struct NewsRequests {
+    events: Vec<(AppId, EventsSlot)>,
+    players: Vec<(AppId, PlayersSlot)>,
+}
+fn news_requests_id() -> egui::Id { egui::Id::unique("aurora.library.news.requests") }
+fn news_scope_id() -> egui::Id { egui::Id::unique("aurora.library.news.account-region") }
+
+fn news_country(account_country: &str) -> &str {
+    let value = account_country.trim();
+    if value.is_empty() { "us" } else { value }
+}
+
 /// Which post is open in the reader.
 pub struct Reader {
     pub app: AppId,
@@ -70,17 +85,9 @@ impl Library {
         }
         if !self.events.contains_key(&id) {
             let slot: EventsSlot = Arc::new(Mutex::new(None));
-            if let (Some(rt), Some(ctx)) = (&self.rt, &self.egui) {
-                let (out, ctx) = (slot.clone(), ctx.clone());
-                let api = store::StoreClient::new("us", language);
-                rt.spawn(async move {
-                    let items = api.events(id, 12).await.unwrap_or_else(|e| {
-                        tracing::warn!("events for {id}: {e}");
-                        Vec::new()
-                    });
-                    *out.lock().unwrap() = Some(Arc::new(items));
-                    ctx.request_repaint();
-                });
+            if let Some(ctx) = &self.egui {
+                ctx.data_mut(|d| d.get_temp_mut_or_default::<NewsRequests>(news_requests_id()).events.push((id, slot.clone())));
+                ctx.request_repaint();
             }
             self.events.insert(id, slot);
         }
@@ -91,11 +98,50 @@ impl Library {
     /// minute while the page is open. The last number stays meanwhile.
     pub(super) fn current_players(&mut self, id: AppId) -> Option<u32> {
         const EVERY: std::time::Duration = std::time::Duration::from_secs(60);
-        let (Some(rt), Some(ctx)) = (self.rt.clone(), self.egui.clone()) else { return None };
+        let Some(ctx) = self.egui.clone() else { return None };
         if self.players.get(&id).is_none_or(|(asked, _)| asked.elapsed() >= EVERY) {
             let slot = self.players.get(&id).map(|(_, s)| s.clone()).unwrap_or_default();
-            let (out, repaint) = (slot.clone(), ctx.clone());
-            let api = store::StoreClient::new("us", i18n::language().steam_name());
+            ctx.data_mut(|d| d.get_temp_mut_or_default::<NewsRequests>(news_requests_id()).players.push((id, slot.clone())));
+            ctx.request_repaint();
+            self.players.insert(id, (std::time::Instant::now(), slot));
+        }
+        ctx.request_repaint_after(EVERY);
+        *self.players[&id].1.lock().unwrap()
+    }
+
+    fn flush_news_requests(&mut self, account: u64, account_country: &str) {
+        let (Some(rt), Some(ctx)) = (self.rt.clone(), self.egui.clone()) else { return };
+        let country = news_country(account_country);
+        let (changed, jobs) = ctx.data_mut(|d| {
+            let previous = d.get_temp::<(u64, String)>(news_scope_id());
+            let changed = previous.as_ref().is_some_and(|(owner, cc)| *owner != account || !cc.eq_ignore_ascii_case(country));
+            if previous.is_none() || changed { d.insert_temp(news_scope_id(), (account, country.to_owned())); }
+            (changed, d.remove_temp::<NewsRequests>(news_requests_id()).unwrap_or_default())
+        });
+        if changed {
+            self.reader = None;
+            self.events.clear();
+            self.players.clear();
+            ctx.request_repaint();
+            return;
+        }
+        if jobs.events.is_empty() && jobs.players.is_empty() { return; }
+        let api = store::StoreClient::new(country, self.news_language);
+        for (id, out) in jobs.events {
+            if !self.events.get(&id).is_some_and(|slot| Arc::ptr_eq(slot, &out)) { continue; }
+            let (api, repaint) = (api.clone(), ctx.clone());
+            rt.spawn(async move {
+                let items = api.events(id, 12).await.unwrap_or_else(|e| {
+                    tracing::warn!("events for {id}: {e}");
+                    Vec::new()
+                });
+                *out.lock().unwrap() = Some(Arc::new(items));
+                repaint.request_repaint();
+            });
+        }
+        for (id, out) in jobs.players {
+            if !self.players.get(&id).is_some_and(|(_, slot)| Arc::ptr_eq(slot, &out)) { continue; }
+            let (api, repaint) = (api.clone(), ctx.clone());
             rt.spawn(async move {
                 match api.current_players(id).await {
                     Ok(n) => *out.lock().unwrap() = n,
@@ -103,10 +149,7 @@ impl Library {
                 }
                 repaint.request_repaint();
             });
-            self.players.insert(id, (std::time::Instant::now(), slot));
         }
-        ctx.request_repaint_after(EVERY);
-        *self.players[&id].1.lock().unwrap()
     }
 
     /// The updates feed on a game's page.
@@ -156,9 +199,10 @@ impl Library {
     }
 
     /// Full-window post reader with up/down navigation, like Steam's.
-    pub(super) fn reader(&mut self, ui: &mut Ui, t: &Theme, _ctx: &mut Ctx) {
+    pub(super) fn reader(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         self.sync_reader_selection();
         self.bind_news_language(i18n::language().steam_name());
+        self.flush_news_requests(ctx.state.steam_id, &ctx.state.country);
         let Some((app, wanted)) = self.reader.as_ref().map(|r| (r.app, r.index)) else { return };
         let Some(events) = self.events(app) else { return };
         if events.is_empty() {
@@ -253,6 +297,14 @@ impl Library {
             r.index = (index as i32 + step).max(0) as usize;
         }
     }
+}
+
+#[test]
+fn news_prefers_live_account_country_over_us() {
+    assert_eq!(news_country(" FR "), "FR");
+    assert_eq!(news_country("cn"), "cn");
+    assert_eq!(news_country(""), "us");
+    assert_eq!(news_country("  "), "us");
 }
 
 #[test]

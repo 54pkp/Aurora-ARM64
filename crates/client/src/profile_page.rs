@@ -11,7 +11,7 @@ const BASE_ID: u64 = 76561197960265728;
 
 pub async fn load(web: Option<&Web>, steam_id: SteamId, language: &str) -> Result<ProfilePage, String> {
     let http = web.map(|w| w.http.clone()).unwrap_or_else(crate::http);
-    let lang = if language.is_empty() { "english" } else { language };
+    let lang = if language.is_empty() { i18n::language().steam_name() } else { language };
     let body = http
         .get(format!("{COMMUNITY}/profiles/{steam_id}/"))
         .query(&[("l", lang)])
@@ -24,7 +24,7 @@ pub async fn load(web: Option<&Web>, steam_id: SteamId, language: &str) -> Resul
     let mut page = parse(&body);
     if !page.groups_in_common.is_empty() {
         page.common_groups = Some(async {
-            let body = http.get(format!("{COMMUNITY}/profiles/{steam_id}/groupscommon/"))
+            let body = crate::social::CommunityRead::GroupsCommon.request(&http, steam_id, lang)
                 .send().await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?
                 .text().await.map_err(|e| e.to_string())?;
             let groups = crate::social::parse_groups(&body);

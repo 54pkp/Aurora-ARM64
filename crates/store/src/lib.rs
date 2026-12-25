@@ -137,6 +137,10 @@ pub struct Details {
     pub platforms: (bool, bool, bool),
     /// Official Steam Deck compatibility rating (separate from Odin 3 runtime).
     pub steam_deck: SteamDeckCompat,
+    /// Distinct SteamOS verdict: absence is not a Valve-reported category 0.
+    pub steamos_resolved_category: Option<u8>,
+    /// Ordered localized report entries, including fields unknown to this version.
+    pub resolved_items: Vec<serde_json::Value>,
     /// Controller support level declared on the Steam store page.
     pub controller_support: ControllerSupport,
     pub languages: String,
@@ -289,10 +293,21 @@ impl StoreClient {
             .collect())
     }
 
+    /// Existing list-only API. Count-aware consumers can use search_with_total;
+    /// consumers with content preferences should pass exclusions to search_suggestions.
     pub async fn search(&self, term: &str) -> Result<Vec<Item>> {
-        let Some(term) = sanitize_search_term(term) else {
-            return Ok(Vec::new());
-        };
+        Ok(self.search_with_total(term).await?.items)
+    }
+
+    pub async fn search_with_total(&self, term: &str) -> Result<query::SearchPage> {
+        let Some(term) = sanitize_search_term(term) else { return Ok(query::SearchPage::default()) };
+        // Legacy callers never supplied descriptor preferences. The scoped API never
+        // retries an explicitly filtered request against the unfiltered legacy service.
+        match self.search_suggestions(term, 50, &[]).await {
+            Ok(page) => return Ok(page),
+            Err(Error::OfflinePreview) => return Err(Error::OfflinePreview),
+            Err(_) => {}
+        }
         let resp: RawSearch = self
             .http()?
             .get(format!("{BASE}/storesearch/"))
@@ -302,7 +317,8 @@ impl StoreClient {
             .error_for_status()?
             .json()
             .await?;
-        Ok(parse_search_items(resp))
+        let store_total = resp.total;
+        Ok(query::SearchPage { items: parse_search_items(resp), store_total, ..Default::default() })
     }
 
     pub async fn details(&self, id: AppId) -> Result<Details> {
@@ -332,7 +348,7 @@ impl StoreClient {
             _ => Default::default(),
         };
         let controller_support = parse_controller_support(d.controller_support.as_deref(), &d.categories);
-        let steam_deck = self.deck_compat_with_cache(id, max_age).await;
+        let compatibility = self.deck_compat_with_cache(id, max_age).await;
         Ok(Details {
             app_id: id,
             name: d.name,
@@ -365,7 +381,9 @@ impl StoreClient {
             metacritic: d.metacritic.map(|m| m.score),
             recommendations: d.recommendations.map(|r| r.total),
             platforms: d.platforms.map(|p| (p.windows, p.mac, p.linux)).unwrap_or((true, false, false)),
-            steam_deck,
+            steam_deck: SteamDeckCompat::from_category(compatibility.resolved_category),
+            steamos_resolved_category: compatibility.steamos_resolved_category,
+            resolved_items: compatibility.resolved_items,
             controller_support,
             languages: html::text(&d.supported_languages),
             website: d.website.and_then(|w| html::valid_http_url(&w)),
@@ -385,17 +403,17 @@ impl StoreClient {
 
     fn deck_compat_request(&self, id: AppId) -> Result<reqwest::RequestBuilder> {
         Ok(self.http()?.get("https://store.steampowered.com/saleaction/ajaxgetdeckappcompatibilityreport")
-            .query(&[("nAppID", id.to_string()), ("l", self.language.clone())]))
+            .query(&[("nAppID", id.to_string()), ("l", self.language.clone()), ("cc", self.country.clone())]))
     }
 
-    async fn deck_compat_with_cache(&self, id: AppId, max_age: std::time::Duration) -> SteamDeckCompat {
+    async fn deck_compat_with_cache(&self, id: AppId, max_age: std::time::Duration) -> RawDeckResults {
         let Ok(req) = self.deck_compat_request(id) else {
-            return SteamDeckCompat::Unknown;
+            return RawDeckResults::default();
         };
         // cached_json keys by URL: the locale naturally isolates localized reports.
         match self.cached_json::<RawDeckReport>(req, max_age).await {
-            Ok(report) => deck_compat_from_report(&report),
-            Err(_) => SteamDeckCompat::Unknown,
+            Ok(report) => report.into_results(),
+            Err(_) => RawDeckResults::default(),
         }
     }
 }
@@ -427,15 +445,16 @@ fn parse_controller_support(raw: Option<&str>, categories: &[RawDesc]) -> Contro
     if partial { ControllerSupport::Partial } else { ControllerSupport::None }
 }
 
-fn deck_compat_from_report(report: &RawDeckReport) -> SteamDeckCompat {
-    if report.success != 1 {
-        return SteamDeckCompat::Unknown;
+impl RawDeckReport {
+    fn into_results(self) -> RawDeckResults {
+        if self.success == 1 { self.results.unwrap_or_default() } else { RawDeckResults::default() }
     }
-    report
-        .results
-        .as_ref()
-        .map(|r| SteamDeckCompat::from_category(r.resolved_category))
-        .unwrap_or(SteamDeckCompat::Unknown)
+}
+
+// Preserve the existing category-only fixtures alongside the richer report assertions.
+#[cfg(test)]
+fn deck_compat_from_report(report: RawDeckReport) -> SteamDeckCompat {
+    SteamDeckCompat::from_category(report.into_results().resolved_category)
 }
 
 #[derive(Deserialize)]
@@ -446,10 +465,18 @@ struct RawDeckReport {
     results: Option<RawDeckResults>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct RawDeckResults {
     #[serde(default, deserialize_with = "u8_str_or_num")]
     resolved_category: u8,
+    #[serde(default, deserialize_with = "opt_compat_category")]
+    steamos_resolved_category: Option<u8>,
+    #[serde(default, deserialize_with = "null_default")]
+    resolved_items: Vec<serde_json::Value>,
+}
+
+fn opt_compat_category<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<u8>, D::Error> {
+    Ok(opt_u64_str_or_num(d)?.and_then(|n| n.try_into().ok()))
 }
 
 /// System requirements without the leading "Minimum:" / "Recommended:" label
@@ -768,6 +795,8 @@ impl From<RawItem> for Item {
 
 #[derive(Deserialize)]
 struct RawSearch {
+    #[serde(default, deserialize_with = "opt_u64_str_or_num")]
+    total: Option<u64>,
     #[serde(default, deserialize_with = "null_default")]
     items: Vec<RawSearchItem>,
 }
@@ -980,12 +1009,38 @@ mod tests {
             assert_eq!(req.url().host_str(), Some("store.steampowered.com"));
             assert_eq!(req.url().path(), "/saleaction/ajaxgetdeckappcompatibilityreport");
             let q = super::test_request_query(&req);
-            assert_eq!(q.len(), 2);
+            assert_eq!(q.len(), 3);
+            assert_eq!(q["cc"], "cn");
             assert_eq!(q["nAppID"], "440");
             assert_eq!(q["l"], language);
             assert!(urls.insert(req.url().to_string()));
         }
         assert_eq!(urls.len(), 5);
+    }
+
+    #[test]
+    fn distinct_steamos_verdict_and_localized_rows_survive() {
+        let rows = serde_json::json!([{"display_type":2,"loc_token":"#SteamOS_Test","localized_string":"texte","new_field":43}]);
+        let raw = serde_json::json!({"success":1,"results":{"resolved_category":3,"steamos_resolved_category":"1","resolved_items":rows}});
+        let results = serde_json::from_value::<super::RawDeckReport>(raw.clone()).unwrap().into_results();
+        assert_eq!((results.resolved_category, results.steamos_resolved_category), (3, Some(1)));
+        assert_eq!(serde_json::json!(results.resolved_items), rows);
+        for value in [serde_json::json!({"success":true,"results":{"resolved_category":3}}), serde_json::json!({"success":0,"results":raw["results"]})] {
+            let results = serde_json::from_value::<super::RawDeckReport>(value).unwrap().into_results();
+            assert!(results.steamos_resolved_category.is_none() && results.resolved_items.is_empty());
+        }
+    }
+
+    #[test]
+    fn legacy_store_total_is_not_the_truncated_result_length() {
+        for (raw, expected) in [
+            (serde_json::json!({"items":[{"type":"app","id":10}],"total":"23"}), Some(23)),
+            (serde_json::json!({"items":[],"total":0}), Some(0)),
+            (serde_json::json!({"items":[{"type":"app","id":10}]}), None),
+        ] {
+            let search: super::RawSearch = serde_json::from_value(raw).unwrap();
+            assert_eq!(search.total, expected);
+        }
     }
 
     #[test]
@@ -1024,15 +1079,15 @@ mod tests {
 
         let verified: RawDeckReport =
             serde_json::from_str(r#"{"success":1,"results":{"appid":620,"resolved_category":3}}"#).unwrap();
-        assert_eq!(deck_compat_from_report(&verified), SteamDeckCompat::Verified);
+        assert_eq!(deck_compat_from_report(verified), SteamDeckCompat::Verified);
 
         let playable: RawDeckReport =
             serde_json::from_str(r#"{"success":1,"results":{"appid":570,"resolved_category":2}}"#).unwrap();
-        assert_eq!(deck_compat_from_report(&playable), SteamDeckCompat::Playable);
+        assert_eq!(deck_compat_from_report(playable), SteamDeckCompat::Playable);
 
         let failed: RawDeckReport =
             serde_json::from_str(r#"{"success":0,"results":{"appid":570,"resolved_category":3}}"#).unwrap();
-        assert_eq!(deck_compat_from_report(&failed), SteamDeckCompat::Unknown);
+        assert_eq!(deck_compat_from_report(failed), SteamDeckCompat::Unknown);
     }
 
     #[test]
@@ -1163,15 +1218,15 @@ mod tests {
 
         let deck_bool: RawDeckReport =
             serde_json::from_str(r#"{"success":true,"results":{"resolved_category":"3"}}"#).unwrap();
-        assert_eq!(deck_compat_from_report(&deck_bool), SteamDeckCompat::Verified);
+        assert_eq!(deck_compat_from_report(deck_bool), SteamDeckCompat::Verified);
 
         let deck_str: RawDeckReport =
             serde_json::from_str(r#"{"success":"1","results":{"resolved_category":"2"}}"#).unwrap();
-        assert_eq!(deck_compat_from_report(&deck_str), SteamDeckCompat::Playable);
+        assert_eq!(deck_compat_from_report(deck_str), SteamDeckCompat::Playable);
 
         let deck_false: RawDeckReport =
             serde_json::from_str(r#"{"success":false,"results":{"resolved_category":3}}"#).unwrap();
-        assert_eq!(deck_compat_from_report(&deck_false), SteamDeckCompat::Unknown);
+        assert_eq!(deck_compat_from_report(deck_false), SteamDeckCompat::Unknown);
 
         let raw_item: RawItem = serde_json::from_str(
             r#"{

@@ -36,13 +36,15 @@ pub fn request_input(app_id: AppId, language: &str, cursor: &str, filter: Review
         ReviewKind::Positive => 1,
         ReviewKind::Negative => 2,
     };
-    let lang = if filter.all_languages { "all" } else { language };
+    // A review selector is not a display locale. Older callers may pass "all".
+    let display = if language.is_empty() || language == "all" { i18n::language().steam_name() } else { language };
+    let lang = if filter.all_languages || language == "all" { "all" } else { display };
     serde_json::json!({
         "appid": app_id,
         "filter": sort,
         "day_range": day_range,
         "languages": [lang],
-        "display_language": i18n_api_language(lang),
+        "display_language": display,
         // All reviews, also from keys bought elsewhere.
         "review_type": review_type,
         "purchase_type": 1,
@@ -75,11 +77,6 @@ pub async fn load_filtered(app_id: AppId, language: &str, cursor: &str, filter: 
     }
     let v: Value = resp.json().await.map_err(|e| e.to_string())?;
     parse(&v)
-}
-
-/// The summary's language: the reviews' one, English for "all".
-fn i18n_api_language(language: &str) -> &str {
-    if language == "all" { "english" } else { language }
 }
 
 /// The Web API's answer (`{"response": {...}}`). The summary's totals come
@@ -266,13 +263,28 @@ mod tests {
     }
 
     #[test]
+    fn review_selection_does_not_override_display_language() {
+        for language in ["schinese", "english", "russian", "french", "spanish"] {
+            for all_languages in [false, true] {
+                let filter = model::ReviewFilter { all_languages, ..Default::default() };
+                let q = super::request_input(570, language, "*", filter);
+                assert_eq!(q["display_language"], language);
+                assert_eq!(q["languages"][0], if all_languages { "all" } else { language });
+            }
+        }
+        let legacy = super::request_input(570, "all", "*", Default::default());
+        assert_eq!(legacy["languages"][0], "all");
+        assert_eq!(legacy["display_language"], i18n::language().steam_name());
+    }
+
+    #[test]
     fn builds_filtered_query() {
         use model::{ReviewFilter, ReviewKind, ReviewOrder, ReviewWindow};
         let f = ReviewFilter { kind: ReviewKind::Negative, order: ReviewOrder::Helpful, window: ReviewWindow::Week, all_languages: true };
         let q = super::request_input(570, "russian", "*", f);
         assert_eq!((q["filter"].as_i64(), q["day_range"].as_i64(), q["review_type"].as_i64()), (Some(0), Some(7), Some(2)));
         assert_eq!(q["languages"], serde_json::json!(["all"]));
-        assert_eq!(q["display_language"], "english");
+        assert_eq!(q["display_language"], "russian");
 
         let f2 = ReviewFilter { kind: ReviewKind::Positive, order: ReviewOrder::Funny, window: ReviewWindow::Month, all_languages: false };
         let q2 = super::request_input(570, "russian", "*", f2);
