@@ -1595,7 +1595,7 @@ pub(crate) async fn sync_reviewed(
     claim: &Result<crate::offline::Claim, &'static str>,
     automatic: bool,
 ) -> CloudReport {
-    sync_reviewed_inner(
+    let report = sync_reviewed_inner(
         CloudTransport::Live(conn),
         t,
         mode,
@@ -1606,7 +1606,20 @@ pub(crate) async fn sync_reviewed(
         claim,
         automatic,
     )
-    .await
+    .await;
+    finish_live_check(mode, conn.is_closed(), report)
+}
+
+fn finish_live_check(mode: Mode, connection_closed: bool, mut report: CloudReport) -> CloudReport {
+    if mode == Mode::Check && connection_closed && report.errors.is_empty() {
+        // Quota is advisory, but successful listing followed by a dead CM is
+        // not a fresh check. Never rebind an in-flight review to a new session.
+        // A new read-only Check after reconnect gets the new connection/list.
+        report.up_to_date = 0;
+        report.review = None;
+        return ownership::pause(report, "Steam Cloud disconnected during the check. Refresh after reconnecting.");
+    }
+    report
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3772,6 +3785,39 @@ mod cloud_policy {
 
         let _ = std::fs::remove_file(snapshot_path(&t));
         let _ = std::fs::remove_dir_all(&backup_base);
+    }
+
+    #[test]
+    fn s4_3_g01c_06_closed_cm_at_check_publication_requires_a_fresh_read_only_check() {
+        let listed = || CloudReport {
+            app_id: 57,
+            up_to_date: 1,
+            review: Some(std::sync::Arc::new(())),
+            conflicts: vec![CloudConflict { name: "synthetic.sav".into(), ..Default::default() }],
+            ..Default::default()
+        };
+
+        // The list may have succeeded before CM closed during quota or scan.
+        // No prior review handle or "up to date" result survives that closure.
+        let stale = finish_live_check(Mode::Check, Connection::closed().is_closed(), listed());
+        assert_eq!(stale.app_id, 57);
+        assert!(stale.review_changed && stale.review.is_none());
+        assert!(stale.conflicts.is_empty());
+        assert_eq!((stale.up_to_date, stale.downloaded, stale.uploaded), (0, 0, 0));
+        assert_eq!(stale.errors.len(), 1);
+
+        // A new invocation on a live connection publishes only its own report.
+        let fresh = finish_live_check(Mode::Check, false, CloudReport {
+            app_id: 57, up_to_date: 2, ..Default::default()
+        });
+        assert!(fresh.errors.is_empty());
+        assert_eq!((fresh.up_to_date, fresh.downloaded, fresh.uploaded), (2, 0, 0));
+
+        // Preserve an existing error and do not reinterpret an acknowledged write.
+        let mut cancelled = listed();
+        cancelled.errors.push((String::new(), CANCELLED.into()));
+        assert_eq!(finish_live_check(Mode::Check, true, cancelled).errors, [(String::new(), CANCELLED.into())]);
+        assert!(finish_live_check(Mode::Upload, true, listed()).errors.is_empty());
     }
 
     #[test]

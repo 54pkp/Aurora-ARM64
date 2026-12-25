@@ -1385,7 +1385,7 @@ enum LegacyFetchError {
 }
 
 enum LegacyBody {
-    Http(reqwest::Response),
+    Http { response: reqwest::Response, pool: &'static LegacyHttpPool, generation: u64 },
     #[cfg(test)]
     Chunks(std::collections::VecDeque<Result<Vec<u8>, String>>),
 }
@@ -1393,11 +1393,19 @@ enum LegacyBody {
 impl LegacyBody {
     async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
         match self {
-            Self::Http(resp) => resp
+            Self::Http { response, pool, generation } => response
                 .chunk()
                 .await
                 .map(|opt| opt.map(|b| b.to_vec()))
-                .map_err(|e| e.to_string()),
+                .map_err(|err| {
+                    let err = depot::Error::Http(err.without_url());
+                    // Headers may arrive before a proxy cut. Invalidate only
+                    // the generation that failed, not a sibling's new pool.
+                    if err.classify().should_reset_pool() {
+                        pool.reset_if_gen(*generation);
+                    }
+                    err.to_string()
+                }),
             #[cfg(test)]
             Self::Chunks(queue) => match queue.pop_front() {
                 Some(Ok(chunk)) => Ok(Some(chunk)),
@@ -1506,6 +1514,11 @@ where
     let mut last_err = String::from("Workshop item download failed");
 
     for attempt in 0..MAX_LEGACY_ATTEMPTS {
+        if attempt > 0 {
+            // Give a transient proxy cut a bounded recovery window without
+            // increasing the request budget or retrying a permanent error.
+            tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
+        }
         let attempt_num = attempt + 1;
         let can_resume = allow_range
             && !bytes.is_empty()
@@ -1957,7 +1970,7 @@ async fn legacy_item_with_context(
                 content_length,
                 content_range,
                 etag,
-                body: LegacyBody::Http(resp),
+                body: LegacyBody::Http { response: resp, pool: legacy_http_pool(), generation: client_gen },
             })
         }
     })
@@ -4259,6 +4272,72 @@ mod tests {
         assert_eq!(err_407.classify(), depot::ErrorClass::ProxyAuthRequired);
         assert_eq!(err_407.http_status(), Some(407));
         assert_eq!(auth_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn s4_3_l11_08_legacy_body_drop_evicts_failed_pool_before_verified_atomic_resume() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Private loopback fixture only. Production URL validation remains HTTPS-only.
+        static POOL: std::sync::OnceLock<LegacyHttpPool> = std::sync::OnceLock::new();
+        let pool = POOL.get_or_init(LegacyHttpPool::new);
+        let (old_generation, _, _) = pool.client_for_proxy(net::connection::ProxyResolution::Direct);
+        let dir = tempfile::tempdir().unwrap();
+        let item = dir.path().join("item.bin");
+        std::fs::write(&item, b"previous item").unwrap();
+        let before_publish = item.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    assert!(headers.len() < 4096);
+                    headers.push(socket.read_u8().await.unwrap());
+                }
+                let headers = String::from_utf8_lossy(&headers).to_ascii_lowercase();
+                assert_eq!(std::fs::read(&before_publish).unwrap(), b"previous item");
+                if attempt == 0 {
+                    assert!(!headers.contains("\r\nrange:"));
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nETag: \"v2\"\r\nConnection: close\r\n\r\nnew").await.unwrap();
+                } else {
+                    assert!(headers.contains("\r\nrange: bytes=3-\r\n"));
+                    assert!(headers.contains("\r\nif-range: \"v2\"\r\n"));
+                    socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nContent-Range: bytes 3-10/11\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n-payload").await.unwrap();
+                }
+                socket.shutdown().await.unwrap();
+            }
+        });
+
+        let fixture_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = tokio::time::timeout(Duration::from_secs(5), fetch_legacy_with_resume(Some(11), true, |req| {
+            let client = fixture_client.clone();
+            async move {
+                let (generation, _, _) = pool.client_for_proxy(net::connection::ProxyResolution::Direct);
+                let mut request = client.get(format!("http://{addr}/item"));
+                if let Some(offset) = req.range_start {
+                    assert_eq!(generation, old_generation + 1);
+                    assert!(!pool.reset_if_gen(old_generation), "a stale callback must leave the fresh pool intact");
+                    request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+                    request = request.header(reqwest::header::IF_RANGE, req.if_range.unwrap());
+                }
+                let response = request.send().await.unwrap();
+                Ok(LegacyResponse {
+                    status: response.status().as_u16(),
+                    content_length: response.content_length(),
+                    content_range: response.headers().get(reqwest::header::CONTENT_RANGE).map(|h| h.to_str().unwrap().to_string()),
+                    etag: response.headers().get(reqwest::header::ETAG).map(|h| h.to_str().unwrap().to_string()),
+                    body: LegacyBody::Http { response, pool, generation },
+                })
+            }
+        })).await.unwrap().unwrap();
+        server.await.unwrap();
+        assert_eq!(body, b"new-payload");
+        assert_eq!(std::fs::read(&item).unwrap(), b"previous item");
+        let sha = Sha1::digest(&body);
+        assert_eq!(publish_legacy_item_bytes(dir.path(), "item.bin", &body, &sha).unwrap(), 11);
+        assert_eq!(std::fs::read(&item).unwrap(), b"new-payload");
     }
 
     #[tokio::test]

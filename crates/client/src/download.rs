@@ -1150,6 +1150,11 @@ fn cm_transport_error(error: &net::Error) -> Option<depot::Error> {
                     .then(|| depot::Error::Io(ConnectionReset.into()));
             }
             let kind = io_err.kind();
+            // This EOF is from a CM RPC, not from a local manifest/file.
+            // Carry typed transport authority without leaking endpoint details.
+            if kind == UnexpectedEof {
+                return Some(depot::Error::Io(ConnectionReset.into()));
+            }
             if matches!(
                 kind,
                 ConnectionAborted
@@ -2105,6 +2110,7 @@ mod tests {
             net::Error::Timeout,
             net::Error::NoServers,
             net::Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "private-cm-ip")),
+            net::Error::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "private-cm-ip")),
         ] {
             let depot_err = manifest_code_for_download(Err(err), 7, 88).unwrap_err();
             assert!(pause_interrupted_read(&depot_err));
@@ -2112,6 +2118,9 @@ mod tests {
             assert!(failure.is_transient_network());
             assert!(!failure.message.contains("private-cm-ip"));
         }
+
+        // A file EOF is not proof of disconnection; only the CM boundary can promote it.
+        assert!(!Failure::from(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)).is_transient_network());
 
         // Server EResult denials and protocol truncation remain non-transport denials.
         for (err, expected_eresult) in [
