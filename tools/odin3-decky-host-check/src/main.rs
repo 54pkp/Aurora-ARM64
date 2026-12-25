@@ -203,6 +203,7 @@ mod local_bridge {
         Close { id: u64 },
         Decide { allow: bool },
         Remember,
+        UpdateRuntime { runtime: Option<Value>, game: Option<Value> },
     }
 
     pub(crate) enum BridgeOutput {
