@@ -436,11 +436,14 @@ pub(super) fn paint(
         incoming = enter;
         if let Some(mesh) = art_mesh(old, rect, clip, scene.previous_zoom, css, exit) {
             shapes.push(egui::Shape::mesh(mesh));
-            // The JSON probe describes the active mesh only. Record the
-            // previous layer separately and only when its mesh was emitted.
+            // At the first switch sample only the outgoing mesh may exist.
             if crate::bigpicture::paint::qa_paint_enabled() && css.is_finite() && css > 0.0 {
+                let pass = ctx.cumulative_pass_nr();
+                crate::bigpicture::qa_cover::hero_outgoing(
+                    pass, scene.direction, exit.dx_css, exit.scale, exit.alpha,
+                );
                 tracing::info!(
-                    pass = ctx.cumulative_pass_nr(),
+                    pass = pass,
                     layer = "outgoing",
                     direction = scene.direction,
                     slide_css_px = exit.dx_css,
@@ -463,6 +466,7 @@ pub(super) fn paint(
             shapes.push(egui::Shape::mesh(mesh));
             if crate::bigpicture::paint::qa_paint_enabled() && css.is_finite() && css > 0.0 {
                 crate::bigpicture::qa_cover::hero(
+                    ctx.cumulative_pass_nr(),
                     active.app,
                     scene.inactive.as_ref().map(|old| old.app),
                     z,
