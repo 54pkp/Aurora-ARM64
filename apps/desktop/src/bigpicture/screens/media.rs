@@ -5936,7 +5936,7 @@ mod tests {
         let clip_path = dir_path.join("20261217120100_clip.mp4");
         let hidden_clip = dir_path.join(".hidden.mp4");
         std::fs::write(&shot_path, b"fake-png-data").unwrap();
-        std::fs::write(&clip_path, b"fake-mp4-data").unwrap();
+        std::fs::write(&clip_path, synthetic_movie(3)).unwrap();
         std::fs::write(&hidden_clip, b"hidden-mp4-data").unwrap();
 
         let all_album = scan_filtered_with_recordings(&root, 42, 730, false, SortOrder::Name, MediaTab::All, None)
