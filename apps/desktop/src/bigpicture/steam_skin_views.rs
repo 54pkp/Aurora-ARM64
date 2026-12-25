@@ -2,7 +2,7 @@
 //! `egui` painting helpers for:
 //! - Downloads Page (manage-downloads pill, dual-series throughput graph, active hero row, `136×63.5` compact queue sections)
 //! - Friends & Chat Page (collapsible status sections, Steam chat bubbles, privacy redaction)
-//! - Media / Screenshots Gallery (filterable game dropdown pill, 4-col `316.5×176` grid + dual-card list view, focus glow, local-only badge)
+//! - Media / Screenshots Gallery (4-column art-only grid and dual-card list view)
 //! - Global Search (top-bar white search box, centered result-count pills, 7-col `172×80.5` landscape grid)
 
 use egui::{
@@ -65,6 +65,8 @@ pub(crate) const MEDIA_TILE_REF_H_CSS: f32 = 176.0;
 pub(crate) const MEDIA_TILE_ASPECT: f32 = MEDIA_TILE_REF_W_CSS / MEDIA_TILE_REF_H_CSS;
 pub(crate) const MEDIA_GRID_PAD_X_CSS: f32 = 25.5;
 pub(crate) const MEDIA_GRID_GAP_CSS: f32 = 12.0;
+#[cfg(any(test, target_os = "linux"))]
+const MEDIA_GRID_COLUMN_GAP_CSS: f32 = 11.8;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const MEDIA_GRID_TOP_OFFSET_CSS: f32 = 16.0;
 #[cfg(any(test, target_os = "linux"))]
@@ -1784,11 +1786,12 @@ pub(crate) fn layout_media_grid_direct(
     let content_w = (bounds.width() - 2.0 * pad_x).max(0.0);
     let left = bounds.left() + pad_x;
     let grid_top = bounds.top() + MEDIA_GRID_TOP_OFFSET_CSS * s;
-    let col_gap = (MEDIA_GRID_GAP_CSS * s).min(content_w * 0.06);
+    let col_gap = (MEDIA_GRID_COLUMN_GAP_CSS * s).min(content_w * 0.06);
     let row_gap = MEDIA_GRID_GAP_CSS * s;
     let cols = MEDIA_GRID_COLUMNS;
-    let tile_w = ((content_w - (cols - 1) as f32 * col_gap) / cols as f32).max(0.0);
-    let tile_h = (tile_w / MEDIA_TILE_ASPECT).max(0.0);
+    let tile_w = ((content_w - (cols - 1) as f32 * col_gap) / cols as f32)
+        .clamp(0.0, MEDIA_TILE_REF_W_CSS * s);
+    let tile_h = tile_w / MEDIA_TILE_ASPECT;
 
     let mut tiles = Vec::with_capacity(item_count);
     for idx in 0..item_count {
@@ -2197,68 +2200,63 @@ pub(crate) fn paint_media_list_row(
     }
 }
 
-// Reference metrics at a 1920 px content width (`tb1d1.media.grid` 4-col @ 1.42×:
-// `316.5×176 CSS = 449×250 px`, gap `12 CSS = 17 px`). Unlike actual media
-// rows, these bays indicate an in-progress read, not available items.
+// Loading bays are inert and use the exact same grid geometry as real items.
+#[cfg(any(test, target_os = "linux"))]
 const MEDIA_LOADING_ROWS: usize = 3;
-const MEDIA_LOADING_ALPHA: u8 = 68;
+#[cfg(any(test, target_os = "linux"))]
+const MEDIA_GRID_MATTE: Color32 = Color32::from_rgb(0x18, 0x1a, 0x21);
 
-#[derive(Clone, Debug)]
-struct MediaLoadingGrid {
-    clip: Rect,
-    tiles: [Rect; MEDIA_GRID_COLUMNS * MEDIA_LOADING_ROWS],
-    first_focus: Rect,
-    focus_width: f32,
+
+#[cfg(test)]
+// Solid red 4x3 Adobe CMYK JPEG, generated from a flat color (no real media).
+pub(crate) const RE5_TEST_CMYK_JPEG: &[u8] = &[
+    0xff, 0xd8, 0xff, 0xee, 0x00, 0x0e, 0x41, 0x64, 0x6f, 0x62, 0x65, 0x00, 0x64, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x08, 0x06, 0x06, 0x07, 0x06, 0x05, 0x08, 0x07, 0x07,
+    0x07, 0x09, 0x09, 0x08, 0x0a, 0x0c, 0x14, 0x0d, 0x0c, 0x0b, 0x0b, 0x0c, 0x19, 0x12, 0x13, 0x0f,
+    0x14, 0x1d, 0x1a, 0x1f, 0x1e, 0x1d, 0x1a, 0x1c, 0x1c, 0x20, 0x24, 0x2e, 0x27, 0x20, 0x22, 0x2c,
+    0x23, 0x1c, 0x1c, 0x28, 0x37, 0x29, 0x2c, 0x30, 0x31, 0x34, 0x34, 0x34, 0x1f, 0x27, 0x39, 0x3d,
+    0x38, 0x32, 0x3c, 0x2e, 0x33, 0x34, 0x32, 0xff, 0xc0, 0x00, 0x14, 0x08, 0x00, 0x03, 0x00, 0x04,
+    0x04, 0x43, 0x11, 0x00, 0x4d, 0x11, 0x00, 0x59, 0x11, 0x00, 0x4b, 0x11, 0x00, 0xff, 0xc4, 0x00,
+    0x15, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x07, 0x08, 0xff, 0xc4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xda, 0x00, 0x0e, 0x04, 0x43,
+    0x00, 0x4d, 0x00, 0x59, 0x00, 0x4b, 0x00, 0x00, 0x3f, 0x00, 0x7f, 0x4f, 0xe9, 0xfc, 0xfe, 0xff,
+    0xd9,
+];
+
+#[cfg(any(test, target_os = "linux"))]
+fn media_grid_pending_fill(p: &Painter) -> Color32 {
+    let time = p.ctx().input(|i| i.time);
+    let phase = (time * std::f64::consts::TAU / 1.4).sin().max(0.0);
+    let shade = (phase * 5.0).round() as u8;
+    // Also keep queued visible cards serviced if a completion and paint race.
+    p.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+    Color32::from_rgb(0x18 + shade, 0x1a + shade, 0x21 + shade)
 }
 
-fn layout_media_loading_grid(bounds: Rect) -> MediaLoadingGrid {
-    let clip = safe_rect(bounds.min, bounds.size());
-    let unit = clip.width() / 1920.0;
-    let tiles = std::array::from_fn(|index| {
-        let col = index % MEDIA_GRID_COLUMNS;
-        let row = index / MEDIA_GRID_COLUMNS;
-        let x = clip.left() + (36.5 + 466.0 * col as f32) * unit;
-        let y = clip.top() + 267.0 * row as f32 * unit;
-        safe_rect(pos2(x, y), vec2(449.0 * unit, 250.0 * unit))
-    });
-    let first = tiles[0];
-    // Relative to the first bay; the page still owns the sole loading-region
-    // focus. The bottom row and focus frame are clipped to the content area.
-    let first_focus = Rect::from_min_max(
-        first.min + vec2(-9.0 * unit, 7.0 * unit),
-        first.max + vec2(5.0 * unit, 24.0 * unit),
-    );
-    MediaLoadingGrid {
-        clip,
-        tiles,
-        first_focus,
-        focus_width: (3.0 * unit).max(1.0),
-    }
+#[cfg(any(test, target_os = "linux"))]
+fn layout_media_loading_grid(bounds: Rect, scale: f32) -> Vec<MediaTileLayout> {
+    layout_media_grid_direct(bounds, MEDIA_GRID_COLUMNS * MEDIA_LOADING_ROWS, scale)
 }
 
-/// Paint the scoped SteamSkin loading field. The bays never register a focus
-/// ID, accept clicks, supply media names, or request media.
-pub(crate) fn paint_media_loading_grid(p: &Painter, bounds: Rect, focus_region: bool) {
-    let layout = layout_media_loading_grid(bounds);
-    let visible = layout.clip.intersect(p.clip_rect());
+/// Paint the scoped loading field without focusable placeholder cards or false media.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn paint_media_loading_grid(p: &Painter, bounds: Rect, focus_region: bool, scale: f32) {
+    let visible = bounds.intersect(p.clip_rect());
     if !rect_is_finite(visible) || !visible.is_positive() {
         return;
     }
-
     let p = p.with_clip_rect(visible);
-    p.rect_filled(layout.clip, CornerRadius::ZERO, STEAM_BG_DEEP);
-    for tile in layout.tiles {
-        if tile.intersects(visible) {
-            p.rect_filled(tile, CornerRadius::ZERO, Color32::BLACK);
+    let fill = media_grid_pending_fill(&p);
+    p.rect_filled(visible, CornerRadius::ZERO, STEAM_BG_DEEP);
+    let layout = layout_media_loading_grid(bounds, scale);
+    for tile in &layout {
+        if tile.rect.intersects(visible) {
+            p.rect_filled(tile.rect, CornerRadius::ZERO, fill);
         }
     }
-    if focus_region {
-        p.rect_stroke(
-            layout.first_focus,
-            CornerRadius::ZERO,
-            Stroke::new(layout.focus_width, Color32::from_white_alpha(MEDIA_LOADING_ALPHA)),
-            StrokeKind::Inside,
-        );
+    if focus_region && let Some(first) = layout.first() {
+        paint_sharp_focus_frame(&p, first.rect, scale);
     }
 }
 
@@ -2332,105 +2330,59 @@ fn media_texture_is_drawable(rect: Rect, [w, h]: [usize; 2]) -> bool {
     w > 0 && h > 0 && rect.width() > 1.0 && rect.height() > 1.0
 }
 
-/// Paint a 16:9 tile. Slot art without a usable texture uses a black matte.
-/// Keep real item captions, flags and input focus independent of texture delivery, with
-/// the same active
-/// selection highlight (`#1a9fff`), crisp `#ffffff` focus ring, and mandatory
-/// `"仅本地"` local-only badge.
-pub(crate) fn paint_media_tile_with_texture(
+/// The live grid keeps failure distinct from loading; neither may display another
+/// row's pixels, a filename, or a local-only status badge.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy)]
+pub(crate) enum MediaGridPreview {
+    Pending,
+    Unavailable,
+    Texture(egui::TextureId, [usize; 2]),
+}
+
+/// Steam Grid only: sharp 16:9 art, a focus frame on the focused tile, and
+/// recording metadata only for clips. The list and AuroraDefault are separate.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn paint_media_grid_tile(
     p: &Painter,
     tile: &MediaTileLayout,
-    item: &MediaItemView,
-    texture: Option<(egui::TextureId, [usize; 2])>,
-    selected: bool,
+    preview: MediaGridPreview,
+    recording: Option<&str>,
     focused: bool,
     scale: f32,
 ) {
-    if !rect_is_finite(tile.rect) || !tile.rect.is_positive() {
+    if !rect_is_finite(tile.rect) || !tile.rect.is_positive() || !tile.rect.intersects(p.clip_rect()) {
         return;
     }
     let s = clamp_scale(scale);
-    let texture = texture.filter(|(_, size)| media_texture_is_drawable(tile.rect, *size));
-    let rounding: f32 = 0.0;
-    let fill = if texture.is_some() {
-        STEAM_SURFACE
+    let fill = if matches!(preview, MediaGridPreview::Pending) {
+        media_grid_pending_fill(p)
     } else {
-        Color32::BLACK
+        MEDIA_GRID_MATTE
     };
-    let r = CornerRadius::ZERO;
-    p.rect_filled(tile.rect, r, fill);
+    p.rect_filled(tile.rect, CornerRadius::ZERO, fill);
+    let clipped = p.with_clip_rect(tile.rect.intersect(p.clip_rect()));
 
-    if let Some((tex_id, [w, h])) = texture {
+    if let MediaGridPreview::Texture(tex_id, size @ [w, h]) = preview
+        && media_texture_is_drawable(tile.rect, size)
+    {
         let k = (tile.rect.width() / w as f32).min(tile.rect.height() / h as f32);
         let dst = Rect::from_center_size(tile.rect.center(), vec2(w as f32 * k, h as f32 * k));
-        let clipped = p.with_clip_rect(tile.rect.intersect(p.clip_rect()));
         clipped.image(
             tex_id,
             dst,
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
             Color32::WHITE,
         );
     }
-
-    // A focused tile owns exactly one stroke, painted above its artwork.
-    if !focused {
-        let stroke = if selected {
-            Stroke::new((2.0 * s).max(1.5), STEAM_DOWNLOAD_NET_BLUE)
-        } else {
-            Stroke::new(1.0, STEAM_BORDER_SUBTLE)
-        };
-        p.rect_stroke(tile.rect, r, stroke, StrokeKind::Inside);
-    }
-
-    // Bottom caption scrim inside the 16:9 tile.
-    let scrim_h = (34.0 * s).min(tile.rect.height() * 0.45);
-    let scrim_rect = safe_rect(
-        pos2(tile.rect.left(), tile.rect.bottom() - scrim_h),
-        vec2(tile.rect.width(), scrim_h),
-    );
-    p.rect_filled(
-        scrim_rect,
-        CornerRadius {
-            nw: 0,
-            ne: 0,
-            sw: rounding.clamp(0.0, 255.0) as u8,
-            se: rounding.clamp(0.0, 255.0) as u8,
-        },
-        Color32::from_black_alpha(168),
-    );
-
-    if scrim_rect.width() > 8.0 {
-        let caption = if !item.title.is_empty() {
-            item.title.as_str()
-        } else {
-            item.game_name.as_str()
-        };
-        fit_label(p, scrim_rect.shrink2(vec2(10.0 * s, 0.0)), Align2::LEFT_CENTER,
-                  caption, w::font_semibold(13.0 * s), STEAM_TEXT_PRIMARY);
-    }
-
-    // Mandatory local-only badge (`仅本地`).
-    if item.local_only && tile.local_badge_rect.width() > 4.0 && tile.local_badge_rect.height() > 4.0 {
-        let br = paint::radius(tile.local_badge_rect.height() * 0.5);
-        p.rect_filled(tile.local_badge_rect, br, Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 220));
-        p.rect_stroke(
-            tile.local_badge_rect,
-            br,
-            Stroke::new(1.0, STEAM_BORDER_SUBTLE),
-            StrokeKind::Inside,
+    if let Some(duration) = recording {
+        let label = if duration.is_empty() { "REC".to_owned() } else { format!("REC {duration}") };
+        let rect = safe_rect(
+            pos2(tile.rect.left() + 6.0 * s, tile.rect.bottom() - 24.0 * s),
+            vec2((tile.rect.width() - 12.0 * s).max(0.0), 21.0 * s),
         );
-        paint::line(
-            p,
-            tile.local_badge_rect.center(),
-            Align2::CENTER_CENTER,
-            local_only_badge(),
-            w::font_bold(11.0 * s),
-            STEAM_TEXT_PRIMARY,
-            (tile.local_badge_rect.width() - 6.0 * s).max(1.0),
-        );
+        fit_label(&clipped, rect, Align2::LEFT_CENTER, &label, w::font(13.0 * s), STEAM_DOWNLOAD_NET_BLUE);
     }
-
-    // Crisp sharp 0px #ffffff focus frame when focused (zero rounded glow ring).
     if focused {
         paint_sharp_focus_frame(p, tile.rect, s);
     }
@@ -3049,37 +3001,106 @@ mod tests {
 
     #[test]
     fn w43_media_loading_grid_reference_geometry_and_clip() {
-        let bounds = Rect::from_min_max(pos2(0.0, 109.0), pos2(1920.0, 820.0));
-        let loading = layout_media_loading_grid(bounds);
-        assert_eq!(loading.clip, bounds);
-        assert_eq!(loading.tiles.len(), 12);
+        let s = STEAMOS_VIEWS_DPR;
+        let bounds = Rect::from_min_size(pos2(0.0, 40.0 * s), vec2(1353.5 * s, 490.0 * s));
+        let loading = layout_media_loading_grid(bounds, s);
+        let live = layout_media_grid_direct(bounds, loading.len(), s);
+        assert_eq!(loading.len(), 12);
         assert_eq!(MEDIA_GRID_COLUMNS, 4);
-        for (idx, tile) in loading.tiles.iter().enumerate() {
-            assert_eq!(tile.left(), [36.5, 502.5, 968.5, 1434.5][idx % 4]);
-            assert_eq!(tile.top(), [109.0, 376.0, 643.0][idx / 4]);
-            assert_eq!(tile.width(), 449.0);
-            assert_eq!(tile.height(), 250.0);
+        assert_eq!(loading, live);
+        let close = |a: f32, b: f32| assert!((a - b).abs() < 0.001, "{a} != {b}");
+        for (idx, tile) in loading.iter().enumerate() {
+            close(tile.rect.left() / s, 25.5 + 328.3 * (idx % 4) as f32);
+            close(tile.rect.top() / s, 56.0 + 188.0 * (idx / 4) as f32);
+            close(tile.rect.width() / s, 316.5);
+            close(tile.rect.height() / s, 176.0);
         }
-        assert_eq!(loading.tiles[11].intersect(bounds).bottom(), 820.0);
-        assert_eq!(loading.first_focus, Rect::from_min_max(pos2(27.5, 116.0), pos2(490.5, 383.0)));
-        assert_eq!(loading.focus_width, 3.0);
-        assert_eq!(MEDIA_LOADING_ALPHA, 68);
+        assert_eq!(loading[11].rect.intersect(bounds).bottom(), bounds.bottom());
     }
 
     #[test]
     fn w43_media_loading_grid_scales_but_is_clipped_to_its_stage() {
         let bounds = Rect::from_min_size(pos2(25.0, 90.0), vec2(960.0, 340.0));
-        let loading = layout_media_loading_grid(bounds);
-        assert_eq!(loading.tiles[0], Rect::from_min_size(pos2(43.25, 90.0), vec2(224.5, 125.0)));
-        assert_eq!(loading.tiles[1].left() - loading.tiles[0].right(), 8.5);
-        assert_eq!(loading.tiles[4].top() - loading.tiles[0].bottom(), 8.5);
-        assert_eq!(loading.tiles[11].intersect(loading.clip).bottom(), 430.0);
-        assert_eq!(loading.focus_width, 1.5);
+        let s = 0.71;
+        let loading = layout_media_loading_grid(bounds, s);
+        let close = |a: f32, b: f32| assert!((a - b).abs() < 0.001, "{a} != {b}");
+        close(loading[0].rect.left(), 25.0 + 25.5 * s);
+        close(loading[0].rect.top(), 90.0 + 16.0 * s);
+        close(loading[1].rect.left() - loading[0].rect.right(), 11.8 * s);
+        close(loading[4].rect.top() - loading[0].rect.bottom(), 12.0 * s);
+        assert_eq!(loading[11].rect.intersect(bounds).bottom(), bounds.bottom());
 
-        let empty = layout_media_loading_grid(safe_rect(pos2(f32::NAN, 0.0), vec2(0.0, f32::NAN)));
-        assert!(!empty.clip.is_positive());
-        assert!(empty.tiles.iter().all(|tile| !tile.is_positive()));
-        assert!(rect_is_finite(empty.first_focus));
+        let empty = safe_rect(pos2(f32::NAN, 0.0), vec2(0.0, f32::NAN));
+        assert!(!empty.is_positive());
+        assert!(layout_media_loading_grid(empty, s).iter().all(|tile| !tile.rect.is_positive()));
+    }
+
+    #[test]
+    fn re5_media_grid_only_clips_paint_a_caption_and_pending_is_not_black() {
+        let ctx = egui::Context::default();
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 760.0));
+        let tiles = layout_media_grid_direct(bounds, 4, 1.0);
+        let tex = egui::TextureId::User(37);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(0.0), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            paint_media_grid_tile(p, &tiles[0], MediaGridPreview::Pending, None, false, 1.0);
+            paint_media_grid_tile(p, &tiles[1], MediaGridPreview::Unavailable, None, false, 1.0);
+            paint_media_grid_tile(p, &tiles[2], MediaGridPreview::Texture(tex, [384, 216]), None, false, 1.0);
+            paint_media_grid_tile(p, &tiles[3], MediaGridPreview::Texture(tex, [384, 216]), Some("2:59"), true, 1.0);
+        });
+        out.textures_delta.clear();
+        let captions: Vec<_> = out.shapes.iter().filter_map(|sh| match &sh.shape {
+            Shape::Text(t) => Some(t.galley.job.text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(captions, ["REC 2:59"]);
+        let boxes = out.shapes.iter().filter(|s| matches!(&s.shape,
+            Shape::Rect(r) if r.fill == MEDIA_GRID_MATTE && r.stroke.width == 0.0)).count();
+        assert_eq!(boxes, 4);
+        assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+            Shape::Mesh(m) if m.texture_id == tex)).count(), 2);
+    }
+
+    #[test]
+    fn re5_media_loading_field_paints_inert_nondark_bays_and_one_focus_frame() {
+        let ctx = egui::Context::default();
+        let bounds = Rect::from_min_size(pos2(0.0, 40.0), vec2(1353.5, 400.0));
+        let clip = Rect::from_min_max(pos2(0.0, 56.0), pos2(1353.5, 280.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(0.0), ..Default::default() }, |ui| {
+            paint_media_loading_grid(&ui.painter().with_clip_rect(clip), bounds, true, 1.0);
+        });
+        out.textures_delta.clear();
+        assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+            Shape::Rect(r) if r.fill == MEDIA_GRID_MATTE)).count(), 8);
+        assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+            Shape::Rect(r) if r.stroke.width > 0.0 && r.stroke.color == Color32::WHITE)).count(), 1);
+        assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(_))));
+    }
+
+    #[test]
+    fn re5_media_pinned_image_decoder_normalizes_cmyk_rgb_gray_and_rgba() {
+        use std::io::Cursor;
+        let decode = |bytes: &[u8]| image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format().unwrap().decode().unwrap().into_rgba8();
+        let cmyk = decode(RE5_TEST_CMYK_JPEG);
+        let red = cmyk.get_pixel(1, 1).0;
+        assert!(red[0] > 240 && red[1] < 16 && red[2] < 16 && red[3] == 255, "{red:?}");
+        let encode = |im: image::DynamicImage, format: image::ImageFormat| {
+            let mut bytes = Cursor::new(Vec::new());
+            im.write_to(&mut bytes, format).unwrap();
+            bytes.into_inner()
+        };
+        let rgb = image::RgbImage::from_pixel(4, 3, image::Rgb([15, 155, 80]));
+        let rgb = decode(&encode(rgb.into(), image::ImageFormat::Jpeg));
+        let rgb = rgb.get_pixel(1, 1).0;
+        assert!(rgb[0].abs_diff(15) <= 8 && rgb[1].abs_diff(155) <= 8 && rgb[2].abs_diff(80) <= 8);
+        assert_eq!(rgb[3], 255);
+        let gray = image::GrayImage::from_pixel(4, 3, image::Luma([175]));
+        let gray = decode(&encode(gray.into(), image::ImageFormat::Jpeg));
+        assert_eq!(gray.get_pixel(1, 1).0, [175, 175, 175, 255]);
+        let rgba = image::RgbaImage::from_pixel(4, 3, image::Rgba([15, 155, 80, 96]));
+        let rgba = decode(&encode(rgba.into(), image::ImageFormat::Png));
+        assert_eq!(rgba.get_pixel(1, 1).0, [15, 155, 80, 96]);
     }
 
     #[test]

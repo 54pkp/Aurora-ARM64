@@ -1324,6 +1324,8 @@ fn validated_share_copy_path(album: &Album) -> Option<String> {
 // or missing-provenance row must not retarget a later tile to another file.
 struct SteamMediaRow {
     thumb: Option<CardThumbKey>,
+    /// Some("") means a recording whose duration could not be measured.
+    recording_duration: Option<String>,
     index: usize,
     app_id: Option<AppId>,
     modified: SystemTime,
@@ -1407,21 +1409,26 @@ fn build_steam_media_items(
             }
             let modified = album.modified.get(index).copied().unwrap_or(SystemTime::UNIX_EPOCH);
             let app_id = album_entry_app_id(album, index, scope_id);
-            let timestamp = if is_clip_file(&path) {
-                let size = album.sizes.get(index).copied().unwrap_or(0);
-                if size > 0 {
-                    let duration = album.durations.get(index).copied().flatten()
-                        .map(recording::format_duration_secs)
-                        .unwrap_or_else(|| t!("Duration unknown").into());
-                    format!("{duration} · {}", recording::format_size_bytes(size))
-                } else {
-                    t!("Game clips").to_owned()
+            let recording_duration = is_clip_file(&path).then(|| {
+                album.durations.get(index).copied().flatten()
+                    .map(recording::format_duration_secs)
+                    .unwrap_or_default()
+            });
+            let timestamp = match recording_duration.as_deref() {
+                Some(duration) => {
+                    let size = album.sizes.get(index).copied().unwrap_or(0);
+                    if size > 0 {
+                        let duration = if duration.is_empty() { t!("Duration unknown") } else { duration };
+                        format!("{duration} · {}", recording::format_size_bytes(size))
+                    } else {
+                        t!("Game clips").to_owned()
+                    }
                 }
-            } else {
-                String::new()
+                None => String::new(),
             };
             Some(SteamMediaRow {
                 thumb: album.thumb_stamps.get(index).copied().flatten().map(|stamp| CardThumbKey { path, stamp }),
+                recording_duration,
                 index,
                 app_id,
                 modified,
@@ -1720,6 +1727,34 @@ impl CardThumb {
 
 type CardThumbResult = Result<egui::ColorImage, CardThumbError>;
 
+const CARD_THUMB_MAX_SIZE: (u32, u32) = (512, 288);
+
+/// A Steam thumbnail is only a hint for the already verified same-directory original.
+/// Use anchored, no-follow opens for both components. Any missing, stale or invalid
+/// sidecar falls through to a decode of the original already held by the worker.
+fn try_steam_shot_thumbnail(
+    dir: &File,
+    name: &std::ffi::OsStr,
+    original: &std::fs::Metadata,
+) -> Option<egui::ColorImage> {
+    let thumbs = OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(fd(dir).join("thumbnails")).ok()?;
+    let path = fd(&thumbs).join(name);
+    let thumb = OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path).ok()?;
+    let meta = thumb.metadata().ok()?;
+    let expected = stamp(&meta)?;
+    if identity(&meta) == identity(original) || meta.modified().ok()? < original.modified().ok()? {
+        return None;
+    }
+    // The bounded, format-sniffing decoder normalizes JPEG CMYK/RGB/grayscale and
+    // alpha-bearing images to the same RGBA input expected by egui.
+    let image = Screenshots::decode_file(thumb, Some(CARD_THUMB_MAX_SIZE)).ok()?;
+    (std::fs::symlink_metadata(path).ok().and_then(|m| stamp(&m)) == Some(expected)).then_some(image)
+}
+
 fn decode_card_thumb(dir: &File, key: &CardThumbKey) -> CardThumbResult {
     use CardThumbError::{Corrupt, NoPreview, Unreadable};
     let name = key.path.file_name().ok_or(Unreadable)?;
@@ -1739,7 +1774,10 @@ fn decode_card_thumb(dir: &File, key: &CardThumbKey) -> CardThumbResult {
         if resolve_validated_clip_path(parent, name, &meta).is_none() { return Err(Unreadable); }
         image
     } else {
-        Screenshots::decode_file(file, Some((384, 216))).map_err(|_| Corrupt)?
+        match try_steam_shot_thumbnail(dir, name, &meta) {
+            Some(image) => image,
+            None => Screenshots::decode_file(file, Some(CARD_THUMB_MAX_SIZE)).map_err(|_| Corrupt)?,
+        }
     };
     // Never return another item's pixels on disappearance or replacement during decode.
     if std::fs::symlink_metadata(&anchored).ok().and_then(|m| entry_stamp(name, &m)) != Some(key.stamp) {
@@ -1763,7 +1801,12 @@ impl CardThumbCache {
                 Err(oneshot::error::TryRecvError::Closed) => Err(CardThumbError::Unreadable),
             };
             let (key, _) = self.pending.swap_remove(i);
-            let result = result.map(|im| ctx.load_texture("local-media-thumb", im, egui::TextureOptions::LINEAR));
+            let result = result.and_then(|im| {
+                if im.size.contains(&0) {
+                    return Err(CardThumbError::Corrupt);
+                }
+                Ok(ctx.load_texture("local-media-thumb", im, egui::TextureOptions::LINEAR))
+            });
             if self.ready.len() == CARD_THUMB_CAPACITY { self.ready.pop_front(); }
             self.ready.push_back((key, result));
         }
@@ -3679,17 +3722,19 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     }
                     let thumb = tile.rect.intersects(grid_clip)
                         .then(|| bp.media.visible_card_thumb(row, f.app, ui.ctx()));
-                    let tex = thumb.and_then(CardThumb::texture);
-                    steam_skin_views::paint_media_tile_with_texture(
+                    let preview = match thumb {
+                        Some(CardThumb::Ready(tex, size)) => steam_skin_views::MediaGridPreview::Texture(tex, size),
+                        Some(CardThumb::Pending) => steam_skin_views::MediaGridPreview::Pending,
+                        _ => steam_skin_views::MediaGridPreview::Unavailable,
+                    };
+                    steam_skin_views::paint_media_grid_tile(
                         &grid_p,
                         tile,
-                        &row.view,
-                        tex,
-                        abs_idx == active_idx,
+                        preview,
+                        row.recording_duration.as_deref(),
                         tile_hit.focused,
                         scale,
                     );
-                    paint_card_status(&grid_p, tile.rect, thumb, scale);
                     if browse && bp.media.selection_ready(same) && tile_hit.activated && !bp.focus.moved {
                         if abs_idx == active_idx && show_play {
                             tile_play_origin = Some(tile_id);
@@ -3796,8 +3841,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             bp.media.failed,
             bp.media.shot_error,
         );
-        if show_loading_grid {
-            steam_skin_views::paint_media_loading_grid(&p, empty_rect, empty_hit.focused);
+        if show_loading_grid && view_mode == steam_skin_views::MediaViewMode::Grid {
+            steam_skin_views::paint_media_loading_grid(&grid_p, area, empty_hit.focused, scale);
         } else {
             p.rect_filled(empty_rect, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
             p.rect_stroke(
@@ -4420,6 +4465,68 @@ mod tests {
         assert_eq!(cache.get_or_request(new, |_| panic!("retried a corrupt card")),
             CardThumb::Failed(CardThumbError::Corrupt));
         assert_eq!(texture(&mut cache, &keys[1]), second);
+    }
+
+    #[test]
+    fn re5_media_eight_distinct_cards_upload_with_bounded_jobs_and_sidecar_fallback() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = location(tmp.path(), 7, 10).unwrap();
+        let thumbs = dir.join("thumbnails");
+        std::fs::create_dir_all(&thumbs).unwrap();
+        let full = |i: usize| dir.join(format!("{i:02}.png"));
+        let mini = |i: usize| thumbs.join(format!("{i:02}.png"));
+        for i in 0..PAGE_SIZE {
+            let path = full(i);
+            image::RgbaImage::from_pixel(6, 4, image::Rgba([25, 40 + 18 * i as u8, 50, 255]))
+                .save(&path).unwrap();
+        }
+        // A real sidecar is consumed for the first card. A corrupt sidecar, symlink,
+        // stale sidecar, and missing sidecars all use their own full image instead.
+        std::fs::write(mini(0), steam_skin_views::RE5_TEST_CMYK_JPEG).unwrap();
+        std::fs::write(mini(1), b"corrupt sidecar").unwrap();
+        symlink(full(0), mini(2)).unwrap();
+        std::fs::copy(full(0), mini(3)).unwrap();
+        use std::fs::FileTimes;
+        File::options().write(true).open(mini(3)).unwrap()
+            .set_times(FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+            .unwrap();
+        let album = scan_filtered_with_recordings(
+            tmp.path(), 7, 10, false, SortOrder::Name, MediaTab::Screenshots, None,
+        ).unwrap().unwrap();
+        let rows = build_steam_media_items(
+            &album, "Fixture", 10, page_window(0, PAGE_SIZE, PAGE_SIZE), MediaTab::Screenshots,
+        );
+        assert_eq!(rows.len(), PAGE_SIZE);
+        let ctx = egui::Context::default();
+        let mut cache = CardThumbCache::default();
+        for _ in 0..PAGE_SIZE.div_ceil(CARD_THUMB_WORKERS) {
+            let mut jobs = Vec::new();
+            for row in &rows {
+                let key = row.thumb.as_ref().unwrap();
+                cache.get_or_request(key, |tx| jobs.push((row.index, key, tx)));
+            }
+            assert_eq!(jobs.len(), CARD_THUMB_WORKERS);
+            // Complete each pair out of order to exercise key-based upload.
+            for (index, key, tx) in jobs.into_iter().rev() {
+                let image = decode_card_thumb(album.entry_dir(index).unwrap().0, key).unwrap();
+                let px = image.pixels[0];
+                if index == 0 {
+                    assert_eq!(image.size, [4, 3]);
+                    assert!(px.r() > 240 && px.g() < 16 && px.b() < 16, "{px:?}");
+                } else {
+                    assert_eq!(image.size, [6, 4]);
+                    assert_eq!(px, Color32::from_rgb(25, 40 + 18 * index as u8, 50));
+                }
+                tx.send(Ok(image)).unwrap();
+            }
+            cache.poll(&ctx);
+        }
+        let ids: std::collections::HashSet<_> = rows.iter().map(|row| {
+            cache.get_or_request(row.thumb.as_ref().unwrap(), |_| panic!("visible card was dropped"))
+                .texture().unwrap().0
+        }).collect();
+        assert_eq!(ids.len(), PAGE_SIZE);
     }
 
     #[test]
