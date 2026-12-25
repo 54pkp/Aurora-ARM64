@@ -10940,8 +10940,8 @@ fn steam_downloads(
             row.option(Re5DownloadAction::Move(n, n - 1), t!("Move up"));
         }
         if n + 1 < queue.len() { row.option(Re5DownloadAction::Move(n, n + 1), t!("Move down")); }
-        row.option(Re5DownloadAction::Details(id), t!("Game details"));
-        row.option(Re5DownloadAction::Stop(id, true, false), t!("Remove"));
+        row.option(Re5DownloadAction::Details(id), &i18n::steam_loc_or("#Generic_ViewInLibrary", t!("Game details")));
+        row.option(Re5DownloadAction::Stop(id, true, false), &i18n::steam_loc_or("#Downloads_RemoveFromQueue_Tooltip", t!("Remove")));
         upcoming.push(row);
     }
     for d in active.iter().filter(|d| active_download.is_none_or(|job| job.app_id != d.app_id) && !queue.contains(&d.app_id)) {
@@ -10954,15 +10954,15 @@ fn steam_downloads(
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let worker_key = Id::unique(("bp-re5-dl-worker", owner, id, d.paused, d.verifying()));
         let mut row = Re5DownloadRow::new(worker_key, Some(id), re5_download_title(f, id), meta);
-        row.option(Re5DownloadAction::Details(id), t!("Game details"));
+        row.option(Re5DownloadAction::Details(id), &i18n::steam_loc_or("#Generic_ViewInLibrary", t!("Game details")));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let controls = crate::builtin::downloads::held_ui::active_controls(d, f.app.state.held.worker());
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let controls = !matches!(d.phase, model::DownloadPhase::Queued | model::DownloadPhase::Finishing);
         if controls {
-            if d.paused && !d.verifying() { row.option(Re5DownloadAction::Resume(id), t!("Resume")); }
+            if d.paused && !d.verifying() { row.option(Re5DownloadAction::Resume(id), &i18n::steam_loc_or("#Downloads_Resume_Tooltip", t!("Resume"))); }
             // Keep cancellation secondary, preserving ARM64 validate/confirm.
-            row.option(Re5DownloadAction::Stop(id, false, d.verifying()), t!("Cancel"));
+            row.option(Re5DownloadAction::Stop(id, false, d.verifying()), &i18n::steam_loc_or("#Button_Cancel", t!("Cancel")));
         }
         upcoming.push(row);
     }
@@ -11005,8 +11005,8 @@ fn steam_downloads(
         let mut row = Re5DownloadRow::new(update_view.with((*id, path)), Some(*id), name,
             re5_download_update_status(f, *size, *required));
         row.glyph = icons::DOWNLOAD;
-        row.primary = Some((Re5DownloadAction::Update(i), t!("Update").to_string()));
-        row.option(Re5DownloadAction::Details(*id), t!("Game details"));
+        row.primary = Some((Re5DownloadAction::Update(i), i18n::steam_loc_or("#Button_Update", t!("Update"))));
+        row.option(Re5DownloadAction::Details(*id), &i18n::steam_loc_or("#Generic_ViewInLibrary", t!("Game details")));
         if updates.len() > 1 { row.option(Re5DownloadAction::UpdateAll, t!("Update all")); }
         if f.app.prefs.auto_updates {
             scheduled.push(row);
@@ -11018,18 +11018,18 @@ fn steam_downloads(
         let id = d.app_id;
         let failed = d.phase == model::DownloadPhase::Failed || d.error.is_some();
         let canceled = failed && is_cancelled_download_msg(d.error.as_deref());
-        let status = if canceled { t!("Download canceled.") } else if failed { t!("Failed") } else { t!("Completed") };
+        let status = if canceled { t!("Download canceled.").to_owned() } else if failed { i18n::steam_loc_or("#DisplayStatus_DownloadFailed", t!("Failed")) } else { i18n::steam_loc_or("#Downloads_Section_Completed", t!("Completed")) };
         let size = if d.downloaded > 0 { ui::bytes(d.downloaded) } else { String::new() };
-        let meta = ssv::format_download_meta(&[status, &size]);
+        let meta = ssv::format_download_meta(&[&status, &size]);
         let mut row = Re5DownloadRow::new(Id::unique(("bp-re5-dl-result", owner, id)), Some(id), re5_download_title(f, id), meta);
         row.when = re5_download_completion_time(&f.app.local.games, d);
         row.glyph = if failed { icons::X } else { icons::CHECK };
         let manage = failed && !canceled && f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)).is_some_and(|a| !a.is_dlc())
             && !is_soundtrack_app(&f.app.state, &f.app.local, id);
-        if manage { row.option(Re5DownloadAction::Manage(id), t!("Manage")); }
-        row.option(Re5DownloadAction::Details(id), t!("Game details"));
-        row.primary = Some(if manage { (Re5DownloadAction::Manage(id), t!("Manage").to_owned()) }
-            else { (Re5DownloadAction::Details(id), t!("Game details").to_owned()) });
+        if manage { row.option(Re5DownloadAction::Manage(id), &i18n::steam_loc_or("#GameAction_Manage", t!("Manage"))); }
+        row.option(Re5DownloadAction::Details(id), &i18n::steam_loc_or("#Generic_ViewInLibrary", t!("Game details")));
+        row.primary = Some(if manage { (Re5DownloadAction::Manage(id), i18n::steam_loc_or("#GameAction_Manage", t!("Manage"))) }
+            else { (Re5DownloadAction::Details(id), i18n::steam_loc_or("#Generic_ViewInLibrary", t!("Game details"))) });
         // Failed/canceled jobs are not completed downloads. Their recovery
         // actions remain accessible, but never count as successful transfers.
         if failed { unscheduled.push(row); } else { history.push(row); }
@@ -11152,6 +11152,25 @@ fn steam_downloads(
 #[cfg(test)]
 mod re5_download_tests {
     use super::*;
+
+    #[test]
+    fn re5_downloads_row_action_tokens_resolve_without_raw_hash_tokens() {
+        for lang in i18n::Lang::ALL {
+            for (token, fallback) in [
+                ("#Generic_ViewInLibrary", "Game details"),
+                ("#Downloads_RemoveFromQueue_Tooltip", "Remove"),
+                ("#Downloads_Resume_Tooltip", "Resume"),
+                ("#Button_Cancel", "Cancel"),
+                ("#Button_Update", "Update"),
+                ("#DisplayStatus_DownloadFailed", "Failed"),
+                ("#Downloads_Section_Completed", "Completed"),
+                ("#GameAction_Manage", "Manage"),
+            ] {
+                let label = i18n::steam_loc_for_lang(lang, token, fallback);
+                assert!(!label.is_empty() && !label.starts_with('#'));
+            }
+        }
+    }
 
     #[test]
     fn re5_download_row_matches_reference_columns_and_stride() {

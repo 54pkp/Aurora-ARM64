@@ -1322,7 +1322,10 @@ fn validated_share_copy_path(album: &Album) -> Option<String> {
 
 // Keep the source index paired with the presentation. Filtering an unsupported
 // or missing-provenance row must not retarget a later tile to another file.
+#[derive(Clone)]
 struct SteamMediaRow {
+    // Cloud records are never routed through a local album index or file action.
+    cloud: Option<CloudShot>,
     thumb: Option<CardThumbKey>,
     /// Some("") means a recording whose duration could not be measured.
     recording_duration: Option<String>,
@@ -1330,6 +1333,131 @@ struct SteamMediaRow {
     app_id: Option<AppId>,
     modified: SystemTime,
     view: MediaItemView,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CloudShot {
+    key: String,
+    owner: u64,
+    file_id: u64,
+    app_id: AppId,
+    title: String,
+    raw_title: String,
+    preview: Option<String>,
+    full: Option<String>,
+    created: u64,
+    size: u64,
+}
+
+fn cloud_image_url(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let url = reqwest::Url::parse(raw).ok()?;
+    let host = url.host_str()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some()
+        || url.port_or_known_default() != Some(443)
+        || !(host == "images.steamusercontent.com"
+            || host == "steamuserimages-a.akamaihd.net"
+            || host == "steamusercontent-a.akamaihd.net")
+    {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+impl CloudShot {
+    fn from_entry(key: &str, owner: u64, scope: AppId, item: &client::hub::FileEntry) -> Option<Self> {
+        if owner as u32 == 0 || item.creator != owner || item.id == 0 || item.app_id == 0
+            || (scope != 0 && scope != item.app_id) {
+            return None;
+        }
+        Some(Self {
+            key: key.to_owned(), owner, file_id: item.id, app_id: item.app_id,
+            title: sanitize_filename(std::ffi::OsStr::new(&item.title)),
+            raw_title: item.title.clone(),
+            preview: cloud_image_url(item.preview.as_deref()),
+            full: cloud_image_url(item.image.as_deref()),
+            created: item.created, size: item.size,
+        })
+    }
+
+    fn focus_id(&self) -> Id {
+        Id::unique(("media-cloud-tile", self.owner, self.key.as_str(), self.app_id, self.file_id))
+    }
+
+    fn open_url(&self) -> Option<&str> {
+        self.full.as_deref().or(self.preview.as_deref())
+    }
+
+    fn thumb_url(&self) -> Option<&str> {
+        self.preview.as_deref().or(self.full.as_deref())
+    }
+}
+
+impl SteamMediaRow {
+    fn focus_id(&self) -> Id {
+        self.cloud.as_ref().map_or_else(|| steam_tile_id(self.index), CloudShot::focus_id)
+    }
+}
+
+// No PublishedFile ID is present in Album. Match only a single exact same-app,
+// same-basename, same-size, same-second screenshot pair; a title/size/time alone,
+// ambiguous duplicates, and clips are NOT sufficient to hide a distinct record.
+fn exact_local_cloud_candidate(album: &Album, scope: AppId, shot: &CloudShot, i: usize) -> bool {
+    shot.size != 0 && shot.created != 0
+        && album_entry_app_id(album, i, scope) == Some(shot.app_id)
+        && !shot.raw_title.is_empty()
+        && album.names.get(i).and_then(|n| n.to_str()) == Some(shot.raw_title.as_str())
+        && album.sizes.get(i).copied() == Some(shot.size)
+        && album.modified.get(i).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs()) == Some(shot.created)
+        && album.names.get(i).is_some_and(|name| matches_media_tab(Path::new(name), MediaTab::Screenshots))
+}
+
+fn merged_cloud_shots(key: &str, owner: u64, scope: AppId, album: Option<&Album>,
+    items: &[client::hub::FileEntry], sort: SortOrder) -> (Vec<CloudShot>, std::collections::HashSet<usize>) {
+    let mut matched_local = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut shots: Vec<_> = items.iter()
+        .filter_map(|item| CloudShot::from_entry(key, owner, scope, item))
+        .filter(|shot| seen.insert((shot.app_id, shot.file_id)))
+        .collect();
+    if let Some(album) = album {
+        let paired: Vec<_> = shots.iter().map(|shot| {
+            let mut matches = (0..album.names.len()).filter(|&i| exact_local_cloud_candidate(album, scope, shot, i));
+            let first = matches.next();
+            first.filter(|_| matches.next().is_none())
+        }).collect();
+        // Do not collapse two different published IDs onto one local file.
+        let mut claims = std::collections::HashMap::new();
+        for i in paired.iter().flatten() { *claims.entry(*i).or_insert(0usize) += 1; }
+        let mut at = 0;
+        shots.retain(|_| {
+            let pair = paired[at]; at += 1;
+            if let Some(i) = pair.filter(|i| claims.get(i) == Some(&1)) {
+                matched_local.insert(i);
+                false
+            } else { true }
+        });
+    }
+    shots.sort_by(|a, b| {
+        let tie = || a.file_id.cmp(&b.file_id);
+        match sort {
+            SortOrder::Newest => b.created.cmp(&a.created).then_with(tie),
+            SortOrder::Oldest => a.created.cmp(&b.created).then_with(tie),
+            SortOrder::Name => a.title.to_lowercase().cmp(&b.title.to_lowercase()).then_with(tie),
+        }
+    });
+    (shots, matched_local)
+}
+
+fn cloud_texture(ctx: &egui::Context, url: Option<&str>) -> CardThumb {
+    let Some(url) = url else { return CardThumb::Failed(CardThumbError::NoPreview); };
+    match ctx.try_load_texture(url, egui::TextureOptions::LINEAR, egui::load::SizeHint::default()) {
+        Ok(egui::load::TexturePoll::Ready { texture }) => CardThumb::Ready(
+            texture.id, [texture.size.x as usize, texture.size.y as usize]),
+        Ok(egui::load::TexturePoll::Pending { .. }) => CardThumb::Pending,
+        Err(_) => CardThumb::Failed(CardThumbError::NoPreview),
+    }
 }
 
 fn album_entry_app_id(album: &Album, index: usize, scope_id: AppId) -> Option<AppId> {
@@ -1427,6 +1555,7 @@ fn build_steam_media_items(
                 None => String::new(),
             };
             Some(SteamMediaRow {
+                cloud: None,
                 thumb: album.thumb_stamps.get(index).copied().flatten().map(|stamp| CardThumbKey { path, stamp }),
                 recording_duration,
                 index,
@@ -1902,6 +2031,7 @@ pub(in crate::bigpicture) struct Gallery {
     pending_clip_op: Option<oneshot::Receiver<Result<TrimCompletion, &'static str>>>,
     pending_playback: Option<PendingPlayback>,
     cloud_asked: Option<String>,
+    cloud_fullscreen: Option<CloudShot>,
     pub(in crate::bigpicture) step: i8,
 }
 
@@ -2119,8 +2249,41 @@ impl Gallery {
             && self.matches(app.state.steam_id, id, &app.local.steam_root)
     }
 
+    fn cloud_request_key(&self, app: &SteamApp, id: AppId, same: bool) -> Option<(String, client::hub::UserFilter, String)> {
+        if !(same && !self.shared && !app.demo && app.state.online() && app.state.steam_id as u32 != 0
+            && matches!(self.tab, MediaTab::All | MediaTab::Screenshots)) {
+            return None;
+        }
+        let filter = client::hub::UserFilter { app_id: id, ..Default::default() };
+        let lang = i18n::language().steam_name().to_owned();
+        let key = client::hub::localized_user_files_key(app.state.steam_id,
+            client::hub::FileKind::Screenshots, filter, 1, &lang);
+        Some((key, filter, lang))
+    }
+
+    fn open_cloud_fullscreen(&mut self, focus: &mut super::super::focus::Focus, shot: &CloudShot) -> bool {
+        if shot.open_url().is_none() { return false; }
+        self.open_fullscreen(focus, shot.focus_id());
+        self.cloud_fullscreen = Some(shot.clone());
+        self.step = 0;
+        self.page_step = 0;
+        self.select_index = None;
+        true
+    }
+
+    fn cloud_viewer_current(&self, app: &SteamApp, id: AppId, same: bool) -> bool {
+        let Some(shot) = &self.cloud_fullscreen else { return false; };
+        let Some((key, _, _)) = self.cloud_request_key(app, id, same) else { return false; };
+        if key != shot.key { return false; }
+        app.state.hub.files.get(&key).and_then(|r| r.as_ref().ok())
+            .is_some_and(|page| page.items.iter().any(|item| {
+                CloudShot::from_entry(&key, app.state.steam_id, id, item).as_ref() == Some(shot)
+            }))
+    }
+
     fn open_fullscreen(&mut self, focus: &mut super::super::focus::Focus, origin: Id) {
         self.fullscreen = true;
+        self.cloud_fullscreen = None;
         self.focus_before_fullscreen = Some(origin);
         self.pending_focus = Some(fullscreen_close_id());
         restore_focus(focus, fullscreen_close_id());
@@ -2128,6 +2291,7 @@ impl Gallery {
 
     fn close_fullscreen(&mut self, focus: &mut super::super::focus::Focus) {
         self.fullscreen = false;
+        self.cloud_fullscreen = None;
         let target = self.focus_before_fullscreen.take().unwrap_or_else(shot_focus_id);
         self.pending_focus = Some(target);
         restore_focus(focus, target);
@@ -2183,6 +2347,7 @@ impl Gallery {
         }
         if self.fullscreen {
             self.fullscreen = false;
+            self.cloud_fullscreen = None;
             self.step = 0;
             self.page_step = 0;
             self.select_index = None;
@@ -2218,6 +2383,7 @@ impl Gallery {
     /// Only the actual single-image viewer owns horizontal page turns. All other
     /// rows, including Steam tiles and tabs, are left to the normal focus graph.
     pub(in crate::bigpicture) fn step_carousel(&mut self, delta: i8, focused: Option<Id>, steam: bool) -> bool {
+        if self.cloud_fullscreen.is_some() { return delta != 0; }
         let count = self.album.as_ref().map_or(0, |album| album.names.len());
         if !carousel_owns_arrow(delta, count, self.media_modal_open(), self.fullscreen,
                                 steam, focused == Some(shot_focus_id())) {
@@ -2371,6 +2537,7 @@ impl Gallery {
             || self.trim.is_some()
             || self.steam_overlay.is_some();
         self.fullscreen = false;
+        self.cloud_fullscreen = None;
         self.filter_dropdown_open = false;
         self.steam_overlay = None;
         self.focus_before_overlay = None;
@@ -2453,6 +2620,7 @@ impl Gallery {
             self.confirm = None;
             self.trim = None;
             self.fullscreen = false;
+            self.cloud_fullscreen = None;
             self.texture = None;
             self.shot_error = None;
             tab_changed = true;
@@ -3054,7 +3222,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
 
     // Full-screen preview mode: Left/Right still step screenshots; closing restores focus cleanly.
     if bp.media.fullscreen {
-        if same && bp.media.pending.is_none() && bp.media.texture.is_none() {
+        let cloud = bp.media.cloud_fullscreen.clone();
+        if cloud.is_some() && (!steam_skin || !bp.media.cloud_viewer_current(f.app, id, same))
+            || cloud.is_none() && same && bp.media.pending.is_none() && bp.media.texture.is_none()
+        {
             bp.media.close_fullscreen(&mut bp.focus);
             ui.ctx().request_repaint();
         } else {
@@ -3071,14 +3242,30 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 bp.media.close_fullscreen(&mut bp.focus);
                 ui.ctx().request_repaint();
             } else {
-                if same && f.lt { bp.media.page_step = -1; }
-                if same && f.rt { bp.media.page_step = 1; }
-                bp.media.update(f.app, ui.ctx(), id, false, false, None);
+                if cloud.is_none() {
+                    if same && f.lt { bp.media.page_step = -1; }
+                    if same && f.rt { bp.media.page_step = 1; }
+                    bp.media.update(f.app, ui.ctx(), id, false, false, None);
+                }
                 let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
                 if steam_skin {
                     p.rect_filled(area, egui::CornerRadius::ZERO, steam_skin_views::STEAM_BG_DEEP);
                 }
-                if let Some(tex) = &bp.media.texture {
+                if let Some(shot) = &cloud {
+                    match cloud_texture(ui.ctx(), shot.open_url()) {
+                        CardThumb::Ready(tex, size) => {
+                            let [w, h] = fit(size, stage.width(), stage.height() - 32.0 * s);
+                            let dst = Rect::from_center_size(stage.center(), vec2(w, h));
+                            p.image(tex, dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                        }
+                        CardThumb::Pending => {
+                            paint::line(&p, stage.center(), Align2::CENTER_CENTER, t!("Loading…"), w::font(22.0 * s), steam_skin_views::STEAM_TEXT_SECONDARY, stage.width());
+                        }
+                        _ => {
+                            paint::line(&p, stage.center(), Align2::CENTER_CENTER, t!("Preview unavailable"), w::font(22.0 * s), steam_skin_views::STEAM_TEXT_SECONDARY, stage.width());
+                        }
+                    }
+                } else if let Some(tex) = &bp.media.texture {
                     let [w, h] = fit(tex.size(), stage.width(), stage.height() - 32.0 * s);
                     let dst = Rect::from_center_size(stage.center(), vec2(w, h));
                     p.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
@@ -3086,7 +3273,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                     let load_col = if steam_skin { steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
                     paint::line(&p, stage.center(), Align2::CENTER_CENTER, t!("Loading…"), w::font(22.0 * s), load_col, stage.width());
                 }
-                if let Some(a) = bp.media.album.as_ref().filter(|a| a.at < a.names.len()) {
+                if let Some(shot) = &cloud {
+                    paint::line(&p, pos2(stage.center().x, stage.top() + 14.0 * s), Align2::CENTER_CENTER,
+                        &shot.title, w::font(18.0 * s), steam_skin_views::STEAM_TEXT_SECONDARY, stage.width());
+                } else if let Some(a) = bp.media.album.as_ref().filter(|a| a.at < a.names.len()) {
                     let caption = cached_media_caption(ui, "sp-media-fullscreen-caption",
                         Id::unique(("fullscreen", a.at, a.names.len(), a.label.as_str())), || format!("{} / {} · {}", a.at + 1, a.names.len(), a.label));
                     let cap_col = if steam_skin { steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
@@ -3094,6 +3284,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 }
                 if steam_skin {
                     use super::super::steam_skin::SpPalette;
+                    if cloud.is_none() {
                     let badge_w = 66.0 * s;
                     let badge_h = 24.0 * s;
                     let badge_rect = Rect::from_min_size(pos2(stage.right() - badge_w - 8.0 * s, stage.top() + 4.0 * s), vec2(badge_w, badge_h));
@@ -3101,6 +3292,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                     p.rect_filled(badge_rect, br, SpPalette::GREYNEUTRAL_6);
                     p.rect_stroke(badge_rect, br, egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8), egui::StrokeKind::Inside);
                     paint::line(&p, badge_rect.center(), Align2::CENTER_CENTER, LOCAL_ONLY_BADGE_TEXT, w::font_bold(11.5 * s), SpPalette::HIGH_EMPHASIS, badge_w - 8.0 * s);
+                    }
                     let r = paint::radius(2.0 * s);
                     let (fill, ink) = if close_hit.focused {
                         bp.focus.hide_ring();
@@ -3513,7 +3705,38 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         .map_or(0, |a| a.at.min(a.names.len().saturating_sub(1)));
     let win = page_window(active_idx, total_shots, PAGE_SIZE);
     let page = bp.media.page_paint(same, id, &game_title, win, total_shots);
-    let page_items = &page.rows;
+    let cloud_key = bp.media.cloud_request_key(f.app, id, same).map(|(key, filter, lang)| {
+        if !f.app.state.hub.files.contains_key(&key)
+            && bp.media.cloud_asked.as_deref() != Some(key.as_str())
+        {
+            bp.media.cloud_asked = Some(key.clone());
+            f.app.client.send(Command::Hub(client::hub::Request::UserFiles {
+                steam_id: f.app.state.steam_id,
+                kind: client::hub::FileKind::Screenshots,
+                filter,
+                page: 1,
+                language: lang,
+            }));
+        }
+        key
+    });
+    let mut page_items = page.rows.clone();
+    let (cloud_rows, _matched_local) = cloud_key.as_deref()
+        .and_then(|key| f.app.state.hub.files.get(key).and_then(|r| r.as_ref().ok()).map(|page| {
+            merged_cloud_shots(key, f.app.state.steam_id, id, bp.media.album.as_ref().filter(|_| same),
+                &page.items, bp.media.sort)
+        })).unwrap_or_default();
+    for shot in cloud_rows {
+        let modified = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(shot.created))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let view = MediaItemView { title: shot.title.clone(), game_name: resolve_game_name(shot.app_id),
+            timestamp: String::new(), local_only: false };
+        page_items.push(SteamMediaRow { app_id: Some(shot.app_id), modified, view,
+            cloud: Some(shot), thumb: None, recording_duration: None, index: 0 });
+    }
+    let page_items = page_items.as_slice();
+    let has_focused_cloud = page_items.iter().any(|row| row.cloud.is_some()
+        && bp.focus.current == Some(row.focus_id()));
 
     let pad_x = (steam_skin_views::MEDIA_GRID_PAD_X_CSS * scale).min(area.width() * 0.12);
     let view_mode = bp.media.view_mode;
@@ -3613,7 +3836,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         let focused_pos = page_items
             .iter()
             .enumerate()
-            .find(|(_, row)| bp.focus.current == Some(steam_tile_id(row.index)))
+            .find(|(_, row)| bp.focus.current == Some(row.focus_id()))
             .map(|(i, _)| i);
         let wheel = ui.input(|i| {
             if i.pointer.hover_pos().is_some_and(|pt| grid_clip.contains(pt)) {
@@ -3630,7 +3853,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         let reveal_pos = if allow_scroll && !bp.focus.by_pointer && (bp.focus.moved || page_changed) {
             focused_pos.or_else(|| {
                 if page_changed {
-                    page_items.iter().position(|row| row.index == active_idx)
+                    page_items.iter().position(|row| row.cloud.is_none() && row.index == active_idx)
                 } else {
                     None
                 }
@@ -3689,36 +3912,6 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     }
 
     if same && !page_items.is_empty() { bp.media.card_thumbs.poll(ui.ctx()); }
-    let cloud_key = if !f.app.demo
-        && f.app.state.online()
-        && f.app.state.steam_id != 0
-        && matches!(bp.media.tab, MediaTab::All | MediaTab::Screenshots)
-    {
-        let filter = client::hub::UserFilter { app_id: id, ..Default::default() };
-        let lang = i18n::language().steam_name().to_owned();
-        let key = client::hub::localized_user_files_key(
-            f.app.state.steam_id,
-            client::hub::FileKind::Screenshots,
-            filter,
-            1,
-            &lang,
-        );
-        if !f.app.state.hub.files.contains_key(&key)
-            && bp.media.cloud_asked.as_deref() != Some(key.as_str())
-        {
-            bp.media.cloud_asked = Some(key.clone());
-            f.app.client.send(Command::Hub(client::hub::Request::UserFiles {
-                steam_id: f.app.state.steam_id,
-                kind: client::hub::FileKind::Screenshots,
-                filter,
-                page: 1,
-                language: lang,
-            }));
-        }
-        Some(key)
-    } else {
-        None
-    };
     let mut tile_play_origin: Option<Id> = None;
     let mut open_options_for_tile: Option<usize> = None;
     if !page_items.is_empty() {
@@ -3726,8 +3919,9 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             steam_skin_views::MediaViewMode::Grid => {
                 for (tile, row) in grid_tiles.iter().zip(page_items) {
                     let abs_idx = row.index;
-                    let tile_id = steam_tile_id(abs_idx);
-                    if browse && abs_idx == active_idx {
+                    let tile_id = row.focus_id();
+                    if browse && (row.cloud.is_none() && abs_idx == active_idx
+                        || page.rows.is_empty() && page_items.first().is_some_and(|first| first.focus_id() == tile_id)) {
                         bp.preferred = Some(tile_id);
                     }
                     let tile_hit = shelf_hit(browse, || {
@@ -3736,7 +3930,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     if tile_hit.focused {
                         bp.focus.hide_ring();
                     }
-                    if browse
+                    if browse && row.cloud.is_none()
                         && tile_hit
                             .response
                             .as_ref()
@@ -3745,7 +3939,9 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                         open_options_for_tile = Some(abs_idx);
                     }
                     let thumb = tile.rect.intersects(grid_clip)
-                        .then(|| bp.media.visible_card_thumb(row, f.app, ui.ctx()));
+                        .then(|| row.cloud.as_ref().map_or_else(
+                                || bp.media.visible_card_thumb(row, f.app, ui.ctx()),
+                                |shot| cloud_texture(ui.ctx(), shot.thumb_url())));
                     let preview = match thumb {
                         Some(CardThumb::Ready(tex, size)) => steam_skin_views::MediaGridPreview::Texture(tex, size),
                         Some(CardThumb::Pending) => steam_skin_views::MediaGridPreview::Pending,
@@ -3759,7 +3955,15 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                         tile_hit.focused,
                         scale,
                     );
-                    if browse && bp.media.selection_ready(same) && tile_hit.activated && !bp.focus.moved {
+                    if browse && tile_hit.activated && !bp.focus.moved {
+                        if let Some(shot) = &row.cloud {
+                            if same && bp.media.open_cloud_fullscreen(&mut bp.focus, shot) {
+                                ui.ctx().request_repaint();
+                                return f.view.height();
+                            }
+                            continue;
+                        }
+                        if !bp.media.selection_ready(same) { continue; }
                         if abs_idx == active_idx && show_play {
                             tile_play_origin = Some(tile_id);
                         } else if abs_idx == active_idx && has_decoded {
@@ -3799,8 +4003,9 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                         MediaListEntry::Item { row_idx, layout } => {
                             let row = &page_items[*row_idx];
                             let abs_idx = row.index;
-                            let tile_id = steam_tile_id(abs_idx);
-                            if browse && abs_idx == active_idx {
+                            let tile_id = row.focus_id();
+                            if browse && (row.cloud.is_none() && abs_idx == active_idx
+                                || page.rows.is_empty() && page_items.first().is_some_and(|first| first.focus_id() == tile_id)) {
                                 bp.preferred = Some(tile_id);
                             }
                             let tile_hit = shelf_hit(browse, || {
@@ -3809,7 +4014,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                             if tile_hit.focused {
                                 bp.focus.hide_ring();
                             }
-                            if browse
+                            if browse && row.cloud.is_none()
                                 && tile_hit
                                     .response
                                     .as_ref()
@@ -3818,23 +4023,29 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                                 open_options_for_tile = Some(abs_idx);
                             }
                             let thumb = layout.thumb_rect.intersects(grid_clip)
-                                .then(|| bp.media.visible_card_thumb(row, f.app, ui.ctx()));
+                                .then(|| row.cloud.as_ref().map_or_else(
+                                || bp.media.visible_card_thumb(row, f.app, ui.ctx()),
+                                |shot| cloud_texture(ui.ctx(), shot.thumb_url())));
                             let tex = thumb.and_then(CardThumb::texture);
                             steam_skin_views::paint_media_list_row(
                                 &grid_p,
                                 layout,
                                 &row.view,
                                 tex,
-                                abs_idx == active_idx,
+                                row.cloud.is_none() && abs_idx == active_idx,
                                 tile_hit.focused,
                                 scale,
                             );
                             paint_card_status(&grid_p, layout.thumb_rect, thumb, scale);
-                            if browse
-                                && bp.media.selection_ready(same)
-                                && tile_hit.activated
-                                && !bp.focus.moved
-                            {
+                            if browse && tile_hit.activated && !bp.focus.moved {
+                                if let Some(shot) = &row.cloud {
+                                    if same && bp.media.open_cloud_fullscreen(&mut bp.focus, shot) {
+                                        ui.ctx().request_repaint();
+                                        return f.view.height();
+                                    }
+                                    continue;
+                                }
+                                if !bp.media.selection_ready(same) { continue; }
                                 if abs_idx == active_idx && show_play {
                                     tile_play_origin = Some(tile_id);
                                 } else if abs_idx == active_idx && has_decoded {
@@ -3852,39 +4063,6 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         }
     } else {
         let shot_id = shot_focus_id();
-        let cloud_items = cloud_key
-            .as_deref()
-            .and_then(|key| f.app.state.hub.files.get(key))
-            .and_then(|res| res.as_ref().ok())
-            .map(|page| page.items.as_slice())
-            .filter(|items| !items.is_empty());
-        if let Some(cloud_items) = cloud_items {
-            let tiles = steam_skin_views::layout_media_grid_direct(area, cloud_items.len().min(PAGE_SIZE), scale);
-            for (idx, (tile, item)) in tiles.iter().zip(cloud_items.iter()).enumerate() {
-                let tile_id = Id::unique(("media-cloud-tile", item.id, idx));
-                if browse && idx == 0 {
-                    bp.preferred = Some(tile_id);
-                }
-                let hit = shelf_hit(browse, || bp.focus.item(ui, tile_id, tile.rect, grid_clip, Place::Page));
-                if hit.focused {
-                    bp.focus.hide_ring();
-                }
-                if tile.rect.intersects(grid_clip) {
-                    grid_p.rect_filled(tile.rect, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
-                    if let Some(url) = item.preview.as_deref().or(item.image.as_deref()) {
-                        let _ = w::paint_cover(ui, tile.rect, url, egui::CornerRadius::ZERO);
-                    }
-                    if hit.focused {
-                        grid_p.rect_stroke(
-                            tile.rect,
-                            egui::CornerRadius::ZERO,
-                            egui::Stroke::new((2.0 * scale).max(1.5), SpPalette::FOCUS_BG),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                }
-            }
-        } else {
         if browse {
             bp.preferred = Some(shot_id);
         }
@@ -3933,7 +4111,6 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             steam_skin_views::STEAM_TEXT_SECONDARY,
             (empty_rect.width() - 24.0 * scale).max(1.0),
         );
-        }
     }
 
     let mut toggle = false;
@@ -3961,7 +4138,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         bp.media.open_steam_overlay(&mut bp.focus, SteamMediaOverlay::Options);
         ui.ctx().request_repaint();
     } else if browse && same && !bp.focus.moved {
-        if let Some(overlay) = SteamMediaOverlay::from_footer_buttons(f.x, f.y, f.start || f9_pressed) {
+        if let Some(overlay) = SteamMediaOverlay::from_footer_buttons(f.x, f.y, !has_focused_cloud && (f.start || f9_pressed)) {
             bp.media.open_steam_overlay(&mut bp.focus, overlay);
             ui.ctx().request_repaint();
         }
@@ -4080,12 +4257,16 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     enabled: true,
                     action: MediaD01Action::ToggleViewMode,
                 });
-                rows.push(MediaD01Row {
-                    label: t!("Options").to_owned(),
-                    divider_after: false,
-                    enabled: true,
-                    action: MediaD01Action::OpenOptions,
-                });
+                if !has_focused_cloud && bp.media.focus_before_overlay.is_none_or(|origin|
+                    !page_items.iter().any(|row| row.cloud.is_some() && row.focus_id() == origin))
+                {
+                    rows.push(MediaD01Row {
+                        label: t!("Options").to_owned(),
+                        divider_after: false,
+                        enabled: true,
+                        action: MediaD01Action::OpenOptions,
+                    });
+                }
                 rows.push(MediaD01Row {
                     label: t!("Cancel").to_owned(),
                     divider_after: false,
@@ -4630,6 +4811,80 @@ mod tests {
 
     use super::*;
     use std::time::Duration;
+
+    fn cloud_fixture(id: u64, app_id: AppId, owner: u64) -> client::hub::FileEntry {
+        client::hub::FileEntry {
+            id, app_id, creator: owner, title: "shot.png".into(), created: 12345, size: 321,
+            preview: Some("https://images.steamusercontent.com/ugc/1/shot.png".into()),
+            image: Some("https://steamuserimages-a.akamaihd.net/ugc/1/full.png".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cloud_media_merge_owner_game_and_ambiguous_identity_are_fail_closed() {
+        let mut album = Album {
+            dir: None, path: PathBuf::from("/synthetic/screenshots"), game_shots: Vec::new(),
+            recordings_dir: None, recordings_path: None, names: vec!["shot.png".into()],
+            thumb_stamps: vec![None], modified: vec![SystemTime::UNIX_EPOCH + Duration::from_secs(12345)],
+            sizes: vec![321], durations: vec![None], sources: vec![EntrySource::Primary], at: 0,
+            label: "Fixture".into(), inspected: None, selected_id: None,
+        };
+        let owner = 76561197960265729;
+        let exact = cloud_fixture(1, 42, owner);
+        let mut distinct = cloud_fixture(2, 42, owner);
+        distinct.size += 1;
+        let wrong_owner = cloud_fixture(3, 42, owner + 1);
+        let wrong_game = cloud_fixture(4, 43, owner);
+        let (cloud, matched) = merged_cloud_shots("owner/key", owner, 42, Some(&album),
+            &[exact.clone(), exact.clone(), distinct.clone(), wrong_owner, wrong_game],
+            SortOrder::Newest);
+        assert_eq!(cloud.iter().map(|s| s.file_id).collect::<Vec<_>>(), vec![2]);
+        assert!(matched.contains(&0));
+        // A shared timestamp or name alone cannot erase another upload.
+        album.sizes[0] = 322;
+        let (cloud, matched) = merged_cloud_shots("owner/key", owner, 42, Some(&album),
+            &[exact.clone(), distinct.clone()], SortOrder::Newest);
+        assert_eq!(cloud[0].file_id, 1);
+        assert!(matched.contains(&0));
+        album.sizes[0] = 321;
+        let mut duplicate_metadata = exact.clone(); duplicate_metadata.id = 8;
+        let (cloud, matched) = merged_cloud_shots("owner/key", owner, 42, Some(&album),
+            &[exact, duplicate_metadata], SortOrder::Newest);
+        assert_eq!(cloud.len(), 2);
+        assert!(matched.is_empty());
+        assert!(merged_cloud_shots("owner/key", owner, 42, None, &[distinct], SortOrder::Newest).0.len() == 1);
+    }
+
+    #[test]
+    fn cloud_media_open_is_scoped_and_does_not_retarget_local_selection() {
+        let owner = 76561197960265729;
+        let entry = cloud_fixture(7, 42, owner);
+        let shot = CloudShot::from_entry("owner/key", owner, 42, &entry).unwrap();
+        assert_eq!(shot.open_url(), entry.image.as_deref());
+        assert_eq!(shot.thumb_url(), entry.preview.as_deref());
+        assert_ne!(shot.focus_id(), steam_tile_id(0));
+        assert_ne!(shot.focus_id(), CloudShot::from_entry("different-locale", owner, 42, &entry).unwrap().focus_id());
+        assert!(CloudShot::from_entry("owner/key", owner + 1, 42, &entry).is_none());
+        let mut g = Gallery::default();
+        let mut bp = BigPicture::default();
+        g.select_index = Some(4);
+        assert!(g.open_cloud_fullscreen(&mut bp.focus, &shot));
+        assert_eq!(g.cloud_fullscreen.as_ref(), Some(&shot));
+        assert_eq!(g.select_index, None);
+        assert!(g.step_carousel(1, Some(fullscreen_close_id()), true));
+        assert_eq!(g.step, 0);
+        assert_eq!(g.focus_before_fullscreen, Some(shot.focus_id()));
+        g.close_fullscreen(&mut bp.focus);
+        assert!(g.cloud_fullscreen.is_none());
+        assert_eq!(bp.focus.current, Some(shot.focus_id()));
+        let mut invalid = entry;
+        invalid.image = Some("https://images.steamusercontent.com.evil.example/shot.png".into());
+        invalid.preview = Some("file:///private.png".into());
+        let invalid = CloudShot::from_entry("owner/key", owner, 42, &invalid).unwrap();
+        assert!(!g.open_cloud_fullscreen(&mut bp.focus, &invalid));
+        assert!(!g.fullscreen);
+    }
 
     #[test]
     fn shared_media_requires_manual_choice_and_stays_in_game() {
