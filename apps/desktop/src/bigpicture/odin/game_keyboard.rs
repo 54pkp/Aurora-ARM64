@@ -778,6 +778,14 @@ impl Editor {
     }
 
     // Narrow QA boundary: the drawer cannot obtain a draft, candidate or preedit string.
+    pub(super) fn qa_trigger(&self) -> &'static str {
+        match &self.steamworks {
+            Some(sw) if sw.session.is_floating() => "steamworks_floating",
+            Some(_) => "steamworks_modal",
+            None => "manual_toggle",
+        }
+    }
+
     pub(super) fn qa_language(&self) -> &'static str { self.osk.qa_language() }
     pub(super) fn qa_preedit_len(&self) -> usize { self.osk.qa_preedit_len() }
     pub(super) fn qa_visible(&self) -> bool { !self.closed && self.status != Status::Lost }
@@ -3164,6 +3172,9 @@ mod tests {
     fn cancel_steamworks_reply_emits_once_for_modal_and_floating_and_is_idempotent() {
         use osk::OverlayAction::Char;
 
+        assert_eq!(Editor::for_game_layer().qa_trigger(), "manual_toggle");
+        assert_eq!(Editor::with_recovered_draft("private".into()).qa_trigger(), "manual_toggle");
+
         // 1. Modal forced cancel returns submitted=false with original existing_text once.
         let mut modal = Editor::for_steamworks(SteamworksTextInputRequest {
             app_id: 553420,
@@ -3178,6 +3189,7 @@ mod tests {
             existing_text: "Original".into(),
             rect: None,
         });
+        assert_eq!(modal.qa_trigger(), "steamworks_modal");
         assert!(modal.apply_actions(&[Char('!')]));
         assert!(!modal.closed);
         assert!(modal.take_submission().is_none());
@@ -3209,6 +3221,7 @@ mod tests {
             existing_text: "ignored".into(),
             rect: Some((0, 0, 200, 40)),
         });
+        assert_eq!(floating.qa_trigger(), "steamworks_floating");
         let float_reply = floating.cancel_steamworks_reply().expect("floating cancel reply");
         assert_eq!(float_reply.key.token, "tok-forced-float");
         assert_eq!(float_reply.key.request_id, 78);
