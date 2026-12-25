@@ -18,6 +18,10 @@ use client::runtime_config::{
 };
 #[cfg(any(target_os = "linux", test))]
 use i18n::t;
+#[cfg(any(target_os = "linux", test))]
+use crate::bigpicture::steam_ui::game_menus::{
+    steam_compat_clean_label, steam_compat_discovered_label, steam_compat_tool_display_summary,
+};
 
 #[cfg(target_os = "linux")]
 use super::{BigPicture, Frame, Page, compact_row, heading, paint};
@@ -124,13 +128,30 @@ impl Panel {
         };
         let fresh = self.key.as_ref() == Some(&key)
             && self.probed_at.is_some_and(|at| at.elapsed() < PROBE_TTL)
-            && self.snapshot.is_some();
+            && self.snapshot.as_ref().is_some_and(|snap| {
+                snap.config == runtime_config::get(app_id)
+            });
         if !fresh {
             self.snapshot = Some(runtime_config::inspect_game(owned, app_id, &installed.install_dir));
             self.key = Some(key);
             self.probed_at = Some(Instant::now());
         }
         self.snapshot.as_ref().unwrap()
+    }
+}
+
+// Keep the Steam Properties summary on the same bounded snapshot as gap5's
+// expanded picker; these operations only invalidate/probe local cached state.
+#[cfg(target_os = "linux")]
+impl super::ManageState {
+    pub(crate) fn invalidate_steam_compat_snapshot(&mut self) {
+        self.runtime.invalidate();
+    }
+
+    pub(crate) fn steam_compat_selected_summary(
+        &mut self, app_id: AppId, installed: &InstalledGame, owned: &OwnedApp,
+    ) -> String {
+        current_tool_summary(self.runtime.ensure_snapshot(app_id, installed, Some(owned)))
     }
 }
 
@@ -235,10 +256,10 @@ pub(super) fn tool_choices(
         if !has_windows_build {
             return out;
         }
-        if let Some(tool) = default_tool_display.map(clean_label).filter(|tool| !tool.trim().is_empty()) {
+        if let Some(tool) = default_tool_display.and_then(steam_compat_clean_label) {
             out.push(ToolOption {
                 value: Some(client::DEFAULT_PROTON.to_owned()),
-                label: t!("Default Proton ({tool})", tool = tool),
+                label: steam_compat_tool_display_summary(Some(client::DEFAULT_PROTON), Some(&tool), &[]),
                 badge: "",
             });
         }
@@ -260,12 +281,7 @@ pub(super) fn tool_choices(
             CompatToolOrigin::WineCellar => t!("Wine Cellar"),
             CompatToolOrigin::ValveProton | CompatToolOrigin::CustomCompatTool => "",
         };
-        let label = clean_label(&tool.display);
-        let label = if label.trim().is_empty() {
-            clean_label(&tool.name)
-        } else {
-            label
-        };
+        let label = steam_compat_discovered_label(&tool.display);
         out.push(ToolOption {
             value: Some(tool.name.trim().to_owned()),
             label,
@@ -277,35 +293,14 @@ pub(super) fn tool_choices(
 
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn current_tool_summary(snap: &GameRuntimeSnapshot) -> String {
-    match snap.config.compat_tool.as_deref() {
-        None => t!("Automatic").to_owned(),
-        Some(saved) if saved.eq_ignore_ascii_case(client::NATIVE) => t!("Native (Linux)").to_owned(),
-        Some(saved) if saved.eq_ignore_ascii_case(client::DEFAULT_PROTON) => match snap
-            .default_tool_display
-            .as_deref()
-            .map(clean_label)
-            .filter(|tool| !tool.trim().is_empty())
-        {
-            Some(tool) => t!("Default Proton ({tool})", tool = tool),
-            None => t!("Default Proton").to_owned(),
-        },
-        Some(saved) => {
-            let saved = saved.trim();
-            snap.tools
-                .iter()
-                .find(|t| tool_name_matches(saved, &t.name))
-                .map(|t| {
-                    let display = clean_label(&t.display);
-                    if display.trim().is_empty() {
-                        clean_label(&t.name)
-                    } else {
-                        display
-                    }
-                })
-                .or_else(|| saved_tool_label(saved))
-                .unwrap_or_else(|| t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh.").to_owned())
-        }
+    if snap.config.compat_tool.is_some() && !snap.resolution.selected_tool_valid {
+        return t!("Unavailable").to_owned();
     }
+    steam_compat_tool_display_summary(
+        snap.config.compat_tool.as_deref(),
+        snap.default_tool_display.as_deref(),
+        &snap.tools,
+    )
 }
 
 /// Show remediation even when the picker is collapsed or hosted by Steam Properties.
@@ -1249,7 +1244,7 @@ mod tests {
             snap.resolution.selected_tool_valid = false;
             let generic = t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh.");
             assert_eq!(tool_remedy(&snap).as_deref(), Some(generic));
-            assert_eq!(current_tool_summary(&snap), generic);
+            assert_eq!(current_tool_summary(&snap), t!("Unavailable"));
             let choices = tool_choices(false, true, None, &[]);
             let focus = tool_entry_index(&choices, Some(saved), false).unwrap();
             assert!(choices[focus].value.is_none());
@@ -1456,11 +1451,11 @@ mod tests {
         assert_eq!(both[0].value, None);
         assert_eq!(both[1].value.as_deref(), Some(client::NATIVE));
         assert_eq!(both[2].value.as_deref(), Some(client::DEFAULT_PROTON));
-        assert_eq!(both[2].label, t!("Default Proton ({tool})", tool = "Proton 11"));
+        assert_eq!(both[2].label, steam_compat_tool_display_summary(Some(client::DEFAULT_PROTON), Some("Proton 11"), &[]));
         assert_eq!(both[3].value.as_deref(), Some("custom-tool"));
         assert_eq!(both[3].label, "My Tool");
         assert_eq!(both[4].value.as_deref(), Some("empty-display"));
-        assert_eq!(both[4].label, "empty-display");
+        assert_eq!(both[4].label, t!("Unavailable"));
         assert_eq!(both[4].badge, t!("Wine Cellar"));
         assert_eq!(both[5].value.as_deref(), Some("wc"));
 
@@ -1484,6 +1479,69 @@ mod tests {
     }
 
     #[test]
+    fn w112_compatibility_installed_removed_default_reentry_agree_with_picker() {
+        for lang in i18n::Lang::ALL {
+            crate::builtin::with_language(lang, || {
+                let key = "custom-proton-key";
+                let display = "Custom Proton (ARM64)";
+                let tool = DiscoveredTool {
+                    name: key.into(),
+                    display: display.into(),
+                    origin: CompatToolOrigin::CustomCompatTool,
+                    arm64: true,
+                };
+                let mut snap = snapshot_with(
+                    config_with_tool(Some(key)), vec![tool.clone()], Some(display),
+                    EffectiveRuntime::NativeArm64, BinaryKind::NativeArm64,
+                );
+                let options = |s: &GameRuntimeSnapshot| tool_choices(
+                    s.has_native_build, s.has_windows_build, s.default_tool_display.as_deref(), &s.tools,
+                );
+                let selected = |s: &GameRuntimeSnapshot, rows: &[ToolOption]| {
+                    tool_entry_index(rows, s.config.compat_tool.as_deref(), s.resolution.selected_tool_valid).unwrap()
+                };
+                let rows = options(&snap);
+                assert_eq!(rows[selected(&snap, &rows)].label, current_tool_summary(&snap));
+                assert_eq!(current_tool_summary(&snap), display);
+                snap.tools.clear();
+                snap.resolution.selected_tool_valid = false;
+                let rows = options(&snap);
+                assert_eq!(rows[selected(&snap, &rows)].value, None);
+                assert_eq!(current_tool_summary(&snap), t!("Unavailable"));
+                assert_eq!(snap.config.compat_tool.as_deref(), Some(key));
+
+                // Re-discovered metadata can be unusable even when the key exists.
+                snap.resolution.selected_tool_valid = true;
+                snap.tools.push(DiscoveredTool { display: " \u{7}\u{202e} ".into(), ..tool.clone() });
+                let rows = options(&snap);
+                let current = &rows[selected(&snap, &rows)];
+                assert_eq!(current.value.as_deref(), Some(key));
+                assert_eq!(current.label, current_tool_summary(&snap));
+                assert_eq!(current.label, t!("Unavailable"));
+
+                snap.tools = vec![tool];
+                assert_eq!(current_tool_summary(&snap), display);
+                assert_eq!(snap.config.compat_tool.as_deref(), Some(key));
+                // A deliberate new Automatic/default selection is reflected in both views.
+                snap.config.compat_tool = None;
+                let rows = options(&snap);
+                assert_eq!(current_tool_summary(&snap), rows[selected(&snap, &rows)].label);
+                assert_eq!(current_tool_summary(&snap), t!("Automatic"));
+                snap.config.compat_tool = Some(client::DEFAULT_PROTON.into());
+                let rows = options(&snap);
+                assert_eq!(current_tool_summary(&snap), rows[selected(&snap, &rows)].label);
+                snap.resolution.selected_tool_valid = false;
+                assert_eq!(current_tool_summary(&snap), t!("Unavailable"));
+                assert_eq!(snap.config.compat_tool.as_deref(), Some(client::DEFAULT_PROTON));
+                let plan = compat_display_plan(true, &snap);
+                assert_eq!(plan.selected_tool_display, t!("Unavailable"));
+                assert!(!plan.show_aurora_diagnostics && !plan.show_guest_steamclient_block
+                    && !plan.show_wayland_driver_block && !plan.show_device_options_block);
+            });
+        }
+    }
+
+    #[test]
     fn current_tool_summary_resolves_sentinels_aliases_and_stale_names() {
         let tools = sample_tools();
         let snap = |tool: Option<&str>, default: Option<&str>| {
@@ -1504,15 +1562,15 @@ mod tests {
         assert_eq!(current_tool_summary(&snap(Some("@NATIVE"), None)), t!("Native (Linux)"));
         assert_eq!(
             current_tool_summary(&snap(Some("@proton"), Some("Proton\x07 11.0 (ARM64)"))),
-            t!("Default Proton ({tool})", tool = "Proton 11.0 (ARM64)")
+            steam_compat_tool_display_summary(Some(client::DEFAULT_PROTON), Some("Proton 11.0 (ARM64)"), &[])
         );
         assert_eq!(
             current_tool_summary(&snap(Some(client::DEFAULT_PROTON), None)),
-            t!("Default Proton")
+            steam_compat_tool_display_summary(Some(client::DEFAULT_PROTON), None, &[])
         );
         assert_eq!(
             current_tool_summary(&snap(Some(client::DEFAULT_PROTON), Some("  "))),
-            t!("Default Proton")
+            steam_compat_tool_display_summary(Some(client::DEFAULT_PROTON), None, &[])
         );
         assert_eq!(
             current_tool_summary(&snap(Some("PROTON11_ARM64"), None)),
@@ -1524,7 +1582,7 @@ mod tests {
         );
         assert_eq!(
             current_tool_summary(&snap(Some("Removed\x07-Proton"), None)),
-            "Removed-Proton"
+            t!("Unavailable")
         );
     }
 

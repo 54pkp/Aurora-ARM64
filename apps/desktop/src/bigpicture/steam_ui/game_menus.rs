@@ -3063,22 +3063,19 @@ fn paint_soundtrack_readonly_properties(
 }
 
 /// Resolve a saved compatibility tool identifier (directory slug or sentinel) to its
-/// human-readable `display_name` (e.g. `Proton 11.0 CachyOS (ARM64)`, `GE-Proton11-7-aarch64`,
-/// `Automatic`) — never exposing raw folder slugs like `proton-cachyos-11.0-arm64` when installed.
+/// human-readable display name. Missing or unusable metadata must never expose
+/// the internal key; the saved preference is left untouched.
 #[cfg(any(target_os = "linux", test))]
-fn steam_compat_tool_display_summary(
+pub(crate) fn steam_compat_tool_display_summary(
     saved: Option<&str>,
     default_tool_display: Option<&str>,
     tools: &[client::runtime_config::DiscoveredTool],
 ) -> String {
-    let clean = |text: &str| -> String {
-        text.chars().filter(|c| !c.is_control()).take(96).collect()
-    };
     match saved.map(str::trim).filter(|s| !s.is_empty()) {
         None => t!("Automatic").to_owned(),
         Some(raw) if raw.eq_ignore_ascii_case(client::NATIVE) => t!("Native (Linux)").to_owned(),
         Some(raw) if raw.eq_ignore_ascii_case(client::DEFAULT_PROTON) => {
-            match default_tool_display.map(clean).filter(|s| !s.trim().is_empty()) {
+            match default_tool_display.and_then(steam_compat_clean_label) {
                 Some(tool) => i18n::steam_loc_args(
                     "#Settings_SteamPlay_DefaultToolEntry",
                     &t!("Default Proton ({tool})", tool = tool),
@@ -3091,53 +3088,104 @@ fn steam_compat_tool_display_summary(
             }
         }
         Some(raw) => {
-            if let Some(found) = tools
+            // Match the exact registration before a documented legacy alias.
+            tools
                 .iter()
-                .find(|tool| client::runtime_config::tool_name_matches(raw, &tool.name))
-            {
-                let display = clean(&found.display);
-                if !display.trim().is_empty() {
-                    return display;
-                }
-            }
-            clean(raw)
+                .find(|tool| raw.eq_ignore_ascii_case(tool.name.trim()))
+                .or_else(|| tools.iter().find(|tool| {
+                    client::runtime_config::tool_name_matches(raw, &tool.name)
+                }))
+                .map(|tool| steam_compat_discovered_label(&tool.display))
+                .unwrap_or_else(|| t!("Unavailable").to_owned())
         }
     }
+}
+
+/// Used by the collapsed summary and the picker; a registered display name
+/// may equal its key, but an empty label never falls back to it.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn steam_compat_discovered_label(display: &str) -> String {
+    steam_compat_clean_label(display).unwrap_or_else(|| t!("Unavailable").to_owned())
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn steam_compat_clean_label(display: &str) -> Option<String> {
+    let display: String = display.chars().filter(|c| !c.is_control() && !matches!(*c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(96).collect();
+    (!display.trim().is_empty()).then_some(display)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn steam_compat_metadata_summary(saved: Option<&str>, options: &[(Option<String>, String)]) -> String {
+    let Some(saved) = saved else { return t!("Automatic").to_owned() };
+    let found = options.iter().find(|(key, _)| {
+        key.as_deref().is_some_and(|key| saved.trim().eq_ignore_ascii_case(key.trim()))
+    }).or_else(|| options.iter().find(|(key, _)| {
+        key.as_deref().is_some_and(|key| client::runtime_config::tool_name_matches(saved, key))
+    }));
+    found.map(|(_, label)| label.clone()).unwrap_or_else(|| t!("Unavailable").to_owned())
 }
 
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct SteamCompatDisplayCache {
     probed_at: std::time::Instant,
-    default_tool: Option<String>,
-    tools: Vec<client::runtime_config::DiscoveredTool>,
-    compat_cache_present: bool,
+    saved: Option<String>,
+    language: i18n::Lang,
+    summary: String,
 }
 
 #[cfg(target_os = "linux")]
-fn cached_steam_compat_tool_summary(ui: &Ui, bp: &BigPicture, id: AppId) -> String {
-    let saved = client::runtime_config::get(id).compat_tool;
-    let key = Id::unique(("sp-compat-tool-display-cache", id));
-    let compat_cache_present = bp.compat_cache.is_some();
-    let cached = ui.ctx().data(|d| d.get_temp::<SteamCompatDisplayCache>(key));
-    let fresh = cached.filter(|entry| {
-        entry.probed_at.elapsed() < std::time::Duration::from_secs(10)
-            && (compat_cache_present || !entry.compat_cache_present)
+fn steam_compat_display_key(owner: model::SteamId, id: AppId) -> Id {
+    Id::unique(("sp-compat-tool-display-cache", owner, id))
+}
+
+#[cfg(target_os = "linux")]
+fn refresh_steam_compat_display(ui: &Ui, bp: &mut BigPicture, owner: model::SteamId, id: AppId) {
+    bp.manage.invalidate_steam_compat_snapshot();
+    ui.ctx().data_mut(|d| d.remove::<SteamCompatDisplayCache>(steam_compat_display_key(owner, id)));
+}
+
+#[cfg(target_os = "linux")]
+fn cached_steam_compat_tool_summary(
+    ui: &Ui, bp: &mut BigPicture, owner: model::SteamId, id: AppId,
+    installed: Option<&model::InstalledGame>, app: &model::OwnedApp,
+) -> String {
+    // Invalidate the probe when returning to this tab, not on every frame.
+    let visit = Id::unique(("sp-compat-tool-display-visit", owner, id));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let new_visit = ui.ctx().data_mut(|d| {
+        let previous = d.get_temp::<u64>(visit);
+        d.insert_temp(visit, frame);
+        previous.is_none_or(|last| frame.saturating_sub(last) > 1)
     });
-    let entry = match fresh {
-        Some(entry) => entry,
-        None => {
-            let entry = SteamCompatDisplayCache {
-                probed_at: std::time::Instant::now(),
-                default_tool: client::default_proton(id),
-                tools: client::runtime_config::discovered_tools(),
-                compat_cache_present,
-            };
-            ui.ctx().data_mut(|d| d.insert_temp(key, entry.clone()));
-            entry
-        }
-    };
-    steam_compat_tool_display_summary(saved.as_deref(), entry.default_tool.as_deref(), &entry.tools)
+    if new_visit {
+        refresh_steam_compat_display(ui, bp, owner, id);
+    }
+    if let Some(game) = installed {
+        // Share the exact cached inspection and validity used by the picker.
+        return bp.manage.steam_compat_selected_summary(id, game, app);
+    }
+
+    // A metadata-only game uses the same choices as its picker, never a
+    // fabricated installation path; cache only the localized presentation.
+    let saved = client::runtime_config::get(id).compat_tool;
+    let key = steam_compat_display_key(owner, id);
+    let language = i18n::language();
+    let cached = ui.ctx().data(|d| d.get_temp::<SteamCompatDisplayCache>(key));
+    if let Some(entry) = cached.filter(|entry| {
+        entry.probed_at.elapsed() < std::time::Duration::from_secs(10)
+            && entry.saved == saved && entry.language == language
+    }) {
+        return entry.summary;
+    }
+    let sheet = manage::gap5_tool_choices(bp, owner, id, None, app, true);
+    let summary = steam_compat_metadata_summary(sheet.current.as_deref(), &sheet.options);
+    ui.ctx().data_mut(|d| d.insert_temp(key, SteamCompatDisplayCache {
+        probed_at: std::time::Instant::now(), saved: sheet.current, language, summary: summary.clone(),
+    }));
+    summary
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3871,6 +3919,7 @@ fn draw_properties_inner(
                 SpDropdownOutcome::Selected(i) if i < sheet.options.len() && Some(i) != selected => {
                     // Re-check the displayed key, not just the row index, before any explicit save.
                     let choice = &sheet.options[i].0;
+                    refresh_steam_compat_display(ui, bp, sheet.owner, id);
                     let fresh = manage::gap5_tool_choices(bp,sheet.owner,id,installed.as_ref(),app,true);
                     if client::runtime_config::get(id).compat_tool == sheet.current && fresh.options.iter().any(|(k,_)| k == choice) {
                         match client::runtime_config::set_compat_tool(id,choice.clone()) {
@@ -3884,6 +3933,7 @@ fn draw_properties_inner(
                 _ => {}
             }
         }
+        refresh_steam_compat_display(ui, bp, f.app.state.steam_id, id);
         bp.focus.current = Some(Id::unique(("bp-manage-compat-tool",id)));
         bp.focus.moved = true;
         ui.ctx().request_repaint();
@@ -4998,8 +5048,10 @@ fn draw_properties_inner(
             {
                 let show_all = ui.ctx().data(|d| d.get_temp::<bool>(all_key)).unwrap_or(false);
                 let busy = op_busy || running || f.app.state.launching == Some(id);
-                let summary = if gap5_enabled && owned.is_some() {
-                    cached_steam_compat_tool_summary(ui, bp, id)
+                let summary = if gap5_enabled && let Some(app) = owned.as_ref() {
+                    cached_steam_compat_tool_summary(
+                        ui, bp, f.app.state.steam_id, id, installed.as_ref(), app,
+                    )
                 } else {
                     t!("Automatic").to_owned()
                 };
@@ -5025,6 +5077,7 @@ fn draw_properties_inner(
                     && !busy
                     && let Some(app) = owned.as_ref()
                 {
+                    refresh_steam_compat_display(ui, bp, f.app.state.steam_id, id);
                     bp.manage.gap5_tools = Some(manage::gap5_tool_choices(
                         bp,
                         f.app.state.steam_id,
@@ -10618,6 +10671,32 @@ mod tests {
     }
 
     #[test]
+    fn w112_compatibility_metadata_summary_preserves_keys_across_visits() {
+        for lang in i18n::Lang::ALL {
+            crate::builtin::with_language(lang, || {
+                let key = "proton-cachyos-11.0-arm64".to_owned();
+                let installed = vec![
+                    (None, t!("Automatic").to_owned()),
+                    (Some(key.clone()), "Proton 11.0 CachyOS (ARM64)".into()),
+                ];
+                let removed = vec![(None, t!("Automatic").to_owned())];
+                let unknown_display = vec![
+                    (None, t!("Automatic").to_owned()),
+                    (Some(key.clone()), steam_compat_discovered_label(" \u{7}\u{202e} ")),
+                ];
+                assert_eq!(steam_compat_metadata_summary(Some(&key), &installed), installed[1].1);
+                assert_eq!(steam_compat_metadata_summary(Some(&key), &removed), t!("Unavailable"));
+                assert_eq!(steam_compat_metadata_summary(Some(&key), &unknown_display), t!("Unavailable"));
+                assert_eq!(steam_compat_metadata_summary(None, &removed), t!("Automatic"));
+                // Re-enter with the same pin after its tool is available again.
+                assert_eq!(steam_compat_metadata_summary(Some(&key), &installed), installed[1].1);
+                assert_eq!(installed[1].0.as_deref(), Some(key.as_str()));
+                assert_eq!(unknown_display[1].0.as_deref(), Some(key.as_str()));
+            });
+        }
+    }
+
+    #[test]
     fn re8_steam_compatibility_renders_clean_two_row_steam_play_with_display_name() {
         use client::runtime_config::{CompatToolOrigin, DiscoveredTool};
         let tools = vec![
@@ -10658,58 +10737,68 @@ mod tests {
         let left = layout.content_rect.left() + 38.0;
         let width = layout.content_rect.width() - 76.0;
 
-        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+        for lang in i18n::Lang::ALL {
             crate::builtin::with_language(lang, || {
-                let ctx = egui::Context::default();
-                paint::set_reduced_motion_ctx(&ctx, true);
-                let mut focus = Focus::default();
-                let mut out = ctx.run_ui(
-                    egui::RawInput { screen_rect: Some(viewport), ..Default::default() },
-                    |ui| {
-                        focus.begin(ui, None, false);
-                        let (next_y, outcome) = paint_steam_play_compatibility_rows(
-                            ui,
-                            &mut focus,
-                            layout.content_rect,
-                            left,
-                            122.0,
-                            width,
-                            Id::unique("re8-compat-tool"),
-                            Id::unique("re8-compat-show-all"),
-                            &resolved,
-                            true,
-                            true,
-                            58.0,
-                            (46.0, 64.0, 36.0, 6.0),
-                            1.0,
-                        );
-                        assert!(next_y > 270.0 && next_y < 320.0, "unexpected 2-row height {next_y}");
-                        assert_eq!(outcome, SteamPlayCompatOutcome::default());
-                    },
-                );
-                out.textures_delta.clear();
-                let texts = collect_text_strings(&out.shapes);
-                let expected_heading = i18n::steam_loc_or("#Settings_SteamPlay_SteamPlay", "Steam Play");
-                let expected_select = i18n::steam_loc_or("#AppProperties_Compat_SelectTool", "Select compatibility tool");
-                let expected_show_all = i18n::steam_loc_or("#Settings_SteamPlay_ShowAll", t!("Show all compatibility tools"));
-                assert!(texts.iter().any(|s| s == &expected_heading), "missing Steam Play heading: {texts:?}");
-                assert!(texts.iter().any(|s| s == &expected_select), "missing #AppProperties_Compat_SelectTool ({expected_select}): {texts:?}");
-                assert!(texts.iter().any(|s| s == "Proton 11.0 CachyOS (ARM64)"), "missing display_name: {texts:?}");
-                assert!(texts.iter().any(|s| s == &expected_show_all), "missing #Settings_SteamPlay_ShowAll ({expected_show_all}): {texts:?}");
-                // Zero raw slug, zero Aurora diagnostic / Launch preview / AURORA_ARM_GUEST_STEAMCLIENT text.
-                for forbidden in [
-                    "proton-cachyos-11.0-arm64",
-                    t!("Launch preview"),
-                    t!("Refresh launch preview without starting"),
-                    t!("Compatibility & Runtime"),
-                    t!("Detected binary"),
-                    t!("Active runtime"),
-                    "AURORA_ARM_GUEST_STEAMCLIENT",
+                // Collapsed, absent, auto and re-entered states retain exactly two rows.
+                for (saved, discovered, expected) in [
+                    (Some("proton-cachyos-11.0-arm64"), tools.as_slice(), "Proton 11.0 CachyOS (ARM64)"),
+                    (Some("proton-cachyos-11.0-arm64"), &[], t!("Unavailable")),
+                    (None, &[], t!("Automatic")),
+                    (Some("proton-cachyos-11.0-arm64"), tools.as_slice(), "Proton 11.0 CachyOS (ARM64)"),
                 ] {
-                    assert!(
-                        texts.iter().all(|s| !s.contains(forbidden)),
-                        "SteamGameMode Compatibility must hide `{forbidden}`: {texts:?}"
+                    let summary = steam_compat_tool_display_summary(saved, Some("Proton Stable"), discovered);
+                    assert_eq!(summary, expected);
+                    let ctx = egui::Context::default();
+                    paint::set_reduced_motion_ctx(&ctx, true);
+                    let mut focus = Focus::default();
+                    let mut out = ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(viewport), ..Default::default() },
+                        |ui| {
+                            focus.begin(ui, None, false);
+                            let (next_y, outcome) = paint_steam_play_compatibility_rows(
+                                ui,
+                                &mut focus,
+                                layout.content_rect,
+                                left,
+                                122.0,
+                                width,
+                                Id::unique("re8-compat-tool"),
+                                Id::unique("re8-compat-show-all"),
+                                &summary,
+                                true,
+                                true,
+                                58.0,
+                                (46.0, 64.0, 36.0, 6.0),
+                                1.0,
+                            );
+                            assert!(next_y > 270.0 && next_y < 320.0, "unexpected 2-row height {next_y}");
+                            assert_eq!(outcome, SteamPlayCompatOutcome::default());
+                        },
                     );
+                    out.textures_delta.clear();
+                    let texts = collect_text_strings(&out.shapes);
+                    let expected_heading = i18n::steam_loc_or("#Settings_SteamPlay_SteamPlay", "Steam Play");
+                    let expected_select = i18n::steam_loc_or("#AppProperties_Compat_SelectTool", "Select compatibility tool");
+                    let expected_show_all = i18n::steam_loc_or("#Settings_SteamPlay_ShowAll", t!("Show all compatibility tools"));
+                    assert!(texts.iter().any(|s| s == &expected_heading), "missing Steam Play heading: {texts:?}");
+                    assert!(texts.iter().any(|s| s == &expected_select), "missing #AppProperties_Compat_SelectTool ({expected_select}): {texts:?}");
+                    assert!(texts.iter().any(|s| s == expected), "missing compatibility summary: {texts:?}");
+                    assert!(texts.iter().any(|s| s == &expected_show_all), "missing #Settings_SteamPlay_ShowAll ({expected_show_all}): {texts:?}");
+                    // Zero raw slug, zero Aurora diagnostic / Launch preview / AURORA_ARM_GUEST_STEAMCLIENT text.
+                    for forbidden in [
+                        "proton-cachyos-11.0-arm64",
+                        t!("Launch preview"),
+                        t!("Refresh launch preview without starting"),
+                        t!("Compatibility & Runtime"),
+                        t!("Detected binary"),
+                        t!("Active runtime"),
+                        "AURORA_ARM_GUEST_STEAMCLIENT",
+                    ] {
+                        assert!(
+                            texts.iter().all(|s| !s.contains(forbidden)),
+                            "SteamGameMode Compatibility must hide `{forbidden}`: {texts:?}"
+                        );
+                    }
                 }
             });
         }
