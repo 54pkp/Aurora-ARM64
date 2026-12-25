@@ -1148,6 +1148,65 @@ pub(super) fn p08_local_surface() -> bool {
         && client::store::preview_root().is_none()
 }
 
+// Native suggestions must fit collection_preview's per-candidate member limit.
+// Explicitly name a smaller scope rather than silently omitting or truncating it.
+const P08_NATIVE_MEMBER_LIMIT: usize = 4096;
+
+fn p08_catalog_rows(
+    library: &Library,
+    apps: &BTreeMap<AppId, model::OwnedApp>,
+    local_games: &[model::InstalledGame],
+) -> (BTreeMap<u32, String>, Vec<super::collection_preview::CandidateInput>) {
+    let mut visible = BTreeMap::new();
+    let mut tech: BTreeMap<(&str, &str), Vec<u32>> = BTreeMap::new();
+    for (&id, app) in apps {
+        if id == 0 || id != app.app_id || !matches!(app.kind.as_str(), "game" | "demo")
+            || !library.visible_to_plugins(id)
+        { continue; }
+        let Some(name) = title(&app.name) else { continue };
+        visible.insert(id, name.to_owned());
+        let deck = match app.deck {
+            3 => Some("Deck Verified"),
+            2 => Some("Deck Playable"),
+            _ => None,
+        };
+        if let Some(name) = deck { tech.entry(("Steam Deck", name)).or_default().push(id); }
+        if windows_only(&app.launch) {
+            tech.entry(("Compatibility", "Windows launch targets")).or_default().push(id);
+        }
+    }
+
+    let mut installed = None;
+    let inputs = tech.into_iter().map(|((category, name), mut appids)| {
+        let name = if appids.len() > P08_NATIVE_MEMBER_LIMIT {
+            let installed = installed.get_or_insert_with(|| {
+                local_games.iter()
+                    .filter(|game| install_state(game.state) == Some(true))
+                    .map(|game| game.app_id)
+                    .collect::<BTreeSet<_>>()
+            });
+            // This intersects actual installed IDs with the already qualified
+            // current-owner catalog. A shared manifest never grants visibility.
+            let local: Vec<_> = appids.iter().copied().filter(|id| installed.contains(id))
+                .take(P08_NATIVE_MEMBER_LIMIT + 1).collect();
+            if !local.is_empty() && local.len() <= P08_NATIVE_MEMBER_LIMIT {
+                appids = local;
+                format!("Installed {name}")
+            } else {
+                // BTreeMap order makes the explicitly partial set repeatable.
+                appids.truncate(P08_NATIVE_MEMBER_LIMIT);
+                format!("{name} (sample)")
+            }
+        } else {
+            name.to_owned()
+        };
+        super::collection_preview::CandidateInput {
+            name, category: Some(category.to_owned()), appids,
+        }
+    }).collect();
+    (visible, inputs)
+}
+
 /// P08 uses only the signed-in owner's catalog, never shared manifests or
 /// shortcuts as authority. An unavailable catalog is not an empty catalog.
 pub(super) fn p08_catalog(
@@ -1163,30 +1222,7 @@ pub(super) fn p08_catalog(
         if ctx.state.steam_id != owner || ctx.state.phase != client::state::Phase::LoggedIn {
             return None;
         }
-        let mut visible = BTreeMap::new();
-        let mut tech: BTreeMap<(&str, &str), Vec<u32>> = BTreeMap::new();
-        for (&id, app) in ctx.state.apps.as_ref()? {
-            if id == 0 || id != app.app_id || !matches!(app.kind.as_str(), "game" | "demo")
-                || !lib.visible_to_plugins(id)
-            { continue; }
-            let Some(name) = title(&app.name) else { continue };
-            visible.insert(id, name.to_owned());
-            let deck = match app.deck {
-                3 => Some("Deck Verified"),
-                2 => Some("Deck Playable"),
-                _ => None,
-            };
-            if let Some(name) = deck { tech.entry(("Steam Deck", name)).or_default().push(id); }
-            if windows_only(&app.launch) {
-                tech.entry(("Compatibility", "Windows launch targets")).or_default().push(id);
-            }
-        }
-        let inputs = tech.into_iter().map(|((category, name), appids)| {
-            super::collection_preview::CandidateInput {
-                name: name.to_owned(), category: Some(category.to_owned()), appids,
-            }
-        }).collect();
-        Some((visible, inputs))
+        Some(p08_catalog_rows(lib, ctx.state.apps.as_ref()?, &ctx.local.games))
     }).flatten()
 }
 
@@ -1981,6 +2017,100 @@ mod tests {
         assert!(!windows_only(&[option("Test", "")]));
         assert!(!windows_only(&[option("Test", "linux,windows")]));
         assert!(!windows_only(&[option("Test", "linux"), option("Test.exe", "windows")]));
+    }
+
+    fn p08_windows_catalog(count: u32) -> BTreeMap<AppId, OwnedApp> {
+        (1..=count).map(|id| {
+            let (id, mut app) = owned(id, "game", "Example");
+            app.launch[0].executable = "example.exe".into();
+            app.launch[0].os_list = "windows".into();
+            app.deck = match id { 1..=60 => 3, 61..=100 => 2, _ => 0 };
+            (id, app)
+        }).collect()
+    }
+
+    #[test]
+    fn p08_catalog_large_owner_has_two_real_categories_and_local_only_filter_plan() {
+        use super::super::collection_preview::{
+            ExistingCollection, ImportTarget, ManualPreview, PreviewError, PreviewFilter,
+        };
+
+        let mut apps = p08_windows_catalog(21_068);
+        apps.get_mut(&20_000).unwrap().kind = "dlc".into();
+        apps.get_mut(&20_001).unwrap().name = "../unsafe".into();
+        apps.get_mut(&20_002).unwrap().app_id = 20_003;
+        apps.get_mut(&20_003).unwrap().launch[0].os_list = "linux,windows".into();
+        let mut local_games: Vec<_> = (17_000..=17_133)
+            .map(|id| installed(id, "Example", InstallState::Installed))
+            .collect();
+        local_games.extend(
+            (20_000..=20_003).chain([21_069])
+                .map(|id| installed(id, "Excluded", InstallState::Installed)),
+        );
+        local_games.push(installed(1, "Pending", InstallState::Downloading));
+        local_games.push(installed(2, "Unknown", InstallState::Unknown));
+        local_games.push(installed(17_000, "Other drive", InstallState::UpdateRequired));
+
+        let (visible, inputs) = p08_catalog_rows(&Library::default(), &apps, &local_games);
+        assert_eq!(visible.len(), 21_065);
+        let visible: BTreeSet<_> = visible.into_keys().collect();
+        let existing = [ExistingCollection {
+            name: "Deck Verified".into(),
+            appids: (1..=60).collect(),
+        }];
+        let mut preview =
+            ManualPreview::new(718, Some(718), "Tech Collections", &visible, &existing, &inputs).unwrap();
+        assert_eq!(preview.summary().skipped_invalid, 0);
+        assert_eq!(preview.summary().visible_candidates, 3);
+        assert_eq!(preview.categories(), ["Compatibility", "Steam Deck"]);
+        assert_eq!(preview.selected_count(), 0);
+        assert_eq!(preview.commit_plan(718, &[]), Err(PreviewError::NothingSelected));
+
+        for (category, min_games, hide_duplicates, expected) in [
+            (Some("Compatibility"), 0, false, 1),
+            (Some("Steam Deck"), 0, false, 2),
+            (Some("Steam Deck"), 0, true, 1),
+            (Some("Steam Deck"), 41, true, 0),
+            (None, 61, false, 1),
+            (None, 135, false, 0),
+            (None, 0, true, 2),
+        ] {
+            preview.set_filter(PreviewFilter {
+                category: category.map(str::to_owned), min_games, hide_duplicates,
+                ..PreviewFilter::default()
+            });
+            assert_eq!(preview.summary().visible_candidates, expected);
+        }
+
+        let windows = preview.filtered_candidates().into_iter()
+            .find(|row| row.category.as_deref() == Some("Compatibility")).unwrap();
+        let expected_ids: BTreeSet<_> = (17_000..=17_133).collect();
+        assert_eq!(windows.name, "Installed Windows launch targets");
+        assert_eq!(windows.appids, expected_ids);
+        let id = windows.id.clone();
+        assert!(preview.set_selected(&id, true));
+        let plan = preview.commit_plan(718, &[]).unwrap();
+        assert_eq!(plan.target, ImportTarget::AuroraLocalOnly);
+        assert!(!plan.touches_steam_files);
+        assert_eq!(plan.collections.len(), 1);
+        assert_eq!(plan.collections[0].appids, expected_ids);
+    }
+
+    #[test]
+    fn p08_catalog_caps_only_oversize_and_labels_a_repeatable_sample_without_installs() {
+        let library = Library::default();
+        let limit = P08_NATIVE_MEMBER_LIMIT as u32;
+        for size in [limit, limit + 1] {
+            let apps = p08_windows_catalog(size);
+            let (_, inputs) = p08_catalog_rows(&library, &apps, &[]);
+            let windows = inputs.iter().find(|row| row.category.as_deref() == Some("Compatibility")).unwrap();
+            assert_eq!(windows.appids, (1..=limit).collect::<Vec<_>>());
+            assert_eq!(windows.name, if size == limit {
+                "Windows launch targets"
+            } else {
+                "Windows launch targets (sample)"
+            });
+        }
     }
 
     #[test]
