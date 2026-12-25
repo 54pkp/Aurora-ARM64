@@ -814,18 +814,25 @@ impl Entry {
                 if !query_empty {
                     let fresh = self.visit.fresh_store_slot();
                     let submitted = bp.submitted == query;
+                    // Observe the existing provider poll; never dispatch a second QA request.
+                    use crate::bigpicture::qa_state::{self, SearchStoreStage as Stage};
+                    let mut stage = Stage::Unavailable;
                     let mut total = None;
                     let (polled, rows) = store_source(self.owner.can_read_store(), || {
                         with_store(f.app, f.actions, |st, cx| {
                             if !submitted {
+                                // One non-CJK letter never auto-submits. It is not an in-flight request.
+                                if super::store_auto_query(&query) { stage = Stage::Debounce; }
                                 return (false, Projection::Loading);
                             }
                             let result = search_store(st, cx, &query, fresh);
+                            stage = Stage::from_response(self.owner.country.is_some(), result.as_ref());
                             let (rows, server_total) = counted_store_projection(result, |id| st.shown(id));
                             total = server_total;
                             (true, rows)
                         })
                     });
+                    qa_state::record_search_store(bp, stage, total);
                     self.visit.observe_store(polled, &rows);
                     counts_changed |= self.visit.set_source_count(Source::Store, total);
                     Some(rows)

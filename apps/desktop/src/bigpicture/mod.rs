@@ -2510,6 +2510,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     bp.guard_launcher(ui.ctx(), true, &app.state);
     let qa = qa_state::ui_enabled(ui.ctx());
+    qa_state::begin_search_frame(qa);
     if qa {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         bp.workshop.qa_frame(true);
@@ -2525,6 +2526,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     bp.frame(app, ui, actions);
     if qa {
         qa_state::publish_frame(&bp, app, ui.ctx());
+        qa_state::begin_search_frame(false);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         bp.workshop.qa_frame(false);
         paint::qa_begin_frame(false);
@@ -7274,7 +7276,7 @@ mod qa_state {
     }
     fn update_running(latest: &mut Option<Snapshot>, running_game: Option<Game>) {
         // Before the first paint, no UI is known. In particular, do not fabricate focus or a page.
-        let s = latest.get_or_insert_with(|| Snapshot { screen: "Unknown", tab: None, focused_id: None,
+        let s = latest.get_or_insert_with(|| Snapshot { search: SearchReport::default(), screen: "Unknown", tab: None, focused_id: None,
             focused_label: None, modal: None, online: false, osk_language: None, osk_preedit_len: None,
             decky_plugin: None, running_game: None,
             #[cfg(target_os = "linux")]
@@ -7292,8 +7294,109 @@ mod qa_state {
     }
     #[derive(Clone, Serialize)]
     struct Game {app_id:u32,name:String}
+    // Only the fixed stage and optional count cross the QA boundary. There is
+    // no free-form text or request/owner/locale/error information to serialize.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub(in crate::bigpicture) enum SearchStoreStage { Debounce, LocaleWait, Loading, Ready, Failed, Unavailable }
+
+    impl SearchStoreStage {
+        pub(in crate::bigpicture) fn from_response<T, E>(locale: bool, result: Option<&Result<T, E>>) -> Self {
+            match result {
+                Some(Ok(_)) => Self::Ready,
+                Some(Err(_)) => Self::Failed,
+                None if locale => Self::Loading,
+                None => Self::LocaleWait,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Default, Serialize)]
+    struct SearchReport {
+        search_store_state: Option<SearchStoreStage>,
+        search_store_total: Option<usize>,
+    }
+
+    // This identity is never serialized or logged. Two edits in the same egui
+    // frame can share a timestamp (e.g. input and a later OSK edit). Compare
+    // their private in-process query identity as well before exporting a count.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct SearchStamp { page: u64, edit: u64, query: u64 }
+    impl SearchStamp {
+        fn of(bp: &BigPicture) -> Self {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            bp.query.trim().hash(&mut h);
+            Self { page: bp.page_since.to_bits(), edit: bp.query_changed.to_bits(), query: h.finish() }
+        }
+    }
+    thread_local! {
+        static SEARCH_FRAME_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static SEARCH_FRAME: std::cell::Cell<Option<(SearchStamp, SearchReport)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn begin_search_frame(enabled: bool) {
+        SEARCH_FRAME_ENABLED.set(enabled);
+        SEARCH_FRAME.set(None);
+    }
+    pub(in crate::bigpicture) fn record_search_store(bp: &BigPicture, stage: SearchStoreStage, total: Option<usize>) {
+        if SEARCH_FRAME_ENABLED.get() {
+            SEARCH_FRAME.set(Some((SearchStamp::of(bp), SearchReport {
+                search_store_state: Some(stage),
+                search_store_total: if stage == SearchStoreStage::Ready { total } else { None },
+            })));
+        }
+    }
+    fn search_report(bp: &BigPicture, page: &Page, modal: Option<&str>) -> SearchReport {
+        if *page != Page::Search || bp.query.trim().is_empty()
+            || !matches!(modal, None | Some("osk")) || bp.is_lock_screen_active() {
+            return SearchReport::default();
+        }
+        SEARCH_FRAME.get()
+            .filter(|(stamp, _)| *stamp == SearchStamp::of(bp))
+            .map(|(_, report)| report).unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn search_store_reports_only_this_frame_no_query_and_no_stale_count() {
+        use SearchStoreStage as S;
+        assert_eq!(S::from_response::<(), ()>(false, None), S::LocaleWait);
+        assert_eq!(S::from_response::<(), ()>(true, None), S::Loading);
+        assert_eq!(S::from_response(true, Some(&Ok::<_, ()>(()))), S::Ready);
+        assert_eq!(S::from_response(true, Some(&Err::<(), _>("private body"))), S::Failed);
+        let mut bp = BigPicture::default();
+        bp.query = "private-query".into();
+        bp.query_changed = 1.0;
+        begin_search_frame(true);
+        for (state, wire) in [(S::Debounce, "debounce"), (S::LocaleWait, "locale_wait"),
+            (S::Loading, "loading"), (S::Ready, "ready"), (S::Failed, "failed"), (S::Unavailable, "unavailable")] {
+            record_search_store(&bp, state, Some(0));
+            let value = serde_json::to_value(search_report(&bp, &Page::Search, None)).unwrap();
+            assert_eq!(value, serde_json::json!({"search_store_state":wire,
+                "search_store_total":if state==S::Ready {Some(0)} else {None}}));
+        }
+        record_search_store(&bp, S::Ready, None);
+        assert_eq!(search_report(&bp, &Page::Search, None).search_store_total, None);
+        assert!(search_report(&bp, &Page::Tab(Tab::Library), None).search_store_state.is_none());
+        assert!(search_report(&bp, &Page::Search, Some("pin_modal")).search_store_state.is_none());
+        bp.query.push('b'); // A late OSK edit can share the same timestamp.
+        assert!(search_report(&bp, &Page::Search, None).search_store_state.is_none());
+        record_search_store(&bp, S::Ready, Some(5));
+        bp.query_changed = 2.0;
+        assert!(search_report(&bp, &Page::Search, None).search_store_state.is_none());
+        bp.query.clear();
+        record_search_store(&bp, S::Ready, Some(7));
+        assert!(search_report(&bp, &Page::Search, None).search_store_state.is_none());
+        begin_search_frame(false);
+        assert!(SEARCH_FRAME.get().is_none());
+    }
+
     #[derive(Clone, Serialize)]
     struct Snapshot {
+        #[serde(flatten)]
+        search: SearchReport,
         screen:&'static str,tab:Option<String>,focused_id:Option<String>,focused_label:Option<String>,
         modal:Option<&'static str>,online:bool,osk_language:Option<&'static str>,
         osk_preedit_len:Option<usize>,decky_plugin:Option<String>,running_game:Option<Game>,
@@ -7369,7 +7472,7 @@ mod qa_state {
         ).is_none());
     }
     pub(super) fn login(ctx:&egui::Context) {
-        if ui_enabled(ctx) {submit(Snapshot{screen:"Login",tab:None,focused_id:None,focused_label:None,
+        if ui_enabled(ctx) {submit(Snapshot {search: SearchReport::default(), screen:"Login",tab:None,focused_id:None,focused_label:None,
             modal:None,online:false,osk_language:None,osk_preedit_len:None,decky_plugin:None,running_game:None,
             #[cfg(target_os = "linux")]
             decky_management:None},None,ctx);}
@@ -7545,7 +7648,7 @@ mod qa_state {
             .map(|f| (Some(f.tab), f.id.map(|id| format!("0x{:016x}", id.value())), f.label, f.plugin))
             .unwrap_or_default();
         Some(LayerFrame { epoch: LayerEpoch::of(state), snapshot: Snapshot {
-            screen: "InGameQam", tab, focused_id, focused_label, modal: Some("quick_access"),
+            search: SearchReport::default(), screen: "InGameQam", tab, focused_id, focused_label, modal: Some("quick_access"),
             online: state.online(), osk_language: None, osk_preedit_len: None,
             decky_plugin, running_game: game(state),
             #[cfg(target_os = "linux")]
@@ -7680,7 +7783,7 @@ mod qa_state {
             .unwrap_or_else(|| label.to_owned());
         paint::qa_begin_frame(false);
         submit(Snapshot {
-            screen: screen(page), tab: Some(format!("{:?}", bp.tab)),
+            search: SearchReport::default(), screen: screen(page), tab: Some(format!("{:?}", bp.tab)),
             focused_id: Some(format!("0x{:016x}", response.id.value())), focused_label: Some(focused_label),
             modal: Some("launch_failure"), online: app.state.online(), osk_language: None,
             osk_preedit_len: None, decky_plugin: None, running_game: game(&app.state),
@@ -7751,7 +7854,7 @@ mod qa_state {
             Some((code, action)) => (Some(code.to_owned()), Some(action.to_owned())),
             None => (focused_id, label),
         };
-        submit(Snapshot{screen:screen(page),tab,focused_id,
+        submit(Snapshot {search: search_report(bp, page, modal), screen:screen(page),tab,focused_id,
             focused_label:label,modal,online:app.state.online(),osk_language:osk_language(bp,modal),
             osk_preedit_len:osk_preedit_len(bp,modal),decky_plugin,running_game,
             #[cfg(target_os = "linux")]
@@ -7838,7 +7941,7 @@ mod qa_state {
 
         #[test]
         fn event_updates_only_game_even_without_a_subsequent_frame() {
-            let mut latest = Some(Snapshot { screen: "GameManage", tab: Some("Installed Files".into()),
+            let mut latest = Some(Snapshot { search: SearchReport::default(), screen: "GameManage", tab: Some("Installed Files".into()),
                 focused_id: Some("0x27".into()), focused_label: Some("Verify".into()), modal: None, online: false,
                 osk_language: None, osk_preedit_len: None,
                 decky_plugin: None, running_game: None,
@@ -7864,7 +7967,7 @@ mod qa_state {
 
         fn candidate(label: &str, plugin: Option<&str>) -> LayerFrame {
             LayerFrame { epoch: PLAYING, snapshot: Snapshot {
-                screen: "InGameQam",
+                search: SearchReport::default(), screen: "InGameQam",
                 tab: Some(if plugin.is_some() { "Decky" } else { "System" }.to_owned()),
                 focused_id: Some("0xaa".to_owned()),
                 focused_label: Some(label.to_owned()),

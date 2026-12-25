@@ -219,6 +219,7 @@ pub fn x_hint(bp: &BigPicture) -> Option<String> {
         ),
         Page::Game(_) => Some(t!("Favorite").into()),
         Page::Install(_) => Some(t!("Desktop shortcut").into()),
+        Page::Search if steam_skin && !bp.search_osk_open => Some(SearchX::for_query(&bp.query).hint()),
         Page::Search | Page::Chat(_) => Some(t!("Keyboard").into()),
         _ => None,
     }
@@ -10256,6 +10257,83 @@ pub(super) fn search_input_id() -> Id {
     Id::unique("bp-search-box")
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SearchX { Keyboard, Clear }
+
+impl SearchX {
+    fn for_query(query: &str) -> Self {
+        if query.trim().is_empty() { Self::Keyboard } else { Self::Clear }
+    }
+    fn hint(self) -> String {
+        match self {
+            Self::Keyboard => t!("Keyboard").into(),
+            Self::Clear => i18n::steam_loc_or("#Clear", t!("Clear")),
+        }
+    }
+    fn apply(self, bp: &mut BigPicture, now: f64) {
+        match self {
+            Self::Keyboard => { bp.search_osk_open = true; bp.osk.reset_focus(); }
+            Self::Clear => {
+                bp.query.clear();
+                bp.submitted.clear();
+                bp.query_changed = now;
+            }
+        }
+    }
+}
+
+// Three stops sampled on the unobstructed Search margin, anchored to the
+// viewport rather than the scrolling results so the material stays put.
+fn search_background_mesh(rect: Rect) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    for (y, color) in [
+        (rect.top(), Color32::from_rgb(6, 10, 14)),
+        (rect.center().y, Color32::from_rgb(9, 14, 20)),
+        (rect.bottom(), Color32::from_rgb(13, 19, 26)),
+    ] {
+        mesh.colored_vertex(pos2(rect.left(), y), color);
+        mesh.colored_vertex(pos2(rect.right(), y), color);
+    }
+    for start in [0, 2] {
+        mesh.add_triangle(start, start + 1, start + 2);
+        mesh.add_triangle(start + 2, start + 1, start + 3);
+    }
+    mesh
+}
+
+#[cfg(test)]
+mod w108_search_tests {
+    use super::*;
+    #[test]
+    fn search_background_three_anchored_stops() {
+        let m = search_background_mesh(Rect::from_min_max(pos2(4., 12.), pos2(100., 92.)));
+        assert_eq!(m.indices.len(), 12);
+        assert_eq!(m.vertices.len(), 6);
+        for (pair, (y, rgb)) in m.vertices.chunks_exact(2).zip([
+            (12., [6, 10, 14]), (52., [9, 14, 20]), (92., [13, 19, 26])
+        ]) {
+            assert_eq!(pair[0].pos, pos2(4., y)); assert_eq!(pair[1].pos, pos2(100., y));
+            assert!(pair.iter().all(|v| v.color == Color32::from_rgb(rgb[0], rgb[1], rgb[2])));
+        }
+    }
+    #[test]
+    fn search_x_uses_same_query_for_footer_and_action() {
+        let mut bp = BigPicture::default();
+        bp.query = " tunic ".into(); bp.submitted = "tunic".into();
+        let action = SearchX::for_query(&bp.query);
+        assert_eq!(action, SearchX::Clear);
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || assert_eq!(action.hint(), "清除"));
+        action.apply(&mut bp, 9.25);
+        assert!(bp.query.is_empty() && bp.submitted.is_empty() && !bp.search_osk_open);
+        assert_eq!(bp.query_changed, 9.25);
+        let action = SearchX::for_query("   ");
+        assert_eq!(action, SearchX::Keyboard);
+        assert_eq!(action.hint(), t!("Keyboard"));
+        action.apply(&mut bp, 10.0);
+        assert!(bp.search_osk_open);
+    }
+}
+
 fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let s = f.s;
     let mut y = top + 16.0 * s;
@@ -10273,15 +10351,16 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         // (zero duplicate in-page search box, zero Aurora `heading()`, zero `paint_focus_glow_ring`),
         // opening straight into the centered `All / Library / Store / Friends` `GamepadTabbedPage` strip.
         let vs = steam_views_scale(bp, ui, f);
-        let vp_fill = Rect::from_min_size(
-            pos2(f.view.left(), top),
-            vec2(f.view.width(), f.view.height().max(720.0 * vs)),
-        );
-        ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, super::steam_skin::SpPalette::GREYNEUTRAL_2);
-        let entry = library_search_entry::Entry::prepare(bp, ui, f);
+        ui.painter().add(search_background_mesh(f.view));
+        let mut entry = library_search_entry::Entry::prepare(bp, ui, f);
         if !bp.search_osk_open && ui.is_enabled() && f.x && entry.accepts_inputs() {
-            bp.search_osk_open = true;
-            bp.osk.reset_focus();
+            let action = SearchX::for_query(&bp.query);
+            action.apply(bp, f.now);
+            if action == SearchX::Clear {
+                // Invalidate this visit's issued flag/counts before painting the idle frame.
+                entry = library_search_entry::Entry::prepare(bp, ui, f);
+            }
+            ui.ctx().request_repaint();
         }
         let browse_hits = ui.is_enabled() && !bp.search_osk_open;
         if bp.search_osk_open {
