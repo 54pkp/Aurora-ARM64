@@ -2023,7 +2023,7 @@ mod tests {
             let deny = qa_id("decky-deny");
             let mut visible = false;
             let mut pointer_busy = true;
-            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), focused: true, ..Default::default() }, |ui| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), focused: true, ..Default::default() }, |ui| {
                 let focus = &mut qa.sections[Section::Decky.index()].focus;
                 focus.current = Some(deny);
                 focus.begin_drawer(ui, None, false, |_| false, false);
@@ -2053,6 +2053,8 @@ mod tests {
             assert!(qa.decky.detail.is_none() && !qa.pending.press);
             qa.input(&[(Press::A, false)], 2.);
             assert!(!qa.pending.press && qa.closing.is_none());
+            // CPU-only fixture: no integration consumes the font atlas upload.
+            output.textures_delta.clear();
         }
     }
 

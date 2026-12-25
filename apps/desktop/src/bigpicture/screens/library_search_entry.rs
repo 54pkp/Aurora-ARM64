@@ -2063,8 +2063,8 @@ mod re5_search_geometry_tests {
                 w::ImageState::Missing
             });
         });
-        out.textures_delta.clear();
         assert_eq!((qa.loading_count, qa.missing_count, qa.title_count, qa.title_during_loading_count), (1, 0, 1, 1));
+        out.textures_delta.clear();
     }
 
     #[test]

@@ -95,7 +95,6 @@ mod tests {
             assert_eq!(c.will_discard(), first);
             assert_eq!(take(c), None);
         });
-        out.textures_delta.clear();
         assert_eq!(out.platform_output.num_completed_passes, 2);
         assert_eq!(observed.len(), 2);
         let colors: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
@@ -114,6 +113,7 @@ mod tests {
         ctx.run_ui(Default::default(), |ui| next = Some(ui.ctx().cumulative_pass_nr())).textures_delta.clear();
         assert!(next.is_some());
         assert_eq!(take(&ctx), next);
+        out.textures_delta.clear();
     }
 
     #[test]
