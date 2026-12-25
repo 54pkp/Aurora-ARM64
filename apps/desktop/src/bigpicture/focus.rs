@@ -445,6 +445,30 @@ impl Focus {
         }
     }
 
+    /// General Properties is a single-column form. Actual registration order,
+    /// not global geometric distance or the visible clip, defines Up/Down.
+    /// Offscreen Page rows remain reachable and the host reveals them.
+    pub(super) fn keep_general_page_vertical(&mut self, id: Id, dir: Dir) {
+        if !matches!(dir, Dir::Up | Dir::Down) { return; }
+        let mut rows = Vec::new();
+        for item in &self.last {
+            if item.place == Place::Page && item.rect.is_positive()
+                && rect_is_finite(item.rect) && !rows.contains(&item.id)
+            {
+                rows.push(item.id);
+            }
+        }
+        let Some(index) = rows.iter().position(|&row| row == id) else { return; };
+        let target = match dir {
+            Dir::Up => index.checked_sub(1).and_then(|i| rows.get(i)).copied(),
+            Dir::Down => rows.get(index + 1).copied(),
+            _ => None,
+        }.unwrap_or(id);
+        if self.current != Some(target) || target != id {
+            self.redirect_direction(target);
+        }
+    }
+
     pub(super) fn direction_source_steppable(&self, id: Id) -> bool {
         self.last_steppable.contains(&id)
     }

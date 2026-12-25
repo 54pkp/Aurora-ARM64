@@ -3329,7 +3329,22 @@ fn properties_column_move(
             true
         }
         (Some(dir @ (Dir::Up | Dir::Down)), Some(id)) => {
-            focus.keep_page_vertical(id, dir);
+            if active == GamePropertiesTab::General {
+                if matches!(focus.direction_source(), Some((_, Place::Page))) {
+                    focus.keep_general_page_vertical(id, dir);
+                } else if let Some(index) = tabs.iter().position(|tab| tab.id() == id) {
+                    // Vertical navigation in the rail never falls into header chrome.
+                    let next = if dir == Dir::Down {
+                        (index + 1).min(tabs.len() - 1)
+                    } else { index.saturating_sub(1) };
+                    focus.redirect_direction(tabs[next].id());
+                } else if dir == Dir::Down && super::super::is_bar_id(id) {
+                    // A retained global header focus re-enters the actual active rail.
+                    focus.redirect_direction(active.id());
+                }
+            } else {
+                focus.keep_page_vertical(id, dir);
+            }
             false
         }
         (Some(Dir::Left), Some(id)) if matches!(focus.direction_source(), Some((_, Place::Page)))
@@ -4006,11 +4021,28 @@ fn draw_properties_inner(
     // The secondary heading action stays reachable, but is not the entry row.
     let enter_controls = bp.focus.take_first_page_entry();
     let mut expanded = ui.ctx().data(|d| d.get_temp::<bool>(advanced_key)).unwrap_or(false);
-    if calibrated && bp.manage.launch.is_none()
-        && general_fold::advanced(ui, &mut bp.focus, clip, form.rect(Band::Title), advanced_key, expanded, unit) {
-        expanded = !expanded;
-        ui.ctx().data_mut(|d| d.insert_temp(advanced_key, expanded));
+    let overlay_id = Id::unique(("bp-manage-overlay", id));
+    // The official compact first fold omits Language and cloud action rows.
+    // Down from its first control unfolds those real rows without activating
+    // the overlay or transferring an A press to a newly exposed control.
+    let unfold_on_down = calibrated && !expanded && bp.manage.launch.is_none()
+        && bp.focus.last_dir == Some(Dir::Down)
+        && bp.focus.direction_source() == Some((overlay_id, Place::Page));
+    if unfold_on_down {
+        expanded = true;
+        bp.focus.redirect_direction(overlay_id);
+        bp.focus.take_press();
+        ui.ctx().data_mut(|d| d.insert_temp(advanced_key, true));
         ui.ctx().request_repaint();
+    }
+    if calibrated && bp.manage.launch.is_none() {
+        if general_fold::advanced(ui, &mut bp.focus, clip, form.rect(Band::Title), advanced_key, expanded, unit) {
+            expanded = !expanded;
+            ui.ctx().data_mut(|d| d.insert_temp(advanced_key, expanded));
+            ui.ctx().request_repaint();
+        }
+        record_qa_focus_label(advanced_key, form.rect(Band::Title), clip,
+            bp.focus.current == Some(advanced_key), if expanded { t!("General") } else { t!("More options") });
     }
     bp.focus.set_first_page_entry(enter_controls);
     let compact = calibrated && !expanded;
@@ -4100,10 +4132,18 @@ fn draw_properties_inner(
                     t!("In-game overlay"), None, snap.overlay_on, s,
                 ).activated
             };
+            let overlay_rect = if compact { form.rect(Band::Overlay) } else { overlay_tile };
+            record_qa_focus_label(overlay_id, overlay_rect, clip, bp.focus.current == Some(overlay_id),
+                if compact || odin_body { t!("Enable the Steam Overlay while in-game") } else { t!("In-game overlay") });
             if overlay_hit {
                 with_library(f.app, f.actions, |lib, _| {
                     lib.set_game_overlay(id, !snap.overlay_on)
                 });
+            }
+            if unfold_on_down {
+                // Next actual registered Page row; an absent/read-only
+                // language row registers nothing. The hint is consumed once.
+                bp.focus.set_first_page_entry(true);
             }
             y += tile_h + if odin_body { card_gap } else { 6.0 * s };
 
@@ -4148,6 +4188,11 @@ fn draw_properties_inner(
                 } else { primitives::sp_row_action(ui, &mut bp.focus, resolution_id,
                     Rect::from_min_size(pos2(left, y), vec2(width, row_h)), clip, t!("Maximum game resolution"),
                     Some(t!("Requires Gamescope at launch")), Some(value), false, s).activated };
+                let resolution_rect = if compact { form.rect(Band::Resolution) } else {
+                    Rect::from_min_size(pos2(left, y), vec2(width, res_h))
+                };
+                record_qa_focus_label(resolution_id, resolution_rect, clip, bp.focus.current == Some(resolution_id),
+                    t!("Maximum game resolution"));
                 if resolution_hit {
                     active_dropdown = Some(PropertiesDropdownKind::Resolution);
                     ui.ctx().request_repaint();
@@ -4178,6 +4223,13 @@ fn draw_properties_inner(
                 } else { primitives::sp_row_toggle(ui, &mut bp.focus, internal_id,
                     Rect::from_min_size(pos2(left, y), vec2(width, row_h)), clip, t!("Apply to internal display"),
                     None, cfg.apply_resolution_to_internal, s).activated };
+                if cfg.resolution_override.is_some() {
+                    let internal_rect = if compact { form.rect(Band::Internal) } else {
+                        Rect::from_min_size(pos2(left, y), vec2(width, int_h))
+                    };
+                    record_qa_focus_label(internal_id, internal_rect, clip, bp.focus.current == Some(internal_id),
+                        t!("Apply to internal display"));
+                }
                 if internal_hit {
                     if let Err(err) = client::runtime_config::set_apply_resolution_to_internal(id, !cfg.apply_resolution_to_internal) {
                         f.actions.push(extensions::Action::Toast(t!("Display preference could not be saved: {err}", err = err.to_string())));
@@ -4284,6 +4336,10 @@ fn draw_properties_inner(
                         t!("Keep saves in sync with Steam Cloud"), note, cloud_on, s,
                     ).activated
                 };
+                let cloud_rect = if compact { form.rect(Band::Cloud) } else { cloud_tile };
+                let cloud_label = if compact { t!("Keep {game} saves in Steam Cloud", game = name.clone()) }
+                    else { t!("Keep saves in sync with Steam Cloud").to_owned() };
+                record_qa_focus_label(cloud_id, cloud_rect, clip, bp.focus.current == Some(cloud_id), &cloud_label);
                 if cloud_hit {
                     with_library(f.app, f.actions, |lib, cx| {
                         lib.set_game_cloud(cx, id, !cloud_on)
@@ -4379,11 +4435,14 @@ fn draw_properties_inner(
                     } else {
                         let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
                         y += row_h;
-                        primitives::sp_row_action(
-                            ui, &mut bp.focus, Id::unique(("bp-manage-cloud-check", id)), r, clip,
+                        let refresh_id = Id::unique(("bp-manage-cloud-check", id));
+                        let hit = primitives::sp_row_action(
+                            ui, &mut bp.focus, refresh_id, r, clip,
                             t!("Refresh cloud files"), None,
                             if cloud_locked { Some(t!("Busy")) } else { None }, false, s,
-                        ).activated
+                        );
+                        record_qa_focus_label(refresh_id, r, clip, hit.focused, t!("Refresh cloud files"));
+                        hit.activated
                     };
                     if refresh_act {
                         if cloud_locked {
@@ -4418,10 +4477,13 @@ fn draw_properties_inner(
                     } else {
                         let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
                         y += row_h;
-                        primitives::sp_row_action(
-                            ui, &mut bp.focus, Id::unique(("bp-manage-cloud-sync", id)), r, clip,
+                        let sync_id = Id::unique(("bp-manage-cloud-sync", id));
+                        let hit = primitives::sp_row_action(
+                            ui, &mut bp.focus, sync_id, r, clip,
                             sync_label, None, None, false, s,
-                        ).activated
+                        );
+                        record_qa_focus_label(sync_id, r, clip, hit.focused, sync_label);
+                        hit.activated
                     };
                     if sync_act {
                         if cloud_locked {
@@ -6723,6 +6785,7 @@ mod tests {
         for (id, name, installed) in [(70300, "VVVVVV", true), (29, "BC-29", false)] {
             app.state.apps = Some([(id, model::OwnedApp {
                 app_id: id, name: name.into(), kind: "game".into(),
+                supported_languages: vec!["english".into(), "schinese".into()],
                 cloud: Some(Default::default()), ..Default::default()
             })].into_iter().collect());
             app.local.games.clear();
@@ -6757,7 +6820,14 @@ mod tests {
             // Reopened rail: no previous registered rectangle at all.
             let first = scene.enter(general, false, installed);
             assert!(scene.bp.focus.direction_source().is_none());
-            scene.down_and_back(general, first);
+            if installed {
+                // Actual General page, initially compact, then down through
+                // every available normal Properties row. No A, no sync, no
+                // toggle. The isolated demo client never sends live cloud I/O.
+                scene.w105_general_cloud_traversal();
+            } else {
+                scene.down_and_back(general, first);
+            }
             // Normal registered frame, both Right and A.
             scene.frame(None, false, 0);
             scene.enter(general, false, installed);
@@ -6971,6 +7041,7 @@ mod tests {
             let now = 1.0 + self.ctx.cumulative_frame_nr() as f64 / 60.0;
             let mut compact = false;
             self.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+                crate::bigpicture::qa_state::begin_explicit_labels(true);
                 self.bp.focus.begin(ui, dir, a);
                 let mut content = menu::clipped_child(ui, view, view);
                 let mut actions = Vec::new();
@@ -6983,6 +7054,11 @@ mod tests {
                     view.top() - self.scroll.pos, self.id);
                 let margin = general_reveal_margin(self.ctx, &Page::GameManage(self.id));
                 compact = margin.is_some();
+                // Real global header Search ID, registered after Properties
+                // like chrome::draw_top_bar. QA064 shows this header focused.
+                self.bp.focus.item(ui, chrome::top_search_id(),
+                    Rect::from_min_size(pos2(screen.right() - 440.0, 0.0), vec2(57.0, 57.0)),
+                    screen, Place::Bar);
                 let tab = self.bp.manage.property_tab.id();
                 self.bp.focus.end(&[self.bp.preferred.unwrap_or(tab)], tab);
                 if self.bp.focus.moved && let Some((row, Place::Page)) = self.bp.focus.focused() {
@@ -6994,6 +7070,56 @@ mod tests {
                 assert!(actions.is_empty(), "navigation must not submit any action");
             }).textures_delta.clear();
             compact
+        }
+
+        fn w105_assert_row(&self, expected: Id, label: &str) {
+            self.at(GamePropertiesTab::General, Place::Page);
+            assert_eq!(self.bp.focus.current, Some(expected), "wrong focus for {label}");
+            let (r, _) = self.bp.focus.focused().expect("actual row");
+            assert_eq!(crate::bigpicture::qa_state::lookup_explicit_label(Some(expected), r).as_deref(),
+                Some(label), "missing/wrong real QA label for {label}");
+        }
+
+        fn w105_general_cloud_traversal(&mut self) {
+            let id = self.id;
+            let overlay = Id::unique(("bp-manage-overlay", id));
+            let language = Id::unique(("bp-manage-language", id));
+            let cloud = Id::unique(("bp-manage-cloud-toggle", id));
+            let refresh = Id::unique(("bp-manage-cloud-check", id));
+            let sync = Id::unique(("bp-manage-cloud-sync", id));
+            self.w105_assert_row(overlay, t!("Enable the Steam Overlay while in-game"));
+            // Compact initial fold does not contain the omitted native actions.
+            assert!(!self.bp.focus.exists(refresh) && !self.bp.focus.exists(sync));
+            let mut rows = vec![(language, t!("Language"))];
+            #[cfg(target_os = "linux")]
+            rows.push((Id::unique(("bp-manage-resolution", id)), t!("Maximum game resolution")));
+            rows.extend([(cloud, t!("Keep saves in sync with Steam Cloud")),
+                (refresh, t!("Refresh cloud files")), (sync, t!("Sync now"))]);
+            for &(row, label) in &rows {
+                assert!(!self.frame(Some(Dir::Down), false, 0), "Down must reveal the real expanded form");
+                self.w105_assert_row(row, label);
+            }
+            assert!(self.scroll.target > 0.0, "offscreen cloud actions must reveal");
+            // Reverse without activating, then Left always returns to the rail.
+            for &(row, label) in rows[..rows.len()-1].iter().rev() {
+                self.frame(Some(Dir::Up), false, 0);
+                self.w105_assert_row(row, label);
+            }
+            self.frame(Some(Dir::Up), false, 0);
+            self.w105_assert_row(overlay, t!("Enable the Steam Overlay while in-game"));
+            self.back_to(GamePropertiesTab::General);
+            // Recover the observed global header focus; Right then returns to
+            // the body first row, and repeated Down no longer stalls or escapes.
+            self.bp.focus.current = Some(chrome::top_search_id());
+            self.frame(Some(Dir::Down), false, 0);
+            self.at(GamePropertiesTab::General, Place::Bar);
+            self.frame(Some(Dir::Right), false, 0);
+            self.w105_assert_row(overlay, t!("Enable the Steam Overlay while in-game"));
+            self.frame(Some(Dir::Down), false, 0);
+            self.w105_assert_row(language, t!("Language"));
+            self.back_to(GamePropertiesTab::General);
+            crate::bigpicture::qa_state::begin_explicit_labels(false);
+            println!("W105_REAL_GENERAL_CLOUD_TRAVERSAL_OK");
         }
 
         fn at(&self, tab: GamePropertiesTab, place: Place) {
@@ -7032,7 +7158,9 @@ mod tests {
             assert!(self.bp.focus.moved);
             assert_eq!(overlay_on(self.app), before, "A on the rail must not toggle Overlay");
             if tab == GamePropertiesTab::General {
-                assert_eq!(compact, installed, "must exercise VVVVVV's actual compact form");
+                let advanced_key = Id::unique(("general-fold-advanced", self.app.state.steam_id, id));
+                let expanded = self.ctx.data(|d| d.get_temp::<bool>(advanced_key)).unwrap_or(false);
+                assert_eq!(compact, installed && !expanded, "compact remains the initial form; navigating can unfold it");
                 let overlay = Id::unique(("bp-manage-overlay", id));
                 let advanced = Id::unique(("general-fold-advanced", self.app.state.steam_id, id));
                 if installed {
@@ -7049,6 +7177,65 @@ mod tests {
                 assert!(self.bp.manage.gap5_tools.is_none(), "rail A must not activate the picker");
             }
             focused
+        }
+    }
+
+    #[test]
+    fn w105_general_ordered_cloud_focus_ignores_chrome_and_offscreen_gaps() {
+        let tab = GamePropertiesTab::General;
+        let tabs = [tab, GamePropertiesTab::Compatibility, GamePropertiesTab::Updates];
+        let id = 42_u32;
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+                let viewport = Rect::from_min_max(pos2(0.0, 40.0), pos2(screen.right(), 720.0));
+                let layout = compute_properties_layout(viewport, 1.0);
+                let mut focus = Focus::default();
+                let overlay = Id::unique(("bp-manage-overlay", id));
+                let language = Id::unique(("bp-manage-language", id));
+                let resolution = Id::unique(("bp-manage-resolution", id));
+                let cloud = Id::unique(("bp-manage-cloud-toggle", id));
+                let refresh = Id::unique(("bp-manage-cloud-check", id));
+                let sync = Id::unique(("bp-manage-cloud-sync", id));
+                let rows = [(overlay,t!("Enable the Steam Overlay while in-game")), (language,t!("Language")),
+                    (resolution,t!("Maximum game resolution")), (cloud,t!("Keep saves in sync with Steam Cloud")),
+                    (refresh,t!("Refresh cloud files")), (sync,t!("Sync now"))];
+                focus.current = Some(chrome::top_search_id());
+                let mut sequence = vec![(None, chrome::top_search_id()), (Some(Dir::Down), tab.id()), (Some(Dir::Right), overlay)];
+                sequence.extend(rows[1..].iter().map(|&(row,_)| (Some(Dir::Down),row)));
+                sequence.extend(rows[..rows.len()-1].iter().rev().map(|&(row,_)| (Some(Dir::Up),row)));
+                sequence.push((Some(Dir::Left),tab.id()));
+                for (dir, expected) in sequence {
+                    crate::bigpicture::qa_state::begin_explicit_labels(true);
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        focus.begin(ui,dir,false);
+                        let enter = properties_column_move(&mut focus,tab,&tabs,false);
+                        paint_properties_left_rail(ui,&mut focus,layout,(id,"Fixture"),tab,&tabs,false,(1.0,1.0),RailProfile::OdinWide);
+                        focus.set_first_page_entry(enter);
+                        let left=layout.content_rect.left()+30.0;
+                        let width=layout.content_rect.width()-60.0;
+                        let row=|y| Rect::from_min_size(pos2(left,y),vec2(width,56.0));
+                        let clip=layout.content_rect;
+                        assert!(!paint_properties_card_toggle(ui,&mut focus,overlay,row(100.0),clip,rows[0].1,None,true,1.0));
+                        assert!(!paint_property_language_entry(ui,&mut focus,language,row(170.0),clip,"English",1.0,PropertyLanguageAccess::Select,true));
+                        assert!(!paint_properties_card_dropdown(ui,&mut focus,resolution,row(280.0),clip,rows[2].1,None,"Default",1.0));
+                        assert!(!paint_properties_card_toggle(ui,&mut focus,cloud,row(540.0),clip,rows[3].1,None,true,1.0));
+                        assert!(!paint_properties_card_action(ui,&mut focus,refresh,row(790.0),clip,rows[4].1,None,Some(t!("Refresh")),false,1.0));
+                        assert!(!paint_properties_card_action(ui,&mut focus,sync,row(870.0),clip,rows[5].1,None,Some(rows[5].1),false,1.0));
+                        focus.set_first_page_entry(false);
+                        focus.item(ui,chrome::top_search_id(),Rect::from_min_size(pos2(screen.right()-300.0,0.0),vec2(40.0,40.0)),screen,Place::Bar);
+                        focus.end(&[tab.id()],tab.id());
+                        assert_eq!(focus.current,Some(expected),"{lang:?} {dir:?}");
+                        if let Some((_,label)) = rows.iter().find(|(row,_)| *row==expected) {
+                            let (r,place)=focus.focused().unwrap();
+                            assert_eq!(place,Place::Page);
+                            assert_eq!(crate::bigpicture::qa_state::lookup_explicit_label(Some(expected),r).as_deref(),Some(*label));
+                        }
+                    }).textures_delta.clear();
+                }
+                crate::bigpicture::qa_state::begin_explicit_labels(false);
+            });
         }
     }
 
