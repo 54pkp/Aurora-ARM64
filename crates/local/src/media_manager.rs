@@ -706,8 +706,8 @@ fn measured_clip_seconds<R: std::io::Read + std::io::Seek>(r: &mut R, display: b
 }
 
 /// A bounded, read-only structural test, not a decoder. Refuse header-only/truncated
-/// cuts. Finalized MKV/WebM and fragmented MP4 may legitimately lack a duration;
-/// those remain playable but never acquire an invented trim limit.
+/// cuts and standalone DASH media segments. A self-contained fragmented MP4 or
+/// MKV/WebM can carry payload without a known duration or trim limit.
 pub fn clip_has_media_payload<R: std::io::Read + std::io::Seek>(r: &mut R) -> bool {
     use std::io::SeekFrom;
     fn inspect<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<bool> {
@@ -722,12 +722,45 @@ pub fn clip_has_media_payload<R: std::io::Read + std::io::Seek>(r: &mut R) -> bo
             for _ in 1..n { value = (value << 8) | word(r, 1)?; }
             Some((value, !tag && value == (1u64 << (7*n)) - 1))
         }
+        fn mp4_box(r: &mut (impl std::io::Read + std::io::Seek), pos: u64, limit: u64)
+            -> Option<(u64, u64, u64)>
+        {
+            r.seek(SeekFrom::Start(pos)).ok()?;
+            let n = word(r, 4)?;
+            let tag = word(r, 4)?;
+            let size = match n { 0 => limit.checked_sub(pos)?, 1 => word(r, 8)?, _ => n };
+            let end = pos.checked_add(size)?;
+            let payload = r.stream_position().ok()?;
+            (payload <= end && end <= limit).then_some((tag, payload, end))
+        }
+        fn movie_header(r: &mut (impl std::io::Read + std::io::Seek), mut pos: u64, limit: u64)
+            -> Option<bool>
+        {
+            let mut found = false;
+            for _ in 0..256 {
+                if pos == limit { return Some(found); }
+                let (tag, payload, end) = mp4_box(r, pos, limit)?;
+                if tag == u64::from(u32::from_be_bytes(*b"mvhd")) {
+                    if found || payload == end { return None; }
+                    let offset = match word(r, 1)? {
+                        0 if end - payload >= 20 => 12,
+                        1 if end - payload >= 32 => 20,
+                        _ => return None,
+                    };
+                    r.seek(SeekFrom::Start(payload + offset)).ok()?;
+                    if word(r, 4)? == 0 { return None; }
+                    found = true;
+                }
+                pos = end;
+            }
+            None
+        }
         let mut limit = r.seek(SeekFrom::End(0)).ok()?;
         r.seek(SeekFrom::Start(0)).ok()?;
         let ebml = word(r, 4)? == 0x1a45dfa3;
-        let (mut pos, mut level, mut movie, mut media) = (0u64, 0, false, false);
+        let (mut pos, mut level, mut brand, mut movie, mut media) = (0u64, 0, false, false, false);
         for _ in 0..4096 {
-            if pos == limit { return Some(!ebml && movie && media); }
+            if pos == limit { return Some(!ebml && brand && movie && media); }
             r.seek(SeekFrom::Start(pos)).ok()?;
             if ebml {
                 let (tag, _) = vint(r, true)?;
@@ -746,14 +779,19 @@ pub fn clip_has_media_payload<R: std::io::Read + std::io::Seek>(r: &mut R) -> bo
                     _ => pos = end,
                 }
             } else {
-                let n = word(r, 4)?;
-                let kind = word(r, 4)?;
-                let size = match n { 0 => limit.checked_sub(pos)?, 1 => word(r, 8)?, _ => n };
-                let end = pos.checked_add(size)?;
-                let payload = r.stream_position().ok()?;
-                if end > limit || end < payload { return None; }
-                movie |= kind == u64::from(u32::from_be_bytes(*b"moov")) && end-payload >= 8;
-                media |= kind == u64::from(u32::from_be_bytes(*b"mdat")) && end > payload;
+                let (kind, payload, end) = mp4_box(r, pos, limit)?;
+                match u32::try_from(kind).ok()?.to_be_bytes() {
+                    tag if tag == *b"ftyp" => {
+                        if brand || end - payload < 8 || (end - payload) % 4 != 0 { return None; }
+                        brand = true;
+                    }
+                    tag if tag == *b"moov" => {
+                        if movie || !movie_header(r, payload, end)? { return None; }
+                        movie = true;
+                    }
+                    tag if tag == *b"mdat" && end > payload => media = true,
+                    _ => {}
+                }
                 pos = end;
             }
         }
@@ -1837,6 +1875,33 @@ mod tests {
         data.extend_from_slice(b"\x00\x00\x00\x09mdat");
         data.push(marker);
         data
+    }
+
+    #[test]
+    fn w115_media_payload_rejects_unassembled_segments_and_truncated_containers() {
+        use std::io::Cursor;
+        let whole = indexed_movie(4, 1);
+        let valid = |bytes: &[u8]| clip_has_media_payload(&mut Cursor::new(bytes));
+        assert!(valid(&whole));
+
+        let mut fragment = b"\x00\x00\x00\x10stypmsdh\x00\x00\x00\x00\x00\x00\x00\x08moof".to_vec();
+        fragment.extend_from_slice(&whole[whole.len() - 9..]);
+        assert!(!valid(&fragment));
+        fragment[4..8].copy_from_slice(b"ftyp");
+        assert!(!valid(&fragment), "naming a segment MP4 does not provide initialization");
+        assert!(!valid(&whole[16..]), "segment/file without standalone MP4 type");
+        assert!(!valid(&whole[..whole.len() - 9]), "initialization has no sample data");
+        assert!(!valid(&whole[..whole.len() - 1]), "mdat payload truncated");
+        let mut invalid_movie = whole.clone();
+        invalid_movie[28..32].copy_from_slice(b"free");
+        assert!(!valid(&invalid_movie), "a moov shell is not movie initialization");
+
+        let mut initialized = whole[..whole.len() - 9].to_vec();
+        initialized[48..52].fill(0);
+        initialized.extend_from_slice(b"\x00\x00\x00\x08moof");
+        initialized.extend_from_slice(&whole[whole.len() - 9..]);
+        assert!(valid(&initialized), "unknown duration is not missing payload");
+        assert_eq!(clip_trim_limit_secs(&mut Cursor::new(&initialized)), None);
     }
 
     #[test]

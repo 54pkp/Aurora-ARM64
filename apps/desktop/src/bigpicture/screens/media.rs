@@ -501,18 +501,27 @@ fn scan_filtered_with_recordings(
                 Err(e) => return Err(e),
             };
             if meta.is_file() {
-                let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                let name = entry.file_name();
+                let thumb_stamp = entry_stamp(&name, &meta);
+                let duration_secs = if is_clip_file(Path::new(&name)) {
+                    let Some(expected) = thumb_stamp else { continue; };
+                    let Ok(mut file) = OpenOptions::new().read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(fd(dir).join(&name)) else { continue; };
+                    if file.metadata().ok().and_then(|m| entry_stamp(&name, &m)) != Some(expected)
+                        || !local::media_manager::clip_has_media_payload(&mut file) {
+                        continue;
+                    }
+                    let duration = local::media_manager::clip_trim_limit_secs(&mut file);
+                    if std::fs::symlink_metadata(fd(dir).join(&name)).ok()
+                        .and_then(|m| entry_stamp(&name, &m)) != Some(expected) {
+                        continue;
+                    }
+                    duration
+                } else { None };
                 files.push(MediaEntry {
-                    thumb_stamp: entry_stamp(&entry.file_name(), &meta),
-                    modified,
-                    name: entry.file_name(),
-                    size_bytes: meta.len(),
-                    duration_secs: if is_clip_file(&entry.path()) {
-                        OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                            .open(fd(dir).join(entry.file_name())).ok().and_then(|mut file|
-                                local::media_manager::clip_trim_limit_secs(&mut file))
-                    } else { None },
-                    source: EntrySource::Primary,
+                    thumb_stamp, name, modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                    size_bytes: meta.len(), duration_secs, source: EntrySource::Primary,
                 });
             }
         }
@@ -1048,11 +1057,12 @@ fn decode_entry(
     };
     id = identity(&meta);
     if is_clip_file(Path::new(name)) {
-        use std::os::unix::fs::MetadataExt;
-        if !meta.is_file() || meta.len() == 0 {
+        let Some(clip_stamp) = entry_stamp(name, &meta) else {
+            return (id, Err(ShotError::Corrupt));
+        };
+        if !local::media_manager::clip_has_media_payload(&mut file) {
             return (id, Err(ShotError::Corrupt));
         }
-        let clip_stamp = FileStamp(meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec());
         let Some(validated) = resolve_validated_clip_path(dir_path, name, &meta) else {
             return (id, Err(ShotError::Missing));
         };
@@ -1360,6 +1370,55 @@ struct CloudShot {
     size: u64,
 }
 
+// Keep well below the shared, 64-entry Hub cache. Request the next missing
+// page only after a contiguous successful prefix, never fan out on a large total.
+const MEDIA_CLOUD_PAGE_LIMIT: u32 = 32;
+struct CloudGalleryQuery {
+    owner: u64,
+    filter: client::hub::UserFilter,
+    language: String,
+}
+
+impl CloudGalleryQuery {
+    fn key(&self, page: u32) -> String {
+        client::hub::localized_user_files_key(
+            self.owner, client::hub::FileKind::Screenshots, self.filter, page, &self.language,
+        )
+    }
+
+    fn available<'a>(&self, hub: &'a client::hub::Cache)
+        -> (Vec<&'a client::hub::FileEntry>, Option<(u32, String)>)
+    {
+        let per_page = u64::from(client::hub::USER_PAGE);
+        let mut last = MEDIA_CLOUD_PAGE_LIMIT;
+        let mut entries = Vec::new();
+        for number in 1..=MEDIA_CLOUD_PAGE_LIMIT {
+            if number > last { break; }
+            let key = self.key(number);
+            let Some(result) = hub.files.get(&key) else { return (entries, Some((number, key))); };
+            let Ok(page) = result else { break; };
+            // The server total describes pre-filtered page positions. An empty
+            // filtered page does not mean EOF; never count our deduplicated rows.
+            let limit = page.total.div_ceil(per_page)
+                .clamp(1, u64::from(MEDIA_CLOUD_PAGE_LIMIT)) as u32;
+            if number > limit || page.items.len() > per_page as usize { break; }
+            last = last.min(limit);
+            entries.extend(&page.items);
+        }
+        (entries, None)
+    }
+
+    fn current_shot(&self, hub: &client::hub::Cache, shot: &CloudShot) -> bool {
+        let key = self.key(1);
+        if key != shot.key { return false; }
+        let (items, _) = self.available(hub);
+        // A conflict on any loaded page retires even an already-open viewer.
+        unique_cloud_shots(&key, self.owner, self.filter.app_id,
+            items.into_iter().filter(|item| item.id == shot.file_id))
+            .iter().any(|current| current == shot)
+    }
+}
+
 fn cloud_image_url(raw: Option<&str>) -> Option<String> {
     let raw = raw?;
     let url = reqwest::Url::parse(raw).ok()?;
@@ -1410,36 +1469,43 @@ impl SteamMediaRow {
     }
 }
 
-// No PublishedFile ID is present in Album. Match only a single exact same-app,
-// same-basename, same-size, same-second screenshot pair; a title/size/time alone,
-// ambiguous duplicates, and clips are NOT sufficient to hide a distinct record.
-fn exact_local_cloud_candidate(album: &Album, scope: AppId, shot: &CloudShot, i: usize) -> bool {
-    shot.size != 0 && shot.created != 0
-        && album_entry_app_id(album, i, scope) == Some(shot.app_id)
-        && !shot.raw_title.is_empty()
-        && album.names.get(i).and_then(|n| n.to_str()) == Some(shot.raw_title.as_str())
-        && album.sizes.get(i).copied() == Some(shot.size)
-        && album.modified.get(i).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs()) == Some(shot.created)
-        && album.names.get(i).is_some_and(|name| matches_media_tab(Path::new(name), MediaTab::Screenshots))
-}
-
-fn merged_cloud_shots(key: &str, owner: u64, scope: AppId, album: Option<&Album>,
-    items: &[client::hub::FileEntry], sort: SortOrder) -> (Vec<CloudShot>, std::collections::HashSet<usize>) {
-    let mut matched_local = std::collections::HashSet::new();
+fn unique_cloud_shots<'a>(key: &str, owner: u64, scope: AppId,
+    items: impl IntoIterator<Item = &'a client::hub::FileEntry>) -> Vec<CloudShot> {
     let mut records = std::collections::HashMap::<u64, Option<CloudShot>>::new();
-    for shot in items.iter().filter_map(|item| CloudShot::from_entry(key, owner, scope, item)) {
+    for shot in items.into_iter().filter_map(|item| CloudShot::from_entry(key, owner, scope, item)) {
         records.entry(shot.file_id).and_modify(|prior| {
             if prior.as_ref() != Some(&shot) { *prior = None; }
         }).or_insert(Some(shot));
     }
     // Same published ID with inconsistent app/metadata is not a selectable identity.
-    let mut shots: Vec<_> = records.into_values().flatten().collect();
-    if let Some(album) = album {
+    records.into_values().flatten().collect()
+}
+
+fn merged_cloud_shots<'a>(key: &str, owner: u64, scope: AppId, album: Option<&Album>,
+    items: impl IntoIterator<Item = &'a client::hub::FileEntry>, sort: SortOrder)
+    -> (Vec<CloudShot>, std::collections::HashSet<usize>)
+{
+    let mut matched_local = std::collections::HashSet::new();
+    let mut shots = unique_cloud_shots(key, owner, scope, items);
+    if let Some(album) = album.filter(|_| !shots.is_empty()) {
+        // There is no local PublishedFileId. Only a unique same-app, basename,
+        // size and second may pair an original. Index once for all cloud pages;
+        // ambiguity is sticky and never collapses two local files into one.
+        let mut candidates = std::collections::HashMap::new();
+        for (i, name) in album.names.iter().enumerate() {
+            if !matches_media_tab(Path::new(name), MediaTab::Screenshots) { continue; }
+            let (Some(app), Some(name), Some(size), Some(created)) = (
+                album_entry_app_id(album, i, scope), name.to_str(), album.sizes.get(i).copied(),
+                album.modified.get(i).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs()),
+            ) else { continue; };
+            if name.is_empty() || size == 0 || created == 0 { continue; }
+            candidates.entry((app, name, size, created))
+                .and_modify(|prior| *prior = None).or_insert(Some(i));
+        }
         let paired: Vec<_> = shots.iter().map(|shot| {
-            let mut matches = (0..album.names.len()).filter(|&i| exact_local_cloud_candidate(album, scope, shot, i));
-            let first = matches.next();
-            first.filter(|_| matches.next().is_none())
+            candidates.get(&(shot.app_id, shot.raw_title.as_str(), shot.size, shot.created))
+                .copied().flatten()
         }).collect();
         // Do not collapse two different published IDs onto one local file.
         let mut claims = std::collections::HashMap::new();
@@ -2016,11 +2082,8 @@ fn decode_card_thumb(dir: &File, key: &CardThumbKey) -> CardThumbResult {
     let image = if is_clip_file(Path::new(name)) {
         let parent = key.path.parent().ok_or(Unreadable)?;
         let src = resolve_validated_clip_path(parent, name, &meta).ok_or(Unreadable)?;
-        let image = match extract_or_load_clip_thumbnail(&src, key.stamp) {
-            Some(image) => image,
-            None if !local::media_manager::clip_has_media_payload(&mut file) => return Err(Corrupt),
-            None => return Err(NoPreview),
-        };
+        if !local::media_manager::clip_has_media_payload(&mut file) { return Err(Corrupt); }
+        let image = extract_or_load_clip_thumbnail(&src, key.stamp).ok_or(NoPreview)?;
         if resolve_validated_clip_path(parent, name, &meta).is_none() { return Err(Unreadable); }
         image
     } else {
@@ -2439,16 +2502,16 @@ impl Gallery {
             && self.matches(app.state.steam_id, id, &app.local.steam_root)
     }
 
-    fn cloud_request_key(&self, app: &SteamApp, id: AppId, same: bool) -> Option<(String, client::hub::UserFilter, String)> {
+    fn cloud_query(&self, app: &SteamApp, id: AppId, same: bool) -> Option<CloudGalleryQuery> {
         if !(same && !self.shared && !app.demo && app.state.online() && app.state.steam_id as u32 != 0
             && matches!(self.tab, MediaTab::All | MediaTab::Screenshots)) {
             return None;
         }
-        let filter = client::hub::UserFilter { app_id: id, ..Default::default() };
-        let lang = i18n::language().steam_name().to_owned();
-        let key = client::hub::localized_user_files_key(app.state.steam_id,
-            client::hub::FileKind::Screenshots, filter, 1, &lang);
-        Some((key, filter, lang))
+        Some(CloudGalleryQuery {
+            owner: app.state.steam_id,
+            filter: client::hub::UserFilter { app_id: id, ..Default::default() },
+            language: i18n::language().steam_name().to_owned(),
+        })
     }
 
     fn open_cloud_fullscreen(&mut self, focus: &mut super::super::focus::Focus, shot: &CloudShot) -> bool {
@@ -2463,12 +2526,8 @@ impl Gallery {
 
     fn cloud_viewer_current(&self, app: &SteamApp, id: AppId, same: bool) -> bool {
         let Some(shot) = &self.cloud_fullscreen else { return false; };
-        let Some((key, _, _)) = self.cloud_request_key(app, id, same) else { return false; };
-        if key != shot.key { return false; }
-        app.state.hub.files.get(&key).and_then(|r| r.as_ref().ok())
-            .is_some_and(|page| page.items.iter().any(|item| {
-                CloudShot::from_entry(&key, app.state.steam_id, id, item).as_ref() == Some(shot)
-            }))
+        self.cloud_query(app, id, same)
+            .is_some_and(|query| query.current_shot(&app.state.hub, shot))
     }
 
     fn open_fullscreen(&mut self, focus: &mut super::super::focus::Focus, origin: Id) {
@@ -3922,27 +3981,29 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         .as_ref()
         .map_or(0, |a| a.at.min(a.names.len().saturating_sub(1)));
     let page = bp.media.page_paint(same, id, &game_title, steam_album_window(total_shots), total_shots);
-    let cloud_key = bp.media.cloud_request_key(f.app, id, same).map(|(key, filter, lang)| {
-        if !f.app.state.hub.files.contains_key(&key)
-            && bp.media.cloud_asked.as_deref() != Some(key.as_str())
-        {
-            bp.media.cloud_asked = Some(key.clone());
+    let (cloud_rows, _matched_local) = if let Some(query) = bp.media.cloud_query(f.app, id, same) {
+        let (entries, next) = query.available(&f.app.state.hub);
+        if bp.media.cloud_asked.as_ref().is_some_and(|key| f.app.state.hub.files.contains_key(key)) {
+            bp.media.cloud_asked = None;
+        }
+        if let Some((page, key)) = next
+            && bp.media.cloud_asked.as_deref() != Some(key.as_str()) {
+            bp.media.cloud_asked = Some(key);
             f.app.client.send(Command::Hub(client::hub::Request::UserFiles {
-                steam_id: f.app.state.steam_id,
+                steam_id: query.owner,
                 kind: client::hub::FileKind::Screenshots,
-                filter,
-                page: 1,
-                language: lang,
+                filter: query.filter,
+                page,
+                language: query.language.clone(),
             }));
         }
-        key
-    });
+        merged_cloud_shots(&query.key(1), query.owner, id, bp.media.album.as_ref().filter(|_| same),
+            entries, bp.media.sort)
+    } else {
+        bp.media.cloud_asked = None;
+        Default::default()
+    };
     let mut cloud_items = Vec::new();
-    let (cloud_rows, _matched_local) = cloud_key.as_deref()
-        .and_then(|key| f.app.state.hub.files.get(key).and_then(|r| r.as_ref().ok()).map(|page| {
-            merged_cloud_shots(key, f.app.state.steam_id, id, bp.media.album.as_ref().filter(|_| same),
-                &page.items, bp.media.sort)
-        })).unwrap_or_default();
     for shot in cloud_rows {
         let modified = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(shot.created))
             .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -5253,6 +5314,83 @@ mod tests {
         assert!(merged_cloud_shots("owner/key", owner, 42, None, &[distinct, conflicting], SortOrder::Newest).0.is_empty());
     }
 
+    fn publish_cloud_page(hub: &mut client::hub::Cache, query: &CloudGalleryQuery, number: u32,
+        result: Result<client::hub::FilePage, String>)
+    {
+        hub.apply(&client::hub::Response::Files { key: query.key(number), result });
+    }
+
+    #[test]
+    fn w115_media_cross_page_merge_is_contiguous_and_keeps_the_viewer_owner_bound() {
+        let owner = 76561197960265729;
+        let filter = client::hub::UserFilter { app_id: 42, ..Default::default() };
+        let query = CloudGalleryQuery { owner, filter, language: "english".into() };
+        let mut hub = client::hub::Cache::default();
+        let available = |hub: &client::hub::Cache| query.available(hub).1.map(|(page, _)| page);
+        let page = |items| Ok(client::hub::FilePage { total: 90, items });
+        let later = cloud_fixture(61, 42, owner);
+        publish_cloud_page(&mut hub, &query, 3, page(vec![later.clone()]));
+        publish_cloud_page(&mut hub, &query, 4, page(vec![cloud_fixture(92, 42, owner)]));
+        assert_eq!(available(&hub), Some(1));
+        assert!(query.available(&hub).0.is_empty());
+
+        let first: Vec<_> = (1..=30).map(|id| cloud_fixture(id, 42, owner)).collect();
+        let frozen = CloudShot::from_entry(&query.key(1), owner, 42, &first[6]).unwrap();
+        let mut conflict = first[6].clone();
+        conflict.title = "different.png".to_owned();
+        let second = cloud_fixture(34, 42, owner);
+        publish_cloud_page(&mut hub, &query, 1, page(first.clone()));
+        assert_eq!(available(&hub), Some(2));
+        assert_eq!(query.available(&hub).0.len(), 30);
+        assert!(query.current_shot(&hub, &frozen));
+        publish_cloud_page(&mut hub, &query, 2, page(vec![
+            first[29].clone(), second, conflict, first[6].clone(),
+            cloud_fixture(35, 43, owner), cloud_fixture(36, 42, owner + 1),
+        ]));
+
+        let key = query.key(1);
+        let (entries, next) = query.available(&hub);
+        assert!(next.is_none());
+        let rows = merged_cloud_shots(&key, owner, 42, None, entries, SortOrder::Newest).0;
+        let mut ids: Vec<_> = rows.iter().map(|shot| shot.file_id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=30).filter(|&id| id != 7).chain([34, 61]).collect::<Vec<_>>());
+        assert!(!query.current_shot(&hub, &frozen));
+        let page_three = rows.iter().find(|shot| shot.file_id == 61).unwrap();
+        assert!(query.current_shot(&hub, page_three));
+        assert_eq!(page_three.focus_id(),
+            CloudShot::from_entry(&key, owner, 42, &later).unwrap().focus_id());
+
+        for other in [
+            CloudGalleryQuery { owner: owner + 1, filter, language: "english".into() },
+            CloudGalleryQuery { owner, filter, language: "schinese".into() },
+            CloudGalleryQuery { owner, filter: client::hub::UserFilter { app_id: 43, ..filter }, language: "english".into() },
+        ] {
+            assert!(other.available(&hub).0.is_empty());
+            assert!(!other.current_shot(&hub, page_three));
+        }
+    }
+
+    #[test]
+    fn w115_media_cloud_advances_through_filtered_empty_pages_and_stops_at_error_or_budget() {
+        let query = CloudGalleryQuery {
+            owner: 76561197960265729, filter: Default::default(), language: "english".into(),
+        };
+        let mut hub = client::hub::Cache::default();
+        let empty = || Ok(client::hub::FilePage { total: u64::MAX, items: Vec::new() });
+        publish_cloud_page(&mut hub, &query, 1, empty());
+        assert_eq!(query.available(&hub).1, Some((2, query.key(2))));
+        publish_cloud_page(&mut hub, &query, 3, Ok(client::hub::FilePage {
+            total: u64::MAX, items: vec![cloud_fixture(41, 42, query.owner)],
+        }));
+        publish_cloud_page(&mut hub, &query, 2, Err("unavailable".into()));
+        let (rows, next) = query.available(&hub);
+        assert!(rows.is_empty() && next.is_none());
+        for number in 2..=MEDIA_CLOUD_PAGE_LIMIT { publish_cloud_page(&mut hub, &query, number, empty()); }
+        let (rows, next) = query.available(&hub);
+        assert!(rows.is_empty() && next.is_none());
+    }
+
     #[test]
     fn cloud_media_open_is_scoped_and_does_not_retarget_local_selection() {
         let owner = 76561197960265729;
@@ -6198,6 +6336,36 @@ mod tests {
         for x in [0u32, 0, 0, 1000, seconds * 1000] { b.extend(x.to_be_bytes()); }
         b.extend_from_slice(b"\x00\x00\x00\x09mdatX");
         b
+    }
+
+    #[test]
+    fn w115_media_primary_album_requires_payload_before_listing_or_decoding_a_clip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = location(tmp.path(), 7, 42).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let movie = synthetic_movie(3);
+        let segment = b"\x00\x00\x00\x10stypmsdh\x00\x00\x00\x00\x00\x00\x00\x08moof\x00\x00\x00\x09mdatX";
+        for (name, bytes) in [
+            ("whole.mp4", movie.as_slice()),
+            ("chunk.m4s", segment.as_slice()),
+            ("renamed-fragment.mp4", segment.as_slice()),
+            ("metadata-only.mp4", &movie[..movie.len() - 9]),
+            ("truncated.mp4", &movie[..movie.len() - 1]),
+        ] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        std::os::unix::fs::symlink(dir.join("whole.mp4"), dir.join("alias.mp4")).unwrap();
+        let album = scan_filtered_with_recordings(
+            tmp.path(), 7, 42, false, SortOrder::Name, MediaTab::Clips, None,
+        ).unwrap().unwrap();
+        assert_eq!(album.names, vec![std::ffi::OsString::from("whole.mp4")]);
+        assert_eq!(album.durations, vec![Some(3)]);
+        let dir_fd = album.dir.unwrap();
+        let (_, result) = decode_entry(&dir_fd, &dir, std::ffi::OsStr::new("renamed-fragment.mp4"),
+            &mut |_, _| panic!("unverified payload must not reach thumbnail"));
+        assert!(matches!(result, Err(ShotError::Corrupt)));
+        let (_, result) = decode_entry(&dir_fd, &dir, std::ffi::OsStr::new("whole.mp4"), &mut |_, _| None);
+        assert_eq!(result.ok().map(|(_, _, limit)| limit), Some(Some(3)));
     }
 
     #[test]
