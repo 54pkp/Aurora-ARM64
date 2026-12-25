@@ -18,6 +18,7 @@ const SIGNATURE: u32 = 0x1B81_B817;
 const END: u32 = 0x32C4_15AB;
 
 const FLAG_DIRECTORY: u32 = 64;
+const FLAG_SYMLINK: u32 = 0x200;
 /// EDepotFileFlag::Executable: a Linux or macOS program (needs the x bit).
 const FLAG_EXECUTABLE: u32 = 32;
 const MAX_MANIFEST_SIZE: usize = 256 * 1024 * 1024;
@@ -115,24 +116,33 @@ impl Manifest {
         m.files = payload
             .mappings
             .into_iter()
-            .map(|f| {
+            .map(|f| -> Result<FileEntry> {
+                // Proto2's accessor returns zero for a missing size. Check
+                // presence before discarding the wire representation: an
+                // omitted field is not evidence of an empty regular file.
+                let directory = f.flags() & FLAG_DIRECTORY != 0;
+                if !directory && f.linktarget().is_empty() && f.size() == 0
+                    && (f.size != Some(0) || !f.chunks.is_empty() || f.flags() & FLAG_SYMLINK != 0)
+                {
+                    return Err(Error::Format("invalid zero-length regular file mapping".into()));
+                }
                 let mut chunks: Vec<Chunk> = f
                     .chunks
                     .iter()
                     .map(|c| Chunk { sha: c.sha().to_vec(), offset: c.offset(), size: c.cb_original(), compressed: c.cb_compressed() })
                     .collect();
                 chunks.sort_by_key(|c| c.offset);
-                FileEntry {
+                Ok(FileEntry {
                     name: f.filename().replace('\\', "/"),
                     size: f.size(),
                     sha: f.sha_content().to_vec(),
                     chunks,
-                    directory: f.flags() & FLAG_DIRECTORY != 0,
+                    directory,
                     executable: f.flags() & FLAG_EXECUTABLE != 0,
                     link: Some(f.linktarget().to_string()).filter(|l| !l.is_empty()),
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         if m.compressed_size == 0 {
             m.compressed_size = m
                 .files
@@ -368,6 +378,29 @@ mod tests {
         out.extend_from_slice(&(body.len() as u32).to_le_bytes());
         out.extend_from_slice(body);
         out
+    }
+
+    #[test]
+    fn steampipe_empty_regular_files_require_an_explicit_size_before_projection() {
+        use proto::content_manifest_payload::{FileMapping, file_mapping::ChunkData};
+        let parse = |entry: FileMapping| {
+            let payload = proto::ContentManifestPayload { mappings: vec![entry] };
+            let mut bytes = section(PAYLOAD, &payload.encode_to_vec());
+            bytes.extend(section(METADATA, &proto::ContentManifestMetadata::default().encode_to_vec()));
+            bytes.extend(END.to_le_bytes());
+            Manifest::parse(&bytes)
+        };
+        let missing = FileMapping {
+            filename: Some("fixture".into()), sha_content: Some(vec![0; 20]), ..Default::default()
+        };
+        assert!(parse(missing.clone()).is_err());
+        let empty = FileMapping { size: Some(0), ..missing.clone() };
+        assert_eq!(parse(empty.clone()).unwrap().files[0].size, 0);
+        assert!(parse(FileMapping { chunks: vec![ChunkData::default()], ..empty.clone() }).is_err());
+        assert!(parse(FileMapping { flags: Some(FLAG_SYMLINK), ..empty }).is_err());
+        assert!(parse(FileMapping { flags: Some(FLAG_DIRECTORY), ..missing.clone() }).unwrap().files[0].directory);
+        let link = FileMapping { flags: Some(FLAG_SYMLINK), linktarget: Some("target".into()), ..missing };
+        assert_eq!(parse(link).unwrap().files[0].link.as_deref(), Some("target"));
     }
 
     #[test]
