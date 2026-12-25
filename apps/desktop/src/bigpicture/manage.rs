@@ -2692,7 +2692,7 @@ mod dlc_tests {
                 let ctx = egui::Context::default();
                 ctx.set_pixels_per_point(dpi);
                 let mut bp = super::BigPicture::default();
-                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+                bp.skin.set_skin(skin);
                 bp.sync_skin_with_ctx(&ctx);
                 let s = 1.0;
                 let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(screen.right(), screen.bottom()-56.0*s));

@@ -2010,7 +2010,7 @@ fn input_theme_frame(
             intent.apply(bp);
             ui.ctx().request_repaint();
         }
-        bp.focus.end(&[], theme_id(INTERFACE_SKIN));
+        bp.focus.end(&[], theme_id(THEME_NAV_ENTRY));
     });
     out.textures_delta.clear();
     ids
@@ -2092,16 +2092,20 @@ fn flat_settings_row_a_and_pointer_dispatch_the_original_action_once() {
 fn m5_themes_real_rows_keyboard_pad_return_restore_semantic_focus_and_scroll() {
     let ctx = egui::Context::default();
     let mut bp = BigPicture::default();
-    assert!(bp.skin.set_skin(ActiveSkin::SteamGameMode));
+    assert_eq!(bp.skin.active_skin(), ActiveSkin::SteamGameMode);
     bp.settings.open_at(APPEARANCE);
     // The surrounding launcher is not required to exercise this existing
     // Settings page. Start there without going through real PIN/account setup.
     bp.stack.push(Page::Settings);
-    bp.focus.current = Some(theme_id(INTERFACE_SKIN));
-    assert_eq!(input_theme_frame(&ctx, &mut bp, None, false, vec![]), [INTERFACE_SKIN, THEME_NAV_ENTRY]);
+    bp.focus.current = Some(theme_id(THEME_NAV_ENTRY));
+    let root_rows = input_theme_frame(&ctx, &mut bp, None, false, vec![]);
+    assert_eq!(root_rows, [THEME_NAV_ENTRY]);
+    assert!(
+        !root_rows.iter().any(|key| key == INTERFACE_SKIN),
+        "Settings -> Customization must not render appearance-interface-skin"
+    );
     bp.scroller("rows").target = 22.0;
     bp.scroller("rows").pos = 22.0;
-    input_theme_frame(&ctx, &mut bp, Some(Dir::Down), false, vec![]);
     assert_eq!(bp.focus.current, Some(theme_id(THEME_NAV_ENTRY)));
     input_theme_frame(&ctx, &mut bp, None, true, vec![]);
     assert!(bp.settings.steam_theme_nav.is_open());
@@ -2113,9 +2117,9 @@ fn m5_themes_real_rows_keyboard_pad_return_restore_semantic_focus_and_scroll() {
     bp.back(1.0);
     assert!(matches!(bp.page(), Page::Settings));
     assert!(!bp.settings.steam_theme_nav.is_open());
-    assert_eq!(input_theme_frame(&ctx, &mut bp, None, false, vec![]), [INTERFACE_SKIN, THEME_NAV_ENTRY]);
+    assert_eq!(input_theme_frame(&ctx, &mut bp, None, false, vec![]), [THEME_NAV_ENTRY]);
     assert_eq!(bp.focus.current, Some(theme_id(THEME_NAV_ENTRY)));
-    assert_eq!(bp.settings.last_row_index, Some(1));
+    assert_eq!(bp.settings.last_row_index, Some(0));
     assert_eq!(bp.scroller("rows").pos, 22.0);
     assert_eq!(bp.scroller("rows").target, 22.0);
     assert_eq!(bp.settings.rows_paused, Some(theme_id(THEME_NAV_ENTRY)));
@@ -2144,7 +2148,7 @@ fn m5_themes_real_breadcrumb_click_does_not_activate_a_setting() {
         ]);
         assert_eq!(bp.settings.steam_theme_nav.is_open(), down);
     }
-    assert_eq!(input_theme_frame(&ctx, &mut bp, None, false, vec![]), [INTERFACE_SKIN, THEME_NAV_ENTRY]);
+    assert_eq!(input_theme_frame(&ctx, &mut bp, None, false, vec![]), [THEME_NAV_ENTRY]);
     assert_eq!(bp.focus.current, Some(theme_id(THEME_NAV_ENTRY)));
 }
 
@@ -2153,9 +2157,9 @@ fn m5_themes_legacy_order_and_original_row_actions_remain() {
     let mut bp = BigPicture::default();
     bp.settings.open_at(APPEARANCE);
     let rows = themed_rows(&bp, false);
-    assert!(matches!(&rows[0], Row::Choice { key, .. } if key == INTERFACE_SKIN));
-    assert!(matches!(&rows[1], Row::Button { key, act: Act::Effect(_), .. } if key == THEME_DEFAULT));
-    assert!(matches!(&rows[2], Row::Button { key, act: Act::Effect(_), .. } if key == THEME_REFRESH));
+    assert!(rows.iter().all(|row| !matches!(row, Row::Choice { key, .. } if key == INTERFACE_SKIN)));
+    assert!(matches!(&rows[0], Row::Button { key, act: Act::Effect(_), .. } if key == THEME_DEFAULT));
+    assert!(matches!(&rows[1], Row::Button { key, act: Act::Effect(_), .. } if key == THEME_REFRESH));
     let mut order: Vec<_> = steam_theme_nav::rail_entries()
         .filter_map(steam_theme_nav::RailEntry::section)
         .collect();
@@ -3398,15 +3402,8 @@ fn hardware_npu_summary_is_strictly_read_only() {
 fn live_skin_switch_updates_ctx_temp_data_immediately_without_restart() {
     let ctx = egui::Context::default();
     let mut st = SettingsState::default();
-    // Default must be AuroraDefault (zero-regression invariant).
-    assert_eq!(st.skin_store.active_skin(), ActiveSkin::AuroraDefault);
-
-    apply_live_skin_with_path(&ctx, &mut st, ActiveSkin::SteamGameMode, None);
-    assert_eq!(
-        ctx.data(|d| d.get_temp::<ActiveSkin>(Id::unique(ACTIVE_SKIN_CTX_KEY))),
-        Some(ActiveSkin::SteamGameMode)
-    );
-    assert_eq!(current_active_skin(&ctx, &mut st), ActiveSkin::SteamGameMode);
+    // Canonical default is SteamGameMode (RE-8 Part G.1).
+    assert_eq!(st.skin_store.active_skin(), ActiveSkin::SteamGameMode);
 
     apply_live_skin_with_path(&ctx, &mut st, ActiveSkin::AuroraDefault, None);
     assert_eq!(
@@ -3414,6 +3411,13 @@ fn live_skin_switch_updates_ctx_temp_data_immediately_without_restart() {
         Some(ActiveSkin::AuroraDefault)
     );
     assert_eq!(current_active_skin(&ctx, &mut st), ActiveSkin::AuroraDefault);
+
+    apply_live_skin_with_path(&ctx, &mut st, ActiveSkin::SteamGameMode, None);
+    assert_eq!(
+        ctx.data(|d| d.get_temp::<ActiveSkin>(Id::unique(ACTIVE_SKIN_CTX_KEY))),
+        Some(ActiveSkin::SteamGameMode)
+    );
+    assert_eq!(current_active_skin(&ctx, &mut st), ActiveSkin::SteamGameMode);
 }
 
 #[test]

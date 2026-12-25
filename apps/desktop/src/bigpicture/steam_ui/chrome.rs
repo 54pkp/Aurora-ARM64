@@ -779,10 +779,11 @@ fn steam_page_footer_prompts(
 }
 
 /// Replace only with the live action supplied by the Downloads renderer.
+/// Hides `Y 更改设备` (`#Downloads_ChangeDevice`) whenever `remote_clients == 0` (`sp.js:14067820`).
 fn downloads_focused_footer(hints: &mut Vec<(Press, String)>, focused: screens::DownloadFooter) {
     hints.retain(|(p, _)| match p {
         Press::Start => focused.options && !focused.menu,
-        Press::Y => !focused.menu,
+        Press::Y => !focused.menu && focused.remote_clients > 0,
         _ => true,
     });
     if let Some(primary) = focused.primary && !focused.menu
@@ -3021,20 +3022,37 @@ mod tests {
         let y = i18n::steam_loc_or("#Downloads_ChangeDevice", t!("Manage Downloads"));
         let base = steam_page_footer_prompts(&Page::Tab(Tab::Downloads), false, false,
             false, (None, Some(y.clone())), t!("Back"), None);
-        assert_eq!(base, vec![(Press::Guide, t!("Menu").into()), (Press::Y, y),
+        assert_eq!(base, vec![(Press::Guide, t!("Menu").into()), (Press::Y, y.clone()),
             (Press::Start, i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options"))),
             (Press::A, t!("Select").into()), (Press::B, i18n::steam_loc_or("#ActionButtonLabelBack", t!("Back")))]);
-        let mut row = base.clone();
+
+        // Standalone device (`remote_clients == 0`): MUST hide `Y 更改设备`!
+        let mut standalone = base.clone();
         let now = i18n::steam_loc_or("#Downloads_MoveToTop_Tooltip", "Download now");
-        downloads_focused_footer(&mut row, screens::DownloadFooter { primary: Some(now.clone()), options: true, menu: false });
-        assert_eq!(row[3], (Press::A, now));
+        downloads_focused_footer(&mut standalone, screens::DownloadFooter {
+            primary: Some(now.clone()), options: true, menu: false, remote_clients: 0,
+        });
+        assert!(!standalone.iter().any(|(p, _)| *p == Press::Y), "Y Change Device must hide when remote_clients == 0");
+        assert_eq!(standalone[2], (Press::A, now.clone()));
+
+        // Multi-device (`remote_clients > 0`): preserves `Y 更改设备` while options menu is closed.
+        let mut remote = base.clone();
+        downloads_focused_footer(&mut remote, screens::DownloadFooter {
+            primary: Some(now.clone()), options: true, menu: false, remote_clients: 1,
+        });
+        assert_eq!(remote[1], (Press::Y, y));
+        assert_eq!(remote[3], (Press::A, now));
+
         let mut empty = base.clone();
         downloads_focused_footer(&mut empty, Default::default());
-        assert!(!empty.iter().any(|(p,_)| *p == Press::Start));
-        assert_eq!(empty[2].1, t!("Select"));
+        assert!(!empty.iter().any(|(p, _)| matches!(p, Press::Start | Press::Y)));
+        assert_eq!(empty[1].1, t!("Select"));
+
         let mut covered = base;
-        downloads_focused_footer(&mut covered, screens::DownloadFooter { primary: None, options: true, menu: true });
-        assert!(!covered.iter().any(|(p,_)| matches!(p, Press::Y | Press::Start)));
+        downloads_focused_footer(&mut covered, screens::DownloadFooter {
+            primary: None, options: true, menu: true, remote_clients: 2,
+        });
+        assert!(!covered.iter().any(|(p, _)| matches!(p, Press::Y | Press::Start)));
     }
 
     #[test]

@@ -211,7 +211,7 @@ mod tests {
             None,
         );
         let projected = settings_rows_for_skin(&bp, rows, true);
-        assert!(matches!(&projected[0], Row::Choice { key, .. } if key == ROW_KEY));
+        assert!(projected.iter().all(|r| !matches!(r, Row::Choice { key, .. } if key == ROW_KEY)));
         bp
     }
 

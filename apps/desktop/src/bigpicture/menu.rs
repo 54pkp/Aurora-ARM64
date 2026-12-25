@@ -28,8 +28,9 @@ pub(super) enum DrawerEdge {
 }
 
 /// Returns `true` when `ActiveSkin::SteamGameMode` is active in `egui::Context`
-/// temp storage (published by `BigPicture::show`). Defaults to `false`
-/// (`ActiveSkin::AuroraDefault`) for zero regression.
+/// temp storage (published by `BigPicture::show`). Defaults to `true`
+/// (`ActiveSkin::SteamGameMode`) when missing so fresh layer contexts never
+/// fall back to `AuroraDefault` on frame 0.
 pub(super) fn is_steam_skin(ctx: &egui::Context) -> bool {
     ctx.data(|d| {
         if let Some(skin) = d.get_temp::<ActiveSkin>(Id::unique("aurora_active_skin")) {
@@ -38,7 +39,7 @@ pub(super) fn is_steam_skin(ctx: &egui::Context) -> bool {
         if let Some(skin) = d.get_temp::<ActiveSkin>(Id::NULL) {
             return skin.is_steam_game_mode();
         }
-        d.get_temp::<bool>(Id::unique("aurora_steam_skin_active")).unwrap_or(false)
+        d.get_temp::<bool>(Id::unique("aurora_steam_skin_active")).unwrap_or(true)
     })
 }
 
@@ -2759,15 +2760,15 @@ mod tests {
     }
 
     #[test]
-    fn steam_skin_detection_defaults_to_aurora_and_tracks_active_skin() {
+    fn steam_skin_detection_defaults_to_steam_game_mode_and_tracks_active_skin() {
         let ctx = egui::Context::default();
-        assert!(!is_steam_skin(&ctx));
-
-        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         assert!(is_steam_skin(&ctx));
 
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::AuroraDefault));
         assert!(!is_steam_skin(&ctx));
+
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        assert!(is_steam_skin(&ctx));
     }
 
     #[test]

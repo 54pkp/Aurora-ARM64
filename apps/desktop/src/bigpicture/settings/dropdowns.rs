@@ -12,7 +12,7 @@ pub(super) fn skin_preference_path() -> Option<PathBuf> {
 }
 
 /// Resolve the active skin from live egui context temp data (falling back to
-/// the lazily loaded [`SkinPreferenceStore`]). Defaults to [`ActiveSkin::AuroraDefault`].
+/// the lazily loaded [`SkinPreferenceStore`]). Defaults to [`ActiveSkin::SteamGameMode`].
 pub(crate) fn current_active_skin(ctx: &egui::Context, settings: &mut SettingsState) -> ActiveSkin {
     if let Some(live) = ctx.data(|d| d.get_temp::<ActiveSkin>(Id::unique(ACTIVE_SKIN_CTX_KEY))) {
         settings.skin_store.set_active_skin(live);

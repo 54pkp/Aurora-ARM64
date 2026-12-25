@@ -6364,8 +6364,9 @@ mod steam_handoff_fallback_tests {
         let ctx = egui::Context::default();
         let skin_key = egui::Id::unique("aurora_active_skin");
 
-        // Fresh context (no active skin stored) defaults to AuroraDefault.
-        assert!(!super::use_steam_modal(true, &ctx));
+        // Fresh context (no active skin stored) defaults to SteamGameMode in Big Picture
+        // (eliminating frame-0 fallback), while Desktop Mode (!bigpicture.active) stays native.
+        assert!(super::use_steam_modal(true, &ctx));
         assert!(!super::use_steam_modal(false, &ctx));
 
         // Explicit AuroraDefault never activates SteamGameMode modal styling.

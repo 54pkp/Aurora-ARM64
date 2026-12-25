@@ -789,8 +789,9 @@ fn draw_inner_calibrated(
                 .ctx()
                 .animate_bool_with_time(focus_id.with("sp-carousel-glow"), false, glow_dur);
             let max_glow = if card_layout.is_featured_wide { 0.35 } else { 0.50 };
-            let shown = paint_carousel_game_capsule_with_art(
+            let shown = paint_carousel_game_capsule_with_base(
                 ui,
+                card_layout.rect,
                 measured_card_rect(card_layout.rect, card_layout.is_featured_wide),
                 card,
                 home_capsule_art(card_layout.is_featured_wide, odin_resting, calibrated_layout.is_some()),
@@ -850,8 +851,9 @@ fn draw_inner_calibrated(
             if odin_resting && (card_layout.is_featured_wide || calibrated_resting) {
                 home_scene_paint::paint_featured_card_shadow(ui.painter(), painted_target, layout_css);
             }
-            let shown = paint_carousel_game_capsule_with_art(
+            let shown = paint_carousel_game_capsule_with_base(
                 ui,
+                card_layout.rect,
                 painted_target,
                 card,
                 home_capsule_art(card_layout.is_featured_wide, odin_resting, calibrated_layout.is_some()),
@@ -905,7 +907,7 @@ fn draw_inner_calibrated(
                     card.app_id,
                     card_layout.is_featured_wide,
                     shown.min + vec2(0.0, snap_back),
-                    shown,
+                    card_layout.rect,
                 ));
             }
             if calibrated_resting && card_layout.is_featured_wide {
@@ -963,6 +965,18 @@ fn draw_inner_calibrated(
             }
         }
     }
+
+    let focused_carousel_idx = focused_entry.and_then(|entry_idx| {
+        let card_layout = registered[entry_idx].0;
+        (!card_layout.is_go_to_library).then_some(card_layout.index)
+    });
+    prefetch_home_carousel_dual_aspect(
+        ui,
+        &layout,
+        &model.carousel,
+        focused_carousel_idx,
+        portrait_art,
+    );
 
     let tab_top = if let Some(css) = calibrated_css.filter(|_| input.odin_recents) {
         layout.label_band_rect.bottom() + 0.0 * css
@@ -2035,6 +2049,65 @@ fn paint_odin_featured_focus(p: &Painter, shown: Rect, s: f32) -> bool {
     true
 }
 
+/// Collect deduplicated Home carousel indices to dual-aspect prefetch:
+/// slots `0..=4` plus `focused ± 2`, clamped to `0..game_count`.
+fn home_carousel_prefetch_indices(game_count: usize, focused_idx: Option<usize>) -> Vec<usize> {
+    if game_count == 0 {
+        return Vec::new();
+    }
+    let mut indices = Vec::with_capacity(10);
+    for idx in 0..game_count.min(5) {
+        indices.push(idx);
+    }
+    if let Some(focus) = focused_idx.filter(|&i| i < game_count) {
+        let start = focus.saturating_sub(2);
+        let end = (focus + 2).min(game_count - 1);
+        for idx in start..=end {
+            if !indices.contains(&idx) {
+                indices.push(idx);
+            }
+        }
+    }
+    indices
+}
+
+/// Prefetch both `Header` (featured slot 0 size) and `Portrait` (adjacent slot size)
+/// for Home carousel slots `0..=4` and `focused ± 2` so slot-0 <-> slot-1 aspect
+/// switches hit resident GPU textures in 0 ms.
+fn prefetch_home_carousel_dual_aspect(
+    ui: &Ui,
+    layout: &HomeCarouselLayout,
+    carousel: &[HomeCarouselCard],
+    focused_idx: Option<usize>,
+    portrait_art: Option<gap15::PortraitArt<'_>>,
+) {
+    let Some(featured_rect) = layout.cards.first().map(|c| c.rect) else {
+        return;
+    };
+    let portrait_rect = layout.cards.get(1).map(|c| c.rect).unwrap_or_else(|| {
+        Rect::from_min_size(
+            featured_rect.min,
+            vec2(featured_rect.height() * (2.0 / 3.0), featured_rect.height()),
+        )
+    });
+    for idx in home_carousel_prefetch_indices(carousel.len(), focused_idx) {
+        let app_id = carousel[idx].app_id;
+        if app_id == 0 {
+            continue;
+        }
+        let header = gap15::prefetch_header_urls(ui, portrait_art, app_id, featured_rect);
+        let header_refs: Vec<&str> = header.urls.iter().map(String::as_str).collect();
+        if !header_refs.is_empty() {
+            w::prefetch_first(ui, &header_refs, featured_rect.size());
+        }
+        let portrait = gap15::prefetch_portrait_urls(ui, portrait_art, app_id, portrait_rect);
+        let portrait_refs: Vec<&str> = portrait.urls.iter().map(String::as_str).collect();
+        if !portrait_refs.is_empty() {
+            w::prefetch_first(ui, &portrait_refs, portrait_rect.size());
+        }
+    }
+}
+
 #[cfg(test)]
 fn paint_carousel_game_capsule(
     ui: &Ui, rect: Rect, card: &HomeCarouselCard, art_mode: HomeCapsuleArt,
@@ -2043,6 +2116,7 @@ fn paint_carousel_game_capsule(
     paint_carousel_game_capsule_with_art(ui, rect, card, art_mode, hit, style, s, None)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn paint_carousel_game_capsule_with_art(
     ui: &Ui,
@@ -2054,34 +2128,78 @@ fn paint_carousel_game_capsule_with_art(
     s: f32,
     portrait_art: Option<gap15::PortraitArt<'_>>,
 ) -> Rect {
+    paint_carousel_game_capsule_with_base(ui, rect, rect, card, art_mode, hit, style, s, portrait_art)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_carousel_game_capsule_with_base(
+    ui: &Ui,
+    base_rect: Rect,
+    rect: Rect,
+    card: &HomeCarouselCard,
+    art_mode: HomeCapsuleArt,
+    hit: &Hit,
+    style: SpCapsuleStyle,
+    s: f32,
+    portrait_art: Option<gap15::PortraitArt<'_>>,
+) -> Rect {
     let placeholder = |p: &Painter, shown: Rect| paint_home_capsule_placeholder(p, shown, &card.title, s);
+    let account = portrait_art.map_or(0, |(_, _, acc)| acc);
     match art_mode {
         HomeCapsuleArt::Featured | HomeCapsuleArt::CalibratedFeatured => {
-            // Keep the true CSS size for source-density selection. Only the
-            // paint input is pre-compensated; every decoration sees the final box.
-            let urls = gap15::header_urls(ui, portrait_art, card.app_id, rect);
-            let refs: Vec<_> = urls.iter().map(String::as_str).collect();
+            // Keep the invariant unzoomed CSS box for source-density and `#sir-fit=`
+            // sizing. Only the paint input is pre-compensated; decorations see the final box.
+            let lookup = gap15::header_art(ui, portrait_art, card.app_id, base_rect);
+            let refs: Vec<_> = lookup.urls.iter().map(String::as_str).collect();
             let paint_rect = if matches!(art_mode, HomeCapsuleArt::CalibratedFeatured) {
                 calibrated_featured_painter_rect(rect, hit.glow, paint::is_reduced_motion_ctx(ui.ctx()))
             } else {
                 rect
             };
-            primitives::sp_capsule_card_with_placeholder(
-                ui, paint_rect, &refs, hit, style, s, placeholder,
+            let meta = primitives::CapsuleCoverMeta {
+                account,
+                app_id: card.app_id,
+                kind: primitives::CapsuleCoverKind::Header,
+                request_size: base_rect.size(),
+                upstream_pending: lookup.pending,
+            };
+            primitives::sp_capsule_card_with_meta(
+                ui,
+                paint_rect,
+                &refs,
+                meta,
+                hit,
+                style,
+                s,
+                0.0,
+                primitives::CapsuleArtTreatment::Standard,
+                placeholder,
             )
         }
         // Request the Steam portrait through its usual sized-image/cache path.
         // A missing poster is not a reason to crop or dress up a wide Header.
         HomeCapsuleArt::Portrait | HomeCapsuleArt::OdinPortrait => {
-            let urls = gap15::portrait_urls(ui, portrait_art, card.app_id, rect);
-            let refs: Vec<_> = urls.iter().map(String::as_str).collect();
-            if matches!(art_mode, HomeCapsuleArt::OdinPortrait) && !hit.focused
-                && (0.0..=0.01).contains(&hit.glow) && (0.0..=0.01).contains(&style.glow_alpha)
+            let lookup = gap15::portrait_art(ui, portrait_art, card.app_id, base_rect);
+            let refs: Vec<_> = lookup.urls.iter().map(String::as_str).collect();
+            let meta = primitives::CapsuleCoverMeta {
+                account,
+                app_id: card.app_id,
+                kind: primitives::CapsuleCoverKind::Portrait,
+                request_size: base_rect.size(),
+                upstream_pending: lookup.pending,
+            };
+            let treatment = if matches!(art_mode, HomeCapsuleArt::OdinPortrait)
+                && !hit.focused
+                && (0.0..=0.01).contains(&hit.glow)
+                && (0.0..=0.01).contains(&style.glow_alpha)
             {
-                primitives::sp_capsule_card_odin_idle_portrait(ui, rect, &refs, hit, style, s, placeholder)
+                primitives::CapsuleArtTreatment::OdinHomeIdle
             } else {
-                primitives::sp_capsule_card_with_placeholder(ui, rect, &refs, hit, style, s, placeholder)
-            }
+                primitives::CapsuleArtTreatment::Standard
+            };
+            primitives::sp_capsule_card_with_meta(
+                ui, rect, &refs, meta, hit, style, s, 0.0, treatment, placeholder,
+            )
         }
     }
 }
@@ -5501,7 +5619,9 @@ mod tests {
         c.title = "Actual title fallback".into();
         let hit = Hit { focused: false, activated: false, glow: 0.0, response: None };
         for mode in [HomeCapsuleArt::Portrait, HomeCapsuleArt::OdinPortrait] {
-            for (phase, title) in [(0, true), (1, false), (2, true)] {
+            // RE-8 Part B: phase 0 (Pending/Loading) paints dark matte ONLY (0 title flash);
+            // phase 1 (Ready) paints the portrait texture; phase 2 (HTTP 404 Missing) paints title fallback.
+            for (phase, title) in [(0, false), (1, false), (2, true)] {
                 loader.phase.store(phase, std::sync::atomic::Ordering::Relaxed);
                 loader.calls.lock().unwrap().clear();
                 let mut out = ctx.run_ui(
@@ -5556,7 +5676,16 @@ mod tests {
             assert_eq!(bp.focus.focused().unwrap().0, layout.cards[1].rect);
             let calls = loader.calls.lock().unwrap();
             assert!(calls.iter().any(|uri| uri.starts_with(&loader.portrait)));
-            assert!(!calls.iter().any(|uri| uri.starts_with(&loader.header)));
+            // RE-8 Part B: Home dual-aspect prefetch warms Header for adjacent slot 1 so
+            // slot-0 <-> slot-1 switches hit resident GPU textures, while the portrait card
+            // itself STILL never paints the wide Header texture (TextureId::User(711)) on 404.
+            assert!(calls.iter().any(|uri| uri.starts_with(&loader.header)));
+            let painted_header = flatten_clipped_shapes(&out.shapes).into_iter().any(|shape| match shape {
+                Shape::Mesh(m) => m.texture_id == egui::TextureId::User(711),
+                Shape::Rect(r) => r.brush.as_ref().is_some_and(|b| b.fill_texture_id == egui::TextureId::User(711)),
+                _ => false,
+            });
+            assert!(!painted_header, "portrait slot must never paint wide Header fallback on 404");
         }
     }
 
@@ -6845,6 +6974,7 @@ mod tests {
         card.app_id = 4_080_000_751; // Synthetic URL namespace on this fake loader.
         card.title = "Synthetic long game name that cannot fit in a narrow capsule".into();
         for (featured, width, height) in [(false, 64.0, 96.0), (true, 552.0, 258.0)] {
+            ctx.forget_all_images();
             let rect = Rect::from_min_size(pos2(80.0, 70.0), vec2(width, height));
             let header = art::header(card.app_id);
             let capsule = art::capsule(card.app_id);
@@ -6894,39 +7024,49 @@ mod tests {
                     out.textures_delta.clear();
                     out
                 };
-                for phase in [MISSING, PENDING] {
-                    let frame_out = frame(phase, true);
-                    let labels: Vec<_> = frame_out
+                // RE-8 Part B: MISSING renders title fallback cleanly; PENDING renders clean dark matte ONLY (0 title text).
+                let missing_out = frame(MISSING, true);
+                let labels: Vec<_> = missing_out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Text(text) => Some((s.clip_rect, text)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(labels.len(), 1);
+                let (clip, text) = labels[0];
+                assert_eq!(text.galley.job.text, card.title);
+                assert_eq!(
+                    text.galley.elided, !featured,
+                    "only the very narrow test card should elide"
+                );
+                assert_eq!(text.galley.rows.len(), 1);
+                assert_eq!(text.fallback_color, SpPalette::HIGH_EMPHASIS);
+                let actual = Rect::from_min_size(text.pos, text.galley.size());
+                assert!(clip.expand(0.5).contains_rect(actual));
+                assert!(rect.shrink(9.0).contains_rect(actual));
+
+                // Every non-text shape is identical to existing drawing,
+                // including the placeholder gradient, the focus shadow,
+                // and normal dimensions.
+                let remaining: Vec<_> = missing_out
+                    .shapes
+                    .into_iter()
+                    .filter(|s| !matches!(s.shape, Shape::Text(_)))
+                    .collect();
+                assert_eq!(remaining, frame(MISSING, false).shapes);
+
+                // Cold PENDING paints clean dark matte ONLY (0 Shape::Text glyphs).
+                let pending_out = frame(PENDING, true);
+                assert!(
+                    pending_out
                         .shapes
                         .iter()
-                        .filter_map(|s| match &s.shape {
-                            Shape::Text(text) => Some((s.clip_rect, text)),
-                            _ => None,
-                        })
-                        .collect();
-                    assert_eq!(labels.len(), 1);
-                    let (clip, text) = labels[0];
-                    assert_eq!(text.galley.job.text, card.title);
-                    assert_eq!(
-                        text.galley.elided, !featured,
-                        "only the very narrow test card should elide"
-                    );
-                    assert_eq!(text.galley.rows.len(), 1);
-                    assert_eq!(text.fallback_color, SpPalette::HIGH_EMPHASIS);
-                    let actual = Rect::from_min_size(text.pos, text.galley.size());
-                    assert!(clip.expand(0.5).contains_rect(actual));
-                    assert!(rect.shrink(9.0).contains_rect(actual));
-
-                    // Every non-text shape is identical to existing drawing,
-                    // including the placeholder gradient, the focus shadow,
-                    // and normal dimensions.
-                    let remaining: Vec<_> = frame_out
-                        .shapes
-                        .into_iter()
-                        .filter(|s| !matches!(s.shape, Shape::Text(_)))
-                        .collect();
-                    assert_eq!(remaining, frame(phase, false).shapes);
-                }
+                        .all(|s| !matches!(s.shape, Shape::Text(_))),
+                    "Pending/Loading capsule must paint 0 title-text glyphs"
+                );
+                assert_eq!(pending_out.shapes, frame(PENDING, false).shapes);
 
                 // Same context and same game, now with an actual drawn cover.
                 // A title cannot remain, and the exact clipped paint output
@@ -8032,5 +8172,196 @@ mod tests {
             calls2.iter().all(|u| !u.contains("/header")),
             "2:3 friends cover must never fall back to horizontal header art on 404: {calls2:?}"
         );
+    }
+
+    #[test]
+    fn re8_home_carousel_prefetches_both_header_and_portrait_for_slots_0_to_4_and_focused_pm_2() {
+        use std::sync::{Arc, Mutex};
+        use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+
+        // 1. Verify exact index selection helper for slots 0..=4 and focused ± 2.
+        assert_eq!(home_carousel_prefetch_indices(0, None), Vec::<usize>::new());
+        assert_eq!(home_carousel_prefetch_indices(3, Some(1)), vec![0, 1, 2]);
+        assert_eq!(home_carousel_prefetch_indices(10, Some(0)), vec![0, 1, 2, 3, 4]);
+        assert_eq!(home_carousel_prefetch_indices(10, Some(5)), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(home_carousel_prefetch_indices(10, Some(7)), vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+        // 2. Full Home draw_inner under SteamGameMode prefetches BOTH Header (at featured slot 0 size)
+        //    and Portrait (at portrait slot size) for slots 0..=4 and focused ± 2, and slot-0 <-> slot-1
+        //    swap hits resident textures immediately with 0 title flash!
+        struct DualAspectPrefetchLoader {
+            calls: Mutex<Vec<String>>,
+        }
+        impl TextureLoader for DualAspectPrefetchLoader {
+            fn id(&self) -> &str { "re8-home-dual-aspect-prefetch-test" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+                self.calls.lock().unwrap().push(uri.to_owned());
+                let Some((base, cover, ..)) = w::parse_sized(uri) else {
+                    return Err(LoadError::NotSupported);
+                };
+                if !cover {
+                    return Err(LoadError::NotSupported);
+                }
+                if base.contains("/header.jpg") {
+                    Ok(TexturePoll::Ready {
+                        texture: SizedTexture::new(egui::TextureId::User(801), vec2(460.0, 215.0)),
+                    })
+                } else if base.contains("/library_600x900.jpg") {
+                    Ok(TexturePoll::Ready {
+                        texture: SizedTexture::new(egui::TextureId::User(802), vec2(600.0, 900.0)),
+                    })
+                } else {
+                    Err(LoadError::NotSupported)
+                }
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 57.0), pos2(1920.0, 1021.0));
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::unique("aurora_active_skin"),
+                crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+        });
+        let loader = Arc::new(DualAspectPrefetchLoader { calls: Mutex::new(Vec::new()) });
+        ctx.add_texture_loader(loader.clone());
+
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        model.carousel = (0..10)
+            .map(|i| {
+                let app_id = 985_000 + i as AppId;
+                HomeCarouselCard {
+                    app_id,
+                    focus_id: Id::unique(("re8-home-prefetch", app_id)),
+                    title: format!("Prefetch Game {i}"),
+                    status_label: String::new(),
+                    recent_minutes: Some(60),
+                    installed: true,
+                    running: false,
+                    soundtrack: false,
+                    options_available: true,
+                    friends_playing: 0,
+                }
+            })
+            .collect();
+
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(model.carousel[7].focus_id);
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+            |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, None, false);
+                let _ = draw_inner(
+                    &mut bp,
+                    ui,
+                    HomeDrawInput {
+                        view,
+                        top: view.top(),
+                        scale: 1.42,
+                        now: 1.0,
+                        lb: false,
+                        rb: false,
+                        start: false,
+                        glyph_family: GlyphFamily::SteamDeck,
+                        reduced_motion: true,
+                        odin_recents: true,
+                    },
+                    &model,
+                );
+            },
+        );
+        out.textures_delta.clear();
+
+        let calls_frame1: Vec<String> = loader.calls.lock().unwrap().clone();
+        let expected_layout = compute_home_carousel_layout(view, view.top(), model.carousel.len(), 0.0, 1.42);
+        let featured_size = expected_layout.cards[0].rect.size();
+        let portrait_size = expected_layout.cards[1].rect.size();
+
+        // Every index in 0..=4 AND focused(7) ± 2 (= 5..=9) must have BOTH Header and Portrait prefetched
+        // at the exact featured_size / portrait_size `#sir-fit=` buckets!
+        for idx in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9] {
+            let app = model.carousel[idx].app_id;
+            let expected_header = w::sized_url(&art::header_for_locale(app, "english", true), featured_size, true);
+            let expected_portrait = w::sized_url(&art::capsule_for_locale(app, "english", true), portrait_size, true);
+            let h_suffix = expected_header.split_once("#sir-fit=").unwrap().1;
+            let p_suffix = expected_portrait.split_once("#sir-fit=").unwrap().1;
+            assert!(
+                calls_frame1.iter().any(|u| u.contains(&format!("/{app}/header.jpg")) && u.ends_with(h_suffix)),
+                "slot {idx} (app {app}) missing Header prefetch at featured size ({h_suffix}): {calls_frame1:?}"
+            );
+            assert!(
+                calls_frame1.iter().any(|u| u.contains(&format!("/{app}/library_600x900.jpg")) && u.ends_with(p_suffix)),
+                "slot {idx} (app {app}) missing Portrait prefetch at portrait size ({p_suffix}): {calls_frame1:?}"
+            );
+        }
+
+        // Frame 2: Swap slot 0 <-> slot 1 (simulating launching slot 1 so it promotes to featured wide slot 0
+        // and former slot 0 demotes to portrait slot 1). Verify BOTH cards paint immediately with 0 title flash
+        // and reuse the exact prefetched `#sir-fit=` URIs!
+        model.carousel.swap(0, 1);
+        bp.focus.current = Some(model.carousel[0].focus_id);
+        loader.calls.lock().unwrap().clear();
+        let mut out2 = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(2.0), ..Default::default() },
+            |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, None, false);
+                let _ = draw_inner(
+                    &mut bp,
+                    ui,
+                    HomeDrawInput {
+                        view,
+                        top: view.top(),
+                        scale: 1.42,
+                        now: 2.0,
+                        lb: false,
+                        rb: false,
+                        start: false,
+                        glyph_family: GlyphFamily::SteamDeck,
+                        reduced_motion: true,
+                        odin_recents: true,
+                    },
+                    &model,
+                );
+            },
+        );
+        out2.textures_delta.clear();
+
+        let calls_frame2: Vec<String> = loader.calls.lock().unwrap().clone();
+        let promoted_app = model.carousel[0].app_id;
+        let demoted_app = model.carousel[1].app_id;
+        let promoted_header_uri = calls_frame2
+            .iter()
+            .find(|u| u.contains(&format!("/{promoted_app}/header.jpg")))
+            .expect("promoted slot 0 header uri");
+        let demoted_portrait_uri = calls_frame2
+            .iter()
+            .find(|u| u.contains(&format!("/{demoted_app}/library_600x900.jpg")))
+            .expect("demoted slot 1 portrait uri");
+        assert!(
+            calls_frame1.contains(promoted_header_uri),
+            "promoted slot 0 header URI must match frame-1 prefetched URI: {promoted_header_uri}"
+        );
+        assert!(
+            calls_frame1.contains(demoted_portrait_uri),
+            "demoted slot 1 portrait URI must match frame-1 prefetched URI: {demoted_portrait_uri}"
+        );
+        let shapes2 = flatten_clipped_shapes(&out2.shapes);
+        assert!(shapes2.iter().any(|s| match s {
+            Shape::Mesh(m) => m.texture_id == egui::TextureId::User(801),
+            Shape::Rect(r) => r.brush.as_ref().is_some_and(|b| b.fill_texture_id == egui::TextureId::User(801)),
+            _ => false,
+        }));
+        assert!(shapes2.iter().any(|s| match s {
+            Shape::Mesh(m) => m.texture_id == egui::TextureId::User(802),
+            Shape::Rect(r) => r.brush.as_ref().is_some_and(|b| b.fill_texture_id == egui::TextureId::User(802)),
+            _ => false,
+        }));
     }
 }

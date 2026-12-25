@@ -224,7 +224,9 @@ fn offline(lang: Lang, key: &str) -> Option<&'static str> {
         Lang::English => 0, Lang::SimplifiedChinese => 1, Lang::Russian => 2,
         Lang::French => 3, Lang::Spanish => 4,
     };
-    OFFLINE.binary_search_by_key(&key, |(key, _)| *key).ok().map(|i| OFFLINE[i].1[index])
+    [OFFLINE, GAME_MODE_FALLBACKS].into_iter().find_map(|table| {
+        table.binary_search_by_key(&key, |(key, _)| *key).ok().map(|i| table[i].1[index])
+    })
 }
 
 fn lookup<'a>(values: &'a Catalog, lang: Lang, token: &str) -> Option<&'a str> {
@@ -295,6 +297,38 @@ pub fn steam_loc_args(token: &str, fallback: &str, args: &[&str]) -> String {
     let lang = language();
     resolve_args(catalog(lang), lang, token, fallback, args)
 }
+
+// Aurora labels used only when no installed translation is available.
+// Rows sorted by token; columns en, zh-CN, ru, fr, es.
+const GAME_MODE_FALLBACKS: &[(&str, [&str; 5])] = &[
+    ("ActionButtonLabelMenu", ["Menu", "菜单", "Меню", "Menu", "Menú"]),
+    ("AppProperties_Compat_SelectTool", ["Select compatibility tool", "选择兼容性工具", "Выбор средства совместимости", "Choisir l’outil de compatibilité", "Elegir herramienta de compatibilidad"]),
+    ("Button_AbortGame", ["Abort Game", "中止游戏", "Прервать запуск", "Interrompre le lancement", "Interrumpir inicio"]),
+    ("DisplayStatus_Percent_Fmt", ["%1$s%", "%1$s%", "%1$s %", "%1$s %", "%1$s %"]),
+    ("Downloads_DetailedState_Downloading", ["Downloading data", "正在下载数据", "Получение данных", "Réception des données", "Descargando datos"]),
+    ("Downloads_DetailedState_Downloading_Complete", ["Data downloaded", "数据下载完毕", "Данные загружены", "Données téléchargées", "Datos descargados"]),
+    ("Downloads_DetailedState_Finalizing", ["Finishing up", "即将完成", "Завершение", "Finalisation", "Finalizando"]),
+    ("Downloads_DetailedState_Installing", ["Installing files", "正在安装文件", "Установка файлов", "Installation des fichiers", "Instalando archivos"]),
+    ("Downloads_DetailedState_Preallocating", ["Reserving storage", "正在预留存储空间", "Подготовка места", "Réservation d’espace disque", "Reservando espacio en disco"]),
+    ("Downloads_DetailedState_Starting", ["Starting download", "正在启动下载", "Начало загрузки", "Démarrage du téléchargement", "Iniciando la descarga"]),
+    ("Downloads_DetailedState_Validating", ["Validating files", "正在验证文件", "Проверка файлов", "Validation des fichiers", "Validando archivos"]),
+    ("Downloads_DetailedState_Verifying", ["Verifying files", "正在验证文件", "Проверка целостности", "Vérification des fichiers", "Verificando archivos"]),
+    ("Downloads_DownloadFinished", ["Finished at %1$s", "完成于：%1$s", "Завершено %1$s", "Terminé le %1$s", "Finalizado el %1$s"]),
+    ("Downloads_DownloadedBytesInProgress", ["Received %1$s of %2$s", "已下载 %1$s / %2$s", "Получено %1$s из %2$s", "%1$s sur %2$s reçus", "%1$s de %2$s recibidos"]),
+    ("Downloads_DownloadedBytesInProgress_Short", ["%1$s / %2$s"; 5]),
+    ("Downloads_GoToGame_Tooltip", ["Open game page", "打开游戏页面", "Открыть страницу игры", "Ouvrir la page du jeu", "Abrir página del juego"]),
+    ("Downloads_Legend_Disk", ["Disk Usage", "磁盘使用量", "Диск", "Activité disque", "Actividad de disco"]),
+    ("Downloads_Legend_Network", ["Network", "网络", "Сеть", "Réseau", "Red"]),
+    ("Downloads_Pause_Tooltip", ["Pause download", "暂停下载", "Приостановить загрузку", "Suspendre le téléchargement", "Pausar descarga"]),
+    ("Downloads_RemoveAll", ["Clear All", "清除全部", "Очистить список", "Vider la liste", "Vaciar lista"]),
+    ("Downloads_State_Paused", ["Paused", "已暂停", "Пауза", "En pause", "En pausa"]),
+    ("Downloads_State_UpNext", ["Next", "下一个", "Далее", "À suivre", "Siguiente"]),
+    ("Downloads_Stats_PeakRate", ["Peak", "峰值", "Пик", "Pic", "Pico"]),
+    ("Downloads_Throttle", ["Rate limit", "下载限速", "Лимит скорости", "Débit maximal", "Límite de velocidad"]),
+    ("Downloads_Time_Remaining", ["About %1$s left", "估计剩余时间：%1$s", "Осталось около %1$s", "Encore environ %1$s", "Quedan unos %1$s"]),
+    ("Settings_SteamPlay_ShowAll", ["Show all compatibility tools", "显示所有兼容性工具", "Показать все средства совместимости", "Afficher tous les outils de compatibilité", "Ver todas las herramientas de compatibilidad"]),
+    ("Settings_SteamPlay_SteamPlay", ["Steam Play"; 5]),
+];
 
 // Small snapshot-verified fallback, sorted by token; columns en, zh-CN, ru, fr, es.
 // JS hexadecimal escapes and template wrappers decoded to rendered Unicode.
@@ -535,6 +569,63 @@ mod tests {
             std::hint::black_box(steam_loc_for_lang(lang, "#LibraryTab_AllGames", "All Games"));
         }
         eprintln!("1000 cached public lookups: {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn re8_downloads_and_compat_tokens_resolve_in_all_five_languages() {
+        assert!(GAME_MODE_FALLBACKS.windows(2).all(|rows| rows[0].0 < rows[1].0));
+        for (key, labels) in GAME_MODE_FALLBACKS {
+            assert!(!OFFLINE.iter().any(|(other, _)| key == other));
+            assert!(labels.iter().all(|label| !label.trim().is_empty()));
+            let installed = Catalog::from([(key.to_string(), "local translation".to_string())]);
+            for lang in Lang::ALL {
+                assert_eq!(lookup(&installed, lang, key), Some("local translation"));
+            }
+        }
+        let empty = Catalog::new();
+        for (token, en, zh) in [
+            ("#Downloads_Legend_Network", "Network", "网络"),
+            ("#Downloads_Stats_PeakRate", "Peak", "峰值"),
+            ("#Downloads_Legend_Disk", "Disk Usage", "磁盘使用量"),
+            ("#Downloads_DetailedState_Downloading", "Downloading data", "正在下载数据"),
+            ("#Downloads_DetailedState_Installing", "Installing files", "正在安装文件"),
+            ("#Downloads_DetailedState_Validating", "Validating files", "正在验证文件"),
+            ("#Downloads_DetailedState_Verifying", "Verifying files", "正在验证文件"),
+            ("#Downloads_Pause_Tooltip", "Pause download", "暂停下载"),
+            ("#Downloads_RemoveAll", "Clear All", "清除全部"),
+            ("#Downloads_State_Paused", "Paused", "已暂停"),
+            ("#Downloads_State_UpNext", "Next", "下一个"),
+            ("#Button_AbortGame", "Abort Game", "中止游戏"),
+            ("#AppProperties_Compat_SelectTool", "Select compatibility tool", "选择兼容性工具"),
+            ("#Settings_SteamPlay_ShowAll", "Show all compatibility tools", "显示所有兼容性工具"),
+            ("#Settings_SteamPlay_SteamPlay", "Steam Play", "Steam Play"),
+        ] {
+            assert_eq!(resolve(&empty, Lang::English, token, "missing"), en);
+            assert_eq!(resolve(&empty, Lang::SimplifiedChinese, token, "missing"), zh);
+            for lang in Lang::ALL {
+                assert_ne!(resolve(&empty, lang, token, "missing"), "missing", "{}: {token}", lang.code());
+            }
+        }
+        assert_eq!(
+            resolve_args(&empty, Lang::SimplifiedChinese, "#Downloads_DownloadedBytesInProgress", "", &["1.4 MB", "86.9 MB"]),
+            "已下载 1.4 MB / 86.9 MB"
+        );
+        assert_eq!(
+            resolve_args(&empty, Lang::SimplifiedChinese, "#Downloads_DownloadedBytesInProgress_Short", "", &["24.4 MB", "86.9 MB"]),
+            "24.4 MB / 86.9 MB"
+        );
+        assert_eq!(
+            resolve_args(&empty, Lang::SimplifiedChinese, "#Downloads_Time_Remaining", "", &["3 分钟"]),
+            "估计剩余时间：3 分钟"
+        );
+        assert_eq!(
+            resolve_args(&empty, Lang::SimplifiedChinese, "#Downloads_DownloadFinished", "", &["1月6日周三 4:41"]),
+            "完成于：1月6日周三 4:41"
+        );
+        assert_eq!(
+            resolve_args(&empty, Lang::English, "#DisplayStatus_Percent_Fmt", "", &["28"]),
+            "28%"
+        );
     }
 
     #[test]

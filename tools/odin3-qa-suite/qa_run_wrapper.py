@@ -8,7 +8,13 @@ Zero-obsolescence design:
   - Auto-verifies all five S0-QA redline pillars: 704 VDF, 4085 userdata, 421 saves, Sway session
     continuity (dynamic baseline PID/starttime/boot_id), and zero new DPU/LUT/enc35 kernel errors.
   - Immutable O_CREAT|O_EXCL durable byte backup (refuses /tmp and volatile roots) with read-back
-    SHA-256 verification and try/finally guarded baseline restoration.
+    SHA-256 verification and try/finally guarded byte restoration.
+  - Monotonic rolling `latest_verified_wave` promotion (Charter Rule 19): never hardcodes ancient
+    `aurora.wave42g` rollback; keeps candidate wave `N` parked running when boot + all redlines pass
+    (while restoring `app.ron`/VDF/userdata bytes) and rolls back to `previous_verified_wave` (`N-1`)
+    ONLY when candidate wave `N` crashes or fails a redline.
+  - Sway `GET_TREE` anti-split-screen invariant gate (`assert_stacking_no_split_screen`): enforces
+    `workspace 1` `layout == "stacking"` and visible game/launcher `rect.width == 1920`.
   - Idempotent transient systemd user unit recreation via `systemd-run --user` (handles `--collect`
     unload after `systemctl --user stop`, preventing `restart_rc=5`) and post-stop byte-for-byte
     `app.ron` restoration with post-restart SHA-256 verification.
@@ -81,6 +87,11 @@ CANONICAL_VDF_COUNT = 704
 CANONICAL_USERDATA_COUNT = 4085
 CANONICAL_SAVES_COUNT = 421
 CANONICAL_BOOT_COUNT = 10
+DEFAULT_DSI_REFRESH_MHZ = 120000
+DEFAULT_SCREEN_WIDTH = 1920
+DEFAULT_SCREEN_HEIGHT = 1080
+DEFAULT_LATEST_VERIFIED_WAVE = "wave110"
+WAVE_NAME_RE = re.compile(r"^wave([0-9]+)([a-z]?)$", re.ASCII)
 
 # Historical reference only; NEVER enforced as a blocking pin.
 LEGACY_DECKY_COMMON_REFERENCE = "0f3c513b87d0ce5c3cf75b7b1203209532a59ab3b1de792d73a490c539ef8d9c"
@@ -143,15 +154,15 @@ DPU_TOKEN_PATTERNS = {
 
 STEPS = (
     "Authorize one isolated QA session and durable backup/restore scope; never reuse volatile /tmp roots.",
-    "Dynamically measure current helper, baseline wave42g, candidate waveXX, and runner SHA/size/mode (no stale SHA pins).",
+    "Dynamically measure current helper, rolling previous_verified_wave (latest_verified_wave), candidate waveN, and runner SHA/size/mode (no stale SHA or hardcoded wave42g pins).",
     "Capture fresh baseline identity (boot_id, live Sway PID/starttime, session), Tab/Home state, and journal cursor.",
     "Seal immutable O_CREAT|O_EXCL original-byte backups in a private durable root and verify SHA-256 readback.",
     "Verify pre-switch manifests (704 VDF, 4085 userdata, 421 saves), candidate disk pin, and prompt-clear Home guard.",
     "Perform the approved candidate switch and confirm active candidate/runner plus named non-Unknown screen.",
-    "Run only approved isolated case IDs with ANSI-stripped log parsing; stop immediately on unexpected modal or drift.",
-    "In finally, check restore-guard (same boot/Sway/session, prompt clear, baseline pin, stored backup bytes).",
-    "Stop Aurora first, restore wave42g/runner/app.ron exact bytes post-stop, idempotently recreate transient unit via systemd-run --user, and verify app.ron SHA-256 + Tab/Home.",
-    "Audit all 5 S0-QA redlines (704 VDF, 4085 userdata, 421 saves, Sway continuity, 0 new DPU/LUT/enc35) and emit <=15-line summary.",
+    "Run only approved isolated case IDs with ANSI-stripped log parsing and Sway GET_TREE stacking check; stop immediately on unexpected modal or drift.",
+    "In finally, audit all S0-QA redlines (704 VDF, 4085 userdata, 421 saves, 10 boot, Sway continuity, 0 new DPU/LUT/enc35, DSI-1 120000 mHz, FS_GUARD=0) and check restore-guard.",
+    "Stop Aurora first and restore app.ron/VDF/userdata exact bytes post-stop; keep candidate waveN parked running when boot + all redlines pass (monotonic latest_verified_wave), or roll back to previous_verified_wave (N-1) ONLY on crash/redline failure via idempotent systemd-run --user.",
+    "Verify post-restart app.ron SHA-256 + Tab/Home and emit <=15-line ANSI-free summary.",
     "Prune older agy* backup dirs under ~/.local/share/aurora-qa-backups/ (keep newest 2; never touch s0/baseline/orig/qa-dsh45 or escaping symlinks).",
 )
 
@@ -254,11 +265,13 @@ def backup_spec(plan):
 def check_plan(p):
     require(type(p) is dict, "plan.shape")
     required_keys = {"schema", "run", "identity", "vdf_count", "baseline", "candidate", "cases", "backup"}
-    optional_keys = {"helper_sha256"}
+    optional_keys = {"helper_sha256", "promote_on_pass"}
     require(required_keys <= set(p) <= (required_keys | optional_keys), "plan.shape")
     require(type(p["schema"]) is int and p["schema"] == SCHEMA_VERSION and identifier(p["run"]), "plan.version_or_run")
     if "helper_sha256" in p and p["helper_sha256"] is not None:
         require(sha(p["helper_sha256"]), "plan.helper_sha256")
+    if "promote_on_pass" in p:
+        require(type(p["promote_on_pass"]) is bool, "plan.promote_on_pass")
     backup_spec(p)
     check_identity(p["identity"])
     require(positive(p["vdf_count"]), "plan.vdf_count")
@@ -267,7 +280,7 @@ def check_plan(p):
         require(identifier(a["wave"]), "plan.wave")
         for key in ("exe", "runner"):
             check_pin(a[key], "plan." + phase + "." + key)
-    require(p["baseline"]["wave"] == "wave42g" and p["candidate"]["wave"] != "wave42g", "plan.waves")
+    require(p["baseline"]["wave"] != p["candidate"]["wave"], "plan.waves")
     require(p["baseline"]["exe"]["sha256"] != p["candidate"]["exe"]["sha256"], "plan.distinct_exe")
     c = p["cases"]
     require(type(c) is list and 1 <= len(c) <= 8 and all(map(identifier, c)) and len(set(c)) == len(c), "plan.cases")
@@ -312,7 +325,10 @@ def check_guard(p, g):
 def check_restoration(value):
     require(type(value) is dict, "restore.unacknowledged")
     required_keys = {"complete", "in_flight"}
-    optional_keys = {"restart_rc", "app_ron_sha_match", "unit_recreated", "unit_method"}
+    optional_keys = {
+        "restart_rc", "app_ron_sha_match", "unit_recreated", "unit_method",
+        "rollback_triggered", "parked_wave",
+    }
     require(required_keys <= set(value) <= (required_keys | optional_keys), "restore.unacknowledged")
     require(value["complete"] is True and value["in_flight"] is False, "restore.in_flight")
     if "restart_rc" in value:
@@ -326,6 +342,10 @@ def check_restoration(value):
             value["unit_method"] in ("systemctl-start", "systemctl-restart", "systemd-run", "already-active"),
             "restore.unacknowledged",
         )
+    if "rollback_triggered" in value:
+        require(type(value["rollback_triggered"]) is bool, "restore.unacknowledged")
+    if "parked_wave" in value:
+        require(identifier(value["parked_wave"]), "restore.unacknowledged")
 
 
 def check_redline(p, value, code):
@@ -420,7 +440,8 @@ def validate(p, r, *, backup=None):
         check_case(c, expected)
     check_guard(p, r["restore_guard"])
     check_restoration(r["restoration"])
-    check_point(p, r["restored"], "baseline", "restored", home=True)
+    expected_park_phase = "candidate" if p.get("promote_on_pass", True) else "baseline"
+    check_point(p, r["restored"], expected_park_phase, "restored", home=True)
     check_final_redline(p, r)
     check_backup(p, backup, synthetic=True)
     require(r["backup_sha256"] == backup_call(backup.verify), "backup.receipt_binding")
@@ -428,15 +449,20 @@ def validate(p, r, *, backup=None):
     level = "SYNTHETIC_CONSISTENT" if type(backup) is _SyntheticBackup else "OFFLINE_CONSISTENT"
     return (
         level,
-        f"run={p['run']} candidate={p['candidate']['wave']} helper_sha256={r['helper_sha256'][:16]}",
+        f"run={p['run']} baseline={p['baseline']['wave']} candidate={p['candidate']['wave']} parked={p[expected_park_phase]['wave']} helper_sha256={r['helper_sha256'][:16]}",
         f"inventory=VDF:{p['vdf_count']} userdata:{spec['userdata_count']} saves:{spec['saves_count']} (0 errors)",
         f"sway_pid={p['identity']['sway_pid']} boot={p['identity']['boot_id'][:8]} dpu_deltas=0/0/0/0",
-        "Backup/original bytes matched and guarded Tab/Home restoration verified",
+        "Backup/original bytes matched and guarded Tab/Home post-run state verified",
         "Device acceptance: NOT VERIFIED",
     )
 
 
-def example():
+def example(baseline_wave=DEFAULT_LATEST_VERIFIED_WAVE, candidate_wave="wave111", *, promote_on_pass=True):
+    baseline_wave = normalize_wave_name(baseline_wave)
+    candidate_wave = normalize_wave_name(candidate_wave)
+    require(baseline_wave != candidate_wave, "plan.waves")
+    require(type(promote_on_pass) is bool, "plan.promote_on_pass")
+
     def pin(ch):
         return dict(sha256=ch * 64, size=12345, mode="0o755")
 
@@ -456,9 +482,10 @@ def example():
             userdata_count=CANONICAL_USERDATA_COUNT,
             saves_count=CANONICAL_SAVES_COUNT,
         ),
-        baseline=dict(wave="wave42g", exe=pin("a"), runner=pin("b")),
-        candidate=dict(wave="wave-demo", exe=pin("c"), runner=pin("d")),
+        baseline=dict(wave=baseline_wave, exe=pin("a"), runner=pin("b")),
+        candidate=dict(wave=candidate_wave, exe=pin("c"), runner=pin("d")),
         cases=["isolated-unit"],
+        promote_on_pass=promote_on_pass,
     )
 
     def point(which):
@@ -480,6 +507,7 @@ def example():
             cursor=mark,
         )
 
+    final_phase = "candidate" if promote_on_pass else "baseline"
     r = dict(
         schema=SCHEMA_VERSION,
         plan_sha256=digest(p),
@@ -491,8 +519,13 @@ def example():
         switched=point("candidate"),
         cases=[dict(id="isolated-unit", exit=0, evidence_sha256="1" * 64)],
         restore_guard=dict(identity=ident, baseline_on_disk=p["baseline"], prompt_clear=True),
-        restored=point("baseline"),
-        restoration=dict(complete=True, in_flight=False),
+        restored=point(final_phase),
+        restoration=dict(
+            complete=True,
+            in_flight=False,
+            rollback_triggered=not promote_on_pass,
+            parked_wave=p[final_phase]["wave"],
+        ),
         redline_after=redline("synthetic-after"),
         dpu={
             "from": "synthetic-before",
@@ -506,14 +539,20 @@ def example():
 
 
 def workflow_plan(p):
-    """Emit a data-only evergreen workflow map with dynamic helper resolution."""
+    """Emit a data-only evergreen workflow map with dynamic helper and rolling wave resolution."""
     check_plan(p)
     spec = backup_spec(p)
+    prev_wave = p["baseline"]["wave"]
+    cand_wave = p["candidate"]["wave"]
+    promote = p.get("promote_on_pass", True)
     return {
         "kind": "OPERATOR_REVIEW_ONLY",
         "schema": SCHEMA_VERSION,
         "plan_sha256": digest(p),
         "helper_pin_mode": "explicit" if p.get("helper_sha256") else "dynamic",
+        "previous_verified_wave": prev_wave,
+        "candidate_wave": cand_wave,
+        "promote_on_pass": promote,
         "expected_counts": {
             "vdf": p["vdf_count"],
             "userdata": spec["userdata_count"],
@@ -521,15 +560,22 @@ def workflow_plan(p):
         },
         "steps": [
             ["measure_helper", "qa_run_wrapper.py check-helper <decky_common.py> (dynamic SHA, never stale-pinned)"],
-            ["observe", "read_snapshot + fresh observer: wave42g, Tab/Home, dynamic Sway PID/starttime"],
+            ["observe", f"read_snapshot + fresh observer: {prev_wave} (latest_verified_wave), Tab/Home, dynamic Sway PID/starttime"],
             ["redline_before", "verify-manifests (704 VDF/4085 userdata/421 saves) + kernel cursor baseline"],
-            ["candidate_disk", "measure live candidate executable and runner SHA/size/mode on disk"],
+            ["candidate_disk", f"measure live candidate {cand_wave} executable and runner SHA/size/mode on disk"],
             ["backup_before", "backup-create in private durable root; backup-check --phase before"],
-            ["switch", "approved candidate switch after fresh UI guard and byte readback"],
-            ["observe", "verify active candidate/runner and named non-Unknown screen"],
+            ["switch", f"approved switch to candidate {cand_wave} after fresh UI guard and byte readback"],
+            ["observe", f"verify active {cand_wave}/runner, named non-Unknown screen, and Sway GET_TREE stacking layout"],
             ["case", "approved isolated case IDs with ANSI-stripped log capture"],
-            ["finally", "check restore-guard + backup-check --phase restore-guard; stop Aurora -> restore wave42g/runner/app.ron bytes -> idempotent systemd-run recreate -> verify app.ron SHA-256 & Tab/Home"],
-            ["redline_after", "audit-redlines (704 VDF/4085 userdata/421 saves/Sway/DPU) + backup-check --phase restored"],
+            ["redline_after", "audit-redlines (704 VDF/4085 userdata/421 saves/10 boot/Sway/DPU/DSI-120Hz/FS_GUARD=0)"],
+            [
+                "finally",
+                (
+                    f"check restore-guard + backup-check --phase restore-guard; stop Aurora -> restore app.ron/VDF/userdata exact bytes -> "
+                    f"keep {cand_wave} parked running via systemd-run when boot + all redlines pass, "
+                    f"or roll back to {prev_wave} ONLY on crash/redline failure -> verify app.ron SHA-256 & Tab/Home"
+                ),
+            ],
             ["cleanup_backups", "qa_run_wrapper.py cleanup-backups --keep 2 (prune old agy* dirs; preserve s0/baseline/orig/qa-dsh45)"],
             [
                 "validate",
@@ -539,6 +585,274 @@ def workflow_plan(p):
         ],
         "cases": list(p["cases"]),
         "device_execution": False,
+    }
+
+
+# ---------- Rolling Verified Wave Policy (Charter Rule 19) & Sway GET_TREE Guard ----------
+
+def normalize_wave_name(wave):
+    """Normalize and validate a rolling wave identifier (stripping optional leading 'aurora.')."""
+    require(isinstance(wave, str), "wave.invalid_name")
+    clean = strip_ansi(wave).strip()
+    if clean.startswith("aurora."):
+        clean = clean[len("aurora."):]
+    require(bool(clean) and identifier(clean), "wave.invalid_name")
+    return clean
+
+
+def parse_wave_sort_key(wave):
+    """Return monotonic sort key `(num, suffix)` for `wave<N>[a-z]` names, or None."""
+    if not isinstance(wave, str):
+        return None
+    clean = strip_ansi(wave).strip()
+    if clean.startswith("aurora."):
+        clean = clean[len("aurora."):]
+    m = WAVE_NAME_RE.fullmatch(clean)
+    if m is None:
+        return None
+    return (int(m.group(1)), m.group(2))
+
+
+def detect_latest_verified_wave(
+    *,
+    baseline_wave=None,
+    running_exe=None,
+    staged_dir=None,
+    verified_waves=None,
+):
+    """Resolve rolling `latest_verified_wave` / `previous_verified_wave` without hardcoded wave42g.
+
+    Resolution order:
+      1. Explicit `baseline_wave` (e.g. CLI `--baseline-wave`, unless empty or `"auto"`).
+      2. Active running verified binary path (`.../aurora.<wave>`).
+      3. Highest monotonic wave from `verified_waves`.
+      4. Highest monotonic regular `aurora.wave*` binary in `staged_dir`.
+    """
+    if baseline_wave is not None:
+        raw = strip_ansi(baseline_wave).strip() if isinstance(baseline_wave, str) else ""
+        require(isinstance(baseline_wave, str), "wave.invalid_name")
+        if raw and raw.lower() != "auto":
+            return {"wave": normalize_wave_name(raw), "source": "explicit_cli"}
+
+    if running_exe is not None:
+        require(isinstance(running_exe, (str, os.PathLike)), "wave.invalid_running_exe")
+        name = Path(str(running_exe)).name
+        require(name.startswith("aurora.") and len(name) > len("aurora."), "wave.unrecognized_running_exe")
+        wave = normalize_wave_name(name)
+        return {"wave": wave, "source": "running_exe", "exe": str(running_exe)}
+
+    if verified_waves is not None:
+        candidates = []
+        for item in verified_waves:
+            w = normalize_wave_name(item)
+            key = parse_wave_sort_key(w)
+            candidates.append((key is not None, key or (-1, ""), w))
+        require(bool(candidates), "wave.baseline_undetected")
+        candidates.sort()
+        return {"wave": candidates[-1][2], "source": "verified_waves"}
+
+    if staged_dir is not None:
+        sdir = Path(staged_dir)
+        require(sdir.is_dir() and not sdir.is_symlink(), "wave.invalid_staged_dir")
+        found = []
+        with os.scandir(sdir) as it:
+            for entry in it:
+                if not entry.name.startswith("aurora."):
+                    continue
+                st = entry.stat(follow_symlinks=False)
+                if entry.is_symlink() or _is_link_or_reparse(st) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+                    continue
+                wave = entry.name[len("aurora."):]
+                key = parse_wave_sort_key(wave)
+                if key is not None:
+                    found.append((key, wave))
+        require(bool(found), "wave.baseline_undetected")
+        found.sort()
+        return {"wave": found[-1][1], "source": "staged_dir", "staged_dir": str(sdir)}
+
+    raise Blocked("wave.baseline_undetected")
+
+
+def decide_post_qa_wave_action(
+    *,
+    previous_verified_wave,
+    candidate_wave,
+    candidate_boot_ok,
+    cases_ok,
+    redlines_ok,
+    app_ron_restored_ok=True,
+    dsi_120hz_ok=True,
+    fs_guard_ok=True,
+    sway_stacking_ok=True,
+):
+    """Charter Rule 19 monotonic wave policy: keep candidate N parked when all redlines pass;
+    roll back to previous_verified_wave (N-1) ONLY when candidate N crashes or fails a redline.
+    """
+    prev = normalize_wave_name(previous_verified_wave)
+    cand = normalize_wave_name(candidate_wave)
+    checks = (
+        ("candidate_boot_failed", bool(candidate_boot_ok)),
+        ("cases_failed", bool(cases_ok)),
+        ("redlines_failed", bool(redlines_ok)),
+        ("app_ron_restore_failed", bool(app_ron_restored_ok)),
+        ("dsi_120hz_failed", bool(dsi_120hz_ok)),
+        ("fs_guard_failed", bool(fs_guard_ok)),
+        ("sway_stacking_failed", bool(sway_stacking_ok)),
+    )
+    reasons = [label for label, ok in checks if not ok]
+    if not reasons:
+        return {
+            "action": "keep_candidate",
+            "parked_wave": cand,
+            "latest_verified_wave": cand,
+            "previous_verified_wave": prev,
+            "rollback_triggered": False,
+            "reasons": [],
+        }
+    return {
+        "action": "rollback_to_previous",
+        "parked_wave": prev,
+        "latest_verified_wave": prev,
+        "previous_verified_wave": prev,
+        "rollback_triggered": True,
+        "reasons": reasons,
+    }
+
+
+def _find_sway_workspace(node, workspace_name):
+    if not isinstance(node, dict):
+        return None
+    if node.get("type") == "workspace" and str(node.get("name")) == str(workspace_name):
+        return node
+    for child in node.get("nodes") or ():
+        found = _find_sway_workspace(child, workspace_name)
+        if found is not None:
+            return found
+    return None
+
+
+def assert_stacking_no_split_screen(
+    tree,
+    *,
+    expected_width=DEFAULT_SCREEN_WIDTH,
+    expected_height=None,
+    workspace_name="1",
+    launcher_app_id="SteamInRust",
+    require_visible_game=False,
+):
+    """Verify Sway `GET_TREE` anti-split-screen invariant (RE-8 Part E):
+      1. Workspace `1` MUST have `layout == "stacking"` (zero `splith`/`splitv`).
+      2. Zero nested tiling split (`splith`/`splitv`) containers inside workspace `1`.
+      3. Every visible tiling game (and launcher) container on workspace `1` MUST have
+         `rect.width == 1920` (never half-screen `960x1080` split).
+    Raises `Blocked(...)` on any violation; returns verified summary dict on pass.
+    """
+    require(isinstance(tree, dict), "sway_tree.invalid_shape")
+    require(positive(expected_width), "sway_tree.invalid_expected_width")
+    ws = _find_sway_workspace(tree, workspace_name)
+    if ws is None:
+        raise Blocked("sway_tree.workspace_1_missing", details={"workspace": str(workspace_name)})
+
+    ws_layout = ws.get("layout")
+    if ws_layout != "stacking":
+        raise Blocked(
+            "sway_tree.workspace_not_stacking",
+            details={
+                "workspace": str(workspace_name),
+                "layout": ws_layout,
+                "expected_layout": "stacking",
+            },
+        )
+
+    visible_games = []
+    visible_launchers = []
+
+    def walk_tiling(node):
+        if not isinstance(node, dict):
+            return
+        children = node.get("nodes")
+        has_children = isinstance(children, list) and len(children) > 0
+        if node.get("type") == "con":
+            if has_children and node.get("layout") in ("splith", "splitv"):
+                raise Blocked(
+                    "sway_tree.nested_split_container",
+                    details={
+                        "workspace": str(workspace_name),
+                        "con_id": node.get("id"),
+                        "layout": node.get("layout"),
+                    },
+                )
+            is_view = node.get("pid") is not None or isinstance(node.get("shell"), str)
+            if is_view and node.get("visible") is True:
+                rect = node.get("rect")
+                if not isinstance(rect, dict) or not positive(rect.get("width")) or not positive(rect.get("height")):
+                    raise Blocked(
+                        "sway_tree.missing_rect",
+                        details={"con_id": node.get("id"), "pid": node.get("pid"), "rect": rect},
+                    )
+                width = rect["width"]
+                height = rect["height"]
+                # Ignore 1x1 hidden/helper placeholders (D04).
+                if width <= 1 and height <= 1:
+                    return
+                if width != expected_width:
+                    raise Blocked(
+                        "sway_tree.split_screen_detected",
+                        details={
+                            "workspace": str(workspace_name),
+                            "con_id": node.get("id"),
+                            "pid": node.get("pid"),
+                            "app_id": node.get("app_id"),
+                            "class": (node.get("window_properties") or {}).get("class")
+                            if isinstance(node.get("window_properties"), dict) else None,
+                            "rect": dict(rect),
+                            "expected_width": expected_width,
+                        },
+                    )
+                if expected_height is not None and height != expected_height:
+                    raise Blocked(
+                        "sway_tree.unexpected_height",
+                        details={
+                            "workspace": str(workspace_name),
+                            "con_id": node.get("id"),
+                            "rect": dict(rect),
+                            "expected_height": expected_height,
+                        },
+                    )
+                summary = {
+                    "id": node.get("id"),
+                    "pid": node.get("pid"),
+                    "shell": node.get("shell"),
+                    "app_id": node.get("app_id"),
+                    "class": (node.get("window_properties") or {}).get("class")
+                    if isinstance(node.get("window_properties"), dict) else None,
+                    "rect": {"x": rect.get("x"), "y": rect.get("y"), "width": width, "height": height},
+                    "fullscreen_mode": node.get("fullscreen_mode"),
+                }
+                if node.get("shell") == "xdg_shell" and node.get("app_id") == launcher_app_id:
+                    visible_launchers.append(summary)
+                else:
+                    visible_games.append(summary)
+        if has_children:
+            for child in children:
+                walk_tiling(child)
+
+    for child in ws.get("nodes") or ():
+        walk_tiling(child)
+
+    if require_visible_game and not visible_games:
+        raise Blocked(
+            "sway_tree.no_visible_game",
+            details={"workspace": str(workspace_name), "visible_launchers": len(visible_launchers)},
+        )
+
+    return {
+        "ok": True,
+        "workspace": str(workspace_name),
+        "layout": ws_layout,
+        "expected_width": expected_width,
+        "visible_games": visible_games,
+        "visible_launchers": visible_launchers,
     }
 
 
@@ -837,12 +1151,20 @@ def audit_s0_redlines(
     app_ron_before_sha256=None,
     app_ron_after_sha256=None,
     restart_rc=None,
+    dsi_refresh_mhz=None,
+    fs_guard=None,
+    sway_tree=None,
+    require_visible_game=False,
+    previous_verified_wave=None,
+    candidate_wave=None,
+    candidate_boot_ok=True,
+    cases_ok=True,
     continuous=True,
     suppressed=False,
     before_cursor=None,
     after_cursor=None,
 ):
-    """Unified S0-QA 5-pillar auditor: 704 VDF, 4085 userdata, 421 saves, Sway, and DPU."""
+    """Unified S0-QA redline auditor: 704 VDF, 4085 userdata, 421 saves, 10 boot, Sway, DPU, DSI-120Hz, FS_GUARD=0, stacking."""
     sway = check_sway_continuity(before_identity, after_identity, observed_pids_text=sway_pids_text)
     dpu = compare_kernel_dpu(
         kernel_before_text,
@@ -927,6 +1249,42 @@ def audit_s0_redlines(
             "status": "PASS" if restart_ok else "FAIL",
             "detail": f"restart_rc={restart_rc}",
         }
+    dsi_120hz_ok = True
+    if dsi_refresh_mhz is not None:
+        dsi_120hz_ok = type(dsi_refresh_mhz) is int and dsi_refresh_mhz == DEFAULT_DSI_REFRESH_MHZ
+        checks["dsi_120hz"] = {
+            "status": "PASS" if dsi_120hz_ok else "FAIL",
+            "detail": f"refresh_mhz={dsi_refresh_mhz} (expected={DEFAULT_DSI_REFRESH_MHZ})",
+        }
+    fs_guard_ok = True
+    if fs_guard is not None:
+        fs_guard_ok = type(fs_guard) is int and fs_guard == 0
+        checks["fs_guard"] = {
+            "status": "PASS" if fs_guard_ok else "FAIL",
+            "detail": f"FS_GUARD={fs_guard}",
+        }
+    sway_stacking_ok = True
+    sway_stacking_result = None
+    if sway_tree is not None:
+        try:
+            sway_stacking_result = assert_stacking_no_split_screen(
+                sway_tree,
+                require_visible_game=require_visible_game,
+            )
+            checks["sway_stacking"] = {
+                "status": "PASS",
+                "detail": (
+                    f"ws1=stacking width={sway_stacking_result['expected_width']} "
+                    f"games={len(sway_stacking_result['visible_games'])}"
+                ),
+            }
+        except Blocked as exc:
+            sway_stacking_ok = False
+            sway_stacking_result = {"ok": False, "code": exc.code, "details": exc.details}
+            checks["sway_stacking"] = {
+                "status": "FAIL",
+                "detail": exc.code,
+            }
     statuses = {c["status"] for c in checks.values()}
     overall = "FAIL" if "FAIL" in statuses else "UNKNOWN" if "UNKNOWN" in statuses else "PASS"
     report = {
@@ -940,6 +1298,20 @@ def audit_s0_redlines(
         report["app_ron_sha_match"] = app_ron_ok
     if restart_rc is not None:
         report["restart_rc"] = restart_rc
+    if sway_stacking_result is not None:
+        report["sway_stacking"] = sway_stacking_result
+    if previous_verified_wave is not None and candidate_wave is not None:
+        report["wave_decision"] = decide_post_qa_wave_action(
+            previous_verified_wave=previous_verified_wave,
+            candidate_wave=candidate_wave,
+            candidate_boot_ok=candidate_boot_ok,
+            cases_ok=cases_ok,
+            redlines_ok=(overall == "PASS"),
+            app_ron_restored_ok=(app_ron_ok is not False),
+            dsi_120hz_ok=dsi_120hz_ok,
+            fs_guard_ok=fs_guard_ok,
+            sway_stacking_ok=sway_stacking_ok,
+        )
     report["summary_lines"] = format_summary(report)
     return report
 
@@ -957,13 +1329,15 @@ def format_summary(report):
 # ---------- Guarded Workflow Lifecycle & Synthetic Rehearsal ----------
 
 def run_workflow(p, adapter, *, backup=None):
-    """Run the S0-QA lifecycle against an explicit in-process adapter with dynamic helper SHA."""
+    """Run the S0-QA lifecycle against an explicit in-process adapter with Charter Rule 19 wave promotion."""
     check_plan(p)
     p = deepcopy(p)
     receipt = {"schema": SCHEMA_VERSION, "plan_sha256": digest(p), "cases": []}
     events, errors = [], []
     attempted = False
     restore_status = "not_needed"
+    parked_wave = p["baseline"]["wave"]
+    rollback_triggered = False
 
     def call(name, *args):
         try:
@@ -1010,6 +1384,16 @@ def run_workflow(p, adapter, *, backup=None):
     finally:
         if attempted:
             restore_status = "operator_needed"
+            events.append("redline")
+            try:
+                audit = call("redline_after", receipt["redline_before"]["cursor"])
+                record(audit, ("redline_after", "dpu"), "after.audit_shape")
+                receipt.update(audit)
+                check_final_redline(p, receipt)
+            except Blocked as e:
+                errors.append(str(e))
+
+            promote = bool(p.get("promote_on_pass", True)) and not errors
             try:
                 events.append("restore.guard")
                 receipt["restore_guard"] = call("restore_guard")
@@ -1019,47 +1403,61 @@ def run_workflow(p, adapter, *, backup=None):
                     "backup.restore_guard_binding",
                 )
                 restore_status = "attempted_unverified"
-                events.append("restore")
+                target_phase = "candidate" if promote else "baseline"
+                target_spec = p[target_phase]
+                rollback_triggered = not promote
+                events.append("park_candidate" if promote else "rollback")
                 acknowledged = False
                 try:
-                    receipt["restoration"] = call("restore", p["baseline"], receipt["restore_guard"])
+                    receipt["restoration"] = call("restore", target_spec, receipt["restore_guard"])
                     check_restoration(receipt["restoration"])
                     acknowledged = True
                 except Blocked as e:
                     errors.append(str(e))
-                finally:
-                    receipt["restored"] = observe("baseline", "restored", home=True)
-            except Blocked as e:
-                errors.append(str(e))
-            finally:
-                events.append("redline")
                 try:
-                    audit = call("redline_after", receipt["redline_before"]["cursor"])
-                    record(audit, ("redline_after", "dpu"), "after.audit_shape")
-                    receipt.update(audit)
-                    check_final_redline(p, receipt)
-                    if restore_status == "attempted_unverified" and acknowledged and "restored" in receipt:
-                        require(
-                            receipt["backup_sha256"] == backup_call(backup.verify),
-                            "backup.restore_binding",
-                        )
-                        restore_status = "verified"
-                        events.append("restored.verified")
+                    receipt["restored"] = observe(target_phase, "restored", home=True)
+                    require(
+                        receipt["backup_sha256"] == backup_call(backup.verify),
+                        "backup.restore_binding",
+                    )
+                    if acknowledged:
+                        parked_wave = target_spec["wave"]
+                        restore_status = "promoted" if promote else "verified"
+                        events.append("promoted.verified" if promote else "restored.verified")
                 except Blocked as e:
                     errors.append(str(e))
+                    if promote:
+                        # Candidate failed post-park Tab/Home or backup byte verification -> roll back to N-1!
+                        rollback_triggered = True
+                        events.append("rollback")
+                        try:
+                            call("restore", p["baseline"], receipt["restore_guard"])
+                            observe("baseline", "rollback_restored", home=True)
+                            parked_wave = p["baseline"]["wave"]
+                            restore_status = "rolled_back"
+                            events.append("restored.verified")
+                        except Blocked as rb_err:
+                            errors.append(str(rb_err))
+            except Blocked as e:
+                errors.append(str(e))
     if not errors:
         try:
             validate(p, receipt, backup=backup)
         except Blocked as e:
             errors.append(str(e))
-            if restore_status == "verified":
+            if restore_status in ("verified", "promoted"):
                 restore_status = "attempted_unverified"
-                events.remove("restored.verified")
+                for marker in ("promoted.verified", "restored.verified"):
+                    if marker in events:
+                        events.remove(marker)
     return {
         "ok": not errors,
         "events": events,
         "errors": errors,
         "restore": restore_status,
+        "parked_wave": parked_wave,
+        "latest_verified_wave": parked_wave,
+        "rollback_triggered": rollback_triggered,
         "receipt": None if errors else receipt,
     }
 
@@ -1113,9 +1511,15 @@ class _SyntheticAdapter:
             value["baseline_on_disk"]["runner"]["mode"] = "0o750"
         return value
 
-    def restore(self, baseline, guard):
-        self.active = baseline["wave"]
-        return {"complete": True, "in_flight": False}
+    def restore(self, target_wave_spec, guard):
+        self.active = target_wave_spec["wave"]
+        is_rollback = target_wave_spec["wave"] == self.plan["baseline"]["wave"]
+        return {
+            "complete": True,
+            "in_flight": False,
+            "rollback_triggered": is_rollback,
+            "parked_wave": self.active,
+        }
 
     def redline_after(self, cursor_val):
         value = {k: deepcopy(self.receipt[k]) for k in ("redline_after", "dpu")}
@@ -1126,14 +1530,27 @@ class _SyntheticAdapter:
         return value
 
 
-def rehearse(fault="none"):
-    """Exercise the guarded lifecycle in memory only."""
+def rehearse(
+    fault="none",
+    *,
+    baseline_wave=DEFAULT_LATEST_VERIFIED_WAVE,
+    candidate_wave="wave111",
+    promote_on_pass=True,
+):
+    """Exercise the guarded monotonic-promotion/rollback lifecycle in memory only."""
     require(fault in FAULTS, "rehearsal.invalid_fault")
-    data = example()
+    data = example(
+        baseline_wave=baseline_wave,
+        candidate_wave=candidate_wave,
+        promote_on_pass=promote_on_pass,
+    )
     adapter = _SyntheticAdapter(data["plan"], data["receipt"], fault)
     outcome = run_workflow(data["plan"], adapter, backup=_SyntheticBackup(data["plan"]))
     outcome["active"] = adapter.active
-    return {key: outcome[key] for key in ("ok", "active", "events", "errors")}
+    return {
+        key: outcome[key]
+        for key in ("ok", "active", "parked_wave", "latest_verified_wave", "rollback_triggered", "events", "errors")
+    }
 
 
 # ---------- Durable Immutable ByteBackup ----------
@@ -3129,7 +3546,9 @@ def main(argv=None):
     sub.add_parser("plan", help="print the evergreen S0-QA checklist")
     w = sub.add_parser("workflow", help="print the data-only workflow map")
     w.add_argument("--plan", required=True)
-    sub.add_parser("example", help="print synthetic schema example JSON")
+    ex = sub.add_parser("example", help="print synthetic schema example JSON")
+    ex.add_argument("--baseline-wave", default=DEFAULT_LATEST_VERIFIED_WAVE)
+    ex.add_argument("--candidate-wave", default="wave111")
     h = sub.add_parser("check-helper", help="dynamically inspect a helper file without importing it")
     h.add_argument("file")
     h.add_argument("--expected-sha256", default=None, help="optional explicit SHA-256 pin")
@@ -3151,6 +3570,16 @@ def main(argv=None):
     inv.add_argument("file")
     d = sub.add_parser("rehearse", help="run in-memory lifecycle rehearsal")
     d.add_argument("--fault", choices=FAULTS, default="none")
+    d.add_argument("--baseline-wave", default=DEFAULT_LATEST_VERIFIED_WAVE)
+    d.add_argument("--candidate-wave", default="wave111")
+    rw = sub.add_parser("resolve-baseline-wave", help="resolve rolling latest_verified_wave / previous_verified_wave")
+    rw.add_argument("--baseline-wave", default=None)
+    rw.add_argument("--running-exe", default=None)
+    rw.add_argument("--staged-dir", default=None)
+    st = sub.add_parser("check-sway-tree", help="verify Sway GET_TREE workspace 1 stacking and 1920px non-split invariant")
+    st.add_argument("file")
+    st.add_argument("--expected-width", type=int, default=DEFAULT_SCREEN_WIDTH)
+    st.add_argument("--require-visible-game", action="store_true")
     sa = sub.add_parser("strip-ansi", help="strip ANSI escape sequences from a text file")
     sa.add_argument("file")
     vm = sub.add_parser("verify-manifests", help="verify 704 VDF / 4085 userdata / 421 saves manifests")
@@ -3163,7 +3592,7 @@ def main(argv=None):
     vm.add_argument("--saves-count", type=int, default=CANONICAL_SAVES_COUNT)
     vm.add_argument("--boot-count", type=int, default=CANONICAL_BOOT_COUNT)
     vm.add_argument("--root-dir", default=None)
-    ar = sub.add_parser("audit-redlines", help="audit 5-pillar S0-QA redlines and print <=15-line summary")
+    ar = sub.add_parser("audit-redlines", help="audit S0-QA redlines and print <=15-line summary")
     ar.add_argument("--before-identity", required=True)
     ar.add_argument("--after-identity", required=True)
     ar.add_argument("--vdf", required=True)
@@ -3182,6 +3611,12 @@ def main(argv=None):
     ar.add_argument("--app-ron-after-sha", default=None)
     ar.add_argument("--app-ron", default=None, help="live app.ron path to hash as post-run SHA")
     ar.add_argument("--restart-rc", type=int, default=None)
+    ar.add_argument("--dsi-refresh-mhz", type=int, default=None)
+    ar.add_argument("--fs-guard", type=int, default=None)
+    ar.add_argument("--sway-tree", default=None, help="optional Sway GET_TREE JSON file to enforce stacking non-split invariant")
+    ar.add_argument("--require-visible-game", action="store_true")
+    ar.add_argument("--baseline-wave", default=None, help="rolling previous_verified_wave for monotonic promotion decision")
+    ar.add_argument("--candidate-wave", default=None, help="candidate waveN for monotonic promotion decision")
     ar.add_argument("--json", action="store_true", dest="as_json")
     cu = sub.add_parser("capture-unit", help="capture live systemd --user unit spec JSON before stopping")
     cu.add_argument("--unit", default=DEFAULT_AURORA_UNIT)
@@ -3221,7 +3656,7 @@ def main(argv=None):
             print(json.dumps(workflow_plan(load(a.plan)), sort_keys=True))
             return 0
         if a.command == "example":
-            print(json.dumps(example(), sort_keys=True))
+            print(json.dumps(example(baseline_wave=a.baseline_wave, candidate_wave=a.candidate_wave), sort_keys=True))
             return 0
         if a.command == "check-helper":
             info = inspect_helper(a.file, expected_sha256=a.expected_sha256)
@@ -3240,10 +3675,30 @@ def main(argv=None):
             sys.stdout.write(strip_ansi(raw))
             return 0
         if a.command == "rehearse":
-            out = rehearse(a.fault)
+            out = rehearse(a.fault, baseline_wave=a.baseline_wave, candidate_wave=a.candidate_wave)
             tag = "SYNTHETIC_OK" if out["ok"] else "SYNTHETIC_BLOCKED"
-            print(f"{tag}: active={out['active']} events={','.join(out['events'])} errors={','.join(out['errors']) or 'none'}")
+            print(
+                f"{tag}: active={out['active']} rollback={out['rollback_triggered']} "
+                f"events={','.join(out['events'])} errors={','.join(out['errors']) or 'none'}"
+            )
             return 0 if out["ok"] else 2
+        if a.command == "resolve-baseline-wave":
+            info = detect_latest_verified_wave(
+                baseline_wave=a.baseline_wave,
+                running_exe=a.running_exe,
+                staged_dir=a.staged_dir,
+            )
+            print(json.dumps(info, sort_keys=True))
+            return 0
+        if a.command == "check-sway-tree":
+            tree = load(a.file, MAX_INVENTORY_JSON)
+            res = assert_stacking_no_split_screen(
+                tree,
+                expected_width=a.expected_width,
+                require_visible_game=a.require_visible_game,
+            )
+            print(json.dumps(res, sort_keys=True))
+            return 0
         if a.command == "verify-manifests":
             bundle = verify_manifest_bundle(
                 {"vdf": a.vdf, "userdata": a.userdata, "saves": a.saves, **({"boot": a.boot} if a.boot else {})},
@@ -3279,6 +3734,7 @@ def main(argv=None):
                 require(app_ron_after is None, "cli.conflicting_app_ron_after")
                 target, st = _resolve_non_symlink_regular_file(a.app_ron, must_exist=True)
                 _, app_ron_after, _ = _read_pinned_regular_bytes(target, st)
+            sway_tree_obj = load(a.sway_tree, MAX_INVENTORY_JSON) if a.sway_tree else None
             report = audit_s0_redlines(
                 load(a.before_identity),
                 load(a.after_identity),
@@ -3289,6 +3745,12 @@ def main(argv=None):
                 app_ron_before_sha256=a.app_ron_before_sha,
                 app_ron_after_sha256=app_ron_after,
                 restart_rc=a.restart_rc,
+                dsi_refresh_mhz=a.dsi_refresh_mhz,
+                fs_guard=a.fs_guard,
+                sway_tree=sway_tree_obj,
+                require_visible_game=a.require_visible_game,
+                previous_verified_wave=a.baseline_wave,
+                candidate_wave=a.candidate_wave,
             )
             if a.as_json:
                 print(json.dumps(report, sort_keys=True))

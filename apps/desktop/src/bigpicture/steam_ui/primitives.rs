@@ -527,38 +527,18 @@ pub(crate) fn sp_capsule_card(
     style: SpCapsuleStyle,
     scale: f32,
 ) -> Rect {
-    sp_capsule_card_with_placeholder(ui, rect, urls, hit, style, scale, |_, _| {})
-}
-
-/// Use the same capsule painter, with an optional label inside the unloaded
-/// placeholder. The callback never runs for artwork painted on this pass.
-pub(super) fn sp_capsule_card_with_placeholder(
-    ui: &Ui,
-    rect: Rect,
-    urls: &[&str],
-    hit: &Hit,
-    style: SpCapsuleStyle,
-    scale: f32,
-    placeholder: impl FnOnce(&Painter, Rect),
-) -> Rect {
-    sp_capsule_card_with_art_spread(ui, rect, urls, hit, style, scale, 0.0, placeholder)
-}
-
-/// Draw existing poster artwork with optional modest softening for a modal's
-/// background. All ordinary capsule callers retain the exact sharp path.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sp_capsule_card_with_art_spread(
-    ui: &Ui,
-    rect: Rect,
-    urls: &[&str],
-    hit: &Hit,
-    style: SpCapsuleStyle,
-    scale: f32,
-    spread: f32,
-    placeholder: impl FnOnce(&Painter, Rect),
-) -> Rect {
-
-    paint_capsule_card(ui, rect, urls, hit, style, scale, spread, CapsuleArtTreatment::Standard, placeholder)
+    paint_capsule_card(
+        ui,
+        rect,
+        urls,
+        None,
+        hit,
+        style,
+        scale,
+        0.0,
+        CapsuleArtTreatment::Standard,
+        |_, _| {},
+    )
 }
 
 /// The ordinary Odin Home row uses a single physical-pixel edge on stable,
@@ -572,51 +552,54 @@ pub(super) fn sp_capsule_card_odin_idle_portrait(
     scale: f32,
     placeholder: impl FnOnce(&Painter, Rect),
 ) -> Rect {
-    paint_capsule_card(ui, rect, urls, hit, style, scale, 0.0, CapsuleArtTreatment::OdinHomeIdle, placeholder)
-}
-
-/// Measured six-column Library art shares its physical-pixel projection with
-/// the offline renderer without changing other galleries or Home.
-pub(super) fn sp_capsule_card_odin_library_measured_portrait(
-    ui: &Ui, rect: Rect, urls: &[&str], hit: &Hit, style: SpCapsuleStyle,
-    scale: f32, placeholder: impl FnOnce(&Painter, Rect),
-) -> Rect {
-    paint_capsule_card(ui, rect, urls, hit, style, scale, 0.0,
-        CapsuleArtTreatment::OdinLibraryMeasuredIdle, placeholder)
-}
-
-/// Same light edge as Odin Home, but Library covers keep their original RGB.
-pub(super) fn sp_capsule_card_odin_library_idle_portrait(
-    ui: &Ui,
-    rect: Rect,
-    urls: &[&str],
-    hit: &Hit,
-    style: SpCapsuleStyle,
-    scale: f32,
-    placeholder: impl FnOnce(&Painter, Rect),
-) -> Rect {
-    paint_capsule_card(ui, rect, urls, hit, style, scale, 0.0, CapsuleArtTreatment::OdinLibraryIdle, placeholder)
-}
-
-/// Library sort chooser: draw within the host's already-disabled background.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sp_capsule_card_for_dimmed_library_sort(
-    ui: &Ui,
-    rect: Rect,
-    urls: &[&str],
-    hit: &Hit,
-    style: SpCapsuleStyle,
-    scale: f32,
-    spread: f32,
-    placeholder: impl FnOnce(&Painter, Rect),
-) -> Rect {
     paint_capsule_card(
-        ui, rect, urls, hit, style, scale, spread, CapsuleArtTreatment::DimmedLibrarySort, placeholder,
+        ui,
+        rect,
+        urls,
+        None,
+        hit,
+        style,
+        scale,
+        0.0,
+        CapsuleArtTreatment::OdinHomeIdle,
+        placeholder,
     )
 }
 
+/// Artwork slot identity used for account-scoped resident texture retention
+/// while an async lookup or decode is in flight (`CoverStatus::Loading`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum CapsuleCoverKind {
+    Portrait,
+    Header,
+    Album,
+}
+
+impl CapsuleCoverKind {
+    const fn fallback_kind(self) -> Option<Self> {
+        match self {
+            Self::Portrait => Some(Self::Header),
+            Self::Header => Some(Self::Portrait),
+            Self::Album => None,
+        }
+    }
+}
+
+/// Invariant sizing and retention scope for zero-flash capsule cover painting.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CapsuleCoverMeta {
+    pub account: u32,
+    pub app_id: u32,
+    pub kind: CapsuleCoverKind,
+    /// Invariant unzoomed card size used to compute the `#sir-fit=` texture URI
+    /// bucket so focus zoom (`1.0x -> 1.04x`) never alters cache keys.
+    pub request_size: Vec2,
+    /// True while an upstream local disk probe (`gap15`) is pending or throttled.
+    pub upstream_pending: bool,
+}
+
 #[derive(Clone, Copy)]
-enum CapsuleArtTreatment {
+pub(super) enum CapsuleArtTreatment {
     Standard,
     OdinHomeIdle,
     OdinLibraryIdle,
@@ -624,11 +607,165 @@ enum CapsuleArtTreatment {
     DimmedLibrarySort,
 }
 
+#[derive(Clone)]
+struct ResidentCoverEntry {
+    texture: egui::load::SizedTexture,
+    uri_hint: String,
+}
+
+/// Bounded account-scoped LRU retaining previously painted GPU textures so
+/// transient `Lookup::Pending` / `TexturePoll::Pending` frames keep showing
+/// resident art instead of flashing black or white title text.
+#[derive(Default)]
+struct ResidentCoverCache {
+    entries: egui::mutex::Mutex<
+        std::collections::VecDeque<((u32, u32, CapsuleCoverKind), ResidentCoverEntry)>,
+    >,
+}
+
+impl ResidentCoverCache {
+    const MAX_ENTRIES: usize = 256;
+
+    fn record(
+        &self,
+        account: u32,
+        app_id: u32,
+        kind: CapsuleCoverKind,
+        texture: egui::load::SizedTexture,
+        uri_hint: String,
+    ) {
+        if app_id == 0 {
+            return;
+        }
+        let key = (account, app_id, kind);
+        let mut entries = self.entries.lock();
+        entries.retain(|(k, _)| *k != key);
+        while entries.len() >= Self::MAX_ENTRIES {
+            entries.pop_front();
+        }
+        entries.push_back((key, ResidentCoverEntry { texture, uri_hint }));
+    }
+
+    fn remove(&self, account: u32, app_id: u32, kind: CapsuleCoverKind) {
+        if app_id == 0 {
+            return;
+        }
+        let key = (account, app_id, kind);
+        self.entries.lock().retain(|(k, _)| *k != key);
+    }
+
+    fn lookup_live(
+        &self,
+        ctx: &egui::Context,
+        account: u32,
+        app_id: u32,
+        kind: CapsuleCoverKind,
+    ) -> Option<(egui::load::SizedTexture, bool)> {
+        if app_id == 0 {
+            return None;
+        }
+        let is_live = |tex: &egui::load::SizedTexture| match tex.id {
+            egui::TextureId::Managed(_) => ctx.tex_manager().read().meta(tex.id).is_some(),
+            egui::TextureId::User(_) => true,
+        };
+        let mut entries = self.entries.lock();
+        let exact_key = (account, app_id, kind);
+        if let Some(pos) = entries.iter().position(|(k, _)| *k == exact_key) {
+            let tex = entries[pos].1.texture;
+            if is_live(&tex) {
+                if let Some(entry) = entries.remove(pos) {
+                    entries.push_back(entry);
+                }
+                return Some((tex, true));
+            }
+            entries.remove(pos);
+        }
+        if let Some(alt_kind) = kind.fallback_kind() {
+            let alt_key = (account, app_id, alt_kind);
+            if let Some(pos) = entries.iter().position(|(k, _)| *k == alt_key) {
+                let tex = entries[pos].1.texture;
+                if is_live(&tex) {
+                    return Some((tex, false));
+                }
+                entries.remove(pos);
+            }
+        }
+        None
+    }
+}
+
+impl egui::load::BytesLoader for ResidentCoverCache {
+    fn id(&self) -> &str {
+        egui::generate_loader_id!(ResidentCoverCache)
+    }
+
+    fn load(&self, _: &egui::Context, _: &str) -> egui::load::BytesLoadResult {
+        Err(egui::load::LoadError::NotSupported)
+    }
+
+    fn forget(&self, uri: &str) {
+        self.entries.lock().retain(|(_, entry)| entry.uri_hint != uri);
+    }
+
+    fn forget_all(&self) {
+        self.entries.lock().clear();
+    }
+
+    fn byte_size(&self) -> usize {
+        0
+    }
+}
+
+fn resident_cover_cache(ui: &Ui) -> Arc<ResidentCoverCache> {
+    use egui::load::BytesLoader as _;
+    let cache = ui.data_mut(|d| {
+        d.get_temp_mut_or_default::<Arc<ResidentCoverCache>>(Id::unique("steam-resident-cover-cache"))
+            .clone()
+    });
+    if !ui.ctx().is_loader_installed(cache.id()) {
+        ui.ctx().add_bytes_loader(cache.clone());
+    }
+    cache
+}
+
+/// Shared zero-flash capsule painter used by SteamOS Home and Library.
+/// Computes `#sir-fit=` texture buckets from invariant `meta.request_size`
+/// (never animated focus-zoom `shown`), retains already-resident textures
+/// during `CoverStatus::Loading`, paints ONLY dark neutral matte on cold
+/// `Loading`, and invokes `placeholder` strictly on permanent `CoverStatus::Missing`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sp_capsule_card_with_meta(
+    ui: &Ui,
+    rect: Rect,
+    urls: &[&str],
+    meta: CapsuleCoverMeta,
+    hit: &Hit,
+    style: SpCapsuleStyle,
+    scale: f32,
+    spread: f32,
+    treatment: CapsuleArtTreatment,
+    placeholder: impl FnOnce(&Painter, Rect),
+) -> Rect {
+    paint_capsule_card(
+        ui,
+        rect,
+        urls,
+        Some(meta),
+        hit,
+        style,
+        scale,
+        spread,
+        treatment,
+        placeholder,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_capsule_card(
     ui: &Ui,
     rect: Rect,
     urls: &[&str],
+    meta: Option<CapsuleCoverMeta>,
     hit: &Hit,
     style: SpCapsuleStyle,
     scale: f32,
@@ -678,28 +815,81 @@ fn paint_capsule_card(
         paint_capsule_resting_shadow(p, shown, cr, s);
     }
 
-    // 3. Capsule artwork or its gradient placeholder, never both.
-    let loaded = !urls.is_empty() && match treatment {
-        CapsuleArtTreatment::DimmedLibrarySort => {
-            w::paint_soft_cover_first_on_disabled_backdrop(ui, shown, urls, cr, spread)
-        }
-        CapsuleArtTreatment::OdinHomeIdle => {
-            // Odin Home idle uses 90% gamma-space RGB, not 90% opacity.
-            w::paint_tinted_cover_first(ui, shown, urls, cr, Color32::from_gray(230))
-        }
-        CapsuleArtTreatment::OdinLibraryMeasuredIdle => {
-            w::cover_texture_first(ui, shown, urls).is_some_and(|texture| {
+    // 3. Capsule artwork, retained resident cover, dark Loading matte, or Missing title fallback.
+    // Always key `#sir-fit=` off the invariant unzoomed card size (never animated `shown`).
+    let request_size = meta
+        .map(|m| m.request_size)
+        .filter(|sz| sz.x.is_finite() && sz.y.is_finite() && sz.x > 0.0 && sz.y > 0.0)
+        .unwrap_or_else(|| rect.size());
+
+    let paint_texture = |texture: egui::load::SizedTexture, exact_aspect: bool| -> bool {
+        match treatment {
+            CapsuleArtTreatment::DimmedLibrarySort => {
+                w::paint_soft_cover_texture_at(ui, shown, texture, cr, spread, true);
+                true
+            }
+            CapsuleArtTreatment::OdinHomeIdle => {
+                // Odin Home idle uses 90% gamma-space RGB, not 90% opacity.
+                w::paint_tinted_cover_texture_at(ui, shown, texture, cr, Color32::from_gray(230));
+                true
+            }
+            CapsuleArtTreatment::OdinLibraryMeasuredIdle if exact_aspect => {
                 super::library_material_paint::paint_resting_portrait(
-                    p, shown, texture, ui.pixels_per_point())
-            })
+                    p, shown, texture, ui.pixels_per_point(),
+                )
+            }
+            _ if spread > 0.0 => {
+                w::paint_soft_cover_texture_at(ui, shown, texture, cr, spread, false);
+                true
+            }
+            _ => {
+                w::paint_cover_texture_at(ui, shown, texture, cr);
+                true
+            }
         }
-        _ if spread > 0.0 => w::paint_soft_cover_first(ui, shown, urls, cr, spread),
-        _ => w::paint_cover_first(ui, shown, urls, cr),
     };
-    if !loaded {
-        paint_unloaded_capsule_background(p, shown, cr);
-        placeholder(p, shown);
-    }
+
+    let (status, resolved) = if meta.is_some_and(|m| m.upstream_pending) && urls.is_empty() {
+        (w::CoverStatus::Loading, None)
+    } else if urls.is_empty() {
+        (w::CoverStatus::Missing, None)
+    } else {
+        w::cover_texture_first_with_uri(ui, request_size, urls)
+    };
+
+    let exact_loaded = match (status, resolved) {
+        (w::CoverStatus::Ready, Some((texture, uri_hint))) => {
+            if let Some(m) = meta {
+                resident_cover_cache(ui).record(m.account, m.app_id, m.kind, texture, uri_hint);
+            }
+            if paint_texture(texture, true) {
+                true
+            } else {
+                paint_unloaded_capsule_background(p, shown, cr);
+                false
+            }
+        }
+        (w::CoverStatus::Loading, _) | (w::CoverStatus::Ready, None) => {
+            let retained = meta.and_then(|m| {
+                resident_cover_cache(ui).lookup_live(ui.ctx(), m.account, m.app_id, m.kind)
+            });
+            if let Some((texture, exact_aspect)) = retained && paint_texture(texture, exact_aspect) {
+                exact_aspect
+            } else {
+                // Cold frame 1 Loading: clean dark matte ONLY — never flash white title text!
+                paint_unloaded_capsule_background(p, shown, cr);
+                false
+            }
+        }
+        (w::CoverStatus::Missing, _) => {
+            if let Some(m) = meta {
+                resident_cover_cache(ui).remove(m.account, m.app_id, m.kind);
+            }
+            paint_unloaded_capsule_background(p, shown, cr);
+            placeholder(p, shown);
+            false
+        }
+    };
 
     // 4. Match the lighter edge of stable Odin poster art without
     // changing default/animation/placeholder edges on other calls.
@@ -707,7 +897,7 @@ fn paint_capsule_card(
     let quiet_idle_portrait = matches!(treatment,
         CapsuleArtTreatment::OdinHomeIdle | CapsuleArtTreatment::OdinLibraryIdle |
         CapsuleArtTreatment::OdinLibraryMeasuredIdle);
-    let quiet_ppp = (quiet_idle_portrait && loaded).then(|| ui.ctx().pixels_per_point())
+    let quiet_ppp = (quiet_idle_portrait && exact_loaded).then(|| ui.ctx().pixels_per_point())
         .filter(|p| p.is_finite() && *p > 0.0);
     let edge = if let Some(ppp) = quiet_ppp {
         Stroke::new(width.min(1.0 / ppp), Color32::from_rgba_unmultiplied(6, 10, 14, 46))
@@ -2584,9 +2774,10 @@ mod tests {
         let card = Rect::from_min_size(pos2(100.0, 80.0), vec2(172.0, 258.0));
         let vertices = |focused| {
             let hit = Hit { focused, activated: false, glow: if focused { 1.0 } else { 0.0 }, response: None };
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 sp_capsule_card(ui, card, &[], &hit, SpCapsuleStyle { glow_alpha: 0.5, ..Default::default() }, 1.0);
             });
+            out.textures_delta.clear();
             ctx.tessellate(out.shapes, out.pixels_per_point).iter().map(|prim| match &prim.primitive {
                 egui::epaint::Primitive::Mesh(mesh) => mesh.vertices.len(),
                 _ => 0,
@@ -2738,6 +2929,149 @@ mod tests {
         );
         out_nan.textures_delta.clear();
         assert!(out_nan.shapes.is_empty());
+    }
+
+    #[test]
+    fn re8_capsule_retains_resident_texture_on_loading_matte_on_cold_loading_and_title_only_on_missing() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicU8, Ordering},
+        };
+        use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+
+        const PENDING: u8 = 0;
+        const READY: u8 = 1;
+        const MISSING: u8 = 2;
+
+        struct PhaseLoader {
+            phase: AtomicU8,
+            calls: Mutex<Vec<String>>,
+        }
+        impl TextureLoader for PhaseLoader {
+            fn id(&self) -> &str { "re8-primitives-resident-test" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+                self.calls.lock().unwrap().push(uri.to_owned());
+                match self.phase.load(Ordering::Relaxed) {
+                    PENDING => Ok(TexturePoll::Pending { size: None }),
+                    READY => Ok(TexturePoll::Ready {
+                        texture: SizedTexture::new(egui::TextureId::User(501), vec2(300.0, 450.0)),
+                    }),
+                    _ => Err(LoadError::Loading("HTTP 404 Not Found".into())),
+                }
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+
+        let ctx = egui::Context::default();
+        let loader = Arc::new(PhaseLoader {
+            phase: AtomicU8::new(PENDING),
+            calls: Mutex::new(Vec::new()),
+        });
+        ctx.add_texture_loader(loader.clone());
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let resting = Rect::from_min_size(pos2(80.0, 200.0), vec2(255.0, 382.5));
+        let url = "https://cdn.example/re8/4200/library_600x900.jpg";
+        let title_marker = "RE8 Fallback Title";
+        let has_title = |shapes: &[egui::epaint::ClippedShape]| {
+            flatten_clipped_shapes(shapes)
+                .iter()
+                .any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == title_marker))
+        };
+        let has_tex = |shapes: &[egui::epaint::ClippedShape], id: egui::TextureId| {
+            flatten_clipped_shapes(shapes).iter().any(|s| match s {
+                egui::Shape::Mesh(m) => m.texture_id == id,
+                egui::Shape::Rect(r) => r.brush.as_ref().is_some_and(|b| b.fill_texture_id == id),
+                _ => false,
+            })
+        };
+
+        let run_card = |account: u32, glow: f32, urls: &[&str], upstream_pending: bool| {
+            let hit = Hit { focused: glow > 0.5, glow, activated: false, response: None };
+            let meta = CapsuleCoverMeta {
+                account,
+                app_id: 4200,
+                kind: CapsuleCoverKind::Portrait,
+                request_size: resting.size(),
+                upstream_pending,
+            };
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                sp_capsule_card_with_meta(
+                    ui,
+                    resting,
+                    urls,
+                    meta,
+                    &hit,
+                    SpCapsuleStyle::default(),
+                    1.0,
+                    0.0,
+                    CapsuleArtTreatment::Standard,
+                    |p, shown| {
+                        p.text(
+                            shown.center(),
+                            Align2::CENTER_CENTER,
+                            title_marker,
+                            w::font_bold(16.0),
+                            SpPalette::HIGH_EMPHASIS,
+                        );
+                    },
+                );
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+
+        // Frame 1: Cold Pending -> dark matte ONLY (0 title glyphs, 0 texture).
+        let f1 = run_card(7, 0.0, &[url], false);
+        assert!(!has_title(&f1), "cold Pending must paint 0 title glyphs");
+        assert!(!has_tex(&f1, egui::TextureId::User(501)));
+
+        // Frame 2: Cold upstream Lookup::Pending (empty urls + upstream_pending=true) -> 0 title glyphs.
+        let f2 = run_card(7, 0.0, &[], true);
+        assert!(!has_title(&f2), "cold upstream Lookup::Pending must paint 0 title glyphs");
+
+        // Frame 3: Ready unfocused (glow=0.0) & Frame 4: Ready focused (glow=1.0) -> SAME #sir-fit= URI!
+        loader.phase.store(READY, Ordering::Relaxed);
+        loader.calls.lock().unwrap().clear();
+        let f3 = run_card(7, 0.0, &[url], false);
+        let f4 = run_card(7, 1.0, &[url], false);
+        assert!(has_tex(&f3, egui::TextureId::User(501)) && !has_title(&f3));
+        assert!(has_tex(&f4, egui::TextureId::User(501)) && !has_title(&f4));
+        {
+            let calls = loader.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0], calls[1], "focus zoom must keep the EXACT SAME #sir-fit= cache URI");
+            assert_eq!(w::parse_sized(&calls[0]), Some((url, true, 256, 384)));
+        }
+
+        // Frame 5: Transient return to Pending (or upstream Lookup::Pending) RETAINS resident User(501)!
+        loader.phase.store(PENDING, Ordering::Relaxed);
+        let f5a = run_card(7, 1.0, &[url], false);
+        let f5b = run_card(7, 1.0, &[], true);
+        assert!(has_tex(&f5a, egui::TextureId::User(501)) && !has_title(&f5a), "TexturePoll::Pending must retain resident cover");
+        assert!(has_tex(&f5b, egui::TextureId::User(501)) && !has_title(&f5b), "Lookup::Pending must retain resident cover");
+
+        // Frame 6: Different account (account=8) MUST NOT inherit account 7's resident cover!
+        let f6 = run_card(8, 0.0, &[url], false);
+        assert!(!has_tex(&f6, egui::TextureId::User(501)), "resident retention must be account-scoped");
+        assert!(!has_title(&f6), "account 8 cold Pending still paints dark matte only");
+
+        // Frame 7: Permanent HTTP 404 (CoverStatus::Missing) paints title fallback cleanly!
+        loader.phase.store(MISSING, Ordering::Relaxed);
+        let f7 = run_card(7, 0.0, &[url], false);
+        assert!(has_title(&f7), "CoverStatus::Missing must paint title-text fallback");
+        assert!(!has_tex(&f7, egui::TextureId::User(501)));
+
+        // Frame 8: forget_all_images() invalidates resident cache cleanly.
+        loader.phase.store(READY, Ordering::Relaxed);
+        let _ = run_card(7, 0.0, &[url], false);
+        ctx.forget_all_images();
+        loader.phase.store(PENDING, Ordering::Relaxed);
+        let f8 = run_card(7, 0.0, &[url], false);
+        assert!(!has_tex(&f8, egui::TextureId::User(501)), "forget_all_images must clear resident cover cache");
+        assert!(!has_title(&f8));
     }
 
     #[test]

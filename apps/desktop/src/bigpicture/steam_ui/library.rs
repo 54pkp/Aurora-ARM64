@@ -1952,7 +1952,7 @@ fn draw_capsule_grid(
         let item = &model.games[item_idx];
         let spread = backdrop.for_card(rect, clip);
         let shown = paint_shelf_or_capsule(
-            input.shelf, input.game_art, ui, rect, item, hit,
+            input.shelf, input.game_art, ui, rect, rect, item, hit,
             LibraryPosterPaint {
                 spread, quiet_portrait_edge: quiet_portrait_edge && !item.soundtrack, dimmed_sort_backdrop,
             },
@@ -2009,7 +2009,7 @@ fn draw_capsule_grid(
             shown
         } else {
             paint_shelf_or_capsule(
-                input.shelf, input.game_art, ui, rect, item, hit,
+                input.shelf, input.game_art, ui, resting, rect, item, hit,
                 LibraryPosterPaint {
                     spread, quiet_portrait_edge: quiet_portrait_edge && !item.soundtrack, dimmed_sort_backdrop,
                 },
@@ -2318,30 +2318,53 @@ struct LibraryPosterPaint {
 
 #[allow(clippy::too_many_arguments)]
 fn paint_shelf_or_capsule(
-    scene: Option<gap15::Reference<'_>>, game_art: Option<gap15::PortraitArt<'_>>, ui: &Ui, rect: Rect, item: &LibraryCapsuleItem, hit: &Hit,
+    scene: Option<gap15::Reference<'_>>, game_art: Option<gap15::PortraitArt<'_>>, ui: &Ui,
+    base_rect: Rect, paint_rect: Rect, item: &LibraryCapsuleItem, hit: &Hit,
     poster: LibraryPosterPaint, style: SpCapsuleStyle, s: f32, idle: bool,
 ) -> Rect {
     if let Some(scene) = scene.filter(|r| r.grid.album && item.soundtrack) {
-        let url = gap15::album_cover(ui, scene, item.app_id, rect);
-        let local_url = url.as_deref();
-        let urls = local_url.as_slice();
+        let lookup = gap15::album_cover_lookup(ui, scene, item.app_id, base_rect);
+        let urls: Vec<&str> = lookup.urls.iter().map(String::as_str).collect();
+        let account = game_art.map_or(0, |(_, _, acc)| acc);
+        let meta = primitives::CapsuleCoverMeta {
+            account,
+            app_id: item.app_id,
+            kind: primitives::CapsuleCoverKind::Album,
+            request_size: base_rect.size(),
+            upstream_pending: lookup.pending,
+        };
         let placeholder = |p: &Painter, r: Rect| {
             // Disk-only probes are independent: a pending/missing capsule
             // must not mask an already cached header. Never use a parent AppId.
-            let px = r.size() * ui.ctx().pixels_per_point();
+            let px = base_rect.size() * ui.ctx().pixels_per_point();
             let radius = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+            let mut any_loading = false;
             for key in soundtrack_fallback_urls(item.app_id, px) {
-                if w::paint_cover_first(ui, r, &[key.as_str()], radius) { return; }
+                match w::cover_texture_first_for_size(ui, base_rect.size(), &[key.as_str()]) {
+                    (w::CoverStatus::Ready, Some(texture)) => {
+                        w::paint_cover_texture_at(ui, r, texture, radius);
+                        return;
+                    }
+                    (w::CoverStatus::Loading, _) => {
+                        any_loading = true;
+                    }
+                    _ => {}
+                }
             }
-            paint_missing_game_title(p, r, &item.title, s, true);
+            if !any_loading {
+                paint_missing_game_title(p, r, &item.title, s, true);
+            }
         };
-        return if !hit.focused && hit.glow == 0.0 {
-            primitives::sp_capsule_card_odin_idle_portrait(ui, rect, urls, hit, style, s, placeholder)
+        let treatment = if !hit.focused && hit.glow == 0.0 {
+            primitives::CapsuleArtTreatment::OdinHomeIdle
         } else {
-            primitives::sp_capsule_card_with_art_spread(ui, rect, urls, hit, style, s, 0.0, placeholder)
+            primitives::CapsuleArtTreatment::Standard
         };
+        return primitives::sp_capsule_card_with_meta(
+            ui, paint_rect, &urls, meta, hit, style, s, 0.0, treatment, placeholder,
+        );
     }
-    paint_game_capsule_scoped(ui, rect, item, hit, poster, style, s, idle, game_art)
+    paint_game_capsule_with_base(ui, base_rect, paint_rect, item, hit, poster, style, s, idle, game_art)
 }
 
 #[cfg(test)]
@@ -2354,14 +2377,37 @@ fn paint_game_capsule(
     style: SpCapsuleStyle,
     s: f32,
 ) -> Rect {
-    paint_game_capsule_scoped(ui,rect,item,hit,poster,style,s,false,None)
+    paint_game_capsule_scoped(ui, rect, item, hit, poster, style, s, false, None)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn paint_game_capsule_scoped(
+    ui: &Ui, rect: Rect, item: &LibraryCapsuleItem, hit: &Hit,
+    poster: LibraryPosterPaint, style: SpCapsuleStyle, s: f32, gap5_idle: bool,
+    game_art: Option<gap15::PortraitArt<'_>>,
+) -> Rect {
+    paint_game_capsule_with_base(ui, rect, rect, item, hit, poster, style, s, gap5_idle, game_art)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_game_capsule_scoped(ui: &Ui, rect: Rect, item: &LibraryCapsuleItem, hit: &Hit,
-    poster: LibraryPosterPaint, style: SpCapsuleStyle, s: f32, gap5_idle: bool, game_art: Option<gap15::PortraitArt<'_>>) -> Rect {
-    let urls = gap15::portrait_urls(ui, game_art, item.app_id, rect);
-    let chain: Vec<_> = urls.iter().map(String::as_str).collect();
+fn paint_game_capsule_with_base(
+    ui: &Ui, base_rect: Rect, paint_rect: Rect, item: &LibraryCapsuleItem, hit: &Hit,
+    poster: LibraryPosterPaint, style: SpCapsuleStyle, s: f32, gap5_idle: bool,
+    game_art: Option<gap15::PortraitArt<'_>>,
+) -> Rect {
+    // Always key density (`prefer_2x`) and `#sir-fit=` sizing off the invariant
+    // unzoomed base card rect so focus zoom / pixel-alignment never mints a new cache key.
+    let lookup = gap15::portrait_art(ui, game_art, item.app_id, base_rect);
+    let chain: Vec<_> = lookup.urls.iter().map(String::as_str).collect();
+    let account = game_art.map_or(0, |(_, _, acc)| acc);
+    let meta = primitives::CapsuleCoverMeta {
+        account,
+        app_id: item.app_id,
+        kind: primitives::CapsuleCoverKind::Portrait,
+        request_size: base_rect.size(),
+        upstream_pending: lookup.pending,
+    };
     let quiet_portrait_edge = poster.quiet_portrait_edge && poster.spread == 0.0;
     let placeholder = |p: &Painter, shown: Rect| {
         if poster.spread != 0.0 {
@@ -2369,24 +2415,23 @@ fn paint_game_capsule_scoped(ui: &Ui, rect: Rect, item: &LibraryCapsuleItem, hit
         }
         paint_missing_game_title(p, shown, &item.title, s, item.soundtrack);
     };
-    if poster.dimmed_sort_backdrop && poster.spread > 0.0 {
-        primitives::sp_capsule_card_for_dimmed_library_sort(
-            ui, rect, &chain, hit, style, s, poster.spread, placeholder,
-        )
+    let (treatment, spread) = if poster.dimmed_sort_backdrop && poster.spread > 0.0 {
+        (primitives::CapsuleArtTreatment::DimmedLibrarySort, poster.spread)
     } else if quiet_portrait_edge && !hit.focused && hit.glow == 0.0 {
         // Official o-34 ordinary posters have no heavy interior rim. Reuse
         // the single-physical-pixel edge; the shared painter still requires
         // a ready portrait, so pending/placeholder/fallback art keeps its edge.
         if gap5_idle {
-            primitives::sp_capsule_card_odin_library_measured_portrait(ui, rect, &chain, hit, style, s, placeholder)
+            (primitives::CapsuleArtTreatment::OdinLibraryMeasuredIdle, 0.0)
         } else {
-            primitives::sp_capsule_card_odin_library_idle_portrait(ui, rect, &chain, hit, style, s, placeholder)
+            (primitives::CapsuleArtTreatment::OdinLibraryIdle, 0.0)
         }
     } else {
-        primitives::sp_capsule_card_with_art_spread(
-            ui, rect, &chain, hit, style, s, poster.spread, placeholder,
-        )
-    }
+        (primitives::CapsuleArtTreatment::Standard, poster.spread)
+    };
+    primitives::sp_capsule_card_with_meta(
+        ui, paint_rect, &chain, meta, hit, style, s, spread, treatment, placeholder,
+    )
 }
 
 fn soundtrack_fallback_urls(app_id: AppId, px: egui::Vec2) -> [String; 2] {
@@ -4592,7 +4637,9 @@ mod tests {
         ctx.add_texture_loader(loader.clone());
         let hit = Hit { focused: false, glow: 0.0, activated: false, response: None };
         for quiet_portrait_edge in [true, false] {
-            for (phase, title) in [(0, true), (1, false), (2, true)] {
+            // RE-8 Part B: phase 0 (Pending/Loading) paints clean dark matte ONLY (0 title flash);
+            // phase 1 (Ready) paints portrait texture; phase 2 (HTTP 404 Missing) paints title fallback.
+            for (phase, title) in [(0, false), (1, false), (2, true)] {
                 loader.phase.store(phase, Ordering::Relaxed);
                 loader.calls.lock().unwrap().clear();
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -5145,7 +5192,9 @@ mod tests {
         bp.stack.clear();
         bp.focus.current = Some(model.games[0].focus_id);
         let (initial, _) = frame(&mut bp, None, false);
-        assert!(named(&initial, titles[0], 0) && named(&initial, titles[1], 1));
+        // RE-8 Part B: alpha (Missing) shows title fallback; beta (PendingThenReady -> Loading)
+        // paints clean dark matte ONLY (0 title flash) and never fetches header early!
+        assert!(named(&initial, titles[0], 0) && !named(&initial, titles[1], 1));
         assert!(!covered(&initial, 0) && !covered(&initial, 1), "pending must not fetch the header early");
         // TB-0: library capsules paint portrait art only. The fourth game has
         // a ready header but no portrait, so it keeps its named placeholder.
@@ -5158,7 +5207,7 @@ mod tests {
 
         let (second_frame, _) = frame(&mut bp, Some(Dir::Right), false);
         assert_eq!(bp.focus.current, Some(model.games[1].focus_id));
-        assert!(named(&second_frame, titles[1], 1));
+        assert!(!named(&second_frame, titles[1], 1), "Pending card must not flash title on focus");
         let (_, action) = frame(&mut bp, None, true);
         assert!(matches!(action, Some(LibraryAction::OpenGame(id)) if id == beta));
         // The existing host maps that typed action to this navigation entry.
@@ -5168,7 +5217,7 @@ mod tests {
         assert_eq!(bp.page(), Page::Tab(Tab::Library));
         assert_eq!(bp.focus.current, Some(model.games[1].focus_id));
         let (returned, _) = frame(&mut bp, None, false);
-        assert!(named(&returned, titles[1], 1));
+        assert!(!named(&returned, titles[1], 1), "Pending card must remain matte-only on return");
 
         waiting.store(true, Ordering::Relaxed);
         let (loaded, _) = frame(&mut bp, None, false);
@@ -7870,6 +7919,122 @@ mod tests {
             crate::bigpicture::qa_state::lookup_explicit_label(bp.focus.current, focused_rect),
             None
         );
+    }
+
+    #[test]
+    fn re8_library_focus_zoom_281px_to_310px_keeps_exact_prefer_2x_and_sized_uri_with_zero_flash() {
+        use std::sync::{Arc, Mutex};
+        use egui::load::{SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+
+        struct RecordingLoader {
+            calls: Mutex<Vec<String>>,
+        }
+        impl TextureLoader for RecordingLoader {
+            fn id(&self) -> &str { "re8-library-zoom-invariant-test" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+                self.calls.lock().unwrap().push(uri.to_owned());
+                Ok(TexturePoll::Ready {
+                    texture: SizedTexture::new(egui::TextureId::User(601), vec2(600.0, 900.0)),
+                })
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+
+        let app: AppId = 4_290_881;
+        let catalog = [
+            art::CatalogPath {
+                language: String::new(),
+                path: "low/library_600x900.jpg".into(),
+                double_density: false,
+                store_asset_mtime: Some(88),
+            },
+            art::CatalogPath {
+                language: String::new(),
+                path: "high/library_600x900_2x.jpg".into(),
+                double_density: true,
+                store_asset_mtime: Some(88),
+            },
+        ];
+        art::replace_catalog(std::iter::once((app, catalog.as_slice())), || "english");
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let resting = Rect::from_min_size(pos2(69.0, 281.0), vec2(281.0, 421.5));
+        let mut item = sample_model(LibraryTab::AllGames).games.remove(0);
+        item.app_id = app;
+        item.title = "Zero Flash Portrait".to_owned();
+
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::unique("aurora_active_skin"),
+                crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+        });
+        let loader = Arc::new(RecordingLoader { calls: Mutex::new(Vec::new()) });
+        ctx.add_texture_loader(loader.clone());
+
+        // Multi-frame focus/unfocus sweep including inside_pixel_cover_input snapping
+        // and animated focus zoom (281px -> 292.24px -> 310px drawn width):
+        let mut seen_uris: Vec<String> = Vec::new();
+        for (focused, glow, paint_rect) in [
+            (false, 0.0_f32, resting),
+            (true, 0.5_f32, inside_pixel_cover_input(resting, screen, 0.5, false, 1.0)),
+            (true, 1.0_f32, inside_pixel_cover_input(resting, screen, 1.0, false, 1.0)),
+            (true, 1.0_f32, Rect::from_center_size(resting.center(), vec2(310.0, 465.0))),
+            (false, 0.0_f32, resting),
+        ] {
+            loader.calls.lock().unwrap().clear();
+            let hit = Hit { focused, glow, activated: false, response: None };
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(screen);
+                let _ = paint_game_capsule_with_base(
+                    ui,
+                    resting,
+                    paint_rect,
+                    &item,
+                    &hit,
+                    LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: true, dimmed_sort_backdrop: false },
+                    SpCapsuleStyle::default(),
+                    1.42,
+                    false,
+                    None,
+                );
+            });
+            out.textures_delta.clear();
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            assert!(
+                shapes.iter().all(|s| !matches!(s, Shape::Text(t) if t.galley.text() == item.title)),
+                "focus transition must paint 0 title-text flash glyphs"
+            );
+            assert!(
+                shapes.iter().any(|s| match s {
+                    Shape::Mesh(m) => m.texture_id == egui::TextureId::User(601),
+                    Shape::Rect(r) => r.brush.as_ref().is_some_and(|b| b.fill_texture_id == egui::TextureId::User(601)),
+                    _ => false,
+                }),
+                "every frame across focus zoom must paint the resident cover texture"
+            );
+            let calls = loader.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1, "expected exactly 1 texture request per frame, got {calls:?}");
+            seen_uris.push(calls[0].clone());
+        }
+
+        // Every frame across unfocused -> zooming -> 310px -> unfocused emitted the EXACT SAME URI!
+        let first = &seen_uris[0];
+        for uri in &seen_uris[1..] {
+            assert_eq!(uri, first, "focus zoom MUST NOT change #sir-fit= URI or prefer_2x: {seen_uris:?}");
+        }
+        let (base_url, cover, w_bucket, h_bucket) = w::parse_sized(first).expect("sized uri");
+        assert!(cover && w_bucket == 384 && h_bucket == 512, "invariant bucket for 281x421.5: {first}");
+        let chain = art::candidate_urls(base_url).unwrap();
+        assert!(
+            chain[0].ends_with("/high/library_600x900_2x.jpg?t=88"),
+            "SteamGameMode must lock 2x portrait even at 281px: {chain:?}"
+        );
+
+        art::replace_catalog(std::iter::once((app, &[][..])), || "english");
     }
 }
 

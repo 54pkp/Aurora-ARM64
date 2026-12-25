@@ -331,24 +331,48 @@ class LifecycleAndByteBackupTests(unittest.TestCase):
         self.assert_blocked("dpu.nonzero", lambda p, r: r["dpu"]["counts"].update(lut_skip=1))
 
     def test_rehearsal_fault_matrix_and_cli_bounds(self):
+        # Charter Rule 19: passing boot + cases + redlines keeps candidate wave N parked running!
         ok = q.rehearse("none")
         self.assertTrue(ok["ok"])
-        self.assertEqual(ok["active"], "wave42g")
-        self.assertEqual(ok["events"], ["snapshot", "switch", "case", "restore.guard",
-                                        "restore", "redline", "restored.verified"])
+        self.assertEqual(ok["active"], "wave111")
+        self.assertEqual(ok["parked_wave"], "wave111")
+        self.assertEqual(ok["latest_verified_wave"], "wave111")
+        self.assertFalse(ok["rollback_triggered"])
+        self.assertEqual(
+            ok["events"],
+            ["snapshot", "switch", "case", "redline", "restore.guard", "park_candidate", "promoted.verified"],
+        )
 
-        for fault in ("switch_error", "case_error", "case_exception"):
+        # Rolling waves advance monotonically without hardcoded wave42g.
+        ok_custom = q.rehearse("none", baseline_wave="wave112", candidate_wave="wave113")
+        self.assertTrue(ok_custom["ok"])
+        self.assertEqual(ok_custom["active"], "wave113")
+        self.assertFalse(ok_custom["rollback_triggered"])
+
+        # Candidate crash/case/redline/journal faults roll back strictly to previous_verified_wave (N-1).
+        for fault in ("switch_error", "case_error", "case_exception", "redline", "journal"):
             with self.subTest(fault=fault):
                 res = q.rehearse(fault)
                 self.assertFalse(res["ok"])
-                self.assertEqual(res["active"], "wave42g")
-                self.assertEqual(res["events"][-4:], ["restore.guard", "restore", "redline", "restored.verified"])
+                self.assertEqual(res["active"], "wave110")
+                self.assertEqual(res["parked_wave"], "wave110")
+                self.assertTrue(res["rollback_triggered"])
+                self.assertEqual(res["events"][-4:], ["redline", "restore.guard", "rollback", "restored.verified"])
 
+        # Post-park Tab/Home mismatch on candidate triggers fallback rollback to previous_verified_wave (N-1).
+        res_state = q.rehearse("restore_state")
+        self.assertFalse(res_state["ok"])
+        self.assertEqual(res_state["active"], "wave110")
+        self.assertTrue(res_state["rollback_triggered"])
+        self.assertIn("rollback", res_state["events"])
+
+        # Unsafe restore guard blocks both park and rollback while still recording redline audit.
         for fault in ("identity", "prompt", "restore_pin"):
             with self.subTest(fault=fault):
                 res = q.rehearse(fault)
                 self.assertFalse(res["ok"])
-                self.assertNotIn("restore", res["events"])
+                self.assertNotIn("park_candidate", res["events"])
+                self.assertNotIn("rollback", res["events"])
                 self.assertIn("redline", res["events"])
 
         for args, expected_rc in ((["plan"], 0), (["rehearse"], 0), (["rehearse", "--fault", "case_exception"], 2)):
@@ -1502,6 +1526,285 @@ class RollingBackupCleanupTests(unittest.TestCase):
             self.assertEqual([x["name"] for x in tie_res["pruned"]], ["agy001-t"])
             self.assertEqual(len(log_records), len(tie_res["log_lines"]))
             self.assertTrue(any("agy001-t" in msg and "10 B" in msg for msg in log_records))
+
+
+class RollingWaveAndSwayStackingTests(unittest.TestCase):
+    def test_abolishes_hardcoded_wave42g_pin_and_supports_monotonic_waves(self):
+        # STEPS and workflow_plan must never prescribe rolling back to hardcoded wave42g.
+        for step in q.STEPS:
+            self.assertNotIn("restore wave42g", step)
+            self.assertNotIn("baseline wave42g", step)
+
+        data = q.example(baseline_wave="wave110", candidate_wave="wave111")
+        plan = data["plan"]
+        q.check_plan(plan)
+        wf = q.workflow_plan(plan)
+        self.assertEqual(wf["previous_verified_wave"], "wave110")
+        self.assertEqual(wf["candidate_wave"], "wave111")
+        self.assertTrue(wf["promote_on_pass"])
+        self.assertNotIn("wave42g", json.dumps(wf))
+
+        # Identical baseline and candidate waves are still rejected.
+        same = deepcopy(plan)
+        same["candidate"]["wave"] = same["baseline"]["wave"]
+        with self.assertRaisesRegex(q.Blocked, r"^plan\.waves$"):
+            q.check_plan(same)
+
+        # Explicit opt-in non-promoting plan still validates when restored == baseline.
+        non_promote = q.example(baseline_wave="wave110", candidate_wave="wave111", promote_on_pass=False)
+        backup = q._SyntheticBackup(non_promote["plan"])
+        backup.capture()
+        lines = q.validate(non_promote["plan"], non_promote["receipt"], backup=backup)
+        self.assertIn("parked=wave110", lines[1])
+
+    def test_detect_latest_verified_wave_priority_and_monotonic_sorting(self):
+        # 1. Explicit CLI --baseline-wave wins and normalizes optional `aurora.` prefix.
+        explicit = q.detect_latest_verified_wave(
+            baseline_wave="aurora.wave112",
+            running_exe="/var/home/armada/Applications/.aurora-qa-fast/Aurora-Linux-aarch64/aurora.wave110",
+        )
+        self.assertEqual(explicit, {"wave": "wave112", "source": "explicit_cli"})
+
+        # 2. Running exe auto-detection (including when --baseline-wave is "auto" or blank).
+        running = q.detect_latest_verified_wave(
+            baseline_wave="auto",
+            running_exe="/var/home/armada/Applications/.aurora-qa-fast/Aurora-Linux-aarch64/aurora.wave110",
+        )
+        self.assertEqual(running["wave"], "wave110")
+        self.assertEqual(running["source"], "running_exe")
+
+        # 3. Verified wave list uses numeric monotonic ordering (wave110 > wave98, wave110b > wave110).
+        from_list = q.detect_latest_verified_wave(verified_waves=["wave98", "wave110", "wave109b", "wave110b"])
+        self.assertEqual(from_list, {"wave": "wave110b", "source": "verified_waves"})
+
+        # 4. Staged directory auto-detection ignores empty files and picks highest monotonic wave.
+        with tempfile.TemporaryDirectory() as td:
+            sdir = Path(td)
+            for name, content in (
+                ("aurora.wave42g", b"old"),
+                ("aurora.wave98", b"older"),
+                ("aurora.wave110", b"newer"),
+                ("aurora.wave110b", b"newest"),
+                ("aurora.wave999", b""),  # empty file ignored!
+            ):
+                (sdir / name).write_bytes(content)
+            staged = q.detect_latest_verified_wave(staged_dir=sdir)
+            self.assertEqual(staged["wave"], "wave110b")
+            self.assertEqual(staged["source"], "staged_dir")
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = q.main(["resolve-baseline-wave", "--staged-dir", str(sdir)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out.getvalue())["wave"], "wave110b")
+
+        # 5. Missing sources fail closed (never silently fall back to ancient wave42g).
+        with self.assertRaisesRegex(q.Blocked, r"^wave\.baseline_undetected$"):
+            q.detect_latest_verified_wave()
+
+    def test_decide_post_qa_wave_action_keeps_candidate_on_pass_and_rolls_back_only_on_failure(self):
+        keep = q.decide_post_qa_wave_action(
+            previous_verified_wave="wave110",
+            candidate_wave="wave111",
+            candidate_boot_ok=True,
+            cases_ok=True,
+            redlines_ok=True,
+            app_ron_restored_ok=True,
+            dsi_120hz_ok=True,
+            fs_guard_ok=True,
+            sway_stacking_ok=True,
+        )
+        self.assertEqual(keep["action"], "keep_candidate")
+        self.assertEqual(keep["parked_wave"], "wave111")
+        self.assertEqual(keep["latest_verified_wave"], "wave111")
+        self.assertFalse(keep["rollback_triggered"])
+        self.assertEqual(keep["reasons"], [])
+
+        for field, expected_reason in (
+            ("candidate_boot_ok", "candidate_boot_failed"),
+            ("cases_ok", "cases_failed"),
+            ("redlines_ok", "redlines_failed"),
+            ("app_ron_restored_ok", "app_ron_restore_failed"),
+            ("dsi_120hz_ok", "dsi_120hz_failed"),
+            ("fs_guard_ok", "fs_guard_failed"),
+            ("sway_stacking_ok", "sway_stacking_failed"),
+        ):
+            with self.subTest(field=field):
+                kwargs = dict(
+                    previous_verified_wave="wave110",
+                    candidate_wave="wave111",
+                    candidate_boot_ok=True,
+                    cases_ok=True,
+                    redlines_ok=True,
+                    app_ron_restored_ok=True,
+                    dsi_120hz_ok=True,
+                    fs_guard_ok=True,
+                    sway_stacking_ok=True,
+                )
+                kwargs[field] = False
+                rb = q.decide_post_qa_wave_action(**kwargs)
+                self.assertEqual(rb["action"], "rollback_to_previous")
+                self.assertEqual(rb["parked_wave"], "wave110")
+                self.assertEqual(rb["latest_verified_wave"], "wave110")
+                self.assertTrue(rb["rollback_triggered"])
+                self.assertEqual(rb["reasons"], [expected_reason])
+
+    def _make_sway_tree(self, ws_layout, ws_nodes):
+        return {
+            "type": "root",
+            "nodes": [
+                {
+                    "type": "output",
+                    "name": "DSI-1",
+                    "nodes": [
+                        {
+                            "type": "workspace",
+                            "name": "1",
+                            "id": 3,
+                            "layout": ws_layout,
+                            "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                            "nodes": ws_nodes,
+                            "floating_nodes": [],
+                        }
+                    ],
+                    "floating_nodes": [],
+                }
+            ],
+            "floating_nodes": [],
+        }
+
+    def test_assert_stacking_no_split_screen_and_redline_cli_integration(self):
+        launcher_hidden = {
+            "type": "con", "id": 7, "pid": 57, "shell": "xdg_shell",
+            "app_id": "SteamInRust", "visible": False, "focused": False,
+            "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+            "nodes": [], "floating_nodes": [],
+        }
+        game_full = {
+            "type": "con", "id": 8, "pid": 201, "shell": "xwayland",
+            "window_properties": {"class": "steam_app_1299360"},
+            "visible": True, "focused": True, "fullscreen_mode": 0,
+            "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+            "nodes": [], "floating_nodes": [],
+        }
+        placeholder_1x1 = {
+            "type": "con", "id": 9, "pid": 202, "shell": "xwayland",
+            "visible": True, "focused": False,
+            "rect": {"x": 0, "y": 0, "width": 1, "height": 1},
+            "nodes": [], "floating_nodes": [],
+        }
+
+        # 1. Healthy stacking layout + full 1920px game passes cleanly (1x1 placeholder ignored).
+        healthy = self._make_sway_tree("stacking", [launcher_hidden, game_full, placeholder_1x1])
+        res = q.assert_stacking_no_split_screen(healthy, require_visible_game=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["layout"], "stacking")
+        self.assertEqual(len(res["visible_games"]), 1)
+        self.assertEqual(res["visible_games"][0]["rect"]["width"], 1920)
+
+        # 2. splith / splitv workspace 1 HARD-FAILS immediately.
+        for bad_layout in ("splith", "splitv", None):
+            with self.subTest(bad_layout=bad_layout):
+                with self.assertRaisesRegex(q.Blocked, r"^sway_tree\.workspace_not_stacking$"):
+                    q.assert_stacking_no_split_screen(self._make_sway_tree(bad_layout, [game_full]))
+
+        # 3. 960x1080 half-screen split game or launcher HARD-FAILS even if workspace says stacking.
+        game_split = deepcopy(game_full)
+        game_split["rect"]["width"] = 960
+        with self.assertRaisesRegex(q.Blocked, r"^sway_tree\.split_screen_detected$"):
+            q.assert_stacking_no_split_screen(self._make_sway_tree("stacking", [game_split]))
+
+        launcher_split = deepcopy(launcher_hidden)
+        launcher_split["visible"] = True
+        launcher_split["rect"]["width"] = 960
+        with self.assertRaisesRegex(q.Blocked, r"^sway_tree\.split_screen_detected$"):
+            q.assert_stacking_no_split_screen(self._make_sway_tree("stacking", [launcher_split, game_full]))
+
+        # 4. Nested split container inside stacking workspace 1 HARD-FAILS.
+        nested_split = self._make_sway_tree(
+            "stacking",
+            [{"type": "con", "id": 42, "layout": "splith", "nodes": [game_full], "floating_nodes": []}],
+        )
+        with self.assertRaisesRegex(q.Blocked, r"^sway_tree\.nested_split_container$"):
+            q.assert_stacking_no_split_screen(nested_split)
+
+        # 5. require_visible_game fails when only Aurora Home is visible.
+        launcher_visible = deepcopy(launcher_hidden)
+        launcher_visible["visible"] = True
+        with self.assertRaisesRegex(q.Blocked, r"^sway_tree\.no_visible_game$"):
+            q.assert_stacking_no_split_screen(
+                self._make_sway_tree("stacking", [launcher_visible]),
+                require_visible_game=True,
+            )
+
+        # 6. CLI check-sway-tree + audit-redlines end-to-end with DSI 120Hz, FS_GUARD=0, stacking & wave_decision.
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            tree_ok = base / "tree_ok.json"
+            tree_bad = base / "tree_bad.json"
+            tree_ok.write_text(json.dumps(healthy), encoding="utf-8")
+            tree_bad.write_text(json.dumps(self._make_sway_tree("splith", [game_split])), encoding="utf-8")
+
+            out_ok = io.StringIO()
+            with contextlib.redirect_stdout(out_ok):
+                self.assertEqual(q.main(["check-sway-tree", str(tree_ok), "--require-visible-game"]), 0)
+            self.assertTrue(json.loads(out_ok.getvalue())["ok"])
+
+            out_bad = io.StringIO()
+            with contextlib.redirect_stdout(out_bad):
+                self.assertEqual(q.main(["check-sway-tree", str(tree_bad)]), 2)
+            self.assertIn("sway_tree.workspace_not_stacking", out_bad.getvalue())
+
+            # Full audit-redlines decision -> keep candidate wave111 when all pass, rollback to wave110 when tree splits.
+            ident = {
+                "boot_id": "c2c2c2c2-a1a1-4321-a123-123456789aba",
+                "sway_pid": 61791,
+                "sway_starttime": 12345,
+                "session": "qa-test",
+            }
+            manifests = {
+                "all_ok": True,
+                "manifests": {
+                    "vdf": {"ok": True, "matched": 704, "total": 704, "expected_count": 704},
+                    "userdata": {"ok": True, "matched": 4085, "total": 4085, "expected_count": 4085},
+                    "saves": {"ok": True, "matched": 421, "total": 421, "expected_count": 421},
+                    "boot": {"ok": True, "matched": 10, "total": 10, "expected_count": 10},
+                },
+            }
+            rep_pass = q.audit_s0_redlines(
+                ident, ident,
+                manifest_results=manifests,
+                kernel_before_text="ok\n",
+                kernel_after_text="ok\n",
+                dsi_refresh_mhz=120000,
+                fs_guard=0,
+                sway_tree=healthy,
+                require_visible_game=True,
+                previous_verified_wave="wave110",
+                candidate_wave="wave111",
+            )
+            self.assertTrue(rep_pass["all_ok"])
+            self.assertEqual(rep_pass["wave_decision"]["action"], "keep_candidate")
+            self.assertEqual(rep_pass["wave_decision"]["parked_wave"], "wave111")
+            self.assertFalse(rep_pass["wave_decision"]["rollback_triggered"])
+            self.assertLessEqual(len(rep_pass["summary_lines"]), 15)
+
+            rep_split = q.audit_s0_redlines(
+                ident, ident,
+                manifest_results=manifests,
+                kernel_before_text="ok\n",
+                kernel_after_text="ok\n",
+                dsi_refresh_mhz=120000,
+                fs_guard=0,
+                sway_tree=self._make_sway_tree("splith", [game_split]),
+                previous_verified_wave="wave110",
+                candidate_wave="wave111",
+            )
+            self.assertFalse(rep_split["all_ok"])
+            self.assertEqual(rep_split["checks"]["sway_stacking"]["status"], "FAIL")
+            self.assertEqual(rep_split["wave_decision"]["action"], "rollback_to_previous")
+            self.assertEqual(rep_split["wave_decision"]["parked_wave"], "wave110")
+            self.assertTrue(rep_split["wave_decision"]["rollback_triggered"])
 
 
 if __name__ == "__main__":

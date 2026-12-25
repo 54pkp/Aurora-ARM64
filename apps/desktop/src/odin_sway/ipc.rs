@@ -227,6 +227,234 @@ pub(super) async fn window_tree<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) ->
     request(s, GET_TREE, "").await
 }
 
+/// Runtime-valid Sway IPC command preventing Wine/Proton popups or layer-shell
+/// focus shifts from breaking fullscreen into a side-by-side split layout.
+/// Note: `workspace_layout stacking` is config-only in Sway (rejected over
+/// runtime IPC with `parse_error`); runtime IPC instead normalizes workspace 1
+/// via `[workspace="1"] layout stacking` (or `layout stacking` when empty & focused).
+const SELF_HEAL_POPUP_CMD: &str = "popup_during_fullscreen smart";
+const SELF_HEAL_WS1_STACKING_CMD: &str = r#"[workspace="1"] layout stacking"#;
+const SELF_HEAL_FOCUSED_STACKING_CMD: &str = "layout stacking";
+const DEFAULT_LAUNCHER_APP_ID: &str = "SteamInRust";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StackingSelfHealPlan {
+    pub(super) workspace_1_layout: Option<String>,
+    pub(super) workspace_1_populated: bool,
+    pub(super) workspace_1_needs_stacking: bool,
+    pub(super) commands: Vec<String>,
+}
+
+fn find_workspace_by_name<'a>(node: &'a Value, name: &str) -> Option<&'a Value> {
+    if node["type"] == "workspace" && node["name"].as_str() == Some(name) {
+        return Some(node);
+    }
+    node["nodes"]
+        .as_array()?
+        .iter()
+        .find_map(|child| find_workspace_by_name(child, name))
+}
+
+fn is_split_layout(node: &Value) -> bool {
+    matches!(node["layout"].as_str(), Some("splith" | "splitv"))
+}
+
+fn is_game_identifier(s: &str) -> bool {
+    s.starts_with("steam_app_")
+        || s.as_bytes()
+            .last_chunk::<4>()
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(b".exe"))
+}
+
+fn is_tiling_game_container(node: &Value, launcher_pid: Option<u32>, launcher_app_id: &str) -> bool {
+    if node["type"] != "con" {
+        return false;
+    }
+    let Some(view) = View::from(node) else {
+        return false;
+    };
+    if launcher_pid == Some(view.pid) || node["app_id"].as_str() == Some(launcher_app_id) {
+        return false;
+    }
+    if let (Some(w), Some(h)) = (node["rect"]["width"].as_u64(), node["rect"]["height"].as_u64())
+        && w <= 1
+        && h <= 1
+    {
+        return false;
+    }
+    let shell = node["shell"].as_str();
+    let app_id = node["app_id"].as_str().unwrap_or("");
+    let class = node["window_properties"]["class"].as_str().unwrap_or("");
+    let has_proton_mark = node["marks"]
+        .as_array()
+        .is_some_and(|marks| marks.iter().any(|m| m.as_str() == Some("proton-game")));
+    shell == Some("xwayland")
+        || is_game_identifier(app_id)
+        || is_game_identifier(class)
+        || has_proton_mark
+        || (shell == Some("xdg_shell") && !app_id.is_empty())
+}
+
+fn collect_ws1_self_heal_targets(
+    node: &Value,
+    launcher_pid: Option<u32>,
+    launcher_app_id: &str,
+    nested_splits: &mut Vec<u64>,
+    bordered_games: &mut Vec<View>,
+) {
+    let children = node["nodes"].as_array();
+    let has_children = children.is_some_and(|arr| !arr.is_empty());
+    if node["type"] == "con" {
+        if has_children && is_split_layout(node) {
+            if let Some(id) = node["id"].as_u64().filter(|&n| n > 0 && n <= i32::MAX as u64) {
+                nested_splits.push(id);
+            }
+        }
+        if is_tiling_game_container(node, launcher_pid, launcher_app_id)
+            && node["border"].as_str() != Some("none")
+            && let Some(view) = View::from(node)
+        {
+            bordered_games.push(view);
+        }
+    }
+    if let Some(arr) = children {
+        for child in arr {
+            collect_ws1_self_heal_targets(
+                child,
+                launcher_pid,
+                launcher_app_id,
+                nested_splits,
+                bordered_games,
+            );
+        }
+    }
+}
+
+/// Inspect Sway `GET_TREE` JSON and plan idempotent runtime-valid IPC commands
+/// to convert workspace `1` (and any nested split container) from `splith`/`splitv`
+/// into `stacking`, plus strip borders on tiling game containers.
+pub(super) fn plan_workspace_stacking_self_heal(
+    tree: &Value,
+    launcher_pid: Option<u32>,
+    launcher_app_id: &str,
+) -> StackingSelfHealPlan {
+    let Some(ws1) = find_workspace_by_name(tree, "1") else {
+        return StackingSelfHealPlan {
+            workspace_1_layout: None,
+            workspace_1_populated: false,
+            workspace_1_needs_stacking: false,
+            commands: Vec::new(),
+        };
+    };
+    let workspace_1_layout = ws1["layout"].as_str().map(str::to_owned);
+    let workspace_1_populated = ws1["nodes"].as_array().is_some_and(|n| !n.is_empty());
+    let ws_is_split = is_split_layout(ws1);
+
+    let mut nested_splits = Vec::new();
+    let mut bordered_games = Vec::new();
+    if let Some(children) = ws1["nodes"].as_array() {
+        for child in children {
+            collect_ws1_self_heal_targets(
+                child,
+                launcher_pid,
+                launcher_app_id,
+                &mut nested_splits,
+                &mut bordered_games,
+            );
+        }
+    }
+
+    let mut commands = Vec::new();
+    if ws_is_split {
+        if !workspace_1_populated && ws1["focused"] == true {
+            commands.push(SELF_HEAL_FOCUSED_STACKING_CMD.to_owned());
+        } else {
+            commands.push(SELF_HEAL_WS1_STACKING_CMD.to_owned());
+        }
+    }
+    for con_id in &nested_splits {
+        commands.push(format!("[con_id={con_id}] layout stacking"));
+    }
+    for view in &bordered_games {
+        commands.push(format!("[con_id={} pid={}] border none", view.id, view.pid));
+    }
+
+    StackingSelfHealPlan {
+        workspace_1_layout,
+        workspace_1_populated,
+        workspace_1_needs_stacking: ws_is_split || !nested_splits.is_empty(),
+        commands,
+    }
+}
+
+async fn apply_stacking_self_heal_plan<S: AsyncRead + AsyncWrite + Unpin>(
+    commands: &mut S,
+    plan: &StackingSelfHealPlan,
+) -> Result<bool> {
+    let mut all_accepted = true;
+    for cmd in &plan.commands {
+        debug_assert!(!super::command_toggles_dpms(cmd));
+        let reply = run_command(commands, cmd).await?;
+        let accepted = reply
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty() && rows.iter().all(|r| r["success"] == true));
+        if !accepted {
+            all_accepted = false;
+            eprintln!("aurora-sway: layout self-heal command not applied ({cmd}): {reply}");
+        }
+    }
+    if plan.workspace_1_needs_stacking && !plan.commands.is_empty() && all_accepted {
+        eprintln!(
+            "aurora-sway: self-healed workspace 1 layout ({} -> stacking, {} command(s))",
+            plan.workspace_1_layout.as_deref().unwrap_or("unknown"),
+            plan.commands.len()
+        );
+    }
+    Ok(all_accepted)
+}
+
+/// Idempotently enforce runtime-valid anti-split-screen Sway IPC invariants on
+/// startup/connect/reconnect:
+/// 1. `popup_during_fullscreen smart`
+/// 2. `GET_TREE` inspection -> `[workspace="1"] layout stacking` if `splith`/`splitv`
+///    plus `border none` on tiling game containers.
+/// Never emits config-only `workspace_layout` or any DPMS/output power command.
+pub(super) async fn self_heal_compositor_layout<S: AsyncRead + AsyncWrite + Unpin>(
+    commands: &mut S,
+    launcher_pid: Option<u32>,
+    launcher_app_id: &str,
+) -> Result<StackingSelfHealPlan> {
+    debug_assert!(!super::command_toggles_dpms(SELF_HEAL_POPUP_CMD));
+    let popup_reply = run_command(commands, SELF_HEAL_POPUP_CMD).await?;
+    if !popup_reply
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty() && rows.iter().all(|r| r["success"] == true))
+    {
+        eprintln!(
+            "aurora-sway: self-heal command not applied ({SELF_HEAL_POPUP_CMD}): {popup_reply}"
+        );
+    }
+    let tree = window_tree(commands).await?;
+    let plan = plan_workspace_stacking_self_heal(&tree, launcher_pid, launcher_app_id);
+    let _ = apply_stacking_self_heal_plan(commands, &plan).await?;
+    Ok(plan)
+}
+
+async fn initialize_ipc_session<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    commands: &mut S,
+) -> Result<StackingSelfHealPlan> {
+    if request(stream, SUBSCRIBE, r#"["window","workspace","output"]"#).await?["success"] != true {
+        return Err("window event subscription failed".into());
+    }
+    tokio::time::timeout(
+        ACTION_TIMEOUT,
+        self_heal_compositor_layout(commands, None, DEFAULT_LAUNCHER_APP_ID),
+    )
+    .await
+    .map_err(|_| -> Box<dyn std::error::Error> { "startup layout self-heal timed out".into() })?
+}
+
 pub(super) trait CommandSocket: AsyncRead + AsyncWrite + Unpin + Sized {
     #[cfg(target_os = "linux")]
     fn reconnect_command_socket(
@@ -389,10 +617,8 @@ where
 impl Events<UnixStream> {
     pub(super) async fn connect(path: &str, pid: u32) -> Result<Self> {
         let mut stream = connect_verified_socket(path, pid, "event").await?;
-        let commands = connect_verified_socket(path, pid, "command").await?;
-        if request(&mut stream, SUBSCRIBE, r#"["window","workspace","output"]"#).await?["success"] != true {
-            return Err("window event subscription failed".into());
-        }
+        let mut commands = connect_verified_socket(path, pid, "command").await?;
+        let _ = initialize_ipc_session(&mut stream, &mut commands).await?;
         Ok(Self {
             stream,
             commands,
@@ -612,11 +838,25 @@ impl<S: CommandSocket> Events<S> {
         let mut watchdog = ScanoutWatchdog::default();
         watchdog.begin_workspace_return(0);
         #[cfg(target_os = "linux")]
+        let mut workspace_1_stacking_verified = false;
+        #[cfg(target_os = "linux")]
         if self.reconnect.is_some() {
             // One bounded GET_TREE on a real, credential-checked IPC pair; never
             // reuse a partially read reply after a timeout.
             let tree = tokio::time::timeout(ACTION_TIMEOUT, window_tree(&mut self.commands)).await
                 .map_err(|_| "startup GET_TREE timed out")??;
+            let heal = plan_workspace_stacking_self_heal(&tree, Some(pid), watch.launcher_app_id());
+            let applied = if heal.commands.is_empty() {
+                true
+            } else {
+                tokio::time::timeout(
+                    ACTION_TIMEOUT,
+                    apply_stacking_self_heal_plan(&mut self.commands, &heal),
+                )
+                .await
+                .map_err(|_| "startup layout self-heal timed out")??
+            };
+            workspace_1_stacking_verified = heal.workspace_1_populated && applied;
             if tree_launcher_foreground(&tree, pid, watch.launcher_app_id(), None) {
                 watchdog.record_present(PresentOutcome::OkForeground, started.elapsed().as_millis() as u64);
             }
@@ -782,6 +1022,40 @@ impl<S: CommandSocket> Events<S> {
                     }
                 }
             };
+            #[cfg(target_os = "linux")]
+            if self.reconnect.is_some()
+                && !workspace_1_stacking_verified
+                && ((kind == WINDOW && event["change"] == "new")
+                    || (kind == WORKSPACE
+                        && matches!(event["change"].as_str(), Some("init" | "focus"))))
+            {
+                let launcher_id = watch.launcher_app_id();
+                match run_bounded_action(
+                    async {
+                        let tree = window_tree(&mut self.commands).await?;
+                        let heal = plan_workspace_stacking_self_heal(&tree, Some(pid), launcher_id);
+                        let applied = apply_stacking_self_heal_plan(&mut self.commands, &heal).await?;
+                        Ok(heal.workspace_1_populated && applied)
+                    },
+                    "workspace-stacking-self-heal",
+                    &mut consecutive_timeouts,
+                )
+                .await?
+                {
+                    BoundedAction::Ok(verified) => {
+                        workspace_1_stacking_verified = verified;
+                    }
+                    BoundedAction::TransientTimeout => {
+                        reconnect_commands_after_timeout(
+                            &mut self.commands,
+                            self.reconnect.as_ref(),
+                            #[cfg(test)]
+                            &mut self.reconnect_commands_override,
+                        )
+                        .await;
+                    }
+                }
+            }
             if kind != WINDOW {
                 if kind == WORKSPACE && event["change"] == "focus" {
                     let now_ms = started.elapsed().as_millis() as u64;
@@ -3373,5 +3647,304 @@ mod tests {
         let (result, ()) = tokio::join!(connection.observe(APP, &mut watch, false, &mut budget), peer);
         assert!(result.is_err());
         assert_eq!(budget.attempts, 0);
+    }
+
+    fn ws1_tree(ws_layout: &str, ws_focused: bool, ws_nodes: Vec<Value>) -> Value {
+        json!({
+            "type": "root",
+            "nodes": [
+                {
+                    "type": "output",
+                    "name": "__i3",
+                    "nodes": [{"type": "workspace", "name": "__i3_scratch", "nodes": [], "floating_nodes": []}],
+                    "floating_nodes": []
+                },
+                {
+                    "type": "output",
+                    "name": "DSI-1",
+                    "nodes": [{
+                        "type": "workspace",
+                        "name": "1",
+                        "id": 3,
+                        "layout": ws_layout,
+                        "focused": ws_focused,
+                        "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                        "nodes": ws_nodes,
+                        "floating_nodes": []
+                    }],
+                    "floating_nodes": []
+                }
+            ],
+            "floating_nodes": []
+        })
+    }
+
+    #[test]
+    fn re8_part_e_plan_detects_splith_splitv_and_nested_splits_on_workspace_1() {
+        const APP: u32 = 57;
+        let launcher = json!({
+            "type": "con", "id": 7, "pid": APP, "shell": "xdg_shell",
+            "app_id": "SteamInRust", "border": "normal",
+            "rect": {"x": 0, "y": 0, "width": 960, "height": 1080},
+            "nodes": [], "floating_nodes": []
+        });
+        let mighty_goose = json!({
+            "type": "con", "id": 8, "pid": 201, "shell": "xwayland",
+            "window_properties": {"class": "steam_app_1299360"},
+            "border": "normal",
+            "rect": {"x": 960, "y": 0, "width": 960, "height": 1080},
+            "nodes": [], "floating_nodes": []
+        });
+        let tiny_placeholder = json!({
+            "type": "con", "id": 9, "pid": 202, "shell": "xwayland",
+            "border": "normal",
+            "rect": {"x": 0, "y": 0, "width": 1, "height": 1},
+            "nodes": [], "floating_nodes": []
+        });
+
+        // 1. Live 50/50 splith regression scene: heal workspace 1 -> stacking + strip game border only.
+        let splith = ws1_tree(
+            "splith",
+            false,
+            vec![launcher.clone(), mighty_goose.clone(), tiny_placeholder.clone()],
+        );
+        let plan = plan_workspace_stacking_self_heal(&splith, Some(APP), "SteamInRust");
+        assert_eq!(plan.workspace_1_layout.as_deref(), Some("splith"));
+        assert!(plan.workspace_1_populated);
+        assert!(plan.workspace_1_needs_stacking);
+        assert_eq!(
+            plan.commands,
+            vec![
+                r#"[workspace="1"] layout stacking"#.to_owned(),
+                "[con_id=8 pid=201] border none".to_owned(),
+            ]
+        );
+        for cmd in &plan.commands {
+            assert!(!super::super::command_toggles_dpms(cmd), "DPMS forbidden: {cmd}");
+            assert!(!cmd.contains("workspace_layout"), "config-only directive forbidden at runtime: {cmd}");
+        }
+
+        // 2. splitv with already-borderless game emits ONLY workspace-1 stacking normalization.
+        let mut borderless_game = mighty_goose.clone();
+        borderless_game["border"] = json!("none");
+        let splitv = ws1_tree("splitv", false, vec![launcher.clone(), borderless_game.clone()]);
+        let plan_v = plan_workspace_stacking_self_heal(&splitv, Some(APP), "SteamInRust");
+        assert_eq!(plan_v.workspace_1_layout.as_deref(), Some("splitv"));
+        assert!(plan_v.workspace_1_needs_stacking);
+        assert_eq!(plan_v.commands, vec![r#"[workspace="1"] layout stacking"#.to_owned()]);
+
+        // 3. Nested splith container inside stacking workspace 1 is also healed.
+        let nested = ws1_tree(
+            "stacking",
+            false,
+            vec![json!({
+                "type": "con", "id": 42, "layout": "splith",
+                "nodes": [launcher.clone(), borderless_game.clone()],
+                "floating_nodes": []
+            })],
+        );
+        let plan_nested = plan_workspace_stacking_self_heal(&nested, Some(APP), "SteamInRust");
+        assert!(plan_nested.workspace_1_needs_stacking);
+        assert_eq!(plan_nested.commands, vec!["[con_id=42] layout stacking".to_owned()]);
+
+        // 4. Healthy stacking workspace 1 + borderless game -> zero commands (strictly idempotent).
+        let healthy = ws1_tree("stacking", false, vec![launcher, borderless_game]);
+        let plan_ok = plan_workspace_stacking_self_heal(&healthy, Some(APP), "SteamInRust");
+        assert_eq!(plan_ok.workspace_1_layout.as_deref(), Some("stacking"));
+        assert!(plan_ok.workspace_1_populated);
+        assert!(!plan_ok.workspace_1_needs_stacking);
+        assert!(plan_ok.commands.is_empty());
+
+        // 5. Empty focused splith workspace 1 uses runtime-valid `layout stacking`.
+        let empty_focused = ws1_tree("splith", true, vec![]);
+        let plan_empty = plan_workspace_stacking_self_heal(&empty_focused, Some(APP), "SteamInRust");
+        assert!(!plan_empty.workspace_1_populated);
+        assert!(plan_empty.workspace_1_needs_stacking);
+        assert_eq!(plan_empty.commands, vec!["layout stacking".to_owned()]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn re8_part_e_startup_session_init_issues_popup_smart_and_heals_splith_workspace_1() {
+        let (mut event_server, mut event_client) = tokio::io::duplex(4096);
+        let (mut cmd_server, mut cmd_client) = tokio::io::duplex(16 * 1024);
+
+        let split_tree = ws1_tree(
+            "splith",
+            false,
+            vec![
+                json!({
+                    "type": "con", "id": 7, "pid": 57, "shell": "xdg_shell",
+                    "app_id": "SteamInRust", "border": "none",
+                    "rect": {"x": 0, "y": 0, "width": 960, "height": 1080},
+                    "nodes": [], "floating_nodes": []
+                }),
+                json!({
+                    "type": "con", "id": 8, "pid": 201, "shell": "xwayland",
+                    "window_properties": {"class": "steam_app_1299360"},
+                    "border": "pixel",
+                    "rect": {"x": 960, "y": 0, "width": 960, "height": 1080},
+                    "nodes": [], "floating_nodes": []
+                }),
+            ],
+        );
+        let ok = json!([{"success": true}]);
+
+        let server = async {
+            ipc_exchange(
+                &mut event_server,
+                SUBSCRIBE,
+                r#"["window","workspace","output"]"#,
+                &json!({"success": true}),
+            )
+            .await;
+            ipc_exchange(&mut cmd_server, RUN_COMMAND, "popup_during_fullscreen smart", &ok).await;
+            ipc_exchange(&mut cmd_server, GET_TREE, "", &split_tree).await;
+            ipc_exchange(
+                &mut cmd_server,
+                RUN_COMMAND,
+                r#"[workspace="1"] layout stacking"#,
+                &ok,
+            )
+            .await;
+            ipc_exchange(&mut cmd_server, RUN_COMMAND, "[con_id=8 pid=201] border none", &ok).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), cmd_server.read_u8())
+                    .await
+                    .is_err(),
+                "no unexpected extra commands may be emitted after startup self-heal"
+            );
+        };
+
+        let (plan, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(initialize_ipc_session(&mut event_client, &mut cmd_client), server)
+        })
+        .await
+        .unwrap();
+        let plan = plan.unwrap();
+        assert!(plan.workspace_1_needs_stacking);
+        assert_eq!(plan.commands.len(), 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn re8_part_e_reconnect_heals_stale_split_and_is_idempotent_when_already_stacking() {
+        const APP: u32 = 57;
+        let ok = json!([{"success": true}]);
+
+        // Part 1: Already-stacking borderless workspace emits ONLY `popup_during_fullscreen smart` + `GET_TREE`.
+        {
+            let (mut cmd_server, mut cmd_client) = tokio::io::duplex(8192);
+            let stacking_tree = ws1_tree(
+                "stacking",
+                false,
+                vec![json!({
+                    "type": "con", "id": 8, "pid": 201, "shell": "xwayland",
+                    "window_properties": {"class": "steam_app_1299360"},
+                    "border": "none",
+                    "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                    "nodes": [], "floating_nodes": []
+                })],
+            );
+            let server = async {
+                ipc_exchange(&mut cmd_server, RUN_COMMAND, "popup_during_fullscreen smart", &ok).await;
+                ipc_exchange(&mut cmd_server, GET_TREE, "", &stacking_tree).await;
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), cmd_server.read_u8())
+                        .await
+                        .is_err(),
+                    "idempotent stacking self-heal must not emit redundant RUN_COMMAND"
+                );
+            };
+            let (plan, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(
+                    self_heal_compositor_layout(&mut cmd_client, Some(APP), "SteamInRust"),
+                    server
+                )
+            })
+            .await
+            .unwrap();
+            let plan = plan.unwrap();
+            assert!(!plan.workspace_1_needs_stacking);
+            assert!(plan.commands.is_empty());
+        }
+
+        // Part 2: Reconnect path invoking `initialize_ipc_session` heals stale `splitv` workspace 1.
+        let (compositor1, stream1) = tokio::io::duplex(4096);
+        let (_control1, commands1) = tokio::io::duplex(4096);
+        let initial = Events::mock_connection(stream1, commands1);
+
+        let (mut compositor2, stream2) = tokio::io::duplex(16 * 1024);
+        let (mut control2, commands2) = tokio::io::duplex(16 * 1024);
+        let mut second_pair = Some((stream2, commands2));
+
+        let stale_splitv = ws1_tree(
+            "splitv",
+            false,
+            vec![
+                json!({
+                    "type": "con", "id": 7, "pid": APP, "shell": "xdg_shell",
+                    "app_id": "SteamInRust", "focused": false, "visible": true,
+                    "fullscreen_mode": 0, "border": "none",
+                    "rect": {"x": 0, "y": 0, "width": 1920, "height": 540},
+                    "nodes": [], "floating_nodes": []
+                }),
+                json!({
+                    "type": "con", "id": 8, "pid": 201, "shell": "xwayland",
+                    "window_properties": {"class": "MightyGoose.exe"},
+                    "focused": true, "visible": true,
+                    "fullscreen_mode": 0, "border": "normal",
+                    "rect": {"x": 0, "y": 540, "width": 1920, "height": 540},
+                    "nodes": [], "floating_nodes": []
+                }),
+            ],
+        );
+
+        let runner = follow_with_reconnect(
+            initial,
+            APP,
+            false,
+            |_| None,
+            move || {
+                let next = second_pair.take();
+                async move {
+                    let Some((mut s, mut c)) = next else {
+                        return Err("test reconnect finished".into());
+                    };
+                    let _ = initialize_ipc_session(&mut s, &mut c).await?;
+                    Ok(Events::mock_connection(s, c))
+                }
+            },
+            1,
+            Some(Duration::from_millis(5)),
+        );
+
+        let scenario = async {
+            drop(compositor1);
+            ipc_exchange(
+                &mut compositor2,
+                SUBSCRIBE,
+                r#"["window","workspace","output"]"#,
+                &json!({"success": true}),
+            )
+            .await;
+            ipc_exchange(&mut control2, RUN_COMMAND, "popup_during_fullscreen smart", &ok).await;
+            ipc_exchange(&mut control2, GET_TREE, "", &stale_splitv).await;
+            ipc_exchange(
+                &mut control2,
+                RUN_COMMAND,
+                r#"[workspace="1"] layout stacking"#,
+                &ok,
+            )
+            .await;
+            ipc_exchange(&mut control2, RUN_COMMAND, "[con_id=8 pid=201] border none", &ok).await;
+            // Reconnect reconciliation GET_TREE follows cleanly without touching workspace 9001.
+            ipc_exchange(&mut control2, GET_TREE, "", &stale_splitv).await;
+            compositor2.shutdown().await.unwrap();
+        };
+
+        let (_, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(runner, scenario)
+        })
+        .await
+        .unwrap();
     }
 }

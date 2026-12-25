@@ -2,10 +2,18 @@
 //! from outside the main window (desktop shortcut, steam:// link, tray).
 
 use crate::app::SteamApp;
+use crate::bigpicture::input::Press;
 use crate::bigpicture::nav_sound::{self, Cue, PlaybackPolicy};
-use crate::bigpicture::steam_skin_modals::{SteamModalPalette, steam_surface_theme};
+use crate::bigpicture::steam_skin::SpPalette;
+use crate::bigpicture::steam_skin_modals::SteamModalPalette;
+use crate::bigpicture::steam_ui::{
+    chrome::{self, FooterPrompt},
+    game_menus::{SteamGlyphFamily as GlyphFamily, active_pad_swap_face_ink},
+    glyphs::SteamGlyph,
+    modal_backdrop_gl,
+};
 use client::Command;
-use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Sense, Stroke, StrokeKind, vec2};
+use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Sense, Stroke, StrokeKind, pos2, vec2};
 use i18n::t;
 use model::{AppId, art};
 use ui::{icons, widgets as w};
@@ -464,37 +472,28 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let modal_id = egui::Id::unique(("bp-launch-failure", app_id));
     let modal = if steam_skin {
         let pal = SteamModalPalette::steam_deck();
-        egui::Modal::new(modal_id)
-            .backdrop_color(pal.backdrop)
-            .frame(
+        let css_s = chrome::steam_launcher_css_scale(screen, s, ctx.pixels_per_point());
+        show_steam_d01_failure_modal(ctx, modal_id, screen, card_w, css_s, &pal, |ui| {
+            ui.label(w::text_bold(&name, (20.0 * s).max(18.0), pal.header_text));
+            ui.add_space(6.0 * s);
+            ui.add(egui::Label::new(w::text(&headline, (15.5 * s).max(14.5), pal.destructive_accent)).wrap());
+            if let Some(guide) = &guidance {
+                ui.add_space(10.0 * s);
                 egui::Frame::new()
-                    .fill(pal.card_surface)
+                    .fill(pal.warning_surface)
                     .stroke(Stroke::new(1.0, pal.card_border))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same((24.0 * s).round().clamp(16.0, 36.0) as i8)),
-            )
-            .show(ctx, |ui| {
-                ui.set_width(card_w);
-                ui.label(w::text_bold(&name, (20.0 * s).max(18.0), pal.header_text));
-                ui.add_space(6.0 * s);
-                ui.add(egui::Label::new(w::text(&headline, (15.5 * s).max(14.5), pal.destructive_accent)).wrap());
-                if let Some(guide) = &guidance {
-                    ui.add_space(10.0 * s);
-                    egui::Frame::new()
-                        .fill(pal.warning_surface)
-                        .stroke(Stroke::new(1.0, pal.card_border))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(
-                            (12.0 * s).round().clamp(8.0, 20.0) as i8,
-                            (10.0 * s).round().clamp(6.0, 16.0) as i8,
-                        ))
-                        .show(ui, |ui| {
-                            ui.add(egui::Label::new(w::text(guide, (14.0 * s).max(13.0), pal.body_text)).wrap());
-                        });
-                }
-                ui.add_space(14.0 * s);
-                buttons(ui, Some(&pal));
-            })
+                    .corner_radius(CornerRadius::same(2))
+                    .inner_margin(Margin::symmetric(
+                        (12.0 * s).round().clamp(8.0, 20.0) as i8,
+                        (10.0 * s).round().clamp(6.0, 16.0) as i8,
+                    ))
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(w::text(guide, (14.0 * s).max(13.0), pal.body_text)).wrap());
+                    });
+            }
+            ui.add_space(14.0 * s);
+            buttons(ui, Some(&pal));
+        })
     } else {
         w::modal(ctx, modal_id).show(ctx, |ui| {
             ui.set_width(card_w);
@@ -548,44 +547,37 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
     let policy = nav_policy(app, ctx);
     let frame = ctx.cumulative_frame_nr();
     let focused = crate::bigpicture::handoff::focused(ctx);
-    let local_loading_ring = local_loading_ring_eligible(
-        &p.stage,
-        preparation,
-        app.state.launching == Some(app_id) && app.state.playing.is_none(),
-        focused
-            && !app.overlay.is_visible()
-            && !app.demo
-            && crate::bigpicture::is_steam_skin_ctx(ctx),
-    );
-
-    // Gap17 is a launch presentation, not evidence that the game or overlay opened.
-    // Read only the existing preference; never start a controller probe or load a mapping.
-    let controller_layout = if local_loading_ring && !app.prefs.fps_high_contrast
-        && crate::bigpicture::steam_ui::gap17_launch_reference(&mut app.bigpicture, ctx, s)
-    {
-        gap17_layout_label(&client::app_binding(app_id))
-    } else { None };
+    let steam_skin = crate::bigpicture::is_steam_skin_ctx(ctx);
+    let pad_mode = app.bigpicture.effective_pad_mode(app.prefs.bigpicture_hints);
+    let glyph_family = app.bigpicture.active_glyph_family(pad_mode);
+    let swap_face_ink = active_pad_swap_face_ink(pad_mode);
 
     let (moved, action) = {
         let Some(p) = app.launch_popup.as_mut() else { return };
         let preparing = matches!(p.stage, Stage::Launching);
         let can_cancel = preparing && preparation == Preparation::Local;
-        let armed = p.focus.sync(can_cancel, frame);
-        let (mut moved, mut key_action) = if focused && pad.is_some() {
-            p.focus.handle_keys(ctx, can_cancel, armed)
+        let (moved, key_action) = if steam_skin {
+            let _ = p.focus.sync(can_cancel, frame);
+            (false, handle_steam_launch_input(ctx, can_cancel, focused, pad))
         } else {
-            (false, None)
+            let armed = p.focus.sync(can_cancel, frame);
+            let (mut moved, mut key_action) = if focused && pad.is_some() {
+                p.focus.handle_keys(ctx, can_cancel, armed)
+            } else {
+                (false, None)
+            };
+            if let Some((dir, accept, close)) = pad {
+                if dir != 0 {
+                    moved |= p.focus.move_dir(isize::from(dir), can_cancel);
+                }
+                if close {
+                    key_action = Some(ProgressAction::Close);
+                } else if armed && accept && dir == 0 {
+                    key_action = Some(p.focus.current);
+                }
+            }
+            (moved, key_action)
         };
-        if let Some((dir, accept, close)) = pad {
-            if dir != 0 {
-                moved |= p.focus.move_dir(isize::from(dir), can_cancel);
-            }
-            if close {
-                key_action = Some(ProgressAction::Close);
-            } else if armed && accept && dir == 0 {
-                key_action = Some(p.focus.current);
-            }
-        }
         let click_action = progress_card_scaled(
             ctx,
             &app.prefs.theme,
@@ -595,8 +587,8 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
                 scale: s,
                 reduced_motion,
                 focused_action: Some(p.focus.current),
-                local_loading_ring,
-                controller_layout,
+                glyph_family,
+                swap_face_ink,
             },
         );
         (moved, key_action.or(click_action))
@@ -684,116 +676,252 @@ struct ProgressPresentation {
     scale: f32,
     reduced_motion: bool,
     focused_action: Option<ProgressAction>,
-    local_loading_ring: bool,
-    controller_layout: Option<&'static str>,
+    glyph_family: GlyphFamily,
+    swap_face_ink: bool,
 }
 
-// Visual policy only. Pending requests, an actual handoff, and the Running/Failed
-// stages keep their existing presentation even if the previous launch used this card.
-fn local_loading_ring_eligible(
-    stage: &Stage,
-    preparation: Preparation,
-    owns_active_local_launch: bool,
-    foreground_steam_skin: bool,
-) -> bool {
-    matches!(stage, Stage::Launching)
-        && preparation == Preparation::Local
-        && owns_active_local_launch
-        && foreground_steam_skin
-}
-
-#[derive(Clone, Copy)]
-struct LoadingRingLayout {
-    center: egui::Pos2,
-    scale: f32,
-}
-
-impl LoadingRingLayout {
-    const OUTER_RADIUS: f32 = 114.0;
-    const INNER_RADIUS: f32 = 90.6;
-    const OUTER_STROKE: f32 = 6.4;
-    const INNER_STROKE: f32 = 6.3;
-
-    fn fit(field: egui::Rect, viewport: egui::Rect) -> Option<Self> {
-        if !field.is_finite() || !viewport.is_finite() { return None; }
-        let visible = field.intersect(viewport);
-        if !visible.is_positive() { return None; }
-        let scale = (visible.width().min(visible.height()) / 240.0).min(1.0);
-        let center = visible.center();
-        (center.x.is_finite() && center.y.is_finite()).then_some(Self { center, scale })
-    }
-
-    fn width(self, reference: f32) -> f32 {
-        reference * self.scale
-    }
-
-    fn arc(self, start_degrees: f32, length_degrees: f32) -> Vec<egui::Pos2> {
-        let segments = (length_degrees / 2.0).ceil().max(1.0) as usize;
-        (0..=segments)
-            .map(|i| {
-                let angle = (start_degrees + length_degrees * i as f32 / segments as f32)
-                    .to_radians();
-                let (y, x) = angle.sin_cos();
-                self.center + self.width(Self::OUTER_RADIUS) * vec2(x, y)
-            })
-            .collect()
-    }
-
-    fn mark_point(self, x: f32, y: f32) -> egui::Pos2 {
-        self.center + self.scale * vec2(x, y)
-    }
-}
-
-// The o-82 measurement supplies only the field and ring geometry/colors. This
-// draws an original Aurora A/rising-band mark, not the reference trademark.
-// Phase zero is a deliberate static frame; no time source, event or repaint loop.
-fn paint_local_loading_ring(
-    painter: &egui::Painter,
-    field: egui::Rect,
-    viewport: egui::Rect,
-) -> bool {
-    let Some(layout) = LoadingRingLayout::fit(field, viewport) else {
-        return false;
+/// Official `SteamGameMode` `D01` centered modal wrapper for launch failures:
+/// `rgba(0, 0, 0, 0.85) + blur(3px)` backdrop, crisp `#23262E` card with `2px`
+/// corners, and subtle elevation shadow (zero Aurora cyan ring or triangle-`A`).
+fn show_steam_d01_failure_modal<R>(
+    ctx: &egui::Context,
+    modal_id: egui::Id,
+    screen: egui::Rect,
+    card_w: f32,
+    css_s: f32,
+    pal: &SteamModalPalette,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::ModalResponse<R> {
+    let backdrop_layer = egui::LayerId::new(egui::Order::Middle, modal_id.with("d01-backdrop"));
+    let backdrop_painter = ctx.layer_painter(backdrop_layer);
+    modal_backdrop_gl::paint_power_backdrop(&backdrop_painter, screen, css_s, 1.0, true);
+    let drop = egui::Shadow {
+        offset: [0, (6.0 * css_s).clamp(0.0, 127.0) as i8],
+        blur: (24.0 * css_s).clamp(1.0, 255.0) as u8,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, 150),
     };
-    let painter = painter.with_clip_rect(field);
-    painter.rect_filled(field, CornerRadius::ZERO, Color32::BLACK);
-    painter.add(egui::Shape::line(
-        layout.arc(320.0, 63.0),
-        Stroke::new(layout.width(LoadingRingLayout::OUTER_STROKE), Color32::from_rgb(23, 25, 29)),
-    ));
-    painter.add(egui::Shape::line(
-        layout.arc(86.65, 233.10),
-        Stroke::new(layout.width(LoadingRingLayout::OUTER_STROKE), Color32::from_rgb(25, 159, 255)),
-    ));
-    painter.circle_stroke(
-        layout.center + layout.scale * vec2(-0.11, -0.02),
-        layout.width(LoadingRingLayout::INNER_RADIUS),
-        Stroke::new(layout.width(LoadingRingLayout::INNER_STROKE), Color32::WHITE),
+    egui::Modal::new(modal_id)
+        .area(
+            egui::Area::new(modal_id)
+                .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .order(egui::Order::Foreground)
+                .fade_in(false),
+        )
+        .backdrop_color(Color32::TRANSPARENT)
+        .frame(
+            egui::Frame::new()
+                .fill(pal.card_surface)
+                .stroke(Stroke::new(1.0, pal.card_border))
+                .corner_radius(CornerRadius::same(2))
+                .shadow(drop)
+                .inner_margin(Margin::same((24.0 * css_s).round().clamp(16.0, 36.0) as i8)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(card_w);
+            content(ui)
+        })
+}
+
+/// Official `MainPanelAppRunning` (`sp.js` `mod 23644`) input handler:
+/// `B` / `Escape` aborts the local launch (`#Button_AbortGame` -> `ProgressAction::Cancel`)
+/// when cancellable, or dismisses cleanly when cancellation is unavailable.
+/// Directional/confirm keys are consumed without mutating launcher state underneath.
+fn handle_steam_launch_input(
+    ctx: &egui::Context,
+    can_cancel: bool,
+    focused: bool,
+    pad: Option<(i8, bool, bool)>,
+) -> Option<ProgressAction> {
+    let escape = if focused && pad.is_some() {
+        ctx.input_mut(|i| {
+            let esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+            let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
+            let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
+            let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+            let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+            let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+            esc
+        })
+    } else {
+        false
+    };
+    let pad_cancel = focused && pad.is_some_and(|(_, _, close)| close);
+    if escape || pad_cancel {
+        Some(if can_cancel {
+            ProgressAction::Cancel
+        } else {
+            ProgressAction::Close
+        })
+    } else {
+        None
+    }
+}
+
+/// Paint a clean smooth SteamOS circular loading spinner ring (`sp.css` `img.Medium`
+/// `140 CSS px`, zero Aurora triangle-`A` shapes) centered in `stage_rect`.
+fn paint_steamos_launch_spinner(
+    p: &egui::Painter,
+    stage_rect: egui::Rect,
+    css_s: f32,
+    now: f64,
+    reduced_motion: bool,
+) {
+    if !stage_rect.is_finite() || !stage_rect.is_positive() {
+        return;
+    }
+    let min_side = stage_rect.width().min(stage_rect.height());
+    if min_side < 24.0 {
+        return;
+    }
+    let diameter = (140.0 * css_s).min(min_side * 0.42).max(24.0);
+    let radius = diameter * 0.36;
+    let stroke_w = (diameter * 0.052).clamp(2.5, 9.0);
+    let center = stage_rect.center();
+
+    // Subtle circular track over #0E141B stage.
+    p.circle_stroke(
+        center,
+        radius,
+        Stroke::new(stroke_w, Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 0x1c)),
     );
-    let mark = |points: &[(f32, f32)], width: f32| {
-        painter.add(egui::Shape::line(
-            points.iter().map(|&(x, y)| layout.mark_point(x, y)).collect(),
-            Stroke::new(layout.width(width), Color32::WHITE),
-        ));
+
+    // Smooth rotating luminous Steam-blue-to-white sweep arc.
+    const SEGMENTS: usize = 44;
+    const SWEEP_RAD: f32 = std::f32::consts::TAU * (260.0 / 360.0);
+    let head_angle = if reduced_motion {
+        -std::f32::consts::FRAC_PI_2
+    } else {
+        let turns = (now.rem_euclid(1.2) / 1.2) as f32;
+        turns * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2
     };
-    mark(&[(-44.0, 28.0), (-11.0, -33.0), (0.0, -45.0), (44.0, 28.0)], 7.0);
-    mark(&[(-22.0, 12.0), (22.0, 12.0)], 6.0);
-    mark(&[(-49.0, 37.0), (-28.0, 34.0), (0.0, 27.0), (26.0, 34.0), (48.0, 37.0)], 4.5);
-    true
+    let tail_angle = head_angle - SWEEP_RAD;
+    let mut prev = {
+        let (sy, sx) = tail_angle.sin_cos();
+        center + radius * vec2(sx, sy)
+    };
+    for i in 1..=SEGMENTS {
+        let t = i as f32 / SEGMENTS as f32;
+        let ang = tail_angle + SWEEP_RAD * t;
+        let (sy, sx) = ang.sin_cos();
+        let next = center + radius * vec2(sx, sy);
+        let alpha = (t * t * 255.0).round().clamp(0.0, 255.0) as u8;
+        let rgb = w::mix(SpPalette::BLUE_8, Color32::WHITE, (t - 0.35).clamp(0.0, 1.0) / 0.65);
+        let col = Color32::from_rgba_unmultiplied(rgb.r(), rgb.g(), rgb.b(), alpha);
+        p.line_segment([prev, next], Stroke::new(stroke_w, col));
+        prev = next;
+    }
+    p.circle_filled(prev, stroke_w * 0.5, Color32::WHITE);
 }
 
-fn show_local_loading_ring(ui: &mut egui::Ui, viewport: egui::Rect, scale: f32) -> bool {
-    let width = ui.available_width();
-    let height = (144.0 * scale).min(0.24 * viewport.height()).min(width);
-    // Do not push the real status and decision buttons below a very short card.
-    if !width.is_finite() || !height.is_finite() || width < 36.0 || height < 36.0 {
-        return false;
+/// Official `SteamGameMode` `MainPanelAppRunning` (`sp.js` `mod 23644` + `mod 76387`):
+/// Full-screen `#0E141B` dark stage covering `[0, 0, screen_w, screen_h]` (hiding top bar),
+/// centered smooth SteamOS spinner ring while `Stage::Launching` (zero Aurora triangle-`A`),
+/// and bottom `.BasicFooter` (`41.5 * css_s`) with dynamic controller `[Guide] Menu` and
+/// conditional `[B] Abort Game` (`#Button_AbortGame`) when `can_cancel == true`.
+fn paint_steam_launch_stage(
+    ctx: &egui::Context,
+    popup: &LaunchPopup,
+    can_cancel: bool,
+    focused: bool,
+    presentation: ProgressPresentation,
+) -> Option<ProgressAction> {
+    use egui::PointerButton::Primary;
+
+    let screen = ctx.content_rect();
+    if !screen.is_finite() || !screen.is_positive() {
+        return None;
     }
-    let (field, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    paint_local_loading_ring(ui.painter(), field, viewport)
+    let preparing = matches!(popup.stage, Stage::Launching);
+    let css_s = chrome::steam_launcher_css_scale(screen, presentation.scale, ctx.pixels_per_point());
+    let footer_h = chrome::standard_launcher_footer_height(screen, css_s);
+    let footer_rect = egui::Rect::from_min_max(
+        pos2(screen.left(), (screen.bottom() - footer_h).max(screen.top())),
+        screen.max,
+    );
+    let stage_rect = egui::Rect::from_min_max(screen.min, pos2(screen.right(), footer_rect.top()));
+    let family = presentation.glyph_family;
+    let guide_glyph = if family == GlyphFamily::Xbox {
+        SteamGlyph::XboxGuide
+    } else {
+        SteamGlyph::from_press(Press::Guide, family)
+    };
+    let abort_press = if presentation.swap_face_ink { Press::A } else { Press::B };
+    let abort_glyph = SteamGlyph::from_press(abort_press, family);
+    let menu_label = i18n::steam_loc_or("#ActionButtonLabelMenu", t!("Menu"));
+    let abort_label = i18n::steam_loc_or("#Button_AbortGame", "Abort Game");
+
+    let mut prompts = Vec::with_capacity(2);
+    prompts.push(FooterPrompt {
+        glyph: guide_glyph,
+        label: menu_label.as_str(),
+        align_left: true,
+        flashed: false,
+        hint_index: 0,
+    });
+    if can_cancel {
+        prompts.push(FooterPrompt {
+            glyph: abort_glyph,
+            label: abort_label.as_str(),
+            align_left: false,
+            flashed: false,
+            hint_index: 1,
+        });
+    }
+
+    let now = ctx.input(|i| i.time);
+    let mut action = None;
+    egui::Area::new(egui::Id::unique(("bp-launch-progress", popup.app_id)))
+        .fixed_pos(screen.min)
+        .default_size(screen.size())
+        .order(egui::Order::Foreground)
+        .constrain(false)
+        .fade_in(false)
+        .movable(false)
+        .show(ctx, |ui| {
+            egui::Frame::NONE.show(ui, |ui| {
+                let (full_rect, _) = ui.allocate_exact_size(screen.size(), Sense::hover());
+                let p = ui.painter().with_clip_rect(full_rect);
+                // Full-screen #0E141B stage covering top bar (`HeaderStore` GroupD).
+                p.rect_filled(full_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+                if preparing {
+                    paint_steamos_launch_spinner(&p, stage_rect, css_s, now, presentation.reduced_motion);
+                }
+                let hit_rects = chrome::paint_footer_chrome(&p, footer_rect, &prompts, family, css_s, false);
+                if focused && can_cancel {
+                    if let Some((_, item_rect)) = hit_rects.iter().find(|(idx, _)| *idx == 1) {
+                        let min_target = (44.0 * css_s).max(44.0);
+                        let hit = egui::Rect::from_center_size(
+                            item_rect.center(),
+                            vec2(item_rect.width().max(min_target), item_rect.height().max(min_target)),
+                        )
+                        .intersect(footer_rect);
+                        if hit.is_positive()
+                            && ui
+                                .interact(
+                                    hit,
+                                    egui::Id::unique(("bp-launch-abort-footer", popup.app_id)),
+                                    Sense::click(),
+                                )
+                                .clicked_by(Primary)
+                        {
+                            action = Some(ProgressAction::Cancel);
+                        }
+                    }
+                }
+            });
+        });
+
+    if preparing && !presentation.reduced_motion {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    action
 }
 
 /// Do not label auto/local/workshop mappings as a confirmed gamepad template.
+#[cfg(test)]
 fn gap17_layout_label(choice: &client::BindingChoice) -> Option<&'static str> {
     use client::{BindingChoice::Template, BuiltInTemplate as B, TemplateChoice::BuiltIn};
     match choice {
@@ -803,32 +931,6 @@ fn gap17_layout_label(choice: &client::BindingChoice) -> Option<&'static str> {
         client::BindingChoice::Auto => Some(t!("Automatic (default)")),
         _ => None,
     }
-}
-
-/// Non-interactive schematic: same launch state before/after a Meta press.
-/// Deliberately bounded by the existing card; it cannot hide other real hit targets.
-fn show_gap17_launch_layout(ui: &mut egui::Ui, theme: &ui::Theme, id: AppId, label: &str, scale: f32) -> bool {
-    let w = ui.available_width();
-    let h = (150.0 * scale).min(ui.ctx().content_rect().height() * 0.23);
-    if !w.is_finite() || !h.is_finite() || w < 90.0 || h < 64.0 { return false; }
-    let (field, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-    w::image_or_skeleton(ui, theme, field, &art::hero(id), CornerRadius::ZERO);
-    let p = ui.painter().with_clip_rect(field);
-    p.rect_filled(field, CornerRadius::ZERO, Color32::from_black_alpha(185));
-    let k = (w / 280.0).min(h / 104.0);
-    let middle = field.center() - vec2(0.0, k * 8.0);
-    let at = |x,y| middle + vec2(x * k, y * k);
-    let outline = Stroke::new(1.3*k, Color32::from_gray(212));
-    let accent = Color32::from_rgb(95,185,235);
-    let body = egui::Rect::from_min_max(at(-62.0,-27.0),at(62.0,27.0));
-    p.rect_stroke(body, (12.0*k).clamp(1.0,40.0) as u8, outline, StrokeKind::Inside);
-    p.rect_stroke(egui::Rect::from_min_max(at(-36.0,-21.0),at(36.0,21.0)), 0, outline, StrokeKind::Inside);
-    for (x,y) in [(-48.0,-9.0),(48.0,10.0)] { p.circle_stroke(at(x,y),4.0*k,outline); }
-    for (x,y) in [(45.0,-10.0),(50.0,-10.0),(47.5,-12.5),(47.5,-7.5)] { p.circle_filled(at(x,y),1.5*k,accent); }
-    p.line_segment([at(-52.0,9.0),at(-44.0,9.0)],outline);
-    p.line_segment([at(-48.0,5.0),at(-48.0,13.0)],outline);
-    p.text(field.center_bottom()-vec2(0.0,3.0*k), Align2::CENTER_BOTTOM, label, w::font(12.0*k), Color32::WHITE);
-    true
 }
 
 #[cfg(test)]
@@ -844,8 +946,8 @@ fn progress_card(
             scale: 1.0,
             reduced_motion: false,
             focused_action: Some(popup.focus.current),
-            local_loading_ring: false,
-            controller_layout: None,
+            glyph_family: GlyphFamily::SteamDeck,
+            swap_face_ink: false,
         },
     )
 }
@@ -859,85 +961,57 @@ fn progress_card_scaled(
 ) -> Option<ProgressAction> {
     use egui::PointerButton::Primary;
 
-    let ProgressPresentation { scale: s, reduced_motion, focused_action, local_loading_ring, controller_layout } =
-        presentation;
     let steam_skin = crate::bigpicture::is_steam_skin_ctx(ctx);
-    let pal = steam_skin.then(SteamModalPalette::steam_deck);
-    let steam_t = steam_skin.then(|| steam_surface_theme(t));
-    let theme = steam_t.as_ref().unwrap_or(t);
-
     let preparing = matches!(popup.stage, Stage::Launching);
     let can_cancel = preparing && preparation == Preparation::Local;
     let focused = crate::bigpicture::handoff::focused(ctx);
+
+    if steam_skin {
+        return paint_steam_launch_stage(ctx, popup, can_cancel, focused, presentation);
+    }
+
+    let ProgressPresentation { scale: s, reduced_motion, focused_action, .. } = presentation;
     let mut action = None;
     let width = (ctx.content_rect().width() - 64.0).clamp(1.0, 480.0 * s);
     egui::Area::new(egui::Id::unique(("bp-launch-progress", popup.app_id)))
-        .anchor(if controller_layout.is_some() { Align2::CENTER_CENTER } else { Align2::CENTER_TOP },
-            if controller_layout.is_some() { egui::Vec2::ZERO } else { vec2(0.0, (56.0 * s).min(64.0)) })
+        .anchor(Align2::CENTER_TOP, vec2(0.0, (56.0 * s).min(64.0)))
         .order(egui::Order::Foreground)
         .default_size(vec2(width + 38.0, 128.0 * s))
         .fade_in(false)
         .movable(false)
         .show(ctx, |ui| {
-            let frame = if let Some(pal) = pal {
-                egui::Frame::new()
-                    .fill(pal.card_surface)
-                    .stroke(Stroke::new(1.0, pal.card_border))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same((16.0 * s).round().clamp(12.0, 24.0) as i8))
-            } else {
-                w::card(t).stroke(Stroke::new(1.0, t.border))
-            };
-            frame.show(ui, |ui| {
+            w::card(t).stroke(Stroke::new(1.0, t.border)).show(ui, |ui| {
                 ui.set_width(width);
-                ui.add(egui::Label::new(w::text_bold(&popup.name, (18.0 * s).max(16.0), theme.text)).truncate());
+                ui.add(egui::Label::new(w::text_bold(&popup.name, (18.0 * s).max(16.0), t.text)).truncate());
                 ui.add_space(6.0 * s);
-                // The launcher beneath the existing non-modal progress card can
-                // still be navigated. Confine black paint to this card; do not
-                // hide actionable controls under a full-screen foreground layer.
-                let layout_painted = controller_layout.is_some_and(|label|
-                    show_gap17_launch_layout(ui, theme, popup.app_id, label, s));
-                let loading_ring_painted = !layout_painted && local_loading_ring
-                    && show_local_loading_ring(ui, ctx.content_rect(), s);
-                if loading_ring_painted || layout_painted {
-                    ui.add_space(6.0 * s);
-                }
                 ui.horizontal_wrapped(|ui| {
                     if preparing {
                         if reduced_motion {
-                            ui.label(w::text(icons::CLOCK, (16.0 * s).max(15.0), theme.accent));
-                        } else if !loading_ring_painted {
-                            ui.add(egui::Spinner::new().size((20.0 * s).max(18.0)).color(theme.accent));
+                            ui.label(w::text(icons::CLOCK, (16.0 * s).max(15.0), t.accent));
+                        } else {
+                            ui.add(egui::Spinner::new().size((20.0 * s).max(18.0)).color(t.accent));
                         }
                     } else {
-                        ui.label(w::text(icons::CHECK, (16.0 * s).max(15.0), theme.play));
+                        ui.label(w::text(icons::CHECK, (16.0 * s).max(15.0), t.play));
                     }
                     if preparing && preparation == Preparation::Steam {
-                        ui.label(w::text(t!("Steam is starting the game. Closing this message won’t cancel the launch."), (14.5 * s).max(13.5), theme.text_dim));
+                        ui.label(w::text(t!("Steam is starting the game. Closing this message won’t cancel the launch."), (14.5 * s).max(13.5), t.text_dim));
                     } else if preparing {
-                        ui.label(w::text(t!("Preparing to launch…"), (14.5 * s).max(13.5), theme.text_dim));
+                        ui.label(w::text(t!("Preparing to launch…"), (14.5 * s).max(13.5), t.text_dim));
                     } else {
-                        ui.label(w::text(t!("Running"), (14.5 * s).max(13.5), theme.play));
+                        ui.label(w::text(t!("Running"), (14.5 * s).max(13.5), t.play));
                     }
                 });
                 ui.add_space(10.0 * s);
                 ui.horizontal_wrapped(|ui| {
                     let close_focused = focused && focused_action == Some(ProgressAction::Close);
-                    let close_resp = if let Some(pal) = pal {
-                        steam_pill_button(ui, &pal, t!("Close"), false, close_focused, focused, s)
-                    } else {
-                        popup_pill_button(ui, t, t!("Close"), false, close_focused, focused, s)
-                    };
+                    let close_resp = popup_pill_button(ui, t, t!("Close"), false, close_focused, focused, s);
                     if close_resp.clicked_by(Primary) {
                         action = Some(ProgressAction::Close);
                     }
                     if can_cancel {
                         let cancel_focused = focused && focused_action == Some(ProgressAction::Cancel);
-                        let cancel_resp = if let Some(pal) = pal {
-                            steam_pill_button(ui, &pal, t!("Cancel"), true, cancel_focused, focused, s)
-                        } else {
-                            popup_pill_button(ui, t, t!("Cancel"), true, cancel_focused, focused, s)
-                        };
+                        let cancel_resp = popup_pill_button(ui, t, t!("Cancel"), true, cancel_focused, focused, s);
                         if cancel_resp.clicked_by(Primary) {
                             action = Some(ProgressAction::Cancel);
                         }
@@ -1121,59 +1195,29 @@ mod tests {
         assert_eq!(gap17_layout_label(&C::Template(T::BuiltIn(B::Keyboard))), None);
     }
 
-    #[test]
-    fn loading_ring_centers_in_available_field_and_preserves_phase_zero() {
-        let screen = egui::Rect::from_min_size(egui::pos2(36.0, 20.0), vec2(820.0, 540.0));
-        let layout = LoadingRingLayout::fit(screen, screen).unwrap();
-        assert_eq!(layout.center, screen.center());
-        assert_eq!(layout.width(LoadingRingLayout::OUTER_RADIUS), 114.0);
-        assert_eq!(layout.width(LoadingRingLayout::INNER_RADIUS), 90.6);
-        let points = layout.arc(86.65, 233.10);
-        let start = points[0] - layout.center;
-        let end = *points.last().unwrap() - layout.center;
-        assert!((start.y.atan2(start.x).to_degrees() - 86.65).abs() < 0.01);
-        assert!((end.y.atan2(end.x).to_degrees().rem_euclid(360.0) - 319.75).abs() < 0.01);
-    }
-
-    #[test]
-    fn w42_loading_ring_stays_inside_a_narrow_field() {
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
-        let field = egui::Rect::from_min_size(egui::pos2(50.0, 50.0), vec2(240.0, 84.0));
-        let layout = LoadingRingLayout::fit(field, screen).unwrap();
-        let half_diameter = layout.width(LoadingRingLayout::OUTER_RADIUS + 3.2);
-        let bounds = egui::Rect::from_center_size(layout.center, vec2(2.0 * half_diameter, 2.0 * half_diameter));
-        assert!(field.contains_rect(bounds));
-        let empty = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(0.0, 0.0));
-        assert!(LoadingRingLayout::fit(empty, screen).is_none());
-        let partial = screen.translate(vec2(screen.width() * 0.9, 0.0));
-        let clipped = LoadingRingLayout::fit(partial, screen).unwrap();
-        assert_eq!(clipped.center, partial.intersect(screen).center());
-        let outside = screen.translate(vec2(screen.width() + 1.0, 0.0));
-        assert!(LoadingRingLayout::fit(outside, screen).is_none());
-    }
-
-    #[test]
-    fn w42_loading_ring_requires_matching_active_local_steam_skin_preparation() {
-        for (stage, expected_for_local) in [
-            (Stage::Launching, true),
-            (Stage::Running(2.0), false),
-            (Stage::Failed { message: "fixture".into(), preformatted: false }, false),
-        ] {
-            for prep in [Preparation::Pending, Preparation::Local, Preparation::Steam] {
-                for owns in [false, true] {
-                    for skin in [false, true] {
-                        assert_eq!(
-                            local_loading_ring_eligible(&stage, prep, owns, skin),
-                            expected_for_local && prep == Preparation::Local && owns && skin,
-                        );
-                    }
-                }
+    fn collect_shapes_and_texts(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> (Vec<egui::epaint::RectShape>, Vec<egui::epaint::CircleShape>, Vec<egui::epaint::PathShape>, Vec<String>) {
+        let mut rects = Vec::new();
+        let mut circles = Vec::new();
+        let mut paths = Vec::new();
+        let mut texts = Vec::new();
+        let mut stack: Vec<&egui::Shape> = shapes.iter().map(|c| &c.shape).collect();
+        while let Some(shape) = stack.pop() {
+            match shape {
+                egui::Shape::Rect(r) => rects.push(r.clone()),
+                egui::Shape::Circle(c) => circles.push(*c),
+                egui::Shape::Path(p) => paths.push(p.clone()),
+                egui::Shape::Text(t) => texts.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(v) => stack.extend(v.iter()),
+                _ => {}
             }
         }
+        (rects, circles, paths, texts)
     }
 
     #[test]
-    fn w42_loading_ring_is_drawn_by_the_existing_progress_card_without_stealing_focus() {
+    fn re8_steam_launch_stage_draws_fullscreen_0e141b_spinner_and_abort_footer_with_zero_triangle_a() {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
@@ -1185,42 +1229,295 @@ mod tests {
             use crate::bigpicture::steam_skin_switch::ActiveSkin;
             d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
         });
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1353.5, 761.5));
         let theme = ui::Theme::default();
-        let popup = LaunchPopup::new(42, "Fixture".into(), 1.0);
-        for loading in [false, true] {
-            let mut painted = false;
+        let popup = LaunchPopup::new(42, "TUNIC".into(), 1.0);
+        let menu_label = i18n::steam_loc_or("#ActionButtonLabelMenu", t!("Menu")).to_uppercase();
+        let abort_label = i18n::steam_loc_or("#Button_AbortGame", "Abort Game").to_uppercase();
+
+        for family in [
+            GlyphFamily::SteamDeck,
+            GlyphFamily::Xbox,
+            GlyphFamily::PlayStation,
+            GlyphFamily::Keyboard,
+        ] {
+            let mut last_out = None;
             for _ in 0..2 {
-                let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-                let mut out = ctx.run_ui(raw, |_| {
-                    assert_eq!(
-                        progress_card_scaled(
-                            &ctx,
-                            &theme,
-                            &popup,
-                            Preparation::Local,
-                            ProgressPresentation {
-                                scale: 1.0,
-                                reduced_motion: false,
-                                focused_action: Some(ProgressAction::Close),
-                                local_loading_ring: loading,
-                                controller_layout: None,
-                            },
-                        ),
-                        None,
-                    );
-                });
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |_| {
+                        assert_eq!(
+                            progress_card_scaled(
+                                &ctx,
+                                &theme,
+                                &popup,
+                                Preparation::Local,
+                                ProgressPresentation {
+                                    scale: 1.0,
+                                    reduced_motion: true,
+                                    focused_action: Some(ProgressAction::Close),
+                                    glyph_family: family,
+                                    swap_face_ink: false,
+                                },
+                            ),
+                            None,
+                        );
+                    },
+                );
                 assert_eq!(out.viewport_output.len(), 1);
                 assert!(out.viewport_output.contains_key(&egui::ViewportId::ROOT));
                 assert!(ctx.memory(|m| m.focused()).is_none());
-                // This CPU-only fixture inspects shapes; it has no texture backend.
                 out.textures_delta.clear();
-                painted |= out.shapes.iter().any(|s| {
-                    matches!(&s.shape, egui::Shape::Circle(c) if c.radius > 28.0 && c.stroke.color == Color32::WHITE)
-                });
+                last_out = Some(out);
             }
-            assert_eq!(painted, loading);
+            let out = last_out.unwrap();
+
+            let (rects, circles, paths, texts) = collect_shapes_and_texts(&out.shapes);
+            // Full-screen #0E141B stage covering entire viewport (hiding top bar).
+            assert!(
+                rects.iter().any(|r| r.fill == Color32::from_rgb(0x0e, 0x14, 0x1b)
+                    && (r.rect.width() - screen.width()).abs() < 1.0
+                    && (r.rect.height() - screen.height()).abs() < 1.0),
+                "expected full-screen #0E141B stage for {family:?}"
+            );
+            // ZERO floating 480px Aurora card surface and ZERO Aurora triangle-A polyline shapes.
+            assert!(
+                rects.iter().all(|r| r.fill != SteamModalPalette::steam_deck().card_surface),
+                "SteamGameMode launch must not paint floating #23262E card"
+            );
+            assert!(
+                paths.iter().all(|p| p.points.len() != 4
+                    || p.stroke.color != egui::epaint::ColorMode::Solid(Color32::WHITE)),
+                "SteamGameMode launch must not paint Aurora triangle-A polyline mark"
+            );
+            // Smooth SteamOS circular spinner ring track + leading cap present.
+            assert!(
+                circles.iter().any(|c| c.radius > 20.0 && c.stroke.width > 1.0),
+                "expected centered smooth SteamOS spinner ring track"
+            );
+            // Bottom .BasicFooter displays [Guide] Menu and [B] Abort Game (#Button_AbortGame),
+            // never floating Close / Cancel pill buttons.
+            assert!(
+                texts.iter().any(|s| s.eq_ignore_ascii_case(&menu_label) || s == &menu_label),
+                "expected Menu footer prompt ({menu_label}) in {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|s| s.eq_ignore_ascii_case(&abort_label) || s == &abort_label),
+                "expected #Button_AbortGame footer prompt ({abort_label}) in {texts:?}"
+            );
+            assert!(
+                texts.iter().all(|s| s != t!("Close") && s != t!("Cancel")),
+                "SteamGameMode launch must not draw legacy Close/Cancel pill labels: {texts:?}"
+            );
+            if family == GlyphFamily::Keyboard {
+                assert!(
+                    texts.iter().any(|s| s.eq_ignore_ascii_case("Home")),
+                    "keyboard footer must show Home cap: {texts:?}"
+                );
+                assert!(
+                    texts.iter().any(|s| s.eq_ignore_ascii_case("Esc")),
+                    "keyboard footer must show Esc cap: {texts:?}"
+                );
+                assert!(texts.iter().all(|s| s != "STEAM"), "keyboard footer must not hardcode STEAM pill");
+            }
         }
+
+        // Non-cancellable launch (Preparation::Steam) hides #Button_AbortGame.
+        let mut out_steam = None;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |_| {
+                    let _ = progress_card_scaled(
+                        &ctx,
+                        &theme,
+                        &popup,
+                        Preparation::Steam,
+                        ProgressPresentation {
+                            scale: 1.0,
+                            reduced_motion: true,
+                            focused_action: Some(ProgressAction::Close),
+                            glyph_family: GlyphFamily::SteamDeck,
+                            swap_face_ink: false,
+                        },
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out_steam = Some(out);
+        }
+        let (_, _, _, steam_texts) = collect_shapes_and_texts(&out_steam.unwrap().shapes);
+        assert!(
+            steam_texts.iter().all(|s| !s.eq_ignore_ascii_case(&abort_label)),
+            "non-cancellable launch must omit #Button_AbortGame: {steam_texts:?}"
+        );
+
+        // Stage::Running hides the spinner (`doneLoading = true`) while keeping dark stage.
+        let mut running_popup = LaunchPopup::new(42, "TUNIC".into(), 1.0);
+        running_popup.stage = Stage::Running(5.0);
+        let mut out_running = None;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |_| {
+                    let _ = progress_card_scaled(
+                        &ctx,
+                        &theme,
+                        &running_popup,
+                        Preparation::Local,
+                        ProgressPresentation {
+                            scale: 1.0,
+                            reduced_motion: true,
+                            focused_action: Some(ProgressAction::Close),
+                            glyph_family: GlyphFamily::SteamDeck,
+                            swap_face_ink: false,
+                        },
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out_running = Some(out);
+        }
+        let (_, running_circles, _, _) = collect_shapes_and_texts(&out_running.unwrap().shapes);
+        assert!(
+            running_circles.iter().all(|c| c.radius <= 20.0),
+            "Stage::Running must hide the centered launch spinner"
+        );
+    }
+
+    #[test]
+    fn re8_steam_launch_b_and_escape_cancel_local_launch_cleanly() {
+        let ctx = egui::Context::default();
+        // Gamepad B cancels when can_cancel == true, closes when false.
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
+            assert_eq!(handle_steam_launch_input(&ctx, true, true, Some((0, false, true))), Some(ProgressAction::Cancel));
+            assert_eq!(handle_steam_launch_input(&ctx, false, true, Some((0, false, true))), Some(ProgressAction::Close));
+            // Confirm (A) and directional inputs never accidentally cancel or dismiss.
+            assert_eq!(handle_steam_launch_input(&ctx, true, true, Some((1, true, false))), None);
+            assert_eq!(handle_steam_launch_input(&ctx, true, false, Some((0, false, true))), None);
+        });
+        out.textures_delta.clear();
+
+        // Keyboard Escape cancels local launch cleanly.
+        let esc_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(esc_input, |_| {
+            assert_eq!(handle_steam_launch_input(&ctx, true, true, Some((0, false, false))), Some(ProgressAction::Cancel));
+        });
+        out.textures_delta.clear();
+
+        // Keyboard Enter is consumed without triggering cancel/close.
+        let enter_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: Some(egui::Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(enter_input, |_| {
+            assert_eq!(handle_steam_launch_input(&ctx, true, true, Some((0, false, false))), None);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn re8_steam_failure_modal_uses_d01_backdrop_23262e_card_and_white_focus_button() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        let pal = SteamModalPalette::steam_deck();
+        let mut last_out = None;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |_| {
+                    let _ = show_steam_d01_failure_modal(
+                        &ctx,
+                        egui::Id::unique("re8-test-failure"),
+                        screen,
+                        480.0,
+                        1.0,
+                        &pal,
+                        |ui| {
+                            let _ = steam_pill_button(ui, &pal, t!("Close"), false, true, true, 1.0);
+                        },
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            last_out = Some(out);
+        }
+        let (rects, _, _, _) = collect_shapes_and_texts(&last_out.unwrap().shapes);
+        // D01 rgba(0,0,0,0.85) backdrop veil.
+        assert!(
+            rects.iter().any(|r| r.fill == Color32::from_black_alpha(217)
+                && (r.rect.width() - screen.width()).abs() < 1.0),
+            "expected D01 rgba(0,0,0,0.85) backdrop"
+        );
+        // Crisp #23262E card with 2px corners.
+        assert!(
+            rects.iter().any(|r| r.fill == Color32::from_rgb(0x23, 0x26, 0x2e)
+                && r.corner_radius == CornerRadius::same(2)),
+            "expected crisp #23262E D01 card with 2px corners"
+        );
+        // Focused button uses pure #FFFFFF fill and zero Aurora cyan ring.
+        assert!(
+            rects.iter().any(|r| r.fill == Color32::WHITE && r.corner_radius == CornerRadius::same(2)),
+            "expected SteamOS #FFFFFF focused button"
+        );
+        assert!(
+            rects.iter().all(|r| r.stroke.color != pal.accent_blue),
+            "SteamGameMode failure modal must emit zero blue/cyan focus ring"
+        );
+    }
+
+    #[test]
+    fn re8_aurora_default_launch_card_remains_intact() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        for font in [w::font_medium(14.0), w::font_bold(17.0)] {
+            fonts.families.insert(font.family, fallback.clone());
+        }
+        ctx.set_fonts(fonts);
+        ctx.data_mut(|d| {
+            use crate::bigpicture::steam_skin_switch::ActiveSkin;
+            d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::AuroraDefault);
+        });
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        let theme = ui::Theme::default();
+        let popup = LaunchPopup::new(42, "TUNIC".into(), 1.0);
+        let mut last_out = None;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |_| {
+                    assert_eq!(progress_card(&ctx, &theme, &popup, Preparation::Local), None);
+                },
+            );
+            out.textures_delta.clear();
+            last_out = Some(out);
+        }
+        let (rects, _, _, texts) = collect_shapes_and_texts(&last_out.unwrap().shapes);
+        // AuroraDefault keeps floating card (NOT full-screen #0E141B stage) and Close/Cancel pills.
+        assert!(
+            rects.iter().all(|r| r.fill != Color32::from_rgb(0x0e, 0x14, 0x1b)
+                || r.rect.width() < screen.width() - 10.0),
+            "AuroraDefault must keep its floating card instead of full-screen SteamOS stage"
+        );
+        assert!(texts.iter().any(|s| s == t!("Close")));
+        assert!(texts.iter().any(|s| s == t!("Cancel")));
+        assert!(texts.iter().any(|s| s == t!("Preparing to launch…")));
     }
 
     #[test]

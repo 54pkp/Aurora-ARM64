@@ -163,6 +163,17 @@ pub enum ImageState {
     Missing,
 }
 
+/// Resolution state of a cover artwork lookup across a fallback URL chain.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CoverStatus {
+    /// A decoded texture is ready and painted (or retained from a resident cover).
+    Ready,
+    /// At least one candidate URL (or upstream local lookup) is still pending/loading.
+    Loading,
+    /// All candidate URLs have permanently failed (e.g. HTTP 4xx, unsupported, or retries exhausted).
+    Missing,
+}
+
 /// Pixel sizes still pictures are decoded at (the app's sized image
 /// loader): a few steps, so a picture drawn at slightly different sizes
 /// shares one texture.
@@ -254,10 +265,24 @@ fn load_uri(ui: &Ui, url: &str, uri: &str, size: Vec2) -> (ImageState, Option<eg
     match result {
         Ok(TexturePoll::Ready { texture }) => (ImageState::Ready, Some(texture)),
         Ok(TexturePoll::Pending { .. }) => (ImageState::Loading, None),
-        // The picture doesn't exist (404 and friends): no point retrying,
-        // and a fallback image can load right away.
-        Err(egui::load::LoadError::Loading(e)) if e.starts_with("HTTP 4") => (ImageState::Missing, None),
-        Err(_) => {
+        // Permanent failures: HTTP 4xx, cache-only misses, offline preview blocks,
+        // or contexts/schemes with no supporting image loader will never succeed on retry.
+        Err(egui::load::LoadError::Loading(e))
+            if e.starts_with("HTTP 4")
+                || e == "Artwork not in local cache"
+                || e == "Remote images unavailable in offline preview" =>
+        {
+            (ImageState::Missing, None)
+        }
+        Err(
+            egui::load::LoadError::NoImageLoaders
+            | egui::load::LoadError::NotSupported
+            | egui::load::LoadError::FormatNotSupported { .. }
+            | egui::load::LoadError::NoMatchingBytesLoader
+            | egui::load::LoadError::NoMatchingImageLoader { .. }
+            | egui::load::LoadError::NoMatchingTextureLoader,
+        ) => (ImageState::Missing, None),
+        Err(egui::load::LoadError::Loading(_)) => {
             let now = ui.input(|i| i.time);
             let mut guard = lock_unpoisoned(&FAILED);
             let map = guard.get_or_insert_with(Default::default);
@@ -328,17 +353,76 @@ fn paint_cover_texture(ui: &Ui, rect: Rect, texture: egui::load::SizedTexture, r
     }
 }
 
+/// Resolve the first available cover texture using an invariant `request_size`
+/// for the `#sir-fit=` decode bucket (decoupled from any focus-zoom draw rect),
+/// distinguishing `CoverStatus::Loading` from permanent `CoverStatus::Missing`.
+pub fn cover_texture_first_with_uri(
+    ui: &Ui,
+    request_size: Vec2,
+    urls: &[&str],
+) -> (CoverStatus, Option<(egui::load::SizedTexture, String)>) {
+    let ppp = ui.ctx().pixels_per_point();
+    for url in urls {
+        if url.is_empty() {
+            continue;
+        }
+        let uri = sized_url(url, request_size * ppp, true);
+        let (state, texture) = load_uri(ui, url, &uri, request_size);
+        note_state(url, state);
+        match (state, texture) {
+            (_, Some(texture)) => return (CoverStatus::Ready, Some((texture, uri))),
+            (ImageState::Missing, _) => continue,
+            (ImageState::Loading, _) | (ImageState::Ready, None) => {
+                return (CoverStatus::Loading, None);
+            }
+        }
+    }
+    (CoverStatus::Missing, None)
+}
+
+/// Resolve the first available cover texture using an invariant `request_size`
+/// for its `#sir-fit=` texture URI bucket, distinguishing `CoverStatus::Loading`
+/// from permanent `CoverStatus::Missing`.
+pub fn cover_texture_first_for_size(
+    ui: &Ui,
+    request_size: Vec2,
+    urls: &[&str],
+) -> (CoverStatus, Option<egui::load::SizedTexture>) {
+    let (status, entry) = cover_texture_first_with_uri(ui, request_size, urls);
+    (status, entry.map(|(texture, _)| texture))
+}
+
+/// Paint an already-resolved cover texture center-cropped inside `rect`.
+pub fn paint_cover_texture_at(
+    ui: &Ui,
+    rect: Rect,
+    texture: egui::load::SizedTexture,
+    radius: CornerRadius,
+) {
+    paint_cover_texture(ui, rect, texture, radius);
+}
+
+/// Paint an already-resolved cover texture center-cropped inside `rect` with `tint`.
+pub fn paint_tinted_cover_texture_at(
+    ui: &Ui,
+    rect: Rect,
+    texture: egui::load::SizedTexture,
+    radius: CornerRadius,
+    tint: Color32,
+) {
+    if let Some(uv) = cover_texture_uv(rect, texture.size) {
+        egui::Image::from_texture(texture)
+            .uv(uv)
+            .corner_radius(radius)
+            .tint(tint)
+            .paint_at(ui, rect);
+    }
+}
+
 /// The first available cover uses the same ordinary decoded texture in
 /// either rendering mode. Do not start a fallback while its primary loads.
 pub fn cover_texture_first(ui: &Ui, rect: Rect, urls: &[&str]) -> Option<egui::load::SizedTexture> {
-    for url in urls {
-        match load(ui, url, rect.size(), true) {
-            (_, Some(texture)) => return Some(texture),
-            (ImageState::Missing, _) => continue,
-            _ => return None,
-        }
-    }
-    None
+    cover_texture_first_for_size(ui, rect.size(), urls).1
 }
 
 
@@ -348,9 +432,7 @@ pub fn paint_tinted_cover_first(
     ui: &Ui, rect: Rect, urls: &[&str], radius: CornerRadius, tint: Color32,
 ) -> bool {
     let Some(texture) = cover_texture_first(ui, rect, urls) else { return false };
-    if let Some(uv) = cover_texture_uv(rect, texture.size) {
-        egui::Image::from_texture(texture).uv(uv).corner_radius(radius).tint(tint).paint_at(ui, rect);
-    }
+    paint_tinted_cover_texture_at(ui, rect, texture, radius, tint);
     true
 }
 
@@ -407,20 +489,44 @@ fn cover_frost_taps_at_opacity(
     }))
 }
 
+/// Paint an already-resolved cover texture with a bounded 3x3 softening kernel.
+pub fn paint_soft_cover_texture_at(
+    ui: &Ui,
+    rect: Rect,
+    texture: egui::load::SizedTexture,
+    radius: CornerRadius,
+    spread: f32,
+    disabled_backdrop: bool,
+) {
+    let Some(uv) = cover_texture_uv(rect, texture.size) else { return };
+    let taps = if disabled_backdrop {
+        (!ui.is_enabled() && ui.is_visible())
+            .then(|| cover_frost_taps_at_opacity(uv, rect, spread, ui.opacity()))
+            .flatten()
+    } else {
+        (ui.opacity() >= 0.99)
+            .then(|| cover_frost_taps(uv, rect, spread))
+            .flatten()
+    };
+    if let Some(taps) = taps {
+        for (sample, alpha) in taps {
+            egui::Image::from_texture(texture.clone())
+                .uv(sample)
+                .corner_radius(radius)
+                .tint(Color32::from_white_alpha(alpha))
+                .paint_at(ui, rect);
+        }
+    } else {
+        paint_cover_texture(ui, rect, texture, radius);
+    }
+}
+
 /// Soften an already selected cover for an occluded backdrop with a bounded
 /// tap kernel. This uses the same sized URI and texture ID as normal art, and
 /// neither loads blur variants nor allocates another texture.
 pub fn paint_soft_cover_first(ui: &Ui, rect: Rect, urls: &[&str], radius: CornerRadius, spread: f32) -> bool {
     let Some(texture) = cover_texture_first(ui, rect, urls) else { return false };
-    let Some(uv) = cover_texture_uv(rect, texture.size) else { return true };
-    if let Some(taps) = cover_frost_taps(uv, rect, spread).filter(|_| ui.opacity() >= 0.99) {
-        for (sample, alpha) in taps {
-            egui::Image::from_texture(texture.clone()).uv(sample).corner_radius(radius)
-                .tint(Color32::from_white_alpha(alpha)).paint_at(ui, rect);
-        }
-    } else {
-        paint_cover_texture(ui, rect, texture, radius);
-    }
+    paint_soft_cover_texture_at(ui, rect, texture, radius, spread, false);
     true
 }
 
@@ -431,17 +537,7 @@ pub fn paint_soft_cover_first_on_disabled_backdrop(
     ui: &Ui, rect: Rect, urls: &[&str], radius: CornerRadius, spread: f32,
 ) -> bool {
     let Some(texture) = cover_texture_first(ui, rect, urls) else { return false };
-    let Some(uv) = cover_texture_uv(rect, texture.size) else { return true };
-    if !ui.is_enabled() && ui.is_visible()
-        && let Some(taps) = cover_frost_taps_at_opacity(uv, rect, spread, ui.opacity())
-    {
-        for (sample, alpha) in taps {
-            egui::Image::from_texture(texture.clone()).uv(sample).corner_radius(radius)
-                .tint(Color32::from_white_alpha(alpha)).paint_at(ui, rect);
-        }
-    } else {
-        paint_cover_texture(ui, rect, texture, radius);
-    }
+    paint_soft_cover_texture_at(ui, rect, texture, radius, spread, true);
     true
 }
 
@@ -492,6 +588,90 @@ mod cover_frost_tests {
         assert!((clamped[8].0.center().x - crop.center().x) <= 0.061);
         assert!(cover_frost_taps(crop, rect, f32::NAN).is_none());
         assert!(cover_frost_taps(crop, rect, 0.0).is_none());
+    }
+
+    #[test]
+    fn re8_cover_status_splits_loading_from_missing_and_keeps_invariant_sized_uri() {
+        use std::sync::{Arc, Mutex};
+        use egui::load::{SizeHint, SizedTexture, TextureLoader};
+
+        struct StatusLoader {
+            calls: Mutex<Vec<String>>,
+        }
+        impl TextureLoader for StatusLoader {
+            fn id(&self) -> &str { "re8-widgets-cover-status-test" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+                self.calls.lock().unwrap().push(uri.to_owned());
+                let base = parse_sized(uri).map_or(uri, |(u, ..)| u);
+                if base.ends_with("/ready.jpg") {
+                    Ok(TexturePoll::Ready {
+                        texture: SizedTexture::new(egui::TextureId::User(901), vec2(300.0, 450.0)),
+                    })
+                } else if base.ends_with("/pending.jpg") {
+                    Ok(TexturePoll::Pending { size: None })
+                } else if base.ends_with("/missing.jpg") {
+                    Err(LoadError::Loading("HTTP 404 Not Found".into()))
+                } else {
+                    Err(LoadError::NotSupported)
+                }
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+
+        let ctx = egui::Context::default();
+        let loader = Arc::new(StatusLoader { calls: Mutex::new(Vec::new()) });
+        ctx.add_texture_loader(loader.clone());
+
+        let ready = "https://cdn.example/re8/ready.jpg";
+        let pending = "https://cdn.example/re8/pending.jpg";
+        let missing = "https://cdn.example/re8/missing.jpg";
+        let unsupported = "https://cdn.example/re8/unsupported.jpg";
+        let base_size = vec2(281.0, 421.5);
+
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            // 1. Pending primary yields Loading (and does NOT probe fallback yet).
+            let (st, tex) = cover_texture_first_with_uri(ui, base_size, &[pending, ready]);
+            assert_eq!(st, CoverStatus::Loading);
+            assert!(tex.is_none());
+
+            // 2. Permanent 404 / NotSupported falls through to Loading or Ready or Missing.
+            let (st, tex) = cover_texture_first_with_uri(ui, base_size, &[missing, pending]);
+            assert_eq!(st, CoverStatus::Loading);
+            assert!(tex.is_none());
+
+            let (st, tex) = cover_texture_first_with_uri(ui, base_size, &[missing, unsupported]);
+            assert_eq!(st, CoverStatus::Missing);
+            assert!(tex.is_none());
+
+            let (st, tex) = cover_texture_first_with_uri(ui, base_size, &[]);
+            assert_eq!(st, CoverStatus::Missing);
+            assert!(tex.is_none());
+
+            // 3. Ready returns the exact invariant #sir-fit= URI for base_size even when painted
+            //    at a zoomed draw rect (310x465).
+            let (st1, entry1) = cover_texture_first_with_uri(ui, base_size, &[missing, ready]);
+            assert_eq!(st1, CoverStatus::Ready);
+            let (tex1, uri1) = entry1.expect("ready texture");
+            assert_eq!(parse_sized(&uri1), Some((ready, true, 384, 512)));
+            paint_cover_texture_at(
+                ui,
+                Rect::from_min_size(pos2(0.0, 0.0), vec2(310.0, 465.0)),
+                tex1,
+                CornerRadius::ZERO,
+            );
+        });
+        out.textures_delta.clear();
+
+        // A context with no loaders installed resolves immediately to Missing (never hangs in Loading).
+        let bare = egui::Context::default();
+        let mut bare_out = bare.run_ui(Default::default(), |ui| {
+            let (st, tex) = cover_texture_first_for_size(ui, base_size, &[ready]);
+            assert_eq!(st, CoverStatus::Missing);
+            assert!(tex.is_none());
+        });
+        bare_out.textures_delta.clear();
     }
 }
 

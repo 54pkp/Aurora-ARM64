@@ -661,51 +661,103 @@ fn read_selected_game_art(root: &Path, uri: &str, kind: CachedArtwork) -> Option
     valid_game_art_size(kind, w, h).then(|| Bytes::from(bytes))
 }
 
-/// Shared portrait-only order for Steam Home and Library: a verified local
-/// portrait first, then the language-aware CDN/sized-image cache. While a
-/// local lookup runs, keep the normal title placeholder rather than race it.
-pub(in super::super) fn portrait_urls(
-    ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId, rect: Rect,
-) -> Vec<String> {
-    card_art_urls(ui, art, app, rect, CachedArtwork::Portrait)
+/// Card artwork lookup result distinguishing an in-flight/throttled local disk
+/// probe (`pending = true`) from a completed probe so callers paint a clean dark
+/// matte (or retain a resident texture) during `Loading` instead of flashing
+/// white missing-title text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in super::super) struct CardArtLookup {
+    pub urls: Vec<String>,
+    pub pending: bool,
 }
 
-/// Featured landscape art: only the same game's validated header, local first.
-pub(in super::super) fn header_urls(
-    ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId, rect: Rect,
-) -> Vec<String> {
-    card_art_urls(ui, art, app, rect, CachedArtwork::Header)
-}
-
-fn card_art_urls(
-    ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId, rect: Rect, kind: CachedArtwork,
-) -> Vec<String> {
-    if app == 0 { return Vec::new(); }
-    let lang = steam_artwork_language();
-    // Choose the closer of the available 1× and 2× density tiers. In addition
-    // to DPR >= 1.5, select the 2× tier whenever the card's drawn pixel width
-    // exceeds the 1× natural width (460 px for Header, e.g. Odin 3 Home card 0
-    // at 682×319 px @ 1.42×; 300 px for Portrait) so live cards never upscale 1×
-    // art when a verified 2× asset is available.
-    let drawn_w_px = if rect.is_finite() && rect.is_positive() {
-        rect.width() * ui.pixels_per_point()
+fn card_prefer_2x(ui: &Ui, kind: CachedArtwork, base_rect: Rect) -> bool {
+    if matches!(kind, CachedArtwork::Hero) {
+        return false;
+    }
+    // Under SteamGameMode (or >= 1.25x DPR such as Odin 3 1080p 1.42x), lock
+    // `prefer_2x = true` consistently regardless of focus zoom so 281px -> 310px
+    // focus transitions never flip density tiers or trigger `Lookup::Pending`.
+    if super::super::super::paint::is_steam_skin_ctx(ui.ctx()) || ui.pixels_per_point() >= 1.25 {
+        return true;
+    }
+    let drawn_w_px = if base_rect.is_finite() && base_rect.is_positive() {
+        base_rect.width() * ui.pixels_per_point()
     } else {
         0.0
     };
-    let prefer_2x = ui.pixels_per_point() >= 1.5 || match kind {
+    match kind {
         CachedArtwork::Header => drawn_w_px > 460.0,
         CachedArtwork::Portrait => drawn_w_px > 300.0,
         CachedArtwork::Hero => false,
-    };
+    }
+}
+
+/// Shared portrait-only order for Steam Home and Library: a verified local
+/// portrait first, then the language-aware CDN/sized-image cache.
+pub(in super::super) fn portrait_art(
+    ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId, base_rect: Rect,
+) -> CardArtLookup {
+    card_art_lookup(ui, art, app, base_rect, CachedArtwork::Portrait, false)
+}
+
+/// Featured landscape art: only the same game's validated header, local first.
+pub(in super::super) fn header_art(
+    ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId, base_rect: Rect,
+) -> CardArtLookup {
+    card_art_lookup(ui, art, app, base_rect, CachedArtwork::Header, false)
+}
+
+/// Prefetch variant of [`portrait_art`] allowing offscreen adjacent carousel slots
+/// (`0..=4` / `focused ± 2`) to warm local disk probes and GPU textures in advance.
+pub(in super::super) fn prefetch_portrait_urls(
+    ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId, base_rect: Rect,
+) -> CardArtLookup {
+    card_art_lookup(ui, art, app, base_rect, CachedArtwork::Portrait, true)
+}
+
+/// Prefetch variant of [`header_art`] allowing offscreen adjacent carousel slots
+/// (`0..=4` / `focused ± 2`) to warm local disk probes and GPU textures in advance.
+pub(in super::super) fn prefetch_header_urls(
+    ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId, base_rect: Rect,
+) -> CardArtLookup {
+    card_art_lookup(ui, art, app, base_rect, CachedArtwork::Header, true)
+}
+
+/// Shared portrait-only URL list (backwards-compatible wrapper over [`portrait_art`]).
+pub(in super::super) fn portrait_urls(
+    ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId, rect: Rect,
+) -> Vec<String> {
+    portrait_art(ui, art, app, rect).urls
+}
+
+/// Featured landscape header URL list (backwards-compatible wrapper over [`header_art`]).
+pub(in super::super) fn header_urls(
+    ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId, rect: Rect,
+) -> Vec<String> {
+    header_art(ui, art, app, rect).urls
+}
+
+fn card_art_lookup(
+    ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId, rect: Rect,
+    kind: CachedArtwork, allow_offscreen: bool,
+) -> CardArtLookup {
+    if app == 0 {
+        return CardArtLookup { urls: Vec::new(), pending: false };
+    }
+    let lang = steam_artwork_language();
+    let prefer_2x = card_prefer_2x(ui, kind, rect);
     let remote = match kind {
         CachedArtwork::Header => model::art::header_for_locale(app, lang, prefer_2x),
         CachedArtwork::Portrait => model::art::capsule_for_locale(app, lang, prefer_2x),
-        CachedArtwork::Hero => return Vec::new(),
+        CachedArtwork::Hero => return CardArtLookup { urls: Vec::new(), pending: false },
     };
     let Some((root, runtime, account)) = art.filter(|(root, ..)| root.is_absolute()) else {
-        return vec![remote];
+        return CardArtLookup { urls: vec![remote], pending: false };
     };
-    if !rect.intersect(ui.clip_rect()).is_positive() { return Vec::new(); }
+    if !allow_offscreen && !rect.intersect(ui.clip_rect()).is_positive() {
+        return CardArtLookup { urls: Vec::new(), pending: true };
+    }
     // The production context has no general file URL loader. Admit only
     // same-app, same-slot bytes for both card shapes, not merely portraits.
     // A valid dimension header can still hide a corrupt image payload.
@@ -716,30 +768,34 @@ fn card_art_urls(
     type Entry = (Instant, Lookup);
     let key = Id::new(("steam-card-art", kind.slot(), root, account, app, lang, prefer_2x, &remote));
     let mut rejected = match ui.data(|d| d.get_temp::<Entry>(key)).filter(|(at, _)| at.elapsed() < Duration::from_secs(180)) {
-        Some((_, Lookup::Pending)) => return Vec::new(),
+        Some((_, Lookup::Pending)) => return CardArtLookup { urls: Vec::new(), pending: true },
         Some((_, Lookup::Checked(Some(local), mut rejected))) => {
             match egui::Image::new(local.as_str()).load_for_size(ui.ctx(), rect.size()) {
                 // A resident or decoding texture does not need another source
                 // read just because the compressed-source LRU evicted it.
-                Ok(_) => return vec![local, remote],
+                Ok(_) => return CardArtLookup { urls: vec![local, remote], pending: false },
                 Err(_) if loader.contains(&local) => rejected.push(local),
                 Err(_) => {} // Lost source, not a decoder failure. Re-admit it.
             }
             rejected
         }
-        Some((_, Lookup::Checked(None, _))) => return vec![remote],
+        Some((_, Lookup::Checked(None, _))) => {
+            return CardArtLookup { urls: vec![remote], pending: false };
+        }
         None => Vec::new(),
     };
     if rejected.len() >= MAX_FAILED_CARD_ART {
         ui.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Checked(None, rejected))));
-        return vec![remote];
+        return CardArtLookup { urls: vec![remote], pending: false };
     }
     let throttle = ui.data_mut(|d| {
         d.get_temp_mut_or_insert_with(Id::new(("steam-card-art-workers", kind.slot())), || {
             Arc::new(Semaphore::new(2))
         }).clone()
     });
-    let Ok(permit) = throttle.try_acquire_owned() else { return Vec::new() };
+    let Ok(permit) = throttle.try_acquire_owned() else {
+        return CardArtLookup { urls: Vec::new(), pending: true };
+    };
     ui.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Pending)));
     let root = root.to_owned();
     let ctx = ui.ctx().clone();
@@ -759,7 +815,7 @@ fn card_art_urls(
         drop(permit);
         ctx.request_repaint();
     });
-    Vec::new()
+    CardArtLookup { urls: Vec::new(), pending: true }
 }
 
 /// Only this game's Hero slot, never another game, a capsule, or account art.
@@ -821,31 +877,38 @@ pub(in super::super) fn hero_urls(
     Vec::new()
 }
 
-pub(super) fn album_cover(
+pub(super) fn album_cover_lookup(
     ui: &Ui,
     scene: Reference<'_>,
     id: model::AppId,
     rect: Rect,
-) -> Option<String> {
-    if !scene.grid.album
-        || !scene.steam_root.is_absolute()
-        || !rect.intersect(ui.clip_rect()).is_positive()
-    {
-        return None;
+) -> CardArtLookup {
+    if !scene.grid.album || !scene.steam_root.is_absolute() || id == 0 {
+        return CardArtLookup { urls: Vec::new(), pending: false };
+    }
+    if !rect.intersect(ui.clip_rect()).is_positive() {
+        return CardArtLookup { urls: Vec::new(), pending: true };
     }
     resolve_album_art(ui, (scene.steam_root, scene.runtime), id, scene.installed)
 }
 
-fn resolve_album_art(ui: &Ui, (root, runtime): ArtRoot<'_>, id: model::AppId, installs: &[model::InstalledGame]) -> Option<String> {
-    if !root.is_absolute() || id == 0 { return None; }
-    type Entry = (Instant, Option<String>);
+fn resolve_album_art(ui: &Ui, (root, runtime): ArtRoot<'_>, id: model::AppId, installs: &[model::InstalledGame]) -> CardArtLookup {
+    if !root.is_absolute() || id == 0 {
+        return CardArtLookup { urls: Vec::new(), pending: false };
+    }
+    #[derive(Clone)]
+    enum AlbumLookup { Pending, Checked(Option<String>) }
+    type Entry = (Instant, AlbumLookup);
     let lang = steam_artwork_language();
     let key = Id::new(("aurora-library-local-art", root, id, lang));
-    if let Some((_, url)) = ui
+    if let Some((_, state)) = ui
         .data(|d| d.get_temp::<Entry>(key))
         .filter(|(when, _)| when.elapsed() < Duration::from_secs(180))
     {
-        return url;
+        return match state {
+            AlbumLookup::Pending => CardArtLookup { urls: Vec::new(), pending: true },
+            AlbumLookup::Checked(url) => CardArtLookup { urls: url.into_iter().collect(), pending: false },
+        };
     }
     let throttle = ui.data_mut(|d| {
         d.get_temp_mut_or_insert_with(Id::new("w196-gap15-art-workers"), || {
@@ -853,8 +916,10 @@ fn resolve_album_art(ui: &Ui, (root, runtime): ArtRoot<'_>, id: model::AppId, in
         })
         .clone()
     });
-    let permit = throttle.try_acquire_owned().ok()?;
-    ui.data_mut(|d| d.insert_temp(key, (Instant::now(), None::<String>)));
+    let Ok(permit) = throttle.try_acquire_owned() else {
+        return CardArtLookup { urls: Vec::new(), pending: true };
+    };
+    ui.data_mut(|d| d.insert_temp(key, (Instant::now(), AlbumLookup::Pending)));
     let root = root.to_owned();
     let installs: Vec<_> = installs.iter().filter(|g| g.app_id == id).cloned().collect();
     let ctx = ui.ctx().clone();
@@ -862,11 +927,11 @@ fn resolve_album_art(ui: &Ui, (root, runtime): ArtRoot<'_>, id: model::AppId, in
         let url = album_file(&root, id, &installs)
             .or_else(|| game_cache_file(&root, id, true, lang))
             .or_else(|| game_cache_file(&root, id, false, lang));
-        ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), url)));
+        ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), AlbumLookup::Checked(url))));
         drop(permit);
         ctx.request_repaint();
     });
-    None
+    CardArtLookup { urls: Vec::new(), pending: true }
 }
 
 #[cfg(test)]
@@ -1927,5 +1992,118 @@ mod tests {
             p360_chain[0].ends_with("/p2/library_600x900_2x.jpg?t=92"),
             "360px portrait exceeds 300px 1x natural width and upgrades to 2x: {p360_chain:?}"
         );
+    }
+
+    #[test]
+    fn re8_steam_game_mode_locks_prefer_2x_across_281px_to_310px_focus_zoom() {
+        let app = 4_012_052_981;
+        let rows = [
+            model::art::CatalogPath {
+                language: String::new(),
+                path: "p1/library_600x900.jpg".into(),
+                double_density: false,
+                store_asset_mtime: Some(98),
+            },
+            model::art::CatalogPath {
+                language: String::new(),
+                path: "p2/library_600x900_2x.jpg".into(),
+                double_density: true,
+                store_asset_mtime: Some(98),
+            },
+        ];
+        model::art::replace_catalog(std::iter::once((app, rows.as_slice())), || "english");
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let resting = Rect::from_min_size(egui::pos2(60.0, 200.0), egui::vec2(281.0, 421.5));
+        let zoomed = Rect::from_min_size(egui::pos2(45.5, 178.25), egui::vec2(310.0, 465.0));
+
+        // 1. Under SteamGameMode at both 1.0 ppp (1920x1080 logical) and 1.42 ppp (Odin 3 1080p),
+        //    prefer_2x MUST stay locked to true across unfocused 281px -> focused 310px!
+        for ppp in [1.0_f32, 1.42] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    Id::unique("aurora_active_skin"),
+                    crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+                );
+            });
+            let mut unfocused_lookup = CardArtLookup::default();
+            let mut zoomed_lookup = CardArtLookup::default();
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    unfocused_lookup = portrait_art(ui, None, app, resting);
+                    zoomed_lookup = portrait_art(ui, None, app, zoomed);
+                },
+            );
+            out.textures_delta.clear();
+            assert!(!unfocused_lookup.pending && !zoomed_lookup.pending);
+            assert_eq!(unfocused_lookup.urls, zoomed_lookup.urls, "ppp={ppp} must keep identical URL across 281px->310px");
+            let chain = model::art::candidate_urls(&unfocused_lookup.urls[0]).unwrap();
+            assert!(
+                chain[0].ends_with("/p2/library_600x900_2x.jpg?t=98"),
+                "SteamGameMode must lock 2x tier even at 281px (ppp={ppp}): {chain:?}"
+            );
+        }
+
+        // 2. With a real local Steam root, focusing 281px -> 310px hits the EXACT SAME
+        //    checked cache entry with 0 re-probes (never re-entering Lookup::Pending).
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(format!("appcache/librarycache/{app}"));
+        std::fs::create_dir_all(dir.join("p2")).unwrap();
+        let file = dir.join("p2/library_600x900_2x.jpg");
+        image::RgbImage::new(60, 90).save_with_format(&file, image::ImageFormat::Png).unwrap();
+        let expected_local = file_url(file).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.42);
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::unique("aurora_active_skin"),
+                crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+        });
+        egui_extras::install_image_loaders(&ctx);
+
+        let mut saw_pending = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let settled = loop {
+            let mut res = CardArtLookup::default();
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(screen);
+                    res = portrait_art(ui, Some((tmp.path(), rt.handle(), 7)), app, resting);
+                },
+            );
+            out.textures_delta.clear();
+            if res.pending {
+                saw_pending = true;
+                assert!(res.urls.is_empty(), "Lookup::Pending must report empty urls + pending=true");
+            } else {
+                break res;
+            }
+            assert!(Instant::now() < deadline, "local 2x portrait lookup timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(saw_pending, "first cold frame must report pending=true while local worker scans");
+        assert_eq!(settled.urls.first(), Some(&expected_local));
+
+        // Immediately zoom 281px -> 310px on the next frame: MUST NOT re-enter Pending!
+        let mut zoomed_res = CardArtLookup::default();
+        let mut out2 = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                ui.set_clip_rect(screen);
+                zoomed_res = portrait_art(ui, Some((tmp.path(), rt.handle(), 7)), app, zoomed);
+            },
+        );
+        out2.textures_delta.clear();
+        assert!(!zoomed_res.pending, "281px -> 310px zoom must NEVER re-enter Lookup::Pending");
+        assert_eq!(zoomed_res.urls, settled.urls);
+
+        model::art::replace_catalog(std::iter::once((app, &[][..])), || "english");
     }
 }

@@ -5066,7 +5066,9 @@ fn is_steam_skin_ctx(ctx: &egui::Context) -> bool {
     ctx.data(|d| {
         d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(
             egui::Id::unique("aurora_active_skin"),
-        ) == Some(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode)
+        )
+        .unwrap_or(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode)
+        .is_steam_game_mode()
     })
 }
 
@@ -6333,16 +6335,9 @@ mod overlay_page_tests {
     fn sync_overlay_active_skin_propagates_to_independent_ctx() {
         use crate::bigpicture::steam_skin_switch::ActiveSkin;
         let session_ctx = egui::Context::default();
-        assert!(!is_steam_skin_ctx(&session_ctx));
-        assert!(!crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&session_ctx));
-
-        sync_overlay_active_skin_ctx(&session_ctx, true);
+        // Fresh independent context defaults to SteamGameMode (no frame-0 fallback).
         assert!(is_steam_skin_ctx(&session_ctx));
         assert!(crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&session_ctx));
-        assert_eq!(
-            session_ctx.data(|d| d.get_temp::<ActiveSkin>(egui::Id::unique("aurora_active_skin"))),
-            Some(ActiveSkin::SteamGameMode)
-        );
 
         sync_overlay_active_skin_ctx(&session_ctx, false);
         assert!(!is_steam_skin_ctx(&session_ctx));
@@ -6350,6 +6345,14 @@ mod overlay_page_tests {
         assert_eq!(
             session_ctx.data(|d| d.get_temp::<ActiveSkin>(egui::Id::unique("aurora_active_skin"))),
             Some(ActiveSkin::AuroraDefault)
+        );
+
+        sync_overlay_active_skin_ctx(&session_ctx, true);
+        assert!(is_steam_skin_ctx(&session_ctx));
+        assert!(crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&session_ctx));
+        assert_eq!(
+            session_ctx.data(|d| d.get_temp::<ActiveSkin>(egui::Id::unique("aurora_active_skin"))),
+            Some(ActiveSkin::SteamGameMode)
         );
     }
 

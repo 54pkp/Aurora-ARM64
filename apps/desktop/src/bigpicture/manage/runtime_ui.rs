@@ -74,6 +74,8 @@ pub(super) struct Panel {
     #[cfg(target_os = "linux")]
     tools_open: bool,
     #[cfg(target_os = "linux")]
+    show_all_tools: bool,
+    #[cfg(target_os = "linux")]
     tweaks: Option<(AppId, Instant, bool)>,
     #[cfg(target_os = "linux")]
     emulation_open: bool,
@@ -93,6 +95,7 @@ impl Panel {
             self.probed_at = None;
             self.snapshot = None;
             self.tools_open = false;
+            self.show_all_tools = false;
             self.tweaks = None;
             self.emulation_open = false;
         }
@@ -488,6 +491,58 @@ fn runtime_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, rect: Rect,
     }
 }
 
+/// Skin-scoped presentation plan for `GameManage -> Compatibility` (`RE-8` Part C).
+/// Under `SteamGameMode`, exposes strictly the official 2-row `Steam Play` section
+/// (`tb1d2.properties.compatibility.png`) with human-readable `display_name` and
+/// hides Aurora-specific diagnostic/preview/guest-layer cards. Under `AuroraDefault`,
+/// preserves all existing runtime inspection and opt-in sections 100%.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CompatDisplayPlan {
+    pub(super) section_heading: String,
+    pub(super) select_tool_label: String,
+    pub(super) selected_tool_display: String,
+    pub(super) show_all_label: String,
+    pub(super) show_aurora_diagnostics: bool,
+    pub(super) show_guest_steamclient_block: bool,
+    pub(super) show_wayland_driver_block: bool,
+    pub(super) show_device_options_block: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn compat_display_plan(steam_skin: bool, snap: &GameRuntimeSnapshot) -> CompatDisplayPlan {
+    let selected_tool_display = current_tool_summary(snap);
+    if steam_skin {
+        CompatDisplayPlan {
+            section_heading: i18n::steam_loc_or("#Settings_SteamPlay_SteamPlay", "Steam Play"),
+            select_tool_label: i18n::steam_loc_or(
+                "#AppProperties_Compat_SelectTool",
+                "Select compatibility tool",
+            ),
+            selected_tool_display,
+            show_all_label: i18n::steam_loc_or(
+                "#Settings_SteamPlay_ShowAll",
+                t!("Show all compatibility tools"),
+            ),
+            show_aurora_diagnostics: false,
+            show_guest_steamclient_block: false,
+            show_wayland_driver_block: false,
+            show_device_options_block: false,
+        }
+    } else {
+        CompatDisplayPlan {
+            section_heading: t!("Compatibility & Runtime").to_owned(),
+            select_tool_label: t!("Compatibility tool").to_owned(),
+            selected_tool_display,
+            show_all_label: t!("Show all compatibility tools").to_owned(),
+            show_aurora_diagnostics: true,
+            show_guest_steamclient_block: true,
+            show_wayland_driver_block: true,
+            show_device_options_block: true,
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show(
@@ -507,46 +562,156 @@ pub(super) fn show(
     let row_h = 58.0 * s;
     let row_step = 66.0 * s;
     let snap = bp.manage.runtime.ensure_snapshot(id, installed, owned).clone();
-
-    *y += 14.0 * s;
     let steam_skin = bp.is_steam_skin();
-    if steam_skin {
+    let plan = compat_display_plan(steam_skin, &snap);
+
+    if !plan.show_aurora_diagnostics {
+        // Official `SteamGameMode` `GameManage -> Compatibility` (`tb1d2.properties.compatibility.png`):
+        // strictly 2-row `Steam Play` section (when not already rendered by `game_menus.rs`).
+        // Never emit Aurora `Launch preview`, `Compatibility & Runtime` (`Detected binary` /
+        // `Active runtime`), or `AURORA_ARM_GUEST_STEAMCLIENT` diagnostic blocks under `SteamGameMode`.
+        if external_tool_picker {
+            return;
+        }
+        *y += 14.0 * s;
         crate::bigpicture::steam_ui::modals::zoo::paint_zoo_section_heading(
             ui.painter(),
             left,
             y,
             width,
-            t!("Compatibility & Runtime"),
+            &plan.section_heading,
             false,
             s,
         );
-    } else {
-        heading(ui, f, y, t!("Compatibility & Runtime"));
+        let tool_icon = if snap
+            .config
+            .compat_tool
+            .as_deref()
+            .is_some_and(|tool| tool.trim().eq_ignore_ascii_case(client::NATIVE))
+        {
+            icons::LINUX
+        } else {
+            icons::WINDOWS
+        };
+        let mut just_opened = false;
+        if runtime_row(
+            bp,
+            ui,
+            f,
+            Id::unique(("bp-manage-compat-tool", id)),
+            Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
+            tool_icon,
+            &plan.select_tool_label,
+            &plan.selected_tool_display,
+        )
+        .activated
+        {
+            bp.manage.runtime.tools_open = !bp.manage.runtime.tools_open;
+            just_opened = bp.manage.runtime.tools_open;
+        }
+        *y += row_step;
+
+        if bp.manage.runtime.tools_open {
+            let indent = 20.0 * s;
+            let sub_w = (width - indent).max(1.0);
+            let sub_h = 52.0 * s;
+            let sub_step = 58.0 * s;
+            let show_all = bp.manage.runtime.show_all_tools;
+            let choices: Vec<_> = tool_choices(
+                snap.has_native_build,
+                snap.has_windows_build,
+                snap.default_tool_display.as_deref(),
+                &snap.tools,
+            )
+            .into_iter()
+            .filter(|opt| {
+                show_all
+                    || opt.badge.is_empty()
+                    || choice_matches(snap.config.compat_tool.as_deref(), opt.value.as_deref())
+            })
+            .collect();
+            if just_opened
+                && let Some(index) = tool_entry_index(
+                    &choices,
+                    snap.config.compat_tool.as_deref(),
+                    snap.resolution.selected_tool_valid,
+                )
+            {
+                bp.focus.redirect_direction(Id::unique((
+                    "bp-manage-compat-choice",
+                    id,
+                    choices[index].value.as_deref(),
+                )));
+                ui.ctx().request_repaint();
+            }
+            for opt in choices {
+                let selected = choice_matches(snap.config.compat_tool.as_deref(), opt.value.as_deref());
+                let status = if selected { t!("Selected") } else { "" };
+                let icon = if selected { icons::CHECK } else { icons::GEAR };
+                if runtime_row(
+                    bp,
+                    ui,
+                    f,
+                    Id::unique(("bp-manage-compat-choice", id, opt.value.as_deref())),
+                    Rect::from_min_size(pos2(left + indent, *y), vec2(sub_w, sub_h)),
+                    icon,
+                    &opt.label,
+                    status,
+                )
+                .activated
+                    && !just_opened
+                    && !busy
+                    && !selected
+                {
+                    if let Err(err) = runtime_config::set_compat_tool(id, opt.value.clone()) {
+                        f.actions.push(extensions::Action::Toast(t!(
+                            "Compatibility tool could not be saved: {err}",
+                            err = err.to_string()
+                        )));
+                    }
+                    bp.compat_cache = None;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        bp.odin_display_cache = None;
+                        client::odin_display::forget_launch_preview(id, &installed.install_dir);
+                    }
+                    bp.manage.runtime.invalidate();
+                }
+                *y += sub_step;
+            }
+        }
+
+        let show_all_rect = Rect::from_min_size(pos2(left, *y), vec2(width, row_h));
+        if crate::bigpicture::steam_ui::modals::zoo::zoo_toggle_row(
+            ui,
+            &mut bp.focus,
+            Id::unique(("bp-manage-compat-show-all", id)),
+            show_all_rect,
+            ui.clip_rect().intersect(f.view),
+            &plan.show_all_label,
+            None,
+            bp.manage.runtime.show_all_tools,
+            false,
+            s,
+        )
+        .activated
+        {
+            bp.manage.runtime.show_all_tools = !bp.manage.runtime.show_all_tools;
+            ui.ctx().request_repaint();
+        }
+        *y += row_step;
+        return;
     }
 
-    // 1. Detected binary type + resolved effective runtime readout card.
-    let (text_primary, text_dim, text_warn, text_faint) = if steam_skin {
-        use crate::bigpicture::steam_skin::SpPalette;
-        (
-            SpPalette::HIGH_EMPHASIS,
-            SpPalette::GREYNEUTRAL_12,
-            SpPalette::AMBER,
-            SpPalette::GREYNEUTRAL_11,
-        )
-    } else {
-        (f.t.text, f.t.text_dim, f.t.away, f.t.text_faint)
-    };
+    *y += 14.0 * s;
+    heading(ui, f, y, &plan.section_heading);
+
+    // 1. Detected binary type + resolved effective runtime readout card (AuroraDefault only).
+    let (text_primary, text_dim, text_warn, text_faint) =
+        (f.t.text, f.t.text_dim, f.t.away, f.t.text_faint);
     let card_h = 84.0 * s;
     let card = Rect::from_min_size(pos2(left, *y), vec2(width, card_h));
-    if steam_skin {
-        crate::bigpicture::steam_ui::modals::zoo::paint_field_card(ui.painter(), card, false, s);
-        ui.painter().line_segment(
-            [pos2(card.left() + 14.0 * s, card.center().y), pos2(card.right() - 14.0 * s, card.center().y)],
-            egui::Stroke::new((1.0 * s).max(1.0), crate::bigpicture::steam_skin::SpPalette::FIELD_SEPARATOR),
-        );
-    } else {
-        ui.painter().rect_filled(card, paint::radius(10.0 * s), f.t.surface);
-    }
+    ui.painter().rect_filled(card, paint::radius(10.0 * s), f.t.surface);
     let inner_x = left + 18.0 * s;
     let right_x = card.right() - 18.0 * s;
     let label_w = (width * 0.36).max(160.0 * s);
@@ -741,7 +906,8 @@ pub(super) fn show(
         *y += step;
     }
 
-    // 3. Per-game opt-in toggle for Aurora's offline-verified 32/64-bit Steamworks guest layer.
+    // 3. Per-game opt-in toggle for Aurora's offline-verified 32/64-bit Steamworks guest layer (AuroraDefault only).
+    if plan.show_guest_steamclient_block {
     let opted_in = snap.config.arm_guest_steamclient;
     let guest_state = &snap.resolution.guest_steamclient;
     let guest_icon = if guest_state.is_blocked() {
@@ -753,31 +919,16 @@ pub(super) fn show(
     };
     let guest_status = guest_toggle_status(opted_in, guest_state);
     let guest_rect = Rect::from_min_size(pos2(left, *y), vec2(width, row_h));
-    let guest_hit = if steam_skin {
-        crate::bigpicture::steam_ui::modals::zoo::zoo_toggle_row(
-            ui,
-            &mut bp.focus,
-            Id::unique(("bp-manage-arm-guest-dll", id)),
-            guest_rect,
-            ui.clip_rect().intersect(f.view),
-            t!("Steamworks guest layer (ARM64 opt-in)"),
-            Some(guest_status),
-            opted_in && !guest_state.is_blocked(),
-            busy || !can_toggle_guest_layer(opted_in, guest_state),
-            s,
-        )
-    } else {
-        runtime_row(
-            bp,
-            ui,
-            f,
-            Id::unique(("bp-manage-arm-guest-dll", id)),
-            guest_rect,
-            guest_icon,
-            t!("Steamworks guest layer (ARM64 opt-in)"),
-            guest_status,
-        )
-    };
+    let guest_hit = runtime_row(
+        bp,
+        ui,
+        f,
+        Id::unique(("bp-manage-arm-guest-dll", id)),
+        guest_rect,
+        guest_icon,
+        t!("Steamworks guest layer (ARM64 opt-in)"),
+        guest_status,
+    );
     if guest_hit.activated
         && !busy
         && can_toggle_guest_layer(opted_in, guest_state)
@@ -820,8 +971,10 @@ pub(super) fn show(
     )
     .bottom()
         + 10.0 * s;
+    }
 
-    // 4. Per-game opt-in toggle for Proton's native Wayland driver (PROTON_ENABLE_WAYLAND=1).
+    // 4. Per-game opt-in toggle for Proton's native Wayland driver (PROTON_ENABLE_WAYLAND=1, AuroraDefault only).
+    if plan.show_wayland_driver_block {
     let wayland_opted_in = snap.config.prefer_wayland_proton;
     let wayland_state = snap.resolution.proton_wayland;
     let wayland_icon = match wayland_state {
@@ -831,31 +984,16 @@ pub(super) fn show(
     };
     let wayland_status = wayland_proton_status(wayland_opted_in, wayland_state);
     let wayland_rect = Rect::from_min_size(pos2(left, *y), vec2(width, row_h));
-    let wayland_hit = if steam_skin {
-        crate::bigpicture::steam_ui::modals::zoo::zoo_toggle_row(
-            ui,
-            &mut bp.focus,
-            Id::unique(("bp-manage-proton-wayland", id)),
-            wayland_rect,
-            ui.clip_rect().intersect(f.view),
-            t!("Proton Wayland driver (PROTON_ENABLE_WAYLAND)"),
-            Some(wayland_status),
-            wayland_opted_in,
-            busy || !can_toggle_wayland_proton(wayland_opted_in, wayland_state),
-            s,
-        )
-    } else {
-        runtime_row(
-            bp,
-            ui,
-            f,
-            Id::unique(("bp-manage-proton-wayland", id)),
-            wayland_rect,
-            wayland_icon,
-            t!("Proton Wayland driver (PROTON_ENABLE_WAYLAND)"),
-            wayland_status,
-        )
-    };
+    let wayland_hit = runtime_row(
+        bp,
+        ui,
+        f,
+        Id::unique(("bp-manage-proton-wayland", id)),
+        wayland_rect,
+        wayland_icon,
+        t!("Proton Wayland driver (PROTON_ENABLE_WAYLAND)"),
+        wayland_status,
+    );
     if wayland_hit.activated
         && !busy
         && can_toggle_wayland_proton(wayland_opted_in, wayland_state)
@@ -896,8 +1034,11 @@ pub(super) fn show(
     )
     .bottom()
         + 10.0 * s;
+    }
 
-    show_device_options(bp, ui, f, id, busy, y, left, width);
+    if plan.show_device_options_block {
+        show_device_options(bp, ui, f, id, busy, y, left, width);
+    }
 
     // 6. Link to Display & full Compatibility page (Wayland/Xwayland + review flow).
     if runtime_row(
@@ -1522,5 +1663,83 @@ mod tests {
         assert_eq!(native.face_layout, Some(device_emulation::FaceButtonLayout::Nintendo));
         assert_eq!(native.custom_env.get("FOO").map(String::as_str), Some("bar"));
         assert_eq!(device_emulation::persisted_policy_at(&store, 553420), native);
+    }
+
+    #[test]
+    fn re8_steam_skin_uses_display_name_and_hides_aurora_diagnostics_while_aurora_default_keeps_them() {
+        let tools = vec![
+            DiscoveredTool {
+                name: "proton-cachyos-11.0-arm64".into(),
+                display: "Proton 11.0 CachyOS (ARM64)".into(),
+                origin: CompatToolOrigin::CustomCompatTool,
+                arm64: true,
+            },
+            DiscoveredTool {
+                name: "GE-Proton11-7-aarch64".into(),
+                display: "GE-Proton11-7-aarch64".into(),
+                origin: CompatToolOrigin::WineCellar,
+                arm64: true,
+            },
+        ];
+        let snap = snapshot_with(
+            config_with_tool(Some("proton-cachyos-11.0-arm64")),
+            tools.clone(),
+            Some("Proton Stable"),
+            EffectiveRuntime::WindowsViaProton {
+                tool_name: "proton-cachyos-11.0-arm64".into(),
+                tool_display: "Proton 11.0 CachyOS (ARM64)".into(),
+                is_64bit: Some(true),
+            },
+            BinaryKind::WindowsX64ViaProtonFex,
+        );
+
+        // SteamGameMode: official 2-row Steam Play with display_name (never raw slug) and zero Aurora debug cards.
+        let steam_plan = compat_display_plan(true, &snap);
+        assert_eq!(steam_plan.section_heading, i18n::steam_loc_or("#Settings_SteamPlay_SteamPlay", "Steam Play"));
+        assert_eq!(
+            steam_plan.select_tool_label,
+            i18n::steam_loc_or("#AppProperties_Compat_SelectTool", "Select compatibility tool")
+        );
+        assert_eq!(
+            steam_plan.show_all_label,
+            i18n::steam_loc_or("#Settings_SteamPlay_ShowAll", t!("Show all compatibility tools"))
+        );
+        assert_eq!(steam_plan.selected_tool_display, "Proton 11.0 CachyOS (ARM64)");
+        assert!(!steam_plan.selected_tool_display.contains("proton-cachyos-11.0-arm64"));
+        assert!(!steam_plan.show_aurora_diagnostics);
+        assert!(!steam_plan.show_guest_steamclient_block);
+        assert!(!steam_plan.show_wayland_driver_block);
+        assert!(!steam_plan.show_device_options_block);
+
+        // AuroraDefault: preserves all diagnostic / AURORA_ARM_GUEST_STEAMCLIENT / Wayland / device sections.
+        let aurora_plan = compat_display_plan(false, &snap);
+        assert_eq!(aurora_plan.section_heading, t!("Compatibility & Runtime"));
+        assert_eq!(aurora_plan.selected_tool_display, "Proton 11.0 CachyOS (ARM64)");
+        assert!(aurora_plan.show_aurora_diagnostics);
+        assert!(aurora_plan.show_guest_steamclient_block);
+        assert!(aurora_plan.show_wayland_driver_block);
+        assert!(aurora_plan.show_device_options_block);
+
+        // Automatic & GE-Proton display resolution.
+        let auto_snap = snapshot_with(
+            config_with_tool(None),
+            tools.clone(),
+            Some("Proton Stable"),
+            EffectiveRuntime::NativeArm64,
+            BinaryKind::NativeArm64,
+        );
+        assert_eq!(compat_display_plan(true, &auto_snap).selected_tool_display, t!("Automatic"));
+        let ge_snap = snapshot_with(
+            config_with_tool(Some("GE-Proton11-7-aarch64")),
+            tools,
+            None,
+            EffectiveRuntime::WindowsViaProton {
+                tool_name: "GE-Proton11-7-aarch64".into(),
+                tool_display: "GE-Proton11-7-aarch64".into(),
+                is_64bit: Some(true),
+            },
+            BinaryKind::WindowsX64ViaProtonFex,
+        );
+        assert_eq!(compat_display_plan(true, &ge_snap).selected_tool_display, "GE-Proton11-7-aarch64");
     }
 }

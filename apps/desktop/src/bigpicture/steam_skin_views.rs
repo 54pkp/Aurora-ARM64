@@ -44,7 +44,7 @@ pub(crate) const STEAM_BUBBLE_OUTGOING: Color32 = Color32::from_rgb(0x1a, 0x4b, 
 /// Official SteamOS 1080p reference DPR (`1353.5 × 761.5 CSS → 1920 × 1080 px`).
 pub(crate) const STEAMOS_VIEWS_DPR: f32 = 1.42;
 
-/// Downloads 1:1 SteamOS CSS metrics (`tb1d1.library.downloads.layout.json`).
+/// Downloads 1:1 SteamOS CSS metrics (`tb1d1.library.downloads.layout.json`, `sp.js` mod 29558 & 11698).
 pub(crate) const DOWNLOADS_BANNER_HEIGHT_CSS: f32 = 240.0;
 pub(crate) const DOWNLOADS_MANAGE_PILL_X_CSS: f32 = 10.0;
 pub(crate) const DOWNLOADS_MANAGE_PILL_Y_CSS: f32 = 206.5;
@@ -55,6 +55,9 @@ pub(crate) const DOWNLOADS_ROW_HEIGHT_CSS: f32 = 83.0;
 pub(crate) const DOWNLOADS_ART_WIDTH_CSS: f32 = 136.0;
 pub(crate) const DOWNLOADS_ART_HEIGHT_CSS: f32 = 63.5;
 pub(crate) const DOWNLOADS_ACTION_BTN_CSS: f32 = 36.0;
+pub(crate) const DOWNLOADS_GRAPH_SAMPLES: usize = 120;
+pub(crate) const DOWNLOADS_ACTIVE_LEFT_RATIO: f32 = 0.55;
+pub(crate) const DOWNLOADS_FOCUS_ROW_BG: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
 pub(crate) const DOWNLOADS_SECTION_RULE_COLOR: Color32 =
     Color32::from_rgba_unmultiplied_const(103, 112, 123, 77);
 
@@ -234,22 +237,6 @@ pub(crate) fn format_throughput_bps(bytes_per_sec: f64) -> String {
     }
 }
 
-pub(crate) fn format_bytes(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = 1024.0 * 1024.0;
-    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= GB {
-        format!("{:.2} GB", b / GB)
-    } else if b >= MB {
-        format!("{:.1} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.0} KB", b / KB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn paint_focus_glow_ring(p: &Painter, rect: Rect, rounding: f32, scale: f32) {
     if !rect_is_finite(rect) || !rect.is_positive() {
@@ -278,16 +265,8 @@ fn paint_sharp_focus_frame(p: &Painter, rect: Rect, scale: f32) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Downloads Page
+// 1. Downloads Page (`sp.js` mod 29558 + mod 11698 unified 240 CSS TopSection)
 // ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct ThroughputStats {
-    pub current_net_bps: f64,
-    pub peak_net_bps: f64,
-    pub total_bytes: u64,
-    pub current_disk_bps: f64,
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NormalizedThroughput {
@@ -370,25 +349,31 @@ pub(crate) fn normalize_throughput(net_bps: &[f64], disk_bps: &[f64]) -> Normali
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum DownloadQueueBucket {
-    UpNext,
-    Scheduled,
-    Completed,
+/// Official `sp.js:14058550` section visibility predicate:
+/// Section 0 (`即将进行` / Up Next) is ALWAYS visible; `已安排`, `未安排`, and
+/// `已完成` are hidden (`display: none`) whenever `row_count == 0`.
+#[inline]
+pub(crate) fn download_section_visible(section_index: usize, row_count: usize) -> bool {
+    section_index == 0 || row_count > 0
 }
 
-impl DownloadQueueBucket {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::UpNext => i18n::t!("Up next"),
-            Self::Scheduled => i18n::t!("Scheduled"),
-            Self::Completed => i18n::t!("Completed"),
-        }
-    }
+/// Official `sp.js:14060070` `RemoteClientManagementRow` & footer `Y 更改设备`
+/// visibility predicate: strictly hidden when `remote_clients == 0`.
+#[inline]
+pub(crate) fn show_remote_client_management(remote_clients: usize) -> bool {
+    remote_clients > 0
+}
+
+/// Official `tb1d1.library.downloads.layout.json` section count format with
+/// inner spaces: `( 0 )`, `( 3 )`.
+#[inline]
+pub(crate) fn format_download_section_count(count: usize) -> String {
+    format!("( {count} )")
 }
 
 /// Join non-empty download metadata segments with `"  ·  "` so an empty size or
 /// ETA never leaves a dangling separator.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) fn format_download_meta(parts: &[&str]) -> String {
     let mut out = String::new();
     for part in parts {
@@ -404,46 +389,788 @@ pub(crate) fn format_download_meta(parts: &[&str]) -> String {
     out
 }
 
+/// Vector SVG icons matching `sp.js` `mod 69385` (`viewBox="0 0 36 36"`).
+/// Zero font-glyph substitutes (`⬇`, `ⓘ`, `▶`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DownloadActionIcon {
+    /// `S.Download` (`$e` in `sp.js`): downward arrow into bottom tray.
+    DownloadTray,
+    /// `S.Pause` (`$t` in `sp.js`): two rounded vertical bars.
+    Pause,
+    /// `S.Play` (`ce` in `sp.js`): solid right-pointing play triangle.
+    Play,
+    /// `S.Reload` (`et` in `sp.js`): circular retry arrow.
+    Reload,
+}
+
+/// Paint official `S.BarGraph` (`gt` in `sp.js` `mod 69385`, `viewBox="0 0 36 36"`):
+/// three vertical bars at `x = 6..10 (18..34)`, `16..20 (4..34)`, `26..30 (12..34)`.
+pub(crate) fn paint_bar_graph_icon(p: &Painter, rect: Rect, color: Color32) {
+    if !rect_is_finite(rect) || !rect.is_positive() {
+        return;
+    }
+    let sx = rect.width() / 36.0;
+    let sy = rect.height() / 36.0;
+    let bar = |x: f32, y: f32, w: f32, h: f32| {
+        Rect::from_min_size(
+            pos2(rect.left() + x * sx, rect.top() + y * sy),
+            vec2((w * sx).max(1.0), (h * sy).max(1.0)),
+        )
+    };
+    p.rect_filled(bar(6.0, 18.0, 4.0, 16.0), CornerRadius::ZERO, color);
+    p.rect_filled(bar(16.0, 4.0, 4.0, 30.0), CornerRadius::ZERO, color);
+    p.rect_filled(bar(26.0, 12.0, 4.0, 22.0), CornerRadius::ZERO, color);
+}
+
+/// Paint official `sp.js` `mod 69385` vector SVG icons inside `rect` (`viewBox="0 0 36 36"`).
+pub(crate) fn paint_download_action_icon(
+    p: &Painter,
+    rect: Rect,
+    icon: DownloadActionIcon,
+    color: Color32,
+) {
+    if !rect_is_finite(rect) || !rect.is_positive() {
+        return;
+    }
+    let sx = rect.width() / 36.0;
+    let sy = rect.height() / 36.0;
+    let pt = |x: f32, y: f32| pos2(rect.left() + x * sx, rect.top() + y * sy);
+    let r = |x: f32, y: f32, w: f32, h: f32| {
+        Rect::from_min_size(pt(x, y), vec2((w * sx).max(1.0), (h * sy).max(1.0)))
+    };
+
+    match icon {
+        DownloadActionIcon::DownloadTray => {
+            // Tray base (`M29 23V27H7V23H2V32H34V23H29Z`) built from 3 crisp convex rects.
+            p.rect_filled(r(2.0, 23.0, 5.0, 9.0), CornerRadius::ZERO, color);
+            p.rect_filled(r(29.0, 23.0, 5.0, 9.0), CornerRadius::ZERO, color);
+            p.rect_filled(r(2.0, 27.0, 32.0, 5.0), CornerRadius::ZERO, color);
+            // Arrow shaft (`x=16..20, y=2..17`) + chevron wings (`M20 14.17 L24.59 9.59 L27.41 12.41 L18 21.83 L8.59 12.41 L11.41 9.59 L16 14.17`).
+            p.rect_filled(r(16.0, 2.0, 4.0, 15.0), CornerRadius::ZERO, color);
+            p.add(Shape::convex_polygon(
+                vec![pt(8.59, 12.41), pt(11.41, 9.59), pt(18.0, 16.17), pt(18.0, 21.83)],
+                color,
+                Stroke::NONE,
+            ));
+            p.add(Shape::convex_polygon(
+                vec![pt(18.0, 16.17), pt(24.59, 9.59), pt(27.41, 12.41), pt(18.0, 21.83)],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        DownloadActionIcon::Pause => {
+            let rad = paint::radius((1.0 * sx.min(sy)).max(0.5));
+            p.rect_filled(r(6.5, 4.5, 8.0, 27.0), rad, color);
+            p.rect_filled(r(21.5, 4.5, 8.0, 27.0), rad, color);
+        }
+        DownloadActionIcon::Play => {
+            p.add(Shape::convex_polygon(
+                vec![pt(6.5, 4.73), pt(30.5, 18.0), pt(6.5, 31.27)],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        DownloadActionIcon::Reload => {
+            // Circular arc centered at (18, 18), radius 12, sweeping ~270 deg + upper-left arrowhead.
+            let steps = 20usize;
+            let start_deg = 135.0_f32;
+            let end_deg = -140.0_f32;
+            let mut pts = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let rad = (start_deg + (end_deg - start_deg) * t).to_radians();
+                pts.push(pt(18.0 + 12.0 * rad.cos(), 18.0 + 12.0 * rad.sin()));
+            }
+            let stroke_w = (4.0 * sx.min(sy)).max(1.5);
+            p.add(Shape::line(pts, Stroke::new(stroke_w, color)));
+            // Arrowhead at top-left (`M15 18 H2 V5`) matching `et` in `sp.js`.
+            p.add(Shape::convex_polygon(
+                vec![pt(3.0, 5.0), pt(15.0, 17.0), pt(3.0, 17.0)],
+                color,
+                Stroke::NONE,
+            ));
+        }
+    }
+}
+
+/// Paint the official `TopSection` bottom hairline and `0px 4px 8px rgba(0, 0, 0, 0.5)` drop shadow.
+pub(crate) fn paint_downloads_top_section_shadow(p: &Painter, top_rect: Rect, scale: f32) {
+    if !rect_is_finite(top_rect) || !top_rect.is_positive() {
+        return;
+    }
+    let s = clamp_scale(scale);
+    let y0 = top_rect.bottom();
+    let y_mid = y0 + 4.0 * s;
+    let y1 = y0 + 12.0 * s;
+    let left = top_rect.left();
+    let right = top_rect.right();
+
+    let mut mesh = egui::Mesh::default();
+    let c0 = Color32::from_black_alpha(128);
+    let c_mid = Color32::from_black_alpha(52);
+    let c1 = Color32::TRANSPARENT;
+    for (pos, col) in [
+        (pos2(left, y0), c0),
+        (pos2(right, y0), c0),
+        (pos2(left, y_mid), c_mid),
+        (pos2(right, y_mid), c_mid),
+        (pos2(left, y1), c1),
+        (pos2(right, y1), c1),
+    ] {
+        mesh.colored_vertex(pos, col);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    mesh.add_triangle(2, 3, 4);
+    mesh.add_triangle(3, 5, 4);
+    p.add(Shape::mesh(mesh));
+}
+
+/// Paint the official Idle `TopSection` (`HeroAndLogo.Empty`, `sp.js:14025829` & `css/sp.css @1869079`):
+/// half-width (`width: 50%`) left-origin royal-blue radial glow (`linear-gradient(to right, #0056d6 0%, #1a9fff 100%)`
+/// @ `0.30` alpha, `radial-gradient(circle at 0%, #0e141b 30%, transparent 90%)`) over `#0E141B`
+/// + bottom `0px 4px 8px rgba(0,0,0,0.5)` drop shadow.
+pub(crate) fn paint_downloads_idle_top_section(p: &Painter, top_rect: Rect, scale: f32) {
+    if !rect_is_finite(top_rect) || !top_rect.is_positive() {
+        return;
+    }
+    p.rect_filled(top_rect, CornerRadius::ZERO, STEAM_BG_DEEP);
+
+    // Exact `css/sp.css @1869079`: `width: 50%`, `opacity: .3`,
+    // `-webkit-mask-image: radial-gradient(circle at 0%, #0e141b 30%, rgba(14, 20, 27, 0) 90%)`.
+    let glow_w = (top_rect.width() * 0.50).max(1.0);
+    let h = top_rect.height();
+    let cols = 20usize;
+    let rows = 8usize;
+    let origin = pos2(top_rect.left(), top_rect.center().y);
+    let radius = glow_w.hypot(h * 0.5).max(1.0);
+    let mut mesh = egui::Mesh::default();
+    for iy in 0..=rows {
+        let ty = iy as f32 / rows as f32;
+        let py = top_rect.top() + h * ty;
+        for ix in 0..=cols {
+            let tx = ix as f32 / cols as f32;
+            let px = top_rect.left() + glow_w * tx;
+            let dist = pos2(px, py).distance(origin);
+            let u = (dist / radius).clamp(0.0, 1.0);
+            let falloff = if u <= 0.30 {
+                1.0
+            } else if u >= 0.90 {
+                0.0
+            } else {
+                (0.90 - u) / 0.60
+            };
+            let r = (0.0 + 26.0 * tx).round() as u8;
+            let g = (86.0 + (159.0 - 86.0) * tx).round() as u8;
+            let b = (214.0 + (255.0 - 214.0) * tx).round() as u8;
+            let a = (0.30 * falloff * 255.0).round().clamp(0.0, 255.0) as u8;
+            mesh.colored_vertex(pos2(px, py), Color32::from_rgba_unmultiplied(r, g, b, a));
+        }
+    }
+    let stride = (cols + 1) as u32;
+    for iy in 0..rows as u32 {
+        for ix in 0..cols as u32 {
+            let i0 = iy * stride + ix;
+            let i1 = i0 + 1;
+            let i2 = i0 + stride;
+            let i3 = i2 + 1;
+            mesh.add_triangle(i0, i1, i2);
+            mesh.add_triangle(i1, i3, i2);
+        }
+    }
+    p.with_clip_rect(top_rect.intersect(p.clip_rect()))
+        .add(Shape::mesh(mesh));
+
+    paint_downloads_top_section_shadow(p, top_rect, scale);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ActiveProgressBarRects {
+    pub label_row: Rect,
+    pub bar_rect: Rect,
+}
+
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ActiveDownloadView {
-    pub title: String,
-    pub subtitle: String,
-    pub progress: f32,
+pub(crate) struct ActiveTopSectionLayout {
+    pub top_rect: Rect,
+    /// Left 55% (`HeroAndLogo` + `DownloadGraphWrapper`).
+    pub left_rect: Rect,
+    /// Logo container inside left 55% (`left: 20 CSS, max-w: 530 CSS, height: 80%`).
+    pub logo_rect: Rect,
+    /// Lower 60% graph region inside left 55% (`margin-left: 100 CSS`).
+    pub graph_rect: Rect,
+    /// Right 45% (`ActiveItemRightColumn`, `y = 40..240 CSS`).
+    pub right_rect: Rect,
+    /// Strictly 3 legend stats (`Network`, `Peak`, `Disk Usage`).
+    pub stat_cells: [Rect; 3],
+    pub throttle_rect: Option<Rect>,
+    pub net_bar: Option<ActiveProgressBarRects>,
+    pub disk_bar: Option<ActiveProgressBarRects>,
+    pub fallback_status_rect: Rect,
+    pub bottom_row: Rect,
+    pub eta_rect: Rect,
+    /// Single `36×36 CSS` SVG icon button (`⏸` Pause / `▶` Resume).
+    pub action_btn: Rect,
+}
+
+/// Compute unified `240 CSS px` `TopSection` `55% : 45%` layout matching `sp.js`
+/// `DownloadSectionActiveItem` (`mod 29558` + `mod 11698`) and `sp.css` `.BasicUI`.
+pub(crate) fn layout_downloads_active_top_section(
+    top_rect: Rect,
+    has_net_bar: bool,
+    has_disk_bar: bool,
+    has_throttle: bool,
+    has_action_btn: bool,
+    scale: f32,
+) -> ActiveTopSectionLayout {
+    let s = clamp_scale(scale);
+    let top_rect = safe_rect(top_rect.min, top_rect.size());
+    let left_w = top_rect.width() * DOWNLOADS_ACTIVE_LEFT_RATIO;
+    let right_w = (top_rect.width() - left_w).max(0.0);
+    let left_rect = safe_rect(top_rect.min, vec2(left_w, top_rect.height()));
+
+    let logo_left = left_rect.left() + (20.0 * s).min(left_rect.width() * 0.15);
+    let logo_w = (left_rect.width() * 0.50)
+        .min(530.0 * s)
+        .min((left_rect.right() - logo_left).max(0.0));
+    let logo_h = left_rect.height() * 0.80;
+    let logo_rect = safe_rect(
+        pos2(logo_left, left_rect.center().y - logo_h * 0.5),
+        vec2(logo_w, logo_h),
+    );
+
+    let graph_margin_left = (100.0 * s).min(left_rect.width());
+    let graph_h = left_rect.height() * 0.60;
+    let graph_rect = safe_rect(
+        pos2(left_rect.left() + graph_margin_left, left_rect.bottom() - graph_h),
+        vec2((left_rect.width() - graph_margin_left).max(0.0), graph_h),
+    );
+
+    // `.BasicUI .ActiveItemRightColumn { margin-top: 40px; height: calc(100% - 40px); padding: 20px 12px 12px 12px; gap: 5px }`
+    let header_clear = (40.0 * s).min(top_rect.height() * 0.35);
+    let right_rect = safe_rect(
+        pos2(left_rect.right(), top_rect.top() + header_clear),
+        vec2(right_w, (top_rect.height() - header_clear).max(0.0)),
+    );
+    let pad_l = (12.0 * s).min(right_rect.width() * 0.12);
+    let pad_r = pad_l;
+    let pad_t = (20.0 * s).min(right_rect.height() * 0.16);
+    let pad_b = (12.0 * s).min(right_rect.height() * 0.12);
+    let inner = safe_rect(
+        pos2(right_rect.left() + pad_l, right_rect.top() + pad_t),
+        vec2(
+            (right_rect.width() - pad_l - pad_r).max(0.0),
+            (right_rect.height() - pad_t - pad_b).max(0.0),
+        ),
+    );
+
+    // 1. DownloadGraphStats (strictly 3 columns, gap = 10 CSS).
+    let stats_h = (34.0 * s).min(inner.height() * 0.30);
+    let col_gap = (10.0 * s).min(inner.width() * 0.06);
+    let cell_w = ((inner.width() - 2.0 * col_gap) / 3.0).max(0.0);
+    let mut stat_cells = [Rect::NOTHING; 3];
+    for (i, cell) in stat_cells.iter_mut().enumerate() {
+        *cell = safe_rect(
+            pos2(inner.left() + i as f32 * (cell_w + col_gap), inner.top()),
+            vec2(cell_w, stats_h),
+        );
+    }
+
+    let mut band_top = (inner.top() + stats_h + (5.0 * s).min(inner.height() * 0.05)).min(inner.bottom());
+
+    // 2. Optional throttle / notice row.
+    let throttle_rect = if has_throttle && inner.bottom() - band_top > 18.0 * s {
+        let th = (15.0 * s).min((inner.bottom() - band_top) * 0.25);
+        let r = safe_rect(pos2(inner.left(), band_top), vec2(inner.width(), th));
+        band_top = (r.bottom() + 4.0 * s).min(inner.bottom());
+        Some(r)
+    } else {
+        None
+    };
+
+    // 3. Bottom row (`h = 36 CSS`, left `#Downloads_Time_Remaining` + right single `36×36 CSS` SVG icon button).
+    let btn_size = (DOWNLOADS_ACTION_BTN_CSS * s)
+        .min(inner.height() * 0.36)
+        .min(inner.width() * 0.25);
+    let bottom_h = btn_size;
+    let bottom_row = safe_rect(
+        pos2(inner.left(), (inner.bottom() - bottom_h).max(band_top)),
+        vec2(inner.width(), bottom_h),
+    );
+    let action_btn = if has_action_btn && btn_size > 1.0 {
+        safe_rect(
+            pos2((bottom_row.right() - btn_size).max(bottom_row.left()), bottom_row.top()),
+            vec2(btn_size, btn_size),
+        )
+    } else {
+        Rect::ZERO
+    };
+    let eta_right = if has_action_btn && action_btn.is_positive() {
+        (action_btn.left() - (10.0 * s).min(inner.width() * 0.05)).max(bottom_row.left())
+    } else {
+        bottom_row.right()
+    };
+    let eta_rect = safe_rect(
+        bottom_row.min,
+        vec2((eta_right - bottom_row.left()).max(0.0), bottom_row.height()),
+    );
+
+    // 4. Dual stacked ProgressBars centered vertically between stats/throttle and bottom row (`gap = 10 CSS`).
+    let mid_bottom = (bottom_row.top() - (6.0 * s).min(inner.height() * 0.05)).max(band_top);
+    let mid_h = (mid_bottom - band_top).max(0.0);
+    let bar_gap = (10.0 * s).min(mid_h * 0.20);
+    let label_h = (16.0 * s).min(mid_h * 0.45);
+    let track_gap = (4.0 * s).min(mid_h * 0.12);
+    let track_h = (4.0 * s).max(2.0).min(mid_h * 0.20);
+    let single_block_h = label_h + track_gap + track_h;
+    let count = usize::from(has_net_bar) + usize::from(has_disk_bar);
+    let total_bars_h = if count == 0 {
+        0.0
+    } else {
+        single_block_h * count as f32 + bar_gap * (count - 1) as f32
+    };
+    let mut cur_y = band_top + ((mid_h - total_bars_h) * 0.5).max(0.0);
+    let mut make_block = || {
+        let lbl = safe_rect(pos2(inner.left(), cur_y), vec2(inner.width(), label_h));
+        let bar = safe_rect(pos2(inner.left(), (lbl.bottom() + track_gap).min(mid_bottom)), vec2(inner.width(), track_h));
+        cur_y = (bar.bottom() + bar_gap).min(mid_bottom);
+        ActiveProgressBarRects { label_row: lbl, bar_rect: bar }
+    };
+    let net_bar = has_net_bar.then(&mut make_block);
+    let disk_bar = has_disk_bar.then(&mut make_block);
+    let fallback_status_rect = safe_rect(pos2(inner.left(), band_top), vec2(inner.width(), mid_h));
+
+    ActiveTopSectionLayout {
+        top_rect,
+        left_rect,
+        logo_rect,
+        graph_rect,
+        right_rect,
+        stat_cells,
+        throttle_rect,
+        net_bar,
+        disk_bar,
+        fallback_status_rect,
+        bottom_row,
+        eta_rect,
+        action_btn,
+    }
+}
+
+/// Paint the official `HeroGradient` (`transparent 15% -> #0056d6 90%`) and
+/// right-fade mask into `#0E141B` (`fade_start_frac..fade_end_frac`) over the active hero art.
+pub(crate) fn paint_downloads_hero_overlay_and_fade(
+    p: &Painter,
+    left_rect: Rect,
+    fade_start_frac: f32,
+    fade_end_frac: f32,
+) {
+    if !rect_is_finite(left_rect) || !left_rect.is_positive() {
+        return;
+    }
+    let w = left_rect.width();
+    let t = left_rect.top();
+    let b = left_rect.bottom();
+
+    // 1. HeroGradient blue wash (`transparent 15% -> #0056d6 @ 42% at 90%`).
+    let gx0 = left_rect.left() + w * 0.15;
+    let gx1 = left_rect.left() + w * 0.90;
+    let gx2 = left_rect.right();
+    let tint = Color32::from_rgba_unmultiplied(0, 86, 214, 108);
+    let mut grad = egui::Mesh::default();
+    for (x, col) in [(gx0, Color32::TRANSPARENT), (gx1, tint), (gx2, tint)] {
+        grad.colored_vertex(pos2(x, t), col);
+        grad.colored_vertex(pos2(x, b), col);
+    }
+    grad.add_triangle(0, 2, 1);
+    grad.add_triangle(2, 3, 1);
+    grad.add_triangle(2, 4, 3);
+    grad.add_triangle(4, 5, 3);
+    p.add(Shape::mesh(grad));
+
+    // 2. Right-fade mask dissolving cleanly into `#0E141B` (`fade_start_frac..fade_end_frac`).
+    let f0 = fade_start_frac.clamp(0.0, 1.0);
+    let f1 = fade_end_frac.clamp(f0, 1.0);
+    let fx0 = left_rect.left() + w * f0;
+    let fx1 = left_rect.left() + w * f1;
+    let fx2 = left_rect.right();
+    let clear = Color32::from_rgba_unmultiplied(14, 20, 27, 0);
+    let solid = STEAM_BG_DEEP;
+    let mut mask = egui::Mesh::default();
+    for (x, col) in [(fx0, clear), (fx1, solid), (fx2, solid)] {
+        mask.colored_vertex(pos2(x, t), col);
+        mask.colored_vertex(pos2(x, b), col);
+    }
+    mask.add_triangle(0, 2, 1);
+    mask.add_triangle(2, 3, 1);
+    mask.add_triangle(2, 4, 3);
+    mask.add_triangle(4, 5, 3);
+    p.add(Shape::mesh(mask));
+}
+
+/// Paint the frameless `100..180 CSS` fade-in 120-bar fine blue network graph
+/// (`rgba(26, 159, 255, 0.50)`) and lower-`60%` `#59BF40` `2px` disk polyline
+/// (`sp.js` `T` in `mod 29558`). ZERO outer border, ZERO card frame, ZERO grid lines.
+pub(crate) fn paint_downloads_active_graph(
+    p: &Painter,
+    layout: &ActiveTopSectionLayout,
+    net_bps: &[f64],
+    disk_bps: &[f64],
+    scale: f32,
+) {
+    let plot = layout.graph_rect;
+    if !rect_is_finite(plot) || !plot.is_positive() {
+        return;
+    }
+    let s = clamp_scale(scale);
+    let net_norm = normalize_throughput(net_bps, &[]);
+    let disk_norm = normalize_throughput(&[], disk_bps);
+    let slots = DOWNLOADS_GRAPH_SAMPLES;
+    let slot_w = plot.width() / slots as f32;
+    let bar_w = (slot_w * 0.65).max(1.0);
+    let fade_start = layout.left_rect.left() + 100.0 * s;
+    let fade_end = layout.left_rect.left() + 180.0 * s;
+    let fade_span = (fade_end - fade_start).max(1.0);
+    let alpha_at = |x: f32| ((x - fade_start) / fade_span).clamp(0.0, 1.0);
+
+    // 1. Fine 120-sample blue network bars aligned to the right edge (`rgba(26,159,255,0.50)`).
+    let net_len = net_norm.net_norm.len().min(slots);
+    let net_start_slot = slots - net_len;
+    let net_slice = &net_norm.net_norm[net_norm.net_norm.len().saturating_sub(slots)..];
+    for (i, &val) in net_slice.iter().enumerate() {
+        if val <= 0.0 {
+            continue;
+        }
+        let slot = net_start_slot + i;
+        let x = plot.left() + slot as f32 * slot_w;
+        let fade = alpha_at(x + bar_w * 0.5);
+        if fade <= 0.01 {
+            continue;
+        }
+        let bar_h = (val * plot.height()).clamp(0.0, plot.height());
+        if bar_h < 0.5 {
+            continue;
+        }
+        let bar = safe_rect(pos2(x, plot.bottom() - bar_h), vec2(bar_w, bar_h));
+        let col = Color32::from_rgba_unmultiplied(26, 159, 255, (128.0 * fade).round() as u8);
+        p.rect_filled(bar, CornerRadius::ZERO, col);
+    }
+
+    // 2. Lower 60% `#59BF40` `2px` disk polyline aligned to the right edge.
+    let disk_len = disk_norm.disk_norm.len().min(slots);
+    let disk_start_slot = slots - disk_len;
+    let disk_slice = &disk_norm.disk_norm[disk_norm.disk_norm.len().saturating_sub(slots)..];
+    if disk_slice.len() >= 2 && disk_slice.iter().any(|&v| v > 0.0) {
+        let stroke_w = (2.0 * s).max(1.5);
+        let mut prev: Option<Pos2> = None;
+        for (i, &val) in disk_slice.iter().enumerate() {
+            let slot = disk_start_slot + i;
+            let cx = (plot.left() + (slot as f32 + 0.5) * slot_w).clamp(plot.left(), plot.right());
+            let cy = (plot.bottom() - val * plot.height()).clamp(plot.top(), plot.bottom());
+            let pt = pos2(cx, cy);
+            if let Some(p0) = prev {
+                let fade = alpha_at((p0.x + pt.x) * 0.5);
+                if fade > 0.01 {
+                    let col = Color32::from_rgba_unmultiplied(
+                        89,
+                        191,
+                        64,
+                        (255.0 * fade).round() as u8,
+                    );
+                    p.line_segment([p0, pt], Stroke::new(stroke_w, col));
+                }
+            }
+            prev = Some(pt);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ActiveNetBarData {
+    pub label: String,
+    pub bytes_text: String,
+    pub fraction: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ActiveDiskBarData {
+    pub label: String,
+    pub percent: u8,
+    pub fraction: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ActiveTopSectionData {
+    pub net_rate_text: String,
+    pub peak_rate_text: String,
+    pub disk_rate_text: String,
+    pub throttle_text: Option<String>,
+    pub net_bar: Option<ActiveNetBarData>,
+    pub disk_bar: Option<ActiveDiskBarData>,
+    pub fallback_status: Option<String>,
+    pub eta_text: Option<String>,
     pub paused: bool,
-    pub size_text: String,
-    pub eta_text: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct QueueItemView {
-    pub title: String,
-    pub status_text: String,
-    pub size_text: String,
-    pub progress: Option<f32>,
-    pub bucket: DownloadQueueBucket,
+/// Paint the official `ActiveItemRightColumn` (`45%` right column inside `240 CSS px` `TopSection`):
+/// 1. Strictly 3 legend stats (`#Downloads_Legend_Network`, `#Downloads_Stats_PeakRate`, `#Downloads_Legend_Disk`)
+/// 2. Dual stacked Network (`#1A9FFF`) + Disk (`#59BF40`) progress bars
+/// 3. Bottom `#Downloads_Time_Remaining` + single `36×36 CSS` SVG icon button (`⏸` / `▶`)
+pub(crate) fn paint_downloads_active_right_column(
+    p: &Painter,
+    layout: &ActiveTopSectionLayout,
+    data: &ActiveTopSectionData,
+    action_focused: bool,
+    scale: f32,
+) {
+    if !rect_is_finite(layout.right_rect) || !layout.right_rect.is_positive() {
+        return;
+    }
+    let s = clamp_scale(scale);
+
+    // 1. Strictly 3 legend stats (NO "Current"/"当前", NO "TOTAL"/"总计"!).
+    let net_label = i18n::steam_loc_upper("#Downloads_Legend_Network", "NETWORK");
+    let peak_label = i18n::steam_loc_upper("#Downloads_Stats_PeakRate", "PEAK");
+    let disk_label = i18n::steam_loc_upper("#Downloads_Legend_Disk", "DISK USAGE");
+    let stats = [
+        (true, &net_label, &data.net_rate_text),
+        (true, &peak_label, &data.peak_rate_text),
+        (false, &disk_label, &data.disk_rate_text),
+    ];
+    let legend_box = 14.0 * s;
+    let legend_gap = 6.0 * s;
+    let net_icon_col = Color32::from_rgba_unmultiplied(26, 159, 255, 230);
+    for (cell, (is_net, label, rate)) in layout.stat_cells.iter().zip(stats.iter()) {
+        if cell.width() <= 2.0 || cell.height() <= 2.0 {
+            continue;
+        }
+        let icon_rect = safe_rect(cell.min, vec2(legend_box, legend_box));
+        if *is_net {
+            paint_bar_graph_icon(p, icon_rect, net_icon_col);
+        } else {
+            let line_h = (2.0 * s).max(1.5);
+            let bar_r = safe_rect(
+                pos2(icon_rect.left(), icon_rect.center().y - line_h * 0.5),
+                vec2(icon_rect.width(), line_h),
+            );
+            p.rect_filled(bar_r, CornerRadius::ZERO, STEAM_DOWNLOAD_DISK_GREEN);
+        }
+        let text_x = cell.left() + legend_box + legend_gap;
+        let text_w = (cell.right() - text_x).max(1.0);
+        paint::line(
+            p,
+            pos2(text_x, icon_rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            w::font_bold(10.0 * s),
+            STEAM_TEXT_SECONDARY,
+            text_w,
+        );
+        paint::line(
+            p,
+            pos2(text_x, cell.top() + legend_box + 2.0 * s),
+            Align2::LEFT_TOP,
+            rate,
+            w::font_bold(12.0 * s),
+            STEAM_TEXT_PRIMARY,
+            text_w,
+        );
+    }
+
+    // 2. Optional throttle notice.
+    if let (Some(tr), Some(txt)) = (layout.throttle_rect, data.throttle_text.as_deref())
+        && tr.width() > 4.0
+    {
+        paint::line(
+            p,
+            tr.left_center(),
+            Align2::LEFT_CENTER,
+            txt,
+            w::font(11.0 * s),
+            STEAM_TEXT_SECONDARY,
+            tr.width(),
+        );
+    }
+
+    // 3. Dual stacked ProgressBars (Network + Disk) or fallback status.
+    let track_bg = Color32::from_rgba_unmultiplied(103, 112, 123, 90);
+    if let (Some(rects), Some(net)) = (layout.net_bar, data.net_bar.as_ref()) {
+        let icon_sz = (16.0 * s).min(rects.label_row.height());
+        let icon_rect = safe_rect(
+            pos2(
+                (rects.label_row.right() - icon_sz).max(rects.label_row.left()),
+                rects.label_row.center().y - icon_sz * 0.5,
+            ),
+            vec2(icon_sz, icon_sz),
+        );
+        paint_download_action_icon(p, icon_rect, DownloadActionIcon::DownloadTray, STEAM_TEXT_PRIMARY);
+        let bytes_font = w::font_bold(12.0 * s);
+        let bytes_w = paint::text_width(p, &net.bytes_text, bytes_font.clone())
+            .min((icon_rect.left() - rects.label_row.left() - 8.0 * s).max(0.0));
+        let bytes_right = (icon_rect.left() - 5.0 * s).max(rects.label_row.left());
+        if bytes_w > 1.0 {
+            paint::line(
+                p,
+                pos2(bytes_right, rects.label_row.center().y),
+                Align2::RIGHT_CENTER,
+                &net.bytes_text,
+                bytes_font,
+                STEAM_TEXT_PRIMARY,
+                bytes_w + 2.0,
+            );
+        }
+        let lbl_w = (bytes_right - bytes_w - 8.0 * s - rects.label_row.left()).max(1.0);
+        paint::line(
+            p,
+            rects.label_row.left_center(),
+            Align2::LEFT_CENTER,
+            &net.label,
+            w::font(12.0 * s),
+            STEAM_TEXT_PRIMARY,
+            lbl_w,
+        );
+        let bar_r = paint::radius(rects.bar_rect.height() * 0.5);
+        p.rect_filled(rects.bar_rect, bar_r, track_bg);
+        let frac = if net.fraction.is_finite() { net.fraction.clamp(0.0, 1.0) } else { 0.0 };
+        let fill = safe_rect(rects.bar_rect.min, vec2(rects.bar_rect.width() * frac, rects.bar_rect.height()));
+        if fill.width() > 0.5 {
+            p.rect_filled(fill, bar_r, STEAM_DOWNLOAD_NET_BLUE);
+        }
+    }
+
+    if let (Some(rects), Some(disk)) = (layout.disk_bar, data.disk_bar.as_ref()) {
+        let pct_str = i18n::steam_loc_args("#DisplayStatus_Percent_Fmt", "%1$s%", &[&disk.percent.to_string()]);
+        let pct_font = w::font_bold(12.0 * s);
+        let pct_w = paint::text_width(p, &pct_str, pct_font.clone()).min(rects.label_row.width() * 0.30);
+        paint::line(
+            p,
+            rects.label_row.right_center(),
+            Align2::RIGHT_CENTER,
+            &pct_str,
+            pct_font,
+            STEAM_TEXT_PRIMARY,
+            pct_w + 2.0,
+        );
+        let lbl_w = (rects.label_row.width() - pct_w - 8.0 * s).max(1.0);
+        paint::line(
+            p,
+            rects.label_row.left_center(),
+            Align2::LEFT_CENTER,
+            &disk.label,
+            w::font(12.0 * s),
+            STEAM_TEXT_PRIMARY,
+            lbl_w,
+        );
+        let bar_r = paint::radius(rects.bar_rect.height() * 0.5);
+        p.rect_filled(rects.bar_rect, bar_r, track_bg);
+        let frac = if disk.fraction.is_finite() { disk.fraction.clamp(0.0, 1.0) } else { 0.0 };
+        let fill = safe_rect(rects.bar_rect.min, vec2(rects.bar_rect.width() * frac, rects.bar_rect.height()));
+        if fill.width() > 0.5 {
+            p.rect_filled(fill, bar_r, STEAM_DOWNLOAD_DISK_GREEN);
+        }
+    }
+
+    if layout.net_bar.is_none()
+        && layout.disk_bar.is_none()
+        && let Some(status) = data.fallback_status.as_deref()
+        && layout.fallback_status_rect.width() > 4.0
+    {
+        paint::line(
+            p,
+            layout.fallback_status_rect.left_center(),
+            Align2::LEFT_CENTER,
+            status,
+            w::font(13.0 * s),
+            STEAM_TEXT_PRIMARY,
+            layout.fallback_status_rect.width(),
+        );
+    }
+
+    // 4. Bottom row: `#Downloads_Time_Remaining` + ONLY a single `36×36 CSS` SVG icon button.
+    if let Some(eta) = data.eta_text.as_deref()
+        && !eta.is_empty()
+        && layout.eta_rect.width() > 4.0
+    {
+        paint::line(
+            p,
+            layout.eta_rect.left_center(),
+            Align2::LEFT_CENTER,
+            eta,
+            w::font(12.0 * s),
+            STEAM_TEXT_SECONDARY,
+            layout.eta_rect.width(),
+        );
+    }
+    if layout.action_btn.is_positive() {
+        let (fill, ink) = if action_focused {
+            (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
+        } else {
+            (DOWNLOADS_FOCUS_ROW_BG, STEAM_TEXT_PRIMARY)
+        };
+        p.rect_filled(layout.action_btn, paint::radius(2.0 * s), fill);
+        let icon_inset = (layout.action_btn.width() * (8.0 / 36.0)).max(2.0);
+        let icon_rect = layout.action_btn.shrink(icon_inset);
+        let icon = if data.paused {
+            DownloadActionIcon::Play
+        } else {
+            DownloadActionIcon::Pause
+        };
+        paint_download_action_icon(p, icon_rect, icon, ink);
+    }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct GraphLayout {
-    pub outer: Rect,
-    #[cfg(test)]
-    pub stats_header: Rect,
-    pub stat_cells: [Rect; 4],
-    pub plot_rect: Rect,
-    pub net_bars: Vec<Rect>,
-    pub disk_points: Vec<Pos2>,
+/// Paint the official right-column paused mini-progress bar (`Fe` in `sp.js:14031200`,
+/// `sp.css` `_1_uxK_0wz2NWDqpHB-os-Z` + `_2XedpgsgZ3gMAUuPRtnfld`) inside `x = 1052.5, w = 217 CSS`.
+pub(crate) fn paint_downloads_paused_mini_bar(
+    p: &Painter,
+    rect: Rect,
+    label: &str,
+    percent: u8,
+    focused: bool,
+    scale: f32,
+) {
+    if !rect_is_finite(rect) || !rect.is_positive() {
+        return;
+    }
+    let s = clamp_scale(scale);
+    let pct_clamped = percent.min(100);
+    let pct_str = i18n::steam_loc_args("#DisplayStatus_Percent_Fmt", "%1$s%", &[&pct_clamped.to_string()]);
+    let font = w::font_bold(12.0 * s);
+    let text_ink = if focused { STEAM_TEXT_PRIMARY } else { STEAM_TEXT_MUTED };
+    let label_y = rect.center().y - 6.0 * s;
+    let pct_w = paint::text_width(p, &pct_str, font.clone()).min(rect.width() * 0.35);
+    paint::line(
+        p,
+        pos2(rect.right(), label_y),
+        Align2::RIGHT_CENTER,
+        &pct_str,
+        font.clone(),
+        text_ink,
+        pct_w + 2.0,
+    );
+    let lbl_w = (rect.width() - pct_w - 8.0 * s).max(1.0);
+    paint::line(
+        p,
+        pos2(rect.left(), label_y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        text_ink,
+        lbl_w,
+    );
+
+    let bar_h = (4.0 * s).max(2.0);
+    let bar_rect = safe_rect(pos2(rect.left(), rect.center().y + 6.0 * s), vec2(rect.width(), bar_h));
+    let bar_r = paint::radius(bar_h * 0.5);
+    p.rect_filled(bar_rect, bar_r, Color32::from_rgba_unmultiplied(103, 112, 123, 90));
+    let fill_w = bar_rect.width() * (f32::from(pct_clamped) / 100.0);
+    if fill_w > 0.5 {
+        let fill_col = if focused { STEAM_TEXT_MUTED } else { Color32::from_rgb(0x67, 0x70, 0x7b) };
+        p.rect_filled(safe_rect(bar_rect.min, vec2(fill_w, bar_rect.height())), bar_r, fill_col);
+    }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ActiveDownloadHeroLayout {
-    pub container: Rect,
-    pub art_rect: Rect,
-    pub title_rect: Rect,
-    pub progress_bar: Rect,
-    pub pause_resume_btn: Rect,
-    pub cancel_btn: Rect,
-}
-
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct QueueRowLayout {
     pub container: Rect,
@@ -452,30 +1179,10 @@ pub(crate) struct QueueRowLayout {
     pub action_rect: Rect,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct QueueSectionLayout {
-    pub bucket: DownloadQueueBucket,
-    pub header_rect: Rect,
-    pub rows: Vec<QueueRowLayout>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DownloadsPageLayout {
-    #[cfg(test)]
-    pub bounds: Rect,
-    pub hero_bottom: f32,
-    pub graph: GraphLayout,
-    pub manage_pill: Rect,
-    pub hero: Option<ActiveDownloadHeroLayout>,
-    #[cfg(test)]
-    pub sections: Vec<QueueSectionLayout>,
-    #[cfg(test)]
-    pub content_height: f32,
-}
-
 /// Compute a single compact SteamOS download queue row (`h = 83 CSS`,
 /// sharp `136×63.5 CSS` header cover, right square `36×36 CSS` action target
 /// floored at `MIN_INTERACTIVE_HEIGHT`).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) fn layout_download_queue_row(container: Rect, scale: f32) -> QueueRowLayout {
     let s = clamp_scale(scale);
     let container = safe_rect(container.min, container.size());
@@ -526,315 +1233,17 @@ pub(crate) fn layout_download_queue_row(container: Rect, scale: f32) -> QueueRow
     }
 }
 
-/// Compute layout geometry for the top dual-series throughput graph.
-pub(crate) fn layout_throughput_graph(
-    outer: Rect,
-    net_bps: &[f64],
-    disk_bps: &[f64],
-    scale: f32,
-) -> GraphLayout {
-    let s = clamp_scale(scale);
-    let outer = safe_rect(outer.min, outer.size());
-    let pad = (14.0 * s).min(outer.width() * 0.25).min(outer.height() * 0.25);
-    let inner = safe_rect(
-        outer.min + vec2(pad, pad),
-        vec2(outer.width() - 2.0 * pad, outer.height() - 2.0 * pad),
-    );
-
-    let gap_y = (10.0 * s).min(inner.height() * 0.15);
-    let header_h = (42.0 * s).min(inner.height() * 0.45);
-    let stats_header = safe_rect(inner.min, vec2(inner.width(), header_h));
-
-    let col_gap = (12.0 * s).min(stats_header.width() * 0.08);
-    let cell_w = ((stats_header.width() - 3.0 * col_gap) / 4.0).max(0.0);
-    let mut stat_cells = [Rect::NOTHING; 4];
-    for (i, cell) in stat_cells.iter_mut().enumerate() {
-        let x = stats_header.left() + i as f32 * (cell_w + col_gap);
-        *cell = safe_rect(pos2(x, stats_header.top()), vec2(cell_w, stats_header.height()));
-    }
-
-    let plot_top = (stats_header.bottom() + gap_y).min(inner.bottom());
-    let plot_rect = safe_rect(
-        pos2(inner.left(), plot_top),
-        vec2(inner.width(), (inner.bottom() - plot_top).max(0.0)),
-    );
-
-    let normalized = normalize_throughput(net_bps, disk_bps);
-    let n = normalized.sample_count;
-    let mut net_bars = Vec::with_capacity(n);
-    let mut disk_points = Vec::with_capacity(n);
-
-    if n > 0 && plot_rect.width() > 0.0 && plot_rect.height() > 0.0 {
-        let slot_w = plot_rect.width() / n as f32;
-        let bar_gap = (slot_w * 0.22).min(3.0 * s);
-        let bar_w = (slot_w - bar_gap).max(0.0);
-        for i in 0..n {
-            let slot_x = plot_rect.left() + i as f32 * slot_w;
-            let bar_x = slot_x + bar_gap * 0.5;
-            let bar_h = (normalized.net_norm[i] * plot_rect.height()).clamp(0.0, plot_rect.height());
-            let bar_top = (plot_rect.bottom() - bar_h).clamp(plot_rect.top(), plot_rect.bottom());
-            net_bars.push(safe_rect(pos2(bar_x, bar_top), vec2(bar_w, bar_h)));
-
-            let cx = (slot_x + slot_w * 0.5).clamp(plot_rect.left(), plot_rect.right());
-            let cy = (plot_rect.bottom() - normalized.disk_norm[i] * plot_rect.height())
-                .clamp(plot_rect.top(), plot_rect.bottom());
-            disk_points.push(pos2(cx, cy));
-        }
-    }
-
-    GraphLayout {
-        outer,
-        #[cfg(test)]
-        stats_header,
-        stat_cells,
-        plot_rect,
-        net_bars,
-        disk_points,
-    }
-}
-
-/// Compute layout geometry for the full SteamOS Downloads page (`1.42×` parity:
-/// full-bleed `240 CSS px` top throughput Hero from `y=0` + bottom-left `y=206.5`
-/// Manage Downloads pill + active hero + `136×63.5` compact queue rows).
-pub(crate) fn layout_downloads_page(
-    bounds: Rect,
-    net_bps: &[f64],
-    disk_bps: &[f64],
-    has_active: bool,
-    section_counts: [(DownloadQueueBucket, usize); 3],
-    scale: f32,
-) -> DownloadsPageLayout {
-    let s = clamp_scale(scale);
-    let bounds = safe_rect(bounds.min, bounds.size());
-    let pad_x = (24.0 * s).min(bounds.width() * 0.15);
-    #[cfg(test)]
-    let pad_y = (12.0 * s).min(bounds.height() * 0.10);
-    let content_w = (bounds.width() - 2.0 * pad_x).max(0.0);
-    let left = bounds.left() + pad_x;
-
-    // 1. Full-bleed 240 CSS px Hero stage (`y=0..240` behind transparent 40px Group A Header).
-    let banner_h = (DOWNLOADS_BANNER_HEIGHT_CSS * s).min(bounds.height() * 0.50);
-    let hero_bottom = bounds.top() + banner_h;
-    let pill_h = (DOWNLOADS_MANAGE_PILL_H_CSS * s)
-        .max(MIN_INTERACTIVE_HEIGHT)
-        .min((banner_h * 0.40).max(0.0));
-    let pill_gap = (6.0 * s).min(banner_h * 0.08);
-    let pill_x = bounds.left() + (DOWNLOADS_MANAGE_PILL_X_CSS * s).min(bounds.width() * 0.08);
-    let pill_y = (bounds.top() + DOWNLOADS_MANAGE_PILL_Y_CSS * s)
-        .min((hero_bottom - pill_h - (3.0 * s).min(banner_h * 0.05)).max(bounds.top()));
-    let pill_w = (220.0 * s).min((bounds.right() - pill_x - pad_x).max(0.0));
-    let manage_pill = safe_rect(pos2(pill_x, pill_y), vec2(pill_w, pill_h));
-
-    // Throughput graph fills the upper portion of the 240 CSS Hero above the bottom-left pill.
-    let graph_top = (bounds.top() + (40.0 * s).min(banner_h * 0.20)).min(pill_y);
-    let graph_bottom = (pill_y - pill_gap).max(graph_top);
-    let graph_h = (graph_bottom - graph_top).max(0.0);
-    let graph_outer = safe_rect(pos2(left, graph_top), vec2(content_w, graph_h));
-    let graph = layout_throughput_graph(graph_outer, net_bps, disk_bps, s);
-
-    // Queue sections begin at `y = 240 + 17 = 257 CSS px` (`tb1d1.library.downloads.layout.json`).
-    let mut y = hero_bottom + (DOWNLOADS_SECTION_GAP_CSS * s).min(bounds.height() * 0.08);
-
-    // 3. Active download hero row (`136×63.5` 460:215 art aspect, compact controls).
-    let hero = if has_active {
-        let hero_h = (104.0 * s).max(MIN_INTERACTIVE_HEIGHT + 24.0 * s);
-        let container = safe_rect(pos2(left, y), vec2(content_w, hero_h));
-        let pad = (12.0 * s).min(container.width() * 0.15).min(container.height() * 0.25);
-        let inner = safe_rect(
-            container.min + vec2(pad, pad),
-            vec2(container.width() - 2.0 * pad, container.height() - 2.0 * pad),
-        );
-
-        let art_aspect = DOWNLOADS_ART_WIDTH_CSS / DOWNLOADS_ART_HEIGHT_CSS;
-        let art_h = inner.height();
-        let art_w = (art_h * art_aspect).min(inner.width() * 0.28);
-        let art_rect = safe_rect(inner.min, vec2(art_w, art_h));
-
-        let btn_gap = (10.0 * s).min(inner.width() * 0.05);
-        let btn_h = (DOWNLOADS_ACTION_BTN_CSS * s)
-            .max(MIN_INTERACTIVE_HEIGHT)
-            .min(inner.height());
-        let btn_w = (96.0 * s).min((inner.width() * 0.22).max(0.0));
-        let cancel_btn = safe_rect(
-            pos2(
-                (inner.right() - btn_w).max(art_rect.right()),
-                inner.center().y - btn_h * 0.5,
-            ),
-            vec2(btn_w.min((inner.right() - art_rect.right()).max(0.0)), btn_h),
-        );
-        let pause_left = (cancel_btn.left() - btn_gap - btn_w).max(art_rect.right());
-        let pause_w = (cancel_btn.left() - btn_gap - pause_left).max(0.0);
-        let pause_resume_btn = safe_rect(
-            pos2(pause_left, inner.center().y - btn_h * 0.5),
-            vec2(pause_w, btn_h),
-        );
-
-        let mid_left = (art_rect.right() + pad * 1.5).min(pause_resume_btn.left());
-        let mid_right = (pause_resume_btn.left() - pad).max(mid_left);
-        let mid_w = (mid_right - mid_left).max(0.0);
-        let bar_h = (8.0 * s).min(inner.height() * 0.25);
-        let progress_bar = safe_rect(
-            pos2(mid_left, (inner.bottom() - bar_h).max(inner.top())),
-            vec2(mid_w, bar_h),
-        );
-        let title_h = (progress_bar.top() - inner.top() - 6.0 * s).max(0.0);
-        let title_rect = safe_rect(pos2(mid_left, inner.top()), vec2(mid_w, title_h));
-
-        y = container.bottom() + 18.0 * s;
-        Some(ActiveDownloadHeroLayout {
-            container,
-            art_rect,
-            title_rect,
-            progress_bar,
-            pause_resume_btn,
-            cancel_btn,
-        })
-    } else {
-        None
-    };
-
-    // 4. Queue sections: Up next / Scheduled / Completed (`83 CSS` rows, `136×63.5` art).
-    #[cfg(not(test))]
-    let _ = (section_counts, y);
-    #[cfg(test)]
-    let (sections, content_height) = {
-        let mut sections = Vec::with_capacity(section_counts.len());
-        for (bucket, count) in section_counts {
-            let header_h = 30.0 * s;
-            let header_rect = safe_rect(pos2(left, y), vec2(content_w, header_h));
-            y = header_rect.bottom() + 8.0 * s;
-
-            let mut rows = Vec::with_capacity(count);
-            let row_h = (DOWNLOADS_ROW_HEIGHT_CSS * s).max(MIN_INTERACTIVE_HEIGHT + 20.0 * s);
-            let row_gap = 6.0 * s;
-            for _ in 0..count {
-                let container = safe_rect(pos2(left, y), vec2(content_w, row_h));
-                let row_layout = layout_download_queue_row(container, s);
-                rows.push(row_layout);
-                y = container.bottom() + row_gap;
-            }
-            y += 12.0 * s;
-            sections.push(QueueSectionLayout {
-                bucket,
-                header_rect,
-                rows,
-            });
-        }
-
-        let content_height = (y - bounds.top() + pad_y).max(0.0);
-        (sections, content_height)
-    };
-    DownloadsPageLayout {
-        #[cfg(test)]
-        bounds,
-        hero_bottom,
-        graph,
-        manage_pill,
-        hero,
-        #[cfg(test)]
-        sections,
-        #[cfg(test)]
-        content_height,
-    }
-}
-
-/// Measure tight width for the Hero bottom-left Manage Downloads target pill (`r=[10, 206.5]`).
-pub(crate) fn manage_downloads_pill_width(p: &Painter, device_label: &str, scale: f32) -> f32 {
-    let s = clamp_scale(scale);
-    let font = w::font_bold(12.0 * s);
-    let primary = format!("{}:", i18n::t!("Manage Downloads"));
-    let pw = paint::text_width(p, &primary, font.clone());
-    let dw = if device_label.is_empty() {
-        0.0
-    } else {
-        6.0 * s + paint::text_width(p, device_label, font)
-    };
-    (pw + dw + 20.0 * s).max(140.0 * s)
-}
-
-/// Paint the SteamOS top-banner Manage Downloads capsule (`rgba(0,0,0,0.667)`,
-/// `r = 5 CSS`, white `"Manage Downloads:"` + `#1A9FFF` device target label).
-pub(crate) fn paint_manage_downloads_pill(
-    p: &Painter,
-    rect: Rect,
-    device_label: &str,
-    focused: bool,
-    scale: f32,
-) {
-    if !rect_is_finite(rect) || !rect.is_positive() {
-        return;
-    }
-    let s = clamp_scale(scale);
-    let rounding = DOWNLOADS_MANAGE_PILL_RADIUS_CSS * s;
-    let r = paint::radius(rounding);
-    let bg = if focused {
-        SpPalette::FOCUS_BG
-    } else {
-        Color32::from_black_alpha(170)
-    };
-    p.rect_filled(rect, r, bg);
-
-    let primary_ink = if focused {
-        STEAM_TEXT_ON_FOCUS
-    } else {
-        STEAM_TEXT_PRIMARY
-    };
-    let accent_ink = if focused {
-        STEAM_TEXT_ON_FOCUS
-    } else {
-        STEAM_DOWNLOAD_NET_BLUE
-    };
-    let font = w::font_bold(12.0 * s);
-    let pad_x = 8.0 * s;
-    let primary = format!("{}:", i18n::t!("Manage Downloads"));
-    let primary_w = paint::text_width(p, &primary, font.clone());
-    let inner_w = (rect.width() - 2.0 * pad_x).max(1.0);
-
-    if device_label.is_empty() || primary_w + 10.0 * s >= inner_w {
-        paint::line(
-            p,
-            pos2(rect.left() + pad_x, rect.center().y),
-            Align2::LEFT_CENTER,
-            &primary,
-            font,
-            primary_ink,
-            inner_w,
-        );
-        return;
-    }
-
-    let left_x = rect.left() + pad_x;
-    paint::line(
-        p,
-        pos2(left_x, rect.center().y),
-        Align2::LEFT_CENTER,
-        &primary,
-        font.clone(),
-        primary_ink,
-        primary_w + 2.0,
-    );
-    let dev_x = left_x + primary_w + 6.0 * s;
-    let dev_w = (rect.right() - pad_x - dev_x).max(1.0);
-    paint::line(
-        p,
-        pos2(dev_x, rect.center().y),
-        Align2::LEFT_CENTER,
-        device_label,
-        font,
-        accent_ink,
-        dev_w,
-    );
-}
-
 /// Paint a SteamOS Downloads section header:
-/// `20 CSS` regular white title + `16 CSS` `#8B929A` count + `2 CSS` hairline rule
-/// (`rgba(103,112,123,0.30)`) + optional right-aligned `12 CSS` bold status tag.
-pub(crate) fn paint_download_section_header(
+/// `20 CSS` regular white title + `16 CSS` `#8B929A` inner-spaced `( {n} )` count +
+/// `2 CSS` hairline rule (`rgba(103,112,123,0.30)`) + optional right-aligned status
+/// or reserved width for `#Downloads_RemoveAll`.
+pub(crate) fn paint_download_section_header_reserved(
     p: &Painter,
     rect: Rect,
     title: &str,
     count: Option<usize>,
     right_status: Option<&str>,
+    right_reserve_w: f32,
     scale: f32,
 ) {
     if !rect_is_finite(rect) || !rect.is_positive() {
@@ -855,7 +1264,7 @@ pub(crate) fn paint_download_section_header(
 
     let mut rule_left = rect.left() + title_w + 10.0 * s;
     if let Some(n) = count {
-        let count_str = format!("({n})");
+        let count_str = format_download_section_count(n);
         let count_font = w::font_medium(16.0 * s);
         let count_w = paint::text_width(p, &count_str, count_font.clone());
         if rule_left + count_w < rect.right() {
@@ -873,7 +1282,9 @@ pub(crate) fn paint_download_section_header(
     }
 
     let mut rule_right = rect.right();
-    if let Some(status) = right_status.filter(|s| !s.is_empty()) {
+    if right_reserve_w > 0.0 {
+        rule_right = (rect.right() - right_reserve_w - 12.0 * s).max(rule_left);
+    } else if let Some(status) = right_status.filter(|s| !s.is_empty()) {
         let status_font = w::font_bold(12.0 * s);
         let status_w = paint::text_width(p, status, status_font.clone()).min(rect.width() * 0.32);
         paint::line(
@@ -898,249 +1309,16 @@ pub(crate) fn paint_download_section_header(
     }
 }
 
-/// Paint the dual-series throughput graph (blue `#1a9fff` network bars + green `#59bf40` disk line).
-pub(crate) fn paint_throughput_graph(
+#[cfg(test)]
+pub(crate) fn paint_download_section_header(
     p: &Painter,
-    layout: &GraphLayout,
-    stats: &ThroughputStats,
+    rect: Rect,
+    title: &str,
+    count: Option<usize>,
+    right_status: Option<&str>,
     scale: f32,
 ) {
-    if !rect_is_finite(layout.outer) || !layout.outer.is_positive() {
-        return;
-    }
-    let s = clamp_scale(scale);
-    let r = CornerRadius::ZERO;
-    p.rect_filled(layout.outer, r, STEAM_BG_DEEP);
-    p.rect_stroke(layout.outer, r, Stroke::new(1.0, DOWNLOADS_SECTION_RULE_COLOR), StrokeKind::Inside);
-
-    // Header stats: Current / Peak / TOTAL / Disk
-    let entries = [
-        (i18n::t!("Current"), format_throughput_bps(stats.current_net_bps), STEAM_DOWNLOAD_NET_BLUE),
-        (i18n::t!("Peak"), format_throughput_bps(stats.peak_net_bps), STEAM_TEXT_PRIMARY),
-        (i18n::t!("TOTAL"), format_bytes(stats.total_bytes), STEAM_TEXT_PRIMARY),
-        (i18n::t!("Disk"), format_throughput_bps(stats.current_disk_bps), STEAM_DOWNLOAD_DISK_GREEN),
-    ];
-    for (cell, (label, value, color)) in layout.stat_cells.iter().zip(entries.iter()) {
-        if cell.width() <= 1.0 || cell.height() <= 1.0 {
-            continue;
-        }
-        paint::line(
-            p,
-            pos2(cell.left(), cell.top()),
-            Align2::LEFT_TOP,
-            label,
-            w::font_bold(11.5 * s),
-            STEAM_TEXT_MUTED,
-            cell.width(),
-        );
-        paint::line(
-            p,
-            pos2(cell.left(), cell.top() + 16.0 * s),
-            Align2::LEFT_TOP,
-            value,
-            w::font_bold(17.0 * s),
-            *color,
-            cell.width(),
-        );
-    }
-
-    // Plot area background + subtle horizontal guide lines.
-    p.rect_filled(layout.plot_rect, CornerRadius::ZERO, Color32::from_rgb(0x0b, 0x10, 0x16));
-    for frac in [0.25f32, 0.5, 0.75] {
-        let gy = layout.plot_rect.top() + layout.plot_rect.height() * frac;
-        p.line_segment(
-            [pos2(layout.plot_rect.left(), gy), pos2(layout.plot_rect.right(), gy)],
-            Stroke::new(1.0, Color32::from_white_alpha(14)),
-        );
-    }
-
-    // Blue #1a9fff network bars.
-    let bar_r = paint::radius(1.0 * s);
-    for bar in &layout.net_bars {
-        if bar.width() > 0.2 && bar.height() > 0.2 {
-            p.rect_filled(*bar, bar_r, STEAM_DOWNLOAD_NET_BLUE);
-        }
-    }
-
-    // Green #59bf40 disk activity polyline.
-    if layout.disk_points.len() >= 2 {
-        p.add(Shape::line(
-            layout.disk_points.clone(),
-            Stroke::new((2.2 * s).max(1.0), STEAM_DOWNLOAD_DISK_GREEN),
-        ));
-    } else if let Some(&pt) = layout.disk_points.first() {
-        p.circle_filled(pt, (2.5 * s).max(1.5), STEAM_DOWNLOAD_DISK_GREEN);
-    }
-}
-
-/// Paint the active download hero row with progress bar and Pause/Resume + Cancel buttons.
-pub(crate) fn paint_active_download_hero(
-    p: &Painter,
-    layout: &ActiveDownloadHeroLayout,
-    active: &ActiveDownloadView,
-    focused_btn: Option<usize>,
-    scale: f32,
-) {
-    if !rect_is_finite(layout.container) || !layout.container.is_positive() {
-        return;
-    }
-    let s = clamp_scale(scale);
-    p.rect_filled(layout.container, CornerRadius::ZERO, STEAM_SURFACE_ELEVATED);
-    p.rect_stroke(layout.container, CornerRadius::ZERO, Stroke::new(1.0, DOWNLOADS_SECTION_RULE_COLOR), StrokeKind::Inside);
-
-    // Sharp `r=0` 460:215 artwork matte.
-    p.rect_filled(layout.art_rect, CornerRadius::ZERO, STEAM_BG_DEEP);
-
-    // Title & status metadata.
-    if layout.title_rect.width() > 4.0 {
-        paint::line(
-            p,
-            layout.title_rect.left_top(),
-            Align2::LEFT_TOP,
-            &active.title,
-            w::font(18.0 * s),
-            STEAM_TEXT_PRIMARY,
-            layout.title_rect.width(),
-        );
-        let meta = format_download_meta(&[&active.subtitle, &active.size_text, &active.eta_text]);
-        paint::line(
-            p,
-            pos2(layout.title_rect.left(), layout.title_rect.top() + 24.0 * s),
-            Align2::LEFT_TOP,
-            &meta,
-            w::font_bold(11.5 * s),
-            STEAM_TEXT_MUTED,
-            layout.title_rect.width(),
-        );
-    }
-
-    // Progress bar.
-    let bar_r = paint::radius(layout.progress_bar.height() * 0.5);
-    p.rect_filled(layout.progress_bar, bar_r, Color32::from_white_alpha(28));
-    let frac = if active.progress.is_finite() {
-        active.progress.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let fill_rect = safe_rect(
-        layout.progress_bar.min,
-        vec2(layout.progress_bar.width() * frac, layout.progress_bar.height()),
-    );
-    if fill_rect.width() > 0.5 {
-        let bar_color = if active.paused {
-            STEAM_TEXT_MUTED
-        } else {
-            STEAM_DOWNLOAD_NET_BLUE
-        };
-        p.rect_filled(fill_rect, bar_r, bar_color);
-    }
-
-    // Pause / Resume & Cancel buttons (`r=2 CSS`, `#3D4450` / `#1A9FFF`, white fill on focus).
-    let pause_label = if active.paused { i18n::t!("Resume") } else { i18n::t!("Pause") };
-    let btns = [
-        (0usize, layout.pause_resume_btn, pause_label, STEAM_DOWNLOAD_NET_BLUE),
-        (1usize, layout.cancel_btn, i18n::t!("Cancel"), STEAM_BORDER_SUBTLE),
-    ];
-    for (idx, rect, label, bg) in btns {
-        if rect.width() <= 2.0 || rect.height() <= 2.0 {
-            continue;
-        }
-        let focused = focused_btn == Some(idx);
-        let br = paint::radius(2.0 * s);
-        let (fill, ink) = if focused {
-            (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
-        } else {
-            (bg, STEAM_TEXT_PRIMARY)
-        };
-        p.rect_filled(rect, br, fill);
-        paint::line(
-            p,
-            rect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            w::font_semibold(13.0 * s),
-            ink,
-            (rect.width() - 10.0 * s).max(1.0),
-        );
-    }
-}
-
-/// Paint one compact SteamOS queue section (`Up next` / `Scheduled` / `Completed`)
-/// with `2 CSS` hairline header rule and `136×63.5` sharp-art rows.
-pub(crate) fn paint_queue_section(
-    p: &Painter,
-    layout: &QueueSectionLayout,
-    items: &[QueueItemView],
-    scale: f32,
-) {
-    let s = clamp_scale(scale);
-    let right_status = (layout.bucket == DownloadQueueBucket::Scheduled)
-        .then(|| i18n::t!("Automatic updates"));
-    paint_download_section_header(
-        p,
-        layout.header_rect,
-        layout.bucket.label(),
-        Some(items.len()),
-        right_status,
-        s,
-    );
-
-    for (row_layout, item) in layout.rows.iter().zip(items.iter()) {
-        p.rect_filled(row_layout.container, CornerRadius::ZERO, STEAM_SURFACE_ELEVATED);
-        p.rect_filled(row_layout.art_rect, CornerRadius::ZERO, STEAM_BG_DEEP);
-
-        if row_layout.text_rect.width() > 4.0 {
-            let title_y = row_layout.text_rect.center().y - 14.0 * s;
-            paint::line(
-                p,
-                pos2(row_layout.text_rect.left(), title_y),
-                Align2::LEFT_CENTER,
-                &item.title,
-                w::font(18.0 * s),
-                STEAM_TEXT_PRIMARY,
-                row_layout.text_rect.width(),
-            );
-            let sub = format_download_meta(&[&item.status_text, &item.size_text]);
-            paint::line(
-                p,
-                pos2(row_layout.text_rect.left(), title_y + 22.0 * s),
-                Align2::LEFT_CENTER,
-                &sub,
-                w::font_bold(11.5 * s),
-                STEAM_TEXT_MUTED,
-                row_layout.text_rect.width(),
-            );
-            if let Some(frac) = item.progress.filter(|v| v.is_finite() && *v > 0.0) {
-                let bar_y = (row_layout.text_rect.bottom() - 4.0 * s).max(title_y + 32.0 * s);
-                let bar = safe_rect(
-                    pos2(row_layout.text_rect.left(), bar_y),
-                    vec2(row_layout.text_rect.width().min(220.0 * s), 4.0 * s),
-                );
-                p.rect_filled(bar, CornerRadius::ZERO, Color32::from_white_alpha(28));
-                let fill = safe_rect(bar.min, vec2(bar.width() * frac.clamp(0.0, 1.0), bar.height()));
-                p.rect_filled(fill, CornerRadius::ZERO, STEAM_DOWNLOAD_NET_BLUE);
-            }
-        }
-
-        if row_layout.action_rect.width() > 4.0 {
-            let ar = paint::radius(2.0 * s);
-            p.rect_filled(row_layout.action_rect, ar, STEAM_BORDER_SUBTLE);
-            let action_label = match layout.bucket {
-                DownloadQueueBucket::UpNext => i18n::t!("Move to top"),
-                DownloadQueueBucket::Scheduled => i18n::t!("Download now"),
-                DownloadQueueBucket::Completed => i18n::t!("Play"),
-            };
-            paint::line(
-                p,
-                row_layout.action_rect.center(),
-                Align2::CENTER_CENTER,
-                action_label,
-                w::font_semibold(12.0 * s),
-                STEAM_TEXT_PRIMARY,
-                (row_layout.action_rect.width() - 6.0 * s).max(1.0),
-            );
-        }
-    }
+    paint_download_section_header_reserved(p, rect, title, count, right_status, 0.0, scale);
 }
 
 // ---------------------------------------------------------------------------
@@ -2772,101 +2950,141 @@ mod tests {
     }
 
     #[test]
-    fn download_graph_bar_and_disk_geometry_inside_plot_and_non_overlapping() {
-        let outer = Rect::from_min_size(pos2(20.0, 16.0), vec2(1220.0, 180.0));
-        let net = [0.0, 5_000_000.0, 42_000_000.0, 18_000_000.0, 95_000_000.0, 30_000_000.0];
-        let disk = [2_000_000.0, 10_000_000.0, 60_000_000.0, 40_000_000.0];
-        let g = layout_throughput_graph(outer, &net, &disk, 1.0);
+    fn re8_active_top_section_55_45_layout_three_stats_dual_bars_and_single_svg_btn() {
+        let s = STEAMOS_VIEWS_DPR;
+        let top_rect = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, DOWNLOADS_BANNER_HEIGHT_CSS * s));
+        let layout = layout_downloads_active_top_section(top_rect, true, true, false, true, s);
 
-        assert_non_negative(g.outer, "graph.outer");
-        assert_non_negative(g.stats_header, "graph.stats_header");
-        assert_non_negative(g.plot_rect, "graph.plot_rect");
-        assert!(!rects_overlap(g.stats_header, g.plot_rect));
+        // Exact 55% : 45% split inside 240 CSS px TopSection.
+        assert!((layout.left_rect.width() / top_rect.width() - 0.55).abs() < 1e-3);
+        assert!((layout.right_rect.left() - layout.left_rect.right()).abs() < 1e-2);
+        assert!((layout.right_rect.top() / s - 40.0).abs() < 0.1);
+        assert!((layout.right_rect.height() / s - 200.0).abs() < 0.1);
+        assert!((layout.graph_rect.height() / layout.left_rect.height() - 0.60).abs() < 1e-3);
+        assert!((layout.action_btn.width() / s - 36.0).abs() < 0.1);
+        assert!((layout.action_btn.height() / s - 36.0).abs() < 0.1);
 
-        let stat_pairs: Vec<(&str, Rect)> = g
-            .stat_cells
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                let name = match i {
-                    0 => "stat_0",
-                    1 => "stat_1",
-                    2 => "stat_2",
-                    _ => "stat_3",
-                };
-                (name, *r)
-            })
-            .collect();
-        assert_pairwise_non_overlapping(&stat_pairs);
+        let net_b = layout.net_bar.expect("network progress bar");
+        let disk_b = layout.disk_bar.expect("disk progress bar");
+        assert_pairwise_non_overlapping(&[
+            ("stat0", layout.stat_cells[0]),
+            ("stat1", layout.stat_cells[1]),
+            ("stat2", layout.stat_cells[2]),
+            ("net_lbl", net_b.label_row),
+            ("net_bar", net_b.bar_rect),
+            ("disk_lbl", disk_b.label_row),
+            ("disk_bar", disk_b.bar_rect),
+            ("eta", layout.eta_rect),
+            ("action_btn", layout.action_btn),
+        ]);
 
-        assert_eq!(g.net_bars.len(), net.len());
-        assert_eq!(g.disk_points.len(), net.len());
-        for (i, bar) in g.net_bars.iter().enumerate() {
-            assert_non_negative(*bar, "net_bar");
-            assert_contains_rect(g.plot_rect, *bar, "net_bar in plot");
-            if i + 1 < g.net_bars.len() {
-                assert!(!rects_overlap(*bar, g.net_bars[i + 1]));
+        // Render and assert strictly 3 legend stats, zero "TOTAL" / "Current", zero text Pause/Cancel buttons.
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+            let data = ActiveTopSectionData {
+                net_rate_text: "24.5 MB/s".into(),
+                peak_rate_text: "31.2 MB/s".into(),
+                disk_rate_text: "48.0 MB/s".into(),
+                throttle_text: None,
+                net_bar: Some(ActiveNetBarData {
+                    label: i18n::steam_loc_or("#Downloads_DetailedState_Downloading", "Downloading data"),
+                    bytes_text: i18n::steam_loc_args("#Downloads_DownloadedBytesInProgress_Short", "%1$s / %2$s", &["24.4 MB", "86.9 MB"]),
+                    fraction: 0.28,
+                }),
+                disk_bar: Some(ActiveDiskBarData {
+                    label: i18n::steam_loc_or("#Downloads_DetailedState_Installing", "Installing files"),
+                    percent: 28,
+                    fraction: 0.28,
+                }),
+                fallback_status: None,
+                eta_text: Some(i18n::steam_loc_args("#Downloads_Time_Remaining", "Estimated %1$s remaining", &["3 分钟"])),
+                paused: false,
+            };
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let p = ui.painter();
+                paint_downloads_hero_overlay_and_fade(p, layout.left_rect, 0.40, 1.0);
+                paint_downloads_active_graph(p, &layout, &[0.0, 12e6, 24.5e6, 31.2e6], &[0.0, 20e6, 48e6], s);
+                paint_downloads_active_right_column(p, &layout, &data, true, s);
+                paint_downloads_top_section_shadow(p, top_rect, s);
+            });
+            out.textures_delta.clear();
+            let texts: Vec<&str> = out.shapes.iter().filter_map(|sh| match &sh.shape {
+                Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            }).collect();
+            assert!(texts.contains(&"网络"), "missing #Downloads_Legend_Network: {texts:?}");
+            assert!(texts.contains(&"峰值"), "missing #Downloads_Stats_PeakRate: {texts:?}");
+            assert!(texts.contains(&"磁盘使用量"), "missing #Downloads_Legend_Disk: {texts:?}");
+            assert!(texts.contains(&"正在下载数据"), "missing network bar state: {texts:?}");
+            assert!(texts.contains(&"正在安装文件"), "missing disk bar state: {texts:?}");
+            assert!(texts.contains(&"24.4 MB / 86.9 MB"), "missing short bytes: {texts:?}");
+            assert!(texts.contains(&"28%"), "missing disk percent: {texts:?}");
+            assert!(texts.iter().any(|t| t.contains("估计剩余时间：3 分钟")), "missing ETA: {texts:?}");
+            for forbidden in ["TOTAL", "总计", "当前", "Current", "暂停", "取消", "Pause", "Cancel"] {
+                assert!(!texts.contains(&forbidden), "legacy forbidden label leaked: {forbidden:?} in {texts:?}");
             }
-        }
-        for pt in &g.disk_points {
-            assert!(
-                pt.x >= g.plot_rect.left() - 1e-2
-                    && pt.x <= g.plot_rect.right() + 1e-2
-                    && pt.y >= g.plot_rect.top() - 1e-2
-                    && pt.y <= g.plot_rect.bottom() + 1e-2,
-                "disk point {pt:?} outside plot {:?}",
-                g.plot_rect
-            );
-        }
+            // Focused 36x36 action button paints #FFFFFF fill, and ZERO outer box borders around graph.
+            assert!(out.shapes.iter().any(|sh| matches!(&sh.shape,
+                Shape::Rect(r) if r.rect == layout.action_btn && r.fill == SpPalette::FOCUS_BG)));
+            assert!(!out.shapes.iter().any(|sh| matches!(&sh.shape,
+                Shape::Rect(r) if r.stroke.width > 0.0 && r.rect.width() > 200.0)));
+        });
     }
 
     #[test]
-    fn downloads_page_layout_zero_negative_and_non_overlapping_rects() {
-        let bounds = logical_viewport(1280.0, 800.0, 1.0);
-        let layout = layout_downloads_page(
-            bounds,
-            &[10_000_000.0, 25_000_000.0, 50_000_000.0],
-            &[8_000_000.0, 30_000_000.0, 45_000_000.0],
-            true,
-            [
-                (DownloadQueueBucket::UpNext, 2),
-                (DownloadQueueBucket::Scheduled, 1),
-                (DownloadQueueBucket::Completed, 2),
-            ],
-            1.0,
-        );
+    fn re8_idle_glow_empty_sections_spaced_counts_and_paused_mini_bar() {
+        assert!(!show_remote_client_management(0));
+        assert!(show_remote_client_management(1));
+        assert!(download_section_visible(0, 0));
+        assert!(!download_section_visible(1, 0));
+        assert!(!download_section_visible(2, 0));
+        assert!(!download_section_visible(3, 0));
+        assert!(download_section_visible(1, 3));
+        assert!(download_section_visible(3, 1));
+        assert_eq!(format_download_section_count(0), "( 0 )");
+        assert_eq!(format_download_section_count(3), "( 3 )");
 
-        let hero = layout.hero.as_ref().expect("hero should exist");
-        assert_pairwise_non_overlapping(&[
-            ("hero.art", hero.art_rect),
-            ("hero.title", hero.title_rect),
-            ("hero.progress", hero.progress_bar),
-            ("hero.pause", hero.pause_resume_btn),
-            ("hero.cancel", hero.cancel_btn),
-        ]);
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+            let s = STEAMOS_VIEWS_DPR;
+            let top_rect = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, DOWNLOADS_BANNER_HEIGHT_CSS * s));
+            let hdr_rect = Rect::from_min_size(pos2(24.0 * s, 257.0 * s), vec2(1305.5 * s, 25.0 * s));
+            let paused_rect = Rect::from_min_size(pos2(1052.5 * s, 376.0 * s), vec2(217.0 * s, 83.0 * s));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let p = ui.painter();
+                paint_downloads_idle_top_section(p, top_rect, s);
+                paint_download_section_header(p, hdr_rect, "即将进行", Some(0), Some("已启用自动更新"), s);
+                paint_downloads_paused_mini_bar(p, paused_rect, "已暂停", 42, false, s);
+                for (i, icon) in [
+                    DownloadActionIcon::DownloadTray,
+                    DownloadActionIcon::Pause,
+                    DownloadActionIcon::Play,
+                    DownloadActionIcon::Reload,
+                ].into_iter().enumerate() {
+                    let r = Rect::from_min_size(pos2(40.0 + i as f32 * 40.0, 500.0), vec2(20.0, 20.0));
+                    paint_download_action_icon(p, r, icon, Color32::WHITE);
+                }
+            });
+            out.textures_delta.clear();
 
-        let mut top_level = vec![
-            ("graph", layout.graph.outer),
-            ("manage_pill", layout.manage_pill),
-            ("hero", hero.container),
-        ];
-        for sec in &layout.sections {
-            top_level.push(("sec.header", sec.header_rect));
-            for row in &sec.rows {
-                top_level.push(("sec.row", row.container));
-                assert_pairwise_non_overlapping(&[
-                    ("row.art", row.art_rect),
-                    ("row.text", row.text_rect),
-                    ("row.action", row.action_rect),
-                ]);
+            // Idle glow + bottom shadow emit vertex-colored meshes (at least 2 meshes: glow + shadow).
+            let meshes = out.shapes.iter().filter(|sh| matches!(&sh.shape, Shape::Mesh(_))).count();
+            assert!(meshes >= 2, "expected idle radial glow + bottom shadow meshes, got {meshes}");
+            // Section header emits "( 0 )" with inner spaces, and paused mini-bar emits "已暂停" + "42%".
+            let texts: Vec<&str> = out.shapes.iter().filter_map(|sh| match &sh.shape {
+                Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            }).collect();
+            assert!(texts.contains(&"( 0 )"), "expected inner-spaced count: {texts:?}");
+            assert!(texts.contains(&"已暂停"), "expected paused label: {texts:?}");
+            assert!(texts.contains(&"42%"), "expected paused percent: {texts:?}");
+            // Action icons are pure vector shapes (zero font-glyph downloads/info/play chars).
+            for txt in &texts {
+                assert!(!txt.contains('⬇') && !txt.contains('ⓘ') && !txt.contains('▶'));
             }
-        }
-        assert_pairwise_non_overlapping(&top_level);
-
-        // Verify bucket labels match localized headings.
-        assert_eq!(DownloadQueueBucket::UpNext.label(), i18n::t!("Up next"));
-        assert_eq!(DownloadQueueBucket::Scheduled.label(), i18n::t!("Scheduled"));
-        assert_eq!(DownloadQueueBucket::Completed.label(), i18n::t!("Completed"));
+        });
     }
 
     #[test]
@@ -3176,25 +3394,18 @@ mod tests {
     fn tiny_viewport_all_views_zero_negative_and_non_overlapping_rects() {
         let tiny = Rect::from_min_size(Pos2::ZERO, vec2(40.0, 30.0));
 
-        let dl = layout_downloads_page(
-            tiny,
-            &[100.0, 200.0],
-            &[50.0, 150.0],
-            true,
-            [
-                (DownloadQueueBucket::UpNext, 1),
-                (DownloadQueueBucket::Scheduled, 1),
-                (DownloadQueueBucket::Completed, 1),
-            ],
-            1.0,
-        );
-        assert_non_negative(dl.graph.outer, "tiny.dl.graph");
-        assert_non_negative(dl.graph.plot_rect, "tiny.dl.plot");
-        if let Some(hero) = &dl.hero {
-            assert_non_negative(hero.container, "tiny.dl.hero");
-            assert_non_negative(hero.progress_bar, "tiny.dl.progress");
-            assert_non_negative(hero.pause_resume_btn, "tiny.dl.pause");
-            assert_non_negative(hero.cancel_btn, "tiny.dl.cancel");
+        let dl = layout_downloads_active_top_section(tiny, true, true, true, true, 1.0);
+        assert_non_negative(dl.left_rect, "tiny.dl.left");
+        assert_non_negative(dl.right_rect, "tiny.dl.right");
+        assert_non_negative(dl.graph_rect, "tiny.dl.graph");
+        assert_non_negative(dl.action_btn, "tiny.dl.action_btn");
+        if let Some(nb) = dl.net_bar {
+            assert_non_negative(nb.label_row, "tiny.dl.net_lbl");
+            assert_non_negative(nb.bar_rect, "tiny.dl.net_bar");
+        }
+        if let Some(db) = dl.disk_bar {
+            assert_non_negative(db.label_row, "tiny.dl.disk_lbl");
+            assert_non_negative(db.bar_rect, "tiny.dl.disk_bar");
         }
 
         let fc = layout_friends_chat_page(
@@ -3421,22 +3632,22 @@ mod tests {
                 );
             }
 
-            let dl = layout_downloads_page(
-                vp,
-                &[1000.0],
-                &[1000.0],
+            let dl = layout_downloads_active_top_section(
+                Rect::from_min_size(Pos2::ZERO, vec2(vp.width(), DOWNLOADS_BANNER_HEIGHT_CSS)),
                 true,
-                [
-                    (DownloadQueueBucket::UpNext, 1),
-                    (DownloadQueueBucket::Scheduled, 0),
-                    (DownloadQueueBucket::Completed, 0),
-                ],
+                true,
+                false,
+                true,
                 scale,
             );
-            let hero = dl.hero.as_ref().expect("hero");
-            assert!(hero.pause_resume_btn.height() >= MIN_INTERACTIVE_HEIGHT - 1e-3);
-            assert!(hero.cancel_btn.height() >= MIN_INTERACTIVE_HEIGHT - 1e-3);
-            assert!(dl.sections[0].rows[0].action_rect.height() >= MIN_INTERACTIVE_HEIGHT - 1e-3);
+            assert_non_negative(dl.left_rect, "dl.left");
+            assert_non_negative(dl.right_rect, "dl.right");
+            assert_non_negative(dl.action_btn, "dl.action_btn");
+            let row = layout_download_queue_row(
+                Rect::from_min_size(Pos2::ZERO, vec2(vp.width(), DOWNLOADS_ROW_HEIGHT_CSS)),
+                scale,
+            );
+            assert!(row.action_rect.height() >= MIN_INTERACTIVE_HEIGHT - 1e-3);
         }
 
         // NaN bounds produce strictly finite non-negative rects.
@@ -3475,24 +3686,12 @@ mod tests {
     }
 
     #[test]
-    fn b8_downloads_manage_pill_and_136x63_5_compact_rows_match_142_golden() {
-        let vp = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+    fn b8_downloads_compact_rows_match_142_golden() {
         let s = STEAMOS_VIEWS_DPR;
-        let dl = layout_downloads_page(
-            vp,
-            &[12_000_000.0, 48_000_000.0],
-            &[8_000_000.0, 32_000_000.0],
-            false,
-            [
-                (DownloadQueueBucket::UpNext, 1),
-                (DownloadQueueBucket::Scheduled, 2),
-                (DownloadQueueBucket::Completed, 1),
-            ],
+        let row = layout_download_queue_row(
+            Rect::from_min_size(pos2(12.0 * s, 376.0 * s), vec2(1329.5 * s, DOWNLOADS_ROW_HEIGHT_CSS * s)),
             s,
         );
-        assert!(dl.manage_pill.height() >= MIN_INTERACTIVE_HEIGHT - 1e-3);
-        assert!(!rects_overlap(dl.graph.outer, dl.manage_pill));
-        let row = &dl.sections[0].rows[0];
         assert!((row.container.height() / s - DOWNLOADS_ROW_HEIGHT_CSS).abs() < 1e-2);
         assert!((row.art_rect.width() / s - DOWNLOADS_ART_WIDTH_CSS).abs() < 0.5);
         assert!((row.art_rect.height() / s - DOWNLOADS_ART_HEIGHT_CSS).abs() < 0.5);
@@ -3621,29 +3820,15 @@ mod tests {
     }
 
     #[test]
-    fn re3_downloads_240px_hero_and_bottom_left_manage_pill_match_golden() {
-        let vp = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+    fn re3_downloads_240px_top_section_and_active_split_match_golden() {
         let s = STEAMOS_VIEWS_DPR;
         assert_eq!(DOWNLOADS_BANNER_HEIGHT_CSS, 240.0);
-        let dl = layout_downloads_page(
-            vp,
-            &[12_000_000.0, 48_000_000.0],
-            &[8_000_000.0, 32_000_000.0],
-            false,
-            [
-                (DownloadQueueBucket::UpNext, 0),
-                (DownloadQueueBucket::Scheduled, 3),
-                (DownloadQueueBucket::Completed, 0),
-            ],
-            s,
-        );
-        assert!((dl.hero_bottom / s - 240.0).abs() < 0.5);
-        assert!((dl.manage_pill.left() / s - DOWNLOADS_MANAGE_PILL_X_CSS).abs() < 0.5);
-        assert!(dl.manage_pill.top() / s >= 200.0 && dl.manage_pill.top() / s <= 207.0);
-        assert!(dl.manage_pill.bottom() <= dl.hero_bottom + 1e-2);
-        assert!(!rects_overlap(dl.graph.outer, dl.manage_pill));
-        // Section header begins at y = 257 CSS px (`tb1d1.library.downloads.layout.json`).
-        assert!((dl.sections[0].header_rect.top() / s - 257.0).abs() < 0.5);
+        let top_rect = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, DOWNLOADS_BANNER_HEIGHT_CSS * s));
+        let active = layout_downloads_active_top_section(top_rect, true, false, false, true, s);
+        assert!((active.top_rect.bottom() / s - 240.0).abs() < 0.5);
+        assert!((active.left_rect.width() / s - 743.66).abs() < 2.0);
+        assert!((active.right_rect.top() / s - 40.0).abs() < 0.5);
+        assert!((active.right_rect.bottom() / s - 240.0).abs() < 0.5);
     }
 
     #[test]

@@ -295,37 +295,25 @@ pub(super) fn apply_interface_skin_step(bp: &mut BigPicture, f: &mut Frame, ctx:
     f.actions.push(Action::Toast(format!("{}: {}", t!("Interface Skin"), label)));
 }
 
-pub(super) fn appearance_identity_and_theme_rows(active_skin: ActiveSkin, themes_list: &[(Option<String>, String)], active_theme_id: Option<&str>) -> Vec<Row> {
-    let skin_idx = ActiveSkin::ALL
+pub(super) fn appearance_identity_and_theme_rows(
+    _active_skin: ActiveSkin,
+    themes_list: &[(Option<String>, String)],
+    active_theme_id: Option<&str>,
+) -> Vec<Row> {
+    themes_list
         .iter()
-        .position(|skin| *skin == active_skin)
-        .unwrap_or(0);
-    let skin_label = match active_skin {
-        ActiveSkin::AuroraDefault => t!("Aurora Default"),
-        ActiveSkin::SteamGameMode => t!("Steam Game Mode"),
-    };
-    let mut out: Vec<Row> = vec![choice(
-        "appearance-interface-skin",
-        t!("Interface Skin"),
-        active_skin.description_for_lang(i18n::language()),
-        skin_label.to_string(),
-        skin_idx == 0,
-        skin_idx + 1 >= ActiveSkin::ALL.len(),
-        step_act(apply_interface_skin_step),
-    )];
-    out.extend(themes_list.iter().map(|(id, name)| {
-        let selected = id.clone();
-        Row::Button {
-            key: format!("theme-{}", id.as_deref().unwrap_or("default")),
-            icon: icons::PAINT,
-            label: name.clone(),
-            danger: false,
-            checked: id.as_deref() == active_theme_id,
-            act: act(move |_, f, _| f.actions.push(Action::ActivateTheme(selected))),
-        }
-    }));
-
-    out
+        .map(|(id, name)| {
+            let selected = id.clone();
+            Row::Button {
+                key: format!("theme-{}", id.as_deref().unwrap_or("default")),
+                icon: icons::PAINT,
+                label: name.clone(),
+                danger: false,
+                checked: id.as_deref() == active_theme_id,
+                act: act(move |_, f, _| f.actions.push(Action::ActivateTheme(selected))),
+            }
+        })
+        .collect()
 }
 
 pub(super) fn appearance_reload_theme_row() -> Row {
@@ -524,8 +512,7 @@ pub(super) fn overlay_rows(flags: AppFlags) -> Vec<Row> {
     out
 }
 
-pub(super) fn appearance_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
-    let active_skin = current_active_skin(ctx, &mut bp.settings);
+pub(super) fn appearance_rows(bp: &mut BigPicture, f: &mut Frame) -> Vec<Row> {
     let themes_list = bp
         .settings
         .themes
@@ -540,7 +527,11 @@ pub(super) fn appearance_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
         })
         .clone();
 
-    let mut out = appearance_identity_and_theme_rows(active_skin, &themes_list, f.app.prefs.active_theme_id.as_deref());
+    let mut out = appearance_identity_and_theme_rows(
+        ActiveSkin::SteamGameMode,
+        &themes_list,
+        f.app.prefs.active_theme_id.as_deref(),
+    );
 
     // Active theme options (Bool, Select, Slider) right inside Big Picture!
     let active_options = {

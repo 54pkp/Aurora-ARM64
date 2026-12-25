@@ -42,7 +42,7 @@ pub(crate) mod osk_prefs;
 #[cfg(target_os = "linux")]
 pub(crate) mod web_input;
 mod paint;
-pub(crate) use paint::is_steam_skin_ctx;
+pub(crate) use steam_skin_switch::is_steam_skin_ctx;
 pub(crate) mod perf_hud_layout;
 pub(crate) mod pin_modal;
 mod pinyin;
@@ -2652,52 +2652,18 @@ impl BigPicture {
         self.skin.active_skin().is_steam_game_mode()
     }
 
-    /// Synchronizes `self.skin` bidirectionally with `egui::Context` temp storage
-    /// (`Id::unique("aurora_active_skin")`), then updates global `egui::Style` and
-    /// the per-frame thread-local skin flag.
-    ///
-    /// - When `settings.rs` toggles the skin via `ctx.data_mut`, this pulls the new
-    ///   skin into `self.skin` so chrome, style patching, and all screens stay in lockstep.
-    /// - When `self.skin` changes directly (or on startup before `ctx` has temp data),
-    ///   this publishes `self.skin.active_skin()` into `ctx` so every screen's
-    ///   `is_steam_skin(ctx)` sees it immediately.
+    /// Publish the current skin before painting. A reused viewport may still
+    /// carry a legacy skin, but its temporary data cannot change this model.
     pub(crate) fn sync_skin_with_ctx(&mut self, ctx: &egui::Context) {
-        let key = Id::unique("aurora_active_skin");
         let rev = self.skin.change_revision();
-        let ctx_skin = ctx.data(|d| d.get_temp::<steam_skin_switch::ActiveSkin>(key));
-        let mut skin_changed = false;
-        match self.skin_synced_rev {
-            Some(prev_rev) if prev_rev != rev => {
-                // `self.skin` changed directly since last sync — push to `ctx`.
-                let active = self.skin.active_skin();
-                ctx.data_mut(|d| d.insert_temp(key, active));
-                self.skin_synced_rev = Some(rev);
-                skin_changed = true;
-            }
-            _ => match ctx_skin {
-                Some(live) if live != self.skin.active_skin() => {
-                    // `ctx` temp data changed (e.g. via `settings::apply_live_skin`) — pull into `self.skin`.
-                    self.skin.set_skin(live);
-                    self.skin_synced_rev = Some(self.skin.change_revision());
-                    skin_changed = true;
-                }
-                Some(_) => {
-                    self.skin_synced_rev = Some(rev);
-                }
-                None => {
-                    // First frame or fresh context — publish `self.skin` to `ctx`.
-                    let active = self.skin.active_skin();
-                    ctx.data_mut(|d| d.insert_temp(key, active));
-                    self.skin_synced_rev = Some(rev);
-                }
-            },
-        }
+        let skin_changed = self.skin_synced_rev.replace(rev).is_some_and(|old| old != rev);
         if skin_changed {
             self.scroll.clear();
             self.bar_hide = 0.0;
         }
         let reduced_motion = paint::is_reduced_motion_ctx(ctx);
         ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("aurora_active_skin"), self.skin.active_skin());
             let rm_key = Id::unique("aurora_decky_live_reduced_motion");
             let hc_key = Id::unique("aurora_decky_live_high_contrast");
             let sc_key = Id::unique("aurora_decky_live_scale_pct");
@@ -5931,17 +5897,12 @@ mod layout_tests {
     }
 
     #[test]
-    fn steam_skin_defaults_to_aurora_and_syncs_style_idempotently() {
+    fn steam_skin_defaults_to_steam_game_mode_and_syncs_style_idempotently() {
         let ctx = egui::Context::default();
         let baseline_panel_fill = ctx.global_style().visuals.panel_fill;
 
         let mut bp = BigPicture::default();
-        assert_eq!(bp.skin.active_skin(), steam_skin_switch::ActiveSkin::AuroraDefault);
-        assert!(!bp.is_steam_skin());
-        bp.skin.sync_egui_style(&ctx);
-        assert_eq!(ctx.global_style().visuals.panel_fill, baseline_panel_fill);
-
-        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+        assert_eq!(bp.skin.active_skin(), steam_skin_switch::ActiveSkin::SteamGameMode);
         assert!(bp.is_steam_skin());
         bp.skin.sync_egui_style(&ctx);
         assert_eq!(ctx.global_style().visuals.panel_fill, Color32::from_rgb(0x14, 0x1A, 0x21));
@@ -5950,6 +5911,11 @@ mod layout_tests {
         assert!(!bp.is_steam_skin());
         bp.skin.sync_egui_style(&ctx);
         assert_eq!(ctx.global_style().visuals.panel_fill, baseline_panel_fill);
+
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+        assert!(bp.is_steam_skin());
+        bp.skin.sync_egui_style(&ctx);
+        assert_eq!(ctx.global_style().visuals.panel_fill, Color32::from_rgb(0x14, 0x1A, 0x21));
 
         assert!(is_bar_id(top_search_id()));
         assert!(is_bar_id(top_download_id()));
@@ -5964,36 +5930,32 @@ mod layout_tests {
         }
         assert!(!FRAME_STEAM_SKIN.with(std::cell::Cell::get));
 
-        // Bidirectional sync with egui::Context temp storage (`aurora_active_skin`).
+        // Every new context receives the authoritative Game Mode skin.
         let ctx2 = egui::Context::default();
-        let baseline2 = ctx2.global_style().visuals.panel_fill;
         let mut bp2 = BigPicture::default();
         bp2.sync_skin_with_ctx(&ctx2);
         assert_eq!(
             ctx2.data(|d| d.get_temp::<steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))),
-            Some(steam_skin_switch::ActiveSkin::AuroraDefault)
+            Some(steam_skin_switch::ActiveSkin::SteamGameMode)
         );
-        // Simulate Settings toggling the skin via ctx temp data.
+        assert!(bp2.is_steam_skin());
+        assert!(FRAME_STEAM_SKIN.with(std::cell::Cell::get));
+        assert_eq!(ctx2.global_style().visuals.panel_fill, Color32::from_rgb(0x14, 0x1A, 0x21));
+        // Stale data from an older viewport must be overwritten, never adopted.
         ctx2.data_mut(|d| {
             d.insert_temp(
                 Id::unique("aurora_active_skin"),
-                steam_skin_switch::ActiveSkin::SteamGameMode,
+                steam_skin_switch::ActiveSkin::AuroraDefault,
             )
         });
         bp2.sync_skin_with_ctx(&ctx2);
         assert!(bp2.is_steam_skin());
         assert!(FRAME_STEAM_SKIN.with(std::cell::Cell::get));
-        assert_eq!(ctx2.global_style().visuals.panel_fill, Color32::from_rgb(0x14, 0x1A, 0x21));
-        // Direct mutation on `bp2.skin` pushes back into `ctx2` and restores style.
-        bp2.skin.set_skin(steam_skin_switch::ActiveSkin::AuroraDefault);
-        bp2.sync_skin_with_ctx(&ctx2);
-        assert!(!bp2.is_steam_skin());
-        assert!(!FRAME_STEAM_SKIN.with(std::cell::Cell::get));
         assert_eq!(
             ctx2.data(|d| d.get_temp::<steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))),
-            Some(steam_skin_switch::ActiveSkin::AuroraDefault)
+            Some(steam_skin_switch::ActiveSkin::SteamGameMode)
         );
-        assert_eq!(ctx2.global_style().visuals.panel_fill, baseline2);
+        assert_eq!(ctx2.global_style().visuals.panel_fill, Color32::from_rgb(0x14, 0x1A, 0x21));
     }
 
     #[test]
@@ -6096,16 +6058,24 @@ mod layout_tests {
         assert!(bp.scroll.contains_key(&home_key));
         assert!((bp.bar_hide - 0.85).abs() < 1e-4);
 
-        // Skin toggle via ctx temp data clears scroll, resets bar_hide, and invalidates cached Decky CSS.
+        // A stale skin in the context should not interrupt scrolling.
         ctx.data_mut(|d| {
             d.insert_temp(Id::unique("aurora_decky_live_theme_css"), String::from(":root { --stale: 1; }"));
             d.insert_temp(
                 Id::unique("aurora_active_skin"),
-                steam_skin_switch::ActiveSkin::SteamGameMode,
+                steam_skin_switch::ActiveSkin::AuroraDefault,
             );
         });
         bp.sync_skin_with_ctx(&ctx);
         assert!(bp.is_steam_skin());
+        assert!(steam_skin_switch::is_steam_skin_ctx(&ctx));
+        assert!(bp.scroll.contains_key(&home_key));
+        assert!((bp.bar_hide - 0.85).abs() < 1e-4);
+
+        // An explicit model change still invalidates layout and Decky CSS.
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::AuroraDefault);
+        bp.sync_skin_with_ctx(&ctx);
+        assert!(!bp.is_steam_skin());
         assert!(bp.scroll.is_empty());
         assert_eq!(bp.bar_hide, 0.0);
         assert!(
@@ -6119,9 +6089,9 @@ mod layout_tests {
         // Direct skin toggle via `bp.skin.set_skin` also clears scroll and resets bar_hide.
         bp.scroll.insert(home_key.clone(), make_scroller(240.0));
         bp.bar_hide = 1.0;
-        bp.skin.set_skin(steam_skin_switch::ActiveSkin::AuroraDefault);
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
         bp.sync_skin_with_ctx(&ctx);
-        assert!(!bp.is_steam_skin());
+        assert!(bp.is_steam_skin());
         assert!(bp.scroll.is_empty());
         assert_eq!(bp.bar_hide, 0.0);
 
@@ -6151,6 +6121,7 @@ mod layout_tests {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
         let mut bp = BigPicture::default();
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::AuroraDefault);
         let (ts_aurora, inset_aurora) = bp.toast_metrics(&ctx, screen, 1.0);
         assert!((1.0..=2.2).contains(&ts_aurora));
         let s = bp.compute_scale(&ctx, screen, 1.0);

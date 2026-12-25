@@ -237,6 +237,8 @@ pub(super) fn project(section: usize, themes_open: bool, mut rows: Vec<Row>) -> 
     if section != host::APPEARANCE {
         return rows;
     }
+    // Official SteamOS Settings -> Customization never renders an Interface Skin row.
+    rows.retain(|row| row_key(row) != Some(SKIN));
     let Some(first) = rows.iter().position(is_theme) else {
         return rows;
     };
@@ -263,12 +265,6 @@ pub(super) fn project(section: usize, themes_open: bool, mut rows: Vec<Row>) -> 
                 host::Act::Themes(ThemeIntent::Enter),
             ),
         );
-        if let Some(index) = rows.iter().position(|row| row_key(row) == Some(SKIN)) {
-            if index != 0 {
-                let skin = rows.remove(index);
-                rows.insert(0, skin);
-            }
-        }
     }
     rows
 }
@@ -388,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn only_theme_keys_move_and_empty_page_gets_no_fake_entry() {
+    fn only_theme_keys_move_and_interface_skin_row_is_omitted_from_customization() {
         let rows = || {
             vec![
                 button("unrelated-one"),
@@ -401,7 +397,11 @@ mod tests {
         };
         assert_eq!(
             keys(&project(host::APPEARANCE, false, rows())),
-            [SKIN, "unrelated-one", THEME_ENTRY, "unrelated-two"],
+            ["unrelated-one", THEME_ENTRY, "unrelated-two"],
+        );
+        assert!(
+            !keys(&project(host::APPEARANCE, false, rows())).contains(&SKIN),
+            "Settings -> Customization must not render appearance-interface-skin"
         );
         assert_eq!(
             keys(&project(host::APPEARANCE, true, rows())),
@@ -412,10 +412,7 @@ mod tests {
                 "theme-reload"
             ],
         );
-        assert_eq!(
-            keys(&project(host::APPEARANCE, false, vec![button(SKIN)])),
-            [SKIN]
-        );
+        assert!(keys(&project(host::APPEARANCE, false, vec![button(SKIN)])).is_empty());
         // Even a same-named key on another category cannot enter this subpage.
         assert_eq!(
             keys(&project(host::STORAGE, true, vec![button(DEFAULT_THEME)])),
@@ -1833,7 +1830,7 @@ mod categories {
                 NOTIFICATIONS => notifications::notification_rows(bp, flags),
                 CONTROLLER => controller::controller_rows(bp, f, ctx, steam_skin),
                 OVERLAY => notifications::overlay_rows(flags),
-                APPEARANCE => notifications::appearance_rows(bp, f, ctx),
+                APPEARANCE => notifications::appearance_rows(bp, f),
                 ACCOUNT => account::account_rows(bp, f, flags, steam_launcher),
                 #[cfg(target_os = "linux")]
                 COMPATIBILITY => notifications::compatibility_rows(bp),

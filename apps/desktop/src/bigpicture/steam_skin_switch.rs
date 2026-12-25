@@ -22,10 +22,10 @@ pub(crate) const SKIN_PREFERENCE_SCHEMA_VERSION: u32 = 1;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActiveSkin {
-    /// Aurora's native Big Picture theme.
-    #[default]
+    /// Aurora's native Big Picture theme (retained for unit-test isolation only).
     AuroraDefault,
-    /// Valve SteamOS / Steam Deck Game Mode visual skin.
+    /// Valve SteamOS / Steam Deck Game Mode visual skin (sole canonical default).
+    #[default]
     SteamGameMode,
 }
 
@@ -64,11 +64,14 @@ impl ActiveSkin {
 }
 
 /// Returns `true` when [`ActiveSkin::SteamGameMode`] is active in `ctx` temp storage.
+/// Missing temp storage (e.g. frame-0 on a fresh secondary/layer `egui::Context`
+/// before frame-1 sync) defaults to [`ActiveSkin::SteamGameMode`].
 #[inline]
 pub(crate) fn is_steam_skin_ctx(ctx: &egui::Context) -> bool {
     ctx.data(|d| {
         d.get_temp::<ActiveSkin>(egui::Id::unique("aurora_active_skin"))
-            .is_some_and(ActiveSkin::is_steam_game_mode)
+            .unwrap_or(ActiveSkin::SteamGameMode)
+            .is_steam_game_mode()
     })
 }
 
@@ -141,12 +144,22 @@ impl Default for SkinPreferenceStore {
     fn default() -> Self {
         Self {
             schema_version: SKIN_PREFERENCE_SCHEMA_VERSION,
-            active_skin: ActiveSkin::AuroraDefault,
+            active_skin: ActiveSkin::SteamGameMode,
         }
     }
 }
 
 impl SkinPreferenceStore {
+    /// Clamps/migrates any legacy persisted `AuroraDefault` preference to
+    /// [`ActiveSkin::SteamGameMode`] so production Game Mode always boots in
+    /// Steam Game Mode.
+    fn clamp_to_steam_game_mode(mut self) -> Self {
+        if self.active_skin.is_aurora_default() {
+            self.active_skin = ActiveSkin::SteamGameMode;
+        }
+        self
+    }
+
     /// Currently selected skin.
     pub(crate) const fn active_skin(&self) -> ActiveSkin {
         self.active_skin
@@ -166,9 +179,10 @@ impl SkinPreferenceStore {
         serde_json::to_string_pretty(self)
     }
 
-    /// Deserializes preferences from JSON.
+    /// Deserializes preferences from JSON, migrating any legacy `"aurora_default"`
+    /// payload to [`ActiveSkin::SteamGameMode`].
     pub(crate) fn from_json(raw: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(raw)
+        serde_json::from_str::<Self>(raw).map(Self::clamp_to_steam_game_mode)
     }
 
     /// Default Aurora-owned persistence path (`~/.local/state/aurora-odin/skin_preference.json`
@@ -197,12 +211,14 @@ impl SkinPreferenceStore {
         }
     }
 
-    /// Loads preferences from [`Self::default_path()`], defaulting to [`ActiveSkin::AuroraDefault`]
-    /// if the file does not exist or cannot be parsed.
+    /// Loads preferences from [`Self::default_path()`], defaulting to [`ActiveSkin::SteamGameMode`]
+    /// if the file does not exist or cannot be parsed, and migrating any legacy persisted
+    /// `"aurora_default"` to [`ActiveSkin::SteamGameMode`].
     pub(crate) fn load_default() -> Self {
         Self::default_path()
             .and_then(|path| Self::load_from_path(&path).ok())
             .unwrap_or_default()
+            .clamp_to_steam_game_mode()
     }
 
     /// Loads preferences from a JSON file on disk.
@@ -257,10 +273,19 @@ struct StyleBaseline {
 /// Idempotent `egui::Visuals` & `egui::Spacing` patcher that transforms the
 /// style for [`ActiveSkin::SteamGameMode`] and restores the exact captured
 /// Aurora baseline on switch-back to [`ActiveSkin::AuroraDefault`].
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct SkinStylePatch {
     baseline: Option<StyleBaseline>,
     applied_skin: ActiveSkin,
+}
+
+impl Default for SkinStylePatch {
+    fn default() -> Self {
+        Self {
+            baseline: None,
+            applied_skin: ActiveSkin::AuroraDefault,
+        }
+    }
 }
 
 impl SkinStylePatch {
@@ -436,9 +461,10 @@ impl SteamSkinSwitcher {
     }
 
     /// Creates a switcher loaded from [`SkinPreferenceStore::load_default()`],
-    /// defaulting to [`ActiveSkin::AuroraDefault`] when no preference exists.
+    /// defaulting to [`ActiveSkin::SteamGameMode`] and migrating any legacy
+    /// persisted `"aurora_default"` to [`ActiveSkin::SteamGameMode`].
     pub(crate) fn load_default() -> Self {
-        Self::new(SkinPreferenceStore::load_default())
+        Self::new(SkinPreferenceStore::load_default().clamp_to_steam_game_mode())
     }
 
     /// Currently active skin.
@@ -614,25 +640,66 @@ mod tests {
     }
 
     #[test]
-    fn preference_store_serde_round_trip_and_disk_persistence() {
-        for skin in ActiveSkin::ALL {
-            let mut original = SkinPreferenceStore::default();
-            original.set_active_skin(skin);
-            let pretty = original.to_json_pretty().expect("pretty json serialization");
-            let from_pretty =
-                SkinPreferenceStore::from_json(&pretty).expect("pretty json deserialization");
-            assert_eq!(from_pretty, original);
-        }
+    fn re8_g1_sole_steam_game_mode_default_legacy_clamp_and_frame0_ctx() {
+        // (a) Canonical default is SteamGameMode.
+        assert_eq!(ActiveSkin::default(), ActiveSkin::SteamGameMode);
+        assert_eq!(SkinPreferenceStore::default().active_skin(), ActiveSkin::SteamGameMode);
+        assert_eq!(SteamSkinSwitcher::default().active_skin(), ActiveSkin::SteamGameMode);
 
-        let minimal = SkinPreferenceStore::from_json(r#"{"active_skin":"steam_game_mode"}"#)
-            .expect("partial json should deserialize");
+        // (b) Loading persisted legacy "aurora_default" JSON or disk file clamps/migrates to SteamGameMode.
+        let legacy_json = r#"{"schema_version":1,"active_skin":"aurora_default"}"#;
+        let migrated = SkinPreferenceStore::from_json(legacy_json)
+            .expect("legacy aurora_default json should parse and migrate");
+        assert_eq!(migrated.active_skin(), ActiveSkin::SteamGameMode);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("skin_preference.json");
+        std::fs::write(&path, legacy_json).expect("write legacy preference");
+        let loaded = SkinPreferenceStore::load_from_path(&path)
+            .expect("load legacy preference from disk");
+        assert_eq!(loaded.active_skin(), ActiveSkin::SteamGameMode);
+
+        // (c) Missing temp storage on a fresh egui::Context defaults to SteamGameMode (frame-0 safe).
+        let fresh_ctx = egui::Context::default();
+        assert!(is_steam_skin_ctx(&fresh_ctx));
+
+        // Explicit AuroraDefault temp entry remains respected for unit-test isolation.
+        fresh_ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::AuroraDefault);
+        });
+        assert!(!is_steam_skin_ctx(&fresh_ctx));
+
+        fresh_ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+        });
+        assert!(is_steam_skin_ctx(&fresh_ctx));
+    }
+
+    #[test]
+    fn preference_store_serde_round_trip_and_disk_persistence() {
+        let original = SkinPreferenceStore::default();
+        assert_eq!(original.active_skin(), ActiveSkin::SteamGameMode);
+        let pretty = original.to_json_pretty().expect("pretty json serialization");
+        let from_pretty =
+            SkinPreferenceStore::from_json(&pretty).expect("pretty json deserialization");
+        assert_eq!(from_pretty, original);
+
+        // Persisted legacy AuroraDefault payloads migrate to SteamGameMode on load.
+        let mut legacy = SkinPreferenceStore::default();
+        assert!(legacy.set_active_skin(ActiveSkin::AuroraDefault));
+        let legacy_pretty = legacy.to_json_pretty().expect("legacy json serialization");
+        let migrated = SkinPreferenceStore::from_json(&legacy_pretty)
+            .expect("legacy json deserialization");
+        assert_eq!(migrated.active_skin(), ActiveSkin::SteamGameMode);
+
+        let minimal = SkinPreferenceStore::from_json(r#"{}"#)
+            .expect("empty json should default to SteamGameMode");
         assert_eq!(minimal.schema_version, SKIN_PREFERENCE_SCHEMA_VERSION);
         assert_eq!(minimal.active_skin(), ActiveSkin::SteamGameMode);
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("nested").join("skin_pref.json");
-        let mut store = SkinPreferenceStore::default();
-        assert!(store.set_active_skin(ActiveSkin::SteamGameMode));
+        let store = SkinPreferenceStore::default();
         store.save_to_path(&path).expect("save skin preference");
         let loaded = SkinPreferenceStore::load_from_path(&path).expect("load skin preference");
         assert_eq!(loaded, store);
@@ -717,23 +784,23 @@ mod tests {
         });
 
         let mut switcher = SteamSkinSwitcher::default();
-        assert_eq!(switcher.active_skin(), ActiveSkin::AuroraDefault);
+        assert_eq!(switcher.active_skin(), ActiveSkin::SteamGameMode);
         assert_eq!(switcher.change_revision(), 0);
 
-        assert!(!switcher.set_skin_and_apply_ctx(&ctx, ActiveSkin::AuroraDefault));
-        assert_eq!(switcher.change_revision(), 0);
-        assert_style_visuals_and_spacing_eq(&ctx.global_style(), &baseline);
-
-        assert!(switcher.set_skin_and_apply_ctx(&ctx, ActiveSkin::SteamGameMode));
-        assert_eq!(switcher.change_revision(), 1);
+        // Initial sync captures Aurora desktop baseline and patches Steam Game Mode style.
+        switcher.sync_egui_style(&ctx);
         assert_eq!(ctx.global_style().visuals.panel_fill, steam_palette::BG_BASE);
         assert_eq!(ctx.global_style().spacing.interact_size, vec2(44.0, 44.0));
 
+        assert!(!switcher.set_skin_and_apply_ctx(&ctx, ActiveSkin::SteamGameMode));
+        assert_eq!(switcher.change_revision(), 0);
+
         assert!(switcher.set_skin_and_apply_ctx(&ctx, ActiveSkin::AuroraDefault));
-        assert_eq!(switcher.change_revision(), 2);
+        assert_eq!(switcher.change_revision(), 1);
         assert_style_visuals_and_spacing_eq(&ctx.global_style(), &baseline);
 
         assert!(switcher.set_skin(ActiveSkin::SteamGameMode));
+        assert_eq!(switcher.change_revision(), 2);
         switcher.sync_egui_style(&ctx);
         assert_eq!(ctx.global_style().visuals.panel_fill, steam_palette::BG_BASE);
         assert_eq!(ctx.global_style().visuals.widgets.active.bg_fill, steam_palette::FOCUS_WHITE);
@@ -753,7 +820,10 @@ mod tests {
             *s = legacy.clone();
         });
 
-        let mut switcher = SteamSkinSwitcher::default();
+        let mut switcher = SteamSkinSwitcher::new(SkinPreferenceStore {
+            schema_version: SKIN_PREFERENCE_SCHEMA_VERSION,
+            active_skin: ActiveSkin::AuroraDefault,
+        });
         assert_eq!(switcher.active_skin(), ActiveSkin::AuroraDefault);
         assert!(switcher.active_skin().is_aurora_default());
         assert!(!switcher.active_skin().is_steam_game_mode());
