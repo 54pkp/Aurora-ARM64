@@ -2119,7 +2119,7 @@ mod legacy_tests {
         assert_eq!(strong_etag(Some("W/\"rev-2\"")), None);
         assert_eq!(strong_etag(Some("\"bad\r\ntag\"")), None);
 
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         rt.block_on(async {
             let temp = tempfile::tempdir().unwrap();
             let library = temp.path().canonicalize().unwrap();
@@ -2188,7 +2188,7 @@ mod legacy_tests {
 
     #[test]
     fn l11_08_legacy_range_fallback_and_mismatch_guards_never_splice_or_corrupt() {
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         rt.block_on(async {
             let full = b"0123456789abcdef0123456789abcdef";
 
@@ -2335,7 +2335,7 @@ mod legacy_tests {
 
     #[test]
     fn l11_08_legacy_truncation_size_mismatch_and_permanent_http_errors_preserve_v1() {
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         rt.block_on(async {
             // 1) Close-delimited truncated body shorter than Steam's declared file_size fails closed.
             let err = fetch_legacy_with_resume(Some(64), false, |_| {
