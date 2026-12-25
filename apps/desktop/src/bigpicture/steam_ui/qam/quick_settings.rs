@@ -248,8 +248,9 @@ pub(crate) fn draw_quick_settings_sections(
         let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
         let pct = pct.min(100);
         let frac = f32::from(pct) / 100.0;
+        let border_clip = panel_paint::row_border_paint_clip(visible, viewport, ui_clip, s);
         let track = panel_paint::paint_qam_slider_row(
-            &ui.painter().with_clip_rect(visible),
+            &ui.painter().with_clip_rect(border_clip),
             rect,
             span,
             icon,
@@ -311,8 +312,9 @@ pub(crate) fn draw_quick_settings_sections(
             focus.hide_ring();
         }
         let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
+        let border_clip = panel_paint::row_border_paint_clip(visible, viewport, ui_clip, s);
         panel_paint::paint_qam_toggle_row(
-            &ui.painter().with_clip_rect(visible),
+            &ui.painter().with_clip_rect(border_clip),
             rect,
             span,
             icon,

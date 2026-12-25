@@ -372,6 +372,21 @@ pub fn row_clip_decision(row: Rect, viewport: Rect, allow_partial_bottom: bool) 
     RowVisibility::Paint(clipped)
 }
 
+/// Keep the shared 1 CSS px border inside the viewport and all ancestor
+/// clips. The extension is paint-only: focus, hit testing and scroll use
+/// the original row rectangle, including for partially visible rows.
+pub(crate) fn row_border_paint_clip(visible: Rect, viewport: Rect, ancestor: Rect, scale: f32) -> Rect {
+    let bounds = viewport.intersect(ancestor);
+    let row = visible.intersect(bounds);
+    if !row.is_positive() {
+        return Rect::NOTHING;
+    }
+    Rect::from_min_max(
+        row.min,
+        pos2(row.right(), (row.bottom() + sanitize_scale(scale)).min(bounds.bottom())),
+    )
+}
+
 /// Clamp `scroll_offset` cleanly to `[0, max_scroll]` with bottom safe clearance so
 /// scrolling to the bottom always reveals the last row completely above the footer.
 pub fn clamp_scroll_offset(content_height: f32, viewport_height: f32, scroll_offset: f32) -> f32 {
@@ -461,10 +476,10 @@ pub fn paint_rail_icon(
             // Solid bell dome + smooth flared skirt + rim + clean gap + semicircular clapper.
             p.circle_filled(at(0.0, -9.0), 1.9 * u, ink);
             p.circle_filled(at(0.0, -2.4), 7.1 * u, ink);
-            poly(p, vec![at(-7.1, -2.4), at(7.1, -2.4), at(8.2, 4.0), at(-8.2, 4.0)], ink);
-            p.rect_filled(Rect::from_min_max(at(-9.6, 3.0), at(9.6, 5.6)), corner_radius(1.2 * u), ink);
+            poly(p, vec![at(-7.1, -2.4), at(7.1, -2.4), at(8.0, 4.0), at(-8.0, 4.0)], ink);
+            p.rect_filled(Rect::from_min_max(at(-9.2, 3.0), at(9.2, 5.4)), corner_radius(1.2 * u), ink);
             p.rect_filled(
-                Rect::from_min_max(at(-3.2, 7.0), at(3.2, 9.8)),
+                Rect::from_min_max(at(-3.2, 7.4), at(3.2, 10.3)),
                 CornerRadius { nw: 0, ne: 0, sw: (3.2 * u).round() as u8, se: (3.2 * u).round() as u8 },
                 ink,
             );
@@ -513,29 +528,36 @@ pub fn paint_rail_icon(
             p.circle_filled(c, 3.0 * u, cut);
         }
         QamTabIcon::Performance => {
-            // Solid circle with crisp narrow lightning bolt cutout.
+            // One connected zigzag, not two offset triangles. Keep the
+            // cut in the selected/idle rail surface without a bright seam.
             let c = at(0.3, 0.3);
-            let p_at = |x: f32, y: f32| c + vec2(x, y) * u;
             p.circle_filled(c, 10.2 * u, ink);
-            poly(p, vec![p_at(1.4, -7.2), p_at(-4.4, 0.8), p_at(1.2, 0.8)], cut);
-            poly(p, vec![p_at(-1.4, 7.2), p_at(4.4, -0.8), p_at(-1.2, -0.8)], cut);
+            let mut bolt = egui::Mesh::default();
+            for (x, y) in [(2.0, -7.0), (-4.9, 1.3), (-1.3, 1.3), (-2.2, 7.0), (4.9, -1.7), (1.0, -1.7)] {
+                bolt.colored_vertex(c + vec2(x, y) * u, cut);
+            }
+            bolt.add_triangle(0, 1, 5);
+            bolt.add_triangle(1, 2, 5);
+            bolt.add_triangle(2, 4, 5);
+            bolt.add_triangle(2, 3, 4);
+            p.add(bolt);
         }
         QamTabIcon::Soundtrack => {
             // Solid circle with compact beamed double eighth-note cutout.
-            let c = at(0.3, 0.2);
+            let c = at(0.3, 0.8);
             let p_at = |x: f32, y: f32| c + vec2(x, y) * u;
-            p.circle_filled(c, 10.2 * u, ink);
-            let stem = Stroke::new(1.7 * u, cut);
-            p.circle_filled(p_at(-3.2, 3.2), 2.0 * u, cut);
-            p.circle_filled(p_at(2.8, 2.0), 2.0 * u, cut);
-            p.line_segment([p_at(-1.5, 3.0), p_at(-1.5, -4.4)], stem);
-            p.line_segment([p_at(4.5, 1.8), p_at(4.5, -5.6)], stem);
+            p.circle_filled(c, 10.0 * u, ink);
+            let stem = Stroke::new(2.0 * u, cut);
+            p.circle_filled(p_at(-3.5, 3.2), 2.1 * u, cut);
+            p.circle_filled(p_at(2.7, 2.0), 2.1 * u, cut);
+            p.line_segment([p_at(-1.7, 3.0), p_at(-1.7, -4.4)], stem);
+            p.line_segment([p_at(4.4, 1.8), p_at(4.4, -5.6)], stem);
             poly(p, vec![p_at(-2.3, -4.8), p_at(5.3, -6.2), p_at(5.3, -4.0), p_at(-2.3, -2.6)], cut);
         }
         QamTabIcon::Help => {
             // Solid speech bubble with bold question mark cutout.
             p.circle_filled(at(0.2, -1.2), 9.0 * u, ink);
-            poly(p, vec![at(-3.2, 5.4), at(4.2, 5.4), at(-1.6, 11.4)], ink);
+            poly(p, vec![at(-3.8, 5.4), at(4.4, 5.4), at(-0.8, 11.6)], ink);
             p.line(
                 vec![
                     at(-2.4, -3.8),
@@ -908,8 +930,10 @@ fn paint_qam_section_header_tinted(p: &Painter, rect: Rect, title: &str, color: 
     let s = sanitize_scale(scale);
     let sp = p.with_clip_rect(clip);
     // Official SteamOS QAM DOM: `fontSize: 16px`, `fontWeight: 600`, `letterSpacing: 0.5px`.
+    let inset = 0.6 * s;
     let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = rect.width().max(1.0);
+    // Exclude the optical inset before ellipsizing long localized headings.
+    job.wrap.max_width = (rect.width() - inset).max(1.0);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('\u{2026}');
@@ -925,7 +949,7 @@ fn paint_qam_section_header_tinted(p: &Painter, rect: Rect, title: &str, color: 
     );
     let galley = sp.layout_job(job);
     let y = rect.center().y - galley.size().y * 0.5 - 1.2 * s;
-    sp.galley(pos2(rect.left() + 0.6 * s, y), galley, color);
+    sp.galley(pos2(rect.left() + inset, y), galley, color);
 }
 
 fn paint_row_separator(p: &Painter, content_span_x: Rangef, y: f32, scale: f32) {
@@ -2062,7 +2086,7 @@ fn paint_quick_settings_body(
     let pane_l = geom.content_pane.left();
     let pane_r = geom.content_pane.right();
     // Allow 1 CSS px bottom border to snap cleanly onto row_rect.bottom() without exceeding viewport.
-    let row_clip = |c: Rect| Rect::from_min_max(c.min, pos2(c.max.x, (c.max.y + 1.0 * s).min(geom.viewport.bottom())));
+    let row_clip = |c: Rect| row_border_paint_clip(c, geom.viewport, p.clip_rect(), s);
 
     let section = |y: &mut f32, heading: &str| {
         let r = Rect::from_min_max(pos2(span.min, *y), pos2(span.max, *y + SECTION_HEADER_HEIGHT_CSS * s));
@@ -2525,7 +2549,7 @@ fn paint_performance_body(
     let pane_l = geom.content_pane.left();
     let pane_r = geom.content_pane.right();
     // Allow 1 CSS px bottom border to snap cleanly onto row_rect.bottom() without exceeding viewport.
-    let row_clip = |c: Rect| Rect::from_min_max(c.min, pos2(c.max.x, (c.max.y + 1.0 * s).min(viewport.bottom())));
+    let row_clip = |c: Rect| row_border_paint_clip(c, viewport, p.clip_rect(), s);
 
     // 1. Battery summary hero (`y=64..124 CSS`, separator at `124 CSS` -> `232..233px`,
     //    with optional wattage/thermal readout — ONLY in Performance tab).
@@ -2856,6 +2880,20 @@ mod tests {
                 extra_rows: extra,
             }),
         }
+    }
+
+    #[test]
+    fn w98_qam_row_border_uses_paint_only_clearance_and_keeps_ancestor_clip() {
+        let row = Rect::from_min_max(pos2(5.0, 10.0), pos2(100.0, 30.0));
+        let pane = Rect::from_min_max(pos2(0.0, 0.0), pos2(105.0, 40.0));
+        let clip = row_border_paint_clip(row, pane, pane, 1.5);
+        assert_eq!(clip, Rect::from_min_max(row.min, pos2(100.0, 31.5)));
+
+        let ancestor = Rect::from_min_max(pos2(8.0, 20.0), pos2(98.0, 30.5));
+        let clipped = row_border_paint_clip(row.intersect(ancestor), pane, ancestor, 1.5);
+        assert_eq!(clipped, Rect::from_min_max(ancestor.min, ancestor.max));
+        assert_eq!(row.bottom(), 30.0, "divider must not alter the hit rectangle");
+        assert_eq!(row_border_paint_clip(Rect::NOTHING, pane, pane, 1.5), Rect::NOTHING);
     }
 
     #[test]
