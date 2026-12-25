@@ -399,8 +399,25 @@ pub(crate) enum DownloadActionIcon {
     Pause,
     /// `S.Play` (`ce` in `sp.js`): solid right-pointing play triangle.
     Play,
-    /// `S.Reload` (`et` in `sp.js`): circular retry arrow.
+    /// Circular retry arrow, only for a real retry operation.
     Reload,
+    /// Opens details/management without pretending to retry a transfer.
+    Inspect,
+}
+
+/// RE-8 Downloads artwork badge: 23 CSS shell, 20 CSS SteamOS glyph.
+pub(crate) fn paint_downloads_compatible_badge(p: &Painter, art: Rect, s: f32) {
+    if !art.is_finite() || !art.is_positive() || !s.is_finite() || s <= 0.0
+        || art.width().min(art.height()) < 23.0 * s { return; }
+    let center = art.right_bottom() - vec2(11.5 * s, 11.5 * s);
+    let p = p.with_clip_rect(art.intersect(p.clip_rect()));
+    let backing = STEAM_BG_DEEP;
+    p.circle_filled(center, 11.5 * s, backing);
+    // The canonical 20 CSS glyph has a radius-9 disc with a dark check cutout.
+    p.circle_filled(center, 9.0 * s, Color32::from_rgb(25, 159, 255));
+    let pt = |x: f32, y: f32| center + vec2(x - 10.0, y - 10.0) * s;
+    p.add(Shape::line(vec![pt(4.25, 9.8), pt(8.33, 13.9), pt(15.48, 6.75)],
+        Stroke::new(2.77 * s, backing)));
 }
 
 /// Paint official `S.BarGraph` (`gt` in `sp.js` `mod 69385`, `viewBox="0 0 36 36"`):
@@ -469,6 +486,10 @@ pub(crate) fn paint_download_action_icon(
                 color,
                 Stroke::NONE,
             ));
+        }
+        DownloadActionIcon::Inspect => {
+            p.add(Shape::line(vec![pt(13.0, 7.0), pt(24.0, 18.0), pt(13.0, 29.0)],
+                Stroke::new((3.0 * sx.min(sy)).max(1.0), color)));
         }
         DownloadActionIcon::Reload => {
             // Circular arc centered at (18, 18), radius 12, sweeping ~270 deg + upper-left arrowhead.

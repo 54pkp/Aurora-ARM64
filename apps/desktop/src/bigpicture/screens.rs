@@ -10623,6 +10623,30 @@ fn re5_download_is_active(d: &model::DownloadStatus) -> bool {
     !d.paused && matches!(d.phase, Preparing | Checking | Downloading | Finishing)
 }
 
+fn re5_paused_transfer(d: &model::DownloadStatus) -> bool {
+    use model::DownloadPhase::{Preparing, Checking, Downloading};
+    d.paused && d.error.is_none() && matches!(d.phase, Preparing | Checking | Downloading)
+}
+
+// The session publishes pending IDs *after* popping its worker. A paused worker
+// normally precedes every pending ID and is absent from that list. On a
+// transition where they overlap, only the first pending ID may stand for head.
+fn re5_download_hero<'a>(
+    transfers: &'a [model::DownloadStatus], pending: &[AppId],
+    can_control: impl Fn(&model::DownloadStatus) -> bool,
+) -> Option<&'a model::DownloadStatus> {
+    if let Some(active) = transfers.iter().find(|d| d.error.is_none() && re5_download_is_active(d)) {
+        return Some(active);
+    }
+    let resumable = |d: &model::DownloadStatus| re5_paused_transfer(d) && can_control(d);
+    let mut workers = transfers.iter().filter(|d| resumable(d) && !pending.contains(&d.app_id));
+    if let Some(worker) = workers.next() {
+        return workers.next().is_none().then_some(worker);
+    }
+    let head = pending.first()?;
+    transfers.iter().find(|d| d.app_id == *head && resumable(d))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Re5DownloadAction {
     Details(AppId),
@@ -10656,6 +10680,7 @@ struct Re5DownloadRow {
     icon: super::steam_skin_views::DownloadActionIcon,
     primary: Option<(Re5DownloadAction, String)>,
     options: Vec<(Re5DownloadAction, String)>,
+    steam_os_compatible: bool,
     // Storage review metadata is never painted into the queue row.
     detail: Option<String>,
 }
@@ -10671,6 +10696,7 @@ impl Re5DownloadRow {
             icon: super::steam_skin_views::DownloadActionIcon::DownloadTray,
             primary: None,
             options: Vec::new(),
+            steam_os_compatible: false,
             detail: None,
         }
     }
@@ -10775,11 +10801,11 @@ fn re5_download_commands_ready(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
         && super::handoff::focused(ui.ctx())
 }
 
-fn downloads_remote_client_count(_state: &client::State) -> usize {
-    // Aurora currently manages downloads exclusively on this device (`RemoteClients.length == 0`).
-    0
-}
+// State has no remote-download target list or validated target-switch action.
+// Unsupported is not a network observation of zero devices.
+const DOWNLOADS_REMOTE_TARGETS: Option<usize> = None;
 
+#[cfg(test)]
 fn re5_download_pill_rect(origin: egui::Pos2, pill_width: f32, s: f32) -> Rect {
     use super::steam_skin_views as ssv;
     Rect::from_min_size(
@@ -10817,39 +10843,6 @@ fn downloads_vertical_target(
 
 fn re5_download_row_opens_options(row: &Re5DownloadRow, activate: bool, options: bool) -> bool {
     !row.options.is_empty() && (options || (activate && row.primary.is_none()))
-}
-
-fn re5_download_pill(bp: &mut BigPicture, ui: &Ui, f: &Frame, origin: egui::Pos2, width: f32, s: f32, browse: bool) {
-    use super::steam_skin_views as ssv;
-    let p = ui.painter();
-    let label = i18n::steam_loc_or("#Downloads_ManageDownloadsFor", "MANAGING DOWNLOADS FOR");
-    let device = i18n::steam_loc_or("#Downloads_ThisDevice", "This Device");
-    let font = w::font(12.0 * s);
-    let label_w = paint::text_width(p, &label, font.clone());
-    let pill_w = (label_w + paint::text_width(p, &device, font.clone()) + 26.0 * s)
-        .max(140.0 * s).min((width - 20.0 * s).max(0.0));
-    let rect = re5_download_pill_rect(origin, pill_w, s);
-    let radius = paint::radius(ssv::DOWNLOADS_MANAGE_PILL_RADIUS_CSS * s);
-    let key = Id::unique("bp-dl-manage-downloads");
-    let hit = browse.then(|| downloads_focus_item(&mut bp.focus, ui, key, rect, ui.clip_rect(), &format!("{label} {device}")));
-    if hit.as_ref().is_some_and(|h| h.focused) {
-        bp.focus.hide_ring();
-        p.rect_stroke(rect, radius, egui::Stroke::new(2.0 * s, Color32::WHITE), egui::StrokeKind::Outside);
-    }
-    p.rect_filled(rect, radius, Color32::from_black_alpha(170));
-    let x = rect.left() + 8.0 * s;
-    let text_y = rect.center().y;
-    paint::line(p, pos2(x, text_y), Align2::LEFT_CENTER, &label, font.clone(), Color32::WHITE,
-        (rect.right() - x - 8.0 * s).max(0.0));
-    let device_x = x + label_w + 4.0 * s;
-    if device_x < rect.right() - 8.0 * s {
-        paint::line(p, pos2(device_x, text_y), Align2::LEFT_CENTER, &device, font, Color32::from_rgb(26, 159, 255),
-            rect.right() - device_x - 8.0 * s);
-    }
-    if browse && !bp.focus.moved && (f.y || hit.is_some_and(|h| h.activated)) {
-        bp.settings.open_at(super::settings::DOWNLOADS);
-        bp.open(Page::Settings, f.now);
-    }
 }
 
 /// Paint centered clipped fallback title ONLY when `state == ImageState::Missing`.
@@ -10927,7 +10920,9 @@ fn re5_download_active_bars(
     let net_bar = if d.download_total > 0 && matches!(d.phase, Preparing | Checking | Downloading | Finishing) {
         let clamped = d.downloaded.min(d.download_total);
         let complete = clamped >= d.download_total;
-        let label = if complete {
+        let label = if d.paused {
+            i18n::steam_loc_or("#Downloads_State_Paused", "Paused")
+        } else if complete {
             i18n::steam_loc_or("#Downloads_DetailedState_Downloading_Complete", "Downloading complete")
         } else if d.phase == Preparing {
             i18n::steam_loc_or("#Downloads_DetailedState_Starting", "Starting Download")
@@ -10953,6 +10948,7 @@ fn re5_download_active_bars(
         let fraction = (clamped as f32 / d.disk_total as f32).clamp(0.0, 1.0);
         let percent = (fraction * 100.0).round().clamp(0.0, 100.0) as u8;
         let label = match d.phase {
+            _ if d.paused => i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
             Checking => i18n::steam_loc_or("#Downloads_DetailedState_Validating", "Validating files"),
             Verifying => i18n::steam_loc_or("#Downloads_DetailedState_Verifying", "Verifying files"),
             Finishing => i18n::steam_loc_or("#Downloads_DetailedState_Finalizing", "Finalizing"),
@@ -10966,6 +10962,7 @@ fn re5_download_active_bars(
 
     let fallback_status = if net_bar.is_none() && disk_bar.is_none() {
         Some(match d.phase {
+            _ if d.paused => i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
             Preparing => i18n::steam_loc_or("#Downloads_DetailedState_Starting", "Starting Download"),
             Checking => i18n::steam_loc_or("#Downloads_DetailedState_Validating", "Validating files"),
             Verifying => i18n::steam_loc_or("#Downloads_DetailedState_Verifying", "Verifying files"),
@@ -11117,6 +11114,9 @@ fn re5_download_row(
                 || w::paint_cover(ui, layout.art, &url, egui::CornerRadius::ZERO),
                 || w::image_state(ui, &url),
             );
+        }
+        if row.steam_os_compatible {
+            ssv::paint_downloads_compatible_badge(p, layout.art, s);
         }
         let muted = Color32::from_rgb(139, 146, 154);
         paint::line(p, pos2(layout.text.left(), layout.row.top() + 30.0 * s), Align2::LEFT_CENTER,
@@ -11333,6 +11333,25 @@ fn re5_held_download_row_icon(
 
 type Re5DownloadUpdate = (AppId, String, u64, std::path::PathBuf, bool);
 
+// History has no retained original request. Only offer the separate, existing
+// update action when BOTH the installed directory and its live update row identify
+// the same unique copy. A failed verify/initial install is not a retry ticket.
+fn re5_failed_copy_update(
+    d: &model::DownloadStatus, games: &[model::InstalledGame], updates: &[Re5DownloadUpdate],
+) -> Option<usize> {
+    if d.phase != model::DownloadPhase::Failed
+        || d.error.as_deref().is_some_and(crate::builtin::downloads::cancelled_result)
+    { return None; }
+    let dir = d.install_dir.as_deref().filter(|dir| !dir.as_os_str().is_empty())?;
+    let mut games = games.iter().filter(|g| g.app_id == d.app_id && g.install_dir.as_path() == dir);
+    let game = games.next()?;
+    if games.next().is_some() { return None; }
+    let mut rows = updates.iter().enumerate().filter(|(_, row)| row.0 == d.app_id && row.3 == game.library);
+    let (index, _) = rows.next()?;
+    rows.next().is_none().then_some(index)
+}
+
+
 fn steam_downloads(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, active: &[model::DownloadStatus],
     queue: &[AppId], updates: &[Re5DownloadUpdate], completed: &[model::DownloadStatus],
@@ -11348,8 +11367,14 @@ fn steam_downloads(
     let inset = (24.0 * s).min(width * 0.12);
     let page_x = left + inset;
     let page_w = (width - 2.0 * inset).max(1.0);
-    let active_download = active.iter().find(|d| re5_download_is_active(d));
-    let remote_clients = downloads_remote_client_count(&f.app.state);
+    let can_control = |d: &model::DownloadStatus| {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { crate::builtin::downloads::held_ui::active_controls(d, f.app.state.held.worker()) }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { !matches!(d.phase, model::DownloadPhase::Queued | model::DownloadPhase::Finishing) }
+    };
+    let active_download = re5_download_hero(active, queue, can_control);
+    let remote_clients = DOWNLOADS_REMOTE_TARGETS.unwrap_or(0);
     let show_remote_pill = ssv::show_remote_client_management(remote_clients);
     bp.header_bg_opacity = if scroll_pos > 4.0 * s { 0.5 } else { 0.0 };
     // Full-bleed `#0E141B` stage covering behind the transparent `40 CSS px` Header.
@@ -11365,7 +11390,6 @@ fn steam_downloads(
     let page_options = if bp.in_game() { f.x } else { f.start };
     let request_options = page_options || ui.input(|i| i.key_pressed(egui::Key::F9));
     let top_rect = Rect::from_min_size(bounds.min, vec2(width, ssv::DOWNLOADS_BANNER_HEIGHT_CSS * s));
-    let pill_key = Id::unique("bp-dl-manage-downloads");
     let remove_all_key = Id::unique(("bp-re5-dl-remove-all", owner));
     let mut hero_row: Option<Re5DownloadRow> = None;
     let mut hero_key_opt: Option<Id> = None;
@@ -11478,18 +11502,11 @@ fn steam_downloads(
         ssv::paint_downloads_idle_top_section(&p, top_rect, s);
     }
 
-    // Conditional `RemoteClientManagementRow` (`sp.js:14060070`): hidden when `remote_clients == 0`.
-    if show_remote_pill {
-        re5_download_pill(bp, ui, f, bounds.min, width, s, browse);
-        if !matches!(bp.page(), Page::Tab(Tab::Downloads)) {
-            return f.view.height();
-        }
-    }
 
     let mut y = re5_download_first_section_y(bounds.top(), s);
 
-    let [mut upcoming, mut scheduled, mut unscheduled, mut history]: [Vec<Re5DownloadRow>; 4] = Default::default();
-    // Exclude active item 0 (`slice(1)` parity with `sp.js:14067250`) from `即将进行` row list.
+    let [mut upcoming, scheduled, mut unscheduled, mut history]: [Vec<Re5DownloadRow>; 4] = Default::default();
+    // Skip the selected AppID, never an unconditional slice: the live worker normally already left the pending list.
     for (n, &id) in queue.iter().enumerate() {
         if active_download.is_some_and(|d| d.app_id == id) {
             continue;
@@ -11500,7 +11517,7 @@ fn steam_downloads(
         let mut row = Re5DownloadRow::new(Id::unique(("bp-re5-dl-queue", owner, id)), Some(id),
             re5_download_title(f, id), meta);
         row.icon = ssv::DownloadActionIcon::DownloadTray;
-        if let Some(d) = status_opt.filter(|d| d.paused && d.download_total > 0) {
+        if let Some(d) = status_opt.filter(|d| re5_paused_transfer(d) && d.download_total > 0) {
             row.right_status = Re5DownloadRightStatus::PausedBar {
                 label: i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
                 percent: (d.fraction() * 100.0).round().clamp(0.0, 100.0) as u8,
@@ -11530,7 +11547,7 @@ fn steam_downloads(
         let worker_key = Id::unique(("bp-re5-dl-worker", owner, id, d.paused, d.verifying()));
         let mut row = Re5DownloadRow::new(worker_key, Some(id), re5_download_title(f, id), meta);
         let pct = (d.fraction() * 100.0).round().clamp(0.0, 100.0) as u8;
-        if d.paused {
+        if re5_paused_transfer(d) {
             row.icon = ssv::DownloadActionIcon::Play;
             row.right_status = Re5DownloadRightStatus::PausedBar {
                 label: i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
@@ -11555,7 +11572,7 @@ fn steam_downloads(
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let controls = !matches!(d.phase, model::DownloadPhase::Queued | model::DownloadPhase::Finishing);
         if controls {
-            if d.paused && !d.verifying() {
+            if re5_paused_transfer(d) {
                 let resume_lbl = i18n::steam_loc_or("#Downloads_Resume_Tooltip", "Resume download");
                 row.primary = Some((Re5DownloadAction::Resume(id), resume_lbl.clone()));
                 row.option(Re5DownloadAction::Resume(id), &resume_lbl);
@@ -11573,13 +11590,17 @@ fn steam_downloads(
         use crate::builtin::downloads::held_ui;
         let held = &f.app.state.held;
         for card in held_ui::cards(&f.app.state, visit.id) {
-            let id = held.rows.iter().find(|r| r.row_id == card.row_id).map(|r| r.request.app_id)
+            let entry = held.rows.iter().find(|r| r.row_id == card.row_id);
+            let id = entry.map(|r| r.request.app_id)
                 .or_else(|| held.skipped().find(|r| r.row_id == card.row_id).map(|r| r.app_id));
             let title = id.map(|id| re5_download_title(f, id)).unwrap_or_else(|| t!("Downloads on hold").to_owned());
             let mut row = Re5DownloadRow::new(re5_held_row_key(owner, visit.id, card.row_id),
                 id, title, String::new());
+            let paused = entry.is_some_and(|r| matches!(&r.reason,
+                client::download::held::Reason::Paused | client::download::held::Reason::PausedFailure(_)));
             row.right_status = Re5DownloadRightStatus::Text {
-                text: i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
+                text: if paused { i18n::steam_loc_or("#Downloads_State_Paused", "Paused") }
+                    else { t!("Downloads on hold").to_owned() },
                 error: false,
             };
             row.icon = re5_held_download_row_icon(card.buttons.iter().map(|(action, _)| *action));
@@ -11591,8 +11612,11 @@ fn steam_downloads(
             let mut row = Re5DownloadRow::new(Id::unique(("bp-re5-dl-queue-warning", owner)), None,
                 t!("Downloads on hold").to_owned(), String::new());
             row.right_status = Re5DownloadRightStatus::Text { text: message.to_owned(), error: true };
-            row.icon = ssv::DownloadActionIcon::Reload;
-            if held.unsaved && !held.unreadable { row.option(Re5DownloadAction::RetrySave, t!("Retry saving")); }
+            row.icon = ssv::DownloadActionIcon::Inspect;
+            if held.unsaved && !held.unreadable {
+                row.icon = ssv::DownloadActionIcon::Reload;
+                row.option(Re5DownloadAction::RetrySave, t!("Retry saving"));
+            }
             unscheduled.insert(0, row);
         }
     }
@@ -11604,7 +11628,11 @@ fn steam_downloads(
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let (update_view, update_armed) = (Id::unique(("bp-re5-dl-update", owner)), true);
+    let failed_copy_updates: std::collections::HashMap<_, _> = completed.iter()
+        .filter_map(|d| re5_failed_copy_update(d, &f.app.local.games, updates).map(|idx| (d.app_id, idx)))
+        .collect();
     for (i, (id, name, size, path, _required)) in updates.iter().enumerate() {
+        if failed_copy_updates.get(id) == Some(&i) { continue; }
         let name = if name.trim().is_empty() { re5_download_title(f, *id) } else { name.clone() };
         let mut row = Re5DownloadRow::new(update_view.with((*id, path)), Some(*id), name,
             re5_download_update_bytes_subtitle(*size));
@@ -11616,21 +11644,23 @@ fn steam_downloads(
         }
         row.option(Re5DownloadAction::Details(*id), &i18n::steam_loc_or("#Generic_ViewInLibrary", t!("Game details")));
         if update_armed && updates.len() > 1 { row.option(Re5DownloadAction::UpdateAll, t!("Update all")); }
-        if f.app.prefs.auto_updates {
-            scheduled.push(row);
-        } else {
-            unscheduled.push(row);
-        }
+        // Auto-updates is a global preference, not a scheduled time for this copy.
+        // Current update snapshots do not expose a per-app schedule.
+        unscheduled.push(row);
     }
     for d in completed {
         let id = d.app_id;
         let failed = d.phase == model::DownloadPhase::Failed || d.error.is_some();
-        let canceled = failed && is_cancelled_download_msg(d.error.as_deref());
+        let canceled = failed && d.error.as_deref().is_some_and(crate::builtin::downloads::cancelled_result);
         let meta = if d.downloaded > 0 { ui::bytes(d.downloaded) } else { String::new() };
-        let mut row = Re5DownloadRow::new(Id::unique(("bp-re5-dl-result", owner, id)), Some(id), re5_download_title(f, id), meta);
+        let update = failed_copy_updates.get(&id).copied();
+        let key = Id::unique(("bp-re5-dl-result", owner, id, update.map(|idx| (update_view, idx, update_armed))));
+        let mut row = Re5DownloadRow::new(key, Some(id), re5_download_title(f, id), meta);
         row.right_status = if failed {
             let err_text = if canceled {
-                i18n::steam_loc_or("#Button_Cancel", t!("Cancel"))
+                t!("Download canceled.").to_owned()
+            } else if let Some(message) = d.error.as_deref().filter(|m| !m.trim().is_empty()) {
+                crate::builtin::downloads::format_download_error(message)
             } else {
                 i18n::steam_loc_or("#DisplayStatus_DownloadFailed", t!("Failed"))
             };
@@ -11643,13 +11673,24 @@ fn steam_downloads(
         } else {
             Re5DownloadRightStatus::None
         };
-        row.icon = if failed { ssv::DownloadActionIcon::Reload } else { ssv::DownloadActionIcon::Play };
+        row.icon = if failed { ssv::DownloadActionIcon::Inspect } else { ssv::DownloadActionIcon::Play };
         let manage = failed && !canceled && f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)).is_some_and(|a| !a.is_dlc())
             && !is_soundtrack_app(&f.app.state, &f.app.local, id);
         if manage { row.option(Re5DownloadAction::Manage(id), &i18n::steam_loc_or("#GameAction_Manage", t!("Manage"))); }
         row.option(Re5DownloadAction::Details(id), &i18n::steam_loc_or("#Generic_ViewInLibrary", t!("Game details")));
         row.primary = Some(if manage { (Re5DownloadAction::Manage(id), i18n::steam_loc_or("#GameAction_Manage", t!("Manage"))) }
             else { (Re5DownloadAction::Details(id), i18n::steam_loc_or("#Downloads_GoToGame_Tooltip", t!("Game details"))) });
+        if let Some(i) = update {
+            // Never reconstruct the failed request from history. Expose only the
+            // identified live update, through the same account/volume/view gate.
+            row.primary = None;
+            if update_armed && f.app.state.online() {
+                let label = t!("Update").to_owned();
+                row.icon = ssv::DownloadActionIcon::DownloadTray;
+                row.primary = Some((Re5DownloadAction::Update(i), label.clone()));
+                row.options.insert(0, (Re5DownloadAction::Update(i), label));
+            }
+        }
         // Failed/canceled jobs are not completed downloads. Their recovery
         // actions remain accessible, but never count as successful transfers.
         if failed { unscheduled.push(row); } else { history.push(row); }
@@ -11665,11 +11706,16 @@ fn steam_downloads(
             row.options.insert(0, (action, label));
         }
     }
-    let groups = [upcoming, scheduled, unscheduled, history];
+    let mut groups = [upcoming, scheduled, unscheduled, history];
+    for row in groups.iter_mut().flatten() {
+        // Only the same app's explicit PICS SteamOS category may set this badge:
+        // Deck Verified, controller support, OS depots and missing data are not proof.
+        row.steam_os_compatible = row.app.and_then(|id| f.app.state.apps.as_ref()?.get(&id))
+            .is_some_and(|app| app.steamos_compat == 2);
+    }
     let has_remove_all = !groups[3].is_empty();
     if browse && menu.is_none() {
         let mut order: Vec<Id> = Vec::new();
-        if show_remote_pill { order.push(pill_key); }
         if let Some(hk) = hero_key_opt { order.push(hk); }
         for (idx, rows) in groups.iter().enumerate() {
             if !ssv::download_section_visible(idx, rows.len()) {
@@ -11763,9 +11809,6 @@ fn steam_downloads(
         }
         y += (if i == 0 && rows.is_empty() { 9.0 } else { 17.0 }) * s;
     }
-    if bp.preferred.is_none() && show_remote_pill {
-        bp.preferred = Some(pill_key);
-    }
     if let (Some(row), Some(open)) = (menu_row, menu) {
         let (outcome, action) = re5_download_menu(bp, ui, f, s, row, open);
         let (next_menu, next_focus, next_action) =
@@ -11804,8 +11847,7 @@ fn steam_downloads(
                 {
                     footer.primary = Some(label.clone());
                 }
-            } else if show_remote_pill && id == pill_key {
-                footer.primary = Some(i18n::steam_loc_or("#Downloads_ChangeDevice", t!("Manage Downloads")));
+
             } else if has_remove_all && id == remove_all_key {
                 footer.primary = Some(i18n::steam_loc_or("#Downloads_RemoveAll", "Clear All"));
             } else if hero_key_opt == Some(id) {
@@ -12124,6 +12166,51 @@ mod re5_download_tests {
             assert!(re5_download_is_active(&d));
             assert!(!re5_download_is_active(&model::DownloadStatus { paused: true, ..d }));
         }
+    }
+
+    #[test]
+    fn w112_top_prefers_active_then_only_the_resumable_head() {
+        use model::DownloadPhase::*;
+        let job = |app_id, phase, paused| model::DownloadStatus { app_id, phase, paused, ..Default::default() };
+        let paused = job(9, Downloading, true);
+        let next = job(12, Queued, false);
+        let running = job(7, Downloading, false);
+        let selected = |rows: &[model::DownloadStatus], q: &[AppId]| re5_download_hero(rows, q, |_| true).map(|d| d.app_id);
+        assert_eq!(selected(&[paused.clone(), running], &[9]), Some(7));
+        assert_eq!(selected(&[next.clone(), paused.clone()], &[12]), Some(9)); // the popped worker
+        assert_eq!(selected(&[next.clone(), paused.clone()], &[9, 12]), Some(9)); // queue/worker overlap
+        assert_eq!(selected(&[next.clone(), paused.clone()], &[12, 9]), None);
+        assert_eq!(selected(&[next, job(4, Queued, true)], &[4, 12]), None);
+        assert!(!re5_paused_transfer(&job(4, Queued, true)));
+        assert!(!re5_paused_transfer(&job(9, Finishing, true)));
+        assert_eq!(selected(&[job(1, Verifying, true), job(2, Finishing, true)], &[]), None);
+        assert_eq!(selected(&[paused.clone(), job(10, Downloading, true)], &[]), None);
+        assert!(re5_download_hero(std::slice::from_ref(&paused), &[], |_| false).is_none());
+        let (_, _, status) = re5_download_active_bars(&paused);
+        assert_eq!(status, Some(i18n::steam_loc_or("#Downloads_State_Paused", "Paused")));
+    }
+
+    #[test]
+    fn w112_failed_update_requires_unique_live_copy_not_just_app_or_retry_icon() {
+        use std::path::PathBuf;
+        let game = model::InstalledGame {
+            app_id: 5, name: "App".into(), install_dir: "one/steamapps/common/App".into(), library: "one".into(),
+            size_on_disk: 0, last_update_bytes: None, last_updated: None, last_played: None,
+            playtime_minutes: None, state: model::InstallState::UpdateRequired,
+        };
+        let mut failed = model::DownloadStatus { phase: model::DownloadPhase::Failed, app_id: 5,
+            install_dir: Some(game.install_dir.clone()), error: Some("network".into()), ..Default::default() };
+        let update = |id, lib: &str| (id, String::new(), 0, PathBuf::from(lib), true);
+        let games = std::slice::from_ref(&game);
+        assert_eq!(re5_failed_copy_update(&failed, games, &[update(5, "two"), update(5, "one")]), Some(1));
+        assert_eq!(re5_failed_copy_update(&failed, games, &[update(6, "one"), update(5, "two")]), None);
+        assert_eq!(re5_failed_copy_update(&failed, games, &[update(5, "one"), update(5, "one")]), None);
+        assert_eq!(re5_failed_copy_update(&failed, &[game.clone(), game.clone()], &[update(5, "one")]), None);
+        failed.error = Some("Download cancelled.".into());
+        assert_eq!(re5_failed_copy_update(&failed, games, &[update(5, "one")]), None);
+        failed.error = None;
+        failed.install_dir = None;
+        assert_eq!(re5_failed_copy_update(&failed, games, &[update(5, "one")]), None);
     }
 
     #[test]
