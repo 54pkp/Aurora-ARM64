@@ -84,7 +84,7 @@ pub(crate) fn qa_play_root(app_id: u32) -> std::io::Result<Option<PathBuf>> {
 
 pub(crate) fn qa_transfer_dir() -> Option<PathBuf> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    { QA_TRANSFERS.get().and_then(qa_transfers::Scope::downloads) }
+    { QA_TRANSFERS.get().and_then(qa_transfers::Scope::download_queue_dir) }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     { None }
 }
@@ -96,7 +96,7 @@ pub(crate) fn qa_cloud_dir() -> Option<PathBuf> {
     { None }
 }
 
-// Session download queue only. Cloud-only QA keeps the normal Saved queue.
+// Only Cloud without private Play keeps the normal Saved queue in a QA scope.
 pub(crate) fn read_transfer(path: PathBuf) -> std::io::Result<Vec<u8>> {
     if qa_transfer_dir().is_some() {
         return read_scoped(path);

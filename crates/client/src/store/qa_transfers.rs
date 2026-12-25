@@ -320,8 +320,15 @@ impl Scope {
         fd(&self.directory)
     }
 
+    // The dedicated Transfers directory is distinct from Cloud queue isolation.
     pub(super) fn downloads(&self) -> Option<PathBuf> {
         (self.mode == Mode::Transfers).then(|| self.root())
+    }
+
+    pub(super) fn download_queue_dir(&self) -> Option<PathBuf> {
+        self.downloads().or_else(|| {
+            (self.mode == Mode::Cloud && self.play_active()).then(|| self.root())
+        })
     }
 
     fn check_path(&self, path: &Path) -> io::Result<()> {
@@ -572,6 +579,60 @@ mod tests {
                 assert!(scope.play_active());
             });
         }
+    }
+
+    #[test]
+    fn w115_cloud_private_play_uses_the_locked_cloud_download_queue() {
+        fixture(|seed, ron, transfers, _steam| {
+            let cloud = ron.with_file_name("cloud");
+            fs::DirBuilder::new().mode(0o700).create(&cloud).unwrap();
+            let scope = Scope::select(seed, ron.as_os_str(), None, Some(cloud.as_os_str()), None)
+                .unwrap()
+                .with_play(Some(OsStr::new("1299360")), seed, ron)
+                .unwrap();
+
+            let root = scope.download_queue_dir().unwrap();
+            assert_eq!(root, scope.root());
+            assert_eq!(fs::read_link(&root).unwrap(), cloud);
+            let name = "downloads-17.json";
+            let other = transfers.join(name); // Synthetic, outside the selected FD.
+            fs::write(&other, b"existing queue").unwrap();
+            let path = root.join(name);
+            assert_eq!(scope.read(&path).unwrap_err().kind(), io::ErrorKind::NotFound);
+            assert!(scope.read(&other).is_err());
+            assert!(scope.check_write(&other).is_err());
+            scope.check_write(&path).unwrap();
+            super::super::write_in_private_dir(&root, &path, b"private queue").unwrap();
+            assert_eq!(scope.read(&path).unwrap(), b"private queue");
+            assert_eq!(fs::read(&other).unwrap(), b"existing queue");
+
+            fs::set_permissions(&cloud, fs::Permissions::from_mode(0o750)).unwrap();
+            assert_eq!(scope.download_queue_dir(), Some(root));
+            assert!(scope.read(&path).is_err());
+            assert!(scope.check_write(&path).is_err());
+        });
+    }
+
+    #[test]
+    fn w115_plain_cloud_and_transfers_keep_their_download_routes() {
+        fixture(|seed, ron, transfers, steam| {
+            let cloud = ron.with_file_name("cloud");
+            fs::DirBuilder::new().mode(0o700).create(&cloud).unwrap();
+            let open_cloud = || Scope::select(seed, ron.as_os_str(), None, Some(cloud.as_os_str()), None);
+            let plain = open_cloud().unwrap().with_play(None, seed, ron).unwrap();
+            assert!(plain.download_queue_dir().is_none());
+            drop(plain);
+            assert!(open_cloud().unwrap().with_play(Some(OsStr::new("0")), seed, ron).is_err());
+            assert!(Scope::select(seed, ron.as_os_str(), None, Some(cloud.as_os_str()), Some(steam.as_os_str())).is_err());
+
+            for play in [None, Some(OsStr::new("1299360"))] {
+                let scope = Scope::open(seed, ron.as_os_str(), transfers.as_os_str(), steam.as_os_str())
+                    .unwrap()
+                    .with_play(play, seed, ron)
+                    .unwrap();
+                assert_eq!(scope.download_queue_dir(), Some(scope.root()));
+            }
+        });
     }
 
     #[test]
