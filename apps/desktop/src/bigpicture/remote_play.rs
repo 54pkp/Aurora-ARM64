@@ -77,6 +77,17 @@ fn store_tag(categories: impl IntoIterator<Item = u32>) -> Option<StoreTag> {
     tag
 }
 
+/// Live, paired-host app inventory (not Steam Store feature metadata).
+/// Standalone Aurora currently has no authenticated streaming-host provider.
+/// A missing provider fails closed until a verified host inventory is wired.
+pub(crate) fn remote_play_active_apps() -> &'static [model::AppId] {
+    &[]
+}
+
+pub(crate) fn remote_play_active_count() -> usize {
+    remote_play_active_apps().len()
+}
+
 pub fn has_remote_play(categories: &[u32]) -> bool {
     store_tag(categories.iter().copied()).is_some()
 }
@@ -114,6 +125,13 @@ pub fn friend_invite_notice(playing_categories: Option<&[u32]>) -> Option<&'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_remote_tabs_never_use_local_store_metadata() {
+        assert!(has_remote_play(&[CAT_REMOTE_PLAY_PHONE, CAT_REMOTE_PLAY_TOGETHER]));
+        assert!(remote_play_active_apps().is_empty());
+        assert_eq!(remote_play_active_count(), 0);
+    }
 
     #[test]
     fn category_detection_covers_remote_play_and_together_only() {

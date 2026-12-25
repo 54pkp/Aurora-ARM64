@@ -4,7 +4,7 @@
 //! - Library backplate: darker category band, soft seam, and a diagonal navy
 //!   gallery gradient (flat `#060a0e` in high-contrast mode).
 //! - `58px` top category tab bar (`SpMetrics::LIBRARY_TAB_BAR_HEIGHT`) centered via
-//!   `primitives::sp_library_tab_bar` and flanked by input-family badges.
+//!   a single CSS rail and fixed screen-edge input-family badges.
 //!   Exact official order: `GreatOnDeck`, `AllGames`, `Installed`, `Favorites`,
 //!   `RemotePlay` (read-only notice, zero dead streaming buttons), `Collections`
 //!   (2×2 collage grid, zero VDF mutation), `NonSteam`, `Soundtracks`.
@@ -49,7 +49,7 @@ use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
 use super::chrome;
 use super::glyphs::SteamGlyph;
 use super::library_backplate_paint as gallery_paint;
-use super::primitives::{self, SpButtonKind, SpCapsuleStyle, SpTabItem};
+use super::primitives::{self, SpButtonKind, SpCapsuleStyle};
 
 // Reference: the 1280x800 Valve software-library (EN/ZH) and verified-library images.
 // These are the portrait gallery's edges, NOT the tabs' page gutter or the shortcut action grid.
@@ -106,17 +106,36 @@ impl LibraryTab {
         Self::Soundtracks,
     ];
 
-    pub(crate) fn label(self) -> &'static str {
+    fn official_token(self) -> &'static str {
         match self {
-            Self::GreatOnDeck => t!("Great On Deck"),
-            Self::AllGames => t!("All Games"),
-            Self::Installed => t!("Installed"),
-            Self::Favorites => t!("Favorites"),
-            Self::RemotePlay => t!("Remote Play"),
-            Self::Collections => t!("Collections"),
-            Self::NonSteam => t!("Non-Steam"),
-            Self::Soundtracks => t!("Soundtracks"),
+            Self::GreatOnDeck => "#LibraryTab_SteamOSCompatibleGames",
+            Self::AllGames => "#LibraryTab_AllGames",
+            Self::Installed => "#LibraryTab_Installed",
+            Self::Favorites => "#LibraryTab_Favorites",
+            Self::RemotePlay => "#LibraryTab_RemotePlay",
+            Self::Collections => "#LibraryTab_Collections",
+            Self::NonSteam => "#LibraryTab_NonSteam",
+            Self::Soundtracks => "#LibraryTab_Soundtracks",
         }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        // Only the eight official tab labels until B1's runtime token lookup
+        // lands. Missing dictionary assets never require an asset copy.
+        use i18n::Lang::*;
+        let values = match self {
+            Self::GreatOnDeck => ["SteamOS Compatible","兼容 SteamOS","Поддерживаются на SteamOS","Compatible avec SteamOS","Compatibles con SteamOS"],
+            Self::AllGames => ["All Games","所有游戏","Все игры","Tous vos jeux","Todos los juegos"],
+            Self::Installed => ["Installed","已安装","Установлено","Installés","Instalados"],
+            Self::Favorites => ["Favorites","收藏","Избранное","Favoris","Favoritos"],
+            Self::RemotePlay => ["Great For Remote Play","超适合远程畅玩","Отлично с Remote Play","Parfaits pour Steam Remote Play","Perfectos para Remote Play"],
+            Self::Collections => ["Collections","合集","Коллекции","Collections","Colecciones"],
+            Self::NonSteam => ["Non-Steam","非 Steam","Сторонние","Non Steam","Fuera de Steam"],
+            Self::Soundtracks => ["Soundtracks","原声音轨","Cаундтреки","Bandes-son","Bandas sonoras"],
+        };
+        values[match i18n::language() {
+            English => 0, SimplifiedChinese => 1, Russian => 2, French => 3, Spanish => 4,
+        }]
     }
 
     pub(crate) fn id(self) -> Id {
@@ -158,7 +177,13 @@ impl LibraryTab {
     }
 }
 
-/// Minimal `16px` bottom-right capsule status badge (ZERO overlaid text inside cover art).
+// RE5-WIRE-I18N: swap to i18n::steam_loc_upper after B1 merges
+#[inline]
+fn re5_steam_loc_upper(_token: &str, fallback: &str) -> String {
+    fallback.to_uppercase()
+}
+
+/// Real Deck metadata only; no badge from installation state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CapsuleDeckBadge {
     None,
@@ -308,7 +333,7 @@ impl LibraryTabCounts {
                     | LibraryTab::Installed
                     | LibraryTab::NonSteam
             );
-            if always_visible || tab == active || self.count_for(tab) > 0 {
+            if always_visible || (tab != LibraryTab::RemotePlay && tab == active) || self.count_for(tab) > 0 {
                 out.push(tab);
             }
         }
@@ -465,37 +490,15 @@ pub(crate) struct LibraryGridMetrics {
     pub card_h: f32,
 }
 
-fn library_tab_height(scale: f32, pinned_unit: Option<f32>) -> f32 {
-    pinned_unit.map_or(SpMetrics::LIBRARY_TAB_BAR_HEIGHT * scale, |u| 110.0 * u)
-        .max(paint::MIN_HIT_TARGET_PX)
-}
-
-// The measured rail shares the CSS origin used by the staged seven-tab painter.
-// DOM flow starts at 40 and ends at 98, before the 50.5 CSS px shelf lead.
+// One CSS rail: 40..98 CSS independent of shelf, zoom and category count.
 const RECENT_RAIL_START_CSS: f32 = 40.0;
 
 fn recent_rail_flow_height(css: f32) -> f32 {
-    ((98.0 - RECENT_RAIL_START_CSS) * css).max(paint::MIN_HIT_TARGET_PX)
+    (58.0 * css).max(1.0)
 }
 
-fn recent_rail_reflow_rect(rect: Rect, css: f32, s: f32) -> Rect {
-    // Keep the responsive painter and its real labels, counts and focus IDs.
-    // Its Library style adds a small below-center bias if the pill is shorter
-    // than its rect. Cancel just that bias, without scaling text or hit targets.
-    let [_, y, _, h] = gallery_paint::TAB_RECT[0];
-    let height = h * css;
-    let visual_h = (36.0 * s).min(height);
-    let center_bias = (4.0 * s).min((height - visual_h) * 0.25);
-    Rect::from_min_size(
-        pos2(rect.left(), rect.top() + (y - RECENT_RAIL_START_CSS) * css - center_bias),
-        vec2(rect.width(), height),
-    )
-}
-
-// Reserve the larger tab treatment: the grid is measured before tab pinning is chosen.
-fn gallery_body_height(view: Rect, scale: f32) -> f32 {
-    let unit = super::gap14::reference(view, 1.0, scale, true);
-    (view.height() - library_tab_height(scale, unit).max(library_tab_height(scale, None))).max(1.0)
+fn gallery_body_height(view: Rect, _scale: f32) -> f32 {
+    (view.height() - recent_rail_flow_height(view.width()/gallery_paint::RECENT_REFERENCE_WIDTH)).max(1.0)
 }
 
 /// Interpolate the narrow five-column and wide six-column reference
@@ -723,6 +726,8 @@ struct LibraryDrawInput<'a> {
     game_art: Option<gap15::PortraitArt<'a>>,
     /// Separate production path for a settled, disabled sort background.
     sort_backdrop_contrast: Option<bool>,
+    family_state: Option<&'a client::state::State>,
+    remote_active_count: Option<usize>,
 }
 
 impl<'a> LibraryDrawInput<'a> {
@@ -775,7 +780,13 @@ pub(crate) fn draw(
                 |id| aliases.get(&id).map(Vec::as_slice).unwrap_or_default());
         }
     }
+    // Until screens.rs is integrated, ignore its legacy Store-tag count.
+    // A disappearing host inventory withdraws the selection before painting.
+    let remote_count = super::super::remote_play::remote_play_active_count();
     let model = ranked.as_ref().unwrap_or(model);
+    if model.active_tab == LibraryTab::RemotePlay && remote_count == 0 {
+        return (0.0, Some(LibraryAction::SelectTab(LibraryTab::AllGames)));
+    }
     let create_program = std::cell::Cell::new(false);
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
     let glyph_family = bp.active_glyph_family(pad_mode);
@@ -870,6 +881,8 @@ pub(crate) fn draw(
                 &f.app.local.steam_root, f.app._rt.handle(), model::steam_id_to_account(f.app.state.steam_id),
             )),
             sort_backdrop_contrast,
+            family_state: (!covered && !f.app.demo).then_some(&f.app.state),
+            remote_active_count: Some(remote_count),
         },
         model,
     );
@@ -891,23 +904,6 @@ pub(crate) fn draw(
         } else {
             ui.data_mut(|d| d.remove::<(u64, Option<Id>, Option<AppId>)>(key));
         }
-    }
-    // Consult the verified current-account copy pool only for the focused game; never walk all
-    // games to resolve copies. Offline/demo/ambiguous records yield *no badge*, not a guessed zero.
-    if !covered && !f.app.demo && f.app.prefs.bp_library_copy_counts
-        && let Some(u) = super::super::settings::gap7_unit(bp, ui.ctx(), f)
-        && let Some(id) = options_card(model, bp.focus.current)
-        && let Some((tile, _)) = bp.focus.focused()
-        && tile.intersect(ui.clip_rect()).is_positive()
-        && let Some((_, total)) = client::family::inspect(&f.app.state, id).copy_counts()
-    {
-        let label = format!("{} ×{total}", icons::USERS);
-        let font = w::font_semibold(20.0*u);
-        let w = (paint::text_width(ui.painter(), &label, font.clone())+20.0*u).min(tile.width());
-        let badge = Rect::from_min_size(tile.min+vec2(6.0*u, 6.0*u), vec2(w, 36.0*u));
-        let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(tile));
-        p.rect_filled(badge, primitives::corner_radius(3.0*u), Color32::from_black_alpha(205));
-        paint::line(&p, badge.center(), Align2::CENTER_CENTER, &label, font, Color32::WHITE, w);
     }
     // Focus::begin clears the current registrations; only this paint's visible
     // cards (now registered by draw_inner) are valid targets for this F9 edge.
@@ -940,7 +936,11 @@ fn draw_inner(
 
     bp.set_header_bg_opacity(DEFAULT_HEADER_BG_OPACITY);
 
-    let visible_tabs = model.counts.visible_tabs(model.active_tab);
+    let counts = LibraryTabCounts {
+        remote_play: input.remote_active_count.unwrap_or(model.counts.remote_play),
+        ..model.counts
+    };
+    let visible_tabs = counts.visible_tabs(model.active_tab);
     let active_tab_idx = visible_tabs
         .iter()
         .position(|&t| t == model.active_tab)
@@ -990,7 +990,8 @@ fn draw_inner(
     // 3. Top Category Tab Bar flanked by `[LB]` / `[RB]` (`mod 62645`).
     // The measured shelf's first heading and card both start from this flow
     // bottom, regardless of which painter can fit the live category list.
-    let tab_bar_h = measured.map_or_else(|| library_tab_height(s, pinned_unit), recent_rail_flow_height);
+    let css_unit = view.width() / gallery_paint::RECENT_REFERENCE_WIDTH;
+    let tab_bar_h = recent_rail_flow_height(css_unit);
     let tab_top = top;
     let tab_bar_full = Rect::from_min_size(pos2(view.left(), tab_top), vec2(view.width(), tab_bar_h));
     let (shown_tabs, body_clip) = super::gap14::strip(tab_bar_full, view, clip, pinned_unit);
@@ -1012,53 +1013,32 @@ fn draw_inner(
         p.rect_filled(tab_bar_full, CornerRadius::ZERO, SpPalette::BAR_TRANSLUCENT_BG);
     }
 
-    let tab_bar_inner = Rect::from_min_size(pos2(content_left, shown_tabs.top()), vec2(content_w, tab_bar_h));
-    let tab_items: Vec<SpTabItem<'_>> = visible_tabs
-        .iter()
-        .map(|&tab| SpTabItem {
-            id: tab.id(),
-            label: tab.label(),
-            count: Some(model.counts.count_for(tab)),
-            unread_dot: false,
-        })
+    let labels: Vec<_> = visible_tabs.iter()
+        .map(|&tab| re5_steam_loc_upper(tab.official_token(), tab.label()))
         .collect();
-    // The measured rail needs the actual seven slots in source order.
-    // Missing/extra live categories reflow through the ordinary painter.
-    // Great On Deck retains the real model's label/count; it is not SteamOS compatibility.
-    let measured_rail = measured.filter(|_| visible_tabs.len() == 7).and_then(|unit| {
-        let tabs = std::array::from_fn(|i| gallery_paint::RailTab {
-            category: visible_tabs[i].recent_rail_category(),
-            label: tab_items[i].label, count: tab_items[i].count,
-        });
-        // Keep dynamic translations and large counts legible. Do not hide
-        // a category or truncate its account-derived count to fit the sample.
-        gallery_paint::recent_rail_fits(ui.painter(), unit, &tabs).then_some((unit, tabs))
-    });
-    let clicked = if let Some((unit, tabs)) = measured_rail {
-        let mut activated = None;
-        let family = input.glyph_family;
-        let origin = pos2(view.left(), shown_tabs.top() - RECENT_RAIL_START_CSS * unit);
-        gallery_paint::paint_recent_rail(
-            ui.painter(), origin, unit, tabs, active_tab_idx, family,
-            [SteamGlyph::from_press(Press::Lb, family), SteamGlyph::from_press(Press::Rb, family)],
-            |idx, rect| {
-                let hit = bp.focus.item(ui, tab_items[idx].id, rect, clip, Place::Page);
-                if hit.activated { activated = Some(idx); }
-                if let Some(resp) = hit.response {
-                    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                }
-                if hit.focused { bp.focus.hide_ring(); }
-                hit.focused
-            },
-        );
-        activated
-    } else {
-        let rect = measured.map_or(tab_bar_inner, |css| recent_rail_reflow_rect(tab_bar_inner, css, s));
-        primitives::sp_library_tab_bar(
-            ui, &mut bp.focus, rect, clip, &tab_items,
-            active_tab_idx, input.glyph_family, s,
-        )
-    };
+    let tabs: Vec<_> = visible_tabs.iter().zip(&labels).map(|(&tab, label)| gallery_paint::RailTab {
+        category: tab.recent_rail_category(), label,
+        count: Some(counts.count_for(tab)),
+    }).collect();
+    let reveal = visible_tabs.iter().position(|tab| bp.focus.current == Some(tab.id()))
+        .unwrap_or(active_tab_idx);
+    let mut clicked = None;
+    let family = input.glyph_family;
+    let origin = pos2(view.left(), shown_tabs.top() - RECENT_RAIL_START_CSS * css_unit);
+    gallery_paint::paint_library_rail(
+        ui.painter(), origin, css_unit, &tabs, active_tab_idx, reveal, family,
+        [SteamGlyph::from_press(Press::Lb, family), SteamGlyph::from_press(Press::Rb, family)],
+        input.reduced_motion, high_contrast,
+        |idx, rect, rail_clip| {
+            let hit = bp.focus.item(ui, visible_tabs[idx].id(), rect, clip.intersect(rail_clip), Place::Page);
+            if hit.activated { clicked = Some(idx); }
+            if let Some(resp) = hit.response {
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            }
+            if hit.focused { bp.focus.hide_ring(); }
+            hit.focused
+        },
+    );
     if let Some(clicked_idx) = clicked && let Some(&chosen) = visible_tabs.get(clicked_idx)
         && chosen != model.active_tab
         && action.is_none()
@@ -1969,7 +1949,12 @@ fn draw_capsule_grid(
         // Tiny status marks shouldn't punch sharp holes through the soft art
         // underneath the chooser. Restore them in the next ordinary frame.
         if spread == 0.0 {
-            paint_capsule_vector_badges(ui.painter(), shown, item, s, 0.0);
+            let unit = input.view.width()/gallery_paint::RECENT_REFERENCE_WIDTH;
+            gallery_paint::paint_live_card_decorations(ui.painter(), shown, unit,
+                gallery_paint::RecentCardDecor {
+                    focused: false, rim: None, badges: live_card_badges(input.family_state, item),
+                    date: None, reserve_date_strip: false,
+                }, None);
             if let Some(unix) = timestamp(item_idx) {
                 if let Some(unit) = measured {
                     let date = format_recent_card_date(unix, today);
@@ -2022,14 +2007,7 @@ fn draw_capsule_grid(
         if spread == 0.0 {
             let painted = egui::emath::GuiRounding::round_to_pixels(shown, ui.pixels_per_point());
             if let Some(unit) = measured {
-                let badges = gallery_paint::RecentBadgeState {
-                    controller_full: !item.soundtrack && item.full_controller,
-                    // We have no live SteamOS result or grouped-edition count.
-                    // Deck ratings, installation and friends are not equivalents.
-                    ..Default::default()
-                };
-                paint_capsule_vector_badges(ui.painter(), shown, item, s,
-                    badges.focused_right_reserve(painted, unit));
+                let badges = live_card_badges(input.family_state, item);
                 let date = timestamp(item_idx).map(|unix| format_recent_card_date(unix, today));
                 let rim = ready_material.map(|_| {
                     let accessible = input.reduced_motion
@@ -2041,13 +2019,18 @@ fn draw_capsule_grid(
                     }
                     sample
                 });
-                gallery_paint::paint_recent_card_decorations(ui.painter(), painted, unit,
+                gallery_paint::paint_live_card_decorations(ui.painter(), painted, unit,
                     gallery_paint::RecentCardDecor {
                         focused: true, rim, badges,
                         date: date.as_deref(), reserve_date_strip: false,
-                    });
+                    }, live_deck_status(item));
             } else {
-                paint_capsule_vector_badges(ui.painter(), shown, item, s, 0.0);
+                let unit = input.view.width()/gallery_paint::RECENT_REFERENCE_WIDTH;
+                gallery_paint::paint_live_card_decorations(ui.painter(), painted, unit,
+                    gallery_paint::RecentCardDecor {
+                        focused: true, rim: None, badges: live_card_badges(input.family_state, item),
+                        date: None, reserve_date_strip: false,
+                    }, live_deck_status(item));
                 if let Some(unix) = timestamp(item_idx) {
                     let focus_date_h = date_h * (shown.width() / card_size.x);
                     paint_recent_date_strip(ui.painter(), shown, focus_date_h, unix, today, true, s,
@@ -2399,113 +2382,25 @@ fn paint_missing_game_title(p: &Painter, shown: Rect, title: &str, scale: f32, s
     p.with_clip_rect(clip).galley(pos, galley, ink);
 }
 
-/// Paint minimal `16px` bottom-right status badges using 100% pure vector geometry.
-fn paint_capsule_vector_badges(p: &Painter, shown: Rect, item: &LibraryCapsuleItem, s: f32, right_reserve: f32) {
-    if !primitives::rect_is_finite(shown) {
-        return;
+/// Verified live family pool only. Missing/offline/ambiguous rows never show
+/// a guessed count, and installation does not imply compatibility.
+fn live_card_badges(state: Option<&client::state::State>, item: &LibraryCapsuleItem) -> gallery_paint::RecentBadgeState {
+    let group_count = (!item.soundtrack).then(|| state.and_then(|state|
+        client::family::inspect(state,item.app_id).copy_counts())
+        .and_then(|(_,total)| u8::try_from(total).ok()).filter(|&n| n>=2)).flatten();
+    gallery_paint::RecentBadgeState {
+        controller_full: !item.soundtrack && item.full_controller,
+        steam_os_compatible: false, // no live SteamOS-specific capability field
+        group_count,
     }
-    let badge_d = (16.0 * s).min(shown.width() * 0.22).max(10.0);
-    let badge_r = badge_d * 0.5;
-    let margin = 8.0 * s;
-    let badge_gap = 5.0 * s;
-    let cy = shown.bottom() - margin - badge_r;
-    let mut cx = shown.right() - margin - badge_r - right_reserve;
-    let pill_bg = Color32::from_rgba_unmultiplied(6, 10, 14, 215);
-    let stroke_w = (1.5 * s).clamp(1.2, 2.5);
+}
 
-    // 1. Rightmost badge: Steam Deck compatibility vector badge (games only).
-    if !item.soundtrack && item.deck_badge != CapsuleDeckBadge::None {
-        match item.deck_badge {
-            CapsuleDeckBadge::Verified => {
-                p.circle_filled(pos2(cx, cy), badge_r, SpPalette::PLAY_GREEN);
-                let c = pos2(cx, cy);
-                let p1 = pos2(c.x - badge_r * 0.44, c.y + badge_r * 0.04);
-                let p2 = pos2(c.x - badge_r * 0.12, c.y + badge_r * 0.36);
-                let p3 = pos2(c.x + badge_r * 0.46, c.y - badge_r * 0.32);
-                let st = Stroke::new(stroke_w, SpPalette::FOCUS_INK);
-                p.line_segment([p1, p2], st);
-                p.line_segment([p2, p3], st);
-            }
-            CapsuleDeckBadge::Playable => {
-                p.circle_filled(pos2(cx, cy), badge_r, SpPalette::AMBER);
-                p.circle_filled(
-                    pos2(cx, cy - badge_r * 0.34),
-                    (badge_r * 0.15).max(1.1),
-                    SpPalette::FOCUS_INK,
-                );
-                p.line_segment(
-                    [
-                        pos2(cx, cy - badge_r * 0.04),
-                        pos2(cx, cy + badge_r * 0.42),
-                    ],
-                    Stroke::new(stroke_w, SpPalette::FOCUS_INK),
-                );
-            }
-            CapsuleDeckBadge::Unsupported => {
-                p.circle_filled(pos2(cx, cy), badge_r, SpPalette::GREYNEUTRAL_10);
-                p.circle_stroke(
-                    pos2(cx, cy),
-                    badge_r * 0.52,
-                    Stroke::new(stroke_w, SpPalette::FOCUS_INK),
-                );
-                p.line_segment(
-                    [
-                        pos2(cx - badge_r * 0.36, cy + badge_r * 0.36),
-                        pos2(cx + badge_r * 0.36, cy - badge_r * 0.36),
-                    ],
-                    Stroke::new(stroke_w, SpPalette::FOCUS_INK),
-                );
-            }
-            CapsuleDeckBadge::None => {}
-        }
-        cx -= badge_d + badge_gap;
-    }
-
-    // 2. Status indicator: Running > Update Pending > Installed > Soundtrack note (all pure vectors).
-    if item.running {
-        p.circle_filled(pos2(cx, cy), badge_r, pill_bg);
-        let tri = vec![
-            pos2(cx - badge_r * 0.28, cy - badge_r * 0.42),
-            pos2(cx - badge_r * 0.28, cy + badge_r * 0.42),
-            pos2(cx + badge_r * 0.44, cy),
-        ];
-        p.add(Shape::convex_polygon(tri, SpPalette::PLAY_GREEN, Stroke::NONE));
-    } else if item.update_pending {
-        p.circle_filled(pos2(cx, cy), badge_r, pill_bg);
-        let st = Stroke::new(stroke_w, SpPalette::BLUE_8);
-        p.line_segment([pos2(cx, cy - badge_r * 0.44), pos2(cx, cy + badge_r * 0.34)], st);
-        p.line_segment(
-            [pos2(cx - badge_r * 0.32, cy + badge_r * 0.08), pos2(cx, cy + badge_r * 0.40)],
-            st,
-        );
-        p.line_segment(
-            [pos2(cx + badge_r * 0.32, cy + badge_r * 0.08), pos2(cx, cy + badge_r * 0.40)],
-            st,
-        );
-    } else if item.soundtrack {
-        p.circle_filled(pos2(cx, cy), badge_r, pill_bg);
-        let note_col = if item.installed {
-            SpPalette::HIGH_EMPHASIS
-        } else {
-            SpPalette::GREYNEUTRAL_11
-        };
-        let st = Stroke::new(stroke_w, note_col);
-        p.circle_filled(
-            pos2(cx - badge_r * 0.16, cy + badge_r * 0.28),
-            (badge_r * 0.22).max(1.4),
-            note_col,
-        );
-        p.line_segment(
-            [pos2(cx + badge_r * 0.02, cy + badge_r * 0.24), pos2(cx + badge_r * 0.02, cy - badge_r * 0.40)],
-            st,
-        );
-        p.line_segment(
-            [pos2(cx + badge_r * 0.02, cy - badge_r * 0.40), pos2(cx + badge_r * 0.40, cy - badge_r * 0.22)],
-            st,
-        );
-    } else if item.installed {
-        p.circle_filled(pos2(cx, cy), badge_r, pill_bg);
-        p.circle_filled(pos2(cx, cy), badge_r * 0.36, SpPalette::HIGH_EMPHASIS);
+fn live_deck_status(item: &LibraryCapsuleItem) -> Option<bool> {
+    if item.soundtrack { return None; }
+    match item.deck_badge {
+        CapsuleDeckBadge::Verified => Some(true),
+        CapsuleDeckBadge::Playable | CapsuleDeckBadge::Unsupported => Some(false),
+        CapsuleDeckBadge::None => None,
     }
 }
 
@@ -5769,6 +5664,8 @@ mod tests {
             shelf: None,
             game_art: None,
             sort_backdrop_contrast: None,
+            family_state: None,
+            remote_active_count: None,
         }
     }
 
@@ -5974,17 +5871,8 @@ mod tests {
             "empty optional tabs (Favorites/RemotePlay/Collections/Soundtracks) must hide"
         );
 
-        // An empty optional tab remains visible while active.
-        assert_eq!(
-            empty.visible_tabs(LibraryTab::RemotePlay),
-            vec![
-                LibraryTab::GreatOnDeck,
-                LibraryTab::AllGames,
-                LibraryTab::Installed,
-                LibraryTab::RemotePlay,
-                LibraryTab::NonSteam,
-            ]
-        );
+        // Even a formerly selected Remote Play tab disappears on host disconnect.
+        assert_eq!(empty.visible_tabs(LibraryTab::RemotePlay), empty.visible_tabs(LibraryTab::AllGames));
 
         // When all counts are non-zero, all 8 tabs appear in exact official order.
         let full = LibraryTabCounts {
@@ -6298,6 +6186,38 @@ mod tests {
             near(rows.cells()[6].y - rows.cells()[0].y, 300.);
             assert!((2.0 * m.gutter + 6.0 * m.card_w + 5.0 * m.gap - width).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn re5_library_tab_labels_carry_all_official_tokens_and_uppercase() {
+        let expected = [
+            "#LibraryTab_SteamOSCompatibleGames", "#LibraryTab_AllGames",
+            "#LibraryTab_Installed", "#LibraryTab_Favorites", "#LibraryTab_RemotePlay",
+            "#LibraryTab_Collections", "#LibraryTab_NonSteam", "#LibraryTab_Soundtracks",
+        ];
+        for (tab, token) in LibraryTab::ALL.into_iter().zip(expected) {
+            assert_eq!(tab.official_token(), token);
+            assert_eq!(re5_steam_loc_upper(token, "Non-Steam"), "NON-STEAM");
+            assert!(!re5_steam_loc_upper(token, tab.label()).is_empty());
+        }
+    }
+
+    #[test]
+    fn re5_remote_inventory_override_hides_legacy_store_tag_count() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.,1080.));
+        let theme = Theme::default();
+        let mut model = sample_model(LibraryTab::AllGames);
+        model.counts.remote_play = 400; // legacy model's local Store tags
+        let mut bp=BigPicture::default();
+        ctx.run_ui(egui::RawInput {screen_rect:Some(screen), ..Default::default()}, |ui| {
+            bp.focus.begin(ui,None,false);
+            let mut input = base_draw_input(screen, &theme);
+            input.remote_active_count = Some(0);
+            draw_inner(&mut bp,ui,input,&model);
+            assert!(!bp.focus.exists(LibraryTab::RemotePlay.id()));
+            assert!(bp.focus.exists(LibraryTab::AllGames.id()));
+        });
     }
 
     #[test]

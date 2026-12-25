@@ -122,6 +122,7 @@ const COLUMNS: [f32; 6] = [46.0, 264.0, 482.0, 699.5, 917.5, 1135.5];
 /// Measured canonical DOM pill, label, and count boxes (`library.grid.default.layout.json`).
 /// Both `GreatOnDeck` and `SteamOsCompatible` share the exact measured CSS coordinates
 /// without introducing a half-pixel left offset.
+#[cfg(test)]
 fn rail_css_rects(_lead: RecentRailCategory, index: usize) -> [[f32; 4]; 3] {
     [TAB_RECT[index], LABEL_RECT[index], COUNT_RECT[index]]
 }
@@ -173,6 +174,7 @@ pub(crate) struct RailTab<'a> {
     pub(crate) count: Option<usize>,
 }
 
+#[cfg(test)]
 fn recent_rail_has_canonical_slots(tabs: &[RailTab<'_>; 7]) -> bool {
     use RecentRailCategory::*;
     let lead = tabs[0].category;
@@ -180,52 +182,104 @@ fn recent_rail_has_canonical_slots(tabs: &[RailTab<'_>; 7]) -> bool {
         && tabs.map(|tab| tab.category) == [lead, AllGames, Installed, Favorites, Collections, NonSteam, Soundtracks]
 }
 
+/// Compatibility adapter for the historical staged capture. All label/count
+/// widths and positions now flow through the same responsive Library rail.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_recent_rail(
     p: &Painter, origin: Pos2, s: f32, tabs: [RailTab<'_>; 7], active: usize,
     family: GlyphFamily, flanks: [SteamGlyph; 2],
     mut register_focus: impl FnMut(usize, Rect) -> bool,
 ) {
-    if !recent_rail_has_canonical_slots(&tabs) || active >= tabs.len()
-        || !origin.x.is_finite() || !origin.y.is_finite() || !s.is_finite() || s <= 0.0 { return; }
-    let lead = tabs[0].category;
+    paint_library_rail(p, origin, s, &tabs, active, active, family, flanks, true,
+        false, |idx, hit, _| register_focus(idx, hit));
+}
+
+/// CSS rail shared by every live category count. Full natural item widths are
+/// retained; only the center rail scrolls, not the fixed bumper badges.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_library_rail(
+    p: &Painter, origin: Pos2, s: f32, tabs: &[RailTab<'_>], active: usize,
+    reveal: usize, family: GlyphFamily, flanks: [SteamGlyph; 2],
+    reduced_motion: bool, high_contrast: bool,
+    mut register_focus: impl FnMut(usize, Rect, Rect) -> bool,
+) {
+    if tabs.is_empty() || active >= tabs.len() || !origin.x.is_finite()
+        || !origin.y.is_finite() || !s.is_finite() || s <= 0.0 { return; }
+
     let bold = FontId::new(12.0 * s, FontFamily::Name("bold".into()));
+    let cx = origin.x + RECENT_REFERENCE_WIDTH * s * 0.5;
+    let left = origin.x + 77.0 * s;
+    let right = origin.x + 1277.5 * s;
+    let width = right - left;
+    let pad = 16.0 * s;
+    let gap = 2.0 * s;
+    let inner_gap = 7.5 * s;
+    let layout = |value: &str, color| {
+        let mut job = LayoutJob::default();
+        job.append(value, 0.0, TextFormat {
+            font_id: bold.clone(), color, extra_letter_spacing: 0.5*s, ..Default::default()
+        });
+        p.layout_job(job)
+    };
+    let measure = |value: &str| layout(value,Color32::WHITE).size().x;
     for (bounds, glyph) in [[38.0, 58.5, 27.0, 20.5], [1289.5, 58.5, 26.0, 20.5]]
         .into_iter().zip(flanks)
     {
-        glyphs::paint_glyph(p, css_rect(origin, s, bounds), glyph, family, GlyphStyle::FooterLight, s);
+        glyphs::paint_glyph(p, css_rect(origin, s, bounds), glyph, family,
+            GlyphStyle::FooterLight, s);
     }
-    for (i, tab) in tabs.into_iter().enumerate() {
-        let [pill_css, label_css, count_css] = rail_css_rects(lead, i);
-        let pill = css_rect(origin, s, pill_css);
-        let focused = register_focus(i, Rect::from_center_size(pill.center(), pill.size().max(vec2(0.0, 44.0 * s))));
-        let radius = (pill.height() / 2.0).round() as u8;
+
+    let labels: Vec<_> = tabs.iter().map(|tab| {
+        let label = tab.label.to_uppercase();
+        let count = tab.count.map(count_label);
+        let label_w = measure(&label);
+        let count_w = count.as_deref().map_or(0., measure);
+        let content = label_w + count_w + if count.is_some() { inner_gap } else { 0. };
+        (label, count, label_w, count_w, (content + 2. * pad).max(44. * s))
+    }).collect();
+    let total = labels.iter().map(|l| l.4).sum::<f32>() + gap * (tabs.len() - 1) as f32;
+    let reveal = reveal.min(tabs.len() - 1);
+    let prefix = labels[..reveal].iter().map(|l| l.4 + gap).sum::<f32>();
+    let max_scroll = (total - width).max(0.);
+    let target = (prefix + labels[reveal].4 * 0.5 - width * 0.5).clamp(0., max_scroll);
+    let scroll = if reduced_motion {
+        target
+    } else {
+        p.ctx().animate_value_with_time(p.layer_id().id.with("re5-library-rail-scroll"), target, 0.18)
+            .clamp(0., max_scroll)
+    };
+    let mut x = if total <= width { cx - total * 0.5 } else { left - scroll };
+    let cy = origin.y + 69.0 * s;
+    let rail_clip = Rect::from_min_max(pos2(left, origin.y + 40.0*s),
+        pos2(right, origin.y + 98.0*s)).intersect(p.clip_rect());
+    let painter = p.with_clip_rect(rail_clip);
+    for (i, (label, count, label_w, _count_w, item_w)) in labels.into_iter().enumerate() {
+        let pill = Rect::from_min_size(pos2(x, cy - 17.0*s), vec2(item_w, 34.0*s));
+        let hit = Rect::from_center_size(pill.center(), vec2(item_w, 44.0*s));
+        let focused = register_focus(i, hit, rail_clip);
+        let selected = i == active;
+        let ink = if focused { Color32::from_rgb(35,38,46) }
+            else if selected { Color32::WHITE } else { Color32::from_rgb(220,222,223) };
+        let radius = (17.0*s).round().clamp(0., 255.) as u8;
         if focused {
-            p.rect_filled(pill, radius, SpPalette::FOCUS_BG);
-        } else if i == active {
-            p.rect_filled(pill, radius, SpPalette::SURFACE_TRANSLUCENT_15);
+            painter.rect_filled(pill, radius, Color32::WHITE);
+            if high_contrast {
+                painter.rect_stroke(pill, radius, Stroke::new(2.0*s, SpPalette::BLUE_8), StrokeKind::Inside);
+            }
+        } else if selected {
+            painter.rect_filled(pill, radius, Color32::from_white_alpha(38));
         }
-        let ink = if focused { SpPalette::FOCUS_INK } else if i == active { Color32::WHITE }
-            else { Color32::from_rgb(220, 222, 223) };
-        let p = p.with_clip_rect(pill.intersect(p.clip_rect()));
-        let label_rect = css_rect(origin, s, label_css);
-        let count_rect = css_rect(origin, s, count_css);
-        // Reserve space before the count column so wider Latin/CJK fallback
-        // fonts tighten tracking cleanly rather than clipping the final glyph.
-        let label_clip = Rect::from_min_max(
-            pos2(label_rect.left(), pill.top()),
-            pos2((count_rect.left() - 2.0 * s).max(label_rect.right()), pill.bottom()),
-        );
-        paint_tracked_text(&p, label_rect, label_clip, &tab.label.to_uppercase(),
-            bold.clone(), 0.5 * s, ink);
-        if let Some(count) = tab.count {
-            let count_clip = Rect::from_min_max(
-                pos2(count_rect.left(), pill.top()),
-                pos2(pill.right(), pill.bottom()),
-            );
-            paint_tracked_text(&p, count_rect, count_clip, &count_label(count),
-                bold.clone(), 0.5 * s, if focused { ink } else { Color32::from_rgb(139, 146, 154) });
+
+        let clip = rail_clip.intersect(pill);
+        let text = painter.with_clip_rect(clip);
+        let label_galley = layout(&label,ink);
+        text.galley(pos2(x + pad, cy - label_galley.size().y*0.5), label_galley, ink);
+        if let Some(count) = count {
+            let color = if focused { ink } else { Color32::from_rgb(139,146,154) };
+            let galley = layout(&count,color);
+            text.galley(pos2(x + pad + label_w + inner_gap, cy - galley.size().y*0.5),galley,color);
         }
+        x += item_w + gap;
     }
 }
 
@@ -580,18 +634,6 @@ fn tracked_layout(p: &Painter, label: &str, font: FontId, tracking: f32, ink: Co
             extra_letter_spacing: tracking, ..Default::default() });
     }
     p.layout_job(job)
-}
-
-pub(crate) fn recent_rail_fits(p: &Painter, unit: f32, tabs: &[RailTab<'_>; 7]) -> bool {
-    if !recent_rail_has_canonical_slots(tabs) { return false; }
-    let font = FontId::new(12.0 * unit, FontFamily::Name("bold".into()));
-    let fits = |value: &str, width: f32| {
-        tracked_layout(p, value, font.clone(), 0.5 * unit, Color32::WHITE).size().x <= width * unit + 0.5
-    };
-    tabs.iter().enumerate().all(|(i, tab)| {
-        fits(&tab.label.to_uppercase(), LABEL_RECT[i][2])
-            && tab.count.is_none_or(|count| fits(&count_label(count), COUNT_RECT[i][2]))
-    })
 }
 
 pub(crate) fn recent_heading_fits(p: &Painter, unit: f32, label: &str) -> bool {
@@ -958,7 +1000,7 @@ pub(crate) fn focus_surfaces(size: [usize; 2], pixels: &[Color32]) -> Option<(Co
 // Owns no code pointer, data source, or I/O, just a sealed layer marker.
 pub(crate) struct FooterBackdrop;
 
-#[allow(dead_code)] // compositor with same-frame sample access
+// Shared by the offline compositor and its unit tests.
 pub(crate) fn blur_footer_band(frame: &mut [u8], [width, height]: [usize; 2], clip: Rect, dpr: f32) {
     if width == 0 || height == 0 || !clip.is_finite() || !dpr.is_finite() || dpr <= 0.0
         || width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(frame.len())
@@ -1171,6 +1213,7 @@ impl RecentBadgeState {
 
     /// Leave room for the existing live status badges without relabeling
     /// them or covering them with a controller/SteamOS indication.
+    #[cfg(test)]
     pub(crate) fn focused_right_reserve(self, card: Rect, unit: f32) -> f32 {
         self.focused_layout(card, unit).map_or(0.0, |(shell, _, _)| card.right() - shell.left())
     }
@@ -1185,6 +1228,14 @@ pub(crate) struct RecentCardDecor<'a> {
 }
 
 pub(crate) fn paint_recent_card_decorations(p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>) {
+    paint_live_card_decorations(p, card, unit, decor, None);
+}
+
+/// A confirmed Deck result is not a SteamOS compatibility result. Render its
+/// own status in the same shell without promoting it to the SteamOS flag.
+pub(crate) fn paint_live_card_decorations(
+    p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>, deck_status: Option<bool>,
+) {
     if !card.is_finite() || !card.is_positive() || !unit.is_finite() || unit <= 0.0 { return; }
     let card = if decor.focused {
         super::library_material_paint::focused_compositor_rect(card, p.pixels_per_point())
@@ -1194,7 +1245,11 @@ pub(crate) fn paint_recent_card_decorations(p: &Painter, card: Rect, unit: f32, 
     if decor.focused && let Some(rim) = decor.rim {
         paint_recent_focus_rim(p, card, unit, rim);
     }
-    if decor.focused && let Some((shell, controller, steam_os)) = decor.badges.focused_layout(card, unit) {
+    let layout = RecentBadgeState {
+        steam_os_compatible: decor.badges.steam_os_compatible || deck_status.is_some(),
+        ..decor.badges
+    };
+    if decor.focused && let Some((shell, controller, steam_os)) = layout.focused_layout(card, unit) {
         let pass = p.ctx().cumulative_pass_nr();
         let backdrop = p.ctx().data(|d| {
             d.get_temp::<FocusedArtBackdrop>(focused_art_backdrop_id(p))
@@ -1240,10 +1295,20 @@ pub(crate) fn paint_recent_card_decorations(p: &Painter, card: Rect, unit: f32, 
             paint_aa_badge(controller_mesh, icon, CONTROLLER_FULL_COLOR, 0.78);
         }
         if let Some(icon) = steam_os {
-            paint_aa_badge(compatible_mesh, icon, STEAMOS_COMPAT_COLOR, 0.88);
+            if decor.badges.steam_os_compatible || deck_status == Some(true) {
+                paint_aa_badge(compatible_mesh, icon, STEAMOS_COMPAT_COLOR, 0.88);
+            } else {
+                let center = icon.center();
+                let radius = 9.0 * unit;
+                let ink = Color32::from_rgb(220,222,223);
+                p.circle_stroke(center, radius, Stroke::new(1.5*unit, ink));
+                p.circle_filled(center - vec2(0., 3.5*unit), unit, ink);
+                p.line_segment([center - vec2(0., 0.5*unit), center + vec2(0., 4.*unit)],
+                    Stroke::new(1.5*unit,ink));
+            }
         }
     }
-    if let Some(count) = decor.badges.group_count.filter(|count| (2..=99).contains(count)) {
+    if let Some(count) = decor.badges.group_count.filter(|count| *count >= 2) {
         paint_corner_count(p, card, unit, count);
     }
     if decor.reserve_date_strip || decor.date.is_some() {
@@ -1257,7 +1322,7 @@ fn paint_corner_count(
     let center = card.left_bottom() + vec2((4.0 + 11.75) * s, -(4.0 + 11.75) * s);
     let ink = Color32::from_rgb(220, 222, 223);
     let p = p.with_clip_rect(card.intersect(p.clip_rect()));
-    p.circle(center, 11.75 * s, Color32::from_black_alpha(77), egui::Stroke::new(0.704225 * s, ink));
+    p.circle(center, 11.75 * s, Color32::from_rgba_unmultiplied(139,146,154,115), egui::Stroke::new(0.704225 * s, ink));
     p.text(center, Align2::CENTER_CENTER, count.to_string(), FontId::proportional(14.0 * s), ink);
 }
 
@@ -1358,6 +1423,43 @@ mod tests {
             tabs[0].category = RemotePlay;
             assert!(!recent_rail_has_canonical_slots(&tabs));
         }
+    }
+
+    #[test]
+    fn re5_library_rail_all_counts_center_and_preserve_full_hit_rects() {
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1353.5,761.5));
+        for n in 5..=8 {
+            let ctx=egui::Context::default();
+            let cats=[RecentRailCategory::SteamOsCompatible,RecentRailCategory::AllGames,
+                RecentRailCategory::Installed,RecentRailCategory::Favorites,RecentRailCategory::RemotePlay,
+                RecentRailCategory::Collections,RecentRailCategory::NonSteam,RecentRailCategory::Soundtracks];
+            let tabs: Vec<_>=cats[..n].iter().map(|&category|RailTab {
+                category,label:"GAME",count:Some(7),
+            }).collect();
+            let mut slots=Vec::new();
+            let output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                paint_library_rail(ui.painter(),Pos2::ZERO,1.,&tabs,2,2,GlyphFamily::SteamDeck,
+                    [SteamGlyph::Lb,SteamGlyph::Rb],true,false,|_,hit,clip|{
+                        slots.push((hit,clip));false
+                    });
+            });
+            assert_eq!(slots.len(),n);
+            assert!((slots[0].0.left()+slots[n-1].0.right()-1353.5).abs()<0.01);
+            assert!(slots.iter().all(|(hit,clip)| (hit.height()-44.).abs()<0.01&&clip.contains_rect(*hit)));
+            assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Rect(r)
+                if r.fill==Color32::from_white_alpha(38)&&r.rect.height()==34.)));
+        }
+        let ctx=egui::Context::default();
+        let tabs=vec![RailTab{category:RecentRailCategory::AllGames,
+            label:"LONG WIDE LOCALIZED LABEL FOR SCROLLING",count:Some(99999)};8];
+        ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            paint_library_rail(ui.painter(),Pos2::ZERO,1.,&tabs,7,7,GlyphFamily::SteamDeck,
+                [SteamGlyph::Lb,SteamGlyph::Rb],true,false,|idx,hit,clip|{
+                    if idx==7 { assert!(clip.contains_rect(hit)); }
+                    if idx==0 { assert!(hit.right()<clip.right()); }
+                    idx==7
+                });
+        });
     }
 
     #[test]
@@ -1617,18 +1719,12 @@ mod tests {
             egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos.y)),
             _ => None,
         }).collect();
-        // Pure CJK tabs share one exact horizontal baseline (zero per-string jitter).
-        let cjk_ys: Vec<f32> = ["所有游戏", "已安装", "收藏", "合集", "原声音轨"]
-            .iter()
-            .filter_map(|&k| texts.iter().find(|(t, _)| t == k).map(|(_, y)| *y))
-            .collect();
-        assert_eq!(cjk_ys.len(), 5);
-        assert!(cjk_ys.windows(2).all(|w| (w[0] - w[1]).abs() < 0.001), "CJK tab baselines must match: {cjk_ys:?}");
-        // Mixed-script tabs emit a harmonized Latin run positioned optically lower than CJK origin.
-        let steamos_y = texts.iter().find(|(t, _)| t == "STEAMOS").map(|(_, y)| *y).expect("STEAMOS run");
-        let steam_y = texts.iter().find(|(t, _)| t == "STEAM").map(|(_, y)| *y).expect("STEAM run");
-        assert!((steamos_y - steam_y).abs() < 0.001);
-        assert!(steamos_y > cjk_ys[0]);
+        // Uniform CSS uppercase/12px/0.5px spacing produces one galley per
+        // full label (not separate sample-shaped CJK/ASCII runs).
+        for label in ["\u{517c}\u{5bb9} STEAMOS", "\u{6240}\u{6709}\u{6e38}\u{620f}", "\u{5df2}\u{5b89}\u{88c5}",
+            "\u{6536}\u{85cf}", "\u{5408}\u{96c6}", "\u{975e} STEAM", "\u{539f}\u{58f0}\u{97f3}\u{8f68}"] {
+            assert!(texts.iter().any(|(text,_)|text==label), "missing full label {label}");
+        }
     }
 
     #[test]
