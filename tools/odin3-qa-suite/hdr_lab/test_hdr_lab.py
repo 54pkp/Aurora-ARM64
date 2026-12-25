@@ -203,7 +203,7 @@ def stage3_report(*, switched_sway=False, aborted=False, trial_refresh_mhz=12000
     latest_core = {k: core_base[k] + core_delta[k] for k in core_base}
     dsi_base = {"name": "DSI-1", "active": True, "power": True, "width": 1080, "height": 1920, "refresh_mhz": 120000, "hdr": False}
     dsi_trial = dict(dsi_base, refresh_mhz=trial_refresh_mhz, hdr=True)
-    return {
+    rep = {
         "schema": hdr_lab.STAGE3_SCHEMA,
         "s0_baseline": {
             "boot_id": "synthetic-boot-id-0001",
@@ -231,7 +231,7 @@ def stage3_report(*, switched_sway=False, aborted=False, trial_refresh_mhz=12000
             },
         },
         "step3_rollback_and_redlines": {
-            "restored_wave42g": True,
+            "app_ron_restored_exact": True,
             "tab_home_ok": True,
             "runner_restored_exact": True,
             "step3_120hz_direct_scanout_ok": True,
@@ -242,8 +242,8 @@ def stage3_report(*, switched_sway=False, aborted=False, trial_refresh_mhz=12000
             "post_panel_modes": {"active": {"width": 1080, "height": 1920, "refresh_mhz": 120000}, "exact_1080x1920_120hz": True},
             "post_home_planes": {"primary_planes": [47], "direct_scanout_ok": True},
             "redlines": {
-                "boot_same": True,
-                "sway_wlroots_restored_exact": True,
+                **dict.fromkeys(hdr_lab.STAGE3_REDLINE_BOOL_KEYS, True),
+                "manifests_same": dict.fromkeys(hdr_lab.STAGE3_MANIFEST_KEYS, True),
                 "kernel_core_delta": core_delta,
                 "kernel_extended_delta": ext_delta,
                 "zero_panel_dpu_errors": not aborted,
@@ -255,6 +255,40 @@ def stage3_report(*, switched_sway=False, aborted=False, trial_refresh_mhz=12000
             "latest": {"core": latest_core, "extended": dict(ext_delta)},
         },
     }
+
+    return add_rolling_wave(rep, redlines_ok=not aborted)
+
+
+def add_rolling_wave(rep, *, prev="wave111", candidate="wave112", decision=None, **checks):
+    """Build a synthetic saved rolling-wave receipt; never touch the device."""
+    wrapper = hdr_lab._rolling_wrapper_policy()
+    verified = [
+        {"wave": "wave110", "binary_sha256": "a" * 64, "evidence_sha256": "1" * 64,
+         "boot_ok": True, "redlines_ok": True},
+        {"wave": prev, "binary_sha256": "b" * 64, "evidence_sha256": "2" * 64,
+         "boot_ok": True, "redlines_ok": True},
+    ]
+    verified = [v for v in verified if v["wave"] != prev] + [verified[-1]]
+    checks_full = dict.fromkeys(hdr_lab.ROLLING_WAVE_CHECKS, True)
+    checks_full.update(checks)
+    if decision is None:
+        decision = wrapper.decide_post_qa_wave_action(
+            previous_verified_wave=prev, candidate_wave=candidate, **checks_full)
+    rep["rolling_wave"] = {
+        "schema": hdr_lab.ROLLING_WAVE_SCHEMA,
+        "verified_waves": verified, "verified_waves_sha256": wrapper.digest(verified),
+        "previous_verified_wave": prev, "candidate_wave": candidate,
+        "candidate_sha256": "c" * 64, "candidate_evidence_sha256": "3" * 64,
+        "candidate_checks": checks_full, "wave_decision": decision,
+    }
+    prefix = "/var/home/armada/Applications/.aurora-qa-fast/aurora."
+    rep["s0_baseline"].update(aurora_exe=prefix + prev, aurora_sha256="b" * 64)
+    parked = decision["parked_wave"]
+    rep["step3_rollback_and_redlines"].update(
+        restored_exe=prefix + parked,
+        restored_sha256=("c" if parked == candidate else "b") * 64,
+    )
+    return rep
 
 
 class Stage3ContractTests(unittest.TestCase):
@@ -360,10 +394,140 @@ class Stage3ContractTests(unittest.TestCase):
         )
         self.assertTrue(contract["safety_guards"]["baseline_hdr_must_be_off"])
         self.assertTrue(contract["safety_guards"]["restored_hdr_must_be_off"])
-        self.assertEqual(contract["safety_guards"]["rollback_baseline_wave"], "wave42g")
+        self.assertIsNone(contract["safety_guards"]["rollback_baseline_wave"])
+        self.assertEqual(contract["safety_guards"]["rolling_wave"]["schema"], hdr_lab.ROLLING_WAVE_SCHEMA)
+        self.assertEqual(contract["safety_guards"]["rolling_wave"]["minimum_wave_number"], 110)
         for flag in ("--step1-only", "--skip-step1-game", "--self-test", "--expected-lut-sha256",
                      "--sway-lab-dir", "--watchdog-interval", "--baseline-appid", "--stress-appid"):
             self.assertIn(flag, contract["cli"]["options"])
+
+    def test_rolling_contract_cli_reads_saved_json_and_reports_missing_and_wrong_parked(self):
+        for mode, status, expected_code in (
+            ("clean", "BLOCKED", 2), ("missing", "BLOCKED", 2), ("wrong_parked", "STOP", 1),
+        ):
+            with self.subTest(mode=mode):
+                rep = stage3_report()
+                if mode == "missing":
+                    rep.pop("rolling_wave")
+                elif mode == "wrong_parked":
+                    rep["step3_rollback_and_redlines"]["restored_sha256"] = "a" * 64
+                raw = json.dumps(rep).encode("utf-8")
+                out = StringIO()
+                with patch.object(hdr_lab, "_read_saved_bytes", return_value=raw) as read, redirect_stdout(out):
+                    code = hdr_lab.main(["review-stage3", "saved-report.json", "--scope", "panel"])
+                read.assert_called_once_with("saved-report.json", max_bytes=hdr_lab.STAGE3_MAX_BYTES)
+                parsed = json.loads(out.getvalue())
+                self.assertEqual((parsed["status"], code), (status, expected_code))
+                self.assertFalse(parsed["device_actions_performed"])
+                self.assertEqual(parsed["device_acceptance"], "not_verified")
+
+    def test_rolling_policy_uses_actual_latest_and_no_dynamic_device_actions(self):
+        for prev, cand in (("wave111", "wave112"), ("wave120", "wave121"),
+                           ("wave120a", "wave120b"), ("wave999", "wave1000")):
+            with self.subTest(prev=prev, candidate=cand):
+                rep = add_rolling_wave(stage3_report(), prev=prev, candidate=cand)
+                # Ordering in manifest is not a privilege or priority override.
+                row = rep["rolling_wave"]
+                row["verified_waves"].reverse()
+                row["verified_waves_sha256"] = hdr_lab._rolling_wrapper_policy().digest(row["verified_waves"])
+                res, code = hdr_lab.review_stage3(rep, scope="panel")
+                self.assertEqual((res["status"], code), ("BLOCKED", 2))
+                rolling = res["stage3_summary"]["rolling_wave"]
+                self.assertEqual(rolling["previous_verified_wave"], prev)
+                self.assertEqual(rolling["expected_parked_wave"], cand)
+                self.assertEqual(rolling["decision"]["action"], "keep_candidate")
+                self.assertTrue(rolling["receipt_verified"])
+                self.assertFalse(res["device_actions_performed"])
+                self.assertEqual(res["device_acceptance"], "not_verified")
+
+    def test_rolling_policy_failure_reverts_only_to_proven_predecessor_and_stays_stop(self):
+        for gate in ("candidate_boot_ok", "redlines_ok", "app_ron_restored_ok",
+                     "dsi_120hz_ok", "fs_guard_ok", "sway_stacking_ok"):
+            with self.subTest(gate=gate):
+                rep = add_rolling_wave(stage3_report(), **{gate: False})
+                res, code = hdr_lab.review_stage3(rep)
+                rolling = res["stage3_summary"]["rolling_wave"]
+                self.assertEqual((res["status"], code), ("STOP", 1))
+                self.assertIn("stage3.rolling.candidate_failed", res["stop_reasons"])
+                self.assertTrue(rolling["receipt_verified"])
+                self.assertTrue(rolling["decision"]["rollback_triggered"])
+                self.assertEqual(rolling["observed_parked_wave"], "wave111")
+                self.assertEqual(rolling["decision"]["latest_verified_wave"], "wave111")
+
+    def test_rolling_missing_evidence_never_confirms_rollback(self):
+        for mut, reason in (
+            (lambda r: r.pop("rolling_wave"), "manifest_missing"),
+            (lambda r: r["rolling_wave"].pop("verified_waves_sha256"), "manifest_fields_missing"),
+            (lambda r: r["rolling_wave"]["candidate_checks"].pop("candidate_boot_ok"), "candidate_checks_missing"),
+            (lambda r: r["s0_baseline"].pop("aurora_sha256"), "baseline_readback_missing"),
+            (lambda r: r["step3_rollback_and_redlines"].pop("restored_sha256"), "parked_readback_missing"),
+            (lambda r: r["step3_rollback_and_redlines"]["redlines"]["manifests_same"].pop("saves"), "restored_manifests_missing"),
+        ):
+            with self.subTest(reason=reason):
+                rep = stage3_report()
+                mut(rep)
+                res, code = hdr_lab.review_stage3(rep)
+                self.assertEqual((res["status"], code), ("BLOCKED", 2))
+                self.assertIn("stage3.rolling." + reason, res["evidence_gaps"])
+                self.assertIsNone(res["stage3_summary"]["rolling_wave"]["receipt_verified"])
+                self.assertIsNone(hdr_lab.from_stage3_report(rep)["controlled_trial"]["rollback_confirmed"])
+
+    def test_rolling_invalid_or_downgrade_stops(self):
+        def replace_manifest(rep, mutate):
+            row = rep["rolling_wave"]
+            mutate(row["verified_waves"])
+            row["verified_waves_sha256"] = hdr_lab._rolling_wrapper_policy().digest(row["verified_waves"])
+        for mut, reason in (
+            (lambda r: r["rolling_wave"].update(verified_waves_sha256="f" * 64), "manifest_digest_mismatch"),
+            (lambda r: replace_manifest(r, lambda items: items[0].update(wave="wave42g")), "obsolete_verified_wave"),
+            (lambda r: replace_manifest(r, lambda items: items.append(dict(items[-1]))), "duplicate_verified_wave"),
+            (lambda r: replace_manifest(r, lambda items: items[-1].update(redlines_ok=False)), "unverified_manifest_wave"),
+            (lambda r: replace_manifest(r, lambda items: items[-1].update(evidence_sha256="0" * 64)), "invalid_verified_entry_pin"),
+            (lambda r: r["rolling_wave"].update(previous_verified_wave="wave110"), "previous_not_latest_verified"),
+            (lambda r: r["rolling_wave"].update(candidate_wave="wave109"), "candidate_downgrade_or_reuse"),
+            (lambda r: r["rolling_wave"].update(candidate_wave="wave111"), "candidate_downgrade_or_reuse"),
+            (lambda r: r["rolling_wave"].update(candidate_wave="wave0112"), "invalid_wave"),
+            (lambda r: r["rolling_wave"].update(candidate_sha256="b" * 64), "candidate_binary_reused"),
+            (lambda r: r["rolling_wave"].update(candidate_sha256="a" * 64), "candidate_binary_reused"),
+            (lambda r: r["rolling_wave"].update(candidate_evidence_sha256="2" * 64), "candidate_evidence_reused"),
+            (lambda r: replace_manifest(r, lambda items: items[0].update(binary_sha256=items[-1]["binary_sha256"])), "duplicate_verified_pin"),
+            (lambda r: r["rolling_wave"]["candidate_checks"].update(cases_ok="true"), "invalid_candidate_checks"),
+            (lambda r: r["rolling_wave"]["wave_decision"].update(parked_wave="wave42g"), "decision_mismatch"),
+            (lambda r: r["s0_baseline"].update(aurora_sha256="f" * 64), "baseline_pin_mismatch"),
+            (lambda r: r["step3_rollback_and_redlines"].update(restored_sha256="b" * 64), "parked_pin_mismatch"),
+            (lambda r: r["step3_rollback_and_redlines"].update(restored_exe="/var/home/armada/Applications/Aurora/aurora.wave112"), "invalid_observed_wave"),
+            (lambda r: r["step3_rollback_and_redlines"].update(restored_exe="/var/home/armada/Applications/Aurora/.aurora-qa-fast/aurora.wave112"), "invalid_observed_wave"),
+            (lambda r: r["step3_rollback_and_redlines"].update(restored_wave42g=True), "obsolete_restore"),
+        ):
+            with self.subTest(reason=reason):
+                rep = stage3_report()
+                mut(rep)
+                res, code = hdr_lab.review_stage3(rep)
+                self.assertEqual((res["status"], code), ("STOP", 1))
+                self.assertIn("stage3.rolling." + reason, res["stop_reasons"])
+                self.assertFalse(res["stage3_summary"]["rolling_wave"]["receipt_verified"])
+
+    def test_rolling_case_only_failure_is_never_rollback_or_promotion(self):
+        # Simulate the B2 wrapper contract at this cross-worktree seam. The
+        # historical wrapper in pre-merge slot-13 returned rollback on cases
+        # alone; that result is explicitly denied below.
+        decision = dict(action="keep_candidate_unverified", parked_wave="wave112",
+                        latest_verified_wave="wave111", previous_verified_wave="wave111",
+                        rollback_triggered=False, reasons=["cases_failed"])
+        rep = add_rolling_wave(stage3_report(), cases_ok=False, decision=decision)
+        wrapper = hdr_lab._rolling_wrapper_policy()
+        with patch.object(wrapper, "decide_post_qa_wave_action", return_value=decision):
+            res, code = hdr_lab.review_stage3(rep)
+        self.assertEqual((res["status"], code), ("BLOCKED", 2))
+        self.assertIn("stage3.rolling.case_only_unverified", res["evidence_gaps"])
+        self.assertEqual(res["stage3_summary"]["rolling_wave"]["decision"], decision)
+        stale = dict(action="rollback_to_previous", parked_wave="wave111", latest_verified_wave="wave111",
+                     previous_verified_wave="wave111", rollback_triggered=True, reasons=["cases_failed"])
+        rep2 = add_rolling_wave(stage3_report(), cases_ok=False, decision=stale)
+        with patch.object(wrapper, "decide_post_qa_wave_action", return_value=stale):
+            res2, code2 = hdr_lab.review_stage3(rep2)
+        self.assertEqual((res2["status"], code2), ("STOP", 1))
+        self.assertIn("stage3.rolling.case_only_rollback_forbidden", res2["stop_reasons"])
 
     def test_premature_hdr_and_default_off_preflight_guards_stop(self):
         # Premature HDR active during Step 1 baseline MUST STOP even in raw review(from_stage3_report)

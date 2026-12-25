@@ -5,7 +5,7 @@ import argparse
 import hashlib
 import json
 import math
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import sys
 
@@ -68,7 +68,13 @@ STAGE3_REDLINE_BOOL_KEYS = (
     "all_ok",
 )
 STAGE3_MANIFEST_KEYS = ("vdf", "userdata", "boot", "saves")
-STAGE3_BASELINE_WAVE = "wave42g"
+# The Charter floor is not a fallback or default baseline. The actual
+# target is always selected from the supplied, reviewed pre-run manifest.
+ROLLING_WAVE_SCHEMA = "odin3-rolling-wave-v1"
+ROLLING_WAVE_CHECKS = (
+    "candidate_boot_ok", "cases_ok", "redlines_ok", "app_ron_restored_ok",
+    "dsi_120hz_ok", "fs_guard_ok", "sway_stacking_ok",
+)
 STAGE3_CLI_OPTIONS = (
     "--target-wave",
     "--hdr-aurora-bin",
@@ -296,7 +302,19 @@ def stage3_contract():
             "step2_scoped_optin_env": dict(STAGE3_OPTIN_ENV),
             "baseline_hdr_must_be_off": True,
             "restored_hdr_must_be_off": True,
-            "rollback_baseline_wave": STAGE3_BASELINE_WAVE,
+            "rollback_baseline_wave": None,
+            "rolling_wave": {
+                "schema": ROLLING_WAVE_SCHEMA,
+                "source": "reviewed pre-run verified_waves manifest (not filenames or a default)",
+                "minimum_wave_number": 110,
+                "selection": "latest verified wave; candidate must be strictly newer",
+                "success": "keep_candidate",
+                "failure": "rollback_to_previous",
+                "case_only_failure": "keep_candidate_unverified",
+                "checks": list(ROLLING_WAVE_CHECKS),
+                "requires_observed_parked_binary_sha256": True,
+                "offline_only": True,
+            },
             "core_kernel_errors": {k: list(v) for k, v in STAGE3_CORE_ERROR_MAP.items()},
             "extended_kernel_errors": list(STAGE3_EXTENDED_ERROR_KEYS),
             "redline_bool_keys": list(STAGE3_REDLINE_BOOL_KEYS),
@@ -395,6 +413,230 @@ def _panel_mode_exact_120hz(panel_modes):
             return False
         return True
     return panel_modes.get("exact_1080x1920_120hz") if BOOL(panel_modes.get("exact_1080x1920_120hz")) else None
+
+
+
+def _rolling_wrapper_policy():
+    """Import the repo-local wrapper for pure policy helpers, never its CLI."""
+    parent = Path(__file__).resolve().parent.parent
+    sys.path.insert(0, str(parent))
+    try:
+        import qa_run_wrapper as wrapper
+    finally:
+        sys.path.pop(0)
+    if Path(wrapper.__file__).resolve() != parent / "qa_run_wrapper.py":
+        raise EvidenceError("wrong rolling wave wrapper source")
+    return wrapper
+
+
+def _review_rolling_wave(report):
+    """Review recorded manifest/decision/readback only; never discover or run a device.
+
+    A caller can supply historical reports without this extension, but absence
+    cannot authorize a baseline or claim a successful restoration. The digest
+    binds the supplied manifest contents, not independent physical provenance.
+    """
+    stops, gaps = [], []
+    summary = {
+        "previous_verified_wave": None, "candidate_wave": None,
+        "expected_parked_wave": None, "observed_parked_wave": None,
+        "decision": None, "receipt_verified": None,
+        "device_acceptance": "not_verified",
+    }
+    row = report.get("rolling_wave")
+    s3_observation = report.get("step3_rollback_and_redlines")
+    if isinstance(s3_observation, dict) and s3_observation.get("restored_wave42g") is True:
+        stops.append("stage3.rolling.obsolete_restore")
+        summary["receipt_verified"] = False
+        return stops, gaps, summary
+    if row is None:
+        gaps.append("stage3.rolling.manifest_missing")
+        return stops, gaps, summary
+
+    def missing(code):
+        gaps.append("stage3.rolling." + code)
+        return stops, gaps, summary
+
+    def reject(code):
+        stops.append("stage3.rolling." + code)
+        summary["receipt_verified"] = False
+        return stops, gaps, summary
+
+    if type(row) is not dict:
+        return reject("invalid_manifest")
+    if "schema" not in row:
+        return missing("schema_missing")
+    if row["schema"] != ROLLING_WAVE_SCHEMA:
+        return reject("invalid_schema")
+    try:
+        wrapper = _rolling_wrapper_policy()
+    except (ImportError, OSError, AttributeError, EvidenceError):
+        return missing("wrapper_policy_unavailable")
+
+    def wave_name(value):
+        # The wrapper supports an optional aurora. prefix and a natural wave
+        # sort key. Also require canonical spelling: no aliases or v-prefixed
+        # names, ANSI/whitespace tricks, zero-padded version collisions.
+        if type(value) is not str:
+            raise ValueError("wave")
+        clean = wrapper.normalize_wave_name(value)
+        key = wrapper.parse_wave_sort_key(clean)
+        if key is None or clean != f"wave{key[0]}{key[1]}" or value not in (clean, "aurora." + clean):
+            raise ValueError("wave")
+        return clean, key
+
+    def observed_wave(exe):
+        if not isinstance(exe, str) or not exe.startswith("/") or chr(92) in exe:
+            raise ValueError("exe")
+        path = PurePosixPath(exe)
+        qa_roots = (PurePosixPath("/var/home/armada/Applications/.aurora-qa-fast"),
+                    PurePosixPath("/home/armada/Applications/.aurora-qa-fast"))
+        if ".." in path.parts or path.parent not in qa_roots or not path.name.startswith("aurora."):
+            raise ValueError("exe")
+        return wave_name(path.name)[0]
+
+    def proof_sha(value):
+        # Reject a syntactically valid but empty sentinel digest.
+        return SHA(value) and value != "0" * 64
+
+    required = ("verified_waves", "verified_waves_sha256", "previous_verified_wave",
+                "candidate_wave", "candidate_sha256", "candidate_checks",
+                "candidate_evidence_sha256", "wave_decision")
+    if any(key not in row or row[key] is None for key in required):
+        return missing("manifest_fields_missing")
+    entries = row["verified_waves"]
+    if type(entries) is not list or not entries:
+        return reject("invalid_verified_waves")
+    try:
+        valid_digest = proof_sha(row["verified_waves_sha256"]) and wrapper.digest(entries) == row["verified_waves_sha256"]
+    except (ValueError, TypeError, OverflowError):
+        return reject("invalid_manifest")
+    if not valid_digest:
+        return reject("manifest_digest_mismatch")
+    by_wave = {}
+    verified_pins = set()
+    verified_evidence = set()
+    try:
+        for item in entries:
+            if type(item) is not dict:
+                return reject("invalid_verified_entry")
+            if any(k not in item or item[k] is None for k in
+                   ("wave", "binary_sha256", "evidence_sha256", "boot_ok", "redlines_ok")):
+                return missing("verified_entry_evidence_missing")
+            name, key = wave_name(item["wave"])
+            if key[0] < 110:
+                return reject("obsolete_verified_wave")
+            if name in by_wave:
+                return reject("duplicate_verified_wave")
+            if item["boot_ok"] is not True or item["redlines_ok"] is not True:
+                return reject("unverified_manifest_wave")
+            if not proof_sha(item["binary_sha256"]) or not proof_sha(item["evidence_sha256"]):
+                return reject("invalid_verified_entry_pin")
+            if item["binary_sha256"] in verified_pins or item["evidence_sha256"] in verified_evidence:
+                return reject("duplicate_verified_pin")
+            verified_pins.add(item["binary_sha256"])
+            verified_evidence.add(item["evidence_sha256"])
+            by_wave[name] = item
+        latest = wrapper.detect_latest_verified_wave(verified_waves=list(by_wave))
+        prev, prev_key = wave_name(row["previous_verified_wave"])
+        cand, cand_key = wave_name(row["candidate_wave"])
+        if prev != latest["wave"]:
+            return reject("previous_not_latest_verified")
+        if cand_key[0] < 110 or cand_key <= prev_key or cand in by_wave:
+            return reject("candidate_downgrade_or_reuse")
+    except (ValueError, TypeError, OverflowError, AttributeError):
+        return reject("invalid_wave")
+    summary.update(previous_verified_wave=prev, candidate_wave=cand)
+    previous_pin = by_wave[prev]["binary_sha256"]
+    if not proof_sha(row["candidate_sha256"]) or not proof_sha(row["candidate_evidence_sha256"]):
+        return reject("candidate_pin_missing_or_invalid")
+    if row["candidate_sha256"] in verified_pins:
+        return reject("candidate_binary_reused")
+    if row["candidate_evidence_sha256"] in verified_evidence:
+        return reject("candidate_evidence_reused")
+
+    checks = row["candidate_checks"]
+    if type(checks) is not dict:
+        return reject("invalid_candidate_checks")
+    if any(k not in checks or checks[k] is None for k in ROLLING_WAVE_CHECKS):
+        return missing("candidate_checks_missing")
+    if set(checks) != set(ROLLING_WAVE_CHECKS) or any(type(v) is not bool for v in checks.values()):
+        return reject("invalid_candidate_checks")
+    # Reuse the wrapper's canonical success/failure decision, not a duplicate
+    # policy, after denying absent booleans (wrapper truthiness is permissive).
+    try:
+        decision = wrapper.decide_post_qa_wave_action(
+            previous_verified_wave=prev, candidate_wave=cand, **checks)
+    except (ValueError, TypeError, AttributeError):
+        return missing("wrapper_policy_unavailable_or_refused")
+    if type(decision) is not dict or set(decision) != {
+        "action", "parked_wave", "latest_verified_wave", "previous_verified_wave",
+        "rollback_triggered", "reasons",
+    } or decision["previous_verified_wave"] != prev or type(decision["rollback_triggered"]) is not bool:
+        return missing("wrapper_policy_invalid_decision")
+    case_only_fail = not checks["cases_ok"] and all(
+        checks[k] for k in ROLLING_WAVE_CHECKS if k != "cases_ok")
+    if case_only_fail:
+        # Old wrapper builds classified case-only failure as a rollback.
+        # Charter Rule 19 forbids that. Fail closed even before integration
+        # with the updated wrapper; no fallback or promotion is certified.
+        if decision.get("rollback_triggered") is True or decision.get("latest_verified_wave") != prev:
+            if row["wave_decision"] == decision and decision.get("rollback_triggered") is True:
+                return reject("case_only_rollback_forbidden")
+            return missing("wrapper_policy_case_only_upgrade_required")
+        if decision["action"] != "keep_candidate_unverified" or decision["parked_wave"] != cand:
+            return missing("wrapper_policy_case_only_upgrade_required")
+        gaps.append("stage3.rolling.case_only_unverified")
+    elif all(checks.values()):
+        if (decision["action"], decision["parked_wave"], decision["latest_verified_wave"],
+                decision["rollback_triggered"]) != ("keep_candidate", cand, cand, False):
+            return reject("wrapper_policy_unsafe_decision")
+    elif (decision["action"], decision["parked_wave"], decision["latest_verified_wave"],
+          decision["rollback_triggered"]) != ("rollback_to_previous", prev, prev, True):
+        return reject("wrapper_policy_unsafe_decision")
+    summary["decision"] = decision
+    summary["expected_parked_wave"] = decision["parked_wave"]
+    if row["wave_decision"] != decision:
+        return reject("decision_mismatch")
+
+    s0 = report.get("s0_baseline")
+    s3 = report.get("step3_rollback_and_redlines")
+    if type(s0) is not dict or type(s3) is not dict:
+        return missing("observed_restore_missing")
+    if any(s0.get(k) is None for k in ("aurora_exe", "aurora_sha256")):
+        return missing("baseline_readback_missing")
+    if any(s3.get(k) is None for k in ("restored_exe", "restored_sha256")):
+        return missing("parked_readback_missing")
+    try:
+        baseline = observed_wave(s0["aurora_exe"])
+        parked = observed_wave(s3["restored_exe"])
+    except (ValueError, TypeError, OverflowError, AttributeError):
+        return reject("invalid_observed_wave")
+    summary["observed_parked_wave"] = parked
+    if baseline != prev or s0["aurora_sha256"] != previous_pin:
+        return reject("baseline_pin_mismatch")
+    expected_pin = row["candidate_sha256"] if decision["parked_wave"] == cand else previous_pin
+    if parked != decision["parked_wave"] or s3["restored_sha256"] != expected_pin:
+        return reject("parked_pin_mismatch")
+    # The wrapper only authorizes parking when every redline is explicitly
+    # attested. After a failed candidate we separately require a clean
+    # recovered window; failure itself still produces a STOP verdict.
+    red = s3.get("redlines")
+    if type(red) is not dict:
+        return missing("restored_redlines_missing")
+    restored_flags = ("tab_home_ok", "runner_restored_exact", "step3_120hz_direct_scanout_ok",
+                      "app_ron_restored_exact")
+    if any(s3.get(k) is None for k in restored_flags) or any(red.get(k) is None for k in STAGE3_REDLINE_BOOL_KEYS):
+        return missing("restored_redlines_missing")
+    if any(s3[k] is not True for k in restored_flags) or any(red[k] is not True for k in STAGE3_REDLINE_BOOL_KEYS):
+        return reject("restored_redline_failed")
+    manifests = red.get("manifests_same")
+    if type(manifests) is not dict or any(k not in manifests or manifests[k] is None for k in STAGE3_MANIFEST_KEYS):
+        return missing("restored_manifests_missing")
+    if any(manifests[k] is not True for k in STAGE3_MANIFEST_KEYS) or any(v is not True for v in manifests.values()):
+        return reject("restored_manifest_changed")
+    summary["receipt_verified"] = True
+    return stops, gaps, summary
 
 
 def _audit_stage3_contract(report):
@@ -561,6 +803,18 @@ def _audit_stage3_contract(report):
                     if false_pass:
                         stops.append("stage3.clause_false_pass." + str(clause))
 
+    wave_stops, wave_gaps, rolling = _review_rolling_wave(report)
+    stops.extend(wave_stops)
+    gaps.extend(wave_gaps)
+    decision = rolling["decision"]
+    if decision is not None:
+        if decision["rollback_triggered"]:
+            # Recovery success does not erase the candidate failure.
+            stops.append("stage3.rolling.candidate_failed")
+        elif stops:
+            stops.append("stage3.rolling.keep_with_stage3_failure")
+            rolling["receipt_verified"] = False
+
     steps_present = [sid for sid, sec in STAGE3_STEPS if isinstance(report.get(sec), dict) and bool(report.get(sec))]
     summary = {
         "mode": "step1-only" if (s1 and not s2) else "full-3-step",
@@ -570,6 +824,7 @@ def _audit_stage3_contract(report):
         "watchdog_aborted": bool(wd.get("aborted") is True),
         "errors_count": errors_count,
         "clause_verdicts": verdicts_out,
+        "rolling_wave": rolling,
     }
     return list(dict.fromkeys(stops)), list(dict.fromkeys(gaps)), summary
 
@@ -595,7 +850,7 @@ def from_stage3_report(report, *, scope="fixture"):
     s3 = report.get("step3_rollback_and_redlines") if isinstance(report.get("step3_rollback_and_redlines"), dict) else {}
     wd = report.get("watchdog") if isinstance(report.get("watchdog"), dict) else {}
     red = s3.get("redlines") if isinstance(s3.get("redlines"), dict) else {}
-    stage3_stops, _, _ = _audit_stage3_contract(report)
+    stage3_stops, _, stage3_summary = _audit_stage3_contract(report)
 
     boot_id = s0.get("boot_id")
     if isinstance(boot_id, str) and boot_id:
@@ -740,9 +995,10 @@ def from_stage3_report(report, *, scope="fixture"):
     ):
         data["offline"]["offline_checks_clean"] = False
 
-    if s3:
+    rolling_verified = stage3_summary["rolling_wave"]["receipt_verified"]
+    if s3 and rolling_verified is not None:
         rollback_ok = (
-            s3.get("restored_wave42g") is True
+            rolling_verified is True
             and s3.get("tab_home_ok") is True
             and s3.get("runner_restored_exact") is True
             and s3.get("step3_120hz_direct_scanout_ok") is True

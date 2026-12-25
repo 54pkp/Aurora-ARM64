@@ -107,7 +107,7 @@ missing hardware/optical evidence:
   core kernel error buckets (`dpu <- dpu_plane_atomic_update`,
   `lut <- lut_skip + lut_timeout`, `enc35 <- enc35`) and extended kernel error
   keys (`flip_done_timeout`, `dpu_underrun`, `dsi_error`,
-  `dpu_colorop_or_crtc_err`) with fail-closed rollback to `aurora.wave42g`.
+  `dpu_colorop_or_crtc_err`) with fail-closed rolling-wave review below.
 - **Preflight & HDR safety guards**: enforces that HDR is **never** enabled
   prematurely in Step 1 (`sway_outputs_baseline.dsi1.hdr` must not be `true`),
   all four default-off fail-closed gates (`unset_both`, `only_gate`,
@@ -125,3 +125,59 @@ missing hardware/optical evidence:
   kernel/watchdog abort, runner error, redline drift, false-pass verdict,
   60 Hz/vblank drop, lost direct scanout, or compositor swap (`--sway-lab-dir`
   changing `libwlroots-0.20.so` SHA-256) maps directly to `STOP` (exit 1).
+
+### RE-8 G.2 rolling baseline evidence (offline only, HDR remains frozen)
+
+`stage3-contract` now reports `rollback_baseline_wave: null`, not a default
+recoverable binary. The Charter's wave110 minimum is an eligibility floor,
+not a pin, discovery result, or authority to run a QA session. No earlier
+wave is eligible for parking or rollback.
+
+To review a future **saved** report, the approved QA producer must supply
+a top-level `rolling_wave` object with schema `odin3-rolling-wave-v1`:
+
+| Field | Required evidence |
+|---|---|
+| `verified_waves` | Nonempty pre-run list of reviewed anchors, each object containing `wave`, `binary_sha256`, `evidence_sha256` (reference to reviewed boot/redline evidence), `boot_ok: true`, `redlines_ok: true`. Distinct canonical wave names, binary digests and evidence digests. |
+| `verified_waves_sha256` | SHA-256 of that exact list using `qa_run_wrapper.digest()` (sorted object keys, compact ASCII JSON, array order retained); never an invented hash. |
+| `previous_verified_wave` | Actual highest verified numeric/suffix wave from the manifest; explicit lower anchors, unverified directory entries and names alone cannot select a baseline. |
+| `candidate_wave`, `candidate_sha256`, `candidate_evidence_sha256` | Strictly newer wave and fresh actual binary/reviewed candidate-evidence digests, not renamed prior bytes or reused receipts. |
+| `candidate_checks` | All seven **explicit JSON booleans**, not truthy strings/numbers: `candidate_boot_ok`, `cases_ok`, `redlines_ok`, `app_ron_restored_ok`, `dsi_120hz_ok`, `fs_guard_ok`, `sway_stacking_ok`. |
+| `wave_decision` | Exact saved dict returned by the reviewed `qa_run_wrapper.decide_post_qa_wave_action` policy, including action, parked/latest/previous wave, rollback flag and reasons. |
+
+Bind the manifest to actual saved observations: `s0_baseline.aurora_exe` and
+`s0_baseline.aurora_sha256` match the selected prior QA anchor;
+`step3_rollback_and_redlines.restored_exe` and `restored_sha256` match the
+policy-selected parked wave and binary hash. Only the existing
+`/var/home/armada/Applications/.aurora-qa-fast/` (or `/home/armada/` alias)
+regular wave filenames qualify in the observation contract. This is a
+recorded identity comparison, not a filesystem probe. Step 3 must also
+explicitly attest Tab/Home, runner and app.ron byte restoration, 120 Hz
+direct scanout, all existing redline booleans, and unchanged VDF/userdata/
+boot/saves manifests. No production binary is a QA anchor.
+
+- **All seven checks true**: keep candidate N parked; latest verified advances
+  to N only if that observed SHA and clean final redlines match. This is
+  rolling SDR QA bookkeeping, not an HDR/device PASS.
+- **Boot or safety-redline failure**: the wrapper chooses the previous highest
+  verified anchor, not an arithmetic or historical fallback. Verify its exact
+  hash and clean recovered state. The failed trial remains STOP even if
+  recovery evidence is consistent.
+- **Only a QA case failed**: wrapper keeps candidate parked but unverified;
+  latest verified remains the prior anchor, the report remains BLOCKED, and
+  neither promotion nor rollback is authorized. A stale wrapper that tries
+  to roll back on case failure alone is refused; an updated policy is required.
+- **Missing/malformed/contradictory evidence**: missing evidence stays
+  BLOCKED with unknown restoration, explicit downgrade, false proof or wrong
+  parked binary is STOP. Legacy `restored_wave42g` alone never establishes
+  restoration (an explicit obsolete restore is STOP). Older saved reports
+  lack this contract and cannot be promoted.
+
+The reviewer imports the repo-local wrapper's pure name normalization,
+verified-manifest selection and decision functions. It never invokes its CLI,
+enumerates a staged directory, resolves a live process, writes a manifest,
+rolls back or activates HDR. Digests establish consistency of supplied
+records only, not authenticity or independent hardware evidence; existing
+same-window, photometer, default-off and watchdog constraints remain. This
+change is an offline contract; the frozen Stage 3 producer has not been
+modified or run, and must separately provide genuine evidence before use.
