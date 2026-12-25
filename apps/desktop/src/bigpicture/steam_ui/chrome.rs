@@ -739,7 +739,10 @@ fn steam_page_footer_prompts(
                 hints.push((Press::Start, i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options"))));
             }
             Page::Game(_) => {
-                hints.push((Press::Start, t!("Options").into()));
+                hints.push((
+                    Press::Start,
+                    i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options")),
+                ));
             }
             Page::Tab(Tab::Home) => {
                 hints.push((Press::Start, t!("Options").into()));
@@ -762,7 +765,7 @@ fn steam_page_footer_prompts(
     }
 
     let list_footer = !drawer_open && !modal_open
-        && (matches!(page, Page::Tab(Tab::Downloads))
+        && (matches!(page, Page::Tab(Tab::Downloads) | Page::Search | Page::Game(_))
             || (matches!(page, Page::Tab(Tab::Library)) && !shortcut_picker_open));
     hints.push((Press::A, t!("Select").into()));
     hints.push((Press::B, if list_footer {
@@ -2828,7 +2831,7 @@ mod tests {
         assert_eq!(lib[2].1, i18n::steam_loc_or("#Library_SortCollectionBy", t!("Sort by")));
         assert_eq!(lib[3].1, i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options")));
 
-        // Game Detail footer: Menu, Options, Select, Back, Quick Access.
+        // Game Detail footer: Menu, Options, Select, Back (no appended Quick Access).
         let detail = steam_page_footer_prompts(
             &Page::Game(570),
             false,
@@ -2841,9 +2844,16 @@ mod tests {
         let detail_presses: Vec<Press> = detail.iter().map(|(p, _)| *p).collect();
         assert_eq!(
             detail_presses,
-            vec![Press::Guide, Press::Start, Press::A, Press::B, Press::QuickAccess]
+            vec![Press::Guide, Press::Start, Press::A, Press::B]
         );
-        assert_eq!(detail[1].1, t!("Options"));
+        assert_eq!(
+            detail[1].1,
+            i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options"))
+        );
+        assert_eq!(
+            detail[3].1,
+            i18n::steam_loc_or("#ActionButtonLabelBack", "Back")
+        );
 
         // Game Properties modal footer: strictly Select & Back (no Menu / Quick Access).
         let props = steam_page_footer_prompts(
@@ -2857,6 +2867,149 @@ mod tests {
         );
         let props_presses: Vec<Press> = props.iter().map(|(p, _)| *p).collect();
         assert_eq!(props_presses, vec![Press::A, Press::B]);
+    }
+
+    #[test]
+    fn steam_search_and_detail_footer_use_steam_loc_back_and_omit_quick_access() {
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let search = steam_page_footer_prompts(
+                &Page::Search,
+                false,
+                false,
+                false,
+                (None, None),
+                t!("Back"),
+                None,
+            );
+            assert_eq!(
+                search,
+                vec![
+                    (Press::Guide, t!("Menu").into()),
+                    (Press::A, t!("Select").into()),
+                    (Press::B, "返回".into()),
+                ]
+            );
+            assert_ne!(search[2].1, "后退");
+            assert!(!search.iter().any(|(p, _)| *p == Press::QuickAccess));
+
+            // Drawer open over Search keeps caller Close label untouched.
+            let search_drawer = steam_page_footer_prompts(
+                &Page::Search,
+                true,
+                false,
+                false,
+                (None, None),
+                "Close",
+                None,
+            );
+            assert_eq!(
+                search_drawer,
+                vec![
+                    (Press::A, t!("Select").into()),
+                    (Press::B, "Close".into()),
+                ]
+            );
+
+            let detail = steam_page_footer_prompts(
+                &Page::Game(570),
+                false,
+                false,
+                false,
+                (Some("Favorite".into()), Some("Manage".into())),
+                t!("Back"),
+                None,
+            );
+            assert_eq!(
+                detail,
+                vec![
+                    (Press::Guide, t!("Menu").into()),
+                    (Press::Start, "选项".into()),
+                    (Press::A, t!("Select").into()),
+                    (Press::B, "返回".into()),
+                ]
+            );
+            assert_eq!(
+                detail[1].1,
+                i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options"))
+            );
+            assert_ne!(detail[3].1, "后退");
+            assert!(!detail.iter().any(|(p, _)| *p == Press::QuickAccess));
+
+            // Modal open over Detail (e.g. gear menu) preserves Close and omits Start/QuickAccess.
+            let detail_modal = steam_page_footer_prompts(
+                &Page::Game(570),
+                false,
+                true,
+                false,
+                (None, None),
+                "Close",
+                None,
+            );
+            assert_eq!(
+                detail_modal,
+                vec![
+                    (Press::A, t!("Select").into()),
+                    (Press::B, "Close".into()),
+                ]
+            );
+
+            // Other pages remain untouched (e.g. Page::Embedded("media", None)).
+            let embedded = steam_page_footer_prompts(
+                &Page::Embedded("media".into(), None),
+                false,
+                false,
+                false,
+                (None, None),
+                t!("Back"),
+                None,
+            );
+            assert_eq!(
+                embedded.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+                vec![Press::Guide, Press::A, Press::B, Press::QuickAccess]
+            );
+        });
+
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let search = steam_page_footer_prompts(
+                &Page::Search,
+                false,
+                false,
+                false,
+                (None, None),
+                t!("Back"),
+                None,
+            );
+            assert_eq!(
+                search,
+                vec![
+                    (Press::Guide, t!("Menu").into()),
+                    (Press::A, t!("Select").into()),
+                    (Press::B, i18n::steam_loc_or("#ActionButtonLabelBack", t!("Back"))),
+                ]
+            );
+
+            let detail = steam_page_footer_prompts(
+                &Page::Game(570),
+                false,
+                false,
+                false,
+                (None, None),
+                t!("Back"),
+                None,
+            );
+            assert_eq!(
+                detail,
+                vec![
+                    (Press::Guide, t!("Menu").into()),
+                    (
+                        Press::Start,
+                        i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options")),
+                    ),
+                    (Press::A, t!("Select").into()),
+                    (Press::B, i18n::steam_loc_or("#ActionButtonLabelBack", t!("Back"))),
+                ]
+            );
+        });
     }
 
     #[test]
