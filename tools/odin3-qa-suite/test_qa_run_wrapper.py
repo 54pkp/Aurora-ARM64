@@ -349,8 +349,8 @@ class LifecycleAndByteBackupTests(unittest.TestCase):
         self.assertEqual(ok_custom["active"], "wave113")
         self.assertFalse(ok_custom["rollback_triggered"])
 
-        # Candidate crash/case/redline/journal faults roll back strictly to previous_verified_wave (N-1).
-        for fault in ("switch_error", "case_error", "case_exception", "redline", "journal"):
+        # Candidate startup/redline/journal faults roll back strictly to previous_verified_wave.
+        for fault in ("switch_error", "redline", "journal"):
             with self.subTest(fault=fault):
                 res = q.rehearse(fault)
                 self.assertFalse(res["ok"])
@@ -358,6 +358,18 @@ class LifecycleAndByteBackupTests(unittest.TestCase):
                 self.assertEqual(res["parked_wave"], "wave110")
                 self.assertTrue(res["rollback_triggered"])
                 self.assertEqual(res["events"][-4:], ["redline", "restore.guard", "rollback", "restored.verified"])
+
+        # Ordinary feature-case failure parks candidate without verifying/promoting/rolling back.
+        for fault in ("case_error","case_exception"):
+            with self.subTest(fault=fault):
+                res=q.rehearse(fault)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["active"],"wave111")
+                self.assertEqual(res["parked_wave"],"wave111")
+                self.assertEqual(res["latest_verified_wave"],"wave110")
+                self.assertFalse(res["rollback_triggered"])
+                self.assertIn("park_candidate_unverified",res["events"])
+                self.assertNotIn("rollback",res["events"])
 
         # Post-park Tab/Home mismatch on candidate triggers fallback rollback to previous_verified_wave (N-1).
         res_state = q.rehearse("restore_state")
@@ -1558,49 +1570,69 @@ class RollingWaveAndSwayStackingTests(unittest.TestCase):
         self.assertIn("parked=wave110", lines[1])
 
     def test_detect_latest_verified_wave_priority_and_monotonic_sorting(self):
-        # 1. Explicit CLI --baseline-wave wins and normalizes optional `aurora.` prefix.
-        explicit = q.detect_latest_verified_wave(
-            baseline_wave="aurora.wave112",
-            running_exe="/var/home/armada/Applications/.aurora-qa-fast/Aurora-Linux-aarch64/aurora.wave110",
-        )
-        self.assertEqual(explicit, {"wave": "wave112", "source": "explicit_cli"})
-
-        # 2. Running exe auto-detection (including when --baseline-wave is "auto" or blank).
-        running = q.detect_latest_verified_wave(
-            baseline_wave="auto",
-            running_exe="/var/home/armada/Applications/.aurora-qa-fast/Aurora-Linux-aarch64/aurora.wave110",
-        )
-        self.assertEqual(running["wave"], "wave110")
-        self.assertEqual(running["source"], "running_exe")
-
-        # 3. Verified wave list uses numeric monotonic ordering (wave110 > wave98, wave110b > wave110).
-        from_list = q.detect_latest_verified_wave(verified_waves=["wave98", "wave110", "wave109b", "wave110b"])
-        self.assertEqual(from_list, {"wave": "wave110b", "source": "verified_waves"})
-
-        # 4. Staged directory auto-detection ignores empty files and picks highest monotonic wave.
+        reviewed=["wave110","wave110b","wave112"]
+        explicit=q.detect_latest_verified_wave(baseline_wave="aurora.wave112",verified_waves=reviewed,
+                    running_exe="/reviewed/aurora.wave113")
+        self.assertEqual(explicit,{"wave":"wave112","source":"verified_waves"})
+        auto=q.detect_latest_verified_wave(baseline_wave="auto",verified_waves=reviewed)
+        self.assertEqual(auto,{"wave":"wave112","source":"verified_waves"})
+        self.assertEqual(q.detect_latest_verified_wave(verified_waves=["wave110","wave110b"])["wave"],"wave110b")
+        for kwargs,reason in (
+            ({"baseline_wave":"wave42g","verified_waves":reviewed},"wave.unverified_or_legacy_wave"),
+            ({"baseline_wave":"wave110","verified_waves":reviewed},"wave.explicit_not_latest_verified"),
+            ({"baseline_wave":"wave113","verified_waves":reviewed},"wave.explicit_not_latest_verified"),
+            ({"baseline_wave":"wave112"},"wave.verified_receipt_required"),
+            ({"running_exe":"/reviewed/aurora.wave112"},"wave.verified_receipt_required"),
+            ({"running_exe":"/reviewed/aurora.wave110","verified_waves":reviewed},"wave.running_wave_behind_verified"),
+            ({"verified_waves":["wave109","wave112"]},"wave.unverified_or_legacy_wave"),
+            ({"verified_waves":["wave110","wave110"]},"wave.duplicate_verified_wave"),
+            ({"staged_dir":"not-read","verified_waves":reviewed},"wave.staged_dir_not_verification"),
+            ({},"wave.verified_receipt_required")):
+            with self.subTest(kwargs=kwargs),self.assertRaisesRegex(q.Blocked,reason):
+                q.detect_latest_verified_wave(**kwargs)
+        # Real file names (even valid content) are not reviewed receipts.
         with tempfile.TemporaryDirectory() as td:
-            sdir = Path(td)
-            for name, content in (
-                ("aurora.wave42g", b"old"),
-                ("aurora.wave98", b"older"),
-                ("aurora.wave110", b"newer"),
-                ("aurora.wave110b", b"newest"),
-                ("aurora.wave999", b""),  # empty file ignored!
-            ):
-                (sdir / name).write_bytes(content)
-            staged = q.detect_latest_verified_wave(staged_dir=sdir)
-            self.assertEqual(staged["wave"], "wave110b")
-            self.assertEqual(staged["source"], "staged_dir")
-
-            out = io.StringIO()
+            sdir=Path(td)
+            (sdir/"aurora.wave999").write_bytes(b"unverified")
+            with self.assertRaisesRegex(q.Blocked,"wave.staged_dir_not_verification"):
+                q.detect_latest_verified_wave(staged_dir=sdir)
+            out=io.StringIO()
             with contextlib.redirect_stdout(out):
-                rc = q.main(["resolve-baseline-wave", "--staged-dir", str(sdir)])
-            self.assertEqual(rc, 0)
-            self.assertEqual(json.loads(out.getvalue())["wave"], "wave110b")
+                rc=q.main(["resolve-baseline-wave","--staged-dir",str(sdir)])
+            self.assertEqual(rc,2)
+            self.assertIn("wave.staged_dir_not_verification",out.getvalue())
 
-        # 5. Missing sources fail closed (never silently fall back to ancient wave42g).
-        with self.assertRaisesRegex(q.Blocked, r"^wave\.baseline_undetected$"):
-            q.detect_latest_verified_wave()
+    def test_pinned_b3_rolling_receipt_and_case_only_action(self):
+        rows=[dict(wave="wave111",binary_sha256="a"*64,evidence_sha256="b"*64,
+                   boot_ok=True,redlines_ok=True)]
+        checks=dict(candidate_boot_ok=True,cases_ok=False,redlines_ok=True,app_ron_restored_ok=True,
+                    dsi_120hz_ok=True,fs_guard_ok=True,sway_stacking_ok=True)
+        receipt=dict(schema="odin3-rolling-wave-v1",verified_waves=rows,
+            verified_waves_sha256=q.digest(rows),previous_verified_wave="wave111",candidate_wave="wave112",
+            candidate_sha256="c"*64,candidate_evidence_sha256="d"*64,candidate_checks=checks,
+            wave_decision=q.decide_post_qa_wave_action(previous_verified_wave="wave111",candidate_wave="wave112",**checks))
+        self.assertEqual(receipt["wave_decision"],dict(action="keep_candidate_unverified",parked_wave="wave112",
+                         latest_verified_wave="wave111",previous_verified_wave="wave111",
+                         rollback_triggered=False,reasons=["cases_failed"]))
+        self.assertEqual(q.verified_wave_names_from_receipt(receipt),["wave111"])
+        with tempfile.TemporaryDirectory() as td:
+            f=Path(td)/"review.json";raw=json.dumps(receipt).encode();f.write_bytes(raw)
+            expected_sha=hashlib.sha256(raw).hexdigest()
+            for pin,rc in ((expected_sha,0),("f"*64,2)):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    actual=q.main(["resolve-baseline-wave","--verified-receipt",str(f),
+                                   "--verified-receipt-sha256",pin])
+                self.assertEqual(actual,rc)
+                if rc==0:self.assertEqual(json.loads(out.getvalue()),{"wave":"wave111","source":"verified_waves"})
+        for field,value,reason in (("verified_waves_sha256","0"*64,"inventory_hash"),
+                                   ("candidate_evidence_sha256","0"*64,"candidate_binding"),
+                                   ("verified_waves",[dict(rows[0],boot_ok=False)],"inventory_hash"),
+                                   ("wave_decision",dict(receipt["wave_decision"],action="rollback_to_previous"),"decision_mismatch")):
+            with self.subTest(field=field),self.assertRaisesRegex(q.Blocked,reason):
+                q.verified_wave_names_from_receipt(dict(receipt,**{field:value}))
+        good=deepcopy(receipt);good["candidate_checks"]["cases_ok"]=True
+        good["wave_decision"]=q.decide_post_qa_wave_action(previous_verified_wave="wave111",candidate_wave="wave112",**good["candidate_checks"])
+        self.assertEqual(q.verified_wave_names_from_receipt(good),["wave111","wave112"])
 
     def test_decide_post_qa_wave_action_keeps_candidate_on_pass_and_rolls_back_only_on_failure(self):
         keep = q.decide_post_qa_wave_action(
@@ -1643,11 +1675,19 @@ class RollingWaveAndSwayStackingTests(unittest.TestCase):
                 )
                 kwargs[field] = False
                 rb = q.decide_post_qa_wave_action(**kwargs)
-                self.assertEqual(rb["action"], "rollback_to_previous")
-                self.assertEqual(rb["parked_wave"], "wave110")
-                self.assertEqual(rb["latest_verified_wave"], "wave110")
-                self.assertTrue(rb["rollback_triggered"])
-                self.assertEqual(rb["reasons"], [expected_reason])
+                case_only=field=="cases_ok"
+                self.assertEqual(rb["action"],"keep_candidate_unverified" if case_only else "rollback_to_previous")
+                self.assertEqual(rb["parked_wave"],"wave111" if case_only else "wave110")
+                self.assertEqual(rb["latest_verified_wave"],"wave110")
+                self.assertEqual(rb["rollback_triggered"],not case_only)
+                self.assertEqual(rb["reasons"],[expected_reason])
+        for prev,cand in (("wave42g","wave112"),("wave110","wave110"),("wave112","wave111"),("wave112b","wave112a")):
+            with self.subTest(prev=prev,cand=cand),self.assertRaises(q.Blocked):
+                q.decide_post_qa_wave_action(previous_verified_wave=prev,candidate_wave=cand,
+                    candidate_boot_ok=True,cases_ok=True,redlines_ok=True)
+        with self.assertRaisesRegex(q.Blocked,"missing_or_unverified"):
+            q.decide_post_qa_wave_action(previous_verified_wave="wave110",candidate_wave="wave111",
+                    candidate_boot_ok=True,cases_ok=None,redlines_ok=True)
 
     def _make_sway_tree(self, ws_layout, ws_nodes):
         return {
@@ -1805,6 +1845,56 @@ class RollingWaveAndSwayStackingTests(unittest.TestCase):
             self.assertEqual(rep_split["wave_decision"]["action"], "rollback_to_previous")
             self.assertEqual(rep_split["wave_decision"]["parked_wave"], "wave110")
             self.assertTrue(rep_split["wave_decision"]["rollback_triggered"])
+
+
+
+class Sw08WorkflowIntegrationTests(unittest.TestCase):
+    def fixture(self):
+        from test_sway_overlay_gate import meta_for,packet_for
+        data=q.example();p=data["plan"];r=data["receipt"]
+        p["cases"]=["G11.01","P05b.03","isolated-unit"]
+        p["sw08_expectations"]={"G11.01":[dict(id="osk-1",overlay="osk")],"P05b.03":[]}
+        meta=meta_for(run=p["run"],identity=p["identity"],case="G11.01",event="osk-1")
+        witness=packet_for(meta)
+        r["cases"]=[dict(id="G11.01",exit=0,evidence_sha256="1"*64,sw08=[witness]),
+                    dict(id="P05b.03",exit=0,evidence_sha256="2"*64,sw08=[]),
+                    dict(id="isolated-unit",exit=0,evidence_sha256="3"*64)]
+        r["plan_sha256"]=q.digest(p)
+        backup=q._SyntheticBackup(p);r["backup_sha256"]=backup.capture()
+        return p,r,backup
+    def test_wrapper_real_receipt_validation_scoped_to_overlay_tickets(self):
+        p,r,backup=self.fixture()
+        self.assertIn("SYNTHETIC_CONSISTENT",q.validate(p,r,backup=backup))
+        for changed,reason in ((lambda p,r:r["cases"][0].pop("sw08"),"case.shape"),
+                               (lambda p,r:r["cases"][0].update(sw08=[]),"missing_or_extra_mapping"),
+                               (lambda p,r:r["cases"][0]["sw08"][0]["tree"]["blob"].update(raw="{}"),"raw_sha"),
+                               (lambda p,r:r["cases"][0]["sw08"][0]["before"]["meta"].update(case="G11.02"),"case_binding"),
+                               (lambda p,r:r["cases"][1].update(sw08=[r["cases"][0]["sw08"][0]]),"missing_or_extra_mapping")):
+            bad=deepcopy(r);changed(p,bad)
+            with self.subTest(reason=reason),self.assertRaisesRegex(q.Blocked,reason):
+                q.validate(p,bad,backup=backup)
+        no_plan=deepcopy(p);no_plan.pop("sw08_expectations")
+        with self.assertRaisesRegex(q.Blocked,"sw08.plan_expectations"):q.check_plan(no_plan)
+        q.check_case(dict(id="G110.01",exit=0,evidence_sha256="1"*64),"G110.01")
+        q.check_case(dict(id="N07.08",exit=0,evidence_sha256="2"*64),"N07.08")
+    def test_sw08_case_missing_cannot_promote_and_does_not_rollback_healthy_candidate(self):
+        p,r,backup=self.fixture();p["cases"]=["G11.01"];p["sw08_expectations"].pop("P05b.03")
+        r["cases"]=[dict(id="G11.01",exit=0,evidence_sha256="1"*64,sw08=[])]
+        backup=q._SyntheticBackup(p)
+        adapter=q._SyntheticAdapter(p,r,"none")
+        res=q.run_workflow(p,adapter,backup=backup)
+        self.assertFalse(res["ok"])
+        self.assertIn("sw08.missing_or_extra_mapping",res["errors"])
+        self.assertEqual(res["parked_wave"],p["candidate"]["wave"])
+        self.assertEqual(res["latest_verified_wave"],p["baseline"]["wave"])
+        self.assertFalse(res["rollback_triggered"])
+    def test_wrapper_cli_check_sway_overlay_uses_real_gate(self):
+        from unittest import mock
+        p,r,_=self.fixture();w=r["cases"][0]["sw08"][0];meta=w["before"]["meta"]
+        with mock.patch.object(q,"load",side_effect=[w,meta]),contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(q.main(["check-sway-overlay","--receipt","ignored","--expected","ignored"]),0)
+            payload=json.loads(out.getvalue());self.assertEqual(payload["window"]["rect"],
+                {"x":0,"y":0,"width":1920,"height":1080});self.assertFalse(payload["product_pass"])
 
 
 if __name__ == "__main__":

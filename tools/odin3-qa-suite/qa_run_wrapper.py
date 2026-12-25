@@ -265,7 +265,7 @@ def backup_spec(plan):
 def check_plan(p):
     require(type(p) is dict, "plan.shape")
     required_keys = {"schema", "run", "identity", "vdf_count", "baseline", "candidate", "cases", "backup"}
-    optional_keys = {"helper_sha256", "promote_on_pass"}
+    optional_keys = {"helper_sha256", "promote_on_pass", "sw08_expectations"}
     require(required_keys <= set(p) <= (required_keys | optional_keys), "plan.shape")
     require(type(p["schema"]) is int and p["schema"] == SCHEMA_VERSION and identifier(p["run"]), "plan.version_or_run")
     if "helper_sha256" in p and p["helper_sha256"] is not None:
@@ -280,10 +280,20 @@ def check_plan(p):
         require(identifier(a["wave"]), "plan.wave")
         for key in ("exe", "runner"):
             check_pin(a[key], "plan." + phase + "." + key)
-    require(p["baseline"]["wave"] != p["candidate"]["wave"], "plan.waves")
+    previous,pk=verified_wave_name(p["baseline"]["wave"])
+    candidate,ck=verified_wave_name(p["candidate"]["wave"])
+    require(previous==p["baseline"]["wave"] and candidate==p["candidate"]["wave"] and ck>pk,"plan.waves")
     require(p["baseline"]["exe"]["sha256"] != p["candidate"]["exe"]["sha256"], "plan.distinct_exe")
     c = p["cases"]
     require(type(c) is list and 1 <= len(c) <= 8 and all(map(identifier, c)) and len(set(c)) == len(c), "plan.cases")
+    if any(sw08_case(case) for case in c) or "sw08_expectations" in p:
+        gate=sw08_module()
+        try:
+            gate.check_expectations(c,p.get("sw08_expectations"))
+        except gate.GateError as exc:
+            raise Blocked(exc.code) from None
+        except (TypeError,ValueError,KeyError,OverflowError,RecursionError):
+            raise Blocked("sw08.invalid_plan") from None
 
 
 def match_identity(p, observed, code):
@@ -384,13 +394,38 @@ def check_candidate_disk(p, disk):
     require(disk == p["candidate"], "candidate.disk_pin")
 
 
-def check_case(case, expected):
-    record(case, ("id", "exit", "evidence_sha256"), "case.shape")
-    require(
-        case["id"] == expected and type(case["exit"]) is int and case["exit"] == 0
-        and sha(case["evidence_sha256"]),
-        "case.failed_or_unverified",
-    )
+def sw08_case(case):
+    # Exact family boundary; no unrelated ticket inherits this new evidence gate.
+    return isinstance(case,str) and re.match(r"^(?:G11|P05b)(?:$|[._-])",case,re.I) is not None
+
+
+def sw08_module():
+    # Lazy import preserves unrelated legacy standalone wrapper deployments.
+    try:
+        import sway_overlay_gate as gate
+    except ImportError:
+        try:
+            from . import sway_overlay_gate as gate
+        except ImportError:
+            raise Blocked("sw08.module_required") from None
+    return gate
+
+
+def check_case(case, expected, plan=None):
+    keys=("id","exit","evidence_sha256","sw08") if sw08_case(expected) else ("id","exit","evidence_sha256")
+    record(case,keys,"case.shape")
+    require(case["id"]==expected and type(case["exit"]) is int and case["exit"]==0
+            and sha(case["evidence_sha256"]),"case.failed_or_unverified")
+    if sw08_case(expected):
+        require(plan is not None and expected in plan.get("sw08_expectations",{}),
+                "sw08.plan_expectations")
+        gate=sw08_module()
+        try:
+            gate.verify_case(plan,expected,case["sw08"])
+        except gate.GateError as exc:
+            raise Blocked(exc.code) from None
+        except (TypeError,ValueError,KeyError,OverflowError,RecursionError):
+            raise Blocked("sw08.invalid_receipt") from None
 
 
 def check_final_redline(p, r):
@@ -437,7 +472,7 @@ def validate(p, r, *, backup=None):
     check_point(p, r["switched"], "candidate", "switched")
     require(type(r["cases"]) is list and len(r["cases"]) == len(p["cases"]), "case.missing_or_extra")
     for c, expected in zip(r["cases"], p["cases"]):
-        check_case(c, expected)
+        check_case(c, expected, p)
     check_guard(p, r["restore_guard"])
     check_restoration(r["restoration"])
     expected_park_phase = "candidate" if p.get("promote_on_pass", True) else "baseline"
@@ -458,9 +493,9 @@ def validate(p, r, *, backup=None):
 
 
 def example(baseline_wave=DEFAULT_LATEST_VERIFIED_WAVE, candidate_wave="wave111", *, promote_on_pass=True):
-    baseline_wave = normalize_wave_name(baseline_wave)
-    candidate_wave = normalize_wave_name(candidate_wave)
-    require(baseline_wave != candidate_wave, "plan.waves")
+    baseline_wave,pk=verified_wave_name(baseline_wave)
+    candidate_wave,ck=verified_wave_name(candidate_wave)
+    require(ck>pk,"plan.waves")
     require(type(promote_on_pass) is bool, "plan.promote_on_pass")
 
     def pin(ch):
@@ -553,6 +588,7 @@ def workflow_plan(p):
         "previous_verified_wave": prev_wave,
         "candidate_wave": cand_wave,
         "promote_on_pass": promote,
+        **({"sw08_expectations":p["sw08_expectations"]} if "sw08_expectations" in p else {}),
         "expected_counts": {
             "vdf": p["vdf_count"],
             "userdata": spec["userdata_count"],
@@ -566,7 +602,7 @@ def workflow_plan(p):
             ["backup_before", "backup-create in private durable root; backup-check --phase before"],
             ["switch", f"approved switch to candidate {cand_wave} after fresh UI guard and byte readback"],
             ["observe", f"verify active {cand_wave}/runner, named non-Unknown screen, and Sway GET_TREE stacking layout"],
-            ["case", "approved isolated case IDs with ANSI-stripped log capture"],
+            ["case", "approved isolated case IDs with ANSI-stripped log capture; for G11/P05b follow the exact sw08_expectations list, begin_overlay before each input and capture_overlay after mapped state; missing/raw drift blocks the case"],
             ["redline_after", "audit-redlines (704 VDF/4085 userdata/421 saves/10 boot/Sway/DPU/DSI-120Hz/FS_GUARD=0)"],
             [
                 "finally",
@@ -613,6 +649,13 @@ def parse_wave_sort_key(wave):
     return (int(m.group(1)), m.group(2))
 
 
+def verified_wave_name(value):
+    wave=normalize_wave_name(value)
+    key=parse_wave_sort_key(wave)
+    require(key is not None and key[0]>=110,"wave.unverified_or_legacy_wave")
+    return wave,key
+
+
 def detect_latest_verified_wave(
     *,
     baseline_wave=None,
@@ -620,57 +663,61 @@ def detect_latest_verified_wave(
     staged_dir=None,
     verified_waves=None,
 ):
-    """Resolve rolling `latest_verified_wave` / `previous_verified_wave` without hardcoded wave42g.
+    """Resolve from independently verified receipt names, not a file listing.
 
-    Resolution order:
-      1. Explicit `baseline_wave` (e.g. CLI `--baseline-wave`, unless empty or `"auto"`).
-      2. Active running verified binary path (`.../aurora.<wave>`).
-      3. Highest monotonic wave from `verified_waves`.
-      4. Highest monotonic regular `aurora.wave*` binary in `staged_dir`.
+    An explicit/current process name is a consistency hint, not a verification.
+    A later running candidate can be parked unverified; it must never advance
+    latest_verified_wave. The caller (or pinned CLI receipt) verifies the records.
     """
+    require(staged_dir is None,"wave.staged_dir_not_verification")
+    explicit=None
     if baseline_wave is not None:
-        raw = strip_ansi(baseline_wave).strip() if isinstance(baseline_wave, str) else ""
-        require(isinstance(baseline_wave, str), "wave.invalid_name")
-        if raw and raw.lower() != "auto":
-            return {"wave": normalize_wave_name(raw), "source": "explicit_cli"}
-
+        require(isinstance(baseline_wave,str),"wave.invalid_name")
+        raw=strip_ansi(baseline_wave).strip()
+        if raw and raw.lower()!="auto":
+            explicit,_=verified_wave_name(raw)
+    running=None
     if running_exe is not None:
-        require(isinstance(running_exe, (str, os.PathLike)), "wave.invalid_running_exe")
-        name = Path(str(running_exe)).name
-        require(name.startswith("aurora.") and len(name) > len("aurora."), "wave.unrecognized_running_exe")
-        wave = normalize_wave_name(name)
-        return {"wave": wave, "source": "running_exe", "exe": str(running_exe)}
+        require(isinstance(running_exe,(str,os.PathLike)),"wave.invalid_running_exe")
+        name=str(running_exe).replace("\\","/").rsplit("/",1)[-1]
+        require(name.startswith("aurora."),"wave.unrecognized_running_exe")
+        running,running_key=verified_wave_name(name)
+    require(isinstance(verified_waves,(list,tuple)) and 0<len(verified_waves)<=256,
+            "wave.verified_receipt_required")
+    items=[verified_wave_name(x) for x in verified_waves]
+    require(len({w for w,_ in items})==len(items),"wave.duplicate_verified_wave")
+    wave,key=max(items,key=lambda x:x[1])
+    require(explicit is None or explicit==wave,"wave.explicit_not_latest_verified")
+    require(running is None or running_key>=key,"wave.running_wave_behind_verified")
+    return {"wave":wave,"source":"verified_waves"}
 
-    if verified_waves is not None:
-        candidates = []
-        for item in verified_waves:
-            w = normalize_wave_name(item)
-            key = parse_wave_sort_key(w)
-            candidates.append((key is not None, key or (-1, ""), w))
-        require(bool(candidates), "wave.baseline_undetected")
-        candidates.sort()
-        return {"wave": candidates[-1][2], "source": "verified_waves"}
 
-    if staged_dir is not None:
-        sdir = Path(staged_dir)
-        require(sdir.is_dir() and not sdir.is_symlink(), "wave.invalid_staged_dir")
-        found = []
-        with os.scandir(sdir) as it:
-            for entry in it:
-                if not entry.name.startswith("aurora."):
-                    continue
-                st = entry.stat(follow_symlinks=False)
-                if entry.is_symlink() or _is_link_or_reparse(st) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
-                    continue
-                wave = entry.name[len("aurora."):]
-                key = parse_wave_sort_key(wave)
-                if key is not None:
-                    found.append((key, wave))
-        require(bool(found), "wave.baseline_undetected")
-        found.sort()
-        return {"wave": found[-1][1], "source": "staged_dir", "staged_dir": str(sdir)}
-
-    raise Blocked("wave.baseline_undetected")
+def verified_wave_names_from_receipt(receipt):
+    """Validate B3's pinned rolling-wave-v1 record; never infer from staging."""
+    record(receipt,("schema","verified_waves","verified_waves_sha256","previous_verified_wave",
+         "candidate_wave","candidate_sha256","candidate_evidence_sha256","candidate_checks",
+         "wave_decision"),"wave.receipt_shape")
+    require(receipt["schema"]=="odin3-rolling-wave-v1","wave.receipt_schema")
+    rows=receipt["verified_waves"]
+    require(type(rows) is list and 0<len(rows)<=256 and digest(rows)==receipt["verified_waves_sha256"],
+            "wave.receipt_inventory_hash")
+    names=[]
+    for row in rows:
+        record(row,("wave","binary_sha256","evidence_sha256","boot_ok","redlines_ok"),"wave.verified_record")
+        require(sha(row["binary_sha256"]) and sha(row["evidence_sha256"]) and row["boot_ok"] is True
+             and row["redlines_ok"] is True,"wave.verified_record")
+        names.append(verified_wave_name(row["wave"])[0])
+    previous=detect_latest_verified_wave(verified_waves=names)["wave"]
+    require(receipt["previous_verified_wave"]==previous and sha(receipt["candidate_sha256"])
+         and sha(receipt["candidate_evidence_sha256"]),"wave.receipt_candidate_binding")
+    checks=record(receipt["candidate_checks"],("candidate_boot_ok","cases_ok","redlines_ok",
+          "app_ron_restored_ok","dsi_120hz_ok","fs_guard_ok","sway_stacking_ok"),"wave.receipt_checks")
+    decision=decide_post_qa_wave_action(previous_verified_wave=previous,
+        candidate_wave=receipt["candidate_wave"],**checks)
+    require(receipt["wave_decision"]==decision,"wave.receipt_decision_mismatch")
+    if decision["action"]=="keep_candidate":
+        names.append(decision["latest_verified_wave"])
+    return names
 
 
 def decide_post_qa_wave_action(
@@ -685,38 +732,25 @@ def decide_post_qa_wave_action(
     fs_guard_ok=True,
     sway_stacking_ok=True,
 ):
-    """Charter Rule 19 monotonic wave policy: keep candidate N parked when all redlines pass;
-    roll back to previous_verified_wave (N-1) ONLY when candidate N crashes or fails a redline.
+    """Only boot/redline failures permit automatic rollback. Case failure
+    parks the candidate UNVERIFIED and retains the previous verified wave.
     """
-    prev = normalize_wave_name(previous_verified_wave)
-    cand = normalize_wave_name(candidate_wave)
-    checks = (
-        ("candidate_boot_failed", bool(candidate_boot_ok)),
-        ("cases_failed", bool(cases_ok)),
-        ("redlines_failed", bool(redlines_ok)),
-        ("app_ron_restore_failed", bool(app_ron_restored_ok)),
-        ("dsi_120hz_failed", bool(dsi_120hz_ok)),
-        ("fs_guard_failed", bool(fs_guard_ok)),
-        ("sway_stacking_failed", bool(sway_stacking_ok)),
+    prev,pkey=verified_wave_name(previous_verified_wave)
+    cand,ckey=verified_wave_name(candidate_wave)
+    require(ckey>pkey,"wave.candidate_not_monotonic")
+    checks=(
+        ("candidate_boot_failed",candidate_boot_ok),("cases_failed",cases_ok),
+        ("redlines_failed",redlines_ok),("app_ron_restore_failed",app_ron_restored_ok),
+        ("dsi_120hz_failed",dsi_120hz_ok),("fs_guard_failed",fs_guard_ok),
+        ("sway_stacking_failed",sway_stacking_ok),
     )
-    reasons = [label for label, ok in checks if not ok]
-    if not reasons:
-        return {
-            "action": "keep_candidate",
-            "parked_wave": cand,
-            "latest_verified_wave": cand,
-            "previous_verified_wave": prev,
-            "rollback_triggered": False,
-            "reasons": [],
-        }
-    return {
-        "action": "rollback_to_previous",
-        "parked_wave": prev,
-        "latest_verified_wave": prev,
-        "previous_verified_wave": prev,
-        "rollback_triggered": True,
-        "reasons": reasons,
-    }
+    require(all(type(ok) is bool for _,ok in checks),"wave.decision_missing_or_unverified_check")
+    reasons=[label for label,ok in checks if not ok]
+    hard=any(label!="cases_failed" for label in reasons)
+    action="rollback_to_previous" if hard else "keep_candidate_unverified" if reasons else "keep_candidate"
+    return {"action":action,"parked_wave":prev if hard else cand,
+            "latest_verified_wave":prev if reasons else cand,
+            "previous_verified_wave":prev,"rollback_triggered":hard,"reasons":reasons}
 
 
 def _find_sway_workspace(node, workspace_name):
@@ -1337,7 +1371,10 @@ def run_workflow(p, adapter, *, backup=None):
     attempted = False
     restore_status = "not_needed"
     parked_wave = p["baseline"]["wave"]
+    latest_verified_wave = parked_wave
     rollback_triggered = False
+    candidate_boot_ok = False
+    redline_ok = False
 
     def call(name, *args):
         try:
@@ -1372,11 +1409,12 @@ def run_workflow(p, adapter, *, backup=None):
         events.append("switch")
         require(call("switch", p["candidate"], switch_guard) is True, "switch.unacknowledged")
         receipt["switched"] = observe("candidate", "switched")
+        candidate_boot_ok = True
         for case_id in p["cases"]:
             case_guard = observe("candidate", "case_before")
             events.append("case")
             result = call("case", case_id, case_guard)
-            check_case(result, case_id)
+            check_case(result, case_id, p)
             observe("candidate", "case_after")
             receipt["cases"].append(result)
     except Blocked as e:
@@ -1390,10 +1428,18 @@ def run_workflow(p, adapter, *, backup=None):
                 record(audit, ("redline_after", "dpu"), "after.audit_shape")
                 receipt.update(audit)
                 check_final_redline(p, receipt)
+                redline_ok = True
             except Blocked as e:
                 errors.append(str(e))
 
-            promote = bool(p.get("promote_on_pass", True)) and not errors
+            decision=decide_post_qa_wave_action(previous_verified_wave=p["baseline"]["wave"],
+                candidate_wave=p["candidate"]["wave"],candidate_boot_ok=candidate_boot_ok,
+                cases_ok=not errors,redlines_ok=redline_ok)
+            promote=bool(p.get("promote_on_pass",True)) and decision["action"]=="keep_candidate"
+            # Compatibility: an explicitly planned non-promoting *successful*
+            # rehearsal can restore baseline; not an automatic case-failure rollback.
+            park_unverified=decision["action"]=="keep_candidate_unverified"
+            park=promote or park_unverified
             try:
                 events.append("restore.guard")
                 receipt["restore_guard"] = call("restore_guard")
@@ -1403,10 +1449,11 @@ def run_workflow(p, adapter, *, backup=None):
                     "backup.restore_guard_binding",
                 )
                 restore_status = "attempted_unverified"
-                target_phase = "candidate" if promote else "baseline"
-                target_spec = p[target_phase]
-                rollback_triggered = not promote
-                events.append("park_candidate" if promote else "rollback")
+                target_phase="candidate" if park else "baseline"
+                target_spec=p[target_phase]
+                rollback_triggered=decision["rollback_triggered"]
+                events.append("park_candidate" if promote else "park_candidate_unverified" if park_unverified
+                              else "rollback" if rollback_triggered else "restore_planned_baseline")
                 acknowledged = False
                 try:
                     receipt["restoration"] = call("restore", target_spec, receipt["restore_guard"])
@@ -1422,18 +1469,23 @@ def run_workflow(p, adapter, *, backup=None):
                     )
                     if acknowledged:
                         parked_wave = target_spec["wave"]
-                        restore_status = "promoted" if promote else "verified"
-                        events.append("promoted.verified" if promote else "restored.verified")
+                        if promote:
+                            latest_verified_wave=parked_wave
+                        restore_status="promoted" if promote else "candidate_unverified" if park_unverified else "verified"
+                        events.append("promoted.verified" if promote else "candidate_unverified.parked"
+                                      if park_unverified else "restored.verified")
                 except Blocked as e:
                     errors.append(str(e))
-                    if promote:
-                        # Candidate failed post-park Tab/Home or backup byte verification -> roll back to N-1!
+                    if park:
+                        # Actual post-restore Home/backup verification failure is a restoration redline,
+                        # distinct from cases_failed. Roll back only on this hard failure.
                         rollback_triggered = True
                         events.append("rollback")
                         try:
                             call("restore", p["baseline"], receipt["restore_guard"])
                             observe("baseline", "rollback_restored", home=True)
                             parked_wave = p["baseline"]["wave"]
+                            latest_verified_wave = p["baseline"]["wave"]
                             restore_status = "rolled_back"
                             events.append("restored.verified")
                         except Blocked as rb_err:
@@ -1447,6 +1499,7 @@ def run_workflow(p, adapter, *, backup=None):
             errors.append(str(e))
             if restore_status in ("verified", "promoted"):
                 restore_status = "attempted_unverified"
+                latest_verified_wave=p["baseline"]["wave"]
                 for marker in ("promoted.verified", "restored.verified"):
                     if marker in events:
                         events.remove(marker)
@@ -1456,7 +1509,7 @@ def run_workflow(p, adapter, *, backup=None):
         "errors": errors,
         "restore": restore_status,
         "parked_wave": parked_wave,
-        "latest_verified_wave": parked_wave,
+        "latest_verified_wave": latest_verified_wave,
         "rollback_triggered": rollback_triggered,
         "receipt": None if errors else receipt,
     }
@@ -3575,7 +3628,12 @@ def main(argv=None):
     rw = sub.add_parser("resolve-baseline-wave", help="resolve rolling latest_verified_wave / previous_verified_wave")
     rw.add_argument("--baseline-wave", default=None)
     rw.add_argument("--running-exe", default=None)
-    rw.add_argument("--staged-dir", default=None)
+    rw.add_argument("--staged-dir", default=None, help="deprecated: staged files are not verification; always HOLD")
+    rw.add_argument("--verified-receipt", default=None, help="reviewed odin3-rolling-wave-v1 receipt")
+    rw.add_argument("--verified-receipt-sha256", default=None, help="independent raw receipt SHA-256")
+    so = sub.add_parser("check-sway-overlay", help="verify SW08 raw mapped-layer receipt against exact expected identity")
+    so.add_argument("--receipt",required=True)
+    so.add_argument("--expected",required=True)
     st = sub.add_parser("check-sway-tree", help="verify Sway GET_TREE workspace 1 stacking and 1920px non-split invariant")
     st.add_argument("file")
     st.add_argument("--expected-width", type=int, default=DEFAULT_SCREEN_WIDTH)
@@ -3683,12 +3741,24 @@ def main(argv=None):
             )
             return 0 if out["ok"] else 2
         if a.command == "resolve-baseline-wave":
-            info = detect_latest_verified_wave(
-                baseline_wave=a.baseline_wave,
-                running_exe=a.running_exe,
-                staged_dir=a.staged_dir,
-            )
-            print(json.dumps(info, sort_keys=True))
+            require(a.staged_dir is None,"wave.staged_dir_not_verification")
+            require(a.verified_receipt and sha(a.verified_receipt_sha256),"wave.verified_receipt_required")
+            raw=regular_bytes(a.verified_receipt,MAX_INVENTORY_JSON)
+            require(hashlib.sha256(raw).hexdigest()==a.verified_receipt_sha256,"wave.receipt_raw_sha")
+            receipt=json.loads(raw.decode("utf-8"),object_pairs_hook=no_duplicates,parse_constant=reject_constant)
+            info=detect_latest_verified_wave(baseline_wave=a.baseline_wave,running_exe=a.running_exe,
+                verified_waves=verified_wave_names_from_receipt(receipt))
+            print(json.dumps(info,sort_keys=True))
+            return 0
+        if a.command == "check-sway-overlay":
+            gate=sw08_module()
+            try:
+                result=gate.verify_receipt(load(a.receipt,gate.MAX_RECEIPT),expected=load(a.expected))
+            except gate.GateError as exc:
+                raise Blocked(exc.code) from None
+            except (TypeError,ValueError,KeyError,OverflowError,RecursionError):
+                raise Blocked("sw08.invalid_receipt") from None
+            print(json.dumps(result,sort_keys=True))
             return 0
         if a.command == "check-sway-tree":
             tree = load(a.file, MAX_INVENTORY_JSON)
@@ -3797,7 +3867,8 @@ def main(argv=None):
             inventory = load(a.inventory, MAX_INVENTORY_JSON)
             backup = backup_call(lambda: ByteBackup(plan, inventory, a.source_root, a.backup_root))
             if a.command == "validate":
-                print("\n".join(validate(plan, load(a.receipt), backup=backup)))
+                limit=sw08_module().MAX_CASE_RECEIPT if any(sw08_case(c) for c in plan["cases"]) else MAX_JSON
+                print("\n".join(validate(plan,load(a.receipt,limit),backup=backup)))
                 return 0
             if a.command == "backup-create":
                 token = backup_call(backup.capture)
