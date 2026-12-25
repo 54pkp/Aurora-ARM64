@@ -1042,7 +1042,7 @@ fn paint_qa84_detail_gear_backdrop_scoped(
     // Official SteamOS tb1d1.detail.gear-menu.layout.json Node 1: one D01
     // (.85 / 3 CSS px blur) ModalOverlayBackground over the full viewport for
     // both Gear Root and its Manage side-submenu.
-    super::modal_backdrop_gl::paint_power_backdrop(p, viewport, scale, extent, true);
+    super::modal_backdrop_gl::paint_dialog_backdrop(p, viewport, scale, extent);
     let stamp = (ui.ctx().cumulative_pass_nr(), app, drawer, standard_text_scale);
     ui.ctx().data_mut(|d| d.insert_temp(qa84_gear_backdrop_key(), Some(stamp)));
     true
@@ -1942,7 +1942,7 @@ fn paint_properties_d01_dropdown(
         && ui.painter().opacity() >= 0.999
         && ui.painter().clip_rect().intersect(viewport) == viewport;
     let chrome = if full_backdrop {
-        super::modal_backdrop_gl::paint_power_backdrop(ui.painter(), viewport, s, 1.0, true);
+        super::modal_backdrop_gl::paint_dialog_backdrop(ui.painter(), viewport, s, 1.0);
         super::modals::flat_context_shell_with_scrim(ui, bounds, bounds, card_rect, 1.0, 0.0)
     } else {
         super::modals::flat_context_shell_with_scrim(
@@ -7593,6 +7593,7 @@ mod tests {
     #[test]
     fn qa84_detail_gear_root_uses_one_full_viewport_veil_before_card() {
         let ctx = egui::Context::default();
+        let _backdrop = super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
         paint::set_reduced_motion_ctx(&ctx, true);
         let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
         let drawer = Rect::from_min_max(viewport.min, pos2(viewport.right(), 719.5));
@@ -7621,9 +7622,14 @@ mod tests {
             }).collect::<Vec<_>>();
             assert_eq!(scrims.len(), 1);
             assert_eq!((scrims[0].1, scrims[0].2), target);
+            if captured_gear {
+                assert_eq!(out.shapes[..scrims[0].0].iter().filter(|s| matches!(&s.shape,
+                    egui::Shape::Callback(cb) if cb.rect == viewport
+                        && cb.callback.is::<eframe::egui_glow::CallbackFn>())).count(), 1);
+            }
             let card = out.shapes.iter().position(|shape| matches!(&shape.shape,
                 egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_6)).unwrap();
-            assert!(scrims[0].0 < card, "dim-only test path must veil lower pixels, not the card");
+            assert!(scrims[0].0 < card, "veil must precede the card");
         }
         assert!(!focus_rects.is_empty() && focus_rects.iter().all(|r| *r == focus_rects[0]));
         assert!(state.handle_press(Press::B, 2.0));
