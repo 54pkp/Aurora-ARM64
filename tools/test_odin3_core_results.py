@@ -144,6 +144,120 @@ class Results(unittest.TestCase):
                 with self.subTest(suite=suite, name=name):
                     self.assertTrue(any(f in name for f in selectors[suite]))
 
+    def test_w113_w114_named_qa_evidence_is_required_and_selected(self):
+        # Includes the verified base plus the four W114 merge inputs. Keep
+        # this independent of gate.REQUIRED: a deleted requirement must fail.
+        cases = {
+            ("client", "session"): (
+                "w113_handoff_replacement_rejects_older_cancel_but_allows_current_dialog_without_worker",
+                "w113_isolated_launch_rejects_external_steam_without_changing_the_route",
+            ),
+            ("client", "session::w106_manual_download_catalog_tests"): (
+                "w113_queue_isolation_blocks_new_automatic_work_without_promoting_saved_rows",
+                "w113_manual_metadata_shape_rejects_bad_branch_and_base_depot",
+                "w113_manual_metadata_bad_some_retries_good_some_and_has_bounded_exhaustion",
+                "w113_manual_metadata_auth_wait_and_disconnect_are_not_exhaustion",
+            ),
+            ("client", "pics::tests"): (
+                "w113_unconfirmed_public_stub_survives_adaptive_empty_denial_and_no_wipe",
+                "w113_public_stub_provenance_survives_refetch_migration_and_verified_revoke_only",
+                "w113_protected_empty_denial_cannot_mask_no_host_backoff",
+                "w113_no_host_backoff_uses_recent_windows_after_real_progress",
+            ),
+            ("client", "session::w114_private_qa_session_tests"): (
+                "w114_qa_ipc_scope_never_converts_wrong_app_missing_path_or_identity_failure_into_normal_root",
+                "w114_qa_ipc_requires_current_running_game_owner_and_launch_token",
+                "w114_qa_ipc_allows_read_and_existing_auth_only_and_explicitly_denies_risky_mutations",
+            ),
+            ("client", "installscript::tests"): (
+                "w114_private_qa_scope_and_declared_script_fail_closed_without_probing",
+                "w114_private_qa_script_discovery_scans_all_vdfs_without_side_effects",
+                "w114_private_qa_discovery_rejects_script_dirs_links_unknown_vdf_and_bounds",
+                "w114_private_qa_vdf_uncertainty_is_not_a_negative_proof",
+            ),
+            ("client", "launch::linux::private_shim_tests"): (
+                "empty_source_and_only_expected_regular_shim_files_are_required",
+                "private_shim_never_accepts_a_shared_legacy_directory_or_extra_entry",
+            ),
+            ("client", "launch::odin_launch::tests"): (
+                "private_prefix_probe_never_falls_back_to_an_existing_library_prefix",
+                "private_registry_hardlinks_are_refused",
+                "private_helper_and_game_env_are_child_only_and_rechecked_after_wrap",
+                "private_play_rejects_custom_options_and_unreviewed_inherited_overrides",
+                "private_proton_pins_arm_mode_after_normal_inheritance_and_rechecks_wrappers",
+            ),
+            ("client", "launch::linux::private_child_tests"): (
+                "private_cache_must_be_explicit_after_wrapping",
+                "a_writable_real_cwd_or_missing_mount_is_not_read_only",
+            ),
+            ("client", "store::qa_transfers::tests"): (
+                "play_id_requires_a_canonical_nonzero_decimal_u32",
+                "private_play_requires_an_exclusive_scope_and_keeps_both_queue_modes",
+                "private_play_rejects_invalid_requests_and_stale_entries_before_creation",
+                "private_play_revalidates_pins_and_never_disables_itself_on_error",
+                "cloud_only_keeps_the_download_queue_and_rejects_even_empty_overrides",
+                "cloud_only_rejects_wrong_seed_alias_and_permission_changes",
+                "requires_matched_seed_empty_private_library_and_exclusive_queue",
+                "queue_rejects_aliases_and_keeps_its_original_directory",
+                "session_lock_excludes_both_modes_with_independent_seed_fds_and_releases_on_drop_or_error",
+            ),
+            ("aurora", "startup_flag_tests"): (
+                "w113_isolated_launch_skips_primary_forwarding_and_pending_update",
+                "w114_qa_link_ingress_disables_forwarding_startup_uri_and_registration_gate",
+            ),
+            ("aurora", "app::qa_uri_ingress_tests"): (
+                "w114_qa_and_preview_do_not_start_instance_listener_or_queue_startup_links",
+            ),
+            ("aurora", "builtin::downloads::held_ui"): (
+                "w113_held_metadata_failure_retains_localized_reason_and_redacts_near_matches",
+            ),
+            ("aurora", "builtin::downloads::download_policy_tests"): (
+                "w113_manual_metadata_failure_is_exact_and_localized_in_all_languages",
+            ),
+            ("aurora", "bigpicture::screens::re5_download_tests"): (
+                "w113_queue_head_without_primary_inspects_even_while_another_game_downloads",
+            ),
+            ("aurora", "bigpicture"): (
+                "w113_top_level_mt01_pose_scope_and_terminal_repaint_gate",
+            ),
+            ("aurora", "bigpicture::quick_access"): (
+                "w113_qam_mt26_direction_deadline_and_exact_endpoints",
+                "w113_qam_mt26_replays_shapes_only_with_fixed_viewport",
+                "w113_qam_mt26_scope_retarget_and_no_wake_after_completion",
+            ),
+            ("aurora", "bigpicture::qa_cover::tests"): (
+                "w113_hero_pass_keeps_only_emitted_layers_and_never_invents_cover_paints",
+            ),
+            ("aurora", "bigpicture::steam_ui::modals::zoo"): (
+                "w113_d01_entrance_clock_has_exact_deadline_and_never_restarts_after_cover",
+                "w114_d01_legacy_fallback_is_static_and_opt_in_waits_for_completed_entrance",
+                "w114_d01_review_same_frame_gap_and_identity_changes_are_fail_closed",
+            ),
+            ("aurora", "bigpicture::steam_ui::modals::tests"): (
+                "w114_d01_actual_review_blocks_until_a_completed_presentation_and_consumes_press",
+                "w114_d01_cross_boundary_pointer_release_is_discarded_not_delayed",
+                "w114_d01_reduced_motion_and_discarded_pass_still_require_review",
+            ),
+        }
+        root = Path(__file__).resolve().parents[1]
+        workflow = (root / ".github/workflows/linux-arm64.yml").read_text(encoding="utf-8")
+        workflow = re.sub(r"\\\n[ \t]*", " ", workflow)
+        client = re.search(r"(?m)^[ \t]+core_filters=\(([^)\n]+)\)[ \t]*$", workflow)
+        desktop = re.search(r"(?m)^[ \t]+checked aurora -p aurora --bin aurora -- ([^\n]+)$", workflow)
+        self.assertIsNotNone(client)
+        self.assertIsNotNone(desktop)
+        filters = {"client": client[1].split(), "aurora": desktop[1].split()}
+        for (suite, module), names in cases.items():
+            for name in names:
+                exact = f"{module}::{name}"
+                with self.subTest(suite=suite, exact=exact):
+                    self.assertEqual(gate.REQUIRED[suite].count(exact), 1)
+                    self.assertTrue(any(selector in exact for selector in filters[suite]))
+                    other = [n for n in gate.REQUIRED[suite] if n != exact]
+                    # A similarly named or ignored test is not evidence.
+                    self.assertIn(exact, self.check(suite, fixture(other + [exact + "_lookalike"]), 1))
+                    self.assertIn(exact, self.check(suite, fixture(other, [exact]), 1))
+
     def test_controller_filter_gap(self):
         names = gate.REQUIRED["aurora"]
         missing = "builtin::settings_controller::explicit_controller_never_follows_a_reused_slot"
